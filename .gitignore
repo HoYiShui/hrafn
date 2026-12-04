@@ -7,3 +7,4 @@ docs/mdbook/
 .env
 
 .DS_Store
+.alma-snapshots
