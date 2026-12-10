@@ -7,4 +7,8 @@ docs/mdbook/
 .env
 
 .DS_Store
+
+# Local artifacts
 .alma-snapshots
+.local/
+experiments/
