@@ -33,8 +33,6 @@ checkpoint 用消息、pending step 和待回复位置描述运行断点。工�
 
 **公开文档观察。** pi 固定提交可获取，确有 pi-ai、pi-agent-core、pi-coding-agent 与独立 pi-durable。agent-core README 描述可等待的订阅、工具前后 hook、prepareRequest 与 finishTurn。durable README 描述自身拥有 transcript、document、task、checkpoint 和恢复调度，且标为 experimental。由此可得两个真实不同的持久化归属选项，不能仅以“都用 SQLite”认为两者同构。
 
-**公开文档观察。** LofiBot 的固定提交 memory 文档把原始 journal、笔记、表示层和注入 context 分开，文档描述 SQLite 版本检查、作用域与原子发布。A 借用出处保留、在线记忆和后台整理的分离。没有重新验证 LofiBot 的任务收益，也没有把其记忆权限规则直接当交易授权规则。
-
 ## 2. 调用者先行
 
 以下是拟定调用用法，代码块是接口草图，未编译。渠道解析后的类型属于 hrafn，不导出 Telegram、HTTP、pi 或交易所协议类型。
@@ -544,7 +542,6 @@ Synthesis decision 尚未作出。A 不宣布击败未读的 B，也没有 graft
 | [pi README 固定提交](https://github.com/earendil-works/pi/blob/00ba0b04dd87c8b7b7db5b7c0434d327ff8f9c88/README.md) | 公共原文可获取，包列表核实 | pi-durable 确实存在；未安装、编译或运行 |
 | [pi agent README](https://github.com/earendil-works/pi/blob/00ba0b04dd87c8b7b7db5b7c0434d327ff8f9c88/packages/agent/README.md) | 阅读事件、hook、prepareRequest、finishTurn 与恢复相关文档段落 | 支持轻循环候选 API，不证明持久化屏障 |
 | [pi durable README](https://github.com/earendil-works/pi/blob/00ba0b04dd87c8b7b7db5b7c0434d327ff8f9c88/packages/durable/README.md) | 读取开头、Concepts、Persist and Resume、Sleeping 等前部段落，非全文源码审计 | 支持 runtime 归属不同及 experimental 标注，不能证明其全部恢复性质 |
-| [LofiBot memory 文档](https://github.com/LofiSu/LofiBot/blob/a4e94e97c9ed3d48d03457334cf69cec35789bbc/docs/ANTHROPIC_AGENT_MEMORY.md) | 固定提交公开文档读取 | 支持分层与出处机制借鉴；inbox/timer/outbox 源码树查询因 TLS 失败，未声称源码已核对 |
-| [Always-on agents](https://claude.com/resources/articles/building-always-on-agents)、[Agent memory](https://www.anthropic.com/research/components-of-agent-memory) | WebFetch 只返回页面框架，未获得正文；浏览器补取因缺少 Chromium 可执行文件失败 | 不用这两篇原文支持具体实现保证，memory 相关判断只引用已读 LofiBot 文档 |
+| [Always-on agents](https://claude.com/resources/articles/building-always-on-agents)、[Agent memory](https://www.anthropic.com/research/components-of-agent-memory) | WebFetch 只返回页面框架，未获得正文；浏览器补取因缺少 Chromium 可执行文件失败 | 不用这两篇原文支持具体实现保证 |
 
 没有读取密钥、私有账户或参考仓库的本地配置，没有修改参考仓库。本轮仅在目标仓库写本候选文件。未创建 PoC 文件，也未进行真实模型、Telegram、GPUI、Hyperliquid 或 Backpack 验收。后续审查须将“文档观察”“源码观察”“机制已跑”“真实接入已验”分别记录，不能用没有发现问题替代验证成功。

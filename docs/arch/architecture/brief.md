@@ -12,7 +12,6 @@ PRD.md 与 docs/golden-traces/first-trade.md（基线 13476f0b00af30b33e3dc5656c
 
 - https://claude.com/resources/articles/building-always-on-agents
 - https://www.anthropic.com/research/components-of-agent-memory
-- LofiSu/LofiBot，已研究提交 a4e94e97c9ed3d48d03457334cf69cec35789bbc；尤其 docs/ANTHROPIC_AGENT_MEMORY.md、inbox/timer/outbox/memory 实现。
 - pi 官方规范仓库 earendil-works/pi，前次研究提交 00ba0b04dd87c8b7b7db5b7c0434d327ff8f9c88。前次研究报告称包含 pi-ai、agent-core、coding-agent 与独立 pi-durable；依赖选择必须重新核实实际可获取内容，不把报告当实验。
 - /Users/hoyishui/Workspace/agent-harness-backend，本地 HEAD 2a16fdb9ac25da3753c088290b3ea3e85502ac73。只读，不动其分支和用户改动。参考 checkpoint、tool execution、未知结果核对；不搬入客服/Evolve 或 PostgreSQL 假设。
 

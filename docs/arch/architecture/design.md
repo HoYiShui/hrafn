@@ -403,7 +403,7 @@ D 表示本文设计覆盖，P 表示 [experiments.md](experiments.md) 与 [inte
 
 拒绝 B1 双库作为默认：sleep、signal、checkpoint 的复用是真实候选收益，但仍需自建交易账本与双库交付、修复、保留和备份。B 的安装受阻仅限制当前证据，不能证明其不可用。拒绝 B2 全领域迁入 runtime documents：批准与长期财务事实会绑定 experimental 依赖的迁移。拒绝 A work 与 pi tasks 并行成为两个权威调度器。拒绝 agent 直接拿交易 mutation tools、通用 journal 替代财务记录、凭 hash 推断用户同意、凭无挂单推断未执行。
 
-候选在持续session、主观理解、未知先查和证据边界上已收敛，无需另作拼装。详细上游研究保留在 [A §1/12](candidates/a.md) 与 [B §3](candidates/b.md)，本文未重新审计上游源码：agent-harness-backend `2a16fdb9ac25da3753c088290b3ea3e85502ac73` 的checkpoint/未知工具核对，pi `00ba0b04dd87c8b7b7db5b7c0434d327ff8f9c88` 的轻循环与durable，LofiBot `a4e94e97c9ed3d48d03457334cf69cec35789bbc` 的memory出处分层。源码观察不等于运行验证。A未取得正文的两篇Anthropic参考不用于支持具体保证。
+候选在持续session、主观理解、未知先查和证据边界上已收敛，无需另作拼装。详细上游研究保留在 [A §1/12](candidates/a.md) 与 [B §3](candidates/b.md)，本文未重新审计上游源码：agent-harness-backend `2a16fdb9ac25da3753c088290b3ea3e85502ac73` 的checkpoint/未知工具核对，pi `00ba0b04dd87c8b7b7db5b7c0434d327ff8f9c88` 的轻循环与durable。源码观察不等于运行验证。A未取得正文的两篇Anthropic参考不用于支持具体保证。
 
 ## 12. 当前证据、风险与实现前关键验证
 
