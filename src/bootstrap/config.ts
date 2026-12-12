@@ -117,9 +117,15 @@ function build_core_config({
 export type RoleConfig = Readonly<ReturnType<typeof build_core_config>
   | z.output<typeof schemas.agent> | z.output<typeof schemas.reconciler>>;
 
-export function build_role_env(role: Role, source: Readonly<NodeJS.ProcessEnv>): NodeJS.ProcessEnv {
+const core_process = z.object(schemas.core.shape).pick({
+  HRAFN_DB_PATH: true, TOOL_RUNTIME_PORT: true, TOOL_RUNTIME_TOKEN: true,
+  API_HOST: true, API_PORT: true, API_AUTH_TOKEN: true, DISPLAY_TZ: true,
+  TELEGRAM_BOT_TOKEN: true, TELEGRAM_API_BASE_URL: true, TELEGRAM_ALLOWED_USER_IDS: true, TELEGRAM_ALLOWED_CHAT_IDS: true,
+  TELEGRAM_HEALTH_CHAT_ID: true, TELEGRAM_HEALTH_TOPIC_ID: true, TELEGRAM_PINNED_STATUS: true });
+
+function select_config(source: Readonly<NodeJS.ProcessEnv>, shape: z.ZodRawShape): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
-  for (const key of Object.keys(schemas[role].shape)) {
+  for (const key of Object.keys(shape)) {
     if (key === "kind") continue;
     const value = source[key];
     if (value !== undefined && value !== "") env[key] = value;
@@ -127,8 +133,12 @@ export function build_role_env(role: Role, source: Readonly<NodeJS.ProcessEnv>):
   return env;
 }
 
+export function build_role_env(role: Role, source: Readonly<NodeJS.ProcessEnv>): NodeJS.ProcessEnv {
+  return select_config(source, role === "core" ? core_process.shape : schemas[role].shape);
+}
+
 export function parse_role_config(role: Role, source: Readonly<NodeJS.ProcessEnv>): Result<RoleConfig, ParseError> {
-  const env = build_role_env(role, source);
+  const env = select_config(source, schemas[role].shape);
   const parsed = schemas[role].safeParse({ ...env, kind: role });
   if (parsed.success) {
     const config = parsed.data;

@@ -55,7 +55,12 @@ const reconciler_env = {
   RECONCILER_BACKPACK_API_KEY: "synthetic-query-key",
   RECONCILER_BACKPACK_API_SECRET: "synthetic-query-secret",
 };
-const env_by_role = { core: core_env, agent: agent_env, reconciler: reconciler_env };
+const env_by_role = { core: {
+  ...runtime_env, API_HOST: core_env.API_HOST, API_PORT: core_env.API_PORT, API_AUTH_TOKEN: core_env.API_AUTH_TOKEN,
+  DISPLAY_TZ: core_env.DISPLAY_TZ, TELEGRAM_BOT_TOKEN: core_env.TELEGRAM_BOT_TOKEN,
+  TELEGRAM_ALLOWED_USER_IDS: core_env.TELEGRAM_ALLOWED_USER_IDS, TELEGRAM_ALLOWED_CHAT_IDS: core_env.TELEGRAM_ALLOWED_CHAT_IDS,
+  TELEGRAM_PINNED_STATUS: core_env.TELEGRAM_PINNED_STATUS,
+}, agent: agent_env, reconciler: reconciler_env };
 const full_env = { ...core_env, ...agent_env, ...reconciler_env };
 
 const deny_startup_io = `import sqlite from 'node:sqlite';
