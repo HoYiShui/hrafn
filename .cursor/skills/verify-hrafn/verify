@@ -1,0 +1,182 @@
+#!/usr/bin/env -S node --import tsx
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { createConnection } from "node:net";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import {
+  reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests,
+} from "../../../tests/scenarios/core-fixture.ts";
+
+const root = resolve(import.meta.dirname, "../../..");
+const mode = process.argv[2] ?? "all";
+if (process.argv.length > 3 || !["all", "doctor", "inspect", "health-pin"].includes(mode)) {
+  console.error("用法：verify [all|doctor|inspect|health-pin]");
+  process.exit(2);
+}
+
+async function verify_core(dir) {
+  const port = await reserve_port_for_tests();
+  const db = join(dir, "isolated.sqlite");
+  const token = randomUUID();
+  const wrong_token = randomUUID();
+  const body = randomUUID();
+  const changed_body = randomUUID();
+  const request_id = randomUUID();
+  const env = {
+    HOME: dir, TMPDIR: dir, TSX_DISABLE_CACHE: "1",
+    HRAFN_DB_PATH: db, API_PORT: String(port), API_AUTH_TOKEN: token,
+  };
+  let running;
+
+  async function start_core() {
+    const proc = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=core"], env);
+    running = proc;
+    const ready = await Promise.race([
+      wait_for_for_tests(() => proc.stdout.includes('"kind":"core_ready"'), 7000).then(() => true),
+      proc.finished.then(() => false),
+    ]);
+    assert.ok(ready);
+  }
+
+  async function stop_core() {
+    if (!running) return;
+    const { child, finished } = running;
+    running = undefined;
+    child.kill("SIGTERM");
+    const timeout = setTimeout(() => child.kill("SIGKILL"), 4000);
+    try {
+      const result = await finished;
+      assert.equal(result.status, 0);
+      assert.equal(result.signal, null);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  function run_cli(args, { input = "", auth = token, exit = 0, code } = {}) {
+    const result = spawnSync(process.execPath, [
+      "--disable-warning=ExperimentalWarning", "--import", "tsx", "src/cli/main.ts", ...args,
+    ], {
+      cwd: root, env: { ...env, API_AUTH_TOKEN: auth, NODE_V8_COVERAGE: undefined },
+      input, encoding: "utf8", timeout: 10_000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, exit);
+    for (const secret of [token, wrong_token, body, changed_body, request_id]) {
+      assert.ok(!(result.stdout + result.stderr).includes(secret));
+    }
+    if (exit === 0) {
+      assert.equal(result.stderr, "");
+      return JSON.parse(result.stdout);
+    }
+    assert.equal(result.stdout, "");
+    assert.deepEqual(JSON.parse(result.stderr), { schema_version: 1, error: { code } });
+  }
+
+  const health = {
+    schema_version: 1, kind: "health", core: "ready",
+    telegram: { enabled: false, connected: false, last_poll_at: null }, outbox: [], pin: null,
+  };
+  try {
+    await start_core();
+    assert.deepEqual(run_cli(["health"]), health);
+    run_cli(["health"], { auth: wrong_token, exit: 8, code: "UNAUTHORIZED" });
+    console.log("health exit=0 core=ready telegram=disabled outbox=0 wrong_token_exit=8 code=UNAUTHORIZED");
+    if (mode === "doctor") return;
+
+    const send = ["send", "--request-id", request_id];
+    const receipt = ["receipt", "--request-id", request_id];
+    run_cli(receipt, { exit: 9, code: "NOT_FOUND" });
+    run_cli(send, { input: body, auth: wrong_token, exit: 8, code: "UNAUTHORIZED" });
+    run_cli(receipt, { exit: 9, code: "NOT_FOUND" });
+    const accepted = run_cli(send, { input: body });
+    assert.partialDeepStrictEqual(accepted, { schema_version: 1, kind: "accepted", seq: 1 });
+    assert.deepEqual(run_cli(send, { input: body }), accepted);
+    run_cli(send, { input: changed_body, exit: 10, code: "IDEMPOTENCY_CONFLICT" });
+    assert.deepEqual(run_cli(receipt), accepted);
+    console.log("send exit=0 accepted seq=1 replay=same wrong_token_exit=8 conflict_exit=10 code=IDEMPOTENCY_CONFLICT");
+
+    assert.ok(statSync(`${db}-wal`).size > 32);
+    const snapshot = run_cli(["inspect", "--db", db, "--scope", accepted.scope_ref, "--limit", "1"]);
+    assert.partialDeepStrictEqual(snapshot, {
+      schema_version: 1, scope: "general", limit: 1,
+      inbox: { counts: { total: 1, pending: 1 }, recent: [{ kind: "user_message", seq: 1 }] },
+      jobs: { counts: { total: 1, queued: 1 }, recent: [{ kind: "session_driver", status: "queued" }] },
+      runs: { counts: { total: 0 }, recent: [] }, outbox: { counts: { total: 0 }, recent: [] },
+    });
+    for (const ref of [accepted.scope_ref, accepted.event_ref]) {
+      assert.ok(!JSON.stringify(snapshot).includes(ref));
+    }
+    console.log("inspect exit=0 wal=active inbox=1 pending=1 jobs=1 queued=1 runs=0 outbox=0");
+
+    await stop_core();
+    run_cli(receipt, { exit: 11, code: "API_UNAVAILABLE" });
+    await start_core();
+    assert.deepEqual(run_cli(receipt), accepted);
+    assert.deepEqual(run_cli(["health"]), health);
+    console.log("receipt exit=0 before_send_exit=9 after_stop_exit=11 restart=same");
+  } finally {
+    await stop_core();
+    await new Promise((resolve, reject) => {
+      const socket = createConnection({ host: "127.0.0.1", port });
+      socket.on("error", (error) => error.code === "ECONNREFUSED" ? resolve() : reject(error));
+      socket.on("connect", () => { socket.destroy(); reject(new Error("core port still open")); });
+      socket.setTimeout(1000, () => { socket.destroy(); reject(new Error("core port probe timed out")); });
+    });
+    console.log("core stopped=ok loopback_closed=ok");
+  }
+}
+
+function run_replay(dir, name, suite, prefixes, filter) {
+  const suite_dir = join(root, suite, "..");
+  const scratch = () => readdirSync(suite_dir).filter((entry) => prefixes.some((prefix) => entry.startsWith(prefix)));
+  const before = new Set(scratch());
+  const result = spawnSync(process.execPath, [
+    "--disable-warning=ExperimentalWarning", "--import", "tsx", "--test", "--test-reporter=tap",
+    ...(filter ? [`--test-name-pattern=^${filter}$`] : []), suite,
+  ], {
+    cwd: root, encoding: "utf8",
+    env: {
+      PATH: process.env.PATH, HOME: dir, TMPDIR: dir,
+      COREPACK_HOME: process.env.COREPACK_HOME ?? join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), "node/corepack"),
+      COREPACK_ENABLE_NETWORK: "0", TSX_DISABLE_CACHE: "1", NODE_V8_COVERAGE: undefined,
+    },
+  });
+  assert.equal(scratch().filter((entry) => !before.has(entry)).length, 0);
+  assert.ifError(result.error);
+  assert.equal(result.status, 0);
+  assert.match(result.stdout, /^# fail 0$/m);
+  assert.match(result.stdout, /^# cancelled 0$/m);
+  const passed = result.stdout.match(/^# pass ([1-9]\d*)$/m)?.[1];
+  assert.ok(passed);
+  if (filter) {
+    assert.equal(passed, "1");
+    assert.ok(result.stdout.split("\n").includes(`ok 1 - ${filter}`));
+  }
+  console.log(`${name} replay_pass=${passed} cleanup=ok`);
+}
+
+const dir = mkdtempSync(join(import.meta.dirname, ".run-"));
+let stage = "core";
+try {
+  if (mode === "doctor" || mode === "all") await verify_core(dir);
+  if (mode === "inspect" || mode === "all") {
+    stage = "inspect";
+    run_replay(dir, stage, "tests/cli/inspect.test.ts", [".inspect-"]);
+  }
+  if (mode === "health-pin" || mode === "all") {
+    stage = "health-pin";
+    run_replay(dir, stage, "tests/scenarios/core-telegram.test.ts", [".core-"],
+      "health pin uses durable choices, late receipts and targeted cleanup without overwriting another pin");
+  }
+} catch {
+  console.error(`阶段失败：${stage}`);
+  process.exitCode = 1;
+} finally {
+  rmSync(dir, { recursive: true, force: true });
+  assert.ok(!existsSync(dir));
+  console.log("scratch cleanup=ok");
+}
