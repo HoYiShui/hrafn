@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { outbox_operations } from "../../src/delivery/outbox-store.js";
 import { watch_operations } from "../../src/watch/events.js";
@@ -115,14 +115,15 @@ test("a registration request receipt survives activation without reporting a sta
   assert.doesNotMatch(JSON.parse(receipt.content_json).text, /待注册|正在重试/u);
 });
 
-test("book retries honor the registered market, freshness, ordering and the session version", async t => {
-  const { db, core, f, register, session_ref } = await watch_topic_for_tests(t);
+async function start_book_watch_for_tests(t: TestContext) {
+  const { db, core, f, register, session_ref, tg, post } = await watch_topic_for_tests(t);
   const trigger = { kind: "btc_bid_below", price: "100", exchange: "hyperliquid", network: "replay" };
   const ref = await register({ purpose: "买一", trigger });
   await wait_for_for_tests(() => db.prepare("SELECT status FROM watches").get()?.status === "interrupted");
   core.child.kill("SIGTERM");
   await core.finished;
-  using writer = new DatabaseSync(f.db);
+  const writer = new DatabaseSync(f.db);
+  t.after(() => writer.close());
   const { session_operations } = await import("../../src/tool_runtime/session.js");
   session_operations.record_session_command.run(writer, { origin: { channel: "http" }, now: Date.now(), request_id: randomUUID(),
     operation: { kind: "command", session_ref, command: { kind: "register_watch", args: { kind: "existing", watch_ref: ref } } } });
@@ -136,6 +137,36 @@ test("book retries honor the registered market, freshness, ordering and the sess
     observed_at_ms, source_time_us: `${observed_at_ms - age}000`, update_id: null,
     quote: { bid: { price, quantity: "1" }, ask: { price: "102", quantity: "1" } } });
   const record = (data: object, batch = tickets()) => watch_operations.record_book_sample.run(writer, { tickets: batch, sample: data });
+  return { db, writer, session_ref, f, tg, post, tickets, sample, record };
+}
+
+test("the first fresh bid can complete a degraded Watch and retain its recovery across restart", async t => {
+  const { db, f, tg, post, tickets, sample, record } = await start_book_watch_for_tests(t);
+  const state = db.prepare(`SELECT status,capability_status,revision,trigger_generation,
+    json_extract(registration_json,'$.detail') detail FROM watches`);
+  record(sample(31_000, "90"));
+  assert.equal(state.get()?.capability_status, "degraded");
+  assert.match(String(state.get()?.detail), /等待恢复/u);
+  const batch = tickets();
+  const bid = sample(50, "90");
+  record(bid, batch);
+  record(bid, batch);
+  await f.start(tg.env);
+  await wait_for_for_tests(() => [...tg.messages.values()].some(row => String(row.text).includes("买一价 90 低于 100")));
+  const completed = state.get();
+  assert.equal(completed?.status, "completed");
+  assert.equal(completed.capability_status, "available");
+  assert.equal(completed.trigger_generation, 1);
+  assert.equal(completed.revision, z.int().parse(batch[0]?.revision) + 1);
+  assert.match(String(completed.detail), /盘口.*触发/u);
+  const list = await post({ kind: "list_watches" });
+  assert.doesNotMatch(String(list.text), /等待恢复|等待有效采样/u);
+  assert.equal(db.prepare("SELECT count(*) n FROM inbox_events WHERE kind='watch'").get()?.n, 1);
+  assert.equal([...tg.messages.values()].filter(row => String(row.text).includes("/discuss ")).length, 1);
+});
+
+test("book retries honor the registered market, freshness, ordering and the session version", async t => {
+  const { db, writer, session_ref, tickets, sample, record } = await start_book_watch_for_tests(t);
   const old = tickets();
   record(sample(31_000, "90"));
   assert.equal(db.prepare("SELECT capability_status FROM watches").get()?.capability_status, "degraded");

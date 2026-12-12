@@ -37,7 +37,11 @@ export function trigger_watch(db: DatabaseSync, watch: Watch, now: number, text:
   next: { kind: "complete" } | { kind: "continue"; due: number | null }) {
   const generation = watch.trigger_generation + 1;
   const done = next.kind === "complete";
+  const book = `json_extract(intent_json,'$.trigger.kind')='btc_bid_below'`;
   const changed = db.prepare(`UPDATE watches AS w SET revision=revision+1,trigger_generation=trigger_generation+1,
+    capability_status=CASE WHEN ${book} THEN 'available' ELSE capability_status END,
+    registration_json=CASE WHEN ${book} THEN json_set(registration_json,'$.detail','已取得新鲜盘口，买一价低于阈值，已触发')
+      ELSE registration_json END,
     status=?,finished_at=?,next_due_at=? WHERE id=? AND status='active' AND revision=? AND trigger_generation=? AND ${applicable}`)
     .run(done ? "completed" : "active", done ? now : null, done ? null : next.due, watch.id, watch.revision, generation - 1);
   if (changed.changes !== 1) throw new Error("Watch changed during trigger");
