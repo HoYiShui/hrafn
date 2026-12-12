@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { Finance } from "../adapters/exchanges/wire.js";
+import { record_market } from "../context/facts.js";
+import { market_facts } from "../contracts/facts.js";
 import { instant, observation } from "../contracts/watch.js";
 import { ensure_live_session_driver, event_ref } from "../runtime/ingress.js";
 import { define_operation } from "../store/db-operation.js";
@@ -49,7 +52,8 @@ function trigger_due_watches(db: DatabaseSync, now: number) {
     const time = new Date(due_at_ms).toISOString();
     if (watch.kind === "discussion_timer") {
       const { proposal_ref, purpose, time_zone } = JSON.parse(watch.intent_json);
-      trigger_watch(db, watch, now, `复议到期 ${time}（${time_zone}）\n${purpose}\n原提案 ${proposal_ref} 仍暂缓。`,
+      const local = new Date(due_at_ms).toLocaleString("zh-CN", { timeZone: time_zone, hourCycle: "h23" });
+      trigger_watch(db, watch, now, `复议到期 ${time}（${time_zone} 当地时间 ${local}）\n${purpose}\n原提案 ${proposal_ref} 仍暂缓。`,
         { proposal_ref, due_at_ms }, { kind: "complete" });
     } else {
       const { trigger, purpose, condition } = observation.parse(JSON.parse(watch.intent_json));
@@ -63,7 +67,39 @@ function trigger_due_watches(db: DatabaseSync, now: number) {
 }
 
 const invalid = `w.finished_at IS NULL AND NOT ${applicable}`;
+const ticket = watch_row.pick({ id: true, revision: true });
 export const watch_operations = {
+  list_book_watches: define_operation("read", z.undefined(), db => db.prepare(`SELECT id,revision FROM watches w
+    WHERE kind='observation' AND status='active' AND json_extract(intent_json,'$.trigger.kind')='btc_bid_below'
+      AND ${applicable}`).all().map(row => ticket.parse(row))),
+  record_book_sample: define_operation("write", z.strictObject({ tickets: z.array(ticket),
+    sample: market_facts.extend({ network: z.string() }).nullable() }), (db, { tickets, sample }) => {
+    for (const { id, revision } of tickets) {
+      const row = db.prepare(`SELECT * FROM watches w WHERE id=? AND revision=? AND status='active'
+        AND kind='observation' AND ${applicable}`).get(id, revision);
+      if (!row) continue;
+      const watch = watch_row.parse(row);
+      const { trigger, purpose } = observation.parse(JSON.parse(watch.intent_json));
+      if (trigger.kind !== "btc_bid_below") continue;
+      const matching = sample && sample.exchange === trigger.exchange && sample.network === trigger.network;
+      const book = matching && sample.status === "current" ? record_market(db, watch.session_id, sample) : null;
+      if (!book || book.status !== "current" || !("quote" in book) || !book.quote) {
+        if (row.capability_status !== "degraded") db.prepare(`UPDATE watches SET revision=revision+1,capability_status='degraded',
+          registration_json=json_set(registration_json,'$.detail','缺少新鲜盘口，条件未知，等待恢复') WHERE id=? AND revision=?`).run(id, revision);
+        continue;
+      }
+      if (new Finance(book.quote.bid.price).gte(trigger.price)) {
+        if (row.capability_status !== "available") db.prepare(`UPDATE watches SET revision=revision+1,capability_status='available',
+          registration_json=json_set(registration_json,'$.detail','已恢复盘口采样') WHERE id=? AND revision=?`).run(id, revision);
+        continue;
+      }
+      const label = book.network === "replay" ? "合成回放" : book.network;
+      trigger_watch(db, watch, Date.now(), `${label} ${book.exchange} ${book.market} 买一价 ${book.quote.bid.price} 低于 ${trigger.price}。\n`
+        + `来源 UTC 微秒 ${book.source_time_us}。仅代表采样盘口，成交与后续走势未知。观察用途「${purpose}」。`,
+        { source: book.source, source_time_us: book.source_time_us, observed_at_ms: book.observed_at_ms }, { kind: "complete" });
+    }
+    return null;
+  }),
   has_watch_work: define_operation("read", instant, (db, now) => !!db.prepare(`SELECT 1 FROM watches w
     WHERE (status='active' AND next_due_at<=?) OR (${invalid}) LIMIT 1`).get(now)),
   advance_watches: define_operation("write", z.undefined(), db => {
@@ -86,6 +122,10 @@ export function list_follow_up(db: DatabaseSync, session_ref: string) {
   return db.prepare(`SELECT e.id input_ref,e.seq,e.received_at received_at_ms,e.semantic_status,e.payload_json,
     m.id message_ref,m.status delivery,json_extract(m.content_json,'$.text') text,m.created_at queued_at_ms
     FROM conversation_scopes c JOIN inbox_events e ON c.id=e.scope_id JOIN outbox_messages m ON m.dedupe_key='follow:'||e.id
-    WHERE c.session_id=? AND e.source='core:follow' ORDER BY e.seq`).all(session_ref).map(({ payload_json, ...row }) =>
-      ({ ...row, event: JSON.parse(z.string().parse(payload_json)) }));
+    WHERE c.session_id=? AND e.source='core:follow' ORDER BY e.seq`).all(session_ref).map(row => {
+      const { payload_json, ...fields } = z.object({ input_ref: z.uuid(), seq: z.int(), received_at_ms: instant,
+        semantic_status: z.string(), payload_json: z.string(), message_ref: z.uuid(), delivery: z.string(),
+        text: z.string(), queued_at_ms: instant }).parse(row);
+      return { ...fields, event: JSON.parse(payload_json) };
+    });
 }

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
@@ -14,6 +15,44 @@ const claim = { claim: "整数位可能有现货承接", sources: [{ kind: "curr
   published_time: unknown, acquired_time: unknown, market: { kind: "market", venue: "Binance", instrument: "BTC",
     basis: "last", description: "现货" }, verification: { kind: "unverified", limitations: "缺少历史盘口" },
   assessments: [], dependents: [] };
+
+test("the standalone core samples an opt-in 08 book, fences the venue and never treats replay as live", async t => {
+  const f = await setup_for_tests(t);
+  f.core.child.kill("SIGTERM");
+  await f.core.finished;
+  const { createServer } = await import("node:http");
+  const { WebSocketServer } = await import("ws");
+  const { MarketFeed } = await import("../../src/adapters/exchanges/feed.js");
+  const server = createServer((request, response) => {
+    request.resume();
+    response.end(JSON.stringify({ coin: "BTC", time: Date.now() - 100,
+      levels: [[{ px: "59917.2999999999999999999", sz: "1" }], [{ px: "59919", sz: "2" }]] }));
+  });
+  const sockets = new WebSocketServer({ server });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  t.after(() => { for (const peer of sockets.clients) peer.terminate(); sockets.close(); server.close(); });
+  const feed = new MarketFeed("hyperliquid", { kind: "replay", port: address.port });
+  await using runtime = await start_session_runtime(f.db.location()!, { market: { feed, network: "replay" }, accounts: [] });
+  const { session_command } = await import("../../src/contracts/session.js");
+  const trigger = { kind: "btc_bid_below", exchange: "hyperliquid", network: "replay", price: "59917.3" };
+  for (const exchange of ["backpack", "hyperliquid"]) {
+    const command = session_command.parse(register({ ...f.draft, trigger: { ...trigger, exchange } }));
+    await runtime.record({ origin: { channel: "http" }, request_id: randomUUID(), now: Date.now(),
+      operation: { kind: "command", session_ref: f.session_ref, command } });
+  }
+  const stop = new AbortController();
+  const work = Promise.all([runtime.run_watches(stop.signal), runtime.sample_books(stop.signal)]);
+  try {
+    await wait_for_for_tests(() => f.db.prepare("SELECT 1 FROM inbox_events WHERE kind='watch'").get() !== undefined);
+  } finally { stop.abort(); await work; }
+  assert.equal(f.db.prepare("SELECT count(*) n FROM watches WHERE status='interrupted'").get()?.n, 1);
+  const trace = await runtime.history(f.session_ref);
+  assert.equal(trace?.follow_up.length, 1);
+  assert.match(String(trace?.follow_up[0]?.text), /回放.*59917\.2999999999999999999/u);
+});
 
 test("late registration and expired compaction owners cannot restore cancelled work or write twice", async t => {
   const f = await create_core_fixture_for_tests(t);
@@ -31,7 +70,8 @@ test("late registration and expired compaction owners cannot restore cancelled w
   };
   const confirmed = await command((await command(system)).approve);
   await command(register({ kind: "observation", system_version_ref: confirmed.version_ref,
-    scope: { kind: "session", session_ref }, condition: "价格", purpose: "复核", trigger: { kind: "mark_replay" } }));
+    scope: { kind: "session", session_ref }, purpose: "复核",
+    trigger: { kind: "mark_replay", signal: "btc_hour_reclaim_previous_utc_day_low" } }));
   using db = new DatabaseSync(f.db);
   const [pending] = registration_operations.list_pending_watches.run(db, undefined);
   assert.ok(pending);
@@ -117,7 +157,7 @@ async function setup_for_tests(t: TestContext) {
   const confirmed = await post(z.looseObject({}).parse(display.approve));
   const system_version_ref = z.uuid().parse(confirmed.version_ref);
   const draft = { kind: "observation", system_version_ref, scope: { kind: "session", session_ref },
-    condition: "下探收回", purpose: "讨论止盈", trigger: { kind: "mark_replay" } };
+    purpose: "讨论止盈", trigger: { kind: "mark_replay", signal: "btc_hour_reclaim_previous_utc_day_low" } };
   const db = new DatabaseSync(f.db, { readOnly: true });
   t.after(() => db.close());
   const watch = (id: string) => db.prepare("SELECT * FROM watches WHERE id=?").get(id);
@@ -131,7 +171,7 @@ test("core recovers an overdue timer and a review once without opening an order"
   const due_at_ms = Date.now() + 1200;
   const display = await post({ kind: "discussion_timer", proposal_ref, time_zone: "UTC", due_at_ms, purpose: "复议原安排" });
   const timer = await post(z.looseObject({}).parse(display.approve));
-  const review = { ...draft, trigger: { kind: "review", due_at_ms } };
+  const review = { ...draft, condition: "前低", trigger: { kind: "review", due_at_ms } };
   const cancelled = z.uuid().parse((await post(register(review))).watch_ref);
   const retained = z.uuid().parse((await post(register(review))).watch_ref);
   await wait_for_for_tests(() => watch(cancelled)?.status === "active");

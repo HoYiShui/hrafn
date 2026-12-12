@@ -94,7 +94,7 @@ function get_account_facts(db: DatabaseSync, account: AccountScope, request: Fac
       : missing(data.additional?.kind === "openOrders" ? "missing_source_time" : reason) });
 }
 
-function record_market(db: DatabaseSync, session_ref: string, sample: FactRequest["market"]) {
+export function record_market(db: DatabaseSync, session_ref: string, sample: FactRequest["market"]) {
   if (!sample) return unavailable("not_configured");
   if (sample.observed_at_ms == null || !sample.source_time_us) return unavailable(sample.reason);
   const name = `${sample.exchange}:${sample.network}:${sample.market}:depth`;

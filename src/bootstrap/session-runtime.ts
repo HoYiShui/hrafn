@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
+import { market_facts } from "../contracts/facts.js";
 import { create_mark_replay_reader } from "../context/mark.js";
 import type { read_grant_confirmation } from "../contracts/account-read.js";
 import type { z } from "zod";
@@ -69,6 +70,20 @@ export async function start_session_runtime(database: string, sources: FactSourc
   }
 
   const replay = create_mark_replay_reader();
+  const { get_session_facts, refresh_market } = create_fact_reader(db, sources, run_binding_work);
+  const market = sources.market;
+  async function sample_books(signal: AbortSignal) {
+    while (!signal.aborted) {
+      const tickets = await db.execute("list_book_watches", undefined);
+      if (tickets.length) {
+        if (market) await refresh_market(signal);
+        if (signal.aborted) break;
+        const sample = market ? { ...market_facts.parse(market.feed.get()), network: market.network } : null;
+        await db.execute("record_book_sample", { tickets, sample });
+      }
+      await setTimeout(1000, undefined, { signal }).catch(() => {});
+    }
+  }
   return {
     run_binding_work,
     get_read_authorization: (account_ref: string, signal: AbortSignal) =>
@@ -79,9 +94,10 @@ export async function start_session_runtime(database: string, sources: FactSourc
       if (!await db.execute("is_active_session", session_ref, signal)) return null;
       return replay(session_ref, as_of_ms, input);
     },
-    get_session_facts: create_fact_reader(db, sources, run_binding_work),
+    get_session_facts,
     record: (request: SessionRequest, signal?: AbortSignal) => db.execute("record_session_command", request, signal),
     history: (session_ref: string, signal?: AbortSignal) => db.execute("get_session_history", session_ref, signal),
+    sample_books,
     async run_watches(signal: AbortSignal) {
       while (!signal.aborted) {
         await retry_database_while_busy(async () => {
@@ -91,7 +107,8 @@ export async function start_session_runtime(database: string, sources: FactSourc
             if (claim) await db.execute("commit_memory", claim);
           }
           for (const watch of await db.execute("list_pending_watches", undefined)) {
-            await db.execute("record_registration", { ...watch, now: Date.now() });
+            await db.execute("record_registration", { ...watch, now: Date.now(),
+              ...(market && { market: { exchange: market.feed.exchange, network: market.network } }) });
           }
         }, signal);
         await setTimeout(100, undefined, { signal }).catch(() => {});

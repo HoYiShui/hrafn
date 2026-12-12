@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { z } from "zod";
-import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
-import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id } from "./telegram-fixture.js";
+import { wait_for_for_tests } from "./core-fixture.js";
+import { topic_id } from "./telegram-fixture.js";
+
+import { watch_topic_for_tests } from "./watch-fixture.js";
 
 const first = Date.parse("2026-01-29T09:25:00+08:00");
 const second = Date.parse("2026-02-06T09:00:00+08:00");
@@ -35,28 +36,25 @@ function sample(as_of_ms: number, outside: string) {
 }
 
 test("one Topic retains both as-of views, reopens A9 without a client and accepts U10 and U11 only afterwards", async t => {
-  const tg = await create_telegram_fixture_for_tests(t);
-  const f = await create_core_fixture_for_tests(t);
-  const core = await f.start(tg.env);
-  using db = new DatabaseSync(f.db, { readOnly: true });
-  const message = (id: number, text: string) => tg.updates.push(telegram_message_for_tests(id, text, { thread: topic_id }));
-  message(1, "/session 趋势");
-  await wait_for_for_tests(() => tg.messages.size === 1);
-  const session_ref = z.uuid().parse(db.prepare("SELECT id FROM trading_sessions").get()?.id);
-  const path = `/v1/sessions/${session_ref}`;
-  const post = async (body: object) => {
-    const response = await f.api(path, { method: "POST", id: randomUUID(), body });
-    const result = z.looseObject({}).parse(await response.json());
-    assert.equal(response.status, 200, JSON.stringify(result));
-    return result;
-  };
-  const display = await post({ kind: "system_version", content: { trading_logic: "BTC 判断趋势，SOL 表达",
-    entry_exit_conditions: "下扫前低后在日内或两根日 K 内显著收回，讨论止盈", position_management: "分批讨论" } });
-  const { version_ref } = await post(z.looseObject({}).parse(display.approve));
+  const { tg, f, core, db, message, session_ref, path, post, version_ref } = await watch_topic_for_tests(t);
   message(2, `/watch ${JSON.stringify({ kind: "register_watch", args: { kind: "create", draft: { kind: "observation",
-    system_version_ref: version_ref, scope: { kind: "session", session_ref }, purpose: "复核止盈", condition: "前低下探后收回",
-    trigger: { kind: "mark_replay" } } } })}`);
+    system_version_ref: version_ref, scope: { kind: "session", session_ref }, purpose: "复核止盈",
+    trigger: { kind: "mark_replay", signal: "btc_hour_reclaim_previous_utc_day_low" } } } })}`);
   await wait_for_for_tests(() => db.prepare("SELECT status FROM watches").get()?.status === "active");
+  await wait_for_for_tests(() => [...tg.messages.values()].some(row => String(row.text).includes("BTC Mark 小时线下破并收回前一 UTC 日低点")));
+  const scope = { kind: "session", session_ref };
+  for (const condition of ["仅 SOL 日线放量", "只观察 ETH 大额清算"]) {
+    for (const trigger of [{ kind: "mark_replay" }, { kind: "mark_replay", signal: "btc_hour_reclaim_previous_utc_day_low" }]) {
+      const body = { kind: "register_watch", args: { kind: "create", draft: { kind: "observation", system_version_ref: version_ref,
+        scope, purpose: "独立观察", condition, trigger } } };
+      const response = await f.api(path, { method: "POST", id: randomUUID(), body });
+      assert.equal(response.status, 400);
+    }
+    await post({ kind: "register_watch", args: { kind: "create", draft: { kind: "observation", system_version_ref: version_ref,
+      scope, purpose: "独立观察", condition, trigger: { kind: "unsupported", source: condition } } } });
+  }
+  await wait_for_for_tests(() => !db.prepare("SELECT 1 FROM watches WHERE status='pending'").get());
+  assert.equal(db.prepare("SELECT count(*) n FROM watches WHERE status='interrupted'").get()?.n, 2);
   const snapshots = [];
   for (const cutoff of [first, second]) {
     const base = await post(sample(cutoff, "1"));

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { refuse_session_command, type SessionInput, type SessionResult } from "../contracts/session.js";
-import { instant, observation, type ObservationDraft, type WatchCommand } from "../contracts/watch.js";
+import { instant, mark_scope, mark_signal, observation, type ObservationDraft, type WatchCommand } from "../contracts/watch.js";
 import { define_operation } from "../store/db-operation.js";
 
 export const applicable = `EXISTS (SELECT 1 FROM trading_sessions s
@@ -10,7 +10,10 @@ export const applicable = `EXISTS (SELECT 1 FROM trading_sessions s
   JOIN system_versions v ON v.system_id=s.system_id AND v.id=w.pinned_version_id
   JOIN proposal_items a ON a.id=v.approval_item_id AND a.kind='system_version' AND a.status='completed'
   LEFT JOIN trading_episodes e ON e.id=w.episode_id AND e.session_id=s.id AND e.status='ongoing'
-  WHERE s.id=w.session_id AND s.status='active' AND s.system_id=w.system_id AND
+  WHERE s.id=w.session_id AND s.status='active' AND s.system_id=w.system_id
+    AND (json_extract(w.intent_json,'$.trigger.kind') IS NOT 'mark_replay' OR
+      (json_extract(w.intent_json,'$.trigger.signal') IS '${mark_signal}'
+        AND json_type(w.intent_json,'$.condition') IS NULL)) AND
     ((w.episode_id IS NULL AND s.default_version_id=v.id AND json_extract(w.scope_json,'$.session_ref')=s.id)
       OR (e.pinned_version_id=v.id AND json_extract(w.scope_json,'$.episode_refs[0]')=e.id))
     AND (w.kind='observation' OR EXISTS (SELECT 1 FROM proposal_items i
@@ -38,7 +41,8 @@ export function create_observation(db: DatabaseSync, input: SessionInput, draft:
     registration_json,capability_status,status,schema_version,created_at)
     VALUES (?,?,?,?,?,'observation',?,?,?,'unverified','pending',1,?)`).run(ref, input.session_ref, input.system_ref,
       draft.system_version_ref, draft.scope.kind === "session" ? null : draft.scope.episode_refs[0], JSON.stringify(draft),
-      JSON.stringify(draft.scope), JSON.stringify({ input_ref: input.input_ref, registration: "pending" }), input.now);
+      JSON.stringify(draft.scope), JSON.stringify({ input_ref: input.input_ref, registration: "pending",
+        detail: draft.trigger.kind === "mark_replay" ? mark_scope : undefined }), input.now);
   if (!db.prepare(`SELECT 1 FROM watches w WHERE id=? AND ${applicable}`).get(ref)) throw new Error("Inapplicable watch");
   for (const source of new Set(draft.basis?.map(entry => entry.record_ref))) {
     db.prepare(`INSERT INTO context_links (id,source_record_id,relation,target_watch_id,created_at) VALUES (?,?,'depends_on',?,?)`)
@@ -50,7 +54,10 @@ export function create_observation(db: DatabaseSync, input: SessionInput, draft:
 export function list_watches(db: DatabaseSync, session_ref: string) {
   return db.prepare(`SELECT id watch_ref,kind,status,revision,trigger_generation,next_due_at due_at_ms,
     pinned_version_id system_version_ref,capability_status,json_extract(intent_json,'$.purpose') purpose,
-    json_extract(intent_json,'$.trigger.kind') trigger,json_extract(registration_json,'$.detail') detail,
+    json_extract(intent_json,'$.trigger.kind') trigger,json_extract(intent_json,'$.trigger.signal') signal,
+    json_extract(intent_json,'$.condition') condition,json_extract(intent_json,'$.trigger.source') missing_source,
+    json_extract(intent_json,'$.trigger.price') price,json_extract(intent_json,'$.trigger.exchange') exchange,
+    json_extract(intent_json,'$.trigger.network') network,timezone time_zone,json_extract(registration_json,'$.detail') detail,
     json_extract(registration_json,'$.registration') registration FROM watches WHERE session_id=? ORDER BY rowid`).all(session_ref);
 }
 
@@ -62,12 +69,13 @@ export function apply_watch_command(db: DatabaseSync, input: SessionInput, comma
   }
   if (command.kind === "register_watch" && command.args.kind === "existing") {
     const { watch_ref } = command.args;
-    const watch = db.prepare(`SELECT status,revision,kind FROM watches w WHERE id=? AND session_id=?
+    const watch = db.prepare(`SELECT status,revision,kind,json_extract(registration_json,'$.detail') detail
+      FROM watches w WHERE id=? AND session_id=?
       AND finished_at IS NULL AND ${applicable}`).get(watch_ref, input.session_ref);
     if (!watch) return invalid();
     const revision = z.int().parse(watch.revision);
     if (watch.status === "active") return { state: "registered", watch_ref, revision, registration: "registered",
-      text: `原安排 ${watch_ref} 仍有效，未改变条件或时刻。` };
+      text: `原安排 ${watch_ref} 仍有效，未改变条件或时刻。${watch.detail ?? ""}` };
     if (watch.kind !== "observation" || watch.status !== "interrupted") return invalid();
     const retry = db.prepare(`UPDATE watches SET revision=revision+1,status='pending',capability_status='unverified',
       registration_json=? WHERE id=? AND revision=? AND status='interrupted'`)
@@ -92,7 +100,7 @@ export function apply_watch_command(db: DatabaseSync, input: SessionInput, comma
   const watch_ref = create_observation(db, input, args.draft);
   return { state: "registered", watch_ref, revision: 1, registration: "pending",
     ...("expected_revision" in args && { previous_watch_ref: args.watch_ref, previous_revision: args.expected_revision + 1 }),
-    text: `观察 ${watch_ref} 待注册。用 /watches 查看结果。回放和定期复查不提供实时监测。` };
+    text: `观察 ${watch_ref} 待注册。用 /watches 查看结果。${args.draft.trigger.kind === "mark_replay" ? mark_scope : "未确认注册前不保证监测"}。` };
 }
 
 export function dismiss_stale_events(db: DatabaseSync, watch_ref: string, now: number) {
@@ -105,14 +113,21 @@ const pending = z.object({ watch_ref: z.uuid(), revision: z.int(), intent_json: 
 export const registration_operations = {
   list_pending_watches: define_operation("read", z.undefined(), db => db.prepare(`SELECT id watch_ref,revision,intent_json,created_at
     FROM watches WHERE status='pending' AND kind='observation' ORDER BY rowid LIMIT 32`).all().map(row => pending.parse(row))),
-  record_registration: define_operation("write", pending.extend({ now: instant }), (db, args) => {
-    const { trigger } = observation.parse(JSON.parse(args.intent_json));
+  record_registration: define_operation("write", pending.extend({ now: instant,
+    market: z.object({ exchange: z.string(), network: z.string() }).optional() }), (db, args) => {
+    const parsed = observation.safeParse(JSON.parse(args.intent_json));
+    if (!parsed.success) return false;
+    const { trigger } = parsed.data;
     const review = trigger.kind === "review";
-    const registration = trigger.kind === "unsupported" ? "unsupported" : review && trigger.due_at_ms < args.created_at
-      ? "failed" : "registered";
+    const book = trigger.kind === "btc_bid_below";
+    const unsupported = trigger.kind === "unsupported" || (book && (trigger.exchange !== args.market?.exchange
+      || trigger.network !== args.market.network));
+    const registration = unsupported ? "unsupported" : review && trigger.due_at_ms < args.created_at ? "failed" : "registered";
     const ok = registration === "registered";
-    const detail = ok ? review ? "仅定期复查，不获取行情" : "仅合成 Mark 回放，无实时监测"
-      : registration === "failed" ? "注册失败，时间早于创建，请替换" : "缺少来源，无法监测";
+    const detail = trigger.kind === "unsupported" ? `缺少来源「${trigger.source}」，无法监测`
+      : unsupported ? "配置与盘口来源不符，无法监测" : !ok ? "注册失败，时间早于创建，请替换"
+      : book ? `${trigger.exchange} ${trigger.network} BTC 买一价低于 ${trigger.price}，等待有效采样`
+      : review ? "仅定期复查，不获取行情" : mark_scope;
     return db.prepare(`UPDATE watches AS w SET revision=revision+1,status=?,capability_status=?,next_due_at=?,
       registration_json=json_set(registration_json,'$.registration',?,'$.detail',?)
       WHERE id=? AND revision=? AND status='pending' AND intent_json=? AND ${applicable}`)

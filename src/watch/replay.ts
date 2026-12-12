@@ -43,15 +43,16 @@ export function replay_session_mark(db: DatabaseSync, input: SessionInput, repla
   if (hour.kind === "known" && prior.kind === "known" && reclaim.kind === "known" && reclaim.value) {
     const bar = hour.value;
     const matching = db.prepare(`SELECT * FROM watches w WHERE session_id=? AND status='active' AND kind='observation'
-      AND json_extract(intent_json,'$.trigger.kind')='mark_replay' AND ${applicable} AND NOT EXISTS (
+      AND json_extract(intent_json,'$.trigger.kind')='mark_replay'
+      AND ${applicable} AND NOT EXISTS (
         SELECT 1 FROM inbox_events e WHERE e.source='core:follow' AND json_extract(e.payload_json,'$.watch_ref')=w.id
           AND json_extract(e.payload_json,'$.close_at_ms')>=?)`).all(session_ref, bar.close_at_ms);
     for (const row of matching) {
       const watch = watch_row.parse(row);
-      const { purpose, condition } = observation.parse(JSON.parse(watch.intent_json));
+      const { purpose } = observation.parse(JSON.parse(watch.intent_json));
       const notice = [`历史合成回放，非实时监测。Backpack BTC Mark 小时线，截至 ${new Date(snapshot.as_of_ms).toISOString()}。`,
         `低点 ${bar.low}，收盘 ${bar.close}，较低点回升 ${bar.rebound_percent}%，收回前一 UTC 日低点 ${prior.value.low}。`,
-        `对照「${condition}」，下探收回是部分迹象。是否${purpose}？`,
+        `小时线下破后收回，仅为部分迹象。观察用途「${purpose}」。是否继续讨论？`,
         "日线尚未确认，关键流动性位置待核实。成交量、主动买入、盘口、清算及 ADL 未知。"].join("\n");
       trigger_watch(db, watch, now, notice, { source: { record_ref, revision: 1 }, as_of_ms: snapshot.as_of_ms,
         close_at_ms: bar.close_at_ms, acquired_at_ms: bar.visible_at_ms, monitoring: false }, { kind: "continue", due: null });

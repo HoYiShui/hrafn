@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { source_version } from "./facts.js";
+import { decimal, source_version } from "./facts.js";
 
 export const note = z.string().min(1).max(300).refine(value => value.isWellFormed() && !!value.trim()
   && !/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(value));
@@ -9,16 +9,23 @@ export const timer_intent = z.strictObject({ proposal_ref: z.uuid(), due_at_ms: 
   time_zone: note.refine(zone => {
     try { new Intl.DateTimeFormat("en", { timeZone: zone }); return true; } catch { return false; }
   }) });
+export const mark_signal = "btc_hour_reclaim_previous_utc_day_low";
 export const observation = z.strictObject({ kind: z.literal("observation"), system_version_ref: z.uuid(),
   scope: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("session"), session_ref: z.uuid() }),
     z.strictObject({ kind: z.literal("episodes"), episode_refs: z.tuple([z.uuid()]) })]),
-  condition: note, purpose: note, basis: z.array(source_version).min(1).max(16).optional(),
+  condition: note.optional(), purpose: note, basis: z.array(source_version).min(1).max(16).optional(),
   trigger: z.discriminatedUnion("kind", [
     z.strictObject({ kind: z.literal("review"), due_at_ms: instant, interval_ms: z.int().min(60_000).max(31_536_000_000).optional() }),
-    z.strictObject({ kind: z.literal("mark_replay") }),
+    z.strictObject({ kind: z.literal("mark_replay"), signal: z.literal(mark_signal) }),
+    z.strictObject({ kind: z.literal("btc_bid_below"), price: decimal.refine(price => !price.startsWith("-") && /[1-9]/.test(price)),
+      exchange: z.enum(["hyperliquid", "backpack"]), network: z.enum(["MAINNET", "TESTNET", "replay"]) }),
     z.strictObject({ kind: z.literal("unsupported"), source: note }),
   ]),
+}).refine(({ trigger, condition }) => {
+  if (trigger.kind === "review") return condition !== undefined;
+  return trigger.kind === "unsupported" || condition === undefined;
 });
+export const mark_scope = "仅合成回放，Backpack BTC Mark 小时线下破并收回前一 UTC 日低点，无实时监测";
 const cancellation = z.strictObject({ kind: z.literal("observation"), watch_ref: z.uuid(),
   expected_revision: z.int().positive(), reason: note });
 export const watch_command = z.discriminatedUnion("kind", [
