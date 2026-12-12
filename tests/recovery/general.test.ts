@@ -692,7 +692,8 @@ for (const phase of ["first", "retry", "continuation", "authorized restart"]) {
     telegram.updates.push(telegram_message_for_tests(91, "private follow-up"));
     await wait_for_for_tests(() => released, 9000);
     const next = await app.send("public");
-    await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM inbox_events WHERE id=? AND semantic_status='processed'").get(next), 9000);
+    await wait_for_for_tests(() => !!db.prepare(`SELECT 1 FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id
+      WHERE e.id=? AND e.semantic_status='processed' AND r.status='succeeded'`).get(next), 9000);
     const received = app.requests.slice(before).map(req => JSON.stringify(req.messages));
     const count = Number(authorized);
     assert.deepEqual(["private history", "private follow-up"].map(value => received.filter(body => body.includes(value)).length),
