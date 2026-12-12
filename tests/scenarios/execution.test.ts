@@ -1,0 +1,55 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { z } from "zod";
+import { run_transaction } from "../../src/store/db-connection.js";
+import { session_operations } from "../../src/tool_runtime/session.js";
+
+function approve_order_for_tests(db: DatabaseSync) {
+  db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
+  function record(operation: object) {
+    const receipt = run_transaction(db, "write", 1, undefined, () => session_operations.record_session_command.run(db, {
+      origin: { channel: "http" }, operation, request_id: randomUUID(), now: Date.now(),
+    }));
+    assert.equal(receipt.kind, "receipt");
+    return z.looseObject({ state: z.string(), session_ref: z.uuid() }).parse(JSON.parse(receipt.json).result);
+  }
+  const { session_ref } = record({ kind: "create", args: { name: "simulated" } });
+  const send = (command: unknown) => record({ kind: "command", session_ref, command });
+  const version = send(send({ kind: "system_version", content: { trading_logic: "synthetic",
+    entry_exit_conditions: "synthetic", position_management: "synthetic" } }).approve);
+  const binding = send(send({ kind: "account_bind", account_ref: "demo-empty" }).approve);
+  const binding_ref = z.uuid().parse(binding.binding_ref);
+  const intent = { action: "place", account_ref: "demo-empty", binding_ref, system_version_ref: version.version_ref,
+    market: "BTC", side: "buy", position_effect: "increase", quantity: { kind: "absolute", unit: "base", quantity: "1" },
+    method: { kind: "market" }, protections: [], account_impact: "synthetic" };
+  const approval = send(send({ kind: "order", items: [intent] }).approve);
+  assert.equal(approval.state, "approved");
+  const [item_ref] = z.tuple([z.uuid()]).parse(approval.item_refs);
+  const withdraw = () => send({ kind: "record_order_confirmation", args: {
+    view_ref: approval.view_ref, item_refs: [item_ref], decision: "defer" } });
+  const unbind = () => send(send({ kind: "account_unbind", binding_ref }).approve);
+  return { session_ref, binding_ref, item_ref, withdraw, unbind };
+}
+
+for (const action of ["withdraw", "unbind"] as const) {
+  test(`${action} cancels claimed work and its unsent prepared request`, () => {
+    using db = new DatabaseSync(":memory:");
+    const order = approve_order_for_tests(db);
+    const calculation = randomUUID();
+    const now = Date.now();
+    db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,revision,content_json,schema_version,created_at)
+      VALUES (?,'calculation',?,'demo-empty','{}','core',1,'{}',1,?)`).run(calculation, order.session_ref, now);
+    db.prepare(`UPDATE jobs SET status='running',claim_generation=1,lease_owner=?,lease_expires_at=? WHERE kind='submit_order'`)
+      .run(randomUUID(), now + 5000);
+    db.prepare(`INSERT INTO order_attempts (id,item_id,account_id,session_id,binding_id,client_order_id,operation_key,
+      request_json,calculation_record_id,status,schema_version,created_at) VALUES (?,?,'demo-empty',?,?,'synthetic-test',
+      'place','{}',?,'prepared',1,?)`).run(randomUUID(), order.item_ref, order.session_ref, order.binding_ref, calculation, now);
+    assert.equal(order[action]().state, action === "withdraw" ? "deferred" : "closing");
+    assert.equal(db.prepare("SELECT status FROM jobs WHERE kind='submit_order'").get()?.status, "cancelled");
+    assert.equal(db.prepare("SELECT status FROM order_attempts WHERE sent_at IS NULL AND revision=2").get()?.status, "failed");
+    assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+  });
+}

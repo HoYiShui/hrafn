@@ -192,13 +192,15 @@ function get_retained_order_availability(db: DatabaseSync, input: SessionInput,
   }
 }
 
-function has_order_attempt(db: DatabaseSync, item_ref: string) {
-  return !!db.prepare("SELECT 1 FROM order_attempts WHERE item_id=?").get(item_ref);
+function has_started_submission(db: DatabaseSync, item_ref: string) {
+  return !!db.prepare("SELECT 1 FROM order_attempts WHERE item_id=? AND status<>'prepared'").get(item_ref);
 }
 
-function cancel_order_job(db: DatabaseSync, item_ref: string, now: number) {
-  db.prepare(`UPDATE jobs SET status='cancelled',finished_at=max(created_at,?) WHERE item_id=? AND kind='submit_order' AND status='queued'`)
-    .run(now, item_ref);
+export function cancel_order_job(db: DatabaseSync, item_ref: string, now: number) {
+  db.prepare(`UPDATE order_attempts SET status='failed',revision=revision+1,finished_at=max(created_at,?)
+    WHERE item_id=? AND status='prepared'`).run(now, item_ref);
+  db.prepare(`UPDATE jobs SET status='cancelled',finished_at=max(created_at,?),lease_owner=NULL,lease_expires_at=NULL
+    WHERE item_id=? AND kind='submit_order' AND status IN ('queued','running')`).run(now, item_ref);
 }
 
 function update_order_proposal_status(db: DatabaseSync, proposal_ref: string, view_ref: string) {
@@ -219,7 +221,7 @@ export function replace_order_proposal_items(db: DatabaseSync, input: SessionInp
   }
   const retained = new Set(retained_item_refs);
   const affected = view.items.filter(item => !retained.has(item.item_ref));
-  if (affected.some(item => !["proposed", "deferred", "approved"].includes(item.status) || has_order_attempt(db, item.item_ref))) {
+  if (affected.some(item => !["proposed", "deferred", "approved"].includes(item.status) || has_started_submission(db, item.item_ref))) {
     return refuse_session_command("item_not_applicable", "已拒绝或进入发送流程的项不能修改。已发订单须另行确认撤单。");
   }
   const groups = replacements.map(group => ({ ...group,
@@ -260,7 +262,7 @@ export function record_order_confirmation(db: DatabaseSync, input: SessionInput,
     ?? (decision === "approve" && items.some(item => item.status === "deferred" && item.approval_decision_id !== null)
       ? refuse_session_command("needs_new_item", "先前批准的待办已取消。若要继续，请生成替换项并从新展示确认。") : undefined)
     ?? (items.some(item => !["proposed", "deferred", "approved"].includes(item.status)
-      || (decision === "approve" ? item.approval_decision_id !== null : has_order_attempt(db, item.item_ref)))
+      || (decision === "approve" ? item.approval_decision_id !== null : has_started_submission(db, item.item_ref)))
       ? refuse_session_command("already_decided", "所选项已处理或已进入发送流程，请重新选择。") : undefined)
     ?? (decision === "approve" && items.some(item => !has_current_order_basis(db, input, item)
       || view.actionable_item_refs?.includes(item.item_ref) === false)
@@ -291,6 +293,6 @@ export function record_order_confirmation(db: DatabaseSync, input: SessionInput,
 export function invalidate_orders_for_unbinding(db: DatabaseSync, binding_ref: string, session_ref: string, now: number) {
   const rows = db.prepare(`UPDATE proposal_items SET status='failed',execution_json='{"reason":"binding_closed"}'
     WHERE session_id=? AND kind='order' AND status='approved' AND json_extract(intent_json,'$.binding_ref')=?
-      AND NOT EXISTS (SELECT 1 FROM order_attempts a WHERE a.item_id=proposal_items.id) RETURNING id`).all(session_ref, binding_ref);
+      AND NOT EXISTS (SELECT 1 FROM order_attempts a WHERE a.item_id=proposal_items.id AND a.status<>'prepared') RETURNING id`).all(session_ref, binding_ref);
   for (const row of rows) cancel_order_job(db, z.uuid().parse(row.id), now);
 }
