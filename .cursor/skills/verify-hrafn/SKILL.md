@@ -1,6 +1,6 @@
 ---
 name: verify-hrafn
-description: 验证 Hrafn 05 的调试 CLI。本地检查 inspect、send、receipt、health 和 health-pin 的鉴权、持久化、故障恢复及脱敏输出时使用。
+description: 在隔离工作树验证已合入的 Hrafn 调试 CLI，包括 inspect、send、receipt、health、health-pin、result、facts、account-read 和 mark-at。
 ---
 
 # 验证 Hrafn 调试 CLI
@@ -14,11 +14,11 @@ MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- pnpm install --offline --f
 MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NODE_V8_COVERAGE TSX_DISABLE_CACHE=1 .cursor/skills/verify-hrafn/verify doctor
 ```
 
-入口用 Node.js 和 tsx 从空库启动 `src/bootstrap/main.ts --roles=core`，再运行 `src/cli/main.ts`。每次启动独立 core，使用系统分配的回环端口和临时令牌。应用子进程只接收脚本列出的环境变量，无需 `.env`。收到 `core_ready` 并通过鉴权 `health` 后才开始验证。
+入口用 Node.js 和 tsx 从空库启动 `src/bootstrap/main.ts --roles=core`，再运行 `src/cli/main.ts`。诊断使用独立 core、临时令牌和系统分配的回环端口。收到 `core_ready` 并通过 `health` 诊断后才驱动场景。进程只接收验证脚本和回放夹具明确设置的环境变量。保留 `.env` 原样，所有服务地址使用回环。
 
 ## Doctor
 
-先执行 `verify doctor`，再排查其他故障。它用当前工作树的入口验证 `health` 退出 0、`core=ready`、Telegram 关闭且 Outbox 为空。错误令牌须退出 8，返回 `UNAUTHORIZED`。诊断仅查询新实例。
+先执行 `verify doctor`，再排查其他故障。`health` 应退出 0、`core=ready`、Telegram 关闭且 Outbox 为空。缺少令牌退出 7，返回 `API_CONFIG`。错误令牌退出 8，返回 `UNAUTHORIZED`。诊断仅查询新实例。若完整验证失败，先确认末行的临时资源清理结果，再复跑诊断。
 
 ## Drive
 
@@ -26,7 +26,7 @@ MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NOD
 MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NODE_V8_COVERAGE TSX_DISABLE_CACHE=1 .cursor/skills/verify-hrafn/verify
 ```
 
-[功能地图](features/README.md)列出五条用户路径。HTTP 场景通过真实 CLI 驱动自己的 core，并用隔离库中已提交的 General Inbox 事件核对完整回执，包括重放和重启后的回执。`inspect` 回放要求指定的 14 项场景全部通过，`health-pin` 精确运行指定的一项本机 Telegram 场景。回放中出现跳过、取消或待办即失败。使用合成输入和临时库。
+[功能地图](features/README.md)列出九条用户路径。默认运行驱动隔离 core 和真实 CLI，并回放本机模型、Telegram 及交易所替身。使用合成账户和临时库。`mark-at` 的直接检查无需 core 或 API 配置。回放按场景名称和通过数核对结果。任一场景缺失、失败、跳过或取消时，入口退出 1。
 
 ## Evidence
 
