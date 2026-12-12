@@ -1,0 +1,149 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import type { Socket } from "node:net";
+import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { WebSocketServer, type WebSocket } from "ws";
+import { MarketFeed } from "../../src/adapters/exchanges/feed.js";
+import { read_exchange } from "../../src/adapters/exchanges/transport.js";
+
+async function loopback(t: TestContext) {
+  const server = createServer();
+  const sockets = new Set<Socket>();
+  server.on("connection", socket => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  t.after(() => {
+    for (const socket of sockets) socket.destroy();
+    server.close();
+  });
+  return { server, target: { kind: "replay" as const, port: address.port } };
+}
+
+const market = { kind: "market", exchange: "hyperliquid" } as const;
+
+test("one HTTP deadline covers headers and trickling body, cancellation reaches the peer, failures never retry", async t => {
+  const { server, target } = await loopback(t);
+  let requests = 0, closed = 0;
+  const received = Promise.withResolvers<void>();
+  server.on("request", (req, res) => {
+    assert.equal(req.url, "/info");
+    assert.equal(req.method, "POST");
+    requests++;
+    req.resume();
+    if (requests === 1) { res.writeHead(503).end(); return; }
+    if (requests === 2) { res.writeHead(307, { location: "/other" }).end(); return; }
+    const timer = setInterval(() => { if (requests !== 3) res.write(" "); }, 15);
+    if (requests === 5) { res.write("{"); received.resolve(); }
+    res.on("close", () => { clearInterval(timer); closed++; });
+  });
+  const call = (signal: AbortSignal) => read_exchange(target, market, signal);
+  await assert.rejects(call(AbortSignal.abort()));
+  assert.equal(requests, 0);
+  for (let i = 0; i < 2; i++) await assert.rejects(call(AbortSignal.timeout(1000)), /status/);
+  for (let i = 0; i < 2; i++) {
+    const before = performance.now();
+    await assert.rejects(call(AbortSignal.timeout(150)));
+    assert.ok(performance.now() - before < 700);
+  }
+  const controller = new AbortController();
+  const pending = call(controller.signal);
+  await received.promise;
+  controller.abort();
+  await assert.rejects(pending);
+  await delay(100);
+  assert.deepEqual({ requests, closed }, { requests: 5, closed: 3 });
+});
+
+test("a cancelled or stalled WebSocket upgrade cannot subscribe or start a late REST read", async t => {
+  const { server, target } = await loopback(t);
+  let upgrades = 0, requests = 0;
+  server.on("upgrade", () => { upgrades++; });
+  server.on("request", () => { requests++; });
+  const feed = new MarketFeed("hyperliquid", target);
+  t.after(() => feed.stop());
+  await feed.connect(AbortSignal.abort());
+  assert.equal(upgrades, 0);
+  const controller = new AbortController();
+  const dialing = feed.connect(controller.signal);
+  await once(server, "upgrade");
+  controller.abort();
+  await dialing;
+  await feed.connect(AbortSignal.timeout(150));
+  await delay(80);
+  assert.deepEqual({ upgrades, requests }, { upgrades: 2, requests: 0 });
+  assert.equal(feed.get().status, "unknown");
+});
+
+const precise = "1.123456789012345678901234567890123456789000";
+function snapshot(time: number, price: string) {
+  return `{"coin":"BTC","time":${time},"levels":[[{"px":${price},"sz":0.0100}],[{"px":"5","sz":"2"}]]}`;
+}
+
+async function wait_until(condition: () => boolean) {
+  for (let i = 0; i < 500; i++) {
+    if (condition()) return;
+    await delay(5);
+  }
+  assert.fail("loopback event not received");
+}
+
+test("five interrupted feeds recover the newest snapshot after 1000 out-of-order and repeated messages each", async t => {
+  const { server, target } = await loopback(t);
+  const wss = new WebSocketServer({ server });
+  const peers: WebSocket[] = [];
+  const results: number[] = [];
+  const now = Date.now() - 5000;
+  let requests = 0;
+  wss.on("connection", peer => peer.on("message", data => {
+    assert.deepEqual(JSON.parse(data.toString()), { method: "subscribe", subscription: { type: "l2Book", coin: "BTC" } });
+    peers.push(peer);
+  }));
+  server.on("request", (req, res) => {
+    req.resume();
+    requests++;
+    res.end(snapshot(now, "2"));
+  });
+  for (let round = 0; round < 5; round++) {
+    let frames = 0, obsolete = 0, loss = 0, recovered = 0;
+    const feed = new MarketFeed("hyperliquid", target, () => {
+      frames++;
+      const view = feed.get();
+      if (view.status === "current" && view.source_time_us !== String(now + 1) + "000") obsolete++;
+      if (view.status === "current" && (view.quote?.bid.price !== precise || view.quote.bid.quantity !== "0.0100")) loss++;
+      if (view.status === "current" && !recovered) recovered = performance.now();
+    });
+    t.after(() => feed.stop());
+    await feed.connect(AbortSignal.timeout(2000));
+    await wait_until(() => peers.length === round * 2 + 1);
+    assert.equal(feed.get().quote?.bid.price, "2");
+    const start = performance.now();
+    peers.at(-1)!.terminate();
+    await wait_until(() => feed.get().status === "stale");
+    await feed.connect(AbortSignal.timeout(2000));
+    await wait_until(() => peers.length === round * 2 + 2);
+    assert.equal(feed.get().status, "stale");
+    const peer = peers.at(-1)!;
+    for (let i = 1; i <= 1000; i++) {
+      const data = i === 999 ? snapshot(now + 1, precise) : i % 5 === 0 ? snapshot(now, "2") : snapshot(now - i, "3");
+      peer.send(`{"channel":"l2Book","data":${data}}`);
+    }
+    await wait_until(() => frames === 1000);
+    assert.equal(feed.get().quote?.bid.price, precise);
+    assert.ok(recovered > start);
+    assert.deepEqual({ obsolete, loss }, { obsolete: 0, loss: 0 });
+    results.push(recovered - start);
+    t.diagnostic(JSON.stringify({ round, frames, obsolete, loss, recovery_ms: recovered - start }));
+    feed.stop();
+    assert.equal(feed.get().status, "stale");
+  }
+  assert.deepEqual({ requests, subscriptions: peers.length }, { requests: 10, subscriptions: 10 });
+  const [min, , median, , max] = results.sort((a, b) => a - b);
+  t.diagnostic(JSON.stringify({ min, median, max }));
+});
