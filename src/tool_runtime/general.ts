@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { api_principal, user_message } from "../adapters/http/protocol.js";
 import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
-import { get_pending_general_batch } from "../agent/loop.js";
+import { get_pending_tool_batch } from "../agent/loop.js";
 import { completion_result, general_access, general_request, general_work, health_result, tool_receipt,
   type GeneralRequest } from "../contracts/general.js";
 import { health_operations } from "../delivery/health.js";
@@ -59,7 +59,7 @@ function get_general_access(db: DatabaseSync, args: z.infer<typeof access_reques
   const allowed = input_ref !== null && !!get_authorized_target(db, args, work, input_ref, current?.run_id === null ? null : work.run_ref);
   const receipts = [];
   if (allowed && current?.status === "succeeded") {
-    const batch = get_pending_general_batch(db, claim);
+    const batch = get_pending_tool_batch(db, claim);
     if (batch.input.active_input_ref !== input_ref) throw new Error("Unbound tool batch");
     for (const call of batch.tools) {
       if (call.status !== "succeeded") continue;
@@ -76,7 +76,7 @@ function get_general_access(db: DatabaseSync, args: z.infer<typeof access_reques
 function verify_invocation(db: DatabaseSync, args: Invocation) {
   const { host, args: input, tool_name } = args.request;
   const { claim, now } = verify_general_work(db, host);
-  const batch = get_pending_general_batch(db, claim);
+  const batch = get_pending_tool_batch(db, claim);
   const call = batch.tools.find(tool => tool.tool_call_ref === host.tool_call_ref);
   const json = JSON.stringify(input);
   if (!call || batch.input.active_input_ref !== host.input_ref || batch.model_call_ref !== host.model_call_ref

@@ -3,6 +3,7 @@ import { setTimeout } from "node:timers/promises";
 import { loopback } from "../adapters/http/protocol.js";
 import { create_messages_client } from "../adapters/llm/messages.js";
 import { advance_run, type ModelStep, type RunStepper } from "../agent/loop.js";
+import { session_access_response, session_receipt, session_request } from "../contracts/conversation.js";
 import { general_access_response, general_request, tool_receipt } from "../contracts/general.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { open_database, retry_database_while_busy, type Database } from "../store/db.js";
@@ -13,9 +14,9 @@ type AgentConfig = Extract<RoleConfig, { kind: "agent" }>;
 const tool_timeout_ms = 4000;
 const busy_timeout_ms = 1000;
 
-function create_general_stepper(db: Database, config: AgentConfig, path: string, signal: AbortSignal) {
+function create_stepper(db: Database, config: AgentConfig, path: string, signal: AbortSignal) {
   const send = create_messages_client(config);
-  function post_to_core(path: "/v1/tools" | "/v1/general/access", request: object) {
+  function post_to_core(path: "/v1/tools" | "/v1/general/access" | "/v1/session/access", request: object) {
     return fetch(`http://${loopback}:${config.TOOL_RUNTIME_PORT}${path}`, {
       method: "POST", headers: { authorization: `Bearer ${config.TOOL_RUNTIME_TOKEN}`, "content-type": "application/json" },
       body: JSON.stringify(request), redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(tool_timeout_ms)]),
@@ -23,65 +24,64 @@ function create_general_stepper(db: Database, config: AgentConfig, path: string,
   }
   async function request_model(can_dispatch: () => boolean, claim: RunClaim, step: ModelStep) {
     if (step.model.provider !== "anthropic") throw new Error("Incompatible pending request");
-    const outcome = await send(step.model.request_json, signal, can_dispatch);
+    const outcome = await send(step.model.request_json, signal, can_dispatch, claim.scope.kind);
     if (outcome.kind === "reply") return outcome.reply;
     const retry = await db.execute("record_model_failure", { claim, model_call_ref: step.model_call_ref, status: outcome.kind });
     if (retry) throw new Error("Model request interrupted");
     return null;
   }
-  const stepper: Pick<RunStepper, "batch_size" | "resume_tools"> = {
-    batch_size: 1,
-    async resume_tools(claim, batch) {
-      for (const call of batch.tools) {
-        if (call.status === "succeeded" || call.status === "failed") continue;
-        if (Date.now() + tool_timeout_ms + busy_timeout_ms >= claim.lease_expires_at_ms) return "renew";
-        const request = general_request.parse({ kind: "general_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
-          host: { scope: claim.scope, run_ref: claim.run_ref, claim_generation: claim.claim_generation,
-            model_call_ref: batch.model_call_ref, input_ref: batch.input.active_input_ref, tool_call_ref: call.tool_call_ref } });
-        const response = await post_to_core("/v1/tools", request);
-        if (!response.ok) {
-          await response.body?.cancel();
-          if (response.status === 403 || response.status === 400) return "denied";
-          throw new Error("Tool request unavailable");
-        }
-        const receipt = tool_receipt.parse(await response.json());
-        if (receipt.tool_call_ref !== call.tool_call_ref || receipt.tool_name !== call.tool_name) {
-          throw new Error("Mismatched tool receipt");
-        }
-        if (receipt.tool_name === "record_general_input_processing") {
-          const outcome = receipt.outcome.kind === "accepted" ? receipt.outcome : receipt.outcome.result;
-          if (outcome.value.input_ref !== batch.input.active_input_ref) throw new Error("Mismatched tool input");
-        }
-      }
-    },
-  };
   return async function authorize_step({ scope, run_ref, claim_generation }: RunClaim): Promise<RunStepper> {
-    const response = await post_to_core("/v1/general/access", { scope, run_ref, claim_generation });
+    const response = await post_to_core(`/v1/${scope.kind}/access`, { scope, run_ref, claim_generation });
     if (!response.ok) {
       await response.body?.cancel();
-      throw new Error("General access unavailable");
+      throw new Error("Model access unavailable");
     }
-    const { core_instance, ...access } = general_access_response.parse(await response.json());
+    const schema = scope.kind === "session" ? session_access_response : general_access_response;
+    const { core_instance, ...access } = schema.parse(await response.json());
     const can_dispatch = () => is_core_instance_live(path, core_instance);
-    if (!can_dispatch()) throw new Error("General access expired");
+    if (!can_dispatch()) throw new Error("Model access expired");
     const dispatch = request_model.bind(null, can_dispatch);
-    return { ...stepper, model: { provider: "anthropic", model: config.LLM_MODEL, access },
-      request_model: dispatch, resume_model: dispatch };
+    return {
+      batch_size: 1, model: { provider: "anthropic", model: config.LLM_MODEL, access },
+      request_model: dispatch, resume_model: dispatch,
+      async resume_tools(claim, batch) {
+        for (const call of batch.tools) {
+          if (call.status === "succeeded" || call.status === "failed") continue;
+          if (!can_dispatch() || Date.now() + tool_timeout_ms + busy_timeout_ms >= claim.lease_expires_at_ms) return "renew";
+          const host = { scope, run_ref, claim_generation, model_call_ref: batch.model_call_ref,
+            input_ref: batch.input.active_input_ref, tool_call_ref: call.tool_call_ref };
+          const tool = { tool_name: call.tool_name, args: JSON.parse(call.args_json) };
+          const request = scope.kind === "session"
+            ? session_request.parse({ ...tool, kind: "session_tool", host: { ...host, core_instance } })
+            : general_request.parse({ ...tool, kind: "general_tool", host });
+          const result = await post_to_core("/v1/tools", request);
+          if (!result.ok) {
+            await result.body?.cancel();
+            if (!can_dispatch()) return "renew";
+            if (result.status === 403 || result.status === 400) return "denied";
+            throw new Error("Tool request unavailable");
+          }
+          const receipt = (scope.kind === "session" ? session_receipt : tool_receipt).parse(await result.json());
+          if (receipt.tool_call_ref !== call.tool_call_ref || receipt.tool_name !== call.tool_name) {
+            throw new Error("Mismatched tool receipt");
+          }
+          if (receipt.kind === "session_tool") {
+            if (receipt.input_ref !== host.input_ref) throw new Error("Mismatched Session input");
+          } else if (receipt.tool_name === "record_general_input_processing") {
+            const outcome = receipt.outcome.kind === "accepted" ? receipt.outcome : receipt.outcome.result;
+            if (outcome.value.input_ref !== host.input_ref) throw new Error("Mismatched tool input");
+          }
+        }
+      },
+    };
   };
 }
 
-async function run_general(db: Database, config: AgentConfig, path: string, signal: AbortSignal) {
-  const authorize_step = create_general_stepper(db, config, path, signal);
+async function run_conversations(db: Database, config: AgentConfig, path: string, signal: AbortSignal) {
+  const authorize_step = create_stepper(db, config, path, signal);
   const lease_ms = (config.LLM_TIMEOUT_MS ?? 30000) + tool_timeout_ms + 2 * busy_timeout_ms;
   const lease_owner = randomUUID();
-  while (!signal.aborted) {
-    const general = await db.execute("get_client_scope", "general", signal);
-    const ready = general && (await db.execute("scan_ready_scopes", undefined, signal)).some(id => id === general.id);
-    let claim = ready && await db.execute("claim_scope_work", { scope_ref: general.id, lease_owner, lease_ms }, signal);
-    if (!claim) {
-      await setTimeout(50, undefined, { signal });
-      continue;
-    }
+  async function consume(claim: RunClaim) {
     let delay = 500;
     while (!signal.aborted) {
       try {
@@ -95,10 +95,27 @@ async function run_general(db: Database, config: AgentConfig, path: string, sign
         delay = 100;
       } catch {
         if (signal.aborted || Date.now() + delay >= claim.lease_expires_at_ms) break;
-        await setTimeout(delay, undefined, { signal });
+        await setTimeout(delay, undefined, { signal }).catch(() => {});
         delay = Math.min(delay * 2, 2000);
       }
     }
+  }
+  const active = new Set<Promise<void>>();
+  try {
+    while (!signal.aborted) {
+      if (active.size >= 4) { await Promise.race(active); continue; }
+      const ready = await db.execute("scan_ready_scopes", undefined, signal);
+      for (const scope_ref of ready) {
+        const claim = await db.execute("claim_scope_work", { scope_ref, lease_owner, lease_ms }, signal);
+        if (!claim) continue;
+        const task = consume(claim).finally(() => active.delete(task));
+        active.add(task);
+        if (active.size >= 4) break;
+      }
+      await setTimeout(50, undefined, { signal });
+    }
+  } finally {
+    await Promise.allSettled(active);
   }
 }
 
@@ -116,7 +133,7 @@ export async function start_agent(config: AgentConfig): Promise<void> {
     const db = await open_database(path, { busy_timeout_ms });
     try {
       process.stdout.write(`${JSON.stringify({ kind: "agent_ready" })}\n`);
-      await retry_database_while_busy(() => run_general(db, config, path, shutdown.signal), shutdown.signal);
+      await retry_database_while_busy(() => run_conversations(db, config, path, shutdown.signal), shutdown.signal);
     } finally {
       await db.close();
     }

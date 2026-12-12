@@ -43,7 +43,8 @@ export const session_work = general_work.extend({ scope: z.strictObject({ kind: 
 const host = session_work.extend({ tool_call_ref: z.uuid(), model_call_ref: z.uuid(), input_ref: z.uuid(), core_instance: z.uuid() });
 const envelope = z.strictObject({ kind: z.literal("session_tool"), host });
 function command<N extends keyof typeof catalog>(name: N) {
-  return envelope.extend({ tool_name: z.literal(name), args: catalog[name][0] });
+  const args: (typeof catalog)[N][0] = catalog[name][0];
+  return envelope.extend({ tool_name: z.literal(name), args });
 }
 export const session_request = z.discriminatedUnion("tool_name", [
   command("build_session_context"), command("record_evidence"), command("record_memory"), command("register_watch"),

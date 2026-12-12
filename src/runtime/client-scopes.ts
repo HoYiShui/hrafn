@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { telegram_chat_id, telegram_target } from "../adapters/telegram/protocol.js";
 import { enqueue_message, outbox_status } from "../delivery/outbox-store.js";
-import { get_pending_text_notice } from "./session-text.js";
+import { get_failed_text_notice, get_pending_text_notice } from "./session-text.js";
 import { define_operation } from "../store/db-operation.js";
 import { scope_selector } from "../adapters/http/protocol.js";
 import { ingress_operations } from "./ingress.js";
@@ -40,7 +40,7 @@ export const client_scope_operations = {
     return delivery ? { ...receipt, delivery: reply_delivery.parse(delivery) } : receipt;
   }),
   get_client_result: define_operation("read", z.object({ event_ref: z.uuid(), scope_ref: z.string() }), (db, args) => {
-    const row = db.prepare(`SELECT e.semantic_status, r.status AS run_status, o.status, o.attempts, o.finished_at,
+    const row = db.prepare(`SELECT c.kind, e.semantic_status, r.status AS run_status, o.status, o.attempts, o.finished_at,
       json_extract(o.content_json,'$.text') AS text, json_extract(o.delivery_result_json,'$.kind') AS delivery,
       json_extract(e.processing_json,'$.outcome.kind') AS outcome
       FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND (c.kind='general'
@@ -58,7 +58,8 @@ export const client_scope_operations = {
         delivery: row.delivery === "api_available" ? { ...delivery, status: "available" as const } : delivery };
     }
     if (row.outcome === "no_reply") return { state: "no_reply" as const };
-    if (row.run_status === "failed") return { state: "failed" as const };
+    if (row.run_status === "failed") return { state: "failed" as const,
+      ...(row.kind === "session" && { notice: get_failed_text_notice(db, args.event_ref) }) };
     return row.semantic_status === "pending" ? { state: "pending" as const } : null;
   }),
   get_telegram_topic_scope: define_operation("read", telegram_target, (db, target) => {

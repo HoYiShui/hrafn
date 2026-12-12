@@ -42,7 +42,7 @@ export function record_evidence(db: DatabaseSync, input: SessionInput, args: Evi
   const { session_ref, now, input_ref } = input;
   const { content } = args;
   const denied = refuse_session_command("invalid_evidence", "来源、时点或依赖不能在本会话核实，请核对原始记录。未改写证据。");
-  const origin = db.prepare(`SELECT kind,received_at FROM inbox_events WHERE id=? AND scope_id=? AND seq=?
+  const origin = db.prepare(`SELECT kind,received_at,payload_json FROM inbox_events WHERE id=? AND scope_id=? AND seq=?
     AND semantic_status='pending' AND (kind='watch' OR (kind='user_message' AND principal_json IS NOT NULL))`)
     .get(input_ref, input.scope_ref, input.seq);
   if (!origin || [content.event_time, content.published_time, content.acquired_time].some(t => t.kind === "known" && t.at_ms > now)) return denied;
@@ -76,7 +76,9 @@ export function record_evidence(db: DatabaseSync, input: SessionInput, args: Evi
   const record_ref = randomUUID();
   const revision = correction?.kind === "replace" ? correction.expected_revision + 1 : 1;
   const source = origin.kind === "watch" ? "watch" : "user";
+  const original = JSON.parse(z.string().parse(origin.payload_json));
   const saved = { ...args, input_ref, source, received_at_ms: origin.received_at, verification_by: source,
+    ...(content.sources.some(s => s.kind === "current_input") && { original: source === "watch" ? original : original.text }),
     boundary: "来源陈述按原样保存，未独立核实。未知不等于反证。" };
   db.prepare(`INSERT INTO context_records (id,kind,session_id,supersedes_id,scope_json,source,revision,
     content_json,schema_version,observed_at,created_at) VALUES (?,?,?,?,?,?,?, ?,1,?,?)`)

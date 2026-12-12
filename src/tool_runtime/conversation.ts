@@ -1,0 +1,199 @@
+import { createHash } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
+import { z } from "zod";
+import { api_principal, user_message } from "../adapters/http/protocol.js";
+import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
+import { get_pending_tool_batch, type ToolBatch } from "../agent/loop.js";
+import { get_session_basis } from "../context/conversation.js";
+import { session_access, session_receipt, session_request, session_work, type SessionTool } from "../contracts/conversation.js";
+import { run_claim, verify_run_claim } from "../runtime/run_lifecycle.js";
+import { define_operation } from "../store/db-operation.js";
+import { current_follow_up } from "../watch/lifecycle.js";
+import { apply_session_tool, type SessionOrigin } from "./session-effects.js";
+
+const channels = z.strictObject({ api_enabled: z.boolean(), core_instance: z.uuid(),
+  telegram: z.strictObject({ source: z.string(), users: z.array(telegram_user_id), chats: z.array(z.string()) }).nullable() });
+const access_request = channels.extend({ work: session_work });
+const invocation = channels.extend({ request: session_request });
+type Work = z.infer<typeof session_work>;
+type Receipt = z.infer<typeof session_receipt>;
+type Invocation = z.infer<typeof invocation>;
+const topic_message = z.strictObject({ target: telegram_target, text: z.string().min(1).max(8192), reply_to: z.string().optional() });
+const principal = z.strictObject({ kind: z.literal("user"), id: z.string() });
+const session_row = z.object({ system_ref: z.uuid(), version_ref: z.uuid().nullable(), route_json: z.string(),
+  source: z.string(), kind: z.string(), seq: z.int(), principal_json: z.string().nullable(), payload_json: z.string(),
+  eligible: z.int(), owner_source: z.string(), owner_id: z.string().nullable() });
+
+function verify_work(db: DatabaseSync, { scope, run_ref, claim_generation }: Work) {
+  const row = db.prepare("SELECT lease_owner,lease_expires_at AS lease_expires_at_ms FROM agent_runs WHERE id=?").get(run_ref);
+  const claim = run_claim.parse({ ...row, scope, run_ref, claim_generation });
+  return { claim, now: verify_run_claim(db, claim) };
+}
+
+function get_origin(db: DatabaseSync, { api_enabled, telegram }: z.infer<typeof channels>, { scope }: Work,
+  input_ref: string, run: string | null, now: number): SessionOrigin | null {
+  const row = session_row.safeParse(db.prepare(`SELECT s.system_id system_ref,s.default_version_id version_ref,s.route_json,
+    e.source,e.kind,e.seq,e.principal_json,e.payload_json,owner.source owner_source,json_extract(owner.principal_json,'$.id') owner_id,
+    CASE WHEN e.kind='watch' THEN (${current_follow_up}) ELSE 1 END eligible
+    FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
+    JOIN trading_sessions s ON s.id=c.session_id AND s.status='active' JOIN trading_systems t ON t.id=s.system_id AND t.status<>'archived'
+    JOIN inbox_events owner ON owner.scope_id=c.id AND owner.seq=1
+    WHERE e.id=? AND e.scope_id=? AND s.id=? AND e.run_id IS ? AND (e.run_id IS NULL OR e.incorporated_checkpoint_id IS NOT NULL)`)
+    .get(now, input_ref, scope.scope_ref, scope.session_ref, run));
+  if (!row.success) return null;
+  const { source, kind, seq, principal_json, payload_json, route_json, system_ref, version_ref, owner_id, owner_source } = row.data;
+  const common = { seq, system_ref, version_ref, now, input_ref, session_ref: scope.session_ref, scope_ref: scope.scope_ref };
+  const watch = kind === "watch";
+  const payload = JSON.parse(payload_json);
+  const user = principal.safeParse(principal_json && JSON.parse(principal_json));
+  if (watch) {
+    if (source !== "core:follow" || principal_json !== null || row.data.eligible !== 1
+      || !db.prepare(`SELECT 1 FROM outbox_messages WHERE scope_id=? AND dedupe_key=? AND target_snapshot_json=?
+        AND operation='send' AND status<>'cancelled'`).get(scope.scope_ref, `follow:${input_ref}`, route_json)) return null;
+  } else if (kind !== "user_message" || !user.success) return null;
+  if (watch ? owner_source === "http" : source === "http") {
+    if (!api_enabled || (watch ? owner_id !== api_principal.id || JSON.parse(route_json).channel !== "http"
+      : user.data?.id !== api_principal.id || !user_message.safeParse(payload).success)) return null;
+    return { input: { ...common, channel: "http" }, target: { channel: "http" }, watch };
+  }
+  const id = watch ? owner_id : user.data?.id;
+  if (!telegram || (watch ? owner_source : source) !== telegram.source || !id || !telegram.users.includes(id)) return null;
+  const target = telegram_target.safeParse(JSON.parse(route_json));
+  if (!target.success || target.data.topic.kind !== "topic" || !telegram.chats.includes(target.data.chat_id)) return null;
+  if (!watch && (!topic_message.safeParse(payload).success || !isDeepStrictEqual(payload.target, target.data))) return null;
+  return { input: { ...common, channel: "telegram" }, target: target.data, watch };
+}
+
+function get_identity(request: SessionTool) {
+  const json = JSON.stringify(request.args);
+  const digest = createHash("sha256").update(json).digest("hex");
+  const { input_ref } = request.host;
+  const key = request.tool_name === "build_session_context" ? null : request.tool_name === "record_input_processing"
+    ? `session:${input_ref}` : `session:${input_ref}:${digest}`;
+  return { json, digest, key };
+}
+
+function receipt(request: SessionTool, outcome: unknown): Receipt {
+  const { tool_call_ref, input_ref } = request.host;
+  return session_receipt.parse({ schema_version: 1, kind: "session_tool", tool_name: request.tool_name, tool_call_ref, input_ref, outcome });
+}
+
+function lookup_call(db: DatabaseSync, request: SessionTool, step: string) {
+  const { host, tool_name } = request;
+  const { key, json, digest } = get_identity(request);
+  const row = db.prepare(`SELECT t.status,t.canonical_call_id,coalesce(c.result_json,t.result_json) result,t.error_json
+    FROM tool_calls t LEFT JOIN tool_calls c ON c.id=t.canonical_call_id
+    WHERE t.id=? AND t.host_call_id=t.id AND t.step_id=? AND t.model_call_id=? AND t.input_id=? AND t.tool_name=?
+      AND t.args_json=? AND t.args_digest=? AND t.claim_generation<=? AND
+      ((t.canonical_call_id IS NULL AND t.idempotency_key IS ?) OR (c.idempotency_key=? AND c.status='succeeded'
+        AND c.input_id=t.input_id AND c.args_json=t.args_json AND c.tool_name=t.tool_name AND c.canonical_call_id IS NULL))`)
+    .get(host.tool_call_ref, step, host.model_call_ref, host.input_ref, tool_name, json, digest, host.claim_generation, key, key);
+  if (!row) throw new Error("Invalid saved Session call");
+  if (row.status === "failed") return receipt(request, JSON.parse(z.string().parse(row.error_json)));
+  if (row.status !== "succeeded" && !row.canonical_call_id) return null;
+  const result = { kind: "accepted", value: JSON.parse(z.string().parse(row.result)) };
+  return receipt(request, row.canonical_call_id ? { kind: "duplicate", canonical_tool_call_ref: row.canonical_call_id, result } : result);
+}
+
+function recover_receipts(db: DatabaseSync, work: Work, batch: ToolBatch, core_instance: string) {
+  const receipts: Receipt[] = [];
+  for (const call of batch.tools) {
+    if (call.status !== "succeeded" && call.status !== "failed") continue;
+    const request = session_request.parse({ kind: "session_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
+      host: { ...work, core_instance, input_ref: batch.input.active_input_ref, tool_call_ref: call.tool_call_ref,
+        model_call_ref: batch.model_call_ref } });
+    const saved = lookup_call(db, request, batch.step_ref);
+    if (!saved) throw new Error("Missing tool result");
+    receipts.push(saved);
+  }
+  return receipts;
+}
+
+function get_session_access(db: DatabaseSync, args: z.infer<typeof access_request>) {
+  const { work } = args;
+  const { claim, now } = verify_work(db, work);
+  const open = db.prepare(`SELECT c.state_json,m.status FROM agent_steps s JOIN model_calls m ON m.step_id=s.id
+    JOIN checkpoints c ON c.id=m.input_checkpoint_id AND c.run_id=s.run_id WHERE s.run_id=? AND s.status='running'
+      AND m.provider='anthropic' ORDER BY c.sequence DESC LIMIT 1`).get(work.run_ref);
+  const pending = db.prepare(`SELECT id,run_id FROM inbox_events WHERE scope_id=? AND semantic_status='pending'
+    AND (run_id=? OR run_id IS NULL) ORDER BY seq LIMIT 1`).get(work.scope.scope_ref, work.run_ref);
+  const input_ref = open ? JSON.parse(String(open.state_json)).active_input_ref : pending?.id ?? null;
+  const run = open || pending?.run_id ? work.run_ref : null;
+  const allowed = !!input_ref && !!get_origin(db, args, work, input_ref, run, now);
+  const receipts = allowed && open?.status === "succeeded"
+    ? recover_receipts(db, work, get_pending_tool_batch(db, claim), args.core_instance) : [];
+  return session_access.parse({ ...work, kind: "session_access", schema_version: 1, input_ref, allowed,
+    visible_input_refs: input_ref ? [input_ref] : [], receipts });
+}
+
+function verify_invocation(db: DatabaseSync, args: Invocation) {
+  const { host, tool_name } = args.request;
+  if (host.core_instance !== args.core_instance) throw new Error("Expired core instance");
+  const { claim, now } = verify_work(db, host);
+  const batch = get_pending_tool_batch(db, claim);
+  const index = batch.tools.findIndex(t => t.tool_call_ref === host.tool_call_ref);
+  const call = batch.tools[index];
+  if (!call || batch.model_call_ref !== host.model_call_ref || batch.input.active_input_ref !== host.input_ref
+    || call.tool_name !== tool_name || call.args_json !== JSON.stringify(args.request.args)
+    || batch.tools.slice(0, index).some(t => t.status !== "succeeded" && t.status !== "failed")) throw new Error("Unbound Session tool");
+  const origin = get_origin(db, args, host, host.input_ref, host.run_ref, now);
+  if (!origin || (origin.watch && (tool_name === "record_clarification_resolution" ||
+    (args.request.tool_name === "record_input_processing" && args.request.args.kind === "blocking_clarification")))) {
+    throw new Error("Ineligible Session input");
+  }
+  return { claim, now, step: batch.step_ref, origin };
+}
+
+function register_session_tool(db: DatabaseSync, args: Invocation) {
+  const { request } = args;
+  const { host, tool_name } = request;
+  const { step, now } = verify_invocation(db, args);
+  const { key, json, digest } = get_identity(request);
+  if (db.prepare("SELECT 1 FROM tool_calls WHERE id=?").get(host.tool_call_ref)) {
+    lookup_call(db, request, step);
+    return null;
+  }
+  const original = db.prepare(`SELECT id,args_json,args_digest,input_id,status FROM tool_calls WHERE tool_name=? AND idempotency_key=?`)
+    .get(tool_name, key);
+  if (original && (original.args_json !== json || original.args_digest !== digest || original.input_id !== host.input_ref
+    || original.status !== "succeeded")) throw new Error("Conflicting Session effect");
+  db.prepare(`INSERT INTO tool_calls (id,step_id,model_call_id,input_id,host_call_id,tool_name,args_digest,args_json,
+    idempotency_key,canonical_call_id,status,claim_generation,schema_version,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,'running',?,1,?)`).run(host.tool_call_ref, step, host.model_call_ref, host.input_ref,
+      host.tool_call_ref, tool_name, digest, json, original ? null : key, original?.id ?? null, host.claim_generation, now);
+  return null;
+}
+
+function commit_session_tool(db: DatabaseSync, args: Invocation) {
+  const { request } = args;
+  const { host } = request;
+  const { step, origin, now, claim } = verify_invocation(db, args);
+  const saved = lookup_call(db, request, step);
+  if (saved && saved.outcome.kind !== "duplicate") return saved;
+  const row = db.prepare(`SELECT json_extract(m.request_json,'$.messages[0].content') snapshot,e.semantic_status
+    FROM model_calls m JOIN inbox_events e ON e.id=? WHERE m.id=?`).get(host.input_ref, host.model_call_ref);
+  const basis = JSON.parse(z.string().parse(row?.snapshot)).basis;
+  const current = get_session_basis(db, host.scope.session_ref, host.model_call_ref);
+  const stale = !isDeepStrictEqual({ ...current }, basis);
+  let result = saved;
+  if (!result) {
+    const value = !stale && row?.semantic_status === "pending" ? apply_session_tool(db, origin, request) : null;
+    result = receipt(request, value ? { kind: "accepted", value } : { kind: "rejected",
+      reason: stale ? "item_not_applicable" : "invalid_reference" });
+  }
+  const { outcome } = result;
+  verify_run_claim(db, claim);
+  const changed = db.prepare(`UPDATE tool_calls SET status=?,result_json=?,error_json=?,claim_generation=?,finished_at=max(?,created_at)
+    WHERE id=? AND status IN ('running','response_lost')`).run(outcome.kind === "rejected" ? "failed" : "succeeded",
+      outcome.kind === "accepted" ? JSON.stringify(outcome.value) : null, outcome.kind === "rejected" ? JSON.stringify(outcome) : null,
+      host.claim_generation, now, host.tool_call_ref);
+  if (changed.changes !== 1 && !saved) throw new Error("Tool result conflict");
+  return result;
+}
+
+export const conversation_operations = {
+  get_session_access: define_operation("read", access_request, get_session_access),
+  register_session_tool: define_operation("write", invocation, register_session_tool),
+  commit_session_tool: define_operation("write", invocation, commit_session_tool),
+};

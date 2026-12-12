@@ -30,9 +30,10 @@ export function parse_topic_command(input: Input, session: unknown, callback: un
   }
   if (/^\/(?:binding|unbind|session)\s*$/u.test(input.text)) return { kind: "binding_status", session_ref };
   if (/^\/binding\s/u.test(input.text)) return { kind: "invalid", session_ref };
-  if (/^\/withdraw(?:\s|$)/u.test(input.text)) {
-    const ref = z.uuid().safeParse(input.text.slice("/withdraw ".length));
-    return ref.success ? { kind: "command", session_ref, command: { kind: "withdraw_text", input_ref: ref.data } }
+  if (/^\/(?:withdraw|finish)(?:\s|$)/u.test(input.text)) {
+    const finish = input.text.startsWith("/finish");
+    const ref = z.uuid().safeParse(input.text.slice(finish ? "/finish ".length : "/withdraw ".length));
+    return ref.success ? { kind: "command", session_ref, command: { kind: finish ? "finish_text" : "withdraw_text", input_ref: ref.data } }
       : { kind: "invalid", session_ref };
   }
   if (/^\/discuss(?:\s|$)/u.test(input.text)) {

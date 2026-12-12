@@ -3,6 +3,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { general_access, parse_general_reply } from "../contracts/general.js";
+import { parse_session_reply, session_access } from "../contracts/conversation.js";
+import { build_session_request } from "./session.js";
 import { build_general_request } from "./general.js";
 import type {
   CheckpointRef, GeneralInputCheckpoint, GeneralInputRef, InputRef, ModelCallRef,
@@ -28,7 +30,7 @@ const mapping = tool.extend({ tool_call_ref, host_call_id: identifier });
 const reply = z.strictObject({ response_json: z.string(), tools: z.array(tool) })
   .refine(({ tools }) => new Set(tools.map(call => call.tool_use_id)).size === tools.length);
 const model_plan = z.union([model.refine(value => value.provider !== "anthropic"),
-  z.strictObject({ provider: z.literal("anthropic"), model: identifier, access: general_access })]);
+  z.strictObject({ provider: z.literal("anthropic"), model: identifier, access: z.union([general_access, session_access]) })]);
 const request = z.strictObject({ claim: run_claim, model: model_plan, batch_size: z.int().positive().max(128).optional() });
 const binding = z.strictObject({ claim: run_claim, model_call_ref });
 const model_row = model.extend({
@@ -108,7 +110,8 @@ function get_tool_batch(db: DatabaseSync, claim: RunClaim, row: ModelRow): ToolB
     throw new Error("Inconsistent saved tool batch");
   }
   if (row.provider === "anthropic") {
-    const expected = parse_general_reply(z.string().parse(row.response_json)).tools;
+    const parse = claim.scope.kind === "session" ? parse_session_reply : parse_general_reply;
+    const expected = parse(z.string().parse(row.response_json)).tools;
     const actual = state.tools.map(({ tool_name, args_json, tool_use_id }) => ({ tool_name, args_json, tool_use_id }));
     if (!isDeepStrictEqual(actual, expected) || new Set(state.tools.map(t => t.tool_call_ref)).size !== actual.length
         || state.tools.some(t => t.host_call_id !== t.tool_call_ref)) throw new Error("Invalid stored tool mapping");
@@ -123,7 +126,7 @@ function get_tool_batch(db: DatabaseSync, claim: RunClaim, row: ModelRow): ToolB
   return { ...bound, kind: "tools", tools };
 }
 
-function fail_general_run(db: DatabaseSync, claim: RunClaim, reason: "step_limit" | "model_failure" | "access_denied", step?: StepRef) {
+function fail_run(db: DatabaseSync, claim: RunClaim, reason: "step_limit" | "model_failure" | "access_denied", step?: StepRef) {
   const now = verify_run_claim(db, claim);
   if (step) {
     const update = db.prepare(`UPDATE agent_steps SET status='failed',finished_at=max(?,created_at)
@@ -152,16 +155,17 @@ function fail_model_step_if_terminal(db: DatabaseSync, claim: RunClaim, step: St
   const exhausted = reason === "max_tokens" || db.prepare(`SELECT 1 FROM checkpoints WHERE run_id=? AND step_id=?
     AND json_extract(state_json,'$.kind') IN ('failed','response_lost') LIMIT 1 OFFSET 2`).get(claim.run_ref, step);
   if (!exhausted) return false;
-  fail_general_run(db, claim, "model_failure", step);
+  fail_run(db, claim, "model_failure", step);
   return true;
 }
 
-function get_general_access(claim: RunClaim, plan: z.infer<typeof model_plan>, input: RunInput) {
-  if (!("access" in plan) || claim.scope.kind !== "general" || plan.access.scope.scope_ref !== claim.scope.scope_ref
+function get_model_access(claim: RunClaim, plan: z.infer<typeof model_plan>, input: RunInput) {
+  if (!("access" in plan) || !isDeepStrictEqual(plan.access.scope, claim.scope)
       || plan.access.run_ref !== claim.run_ref || plan.access.claim_generation !== claim.claim_generation
       || !input.active_input_ref || plan.access.input_ref !== input.active_input_ref
-      || input.visible_input_refs.length !== 1 || input.visible_input_refs[0] !== input.active_input_ref) {
-    throw new Error("General access does not match the active input");
+      || (plan.access.kind === "session_access" ? !isDeepStrictEqual(plan.access.visible_input_refs, input.visible_input_refs)
+        : input.visible_input_refs.length !== 1 || input.visible_input_refs[0] !== input.active_input_ref)) {
+    throw new Error("Access does not match the active input");
   }
   return plan.access;
 }
@@ -174,11 +178,11 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
     const bound = get_binding(claim, prior);
     if (prior.provider === "anthropic" || plan.provider === "anthropic") {
       if (plan.provider !== prior.provider) throw new Error("Unexpected model provider");
-      const { allowed, receipts } = get_general_access(claim, plan, bound.input);
+      const { allowed, receipts } = get_model_access(claim, plan, bound.input);
       if (prior.status === "succeeded") {
         if (allowed) {
           const batch = get_tool_batch(db, claim, prior);
-          const saved = batch.tools.filter(call => call.status === "succeeded");
+          const saved = batch.tools.filter(call => call.status === "succeeded" || (claim.scope.kind === "session" && call.status === "failed"));
           if (saved.length !== receipts.length || saved.some((call, i) => call.tool_call_ref !== receipts[i]?.tool_call_ref
             || call.tool_name !== receipts[i]?.tool_name)) throw new Error("Tool batch changed during recovery");
           return batch;
@@ -188,7 +192,7 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
       }
       if (prior.status === "running") record_model_failure(db, claim, prior, "response_lost", now);
       if (!allowed) {
-        fail_general_run(db, claim, "access_denied", prior.step_ref);
+        fail_run(db, claim, "access_denied", prior.step_ref);
         return { kind: "blocked" };
       }
       if (fail_model_step_if_terminal(db, claim, prior.step_ref)) return { kind: "blocked" };
@@ -210,13 +214,13 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
     ?? pending.find(row => row.kind === "user_message" || row.kind === "user_callback") ?? pending[0];
   const input = parse_run_input(claim, { version: 1, kind: "run_input",
     visible_input_refs: pending.map(row => row.id), active_input_ref: active?.id });
-  if (plan.provider === "anthropic" && (claim.scope.kind !== "general" || pending.length !== 1)) {
+  if (plan.provider === "anthropic" && claim.scope.kind === "general" && pending.length !== 1) {
     throw new Error("Expected one General input");
   }
   if (plan.provider === "anthropic" && previous === input.active_input_ref && db.prepare(`SELECT 1 FROM model_calls m
     JOIN checkpoints c ON c.id=m.input_checkpoint_id WHERE c.run_id=? AND json_extract(c.state_json,'$.active_input_ref')=?
     LIMIT 1 OFFSET 11`).get(run, previous)) {
-    fail_general_run(db, claim, "step_limit");
+    fail_run(db, claim, "step_limit");
     return { kind: "blocked" };
   }
   const boundary = start_step(db, run, "input_boundary", now);
@@ -231,12 +235,13 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
   if (pending.some(row => row.run_id === null)) {
     append_run_event(db, claim, { kind: "input_incorporated", input_checkpoint_ref: checkpoint });
   }
-  if (plan.provider === "anthropic" && !get_general_access(claim, plan, input).allowed) {
-    fail_general_run(db, claim, "access_denied");
+  if (plan.provider === "anthropic" && !get_model_access(claim, plan, input).allowed) {
+    fail_run(db, claim, "access_denied");
     return { kind: "blocked" };
   }
-  const model = "request_json" in plan ? plan : { provider: plan.provider, model: plan.model, request_json: build_general_request(db, claim,
-    plan.model, input.active_input_ref, prior && get_tool_batch(db, claim, prior)) };
+  const model = "request_json" in plan ? plan : { provider: plan.provider, model: plan.model, request_json:
+    claim.scope.kind === "session" ? build_session_request(db, claim, plan.model, identifier.parse(input.active_input_ref), input.visible_input_refs)
+      : build_general_request(db, claim, plan.model, input.active_input_ref, prior && get_tool_batch(db, claim, prior)) };
   const step = start_step(db, run, "model", now);
   const call = model_call_ref.parse(randomUUID());
   db.prepare(`INSERT INTO model_calls
@@ -250,7 +255,8 @@ function record_model_reply(db: DatabaseSync, claim: RunClaim, call: ModelCallRe
   const row = get_latest_model(db, claim.run_ref);
   if (!row || row.model_call_ref !== call || row.step_status !== "running"
       || (row.status !== "running" && row.status !== "response_lost")) throw new Error("Model request is not open");
-  const parsed = row.provider === "anthropic" ? parse_general_reply(result.response_json) : null;
+  const parse = claim.scope.kind === "session" ? parse_session_reply : parse_general_reply;
+  const parsed = row.provider === "anthropic" ? parse(result.response_json) : null;
   if (parsed && !isDeepStrictEqual(parsed.tools, result.tools)) throw new Error("Incomplete model tool batch");
   const valid_json = db.prepare("SELECT json_valid(?) AS valid");
   const tools = result.tools.map(tool => {
@@ -285,7 +291,7 @@ function record_step_completion(db: DatabaseSync, { claim, model_call_ref: call,
   if (!row || row.model_call_ref !== call || row.status !== "succeeded") throw new Error("Missing saved model reply");
   const batch = get_tool_batch(db, claim, row);
   if (batch.tools.some(tool => tool.status !== "succeeded" && tool.status !== "failed")) {
-    if (denied && row.provider === "anthropic") fail_general_run(db, claim, "access_denied", row.step_ref);
+    if (denied && row.provider === "anthropic") fail_run(db, claim, "access_denied", row.step_ref);
     return "unfinished";
   }
   if (row.step_status === "succeeded") return "completed";
@@ -300,10 +306,10 @@ function record_step_completion(db: DatabaseSync, { claim, model_call_ref: call,
   return "completed";
 }
 
-export function get_pending_general_batch(db: DatabaseSync, claim: RunClaim) {
+export function get_pending_tool_batch(db: DatabaseSync, claim: RunClaim) {
   const row = get_latest_model(db, claim.run_ref);
-  if (claim.scope.kind !== "general" || row?.provider !== "anthropic" || row.status !== "succeeded" || row.step_status !== "running") {
-    throw new Error("Expected a pending General tool batch");
+  if (row?.provider !== "anthropic" || row.status !== "succeeded" || row.step_status !== "running") {
+    throw new Error("Expected a pending tool batch");
   }
   return get_tool_batch(db, claim, row);
 }
