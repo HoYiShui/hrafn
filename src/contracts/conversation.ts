@@ -34,7 +34,17 @@ const catalog = {
   record_input_processing: [processing, "Finish the active input once. Ask a blocking question only about an existing pending proposal or item."],
 } as const;
 export const session_tools = Object.entries(catalog).map(([name, [schema, description]]) => {
-  const { $schema, ...fields } = z.toJSONSchema(schema, { target: "draft-7" });
+  const { $schema, ...fields } = z.toJSONSchema(schema, {
+    target: "draft-7",
+    override({ jsonSchema }) {
+      const { items } = jsonSchema;
+      if (!Array.isArray(items) || items.length > 1) return;
+      jsonSchema.minItems = items.length;
+      jsonSchema.maxItems = items.length;
+      jsonSchema.items = items[0] ?? {};
+      delete jsonSchema.additionalItems;
+    },
+  });
   return { name, description, input_schema: { ...fields, type: "object" as const } };
 });
 

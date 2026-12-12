@@ -5,6 +5,7 @@ import { createServer, type ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
+import { parse_session_reply } from "../../src/contracts/conversation.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 
 const unknown = { kind: "unknown", reason: "未提供" };
@@ -19,6 +20,17 @@ function answer(res: ServerResponse, content: object[], stop_reason = content.so
   res.setHeader("content-type", "application/json");
   res.end(JSON.stringify({ model, role: "assistant", type: "message", id: randomUUID(), usage, content, stop_reason }));
 }
+
+test("Session evidence accepts only one current input and no assessments or dependents", () => {
+  const parse = (fields: object) => parse_session_reply(JSON.stringify({ model, role: "assistant", type: "message",
+    id: "message", usage, stop_reason: "tool_use", content: [tool("record_evidence", { ...evidence,
+      content: { ...evidence.content, ...fields } })] }));
+  assert.equal(parse({}).tools.length, 1);
+  for (const fields of [{ sources: [] }, { sources: [...evidence.content.sources, ...evidence.content.sources] },
+    { sources: [{ kind: "current_input", input_ref: randomUUID() }] }, { assessments: [{}] }, { dependents: [{}] }]) {
+    assert.throws(() => parse(fields), z.ZodError);
+  }
+});
 
 async function listen_for_tests(t: TestContext, callback: (body: string, path: string, res: ServerResponse) => Promise<void>) {
   const errors: unknown[] = [];
@@ -142,6 +154,8 @@ for (const truncated of [true, false]) {
     const approve = z.looseObject({}).parse(draft.approve);
     const { event_ref: input_ref } = await app.send(session, "reported");
     const refusal = await app.post(session, approve, "blocked");
+    const finish = { kind: "finish_text", input_ref };
+    assert.equal((await app.post(session, finish, "premature")).reason, "not_finishable");
     await app.start_agent();
     await wait_for_for_tests(() => !!app.db.prepare("SELECT 1 FROM agent_runs WHERE status='failed'").get(), 7000);
     assert.equal(app.requests.length, truncated ? 1 : 4);
@@ -170,9 +184,13 @@ for (const truncated of [true, false]) {
       assert.equal(app.state("reported"), "pending");
       assert.match(String(failure.notice), /finish_text/);
       assert.ok(String(failure.notice).includes(String(record?.id)));
-      const finish = { kind: "finish_text", input_ref };
+      assert.equal((await app.post(session, finish, "premature")).reason, "not_finishable");
+      assert.equal((await app.post(await app.create("Other"), finish)).reason, "not_finishable");
+      assert.equal(app.state("reported"), "pending");
       const saved = await app.post(session, finish, "finish");
       assert.equal(saved.state, "finished");
+      assert.deepEqual(saved.retained_refs, [record?.id]);
+      assert.equal(saved.finished_input_ref, input_ref);
       assert.deepEqual(await app.post(session, finish, "finish"), saved);
       assert.equal((await app.post(session, finish)).state, "refused");
       assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE kind='evidence'").get()?.n, 1);

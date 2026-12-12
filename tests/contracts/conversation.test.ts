@@ -8,6 +8,23 @@ const read = { type: "tool_use", id: "one", name: "build_session_context", input
 const reply = (blocks: object[], stop_reason = "tool_use") => JSON.stringify({ role: "assistant", type: "message",
   id: "synthetic", usage: { input_tokens: 1, output_tokens: 1 }, content: [signed, ...blocks], stop_reason });
 
+test("Session evidence uses fixed-length arrays with a single item schema on the wire", () => {
+  const tools = JSON.parse(JSON.stringify(session_tools));
+  const schema = tools.find((tool: { name: string }) => tool.name === "record_evidence").input_schema;
+  const { sources, assessments, dependents } = schema.properties.content.properties;
+  for (const [field, count] of [[sources, 1], [assessments, 0], [dependents, 0]]) {
+    assert.equal(field.type, "array");
+    assert.equal(field.minItems, count);
+    assert.equal(field.maxItems, count);
+    assert.equal(Array.isArray(field.items), false);
+    assert.equal(Object.hasOwn(field, "additionalItems"), false);
+  }
+  assert.equal(sources.items.properties.kind.const, "current_input");
+  assert.deepEqual(assessments.items, {});
+  assert.deepEqual(dependents.items, {});
+  assert.doesNotMatch(JSON.stringify(tools), /"items":\[/);
+});
+
 test("Session tool batches preserve signatures, exclude approval and reject truncated prefixes", () => {
   assert.deepEqual(session_tools.map(t => t.name).sort(), ["build_session_context", "cancel_watch", "record_clarification_resolution",
     "record_evidence", "record_input_processing", "record_memory", "register_watch"]);
