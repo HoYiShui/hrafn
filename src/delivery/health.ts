@@ -49,13 +49,16 @@ function get_delivery_status(db: DatabaseSync) {
     coalesce(remote_message_id,result_remote_message_id) AS remote_message_id,
     json_extract(delivery_result_json,'$.reason') AS reason`;
   const pending = z.array(delivery_row).parse(db.prepare(`SELECT ${columns} FROM outbox_messages
-    WHERE health_revision IS NOT NULL AND status IN ('queued','sending','response_lost') ORDER BY created_at,id`).all());
+    WHERE health_revision IS NOT NULL AND status IN ('queued','sending','response_lost')
+    AND NOT (operation='pin' AND status='response_lost' AND EXISTS (SELECT 1 FROM outbox_messages cleanup
+      WHERE cleanup.managed_send_id=outbox_messages.managed_send_id AND cleanup.operation='unpin' AND cleanup.status='sent'))
+    ORDER BY created_at,id`).all());
   const failures = z.array(delivery_row).parse(db.prepare(`SELECT ${columns} FROM outbox_messages
     WHERE health_revision IS NOT NULL AND status='dead_letter' ORDER BY finished_at DESC,id LIMIT 20`).all());
   const actual = z.array(health_pin_status.shape.actual.element).parse(db.prepare(`SELECT s.id AS send_ref, s.health_revision AS revision,
-    CASE WHEN EXISTS (SELECT 1 FROM outbox_messages m WHERE m.managed_send_id=s.id
+    CASE WHEN EXISTS (SELECT 1 FROM outbox_messages m WHERE m.managed_send_id=s.id AND m.operation='unpin' AND m.status='sent') THEN 'unpinned'
+    WHEN EXISTS (SELECT 1 FROM outbox_messages m WHERE m.managed_send_id=s.id
       AND m.operation IN ('pin','unpin','edit') AND m.status IN ('sending','response_lost')) THEN 'unknown'
-    WHEN EXISTS (SELECT 1 FROM outbox_messages m WHERE m.managed_send_id=s.id AND m.operation='unpin' AND m.status='sent') THEN 'unpinned'
     WHEN EXISTS (SELECT 1 FROM outbox_messages m WHERE m.managed_send_id=s.id AND m.operation='pin' AND m.status='sent') THEN 'pinned'
     ELSE 'sent' END AS state FROM outbox_messages s WHERE s.operation='send' AND s.health_revision IS NOT NULL AND s.status='sent'
     ORDER BY s.health_revision,s.id`).all());

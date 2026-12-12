@@ -284,6 +284,88 @@ test("health pin uses durable choices, late receipts and targeted cleanup withou
   assert.equal((await f.cli(["health-pin", "--help"])).status, 0);
 });
 
+for (const pin_owned of [true, false]) {
+  test(`restart reconciles a lost pin receipt when getChat shows ${pin_owned ? "the health pin" : "another pin"}`,
+    { timeout: 12_000 }, async (t) => {
+      const f = await create_core_fixture_for_tests(t);
+      const tg = await create_telegram_fixture_for_tests(t);
+      const env = { ...tg.env, TELEGRAM_HEALTH_CHAT_ID: String(chat_id) };
+      const lost_pin = Promise.withResolvers<number>();
+      tg.hooks.set("pinChatMessage", (call, res) => {
+        const id = Number(call.args.message_id);
+        tg.pins.set(String(chat_id), id);
+        lost_pin.resolve(id);
+        res.destroy();
+        return true;
+      });
+      const core = await f.start(env);
+      const remote_id = await lost_pin.promise;
+      using sql = new DatabaseSync(f.db, { readOnly: true });
+      await wait_for_for_tests(() => sql.prepare("SELECT status FROM outbox_messages WHERE operation='pin'").get()?.status === "response_lost");
+      core.child.kill("SIGTERM");
+      assert.equal((await core.finished).status, 0);
+      if (!pin_owned) tg.pins.set(String(chat_id), 999);
+      tg.hooks.set("unpinChatMessage", (call, res) => {
+        assert.equal(call.args.message_id, remote_id);
+        tg.pins.delete(String(chat_id));
+        res.destroy();
+        return true;
+      });
+      const lookup_count = tg.calls.filter((call) => call.method === "getChat").length;
+      const restarted = await f.start(env);
+      const off = await f.api("/v1/health/pin", { method: "POST", id: "off-after-lost-pin", body: { enabled: false, expected_revision: 1 } });
+      assert.equal(off.status, 200);
+      restarted.child.kill("SIGTERM");
+      assert.equal((await restarted.finished).status, 0);
+      await f.start(env);
+      await wait_for_for_tests(() => sql.prepare("SELECT status FROM outbox_messages WHERE operation='unpin'").get()?.status
+        === (pin_owned ? "sent" : "dead_letter"), 5000);
+      const unpin_result = sql.prepare("SELECT delivery_result_json FROM outbox_messages WHERE operation='unpin'").get();
+      assert.match(String(unpin_result?.delivery_result_json), pin_owned ? /observed_unpinned/ : /unpin_state_unverified/);
+      const health = pin_health.parse(await (await f.api("/v1/health")).json()).pin;
+      assert.equal(health.enabled, false);
+      assert.equal(health.actual[0]?.state, pin_owned ? "unpinned" : "unknown");
+      assert.ok(tg.calls.filter((call) => call.method === "getChat").length > lookup_count);
+      assert.deepEqual(tg.calls.filter((call) => call.method === "unpinChatMessage").map((call) => call.args.message_id),
+        pin_owned ? [remote_id] : []);
+      assert.equal(tg.pins.get(String(chat_id)), pin_owned ? undefined : 999);
+      assert.equal(tg.calls.filter((call) => call.method === "sendMessage").length, 1);
+    });
+}
+
+test("a replacement pin waits for rate-limited cleanup and pins after the old message is unpinned", { timeout: 12_000 }, async (t) => {
+  const f = await create_core_fixture_for_tests(t);
+  const tg = await create_telegram_fixture_for_tests(t);
+  const env = { ...tg.env, TELEGRAM_HEALTH_CHAT_ID: String(chat_id) };
+  await f.start(env);
+  await wait_for_for_tests(() => tg.pins.has(String(chat_id)));
+  const old_id = tg.pins.get(String(chat_id));
+  tg.hooks.set("unpinChatMessage", (_call, res) => {
+    tg.hooks.delete("unpinChatMessage");
+    res.writeHead(429).end(JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 2 } }));
+    return true;
+  });
+  const change = (enabled: boolean, expected_revision: number) => f.api("/v1/health/pin", {
+    method: "POST", id: `pin-choice-${expected_revision}`, body: { enabled, expected_revision },
+  });
+  assert.equal((await change(false, 1)).status, 200);
+  using sql = new DatabaseSync(f.db, { readOnly: true });
+  await wait_for_for_tests(() => sql.prepare(`SELECT 1 FROM outbox_messages WHERE operation='unpin'
+    AND status='queued' AND attempts=1`).get() !== undefined);
+  assert.equal((await change(true, 2)).status, 200);
+  await wait_for_for_tests(() => sql.prepare(`SELECT 1 FROM outbox_messages WHERE operation='pin' AND health_revision=3`).get() !== undefined);
+  await setTimeout(400);
+  assert.equal(sql.prepare(`SELECT status FROM outbox_messages WHERE operation='pin' AND health_revision=3`).get()?.status, "queued");
+  assert.equal(tg.pins.get(String(chat_id)), old_id);
+  await wait_for_for_tests(() => sql.prepare(`SELECT status FROM outbox_messages WHERE operation='pin' AND health_revision=3`).get()?.status === "sent");
+  const new_id = tg.pins.get(String(chat_id));
+  assert.ok(new_id !== undefined && new_id !== old_id);
+  assert.deepEqual(tg.calls.filter((call) => call.method === "pinChatMessage" || call.method === "unpinChatMessage")
+    .map((call) => [call.method, call.args.message_id]), [
+    ["pinChatMessage", old_id], ["unpinChatMessage", old_id], ["unpinChatMessage", old_id], ["pinChatMessage", new_id],
+  ]);
+});
+
 test("an applied send with a lost response remains unknown across restart and is never sent again", { timeout: 13_000 }, async (t) => {
   const f = await create_core_fixture_for_tests(t);
   const tg = await create_telegram_fixture_for_tests(t);

@@ -8,7 +8,8 @@ import type { OutboxClaim, OutboxOutcome } from "./outbox-store.js";
 
 const delivered_message = z.object({ message_id: z.int().positive(), chat: z.object({ id: z.int() }),
   message_thread_id: z.int().positive().optional() });
-const chat_info = z.object({ id: z.int(), pinned_message: z.object({ message_id: z.int().positive() }).optional() });
+const chat_info = z.object({ id: z.int(), pinned_message: z.object({ message_id: z.int().positive(),
+  from: z.object({ id: z.int().positive(), is_bot: z.boolean() }).optional() }).optional() });
 const content_schema = z.object({ text: z.string().min(1).max(4096) });
 const channel_methods = { send: "sendMessage", pin: "pinChatMessage", unpin: "unpinChatMessage", edit: "editMessageText" } as const;
 
@@ -39,13 +40,26 @@ async function deliver_message(
   if (thread !== undefined && !Number.isSafeInteger(thread)) return reject_delivery(claim, "invalid_delivery");
   if (signal.aborted) return { kind: "deferred" };
 
-  if (claim.operation === "pin") {
+  if (claim.operation === "pin" || claim.verify_unpin === 1) {
     const lookup = await client.request("getChat", { chat_id }, signal);
     if (signal.aborted) return { kind: "deferred" };
     const chat = chat_info.safeParse(lookup.kind === "ok" ? lookup.value : undefined);
-    if (!chat.success || String(chat.data.id) !== chat_id) return reject_delivery(claim, "pin_state_unavailable", 1000);
-    if (chat.data.pinned_message && chat.data.pinned_message.message_id !== message_id) {
-      return reject_delivery(claim, "pin_conflict");
+    if (!chat.success || String(chat.data.id) !== chat_id) {
+      const retry_after = lookup.kind === "rejected" ? lookup.retry_after_ms ?? 1000 : 1000;
+      return reject_delivery(claim, "pin_state_unavailable", retry_after);
+    }
+    const pinned_id = chat.data.pinned_message?.message_id;
+    if (claim.operation === "unpin" && pinned_id === undefined) {
+      return { kind: "sent", remote_id: null, observed_unpinned: true };
+    }
+    if (pinned_id !== undefined && pinned_id !== message_id) {
+      return reject_delivery(claim, claim.operation === "pin" ? "pin_conflict" : "unpin_state_unverified");
+    }
+    if (claim.verify_unpin === 1) {
+      const author = chat.data.pinned_message?.from;
+      if (!author?.is_bot || access.source !== `telegram:${author.id}`) {
+        return reject_delivery(claim, "unpin_state_unverified");
+      }
     }
   }
   if (!await is_current()) return { kind: "cancelled" };

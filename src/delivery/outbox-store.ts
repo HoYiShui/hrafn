@@ -12,17 +12,18 @@ const id = z.string().min(1);
 const instant = z.int().nonnegative();
 const revision = z.int().positive();
 const claim_row = z.object({ id, claim_generation: revision, attempts: revision, operation: outbox_operation,
-  target_snapshot_json: z.string(), content_json: z.string(), remote_message_id: z.string().nullable() });
+  target_snapshot_json: z.string(), content_json: z.string(), remote_message_id: z.string().nullable(),
+  verify_unpin: z.literal([0, 1]) });
 export type OutboxClaim = z.infer<typeof claim_row>;
 const health_row = z.object({ scope_id: id, revision, desired_enabled: z.literal([0, 1]),
   target_snapshot_json: z.string(), managed_send_id: id.nullable() });
 export type HealthSettingRow = z.infer<typeof health_row>;
 const managed_send_row = z.object({ id, scope_id: id, target_snapshot_json: z.string(), result_remote_message_id: id });
 const receipt_outcome = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("sent"), remote_id: z.string().nullable() }),
+  z.object({ kind: z.literal("sent"), remote_id: z.string().nullable(), observed_unpinned: z.literal(true).optional() }),
   z.object({ kind: z.literal("response_lost") }),
   z.object({ kind: z.literal("rejected"), retry_at: instant.nullable(),
-    reason: z.enum(["remote_rejected", "pin_conflict", "invalid_delivery", "target_not_allowed", "pin_state_unavailable"]) }),
+    reason: z.enum(["remote_rejected", "pin_conflict", "invalid_delivery", "target_not_allowed", "pin_state_unavailable", "unpin_state_unverified"]) }),
 ]);
 export type OutboxOutcome = z.infer<typeof receipt_outcome>;
 
@@ -84,13 +85,22 @@ export function reconcile_health_receipt(db: DatabaseSync, claim_id: string, now
   refresh_health_outbox(db, now);
 }
 
+const cleanup_pending = `(cleanup.status IN ('queued','sending')
+  OR (cleanup.status='response_lost' AND cleanup.attempts<3))`;
+
 const next_outbox_message = `SELECT pending.id FROM outbox_messages pending
-  WHERE pending.status='queued' AND pending.next_attempt_at<=?
+  WHERE pending.next_attempt_at<=? AND (pending.status='queued'
+    OR (pending.operation='unpin' AND pending.status='response_lost' AND pending.attempts<3))
   AND (pending.health_revision IS NULL OR pending.operation='unpin' OR EXISTS (
     SELECT 1 FROM health_settings h WHERE h.desired_enabled=1 AND h.revision=pending.health_revision
       AND h.target_snapshot_json=pending.target_snapshot_json))
   AND NOT EXISTS (SELECT 1 FROM outbox_messages earlier WHERE earlier.managed_send_id=pending.managed_send_id
-    AND earlier.id<>pending.id AND earlier.status IN ('sending','response_lost'))
+    AND earlier.id<>pending.id AND earlier.status IN ('sending','response_lost')
+    AND NOT (pending.operation='unpin' AND earlier.operation='pin' AND earlier.status='response_lost'))
+  AND (pending.operation<>'pin' OR NOT EXISTS (SELECT 1 FROM outbox_messages cleanup
+    WHERE cleanup.operation='unpin' AND cleanup.managed_send_id<>pending.managed_send_id
+    AND json_extract(cleanup.target_snapshot_json,'$.chat_id')=json_extract(pending.target_snapshot_json,'$.chat_id')
+    AND ${cleanup_pending}))
   ORDER BY pending.operation<>'unpin', pending.next_attempt_at, pending.created_at, pending.id LIMIT 1`;
 
 export const outbox_operations = {
@@ -105,7 +115,10 @@ export const outbox_operations = {
   claim_outbox_message: define_operation("write", z.object({ owner: id, now: instant }), (db, { owner, now }) => {
     const row = db.prepare(`UPDATE outbox_messages SET status='sending', attempts=attempts+1, claim_generation=claim_generation+1,
       lease_owner=?, lease_expires_at=? WHERE id=(${next_outbox_message})
-      RETURNING id, claim_generation, attempts, operation, target_snapshot_json, content_json, remote_message_id`).get(owner, now + 60_000, now);
+      RETURNING id, claim_generation, attempts, operation, target_snapshot_json, content_json, remote_message_id,
+      (operation='unpin' AND (attempts>1 OR EXISTS (SELECT 1 FROM outbox_messages earlier
+        WHERE earlier.managed_send_id=outbox_messages.managed_send_id AND earlier.operation='pin'
+        AND earlier.status='response_lost'))) AS verify_unpin`).get(owner, now + 60_000, now);
     return row ? claim_row.parse(row) : null;
   }),
   is_outbox_claim_current: define_operation("read", z.object({ id, owner: id, claim_generation: revision }), (db, claim) =>
@@ -121,9 +134,10 @@ export const outbox_operations = {
     const terminal = status === "sent" || status === "dead_letter" || status === "cancelled";
     const write = db.prepare(`UPDATE outbox_messages SET status=?,delivery_result_json=?,result_remote_message_id=?,
       lease_owner=NULL,lease_expires_at=NULL,finished_at=CASE WHEN ? THEN max(created_at,?) END,
-      next_attempt_at=coalesce(?,next_attempt_at),attempts=attempts-? WHERE id=? AND status='sending' AND lease_owner=? AND claim_generation=?`).run(
+      next_attempt_at=CASE WHEN operation='unpin' AND ?='response_lost' THEN ? ELSE coalesce(?,next_attempt_at) END,
+      attempts=attempts-? WHERE id=? AND status='sending' AND lease_owner=? AND claim_generation=?`).run(
       status, JSON.stringify(outcome), outcome.kind === "sent" ? outcome.remote_id : null,
-      Number(terminal), now, outcome.kind === "rejected" ? outcome.retry_at : null,
+      Number(terminal), now, status, now + 1000, outcome.kind === "rejected" ? outcome.retry_at : null,
       Number(outcome.kind === "deferred"), args.id, args.owner, args.claim_generation,
     );
     if (write.changes !== 1) throw new Error("outbox claim no longer current");

@@ -61,7 +61,8 @@ export async function create_telegram_fixture_for_tests(t: TestContext) {
         }
         case "getChat": {
           const pin = pins.get(chat);
-          result = { id: Number(chat), ...(pin !== undefined && { pinned_message: { message_id: pin } }) };
+          result = { id: Number(chat), ...(pin !== undefined && { pinned_message: { message_id: pin,
+            from: { id: Number(token.split(":")[0]), is_bot: true } } }) };
           break;
         }
         case "pinChatMessage":
