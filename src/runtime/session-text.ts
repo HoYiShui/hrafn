@@ -11,8 +11,13 @@ export function get_pending_text_notice(channel: "http" | "telegram", input_ref:
 
 const withdrawable = `e.kind='user_message' AND e.semantic_status='pending'
   AND (e.run_id IS NULL OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.id=e.run_id AND r.scope_id=e.scope_id
-    AND r.status='failed' AND NOT EXISTS (SELECT 1 FROM tool_calls t WHERE t.input_id=e.id
-      AND t.status IN ('running','response_lost'))))
+    AND r.status='failed' AND NOT EXISTS (
+      SELECT 1 FROM tool_calls t LEFT JOIN tool_calls original ON original.id=t.canonical_call_id
+      WHERE t.input_id=e.id AND (t.status IN ('running','response_lost')
+        OR original.status IN ('running','response_lost')
+        OR (coalesce(original.status,t.status)='succeeded' AND t.tool_name<>'build_session_context')))
+    AND NOT EXISTS (SELECT 1 FROM inbox_events q WHERE q.resolved_by_event_id=e.id)
+    AND NOT EXISTS (SELECT 1 FROM proposal_decisions d WHERE d.input_id=e.id)))
   AND e.processing_json IS NULL AND e.needs_clarification=0 AND e.clarification_json IS NULL
   AND e.clarification_message_id IS NULL AND json_type(e.payload_json,'$.text')='text'
   AND e.source=current.source AND e.principal_json=current.principal_json
