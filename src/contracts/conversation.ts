@@ -11,6 +11,10 @@ const replace_proposal_items = order_replacement.shape.args.extend({
     .extend({ new_items: create_proposal.shape.items }), order_replacement.shape.args.shape.replacements.element.options[1]])).min(1).max(8),
   resolves_clarification_refs: z.array(z.uuid()).min(1).max(16).optional(),
 });
+const order_choices = z.strictObject({ choices: z.array(order_confirmation.shape.args).min(1).max(24).refine(choices => {
+  const items = choices.flatMap(choice => choice.item_refs);
+  return new Set(items).size === items.length;
+}, "Each order item can appear in only one choice") });
 const proposal_message = z.strictObject({ message_ref: z.uuid() });
 const closure = z.strictObject({ clarification_ref: z.uuid(), resolved_by_input_ref: z.uuid() });
 const order_refusal = z.strictObject({ state: z.literal("refused"), reason: z.string(), text: z.string(),
@@ -42,7 +46,7 @@ const catalog = {
   get_proposal_view: [z.strictObject({ view_ref: z.uuid() }), "Read an original sealed Session display and its exact items. Reading or quoting never grants confirmation."],
   create_proposal: [create_proposal, "Present specific orders for separate user confirmation. Core renders account, binding, terms, and risk from each intent. No order is sent."],
   replace_proposal_items: [replace_proposal_items, "When the active user explicitly requests a change to a specific display, supply its current ViewRef, all retained refs and disjoint remove or replace groups. No selection carries over to changed items."],
-  record_order_confirmation: [order_confirmation.shape.args, "Record the active user's explicit approve, reject or defer for exactly the selected items in a specific original display. Read all visible inputs in order, including any later feedback. Never infer permission from a quote, conditional, modification, Watch, or an earlier input. No order is sent."],
+  record_order_confirmation: [order_choices, "Record all explicit decisions from this active user in one final call. Group by original display and decision. Include only explicitly selected items, each once, even for defer or reject. Clarify unclear scope or conditions. No order is sent."],
   record_evidence: [statement, "Save an unverified claim from this active input. Use unknown times with reasons when unavailable."],
   record_memory: [memory, "Save discussion background based on current records. Never store authorization or balances."],
   register_watch: [review, "Request a one-time review in this Session under its confirmed system version. No execution."],
@@ -77,7 +81,8 @@ function command<N extends keyof typeof catalog>(name: N) {
 export const session_request = z.discriminatedUnion("tool_name", [
   command("build_session_context"), command("record_evidence"), command("record_memory"), command("register_watch"),
   command("cancel_watch"), command("record_clarification_resolution"), command("record_input_processing"),
-  command("get_proposal_view"), command("create_proposal"), command("replace_proposal_items"), command("record_order_confirmation"),
+  command("get_proposal_view"), command("create_proposal"), command("replace_proposal_items"),
+  command("record_order_confirmation").extend({ args: z.union([order_choices, order_confirmation.shape.args]) }),
 ]);
 export type SessionTool = z.infer<typeof session_request>;
 const result = z.union([
@@ -91,6 +96,7 @@ const result = z.union([
   order_publication.extend({ ...proposal_message.shape, closures: z.array(closure) }),
   order_receipt.extend(proposal_message.shape),
   order_refusal.extend(proposal_message.shape),
+  proposal_message.extend({ choices: z.array(z.union([order_receipt, order_refusal])).min(1).max(24), text: z.string() }),
 ]);
 const accepted = z.strictObject({ kind: z.literal("accepted"), value: result });
 export const session_receipt = z.strictObject({ schema_version: z.literal(1), kind: z.literal("session_tool"),

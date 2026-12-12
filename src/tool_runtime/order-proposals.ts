@@ -8,6 +8,7 @@ import { get_session_input } from "../context/conversation.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { present_order_proposal, record_order_confirmation, replace_order_proposal_items } from "../trading/order-proposals.js";
 import { enqueue_proposal_message, read_proposal_view } from "../trading/proposal-views.js";
+import { record_order_choices } from "./order-choices.js";
 import { get_model_order_approval_refusal, has_later_user_text } from "./order-feedback.js";
 import type { SessionOrigin } from "./session-effects.js";
 
@@ -26,7 +27,7 @@ function get_model_order_input(db: DatabaseSync, input: SessionInput, snapshot: 
 }
 
 function is_order_view_referenced(original: NonNullable<ReturnType<typeof get_model_order_input>>, view_ref: string) {
-  if (original.proposal_reply) return original.proposal_reply.view_ref === view_ref;
+  if (original.proposal_reply?.view_ref === view_ref) return true;
   return original.text.match(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/giu)
     ?.some(ref => ref.toLowerCase() === view_ref.toLowerCase()) ?? false;
 }
@@ -79,11 +80,14 @@ export function apply_order_tool(db: DatabaseSync, origin: SessionOrigin, reques
   if (!original) return null;
   if (request.tool_name === "record_order_confirmation") {
     const { args } = request;
-    if (!is_order_view_referenced(original, args.view_ref)) return null;
-    const refusal = args.decision === "approve" ? get_model_order_approval_refusal(db, input, args.item_refs, binding) : undefined;
-    const result = record_order_confirmation(db, input, args, { ...(refusal && { refusal }),
-      request_id: JSON.stringify(["session_tool", input.input_ref, args.view_ref]) });
-    if (!result.decision_ref) return null;
+    const choices = "choices" in args ? args.choices : [args];
+    if (!choices.every(choice => is_order_view_referenced(original, choice.view_ref))) return null;
+    const approvals = choices.flatMap(choice => choice.decision === "approve" ? choice.item_refs : []);
+    const refusal = approvals.length ? get_model_order_approval_refusal(db, input, approvals, binding) : undefined;
+    const result = "choices" in args ? record_order_choices(db, input, args.choices, refusal)
+      : record_order_confirmation(db, input, args, { ...(refusal && { refusal }),
+        request_id: JSON.stringify(["session_tool", input.input_ref, args.view_ref]) });
+    if (!result || (!("choices" in result) && !result.decision_ref)) return null;
     return { ...result, message_ref: record_order_tool_message(db, origin, request, result.text) };
   }
   if (has_later_user_text(db, input)) return null;

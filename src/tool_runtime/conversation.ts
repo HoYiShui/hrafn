@@ -73,7 +73,7 @@ function get_identity(request: SessionTool) {
   const { input_ref } = request.host;
   const key = request.tool_name === "build_session_context" || request.tool_name === "get_proposal_view" ? null
     : request.tool_name === "record_input_processing" ? `session:${input_ref}`
-    : request.tool_name === "record_order_confirmation" ? `session:${input_ref}:${request.args.view_ref}`
+    : request.tool_name === "record_order_confirmation" ? `session:${input_ref}:${"choices" in request.args ? "choices" : request.args.view_ref}`
     : request.tool_name === "replace_proposal_items" ? `session:${input_ref}:${request.args.expected_view_ref}`
     : `session:${input_ref}:${digest}`;
   return { json, digest, key };
