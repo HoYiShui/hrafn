@@ -17,7 +17,7 @@ import { replay_session_mark } from "../watch/replay.js";
 import { watch_operations } from "../watch/events.js";
 import { order_confirmation, order_view_request } from "../contracts/order-proposals.js";
 import { invalidate_orders_for_unbinding, present_order_proposal, record_order_confirmation, replace_order_proposal_items } from "../trading/order-proposals.js";
-import { enqueue_proposal_message, read_proposal_view } from "../trading/proposal-views.js";
+import { enqueue_proposal_message, get_delivered_topic_proposal, read_proposal_view } from "../trading/proposal-views.js";
 import { apply_watch_command, registration_operations } from "../watch/lifecycle.js";
 import { account_read_operations } from "../trading/account-read.js";
 import { binding_identity, get_topic_binding_status, has_demo_account, list_closing_bindings, release_binding } from "../trading/bindings.js";
@@ -35,7 +35,11 @@ const operation = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("invalid"), session_ref: z.uuid() }),
   z.strictObject({ kind: z.literal("invalid_watch"), session_ref: z.uuid() }),
   z.strictObject({ kind: z.literal("invalid_discussion"), session_ref: z.uuid() }),
-  z.strictObject({ kind: z.literal("button"), session_ref: z.uuid(), view_ref: z.uuid(), decision, message_id: z.int().positive(), ordinal: z.int().min(1).max(8).optional() }),
+  z.strictObject({ kind: z.literal("button"), session_ref: z.uuid(), view_ref: z.uuid(), decision,
+    message_id: z.int().positive(), ordinal: z.int().min(1).max(8).optional() }),
+  z.strictObject({ kind: z.literal("order_selection"), session_ref: z.uuid(), decision,
+    message_id: z.int().positive(), ordinals: z.array(z.int().min(1).max(8)).min(1).max(8)
+      .refine(values => new Set(values).size === values.length) }),
 ]);
 const request = z.strictObject({ origin, operation, request_id, now: z.int().nonnegative() });
 const session = z.object({ session_ref: z.uuid(), scope_ref: z.uuid(), system_ref: z.uuid(), version_ref: z.uuid().nullable() });
@@ -98,8 +102,8 @@ function enqueue_session_reply(db: DatabaseSync, scope: string, destination: Tar
   return id;
 }
 
-function apply_session_command(db: DatabaseSync, input: SessionInput, action: SessionRequest["operation"],
-  route: Target): SessionResult | ReturnType<typeof get_topic_binding_status> | ReturnType<typeof replay_session_mark> {
+function apply_session_command(db: DatabaseSync, input: SessionInput, action: z.output<typeof operation>,
+  route: Target, source: string): SessionResult | ReturnType<typeof get_topic_binding_status> | ReturnType<typeof replay_session_mark> {
   if (action.kind === "binding_status") return get_topic_binding_status(db, input.session_ref);
   if (action.kind === "create") {
     const hint = route.channel === "telegram" ? "\n发送 /bind demo-open 或 /bind demo-empty。发送 /binding 查看当前绑定和解绑方式。" : "";
@@ -110,21 +114,22 @@ function apply_session_command(db: DatabaseSync, input: SessionInput, action: Se
     "未记录观点。请发送 /discuss 正文，或 /discuss 提醒编号 正文。正文限单行 1 至 300 字。");
   if (action.kind === "invalid_watch") return refuse_session_command("invalid_watch",
     `未登记，请检查 /watch 的 JSON。${mark_scope}。trigger 使用 {"kind":"mark_replay","signal":"${mark_signal}"}，省略 condition。其他来源可选 unsupported，按时复查可选 review。`);
-  if (action.kind === "button") {
-    const row = db.prepare(`SELECT v.display_json FROM proposal_views v JOIN outbox_messages o ON o.view_id=v.id
-      WHERE v.id=? AND v.session_id=? AND o.scope_id=? AND o.status='sent' AND o.result_remote_message_id=?
-        AND o.target_snapshot_json=?`).get(action.view_ref, input.session_ref, input.scope_ref, String(action.message_id), JSON.stringify(route));
-    if (route.channel !== "telegram" || typeof row?.display_json !== "string") {
+  if (action.kind === "button" || action.kind === "order_selection") {
+    const row = get_delivered_topic_proposal(db, { scope_ref: input.scope_ref, source, remote_id: String(action.message_id),
+      target_json: JSON.stringify(route) });
+    if (route.channel !== "telegram" || !row || (action.kind === "button" && row.view_ref !== action.view_ref)) {
       return refuse_session_command("invalid_display", "请使用本话题中已送达的原展示。");
     }
     const original = JSON.parse(row.display_json).approve;
     const order = order_confirmation.safeParse(original);
+    const ordinals = action.kind === "order_selection" ? action.ordinals : action.ordinal === undefined ? [] : [action.ordinal];
     if (order.success) {
       const refs = order.data.args.item_refs;
-      const selected = action.ordinal === undefined ? refs : refs.slice(action.ordinal - 1, action.ordinal);
-      return record_order_confirmation(db, input, { view_ref: action.view_ref, item_refs: selected, decision: action.decision });
+      const selected = ordinals.length ? ordinals.map(ordinal => refs[ordinal - 1]) : refs;
+      if (!selected.every(ref => ref !== undefined)) return refuse_session_command("invalid_selection", "请选择原展示中的项。");
+      return record_order_confirmation(db, input, { view_ref: row.view_ref, item_refs: selected, decision: action.decision });
     }
-    if (action.ordinal !== undefined) return refuse_session_command("invalid_selection", "该展示不支持按项选择。");
+    if (ordinals.length) return refuse_session_command("invalid_selection", "该展示不支持按项选择。");
     const command = session_confirmation.parse(original);
     command.args.decision = action.decision;
     return record_session_confirmation(db, input, command);
@@ -189,7 +194,7 @@ export const session_operations = {
     const input = { ...active, input_ref, now, channel: origin.channel, seq: z.int().parse(row?.seq) };
     const result = existing
       ? refuse_session_command("session_exists", `本话题已存在 Session：${existing.name}（${existing.session_ref}）。发送 /binding 查看当前绑定和解绑方式。`)
-      : apply_session_command(db, input, operation, route);
+      : apply_session_command(db, input, operation, route, source);
     if (result.state === "closing") invalidate_orders_for_unbinding(db, result.binding_ref, active.session_ref, now);
     const order = result.state === "presented" && result.approve.kind === "record_order_confirmation" ? result.approve.args : null;
     const destination = order ? target.parse(JSON.parse(z.string().parse(

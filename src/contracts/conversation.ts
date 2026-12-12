@@ -2,6 +2,19 @@ import { z } from "zod";
 import { evidence } from "./evidence.js";
 import { assistant_blocks, completion, general_work, parse_complete_message, response } from "./general.js";
 import { instant, note } from "./watch.js";
+import { order_confirmation, order_intent, order_publication, order_receipt, order_replacement } from "./order-proposals.js";
+
+const order_item = z.strictObject({ kind: z.literal("order"), intent: order_intent });
+const create_proposal = z.strictObject({ items: z.array(order_item).min(1).max(8) });
+const replace_proposal_items = order_replacement.shape.args.extend({
+  replacements: z.array(z.discriminatedUnion("kind", [order_replacement.shape.args.shape.replacements.element.options[0]
+    .extend({ new_items: create_proposal.shape.items }), order_replacement.shape.args.shape.replacements.element.options[1]])).min(1).max(8),
+  resolves_clarification_refs: z.array(z.uuid()).min(1).max(16).optional(),
+});
+const proposal_message = z.strictObject({ message_ref: z.uuid() });
+const closure = z.strictObject({ clarification_ref: z.uuid(), resolved_by_input_ref: z.uuid() });
+const order_refusal = z.strictObject({ state: z.literal("refused"), reason: z.string(), text: z.string(),
+  decision_ref: z.uuid(), pending_input_ref: z.uuid().optional() });
 
 const reference = z.strictObject({ record_ref: z.uuid(), revision: z.int().positive() });
 const context = z.strictObject({ source: reference.optional() });
@@ -26,6 +39,10 @@ const review = z.strictObject({ kind: z.literal("create"), draft: z.strictObject
 const cancel = z.strictObject({ kind: z.literal("observation"), watch_ref: z.uuid(), expected_revision: z.int().positive(), reason: note });
 const catalog = {
   build_session_context: [context, "Read current Session context or one accessible record at the given revision."],
+  get_proposal_view: [z.strictObject({ view_ref: z.uuid() }), "Read an original sealed Session display and its exact items. Reading or quoting never grants confirmation."],
+  create_proposal: [create_proposal, "Present specific orders for separate user confirmation. Core renders account, binding, terms, and risk from each intent. No order is sent."],
+  replace_proposal_items: [replace_proposal_items, "When the active user explicitly requests a change to a specific display, supply its current ViewRef, all retained refs and disjoint remove or replace groups. No selection carries over to changed items."],
+  record_order_confirmation: [order_confirmation.shape.args, "Record the active user's explicit approve, reject or defer for exactly the selected items in a specific original display. Read all visible inputs in order, including any later feedback. Never infer permission from a quote, conditional, modification, Watch, or an earlier input. No order is sent."],
   record_evidence: [statement, "Save an unverified claim from this active input. Use unknown times with reasons when unavailable."],
   record_memory: [memory, "Save discussion background based on current records. Never store authorization or balances."],
   register_watch: [review, "Request a one-time review in this Session under its confirmed system version. No execution."],
@@ -36,6 +53,7 @@ const catalog = {
 export const session_tools = Object.entries(catalog).map(([name, [schema, description]]) => {
   const { $schema, ...fields } = z.toJSONSchema(schema, {
     target: "draft-7",
+    ...((name === "create_proposal" || name === "replace_proposal_items") && { io: "input" as const }),
     override({ jsonSchema }) {
       const { items } = jsonSchema;
       if (!Array.isArray(items) || items.length > 1) return;
@@ -59,6 +77,7 @@ function command<N extends keyof typeof catalog>(name: N) {
 export const session_request = z.discriminatedUnion("tool_name", [
   command("build_session_context"), command("record_evidence"), command("record_memory"), command("register_watch"),
   command("cancel_watch"), command("record_clarification_resolution"), command("record_input_processing"),
+  command("get_proposal_view"), command("create_proposal"), command("replace_proposal_items"), command("record_order_confirmation"),
 ]);
 export type SessionTool = z.infer<typeof session_request>;
 const result = z.union([
@@ -69,6 +88,9 @@ const result = z.union([
   z.strictObject({ watch_ref: z.uuid(), revision: z.int().positive(), registration: z.literal("pending") }),
   z.strictObject({ watch_ref: z.uuid(), revision: z.int().positive(), status: z.literal("cancelled") }),
   z.strictObject({ context_json: z.string() }),
+  order_publication.extend({ ...proposal_message.shape, closures: z.array(closure) }),
+  order_receipt.extend(proposal_message.shape),
+  order_refusal.extend(proposal_message.shape),
 ]);
 const accepted = z.strictObject({ kind: z.literal("accepted"), value: result });
 export const session_receipt = z.strictObject({ schema_version: z.literal(1), kind: z.literal("session_tool"),

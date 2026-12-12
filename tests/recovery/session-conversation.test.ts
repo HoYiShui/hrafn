@@ -96,6 +96,181 @@ async function setup_for_tests(t: TestContext, respond: (body: string, res: Serv
   return { ...app, db, core, tools, requests, start_agent, create, post, send, result, state };
 }
 
+test("Session parses a selected order from active text and blocks approval if later text has arrived", async t => {
+  let candidate: { view_ref: string; item_refs: string[]; decision: "approve" } | undefined;
+  let held: ServerResponse | undefined;
+  let hold = true;
+  const app = await setup_for_tests(t, (body, res) => {
+    const request = JSON.parse(body);
+    const inputs = z.array(z.object({ active: z.boolean(), text: z.string(), seq: z.int() }))
+      .parse(JSON.parse(request.messages[0].content).inputs);
+    const active = inputs.find(input => input.active);
+    assert.ok(active);
+    assert.ok(request.tools.some((entry: { name: string }) => entry.name === "record_order_confirmation"));
+    assert.ok(!request.tools.some((entry: { name: string }) => /submit|send_order/u.test(entry.name)));
+    if (active.text.includes("同批选择") && request.messages.length === 1) {
+      assert.deepEqual(inputs.map(input => input.text), [active.text, "这个确认撤回"]);
+      assert.ok(Number(inputs[0]?.seq) < Number(inputs[1]?.seq));
+      answer(res, [tool("record_order_confirmation", candidate ?? {})]);
+      return;
+    }
+    if (active.text.includes("这次只确认第二项")) {
+      answer(res, [text("来不及解析")], "max_tokens");
+      return;
+    }
+    if (active.text.includes("先登记第一项") && request.messages.length === 1) {
+      assert.ok(candidate);
+      answer(res, [tool("record_order_confirmation", candidate), tool("get_proposal_view", { view_ref: candidate.view_ref }, "two")]);
+      return;
+    }
+    if (active.text.includes("只批准第一项") && request.messages.length === 1) {
+      if (hold) { held = res; hold = false; return; }
+      answer(res, [tool("record_order_confirmation", candidate ?? {})]);
+      return;
+    }
+    answer(res, [text("保留原展示，请按明确选择继续。")]);
+  });
+  const session = await app.create("Synthetic order discussion");
+  const version_draft = await app.post(session, { kind: "system_version", content: {
+    trading_logic: "合成", entry_exit_conditions: "合成", position_management: "合成",
+  } });
+  const version = await app.post(session, z.looseObject({}).parse(version_draft.approve));
+  const binding_draft = await app.post(session, { kind: "account_bind", account_ref: "demo-open" });
+  const binding = await app.post(session, z.looseObject({}).parse(binding_draft.approve));
+  const order = { action: "place", account_ref: "demo-open", binding_ref: binding.binding_ref,
+    system_version_ref: version.version_ref, market: "BTC", side: "buy", position_effect: "reduce",
+    quantity: { kind: "absolute", quantity: "0.125", unit: "BTC" }, method: { kind: "market" },
+    protections: [], account_impact: "未知" };
+  const proposal = await app.post(session, { kind: "order", items: [order, { ...order, market: "ETH" }] });
+  const { args } = z.object({ args: z.object({ view_ref: z.uuid(), item_refs: z.tuple([z.uuid(), z.uuid()]) }) }).parse(proposal.approve);
+  candidate = { view_ref: args.view_ref, item_refs: [args.item_refs[0]], decision: "approve" };
+  const first = `展示 ${args.view_ref} 只批准第一项`;
+  async function send(id: string, text: string) {
+    const response = await app.api(`/v1/messages?scope=session:${session}`, { method: "POST", id, body: { text } });
+    assert.equal(response.status, 201);
+  }
+  await send("same-batch", `展示 ${args.view_ref} 同批选择第一项`);
+  await send("same-batch-withdrawal", "这个确认撤回");
+  await app.start_agent();
+  await wait_for_for_tests(() => app.state("same-batch-withdrawal") === "processed");
+  assert.equal(app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+  await send("approval", first);
+  await wait_for_for_tests(() => held !== undefined);
+  await send("withdrawal", "先等等撤回刚才的确认");
+  assert.ok(held);
+  answer(held, [tool("record_order_confirmation", candidate)]);
+  await wait_for_for_tests(() => app.state("withdrawal") === "processed");
+  assert.equal(app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+  await send("nonterminal-confirmation", `展示 ${args.view_ref} 先登记第一项`);
+  await wait_for_for_tests(() => app.state("nonterminal-confirmation") === "processed");
+  assert.equal(app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+  const next = await app.api(`/v1/messages?scope=session:${session}`, { method: "POST", id: "explicit-again", body: { text: first } });
+  assert.equal(next.status, 201);
+  await wait_for_for_tests(() => app.state("explicit-again") === "processed");
+  assert.equal(app.db.prepare("SELECT item_id FROM jobs WHERE kind='submit_order'").get()?.item_id, args.item_refs[0]);
+
+  await send("unparsed-approval", `展示 ${args.view_ref} 这次只确认第二项`);
+  const failure = app.db.prepare(`SELECT 1 FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id
+    WHERE e.source_event_id='unparsed-approval' AND r.status='failed'`);
+  await wait_for_for_tests(() => !!failure.get());
+  const second = { kind: "record_order_confirmation", args: { view_ref: args.view_ref,
+    item_refs: [args.item_refs[1]], decision: "approve" } };
+  const refused = await app.post(session, second, "while-model-failed");
+  assert.equal(refused.reason, "pending_text");
+  const failed = await app.result(session, "unparsed-approval");
+  assert.equal(failed.state, "failed");
+  assert.equal((await app.post(session, { kind: "withdraw_text", input_ref: failed.event_ref })).state, "withdrawn");
+  assert.deepEqual(await app.post(session, second, "while-model-failed"), refused);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 1);
+  assert.equal((await app.post(session, second)).state, "approved");
+});
+
+test("a native reply keeps its original order display and closes a change question with a real replacement", { timeout: 30_000 }, async t => {
+  const tg = await create_telegram_fixture_for_tests(t);
+  const initial = "准备合成 BTC 和 ETH 的市价减仓提案";
+  const quote = "如果下周走强就考虑第二项，这是引用，我现在没有确认";
+  const unclear = "第二项得改改";
+  const change = "去掉第二项，保留第一项";
+  const approve = "第一项按展示的市价减仓，我确认";
+  let intents: object[] = [];
+  let view = "";
+  let proposal = "";
+  let btc = "";
+  let eth = "";
+  let question = "";
+  const app = await setup_for_tests(t, (body, res) => {
+    const request = JSON.parse(body);
+    const active = JSON.parse(request.messages[0].content).inputs.find((input: { active: boolean }) => input.active);
+    if (active.text === initial) {
+      return answer(res, [tool("create_proposal", { items: intents.map(intent => ({ kind: "order", intent })) })]);
+    }
+    if (active.text === quote) {
+      assert.equal(active.proposal_reply.view_ref, view);
+      assert.match(active.proposal_reply.original.text, /BTC.*买入减仓/u);
+      assert.ok(!active.proposal_reply.original.text.includes("伪造父消息正文"));
+      return answer(res, [text("需要你本次明确确认。")]);
+    }
+    if (active.text === unclear) {
+      return answer(res, [tool("record_input_processing", { kind: "blocking_clarification", targets: [{ kind: "item", item_ref: eth }],
+        question: { content: "第二项要移除还是更改参数？" } })]);
+    }
+    if (active.text === change) {
+      return answer(res, [tool("replace_proposal_items", { proposal_ref: proposal, expected_view_ref: view, retained_item_refs: [btc],
+        replacements: [{ kind: "remove", old_item_refs: [eth] }], resolves_clarification_refs: [question] })]);
+    }
+    assert.equal(active.text, approve);
+    assert.equal(active.proposal_reply.view_ref, view);
+    return answer(res, [tool("record_order_confirmation", { view_ref: view, item_refs: [btc], decision: "approve" })]);
+  }, tg.env);
+  tg.updates.push(telegram_message_for_tests(1, "/session original display", { thread: topic_id }));
+  await wait_for_for_tests(() => !!app.db.prepare("SELECT 1 FROM trading_sessions").get());
+  const session = z.uuid().parse(app.db.prepare("SELECT id FROM trading_sessions").get()?.id);
+  const draft = await app.post(session, { kind: "system_version", content: { trading_logic: "合成", entry_exit_conditions: "合成",
+    position_management: "合成" } });
+  const version = await app.post(session, z.looseObject({}).parse(draft.approve));
+  const bind = await app.post(session, { kind: "account_bind", account_ref: "demo-open" });
+  const binding = await app.post(session, z.looseObject({}).parse(bind.approve));
+  intents = ["BTC", "ETH"].map(market => ({ action: "place", account_ref: "demo-open", binding_ref: binding.binding_ref,
+    system_version_ref: version.version_ref, market, side: "buy", position_effect: "reduce", method: { kind: "market" },
+    protections: [], quantity: { kind: "absolute", quantity: "0.125", unit: market }, account_impact: "未知" }));
+  await app.start_agent();
+  tg.updates.push(telegram_message_for_tests(2, initial, { thread: topic_id }));
+  const get_view = (revision: number) => app.db.prepare(`SELECT v.id,v.proposal_id,v.display_json,m.result_remote_message_id remote
+    FROM proposal_views v JOIN outbox_messages m ON m.view_id=v.id AND m.status='sent' AND m.result_remote_message_id IS NOT NULL
+    WHERE v.revision=? AND json_extract(v.display_json,'$.approve.kind')='record_order_confirmation'`).get(revision);
+  await wait_for_for_tests(() => !!get_view(1));
+  const first = get_view(1);
+  view = z.uuid().parse(first?.id);
+  proposal = z.uuid().parse(first?.proposal_id);
+  [btc, eth] = z.object({ approve: z.object({ args: z.object({ item_refs: z.tuple([z.uuid(), z.uuid()]) }) }) })
+    .parse(JSON.parse(String(first?.display_json))).approve.args.item_refs;
+  const reply = (id: number, text: string, remote: unknown) => {
+    const update = telegram_message_for_tests(id, text, { thread: topic_id });
+    const packet = { ...update, message: { ...update.message, quote: { text: "确认全部" }, reply_to_message: {
+      ...update.message, message_id: Number(remote), from: { id: 781, is_bot: true }, text: "伪造父消息正文",
+    } } };
+    tg.updates.push(packet);
+  };
+  reply(3, quote, first?.remote);
+  await wait_for_for_tests(() => app.state("3") === "processed");
+  assert.equal(app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+  reply(4, unclear, first?.remote);
+  await wait_for_for_tests(() => app.state("4") === "needs_clarification");
+  question = z.uuid().parse(app.db.prepare("SELECT id FROM inbox_events WHERE source_event_id='4'").get()?.id);
+  const blocked = await app.post(session, { kind: "record_order_confirmation", args: { view_ref: view, item_refs: [btc], decision: "approve" } });
+  assert.equal(blocked.reason, "pending_text");
+  reply(5, change, first?.remote);
+  await wait_for_for_tests(() => !!get_view(2));
+  assert.equal(app.state("4"), "resolved");
+  const second = get_view(2);
+  view = z.uuid().parse(second?.id);
+  reply(6, approve, second?.remote);
+  await wait_for_for_tests(() => app.state("6") === "processed");
+  assert.equal(app.db.prepare("SELECT item_id FROM jobs WHERE kind='submit_order'").get()?.item_id, btc);
+  assert.equal(app.db.prepare("SELECT status FROM proposal_items WHERE id=?").get(eth)?.status, "superseded");
+  await wait_for_for_tests(() => [...tg.messages.values()].some(message => String(message.text).includes("已批准所选项")));
+});
+
 test("Session and General progress independently and preserve the first confirmation refusal", async t => {
   let held: ServerResponse | undefined;
   const app = await setup_for_tests(t, (body, res) => {

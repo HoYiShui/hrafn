@@ -1,14 +1,23 @@
 import { z } from "zod";
-import { parse_decimal_string } from "./parsers.js";
+import { parse_decimal_string, parse_revision } from "./parsers.js";
+import type { AccountRef, BindingRef, ContextRecordRef, DecimalString, OrderIntent, OrderRef, Revision,
+  SystemVersionRef } from "./protocols.js";
 
-const decimal = z.string().regex(/^-?\d{1,64}(?:\.\d{1,64})?$/u).refine(value => parse_decimal_string(value).kind === "ok");
-const source_version = z.strictObject({ record_ref: z.uuid(), revision: z.int().positive() });
+function uuid_ref<Ref extends string>() {
+  return z.uuid().pipe(z.custom<Ref>(value => z.uuid().safeParse(value).success));
+}
+
+const decimal = z.string().regex(/^\d{1,64}(?:\.\d{1,64})?$/u);
+const decimal_string = z.custom<DecimalString>(value => parse_decimal_string(value).kind === "ok");
+const source_version = z.strictObject({ record_ref: uuid_ref<ContextRecordRef>(),
+  revision: z.int().positive().pipe(z.custom<Revision>(value => parse_revision(value).kind === "ok")) });
 
 export const order_decision = z.enum(["approve", "reject", "defer"]);
 export const binding_account = z.union([z.enum(["demo-empty", "demo-open"]), z.uuid()]);
 const field = z.string().trim().min(1).max(160).refine(text => !/[\x00-\x1f\x7f]/u.test(text) && text.isWellFormed());
-const positive = decimal.refine(text => !text.startsWith("-") && /[1-9]/u.test(text));
-const ratio = positive.refine(text => /^(?:0*\.[0-9]+|0*1(?:\.0+)?)$/u.test(text));
+const nonzero = decimal.refine(text => /[1-9]/u.test(text));
+const positive = nonzero.pipe(decimal_string);
+const ratio = nonzero.refine(text => /^(?:0+\.[0-9]+|0*1(?:\.0+)?)$/u.test(text)).pipe(decimal_string);
 const quantity = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("absolute"), quantity: positive, unit: field }),
   z.strictObject({ kind: z.literal("proportion"), ratio, basis: source_version, basis_description: field, rounding_policy: field }),
@@ -22,14 +31,15 @@ const method = z.discriminatedUnion("kind", [market,
 ]);
 const protection = z.strictObject({ purpose: z.enum(["take_profit", "stop_loss"]),
   trigger_price: positive, trigger_basis, quantity });
-const account = { account_ref: binding_account, binding_ref: z.uuid() };
+const account = { account_ref: binding_account.pipe(z.custom<AccountRef>(value => binding_account.safeParse(value).success)),
+  binding_ref: uuid_ref<BindingRef>() };
 export const order_intent = z.discriminatedUnion("action", [
-  z.strictObject({ action: z.literal("place"), ...account, system_version_ref: z.uuid(), market: field,
+  z.strictObject({ action: z.literal("place"), ...account, system_version_ref: uuid_ref<SystemVersionRef>(), market: field,
     side: z.enum(["buy", "sell"]), position_effect: z.enum(["increase", "reduce"]), quantity, method,
     protections: z.array(protection).max(2).refine(values => new Set(values.map(value => value.purpose)).size === values.length),
     account_impact: field }),
-  z.strictObject({ action: z.literal("cancel"), ...account, order_ref: z.uuid(), reason: field }),
-]);
+  z.strictObject({ action: z.literal("cancel"), ...account, order_ref: uuid_ref<OrderRef>(), reason: field }),
+]) satisfies z.ZodType<OrderIntent>;
 const item_refs = z.array(z.uuid()).min(1).max(8).refine(ids => new Set(ids).size === ids.length);
 const orders = z.array(order_intent).min(1).max(8);
 export const order_proposal = z.strictObject({ kind: z.literal("order"), items: orders });

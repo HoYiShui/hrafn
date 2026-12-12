@@ -6,6 +6,7 @@ import { get_failed_text_notice, get_pending_text_notice } from "./session-text.
 import { failed_session_input } from "./session-queue.js";
 import { define_operation } from "../store/db-operation.js";
 import { scope_selector } from "../adapters/http/protocol.js";
+import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
 import { inbound_record_request, ingress_operations } from "./ingress.js";
 
 const scope_row = z.object({ id: z.string(), kind: z.enum(["general", "session"]) });
@@ -30,7 +31,8 @@ export const client_scope_operations = {
       JOIN trading_sessions s ON s.id=c.session_id AND s.status='active' AND s.route_json=?
       JOIN trading_systems t ON t.id=s.system_id AND t.status<>'archived' WHERE c.id=? AND c.kind='session'`)
       .get(target_json, scope_ref)) return null;
-    if (reply_to && !has_sent_topic_reminder(db, { scope_id: scope_ref, source, target_json, remote_id: reply_to })) return null;
+    if (reply_to && !has_sent_topic_reminder(db, { scope_id: scope_ref, source, target_json, remote_id: reply_to })
+      && !get_delivered_topic_proposal(db, { scope_ref, source, target_json, remote_id: reply_to })) return null;
     const result = ingress_operations.record_inbound_event.run(db, { authorization, received_at, event: {
       source_event_id, kind: "user_message", payload_json: JSON.stringify({ text, target, reply_to }),
     } });

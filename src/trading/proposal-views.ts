@@ -24,6 +24,24 @@ export function get_proposal_view(db: DatabaseSync, session_ref: string, view_re
     replacement_map: JSON.parse(replacement_map_json), items };
 }
 
+export function get_delivered_topic_proposal(db: DatabaseSync, origin: {
+  scope_ref: string; source: string; target_json: string; remote_id: string;
+}) {
+  const matches = db.prepare(`SELECT v.id view_ref,v.display_json,m.id message_ref FROM outbox_messages m
+    JOIN conversation_scopes c ON c.id=m.scope_id
+    JOIN trading_sessions s ON s.id=c.session_id AND s.route_json=m.target_snapshot_json
+    JOIN proposal_views v ON v.id=m.view_id AND v.session_id=s.id AND v.sealed_at IS NOT NULL
+    JOIN inbox_events owner ON owner.scope_id=m.scope_id AND owner.seq=1 AND owner.source=?
+      AND json_extract(owner.payload_json,'$.target')=m.target_snapshot_json
+    WHERE m.scope_id=? AND m.target_snapshot_json=? AND m.result_remote_message_id=?
+      AND m.operation='send' AND m.health_revision IS NULL AND m.status='sent'
+      AND json_extract(m.delivery_result_json,'$.kind')='sent'
+      AND json_extract(m.content_json,'$.session_view')=v.id
+      AND json_extract(m.content_json,'$.text')=json_extract(v.display_json,'$.text') LIMIT 2`)
+    .all(origin.source, origin.scope_ref, origin.target_json, origin.remote_id);
+  return matches.length === 1 ? z.object({ view_ref: z.uuid(), display_json: z.string(), message_ref: z.uuid() }).parse(matches[0]) : null;
+}
+
 export function read_proposal_view(db: DatabaseSync, session_ref: string, view_ref: string) {
   const view = get_proposal_view(db, session_ref, view_ref);
   if (!view || !db.prepare(`SELECT 1 FROM trading_sessions s JOIN trading_systems t ON t.id=s.system_id

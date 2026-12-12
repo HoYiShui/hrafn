@@ -32,7 +32,8 @@ export async function poll_telegram(
             const scope = input.target.topic.kind === "general"
               ? await db.execute("get_client_scope", "general", signal)
               : await db.execute("get_telegram_topic_scope", input.target, signal);
-            const operation = parse_topic_command(input, scope && "session_ref" in scope ? scope.session_ref : null, update.callback_query);
+            const operation = parse_topic_command(input, scope && "session_ref" in scope ? scope.session_ref : null,
+              update.callback_query, access.source);
             if (operation) {
               await sessions.record({ operation, now: Date.now(), request_id: String(update.update_id), origin: {
                 channel: "telegram", source: access.source, user_id: input.user_id, target: input.target,

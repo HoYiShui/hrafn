@@ -9,7 +9,7 @@ import type { parse_telegram_input } from "./protocol.js";
 type Input = NonNullable<ReturnType<typeof parse_telegram_input>>;
 const message_id = z.object({ message: z.object({ message_id: z.int().positive() }) });
 
-export function parse_topic_command(input: Input, session: unknown, callback: unknown): SessionRequest["operation"] | undefined {
+export function parse_topic_command(input: Input, session: unknown, callback: unknown, source?: string): SessionRequest["operation"] | undefined {
   if (input.target.topic.kind !== "topic") return;
   if (input.kind === "user_message" && input.text.startsWith("/session ")) {
     const args = create_session.safeParse({ name: input.text.slice(9) });
@@ -29,6 +29,16 @@ export function parse_topic_command(input: Input, session: unknown, callback: un
         ...(item !== undefined && { ordinal: Number(item) }) };
     }
     return;
+  }
+  if (/^\/choose(?:\s|$)/u.test(input.text)) {
+    const match = /^\/choose (approve|reject|defer) ([1-8](?:,[1-8]){0,7})$/u.exec(input.text);
+    const action = decision.safeParse(match?.[1]);
+    const ordinals = match?.[2]?.split(",").map(Number) ?? [];
+    const parent = input.reply?.kind === "bot_message" && input.reply.bot_source === source
+      ? z.int().positive().safeParse(Number(input.reply.message_id)) : null;
+    return action.success && parent?.success && new Set(ordinals).size === ordinals.length
+      ? { kind: "order_selection", session_ref, decision: action.data, message_id: parent.data, ordinals }
+      : { kind: "invalid", session_ref };
   }
   if (/^\/(?:binding|unbind|session)\s*$/u.test(input.text)) return { kind: "binding_status", session_ref };
   if (/^\/binding\s/u.test(input.text)) return { kind: "invalid", session_ref };
