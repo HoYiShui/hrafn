@@ -14,3 +14,5 @@
 | [account-read](account-read.md) | 查看、授予或撤销合成账户的只读事实授权 |
 | [mark-at](mark-at.md) | 按截止时间离线重放 Backpack Mark |
 | [session](session.md) | 核对 Watch、复议、证据和 Memory，并分页重组完整 Session 历史 |
+
+[Session 自由对话](session-conversation.md)串起 `send`、`receipt`、`result` 和 `session`，覆盖普通文本的收件、回复与失败恢复。
