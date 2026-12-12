@@ -41,11 +41,13 @@ chat09b result --scope "session:$sid" --request-id demo-ask-09b
 | 原输入的情况 | Telegram 命令 | HTTP 命令正文 | 成功回执 |
 | --- | --- | --- | --- |
 | 误发且尚未纳入 Run，或失败后提示可放弃 | `/withdraw <input_ref>` | `{"kind":"withdraw_text","input_ref":"<event_ref>"}` | `withdrawn` |
-| 回复失败，提示已有记录，核对后决定保留 | `/finish <input_ref>` | `{"kind":"finish_text","input_ref":"<event_ref>"}` | `finished`，`retained_refs` 列出保留的记录 |
+| 回复失败，提示已有记录或已关闭澄清，核对后决定保留 | `/finish <input_ref>` | `{"kind":"finish_text","input_ref":"<event_ref>"}` | `finished`，`retained_refs` 列出保留的记录 |
 
-`input_ref` 填原收件回执的 `event_ref`。HTTP 用新的 `Idempotency-Key` 提交到 `POST /v1/sessions/<session_ref>`，或把 JSON 送入 `chat09b session "$sid" --request-id <新请求ID>`。用 `chat09b session "$sid"` 核对已保存的证据、Memory 和观察，勿重复提交。仍有未决调用或关联澄清时不能强行结束。收到 `not_withdrawable` 或 `not_finishable` 后重查原结果。
+`input_ref` 填原收件回执的 `event_ref`。HTTP 用新的 `Idempotency-Key` 提交到 `POST /v1/sessions/<session_ref>`，或把 JSON 送入 `chat09b session "$sid" --request-id <新请求ID>`。用 `chat09b session "$sid"` 核对已保存的证据、Memory 和观察，勿重复提交。仍有未决调用或无法核对的关闭记录时，处理失败的文本继续阻止确认。收到 `not_withdrawable` 或 `not_finishable` 后重查原结果。
 
 普通追问可随回复完成。阻塞澄清 `needs_clarification` 会继续阻止确认。原发送者须发新消息明确说明无需修改或放弃原请求，等 core 记录澄清已关闭。关闭澄清不会修改、取消或批准提案。
+
+如果 core 已记录澄清关闭，但回复澄清的那条新消息随后处理失败，对新消息的 `input_ref` 提交 `finish_text`。core 核对成功工具回执和原澄清的关闭依据。`retained_refs` 包含已关闭澄清的引用，原关闭记录和回执仍可查。恢复后，同批尚未回复的消息继续处理，并在处理完之前继续阻止确认。
 
 全部前序文本处理完后，重新核对展示，换新请求 ID 或再次点击确认。重投旧请求始终返回原拒绝。
 

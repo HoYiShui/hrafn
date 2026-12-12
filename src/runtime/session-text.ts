@@ -1,6 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { refuse_session_command, type SessionInput, type SessionResult } from "../contracts/session.js";
+import { note } from "../contracts/watch.js";
 import { failed_session_input } from "./session-queue.js";
 
 export function get_pending_text_notice(channel: "http" | "telegram", input_ref: string, stage: "receipt" | "barrier" = "receipt") {
@@ -15,6 +17,36 @@ const same_sender = `e.scope_id=current.scope_id AND e.seq<current.seq AND e.sou
     (json_extract(e.payload_json,'$.target.topic.kind')='topic'
       AND json_extract(e.payload_json,'$.target')=json_extract(current.payload_json,'$.target')))`;
 
+const clarification_resolution_args = z.strictObject({
+  clarification_refs: z.array(z.uuid()).min(1).max(16),
+  resolution: z.strictObject({ kind: z.enum(["clarified_without_change", "abandoned_request"]), explanation: note }),
+});
+
+const persisted_resolution_call = z.object({ id: z.uuid(), host_call_id: z.uuid(), args_json: z.string(), result: z.string() });
+
+function get_closed_clarification_refs(db: DatabaseSync, input_ref: string, row: unknown) {
+  const call = persisted_resolution_call.safeParse(row);
+  if (!call.success || call.data.host_call_id !== call.data.id) return;
+  const { id, args_json, result } = call.data;
+  const args = clarification_resolution_args.safeParse(JSON.parse(args_json));
+  if (!args.success) return;
+  const { clarification_refs, resolution } = args.data;
+  const closures = clarification_refs.map(clarification_ref => ({ clarification_ref, resolved_by_input_ref: input_ref }));
+  if (new Set(clarification_refs).size !== clarification_refs.length || !isDeepStrictEqual(JSON.parse(result), { closures })) return;
+  const get_resolution = db.prepare(`SELECT e.resolution_json FROM inbox_events e
+    JOIN inbox_events current ON ${same_sender}
+    WHERE e.id=? AND current.id=? AND e.resolved_by_event_id=current.id
+      AND e.kind='user_message' AND e.semantic_status='resolved' AND e.needs_clarification=0
+      AND json_extract(e.clarification_json,'$.kind')='blocking_clarification'
+      AND json_extract(e.payload_json,'$.target') IS json_extract(current.payload_json,'$.target')`);
+  const expected = { ...resolution, tool_call_ref: id };
+  for (const ref of clarification_refs) {
+    const row = get_resolution.get(ref, input_ref);
+    if (typeof row?.resolution_json !== "string" || !isDeepStrictEqual(JSON.parse(row.resolution_json), expected)) return;
+  }
+  return clarification_refs;
+}
+
 function recovery(db: DatabaseSync, input_ref: string): {
   kind: "finish_text" | "withdraw_text"; channel: SessionInput["channel"]; effects: string[];
 } | undefined {
@@ -24,21 +56,30 @@ function recovery(db: DatabaseSync, input_ref: string): {
       AND e.clarification_message_id IS NULL AND json_type(e.payload_json,'$.text')='text'
       AND (e.run_id IS NULL OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.id=e.run_id AND r.scope_id=e.scope_id
         AND (r.status='failed' OR (r.status='queued' AND ${failed_session_input}))))
-      AND NOT EXISTS (SELECT 1 FROM inbox_events q WHERE q.resolved_by_event_id=e.id)
       AND NOT EXISTS (SELECT 1 FROM proposal_decisions d WHERE d.input_id=e.id)
       AND NOT EXISTS (SELECT 1 FROM outbox_messages m WHERE m.scope_id=e.scope_id AND m.dedupe_key IN
         ('http:reply:'||e.id,'telegram:reply:'||e.id))`).get(input_ref);
   if (!input) return;
   const session = z.uuid().parse(input.session_id);
   const effects = new Set<string>();
-  const calls = db.prepare(`SELECT t.tool_name,t.status,original.status original_status,t.canonical_call_id,
-    original.input_id original_input,coalesce(original.result_json,t.result_json) result
-    FROM tool_calls t LEFT JOIN tool_calls original ON original.id=t.canonical_call_id WHERE t.input_id=?`).all(input_ref);
+  const closed_clarifications = new Set<string>();
+  const calls = db.prepare(`SELECT t.id,t.host_call_id,t.args_json,t.tool_name,t.status,t.canonical_call_id,
+    original.status original_status,original.input_id original_input,coalesce(original.result_json,t.result_json) result
+    FROM tool_calls t LEFT JOIN tool_calls original ON original.id=t.canonical_call_id AND original.canonical_call_id IS NULL
+      AND original.tool_name=t.tool_name AND original.args_json=t.args_json AND original.args_digest=t.args_digest
+    WHERE t.input_id=?`).all(input_ref);
   for (const call of calls) {
     if (call.canonical_call_id && (call.original_status !== "succeeded" || call.original_input !== input_ref)) return;
     if (call.status === "failed" && !call.canonical_call_id) continue;
     if (call.status !== "succeeded") return;
     if (call.tool_name === "build_session_context") continue;
+    if (call.tool_name === "record_clarification_resolution") {
+      if (call.canonical_call_id) continue;
+      const refs = get_closed_clarification_refs(db, input_ref, call);
+      if (!refs) return;
+      for (const ref of refs) closed_clarifications.add(ref);
+      continue;
+    }
     const result = JSON.parse(z.string().parse(call.result));
     if (call.tool_name === "record_evidence" || call.tool_name === "record_memory") {
       if (!db.prepare(`SELECT 1 FROM context_records WHERE session_id=? AND id=? AND kind=? AND revision=?
@@ -55,9 +96,12 @@ function recovery(db: DatabaseSync, input_ref: string): {
     .all(session, input_ref, session, input_ref)) {
     if (!effects.has(z.uuid().parse(row.id))) return;
   }
+  const linked = db.prepare("SELECT count(*) count FROM inbox_events WHERE resolved_by_event_id=?").get(input_ref);
+  if (linked?.count !== closed_clarifications.size) return;
+  for (const ref of closed_clarifications) effects.add(ref);
   const channel: SessionInput["channel"] = input.source === "http" ? "http" : "telegram";
-  if (!effects.size) return { kind: "withdraw_text" as const, channel, effects: [] };
-  return { kind: "finish_text" as const, channel, effects: [...effects] };
+  if (!effects.size) return { kind: "withdraw_text", channel, effects: [] };
+  return { kind: "finish_text", channel, effects: [...effects] };
 }
 
 export function get_failed_text_notice(db: DatabaseSync, input_ref: string) {
@@ -92,7 +136,7 @@ export function close_session_text(db: DatabaseSync, input: SessionInput, target
   const action = sender && recovery(db, target);
   const finish = kind === "finish_text";
   if (action?.kind !== kind) return finish
-    ? refuse_session_command("not_finishable", "仅原发送者可结束已保存记录且无未决调用或关联澄清的失败讨论。")
+    ? refuse_session_command("not_finishable", "仅原发送者可结束已保存记录的失败讨论。未决调用或无法核对的澄清仍须处理。")
     : refuse_session_command("not_withdrawable", "不能放弃该输入。仅原发送者可放弃本人在本会话尚未处理的普通文本。");
   const outcome = JSON.stringify({ kind: finish ? "finished_text" : "withdrawn_text",
     ...(finish ? { finished_by_input_ref: input.input_ref, retained_refs: action.effects } : { withdrawn_by_input_ref: input.input_ref }),
