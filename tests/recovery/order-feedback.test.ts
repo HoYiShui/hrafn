@@ -131,6 +131,24 @@ async function create_feedback_fixture_for_tests(t: TestContext) {
     native_feedback, native_row, progress, completed_tool, decide, decided, jobs, status };
 }
 
+test("later defer blocks the entire grouped choice including an approval in second position", async t => {
+  const f = await create_feedback_fixture_for_tests(t);
+  const input = await f.send(`展示 ${f.view_ref}，暂缓 ETH，批准 BTC。`);
+  await f.start_agent();
+  const held = await f.next_request(input);
+  const stop = f.confirmation("defer", [f.btc]);
+  const receipt = await f.command(stop, "later-defer");
+  assert.equal(receipt.reason, "pending_text");
+  held.answer(model_tool("record_order_confirmation", { choices: [f.selection("defer", [f.eth]), f.selection("approve")] }));
+  await f.decided(input);
+  const decisions = f.decide.all(input);
+  assert.deepEqual(decisions.map(row => row.item_id).sort(), [f.btc, f.eth].sort());
+  assert.ok(decisions.every(row => row.outcome === "rejected" && row.reason === "pending_text"));
+  assert.deepEqual([f.status(f.btc), f.status(f.eth)], ["proposed", "proposed"]);
+  assert.deepEqual(f.jobs(), []);
+  assert.deepEqual(await f.command(stop, "later-defer"), receipt);
+});
+
 const structured_cases = [
   { source: "choose", action: "defer", matches: true },
   { source: "choose", action: "reject", matches: true },

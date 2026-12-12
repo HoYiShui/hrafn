@@ -13,7 +13,6 @@ export function record_order_choices(db: DatabaseSync, input: SessionInput, sele
     }));
   }
 
-  // A business refusal returns normally. Undo sibling effects before saving a refusal for the whole group.
   db.exec("SAVEPOINT order_choices");
   const choices = record(barrier);
   const invalid = choices.some(result => !result.decision_ref);
