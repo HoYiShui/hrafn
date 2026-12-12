@@ -159,6 +159,28 @@ const next_outbox_message = `SELECT pending.id,
     AND ${deliverable_cleanup}))
   ORDER BY pending.operation<>'unpin', pending.next_attempt_at, pending.created_at, pending.id LIMIT 1`;
 
+const telegram_reply = "telegram:reply:";
+
+function is_binding_reply_current(db: DatabaseSync, input_id: string, message_id: string, source: string, users: string[]) {
+  const row = db.prepare(`SELECT e.source,json_extract(e.principal_json,'$.id') user_id,
+      json_extract(e.processing_json,'$.result.state') expected_status,
+      json_extract(e.processing_json,'$.result.binding_ref') binding_ref,
+      json_extract(e.processing_json,'$.result.generation') generation,
+      b.id,b.status,b.binding_generation,
+      (s.status='active' AND t.status<>'archived' AND s.route_json=m.target_snapshot_json
+        AND s.id=json_extract(e.processing_json,'$.result.session_ref') AND m.scope_id=e.scope_id
+        AND m.id=json_extract(e.processing_json,'$.message_ref')) same_topic
+    FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id JOIN trading_sessions s ON s.id=c.session_id
+    JOIN trading_systems t ON t.id=s.system_id JOIN outbox_messages m ON m.id=?
+    LEFT JOIN account_bindings b ON b.session_id=s.id AND b.closed_at IS NULL
+    WHERE e.id=? AND json_extract(e.processing_json,'$.kind')='session_command'
+      AND json_extract(e.processing_json,'$.result.state') IN ('active','closing','unbound')`).get(message_id, input_id);
+  if (!row) return true;
+  if (row.same_topic !== 1 || row.source !== source || typeof row.user_id !== "string" || !users.includes(row.user_id)) return false;
+  if (row.expected_status === "unbound") return row.id === null;
+  return row.id === row.binding_ref && row.binding_generation === row.generation && row.status === row.expected_status;
+}
+
 export const outbox_operations = {
   has_due_outbox_message: define_operation("read", instant, (db, now) =>
     db.prepare(next_outbox_message).get(now) !== undefined),
@@ -181,11 +203,17 @@ export const outbox_operations = {
       .get(owner, now + 60_000, candidate.id);
     return claim_row.parse({ ...row, mode: candidate.mode });
   }),
-  is_outbox_claim_current: define_operation("read", z.object({ id, owner: id, claim_generation: revision }), (db, claim) =>
-    db.prepare(`SELECT 1 FROM outbox_messages m WHERE m.id=? AND m.status='sending' AND m.lease_owner=?
+  is_outbox_claim_current: define_operation("read", z.object({ id, owner: id, claim_generation: revision,
+    source: id, users: z.array(id) }), (db, claim) => {
+    const message = db.prepare(`SELECT m.dedupe_key FROM outbox_messages m WHERE m.id=? AND m.status='sending' AND m.lease_owner=?
       AND m.claim_generation=? AND (m.health_revision IS NULL OR m.operation='unpin' OR EXISTS (
         SELECT 1 FROM health_settings h WHERE h.desired_enabled=1 AND h.revision=m.health_revision
-          AND h.target_snapshot_json=m.target_snapshot_json))`).get(claim.id, claim.owner, claim.claim_generation) !== undefined),
+          AND h.target_snapshot_json=m.target_snapshot_json))`).get(claim.id, claim.owner, claim.claim_generation);
+    if (!message) return false;
+    const key = z.string().parse(message.dedupe_key);
+    if (!key.startsWith(telegram_reply)) return true;
+    return is_binding_reply_current(db, key.slice(telegram_reply.length), claim.id, claim.source, claim.users);
+  }),
   record_outbox_outcome: define_operation("write", z.object({ id, owner: id, claim_generation: revision, now: instant,
     outcome: z.union([receipt_outcome, z.object({ kind: z.literal(["cancelled", "deferred"]) })]) }), (db, args) => {
     const { now } = args;

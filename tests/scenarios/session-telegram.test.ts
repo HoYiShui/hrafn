@@ -2,6 +2,11 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { z } from "zod";
+import { create_telegram_client } from "../../src/adapters/telegram/client.js";
+import { poll_telegram } from "../../src/adapters/telegram/poll.js";
+import { start_session_runtime } from "../../src/bootstrap/session-runtime.js";
+import { run_outbox } from "../../src/delivery/outbox-worker.js";
+import { open_database } from "../../src/store/db.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_callback_for_tests, telegram_message_for_tests,
   topic_id, user_id } from "./telegram-fixture.js";
@@ -71,16 +76,12 @@ test("a second /session in the same Topic records a reply without creating anoth
   no_trading_effects();
 });
 
-test("Telegram only accepts the displayed button in its authorized Topic and replays it once", async (t) => {
-  const tg = await create_telegram_fixture_for_tests(t);
-  const f = await create_core_fixture_for_tests(t);
-  const core = await f.start(tg.env);
-  using db = new DatabaseSync(f.db, { readOnly: true });
+function topic_for_tests(tg: Awaited<ReturnType<typeof create_telegram_fixture_for_tests>>, db: DatabaseSync) {
   function message(id: number, text: string, thread = topic_id) {
     tg.updates.push(telegram_message_for_tests(id, text, { thread }));
   }
-  async function delivered(pattern: RegExp) {
-    const find = () => [...tg.messages].find(([, args]) => pattern.test(String(args.text)));
+  async function delivered(pattern: RegExp, after = 0) {
+    const find = () => [...tg.messages].find(([id, args]) => id > after && pattern.test(String(args.text)));
     await wait_for_for_tests(() => !!find());
     const match = find();
     assert.ok(match);
@@ -99,6 +100,15 @@ test("Telegram only accepts the displayed button in its authorized Topic and rep
     callback.callback_query.message.message_thread_id = thread;
     tg.updates.push(callback);
   }
+  return { message, delivered, button };
+}
+
+test("Telegram only accepts the displayed button in its authorized Topic and replays it once", async (t) => {
+  const tg = await create_telegram_fixture_for_tests(t);
+  const f = await create_core_fixture_for_tests(t);
+  const core = await f.start(tg.env);
+  using db = new DatabaseSync(f.db, { readOnly: true });
+  const { message, delivered, button } = topic_for_tests(tg, db);
   tg.updates.push(telegram_message_for_tests(1, "/session forbidden", { thread: topic_id, user: 999 }));
   message(2, "/session topic-a");
   await delivered(/请选择.*账户/);
@@ -166,3 +176,179 @@ test("Telegram only accepts the displayed button in its authorized Topic and rep
   await delivered(/已独占 demo-empty/);
   assert.equal(db.prepare("SELECT count(*) n FROM account_bindings").get()?.n, 2);
 });
+
+test("Topic recovers a lost binding reply after SIGKILL and requires separate unbind approval", async t => {
+  const tg = await create_telegram_fixture_for_tests(t);
+  const f = await create_core_fixture_for_tests(t);
+  const core = f.launch(tg.env, "src/bootstrap/role-process.ts");
+  await wait_for_for_tests(() => core.stdout.includes('"kind":"core_ready"'));
+  using db = new DatabaseSync(f.db, { readOnly: true });
+  const { message, delivered, button } = topic_for_tests(tg, db);
+  message(1, "/session recover");
+  const created = await delivered(/请选择/);
+  message(2, "/bind demo-open");
+  const display = await delivered(/持仓和挂单，会影响/);
+  tg.hooks.set("sendMessage", (_call, response) => {
+    tg.hooks.delete("sendMessage");
+    response.destroy();
+    return true;
+  });
+  button(3, display);
+  const lost = db.prepare(`SELECT status,attempts FROM outbox_messages WHERE dedupe_key=
+    (SELECT 'telegram:reply:'||id FROM inbox_events WHERE source_event_id='3')`);
+  await wait_for_for_tests(() => lost.get()?.status === "response_lost");
+  assert.ok(core.child.kill("SIGKILL"));
+  assert.equal((await core.finished).signal, "SIGKILL");
+  assert.equal(tg.messages.size, 2);
+  await f.start(tg.env);
+  button(4, display);
+  const repeated = await delivered(/已处理/);
+  message(5, "/unbind");
+  const bare = await delivered(/./, repeated.id);
+  message(6, "/binding");
+  const current = await delivered(/./, bare.id);
+  assert.equal(db.prepare("SELECT count(*) n FROM inbox_events WHERE semantic_status='pending'").get()?.n, 0);
+  for (const notice of [created, repeated]) assert.match(String(notice.args.text), /\/binding\b/);
+  const command = String(current.args.text).match(/^\/unbind (\S+)$/mu);
+  assert.ok(command);
+  const ref = z.uuid().parse(command[1]);
+  for (const status of [bare, current]) {
+    assert.match(String(status.args.text), /当前绑定.*demo-open.*第 1 代/);
+    assert.ok(String(status.args.text).includes(command[0]));
+    assert.equal(status.args.reply_markup, undefined);
+  }
+  const binding = db.prepare("SELECT status FROM account_bindings WHERE id=?");
+  assert.equal(binding.get(ref)?.status, "active");
+  tg.updates.push(telegram_message_for_tests(7, "/binding", { thread: topic_id, user: 999 }),
+    telegram_message_for_tests(8, "/binding", { thread: topic_id, chat: -999 }));
+  message(9, "/session other", topic_id + 1);
+  message(10, "/binding", topic_id + 1);
+  await wait_for_for_tests(() => [...tg.messages.values()].some(m => m.message_thread_id === topic_id + 1 && /未绑定/.test(String(m.text))));
+  assert.equal(db.prepare("SELECT count(*) n FROM inbox_events WHERE source_event_id IN ('7','8')").get()?.n, 0);
+  assert.equal([...tg.messages.values()].filter(m => String(m.text).includes(ref)).length, 2);
+  message(11, command[0]);
+  const unbind = await delivered(/关闭新入场/);
+  assert.ok(String(unbind.args.text).includes(ref));
+  assert.equal(binding.get(ref)?.status, "active");
+  const before_release = tg.calls.length;
+  tg.hooks.set("sendMessage", async () => {
+    tg.hooks.delete("sendMessage");
+    message(13, "/binding");
+    button(14, unbind);
+    await wait_for_for_tests(() => binding.get(ref)?.status === "closed", 3000);
+    return false;
+  });
+  message(12, "/session repeat");
+  const reminder = await delivered(/已存在/);
+  assert.match(String(reminder.args.text), /\/binding\b/);
+  const released = await delivered(/已释放/);
+  assert.equal(binding.get(ref)?.status, "closed");
+  message(15, "/binding");
+  const empty = await delivered(/未绑定/, released.id);
+  assert.equal(db.prepare(`SELECT count(*) n FROM inbox_events e JOIN outbox_messages o
+    ON o.id=json_extract(e.processing_json,'$.message_ref') WHERE e.source_event_id IN ('13','14') AND o.status='cancelled'`).get()?.n, 2);
+  assert.equal(tg.calls.slice(before_release).filter(c => c.method === "sendMessage" && /\/unbind |仍占用/.test(String(c.args.text))).length, 0);
+  assert.ok(!String(empty.args.text).includes(ref));
+  assert.equal(tg.calls.filter(c => c.method === "sendMessage" && /已独占/.test(String(c.args.text))).length, 1);
+  assert.equal(lost.get()?.status, "response_lost");
+  assert.equal(lost.get()?.attempts, 1);
+});
+
+test("Topic drops a queued binding lookup when the requesting user loses access", async t => {
+  const tg = await create_telegram_fixture_for_tests(t);
+  const f = await create_core_fixture_for_tests(t);
+  const core = await f.start(tg.env);
+  using db = new DatabaseSync(f.db, { readOnly: true });
+  const { message, delivered, button } = topic_for_tests(tg, db);
+  message(1, "/session access");
+  message(2, "/bind demo-open");
+  button(3, await delivered(/持仓和挂单，会影响/));
+  const active = await delivered(/已独占/);
+  tg.hooks.set("sendMessage", (_call, response) => {
+    tg.hooks.delete("sendMessage");
+    response.writeHead(429).end(JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 2 } }));
+    return true;
+  });
+  message(4, "/binding");
+  const lookup = db.prepare(`SELECT status,attempts FROM outbox_messages WHERE dedupe_key=
+    (SELECT 'telegram:reply:'||id FROM inbox_events WHERE source_event_id='4')`);
+  await wait_for_for_tests(() => lookup.get()?.attempts === 1 && lookup.get()?.status === "queued");
+  core.child.kill("SIGTERM");
+  assert.equal((await core.finished).status, 0);
+  await f.start({ ...tg.env, TELEGRAM_ALLOWED_USER_IDS: "43" });
+  tg.updates.push(telegram_message_for_tests(5, "/session", { thread: topic_id, user: 43 }));
+  await delivered(/当前绑定.*demo-open/, active.id);
+  await wait_for_for_tests(() => ["sent", "cancelled"].includes(String(lookup.get()?.status)));
+  assert.equal([...tg.messages.values()].filter(m => /当前绑定.*demo-open/.test(String(m.text))).length, 1);
+  assert.equal(lookup.get()?.status, "cancelled");
+});
+
+for (const state of ["closing", "active"] as const) {
+  test(`Topic suppresses a rate-limited ${state} notice after release and rebinding`, async t => {
+    const tg = await create_telegram_fixture_for_tests(t);
+    const f = await create_core_fixture_for_tests(t);
+    await using sessions = await start_session_runtime(f.db);
+    const store = await open_database(f.db);
+    using db = new DatabaseSync(f.db, { readOnly: true });
+    const client = create_telegram_client(tg.token, tg.env.TELEGRAM_API_BASE_URL);
+    const access = { source: `telegram:${tg.token.split(":")[0]}`, chats: new Set([String(chat_id)]), users: new Set([String(user_id)]) };
+    const shutdown = new AbortController();
+    const loops = [poll_telegram(store, client, access, { connected: false, last_poll_at: null }, sessions, shutdown.signal),
+      run_outbox(store, client, access, shutdown.signal)];
+    const { message, delivered, button } = topic_for_tests(tg, db);
+    const stale = state === "closing" ? /解绑处理中.*第 1 代/ : /已独占 demo-open 第 1 代/;
+    const notice = db.prepare(`SELECT o.status,o.next_attempt_at,json_extract(e.processing_json,'$.result.state') state
+      FROM inbox_events e JOIN outbox_messages o ON o.id=json_extract(e.processing_json,'$.message_ref')
+      WHERE e.source_event_id=?`);
+    const request = state === "closing" ? "6" : "3";
+    let rate_limited: string | undefined;
+    tg.hooks.set("sendMessage", ({ args }, response) => {
+      if (!stale.test(String(args.text))) return false;
+      rate_limited = String(args.text);
+      tg.hooks.delete("sendMessage");
+      response.writeHead(429).end(JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 2 } }));
+      return true;
+    });
+    try {
+      message(1, "/session retry");
+      message(2, "/bind demo-open");
+      const first = await delivered(/持仓和挂单，会影响/);
+      button(3, first);
+      if (state === "closing") await delivered(/已独占 demo-open 第 1 代/);
+      else await wait_for_for_tests(() => notice.get(request)?.status === "queued" && rate_limited !== undefined);
+      message(4, "/binding");
+      const active = await delivered(/当前绑定.*demo-open/);
+      const command = String(active.args.text).match(/^\/unbind \S+$/mu);
+      assert.ok(command);
+      message(5, command[0]);
+      button(6, await delivered(/关闭新入场/));
+      await wait_for_for_tests(() => notice.get("6")?.state === "closing" && notice.get(request)?.status === "queued"
+        && rate_limited !== undefined);
+      const retry_at = z.int().parse(notice.get(request)?.next_attempt_at);
+      if (state === "closing") {
+        message(7, "/binding");
+        const closing = await delivered(/仍占用（closing）/);
+        assert.doesNotMatch(String(closing.args.text), /\/unbind /);
+      }
+      loops.push(sessions.run_unbindings(shutdown.signal));
+      const released = await delivered(/已释放 demo-open 第 1 代/);
+      message(8, "/bind demo-open");
+      button(9, await delivered(/持仓和挂单，会影响/, released.id));
+      await delivered(/已独占 demo-open 第 2 代/);
+      assert.ok(Date.now() < retry_at, "the second binding must arrive before the retry");
+      await wait_for_for_tests(() => Date.now() >= retry_at && ["sent", "cancelled"].includes(String(notice.get(request)?.status)));
+      const late = [...tg.messages].filter(([id, args]) => id > released.id && stale.test(String(args.text)));
+      assert.equal(late.length, 0, "late first-generation notices");
+      assert.equal(tg.calls.filter(c => c.method === "sendMessage" && c.args.text === rate_limited).length, 1);
+      assert.equal(notice.get(request)?.status, "cancelled");
+      assert.equal(notice.get("3")?.state, "active");
+      assert.equal(notice.get("6")?.state, "closing");
+      assert.deepEqual(db.prepare("SELECT status FROM account_bindings ORDER BY binding_generation").all().map(r => r.status),
+        ["closed", "active"]);
+    } finally {
+      shutdown.abort();
+      await Promise.allSettled(loops);
+      await store.close();
+    }
+  });
+}

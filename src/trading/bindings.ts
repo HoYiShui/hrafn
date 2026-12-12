@@ -13,6 +13,17 @@ export const binding_intent = z.discriminatedUnion("action", [
 ]);
 export type BindingIntent = z.infer<typeof binding_intent>;
 
+export function get_topic_binding_status(db: DatabaseSync, session_ref: string) {
+  const row = db.prepare(`SELECT id binding_ref,account_id account_ref,session_id session_ref,status,
+    binding_generation generation FROM account_bindings WHERE session_id=? AND closed_at IS NULL`).get(session_ref);
+  if (!row) return { state: "unbound", text: "本话题当前未绑定账户。发送 /bind demo-open 或 /bind demo-empty 查看绑定展示。" } as const;
+  const { binding_ref, account_ref, generation, status } = open_binding.parse(row);
+  const text = status === "active"
+    ? `本话题当前绑定 ${account_ref} 第 ${generation} 代（active）。发送下行命令查看解绑展示，单独确认后才会解绑。\n/unbind ${binding_ref}`
+    : `解绑处理中，${account_ref} 第 ${generation} 代仍占用（closing）。绑定 ${binding_ref}。稍后发送 /binding 查看进度。`;
+  return { state: status, binding_ref, account_ref, generation, text };
+}
+
 export function get_binding_snapshot(db: DatabaseSync, account: string, session: string) {
   const counts = db.prepare(`SELECT
     (SELECT coalesce(max(binding_generation),0) FROM account_bindings WHERE account_id=?) account_generation,

@@ -8,7 +8,7 @@ import { create_session, decision, demo_account, refuse_session_command, session
   type Session, type SessionInput, type SessionResult } from "../contracts/session.js";
 import { withdraw_session_text } from "../runtime/session-text.js";
 import { define_operation } from "../store/db-operation.js";
-import { binding_identity, has_demo_account, list_closing_bindings, release_binding } from "../trading/bindings.js";
+import { binding_identity, get_topic_binding_status, has_demo_account, list_closing_bindings, release_binding } from "../trading/bindings.js";
 import { present_session_proposal, record_session_confirmation } from "../trading/session-proposals.js";
 
 const origin = z.discriminatedUnion("channel", [z.strictObject({ channel: z.literal("http") }),
@@ -17,6 +17,7 @@ const origin = z.discriminatedUnion("channel", [z.strictObject({ channel: z.lite
 const operation = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("create"), args: create_session }),
   z.strictObject({ kind: z.literal("command"), session_ref: z.uuid(), command: session_command }),
+  z.strictObject({ kind: z.literal("binding_status"), session_ref: z.uuid() }),
   z.strictObject({ kind: z.literal("invalid"), session_ref: z.uuid() }),
   z.strictObject({ kind: z.literal("button"), session_ref: z.uuid(), view_ref: z.uuid(), decision, message_id: z.int().positive() }),
 ]);
@@ -81,9 +82,14 @@ function enqueue_session_reply(db: DatabaseSync, scope: string, destination: Tar
   return id;
 }
 
-function apply_session_command(db: DatabaseSync, input: SessionInput, action: SessionRequest["operation"], route: Target): SessionResult {
-  if (action.kind === "create") return { state: "created", text: `已建立 ${action.args.name}，Session ${input.session_ref}。\n请选择哪个合成账户用于此会话？demo-empty 为空，demo-open 已有持仓和挂单。可先确认系统，绑定另行确认。${route.channel === "telegram" ? "\n发送 /bind demo-open 或 /bind demo-empty。" : ""}` };
-  if (action.kind === "invalid") return refuse_session_command("invalid_command", "格式有误，请检查 /system、/bind、/unbind 或 /withdraw 的参数。放弃误发文本须指定一个输入编号。");
+function apply_session_command(db: DatabaseSync, input: SessionInput, action: SessionRequest["operation"],
+  route: Target): SessionResult | ReturnType<typeof get_topic_binding_status> {
+  if (action.kind === "binding_status") return get_topic_binding_status(db, input.session_ref);
+  if (action.kind === "create") {
+    const hint = route.channel === "telegram" ? "\n发送 /bind demo-open 或 /bind demo-empty。发送 /binding 查看当前绑定和解绑方式。" : "";
+    return { state: "created", text: `已建立 ${action.args.name}，Session ${input.session_ref}。\n请选择哪个合成账户用于此会话？demo-empty 为空，demo-open 已有持仓和挂单。可先确认系统，绑定另行确认。${hint}` };
+  }
+  if (action.kind === "invalid") return refuse_session_command("invalid_command", "格式有误，请检查 /system、/bind、/unbind 或 /withdraw 的参数。用 /binding 查询本话题，无需参数。放弃误发文本须指定一个输入编号。");
   if (action.kind === "button") {
     const row = db.prepare(`SELECT v.display_json FROM proposal_views v JOIN outbox_messages o ON o.view_id=v.id
       WHERE v.id=? AND v.session_id=? AND o.scope_id=? AND o.status='sent' AND o.result_remote_message_id=?
@@ -131,9 +137,9 @@ export const session_operations = {
       (SELECT coalesce(max(seq),0)+1 FROM inbox_events WHERE scope_id=?),?,?,1,?,'pending') RETURNING seq`)
       .get(input_ref, active.scope_ref, source, request_id, operation.kind === "button" || (operation.kind === "command"
         && "args" in operation.command) ? "user_callback" : "user_message", active.scope_ref, payload, user, now);
-    const input = { ...active, input_ref, now, seq: z.int().parse(row?.seq) };
+    const input = { ...active, input_ref, now, channel: origin.channel, seq: z.int().parse(row?.seq) };
     const result = existing
-      ? refuse_session_command("session_exists", `本话题已存在 Session：${existing.name}（${existing.session_ref}）。`)
+      ? refuse_session_command("session_exists", `本话题已存在 Session：${existing.name}（${existing.session_ref}）。发送 /binding 查看当前绑定和解绑方式。`)
       : apply_session_command(db, input, operation, route);
     const message_ref = enqueue_session_reply(db, active.scope_ref, route, `${route.channel}:reply:${input_ref}`, now,
       result.text, result.state === "presented" ? result.approve.args.view_ref : undefined);

@@ -112,6 +112,7 @@ function read_delivery_receipt(claim: OutboxClaim, remote: TelegramResult, chat_
 
 export async function run_outbox(db: Database, client: TelegramClient, access: TelegramAccess, signal: AbortSignal): Promise<void> {
   const owner = randomUUID();
+  const authorization = { source: access.source, users: [...access.users] };
   while (!signal.aborted) {
     const claim = await retry_database_while_busy(async () => {
       const now = Date.now();
@@ -124,7 +125,7 @@ export async function run_outbox(db: Database, client: TelegramClient, access: T
     }
     const identity = { id: claim.id, owner, claim_generation: claim.claim_generation };
     const outcome = await deliver_message(claim, client, access, signal,
-      () => retry_database_while_busy(() => db.execute("is_outbox_claim_current", identity), signal));
+      () => retry_database_while_busy(() => db.execute("is_outbox_claim_current", { ...identity, ...authorization }), signal));
     await retry_database_while_busy(() => db.execute("record_outbox_outcome", { ...identity, now: Date.now(), outcome }), signal);
   }
 }

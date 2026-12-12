@@ -26,6 +26,8 @@ export function parse_topic_command(input: Input, session: unknown, callback: un
     }
     return;
   }
+  if (/^\/(?:binding|unbind|session)\s*$/u.test(input.text)) return { kind: "binding_status", session_ref };
+  if (/^\/binding\s/u.test(input.text)) return { kind: "invalid", session_ref };
   if (/^\/withdraw(?:\s|$)/u.test(input.text)) {
     const ref = z.uuid().safeParse(input.text.slice("/withdraw ".length));
     return ref.success ? { kind: "command", session_ref, command: { kind: "withdraw_text", input_ref: ref.data } }

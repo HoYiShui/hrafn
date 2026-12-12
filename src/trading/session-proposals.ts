@@ -96,7 +96,9 @@ function evaluate_decision(db: DatabaseSync, input: SessionInput, items: Member[
   decision_ref: string): SessionResult {
   const { session_ref } = input;
   if (items.some(item => item.status !== "proposed" && item.status !== "deferred")) {
-    return refuse_session_command("already_decided", "本展示已处理。");
+    const hint = input.channel === "telegram" && command.kind === "record_binding_confirmation"
+      ? "发送 /binding 查看本话题当前绑定和解绑方式。" : "";
+    return refuse_session_command("already_decided", `本展示已处理。${hint}`);
   }
   const barrier = get_text_barrier(db, input);
   if (barrier) return barrier;
