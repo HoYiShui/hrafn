@@ -289,6 +289,8 @@ export async function verify_session(cli, database) {
   const frozen = structuredClone(first_history);
   append_page(frozen, resumed);
   assert.deepEqual(frozen, { ...history, watches: final.watches });
+  const fresh = await cli(["session", ref, "--limit", "100"]);
+  assert.deepEqual(fresh, { ...final, kind: "session_history_page", next_cursor: null });
 
   console.log(`session exit=0 created=${session_count} missing_exit=9 same_id_replays=4 changed_args_exit=10 conflicts=3`);
   console.log("session watch registered=2 existing=1 replaced=1 cancelled=1 mark_before_cutoff=0 mark_at_cutoff=1 mark_new_id_duplicate=0 follow_up=1 delivery=sent");
