@@ -140,10 +140,11 @@ PR #10 的本机验收覆盖回环 HTTP、Telegram Topic 回放、双进程抢�
 
 ### 09b 同一 Session 自由对话
 
-- [ ] 依赖 09。按[对话与恢复手册](SESSION_CONVERSATION.md)核对 CLI、HTTP 和 Telegram 的收件与结果。直接回复原话题固定提醒，核对来源和投递次数。停掉 agent 后验证固定提醒与 `/discuss`。
-- [ ] 单测覆盖连续输入、越权、旧代次、过期 Watch、澄清和失败恢复。旧确认保留原拒绝，新确认重验。对话不能批准或发送订单。
-- [ ] 本机分进程交错运行两个 Session 与 General，模拟模型离线、工具回包丢失及双进程重启。跑五轮，记录完成量、耗时和错误，核对无串话、遗漏或重复写入。
-- [ ] 用真实模型和已授权的 Telegram 群核对原话题对话与恢复。另行记录用户评阅。
+- [x] 依赖 09。`e8a3819` 接通 Session 对话。按[对话与恢复手册](SESSION_CONVERSATION.md)核对 CLI、HTTP 和 Telegram 收件与结果。原生回复只关联本机器人在原话题送达的固定提醒。仅运行 core 时，固定提醒和 `/discuss` 仍可用。`845cbc8` 加入[离线 CLI 自测](../.cursor/skills/verify-hrafn/features/session-conversation.md)。
+- [x] [单测](../tests/db/neon-active.test.ts)和恢复场景覆盖[连续输入、撤权和代次](../tests/recovery/session-access.test.ts)、[失效 Watch](../tests/recovery/session-watch-access.test.ts)、[阻塞澄清](../tests/recovery/session-clarification.test.ts)与[失败恢复](../tests/recovery/session-effects.test.ts)。[对话进程回放](../tests/recovery/session-conversation.test.ts)核对旧确认保留原拒绝、新确认重验。09b 的[工具清单](../tests/contracts/conversation.test.ts)不含订单批准和发送。
+- [x] 本机分进程交错运行两个 Session 和 General。七轮完成 21 条输入。另做五轮模型断连，完成 15 条输入。工具回包丢失后分别重启 core、agent 或两者，每种完成 5 轮。未发现串话、遗漏或重复写入。见[测试范围与计时](SESSION_CONVERSATION.md#09b-验证记录)。
+- [x] 早期候选 `9682fcc` 在已授权 Telegram 群完成一次真实模型联调。核对原话题的引用、回复和重启后回执。最终版本用隔离回放复核，未重复发群消息。
+- [ ] 用户评阅原话题中的提醒、回复和失败引导，记录实际使用反馈。
 
 ## 模拟执行与交易轮次
 

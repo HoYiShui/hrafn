@@ -60,3 +60,36 @@ chat09b result --scope "session:$sid" --request-id demo-ask-09b
 模型可引用本 Session 的系统版本、观察、证据、历史讨论和 Memory。核对来源时，用 `chat09b session "$sid"` 查看 `context.records` 和 `context.links`，对照 `record_ref` 和 `revision`。[Session 工具](../src/tool_runtime/README.md)只把当前输入记为未核实证据，可根据可读记录新增 Memory。有已确认系统版本时可申请一次定时复查，取消普通观察须核对修订号。
 
 core 重新检查 Watch 的适用性。Watch 保留触发来源，不重复发送固定提醒，不能冒充用户、关闭澄清或批准操作。系统和绑定仍走[结构化确认](SESSION_BINDINGS.md#分别确认系统和绑定)。对话工具不能批准或发送订单。订单提案与独立批准留待 10。
+
+## 09b 验证记录
+
+`e8a3819` 合入对话功能。`845cbc8` 增加[离线自测](../.cursor/skills/verify-hrafn/features/session-conversation.md)。在工作树根目录运行以下命令，使用回环服务与独立临时库。
+
+```sh
+mise exec -- .cursor/skills/verify-hrafn/verify doctor
+mise exec -- .cursor/skills/verify-hrafn/verify session-conversation
+mise exec -- node --disable-warning=ExperimentalWarning --import tsx --test tests/recovery/session-*.test.ts
+```
+
+两条合成输入分别走正常回复和保存证据后回复截断。三次模型调用只生成一条普通回复。第二条输入由原发送者结束后保留一条证据，重投返回相同记录。共 50 项 Session 恢复测试通过。另在仅启动 core 的[话题回放](../tests/scenarios/watch-replay.test.ts)中核对固定提醒和 `/discuss`。发送结果未知时保留 `response_lost`，重启后没有补发。
+
+以下是本机独立故障实验。每轮让第一条 Session 的模型请求等待，同时发送第二条 Session 输入与一条 General 输入。从发送这两条消息前计时，直到从独立数据库连接观察到两条都已处理。再释放第一条请求，核对三份回复和收件回执，强杀并重启两个角色，按原请求身份重投。
+
+| 版本 | 交替轮数 | 完成输入 | 另两条处理耗时中位数 | 范围 |
+| --- | ---: | ---: | ---: | ---: |
+| `9682fcc` | 7 | 21/21 | 90 ms | 69–127 ms |
+| `5e6c9db`，与 `e8a3819` 同树 | 7 | 21/21 | 68 ms | 66–94 ms |
+
+两组范围重叠，无法据此认定速度变化。另一组五轮在释放首条请求时直接断开模型连接。15 条输入全部完成。从首次提交到首条输入恢复的中位数为 698 ms，范围为 684–726 ms。另两条都在断连前完成。跨会话查询未读到结果，重投没有重复回复，订单待办和发送尝试均为零。
+
+另在 `e8a3819` 上模拟工具回包丢失。代理先确认 `record_evidence` 的成功回执已入库，再断开连接。强制终止下表指定的进程并恢复，等原输入处理完成，再同时重启 core 和 agent，以原请求 ID 重投。每例均核对原输入、检查点和同一工具引用。两次模型调用共保存一条证据、一份回复，另一 Session 没有新增上下文记录，订单尝试为零。
+
+| 首次重启的进程 | 通过次数 | 整例耗时中位数 | 范围 |
+| --- | ---: | ---: | ---: |
+| agent | 5/5 | 11.066 s | 10.802–11.449 s |
+| core | 5/5 | 3.316 s | 3.174–3.991 s |
+| core 和 agent | 5/5 | 10.767 s | 10.696–11.294 s |
+
+整例耗时包含环境启动、故障注入、两次重启及重投后的观察等待，无法单独推算服务恢复时延。
+
+真实联调只用早期候选 `9682fcc`，在获授权的话题中原生回复一次合成提醒。问题不含答案，模型调用一次，话题收到一次正确回复。重启后未重复投递，没有新增决定或订单。最终版使用本机回放复核。提醒是否有用、对话是否自然仍待用户评阅。
