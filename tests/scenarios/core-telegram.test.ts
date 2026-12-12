@@ -96,7 +96,7 @@ function topic_root_text_for_tests(id: number, text: string) {
 
 test("Telegram parses Topic root text using the outer message and preserves callbacks", () => {
   const input = parse_telegram_input(topic_root_text_for_tests(40, "ordinary Topic text"));
-  assert.partialDeepStrictEqual(input, { kind: "user_message", text: "ordinary Topic text", user_id: String(user_id),
+  assert.deepEqual(input, { kind: "user_message", text: "ordinary Topic text", user_id: String(user_id),
     target: { channel: "telegram", chat_id: String(chat_id), topic: { kind: "topic", topic_id: String(topic_id) } } });
   assert.equal(parse_telegram_input(telegram_callback_for_tests(41, user_id))?.kind, "user_callback");
 });
