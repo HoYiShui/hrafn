@@ -13,6 +13,31 @@ import { watch_topic_for_tests } from "./watch-fixture.js";
 const mark = { kind: "mark_replay", signal: "btc_hour_reclaim_previous_utc_day_low" };
 const live = "SELECT count(*) n FROM jobs WHERE kind='session_driver' AND status IN ('queued','running')";
 
+test("a Topic /discuss reference without text creates neither a discussion nor Memory", async t => {
+  const { db, message, register } = await watch_topic_for_tests(t);
+  await register({ purpose: "复查", condition: "前低", trigger: { kind: "review", due_at_ms: Date.now() + 500 } });
+  await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM inbox_events WHERE kind='watch'").get());
+  const ref = z.uuid().parse(db.prepare("SELECT id FROM inbox_events WHERE kind='watch'").get()?.id);
+  message(2, `/discuss ${ref}`);
+  message(3, `/discuss  ${ref}   `);
+  message(4, "/discuss");
+  const replies = db.prepare(`SELECT json_extract(processing_json,'$.result.state') state FROM inbox_events
+    WHERE source_event_id IN ('2','3','4') ORDER BY seq`);
+  await wait_for_for_tests(() => replies.all().length === 3);
+  assert.equal(db.prepare("SELECT count(*) n FROM context_records WHERE source='discussion'").get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE kind='context_compaction'").get()?.n, 0);
+  assert.deepEqual(replies.all().map(row => row.state), ["refused", "refused", "refused"]);
+  const status = db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?");
+  assert.equal(status.get(ref)?.semantic_status, "pending");
+  message(5, `/discuss ${ref} 继续核对`);
+  message(6, "/discuss 独立观点");
+  const notes = db.prepare(`SELECT json_extract(content_json,'$.text') text FROM context_records
+    WHERE kind='receipt' AND source='discussion' ORDER BY rowid`);
+  await wait_for_for_tests(() => notes.all().length === 2);
+  assert.deepEqual(notes.all().map(row => row.text), ["继续核对", "独立观点"]);
+  assert.equal(status.get(ref)?.semantic_status, "processed");
+});
+
 test("Telegram 429 retries keep current Watch replies and cancellation receipts only", async t => {
   const { db, f, tg, post, register, draft, message } = await watch_topic_for_tests(t);
   const first = await register({ purpose: "撤销", trigger: mark });

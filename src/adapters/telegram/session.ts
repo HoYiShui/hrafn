@@ -35,10 +35,12 @@ export function parse_topic_command(input: Input, session: unknown, callback: un
     return ref.success ? { kind: "command", session_ref, command: { kind: "withdraw_text", input_ref: ref.data } }
       : { kind: "invalid", session_ref };
   }
-  if (input.text.startsWith("/discuss ")) {
-    const [, follow_up_ref, text] = /^\/discuss (?:([\da-f-]{36}) )?(.+)$/iu.exec(input.text) ?? [];
+  if (/^\/discuss(?:\s|$)/u.test(input.text)) {
+    const body = input.text.slice("/discuss".length).trim();
+    const follow_up_ref = /^[\da-f-]{36}(?=\s|$)/iu.exec(body)?.[0];
+    const text = follow_up_ref ? body.slice(follow_up_ref.length).trimStart() : body;
     const result = context_command.safeParse({ kind: "discuss", text, follow_up_ref });
-    return result.success ? { kind: "command", session_ref, command: result.data } : { kind: "invalid", session_ref };
+    return result.success ? { kind: "command", session_ref, command: result.data } : { kind: "invalid_discussion", session_ref };
   }
   if (input.text === "/watches") return { kind: "command", session_ref, command: { kind: "list_watches" } };
   if (input.text.startsWith("/watch ")) {

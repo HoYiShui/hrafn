@@ -29,6 +29,7 @@ const operation = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("binding_status"), session_ref: z.uuid() }),
   z.strictObject({ kind: z.literal("invalid"), session_ref: z.uuid() }),
   z.strictObject({ kind: z.literal("invalid_watch"), session_ref: z.uuid() }),
+  z.strictObject({ kind: z.literal("invalid_discussion"), session_ref: z.uuid() }),
   z.strictObject({ kind: z.literal("button"), session_ref: z.uuid(), view_ref: z.uuid(), decision, message_id: z.int().positive() }),
 ]);
 const request = z.strictObject({ origin, operation, request_id, now: z.int().nonnegative() });
@@ -100,6 +101,8 @@ function apply_session_command(db: DatabaseSync, input: SessionInput, action: Se
     return { state: "created", text: `已建立 ${action.args.name}，Session ${input.session_ref}。\n请选择哪个合成账户用于此会话？demo-empty 为空，demo-open 已有持仓和挂单。可先确认系统，绑定另行确认。${hint}` };
   }
   if (action.kind === "invalid") return refuse_session_command("invalid_command", "格式有误，请检查 /system、/bind、/unbind 或 /withdraw 的参数。用 /binding 查询本话题，无需参数。放弃误发文本须指定一个输入编号。");
+  if (action.kind === "invalid_discussion") return refuse_session_command("invalid_command",
+    "未记录观点。请发送 /discuss 正文，或 /discuss 提醒编号 正文。正文限单行 1 至 300 字。");
   if (action.kind === "invalid_watch") return refuse_session_command("invalid_watch",
     `未登记，请检查 /watch 的 JSON。${mark_scope}。trigger 使用 {"kind":"mark_replay","signal":"${mark_signal}"}，省略 condition。其他来源可选 unsupported，按时复查可选 review。`);
   if (action.kind === "button") {
