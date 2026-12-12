@@ -283,6 +283,109 @@ test("Topic drops a queued binding lookup when the requesting user loses access"
   assert.equal(lookup.get()?.status, "cancelled");
 });
 
+for (const revoked of [true, false]) {
+  test(`Topic rechecks rate-limited Session replies after restart (sender ${revoked ? "revoked" : "allowed"})`, async t => {
+    const tg = await create_telegram_fixture_for_tests(t);
+    const f = await create_core_fixture_for_tests(t);
+    const core = f.launch(tg.env, "src/bootstrap/role-process.ts");
+    await wait_for_for_tests(() => core.stdout.includes('"kind":"core_ready"'));
+    using db = new DatabaseSync(f.db, { readOnly: true });
+    const { message, delivered, button } = topic_for_tests(tg, db);
+    message(1, "/session original");
+    await delivered(/请选择.*账户/u);
+    const original = z.uuid().parse(db.prepare("SELECT id FROM trading_sessions").get()?.id);
+    message(2, "/bind demo-open");
+    button(3, await delivered(/持仓和挂单，会影响/u));
+    const binding = await delivered(/已独占/u);
+    const ref = z.uuid().parse(db.prepare("SELECT id FROM account_bindings").get()?.id);
+    message(4, `/unbind ${ref}`);
+    const unbind = await delivered(/关闭新入场/u, binding.id);
+
+    const requests = [
+      { id: 6, text: "/session accidental", thread: topic_id, reply: /已存在.*original/u },
+      { id: 7, text: "/bind demo-open", thread: topic_id, reply: /持仓和挂单，会影响/u },
+      { id: 8, text: "/withdraw bad", thread: topic_id, reply: /格式有误/u },
+      { id: 9, text: "误发测试", thread: topic_id, reply: /普通文本尚未处理/u },
+      { id: 10, text: "/session other", thread: topic_id + 1, reply: /已建立 other.*Session/u },
+    ];
+    const release_notice = /已释放 demo-open 第 1 代/u;
+    const inbox_history = db.prepare(`SELECT id,payload_json,principal_json,processing_json,semantic_status
+      FROM inbox_events WHERE CAST(source_event_id AS INTEGER) BETWEEN 6 AND 10 ORDER BY seq, id`);
+    const outbox_history = db.prepare(`SELECT o.id,o.content_json,o.target_snapshot_json,o.dedupe_key FROM outbox_messages o
+      JOIN inbox_events e ON o.dedupe_key IN ('telegram:reply:'||e.id,'telegram:pending:'||e.id)
+      WHERE CAST(e.source_event_id AS INTEGER) BETWEEN 6 AND 10 ORDER BY CAST(e.source_event_id AS INTEGER)`);
+    const reply_status = db.prepare("SELECT status,attempts FROM outbox_messages WHERE id=?");
+    const release_status = db.prepare("SELECT status,attempts FROM outbox_messages WHERE dedupe_key LIKE 'binding:closed:%'");
+    const rate_limited = new Set<string>();
+    tg.hooks.set("sendMessage", ({ args }, response) => {
+      const text = String(args.text);
+      if (rate_limited.has(text) || (!release_notice.test(text) && !requests.some(r => r.reply.test(text)))) return false;
+      rate_limited.add(text);
+      response.writeHead(429).end(JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 3 } }));
+      return true;
+    });
+    button(5, unbind);
+    const updates = requests.map(r => telegram_message_for_tests(r.id, r.text, { thread: r.thread }));
+    tg.updates.push(...updates);
+    const queued = (row: ReturnType<typeof reply_status.get>) => row?.status === "queued" && row.attempts === 1;
+    await wait_for_for_tests(() => {
+      const history = outbox_history.all();
+      return history.length === requests.length && history.every(row => queued(reply_status.get(z.uuid().parse(row.id)))) && queued(release_status.get());
+    });
+    assert.equal(rate_limited.size, requests.length + 1);
+    assert.equal(db.prepare("SELECT status FROM account_bindings WHERE id=?").get(ref)?.status, "closed");
+    const original_inbox = inbox_history.all();
+    const original_outbox = outbox_history.all();
+    assert.equal(core.child.kill("SIGKILL"), true);
+    assert.equal((await core.finished).signal, "SIGKILL");
+    const sent_before_restart = tg.messages.size;
+    const calls_before_restart = tg.calls.length;
+    tg.updates.length = 0;
+    tg.hooks.delete("sendMessage");
+
+    const restarted = await f.start(revoked ? { ...tg.env, TELEGRAM_ALLOWED_USER_IDS: "43" } : tg.env);
+    tg.updates.push(telegram_message_for_tests(11, "/binding", { thread: topic_id, user: 43 }));
+    await delivered(/本话题当前未绑定/u);
+    const terminal = (row: ReturnType<typeof reply_status.get>) => row?.status === "sent" || row?.status === "cancelled";
+    await wait_for_for_tests(() => original_outbox.every(row => terminal(reply_status.get(z.uuid().parse(row.id)))));
+    const released = await delivered(release_notice);
+    assert.ok(String(released.args.text).includes(ref));
+    const received = [...tg.messages.values()].slice(sent_before_restart).filter(m => requests.some(r => r.reply.test(String(m.text))));
+    assert.equal(received.length, revoked ? 0 : requests.length, "rate-limited Session replies delivered after restart");
+    const retried = tg.calls.slice(calls_before_restart).filter(c => c.method === "sendMessage" && requests.some(r => r.reply.test(String(c.args.text))));
+    assert.equal(retried.length, received.length);
+    for (const [index, row] of original_outbox.entries()) {
+      const request = requests[index];
+      assert.ok(request);
+      assert.equal(reply_status.get(z.uuid().parse(row.id))?.status, revoked ? "cancelled" : "sent");
+      if (revoked) continue;
+      const reply = received.find(m => request.reply.test(String(m.text)));
+      assert.ok(reply);
+      assert.equal(reply.message_thread_id, request.thread);
+      assert.equal(String(reply.chat_id), String(chat_id));
+      assert.equal(reply.text, JSON.parse(String(row.content_json)).text);
+      if (request.id === 7) assert.equal(markup.parse(reply.reply_markup).inline_keyboard[0]?.length, 3);
+    }
+    assert.deepEqual(inbox_history.all(), original_inbox);
+    assert.deepEqual(outbox_history.all(), original_outbox);
+
+    assert.equal(restarted.child.kill("SIGTERM"), true);
+    assert.equal((await restarted.finished).status, 0);
+    const before_replay = tg.calls.length;
+    tg.updates.splice(0, tg.updates.length, ...updates);
+    await f.start(tg.env);
+    await wait_for_for_tests(() => tg.calls.slice(before_replay).some(c => c.method === "getUpdates" && c.args.offset === 11));
+    tg.updates.push(telegram_message_for_tests(12, "/session fresh", { thread: topic_id, user: 43 }));
+    const fresh = await delivered(/已存在.*original/u, Math.max(...tg.messages.keys()));
+    assert.ok(String(fresh.args.text).includes(original));
+    assert.match(String(fresh.args.text), /\/binding\b/u);
+    assert.deepEqual(inbox_history.all(), original_inbox);
+    assert.deepEqual(outbox_history.all(), original_outbox);
+    assert.equal(tg.calls.slice(before_replay).filter(c => c.method === "sendMessage").length, 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM trading_sessions").get()?.n, 2);
+  });
+}
+
 for (const state of ["closing", "active"] as const) {
   test(`Topic suppresses a rate-limited ${state} notice after release and rebinding`, async t => {
     const tg = await create_telegram_fixture_for_tests(t);
