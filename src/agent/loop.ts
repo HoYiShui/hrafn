@@ -6,7 +6,7 @@ import type {
   ModelInputBinding, RunRef, SessionInputCheckpoint, StepRef, ToolCallRef,
 } from "../contracts/protocols.js";
 import {
-  has_unfinished_steps, run_claim, verify_run_claim, type FinalizeOutcome, type RunClaim,
+  append_run_event, has_unfinished_steps, run_claim, verify_run_claim, type FinalizeOutcome, type RunClaim,
 } from "../runtime/run_lifecycle.js";
 import { define_operation } from "../store/db-operation.js";
 import type { Database } from "../store/db.js";
@@ -145,6 +145,9 @@ function prepare_run_step(db: DatabaseSync, { claim, model, batch_size = 32 }: z
       throw new Error("Input incorporation failed");
     }
   }
+  if (pending.some(row => row.run_id === null)) {
+    append_run_event(db, claim, { kind: "input_incorporated", input_checkpoint_ref: checkpoint });
+  }
   const step = start_step(db, run, "model", now);
   const call = model_call_ref.parse(randomUUID());
   db.prepare(`INSERT INTO model_calls
@@ -173,7 +176,10 @@ function record_model_reply(db: DatabaseSync, claim: RunClaim, call: ModelCallRe
   append_checkpoint(db, claim.run_ref, row.step_ref, {
     version: 1, kind: "model_result", last: "model_result", model_call_ref: call, tools,
   }, now);
-  if (!tools.length) return null;
+  if (!tools.length) {
+    append_run_event(db, claim, { kind: "step_finished", model_call_ref: call });
+    return null;
+  }
   return { ...get_binding(claim, row), kind: "tools", response_json: result.response_json,
     tools: tools.map(tool => ({ ...tool, status: "unregistered" })) };
 }
@@ -192,6 +198,7 @@ function record_step_completion(db: DatabaseSync, { claim, model_call_ref: call 
   const step = db.prepare(`UPDATE agent_steps SET status='succeeded', finished_at=max(?,created_at)
     WHERE id=? AND status='running'`).run(now, row.step_ref);
   if (step.changes !== 1) throw new Error("Tool batch lost its step");
+  append_run_event(db, claim, { kind: "step_finished", model_call_ref: call });
   return "completed";
 }
 

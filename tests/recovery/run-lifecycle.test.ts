@@ -176,6 +176,53 @@ test("a saved clarification and pending proposal survive completion and still bl
     AND processed_at IS NULL AND clarification_message_id='question'`).get()?.run_id, original.run_ref);
 });
 
+test("an unknown checkpoint version preserves the recovery position", async t => {
+  const { db, sql } = await open_run_for_tests(t);
+  const claim = await db.execute("claim_scope_work", worker);
+  assert.ok(claim);
+  await complete_input_for_tests(db, sql, claim);
+  sql.exec(`INSERT INTO checkpoints (id,run_id,step_id,sequence,schema_version,state_json,created_at)
+    SELECT 'future',run_id,step_id,sequence+1,2,'{"version":2}',created_at FROM checkpoints ORDER BY sequence DESC LIMIT 1`);
+  const before = sql.prepare("SELECT * FROM checkpoints ORDER BY sequence").all();
+  await assert.rejects(db.execute("finalize_run_if_idle", claim), /checkpoint version/);
+  assert.equal((await record_inbound_event(db, general, { ...event, source_event_id: "new" })).kind, "accepted");
+  await assert.rejects(db.execute("prepare_run_step", { claim, model }), /checkpoint version/);
+  assert.deepEqual(sql.prepare("SELECT * FROM checkpoints ORDER BY sequence").all(), before);
+  assert.equal(sql.prepare("SELECT run_id FROM inbox_events WHERE seq=2").get()?.run_id, null);
+});
+
+test("a lost tool response keeps its identity until the persisted result is available", async t => {
+  const { db, sql } = await open_run_for_tests(t);
+  const claim = await db.execute("claim_scope_work", worker);
+  assert.ok(claim);
+  const step = await db.execute("prepare_run_step", { claim, model });
+  assert.equal(step.kind, "model");
+  const binding = { claim, model_call_ref: step.model_call_ref };
+  const batch = await db.execute("record_model_reply", { ...binding, reply: {
+    response_json: "{}", tools: [{ tool_use_id: "lost", tool_name: "get_health_status", args_json: "{}" }],
+  } });
+  assert.ok(batch);
+  const tool = batch.tools[0];
+  assert.ok(tool);
+  sql.prepare(`INSERT INTO tool_calls (id,step_id,model_call_id,input_id,host_call_id,tool_name,
+    args_digest,args_json,status,claim_generation,schema_version,created_at,finished_at)
+    VALUES (?,?,?,?,?,?,'synthetic','{}','response_lost',1,1,0,1)`).run(tool.tool_call_ref, step.step_ref,
+      step.model_call_ref, step.input.active_input_ref, tool.host_call_id, tool.tool_name);
+  assert.equal(await db.execute("record_step_completion", binding), "unfinished");
+  const restored = await db.execute("prepare_run_step", { claim, model });
+  assert.equal(restored.kind, "tools");
+  assert.deepEqual(restored.tools, [{ ...tool, status: "response_lost" }]);
+  sql.prepare("UPDATE tool_calls SET status='succeeded',result_json='{}' WHERE id=?").run(tool.tool_call_ref);
+  const stepper = create_stepper_for_tests(sql);
+  assert.equal(await advance_run(db, claim, { ...stepper,
+    async resume_tools() { assert.fail("Completed result must not invoke a handler"); },
+  }), "continue");
+  assert.equal(sql.prepare("SELECT semantic_status FROM inbox_events").get()?.semantic_status, "pending");
+  assert.equal(await advance_run(db, claim, stepper), "succeeded");
+  assert.deepEqual(sql.prepare("SELECT kind FROM run_events ORDER BY sequence").all().map(row => row.kind),
+    ["run_started", "input_incorporated", "step_finished", "step_finished", "run_finished"]);
+});
+
 test("duplicate scans race for one claim and a missing wake is repaired", async (t) => {
   const { db, peer, sql } = await open_run_for_tests(t);
   sql.exec("UPDATE jobs SET status='cancelled', finished_at=created_at");

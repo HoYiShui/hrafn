@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { parse_claim_generation, parse_timestamp_ms } from "../contracts/parsers.js";
 import type {
-  ClaimGeneration, ConversationScopeRef, ModelCallRef, RunRef, SessionRef, TimestampMs,
+  CheckpointRef, ClaimGeneration, ConversationScopeRef, ModelCallRef, RunRef, SessionRef, TimestampMs,
 } from "../contracts/protocols.js";
 import { define_operation } from "../store/db-operation.js";
 
@@ -41,7 +41,22 @@ export function verify_run_claim(db: DatabaseSync, claim: RunClaim): number {
       claim.scope.kind === "session" ? claim.scope.session_ref : null,
       claim.lease_owner, claim.claim_generation, claim.lease_expires_at_ms, now);
   if (!valid) throw new Error("Invalid or expired Run claim");
+  if (db.prepare(`SELECT 1 FROM checkpoints WHERE run_id=? AND
+    (schema_version<>1 OR json_extract(state_json,'$.version') IS NOT 1) LIMIT 1`).get(claim.run_ref)) {
+    throw new Error("Unsupported checkpoint version");
+  }
   return now;
+}
+
+type RunEvent = { kind: "run_started" | "run_finished" }
+  | { kind: "input_incorporated"; input_checkpoint_ref: CheckpointRef }
+  | { kind: "step_finished"; model_call_ref: ModelCallRef };
+
+export function append_run_event(db: DatabaseSync, claim: RunClaim, { kind, ...payload }: RunEvent): void {
+  const now = verify_run_claim(db, claim);
+  db.prepare(`INSERT INTO run_events (id,run_id,sequence,kind,payload_json,schema_version,created_at)
+    VALUES (?,?,(SELECT coalesce(max(sequence),0)+1 FROM run_events WHERE run_id=?),?,?,1,?)`)
+    .run(randomUUID(), claim.run_ref, claim.run_ref, kind, JSON.stringify(payload), now);
 }
 
 function has_pending_input(db: DatabaseSync, id: string, run: string | null): boolean {
@@ -52,7 +67,7 @@ function has_pending_input(db: DatabaseSync, id: string, run: string | null): bo
 function claim_scope_work(db: DatabaseSync, request: RunWorker & { scope_ref: string }): RunClaim | null {
   const { scope_ref: id, lease_owner, lease_ms } = request;
   const now = Date.now();
-  const current = db.prepare(`SELECT id, lease_expires_at FROM agent_runs
+  const current = db.prepare(`SELECT id, lease_expires_at, started_at FROM agent_runs
     WHERE scope_id=? AND status IN ('queued','running')`).get(id);
   if (current && Number(current.lease_expires_at) > now) return null;
   db.prepare(`UPDATE jobs SET status=CASE WHEN r.status='succeeded' THEN 'succeeded' ELSE 'cancelled' END,
@@ -84,6 +99,7 @@ function claim_scope_work(db: DatabaseSync, request: RunWorker & { scope_ref: st
     DO UPDATE SET status='running', run_id=excluded.run_id WHERE jobs.run_id IS NULL OR jobs.run_id=excluded.run_id`)
     .run(driver, id, run, `session_driver:${driver}`, now, now);
   if (result.changes !== 1) throw new Error("Conflicting session driver");
+  if (!current || current.started_at === null) append_run_event(db, claim, { kind: "run_started" });
   return claim;
 }
 
@@ -119,6 +135,7 @@ function finalize_run_if_idle(db: DatabaseSync, claim: RunClaim): FinalizeOutcom
   const now = verify_run_claim(db, claim);
   if (has_unfinished_steps(db, claim.run_ref)) return "unfinished";
   if (has_pending_input(db, claim.scope.scope_ref, claim.run_ref)) return "continue";
+  append_run_event(db, claim, { kind: "run_finished" });
   const run = db.prepare(`UPDATE agent_runs SET status='succeeded', finished_at=max(?,created_at,started_at),
     lease_owner=NULL, lease_expires_at=NULL WHERE id=? AND status='running'`).run(now, claim.run_ref);
   const driver = db.prepare(`UPDATE jobs SET status='succeeded', finished_at=max(?,created_at)
