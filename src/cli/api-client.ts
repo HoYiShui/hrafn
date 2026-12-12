@@ -24,7 +24,8 @@ const receipt = z.object({ schema_version: z.literal(1), kind: z.literal("accept
   event_ref: z.uuid(), seq: z.int().positive(), scope_ref: z.string().min(1).max(256),
   delivery: z.object({ status, attempts: z.int().nonnegative(), finished_at: z.int().nonnegative().nullable() }).optional() });
 const applied_pin = receipt.extend({ kind: z.literal("applied"), revision: z.int().positive(), enabled: z.boolean() });
-const operation = z.object({ operation: z.enum(["send", "pin", "edit", "unpin"]), status, revision: z.int().positive() });
+const operation = z.object({ operation: z.enum(["send", "pin", "edit", "unpin"]), status, revision: z.int().positive(),
+  reason: z.string().nullable().optional() });
 const health = z.object({ schema_version: z.literal(1), kind: z.literal("health"), core: z.literal("ready"),
   telegram: z.object({ enabled: z.boolean(), connected: z.boolean(), last_poll_at: z.int().nonnegative().nullable() }),
   outbox: z.array(z.object({ status, count: z.int().nonnegative() })),

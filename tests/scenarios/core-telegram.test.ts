@@ -329,6 +329,11 @@ for (const pin_owned of [true, false]) {
       assert.deepEqual(tg.calls.filter((call) => call.method === "unpinChatMessage").map((call) => call.args.message_id),
         pin_owned ? [remote_id] : []);
       assert.equal(tg.pins.get(String(chat_id)), pin_owned ? undefined : 999);
+      if (!pin_owned) {
+        const result = await f.cli(["health"]);
+        assert.equal(result.status, 0, result.stderr);
+        assert.match(result.stdout, /"reason":"unpin_state_unverified"/);
+      }
       assert.equal(tg.calls.filter((call) => call.method === "sendMessage").length, 1);
     });
 }
