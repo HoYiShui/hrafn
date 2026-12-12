@@ -105,10 +105,27 @@ test("enabling core sends only new approvals and reconciles the native order aft
     owner, now: Date.now(), attempt_ref: claim.attempt_ref, generation: claim.generation, history,
   }));
   const order = db.prepare("SELECT exchange_order_id,status,filled_quantity FROM orders WHERE attempt_id=?").get(claim.attempt_ref);
+  assert.ok(order);
   assert.deepEqual({ ...order }, { exchange_order_id: String(ledger.orders[0]?.order_id), status: "open", filled_quantity: "0" });
+  const pending = db.prepare("SELECT status,available_at FROM jobs WHERE kind='reconcile_order'").get();
+  assert.equal(pending?.status, "queued");
+  const ref = { account_id: `sim-${claim.account_id}`, client_order_id: claim.client_order_id };
+  await simulator.fill_next(ref, { sequence: 1, quantity: "0.004" });
+  await simulator.cancel_remaining(ref);
+  const closed = await create_simulator_reader(read_access).get_history(ref);
+  const now = Math.max(Date.now(), z.int().parse(pending?.available_at));
+  const next = run_transaction(db, "write", 1, undefined, () => reconciliation.claim_reconciliation.run(db, { owner, now }));
+  assert.ok(next);
+  assert.equal(next.attempt_ref, claim.attempt_ref);
+  run_transaction(db, "write", 1, undefined, () => reconciliation.apply_reconciliation.run(db, {
+    owner, now, attempt_ref: next.attempt_ref, generation: next.generation, history: closed,
+  }));
+  const settled = db.prepare("SELECT exchange_order_id,status,filled_quantity FROM orders WHERE attempt_id=?").get(next.attempt_ref);
+  assert.deepEqual({ ...settled }, { exchange_order_id: order.exchange_order_id, status: "cancelled", filled_quantity: "0.004" });
+  assert.equal(db.prepare("SELECT count(*) n FROM fills").get()?.n, 1);
   assert.equal(db.prepare("SELECT status FROM jobs WHERE kind='reconcile_order'").get()?.status, "succeeded");
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
-  assert.deepEqual(await simulator.inspect(), ledger);
+  assert.deepEqual((await simulator.inspect()).receipts, ledger.receipts);
 });
 
 test("only simulation approvals opt in and receive binding-specific collateral", () => {
