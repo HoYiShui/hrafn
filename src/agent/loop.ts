@@ -132,14 +132,17 @@ function fail_general_run(db: DatabaseSync, claim: RunClaim, reason: "step_limit
   if (job.changes !== 1 || run.changes !== 1) throw new Error("Run and driver must fail together");
 }
 
-function record_model_failure(db: DatabaseSync, claim: RunClaim, row: ModelRow, status: "failed" | "response_lost", now: number) {
+const model_failure = z.enum(["failed", "response_lost", "max_tokens"]);
+
+function record_model_failure(db: DatabaseSync, claim: RunClaim, row: ModelRow, reason: z.infer<typeof model_failure>, now: number) {
+  const status = reason === "max_tokens" ? "failed" : reason;
   db.prepare(`UPDATE model_calls SET status=?,error_json=?,finished_at=max(?,created_at) WHERE id=?`)
-    .run(status, JSON.stringify({ kind: status }), now, row.model_call_ref);
+    .run(status, JSON.stringify({ kind: reason }), now, row.model_call_ref);
   append_checkpoint(db, claim.run_ref, row.step_ref, { version: 1, kind: status, model_call_ref: row.model_call_ref }, now);
 }
 
-function fail_if_attempts_exhausted(db: DatabaseSync, claim: RunClaim, step: StepRef, now: number) {
-  const exhausted = db.prepare(`SELECT 1 FROM checkpoints WHERE run_id=? AND step_id=?
+function fail_model_step_if_terminal(db: DatabaseSync, claim: RunClaim, step: StepRef, now: number, reason?: z.infer<typeof model_failure>) {
+  const exhausted = reason === "max_tokens" || db.prepare(`SELECT 1 FROM checkpoints WHERE run_id=? AND step_id=?
     AND json_extract(state_json,'$.kind') IN ('failed','response_lost') LIMIT 1 OFFSET 2`).get(claim.run_ref, step);
   if (!exhausted) return false;
   db.prepare(`UPDATE agent_steps SET status='failed',finished_at=max(?,created_at) WHERE id=?`).run(now, step);
@@ -156,7 +159,7 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
     if (prior.provider === "anthropic") {
       if (plan.provider !== prior.provider) throw new Error("Unexpected model provider");
       if (prior.status === "running") record_model_failure(db, claim, prior, "response_lost", now);
-      if (fail_if_attempts_exhausted(db, claim, prior.step_ref, now)) return { kind: "blocked" };
+      if (fail_model_step_if_terminal(db, claim, prior.step_ref, now)) return { kind: "blocked" };
       db.prepare(`UPDATE model_calls SET status='running',finished_at=NULL WHERE id=?`).run(prior.model_call_ref);
     } else if (prior.status === "failed") return { kind: "blocked" };
     return { ...get_binding(claim, prior), kind: "resume_model",
@@ -264,13 +267,13 @@ export function get_pending_general_batch(db: DatabaseSync, claim: RunClaim) {
 }
 
 export const step_operations = {
-  record_model_failure: define_operation("write", binding.extend({ status: z.enum(["failed", "response_lost"]) }),
+  record_model_failure: define_operation("write", binding.extend({ status: model_failure }),
     (db, { claim, model_call_ref: call, status }) => {
       const now = verify_run_claim(db, claim);
       const row = get_latest_model(db, claim.run_ref);
       if (row?.model_call_ref !== call || row.status !== "running") throw new Error("Model request is not open");
       record_model_failure(db, claim, row, status, now);
-      return !fail_if_attempts_exhausted(db, claim, row.step_ref, now);
+      return !fail_model_step_if_terminal(db, claim, row.step_ref, now, status);
     }),
   prepare_run_step: define_operation("write", request, prepare_run_step),
   record_model_reply: define_operation("write", binding.extend({ reply }),

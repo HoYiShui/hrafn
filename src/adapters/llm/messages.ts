@@ -1,6 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { z } from "zod";
-import { general_assistant_content, parse_general_reply } from "../../contracts/general.js";
+import { general_assistant_content, parse_general_reply, TruncatedMessageError } from "../../contracts/general.js";
 import type { RoleConfig } from "../../bootstrap/config.js";
 
 const user_content = z.union([z.string(), z.array(z.discriminatedUnion("type", [
@@ -28,6 +28,7 @@ export function create_messages_client(config: Extract<RoleConfig, { kind: "agen
       const { tools } = parse_general_reply(response_json);
       return { kind: "reply" as const, reply: { response_json, tools } };
     } catch (error) {
+      if (error instanceof TruncatedMessageError) return { kind: "max_tokens" as const };
       if (error instanceof Anthropic.APIConnectionError || signal.aborted || error instanceof TypeError) {
         return { kind: "response_lost" as const };
       }

@@ -92,8 +92,14 @@ const response = z.object({ role: z.literal("assistant"), type: z.literal("messa
     cache_creation_input_tokens: count.nullish() }),
 });
 
+export class TruncatedMessageError extends Error {}
+
 export function parse_general_reply(response_json: string) {
-  const { content, stop_reason, usage } = response.parse(parse_json_with_unique_keys(response_json));
+  const raw = parse_json_with_unique_keys(response_json);
+  if (raw && typeof raw === "object" && "stop_reason" in raw && raw.stop_reason === "max_tokens") {
+    throw new TruncatedMessageError("Incomplete model reply");
+  }
+  const { content, stop_reason, usage } = response.parse(raw);
   const calls = content.filter(block => block.type === "tool_use");
   if ((stop_reason === "tool_use") !== !!calls.length || new Set(calls.map(call => call.id)).size !== calls.length) {
     throw new Error("Invalid tool batch");

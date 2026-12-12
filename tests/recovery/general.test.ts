@@ -274,7 +274,9 @@ test("max_tokens stops a truncated batch without executing its prefix or retryin
   assert.equal(app.requests.length, 2);
   assert.equal(db.prepare("SELECT count(*) AS n FROM tool_calls WHERE input_id=?").get(first)?.n, 0);
   assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 1);
-  assert.equal((await (await app.api("/v1/results/truncated")).json()).state, "failed");
+  assert.deepEqual(await (await app.api("/v1/results/truncated")).json(), {
+    schema_version: 1, kind: "result", state: "failed", event_ref: first,
+  });
   assert.equal(db.prepare("SELECT json_extract(error_json,'$.kind') AS kind FROM model_calls WHERE status='failed'").get()?.kind, "max_tokens");
   assert_private_blocks_confined_for_tests(db);
 });
