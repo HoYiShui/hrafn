@@ -44,7 +44,8 @@ export const client_scope_operations = {
       json_extract(o.content_json,'$.text') AS text, json_extract(o.delivery_result_json,'$.kind') AS delivery,
       json_extract(e.processing_json,'$.outcome.kind') AS outcome
       FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND (c.kind='general'
-        OR (c.kind='session' AND json_extract(e.processing_json,'$.kind')='session_command'))
+        OR (c.kind='session' AND (json_extract(e.processing_json,'$.kind') IN ('session_command','withdrawn_text')
+          OR (e.kind='user_message' AND e.run_id IS NOT NULL))))
       LEFT JOIN agent_runs r ON r.id=e.run_id
       LEFT JOIN outbox_messages o ON o.scope_id=e.scope_id AND o.operation='send' AND o.health_revision IS NULL
         AND o.dedupe_key=(CASE WHEN e.source='http' THEN 'http:reply:' ELSE 'telegram:reply:' END)||e.id

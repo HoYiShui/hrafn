@@ -9,7 +9,10 @@ export function get_pending_text_notice(channel: "http" | "telegram", input_ref:
   return `${reason}若是误发，请原发送者在本会话单独放弃该条输入，随后重新确认。\n${command}`;
 }
 
-const withdrawable = `e.kind='user_message' AND e.semantic_status='pending' AND e.run_id IS NULL
+const withdrawable = `e.kind='user_message' AND e.semantic_status='pending'
+  AND (e.run_id IS NULL OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.id=e.run_id AND r.scope_id=e.scope_id
+    AND r.status='failed' AND NOT EXISTS (SELECT 1 FROM tool_calls t WHERE t.input_id=e.id
+      AND t.status IN ('running','response_lost'))))
   AND e.processing_json IS NULL AND e.needs_clarification=0 AND e.clarification_json IS NULL
   AND e.clarification_message_id IS NULL AND json_type(e.payload_json,'$.text')='text'
   AND e.source=current.source AND e.principal_json=current.principal_json
@@ -30,10 +33,11 @@ export function get_text_barrier(db: DatabaseSync, input: SessionInput) {
 }
 
 export function withdraw_session_text(db: DatabaseSync, input: SessionInput, target: string): SessionResult {
-  const outcome = JSON.stringify({ kind: "withdrawn_text", withdrawn_by_input_ref: input.input_ref });
+  const outcome = JSON.stringify({ kind: "withdrawn_text", withdrawn_by_input_ref: input.input_ref,
+    outcome: { kind: "no_reply", reason: "no_action_required", explanation: "Sender withdrew this request" } });
   const update = db.prepare(`UPDATE inbox_events AS e SET semantic_status='processed',processed_at=max(e.received_at,?),processing_json=?
     FROM inbox_events current WHERE current.id=? AND e.id=? AND e.scope_id=current.scope_id AND e.seq<current.seq
     AND ${withdrawable}`).run(input.now, outcome, input.input_ref, target);
   if (update.changes !== 1) return refuse_session_command("not_withdrawable", "不能放弃该输入。仅原发送者可放弃本人在本会话尚未处理的普通文本。");
-  return { state: "withdrawn", withdrawn_input_ref: target, text: `已放弃误发文本 ${target}。未批准任何操作，请重新核对展示并确认。` };
+  return { state: "withdrawn", withdrawn_input_ref: target, text: `已放弃误发文本 ${target}。已保存的记录仍保留。未批准任何操作，请重新核对展示并确认。` };
 }
