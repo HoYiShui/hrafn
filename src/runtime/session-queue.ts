@@ -18,9 +18,13 @@ export const failed_session_input = `EXISTS (SELECT 1 FROM checkpoints f WHERE f
   AND ${failed_session_input_ref}=e.id)`;
 
 export function list_session_candidates(db: DatabaseSync, scope_ref: string, run_ref: string, previous: string | null) {
-  const pending = db.prepare(`SELECT id,kind,seq,run_id FROM inbox_events WHERE scope_id=? AND semantic_status='pending'
-    AND (run_id=? OR run_id IS NULL) ORDER BY run_id IS NULL, kind='watch', seq LIMIT ?`)
-    .all(scope_ref, run_ref, session_batch_limit).map(row => pending_input.parse(row));
+  // While the active input is pending, earlier text that regains access must stay outside this Run.
+  // Exclude it before LIMIT so later feedback still fits.
+  const pending = db.prepare(`SELECT id,kind,seq,run_id FROM inbox_events WHERE scope_id=:scope_ref AND semantic_status='pending'
+    AND (run_id=:run_ref OR (run_id IS NULL AND seq>coalesce((
+      SELECT seq FROM inbox_events WHERE id=:previous AND run_id=:run_ref AND semantic_status='pending'
+    ),0))) ORDER BY run_id IS NULL, kind='watch', seq LIMIT :batch_limit`)
+    .all({ scope_ref, run_ref, previous, batch_limit: session_batch_limit }).map(row => pending_input.parse(row));
   const watch = pending.find(row => row.kind === "watch" && row.id === previous);
   if (watch) return [watch];
   return pending.filter(row => row.kind !== "watch" || row === pending[0]).sort((a, b) => a.seq - b.seq);
