@@ -9,6 +9,7 @@ import { create_session, decision, demo_account, refuse_session_command, session
   type Session, type SessionInput, type SessionResult } from "../contracts/session.js";
 import { withdraw_session_text } from "../runtime/session-text.js";
 import { define_operation } from "../store/db-operation.js";
+import { account_read_operations } from "../trading/account-read.js";
 import { binding_identity, get_topic_binding_status, has_demo_account, list_closing_bindings, release_binding } from "../trading/bindings.js";
 import { present_session_proposal, record_session_confirmation } from "../trading/session-proposals.js";
 
@@ -112,6 +113,7 @@ function apply_session_command(db: DatabaseSync, input: SessionInput, action: Se
 }
 
 export const session_operations = {
+  ...account_read_operations,
   ...fact_operations,
   get_session_history,
   record_session_command: define_operation("write", request, (db, args) => {

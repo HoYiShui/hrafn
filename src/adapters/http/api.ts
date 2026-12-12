@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { SessionRuntime } from "../../bootstrap/session-runtime.js";
+import { read_grant_confirmation } from "../../contracts/account-read.js";
 import { create_session, session_command } from "../../contracts/session.js";
 import { can_access_telegram, telegram_user_id, type TelegramAccess } from "../telegram/protocol.js";
 import type { TelegramPollStatus } from "../telegram/poll.js";
@@ -29,6 +30,25 @@ export async function route_api_request(
   db: Database, request: ApiRequest, poll: TelegramPollStatus, sessions: SessionRuntime, telegram?: TelegramAccess,
 ): Promise<ApiResponse> {
   const { method, pathname, has_query, search_params, signal } = request;
+  const account_read = /^\/v1\/accounts\/([^/]+)\/read-authorization$/.exec(pathname);
+  if (account_read && !has_query) {
+    const ref = z.uuid().safeParse(account_read[1]);
+    if (!ref.success) reject_http(404, "NOT_FOUND");
+    if (method === "GET") {
+      const view = await sessions.get_read_authorization(ref.data, signal);
+      if (!view) reject_http(404, "NOT_FOUND");
+      return { status: 200, body: view };
+    }
+    if (method === "POST") {
+      const confirmation = read_grant_confirmation.safeParse(await request.read_json());
+      if (!confirmation.success) reject_http(400, "INVALID_READ_AUTHORIZATION_CONFIRMATION");
+      const result = await sessions.confirm_read_authorization(ref.data, confirmation.data, signal);
+      if (result.kind === "not_found") reject_http(404, "NOT_FOUND");
+      if (result.kind === "revision_conflict") reject_http(409, "REVISION_CONFLICT");
+      if (result.kind === "identity_conflict") reject_http(409, "ACCOUNT_IDENTITY_CONFLICT");
+      return { status: 200, body: result };
+    }
+  }
   if (!has_query && pathname === "/v1/sessions" && method === "POST") {
     const args = create_session.safeParse(await request.read_json());
     if (!args.success) reject_http(400, "INVALID_SESSION");

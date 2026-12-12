@@ -6,11 +6,13 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { WebSocketServer, type WebSocket } from "ws";
 import { z } from "zod";
+import { read_grant_view } from "../../src/contracts/account-read.js";
 import { session_confirmation } from "../../src/contracts/session.js";
 import { session_facts } from "../../src/contracts/facts.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 
 const response = session_facts.extend({ schema_version: z.literal(1) });
+const grant_view = read_grant_view.extend({ schema_version: z.literal(1) });
 const quantity = "1.0000000000000000000000000000000000000000000090";
 
 test("core isolates accounts, revocation and repeated bindings while a public feed disconnects", { timeout: 25000 }, async t => {
@@ -51,12 +53,33 @@ test("core isolates accounts, revocation and repeated bindings while a public fe
   };
   const core = await start();
   using db = new DatabaseSync(f.db, { timeout: 1000 });
-  const insert = db.prepare(`INSERT INTO accounts(id,exchange,network,external_account_id,credential_config_ref,
-    capabilities_json,read_authorization_json,schema_version,created_at)
-    VALUES (?,'hyperliquid','replay',?,'core:hyperliquid:read','{"read_only":true}','{"account_facts":true}',1,?)`);
-  insert.run(ref, "synthetic-0", time);
-  insert.run(other, "synthetic-1", time);
-  const grant = db.prepare("UPDATE accounts SET read_authorization_json=? WHERE id=?");
+  const path = (account = ref) => `/v1/accounts/${account}/read-authorization`;
+  const change_grant = async (action: "grant" | "revoke", expected_revision: number, account = ref) => {
+    const reply = await f.api(path(account), { method: "POST", body: { action, expected_revision, confirmed: true } });
+    assert.equal(reply.status, 200, JSON.stringify(await reply.clone().json()));
+    const view = grant_view.parse(await reply.json());
+    assert.equal(view.account_facts, action === "grant");
+    return view.revision;
+  };
+  assert.equal(db.prepare("SELECT count(*) n FROM accounts").get()?.n, 0);
+  const preview = await f.cli(["account-read", ref]);
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.deepEqual(grant_view.parse(JSON.parse(preview.stdout)), { schema_version: 1, kind: "account_read_authorization",
+    account_ref: ref, exchange: "hyperliquid", network: "replay", account_facts: false, revision: 0, can_grant: true });
+  assert.equal((await f.api(path(), { method: "POST", authorized: false,
+    body: { action: "grant", expected_revision: 0, confirmed: true } })).status, 401);
+  assert.equal((await f.api(path(), { method: "POST", body: { action: "grant", expected_revision: 0 } })).status, 400);
+  assert.equal((await f.api(path(randomUUID()), { method: "POST",
+    body: { action: "grant", expected_revision: 0, confirmed: true } })).status, 404);
+  assert.equal((await f.cli(["account-read", ref, "grant", "--revision", "0"])).status, 2);
+  assert.equal(db.prepare("SELECT count(*) n FROM accounts").get()?.n, 0);
+  const confirmed = await f.cli(["account-read", ref, "grant", "--revision", "0", "--confirm"]);
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  const granted = grant_view.parse(JSON.parse(confirmed.stdout));
+  assert.equal(granted.account_facts, true);
+  let revision = granted.revision;
+  assert.equal(revision, 1);
+  assert.equal(await change_grant("grant", 0, other), 1);
   const post = async (id: string, body: object) => {
     const reply = await f.api(`/v1/sessions${id ? `/${id}` : ""}`, { method: "POST", body, id: randomUUID() });
     assert.equal(reply.status, 200, JSON.stringify(await reply.clone().json()));
@@ -114,28 +137,51 @@ test("core isolates accounts, revocation and repeated bindings while a public fe
   assert.equal((await query(a)).market.status, "stale");
   assert.equal((await query(a, true)).market.status, "current");
   assert.equal(peers.length, 2);
-  const previous = db.prepare("SELECT count(*) n FROM context_records WHERE account_id=?").get(ref)?.n;
+  const count_observations = () => db.prepare("SELECT count(*) n FROM context_records WHERE account_id=?").get(ref)?.n;
+  for (const size of ["456", "789"]) {
+    const previous = count_observations();
+    time++;
+    hold = true;
+    const in_flight = query(a, true);
+    await wait_for_for_tests(() => pending.length === 1);
+    const revoked = await f.cli(["account-read", ref, "revoke", "--revision", String(revision), "--confirm"]);
+    assert.equal(revoked.status, 0, revoked.stderr);
+    const withdrawn = grant_view.parse(JSON.parse(revoked.stdout));
+    assert.equal(withdrawn.account_facts, false);
+    assert.equal(withdrawn.revision, revision + 1);
+    const before: number = reads;
+    const denied = await query(a, true);
+    assert.equal(denied.account.reason, "no_read_authorization");
+    assert.equal(denied.market.status, "current");
+    assert.equal(reads, before);
+    revision = await change_grant("grant", withdrawn.revision);
+    assert.equal(revision, withdrawn.revision + 1);
+    assert.equal((await query(a)).account.reason, "not_observed");
+    pending.shift()!.end(state(size));
+    assert.equal((await in_flight).account.reason, "binding_or_grant_changed");
+    assert.equal((await query(a)).account.reason, "not_observed");
+    assert.equal(count_observations(), previous);
+    hold = false;
+    const within_grant = (await query(a, true)).account;
+    assert.equal(within_grant.status, "current");
+    assert.deepEqual((await query(a)).account, within_grant);
+    assert.equal(await change_grant("grant", revision), revision);
+  }
+  const stale_confirmation = await f.cli(["account-read", ref, "revoke", "--revision", "1", "--confirm"]);
+  assert.equal(stale_confirmation.status, 10);
+  assert.match(stale_confirmation.stderr, /REVISION_CONFLICT/);
   hold = true;
-  const revoked = query(a, true);
-  await wait_for_for_tests(() => pending.length === 1);
-  grant.run("{}", ref);
-  pending.shift()!.end(state("123"));
-  assert.equal((await revoked).account.status, "unknown");
-  const before = reads;
-  const denied = await query(a, true);
-  assert.equal(denied.account.reason, "no_read_authorization");
-  assert.equal(denied.market.status, "current");
-  assert.equal(reads, before);
-  assert.equal(db.prepare("SELECT count(*) n FROM context_records WHERE account_id=?").get(ref)?.n, previous);
-  grant.run('{"account_facts":true}', ref);
   const delayed = query(a, true);
   await wait_for_for_tests(() => pending.length === 1);
+  revision = await change_grant("revoke", revision);
   assert.equal((await confirm(a, { kind: "account_unbind", binding_ref: binding })).state, "closing");
   await wait_for_for_tests(() => db.prepare("SELECT status FROM account_bindings WHERE id=?").get(binding)?.status === "closed");
   assert.equal((await delayed).account.status, "unknown");
   await bind(a, ref);
   pending.shift()!.end(state("777"));
   hold = false;
+  assert.equal((await query(a, true)).account.reason, "no_read_authorization");
+  revision = await change_grant("grant", revision);
   assert.equal((await query(a)).account.reason, "not_observed");
   assert.equal((await query(a, true)).account.reason, "old_binding_observation");
   time++;
@@ -150,6 +196,21 @@ test("core isolates accounts, revocation and repeated bindings while a public fe
   const restored = await query(a);
   assert.deepEqual(restored.account, fresh);
   assert.notEqual(restored.market.status, "current");
+  assert.equal(grant_view.parse(await (await f.api(path())).json()).revision, revision);
+
+  db.prepare("UPDATE accounts SET read_authorization_json=? WHERE id=?").run('{"account_facts":true}', other);
+  db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,source_revision,revision,content_json,
+    schema_version,observed_at,created_at) SELECT ?,kind,session_id,account_id,json_remove(scope_json,'$.read_grant_revision'),
+    source,source_revision,revision,content_json,schema_version,observed_at,created_at FROM context_records WHERE id=?`)
+    .run(randomUUID(), second.source.record_ref);
+  assert.equal((await query(b)).account.reason, "not_observed");
+  assert.equal((await query(b, true)).account.status, "current");
+  assert.equal(await change_grant("grant", 0, other), 1);
+  assert.equal((await query(b)).account.reason, "not_observed");
+  assert.equal((await query(b, true)).account.reason, "old_authorization_observation");
+  time++;
+  assert.equal((await query(b, true)).account.status, "current");
+
   time = Date.now() + 1000;
   assert.equal((await query(a, true)).account.reason, "invalid_time");
   assert.equal((await query(a)).account.status, "unknown");

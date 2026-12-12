@@ -4,9 +4,10 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { account_facts, account_observation, get_freshness, market_facts, missing, session_facts,
   source_version, type Observation } from "../contracts/facts.js";
-import { parse_json_with_unique_keys } from "../contracts/strict-json.js";
+import { read_grant_revision } from "../contracts/account-read.js";
 import { define_operation } from "../store/db-operation.js";
-import { binding_identity } from "../trading/bindings.js";
+import { get_read_grant_revision } from "../trading/account-read.js";
+import { binding_identity, type BindingIdentity } from "../trading/bindings.js";
 
 const account_scope = binding_identity.extend({ exchange: z.enum(["backpack", "hyperliquid"]), network: z.string(),
   external_account_id: z.string(), credential_config_ref: z.string(), read_authorization_json: z.string(),
@@ -25,24 +26,17 @@ function get_scope(db: DatabaseSync, session_ref: string) {
   return { session_ref, account: row ? account_scope.parse(row) : null };
 }
 
-export function has_read_authorization(account: AccountScope) {
-  if (!z.uuid().safeParse(account.account_ref).success || account.credential_config_ref !== `core:${account.exchange}:read`) return false;
-  try {
-    return z.strictObject({ account_facts: z.literal(true) }).safeParse(parse_json_with_unique_keys(account.read_authorization_json)).success
-      && z.strictObject({ read_only: z.literal(true) }).safeParse(parse_json_with_unique_keys(account.capabilities_json)).success;
-  } catch { return false; }
-}
-
 const input = z.strictObject({ scope, market: market_facts.extend({ network: z.string() }).nullable(),
   account: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("unavailable"), reason: z.string() }),
     z.strictObject({ kind: z.literal("stored") }), z.strictObject({ kind: z.literal("observed"), data: account_observation })]) });
 export type FactRequest = z.input<typeof input>;
 const unavailable = (reason: string) => ({ status: "unknown" as const, reason });
 
-function record(db: DatabaseSync, session_ref: string, account: AccountScope | null, source: string,
-  source_revision: string | null, observed_at_ms: number, content: object) {
+function record(db: DatabaseSync, session_ref: string, account: (BindingIdentity & { read_grant_revision: number }) | null,
+  source: string, source_revision: string | null, observed_at_ms: number, content: object) {
   const record_ref = randomUUID();
-  const binding = account ? { binding_ref: account.binding_ref, generation: account.generation } : {};
+  const binding = account ? { binding_ref: account.binding_ref, generation: account.generation,
+    read_grant_revision: account.read_grant_revision } : {};
   db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,source_revision,revision,
     content_json,schema_version,observed_at,created_at) VALUES (?,'observation',?,?,?,?,?,1,?,1,?,?)`)
     .run(record_ref, session_ref, account?.account_ref ?? null, JSON.stringify(binding), source, source_revision,
@@ -51,22 +45,24 @@ function record(db: DatabaseSync, session_ref: string, account: AccountScope | n
 }
 
 const stored = z.object({ record_ref: z.uuid(), revision: z.int(), content_json: z.string(), source_revision: z.string().nullable(),
-  binding_ref: z.uuid() });
+  binding_ref: z.uuid(), read_grant_revision: read_grant_revision.nullable() });
 const content = z.strictObject({ data: account_observation, conflict: z.boolean() });
 function primary(data: Observation) {
   return JSON.stringify([data.balances, data.positions, data.margin, data.reported]);
 }
 
 function get_account_facts(db: DatabaseSync, account: AccountScope, request: FactRequest["account"]) {
-  if (!has_read_authorization(account)) return unavailable("no_read_authorization");
+  const grant_revision = get_read_grant_revision(account);
+  if (grant_revision === undefined) return unavailable("no_read_authorization");
   if (request.kind === "unavailable") return unavailable(request.reason);
   const { account_ref, session_ref, exchange, network, binding_ref, generation } = account;
   const name = `${exchange}:${network}:account`;
-  const latest = db.prepare(`SELECT id record_ref,revision,content_json,source_revision,json_extract(scope_json,'$.binding_ref') binding_ref
+  const latest = db.prepare(`SELECT id record_ref,revision,content_json,source_revision,
+    json_extract(scope_json,'$.binding_ref') binding_ref,json_extract(scope_json,'$.read_grant_revision') read_grant_revision
     FROM context_records WHERE account_id=? AND kind='observation' AND source=?
     AND (?=0 OR source_revision IS NOT NULL) ORDER BY rowid DESC LIMIT 1`);
   const last = stored.optional().parse(latest.get(account_ref, name, 0));
-  const previous = last?.binding_ref === binding_ref ? last : undefined;
+  const previous = last?.binding_ref === binding_ref && last.read_grant_revision === grant_revision ? last : undefined;
   let sample = previous && content.parse(JSON.parse(previous.content_json));
   let source = previous && source_version.parse({ record_ref: previous.record_ref, revision: previous.revision });
   if (request.kind === "observed") {
@@ -76,13 +72,14 @@ function get_account_facts(db: DatabaseSync, account: AccountScope, request: Fac
     let conflict = false, append = true;
     if (clock && watermark?.source_revision && clock <= watermark.source_revision) {
       if (watermark.binding_ref !== binding_ref) return unavailable("old_binding_observation");
+      if (watermark.read_grant_revision !== grant_revision) return unavailable("old_authorization_observation");
       const prior = content.parse(JSON.parse(watermark.content_json));
       conflict = clock === watermark.source_revision && !prior.conflict && primary(prior.data) !== primary(data);
       append = conflict;
     }
     if (append) {
       sample = { data, conflict };
-      source = record(db, session_ref, account, name, clock, data.observed_at_ms, sample);
+      source = record(db, session_ref, { ...account, read_grant_revision: grant_revision }, name, clock, data.observed_at_ms, sample);
     }
   }
   if (!sample || !source) return unavailable("not_observed");

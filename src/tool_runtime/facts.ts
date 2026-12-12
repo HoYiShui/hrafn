@@ -1,8 +1,10 @@
+import { isDeepStrictEqual } from "node:util";
 import { read_account, type ReadAccess } from "../adapters/exchanges/account.js";
 import { MarketFeed } from "../adapters/exchanges/feed.js";
 import type { Target } from "../adapters/exchanges/transport.js";
 import type { RoleConfig } from "../bootstrap/config.js";
-import { has_read_authorization, type AccountScope, type FactRequest } from "../context/facts.js";
+import type { AccountScope, FactRequest } from "../context/facts.js";
+import { get_read_grant_revision } from "../trading/account-read.js";
 import { market_facts } from "../contracts/facts.js";
 import type { DatabaseClient } from "../store/db-client.js";
 import type { BindingIdentity } from "../trading/bindings.js";
@@ -44,7 +46,7 @@ export function create_fact_reader(db: DatabaseClient<typeof session_operations>
 
   async function query_account(scope: AccountScope | null, refresh: boolean, caller: AbortSignal): Promise<FactRequest["account"]> {
     const denied = { kind: "unavailable", reason: "no_read_authorization" } as const;
-    if (!scope || !has_read_authorization(scope)) return denied;
+    if (!scope || get_read_grant_revision(scope) === undefined) return denied;
     const { binding_ref, session_ref, generation, account_ref } = scope;
     const source = sources.accounts.find(s => s.ref === account_ref && s.access.exchange === scope.exchange
       && s.external_id === scope.external_account_id && (s.target.kind === "replay" ? "replay" : s.target.network) === scope.network);
@@ -54,7 +56,7 @@ export function create_fact_reader(db: DatabaseClient<typeof session_operations>
     await run_binding_work({ binding_ref, session_ref, generation, account_ref }, async signal => {
       const active = AbortSignal.any([signal, caller]);
       const check = await db.execute("get_fact_scope", session_ref, active);
-      if (check?.account?.binding_ref !== binding_ref || !has_read_authorization(check.account)) return;
+      if (!isDeepStrictEqual(check?.account, scope)) return;
       try {
         const data = await read_account(source.target, source.access, active);
         active.throwIfAborted();
