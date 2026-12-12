@@ -24,42 +24,54 @@ function reject_delivery(claim: OutboxClaim, reason: Extract<OutboxOutcome, { ki
     ? Date.now() + Math.min(retry_after_ms, 86_400_000) : null };
 }
 
+function defer_pin_verification(claim: OutboxClaim,
+  reason: Extract<OutboxOutcome, { kind: "pin_unverified" }>["reason"], retry_after_ms = 0,
+): OutboxOutcome {
+  const delay = Math.min(60_000, 1000 * 2 ** Math.min(6, claim.attempts - 2));
+  return { kind: "pin_unverified", reason, retry_at: Date.now() + Math.max(delay, Math.min(retry_after_ms, 86_400_000)) };
+}
+
 async function deliver_message(
   claim: OutboxClaim, client: TelegramClient, access: TelegramAccess, signal: AbortSignal,
   is_current: () => Promise<boolean>,
 ): Promise<LocalOutcome> {
+  const verify_pin = claim.mode === "verify_pin";
   const target = telegram_target.safeParse(parse_delivery_json(claim.target_snapshot_json));
-  if (!target.success) return reject_delivery(claim, "invalid_delivery");
+  if (!target.success) return verify_pin ? defer_pin_verification(claim, "invalid_delivery") : reject_delivery(claim, "invalid_delivery");
   const { chat_id, topic } = target.data;
-  if (!access.chats.has(chat_id)) return reject_delivery(claim, "target_not_allowed");
+  if (!access.chats.has(chat_id)) {
+    return verify_pin ? defer_pin_verification(claim, "target_not_allowed") : reject_delivery(claim, "target_not_allowed");
+  }
   const message_id = Number(claim.remote_message_id);
   const content = content_schema.safeParse(parse_delivery_json(claim.content_json));
   if ((claim.operation === "send" || claim.operation === "edit") && !content.success) return reject_delivery(claim, "invalid_delivery");
-  if (claim.operation !== "send" && (!Number.isSafeInteger(message_id) || message_id < 1)) return reject_delivery(claim, "invalid_delivery");
   const thread = topic.kind === "topic" ? Number(topic.topic_id) : undefined;
-  if (thread !== undefined && !Number.isSafeInteger(thread)) return reject_delivery(claim, "invalid_delivery");
-  if (signal.aborted) return { kind: "deferred" };
+  if ((claim.operation !== "send" && (!Number.isSafeInteger(message_id) || message_id < 1))
+      || (thread !== undefined && !Number.isSafeInteger(thread))) {
+    return verify_pin ? defer_pin_verification(claim, "invalid_delivery") : reject_delivery(claim, "invalid_delivery");
+  }
+  if (signal.aborted) return verify_pin ? defer_pin_verification(claim, "pin_state_unavailable") : { kind: "deferred" };
 
-  if (claim.operation === "pin" || claim.verify_unpin === 1) {
+  if (claim.operation === "pin" || claim.operation === "unpin") {
     const lookup = await client.request("getChat", { chat_id }, signal);
-    if (signal.aborted) return { kind: "deferred" };
+    if (signal.aborted && !verify_pin) return { kind: "deferred" };
     const chat = chat_info.safeParse(lookup.kind === "ok" ? lookup.value : undefined);
     if (!chat.success || String(chat.data.id) !== chat_id) {
       const retry_after = lookup.kind === "rejected" ? lookup.retry_after_ms ?? 1000 : 1000;
-      return reject_delivery(claim, "pin_state_unavailable", retry_after);
+      return verify_pin ? defer_pin_verification(claim, "pin_state_unavailable", retry_after)
+        : reject_delivery(claim, "pin_state_unavailable", retry_after);
     }
-    const pinned_id = chat.data.pinned_message?.message_id;
-    if (claim.operation === "unpin" && pinned_id === undefined) {
-      return { kind: "sent", remote_id: null, observed_unpinned: true };
+    const pinned = chat.data.pinned_message;
+    const is_owned = pinned?.message_id === message_id && pinned.from?.is_bot && access.source === `telegram:${pinned.from.id}`;
+    if (verify_pin) {
+      if (is_owned) return { kind: "observed_pinned" };
+      return defer_pin_verification(claim, pinned ? "unpin_state_unverified" : "pin_not_observed");
     }
-    if (pinned_id !== undefined && pinned_id !== message_id) {
-      return reject_delivery(claim, claim.operation === "pin" ? "pin_conflict" : "unpin_state_unverified");
-    }
-    if (claim.verify_unpin === 1) {
-      const author = chat.data.pinned_message?.from;
-      if (!author?.is_bot || access.source !== `telegram:${author.id}`) {
-        return reject_delivery(claim, "unpin_state_unverified");
-      }
+    if (claim.operation === "unpin") {
+      if (!pinned) return { kind: "observed_unpinned" };
+      if (!is_owned) return reject_delivery(claim, "unpin_state_unverified");
+    } else if (pinned && !is_owned) {
+      return reject_delivery(claim, "pin_conflict");
     }
   }
   if (!await is_current()) return { kind: "cancelled" };

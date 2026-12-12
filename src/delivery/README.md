@@ -4,8 +4,10 @@
 
 遇到明确的限流拒绝时，core 按 Telegram 的等待时间安排重试，最多尝试三次。连接关闭、超时或无法验证响应时，未知 send 保留 `response_lost`。Telegram Bot API 缺少按客户端请求 ID 查询 send 的接口，core 保留原回执供核对。
 
-健康选择按 revision 递增。core 启用后发送一条说明消息，保存远端消息 ID 后才安排置顶。开关或换目标会取消过时的未发送操作。迟到的旧 send 或 pin 成功只更新原回执，并安排定向 unpin。未决操作保留旧目标和版本。健康查询分别显示期望状态、已知渠道回执和未决项。
+健康选择按 revision 递增。core 启用后发送一条说明消息，保存远端消息 ID 后才安排置顶。停用或换目标会取消过时且尚未发送的操作。旧 pin 确认成功后，core 为原消息安排定向 unpin。健康 API 和 CLI 显示期望状态、已知渠道回执、未决项和失败原因。
 
-同一 chat 中有旧健康消息等待撤顶时，新 pin 等旧撤顶完成，或等到撤顶无法继续核实。core 随后通过 `getChat` 检查置顶，发现其他置顶便保留它并记录 `pin_conflict`。Telegram Bot API 的 `getChat` 只提供一个置顶，也没有原子比较并置顶接口。
+pin 回包丢失后，原 Outbox 项保留旧目标和 `response_lost`。core 在运行中和重启后通过 `getChat` 核对。首次等待 1 秒，后续空查或查到无关置顶时以 1 秒起步指数退避至 60 秒。Telegram 限流等待时间最多取 24 小时。核对期间，实际状态为 `unknown`，普通投递和新 pin 可继续调度。旧版在 pin 未决时保存的空观察回执仍保留，core 继续核对原 pin。
 
-旧 pin 或 unpin 的回包丢失时，core 用 `getChat` 核对持久 send 回执中的 chat 和消息 ID，并验证当前 bot 是可见置顶的作者。匹配时使用带该 `message_id` 的 `unpinChatMessage`。查询显示无置顶时，core 保存该观察结果。若查询显示另一条置顶，core 保留它并报告 `unpin_state_unverified`。健康 API 和 CLI 显示明确失败及原因，也保留仍无法核实的结果。
+只有查到相同 chat、相同消息 ID，且验证作者为当前 bot，core 才确认未决 pin 并允许对过时消息发送带该 ID 的 `unpinChatMessage`。撤顶前再核对所有权。已确认 pin 后丢失 unpin 回包时，空查询可确认 `unpinned`。查到无关置顶时，core 保留它并显示 `unpin_state_unverified`。
+
+同一 chat 中有已确认的旧 pin 等待撤顶时，新 pin 等旧撤顶完成或达到重试上限。尝试新 pin 前，core 通过 `getChat` 检查可见置顶，发现其他置顶便保留它并记录 `pin_conflict`。Telegram Bot API 的 `getChat` 只提供一个置顶，且缺少原子比较并置顶接口。

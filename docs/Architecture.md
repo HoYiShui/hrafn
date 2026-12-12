@@ -168,7 +168,7 @@ General 需要模型时照常保存输入、Run、step、checkpoint 与回复。
 
 Outbox 区分 send/pin/edit/unpin，保存 setting revision、固定目标、受管原 send 引用、remote message 身份及本操作回执。健康专表只记录当前选择与已采用的 send 引用；实际状态和未完成操作从 Outbox 读取，包含旧 revision 和旧目标的未决清理，不由选择布尔值推断已启停。只能操作本功能已保存回执的消息，禁止 unpinAll。
 
-恢复及发送前重读当前设置：过期且未发送的 send/pin/edit 取消；已在途或 response_lost 先查回，不盲目重发。迟到结果只更新原 Outbox，采用当前受管消息另以 revision CAS；禁用或换目标后的旧 send/pin 成功，按当前 revision 排队定向 unpin 清理旧消息。先保存 send 回执再排队 pin；edit 与 pin 也各有自身回执。每个受管消息的相关操作由已有 core 投递 worker 顺序推进，不能把 lease 过期当作旧网络调用已退出；未知结果未查明前不报告关闭完成。扫描当前设置与所有未决健康 Outbox，恢复与 Episode 无关，不增服务。
+core 在恢复及发送前重读当前设置，取消过期且尚未发送的 send、pin 和 edit。先保存 send 回执再排队 pin。edit 与 pin 各有自身回执。接纳当前受管消息使用 revision CAS，迟到结果登记在原 Outbox 项。禁用或换目标后的旧 pin 确认成功后，core 按当前 revision 排队定向 unpin。core 对回包丢失的 pin 持久安排只读核对，空查或查到无关置顶后按有界退避继续核对。确认 pin 后才允许撤顶，且只向 `getChat` 中目标和作者都匹配的消息发送定向 unpin。已确认 pin 后若 unpin 回包丢失，空查可确认撤顶。未决 pin 保持 `unknown`，普通投递可继续。恢复扫描当前设置和旧 revision 的未决健康 Outbox，由现有 core 投递 worker 推进，与 Episode 无关。
 
 ### 2.3 调用身份与交易提交记录
 

@@ -3,7 +3,9 @@
 从仓库根目录运行 `mise exec -- pnpm test:scenarios`。场景启动独立 core、CLI 和 `127.0.0.1` Telegram HTTP 替身。SQLite 文件和凭据均在测试中生成。用例在结束时关闭进程并清理临时数据库。
 
 - `core-http.test.ts` 通过真实子进程检查 CLI 帮助、退出码、凭据脱敏、API 禁用、授权和重投。使用原始 TCP 验证头部上限、期限和请求体边界。通过本机代理丢弃提交后的回包，再查询原回执。
-- `core-telegram.test.ts` 检查 chat 和 user 白名单、General 和 Topic 路由、重投、迟到置顶、定向清理、投递超时、core 强杀和逐条投递回执。替身记录外部效果并关闭连接，用例同时核对 SQLite 中的持久状态。回归用实际 SQLite 写锁检查 offset 和回执，用不同论坛标记检查相同线程编号，并通过 CLI 和 HTTP 查回 Unicode Session。置顶回归覆盖重启、pin 和 unpin 双回包丢失、无关置顶、以及撤顶限流后的替换顺序。
+- `core-telegram.test.ts` 检查 chat 和 user 白名单、General 和 Topic 路由、重投、迟到置顶、定向清理、投递超时、core 强杀和逐条投递回执。替身记录外部效果并关闭连接，用例同时核对 SQLite 中的持久状态。回归用实际 SQLite 写锁检查 offset 和回执，用不同论坛标记检查相同线程编号，并通过 CLI 和 HTTP 查回 Unicode Session。置顶回归覆盖重启、pin 和 unpin 双回包丢失、已确认 pin 后 unpin 回包丢失、无关置顶和撤顶限流后的替换顺序。
+
+迟到置顶分别在 core 连续运行和重启后回放。pin 回包丢失且第一次 `getChat` 为空时，两例均为 `unknown`，实际 unpin 调用均为 0。运行中回放还检查同消息 ID 的其他 bot 作者和普通回执投递。重启回放保留旧版误存的空查回执。替身随后显示本 bot 的迟到置顶，两例均转为 `unpinned` 并清空未决项，各有 1 次 pin 和 1 次定向 unpin 调用。
 
 ## 05 回放记录
 

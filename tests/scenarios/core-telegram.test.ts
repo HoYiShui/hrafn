@@ -7,7 +7,9 @@ import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixtur
 import { chat_id, create_telegram_fixture_for_tests, telegram_callback_for_tests, telegram_message_for_tests, topic_id, user_id } from "./telegram-fixture.js";
 
 const scope_receipt = z.looseObject({ scope_ref: z.string() });
-const pin_health = z.object({ pin: z.object({ revision: z.number(), enabled: z.boolean(), actual: z.array(z.object({ state: z.string() })) }) });
+const pin_health = z.object({ pin: z.object({ revision: z.number(), enabled: z.boolean(),
+  actual: z.array(z.object({ state: z.string() })),
+  pending: z.array(z.object({ operation: z.string(), status: z.string(), reason: z.string().nullable() })) }) });
 const outbox_health = z.object({ outbox: z.array(z.object({ status: z.string(), count: z.number() })) });
 
 const target = { channel: "telegram", chat_id: String(chat_id), topic: { kind: "general" } };
@@ -284,57 +286,143 @@ test("health pin uses durable choices, late receipts and targeted cleanup withou
   assert.equal((await f.cli(["health-pin", "--help"])).status, 0);
 });
 
-for (const pin_owned of [true, false]) {
-  test(`restart reconciles a lost pin receipt when getChat shows ${pin_owned ? "the health pin" : "another pin"}`,
-    { timeout: 12_000 }, async (t) => {
+for (const scenario of ["lost pin and unpin receipts", "lost pin receipt with an unrelated pin", "confirmed pin and lost unpin receipt"]) {
+  test(`restart reconciles ${scenario}`, { timeout: 12_000 }, async (t) => {
+    const f = await create_core_fixture_for_tests(t);
+    const tg = await create_telegram_fixture_for_tests(t);
+    const env = { ...tg.env, TELEGRAM_HEALTH_CHAT_ID: String(chat_id) };
+    const pin_confirmed = scenario === "confirmed pin and lost unpin receipt";
+    const pin_owned = scenario !== "lost pin receipt with an unrelated pin";
+    if (!pin_confirmed) {
+      tg.hooks.set("pinChatMessage", (call, res) => {
+        tg.pins.set(String(chat_id), Number(call.args.message_id));
+        res.destroy();
+        return true;
+      });
+    }
+    const core = await f.start(env);
+    using sql = new DatabaseSync(f.db, { readOnly: true });
+    await wait_for_for_tests(() => sql.prepare("SELECT status FROM outbox_messages WHERE operation='pin'").get()?.status
+      === (pin_confirmed ? "sent" : "response_lost"));
+    const remote_id = tg.pins.get(String(chat_id));
+    assert.ok(remote_id !== undefined);
+    if (!pin_owned) tg.pins.set(String(chat_id), 999);
+    tg.hooks.set("unpinChatMessage", (call, res) => {
+      assert.equal(call.args.message_id, remote_id);
+      tg.pins.delete(String(chat_id));
+      res.destroy();
+      return true;
+    });
+    const off = await f.api("/v1/health/pin", { method: "POST", id: "off-after-pin", body: { enabled: false, expected_revision: 1 } });
+    assert.equal(off.status, 200);
+    if (pin_confirmed) {
+      await wait_for_for_tests(() => sql.prepare("SELECT status FROM outbox_messages WHERE operation='unpin'").get()?.status === "response_lost");
+    }
+    core.child.kill("SIGTERM");
+    assert.equal((await core.finished).status, 0);
+    const lookup_count = tg.calls.filter((call) => call.method === "getChat").length;
+    await f.start(env);
+    if (pin_owned) {
+      await wait_for_for_tests(() => sql.prepare(`SELECT 1 FROM outbox_messages WHERE operation='unpin' AND status='sent'
+        AND json_extract(delivery_result_json,'$.kind')='observed_unpinned'`).get() !== undefined);
+    } else {
+      await wait_for_for_tests(() => sql.prepare(`SELECT 1 FROM outbox_messages WHERE operation='pin' AND status='response_lost'
+        AND json_extract(delivery_result_json,'$.reason')='unpin_state_unverified'`).get() !== undefined);
+    }
+    const health = pin_health.parse(await (await f.api("/v1/health")).json()).pin;
+    assert.equal(health.enabled, false);
+    assert.equal(health.actual[0]?.state, pin_owned ? "unpinned" : "unknown");
+    assert.deepEqual(health.pending, pin_owned ? [] : [{ operation: "pin", status: "response_lost", reason: "unpin_state_unverified" }]);
+    assert.ok(tg.calls.filter((call) => call.method === "getChat").length > lookup_count);
+    assert.deepEqual(tg.calls.filter((call) => call.method === "unpinChatMessage").map((call) => call.args.message_id),
+      pin_owned ? [remote_id] : []);
+    assert.equal(tg.pins.get(String(chat_id)), pin_owned ? undefined : 999);
+    if (!pin_owned) {
+      const result = await f.cli(["health"]);
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stdout, /"reason":"unpin_state_unverified"/);
+    }
+    assert.equal(tg.calls.filter((call) => call.method === "sendMessage").length, 1);
+    assert.equal(tg.calls.filter((call) => call.method === "pinChatMessage").length, 1);
+  });
+}
+
+for (const restart of [false, true]) {
+  test(`a pin applied after an empty getChat is cleaned up ${restart ? "after restart" : "while core keeps running"}`,
+    { timeout: 15_000 }, async (t) => {
       const f = await create_core_fixture_for_tests(t);
       const tg = await create_telegram_fixture_for_tests(t);
       const env = { ...tg.env, TELEGRAM_HEALTH_CHAT_ID: String(chat_id) };
       const lost_pin = Promise.withResolvers<number>();
       tg.hooks.set("pinChatMessage", (call, res) => {
-        const id = Number(call.args.message_id);
-        tg.pins.set(String(chat_id), id);
-        lost_pin.resolve(id);
+        lost_pin.resolve(Number(call.args.message_id));
         res.destroy();
         return true;
       });
       const core = await f.start(env);
       const remote_id = await lost_pin.promise;
       using sql = new DatabaseSync(f.db, { readOnly: true });
-      await wait_for_for_tests(() => sql.prepare("SELECT status FROM outbox_messages WHERE operation='pin'").get()?.status === "response_lost");
-      core.child.kill("SIGTERM");
-      assert.equal((await core.finished).status, 0);
-      if (!pin_owned) tg.pins.set(String(chat_id), 999);
-      tg.hooks.set("unpinChatMessage", (call, res) => {
-        assert.equal(call.args.message_id, remote_id);
-        tg.pins.delete(String(chat_id));
-        res.destroy();
-        return true;
-      });
-      const lookup_count = tg.calls.filter((call) => call.method === "getChat").length;
-      const restarted = await f.start(env);
-      const off = await f.api("/v1/health/pin", { method: "POST", id: "off-after-lost-pin", body: { enabled: false, expected_revision: 1 } });
+      const pin_row = () => sql.prepare(`SELECT status, attempts, next_attempt_at,
+        json_extract(delivery_result_json,'$.reason') AS reason FROM outbox_messages WHERE operation='pin'`).get();
+      await wait_for_for_tests(() => pin_row()?.status === "response_lost");
+      const off = await f.api("/v1/health/pin", { method: "POST", id: "off-before-late-pin", body: { enabled: false, expected_revision: 1 } });
       assert.equal(off.status, 200);
-      restarted.child.kill("SIGTERM");
-      assert.equal((await restarted.finished).status, 0);
-      await f.start(env);
-      await wait_for_for_tests(() => sql.prepare("SELECT status FROM outbox_messages WHERE operation='unpin'").get()?.status
-        === (pin_owned ? "sent" : "dead_letter"), 5000);
-      const unpin_result = sql.prepare("SELECT delivery_result_json FROM outbox_messages WHERE operation='unpin'").get();
-      assert.match(String(unpin_result?.delivery_result_json), pin_owned ? /observed_unpinned/ : /unpin_state_unverified/);
-      const health = pin_health.parse(await (await f.api("/v1/health")).json()).pin;
-      assert.equal(health.enabled, false);
-      assert.equal(health.actual[0]?.state, pin_owned ? "unpinned" : "unknown");
-      assert.ok(tg.calls.filter((call) => call.method === "getChat").length > lookup_count);
-      assert.deepEqual(tg.calls.filter((call) => call.method === "unpinChatMessage").map((call) => call.args.message_id),
-        pin_owned ? [remote_id] : []);
-      assert.equal(tg.pins.get(String(chat_id)), pin_owned ? undefined : 999);
-      if (!pin_owned) {
-        const result = await f.cli(["health"]);
-        assert.equal(result.status, 0, result.stderr);
-        assert.match(result.stdout, /"reason":"unpin_state_unverified"/);
+      const get_health = async () => pin_health.parse(await (await f.api("/v1/health")).json()).pin;
+      const lookups = () => tg.calls.filter((call) => call.method === "getChat");
+      const unpins = () => tg.calls.filter((call) => call.method === "unpinChatMessage");
+      await wait_for_for_tests(() => lookups().length >= 2 && !sql.prepare("SELECT 1 FROM outbox_messages WHERE status='sending'").get());
+      const pending = await get_health();
+      assert.equal(pending.enabled, false);
+      assert.equal(pending.actual[0]?.state, "unknown", `after empty getChat with ${unpins().length} unpin calls`);
+      assert.ok(pending.pending.some((row) => row.operation === "pin" && row.status === "response_lost"));
+      assert.equal(unpins().length, 0);
+      const due_at = Number(pin_row()?.next_attempt_at);
+      assert.ok(due_at > Date.now());
+      await setTimeout(250);
+      assert.equal(lookups().length, 2);
+
+      if (restart) {
+        core.child.kill("SIGTERM");
+        assert.equal((await core.finished).status, 0);
+        using legacy = new DatabaseSync(f.db);
+        const now = Date.now();
+        const inserted = legacy.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,
+          schema_version,status,next_attempt_at,created_at,finished_at,operation,health_revision,managed_send_id,remote_message_id,
+          attempts,claim_generation,delivery_result_json)
+          SELECT 'legacy-unpin', pin.scope_id, 'health:unpin:2:' || pin.managed_send_id, pin.target_snapshot_json, '{}',
+            1,'sent',?,?,?,'unpin',2,pin.managed_send_id,pin.remote_message_id,1,1,
+            '{"kind":"sent","remote_id":null,"observed_unpinned":true}'
+          FROM outbox_messages pin WHERE pin.operation='pin' AND pin.status='response_lost'`).run(now, now, now);
+        assert.equal(inserted.changes, 1);
+        tg.pins.set(String(chat_id), remote_id);
+        await f.start(env);
+      } else {
+        const unrelated = Promise.withResolvers<void>();
+        tg.hooks.set("getChat", (_call, res) => {
+          res.end(JSON.stringify({ ok: true, result: { id: chat_id, pinned_message: { message_id: remote_id,
+            from: { id: 900, is_bot: true } } } }));
+          unrelated.resolve();
+          return true;
+        });
+        tg.updates.push(telegram_message_for_tests(93, "/hrafn_receipt"));
+        await wait_for_for_tests(() => tg.messages.size === 2);
+        await unrelated.promise;
+        await wait_for_for_tests(() => pin_row()?.reason === "unpin_state_unverified");
+        assert.equal((await get_health()).actual[0]?.state, "unknown");
+        assert.equal(unpins().length, 0);
+        tg.hooks.delete("getChat");
+        tg.pins.set(String(chat_id), remote_id);
       }
-      assert.equal(tg.calls.filter((call) => call.method === "sendMessage").length, 1);
+
+      await wait_for_for_tests(() => sql.prepare(`SELECT 1 FROM outbox_messages WHERE operation='unpin' AND status='sent'
+        AND json_extract(delivery_result_json,'$.observed_unpinned') IS NULL`).get() !== undefined);
+      const cleaned = await get_health();
+      assert.equal(cleaned.actual[0]?.state, "unpinned");
+      assert.deepEqual(cleaned.pending, []);
+      assert.equal(tg.pins.has(String(chat_id)), false);
+      assert.deepEqual(unpins().map((call) => call.args), [{ chat_id: String(chat_id), message_id: remote_id }]);
+      assert.equal(tg.calls.filter((call) => call.method === "pinChatMessage").length, 1);
+      assert.equal(lookups().length, restart ? 4 : 5);
     });
 }
 
