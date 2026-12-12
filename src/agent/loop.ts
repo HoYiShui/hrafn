@@ -6,7 +6,8 @@ import type {
   ModelInputBinding, RunRef, SessionInputCheckpoint, StepRef, ToolCallRef,
 } from "../contracts/protocols.js";
 import {
-  append_run_event, has_unfinished_steps, run_claim, verify_run_claim, type FinalizeOutcome, type RunClaim,
+  append_run_event, has_unfinished_steps, run_claim, tool_call_statuses_sql, verify_run_claim,
+  type FinalizeOutcome, type RunClaim,
 } from "../runtime/run_lifecycle.js";
 import { define_operation } from "../store/db-operation.js";
 import type { Database } from "../store/db.js";
@@ -102,14 +103,12 @@ function get_tool_batch(db: DatabaseSync, claim: RunClaim, row: ModelRow): ToolB
   if (state.model_call_ref !== row.model_call_ref || JSON.stringify(state.tools) !== row.tool_call_refs_json) {
     throw new Error("Inconsistent saved tool batch");
   }
-  const lookup = db.prepare(`SELECT t.status, c.status AS canonical_status FROM tool_calls t
-    LEFT JOIN tool_calls c ON c.id=t.canonical_call_id WHERE t.id=? AND t.step_id=? AND t.model_call_id=?
-    AND t.input_id IS ? AND t.host_call_id=? AND t.tool_name=?`);
+  const lookup = db.prepare(`SELECT status FROM (${tool_call_statuses_sql})
+    WHERE id=? AND step_id=? AND model_call_id=? AND input_id IS ? AND host_call_id=? AND tool_name=?`);
   const tools = state.tools.map(call => {
     const record = lookup.get(call.tool_call_ref, row.step_ref, row.model_call_ref,
       bound.input.active_input_ref, call.host_call_id, call.tool_name);
-    const status = record?.status === "succeeded" ? record.canonical_status ?? record.status : record?.status;
-    return { ...call, status: tool_status.parse(status ?? "unregistered") };
+    return { ...call, status: tool_status.parse(record?.status ?? "unregistered") };
   });
   return { ...bound, kind: "tools", response_json: z.string().parse(row.response_json), tools };
 }
@@ -188,9 +187,9 @@ function record_step_completion(db: DatabaseSync, { claim, model_call_ref: call 
   const now = verify_run_claim(db, claim);
   const row = get_latest_model(db, claim.run_ref);
   if (!row || row.model_call_ref !== call || row.status !== "succeeded") throw new Error("Missing saved model reply");
-  if (row.step_status === "succeeded") return "completed";
   const batch = get_tool_batch(db, claim, row);
   if (batch.tools.some(tool => tool.status !== "succeeded" && tool.status !== "failed")) return "unfinished";
+  if (row.step_status === "succeeded") return "completed";
   append_checkpoint(db, claim.run_ref, row.step_ref, {
     version: 1, kind: "tool_result", last: "tool_result", model_call_ref: call,
     completed_tool_result: batch.tools.map(({ tool_call_ref, tool_use_id, status }) => ({ tool_call_ref, tool_use_id, status })),

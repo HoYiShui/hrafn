@@ -118,6 +118,10 @@ export function has_approval_barrier(db: DatabaseSync, claim: RunClaim, call: Mo
     .get(call, claim.run_ref);
 }
 
+export const tool_call_statuses_sql = `SELECT t.id,t.step_id,t.model_call_id,t.input_id,t.host_call_id,t.tool_name,
+    CASE WHEN t.status IN ('running','response_lost') THEN t.status ELSE coalesce(c.status,t.status) END AS status
+  FROM tool_calls t LEFT JOIN tool_calls c ON c.id=t.canonical_call_id`;
+
 export function has_unfinished_steps(db: DatabaseSync, run: RunRef): boolean {
   return !!db.prepare(`SELECT 1 FROM agent_steps s LEFT JOIN model_calls m ON m.step_id=s.id
     WHERE s.run_id=? AND (s.status<>'succeeded' OR m.status<>'succeeded'
@@ -125,10 +129,10 @@ export function has_unfinished_steps(db: DatabaseSync, run: RunRef): boolean {
       SELECT 1 FROM checkpoints c WHERE c.run_id=s.run_id AND c.step_id=s.id AND c.schema_version=1
         AND json_extract(c.state_json,'$.model_call_ref')=m.id AND json_extract(c.state_json,'$.kind')=
           CASE WHEN json_array_length(s.tool_call_refs_json)>0 THEN 'tool_result' ELSE 'model_result' END)))
-    OR EXISTS (SELECT 1 FROM tool_calls t WHERE t.step_id=s.id AND t.status IN ('running','response_lost'))
+    OR EXISTS (SELECT 1 FROM (${tool_call_statuses_sql}) t WHERE t.step_id=s.id AND t.status NOT IN ('succeeded','failed'))
     OR EXISTS (SELECT 1 FROM json_each(s.tool_call_refs_json) ref WHERE ref.type<>'object' OR NOT EXISTS (
       SELECT 1 FROM tool_calls t WHERE t.step_id=s.id AND t.model_call_id=m.id
-        AND t.id=json_extract(ref.value,'$.tool_call_ref') AND t.status IN ('succeeded','failed')))) LIMIT 1`).get(run);
+        AND t.id=json_extract(ref.value,'$.tool_call_ref')))) LIMIT 1`).get(run);
 }
 
 function finalize_run_if_idle(db: DatabaseSync, claim: RunClaim): FinalizeOutcome {
