@@ -55,6 +55,10 @@ function claim_scope_work(db: DatabaseSync, request: RunWorker & { scope_ref: st
   const current = db.prepare(`SELECT id, lease_expires_at FROM agent_runs
     WHERE scope_id=? AND status IN ('queued','running')`).get(id);
   if (current && Number(current.lease_expires_at) > now) return null;
+  db.prepare(`UPDATE jobs SET status=CASE WHEN r.status='succeeded' THEN 'succeeded' ELSE 'cancelled' END,
+      finished_at=max(?,jobs.created_at,r.finished_at) FROM agent_runs r
+    WHERE jobs.scope_id=? AND jobs.kind='session_driver' AND jobs.status IN ('queued','running')
+      AND jobs.run_id=r.id AND r.status IN ('succeeded','failed','cancelled')`).run(now, id);
   if (!current && !has_pending_input(db, id, null)) {
     db.prepare(`UPDATE jobs SET status='succeeded', finished_at=max(?,created_at)
       WHERE scope_id=? AND kind='session_driver' AND status='queued' AND available_at<=?`).run(now, id, now);
@@ -129,6 +133,8 @@ export const run_operations = {
     return db.prepare(`WITH work(scope_id) AS (
       SELECT scope_id FROM agent_runs WHERE status='queued' OR (status='running' AND lease_expires_at<=?)
       UNION SELECT scope_id FROM jobs WHERE kind='session_driver' AND status='queued' AND available_at<=?
+      UNION SELECT j.scope_id FROM jobs j JOIN agent_runs r ON r.id=j.run_id
+        WHERE j.kind='session_driver' AND j.status IN ('queued','running') AND r.status IN ('succeeded','failed','cancelled')
       UNION SELECT scope_id FROM inbox_events WHERE semantic_status='pending' AND run_id IS NULL
     ) SELECT scope_id FROM work WHERE NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.scope_id=work.scope_id
       AND r.status='running' AND r.lease_expires_at>?) ORDER BY scope_id`).all(now, now, now)

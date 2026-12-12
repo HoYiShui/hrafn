@@ -218,6 +218,28 @@ test("expiry is checked after acquiring the write lock, even with the same owner
   assert.equal(await db.execute("finalize_run_if_idle", resumed), "continue");
 });
 
+for (const status of ["failed", "cancelled"]) {
+  test(`a ${status} Run keeps its input and cannot absorb a new wake`, async t => {
+    const { db, sql } = await open_run_for_tests(t);
+    const old = await db.execute("claim_scope_work", worker);
+    assert.ok(old);
+    assert.equal((await db.execute("prepare_run_step", { claim: old, model })).kind, "model");
+    sql.prepare(`UPDATE agent_runs SET status=?,finished_at=started_at,lease_owner=NULL,lease_expires_at=NULL
+      WHERE id=?`).run(status, old.run_ref);
+    assert.deepEqual(await db.execute("scan_ready_scopes", undefined), ["general"]);
+    if (status === "failed") assert.equal(await db.execute("claim_scope_work", worker), null);
+    assert.equal((await record_inbound_event(db, general, { ...event, source_event_id: "next" })).kind, "accepted");
+    const next = await db.execute("claim_scope_work", worker);
+    assert.ok(next);
+    assert.notEqual(next.run_ref, old.run_ref);
+    assert.equal(await advance_run(db, next, create_stepper_for_tests(sql)), "succeeded");
+    assert.equal(sql.prepare("SELECT status FROM agent_runs WHERE id=?").get(old.run_ref)?.status, status);
+    assert.equal(sql.prepare("SELECT run_id FROM inbox_events WHERE seq=1 AND semantic_status='pending'").get()?.run_id, old.run_ref);
+    assert.equal(sql.prepare("SELECT run_id FROM jobs WHERE status='cancelled'").get()?.run_id, old.run_ref);
+    assert.deepEqual(await db.execute("scan_ready_scopes", undefined), []);
+  });
+}
+
 test("clock rollback and a failed driver write cannot split Run completion", async (t) => {
   const { db, sql } = await open_run_for_tests(t);
   const claim = await db.execute("claim_scope_work", worker);
