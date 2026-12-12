@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import { loopback } from "../adapters/http/protocol.js";
 import { create_messages_client } from "../adapters/llm/messages.js";
 import { advance_run, type ModelStep, type RunStepper } from "../agent/loop.js";
@@ -38,6 +39,9 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
     }
     const schema = scope.kind === "session" ? session_access_response : general_access_response;
     const { core_instance, ...access } = schema.parse(await response.json());
+    if (access.run_ref !== run_ref || access.claim_generation !== claim_generation || !isDeepStrictEqual(access.scope, scope)) {
+      throw new Error("Access does not match the Run claim");
+    }
     const can_dispatch = () => is_core_instance_live(path, core_instance);
     if (!can_dispatch()) throw new Error("Model access expired");
     const dispatch = request_model.bind(null, can_dispatch);
@@ -79,17 +83,27 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
 
 async function run_conversations(db: Database, config: AgentConfig, path: string, signal: AbortSignal) {
   const authorize_step = create_stepper(db, config, path, signal);
-  const lease_ms = (config.LLM_TIMEOUT_MS ?? 30000) + tool_timeout_ms + 2 * busy_timeout_ms;
+  const access_lease_ms = tool_timeout_ms + busy_timeout_ms;
+  const lease_ms = (config.LLM_TIMEOUT_MS ?? 30000) + access_lease_ms + busy_timeout_ms;
   const lease_owner = randomUUID();
   async function consume(claim: RunClaim) {
     let delay = 500;
+    let retried_access = false;
     while (!signal.aborted) {
+      const stepper = await authorize_step(claim).catch(() => null);
+      if (!stepper) {
+        // A brief retry handles a core restart. The original lease still bounds recovery.
+        const retry_delay = 500;
+        if (retried_access || signal.aborted || Date.now() + retry_delay + tool_timeout_ms >= claim.lease_expires_at_ms) break;
+        retried_access = true;
+        await setTimeout(retry_delay, undefined, { signal }).catch(() => {});
+        continue;
+      }
+      const renewed = await db.execute("renew_run_claim", { claim, lease_ms }, signal).catch(() => null);
+      if (!renewed) break;
+      claim = renewed;
+      retried_access = false;
       try {
-        if (Date.now() + tool_timeout_ms + busy_timeout_ms >= claim.lease_expires_at_ms) {
-          claim = await db.execute("renew_run_claim", { claim, lease_ms }, signal);
-        }
-        const stepper = await authorize_step(claim);
-        claim = await db.execute("renew_run_claim", { claim, lease_ms }, signal);
         const outcome = await advance_run(db, claim, stepper);
         if (outcome !== "continue") break;
         delay = 100;
@@ -100,22 +114,28 @@ async function run_conversations(db: Database, config: AgentConfig, path: string
       }
     }
   }
-  const active = new Set<Promise<void>>();
+  type ScopeRef = RunClaim["scope"]["scope_ref"];
+  const active = new Map<ScopeRef, Promise<void>>();
+  let last_claimed: ScopeRef | undefined;
   try {
     while (!signal.aborted) {
-      if (active.size >= 4) { await Promise.race(active); continue; }
+      if (active.size >= 4) { await Promise.race(active.values()); continue; }
       const ready = await db.execute("scan_ready_scopes", undefined, signal);
-      for (const scope_ref of ready) {
-        const claim = await db.execute("claim_scope_work", { scope_ref, lease_owner, lease_ms }, signal);
+      const next = ready.findIndex(scope_ref => last_claimed !== undefined && scope_ref > last_claimed);
+      const ordered = next > 0 ? [...ready.slice(next), ...ready.slice(0, next)] : ready;
+      for (const scope_ref of ordered) {
+        if (active.has(scope_ref)) continue;
+        const claim = await db.execute("claim_scope_work", { scope_ref, lease_owner, lease_ms: access_lease_ms }, signal);
         if (!claim) continue;
-        const task = consume(claim).finally(() => active.delete(task));
-        active.add(task);
+        last_claimed = scope_ref;
+        const task = consume(claim).finally(() => active.delete(scope_ref));
+        active.set(scope_ref, task);
         if (active.size >= 4) break;
       }
       await setTimeout(50, undefined, { signal });
     }
   } finally {
-    await Promise.allSettled(active);
+    await Promise.allSettled(active.values());
   }
 }
 
