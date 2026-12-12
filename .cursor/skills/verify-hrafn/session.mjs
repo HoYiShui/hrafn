@@ -6,6 +6,7 @@ import { wait_for_for_tests } from "../../../tests/scenarios/core-fixture.ts";
 
 const conflict = { exit: 10, code: "IDEMPOTENCY_CONFLICT" };
 const not_found = { exit: 9, code: "NOT_FOUND" };
+const invalid_arguments = { exit: 2, code: "INVALID_ARGUMENTS" };
 const uuid = (value) => z.uuid().parse(value);
 const hour = 3_600_000;
 const midnight = Date.UTC(2026, 0, 2);
@@ -81,6 +82,56 @@ async function verify_evidence(write, read) {
   return { record_ref: revised_ref, revision: 2 };
 }
 
+function history_rows({ versions, bindings, events, watches, context: { records, links }, follow_up }) {
+  return { versions, bindings, events, watches, records, links, follow_up };
+}
+
+function append_page(history, page) {
+  for (const key of ["schema_version", "session_ref", "system_ref", "version_ref", "name"]) {
+    assert.equal(page[key], history[key]);
+  }
+  const rows = history_rows(history);
+  for (const [key, items] of Object.entries(history_rows(page))) rows[key].push(...items);
+}
+
+async function verify_history_pages(cli, history, other_ref) {
+  const args = ["session", history.session_ref];
+  const counts = Object.fromEntries(Object.entries(history_rows(history)).map(([key, rows]) => [key, rows.length]));
+  assert.ok(Object.values(counts).every((count) => count > 0));
+  const total = Object.values(counts).reduce((sum, count) => sum + count, 0);
+  const limit = 10;
+  const first = await cli([...args, "--limit", String(limit)]);
+  const { kind, next_cursor: cursor, ...first_history } = first;
+  assert.equal(kind, "session_history_page");
+  assert.ok(typeof cursor === "string" && cursor.length > 0);
+  const next_args = [...args, "--limit", String(limit), "--cursor", cursor];
+  const second = await cli(next_args);
+  assert.deepEqual(await cli(next_args), second);
+
+  await cli(["session", other_ref, "--limit", String(limit), "--cursor", cursor], {
+    exit: 2, code: "INVALID_CURSOR", hint: /original Session reference.*without --cursor/,
+  });
+  const bad_limits = ["0", "101", "1.5"];
+  for (const value of bad_limits) await cli([...args, "--limit", value], invalid_arguments);
+  await cli([...args, "--cursor", cursor], invalid_arguments);
+
+  const joined = structuredClone(first_history);
+  const row_count = (page) => Object.values(history_rows(page)).reduce((sum, rows) => sum + rows.length, 0);
+  assert.ok(row_count(first) > 0 && row_count(first) <= limit);
+  let page = second;
+  for (let pages = 2; pages <= total; pages++) {
+    assert.equal(page.kind, "session_history_page");
+    assert.ok(row_count(page) > 0 && row_count(page) <= limit);
+    append_page(joined, page);
+    if (page.next_cursor === null) {
+      assert.deepEqual(joined, history);
+      return { first_history, cursor, pages, counts, invalid_limit_cases: bad_limits.length };
+    }
+    if (pages < total) page = await cli([...args, "--limit", String(limit), "--cursor", page.next_cursor]);
+  }
+  assert.fail("Session history pagination did not terminate within its row count");
+}
+
 export async function verify_session(cli, database) {
   const post = (ref, command, id = randomUUID(), options) => cli(["session", ref, "--request-id", id], {
     input: JSON.stringify(command), ...options,
@@ -93,6 +144,10 @@ export async function verify_session(cli, database) {
   assert.equal(created.state, "created");
   assert.deepEqual(await post("new", create, create_id), created);
   await post("new", { name: "Changed Session" }, create_id, conflict);
+  const other = await post("new", { name: "Other synthetic Session" });
+  assert.equal(other.state, "created");
+  const other_ref = uuid(other.session_ref);
+  assert.notEqual(ref, other_ref);
 
   const read = () => cli(["session", ref]);
   const write = (command, id, options) => post(ref, command, id, options);
@@ -106,6 +161,9 @@ export async function verify_session(cli, database) {
   const confirmed = await post(ref, display.approve);
   assert.equal(confirmed.state, "confirmed");
   const version_ref = uuid(confirmed.version_ref);
+  const binding = await write({ kind: "account_bind", account_ref: "demo-empty" });
+  assert.equal(binding.state, "presented");
+  assert.equal((await write(binding.approve)).state, "active");
 
   using db = new DatabaseSync(database, { readOnly: true });
   const watch_status = db.prepare("SELECT status FROM watches WHERE id=? AND session_id=?");
@@ -166,7 +224,9 @@ export async function verify_session(cli, database) {
   assert.ok(reminder.text.includes(draft.purpose));
 
   const evidence = await verify_evidence(write, read);
-  const sent = await cli(["send", "--scope", `session:${ref}`, "--request-id", randomUUID()], { input: "Unstructured synthetic text" });
+  const send = (session_ref, input) => cli(["send", "--scope", `session:${session_ref}`, "--request-id", randomUUID()], { input });
+  const sent = await send(ref, "Unstructured synthetic text");
+  const other_sent = await send(other_ref, "Unstructured text in the other Session");
   const discussion = { kind: "discuss", follow_up_ref, text: "Review at the next close",
     sources: [evidence], branches: ["Higher close", "Lower close"],
   };
@@ -197,14 +257,22 @@ export async function verify_session(cli, database) {
     [receipt_ref, "derived_from", evidence.record_ref], [memory_ref, "derived_from", receipt_ref],
   ]);
   assert.equal(history.context.records.filter((record) => record.source === "mark_replay").length, 3);
-  assert.equal(db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(sent.event_ref)?.semantic_status, "pending");
+  const session_scope = db.prepare("SELECT id FROM conversation_scopes WHERE kind='session' AND session_id=?");
+  const pending_text = db.prepare("SELECT id FROM inbox_events WHERE scope_id=? AND kind='user_message' AND semantic_status='pending'");
+  for (const [session_ref, receipt] of [[ref, sent], [other_ref, other_sent]]) {
+    const scope_id = uuid(session_scope.get(session_ref)?.id);
+    assert.equal(receipt.scope_ref, scope_id);
+    assert.deepEqual(pending_text.all(scope_id).map(({ id }) => id), [receipt.event_ref]);
+  }
   assert.equal(db.prepare("SELECT count(*) AS n FROM agent_runs").get().n, 0);
   assert.equal(db.prepare("SELECT count(*) AS n FROM order_attempts").get().n, 0);
-  assert.equal(db.prepare("SELECT count(*) AS n FROM trading_sessions").get().n, 1);
+  const session_count = db.prepare("SELECT count(*) AS n FROM trading_sessions").get().n;
+  assert.equal(session_count, 2);
   assert.equal(history.watches.length, 3);
   const [, previous, current] = history.watches;
   assert.partialDeepStrictEqual(previous, { watch_ref: old_watch, status: "superseded", trigger_generation: 0 });
   assert.partialDeepStrictEqual(current, { watch_ref, status: "active", trigger_generation: 1 });
+  const { first_history, cursor, pages, counts, invalid_limit_cases } = await verify_history_pages(cli, history, other_ref);
   const cancelled = await post(ref, { kind: "cancel_watch", args: {
     kind: "observation", watch_ref, expected_revision: current.revision, reason: "Review finished",
   } });
@@ -213,9 +281,19 @@ export async function verify_session(cli, database) {
   assert.partialDeepStrictEqual(final.watches[2], { watch_ref, status: "cancelled", revision: cancelled.revision });
   assert.deepEqual(final.follow_up, history.follow_up);
   assert.deepEqual(final.context, history.context);
+  assert.equal(final.events.length, history.events.length + 1);
+  assert.deepEqual(final.events.slice(0, -1), history.events);
+  const resumed = await cli(["session", ref, "--limit", "100", "--cursor", cursor]);
+  assert.equal(resumed.kind, "session_history_page");
+  assert.equal(resumed.next_cursor, null);
+  const frozen = structuredClone(first_history);
+  append_page(frozen, resumed);
+  assert.deepEqual(frozen, { ...history, watches: final.watches });
 
-  console.log("session exit=0 created=1 missing_exit=9 same_id_replays=4 changed_args_exit=10 conflicts=3");
+  console.log(`session exit=0 created=${session_count} missing_exit=9 same_id_replays=4 changed_args_exit=10 conflicts=3`);
   console.log("session watch registered=2 existing=1 replaced=1 cancelled=1 mark_before_cutoff=0 mark_at_cutoff=1 mark_new_id_duplicate=0 follow_up=1 delivery=sent");
   console.log("session timer presented=1 confirmed=1 cancelled=1 reminder=0 proposal=deferred evidence=1 revision=2 stale_revision_refused=1 counterevidence=1");
-  console.log("session discussion=1 branches=2 processed_follow_up=1 memory=1 derived_from=2 pending_text=1 agent_runs=0 order_attempts=0");
+  console.log("session discussion=1 branches=2 processed_follow_up=1 memory=1 derived_from=2 pending_text=1 other_pending_text=1 agent_runs=0 order_attempts=0");
+  const row_counts = Object.entries(counts).map(([key, count]) => `${key}=${count}`).join(" ");
+  console.log(`session pages=${pages} ${row_counts} full_match=ok retry=1 cross_session_exit=2 invalid_limit_cases=${invalid_limit_cases} cursor_without_limit_exit=2 excluded_appends=1 live_watch_updates=1`);
 }
