@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { watch_command, timer_intent } from "../../contracts/watch.js";
 import { create_session, decision, session_draft } from "../../contracts/session.js";
 import { parse_json_with_unique_keys } from "../../contracts/strict-json.js";
 import type { SessionRequest } from "../../tool_runtime/session.js";
@@ -32,6 +33,14 @@ export function parse_topic_command(input: Input, session: unknown, callback: un
     const ref = z.uuid().safeParse(input.text.slice("/withdraw ".length));
     return ref.success ? { kind: "command", session_ref, command: { kind: "withdraw_text", input_ref: ref.data } }
       : { kind: "invalid", session_ref };
+  }
+  if (input.text === "/watches") return { kind: "command", session_ref, command: { kind: "list_watches" } };
+  if (input.text.startsWith("/watch ")) {
+    try {
+      const value = parse_json_with_unique_keys(input.text.slice(7));
+      const command = z.union([watch_command, timer_intent.extend({ kind: z.literal("discussion_timer") })]).parse(value);
+      return { kind: "command", session_ref, command };
+    } catch { return { kind: "invalid", session_ref }; }
   }
   const match = /^\/(bind|unbind|system) (.+)$/s.exec(input.text);
   if (!match) return;

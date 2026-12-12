@@ -9,6 +9,7 @@ import { create_session, decision, demo_account, refuse_session_command, session
   type Session, type SessionInput, type SessionResult } from "../contracts/session.js";
 import { withdraw_session_text } from "../runtime/session-text.js";
 import { define_operation } from "../store/db-operation.js";
+import { apply_watch_command, registration_operations } from "../watch/lifecycle.js";
 import { account_read_operations } from "../trading/account-read.js";
 import { binding_identity, get_topic_binding_status, has_demo_account, list_closing_bindings, release_binding } from "../trading/bindings.js";
 import { present_session_proposal, record_session_confirmation } from "../trading/session-proposals.js";
@@ -105,16 +106,19 @@ function apply_session_command(db: DatabaseSync, input: SessionInput, action: Se
   }
   const { command } = action;
   if (command.kind === "withdraw_text") return withdraw_session_text(db, input, command.input_ref);
-  if (command.kind === "record_binding_confirmation" || command.kind === "record_system_confirmation") {
+  if (command.kind === "record_binding_confirmation" || command.kind === "record_system_confirmation"
+    || command.kind === "record_timer_confirmation") {
     if (route.channel !== "http") return refuse_session_command("button_required", "请使用原展示按钮。");
     return record_session_confirmation(db, input, command);
   }
+  if ("args" in command || command.kind === "list_watches") return apply_watch_command(db, input, command);
   return present_session_proposal(db, input, command);
 }
 
 export const session_operations = {
   ...account_read_operations,
   ...fact_operations,
+  ...registration_operations,
   get_session_history,
   record_session_command: define_operation("write", request, (db, args) => {
     const { origin, operation, request_id, now } = args;
@@ -140,7 +144,7 @@ export const session_operations = {
       principal_json,schema_version,received_at,semantic_status) VALUES (?,?,?,?,?,
       (SELECT coalesce(max(seq),0)+1 FROM inbox_events WHERE scope_id=?),?,?,1,?,'pending') RETURNING seq`)
       .get(input_ref, active.scope_ref, source, request_id, operation.kind === "button" || (operation.kind === "command"
-        && "args" in operation.command) ? "user_callback" : "user_message", active.scope_ref, payload, user, now);
+        && "args" in operation.command && "decision" in operation.command.args) ? "user_callback" : "user_message", active.scope_ref, payload, user, now);
     const input = { ...active, input_ref, now, channel: origin.channel, seq: z.int().parse(row?.seq) };
     const result = existing
       ? refuse_session_command("session_exists", `本话题已存在 Session：${existing.name}（${existing.session_ref}）。发送 /binding 查看当前绑定和解绑方式。`)

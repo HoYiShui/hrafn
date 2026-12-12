@@ -82,6 +82,16 @@ export async function start_session_runtime(database: string, sources: FactSourc
     get_session_facts: create_fact_reader(db, sources, run_binding_work),
     record: (request: SessionRequest, signal?: AbortSignal) => db.execute("record_session_command", request, signal),
     history: (session_ref: string, signal?: AbortSignal) => db.execute("get_session_history", session_ref, signal),
+    async run_watches(signal: AbortSignal) {
+      while (!signal.aborted) {
+        await retry_database_while_busy(async () => {
+          for (const watch of await db.execute("list_pending_watches", undefined)) {
+            await db.execute("record_registration", { ...watch, now: Date.now() });
+          }
+        }, signal);
+        await setTimeout(100, undefined, { signal }).catch(() => {});
+      }
+    },
     async run_unbindings(signal: AbortSignal) {
       while (!signal.aborted) {
         await retry_database_while_busy(finish_unbindings, signal);
