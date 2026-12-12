@@ -124,7 +124,7 @@ function resolve_pin_conflict(db: DatabaseSync, claim_id: string, bot_message_id
 }
 
 function reopen_legacy_pin_conflict(db: DatabaseSync, now: number): void {
-  // Older conflicts did not record ownership. Recheck only the current pin when an older pin could have blocked it.
+  // Older conflicts did not record ownership.
   db.prepare(`UPDATE outbox_messages AS pending SET status='queued', finished_at=NULL, next_attempt_at=?,
       attempts=max(attempts-1,0), delivery_result_json=NULL
     WHERE pending.operation='pin' AND pending.status='dead_letter'
