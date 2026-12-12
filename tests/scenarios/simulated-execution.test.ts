@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
@@ -7,8 +9,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { create_core_fixture_for_tests, run_entry_for_tests } from "./core-fixture.js";
 import { create_reader_for_tests, create_sender_for_tests, create_simulator_for_tests, SimulatorHttpError,
-  type Submission } from "./simulator/fixture.js";
-import { order_ref, stored_fill } from "./simulator/protocol.js";
+  type Access, type History, type Submission } from "./simulator/fixture.js";
+import { loopback, order_ref, stored_fill } from "./simulator/protocol.js";
 
 const account = "demo-empty";
 const quantity = "0.01";
@@ -64,8 +66,7 @@ async function stop_role_for_tests(proc: RoleProcess, signal: "SIGTERM" | "SIGKI
 async function start_execution_for_tests(t: TestContext, fault: Submission["fault"], fill_quantities?: string) {
   const roles = new Set<RoleProcess>();
   t.after(async () => {
-    for (const role of roles) role.child.kill("SIGKILL");
-    await Promise.allSettled([...roles].map(role => role.finished));
+    await Promise.allSettled([...roles].map(role => stop_role_for_tests(role)));
   });
   function track(proc: RoleProcess) {
     roles.add(proc);
@@ -78,15 +79,17 @@ async function start_execution_for_tests(t: TestContext, fault: Submission["faul
   const { send_access, read_access } = await simulator.start();
   const sender = { HRAFN_SIM_SEND_PORT: String(send_access.port), HRAFN_SIM_SEND_TOKEN: send_access.token,
     HRAFN_SIM_FAULT: fault, HRAFN_SIM_FILL_QUANTITIES: fill_quantities };
-  const reader = { HRAFN_SIM_READ_PORT: String(read_access.port), HRAFN_SIM_READ_TOKEN: read_access.token };
   async function start_core(enable_sender = true) {
     const proc = track(app.launch(enable_sender ? sender : {}, entry));
     await wait_for_role_evidence(proc, "core readiness", () => proc.stdout, output => output.includes('"kind":"core_ready"'), 15_000);
     return proc;
   }
-  function start_reconciler(authorized = true) {
+  function start_reconciler(access: Access<"read"> | "sender_only" = read_access) {
+    const capability = access === "sender_only" ? sender : {
+      HRAFN_SIM_READ_PORT: String(access.port), HRAFN_SIM_READ_TOKEN: access.token,
+    };
     return track(run_entry_for_tests("src/bootstrap/main.ts", ["--roles=reconciler"], {
-      HRAFN_DB_PATH: app.db, HOME: dirname(app.db), ...(authorized ? reader : sender),
+      HRAFN_DB_PATH: app.db, HOME: dirname(app.db), ...capability,
     }));
   }
   return { app, simulator, send_access, read_access, read: create_reader_for_tests(read_access), start_core, start_reconciler };
@@ -334,13 +337,14 @@ test("requires separate simulator capabilities and leaves execution disabled wit
   await approve_orders(f.app, session, 1);
   await stop_role_for_tests(core);
   using db = new DatabaseSync(f.app.db, { readOnly: true, timeout: 500 });
-  const rejected = f.start_reconciler(false);
+  assert.equal(get_counts(db)?.pending_sends, 1);
+  assert.deepEqual(list_attempts(db), []);
+  assert.deepEqual(await f.simulator.inspect(), { receipts: [], submissions: [], orders: [], fills: [] });
+  const rejected = f.start_reconciler("sender_only");
   const result = await rejected.finished;
   assert.notEqual(result.status, 0);
   assert.equal(result.signal, null);
   assert.match(result.stderr, /HRAFN_SIM_READ|query authorization|read capability/i);
-  assert.equal(get_counts(db)?.pending_sends, 1);
-  assert.deepEqual(list_attempts(db), []);
   assert.deepEqual(await f.simulator.inspect(), { receipts: [], submissions: [], orders: [], fills: [] });
 });
 
@@ -414,6 +418,34 @@ async function wait_for_order_facts_for_tests(proc: RoleProcess, db: DatabaseSyn
     && row.counts?.orders === ledger.orders.length && row.counts.fills === ledger.fills.length);
 }
 
+async function start_history_replay_for_tests(t: TestContext, history: Extract<History, { kind: "found" }>) {
+  const token = randomUUID();
+  const { account_id, client_order_id } = history.order;
+  const body = JSON.stringify(history);
+  let count = 0;
+  const server = createServer((request, response) => {
+    const url = new URL(request.url ?? "/", `http://${loopback}`);
+    if (request.headers.authorization !== `Bearer ${token}`) {
+      response.writeHead(403).end();
+      return;
+    }
+    if (request.method !== "GET" || url.pathname !== "/history"
+      || url.searchParams.get("account_id") !== account_id || url.searchParams.get("client_order_id") !== client_order_id) {
+      response.writeHead(404).end();
+      return;
+    }
+    count++;
+    response.writeHead(200, { "content-type": "application/json" }).end(body);
+  });
+  const listening = once(server, "listening");
+  server.listen(0, loopback);
+  await listening;
+  t.after(() => server[Symbol.asyncDispose]());
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  return { access: { scope: "read", port: address.port, token } satisfies Access<"read">, get count() { return count; } };
+}
+
 for (const fault of ["partial_fill", "fail_protection"] satisfies Submission["fault"][]) {
   test(`reconcile ${fault} without replacing the parent order`, { timeout: 180_000 }, async t => {
     const f = await start_execution_for_tests(t, fault, "0.002,0.003");
@@ -472,6 +504,18 @@ for (const fault of ["partial_fill", "fail_protection"] satisfies Submission["fa
     await wait_for_order_facts_for_tests(reconciler, db, advanced);
     assert_reconciled_facts(db, session, advanced);
     await stop_role_for_tests(reconciler);
+
+    const get_reconciliation_claim = db.prepare(`SELECT claim_generation,status FROM jobs
+      WHERE kind='reconcile_order' AND attempt_id=(SELECT id FROM order_attempts WHERE client_order_id=?)`);
+    const generation_before = z.int().parse(get_reconciliation_claim.get(ref.client_order_id)?.claim_generation);
+    const replay = await start_history_replay_for_tests(t, history);
+    const replaying = f.start_reconciler(replay.access);
+    await wait_for_role_evidence(replaying, "reconciler processed the earlier history twice", () => ({
+      replies: replay.count, claim: get_reconciliation_claim.get(ref.client_order_id),
+    }), ({ replies, claim }) => replies >= 2 && z.int().parse(claim?.claim_generation) >= generation_before + 2
+      && claim?.status !== "running");
+    await stop_role_for_tests(replaying);
+    assert_reconciled_facts(db, session, advanced);
 
     const cancelled = await f.simulator.cancel_remaining(ref);
     assert.deepEqual(await f.simulator.cancel_remaining(ref), cancelled);
