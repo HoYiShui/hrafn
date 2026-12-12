@@ -27,6 +27,26 @@ export const client_scope_operations = {
       WHERE dedupe_key=? AND scope_id=?`).get(`telegram:reply:${receipt.event_ref}`, authorization.scope_ref);
     return delivery ? { ...receipt, delivery: reply_delivery.parse(delivery) } : receipt;
   }),
+  get_general_result: define_operation("read", z.object({ event_ref: z.uuid(), scope_ref: z.string() }), (db, args) => {
+    const row = db.prepare(`SELECT e.semantic_status, r.status AS run_status, o.status, o.attempts, o.finished_at,
+      json_extract(o.content_json,'$.text') AS text, json_extract(o.delivery_result_json,'$.kind') AS delivery,
+      json_extract(e.processing_json,'$.outcome.kind') AS outcome
+      FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='general'
+      LEFT JOIN agent_runs r ON r.id=e.run_id
+      LEFT JOIN outbox_messages o ON o.scope_id=e.scope_id AND o.operation='send' AND o.health_revision IS NULL
+        AND o.dedupe_key=(CASE WHEN e.source='http' THEN 'http:reply:' ELSE 'telegram:reply:' END)||e.id
+        AND (o.id=json_extract(e.processing_json,'$.message_ref') OR json_extract(e.processing_json,'$.kind')='telegram_command')
+      WHERE e.id=? AND e.scope_id=?`).get(args.event_ref, args.scope_ref);
+    if (!row) return null;
+    if (row.status) {
+      const delivery = reply_delivery.parse(row);
+      return { state: "reply" as const, text: z.string().parse(row.text),
+        delivery: row.delivery === "api_available" ? { ...delivery, status: "available" as const } : delivery };
+    }
+    if (row.outcome === "no_reply") return { state: "no_reply" as const };
+    if (row.run_status === "failed") return { state: "failed" as const };
+    return row.semantic_status === "pending" ? { state: "pending" as const } : null;
+  }),
   get_telegram_topic_scope: define_operation("read", telegram_target, (db, target) => {
     if (target.topic.kind !== "topic") return null;
     const rows = db.prepare(`SELECT c.id, c.kind FROM conversation_scopes c

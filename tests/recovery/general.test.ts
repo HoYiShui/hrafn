@@ -1,0 +1,303 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createServer, type ServerResponse } from "node:http";
+import { DatabaseSync } from "node:sqlite";
+import { test, type TestContext } from "node:test";
+import { setTimeout } from "node:timers/promises";
+import { z } from "zod";
+import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
+import { create_telegram_fixture_for_tests, telegram_message_for_tests } from "../scenarios/telegram-fixture.js";
+
+const model = "synthetic-messages";
+const usage = { input_tokens: 23, output_tokens: 17, cache_creation_input_tokens: 5, cache_read_input_tokens: 7 };
+const answer = "账户和行情尚未接入。";
+const reads = ["first", "second"].map(id => ({ type: "tool_use", name: "get_health_status", input: {}, id }));
+const completion = { type: "tool_use", name: "record_general_input_processing", id: "done", input: {
+  basis: "Answered the question", outcome: { kind: "reply", reply: { content: answer } },
+} };
+const text = { type: "text", text: answer };
+const request = z.object({ model: z.literal(model), messages: z.array(z.object({ role: z.string(), content: z.unknown() })),
+  tools: z.array(z.object({ name: z.string() })) });
+const tool_request = z.object({ host: z.object({ tool_call_ref: z.string(), input_ref: z.string(), claim_generation: z.int() }).passthrough(),
+  tool_name: z.string(), args: z.object({}).passthrough() }).passthrough();
+
+type Child = ReturnType<typeof run_entry_for_tests>;
+async function stop_for_tests(child: Child) {
+  child.child.kill("SIGTERM");
+  const exit = await child.finished;
+  assert.equal(exit.status, 0, exit.stderr);
+}
+
+async function serve_for_tests(t: TestContext, reply: (body: string, path: string, res: ServerResponse) => Promise<void>) {
+  const errors: unknown[] = [];
+  const server = createServer(async (req, res) => {
+    try {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      await reply(Buffer.concat(chunks).toString(), req.url ?? "", res);
+    } catch (error) { errors.push(error); res.destroy(); }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  t.after(async () => {
+    const stopped = new Promise<void>(resolve => server.close(() => resolve()));
+    server.closeAllConnections();
+    await stopped;
+    assert.deepEqual(errors, []);
+  });
+  return String(address.port);
+}
+
+async function create_general_for_tests(t: TestContext, replay: (index: number, res: ServerResponse) => object[] | void) {
+  const core = await create_core_fixture_for_tests(t);
+  const requests: z.infer<typeof request>[] = [];
+  const port = await serve_for_tests(t, async (body, path, res) => {
+    assert.equal(path, "/v1/messages");
+    const stored = sql().prepare("SELECT request_json FROM model_calls WHERE status='running' ORDER BY rowid DESC LIMIT 1").get();
+    assert.deepEqual(JSON.parse(String(stored?.request_json)), JSON.parse(body));
+    for (const secret of [env.TOOL_RUNTIME_TOKEN, env.ANTHROPIC_API_KEY, core.token]) assert.ok(!body.includes(secret));
+    const parsed = request.parse(JSON.parse(body));
+    assert.deepEqual(parsed.tools.map(tool => tool.name).sort(), ["get_health_status", "record_general_input_processing"]);
+    requests.push(parsed);
+    const content = replay(requests.length, res);
+    if (!content) return;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ id: `msg_${requests.length}`, role: "assistant", type: "message", model, usage, content,
+      stop_reason: content.some(block => "id" in block) ? "tool_use" : "end_turn", stop_sequence: null }));
+  });
+  const env = { HRAFN_DB_PATH: core.db, API_PORT: String(core.port), API_AUTH_TOKEN: core.token,
+    TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID(),
+    LLM_MODEL: model, ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`, ANTHROPIC_API_KEY: randomUUID(), LLM_TIMEOUT_MS: "1500" };
+  const children = new Set<Child>();
+  let connection: DatabaseSync | undefined;
+  function sql() { return connection ??= new DatabaseSync(core.db, { timeout: 1000 }); }
+  t.after(async () => {
+    for (const proc of children) proc.child.kill("SIGTERM");
+    for (const proc of children) {
+      const { stderr, stdout } = await proc.finished;
+      for (const secret of [env.TOOL_RUNTIME_TOKEN, env.ANTHROPIC_API_KEY, core.token]) assert.ok(!(stderr + stdout).includes(secret));
+    }
+    connection?.close();
+  });
+  async function start(selection: string, extra: NodeJS.ProcessEnv = {}) {
+    const proc = run_entry_for_tests("src/bootstrap/main.ts", [`--roles=${selection}`], { ...env, ...extra });
+    children.add(proc);
+    await wait_for_for_tests(() => proc.child.exitCode !== null || selection.split(",").every(role => proc.stdout.includes(`${role}_ready`)), 9000);
+    if (proc.child.exitCode !== null) assert.fail((await proc.finished).stderr);
+    return proc;
+  }
+  async function send(id: string) {
+    const response = await core.api("/v1/messages", { method: "POST", id, body: { text: `question ${id}` } });
+    assert.equal(response.status, 201);
+    return z.object({ event_ref: z.uuid() }).parse(await response.json()).event_ref;
+  }
+  function invoke(body: object, token = env.TOOL_RUNTIME_TOKEN) {
+    return fetch(`http://127.0.0.1:${env.TOOL_RUNTIME_PORT}/v1/tools`, { method: "POST", redirect: "error",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(4000) });
+  }
+  return { ...core, requests, sql, start, send, invoke, env };
+}
+
+test("General uses the original tool IDs, saves usage and publishes only the request's own result", async t => {
+  const app = await create_general_for_tests(t, n => n === 1 ? reads : [text]);
+  await app.start("agent,core");
+  assert.equal((await app.invoke({}, app.token)).status, 401);
+  assert.equal((await app.api("/v1/tools", { method: "POST", body: {} })).status, 404);
+  const ref = await app.send("mine");
+  const db = app.sql();
+  await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM agent_runs WHERE status='succeeded'").get());
+  assert.equal(app.requests.length, 2);
+  assert.ok(JSON.stringify(app.requests[0]).includes("question mine"));
+  assert.ok(JSON.stringify(app.requests[0]).includes(ref));
+  assert.deepEqual(app.requests[1]?.messages.at(-2), { role: "assistant", content: reads });
+  const results = z.array(z.object({ type: z.literal("tool_result"), tool_use_id: z.string(), content: z.string() }))
+    .parse(app.requests[1]?.messages.at(-1)?.content);
+  assert.deepEqual(results.map(item => item.tool_use_id), ["first", "second"]);
+  for (const item of results) assert.deepEqual(JSON.parse(item.content), {
+    core: "ready", accounts: "not_connected", market_data: "not_connected", desired: null, pending: [],
+  });
+  for (const row of db.prepare("SELECT * FROM model_calls").all()) {
+    assert.deepEqual(JSON.parse(String(row.response_json)).usage, usage);
+    assert.deepEqual([row.input_tokens, row.output_tokens, row.cached_tokens], [23, 17, 7]);
+  }
+  const result = await app.cli(["result", "--request-id", "mine"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).text, answer);
+  assert.equal(JSON.parse(result.stdout).delivery.status, "available");
+  assert.ok(!result.stdout.includes("question mine"));
+  assert.equal((await app.cli(["result", "--request-id", "other"])).status, 9);
+  assert.equal((await app.api("/v1/results/mine", { authorized: false })).status, 401);
+  assert.equal((await app.api("/v1/results/mine?telegram_user_id=42")).status, 404);
+});
+
+for (const restart of ["core", "agent"]) {
+  test(`lost committed response, restart ${restart}, reject forged calls and finish unregistered sibling before new input`, async t => {
+    const app = await create_general_for_tests(t, n => n === 1 ? [completion, ...reads.slice(1)] : [text]);
+    let core = await app.start("core");
+    const ref = await app.send("original");
+    const db = app.sql();
+    const calls: z.infer<typeof tool_request>[] = [];
+    let lost = false;
+    let release = false;
+    let saved: unknown;
+    const proxy = await serve_for_tests(t, async (body, path, res) => {
+      assert.equal(path, "/v1/tools");
+      const call = tool_request.parse(JSON.parse(body));
+      calls.push(call);
+      if (lost && !release) {
+        res.destroy();
+        return;
+      }
+      const response = await app.invoke(call);
+      const result: unknown = await response.json();
+      assert.equal(response.status, 200);
+      if (!lost) {
+        saved = result;
+        lost = true;
+        res.destroy();
+        return;
+      }
+      res.end(JSON.stringify(result));
+    });
+    let agent = await app.start("agent", { TOOL_RUNTIME_PORT: proxy });
+    await wait_for_for_tests(() => lost);
+    const first = calls[0];
+    assert.ok(first);
+    assert.equal(first.host.input_ref, ref);
+    const later = await app.send("later");
+    const replay = await app.invoke(first);
+    assert.deepEqual(await replay.json(), saved);
+    for (const host of [{ input_ref: later }, { tool_call_ref: randomUUID() }, { claim_generation: 999 },
+      { scope: { kind: "general", scope_ref: randomUUID() } }, { model_call_ref: randomUUID() }]) {
+      assert.equal((await app.invoke({ ...first, host: { ...first.host, ...host } })).status, 403);
+    }
+    for (const forgery of [{ args: { ...completion.input, basis: "forged" } }, { tool_name: "trading.submit_approved_item" },
+      { principal: { id: "fake" } }, { idempotency_key: "override" }]) {
+      assert.ok([400, 403].includes((await app.invoke({ ...first, ...forgery })).status));
+    }
+    if (restart === "core") {
+      await stop_for_tests(core);
+      core = await app.start("core");
+    } else {
+      await stop_for_tests(agent);
+      db.prepare("UPDATE agent_runs SET lease_expires_at=started_at+1 WHERE status='running'").run();
+      agent = await app.start("agent", { TOOL_RUNTIME_PORT: proxy });
+      await wait_for_for_tests(() => calls.some(call => call.host.claim_generation > first.host.claim_generation));
+      assert.equal((await app.invoke(first)).status, 403);
+    }
+    assert.equal(db.prepare("SELECT count(*) AS n FROM tool_calls").get()?.n, 1);
+    assert.equal(db.prepare("SELECT run_id FROM inbox_events WHERE id=?").get(later)?.run_id, null);
+    assert.equal(app.requests.length, 1);
+    release = true;
+    await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM agent_runs WHERE status='succeeded'").get(), 9000);
+    assert.equal(app.requests.length, 2);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM agent_runs").get()?.n, 1);
+    const rows = db.prepare("SELECT * FROM tool_calls WHERE input_id=? ORDER BY rowid").all(ref);
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0]?.id, first.host.tool_call_ref);
+    assert.ok(rows[0]?.idempotency_key);
+    assert.equal(rows[1]?.idempotency_key, null);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 2);
+    const states = db.prepare("SELECT json_extract(state_json,'$.kind') AS kind FROM checkpoints ORDER BY sequence").all();
+    assert.deepEqual(states.map(row => row.kind), ["run_input", "model_result", "tool_result", "run_input", "model_result", "tool_result"]);
+  });
+}
+
+for (const mode of ["failed", "timeout", "disconnect", "redirect"]) {
+  test(`model ${mode} leaves input pending and resumes the saved request`, async t => {
+    const app = await create_general_for_tests(t, (index, response) => {
+      if (index > 1) return [text];
+      if (mode === "disconnect") response.destroy();
+      if (mode === "failed") response.writeHead(429).end("{}");
+      if (mode === "redirect") response.writeHead(307, { location: "/forbidden" }).end();
+    });
+    const child = await app.start("core,agent", { LLM_TIMEOUT_MS: "300" });
+    await app.send("failure");
+    const db = app.sql();
+    const status = mode === "failed" ? "failed" : "response_lost";
+    await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM model_calls WHERE status=?").get(status));
+    assert.equal(db.prepare("SELECT semantic_status FROM inbox_events").get()?.semantic_status, "pending");
+    assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 0);
+    assert.equal(app.requests.length, 1);
+    await stop_for_tests(child);
+    db.exec("UPDATE agent_runs SET lease_expires_at=started_at+1 WHERE status='running'");
+    await app.start("core,agent");
+    await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM agent_runs WHERE status='succeeded'").get());
+    assert.equal(app.requests.length, 2);
+    assert.deepEqual(app.requests[1], app.requests[0]);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 1);
+  });
+}
+
+test("Telegram General delivers one reply and restricts result lookup to the original route and user", async t => {
+  const telegram = await create_telegram_fixture_for_tests(t);
+  const app = await create_general_for_tests(t, () => [text]);
+  telegram.updates.push(telegram_message_for_tests(10, "/health"), telegram_message_for_tests(11, "/hrafn_receipt"),
+    telegram_message_for_tests(12, "blocked", { user: 44 }), telegram_message_for_tests(13, "connected?"));
+  await app.start("core,agent", telegram.env);
+  await wait_for_for_tests(() => telegram.messages.size === 3, 9000);
+  assert.equal(app.requests.length, 1);
+  assert.ok(!JSON.stringify(app.requests).includes("/health"));
+  assert.equal([...telegram.messages.values()].filter(message => message.text === answer).length, 1);
+  const result = await app.cli(["result", "--request-id=-111:13", "--telegram-user", "42"]);
+  assert.equal(result.status, 0, result.stderr);
+  const response = JSON.parse(result.stdout);
+  assert.equal(response.text, answer);
+  assert.equal(response.delivery.status, "sent");
+  assert.equal(response.event_ref, app.sql().prepare("SELECT id FROM inbox_events WHERE source_event_id='13'").get()?.id);
+  for (const query of ["-111:13", "-111:13?telegram_user_id=43", "-222:13?telegram_user_id=42"]) {
+    assert.equal((await app.api(`/v1/results/${query}`)).status, 404);
+  }
+});
+
+for (const mode of ["step limit", "repeated failures"]) {
+  test(`${mode} leaves the failed input unprocessed and lets the next input finish`, async t => {
+    const limit = mode === "step limit" ? 12 : 3;
+    const app = await create_general_for_tests(t, (n, res) => {
+      if (n > limit) return [text];
+      if (mode === "step limit") return reads;
+      res.writeHead(400).end("{}");
+    });
+    await app.start("core,agent");
+    const original = await app.send("blocked");
+    const later = await app.send("next");
+    const db = app.sql();
+    await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM inbox_events WHERE id=? AND semantic_status='processed'").get(later), 8000);
+    assert.equal(db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(original)?.semantic_status, "pending");
+    assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 1);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM agent_runs WHERE status='failed'").get()?.n, 1);
+    const failed = await app.api("/v1/results/blocked");
+    assert.deepEqual(await failed.json(), { schema_version: 1, kind: "result", state: "failed", event_ref: original });
+    assert.equal(app.requests.length, limit + 1);
+  });
+}
+
+test("20 fixed two-tool conversations each publish one effect", async t => {
+  const app = await create_general_for_tests(t, n => n % 2 ? reads : [text]);
+  await app.start("core,agent");
+  const db = app.sql();
+  const elapsed: number[] = [];
+  for (let i = 0; i < 20; i++) {
+    const start = performance.now();
+    const ref = await app.send(`round-${i}`);
+    const committed = db.prepare(`SELECT o.content_json FROM outbox_messages o JOIN inbox_events e
+      ON json_extract(e.processing_json,'$.message_ref')=o.id WHERE e.id=? AND e.semantic_status='processed'`);
+    while (!committed.get(ref)) {
+      assert.ok(performance.now() - start < 5000);
+      await setTimeout(1);
+    }
+    elapsed.push(Math.round(performance.now() - start));
+    assert.equal(JSON.parse(String(committed.get(ref)?.content_json)).text, answer);
+    const pair = db.prepare("SELECT * FROM tool_calls WHERE input_id=? AND tool_name='get_health_status'").all(ref);
+    assert.equal(pair.length, 2);
+    assert.equal(new Set(pair.map(row => row.id)).size, 2);
+    assert.ok(pair.every(row => row.status === "succeeded" && row.idempotency_key === null));
+  }
+  assert.equal(app.requests.length, 40);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 20);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM tool_calls WHERE idempotency_key IS NOT NULL").get()?.n, 20);
+  t.diagnostic(`20 inputs, 40 reads, 20 replies, request to visible Outbox ms ${JSON.stringify(elapsed)}`);
+});

@@ -6,7 +6,16 @@ import type { ParseError, Result } from "../contracts/protocols.js";
 import type { Role } from "./options.js";
 
 const nonblank = z.string().refine((value) => value.trim().length > 0);
-const http_url = z.url({ protocol: /^https?$/ });
+const http_url = z.url({ protocol: /^https?$/ }).refine(value => {
+  const url = new URL(value);
+  return !url.username && !url.password && !url.search && !url.hash
+    && (url.protocol === "https:" || url.hostname === loopback);
+});
+const shared_config = {
+  HRAFN_DB_PATH: nonblank.refine(path => isAbsolute(path) && !path.includes("\0")).optional(),
+  TOOL_RUNTIME_PORT: api_port.optional(),
+  TOOL_RUNTIME_TOKEN: api_token.optional(),
+};
 const telegram_replay_url = z.string().regex(/^http:\/\/127\.0\.0\.1:[0-9]+$/)
   .refine((url) => api_port.safeParse(url.slice(url.lastIndexOf(":") + 1)).success);
 const id_list = z.string().transform((value) => value.split(",").map((id) => id.trim()));
@@ -41,7 +50,7 @@ function require_config_group(
 const schemas = {
   core: z.object({
     kind: z.literal("core"),
-    HRAFN_DB_PATH: nonblank.refine((path) => isAbsolute(path) && !path.includes("\0")).optional(),
+    ...shared_config,
     API_HOST: z.literal(loopback).default(loopback),
     API_PORT: api_port.default(8000),
     API_AUTH_TOKEN: api_token.optional(),
@@ -58,6 +67,11 @@ const schemas = {
     BACKPACK_API_KEY: nonblank.optional(),
     BACKPACK_API_SECRET: nonblank.optional(),
   }).superRefine((config, ctx) => {
+    require_config_group(config, ["TOOL_RUNTIME_PORT", "TOOL_RUNTIME_TOKEN"], ctx);
+    if (config.API_AUTH_TOKEN && config.TOOL_RUNTIME_TOKEN &&
+        (config.API_AUTH_TOKEN === config.TOOL_RUNTIME_TOKEN || config.API_PORT === config.TOOL_RUNTIME_PORT)) {
+      ctx.addIssue({ code: "custom", path: ["TOOL_RUNTIME_TOKEN"], message: "separate listeners required" });
+    }
     require_config_group(config, ["BACKPACK_API_KEY", "BACKPACK_API_SECRET"], ctx);
     require_config_group(config, [
       "TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_USER_IDS", "TELEGRAM_ALLOWED_CHAT_IDS",
@@ -80,6 +94,8 @@ const schemas = {
     ANTHROPIC_API_KEY: nonblank,
     ANTHROPIC_BASE_URL: http_url.optional(),
     LLM_MODEL: nonblank,
+    LLM_TIMEOUT_MS: z.string().regex(/^[0-9]+$/).transform(Number).pipe(z.int().positive().max(300000)).optional(),
+    ...shared_config,
   }),
   reconciler: z.object({
     kind: z.literal("reconciler"),

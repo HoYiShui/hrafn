@@ -1,0 +1,35 @@
+import Anthropic from "@anthropic-ai/sdk";
+import { z } from "zod";
+import { parse_general_reply } from "../../contracts/general.js";
+import type { RoleConfig } from "../../bootstrap/config.js";
+
+const content = z.union([z.string(), z.array(z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("text"), text: z.string() }),
+  z.strictObject({ type: z.literal("tool_use"), id: z.string(), name: z.string(), input: z.record(z.string(), z.json()) }),
+  z.strictObject({ type: z.literal("tool_result"), tool_use_id: z.string(), content: z.string() }),
+]))]);
+const request = z.strictObject({ model: z.string(), max_tokens: z.int().positive(), stream: z.literal(false), system: z.string(),
+  messages: z.array(z.strictObject({ role: z.enum(["assistant", "user"]), content })),
+  tools: z.array(z.strictObject({ name: z.string(), description: z.string(), input_schema: z.looseObject({ type: z.literal("object") }) })),
+});
+
+export function create_messages_client(config: Extract<RoleConfig, { kind: "agent" }>) {
+  const timeout = config.LLM_TIMEOUT_MS ?? 30000;
+  const client = new Anthropic({ apiKey: config.ANTHROPIC_API_KEY, baseURL: config.ANTHROPIC_BASE_URL,
+    maxRetries: 0, timeout, logLevel: "off", fetchOptions: { redirect: "error" } });
+  return async function request_model(request_json: string, shutdown: AbortSignal) {
+    const signal = AbortSignal.any([shutdown, AbortSignal.timeout(timeout)]);
+    const body = request.parse(JSON.parse(request_json));
+    try {
+      const response = await client.messages.create(body, { signal }).asResponse();
+      const response_json = await response.text();
+      const { tools } = parse_general_reply(response_json);
+      return { kind: "reply" as const, reply: { response_json, tools } };
+    } catch (error) {
+      if (error instanceof Anthropic.APIConnectionError || signal.aborted || error instanceof TypeError) {
+        return { kind: "response_lost" as const };
+      }
+      return { kind: "failed" as const };
+    }
+  };
+}

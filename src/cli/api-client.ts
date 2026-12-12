@@ -3,12 +3,13 @@ import { z } from "zod";
 import { api_port, api_token, loopback, max_body_bytes, request_id, scope_selector, user_message } from "../adapters/http/protocol.js";
 import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 
-export const api_commands = z.enum(["send", "receipt", "health", "health-pin"]);
+export const api_commands = z.enum(["send", "receipt", "result", "health", "health-pin"]);
 type ApiCommand = z.infer<typeof api_commands>;
 
 export const api_usage = {
   send: "send --request-id <id> [--scope <general|session:id>] < message.txt",
   receipt: "receipt --request-id <id> [--scope <general|session:id>] [--telegram-user <id>]",
+  result: "result --request-id <id> [--telegram-user <id>]",
   health: "health",
   "health-pin": "health-pin --request-id <id> --revision <n> --enabled <true|false> [--chat-id=<id> [--topic-id <id>]]",
 } satisfies Record<ApiCommand, string>;
@@ -23,6 +24,13 @@ const status = z.enum(["queued", "sending", "response_lost", "sent", "dead_lette
 const receipt = z.object({ schema_version: z.literal(1), kind: z.literal("accepted"),
   event_ref: z.uuid(), seq: z.int().positive(), scope_ref: z.string().min(1).max(256),
   delivery: z.object({ status, attempts: z.int().nonnegative(), finished_at: z.int().nonnegative().nullable() }).optional() });
+const result = z.object({ schema_version: z.literal(1), kind: z.literal("result"), event_ref: z.uuid() });
+const general_result = z.discriminatedUnion("state", [
+  result.extend({ state: z.enum(["pending", "no_reply", "failed"]) }),
+  result.extend({ state: z.literal("reply"), text: user_message.shape.text,
+    delivery: z.object({ status: z.union([status, z.literal("available")]), attempts: z.int().nonnegative(),
+      finished_at: z.int().nonnegative().nullable() }) }),
+]);
 const applied_pin = receipt.extend({ kind: z.literal("applied"), revision: z.int().positive(), enabled: z.boolean() });
 const operation = z.object({ operation: z.enum(["send", "pin", "edit", "unpin"]), status, revision: z.int().positive(),
   reason: z.string().nullable().optional() });
@@ -74,7 +82,7 @@ function parse_client_options(command: ApiCommand, args: string[]) {
   if (values.revision || values.enabled || values["chat-id"] || values["topic-id"]) return;
   const scope = scope_selector.safeParse(values.scope?.[0] ?? "general");
   const telegram_user = telegram_user_id.optional().safeParse(values["telegram-user"]?.[0]);
-  if (!scope.success || !telegram_user.success || (telegram_user.data && command !== "receipt")) return;
+  if (!scope.success || !telegram_user.success || (telegram_user.data && command === "send") || (command === "result" && scope.data !== "general")) return;
   return { kind: command, id: id.data, scope: scope.data, telegram_user: telegram_user.data };
 }
 
@@ -124,7 +132,8 @@ export async function run_api_command(command: ApiCommand, args: string[], write
   } else if (options.kind !== "health") {
     url.searchParams.set("scope", options.scope);
     if (options.telegram_user) url.searchParams.set("telegram_user_id", options.telegram_user);
-    url.pathname = options.kind === "send" ? "/v1/messages" : `/v1/receipts/${options.id}`;
+    url.pathname = options.kind === "send" ? "/v1/messages"
+      : options.kind === "result" ? `/v1/results/${options.id}` : `/v1/receipts/${options.id}`;
     if (options.kind === "send") {
       try { body = await read_message(); } catch { return write_error("invalid_arguments"); }
       if (!body || Buffer.byteLength(body) > max_body_bytes) return write_error("invalid_arguments");
@@ -150,7 +159,8 @@ export async function run_api_command(command: ApiCommand, args: string[], write
       if ([400, 413, 415].includes(response.status)) return write_error("invalid_arguments");
       return write_error("api_unavailable");
     }
-    const schema = options.kind === "health" ? health : options.kind === "health-pin" ? applied_pin : receipt;
+    const schema = options.kind === "health" ? health : options.kind === "health-pin" ? applied_pin
+      : options.kind === "result" ? general_result : receipt;
     const parsed = schema.safeParse(await read_response(response));
     if (!parsed.success) return write_error("api_unavailable");
     process.stdout.write(`${JSON.stringify(parsed.data)}\n`);

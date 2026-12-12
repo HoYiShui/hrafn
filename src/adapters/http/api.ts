@@ -17,7 +17,9 @@ export async function route_api_request(
 ): Promise<ApiResponse> {
   const { method, pathname, has_query, search_params, signal } = request;
   const is_send = method === "POST" && pathname === "/v1/messages";
-  const is_receipt = method === "GET" && pathname.startsWith("/v1/receipts/");
+  const is_result = method === "GET" && pathname.startsWith("/v1/results/");
+  const prefix = is_result ? "/v1/results/" : "/v1/receipts/";
+  const is_receipt = method === "GET" && pathname.startsWith(prefix);
   if (method === "GET" && pathname === "/v1/health" && !has_query) {
     const delivery = await db.execute("get_delivery_status", undefined, signal);
     return { status: 200, body: { kind: "health", core: "ready", telegram: { enabled: !!telegram, ...poll }, ...delivery } };
@@ -42,7 +44,7 @@ export async function route_api_request(
       || (is_send && telegram_user !== null)) {
     reject_http(400, "INVALID_SCOPE");
   }
-  const id = is_send ? get_request_id(request) : pathname.slice("/v1/receipts/".length);
+  const id = is_send ? get_request_id(request) : pathname.slice(prefix.length);
   if (!request_id.safeParse(id).success) reject_http(400, "INVALID_REQUEST_ID");
   const [, chat_id, update_id] = /^(-?[1-9][0-9]*):(0|[1-9][0-9]*)$/.exec(id) ?? [];
   if (telegram_user !== null && (!telegram || !chat_id || !telegram_user_id.safeParse(telegram_user).success
@@ -66,5 +68,10 @@ export async function route_api_request(
     ? await db.execute("get_telegram_receipt", { chat_id, request: { authorization: grant, source_event_id: update_id } }, signal)
     : await get_inbound_receipt(db, grant, id, signal);
   if (outcome.kind !== "accepted") reject_http(404, "NOT_FOUND");
+  if (is_result) {
+    const result = await db.execute("get_general_result", { event_ref: outcome.event_ref, scope_ref: scope.id }, signal);
+    if (!result) reject_http(404, "NOT_FOUND");
+    return { status: 200, body: { kind: "result", event_ref: outcome.event_ref, ...result } };
+  }
   return { status: 200, body: { ...outcome, scope_ref: scope.id } };
 }

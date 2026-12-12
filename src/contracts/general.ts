@@ -1,0 +1,96 @@
+import { z } from "zod";
+import { parse_json_with_unique_keys } from "./strict-json.js";
+import type { GeneralInputRef, GeneralToolArgsByName, GeneralToolRequest, GeneralToolResultByName, HealthStatus,
+  ClaimGeneration, ConversationScopeRef, MessageRef, ModelCallRef, RunRef, ToolCallRef, ToolOutcome } from "./protocols.js";
+
+const text = z.string().min(1).max(4096).refine(value => value.trim() !== "" && value.isWellFormed() && !value.includes("\0"));
+const completion = z.strictObject({
+  basis: text,
+  outcome: z.discriminatedUnion("kind", [
+    z.strictObject({ kind: z.literal("reply"), reply: z.strictObject({ content: text }) }),
+    z.strictObject({ kind: z.literal("no_reply"), reason: z.enum(["no_action_required", "already_addressed"]), explanation: text }),
+  ]),
+});
+const health = z.strictObject({});
+const id = z.string().min(1).max(256).refine(value => value.isWellFormed() && !value.includes("\0"));
+const tool_call_ref = z.custom<ToolCallRef>(value => z.uuid().safeParse(value).success);
+const input_ref = z.custom<GeneralInputRef>(value => z.uuid().safeParse(value).success);
+const host = z.strictObject({
+  scope: z.strictObject({ kind: z.literal("general"), scope_ref: z.custom<ConversationScopeRef>(value => id.safeParse(value).success) }),
+  run_ref: z.custom<RunRef>(value => z.uuid().safeParse(value).success),
+  claim_generation: z.custom<ClaimGeneration>(value => z.int().positive().safeParse(value).success),
+  tool_call_ref, model_call_ref: z.custom<ModelCallRef>(value => z.uuid().safeParse(value).success), input_ref,
+});
+const envelope = z.strictObject({ kind: z.literal("general_tool"), host });
+export const general_request = z.discriminatedUnion("tool_name", [
+  envelope.extend({ tool_name: z.literal("get_health_status"), args: health }),
+  envelope.extend({ tool_name: z.literal("record_general_input_processing"), args: completion }),
+]);
+export type GeneralRequest = z.infer<typeof general_request>;
+type HealthProjection = {
+  desired: Pick<HealthStatus["desired"], "enabled" | "revision"> | null;
+  pending: Pick<HealthStatus["pending"][number], "operation" | "status">[];
+  core: "ready"; accounts: "not_connected"; market_data: "not_connected";
+};
+export const health_result = z.strictObject({ core: z.literal("ready"), accounts: z.literal("not_connected"),
+  market_data: z.literal("not_connected"), desired: z.strictObject({ enabled: z.boolean(),
+    revision: z.custom<HealthStatus["desired"]["revision"]>(v => z.int().positive().safeParse(v).success) }).nullable(),
+  pending: z.array(z.strictObject({ operation: z.enum(["send", "pin", "unpin", "edit"]),
+    status: z.enum(["queued", "sending", "response_lost"]) })),
+}) satisfies z.ZodType<HealthProjection>;
+export const completion_result = z.strictObject({ input_ref,
+  message_refs: z.array(z.custom<MessageRef>(value => z.uuid().safeParse(value).success)).max(1),
+}) satisfies z.ZodType<GeneralToolResultByName["record_general_input_processing"]>;
+
+const receipt = z.strictObject({ schema_version: z.literal(1), kind: z.literal("general_tool"), tool_call_ref });
+const accepted = z.strictObject({ kind: z.literal("accepted"), value: completion_result });
+export const tool_receipt = z.discriminatedUnion("tool_name", [
+  receipt.extend({ tool_name: z.literal("get_health_status"), outcome: z.strictObject({ kind: z.literal("accepted"), value: health_result }) }),
+  receipt.extend({ tool_name: z.literal("record_general_input_processing"), outcome: z.union([accepted,
+    z.strictObject({ kind: z.literal("duplicate"), canonical_tool_call_ref: tool_call_ref, result: accepted })]) }),
+]);
+
+type Matches<T, U extends T> = U;
+export type VerifiedGeneralRequest = Matches<GeneralToolRequest, GeneralRequest>;
+export type VerifiedGeneralOutcome = Matches<ToolOutcome<HealthProjection | GeneralToolResultByName["record_general_input_processing"]>,
+  z.infer<typeof tool_receipt>["outcome"]>;
+
+function input_schema(schema: typeof health | typeof completion) {
+  const { $schema, ...fields } = z.toJSONSchema(schema, { target: "draft-7" });
+  return { ...fields, type: "object" as const };
+}
+
+export const general_tools = [
+  { name: "get_health_status", description: "Read core readiness, pending deliveries and data availability.", input_schema: input_schema(health) },
+  { name: "record_general_input_processing", description: "Finish this input with one reply or a reason for silence. Call only once.",
+    input_schema: input_schema(completion) },
+] satisfies { name: keyof GeneralToolArgsByName; description: string; input_schema: { type: "object" } }[];
+
+const count = z.int().nonnegative();
+const use = z.strictObject({ type: z.literal("tool_use"), id, name: z.literal("get_health_status"), input: health });
+const block = z.union([
+  z.object({ type: z.literal("text"), text: z.string() }), use,
+  use.extend({ name: z.literal("record_general_input_processing"), input: completion }),
+]);
+const response = z.object({ role: z.literal("assistant"), type: z.literal("message"), id,
+  stop_reason: z.enum(["tool_use", "end_turn", "stop_sequence"]), content: z.array(block).min(1).max(32),
+  usage: z.object({ input_tokens: count, output_tokens: count, cache_read_input_tokens: count.nullish(),
+    cache_creation_input_tokens: count.nullish() }),
+});
+
+export function parse_general_reply(response_json: string) {
+  const { content, stop_reason, usage } = response.parse(parse_json_with_unique_keys(response_json));
+  const calls = content.filter(block => block.type === "tool_use");
+  if ((stop_reason === "tool_use") !== !!calls.length || new Set(calls.map(call => call.id)).size !== calls.length) {
+    throw new Error("Invalid tool batch");
+  }
+  if (!calls.length) {
+    const reply = content.filter(block => block.type === "text").map(block => block.text).join("\n");
+    calls.push({ type: "tool_use", id: "final_reply", name: "record_general_input_processing",
+      input: completion.parse({ basis: "Final model reply", outcome: { kind: "reply", reply: { content: reply } } }) });
+  }
+  const completions = calls.filter(call => call.name === "record_general_input_processing");
+  if (new Set(completions.map(call => JSON.stringify(call.input))).size > 1) throw new Error("Conflicting dispositions");
+  const tools = calls.map(call => ({ tool_use_id: call.id, tool_name: call.name, args_json: JSON.stringify(call.input) }));
+  return { content, tools, usage };
+}

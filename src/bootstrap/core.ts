@@ -1,5 +1,7 @@
 import { once } from "node:events";
 import { route_api_request } from "../adapters/http/api.js";
+import { route_tool_request } from "../adapters/http/tools.js";
+import { loopback } from "../adapters/http/protocol.js";
 import { start_http } from "../adapters/http/server.js";
 import { create_telegram_client } from "../adapters/telegram/client.js";
 import { poll_telegram, type TelegramPollStatus } from "../adapters/telegram/poll.js";
@@ -42,17 +44,23 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>):
       const stop_http = config.api.kind === "enabled"
         ? await start_http(config.api, (request) => route_api_request(db, request, poll_status, telegram), shutdown.signal)
         : undefined;
-      const tasks = client && telegram && !shutdown.signal.aborted
-        ? [poll_telegram(db, client, telegram, poll_status, shutdown.signal), run_outbox(db, client, telegram, shutdown.signal)]
-        : [];
+      const tasks: Promise<void>[] = [];
+      let stop_tools;
       try {
+        if (config.TOOL_RUNTIME_PORT && config.TOOL_RUNTIME_TOKEN) {
+          stop_tools = await start_http({ kind: "enabled", host: loopback,
+            port: config.TOOL_RUNTIME_PORT, auth_token: config.TOOL_RUNTIME_TOKEN },
+            request => route_tool_request(db, request, !!stop_http, telegram), shutdown.signal);
+        }
         if (!shutdown.signal.aborted) {
+          if (client && telegram) tasks.push(poll_telegram(db, client, telegram, poll_status, shutdown.signal),
+            run_outbox(db, client, telegram, shutdown.signal));
           process.stdout.write(`${JSON.stringify({ kind: "core_ready", api_enabled: !!stop_http })}\n`);
           await Promise.race([once(shutdown.signal, "abort"), ...tasks]);
         }
       } finally {
         shutdown.abort();
-        await Promise.allSettled([stop_http?.(), ...tasks]);
+        await Promise.allSettled([stop_tools?.(), stop_http?.(), ...tasks]);
       }
     } finally {
       await db.close();

@@ -8,7 +8,11 @@ import { parse_bootstrap_options, type Role } from "./options.js";
 const usage = `Usage: pnpm dev --help
        HRAFN_DB_PATH=<absolute-path> pnpm dev --roles=core
 
-Starts core. Set API_AUTH_TOKEN to enable the loopback API.
+       pnpm dev --roles=agent
+       pnpm dev --roles=core,agent
+
+Starts core and agent in isolated processes. Set API_AUTH_TOKEN to enable the loopback API.
+Agent needs HRAFN_DB_PATH, TOOL_RUNTIME_PORT, TOOL_RUNTIME_TOKEN, ANTHROPIC_API_KEY and LLM_MODEL.
 Every selected role must pass preflight before any role starts.
 `;
 
@@ -25,6 +29,11 @@ function get_bootstrap_failure(roles: readonly Role[], source: Readonly<NodeJS.P
     return `bootstrap not implemented: ${roles.join(",")}`;
   }
   if (roles.includes("core") && !source.HRAFN_DB_PATH) return "core: HRAFN_DB_PATH: missing configuration";
+  if (roles.includes("agent")) {
+    for (const field of ["HRAFN_DB_PATH", "TOOL_RUNTIME_PORT", "TOOL_RUNTIME_TOKEN"]) {
+      if (!source[field]) return `agent: ${field}: missing configuration`;
+    }
+  }
 }
 
 function start_role_processes(roles: readonly Role[], source: Readonly<NodeJS.ProcessEnv>): void {
