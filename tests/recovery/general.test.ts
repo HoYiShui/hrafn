@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { z } from "zod";
+import { parse_general_reply } from "../../src/contracts/general.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 import { create_telegram_fixture_for_tests, telegram_message_for_tests } from "../scenarios/telegram-fixture.js";
 
@@ -19,6 +20,9 @@ const completion = { type: "tool_use", name: "record_general_input_processing", 
   basis: "Answered the question", outcome: { kind: "reply", reply: { content: answer } },
 } };
 const text = { type: "text", text: answer };
+const private_marker = "synthetic-private-";
+const thinking = { type: "thinking", thinking: `${private_marker}block`, signature: ` ${private_marker}signature+/==\n` };
+const redacted = { type: "redacted_thinking", data: `${private_marker}data+/==` };
 const request = z.object({ model: z.literal(model), messages: z.array(z.object({ role: z.string(), content: z.unknown() })),
   tools: z.array(z.object({ name: z.string() })) });
 const tool_request = z.object({ host: z.object({ tool_call_ref: z.string(), input_ref: z.string(), claim_generation: z.int() }).passthrough(),
@@ -80,7 +84,9 @@ async function create_general_for_tests(t: TestContext, replay: (index: number, 
     for (const proc of children) proc.child.kill("SIGTERM");
     for (const proc of children) {
       const { stderr, stdout } = await proc.finished;
-      for (const secret of [env.TOOL_RUNTIME_TOKEN, env.ANTHROPIC_API_KEY, core.token]) assert.ok(!(stderr + stdout).includes(secret));
+      for (const secret of [env.TOOL_RUNTIME_TOKEN, env.ANTHROPIC_API_KEY, core.token, private_marker]) {
+        assert.ok(!(stderr + stdout).includes(secret));
+      }
     }
     connection?.close();
   });
@@ -158,6 +164,96 @@ test("General uses the original tool IDs, saves usage and publishes only the req
   assert.equal((await app.cli(["result", "--request-id", "other"])).status, 9);
   assert.equal((await app.api("/v1/results/mine", { authorized: false })).status, 401);
   assert.equal((await app.api("/v1/results/mine?telegram_user_id=42")).status, 404);
+});
+
+function assert_private_blocks_confined_for_tests(db: DatabaseSync) {
+  for (const table of ["agent_runs", "agent_steps", "checkpoints", "run_events", "jobs", "tool_calls", "inbox_events", "outbox_messages"]) {
+    assert.ok(!JSON.stringify(db.prepare(`SELECT * FROM ${table}`).all()).includes(private_marker), table);
+  }
+  assert.ok(!JSON.stringify(db.prepare("SELECT error_json FROM model_calls").all()).includes(private_marker));
+}
+
+test("General replays signed blocks only in the same input's assistant turns", async t => {
+  const first = [thinking, ...reads.slice(0, 1)];
+  const second = [{ ...thinking, thinking: "" }, redacted, { type: "text", text: "Checking", citations: null },
+    { ...reads[1], caller: { type: "direct" } }];
+  const app = await create_general_for_tests(t, n => n === 1 ? first : n === 2 ? second : n === 3 ? [thinking, redacted, text] : [text]);
+  await app.start("core");
+  const calls: z.infer<typeof tool_request>[] = [];
+  const proxy = await serve_for_tests(t, async (body, path, res) => {
+    assert.equal(path, "/v1/tools");
+    assert.ok(!body.includes(private_marker));
+    const call = tool_request.parse(JSON.parse(body));
+    calls.push(call);
+    const response = await app.invoke(call);
+    res.writeHead(response.status).end(await response.text());
+  });
+  await app.start("agent", { TOOL_RUNTIME_PORT: proxy });
+  const sent = await app.cli(["send", "--request-id", "signed"], "question signed");
+  assert.equal(sent.status, 0);
+  const db = app.sql();
+  await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM agent_runs WHERE status IN ('succeeded','failed')").get());
+  assert.equal(db.prepare("SELECT status FROM agent_runs").get()?.status, "succeeded");
+  assert.equal(app.requests.length, 3);
+  const result = (id: string) => ({ role: "user", content: [{ type: "tool_result", tool_use_id: id, content: JSON.stringify({
+    core: "ready", accounts: "not_connected", market_data: "not_connected", desired: null, pending: [],
+  }) }] });
+  const replay = [{ role: "assistant", content: first }, result("first")];
+  assert.deepEqual(app.requests[1]?.messages.slice(1), replay);
+  assert.deepEqual(app.requests[2]?.messages.slice(1), [...replay, { role: "assistant", content: second }, result("second")]);
+  assert.deepEqual(calls.map(call => call.tool_name), ["get_health_status", "get_health_status", completion.name]);
+  assert.deepEqual(calls.slice(0, 2).map(call => call.args), [{}, {}]);
+  assert.deepEqual(db.prepare("SELECT content_json FROM outbox_messages").all().map(row => JSON.parse(String(row.content_json))),
+    [{ text: answer }]);
+  const reply = await app.cli(["result", "--request-id", "signed"]);
+  assert.equal(reply.status, 0);
+  assert.equal(JSON.parse(reply.stdout).text, answer);
+  const report = await app.cli(["inspect", "--db", app.db]);
+  assert.equal(report.status, 0);
+  assert.ok(!JSON.stringify([sent, reply, report]).includes(private_marker));
+  await app.send("later");
+  await wait_for_for_tests(() => db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n === 2);
+  assert.equal(app.requests.length, 4);
+  assert.deepEqual(app.requests[3]?.messages.slice(0, -1), [
+    { role: "user", content: "question signed" }, { role: "assistant", content: answer },
+  ]);
+  assert.ok(!JSON.stringify(app.requests[3]).includes(private_marker));
+  assert_private_blocks_confined_for_tests(db);
+});
+
+test("General rejects metadata-only replies without registering tools or publishing a result", async t => {
+  const app = await create_general_for_tests(t, () => [thinking, redacted]);
+  await app.start("core,agent");
+  const ref = await app.send("metadata");
+  const db = app.sql();
+  await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM agent_runs WHERE status='failed'").get());
+  assert.equal(app.requests.length, 3);
+  assert.ok(!JSON.stringify(app.requests).includes(private_marker));
+  assert.equal(db.prepare("SELECT count(*) AS n FROM tool_calls").get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 0);
+  assert.equal(db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(ref)?.semantic_status, "pending");
+  const result = await app.cli(["result", "--request-id", "metadata"]);
+  assert.equal(result.status, 0);
+  assert.deepEqual(JSON.parse(result.stdout), { schema_version: 1, kind: "result", state: "failed", event_ref: ref });
+  assert.ok(!result.stderr.includes(private_marker));
+  assert_private_blocks_confined_for_tests(db);
+});
+
+test("General rejects unusable content and invalid batches even alongside signed blocks", () => {
+  function parse(content: object[], stop_reason = "end_turn") {
+    return parse_general_reply(JSON.stringify({ id: "msg_test", role: "assistant", type: "message", usage, content, stop_reason }));
+  }
+  for (const content of [[], [thinking], [redacted], [thinking, { ...text, text: " \n" }], [text, { type: "unknown" }],
+    [text, { ...thinking, signature: 1 }], [text, { ...redacted, data: null }], [thinking, ...reads]]) {
+    assert.throws(() => parse(content));
+  }
+  for (const content of [[thinking, text], [thinking, ...reads, { type: "server_tool_use" }],
+    [thinking, ...reads, { ...completion, name: "unknown" }], [thinking, ...reads, { ...reads[0], id: "duplicate" }, { ...reads[1], id: "duplicate" }],
+    [thinking, ...reads, { ...reads[0], id: "extra", caller: { type: "direct" }, input: { signature: "extra" } }],
+    [thinking, ...reads, { ...completion, input: { ...completion.input, extra: true } }],
+    [thinking, completion, { ...completion, id: "other", input: { ...completion.input, basis: "different" } }]]) {
+    assert.throws(() => parse(content, "tool_use"));
+  }
 });
 
 for (const restart of ["core", "agent"]) {

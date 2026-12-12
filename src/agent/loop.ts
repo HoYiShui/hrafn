@@ -43,7 +43,6 @@ export type ModelStep = BoundStep & { kind: "model" | "resume_model"; model: z.i
 export type ModelReply = z.infer<typeof reply>;
 export type ToolBatch = BoundStep & {
   kind: "tools";
-  response_json: string;
   tools: (z.infer<typeof mapping> & { status: z.infer<typeof tool_status> })[];
 };
 export type RunStep = ModelStep | ToolBatch | { kind: "idle" } | { kind: "blocked" };
@@ -120,7 +119,7 @@ function get_tool_batch(db: DatabaseSync, claim: RunClaim, row: ModelRow): ToolB
       bound.input.active_input_ref, call.host_call_id, call.tool_name);
     return { ...call, status: tool_status.parse(record?.status ?? "unregistered") };
   });
-  return { ...bound, kind: "tools", response_json: z.string().parse(row.response_json), tools };
+  return { ...bound, kind: "tools", tools };
 }
 
 function fail_general_run(db: DatabaseSync, claim: RunClaim, reason: "step_limit" | "model_failure") {
@@ -220,7 +219,7 @@ function record_model_reply(db: DatabaseSync, claim: RunClaim, call: ModelCallRe
     append_run_event(db, claim, { kind: "step_finished", model_call_ref: call });
     return null;
   }
-  return { ...get_binding(claim, row), kind: "tools", response_json: result.response_json,
+  return { ...get_binding(claim, row), kind: "tools",
     tools: tools.map(tool => ({ ...tool, status: "unregistered" })) };
 }
 

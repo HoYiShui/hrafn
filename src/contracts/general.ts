@@ -67,13 +67,27 @@ export const general_tools = [
 ] satisfies { name: keyof GeneralToolArgsByName; description: string; input_schema: { type: "object" } }[];
 
 const count = z.int().nonnegative();
-const use = z.strictObject({ type: z.literal("tool_use"), id, name: z.literal("get_health_status"), input: health });
-const block = z.union([
-  z.object({ type: z.literal("text"), text: z.string() }), use,
-  use.extend({ name: z.literal("record_general_input_processing"), input: completion }),
+const document_citation = z.object({ cited_text: z.string(), document_index: count, document_title: z.string().nullable() });
+const citation = z.discriminatedUnion("type", [
+  document_citation.extend({ type: z.literal("char_location"), start_char_index: count, end_char_index: count }),
+  document_citation.extend({ type: z.literal("page_location"), start_page_number: count, end_page_number: count }),
+  document_citation.extend({ type: z.literal("content_block_location"), start_block_index: count, end_block_index: count }),
+  z.object({ type: z.literal("search_result_location"), cited_text: z.string(), title: z.string().nullable(), source: z.string(),
+    search_result_index: count, start_block_index: count, end_block_index: count }),
+  z.object({ type: z.literal("web_search_result_location"), cited_text: z.string(), title: z.string().nullable(),
+    url: z.string(), encrypted_index: z.string() }),
 ]);
+const use = z.strictObject({ type: z.literal("tool_use"), id, name: z.literal("get_health_status"), input: health,
+  caller: z.strictObject({ type: z.literal("direct") }).exactOptional() });
+// Only the assistant side of a tool continuation can replay these blocks.
+export const general_assistant_content = z.array(z.union([
+  z.object({ type: z.literal("text"), text: z.string(), citations: z.array(citation).nullable().exactOptional() }),
+  z.strictObject({ type: z.literal("thinking"), thinking: z.string(), signature: z.string() }),
+  z.strictObject({ type: z.literal("redacted_thinking"), data: z.string() }),
+  use, use.extend({ name: z.literal("record_general_input_processing"), input: completion }),
+])).min(1).max(32);
 const response = z.object({ role: z.literal("assistant"), type: z.literal("message"), id,
-  stop_reason: z.enum(["tool_use", "end_turn", "stop_sequence"]), content: z.array(block).min(1).max(32),
+  stop_reason: z.enum(["tool_use", "end_turn", "stop_sequence"]), content: general_assistant_content,
   usage: z.object({ input_tokens: count, output_tokens: count, cache_read_input_tokens: count.nullish(),
     cache_creation_input_tokens: count.nullish() }),
 });
