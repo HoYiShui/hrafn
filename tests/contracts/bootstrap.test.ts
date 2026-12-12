@@ -269,7 +269,7 @@ function create_assembled_project_for_tests(t: TestContext, roles: readonly Role
   return project;
 }
 
-function run_pnpm_bootstrap_for_tests(project: string, args: string[], env: NodeJS.ProcessEnv = launcher_env) {
+function run_assembled_project_for_tests(project: string, command: string, args: string[], env: NodeJS.ProcessEnv = launcher_env) {
   const probe = `
     import { resolve } from "node:path";
     const entry = process.argv[1] && resolve(process.argv[1]);
@@ -284,7 +284,7 @@ function run_pnpm_bootstrap_for_tests(project: string, args: string[], env: Node
       throw new Error("role inherited the dispatcher preload");
     }
   `;
-  return spawnSync("pnpm", args, {
+  return spawnSync(command, args, {
     cwd: project,
     env: { PATH: process.env.PATH, ...env, NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(probe)}` },
     encoding: "utf8",
@@ -295,7 +295,7 @@ function run_pnpm_bootstrap_for_tests(project: string, args: string[], env: Node
 for (const role of probe_roles) {
   test(`pnpm start:${role} gives the downstream role only its own environment`, (t) => {
     const project = create_assembled_project_for_tests(t);
-    const result = run_pnpm_bootstrap_for_tests(project, [`start:${role}`]);
+    const result = run_assembled_project_for_tests(project, "pnpm", [`start:${role}`]);
     assert.ifError(result.error);
     const dispatcher = /^dispatcher {"pid":(\d+),"source_env":true}$/m.exec(result.stdout);
     assert.ok(dispatcher, "the trusted dispatcher should see the full synthetic environment");
@@ -306,13 +306,13 @@ for (const role of probe_roles) {
   });
 }
 
-test("pnpm dev keeps ambient Node coverage in the dispatcher and out of all role processes", (t) => {
+test("the dispatcher keeps ambient Node coverage out of all role processes", (t) => {
   const roles: readonly Role[] = ["core", "agent", "reconciler"];
   const project = create_assembled_project_for_tests(t, roles);
   const coverage_dir = join(project, "coverage");
-  const result = run_pnpm_bootstrap_for_tests(project, ["dev", `--roles=${roles.join(",")}`], {
-    ...launcher_env, NODE_V8_COVERAGE: coverage_dir,
-  });
+  const result = run_assembled_project_for_tests(project, process.execPath, [
+    "--import", "tsx", "src/bootstrap/main.ts", `--roles=${roles.join(",")}`,
+  ], { ...launcher_env, NODE_V8_COVERAGE: coverage_dir });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
   const dispatcher = /^dispatcher {"pid":(\d+),"source_env":true}$/m.exec(result.stdout);
@@ -342,7 +342,7 @@ test("pnpm dev rejects the whole selection before spawning roles if a later role
       "reconciler: RECONCILER_BACKPACK_API_SECRET: missing configuration"],
   ];
   for (const [selection, env, error] of cases) {
-    const result = run_pnpm_bootstrap_for_tests(project, ["dev", `--roles=${selection}`], env);
+    const result = run_assembled_project_for_tests(project, "pnpm", ["dev", `--roles=${selection}`], env);
     assert.ifError(result.error);
     assert.equal(result.status, 1);
     assert.ok(result.stderr.split("\n").includes(error), result.stderr);
