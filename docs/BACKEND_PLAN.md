@@ -10,6 +10,7 @@
 | --- | --- | --- | --- |
 | 01 | main | 文件连接与短写事务 | `src/store/`、`tests/db/` |
 | 02 | main | 输入校验与角色配置 | `src/contracts/`、`src/bootstrap/`、`tests/contracts/` |
+| 02a | main | 供开发者和 Agent 使用的只读调试 CLI | `src/cli/`、`tests/cli/` |
 | 03 | 01、02 | Inbox 持久接收 | `src/runtime/`、`tests/recovery/` |
 | 04 | 03 | Run 认领、接续与收尾 | `src/runtime/`、`src/agent/`、`tests/recovery/` |
 | 05 | 03 | 已授权的 Telegram 与 HTTP 入口、Outbox 投递 | `src/adapters/`、`src/bootstrap/`、`src/delivery/` |
@@ -24,9 +25,13 @@
 | 14 | 12，验收排在 13 后 | Backpack 独立验收 | `src/adapters/exchanges/backpack/` |
 | 15 | 13、14 | 多端恢复、备份与连续使用评审 | `ops/`、`tests/recovery/`、`tests/scenarios/` |
 
-## 调试 CLI
+## 02a 调试 CLI
 
-开发者和自动化测试通过 `mise exec -- pnpm --silent hrafn --help` 查看命令。CLI 与 01、02 可并行开发。使用 `inspect --db <path>` 检查指定数据库的 Inbox、Run、Job 和 Outbox，可按 scope 筛选。只读检查不初始化数据库，不展示原始消息、账户、渠道身份或凭据。成功时输出结构化结果，失败时给出可区分的非零退出码。测试覆盖无效参数、缺失库、未知库版本与敏感字段。
+02a 与 01、02 可并行开发，03 可借此检查接收结果。以下是该项的交付要求。
+
+- [ ] 在 `src/cli/` 实现调试入口，接入 `package.json`。运行 `mise exec -- pnpm --silent hrafn --help` 应列出支持的命令。
+- [ ] `inspect --db <path>` 只读检查指定库的 Inbox、Run、Job 和 Outbox，支持按 scope 筛选。正在运行的 WAL 库应能看到已提交的记录，无法安全获取快照时应明确报错。缺失库不得初始化。
+- [ ] 在 `tests/cli/` 用独立进程验证结构化结果、敏感字段排除、无效参数、缺失库和未知库版本。失败时返回可区分的非零退出码。输出不得包含原始消息、账户、渠道身份或凭据。
 
 接通输入后，合成数据仅进入隔离的演示库。05 的客户端命令通过已授权的 HTTP 入口接收消息、查回回执。重投沿用原请求 ID，不提供任意 SQL、批准或交易发送捷径。
 
