@@ -35,11 +35,34 @@ mise exec -- pnpm check
 
 `pnpm typecheck` 检查源码、协议声明及类型正负样例，保留 NodeNext ESM、strict、exactOptionalPropertyTypes 与 noUncheckedIndexedAccess。`pnpm test:db` 执行 SQLite schema、文件竞争和恢复测试。`pnpm test:bootstrap` 验证协议解析与角色配置。`pnpm test:cli` 验证[只读调试命令](src/cli/README.md)。`pnpm test:recovery` 验证 Inbox 和 Run 的并发与故障恢复。`pnpm test:scenarios` 验证本机 HTTP、Telegram 与投递。`pnpm check` 运行类型检查和以上五组测试。tsx 只负责运行 TypeScript，类型检查由 tsc 执行。
 
-## 启动 core 与查回回执
+## 联调 General 对话
 
-为 `HRAFN_DB_PATH` 设置隔离 SQLite 文件的绝对路径，再运行 `mise exec -- pnpm start:core`。设置 `API_AUTH_TOKEN` 可启用本机 API。`mise exec -- pnpm --silent hrafn --help` 列出接收、回执、健康和检查命令。完整示例见 [CLI](src/cli/README.md) 和 [角色启动配置](src/bootstrap/README.md)。
+06 的本机回放命令为 `mise exec -- pnpm test:general`。它分配临时数据库和回环端口，启动真实角色子进程和合成 Messages、Telegram 服务。无需提供凭据。
 
-当前入口直接执行 TypeScript。`dev` 和 `start:*` 在创建子进程前校验所有选定角色的配置。含 agent 或 reconciler 的组合整体退出。
+手动联调时，在干净环境准备本机 Anthropic Messages 回放服务。将 `REPLAY_PORT` 设为它监听的端口。以下命令生成一次性测试配置。不要向回放服务提供真实密钥。
+
+```sh
+export HRAFN_DB_PATH="$(mktemp -d)/general.sqlite"
+export API_PORT=8000 TOOL_RUNTIME_PORT=8001
+export API_AUTH_TOKEN="$(openssl rand -hex 32)"
+export TOOL_RUNTIME_TOKEN="$(openssl rand -hex 32)"
+export ANTHROPIC_API_KEY="$(openssl rand -hex 32)"
+export ANTHROPIC_BASE_URL="http://127.0.0.1:${REPLAY_PORT:?set local replay port}"
+export LLM_MODEL=synthetic-messages LLM_TIMEOUT_MS=30000
+mise exec -- pnpm dev --roles=core,agent
+```
+
+分开启动可在共享上述配置的两个终端分别运行 `mise exec -- pnpm start:core` 和 `mise exec -- pnpm start:agent`。两者共用数据库和内部工具配置。core 可单独运行 05 入口，省略两个 `TOOL_RUNTIME_*` 变量即关闭内部监听。外部 API 和内部工具均只监听 `127.0.0.1`，使用不同端口和令牌。reconciler 尚未装配。
+
+在继承相同 API 配置的终端发送消息。保留请求 ID。`receipt` 返回接收回执。`result` 查询该请求的回复与交付进度，未完成时可稍后再查。
+
+```sh
+printf '%s' '现在可以查询账户吗？' | mise exec -- pnpm --silent hrafn send --request-id demo-1
+mise exec -- pnpm --silent hrafn receipt --request-id demo-1
+mise exec -- pnpm --silent hrafn result --request-id demo-1
+```
+
+Telegram 回放另设 `TELEGRAM_API_BASE_URL=http://127.0.0.1:<端口>`、合成机器人凭据和用户及聊天白名单。用 `result --request-id=<聊天ID>:<更新ID> --telegram-user <用户ID>` 查询原输入。详见 [CLI](src/cli/README.md) 和 [角色启动配置](src/bootstrap/README.md)。General 仅讨论和查询健康。账户与行情尚未接入，所有交易写操作关闭。
 
 ## 当前目录
 
