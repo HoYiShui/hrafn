@@ -122,11 +122,28 @@ function get_session_access(db: DatabaseSync, args: z.infer<typeof access_reques
   const access = { ...work, kind: "session_access", schema_version: 1 };
   if (prior?.step_status === "running" && snapshot) {
     const { active_input_ref: input_ref, visible_input_refs } = snapshot;
-    const refs = prior.status === "succeeded" && input_ref ? [input_ref] : visible_input_refs;
-    const allowed = input_ref !== null && refs.every(ref => get_origin(db, args, work, ref, work.run_ref, now));
-    const receipts = allowed && prior.status === "succeeded"
-      ? recover_receipts(db, work, get_pending_tool_batch(db, claim), args.core_instance) : [];
-    return session_access.parse({ ...access, input_ref, allowed, candidate_input_refs: visible_input_refs, visible_input_refs, receipts });
+    const batch = prior.status === "succeeded" ? get_pending_tool_batch(db, claim) : null;
+    const allowed = input_ref !== null && visible_input_refs.every(ref => get_origin(db, args, work, ref, work.run_ref, now))
+      && !(batch && db.prepare(`SELECT 1 FROM tool_calls WHERE model_call_id=? AND status='failed'
+        AND json_extract(error_json,'$.reason')='input_not_eligible'`).get(batch.model_call_ref));
+    if (!allowed && batch) {
+      // These Session tools commit their entire effect and receipt together. A registered alias already has its original result.
+      for (const call of batch.tools) {
+        if (call.status !== "running") continue;
+        const request = session_request.parse({ kind: "session_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
+          host: { ...work, core_instance: args.core_instance, input_ref, tool_call_ref: call.tool_call_ref,
+            model_call_ref: batch.model_call_ref } });
+        const saved = lookup_call(db, request, batch.step_ref);
+        const rejected = { kind: "rejected", reason: "input_not_eligible" } as const;
+        const changed = db.prepare(`UPDATE tool_calls SET status=?,error_json=?,claim_generation=?,finished_at=max(?,created_at)
+          WHERE id=? AND status='running' AND result_json IS NULL AND error_json IS NULL`)
+          .run(saved ? "succeeded" : "failed", saved ? null : JSON.stringify(rejected), work.claim_generation, now, call.tool_call_ref);
+        if (changed.changes !== 1) throw new Error("Session registration changed");
+      }
+    }
+    const receipts = allowed && batch ? recover_receipts(db, work, batch, args.core_instance) : [];
+    return session_access.parse({ ...access, input_ref, allowed, candidate_input_refs: visible_input_refs,
+      visible_input_refs: allowed ? visible_input_refs : [], receipts });
   }
   const previous = snapshot?.active_input_ref ?? null;
   const candidates = list_session_candidates(db, work.scope.scope_ref, work.run_ref, previous);
@@ -202,7 +219,7 @@ function commit_session_tool(db: DatabaseSync, args: Invocation) {
 }
 
 export const conversation_operations = {
-  get_session_access: define_operation("read", access_request, get_session_access),
+  get_session_access: define_operation("write", access_request, get_session_access),
   register_session_tool: define_operation("write", invocation, register_session_tool),
   commit_session_tool: define_operation("write", invocation, commit_session_tool),
 };

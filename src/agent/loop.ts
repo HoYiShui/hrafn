@@ -129,11 +129,11 @@ function get_tool_batch(db: DatabaseSync, claim: RunClaim, row: ModelRow): ToolB
 
 function fail_run(db: DatabaseSync, claim: RunClaim, reason: "step_limit" | "model_failure" | "access_denied", step?: StepRef) {
   const now = verify_run_claim(db, claim);
-  const prior = claim.scope.kind === "session" && get_latest_model(db, claim.run_ref);
+  // A revoked input can also be present in the saved conversation of another sender.
+  const prior = reason !== "access_denied" && claim.scope.kind === "session" && get_latest_model(db, claim.run_ref);
   const active = prior && get_binding(claim, prior).input.active_input_ref;
   const followers = active && db.prepare(`SELECT 1 FROM inbox_events WHERE run_id=? AND id<>? AND semantic_status='pending' LIMIT 1`)
     .get(claim.run_ref, active);
-  if (followers && prior && prior.status === "succeeded" && reason === "access_denied" && step) return;
   if (step) {
     const update = db.prepare(`UPDATE agent_steps SET status='failed',finished_at=max(?,created_at)
       WHERE id=? AND run_id=? AND status='running'`).run(now, step, claim.run_ref);
@@ -174,10 +174,8 @@ function fail_model_step_if_terminal(db: DatabaseSync, claim: RunClaim, step: St
   return true;
 }
 
-function get_model_access(claim: RunClaim, plan: z.infer<typeof model_plan>, input: RunInput) {
-  if (!("access" in plan) || !isDeepStrictEqual(plan.access.scope, claim.scope)
-      || plan.access.run_ref !== claim.run_ref || plan.access.claim_generation !== claim.claim_generation
-      || !input.active_input_ref || plan.access.input_ref !== input.active_input_ref
+function get_model_access(plan: z.infer<typeof model_plan>, input: RunInput) {
+  if (!("access" in plan) || !input.active_input_ref || plan.access.input_ref !== input.active_input_ref
       || (plan.access.kind === "session_access" ? plan.access.allowed && !isDeepStrictEqual(plan.access.visible_input_refs, input.visible_input_refs)
         : input.visible_input_refs.length !== 1 || input.visible_input_refs[0] !== input.active_input_ref)) {
     throw new Error("Access does not match the active input");
@@ -188,12 +186,16 @@ function get_model_access(claim: RunClaim, plan: z.infer<typeof model_plan>, inp
 function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 32 }: z.infer<typeof request>): RunStep {
   const now = verify_run_claim(db, claim);
   const run = claim.run_ref;
+  if ("access" in plan && (!isDeepStrictEqual(plan.access.scope, claim.scope)
+      || plan.access.run_ref !== run || plan.access.claim_generation !== claim.claim_generation)) {
+    throw new Error("Access does not match the Run claim");
+  }
   const prior = get_latest_model(db, run);
   if (prior?.step_status === "running") {
     const bound = get_binding(claim, prior);
     if (prior.provider === "anthropic" || plan.provider === "anthropic") {
       if (plan.provider !== prior.provider) throw new Error("Unexpected model provider");
-      const { allowed, receipts } = get_model_access(claim, plan, bound.input);
+      const { allowed, receipts } = get_model_access(plan, bound.input);
       if (prior.status === "succeeded") {
         if (allowed) {
           const batch = get_tool_batch(db, claim, prior);
@@ -203,7 +205,13 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
           return batch;
         }
         const saved = record_step_completion(db, { claim, model_call_ref: prior.model_call_ref, denied: true });
-        return saved === "completed" ? { kind: "idle" } : { kind: "blocked" };
+        if (saved !== "completed") return { kind: "blocked" };
+        if (claim.scope.kind === "session" && db.prepare(`SELECT 1 FROM inbox_events
+          WHERE id=? AND run_id=? AND semantic_status='pending'`).get(bound.input.active_input_ref, run)) {
+          fail_run(db, claim, "access_denied");
+          return { kind: "blocked" };
+        }
+        return { kind: "idle" };
       }
       if (prior.status === "running") record_model_failure(db, claim, prior, "response_lost", now);
       if (!allowed) {
@@ -229,11 +237,11 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
     if (plan.access.input_ref !== (active?.id ?? null)
       || !isDeepStrictEqual(plan.access.candidate_input_refs, candidates.map(row => row.id))) return { kind: "reauthorize" };
     if (!active) return { kind: "idle" };
-    pending = candidates.filter(row => readable.has(row.id));
-    if (candidates.some(row => row.run_id !== null && row !== active && (!plan.access.allowed || !readable.has(row.id)))) {
+    pending = plan.access.allowed ? candidates.filter(row => readable.has(row.id)) : [active];
+    if (candidates.some(row => row.run_id !== null && !readable.has(row.id))) {
+      fail_run(db, claim, "access_denied");
       return { kind: "blocked" };
     }
-    if (!plan.access.allowed) pending = [active];
   } else {
     pending = db.prepare(`SELECT id,kind,run_id FROM inbox_events WHERE scope_id=? AND semantic_status='pending'
       AND (run_id=? OR run_id IS NULL) ORDER BY seq LIMIT max(?,(SELECT count(*) FROM inbox_events
@@ -266,7 +274,7 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
   if (pending.some(row => row.run_id === null)) {
     append_run_event(db, claim, { kind: "input_incorporated", input_checkpoint_ref: checkpoint });
   }
-  if (plan.provider === "anthropic" && !get_model_access(claim, plan, input).allowed) {
+  if (plan.provider === "anthropic" && !get_model_access(plan, input).allowed) {
     fail_run(db, claim, "access_denied");
     return { kind: "blocked" };
   }
