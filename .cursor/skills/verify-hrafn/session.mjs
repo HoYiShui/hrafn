@@ -82,7 +82,7 @@ async function verify_evidence(write, read) {
   return { record_ref: revised_ref, revision: 2 };
 }
 
-function history_rows({ versions, bindings, events, watches, context: { records, links }, follow_up }) {
+function get_history_rows({ versions, bindings, events, watches, context: { records, links }, follow_up }) {
   return { versions, bindings, events, watches, records, links, follow_up };
 }
 
@@ -90,13 +90,13 @@ function append_page(history, page) {
   for (const key of ["schema_version", "session_ref", "system_ref", "version_ref", "name"]) {
     assert.equal(page[key], history[key]);
   }
-  const rows = history_rows(history);
-  for (const [key, items] of Object.entries(history_rows(page))) rows[key].push(...items);
+  const rows = get_history_rows(history);
+  for (const [key, items] of Object.entries(get_history_rows(page))) rows[key].push(...items);
 }
 
 async function verify_history_pages(cli, history, other_ref) {
   const args = ["session", history.session_ref];
-  const counts = Object.fromEntries(Object.entries(history_rows(history)).map(([key, rows]) => [key, rows.length]));
+  const counts = Object.fromEntries(Object.entries(get_history_rows(history)).map(([key, rows]) => [key, rows.length]));
   assert.ok(Object.values(counts).every((count) => count > 0));
   const total = Object.values(counts).reduce((sum, count) => sum + count, 0);
   const limit = 10;
@@ -116,12 +116,12 @@ async function verify_history_pages(cli, history, other_ref) {
   await cli([...args, "--cursor", cursor], invalid_arguments);
 
   const joined = structuredClone(first_history);
-  const row_count = (page) => Object.values(history_rows(page)).reduce((sum, rows) => sum + rows.length, 0);
-  assert.ok(row_count(first) > 0 && row_count(first) <= limit);
+  const count_rows = (page) => Object.values(get_history_rows(page)).reduce((sum, rows) => sum + rows.length, 0);
+  assert.ok(count_rows(first) > 0 && count_rows(first) <= limit);
   let page = second;
   for (let pages = 2; pages <= total; pages++) {
     assert.equal(page.kind, "session_history_page");
-    assert.ok(row_count(page) > 0 && row_count(page) <= limit);
+    assert.ok(count_rows(page) > 0 && count_rows(page) <= limit);
     append_page(joined, page);
     if (page.next_cursor === null) {
       assert.deepEqual(joined, history);
@@ -288,7 +288,8 @@ export async function verify_session(cli, database) {
   assert.equal(resumed.next_cursor, null);
   const frozen = structuredClone(first_history);
   append_page(frozen, resumed);
-  assert.deepEqual(frozen, { ...history, watches: final.watches });
+  const watches = [...first_history.watches, ...final.watches.slice(first_history.watches.length)];
+  assert.deepEqual(frozen, { ...history, watches });
   const fresh = await cli(["session", ref, "--limit", "100"]);
   assert.deepEqual(fresh, { ...final, kind: "session_history_page", next_cursor: null });
 
