@@ -5,12 +5,55 @@ import { test } from "node:test";
 import { z } from "zod";
 import { outbox_operations } from "../../src/delivery/outbox-store.js";
 import { watch_operations } from "../../src/watch/events.js";
+import { registration_operations } from "../../src/watch/lifecycle.js";
 import { wait_for_for_tests } from "./core-fixture.js";
 import { user_id } from "./telegram-fixture.js";
 import { watch_topic_for_tests } from "./watch-fixture.js";
 
 const mark = { kind: "mark_replay", signal: "btc_hour_reclaim_previous_utc_day_low" };
 const live = "SELECT count(*) n FROM jobs WHERE kind='session_driver' AND status IN ('queued','running')";
+
+test("book retries honor the registered market, freshness, ordering and the session version", async t => {
+  const { db, core, f, register, session_ref } = await watch_topic_for_tests(t);
+  const trigger = { kind: "btc_bid_below", price: "100", exchange: "hyperliquid", network: "replay" };
+  const ref = await register({ purpose: "买一", trigger });
+  await wait_for_for_tests(() => db.prepare("SELECT status FROM watches").get()?.status === "interrupted");
+  core.child.kill("SIGTERM");
+  await core.finished;
+  using writer = new DatabaseSync(f.db);
+  const { session_operations } = await import("../../src/tool_runtime/session.js");
+  session_operations.record_session_command.run(writer, { origin: { channel: "http" }, now: Date.now(), request_id: randomUUID(),
+    operation: { kind: "command", session_ref, command: { kind: "register_watch", args: { kind: "existing", watch_ref: ref } } } });
+  const [ticket] = registration_operations.list_pending_watches.run(writer, undefined);
+  assert.ok(ticket);
+  const market = { exchange: trigger.exchange, network: trigger.network };
+  assert.ok(registration_operations.record_registration.run(writer, { ...ticket, market, now: Date.now() }));
+  const tickets = () => watch_operations.list_book_watches.run(writer, undefined);
+  const observed_at_ms = Date.now();
+  const sample = (age: number, price: string) => ({ ...market, market: "BTC", transport: "ws", status: "current", reason: "book",
+    observed_at_ms, source_time_us: `${observed_at_ms - age}000`, update_id: null,
+    quote: { bid: { price, quantity: "1" }, ask: { price: "102", quantity: "1" } } });
+  const record = (data: object, batch = tickets()) => watch_operations.record_book_sample.run(writer, { tickets: batch, sample: data });
+  const old = tickets();
+  record(sample(31_000, "90"));
+  assert.equal(db.prepare("SELECT capability_status FROM watches").get()?.capability_status, "degraded");
+  record(sample(200, "90"), old);
+  record(sample(100, "100"));
+  assert.equal(db.prepare("SELECT capability_status FROM watches").get()?.capability_status, "available");
+  record(sample(150, "90"));
+  record(sample(100, "90"));
+  record({ ...sample(80, "90"), network: "TESTNET" });
+  record({ ...sample(70, "90"), market: "BTC_USDC" });
+  assert.equal(db.prepare("SELECT count(*) n FROM inbox_events WHERE kind='watch'").get()?.n, 0);
+  const batch = tickets();
+  record(sample(50, "90"), batch);
+  record(sample(50, "90"), batch);
+  assert.equal(db.prepare("SELECT count(*) n FROM inbox_events WHERE kind='watch'").get()?.n, 1);
+  writer.prepare("UPDATE trading_sessions SET default_version_id=NULL WHERE id=?").run(session_ref);
+  watch_operations.recover_watch_work.run(writer, undefined);
+  assert.equal(db.prepare("SELECT status FROM outbox_messages WHERE dedupe_key LIKE 'follow:%'").get()?.status, "cancelled");
+  assert.equal(db.prepare(live).get()?.n, 0);
+});
 
 test("late delivery cannot use a previous review generation or send it after recovery", async t => {
   const { core, db, register, f, tg } = await watch_topic_for_tests(t);

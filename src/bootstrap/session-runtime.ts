@@ -74,13 +74,14 @@ export async function start_session_runtime(database: string, sources: FactSourc
   const market = sources.market;
   async function sample_books(signal: AbortSignal) {
     while (!signal.aborted) {
-      const tickets = await db.execute("list_book_watches", undefined);
-      if (tickets.length) {
+      await retry_database_while_busy(async () => {
+        const tickets = await db.execute("list_book_watches", undefined);
+        if (!tickets.length) return;
         if (market) await refresh_market(signal);
-        if (signal.aborted) break;
+        if (signal.aborted) return;
         const sample = market ? { ...market_facts.parse(market.feed.get()), network: market.network } : null;
         await db.execute("record_book_sample", { tickets, sample });
-      }
+      }, signal);
       await setTimeout(1000, undefined, { signal }).catch(() => {});
     }
   }

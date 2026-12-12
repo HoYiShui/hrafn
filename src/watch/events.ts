@@ -92,7 +92,9 @@ export const watch_operations = {
       const watch = watch_row.parse(row);
       const { trigger, purpose } = observation.parse(JSON.parse(watch.intent_json));
       if (trigger.kind !== "btc_bid_below") continue;
-      const matching = sample && sample.exchange === trigger.exchange && sample.network === trigger.network;
+      const expected_market = trigger.exchange === "hyperliquid" ? "BTC" : "BTC_USDC";
+      const matching = sample && sample.exchange === trigger.exchange && sample.network === trigger.network
+        && sample.market === expected_market;
       const book = matching && sample.status === "current" ? record_market(db, watch.session_id, sample) : null;
       if (!book || book.status !== "current" || !("quote" in book) || !book.quote) {
         if (row.capability_status !== "degraded") db.prepare(`UPDATE watches SET revision=revision+1,capability_status='degraded',
