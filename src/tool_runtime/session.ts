@@ -1,0 +1,138 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
+import { api_principal, request_id } from "../adapters/http/protocol.js";
+import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
+import { get_session_history } from "../context/session.js";
+import { create_session, decision, demo_account, refuse_session_command, session_command, session_confirmation,
+  type Session, type SessionInput, type SessionResult } from "../contracts/session.js";
+import { define_operation } from "../store/db-operation.js";
+import { binding_identity, has_demo_account, list_closing_bindings, release_binding } from "../trading/bindings.js";
+import { present_session_proposal, record_session_confirmation } from "../trading/session-proposals.js";
+
+const origin = z.discriminatedUnion("channel", [z.strictObject({ channel: z.literal("http") }),
+  z.strictObject({ channel: z.literal("telegram"), source: z.string().regex(/^telegram:[1-9]\d*$/), user_id: telegram_user_id,
+    target: telegram_target.refine(target => target.topic.kind === "topic"), raw: z.string() })]);
+const operation = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("create"), args: create_session }),
+  z.strictObject({ kind: z.literal("command"), session_ref: z.uuid(), command: session_command }),
+  z.strictObject({ kind: z.literal("button"), session_ref: z.uuid(), view_ref: z.uuid(), decision, message_id: z.int().positive() }),
+]);
+const request = z.strictObject({ origin, operation, request_id, now: z.int().nonnegative() });
+const session = z.object({ session_ref: z.uuid(), scope_ref: z.uuid(), system_ref: z.uuid(), version_ref: z.uuid().nullable() });
+const target = z.union([telegram_target, z.strictObject({ channel: z.literal("http") })]);
+type Target = z.infer<typeof target>;
+export type SessionRequest = z.input<typeof request>;
+
+function start_session(db: DatabaseSync, name: string, route: Target, now: number): Session | null {
+  if (route.channel === "telegram" && route.topic.kind === "topic" && db.prepare(`SELECT 1 FROM trading_sessions
+    WHERE status='active' AND json_extract(route_json,'$.channel')='telegram' AND json_extract(route_json,'$.chat_id')=?
+      AND json_extract(route_json,'$.topic.kind')='topic' AND json_extract(route_json,'$.topic.topic_id')=?`)
+    .get(route.chat_id, route.topic.topic_id)) return null;
+  const system_ref = randomUUID();
+  const session_ref = randomUUID();
+  const scope_ref = randomUUID();
+  db.prepare("INSERT INTO trading_systems (id,name,status,created_at,updated_at) VALUES (?,?,'draft',?,?)")
+    .run(system_ref, name, now, now);
+  db.prepare(`INSERT INTO trading_sessions (id,system_id,status,route_json,schema_version,created_at)
+    VALUES (?,?,'active',?,1,?)`).run(session_ref, system_ref, JSON.stringify(route), now);
+  db.prepare("INSERT INTO conversation_scopes (id,kind,session_id,created_at) VALUES (?,'session',?,?)")
+    .run(scope_ref, session_ref, now);
+  for (const account of demo_account.options) {
+    db.prepare(`INSERT INTO accounts (id,exchange,network,external_account_id,credential_config_ref,
+      capabilities_json,read_authorization_json,schema_version,created_at)
+      VALUES (?,'backpack','synthetic',?,'disabled','{}','{}',1,?) ON CONFLICT DO NOTHING`).run(account, account, now);
+    if (!has_demo_account(db, account)) throw new Error("Synthetic account identity collision");
+  }
+  return { system_ref, session_ref, scope_ref, version_ref: null };
+}
+
+function get_active_session(db: DatabaseSync, session_ref: string, route: Target) {
+  const row = db.prepare(`SELECT s.id session_ref,s.route_json,c.id scope_ref,s.system_id system_ref,s.default_version_id version_ref
+    FROM trading_sessions s JOIN conversation_scopes c ON c.session_id=s.id JOIN trading_systems t ON t.id=s.system_id
+    WHERE s.id=? AND s.status='active' AND t.status<>'archived'`).get(session_ref);
+  if (!row || (route.channel === "telegram" && row.route_json !== JSON.stringify(route))) return null;
+  return session.parse(row);
+}
+
+function enqueue_session_reply(db: DatabaseSync, scope: string, destination: Target, key: string, now: number,
+  text: string, view_ref?: string) {
+  const http = destination.channel === "http";
+  const id = randomUUID();
+  db.prepare(`INSERT INTO outbox_messages (id,scope_id,view_id,dedupe_key,target_snapshot_json,content_json,
+    schema_version,status,next_attempt_at,created_at,finished_at,delivery_result_json) VALUES (?,?,?,?,?,?,1,?,?,?,?,?)`)
+    .run(id, scope, view_ref ?? null, key, JSON.stringify(destination), JSON.stringify({ text, session_view: view_ref }),
+      http ? "sent" : "queued", now, now, http ? now : null, http ? JSON.stringify({ kind: "api_available" }) : null);
+  return id;
+}
+
+function apply_session_command(db: DatabaseSync, input: SessionInput, action: SessionRequest["operation"], route: Target): SessionResult {
+  if (action.kind === "create") return { state: "created", text: `已建立 ${action.args.name}，Session ${input.session_ref}。\n请选择哪个合成账户用于此会话？demo-empty 为空，demo-open 已有持仓和挂单。可先确认系统，绑定另行确认。${route.channel === "telegram" ? "\n发送 /bind demo-open 或 /bind demo-empty。" : ""}` };
+  if (action.kind === "button") {
+    const row = db.prepare(`SELECT v.display_json FROM proposal_views v JOIN outbox_messages o ON o.view_id=v.id
+      WHERE v.id=? AND v.session_id=? AND o.scope_id=? AND o.status='sent' AND o.result_remote_message_id=?
+        AND o.target_snapshot_json=?`).get(action.view_ref, input.session_ref, input.scope_ref, String(action.message_id), JSON.stringify(route));
+    if (route.channel !== "telegram" || typeof row?.display_json !== "string") {
+      return refuse_session_command("invalid_display", "请使用本话题中已送达的原展示。");
+    }
+    const command = session_confirmation.parse(JSON.parse(row.display_json).approve);
+    command.args.decision = action.decision;
+    return record_session_confirmation(db, input, command);
+  }
+  const { command } = action;
+  if (command.kind === "record_binding_confirmation" || command.kind === "record_system_confirmation") {
+    if (route.channel !== "http") return refuse_session_command("button_required", "请使用原展示按钮。");
+    return record_session_confirmation(db, input, command);
+  }
+  return present_session_proposal(db, input, command);
+}
+
+export const session_operations = {
+  get_session_history,
+  record_session_command: define_operation("write", request, (db, args) => {
+    const { origin, operation, request_id, now } = args;
+    const source = origin.channel === "http" ? "http" : origin.source;
+    const route = origin.channel === "http" ? origin : origin.target;
+    const principal = origin.channel === "http" ? api_principal : { kind: "user", id: origin.user_id };
+    const payload = JSON.stringify({ operation, target: route, raw: origin.channel === "telegram" ? origin.raw : undefined });
+    const user = JSON.stringify(principal);
+    const prior = db.prepare(`SELECT payload_json,principal_json,processing_json FROM inbox_events
+      WHERE source=? AND source_event_id=?`).get(source, request_id);
+    if (prior) {
+      if (prior.payload_json !== payload || prior.principal_json !== user || typeof prior.processing_json !== "string") {
+        return { kind: "conflict" } as const;
+      }
+      return { kind: "receipt", json: prior.processing_json } as const;
+    }
+    const active = operation.kind === "create" ? start_session(db, operation.args.name, route, now)
+      : get_active_session(db, operation.session_ref, route);
+    if (!active) return { kind: "not_found" } as const;
+    const input_ref = randomUUID();
+    const row = db.prepare(`INSERT INTO inbox_events (id,scope_id,source,source_event_id,kind,seq,payload_json,
+      principal_json,schema_version,received_at,semantic_status) VALUES (?,?,?,?,?,
+      (SELECT coalesce(max(seq),0)+1 FROM inbox_events WHERE scope_id=?),?,?,1,?,'pending') RETURNING seq`)
+      .get(input_ref, active.scope_ref, source, request_id, operation.kind === "button" || (operation.kind === "command"
+        && "args" in operation.command) ? "user_callback" : "user_message", active.scope_ref, payload, user, now);
+    const input = { ...active, input_ref, now, seq: z.int().parse(row?.seq) };
+    const result = apply_session_command(db, input, operation, route);
+    const message_ref = enqueue_session_reply(db, active.scope_ref, route, `${route.channel}:reply:${input_ref}`, now,
+      result.text, result.state === "presented" ? result.approve.args.view_ref : undefined);
+    const json = JSON.stringify({ kind: "session_command", message_ref, result: { session_ref: active.session_ref,
+      system_ref: active.system_ref, input_ref, ...result } });
+    db.prepare("UPDATE inbox_events SET semantic_status='processed',processed_at=?,processing_json=? WHERE id=?")
+      .run(now, json, input_ref);
+    return { kind: "receipt", json } as const;
+  }),
+  list_closing_bindings: define_operation("read", z.undefined(), list_closing_bindings),
+  is_binding_active: define_operation("read", binding_identity, (db, binding) => !!db.prepare(`SELECT 1 FROM account_bindings b
+    JOIN trading_sessions s ON s.id=b.session_id AND s.status='active' WHERE b.id=? AND b.session_id=? AND b.account_id=?
+    AND b.binding_generation=? AND b.status='active'`).get(binding.binding_ref, binding.session_ref, binding.account_ref, binding.generation)),
+  release_binding: define_operation("write", z.strictObject({ binding: binding_identity, exited: z.int().nonnegative(),
+    instance: z.uuid(), now: z.int() }), (db, { binding, exited, instance, now }) => {
+    const result = release_binding(db, binding, exited, instance, now);
+    if (!result) return null;
+    const route = target.parse(JSON.parse(result.payload_json).target);
+    return enqueue_session_reply(db, result.scope_ref, route, `binding:closed:${result.item}`, result.at,
+      `已释放 ${binding.account_ref} 第 ${binding.generation} 代绑定 ${binding.binding_ref}。持仓和挂单保留，重新绑定需要另行确认。`);
+  }),
+};

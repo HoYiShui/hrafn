@@ -27,11 +27,12 @@ export const client_scope_operations = {
       WHERE dedupe_key=? AND scope_id=?`).get(`telegram:reply:${receipt.event_ref}`, authorization.scope_ref);
     return delivery ? { ...receipt, delivery: reply_delivery.parse(delivery) } : receipt;
   }),
-  get_general_result: define_operation("read", z.object({ event_ref: z.uuid(), scope_ref: z.string() }), (db, args) => {
+  get_client_result: define_operation("read", z.object({ event_ref: z.uuid(), scope_ref: z.string() }), (db, args) => {
     const row = db.prepare(`SELECT e.semantic_status, r.status AS run_status, o.status, o.attempts, o.finished_at,
       json_extract(o.content_json,'$.text') AS text, json_extract(o.delivery_result_json,'$.kind') AS delivery,
       json_extract(e.processing_json,'$.outcome.kind') AS outcome
-      FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='general'
+      FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND (c.kind='general'
+        OR (c.kind='session' AND json_extract(e.processing_json,'$.kind')='session_command'))
       LEFT JOIN agent_runs r ON r.id=e.run_id
       LEFT JOIN outbox_messages o ON o.scope_id=e.scope_id AND o.operation='send' AND o.health_revision IS NULL
         AND o.dedupe_key=(CASE WHEN e.source='http' THEN 'http:reply:' ELSE 'telegram:reply:' END)||e.id
