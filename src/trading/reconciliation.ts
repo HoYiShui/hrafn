@@ -17,8 +17,8 @@ const apply_args = owner_args.extend({ attempt_ref: z.uuid(), generation: z.int(
 const attempt_row = z.object({
   attempt_ref: z.uuid(), account_id: demo_account, session_id: z.string(), binding_id: z.string(),
   binding_generation: z.int().positive(), client_order_id: z.string(), request_json: z.string(),
-  route_json: z.string(), scope_id: z.string(), created_at: z.int(),
-  status: z.enum(["running", "response_lost", "succeeded"]),
+  route_json: z.string(), scope_id: z.string(), revision: z.int().positive(),
+  receipt_record_id: z.string().nullable(), status: z.enum(["running", "response_lost", "succeeded"]),
 });
 const job_row = attempt_row.extend({ job_id: z.string(), attempts: z.int(), max_attempts: z.int(), generation: z.int() });
 const order_row = z.object({
@@ -39,13 +39,13 @@ type ReviewReason = "history_unknown" | "order_identity_conflict" | "fill_identi
   | "fill_history_incomplete" | "read_authorization_unavailable";
 
 const attempts = `SELECT a.id attempt_ref,a.account_id,a.session_id,a.binding_id,b.binding_generation,
-  a.client_order_id,a.request_json,a.status,a.created_at,s.route_json,c.id scope_id`;
+  a.client_order_id,a.request_json,a.status,a.revision,a.receipt_record_id,s.route_json,c.id scope_id`;
 const attempt_source = `FROM order_attempts a
   JOIN account_bindings b ON (b.id,b.account_id,b.session_id)=(a.binding_id,a.account_id,a.session_id)
   JOIN accounts ac ON ac.id=a.account_id AND ac.exchange='backpack' AND ac.network='synthetic' AND ac.external_account_id=ac.id
   JOIN trading_sessions s ON s.id=a.session_id JOIN conversation_scopes c ON c.session_id=s.id`;
 const reconcilable_attempt = `a.status IN ('running','response_lost','succeeded') AND a.account_id IN ('demo-open','demo-empty')
-  AND a.client_order_id='synthetic-'||a.id`;
+  AND a.operation_key='place' AND a.sent_at IS NOT NULL AND a.client_order_id='synthetic-'||a.id`;
 const jobs = `${attempts},j.id job_id,j.attempts,j.max_attempts,j.claim_generation generation ${attempt_source}
   JOIN jobs j ON j.attempt_id=a.id AND j.scope_id=c.id AND (j.item_id IS NULL OR j.item_id=a.item_id)
   WHERE ${reconcilable_attempt} AND j.kind='reconcile_order' AND j.dedupe_key='reconcile_order:'||a.id`;
@@ -73,23 +73,31 @@ function enqueue_notice(db: DatabaseSync, attempt: Attempt, key: string, text: s
 }
 
 function request_manual_review(db: DatabaseSync, attempt: Attempt, reason: ReviewReason, now: number, evidence?: object): void {
-  const changed = db.prepare(`UPDATE order_attempts SET manual_review_requested_at=?,revision=revision+1
-    WHERE id=? AND manual_review_requested_at IS NULL`).run(now, attempt.attempt_ref);
-  if (changed.changes !== 1) return;
+  const current = db.prepare(`SELECT revision FROM order_attempts WHERE id=? AND manual_review_requested_at IS NULL`)
+    .get(attempt.attempt_ref);
+  if (!current) return;
+  const updated = db.prepare(`UPDATE order_attempts SET manual_review_requested_at=?,revision=revision+1
+    WHERE id=? AND revision=?`).run(now, attempt.attempt_ref, z.int().parse(current.revision));
+  if (updated.changes !== 1) throw new Error("Order attempt changed during reconciliation");
   record_feedback(db, attempt, "observation", "simulator:manual_review", { reason, evidence }, now);
   enqueue_notice(db, attempt, "manual_review", `核对证据不足，需要人工复核（${reason}）。`, now);
 }
 
 function mark_submission_unknown(db: DatabaseSync, attempt: Attempt, receipt_id: string | null = null): void {
-  db.prepare(`UPDATE order_attempts SET status='response_lost',reconciliation_outcome='unknown',
-    receipt_record_id=COALESCE(receipt_record_id,?),revision=revision+1 WHERE id=? AND status='running'`)
-    .run(receipt_id, attempt.attempt_ref);
+  if (attempt.status === "succeeded" ||
+      (attempt.status === "response_lost" && (attempt.receipt_record_id !== null || receipt_id === null))) return;
+  const updated = db.prepare(`UPDATE order_attempts SET status='response_lost',reconciliation_outcome='unknown',
+    receipt_record_id=COALESCE(receipt_record_id,?),revision=revision+1 WHERE id=? AND revision=?`)
+    .run(receipt_id, attempt.attempt_ref, attempt.revision);
+  if (updated.changes !== 1) throw new Error("Order attempt changed during reconciliation");
 }
 
 function mark_submission_accepted(db: DatabaseSync, attempt: Attempt, receipt_id: string, now: number): void {
-  db.prepare(`UPDATE order_attempts SET status='succeeded',reconciliation_outcome='succeeded',
-    receipt_record_id=?,finished_at=max(created_at,?),revision=revision+1 WHERE id=? AND status IN ('running','response_lost')`)
-    .run(receipt_id, now, attempt.attempt_ref);
+  if (attempt.status === "succeeded") return;
+  const updated = db.prepare(`UPDATE order_attempts SET status='succeeded',reconciliation_outcome='succeeded',
+    receipt_record_id=?,finished_at=max(created_at,?),revision=revision+1 WHERE id=? AND revision=?`)
+    .run(receipt_id, now, attempt.attempt_ref, attempt.revision);
+  if (updated.changes !== 1) throw new Error("Order attempt changed during reconciliation");
 }
 
 const select_order = `SELECT o.id,o.revision,o.exchange_order_id,o.attempt_id,o.origin_session_id,r.source,r.content_json
@@ -127,15 +135,21 @@ function record_native_order(db: DatabaseSync, attempt: Attempt, order: NativeOr
   return id;
 }
 
+function record_submission_receipt(db: DatabaseSync, attempt: Attempt, result: SubmissionResult, now: number): string {
+  const saved = db.prepare(`SELECT id FROM context_records WHERE session_id=? AND account_id=? AND kind='receipt'
+    AND source='simulator:submission' AND json_extract(scope_json,'$.attempt_ref')=?
+    AND json_extract(content_json,'$.kind')=?`).get(attempt.session_id, attempt.account_id, attempt.attempt_ref, result.kind);
+  return saved ? z.string().parse(saved.id) : record_feedback(db, attempt, "receipt", "simulator:submission", result, now);
+}
+
 // The sender invokes this inside its own write transaction, after entering the sending lifecycle.
 export function record_submission_result(db: DatabaseSync, attempt_ref: string, result: SubmissionResult, now: number): void {
-  const row = db.prepare(`${attempts} ${attempt_source} WHERE a.id=? AND ${reconcilable_attempt}`).get(attempt_ref);
+  const row = db.prepare(`${attempts} ${attempt_source} WHERE a.id=? AND a.sent_at<=? AND ${reconcilable_attempt}`).get(attempt_ref, now);
   if (!row) return;
   const attempt = attempt_row.parse(row);
-  if (now < attempt.created_at) return;
   if (result.kind !== "accepted") {
-    if (attempt.status === "running") mark_submission_unknown(db, attempt,
-      record_feedback(db, attempt, "receipt", "simulator:submission", result, now));
+    const receipt_id = record_submission_receipt(db, attempt, result, now);
+    mark_submission_unknown(db, attempt, receipt_id);
     return;
   }
   const native_id = String(z.int().positive().parse(result.order_id));
@@ -144,14 +158,8 @@ export function record_submission_result(db: DatabaseSync, attempt_ref: string, 
     request_manual_review(db, attempt, "order_identity_conflict", now, result);
     return;
   }
-  if (attempt.status === "succeeded") {
-    const saved = db.prepare(`SELECT 1 FROM context_records WHERE session_id=? AND account_id=? AND kind='receipt'
-      AND source='simulator:submission' AND json_extract(scope_json,'$.attempt_ref')=?
-      AND json_extract(content_json,'$.kind')='accepted'`).get(attempt.session_id, attempt.account_id, attempt_ref);
-    if (!saved) record_feedback(db, attempt, "receipt", "simulator:submission", result, now);
-    return;
-  }
-  const receipt_id = record_feedback(db, attempt, "receipt", "simulator:submission", result, now);
+  const receipt_id = record_submission_receipt(db, attempt, result, now);
+  if (attempt.status === "succeeded") return;
   record_native_order(db, attempt, native.value, native_id, receipt_id, now);
   mark_submission_accepted(db, attempt, receipt_id, now);
   enqueue_notice(db, attempt, "accepted", `交易所已受理，原生订单 ${native_id}。成交与余量待核对。`, now);
@@ -171,7 +179,7 @@ function finish_reconciliation_claim(db: DatabaseSync, job: Job, now: number,
 }
 
 function defer_reconciliation(db: DatabaseSync, job: Job, now: number, reason: ReviewReason, evidence?: object): void {
-  mark_submission_unknown(db, job);
+  if (reason !== "fill_history_incomplete") mark_submission_unknown(db, job);
   if (job.attempts >= job.max_attempts || (reason !== "history_unknown" && reason !== "fill_history_incomplete")) {
     request_manual_review(db, job, reason, now, evidence);
   }
@@ -227,7 +235,8 @@ function get_fill_merge(db: DatabaseSync, attempt: Attempt, native: NativeOrder 
     }
   }
   if (native) {
-    for (const { quantity } of db.prepare("SELECT quantity FROM fills WHERE order_id=?").all(native.id)) {
+    for (const { quantity } of db.prepare(`SELECT quantity FROM fills
+      WHERE order_id=? AND account_id=? AND exchange_namespace=?`).all(native.id, attempt.account_id, namespace)) {
       total = total.plus(z.string().parse(quantity));
     }
   }

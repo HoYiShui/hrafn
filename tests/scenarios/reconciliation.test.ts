@@ -119,7 +119,8 @@ async function setup_for_tests(t: TestContext) {
     job: (attempt: string) => db.prepare("SELECT * FROM jobs WHERE id=?").get(attempt),
     attempt: (attempt: string) => db.prepare("SELECT * FROM order_attempts WHERE id=?").get(attempt),
     order: (attempt: string) => db.prepare("SELECT * FROM orders WHERE attempt_id=?").get(attempt),
-    fills: () => db.prepare("SELECT exchange_fill_id,price,quantity,executed_at FROM fills ORDER BY exchange_fill_id").all(),
+    fills: () => db.prepare(`SELECT exchange_fill_id,price,quantity,executed_at FROM fills
+      WHERE exchange_namespace='simulator' ORDER BY exchange_fill_id`).all(),
     notices: () => db.prepare("SELECT scope_id,dedupe_key,content_json FROM outbox_messages ORDER BY dedupe_key").all(),
   };
 }
@@ -180,12 +181,24 @@ test("merge raw protection failure history and repeated out-of-order feedback un
   const raw_events = await events.list_events(ref);
   const old = raw_events.find(event => event.kind === "order_snapshot" && event.order.status === "open");
   assert.ok(old?.kind === "order_snapshot");
-  store.apply(replay, { ...feedback, observed_at_ms: feedback.observed_at_ms - 1, order: old.order, fills: [] }, due);
+  const partial = store.order(attempt);
+  store.apply(replay, { ...feedback, order: old.order, fills: [] }, due);
   const second_due = due_for_tests(store, attempt);
   const prepared = store.claim(second_due);
   assert.ok(prepared);
   const repeated = raw_events.flatMap(event => event.kind === "fill" ? [event.fill] : []);
-  store.apply(prepared, { ...feedback, fills: repeated }, second_due);
+  store.apply(prepared, { ...feedback, observed_at_ms: feedback.observed_at_ms + 1, fills: repeated }, second_due);
+  assert.deepEqual(store.order(attempt), partial);
+
+  await simulator.cancel_remaining(ref);
+  const final = await reader.get_history(ref);
+  assert.equal(final.kind, "found");
+  assert.equal(final.order.protection, "failed");
+  const final_due = due_for_tests(store, attempt);
+  const last = store.claim(final_due);
+  assert.ok(last);
+  store.apply(last, final, final_due);
+  assert.equal(store.order(attempt)?.status, "cancelled");
   assert.equal(store.order(attempt)?.filled_quantity, feedback.order.cumulative_filled);
   const raw = await simulator.inspect();
   assert.equal(raw.receipts.length, 1);
@@ -373,6 +386,98 @@ test("back off hidden filled history, request one manual review and recover with
   assert_fills_for_tests(store.fills(), raw.fills);
 });
 
+test("recover an accepted order after its reply drops and wait for missing terminal fills", async t => {
+  const store = await setup_for_tests(t);
+  const { simulator, sender, reader } = await simulator_for_tests(t);
+  const { attempt, request, ref } = store.start("drop_reply");
+  await assert.rejects(sender.submit_order(request));
+  store.receipt(attempt, { kind: "unknown" });
+  const first = store.claim();
+  assert.ok(first);
+  const open = await reader.get_history(ref);
+  assert.equal(open.kind, "found");
+  store.apply(first, open);
+  assert.equal(store.order(attempt)?.status, "open");
+  assert.equal(store.attempt(attempt)?.status, "succeeded");
+  const initial = await simulator.inspect();
+  assert.equal(initial.receipts.length, 1);
+  assert.equal(initial.receipts[0]?.reply_dropped, true);
+  assert.equal(store.order(attempt)?.exchange_order_id, String(initial.orders[0]?.order_id));
+  assert.deepEqual(store.fills(), []);
+
+  await simulator.fill_next(ref, { sequence: 1, quantity: request.quantity });
+  const filled = await reader.get_history(ref);
+  assert.equal(filled.kind, "found");
+  assert.equal(filled.order.status, "filled");
+  const incomplete = { ...filled, fills: [] };
+  const order = store.order(attempt);
+  const order_id = order?.id, observation_id = order?.last_observation_id;
+  assert.ok(typeof order_id === "string" && typeof observation_id === "string");
+  const [fill] = filled.fills;
+  assert.ok(fill);
+  store.txn(() => store.db.prepare(`INSERT INTO fills (id,account_id,exchange_namespace,exchange_fill_id,order_id,
+    origin_session_id,attribution_source,price,quantity,observation_id,executed_at,recorded_at)
+    VALUES (?,?,'different_namespace',?,?,?,'exchange',?,?,?,?,?)`).run(randomUUID(), account, fill.fill_id, order_id,
+      store.session.session_ref, fill.price, fill.quantity, observation_id, fill.executed_at_ms, now));
+  let due = due_for_tests(store, attempt);
+  for (let count = 0; count < 2; count++) {
+    const claim = store.claim(due);
+    assert.ok(claim);
+    store.apply(claim, incomplete, due);
+    assert.equal(store.order(attempt)?.status, "filled");
+    assert.equal(store.job(attempt)?.status, "queued");
+    assert.match(String(store.job(attempt)?.error_json), /fill_history_incomplete/);
+    assert.deepEqual(store.fills(), []);
+    due = due_for_tests(store, attempt);
+  }
+  assert.equal(store.notices().filter(row => String(row.dedupe_key).endsWith(":manual_review")).length, 1);
+
+  await store.reopen();
+  const final = store.claim(due);
+  assert.ok(final);
+  store.apply(final, filled, due);
+  assert.equal(store.job(attempt)?.status, "succeeded");
+  const raw = await simulator.inspect();
+  assert.equal(raw.receipts.length, 1);
+  assert.equal(raw.orders.length, 1);
+  assert_fills_for_tests(store.fills(), raw.fills);
+});
+
+test("append late submission results without rewinding the order or repeating notices", async t => {
+  const store = await setup_for_tests(t);
+  const { simulator, sender, reader } = await simulator_for_tests(t);
+  const { attempt, request, ref } = store.start("partial_fill");
+  const accepted = await sender.submit_order(request);
+  assert.equal(accepted.kind, "accepted");
+  const first = store.claim();
+  assert.ok(first);
+  store.apply(first, { kind: "unknown", observed_at_ms: now });
+  assert.equal(store.attempt(attempt)?.status, "response_lost");
+  store.receipt(attempt, { kind: "unknown" });
+  const due = due_for_tests(store, attempt);
+  const second = store.claim(due);
+  assert.ok(second);
+  const partial = await reader.get_history(ref);
+  assert.equal(partial.kind, "found");
+  store.apply(second, partial, due);
+  const order = store.order(attempt), settled = store.attempt(attempt), notices = store.notices();
+
+  store.receipt(attempt, accepted, due);
+  store.receipt(attempt, accepted, due);
+  store.receipt(attempt, { kind: "pending" }, due);
+  store.receipt(attempt, { kind: "unknown" }, due);
+  assert.deepEqual(store.order(attempt), order);
+  assert.deepEqual(store.attempt(attempt), settled);
+  assert.deepEqual(store.notices(), notices);
+  const receipts = store.db.prepare(`SELECT json_extract(content_json,'$.kind') kind FROM context_records
+    WHERE kind='receipt' AND source='simulator:submission' AND json_extract(scope_json,'$.attempt_ref')=? ORDER BY rowid`)
+    .all(attempt);
+  assert.deepEqual(receipts.map(row => row.kind), ["unknown", "accepted", "pending"]);
+  const raw = await simulator.inspect();
+  assert.equal(raw.receipts.length, 1);
+  assert_fills_for_tests(store.fills(), raw.fills);
+});
+
 test("reject wrong account, native-order collisions and conflicting fill facts without replacing settled observations", async t => {
   const store = await setup_for_tests(t);
   const { sender, reader } = await simulator_for_tests(t);
@@ -412,16 +517,34 @@ test("reject wrong account, native-order collisions and conflicting fill facts w
   assert.equal(store.notices().filter(row => String(row.dedupe_key).endsWith(":manual_review")).length, 2);
 });
 
-test("refuse missing synthetic read authorization before claim or write", async t => {
+test("refuse missing read authorization and recover a durable claim after restoration", async t => {
   const store = await setup_for_tests(t);
-  const { attempt } = store.start();
+  const { simulator, sender, reader } = await simulator_for_tests(t);
+  const { attempt, request, ref } = store.start("partial_fill");
+  assert.equal((await sender.submit_order(request)).kind, "accepted");
   const claim = store.claim();
   assert.ok(claim);
+  const feedback = await reader.get_history(ref);
+  assert.equal(feedback.kind, "found");
   store.db.prepare(`UPDATE accounts SET read_authorization_json='{"revoked":true}' WHERE id=?`).run(account);
-  store.apply(claim, { kind: "unknown", observed_at_ms: now });
+  store.apply(claim, feedback);
   assert.equal(store.order(attempt), undefined);
+  assert.deepEqual(store.fills(), []);
   assert.match(String(store.job(attempt)?.error_json), /read_authorization_unavailable/);
   assert.equal(store.claim(due_for_tests(store, attempt)), null);
   assert.equal(store.notices().length, 1);
   assert.equal(store.job(`send-${attempt}`)?.claim_generation, 0);
+
+  await store.reopen();
+  store.db.prepare(`UPDATE accounts SET read_authorization_json='{}' WHERE id=?`).run(account);
+  const due = due_for_tests(store, attempt);
+  const recovered = store.claim(due);
+  assert.ok(recovered);
+  assert.ok(recovered.generation > claim.generation);
+  store.apply(claim, feedback, due);
+  assert.equal(store.order(attempt), undefined);
+  store.apply(recovered, feedback, due);
+  const raw = await simulator.inspect();
+  assert.equal(raw.receipts.length, 1);
+  assert_fills_for_tests(store.fills(), raw.fills);
 });
