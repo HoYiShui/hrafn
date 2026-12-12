@@ -4,50 +4,72 @@ import { z } from "zod";
 import { api_principal, user_message } from "../adapters/http/protocol.js";
 import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { get_pending_general_batch } from "../agent/loop.js";
-import { completion_result, general_request, health_result, tool_receipt, type GeneralRequest } from "../contracts/general.js";
+import { completion_result, general_access, general_request, general_work, health_result, tool_receipt,
+  type GeneralRequest } from "../contracts/general.js";
 import { health_operations } from "../delivery/health.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
 import { run_claim, verify_run_claim } from "../runtime/run_lifecycle.js";
 import { define_operation } from "../store/db-operation.js";
 
-const invocation = z.strictObject({ request: general_request, api_enabled: z.boolean(),
+const channels = z.strictObject({ api_enabled: z.boolean(),
   telegram: z.strictObject({ source: z.string(), users: z.array(telegram_user_id), chats: z.array(z.string()) }).nullable() });
+const invocation = channels.extend({ request: general_request });
+const access_request = channels.extend({ work: general_work });
 type Invocation = z.infer<typeof invocation>;
 type Target = TelegramTarget | { channel: "http"; input_ref: string };
 const principal = z.strictObject({ kind: z.literal("user"), id: z.string() });
 const message = z.strictObject({ text: z.string().min(1), target: telegram_target });
 const callback = z.strictObject({ data: z.string().min(1), target: telegram_target });
 
-function get_authorized_target(db: DatabaseSync, { request: { host }, api_enabled, telegram }: Invocation): Target {
+function get_authorized_target(db: DatabaseSync, { api_enabled, telegram }: z.infer<typeof channels>,
+  work: z.infer<typeof general_work>, input_ref: string, run_ref: string | null): Target | null {
   const row = db.prepare(`SELECT source,principal_json,kind,payload_json FROM inbox_events
-    WHERE id=? AND run_id=? AND scope_id=? AND incorporated_checkpoint_id IS NOT NULL
+    WHERE id=? AND run_id IS ? AND scope_id=? AND (run_id IS NULL OR incorporated_checkpoint_id IS NOT NULL)
       AND semantic_status IN ('pending','processed') AND kind IN ('user_message','user_callback')`)
-    .get(host.input_ref, host.run_ref, host.scope.scope_ref);
+    .get(input_ref, run_ref, work.scope.scope_ref);
   const user = principal.parse(JSON.parse(z.string().parse(row?.principal_json)));
   const payload: unknown = JSON.parse(z.string().parse(row?.payload_json));
   if (row?.source === "http" && api_enabled && user.id === api_principal.id && row.kind === "user_message") {
     user_message.parse(payload);
-    return { channel: "http", input_ref: host.input_ref };
+    return { channel: "http", input_ref };
   }
   if (telegram && row?.source === telegram.source && telegram.users.includes(user.id)) {
     const event = (row.kind === "user_callback" ? callback : message).parse(payload);
     if ("text" in event && ["/health", "/hrafn_receipt"].includes(event.text)) throw new Error("Deterministic command");
     if (event.target.topic.kind === "general" && telegram.chats.includes(event.target.chat_id)) return event.target;
   }
-  throw new Error("Unauthorized input");
+  return null;
+}
+
+function verify_general_work(db: DatabaseSync, host: z.infer<typeof general_work>) {
+  const run = db.prepare("SELECT lease_owner,lease_expires_at AS lease_expires_at_ms FROM agent_runs WHERE id=?").get(host.run_ref);
+  const claim = run_claim.parse({ ...run, scope: host.scope, run_ref: host.run_ref, claim_generation: host.claim_generation });
+  return { claim, now: verify_run_claim(db, claim) };
+}
+
+function get_general_access(db: DatabaseSync, args: z.infer<typeof access_request>) {
+  const { work } = args;
+  verify_general_work(db, work);
+  const current = db.prepare(`SELECT json_extract(c.state_json,'$.active_input_ref') AS id,s.run_id
+    FROM agent_steps s JOIN model_calls m ON m.step_id=s.id JOIN checkpoints c ON c.id=m.input_checkpoint_id
+    WHERE s.run_id=? AND s.status='running' AND m.provider='anthropic' ORDER BY c.sequence DESC LIMIT 1`)
+    .get(work.run_ref) ?? db.prepare(`SELECT id,run_id FROM inbox_events WHERE scope_id=? AND semantic_status='pending'
+      AND (run_id=? OR run_id IS NULL) ORDER BY seq LIMIT 1`).get(work.scope.scope_ref, work.run_ref);
+  const input_ref = general_access.shape.input_ref.parse(current?.id ?? null);
+  const allowed = input_ref !== null && !!get_authorized_target(db, args, work, input_ref, current?.run_id === null ? null : work.run_ref);
+  return general_access.parse({ ...work, schema_version: 1, kind: "general_access", input_ref, allowed });
 }
 
 function verify_invocation(db: DatabaseSync, args: Invocation) {
   const { host, args: input, tool_name } = args.request;
-  const run = db.prepare("SELECT lease_owner,lease_expires_at AS lease_expires_at_ms FROM agent_runs WHERE id=?").get(host.run_ref);
-  const claim = run_claim.parse({ ...run, scope: host.scope, run_ref: host.run_ref, claim_generation: host.claim_generation });
-  const now = verify_run_claim(db, claim);
+  const { claim, now } = verify_general_work(db, host);
   const batch = get_pending_general_batch(db, claim);
   const call = batch.tools.find(tool => tool.tool_call_ref === host.tool_call_ref);
   const json = JSON.stringify(input);
   if (!call || batch.input.active_input_ref !== host.input_ref || batch.model_call_ref !== host.model_call_ref
     || call.tool_name !== tool_name || call.args_json !== json) throw new Error("Unbound tool request");
-  const target = get_authorized_target(db, args);
+  const target = get_authorized_target(db, args, host, host.input_ref, host.run_ref);
+  if (!target) throw new Error("Unauthorized input");
   const digest = createHash("sha256").update(json).digest("hex");
   const key = tool_name === "get_health_status" ? null : `general:${host.input_ref}`;
   return { now, step: batch.step_ref, key, json, digest, target, claim };
@@ -128,6 +150,7 @@ function commit_general_tool(db: DatabaseSync, args: Invocation) {
 }
 
 export const general_operations = {
+  get_general_access: define_operation("read", access_request, get_general_access),
   register_general_tool: define_operation("write", invocation, register_general_tool),
   commit_general_tool: define_operation("write", invocation, commit_general_tool),
 };

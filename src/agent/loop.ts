@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { parse_general_reply } from "../contracts/general.js";
+import { general_access, parse_general_reply } from "../contracts/general.js";
 import { build_general_request } from "./general.js";
 import type {
   CheckpointRef, GeneralInputCheckpoint, GeneralInputRef, InputRef, ModelCallRef,
@@ -27,7 +27,8 @@ const tool_status = z.enum(["unregistered", "running", "response_lost", "succeed
 const mapping = tool.extend({ tool_call_ref, host_call_id: identifier });
 const reply = z.strictObject({ response_json: z.string(), tools: z.array(tool) })
   .refine(({ tools }) => new Set(tools.map(call => call.tool_use_id)).size === tools.length);
-const model_plan = z.union([model, z.strictObject({ provider: z.literal("anthropic"), model: identifier })]);
+const model_plan = z.union([model.refine(value => value.provider !== "anthropic"),
+  z.strictObject({ provider: z.literal("anthropic"), model: identifier, access: general_access })]);
 const request = z.strictObject({ claim: run_claim, model: model_plan, batch_size: z.int().positive().max(128).optional() });
 const binding = z.strictObject({ claim: run_claim, model_call_ref });
 const model_row = model.extend({
@@ -51,7 +52,7 @@ export type RunStepper = {
   batch_size?: number;
   request_model(claim: RunClaim, step: ModelStep): Promise<ModelReply | null>;
   resume_model(claim: RunClaim, step: ModelStep): Promise<ModelReply | null>;
-  resume_tools(claim: RunClaim, batch: ToolBatch): Promise<void>;
+  resume_tools(claim: RunClaim, batch: ToolBatch): Promise<void | "denied">;
 };
 
 function parse_run_input(claim: RunClaim, state: unknown): RunInput {
@@ -122,8 +123,13 @@ function get_tool_batch(db: DatabaseSync, claim: RunClaim, row: ModelRow): ToolB
   return { ...bound, kind: "tools", tools };
 }
 
-function fail_general_run(db: DatabaseSync, claim: RunClaim, reason: "step_limit" | "model_failure") {
+function fail_general_run(db: DatabaseSync, claim: RunClaim, reason: "step_limit" | "model_failure" | "access_denied", step?: StepRef) {
   const now = verify_run_claim(db, claim);
+  if (step) {
+    const update = db.prepare(`UPDATE agent_steps SET status='failed',finished_at=max(?,created_at)
+      WHERE id=? AND run_id=? AND status='running'`).run(now, step, claim.run_ref);
+    if (update.changes !== 1) throw new Error("Missing open step");
+  }
   const error = JSON.stringify({ kind: reason });
   const job = db.prepare(`UPDATE jobs SET status='dead_letter',error_json=?,finished_at=max(?,created_at)
     WHERE kind='session_driver' AND run_id=? AND status='running'`).run(error, now, claim.run_ref);
@@ -141,13 +147,22 @@ function record_model_failure(db: DatabaseSync, claim: RunClaim, row: ModelRow, 
   append_checkpoint(db, claim.run_ref, row.step_ref, { version: 1, kind: status, model_call_ref: row.model_call_ref }, now);
 }
 
-function fail_model_step_if_terminal(db: DatabaseSync, claim: RunClaim, step: StepRef, now: number, reason?: z.infer<typeof model_failure>) {
+function fail_model_step_if_terminal(db: DatabaseSync, claim: RunClaim, step: StepRef, reason?: z.infer<typeof model_failure>) {
   const exhausted = reason === "max_tokens" || db.prepare(`SELECT 1 FROM checkpoints WHERE run_id=? AND step_id=?
     AND json_extract(state_json,'$.kind') IN ('failed','response_lost') LIMIT 1 OFFSET 2`).get(claim.run_ref, step);
   if (!exhausted) return false;
-  db.prepare(`UPDATE agent_steps SET status='failed',finished_at=max(?,created_at) WHERE id=?`).run(now, step);
-  fail_general_run(db, claim, "model_failure");
+  fail_general_run(db, claim, "model_failure", step);
   return true;
+}
+
+function can_access_general_input(claim: RunClaim, plan: z.infer<typeof model_plan>, input: RunInput) {
+  if (!("access" in plan) || claim.scope.kind !== "general" || plan.access.scope.scope_ref !== claim.scope.scope_ref
+      || plan.access.run_ref !== claim.run_ref || plan.access.claim_generation !== claim.claim_generation
+      || !input.active_input_ref || plan.access.input_ref !== input.active_input_ref
+      || input.visible_input_refs.length !== 1 || input.visible_input_refs[0] !== input.active_input_ref) {
+    throw new Error("General access does not match the active input");
+  }
+  return plan.access.allowed;
 }
 
 function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 32 }: z.infer<typeof request>): RunStep {
@@ -155,14 +170,25 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
   const run = claim.run_ref;
   const prior = get_latest_model(db, run);
   if (prior?.step_status === "running") {
-    if (prior.status === "succeeded") return get_tool_batch(db, claim, prior);
-    if (prior.provider === "anthropic") {
+    const bound = get_binding(claim, prior);
+    if (prior.provider === "anthropic" || plan.provider === "anthropic") {
       if (plan.provider !== prior.provider) throw new Error("Unexpected model provider");
+      const allowed = can_access_general_input(claim, plan, bound.input);
+      if (prior.status === "succeeded") {
+        if (allowed) return get_tool_batch(db, claim, prior);
+        const saved = record_step_completion(db, { claim, model_call_ref: prior.model_call_ref, denied: true });
+        return saved === "completed" ? { kind: "idle" } : { kind: "blocked" };
+      }
       if (prior.status === "running") record_model_failure(db, claim, prior, "response_lost", now);
-      if (fail_model_step_if_terminal(db, claim, prior.step_ref, now)) return { kind: "blocked" };
+      if (!allowed) {
+        fail_general_run(db, claim, "access_denied", prior.step_ref);
+        return { kind: "blocked" };
+      }
+      if (fail_model_step_if_terminal(db, claim, prior.step_ref)) return { kind: "blocked" };
       db.prepare(`UPDATE model_calls SET status='running',finished_at=NULL WHERE id=?`).run(prior.model_call_ref);
-    } else if (prior.status === "failed") return { kind: "blocked" };
-    return { ...get_binding(claim, prior), kind: "resume_model",
+    } else if (prior.status === "succeeded") return get_tool_batch(db, claim, prior);
+    else if (prior.status === "failed") return { kind: "blocked" };
+    return { ...bound, kind: "resume_model",
       model: { provider: prior.provider, model: prior.model, request_json: prior.request_json } };
   }
   if (has_unfinished_steps(db, run)) return { kind: "blocked" };
@@ -198,7 +224,11 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
   if (pending.some(row => row.run_id === null)) {
     append_run_event(db, claim, { kind: "input_incorporated", input_checkpoint_ref: checkpoint });
   }
-  const model = "request_json" in plan ? plan : { ...plan, request_json: build_general_request(db, claim,
+  if (plan.provider === "anthropic" && !can_access_general_input(claim, plan, input)) {
+    fail_general_run(db, claim, "access_denied");
+    return { kind: "blocked" };
+  }
+  const model = "request_json" in plan ? plan : { provider: plan.provider, model: plan.model, request_json: build_general_request(db, claim,
     plan.model, input.active_input_ref, prior && get_tool_batch(db, claim, prior)) };
   const step = start_step(db, run, "model", now);
   const call = model_call_ref.parse(randomUUID());
@@ -240,12 +270,17 @@ function record_model_reply(db: DatabaseSync, claim: RunClaim, call: ModelCallRe
     tools: tools.map(tool => ({ ...tool, status: "unregistered" })) };
 }
 
-function record_step_completion(db: DatabaseSync, { claim, model_call_ref: call }: z.infer<typeof binding>): "completed" | "unfinished" {
+const completion = binding.extend({ denied: z.boolean().optional() });
+
+function record_step_completion(db: DatabaseSync, { claim, model_call_ref: call, denied }: z.infer<typeof completion>): "completed" | "unfinished" {
   const now = verify_run_claim(db, claim);
   const row = get_latest_model(db, claim.run_ref);
   if (!row || row.model_call_ref !== call || row.status !== "succeeded") throw new Error("Missing saved model reply");
   const batch = get_tool_batch(db, claim, row);
-  if (batch.tools.some(tool => tool.status !== "succeeded" && tool.status !== "failed")) return "unfinished";
+  if (batch.tools.some(tool => tool.status !== "succeeded" && tool.status !== "failed")) {
+    if (denied && row.provider === "anthropic") fail_general_run(db, claim, "access_denied", row.step_ref);
+    return "unfinished";
+  }
   if (row.step_status === "succeeded") return "completed";
   append_checkpoint(db, claim.run_ref, row.step_ref, {
     version: 1, kind: "tool_result", last: "tool_result", model_call_ref: call,
@@ -273,12 +308,12 @@ export const step_operations = {
       const row = get_latest_model(db, claim.run_ref);
       if (row?.model_call_ref !== call || row.status !== "running") throw new Error("Model request is not open");
       record_model_failure(db, claim, row, status, now);
-      return !fail_model_step_if_terminal(db, claim, row.step_ref, now, status);
+      return !fail_model_step_if_terminal(db, claim, row.step_ref, status);
     }),
   prepare_run_step: define_operation("write", request, prepare_run_step),
   record_model_reply: define_operation("write", binding.extend({ reply }),
     (db, args) => record_model_reply(db, args.claim, args.model_call_ref, args.reply)),
-  record_step_completion: define_operation("write", binding, record_step_completion),
+  record_step_completion: define_operation("write", completion, record_step_completion),
 };
 
 export async function advance_run(db: Database, claim: RunClaim, stepper: RunStepper): Promise<FinalizeOutcome> {
@@ -293,10 +328,9 @@ export async function advance_run(db: Database, claim: RunClaim, stepper: RunSte
     batch = await db.execute("record_model_reply", { claim, model_call_ref: step.model_call_ref, reply: result });
   }
   if (batch) {
-    if (stepper.model.provider === "anthropic" || batch.tools.some(tool => tool.status !== "succeeded" && tool.status !== "failed")) {
-      await stepper.resume_tools(claim, batch);
-    }
-    const saved = await db.execute("record_step_completion", { claim, model_call_ref: batch.model_call_ref });
+    const resume = stepper.model.provider === "anthropic" || batch.tools.some(tool => tool.status !== "succeeded" && tool.status !== "failed");
+    const denied = resume && await stepper.resume_tools(claim, batch) === "denied";
+    const saved = await db.execute("record_step_completion", { claim, model_call_ref: batch.model_call_ref, denied });
     if (saved === "unfinished") return saved;
   }
   return db.execute("finalize_run_if_idle", claim);

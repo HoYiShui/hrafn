@@ -106,7 +106,18 @@ async function create_general_for_tests(t: TestContext, replay: (index: number, 
     return fetch(`http://127.0.0.1:${env.TOOL_RUNTIME_PORT}${path}`, { method: "POST", redirect: "error",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(4000) });
   }
-  return { ...core, requests, sql, start, send, invoke, env };
+  function proxy_tools(on_tool: (body: string, res: ServerResponse) => Promise<void>, offline = () => false) {
+    return serve_for_tests(t, async (body, path, res) => {
+      if (path === "/v1/tools") return on_tool(body, res);
+      assert.equal(path, "/v1/general/access");
+      const work = JSON.parse(body);
+      assert.deepEqual(Object.keys(work).sort(), ["claim_generation", "run_ref", "scope"]);
+      if (offline()) return void res.writeHead(503).end();
+      const response = await invoke(work, env.TOOL_RUNTIME_TOKEN, path);
+      res.writeHead(response.status).end(await response.text());
+    });
+  }
+  return { ...core, requests, sql, start, send, invoke, proxy_tools, env };
 }
 
 test("the running core and agent children have independent allowlisted environments", async t => {
@@ -180,8 +191,7 @@ test("General replays signed blocks only in the same input's assistant turns", a
   const app = await create_general_for_tests(t, n => n === 1 ? first : n === 2 ? second : n === 3 ? [thinking, redacted, text] : [text]);
   await app.start("core");
   const calls: z.infer<typeof tool_request>[] = [];
-  const proxy = await serve_for_tests(t, async (body, path, res) => {
-    assert.equal(path, "/v1/tools");
+  const proxy = await app.proxy_tools(async (body, res) => {
     assert.ok(!body.includes(private_marker));
     const call = tool_request.parse(JSON.parse(body));
     calls.push(call);
@@ -292,8 +302,7 @@ for (const restart of ["core", "agent"]) {
     let release = false;
     let saved: unknown;
     let recovered: unknown;
-    const proxy = await serve_for_tests(t, async (body, path, res) => {
-      assert.equal(path, "/v1/tools");
+    const proxy = await app.proxy_tools(async (body, res) => {
       const call = tool_request.parse(JSON.parse(body));
       calls.push(call);
       if (lost && !release) {
@@ -311,13 +320,21 @@ for (const restart of ["core", "agent"]) {
       }
       if (call.host.tool_call_ref === calls[0]?.host.tool_call_ref) recovered = result;
       res.end(JSON.stringify(result));
-    });
+    }, () => restart === "core" && lost && !release);
     const agent = await app.start("agent", { TOOL_RUNTIME_PORT: proxy });
     await wait_for_for_tests(() => lost);
     const first = calls[0];
     assert.ok(first);
     assert.equal(first.host.input_ref, ref);
     const later = await app.send("later");
+    const { scope, run_ref, claim_generation } = first.host;
+    const work = { scope, run_ref, claim_generation };
+    const access = (identity: object, token: string = app.env.TOOL_RUNTIME_TOKEN) => app.invoke(identity, token, "/v1/general/access");
+    assert.equal((await access(work, app.token)).status, 401);
+    assert.equal((await access({ ...work, input_ref: later })).status, 400);
+    assert.equal((await access({ ...work, claim_generation: 999 })).status, 403);
+    assert.equal((await app.api("/v1/general/access", { method: "POST", body: work })).status, 404);
+    assert.deepEqual(await (await access(work)).json(), { schema_version: 1, kind: "general_access", ...work, input_ref: ref, allowed: true });
     const replay = await app.invoke(first);
     assert.deepEqual(await replay.json(), saved);
     for (const host of [{ input_ref: later }, { tool_call_ref: randomUUID() }, { claim_generation: 999 },
@@ -337,6 +354,7 @@ for (const restart of ["core", "agent"]) {
       await app.start("agent", { TOOL_RUNTIME_PORT: proxy });
       await wait_for_for_tests(() => calls.some(call => call.host.claim_generation > first.host.claim_generation));
       assert.equal((await app.invoke(first)).status, 403);
+      assert.equal((await access(work)).status, 403);
     }
     assert.equal(db.prepare("SELECT count(*) AS n FROM tool_calls").get()?.n, 1);
     assert.equal(db.prepare("SELECT run_id FROM inbox_events WHERE id=?").get(later)?.run_id, null);
@@ -371,8 +389,7 @@ test("a failed result update rolls back the reply and input, then duplicate comp
   await app.start("core");
   const db = app.sql();
   const responses: unknown[] = [];
-  const proxy = await serve_for_tests(t, async (body, path, res) => {
-    assert.equal(path, "/v1/tools");
+  const proxy = await app.proxy_tools(async (body, res) => {
     const call = tool_request.parse(JSON.parse(body));
     const response = await app.invoke(call);
     const value: unknown = await response.json();

@@ -3,15 +3,21 @@ import { setTimeout } from "node:timers/promises";
 import { loopback } from "../adapters/http/protocol.js";
 import { create_messages_client } from "../adapters/llm/messages.js";
 import { advance_run, type ModelStep, type RunStepper } from "../agent/loop.js";
-import { general_request, tool_receipt } from "../contracts/general.js";
+import { general_access, general_request, tool_receipt } from "../contracts/general.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { open_database, retry_database_while_busy, type Database } from "../store/db.js";
 import type { RoleConfig } from "./config.js";
 
 type AgentConfig = Extract<RoleConfig, { kind: "agent" }>;
 
-function create_general_stepper(db: Database, config: AgentConfig, signal: AbortSignal): RunStepper {
+function create_general_stepper(db: Database, config: AgentConfig, signal: AbortSignal) {
   const send = create_messages_client(config);
+  function post_to_core(path: "/v1/tools" | "/v1/general/access", request: object) {
+    return fetch(`http://${loopback}:${config.TOOL_RUNTIME_PORT}${path}`, {
+      method: "POST", headers: { authorization: `Bearer ${config.TOOL_RUNTIME_TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify(request), redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(4000)]),
+    });
+  }
   async function request_model(claim: RunClaim, step: ModelStep) {
     if (step.model.provider !== "anthropic") throw new Error("Incompatible pending request");
     const outcome = await send(step.model.request_json, signal);
@@ -20,20 +26,18 @@ function create_general_stepper(db: Database, config: AgentConfig, signal: Abort
     if (retry) throw new Error("Model request interrupted");
     return null;
   }
-  return {
-    model: { provider: "anthropic", model: config.LLM_MODEL }, batch_size: 1,
+  const stepper: Omit<RunStepper, "model"> = {
+    batch_size: 1,
     request_model, resume_model: request_model,
     async resume_tools(claim, batch) {
       for (const call of batch.tools) {
         const request = general_request.parse({ kind: "general_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
           host: { scope: claim.scope, run_ref: claim.run_ref, claim_generation: claim.claim_generation,
             model_call_ref: batch.model_call_ref, input_ref: batch.input.active_input_ref, tool_call_ref: call.tool_call_ref } });
-        const response = await fetch(`http://${loopback}:${config.TOOL_RUNTIME_PORT}/v1/tools`, {
-          method: "POST", headers: { authorization: `Bearer ${config.TOOL_RUNTIME_TOKEN}`, "content-type": "application/json" },
-          body: JSON.stringify(request), redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(4000)]),
-        });
+        const response = await post_to_core("/v1/tools", request);
         if (!response.ok) {
           await response.body?.cancel();
+          if (response.status === 403 || response.status === 400) return "denied";
           throw new Error("Tool request unavailable");
         }
         const receipt = tool_receipt.parse(await response.json());
@@ -47,10 +51,19 @@ function create_general_stepper(db: Database, config: AgentConfig, signal: Abort
       }
     },
   };
+  return async function authorize_step({ scope, run_ref, claim_generation }: RunClaim): Promise<RunStepper> {
+    const response = await post_to_core("/v1/general/access", { scope, run_ref, claim_generation });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error("General access unavailable");
+    }
+    const access = general_access.parse(await response.json());
+    return { ...stepper, model: { provider: "anthropic", model: config.LLM_MODEL, access } };
+  };
 }
 
 async function run_general(db: Database, config: AgentConfig, signal: AbortSignal) {
-  const stepper = create_general_stepper(db, config, signal);
+  const authorize_step = create_general_stepper(db, config, signal);
   const lease_ms = (config.LLM_TIMEOUT_MS ?? 30000) + 6000;
   const lease_owner = randomUUID();
   while (!signal.aborted) {
@@ -65,7 +78,7 @@ async function run_general(db: Database, config: AgentConfig, signal: AbortSigna
     while (!signal.aborted) {
       try {
         claim = await db.execute("renew_run_claim", { claim, lease_ms }, signal);
-        const outcome = await advance_run(db, claim, stepper);
+        const outcome = await advance_run(db, claim, await authorize_step(claim));
         if (outcome !== "continue") break;
         delay = 100;
       } catch {
