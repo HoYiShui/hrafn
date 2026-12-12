@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { open_ledger_for_tests } from "./ledger.js";
-import { control_command, credentials, list_order_events_for_tests, loopback, order_ref, submission,
+import { control_command, credentials, is_open_order_for_tests, list_order_events_for_tests, loopback, order_ref, submission,
   type ControlReply, type SimOrderRef,
 } from "./protocol.js";
 
@@ -74,14 +74,17 @@ process.once("message", (message: unknown) => {
       if (!parsed.success || [...url.searchParams].length !== 2) return reply(res, 400, {});
       const visible = ledger.get_visible_order(parsed.data);
       if (url.pathname === "/open") {
-        return reply(res, 200, visible && visible.order.status !== "filled" ? visible.order : null);
+        return reply(res, 200, visible && is_open_order_for_tests(visible.order) ? visible.order : null);
       }
       if (url.pathname === "/events") {
-        return reply(res, 200, visible ? list_order_events_for_tests(visible.order, ledger.list_fills(visible.order.order_id)) : []);
+        return reply(res, 200, visible
+          ? list_order_events_for_tests(visible.initial, ledger.list_fills(visible.order.order_id), visible.updates)
+          : []);
       }
       const observed_at_ms = Date.now();
       return reply(res, 200, visible
-        ? { kind: "found", observed_at_ms, ...visible, fills: ledger.list_fills(visible.order.order_id) }
+        ? { kind: "found", observed_at_ms, visible_at_ms: visible.visible_at_ms, order: visible.order,
+          fills: ledger.list_fills(visible.order.order_id) }
         : { kind: "unknown", observed_at_ms });
     }
     return reply(res, 404, {});
@@ -107,6 +110,14 @@ process.once("message", (message: unknown) => {
     const { request_id } = command;
     if (command.kind === "inspect") {
       process.send?.({ kind: "inspected", request_id, snapshot: ledger.inspect_ledger() } satisfies ControlReply);
+      return;
+    }
+    if (command.kind === "fill_next") {
+      process.send?.({ ...ledger.fill_next_for_tests(command.ref, command.next), request_id } satisfies ControlReply);
+      return;
+    }
+    if (command.kind === "cancel_remaining") {
+      process.send?.({ ...ledger.cancel_remaining_for_tests(command.ref), request_id } satisfies ControlReply);
       return;
     }
     const order_id = ledger.release_order(command.ref);

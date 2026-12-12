@@ -1,7 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import {
-  get_execution_for_tests, receipt, stored_fill, stored_order, stored_submission,
-  type SimOrderRef, type Submission,
+  get_execution_for_tests, get_initial_order_revision_for_tests, get_order_after_fill_for_tests,
+  is_open_order_for_tests, order_update, receipt, stored_fill, stored_order, stored_submission,
+  type ControlError, type Fill, type NextFill, type Order, type SimOrderRef, type Submission,
 } from "./protocol.js";
 
 export function open_ledger_for_tests() {
@@ -45,6 +46,13 @@ export function open_ledger_for_tests() {
       executed_at_ms INTEGER NOT NULL CHECK (executed_at_ms >= 0)
     ) STRICT;
     CREATE INDEX IF NOT EXISTS fills_by_order ON fills(order_id, fill_id);
+    CREATE TABLE IF NOT EXISTS order_updates (
+      order_id INTEGER NOT NULL REFERENCES orders,
+      revision INTEGER NOT NULL CHECK (revision > 1),
+      snapshot TEXT NOT NULL CHECK (json_valid(snapshot)),
+      fill_id TEXT UNIQUE REFERENCES fills,
+      PRIMARY KEY (order_id, revision)
+    ) STRICT;
   `);
 
   const order_columns = `order_id, account_id, client_order_id,
@@ -60,7 +68,9 @@ export function open_ledger_for_tests() {
   const select_submission = db.prepare(`SELECT ${submission_columns} WHERE account_id = ? AND client_order_id = ?`);
   const select_order = db.prepare(`SELECT ${order_columns} FROM orders WHERE account_id = ? AND client_order_id = ?`);
   const fill_columns = "fill_id, order_id, quantity, price, executed_at_ms";
-  const select_fills = db.prepare(`SELECT ${fill_columns} FROM fills WHERE order_id = ? ORDER BY fill_id`);
+  const select_fills = db.prepare(`SELECT ${fill_columns} FROM fills WHERE order_id = ? ORDER BY length(fill_id), fill_id`);
+  const select_order_updates = db.prepare("SELECT revision, snapshot, fill_id FROM order_updates WHERE order_id = ? ORDER BY revision");
+  const insert_order_update = db.prepare("INSERT INTO order_updates(order_id, revision, snapshot, fill_id) VALUES (?, ?, ?, ?)");
   const insert_order = db.prepare(`
     INSERT INTO orders(account_id, client_order_id, accepted_at, visible_at, status,
       quantity, cumulative_filled, remaining_quantity, protection) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -92,9 +102,11 @@ export function open_ledger_for_tests() {
     return get_order({ account_id, client_order_id }).order_id;
   }
 
-  function record_fill_for_tests(order_id: number | bigint, sequence: number, quantity: string, executed_at_ms: number) {
+  function record_fill_for_tests(order_id: number | bigint, sequence: number, quantity: string, executed_at_ms: number): Fill {
+    const fill_id = `${order_id}-fill-${sequence}`;
     const price = `${99n + BigInt(sequence)}.00`;
-    insert_fill.run(`${order_id}-fill-${sequence}`, order_id, quantity, price, executed_at_ms);
+    insert_fill.run(fill_id, order_id, quantity, price, executed_at_ms);
+    return { fill_id, quantity, price, executed_at_ms };
   }
 
   function get_order(ref: SimOrderRef) {
@@ -136,11 +148,61 @@ export function open_ledger_for_tests() {
     });
   }
 
+  function list_order_updates(order_id: number) {
+    return select_order_updates.all(order_id).map(({ revision, snapshot, fill_id }) => {
+      if (typeof snapshot !== "string") throw new Error("Invalid simulator order snapshot");
+      return order_update.parse({ revision, order: JSON.parse(snapshot), fill_id });
+    });
+  }
+
   function get_visible_order({ account_id, client_order_id }: SimOrderRef) {
     const row = select_order.get(account_id, client_order_id);
     if (row === undefined) return;
-    const { visible_at_ms, ...order } = stored_order.parse(row);
-    if (visible_at_ms !== null) return { visible_at_ms, order };
+    const { visible_at_ms, ...initial } = stored_order.parse(row);
+    if (visible_at_ms === null) return;
+    const updates = list_order_updates(initial.order_id);
+    return { visible_at_ms, initial, order: updates.at(-1)?.order ?? initial, updates };
+  }
+
+  function reject_control(reason: ControlError) {
+    return { kind: "control_rejected" as const, reason };
+  }
+
+  function fill_next_for_tests(ref: SimOrderRef, { sequence, quantity }: NextFill) {
+    return commit(() => {
+      const visible = get_visible_order(ref);
+      if (visible === undefined) return reject_control("missing");
+      const { initial, order, updates } = visible;
+      const fills = list_fills(order.order_id);
+      const existing = fills[sequence - 1];
+      if (existing && updates.some(update => update.fill_id === existing.fill_id)) {
+        if (existing.quantity !== quantity) return reject_control("quantity_conflict");
+        return { kind: "fill_recorded", fill: existing } as const;
+      }
+      if (!is_open_order_for_tests(order)) return reject_control("closed");
+      if (sequence !== fills.length + 1) return reject_control("unexpected_sequence");
+      const updated = get_order_after_fill_for_tests(order, quantity);
+      if (updated === undefined) return reject_control("excess_quantity");
+      const executed_at_ms = Math.max(Date.now(), fills.at(-1)?.executed_at_ms ?? order.accepted_at_ms);
+      const fill = record_fill_for_tests(order.order_id, sequence, quantity, executed_at_ms);
+      const revision = (updates.at(-1)?.revision ?? get_initial_order_revision_for_tests(initial)) + 1;
+      insert_order_update.run(order.order_id, revision, JSON.stringify(updated), fill.fill_id);
+      return { kind: "fill_recorded", fill } as const;
+    });
+  }
+
+  function cancel_remaining_for_tests(ref: SimOrderRef) {
+    return commit(() => {
+      const visible = get_visible_order(ref);
+      if (visible === undefined) return reject_control("missing");
+      const { initial, order, updates } = visible;
+      if (order.status === "cancelled") return { kind: "remaining_cancelled", order } as const;
+      if (!is_open_order_for_tests(order)) return reject_control("closed");
+      const cancelled = { ...order, status: "cancelled", remaining_quantity: "0" } satisfies Order;
+      const revision = (updates.at(-1)?.revision ?? get_initial_order_revision_for_tests(initial)) + 1;
+      insert_order_update.run(order.order_id, revision, JSON.stringify(cancelled), null);
+      return { kind: "remaining_cancelled", order: cancelled } as const;
+    });
   }
 
   function list_fills(order_id: number) {
@@ -157,13 +219,18 @@ export function open_ledger_for_tests() {
       receipts: receipts.map(row => receipt.parse({ ...read_request(row), reply_dropped: row.reply_dropped === 1 })),
       submissions: db.prepare(`SELECT ${submission_columns} ORDER BY first_receipt_id`).all()
         .map(row => stored_submission.parse(read_request(row))),
-      orders: db.prepare(`SELECT ${order_columns} FROM orders ORDER BY order_id`).all().map(row => stored_order.parse(row)),
-      fills: db.prepare(`SELECT ${fill_columns} FROM fills ORDER BY order_id, fill_id`).all()
+      orders: db.prepare(`SELECT ${order_columns} FROM orders ORDER BY order_id`).all().map(row => {
+        const initial = stored_order.parse(row);
+        const order = list_order_updates(initial.order_id).at(-1)?.order ?? initial;
+        return { ...order, visible_at_ms: initial.visible_at_ms };
+      }),
+      fills: db.prepare(`SELECT ${fill_columns} FROM fills ORDER BY order_id, length(fill_id), fill_id`).all()
         .map(row => stored_fill.parse(row)),
     };
   }
 
   return { record_submission, release_order, get_visible_order, list_fills, inspect_ledger,
+    fill_next_for_tests, cancel_remaining_for_tests,
     record_peer_close(receipt_id: number | bigint) { mark_peer_closed.run(Date.now(), receipt_id); },
     close() { db.close(); },
   };

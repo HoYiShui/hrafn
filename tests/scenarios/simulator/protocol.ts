@@ -41,7 +41,7 @@ const token = z.uuid();
 export const order = order_ref.extend({
   order_id: id,
   accepted_at_ms: timestamp,
-  status: z.enum(["open", "partially_filled", "filled"]),
+  status: z.enum(["open", "partially_filled", "filled", "cancelled"]),
   quantity: positive_decimal,
   cumulative_filled: quantity,
   remaining_quantity: quantity,
@@ -92,17 +92,46 @@ export const ledger_snapshot = z.strictObject({
   orders: z.array(stored_order), fills: z.array(stored_fill),
 });
 
+export const order_update = z.strictObject({ revision: id, order, fill_id: fill.shape.fill_id.nullable() });
+type OrderUpdate = z.infer<typeof order_update>;
+
+export const next_fill = z.strictObject({ sequence: id, quantity: positive_decimal });
+export type NextFill = z.infer<typeof next_fill>;
+
 export const control_command = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("inspect"), request_id: id }),
   z.strictObject({ kind: z.literal("release"), request_id: id, ref: order_ref }),
+  z.strictObject({ kind: z.literal("fill_next"), request_id: id, ref: order_ref, next: next_fill }),
+  z.strictObject({ kind: z.literal("cancel_remaining"), request_id: id, ref: order_ref }),
 ]);
 export type ControlCommand = z.infer<typeof control_command>;
+const control_error = z.enum(["missing", "closed", "unexpected_sequence", "quantity_conflict", "excess_quantity"]);
 export const control_reply = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("inspected"), request_id: id, snapshot: ledger_snapshot }),
   z.strictObject({ kind: z.literal("released"), request_id: id }),
   z.strictObject({ kind: z.literal("missing"), request_id: id }),
+  z.strictObject({ kind: z.literal("fill_recorded"), request_id: id, fill }),
+  z.strictObject({ kind: z.literal("remaining_cancelled"), request_id: id, order }),
+  z.strictObject({ kind: z.literal("control_rejected"), request_id: id, reason: control_error }),
 ]);
 export type ControlReply = z.infer<typeof control_reply>;
+export type ControlError = z.infer<typeof control_error>;
+
+export function is_open_order_for_tests(order: Order) {
+  return order.status === "open" || order.status === "partially_filled";
+}
+
+export function get_order_after_fill_for_tests(order: Order, quantity: string): Order | undefined {
+  const filled = quantity_units(quantity);
+  const remaining = quantity_units(order.remaining_quantity) - filled;
+  if (remaining < 0n) return;
+  return {
+    ...order,
+    status: remaining === 0n ? "filled" : "partially_filled",
+    cumulative_filled: format_units(quantity_units(order.cumulative_filled) + filled),
+    remaining_quantity: format_units(remaining),
+  };
+}
 
 export function get_execution_for_tests(request: Submission) {
   if ("fill_quantities" in request) {
@@ -125,18 +154,39 @@ export function get_execution_for_tests(request: Submission) {
   } satisfies Pick<Order, "status" | "cumulative_filled" | "remaining_quantity" | "protection"> & { fills: string[] };
 }
 
-export function list_order_events_for_tests(fact: Order, fills: Fill[]): Event[] {
-  const { account_id, client_order_id, order_id } = fact;
+export function get_initial_order_revision_for_tests(initial: Order) {
+  return initial.status === "partially_filled" ? 2 : 1;
+}
+
+export function list_order_events_for_tests(initial: Order, fills: Fill[], updates: OrderUpdate[]): Event[] {
+  const { account_id, client_order_id, order_id } = initial;
   const ref = { account_id, client_order_id, order_id };
-  const snapshot: Event = { ...ref, kind: "order_snapshot", event_id: `${order_id}-snapshot-1`, revision: 1, order: fact };
-  const [first, second] = fills.map(item => ({ ...ref, event_id: item.fill_id, kind: "fill", fill: item } satisfies Event));
+  const initial_revision = get_initial_order_revision_for_tests(initial);
+  const initial_fill_count = initial.status === "partially_filled" ? 2 : Number(initial.status === "filled");
+  const fill_events = fills.map(fill => ({ ...ref, event_id: fill.fill_id, kind: "fill", fill } satisfies Event));
+  const [first, second] = fill_events.slice(0, initial_fill_count);
+  const snapshot: Event = {
+    ...ref, kind: "order_snapshot", event_id: `${order_id}-snapshot-${initial_revision}`,
+    revision: initial_revision, order: initial,
+  };
+  const replay: Event[] = [snapshot];
   if (first && second) {
-    const latest: Event = { ...snapshot, event_id: `${order_id}-snapshot-2`, revision: 2 };
     const old: Event = {
-      ...snapshot,
-      order: { ...fact, status: "open", cumulative_filled: "0", remaining_quantity: fact.quantity, protection: "not_requested" },
+      ...snapshot, event_id: `${order_id}-snapshot-1`, revision: 1,
+      order: { ...initial, status: "open", cumulative_filled: "0", remaining_quantity: initial.quantity, protection: "not_requested" },
     };
-    return [latest, second, latest, old, first, second, first];
+    replay.push(second, snapshot, old, first, second, first);
+  } else if (first) {
+    replay.push(first);
   }
-  return first ? [snapshot, first] : [snapshot];
+  const by_fill_id = new Map(fill_events.slice(initial_fill_count).map(event => [event.fill.fill_id, event]));
+  for (const update of updates) {
+    if (update.fill_id !== null) {
+      const event = by_fill_id.get(update.fill_id);
+      if (event === undefined) throw new Error("Missing simulator fill for order update");
+      replay.push(event);
+    }
+    replay.push({ ...snapshot, event_id: `${order_id}-snapshot-${update.revision}`, revision: update.revision, order: update.order });
+  }
+  return replay;
 }

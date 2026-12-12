@@ -87,6 +87,11 @@ test("enforce distinct HTTP capabilities and reject invalid inputs before record
   assert.equal("get_history" in sender, false);
   assert.equal(await request_status(access.send_access, "POST", "/release", JSON.stringify(first)), 404);
   assert.equal(await request_status(access.read_access, "GET", "/inspect"), 404);
+  for (const path of ["/fill_next", "/cancel_remaining"]) {
+    for (const capability of [access.send_access, access.read_access]) {
+      assert.equal(await request_status(capability, "POST", path, JSON.stringify(first)), 404);
+    }
+  }
 
   for (const body of ["{", JSON.stringify({ ...normal, account_id: "actual" }),
     JSON.stringify({ ...normal, client_order_id: "external-id" }),
@@ -228,6 +233,88 @@ test("retain exact quantities and replay duplicate and out-of-order observations
   assert.deepEqual(restarted_history.fills, history.fills);
   assert.deepEqual(await restarted_reader.list_events(first), replay);
   assert.deepEqual(await fixture.inspect(), facts);
+});
+
+test("apply and replay a controlled fill and cancellation exactly once across a restart", async t => {
+  const { fixture, sender, reader } = await start_fixture(t);
+  const next = { sequence: 3, quantity: "1.00000000000000000001" };
+  await assert.rejects(fixture.fill_next(first, next), /missing/);
+  await assert.rejects(fixture.cancel_remaining(first), /missing/);
+  await sender.submit_order({ ...normal, fault: "fail_protection", fill_quantities: ["2", "3"] });
+  const initial = await reader.get_history(first);
+  assert.equal(initial.kind, "found");
+  const initial_events = await reader.list_events(first);
+  await assert.rejects(fixture.fill_next(first, { ...next, sequence: 2 }), /unexpected_sequence/);
+  await assert.rejects(fixture.fill_next(first, { ...next, sequence: 4 }), /unexpected_sequence/);
+  await assert.rejects(fixture.fill_next(first, { ...next, quantity: "5.00000000000000000001" }), /excess_quantity/);
+  await assert.rejects(fixture.fill_next(first, { ...next, quantity: "0" }));
+  assert.deepEqual(await reader.list_events(first), initial_events);
+
+  const [fill, duplicate] = await Promise.all([fixture.fill_next(first, next), fixture.fill_next(first, next)]);
+  assert.deepEqual(duplicate, fill);
+  assert.equal(fill.price, "102.00");
+  assert.equal(fill.quantity, next.quantity);
+  assert.ok(Number.isInteger(fill.executed_at_ms) && fill.executed_at_ms >= initial.order.accepted_at_ms);
+  const partial = await reader.get_history(first);
+  assert.equal(partial.kind, "found");
+  assert.deepEqual(partial.fills, [...initial.fills, fill]);
+  assert.equal(partial.order.status, "partially_filled");
+  assert.equal(partial.order.cumulative_filled, "6.00000000000000000001");
+  assert.equal(partial.order.remaining_quantity, "3.99999999999999999999");
+  assert.deepEqual(await reader.get_open_order(first), partial.order);
+
+  const [cancelled, duplicate_cancel] = await Promise.all([fixture.cancel_remaining(first), fixture.cancel_remaining(first)]);
+  assert.deepEqual(duplicate_cancel, cancelled);
+  assert.deepEqual(cancelled, { ...partial.order, status: "cancelled", remaining_quantity: "0" });
+  assert.equal(await reader.get_open_order(first), null);
+  const replay = await reader.list_events(first);
+  assert.deepEqual(replay.slice(0, initial_events.length), initial_events);
+  const ref = { ...first, order_id: initial.order.order_id };
+  assert.deepEqual(replay.slice(initial_events.length), [
+    { ...ref, kind: "fill", event_id: fill.fill_id, fill },
+    { ...ref, kind: "order_snapshot", event_id: `${ref.order_id}-snapshot-3`, revision: 3, order: partial.order },
+    { ...ref, kind: "order_snapshot", event_id: `${ref.order_id}-snapshot-4`, revision: 4, order: cancelled },
+  ]);
+  const snapshot = await fixture.inspect();
+  assert.deepEqual(snapshot.orders, [{ ...cancelled, visible_at_ms: initial.visible_at_ms }]);
+  assert.deepEqual(snapshot.fills, partial.fills.map(item => ({ ...item, order_id: ref.order_id })));
+  assert.equal(snapshot.receipts.length, 1);
+
+  await fixture.stop("SIGKILL");
+  const restarted_reader = create_reader_for_tests((await fixture.start()).read_access);
+  assert.deepEqual(await fixture.fill_next(first, next), fill);
+  assert.deepEqual(await fixture.cancel_remaining(first), cancelled);
+  await assert.rejects(fixture.fill_next(first, { ...next, quantity: "1.00" }), /quantity_conflict/);
+  await assert.rejects(fixture.fill_next(first, { ...next, sequence: 4 }), /closed/);
+  const restarted = await restarted_reader.get_history(first);
+  assert.equal(restarted.kind, "found");
+  assert.deepEqual(restarted.order, cancelled);
+  assert.deepEqual(restarted.fills, partial.fills);
+  assert.equal(await restarted_reader.get_open_order(first), null);
+  assert.deepEqual(await restarted_reader.list_events(first), replay);
+  assert.deepEqual(await fixture.inspect(), snapshot);
+});
+
+test("fill the exact remaining quantity after restart and refuse cancellation of a filled order", async t => {
+  const { fixture, sender, reader } = await start_fixture(t);
+  await sender.submit_order(normal);
+  const [opening] = await reader.list_events(first);
+  const first_fill = await fixture.fill_next(first, { sequence: 1, quantity: "0.001" });
+  await fixture.stop("SIGKILL");
+  const restarted_reader = create_reader_for_tests((await fixture.start()).read_access);
+  const last_fill = await fixture.fill_next(first, { sequence: 2, quantity: "9.999" });
+  await assert.rejects(fixture.cancel_remaining(first), /closed/);
+  const history = await restarted_reader.get_history(first);
+  assert.equal(history.kind, "found");
+  assert.deepEqual(history.fills, [first_fill, last_fill]);
+  assert.equal(history.order.status, "filled");
+  assert.equal(history.order.cumulative_filled, "10");
+  assert.equal(history.order.remaining_quantity, "0");
+  assert.equal(await restarted_reader.get_open_order(first), null);
+  const replay = await restarted_reader.list_events(first);
+  assert.deepEqual(replay[0], opening);
+  assert.deepEqual(replay.flatMap(event => event.kind === "order_snapshot" ? [event.revision] : []), [1, 2, 3]);
+  assert.deepEqual(replay.flatMap(event => event.kind === "fill" ? [event.fill] : []), [first_fill, last_fill]);
 });
 
 test("recover 50 hidden fills after a process kill using read access alone", async t => {

@@ -3,10 +3,16 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { control_reply, order_ref, ready, type Access, type ControlCommand, type ControlReply, type SimOrderRef } from "./protocol.js";
+import { control_command, control_reply, ready,
+  type Access, type ControlCommand, type ControlReply, type NextFill, type SimOrderRef,
+} from "./protocol.js";
+
+type ControlInput = {
+  [Kind in ControlCommand["kind"]]: Omit<Extract<ControlCommand, { kind: Kind }>, "request_id">;
+}[ControlCommand["kind"]];
 
 export { create_reader_for_tests, create_sender_for_tests, SimulatorHttpError } from "./client.js";
-export type { Access, Event, Fill, History, Order, SimOrderRef, Submission } from "./protocol.js";
+export type { Access, Event, Fill, History, NextFill, Order, SimOrderRef, Submission } from "./protocol.js";
 
 const deadline_ms = 10_000;
 
@@ -61,8 +67,8 @@ function launch_simulator(cwd: string) {
     } satisfies { send_access: Access<"send">; read_access: Access<"read"> };
   }
 
-  async function command(input: { kind: "inspect" } | { kind: "release"; ref: SimOrderRef }) {
-    const message = { ...input, request_id: ++request_id } satisfies ControlCommand;
+  async function command(input: ControlInput) {
+    const message = control_command.parse({ ...input, request_id: ++request_id });
     const completion = Promise.withResolvers<ControlReply>();
     pending.set(message.request_id, completion);
     const timer = setTimeout(() => completion.reject(new Error("Simulator control command timed out")), deadline_ms);
@@ -125,9 +131,21 @@ export async function create_simulator_for_tests() {
       return result.snapshot;
     },
     async release(ref: SimOrderRef) {
-      const result = await get_running().command({ kind: "release", ref: order_ref.parse(ref) });
+      const result = await get_running().command({ kind: "release", ref });
       if (result.kind === "missing") throw new Error("No simulator submission for the order reference");
       if (result.kind !== "released") throw new Error("Expected simulator release result");
+    },
+    async fill_next(ref: SimOrderRef, next: NextFill) {
+      const result = await get_running().command({ kind: "fill_next", ref, next });
+      if (result.kind === "control_rejected") throw new Error(`Simulator fill rejected: ${result.reason}`);
+      if (result.kind !== "fill_recorded") throw new Error("Expected simulator fill result");
+      return result.fill;
+    },
+    async cancel_remaining(ref: SimOrderRef) {
+      const result = await get_running().command({ kind: "cancel_remaining", ref });
+      if (result.kind === "control_rejected") throw new Error(`Simulator cancellation rejected: ${result.reason}`);
+      if (result.kind !== "remaining_cancelled") throw new Error("Expected simulator cancellation result");
+      return result.order;
     },
     dispose() {
       disposal ??= stop().then(() => rm(cwd, { recursive: true, force: true }));
