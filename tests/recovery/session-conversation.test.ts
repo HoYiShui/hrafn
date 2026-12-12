@@ -154,6 +154,9 @@ test("Telegram Session accepts only a delivered reminder from this bot and Topic
   tg.updates.push(topic(1, "/session native"));
   await wait_for_for_tests(() => tg.messages.size === 1);
   const session = z.uuid().parse(app.db.prepare("SELECT id FROM trading_sessions").get()?.id);
+  tg.updates.push(telegram_message_for_tests(2, "/session other topic", { thread: topic_id + 1 }),
+    telegram_message_for_tests(3, "/session other chat", { thread: topic_id, chat: -222 }));
+  await wait_for_for_tests(() => tg.messages.size === 3);
   const system_version_ref = await confirm_system_for_tests(app, session);
   await app.post(session, { kind: "register_watch", args: { kind: "create", draft: { kind: "observation",
     scope: { kind: "session", session_ref: session }, system_version_ref, purpose: "复查", condition: "前低",
@@ -161,43 +164,128 @@ test("Telegram Session accepts only a delivered reminder from this bot and Topic
   const delivered = app.db.prepare(`SELECT result_remote_message_id remote,json_extract(content_json,'$.text') text
     FROM outbox_messages WHERE dedupe_key LIKE 'follow:%' AND status='sent'`);
   await wait_for_for_tests(() => !!delivered.get());
-  const reminder = delivered.get();
-  const parent = { message_id: Number(reminder?.remote), date: 1, chat: { id: chat_id }, is_topic_message: true,
-    message_thread_id: topic_id, from: { id: 781, is_bot: true }, text: "untrusted-quote" };
-  const reply = (id: number, change: object = {}) => {
-    const update = topic(id, id === 8 ? "native-question" : "bad-reference");
-    return { ...update, message: { ...update.message, reply_to_message: { ...parent, ...change } } };
+  const reminder = z.object({ remote: z.string(), text: z.string() }).parse(delivered.get());
+  const parent = { message_id: Number(reminder.remote), date: 1, chat: { id: chat_id }, is_topic_message: true,
+    message_thread_id: topic_id, from: { id: 781, is_bot: true }, text: "untrusted-parent-text" };
+  const question_id = 30;
+  const reply = (id: number, change: object = {}, route = { thread: topic_id, chat: chat_id }) => {
+    const update = telegram_message_for_tests(id, id === question_id ? "native-question" : "bad-reference", route);
+    return { ...update, message: { ...update.message, reply_to_message: { ...parent, ...change },
+      quote: { text: "untrusted-quote", position: 0 } } };
   };
-  tg.updates.push(reply(2, { from: { id: 782, is_bot: true } }), reply(3, { message_thread_id: topic_id + 1 }),
-    reply(4, { chat: { id: -222 } }), reply(5, { from: { id: 781, is_bot: false } }), reply(6, { message_id: 999 }),
-    reply(7, { message_id: 701 }), reply(8));
-  await wait_for_for_tests(() => tg.calls.some(c => c.args.offset === 9));
-  assert.equal(app.db.prepare(`SELECT count(*) n FROM inbox_events WHERE source='telegram:781'
-    AND source_event_id IN ('2','3','4','5','6','7')`).get()?.n, 0);
-  assert.equal(JSON.parse(String(app.db.prepare("SELECT payload_json FROM inbox_events WHERE source_event_id='8'").get()?.payload_json)).reply_to,
-    reminder?.remote);
-  const query = `/v1/results/${chat_id}:8?scope=session:${session}&telegram_user_id=${user_id}`;
+  const external = topic(28, "bad-reference");
+  const external_reply = { ...external, message: { ...external.message,
+    external_reply: { message_id: parent.message_id, chat: { id: -222 } } } };
+  tg.updates.push(reply(20, { from: { id: 782, is_bot: true } }), reply(21, { message_thread_id: topic_id + 1 }),
+    reply(22, { chat: { id: -222 } }), reply(23, { from: { id: 781, is_bot: false } }), reply(24, { message_id: 999 }),
+    reply(25, { message_id: 701 }), reply(26, { message_thread_id: topic_id + 1 }, { thread: topic_id + 1, chat: chat_id }),
+    reply(27, { chat: { id: -222 } }, { thread: topic_id, chat: -222 }), external_reply, reply(question_id));
+  await wait_for_for_tests(() => tg.calls.some(c => c.args.offset === question_id + 1));
+  const recorded = app.db.prepare(`SELECT source_event_id,payload_json FROM inbox_events WHERE source='telegram:781'
+    AND CAST(source_event_id AS INTEGER)>=20`).all();
+  assert.deepEqual(recorded.map(row => row.source_event_id), [String(question_id)]);
+  assert.equal(JSON.parse(String(recorded[0]?.payload_json)).reply_to, reminder.remote);
+  const query = `/v1/results/${chat_id}:${question_id}?scope=session:${session}&telegram_user_id=${user_id}`;
   assert.equal((await app.api(query)).status, 404);
   await app.start_agent();
-  await wait_for_for_tests(() => app.state("8") === "processed");
+  await wait_for_for_tests(() => app.state(String(question_id)) === "processed");
   await wait_for_for_tests(() => [...tg.messages.values()].some(m => m.text === "native-answer"));
   await wait_for_for_tests(() => app.db.prepare("SELECT status FROM outbox_messages WHERE dedupe_key LIKE 'telegram:pending:%'")
     .get()?.status === "cancelled");
-  const messages = [...tg.messages.values()];
-  assert.equal(messages.length, 3);
-  assert.equal(messages[2]?.message_thread_id, topic_id);
-  assert.equal(String(messages[2]?.chat_id), String(chat_id));
+  assert.equal(tg.messages.size, 5);
+  const replies = [...tg.messages.values()].filter(message => message.text === "native-answer");
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0]?.message_thread_id, topic_id);
+  assert.equal(String(replies[0]?.chat_id), String(chat_id));
   assert.equal(app.requests.length, 2);
   const request = JSON.parse(String(app.requests.find(body => body.includes("native-question"))));
   const input = JSON.parse(request.messages[0].content).inputs.find((item: { active: boolean }) => item.active);
-  assert.equal(input.reminder.text, reminder?.text);
-  assert.doesNotMatch(JSON.stringify(request), /untrusted-quote|bad-reference/);
-  const args = [`--request-id=${chat_id}:8`, "--scope", `session:${session}`, "--telegram-user", String(user_id)];
+  assert.equal(input.reminder.text, reminder.text);
+  assert.doesNotMatch(JSON.stringify(request), /untrusted-parent-text|untrusted-quote|bad-reference/);
+  const args = [`--request-id=${chat_id}:${question_id}`, "--scope", `session:${session}`, "--telegram-user", String(user_id)];
   const cli = await app.cli(["result", ...args]);
   assert.equal(cli.status, 0, cli.stderr);
   assert.partialDeepStrictEqual(JSON.parse(cli.stdout), { state: "reply", text: "native-answer", delivery: { status: "sent" } });
   assert.equal((await app.cli(["receipt", ...args])).status, 0);
   assert.equal((await app.cli(["result", ...args.slice(0, -1), "43"])).status, 9);
+
+  const next_bot = await create_telegram_fixture_for_tests(t, 782);
+  app.core.child.kill("SIGTERM");
+  assert.equal((await app.core.finished).status, 0);
+  await app.start({ ...app.tools, ...next_bot.env });
+  next_bot.updates.push(reply(31, { from: { id: 782, is_bot: true } }));
+  await wait_for_for_tests(() => next_bot.calls.some(call => call.args.offset === 32));
+  assert.equal(app.state("31"), undefined);
+  assert.equal(next_bot.calls.filter(call => call.method === "sendMessage").length, 0);
+});
+
+test("Telegram Session reports model and delivery failures and rechecks a retry after revocation", async t => {
+  const tg = await create_telegram_fixture_for_tests(t);
+  const cases = [
+    { name: "truncated", delivery: "sent", thread: topic_id },
+    { name: "rejected", delivery: "dead_letter", thread: topic_id + 1 },
+    { name: "lost", delivery: "response_lost", thread: topic_id + 2 },
+    { name: "revoked", delivery: "queued", thread: topic_id + 3 },
+  ];
+  const app = await setup_for_tests(t, (body, res) => {
+    const active = cases.find(item => body.includes(`request-${item.name}`));
+    assert.ok(active);
+    answer(res, [text(`answer-${active.name}`)], active.name === "truncated" ? "max_tokens" : "end_turn");
+  }, tg.env);
+  tg.updates.push(...cases.map(({ name, thread }, index) => telegram_message_for_tests(index + 1, `/session ${name}`, { thread })));
+  await wait_for_for_tests(() => tg.messages.size === cases.length);
+  await app.start_agent();
+  const result = app.db.prepare(`SELECT o.status,o.attempts,c.session_id FROM inbox_events e
+    JOIN conversation_scopes c ON c.id=e.scope_id JOIN outbox_messages o ON o.scope_id=e.scope_id AND
+      o.dedupe_key IN ('telegram:reply:'||e.id,'telegram:failed:'||e.id) WHERE e.source_event_id=?`);
+  tg.hooks.set("sendMessage", ({ args }, res) => {
+    switch (args.text) {
+      case "answer-rejected":
+        res.writeHead(400).end(JSON.stringify({ ok: false, error_code: 400 }));
+        return true;
+      case "answer-lost":
+        tg.messages.set(990, args);
+        res.destroy();
+        return true;
+      case "answer-revoked":
+        res.writeHead(429).end(JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 2 } }));
+        return true;
+      default:
+        return false;
+    }
+  });
+  tg.updates.push(...cases.map(({ name, thread }, index) => telegram_message_for_tests(10 + index, `request-${name}`,
+    { thread, user: name === "revoked" ? 43 : user_id })));
+  await wait_for_for_tests(() => cases.every((item, index) => {
+    const row = result.get(String(10 + index));
+    return row?.status === item.delivery && row.attempts === 1;
+  }));
+  const delivered = [...tg.messages.values()].slice(cases.length);
+  assert.equal(delivered.length, 2);
+  const failure = delivered.find(message => message.message_thread_id === topic_id);
+  assert.match(String(failure?.text), /处理失败.*\/withdraw /s);
+  assert.equal(delivered.find(message => message.message_thread_id === topic_id + 2)?.text, "answer-lost");
+  assert.equal(app.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key LIKE 'telegram:pending:%' AND status='sent'")
+    .get()?.n, 0);
+  for (const [index, item] of cases.entries()) {
+    const id = 10 + index;
+    const session = z.uuid().parse(result.get(String(id))?.session_id);
+    const user = item.name === "revoked" ? 43 : user_id;
+    const response = await app.api(`/v1/results/${chat_id}:${id}?scope=session:${session}&telegram_user_id=${user}`);
+    assert.equal(response.status, 200);
+    const body: unknown = await response.json();
+    if (item.name === "truncated") assert.partialDeepStrictEqual(body, { state: "failed", notice: failure?.text });
+    else assert.partialDeepStrictEqual(body, { state: "reply", delivery: { status: item.delivery } });
+  }
+  app.core.child.kill("SIGTERM");
+  assert.equal((await app.core.finished).status, 0);
+  const calls_before_restart = tg.calls.length;
+  await app.start({ ...app.tools, ...tg.env, TELEGRAM_ALLOWED_USER_IDS: String(user_id) });
+  await wait_for_for_tests(() => result.get("13")?.status === "cancelled");
+  assert.equal(result.get("12")?.status, "response_lost");
+  assert.equal(result.get("12")?.attempts, 1);
+  assert.equal(tg.calls.slice(calls_before_restart).filter(call => call.method === "sendMessage").length, 0);
+  assert.equal(app.requests.length, cases.length);
 });
 
 for (const truncated of [true, false]) {
