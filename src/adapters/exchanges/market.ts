@@ -39,6 +39,8 @@ export function parse_market(exchange: Exchange, transport: "rest" | "ws", text:
   }
   if (transport === "rest") {
     const data = depth.parse(raw);
+    const first_bid = data.bids[0], last_bid = data.bids.at(-1);
+    if (first_bid && last_bid && new Finance(first_bid.price).lt(last_bid.price)) data.bids.reverse();
     if (!is_ordered(data)) throw new Error("Invalid depth snapshot");
     return { kind: "snapshot", exchange, transport, source_time_us: data.timestamp ?? null,
       update_id: data.lastUpdateId, bids: data.bids, asks: data.asks };

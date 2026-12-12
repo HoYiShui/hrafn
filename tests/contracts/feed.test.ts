@@ -149,6 +149,48 @@ test("five interrupted feeds recover the newest snapshot after 1000 out-of-order
   t.diagnostic(JSON.stringify({ exchange: "hyperliquid", min, median, max }));
 });
 
+test("Backpack MarketFeed replays ascending REST bids and asks and replaces deleted best levels", async t => {
+  const { server, target } = await loopback(t);
+  const wss = new WebSocketServer({ server });
+  let peer: WebSocket | undefined;
+  t.after(() => wss.close());
+  wss.once("connection", socket => { peer = socket; });
+  const source_ms = Date.now() - 1000;
+  const snapshot_id = 9007199254740993n;
+  server.once("request", (req, res) => {
+    assert.equal(req.method, "GET");
+    assert.equal(req.url, "/api/v1/depth?symbol=BTC_USDC&limit=5");
+    req.resume();
+    res.end(`{"timestamp":${source_ms}000,"lastUpdateId":${snapshot_id},
+      "bids":[["0.90","1"],["1.000","1"],["1.01","1"],["1.120","0.1100"],["${precise}","0.0100"]],
+      "asks":[["1.12400","0.0200"],["1.130","0.200"],["1.14","1"],["1.15","1"],["1.16","1"]]}`);
+  });
+  const feed = new MarketFeed("backpack", target);
+  t.after(() => feed.stop());
+  await feed.connect(AbortSignal.timeout(2000));
+  const snapshot = feed.get();
+  assert.equal(snapshot.status, "current");
+  assert.equal(snapshot.transport, "rest");
+  assert.equal(snapshot.update_id, String(snapshot_id));
+  assert.deepEqual(snapshot.quote, {
+    bid: { price: precise, quantity: "0.0100" },
+    ask: { price: "1.12400", quantity: "0.0200" },
+  });
+
+  const update_id = snapshot_id + 1n;
+  assert.ok(peer);
+  peer.send(`{"stream":"${depth_stream}","data":{"s":"BTC_USDC","e":"depth","T":${source_ms + 1}000,
+    "U":${update_id},"u":${update_id},"b":[["${precise}","0.0000"]],"a":[["1.124","0"]]}}`);
+  await wait_until(() => feed.get().update_id === String(update_id));
+  const updated = feed.get();
+  assert.equal(updated.status, "current");
+  assert.equal(updated.transport, "ws");
+  assert.deepEqual(updated.quote, {
+    bid: { price: "1.120", quantity: "0.1100" },
+    ask: { price: "1.130", quantity: "0.200" },
+  });
+});
+
 test("five Backpack feeds recover from a gap after 1000 repeated and out-of-order deltas each", async t => {
   const { server, target } = await loopback(t);
   const wss = new WebSocketServer({ server });

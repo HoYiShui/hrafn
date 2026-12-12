@@ -18,6 +18,10 @@ function hl(time: number | undefined, px = precise, ws = false) {
 function bp(time: string, id = "9007199254740993") {
   return parse_market("backpack", "rest", `{"timestamp":${time},"lastUpdateId":${id},"bids":[["2","1"],["1","1"]],"asks":[["4","2"]]}`);
 }
+function backpack_snapshot(bids: string[], asks: string[], timestamp = "1797080010999998") {
+  return parse_market("backpack", "rest", JSON.stringify({ timestamp, lastUpdateId: "10",
+    bids: bids.map(price => [price, "1"]), asks: asks.map(price => [price, "2"]) }));
+}
 function delta(id: string, time = "1797080010999999", size = "0.0000") {
   return parse_market("backpack", "ws", `{"stream":"depth.1000ms.BTC_USDC","data":{"e":"depth","s":"BTC_USDC","T":${time},"E":1797080012000000,"U":${id},"u":${id},"b":[["2.0","${size}"]],"a":[]}}`);
 }
@@ -59,8 +63,25 @@ test("REST, WS and disconnected generations share a source watermark, never an a
   assert.equal(book.get(now + 7).status, "current");
 });
 
+test("Backpack REST rejects invalid depth with either bid order", () => {
+  const invalid_depths: [bids: string[], asks: string[]][] = [
+    [["1", "2", "4"], ["3", "5"]],
+    [["1", "2", "3"], ["3.0", "5"]],
+    [["1", "2", "2.00", "3"], ["4", "5"]],
+    [["1", "3", "2", "4"], ["5", "6"]],
+    [["1", "2", "3"], ["4", "4.00"]],
+    [["1", "2", "3"], ["4", "6", "5"]],
+    [["1", "2", "3"], ["6", "5", "4"]],
+  ];
+  for (const [bids, asks] of invalid_depths) {
+    assert.throws(() => backpack_snapshot(bids, asks), /Invalid depth snapshot/);
+    assert.throws(() => backpack_snapshot([...bids].reverse(), asks), /Invalid depth snapshot/);
+  }
+});
+
 test("missing and future source times never mature into fresh facts", () => {
-  for (const frame of [hl(undefined), hl(now + 1), bp("1797080011000001")]) {
+  for (const frame of [hl(undefined), hl(now + 1), bp("1797080011000001"),
+    backpack_snapshot(["1", "2"], ["4", "5"], "1797080011000001")]) {
     const book = new MarketBook(frame.exchange);
     book.record(book.start(), frame, now);
     assert.equal(book.get(now + 10).status, "unknown");
@@ -135,6 +156,8 @@ test("Backpack rejects conflicting full snapshots at the same sequence", () => {
   const generation = book.start();
   const first = bp("1797080010999998", "10");
   book.record(generation, first, now);
+  assert.equal(book.get(now).status, "current");
+  book.record(generation, backpack_snapshot(["1", "2"], ["4"]), now);
   assert.equal(book.get(now).status, "current");
   book.record(generation, { ...first, bids: first.bids.slice(1) }, now);
   assert.equal(book.get(now).status, "unknown");
