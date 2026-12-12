@@ -46,7 +46,7 @@ export function parse_topic_command(input: Input, session: unknown, callback: un
       const value = parse_json_with_unique_keys(input.text.slice(7));
       const command = z.union([watch_command, context_command, timer_intent.extend({ kind: z.literal("discussion_timer") })]).parse(value);
       return { kind: "command", session_ref, command };
-    } catch { return { kind: "invalid", session_ref }; }
+    } catch { return { kind: "invalid_watch", session_ref }; }
   }
   const match = /^\/(bind|unbind|system) (.+)$/s.exec(input.text);
   if (!match) return;

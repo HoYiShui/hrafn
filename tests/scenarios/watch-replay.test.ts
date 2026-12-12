@@ -92,6 +92,11 @@ test("one Topic retains both as-of views, reopens A9 without a client and accept
   assert.equal(trace.follow_up[0]?.text, notice);
   assert.match(JSON.stringify(trace.context), /EMA/);
   assert.equal(received().length, 1);
+  assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE kind='session_driver' AND status='queued'").get()?.n, 0);
+  message(4, `/watch ${JSON.stringify({ kind: "register_watch", args: { kind: "create", draft: { kind: "observation",
+    system_version_ref: version_ref, scope, purpose: "取消歧义", condition: "只观察 ETH", trigger: { kind: "mark_replay" } } } })}`);
+  await wait_for_for_tests(() => [...tg.messages.values()].some(m => String(m.text).includes("btc_hour_reclaim_previous_utc_day_low")), 2000);
+  assert.equal(db.prepare("SELECT count(*) n FROM watches").get()?.n, 3);
   assert.equal(db.prepare("SELECT count(*) n FROM proposal_items WHERE kind='order'").get()?.n, 0);
   t.diagnostic(JSON.stringify({ first: u9, second: a9, notice, memories: 2 }));
 });

@@ -213,6 +213,21 @@ test("core recovers an overdue timer and a review once without opening an order"
 
 const register = (draft: object) => ({ kind: "register_watch", args: { kind: "create", draft } });
 
+test("CLI reports a failed review, refuses legacy text signals and retries a request by identity", async t => {
+  const { cli, session_ref, draft, watch, post } = await setup_for_tests(t);
+  const write = (id: string, args: object) => cli(["session", session_ref, "--request-id", id], JSON.stringify(register(args)));
+  const old = await write("legacy", { ...draft, trigger: { kind: "mark_replay" }, condition: "BTC" });
+  assert.notEqual(old.status, 0);
+  const review = { ...draft, condition: "价格", trigger: { kind: "review", due_at_ms: Date.now() - 1000 } };
+  const receipt = await write("past", review);
+  assert.equal(receipt.status, 0, receipt.stderr);
+  const watch_ref = z.uuid().parse(JSON.parse(receipt.stdout).watch_ref);
+  assert.equal((await write("past", review)).stdout, receipt.stdout);
+  await wait_for_for_tests(() => watch(watch_ref)?.status === "interrupted");
+  assert.equal(JSON.parse(String(watch(watch_ref)?.registration_json)).registration, "failed");
+  assert.match(String((await post({ kind: "list_watches" })).text), /时间早于创建/u);
+});
+
 test("Session owns observation registration, revision, supersession and cancellation", async t => {
   const f = await setup_for_tests(t);
   const { post, draft, watch } = f;

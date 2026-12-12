@@ -5,7 +5,7 @@ import { Finance } from "../adapters/exchanges/wire.js";
 import { record_market } from "../context/facts.js";
 import { market_facts } from "../contracts/facts.js";
 import { instant, observation } from "../contracts/watch.js";
-import { ensure_live_session_driver, event_ref } from "../runtime/ingress.js";
+import { ensure_live_session_driver, event_ref, finish_idle_session_driver } from "../runtime/ingress.js";
 import { define_operation } from "../store/db-operation.js";
 import { applicable, dismiss_stale_events } from "./lifecycle.js";
 import { discussion_time } from "./timer.js";
@@ -71,6 +71,15 @@ function trigger_due_watches(db: DatabaseSync, now: number) {
 const invalid = `w.finished_at IS NULL AND NOT ${applicable}`;
 const ticket = watch_row.pick({ id: true, revision: true });
 export const watch_operations = {
+  recover_watch_work: define_operation("write", z.undefined(), db => {
+    const now = Date.now();
+    dismiss_stale_events(db, null, now);
+    const scopes = db.prepare(`SELECT scope_id FROM jobs j WHERE kind='session_driver' AND status='queued'
+      AND run_id IS NULL AND EXISTS (SELECT 1 FROM inbox_events e WHERE e.scope_id=j.scope_id
+        AND e.source='core:follow' AND e.semantic_status='processed')`).all();
+    for (const row of scopes) finish_idle_session_driver(db, z.uuid().parse(row.scope_id), now);
+    return null;
+  }),
   list_book_watches: define_operation("read", z.undefined(), db => db.prepare(`SELECT id,revision FROM watches w
     WHERE kind='observation' AND status='active' AND json_extract(intent_json,'$.trigger.kind')='btc_bid_below'
       AND ${applicable}`).all().map(row => ticket.parse(row))),

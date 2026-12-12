@@ -99,6 +99,7 @@ export async function start_session_runtime(database: string, sources: FactSourc
     history: (session_ref: string, signal?: AbortSignal) => db.execute("get_session_history", session_ref, signal),
     sample_books,
     async run_watches(signal: AbortSignal) {
+      await retry_database_while_busy(() => db.execute("recover_watch_work", undefined), signal);
       while (!signal.aborted) {
         await retry_database_while_busy(async () => {
           if (await db.execute("has_watch_work", Date.now())) await db.execute("advance_watches", undefined);

@@ -59,6 +59,24 @@ test("only the final cancellation or replacement retires the shared wake-up", as
   assert.equal(db.prepare(live).get()?.n, 0);
 });
 
+test("recovery retires pre-upgrade wake-ups left behind by a cancelled observation", async t => {
+  const { db, f, core, tg, register, post } = await watch_topic_for_tests(t);
+  const ref = await register({ purpose: "周期", condition: "前低",
+    trigger: { kind: "review", due_at_ms: Date.now() + 600, interval_ms: 60_000 } });
+  await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM inbox_events WHERE kind='watch'").get());
+  const result = await post({ kind: "cancel_watch", args: { kind: "observation", watch_ref: ref, expected_revision: 3, reason: "停止" } });
+  assert.equal(result.state, "cancelled");
+  core.child.kill("SIGTERM");
+  await core.finished;
+  using writer = new DatabaseSync(f.db);
+  writer.prepare(`INSERT INTO jobs (id,kind,scope_id,dedupe_key,payload_json,schema_version,status,available_at,max_attempts,created_at)
+    SELECT ?,'session_driver',scope_id,?,'{}',1,'queued',received_at,1,received_at FROM inbox_events WHERE kind='watch'
+    AND json_extract(processing_json,'$.kind')='inapplicable'`).run(randomUUID(), `session_driver:${randomUUID()}`);
+  assert.equal(db.prepare(live).get()?.n, 1);
+  await f.start(tg.env);
+  await wait_for_for_tests(() => db.prepare(live).get()?.n === 0, 1300);
+});
+
 test("pending and active legacy text conditions expire without stopping valid registrations", async t => {
   const { db, f, core, tg, register, draft, post } = await watch_topic_for_tests(t);
   const ref = await register({ purpose: "已知条件", trigger: mark });
