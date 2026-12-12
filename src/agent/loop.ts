@@ -132,6 +132,21 @@ function fail_general_run(db: DatabaseSync, claim: RunClaim, reason: "step_limit
   if (job.changes !== 1 || run.changes !== 1) throw new Error("Run and driver must fail together");
 }
 
+function record_model_failure(db: DatabaseSync, claim: RunClaim, row: ModelRow, status: "failed" | "response_lost", now: number) {
+  db.prepare(`UPDATE model_calls SET status=?,error_json=?,finished_at=max(?,created_at) WHERE id=?`)
+    .run(status, JSON.stringify({ kind: status }), now, row.model_call_ref);
+  append_checkpoint(db, claim.run_ref, row.step_ref, { version: 1, kind: status, model_call_ref: row.model_call_ref }, now);
+}
+
+function fail_if_attempts_exhausted(db: DatabaseSync, claim: RunClaim, step: StepRef, now: number) {
+  const exhausted = db.prepare(`SELECT 1 FROM checkpoints WHERE run_id=? AND step_id=?
+    AND json_extract(state_json,'$.kind') IN ('failed','response_lost') LIMIT 1 OFFSET 2`).get(claim.run_ref, step);
+  if (!exhausted) return false;
+  db.prepare(`UPDATE agent_steps SET status='failed',finished_at=max(?,created_at) WHERE id=?`).run(now, step);
+  fail_general_run(db, claim, "model_failure");
+  return true;
+}
+
 function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 32 }: z.infer<typeof request>): RunStep {
   const now = verify_run_claim(db, claim);
   const run = claim.run_ref;
@@ -140,9 +155,8 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
     if (prior.status === "succeeded") return get_tool_batch(db, claim, prior);
     if (prior.provider === "anthropic") {
       if (plan.provider !== prior.provider) throw new Error("Unexpected model provider");
-      if (prior.status === "running") append_checkpoint(db, run, prior.step_ref, {
-        version: 1, kind: "response_lost", model_call_ref: prior.model_call_ref,
-      }, now);
+      if (prior.status === "running") record_model_failure(db, claim, prior, "response_lost", now);
+      if (fail_if_attempts_exhausted(db, claim, prior.step_ref, now)) return { kind: "blocked" };
       db.prepare(`UPDATE model_calls SET status='running',finished_at=NULL WHERE id=?`).run(prior.model_call_ref);
     } else if (prior.status === "failed") return { kind: "blocked" };
     return { ...get_binding(claim, prior), kind: "resume_model",
@@ -255,15 +269,8 @@ export const step_operations = {
       const now = verify_run_claim(db, claim);
       const row = get_latest_model(db, claim.run_ref);
       if (row?.model_call_ref !== call || row.status !== "running") throw new Error("Model request is not open");
-      db.prepare(`UPDATE model_calls SET status=?,error_json=?,finished_at=max(?,created_at) WHERE id=?`)
-        .run(status, JSON.stringify({ kind: status }), now, call);
-      append_checkpoint(db, claim.run_ref, row.step_ref, { version: 1, kind: status, model_call_ref: call }, now);
-      const exhausted = db.prepare(`SELECT 1 FROM checkpoints WHERE run_id=? AND step_id=?
-        AND json_extract(state_json,'$.kind') IN ('failed','response_lost') LIMIT 1 OFFSET 2`).get(claim.run_ref, row.step_ref);
-      if (!exhausted) return true;
-      db.prepare(`UPDATE agent_steps SET status='failed',finished_at=max(?,created_at) WHERE id=?`).run(now, row.step_ref);
-      fail_general_run(db, claim, "model_failure");
-      return false;
+      record_model_failure(db, claim, row, status, now);
+      return !fail_if_attempts_exhausted(db, claim, row.step_ref, now);
     }),
   prepare_run_step: define_operation("write", request, prepare_run_step),
   record_model_reply: define_operation("write", binding.extend({ reply }),
