@@ -4,9 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { advance_run, type RunStep, type ToolBatch } from "../../src/agent/loop.js";
 import { record_inbound_event } from "../../src/runtime/ingress.js";
+import { has_approval_barrier } from "../../src/runtime/run_lifecycle.js";
 import { open_database } from "../../src/store/db.js";
 import { event, general } from "./ingress-fixtures.js";
+import {
+  commit_tool_for_tests, complete_input_for_tests, create_session_for_tests, create_stepper_for_tests, model, reply,
+} from "./run-fixtures.js";
 
 const worker = { scope_ref: general.scope_ref, lease_owner: "worker", lease_ms: 30_000 };
 
@@ -26,6 +31,150 @@ async function open_run_for_tests(t: TestContext) {
   assert.equal((await record_inbound_event(db, general, event)).kind, "accepted");
   return { db, peer, sql, path };
 }
+
+test("an unfinished model and its entire tool batch pin the original input until the result checkpoint", async (t) => {
+  const { db, sql, peer } = await open_run_for_tests(t);
+  const claim = await db.execute("claim_scope_work", worker);
+  assert.ok(claim);
+  const request = { claim, model };
+  const first = await db.execute("prepare_run_step", request);
+  assert.equal(first.kind, "model");
+  const active = first.input.active_input_ref;
+  assert.ok(active);
+  assert.deepEqual(first.input.visible_input_refs, [active]);
+  assert.equal(await db.execute("finalize_run_if_idle", claim), "unfinished");
+  const next = await record_inbound_event(peer, general, { ...event, source_event_id: "later" });
+  assert.equal(next.kind, "accepted");
+  assert.deepEqual(await peer.execute("prepare_run_step", { claim, model: { ...model, model: "other" } }),
+    { ...first, kind: "resume_model" });
+  const binding = { claim, model_call_ref: first.model_call_ref };
+  const batch = await db.execute("record_model_reply", { ...binding, reply: {
+    response_json: '{"tools":["one","two"]}', tools: [
+      { tool_use_id: "one", tool_name: "record_general_input_processing", args_json: "{}" },
+      { tool_use_id: "two", tool_name: "get_health_status", args_json: "{}" },
+    ],
+  } });
+  assert.ok(batch);
+  assert.notEqual(batch.tools[0]?.tool_call_ref, batch.tools[1]?.tool_call_ref);
+  commit_tool_for_tests(sql, claim, batch, 0);
+  assert.equal(await db.execute("record_step_completion", binding), "unfinished");
+  assert.equal(await db.execute("finalize_run_if_idle", claim), "unfinished");
+  const resumed = await peer.execute("prepare_run_step", request);
+  assert.equal(resumed.kind, "tools");
+  assert.deepEqual(resumed.input, first.input);
+  assert.deepEqual(resumed.tools.map(tool => tool.status), ["succeeded", "unregistered"]);
+  assert.deepEqual(resumed.tools.map(tool => tool.tool_call_ref), batch.tools.map(tool => tool.tool_call_ref));
+  assert.equal(sql.prepare("SELECT run_id FROM inbox_events WHERE seq=2").get()?.run_id, null);
+  commit_tool_for_tests(sql, claim, resumed, 1);
+  assert.equal(await db.execute("finalize_run_if_idle", claim), "unfinished");
+  assert.equal((await db.execute("prepare_run_step", request)).kind, "tools");
+  assert.equal(await db.execute("record_step_completion", binding), "completed");
+  assert.equal(await db.execute("record_step_completion", binding), "completed");
+  assert.equal(await db.execute("finalize_run_if_idle", claim), "continue");
+  const later = await db.execute("prepare_run_step", request);
+  assert.equal(later.kind, "model");
+  assert.equal(later.input.active_input_ref, next.event_ref);
+  assert.deepEqual(sql.prepare(`SELECT json_extract(state_json,'$.kind') AS kind FROM checkpoints
+    ORDER BY sequence`).all().map(row => row.kind), ["run_input", "model_result", "tool_result", "run_input"]);
+  assert.deepEqual(sql.prepare("SELECT DISTINCT input_id FROM tool_calls").all().map(row => row.input_id), [active]);
+  await assert.rejects(db.execute("record_model_reply", { ...binding, reply }));
+});
+
+test("model dispatch rolls back the whole input boundary and never completes input by itself", async (t) => {
+  const { db, sql } = await open_run_for_tests(t);
+  const claim = await db.execute("claim_scope_work", worker);
+  assert.ok(claim);
+  sql.exec(`CREATE TRIGGER require_boundary_for_tests BEFORE UPDATE OF run_id ON inbox_events
+    WHEN NOT EXISTS (SELECT 1 FROM checkpoints c JOIN agent_steps s ON s.id=c.step_id
+      WHERE s.kind='input_boundary' AND c.id=NEW.incorporated_checkpoint_id
+        AND json_extract(c.state_json,'$.kind')='run_input') BEGIN SELECT RAISE(ABORT,'missing boundary'); END;
+    CREATE TRIGGER reject_model_for_tests BEFORE INSERT ON model_calls BEGIN SELECT RAISE(ABORT,'stop dispatch'); END;`);
+  await assert.rejects(db.execute("prepare_run_step", { claim, model }), /stop dispatch/);
+  for (const table of ["agent_steps", "checkpoints", "model_calls"]) {
+    assert.equal(sql.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n, 0);
+  }
+  assert.equal(sql.prepare("SELECT run_id FROM inbox_events").get()?.run_id, null);
+  sql.exec("DROP TRIGGER reject_model_for_tests");
+  const stepper = create_stepper_for_tests(sql);
+  assert.equal(await advance_run(db, claim, { ...stepper, async request_model() { return null; } }), "unfinished");
+  assert.equal(await advance_run(db, claim, { ...stepper,
+    async resume_model() { return { response_json: "{}", tools: [] }; },
+  }), "continue");
+  assert.equal(sql.prepare("SELECT semantic_status FROM inbox_events").get()?.semantic_status, "pending");
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM model_calls").get()?.n, 1);
+  assert.equal(await advance_run(db, claim, stepper), "succeeded");
+});
+
+test("bounded input keeps the original incorporation and blocks approval on unread feedback", async (t) => {
+  const { db, sql } = await open_run_for_tests(t);
+  const session = { ...general, scope_ref: "bounded" };
+  create_session_for_tests(sql, session.scope_ref);
+  const refs = [];
+  for (const text of ["first", "approve", "cancel"]) {
+    const receipt = await record_inbound_event(db, session, {
+      ...event, source_event_id: `bounded-${text}`, payload_json: JSON.stringify({ text }),
+    });
+    assert.equal(receipt.kind, "accepted");
+    refs.push(receipt.event_ref);
+  }
+  const claim = await db.execute("claim_scope_work", { ...worker, scope_ref: session.scope_ref });
+  assert.ok(claim);
+  const stepper = create_stepper_for_tests(sql);
+  const snapshots = [];
+  for (let index = 0; index < 3; index++) {
+    const step: RunStep = await db.execute("prepare_run_step", { claim, model, batch_size: 2 });
+    assert.equal(step.kind, "model");
+    assert.deepEqual(step.input.visible_input_refs, refs.slice(index, index + 2));
+    assert.equal(step.input.active_input_ref, refs[index]);
+    snapshots.push(step.input_checkpoint_ref);
+    const batch: ToolBatch | null = await db.execute("record_model_reply", { claim, model_call_ref: step.model_call_ref, reply });
+    assert.ok(batch);
+    assert.equal(has_approval_barrier(sql, claim, step.model_call_ref), index === 0);
+    await stepper.resume_tools(claim, batch);
+    assert.equal(await db.execute("record_step_completion", { claim, model_call_ref: batch.model_call_ref }), "completed");
+    assert.equal(await db.execute("finalize_run_if_idle", claim), index < 2 ? "continue" : "succeeded");
+  }
+  assert.deepEqual(sql.prepare(`SELECT incorporated_checkpoint_id FROM inbox_events WHERE scope_id='bounded'
+    ORDER BY seq`).all().map(row => row.incorporated_checkpoint_id), [snapshots[0], snapshots[0], snapshots[1]]);
+  assert.deepEqual(await db.execute("scan_ready_scopes", undefined), [general.scope_ref]);
+});
+
+test("a saved clarification and pending proposal survive completion and still block a later approval", async (t) => {
+  const { db, sql } = await open_run_for_tests(t);
+  const session = { ...general, scope_ref: "clarify" };
+  create_session_for_tests(sql, session.scope_ref);
+  sql.exec("INSERT INTO proposals VALUES ('original','session-clarify','presented',0)");
+  const options = { ...worker, scope_ref: session.scope_ref };
+  const initial = await record_inbound_event(db, session, { ...event, source_event_id: "clarify" });
+  assert.equal(initial.kind, "accepted");
+  const original = await db.execute("claim_scope_work", options);
+  assert.ok(original);
+  const stepper = create_stepper_for_tests(sql);
+  assert.equal(await advance_run(db, original, { ...stepper,
+    async request_model() {
+      return { ...reply, tools: reply.tools.map(tool => ({ ...tool,
+        args_json: '{"kind":"blocking_clarification","targets":["original"]}',
+      })) };
+    },
+  }), "succeeded");
+  assert.equal(await db.execute("claim_scope_work", options), null);
+  const next = await record_inbound_event(db, session, { ...event, source_event_id: "confirm", kind: "user_callback" });
+  assert.equal(next.kind, "accepted");
+  const claim = await db.execute("claim_scope_work", options);
+  assert.ok(claim);
+  assert.notEqual(claim.run_ref, original.run_ref);
+  const step = await db.execute("prepare_run_step", { claim, model });
+  assert.equal(step.kind, "model");
+  assert.equal(step.input.active_input_ref, next.event_ref);
+  const batch = await db.execute("record_model_reply", { claim, model_call_ref: step.model_call_ref, reply });
+  assert.ok(batch);
+  assert.equal(has_approval_barrier(sql, claim, step.model_call_ref), true);
+  assert.equal(await advance_run(db, claim, stepper), "succeeded");
+  assert.equal(sql.prepare("SELECT status FROM proposals").get()?.status, "presented");
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM proposal_decisions").get()?.n, 0);
+  assert.equal(sql.prepare(`SELECT run_id FROM inbox_events WHERE semantic_status='needs_clarification'
+    AND processed_at IS NULL AND clarification_message_id='question'`).get()?.run_id, original.run_ref);
+});
 
 test("duplicate scans race for one claim and a missing wake is repaired", async (t) => {
   const { db, peer, sql } = await open_run_for_tests(t);
@@ -73,9 +222,9 @@ test("clock rollback and a failed driver write cannot split Run completion", asy
   const { db, sql } = await open_run_for_tests(t);
   const claim = await db.execute("claim_scope_work", worker);
   assert.ok(claim);
+  await complete_input_for_tests(db, sql, claim);
   sql.exec(`UPDATE jobs SET created_at=created_at+3600000;
     UPDATE agent_runs SET created_at=created_at+3600000;
-    UPDATE inbox_events SET semantic_status='processed',processing_json='{}',processed_at=received_at;
     CREATE TRIGGER reject_finish_for_tests BEFORE UPDATE ON jobs BEGIN SELECT RAISE(ABORT,'stop finish'); END;`);
   await assert.rejects(db.execute("finalize_run_if_idle", claim), /stop finish/);
   assert.equal(sql.prepare("SELECT status FROM agent_runs").get()?.status, "running");
@@ -93,8 +242,7 @@ for (const first of ["input", "finalize"]) {
     const claim = await db.execute("claim_scope_work", worker);
     assert.ok(claim);
     assert.equal(sql.prepare("SELECT run_id FROM inbox_events").get()?.run_id, null);
-    sql.exec(`UPDATE inbox_events SET semantic_status='processed', processed_at=received_at,
-      processing_json='{"kind":"no_reply","reason":"already_addressed"}' WHERE seq=1`);
+    await complete_input_for_tests(db, sql, claim);
     const receive = () => record_inbound_event(peer, general, { ...event, source_event_id: "next" });
     if (first === "input") assert.equal((await receive()).kind, "accepted");
     const outcome = await db.execute("finalize_run_if_idle", claim);
@@ -115,5 +263,8 @@ for (const first of ["input", "finalize"]) {
     ]);
     assert.equal(sql.prepare("SELECT run_id FROM inbox_events WHERE seq=2").get()?.run_id, null);
     assert.equal(await db.execute("finalize_run_if_idle", owner), "continue");
+    assert.equal(await advance_run(db, owner, create_stepper_for_tests(sql)), "succeeded");
+    assert.equal(sql.prepare("SELECT run_id FROM inbox_events WHERE seq=2").get()?.run_id, owner.run_ref);
+    assert.deepEqual(await db.execute("scan_ready_scopes", undefined), []);
   });
 }

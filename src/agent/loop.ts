@@ -1,0 +1,224 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
+import type {
+  CheckpointRef, GeneralInputCheckpoint, GeneralInputRef, InputRef, ModelCallRef,
+  ModelInputBinding, RunRef, SessionInputCheckpoint, StepRef, ToolCallRef,
+} from "../contracts/protocols.js";
+import {
+  has_unfinished_steps, run_claim, verify_run_claim, type FinalizeOutcome, type RunClaim,
+} from "../runtime/run_lifecycle.js";
+import { define_operation } from "../store/db-operation.js";
+import type { Database } from "../store/db.js";
+
+const identifier = z.string().min(1).refine(value => value.isWellFormed() && !value.includes("\0"));
+const model_call_ref = z.custom<ModelCallRef>(value => identifier.safeParse(value).success);
+const checkpoint_ref = z.custom<CheckpointRef>(value => identifier.safeParse(value).success);
+const step_ref = z.custom<StepRef>(value => identifier.safeParse(value).success);
+const tool_call_ref = z.custom<ToolCallRef>(value => identifier.safeParse(value).success);
+const model = z.strictObject({ provider: identifier, model: identifier, request_json: z.string() });
+const tool = z.strictObject({ tool_use_id: identifier, tool_name: identifier, args_json: z.string() });
+const pending_input = z.object({ id: identifier, kind: identifier, run_id: identifier.nullable() });
+const tool_status = z.enum(["unregistered", "running", "response_lost", "succeeded", "failed"]);
+const mapping = tool.extend({ tool_call_ref, host_call_id: identifier });
+const reply = z.strictObject({ response_json: z.string(), tools: z.array(tool) })
+  .refine(({ tools }) => new Set(tools.map(call => call.tool_use_id)).size === tools.length);
+const request = z.strictObject({ claim: run_claim, model, batch_size: z.int().positive().max(128).optional() });
+const binding = z.strictObject({ claim: run_claim, model_call_ref });
+const model_row = model.extend({
+  model_call_ref, step_ref, input_checkpoint_ref: checkpoint_ref,
+  state_json: z.string(), tool_call_refs_json: z.string(), response_json: z.string().nullable(),
+  status: z.enum(["running", "response_lost", "succeeded", "failed"]),
+  step_status: z.enum(["running", "succeeded", "failed"]),
+});
+type ModelRow = z.infer<typeof model_row>;
+type RunInput = GeneralInputCheckpoint | SessionInputCheckpoint;
+type BoundStep = ModelInputBinding & { step_ref: StepRef; input: RunInput };
+export type ModelStep = BoundStep & { kind: "model" | "resume_model"; model: z.infer<typeof model> };
+export type ModelReply = z.infer<typeof reply>;
+export type ToolBatch = BoundStep & {
+  kind: "tools";
+  response_json: string;
+  tools: (z.infer<typeof mapping> & { status: z.infer<typeof tool_status> })[];
+};
+export type RunStep = ModelStep | ToolBatch | { kind: "idle" } | { kind: "blocked" };
+export type RunStepper = {
+  model: z.infer<typeof model>;
+  batch_size?: number;
+  request_model(claim: RunClaim, step: ModelStep): Promise<ModelReply | null>;
+  resume_model(claim: RunClaim, step: ModelStep): Promise<ModelReply | null>;
+  resume_tools(claim: RunClaim, batch: ToolBatch): Promise<void>;
+};
+
+function parse_run_input(claim: RunClaim, state: unknown): RunInput {
+  const input = z.strictObject({ version: z.literal(1), kind: z.literal("run_input"),
+    visible_input_refs: z.array(identifier), active_input_ref: identifier.nullable() });
+  if (claim.scope.kind === "general") {
+    const ref = z.custom<GeneralInputRef>(value => identifier.safeParse(value).success);
+    return input.extend({ visible_input_refs: z.array(ref), active_input_ref: ref.nullable() }).parse(state);
+  }
+  const ref = z.custom<InputRef>(value => identifier.safeParse(value).success);
+  return input.extend({ visible_input_refs: z.array(ref), active_input_ref: ref.nullable() }).parse(state);
+}
+
+function append_checkpoint(db: DatabaseSync, run: RunRef, step: StepRef, state: object, now: number): CheckpointRef {
+  const id = checkpoint_ref.parse(randomUUID());
+  db.prepare(`INSERT INTO checkpoints (id,run_id,step_id,sequence,schema_version,state_json,created_at)
+    VALUES (?,?,?,(SELECT coalesce(max(sequence),0)+1 FROM checkpoints WHERE run_id=?),1,?,?)`)
+    .run(id, run, step, run, JSON.stringify(state), now);
+  return id;
+}
+
+function start_step(db: DatabaseSync, run: RunRef, kind: "input_boundary" | "model", now: number): StepRef {
+  const id = step_ref.parse(randomUUID());
+  const boundary = kind === "input_boundary";
+  db.prepare(`INSERT INTO agent_steps
+    (id,run_id,step_index,kind,status,tool_call_refs_json,schema_version,created_at,finished_at)
+    VALUES (?,?,(SELECT coalesce(max(step_index),-1)+1 FROM agent_steps WHERE run_id=?),?,?,'[]',1,?,?)`)
+    .run(id, run, run, kind, boundary ? "succeeded" : "running", now, boundary ? now : null);
+  return id;
+}
+
+function get_latest_model(db: DatabaseSync, run: RunRef): ModelRow | null {
+  const row = db.prepare(`SELECT m.id AS model_call_ref,m.step_id AS step_ref,m.provider,m.model,m.request_json,
+      m.response_json,m.status,m.input_checkpoint_id AS input_checkpoint_ref,s.status AS step_status,
+      s.tool_call_refs_json,c.state_json FROM agent_steps s JOIN model_calls m ON m.step_id=s.id
+      JOIN checkpoints c ON c.id=m.input_checkpoint_id AND c.run_id=s.run_id
+      WHERE s.run_id=? ORDER BY c.sequence DESC LIMIT 1`).get(run);
+  return row ? model_row.parse(row) : null;
+}
+
+function get_binding(claim: RunClaim, row: ModelRow): BoundStep {
+  return { model_call_ref: row.model_call_ref, step_ref: row.step_ref, input_checkpoint_ref: row.input_checkpoint_ref,
+    input: parse_run_input(claim, JSON.parse(row.state_json)) };
+}
+
+function get_tool_batch(db: DatabaseSync, claim: RunClaim, row: ModelRow): ToolBatch {
+  const bound = get_binding(claim, row);
+  const saved = db.prepare(`SELECT state_json FROM checkpoints WHERE run_id=? AND step_id=?
+    AND schema_version=1 AND json_extract(state_json,'$.kind')='model_result'`).get(claim.run_ref, row.step_ref);
+  const state = z.object({ version: z.literal(1), model_call_ref, tools: z.array(mapping) })
+    .parse(JSON.parse(z.string().parse(saved?.state_json)));
+  if (state.model_call_ref !== row.model_call_ref || JSON.stringify(state.tools) !== row.tool_call_refs_json) {
+    throw new Error("Inconsistent saved tool batch");
+  }
+  const lookup = db.prepare(`SELECT t.status, c.status AS canonical_status FROM tool_calls t
+    LEFT JOIN tool_calls c ON c.id=t.canonical_call_id WHERE t.id=? AND t.step_id=? AND t.model_call_id=?
+    AND t.input_id IS ? AND t.host_call_id=? AND t.tool_name=?`);
+  const tools = state.tools.map(call => {
+    const record = lookup.get(call.tool_call_ref, row.step_ref, row.model_call_ref,
+      bound.input.active_input_ref, call.host_call_id, call.tool_name);
+    const status = record?.status === "succeeded" ? record.canonical_status ?? record.status : record?.status;
+    return { ...call, status: tool_status.parse(status ?? "unregistered") };
+  });
+  return { ...bound, kind: "tools", response_json: z.string().parse(row.response_json), tools };
+}
+
+function prepare_run_step(db: DatabaseSync, { claim, model, batch_size = 32 }: z.infer<typeof request>): RunStep {
+  const now = verify_run_claim(db, claim);
+  const run = claim.run_ref;
+  const prior = get_latest_model(db, run);
+  if (prior?.step_status === "running") {
+    if (prior.status === "succeeded") return get_tool_batch(db, claim, prior);
+    if (prior.status === "failed") return { kind: "blocked" };
+    return { ...get_binding(claim, prior), kind: "resume_model",
+      model: { provider: prior.provider, model: prior.model, request_json: prior.request_json } };
+  }
+  if (has_unfinished_steps(db, run)) return { kind: "blocked" };
+
+  const pending = db.prepare(`SELECT id,kind,run_id FROM inbox_events WHERE scope_id=? AND semantic_status='pending'
+    AND (run_id=? OR run_id IS NULL) ORDER BY seq LIMIT max(?,(SELECT count(*) FROM inbox_events
+      WHERE scope_id=? AND run_id=? AND semantic_status='pending'))`)
+    .all(claim.scope.scope_ref, run, batch_size, claim.scope.scope_ref, run).map(row => pending_input.parse(row));
+  if (!pending.length) return { kind: "idle" };
+  const previous = prior && get_binding(claim, prior).input.active_input_ref;
+  const active = pending.find(row => row.id === previous)
+    ?? pending.find(row => row.kind === "user_message" || row.kind === "user_callback") ?? pending[0];
+  const input = parse_run_input(claim, { version: 1, kind: "run_input",
+    visible_input_refs: pending.map(row => row.id), active_input_ref: active?.id });
+  const boundary = start_step(db, run, "input_boundary", now);
+  const checkpoint = append_checkpoint(db, run, boundary, input, now);
+  const incorporate = db.prepare(`UPDATE inbox_events SET run_id=?,incorporated_at=?,incorporated_checkpoint_id=?
+    WHERE id=? AND scope_id=? AND run_id IS NULL AND semantic_status='pending'`);
+  for (const row of pending) {
+    if (row.run_id === null && incorporate.run(run, now, checkpoint, row.id, claim.scope.scope_ref).changes !== 1) {
+      throw new Error("Input incorporation failed");
+    }
+  }
+  const step = start_step(db, run, "model", now);
+  const call = model_call_ref.parse(randomUUID());
+  db.prepare(`INSERT INTO model_calls
+    (id,step_id,input_checkpoint_id,provider,model,request_json,status,schema_version,created_at)
+    VALUES (?,?,?,?,?,?,'running',1,?)`).run(call, step, checkpoint, model.provider, model.model, model.request_json, now);
+  return { kind: "model", model_call_ref: call, input_checkpoint_ref: checkpoint, step_ref: step, input, model };
+}
+
+function record_model_reply(db: DatabaseSync, claim: RunClaim, call: ModelCallRef, result: ModelReply): ToolBatch | null {
+  const now = verify_run_claim(db, claim);
+  const row = get_latest_model(db, claim.run_ref);
+  if (!row || row.model_call_ref !== call || row.step_status !== "running"
+      || (row.status !== "running" && row.status !== "response_lost")) throw new Error("Model request is not open");
+  const valid_json = db.prepare("SELECT json_valid(?) AS valid");
+  const tools = result.tools.map(tool => {
+    if (!valid_json.get(tool.args_json)?.valid) throw new Error("Invalid tool arguments");
+    const id = tool_call_ref.parse(randomUUID());
+    return { ...tool, tool_call_ref: id, host_call_id: id };
+  });
+  const updated = db.prepare(`UPDATE model_calls SET status='succeeded', response_json=?, finished_at=max(?,created_at)
+    WHERE id=? AND status IN ('running','response_lost')`).run(result.response_json, now, call);
+  const step = db.prepare(`UPDATE agent_steps SET tool_call_refs_json=?, status=?, finished_at=CASE WHEN ?=0
+    THEN max(?,created_at) END WHERE id=? AND status='running'`).run(JSON.stringify(tools),
+      tools.length ? "running" : "succeeded", tools.length, now, row.step_ref);
+  if (updated.changes !== 1 || step.changes !== 1) throw new Error("Model reply lost its step");
+  append_checkpoint(db, claim.run_ref, row.step_ref, {
+    version: 1, kind: "model_result", last: "model_result", model_call_ref: call, tools,
+  }, now);
+  if (!tools.length) return null;
+  return { ...get_binding(claim, row), kind: "tools", response_json: result.response_json,
+    tools: tools.map(tool => ({ ...tool, status: "unregistered" })) };
+}
+
+function record_step_completion(db: DatabaseSync, { claim, model_call_ref: call }: z.infer<typeof binding>): "completed" | "unfinished" {
+  const now = verify_run_claim(db, claim);
+  const row = get_latest_model(db, claim.run_ref);
+  if (!row || row.model_call_ref !== call || row.status !== "succeeded") throw new Error("Missing saved model reply");
+  if (row.step_status === "succeeded") return "completed";
+  const batch = get_tool_batch(db, claim, row);
+  if (batch.tools.some(tool => tool.status !== "succeeded" && tool.status !== "failed")) return "unfinished";
+  append_checkpoint(db, claim.run_ref, row.step_ref, {
+    version: 1, kind: "tool_result", last: "tool_result", model_call_ref: call,
+    completed_tool_result: batch.tools.map(({ tool_call_ref, tool_use_id, status }) => ({ tool_call_ref, tool_use_id, status })),
+  }, now);
+  const step = db.prepare(`UPDATE agent_steps SET status='succeeded', finished_at=max(?,created_at)
+    WHERE id=? AND status='running'`).run(now, row.step_ref);
+  if (step.changes !== 1) throw new Error("Tool batch lost its step");
+  return "completed";
+}
+
+export const step_operations = {
+  prepare_run_step: define_operation("write", request, prepare_run_step),
+  record_model_reply: define_operation("write", binding.extend({ reply }),
+    (db, args) => record_model_reply(db, args.claim, args.model_call_ref, args.reply)),
+  record_step_completion: define_operation("write", binding, record_step_completion),
+};
+
+export async function advance_run(db: Database, claim: RunClaim, stepper: RunStepper): Promise<FinalizeOutcome> {
+  const step = await db.execute("prepare_run_step", { claim, model: stepper.model, batch_size: stepper.batch_size });
+  if (step.kind === "blocked") return "unfinished";
+  if (step.kind === "idle") return db.execute("finalize_run_if_idle", claim);
+  let batch: ToolBatch | null;
+  if (step.kind === "tools") batch = step;
+  else {
+    const result = step.kind === "model" ? await stepper.request_model(claim, step) : await stepper.resume_model(claim, step);
+    if (!result) return "unfinished";
+    batch = await db.execute("record_model_reply", { claim, model_call_ref: step.model_call_ref, reply: result });
+  }
+  if (batch) {
+    if (batch.tools.some(tool => tool.status !== "succeeded" && tool.status !== "failed")) {
+      await stepper.resume_tools(claim, batch);
+    }
+    const saved = await db.execute("record_step_completion", { claim, model_call_ref: batch.model_call_ref });
+    if (saved === "unfinished") return saved;
+  }
+  return db.execute("finalize_run_if_idle", claim);
+}

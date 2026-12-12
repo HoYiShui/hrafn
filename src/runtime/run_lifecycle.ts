@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { parse_claim_generation, parse_timestamp_ms } from "../contracts/parsers.js";
 import type {
-  ClaimGeneration, ConversationScopeRef, RunRef, SessionRef, TimestampMs,
+  ClaimGeneration, ConversationScopeRef, ModelCallRef, RunRef, SessionRef, TimestampMs,
 } from "../contracts/protocols.js";
 import { define_operation } from "../store/db-operation.js";
 
@@ -83,13 +83,32 @@ function claim_scope_work(db: DatabaseSync, request: RunWorker & { scope_ref: st
   return claim;
 }
 
+export function has_approval_barrier(db: DatabaseSync, claim: RunClaim, call: ModelCallRef): boolean {
+  verify_run_claim(db, claim);
+  if (claim.scope.kind !== "session") return true;
+  return !db.prepare(`SELECT 1 FROM model_calls m JOIN agent_steps s ON s.id=m.step_id
+    JOIN checkpoints c ON c.id=m.input_checkpoint_id
+    JOIN inbox_events active ON active.id=json_extract(c.state_json,'$.active_input_ref') AND active.run_id=s.run_id
+    WHERE m.id=? AND s.run_id=? AND m.status='succeeded' AND s.status='running'
+      AND active.kind IN ('user_message','user_callback') AND active.semantic_status='pending'
+      AND active.principal_json IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM inbox_events e WHERE e.scope_id=active.scope_id AND e.kind='user_message'
+        AND e.semantic_status IN ('pending','needs_clarification') AND (e.seq<active.seq OR NOT EXISTS (
+          SELECT 1 FROM json_each(c.state_json,'$.visible_input_refs') v WHERE v.value=e.id)))`)
+    .get(call, claim.run_ref);
+}
+
 export function has_unfinished_steps(db: DatabaseSync, run: RunRef): boolean {
-  return !!db.prepare(`SELECT 1 FROM agent_steps s WHERE s.run_id=? AND (
-    s.status<>'succeeded' OR EXISTS (SELECT 1 FROM model_calls m WHERE m.step_id=s.id AND m.status<>'succeeded')
+  return !!db.prepare(`SELECT 1 FROM agent_steps s LEFT JOIN model_calls m ON m.step_id=s.id
+    WHERE s.run_id=? AND (s.status<>'succeeded' OR m.status<>'succeeded'
+    OR (s.kind='model' AND (m.id IS NULL OR NOT EXISTS (
+      SELECT 1 FROM checkpoints c WHERE c.run_id=s.run_id AND c.step_id=s.id AND c.schema_version=1
+        AND json_extract(c.state_json,'$.model_call_ref')=m.id AND json_extract(c.state_json,'$.kind')=
+          CASE WHEN json_array_length(s.tool_call_refs_json)>0 THEN 'tool_result' ELSE 'model_result' END)))
     OR EXISTS (SELECT 1 FROM tool_calls t WHERE t.step_id=s.id AND t.status IN ('running','response_lost'))
-    OR EXISTS (SELECT 1 FROM json_each(s.tool_call_refs_json) ref WHERE NOT EXISTS (
-      SELECT 1 FROM tool_calls t WHERE t.step_id=s.id AND t.id=json_extract(ref.value,'$.tool_call_ref')
-        AND t.status IN ('succeeded','failed')))) LIMIT 1`).get(run);
+    OR EXISTS (SELECT 1 FROM json_each(s.tool_call_refs_json) ref WHERE ref.type<>'object' OR NOT EXISTS (
+      SELECT 1 FROM tool_calls t WHERE t.step_id=s.id AND t.model_call_id=m.id
+        AND t.id=json_extract(ref.value,'$.tool_call_ref') AND t.status IN ('succeeded','failed')))) LIMIT 1`).get(run);
 }
 
 function finalize_run_if_idle(db: DatabaseSync, claim: RunClaim): FinalizeOutcome {
