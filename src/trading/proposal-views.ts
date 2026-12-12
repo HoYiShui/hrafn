@@ -81,14 +81,29 @@ export function record_proposal_decision(db: DatabaseSync, input: SessionInput, 
   item_refs.forEach((item_ref, ordinal) => add.run(decision_ref, view_ref, item_ref, proposal_ref, session_ref, ordinal, item_refs.length));
 }
 
+const order_view_choices = z.object({ actionable_item_refs: z.array(z.uuid()).optional() });
+
+export function get_actionable_order_item_refs(display: unknown) {
+  return order_view_choices.parse(display).actionable_item_refs;
+}
+
+function get_actionable_order_labels(db: DatabaseSync, session_ref: string, view_ref: string) {
+  const view = get_proposal_view(db, session_ref, view_ref);
+  if (!view) return;
+  const refs = get_actionable_order_item_refs(view.display);
+  return refs && view.items.flatMap(({ item_ref }, index) => refs.includes(item_ref) ? [String(index + 1)] : []);
+}
+
 export function enqueue_proposal_message(db: DatabaseSync, input: SessionInput, destination: object, key: string,
   text: string, view_ref?: string, order_labels?: readonly string[]) {
   const http = "channel" in destination && destination.channel === "http";
   const id = randomUUID();
   const { scope_ref, now } = input;
+  const actionable_order_labels = view_ref && order_labels ? get_actionable_order_labels(db, input.session_ref, view_ref) : undefined;
+  const content = { text, session_view: view_ref, order_labels, actionable_order_labels };
   db.prepare(`INSERT INTO outbox_messages (id,scope_id,view_id,dedupe_key,target_snapshot_json,content_json,
     schema_version,status,next_attempt_at,created_at,finished_at,delivery_result_json) VALUES (?,?,?,?,?,?,1,?,?,?,?,?)`)
-    .run(id, scope_ref, view_ref ?? null, key, JSON.stringify(destination), JSON.stringify({ text, session_view: view_ref, order_labels }),
+    .run(id, scope_ref, view_ref ?? null, key, JSON.stringify(destination), JSON.stringify(content),
       http ? "sent" : "queued", now, now, http ? now : null, http ? JSON.stringify({ kind: "api_available" }) : null);
   return id;
 }

@@ -155,7 +155,8 @@ test("retained decisions keep their members and basis without offering another a
   const read = await f.app.api(`/v1/sessions/${f.session}/views/${next.approve.args.view_ref}`);
   assert.equal(read.status, 200);
   const view = z.object({ items: z.array(z.object({ item_ref: ref, status: z.string() })),
-    calculation_basis: z.object({ items: z.array(z.record(z.string(), z.unknown())) }) }).parse(await read.json());
+    actionable_item_refs: z.array(ref), calculation_basis: z.object({ items: z.array(z.record(z.string(), z.unknown())) }) }).parse(await read.json());
+  assert.deepEqual(view.actionable_item_refs, [available]);
   await t.test("retained members copy exactly their original sealed basis", () => {
     const old_read = f.db.prepare("SELECT calculation_basis_json FROM proposal_views WHERE id=?").get(original.approve.args.view_ref);
     const old = z.object({ items: z.array(z.record(z.string(), z.unknown())) })
@@ -172,14 +173,18 @@ test("retained decisions keep their members and basis without offering another a
   });
   const keyboard = z.object({ inline_keyboard: z.array(z.array(z.object({ callback_data: z.string() }))) });
   async function delivery(view_ref: string) {
-    const sent = f.db.prepare("SELECT result_remote_message_id remote FROM outbox_messages WHERE view_id=? AND status='sent'");
+    const sent = f.db.prepare("SELECT result_remote_message_id remote,content_json FROM outbox_messages WHERE view_id=? AND status='sent'");
     await wait_for_for_tests(() => typeof sent.get(view_ref)?.remote === "string", 10_000);
-    const message = Number(sent.get(view_ref)?.remote);
-    return { message, args: tg.messages.get(message) };
+    const row = sent.get(view_ref);
+    const message = Number(row?.remote);
+    const selection = z.object({ order_labels: z.array(z.string()), actionable_order_labels: z.array(z.string()) })
+      .parse(JSON.parse(z.string().parse(row?.content_json)));
+    return { message, args: tg.messages.get(message), selection };
   }
   const view_ref = next.approve.args.view_ref;
   await t.test("Telegram gives only the actionable original ordinal a confirmation button", async () => {
-    const { message, args } = await delivery(view_ref);
+    const { message, args, selection } = await delivery(view_ref);
+    assert.deepEqual(selection, { order_labels: ["1", "2", "3"], actionable_order_labels: ["3"] });
     const approve = keyboard.parse(args?.reply_markup).inline_keyboard.flat()
       .map(button => button.callback_data).filter(data => data.startsWith("session:approve:"));
     assert.deepEqual(approve, [`session:approve:${view_ref}:3`]);
@@ -192,7 +197,8 @@ test("retained decisions keep their members and basis without offering another a
   });
   await t.test("a history-only revision delivers without a keyboard", async () => {
     const history = publication.parse(await f.remove(next, [rejected, deferred], available));
-    const { args } = await delivery(history.approve.args.view_ref);
+    const { args, selection } = await delivery(history.approve.args.view_ref);
+    assert.deepEqual(selection, { order_labels: ["1", "2"], actionable_order_labels: [] });
     assert.ok(args);
     assert.equal(args.reply_markup, undefined);
     assert.doesNotMatch(history.text, /\/choose approve|确认只登记/u);

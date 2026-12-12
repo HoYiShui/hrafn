@@ -103,8 +103,9 @@ export function apply_order_tool(db: DatabaseSync, origin: SessionOrigin, reques
   if (request.tool_name === "create_proposal") {
     const result = present_order_proposal(db, input, request.args.items.map(item => item.intent));
     if (result.state !== "presented") return null;
-    return { ...result, closures: [], message_ref: record_order_tool_message(db, origin, request, result.text,
-      result.approve.args.view_ref, result.approve.args.item_refs) };
+    const { actionable_item_refs: _actionable_item_refs, ...display } = result;
+    return { ...display, closures: [], message_ref: record_order_tool_message(db, origin, request, display.text,
+      display.approve.args.view_ref, display.approve.args.item_refs) };
   }
   const { args } = request;
   if (!is_order_view_referenced(original, args.expected_view_ref)) return null;
@@ -115,7 +116,8 @@ export function apply_order_tool(db: DatabaseSync, origin: SessionOrigin, reques
     : { ...group, new_items: group.new_items.map(item => item.intent) });
   const result = replace_order_proposal_items(db, input, { ...args, replacements });
   if (result.state !== "presented") return null;
-  const { view_ref, item_refs } = result.approve.args;
+  const { actionable_item_refs: _actionable_item_refs, ...display } = result;
+  const { view_ref, item_refs } = display.approve.args;
   const resolution = { kind: "business_effect", tool_call_ref: request.host.tool_call_ref,
     proposal_ref: result.proposal_ref, view_ref, affected_item_refs };
   const close = db.prepare(`UPDATE inbox_events SET semantic_status='resolved',needs_clarification=0,resolved_by_event_id=?,
@@ -125,5 +127,5 @@ export function apply_order_tool(db: DatabaseSync, origin: SessionOrigin, reques
     if (changed.changes !== 1) throw new Error("Proposal clarification changed");
     return { clarification_ref, resolved_by_input_ref: input.input_ref };
   });
-  return { ...result, closures, message_ref: record_order_tool_message(db, origin, request, result.text, view_ref, item_refs) };
+  return { ...display, closures, message_ref: record_order_tool_message(db, origin, request, display.text, view_ref, item_refs) };
 }
