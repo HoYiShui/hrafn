@@ -214,35 +214,99 @@ test("paged CLI reconstructs a long Session through retry, append, correction, a
   t.diagnostic(JSON.stringify({ inputs: 56, discussion_records: 112, full_bytes, page_bytes, read_ms: Math.round(read_ms), unexpected_errors: 0 }));
 });
 
+function insert_summary(db: DatabaseSync, session_ref: string, text: string) {
+  const id = randomUUID();
+  db.prepare(`INSERT INTO context_records
+    (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
+    VALUES (?,'summary',?,'{}','synthetic',1,?,1,?)`)
+    .run(id, session_ref, JSON.stringify({ text }), Date.now());
+  return id;
+}
+
+test("CLI returns a fitting terminal page even when its first record cannot carry a cursor", { timeout: 20_000 }, async t => {
+  const f = await create_core_fixture_for_tests(t);
+  await f.start();
+  const { path, session_ref } = await create_session(f, "A");
+  using db = new DatabaseSync(f.db, { timeout: 1000 });
+  const large = insert_summary(db, session_ref, "界".repeat(349_273));
+  const small = insert_summary(db, session_ref, "x");
+  const full = await f.api(path);
+  assert.equal(full.status, 200);
+  const expected = history.parse(await full.json());
+  assert.equal(expected.events.length, 1);
+  assert.deepEqual(expected.context.records.map(row => row.record_ref), [large, small]);
+  const creation = await read_page(f, session_ref, 1);
+  assert.deepEqual(creation.data.events, expected.events);
+  assert.deepEqual(creation.data.context.records, []);
+  const cursor = z.string().parse(creation.data.next_cursor);
+
+  await t.test("limit 1 reports how to retry when the cursor cannot fit", async () => {
+    const result = await f.cli(["session", session_ref, "--limit", "1", "--cursor", cursor]);
+    const hint = assert_cli_error(result, 12, "SESSION_HISTORY_ITEM_TOO_LARGE") ?? "";
+    assert.match(hint, /larger --limit.*same cursor/);
+    assert.match(hint, /authenticated GET \/v1\/sessions\/<session_ref> without query parameters/);
+  });
+
+  for (const limit of [2, 100]) {
+    await t.test(`limit ${limit} returns both terminal records`, async () => {
+      const tail = await read_page(f, session_ref, limit, cursor);
+      assert.equal(tail.bytes, 1_048_526);
+      assert.equal(tail.data.next_cursor, null);
+      const joined = history.parse(creation.data);
+      append_page(joined, tail.data);
+      assert.deepEqual(joined, expected);
+    });
+  }
+});
+
+test("CLI falls back across collections when limit or bytes prevent a terminal page", { timeout: 20_000 }, async t => {
+  const f = await create_core_fixture_for_tests(t);
+  await f.start();
+  const { path, session_ref } = await create_session(f, "合成大记录");
+  using db = new DatabaseSync(f.db, { timeout: 1000 });
+  insert_summary(db, session_ref, "界".repeat(349_220));
+  insert_summary(db, session_ref, "x");
+  const full = await f.api(path);
+  assert.equal(full.status, 200);
+  const expected = history.parse(await full.json());
+  const creation = await read_page(f, session_ref, 1);
+  const first_record = { ...creation.data, context: { records: expected.context.records.slice(0, 1), links: [] } };
+  const json_bytes = (value: object) => Buffer.byteLength(`${JSON.stringify(value)}\n`);
+  assert.ok(json_bytes({ ...first_record, next_cursor: null }) <= response_limit);
+  assert.ok(json_bytes(first_record) > response_limit);
+  assert.ok(json_bytes({ ...first_record, context: expected.context, next_cursor: null }) > response_limit);
+  for (const limit of [2, 100]) {
+    const prefix = await read_page(f, session_ref, limit);
+    assert.deepEqual(prefix.data, creation.data);
+    const tail = await read_page(f, session_ref, 2, z.string().parse(prefix.data.next_cursor));
+    assert.equal(tail.data.next_cursor, null);
+    const joined = history.parse(prefix.data);
+    append_page(joined, tail.data);
+    assert.deepEqual(joined, expected);
+  }
+});
+
 test("page bytes include multibyte content and report an indivisible item with a recovery path", { timeout: 20_000 }, async t => {
   const f = await create_core_fixture_for_tests(t);
   await f.start();
   const { path, session_ref } = await create_session(f, "合成大记录");
   using db = new DatabaseSync(f.db, { timeout: 1000 });
-  const insert = db.prepare(`INSERT INTO context_records
-    (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
-    VALUES (?,'summary',?,'{}','synthetic',1,?,1,?)`);
-  const record = (text: string) => {
-    const id = randomUUID();
-    insert.run(id, session_ref, JSON.stringify({ text }), Date.now());
-    return id;
-  };
-  const a = record("界".repeat(190_000));
-  const b = record("😀".repeat(140_000));
+  const a = insert_summary(db, session_ref, "界".repeat(190_000));
+  const b = insert_summary(db, session_ref, "😀".repeat(140_000));
   const first = await read_page(f, session_ref, 100);
   assert.deepEqual(first.data.context.records.map(row => row.record_ref), [a]);
   const next = await read_page(f, session_ref, 100, z.string().parse(first.data.next_cursor));
   assert.deepEqual(next.data.context.records.map(row => row.record_ref), [b]);
   assert.equal(next.data.next_cursor, null);
 
-  const huge = record("界".repeat(350_000));
+  const huge = insert_summary(db, session_ref, "界".repeat(350_000));
   const prefix = await read_page(f, session_ref, 100);
   const middle = await read_page(f, session_ref, 100, z.string().parse(prefix.data.next_cursor));
   const cursor = z.string().parse(middle.data.next_cursor);
   const rejected = await f.api(page_path(path, 1, cursor));
   assert.equal(rejected.status, 413);
   assert.deepEqual(await rejected.json(), { schema_version: 1, error: { code: "SESSION_HISTORY_ITEM_TOO_LARGE" } });
-  const cli = await f.cli(["session", session_ref, "--limit", "1", "--cursor", cursor]);
+  const cli = await f.cli(["session", session_ref, "--limit", "100", "--cursor", cursor]);
   assert.match(assert_cli_error(cli, 12, "SESSION_HISTORY_ITEM_TOO_LARGE") ?? "", /authenticated GET/);
   const full = await f.api(path);
   assert.equal(full.status, 200);
