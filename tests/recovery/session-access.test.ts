@@ -7,8 +7,8 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import type { ToolBatch } from "../../src/agent/loop.js";
-import { parse_session_reply } from "../../src/contracts/conversation.js";
-import type { RunClaim } from "../../src/runtime/run_lifecycle.js";
+import { parse_session_reply, session_batch_limit } from "../../src/contracts/conversation.js";
+import { has_approval_barrier, type RunClaim } from "../../src/runtime/run_lifecycle.js";
 import { run_transaction } from "../../src/store/db-connection.js";
 import { database_operations } from "../../src/store/db-operations.js";
 import { session_operations } from "../../src/tool_runtime/session.js";
@@ -74,8 +74,8 @@ function setup_for_tests(t: TestContext, path?: string) {
   function prepare(claim: RunClaim, grant = access(claim)) {
     return execute(operations.prepare_run_step, { claim, model: { provider: "anthropic", model: "synthetic", access: grant } });
   }
-  function reply(claim: RunClaim, content: object[]) {
-    const step = prepare(claim);
+  function reply(claim: RunClaim, content: object[], server = core) {
+    const step = prepare(claim, access(claim, server));
     assert.equal(step.kind, "model");
     const response_json = JSON.stringify({ model: "synthetic", role: "assistant", type: "message", id: randomUUID(),
       usage: { input_tokens: 5, output_tokens: 8 }, stop_reason: "tool_use", content });
@@ -106,9 +106,93 @@ function setup_for_tests(t: TestContext, path?: string) {
       assert.equal(db.prepare(`SELECT count(*) n FROM ${table}`).get()?.n, 0);
     }
   }
+  function complete_single_tool(claim: RunClaim, batch: ToolBatch, server = core) {
+    assert.equal(commit(register(claim, batch, 0, server), server).outcome.kind, "accepted");
+    assert.equal(complete(claim, batch), "completed");
+  }
+  const finalize = (claim: RunClaim) => execute(operations.finalize_run_if_idle, claim);
   return { db, claim, channels, access, interrupt_access, prepare, reply, register, commit, complete, send, result, withdraw,
-    post, approve, assert_stopped };
+    post, approve, assert_stopped, complete_single_tool, finalize };
 }
+
+test("Session defers restored earlier text until the active sender finishes across claims", t => {
+  const app = setup_for_tests(t);
+  const a = app.send(first, "earlier private request");
+  const b = app.send(second, private_text);
+  const only_b = app.channels([second]);
+  const old = app.claim();
+  const batch = app.reply(old, [read], only_b);
+  assert.deepEqual(batch.input.visible_input_refs, [b]);
+  app.complete_single_tool(old, batch, only_b);
+
+  const expire = app.db.prepare("UPDATE agent_runs SET lease_expires_at=? WHERE id=?");
+  expire.run(Date.now(), old.run_ref);
+  const renewed = app.claim();
+  const next = app.reply(renewed, [disposition]);
+  assert.equal(next.input.active_input_ref, b);
+  assert.deepEqual(next.input.visible_input_refs, [b]);
+  assert.equal(has_approval_barrier(app.db, renewed, next.model_call_ref), true);
+  assert.equal(app.db.prepare("SELECT run_id FROM inbox_events WHERE id=?").get(a)?.run_id, null);
+  for (const row of app.db.prepare("SELECT request_json FROM model_calls").all()) {
+    assert.doesNotMatch(String(row.request_json), /earlier private request/);
+  }
+
+  // Revoking the deferred sender again must not revoke B's saved tool batch.
+  expire.run(Date.now(), renewed.run_ref);
+  const claim = app.claim();
+  assert.equal(claim.run_ref, old.run_ref);
+  assert.equal(claim.claim_generation, old.claim_generation + 2);
+  const resumed = app.prepare(claim, app.access(claim, only_b));
+  assert.deepEqual(resumed, next);
+  app.complete_single_tool(claim, next, only_b);
+  assert.equal(app.finalize(claim), "continue");
+  assert.equal(app.post(app.approve).reason, "pending_text");
+
+  const only_a = app.channels([first]);
+  const earlier = app.reply(claim, [disposition], only_a);
+  assert.equal(earlier.input.active_input_ref, a);
+  assert.deepEqual(earlier.input.visible_input_refs, [a]);
+  assert.equal(has_approval_barrier(app.db, claim, earlier.model_call_ref), false);
+  app.complete_single_tool(claim, earlier, only_a);
+  assert.equal(app.prepare(claim).kind, "idle");
+  assert.equal(app.finalize(claim), "succeeded");
+  assert.deepEqual(app.db.prepare("SELECT input_id FROM tool_calls ORDER BY rowid").all().map(row => row.input_id), [b, b, a]);
+  assert.equal(app.result(a)?.state, "reply");
+  assert.equal(app.result(b)?.state, "reply");
+});
+
+test("Session admits later feedback even with a full batch of deferred predecessors", t => {
+  const app = setup_for_tests(t);
+  const earlier = Array.from({ length: session_batch_limit - 1 }, () => app.send(first, "unread text"));
+  const b = app.send(second, "read context");
+  const only_b = app.channels([second]);
+  const claim = app.claim();
+  app.complete_single_tool(claim, app.reply(claim, [read], only_b), only_b);
+  const stale = app.access(claim, only_b);
+  earlier.push(app.send(first, "another unread message"));
+  const follow_up = app.send(second, "follow-up");
+  assert.equal(app.prepare(claim, stale).kind, "reauthorize");
+  const finish = app.reply(claim, [disposition], only_b);
+  assert.deepEqual(finish.input.visible_input_refs, [b, follow_up]);
+  app.complete_single_tool(claim, finish, only_b);
+
+  const read_again = app.reply(claim, [read], only_b);
+  assert.equal(read_again.input.active_input_ref, follow_up);
+  app.complete_single_tool(claim, read_again, only_b);
+  const late = app.send(second, "new feedback");
+  const next = app.reply(claim, [disposition]);
+  assert.equal(next.input.active_input_ref, follow_up);
+  assert.deepEqual(next.input.visible_input_refs, [follow_up, late]);
+  app.complete_single_tool(claim, next);
+
+  for (const ref of [...earlier, late]) {
+    const batch = app.reply(claim, [disposition]);
+    assert.equal(batch.input.active_input_ref, ref);
+    assert.ok(batch.input.visible_input_refs.length <= session_batch_limit);
+    app.complete_single_tool(claim, batch);
+  }
+  assert.equal(app.finalize(claim), "succeeded");
+});
 
 for (const follower of [false, true]) {
   test(`Session revocation after registration leaves explicit recovery for ${follower ? "both senders" : "the sender"}`, t => {
