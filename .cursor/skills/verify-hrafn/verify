@@ -11,6 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { reserve_port_for_tests, wait_for_for_tests } from "../../../tests/scenarios/core-fixture.ts";
+import { verify_session } from "./session.mjs";
 
 const root = resolve(import.meta.dirname, "../../..");
 const mode = process.argv[2] ?? "all";
@@ -167,7 +168,7 @@ async function run_cli(args, { env, input = "", exit = 0, code, private_values =
   assert.deepEqual(JSON.parse(result.stderr), { schema_version: 1, error: { code } });
 }
 
-async function verify_core(dir, { drive = false } = {}) {
+async function verify_core(dir, { drive = false, drive_session = false, pin = false } = {}) {
   const port = await reserve_port_for_tests();
   const db = join(dir, "isolated.sqlite");
   const token = randomUUID();
@@ -177,7 +178,7 @@ async function verify_core(dir, { drive = false } = {}) {
   const request_id = randomUUID();
   const session_request_id = randomUUID();
   const env = {
-    HOME: dir, TMPDIR: dir, TSX_DISABLE_CACHE: "1",
+    HOME: dir, TMPDIR: tmp, TSX_DISABLE_CACHE: "1",
     HRAFN_DB_PATH: db, API_PORT: String(port), API_AUTH_TOKEN: token,
   };
   let running;
@@ -220,6 +221,16 @@ async function verify_core(dir, { drive = false } = {}) {
     await cli(["health"], { auth: "", exit: 7, code: "API_CONFIG" });
     await cli(["health"], { auth: wrong_token, exit: 8, code: "UNAUTHORIZED" });
     console.log("health exit=0 core=ready telegram=disabled outbox=0 missing_token_exit=7 wrong_token_exit=8");
+    if (drive_session) {
+      await verify_session(cli, db);
+      return;
+    }
+    if (drive || pin) {
+      await cli(["health-pin", "--request-id", randomUUID(), "--revision", "0", "--enabled", "true", "--chat-id=-123"],
+        { exit: 9, code: "NOT_FOUND" });
+      assert.deepEqual(await cli(["health"]), health);
+      console.log("health-pin telegram=disabled exit=9 code=NOT_FOUND pin=absent outbox=0");
+    }
     if (!drive) return;
 
     const send = ["send", "--request-id", request_id];
@@ -332,7 +343,7 @@ async function verify_core(dir, { drive = false } = {}) {
 }
 
 async function verify_mark_at(dir) {
-  const env = { HOME: dir, TMPDIR: dir, TSX_DISABLE_CACHE: "1" };
+  const env = { HOME: dir, TMPDIR: tmp, TSX_DISABLE_CACHE: "1" };
   const input = readFileSync(join(root, "tests/contracts/mark-replay.json"), "utf8");
   const mark = ["mark-at", "1769649900000"];
   const result = await run_cli(mark, { env, input });
@@ -354,7 +365,7 @@ async function verify_mark_at(dir) {
 }
 
 async function run_replay(dir, {
-  name, suite, fixtures = [], scratch_dir = dirname(core_fixture), prefix = ".core-", expected, filter = false, timeout_ms,
+  name, suite, fixtures = [], expected, filter = false, timeout_ms,
 }) {
   // Fixtures create scratch beside their source files. Copy them into this run's workspace.
   const workspace = join(dir, name);
@@ -366,13 +377,16 @@ async function run_replay(dir, {
   for (const entry of ["src", "node_modules", "package.json", "tsconfig.json"]) {
     symlinkSync(join(root, entry), join(workspace, entry));
   }
+  const fixture_entries = () => readdirSync(workspace, { recursive: true, withFileTypes: true })
+    .map((entry) => join(entry.parentPath, entry.name)).sort();
+  const before = fixture_entries();
   const result = await run_process_bounded([
     "--test", "--test-reporter=tap",
     ...(filter ? [`--test-name-pattern=^(?:${expected.map((title) => RegExp.escape(title)).join("|")})$`] : []), suite,
   ], {
     cwd: workspace,
     env: {
-      PATH: process.env.PATH, HOME: dir, TMPDIR: dir,
+      PATH: process.env.PATH, HOME: dir, TMPDIR: tmp,
       COREPACK_HOME: process.env.COREPACK_HOME ?? join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), "node/corepack"),
       COREPACK_ENABLE_NETWORK: "0", TSX_DISABLE_CACHE: "1",
     },
@@ -386,12 +400,12 @@ async function run_replay(dir, {
   }
   const passed = [...result.stdout.matchAll(/^ok \d+ - (.+)$/gm)].map(([, title]) => title);
   assert.deepEqual(passed.sort(), [...expected].sort());
-  assert.ok(!readdirSync(join(workspace, scratch_dir)).some((entry) => entry.startsWith(prefix)));
+  assert.deepEqual(fixture_entries(), before);
   console.log(`${name} replay_pass=${passed.length} skipped=0 cancelled=0 cleanup=ok`);
 }
 
 const replays = [
-  { name: "inspect", suite: "tests/cli/inspect.test.ts", scratch_dir: "tests/cli", prefix: ".inspect-",
+  { name: "inspect", suite: "tests/cli/inspect.test.ts",
     expected: inspect_tests, timeout_ms: 120_000 },
   { name: "health-pin", suite: "tests/scenarios/core-telegram.test.ts", fixtures: telegram_fixtures,
     expected: [pin_test], filter: true, timeout_ms: 25_000 },
@@ -412,17 +426,25 @@ const replays = [
     expected: mark_tests, timeout_ms: 25_000 },
 ];
 
-if (process.argv.length > 3 || !["all", "doctor", "inspect", "health-pin"].includes(mode)) {
-  console.error("用法：verify [all|doctor|inspect|health-pin]");
+if (process.argv.length > 3 || !["all", "doctor", "inspect", "health-pin", "session"].includes(mode)) {
+  console.error("用法：verify [all|doctor|inspect|health-pin|session]");
   process.exit(2);
 }
 
 const dir = mkdtempSync(join(import.meta.dirname, ".run-"));
 process.on("SIGTERM", interrupt);
 process.on("SIGINT", interrupt);
-let stage = mode === "all" ? "core" : "doctor";
+const tmp = join(dir, "tmp");
+let stage = mode === "all" ? "core" : mode;
 try {
-  await verify_core(dir, { drive: mode === "all" });
+  mkdirSync(tmp);
+  await verify_core(dir, { drive: mode === "all", drive_session: mode === "session", pin: mode === "health-pin" });
+  if (mode === "all") {
+    stage = "session";
+    const session_dir = join(dir, "session");
+    mkdirSync(session_dir);
+    await verify_core(session_dir, { drive_session: true });
+  }
   if (mode === "all") {
     stage = "mark-at-cli";
     await verify_mark_at(dir);
@@ -434,17 +456,24 @@ try {
   }
 } catch (error) {
   if (!shutdown.signal.aborted) {
-    const line = /^\s+at .*\/verify:(\d+):\d+\)?$/m.exec(error?.stack ?? "")?.[1];
-    console.error(`阶段失败：${stage}${line ? `（verify 第 ${line} 行）` : ""}`);
+    const location = /^\s+at .*\/(verify|session\.mjs):(\d+):\d+\)?$/m.exec(error?.stack ?? "");
+    console.error(`阶段失败：${stage}${location ? `（${location[1]} 第 ${location[2]} 行）` : ""}`);
     process.exitCode = 1;
   }
 } finally {
   try {
     const stopped = await Promise.allSettled([...children].map((proc) => proc.stop()));
-    rmSync(dir, { recursive: true, force: true });
+    let tmp_entries;
+    try {
+      tmp_entries = readdirSync(tmp).length;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
     assert.ok(!existsSync(dir));
     assert.ok(stopped.every((result) => result.status === "fulfilled"));
+    console.log(`tmpdir entries=${tmp_entries}`);
     console.log("scratch cleanup=ok");
+    if (tmp_entries !== 0 && !shutdown.signal.aborted) process.exitCode = 1;
   } catch {
     console.error("临时资源清理失败");
     if (!shutdown.signal.aborted) process.exitCode = 1;
