@@ -14,7 +14,9 @@ Success prints one JSON object to stdout. It includes status counts and recent d
 
 `inspect` copies the main file and any WAL from read-only file descriptors. SQLite recovers the WAL and runs the read transaction in a private temporary directory. The command needs temporary disk space for the copy and SQLite's sidecars. It removes the directory on success and handled errors. Abrupt termination can leave a private `hrafn-inspect-*` directory in the system temporary directory.
 
-A live WAL database must have both its WAL and shared-memory files. A change during copying, a nonempty rollback journal, or multiple hard links to any database file causes exit `4`. If the source keeps changing, try again when the writer is idle or inspect a SQLite backup.
+A live WAL database must have both its WAL and shared-memory files. `inspect` reads the two 48-byte WAL-index headers in the shared-memory file before and after copying. The headers must agree, pass SQLite's header checksum, and use WAL-index format 3007000 in the host's byte order. SQLite rebuilds the WAL index from the copy. The recovered last committed frame must match the source, including the WAL salts and frame checksum when there is a committed frame. An empty WAL is valid when both indexes show zero committed frames. SQLite recovery excludes uncommitted and stale tail frames. [SQLite WAL-index format](https://sqlite.org/walformat.html#the_wal_index_header)
+
+A missing or inconsistent WAL index, a file change during copying, a nonempty rollback journal, or multiple hard links to a database file causes exit `4`. If the source keeps changing, try again when the writer is idle or inspect a SQLite backup.
 
 | Exit | Meaning |
 | --- | --- |

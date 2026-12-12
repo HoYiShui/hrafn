@@ -2,7 +2,7 @@ import {
   closeSync, constants, fstatSync, lstatSync, mkdtempDisposableSync, openSync, readSync, realpathSync, writeFileSync,
   type BigIntStats,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { endianness, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -119,13 +119,60 @@ function is_file_unchanged(before: BigIntStats | undefined, after: BigIntStats |
     before.size === after.size && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs;
 }
 
+function open_snapshot_file(path: string) {
+  if (constants.O_NOFOLLOW === undefined || constants.O_NONBLOCK === undefined) {
+    throw new Error("Safe file open flags unavailable");
+  }
+  return openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+}
+
+// https://sqlite.org/walformat.html#the_wal_index_header
+const wal_index_header_size = 48;
+const wal_index_version = 3_007_000;
+const wal_index_commit_offset = 13; // Checksum byte order, page size, mxFrame, nPage, frame checksum, salt.
+const wal_index_frame_offset = 16;
+const wal_index_checksum_offset = 40;
+const wal_index_read_word = endianness() === "LE" ? "readUInt32LE" : "readUInt32BE";
+
+function read_wal_index_header({ path, stat }: ReturnType<typeof get_file_status>) {
+  if (!stat?.isFile() || stat.nlink !== 1n) return undefined;
+  const fd = open_snapshot_file(path);
+  try {
+    if (!is_file_unchanged(stat, fstatSync(fd, { bigint: true }))) return undefined;
+    const headers = Buffer.alloc(wal_index_header_size * 2);
+    if (readSync(fd, headers, 0, headers.length, 0) !== headers.length ||
+      !is_file_unchanged(stat, fstatSync(fd, { bigint: true }))) return undefined;
+
+    const header = headers.subarray(0, wal_index_header_size);
+    if (!header.equals(headers.subarray(wal_index_header_size)) || header[12] !== 1 ||
+      header[wal_index_read_word](0) !== wal_index_version) return undefined;
+
+    let first = 0;
+    let second = 0;
+    for (let offset = 0; offset < wal_index_checksum_offset; offset += 8) {
+      first = (first + header[wal_index_read_word](offset) + second) >>> 0;
+      second = (second + header[wal_index_read_word](offset + 4) + first) >>> 0;
+    }
+    if (first !== header[wal_index_read_word](wal_index_checksum_offset) ||
+      second !== header[wal_index_read_word](wal_index_checksum_offset + 4)) return undefined;
+    return header;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function has_matching_wal_commit(source: Buffer, recovered: Buffer) {
+  const frame = source[wal_index_read_word](wal_index_frame_offset);
+  if (frame === 0) return recovered[wal_index_read_word](wal_index_frame_offset) === 0;
+  return source.subarray(wal_index_commit_offset, wal_index_checksum_offset)
+    .equals(recovered.subarray(wal_index_commit_offset, wal_index_checksum_offset));
+}
+
 function copy_snapshot_file(path: string, status: BigIntStats, destination: string) {
   const size = Number(status.size);
-  if (!Number.isSafeInteger(size) || constants.O_NOFOLLOW === undefined || constants.O_NONBLOCK === undefined) {
-    return false;
-  }
+  if (!Number.isSafeInteger(size)) return false;
 
-  const source = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const source = open_snapshot_file(path);
   try {
     if (!is_file_unchanged(status, fstatSync(source, { bigint: true }))) return false;
 
@@ -148,11 +195,6 @@ function copy_snapshot_file(path: string, status: BigIntStats, destination: stri
 }
 
 function read_database_snapshot(db: DatabaseSync, options: InspectOptions) {
-  db.exec("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY; BEGIN");
-  if (db.prepare("PRAGMA main.user_version").get()?.user_version !== supported_database_version) {
-    return { kind: "unsupported_database_version" } as const;
-  }
-
   const tables = db.prepare("SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'table' AND strict = 1").all();
   const required_tables = ["conversation_scopes", inbox.table, runs.table, jobs.table, outbox.table];
   if (!required_tables.every((name) => tables.some((table) => table.name === name))) {
@@ -193,15 +235,31 @@ export function inspect_database(options: InspectOptions) {
     if ((wal.stat === undefined) !== (shm.stat === undefined) || (journal.stat && journal.stat.size !== 0n) ||
       files.some(({ stat }) => stat && (!stat.isFile() || stat.nlink !== 1n))) return snapshot_unavailable;
 
+    const source_header = shm.stat && read_wal_index_header(shm);
+    if (shm.stat && !source_header) return snapshot_unavailable;
+
     using directory = mkdtempDisposableSync(resolve(tmpdir(), "hrafn-inspect-"));
     const snapshot = join(directory.path, "snapshot.sqlite");
     if (!copy_snapshot_file(source.path, source.stat, snapshot) ||
       (wal.stat && !copy_snapshot_file(wal.path, wal.stat, snapshot + "-wal"))) return snapshot_unavailable;
 
+    // mmap updates to the committed header may not change SHM file timestamps.
+    if (source_header) {
+      const after = read_wal_index_header(shm);
+      if (!after || !source_header.equals(after)) return snapshot_unavailable;
+    }
     if (files.some((file) => !is_file_unchanged(file.stat, get_file_status(file.path).stat))) return snapshot_unavailable;
 
     try {
       using db = new DatabaseSync(snapshot, { readOnly: true });
+      db.exec("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF; PRAGMA temp_store = MEMORY; BEGIN");
+      const version = db.prepare("PRAGMA main.user_version").get()?.user_version;
+      if (source_header) {
+        // The first database read has let SQLite rebuild the private wal-index.
+        const recovered = read_wal_index_header(get_file_status(snapshot + "-shm"));
+        if (!recovered || !has_matching_wal_commit(source_header, recovered)) return snapshot_unavailable;
+      }
+      if (version !== supported_database_version) return { kind: "unsupported_database_version" } as const;
       return read_database_snapshot(db, options);
     } catch {
       return wal.stat ? snapshot_unavailable : database_unavailable;

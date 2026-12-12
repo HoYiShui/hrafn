@@ -193,6 +193,12 @@ test("inspect returns bounded redacted diagnostics and leaves checkpointed WAL d
   assert.deepEqual(snapshot_files_for_tests(data), before);
 });
 
+function prepare_inbox_insert_for_tests(db: DatabaseSync) {
+  return db.prepare(`INSERT INTO inbox_events (id, scope_id, source, source_event_id, kind, seq,
+    payload_json, schema_version, received_at, semantic_status)
+    VALUES (?, 'general-scope', 'fixture', ?, 'system', ?, '{}', 1, ?, 'pending')`);
+}
+
 test("inspect sees committed WAL data and leaves the live database and both sidecars unchanged", (t) => {
   const { home, data } = create_sandbox_for_tests(t);
   const path = join(data, `${private_text}-active.sqlite`);
@@ -200,14 +206,15 @@ test("inspect sees committed WAL data and leaves the live database and both side
   const checkpointed = readFileSync(path);
   using writer = new DatabaseSync(path);
   writer.exec("PRAGMA wal_autocheckpoint = 0");
-  const insert = writer.prepare(`INSERT INTO inbox_events (id, scope_id, source, source_event_id, kind, seq,
-    payload_json, schema_version, received_at, semantic_status)
-    VALUES (?, 'general-scope', 'fixture', ?, 'system', ?, '{}', 1, ?, 'pending')`);
+  const insert = prepare_inbox_insert_for_tests(writer);
   insert.run("wal-event", "wal-event", 3, 8);
   insert.run("latest-wal-event", "latest-wal-event", 4, 9);
-  writer.exec("BEGIN IMMEDIATE");
+  const committed_size = statSync(path + "-wal").size;
+  writer.exec("PRAGMA cache_size = 1; BEGIN IMMEDIATE");
   insert.run("uncommitted", "uncommitted", 5, 10);
-  assert.ok(statSync(path + "-wal").size > 0);
+  writer.exec(`CREATE TABLE fixture_spill(payload BLOB) STRICT;
+    INSERT INTO fixture_spill VALUES (zeroblob(65536))`);
+  assert.ok(statSync(path + "-wal").size > committed_size);
   assert.deepEqual(readFileSync(path), checkpointed);
   const alias = join(home, "alias.sqlite");
   symlinkSync(path, alias);
@@ -224,6 +231,100 @@ test("inspect sees committed WAL data and leaves the live database and both side
   });
   assert.deepEqual(snapshot_files_for_tests(data), before);
   writer.exec("ROLLBACK");
+});
+
+test("inspect rejects a WAL that loses a committed transaction during recovery", (t) => {
+  const { home, data } = create_sandbox_for_tests(t);
+  const path = join(data, `${private_text}-corrupt-wal.sqlite`);
+  {
+    using db = new DatabaseSync(path);
+    db.exec(schema);
+    db.exec("INSERT INTO conversation_scopes VALUES ('general-scope', 'general', NULL, 1)");
+  }
+  using writer = new DatabaseSync(path);
+  writer.exec("PRAGMA wal_autocheckpoint = 0");
+  const insert = prepare_inbox_insert_for_tests(writer);
+  insert.run("first", "first", 1, 1);
+  writer.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  insert.run("second", "second", 2, 2);
+  const wal = readFileSync(path + "-wal");
+  wal.writeUInt8(wal.readUInt8(48) ^ 1, 48);
+  writeFileSync(path + "-wal", wal);
+  assert.equal(writer.prepare("SELECT count(*) AS total FROM inbox_events").get()?.total, 2);
+  const before = snapshot_files_for_tests(data);
+
+  const result = run_cli_for_tests(home, "inspect", "--db", path);
+  assert.equal(result.status, 4, result.stdout || result.stderr);
+  assert_cli_error_for_tests(result, 4, "DATABASE_SNAPSHOT_UNAVAILABLE");
+  assert.deepEqual(snapshot_files_for_tests(data), before);
+});
+
+test("inspect accepts checkpointed, reused, and empty WALs", (t) => {
+  const { home, data } = create_sandbox_for_tests(t);
+  const path = join(data, "checkpoint.sqlite");
+  seed_database_for_tests(path);
+  using writer = new DatabaseSync(path);
+  writer.exec(`PRAGMA wal_autocheckpoint = 0; BEGIN IMMEDIATE;
+    CREATE TABLE fixture_pages(payload BLOB) STRICT;
+    INSERT INTO fixture_pages VALUES (zeroblob(65536)); COMMIT`);
+  const insert = prepare_inbox_insert_for_tests(writer);
+  insert.run("first", "first", 3, 8);
+
+  function assert_inbox_total_for_tests(total: number) {
+    const before = snapshot_files_for_tests(data);
+    const result = run_cli_for_tests(home, "inspect", "--db", path);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, "");
+    assert.partialDeepStrictEqual(JSON.parse(result.stdout), { inbox: { counts: { total } } });
+    assert.deepEqual(snapshot_files_for_tests(data), before);
+  }
+
+  const wal = path + "-wal";
+  const original = readFileSync(wal);
+  const checkpoint = writer.prepare("PRAGMA wal_checkpoint(PASSIVE)").get();
+  assert.ok(typeof checkpoint?.log === "number" && checkpoint.log > 0);
+  assert.equal(checkpoint.checkpointed, checkpoint.log);
+  assert.deepEqual(readFileSync(wal), original);
+  assert_inbox_total_for_tests(4);
+
+  insert.run("second", "second", 4, 9);
+  const reused = readFileSync(wal);
+  assert.equal(reused.length, original.length);
+  assert.notDeepEqual(reused.subarray(16, 24), original.subarray(16, 24));
+  assert.deepEqual(reused.subarray(-4096), original.subarray(-4096));
+  assert_inbox_total_for_tests(5);
+
+  writer.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  assert.equal(statSync(wal).size, 0);
+  assert_inbox_total_for_tests(5);
+});
+
+test("inspect rejects a recovered commit with the same frame boundary and different checksums", (t) => {
+  const { home, data } = create_sandbox_for_tests(t);
+  const path = join(data, "source.sqlite");
+  const variant = join(data, "variant.sqlite");
+  seed_database_for_tests(path);
+  using writer = new DatabaseSync(path);
+  writer.exec("PRAGMA wal_autocheckpoint = 0");
+  const insert = prepare_inbox_insert_for_tests(writer);
+  insert.run("first", "first", 3, 8);
+  copyFileSync(path, variant);
+  copyFileSync(path + "-wal", variant + "-wal");
+  using variant_writer = new DatabaseSync(variant);
+  variant_writer.exec("PRAGMA wal_autocheckpoint = 0");
+  insert.run("second", "second", 4, 9);
+  prepare_inbox_insert_for_tests(variant_writer).run("second", "second", 4, 10);
+
+  const source_header = readFileSync(path + "-shm");
+  const variant_header = readFileSync(variant + "-shm");
+  assert.deepEqual(source_header.subarray(16, 24), variant_header.subarray(16, 24));
+  assert.deepEqual(source_header.subarray(32, 40), variant_header.subarray(32, 40));
+  assert.notDeepEqual(source_header.subarray(24, 32), variant_header.subarray(24, 32));
+  copyFileSync(variant + "-wal", path + "-wal");
+  const before = snapshot_files_for_tests(data);
+
+  assert_cli_error_for_tests(run_cli_for_tests(home, "inspect", "--db", path), 4, "DATABASE_SNAPSHOT_UNAVAILABLE");
+  assert.deepEqual(snapshot_files_for_tests(data), before);
 });
 
 test("inspect rejects both names of a hard-linked database with committed WAL data", (t) => {
@@ -309,6 +410,57 @@ test("inspect rejects a snapshot when a writer commits during the copy", (t) => 
   assert_cli_error_for_tests(run_cli_with_preload_for_tests(home, path, preload), 4, "DATABASE_SNAPSHOT_UNAVAILABLE");
   assert.deepEqual(readdirSync(data), ["source.sqlite"]);
   assert.equal(run_cli_for_tests(home, "inspect", "--db", path).status, 0);
+});
+
+test("inspect rejects different valid SHM headers sampled across the copy", (t) => {
+  const { home, data } = create_sandbox_for_tests(t);
+  const path = join(data, "source.sqlite");
+  seed_database_for_tests(path);
+  const preload = `
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { DatabaseSync } from 'node:sqlite';
+    const path = process.argv.at(-1);
+    const writer = new DatabaseSync(path);
+    writer.exec('PRAGMA wal_autocheckpoint = 0; PRAGMA user_version = 1');
+    const earlier = fs.readFileSync(path + '-shm').subarray(0, 96);
+    writer.exec('PRAGMA user_version = 1');
+    const shm = fs.statSync(path + '-shm');
+    assert.notDeepEqual(fs.readFileSync(path + '-shm').subarray(0, 96), earlier);
+    process.on('exit', () => writer.close());
+    const read = fs.readSync;
+    let header_reads = 0;
+    fs.readSync = (fd, buffer, ...args) => {
+      const length = read(fd, buffer, ...args);
+      const file = fs.fstatSync(fd);
+      if (file.dev === shm.dev && file.ino === shm.ino && ++header_reads === 2) {
+        earlier.copy(buffer);
+        fs.readSync = read;
+        syncBuiltinESMExports();
+      }
+      return length;
+    };
+    syncBuiltinESMExports();
+  `;
+  assert_cli_error_for_tests(run_cli_with_preload_for_tests(home, path, preload), 4, "DATABASE_SNAPSHOT_UNAVAILABLE");
+  assert.deepEqual(readdirSync(data), ["source.sqlite"]);
+});
+
+test("inspect rejects an invalid SHM header checksum even when both copies agree", (t) => {
+  const { home, data } = create_sandbox_for_tests(t);
+  const path = join(data, "source.sqlite");
+  seed_database_for_tests(path);
+  using writer = new DatabaseSync(path);
+  writer.exec("PRAGMA user_version = 1");
+  const shm = readFileSync(path + "-shm");
+  shm.writeUInt8(shm.readUInt8(40) ^ 1, 40);
+  shm.writeUInt8(shm.readUInt8(88) ^ 1, 88);
+  writeFileSync(path + "-shm", shm);
+  const before = snapshot_files_for_tests(data);
+
+  assert_cli_error_for_tests(run_cli_for_tests(home, "inspect", "--db", path), 4, "DATABASE_SNAPSHOT_UNAVAILABLE");
+  assert.deepEqual(snapshot_files_for_tests(data), before);
 });
 
 test("inspect rejects version zero and unknown versions, including committed WAL changes", (t) => {
