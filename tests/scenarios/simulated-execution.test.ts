@@ -6,7 +6,8 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { create_core_fixture_for_tests, run_entry_for_tests } from "./core-fixture.js";
-import { create_reader_for_tests, create_simulator_for_tests, type Submission } from "./simulator/fixture.js";
+import { create_reader_for_tests, create_sender_for_tests, create_simulator_for_tests, SimulatorHttpError,
+  type Submission } from "./simulator/fixture.js";
 import { order_ref, stored_fill } from "./simulator/protocol.js";
 
 const account = "demo-empty";
@@ -35,6 +36,17 @@ async function wait_for_evidence<T>(label: string, read: () => T | Promise<T>, s
     assert.ok(performance.now() < deadline, `${label} timed out. Last observation: ${JSON.stringify(value)}`);
     await delay(20);
   }
+}
+
+async function wait_for_role_evidence<T>(proc: RoleProcess, label: string,
+  read: () => T | Promise<T>, satisfies: (value: T) => boolean, timeout_ms = 30_000) {
+  return wait_for_evidence(label, async () => {
+    if (proc.child.exitCode !== null || proc.child.signalCode !== null) {
+      const result = await proc.finished;
+      assert.fail(`${label}: role exited (${result.status ?? result.signal}): ${result.stderr}`);
+    }
+    return read();
+  }, satisfies, timeout_ms);
 }
 
 async function stop_role_for_tests(proc: RoleProcess, signal: "SIGTERM" | "SIGKILL" = "SIGTERM") {
@@ -67,20 +79,17 @@ async function start_execution_for_tests(t: TestContext, fault: Submission["faul
   const sender = { HRAFN_SIM_SEND_PORT: String(send_access.port), HRAFN_SIM_SEND_TOKEN: send_access.token,
     HRAFN_SIM_FAULT: fault, HRAFN_SIM_FILL_QUANTITIES: fill_quantities };
   const reader = { HRAFN_SIM_READ_PORT: String(read_access.port), HRAFN_SIM_READ_TOKEN: read_access.token };
-  async function start_core() {
-    const proc = track(app.launch(sender, entry));
-    await Promise.race([
-      wait_for_evidence("core readiness", () => proc.stdout, output => output.includes('"kind":"core_ready"')),
-      proc.finished.then(result => assert.fail(`core exited before readiness (${result.status}): ${result.stderr}`)),
-    ]);
+  async function start_core(enable_sender = true) {
+    const proc = track(app.launch(enable_sender ? sender : {}, entry));
+    await wait_for_role_evidence(proc, "core readiness", () => proc.stdout, output => output.includes('"kind":"core_ready"'), 15_000);
     return proc;
   }
-  function start_reconciler() {
+  function start_reconciler(authorized = true) {
     return track(run_entry_for_tests("src/bootstrap/main.ts", ["--roles=reconciler"], {
-      HRAFN_DB_PATH: app.db, HOME: dirname(app.db), ...reader,
+      HRAFN_DB_PATH: app.db, HOME: dirname(app.db), ...(authorized ? reader : sender),
     }));
   }
-  return { app, simulator, read: create_reader_for_tests(read_access), start_core, start_reconciler };
+  return { app, simulator, send_access, read_access, read: create_reader_for_tests(read_access), start_core, start_reconciler };
 }
 
 async function post_session(app: App, session: string, body: object, id: string = randomUUID()) {
@@ -170,6 +179,10 @@ function assert_reconciled_orders(db: DatabaseSync, session: ExecutionSession, i
     assert.equal(row.status, "succeeded");
     assert.equal(row.reconciliation_outcome, "succeeded");
   }
+  assert_reconciled_facts(db, session, ledger);
+}
+
+function assert_reconciled_facts(db: DatabaseSync, session: ExecutionSession, ledger: Ledger) {
   const orders = db.prepare(`SELECT a.client_order_id,o.account_id,o.origin_session_id,o.exchange_order_id,o.status,o.quantity,
     o.filled_quantity,o.attribution_source FROM orders o LEFT JOIN order_attempts a ON o.attempt_id=a.id
     ORDER BY a.client_order_id`).all();
@@ -188,15 +201,43 @@ function assert_reconciled_orders(db: DatabaseSync, session: ExecutionSession, i
 function get_counts(db: DatabaseSync) {
   return db.prepare(`SELECT (SELECT count(*) FROM orders) AS orders, (SELECT count(*) FROM fills) AS fills,
     (SELECT count(*) FROM jobs WHERE kind='reconcile_order' AND status='succeeded') AS reconciled,
+    (SELECT count(*) FROM jobs WHERE kind='reconcile_order' AND claim_generation>0 AND status<>'running') AS queried,
     (SELECT count(*) FROM jobs WHERE kind='submit_order' AND status IN ('queued','running')) AS pending_sends`).get();
 }
 
 async function wait_for_reconciliation(proc: RoleProcess, db: DatabaseSync, orders: number, fills: number) {
-  await Promise.race([
-    wait_for_evidence("reconciler cleared the backlog", () => get_counts(db), row =>
-      row?.orders === orders && row.fills === fills && row.reconciled === orders, 30_000),
-    proc.finished.then(result => assert.fail(`reconciler exited before clearing the backlog (${result.status}): ${result.stderr}`)),
-  ]);
+  await wait_for_role_evidence(proc, "reconciler cleared the backlog", () => get_counts(db), row =>
+    row?.orders === orders && row.fills === fills && row.reconciled === orders);
+}
+
+type Simulator = Awaited<ReturnType<typeof create_simulator_for_tests>>;
+
+async function wait_for_submissions_for_tests(simulator: Simulator, db: DatabaseSync, count: number) {
+  await wait_for_evidence("approved intents reached simulator", async () => ({
+    receipts: (await simulator.inspect()).receipts.length,
+    jobs: db.prepare(`SELECT status,error_json,count(*) AS count FROM jobs WHERE kind='submit_order'
+      GROUP BY status,error_json ORDER BY status`).all(),
+  }), row => row.receipts >= count);
+  const ledger = await simulator.inspect();
+  assert.equal(ledger.receipts.length, count);
+  assert.equal(ledger.submissions.length, count);
+  return ledger;
+}
+
+function get_submission_ref(ledger: Ledger) {
+  const [receipt] = ledger.receipts;
+  assert.ok(receipt);
+  const { account_id, client_order_id } = receipt.request;
+  return order_ref.parse({ account_id, client_order_id });
+}
+
+function get_terminal_reconciliation(db: DatabaseSync) {
+  return {
+    attempts: db.prepare("SELECT * FROM order_attempts ORDER BY id").all(),
+    orders: db.prepare("SELECT * FROM orders ORDER BY id").all(),
+    fills: db.prepare("SELECT * FROM fills ORDER BY id").all(),
+    jobs: db.prepare("SELECT * FROM jobs WHERE kind='reconcile_order' ORDER BY id").all(),
+  };
 }
 
 async function replay_lost_replies(t: TestContext, size: number) {
@@ -205,9 +246,7 @@ async function replay_lost_replies(t: TestContext, size: number) {
   using db = new DatabaseSync(f.app.db, { readOnly: true, timeout: 500 });
   const session = await create_execution_session(f.app);
   const items = await approve_orders(f.app, session, size);
-  await wait_for_evidence("approved intents reached simulator", async () => ({ receipts: (await f.simulator.inspect()).receipts.length,
-    attempts: list_attempts(db), jobs: db.prepare("SELECT status,error_json FROM jobs WHERE kind='submit_order'").all() }),
-  row => row.receipts >= size);
+  await wait_for_submissions_for_tests(f.simulator, db, size);
   await stop_role_for_tests(core, "SIGKILL");
   const hidden = await f.simulator.inspect();
   assert_original_attempts(db, session, items, hidden);
@@ -225,11 +264,10 @@ async function replay_lost_replies(t: TestContext, size: number) {
   }));
 
   const before_release = f.start_reconciler();
-  await Promise.race([
-    wait_for_evidence("offline reconciler verified the history gap", () => list_attempts(db),
-      rows => rows.every(row => row.reconciliation_outcome === "unknown"), 30_000),
-    before_release.finished.then(result => assert.fail(`reconciler exited before observing the gap (${result.status}): ${result.stderr}`)),
-  ]);
+  await wait_for_role_evidence(before_release, "offline reconciler verified the history gap", () => ({
+    queried: get_counts(db)?.queried,
+    unknown: list_attempts(db).filter(row => row.reconciliation_outcome === "unknown").length,
+  }), row => row.queried === size && row.unknown === size);
   assert.equal(get_counts(db)?.orders, 0);
   assert.equal(get_counts(db)?.fills, 0);
   assert.equal(get_counts(db)?.reconciled, 0);
@@ -253,12 +291,13 @@ async function replay_lost_replies(t: TestContext, size: number) {
   const drain_ms = performance.now() - started_at;
   assert_reconciled_orders(db, session, items, visible);
   await stop_role_for_tests(reconciler);
+  const terminal = get_terminal_reconciliation(db);
 
   const recovered = await f.start_core();
   await wait_for_evidence("restarted core settled sender work", () => get_counts(db), row => row?.pending_sends === 0, 30_000);
   await stop_role_for_tests(recovered);
   assert.deepEqual(await f.simulator.inspect(), visible);
-  assert_reconciled_orders(db, session, items, visible);
+  assert.deepEqual(get_terminal_reconciliation(db), terminal);
   const evidence = { intents: size, requests: visible.receipts.length, orders: visible.orders.length,
     fills: visible.fills.length, reconciler_start_to_drained_ms: Math.round(drain_ms) };
   t.diagnostic(JSON.stringify(evidence));
@@ -281,3 +320,174 @@ test("recover lost submission replies with core stopped and check no resend acro
     } }));
   }
 });
+
+test("requires separate simulator capabilities and leaves execution disabled without a sender", { timeout: 30_000 }, async t => {
+  const f = await start_execution_for_tests(t, "normal");
+  const denied = { account_id: `sim-${account}`, client_order_id: `synthetic-${randomUUID()}` };
+  const is_forbidden = (error: unknown) => error instanceof SimulatorHttpError && error.status === 403;
+  await assert.rejects(create_sender_for_tests({ ...f.send_access, token: f.read_access.token })
+    .submit_order({ ...denied, quantity, fault: "normal" }), is_forbidden);
+  await assert.rejects(create_reader_for_tests({ ...f.read_access, token: f.send_access.token })
+    .get_history(denied), is_forbidden);
+  const core = await f.start_core(false);
+  const session = await create_execution_session(f.app);
+  await approve_orders(f.app, session, 1);
+  await stop_role_for_tests(core);
+  using db = new DatabaseSync(f.app.db, { readOnly: true, timeout: 500 });
+  const rejected = f.start_reconciler(false);
+  const result = await rejected.finished;
+  assert.notEqual(result.status, 0);
+  assert.equal(result.signal, null);
+  assert.match(result.stderr, /HRAFN_SIM_READ|query authorization|read capability/i);
+  assert.equal(get_counts(db)?.pending_sends, 1);
+  assert.deepEqual(list_attempts(db), []);
+  assert.deepEqual(await f.simulator.inspect(), { receipts: [], submissions: [], orders: [], fills: [] });
+});
+
+test("unbind an in-flight sender and reconcile late acceptance to its original Session and binding", { timeout: 90_000 }, async t => {
+  const f = await start_execution_for_tests(t, "defer_acceptance");
+  const core = await f.start_core();
+  using db = new DatabaseSync(f.app.db, { readOnly: true, timeout: 500 });
+  const original = await create_execution_session(f.app);
+  record_execution_observation_for_tests(f.app, original);
+  const stale = await present_order(f.app, original);
+  const unbind = display.parse(await post_session(f.app, original.session_ref, {
+    kind: "account_unbind", binding_ref: original.binding_ref,
+  }));
+  const items = await approve_orders(f.app, original, 1);
+  const pending = await wait_for_submissions_for_tests(f.simulator, db, 1);
+  const ref = get_submission_ref(pending);
+  assert_original_attempts(db, original, items, pending);
+  assert.equal(pending.receipts[0]?.peer_closed_at_ms, null);
+  assert.deepEqual(pending.orders, []);
+
+  const closing = await post_session(f.app, original.session_ref, unbind.approve);
+  assert.equal(closing.state, "closing", JSON.stringify(closing));
+  const stopped = await wait_for_evidence("in-flight request disconnected after unbind", () => f.simulator.inspect(),
+    ledger => ledger.receipts[0]?.peer_closed_at_ms != null);
+  assert.deepEqual(stopped.orders, []);
+  assert.deepEqual(stopped.submissions, pending.submissions);
+  const released = await wait_for_evidence("core recorded sender exit and released the old binding", () => db.prepare(`SELECT
+    b.status,b.closing_at,s.kind AS stopped_kind,r.kind AS release_kind,r.parent_id AS release_parent,s.id AS stopped_id,
+    json_extract(s.content_json,'$.remaining') AS remaining, json_extract(s.scope_json,'$.generation') AS stopped_generation
+    FROM account_bindings b LEFT JOIN context_records s ON s.id=b.sender_stopped_record_id
+    LEFT JOIN context_records r ON r.id=b.release_record_id WHERE b.id=?`).get(original.binding_ref),
+  row => row?.status === "closed");
+  assert.equal(released?.stopped_kind, "sender_stopped");
+  assert.equal(released?.release_kind, "binding_release");
+  assert.equal(released?.release_parent, released?.stopped_id);
+  assert.equal(released?.remaining, 0);
+  assert.equal(released?.stopped_generation, original.generation);
+  assert.ok(z.int().parse(stopped.receipts[0]?.peer_closed_at_ms) >= z.int().parse(released?.closing_at));
+
+  const rebound = await create_execution_session(f.app);
+  assert.notEqual(rebound.session_ref, original.session_ref);
+  assert.notEqual(rebound.binding_ref, original.binding_ref);
+  assert.equal(rebound.generation, original.generation + 1);
+  const refused = await post_session(f.app, original.session_ref, stale.approve);
+  assert.equal(refused.state, "refused", JSON.stringify(refused));
+  await stop_role_for_tests(core);
+  assert.equal((await f.read.get_history(ref)).kind, "unknown");
+
+  await f.simulator.release(ref);
+  const accepted = await f.simulator.inspect();
+  assert.deepEqual(accepted.receipts, stopped.receipts);
+  assert.deepEqual(accepted.submissions, pending.submissions);
+  assert.equal(accepted.orders.length, 1);
+  assert.equal(accepted.orders[0]?.status, "open");
+  assert.equal(accepted.orders[0]?.cumulative_filled, "0");
+  assert.deepEqual(accepted.fills, []);
+  const reconciler = f.start_reconciler();
+  await wait_for_order_facts_for_tests(reconciler, db, accepted);
+  assert_reconciled_orders(db, original, items, accepted);
+  await stop_role_for_tests(reconciler);
+  assert.deepEqual(await f.simulator.inspect(), accepted);
+});
+
+async function wait_for_order_facts_for_tests(proc: RoleProcess, db: DatabaseSync, ledger: Ledger) {
+  const [order] = ledger.orders;
+  assert.ok(order);
+  await wait_for_role_evidence(proc, `reconciler recorded ${order.status} with ${ledger.fills.length} fills`, () => ({
+    order: db.prepare("SELECT status,filled_quantity FROM orders WHERE exchange_order_id=?").get(String(order.order_id)),
+    counts: get_counts(db),
+  }), row => row.order?.status === order.status && row.order.filled_quantity === order.cumulative_filled
+    && row.counts?.orders === ledger.orders.length && row.counts.fills === ledger.fills.length);
+}
+
+for (const fault of ["partial_fill", "fail_protection"] satisfies Submission["fault"][]) {
+  test(`reconcile ${fault} without replacing the parent order`, { timeout: 180_000 }, async t => {
+    const f = await start_execution_for_tests(t, fault, "0.002,0.003");
+    const core = await f.start_core();
+    using db = new DatabaseSync(f.app.db, { readOnly: true, timeout: 500 });
+    const session = await create_execution_session(f.app);
+    const items = await approve_orders(f.app, session, 1);
+    const initial = await wait_for_submissions_for_tests(f.simulator, db, 1);
+    await stop_role_for_tests(core);
+    assert_original_attempts(db, session, items, initial);
+    assert.equal(initial.orders.length, 1);
+    assert.deepEqual(initial.fills.map(fill => fill.quantity).toSorted(), ["0.002", "0.003"]);
+    const ref = get_submission_ref(initial);
+    const history = await f.read.get_history(ref);
+    assert.equal(history.kind, "found");
+    assert.equal(history.order.quantity, quantity);
+    assert.equal(history.order.status, "partially_filled");
+    assert.equal(history.order.cumulative_filled, "0.005");
+    assert.equal(history.order.remaining_quantity, "0.005");
+    assert.equal(history.order.protection, fault === "fail_protection" ? "failed" : "not_requested");
+    assert.deepEqual(await f.read.get_open_order(ref), history.order);
+    const events = await f.read.list_events(ref);
+    const revisions = events.flatMap(event => event.kind === "order_snapshot" ? [event.revision] : []);
+    assert.ok(revisions.slice(1).some((revision, index) => revision < (revisions[index] ?? 0)));
+    const fill_events = events.flatMap(event => event.kind === "fill" ? [event.event_id] : []);
+    assert.equal(new Set(fill_events).size, initial.fills.length);
+    assert.ok(fill_events.length > initial.fills.length);
+
+    const reconciler = f.start_reconciler();
+    await wait_for_order_facts_for_tests(reconciler, db, initial);
+    assert_reconciled_facts(db, session, initial);
+
+    if (fault === "fail_protection") {
+      const notices = db.prepare(`SELECT e.payload_json AS body FROM inbox_events e
+        JOIN conversation_scopes c ON c.id=e.scope_id WHERE c.session_id=? AND e.kind IN ('order_update','system')
+        UNION ALL SELECT o.content_json AS body FROM outbox_messages o
+        JOIN conversation_scopes c ON c.id=o.scope_id WHERE c.session_id=?`);
+      await wait_for_role_evidence(reconciler, "original Session recorded a protection failure notice", () =>
+        notices.all(session.session_ref, session.session_ref).map(row => z.string().parse(row.body)), bodies =>
+        bodies.some(body => /protection.{0,100}fail|fail.{0,100}protection|保护.{0,40}(失败|未生效|不足)/is.test(body)));
+      await stop_role_for_tests(reconciler);
+      assert.deepEqual(await f.simulator.inspect(), initial);
+      assert_reconciled_facts(db, session, initial);
+      return;
+    }
+
+    assert.ok("fill_next" in f.simulator && typeof f.simulator.fill_next === "function"
+      && "cancel_remaining" in f.simulator && typeof f.simulator.cancel_remaining === "function",
+    "controlled fill and cancellation require the b70dc2c simulator fixture increment");
+    const next = { sequence: 3, quantity: "0.001" };
+    const third = await f.simulator.fill_next(ref, next);
+    assert.deepEqual(await f.simulator.fill_next(ref, next), third);
+    const advanced = await f.simulator.inspect();
+    assert.equal(advanced.orders[0]?.cumulative_filled, "0.006");
+    assert.equal(advanced.orders[0]?.remaining_quantity, "0.004");
+    await wait_for_order_facts_for_tests(reconciler, db, advanced);
+    assert_reconciled_facts(db, session, advanced);
+    await stop_role_for_tests(reconciler);
+
+    const cancelled = await f.simulator.cancel_remaining(ref);
+    assert.deepEqual(await f.simulator.cancel_remaining(ref), cancelled);
+    const final = await f.simulator.inspect();
+    assert.deepEqual(final.receipts, initial.receipts);
+    assert.deepEqual(final.submissions, initial.submissions);
+    assert.deepEqual(final.fills, advanced.fills);
+    assert.equal(final.fills.length, 3);
+    assert.equal(final.orders[0]?.status, "cancelled");
+    assert.equal(final.orders[0]?.cumulative_filled, "0.006");
+    assert.equal(final.orders[0]?.remaining_quantity, "0");
+    assert.equal(await f.read.get_open_order(ref), null);
+    const restarted = f.start_reconciler();
+    await wait_for_order_facts_for_tests(restarted, db, final);
+    assert_reconciled_orders(db, session, items, final);
+    await stop_role_for_tests(restarted);
+    assert.deepEqual(await f.simulator.inspect(), final);
+  });
+}
