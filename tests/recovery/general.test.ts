@@ -462,6 +462,37 @@ test("General history follows the authenticated user and chat across runs", asyn
   ]);
 });
 
+test("a lost third model attempt exhausts the saved budget before dispatch on restart", async t => {
+  const app = await create_general_for_tests(t, (n, res) => {
+    if (n < 3) res.writeHead(429).end("{}");
+    if (n > 3) return [text];
+  });
+  await app.start("core");
+  const agent = await app.start("agent", { LLM_TIMEOUT_MS: "10000" });
+  const original = await app.send("third-attempt");
+  const db = app.sql();
+  await wait_for_for_tests(() => app.requests.length === 3);
+  const child = execFileSync("pgrep", ["-P", String(agent.child.pid), "-f", "role-process[.]ts"], { encoding: "utf8" }).trim();
+  assert.match(child, /^\d+$/);
+  process.kill(Number(child), "SIGKILL");
+  assert.equal((await agent.finished).status, 1);
+  assert.equal(db.prepare("SELECT status FROM model_calls").get()?.status, "running");
+  db.exec("UPDATE agent_runs SET lease_expires_at=started_at+1 WHERE status='running'");
+  const next = await app.send("after-crash");
+  await app.start("agent");
+  await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM inbox_events WHERE id=? AND semantic_status='processed'").get(next));
+  const failures = db.prepare(`SELECT json_extract(state_json,'$.kind') AS kind FROM checkpoints
+    WHERE kind IN ('failed','response_lost') ORDER BY sequence`).all();
+  assert.deepEqual(failures.map(row => row.kind), ["failed", "failed", "response_lost"]);
+  assert.equal(app.requests.filter(request => JSON.stringify(request).includes(original)).length, 3);
+  assert.equal(app.requests.length, 4);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 1);
+  const failed = db.prepare(`SELECT e.semantic_status,r.status AS run,s.status AS step,m.status AS model,j.status AS job
+    FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id JOIN jobs j ON j.run_id=r.id
+    JOIN agent_steps s ON s.run_id=r.id JOIN model_calls m ON m.step_id=s.id WHERE e.id=?`).get(original);
+  assert.deepEqual({ ...failed }, { semantic_status: "pending", run: "failed", step: "failed", model: "response_lost", job: "dead_letter" });
+});
+
 for (const mode of ["step limit", "repeated failures"]) {
   test(`${mode} leaves the failed input unprocessed and lets the next input finish`, async t => {
     const limit = mode === "step limit" ? 12 : 3;
