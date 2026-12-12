@@ -121,14 +121,26 @@ function recover_receipts(db: DatabaseSync, work: Work, batch: ToolBatch, core_i
   return receipts;
 }
 
+function dismiss_watch_input_if_stale(db: DatabaseSync, work: Work, input_ref: string, now: number) {
+  // The Watch scanner only retires unincorporated events. Keep this Run's binding and delivery history.
+  const retired = db.prepare(`UPDATE inbox_events AS e SET semantic_status='processed',processed_at=max(received_at,?),
+      processing_json='{"kind":"inapplicable"}' WHERE e.id=? AND e.run_id=? AND e.scope_id=?
+      AND e.source='core:follow' AND e.kind='watch' AND e.semantic_status='pending' AND NOT (${current_follow_up})`)
+    .run(now, input_ref, work.run_ref, work.scope.scope_ref, now);
+  if (retired.changes) db.prepare(`UPDATE outbox_messages SET status='cancelled',finished_at=max(created_at,?)
+    WHERE scope_id=? AND dedupe_key=? AND status='queued'`).run(now, work.scope.scope_ref, `follow:${input_ref}`);
+}
+
 function get_session_access(db: DatabaseSync, args: z.infer<typeof access_request>) {
   const { work } = args;
   const { claim, now } = verify_work(db, work);
-  const prior = db.prepare(`SELECT c.state_json,m.id,m.status,s.status step_status FROM agent_steps s JOIN model_calls m ON m.step_id=s.id
-    JOIN checkpoints c ON c.id=m.input_checkpoint_id AND c.run_id=s.run_id WHERE s.run_id=?
-      AND m.provider='anthropic' ORDER BY c.sequence DESC LIMIT 1`).get(work.run_ref);
+  const prior = db.prepare(`SELECT c.state_json,m.id,m.status,s.status step_status,e.kind input_kind
+    FROM agent_steps s JOIN model_calls m ON m.step_id=s.id JOIN checkpoints c ON c.id=m.input_checkpoint_id AND c.run_id=s.run_id
+    LEFT JOIN inbox_events e ON e.id=json_extract(c.state_json,'$.active_input_ref')
+    WHERE s.run_id=? AND m.provider='anthropic' ORDER BY c.sequence DESC LIMIT 1`).get(work.run_ref);
   const snapshot = prior && z.object({ active_input_ref: z.uuid().nullable(), visible_input_refs: session_access.shape.visible_input_refs })
     .parse(JSON.parse(z.string().parse(prior.state_json)));
+  if (prior?.input_kind === "watch" && snapshot?.active_input_ref) dismiss_watch_input_if_stale(db, work, snapshot.active_input_ref, now);
   const access = { ...work, kind: "session_access", schema_version: 1 };
   if (prior?.step_status === "running" && snapshot) {
     const { active_input_ref: input_ref, visible_input_refs } = snapshot;
