@@ -384,6 +384,86 @@ for (const restart of ["core", "agent"]) {
   });
 }
 
+test("two 3450ms receipts fit separate leases and leave a single batch checkpoint", async t => {
+  const app = await create_general_for_tests(t, n => n === 1 ? [...reads.slice(0, 1), completion] : [text]);
+  await app.start("core");
+  const first = await app.send("slow");
+  const later = await app.send("after-slow");
+  const db = app.sql();
+  const calls: string[] = [];
+  const proxy = await app.proxy_tools(async (body, res) => {
+    const call = tool_request.parse(JSON.parse(body));
+    const response = await app.invoke(call);
+    const receipt = await response.text();
+    if (call.host.input_ref === first) {
+      calls.push(call.host.tool_call_ref);
+      assert.equal(response.status, 200);
+      if (calls.length <= 2) await setTimeout(3450);
+    }
+    res.writeHead(response.status).end(receipt);
+  });
+  await app.start("agent", { TOOL_RUNTIME_PORT: proxy, LLM_TIMEOUT_MS: "500" });
+  await wait_for_for_tests(() => !!db.prepare(`SELECT 1 FROM inbox_events e JOIN agent_runs r ON e.run_id=r.id
+    WHERE e.id=? AND r.status='succeeded'`).get(later), 14000);
+  const rows = db.prepare("SELECT id,claim_generation,status FROM tool_calls WHERE input_id=? ORDER BY rowid").all(first);
+  assert.deepEqual(calls, rows.map(row => row.id));
+  assert.deepEqual(rows.map(row => [row.claim_generation, row.status]), [[1, "succeeded"], [1, "succeeded"]]);
+  assert.equal(db.prepare("SELECT max(claim_generation) AS generation FROM agent_runs").get()?.generation, 1);
+  const saved = db.prepare(`SELECT json_array_length(state_json,'$.completed_tool_result') AS size FROM checkpoints
+    WHERE json_extract(state_json,'$.kind')='tool_result' ORDER BY sequence`).all();
+  assert.deepEqual(saved.map(row => row.size), [2, 1]);
+  assert.equal(app.requests.length, 2);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 2);
+});
+
+for (const cut of ["registered", "committed"]) {
+  test(`restart after the second tool is ${cut} resumes only missing results`, async t => {
+    const app = await create_general_for_tests(t, n => n === 1 ? [...reads.slice(0, 1), completion] : [text]);
+    await app.start("core");
+    const db = app.sql();
+    const calls: string[] = [];
+    let stopped = false;
+    let interrupted = false;
+    const proxy = await app.proxy_tools(async (body, res) => {
+      const call = tool_request.parse(JSON.parse(body));
+      const response = await app.invoke(call);
+      const receipt = await response.text();
+      if (call.host.input_ref === first) {
+        calls.push(call.host.tool_call_ref);
+        if (!stopped && call.tool_name === completion.name) {
+          assert.equal(response.status, cut === "registered" ? 503 : 200);
+          interrupted = true;
+          return;
+        }
+      }
+      res.writeHead(response.status).end(receipt);
+    });
+    const agent = await app.start("agent", { TOOL_RUNTIME_PORT: proxy });
+    if (cut === "registered") db.exec(`CREATE TRIGGER interrupt_completion BEFORE UPDATE OF result_json ON tool_calls
+      WHEN NEW.tool_name='record_general_input_processing' BEGIN SELECT RAISE(ABORT,'interrupt'); END`);
+    const first = await app.send("interrupted");
+    const later = await app.send("after-restart");
+    await wait_for_for_tests(() => interrupted);
+    await stop_for_tests(agent);
+    stopped = true;
+    const rows = db.prepare("SELECT id,status FROM tool_calls WHERE input_id=? ORDER BY rowid").all(first);
+    assert.deepEqual(rows.map(row => row.status), ["succeeded", cut === "registered" ? "running" : "succeeded"]);
+    assert.equal(db.prepare("SELECT run_id FROM inbox_events WHERE id=?").get(later)?.run_id, null);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM checkpoints WHERE json_extract(state_json,'$.kind')='tool_result'").get()?.n, 0);
+    if (cut === "registered") db.exec("DROP TRIGGER interrupt_completion");
+    db.exec("UPDATE agent_runs SET lease_expires_at=started_at+1 WHERE status='running'");
+    await app.start("agent", { TOOL_RUNTIME_PORT: proxy });
+    await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM agent_runs WHERE status='succeeded'").get());
+    assert.deepEqual(calls, cut === "registered" ? [rows[0]?.id, rows[1]?.id, rows[1]?.id] : rows.map(row => row.id));
+    const results = db.prepare("SELECT id,claim_generation FROM tool_calls WHERE input_id=? AND status='succeeded' ORDER BY rowid").all(first);
+    assert.deepEqual(results.map(row => row.id), rows.map(row => row.id));
+    assert.deepEqual(results.map(row => row.claim_generation), [1, cut === "registered" ? 2 : 1]);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM checkpoints WHERE json_array_length(state_json,'$.completed_tool_result')=2").get()?.n, 1);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 2);
+    assert.equal(app.requests.length, 2);
+  });
+}
+
 test("a failed result update rolls back the reply and input, then duplicate completions share one receipt", async t => {
   const app = await create_general_for_tests(t, () => [completion, { ...completion, id: "again" }]);
   await app.start("core");
