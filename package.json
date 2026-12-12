@@ -10,7 +10,7 @@
   "scripts": {
     "typecheck": "tsc --project tsconfig.json",
     "test": "pnpm run test:db && pnpm run test:bootstrap",
-    "test:db": "node --import tsx --test tests/db/schema.test.ts",
+    "test:db": "node --import tsx --test tests/db/schema.test.ts tests/db/worker.test.ts",
     "test:bootstrap": "node --import tsx --test tests/contracts/bootstrap.test.ts",
     "dev": "tsx src/bootstrap/main.ts",
     "start:core": "tsx src/bootstrap/main.ts --roles=core",

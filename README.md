@@ -33,7 +33,7 @@ mise exec -- pnpm install --frozen-lockfile
 mise exec -- pnpm check
 ```
 
-`pnpm typecheck` 检查源码、协议声明及类型正负样例，保留 NodeNext ESM、strict、exactOptionalPropertyTypes 与 noUncheckedIndexedAccess。`pnpm test:db` 执行原 37 个 SQLite 定向测试；`pnpm test:bootstrap` 单独验证 Zod 参数解析与 CLI。`pnpm check` 运行类型检查和这两组测试。tsx 只负责运行 TypeScript，不代替类型检查。
+`pnpm typecheck` 检查源码、协议声明及类型正负样例，保留 NodeNext ESM、strict、exactOptionalPropertyTypes 与 noUncheckedIndexedAccess。`pnpm test:db` 执行 SQLite schema、文件竞争和恢复测试。`pnpm test:bootstrap` 单独验证 Zod 参数解析与 CLI。`pnpm check` 运行类型检查和这两组测试。tsx 只负责运行 TypeScript，不代替类型检查。
 
 ## 入口骨架
 
@@ -54,7 +54,7 @@ mise exec -- pnpm start:reconciler
 ```text
 src/
   contracts/          protocols.ts：唯一纯类型与 declare 协议
-  store/              schema.sql：唯一 DDL；db.ts：未实现边界
+  store/              schema.sql：唯一 DDL；db.ts：SQLite 文件连接
   bootstrap/          main.ts、options.ts、core.ts、agent.ts、reconciler.ts
   runtime/            运行编排
   tool_runtime/       core 内受限工具
@@ -74,11 +74,11 @@ desktop/              未来独立 Rust + Ely / GPUI 工程说明
 ops/                  运维边界说明，引用根 .env.example
 tests/
   contracts/          类型正负例与 bootstrap 测试
-  db/                 原 37 个 SQL 测试及 helper
+  db/                 schema、SQLite Worker 和故障恢复测试
   recovery/           后续真实故障注入说明
   scenarios/          后续真实场景回放说明
 ```
 
-除启动参数 parser 外，角色、生产数据库边界和业务模块均未实现。`protocols.ts` 的 `parse_timestamp` 等仍是声明；Zod 没有补齐业务协议 parser。生产 SQLite 驱动、HTTP 框架、Decimal 与 SDK 仍待选。agent 可以有 LLM 配置但不能持交易所凭据；reconciler 只读交易所，但须通过业务接口写核对事实。runtime 负责编排，trading 和 delivery 保留各自职责。
+[SQLite 文件连接](src/store/README.md) 说明如何打开数据库、注册本地事务和恢复未知结果。角色、业务模块和业务协议 parser 仍待实现。HTTP 框架、Decimal 与 SDK 仍待选。agent 可以有 LLM 配置但不能持交易所凭据；reconciler 只读交易所，但须通过业务接口写核对事实。runtime 负责编排，trading 和 delivery 保留各自职责。
 
 持久化说明位于 `docs/PERSISTENCE.md`，旧图仅本地保留并忽略。SQL 与协议按原字节迁入 src，原 37 项验证仍对应既有 SHA，bootstrap 检查另计。恢复与场景目录尚无测试，U1–U12 是用户消息编号，不是独立验收用例。检查通过不等于真实模型、渠道或交易所接入验收。
