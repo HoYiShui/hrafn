@@ -1,6 +1,8 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import type { SessionRuntime } from "../../bootstrap/session-runtime.js";
 import { read_grant_confirmation } from "../../contracts/account-read.js";
+import { history_cursor_payload, session_history_cursor, session_history_limit } from "../../contracts/session-history.js";
 import { create_session, session_command } from "../../contracts/session.js";
 import { can_access_telegram, telegram_user_id, type TelegramAccess } from "../telegram/protocol.js";
 import type { TelegramPollStatus } from "../telegram/poll.js";
@@ -26,8 +28,39 @@ async function record_session_request(sessions: SessionRuntime, request: ApiRequ
   return { status: 200, body: JSON.parse(result.json).result };
 }
 
+function sign_history_cursor(payload: string, key: string) {
+  return createHmac("sha256", key).update("hrafn:session-history:").update(payload).digest("base64url");
+}
+
+function parse_history_cursor(cursor: string, session_ref: string, key: string) {
+  if (!session_history_cursor.safeParse(cursor).success) reject_http(400, "INVALID_CURSOR");
+  const [payload = "", signature = ""] = cursor.split(".");
+  if (!timingSafeEqual(Buffer.from(signature), Buffer.from(sign_history_cursor(payload, key)))) {
+    reject_http(400, "INVALID_CURSOR");
+  }
+  let raw: unknown;
+  try { raw = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")); }
+  catch { reject_http(400, "INVALID_CURSOR"); }
+  const parsed = history_cursor_payload.safeParse(raw);
+  if (!parsed.success || parsed.data.session_ref !== session_ref) reject_http(400, "INVALID_CURSOR");
+  return parsed.data;
+}
+
+async function get_session_history_page(sessions: SessionRuntime, request: ApiRequest, session_ref: string, key: string) {
+  const { search_params, signal } = request;
+  const limit = session_history_limit.safeParse(search_params.get("limit"));
+  const cursor_text = search_params.get("cursor");
+  if (!limit.success || search_params.size !== 1 + Number(cursor_text !== null)) reject_http(400, "INVALID_QUERY");
+  const cursor = cursor_text === null ? undefined : parse_history_cursor(cursor_text, session_ref, key);
+  const result = await sessions.history_page({ session_ref, limit: limit.data, cursor }, signal);
+  if (result.kind === "not_found") reject_http(404, "NOT_FOUND");
+  if (result.kind === "item_too_large") reject_http(413, "SESSION_HISTORY_ITEM_TOO_LARGE");
+  const next = result.body.next_cursor;
+  return { status: 200, body: { ...result.body, next_cursor: next ? `${next}.${sign_history_cursor(next, key)}` : null } };
+}
+
 export async function route_api_request(
-  db: Database, request: ApiRequest, poll: TelegramPollStatus, sessions: SessionRuntime, telegram?: TelegramAccess,
+  db: Database, request: ApiRequest, poll: TelegramPollStatus, sessions: SessionRuntime, cursor_key: string, telegram?: TelegramAccess,
 ): Promise<ApiResponse> {
   const { method, pathname, has_query, search_params, signal } = request;
   const account_read = /^\/v1\/accounts\/([^/]+)\/read-authorization$/.exec(pathname);
@@ -77,15 +110,16 @@ export async function route_api_request(
     if (!body) reject_http(404, "NOT_FOUND");
     return { status: 200, body };
   }
-  if (!has_query && pathname.startsWith("/v1/sessions/")) {
+  if (pathname.startsWith("/v1/sessions/")) {
     const parsed = z.uuid().safeParse(pathname.slice("/v1/sessions/".length));
     if (!parsed.success) reject_http(404, "NOT_FOUND");
     if (method === "GET") {
+      if (has_query) return get_session_history_page(sessions, request, parsed.data, cursor_key);
       const history = await sessions.history(parsed.data, signal);
       if (!history) reject_http(404, "NOT_FOUND");
       return { status: 200, body: history };
     }
-    if (method === "POST") {
+    if (method === "POST" && !has_query) {
       const command = session_command.safeParse(await request.read_json());
       if (!command.success) reject_http(400, "INVALID_SESSION_COMMAND");
       return record_session_request(sessions, request, { kind: "command", session_ref: parsed.data, command: command.data });
