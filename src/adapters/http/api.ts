@@ -34,6 +34,21 @@ export async function route_api_request(
     if (!args.success) reject_http(400, "INVALID_SESSION");
     return record_session_request(sessions, request, { kind: "create", args: args.data });
   }
+  const replay = /^\/v1\/sessions\/([^/]+)\/mark-replay(?:\/([^/]+))?$/.exec(pathname);
+  if (replay) {
+    const session = z.uuid().safeParse(replay[1]);
+    const record_ref = replay[2];
+    if (!session.success || (record_ref ? method !== "GET" || !z.uuid().safeParse(record_ref).success : method !== "POST")) {
+      reject_http(404, "NOT_FOUND");
+    }
+    const cutoff = search_params.get("as_of_ms");
+    if (search_params.size !== 1 || !cutoff || !/^[1-9]\d{12}$/.test(cutoff)) reject_http(400, "INVALID_QUERY");
+    const input = record_ref ? { record_ref } : { text: await request.read_json_text() };
+    const body = await sessions.get_mark_replay(session.data, Number(cutoff), input, signal);
+    if (body === "invalid") reject_http(400, "INVALID_REPLAY");
+    if (!body) reject_http(404, "NOT_FOUND");
+    return { status: 200, body };
+  }
   if (method === "GET" && pathname.startsWith("/v1/sessions/") && pathname.endsWith("/facts")) {
     const ref = z.uuid().safeParse(pathname.slice("/v1/sessions/".length, -"/facts".length));
     if (!ref.success) reject_http(404, "NOT_FOUND");

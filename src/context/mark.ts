@@ -12,7 +12,7 @@ const bar = z.strictObject({ symbol, interval: z.enum(["1h", "5m"]), open_at_ms:
     && new Finance(b.high).gte(b.open) && new Finance(b.high).gte(b.close)
     && new Finance(b.low).lte(b.open) && new Finance(b.low).lte(b.close));
 const replay = z.strictObject({ exchange: z.literal("backpack"), price_type: z.literal("Mark"),
-  source: z.enum(["synthetic", "sanitized"]), bars: z.array(bar).max(5000) });
+  source: z.literal("synthetic"), bars: z.array(bar).max(5000) });
 type Bar = z.output<typeof bar>;
 const known = <T>(value: T) => ({ kind: "known" as const, value });
 
@@ -60,9 +60,34 @@ function get_periods(bars: Bar[], as_of_ms: number) {
   };
 }
 
-export function get_mark_facts_at(text: string, as_of_ms: number) {
+function parse_mark_replay(text: string, as_of_ms: number) {
   z.int().nonnegative().parse(as_of_ms);
-  const { bars, ...origin } = replay.parse(parse_exchange_json(text));
+  const data = replay.parse(parse_exchange_json(text));
+  return { ...data, bars: data.bars.filter(b => b.observed_at_ms <= as_of_ms) };
+}
+
+export function get_mark_facts_at(text: string, as_of_ms: number) {
+  return get_visible_mark(parse_mark_replay(text, as_of_ms), as_of_ms);
+}
+
+export function create_mark_replay_reader() {
+  const recent: { session_ref: string; record_ref: string; cutoff: number; data: z.output<typeof replay> }[] = [];
+  return function get_mark_replay(session_ref: string, as_of_ms: number, input: { text: string } | { record_ref: string }) {
+    if ("record_ref" in input) {
+      const entry = recent.find(r => r.session_ref === session_ref && r.record_ref === input.record_ref);
+      if (!entry || as_of_ms > entry.cutoff) return null;
+      return { evidence: input, facts: get_visible_mark(entry.data, as_of_ms) };
+    }
+    let data;
+    try { data = parse_mark_replay(input.text, as_of_ms); } catch { return "invalid" as const; }
+    const record_ref = crypto.randomUUID();
+    recent.push({ session_ref, record_ref, cutoff: as_of_ms, data });
+    if (recent.length > 32) recent.shift();
+    return { evidence: { record_ref }, facts: get_visible_mark(data, as_of_ms) };
+  };
+}
+
+function get_visible_mark({ bars, ...origin }: z.output<typeof replay>, as_of_ms: number) {
   const for_market = (market: Bar["symbol"]) => ({ symbol: market, ...get_periods(bars.filter(b =>
     b.symbol === market && b.open_at_ms + periods[b.interval] <= as_of_ms && b.observed_at_ms <= as_of_ms), as_of_ms) });
   return { ...origin, as_of_ms, monitoring: false, BTC: for_market("BTC_USDC_PERP"), ETH: for_market("ETH_USDC_PERP"),

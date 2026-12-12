@@ -122,6 +122,8 @@ function record_market(db: DatabaseSync, session_ref: string, sample: FactReques
 }
 
 export const fact_operations = {
+  is_active_session: define_operation("read", z.uuid(), (db, session_ref) =>
+    !!db.prepare("SELECT 1 FROM trading_sessions WHERE id=? AND status='active'").get(session_ref)),
   get_fact_scope: define_operation("read", z.uuid(), get_scope),
   record_session_facts: define_operation("write", input, (db, request) => {
     const { session_ref } = request.scope;

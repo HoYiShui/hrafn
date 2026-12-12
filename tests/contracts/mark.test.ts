@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { z } from "zod";
+import { create_core_fixture_for_tests } from "../scenarios/core-fixture.js";
 import { get_mark_facts_at } from "../../src/context/mark.js";
 
 const hour = 3600000, step = 300000;
@@ -51,4 +56,46 @@ test("a low and its recovery need 12 continuous bars and a separate complete pre
   assert.equal(replay([...bars, bar(cutoff - step, "5m", "9")]).BTC.hour.kind, "unknown");
   assert.equal(replay([...day.slice(1), ...bars]).BTC.previous_utc_day_low.kind, "unknown");
   assert.equal(replay(bars, cutoff - 1).BTC.hour.kind, "unknown");
+});
+
+test("a Session can replay the same evidence earlier, without crossing scope or publishing a live Mark", async t => {
+  const f = await create_core_fixture_for_tests(t);
+  await f.start();
+  async function create(name: string) {
+    const result = await f.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name } });
+    return z.object({ session_ref: z.uuid() }).parse(await result.json()).session_ref;
+  }
+  const a = await create("A"), b = await create("B");
+  const text = readFileSync(new URL("./mark-replay.json", import.meta.url), "utf8");
+  const path = `/v1/sessions/${a}/mark-replay`;
+  const at = "?as_of_ms=1769649900000";
+  const post = (body: string) => f.api(path + at, { method: "POST", body });
+  using audit = new DatabaseSync(f.db, { readOnly: true });
+  const count = () => audit.prepare("SELECT count(*) n FROM context_records").get()?.n;
+  const before = count();
+  const early = "?as_of_ms=1769644800000";
+  const limited = await f.api(path + early, { method: "POST", body: text });
+  assert.equal(limited.status, 200);
+  const limited_ref = z.object({ evidence: z.object({ record_ref: z.uuid() }) }).parse(await limited.json()).evidence.record_ref;
+  assert.equal((await f.api(`${path}/${limited_ref}${at}`)).status, 404);
+  assert.equal((await post(text.replace("synthetic", "sanitized"))).status, 400);
+  assert.equal((await f.api(path + at + "&as_of_ms=1", { method: "POST", body: text })).status, 400);
+  const saved = await post(text);
+  assert.equal(count(), before);
+  assert.equal(saved.status, 200);
+  const data = z.object({ evidence: z.object({ record_ref: z.uuid() }), facts: z.unknown() }).parse(await saved.json());
+  const cli = await f.cli(["mark-at", "1769649900000"], text);
+  assert.equal(cli.status, 0);
+  assert.deepEqual(data.facts, JSON.parse(cli.stdout));
+  const url = `${path}/${data.evidence.record_ref}`;
+  assert.equal((await f.api(url.replace(a, b) + at)).status, 404);
+  assert.equal((await f.api(url + at, { authorized: false })).status, 401);
+  const earlier = await f.api(url + "?as_of_ms=1769644800000");
+  assert.equal(earlier.status, 200);
+  const earlier_text = await earlier.text();
+  assert.ok(earlier_text.includes("89168.5") && !earlier_text.includes("89003.7"));
+  const live = await f.api(`/v1/sessions/${a}/facts`);
+  assert.ok(!(await live.text()).includes("89003.7"));
+  assert.equal((await post(text.replace('"Mark"', '"Last"'))).status, 400);
+  assert.equal((await post(text.replace('"89243.9"', '"89243.9", "open":"89243.9"'))).status, 400);
 });

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
+import { create_mark_replay_reader } from "../context/mark.js";
 import { connect_database } from "../store/db-client.js";
 import { retry_database_while_busy } from "../store/db.js";
 import { create_fact_reader, type FactSources } from "../tool_runtime/facts.js";
@@ -57,8 +58,13 @@ export async function start_session_runtime(database: string, sources: FactSourc
     }
   }
 
+  const replay = create_mark_replay_reader();
   return {
     run_binding_work,
+    async get_mark_replay(session_ref: string, as_of_ms: number, input: Parameters<typeof replay>[2], signal: AbortSignal) {
+      if (!await db.execute("is_active_session", session_ref, signal)) return null;
+      return replay(session_ref, as_of_ms, input);
+    },
     get_session_facts: create_fact_reader(db, sources, run_binding_work),
     record: (request: SessionRequest, signal?: AbortSignal) => db.execute("record_session_command", request, signal),
     history: (session_ref: string, signal?: AbortSignal) => db.execute("get_session_history", session_ref, signal),
