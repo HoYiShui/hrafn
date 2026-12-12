@@ -6,7 +6,9 @@
 
 用展示下方对应项号的按钮批准单项。多选时，回复**原展示**并发送 `/choose approve 1,3`。拒绝第一项用 `/choose reject 1`。暂缓第二项用 `/choose defer 2`。拒绝结束该项的建议。暂缓只记录选择，复议时间要单独确认，复议触发时回到讨论。
 
-也可以回复原展示说“第一项按展示的市价减仓，我确认”，有多个项时请写明项号。普通回复、条件句、改参和历史引用仍需要模型理解上下文。只有当前输入明确确认的项可登记批准。说“第二项得改改”时，等澄清解决并读取新展示，再明确选择。
+也可以回复原展示说“第一项按展示的市价减仓，我确认”。不同项可以分别批准、拒绝、暂缓。一句话作出多个决定时，写清每一项。任何一组无效，整批都不生效。说“第二项得改改”时，等澄清解决并读取新展示，再明确选择。
+
+若第一项和第二项已失效，第三项仍是“第 3 项”。只剩历史记录的展示没有按钮。已批准但还没开始发送的项可以明确拒绝或暂缓，原待办随之取消。已取消批准的项需要替换后才能再批准。复议绑定原暂缓项，替换其他项不影响它。原项被替换、批准或拒绝后，原复议失效。升级前没有项级信息的复议仍按提案检查。
 
 收到 `pending_text` 后，处理前序文本或阻塞澄清。失败输入按原渠道回执处理。随后重新核对当前展示，发新请求或再点一次。系统、账户绑定和复议时间各自有确认入口。[处理失败输入和澄清](SESSION_CONVERSATION.md#处理被拒绝的确认)
 
@@ -17,12 +19,14 @@
 ```sh
 order10() { mise exec -- pnpm --silent hrafn "$@"; }
 order10 session "$sid" --view "$view"
-order10 session "$sid" --view "$view" \
-  | jq -e 'select(.current == true) | .approve | .args.item_refs |= .[0:1]' \
-  | order10 session "$sid" --request-id demo-order-10-first
+first=$(order10 session "$sid" --view "$view" | jq -ce '
+  select(.current == true) | .items[0] as $item
+  | select($item.status == "proposed" and (.actionable_item_refs | index($item.item_ref) != null))
+  | .approve | .args.item_refs = [$item.item_ref]') &&
+  printf '%s\n' "$first" | order10 session "$sid" --request-id "demo-first-$view"
 ```
 
-读取对应 `GET /v1/sessions/<session_ref>/views/<view_ref>`。提交对应 `POST /v1/sessions/<session_ref>`，使用 `Idempotency-Key`。确认正文使用以下结构。`.approve.args.item_refs` 是原展示的全清单，提交前按本次决定填写确切子集。
+读取对应 `GET /v1/sessions/<session_ref>/views/<view_ref>`。提交对应 `POST /v1/sessions/<session_ref>`，使用 `Idempotency-Key`。确认正文使用以下结构。`.approve.args.item_refs` 是原展示的全清单。`actionable_item_refs` 记录发布时可批准的成员，`items` 给出当前状态。提交前按原序号填写用户明确选择的子集。示例只批准原第 1 项，在其不可选时停止。若升级前的展示缺少 `actionable_item_refs`，先核对原文和当前状态。订单确认事务还会重新检查身份、绑定、版本、比例和撤单依据。
 
 ```json
 {"kind":"record_order_confirmation","args":{"view_ref":"<view_ref>","item_refs":["<item_ref>"],"decision":"approve"}}
@@ -42,7 +46,8 @@ Session 工具 `get_proposal_view`、`create_proposal`、`replace_proposal_items
 mise exec -- pnpm check
 mise exec -- pnpm run test:order-proposals
 mise exec -- pnpm run test:order-proposals-load
-mise exec -- pnpm exec node --import tsx --test tests/recovery/session-conversation.test.ts
+mise exec -- pnpm exec node --import tsx --test tests/recovery/order-*.test.ts tests/scenarios/order-*.test.ts
+mise exec -- env -u NODE_OPTIONS -u NODE_V8_COVERAGE TSX_DISABLE_CACHE=1 .cursor/skills/verify-hrafn/verify order-proposals
 ```
 
 | 回归 | 修改前观察 | 修改后断言 |
@@ -56,14 +61,23 @@ mise exec -- pnpm exec node --import tsx --test tests/recovery/session-conversat
 
 | 轮次 | HTTP 事务 ms | Telegram 事务 ms | HTTP 端到端 ms | Telegram 端到端 ms |
 | --- | --- | --- | --- | --- |
-| 1 | 1.09 [0.80, 8.56] | 1.06 [0.80, 14.75] | 79.29 [23.45, 140.05] | 266.90 [149.07, 398.07] |
-| 2 | 0.99 [0.82, 3.75] | 1.11 [0.73, 5.24] | 71.71 [19.08, 124.55] | 214.31 [50.13, 367.57] |
-| 3 | 1.39 [1.08, 5.90] | 1.46 [1.21, 10.74] | 90.78 [17.37, 172.21] | 319.56 [189.58, 491.45] |
-| 4 | 1.78 [1.45, 11.44] | 2.06 [1.53, 99.80] | 165.58 [72.78, 279.88] | 393.63 [253.93, 718.33] |
-| 5 | 1.95 [1.73, 24.13] | 2.37 [1.61, 25.51] | 216.86 [99.18, 331.72] | 493.25 [126.51, 788.45] |
+| 1 | 2.21 [1.62, 11.54] | 2.12 [1.30, 5.41] | 139.19 [42.00, 250.45] | 424.99 [281.84, 628.64] |
+| 2 | 2.37 [1.37, 5.17] | 2.93 [1.86, 9.47] | 148.00 [40.04, 259.80] | 534.03 [294.41, 860.04] |
+| 3 | 2.88 [2.07, 14.88] | 3.10 [2.07, 12.42] | 200.91 [42.06, 353.56] | 695.90 [196.98, 1028.07] |
+| 4 | 3.27 [2.33, 214.83] | 4.92 [3.06, 116.03] | 441.30 [382.07, 904.12] | 1519.06 [223.63, 2240.51] |
+| 5 | 3.65 [2.75, 102.92] | 5.65 [3.28, 121.79] | 496.10 [354.90, 715.09] | 1319.33 [375.88, 1964.73] |
 
 每格为中位数 [最小值, 最大值]。事务计时从 SQLite 的 `BEGIN IMMEDIATE` 到 `COMMIT`。HTTP 端到端包含本机 HTTP 请求直到结果读回。Telegram 包含更新轮询排队和持久结果可见等待，在测试夹具内计时。两端的启动顺序、等待机制和结果分布不同，这些数字用于描述合成回放。
 
 故障测试分别在 core 写事务提交前和提交后回包前发出 `SIGKILL`。同请求重投恢复原结果或完成原决定，新请求重复确认同项被拒绝。恢复后均只有一条批准和一条待办。原 Topic 还验证被屏障拒绝的回调跨 core 重启仍返回原结果。[运行场景](../tests/scenarios/order-proposals.test.ts) · [自然语言恢复用例](../tests/recovery/session-conversation.test.ts)
 
-阶段 10 的订单确认路径只接受已绑定的合成账户。真实模型的口语解析质量、真实 Telegram 渠道、用户评阅、CLI 独立验收和阶段 11 的发送与核对仍待验证。
+## 补充验证与边界
+
+上表来自 `d2530ec` 的本机并发回放。另跑五轮受控顺序，每轮各让 HTTP 和 Telegram 先提交 50 对，等首端回执后再提交另一端。500 对批准、项与待办的 ID 逐一匹配。另一次强制 Telegram 先提交的五轮合计 500 对，也只有 500 次批准和 500 个唯一待办。这两组受控顺序不用于比较延迟。
+
+- [同话题自回复](../tests/scenarios/order-topic-feedback.test.ts)和[后到暂缓](../tests/recovery/order-feedback.test.ts)在旧候选 `d824dc6` 各留下一个错误待办。修订后，原批准收到 `pending_text`，两例均无待办。后到的拒绝或暂缓若也被屏障拦住，须从当前展示重新作出选择。重投旧请求仍返回原拒绝。
+- [组合决定](../tests/recovery/order-choices.test.ts)覆盖整组回滚和原话题投递。[依据与按钮](../tests/scenarios/order-basis.test.ts)核对旧代次、撤单量价和状态、原序号及无键盘展示。[复议](../tests/scenarios/order-timer.test.ts)核对只修改其他项以及替换原项。用旧候选批准一项后强杀，换新版读取同库，原文、旧回执和首条待办未改变，另一项可独立批准。
+- [CLI 验收](../.cursor/skills/verify-hrafn/features/order-proposals.md)使用真实进程和隔离库。确认第一、三项后重启，两条待办身份保持不变，第二项仍待选。错误参数、跨 Session、同 ID 异参和停服分别退出 2、9、10、11。中断与终止信号分别退出 130 和 143，运行目录均已清理。
+- 真实模型经 CLI 使用合成账户测试了六条提示中未出现的说法。中间一笔等日线只暂缓第二项，倒序提到三个币种时分别登记批准、拒绝、暂缓。未来才决定和只问数量均未改动。撤回已批准项取消原待办。全部拒绝后追问只复述，未增加提案、提醒或发送尝试。这六次观察不能推算自然语言准确率。
+
+阶段 10 只接受已绑定的合成账户。订单交互的 Telegram 验证使用本机替身。真实 Topic 和用户评阅待验。[此前真实联调](SESSION_CONVERSATION.md)只覆盖固定提醒与引用追问。模拟发送和核对见[阶段 11](BACKEND_PLAN.md#11-模拟发送与独立核对)。

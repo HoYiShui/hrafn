@@ -2,7 +2,7 @@
 
 用 `pnpm --silent hrafn session <session_ref> --view <view_ref>` 读取展示。核对 `current`、`text`、`items` 的顺序和每项的 `item_ref`。旧展示仍可读取，`current` 为 `false`。
 
-从当前展示取出 `approve`，将 `args.item_refs` 改为本次明确选择的非空子集。将 JSON 传给 `pnpm --silent hrafn session <session_ref> --request-id <id>` 的标准输入。批准返回 `approved` 和 `decision_ref`，每个所选项登记一个 `submit_order` 待办。订单发送与核对属于阶段 11。[订单提案操作](../../../../docs/ORDER_PROPOSALS.md#在本机读取和选择)
+`approve.args.item_refs` 按原序列出所有成员，包含仅供回顾的项。按 `items` 的原序号找到本次明确选择的项，核对 `actionable_item_refs` 和最新状态。不要将过滤后的列表重新编号。没有可选项时停止提交。取出 `approve`，将 `args.item_refs` 改为本次明确选择的非空子集。将 JSON 传给 `pnpm --silent hrafn session <session_ref> --request-id <id>` 的标准输入。批准返回 `approved` 和 `decision_ref`，每个所选项登记一个 `submit_order` 待办。订单发送与核对属于阶段 11。[订单提案操作](../../../../docs/ORDER_PROPOSALS.md#在本机读取和选择)
 
 ## Driving it with verify
 
