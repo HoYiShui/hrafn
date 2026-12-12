@@ -10,11 +10,13 @@ mise exec -- node --import tsx --test tests/recovery/run-process.test.ts
 mise exec -- pnpm check
 ```
 
-[领取与收尾](../../src/runtime/run_lifecycle.ts)和[模型步骤](../../src/agent/loop.ts)通过[数据库 Worker](../../src/store/db-operations.ts)执行。下面的操作都接受 `open_database` 返回的 `db`。每次写操作占用一笔 `BEGIN IMMEDIATE`，模型和工具调用在事务外执行。
+`open_database` 返回的 `db` 用于 `db.execute` 和 `advance_run`。[数据库 Worker](../../src/store/db-operations.ts) 在独立的 `BEGIN IMMEDIATE` 事务中执行每个写操作。模型和工具调用在事务外执行。
+
+[运行时](../../src/runtime/run_lifecycle.ts)的 `verify_run_claim(sql, claim)` 和 `has_approval_barrier(sql, claim, model_call_ref)` 是同步函数。`sql` 必须是当前写事务使用的 `node:sqlite` `DatabaseSync` 连接。调用方式见[合成工具提交](run-fixtures.ts)。
 
 1. 在启动、周期扫描和收到唤醒时调用 `db.execute("scan_ready_scopes", undefined)`。扫描覆盖未分配的 pending 输入、到期 Job、queued 或过期 Run，以及仍指向终态 Run 的活跃 Job。扫描只返回候选，领取时重新检查并清理失效的 Job。
 2. 对每个候选调用 `db.execute("claim_scope_work", { scope_ref, lease_owner, lease_ms })`。返回 `null` 时跳过。`RunClaim` 包含 `run_ref`、`scope`、`lease_owner`、`claim_generation`、`lease_expires_at_ms`。过期接管保留原 Run，代次加一。`session_driver` 合并唤醒，代次始终为零。需续期时在步骤之间调用 `db.execute("renew_run_claim", { claim, lease_ms })`，用返回值替换原 claim。迟到写入失败后停止使用旧身份。
-3. 调用 `advance_run(db, claim, stepper)`。`continue` 表示同一领取者继续原 Run，`unfinished` 表示需恢复原调用或处理错误，`succeeded` 表示 Run 和 Job 已一起结束。`finalize_run_if_idle` 在持锁后检查整批工具、结果 checkpoint 和 Inbox。先提交的输入留给本 Run，后提交的输入由新 Job 唤醒。已失败或取消 Run 的旧输入保留原归属，需要显式处理。
+3. 调用 [`advance_run(db, claim, stepper)`](../../src/agent/loop.ts)。`continue` 表示同一领取者继续原 Run，`unfinished` 表示需恢复原调用或处理错误，`succeeded` 表示 Run 和 Job 已一起结束。`finalize_run_if_idle` 在持锁后检查整批工具、结果 checkpoint 和 Inbox。先提交的输入留给本 Run，后提交的输入由新 Job 唤醒。已失败或取消 Run 的旧输入保留原归属，需要显式处理。
 
 ### 06 接入 RunStepper
 
@@ -25,17 +27,29 @@ mise exec -- pnpm check
 
 [离线步进器](run-fixtures.ts)只在测试中模拟 core 保存合成工具结果和处理依据。04 未接入真实模型、ToolRuntime、渠道、批准或交易。进程测试不证明断电耐久性。
 
+### 04 工具别名回归
+
+```sh
+mise exec -- node --import tsx --test --test-name-pattern=alias tests/recovery/run-lifecycle.test.ts
+```
+
+[别名约束](../../src/store/schema.sql)允许同工具、同参数原文和同摘要的 `failed` 别名。改动原文或摘要都会拒绝。别名只保留技术身份，结果和错误归原调用所有。批次恢复、结果 checkpoint 和收尾都要求技术调用与原调用已终结。无别名的明确失败按自身结果处理。
+
+在 `b0f9cbc` 上，旧 Run 失败且原调用仍为 `response_lost`。新 Run 的首个工具完成输入后，第二个工具的 `failed` 别名导致重开后误写 `tool_result`。有新输入时提前纳入 1 条，无新输入时误收尾。另一个用例验证已有 checkpoint 也不能掩盖未决原调用。
+
+在 `24e7f04` 上，9 项回归独立运行五轮，45 项全过。每轮含建库和重开的测试耗时中位数为 2166.52 毫秒，范围为 2159.35 至 2179.46 毫秒。原调用未决时，新增结果 checkpoint 和提前纳入的输入均为 0。两者都终结后，checkpoint 保留别名的 ToolCallRef，按原调用的成功或失败推进。
+
 ### 04 本地实测
 
-基线 `feb2fdd` 缺少 Run 接口，两种顺序用例均返回 `Unknown database operation`。在 `49d3d99` 上独立重放 [run-process.test.ts](run-process.test.ts)，环境为 macOS arm64、Node 24.13.1、SQLite 3.51.2、WAL 和 FULL。每轮使用新库和 100 个独立 Session。子进程逆序并发写入第二条输入，父进程正序并发收尾。固定顺序时等待先行批次提交，自由竞争时同时发起两批。相邻轮次反转三组的执行顺序。
+基线 `feb2fdd` 缺少 Run 接口，两种顺序用例均返回 `Unknown database operation`。在 `24e7f04` 上独立重放 [run-process.test.ts](run-process.test.ts)，环境为 macOS arm64、Node 24.13.1、SQLite 3.51.2、WAL 和 FULL。每轮使用新库和 100 个独立 Session。子进程逆序并发写入第二条输入，父进程正序并发收尾。固定顺序时等待先行批次提交，自由竞争时同时发起两批。相邻轮次反转三组的执行顺序。
 
 清空计时从两批都收到回执开始，含两次完整扫描、领取、离线步进、工具结果落库、收尾及积压复查。整轮计时从首批发起开始，终点相同。初始化与重开核验均在计时外。表中耗时单位为毫秒，只作本地新路径基线。
 
 | 提交顺序 | 原 Run 承接 | 新 Run 承接 | 五轮清空耗时 | 清空中位数与范围 | 整轮中位数与范围 |
 | --- | ---: | ---: | --- | --- | --- |
-| 输入先 | 500 | 0 | 234.71、238.40、224.05、232.08、226.13 | 232.08，224.05 至 238.40 | 267.15，258.13 至 272.06 |
-| 收尾先 | 0 | 500 | 250.78、243.38、261.18、229.77、299.39 | 250.78，229.77 至 299.39 | 300.03，279.13 至 350.20 |
-| 自由竞争 | 94 | 406 | 212.23、220.32、244.20、246.84、223.85 | 223.85，212.23 至 246.84 | 292.67，244.91 至 314.79 |
+| 输入先 | 500 | 0 | 224.80、230.07、214.90、211.20、225.02 | 224.80，211.20 至 230.07 | 258.94，245.41 至 268.71 |
+| 收尾先 | 0 | 500 | 223.21、224.89、244.29、252.93、223.47 | 224.89，223.21 至 252.93 | 274.64，274.50 至 302.44 |
+| 自由竞争 | 189 | 311 | 224.70、214.96、233.19、224.83、243.30 | 224.83，214.96 至 243.30 | 292.82，250.09 至 312.17 |
 
 15 批均从 100 条 pending 降到 0。两次扫描后无待办输入为 0，同一 scope 多个非终态 Run 为 0。重开后逐条比对第二条输入的 Run 归属，3,000 条输入均有关联的成功工具结果。无遗留活跃 Job，完整性和外键检查全部通过。
 

@@ -8,4 +8,10 @@
 
 同一来源事件的重投需要匹配原 scope、principal、事件类型和 JSON 内容。JSON 对象键顺序和空白无关，数组保留顺序，数字按原始 token 比较。畸形文本和任意层重复键返回 `invalid_payload`，含解码后相同的转义键。有效但异参的重投返回 `conflict`。
 
-回执丢失时，用 `get_inbound_receipt(db, grant, source_event_id)` 按原来源事件身份查回。查询匹配已授权的来源、scope 和 principal。Run 认领与恢复在计划 04 接入。 [本地演示与恢复验收](../../tests/recovery/README.md)
+回执丢失时，用 `get_inbound_receipt(db, grant, source_event_id)` 按原来源事件身份查回。查询匹配已授权的来源、scope 和 principal。
+
+## Run 认领与恢复
+
+[run_lifecycle.ts](run_lifecycle.ts) 提供持久扫描、认领、续租和收尾。`claim_scope_work` 接管过期 Run 时保留 `run_ref` 并递增领取代次。`finalize_run_if_idle` 在同一写事务中复验领取、工具结果和 checkpoint，重查 Inbox，再决定继续或同时结束 Run 与 Job。
+
+[模型步骤](../agent/loop.ts) 通过数据库 Worker 保存输入绑定并恢复原调用。真实模型和 ToolRuntime 尚未接入。调用顺序与双进程重放命令见[恢复验收](../../tests/recovery/README.md)。
