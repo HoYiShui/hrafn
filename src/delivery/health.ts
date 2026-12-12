@@ -112,7 +112,7 @@ export const health_operations = {
     if (event?.semantic_status !== "pending" || event.run_id !== null) return receipt;
     const now = request.received_at;
     const pin = command === "health" ? get_delivery_status(db).pin : null;
-    const text = command === "receipt" ? `Received. Request ID: ${request.event.source_event_id}`
+    const text = command === "receipt" ? `Received. Request ID: ${target.chat_id}:${request.event.source_event_id}`
       : `Hrafn core ready. Health pin: ${pin ? `revision ${pin.revision}, desired ${pin.enabled ? "on" : "off"}, ${pin.pending.length} pending, ${pin.failures.length} failed` : "unconfigured"}.`;
     enqueue_message(db, { scope_id: request.authorization.scope_ref, key: `telegram:reply:${receipt.event_ref}`, target, text, now });
     record_deterministic_input(db, receipt.event_ref, now, { kind: "telegram_command", command });

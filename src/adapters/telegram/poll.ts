@@ -10,8 +10,10 @@ export async function poll_telegram(
   db: Database, client: TelegramClient, access: TelegramAccess, status: TelegramPollStatus, signal: AbortSignal,
 ): Promise<void> {
   let offset: number | undefined;
+  let updated_at = 0;
   try {
     while (!signal.aborted) {
+      if (Date.now() - updated_at > 86_400_000) offset = undefined;
       const updates = await client.get_updates(offset, signal);
       if (!updates) {
         status.connected = false;
@@ -30,7 +32,7 @@ export async function poll_telegram(
           if (scope) {
             const payload = input.kind === "user_message" ? { text: input.text } : { data: input.data };
             const authorization = { scope_ref: scope.id, source: access.source, principal: { kind: "user", id: input.user_id } } as const;
-            const event = { source_event_id: input.request_id, kind: input.kind, payload_json: JSON.stringify({ ...payload, target: input.target }) };
+            const event = { source_event_id: String(update.update_id), kind: input.kind, payload_json: JSON.stringify({ ...payload, target: input.target }) };
             const command = input.kind === "user_message" && (input.text === "/hrafn_receipt" ? "receipt"
               : input.text === "/health" && scope.kind === "general" ? "health" : null);
             if (command) {
@@ -43,6 +45,7 @@ export async function poll_telegram(
         }
         // Telegram acknowledges this offset on the next poll. Before that, a restart can redeliver.
         offset = update.update_id + 1;
+        updated_at = Date.now();
       }
       if (updates.length === 0) await setTimeout(100, undefined, { signal });
     }

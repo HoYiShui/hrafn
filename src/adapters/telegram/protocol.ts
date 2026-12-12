@@ -17,10 +17,6 @@ export function can_access_telegram(access: TelegramAccess, chat_id: string, use
   return access.chats.has(chat_id) && access.users.has(user_id);
 }
 
-export function build_telegram_request_id(chat_id: string, update_id: number): string {
-  return `${chat_id}:${update_id}`;
-}
-
 const native_id = z.int();
 const native_user = z.object({ id: native_id.positive(), is_bot: z.literal(false) });
 const native_message = z.object({
@@ -53,7 +49,7 @@ export function parse_telegram_input(update: TelegramUpdate) {
   if ((origin.is_topic_message && thread === undefined) || (thread && thread > 1 && !origin.is_topic_message)) return;
   const target: TelegramTarget = { channel: "telegram", chat_id: String(origin.chat.id),
     topic: thread && thread > 1 ? { kind: "topic", topic_id: String(thread) } : { kind: "general" } };
-  const common = { target, user_id: String(user.id), request_id: build_telegram_request_id(target.chat_id, update.update_id) };
+  const common = { target, user_id: String(user.id) };
   if (message.success) return { ...common, kind: "user_message" as const, text: message.data.text };
   if (callback.success) return { ...common, kind: "user_callback" as const, data: callback.data.data };
 }

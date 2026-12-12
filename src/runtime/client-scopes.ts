@@ -1,16 +1,31 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { telegram_target } from "../adapters/telegram/protocol.js";
+import { telegram_chat_id, telegram_target } from "../adapters/telegram/protocol.js";
+import { outbox_status } from "../delivery/outbox-store.js";
 import { define_operation } from "../store/db-operation.js";
 import { scope_selector } from "../adapters/http/protocol.js";
+import { ingress_operations } from "./ingress.js";
 
 const scope_row = z.object({ id: z.string(), kind: z.enum(["general", "session"]) });
+const reply_delivery = z.object({ status: outbox_status, attempts: z.int().nonnegative(), finished_at: z.int().nonnegative().nullable() });
 
 export const client_scope_operations = {
   ensure_general_scope: define_operation("write", z.int().nonnegative(), (db, now) => {
     db.prepare(`INSERT INTO conversation_scopes (id, kind, created_at) VALUES (?, 'general', ?)
       ON CONFLICT(kind) WHERE kind='general' DO NOTHING`).run(randomUUID(), now);
     return null;
+  }),
+  get_telegram_receipt: define_operation("read", z.object({ chat_id: telegram_chat_id,
+    request: ingress_operations.get_inbound_receipt.input }), (db, { chat_id, request }) => {
+    const { authorization, source_event_id } = request;
+    const matches_chat = db.prepare(`SELECT 1 FROM inbox_events WHERE source=? AND source_event_id=? AND scope_id=?
+      AND json_extract(payload_json, '$.target.chat_id')=?`).get(authorization.source, source_event_id, authorization.scope_ref, chat_id);
+    if (!matches_chat) return { kind: "not_found" as const };
+    const receipt = ingress_operations.get_inbound_receipt.run(db, request);
+    if (receipt.kind !== "accepted") return receipt;
+    const delivery = db.prepare(`SELECT status,attempts,finished_at FROM outbox_messages
+      WHERE dedupe_key=? AND scope_id=?`).get(`telegram:reply:${receipt.event_ref}`, authorization.scope_ref);
+    return delivery ? { ...receipt, delivery: reply_delivery.parse(delivery) } : receipt;
   }),
   get_telegram_topic_scope: define_operation("read", telegram_target, (db, target) => {
     if (target.topic.kind !== "topic") return null;

@@ -54,7 +54,7 @@ export function create_telegram_client(token: string, base_url = "https://api.te
       const updates = telegram_updates.safeParse(outcome.kind === "ok" ? outcome.value : undefined);
       if (!updates.success) {
         const delay = outcome.kind === "rejected" ? outcome.retry_after_ms ?? 1000 : 1000;
-        await setTimeout(delay, undefined, { signal });
+        await setTimeout(Math.min(delay, 86_400_000), undefined, { signal });
         return;
       }
       return updates.data;

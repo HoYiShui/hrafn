@@ -1,10 +1,13 @@
-import { realpathSync, statSync } from "node:fs";
+import { lstatSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 export function resolve_core_database(path: string): string {
   const stat = statSync(path, { throwIfNoEntry: false });
-  if (!stat) return join(realpathSync(dirname(path)), basename(path));
+  if (!stat) {
+    if (lstatSync(path, { throwIfNoEntry: false })) throw new Error("core database path has an unresolved link");
+    return join(realpathSync(dirname(path)), basename(path));
+  }
   if (!stat.isFile() || stat.nlink !== 1) throw new Error("core requires a regular database file with one link");
   return realpathSync(path);
 }

@@ -43,7 +43,8 @@ test("Telegram reconnects and keeps whitelisted General and mapped Topic events 
     }
     return false;
   });
-  await wait_for_for_tests(() => checked_offset && tg.messages.size === 2, 7000);
+  await wait_for_for_tests(() => checked_offset && tg.messages.size === 2
+    && sql.prepare("SELECT count(*) AS n FROM outbox_messages WHERE status='sent'").get()?.n === 2, 7000);
   const sent = [...tg.messages.values()];
   const reply = sent.find((item) => item.message_thread_id === topic_id);
   assert.match(String(reply?.text), /Received\. Request ID: -111:14/);
@@ -56,12 +57,14 @@ test("Telegram reconnects and keeps whitelisted General and mapped Topic events 
   assert.equal(found.status, 200);
   const receipt = scope_receipt.parse(await found.json());
   assert.equal(receipt.scope_ref, "test-session-scope");
+  assert.equal(z.object({ status: z.string() }).parse(receipt.delivery).status, "sent");
   const cli = await f.cli(["receipt", `--request-id=${chat_id}:14`, "--scope", "session:test-session", "--telegram-user", String(user_id)]);
   assert.equal(cli.status, 0, cli.stderr);
   assert.deepEqual(JSON.parse(cli.stdout), receipt);
   assert.ok(!(cli.stdout + cli.stderr + core.stdout).includes(tg.token));
   assert.equal((await f.api(query, { authorized: false })).status, 401);
   assert.equal((await f.api(query.replace("=42", "=43"))).status, 404);
+  assert.equal((await f.api(query.replace("-111:", "-222:"))).status, 404);
   assert.equal((await f.api(query.replace("session:test-session", "general"))).status, 404);
   assert.equal((await f.api(`/v1/receipts/${chat_id}:12?scope=session:test-session&telegram_user_id=${user_id}`)).status, 404);
   const api_session = await f.api("/v1/messages?scope=session:test-session", { method: "POST", id: "session-api", body: { text: "synthetic" } });
@@ -71,6 +74,7 @@ test("Telegram reconnects and keeps whitelisted General and mapped Topic events 
   core.child.kill("SIGTERM");
   assert.equal((await core.finished).status, 0);
   checked_offset = false;
+  tg.updates.unshift(telegram_message_for_tests(13, "/health", { chat: -222 }));
   await f.start(tg.env);
   await wait_for_for_tests(() => checked_offset);
   assert.deepEqual(await (await f.api(query)).json(), receipt);
@@ -146,6 +150,55 @@ test("an applied send with a lost response remains unknown across restart and is
   await wait_for_for_tests(() => tg.calls.filter((call) => call.method === "getUpdates").length >= 4);
   const health = outbox_health.parse(await (await f.api("/v1/health")).json());
   assert.deepEqual(health.outbox, [{ status: "response_lost", count: 1 }]);
-  assert.equal((await f.api(`/v1/receipts/${chat_id}:21?telegram_user_id=${user_id}`)).status, 200);
+  const receipt = await f.api(`/v1/receipts/${chat_id}:21?telegram_user_id=${user_id}`);
+  assert.equal(receipt.status, 200);
+  assert.equal(z.object({ delivery: z.object({ status: z.string() }) }).parse(await receipt.json()).delivery.status, "response_lost");
   assert.equal(tg.calls.filter((call) => call.method === "sendMessage").length, 1);
+});
+
+for (const failure of ["core crash", "channel deadline"] as const) {
+  test(`an in-flight Outbox send remains unknown after ${failure}`, { timeout: 12_000 }, async (t) => {
+    const f = await create_core_fixture_for_tests(t);
+    const tg = await create_telegram_fixture_for_tests(t);
+    let socket_closed = false;
+    tg.hooks.set("sendMessage", (call, res) => {
+      tg.messages.set(890, call.args);
+      res.once("close", () => { socket_closed = true; });
+      return true;
+    });
+    tg.updates.push(telegram_message_for_tests(22, "/hrafn_receipt"));
+    const core = f.launch(tg.env, "src/bootstrap/role-process.ts");
+    await wait_for_for_tests(() => tg.messages.size === 1);
+    using sql = new DatabaseSync(f.db, { readOnly: true });
+    assert.equal(sql.prepare("SELECT status FROM outbox_messages").get()?.status, "sending");
+    if (failure === "core crash") {
+      core.child.kill("SIGKILL");
+      assert.equal((await core.finished).signal, "SIGKILL");
+      assert.equal(sql.prepare("SELECT status FROM outbox_messages").get()?.status, "sending");
+      await f.start(tg.env);
+    }
+    await wait_for_for_tests(() => socket_closed && sql.prepare("SELECT status FROM outbox_messages").get()?.status === "response_lost", 6500);
+    assert.equal(sql.prepare("SELECT attempts FROM outbox_messages").get()?.attempts, 1);
+    assert.equal(tg.calls.filter((call) => call.method === "sendMessage").length, 1);
+  });
+}
+
+test("a superseded health send that returns a rate limit leaves no queued retry", { timeout: 10_000 }, async (t) => {
+  const f = await create_core_fixture_for_tests(t);
+  const tg = await create_telegram_fixture_for_tests(t);
+  const send = Promise.withResolvers<void>();
+  t.after(() => send.resolve());
+  tg.hooks.set("sendMessage", async (_call, res) => {
+    await send.promise;
+    res.writeHead(429).end(JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 1 } }));
+    return true;
+  });
+  await f.start({ ...tg.env, TELEGRAM_HEALTH_CHAT_ID: String(chat_id) });
+  await wait_for_for_tests(() => tg.calls.some((call) => call.method === "sendMessage"));
+  const off = await f.api("/v1/health/pin", { method: "POST", id: "off", body: { enabled: false, expected_revision: 1 } });
+  assert.equal(off.status, 200);
+  send.resolve();
+  using sql = new DatabaseSync(f.db, { readOnly: true });
+  await wait_for_for_tests(() => sql.prepare("SELECT status FROM outbox_messages").get()?.status === "cancelled");
+  assert.equal(sql.prepare("SELECT attempts FROM outbox_messages").get()?.attempts, 1);
 });

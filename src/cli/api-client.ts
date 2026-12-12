@@ -19,10 +19,11 @@ Success prints JSON on stdout. Errors print a JSON code on stderr.
 Exit codes: 2 invalid arguments, 7 missing or invalid client config, 8 unauthorized,
 9 not found, 10 conflict, 11 unavailable or outcome unknown.`;
 
-const receipt = z.object({ schema_version: z.literal(1), kind: z.literal("accepted"),
-  event_ref: z.uuid(), seq: z.int().positive(), scope_ref: z.string().min(1).max(256) });
-const applied_pin = receipt.extend({ kind: z.literal("applied"), revision: z.int().positive(), enabled: z.boolean() });
 const status = z.enum(["queued", "sending", "response_lost", "sent", "dead_letter", "cancelled"]);
+const receipt = z.object({ schema_version: z.literal(1), kind: z.literal("accepted"),
+  event_ref: z.uuid(), seq: z.int().positive(), scope_ref: z.string().min(1).max(256),
+  delivery: z.object({ status, attempts: z.int().nonnegative(), finished_at: z.int().nonnegative().nullable() }).optional() });
+const applied_pin = receipt.extend({ kind: z.literal("applied"), revision: z.int().positive(), enabled: z.boolean() });
 const operation = z.object({ operation: z.enum(["send", "pin", "edit", "unpin"]), status, revision: z.int().positive() });
 const health = z.object({ schema_version: z.literal(1), kind: z.literal("health"), core: z.literal("ready"),
   telegram: z.object({ enabled: z.boolean(), connected: z.boolean(), last_poll_at: z.int().nonnegative().nullable() }),

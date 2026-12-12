@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { createConnection, type Socket } from "node:net";
+import { createServer } from "node:http";
+import { setTimeout } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { once } from "node:events";
@@ -26,7 +28,7 @@ test("CLI sends, recovers and exposes redacted machine-readable output and exit 
   const content = "synthetic message should never appear in output";
   const sends = ["send", "--request-id", "cli-1"];
   const receipts = ["receipt", "--request-id", "cli-1"];
-  for (const command of [undefined, "inspect", "send", "receipt", "health"]) {
+  for (const command of [undefined, "inspect", "send", "receipt", "health", "health-pin"]) {
     const help = await f.cli(command ? [command, "--help"] : ["--help"]);
     assert.equal(help.status, 0, help.stderr);
     assert.match(help.stdout, /Usage:/);
@@ -95,6 +97,9 @@ test("HTTP limits and cancellation apply before effects and authorization preced
   assert.equal((await f.api("/v1/health", { authorized: false })).status, 401);
   using sql = new DatabaseSync(f.db, { readOnly: true });
   assert.equal(sql.prepare("SELECT count(*) AS n FROM inbox_events").get()?.n, 0);
+  const payload = '{"text":"valid"}'.padEnd(max_body_bytes, " ");
+  assert.match(await raw(`${with_auth}Idempotency-Key: exact-limit\r\nContent-Length: ${payload.length}\r\nConnection: close\r\n\r\n`,
+    payload), /^HTTP\/1.1 201/);
 });
 
 test("loopback replay confirms 100 authorized and rejects 100 unauthorized, then recovers every receipt", { timeout: 20_000 }, async (t) => {
@@ -130,7 +135,58 @@ test("loopback replay confirms 100 authorized and rejects 100 unauthorized, then
   assert.equal(sql.prepare("SELECT count(*) AS n FROM jobs").get()?.n, 1);
   latencies.sort((a, b) => a - b);
   t.diagnostic(JSON.stringify({ accepted: 100, denied: 100, recovered: 100,
-    replay_ms: Math.round(elapsed), p50_confirm_ms: latencies[50]?.toFixed(2) }));
+    replay_ms: Math.round(elapsed), p50_confirm_ms: ((Number(latencies[49]) + Number(latencies[50])) / 2).toFixed(2) }));
+});
+
+test("a disconnected client can recover a committed receipt and a cancelled SQLite write stays absent", { timeout: 12_000 }, async (t) => {
+  const f = await create_core_fixture_for_tests(t);
+  await f.start();
+  const forwarded = Promise.withResolvers<unknown>();
+  const proxy = createServer(async (_req, res) => {
+    try {
+      const upstream = await f.api("/v1/messages", { method: "POST", id: "lost-http-response", body: { text: "synthetic" } });
+      assert.equal(upstream.status, 201);
+      forwarded.resolve(await upstream.json());
+    } catch (error) {
+      forwarded.reject(error);
+    } finally {
+      res.destroy();
+    }
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  t.after(async () => {
+    proxy.closeAllConnections();
+    await new Promise<void>((resolve) => proxy.close(() => resolve()));
+  });
+  const address = proxy.address();
+  assert.ok(address && typeof address !== "string");
+  await assert.rejects(fetch(`http://127.0.0.1:${address.port}`, { method: "POST", signal: AbortSignal.timeout(5000) }));
+  const receipt = await forwarded.promise;
+  assert.deepEqual(await (await f.api("/v1/receipts/lost-http-response")).json(), receipt);
+  assert.deepEqual(await (await f.api("/v1/messages", {
+    method: "POST", id: "lost-http-response", body: { text: "synthetic" },
+  })).json(), receipt);
+
+  using writer = new DatabaseSync(f.db, { timeout: 1000 });
+  writer.exec("BEGIN IMMEDIATE");
+  try {
+    const socket = createConnection(f.port, "127.0.0.1");
+    await once(socket, "connect");
+    const closed = once(socket, "close");
+    const body = '{"text":"synthetic"}';
+    socket.write(`POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${f.token}\r\n`
+      + `Idempotency-Key: cancelled-write\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n${body}`);
+    await setTimeout(150);
+    socket.destroy();
+    await closed;
+    await setTimeout(50);
+  } finally {
+    writer.exec("ROLLBACK");
+  }
+  const cancelled = await f.api("/v1/receipts/cancelled-write");
+  assert.equal(cancelled.status, 404);
+  assert.equal(writer.prepare("SELECT count(*) AS n FROM inbox_events").get()?.n, 1);
 });
 
 test("a second core cannot take over the same database until the original exits", { timeout: 12_000 }, async (t) => {

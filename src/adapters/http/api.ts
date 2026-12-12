@@ -44,7 +44,7 @@ export async function route_api_request(
   }
   const id = is_send ? get_request_id(request) : url.pathname.slice("/v1/receipts/".length);
   if (!request_id.safeParse(id).success) reject_http(400, "INVALID_REQUEST_ID");
-  const chat_id = id.match(/^(-?[1-9][0-9]*):[0-9]+$/)?.[1];
+  const [, chat_id, update_id] = /^(-?[1-9][0-9]*):(0|[1-9][0-9]*)$/.exec(id) ?? [];
   if (telegram_user !== null && (!telegram || !chat_id || !telegram_user_id.safeParse(telegram_user).success
       || !can_access_telegram(telegram, chat_id, telegram_user))) reject_http(404, "NOT_FOUND");
   const scope = await db.execute("get_client_scope", selector.data, signal);
@@ -62,7 +62,9 @@ export async function route_api_request(
     if (outcome.kind !== "accepted") reject_http(400, "INVALID_MESSAGE");
     return { status: 201, body: { ...outcome, scope_ref: scope.id } };
   }
-  const outcome = await get_inbound_receipt(db, grant, id, signal);
+  const outcome = telegram_user !== null && chat_id && update_id
+    ? await db.execute("get_telegram_receipt", { chat_id, request: { authorization: grant, source_event_id: update_id } }, signal)
+    : await get_inbound_receipt(db, grant, id, signal);
   if (outcome.kind !== "accepted") reject_http(404, "NOT_FOUND");
   return { status: 200, body: { ...outcome, scope_ref: scope.id } };
 }

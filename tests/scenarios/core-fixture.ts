@@ -56,10 +56,10 @@ export async function create_core_fixture_for_tests(t: TestContext) {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  function launch(extra: NodeJS.ProcessEnv = {}) {
-    const proc = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=core"], { ...env, ...extra });
+  function launch(extra: NodeJS.ProcessEnv = {}, entry = "src/bootstrap/main.ts") {
+    const proc = run_entry_for_tests(entry, ["--roles=core"], { ...env, ...extra });
     children.add(proc);
-    void proc.finished.finally(() => children.delete(proc));
+    void proc.finished.then(() => children.delete(proc), () => children.delete(proc));
     return proc;
   }
 

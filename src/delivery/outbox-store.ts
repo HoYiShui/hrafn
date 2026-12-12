@@ -124,6 +124,7 @@ export const outbox_operations = {
     );
     if (write.changes !== 1) throw new Error("outbox claim no longer current");
     if (status === "sent") reconcile_health_receipt(db, args.id, now);
+    if (status === "queued") refresh_health_outbox(db, now);
     return null;
   }),
 };

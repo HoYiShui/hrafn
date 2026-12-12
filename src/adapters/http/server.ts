@@ -53,7 +53,7 @@ async function read_json_body(req: IncomingMessage, res: ServerResponse, signal:
   if (req.headers.expect?.toLowerCase() === "100-continue") res.writeContinue();
   const chunks: Buffer[] = [];
   let bytes = 0;
-  for await (const [chunk] of on(req, "data", { close: ["end"], signal })) {
+  for await (const [chunk] of on(req, "data", { close: ["end"], signal, highWaterMark: 4, lowWaterMark: 1 })) {
     signal.throwIfAborted();
     const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     bytes += data.length;
@@ -128,6 +128,7 @@ export async function start_http(
     headersTimeout: 2000, requestTimeout: 5000, connectionsCheckingInterval: 250,
     maxHeaderSize: 8192, keepAliveTimeout: 1000,
   }, dispatch);
+  server.setTimeout(5500, (socket) => socket.destroy());
   server.on("checkContinue", dispatch);
   server.on("checkExpectation", dispatch);
   server.on("clientError", (error, socket) => {
