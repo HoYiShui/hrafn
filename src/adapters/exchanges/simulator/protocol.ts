@@ -38,7 +38,7 @@ const id = z.int().positive();
 const order = order_ref.extend({
   order_id: id,
   accepted_at_ms: timestamp,
-  status: z.enum(["open", "partially_filled", "filled"]),
+  status: z.enum(["open", "partially_filled", "filled", "cancelled"]),
   quantity: positive_decimal,
   cumulative_filled: decimal,
   remaining_quantity: decimal,
