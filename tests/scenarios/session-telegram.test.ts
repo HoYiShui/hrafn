@@ -8,6 +8,69 @@ import { chat_id, create_telegram_fixture_for_tests, telegram_callback_for_tests
 
 const markup = z.object({ inline_keyboard: z.array(z.array(z.object({ text: z.string(), callback_data: z.string().max(64) }))) });
 
+test("a second /session in the same Topic records a reply without creating another Session", async t => {
+  const tg = await create_telegram_fixture_for_tests(t);
+  const f = await create_core_fixture_for_tests(t);
+  const core = await f.start(tg.env);
+  using db = new DatabaseSync(f.db, { readOnly: true });
+  const sessions = db.prepare(`SELECT s.id,s.route_json,t.name,c.id scope_ref FROM trading_sessions s
+    JOIN trading_systems t ON t.id=s.system_id JOIN conversation_scopes c ON c.session_id=s.id ORDER BY t.name`);
+  const inbox = db.prepare("SELECT scope_id,semantic_status FROM inbox_events WHERE source_event_id=?");
+  const no_trading_effects = () => {
+    assert.equal(db.prepare("SELECT count(*) n FROM account_bindings").get()?.n, 0);
+    assert.equal(db.prepare("SELECT count(*) n FROM proposal_decisions").get()?.n, 0);
+  };
+
+  tg.updates.push(telegram_message_for_tests(1, "/session first", { thread: topic_id }));
+  await wait_for_for_tests(() => tg.messages.size === 1);
+  const original = sessions.all();
+  assert.equal(original.length, 1);
+  assert.equal(original[0]?.name, "first");
+
+  tg.updates.push(telegram_message_for_tests(2, "/session accidental", { thread: topic_id }));
+  await wait_for_for_tests(() => tg.calls.some(call => call.method === "getUpdates" && call.args.offset === 3));
+  const second = inbox.get("2");
+  assert.equal(second?.scope_id, original[0]?.scope_ref, "offset 3 must acknowledge a durable second input in the original scope");
+  assert.equal(second?.semantic_status, "processed");
+  await wait_for_for_tests(() => tg.messages.size === 2);
+  const replies = [...tg.messages.values()];
+  assert.equal(replies[1]?.message_thread_id, topic_id);
+  assert.match(String(replies[1]?.text), /已存在.*first/u);
+  assert.equal(replies[1]?.reply_markup, undefined);
+  assert.deepEqual(sessions.all(), original);
+  assert.equal(db.prepare("SELECT count(*) n FROM trading_systems").get()?.n, 1);
+  no_trading_effects();
+  await wait_for_for_tests(() => db.prepare("SELECT count(*) n FROM outbox_messages WHERE status='sent'").get()?.n === 2);
+
+  assert.equal(core.child.kill("SIGTERM"), true);
+  assert.equal((await core.finished).status, 0);
+  const after_restart = tg.calls.length;
+  await f.start(tg.env);
+  await wait_for_for_tests(() => tg.calls.slice(after_restart).some(call => call.method === "getUpdates" && call.args.offset === 3));
+  assert.deepEqual(inbox.get("2"), second);
+  assert.equal(db.prepare("SELECT count(*) n FROM inbox_events").get()?.n, 2);
+  assert.equal(db.prepare("SELECT count(*) n FROM outbox_messages").get()?.n, 2);
+  assert.equal(tg.messages.size, 2);
+  const recovered = await f.cli(["result", `--request-id=${chat_id}:2`, "--scope", `session:${original[0]?.id}`,
+    "--telegram-user", String(user_id)]);
+  assert.equal(recovered.status, 0, recovered.stderr);
+  assert.equal(JSON.parse(recovered.stdout).text, replies[1]?.text);
+
+  const other_topic = topic_id + 1;
+  tg.updates.push(telegram_message_for_tests(3, "/session other", { thread: other_topic }));
+  await wait_for_for_tests(() => tg.messages.size === 3);
+  const [first, other] = sessions.all();
+  assert.deepEqual(first, original[0]);
+  assert.equal(other?.name, "other");
+  assert.notEqual(other?.id, first?.id);
+  assert.equal(inbox.get("3")?.scope_id, other?.scope_ref);
+  const other_reply = [...tg.messages.values()][2];
+  assert.equal(other_reply?.message_thread_id, other_topic);
+  assert.match(String(other_reply?.text), /请选择.*账户/u);
+  assert.equal([...tg.messages.values()].filter(reply => /已存在/u.test(String(reply.text))).length, 1);
+  no_trading_effects();
+});
+
 test("Telegram only accepts the displayed button in its authorized Topic and replays it once", async (t) => {
   const tg = await create_telegram_fixture_for_tests(t);
   const f = await create_core_fixture_for_tests(t);

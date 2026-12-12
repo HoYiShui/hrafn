@@ -22,15 +22,12 @@ const operation = z.discriminatedUnion("kind", [
 ]);
 const request = z.strictObject({ origin, operation, request_id, now: z.int().nonnegative() });
 const session = z.object({ session_ref: z.uuid(), scope_ref: z.uuid(), system_ref: z.uuid(), version_ref: z.uuid().nullable() });
+const named_session = session.extend({ name: z.string() });
 const target = z.union([telegram_target, z.strictObject({ channel: z.literal("http") })]);
 type Target = z.infer<typeof target>;
 export type SessionRequest = z.input<typeof request>;
 
-function start_session(db: DatabaseSync, name: string, route: Target, now: number): Session | null {
-  if (route.channel === "telegram" && route.topic.kind === "topic" && db.prepare(`SELECT 1 FROM trading_sessions
-    WHERE status='active' AND json_extract(route_json,'$.channel')='telegram' AND json_extract(route_json,'$.chat_id')=?
-      AND json_extract(route_json,'$.topic.kind')='topic' AND json_extract(route_json,'$.topic.topic_id')=?`)
-    .get(route.chat_id, route.topic.topic_id)) return null;
+function start_session(db: DatabaseSync, name: string, route: Target, now: number): Session {
   const system_ref = randomUUID();
   const session_ref = randomUUID();
   const scope_ref = randomUUID();
@@ -53,6 +50,16 @@ function start_session(db: DatabaseSync, name: string, route: Target, now: numbe
       .run(randomUUID(), account, JSON.stringify(facts), now, now, account);
   }
   return { system_ref, session_ref, scope_ref, version_ref: null };
+}
+
+function get_active_session_for_topic(db: DatabaseSync, route: Target) {
+  if (route.channel !== "telegram" || route.topic.kind !== "topic") return null;
+  const row = db.prepare(`SELECT s.id session_ref,c.id scope_ref,s.system_id system_ref,s.default_version_id version_ref,t.name
+    FROM trading_sessions s JOIN conversation_scopes c ON c.session_id=s.id JOIN trading_systems t ON t.id=s.system_id
+    WHERE s.status='active' AND json_extract(s.route_json,'$.channel')='telegram' AND json_extract(s.route_json,'$.chat_id')=?
+      AND json_extract(s.route_json,'$.topic.kind')='topic' AND json_extract(s.route_json,'$.topic.topic_id')=?`)
+    .get(route.chat_id, route.topic.topic_id);
+  return row ? named_session.parse(row) : null;
 }
 
 function get_active_session(db: DatabaseSync, session_ref: string, route: Target) {
@@ -114,7 +121,8 @@ export const session_operations = {
       }
       return { kind: "receipt", json: prior.processing_json } as const;
     }
-    const active = operation.kind === "create" ? start_session(db, operation.args.name, route, now)
+    const existing = operation.kind === "create" ? get_active_session_for_topic(db, route) : null;
+    const active = operation.kind === "create" ? existing ?? start_session(db, operation.args.name, route, now)
       : get_active_session(db, operation.session_ref, route);
     if (!active) return { kind: "not_found" } as const;
     const input_ref = randomUUID();
@@ -124,7 +132,9 @@ export const session_operations = {
       .get(input_ref, active.scope_ref, source, request_id, operation.kind === "button" || (operation.kind === "command"
         && "args" in operation.command) ? "user_callback" : "user_message", active.scope_ref, payload, user, now);
     const input = { ...active, input_ref, now, seq: z.int().parse(row?.seq) };
-    const result = apply_session_command(db, input, operation, route);
+    const result = existing
+      ? refuse_session_command("session_exists", `本话题已存在 Session：${existing.name}（${existing.session_ref}）。`)
+      : apply_session_command(db, input, operation, route);
     const message_ref = enqueue_session_reply(db, active.scope_ref, route, `${route.channel}:reply:${input_ref}`, now,
       result.text, result.state === "presented" ? result.approve.args.view_ref : undefined);
     const json = JSON.stringify({ kind: "session_command", message_ref, result: { session_ref: active.session_ref,
