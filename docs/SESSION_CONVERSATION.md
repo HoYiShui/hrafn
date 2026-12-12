@@ -34,6 +34,8 @@ chat09b result --scope "session:$sid" --request-id demo-ask-09b
 | `failed` | 读 `notice`，按下文核对原输入和已保存的记录。失败不解除确认限制。 |
 | `no_reply` | 这条输入已处理，无回复正文。主动放弃或结束讨论后，原请求也返回此状态。 |
 
+升级时请先更新 core，再更新 agent。旧版 core 不支持 Session 对话。若你试用过 09b 的早期版本，生成回答期间新增证据可能让旧版本保存一份无法被模型服务接受的续接请求。升级会保留原请求，重试耗尽后用 `result` 查失败提示，按下表核对已保存的效果。
+
 ## 处理被拒绝的确认
 
 同一 Session 内只要还有更早的文本未处理完，确认就会因 `pending_text` 被拒绝。重启和超时都不能跳过它。请原发送者在原渠道、原 Session 处理。HTTP 操作员不能代 Telegram 用户处理。
