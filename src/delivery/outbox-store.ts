@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { telegram_target } from "../adapters/telegram/protocol.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
+import { failed_session_input, failed_session_input_ref } from "../runtime/session-queue.js";
 import { get_failed_text_notice } from "../runtime/session-text.js";
 import { define_operation } from "../store/db-operation.js";
 import { applicable, build_watch_list, current_follow_up } from "../watch/lifecycle.js";
@@ -168,12 +169,15 @@ const next_outbox_message = `SELECT pending.id,
     SELECT 1 FROM agent_runs r WHERE r.scope_id=pending.scope_id AND r.status='running' AND r.lease_expires_at>$now))
   ORDER BY pending.operation<>'unpin', pending.next_attempt_at, pending.created_at, pending.id LIMIT 1`;
 
+// The Session driver appends the failure as the last checkpoint in the transaction that pauses the Run.
 const next_failed_topic_text = `SELECT e.id, e.scope_id, s.route_json
-  FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id AND r.scope_id=e.scope_id AND r.status='failed'
+  FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id AND r.scope_id=e.scope_id
   JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
   JOIN trading_sessions s ON s.id=c.session_id AND s.status='active'
   WHERE e.semantic_status='pending' AND e.kind='user_message' AND e.processing_json IS NULL AND e.source GLOB 'telegram:[0-9]*'
     AND json_extract(e.payload_json,'$.target')=s.route_json AND json_extract(s.route_json,'$.topic.kind')='topic'
+    AND CASE r.status WHEN 'failed' THEN 1 WHEN 'queued' THEN e.id=(
+      SELECT ${failed_session_input_ref} FROM checkpoints f WHERE f.run_id=r.id ORDER BY f.sequence DESC LIMIT 1) END
     AND NOT EXISTS (SELECT 1 FROM outbox_messages m WHERE m.dedupe_key IN ('${telegram_failed}'||e.id,'${telegram_reply}'||e.id))
   ORDER BY r.finished_at,e.seq LIMIT 1`;
 
@@ -221,7 +225,9 @@ function is_telegram_session_reply_current(db: DatabaseSync, claim: z.infer<type
   prefix: (typeof telegram_session_prefixes)[number]): boolean {
   const row = db.prepare(`SELECT e.kind input_kind,json_extract(e.principal_json,'$.id') user_id,
       json_extract(e.processing_json,'$.kind') processing_kind,
-      e.semantic_status,e.run_id,r.status run_status,m.scope_id,m.target_snapshot_json,json_extract(e.payload_json,'$.reply_to') reply_to,
+      e.semantic_status,e.run_id,m.scope_id,m.target_snapshot_json,json_extract(e.payload_json,'$.reply_to') reply_to,
+      CASE WHEN ?='${telegram_failed}' AND e.processing_json IS NULL
+        THEN r.status='failed' OR (r.status='queued' AND ${failed_session_input}) END input_failed,
       (s.id=json_extract(e.processing_json,'$.result.session_ref')
         AND m.id=json_extract(e.processing_json,'$.message_ref')) matches_receipt,
       json_extract(e.processing_json,'$.result.state') expected_status,
@@ -237,12 +243,11 @@ function is_telegram_session_reply_current(db: DatabaseSync, claim: z.infer<type
     WHERE m.id=? AND m.operation='send' AND e.source=? AND e.kind IN ('user_message','user_callback')
       AND json_extract(e.principal_json,'$.kind')='user' AND s.status='active' AND t.status<>'archived'
       AND json_extract(m.target_snapshot_json,'$.topic.kind')='topic' AND s.route_json=m.target_snapshot_json
-      AND json_extract(e.payload_json,'$.target')=m.target_snapshot_json`).get(input_ref, claim.id, claim.source);
+      AND json_extract(e.payload_json,'$.target')=m.target_snapshot_json`).get(prefix, input_ref, claim.id, claim.source);
   if (!row || typeof row.user_id !== "string" || !claim.users.includes(row.user_id)) return false;
   if (prefix === telegram_pending) return row.input_kind === "user_message" && row.semantic_status === "pending" && row.run_id === null;
   if (prefix === telegram_failed) return row.input_kind === "user_message" && row.semantic_status === "pending"
-    && row.run_status === "failed"
-    && row.text === get_failed_text_notice(db, input_ref);
+    && row.input_failed === 1 && row.text === get_failed_text_notice(db, input_ref);
   if (row.processing_kind === "telegram_command") return row.input_kind === "user_message";
   if (row.matches_receipt !== 1) return false;
   if (row.processing_kind === "session") {

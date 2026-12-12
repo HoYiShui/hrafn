@@ -6,8 +6,11 @@ const pending_input = z.object({ id: z.uuid(), kind: z.string(), seq: z.int(), r
 
 type PendingInput = z.infer<typeof pending_input>;
 
+export const failed_session_input_ref = `CASE WHEN json_extract(f.state_json,'$.kind')='session_input_failed'
+  THEN json_extract(f.state_json,'$.input_ref') END`;
+
 export const failed_session_input = `EXISTS (SELECT 1 FROM checkpoints f WHERE f.run_id=e.run_id
-  AND json_extract(f.state_json,'$.kind')='session_input_failed' AND json_extract(f.state_json,'$.input_ref')=e.id)`;
+  AND ${failed_session_input_ref}=e.id)`;
 
 export function list_session_candidates(db: DatabaseSync, scope_ref: string, run_ref: string, previous: string | null) {
   const pending = db.prepare(`SELECT id,kind,seq,run_id FROM inbox_events WHERE scope_id=? AND semantic_status='pending'
