@@ -6,6 +6,7 @@ import type {
   CheckpointRef, ClaimGeneration, ConversationScopeRef, ModelCallRef, RunRef, SessionRef, TimestampMs,
 } from "../contracts/protocols.js";
 import { define_operation } from "../store/db-operation.js";
+import { failed_session_input } from "./session-queue.js";
 
 const identifier = z.string().min(1).refine(value => value.isWellFormed() && !value.includes("\0"));
 const scope_ref = z.custom<ConversationScopeRef>(value => identifier.safeParse(value).success);
@@ -64,12 +65,15 @@ function has_pending_input(db: DatabaseSync, id: string, run: string | null): bo
     AND (run_id IS NULL OR run_id=?) LIMIT 1`).get(id, run);
 }
 
+const awaits_input_recovery = `EXISTS (SELECT 1 FROM inbox_events e WHERE e.scope_id=r.scope_id AND e.run_id=r.id
+  AND e.semantic_status='pending' AND ${failed_session_input})`;
+
 function claim_scope_work(db: DatabaseSync, request: RunWorker & { scope_ref: string }): RunClaim | null {
   const { scope_ref: id, lease_owner, lease_ms } = request;
   const now = Date.now();
-  const current = db.prepare(`SELECT id, lease_expires_at, started_at FROM agent_runs
-    WHERE scope_id=? AND status IN ('queued','running')`).get(id);
-  if (current && Number(current.lease_expires_at) > now) return null;
+  const current = db.prepare(`SELECT id,lease_expires_at,started_at,(status='queued' AND ${awaits_input_recovery}) paused
+    FROM agent_runs r WHERE scope_id=? AND status IN ('queued','running')`).get(id);
+  if (current && (current.paused === 1 || Number(current.lease_expires_at) > now)) return null;
   db.prepare(`UPDATE jobs SET status=CASE WHEN r.status='succeeded' THEN 'succeeded' ELSE 'cancelled' END,
       finished_at=max(?,jobs.created_at,r.finished_at) FROM agent_runs r
     WHERE jobs.scope_id=? AND jobs.kind='session_driver' AND jobs.status IN ('queued','running')
@@ -124,7 +128,12 @@ export const tool_call_statuses_sql = `SELECT t.id,t.step_id,t.model_call_id,t.i
 
 export function has_unfinished_steps(db: DatabaseSync, run: RunRef): boolean {
   return !!db.prepare(`SELECT 1 FROM agent_steps s LEFT JOIN model_calls m ON m.step_id=s.id
-    WHERE s.run_id=? AND (s.status<>'succeeded' OR m.status<>'succeeded'
+    WHERE s.run_id=? AND NOT (s.status='failed' AND m.status IS 'failed' AND EXISTS (
+      SELECT 1 FROM checkpoints f JOIN inbox_events e ON e.id=json_extract(f.state_json,'$.input_ref')
+      JOIN checkpoints c ON c.id=m.input_checkpoint_id AND e.id=json_extract(c.state_json,'$.active_input_ref')
+      WHERE f.run_id=s.run_id AND f.step_id=s.id AND json_extract(f.state_json,'$.kind')='session_input_failed'
+        AND json_extract(f.state_json,'$.model_call_ref')=m.id AND e.run_id=s.run_id AND e.semantic_status='processed'))
+    AND (s.status<>'succeeded' OR m.status<>'succeeded'
     OR (s.kind='model' AND (m.id IS NULL OR NOT EXISTS (
       SELECT 1 FROM checkpoints c WHERE c.run_id=s.run_id AND c.step_id=s.id AND c.schema_version=1
         AND json_extract(c.state_json,'$.model_call_ref')=m.id AND json_extract(c.state_json,'$.kind')=
@@ -158,7 +167,8 @@ export const run_operations = {
         WHERE j.kind='session_driver' AND j.status IN ('queued','running') AND r.status IN ('succeeded','failed','cancelled')
       UNION SELECT scope_id FROM inbox_events WHERE semantic_status='pending' AND run_id IS NULL
     ) SELECT scope_id FROM work WHERE NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.scope_id=work.scope_id
-      AND r.status='running' AND r.lease_expires_at>?) ORDER BY scope_id`).all(now, now, now)
+      AND ((r.status='running' AND r.lease_expires_at>?) OR (r.status='queued' AND ${awaits_input_recovery})))
+      ORDER BY scope_id`).all(now, now, now)
       .map(row => scope_ref.parse(row.scope_id));
   }),
   claim_scope_work: define_operation("write", lease.extend({ scope_ref: identifier }), claim_scope_work),

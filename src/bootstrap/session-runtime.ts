@@ -90,6 +90,12 @@ export async function start_session_runtime(database: string, sources: FactSourc
   const invalidate_watch_if_inapplicable: CoreWatchCommands["invalidate_watch_if_inapplicable"] =
     command => db.execute("invalidate_watch_if_inapplicable", command);
   return {
+    get_session_access: (args: z.input<typeof session_operations.get_session_access.input>, signal: AbortSignal) =>
+      db.execute("get_session_access", args, signal),
+    async invoke_tool(args: z.input<typeof session_operations.register_session_tool.input>, signal: AbortSignal) {
+      await db.execute("register_session_tool", args, signal);
+      return db.execute("commit_session_tool", args, signal);
+    },
     run_binding_work,
     invalidate_watch_if_inapplicable,
     get_read_authorization: (account_ref: string, signal: AbortSignal) =>

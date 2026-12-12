@@ -35,6 +35,10 @@ macOS arm64，Node.js 24.13.1，SQLite 3.51.2。前置提交 `feb2fdd` 无可启
 
 在 `75f872a` 基线回放两个截止时刻，均为零提醒。在联调快照 `bf51f5c` 上，第一段为零提醒。随后退出本机 Telegram 客户端，再回放第二段。core 向同一 Topic 发送了一条合成提醒。重新打开客户端后仅见这一条。强杀 core 并重启后无重复提醒。补讨论走同一 Session 的 HTTP 入口，历史核对到 9 条记录、2 条 Memory 和 2 条未来分支。联调没有真实交易。
 
-用户仍需评阅提醒是否有用，并记录反馈。09 的结构化 `/discuss` 与 HTTP `discuss` 可以保存观点。普通 Session 自由文本仍在 Inbox 待处理，模型消费由 09b 单独交付。交易批准由后续交付验收。
+用户仍需评阅提醒是否有用。上述 09 联调使用结构化 `/discuss` 与 HTTP `discuss` 保存观点，当时普通文本仍在 Inbox 待处理。该版本全量历史超过 1 MiB 时曾报 `API_UNAVAILABLE`。当前请按[分页说明](../../docs/SESSION_WATCH.md#分页读取长会话)逐页读取 `follow_up`、`context.records` 和 `context.links`。
 
-历史超过 1 MiB 时，`hrafn session <session_ref>` 的全量读取报 `API_UNAVAILABLE`，退出码为 `11`。使用同一 core 的鉴权配置直接请求 `GET /v1/sessions/<session_ref>`，可读取 `follow_up`、`context.records` 和 `context.links`。此时 core 仍在线，Session 历史分页单独交付。
+### 09b 原话题对话与恢复
+
+在授权测试群用隔离库创建一个合成 Session。core 发出一条固定提醒后，测试者在原 Topic 用客户端的“回复”引用这条提醒，询问合成代号。模型调用一次，回答与原提醒一致。核对原消息编号、保存的原文、收件与投递回执，重启后未重复投递。没有新增提案决定或订单。本次联调在早期候选上完成，用户对回复和提醒的评阅仍待记录。
+
+按[对话与恢复手册](../../docs/SESSION_CONVERSATION.md)查询每条输入。离线回归可运行 `mise exec -- pnpm test:recovery`。其中[会话测试](../recovery/session-conversation.test.ts)核验引用来源和截断，[调度测试](../recovery/session-scheduling.test.ts)核验旧版 core 和授权超时，[澄清测试](../recovery/session-clarification.test.ts)核验跨轮重申及失败后保留的效果。

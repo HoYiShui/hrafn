@@ -25,6 +25,12 @@
 
 `node:http` 将请求头限制为 8 KiB 并设置 2 秒头部期限。应用从解析完成的请求头起计 3 秒，JSON 请求体上限为 32 KiB。断开和截止会取消读体及尚未提交的数据库调用。提交后连接断开仍可查询回执。
 
-[CLI](../../cli/README.md) 使用同一 API。`GET /v1/results/<id>` 按原回执身份查回 General 输入的 `event_ref` 和 `state`。状态为 `pending`、`failed`、`no_reply` 或 `reply`。`reply` 包含正文和投递状态。HTTP 的 `available` 表示可以读取。Telegram 使用与接收回执相同的聊天、更新和用户标识。
+[CLI](../../cli/README.md) 使用同一 API。`GET /v1/results/<id>` 按原回执身份查回 General 或 Session 输入的 `event_ref` 和 `state`。Session 普通文本已收件但尚未纳入 Run 时也返回 `404`。用 `?scope=session:<session_ref>` 先查收件，再查 `pending`、`failed`、`no_reply` 或 `reply`。Telegram 查询另带 `telegram_user_id`。见[结果与恢复](../../../docs/SESSION_CONVERSATION.md#看结果决定下一步)。
+
+普通客户端用 `POST /v1/sessions/<session_ref>` 提交 `withdraw_text` 或 `finish_text`。请求头带新的 `Idempotency-Key`，正文的 `input_ref` 填原收件回执的 `event_ref`。
+
+## 内部工具通道
+
+Session 用 `POST /v1/session/access` 核验当前工作，经 `POST /v1/tools` 提交 `kind: session_tool`。两个接口都使用独立的回环工具端口和工具令牌。
 
 `POST /v1/general/access` 和 `POST /v1/tools` 仅在独立的回环端口上接受 `TOOL_RUNTIME_TOKEN`。外部 API 令牌不能调用[内部工具](../../tool_runtime/README.md)。前者只接受 `scope`、`run_ref` 和 `claim_generation`。core 查出当前输入，按实时渠道权限返回 `input_ref`、`allowed` 和本次启动的随机 `core_instance`。该 UUID 只标识授权来源。回包不含渠道白名单或凭据。缺失或无法核实实例时，agent 暂停派发并重新申请授权。授权后，`receipts` 包含尚未收尾批次中已成功的原工具回执。无权时该数组为空。后者按模型已保存的调用映射登记和提交工具。

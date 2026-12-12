@@ -1,0 +1,38 @@
+import type { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
+import { session_batch_limit } from "../contracts/conversation.js";
+
+const pending_input = z.object({ id: z.uuid(), kind: z.string(), seq: z.int(), run_id: z.uuid().nullable() });
+
+type PendingInput = z.infer<typeof pending_input>;
+
+export function is_session_batch_revoked(db: DatabaseSync, run: string, model_call: string) {
+  return !!db.prepare(`SELECT 1 FROM agent_runs WHERE id=? AND json_extract(error_json,'$.kind')='access_denied'
+    AND json_extract(error_json,'$.model_call_ref')=?`).get(run, model_call);
+}
+
+export const failed_session_input_ref = `CASE WHEN json_extract(f.state_json,'$.kind')='session_input_failed'
+  THEN json_extract(f.state_json,'$.input_ref') END`;
+
+export const failed_session_input = `EXISTS (SELECT 1 FROM checkpoints f WHERE f.run_id=e.run_id
+  AND ${failed_session_input_ref}=e.id)`;
+
+export function list_session_candidates(db: DatabaseSync, scope_ref: string, run_ref: string, previous: string | null) {
+  // While the active input is pending, earlier text that regains access must stay outside this Run.
+  // Exclude it before LIMIT so later feedback still fits.
+  const pending = db.prepare(`SELECT id,kind,seq,run_id FROM inbox_events WHERE scope_id=:scope_ref AND semantic_status='pending'
+    AND (run_id=:run_ref OR (run_id IS NULL AND seq>coalesce((
+      SELECT seq FROM inbox_events WHERE id=:previous AND run_id=:run_ref AND semantic_status='pending'
+    ),0))) ORDER BY run_id IS NULL, kind='watch', seq LIMIT :batch_limit`)
+    .all({ scope_ref, run_ref, previous, batch_limit: session_batch_limit }).map(row => pending_input.parse(row));
+  const watch = pending.find(row => row.kind === "watch" && row.id === previous);
+  if (watch) return [watch];
+  return pending.filter(row => row.kind !== "watch" || row === pending[0]).sort((a, b) => a.seq - b.seq);
+}
+
+export function get_session_active(candidates: PendingInput[], previous: string | null, readable: ReadonlySet<string>) {
+  return candidates.find(row => row.id === previous)
+    ?? candidates.find(row => row.kind === "user_message" && readable.has(row.id))
+    ?? candidates.find(row => row.kind === "user_message")
+    ?? candidates[0];
+}

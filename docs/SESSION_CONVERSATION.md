@@ -1,0 +1,62 @@
+# 09b 在同一 Session 对话和恢复
+
+## 在 Telegram 继续讨论
+
+在已授权的 Topic 发 `/session 回撤观察` 创建 Session。已有 Session 时直接发文字。收到固定提醒后，点“回复”发“这次复查依据是什么？”模型回复会回到原 Topic。追问或回答澄清时，在原 Topic 发新消息。
+
+直接引用仅限本机器人在同一聊天、Topic 和 Session 发送成功的固定提醒。core 按消息编号查回原文、触发依据和当前适用性，忽略客户端引文。跨话题引用或引用普通回复时，core 不接收这条提问。
+
+agent 离线时，core 仍可发固定提醒。用 `/discuss <提醒编号> 正文` 记录观点，独立讨论用 `/discuss 正文`。两者都不调用模型，也不处理已有普通文本。[查看 Watch 与提醒编号](SESSION_WATCH.md#在-topic-操作)
+
+## 在本机发送一条合成消息
+
+按[角色配置](../src/bootstrap/README.md#进程边界)启动使用隔离库和本机模型服务的 core、agent。在仓库根目录运行，客户端沿用 core 的 `API_PORT` 和 `API_AUTH_TOKEN`。示例需要 `jq`。
+
+```sh
+chat09b() { mise exec -- pnpm --silent hrafn "$@"; }
+sid=$(printf '%s' '{"name":"回撤观察"}' | chat09b session new --request-id demo-create-09b | jq -er .session_ref)
+printf '%s' '收盘还没确认，复查时应该记录什么？' | chat09b send --scope "session:$sid" --request-id demo-ask-09b
+chat09b receipt --scope "session:$sid" --request-id demo-ask-09b
+chat09b result --scope "session:$sid" --request-id demo-ask-09b
+```
+
+`send` 返回 `accepted`、`event_ref` 和 `seq`。`notice` 描述收件时的状态。断线后先用 `receipt` 查收件，再用 `result` 查处理结果。重投用原请求 ID、scope 和正文。新问题换新 ID。`session:` 后填创建时的 `session_ref`，不要填 `scope_ref` 或 Topic 编号。
+
+[HTTP](../src/adapters/http/README.md) 对应 `POST /v1/messages`、`GET /v1/receipts/<请求ID>` 和 `GET /v1/results/<请求ID>`，都带 `?scope=session:<session_ref>`。查 Telegram 输入时用原消息的 `--request-id=<chat_id>:<update_id>` 和 `--telegram-user <原用户ID>`，HTTP 追加 `&telegram_user_id=<原用户ID>`。
+
+## 看结果决定下一步
+
+| `result` 返回 | 下一步 |
+| --- | --- |
+| HTTP `404`，CLI `NOT_FOUND`，退出码 `9` | 先核对 `receipt` 和查询身份。已收件的普通文本在 agent 纳入 Run 前也会返回 404。检查 agent 和工具服务，稍后重查原请求。 |
+| `pending` | 已纳入 Run。稍后重查。连续消息可一起读，按 `seq` 处理，晚到的消息在后续模型请求中纳入。若前一条失败，先处理那条。 |
+| `reply` | 读 `text` 和 `delivery.status`。HTTP `available` 表示可读。Telegram `sent` 表示发送成功，`response_lost` 表示送达未知，勿盲目重发。回复可能是澄清问题。 |
+| `failed` | 读 `notice`，按下文核对原输入和已保存的记录。失败不解除确认限制。 |
+| `no_reply` | 这条输入已处理，无回复正文。主动放弃或结束讨论后，原请求也返回此状态。 |
+
+升级时请先更新 core，再更新 agent。旧版 core 不支持 Session 对话。若你试用过 09b 的早期版本，生成回答期间新增证据可能让旧版本保存一份无法被模型服务接受的续接请求。升级会保留原请求，重试耗尽后用 `result` 查失败提示，按下表核对已保存的效果。
+
+## 处理被拒绝的确认
+
+同一 Session 内只要还有更早的文本未处理完，确认就会因 `pending_text` 被拒绝。重启和超时都不能跳过它。请原发送者在原渠道、原 Session 处理。HTTP 操作员不能代 Telegram 用户处理。
+
+| 原输入的情况 | Telegram 命令 | HTTP 命令正文 | 成功回执 |
+| --- | --- | --- | --- |
+| 误发且尚未纳入 Run，或失败后提示可放弃 | `/withdraw <input_ref>` | `{"kind":"withdraw_text","input_ref":"<event_ref>"}` | `withdrawn` |
+| 回复失败，提示已有记录或已关闭澄清，核对后决定保留 | `/finish <input_ref>` | `{"kind":"finish_text","input_ref":"<event_ref>"}` | `finished`，`retained_refs` 列出保留的记录 |
+
+`input_ref` 填原收件回执的 `event_ref`。HTTP 用新的 `Idempotency-Key` 提交到 `POST /v1/sessions/<session_ref>`，或把 JSON 送入 `chat09b session "$sid" --request-id <新请求ID>`。用 `chat09b session "$sid"` 核对已保存的证据、Memory 和观察，勿重复提交。仍有未决调用或无法核对的关闭记录时，处理失败的文本继续阻止确认。收到 `not_withdrawable` 或 `not_finishable` 后重查原结果。
+
+普通追问可随回复完成。阻塞澄清 `needs_clarification` 会继续阻止确认。原发送者须发新消息明确说明无需修改或放弃原请求，等 core 记录澄清已关闭。关闭澄清不会修改、取消或批准提案。
+
+如果这条消息关闭了澄清，随后处理失败，按 `notice` 对这条消息的 `input_ref` 提交 `finish_text`。core 会核对成功工具回执和关闭依据。`retained_refs` 只列这条消息新增的效果。重申以前的关闭决定会保留原处理人和原回执。若这次没有新增效果，按提示使用 `withdraw_text`。
+
+处理失败输入后，逐条用原请求 ID 查同批消息的 `result`。仍为 `pending` 的消息会继续处理。若权限变化导致整批 `failed`，恢复权限不会自动重放这些消息。每条失败消息都要由原发送者在原渠道按各自的 `notice` 处理，包括未被撤权的发送者。未处理完的前序文本仍会阻止确认。
+
+全部前序文本处理完后，重新核对展示，换新请求 ID 或再次点击确认。重投旧请求始终返回原拒绝。
+
+## 工具与执行边界
+
+模型可引用本 Session 的系统版本、观察、证据、历史讨论和 Memory。核对来源时，用 `chat09b session "$sid"` 查看 `context.records` 和 `context.links`，对照 `record_ref` 和 `revision`。[Session 工具](../src/tool_runtime/README.md)只把当前输入记为未核实证据，可根据可读记录新增 Memory。有已确认系统版本时可申请一次定时复查，取消普通观察须核对修订号。
+
+core 重新检查 Watch 的适用性。Watch 保留触发来源，不重复发送固定提醒，不能冒充用户、关闭澄清或批准操作。系统和绑定仍走[结构化确认](SESSION_BINDINGS.md#分别确认系统和绑定)。对话工具不能批准或发送订单。订单提案与独立批准留待 10。

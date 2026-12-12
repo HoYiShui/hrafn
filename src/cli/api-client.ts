@@ -32,7 +32,7 @@ const receipt = z.object({ schema_version: z.literal(1), kind: z.literal("accept
   delivery: z.object({ status, attempts: z.int().nonnegative(), finished_at: z.int().nonnegative().nullable() }).optional() });
 const result = z.object({ schema_version: z.literal(1), kind: z.literal("result"), event_ref: z.uuid() });
 const general_result = z.discriminatedUnion("state", [
-  result.extend({ state: z.enum(["pending", "no_reply", "failed"]) }),
+  result.extend({ state: z.enum(["pending", "no_reply", "failed"]), notice: z.string().max(1024).optional() }),
   result.extend({ state: z.literal("reply"), text: user_message.shape.text,
     delivery: z.object({ status: z.union([status, z.literal("available")]), attempts: z.int().nonnegative(),
       finished_at: z.int().nonnegative().nullable() }) }),

@@ -230,6 +230,35 @@ test("withdrawal retires only the idle Session wakeup in scan_ready_scopes and C
   await check(false, 0, 0);
 });
 
+test("Session result distinguishes queued text from a failed Run and preserves the original refusal", async t => {
+  const f = await setup_for_tests(t);
+  const session = await f.create("offline");
+  const draft = await f.post(session, bind());
+  const args = ["--scope", `session:${session}`, "--request-id", "offline"];
+  const sent = await f.cli(["send", ...args], "question");
+  assert.equal(sent.status, 0);
+  const { scope_ref, event_ref } = z.object({ scope_ref: z.uuid(), event_ref: z.uuid() }).parse(JSON.parse(sent.stdout));
+  const result = () => f.cli(["result", ...args]);
+  assert.equal((await result()).status, 9);
+  const db = await open_database(f.db);
+  try {
+    const claim = await db.execute("claim_scope_work", { scope_ref, lease_owner: "offline", lease_ms: 30000 });
+    assert.ok(claim);
+    const step = await db.execute("prepare_run_step", { claim, model: { provider: "offline", model: "test", request_json: "{}" } });
+    assert.equal(step.kind, "model");
+    assert.equal(JSON.parse((await result()).stdout).state, "pending");
+    await db.execute("record_model_failure", { claim, model_call_ref: step.model_call_ref, status: "max_tokens" });
+  } finally { await db.close(); }
+  assert.equal(JSON.parse((await result()).stdout).state, "failed");
+  const refused = await f.approve(session, draft, "blocked");
+  assert.equal(refused.reason, "pending_text");
+  assert.equal(refused.pending_input_ref, event_ref);
+  assert.equal((await f.post(session, { kind: "withdraw_text", input_ref: event_ref })).state, "withdrawn");
+  assert.equal(JSON.parse((await result()).stdout).state, "no_reply");
+  assert.deepEqual(await f.approve(session, draft, "blocked"), refused);
+  assert.equal((await f.approve(session, draft, "new")).state, "active");
+});
+
 test("withdrawal cannot resolve an incorporated blocking clarification", async t => {
   const f = await setup_for_tests(t);
   const id = await f.create("clarification");

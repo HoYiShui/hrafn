@@ -390,6 +390,66 @@ for (const restart of ["core", "agent"]) {
   });
 }
 
+for (const expire of [false, true]) {
+  test(`an authorized General Run recovers after two access 503s across core restart (expire before renewal=${expire})`, async t => {
+    const app = await create_general_for_tests(t, () => [completion, ...reads.slice(1)]);
+    const core = await app.start("core");
+    const ref = await app.send("temporary-outage");
+    const db = app.sql();
+    const get_lease = db.prepare("SELECT lease_expires_at FROM agent_runs WHERE id=?");
+    const calls: z.infer<typeof tool_request>[] = [];
+    let outage: { run_ref: string; expires: number; remaining: number } | undefined;
+    let expired = false;
+    const proxy = await serve_for_tests(t, async (body, path, res) => {
+      const access = path === "/v1/general/access";
+      if (access && outage && outage.remaining > 0) {
+        assert.equal(get_lease.get(outage.run_ref)?.lease_expires_at, outage.expires, "503 must not renew the Run claim");
+        outage.remaining--;
+        return void res.writeHead(503).end();
+      }
+      assert.ok(access || path === "/v1/tools");
+      const payload = z.record(z.string(), z.unknown()).parse(JSON.parse(body));
+      const response = await app.invoke(payload, app.env.TOOL_RUNTIME_TOKEN, path);
+      const data = await response.text();
+      assert.equal(response.status, 200);
+      if (access) {
+        if (expire && outage && !expired) {
+          const decision = z.object({ claim_generation: z.int(), allowed: z.literal(true) }).parse(JSON.parse(data));
+          assert.equal(decision.claim_generation, calls[0]?.host.claim_generation);
+          assert.equal(db.prepare("UPDATE agent_runs SET lease_expires_at=started_at+1 WHERE id=?").run(outage.run_ref).changes, 1);
+          expired = true;
+        }
+        return void res.end(data);
+      }
+      const call = tool_request.parse(payload);
+      calls.push(call);
+      if (calls.length === 1) {
+        const run_ref = z.uuid().parse(call.host.run_ref);
+        const expires = z.int().parse(get_lease.get(run_ref)?.lease_expires_at);
+        outage = { run_ref, expires, remaining: 2 };
+        await stop_for_tests(core);
+        await app.start("core");
+        res.destroy();
+        return;
+      }
+      res.end(data);
+    });
+    await app.start("agent", { TOOL_RUNTIME_PORT: proxy });
+    await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM agent_runs WHERE status='succeeded'").get(), 9000);
+
+    assert.equal(outage?.remaining, 0);
+    assert.equal(expired, expire);
+    const [first, resumed] = calls;
+    assert.equal(calls.length, 2);
+    assert.ok(first && resumed);
+    assert.equal(resumed.host.claim_generation, first.host.claim_generation + Number(expire));
+    assert.equal(resumed.host.run_ref, first.host.run_ref);
+    assert.equal(resumed.host.input_ref, ref);
+    assert.equal(app.requests.length, 1);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 1);
+  });
+}
+
 test("two 3450ms receipts fit separate leases and leave a single batch checkpoint", async t => {
   const app = await create_general_for_tests(t, n => n === 1 ? [...reads.slice(0, 1), completion] : [text]);
   await app.start("core");

@@ -1,0 +1,110 @@
+import { z } from "zod";
+import { evidence } from "./evidence.js";
+import { assistant_blocks, completion, general_work, parse_complete_message, response } from "./general.js";
+import { instant, note } from "./watch.js";
+
+const reference = z.strictObject({ record_ref: z.uuid(), revision: z.int().positive() });
+const context = z.strictObject({ source: reference.optional() });
+const target = z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("proposal"), proposal_ref: z.uuid() }),
+  z.strictObject({ kind: z.literal("item"), item_ref: z.uuid() })]);
+const targets = z.array(target).min(1).max(16);
+const processing = z.discriminatedUnion("kind", [completion.extend({ kind: z.literal("done") }),
+  z.strictObject({ kind: z.literal("blocking_clarification"), targets,
+    question: z.strictObject({ content: completion.shape.basis }) })]);
+const resolution = z.strictObject({ clarification_refs: z.array(z.uuid()).min(1).max(16),
+  resolution: z.strictObject({ kind: z.enum(["clarified_without_change", "abandoned_request"]), explanation: note }) });
+const statement = evidence.options[0].extend({ content: evidence.options[0].shape.content.extend({
+  sources: z.tuple([z.strictObject({ kind: z.literal("current_input") })]),
+  verification: z.strictObject({ kind: z.literal("unverified"), limitations: note }),
+  assessments: z.tuple([]), dependents: z.tuple([]),
+}) });
+const memory = z.strictObject({ target: z.strictObject({ kind: z.literal("create") }),
+  sources: z.array(reference).min(1).max(16), content: note });
+const review = z.strictObject({ kind: z.literal("create"), draft: z.strictObject({ kind: z.literal("observation"),
+  condition: note, purpose: note, trigger: z.strictObject({ kind: z.literal("review"), due_at_ms: instant }),
+  basis: z.array(reference).min(1).max(16).optional() }) });
+const cancel = z.strictObject({ kind: z.literal("observation"), watch_ref: z.uuid(), expected_revision: z.int().positive(), reason: note });
+const catalog = {
+  build_session_context: [context, "Read current Session context or one accessible record at the given revision."],
+  record_evidence: [statement, "Save an unverified claim from this active input. Use unknown times with reasons when unavailable."],
+  record_memory: [memory, "Save discussion background based on current records. Never store authorization or balances."],
+  register_watch: [review, "Request a one-time review in this Session under its confirmed system version. No execution."],
+  cancel_watch: [cancel, "Cancel an ordinary observation at its expected revision. Cannot cancel a discussion timer."],
+  record_clarification_resolution: [resolution, "Close only named open questions explicitly clarified or abandoned by the current user without business changes."],
+  record_input_processing: [processing, "Finish the active input once. Ask a blocking question only about an existing pending proposal or item."],
+} as const;
+export const session_tools = Object.entries(catalog).map(([name, [schema, description]]) => {
+  const { $schema, ...fields } = z.toJSONSchema(schema, {
+    target: "draft-7",
+    override({ jsonSchema }) {
+      const { items } = jsonSchema;
+      if (!Array.isArray(items) || items.length > 1) return;
+      jsonSchema.minItems = items.length;
+      jsonSchema.maxItems = items.length;
+      jsonSchema.items = items[0] ?? {};
+      delete jsonSchema.additionalItems;
+    },
+  });
+  return { name, description, input_schema: { ...fields, type: "object" as const } };
+});
+
+export const session_work = general_work.extend({ scope: z.strictObject({ kind: z.literal("session"),
+  scope_ref: z.uuid(), session_ref: z.uuid() }) });
+const host = session_work.extend({ tool_call_ref: z.uuid(), model_call_ref: z.uuid(), input_ref: z.uuid(), core_instance: z.uuid() });
+const envelope = z.strictObject({ kind: z.literal("session_tool"), host });
+function command<N extends keyof typeof catalog>(name: N) {
+  const args: (typeof catalog)[N][0] = catalog[name][0];
+  return envelope.extend({ tool_name: z.literal(name), args });
+}
+export const session_request = z.discriminatedUnion("tool_name", [
+  command("build_session_context"), command("record_evidence"), command("record_memory"), command("register_watch"),
+  command("cancel_watch"), command("record_clarification_resolution"), command("record_input_processing"),
+]);
+export type SessionTool = z.infer<typeof session_request>;
+const result = z.union([
+  z.strictObject({ kind: z.literal("done"), input_ref: z.uuid(), message_refs: z.array(z.uuid()).max(1) }),
+  z.strictObject({ kind: z.literal("blocking_clarification"), clarification_ref: z.uuid(), targets, question_message_ref: z.uuid() }),
+  z.strictObject({ closures: z.array(z.strictObject({ clarification_ref: z.uuid(), resolved_by_input_ref: z.uuid() })).min(1) }),
+  reference, reference.extend({ affected_sessions: z.tuple([]) }),
+  z.strictObject({ watch_ref: z.uuid(), revision: z.int().positive(), registration: z.literal("pending") }),
+  z.strictObject({ watch_ref: z.uuid(), revision: z.int().positive(), status: z.literal("cancelled") }),
+  z.strictObject({ context_json: z.string() }),
+]);
+const accepted = z.strictObject({ kind: z.literal("accepted"), value: result });
+export const session_receipt = z.strictObject({ schema_version: z.literal(1), kind: z.literal("session_tool"),
+  tool_name: z.enum(Object.keys(catalog)), tool_call_ref: z.uuid(), input_ref: z.uuid(),
+  outcome: z.union([accepted, z.strictObject({ kind: z.literal("duplicate"), canonical_tool_call_ref: z.uuid(), result: accepted }),
+    z.strictObject({ kind: z.literal("rejected"), reason: z.enum(["invalid_reference", "item_not_applicable", "input_not_eligible"]) })]) });
+export const session_batch_limit = 8;
+const batch_refs = z.array(z.uuid()).max(session_batch_limit);
+export const session_access = session_work.extend({ schema_version: z.literal(1), kind: z.literal("session_access"),
+  input_ref: z.uuid().nullable(), allowed: z.boolean(), candidate_input_refs: batch_refs, visible_input_refs: batch_refs,
+  receipts: z.array(session_receipt).max(32) });
+export const session_access_response = session_access.extend({ core_instance: z.uuidv4() });
+
+const use = z.strictObject({ type: z.literal("tool_use"), id: response.shape.id, name: z.string(),
+  input: z.record(z.string(), z.unknown()), caller: z.strictObject({ type: z.literal("direct") }).exactOptional() });
+export const session_assistant_content = z.array(z.union([...assistant_blocks, use])).min(1).max(32);
+const message = response.extend({ content: session_assistant_content });
+export function parse_session_reply(response_json: string) {
+  const { content, stop_reason, usage } = message.parse(parse_complete_message(response_json));
+  const calls = content.filter(block => block.type === "tool_use");
+  if ((stop_reason === "tool_use") !== !!calls.length || new Set(calls.map(c => c.id)).size !== calls.length) {
+    throw new Error("Invalid Session tool batch");
+  }
+  if (!calls.length) {
+    const reply = content.filter(b => b.type === "text").map(b => b.text).join("\n");
+    calls.push({ type: "tool_use", name: "record_input_processing", id: "final_reply",
+      input: { kind: "done", basis: "Final model reply", outcome: { kind: "reply", reply: { content: reply } } } });
+  }
+  const tools = calls.map(({ id, name, input }) => {
+    const definition = session_request.options.find(option => option.shape.tool_name.value === name);
+    if (!definition) throw new Error("Unknown Session tool");
+    const args_json = JSON.stringify(definition.shape.args.parse(input));
+    if (Buffer.byteLength(args_json) > 30000) throw new Error("Oversize Session tool");
+    return { tool_use_id: id, tool_name: name, args_json };
+  });
+  const finishes = tools.filter(t => t.tool_name === "record_input_processing");
+  if (new Set(finishes.map(t => t.args_json)).size > 1) throw new Error("Conflicting dispositions");
+  return { content, usage, tools };
+}

@@ -54,7 +54,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
           const instance = start_core_instance(path, shutdown.signal);
           stop_tools = await start_http({ kind: "enabled", host: loopback,
             port: config.TOOL_RUNTIME_PORT, auth_token: config.TOOL_RUNTIME_TOKEN },
-            request => route_tool_request(db, request, instance, !!stop_http, telegram), shutdown.signal);
+            request => route_tool_request(db, sessions, request, instance, !!stop_http, telegram), shutdown.signal);
         }
         if (!shutdown.signal.aborted) {
           tasks.push(sessions.run_unbindings(shutdown.signal), sessions.run_watches(shutdown.signal),

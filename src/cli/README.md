@@ -26,11 +26,11 @@ mise exec -- pnpm --silent hrafn receipt --request-id demo-1
 mise exec -- pnpm --silent hrafn health
 ```
 
-Pass `--scope "session:<id>"` to send or query a Session message. Supply the exact ID, including any Unicode characters or spaces. With Telegram configured, use the ID returned by `/hrafn_receipt` and the sending user's ID. For example, use `receipt --request-id=-111:14 --telegram-user 42 --scope session:test-session`. The `result` command includes `delivery` when core has a reply.
+For a [Session conversation](../../docs/SESSION_CONVERSATION.md#在本机发送一条合成消息), pass `--scope "session:$sid"` to `send`, `receipt`, and `result`. Set `sid` to the `session_ref` returned by `session new`. For a Telegram message or button click, use its own `--request-id=<chat_id>:<update_id>` and `--telegram-user <user_id>`. `/hrafn_receipt` identifies only that command.
 
-With core running, use `mise exec -- pnpm --silent hrafn result --scope "session:$sid" --request-id confirm-bind` to read the confirmation in the [Session guide](../../docs/SESSION_BINDINGS.md#分别确认系统和绑定). Set `sid` to the `session_ref` returned when core created the Session. For a Telegram command or button click, use `--request-id=<chat-id>:<update-id>` and `--telegram-user <user-id>`.
+`send` and `receipt` confirm storage. Until the agent includes the Session input in a Run, `result` can return `NOT_FOUND` even with a valid receipt. Check the scope and sender, then repeat `result` with the same ID. If processing fails, read `notice` before taking action. [Recover a failed input or answer a clarification](../../docs/SESSION_CONVERSATION.md#处理被拒绝的确认)
 
-For a Session, `send` records plain text and returns `event_ref` and a notice. Pending text blocks confirmation. The sender can withdraw a specific mistaken message through its original channel and then confirm again with a new request ID or button click. Replaying the old confirmation ID returns its original refusal. [Withdraw a mistaken message](../../docs/SESSION_BINDINGS.md#放弃一条误发文本)
+With core alone, use `mise exec -- pnpm --silent hrafn result --scope "session:$sid" --request-id confirm-bind` to read the confirmation in the [binding guide](../../docs/SESSION_BINDINGS.md#分别确认系统和绑定).
 
 With [core and agent running](../bootstrap/README.md), run `mise exec -- pnpm --silent hrafn result --request-id demo-1` to read the General reply. Use `result --request-id=-111:13 --telegram-user 42` for a Telegram update. The command prints `pending`, `failed`, `no_reply`, or `reply` in `state`. A `reply` includes the text and delivery status. HTTP `available` means the reply is ready to read. Telegram `sent` means core recorded a successful send. Keep result output private.
 

@@ -4,7 +4,7 @@ import type { GeneralInputRef, GeneralToolArgsByName, GeneralToolRequest, Genera
   ClaimGeneration, ConversationScopeRef, MessageRef, ModelCallRef, RunRef, ToolCallRef, ToolOutcome } from "./protocols.js";
 
 const text = z.string().min(1).max(4096).refine(value => value.trim() !== "" && value.isWellFormed() && !value.includes("\0"));
-const completion = z.strictObject({
+export const completion = z.strictObject({
   basis: text,
   outcome: z.discriminatedUnion("kind", [
     z.strictObject({ kind: z.literal("reply"), reply: z.strictObject({ content: text }) }),
@@ -88,13 +88,15 @@ const citation = z.discriminatedUnion("type", [
 const use = z.strictObject({ type: z.literal("tool_use"), id, name: z.literal("get_health_status"), input: health,
   caller: z.strictObject({ type: z.literal("direct") }).exactOptional() });
 // Only the assistant side of a tool continuation can replay these blocks.
-export const general_assistant_content = z.array(z.union([
+export const assistant_blocks = [
   z.object({ type: z.literal("text"), text: z.string(), citations: z.array(citation).nullable().exactOptional() }),
   z.strictObject({ type: z.literal("thinking"), thinking: z.string(), signature: z.string() }),
   z.strictObject({ type: z.literal("redacted_thinking"), data: z.string() }),
+] as const;
+export const general_assistant_content = z.array(z.union([...assistant_blocks,
   use, use.extend({ name: z.literal("record_general_input_processing"), input: completion }),
 ])).min(1).max(32);
-const response = z.object({ role: z.literal("assistant"), type: z.literal("message"), id,
+export const response = z.object({ role: z.literal("assistant"), type: z.literal("message"), id,
   stop_reason: z.enum(["tool_use", "end_turn", "stop_sequence"]), content: general_assistant_content,
   usage: z.object({ input_tokens: count, output_tokens: count, cache_read_input_tokens: count.nullish(),
     cache_creation_input_tokens: count.nullish() }),
@@ -102,12 +104,16 @@ const response = z.object({ role: z.literal("assistant"), type: z.literal("messa
 
 export class TruncatedMessageError extends Error {}
 
-export function parse_general_reply(response_json: string) {
+export function parse_complete_message(response_json: string) {
   const raw = parse_json_with_unique_keys(response_json);
   if (raw && typeof raw === "object" && "stop_reason" in raw && raw.stop_reason === "max_tokens") {
     throw new TruncatedMessageError("Incomplete model reply");
   }
-  const { content, stop_reason, usage } = response.parse(raw);
+  return raw;
+}
+
+export function parse_general_reply(response_json: string) {
+  const { content, stop_reason, usage } = response.parse(parse_complete_message(response_json));
   const calls = content.filter(block => block.type === "tool_use");
   if ((stop_reason === "tool_use") !== !!calls.length || new Set(calls.map(call => call.id)).size !== calls.length) {
     throw new Error("Invalid tool batch");

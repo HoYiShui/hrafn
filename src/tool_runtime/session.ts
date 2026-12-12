@@ -11,7 +11,7 @@ import { create_session, decision, demo_account, refuse_session_command, session
   type Session, type SessionInput, type SessionResult } from "../contracts/session.js";
 import { mark_scope, mark_signal } from "../contracts/watch.js";
 import { finish_idle_session_driver } from "../runtime/ingress.js";
-import { withdraw_session_text } from "../runtime/session-text.js";
+import { close_session_text } from "../runtime/session-text.js";
 import { define_operation } from "../store/db-operation.js";
 import { replay_session_mark } from "../watch/replay.js";
 import { watch_operations } from "../watch/events.js";
@@ -19,6 +19,8 @@ import { apply_watch_command, registration_operations } from "../watch/lifecycle
 import { account_read_operations } from "../trading/account-read.js";
 import { binding_identity, get_topic_binding_status, has_demo_account, list_closing_bindings, release_binding } from "../trading/bindings.js";
 import { present_session_proposal, record_session_confirmation } from "../trading/session-proposals.js";
+
+import { conversation_operations } from "./conversation.js";
 
 const origin = z.discriminatedUnion("channel", [z.strictObject({ channel: z.literal("http") }),
   z.strictObject({ channel: z.literal("telegram"), source: z.string().regex(/^telegram:[1-9]\d*$/), user_id: telegram_user_id,
@@ -117,7 +119,9 @@ function apply_session_command(db: DatabaseSync, input: SessionInput, action: Se
     return record_session_confirmation(db, input, command);
   }
   const { command } = action;
-  if (command.kind === "withdraw_text") return withdraw_session_text(db, input, command.input_ref);
+  if (command.kind === "withdraw_text" || command.kind === "finish_text") {
+    return close_session_text(db, input, command.input_ref, command.kind);
+  }
   if (command.kind === "record_binding_confirmation" || command.kind === "record_system_confirmation"
     || command.kind === "record_timer_confirmation") {
     if (route.channel !== "http") return refuse_session_command("button_required", "请使用原展示按钮。");
@@ -131,6 +135,7 @@ function apply_session_command(db: DatabaseSync, input: SessionInput, action: Se
 }
 
 export const session_operations = {
+  ...conversation_operations,
   ...account_read_operations,
   ...fact_operations,
   ...registration_operations,

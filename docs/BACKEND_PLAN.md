@@ -18,7 +18,8 @@
 | 07 | 06 | 确认交易系统，显式绑定与解绑 | `src/trading/`、`src/context/` |
 | 08 | 07 | 已授权的只读行情与账户事实 | `src/adapters/exchanges/`、`src/context/` |
 | 09 | 08 | 主动观察、证据修订与复议 | `src/watch/`、`src/context/`、`src/delivery/` |
-| 10 | 09 | 具体提案、确认屏障与独立批准 | `src/trading/`、`src/tool_runtime/` |
+| 09b | 09 | 同一 Session 的自由对话与失败恢复 | `src/agent/`、`src/runtime/`、`src/tool_runtime/`、`src/adapters/`、`src/delivery/` |
+| 10 | 09b | 具体提案、确认屏障与独立批准 | `src/trading/`、`src/tool_runtime/` |
 | 11 | 10 | 可控模拟执行、未知结果核对 | `src/trading/`、`src/bootstrap/`、`tests/scenarios/` |
 | 12 | 11 | 交易轮次归属与 recap | `src/trading/`、`src/context/` |
 | 13 | 12 | Hyperliquid 接入验收 | `src/adapters/exchanges/hyperliquid/` |
@@ -137,11 +138,18 @@ PR #10 的本机验收覆盖回环 HTTP、Telegram Topic 回放、双进程抢�
 - [ ] 用户评阅提醒是否有用并记录反馈。订单批准留待 10 和 11 验证。09 对应 AC-03、04、05、09、10、20、22、24 至 29。
 - [x] 五轮各回放 100 个事件和 10 个到期项，核对到期至 Outbox 的延迟。取消项误触发、同一期 timer 重复生效和合格触发遗漏均为零。[负载与恢复记录](../tests/scenarios/README.md#09-持续跟进)
 
+### 09b 同一 Session 自由对话
+
+- [ ] 依赖 09。按[对话与恢复手册](SESSION_CONVERSATION.md)核对 CLI、HTTP 和 Telegram 的收件与结果。直接回复原话题固定提醒，核对来源和投递次数。停掉 agent 后验证固定提醒与 `/discuss`。
+- [ ] 单测覆盖连续输入、越权、旧代次、过期 Watch、澄清和失败恢复。旧确认保留原拒绝，新确认重验。对话不能批准或发送订单。
+- [ ] 本机分进程交错运行两个 Session 与 General，模拟模型离线、工具回包丢失及双进程重启。跑五轮，记录完成量、耗时和错误，核对无串话、遗漏或重复写入。
+- [ ] 用真实模型和已授权的 Telegram 群核对原话题对话与恢复。另行记录用户评阅。
+
 ## 模拟执行与交易轮次
 
 ### 10 提案与独立批准
 
-- [ ] 依赖 09。在 `src/trading/`、`src/tool_runtime/`、`src/delivery/`、`tests/scenarios/` 实现不可变提案项、当前展示、部分替换及确认。批准和所选项的执行待办同事务保存，暂不发送交易。
+- [ ] 依赖 09b。在 `src/trading/`、`src/tool_runtime/`、`src/delivery/`、`tests/scenarios/` 实现不可变提案项、当前展示、部分替换及确认。批准和所选项的执行待办同事务保存，暂不发送交易。
 - [ ] 单测覆盖同批撤回、较早未解析文本、阻塞澄清、模型失败、陈旧回调、保留原项身份的删除、异参重放和全删拒绝。系统、绑定、timer、订单不能互相授权。
 - [ ] 实测先发修改文本再点旧按钮。重复回调仍返回原拒绝。处理修改后在新展示重新选择，由 Telegram 和 API 重复确认。只保存一次批准和相应待办。核对约半仓、方向、拒绝后不再劝及暂缓记录。对应 AC-05 至 07、12、23、W05。
 - [ ] 性能并发回放 100 对重复确认，记录确认事务耗时。超过所选项的待办数、重复批准、未解除屏障仍批准，任一出现即失败。

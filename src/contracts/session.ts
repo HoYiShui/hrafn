@@ -31,7 +31,8 @@ export const withdraw_text = z.strictObject({ kind: z.literal("withdraw_text"), 
 export const replay_mark = z.strictObject({ kind: z.literal("replay_mark"), as_of_ms: z.int().min(1_000_000_000_000).max(9_999_999_999_999),
   text: z.string().min(1), fills: z.array(z.strictObject({ market: z.enum(["BTC", "ETH", "SOL"]), trade_id: field,
     event_at_ms: z.int().nonnegative(), acquired_at_ms: z.int().nonnegative(), delta: decimal })).max(256).optional() });
-export const session_command = z.union([session_draft, session_confirmation, withdraw_text, watch_command, context_command, replay_mark]);
+export const session_command = z.union([session_draft, session_confirmation, withdraw_text, withdraw_text.extend({ kind: z.literal("finish_text") }),
+  watch_command, context_command, replay_mark]);
 export type SessionDraft = z.infer<typeof session_draft>;
 export type SessionConfirmation = z.infer<typeof session_confirmation>;
 export type SessionCommand = z.infer<typeof session_command>;
@@ -42,6 +43,7 @@ export type SessionResult =
   | ContextResult
   | { state: "created"; text: string }
   | { state: "presented"; text: string; approve: SessionConfirmation }
+  | { state: "finished"; finished_input_ref: string; retained_refs: string[]; text: string }
   | { state: "withdrawn"; withdrawn_input_ref: string; text: string }
   | { state: "refused"; reason: string; text: string; owner_session_ref?: string; decision_ref?: string; pending_input_ref?: string }
   | { state: "rejected" | "deferred"; proposal_ref: string; text: string; decision_ref: string }
