@@ -339,7 +339,8 @@ function record_step_completion(db: DatabaseSync, { claim, model_call_ref: call,
   if (step.changes !== 1) throw new Error("Tool batch lost its step");
   append_run_event(db, claim, { kind: "step_finished", model_call_ref: call });
   if (refused && claim.scope.kind === "session" && db.prepare(`SELECT 1 FROM inbox_events
-    WHERE id=? AND run_id=? AND semantic_status='pending'`).get(batch.input.active_input_ref, claim.run_ref)) {
+    WHERE id=? AND run_id=? AND (semantic_status='pending' OR (kind='watch' AND json_extract(processing_json,'$.kind')='inapplicable'))`)
+    .get(batch.input.active_input_ref, claim.run_ref)) {
     fail_run(db, claim, "access_denied");
     return "unfinished";
   }

@@ -58,7 +58,14 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
           if (!result.ok) {
             await result.body?.cancel();
             if (!can_dispatch()) return "renew";
-            if (result.status === 403 || result.status === 400) return "denied";
+            if (result.status === 403 || result.status === 400) {
+              if (scope.kind === "session") {
+                // Let core settle any revoked registrations before the agent closes the batch.
+                await authorize_step(claim);
+                if (!can_dispatch()) return "renew";
+              }
+              return "denied";
+            }
             throw new Error("Tool request unavailable");
           }
           const receipt = (scope.kind === "session" ? session_receipt : tool_receipt).parse(await result.json());
