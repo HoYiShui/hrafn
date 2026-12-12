@@ -9,9 +9,11 @@
   },
   "scripts": {
     "typecheck": "tsc --project tsconfig.json",
-    "test": "pnpm run test:db && pnpm run test:bootstrap",
+    "test": "pnpm run test:db && pnpm run test:bootstrap && pnpm run test:cli",
     "test:db": "node --import tsx --test tests/db/schema.test.ts tests/db/worker.test.ts",
     "test:bootstrap": "node --import tsx --test tests/contracts/*.test.ts",
+    "test:cli": "node --import tsx --test tests/cli/inspect.test.ts",
+    "hrafn": "node --disable-warning=ExperimentalWarning --import tsx src/cli/main.ts",
     "dev": "node --import tsx src/bootstrap/main.ts",
     "start:core": "node --import tsx src/bootstrap/main.ts --roles=core",
     "start:agent": "node --import tsx src/bootstrap/main.ts --roles=agent",

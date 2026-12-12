@@ -1,0 +1,77 @@
+import { parseArgs } from "node:util";
+import { inspect_database, type InspectOptions } from "./inspect.js";
+
+const default_limit = 20;
+const max_limit = 100;
+const help = `Usage: pnpm --silent hrafn inspect --db <path> [--scope <id>] [--limit <n>]
+
+Inspect an existing Hrafn SQLite database. Prints redacted JSON.
+  --db <path>    Database file to inspect (required)
+  --scope <id>   Filter by exact ConversationScope ID
+  --limit <n>    Recent rows per table (1-${max_limit}, default ${default_limit})
+  --help         Show this help
+`;
+
+const errors = {
+  invalid_arguments: { code: "INVALID_ARGUMENTS", exit: 2 },
+  database_unavailable: { code: "DATABASE_UNAVAILABLE", exit: 3 },
+  database_snapshot_unavailable: { code: "DATABASE_SNAPSHOT_UNAVAILABLE", exit: 4 },
+  scope_not_found: { code: "SCOPE_NOT_FOUND", exit: 5 },
+  unsupported_database_version: { code: "UNSUPPORTED_DATABASE_VERSION", exit: 6 },
+};
+
+function write_error(kind: keyof typeof errors): number {
+  const { code, exit } = errors[kind];
+  process.stderr.write(`${JSON.stringify({ schema_version: 1, error: { code } })}\n`);
+  return exit;
+}
+
+function parse_inspect_options(args: string[]): InspectOptions | undefined {
+  const { values } = parseArgs({
+    args,
+    options: {
+      db: { type: "string", multiple: true },
+      scope: { type: "string", multiple: true },
+      limit: { type: "string", multiple: true },
+    },
+  });
+  const { db, scope, limit } = values;
+  const path = db?.[0];
+  const scope_id = scope?.[0];
+  const requested_limit = limit?.[0] ?? String(default_limit);
+  if (db?.length !== 1 || !path || path.includes("\0")) return undefined;
+  if (scope && (scope.length !== 1 || !scope_id)) return undefined;
+  if (limit && (limit.length !== 1 || !/^[1-9][0-9]{0,2}$/.test(requested_limit))) return undefined;
+  const row_limit = Number(requested_limit);
+  if (row_limit > max_limit) return undefined;
+  return scope_id === undefined ? { db: path, limit: row_limit } : { db: path, scope: scope_id, limit: row_limit };
+}
+
+function run_cli(args: string[]): number {
+  const [command, ...flags] = args;
+  if (args.length === 0 || (command === "--help" && flags.length === 0) ||
+    (command === "inspect" && flags.length === 1 && flags[0] === "--help")) {
+    process.stdout.write(help);
+    return 0;
+  }
+  if (command !== "inspect") return write_error("invalid_arguments");
+
+  let options: InspectOptions | undefined;
+  try {
+    options = parse_inspect_options(flags);
+  } catch {
+    return write_error("invalid_arguments");
+  }
+  if (options === undefined) return write_error("invalid_arguments");
+
+  try {
+    const result = inspect_database(options);
+    if (result.kind !== "ok") return write_error(result.kind);
+    process.stdout.write(`${JSON.stringify(result.report)}\n`);
+    return 0;
+  } catch {
+    return write_error("database_unavailable");
+  }
+}
+
+process.exitCode = run_cli(process.argv.slice(2));
