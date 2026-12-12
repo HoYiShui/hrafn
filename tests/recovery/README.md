@@ -35,12 +35,42 @@ mise exec -- pnpm check
 | --- | --- |
 | `revocation at` | 合成用户 42 已有历史，core 重启后只允许 43。分别在排队、模型重试、工具待恢复时撤权。结果查询返回 404，后续模型请求不含 42 的原文或历史，合法 HTTP 输入处理完成。 |
 | `permanent tool denial` | 工具被拒时重读原调用。未提交的输入仍为 `pending`。丢失成功回包时查回持久结果，原回复只出现一次。两种情况下后继输入均完成。 |
-| `3450ms` | `LLM_TIMEOUT_MS=500`，两个 200 回包各延迟 3450 毫秒。两个原调用均在第 1 代完成，只追加一条整批结果 checkpoint，后继输入也完成。 |
+| `two 3450ms receipts` | `LLM_TIMEOUT_MS=500`，两个工具回包各延迟 3450 毫秒。两个原调用均在第 1 代完成，只追加一条整批结果 checkpoint，后继输入也完成。 |
+| `3450ms delayed General access` | 代理保留旧 core 的放行回包 3450 毫秒。重启后向新 core 提交同一工作身份，核实决定和输入，再原样释放旧回包。首发、429 后重试和双工具后续轮分别验证撤权。保留授权的对照组只回复一次。 |
+| `General dispatch waits` | 正常退出后释放旧回包。另一组先返回放行，使用 SQLite 写锁暂停续租，再强杀 core 子进程。两组都等到 agent 再次申请授权才恢复 core。离线期间模型端请求为零，恢复后各一条回复。 |
+| `General dispatch rejects` | 通过同库符号链接启动第二个 core 会失败。将实例文件换成指向另一把独占锁的符号链接，agent 停发。退出和重启都保留替换后的链接。 |
 | `restart after the second tool` | 分别在第二次登记后提交失败、整批成功但最后回包未到时停止 agent。提前令租约过期，重启只补前一种情况下的第二个调用。 |
 | `lost third` | 两次 429，第三次模型请求发出后对 agent 子进程发 `SIGKILL`。重启保留两条 `failed` 和一条 `response_lost`，原输入总计三次请求，后继输入完成。 |
 | `signed\|metadata-only\|max_tokens` | 签名块和删节块只按原顺序回填同一输入的 assistant 消息。验证 `caller.type=direct`，拒绝未知能力。截断时不执行任何工具，不重发相同请求。 |
 
 [04 离线步进器](run-fixtures.ts) 模拟 core 保存合成工具结果。06 的进程回放不验证真实模型时延、真实 Telegram 投递、交易所或断电耐久性。
+
+#### 06 core 实例换代
+
+在 `4a48b58` 加入 `643023e` 的回归后，首发、429 后重试和同输入续轮均复现。新 core 对同一请求返回 `allowed=false` 后，代理释放旧回包，Messages 在三组中各收到一次历史和一次当前输入。保留权限重启时，agent 也未重新申请授权。正常退出和强杀后，离线期间各收到一次请求。
+
+[core](../../src/bootstrap/core-lock.ts) 为每次工具服务启动独占一个新的空文件。[agent](../../src/bootstrap/agent.ts) 收到决定时检查实例，[Messages 客户端](../../src/adapters/llm/messages.ts) 在原生 `fetch` 前再次同步检查。强杀组在第一次检查后用写锁阻塞续租，验证第二次检查能拦截已准备的请求。已进入网络层的请求无法撤回。
+
+从仓库根目录执行以下命令。模型端按实际收到的正文计数，另查原输入、模型调用、checkpoint、Run 终态和 Outbox。
+
+```sh
+for round in 1 2 3 4 5; do
+  mise exec -- node --import tsx --test --test-reporter=spec \
+    --test-name-pattern='3450ms delayed General access|General dispatch|lost committed response, restart core|20 fixed two-tool' \
+    tests/recovery/general.test.ts || break
+done
+```
+
+`32f2ce8` 修复派发。初次重复回放的第二轮，正常重启组读到输入已完成、Run 尚在收尾。`c04b578` 改为等待后继输入所属的 Run 成功后再核对终态。该版本完整运行 `mise exec -- pnpm check`，250 项全部通过。上面的定向回放连续五轮各 10 项通过，均无跳过或取消。
+
+| 五轮合成回放 | 实际结果 |
+| --- | --- |
+| 首发、重试、同输入续轮撤权，各 5 次 | 新 core 拒绝后，Messages 收到的历史和当前输入均为 0。15 条被拒输入仍为 `pending`，后继 HTTP 输入均处理完成。 |
+| 保留权限重启 5 次 | agent 重新取得授权，5 条原输入各收到一次回复。 |
+| 正常退出、强杀，各 5 次 | 离线期间 0 次派发。强杀组拦下的请求记录 `not_dispatched`。共 10 次恢复各只有 1 次模型请求和 1 条 Outbox，无虚假 `response_lost`。 |
+| 两组固定双工具回放，各 100 条输入 | 300 次模型请求、500 个工具调用、200 条回复，重复业务效果为 0。 |
+
+本机为 macOS arm64、Node.js 24.13.1、SQLite 3.51.2。单轮 10 项耗时中位数 37.59 秒，范围 35.00 至 47.38 秒，包含四次 3450 毫秒延迟和进程启停。按下节 A、B 两组分别汇总 100 条输入，接收到 Outbox 可见的中位数为 74 和 88 毫秒，范围分别为 16 至 155 和 28 至 178 毫秒。定向回放与全量检查使用独立测试库并行运行，耗时只记录本机观测值。
 
 #### 06 本机测量
 

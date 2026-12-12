@@ -279,7 +279,9 @@ new_episode 是归属命令的受限分支，模型不能自由 create_episode �
 
 ToolRuntime 位于 core 的 `tool_runtime` 模块。本机通道采用监听 `127.0.0.1` 的内部 HTTP 与共享鉴权 token，agent 使用 Node.js 原生 `fetch`。该监听与对外入口分离，认证也分开；token 来自受限配置，不进入模型输入、业务日志或错误内容。这是三进程内部通道，不是独立通用远程服务框架。内部鉴权不等于交易批准。
 
-General 在首次构建模型请求和每次重派前，通过 `POST /v1/general/access` 向当前 core 核对工作身份。core 从持久化状态选取当前输入，再验证来源、用户与目标。对仍在执行的工具批次，core 在授权后按原映射查回成功回执。agent 只接续未完成的调用，并在整批结束后单独提交结果 checkpoint。具体行为见 [General 恢复验收](../tests/recovery/README.md#06-general-回放)。
+General 首发、重试和同一输入的后续模型请求都通过 `POST /v1/general/access` 核对工作身份。core 从持久化状态选取当前输入，再验证来源、用户与目标。对仍在执行的工具批次，core 在授权后按原映射查回成功回执。agent 只接续未完成的调用，并在整批结束后单独提交结果 checkpoint。
+
+`claim_generation` 标识 Run 领取代次，`core_instance` 标识作出授权决定的工具服务实例。core 重启时前者可以保持不变，后者每次重新生成。agent 收到决定后和 SDK 派发前都同步检查[实例锁](../src/bootstrap/README.md#进程边界)。失效时重新申请授权。最后一次检查与调用原生 `fetch` 之间没有异步等待。已交给网络层的请求无法靠撤权收回，core 仍会核验随后的工具调用。见 [General 恢复验收](../tests/recovery/README.md#06-general-回放)。
 
 Session 工具请求将模型参数与宿主上下文 `{scope, run_ref, claim_generation, tool_call_ref, model_call_ref, input_ref}` 分开。宿主先持久保存模型请求的 input checkpoint 关联、原回复及整批 ToolCallRef 映射，再发工具请求。core 从 model_call → checkpoint 读取 active input，对照 input_ref、步骤和 scope；同 Run 已纳入不足以证明当前资格，不相信 agent 自由填写的 host。core 查询 SQLite，反验活跃 Run、当前有效领取代次、所属 Session，以及调用身份与宿主持久步骤的关联；Principal 与 SessionScope 从可信持久记录解析，不信任模型自报。需要用户依据的自然语言确认、修改或澄清关闭命令，其 input_ref 由宿主强制注入，须属于当前 Session、是真实用户消息且是当前 Run 正在处理的合格输入。Watch 或任意历史消息不能充当新批准。读取工具可由 Watch 唤醒，不要求所有工具都有用户消息。
 
