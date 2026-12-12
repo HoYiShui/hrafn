@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
 import { market_facts } from "../contracts/facts.js";
+import type { CoreWatchCommands } from "../contracts/protocols.js";
 import { create_mark_replay_reader } from "../context/mark.js";
 import type { read_grant_confirmation } from "../contracts/account-read.js";
 import type { z } from "zod";
@@ -85,8 +86,11 @@ export async function start_session_runtime(database: string, sources: FactSourc
       await setTimeout(1000, undefined, { signal }).catch(() => {});
     }
   }
+  const invalidate_watch_if_inapplicable: CoreWatchCommands["invalidate_watch_if_inapplicable"] =
+    command => db.execute("invalidate_watch_if_inapplicable", command);
   return {
     run_binding_work,
+    invalidate_watch_if_inapplicable,
     get_read_authorization: (account_ref: string, signal: AbortSignal) =>
       db.execute("get_read_authorization", get_read_account_lookup(account_ref), signal),
     confirm_read_authorization: (account_ref: string, confirmation: z.infer<typeof read_grant_confirmation>, signal: AbortSignal) =>

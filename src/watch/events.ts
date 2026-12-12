@@ -4,10 +4,11 @@ import { z } from "zod";
 import { Finance } from "../adapters/exchanges/wire.js";
 import { record_market } from "../context/facts.js";
 import { market_facts } from "../contracts/facts.js";
-import { instant, observation } from "../contracts/watch.js";
+import type { CoreWatchCommands, WatchInvalidationCommand } from "../contracts/protocols.js";
+import { instant, observation, watch_invalidation } from "../contracts/watch.js";
 import { ensure_live_session_driver, event_ref, finish_idle_session_driver } from "../runtime/ingress.js";
 import { define_operation } from "../store/db-operation.js";
-import { applicable, dismiss_stale_events, stale_follow_up } from "./lifecycle.js";
+import { applicable, dismiss_stale_events, invalidation_reason, stale_follow_up } from "./lifecycle.js";
 import { discussion_time } from "./timer.js";
 
 export function enqueue_follow_up(db: DatabaseSync, session_ref: string, key: string, payload: object, text: string, now: number) {
@@ -68,9 +69,35 @@ function trigger_due_watches(db: DatabaseSync, now: number) {
   }
 }
 
+type InvalidationResult = Awaited<ReturnType<CoreWatchCommands["invalidate_watch_if_inapplicable"]>>;
+
+function invalidate_watch_if_inapplicable(db: DatabaseSync, command: WatchInvalidationCommand, now: number): InvalidationResult {
+  const { watch_ref, session_ref, expected_revision, reason } = command;
+  const changed = db.prepare(`UPDATE watches AS w SET status='cancelled',next_due_at=NULL,revision=revision+1,
+    finished_at=?,registration_json=json_set(registration_json,'$.reason',?,'$.detail','范围、版本或暂缓状态已失效')
+    WHERE id=? AND session_id=? AND revision=? AND finished_at IS NULL AND ${invalidation_reason}=? RETURNING revision`)
+    .get(now, reason, watch_ref, session_ref, expected_revision, reason);
+  if (changed) {
+    const revision = watch_invalidation.shape.expected_revision.parse(changed.revision);
+    return { kind: "accepted", value: { watch_ref, revision, disposition: "invalidated" } };
+  }
+  const watch = db.prepare(`SELECT session_id,revision,finished_at,${applicable} current FROM watches w WHERE id=?`).get(watch_ref);
+  if (!watch) return { kind: "rejected", reason: "invalid_reference" };
+  if (watch.session_id !== session_ref) return { kind: "rejected", reason: "wrong_session" };
+  if (watch.revision !== expected_revision) return { kind: "conflict", reason: "revision_mismatch" };
+  if (watch.finished_at !== null || !watch.current) return { kind: "rejected", reason: "item_not_applicable" };
+  return { kind: "accepted", value: { watch_ref, revision: expected_revision, disposition: "still_applicable" } };
+}
+
 const invalid = `w.finished_at IS NULL AND NOT ${applicable}`;
 const ticket = watch_row.pick({ id: true, revision: true });
 export const watch_operations = {
+  invalidate_watch_if_inapplicable: define_operation("write", watch_invalidation, (db, command) => {
+    const now = Date.now();
+    const result = invalidate_watch_if_inapplicable(db, command, now);
+    if (result.kind === "accepted" && result.value.disposition === "invalidated") dismiss_stale_events(db, command.watch_ref, now);
+    return result;
+  }),
   recover_watch_work: define_operation("write", z.undefined(), db => {
     const now = Date.now();
     dismiss_stale_events(db, null, now);
@@ -118,13 +145,11 @@ export const watch_operations = {
     UNION ALL SELECT 1 FROM inbox_events e WHERE ${stale_follow_up} LIMIT 1`).get(now)),
   advance_watches: define_operation("write", z.undefined(), db => {
     const now = Date.now();
-    const expired = db.prepare(`SELECT id,revision FROM watches w WHERE ${invalid} LIMIT 32`).all();
+    const expired = db.prepare(`SELECT session_id session_ref,id watch_ref,revision expected_revision,
+      ${invalidation_reason} reason FROM watches w WHERE ${invalid} LIMIT 32`).all();
     for (const row of expired) {
-      const { id, revision } = z.object({ id: z.uuid(), revision: z.int() }).parse(row);
-      const update = db.prepare(`UPDATE watches AS w SET status='cancelled',next_due_at=NULL,revision=revision+1,
-        finished_at=?,registration_json=json_set(registration_json,'$.detail','范围、版本或暂缓状态已失效')
-        WHERE id=? AND revision=? AND ${invalid}`).run(now, id, revision);
-      if (update.changes !== 1) throw new Error("Watch invalidation conflict");
+      const result = invalidate_watch_if_inapplicable(db, watch_invalidation.parse(row), now);
+      if (result.kind !== "accepted" || result.value.disposition !== "invalidated") throw new Error("Watch invalidation conflict");
     }
     dismiss_stale_events(db, null, now);
     trigger_due_watches(db, now);

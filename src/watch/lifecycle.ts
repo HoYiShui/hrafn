@@ -6,22 +6,30 @@ import { instant, mark_scope, mark_signal, observation, type ObservationDraft, t
 import { finish_idle_session_driver } from "../runtime/ingress.js";
 import { define_operation } from "../store/db-operation.js";
 
-export const applicable = `EXISTS (SELECT 1 FROM trading_sessions s
-  JOIN trading_systems t ON t.id=s.system_id AND t.status='active'
+const current_version = `EXISTS (SELECT 1 FROM trading_sessions s
   JOIN system_versions v ON v.system_id=s.system_id AND v.id=w.pinned_version_id
   JOIN proposal_items a ON a.id=v.approval_item_id AND a.kind='system_version' AND a.status='completed'
+  WHERE s.id=w.session_id AND ((w.episode_id IS NULL AND s.default_version_id=v.id)
+    OR EXISTS (SELECT 1 FROM trading_episodes e WHERE e.id=w.episode_id AND e.session_id=s.id AND e.pinned_version_id=v.id)))`;
+
+const current_scope = `EXISTS (SELECT 1 FROM trading_sessions s
+  JOIN trading_systems t ON t.id=s.system_id AND t.status='active'
   LEFT JOIN trading_episodes e ON e.id=w.episode_id AND e.session_id=s.id AND e.status='ongoing'
   WHERE s.id=w.session_id AND s.status='active' AND s.system_id=w.system_id
     AND (json_extract(w.intent_json,'$.trigger.kind') IS NOT 'mark_replay' OR
       (json_extract(w.intent_json,'$.trigger.signal') IS '${mark_signal}'
         AND json_type(w.intent_json,'$.condition') IS NULL)) AND
-    ((w.episode_id IS NULL AND s.default_version_id=v.id AND json_extract(w.scope_json,'$.session_ref')=s.id)
-      OR (e.pinned_version_id=v.id AND json_extract(w.scope_json,'$.episode_refs[0]')=e.id))
+    ((w.episode_id IS NULL AND json_extract(w.scope_json,'$.kind')='session' AND json_extract(w.scope_json,'$.session_ref')=s.id)
+      OR (json_extract(w.scope_json,'$.kind')='episodes' AND json_extract(w.scope_json,'$.episode_refs[0]')=e.id))
     AND (w.kind='observation' OR EXISTS (SELECT 1 FROM proposal_items i
       JOIN proposal_decisions d ON d.id=i.approval_decision_id AND d.action='approve' AND d.outcome='accepted'
       JOIN proposals p ON p.id=json_extract(w.intent_json,'$.proposal_ref') AND p.session_id=s.id AND p.status='deferred'
       WHERE i.id=w.approval_item_id AND i.kind='discussion_timer' AND i.status='completed'
         AND i.intent_json=w.intent_json AND (w.status='completed' OR w.next_due_at=json_extract(i.intent_json,'$.due_at_ms')))))`;
+
+export const invalidation_reason = `CASE WHEN NOT ${current_scope} THEN 'scope_exited'
+  WHEN NOT ${current_version} THEN 'version_obsolete' END`;
+export const applicable = `(${invalidation_reason} IS NULL)`;
 
 export const current_follow_up = `EXISTS (SELECT 1 FROM watches w JOIN conversation_scopes c ON c.session_id=w.session_id
   WHERE c.id=e.scope_id AND w.id=json_extract(e.payload_json,'$.watch_ref') AND w.status IN ('active','completed')

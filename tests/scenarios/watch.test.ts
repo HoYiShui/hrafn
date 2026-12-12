@@ -6,6 +6,7 @@ import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { start_session_runtime } from "../../src/bootstrap/session-runtime.js";
 import { memory_operations } from "../../src/context/discussion.js";
+import { watch_invalidation } from "../../src/contracts/watch.js";
 import { registration_operations } from "../../src/watch/lifecycle.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
 
@@ -35,7 +36,7 @@ test("the standalone core samples an opt-in 08 book, fences the venue and never 
   assert.ok(address && typeof address === "object");
   t.after(() => { for (const peer of sockets.clients) peer.terminate(); sockets.close(); server.close(); });
   const feed = new MarketFeed("hyperliquid", { kind: "replay", port: address.port });
-  await using runtime = await start_session_runtime(f.db.location()!, { market: { feed, network: "replay" }, accounts: [] });
+  await using runtime = await start_session_runtime(f.database, { market: { feed, network: "replay" }, accounts: [] });
   const { session_command } = await import("../../src/contracts/session.js");
   const trigger = { kind: "btc_bid_below", exchange: "hyperliquid", network: "replay", price: "59917.3" };
   for (const exchange of ["backpack", "hyperliquid"]) {
@@ -161,13 +162,13 @@ async function setup_for_tests(t: TestContext) {
   const db = new DatabaseSync(f.db, { readOnly: true });
   t.after(() => db.close());
   const watch = (id: string) => db.prepare("SELECT * FROM watches WHERE id=?").get(id);
-  return { ...f, core, post, session_ref, url, draft, db, watch };
+  return { ...f, core, post, session_ref, url, draft, database: f.db, db, watch };
 }
 
 for (const mixed of [true, false]) {
   const scenario = mixed ? "two approved timers, a review and a recurring review" : "only a completed one-shot review";
   test(`running core retires obsolete follow-ups with ${scenario}`, async t => {
-    const { db, core, start, post, draft, watch, session_ref } = await setup_for_tests(t);
+    const { database, db, core, start, post, draft, watch, session_ref } = await setup_for_tests(t);
     const proposals = mixed ? [await defer_for_tests(post), await defer_for_tests(post)] : [];
     const due_at_ms = Date.now() + 1200;
     const refs = new Set<string>();
@@ -194,7 +195,7 @@ for (const mixed of [true, false]) {
     assert.equal(drivers.get()?.n, 1);
     assert.equal(watch(once)?.status, "completed");
     if (recurring) assert.equal(watch(recurring)?.status, "active");
-    using writer = new DatabaseSync(db.location()!, { timeout: 2000 });
+    using writer = new DatabaseSync(database, { timeout: 2000 });
     assert.equal(writer.prepare("UPDATE trading_sessions SET default_version_id=NULL WHERE id=?").run(session_ref).changes, 1);
     await wait_for_for_tests(() => drivers.get()?.n === 0);
     if (recurring) assert.equal(watch(recurring)?.status, "cancelled");
@@ -212,6 +213,74 @@ for (const mixed of [true, false]) {
     assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
   });
 }
+
+test("core checks Session, revision and persisted facts before invalidating a Watch", async t => {
+  const { database, db, post, draft, session_ref, core, watch } = await setup_for_tests(t);
+  const review = { ...draft, condition: "复查", trigger: { kind: "review", due_at_ms: Date.now() + 700, interval_ms: 60_000 } };
+  const watch_ref = z.uuid().parse((await post(register(review))).watch_ref);
+  await wait_for_for_tests(() => watch(watch_ref)?.trigger_generation === 1);
+  const args = { watch_ref, session_ref, expected_revision: 3, reason: "version_obsolete" };
+  await post({ kind: "invalidate_watch_if_inapplicable", args }, randomUUID(), 400);
+  core.child.kill("SIGTERM");
+  await core.finished;
+  await using runtime = await start_session_runtime(database);
+  assert.equal(watch_invalidation.safeParse({ ...args, input_ref: randomUUID() }).success, false);
+  assert.equal(watch_invalidation.safeParse({ ...args, expected_revision: 0 }).success, false);
+  const invalidate = (changes: object = {}) => runtime.invalidate_watch_if_inapplicable(watch_invalidation.parse({ ...args, ...changes }));
+  const before = db.prepare("SELECT count(*) n FROM inbox_events").get()?.n;
+  const current = { kind: "accepted", value: { watch_ref, revision: 3, disposition: "still_applicable" } };
+  assert.deepEqual(await invalidate(), current);
+  assert.deepEqual(await invalidate({ reason: "scope_exited" }), current);
+  using writer = new DatabaseSync(database);
+  writer.prepare("UPDATE trading_sessions SET default_version_id=NULL WHERE id=?").run(session_ref);
+  assert.deepEqual(await invalidate({ session_ref: randomUUID() }), { kind: "rejected", reason: "wrong_session" });
+  assert.deepEqual(await invalidate({ watch_ref: randomUUID() }), { kind: "rejected", reason: "invalid_reference" });
+  const conflict = { kind: "conflict", reason: "revision_mismatch" };
+  assert.deepEqual(await invalidate({ expected_revision: 2 }), conflict);
+  assert.deepEqual(await invalidate({ reason: "scope_exited" }), { kind: "rejected", reason: "item_not_applicable" });
+  assert.equal(watch(watch_ref)?.status, "active");
+  assert.equal(db.prepare("SELECT semantic_status FROM inbox_events WHERE kind='watch'").get()?.semantic_status, "pending");
+  assert.deepEqual(await invalidate(), { kind: "accepted", value: { watch_ref, revision: 4, disposition: "invalidated" } });
+  assert.deepEqual(await invalidate(), conflict);
+  assert.equal(watch(watch_ref)?.status, "cancelled");
+  assert.equal(watch(watch_ref)?.next_due_at, null);
+  assert.equal(watch(watch_ref)?.revision, 4);
+  assert.equal(JSON.parse(String(watch(watch_ref)?.registration_json)).reason, "version_obsolete");
+  assert.equal(db.prepare("SELECT semantic_status FROM inbox_events WHERE kind='watch'").get()?.semantic_status, "processed");
+  assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE kind='session_driver' AND status='queued'").get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM inbox_events").get()?.n, before);
+  assert.equal(db.prepare("SELECT count(*) n FROM tool_calls").get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM model_calls").get()?.n, 0);
+});
+
+test("episode follow-ups keep the shared driver until the pinned scope ends", async t => {
+  const { database, db, post, draft, session_ref, watch } = await setup_for_tests(t);
+  using writer = new DatabaseSync(database, { timeout: 2000 });
+  const episode = randomUUID();
+  const record = writer.prepare(`INSERT INTO context_records
+    (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at) VALUES (?,?,?,'{}','synthetic',1,'{}',1,?)`);
+  record.run("opened", "attribution", session_ref, Date.now());
+  writer.prepare(`INSERT INTO trading_episodes (id,session_id,system_id,pinned_version_id,status,attribution_record_id,started_at)
+    SELECT ?,id,system_id,default_version_id,'ongoing','opened',? FROM trading_sessions WHERE id=?`).run(episode, Date.now(), session_ref);
+  const review = { ...draft, condition: "前低", trigger: { kind: "review", due_at_ms: Date.now() + 900, interval_ms: 60_000 } };
+  const session_watch = z.uuid().parse((await post(register(review))).watch_ref);
+  const pinned = z.uuid().parse((await post(register({ ...review, scope: { kind: "episodes", episode_refs: [episode] } }))).watch_ref);
+  const pending = db.prepare(`SELECT json_extract(payload_json,'$.watch_ref') ref FROM inbox_events
+    WHERE source='core:follow' AND semantic_status='pending'`);
+  const drivers = db.prepare("SELECT count(*) n FROM jobs WHERE kind='session_driver' AND status='queued'");
+  await wait_for_for_tests(() => pending.all().length === 2);
+  writer.prepare("UPDATE trading_sessions SET default_version_id=NULL WHERE id=?").run(session_ref);
+  await wait_for_for_tests(() => watch(session_watch)?.status === "cancelled");
+  assert.equal(watch(pinned)?.status, "active");
+  assert.deepEqual(pending.all().map(row => row.ref), [pinned]);
+  assert.equal(drivers.get()?.n, 1);
+  record.run("ended", "receipt", session_ref, Date.now());
+  writer.prepare("UPDATE trading_episodes SET status='ended',closure_record_id='ended',finished_at=? WHERE id=?").run(Date.now(), episode);
+  await wait_for_for_tests(() => watch(pinned)?.status === "cancelled");
+  assert.equal(JSON.parse(String(watch(pinned)?.registration_json)).reason, "scope_exited");
+  assert.equal(pending.all().length, 0);
+  assert.equal(drivers.get()?.n, 0);
+});
 
 test("core recovers an overdue timer and a review once without opening an order", async t => {
   const f = await setup_for_tests(t);

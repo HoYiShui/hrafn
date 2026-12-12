@@ -1,6 +1,14 @@
 import { z } from "zod";
 
 import { decimal, source_version } from "./facts.js";
+import type { SessionRef, WatchInvalidationCommand, WatchRef } from "./protocols.js";
+
+export const watch_invalidation = z.strictObject({
+  session_ref: z.custom<SessionRef>(value => z.uuid().safeParse(value).success),
+  watch_ref: z.custom<WatchRef>(value => z.uuid().safeParse(value).success),
+  expected_revision: source_version.shape.revision,
+  reason: z.enum(["scope_exited", "version_obsolete"]),
+}) satisfies z.ZodType<WatchInvalidationCommand>;
 
 export const note = z.string().min(1).max(300).refine(value => value.isWellFormed() && !!value.trim()
   && !/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(value));
