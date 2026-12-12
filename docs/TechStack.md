@@ -1,21 +1,21 @@
 # hrafn 技术选型
 
-版本：0.11\
-日期：2026-12-11\
+版本：0.14\
+日期：2026-12-12\
 状态：第一阶段选型基线，供交叉审查  
 对应需求：[PRD.md](PRD.md)，文档版本 0.16（2026-12-10，产品仍为 v0.1）
 
-本次修订保留 TypeScript + Node.js 与已有接入约束，补充单 Session 单非终态 Run、等待续接、执行中追加输入及 SQLite 事务交接要求。交易所客户端候选依据用户已有源码核查，未在本轮实测，也未最终选定。Ely 核查与 S1–S29 资料沿用历史记录，本轮未重新上网核验。
+本次修订补齐证据更正、新轮次人工归属和 General 独立运行归属；健康置顶保存持久选择与独立投递进度。继续使用 mise 固定的 Node.js 24、pnpm、TypeScript 与 tsx 验证设计，短 Run、跨 Run 待决状态与模型边界纳入输入规则保持不变。数据库与核心协议草图见 [持久化设计](PERSISTENCE.md)，业务实现仍待完成。交易所客户端候选尚未实测或最终选定。Ely 核查与 S1–S29 资料沿用历史记录，本轮未重新上网核验。
 
 ## 1. 文档边界与依据
 
-本文决定采用哪些技术、选择理由、备选方案与适用限制。本文同时记录已确定的架构契约，作为技术选型与接入验收约束。Run 状态与输入交接按 Architecture 的运行时协作协议执行，具体数据表、类型、接口与实现仍待细化。
+本文决定采用哪些技术、选择理由、备选方案与适用限制。本文同时记录已确定的架构契约，作为技术选型与接入验收约束。Run 状态与输入交接按 Architecture 的运行时协作协议执行，数据表和声明协议见 persistence v0.1.3，业务实现仍待完成。
 
 首版按 Telegram Bot 即可独立使用设计，通常没有桌面，不以桌面交付为前置。保留独立后端 API 与 Rust + Ely / GPUI 未来桌面方向。独立常驻 TypeScript + Node.js agent 后端承担 agent、工具、监控、memory、执行状态与权威数据。首版交易所为 Hyperliquid 与 Backpack，开发和调试优先 Hyperliquid；Backpack 不能因调试顺序而被默认推迟到第二版。
 
 部署时桌面只作为前端，后端运行在另一台个人电脑或云端。单用户、单个常驻后端是初始基线，Linux + systemd + Node.js、omarchy 与已有 Tailscale 网络为既定初始参考实现，不强制云供应商或引入集群、微服务。macOS 可本地开发，允许桌面与后端同机调试，也可从 MacBook 访问 omarchy 后端。同机与异机部署使用相同 API、权限与批准语义。桌面与后端分机不意味着数据库多主机共享；只有后端多实例、共享存储或多用户需求才触发相关选型重评。
 
-本稿采用 TypeScript + Node.js 后端。`docs/arch/architecture/` 与 `experiments/` 仍为历史参考，语言方向一致不代表其中的框架、依赖或局部实验已获采纳，也不构成领域设计的前置或必做对照。订单通过 REST 提交、WS 跟踪成交，断线自动查询对账并持久化。实际保护能力与存储故障保证继续核验，缺少业务前提的全局停单、默认撤父单及持续未知催促不作为额外产品选择；以下具体技术候选不因此自动获采纳。
+本稿采用 TypeScript + Node.js 后端。本地 `experiments/` 不纳入版本控制，其中的框架、依赖或局部实验不自动获得采纳，也不构成领域设计的前置或必做对照。订单通过 REST 提交、WS 跟踪成交，断线自动查询对账并持久化。实际保护能力与存储故障保证继续核验，缺少业务前提的全局停单、默认撤父单及持续未知催促不作为额外产品选择；以下具体技术候选不因此自动获采纳。
 
 “已定”表示用户已确认的方向；“本稿推荐”表示为落实该方向补充的具体依赖；“待定”表示缺少实际接入条件，不在本文虚构结论。官方文档确认的是上游能力，不等于 hrafn 已完成接入验证。
 
@@ -23,11 +23,11 @@
 
 | 编号 | 决策项 | 首版选择 | 状态 |
 | --- | --- | --- | --- |
-| TS-01 | 后端语言与运行时 | TypeScript + Node.js；全面异步 I/O | 已定；具体版本待兼容性验证后固定 |
-| TS-02 | 项目与依赖管理 | package.json 与所选包管理器的锁文件 | 包管理器待定 |
+| TS-01 | 后端语言与运行时 | TypeScript + Node.js 24；全面异步 I/O | 开发版本由 mise 与 package.json 固定；生产接入兼容性待验 |
+| TS-02 | 项目与依赖管理 | mise 管理 Node.js 与 pnpm；package.json 与 pnpm-lock.yaml 管理依赖 | 已定 |
 | TS-03 | Agent harness | 自行实现范围有限的 harness，不引入通用 agent 框架 | 已定 |
 | TS-04 | 模型接入 | 首个模型供应商的官方 TypeScript 异步 SDK | 方式已定；供应商与模型待定 |
-| TS-05 | 数据定义与校验 | TypeScript 类型与边界运行时校验 | 能力要求已定；校验库待定 |
+| TS-05 | 数据定义与校验 | TypeScript 纯协议类型；Zod 4.6.7 边界校验 | init 已定，仅启动参数 parser 已实现；业务 parser 待实现 |
 | TS-06 | 持久化 | SQLite；推荐 WAL + synchronous=FULL；异步访问不得阻塞事件循环 | 数据库已定；驱动待定 |
 | TS-07 | 工具接入 | harness 内类型化工具优先；需要跨客户端复用时再引入 MCP | 已定 |
 | TS-08 | Hyperliquid | 官方 API；nktkas TypeScript SDK 为候选；首版交易仅覆盖永续合约 | 交易所与范围已定；客户端待验证 |
@@ -35,7 +35,7 @@
 | TS-10 | 数值与指标计算 | 金额与订单数量使用 Decimal；指标库按首套系统选择 | 数值方向已定；Decimal 与指标库待定 |
 | TS-11 | 首版独立入口与通知 | Telegram Bot；异步 TS 接入，未来与桌面共享后端 session 和批准对象 | 渠道已定；客户端待定 |
 | TS-12 | 常驻后端部署 | 另一台个人电脑或云端；Linux + systemd + Node.js、omarchy 与 Tailscale 为初始参考实现，开发允许同机 | 架构已定；具体部署配置待设计 |
-| TS-13 | 开发质量与评估 | TypeScript 静态类型检查、测试、格式与 lint；本地 trace/case 与人工评审起步 | 质量要求已定；具体工具待选 |
+| TS-13 | 开发质量与评估 | tsc 静态检查；tsx 配合 node:test 运行定向测试；本地 trace/case 与人工评审起步 | 开发验证工具已选；格式与 lint 工具待选 |
 | TS-14 | HTTP 服务 | Node.js HTTP 服务；独立客户端 API 与按需健康查询 | 能力要求已定；框架及接口范围待定 |
 | TS-15 | 系统表达与计算工具 | 模型理解并整理系统与 context；边界运行时校验数据，TypeScript 工具计算实际需要的指标、财务与数量 | 职责已定；具体数据结构与工具范围按真实需求设计 |
 | TS-16 | 未来桌面前端（非首版前置） | Rust + Ely / GPUI；对话、行情与图表 context 展示及结构化确认 | 方向已选定；官网与固定提交源码初查完成，接入及性能未验证，见 §3.3；完整图表与选区按 ROADMAP 逐步实现 |
@@ -50,9 +50,11 @@
 
 ### 3.2 项目工具与版本固定
 
-依赖通过 package.json 声明，并用所选包管理器的锁文件固定。包管理器、HTTP 框架、运行时校验库、SQLite 驱动、调度库与 Decimal 库尚未定案，不能把某个 npm 库作为已选依赖。
+采用 mise 固定 Node.js 24.13.1 与 pnpm 10.29.2；TypeScript 5.9.3、tsx 4.23.15 用于当前设计验证。TypeScript、tsx 和 Node.js 类型声明作为项目开发依赖，由 package.json 精确声明并通过 pnpm-lock.yaml 锁定。mise.toml 固定工具版本，不修改其他项目或全局 fnm 默认配置。
 
-TypeScript、Node.js 与第三方包版本在两家交易所、模型及 Telegram 接入兼容性验证后固定。本文不把文档页面的“latest”或开发版本直接作为部署版本。
+`tsc --noEmit` 负责静态检查，tsx 负责执行 TypeScript 验证脚本，node:test 负责运行测试。tsx 不执行类型检查，也不替代边界运行时校验。当前根包承载协议、SQLite 设计验证与明确未实现的角色入口骨架，尚无业务服务。安装和检查命令见 [README](../README.md#开发验证)。
+
+开发版本先按本次验证固定。两家交易所、模型及 Telegram 的生产接入兼容性仍待核验，不把本地检查通过等同于生产版本验收。init 采用 Zod 4.6.7 作为运行时边界校验库，具体版本固定在 package.json 与锁文件。HTTP 框架、SQLite 驱动、调度库与 Decimal 库仍未定案。
 
 ### 3.3 Ely / GPUI 桌面选型核查
 
@@ -93,7 +95,7 @@ harness 在后端保留对模型调用、工具请求、session 上下文和 tra
 
 ### 4.3 数据校验与工具调用
 
-使用 TypeScript 定义内部类型，在工具参数、外部输入、结构化模型输出及配置边界进行运行时校验，具体校验库待选。静态类型不能代替边界校验，结构校验不证明交易条件成立，也不替代用户批准。
+使用 TypeScript 定义内部类型，在工具参数、外部输入、结构化模型输出及配置边界进行运行时校验，init 已采用 Zod，当前仅实现启动参数 parser；业务协议 parser 尚未实现。静态类型不能代替边界校验，结构校验不证明交易条件成立，也不替代用户批准。
 
 首版工具以 harness 内可检查的类型化接口接入。若同一交易所能力需要供其他 agent 使用，再考虑 MCP。Skill 用于描述能力的使用方式；MCP 是连接协议，二者不作为互斥的执行技术。[S4]
 
@@ -103,7 +105,7 @@ harness 在后端保留对模型调用、工具请求、session 上下文和 tra
 
 精细接续为必选能力，恢复时沿用原 Run，不能重跑整个原输入。checkpoint 带版本，恢复前校验兼容性；不兼容时明确停止恢复，不能退回整段重跑。终态 Run 走终态分支，不再次调用模型或执行工具。
 
-每轮 `model_call` 后先保存包含原模型回复及工具身份映射的 checkpoint，再执行工具。映射保留该轮每个工具调用的唯一调用 ID、工具身份及参数。本轮工具结果分别保存到调用记录并追加到模型工具链后，再保存第二阶段 checkpoint；`last` 明确区分模型回复阶段与工具结果阶段。`completed_tool_result` 按唯一调用 ID 存储，不能只按工具名区分同名工具的多次调用。
+每轮模型请求前先保存含 visible_input_refs/active_input_ref 的版本化 checkpoint，并持久关联 model_calls.input_checkpoint_id；回复整批工具固定绑定 model_call_id 和该 active input，不能在批次中途改绑。当前输入完成或持久澄清后，原工具批次及结果 checkpoint 全部保存，才在下一模型边界推进。每轮 `model_call` 后先保存包含原模型回复及工具身份映射的 checkpoint，再执行工具。映射保留该轮每个工具调用的唯一调用 ID、工具身份及参数。本轮工具结果分别保存到调用记录并追加到模型工具链后，再保存第二阶段 checkpoint；`last` 明确区分模型回复阶段与工具结果阶段。`completed_tool_result` 按唯一调用 ID 存储，不能只按工具名区分同名工具的多次调用。
 
 恢复时将已成功工具的原结果回灌上下文，不再执行这些工具；未决调用按各工具恢复契约查回。只有本轮全部工具结果完成并成功提交 checkpoint 后，才允许下一次模型调用。本地业务效果、幂等关联与成功结果须在同一事务中提交。恢复按稳定调用身份找回已提交的效果及结果、补齐 checkpoint；不能先提交效果，再以可查回为由省略同事务的成功记录。
 
@@ -117,19 +119,19 @@ TradingSystem 有独立业务身份，保留交易逻辑、进出场条件和仓
 
 只实现有实际需求的指标与工具，用已实现并验证的 TypeScript 工具完成可重算指标、财务与数量计算，不在运行时执行模型自由生成的代码或任意表达式。缺失数据或未支持的指标须如实披露，不伪造结果或声称持续监测；仍可基于可用 context 分析、提醒和讨论，不自动否决整个系统或交易。必要账户状态、可用数量、资金保证金、权限、批准和执行去重必须确定性核验，市场风险接受不能替代执行事实。
 
-### 4.6 Run 等待与执行中输入
+### 4.6 短 Run 与执行中输入
 
-每个 Session 至多一个非终态 AgentRun，`queued`、`running` 与 `waiting_for_user` 均计入；`succeeded`、`failed` 与 `cancelled` 是终态。Job 驱动一次执行片段，等待时可以结束本次 Job 并释放 Worker，原 Run 及其等待事项继续存在。用户回应恢复同一 Run，不重建原提案，也不覆盖提案创建工具的成功结果。
+每个 conversation scope（General 或真实 Session）至多一个 queued 或 running AgentRun；succeeded、failed 与 cancelled 是终态。提案待决、暂缓和阻塞性澄清持久保存在业务或输入记录中。必要结果与 Outbox 保存完成且当前可处理输入已处理后，Run 可以正常结束。用户后续决定作为新输入处理，不重开终态 Run，也不覆盖提案创建工具的成功结果。未完成的故障 Run 仍沿原 checkpoint 精细恢复。
 
-Router 向 `queued` 或 `running` Run 追加持久输入，Worker 在恢复原步骤后、下一次模型请求前纳入。没有非终态 Run 时才创建新 Run。普通 Watch 不自动解除 `waiting_for_user`，用户恢复后可以在原 Run 内处理积压事件。新增输入不改写已经发出的模型请求或已保存结果，不授予交易批准。首版不要求强制抢占模型或将工具转入后台。
+core 接收输入时保存对应 scope 的 Inbox 与唤醒待办，不提前分派给某个 Run。agent 在模型边界先接续原步骤，再选择有限输入批次，在同一 BEGIN IMMEDIATE 事务中复验领取和 Run 状态，保存归属、纳入关联与 checkpoint。模型共同阅读批次，按 seq 处理用户文本并看到后来撤回反馈；同 Run 已纳入不等于 current，无 active 不得借历史输入批准。Watch 保留自身来源，pending Watch 不形成前序文本屏障，不能充当用户批准；待决提案不阻止后续 Watch 分析和无关对话。
 
-检查 `agent_runs.status` 与分派输入放在同一个 SQLite 短写事务内。正常收尾也在短写事务中检查可接收输入，再提交终态和释放 Session 关联；不增加“准备结束”状态。已接收、已分派、已纳入 checkpoint 和语义处理完成分别记录，不能因追加输入解除确认屏障。具体交互与恢复边界见 [Architecture §4.2](Architecture.md#42-run-生命周期与输入接续协议)。这些是已选设计要求，尚未完成实现与故障验证。
+正常收尾在短写事务中重查当前可处理输入，再决定继续原 Run 或提交终态。已接收、已纳入 checkpoint 和语义处理完成分别记录；模型故障、换 Run 或收到新消息都不能解除确认屏障。完成支持有依据 no_reply 和持久非提案效果，解除修改/取消澄清仍需窄提案效果证明。独立 recap、摘要、Memory 与消息整理 Job 不占 Session Run，只走固定 submit_background_result；DDL 限制 owner/产物映射，不等于实际工具网关已实现。具体协议见 [Architecture §4.2](Architecture.md#42-run-生命周期与输入接续协议)，实现与故障恢复仍待验证。
 
 ## 5. 存储、记录与检索
 
 采用 SQLite 保存持久化业务状态，选择依据是单用户、单个后端主机持有数据库和降低运维成本。[S5] Node.js 驱动待选，数据库访问须避免阻塞事件循环，并验证事务边界、错误传播与取消收尾。异步接口不意味着数据库拥有无限写入并发。
 
-推荐 WAL + synchronous=FULL。采用该配置时，每个连接显式设置并核验同步级别，初始化 busy_timeout 与 foreign_keys=ON。持久意图成功提交后才允许产生副作用，checkpoint 成功提交后才推进 Run 进度。提交失败不得报告成功或继续推进。其他配置须重新评估持久化契约，不能直接用驱动默认值或以 NORMAL 代替 FULL 的提交耐久性；具体驱动的提交行为与故障保证仍须验证。
+推荐 WAL + synchronous=FULL。采用该配置时，每个连接显式设置并读回 journal_mode=WAL、synchronous=FULL、foreign_keys=ON、recursive_triggers=ON 和 busy_timeout；所有应用写事务使用 BEGIN IMMEDIATE。持久意图成功提交后才允许产生副作用，checkpoint 成功提交后才推进 Run 进度。提交失败不得报告成功或继续推进。其他配置须重新评估持久化契约，不能直接用驱动默认值或以 NORMAL 代替 FULL 的提交耐久性；具体驱动的提交行为与故障保证仍须验证。
 
 订单价格、数量及金额以十进制字符串存入 SQLite TEXT 列，读取时还原为 Decimal；不使用 REAL，也不将声明为 DECIMAL 的列当成原生十进制类型。序列化和 JSON 导出同样保留十进制字符串，避免经过 JavaScript number 丢失精度；精确运算在 Decimal 层完成，不依赖 SQLite 对 TEXT 的隐式数值转换。[S25]
 
@@ -139,9 +141,9 @@ Router 向 `queued` 或 `running` Run 追加持久输入，Worker 在恢复原�
 
 暂不引入向量数据库、独立记忆服务或知识图谱。是否需要语义检索，依据实际记录规模和查询失败案例再判断。
 
-SQLite 的持久化范围须覆盖待处理事件、Run 输入关联、等待事项、定时提醒与后续跟进，使其跨执行片段和重启延续。Inbox、Run 与 Outbox 按 Architecture 的运行时协议实现，具体表与字段待设计；事件可恢复、批准可追溯、重复处理不重复执行及投递结果如实记录的要求保持不变。
+SQLite 的持久化范围须覆盖待处理事件、Run 输入关联、等待事项、定时提醒与后续跟进，使其跨执行片段和重启延续。Inbox、Run 与 Outbox 按 Architecture 的运行时协议实现，具体 DDL 已给出 30 张 STRICT 表，新增 conversation_scopes 和专用 health_settings；事件可恢复、批准可追溯、重复处理不重复执行及投递结果如实记录的要求保持不变。
 
-按 [DomainModel](DomainModel.md) 本轮 0.2 决定，ProposalItem 是不可变操作意图的来源，确认、attempt 和执行进度均为从属事实，不另建复制意图的 ExecutionOperation 模型。Watch 统一表达观察与复议 timer，保留不同用途及确认要求。Position 由交易所查询或推送获取，本地保留关键观测的来源与时间、成交和轮次关联，不建立自有 Position 实体、实时估值或仓位生命周期引擎。
+按 [DomainModel](DomainModel.md) 本轮 0.2 决定，ProposalItem 是不可变操作意图的来源，确认、attempt 和执行进度均为从属事实，不另建复制意图的 ExecutionOperation 模型。Watch 统一表达观察与复议 timer，普通观察支持 revision CAS 的取消/新身份替换及 core 自动失效，复议 timer 改时刻仍须新批准。提案 remove/replace 操作保留未改项身份和非空最终展示，全部删除走明确用户拒绝入口。Position 由交易所查询或推送获取，本地保留关键观测的来源与时间、成交和轮次关联，不建立自有 Position 实体、实时估值或仓位生命周期引擎。
 
 Session 是类似 Claude Code 的持久会话，一个系统对应一个活跃 Session；相关 event 唤醒后恢复上下文、处理并经 sendmessage API 向用户发消息。这是产品行为要求，不表示已核实 Claude Code 的具体 API 实现，接口签名留待设计。每个 Session 同时至多一个 ongoing 交易轮次（Trading Episode），可保留多个历史已结束轮次。一轮可包含多个 open positions 及多次订单和成交，本轮所有 positions 已核实全平即结束；后续同 Session 的新 position 通常开始下一轮。轮次结束无需关闭或重新激活 Session，也无需在结束 Session 前转交研究事项。换另一系统分叉时保留旧 Session、轮次和有效跟进，旧系统相关 event 继续唤醒。行情 event 可主动触发开仓建议，订单仍须独立结构化确认。每轮结束后自动简短 recap，也可主动请求或合并多轮，不阻挡下一轮；系统改进提案仍独立确认。新建交易 Session 时，hrafn 即主动用自然语言询问选择账户并结构化确认，不等首份订单提案才绑定。允许非空账户接入，说明已有仓位和订单对执行分析的影响，不增加清仓门槛或逐仓审批。可观察多个账户，但一个交易 Session 只绑定一个独占账户或子账户，同一账户不能双重绑定。
 
@@ -241,22 +243,39 @@ Telegram 入口按预先配置的数值 user_id 和允许的 chat_id 校验发�
 
 单台常驻主机是部署参考，不强制单进程，也不默认加入跨进程账户 OS 锁。账户独占依靠数据库原子占用检查，旧绑定任务失效与共享 signer 的 nonce 分配须在实际并发部署下成立，不能以进程数量代替正确性。多实例或共享存储需求仍触发数据库与部署方案重评。
 
-以下目录草图与 [Architecture](Architecture.md) 的模块归属一致，不表示目录已创建，也不固定框架或新增服务。函数命名沿用 AGENTS_DEV.md 的领域操作规则。
+以下目录已按 [Architecture](Architecture.md) 的模块归属建立，业务模块目前只有 README，角色与存储入口明确未实现。目录以仓库根为起点，没有额外 backend 包。函数命名沿用 [AGENTS_DEV.md](../AGENTS_DEV.md)。
 
 ```text
-backend/
-  package.json        依赖声明；包管理器与锁文件待选
+hrafn/
+  package.json        固定依赖；pnpm-lock.yaml 锁定解析结果
   src/
-    bootstrap.ts      按运行角色组装依赖与启动任务
-    runtime/          持久输入、任务认领、调度及核对工作的分派
-    agent/            模型调用、工具身份、checkpoint 与原 Run 接续
-    trading/          提案、确认、账户绑定、提交与交易结果核对
-    watch/            观察意图、注册、取消及触发判断
+    contracts/        protocols.ts：唯一纯类型与 declare 协议
+    bootstrap/        main.ts、options.ts、core.ts、agent.ts、reconciler.ts
+    runtime/          持久输入、任务认领与调度编排
+    tool_runtime/     core 内受限工具执行
+    agent/            模型、步骤、checkpoint 与原 Run 接续
+    trading/          提案、确认、绑定、提交与核对
+    watch/            观察、timer 与触发判断
     context/          Session 读取、证据、Memory 与 recap
-    delivery/         Outbox 与渠道交付结果
-    adapters/         模型、交易所、Telegram 与 HTTP；WS 生命周期
-    store/            SQLite、事务、原子占用与持久记录
+    delivery/         Outbox 与渠道交付
+    adapters/
+      telegram/
+      http/
+      exchanges/
+        hyperliquid/
+        backpack/
+      llm/
+    store/            schema.sql：唯一 DDL；db.ts：未实现边界
+  desktop/            未来独立 Rust + Ely / GPUI 工程说明
+  ops/                运维说明，引用根 .env.example
+  tests/
+    contracts/        类型正负例与 bootstrap parser/CLI 测试
+    db/               原 37 个 SQL 测试及 helper
+    recovery/         后续真实故障注入说明
+    scenarios/        后续真实场景回放说明
 ```
+
+入口骨架直接运行 TS，不提供 dist 构建。`mise exec -- pnpm dev --help` 成功输出用途；`mise exec -- pnpm dev --roles=core,agent` 与 `start:core`、`start:agent`、`start:reconciler` 均在启动前整体报 `bootstrap not implemented` 并非零退出。启动参数使用 Zod；业务协议的 declare parser 仍未实现。完整命令见 [README](../README.md#入口骨架)。角色模块只组装依赖，runtime 只编排，不吸收 trading、delivery 或领域职责，也不新增微服务。
 
 主机启用 NTP 时间同步，并验证系统时间满足交易所签名时间戳与窗口要求；Backpack 请求签名包含时间戳和有效窗口，不能假设主机时钟始终准确。[S11]
 
@@ -268,7 +287,7 @@ Docker Compose 保留为后续打包与迁移方案，首版不将容器平台�
 
 ### 9.2 开发质量与 trace
 
-开发质量检查覆盖 TypeScript 静态类型、测试、格式与 lint。具体测试运行器及检查工具待选，通过所选包管理器统一运行并固定版本。
+`pnpm typecheck` 检查协议声明和类型正负样例，`pnpm test` 使用 tsx 与 node:test 执行 SQLite 定向验证，`pnpm check` 顺序执行两者。命令通过 `mise exec --` 使用项目固定工具版本。格式与 lint 工具仍待选。本轮检查不启动业务服务，也不替代真实鉴权、恢复或交易所接入验收。
 
 初始评估使用构造 case、模拟执行结果和真实使用 trace。以当时证据和完整对话评审意图理解、关键陈述核实、提醒相关性、追问、context 修订及对用户知情决定的帮助；市场未知须如实披露，不以统一审议通过作为交易前提。实际指标重算、财务与数量、账户可行性、权限、批准、幂等和结果核对使用程序化检查。首版验证 Telegram 独立使用与后端持续跟进；桌面接入后再验证桌面断开、重连恢复、同机与异机一致及多端批准去重。模型表现不足先查模型和 context，不增加语义 gate；LLM judge 后续按需要补充。
 
@@ -279,17 +298,17 @@ Docker Compose 保留为后续打包与迁移方案，首版不将容器平台�
 | 内容 | 当前结论 | 后续决策依据 |
 | --- | --- | --- |
 | 模型供应商、模型与具体 SDK | 接入方式已定，具体服务待定 | 实际账号、工具调用表现、预算与延迟 |
-| TypeScript、Node.js 与依赖精确版本 | 初始化时验证后锁定 | 两家交易所及 Telegram 依赖兼容性 |
+| 生产接入依赖与运行时兼容性 | 开发工具版本已固定；业务依赖随接入验证选定 | 两家交易所、模型及 Telegram 依赖兼容性 |
 | 指标库 | 暂缓 | 第一套真实交易系统的指标范围 |
-| 系统数据结构与实际计算工具 | 系统三项定义及版本保留，模型结合 context 理解与整理，运行时校验数据，校验库待选 | 首套真实系统和实际失败案例；只实现所需指标与工具，不引入语义状态机、约束等级或 DSL |
+| 系统数据结构与实际计算工具 | 系统三项定义及版本保留，模型结合 context 理解与整理，运行时校验数据，init 已采用 Zod，业务 parser 待实现 | 首套真实系统和实际失败案例；只实现所需指标与工具，不引入语义状态机、约束等级或 DSL |
 | 长 session 上下文管理 | 围绕交易系统跨交易轮次延续，输入预算与历史组织待设计 | 事前依据、假设变化、试错记录与实际会话长度；关键规则、证据和批准不由摘要替代，空仓不自动结束 session |
 | 实际观察来源与指标口径 | 以执行交易所官方数据起步，跨来源讨论无需每次注册，持续监测须有工具 | 可用字段、历史长度、价格类型、收盘条件与关键陈述核实需求 |
 | 桌面接入、API 与实时传输 | 首版 Telegram 独立可用，保留独立 API 与未来桌面方向，HTTP 框架待选，协议和具体接口待设计 | Ely 上游初查已完成，后续接入验证见 §3.3；重连恢复、统一授权和多端批准去重 |
 | 调度、队列与工作流产品 | 调度库待选；暂不引入 Redis 或持久化工作流平台 | 架构阶段明确执行与恢复需求后评估 |
 | SQLite 驱动、ORM 与迁移工具 | 具体工具待选；推荐 WAL + synchronous=FULL | 异步访问、事务与提交失败行为验证 |
-| 包管理器、HTTP 框架、校验库与 Decimal 库 | 尚未定案 | 兼容性、边界校验、取消能力与精度验证 |
+| HTTP 框架与 Decimal 库 | 尚未定案；边界校验库已采用 Zod | 兼容性、取消能力与精度验证；业务 parser 待实现 |
 | Memory 语义检索、独立评估平台 | 暂不引入 | 实际检索或评审需求 |
-| 凭据保护、订单恢复、并发与 session 路由 | 本文约束必须保留；单非终态 Run、等待续接及追加输入协议已定，具体实现待设计 | 精细接续、确认屏障、输入与收尾事务交接、数据库原子占用及交易所核对验证 |
+| 凭据保护、订单恢复、并发与 session 路由 | 本文约束必须保留；单非终态 Run、跨 Run 待决与模型边界纳入输入协议已定，具体实现待设计 | 精细接续、确认屏障、输入与收尾事务交接、数据库原子占用及交易所核对验证 |
 | 入口鉴权与数据保护实现 | 白名单、统一授权沿用；备份恢复尚未决定 | 桌面、Telegram 与 API 接入形式、文件权限、备份恢复与凭据保护 |
 | 健康信息与置顶状态展示 | 后端 API 按需查询，Telegram 置顶状态由用户配置启用 | 区分桌面连接与后端健康，更新频率、字段与时间口径待设计；v0.1 不要求失联主动告警 |
 | 交易所接入验收环境与范围 | 两家独立验证，Backpack 测试环境待核验 | 所选订单与 TP/SL 路径；必要的实盘验证须另获明确批准 |
@@ -298,7 +317,7 @@ Docker Compose 保留为后续打包与迁移方案，首版不将容器平台�
 
 交叉审查重点是：上述技术是否支撑 PRD；已定选择与工作假设是否分清；候选客户端的异步、取消与重试行为及交易所差异是否被低估；是否存在应当删除的无需求依赖。审查产生的新架构建议，应与本阶段选型结论区分。
 
-演进先验证 TS 异步接入与 SQLite 提交语义，再验证精细接续、Run 等待与追加输入、输入分派与终态提交竞争、账户绑定并发、确认顺序与两家交易所结果核对。验收须包含同名工具多次调用、效果已提交但结果未回灌、取消后交易所已接受、旧绑定任务失效及模型失败后屏障仍保留等故障情形。Telegram 独立首版和两交易所验收范围不变；Rust + Ely / GPUI 桌面后续接入，不能代替后端恢复与批准契约验证。
+演进先验证 TS 异步接入与 SQLite 提交语义，再验证精细接续、跨 Run 待决与模型边界纳入输入、Inbox 接收与终态提交竞争、账户绑定并发、确认顺序与两家交易所结果核对。验收须包含同名工具多次调用、效果已提交但结果未回灌、取消后交易所已接受、旧绑定任务失效及模型失败后屏障仍保留等故障情形。Telegram 独立首版和两交易所验收范围不变；Rust + Ely / GPUI 桌面后续接入，不能代替后端恢复与批准契约验证。
 
 ## 11. 官方与维护者资料
 
@@ -340,4 +359,7 @@ Docker Compose 保留为后续打包与迁移方案，首版不将容器平台�
 | --- | --- | --- |
 | 0.9 | 2026-12-04 | 当时沿用 Python + asyncio 后端选型，补充 Ely / GPUI 固定提交源码初查与技术取舍。此行为历史记录，不代表现行技术栈。 |
 | 0.10 | 2026-12-11 | 后端改为 TypeScript + Node.js，同步七项架构决策与 SQLite 提交约束，更新选型表、目录草图、部署及演进要求；具体依赖与接入行为仍待验证。 |
-| 0.11 | 2026-12-11 | 同步单 Session 单非终态 Run、等待用户后续接原 Run、执行中追加输入与 SQLite 状态检查及收尾事务；具体协议集中于 Architecture §4.2，尚未实现验证。 |
+| 0.11 | 2026-12-11 | 当时记录等待用户后续接原 Run 的方案，后由 Architecture 的短 Run 协议取代。 |
+| 0.12 | 2026-12-12 | 采用 mise、Node.js 24、pnpm、TypeScript 与 tsx 开发验证工具链；同步短 Run、跨 Run 待决和模型边界纳入输入，运行实现与真实接入仍待验证。 |
+| 0.13 | 2026-12-12 | 明确 General 独立 scope、30 表 DDL、证据更正与新轮次归属声明、健康置顶持久选择和逐操作回执；SQL/类型定向检查不代替运行时与真实接入验收。 |
+| 0.14 | 2026-12-12 | 同步 persistence v0.1.3：静默/非提案完成、明确删项、模型 active input 持久绑定、Watch 生命周期、固定后台 owner 结果入口与外部事实首次归属；仅 DDL/声明/真实 SQLite 与类型检查。 |

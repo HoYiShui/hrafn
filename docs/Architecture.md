@@ -1,12 +1,12 @@
 # hrafn 后端系统设计
 
-文档版本：0.7\
-日期：2026-12-11\
-状态：系统设计讨论稿，已同步 core 内 ToolRuntime、受限本机工具通道及阻塞性澄清关闭协议，尚未实现
+文档版本：0.7.3\
+日期：2026-12-12\
+状态：系统设计讨论稿，已同步 core 内 ToolRuntime、受限本机工具通道及阻塞性澄清关闭协议，并补齐提案、观察、消息、账户事实与人工归属契约，尚未实现
 
-本次运行协议更新以本文为准；技术选型仍参照 TechStack 0.11，其旧运行协议尚未同步。
+运行协议以本文为准；TechStack 0.14 已同步短 Run、跨 Run 待决状态与开发验证工具链。
 
-依据：[PRD 0.16](PRD.md)、[UseCaseAnalysis](UseCaseAnalysis.md)、[DomainModel 0.2](DomainModel.md) 与 [TechStack 0.11](TechStack.md)。本文承接业务规则，提出模块、调用、持久化和并发边界。§3.4 与 §4 进一步规定运行时协作协议，覆盖输入数据流、状态转换和事务恢复。本轮用户明确选择 TypeScript + Node.js，并将账户交接收敛为显式解绑后再绑定。上游旧文中的“换绑、回收”据此理解为用户参与的两个操作，不提供自动抢占或原子换绑。上游业务文档仅同步 PRD 0.16 两处语言，其他条款与历史归档未改，也不表示实现或真实接入已经通过验收。
+依据：[PRD 0.16](PRD.md)、[UseCaseAnalysis](UseCaseAnalysis.md)、[DomainModel 0.2](DomainModel.md) 与 [TechStack 0.14](TechStack.md)。本文承接业务规则，提出模块、调用、持久化和并发边界。§3.4 与 §4 进一步规定运行时协作协议，覆盖输入数据流、状态转换和事务恢复。本轮用户明确选择 TypeScript + Node.js，并将账户交接收敛为显式解绑后再绑定。上游旧文中的“换绑、回收”据此理解为用户参与的两个操作，不提供自动抢占或原子换绑。上游业务文档仅同步 PRD 0.16 两处语言，其他条款与历史归档未改，也不表示实现或真实接入已经通过验收。
 
 本稿已经给出模块归属、主线、关键内部契约、默认提交顺序和本地事务边界。文中的待验证事项不预先宣称通过。
 
@@ -14,11 +14,11 @@
 
 ### 1.1 总体结构与取舍
 
-采用 TypeScript + Node.js 的单机、单实例常驻后端，生产推荐 core、agent、reconciler 三进程，共用本机 SQLite，开发时可合并运行。单实例指同一套数据和运行管理，不限制操作系统进程数。agent 模型 Worker 恢复原步骤，core 执行 worker 优先核对当前交易调用，reconciler 独立核对未决外部结果，不依赖原 Run 继续执行。Telegram 与未来桌面通过同一应用层访问持久 Session、提案及结果。网络调用采用异步 I/O；HTTP 框架、运行时校验库、SQLite 驱动及具体交易客户端按 TechStack 的能力要求选择，尚未定案。
+采用 TypeScript + Node.js 的单机、单实例常驻后端，生产推荐 core、agent、reconciler 三进程，共用本机 SQLite，开发时可合并运行。单实例指同一套数据和运行管理，不限制操作系统进程数。agent 模型 Worker 恢复原步骤，core 执行 worker 优先核对当前交易调用，reconciler 独立核对未决外部结果，不依赖原 Run 继续执行。Telegram 与未来桌面通过同一应用层访问持久 Session、提案及结果。网络调用采用异步 I/O；运行时边界校验库在 init 中采用 Zod；HTTP 框架、SQLite 驱动及具体交易客户端仍按 TechStack 的能力要求选择，尚未定案。
 
 核心分工是：Agent 在有限 Run 中理解和讨论，通过 core 内的 ToolRuntime 受限工具网关形成具体提案；用户确认后，core 的确定性执行任务推进对应提案项。一份 Run 可包含多次模型和工具调用，在必要业务效果、回复或提案及 Outbox 保存完成、当前可处理输入已处理后正常 succeeded。Proposal 待确认、暂缓及澄清事项作为持久业务或输入事实跨 Run 存在，不占运行位置，也不阻塞 Watch 分析或无关日常提问。同一 Session 至多一个 queued 或 running Run，运行期间可在模型边界纳入新输入。订单跟进和消息交付有自己的持久进度，不要求模型 Run 持续运行。模型恢复先接续原 checkpoint 中的回复与工具结果，不能重跑整个原输入。新的事实在后续推理和执行有效性检查中使用，不覆盖已保存的观察。Session 可以跨很多 Run 和交易轮次延续。
 
-[交互式架构总览 v0.2](docs/design/hrafn-architecture.html) 是上一版参考图，尚未同步后续语言、绑定、确认与 Run 输入协议，以本文 v0.7 为准。逻辑模块不逐一对应进程，运行职责见 §1.4。
+旧版交互式架构总览仅在保留该文件的本机可查看，不随版本提供，也不作为权威依据；它尚未同步后续语言、绑定、确认与 Run 输入协议，以本文 v0.7.3 为准。逻辑模块不逐一对应进程，运行职责见 §1.4。
 
 本稿比较了两种可行结构：
 
@@ -29,7 +29,7 @@
 
 ### 1.2 模块、所有权与依赖
 
-下列名称是建议的 TypeScript 模块目录。没有生成这些目录或实现骨架。
+下列 TypeScript 模块目录已在 init 中建立，业务模块目前只有职责说明。`src/bootstrap/` 提供明确未实现的角色入口，唯一可运行边界是启动参数解析与帮助输出。
 
 | 模块 | 负责什么 | 权威写入与依赖 |
 | --- | --- | --- |
@@ -43,9 +43,9 @@
 | `adapters` | Telegram、HTTP、模型 SDK、两家交易所、WS 订阅生命周期及凭据接入 | 验证或转换外部协议；统一维护连接、重连与订阅恢复，通过应用接口交付输入，不自行改业务对象 |
 | `store` | SQLite 事务、查询与模块所需的存储实现 | 实现上述模块的持久化接口；不根据一行状态自行判断用户是否批准 |
 
-依赖按进程角色由 `bootstrap.ts` 组装。模块之间调用有含义的接口，不把整个 Store、所有 adapter 或全局 Runtime 作为工具参数传遍系统。同一进程内可直接调用；agent 工具请求通过 §3.3 的本机内部通道交给 core ToolRuntime，确定性后台工作通过持久任务传递引用。两者均区分已接收与实际完成。业务和工具协议使用 TypeScript 类型，外部输入与持久记录仍须运行时校验。协议不依赖具体 HTTP 框架、存储驱动或模型 SDK 的类型；存储实现集中维护记录与事务，不要求每个函数都有接口类。
+依赖按进程角色由 `src/bootstrap/` 组装，core.ts、agent.ts、reconciler.ts 是角色入口，不是业务模块。runtime 只负责编排，不吸收 trading、delivery 或领域规则，也不另拆微服务。模块之间调用有含义的接口，不把整个 Store、所有 adapter 或全局 Runtime 作为工具参数传遍系统。同一进程内可直接调用；agent 工具请求通过 §3.3 的本机内部通道交给 core ToolRuntime，确定性后台工作通过持久任务传递引用。两者均区分已接收与实际完成。业务和工具协议使用 TypeScript 类型，外部输入与持久记录仍须运行时校验。协议不依赖具体 HTTP 框架、存储驱动或模型 SDK 的类型；存储实现集中维护记录与事务，不要求每个函数都有接口类。
 
-core 执行 worker 与 reconciler 都调用 `trading.reconcile_submission`。reconciler 是独立进程角色，不是第二个交易领域模块。它独立取得核对所需凭据、读取授权与查询 adapter，不经过 core 或 ToolRuntime，core 停机时仍可核对。原 Run 的存活、模型可用性和 Session 当前绑定都不替代原账户的读取授权；授权撤销时保存无法核对的具体原因。
+core 执行 worker 与 reconciler 都调用 `trading.reconcile_submission`。reconciler 是独立进程角色，不是第二个交易领域模块。它独立取得核对所需凭据、读取授权与查询 adapter，不经过 core 或 ToolRuntime，core 停机时仍可核对。只读限制针对交易所操作；reconciler 仍通过 trading 与 store 写入核对事实。原 Run 的存活、模型可用性和 Session 当前绑定都不替代原账户的读取授权；授权撤销时保存无法核对的具体原因。
 
 交易客户端通过 adapter 使用 Node.js 异步 HTTP，不引入 Python 同步 SDK 或线程池。Hyperliquid 的 nktkas 客户端为候选；Backpack 评估为社区客户端补充请求控制或实现薄适配器，具体客户端均待验证。adapter 明确总请求期限、各阶段超时、取消收尾与重试规则，不让 SDK 在结果未知时隐式重发。调用取消后确认本地执行已停止继续发起请求；交易所可能已接受的请求仍由原 attempt 与 reconciler 核对。
 
@@ -59,7 +59,7 @@ core 执行 worker 与 reconciler 都调用 `trading.reconcile_submission`。rec
 
 ### 1.4 运行角色与接入边界
 
-模型上下文和工具参数只持有 AccountRef、连接能力及允许操作范围。真实交易凭据不进入 agent 进程，由受限配置或系统凭据设施交给 core 的交易所 adapter；reconciler 独立取得核对所需凭据及读取授权，日志脱敏；未开放任意代码执行的首版不必额外部署通用凭据代理。该隔离不代替真实 API key 权限，仍须核实不能提现或划转的既定要求。
+模型上下文和工具参数只持有 AccountRef、连接能力及允许操作范围。agent 可以使用 LLM 配置，真实交易凭据不进入 agent 进程，由受限配置或系统凭据设施交给 core 的交易所 adapter；reconciler 独立取得核对所需凭据及读取授权，日志脱敏；未开放任意代码执行的首版不必额外部署通用凭据代理。该隔离不代替真实 API key 权限，仍须核实不能提现或划转的既定要求。
 
 | 运行角色 | 职责与独立性 |
 | --- | --- |
@@ -67,9 +67,9 @@ core 执行 worker 与 reconciler 都调用 `trading.reconcile_submission`。rec
 | agent | 模型 Worker 领取 Session 当前执行权，创建或恢复 Run，在模型边界纳入有限输入批次；组装 context、调用 LLM、发出 tool_use，保存步骤与 checkpoint；通过本机通道请求 ToolRuntime，不持交易所凭据、不直接写核心业务表 |
 | reconciler | 独立查询未决外部请求、归并事实、条件回填和记录人工复核；不依赖原 Run 存活，不拥有交易发送或自动补单入口 |
 
-`bootstrap.ts` 按上述角色组装依赖，生产推荐三进程，开发可合并。ToolRuntime 是 core 内正式模块，不增加第四个进程或通用远程服务框架。开发合并启动仍执行相同的身份、代次、schema 与权限校验契约。共享数据库不证明操作系统安全沙箱已经成立。跨进程交接引用持久业务事实：批准与 ItemRef 执行待办同事务保存，core 读取现行批准、绑定与事实，内存通知仅唤醒。agent 解析自然语言或请求业务命令时仍遵守宿主身份和原输入接受契约，不提供模型直接下单工具。
+`src/bootstrap/` 按上述角色组装依赖，生产推荐三进程，开发可合并。ToolRuntime 是 core 内正式模块，不增加第四个进程或通用远程服务框架。开发合并启动仍执行相同的身份、代次、schema 与权限校验契约。共享数据库不证明操作系统安全沙箱已经成立。跨进程交接引用持久业务事实：批准与 ItemRef 执行待办同事务保存，core 读取现行批准、绑定与事实，内存通知仅唤醒。agent 解析自然语言或请求业务命令时仍遵守宿主身份和原输入接受契约，不提供模型直接下单工具。
 
-Tailscale 只解决连通，API 仍做应用认证。Linux 与 systemd 沿用部署方向，后端使用 Node.js，包管理与构建工具待选，按角色启动、停止和重启，统一维护实例身份与共享目录。关闭时先停止领取新任务，再处理尚未退出的实际调用；客户端关闭不停止后端。角色重启不清空领取历史、checkpoint 或未决请求。
+Tailscale 只解决连通，API 仍做应用认证。Linux 与 systemd 沿用部署方向，后端使用 mise 固定 Node.js 24.13.1 与 pnpm 10.29.2，TypeScript 5.9.3 和 tsx 4.23.15 用于设计验证；生产构建配置及真实角色生命周期待实现。当前入口直接运行 TS，`pnpm dev --help` 输出用途；`pnpm dev --roles=core,agent` 在任何角色启动前整体报 `bootstrap not implemented` 并以 1 退出，不建立网络或数据库连接。未来按角色启动、停止和重启，统一维护实例身份与共享目录。关闭时先停止领取新任务，再处理尚未退出的实际调用；客户端关闭不停止后端。角色重启不清空领取历史、checkpoint 或未决请求。
 
 Hyperliquid 与 Backpack 都属于首版，Hyperliquid 优先调试且交易只覆盖永续。共用端口名称不抹平两家账户、签名、请求身份、订单历史和保护语义。实测未完成的组合在能力视图中明确显示未验证。本文不新增任何真实账户操作授权。
 
@@ -89,7 +89,7 @@ Hyperliquid 与 Backpack 都属于首版，Hyperliquid 优先调试且交易只�
 | Permissions | 凭据隔离、动作权限与需要等待用户的调用分开；等待期间 Run 可以结束 | 入口认证、业务授权、具体 ProposalItem 确认、执行前复核及凭据边界分别落实；hrafn 保存业务待决事项后可结束本轮 Run，不使用通用 auto mode 代替订单批准 |
 | Outbox | 出站消息可以单独持久排队和重试；Run 可以不发言 | 提案展示、订单结果、重要反证及 recap 先保存待投递内容；发送失败只接续交付，不重新执行交易 |
 
-两个适配点需要明确。原文建议从“一用户一个 inbox”起步，并允许为并行进一步拆分。hrafn 已有一系统一活跃 Session，因此采用同一物理 inbox 表、按 Session 分派对话的结构。原文允许新事件开启新 Session，hrafn 中属于既有系统的有效 Watch 则唤醒原 TradingSession，不因每次触发创建新的业务 Session。
+两个适配点需要明确。原文建议从“一用户一个 inbox”起步，并允许为并行进一步拆分。hrafn 已有一系统一活跃 Session，因此采用同一物理 inbox 表、按 conversation scope 分派对话的结构（交易 scope 关联真实 Session，General 独立存在）。原文允许新事件开启新 Session，hrafn 中属于既有系统的有效 Watch 则唤醒原 TradingSession，不因每次触发创建新的业务 Session。
 
 原文的 deferred tool call 提供结束 Run、保存等待事项、用户回复后接续的模式。hrafn 将 Proposal 待确认、暂缓与澄清事项持久保存，本轮工作满足完成条件后结束 Run。用户回复是新输入：有活跃 Run 时在模型边界纳入，没有时创建新工作，不重开已终态 Run。Proposal 保存展示与批准事实，Run 保存执行进度，恢复不依赖进程栈。提案创建工具的成功结果不会被后续批准覆盖。
 
@@ -138,12 +138,13 @@ hrafn 借用执行期间持续接收输入的机制，具体协议见 §4.2。�
 
 | 对象 | 职责与生命周期 |
 | --- | --- |
+| ConversationScope | 运行归属身份：唯一 General 或关联真实 TradingSession；不新增业务会话产品 |
 | TradingSession | 持续的业务协作上下文，跨 Run 和交易轮次延续 |
 | AgentRun | 一份有独立身份、checkpoint 和执行进度的有限模型工作，可包含多次模型与工具调用，在模型边界纳入新输入 |
 | Job | 队列中驱动一次执行片段的持久任务。同一 Run 可以先后由多个 Job 接续 |
 | Worker | agent 模型 Worker 领取 Session 工作并推进 Run；core 执行 worker 推进确定性业务任务。结束一次执行片段不等于 Run 已终态 |
 
-`agent_runs.status` 只使用 `queued`、`running`、`succeeded`、`failed`、`cancelled`。后三个是终态。每个 Session 至多一个非终态 Run，仅包含 `queued` 和 `running`。数据库约束与事务共同保证这一点，不能仅依赖进程内标记或某条 Job 的领取状态。
+`agent_runs.status` 只使用 `queued`、`running`、`succeeded`、`failed`、`cancelled`。后三个是终态。每个 conversation scope（General 或真实 Session）至多一个非终态 Run，仅包含 `queued` 和 `running`。数据库约束与事务共同保证这一点，不能仅依赖进程内标记或某条 Job 的领取状态。
 
 持久任务保存原事件或 ItemRef、工作类型、可领取时间、领取代次、到期时间和尝试次数。任务 payload 不复制交易意图。AgentRun 表示一份有限且可精细恢复的持久模型工作，Job 驱动其中一次执行片段。确定性交易任务不为调用交易所而伪造模型 Run。
 
@@ -154,6 +155,20 @@ hrafn 借用执行期间持续接收输入的机制，具体协议见 §4.2。�
 | 已接收 | 输入已进入 Inbox，来源确认可以返回 |
 | 已纳入 checkpoint | 输入归属、纳入关联与 checkpoint 已提交，恢复时不能重复追加；收到、取走或纳入都不等于语义处理完成 |
 | 已完成语义处理 | core 原子保存所需业务效果、输入处理依据与工具成功结果；agent 随后引用结果更新 checkpoint，不承诺跨 HTTP 原子提交 |
+
+#### 2.2.1 General 的非交易运行归属
+
+PRD 的 General 承接全局系统讨论、账户查询与健康；普通全局查询不新建 TradingSystem 或 TradingSession。`conversation_scopes` 仅表示运行归属，单人实例唯一 General，其他 scope 一对一关联真实 Session。Run、Inbox、Job、Outbox 使用同一 scope 外键，Step/checkpoint 继承 Run owner；scope 内输入 seq 与活跃 Run 唯一。独立 scope 比各表重复 general/session 判别与可空 FK 更容易约束完整链，详细取舍见 [persistence §1.6](PERSISTENCE.md#16-general-归属取舍与本轮边界)。
+
+General 需要模型时照常保存输入、Run、step、checkpoint 与回复。其独立信封只允许账户读取、健康读取、消息入队和 General 输入完成；不允许提案、交易/系统/绑定/timer 确认、事实归属或交易澄清。GeneralUserInputRef 与 Session UserInputRef 不兼容，core 还须从持久 Run/scope 反验；不能只相信 TypeScript 或信封 kind。实际属于具体系统的讨论由 core 明确路由到真实 Session，记录原 General 来源和独立派生输入身份，不能把原 General 行改成 Session 用户输入。只有用户真实表达了该 Session 的意图并经入口授权与当前输入核验，才产生合格 Session 用户依据；全局查询本身不授予交易权限。原 Session seq 确认屏障保持不变。
+
+#### 2.2.2 健康置顶的期望选择与实际投递
+
+`health_settings` 是单功能状态，不是通用配置 KV。`TELEGRAM_PINNED_STATUS` 只提供首次默认；持久用户选择优先于重启环境默认。认证客户端的 `update_health_setting` 带真实当前 General 用户输入、expected_revision、启停与固定 Telegram chat/topic 目标；core 将设置 CAS、必要 Outbox 及 Inbox 命令回执同事务保存，同输入重试返回原回执，异参冲突。首版不注册自然语言设置模型工具。
+
+Outbox 区分 send/pin/edit/unpin，保存 setting revision、固定目标、受管原 send 引用、remote message 身份及本操作回执。健康专表只记录当前选择与已采用的 send 引用；实际状态和未完成操作从 Outbox 读取，包含旧 revision 和旧目标的未决清理，不由选择布尔值推断已启停。只能操作本功能已保存回执的消息，禁止 unpinAll。
+
+恢复及发送前重读当前设置：过期且未发送的 send/pin/edit 取消；已在途或 response_lost 先查回，不盲目重发。迟到结果只更新原 Outbox，采用当前受管消息另以 revision CAS；禁用或换目标后的旧 send/pin 成功，按当前 revision 排队定向 unpin 清理旧消息。先保存 send 回执再排队 pin；edit 与 pin 也各有自身回执。每个受管消息的相关操作由已有 core 投递 worker 顺序推进，不能把 lease 过期当作旧网络调用已退出；未知结果未查明前不报告关闭完成。扫描当前设置与所有未决健康 Outbox，恢复与 Episode 无关，不增服务。
 
 ### 2.3 调用身份与交易提交记录
 
@@ -184,7 +199,7 @@ Session 的三种信息各有用途：transcript 保存原始交互与运行事�
 
 §2.1 的记录类别共用 SQLite。对话和工具结果首先保存到权威存储，JSONL、Markdown 可按需导出。价格和数量使用十进制字符串及支持精确十进制计算的类型，具体库待选；不经 JavaScript `number` 或 SQLite REAL 表达金额与数量。记录实际请求与回执时屏蔽密钥和认证头。
 
-SQLite 位于后端本机磁盘，推荐配置为 WAL + `synchronous=FULL`。采用该配置时，同一实例的角色进程分别建立连接，显式设置并读回核验 journal mode、同步级别、`foreign_keys=ON` 及 `busy_timeout`；等待时间由实际负载验证决定。其他配置须重新评估持久化契约，不能直接依赖驱动默认值，或将 NORMAL 等同于 FULL 的提交耐久性。
+SQLite 位于后端本机磁盘，推荐配置为 WAL + `synchronous=FULL`。采用该配置时，同一实例的角色进程分别建立连接，显式设置并读回核验 journal mode、同步级别、`foreign_keys=ON`、`recursive_triggers=ON` 及 `busy_timeout`；等待时间由实际负载验证决定。其他配置须重新评估持久化契约，不能直接依赖驱动默认值，或将 NORMAL 等同于 FULL 的提交耐久性。
 
 所有会写入的显式本地事务统一使用 `BEGIN IMMEDIATE`，包括认领、纳入、确认、绑定及收尾；只读操作使用读事务。通过短写事务、条件更新和唯一约束协调，不跨网络或模型调用持有事务。进程内锁不能替代跨进程约束，也不能依赖 SQLite 未实现的 `FOR UPDATE` 或 `SKIP LOCKED` 语义。`BEGIN IMMEDIATE` 自身仍可能返回 `SQLITE_BUSY`；配置 `busy_timeout`，失败后回滚、重读并有界重试整笔可重复的本地事务，不能把事务重试扩大为重发交易请求。[事务文档](https://www.sqlite.org/lang_transaction.html)与[隔离文档](https://www.sqlite.org/isolation.html)说明读写事务及升级限制；不能概括为 DEFERRED 的所有升级都无视 busy_timeout，也不要求纯只读条件检查抢写锁。
 
@@ -198,7 +213,7 @@ Telegram 与未来客户端通过应用接口访问，不直接打开数据库�
 
 ### 3.1 业务工具与客户端契约
 
-以下只固定 TypeScript 接口的调用目的、输入身份与结果，不是已实现的 API，也不展开全部数据表。操作名沿用仓库的领域命名规则。此表包含角色内部 API，不是模型工具注册清单。ToolRuntime 仅托管白名单查询、create_proposal、replace_proposal_items、record_order_confirmation、register_watch、enqueue_message、Memory 与整理结果保存及下述输入处理与澄清关闭工具。绑定与解绑执行、交易事实归并和核对保留各自角色入口，不自动注册为模型工具。
+以下只固定 TypeScript 接口的调用目的、输入身份与结果，不是已实现的 API，也不展开全部数据表。操作名沿用仓库的领域命名规则。此表包含角色内部 API，不是模型工具注册清单。ToolRuntime 仅托管白名单查询、create_proposal、replace_proposal_items、各类确认、record_fact_attribution、record_evidence、register_watch、cancel_watch、replace_watch、cancel_discussion_timer、enqueue_message、Memory 与整理结果保存及下述输入处理与澄清关闭工具。绑定与解绑执行、交易事实归并和核对保留各自角色入口，不自动注册为模型工具。
 
 客户端的 `Principal` 由已认证入口提供；模型工具调用的 Principal 与 `SessionScope` 由 core 从可信持久记录解析并反验宿主上下文。SessionScope 包含 Session 及当前允许读取和操作的范围，模型不能自填权限。`ItemRef` 唯一标识一个不可变项版本：替换意图产生新引用；未改变的项目可在新展示中继续引用同一项。新的操作即使参数完全相同，也有新的引用。
 
@@ -208,17 +223,29 @@ Telegram 与未来客户端通过应用接口访问，不直接打开数据库�
 | `context.build_session_context(scope, event_refs, budget)` | 返回有来源的模型输入和读取版本；必含本 Session 未关闭的阻塞性 needs_clarification 清单及原输入、相关操作、问题引用，不因摘要或预算丢弃；可在 agent 纯读组装 |
 | `trading.create_proposal(scope, draft)` | 保存新提案的不可变项目及展示；返回 ViewRef 与 ItemRef；修改既有项使用下述替换接口，不执行交易 |
 | `trading.record_order_confirmation(principal, view_ref, item_refs, input_ref)` | 检查前序输入屏障、展示归属、原输入、所选范围与适用性；原子保存确认及待执行事件；返回已确认、重复或具体拒绝原因；有前序未完成文本时拒绝本次按钮请求并提示处理后重新点击 |
-| `trading.replace_proposal_items(scope, old_refs, new_draft, input_ref)` | 保存明确修改和新展示；停止受影响且未发送的旧项；原已发请求继续核对 |
+| `trading.replace_proposal_items(scope, old_refs, new_draft, input_ref)` | 以 expected_view_ref 做当前展示 CAS，接受 remove/replace 操作组；删除 ETH/SOL 可保留 BTC 原 ItemRef，最终展示仍非空；旧项保存 superseded_by_view 与 replacement_map，原已发请求继续核对 |
 | `trading.apply_account_binding(principal, confirmed_binding_ref)` | 原子检查账户与 Session 均可绑定并保存关系；占用时明确拒绝；不自动解除旧绑定或抢占其他 Session，保留历史与代次 |
 | `trading.clear_account_binding(principal, confirmed_unbinding_ref)` | 接受显式解绑，停止旧绑定的新提交；确认本地旧发送已停止后解除占用，返回处理中或已生效结果；保留历史和旧单核对 |
 | `trading.submit_approved_item(item_ref)` | 只接受持久项引用；内部查批准、绑定、事实与既有尝试，记录请求后提交；仅由 core 执行 worker 从持久 ItemRef 待办调用，严禁注册到 ToolRuntime；调用方不能另传一份订单意图 |
 | `trading.record_exchange_observation(account_ref, observation)` | 按交易所原始身份归并 Order、Fill 和关键观测；保存原始来源及变化事件 |
 | `trading.reconcile_submission(attempt_ref)` | 查询原请求、订单历史和成交；返回已查明结果或待补查状态，不因无当前挂单而重新下单 |
-| `watch.register_watch(scope, watch_ref)` | 核查用途、有效范围与所需确认，分别记录注册成功、失败和未支持能力 |
-| `delivery.enqueue_message(scope, message_ref, content)` | 保存待投递结果；返回入队结果，不能返回“用户已读” |
+| `watch.register_watch(scope, args)` | 接受带 system_version_ref、明确范围与条件的 observation 草案，core 分配并保存 WatchRef 后注册；也接受既有 ref。讨论 timer 只能注册原已批准意图；返回 ref、注册成功、失败或未支持状态 |
+| `delivery.enqueue_message(scope, call_identity, draft)` | call_identity 由可信宿主提供，模型只传消息草稿；core 按稳定调用或业务身份分配 MessageRef 并返回 queued。原调用重试复用，异参冲突，不覆盖既有消息，不表示已读 |
 | `context.create_episode_recap(episode_ref, source_revision)` | 登记固定来源的 recap 整理任务；需要模型生成的内容由 agent 计算，core 受限工具按来源版本校验并保存结果，不在 core 运行 LLM，不修改原交易或系统 |
-| `context.record_input_processing(scope, input_ref, outcome)` | 保存模型对输入的处理结果及依据；普通回复或普通澄清的 Outbox 与处理事实在 core 同事务落库。阻塞性澄清保存原输入、相关操作及问题引用，保留原输入未完成；已存在的阻塞性澄清不能被普通处理结果覆盖，只能经下述关闭工具解除 |
+| `context.record_input_processing(scope, input_ref, outcome)` | 保存 reply、持久业务效果或有依据 no_reply；效果可为提案、证据、Memory、Watch、归属，core 核验成功、生效、当前输入和范围；普通回复或普通澄清的 Outbox 与处理事实在 core 同事务落库。阻塞性澄清保存原输入、相关操作及问题引用，保留原输入未完成；已存在的阻塞性澄清不能被普通处理结果覆盖，只能经下述关闭工具解除 |
 | `context.record_clarification_resolution(scope, clarification_ref, input_ref, resolution)` | 显式关闭原阻塞性澄清；核验当前 Session、原事项、领取代次及合格新用户输入，原子保存关闭事实、解决依据、原输入语义进度和工具成功结果，详见 §4.2.2 |
+
+`ProposalItemDraft` 对齐 SQL 的 order、system_version、account_bind、account_unbind、discussion_timer、arrangement 六种 kind；绑定与解绑载荷分开。arrangement 只记录本次判断、资金、风控及明确 Session 或 Episode 范围，不引入风险 DSL。`record_system_confirmation` 一次原子记录所选 system_version 与 arrangement，也允许仅安排；每项必须核对持久 kind，禁止订单、绑定或 timer 混入。Core 命令与工具结果保留这一选择集合。
+
+`trading.get_account_facts(scope, account_ref)` 返回查询快照 DTO，含余额、持仓、挂单、保证金事实及时间和来源。财务值为十进制字符串，known 空集合、partial 缺失项与 unknown 分开；不新增 Position 实体，不代表真实 adapter 已验证。
+
+`trading.record_fact_attribution(scope, input_ref, args)` 由 core 接受真实当前宿主 UserInput、Order 或 Fill 引用、目标已有 Episode、unresolved 或 new_episode、更正依据与 expected_revision。原子保存用户依据、归属及新 revision；跨 Session 拒绝，不追认批准，不修改交易所原始身份或 hrafn 原发送 Session。外部事实初始 origin_session_id=NULL，首次 human review 确定 S1 后赋值表示业务归属，仍以 attempt_id、attribution_source 和原始事实区分外部来源；已有 S1 仅允许同 Session 内修正 Episode 或置 unresolved，不清空再迁往 S2。工具参数不允许模型指定 input_ref。
+
+new_episode 是归属命令的受限分支，模型不能自由 create_episode 或指定新 EpisodeRef。core 核验用户确实界定新一轮、真实成交/参与观测、适用版本及起始时间；原轮必须已按事实结束，唯一 ongoing 约束仍生效。有持仓或结束事实未知时拒绝，不能靠该输入强行关闭原轮。Episode、用户依据、事实归属 revision CAS 和成功回执一次提交；失败整笔回滚，同业务调用重试返回原 EpisodeRef。外部 Order/Fill 的原始身份、发送 Session 和批准事实保持原义，不构建本地 Position。
+
+`context.record_evidence(scope, input_ref, args)` 全体调用要求宿主提供绑定当前 model_call 不可变 checkpoint.active_input_ref 的真实 `InputRef`，不要求 `UserInputRef`；自动 Watch 核实证据仍可调用。模型来源可用无 ID 的 `{kind:'current_input'}`，由宿主解析该输入，并在证据中保存原来源类型、原话和可知/未知边界；首次用户陈述不必先有 Context 记录或 publication。Watch 来源不得改称用户陈述，任何证据来源都不授予交易批准。普通 evidence 的 assessments 可为空，不强造 supports/contradicts；counterevidence 仍必需 against，由 core 自动生成指向它的 contradicts。后台整理继续走 `BackgroundProduct`，不借此工具绕过 Job 授权。命令接受 evidence 或 correction 判别载荷：来源、事件/发布/取得时间的已知或未知值、市场口径、核实范围与限制、支持/反驳目标、业务依赖引用。correction 区分 expected_revision 替代和独立反证。core 核验替代目标是当前 Session 拥有的 evidence/correction，revision 匹配且无后继；引用可读不等于可修改。Context、typed links、core 根据持久依赖推导的受影响 Session 待办/必要通知及工具结果同事务保存。模型不取得跨 Session 写权，也没有裸 add_link 或任意 CRUD；Memory 职责保持独立。业务键来自宿主持久意图身份，同更正重试复用原记录和通知，异参冲突；未知通知不算已完成。
+
+后台授权由 core 固定在 jobs.payload_json：recap Job 只产 recap，context_compaction Job 只产 summary、memory 或 message_summary。typed authorization 固定产物 kind、来源及目标；模型只交产物，core 比较实际来源、目标和版本，模型不能变更授权，SQL kind 不增加。
 
 系统版本与 timer 确认采用各自的命令，不用 `record_order_confirmation` 代替。交易所端口提供账户查询、提交、历史查询和实时事件，结果保留两家的原始回执与差异。原生保护未验证的数量联动不能在统一接口里伪装成相同能力。
 
@@ -231,7 +258,7 @@ Telegram 与未来客户端通过应用接口访问，不直接打开数据库�
 
 语义判断由模型承担，结构与身份校验不能证明自然语言解释必然正确，需以真实口语和歧义用例验证。首版可先贯通按钮路径，但按钮通过不表示自然语言能力完成，也不将产品限制为按钮-only 或每个 Session 只能有一份待确认展示。
 
-最小客户端 API 只需提交 Session 消息、读取展示、提交所选项目确认、查询 Session 增量与健康。Telegram 适配器可直接调用相同应用接口；未来桌面通过后端 HTTP API 调用，不能绕过身份、展示与批准检查。Session 与 Telegram Topic 映射属于渠道记录，重建 Topic 不更换 Session 身份。
+最小客户端 API 支持提交 General 或 Session 消息、读取展示、提交所选项目确认、查询增量与健康、修改健康置顶选择。Telegram 适配器可直接调用相同应用接口；未来桌面通过后端 HTTP API 调用，不能绕过身份、展示与批准检查。Session 与 Telegram Topic 映射属于渠道记录，重建 Topic 不更换 Session 身份。
 
 - 待验证：Telegram 回调身份、自然语言确认的可信关联、Topic 映射及不确定投递的可恢复能力。
 
@@ -252,9 +279,9 @@ Telegram 与未来客户端通过应用接口访问，不直接打开数据库�
 
 ToolRuntime 位于 core 的 `tool_runtime` 模块。本机通道采用监听 `127.0.0.1` 的内部 HTTP 与共享鉴权 token，agent 使用 Node.js 原生 `fetch`。该监听与对外入口分离，认证也分开；token 来自受限配置，不进入模型输入、业务日志或错误内容。这是三进程内部通道，不是独立通用远程服务框架。内部鉴权不等于交易批准。
 
-Session 工具请求将模型参数与宿主上下文 `{run_ref, claim_generation, tool_call_ref, input_ref}` 分开。宿主先持久保存步骤及 ToolCallRef，再发请求。core 查询 SQLite，反验活跃 Run、当前有效领取代次、所属 Session，以及调用身份与宿主持久步骤的关联；Principal 与 SessionScope 从可信持久记录解析，不信任模型自报。需要用户依据的自然语言确认、修改或澄清关闭命令，其 input_ref 由宿主强制注入，须属于当前 Session、是真实用户消息且是当前 Run 正在处理的合格输入。Watch 或任意历史消息不能充当新批准。读取工具可由 Watch 唤醒，不要求所有工具都有用户消息。
+Session 工具请求将模型参数与宿主上下文 `{scope, run_ref, claim_generation, tool_call_ref, model_call_ref, input_ref}` 分开。宿主先持久保存模型请求的 input checkpoint 关联、原回复及整批 ToolCallRef 映射，再发工具请求。core 从 model_call → checkpoint 读取 active input，对照 input_ref、步骤和 scope；同 Run 已纳入不足以证明当前资格，不相信 agent 自由填写的 host。core 查询 SQLite，反验活跃 Run、当前有效领取代次、所属 Session，以及调用身份与宿主持久步骤的关联；Principal 与 SessionScope 从可信持久记录解析，不信任模型自报。需要用户依据的自然语言确认、修改或澄清关闭命令，其 input_ref 由宿主强制注入，须属于当前 Session、是真实用户消息且是当前 Run 正在处理的合格输入。Watch 或任意历史消息不能充当新批准。读取工具可由 Watch 唤醒，不要求所有工具都有用户消息。
 
-独立 recap、摘要、Memory 或消息整理不占 Session 对话 Run。它们经同一 ToolRuntime 的受限结果提交入口保存产物，宿主注入 `{work_ref, claim_generation, tool_call_ref}`。core 从既有持久整理 Job 核验任务类别、授权来源范围、当前领取代次、来源与目标版本，以及调用身份与持久步骤的关联。此入口只接受该 Job 固定用途的整理结果，不接受任意工具名、提案、订单确认、Watch 或澄清关闭命令，不能凭后台任务身份冒充 Session Run。两类入口均遵守下述鉴权、提交时代次复验、结果原子保存及恢复契约。
+独立 recap、摘要、Memory 或消息整理不占 Session 对话 Run。它们经同一 ToolRuntime 的受限结果提交入口保存产物，宿主注入 `{work_ref, claim_generation, tool_call_ref}`。core 从既有持久整理 Job 核验任务类别、授权来源范围、当前领取代次、来源与目标版本，以及调用身份与持久步骤的关联。此入口固定映射到 tool_calls.tool_name=submit_background_result，BackgroundProduct 映射到 args_json；SQL 限制后台 owner 只能使用此名，Run owner 不能冒用。Job 固定 recap→recap、context_compaction→summary/memory/message_summary，授权 payload 不可更新；只接受该 Job 固定用途的整理结果，不接受任意工具名、提案、订单确认、Watch 或澄清关闭命令，不能凭后台任务身份冒充 Session Run。两类入口均遵守下述鉴权、提交时代次复验、结果原子保存及恢复契约。
 
 工具定义固定输入输出 schema、权限、副作用性质、超时、重试规则、业务键构造和结果查询方法。core 在执行前校验入参 schema 与权限，复用既有结果前也先鉴权并反验调用上下文。新调用获业务许可后先提交调用意图，再执行白名单只读查询或受限业务写命令；参数拒绝或缺少用户决定不会占用可执行操作的键。同 ToolCallRef 或业务键的参数不符报冲突，恢复不改原 payload 或生成新 key。输出在成功落库与返回前校验 schema，不能在执行前验证尚不存在的输出。
 
@@ -272,13 +299,13 @@ ToolRuntime 支持带凭据的私有账户实时读取：core 调用查询 adapt
 
 | 本地事务 | 必须一起保存的内容 |
 | --- | --- |
-| 接收输入 | 来源身份去重、输入内容或可靠引用、Session、持久 seq 与 Inbox 待办；创建或合并 Session 调度待办，来源确认在提交之后 |
-| 认领 Session 工作 | 核验当前 Run 与领取代次，原子创建或恢复 Run、关联 Session 与执行 Job，保证至多一个非终态 Run；不提前逐条指派输入 |
-| 纳入模型输入 | 核验领取代次与 Run 状态，本批输入身份、顺序、Run 归属、纳入关联与新 checkpoint 一起提交；之后才调用模型 |
+| 接收输入 | 来源身份去重、输入内容或可靠引用、conversation scope、scope 内持久 seq 与 Inbox 待办；创建或合并该 scope 调度待办，来源确认在提交之后 |
+| 认领 scope 工作 | 核验当前 Run 与领取代次，原子创建或恢复 Run、关联 scope 与执行 Job，保证每 scope 至多一个非终态 Run；不提前逐条指派输入 |
+| 纳入模型输入 | 核验领取代次与 Run 状态，按 seq 保存本批输入归属、纳入关联、含 visible/active 的 checkpoint 和 model_calls.input_checkpoint_id；提交之后才调用模型，后续工具固定引用此模型调用 |
 | 完成输入处理或关闭阻塞性澄清 | core 核验当前代次、权限、业务版本及必要业务效果，原子保存处理依据、语义进度、关闭事实或普通回复的 Outbox 与工具成功结果；跨 Run 保留原输入关联，不改旧 Run 或旧 checkpoint |
 | 引用工具结果推进步骤 | agent 核验领取代次，引用 core 已提交结果更新当前步骤与 checkpoint；回包丢失先按原 ToolCallRef 查回，不与 core 业务事务合并 |
 | Run 正常收尾 | 核验领取、当前工作、必要业务效果、回复或提案及 Outbox 和 Inbox 中当前可处理的新输入；无剩余可处理工作时，将最终进度、`succeeded` 与仍指向原 Run 的 Session 关联释放一起提交。持久待决及 needs_clarification 不独占 Run |
-| 发布或替换提案 | 不可变展示、所含项、明确替代关系及展示的待发消息 |
+| 发布或替换提案 | 当前 view CAS、不可变非空展示、保留原 ID 的成员、remove/replace 映射、旧未发送项失效及展示待发消息；全部删除走明确用户 reject，不封存空展示 |
 | 本地写工具 | core 在提交事务内重验当前代次、权限与业务版本，原子保存稳定调用身份、业务效果、输入处理依据、成功结果和必要后续事件；覆盖提案、Watch 意图、Memory 与 Outbox 入队 |
 | 绑定生效 | 账户与 Session 空闲检查、绑定关系、历史及新代次 |
 | 解绑受理或完成 | 各阶段的原输入引用、禁止新提交或解除占用的结果及历史；完成阶段必须已确认本地旧发送停止 |
@@ -290,7 +317,10 @@ ToolRuntime 支持带凭据的私有账户实时读取：core 调用查询 adapt
 | timer 到期 | 原 Watch 仍有效的核查、触发序号、到期进度及唯一触发事件 |
 | 归并交易事实 | 原观察或回执、Order 与 Fill 变化、相关待处理事件和必要固定通知 |
 | 结束轮次 | 已核实的结束依据、Episode 状态及唯一 recap 待办 |
-| 取得渠道回执 | Outbox 投递进度及回执；不包含或重做任何订单操作 |
+| 证据与更正 | Context、typed links、core 推导的受影响 Session Inbox/必要 Outbox 和工具成功结果；替代做 revision/无后继 CAS |
+| 用户界定新轮次 | 核验真实参与与旧轮已结束，原子保存 core 分配的 Episode、用户依据、事实归属和工具成功结果；冲突全部回滚 |
+| 健康设置 | 真实 General 用户输入、期望 revision CAS、新选择、待交付操作及输入回执；环境变量只初始化 |
+| 取得渠道回执 | Outbox 投递进度及自身回执；健康操作另按当前设置 revision CAS 采用受管消息，迟到结果不改变期望选择；不包含或重做任何订单操作 |
 
 待执行事件只引用 ItemRef、触发来源和技术处理进度。它不复制目标、账户、批准或交易意图形成另一份 ExecutionOperation。
 
@@ -335,13 +365,17 @@ agent 模型 Worker 先接续原 checkpoint，复用已完成工具结果，处�
 
 Worker 在模型边界直接从 Session Inbox 按稳定顺序选择有效、当前可处理的有限输入批次。在同一 BEGIN IMMEDIATE 短事务中校验领取代次、Session 执行权和 Run 状态，保存每条输入的 Run 归属、纳入关联与新 checkpoint，提交后才调用模型。归属与纳入可合并为一次提交，不需要预分派状态机。Watch 适用范围和版本在消费时重新核验。晚到事件留给后续边界，已经发出的请求与已保存回复不被改写。
 
-已接收、已纳入 checkpoint、已完成语义处理是不同事实，见 [§2.2](#22-运行对象状态与输入进度)。收到、取走或纳入不解除前序文本屏障，模型故障也不解除。语义处理通过 ToolRuntime 由 core 原子保存必要业务效果、处理完成标记、处理依据与工具结果；agent 查回结果后在自己的事务中更新 checkpoint。普通回复及普通澄清的 Outbox 与处理事实也走 core 受限路径，agent 不能直接写核心表。不把外部调用包在数据库事务内。
+每个请求的 checkpoints.state_json 使用 `{version:1,kind:'run_input',visible_input_refs:[按seq排列],active_input_ref:ref|null}`。先保存 checkpoint、更新 Inbox 纳入关联，再保存指向它的 model_calls.input_checkpoint_id，均在发模型请求前提交。模型可见每条身份和宿主的只读 active 标记，共同阅读批次不意味着可用参数任意选择 input_ref。宿主先处理前序用户文本；Watch pending 不产生前序文本屏障。当前 active 完成或持久 needs_clarification 后，只有原回复整批工具及结果 checkpoint 保存完毕，才能在下一模型边界推进；澄清屏障仍保留。General 复用此原则，使用独立品牌和 scope。
+
+工具的 model_call_id/input_id 固定到产生它的模型请求；即使该回复的首个工具完成输入，后续工具仍保持原绑定。恢复未答工具查原调用与结果，不整段重跑或改绑新批次。无 active 时不能以历史消息制造当前批准。同批“批准、随后取消”必须共同可见，按 seq 保存处理但不能机械批准已撤回意图；core 提交前还须检查新到/未读用户文本，拒绝过期批准，待下一模型边界读新反馈。有界批次读不完时保留待办，未读文本不允许旧意图新获批准。SQL 检查已纳入集合、顺序及绑定，完整工具批次、实际上下文注入和语义复验仍由待实现 runtime 负责。
+
+已接收、已纳入 checkpoint、已完成语义处理是不同事实，见 [§2.2](#22-运行对象状态与输入进度)。收到、取走或纳入不解除前序文本屏障，模型故障也不解除。语义处理通过 ToolRuntime 由 core 原子保存必要业务效果、处理完成标记、处理依据与工具结果；agent 查回结果后在自己的事务中更新 checkpoint。普通回复及普通澄清的 Outbox 与处理事实也走 core 受限路径，agent 不能直接写核心表。不把外部调用包在数据库事务内。完成还可引用已成功生效的非提案结果，或记录有理由的 no_reply；General 同样允许静默。模型失败、超时或单纯读取不能写业务完成，也不能覆盖 needs_clarification。
 
 原请求已落实为待确认提案时，其语义处理可以完成，不必等用户批准。needs_clarification 仅用于模型已判断含糊文本可能影响、修改或取消已有待确认提案或待执行操作意图的阻塞性澄清。模型分类为普通含糊提问时，core 保存澄清回复、Outbox 与处理事实后将原输入标为已处理，不阻塞后续确认。未解析或尚未判断的前序用户文本仍未完成，模型超时或故障不能将其自动归为无关。确定性代码只验证来源、范围与持久结果，语义分类由模型承担，不新增语义 DSL。
 
 阻塞性澄清的问题、Outbox 与关联依据保存后，本轮 Run 可以成功，但原输入保持未完成。`context.build_session_context` 必须提供本 Session 所有尚未关闭的阻塞性澄清及原输入、相关操作、问题引用，不能因摘要或预算省略，也不重开历史 Run。
 
-用户后续明确澄清、改口或放弃时，模型通过 ToolRuntime 调用 `context.record_clarification_resolution`。core 核验 Session、原事项、当前领取代次以及宿主注入的合格新用户 input_ref，记录新输入和解决依据。明确修改或取消所需的业务效果必须先经既有命令提交，core 才能关闭澄清，不能仅删屏障而让旧项执行。关闭事实、原输入语义进度及工具成功结果在 core 同一事务保存；agent 随后引用结果更新当前 checkpoint，不修改旧 Run 或旧 checkpoint。
+用户后续明确澄清、改口或放弃时，模型通过 ToolRuntime 调用 `context.record_clarification_resolution`。core 核验 Session、原事项、当前领取代次以及宿主注入的合格新用户 input_ref，记录新输入和解决依据。明确修改或取消所需的业务效果必须先经既有命令提交，core 才能关闭澄清，不能仅删屏障而让旧项执行。这里使用窄 Proposal 修改/取消证明，与普通完成的 InputCompletionEffect 分离，保存 Memory 不能解除取消订单屏障。关闭事实、原输入语义进度及工具成功结果在 core 同一事务保存；agent 随后引用结果更新当前 checkpoint，不修改旧 Run 或旧 checkpoint。
 
 关闭按原澄清身份幂等，重复请求返回已保存的关闭事实，不改写解决依据。Watch、定时触发、仅有失败、换 Run 或单纯无关聊天不能自动关闭。关闭不授予订单批准，也不等于拒绝或撤销 Proposal。不能把失败输入自动换 Run 全部重放，也不能让已保存的阻塞性澄清永久阻止当前 Run 收尾。
 
@@ -459,7 +493,9 @@ Nonce 或签名时间窗约束请求有效性，不自动等于业务幂等。�
 
 同一实例的进程共享本机数据目录与实例身份，运行管理防止另一套未经协调的实例接管同一目录。角色进程可单独重启，从持久输入、任务领取、技术 timer、未决 attempt、有效 Watch 和 Outbox 恢复。systemd 与运行管理在启动接管 core 前确认旧 core 已实际退出，保证唯一发送者，不以失去心跳或租约过期代替退出证据。强杀恢复读取持久解绑与 attempt；确认没有活跃旧进程后才继续解除占用，未知外部结果仍独立核对。数据库领取代次保护本地写入，账户绑定、发送段入场与显式解绑按 §4.3.2 生效。
 
-停止或替换 Watch 时增加版本；到期扫描、注册恢复和事件消费都核对有效版本。到期触发保存成功但唤醒通知丢失，仍可由待办扫描找到。停机后同一复议事项只恢复一次；普通周期观察合并为一次当前检查，并说明缺失时段，不声称停机期间一直监测。订单历史补查有自己的进度，不靠反复触发 Watch 补齐成交。
+普通 observation 的 cancel_watch/replace_watch 要求当前 scope、持久 active InputRef 和 expected_revision，无逐项批准。替换事务保存旧 Watch superseded、新稳定 WatchRef/pending 注册待办及工具回执，旧 intent 不修改；取消保存 cancelled 与 revision，冲突整笔回滚。core 内部 invalidate_watch_if_inapplicable 处理范围退出/版本过期和旧触发消费，不请求 LLM、不伪造用户输入。讨论 timer 使用独立 cancel_discussion_timer 和当前真实用户依据；改变时刻必须重新提案并批准，不能通过普通替换或已有 ref 注册绕过。
+
+停止或替换 Watch 时增加 revision；到期扫描、注册恢复和事件消费都核对有效版本。到期触发保存成功但唤醒通知丢失，仍可由待办扫描找到。停机后同一复议事项只恢复一次；普通周期观察合并为一次当前检查，并说明缺失时段，不声称停机期间一直监测。订单历史补查有自己的进度，不靠反复触发 Watch 补齐成交。
 
 未完成的模型故障 Run 按 §4.5 沿原 checkpoint 接续；已终态 Run 不重开，后续讨论由新输入启动。Proposal 待决与已保存的澄清不阻塞 Watch 分析或无关提问。普通澄清处理完成后不留屏障；阻塞性 needs_clarification 的原输入屏障保留至显式关闭，未解析文本不因故障而完成。定性分析暂不可用不报告成条件未发生。订单查询和固定通知不经过模型循环，reconciler 独立取得读取授权和查询 adapter，其恢复不要求模型成功返回或 core 在线。
 

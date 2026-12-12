@@ -1,4 +1,4 @@
-.docs
+/.docs/
 
 # mdBook: local reading tool only
 docs/SUMMARY.md
@@ -7,6 +7,9 @@ docs/mdbook/
 .env
 
 .DS_Store
+
+# Project development dependencies
+node_modules/
 
 # Local artifacts
 .alma-snapshots

@@ -167,6 +167,6 @@ super/personal session 在本层承担消息组织责任，其具体会话形态
 
 真实接入仍须验证凭据权限、账户及订单身份、成交查询范围、原生保护生命周期和渠道能力。存储恢复保证按实际故障范围设计并验证，不能以文档自洽代替实测。
 
-[归档说明](docs/arch/README.md) 保存历史架构方案及其当时状态。本地 `experiments/architecture/` 与 `experiments/agent-loop/` 是未纳入版本控制的独立局部试验，可在需要验证相同机制时参考，不是现行实现基线，也不要求本层先与其类型或数据表对齐。历史术语、实验中的 attempt、retry_of、tradeId 及原始结果保持原义。
+历史架构原始材料不随当前版本提供。本地 `experiments/architecture/` 与 `experiments/agent-loop/` 是未纳入版本控制的独立局部试验，可在需要验证相同机制时参考，不是现行实现基线，也不要求本层先与其类型或数据表对齐。历史术语、实验中的 attempt、retry_of、tradeId 及原始结果保持原义。
 
 本轮只修订领域模型及文档引用，不生成函数签名、数据库表或实现骨架，不操作真实账户。

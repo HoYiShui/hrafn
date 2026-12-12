@@ -16,7 +16,7 @@ hrafn 定位为以 personal agent 为核心交互入口的 trading terminal。Tr
 
 未来采用 Rust + Ely / GPUI 构建原生桌面端，承担对话、行情与图表 context 展示、交易假设导航和结构化确认。方向已选定，已完成官网与固定提交源码初步核查，hrafn 接入与性能未验证；技术取舍及证据边界见 [TechStack §3.3](TechStack.md#33-ely--gpui-桌面选型核查)。
 
-独立常驻 Python agent 后端运行在另一台个人电脑或云端，持有 agent、工具、监控、memory、执行状态和权威数据。Linux + systemd、omarchy 与 Tailscale 为既定初始参考实现，不绑定云供应商或引入集群、微服务。开发允许桌面与后端同机调试，部署位置不改变 API、权限和批准语义。
+独立常驻 TypeScript + Node.js agent 后端运行在另一台个人电脑或云端，持有 agent、工具、监控、memory、执行状态和权威数据。Linux + systemd、omarchy 与 Tailscale 为既定初始参考实现，不绑定云供应商或引入集群、微服务。开发允许桌面与后端同机调试，部署位置不改变 API、权限和批准语义。
 
 关闭桌面不停止后端已定跟进，重连从后端恢复事实，旧快照不替代执行核验；界面在线不代表后端健康。后端停机不保证监控，v0.1 不要求独立 watchdog 或失联通知。首版 Telegram 独立承接交互与通知，General 仍是 Telegram 全局入口，Topic 是后端 session 的渠道映射。桌面与 Telegram 共享同一交易系统的 Session 和订单批准对象，多端重复批准不重复下单，不新增批量操作授权。交易所凭据留在后端，所有入口均须应用授权，Tailscale 不替代授权。
 
