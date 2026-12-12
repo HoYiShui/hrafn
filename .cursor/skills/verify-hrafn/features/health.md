@@ -16,8 +16,8 @@
 前置条件为已按[验证入口](../SKILL.md)完成离线安装。
 
 - **诊断。** 运行 `verify doctor`。`health` 退出 0，回包含 `core=ready`、Telegram 未启用且未连接、Outbox 为空和 `pin=null`。错误令牌退出 8，返回 `UNAUTHORIZED`，标准输出为空。
-- **重启后检查。** 运行 `verify`。core 重启后健康状态相同。
+- **重启后检查。** 运行 `verify`。core 重启后保持就绪，Telegram 仍关闭。Outbox 保留 Session 创建时已记为 `sent` 的 HTTP 回复。
 
 ## Gotchas
 
-空 Outbox 是这个隔离场景的预期。携带 Telegram 配置的实例会报告自身渠道状态。
+空 Outbox 是空库诊断的预期。携带 Telegram 配置的实例会报告自身渠道状态。

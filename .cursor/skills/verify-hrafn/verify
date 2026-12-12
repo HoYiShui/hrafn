@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { request } from "node:http";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -13,11 +14,6 @@ import { reserve_port_for_tests, wait_for_for_tests } from "../../../tests/scena
 
 const root = resolve(import.meta.dirname, "../../..");
 const mode = process.argv[2] ?? "all";
-if (process.argv.length > 3 || !["all", "doctor", "inspect", "health-pin"].includes(mode)) {
-  console.error("用法：verify [all|doctor|inspect|health-pin]");
-  process.exit(2);
-}
-
 const inspect_tests = [
   "help and invalid input leave the isolated directory empty",
   "inspect returns bounded redacted diagnostics and leaves checkpointed WAL databases unchanged",
@@ -35,6 +31,25 @@ const inspect_tests = [
   "inspect rejects invalid databases and incomplete WAL pairs without creating or changing files",
 ];
 const pin_test = "health pin uses durable choices, late receipts and targeted cleanup without overwriting another pin";
+const topic_receipt_test = "HTTP and CLI recover a Telegram Topic receipt using an exact Unicode session ID";
+const session_result_test = "HTTP verifies authority, complete selection, stable rejection and the Session text barrier";
+const general_result_tests = [
+  "General uses the original tool IDs, saves usage and publishes only the request's own result",
+  "Telegram General delivers one reply and restricts result lookup to the original route and user",
+  "General rejects metadata-only replies without registering tools or publishing a result",
+  "a reasoned no_reply has no delivery and an invalid tool never registers",
+];
+const facts_tests = [
+  "Session facts accept successive Backpack sequences at the same exchange timestamp",
+  "core isolates accounts, revocation and repeated bindings while a public feed disconnects",
+];
+const mark_tests = [
+  "Use only completed, visible Backpack Mark periods at both scenario cutoffs",
+  "a low and its recovery need 12 continuous bars and a separate complete previous UTC day",
+  "a Session can replay the same evidence earlier, without crossing scope or publishing a live Mark",
+];
+const core_fixture = "tests/scenarios/core-fixture.ts";
+const telegram_fixtures = [core_fixture, "tests/scenarios/telegram-fixture.ts"];
 const committed_receipt = z.strictObject({
   event_ref: z.uuid(), scope_ref: z.string().min(1).max(256).regex(/\S/), seq: z.literal(1),
 });
@@ -137,7 +152,22 @@ function get_committed_receipt(db, request_id, body) {
   }
 }
 
-async function verify_core(dir) {
+async function run_cli(args, { env, input = "", exit = 0, code, private_values = [] }) {
+  const result = await run_process_bounded(["src/cli/main.ts", ...args], { env, input }, 10_000);
+  assert.equal(result.status, exit);
+  assert.equal(result.signal, null);
+  for (const value of private_values) {
+    assert.ok(!(result.stdout + result.stderr).includes(value));
+  }
+  if (exit === 0) {
+    assert.equal(result.stderr, "");
+    return JSON.parse(result.stdout);
+  }
+  assert.equal(result.stdout, "");
+  assert.deepEqual(JSON.parse(result.stderr), { schema_version: 1, error: { code } });
+}
+
+async function verify_core(dir, { drive = false } = {}) {
   const port = await reserve_port_for_tests();
   const db = join(dir, "isolated.sqlite");
   const token = randomUUID();
@@ -145,6 +175,7 @@ async function verify_core(dir) {
   const body = randomUUID();
   const changed_body = randomUUID();
   const request_id = randomUUID();
+  const session_request_id = randomUUID();
   const env = {
     HOME: dir, TMPDIR: dir, TSX_DISABLE_CACHE: "1",
     HRAFN_DB_PATH: db, API_PORT: String(port), API_AUTH_TOKEN: token,
@@ -174,22 +205,10 @@ async function verify_core(dir) {
     }
   }
 
-  async function run_cli(args, { input = "", auth = token, exit = 0, code } = {}) {
-    const result = await run_process_bounded(["src/cli/main.ts", ...args], {
-      env: { ...env, API_AUTH_TOKEN: auth }, input,
-    }, 10_000);
-    assert.equal(result.status, exit);
-    assert.equal(result.signal, null);
-    for (const secret of [token, wrong_token, body, changed_body, request_id]) {
-      assert.ok(!(result.stdout + result.stderr).includes(secret));
-    }
-    if (exit === 0) {
-      assert.equal(result.stderr, "");
-      return JSON.parse(result.stdout);
-    }
-    assert.equal(result.stdout, "");
-    assert.deepEqual(JSON.parse(result.stderr), { schema_version: 1, error: { code } });
-  }
+  const private_values = [token, wrong_token, body, changed_body, request_id, session_request_id, db];
+  const cli = (args, { auth = token, ...options } = {}) => run_cli(args, {
+    env: { ...env, API_AUTH_TOKEN: auth }, private_values, ...options,
+  });
 
   const health = {
     schema_version: 1, kind: "health", core: "ready",
@@ -197,27 +216,32 @@ async function verify_core(dir) {
   };
   try {
     await start_core();
-    assert.deepEqual(await run_cli(["health"]), health);
-    await run_cli(["health"], { auth: wrong_token, exit: 8, code: "UNAUTHORIZED" });
-    console.log("health exit=0 core=ready telegram=disabled outbox=0 wrong_token_exit=8 code=UNAUTHORIZED");
-    if (mode === "doctor") return;
+    assert.deepEqual(await cli(["health"]), health);
+    await cli(["health"], { auth: "", exit: 7, code: "API_CONFIG" });
+    await cli(["health"], { auth: wrong_token, exit: 8, code: "UNAUTHORIZED" });
+    console.log("health exit=0 core=ready telegram=disabled outbox=0 missing_token_exit=7 wrong_token_exit=8");
+    if (!drive) return;
 
     const send = ["send", "--request-id", request_id];
     const receipt = ["receipt", "--request-id", request_id];
-    await run_cli(receipt, { exit: 9, code: "NOT_FOUND" });
-    await run_cli(send, { input: body, auth: wrong_token, exit: 8, code: "UNAUTHORIZED" });
-    await run_cli(receipt, { exit: 9, code: "NOT_FOUND" });
-    const accepted = await run_cli(send, { input: body });
+    const result = ["result", "--request-id", request_id];
+    const not_found = { exit: 9, code: "NOT_FOUND" };
+    const unauthorized = { auth: wrong_token, exit: 8, code: "UNAUTHORIZED" };
+    await cli(receipt, not_found);
+    await cli(result, not_found);
+    await cli(send, { input: body, ...unauthorized });
+    await cli(receipt, not_found);
+    const accepted = await cli(send, { input: body });
     const expected = get_committed_receipt(db, request_id, body);
     assert.deepEqual(accepted, expected);
-    assert.deepEqual(await run_cli(send, { input: body }), expected);
-    await run_cli(send, { input: changed_body, exit: 10, code: "IDEMPOTENCY_CONFLICT" });
-    assert.deepEqual(await run_cli(receipt), expected);
+    assert.deepEqual(await cli(send, { input: body }), expected);
+    await cli(send, { input: changed_body, exit: 10, code: "IDEMPOTENCY_CONFLICT" });
+    assert.deepEqual(await cli(receipt), expected);
     assert.deepEqual(get_committed_receipt(db, request_id, body), expected);
     console.log("send exit=0 accepted seq=1 committed_event=ok scope=general replay=same wrong_token_exit=8 conflict_exit=10 code=IDEMPOTENCY_CONFLICT");
 
     assert.ok(statSync(`${db}-wal`).size > 32);
-    const snapshot = await run_cli(["inspect", "--db", db, "--scope", expected.scope_ref, "--limit", "1"]);
+    const snapshot = await cli(["inspect", "--db", db, "--scope", expected.scope_ref, "--limit", "1"]);
     assert.partialDeepStrictEqual(snapshot, {
       schema_version: 1, scope: "general", limit: 1,
       inbox: { counts: { total: 1, pending: 1 }, recent: [{ kind: "user_message", seq: 1 }] },
@@ -229,12 +253,72 @@ async function verify_core(dir) {
     }
     console.log("inspect exit=0 wal=active inbox=1 pending=1 jobs=1 queued=1 runs=0 outbox=0");
 
+    const pending = { schema_version: 1, kind: "result", event_ref: expected.event_ref, state: "pending" };
+    await cli(result, unauthorized);
+    assert.deepEqual(await cli(result), pending);
+
+    const payload = JSON.stringify({ name: "CLI verification" });
+    const created = await new Promise((resolve, reject) => {
+      const req = request({
+        hostname: "127.0.0.1", port, path: "/v1/sessions", method: "POST",
+        agent: false, // Use a one-request agent that bypasses the environment-proxy global agent.
+        signal: AbortSignal.any([shutdown.signal, AbortSignal.timeout(5_000)]),
+        headers: {
+          authorization: `Bearer ${token}`, "content-type": "application/json",
+          "content-length": Buffer.byteLength(payload), "idempotency-key": randomUUID(),
+        },
+      }, resolve);
+      req.once("error", reject);
+      req.end(payload);
+    });
+    let session_body = "";
+    for await (const chunk of created.setEncoding("utf8")) session_body += chunk;
+    assert.equal(created.statusCode, 200);
+    const { session_ref } = z.object({ session_ref: z.uuid() }).parse(JSON.parse(session_body));
+    const scope = ["--scope", `session:${session_ref}`];
+    await cli([...receipt, ...scope], not_found);
+    await cli([...send, ...scope], { input: body, exit: 10, code: "IDEMPOTENCY_CONFLICT" });
+    const session_id_args = ["--request-id", session_request_id];
+    const scoped_receipt = ["receipt", ...session_id_args, ...scope];
+    const session_receipt = await cli(["send", ...session_id_args, ...scope], { input: changed_body });
+    assert.partialDeepStrictEqual(session_receipt, { schema_version: 1, kind: "accepted", seq: 2 });
+    assert.ok(z.uuid().safeParse(session_receipt.event_ref).success);
+    assert.notEqual(session_receipt.event_ref, expected.event_ref);
+    assert.notEqual(session_receipt.scope_ref, expected.scope_ref);
+    assert.ok(session_receipt.notice.includes(session_receipt.event_ref));
+    // The receipt lookup omits the send-only Session notice.
+    const { notice, ...stored_session_receipt } = session_receipt;
+    assert.deepEqual(await cli(scoped_receipt), stored_session_receipt);
+    assert.deepEqual(await cli(receipt), expected);
+    await cli(["receipt", ...session_id_args], not_found);
+    await cli(["result", ...session_id_args, ...scope], not_found);
+    console.log("send receipt scope=session exit=0 cross_scope_reuse_exit=10 wrong_scope_exit=9 result_for_session_text_exit=9");
+
+    const facts = ["facts", session_ref];
+    const expected_facts = {
+      schema_version: 1, kind: "session_facts", session_ref, monitoring: false,
+      account: { status: "unknown", reason: "no_active_binding" },
+      market: { status: "unknown", reason: "not_configured" },
+      backpack_mark: Object.fromEntries(["BTC", "ETH", "SOL"].map((asset) => [asset, { kind: "unknown", reason: "offline_replay_only" }])),
+      sol_spot_hedge: { kind: "unknown", reason: "no_verified_spot_and_perp_snapshot" },
+    };
+    assert.deepEqual(await cli(facts), expected_facts);
+    assert.deepEqual(await cli([...facts, "--refresh"]), expected_facts);
+    await cli(facts, unauthorized);
+    await cli(["facts", randomUUID()], not_found);
+    await cli(["account-read", randomUUID()], not_found);
+    console.log("facts exit=0 read=unknown refresh=unknown monitoring=false wrong_token_exit=8 missing_exit=9 account_read_missing_exit=9");
+
     await stop_core();
-    await run_cli(receipt, { exit: 11, code: "API_UNAVAILABLE" });
+    await cli(receipt, { exit: 11, code: "API_UNAVAILABLE" });
+    await cli(result, { exit: 11, code: "API_UNAVAILABLE" });
     await start_core();
-    assert.deepEqual(await run_cli(receipt), expected);
-    assert.deepEqual(await run_cli(["health"]), health);
+    assert.deepEqual(await cli(["health"]), { ...health, outbox: [{ status: "sent", count: 1 }] });
+    assert.deepEqual(await cli(receipt), expected);
+    assert.deepEqual(await cli(scoped_receipt), stored_session_receipt);
+    assert.deepEqual(await cli(result), pending);
     console.log("receipt exit=0 before_send_exit=9 after_stop_exit=11 restart=same");
+    console.log("result exit=0 state=pending wrong_token_exit=8 missing_exit=9 after_stop_exit=11 restart=same");
   } finally {
     await stop_core();
     await new Promise((resolve, reject) => {
@@ -247,7 +331,31 @@ async function verify_core(dir) {
   }
 }
 
-async function run_replay(dir, { name, suite, fixtures = [], prefix, expected, filter, timeout_ms }) {
+async function verify_mark_at(dir) {
+  const env = { HOME: dir, TMPDIR: dir, TSX_DISABLE_CACHE: "1" };
+  const input = readFileSync(join(root, "tests/contracts/mark-replay.json"), "utf8");
+  const mark = ["mark-at", "1769649900000"];
+  const result = await run_cli(mark, { env, input });
+  assert.partialDeepStrictEqual(result, {
+    BTC: { hour: { kind: "known", value: { close: "89003.7", visible_at_ms: 1769648400000 } },
+      previous_utc_day_low: { kind: "unknown" } },
+    SOL: { hour: { kind: "known", value: { close: "124.96" } } },
+    ETH: { hour: { kind: "unknown" } },
+  });
+  const earlier = await run_cli(["mark-at", "1769644800000"], { env, input });
+  assert.partialDeepStrictEqual(earlier, { BTC: { hour: { kind: "known", value: { close: "89168.5" } } } });
+  assert.deepEqual(await run_cli(mark, { env, input }), result);
+  const invalid = { env, exit: 2, code: "INVALID_ARGUMENTS" };
+  await run_cli(["mark-at", "1769649900"], { ...invalid, input });
+  await run_cli(mark, { ...invalid, input: input.replace('"Mark"', '"Last"') });
+  await run_cli(mark, { ...invalid, input: input.replace('"89003.7"', '"invalid-price"') });
+  assert.deepEqual(await run_cli(mark, { env, input: input.replace('"89003.7"', "89003.7") }), result);
+  console.log("mark-at exit=0 cutoffs=2 decimal=string missing=unknown replay=same invalid_exit=2");
+}
+
+async function run_replay(dir, {
+  name, suite, fixtures = [], scratch_dir = dirname(core_fixture), prefix = ".core-", expected, filter = false, timeout_ms,
+}) {
   // Fixtures create scratch beside their source files. Copy them into this run's workspace.
   const workspace = join(dir, name);
   for (const file of [suite, ...fixtures]) {
@@ -259,7 +367,8 @@ async function run_replay(dir, { name, suite, fixtures = [], prefix, expected, f
     symlinkSync(join(root, entry), join(workspace, entry));
   }
   const result = await run_process_bounded([
-    "--test", "--test-reporter=tap", ...(filter ? [`--test-name-pattern=^${RegExp.escape(filter)}$`] : []), suite,
+    "--test", "--test-reporter=tap",
+    ...(filter ? [`--test-name-pattern=^(?:${expected.map((title) => RegExp.escape(title)).join("|")})$`] : []), suite,
   ], {
     cwd: workspace,
     env: {
@@ -277,30 +386,56 @@ async function run_replay(dir, { name, suite, fixtures = [], prefix, expected, f
   }
   const passed = [...result.stdout.matchAll(/^ok \d+ - (.+)$/gm)].map(([, title]) => title);
   assert.deepEqual(passed.sort(), [...expected].sort());
-  assert.ok(!readdirSync(dirname(join(workspace, suite))).some((entry) => entry.startsWith(prefix)));
+  assert.ok(!readdirSync(join(workspace, scratch_dir)).some((entry) => entry.startsWith(prefix)));
   console.log(`${name} replay_pass=${passed.length} skipped=0 cancelled=0 cleanup=ok`);
+}
+
+const replays = [
+  { name: "inspect", suite: "tests/cli/inspect.test.ts", scratch_dir: "tests/cli", prefix: ".inspect-",
+    expected: inspect_tests, timeout_ms: 120_000 },
+  { name: "health-pin", suite: "tests/scenarios/core-telegram.test.ts", fixtures: telegram_fixtures,
+    expected: [pin_test], filter: true, timeout_ms: 25_000 },
+  { name: "health-pin-topic", mode: "health-pin", suite: ".cursor/skills/verify-hrafn/health-pin-topic.test.mjs",
+    fixtures: telegram_fixtures,
+    expected: ["health-pin sends to the selected Topic and releases the same message across retries and restart"],
+    timeout_ms: 30_000 },
+  { name: "receipt-topic", suite: "tests/scenarios/core-telegram.test.ts", fixtures: telegram_fixtures,
+    expected: [topic_receipt_test], filter: true, timeout_ms: 25_000 },
+  { name: "result-general", suite: "tests/recovery/general.test.ts", fixtures: telegram_fixtures,
+    expected: general_result_tests, filter: true, timeout_ms: 45_000 },
+  { name: "result-session", suite: "tests/scenarios/session-bindings.test.ts",
+    fixtures: [core_fixture, "tests/recovery/run-fixtures.ts"],
+    expected: [session_result_test], filter: true, timeout_ms: 25_000 },
+  { name: "facts-account-read", suite: "tests/contracts/facts-process.test.ts",
+    fixtures: [core_fixture, "tests/contracts/facts-core.ts"], expected: facts_tests, timeout_ms: 45_000 },
+  { name: "mark-at", suite: "tests/contracts/mark.test.ts", fixtures: [core_fixture, "tests/contracts/mark-replay.json"],
+    expected: mark_tests, timeout_ms: 25_000 },
+];
+
+if (process.argv.length > 3 || !["all", "doctor", "inspect", "health-pin"].includes(mode)) {
+  console.error("用法：verify [all|doctor|inspect|health-pin]");
+  process.exit(2);
 }
 
 const dir = mkdtempSync(join(import.meta.dirname, ".run-"));
 process.on("SIGTERM", interrupt);
 process.on("SIGINT", interrupt);
-let stage = "core";
+let stage = mode === "all" ? "core" : "doctor";
 try {
-  if (mode === "doctor" || mode === "all") await verify_core(dir);
-  if (mode === "inspect" || mode === "all") {
-    stage = "inspect";
-    await run_replay(dir, { name: stage, suite: "tests/cli/inspect.test.ts", prefix: ".inspect-",
-      expected: inspect_tests, timeout_ms: 120_000 });
+  await verify_core(dir, { drive: mode === "all" });
+  if (mode === "all") {
+    stage = "mark-at-cli";
+    await verify_mark_at(dir);
   }
-  if (mode === "health-pin" || mode === "all") {
-    stage = "health-pin";
-    await run_replay(dir, { name: stage, suite: "tests/scenarios/core-telegram.test.ts", prefix: ".core-",
-      fixtures: ["tests/scenarios/core-fixture.ts", "tests/scenarios/telegram-fixture.ts"],
-      expected: [pin_test], filter: pin_test, timeout_ms: 25_000 });
+  for (const replay of replays) {
+    if (mode !== "all" && mode !== (replay.mode ?? replay.name)) continue;
+    stage = replay.name;
+    await run_replay(dir, replay);
   }
-} catch {
+} catch (error) {
   if (!shutdown.signal.aborted) {
-    console.error(`阶段失败：${stage}`);
+    const line = /^\s+at .*\/verify:(\d+):\d+\)?$/m.exec(error?.stack ?? "")?.[1];
+    console.error(`阶段失败：${stage}${line ? `（verify 第 ${line} 行）` : ""}`);
     process.exitCode = 1;
   }
 } finally {
