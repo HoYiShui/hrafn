@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { advance_run, type RunStep, type ToolBatch } from "../../src/agent/loop.js";
+import type { ToolStatus } from "../../src/contracts/protocols.js";
 import { record_inbound_event } from "../../src/runtime/ingress.js";
 import { has_approval_barrier } from "../../src/runtime/run_lifecycle.js";
 import { open_database } from "../../src/store/db.js";
@@ -22,7 +24,7 @@ async function open_run_for_tests(t: TestContext) {
   const peer = await open_database(path);
   const sql = new DatabaseSync(path);
   t.after(async () => {
-    sql.close();
+    if (sql.isOpen) sql.close();
     await Promise.all([db.close(), peer.close()]);
     rmSync(dir, { recursive: true, force: true });
   });
@@ -221,6 +223,150 @@ test("a lost tool response keeps its identity until the persisted result is avai
   assert.equal(await advance_run(db, claim, stepper), "succeeded");
   assert.deepEqual(sql.prepare("SELECT kind FROM run_events ORDER BY sequence").all().map(row => row.kind),
     ["run_started", "input_incorporated", "step_finished", "step_finished", "run_finished"]);
+});
+
+async function prepare_retry_for_tests(t: TestContext) {
+  const fixture = await open_run_for_tests(t);
+  const { db, sql } = fixture;
+  const message = { tool_use_id: "message", tool_name: "enqueue_message", args_json: '{"text":"sample"}' };
+  const digest = createHash("sha256").update(message.args_json).digest("hex");
+  const old = await db.execute("claim_scope_work", worker);
+  assert.ok(old);
+  const first = await db.execute("prepare_run_step", { claim: old, model });
+  assert.equal(first.kind, "model");
+  const original = await db.execute("record_model_reply", { claim: old, model_call_ref: first.model_call_ref,
+    reply: { response_json: "{}", tools: [message] } });
+  const canonical = original?.tools[0];
+  assert.ok(canonical);
+  sql.prepare(`INSERT INTO tool_calls (id,step_id,model_call_id,input_id,host_call_id,tool_name,
+    args_digest,args_json,idempotency_key,status,claim_generation,schema_version,created_at,finished_at)
+    VALUES (?,?,?,?,?,?,?,?,'message-key','response_lost',1,1,0,1)`).run(canonical.tool_call_ref, first.step_ref,
+      first.model_call_ref, first.input.active_input_ref, canonical.host_call_id, message.tool_name, digest, message.args_json);
+  sql.prepare(`UPDATE agent_runs SET status='failed',finished_at=started_at,lease_owner=NULL,lease_expires_at=NULL
+    WHERE id=?`).run(old.run_ref);
+
+  const input = await record_inbound_event(db, general, { ...event, source_event_id: "retry" });
+  assert.equal(input.kind, "accepted");
+  const claim = await db.execute("claim_scope_work", worker);
+  assert.ok(claim);
+  assert.notEqual(claim.run_ref, old.run_ref);
+  const step = await db.execute("prepare_run_step", { claim, model });
+  assert.equal(step.kind, "model");
+  assert.equal(step.input.active_input_ref, input.event_ref);
+  const binding = { claim, model_call_ref: step.model_call_ref };
+  const batch = await db.execute("record_model_reply", { ...binding, reply: { response_json: "{}", tools: [
+    { tool_use_id: "complete", tool_name: "record_general_input_processing", args_json: "{}" }, message,
+  ] } });
+  assert.ok(batch);
+  commit_tool_for_tests(sql, claim, batch, 0);
+  const retry = batch.tools[1];
+  assert.ok(retry);
+  const insert_alias = (status: ToolStatus, args = message.args_json, hash = digest) => sql.prepare(`INSERT INTO tool_calls
+    (id,step_id,model_call_id,input_id,host_call_id,tool_name,args_digest,args_json,canonical_call_id,status,
+      claim_generation,schema_version,created_at,finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,1,1,0,?)`)
+    .run(retry.tool_call_ref, step.step_ref, step.model_call_ref, input.event_ref, retry.host_call_id, message.tool_name,
+      hash, args, canonical.tool_call_ref, status, status === "running" ? null : 1);
+  return { ...fixture, binding, batch, canonical, retry, insert_alias };
+}
+
+test("a failed alias requires the original arguments and digest", async t => {
+  const { insert_alias } = await prepare_retry_for_tests(t);
+  assert.throws(() => insert_alias("failed", '{"text":"different"}'), /alias requires canonical business call/);
+  assert.throws(() => insert_alias("failed", undefined, "wrong"), /alias requires canonical business call/);
+  assert.equal(insert_alias("failed").changes, 1);
+});
+
+for (const status of ["failed", "succeeded"] as const) {
+  for (const later of [false, true]) {
+    test(`${status} alias pins a reopened Run ${later ? "with" : "without"} new input until the original resolves`, async t => {
+      const { db, peer, sql, path, binding, batch, canonical, retry, insert_alias } = await prepare_retry_for_tests(t);
+      const { claim } = binding;
+      insert_alias(status);
+      if (later) assert.equal((await record_inbound_event(peer, general, { ...event, source_event_id: "later" })).kind, "accepted");
+      sql.close();
+      await Promise.all([db.close(), peer.close()]);
+      const reopened = await open_database(path);
+      try {
+        using core = new DatabaseSync(path);
+        const stepper = create_stepper_for_tests(core);
+        const restored = await reopened.execute("prepare_run_step", { claim, model });
+        assert.equal(restored.kind, "tools");
+        assert.deepEqual(restored.input, batch.input);
+        const results = core.prepare(`SELECT json_extract(state_json,'$.completed_tool_result[1].status') AS status
+          FROM checkpoints WHERE step_id=? AND json_extract(state_json,'$.kind')='tool_result'`);
+        const outcome = await advance_run(reopened, claim, stepper);
+        const next = later && await reopened.execute("prepare_run_step", { claim, model });
+        const switched = core.prepare("SELECT count(*) AS n FROM inbox_events WHERE seq=3 AND run_id IS NOT NULL").get()?.n;
+        assert.deepEqual({ outcome, switched, checkpoints: results.all(batch.step_ref) },
+          { outcome: "unfinished", switched: 0, checkpoints: [] });
+        assert.deepEqual(restored.tools[1], { ...retry, status: "response_lost" });
+        if (later) assert.deepEqual(next, restored);
+        assert.equal(await reopened.execute("record_step_completion", binding), "unfinished");
+        assert.equal(await reopened.execute("finalize_run_if_idle", claim), "unfinished");
+
+        const resolved = status === "failed" ? "succeeded" : "failed";
+        core.prepare("UPDATE tool_calls SET status=?,result_json=?,error_json=? WHERE id=?")
+          .run(resolved, resolved === "succeeded" ? "{}" : null, resolved === "failed" ? "{}" : null, canonical.tool_call_ref);
+        const ready = await reopened.execute("prepare_run_step", { claim, model });
+        assert.equal(ready.kind, "tools");
+        assert.deepEqual(ready.tools[1], { ...retry, status: resolved });
+        assert.equal(await advance_run(reopened, claim, { ...stepper,
+          async resume_tools() { assert.fail("A resolved alias must not rerun the tool"); },
+        }), later ? "continue" : "succeeded");
+        assert.deepEqual(results.all(batch.step_ref).map(row => row.status), [resolved]);
+        if (later) {
+          assert.equal(await advance_run(reopened, claim, stepper), "succeeded");
+          assert.equal(core.prepare("SELECT run_id FROM inbox_events WHERE seq=3").get()?.run_id, claim.run_ref);
+        }
+      } finally {
+        await reopened.close();
+      }
+    });
+  }
+}
+
+for (const status of ["running", "response_lost"] as const) {
+  test(`a ${status} alias still needs its own recovery after the original resolves`, async t => {
+    const { db, sql, binding, canonical, retry, insert_alias } = await prepare_retry_for_tests(t);
+    insert_alias(status);
+    assert.equal(await db.execute("record_step_completion", binding), "unfinished");
+    sql.prepare("UPDATE tool_calls SET status='succeeded',result_json='{}' WHERE id=?").run(canonical.tool_call_ref);
+    const restored = await db.execute("prepare_run_step", { claim: binding.claim, model });
+    assert.equal(restored.kind, "tools");
+    assert.deepEqual(restored.tools[1], { ...retry, status });
+    assert.equal(await db.execute("record_step_completion", binding), "unfinished");
+    assert.equal(await db.execute("finalize_run_if_idle", binding.claim), "unfinished");
+    sql.prepare("UPDATE tool_calls SET status='succeeded',finished_at=1 WHERE id=?").run(retry.tool_call_ref);
+    assert.equal(await advance_run(db, binding.claim, create_stepper_for_tests(sql)), "succeeded");
+  });
+}
+
+test("a saved result checkpoint cannot hide a running original behind a failed alias", async t => {
+  const { db, sql, binding, canonical, insert_alias } = await prepare_retry_for_tests(t);
+  insert_alias("failed");
+  const fail = sql.prepare("UPDATE tool_calls SET status='failed',finished_at=1,error_json='{}' WHERE id=?");
+  fail.run(canonical.tool_call_ref);
+  assert.equal(await db.execute("record_step_completion", binding), "completed");
+  sql.prepare("UPDATE tool_calls SET status='running',finished_at=NULL,error_json=NULL WHERE id=?").run(canonical.tool_call_ref);
+  const step = await db.execute("prepare_run_step", { claim: binding.claim, model });
+  const checkpoint = await db.execute("record_step_completion", binding);
+  const finalize = await db.execute("finalize_run_if_idle", binding.claim);
+  assert.deepEqual([step.kind, checkpoint, finalize], ["blocked", "unfinished", "unfinished"]);
+  fail.run(canonical.tool_call_ref);
+  assert.equal(await db.execute("record_step_completion", binding), "completed");
+  assert.equal(await db.execute("finalize_run_if_idle", binding.claim), "succeeded");
+});
+
+test("a failed call without an alias keeps its own error and completes the batch", async t => {
+  const { db, sql, binding, batch, retry } = await prepare_retry_for_tests(t);
+  sql.prepare(`INSERT INTO tool_calls (id,step_id,model_call_id,input_id,host_call_id,tool_name,
+    args_digest,args_json,status,error_json,claim_generation,schema_version,created_at,finished_at)
+    VALUES (?,?,?,?,?,?,?,?,'failed','{"reason":"unauthorized"}',1,1,0,1)`).run(retry.tool_call_ref,
+      batch.step_ref, batch.model_call_ref, batch.input.active_input_ref, retry.host_call_id, retry.tool_name,
+      createHash("sha256").update(retry.args_json).digest("hex"), retry.args_json);
+  assert.equal(await advance_run(db, binding.claim, create_stepper_for_tests(sql)), "succeeded");
+  assert.equal(sql.prepare(`SELECT json_extract(state_json,'$.completed_tool_result[1].status') AS status
+    FROM checkpoints WHERE step_id=? AND json_extract(state_json,'$.kind')='tool_result'`).get(batch.step_ref)?.status, "failed");
 });
 
 test("duplicate scans race for one claim and a missing wake is repaired", async (t) => {
