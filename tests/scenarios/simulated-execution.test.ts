@@ -114,6 +114,20 @@ async function create_execution_session(app: App) {
 
 type ExecutionSession = Awaited<ReturnType<typeof create_execution_session>>;
 
+function record_execution_observation_for_tests(app: App, session: ExecutionSession) {
+  using db = new DatabaseSync(app.db, { timeout: 5000 });
+  db.exec("PRAGMA foreign_keys=ON");
+  // Sizing selects the latest observation that strictly predates the sealed view.
+  const observed_at = Date.now() - 1;
+  db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,revision,
+    content_json,schema_version,observed_at,created_at) VALUES (?,'observation',?,?,?,'synthetic',1,?,1,?,?)`)
+    .run(randomUUID(), session.session_ref, account, JSON.stringify({ binding_ref: session.binding_ref,
+      generation: session.generation }), JSON.stringify({ positions: [], open_orders: [],
+      margin: { kind: "known", value: { asset: "USDC", available: "50000" } },
+      execution: { frozen: false, combination: "independent", reducible: [] },
+    }), observed_at, observed_at);
+}
+
 async function present_order(app: App, session: ExecutionSession) {
   return order_display.parse(await post_session(app, session.session_ref, { kind: "order", items: [{ action: "place",
     account_ref: account, binding_ref: session.binding_ref, system_version_ref: session.version_ref, market: "BTC", side: "buy",
@@ -123,6 +137,7 @@ async function present_order(app: App, session: ExecutionSession) {
 }
 
 async function approve_orders(app: App, session: ExecutionSession, size: number) {
+  record_execution_observation_for_tests(app, session);
   const drafts = await Promise.all(Array.from({ length: size }, () => present_order(app, session)));
   for (const [index, { approve }] of drafts.entries()) {
     const receipt = index === 0 ? await call_session_cli(app, session.session_ref, approve)
