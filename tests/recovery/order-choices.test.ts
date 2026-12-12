@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
@@ -9,6 +11,8 @@ import { parse_session_reply, session_request } from "../../src/contracts/conver
 import { run_transaction } from "../../src/store/db-connection.js";
 import { database_operations } from "../../src/store/db-operations.js";
 import { session_operations } from "../../src/tool_runtime/session.js";
+import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
+import { chat_id, create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id } from "../scenarios/telegram-fixture.js";
 
 const model = "synthetic-order-choices";
 const system = { kind: "system_version", content: { trading_logic: "合成", entry_exit_conditions: "合成", position_management: "合成" } };
@@ -126,6 +130,28 @@ test("one input records every disjoint decision across displays and replays the 
   assert.equal(db.prepare("SELECT count(*) n FROM watches").get()?.n, 0);
 });
 
+test("an explicit deferral only affects the named second item and starts no timer", t => {
+  const app = create_session_for_tests(t);
+  const { view_ref, second } = app;
+  const call = app.prepare(`展示 ${view_ref} 等收盘确认后，第二项再说，先别执行`, [tool({ choices: [choice(view_ref, "defer", second)] })]);
+  assert.equal(call.invoke().outcome.kind, "accepted");
+  assert.deepEqual(app.states(), ["proposed", "deferred", "proposed"]);
+  assert.deepEqual(app.jobs(), []);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM watches").get()?.n, 0);
+});
+
+test("unclear scope can be clarified without recording any choice", t => {
+  const app = create_session_for_tests(t);
+  const { db, view_ref, second } = app;
+  const call = app.prepare(`展示 ${view_ref} 等收盘确认后，第二项再说，先别执行`, [tool({ kind: "blocking_clarification",
+    targets: [{ kind: "item", item_ref: second }], question: { content: "你想只暂缓第二项，还是还有其他项要调整？" },
+  }, "record_input_processing")]);
+  assert.equal(call.invoke().outcome.kind, "accepted");
+  assert.equal(db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(call.input_ref)?.semantic_status, "needs_clarification");
+  assert.equal(db.prepare("SELECT 1 FROM proposal_decisions WHERE input_id=?").get(call.input_ref), undefined);
+  assert.deepEqual(app.states(), ["proposed", "proposed", "proposed"]);
+});
+
 test("losing the tool receipt rolls back the choices, progress and outbox before a retry", t => {
   const app = create_session_for_tests(t);
   const { db, view_ref, first, second } = app;
@@ -179,4 +205,101 @@ test("the model cannot mix single and grouped choices, overlap members or supply
   for (const args of [{ choices: [] }, { ...one, choices: [two] }, { choices: [one, one] },
     { choices: [one, { ...two, item_refs: one.item_refs }] }, { choices: [one, { ...two, actor: "other" }] },
     { choices: [one, two], input_ref: randomUUID() }]) assert.throws(() => parse(args), z.ZodError);
+});
+
+test("an HTTP edit returns to the original Topic and a native reply can also name another display", { timeout: 30_000 }, async t => {
+  const tg = await create_telegram_fixture_for_tests(t);
+  const app = await create_core_fixture_for_tests(t);
+  const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  const owner = 73501891;
+  const other = 73501892;
+  await app.start({ ...tg.env, ...tools, TELEGRAM_ALLOWED_USER_IDS: `${owner},${other}` });
+  const db = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
+  t.after(() => db.close());
+  const topic = (id: number, text: string, user = owner) => telegram_message_for_tests(id, text, { user, thread: topic_id });
+  tg.updates.push(topic(1, "/session orders"));
+  await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM trading_sessions").get());
+  const session = z.uuid().parse(db.prepare("SELECT id FROM trading_sessions").get()?.id);
+  async function post(body: unknown) {
+    const response = await app.api(`/v1/sessions/${session}`, { method: "POST", body: z.looseObject({}).parse(body), id: randomUUID() });
+    assert.equal(response.status, 200);
+    return z.looseObject({}).parse(await response.json());
+  }
+  const version = await post((await post(system)).approve);
+  const binding = await post((await post(bind)).approve);
+  const orders = build_orders_for_tests(version.version_ref, binding.binding_ref);
+  const initial = display.parse(await post(orders));
+  const next = display.parse(await post(orders)).approve.args;
+  const { view_ref, item_refs: [first, second, third] } = initial.approve.args;
+  const update = `展示 ${view_ref} 保留前两项，移除第三项`;
+  const state = (id: string) => db.prepare("SELECT semantic_status FROM inbox_events WHERE source_event_id=?").get(id)?.semantic_status;
+  tg.updates.push(topic(2, "先看看"), topic(3, "我也看看", other), topic(4, "给我解释一下"));
+  await wait_for_for_tests(() => state("4") === "pending");
+  const scope = `?scope=session:${session}`;
+  assert.equal((await app.api(`/v1/messages${scope}`, { method: "POST", body: { text: update }, id: "edit" })).status, 201);
+
+  const done = tool({ kind: "done", basis: "已读", outcome: { kind: "reply", reply: { content: "仍待确认" } } }, "record_input_processing");
+  const responses = [done, done, done, tool({ expected_view_ref: view_ref, proposal_ref: initial.proposal_ref,
+    retained_item_refs: [first, second], replacements: [{ kind: "remove", old_item_refs: [third] }] }, "replace_proposal_items")];
+  const requests: string[] = [];
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    requests.push(Buffer.concat(chunks).toString());
+    res.setHeader("content-type", "application/json");
+    res.end(reply([responses.shift() ?? done]));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: app.db,
+    ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}`, ANTHROPIC_API_KEY: randomUUID(), LLM_MODEL: model });
+  t.after(async () => {
+    agent.child.kill("SIGTERM");
+    server.close();
+    server.closeAllConnections();
+    await agent.finished;
+  });
+  await wait_for_for_tests(() => state("edit") === "processed", 10_000);
+  const read_update = () => db.prepare(`SELECT v.id,m.result_remote_message_id remote,m.target_snapshot_json target
+    FROM proposal_views v JOIN outbox_messages m ON m.view_id=v.id WHERE v.proposal_id=? AND v.revision=2`).get(initial.proposal_ref);
+  const revised = read_update();
+  assert.ok(revised);
+  const original = JSON.parse(z.string().parse(requests[0]));
+  const { inputs } = JSON.parse(original.messages[0].content);
+  assert.deepEqual(inputs.map((row: { text: string }) => row.text), ["先看看", "我也看看", "给我解释一下", update]);
+  assert.deepEqual({ target: JSON.parse(String(revised.target)), channels: inputs.map((row: { channel: string }) => row.channel) }, {
+    target: { channel: "telegram", chat_id: String(chat_id), topic: { kind: "topic", topic_id: String(topic_id) } },
+    channels: ["telegram", "telegram", "telegram", "http"],
+  });
+  assert.ok(inputs[0].actor);
+  assert.equal(inputs[0].actor, inputs[2].actor);
+  assert.notEqual(inputs[0].actor, inputs[1].actor);
+  assert.notEqual(inputs[0].actor, inputs[3].actor);
+  assert.doesNotMatch(requests.join(""), /73501891|73501892|api-operator|telegram:781|chat_id|topic_id/u);
+  await wait_for_for_tests(() => !!read_update()?.remote);
+  const remote = Number(read_update()?.remote);
+  const updated_view = z.uuid().parse(revised.id);
+  const delivered = tg.messages.get(remote);
+  assert.equal(delivered?.message_thread_id, topic_id);
+  const result = await app.api(`/v1/results/edit${scope}`);
+  assert.equal(result.status, 200);
+  assert.partialDeepStrictEqual(await result.json(), { state: "reply", text: delivered?.text });
+  const native = topic(5, `这个展示第一项批准、第二项拒绝，另一个展示 ${next.view_ref} 只暂缓第二项`, other);
+  responses.push(tool({ choices: [choice(updated_view, "approve", first), choice(updated_view, "reject", second),
+    choice(next.view_ref, "defer", next.item_refs[1])] }));
+  const message = { ...native.message, reply_to_message: { ...native.message, message_id: remote, from: { id: 781, is_bot: true } } };
+  const packet = { ...native, message };
+  tg.updates.push(packet);
+  await wait_for_for_tests(() => state("5") === "processed");
+  const decisions = db.prepare(`SELECT d.action,d.first_selected_item_id item,json_extract(d.principal_json,'$.id') actor
+    FROM proposal_decisions d JOIN inbox_events e ON e.id=d.input_id WHERE e.source_event_id='5' ORDER BY d.rowid`).all();
+  assert.deepEqual(decisions.map(row => [row.action, row.item, row.actor]), [
+    ["approve", first, String(other)], ["reject", second, String(other)], ["defer", next.item_refs[1], String(other)],
+  ]);
+  await wait_for_for_tests(() => [...tg.messages.values()].some(value => value.message_thread_id === topic_id
+    && /第 1 项.*批准.*第 2 项.*拒绝.*第 2 项.*暂缓/su.test(String(value.text))));
+  assert.deepEqual(db.prepare("SELECT item_id FROM jobs WHERE kind='submit_order'").all().map(row => row.item_id), [first]);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
 });

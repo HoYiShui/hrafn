@@ -5,6 +5,9 @@ import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
 
 const readable = `r.session_id=? AND r.account_id IS NULL AND (r.kind IN ('memory','summary','evidence','correction')
   OR (r.kind='receipt' AND r.source='discussion') OR r.kind='observation')`;
+const speaker_fields = `CASE WHEN e.source='http' THEN 'http' WHEN e.source LIKE 'telegram:%' THEN 'telegram' END channel,
+  (SELECT 'speaker-'||first.seq FROM inbox_events first WHERE first.scope_id=e.scope_id
+    AND first.source=e.source AND first.principal_json=e.principal_json ORDER BY first.seq LIMIT 1) actor`;
 const record_fields = `r.id record_ref,r.kind,r.source,r.revision,r.created_at created_at_ms,r.observed_at observed_at_ms,
   r.supersedes_id,(SELECT id FROM context_records WHERE supersedes_id=r.id) successor_ref,
   CASE WHEN length(r.content_json)<=4096 THEN r.content_json ELSE json_object('excerpt',substr(r.content_json,1,2048),'partial',1) END content_json`;
@@ -36,7 +39,7 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
     FROM watches WHERE session_id=? ORDER BY rowid DESC LIMIT 12`).all(session);
   const pending_items = db.prepare(`SELECT i.proposal_id proposal_ref,i.id item_ref,i.kind,i.status FROM proposal_items i
     WHERE i.session_id=? AND i.status IN ('proposed','deferred') ORDER BY i.rowid DESC LIMIT 16`).all(session);
-  const clarifications = db.prepare(`SELECT e.id clarification_ref,e.seq,json_extract(e.payload_json,'$.text') original,
+  const clarifications = db.prepare(`SELECT e.id clarification_ref,e.seq,${speaker_fields},json_extract(e.payload_json,'$.text') original,
     e.clarification_json,e.clarification_message_id question_message_ref FROM inbox_events e
     WHERE e.scope_id=? AND e.needs_clarification=1 ORDER BY e.seq`).all(scope);
   const history = db.prepare(`SELECT e.id input_ref,e.seq,e.received_at received_at_ms,json_extract(e.payload_json,'$.text') text,
@@ -58,9 +61,12 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
   return { system, records, watches, pending_items, clarifications, history, order_views, order_binding };
 }
 
+const input_row = z.object({ seq: z.int(), received_at_ms: z.int(), source: z.string(), payload_json: z.string() });
+const session_input = z.discriminatedUnion("kind", [input_row.extend({ kind: z.literal("watch") }),
+  input_row.extend({ kind: z.literal("user_message"), actor: z.string(), channel: z.enum(["http", "telegram"]) })]);
+
 export function get_session_input(db: DatabaseSync, scope: string, input_ref: string) {
-  const row = z.object({ seq: z.int(), kind: z.enum(["user_message", "watch"]), received_at_ms: z.int(),
-    source: z.string(), payload_json: z.string() }).parse(db.prepare(`SELECT seq,kind,source,received_at received_at_ms,payload_json FROM inbox_events e
+  const row = session_input.parse(db.prepare(`SELECT seq,kind,source,received_at received_at_ms,payload_json,${speaker_fields} FROM inbox_events e
     WHERE id=? AND scope_id=? AND semantic_status='pending' AND (kind<>'watch' OR (${current_follow_up}))`)
     .get(input_ref, scope, Date.now()));
   const { seq, kind, received_at_ms } = row;
@@ -80,5 +86,5 @@ export function get_session_input(db: DatabaseSync, scope: string, input_ref: st
     JOIN outbox_messages m ON m.scope_id=e.scope_id AND m.dedupe_key='follow:'||e.id
       AND m.status='sent' AND m.result_remote_message_id=? AND m.target_snapshot_json=json_extract(a.payload_json,'$.target')
     WHERE a.id=? AND a.scope_id=?`).get(Date.now(), reply_to, input_ref, scope);
-  return { ...origin, kind, text, reminder, proposal_reply };
+  return { ...origin, kind, actor: row.actor, channel: row.channel, text, reminder, proposal_reply };
 }

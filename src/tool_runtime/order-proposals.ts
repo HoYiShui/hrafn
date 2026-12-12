@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { telegram_target } from "../adapters/telegram/protocol.js";
 import type { SessionTool } from "../contracts/conversation.js";
 import type { ModelCallRef } from "../contracts/protocols.js";
 import type { SessionInput } from "../contracts/session.js";
@@ -54,12 +55,20 @@ function get_clarifications_for_replacement(db: DatabaseSync, input: SessionInpu
   return earlier ? null : refs;
 }
 
+export const session_target = z.union([telegram_target, z.strictObject({ channel: z.literal("http") })]);
+
+export function get_order_display_target(db: DatabaseSync, session_ref: string) {
+  const row = db.prepare("SELECT route_json FROM trading_sessions WHERE id=?").get(session_ref);
+  return session_target.parse(JSON.parse(z.string().parse(row?.route_json)));
+}
+
 function record_order_tool_message(db: DatabaseSync, origin: SessionOrigin, request: OrderWrite, text: string,
   view_ref?: string, item_refs?: readonly string[]) {
   const { input, target } = origin;
   const { host } = request;
   const { channel, input_ref, now, session_ref } = input;
-  const message_ref = enqueue_proposal_message(db, input, target, `${channel}:reply:${input_ref}`,
+  const destination = view_ref ? get_order_display_target(db, session_ref) : target;
+  const message_ref = enqueue_proposal_message(db, input, destination, `${channel}:reply:${input_ref}`,
     text, view_ref, item_refs?.map((_, index) => String(index + 1)));
   const progress = { kind: "session", result: { session_ref }, message_ref, tool_call_ref: host.tool_call_ref, outcome: { kind: "reply" } };
   const changed = db.prepare(`UPDATE inbox_events SET semantic_status='processed',processed_at=max(received_at,?),processing_json=?

@@ -24,6 +24,7 @@ import { binding_identity, get_topic_binding_status, has_demo_account, list_clos
 import { present_session_proposal, record_session_confirmation } from "../trading/session-proposals.js";
 
 import { conversation_operations } from "./conversation.js";
+import { get_order_display_target, session_target } from "./order-proposals.js";
 
 const origin = z.discriminatedUnion("channel", [z.strictObject({ channel: z.literal("http") }),
   z.strictObject({ channel: z.literal("telegram"), source: z.string().regex(/^telegram:[1-9]\d*$/), user_id: telegram_user_id,
@@ -44,8 +45,7 @@ const operation = z.discriminatedUnion("kind", [
 const request = z.strictObject({ origin, operation, request_id, now: z.int().nonnegative() });
 const session = z.object({ session_ref: z.uuid(), scope_ref: z.uuid(), system_ref: z.uuid(), version_ref: z.uuid().nullable() });
 const named_session = session.extend({ name: z.string() });
-const target = z.union([telegram_target, z.strictObject({ channel: z.literal("http") })]);
-type Target = z.infer<typeof target>;
+type Target = z.infer<typeof session_target>;
 export type SessionRequest = z.input<typeof request>;
 
 function start_session(db: DatabaseSync, name: string, route: Target, now: number): Session {
@@ -197,8 +197,7 @@ export const session_operations = {
       : apply_session_command(db, input, operation, route, source);
     if (result.state === "closing") invalidate_orders_for_unbinding(db, result.binding_ref, active.session_ref, now);
     const order = result.state === "presented" && result.approve.kind === "record_order_confirmation" ? result.approve.args : null;
-    const destination = order ? target.parse(JSON.parse(z.string().parse(
-      db.prepare("SELECT route_json FROM trading_sessions WHERE id=?").get(active.session_ref)?.route_json))) : route;
+    const destination = order ? get_order_display_target(db, active.session_ref) : route;
     const message_ref = enqueue_proposal_message(db, input, destination, `${route.channel}:reply:${input_ref}`, result.text,
       result.state === "presented" ? result.approve.args.view_ref : undefined,
       order?.item_refs.map((_, index) => String(index + 1)));
@@ -220,7 +219,7 @@ export const session_operations = {
     instance: z.uuid(), now: z.int() }), (db, { binding, exited, instance, now }) => {
     const result = release_binding(db, binding, exited, instance, now);
     if (!result) return null;
-    const route = target.parse(JSON.parse(result.payload_json).target);
+    const route = session_target.parse(JSON.parse(result.payload_json).target);
     return enqueue_session_reply(db, result.scope_ref, route, `binding:closed:${result.item}`, result.at,
       `已释放 ${binding.account_ref} 第 ${binding.generation} 代绑定 ${binding.binding_ref}。持仓和挂单保留，重新绑定需要另行确认。`);
   }),
