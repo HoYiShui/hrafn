@@ -1,0 +1,328 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
+import { history, submission, submission_reply, type History } from "../adapters/exchanges/simulator/protocol.js";
+import { Finance } from "../adapters/exchanges/wire.js";
+import { demo_account } from "../contracts/session.js";
+import { define_operation } from "../store/db-operation.js";
+import { has_demo_account } from "./bindings.js";
+
+const namespace = "simulator";
+const lease_ms = 15_000;
+const follow_up_ms = 1_000;
+const maximum_backoff_ms = 60_000;
+const instant = z.int().min(0).max(Number.MAX_SAFE_INTEGER - maximum_backoff_ms);
+const owner_args = z.strictObject({ owner: z.string().min(1), now: instant });
+const apply_args = owner_args.extend({ attempt_ref: z.uuid(), generation: z.int().positive(), history });
+const attempt_row = z.object({
+  attempt_ref: z.uuid(), account_id: demo_account, session_id: z.string(), binding_id: z.string(),
+  binding_generation: z.int().positive(), client_order_id: z.string(), request_json: z.string(),
+  route_json: z.string(), scope_id: z.string(), created_at: z.int(),
+  status: z.enum(["running", "response_lost", "succeeded"]),
+});
+const job_row = attempt_row.extend({ job_id: z.string(), attempts: z.int(), max_attempts: z.int(), generation: z.int() });
+const order_row = z.object({
+  id: z.string(), revision: z.int().positive(), exchange_order_id: z.string(),
+  attempt_id: z.string().nullable(), origin_session_id: z.string().nullable(), source: z.string(), content_json: z.string(),
+});
+const fill_row = z.object({
+  order_id: z.string().nullable(), origin_session_id: z.string().nullable(), price: z.string(), quantity: z.string(), executed_at: z.int(),
+});
+
+type Attempt = z.infer<typeof attempt_row>;
+type Job = z.infer<typeof job_row>;
+type NativeOrder = z.infer<typeof order_row>;
+type Found = Extract<History, { kind: "found" }>;
+type Fill = Found["fills"][number];
+type SubmissionResult = z.infer<typeof submission_reply> | { kind: "unknown" };
+type ReviewReason = "history_unknown" | "order_identity_conflict" | "fill_identity_conflict" | "order_snapshot_conflict"
+  | "fill_history_incomplete" | "read_authorization_unavailable";
+
+const attempts = `SELECT a.id attempt_ref,a.account_id,a.session_id,a.binding_id,b.binding_generation,
+  a.client_order_id,a.request_json,a.status,a.created_at,s.route_json,c.id scope_id`;
+const attempt_source = `FROM order_attempts a
+  JOIN account_bindings b ON (b.id,b.account_id,b.session_id)=(a.binding_id,a.account_id,a.session_id)
+  JOIN accounts ac ON ac.id=a.account_id AND ac.exchange='backpack' AND ac.network='synthetic' AND ac.external_account_id=ac.id
+  JOIN trading_sessions s ON s.id=a.session_id JOIN conversation_scopes c ON c.session_id=s.id`;
+const reconcilable_attempt = `a.status IN ('running','response_lost','succeeded') AND a.account_id IN ('demo-open','demo-empty')
+  AND a.client_order_id='synthetic-'||a.id`;
+const jobs = `${attempts},j.id job_id,j.attempts,j.max_attempts,j.claim_generation generation ${attempt_source}
+  JOIN jobs j ON j.attempt_id=a.id AND j.scope_id=c.id AND (j.item_id IS NULL OR j.item_id=a.item_id)
+  WHERE ${reconcilable_attempt} AND j.kind='reconcile_order' AND j.dedupe_key='reconcile_order:'||a.id`;
+
+function record_feedback(db: DatabaseSync, attempt: Attempt, kind: "receipt" | "observation", source: string,
+  content: object, now: number, observed_at = now): string {
+  const id = randomUUID();
+  const scope = { attempt_ref: attempt.attempt_ref, client_order_id: attempt.client_order_id,
+    binding_ref: attempt.binding_id, binding_generation: attempt.binding_generation };
+  db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,revision,
+    content_json,schema_version,observed_at,created_at) VALUES (?,?,?,?,?,?,1,?,1,?,?)`)
+    .run(id, kind, attempt.session_id, attempt.account_id, JSON.stringify(scope), source, JSON.stringify(content), observed_at, now);
+  return id;
+}
+
+function enqueue_notice(db: DatabaseSync, attempt: Attempt, key: string, text: string, now: number): void {
+  const target = z.object({ channel: z.enum(["http", "telegram"]) }).safeParse(JSON.parse(attempt.route_json));
+  if (!target.success) return;
+  const http = target.data.channel === "http";
+  db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,schema_version,
+    status,next_attempt_at,created_at,finished_at,delivery_result_json) VALUES (?,?,?,?,?,1,?,?,?,?,?)
+    ON CONFLICT(dedupe_key) DO NOTHING`).run(randomUUID(), attempt.scope_id, `reconcile_order:${attempt.attempt_ref}:${key}`,
+    attempt.route_json, JSON.stringify({ text: `模拟订单 ${attempt.client_order_id}（${attempt.account_id}）。${text}` }),
+    http ? "sent" : "queued", now, now, http ? now : null, http ? '{"kind":"api_available"}' : null);
+}
+
+function request_manual_review(db: DatabaseSync, attempt: Attempt, reason: ReviewReason, now: number, evidence?: object): void {
+  const changed = db.prepare(`UPDATE order_attempts SET manual_review_requested_at=?,revision=revision+1
+    WHERE id=? AND manual_review_requested_at IS NULL`).run(now, attempt.attempt_ref);
+  if (changed.changes !== 1) return;
+  record_feedback(db, attempt, "observation", "simulator:manual_review", { reason, evidence }, now);
+  enqueue_notice(db, attempt, "manual_review", `核对证据不足，需要人工复核（${reason}）。`, now);
+}
+
+function mark_submission_unknown(db: DatabaseSync, attempt: Attempt, receipt_id: string | null = null): void {
+  db.prepare(`UPDATE order_attempts SET status='response_lost',reconciliation_outcome='unknown',
+    receipt_record_id=COALESCE(receipt_record_id,?),revision=revision+1 WHERE id=? AND status='running'`)
+    .run(receipt_id, attempt.attempt_ref);
+}
+
+function mark_submission_accepted(db: DatabaseSync, attempt: Attempt, receipt_id: string, now: number): void {
+  db.prepare(`UPDATE order_attempts SET status='succeeded',reconciliation_outcome='succeeded',
+    receipt_record_id=?,finished_at=max(created_at,?),revision=revision+1 WHERE id=? AND status IN ('running','response_lost')`)
+    .run(receipt_id, now, attempt.attempt_ref);
+}
+
+const select_order = `SELECT o.id,o.revision,o.exchange_order_id,o.attempt_id,o.origin_session_id,r.source,r.content_json
+  FROM orders o JOIN context_records r ON r.id=o.last_observation_id`;
+
+function get_native_order(db: DatabaseSync, attempt: Attempt, exchange_order_id: string) {
+  const owned = db.prepare(`${select_order} WHERE o.attempt_id=? AND o.exchange_namespace=? ORDER BY o.id LIMIT 2`)
+    .all(attempt.attempt_ref, namespace).map(row => order_row.parse(row));
+  const row = db.prepare(`${select_order} WHERE o.account_id=? AND o.exchange_namespace=? AND o.exchange_order_id=?`)
+    .get(attempt.account_id, namespace, exchange_order_id);
+  const native = row && order_row.parse(row);
+  if (owned.length > 1 || (owned[0] && owned[0].exchange_order_id !== exchange_order_id)
+      || (native && (native.attempt_id !== attempt.attempt_ref || native.origin_session_id !== attempt.session_id))) {
+    return { kind: "conflict" } as const;
+  }
+  return { kind: "order", value: native ?? null } as const;
+}
+
+function record_native_order(db: DatabaseSync, attempt: Attempt, order: NativeOrder | null, exchange_order_id: string,
+  record_id: string, now: number, snapshot?: Found["order"]): string {
+  if (order) {
+    if (snapshot) {
+      const updated = db.prepare(`UPDATE orders SET status=?,quantity=?,filled_quantity=?,last_observation_id=?,recorded_at=?,revision=revision+1
+        WHERE id=? AND revision=?`).run(snapshot.status, snapshot.quantity, snapshot.cumulative_filled, record_id, now, order.id, order.revision);
+      if (updated.changes !== 1) throw new Error("Order changed during reconciliation");
+    }
+    return order.id;
+  }
+  const id = randomUUID();
+  db.prepare(`INSERT INTO orders (id,account_id,exchange_namespace,exchange_order_id,attempt_id,origin_session_id,
+    attribution_source,status,quantity,filled_quantity,last_observation_id,schema_version,recorded_at)
+    VALUES (?,?,?,?,?,?,'submission',?,?,?,?,1,?)`).run(id, attempt.account_id, namespace, exchange_order_id,
+    attempt.attempt_ref, attempt.session_id, snapshot?.status ?? "unknown", snapshot?.quantity ?? null,
+    snapshot?.cumulative_filled ?? null, record_id, now);
+  return id;
+}
+
+// The sender invokes this inside its own write transaction, after entering the sending lifecycle.
+export function record_submission_result(db: DatabaseSync, attempt_ref: string, result: SubmissionResult, now: number): void {
+  const row = db.prepare(`${attempts} ${attempt_source} WHERE a.id=? AND ${reconcilable_attempt}`).get(attempt_ref);
+  if (!row) return;
+  const attempt = attempt_row.parse(row);
+  if (now < attempt.created_at) return;
+  if (result.kind !== "accepted") {
+    if (attempt.status === "running") mark_submission_unknown(db, attempt,
+      record_feedback(db, attempt, "receipt", "simulator:submission", result, now));
+    return;
+  }
+  const native_id = String(z.int().positive().parse(result.order_id));
+  const native = get_native_order(db, attempt, native_id);
+  if (native.kind === "conflict") {
+    request_manual_review(db, attempt, "order_identity_conflict", now, result);
+    return;
+  }
+  if (attempt.status === "succeeded") {
+    const saved = db.prepare(`SELECT 1 FROM context_records WHERE session_id=? AND account_id=? AND kind='receipt'
+      AND source='simulator:submission' AND json_extract(scope_json,'$.attempt_ref')=?
+      AND json_extract(content_json,'$.kind')='accepted'`).get(attempt.session_id, attempt.account_id, attempt_ref);
+    if (!saved) record_feedback(db, attempt, "receipt", "simulator:submission", result, now);
+    return;
+  }
+  const receipt_id = record_feedback(db, attempt, "receipt", "simulator:submission", result, now);
+  record_native_order(db, attempt, native.value, native_id, receipt_id, now);
+  mark_submission_accepted(db, attempt, receipt_id, now);
+  enqueue_notice(db, attempt, "accepted", `交易所已受理，原生订单 ${native_id}。成交与余量待核对。`, now);
+}
+
+function finish_reconciliation_claim(db: DatabaseSync, job: Job, now: number,
+  next: { kind: "complete" } | { kind: "poll" } | { kind: "retry"; reason: ReviewReason }): void {
+  if (next.kind === "complete") {
+    db.prepare(`UPDATE jobs SET status='succeeded',lease_owner=NULL,lease_expires_at=NULL,finished_at=?,error_json=NULL
+      WHERE id=?`).run(now, job.job_id);
+    return;
+  }
+  const retry = next.kind === "retry";
+  const delay = retry ? Math.min(maximum_backoff_ms, 250 * 2 ** Math.min(Math.max(0, job.attempts - 1), 8)) : follow_up_ms;
+  db.prepare(`UPDATE jobs SET status='queued',lease_owner=NULL,lease_expires_at=NULL,available_at=?,attempts=?,error_json=?
+    WHERE id=?`).run(now + delay, retry ? job.attempts : 0, retry ? JSON.stringify({ reason: next.reason }) : null, job.job_id);
+}
+
+function defer_reconciliation(db: DatabaseSync, job: Job, now: number, reason: ReviewReason, evidence?: object): void {
+  mark_submission_unknown(db, job);
+  if (job.attempts >= job.max_attempts || (reason !== "history_unknown" && reason !== "fill_history_incomplete")) {
+    request_manual_review(db, job, reason, now, evidence);
+  }
+  finish_reconciliation_claim(db, job, now, { kind: "retry", reason });
+}
+
+function claim_reconciliation(db: DatabaseSync, { owner, now }: z.infer<typeof owner_args>) {
+  const row = db.prepare(`${jobs} AND j.created_at<=? AND
+    ((j.status='queued' AND j.available_at<=?) OR (j.status='running' AND j.lease_expires_at<=?))
+    ORDER BY j.available_at,j.created_at,j.id LIMIT 1`).get(now, now, now);
+  if (!row) return null;
+  const job = job_row.parse(row);
+  const generation = job.generation + 1;
+  db.prepare(`UPDATE jobs SET status='running',claim_generation=?,lease_owner=?,lease_expires_at=?,attempts=attempts+1
+    WHERE id=?`).run(generation, owner, now + lease_ms, job.job_id);
+  if (!has_demo_account(db, job.account_id)) {
+    defer_reconciliation(db, { ...job, attempts: job.attempts + 1 }, now, "read_authorization_unavailable");
+    return null;
+  }
+  return { attempt_ref: job.attempt_ref, account_id: job.account_id, client_order_id: job.client_order_id, generation };
+}
+
+function is_same_fill(previous: Pick<Fill, "quantity" | "price"> & { executed_at_ms: number }, fill: Fill): boolean {
+  return previous.executed_at_ms === fill.executed_at_ms && new Finance(previous.quantity).eq(fill.quantity)
+    && new Finance(previous.price).eq(fill.price);
+}
+
+function get_fill_merge(db: DatabaseSync, attempt: Attempt, native: NativeOrder | null, snapshot: Found) {
+  const unique = new Map<string, Fill>();
+  const find_fill = db.prepare(`SELECT order_id,origin_session_id,price,quantity,executed_at FROM fills
+    WHERE account_id=? AND exchange_namespace=? AND exchange_fill_id=?`);
+  let cumulative = new Finance(0);
+  let total = new Finance(0);
+  const additions: Fill[] = [];
+  for (const fill of snapshot.fills) {
+    const duplicate = unique.get(fill.fill_id);
+    if (duplicate) {
+      if (!is_same_fill(duplicate, fill)) return { kind: "conflict", reason: "fill_identity_conflict" } as const;
+      continue;
+    }
+    unique.set(fill.fill_id, fill);
+    cumulative = cumulative.plus(fill.quantity);
+    const row = find_fill.get(attempt.account_id, namespace, fill.fill_id);
+    if (!row) {
+      additions.push(fill);
+      total = total.plus(fill.quantity);
+      continue;
+    }
+    const prior = fill_row.parse(row);
+    if (!native || prior.order_id !== native.id || prior.origin_session_id !== attempt.session_id
+        || !is_same_fill({ ...prior, executed_at_ms: prior.executed_at }, fill)) {
+      return { kind: "conflict", reason: "fill_identity_conflict" } as const;
+    }
+  }
+  if (native) {
+    for (const { quantity } of db.prepare("SELECT quantity FROM fills WHERE order_id=?").all(native.id)) {
+      total = total.plus(z.string().parse(quantity));
+    }
+  }
+  if (cumulative.gt(snapshot.order.cumulative_filled)) return { kind: "conflict", reason: "order_snapshot_conflict" } as const;
+  return { kind: "merge", additions, total } as const;
+}
+
+function get_previous_history(order: NativeOrder | null): Found | null {
+  if (order?.source !== "simulator:history") return null;
+  const previous = history.parse(JSON.parse(order.content_json));
+  if (previous.kind !== "found") throw new Error("Order observation has no simulator order");
+  return previous;
+}
+
+function is_terminal_order(status: Found["order"]["status"]): boolean {
+  return status !== "open" && status !== "partially_filled";
+}
+
+function get_snapshot_merge(attempt: Attempt, prior: Found | null, next: Found): "advance" | "keep" | "conflict" {
+  const order = next.order;
+  const request = submission.safeParse(JSON.parse(attempt.request_json));
+  const cumulative = new Finance(order.cumulative_filled);
+  const remaining = new Finance(order.remaining_quantity);
+  const quantity = new Finance(order.quantity);
+  if (!request.success || order.client_order_id !== attempt.client_order_id || order.account_id !== `sim-${attempt.account_id}`
+      || request.data.account_id !== order.account_id || request.data.client_order_id !== order.client_order_id
+      || !quantity.eq(request.data.quantity) || order.accepted_at_ms > next.visible_at_ms || next.visible_at_ms > next.observed_at_ms
+      || cumulative.gt(quantity) || remaining.gt(quantity)
+      || (!is_terminal_order(order.status) && !cumulative.plus(remaining).eq(quantity))
+      || (is_terminal_order(order.status) && !remaining.isZero())
+      || (order.status === "filled" && !quantity.eq(cumulative)) || (order.status === "open" && !cumulative.isZero())
+      || (order.status === "partially_filled" && (cumulative.isZero() || remaining.isZero()))
+      || next.fills.some(fill => !fill.fill_id || !new Finance(fill.price).gt(0) || fill.executed_at_ms < order.accepted_at_ms
+        || fill.executed_at_ms > next.observed_at_ms)) return "conflict";
+  if (!prior) return "advance";
+  const previous = prior.order;
+  if (previous.accepted_at_ms !== order.accepted_at_ms) return "conflict";
+  const comparison = cumulative.cmp(previous.cumulative_filled);
+  const same = comparison === 0 && remaining.eq(previous.remaining_quantity) && order.status === previous.status
+    && order.protection === previous.protection;
+  if (same) return next.observed_at_ms > prior.observed_at_ms ? "advance" : "keep";
+  if (next.observed_at_ms === prior.observed_at_ms) return "conflict";
+  if (next.observed_at_ms < prior.observed_at_ms) return comparison > 0 ? "conflict" : "keep";
+  if (comparison < 0 || (is_terminal_order(previous.status) && (order.status !== previous.status || comparison !== 0))
+      || (previous.protection === "failed" && order.protection !== "failed")) return "conflict";
+  return "advance";
+}
+
+function apply_reconciliation(db: DatabaseSync, args: z.infer<typeof apply_args>): null {
+  const { owner, now, attempt_ref, generation, history: feedback } = args;
+  const row = db.prepare(`${jobs} AND a.id=? AND j.created_at<=? AND j.status='running' AND j.lease_owner=?
+    AND j.claim_generation=? AND j.lease_expires_at>? AND j.lease_expires_at<=?`).get(attempt_ref, now, owner, generation, now, now + lease_ms);
+  if (!row) return null;
+  const job = job_row.parse(row);
+  if (!has_demo_account(db, job.account_id)) defer_reconciliation(db, job, now, "read_authorization_unavailable");
+  else if (feedback.kind === "unknown") defer_reconciliation(db, job, now, "history_unknown", feedback);
+  else merge_order_history(db, job, now, feedback);
+  return null;
+}
+
+function merge_order_history(db: DatabaseSync, job: Job, now: number, feedback: Found): void {
+  const native_id = String(feedback.order.order_id);
+  const native = get_native_order(db, job, native_id);
+  if (native.kind === "conflict") return defer_reconciliation(db, job, now, "order_identity_conflict", feedback);
+  const prior = get_previous_history(native.value);
+  const snapshot = get_snapshot_merge(job, prior, feedback);
+  if (snapshot === "conflict") return defer_reconciliation(db, job, now, "order_snapshot_conflict", feedback);
+  const fills = get_fill_merge(db, job, native.value, feedback);
+  if (fills.kind === "conflict") return defer_reconciliation(db, job, now, fills.reason, feedback);
+  const state = snapshot === "keep" && prior ? prior.order : feedback.order;
+  if (fills.total.gt(state.cumulative_filled)) return defer_reconciliation(db, job, now, "order_snapshot_conflict", feedback);
+
+  if (snapshot === "advance" || fills.additions.length > 0) {
+    const evidence_id = record_feedback(db, job, "observation", "simulator:history", feedback, now, feedback.observed_at_ms);
+    const order_id = record_native_order(db, job, native.value, native_id, evidence_id, now,
+      snapshot === "advance" ? state : undefined);
+    const insert = db.prepare(`INSERT INTO fills (id,account_id,exchange_namespace,exchange_fill_id,order_id,origin_session_id,
+      attribution_source,price,quantity,observation_id,executed_at,recorded_at) VALUES (?,?,?,?,?,?,'submission',?,?,?,?,?)`);
+    for (const fill of fills.additions) {
+      insert.run(randomUUID(), job.account_id, namespace, fill.fill_id, order_id, job.session_id,
+        fill.price, fill.quantity, evidence_id, fill.executed_at_ms, now);
+    }
+    mark_submission_accepted(db, job, evidence_id, now);
+  }
+  const preview = `${state.status}，累计成交 ${state.cumulative_filled}，余量 ${state.remaining_quantity}。`;
+  if (state.protection === "failed") enqueue_notice(db, job, "protection_failed", `保护不足。${preview}`, now);
+  if (snapshot === "advance" && (!prior || prior.order.status !== state.status
+      || !new Finance(state.cumulative_filled).eq(prior.order.cumulative_filled))) {
+    enqueue_notice(db, job, `${state.status}:${new Finance(state.cumulative_filled).toFixed()}`, `核对结果 ${preview}`, now);
+  }
+  if (!fills.total.eq(state.cumulative_filled)) return defer_reconciliation(db, job, now, "fill_history_incomplete", feedback);
+  finish_reconciliation_claim(db, job, now, { kind: state.status === "partially_filled" ? "poll" : "complete" });
+}
+
+export const reconciliation_operations = {
+  claim_reconciliation: define_operation("write", owner_args, claim_reconciliation),
+  apply_reconciliation: define_operation("write", apply_args, apply_reconciliation),
+};
