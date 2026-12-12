@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import type { TelegramTarget } from "../contracts/protocols.js";
 import { define_operation } from "../store/db-operation.js";
-import { current_follow_up } from "../watch/lifecycle.js";
+import { applicable, build_watch_list, current_follow_up } from "../watch/lifecycle.js";
 
 export const outbox_operation = z.enum(["send", "pin", "edit", "unpin"]);
 export const outbox_status = z.enum(["queued", "sending", "response_lost", "sent", "dead_letter", "cancelled"]);
@@ -171,6 +171,7 @@ function is_telegram_session_reply_current(db: DatabaseSync, claim: z.infer<type
       (s.id=json_extract(e.processing_json,'$.result.session_ref')
         AND m.id=json_extract(e.processing_json,'$.message_ref')) matches_receipt,
       json_extract(e.processing_json,'$.result.state') expected_status,
+      s.id session_ref,s.default_version_id,json_extract(m.content_json,'$.text') text,
       json_extract(e.processing_json,'$.result.binding_ref') binding_ref,
       json_extract(e.processing_json,'$.result.generation') generation,
       b.id,b.status,b.binding_generation
@@ -185,6 +186,20 @@ function is_telegram_session_reply_current(db: DatabaseSync, claim: z.infer<type
   if (!row || typeof row.user_id !== "string" || !claim.users.includes(row.user_id)) return false;
   if (prefix === telegram_pending || row.processing_kind === "telegram_command") return row.input_kind === "user_message";
   if (row.processing_kind !== "session_command" || row.matches_receipt !== 1) return false;
+  if (row.expected_status === "watches") {
+    return row.text === build_watch_list(db, id.parse(row.session_ref), id.nullable().parse(row.default_version_id));
+  }
+  if (row.expected_status === "registered" || row.expected_status === "scheduled") {
+    return !!db.prepare(`SELECT 1 FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id
+      JOIN watches w ON w.session_id=c.session_id AND w.id=json_extract(e.processing_json,'$.result.watch_ref')
+      WHERE e.id=? AND ${applicable} AND w.finished_at IS NULL AND CASE
+        WHEN json_extract(e.processing_json,'$.result.requested_at_ms')=e.received_at
+          THEN json_extract(w.registration_json,'$.input_ref')=e.id
+        WHEN json_extract(e.processing_json,'$.result.registration')='pending'
+          THEN w.status='pending' AND w.revision=json_extract(e.processing_json,'$.result.revision')
+        ELSE w.status='active' AND w.revision=json_extract(e.processing_json,'$.result.revision')
+          AND (w.next_due_at IS NULL OR w.next_due_at>?) END`).get(input_ref, Date.now());
+  }
   if (row.expected_status === "unbound") return row.id === null;
   if (row.expected_status === "active" || row.expected_status === "closing") {
     return row.id === row.binding_ref && row.binding_generation === row.generation && row.status === row.expected_status;

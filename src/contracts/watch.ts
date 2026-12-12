@@ -52,6 +52,7 @@ export type TimerIntent = z.infer<typeof timer_intent>;
 export type WatchResult =
   | { state: "scheduled"; decision_ref: string; watch_ref: string; revision: number; text: string }
   | { state: "cancelled"; watch_ref: string; revision: number; text: string }
-  | { state: "registered"; watch_ref: string; revision: number; registration: "pending" | "registered"; text: string;
+  | { state: "registered"; watch_ref: string; revision: number; registration: "registered"; text: string }
+  | { state: "registered"; watch_ref: string; revision: number; registration: "pending"; requested_at_ms: number; text: string;
       previous_watch_ref?: string; previous_revision?: number }
   | { state: "watches"; text: string };

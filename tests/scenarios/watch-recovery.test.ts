@@ -7,11 +7,88 @@ import { outbox_operations } from "../../src/delivery/outbox-store.js";
 import { watch_operations } from "../../src/watch/events.js";
 import { registration_operations } from "../../src/watch/lifecycle.js";
 import { wait_for_for_tests } from "./core-fixture.js";
-import { user_id } from "./telegram-fixture.js";
+import { telegram_callback_for_tests, user_id } from "./telegram-fixture.js";
 import { watch_topic_for_tests } from "./watch-fixture.js";
 
 const mark = { kind: "mark_replay", signal: "btc_hour_reclaim_previous_utc_day_low" };
 const live = "SELECT count(*) n FROM jobs WHERE kind='session_driver' AND status IN ('queued','running')";
+
+test("Telegram 429 retries keep current Watch replies and cancellation receipts only", async t => {
+  const { db, f, tg, post, register, draft, message } = await watch_topic_for_tests(t);
+  const first = await register({ purpose: "撤销", trigger: mark });
+  const second = await register({ purpose: "替换", trigger: mark });
+  const kept = await register({ purpose: "保留", trigger: mark });
+  const display = await post({ kind: "arrangement", arrangement: { judgment: "等待", capital: "本次", risk: "待议" } });
+  const approval = z.object({ kind: z.string(), args: z.looseObject({}) }).parse(display.approve);
+  const { proposal_ref } = await post({ ...approval, args: { ...approval.args, decision: "defer" } });
+  const watch = (id: number, command: object) => message(id, `/watch ${JSON.stringify(command)}`);
+  watch(2, { kind: "discussion_timer", proposal_ref, purpose: "复议", due_at_ms: Date.now() + 120_000, time_zone: "UTC" });
+  const card = db.prepare(`SELECT view_id,result_remote_message_id FROM outbox_messages
+    WHERE view_id IS NOT NULL AND result_remote_message_id IS NOT NULL`);
+  await wait_for_for_tests(() => !!card.get());
+  const timer = card.get();
+  assert.ok(timer);
+  const button = telegram_callback_for_tests(3, user_id);
+  button.callback_query.data = `session:approve:${timer.view_id}`;
+  button.callback_query.message.message_id = Number(timer.result_remote_message_id);
+  await wait_for_for_tests(() => db.prepare("SELECT count(*) n FROM watches WHERE status='active'").get()?.n === 3);
+  tg.hooks.set("sendMessage", (_, response) => {
+    response.writeHead(429).end(JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 60 } }));
+    return true;
+  });
+  tg.updates.push(button);
+  for (const [index, watch_ref] of [first, second, kept].entries()) {
+    watch(4 + index, { kind: "register_watch", args: { kind: "existing", watch_ref } });
+  }
+  message(7, "/watches");
+  const replies = db.prepare(`SELECT o.status,json_extract(e.processing_json,'$.result.state') state
+    FROM outbox_messages o JOIN inbox_events e ON o.dedupe_key='telegram:reply:'||e.id
+    WHERE e.source_event_id IN ('3','4','5','6','7','8') ORDER BY e.seq`);
+  const queued = (count: number) => replies.all().filter(row => row.status === "queued").length === count
+    && db.prepare("SELECT count(*) n FROM outbox_messages WHERE attempts=1 AND status='queued'").get()?.n === count;
+  await wait_for_for_tests(() => queued(5));
+  const args = { kind: "observation", expected_revision: 2, reason: "改变计划" };
+  watch(8, { kind: "cancel_watch", args: { ...args, watch_ref: first } });
+  await wait_for_for_tests(() => queued(6));
+  assert.equal((await post({ kind: "replace_watch", args: { ...args, watch_ref: second,
+    draft: { ...draft, trigger: mark, purpose: "新安排" } } })).state, "registered");
+  const timer_ref = db.prepare("SELECT id FROM watches WHERE kind='discussion_timer'").get()?.id;
+  assert.equal((await post({ kind: "cancel_discussion_timer", args: { kind: "discussion_timer", watch_ref: timer_ref,
+    expected_revision: 1, reason: "不复议" } })).state, "cancelled");
+  assert.deepEqual(replies.all().map(row => row.state), ["scheduled", "registered", "registered", "registered", "watches", "cancelled"]);
+  tg.hooks.delete("sendMessage");
+  const before = tg.calls.length;
+  using writer = new DatabaseSync(f.db, { timeout: 1000 });
+  writer.prepare("UPDATE outbox_messages SET next_attempt_at=? WHERE status='queued'").run(Date.now());
+  await wait_for_for_tests(() => replies.all().every(row => row.status === "sent" || row.status === "cancelled"));
+  const sent = tg.calls.slice(before).filter(call => call.method === "sendMessage").map(call => String(call.args.text));
+  assert.equal(sent.length, 2);
+  assert.ok(sent.some(text => text.includes(`原安排 ${kept} 仍有效`)));
+  assert.ok(sent.some(text => text.includes(`已取消 ${first}`)));
+  assert.deepEqual(replies.all().map(row => row.status), ["cancelled", "cancelled", "cancelled", "sent", "cancelled", "sent"]);
+});
+
+test("a registration request receipt survives activation without reporting a stale pending state", async t => {
+  const { core, f, draft, session_ref } = await watch_topic_for_tests(t);
+  core.child.kill("SIGTERM");
+  await core.finished;
+  using db = new DatabaseSync(f.db);
+  const { session_operations } = await import("../../src/tool_runtime/session.js");
+  const origin = db.prepare("SELECT source,json_extract(payload_json,'$.target') target FROM inbox_events WHERE seq=1").get();
+  const source = z.string().parse(origin?.source);
+  const owner = randomUUID();
+  session_operations.record_session_command.run(db, { now: Date.now(), request_id: "2", origin: { channel: "telegram",
+    source, user_id: String(user_id), target: JSON.parse(String(origin?.target)), raw: "/watch" },
+    operation: { kind: "command", session_ref, command: { kind: "register_watch", args: { kind: "create",
+      draft: { ...draft, purpose: "复核", trigger: mark } } } } });
+  const [pending] = registration_operations.list_pending_watches.run(db, undefined);
+  assert.ok(pending);
+  assert.ok(registration_operations.record_registration.run(db, { ...pending, now: Date.now() }));
+  const receipt = outbox_operations.claim_outbox_message.run(db, { owner, now: Date.now() });
+  assert.ok(receipt);
+  assert.ok(outbox_operations.is_outbox_claim_current.run(db, { ...receipt, owner, source, users: [String(user_id)] }));
+  assert.doesNotMatch(JSON.parse(receipt.content_json).text, /待注册|正在重试/u);
+});
 
 test("book retries honor the registered market, freshness, ordering and the session version", async t => {
   const { db, core, f, register, session_ref } = await watch_topic_for_tests(t);

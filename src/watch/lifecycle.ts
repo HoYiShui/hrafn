@@ -78,11 +78,15 @@ export function list_watches(db: DatabaseSync, session_ref: string) {
     json_extract(registration_json,'$.registration') registration FROM watches WHERE session_id=? ORDER BY rowid`).all(session_ref);
 }
 
+export function build_watch_list(db: DatabaseSync, session_ref: string, version_ref: string | null) {
+  const lines = list_watches(db, session_ref).reverse().slice(0, 8).map(w =>
+    `${w.kind} ${w.watch_ref} v${w.revision} ${w.status} ${w.detail ?? ""} ${String(w.purpose).slice(0, 100)}`);
+  return [`系统版本 ${version_ref ?? "尚未确认"}，最近 8 项`, ...lines].join("\n");
+}
+
 export function apply_watch_command(db: DatabaseSync, input: SessionInput, command: WatchCommand): SessionResult {
   if (command.kind === "list_watches") {
-    const lines = list_watches(db, input.session_ref).reverse().slice(0, 8).map(w =>
-      `${w.kind} ${w.watch_ref} v${w.revision} ${w.status} ${w.detail ?? ""} ${String(w.purpose).slice(0, 100)}`);
-    return { state: "watches", text: [`系统版本 ${input.version_ref ?? "尚未确认"}，最近 8 项`, ...lines].join("\n") };
+    return { state: "watches", text: build_watch_list(db, input.session_ref, input.version_ref) };
   }
   if (command.kind === "register_watch" && command.args.kind === "existing") {
     const { watch_ref } = command.args;
@@ -98,7 +102,8 @@ export function apply_watch_command(db: DatabaseSync, input: SessionInput, comma
       registration_json=? WHERE id=? AND revision=? AND status='interrupted'`)
       .run(JSON.stringify({ input_ref: input.input_ref, registration: "pending" }), watch_ref, revision);
     if (retry.changes !== 1) throw new Error("Registration revision changed");
-    return { state: "registered", watch_ref, revision: revision + 1, registration: "pending", text: `正在重试注册 ${watch_ref}。` };
+    return { state: "registered", watch_ref, revision: revision + 1, registration: "pending", requested_at_ms: input.now,
+      text: `已提交 ${watch_ref} 的重新注册申请。用 /watches 查看结果。` };
   }
   const args = command.args;
   if ("draft" in args && !is_valid_draft(db, input, args.draft)) return invalid();
@@ -115,9 +120,9 @@ export function apply_watch_command(db: DatabaseSync, input: SessionInput, comma
   }
   if (!("draft" in args)) return invalid();
   const watch_ref = create_observation(db, input, args.draft);
-  return { state: "registered", watch_ref, revision: 1, registration: "pending",
+  return { state: "registered", watch_ref, revision: 1, registration: "pending", requested_at_ms: input.now,
     ...("expected_revision" in args && { previous_watch_ref: args.watch_ref, previous_revision: args.expected_revision + 1 }),
-    text: `观察 ${watch_ref} 待注册。用 /watches 查看结果。${args.draft.trigger.kind === "mark_replay" ? mark_scope : "未确认注册前不保证监测"}。` };
+    text: `已提交观察 ${watch_ref} 的注册申请。用 /watches 查看结果。${args.draft.trigger.kind === "mark_replay" ? mark_scope : "未确认注册前不保证监测"}。` };
 }
 
 export const stale_follow_up = `e.source='core:follow' AND e.semantic_status='pending' AND e.run_id IS NULL
