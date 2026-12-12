@@ -1,3 +1,15 @@
+## TypeScript And Rust Module Size
+
+- Try to avoid creating long TypeScript or Rust files (>1000 LOC). If a file grows
+  this large, consider whether it should be broken up into smaller modules that
+  are logically organized.
+
+- This applies to production code. Test files are expected to be much longer,
+  and length alone is not a reason to split one: a long test file is usually
+  just thorough coverage plus the fakes it drives, which is what we want. Split
+  one only when there is a real reason, such as a harness a second module needs
+  to share, and do it in its own commit rather than inside a feature change.
+
 ## Function Naming Standard
 
 ### 1. Scope and general rule
@@ -13,9 +25,14 @@ Use this structure when its parts clarify the operation:
 
 Use the shortest name that makes the operation clear to the caller.
 
-Follow required names for framework callbacks, protocol methods, and compatible
-public interfaces. Use established project and language conventions for
-properties and constructors.
+Use `snake_case` for TypeScript domain-operation functions, methods, and
+project-owned protocol fields, consistent with SQLite column names and future
+Rust client fields. Type and interface names retain `PascalCase`.
+
+Preserve required names for external framework or SDK callbacks and external
+protocol fields, including `camelCase` where required for compatibility.
+For other properties and constructors, follow established project and language
+conventions.
 
 ### 2. Action verb
 
@@ -211,8 +228,9 @@ Types:
 - `ci`: change CI configuration
 - `chore`: maintenance that fits none of the above
 
-Preferred scopes, when useful: `backend`, `harness`, `support`, `evolve`,
-`api`, `deps`. Do not invent a scope merely to fill the field.
+Preferred scopes, when useful: `store`, `contracts`, `runtime`, `tool-runtime`,
+`trading`, `agent`, `reconciler`, `watch`, `context`, `delivery`, `adapters`,
+`desktop`, `docs`, `deps`. Do not invent a scope merely to fill the field.
 
 For a breaking change, add `!` after the type or scope and explain the
 migration impact in the commit body or a `BREAKING CHANGE:` footer.
@@ -222,8 +240,8 @@ review the staged diff and exclude credentials, `.env`, `.local/`, and
 other ignored local files.
 
 Examples:
-- `feat(harness): add a before-tool hook result for approval`
-- `fix(api): emit one terminal event per run stream`
-- `docs: record phase 6 acceptance`
+- `feat(tool-runtime): validate host input before tool execution`
+- `fix(runtime): preserve tool input bindings during recovery`
+- `docs: clarify proposal confirmation rules`
 - `build(deps): lock backend dependencies`
-- `feat(api)!: change run event schema`
+- `feat(contracts)!: change run event schema`
