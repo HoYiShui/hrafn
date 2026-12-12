@@ -104,6 +104,11 @@ export async function start_http(
       const query_start = target.indexOf("?");
       const pathname = query_start === -1 ? target : target.slice(0, query_start);
       const search = query_start === -1 ? "" : target.slice(query_start);
+      try {
+        decodeURIComponent(search);
+      } catch {
+        reject_http(400, "INVALID_REQUEST");
+      }
       const response = await route({
         method: req.method,
         pathname,

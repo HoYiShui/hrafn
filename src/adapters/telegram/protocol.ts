@@ -22,7 +22,7 @@ const native_id = z.int();
 const native_user = z.looseObject({ id: native_id.positive(), is_bot: z.literal(false) })
   .refine((user) => !has_self_reported_authority(user));
 const native_message = z.looseObject({
-  chat: z.looseObject({ id: native_id.refine((value) => value !== 0) })
+  chat: z.looseObject({ id: native_id.refine((value) => value !== 0), is_forum: z.boolean().optional() })
     .refine((chat) => !has_self_reported_authority(chat)),
   message_thread_id: native_id.positive().optional(),
   is_topic_message: z.boolean().optional(),
@@ -49,9 +49,11 @@ export function parse_telegram_input(update: TelegramUpdate) {
   const user = message.success ? message.data.from : callback.data?.from;
   if (!origin || !user) return;
   const thread = origin.message_thread_id;
-  if ((origin.is_topic_message && thread === undefined) || (thread && thread > 1 && !origin.is_topic_message)) return;
+  if (origin.is_topic_message && thread === undefined) return;
+  if (thread !== undefined && thread > 1 && !origin.is_topic_message && !origin.chat.is_forum) return;
   const target: TelegramTarget = { channel: "telegram", chat_id: String(origin.chat.id),
-    topic: thread && thread > 1 ? { kind: "topic", topic_id: String(thread) } : { kind: "general" } };
+    topic: origin.is_topic_message && thread !== undefined && thread > 1
+      ? { kind: "topic", topic_id: String(thread) } : { kind: "general" } };
   const common = { target, user_id: String(user.id) };
   if (message.success) return { ...common, kind: "user_message" as const, text: message.data.text };
   if (callback.success) return { ...common, kind: "user_callback" as const, data: callback.data.data };

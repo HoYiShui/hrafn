@@ -12,14 +12,14 @@ const outbox_health = z.object({ outbox: z.array(z.object({ status: z.string(), 
 
 const target = { channel: "telegram", chat_id: String(chat_id), topic: { kind: "general" } };
 
-function seed_topic(path: string): void {
+function seed_topic(path: string, session_id = "test-session"): void {
   using sql = new DatabaseSync(path, { timeout: 1000 });
   sql.exec(`PRAGMA foreign_keys=ON;
     INSERT INTO trading_systems VALUES ('sys','Synthetic','draft',0,0);`);
   const route = { ...target, topic: { kind: "topic", topic_id: String(topic_id) } };
   sql.prepare(`INSERT INTO trading_sessions (id,system_id,status,route_json,schema_version,created_at)
-    VALUES ('test-session','sys','active',?,1,0)`).run(JSON.stringify(route));
-  sql.exec(`INSERT INTO conversation_scopes VALUES ('test-session-scope','session','test-session',0)`);
+    VALUES (?,'sys','active',?,1,0)`).run(session_id, JSON.stringify(route));
+  sql.prepare(`INSERT INTO conversation_scopes VALUES ('test-session-scope','session',?,0)`).run(session_id);
 }
 
 test("Telegram reconnects and keeps whitelisted General and mapped Topic events and replies in their scopes", { timeout: 18_000 }, async (t) => {
@@ -80,6 +80,65 @@ test("Telegram reconnects and keeps whitelisted General and mapped Topic events 
   await wait_for_for_tests(() => checked_offset);
   assert.deepEqual(await (await f.api(query)).json(), receipt);
   assert.equal(tg.calls.filter((call) => call.method === "sendMessage").length, 2);
+});
+
+test("Telegram uses the forum marker to distinguish General replies from Topic messages", { timeout: 10_000 }, async (t) => {
+  const f = await create_core_fixture_for_tests(t);
+  const tg = await create_telegram_fixture_for_tests(t);
+  await f.start(tg.env);
+  seed_topic(f.db);
+  const reply = telegram_message_for_tests(41, "/hrafn_receipt");
+  const forum = { id: chat_id, type: "supergroup", is_forum: true };
+  const topic = telegram_message_for_tests(42, "/hrafn_receipt", { thread: topic_id });
+  const unknown_topic = telegram_message_for_tests(43, "/hrafn_receipt", { thread: 99 });
+  const general_reply = { ...reply, message: { ...reply.message, chat: forum, message_thread_id: topic_id,
+    reply_to_message: { message_id: topic_id, date: 1, chat: forum, from: reply.message.from, text: "General parent" } } };
+  const mapped_topic = { ...topic, message: { ...topic.message, chat: forum } };
+  const unmapped_topic = { ...unknown_topic, message: { ...unknown_topic.message, chat: forum } };
+  const non_forum = { update_id: 44, message: { ...general_reply.message, message_id: 44, chat: { id: chat_id, type: "supergroup" } } };
+  tg.updates.push(general_reply, mapped_topic, unmapped_topic, non_forum);
+  await wait_for_for_tests(() => tg.calls.some((call) => call.args.offset === 45));
+  const receipt = (id: number, scope: string) => f.api(`/v1/receipts/${chat_id}:${id}?${new URLSearchParams({
+    scope, telegram_user_id: String(user_id),
+  })}`);
+  assert.equal((await receipt(41, "general")).status, 200);
+  assert.equal((await receipt(41, "session:test-session")).status, 404);
+  assert.equal((await receipt(42, "session:test-session")).status, 200);
+  assert.equal((await receipt(42, "general")).status, 404);
+  assert.equal((await receipt(43, "general")).status, 404);
+  assert.equal((await receipt(44, "general")).status, 404);
+  await wait_for_for_tests(() => tg.messages.size === 2);
+  const deliveries = [...tg.messages.values()];
+  assert.equal(deliveries.find((item) => String(item.text).endsWith(":41"))?.message_thread_id, undefined);
+  assert.equal(deliveries.find((item) => String(item.text).endsWith(":42"))?.message_thread_id, topic_id);
+});
+
+test("HTTP and CLI recover a Telegram Topic receipt using an exact Unicode session ID", { timeout: 12_000 }, async (t) => {
+  const f = await create_core_fixture_for_tests(t);
+  const tg = await create_telegram_fixture_for_tests(t);
+  await f.start(tg.env);
+  const session_id = "策略会话：研究 + A&B";
+  seed_topic(f.db, session_id);
+  tg.updates.push(telegram_message_for_tests(44, "/hrafn_receipt", { thread: topic_id }));
+  await wait_for_for_tests(() => tg.calls.some((call) => call.args.offset === 45) && tg.messages.size === 1);
+  using sql = new DatabaseSync(f.db, { readOnly: true });
+  await wait_for_for_tests(() => sql.prepare("SELECT status FROM outbox_messages").get()?.status === "sent");
+  const id = `${chat_id}:44`;
+  const scope = `session:${session_id}`;
+  const query = (selector: string, user = user_id) => `/v1/receipts/${id}?${new URLSearchParams({
+    scope: selector, telegram_user_id: String(user),
+  })}`;
+  const http = await f.api(query(scope));
+  const cli = await f.cli(["receipt", `--request-id=${id}`, "--scope", scope, "--telegram-user", String(user_id)]);
+  assert.deepEqual([http.status, cli.status], [200, 0]);
+  const receipt = scope_receipt.parse(await http.json());
+  assert.equal(receipt.scope_ref, "test-session-scope");
+  assert.deepEqual(JSON.parse(cli.stdout), receipt);
+  assert.equal((await f.api(query(scope, user_id + 1))).status, 404);
+  assert.equal((await f.api(query(`${scope} `))).status, 404);
+  assert.equal((await f.api(query("general"))).status, 404);
+  assert.equal((await f.api(query("session:\0"))).status, 400);
+  assert.equal((await f.api(`/v1/receipts/${id}?scope=session:%FF`)).status, 400);
 });
 
 test("an empty Telegram Outbox keeps serving reads during a SQLite writer lock", { timeout: 12_000 }, async (t) => {
