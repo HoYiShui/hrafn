@@ -1,0 +1,91 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
+import { instant, observation } from "../contracts/watch.js";
+import { ensure_live_session_driver, event_ref } from "../runtime/ingress.js";
+import { define_operation } from "../store/db-operation.js";
+import { applicable, dismiss_stale_events } from "./lifecycle.js";
+
+export function enqueue_follow_up(db: DatabaseSync, session_ref: string, key: string, payload: object, text: string, now: number) {
+  const scope = z.object({ scope_id: z.uuid(), route_json: z.string() }).parse(db.prepare(`SELECT c.id scope_id,s.route_json
+    FROM trading_sessions s JOIN conversation_scopes c ON c.session_id=s.id WHERE s.id=? AND s.status='active'`).get(session_ref));
+  const input_ref = event_ref.parse(randomUUID()), message_ref = randomUUID();
+  db.prepare(`INSERT INTO inbox_events (id,scope_id,source,source_event_id,kind,seq,payload_json,schema_version,received_at,semantic_status)
+    VALUES (?,?,'core:follow',?,'watch',(SELECT coalesce(max(seq),0)+1 FROM inbox_events WHERE scope_id=?),?,1,?,'pending')`)
+    .run(input_ref, scope.scope_id, key, scope.scope_id, JSON.stringify(payload), now);
+  ensure_live_session_driver(db, scope.scope_id, input_ref, now);
+  const http = JSON.parse(scope.route_json).channel === "http";
+  db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,schema_version,
+    status,next_attempt_at,created_at,finished_at,delivery_result_json) VALUES (?,?,?,?,?,1,?,?,?,?,?)`)
+    .run(message_ref, scope.scope_id, `follow:${input_ref}`, scope.route_json,
+      JSON.stringify({ text: `${text}\n固定提醒，模型分析暂停。仅重开讨论，未批准交易。\n/discuss ${input_ref} <回复>` }),
+      http ? "sent" : "queued", now, now, http ? now : null, http ? '{"kind":"api_available"}' : null);
+  return { session_ref, input_ref, message_ref };
+}
+
+export const watch_row = z.object({ id: z.uuid(), session_id: z.uuid(), revision: z.int(), trigger_generation: z.int(),
+  pinned_version_id: z.uuid(), intent_json: z.string(), kind: z.enum(["observation", "discussion_timer"]),
+  next_due_at: instant.nullable() });
+type Watch = z.infer<typeof watch_row>;
+
+export function trigger_watch(db: DatabaseSync, watch: Watch, now: number, text: string, facts: object,
+  next: { kind: "complete" } | { kind: "continue"; due: number | null }) {
+  const generation = watch.trigger_generation + 1;
+  const done = next.kind === "complete";
+  const changed = db.prepare(`UPDATE watches AS w SET revision=revision+1,trigger_generation=trigger_generation+1,
+    status=?,finished_at=?,next_due_at=? WHERE id=? AND status='active' AND revision=? AND trigger_generation=? AND ${applicable}`)
+    .run(done ? "completed" : "active", done ? now : null, done ? null : next.due, watch.id, watch.revision, generation - 1);
+  if (changed.changes !== 1) throw new Error("Watch changed during trigger");
+  return enqueue_follow_up(db, watch.session_id, `${watch.id}:${generation}`, { kind: watch.kind, watch_ref: watch.id,
+    trigger_generation: generation, system_version_ref: watch.pinned_version_id, ...facts }, text, now);
+}
+
+function trigger_due_watches(db: DatabaseSync, now: number) {
+  const due = db.prepare(`SELECT * FROM watches w WHERE status='active' AND next_due_at<=? AND ${applicable}
+    ORDER BY next_due_at,id LIMIT 32`).all(now);
+  for (const row of due) {
+    const watch = watch_row.extend({ next_due_at: instant }).parse(row);
+    const due_at_ms = watch.next_due_at;
+    const time = new Date(due_at_ms).toISOString();
+    if (watch.kind === "discussion_timer") {
+      const { proposal_ref, purpose, time_zone } = JSON.parse(watch.intent_json);
+      trigger_watch(db, watch, now, `复议到期 ${time}（${time_zone}）\n${purpose}\n原提案 ${proposal_ref} 仍暂缓。`,
+        { proposal_ref, due_at_ms }, { kind: "complete" });
+    } else {
+      const { trigger, purpose, condition } = observation.parse(JSON.parse(watch.intent_json));
+      if (trigger.kind !== "review") throw new Error("Expected scheduled observation");
+      const interval = trigger.interval_ms;
+      const due = interval && due_at_ms + (Math.floor((now - due_at_ms) / interval) + 1) * interval;
+      trigger_watch(db, watch, now, `计划复查 ${time}\n${purpose}，请核对「${condition}」。没有取得新行情，条件是否成立未知。`,
+        { due_at_ms }, due && instant.safeParse(due).success ? { kind: "continue", due } : { kind: "complete" });
+    }
+  }
+}
+
+const invalid = `w.finished_at IS NULL AND NOT ${applicable}`;
+export const watch_operations = {
+  has_watch_work: define_operation("read", instant, (db, now) => !!db.prepare(`SELECT 1 FROM watches w
+    WHERE (status='active' AND next_due_at<=?) OR (${invalid}) LIMIT 1`).get(now)),
+  advance_watches: define_operation("write", z.undefined(), db => {
+    const now = Date.now();
+    const expired = db.prepare(`SELECT id,revision FROM watches w WHERE ${invalid} LIMIT 32`).all();
+    for (const row of expired) {
+      const { id, revision } = z.object({ id: z.uuid(), revision: z.int() }).parse(row);
+      const update = db.prepare(`UPDATE watches AS w SET status='cancelled',next_due_at=NULL,revision=revision+1,
+        finished_at=?,registration_json=json_set(registration_json,'$.detail','范围、版本或暂缓状态已失效')
+        WHERE id=? AND revision=? AND ${invalid}`).run(now, id, revision);
+      if (update.changes !== 1) throw new Error("Watch invalidation conflict");
+      dismiss_stale_events(db, id, now);
+    }
+    trigger_due_watches(db, now);
+    return null;
+  }),
+};
+
+export function list_follow_up(db: DatabaseSync, session_ref: string) {
+  return db.prepare(`SELECT e.id input_ref,e.seq,e.received_at received_at_ms,e.semantic_status,e.payload_json,
+    m.id message_ref,m.status delivery,json_extract(m.content_json,'$.text') text,m.created_at queued_at_ms
+    FROM conversation_scopes c JOIN inbox_events e ON c.id=e.scope_id JOIN outbox_messages m ON m.dedupe_key='follow:'||e.id
+    WHERE c.session_id=? AND e.source='core:follow' ORDER BY e.seq`).all(session_ref).map(({ payload_json, ...row }) =>
+      ({ ...row, event: JSON.parse(z.string().parse(payload_json)) }));
+}

@@ -222,6 +222,24 @@ export const outbox_operations = {
     if (!message) return false;
     if (message.scope_kind !== "session") return true;
     const key = z.string().parse(message.dedupe_key);
+    if (key.startsWith("follow:")) {
+      const origin = db.prepare(`SELECT json_extract(owner.principal_json,'$.id') user_id
+        FROM outbox_messages m JOIN conversation_scopes c ON c.id=m.scope_id
+        JOIN trading_sessions s ON s.id=c.session_id AND s.status='active' AND s.route_json=m.target_snapshot_json
+        JOIN trading_systems t ON t.id=s.system_id AND t.status='active'
+        JOIN inbox_events owner ON owner.scope_id=c.id AND owner.seq=1 AND owner.source=?
+        JOIN inbox_events e ON e.scope_id=c.id AND e.source='core:follow' AND e.id=?
+        LEFT JOIN watches w ON w.session_id=s.id AND w.id=json_extract(e.payload_json,'$.watch_ref')
+        WHERE m.id=? AND json_extract(owner.payload_json,'$.target')=m.target_snapshot_json
+          AND (json_extract(e.payload_json,'$.watch_ref') IS NULL OR (w.status IN ('active','completed')
+            AND w.trigger_generation>=json_extract(e.payload_json,'$.trigger_generation')
+            AND ((w.episode_id IS NULL AND w.pinned_version_id=s.default_version_id) OR EXISTS
+              (SELECT 1 FROM trading_episodes p WHERE p.id=w.episode_id AND p.status='ongoing' AND p.pinned_version_id=w.pinned_version_id))
+            AND (w.kind<>'discussion_timer' OR EXISTS (SELECT 1 FROM proposals p
+              WHERE p.id=json_extract(w.intent_json,'$.proposal_ref') AND p.status='deferred'))))`)
+        .get(claim.source, key.slice("follow:".length), claim.id);
+      return typeof origin?.user_id === "string" && claim.users.includes(origin.user_id);
+    }
     const prefix = key.startsWith(telegram_reply) ? telegram_reply : key.startsWith(telegram_pending) ? telegram_pending : null;
     return prefix === null || is_telegram_session_reply_current(db, claim, key.slice(prefix.length), prefix);
   }),

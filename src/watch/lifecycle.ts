@@ -77,6 +77,7 @@ export function apply_watch_command(db: DatabaseSync, input: SessionInput, comma
       AND kind=? AND revision=? AND finished_at IS NULL AND ${applicable}`)
       .run(status, input.now, args.reason, input.input_ref, args.watch_ref, input.session_ref, args.kind, args.expected_revision);
     if (changed.changes !== 1) return invalid();
+    dismiss_stale_events(db, args.watch_ref, input.now);
     if (status === "cancelled") return { state: status, watch_ref: args.watch_ref, revision: args.expected_revision + 1,
       text: `已取消 ${args.watch_ref}，其他安排不变。` };
   }
@@ -85,6 +86,12 @@ export function apply_watch_command(db: DatabaseSync, input: SessionInput, comma
   return { state: "registered", watch_ref, revision: 1, registration: "pending",
     ...("expected_revision" in args && { previous_watch_ref: args.watch_ref, previous_revision: args.expected_revision + 1 }),
     text: `观察 ${watch_ref} 待注册。用 /watches 查看结果。回放和定期复查不提供实时监测。` };
+}
+
+export function dismiss_stale_events(db: DatabaseSync, watch_ref: string, now: number) {
+  db.prepare(`UPDATE inbox_events SET semantic_status='processed',processed_at=?,processing_json='{"kind":"inapplicable"}'
+    WHERE source='core:follow' AND semantic_status='pending' AND run_id IS NULL
+      AND json_extract(payload_json,'$.watch_ref')=?`).run(now, watch_ref);
 }
 
 const pending = z.object({ watch_ref: z.uuid(), revision: z.int(), intent_json: z.string(), created_at: instant });

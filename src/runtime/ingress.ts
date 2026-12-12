@@ -14,7 +14,7 @@ const inbound_event = z.strictObject({
   kind: z.enum(["user_message", "user_callback", "watch", "order_update", "system"]),
   payload_json: z.string(),
 });
-const event_ref = identifier.brand<"EventRef">();
+export const event_ref = identifier.brand<"EventRef">();
 const receipt_row = z.object({ event_ref, seq: z.int().positive() });
 const record_request = z.strictObject({ authorization, event: inbound_event, received_at: z.int().nonnegative() });
 const receipt_request = z.strictObject({ authorization, source_event_id: identifier });
@@ -133,7 +133,7 @@ export const ingress_operations = {
   }),
 };
 
-function ensure_live_session_driver(db: DatabaseSync, scope_ref: string, event: EventRef, received_at: number): void {
+export function ensure_live_session_driver(db: DatabaseSync, scope_ref: string, event: EventRef, received_at: number): void {
   db.prepare(`INSERT INTO jobs (id, kind, scope_id, dedupe_key, payload_json, schema_version,
       status, available_at, max_attempts, created_at)
     VALUES (?, 'session_driver', ?, ?, '{}', 1, 'queued', ?, 1, ?)

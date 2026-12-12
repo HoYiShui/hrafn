@@ -32,6 +32,42 @@ async function setup_for_tests(t: TestContext) {
   return { ...f, core, post, session_ref, url, draft, db, watch };
 }
 
+test("core recovers an overdue timer and a review once without opening an order", async t => {
+  const f = await setup_for_tests(t);
+  const { db, post, draft, watch } = f;
+  const proposal_ref = await defer_for_tests(post);
+  const due_at_ms = Date.now() + 1200;
+  const display = await post({ kind: "discussion_timer", proposal_ref, time_zone: "UTC", due_at_ms, purpose: "复议原安排" });
+  const timer = await post(z.looseObject({}).parse(display.approve));
+  const review = { ...draft, trigger: { kind: "review", due_at_ms } };
+  const cancelled = z.uuid().parse((await post(register(review))).watch_ref);
+  const retained = z.uuid().parse((await post(register(review))).watch_ref);
+  await wait_for_for_tests(() => watch(cancelled)?.status === "active");
+  assert.equal((await post({ kind: "cancel_watch", args: { kind: "observation", watch_ref: cancelled,
+    expected_revision: 2, reason: "条件变化" } })).state, "cancelled");
+  f.core.child.kill("SIGKILL");
+  await f.core.finished;
+  await wait_for_for_tests(() => Date.now() > due_at_ms);
+  const resumed = await f.start();
+  const events = db.prepare(`SELECT json_extract(e.payload_json,'$.watch_ref') id, m.status,
+    json_extract(m.content_json,'$.text') text FROM inbox_events e JOIN outbox_messages m ON m.dedupe_key='follow:'||e.id
+    WHERE e.kind='watch' AND e.principal_json IS NULL`);
+  await wait_for_for_tests(() => events.all().length === 2);
+  assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE kind='session_driver' AND status='queued'").get()?.n, 1);
+  resumed.child.kill("SIGKILL");
+  await resumed.finished;
+  await f.start();
+  const trace = z.object({ follow_up: z.array(z.unknown()) }).parse(await (await f.api(f.url)).json());
+  assert.equal(trace.follow_up.length, 2);
+  assert.deepEqual(new Set(events.all().map(row => row.id)), new Set([retained, timer.watch_ref]));
+  for (const event of events.all()) {
+    assert.match(String(event.text), /分析暂停/);
+    assert.equal(watch(String(event.id))?.trigger_generation, 1);
+  }
+  assert.equal(watch(cancelled)?.trigger_generation, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+});
+
 const register = (draft: object) => ({ kind: "register_watch", args: { kind: "create", draft } });
 
 test("Session owns observation registration, revision, supersession and cancellation", async t => {

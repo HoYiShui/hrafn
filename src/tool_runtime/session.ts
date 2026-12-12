@@ -9,6 +9,7 @@ import { create_session, decision, demo_account, refuse_session_command, session
   type Session, type SessionInput, type SessionResult } from "../contracts/session.js";
 import { withdraw_session_text } from "../runtime/session-text.js";
 import { define_operation } from "../store/db-operation.js";
+import { watch_operations } from "../watch/events.js";
 import { apply_watch_command, registration_operations } from "../watch/lifecycle.js";
 import { account_read_operations } from "../trading/account-read.js";
 import { binding_identity, get_topic_binding_status, has_demo_account, list_closing_bindings, release_binding } from "../trading/bindings.js";
@@ -119,6 +120,7 @@ export const session_operations = {
   ...account_read_operations,
   ...fact_operations,
   ...registration_operations,
+  ...watch_operations,
   get_session_history,
   record_session_command: define_operation("write", request, (db, args) => {
     const { origin, operation, request_id, now } = args;
