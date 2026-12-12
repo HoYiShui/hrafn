@@ -47,7 +47,7 @@ mise exec -- pnpm start:agent
 mise exec -- pnpm start:reconciler
 ```
 
-`--help` 输出用途与骨架状态并以 0 退出。`--roles=` 接受 core、agent、reconciler 的任意非空、无重复组合；空值、未知角色、重复角色及其他参数均被拒绝。所有合法组合也会在启动任何角色前整体报 `bootstrap not implemented`，以 1 退出。`dev` 和 `start:*` 只是入口骨架，不会启动服务、读取配置、访问网络或创建数据库。
+`--help` 输出用途与骨架状态并以 0 退出。`--roles=` 接受 `core`、`agent` 和 `reconciler` 的任意非空、无重复组合。`dev` 和 `start:*` 先校验所选角色的配置。配置合法时，当前所有组合仍会在创建任何角色进程前整体报 `bootstrap not implemented`，以 1 退出。环境变量和子进程的约定见[角色启动配置](src/bootstrap/README.md#进程边界)。
 
 ## 当前目录
 

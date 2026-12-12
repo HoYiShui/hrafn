@@ -8,6 +8,12 @@
 | `agent` | 需要 `ANTHROPIC_API_KEY` 和 `LLM_MODEL`。可选 `ANTHROPIC_BASE_URL` 接受 HTTP 或 HTTPS。 |
 | `reconciler` | 可共享 `HYPERLIQUID_NETWORK` 和公开的 `HYPERLIQUID_ACCOUNT_ADDRESS`。若需查询 Backpack，成对设置 `RECONCILER_BACKPACK_API_KEY` 和 `RECONCILER_BACKPACK_API_SECRET`，使用单独授权的只读凭据。核对角色只能装配交易所查询能力。 |
 
-启动独立角色进程时，将 `build_role_env(role, source)` 的结果直接用作子进程的完整 `env`。角色白名单也用于解析配置。独立进程的环境中不会转发其他角色的应用变量、`NODE_OPTIONS` 或任意宿主变量。
+## 进程边界
 
-`main.ts` 当前只校验配置。`--help` 可独立运行。含未装配角色的选择整体以退出码 1 拒绝。三个入口目前均处于未装配状态。
+`pnpm dev` 和 `pnpm start:*` 通过 `main.ts` 进入可信配置分发者。分发者可以读取包含各角色凭据的宿主环境，只负责校验和启动。角色模块的加载和业务执行都在子进程内。
+
+分发者先校验所选角色的配置，再检查 `assembled.ts` 中的装配状态。任一项失败时，整个选择以退出码 1 拒绝，且不创建角色进程。当前三个角色都未装配。`--help` 可独立运行。
+
+所选角色全部就绪后，分发者通过 `spawn` 直接运行 Node，每个角色一个进程。`build_role_env(role, source)` 提供每个子进程完整的 `env`，只传递角色白名单内的环境变量。其他角色的凭据、`NODE_OPTIONS` 和任意宿主变量都不转发。命令行只包含启动所需的路径和角色名。
+
+`role-process.ts` 是内部子进程入口。它重新解析单个角色的配置，再加载所选角色模块并调用 `start_*`。05 装配 `core`、06 装配 `agent` 时，在相应的 `start_*` 中接入服务及其依赖，并在 `assembled.ts` 中登记已装配角色。通过 `pnpm` 入口启动角色，以经过分发者的校验和环境白名单。

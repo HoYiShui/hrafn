@@ -12,10 +12,10 @@
     "test": "pnpm run test:db && pnpm run test:bootstrap",
     "test:db": "node --import tsx --test tests/db/schema.test.ts tests/db/worker.test.ts",
     "test:bootstrap": "node --import tsx --test tests/contracts/*.test.ts",
-    "dev": "tsx src/bootstrap/main.ts",
-    "start:core": "tsx src/bootstrap/main.ts --roles=core",
-    "start:agent": "tsx src/bootstrap/main.ts --roles=agent",
-    "start:reconciler": "tsx src/bootstrap/main.ts --roles=reconciler",
+    "dev": "node --import tsx src/bootstrap/main.ts",
+    "start:core": "node --import tsx src/bootstrap/main.ts --roles=core",
+    "start:agent": "node --import tsx src/bootstrap/main.ts --roles=agent",
+    "start:reconciler": "node --import tsx src/bootstrap/main.ts --roles=reconciler",
     "check": "pnpm run typecheck && pnpm run test"
   },
   "devDependencies": {

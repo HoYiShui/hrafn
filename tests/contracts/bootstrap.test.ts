@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { copyFileSync, cpSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test, type TestContext } from "node:test";
 import { build_role_env, parse_role_config } from "../../src/bootstrap/config.js";
@@ -206,23 +207,113 @@ test("independent role processes receive only the allowlisted environment", () =
     assert.deepEqual(env, env_by_role[role]);
     const child = spawnSync(process.execPath, [
       "--import", import.meta.resolve("tsx"), "--input-type=module", "--eval",
-      `import { isDeepStrictEqual } from "node:util";
+      `import { readFileSync } from "node:fs";
+       import { isDeepStrictEqual } from "node:util";
        import { parse_role_config } from ${config_url};
-       const [, role, expected] = process.argv;
+       const [, role] = process.argv;
        const env = { ...process.env };
        if (process.platform === "darwin" && env.__CF_USER_TEXT_ENCODING !== "synthetic-parent-value") {
          delete env.__CF_USER_TEXT_ENCODING;
        }
-       const expected_env = JSON.parse(expected);
+       const expected_env = JSON.parse(readFileSync(0, "utf8"));
        const config = parse_role_config(role, env);
        const env_matches = isDeepStrictEqual(env, expected_env);
        const config_matches = config.kind === "ok" && (role === "core"
          ? config.value.kind === role : isDeepStrictEqual(config.value, { kind: role, ...expected_env }));
-       process.stdout.write(JSON.stringify({ env_matches, config_matches }));`, role, JSON.stringify(env_by_role[role]),
-    ], { env, encoding: "utf8", timeout: 5000 });
+       process.stdout.write(JSON.stringify({ env_matches, config_matches }));`, role,
+    ], { env, input: JSON.stringify(env_by_role[role]), encoding: "utf8", timeout: 5000 });
     assert.ifError(child.error);
     assert.equal(child.status, 0, child.stderr);
     assert.equal(child.stdout, JSON.stringify({ env_matches: true, config_matches: true }), role);
+  }
+});
+
+const probe_roles: readonly Role[] = ["agent", "reconciler"];
+const launcher_env = {
+  ...full_env,
+  UNRELATED_SECRET: "synthetic-unrelated",
+  __CF_USER_TEXT_ENCODING: "synthetic-parent-value",
+};
+
+function create_assembled_project_for_tests(t: TestContext): string {
+  const project = create_bootstrap_directory_for_tests(t);
+  const bootstrap = join(project, "src/bootstrap");
+  copyFileSync(fileURLToPath(new URL("../../package.json", import.meta.url)), join(project, "package.json"));
+  symlinkSync(fileURLToPath(new URL("../../node_modules", import.meta.url)), join(project, "node_modules"), "dir");
+  cpSync(fileURLToPath(new URL("../../src/bootstrap", import.meta.url)), bootstrap, { recursive: true });
+  writeFileSync(join(bootstrap, "assembled.ts"), `export const assembled_roles = new Set(${JSON.stringify(probe_roles)});`);
+  for (const role of probe_roles) {
+    writeFileSync(join(bootstrap, `${role}.ts`), `
+      import { isDeepStrictEqual } from "node:util";
+      export function start_${role}() {
+        const env = { ...process.env };
+        if (process.platform === "darwin" && env.__CF_USER_TEXT_ENCODING !== "synthetic-parent-value") {
+          delete env.__CF_USER_TEXT_ENCODING;
+        }
+        const expected = ${JSON.stringify(env_by_role[role])};
+        const argv = [...process.execArgv, ...process.argv];
+        const config_values = ${JSON.stringify(Object.values(launcher_env))};
+        process.stdout.write("role " + JSON.stringify({
+          role: ${JSON.stringify(role)}, parent: process.ppid,
+          allowed_env: isDeepStrictEqual(env, expected),
+          clean_argv: !config_values.some(value => argv.some(arg => arg.includes(value))),
+        }) + "\\n");
+      }
+    `);
+  }
+  return project;
+}
+
+function run_pnpm_bootstrap_for_tests(project: string, args: string[], env: NodeJS.ProcessEnv = launcher_env) {
+  const probe = `
+    import { resolve } from "node:path";
+    const entry = process.argv[1] && resolve(process.argv[1]);
+    if (entry === ${JSON.stringify(join(project, "src/bootstrap/main.ts"))}) {
+      const keys = ${JSON.stringify(Object.keys(env))};
+      process.stdout.write("dispatcher " + JSON.stringify({
+        pid: process.pid,
+        source_env: keys.every(key => Object.hasOwn(process.env, key)),
+      }) + "\\n");
+    }
+    if (entry === ${JSON.stringify(join(project, "src/bootstrap/role-process.ts"))}) {
+      throw new Error("role inherited the dispatcher preload");
+    }
+  `;
+  return spawnSync("pnpm", args, {
+    cwd: project,
+    env: { PATH: process.env.PATH, ...env, NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(probe)}` },
+    encoding: "utf8",
+    timeout: 10000,
+  });
+}
+
+for (const role of probe_roles) {
+  test(`pnpm start:${role} gives the downstream role only its own environment`, (t) => {
+    const project = create_assembled_project_for_tests(t);
+    const result = run_pnpm_bootstrap_for_tests(project, [`start:${role}`]);
+    assert.ifError(result.error);
+    const dispatcher = /^dispatcher {"pid":(\d+),"source_env":true}$/m.exec(result.stdout);
+    assert.ok(dispatcher, "the trusted dispatcher should see the full synthetic environment");
+    const expected = { role, parent: Number(dispatcher[1]), allowed_env: true, clean_argv: true };
+    assert.ok(result.stdout.split("\n").includes(`role ${JSON.stringify(expected)}`),
+      `expected an isolated ${role} child of the dispatcher\n${result.stdout}${result.stderr}`);
+    assert.equal(result.status, 0, result.stderr);
+  });
+}
+
+test("pnpm dev rejects the whole selection before spawning roles if a later role fails preflight", (t) => {
+  const project = create_assembled_project_for_tests(t);
+  const cases: readonly [string, NodeJS.ProcessEnv, string][] = [
+    ["agent,core", launcher_env, "bootstrap not implemented: agent,core"],
+    ["agent,reconciler", { ...launcher_env, RECONCILER_BACKPACK_API_SECRET: "" },
+      "reconciler: RECONCILER_BACKPACK_API_SECRET: missing configuration"],
+  ];
+  for (const [selection, env, error] of cases) {
+    const result = run_pnpm_bootstrap_for_tests(project, ["dev", `--roles=${selection}`], env);
+    assert.ifError(result.error);
+    assert.equal(result.status, 1);
+    assert.ok(result.stderr.split("\n").includes(error), result.stderr);
+    assert.doesNotMatch(result.stdout, /^role /m);
   }
 });
 

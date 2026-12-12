@@ -1,5 +1,8 @@
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import type { ParseError } from "../contracts/protocols.js";
-import { parse_role_config } from "./config.js";
+import { assembled_roles } from "./assembled.js";
+import { build_role_env, parse_role_config } from "./config.js";
 import { parse_bootstrap_options, type Role } from "./options.js";
 
 const usage = `Usage: pnpm dev --help
@@ -14,12 +17,38 @@ function format_parse_error(error: ParseError): string {
   return [...error.path, error.reason].join(": ");
 }
 
-function get_bootstrap_failure(roles: readonly Role[]): string {
+function get_bootstrap_failure(roles: readonly Role[], source: Readonly<NodeJS.ProcessEnv>): string | undefined {
   for (const role of roles) {
-    const config = parse_role_config(role, process.env);
+    const config = parse_role_config(role, source);
     if (config.kind === "error") return `${role}: ${format_parse_error(config.error)}`;
   }
-  return `bootstrap not implemented: ${roles.join(",")}`;
+  if (roles.some((role) => !assembled_roles.has(role))) {
+    return `bootstrap not implemented: ${roles.join(",")}`;
+  }
+}
+
+function start_role_processes(roles: readonly Role[], source: Readonly<NodeJS.ProcessEnv>): void {
+  const entry = fileURLToPath(new URL("./role-process.ts", import.meta.url));
+  const loader = import.meta.resolve("tsx");
+  const children = roles.map((role) => {
+    const child = spawn(process.execPath, ["--import", loader, entry, `--roles=${role}`], {
+      env: build_role_env(role, source),
+      shell: false,
+      stdio: "inherit",
+    });
+    child.on("error", () => process.stderr.write(`could not run role process: ${role}\n`));
+    return child;
+  });
+
+  for (const child of children) {
+    child.once("close", (status) => {
+      if (status === 0 || process.exitCode !== undefined) return;
+      process.exitCode = status ?? 1;
+      for (const sibling of children) {
+        if (sibling !== child) sibling.kill();
+      }
+    });
+  }
 }
 
 function run_bootstrap(): void {
@@ -33,8 +62,14 @@ function run_bootstrap(): void {
     process.stdout.write(usage);
     return;
   }
-  process.stderr.write(`${get_bootstrap_failure(parsed.value.roles)}\n`);
-  process.exitCode = 1;
+  const { roles } = parsed.value;
+  const failure = get_bootstrap_failure(roles, process.env);
+  if (failure !== undefined) {
+    process.stderr.write(`${failure}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  start_role_processes(roles, process.env);
 }
 
 run_bootstrap();
