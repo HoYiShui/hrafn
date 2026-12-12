@@ -32,15 +32,17 @@ jq -nc --arg ref "$ref09" '{kind:"discuss",follow_up_ref:$ref,text:"等下一次
 session09 | jq '{watches,follow_up,records:.context.records,links:.context.links}'
 ```
 
-`hrafn session <session_ref>` 读取全量历史。响应体超过 1 MiB 时，CLI 退出码为 `11`，错误码为 `API_UNAVAILABLE`。core 仍可通过已鉴权的 `GET /v1/sessions/<session_ref>` 返回完整 JSON。Session 历史分页另行交付。使用下方回放说明中的 HTTP 入口读取较长历史。
+`hrafn session <session_ref>` 读取全量历史。长会话请按下文分页读取。
 
 `follow_up` 保留触发依据、原文和投递状态。HTTP 的 `sent` 表示可从 API 读取。Telegram 的 `sent` 表示已收到渠道成功回执。`discussed` 表示已保存本次观点。后台 Job 只读取授权的讨论记录和修订，另行保存 Memory 与来源边。未来分支不会自动增加观察。最后一次领取的租约过期后，耗尽次数的 Job 进入 `dead_letter`，后续讨论可继续整理。
 
 ## 在 Topic 操作
 
-在原 Topic 发送 `/watches` 查看系统版本和最近 8 项。用 `/watch ` 加一行命令 JSON 提交观察、复议草案、证据或讨论。使用这个 Topic 自己的 Session 和版本编号。回复固定提醒时，把消息末尾的 `<回复>` 换成正文，保留 `/discuss` 和提醒编号。独立观点用 `/discuss 正文`。只发编号会收到格式提示，原提醒仍待处理。
+在原 Topic 发送 `/watches` 查看系统版本和最近 8 项。用 `/watch ` 加一行命令 JSON 提交观察、复议草案、证据或讨论。使用这个 Topic 自己的 Session 和版本编号。需要模型分析时，在本话题对机器人已发送的固定提醒点“回复”，直接输入问题。[普通对话与恢复](SESSION_CONVERSATION.md)
 
-`/discuss` 由 core 按结构化命令保存。它可以引用本 Session 的固定提醒。通过 HTTP 提交 `kind: discuss` 或通过 `/watch` 提交命令 JSON 时，可同时填写 `branches`。普通 Session 自由文本只进入持久 Inbox，保持待处理，仍可能阻止确认。结构化讨论不会消费已有自由文本，也不会启动 Session 模型。自由文本的模型消费由 09b 单独交付。
+只想保存观点或 agent 离线时，把提醒末尾的 `<回复>` 换成正文，保留 `/discuss` 和提醒编号。独立观点用 `/discuss 正文`。只发编号会收到格式提示，原提醒仍待处理。
+
+`/discuss` 由 core 按结构化命令保存。它可以引用本 Session 的固定提醒。通过 HTTP 提交 `kind: discuss` 或通过 `/watch` 提交命令 JSON 时，可同时填写 `branches`。结构化讨论不调用模型，也不会解除已有普通文本对确认的限制。
 
 | 操作 | 命令与条件 |
 | --- | --- |
@@ -63,5 +65,28 @@ Telegram 遇到限流后，core 在再次发送前核对原 Topic、发送权限
 ## 核对证据和历史
 
 `record_evidence` 保存来源、事件时间、发布时间、取得时间、市场口径和核实限制。未知时间要写原因。观察草案的 `basis` 引用本 Session 的 `record_ref` 和 `revision`。更正用 `correction.kind = replace` 和 `expected_revision` 追加后继记录。独立反证用 `counterevidence` 和 `against` 追加 `contradicts` 关联。两者都保留原文。core 根据已存依赖选择仍适用的观察，按 Session 汇总提醒。
+
+### 分页读取长会话
+
+```sh
+mise exec -- pnpm --silent hrafn session "$session_ref" --limit 50 > page.json
+if cursor=$(jq -er '.next_cursor // empty' page.json); then
+  mise exec -- pnpm --silent hrafn session "$session_ref" --limit 50 --cursor "$cursor"
+fi
+```
+
+先处理当前页。若 `next_cursor` 为 `null`，读取已结束。否则保存当前页与游标，继续用同一个 Session 引用请求下一页。请求失败时，可以用原游标重试同一页。`--limit` 接受 1 至 100，是一页所有集合的记录数上限。CLI 的 1 MiB 字节限制可能让页面提前结束。
+
+分页响应保留 `versions`、`bindings`、`events`、`watches`、`context.records`、`context.links` 和 `follow_up`。每个集合按原顺序追加到结果中。所有页面都包含 Session 和系统信息。首请求确定各集合的读取上界。后续提交的记录从新一轮读取开始可见。每页独立读取当时已提交的内容，所以状态、系统信息及旧证据的 `successor_ref` 可能变化。省略 `--cursor` 开始新一轮，获取新追加的更正和来源。游标绑定原 Session。core 使用原数据库和同一 API 凭据重启后，仍可接续。恢复备份、替换数据库或轮换 API 凭据后，请从第一页重新读取。
+
+| CLI 错误 | 退出码 | 恢复方式 |
+| --- | --- | --- |
+| `RESPONSE_TOO_LARGE` | `12` | 用 `session <ref> --limit 50` 开始分页。 |
+| `SESSION_HISTORY_ITEM_TOO_LARGE` | `12` | 当前限制下，首条记录无法作为可接续页或末页返回。保留原游标，尝试增大 `--limit` 至多 100。也可用已鉴权的 HTTP 全量 GET 将响应流式保存到文件。 |
+| `INVALID_CURSOR` | `2` | 核对 Session 引用，或省略游标重新读取。 |
+| `INVALID_ARGUMENTS` 或 `INVALID_QUERY` | `2` | 检查参数。游标必须与 `--limit` 一起提供。 |
+| `NOT_FOUND` | `9` | 核对 Session 引用。 |
+
+HTTP 分页使用 `GET /v1/sessions/<session_ref>?limit=50`，后续追加经 URL 编码的 `&cursor=<cursor>`。省略查询参数可继续使用原全量 HTTP 路径。
 
 命令格式见 [Watch](../src/contracts/watch.ts)、[证据和讨论](../src/contracts/evidence.ts) 与 [Session](../src/contracts/session.ts)。[09 回放记录](../tests/scenarios/README.md#09-持续跟进) 给出本机重放命令、已完成的 Telegram 客户端退出联调，以及仍待用户评阅的事项。

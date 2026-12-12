@@ -59,7 +59,7 @@ printf '%s\n' "$clear07" | jq .
 
 ## 放弃一条误发文本
 
-普通消息会留在 Inbox。当前 agent 只处理 General 对话。Session 的前序文本会阻止确认，重启或换一份展示也不会跳过。以下演练可选，接在展示解绑之后运行。
+本例只运行 core，让误发文本留在 Inbox，演示它如何阻止确认。展示解绑后可接着运行。若已启动 agent，先查[对话结果与恢复方式](SESSION_CONVERSATION.md#看结果决定下一步)。
 
 ```sh
 mistake07=$(post07 stray "messages?scope=session:$sid" '{"text":"我选 demo-open"}')
@@ -69,7 +69,7 @@ blocked07=$(post07 blocked "$path07" "$choice07")
 printf '%s\n' "$blocked07" | jq '{state,reason,pending_input_ref,text}'
 ```
 
-确认 `reason` 为 `pending_text`。把 `pending_input_ref` 与误发消息回执的 `event_ref` 对照。找不到原收件回执时，用 `mise exec -- pnpm --silent hrafn receipt --scope "session:$sid" --request-id stray` 查回 `event_ref`。只有当前最早的待处理文本可由本人放弃时，拒绝回执才包含 `pending_input_ref`。
+确认 `reason` 为 `pending_text`。把 `pending_input_ref` 与误发消息回执的 `event_ref` 对照。找不到原收件回执时，用 `mise exec -- pnpm --silent hrafn receipt --scope "session:$sid" --request-id stray` 查回 `event_ref`。仅当本人能放弃或结束最早的待处理文本时，拒绝回执才提供 `pending_input_ref`。
 
 仅在核实该条确属误发时，向 `POST /v1/sessions/<session_ref>` 提交 `{"kind":"withdraw_text","input_ref":"<event_ref>"}`。用新的 `Idempotency-Key`。HTTP 身份沿用鉴权后的单一 `api-operator`，不能区分共用同一令牌的个人。HTTP 无权代替 Topic 发送者放弃文本。
 
@@ -81,7 +81,7 @@ post07 blocked "$path07" "$choice07" | jq -e 'select(.reason == "pending_text")'
 mise exec -- pnpm --silent hrafn inspect --db "$stage/demo.sqlite" --scope "$(printf '%s' "$mistake07" | jq -er .scope_ref)" | jq .jobs.counts
 ```
 
-`withdrawn` 只放弃指定的文本。Inbox 保留原文和放弃记录。重投 `blocked` 返回原拒绝。没有其他待处理输入时，core 会完成空闲的 `session_driver`，示例中的 `queued` 为 0。已认领的任务由原 Run 收尾。其他待处理文本仍会阻止确认。尝试放弃已纳入 Run 或关联澄清的输入会返回 `not_withdrawable`。
+`withdrawn` 只放弃指定的文本。Inbox 保留原文和放弃记录。重投 `blocked` 返回原拒绝。没有其他待处理输入时，core 会完成空闲的 `session_driver`，示例中的 `queued` 为 0。已认领的任务由原 Run 收尾。其他待处理文本仍会阻止确认。正在处理或关联澄清的文本不能放弃。失败后按原请求的 `notice` 操作。
 
 ## 显式解绑与查询历史
 
@@ -102,7 +102,7 @@ curl --noproxy '*' -fsS -H "Authorization: Bearer $API_AUTH_TOKEN" "$base/$path0
 
 `/system {"trading_logic":"趋势回撤","entry_exit_conditions":"观察回撤","position_management":"分批"}` 展示系统，`/bind demo-open` 展示绑定，`/unbind <binding_ref>` 展示解绑。分别点击确认、拒绝或暂缓。仅接受本 Topic 中原展示的按钮。General 没有确认权。
 
-误发普通文本后，原发送者可在原 Topic 发送收件提示里的 `/withdraw <input_ref>`。旧消息没有提示时，发起展示并点击确认。如果最早的待处理文本可由本人放弃，拒绝消息会给出该条命令。核实输入后再发送。收到 `已放弃` 后，核对展示，再次点击确认。另一名白名单用户不能代为放弃。`/withdraw all` 无效。重投旧点击保留原拒绝。
+误发普通文本后，若提示给出 `/withdraw <input_ref>`，原发送者核实后可在原 Topic 发送该命令。另一名白名单用户不能代为放弃。`/withdraw all` 无效。若提示已有记录，先[核对结果再结束讨论](SESSION_CONVERSATION.md#处理被拒绝的确认)。处理完毕后，核对展示，再次点击确认。重投旧点击保留原拒绝。
 
 ### 找回绑定并解绑
 
@@ -128,7 +128,7 @@ core    解除 demo-open 第 1 代绑定 <ref>。
 core    已释放 demo-open 第 1 代绑定 <ref>。持仓和挂单保留，重新绑定需要另行确认。
 ```
 
-旧版本已将裸 `/unbind` 记为普通文本时，升级保留该输入。如果它阻止确认，原发送者核实后用 `/withdraw <input_ref>` 单独放弃，再核对展示并确认。查询不会替用户放弃历史输入。
+旧版本已将裸 `/unbind` 记为普通文本时，升级保留该输入。如果它阻止确认，原发送者按提示处理，再核对展示并确认。查询不会替用户放弃历史输入。
 
 ## 运行边界和复测
 
@@ -139,7 +139,7 @@ core    已释放 demo-open 第 1 代绑定 <ref>。持仓和挂单保留，重�
 - core 首发和重试 Session 用户回执前，按原 Inbox 核对当前机器人、用户白名单、聊天白名单、Session 和 Topic 路由。检查覆盖创建、重复创建、提案展示、拒绝、待处理文本提示和绑定状态。修改白名单后，重启 core 加载新配置。撤权、换机器人或迁移路由后，尚未发送的旧回执会停止投递。身份或路由检查失败时，core 将投递标为 `cancelled`，保留原输入、决定、正文和目标。已授权的查询仍可查回原命令回执。[Outbox 发送前检查](../src/delivery/outbox-store.ts)
 - `active` 和 `closing` 回执要求当前绑定的编号、代次及状态与原回执一致。未绑定回执要求 Session 仍无账户占用。解绑完成通知记录已经发生的释放，允许在重新绑定后继续投递，并按目标聊天白名单检查。[绑定状态及释放回执](../src/trading/bindings.ts)
 - [投递循环](../src/delivery/outbox-worker.ts) 不跨网络持有事务。最后一次检查后，已经发出的请求无法撤回。`sendMessage` 结果为 `response_lost` 时保留未知状态，不自动重发。新查询不会改写原送达结果。
-- 当前 agent 只处理 General 模型对话。Session 自然语言解析、真实 Telegram 投递、公网运行和用户体验仍待验收。08 接入真实账户观察，10 和 11 验证具体交易确认、发送资格、在途交易、重试和未决回执归并。强杀实验覆盖进程退出后的恢复，断电恢复未测试。
+- 07 的本机实测未覆盖 Session 模型对话、真实 Telegram 投递、公网运行或用户体验。[09b 对话手册](SESSION_CONVERSATION.md)说明普通文本的处理方式。08 接入真实账户观察，10 和 11 验证具体交易确认、发送资格、在途交易、重试和未决回执归并。强杀实验覆盖进程退出后的恢复，断电恢复未测试。
 
 ```sh
 mise exec -- pnpm test:bindings
@@ -172,7 +172,7 @@ mise exec -- node --import tsx --test --test-reporter=tap \
 | 恢复场景 | 实测结果 |
 | --- | --- |
 | HTTP 和 Topic | HTTP 提示给出输入编号，Topic 提示包含 `/withdraw <input_ref>`。重启后可查回原拒绝，新确认可完成绑定或解绑。 |
-| [输入保护](../src/runtime/session-text.ts) | 放弃一条后，剩余待处理文本继续阻止确认。跨人、跨来源、跨会话、General、已纳入 Run 或关联澄清的放弃请求均被拒绝。 |
+| [输入保护](../src/runtime/session-text.ts) | 放弃一条后，剩余待处理文本继续阻止确认。07 回放中的跨人、跨来源、跨会话、General、已纳入 Run 或关联澄清的放弃请求均被拒绝。 |
 | 唤醒清理 | 仍有待处理输入时 `queued=1`。最后一条放弃后 `scan_ready_scopes` 不再返回该 scope，CLI `inspect` 显示 `queued=0`。已认领时保留 `running=1`，由原 Run 收尾。 |
 
 新增的重复创建回归在 `8d220cc` 上先失败。轮询进入 `offset=3` 时，原 Session 缺少第二条 `/session` 的 Inbox 记录。修复后同一用例连续通过五轮。每轮验证第二条命令和原 Topic 的回复均已落库，原 Session 的名称和路由保留，绑定与确认决定均为 0。重启重投不增加收件或回复，另一 Topic 可创建独立 Session。[重复创建回归](../tests/scenarios/session-telegram.test.ts)

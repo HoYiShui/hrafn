@@ -6,7 +6,7 @@ import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol
 import { record_discussion, memory_operations } from "../context/discussion.js";
 import { record_evidence } from "../context/evidence.js";
 import { fact_operations } from "../context/facts.js";
-import { get_session_history } from "../context/session.js";
+import { get_session_history, get_session_history_page } from "../context/session.js";
 import { create_session, decision, demo_account, refuse_session_command, session_command, session_confirmation,
   type Session, type SessionInput, type SessionResult } from "../contracts/session.js";
 import { mark_scope, mark_signal } from "../contracts/watch.js";
@@ -142,6 +142,7 @@ export const session_operations = {
   ...watch_operations,
   ...memory_operations,
   get_session_history,
+  get_session_history_page,
   record_session_command: define_operation("write", request, (db, args) => {
     const { origin, operation, request_id, now } = args;
     const source = origin.channel === "http" ? "http" : origin.source;

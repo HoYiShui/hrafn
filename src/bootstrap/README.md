@@ -18,6 +18,8 @@
 
 运行 `mise exec -- pnpm dev --roles=core,agent` 启动两个子进程。也可分别运行 `pnpm start:core` 和 `pnpm start:agent`。`main.ts` 在创建进程前校验全部选定角色。包含 reconciler 的选择整体退出。
 
+General 和 [Session 对话](../../docs/SESSION_CONVERSATION.md)都需要 core 和 agent。只启动 core 时仍能收件、发送固定提醒和保存 `/discuss`。普通文本等 agent 纳入 Run 后才能查到模型处理进度。恢复时让两个角色使用原库，按原请求 ID 查结果。
+
 两个角色共享 `HRAFN_DB_PATH`、`TOOL_RUNTIME_PORT` 和 `TOOL_RUNTIME_TOKEN`。core 单独运行时可同时省略后两项以禁用工具服务。工具端口与令牌须和外部 API 分开。只有 core 接收 API 与 Telegram 配置。
 
 只有 agent 接收 `ANTHROPIC_API_KEY` 和 `LLM_MODEL`，两项都必填。`LLM_TIMEOUT_MS` 默认 30000，范围为 1 至 300000 毫秒。`ANTHROPIC_BASE_URL` 可选。离线测试必须指向本机回放服务，见 [General 联调](../../README.md#联调-general-对话)。
