@@ -171,6 +171,21 @@ test("a ready Session gets a turn ahead of repeated claims whose access times ou
   t.diagnostic(`eight stalled scopes probed, healthy scope dispatched before four reclaims filled the worker slots`);
 });
 
+test("four Sessions with stalled access yield to late General", async t => {
+  const app = await setup_scheduling_for_tests(t, () => "timeout");
+  const sessions = await Promise.all(Array.from({ length: 4 }, (_, i) => app.send_session(`session-${i}`)));
+  await app.start_agent();
+  await wait_for_for_tests(() => new Set(app.attempts.map(attempt => attempt.scope.scope_ref)).size === sessions.length);
+  const general = await app.send("late-general");
+  await wait_for_for_tests(() => app.get_run(general.scope_ref)?.status === "succeeded");
+
+  assert.equal(app.requests.length, 1);
+  assert.ok(app.requests[0]?.includes(general.event_ref));
+  for (const { event_ref } of sessions) {
+    assert.deepEqual({ ...app.state(event_ref) }, { semantic_status: "pending", run_id: null });
+  }
+});
+
 test("renewal errors yield the slot after authorization and leave the input recoverable", { timeout: 15_000 }, async t => {
   const app = await setup_scheduling_for_tests(t, () => undefined);
   await app.start_agent();

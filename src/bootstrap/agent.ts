@@ -15,12 +15,14 @@ type AgentConfig = Extract<RoleConfig, { kind: "agent" }>;
 const tool_timeout_ms = 4000;
 const busy_timeout_ms = 1000;
 
+class CoreAccessUnavailable extends Error {}
+
 function create_stepper(db: Database, config: AgentConfig, path: string, signal: AbortSignal) {
   const send = create_messages_client(config);
-  function post_to_core(path: "/v1/tools" | "/v1/general/access" | "/v1/session/access", request: object) {
+  function post_to_core(path: "/v1/tools" | "/v1/general/access" | "/v1/session/access", request: object, timeout_ms = tool_timeout_ms) {
     return fetch(`http://${loopback}:${config.TOOL_RUNTIME_PORT}${path}`, {
       method: "POST", headers: { authorization: `Bearer ${config.TOOL_RUNTIME_TOKEN}`, "content-type": "application/json" },
-      body: JSON.stringify(request), redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(tool_timeout_ms)]),
+      body: JSON.stringify(request), redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(timeout_ms)]),
     });
   }
   async function request_model(can_dispatch: () => boolean, claim: RunClaim, step: ModelStep) {
@@ -31,11 +33,15 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
     if (retry) throw new Error("Model request interrupted");
     return null;
   }
-  return async function authorize_step({ scope, run_ref, claim_generation }: RunClaim): Promise<RunStepper> {
-    const response = await post_to_core(`/v1/${scope.kind}/access`, { scope, run_ref, claim_generation });
+  return async function authorize_step({ scope, run_ref, claim_generation }: RunClaim, timeout_ms = tool_timeout_ms) {
+    const response = await post_to_core(`/v1/${scope.kind}/access`, { scope, run_ref, claim_generation }, timeout_ms).catch((error: unknown) => {
+      if (error instanceof TypeError) throw new CoreAccessUnavailable("Model access fetch failed", { cause: error });
+      throw error;
+    });
     if (!response.ok) {
       await response.body?.cancel();
-      throw new Error("Model access unavailable");
+      if (response.status === 503) throw new CoreAccessUnavailable("Model access unavailable");
+      throw new Error("Model access rejected");
     }
     const schema = scope.kind === "session" ? session_access_response : general_access_response;
     const { core_instance, ...access } = schema.parse(await response.json());
@@ -43,7 +49,7 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
       throw new Error("Access does not match the Run claim");
     }
     const can_dispatch = () => is_core_instance_live(path, core_instance);
-    if (!can_dispatch()) throw new Error("Model access expired");
+    if (!can_dispatch()) throw new CoreAccessUnavailable("Model access expired");
     const dispatch = request_model.bind(null, can_dispatch);
     return {
       ...(scope.kind === "general" && { batch_size: 1 }), model: { provider: "anthropic", model: config.LLM_MODEL, access },
@@ -84,7 +90,7 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
           }
         }
       },
-    };
+    } satisfies RunStepper;
   };
 }
 
@@ -96,12 +102,19 @@ async function run_conversations(db: Database, config: AgentConfig, path: string
   async function consume(claim: RunClaim) {
     let delay = 500;
     let retried_access = false;
+    let general_access_granted = false;
     while (!signal.aborted) {
-      const stepper = await authorize_step(claim).catch(() => null);
-      if (!stepper) {
-        // A brief retry handles a core restart. The original lease still bounds recovery.
+      const remaining_ms = claim.lease_expires_at_ms - Date.now();
+      if (remaining_ms <= 0) break;
+      let stepper;
+      try {
+        const timeout_ms = general_access_granted ? Math.min(tool_timeout_ms, remaining_ms) : tool_timeout_ms;
+        stepper = await authorize_step(claim, timeout_ms);
+      } catch (error) {
         const retry_delay = 500;
-        if (retried_access || signal.aborted || Date.now() + retry_delay + tool_timeout_ms >= claim.lease_expires_at_ms) break;
+        const recovering = general_access_granted && error instanceof CoreAccessUnavailable;
+        const required_ms = retry_delay + (recovering ? 0 : tool_timeout_ms);
+        if ((!recovering && retried_access) || signal.aborted || Date.now() + required_ms >= claim.lease_expires_at_ms) break;
         retried_access = true;
         await setTimeout(retry_delay, undefined, { signal }).catch(() => {});
         continue;
@@ -109,6 +122,7 @@ async function run_conversations(db: Database, config: AgentConfig, path: string
       const renewed = await db.execute("renew_run_claim", { claim, lease_ms }, signal).catch(() => null);
       if (!renewed) break;
       claim = renewed;
+      general_access_granted = stepper.model.access.kind === "general_access" && stepper.model.access.allowed;
       retried_access = false;
       try {
         const outcome = await advance_run(db, claim, stepper);
