@@ -1,6 +1,6 @@
 # Hrafn 调试 CLI 功能地图
 
-在工作树根目录按[验证入口](../SKILL.md)启动。默认 `verify` 覆盖下表的命令。执行计数通过默认 `pnpm test` 验证。
+在工作树根目录按[验证入口](../SKILL.md)启动。默认 `verify` 覆盖下表的命令和后续专项。
 
 | 命令 | 用户能确认什么 |
 | --- | --- |
@@ -18,3 +18,5 @@
 [Session 自由对话](session-conversation.md)串起 `send`、`receipt`、`result` 和 `session`，覆盖普通文本的收件、回复与失败恢复。
 
 [订单展示与选择](order-proposals.md)使用 `session --view` 核对展示，通过 `session --request-id` 批准指定项，并验证待办与拒绝结果在重启后仍可查回。
+
+[模拟执行与独立核对](simulated-execution.md)使用 `inspect --execution` 查看执行计数，并比对模拟器的原始接收、订单、成交和数据库事实。

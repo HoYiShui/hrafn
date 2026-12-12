@@ -20,7 +20,7 @@
 
 - **检查快照边界。** 运行 `verify inspect`，复用 [CLI 测试](../../../../tests/cli/inspect.test.ts)。测试核对已提交记录可见、未提交记录不可见、数据库和两份 WAL sidecar 的内容及时间戳不变。缺失库退出 3，未知版本退出 6，无法安全取快照退出 4。
 
-- **核对执行计数。** 运行 `mise exec -- pnpm test:cli`，或用 `mise exec -- node --import tsx --test tests/cli/inspect-execution.test.ts` 单独运行[执行统计测试](../../../../tests/cli/inspect-execution.test.ts)。测试在同一合成库中交叉核对两个 Session scope、General 和全库的计数，检查已提交 WAL、未提交行、来源文件不变和脱敏错误。这个测试通过默认 `pnpm test` 运行。`verify inspect` 保留原有的 14 个快照用例。
+- **核对执行计数。** 运行默认 `verify` 或 `verify simulated-execution`。两者都检查活跃 core 的空库，并回放两个 [执行统计测试](../../../../tests/cli/inspect-execution.test.ts)。回放核对两个 Session scope、General 和全库的计数，检查已提交 WAL、未提交行、源文件不变和脱敏错误。见[模拟执行专项](simulated-execution.md#运行专项)。
 
 ## Gotchas
 

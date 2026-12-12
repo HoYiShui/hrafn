@@ -53,6 +53,8 @@ const mark_tests = [
 ];
 const core_fixture = "tests/scenarios/core-fixture.ts";
 const telegram_fixtures = [core_fixture, "tests/scenarios/telegram-fixture.ts"];
+const simulator_fixtures = [core_fixture, ...["fixture", "client", "protocol", "ledger", "server"]
+  .map((file) => `tests/scenarios/simulator/${file}.ts`)];
 const committed_receipt = z.strictObject({
   event_ref: z.uuid(), scope_ref: z.string().min(1).max(256).regex(/\S/), seq: z.literal(1),
 });
@@ -194,7 +196,8 @@ async function assert_port_closed(port) {
   });
 }
 
-async function verify_core(dir, { drive = false, drive_session = false, conversation = false, orders = false, pin = false } = {}) {
+async function verify_core(dir, { drive = false, drive_session = false, conversation = false, orders = false,
+  pin = false, execution = false } = {}) {
   const port = await reserve_port_for_tests();
   const tool_port = conversation ? await reserve_port_for_tests() : undefined;
   assert.notEqual(tool_port, port);
@@ -243,6 +246,17 @@ async function verify_core(dir, { drive = false, drive_session = false, conversa
     await cli(["health"], { auth: "", exit: 7, code: "API_CONFIG" });
     await cli(["health"], { auth: wrong_token, exit: 8, code: "UNAUTHORIZED" });
     console.log("health exit=0 core=ready telegram=disabled outbox=0 missing_token_exit=7 wrong_token_exit=8");
+    if (execution) {
+      const snapshot = await run_cli(["inspect", "--execution", "--db", db], { env: local_env, private_values });
+      assert.partialDeepStrictEqual(snapshot, {
+        schema_version: 1,
+        execution: {
+          jobs: { submit_order: { total: 0 }, reconcile_order: { total: 0 } },
+          order_attempts: { total: 0 }, orders: { total: 0 }, fills: { total: 0 },
+        },
+      });
+      console.log("inspect --execution exit=0 fresh_db submit_jobs=0 reconcile_jobs=0 attempts=0 orders=0 fills=0");
+    }
     if (drive_session) {
       await verify_session(cli, db);
       return;
@@ -401,7 +415,7 @@ async function verify_mark_at(dir) {
 }
 
 async function run_replay(dir, {
-  name, suite, fixtures = [], expected, filter = false, timeout_ms,
+  name, suite, fixtures = [], expected, subtests = [], filter = false, timeout_ms,
 }) {
   // Fixtures create scratch beside their source files. Copy them into this run's workspace.
   const workspace = join(dir, name);
@@ -430,14 +444,17 @@ async function run_replay(dir, {
   assert.equal(result.status, 0);
   assert.equal(result.signal, null);
   for (const [field, count] of Object.entries({
-    tests: expected.length, pass: expected.length, fail: 0, cancelled: 0, skipped: 0, todo: 0,
+    tests: expected.length + subtests.length, pass: expected.length + subtests.length,
+    fail: 0, cancelled: 0, skipped: 0, todo: 0,
   })) {
     assert.match(result.stdout, new RegExp(`^# ${field} ${count}$`, "m"));
   }
   const passed = [...result.stdout.matchAll(/^ok \d+ - (.+)$/gm)].map(([, title]) => title);
+  const passed_subtests = [...result.stdout.matchAll(/^ {4}ok \d+ - (.+)$/gm)].map(([, title]) => title);
   assert.deepEqual(passed.sort(), [...expected].sort());
+  assert.deepEqual(passed_subtests.sort(), [...subtests].sort());
   assert.deepEqual(fixture_entries(), before);
-  console.log(`${name} replay_pass=${passed.length} skipped=0 cancelled=0 cleanup=ok`);
+  console.log(`${name} replay_pass=${passed.length + passed_subtests.length} skipped=0 cancelled=0 cleanup=ok`);
 }
 
 const replays = [
@@ -460,10 +477,22 @@ const replays = [
     fixtures: [core_fixture, "tests/contracts/facts-core.ts"], expected: facts_tests, timeout_ms: 45_000 },
   { name: "mark-at", suite: "tests/contracts/mark.test.ts", fixtures: [core_fixture, "tests/contracts/mark-replay.json"],
     expected: mark_tests, timeout_ms: 25_000 },
+  { name: "inspect-execution", mode: "simulated-execution", suite: "tests/cli/inspect-execution.test.ts", expected: [
+    "inspect execution counts committed rows by ConversationScope with a live WAL",
+    "inspect execution fails with redacted errors and preserves the source files",
+  ], timeout_ms: 30_000 },
+  { name: "simulated-execution", suite: "tests/scenarios/simulated-execution.test.ts", fixtures: simulator_fixtures, expected: [
+    "recover lost submission replies with core stopped and check no resend across restarts",
+    "requires separate simulator capabilities and leaves execution disabled without a sender",
+    "unbind an in-flight sender and reconcile late acceptance to its original Session and binding",
+    "reconcile partial_fill without replacing the parent order",
+    "reconcile fail_protection without replacing the parent order",
+  ], subtests: ["round 1 with 1 independent intents"], timeout_ms: 60_000 },
 ];
 
-if (process.argv.length > 3 || !["all", "doctor", "inspect", "health-pin", "session", "session-conversation", "order-proposals"].includes(mode)) {
-  console.error("用法：verify [all|doctor|inspect|health-pin|session|session-conversation|order-proposals]");
+const modes = ["all", "doctor", "inspect", "health-pin", "session", "session-conversation", "order-proposals", "simulated-execution"];
+if (process.argv.length > 3 || !modes.includes(mode)) {
+  console.error(`用法：verify [${modes.join("|")}]`);
   process.exit(2);
 }
 
@@ -475,7 +504,8 @@ let stage = mode === "all" ? "core" : mode;
 try {
   mkdirSync(tmp);
   let conversation = await verify_core(dir, { drive: mode === "all", drive_session: mode === "session",
-    conversation: mode === "session-conversation", orders: mode === "order-proposals", pin: mode === "health-pin" });
+    conversation: mode === "session-conversation", orders: mode === "order-proposals", pin: mode === "health-pin",
+    execution: mode === "all" || mode === "simulated-execution" });
   if (mode === "all") {
     stage = "session";
     const session_dir = join(dir, "session");
