@@ -116,6 +116,22 @@ test("ingress rejects unauthenticated and self-authorizing input without writes"
   assert.equal(sql.prepare("SELECT count(*) AS count FROM jobs").get()?.count, 1);
 });
 
+test("after a clock rollback a new input brings the queued driver forward without replacing it", async (t) => {
+  const { db, sql, open } = await open_inbox_for_tests(t);
+  const now = Date.now();
+  const future = now + 3_600_000;
+  assert.equal((await record_inbound_event(db, general, event, { received_at: future })).kind, "accepted");
+  const original = sql.prepare("SELECT id, dedupe_key FROM jobs").get();
+  await db.close();
+  const reopened = await open();
+  for (const received_at of [now, now + 1]) {
+    const next = { ...event, source_event_id: `new-${received_at}` };
+    assert.equal((await record_inbound_event(reopened, general, next, { received_at })).kind, "accepted");
+  }
+  const jobs = sql.prepare("SELECT id, dedupe_key, available_at, status FROM jobs").all();
+  assert.deepEqual(jobs.map((row) => ({ ...row })), [{ ...original, available_at: now, status: "queued" }]);
+});
+
 test("a driver insert failure rolls back Inbox and leaves seq available", async (t) => {
   const { db, sql } = await open_inbox_for_tests(t);
   sql.exec(`CREATE TRIGGER reject_driver_for_tests BEFORE INSERT ON jobs

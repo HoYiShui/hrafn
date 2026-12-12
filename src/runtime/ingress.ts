@@ -133,9 +133,10 @@ export const ingress_operations = {
 function ensure_live_session_driver(db: DatabaseSync, scope_ref: string, event: EventRef, received_at: number): void {
   db.prepare(`INSERT INTO jobs (id, kind, scope_id, dedupe_key, payload_json, schema_version,
       status, available_at, max_attempts, created_at)
-    SELECT ?, 'session_driver', ?, ?, '{}', 1, 'queued', ?, 1, ?
-    WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE scope_id = ? AND kind = 'session_driver'
-      AND status IN ('queued', 'running'))`).run(
-    randomUUID(), scope_ref, `session_driver:${event}`, received_at, received_at, scope_ref,
+    VALUES (?, 'session_driver', ?, ?, '{}', 1, 'queued', ?, 1, ?)
+    ON CONFLICT(scope_id) WHERE kind = 'session_driver' AND status IN ('queued', 'running')
+    DO UPDATE SET available_at = excluded.available_at
+    WHERE jobs.status = 'queued' AND jobs.available_at > excluded.available_at`).run(
+    randomUUID(), scope_ref, `session_driver:${event}`, received_at, received_at,
   );
 }
