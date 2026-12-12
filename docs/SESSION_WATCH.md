@@ -80,7 +80,7 @@ fi
 | CLI 错误 | 退出码 | 恢复方式 |
 | --- | --- | --- |
 | `RESPONSE_TOO_LARGE` | `12` | 用 `session <ref> --limit 50` 开始分页。 |
-| `SESSION_HISTORY_ITEM_TOO_LARGE` | `12` | 单条记录超过页的字节预算。用现有已鉴权的 HTTP 全量 GET 将响应流式保存到文件。 |
+| `SESSION_HISTORY_ITEM_TOO_LARGE` | `12` | 当前限制下，首条记录无法作为可接续页或末页返回。保留原游标，尝试增大 `--limit` 至多 100。也可用已鉴权的 HTTP 全量 GET 将响应流式保存到文件。 |
 | `INVALID_CURSOR` | `2` | 核对 Session 引用，或省略游标重新读取。 |
 | `INVALID_ARGUMENTS` 或 `INVALID_QUERY` | `2` | 检查参数。游标必须与 `--limit` 一起提供。 |
 | `NOT_FOUND` | `9` | 核对 Session 引用。 |

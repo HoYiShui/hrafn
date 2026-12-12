@@ -60,7 +60,8 @@ export const api_errors = {
   response_too_large: { code: "RESPONSE_TOO_LARGE", exit: 12 },
   session_history_too_large: { code: "RESPONSE_TOO_LARGE", exit: 12, hint: "Run session <session_ref> --limit 50 and follow next_cursor until it is null." },
   session_history_item_too_large: { code: "SESSION_HISTORY_ITEM_TOO_LARGE", exit: 12,
-    hint: "Stream the authenticated GET /v1/sessions/<session_ref> without query parameters to a file." },
+    hint: "If --limit is below 100, retry with a larger --limit and the same cursor, if provided. "
+      + "You can also stream the authenticated GET /v1/sessions/<session_ref> without query parameters to a file." },
 };
 
 type ApiError = keyof typeof api_errors | "invalid_arguments";

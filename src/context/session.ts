@@ -146,29 +146,36 @@ export const get_session_history_page = define_operation("read", history_page_re
   const base_bytes = Buffer.byteLength(JSON.stringify({ schema_version: 1, ...page })) + 1;
   const rows = list_history_page_rows(db, session, through, request);
   let bytes = base_bytes;
-  let next_cursor: string | null = null;
+  let prefix: { count: number; next_cursor: string } | undefined;
   try {
     let current = rows.next();
-    for (let count = 0; count < request.limit && !current.done; count++) {
+    for (let count = 1; count <= request.limit && !current.done; count++) {
       const { collection, after, row, parse } = current.value;
       const target = collections[collection];
       const item = parse(row);
-      const item_bytes = Buffer.byteLength(JSON.stringify(item)) + Number(target.length > 0);
+      bytes += Buffer.byteLength(JSON.stringify(item)) + Number(target.length > 0);
+      if (bytes > max_api_response_bytes) break;
+      target.push(item);
+
       current = rows.next();
-      const next = current.done ? null : Buffer.from(JSON.stringify({
+      if (current.done) break;
+      const next_cursor = Buffer.from(JSON.stringify({
         version: 1, session_ref: session.session_ref, through, collection, after,
       } satisfies HistoryCursor)).toString("base64url");
-      const cursor_bytes = next ? next.length + cursor_signature_bytes - 2 : 0;
-      if (bytes + item_bytes + cursor_bytes > max_api_response_bytes) {
-        if (count === 0) return { kind: "item_too_large" } as const;
-        break;
-      }
-      target.push(item);
-      bytes += item_bytes;
-      next_cursor = next;
+      const cursor_bytes = next_cursor.length + cursor_signature_bytes - 2;
+      if (bytes + cursor_bytes <= max_api_response_bytes) prefix = { count, next_cursor };
     }
+    if (current.done) return { kind: "page", body: page } as const;
   } finally {
     rows.return(undefined);
   }
-  return { kind: "page" as const, body: { ...page, next_cursor } };
+
+  if (!prefix) return { kind: "item_too_large" } as const;
+  let remaining = prefix.count;
+  for (const collection of history_collections) {
+    const target = collections[collection];
+    target.length = Math.min(target.length, remaining);
+    remaining -= target.length;
+  }
+  return { kind: "page" as const, body: { ...page, next_cursor: prefix.next_cursor } };
 });
