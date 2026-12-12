@@ -69,7 +69,7 @@ core 执行 worker 与 reconciler 都调用 `trading.reconcile_submission`。rec
 
 `src/bootstrap/` 按上述角色组装依赖，生产推荐三进程，开发可合并。ToolRuntime 是 core 内正式模块，不增加第四个进程或通用远程服务框架。开发合并启动仍执行相同的身份、代次、schema 与权限校验契约。共享数据库不证明操作系统安全沙箱已经成立。跨进程交接引用持久业务事实：批准与 ItemRef 执行待办同事务保存，core 读取现行批准、绑定与事实，内存通知仅唤醒。agent 解析自然语言或请求业务命令时仍遵守宿主身份和原输入接受契约，不提供模型直接下单工具。
 
-Tailscale 只解决连通，API 仍做应用认证。Linux 与 systemd 沿用部署方向，后端使用 mise 固定 Node.js 24.13.1 与 pnpm 10.29.2，TypeScript 5.9.3 和 tsx 4.23.15 用于设计验证；生产构建配置及真实角色生命周期待实现。当前入口直接运行 TS，`pnpm dev --help` 输出用途；`pnpm dev --roles=core,agent` 在任何角色启动前整体报 `bootstrap not implemented` 并以 1 退出，不建立网络或数据库连接。未来按角色启动、停止和重启，统一维护实例身份与共享目录。关闭时先停止领取新任务，再处理尚未退出的实际调用；客户端关闭不停止后端。角色重启不清空领取历史、checkpoint 或未决请求。
+Tailscale 只解决连通，API 仍做应用认证。Linux 与 systemd 沿用部署方向，后端使用 mise 固定 Node.js 24.13.1 与 pnpm 10.29.2，TypeScript 5.9.3 和 tsx 4.23.15 用于设计验证；生产构建配置及真实角色生命周期待实现。当前入口直接运行 TS。`pnpm start:core` 使用显式 `HRAFN_DB_PATH` 启动 Telegram long poll、Outbox 与可选的本机 HTTP 调试入口。`pnpm dev --roles=core,agent` 在任何角色启动前整体报 `bootstrap not implemented` 并以 1 退出。角色和配置细节见 [启动文档](../src/bootstrap/README.md)。关闭时先停止领取新任务，再处理尚未退出的实际调用；客户端关闭不停止后端。角色重启不清空领取历史、checkpoint 或未决请求。
 
 Hyperliquid 与 Backpack 都属于首版，Hyperliquid 优先调试且交易只覆盖永续。共用端口名称不抹平两家账户、签名、请求身份、订单历史和保护语义。实测未完成的组合在能力视图中明确显示未验证。本文不新增任何真实账户操作授权。
 
