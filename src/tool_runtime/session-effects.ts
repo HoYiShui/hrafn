@@ -48,21 +48,33 @@ function record_input_processing(db: DatabaseSync, { input, target, watch }: Ses
 function record_clarification_resolution(db: DatabaseSync, input: SessionInput, { args, host }: Resolution) {
   const refs = new Set(args.clarification_refs);
   if (refs.size !== args.clarification_refs.length) return null;
-  const eligible = db.prepare(`SELECT 1 FROM inbox_events q JOIN inbox_events a ON a.id=? AND q.scope_id=a.scope_id
-    WHERE q.id=? AND q.seq<a.seq AND q.semantic_status='needs_clarification' AND q.needs_clarification=1
-      AND q.source=a.source AND q.principal_json=a.principal_json AND a.kind='user_message' AND a.semantic_status='pending'
+  const get_clarification = db.prepare(`SELECT q.resolved_by_event_id FROM inbox_events q
+    JOIN inbox_events a ON a.id=? AND q.scope_id=a.scope_id
+    WHERE q.id=? AND q.seq<a.seq AND q.source=a.source AND q.principal_json=a.principal_json
+      AND a.kind='user_message' AND a.semantic_status='pending'
       AND json_extract(q.payload_json,'$.target') IS json_extract(a.payload_json,'$.target')
-      AND json_extract(q.clarification_json,'$.kind')='blocking_clarification'`);
-  for (const ref of refs) if (!eligible.get(input.input_ref, ref)) return null;
+      AND json_extract(q.clarification_json,'$.kind')='blocking_clarification'
+      AND ((q.semantic_status='needs_clarification' AND q.needs_clarification=1)
+        OR (q.semantic_status='resolved' AND q.needs_clarification=0
+          AND json_extract(q.resolution_json,'$.kind')=? AND json_extract(q.resolution_json,'$.explanation')=?))`);
+  // Validate the whole request before updating any open clarification.
+  const open_refs = [];
   const closures = [];
   for (const ref of refs) {
+    const row = get_clarification.get(input.input_ref, ref, args.resolution.kind, args.resolution.explanation);
+    if (!row) return null;
+    const original_input = row.resolved_by_event_id;
+    if (original_input === null) open_refs.push(ref);
+    else if (typeof original_input !== "string") return null;
+    closures.push({ clarification_ref: ref, resolved_by_input_ref: original_input ?? input.input_ref });
+  }
+  for (const ref of open_refs) {
     const changed = db.prepare(`UPDATE inbox_events SET semantic_status='resolved',needs_clarification=0,
       resolved_by_event_id=?,resolution_json=?,resolved_at=?,processed_at=max(received_at,?)
       WHERE id=? AND scope_id=? AND semantic_status='needs_clarification'`)
       .run(input.input_ref, JSON.stringify({ ...args.resolution, tool_call_ref: host.tool_call_ref }),
         input.now, input.now, ref, input.scope_ref);
     if (changed.changes !== 1) throw new Error("Clarification changed");
-    closures.push({ clarification_ref: ref, resolved_by_input_ref: input.input_ref });
   }
   return { closures };
 }
