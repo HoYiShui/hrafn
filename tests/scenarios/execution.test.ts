@@ -7,11 +7,11 @@ import { z } from "zod";
 import { run_transaction } from "../../src/store/db-connection.js";
 import { session_operations } from "../../src/tool_runtime/session.js";
 
-function approve_order_for_tests(db: DatabaseSync) {
+function approve_order_for_tests(db: DatabaseSync, simulate = false) {
   db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
   function record(operation: object) {
     const receipt = run_transaction(db, "write", 1, undefined, () => session_operations.record_session_command.run(db, {
-      origin: { channel: "http" }, operation, request_id: randomUUID(), now: Date.now(),
+      origin: { channel: "http" }, operation, request_id: randomUUID(), now: Date.now(), ...(simulate && { simulate }),
     }));
     assert.equal(receipt.kind, "receipt");
     return z.looseObject({ state: z.string(), session_ref: z.uuid() }).parse(JSON.parse(receipt.json).result);
@@ -33,6 +33,19 @@ function approve_order_for_tests(db: DatabaseSync) {
   const unbind = () => send(send({ kind: "account_unbind", binding_ref }).approve);
   return { session_ref, binding_ref, item_ref, withdraw, unbind };
 }
+
+test("only simulation approvals opt in and receive binding-specific collateral", () => {
+  for (const simulate of [false, true]) {
+    using db = new DatabaseSync(":memory:");
+    const order = approve_order_for_tests(db, simulate);
+    const job = db.prepare("SELECT payload_json FROM jobs WHERE kind='submit_order' AND item_id=?").get(order.item_ref);
+    assert.equal(job?.payload_json, simulate ? '{"simulation":true}' : "{}");
+    const facts = db.prepare(`SELECT json_extract(content_json,'$.margin.value.available') available FROM context_records
+      WHERE session_id=? AND account_id='demo-empty' AND kind='observation' AND source='synthetic'
+        AND json_extract(scope_json,'$.binding_ref')=? AND json_extract(scope_json,'$.generation')=1`).get(order.session_ref, order.binding_ref);
+    assert.equal(facts?.available, simulate ? "50000" : undefined);
+  }
+});
 
 for (const action of ["withdraw", "unbind"] as const) {
   test(`${action} cancels claimed work and its unsent prepared request`, () => {

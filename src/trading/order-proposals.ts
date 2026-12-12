@@ -11,6 +11,8 @@ import { get_text_barrier } from "../runtime/session-text.js";
 import { has_demo_account } from "./bindings.js";
 import { get_actionable_order_item_refs, get_proposal_view, record_proposal_decision, seal_proposal_view } from "./proposal-views.js";
 
+export const simulation_payload = JSON.stringify({ simulation: true });
+
 type Place = Extract<OrderIntentFields, { action: "place" }>;
 type Quantity = Place["quantity"];
 const cancellation_basis = z.object({ exchange_namespace: z.string(), exchange_order_id: z.string(),
@@ -279,8 +281,8 @@ export function record_order_confirmation(db: DatabaseSync, input: SessionInput,
       db.prepare("UPDATE proposal_items SET status='approved',approval_decision_id=?,approved_view_id=? WHERE id=?")
         .run(decision_ref, view_ref, item_ref);
       db.prepare(`INSERT INTO jobs (id,kind,scope_id,item_id,dedupe_key,payload_json,schema_version,status,available_at,max_attempts,created_at)
-        VALUES (?,'submit_order',?,?,?,'{}',1,'queued',?,1,?)`)
-        .run(randomUUID(), input.scope_ref, item_ref, `submit_order:${item_ref}`, input.now, input.now);
+        VALUES (?,'submit_order',?,?,?,?,1,'queued',?,1,?)`)
+        .run(randomUUID(), input.scope_ref, item_ref, `submit_order:${item_ref}`, input.simulate ? simulation_payload : "{}", input.now, input.now);
     } else {
       db.prepare("UPDATE proposal_items SET status=? WHERE id=?").run(state, item_ref);
       cancel_order_job(db, item_ref, input.now);

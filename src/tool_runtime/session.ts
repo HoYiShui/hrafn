@@ -166,7 +166,7 @@ export const session_operations = {
   get_session_history,
   get_session_history_page,
   get_proposal_view: define_operation("read", order_view_request, (db, args) => read_proposal_view(db, args.session_ref, args.view_ref)),
-  record_session_command: define_operation("write", request, (db, args) => {
+  record_session_command: define_operation("write", request.extend({ simulate: z.boolean().optional() }), (db, args) => {
     const { origin, operation, request_id, now } = args;
     const source = origin.channel === "http" ? "http" : origin.source;
     const route = origin.channel === "http" ? origin : origin.target;
@@ -191,7 +191,7 @@ export const session_operations = {
       (SELECT coalesce(max(seq),0)+1 FROM inbox_events WHERE scope_id=?),?,?,1,?,'pending') RETURNING seq`)
       .get(input_ref, active.scope_ref, source, request_id, operation.kind === "button" || (operation.kind === "command"
         && "args" in operation.command && "decision" in operation.command.args) ? "user_callback" : "user_message", active.scope_ref, payload, user, now);
-    const input = { ...active, input_ref, now, channel: origin.channel, seq: z.int().parse(row?.seq) };
+    const input = { ...active, input_ref, now, channel: origin.channel, seq: z.int().parse(row?.seq), simulate: args.simulate === true };
     const result = existing
       ? refuse_session_command("session_exists", `本话题已存在 Session：${existing.name}（${existing.session_ref}）。发送 /binding 查看当前绑定和解绑方式。`)
       : apply_session_command(db, input, operation, route, source);

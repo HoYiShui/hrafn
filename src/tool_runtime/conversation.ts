@@ -18,6 +18,7 @@ const channels = z.strictObject({ api_enabled: z.boolean(), core_instance: z.uui
   telegram: z.strictObject({ source: z.string(), users: z.array(telegram_user_id), chats: z.array(z.string()) }).nullable() });
 const access_request = channels.extend({ work: session_work });
 const invocation = channels.extend({ request: session_request });
+const commit_request = invocation.extend({ simulate: z.boolean().optional() });
 type Work = z.infer<typeof session_work>;
 type Receipt = z.infer<typeof session_receipt>;
 type Invocation = z.infer<typeof invocation>;
@@ -232,7 +233,7 @@ function register_session_tool(db: DatabaseSync, args: Invocation) {
   return null;
 }
 
-function commit_session_tool(db: DatabaseSync, args: Invocation) {
+function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_request>) {
   const { request } = args;
   const { host, tool_name } = request;
   const { step, origin, now, claim, completion_blocked, finish_order_input, model_call_ref } = verify_invocation(db, args);
@@ -250,7 +251,8 @@ function commit_session_tool(db: DatabaseSync, args: Invocation) {
     const value = !completion_blocked && !stale && row?.semantic_status === "pending"
       ? tool_name === "get_proposal_view" || tool_name === "create_proposal" || tool_name === "replace_proposal_items"
         || tool_name === "record_order_confirmation"
-        ? apply_order_tool(db, origin, request, { claim, model_call_ref, snapshot, finish: finish_order_input })
+        ? apply_order_tool(db, { ...origin, input: { ...origin.input, simulate: args.simulate === true } }, request,
+          { claim, model_call_ref, snapshot, finish: finish_order_input })
         : apply_session_tool(db, origin, request)
       : null;
     result = receipt(request, value ? { kind: "accepted", value } : { kind: "rejected",
@@ -270,5 +272,5 @@ function commit_session_tool(db: DatabaseSync, args: Invocation) {
 export const conversation_operations = {
   get_session_access: define_operation("write", access_request, get_session_access),
   register_session_tool: define_operation("write", invocation, register_session_tool),
-  commit_session_tool: define_operation("write", invocation, commit_session_tool),
+  commit_session_tool: define_operation("write", commit_request, commit_session_tool),
 };
