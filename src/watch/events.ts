@@ -7,7 +7,7 @@ import { market_facts } from "../contracts/facts.js";
 import { instant, observation } from "../contracts/watch.js";
 import { ensure_live_session_driver, event_ref, finish_idle_session_driver } from "../runtime/ingress.js";
 import { define_operation } from "../store/db-operation.js";
-import { applicable, dismiss_stale_events } from "./lifecycle.js";
+import { applicable, dismiss_stale_events, stale_follow_up } from "./lifecycle.js";
 import { discussion_time } from "./timer.js";
 
 export function enqueue_follow_up(db: DatabaseSync, session_ref: string, key: string, payload: object, text: string, now: number) {
@@ -114,7 +114,8 @@ export const watch_operations = {
     return null;
   }),
   has_watch_work: define_operation("read", instant, (db, now) => !!db.prepare(`SELECT 1 FROM watches w
-    WHERE (status='active' AND next_due_at<=?) OR (${invalid}) LIMIT 1`).get(now)),
+    WHERE (status='active' AND next_due_at<=?) OR (${invalid})
+    UNION ALL SELECT 1 FROM inbox_events e WHERE ${stale_follow_up} LIMIT 1`).get(now)),
   advance_watches: define_operation("write", z.undefined(), db => {
     const now = Date.now();
     const expired = db.prepare(`SELECT id,revision FROM watches w WHERE ${invalid} LIMIT 32`).all();
@@ -124,8 +125,8 @@ export const watch_operations = {
         finished_at=?,registration_json=json_set(registration_json,'$.detail','范围、版本或暂缓状态已失效')
         WHERE id=? AND revision=? AND ${invalid}`).run(now, id, revision);
       if (update.changes !== 1) throw new Error("Watch invalidation conflict");
-      dismiss_stale_events(db, id, now);
     }
+    dismiss_stale_events(db, null, now);
     trigger_due_watches(db, now);
     return null;
   }),

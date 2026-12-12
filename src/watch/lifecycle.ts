@@ -112,12 +112,15 @@ export function apply_watch_command(db: DatabaseSync, input: SessionInput, comma
     text: `观察 ${watch_ref} 待注册。用 /watches 查看结果。${args.draft.trigger.kind === "mark_replay" ? mark_scope : "未确认注册前不保证监测"}。` };
 }
 
+export const stale_follow_up = `e.source='core:follow' AND e.semantic_status='pending' AND e.run_id IS NULL
+  AND NOT (${current_follow_up})`;
+
 export function dismiss_stale_events(db: DatabaseSync, watch_ref: string | null, now: number) {
   const retired = db.prepare(`UPDATE inbox_events AS e SET semantic_status='processed',processed_at=max(received_at,?),
-      processing_json='{"kind":"inapplicable"}' WHERE source='core:follow' AND semantic_status='pending' AND run_id IS NULL
+      processing_json='{"kind":"inapplicable"}' WHERE ${stale_follow_up}
       AND (? IS NULL OR json_extract(payload_json,'$.watch_ref')=? OR EXISTS (
         SELECT 1 FROM json_each(e.payload_json,'$.dependents') WHERE value=?))
-      AND NOT (${current_follow_up}) RETURNING id,scope_id`).all(now, watch_ref, watch_ref, watch_ref);
+      RETURNING id,scope_id`).all(now, watch_ref, watch_ref, watch_ref);
   for (const event of retired) {
     db.prepare(`UPDATE outbox_messages SET status='cancelled',finished_at=max(created_at,?)
       WHERE dedupe_key=? AND status='queued'`).run(now, `follow:${event.id}`);

@@ -164,6 +164,55 @@ async function setup_for_tests(t: TestContext) {
   return { ...f, core, post, session_ref, url, draft, db, watch };
 }
 
+for (const mixed of [true, false]) {
+  const scenario = mixed ? "two approved timers, a review and a recurring review" : "only a completed one-shot review";
+  test(`running core retires obsolete follow-ups with ${scenario}`, async t => {
+    const { db, core, start, post, draft, watch, session_ref } = await setup_for_tests(t);
+    const proposals = mixed ? [await defer_for_tests(post), await defer_for_tests(post)] : [];
+    const due_at_ms = Date.now() + 1200;
+    const refs = new Set<string>();
+    for (const [index, proposal_ref] of proposals.entries()) {
+      const time_zone = index === 0 ? "Asia/Shanghai" : "America/New_York";
+      const view = await post({ kind: "discussion_timer", proposal_ref, due_at_ms, time_zone, purpose: "复议原安排" });
+      const approved = await post(z.looseObject({}).parse(view.approve));
+      assert.equal(approved.state, "scheduled");
+      refs.add(z.uuid().parse(approved.watch_ref));
+    }
+    const review = async (trigger: object) => z.uuid().parse((await post(register({ ...draft, condition: "前低", trigger }))).watch_ref);
+    const once = await review({ kind: "review", due_at_ms });
+    refs.add(once);
+    const recurring = mixed && await review({ kind: "review", due_at_ms, interval_ms: 60_000 });
+    if (recurring) refs.add(recurring);
+    const events = db.prepare(`SELECT e.id,m.id message_ref,json_extract(e.payload_json,'$.watch_ref') ref,
+      e.semantic_status,json_extract(e.processing_json,'$.kind') outcome,m.status delivery FROM inbox_events e
+      JOIN outbox_messages m ON m.dedupe_key='follow:'||e.id WHERE e.source='core:follow' ORDER BY e.seq`);
+    const drivers = db.prepare("SELECT count(*) n FROM jobs WHERE kind='session_driver' AND status IN ('queued','running')");
+    await wait_for_for_tests(() => events.all().length === refs.size);
+    const initial = events.all();
+    assert.deepEqual(new Set(initial.map(row => row.ref)), refs);
+    assert.ok(initial.every(row => row.semantic_status === "pending" && row.delivery === "sent"));
+    assert.equal(drivers.get()?.n, 1);
+    assert.equal(watch(once)?.status, "completed");
+    if (recurring) assert.equal(watch(recurring)?.status, "active");
+    using writer = new DatabaseSync(db.location()!, { timeout: 2000 });
+    assert.equal(writer.prepare("UPDATE trading_sessions SET default_version_id=NULL WHERE id=?").run(session_ref).changes, 1);
+    await wait_for_for_tests(() => drivers.get()?.n === 0);
+    if (recurring) assert.equal(watch(recurring)?.status, "cancelled");
+    assert.equal(watch(once)?.status, "completed");
+    const expected = initial.map(row => ({ ...row, semantic_status: "processed", outcome: "inapplicable" }));
+    assert.deepEqual(events.all().map(row => ({ ...row })), expected);
+    const old = await post({ kind: "discuss", text: "已失效", follow_up_ref: initial.find(row => row.ref === once)?.id });
+    assert.equal(old.reason, "invalid_follow_up");
+    core.child.kill("SIGKILL");
+    await core.finished;
+    await start();
+    assert.deepEqual(events.all().map(row => ({ ...row })), expected);
+    assert.equal(drivers.get()?.n, 0);
+    assert.equal(db.prepare("SELECT count(*) n FROM model_calls").get()?.n, 0);
+    assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+  });
+}
+
 test("core recovers an overdue timer and a review once without opening an order", async t => {
   const f = await setup_for_tests(t);
   const { db, post, draft, watch } = f;
