@@ -11,7 +11,8 @@ const system = "You are Hrafn in one TradingSession. Answer the active input in 
   + "For ambiguous potential changes to a pending proposal use record_input_processing with blocking_clarification. "
   + "Only resolve a named clarification on explicit new user clarification or abandonment that requires no business change. "
   + "Watch events are not users. A fixed reminder is already queued. Do not repeat it. "
-  + "Call tools before finishing. Finish with text up to 4096 characters or record_input_processing. Do not disclose internal IDs.";
+  + "Wait for tool results before finishing. If a tool fails, retry with current information when appropriate or explain what failed and what remains unresolved. "
+  + "Finish with text up to 4096 characters or record_input_processing. Do not disclose internal IDs.";
 
 export function build_session_request(db: DatabaseSync, claim: RunClaim, model: string, active: string, visible: readonly string[]) {
   if (claim.scope.kind !== "session") throw new Error("Expected Session scope");
@@ -29,11 +30,13 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     const results = tools.map((tool, index) => {
       const ref = refs[index];
       if (ref?.tool_use_id !== tool.tool_use_id) throw new Error("Lost Session tool binding");
-      const saved = db.prepare(`SELECT coalesce(c.result_json,t.result_json,t.error_json) result FROM tool_calls t
+      const saved = db.prepare(`SELECT t.status,coalesce(c.result_json,t.result_json,t.error_json) result FROM tool_calls t
         LEFT JOIN tool_calls c ON c.id=t.canonical_call_id AND c.status='succeeded' AND c.input_id=t.input_id
         WHERE t.id=? AND t.model_call_id=? AND t.tool_name=? AND t.args_json=? AND t.input_id=? AND t.status IN ('succeeded','failed')`)
         .get(ref.tool_call_ref, z.uuid().parse(row.id), tool.tool_name, tool.args_json, active);
-      return { type: "tool_result" as const, tool_use_id: tool.tool_use_id, content: z.string().parse(saved?.result) };
+      const result = z.string().parse(saved?.result);
+      return { type: "tool_result" as const, tool_use_id: tool.tool_use_id,
+        content: saved?.status === "failed" ? `Tool failed.\n${result}` : result };
     });
     messages.push({ role: "assistant", content }, { role: "user", content: results });
   }
