@@ -86,6 +86,10 @@ export async function start_session_runtime(database: string, sources: FactSourc
       while (!signal.aborted) {
         await retry_database_while_busy(async () => {
           if (await db.execute("has_watch_work", Date.now())) await db.execute("advance_watches", undefined);
+          if (await db.execute("has_memory_work", Date.now())) {
+            const claim = await db.execute("claim_memory_work", instance);
+            if (claim) await db.execute("commit_memory", claim);
+          }
           for (const watch of await db.execute("list_pending_watches", undefined)) {
             await db.execute("record_registration", { ...watch, now: Date.now() });
           }

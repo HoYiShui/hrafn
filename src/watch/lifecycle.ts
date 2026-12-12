@@ -22,6 +22,9 @@ export const applicable = `EXISTS (SELECT 1 FROM trading_sessions s
 const invalid = () => refuse_session_command("invalid_watch", "请核对本会话、观察用途、有效范围、版本和当前修订号。用 /watches 查询。");
 
 function is_valid_draft(db: DatabaseSync, input: SessionInput, draft: ObservationDraft) {
+  if (draft.basis?.some(source => !db.prepare(`SELECT 1 FROM context_records r WHERE r.session_id=? AND r.id=?
+    AND r.revision=? AND r.kind IN ('evidence','correction') AND NOT EXISTS (SELECT 1 FROM context_records WHERE supersedes_id=r.id)`)
+    .get(input.session_ref, source.record_ref, source.revision))) return false;
   if (draft.scope.kind === "session") {
     return draft.scope.session_ref === input.session_ref && draft.system_version_ref === input.version_ref;
   }
@@ -37,6 +40,10 @@ export function create_observation(db: DatabaseSync, input: SessionInput, draft:
       draft.system_version_ref, draft.scope.kind === "session" ? null : draft.scope.episode_refs[0], JSON.stringify(draft),
       JSON.stringify(draft.scope), JSON.stringify({ input_ref: input.input_ref, registration: "pending" }), input.now);
   if (!db.prepare(`SELECT 1 FROM watches w WHERE id=? AND ${applicable}`).get(ref)) throw new Error("Inapplicable watch");
+  for (const source of new Set(draft.basis?.map(entry => entry.record_ref))) {
+    db.prepare(`INSERT INTO context_links (id,source_record_id,relation,target_watch_id,created_at) VALUES (?,?,'depends_on',?,?)`)
+      .run(randomUUID(), source, ref, input.now);
+  }
   return ref;
 }
 

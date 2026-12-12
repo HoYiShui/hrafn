@@ -3,6 +3,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { api_principal, request_id } from "../adapters/http/protocol.js";
 import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
+import { record_discussion, memory_operations } from "../context/discussion.js";
+import { record_evidence } from "../context/evidence.js";
 import { fact_operations } from "../context/facts.js";
 import { get_session_history } from "../context/session.js";
 import { create_session, decision, demo_account, refuse_session_command, session_command, session_confirmation,
@@ -112,6 +114,8 @@ function apply_session_command(db: DatabaseSync, input: SessionInput, action: Se
     if (route.channel !== "http") return refuse_session_command("button_required", "请使用原展示按钮。");
     return record_session_confirmation(db, input, command);
   }
+  if (command.kind === "record_evidence") return record_evidence(db, input, command.args);
+  if (command.kind === "discuss") return record_discussion(db, input, command);
   if ("args" in command || command.kind === "list_watches") return apply_watch_command(db, input, command);
   return present_session_proposal(db, input, command);
 }
@@ -121,6 +125,7 @@ export const session_operations = {
   ...fact_operations,
   ...registration_operations,
   ...watch_operations,
+  ...memory_operations,
   get_session_history,
   record_session_command: define_operation("write", request, (db, args) => {
     const { origin, operation, request_id, now } = args;

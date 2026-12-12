@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { list_session_context } from "./evidence.js";
 import { list_follow_up } from "../watch/events.js";
 import { list_watches } from "../watch/lifecycle.js";
 import { system_content } from "../contracts/session.js";
@@ -29,5 +30,5 @@ export const get_session_history = define_operation("read", z.uuid(), (db: Datab
     WHERE c.session_id=? AND json_extract(e.processing_json,'$.kind')='session_command' ORDER BY e.seq`)
     .all(session_ref).map(row => history.parse(row));
   return { session_ref, ...system, versions, bindings, events, watches: list_watches(db, session_ref),
-    follow_up: list_follow_up(db, session_ref) };
+    context: list_session_context(db, session_ref), follow_up: list_follow_up(db, session_ref) };
 });

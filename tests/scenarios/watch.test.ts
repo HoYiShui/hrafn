@@ -3,9 +3,101 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
+import { start_session_runtime } from "../../src/bootstrap/session-runtime.js";
+import { memory_operations } from "../../src/context/discussion.js";
+import { registration_operations } from "../../src/watch/lifecycle.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
 
 const root = "/v1/sessions";
+const unknown = { kind: "unknown", reason: "未提供" };
+const claim = { claim: "整数位可能有现货承接", sources: [{ kind: "current_input" }], event_time: unknown,
+  published_time: unknown, acquired_time: unknown, market: { kind: "market", venue: "Binance", instrument: "BTC",
+    basis: "last", description: "现货" }, verification: { kind: "unverified", limitations: "缺少历史盘口" },
+  assessments: [], dependents: [] };
+
+test("late registration and expired compaction owners cannot restore cancelled work or write twice", async t => {
+  const f = await create_core_fixture_for_tests(t);
+  await using runtime = await start_session_runtime(f.db);
+  const core = await runtime.record({ origin: { channel: "http" }, operation: { kind: "create", args: { name: "test" } },
+    request_id: randomUUID(), now: Date.now() });
+  assert.equal(core.kind, "receipt");
+  const session_ref = z.uuid().parse(JSON.parse(core.json).result.session_ref);
+  const command = async (body: unknown) => {
+    const { session_command } = await import("../../src/contracts/session.js");
+    const receipt = await runtime.record({ origin: { channel: "http" }, operation: { kind: "command", session_ref,
+      command: session_command.parse(body) }, request_id: randomUUID(), now: Date.now() });
+    assert.equal(receipt.kind, "receipt");
+    return z.looseObject({}).parse(JSON.parse(receipt.json).result);
+  };
+  const confirmed = await command((await command(system)).approve);
+  await command(register({ kind: "observation", system_version_ref: confirmed.version_ref,
+    scope: { kind: "session", session_ref }, condition: "价格", purpose: "复核", trigger: { kind: "mark_replay" } }));
+  using db = new DatabaseSync(f.db);
+  const [pending] = registration_operations.list_pending_watches.run(db, undefined);
+  assert.ok(pending);
+  await command({ kind: "cancel_watch", args: { kind: "observation", watch_ref: pending.watch_ref, expected_revision: 1, reason: "取消" } });
+  assert.equal(registration_operations.record_registration.run(db, { ...pending, now: Date.now() }), false);
+  await command({ kind: "discuss", text: "等收盘" });
+  const old = memory_operations.claim_memory_work.run(db, randomUUID());
+  assert.ok(old);
+  db.prepare("UPDATE jobs SET lease_expires_at=created_at+1 WHERE id=?").run(old.work_ref);
+  await wait_for_for_tests(() => memory_operations.has_memory_work.run(db, Date.now()));
+  const next = memory_operations.claim_memory_work.run(db, randomUUID());
+  assert.ok(next);
+  assert.equal(memory_operations.commit_memory.run(db, old), false);
+  assert.equal(memory_operations.commit_memory.run(db, { ...next, owner: old.owner }), false);
+  assert.equal(memory_operations.commit_memory.run(db, next), true);
+  assert.equal(memory_operations.commit_memory.run(db, next), false);
+  assert.equal(db.prepare("SELECT count(*) n FROM context_records WHERE kind='memory'").get()?.n, 1);
+});
+
+test("discussion remembers both branches through a fixed background product without clearing older text", async t => {
+  const { post, db, session_ref, api } = await setup_for_tests(t);
+  const response = await api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id: "pending", body: { text: "先改一下" } });
+  assert.ok(response.ok);
+  const discussion = { kind: "discuss", text: "减少重复提醒", branches: ["走强看区间", "破前低再议 EMA"] };
+  const result = await post(discussion, "discussion");
+  assert.deepEqual(await post(discussion, "discussion"), result);
+  const work = z.uuid().parse(result.work_ref);
+  await wait_for_for_tests(() => db.prepare("SELECT status FROM jobs WHERE id=?").get(work)?.status === "succeeded");
+  const memory = db.prepare("SELECT content_json FROM context_records WHERE kind='memory'").all();
+  assert.equal(memory.length, 1);
+  for (const branch of discussion.branches) assert.ok(String(memory[0]?.content_json).includes(branch));
+  const display = await post({ kind: "arrangement", arrangement: { judgment: "再议", capital: "本次", risk: "未知" } });
+  assert.equal((await post(z.looseObject({}).parse(display.approve))).reason, "pending_text");
+  assert.equal(db.prepare("SELECT count(*) n FROM tool_calls WHERE tool_name='submit_background_result' AND input_id IS NULL").get()?.n, 1);
+});
+
+test("CAS appends corrections, retains counterevidence and notifies only an actual dependent", async t => {
+  const { post, db, draft, watch } = await setup_for_tests(t);
+  const record = (args: object, id = randomUUID()) => post({ kind: "record_evidence", args }, id);
+  const initial = await record({ kind: "evidence", content: claim });
+  const source = { record_ref: z.uuid().parse(initial.record_ref), revision: 1 };
+  const unrelated = z.uuid().parse((await post(register(draft))).watch_ref);
+  const related = z.uuid().parse((await post(register({ ...draft, basis: [source] }))).watch_ref);
+  await wait_for_for_tests(() => watch(related)?.status === "active");
+  const correction = { kind: "correction", content: { ...claim, claim: "原信息不确定" }, reason: "更正来源",
+    correction: { kind: "replace", record_ref: source.record_ref, expected_revision: 1 } };
+  const fake = { ...claim, dependents: [{ kind: "watch", watch_ref: unrelated }] };
+  assert.equal((await record({ ...correction, content: fake })).state, "refused");
+  const key = randomUUID();
+  const revised = await record(correction, key);
+  assert.equal(revised.revision, 2);
+  assert.deepEqual(await record(correction, key), revised);
+  assert.equal((await record(correction)).state, "refused");
+  const counter = await record({ ...correction, content: { ...claim, claim: "独立材料与原说法冲突" },
+    correction: { kind: "counterevidence", against: source } });
+  assert.equal(counter.revision, 1);
+  assert.equal(db.prepare("SELECT count(*) n FROM context_records WHERE supersedes_id=?").get(source.record_ref)?.n, 1);
+  assert.equal(db.prepare("SELECT target_record_id FROM context_links WHERE relation='contradicts'").get()?.target_record_id, source.record_ref);
+  const alerts = db.prepare("SELECT payload_json FROM inbox_events WHERE kind='watch'").all();
+  assert.equal(alerts.length, 2);
+  for (const event of alerts) assert.deepEqual(JSON.parse(String(event.payload_json)).dependents, [related]);
+  assert.equal((await post({ kind: "cancel_watch", args: { kind: "observation", watch_ref: related,
+    expected_revision: 2, reason: "停止" } })).state, "cancelled");
+  assert.deepEqual((await record({ ...correction, correction: { kind: "replace", record_ref: revised.record_ref,
+    expected_revision: 2 } })).affected_sessions, []);
+});
 const system = { kind: "system_version", content: { trading_logic: "BTC 趋势，SOL 表达",
   entry_exit_conditions: "下探收回后讨论止盈，留意前低和日线", position_management: "分批讨论" } };
 

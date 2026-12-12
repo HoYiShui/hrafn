@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { context_command, type ContextResult } from "./evidence.js";
 import { note as field, timer_intent, watch_command, type WatchResult } from "./watch.js";
 
 export const create_session = z.strictObject({ name: field });
@@ -26,7 +27,7 @@ export const session_confirmation = z.discriminatedUnion("kind", [
     item_refs: z.tuple([z.uuid()]) }) }),
 ]);
 export const withdraw_text = z.strictObject({ kind: z.literal("withdraw_text"), input_ref: z.uuid() });
-export const session_command = z.union([session_draft, session_confirmation, withdraw_text, watch_command]);
+export const session_command = z.union([session_draft, session_confirmation, withdraw_text, watch_command, context_command]);
 export type SessionDraft = z.infer<typeof session_draft>;
 export type SessionConfirmation = z.infer<typeof session_confirmation>;
 export type SessionCommand = z.infer<typeof session_command>;
@@ -34,6 +35,7 @@ export type Session = { session_ref: string; scope_ref: string; system_ref: stri
 export type SessionInput = Session & { input_ref: string; seq: number; now: number; channel: "http" | "telegram" };
 export type SessionResult =
   | WatchResult
+  | ContextResult
   | { state: "created"; text: string }
   | { state: "presented"; text: string; approve: SessionConfirmation }
   | { state: "withdrawn"; withdrawn_input_ref: string; text: string }

@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { source_version } from "./facts.js";
+
 export const note = z.string().min(1).max(300).refine(value => value.isWellFormed() && !!value.trim()
   && !/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(value));
 export const instant = z.int().nonnegative().max(8_640_000_000_000_000);
@@ -10,7 +12,7 @@ export const timer_intent = z.strictObject({ proposal_ref: z.uuid(), due_at_ms: 
 export const observation = z.strictObject({ kind: z.literal("observation"), system_version_ref: z.uuid(),
   scope: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("session"), session_ref: z.uuid() }),
     z.strictObject({ kind: z.literal("episodes"), episode_refs: z.tuple([z.uuid()]) })]),
-  condition: note, purpose: note,
+  condition: note, purpose: note, basis: z.array(source_version).min(1).max(16).optional(),
   trigger: z.discriminatedUnion("kind", [
     z.strictObject({ kind: z.literal("review"), due_at_ms: instant, interval_ms: z.int().min(60_000).max(31_536_000_000).optional() }),
     z.strictObject({ kind: z.literal("mark_replay") }),
