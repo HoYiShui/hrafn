@@ -104,11 +104,40 @@ curl --noproxy '*' -fsS -H "Authorization: Bearer $API_AUTH_TOKEN" "$base/$path0
 
 误发普通文本后，原发送者可在原 Topic 发送收件提示里的 `/withdraw <input_ref>`。旧消息没有提示时，发起展示并点击确认。如果最早的待处理文本可由本人放弃，拒绝消息会给出该条命令。核实输入后再发送。收到 `已放弃` 后，核对展示，再次点击确认。另一名白名单用户不能代为放弃。`/withdraw all` 无效。重投旧点击保留原拒绝。
 
+### 找回绑定并解绑
+
+绑定后没有收到成功通知时，在创建 Session 的原 Topic 发送 `/binding`。创建会话、重复创建和再次点击已处理的绑定展示都会提示这个入口。已有 Session 的 Topic 也可发送不带参数的 `/unbind` 或 `/session`。这三条命令只查询当前状态，均不会产生待处理文本或批准操作。
+
+| 查询结果 | 下一步 |
+| --- | --- |
+| `active` | 核对合成账户和代次。复制回复中的整行 `/unbind <binding_ref>` 发回原 Topic。在新的解绑展示上核对账户、代次、绑定编号和影响，再点击「确认」。 |
+| `closing` | 原绑定仍占用。等待释放通知，或稍后重新发送 `/binding`。 |
+| 未绑定 | 本会话当前没有占用账户。如需绑定，发送 `/bind demo-open` 或 `/bind demo-empty` 并单独确认。 |
+
+以下是回环中的恢复对话节选。`<ref>` 代表同一个合成绑定编号。
+
+```text
+用户    再次点击已批准的绑定展示
+core    本展示已处理。发送 /binding 查看本话题当前绑定和解绑方式。
+用户    /binding
+core    本话题当前绑定 demo-open 第 1 代（active）。发送下行命令查看解绑展示，单独确认后才会解绑。
+        /unbind <ref>
+用户    /unbind <ref>
+core    解除 demo-open 第 1 代绑定 <ref>。
+用户    在解绑展示上点击「确认」
+core    已释放 demo-open 第 1 代绑定 <ref>。持仓和挂单保留，重新绑定需要另行确认。
+```
+
+旧版本已将裸 `/unbind` 记为普通文本时，升级保留该输入。如果它阻止确认，原发送者核实后用 `/withdraw <input_ref>` 单独放弃，再核对展示并确认。查询不会替用户放弃历史输入。
+
 ## 运行边界和复测
 
 - [core 入口](../src/bootstrap/core.ts) 持有独占实例锁。[Session 运行时](../src/bootstrap/session-runtime.ts) 在准入前登记本地执行和重试，关闭时取消并等待全部退出。没有在途工作时，持锁的 core 用空登记集和原绑定身份记录停止证据。强杀后由重新取得锁的 core 恢复。取消不证明外部操作已撤销。
 - [Session 命令](../src/tool_runtime/session.ts) 只注册在 core 专用 Worker。认证身份和目标由入口提供。[确认事务](../src/trading/session-proposals.ts) 保存 Inbox、密封展示或决定、完整选择、业务结果和 Outbox。绑定在同一事务内完成，不存在批准后的异步抢占窗口。解绑在批准时关闭入场并排队，退出核验与释放另行提交。
 - [绑定检查](../src/trading/bindings.ts) 在意图中冻结账户代次、Session 绑定历史计数和两端占用。审批时重读，旧展示即使等到两端都空闲也不能跨代生效。[会话历史](../src/context/session.ts) 查询版本、原绑定与回执。空仓不会自动解绑，解除绑定不清仓、不撤单、不转移批准。
+- [Topic 命令](../src/adapters/telegram/session.ts) 只使用入口已授权的聊天、用户和本话题路由。`get_topic_binding_status` 只读本 Session 尚未释放的记录。每次新查询都保存独立回执。重投同一更新保留原结果。General 和其他话题不能借此指定目标 Session。
+- [Outbox 发送前检查](../src/delivery/outbox-store.ts) 用原输入和消息编号关联持久回执。首次发送和每次重试前，core 核对当前机器人、用户、聊天、话题路由和 Session。`active` 与 `closing` 必须仍匹配原绑定编号、代次和状态。未绑定提示要求该 Session 仍无占用。过期提示的投递记为 `cancelled`，原决定和命令回执保留。释放通知记录已完成的事实，重新绑定后仍可投递。
+- [投递循环](../src/delivery/outbox-worker.ts) 不跨网络持有事务。最后一次检查后，已经发出的请求无法撤回。`sendMessage` 结果为 `response_lost` 时保留未知状态，不自动重发。新查询不会改写原送达结果。
 - 当前 agent 只处理 General 模型对话。Session 自然语言解析、真实 Telegram 投递、公网运行和用户体验仍待验收。08 接入真实账户观察，10 和 11 验证具体交易确认、发送资格、在途交易、重试和未决回执归并。强杀实验覆盖进程退出后的恢复，断电恢复未测试。
 
 ```sh
@@ -148,3 +177,27 @@ mise exec -- node --import tsx --test --test-reporter=tap \
 新增的重复创建回归在 `8d220cc` 上先失败。轮询进入 `offset=3` 时，原 Session 缺少第二条 `/session` 的 Inbox 记录。修复后同一用例连续通过五轮。每轮验证第二条命令和原 Topic 的回复均已落库，原 Session 的名称和路由保留，绑定与确认决定均为 0。重启重投不增加收件或回复，另一 Topic 可创建独立 Session。[重复创建回归](../tests/scenarios/session-telegram.test.ts)
 
 本页独立 HTTP 演练用新库重复五轮。每轮解绑先返回 `refused` 和 `pending_text`，放弃返回 `withdrawn`，重投查回原拒绝，新确认返回 `closing`。最终每轮均查到一个系统版本、一条 `closed` 绑定和九条命令回执。Inbox 保留普通消息原文，处理记录指向对应的放弃命令。
+
+### 断连与限流回放
+
+`2631bf1` 上，回环服务读完绑定通知后断连。强杀重启后，裸 `/unbind` 和 `/binding` 各留下 1 条待处理文本。另两次回放分别对第一代 `closing`、`active` 首发返回 HTTP 429 和 `retry_after=2`。第二代成功后，两次各收到 1 条迟到的第一代提示。
+
+`1518156` 的[四条回归](../tests/scenarios/session-telegram.test.ts)使用新库和回环 Bot API。以下命令连续跑五轮。每轮 4 项全部通过，合计 20 项，0 失败、0 跳过。每轮总耗时中位数 12.172 秒，范围 12.121 至 12.304 秒，包含进程启动、轮询和重试等待。
+
+```sh
+for round in 1 2 3 4 5; do
+  mise exec -- node --import tsx --test --test-reporter=tap \
+    --test-name-pattern='Topic (recovers|drops|suppresses)' tests/scenarios/session-telegram.test.ts || exit 1
+done
+```
+
+| 回环故障 | 每轮观测 |
+| --- | --- |
+| 绑定通知断连后 `SIGKILL` | 原通知仅发起 1 次，重启后仍为 `response_lost`。重按原按钮可发现 `/binding`。两条查询产生 0 条待处理文本。从新回复复制解绑命令后仍为 `active`，单独确认后查到 `closed`。 |
+| 首发前状态已变化 | 暂缓另一条回复，先完成解绑。过期的查询回复和解绑进度发出 0 次。重复创建的回复、释放通知和新的未绑定查询均送达。 |
+| 查询限流后撤权重启 | 仅仍获授权用户的新查询送达。未授权聊天和用户无查询输入记录。其他 Topic 只能查自己的状态。 |
+| 第一代 `closing` 或 `active` 首发限流 | 两种情况各验证一次。先让回环服务拒绝首发，再运行释放循环。第二代成功后等到重试到期。被限流的正文各只请求 1 次，释放后迟到提示合计 0 条。原回执仍为 `active` 和 `closing`，绑定历史为第一代 `closed`、第二代 `active`。 |
+
+另用独立 core 进程按默认周期运行解绑循环，重复五轮。回环服务在重复创建的回复返回前安排解绑点击，使 `closing` 首发遇到同样的 429。五轮均先收到释放和第二代绑定，第二代送达距重试到期还有 1.358 至 1.376 秒。观察至到期后至少 250 毫秒，旧进度实际请求均为 1 次，迟到消息共 0 条。单轮总耗时中位数 3.881 秒，范围 3.852 至 3.890 秒。这组独立进程观测与上面的可控时序回归分开统计。
+
+同一代码版本运行 `mise exec -- pnpm check`，类型检查通过，五组共 266 项测试通过，0 跳过。按上面的两条 `test:binding-race` 命令各跑五轮，每组 250 对、500 条确认回执。每对恰好一个归属，回执差异为 0，完整性和外键检查通过。沿用首次交付的计时口径，本地事务中位数 5.621 毫秒，范围 1.253 至 15.670 毫秒。回环 HTTP 中位数 5.655 毫秒，范围 2.122 至 31.222 毫秒。

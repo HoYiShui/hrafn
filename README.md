@@ -39,6 +39,8 @@ mise exec -- pnpm check
 
 在独立 core 上分别确认系统和合成账户绑定，再显式解绑并查询历史。运行 `mise exec -- pnpm test:bindings` 验证回环 HTTP、Telegram Topic 回放、抢绑与恢复。[07 操作手册](docs/SESSION_BINDINGS.md)
 
+在原 Telegram Topic 发送 `/binding`，可查当前绑定和代次。复制回复中的 `/unbind <binding_ref>` 查看解绑展示，核对后单独确认。[找回绑定并解绑](docs/SESSION_BINDINGS.md#找回绑定并解绑)
+
 待处理的 Session 文本会阻止确认。误发时由原发送者放弃指定文本，再重新确认。[放弃一条误发文本](docs/SESSION_BINDINGS.md#放弃一条误发文本)
 
 ## 联调 General 对话
