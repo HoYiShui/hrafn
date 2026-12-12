@@ -76,7 +76,7 @@ function has_same_depth(left: Depth, right: Depth) {
 export class MarketBook {
   private generation = 0;
   private sample?: Sample;
-  private backpack_watermark?: bigint;
+  private backpack_watermark?: { id: bigint; conflict: boolean };
   private state: "disconnected" | "awaiting_snapshot" | "ready" | "conflict" | "gap" | "invalid_time" | "expired" = "disconnected";
 
   constructor(readonly exchange: Exchange) {}
@@ -116,23 +116,26 @@ export class MarketBook {
   private record_backpack(frame: Frame, id: bigint, observed_at_ms: number) {
     const sample = this.sample;
     const previous = sample?.frame;
-    if (this.backpack_watermark !== undefined && id < this.backpack_watermark) return;
-    if (frame.kind === "delta" && this.backpack_watermark === undefined) return;
-    this.backpack_watermark = id;
+    const watermark = this.backpack_watermark;
+    if (watermark && id < watermark.id) return;
+    if (frame.kind === "delta" && !watermark) return;
+    if (watermark?.id === id && watermark.conflict) {
+      this.state = "conflict";
+      return;
+    }
+    this.backpack_watermark = { id, conflict: false };
 
     if (sample && frame.update_id === previous?.update_id) {
-      if (frame.kind === "delta") {
-        // A REST snapshot already includes this delta. Only compare two deltas.
-        if (previous.kind === "delta" && (frame.first_id !== previous.first_id || !has_same_depth(frame, previous))) {
-          this.state = "conflict";
-        }
-        return;
-      }
-      if (!has_same_depth(frame, sample.depth)) {
+      // A REST snapshot already includes a delta ending at the same sequence.
+      const conflict = frame.kind === "delta"
+        ? previous.kind === "delta" && (frame.first_id !== previous.first_id || !has_same_depth(frame, previous))
+        : !has_same_depth(frame, sample.depth);
+      if (conflict) {
+        this.backpack_watermark.conflict = true;
         this.state = "conflict";
         return;
       }
-      if (this.state === "ready" || this.state === "conflict" || frame.source_time_us === previous.source_time_us) return;
+      if (frame.kind === "delta" || this.state === "ready" || frame.source_time_us === previous.source_time_us) return;
     }
 
     const source = frame.source_time_us;

@@ -138,6 +138,12 @@ test("Backpack rejects conflicting full snapshots at the same sequence", () => {
   assert.equal(book.get(now).status, "current");
   book.record(generation, { ...first, bids: first.bids.slice(1) }, now);
   assert.equal(book.get(now).status, "unknown");
+  book.disconnect(generation);
+  const next = book.start();
+  book.record(next, bp("1797080011000000", "10"), now);
+  assert.equal(book.get(now).status, "unknown");
+  book.record(next, bp("1797080011000000", "11"), now);
+  assert.equal(book.get(now).status, "current");
 });
 
 test("Backpack applies contiguous changes to depth, requires a snapshot after gaps and reconnects", () => {
