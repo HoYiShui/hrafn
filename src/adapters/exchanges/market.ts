@@ -68,10 +68,16 @@ function apply_changes(previous: Level[], changes: Level[], side: "bid" | "ask")
 }
 
 type Sample = { frame: Frame; depth: Depth; observed_at_ms: number };
+
+function has_same_depth(left: Depth, right: Depth) {
+  return JSON.stringify([left.bids, left.asks]) === JSON.stringify([right.bids, right.asks]);
+}
+
 export class MarketBook {
   private generation = 0;
   private sample?: Sample;
-  private state: "disconnected" | "awaiting_snapshot" | "ready" | "conflict" | "gap" | "invalid_time" = "disconnected";
+  private backpack_watermark?: bigint;
+  private state: "disconnected" | "awaiting_snapshot" | "ready" | "conflict" | "gap" | "invalid_time" | "expired" = "disconnected";
 
   constructor(readonly exchange: Exchange) {}
 
@@ -86,40 +92,88 @@ export class MarketBook {
 
   record(generation: number, frame: Frame, observed_at_ms: number) {
     if (generation !== this.generation || this.state === "disconnected" || frame.exchange !== this.exchange) return;
-    const previous = this.sample?.frame;
+    this.mark_expired_if_stale(observed_at_ms);
+    if (frame.update_id !== null) {
+      this.record_backpack(frame, BigInt(frame.update_id), observed_at_ms);
+      return;
+    }
     const source = frame.source_time_us;
+    const previous = this.sample?.frame;
     if (!source || get_freshness(source, observed_at_ms, observed_at_ms) === "unknown") {
       this.state = "invalid_time";
       return;
     }
     if (previous?.source_time_us) {
       if (source < previous.source_time_us) return;
-      if (frame.update_id && previous.update_id && BigInt(frame.update_id) < BigInt(previous.update_id)) return;
-      if (source === previous.source_time_us || (frame.update_id && frame.update_id === previous.update_id)) {
-        if (frame.update_id !== previous.update_id || JSON.stringify([frame.bids, frame.asks]) !==
-            JSON.stringify([previous.bids, previous.asks])) this.state = "conflict";
+      if (source === previous.source_time_us) {
+        if (!has_same_depth(frame, previous)) this.state = "conflict";
         return;
       }
     }
-    let depth: Depth = { bids: frame.bids, asks: frame.asks };
-    if (frame.kind === "delta") {
-      if (this.state !== "ready" || !this.sample || !previous?.update_id) return;
-      if (BigInt(frame.first_id) > BigInt(previous.update_id) + 1n) {
-        this.state = "gap";
+    this.record_sample({ frame, depth: frame, observed_at_ms });
+  }
+
+  private record_backpack(frame: Frame, id: bigint, observed_at_ms: number) {
+    const sample = this.sample;
+    const previous = sample?.frame;
+    if (this.backpack_watermark !== undefined && id < this.backpack_watermark) return;
+    if (frame.kind === "delta" && this.backpack_watermark === undefined) return;
+    this.backpack_watermark = id;
+
+    if (sample && frame.update_id === previous?.update_id) {
+      if (frame.kind === "delta") {
+        // A REST snapshot already includes this delta. Only compare two deltas.
+        if (previous.kind === "delta" && (frame.first_id !== previous.first_id || !has_same_depth(frame, previous))) {
+          this.state = "conflict";
+        }
         return;
       }
-      depth = { bids: apply_changes(this.sample.depth.bids, frame.bids, "bid"),
-        asks: apply_changes(this.sample.depth.asks, frame.asks, "ask") };
-      if (!is_ordered(depth)) {
-        this.state = "gap";
+      if (!has_same_depth(frame, sample.depth)) {
+        this.state = "conflict";
         return;
       }
+      if (this.state === "ready" || this.state === "conflict" || frame.source_time_us === previous.source_time_us) return;
     }
-    this.sample = { frame, depth, observed_at_ms };
+
+    const source = frame.source_time_us;
+    if (!source || (previous?.source_time_us && source < previous.source_time_us)
+        || get_freshness(source, observed_at_ms, observed_at_ms) === "unknown") {
+      this.state = "invalid_time";
+      return;
+    }
+    if (frame.kind === "snapshot") {
+      this.record_sample({ frame, depth: frame, observed_at_ms });
+      return;
+    }
+    if (this.state !== "ready" || !sample || previous?.update_id == null) return;
+    if (BigInt(frame.first_id) > BigInt(previous.update_id) + 1n) {
+      this.state = "gap";
+      return;
+    }
+    const depth = { bids: apply_changes(sample.depth.bids, frame.bids, "bid"),
+      asks: apply_changes(sample.depth.asks, frame.asks, "ask") };
+    if (!is_ordered(depth)) {
+      this.state = "gap";
+      return;
+    }
+    this.record_sample({ frame, depth, observed_at_ms });
+  }
+
+  private record_sample(sample: Sample) {
+    this.sample = sample;
     this.state = "ready";
+    this.mark_expired_if_stale(sample.observed_at_ms);
+  }
+
+  private mark_expired_if_stale(now: number) {
+    const sample = this.sample;
+    if (this.state === "ready" && sample && get_freshness(sample.frame.source_time_us, sample.observed_at_ms, now) === "stale") {
+      this.state = "expired";
+    }
   }
 
   get(now: number) {
+    this.mark_expired_if_stale(now);
     const sample = this.sample;
     const bid = sample?.depth.bids[0], ask = sample?.depth.asks[0];
     const status = !sample || this.state === "conflict" || this.state === "invalid_time" ? "unknown"

@@ -70,6 +70,76 @@ test("missing and future source times never mature into fresh facts", () => {
   assert.equal(book.get(now).status, "stale");
 });
 
+test("Backpack ignores REST-covered deltas and still rejects conflicting applied deltas", () => {
+  const book = new MarketBook("backpack");
+  const generation = book.start();
+  book.record(generation, bp("1797080010999998", "10"), now);
+  book.record(generation, delta("10"), now);
+  assert.equal(book.get(now).quote?.bid.price, "2");
+  book.record(generation, delta("11"), now);
+  assert.equal(book.get(now).quote?.bid.price, "1");
+  book.record(generation, delta("11", "1797080010999998", "3"), now);
+  assert.equal(book.get(now).status, "unknown");
+  book.record(generation, delta("11"), now);
+  assert.equal(book.get(now).quote, null);
+});
+
+test("Backpack hides an old quote when a newer deletion has an older timestamp", () => {
+  const book = new MarketBook("backpack");
+  const generation = book.start();
+  book.record(generation, bp("1797080011000000", "10"), now);
+  assert.equal(book.get(now).quote?.bid.price, "2");
+  book.record(generation, delta("11"), now);
+  assert.equal(book.get(now).quote, null);
+  book.record(generation, bp("1797080011001000", "11"), now + 1);
+  assert.equal(book.get(now + 1).status, "current");
+});
+
+test("Backpack remembers a seen gap across reconnects until a snapshot covers it", () => {
+  const book = new MarketBook("backpack");
+  const first = book.start();
+  book.record(first, bp("1797080010999998", "10"), now);
+  book.record(first, delta("12"), now);
+  assert.equal(book.get(now).status, "stale");
+  book.disconnect(first);
+  const next = book.start();
+  book.record(next, bp("1797080011000000", "11"), now);
+  assert.equal(book.get(now).quote, null);
+  book.record(next, bp("1797080011001000", "12"), now + 1);
+  assert.equal(book.get(now + 1).status, "current");
+});
+
+test("Backpack needs a fresh snapshot after expiry, including after clock rollback", () => {
+  for (const observe_expiry of [true, false]) {
+    const book = new MarketBook("backpack");
+    const generation = book.start();
+    book.record(generation, bp("1797080010999998", "10"), now);
+    assert.equal(book.get(now).status, "current");
+    if (observe_expiry) {
+      assert.equal(book.get(now + 30000).status, "stale");
+      assert.equal(book.get(now).status, "stale");
+      book.record(generation, bp("1797080010999998", "10"), now);
+      assert.equal(book.get(now).status, "stale");
+    }
+    book.record(generation, delta("11", "1797080041000000"), now + 30000);
+    assert.equal(book.get(now + 30000).quote, null);
+    book.record(generation, bp("1797080041000000", "11"), now + 30000);
+    assert.equal(book.get(now + 30000).status, "current");
+    book.record(generation, delta("12", "1797080041000000"), now + 30000);
+    assert.equal(book.get(now + 30000).quote?.bid.price, "1");
+  }
+});
+
+test("Backpack rejects conflicting full snapshots at the same sequence", () => {
+  const book = new MarketBook("backpack");
+  const generation = book.start();
+  const first = bp("1797080010999998", "10");
+  book.record(generation, first, now);
+  assert.equal(book.get(now).status, "current");
+  book.record(generation, { ...first, bids: first.bids.slice(1) }, now);
+  assert.equal(book.get(now).status, "unknown");
+});
+
 test("Backpack applies contiguous changes to depth, requires a snapshot after gaps and reconnects", () => {
   const book = new MarketBook("backpack");
   const generation = book.start();
