@@ -4,6 +4,8 @@
 
 遇到明确的限流拒绝时，core 按 Telegram 的等待时间安排重试，最多尝试三次。连接关闭、超时或无法验证响应时，未知 send 保留 `response_lost`。Telegram Bot API 缺少按客户端请求 ID 查询 send 的接口，core 保留原回执供核对。
 
+Session 的 Telegram 用户回执在首次发送及每次重试前核对原 Inbox 的机器人、用户及目标，以及当前 Session 路由。聊天也必须在当前白名单中。身份、路由或绑定状态失效时取消投递，原 Inbox 和 Outbox 正文保留。解绑完成等没有发起人的系统通知按自身目标投递。[撤权后重启](../../docs/SESSION_BINDINGS.md#撤权后重启)
+
 健康选择按 revision 递增。core 启用后发送一条说明消息，保存远端消息 ID 后才安排置顶。停用或换目标会取消过时且尚未发送的操作。旧 pin 确认成功后，core 为原消息安排定向 unpin。健康 API 和 CLI 显示期望状态、已知渠道回执、未决项和失败原因。
 
 pin 回包丢失后，原 Outbox 项保留旧目标和 `response_lost`。core 在运行中和重启后通过 `getChat` 核对。首次等待 1 秒，后续空查或查到无关置顶时以 1 秒起步指数退避至 60 秒。Telegram 限流等待时间最多取 24 小时。核对期间，实际状态为 `unknown`，普通投递和新 pin 可继续调度。旧版在 pin 未决时保存的空观察回执仍保留，core 继续核对原 pin。

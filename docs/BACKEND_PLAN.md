@@ -116,7 +116,7 @@
 
 PR #10 的本机验收覆盖回环 HTTP、Telegram Topic 回放、双进程抢绑和进程恢复。前序文本会阻止确认。误发时，原发送者可以放弃本人尚未纳入 Run 且未关联澄清的一条文本，再重新确认。真实渠道、Session 自然语言处理和实际交易留待后续验收。[操作手册与本机实测](SESSION_BINDINGS.md#本机实测)
 
-已授权 Topic 可用 `/binding` 查当前绑定，再单独确认解绑。core 保留送达未知的原回执，在首次发送和重试前核对绑定身份与状态。[断连与限流回放](SESSION_BINDINGS.md#断连与限流回放)
+已授权 Topic 可用 `/binding` 查当前绑定，再单独确认解绑。core 在首次发送和重试 Session 用户回执前，按原 Inbox 核对当前授权与 Topic 路由。绑定状态回执还核对绑定编号、代次和状态。core 保留送达未知的原回执。[断连与限流回放](SESSION_BINDINGS.md#断连与限流回放) · [撤权后重启](SESSION_BINDINGS.md#撤权后重启)
 
 ### 08 只读行情和账户事实
 
