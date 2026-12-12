@@ -47,17 +47,17 @@ const native_callback = z.looseObject({
 export const telegram_updates = z.array(z.looseObject(native_update.shape)).max(100);
 type TelegramUpdate = z.infer<typeof telegram_updates>[number];
 
-type TopicReply = { kind: "none" } | { kind: "invalid" } | { kind: "bot_message"; bot_source: string; message_id: string };
+type TopicReply = { kind: "invalid" } | { kind: "bot_message"; bot_source: string; message_id: string };
 
-function parse_topic_reply(message: z.infer<typeof native_text>, thread: string): TopicReply {
+function parse_topic_reply(message: z.infer<typeof native_text>, thread: string): TopicReply | undefined {
   if (message.external_reply !== undefined) return { kind: "invalid" };
-  if (message.reply_to_message === undefined) return { kind: "none" };
+  if (message.reply_to_message === undefined) return;
   const parent = native_reply_parent.safeParse(message.reply_to_message);
   if (!parent.success || parent.data.chat.id !== message.chat.id ||
       (parent.data.message_thread_id !== undefined && String(parent.data.message_thread_id) !== thread)) return { kind: "invalid" };
   const { message_id, from, message_thread_id, is_topic_message } = parent.data;
   // Telegram can report the Topic's root as the parent of ordinary messages.
-  if (String(message_id) === thread) return { kind: "none" };
+  if (String(message_id) === thread) return;
   if (!from?.is_bot || !is_topic_message || message_thread_id === undefined) return { kind: "invalid" };
   return { kind: "bot_message", bot_source: `telegram:${from.id}`, message_id: String(message_id) };
 }
@@ -76,7 +76,9 @@ export function parse_telegram_input(update: TelegramUpdate) {
     topic: origin.is_topic_message && thread !== undefined && thread > 1
       ? { kind: "topic", topic_id: String(thread) } : { kind: "general" } };
   const common = { target, user_id: String(user.id) };
-  if (message.success) return { ...common, kind: "user_message" as const, text: message.data.text,
-    reply: target.topic.kind === "topic" ? parse_topic_reply(message.data, target.topic.topic_id) : undefined };
+  if (message.success) {
+    const reply = target.topic.kind === "topic" ? parse_topic_reply(message.data, target.topic.topic_id) : undefined;
+    return { ...common, kind: "user_message" as const, text: message.data.text, ...(reply && { reply }) };
+  }
   if (callback.success) return { ...common, kind: "user_callback" as const, data: callback.data.data };
 }
