@@ -69,7 +69,7 @@ core 执行 worker 与 reconciler 都调用 `trading.reconcile_submission`。rec
 
 `src/bootstrap/` 按上述角色组装依赖，生产推荐三进程，开发可合并。ToolRuntime 是 core 内正式模块，不增加第四个进程或通用远程服务框架。开发合并启动仍执行相同的身份、代次、schema 与权限校验契约。共享数据库不证明操作系统安全沙箱已经成立。跨进程交接引用持久业务事实：批准与 ItemRef 执行待办同事务保存，core 读取现行批准、绑定与事实，内存通知仅唤醒。agent 解析自然语言或请求业务命令时仍遵守宿主身份和原输入接受契约，不提供模型直接下单工具。
 
-Tailscale 只解决连通，API 仍做应用认证。Linux 与 systemd 沿用部署方向，后端使用 mise 固定 Node.js 24.13.1 与 pnpm 10.29.2，TypeScript 5.9.3 和 tsx 4.23.15 用于设计验证；生产构建配置及真实角色生命周期待实现。当前入口直接运行 TS，`pnpm dev --help` 输出用途；`pnpm dev --roles=core,agent` 在任何角色启动前整体报 `bootstrap not implemented` 并以 1 退出，不建立网络或数据库连接。未来按角色启动、停止和重启，统一维护实例身份与共享目录。关闭时先停止领取新任务，再处理尚未退出的实际调用；客户端关闭不停止后端。角色重启不清空领取历史、checkpoint 或未决请求。
+Tailscale 只解决连通，API 仍做应用认证。Linux 与 systemd 沿用部署方向，后端使用 mise 固定 Node.js 24.13.1 与 pnpm 10.29.2，TypeScript 5.9.3 和 tsx 4.23.15 用于设计验证；生产构建配置及真实角色生命周期待实现。当前入口直接运行 TS。`pnpm start:core` 使用显式 `HRAFN_DB_PATH` 启动 Telegram long poll、Outbox 与可选的本机 HTTP 调试入口。`pnpm dev --roles=core,agent` 在任何角色启动前整体报 `bootstrap not implemented` 并以 1 退出。角色和配置细节见 [启动文档](../src/bootstrap/README.md)。关闭时先停止领取新任务，再处理尚未退出的实际调用；客户端关闭不停止后端。角色重启不清空领取历史、checkpoint 或未决请求。
 
 Hyperliquid 与 Backpack 都属于首版，Hyperliquid 优先调试且交易只覆盖永续。共用端口名称不抹平两家账户、签名、请求身份、订单历史和保护语义。实测未完成的组合在能力视图中明确显示未验证。本文不新增任何真实账户操作授权。
 
@@ -168,7 +168,7 @@ General 需要模型时照常保存输入、Run、step、checkpoint 与回复。
 
 Outbox 区分 send/pin/edit/unpin，保存 setting revision、固定目标、受管原 send 引用、remote message 身份及本操作回执。健康专表只记录当前选择与已采用的 send 引用；实际状态和未完成操作从 Outbox 读取，包含旧 revision 和旧目标的未决清理，不由选择布尔值推断已启停。只能操作本功能已保存回执的消息，禁止 unpinAll。
 
-恢复及发送前重读当前设置：过期且未发送的 send/pin/edit 取消；已在途或 response_lost 先查回，不盲目重发。迟到结果只更新原 Outbox，采用当前受管消息另以 revision CAS；禁用或换目标后的旧 send/pin 成功，按当前 revision 排队定向 unpin 清理旧消息。先保存 send 回执再排队 pin；edit 与 pin 也各有自身回执。每个受管消息的相关操作由已有 core 投递 worker 顺序推进，不能把 lease 过期当作旧网络调用已退出；未知结果未查明前不报告关闭完成。扫描当前设置与所有未决健康 Outbox，恢复与 Episode 无关，不增服务。
+core 在恢复及发送前重读当前设置，取消过期且尚未发送的 send、pin 和 edit。先保存 send 回执再排队 pin。edit 与 pin 各有自身回执。接纳当前受管消息使用 revision CAS，迟到结果登记在原 Outbox 项。禁用或换目标后的旧 pin 确认成功后，core 按当前 revision 排队定向 unpin。core 对回包丢失的 pin 持久安排只读核对，空查或查到无关置顶后按有界退避继续核对。确认 pin 后才允许撤顶，且只向 `getChat` 中目标和作者都匹配的消息发送定向 unpin。已确认 pin 后若 unpin 回包丢失，空查可确认撤顶。未决 pin 保持 `unknown`，普通投递可继续。恢复扫描当前设置和旧 revision 的未决健康 Outbox，由现有 core 投递 worker 推进，与 Episode 无关。
 
 ### 2.3 调用身份与交易提交记录
 

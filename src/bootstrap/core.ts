@@ -1,5 +1,67 @@
+import { once } from "node:events";
+import { route_api_request } from "../adapters/http/api.js";
+import { start_http } from "../adapters/http/server.js";
+import { create_telegram_client } from "../adapters/telegram/client.js";
+import { poll_telegram, type TelegramPollStatus } from "../adapters/telegram/poll.js";
+import type { TelegramAccess } from "../adapters/telegram/protocol.js";
+import { run_outbox } from "../delivery/outbox-worker.js";
+import { open_database } from "../store/db.js";
 import type { RoleConfig } from "./config.js";
+import { acquire_core_lock, resolve_core_database } from "./core-lock.js";
 
-export function start_core(_config: Extract<RoleConfig, { kind: "core" }>): never {
-  throw new Error("bootstrap not implemented: core");
+export async function start_core(config: Extract<RoleConfig, { kind: "core" }>): Promise<void> {
+  if (!config.HRAFN_DB_PATH) throw new Error("HRAFN_DB_PATH required");
+  const shutdown = new AbortController();
+  let externally_stopped = false;
+  const stop = () => { externally_stopped = true; shutdown.abort(); };
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
+  process.on("disconnect", stop);
+  try {
+    if (process.send && !process.connected) return;
+    process.umask(0o077);
+    const path = resolve_core_database(config.HRAFN_DB_PATH);
+    using lock = acquire_core_lock(path);
+    const db = await open_database(path, { busy_timeout_ms: 1000, max_attempts: 1 });
+    try {
+      if (shutdown.signal.aborted) return;
+      await db.execute("ensure_general_scope", Date.now(), shutdown.signal);
+      const { TELEGRAM_BOT_TOKEN: token, TELEGRAM_ALLOWED_CHAT_IDS: chats, TELEGRAM_ALLOWED_USER_IDS: users } = config;
+      const telegram: TelegramAccess | undefined = token && chats && users ? {
+        source: `telegram:${token.slice(0, token.indexOf(":"))}`, chats: new Set(chats), users: new Set(users),
+      } : undefined;
+      const client = token && telegram ? create_telegram_client(token, config.TELEGRAM_API_BASE_URL) : undefined;
+      const { TELEGRAM_HEALTH_CHAT_ID: health_chat, TELEGRAM_HEALTH_TOPIC_ID: health_topic } = config;
+      if (telegram && health_chat) {
+        await db.execute("initialize_health_setting", { enabled: config.TELEGRAM_PINNED_STATUS, now: Date.now(), target: {
+          channel: "telegram", chat_id: health_chat, topic: health_topic ? { kind: "topic", topic_id: health_topic } : { kind: "general" },
+        } }, shutdown.signal);
+      }
+      await db.execute("recover_outbox", Date.now(), shutdown.signal);
+      const poll_status: TelegramPollStatus = { connected: false, last_poll_at: null };
+      const stop_http = config.api.kind === "enabled"
+        ? await start_http(config.api, (request) => route_api_request(db, request, poll_status, telegram), shutdown.signal)
+        : undefined;
+      const tasks = client && telegram && !shutdown.signal.aborted
+        ? [poll_telegram(db, client, telegram, poll_status, shutdown.signal), run_outbox(db, client, telegram, shutdown.signal)]
+        : [];
+      try {
+        if (!shutdown.signal.aborted) {
+          process.stdout.write(`${JSON.stringify({ kind: "core_ready", api_enabled: !!stop_http })}\n`);
+          await Promise.race([once(shutdown.signal, "abort"), ...tasks]);
+        }
+      } finally {
+        shutdown.abort();
+        await Promise.allSettled([stop_http?.(), ...tasks]);
+      }
+    } finally {
+      await db.close();
+    }
+  } catch (error) {
+    if (!externally_stopped) throw error;
+  } finally {
+    process.off("SIGTERM", stop);
+    process.off("SIGINT", stop);
+    process.off("disconnect", stop);
+  }
 }

@@ -33,21 +33,13 @@ mise exec -- pnpm install --frozen-lockfile
 mise exec -- pnpm check
 ```
 
-`pnpm typecheck` 检查源码、协议声明及类型正负样例，保留 NodeNext ESM、strict、exactOptionalPropertyTypes 与 noUncheckedIndexedAccess。`pnpm test:db` 执行 SQLite schema、文件竞争和恢复测试。`pnpm test:bootstrap` 验证协议解析与角色配置。`pnpm test:cli` 验证[只读调试命令](src/cli/README.md)。`pnpm test:recovery` 验证 Inbox 和 Run 的并发与故障恢复。`pnpm check` 运行类型检查和这四组测试。tsx 只负责运行 TypeScript，不代替类型检查。
+`pnpm typecheck` 检查源码、协议声明及类型正负样例，保留 NodeNext ESM、strict、exactOptionalPropertyTypes 与 noUncheckedIndexedAccess。`pnpm test:db` 执行 SQLite schema、文件竞争和恢复测试。`pnpm test:bootstrap` 验证协议解析与角色配置。`pnpm test:cli` 验证[只读调试命令](src/cli/README.md)。`pnpm test:recovery` 验证 Inbox 和 Run 的并发与故障恢复。`pnpm test:scenarios` 验证本机 HTTP、Telegram 与投递。`pnpm check` 运行类型检查和以上五组测试。tsx 只负责运行 TypeScript，类型检查由 tsc 执行。
 
-## 入口骨架
+## 启动 core 与查回回执
 
-Node.js 24.13.1、pnpm 10.29.2、TypeScript 5.9.3、tsx 4.23.15 保持不变。init 新增的 Zod 固定为 4.6.7。当前直接运行 TS 源码，不提供 dist 构建或可部署服务。
+为 `HRAFN_DB_PATH` 设置隔离 SQLite 文件的绝对路径，再运行 `mise exec -- pnpm start:core`。设置 `API_AUTH_TOKEN` 可启用本机 API。`mise exec -- pnpm --silent hrafn --help` 列出接收、回执、健康和检查命令。完整示例见 [CLI](src/cli/README.md) 和 [角色启动配置](src/bootstrap/README.md)。
 
-```sh
-mise exec -- pnpm dev --help
-mise exec -- pnpm dev --roles=core,agent
-mise exec -- pnpm start:core
-mise exec -- pnpm start:agent
-mise exec -- pnpm start:reconciler
-```
-
-`--help` 输出用途与骨架状态并以 0 退出。`--roles=` 接受 `core`、`agent` 和 `reconciler` 的任意非空、无重复组合。`dev` 和 `start:*` 先校验所选角色的配置。配置合法时，当前所有组合仍会在创建任何角色进程前整体报 `bootstrap not implemented`，以 1 退出。环境变量和子进程的约定见[角色启动配置](src/bootstrap/README.md#进程边界)。
+当前入口直接执行 TypeScript。`dev` 和 `start:*` 在创建子进程前校验所有选定角色的配置。含 agent 或 reconciler 的组合整体退出。
 
 ## 当前目录
 
@@ -78,9 +70,9 @@ tests/
   db/                 schema、SQLite Worker 和故障恢复测试
   cli/                只读调试命令测试
   recovery/           Inbox 与 Run 双进程及故障恢复测试
-  scenarios/          后续真实场景回放说明
+  scenarios/          本机 HTTP、Telegram 和投递回放
 ```
 
-[SQLite 文件连接](src/store/README.md) 说明如何打开数据库、注册本地事务和恢复未知结果。角色装配和业务工具仍待实现。HTTP 框架、Decimal 与 SDK 仍待选。agent 可以有 LLM 配置但不能持交易所凭据；reconciler 只读交易所，但须通过业务接口写核对事实。runtime 负责编排，trading 和 delivery 保留各自职责。
+[SQLite 文件连接](src/store/README.md) 说明如何打开数据库、注册本地事务和恢复未知结果。core 使用 `node:http` 提供本机入口。Decimal 与交易所 SDK 仍待选。agent 可以有 LLM 配置但不能持交易所凭据。reconciler 只读交易所，通过业务接口写核对事实。runtime 负责编排，trading 和 delivery 保留各自职责。
 
-持久化说明位于 `docs/PERSISTENCE.md`，旧图仅本地保留并忽略。SQL 与协议按原字节迁入 src，原 37 项验证仍对应既有 SHA，bootstrap 检查另计。场景目录尚无测试。U1–U12 是用户消息编号。检查通过不等于真实模型、渠道或交易所接入验收。
+持久化说明见 [PERSISTENCE](docs/PERSISTENCE.md)。可运行的本机会话和断线恢复验证见 [场景说明](tests/scenarios/README.md)。真实模型、Telegram 群和交易所接入另行验收。

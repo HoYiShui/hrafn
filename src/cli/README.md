@@ -8,6 +8,40 @@ mise exec -- pnpm --silent hrafn inspect --db ./fixture.sqlite
 mise exec -- pnpm --silent hrafn inspect --db ./fixture.sqlite --scope general-scope --limit 5
 ```
 
+## Send and recover a loopback receipt
+
+Set `API_AUTH_TOKEN` in the environment that runs core and the client. Set `API_PORT` in both environments if you use a port other than `8000`. Start core from the repository root with an isolated database.
+
+```sh
+export HRAFN_DB_PATH="$(mktemp -d)/hrafn.sqlite"
+export API_AUTH_TOKEN="$(mise exec -- node -p 'require("node:crypto").randomUUID()')"
+mise exec -- pnpm start:core
+```
+
+Run the client with the same environment values. `send` reads UTF-8 text from stdin. The client prints a receipt without the message text. Keep the request ID and scope when reconnecting or retrying.
+
+```sh
+printf '%s' 'synthetic example' | mise exec -- pnpm --silent hrafn send --request-id demo-1
+mise exec -- pnpm --silent hrafn receipt --request-id demo-1
+mise exec -- pnpm --silent hrafn health
+```
+
+Pass `--scope "session:<id>"` to send or query a Session message. Supply the exact ID, including any Unicode characters or spaces. With Telegram configured, use the ID returned by `/hrafn_receipt` and the sending user's ID. For example, use `receipt --request-id=-111:14 --telegram-user 42 --scope session:test-session`. The result includes `delivery` when core queued a deterministic reply.
+
+Use `health-pin --request-id change-1 --revision 1 --enabled false` to disable the configured Telegram pin. Read the current revision with `health` before making a new choice. To configure a target for the first time, use `--revision 0 --chat-id=<id>` and optionally `--topic-id <id>`. Use the revision in the returned receipt for the next change.
+
+| Exit | API client result |
+| --- | --- |
+| `0` | Success or help |
+| `2` | `INVALID_ARGUMENTS` |
+| `7` | `API_CONFIG` |
+| `8` | `UNAUTHORIZED` |
+| `9` | `NOT_FOUND` |
+| `10` | `IDEMPOTENCY_CONFLICT` or `REVISION_CONFLICT` |
+| `11` | `API_UNAVAILABLE`, including an unknown outcome after a timeout |
+
+## Inspect a database
+
 `inspect` reads an existing Hrafn SQLite database. It requires database `PRAGMA user_version` 1. `--scope` selects an exact ConversationScope ID. `--limit` selects 1 to 100 recent rows per table and defaults to 20. Counts cover all matching rows.
 
 Success prints one JSON object to stdout. It includes status counts and recent diagnostics for Inbox, AgentRun, Job, and Outbox. The output uses allowlisted status, kind, and operation labels, plus counters and timestamps. It omits row IDs, scope IDs, message bodies, account and channel identifiers, and credentials.

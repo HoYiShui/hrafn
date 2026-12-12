@@ -6,11 +6,10 @@ import { build_role_env, parse_role_config } from "./config.js";
 import { parse_bootstrap_options, type Role } from "./options.js";
 
 const usage = `Usage: pnpm dev --help
-       pnpm dev --roles=core,agent,reconciler
+       HRAFN_DB_PATH=<absolute-path> pnpm dev --roles=core
 
-hrafn bootstrap skeleton: services are not implemented.
-Select any nonempty combination of core, agent, reconciler without duplicates.
-All roles are checked before startup; this version starts no services.
+Starts core. Set API_AUTH_TOKEN to enable the loopback API.
+Every selected role must pass preflight before any role starts.
 `;
 
 function format_parse_error(error: ParseError): string {
@@ -25,6 +24,7 @@ function get_bootstrap_failure(roles: readonly Role[], source: Readonly<NodeJS.P
   if (roles.some((role) => !assembled_roles.has(role))) {
     return `bootstrap not implemented: ${roles.join(",")}`;
   }
+  if (roles.includes("core") && !source.HRAFN_DB_PATH) return "core: HRAFN_DB_PATH: missing configuration";
 }
 
 function start_role_processes(roles: readonly Role[], source: Readonly<NodeJS.ProcessEnv>): void {
@@ -35,18 +35,29 @@ function start_role_processes(roles: readonly Role[], source: Readonly<NodeJS.Pr
       // Node copies parent coverage into a spawn environment unless it has this own key.
       env: { ...build_role_env(role, source), NODE_V8_COVERAGE: undefined },
       shell: false,
-      stdio: "inherit",
+      stdio: ["inherit", "inherit", "inherit", "ipc"],
     });
     child.on("error", () => process.stderr.write(`could not run role process: ${role}\n`));
     return child;
   });
 
+  let stopping = false;
+  function stop_roles(): void {
+    stopping = true;
+    for (const child of children) child.kill("SIGTERM");
+  }
+  process.on("SIGTERM", stop_roles);
+  process.on("SIGINT", stop_roles);
+  let remaining = children.length;
   for (const child of children) {
-    child.once("close", (status) => {
-      if (status === 0 || process.exitCode !== undefined) return;
-      process.exitCode = status ?? 1;
-      for (const sibling of children) {
-        if (sibling !== child) sibling.kill();
+    child.once("close", (status, signal) => {
+      if (!stopping && status !== 0) {
+        process.exitCode = status ?? 1;
+        stop_roles();
+      }
+      if (--remaining === 0) {
+        process.off("SIGTERM", stop_roles);
+        process.off("SIGINT", stop_roles);
       }
     });
   }

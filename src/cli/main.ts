@@ -1,4 +1,5 @@
 import { parseArgs } from "node:util";
+import { api_commands, api_errors, api_help, api_usage, run_api_command } from "./api-client.js";
 import { inspect_database, type InspectOptions } from "./inspect.js";
 
 const default_limit = 20;
@@ -10,9 +11,14 @@ Inspect an existing Hrafn SQLite database. Prints redacted JSON.
   --scope <id>   Filter by exact ConversationScope ID
   --limit <n>    Recent rows per table (1-${max_limit}, default ${default_limit})
   --help         Show this help
+
+${Object.values(api_usage).map((usage) => `  pnpm --silent hrafn ${usage}`).join("\n")}
+
+${api_help}
 `;
 
 const errors = {
+  ...api_errors,
   invalid_arguments: { code: "INVALID_ARGUMENTS", exit: 2 },
   database_unavailable: { code: "DATABASE_UNAVAILABLE", exit: 3 },
   database_snapshot_unavailable: { code: "DATABASE_SNAPSHOT_UNAVAILABLE", exit: 4 },
@@ -47,12 +53,20 @@ function parse_inspect_options(args: string[]): InspectOptions | undefined {
   return scope_id === undefined ? { db: path, limit: row_limit } : { db: path, scope: scope_id, limit: row_limit };
 }
 
-function run_cli(args: string[]): number {
+async function run_cli(args: string[]): Promise<number> {
   const [command, ...flags] = args;
   if (args.length === 0 || (command === "--help" && flags.length === 0) ||
     (command === "inspect" && flags.length === 1 && flags[0] === "--help")) {
     process.stdout.write(help);
     return 0;
+  }
+  const api_command = api_commands.safeParse(command);
+  if (api_command.success) {
+    if (flags.length === 1 && flags[0] === "--help") {
+      process.stdout.write(`Usage: pnpm --silent hrafn ${api_usage[api_command.data]}\n\n${api_help}\n`);
+      return 0;
+    }
+    return run_api_command(api_command.data, flags, write_error);
   }
   if (command !== "inspect") return write_error("invalid_arguments");
 
@@ -74,4 +88,4 @@ function run_cli(args: string[]): number {
   }
 }
 
-process.exitCode = run_cli(process.argv.slice(2));
+process.exitCode = await run_cli(process.argv.slice(2));
