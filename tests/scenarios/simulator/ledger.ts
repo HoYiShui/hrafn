@@ -40,7 +40,9 @@ export function open_ledger_for_tests() {
     CREATE TABLE IF NOT EXISTS fills (
       fill_id TEXT PRIMARY KEY,
       order_id INTEGER NOT NULL REFERENCES orders,
-      quantity TEXT NOT NULL
+      quantity TEXT NOT NULL,
+      price TEXT NOT NULL,
+      executed_at_ms INTEGER NOT NULL CHECK (executed_at_ms >= 0)
     ) STRICT;
     CREATE INDEX IF NOT EXISTS fills_by_order ON fills(order_id, fill_id);
   `);
@@ -57,12 +59,13 @@ export function open_ledger_for_tests() {
   `);
   const select_submission = db.prepare(`SELECT ${submission_columns} WHERE account_id = ? AND client_order_id = ?`);
   const select_order = db.prepare(`SELECT ${order_columns} FROM orders WHERE account_id = ? AND client_order_id = ?`);
-  const select_fills = db.prepare("SELECT fill_id, order_id, quantity FROM fills WHERE order_id = ? ORDER BY fill_id");
+  const fill_columns = "fill_id, order_id, quantity, price, executed_at_ms";
+  const select_fills = db.prepare(`SELECT ${fill_columns} FROM fills WHERE order_id = ? ORDER BY fill_id`);
   const insert_order = db.prepare(`
     INSERT INTO orders(account_id, client_order_id, accepted_at, visible_at, status,
       quantity, cumulative_filled, remaining_quantity, protection) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
-  const insert_fill = db.prepare("INSERT INTO fills(fill_id, order_id, quantity) VALUES (?, ?, ?)");
+  const insert_fill = db.prepare(`INSERT INTO fills(${fill_columns}) VALUES (?, ?, ?, ?, ?)`);
   const mark_dropped = db.prepare("UPDATE receipts SET reply_dropped = 1 WHERE receipt_id = ?");
   const mark_peer_closed = db.prepare("UPDATE receipts SET peer_closed_at = ? WHERE receipt_id = ?");
   const reveal_order = db.prepare("UPDATE orders SET visible_at = ? WHERE order_id = ? AND visible_at IS NULL");
@@ -85,8 +88,13 @@ export function open_ledger_for_tests() {
     const now = Date.now();
     const { lastInsertRowid } = insert_order.run(account_id, client_order_id, now,
       fault === "hide_filled_history" ? null : now, status, quantity, cumulative_filled, remaining_quantity, protection);
-    fills.forEach((value, index) => insert_fill.run(`${lastInsertRowid}-fill-${index + 1}`, lastInsertRowid, value));
+    fills.forEach((value, index) => record_fill_for_tests(lastInsertRowid, index + 1, value, now));
     return get_order({ account_id, client_order_id }).order_id;
+  }
+
+  function record_fill_for_tests(order_id: number | bigint, sequence: number, quantity: string, executed_at_ms: number) {
+    const price = `${99n + BigInt(sequence)}.00`;
+    insert_fill.run(`${order_id}-fill-${sequence}`, order_id, quantity, price, executed_at_ms);
   }
 
   function get_order(ref: SimOrderRef) {
@@ -137,8 +145,8 @@ export function open_ledger_for_tests() {
 
   function list_fills(order_id: number) {
     return select_fills.all(order_id).map(row => {
-      const { fill_id, quantity } = stored_fill.parse(row);
-      return { fill_id, quantity };
+      const { order_id: _, ...fill } = stored_fill.parse(row);
+      return fill;
     });
   }
 
@@ -150,7 +158,7 @@ export function open_ledger_for_tests() {
       submissions: db.prepare(`SELECT ${submission_columns} ORDER BY first_receipt_id`).all()
         .map(row => stored_submission.parse(read_request(row))),
       orders: db.prepare(`SELECT ${order_columns} FROM orders ORDER BY order_id`).all().map(row => stored_order.parse(row)),
-      fills: db.prepare("SELECT fill_id, order_id, quantity FROM fills ORDER BY order_id, fill_id").all()
+      fills: db.prepare(`SELECT ${fill_columns} FROM fills ORDER BY order_id, fill_id`).all()
         .map(row => stored_fill.parse(row)),
     };
   }

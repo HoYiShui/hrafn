@@ -9,7 +9,7 @@ export const order_ref = z.strictObject({
 export type SimOrderRef = z.infer<typeof order_ref>;
 
 const quantity = z.string().refine(value => /^\d{1,80}(?:\.\d{1,80})?$/.test(value), { abort: true });
-const positive_quantity = quantity.refine(value => /[1-9]/.test(value));
+const positive_decimal = quantity.refine(value => /[1-9]/.test(value));
 
 function quantity_units(value: string): bigint {
   const [whole, fraction = ""] = value.split(".");
@@ -23,12 +23,12 @@ function format_units(units: bigint): string {
   return fraction ? `${whole}.${fraction}` : whole;
 }
 
-const submit_base = order_ref.extend({ quantity: positive_quantity });
+const submit_base = order_ref.extend({ quantity: positive_decimal });
 export const submission = z.discriminatedUnion("fault", [
   submit_base.extend({ fault: z.enum(["normal", "drop_reply", "defer_acceptance", "hide_filled_history"]) }),
   submit_base.extend({
     fault: z.enum(["partial_fill", "fail_protection"]),
-    fill_quantities: z.tuple([positive_quantity, positive_quantity]),
+    fill_quantities: z.tuple([positive_decimal, positive_decimal]),
   }),
 ]).refine(value => !("fill_quantities" in value) ||
   quantity_units(value.fill_quantities[0]) + quantity_units(value.fill_quantities[1]) < quantity_units(value.quantity));
@@ -42,14 +42,16 @@ export const order = order_ref.extend({
   order_id: id,
   accepted_at_ms: timestamp,
   status: z.enum(["open", "partially_filled", "filled"]),
-  quantity: positive_quantity,
+  quantity: positive_decimal,
   cumulative_filled: quantity,
   remaining_quantity: quantity,
   protection: z.enum(["not_requested", "failed"]),
 });
 export type Order = z.infer<typeof order>;
 
-export const fill = z.strictObject({ fill_id: z.string(), quantity: positive_quantity });
+export const fill = z.strictObject({
+  fill_id: z.string(), quantity: positive_decimal, price: positive_decimal, executed_at_ms: timestamp,
+});
 export type Fill = z.infer<typeof fill>;
 
 export const submission_reply = z.discriminatedUnion("kind", [

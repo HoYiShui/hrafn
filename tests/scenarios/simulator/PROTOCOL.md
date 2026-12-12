@@ -30,7 +30,9 @@ GET 使用 `account_id`、`client_order_id` 查询参数。能力通过 `Authori
 
 `fixture.inspect()` 经测试控制通道返回去重前接收记录、首次提交、订单、历史可见时间和逐笔成交。接收记录包含丢回复标记和延迟提交的客户端断连时间。`release` 与 `inspect` 只经父子进程 IPC 提供。重复 `release` 保留已有事实和可见时间。
 
-`Order` 分开报告 `quantity`、`cumulative_filled`、`remaining_quantity` 和 `protection`。`Fill` 保留原始 `fill_id` 和数量。部分成交的事件序列先给最新累计快照，再交错给出逆序和重复的逐笔成交、重复的最新快照，以及更旧的累计快照。跨重启查询同一序列会得到相同的事件标识、修订和内容。
+`Order` 分开报告 `quantity`、`cumulative_filled`、`remaining_quantity` 和 `protection`。历史、事件和 `inspect` 中的每笔 `Fill` 都包含 `fill_id`、`quantity`、`price` 和 `executed_at_ms`。模拟交易所按同一订单的成交顺序生成合成价格，首笔为 `100.00`，此后每笔加 `1.00`，以正十进制字符串保存。受理时发生的成交使用订单受理的 Unix 毫秒时间，保存为非负整数。价格和执行时间随逐笔成交写入 SQLite，查询和重放直接读取已保存的值。
+
+部分成交的事件序列先给最新累计快照，再交错给出逆序和重复的逐笔成交、重复的最新快照，以及更旧的累计快照。跨重启查询同一序列会得到相同的事件标识、修订和内容。
 
 模拟器进程在新建临时目录内启动，环境变量不由父进程继承。发送和查询客户端使用固定地址 `127.0.0.1`，请求各发一次。传输错误由调用者判断后续动作。
 

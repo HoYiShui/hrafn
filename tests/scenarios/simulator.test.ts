@@ -201,11 +201,16 @@ test("retain exact quantities and replay duplicate and out-of-order observations
   const [fill_one, fill_two] = history.fills;
   assert.ok(fill_one && fill_two);
   assert.notEqual(fill_one.fill_id, fill_two.fill_id);
+  assert.deepEqual(history.fills.map(fill => fill.price), ["100.00", "101.00"]);
+  for (const fill of history.fills) {
+    assert.ok(Number.isInteger(fill.executed_at_ms) && fill.executed_at_ms >= 0);
+    assert.equal(fill.executed_at_ms, history.order.accepted_at_ms);
+  }
 
   const replay = await reader.list_events(first);
   assert.deepEqual(replay.flatMap(event => event.kind === "order_snapshot" ? [event.revision] : []), [2, 2, 1]);
-  assert.deepEqual(replay.flatMap(event => event.kind === "fill" ? [event.fill.fill_id] : []),
-    [fill_two.fill_id, fill_one.fill_id, fill_two.fill_id, fill_one.fill_id]);
+  assert.deepEqual(replay.flatMap(event => event.kind === "fill" ? [event.fill] : []),
+    [fill_two, fill_one, fill_two, fill_one]);
   const [latest, , repeated, old] = replay;
   assert.equal(latest?.kind, "order_snapshot");
   assert.deepEqual(latest.order, history.order);
@@ -214,8 +219,13 @@ test("retain exact quantities and replay duplicate and out-of-order observations
   assert.equal(old.order.cumulative_filled, "0");
   assert.notEqual(old.event_id, latest.event_id);
   const facts = await fixture.inspect();
-  await fixture.stop();
+  assert.deepEqual(facts.fills.filter(fill => fill.order_id === history.order.order_id),
+    history.fills.map(fill => ({ ...fill, order_id: history.order.order_id })));
+  await fixture.stop("SIGKILL");
   const restarted_reader = create_reader_for_tests((await fixture.start()).read_access);
+  const restarted_history = await restarted_reader.get_history(first);
+  assert.equal(restarted_history.kind, "found");
+  assert.deepEqual(restarted_history.fills, history.fills);
   assert.deepEqual(await restarted_reader.list_events(first), replay);
   assert.deepEqual(await fixture.inspect(), facts);
 });
@@ -263,6 +273,8 @@ test("recover 50 hidden fills after a process kill using read access alone", asy
     assert.equal(history.order.cumulative_filled, "0.00000000000000000000001");
     const fill = fills_by_order.get(expected.order_id);
     assert.equal(fill?.quantity, "0.00000000000000000000001");
+    assert.equal(fill.price, "100.00");
+    assert.equal(fill.executed_at_ms, expected.accepted_at_ms);
     assert.deepEqual(history.fills, [fill]);
     assert.equal(await reader.get_open_order(ref), null);
     await fixture.release(ref);
