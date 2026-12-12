@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -27,7 +27,18 @@ function snapshot_files_for_tests(directory: string) {
 }
 
 function run_cli_for_tests(home: string, ...args: string[]) {
-  const result = spawnSync("pnpm", ["--silent", "hrafn", ...args], {
+  return run_command_for_tests(home, "pnpm", ["--silent", "hrafn", ...args]);
+}
+
+function run_cli_with_preload_for_tests(home: string, path: string, preload: string) {
+  return run_command_for_tests(home, process.execPath, [
+    "--disable-warning=ExperimentalWarning", "--import", `data:text/javascript,${encodeURIComponent(preload)}`,
+    "--import", "tsx", "src/cli/main.ts", "inspect", "--db", path,
+  ]);
+}
+
+function run_command_for_tests(home: string, command: string, args: string[]) {
+  const result = spawnSync(command, args, {
     cwd: root,
     encoding: "utf8",
     env: {
@@ -43,6 +54,7 @@ function run_cli_for_tests(home: string, ...args: string[]) {
   assert.ifError(result.error);
   assert.equal(result.signal, null);
   assert.doesNotMatch(result.stdout + result.stderr, new RegExp(private_text));
+  assert.deepEqual(readdirSync(home).filter((name) => name.startsWith("hrafn-inspect-")), []);
   return result;
 }
 
@@ -214,6 +226,91 @@ test("inspect sees committed WAL data and leaves the live database and both side
   writer.exec("ROLLBACK");
 });
 
+test("inspect rejects both names of a hard-linked database with committed WAL data", (t) => {
+  const { home, data } = create_sandbox_for_tests(t);
+  const path = join(data, "source.sqlite");
+  const alias = join(data, "alias.sqlite");
+  {
+    using db = new DatabaseSync(path);
+    db.exec(schema);
+    db.exec("INSERT INTO conversation_scopes VALUES ('general-scope', 'general', NULL, 1)");
+  }
+  using writer = new DatabaseSync(path);
+  writer.exec(`PRAGMA wal_autocheckpoint = 0;
+    WITH events(seq) AS (VALUES (1), (2), (3), (4))
+    INSERT INTO inbox_events (id, scope_id, source, source_event_id, kind, seq,
+      payload_json, schema_version, received_at, semantic_status)
+      SELECT 'event-' || seq, 'general-scope', 'fixture', 'event-' || seq, 'system', seq,
+        '{}', 1, seq, 'pending' FROM events`);
+  assert.ok(statSync(path + "-wal").size > 0);
+  linkSync(path, alias);
+  const before = snapshot_files_for_tests(data);
+
+  for (const candidate of [path, alias]) {
+    const result = run_cli_for_tests(home, "inspect", "--db", candidate);
+    assert_cli_error_for_tests(result, 4, "DATABASE_SNAPSHOT_UNAVAILABLE");
+  }
+  assert.deepEqual(snapshot_files_for_tests(data), before);
+});
+
+test("inspect leaves no sidecars when the writer closes during source discovery", (t) => {
+  const { home, data } = create_sandbox_for_tests(t);
+  const path = join(data, "source.sqlite");
+  seed_database_for_tests(path);
+  const preload = `
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { DatabaseSync } from 'node:sqlite';
+    const path = process.argv.at(-1);
+    const writer = new DatabaseSync(path);
+    writer.exec('CREATE TABLE fixture_wal_frame(id INTEGER) STRICT');
+    const lstat = fs.lstatSync;
+    fs.lstatSync = (candidate, options) => {
+      if (candidate === path + '-journal') {
+        fs.lstatSync = lstat;
+        syncBuiltinESMExports();
+        writer.close();
+      }
+      return lstat(candidate, options);
+    };
+    syncBuiltinESMExports();
+  `;
+  const result = run_cli_with_preload_for_tests(home, path, preload);
+  assert_cli_error_for_tests(result, 4, "DATABASE_SNAPSHOT_UNAVAILABLE");
+  assert.deepEqual(readdirSync(data), ["source.sqlite"]);
+});
+
+test("inspect rejects a snapshot when a writer commits during the copy", (t) => {
+  const { home, data } = create_sandbox_for_tests(t);
+  const path = join(data, "source.sqlite");
+  seed_database_for_tests(path);
+  const preload = `
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { DatabaseSync } from 'node:sqlite';
+    const path = process.argv.at(-1);
+    const writer = new DatabaseSync(path);
+    writer.exec('PRAGMA wal_autocheckpoint = 0; PRAGMA user_version = 99');
+    process.on('exit', () => writer.close());
+    const source = fs.statSync(path);
+    const read = fs.readSync;
+    fs.readSync = (fd, ...args) => {
+      const length = read(fd, ...args);
+      const file = fs.fstatSync(fd);
+      if (file.dev === source.dev && file.ino === source.ino) {
+        fs.readSync = read;
+        syncBuiltinESMExports();
+        writer.exec('PRAGMA user_version = 1');
+      }
+      return length;
+    };
+    syncBuiltinESMExports();
+  `;
+  assert_cli_error_for_tests(run_cli_with_preload_for_tests(home, path, preload), 4, "DATABASE_SNAPSHOT_UNAVAILABLE");
+  assert.deepEqual(readdirSync(data), ["source.sqlite"]);
+  assert.equal(run_cli_for_tests(home, "inspect", "--db", path).status, 0);
+});
+
 test("inspect rejects version zero and unknown versions, including committed WAL changes", (t) => {
   const { home, data } = create_sandbox_for_tests(t);
   const path = join(data, `${private_text}-version.sqlite`);
@@ -236,6 +333,21 @@ test("inspect rejects version zero and unknown versions, including committed WAL
   writer.exec("PRAGMA wal_autocheckpoint = 0; PRAGMA user_version = 99");
   assert.deepEqual(readFileSync(active), checkpointed);
   unsupported(active);
+});
+
+test("inspect rejects an active rollback journal without changing its files", (t) => {
+  const { home, data } = create_sandbox_for_tests(t);
+  const path = join(data, "source.sqlite");
+  seed_database_for_tests(path);
+  using writer = new DatabaseSync(path);
+  writer.exec("PRAGMA journal_mode = DELETE; BEGIN IMMEDIATE; PRAGMA user_version = 99");
+  assert.ok(statSync(path + "-journal").size > 0);
+  const before = snapshot_files_for_tests(data);
+
+  assert_cli_error_for_tests(run_cli_for_tests(home, "inspect", "--db", path), 4, "DATABASE_SNAPSHOT_UNAVAILABLE");
+  assert.deepEqual(snapshot_files_for_tests(data), before);
+  writer.exec("ROLLBACK");
+  assert.equal(run_cli_for_tests(home, "inspect", "--db", path).status, 0);
 });
 
 test("inspect rejects invalid databases and incomplete WAL pairs without creating or changing files", (t) => {

@@ -8,11 +8,13 @@ mise exec -- pnpm --silent hrafn inspect --db ./fixture.sqlite
 mise exec -- pnpm --silent hrafn inspect --db ./fixture.sqlite --scope general-scope --limit 5
 ```
 
-`inspect` opens an existing Hrafn SQLite database read-only. It requires database `PRAGMA user_version` 1. `--scope` selects an exact ConversationScope ID. `--limit` selects 1 to 100 recent rows per table and defaults to 20. Counts cover all matching rows.
+`inspect` reads an existing Hrafn SQLite database. It requires database `PRAGMA user_version` 1. `--scope` selects an exact ConversationScope ID. `--limit` selects 1 to 100 recent rows per table and defaults to 20. Counts cover all matching rows.
 
 Success prints one JSON object to stdout. It includes status counts and recent diagnostics for Inbox, AgentRun, Job, and Outbox. The output uses allowlisted status, kind, and operation labels, plus counters and timestamps. It omits row IDs, scope IDs, message bodies, account and channel identifiers, and credentials.
 
-An active WAL database uses its WAL and shared-memory files to include committed records in one read transaction. If SQLite cannot acquire a safe snapshot, close the writer cleanly or use a SQLite backup.
+`inspect` copies the main file and any WAL from read-only file descriptors. SQLite recovers the WAL and runs the read transaction in a private temporary directory. The command needs temporary disk space for the copy and SQLite's sidecars. It removes the directory on success and handled errors. Abrupt termination can leave a private `hrafn-inspect-*` directory in the system temporary directory.
+
+A live WAL database must have both its WAL and shared-memory files. A change during copying, a nonempty rollback journal, or multiple hard links to any database file causes exit `4`. If the source keeps changing, try again when the writer is idle or inspect a SQLite backup.
 
 | Exit | Meaning |
 | --- | --- |

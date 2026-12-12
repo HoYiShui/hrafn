@@ -1,6 +1,10 @@
-import { lstatSync, realpathSync, statSync } from "node:fs";
+import {
+  closeSync, constants, fstatSync, lstatSync, mkdtempDisposableSync, openSync, readSync, realpathSync, writeFileSync,
+  type BigIntStats,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { pathToFileURL } from "node:url";
 
 export interface InspectOptions {
   db: string;
@@ -105,13 +109,42 @@ function read_diagnostics(db: DatabaseSync, options: InspectOptions, query: Quer
   };
 }
 
-function get_database_mode(path: string) {
-  const wal = lstatSync(path + "-wal", { throwIfNoEntry: false });
-  const shm = lstatSync(path + "-shm", { throwIfNoEntry: false });
-  const journal = lstatSync(path + "-journal", { throwIfNoEntry: false });
-  if (journal && (!journal.isFile() || journal.size !== 0)) return "unavailable";
-  if (!wal && !shm) return "standalone";
-  return wal?.isFile() && shm?.isFile() ? "wal" : "unavailable";
+function get_file_status(path: string) {
+  return { path, stat: lstatSync(path, { bigint: true, throwIfNoEntry: false }) };
+}
+
+function is_file_unchanged(before: BigIntStats | undefined, after: BigIntStats | undefined) {
+  if (!before || !after) return before === after;
+  return before.dev === after.dev && before.ino === after.ino && before.nlink === after.nlink &&
+    before.size === after.size && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs;
+}
+
+function copy_snapshot_file(path: string, status: BigIntStats, destination: string) {
+  const size = Number(status.size);
+  if (!Number.isSafeInteger(size) || constants.O_NOFOLLOW === undefined || constants.O_NONBLOCK === undefined) {
+    return false;
+  }
+
+  const source = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    if (!is_file_unchanged(status, fstatSync(source, { bigint: true }))) return false;
+
+    const target = openSync(destination, "wx", 0o600);
+    try {
+      const buffer = Buffer.allocUnsafe(128 * 1024);
+      for (let copied = 0; copied < size;) {
+        const length = readSync(source, buffer, 0, Math.min(buffer.length, size - copied), null);
+        if (length === 0) return false;
+        writeFileSync(target, buffer.subarray(0, length));
+        copied += length;
+      }
+    } finally {
+      closeSync(target);
+    }
+    return is_file_unchanged(status, fstatSync(source, { bigint: true }));
+  } finally {
+    closeSync(source);
+  }
 }
 
 function read_database_snapshot(db: DatabaseSync, options: InspectOptions) {
@@ -147,26 +180,33 @@ function read_database_snapshot(db: DatabaseSync, options: InspectOptions) {
 
 export function inspect_database(options: InspectOptions) {
   const path = realpathSync(options.db);
-  const source = statSync(path, { bigint: true });
-  if (!source.isFile()) return { kind: "database_unavailable" } as const;
-  const mode = get_database_mode(path);
-  if (mode === "unavailable") return { kind: "database_snapshot_unavailable" } as const;
+  const source = get_file_status(path);
+  const database_unavailable = { kind: "database_unavailable" } as const;
+  if (!source.stat?.isFile()) return database_unavailable;
+  const snapshot_unavailable = { kind: "database_snapshot_unavailable" } as const;
 
-  const uri = pathToFileURL(path);
-  uri.searchParams.set(mode === "wal" ? "readonly_shm" : "immutable", "1");
   try {
-    using db = new DatabaseSync(uri, { readOnly: true });
-    const result = read_database_snapshot(db, options);
-    if (mode === "wal") return result;
+    const wal = get_file_status(path + "-wal");
+    const shm = get_file_status(path + "-shm");
+    const journal = get_file_status(path + "-journal");
+    const files = [source, wal, shm, journal];
+    if ((wal.stat === undefined) !== (shm.stat === undefined) || (journal.stat && journal.stat.size !== 0n) ||
+      files.some(({ stat }) => stat && (!stat.isFile() || stat.nlink !== 1n))) return snapshot_unavailable;
 
-    const after = statSync(path, { bigint: true, throwIfNoEntry: false });
-    if (get_database_mode(path) !== mode || !after ||
-      source.ino !== after.ino || source.dev !== after.dev || source.ctimeNs !== after.ctimeNs) {
-      return { kind: "database_snapshot_unavailable" } as const;
+    using directory = mkdtempDisposableSync(resolve(tmpdir(), "hrafn-inspect-"));
+    const snapshot = join(directory.path, "snapshot.sqlite");
+    if (!copy_snapshot_file(source.path, source.stat, snapshot) ||
+      (wal.stat && !copy_snapshot_file(wal.path, wal.stat, snapshot + "-wal"))) return snapshot_unavailable;
+
+    if (files.some((file) => !is_file_unchanged(file.stat, get_file_status(file.path).stat))) return snapshot_unavailable;
+
+    try {
+      using db = new DatabaseSync(snapshot, { readOnly: true });
+      return read_database_snapshot(db, options);
+    } catch {
+      return wal.stat ? snapshot_unavailable : database_unavailable;
     }
-    return result;
-  } catch (error) {
-    if (mode === "wal") return { kind: "database_snapshot_unavailable" } as const;
-    throw error;
+  } catch {
+    return snapshot_unavailable;
   }
 }
