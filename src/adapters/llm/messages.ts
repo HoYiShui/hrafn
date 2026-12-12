@@ -19,18 +19,24 @@ export function create_messages_client(config: Extract<RoleConfig, { kind: "agen
   const timeout = config.LLM_TIMEOUT_MS ?? 30000;
   const client = new Anthropic({ apiKey: config.ANTHROPIC_API_KEY, baseURL: config.ANTHROPIC_BASE_URL,
     maxRetries: 0, timeout, logLevel: "off", fetchOptions: { redirect: "error" } });
-  return async function request_model(request_json: string, shutdown: AbortSignal) {
+  return async function request_model(request_json: string, shutdown: AbortSignal, can_dispatch: () => boolean) {
     const signal = AbortSignal.any([shutdown, AbortSignal.timeout(timeout)]);
+    let dispatched = false;
+    const authorized = client.withOptions({ fetch(url, options) {
+      if (!can_dispatch()) throw new Error("General access expired");
+      dispatched = true;
+      return fetch(url, options);
+    } });
     try {
       const body = request.parse(JSON.parse(request_json));
-      const response = await client.messages.create(body, { signal }).asResponse();
+      const response = await authorized.messages.create(body, { signal }).asResponse();
       const response_json = await response.text();
       const { tools } = parse_general_reply(response_json);
       return { kind: "reply" as const, reply: { response_json, tools } };
     } catch (error) {
       if (error instanceof TruncatedMessageError) return { kind: "max_tokens" as const };
       if (error instanceof Anthropic.APIConnectionError || signal.aborted || error instanceof TypeError) {
-        return { kind: "response_lost" as const };
+        return dispatched ? { kind: "response_lost" as const } : { kind: "not_dispatched" as const };
       }
       return { kind: "failed" as const };
     }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { readFileSync, symlinkSync } from "node:fs";
+import { readFileSync, readlinkSync, renameSync, symlinkSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
@@ -335,8 +335,10 @@ for (const restart of ["core", "agent"]) {
     assert.equal((await access({ ...work, input_ref: later })).status, 400);
     assert.equal((await access({ ...work, claim_generation: 999 })).status, 403);
     assert.equal((await app.api("/v1/general/access", { method: "POST", body: work })).status, 404);
-    assert.deepEqual(await (await access(work)).json(), {
-      schema_version: 1, kind: "general_access", ...work, input_ref: ref, allowed: true, receipts: [saved],
+    const decision = await (await access(work)).json();
+    const instance = z.object({ core_instance: z.uuidv4() }).parse(decision);
+    assert.deepEqual(decision, {
+      schema_version: 1, kind: "general_access", ...instance, ...work, input_ref: ref, allowed: true, receipts: [saved],
     });
     const replay = await app.invoke(first);
     assert.deepEqual(await replay.json(), saved);
@@ -662,19 +664,21 @@ for (const phase of ["first", "retry", "continuation", "authorized restart"]) {
       const invoke = () => app.invoke(work, app.env.TOOL_RUNTIME_TOKEN, path);
       const response = await invoke();
       const original = await response.text();
-      if (path === "/v1/general/access" && app.requests.length === before) {
+      if (path === "/v1/general/access" && app.requests.length === before && !refreshed) {
         const access = z.object({ allowed: z.boolean(), input_ref: z.uuid() });
         const current = access.parse(JSON.parse(original));
+        assert.equal(current.input_ref, db.prepare("SELECT id FROM inbox_events WHERE source_event_id='91'").get()?.id);
         if (!held) {
           held = true;
           assert.equal(current.allowed, true);
-          assert.equal(current.input_ref, db.prepare("SELECT id FROM inbox_events WHERE source_event_id='91'").get()?.id);
           const delay = setTimeout(3450);
           await stop_for_tests(core);
           await app.start("core", { ...telegram.env, TELEGRAM_ALLOWED_USER_IDS: authorized ? "42" : "43" });
           const replacement = await invoke();
           assert.equal(replacement.status, 200);
-          assert.deepEqual(access.parse(await replacement.json()), { ...current, allowed: authorized });
+          const decision = access.parse(await replacement.json());
+          assert.equal(decision.input_ref, current.input_ref);
+          assert.equal(decision.allowed, authorized);
           await delay;
           assert.ok(!res.destroyed, "the original access request timed out");
           released = true;
@@ -696,7 +700,7 @@ for (const phase of ["first", "retry", "continuation", "authorized restart"]) {
     assert.ok(dispatched_after_refresh, "agent must obtain a new decision before dispatch");
     assert.equal(app.requests.length, before + count + 1);
     assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 2 + count);
-    assert.equal(db.prepare("SELECT count(*) AS n FROM checkpoints WHERE kind='response_lost'").get()?.n, 0);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM checkpoints WHERE json_extract(state_json,'$.kind')='response_lost'").get()?.n, 0);
     assert.equal(db.prepare("SELECT count(*) AS n FROM model_calls").get()?.n, before + count + 1);
     const row = db.prepare(`SELECT e.semantic_status,r.status FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id
       WHERE e.source_event_id='91'`).get();
@@ -744,17 +748,56 @@ for (const stop of ["shutdown", "SIGKILL"]) {
     await app.start("agent", { TOOL_RUNTIME_PORT: proxy });
     await wait_for_for_tests(() => checked_again || app.requests.length > 0);
     assert.equal(app.requests.length, 0, "Messages reached while core was offline");
-    assert.equal(db.prepare("SELECT count(*) AS n FROM model_calls WHERE status='running'").get()?.n, 0);
+    const pending = db.prepare("SELECT json_extract(error_json,'$.kind') AS reason FROM model_calls").all();
+    assert.deepEqual(pending.map(row => row.reason), stop === "SIGKILL" ? ["not_dispatched"] : []);
     await app.start("core");
     offline = false;
     await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM agent_runs WHERE status='succeeded'").get());
     assert.equal(app.requests.length, 1);
     assert.ok(JSON.stringify(app.requests[0]).includes(ref));
     assert.equal(db.prepare("SELECT count(*) AS n FROM model_calls").get()?.n, 1);
-    assert.equal(db.prepare("SELECT count(*) AS n FROM checkpoints WHERE kind IN ('failed','response_lost')").get()?.n, 0);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM checkpoints WHERE json_extract(state_json,'$.kind') IN ('failed','response_lost')").get()?.n, 0);
     assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 1);
   });
 }
+
+test("General dispatch rejects a replaced instance file and leaves it intact", async t => {
+  const app = await create_general_for_tests(t, () => [text]);
+  const core = await app.start("core");
+  const alias = `${app.db}.alias`;
+  symlinkSync(app.db, alias);
+  const other = app.launch({ HRAFN_DB_PATH: alias, API_AUTH_TOKEN: undefined });
+  await wait_for_for_tests(() => other.child.exitCode !== null || other.stdout.includes("core_ready"));
+  assert.equal(other.child.exitCode, 1);
+  const user_file = `${app.db}.unrelated`;
+  using unrelated = new DatabaseSync(user_file);
+  unrelated.exec("BEGIN EXCLUSIVE");
+  let marker = "";
+  let attempts = 0;
+  const proxy = await serve_for_tests(t, async (body, path, res) => {
+    const response = await app.invoke(JSON.parse(body), app.env.TOOL_RUNTIME_TOKEN, path);
+    const data = await response.text();
+    if (path === "/v1/general/access" && ++attempts === 1) {
+      const instance = z.uuidv4().parse(JSON.parse(data).core_instance);
+      marker = `${app.db}.core-${instance}`;
+      renameSync(marker, `${marker}.moved`);
+      symlinkSync(user_file, marker);
+    }
+    res.writeHead(response.status).end(data);
+  });
+  const agent = await app.start("agent", { TOOL_RUNTIME_PORT: proxy });
+  await app.send("replaced");
+  await wait_for_for_tests(() => attempts >= 2 || app.requests.length > 0);
+  assert.equal(app.requests.length, 0);
+  await stop_for_tests(agent);
+  await stop_for_tests(core);
+  assert.equal(readlinkSync(marker), user_file);
+  await app.start("core,agent");
+  app.sql().exec("UPDATE agent_runs SET lease_expires_at=started_at+1 WHERE status='running'");
+  await wait_for_for_tests(() => !!app.sql().prepare("SELECT 1 FROM agent_runs WHERE status='succeeded'").get());
+  assert.equal(app.requests.length, 1);
+  assert.equal(readlinkSync(marker), user_file);
+});
 
 for (const committed of [false, true]) {
   test(`a permanent tool denial respects the durable outcome (committed=${committed})`, async t => {

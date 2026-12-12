@@ -138,12 +138,13 @@ function fail_general_run(db: DatabaseSync, claim: RunClaim, reason: "step_limit
   if (job.changes !== 1 || run.changes !== 1) throw new Error("Run and driver must fail together");
 }
 
-const model_failure = z.enum(["failed", "response_lost", "max_tokens"]);
+const model_failure = z.enum(["failed", "response_lost", "max_tokens", "not_dispatched"]);
 
 function record_model_failure(db: DatabaseSync, claim: RunClaim, row: ModelRow, reason: z.infer<typeof model_failure>, now: number) {
-  const status = reason === "max_tokens" ? "failed" : reason;
+  const status = reason === "response_lost" ? "response_lost" : "failed";
   db.prepare(`UPDATE model_calls SET status=?,error_json=?,finished_at=max(?,created_at) WHERE id=?`)
     .run(status, JSON.stringify({ kind: reason }), now, row.model_call_ref);
+  if (reason === "not_dispatched") return;
   append_checkpoint(db, claim.run_ref, row.step_ref, { version: 1, kind: status, model_call_ref: row.model_call_ref }, now);
 }
 

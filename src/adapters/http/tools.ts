@@ -3,7 +3,7 @@ import { DatabaseError, type Database } from "../../store/db.js";
 import type { TelegramAccess } from "../telegram/protocol.js";
 import { reject_http, type ApiRequest, type ApiResponse } from "./server.js";
 
-export async function route_tool_request(db: Database, http: ApiRequest, api_enabled: boolean,
+export async function route_tool_request(db: Database, http: ApiRequest, core_instance: string, api_enabled: boolean,
   telegram?: TelegramAccess): Promise<ApiResponse> {
   if (http.method !== "POST" || http.has_query) reject_http(404, "NOT_FOUND");
   const channels = { api_enabled, telegram: telegram
@@ -13,7 +13,7 @@ export async function route_tool_request(db: Database, http: ApiRequest, api_ena
       const work = general_work.safeParse(await http.read_json());
       if (!work.success) reject_http(400, "INVALID_WORK");
       const body = await db.execute("get_general_access", { work: work.data, ...channels }, http.signal);
-      return { status: 200, body };
+      return { status: 200, body: { ...body, core_instance } };
     }
     if (http.pathname !== "/v1/tools") reject_http(404, "NOT_FOUND");
     const parsed = general_request.safeParse(await http.read_json());

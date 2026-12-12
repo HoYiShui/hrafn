@@ -3,16 +3,17 @@ import { setTimeout } from "node:timers/promises";
 import { loopback } from "../adapters/http/protocol.js";
 import { create_messages_client } from "../adapters/llm/messages.js";
 import { advance_run, type ModelStep, type RunStepper } from "../agent/loop.js";
-import { general_access, general_request, tool_receipt } from "../contracts/general.js";
+import { general_access_response, general_request, tool_receipt } from "../contracts/general.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { open_database, retry_database_while_busy, type Database } from "../store/db.js";
 import type { RoleConfig } from "./config.js";
+import { is_core_instance_live, resolve_core_database } from "./core-lock.js";
 
 type AgentConfig = Extract<RoleConfig, { kind: "agent" }>;
 const tool_timeout_ms = 4000;
 const busy_timeout_ms = 1000;
 
-function create_general_stepper(db: Database, config: AgentConfig, signal: AbortSignal) {
+function create_general_stepper(db: Database, config: AgentConfig, path: string, signal: AbortSignal) {
   const send = create_messages_client(config);
   function post_to_core(path: "/v1/tools" | "/v1/general/access", request: object) {
     return fetch(`http://${loopback}:${config.TOOL_RUNTIME_PORT}${path}`, {
@@ -20,17 +21,16 @@ function create_general_stepper(db: Database, config: AgentConfig, signal: Abort
       body: JSON.stringify(request), redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(tool_timeout_ms)]),
     });
   }
-  async function request_model(claim: RunClaim, step: ModelStep) {
+  async function request_model(can_dispatch: () => boolean, claim: RunClaim, step: ModelStep) {
     if (step.model.provider !== "anthropic") throw new Error("Incompatible pending request");
-    const outcome = await send(step.model.request_json, signal);
+    const outcome = await send(step.model.request_json, signal, can_dispatch);
     if (outcome.kind === "reply") return outcome.reply;
     const retry = await db.execute("record_model_failure", { claim, model_call_ref: step.model_call_ref, status: outcome.kind });
     if (retry) throw new Error("Model request interrupted");
     return null;
   }
-  const stepper: Omit<RunStepper, "model"> = {
+  const stepper: Pick<RunStepper, "batch_size" | "resume_tools"> = {
     batch_size: 1,
-    request_model, resume_model: request_model,
     async resume_tools(claim, batch) {
       for (const call of batch.tools) {
         if (call.status === "succeeded" || call.status === "failed") continue;
@@ -61,13 +61,17 @@ function create_general_stepper(db: Database, config: AgentConfig, signal: Abort
       await response.body?.cancel();
       throw new Error("General access unavailable");
     }
-    const access = general_access.parse(await response.json());
-    return { ...stepper, model: { provider: "anthropic", model: config.LLM_MODEL, access } };
+    const { core_instance, ...access } = general_access_response.parse(await response.json());
+    const can_dispatch = () => is_core_instance_live(path, core_instance);
+    if (!can_dispatch()) throw new Error("General access expired");
+    const dispatch = request_model.bind(null, can_dispatch);
+    return { ...stepper, model: { provider: "anthropic", model: config.LLM_MODEL, access },
+      request_model: dispatch, resume_model: dispatch };
   };
 }
 
-async function run_general(db: Database, config: AgentConfig, signal: AbortSignal) {
-  const authorize_step = create_general_stepper(db, config, signal);
+async function run_general(db: Database, config: AgentConfig, path: string, signal: AbortSignal) {
+  const authorize_step = create_general_stepper(db, config, path, signal);
   const lease_ms = (config.LLM_TIMEOUT_MS ?? 30000) + tool_timeout_ms + 2 * busy_timeout_ms;
   const lease_owner = randomUUID();
   while (!signal.aborted) {
@@ -108,10 +112,11 @@ export async function start_agent(config: AgentConfig): Promise<void> {
   try {
     if (process.send && !process.connected) return;
     process.umask(0o077);
-    const db = await open_database(config.HRAFN_DB_PATH, { busy_timeout_ms });
+    const path = resolve_core_database(config.HRAFN_DB_PATH);
+    const db = await open_database(path, { busy_timeout_ms });
     try {
       process.stdout.write(`${JSON.stringify({ kind: "agent_ready" })}\n`);
-      await retry_database_while_busy(() => run_general(db, config, shutdown.signal), shutdown.signal);
+      await retry_database_while_busy(() => run_general(db, config, path, shutdown.signal), shutdown.signal);
     } finally {
       await db.close();
     }

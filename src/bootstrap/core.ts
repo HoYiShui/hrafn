@@ -9,7 +9,7 @@ import type { TelegramAccess } from "../adapters/telegram/protocol.js";
 import { run_outbox } from "../delivery/outbox-worker.js";
 import { open_database } from "../store/db.js";
 import type { RoleConfig } from "./config.js";
-import { acquire_core_lock, resolve_core_database } from "./core-lock.js";
+import { acquire_core_lock, resolve_core_database, start_core_instance } from "./core-lock.js";
 
 export async function start_core(config: Extract<RoleConfig, { kind: "core" }>): Promise<void> {
   if (!config.HRAFN_DB_PATH) throw new Error("HRAFN_DB_PATH required");
@@ -48,9 +48,10 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>):
       let stop_tools;
       try {
         if (config.TOOL_RUNTIME_PORT && config.TOOL_RUNTIME_TOKEN) {
+          const instance = start_core_instance(path, shutdown.signal);
           stop_tools = await start_http({ kind: "enabled", host: loopback,
             port: config.TOOL_RUNTIME_PORT, auth_token: config.TOOL_RUNTIME_TOKEN },
-            request => route_tool_request(db, request, !!stop_http, telegram), shutdown.signal);
+            request => route_tool_request(db, request, instance, !!stop_http, telegram), shutdown.signal);
         }
         if (!shutdown.signal.aborted) {
           if (client && telegram) tasks.push(poll_telegram(db, client, telegram, poll_status, shutdown.signal),

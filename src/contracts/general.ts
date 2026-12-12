@@ -56,6 +56,8 @@ export const general_access = general_work.extend({
   receipts: z.array(tool_receipt).max(32),
 });
 
+export const general_access_response = general_access.extend({ core_instance: z.uuidv4() });
+
 type Matches<T, U extends T> = U;
 export type VerifiedGeneralRequest = Matches<GeneralToolRequest, GeneralRequest>;
 export type VerifiedGeneralOutcome = Matches<ToolOutcome<HealthProjection | GeneralToolResultByName["record_general_input_processing"]>,
