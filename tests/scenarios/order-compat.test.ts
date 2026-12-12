@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { parse_telegram_input } from "../../src/adapters/telegram/protocol.js";
 import { client_scope_operations } from "../../src/runtime/client-scopes.js";
@@ -40,7 +40,7 @@ function insert_legacy_view_for_tests(db: DatabaseSync, view: { view_ref: string
   db.prepare("UPDATE proposal_views SET sealed_at=created_at WHERE id=?").run(view_ref);
 }
 
-test("Telegram's full callback message rejects only ordinal 2 from the delivered keyboard", async t => {
+async function replay_reject_button_for_tests(t: TestContext, timing: "after_receipt" | "before_receipt") {
   const { tg, db, post, version_ref } = await watch_topic_for_tests(t);
   const binding = await bind_account_for_tests(post);
   const telegram_chat = { id: chat_id, type: "supergroup", title: "Synthetic Forum", is_forum: true };
@@ -49,12 +49,16 @@ test("Telegram's full callback message rejects only ordinal 2 from the delivered
   }), chat: z.object({ id: z.number(), type: z.string(), title: z.string(), is_forum: z.boolean() }),
   is_topic_message: z.literal(true), message_thread_id: z.number(), text: z.string(), reply_markup: markup });
   let sent: z.infer<typeof returned_message> | undefined;
-  tg.hooks.set("sendMessage", ({ args }, response) => {
+  const release_receipt = Promise.withResolvers<void>();
+  t.after(() => release_receipt.resolve());
+  if (timing === "after_receipt") release_receipt.resolve();
+  tg.hooks.set("sendMessage", async ({ args }, response) => {
     if (!markup.safeParse(args.reply_markup).success) return false;
     assert.equal(args.chat_id, String(chat_id));
     assert.equal(args.message_thread_id, topic_id);
     sent = returned_message.parse({ message_id, date: 1_760_000_000, from: bot, chat: telegram_chat,
       is_topic_message: true, message_thread_id: args.message_thread_id, text: args.text, reply_markup: args.reply_markup });
+    await release_receipt.promise;
     response.end(JSON.stringify({ ok: true, result: sent }));
     return true;
   });
@@ -63,8 +67,9 @@ test("Telegram's full callback message rejects only ordinal 2 from the delivered
   const { view_ref, item_refs } = display.approve.args;
   const [first, second] = z.tuple([z.uuid(), z.uuid()]).parse(item_refs);
   const delivery = db.prepare("SELECT status,result_remote_message_id FROM outbox_messages WHERE view_id=?");
-  await wait_for_for_tests(() => delivery.get(view_ref)?.status === "sent");
-  assert.equal(delivery.get(view_ref)?.result_remote_message_id, String(message_id));
+  await wait_for_for_tests(() => !!sent);
+  if (timing === "after_receipt") await wait_for_for_tests(() => delivery.get(view_ref)?.status === "sent");
+  else assert.equal(delivery.get(view_ref)?.result_remote_message_id, null);
   assert.ok(sent);
   const reject = sent.reply_markup.inline_keyboard.flat().find(button => button.text === "拒绝第 2 项");
   assert.ok(reject, JSON.stringify(sent.reply_markup));
@@ -82,20 +87,37 @@ test("Telegram's full callback message rejects only ordinal 2 from the delivered
   const inbox = db.prepare(`SELECT id,kind,semantic_status,processing_json FROM inbox_events
     WHERE source=? AND source_event_id=?`);
   const update = () => inbox.get(`telegram:${bot.id}`, String(callback.update_id));
+  if (timing === "before_receipt") {
+    // The stub has displayed the message while the sendMessage response is still in flight.
+    const deadline = performance.now() + 1500;
+    await wait_for_for_tests(() => !!update() || performance.now() >= deadline);
+    release_receipt.resolve();
+  }
+  await wait_for_for_tests(() => delivery.get(view_ref)?.status === "sent");
+  assert.equal(delivery.get(view_ref)?.result_remote_message_id, String(message_id));
   await wait_for_for_tests(() => tg.calls.some(call => call.method === "getUpdates" && call.args.offset === callback.update_id + 1));
   assert.equal(update()?.kind, "user_callback", "the native callback must enter the Topic Inbox");
   assert.equal(update()?.semantic_status, "processed");
-  assert.equal(receipt.parse(JSON.parse(z.string().parse(update()?.processing_json))).result.state, "rejected");
+  const result = receipt.parse(JSON.parse(z.string().parse(update()?.processing_json))).result;
   const decisions = db.prepare(`SELECT d.action,d.outcome,d.view_id,m.item_id,m.ordinal FROM proposal_decisions d
     JOIN proposal_decision_items m ON m.decision_id=d.id WHERE d.input_id=?`).all(z.uuid().parse(update()?.id));
-  assert.deepEqual(decisions.map(row => ({ ...row })), [
-    { action: "reject", outcome: "accepted", view_id: view_ref, item_id: second, ordinal: 0 },
-  ]);
+  assert.deepEqual({ state: result.state, reason: result.reason, decisions: decisions.map(row => ({ ...row })) }, {
+    state: "rejected", reason: undefined,
+    decisions: [{ action: "reject", outcome: "accepted", view_id: view_ref, item_id: second, ordinal: 0 }],
+  });
   const status = db.prepare("SELECT status FROM proposal_items WHERE id=?");
   assert.equal(status.get(first)?.status, "proposed");
   assert.equal(status.get(second)?.status, "rejected");
   assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+}
+
+test("Telegram's full callback message rejects only ordinal 2 from the delivered keyboard", async t => {
+  await replay_reject_button_for_tests(t, "after_receipt");
+});
+
+test("a visible Telegram keyboard preserves an ordinal rejection while its send receipt is in flight", async t => {
+  await replay_reject_button_for_tests(t, "before_receipt");
 });
 
 test("legacy Topic text keeps its Inbox identity when Telegram redelivers it with a message_id", async t => {
