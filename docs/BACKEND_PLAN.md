@@ -99,14 +99,14 @@
 ### 05 授权入口与消息投递
 
 - [x] 依赖 03。在 `src/adapters/telegram/`、`src/adapters/http/`、`src/bootstrap/core.ts`、`src/bootstrap/main.ts` 与 `src/delivery/` 装配 core，按需提供健康查询。通过 `tests/scenarios/` 验证白名单和 Outbox。HTTP 框架先用取消和请求期限样例选定。`node:http` 的本机合成样例先验证请求期限与断开取消，五轮通过。`de31224` 合入后，仓库中的合成实进程用例可重放半包断连、期限、取消写入和提交后丢回包。见 [HTTP 场景](../tests/scenarios/core-http.test.ts)。
-- [ ] 单测覆盖 Topic 映射、未授权回调、重连、发送回执丢失与迟到的置顶回执。`response_lost` 保留未知结果，禁止盲目重发。这些断言已在合成 core 实进程与 Telegram 替身中执行，另覆盖重启、置顶快速替换、第三方置顶和旧版回执恢复。待补齐这五类场景的单测。见 [Telegram 场景](../tests/scenarios/core-telegram.test.ts)。
+- [x] `a25f2c4` 的 [Telegram 投递单测](../tests/scenarios/telegram-delivery-units.test.ts)覆盖 Topic 映射、未授权回调、重连、发送回执丢失与迟到的置顶回执。`response_lost` 保留未知结果，Outbox 恢复后不盲目重发。明确收到限流拒绝时，等到指定时间再重试。[Telegram 进程回放](../tests/scenarios/core-telegram.test.ts)另核对置顶快速替换、第三方置顶和旧版回执恢复。
 - [x] 实测对受控测试会话发消息并从 API 查回同一 scope 的持久记录。未授权请求在读取保护数据及模型调用前拒绝。拒绝的聊天不能查询健康详情。检查实际投递和开关置顶后的最终状态。对应 AC-15、19。`de31224` 的历史真实授权联调中，`/health` 与 API 回执一致，独立健康消息投递、置顶、定向撤顶各 1 次，最终无置顶。该次联调中首条 `/hrafn_receipt` 的发送结果未知，未重发。合成实进程另核对未授权 HTTP 和 Telegram 请求、无健康回复，以及撤权后无模型请求。见 [入口场景](../tests/scenarios/README.md#本机消息场景)和 [General 故障回放](../tests/recovery/README.md#06-故障复现)。
 - [x] 性能用本地 HTTP 客户端重放 100 个已授权和 100 个未授权请求，记录入口确认耗时。越权访问次数必须为 0。模拟断网恢复后，已确认输入缺失数必须为 0。合成实进程回放五轮，每轮确认 100 条、拒绝 100 条、重启查回 100 条。另用本机代理切断已提交请求的回包，查回原回执。见 [05 回放记录](../tests/scenarios/README.md#05-回放记录)和 [断连场景](../tests/scenarios/core-http.test.ts)。
 
 ### 06 首次真实对话
 
 - [x] 依赖 04、05。在 `src/agent/`、`src/bootstrap/agent.ts`、`src/adapters/llm/`、`src/tool_runtime/`、`src/adapters/http/` 与 `tests/recovery/` 接通 General 对话。用最小请求验证供应商 SDK 的工具调用、取消与错误传播。内部通道只接受已认证工作身份。`a9f1ed1` 合入。真实授权联调验证供应商工具调用，合成实进程经相同 SDK 验证超时取消、断连、429 和鉴权。见 [Messages 客户端](../src/adapters/llm/README.md)和 [General 回放](../tests/recovery/README.md#06-general-回放)。
-- [ ] 单测让同一回复发起两次同名工具。整批调用绑定原 Active Input。核对 `ToolCallRef`、业务去重键、代次和只追加的结果 checkpoint。工具清单不得提供交易发送能力。首个工具已完成、第二个工具还未登记时，宿主必须核对持久化的整批调用，不能提前切换当前输入。现有单测用两个不同工具核对批次边界。合成实进程用两次同名查询验证独立调用，拒绝交易工具，并在恢复时核对原输入、去重键与 checkpoint。待补齐同一回复发起两次同名工具的单测，并核对上述批次与恢复要求。见 [Run 单测](../tests/recovery/run-lifecycle.test.ts)和 [General 进程回放](../tests/recovery/general.test.ts)。
+- [x] `a25f2c4` 的 [同名工具恢复单测](../tests/recovery/general-tool-batch-units.test.ts)让同一回复两次调用同名工具。两次调用有独立的 `ToolCallRef`，都绑定原 Active Input。首项完成、次项未登记时不能切换输入。恢复后拒绝旧代次，按同一业务去重键只生成一条回复，并追加保存两项结果的 checkpoint。工具清单不提供交易发送能力。[Run 单测](../tests/recovery/run-lifecycle.test.ts)另核对不同工具的批次边界。[General 进程回放](../tests/recovery/general.test.ts)覆盖真实进程中的工具派发与恢复。
 - [x] 实测完成一次 Telegram 对话，按 API 查回原记录。让 core 提交效果后丢掉内部回包，分别重启 core、agent。原调用查回同一结果，拒绝旧代次或伪造输入。记录实际模型请求、持久化步骤、回复和外部投递，隐藏凭据。对应 W10、W11。`a9f1ed1` 的历史真实授权联调中，一条 Telegram 健康问题的输入正文内有重复文字，共收到 1 条回复。模型请求 2 次，分别为 686 和 1172 毫秒，持久化 4 步、2 个工具调用、6 个 checkpoint，实际投递 1 次。恢复原快照并重启后，原 API 查回同一结果，与数据库一致，未重发。合成实进程分别重启 core 和 agent，复用原调用结果，拦截旧代次、伪造输入与撤权后迟到的放行回包。见 [General 回放](../tests/recovery/README.md#06-general-回放)和 [core 实例换代记录](../tests/recovery/README.md#06-core-实例换代)。
 - [x] 性能用固定模型回放 20 轮双工具回复，记录每轮从接收到 Outbox 提交的耗时。每轮应有 2 个独立调用，因恢复重复产生的业务效果必须为 0。真实模型耗时单列。合成实进程分别回放查询加完成、两次同名查询后再完成。两组各跑五轮，每轮 20 条输入。每个双工具回复记录 2 个独立调用，同名查询组另记后续的完成调用。共 200 条回复，重复效果为 0。故障回放另核对重启后无重复提交。真实模型耗时见上一项。见 [五轮测量与逐条延迟](../tests/recovery/README.md#06-本机测量)。
 
