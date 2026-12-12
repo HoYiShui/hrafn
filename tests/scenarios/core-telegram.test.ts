@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { z } from "zod";
+import { parse_telegram_input } from "../../src/adapters/telegram/protocol.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_callback_for_tests, telegram_message_for_tests, topic_id, user_id } from "./telegram-fixture.js";
 
@@ -84,6 +85,22 @@ test("Telegram reconnects and keeps whitelisted General and mapped Topic events 
   assert.equal(tg.calls.filter((call) => call.method === "sendMessage").length, 2);
 });
 
+function topic_root_text_for_tests(id: number, text: string) {
+  const update = telegram_message_for_tests(id, text, { thread: topic_id });
+  const chat = { id: chat_id, type: "supergroup", is_forum: true };
+  return { ...update, message: { ...update.message, chat, reply_to_message: {
+    message_id: topic_id, date: 1, chat, is_topic_message: true, from: update.message.from,
+    forum_topic_created: { name: "Synthetic topic", icon_color: 0x6fb9f0 },
+  } } };
+}
+
+test("Telegram parses Topic root text using the outer message and preserves callbacks", () => {
+  const input = parse_telegram_input(topic_root_text_for_tests(40, "ordinary Topic text"));
+  assert.partialDeepStrictEqual(input, { kind: "user_message", text: "ordinary Topic text", user_id: String(user_id),
+    target: { channel: "telegram", chat_id: String(chat_id), topic: { kind: "topic", topic_id: String(topic_id) } } });
+  assert.equal(parse_telegram_input(telegram_callback_for_tests(41, user_id))?.kind, "user_callback");
+});
+
 test("Telegram uses the forum marker to distinguish General replies from Topic messages", { timeout: 10_000 }, async (t) => {
   const f = await create_core_fixture_for_tests(t);
   const tg = await create_telegram_fixture_for_tests(t);
@@ -98,21 +115,28 @@ test("Telegram uses the forum marker to distinguish General replies from Topic m
   const mapped_topic = { ...topic, message: { ...topic.message, chat: forum } };
   const unmapped_topic = { ...unknown_topic, message: { ...unknown_topic.message, chat: forum } };
   const non_forum = { update_id: 44, message: { ...general_reply.message, message_id: 44, chat: { id: chat_id, type: "supergroup" } } };
-  tg.updates.push(general_reply, mapped_topic, unmapped_topic, non_forum);
-  await wait_for_for_tests(() => tg.calls.some((call) => call.args.offset === 45));
-  const receipt = (id: number, scope: string) => f.api(`/v1/receipts/${chat_id}:${id}?${new URLSearchParams({
+  tg.updates.push(general_reply, mapped_topic, unmapped_topic, non_forum,
+    topic_root_text_for_tests(45, "ordinary Topic text"), topic_root_text_for_tests(46, "/hrafn_receipt"));
+  await wait_for_for_tests(() => tg.calls.some((call) => call.args.offset === 47));
+  const lookup = (id: number, scope: string, kind = "receipts") => f.api(`/v1/${kind}/${chat_id}:${id}?${new URLSearchParams({
     scope, telegram_user_id: String(user_id),
   })}`);
+  const receipt = (id: number, scope: string) => lookup(id, scope);
   assert.equal((await receipt(41, "general")).status, 200);
   assert.equal((await receipt(41, "session:test-session")).status, 404);
   assert.equal((await receipt(42, "session:test-session")).status, 200);
   assert.equal((await receipt(42, "general")).status, 404);
   assert.equal((await receipt(43, "general")).status, 404);
   assert.equal((await receipt(44, "general")).status, 404);
-  await wait_for_for_tests(() => tg.messages.size === 2);
+  assert.equal((await receipt(45, "session:test-session")).status, 200);
+  assert.equal((await lookup(45, "session:test-session", "results")).status, 404);
+  assert.equal((await receipt(46, "session:test-session")).status, 200);
+  await wait_for_for_tests(() => tg.messages.size === 4);
   const deliveries = [...tg.messages.values()];
   assert.equal(deliveries.find((item) => String(item.text).endsWith(":41"))?.message_thread_id, undefined);
   assert.equal(deliveries.find((item) => String(item.text).endsWith(":42"))?.message_thread_id, topic_id);
+  assert.equal(deliveries.find((item) => String(item.text).endsWith(":46"))?.message_thread_id, topic_id);
+  assert.equal(deliveries.find((item) => String(item.text).includes("/withdraw "))?.message_thread_id, topic_id);
 });
 
 test("HTTP and CLI recover a Telegram Topic receipt using an exact Unicode session ID", { timeout: 12_000 }, async (t) => {
