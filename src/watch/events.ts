@@ -62,9 +62,16 @@ function trigger_due_watches(db: DatabaseSync, now: number) {
       const { trigger, purpose, condition } = observation.parse(JSON.parse(watch.intent_json));
       if (trigger.kind !== "review") throw new Error("Expected scheduled observation");
       const interval = trigger.interval_ms;
-      const due = interval && due_at_ms + (Math.floor((now - due_at_ms) / interval) + 1) * interval;
-      trigger_watch(db, watch, now, `计划复查 ${time}\n${purpose}，请核对「${condition}」。没有取得新行情，条件是否成立未知。`,
-        { due_at_ms }, due && instant.safeParse(due).success ? { kind: "continue", due } : { kind: "complete" });
+      const count = interval ? Math.floor((now - due_at_ms) / interval) + 1 : 1;
+      const last = interval ? due_at_ms + (count - 1) * interval : due_at_ms;
+      const next = interval && instant.safeParse(last + interval).success ? last + interval : null;
+      const schedule = count === 1 ? `计划复查 ${time}`
+        : `${count} 次计划复查合并为一次当前检查，最后一次原定于 ${new Date(last).toISOString()}。\n`
+          + `缺失时段 ${time} 至 ${new Date(now).toISOString()}，未逐次检查，期间变化未知。`
+          + (next === null ? "" : `\n下次复查 ${new Date(next).toISOString()}。`);
+      trigger_watch(db, watch, now, `${schedule}\n${purpose}，请核对「${condition}」。没有取得新行情，条件是否成立未知。`,
+        { due_at_ms, ...(count > 1 && { due_count: count, last_due_at_ms: last, checked_at_ms: now, next_due_at_ms: next }) },
+        next === null ? { kind: "complete" } : { kind: "continue", due: next });
     }
   }
 }

@@ -55,6 +55,53 @@ test("book retries honor the registered market, freshness, ordering and the sess
   assert.equal(db.prepare(live).get()?.n, 0);
 });
 
+test("overdue reviews report the gap once and resume on the original cadence", async t => {
+  const { core, db, register, f } = await watch_topic_for_tests(t);
+  const due_at_ms = Date.now() + 60_000;
+  const interval_ms = 60_000;
+  await register({ purpose: "复查", condition: "前低", trigger: { kind: "review", due_at_ms, interval_ms } });
+  await wait_for_for_tests(() => db.prepare("SELECT status FROM watches").get()?.status === "active");
+  core.child.kill("SIGTERM");
+  await core.finished;
+  using writer = new DatabaseSync(f.db);
+  const last = due_at_ms + 2 * interval_ms;
+  const resumed = last + 15_000;
+  const next = last + interval_ms;
+  t.mock.timers.enable({ apis: ["Date"], now: resumed });
+  const scan = () => watch_operations.advance_watches.run(writer, undefined);
+  const events = db.prepare(`SELECT e.payload_json,json_extract(m.content_json,'$.text') text FROM inbox_events e
+    JOIN outbox_messages m ON m.dedupe_key='follow:'||e.id WHERE e.source='core:follow' ORDER BY e.seq`);
+  const iso = (time: number) => new Date(time).toISOString();
+  scan();
+  scan();
+  const [notice] = events.all();
+  assert.equal(events.all().length, 1);
+  assert.ok(notice && typeof notice.text === "string");
+  assert.match(notice.text, /3 次.*合并为一次当前检查/u);
+  assert.ok(notice.text.includes(`缺失时段 ${iso(due_at_ms)} 至 ${iso(resumed)}`));
+  assert.ok(notice.text.includes(iso(last)));
+  assert.ok(notice.text.includes(`下次复查 ${iso(next)}`));
+  assert.match(notice.text, /未逐次检查.*未知/u);
+  const payload = JSON.parse(String(notice.payload_json));
+  assert.equal(payload.due_at_ms, due_at_ms);
+  assert.equal(payload.due_count, 3);
+  assert.equal(payload.last_due_at_ms, last);
+  assert.equal(payload.checked_at_ms, resumed);
+  assert.equal(payload.next_due_at_ms, next);
+  assert.equal(db.prepare("SELECT next_due_at FROM watches").get()?.next_due_at, next);
+  t.mock.timers.tick(next - resumed - 1);
+  scan();
+  assert.equal(events.all().length, 1);
+  t.mock.timers.tick(1);
+  scan();
+  assert.equal(events.all().length, 2);
+  const second = events.all()[1];
+  assert.equal(JSON.parse(String(second?.payload_json)).due_at_ms, next);
+  assert.doesNotMatch(String(second?.text), /合并|缺失时段/u);
+  assert.equal(db.prepare("SELECT next_due_at FROM watches").get()?.next_due_at, next + interval_ms);
+  assert.equal(db.prepare("SELECT trigger_generation FROM watches").get()?.trigger_generation, 2);
+});
+
 test("late delivery cannot use a previous review generation or send it after recovery", async t => {
   const { core, db, register, f, tg } = await watch_topic_for_tests(t);
   const due_at_ms = Date.now() + 60_000;
