@@ -1,3 +1,5 @@
+import type { SessionRuntime } from "../../bootstrap/session-runtime.js";
+import { parse_topic_command } from "./session.js";
 import { setTimeout } from "node:timers/promises";
 import { record_inbound_event } from "../../runtime/ingress.js";
 import { retry_database_while_busy, type Database } from "../../store/db.js";
@@ -7,7 +9,7 @@ import { can_access_telegram, parse_telegram_input, type TelegramAccess } from "
 export type TelegramPollStatus = { last_poll_at: number | null; connected: boolean };
 
 export async function poll_telegram(
-  db: Database, client: TelegramClient, access: TelegramAccess, status: TelegramPollStatus, signal: AbortSignal,
+  db: Database, client: TelegramClient, access: TelegramAccess, status: TelegramPollStatus, sessions: SessionRuntime, signal: AbortSignal,
 ): Promise<void> {
   let offset: number | undefined;
   let updated_at = 0;
@@ -30,6 +32,14 @@ export async function poll_telegram(
             const scope = input.target.topic.kind === "general"
               ? await db.execute("get_client_scope", "general", signal)
               : await db.execute("get_telegram_topic_scope", input.target, signal);
+            const operation = parse_topic_command(input, scope && "session_ref" in scope ? scope.session_ref : null, update.callback_query);
+            if (operation) {
+              await sessions.record({ operation, now: Date.now(), request_id: String(update.update_id), origin: {
+                channel: "telegram", source: access.source, user_id: input.user_id, target: input.target,
+                raw: input.kind === "user_message" ? input.text : input.data,
+              } }, signal);
+              return;
+            }
             if (!scope) return;
             const payload = input.kind === "user_message" ? { text: input.text } : { data: input.data };
             const authorization = { scope_ref: scope.id, source: access.source, principal: { kind: "user", id: input.user_id } } as const;
@@ -39,6 +49,9 @@ export async function poll_telegram(
             if (command) {
               await db.execute("record_telegram_command", { request: { authorization, event, received_at: Date.now() },
                 command, target: input.target }, signal);
+            } else if (scope.kind === "session" && input.kind === "user_message") {
+              await db.execute("record_topic_text", { request: { authorization, event, received_at: Date.now() },
+                target: input.target }, signal);
             } else {
               await record_inbound_event(db, authorization, event, { signal });
             }

@@ -159,6 +159,38 @@ const next_outbox_message = `SELECT pending.id,
     AND ${deliverable_cleanup}))
   ORDER BY pending.operation<>'unpin', pending.next_attempt_at, pending.created_at, pending.id LIMIT 1`;
 
+const telegram_reply = "telegram:reply:";
+const telegram_pending = "telegram:pending:";
+const claim_authorization = z.object({ id, owner: id, claim_generation: revision, source: id, users: z.array(id) });
+
+function is_telegram_session_reply_current(db: DatabaseSync, claim: z.infer<typeof claim_authorization>, input_ref: string,
+  prefix: typeof telegram_reply | typeof telegram_pending): boolean {
+  const row = db.prepare(`SELECT e.kind input_kind,json_extract(e.principal_json,'$.id') user_id,
+      json_extract(e.processing_json,'$.kind') processing_kind,
+      (s.id=json_extract(e.processing_json,'$.result.session_ref')
+        AND m.id=json_extract(e.processing_json,'$.message_ref')) matches_receipt,
+      json_extract(e.processing_json,'$.result.state') expected_status,
+      json_extract(e.processing_json,'$.result.binding_ref') binding_ref,
+      json_extract(e.processing_json,'$.result.generation') generation,
+      b.id,b.status,b.binding_generation
+    FROM outbox_messages m JOIN conversation_scopes c ON c.id=m.scope_id
+    JOIN inbox_events e ON e.id=? AND e.scope_id=c.id
+    JOIN trading_sessions s ON s.id=c.session_id JOIN trading_systems t ON t.id=s.system_id
+    LEFT JOIN account_bindings b ON b.session_id=s.id AND b.closed_at IS NULL
+    WHERE m.id=? AND m.operation='send' AND e.source=? AND e.kind IN ('user_message','user_callback')
+      AND json_extract(e.principal_json,'$.kind')='user' AND s.status='active' AND t.status<>'archived'
+      AND json_extract(m.target_snapshot_json,'$.topic.kind')='topic' AND s.route_json=m.target_snapshot_json
+      AND json_extract(e.payload_json,'$.target')=m.target_snapshot_json`).get(input_ref, claim.id, claim.source);
+  if (!row || typeof row.user_id !== "string" || !claim.users.includes(row.user_id)) return false;
+  if (prefix === telegram_pending || row.processing_kind === "telegram_command") return row.input_kind === "user_message";
+  if (row.processing_kind !== "session_command" || row.matches_receipt !== 1) return false;
+  if (row.expected_status === "unbound") return row.id === null;
+  if (row.expected_status === "active" || row.expected_status === "closing") {
+    return row.id === row.binding_ref && row.binding_generation === row.generation && row.status === row.expected_status;
+  }
+  return true;
+}
+
 export const outbox_operations = {
   has_due_outbox_message: define_operation("read", instant, (db, now) =>
     db.prepare(next_outbox_message).get(now) !== undefined),
@@ -181,11 +213,18 @@ export const outbox_operations = {
       .get(owner, now + 60_000, candidate.id);
     return claim_row.parse({ ...row, mode: candidate.mode });
   }),
-  is_outbox_claim_current: define_operation("read", z.object({ id, owner: id, claim_generation: revision }), (db, claim) =>
-    db.prepare(`SELECT 1 FROM outbox_messages m WHERE m.id=? AND m.status='sending' AND m.lease_owner=?
+  is_outbox_claim_current: define_operation("read", claim_authorization, (db, claim) => {
+    const message = db.prepare(`SELECT m.dedupe_key,c.kind scope_kind FROM outbox_messages m
+      JOIN conversation_scopes c ON c.id=m.scope_id WHERE m.id=? AND m.status='sending' AND m.lease_owner=?
       AND m.claim_generation=? AND (m.health_revision IS NULL OR m.operation='unpin' OR EXISTS (
         SELECT 1 FROM health_settings h WHERE h.desired_enabled=1 AND h.revision=m.health_revision
-          AND h.target_snapshot_json=m.target_snapshot_json))`).get(claim.id, claim.owner, claim.claim_generation) !== undefined),
+          AND h.target_snapshot_json=m.target_snapshot_json))`).get(claim.id, claim.owner, claim.claim_generation);
+    if (!message) return false;
+    if (message.scope_kind !== "session") return true;
+    const key = z.string().parse(message.dedupe_key);
+    const prefix = key.startsWith(telegram_reply) ? telegram_reply : key.startsWith(telegram_pending) ? telegram_pending : null;
+    return prefix === null || is_telegram_session_reply_current(db, claim, key.slice(prefix.length), prefix);
+  }),
   record_outbox_outcome: define_operation("write", z.object({ id, owner: id, claim_generation: revision, now: instant,
     outcome: z.union([receipt_outcome, z.object({ kind: z.literal(["cancelled", "deferred"]) })]) }), (db, args) => {
     const { now } = args;

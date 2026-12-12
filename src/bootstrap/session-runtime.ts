@@ -1,0 +1,77 @@
+import { randomUUID } from "node:crypto";
+import { setTimeout } from "node:timers/promises";
+import { connect_database } from "../store/db-client.js";
+import { retry_database_while_busy } from "../store/db.js";
+import type { session_operations, SessionRequest } from "../tool_runtime/session.js";
+import type { BindingIdentity } from "../trading/bindings.js";
+import { acquire_core_lock, resolve_core_database } from "./core-lock.js";
+
+type Execution = { controller: AbortController; done: Promise<void> };
+type Group = { live: Set<Execution>; closing: boolean; exited: number };
+export type SessionRuntime = Awaited<ReturnType<typeof start_session_runtime>>;
+
+export async function start_session_runtime(database: string) {
+  const path = resolve_core_database(database);
+  const lock = acquire_core_lock(path);
+  const instance = randomUUID();
+  const db = await connect_database<typeof session_operations>(new URL("./session-worker.ts", import.meta.url), path,
+    { busy_timeout_ms: 500, max_attempts: 3 }).catch(error => { lock.close(); throw error; });
+  const groups = new Map<string, Group>();
+  let stopping = false;
+
+  async function run_binding_work(binding: BindingIdentity, work: (signal: AbortSignal) => Promise<void>) {
+    const key = binding.binding_ref;
+    const group = groups.get(key) ?? { live: new Set<Execution>(), closing: false, exited: 0 };
+    if (stopping || group.closing) return false;
+    const controller = new AbortController();
+    const completion = Promise.withResolvers<void>();
+    const execution = { controller, done: completion.promise };
+    groups.set(key, group);
+    group.live.add(execution);
+    try {
+      if (!await db.execute("admit_binding_work", binding) || controller.signal.aborted) return false;
+      await work(controller.signal);
+      return true;
+    } finally {
+      group.live.delete(execution);
+      if (!group.closing && !group.live.size) groups.delete(key);
+      completion.resolve();
+    }
+  }
+
+  async function finish_unbindings() {
+    for (const binding of await db.execute("list_closing_bindings", undefined)) {
+      const key = binding.binding_ref;
+      let group = groups.get(key);
+      if (!group?.closing) {
+        group ??= { live: new Set(), closing: false, exited: 0 };
+        group.closing = true;
+        group.exited = group.live.size;
+        groups.set(key, group);
+        for (const execution of group.live) execution.controller.abort();
+      }
+      if (group.live.size) continue;
+      await db.execute("release_binding", { binding, exited: group.exited, instance, now: Date.now() });
+      groups.delete(key);
+    }
+  }
+
+  return {
+    run_binding_work,
+    record: (request: SessionRequest, signal?: AbortSignal) => db.execute("record_session_command", request, signal),
+    history: (session_ref: string, signal?: AbortSignal) => db.execute("get_session_history", session_ref, signal),
+    async run_unbindings(signal: AbortSignal) {
+      while (!signal.aborted) {
+        await retry_database_while_busy(finish_unbindings, signal);
+        await setTimeout(100, undefined, { signal }).catch(() => {});
+      }
+    },
+    async [Symbol.asyncDispose]() {
+      stopping = true;
+      const executions = Array.from(groups.values()).flatMap(group => Array.from(group.live));
+      for (const execution of executions) execution.controller.abort();
+      await Promise.all(executions.map(execution => execution.done));
+      try { await db.close(); } finally { lock.close(); }
+    },
+  };
+}

@@ -10,7 +10,7 @@ const delivered_message = z.object({ message_id: z.int().positive(), chat: z.obj
   message_thread_id: z.int().positive().optional() });
 const chat_info = z.object({ id: z.int(), pinned_message: z.object({ message_id: z.int().positive(),
   from: z.object({ id: z.int().positive(), is_bot: z.boolean() }).optional() }).optional() });
-const content_schema = z.object({ text: z.string().min(1).max(4096) });
+const content_schema = z.object({ text: z.string().min(1).max(4096), session_view: z.uuid().optional() });
 const channel_methods = { send: "sendMessage", pin: "pinChatMessage", unpin: "unpinChatMessage", edit: "editMessageText" } as const;
 
 type LocalOutcome = OutboxOutcome | { kind: "cancelled" } | { kind: "deferred" };
@@ -81,6 +81,13 @@ async function deliver_message(
     ...(claim.operation !== "send" && { message_id }),
     ...(claim.operation === "send" && thread !== undefined && { message_thread_id: thread }),
     ...(content.success && { text: content.data.text }),
+    ...(claim.operation === "send" && content.success && content.data.session_view && {
+      reply_markup: { inline_keyboard: [[
+        { text: "确认", callback_data: `session:approve:${content.data.session_view}` },
+        { text: "拒绝", callback_data: `session:reject:${content.data.session_view}` },
+        { text: "暂缓", callback_data: `session:defer:${content.data.session_view}` },
+      ]] },
+    }),
     ...(claim.operation === "pin" && { disable_notification: true }),
   };
   const remote = await client.request(channel_methods[claim.operation], params, signal);
@@ -105,6 +112,7 @@ function read_delivery_receipt(claim: OutboxClaim, remote: TelegramResult, chat_
 
 export async function run_outbox(db: Database, client: TelegramClient, access: TelegramAccess, signal: AbortSignal): Promise<void> {
   const owner = randomUUID();
+  const authorization = { source: access.source, users: [...access.users] };
   while (!signal.aborted) {
     const claim = await retry_database_while_busy(async () => {
       const now = Date.now();
@@ -117,7 +125,7 @@ export async function run_outbox(db: Database, client: TelegramClient, access: T
     }
     const identity = { id: claim.id, owner, claim_generation: claim.claim_generation };
     const outcome = await deliver_message(claim, client, access, signal,
-      () => retry_database_while_busy(() => db.execute("is_outbox_claim_current", identity), signal));
+      () => retry_database_while_busy(() => db.execute("is_outbox_claim_current", { ...identity, ...authorization }), signal));
     await retry_database_while_busy(() => db.execute("record_outbox_outcome", { ...identity, now: Date.now(), outcome }), signal);
   }
 }

@@ -9,7 +9,7 @@ type ApiCommand = z.infer<typeof api_commands>;
 export const api_usage = {
   send: "send --request-id <id> [--scope <general|session:id>] < message.txt",
   receipt: "receipt --request-id <id> [--scope <general|session:id>] [--telegram-user <id>]",
-  result: "result --request-id <id> [--telegram-user <id>]",
+  result: "result --request-id <id> [--scope <general|session:id>] [--telegram-user <id>]",
   health: "health",
   "health-pin": "health-pin --request-id <id> --revision <n> --enabled <true|false> [--chat-id=<id> [--topic-id <id>]]",
 } satisfies Record<ApiCommand, string>;
@@ -22,7 +22,7 @@ Exit codes: 2 invalid arguments, 7 missing or invalid client config, 8 unauthori
 
 const status = z.enum(["queued", "sending", "response_lost", "sent", "dead_letter", "cancelled"]);
 const receipt = z.object({ schema_version: z.literal(1), kind: z.literal("accepted"),
-  event_ref: z.uuid(), seq: z.int().positive(), scope_ref: z.string().min(1).max(256),
+  event_ref: z.uuid(), seq: z.int().positive(), scope_ref: z.string().min(1).max(256), notice: z.string().max(512).optional(),
   delivery: z.object({ status, attempts: z.int().nonnegative(), finished_at: z.int().nonnegative().nullable() }).optional() });
 const result = z.object({ schema_version: z.literal(1), kind: z.literal("result"), event_ref: z.uuid() });
 const general_result = z.discriminatedUnion("state", [
@@ -82,7 +82,7 @@ function parse_client_options(command: ApiCommand, args: string[]) {
   if (values.revision || values.enabled || values["chat-id"] || values["topic-id"]) return;
   const scope = scope_selector.safeParse(values.scope?.[0] ?? "general");
   const telegram_user = telegram_user_id.optional().safeParse(values["telegram-user"]?.[0]);
-  if (!scope.success || !telegram_user.success || (telegram_user.data && command === "send") || (command === "result" && scope.data !== "general")) return;
+  if (!scope.success || !telegram_user.success || (telegram_user.data && command === "send")) return;
   return { kind: command, id: id.data, scope: scope.data, telegram_user: telegram_user.data };
 }
 

@@ -16,9 +16,9 @@ hrafn 是服务个人主观交易的持续协作 agent。它围绕用户的交�
 
 业务阅读入口为 [产品需求 PRD](docs/PRD.md)、[领域模型 DomainModel](docs/DomainModel.md)、[技术选型 TechStack](docs/TechStack.md) 和 [演进方向 ROADMAP](docs/ROADMAP.md)。[首个交易轮次的参考场景](docs/UsageScenario.md) 区分真实历史证据、推导数据与模拟交互；其中 if 线是共同设计的假设分支，止于模拟批准，不能当作历史成交或真实接入验收。该场景的 BTC、ETH、SOL 三个空头仓位属于同一交易轮次，任意一个尚未平仓，整轮仍为 ongoing；单个仓位退出不代表整轮结束。
 
-[用例分析 UseCaseAnalysis](docs/UseCaseAnalysis.md) 已按 W01 至 W11 补齐本层关键交互的代表时序，并维护 PRD 对应表、实现设计问题与真实验证缺口。代表路径已写出不等于产品已实现或验收通过。[领域模型 DomainModel](docs/DomainModel.md) 的 0.2 草稿接续这一层，定义稳定身份、生命周期、修改责任及跨对象约束。[后端系统设计稿 Architecture](docs/Architecture.md) 继续提出模块职责、关键内部接口、事务与并发恢复方案，以文字稿为准。旧版交互图仅在保留该文件的本机可查看，不纳入版本化文档，也不是权威依据。设计稿 0.7.3 确定 TypeScript + Node.js、精细接续、显式解绑、WS 生命周期、确认屏障与独立 reconciler，并在 [运行时协作协议](docs/Architecture.md#42-run-生命周期与输入接续协议) 中规定短 Run、跨 Run 待决状态、执行中追加输入及 SQLite 事务交接。模型工具经 core 内的 ToolRuntime 提交，后台整理 Job 使用独立受限身份。[持久化与协议设计](docs/PERSISTENCE.md) 接续这一层，给出取舍、全表读写矩阵和逐事务核对；[SQLite schema](src/store/schema.sql) 与 [TypeScript 协议](src/contracts/protocols.ts) 是本轮可检查的设计产物，尚无 ORM、Repository 或完整服务实现。General 已接入角色间的受限工具调用。Session 工具与两家交易所接入仍待实现。现行词汇映射见[术语表](docs/glossary.md)。
+[用例分析 UseCaseAnalysis](docs/UseCaseAnalysis.md) 已按 W01 至 W11 补齐本层关键交互的代表时序，并维护 PRD 对应表、实现设计问题与真实验证缺口。代表路径已写出不等于产品已实现或验收通过。[领域模型 DomainModel](docs/DomainModel.md) 的 0.2 草稿接续这一层，定义稳定身份、生命周期、修改责任及跨对象约束。[后端系统设计稿 Architecture](docs/Architecture.md) 继续提出模块职责、关键内部接口、事务与并发恢复方案，以文字稿为准。旧版交互图仅在保留该文件的本机可查看，不纳入版本化文档，也不是权威依据。设计稿 0.7.3 确定 TypeScript + Node.js、精细接续、显式解绑、WS 生命周期、确认屏障与独立 reconciler，并在 [运行时协作协议](docs/Architecture.md#42-run-生命周期与输入接续协议) 中规定短 Run、跨 Run 待决状态、执行中追加输入及 SQLite 事务交接。模型工具经 core 内的 ToolRuntime 提交，后台整理 Job 使用独立受限身份。[持久化与协议设计](docs/PERSISTENCE.md) 接续这一层，给出取舍、全表读写矩阵和逐事务核对；[SQLite schema](src/store/schema.sql) 与 [TypeScript 协议](src/contracts/protocols.ts) 是本轮可检查的设计产物，尚无 ORM、Repository 或完整服务实现。General 已接入角色间的受限工具调用。core 已接入 Session 的结构化确认和合成账户绑定。Session 自然语言处理和交易所接入仍待实现。现行词汇映射见[术语表](docs/glossary.md)。
 
-General 的全局讨论、账户查询与健康使用独立 conversation scope，不为普通查询创建交易 Session。当前 persistence v0.1.3 提供 30 张 STRICT 表、证据/更正领域协议、用户界定新轮次的归属协议，以及持久健康置顶选择与 Outbox 操作。当前补丁另补静默/非提案完成、保留原项身份的删除、模型 active input 持久绑定与恢复、Watch 取消/替换及固定后台结果入口；外部事实首次归属与原发送来源分别说明。General 不获得交易确认、绑定或归属权限；业务 handler 尚未实现。
+General 的全局讨论、账户查询与健康使用独立 conversation scope，不为普通查询创建交易 Session。当前 persistence v0.1.3 提供 30 张 STRICT 表、证据/更正领域协议、用户界定新轮次的归属协议，以及持久健康置顶选择与 Outbox 操作。当前补丁另补静默/非提案完成、保留原项身份的删除、模型 active input 持久绑定与恢复、Watch 取消/替换及固定后台结果入口；外部事实首次归属与原发送来源分别说明。General 只拥有非交易权限。系统确认和账户绑定由 Session 的结构化入口处理。
 
 现行文档的分工与阶段见 [文档索引](docs/README.md)，开发规则见 [CLAUDE.md](CLAUDE.md)。
 
@@ -34,6 +34,14 @@ mise exec -- pnpm check
 ```
 
 `pnpm typecheck` 检查源码、协议声明及类型正负样例，保留 NodeNext ESM、strict、exactOptionalPropertyTypes 与 noUncheckedIndexedAccess。`pnpm test:db` 执行 SQLite schema、文件竞争和恢复测试。`pnpm test:bootstrap` 验证协议解析与角色配置。`pnpm test:cli` 验证[只读调试命令](src/cli/README.md)。`pnpm test:recovery` 验证 Inbox 和 Run 的并发与故障恢复。`pnpm test:scenarios` 验证本机 HTTP、Telegram 与投递。`pnpm check` 运行类型检查和以上五组测试。tsx 只负责运行 TypeScript，类型检查由 tsc 执行。
+
+## 在本机确认交易系统和独占账户
+
+在独立 core 上分别确认系统和合成账户绑定，再显式解绑并查询历史。运行 `mise exec -- pnpm test:bindings` 验证回环 HTTP、Telegram Topic 回放、抢绑与恢复。[07 操作手册](docs/SESSION_BINDINGS.md)
+
+在原 Telegram Topic 发送 `/binding`，可查当前绑定和代次。复制回复中的 `/unbind <binding_ref>` 查看解绑展示，核对后单独确认。[找回绑定并解绑](docs/SESSION_BINDINGS.md#找回绑定并解绑)
+
+待处理的 Session 文本会阻止确认。误发时由原发送者放弃指定文本，再重新确认。[放弃一条误发文本](docs/SESSION_BINDINGS.md#放弃一条误发文本)
 
 ## 联调 General 对话
 
@@ -71,7 +79,7 @@ src/
   contracts/          protocols.ts：唯一纯类型与 declare 协议
   store/              schema.sql：唯一 DDL；db.ts：SQLite 文件连接
   bootstrap/          main.ts、options.ts、core.ts、agent.ts、reconciler.ts
-  cli/                只读 inspect 命令
+  cli/                只读 inspect 与 HTTP 调试客户端
   runtime/            Inbox 接收与 Run 生命周期
   tool_runtime/       core 内受限工具
   trading/            交易领域

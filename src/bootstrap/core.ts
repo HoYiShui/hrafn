@@ -9,7 +9,8 @@ import type { TelegramAccess } from "../adapters/telegram/protocol.js";
 import { run_outbox } from "../delivery/outbox-worker.js";
 import { open_database } from "../store/db.js";
 import type { RoleConfig } from "./config.js";
-import { acquire_core_lock, resolve_core_database, start_core_instance } from "./core-lock.js";
+import { start_session_runtime } from "./session-runtime.js";
+import { resolve_core_database, start_core_instance } from "./core-lock.js";
 
 export async function start_core(config: Extract<RoleConfig, { kind: "core" }>): Promise<void> {
   if (!config.HRAFN_DB_PATH) throw new Error("HRAFN_DB_PATH required");
@@ -23,7 +24,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>):
     if (process.send && !process.connected) return;
     process.umask(0o077);
     const path = resolve_core_database(config.HRAFN_DB_PATH);
-    using lock = acquire_core_lock(path);
+    await using sessions = await start_session_runtime(path);
     const db = await open_database(path, { busy_timeout_ms: 1000, max_attempts: 1 });
     try {
       if (shutdown.signal.aborted) return;
@@ -42,7 +43,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>):
       await db.execute("recover_outbox", Date.now(), shutdown.signal);
       const poll_status: TelegramPollStatus = { connected: false, last_poll_at: null };
       const stop_http = config.api.kind === "enabled"
-        ? await start_http(config.api, (request) => route_api_request(db, request, poll_status, telegram), shutdown.signal)
+        ? await start_http(config.api, (request) => route_api_request(db, request, poll_status, sessions, telegram), shutdown.signal)
         : undefined;
       const tasks: Promise<void>[] = [];
       let stop_tools;
@@ -54,7 +55,8 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>):
             request => route_tool_request(db, request, instance, !!stop_http, telegram), shutdown.signal);
         }
         if (!shutdown.signal.aborted) {
-          if (client && telegram) tasks.push(poll_telegram(db, client, telegram, poll_status, shutdown.signal),
+          tasks.push(sessions.run_unbindings(shutdown.signal));
+          if (client && telegram) tasks.push(poll_telegram(db, client, telegram, poll_status, sessions, shutdown.signal),
             run_outbox(db, client, telegram, shutdown.signal));
           process.stdout.write(`${JSON.stringify({ kind: "core_ready", api_enabled: !!stop_http })}\n`);
           await Promise.race([once(shutdown.signal, "abort"), ...tasks]);

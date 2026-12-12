@@ -1,8 +1,12 @@
+import { z } from "zod";
+import type { SessionRuntime } from "../../bootstrap/session-runtime.js";
+import { create_session, session_command } from "../../contracts/session.js";
 import { can_access_telegram, telegram_user_id, type TelegramAccess } from "../telegram/protocol.js";
 import type { TelegramPollStatus } from "../telegram/poll.js";
 import { health_choice } from "../../delivery/health.js";
 import type { Database } from "../../store/db.js";
 import { get_inbound_receipt, record_inbound_event, type IngressAuthorization } from "../../runtime/ingress.js";
+import { get_pending_text_notice } from "../../runtime/session-text.js";
 import { api_principal, request_id, scope_selector, user_message } from "./protocol.js";
 import { reject_http, type ApiRequest, type ApiResponse } from "./server.js";
 
@@ -12,10 +16,38 @@ export function get_request_id(request: ApiRequest): string {
   return parsed.data;
 }
 
+async function record_session_request(sessions: SessionRuntime, request: ApiRequest,
+  operation: Parameters<SessionRuntime["record"]>[0]["operation"]): Promise<ApiResponse> {
+  const result = await sessions.record({ origin: { channel: "http" }, operation,
+    request_id: get_request_id(request), now: Date.now() }, request.signal);
+  if (result.kind === "conflict") reject_http(409, "IDEMPOTENCY_CONFLICT");
+  if (result.kind !== "receipt") reject_http(404, "NOT_FOUND");
+  return { status: 200, body: JSON.parse(result.json).result };
+}
+
 export async function route_api_request(
-  db: Database, request: ApiRequest, poll: TelegramPollStatus, telegram?: TelegramAccess,
+  db: Database, request: ApiRequest, poll: TelegramPollStatus, sessions: SessionRuntime, telegram?: TelegramAccess,
 ): Promise<ApiResponse> {
   const { method, pathname, has_query, search_params, signal } = request;
+  if (!has_query && pathname === "/v1/sessions" && method === "POST") {
+    const args = create_session.safeParse(await request.read_json());
+    if (!args.success) reject_http(400, "INVALID_SESSION");
+    return record_session_request(sessions, request, { kind: "create", args: args.data });
+  }
+  if (!has_query && pathname.startsWith("/v1/sessions/")) {
+    const parsed = z.uuid().safeParse(pathname.slice("/v1/sessions/".length));
+    if (!parsed.success) reject_http(404, "NOT_FOUND");
+    if (method === "GET") {
+      const history = await sessions.history(parsed.data, signal);
+      if (!history) reject_http(404, "NOT_FOUND");
+      return { status: 200, body: history };
+    }
+    if (method === "POST") {
+      const command = session_command.safeParse(await request.read_json());
+      if (!command.success) reject_http(400, "INVALID_SESSION_COMMAND");
+      return record_session_request(sessions, request, { kind: "command", session_ref: parsed.data, command: command.data });
+    }
+  }
   const is_send = method === "POST" && pathname === "/v1/messages";
   const is_result = method === "GET" && pathname.startsWith("/v1/results/");
   const prefix = is_result ? "/v1/results/" : "/v1/receipts/";
@@ -62,14 +94,15 @@ export async function route_api_request(
     }, { signal });
     if (outcome.kind === "conflict") reject_http(409, "IDEMPOTENCY_CONFLICT");
     if (outcome.kind !== "accepted") reject_http(400, "INVALID_MESSAGE");
-    return { status: 201, body: { ...outcome, scope_ref: scope.id } };
+    return { status: 201, body: { ...outcome, scope_ref: scope.id,
+      ...(scope.kind === "session" && { notice: get_pending_text_notice("http", outcome.event_ref) }) } };
   }
   const outcome = telegram_user !== null && chat_id && update_id
     ? await db.execute("get_telegram_receipt", { chat_id, request: { authorization: grant, source_event_id: update_id } }, signal)
     : await get_inbound_receipt(db, grant, id, signal);
   if (outcome.kind !== "accepted") reject_http(404, "NOT_FOUND");
   if (is_result) {
-    const result = await db.execute("get_general_result", { event_ref: outcome.event_ref, scope_ref: scope.id }, signal);
+    const result = await db.execute("get_client_result", { event_ref: outcome.event_ref, scope_ref: scope.id }, signal);
     if (!result) reject_http(404, "NOT_FOUND");
     return { status: 200, body: { kind: "result", event_ref: outcome.event_ref, ...result } };
   }

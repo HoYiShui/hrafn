@@ -1,0 +1,43 @@
+import { z } from "zod";
+
+const field = z.string().min(1).max(300).refine(value => value.isWellFormed() && !!value.trim()
+  && !/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(value));
+export const create_session = z.strictObject({ name: field });
+export const demo_account = z.enum(["demo-empty", "demo-open"]);
+export const system_content = z.strictObject({ trading_logic: field, entry_exit_conditions: field, position_management: field });
+const arrangement = z.strictObject({ judgment: field, capital: field, risk: field });
+const episode_refs = z.array(z.uuid()).min(1).max(10).refine(ids => new Set(ids).size === ids.length);
+export const session_draft = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("system_version"), content: system_content,
+    completed_episode_refs: episode_refs.optional(), arrangement: arrangement.optional() }),
+  z.strictObject({ kind: z.literal("arrangement"), arrangement }),
+  z.strictObject({ kind: z.literal("account_bind"), account_ref: demo_account }),
+  z.strictObject({ kind: z.literal("account_unbind"), binding_ref: z.uuid() }),
+]);
+export const decision = z.enum(["approve", "reject", "defer"]);
+const selection = { view_ref: z.uuid(), decision };
+export const session_confirmation = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("record_system_confirmation"), args: z.strictObject({ ...selection,
+    items: z.array(z.strictObject({ kind: z.enum(["system_version", "arrangement"]), item_ref: z.uuid() })).min(1).max(2) }) }),
+  z.strictObject({ kind: z.literal("record_binding_confirmation"), args: z.strictObject({ ...selection,
+    item_refs: z.tuple([z.uuid()]) }) }),
+]);
+export const withdraw_text = z.strictObject({ kind: z.literal("withdraw_text"), input_ref: z.uuid() });
+export const session_command = z.union([session_draft, session_confirmation, withdraw_text]);
+export type SessionDraft = z.infer<typeof session_draft>;
+export type SessionConfirmation = z.infer<typeof session_confirmation>;
+export type SessionCommand = z.infer<typeof session_command>;
+export type Session = { session_ref: string; scope_ref: string; system_ref: string; version_ref: string | null };
+export type SessionInput = Session & { input_ref: string; seq: number; now: number; channel: "http" | "telegram" };
+export type SessionResult =
+  | { state: "created"; text: string }
+  | { state: "presented"; text: string; approve: SessionConfirmation }
+  | { state: "withdrawn"; withdrawn_input_ref: string; text: string }
+  | { state: "refused"; reason: string; text: string; owner_session_ref?: string; decision_ref?: string; pending_input_ref?: string }
+  | { state: "rejected" | "deferred"; text: string; decision_ref: string }
+  | { state: "confirmed"; text: string; version_ref: string | null; decision_ref: string }
+  | { state: "active" | "closing"; text: string; binding_ref: string; generation: number; decision_ref: string };
+
+export function refuse_session_command(reason: string, text: string): Extract<SessionResult, { state: "refused" }> {
+  return { state: "refused", reason, text };
+}
