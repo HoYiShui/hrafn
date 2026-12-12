@@ -26,7 +26,7 @@ mise exec -- pnpm --silent hrafn receipt --request-id demo-1
 mise exec -- pnpm --silent hrafn health
 ```
 
-Pass `--scope session:<id>` to send or query a Session message. With Telegram configured, use the ID returned by `/hrafn_receipt` and the sending user's ID. For example, use `receipt --request-id=-111:14 --telegram-user 42 --scope session:test-session`. The result includes `delivery` when core queued a deterministic reply.
+Pass `--scope "session:<id>"` to send or query a Session message. Supply the exact ID, including any Unicode characters or spaces. With Telegram configured, use the ID returned by `/hrafn_receipt` and the sending user's ID. For example, use `receipt --request-id=-111:14 --telegram-user 42 --scope session:test-session`. The result includes `delivery` when core queued a deterministic reply.
 
 Use `health-pin --request-id change-1 --revision 1 --enabled false` to disable the configured Telegram pin. Read the current revision with `health` before making a new choice. To configure a target for the first time, use `--revision 0 --chat-id=<id>` and optionally `--topic-id <id>`. Use the revision in the returned receipt for the next change.
 

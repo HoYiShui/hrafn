@@ -9,7 +9,7 @@
 | `GET /v1/health` | 返回 Telegram 轮询状态、Outbox 计数，以及健康置顶的选择、实际回执与未决操作。 |
 | `POST /v1/health/pin` | `Idempotency-Key` 和 JSON `{"expected_revision":1,"enabled":false}`。可附 `target` 指定允许的 Telegram 目标。尚无设置时使用 revision `0` 并提供目标。输入、选择 CAS、Outbox 和命令回执同事务提交。 |
 
-`scope` 缺省为 `general`。使用 `session:<session_id>` 指定已有 TradingSession。请求 ID 必须由客户端生成。断开或超时后使用原 ID 和 scope 查回。重投需要保持原参数，异参返回 `409`。健康设置版本不符返回 `409 REVISION_CONFLICT`。`404` 同时用于找不到记录和 Telegram chat、user 或 scope 与记录不符。
+`scope` 缺省为 `general`。使用 `session:<session_id>` 指定已有 TradingSession。用 UTF-8 URL 编码传入完整 ID，包括中文和其他 Unicode 字符。服务按原值精确匹配。请求 ID 必须由客户端生成。断开或超时后使用原 ID 和 scope 查回。重投需要保持原参数，异参返回 `409`。健康设置版本不符返回 `409 REVISION_CONFLICT`。`404` 同时用于找不到记录和 Telegram chat、user 或 scope 与记录不符。
 
 `node:http` 将请求头限制为 8 KiB 并设置 2 秒头部期限。应用从解析完成的请求头起计 3 秒，JSON 请求体上限为 32 KiB。断开和截止会取消读体及尚未提交的数据库调用。提交后连接断开仍可查询回执。
 
