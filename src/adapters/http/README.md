@@ -11,6 +11,18 @@
 
 `scope` 缺省为 `general`。使用 `session:<session_id>` 指定已有 TradingSession。用 UTF-8 URL 编码传入完整 ID，包括中文和其他 Unicode 字符。服务按原值精确匹配。请求 ID 必须由客户端生成。断开或超时后使用原 ID 和 scope 查回。重投需要保持原参数，异参返回 `409`。健康设置版本不符返回 `409 REVISION_CONFLICT`。`404` 同时用于找不到记录和 Telegram chat、user 或 scope 与记录不符。
 
+## 只读账户与行情
+
+| 请求 | 数据与结果 |
+| --- | --- |
+| `GET /v1/accounts/<account_ref>/read-authorization` | 返回只读授权状态、`revision` 和 `can_grant`。尚未登记的已配置 UUID 返回版本 `0`。 |
+| `POST /v1/accounts/<account_ref>/read-authorization` | JSON `{"action":"grant","expected_revision":0,"confirmed":true}` 确认授权。使用 `revoke` 撤销。返回生效状态和版本。版本不符返回 `409 REVISION_CONFLICT`，账户身份冲突返回 `409 ACCOUNT_IDENTITY_CONFLICT`。超时后通过 GET 查回实际状态。 |
+| `GET /v1/sessions/<session_ref>/facts` | 返回 Session 的行情和账户事实。`?refresh=1` 发起有权的只读查询。 |
+| `POST /v1/sessions/<session_ref>/mark-replay?as_of_ms=<ms>` | 导入带截止时间的合成 Mark 样本，返回该 Session 的回放引用和事实。 |
+| `GET /v1/sessions/<session_ref>/mark-replay/<record_ref>?as_of_ms=<ms>` | 在同一 Session 和截止时间范围内重放。 |
+
+所有表中操作使用本机 API 令牌。账户凭据仍由 core 配置。[只读事实操作手册](../../../docs/READ_ONLY_FACTS.md)
+
 `node:http` 将请求头限制为 8 KiB 并设置 2 秒头部期限。应用从解析完成的请求头起计 3 秒，JSON 请求体上限为 32 KiB。断开和截止会取消读体及尚未提交的数据库调用。提交后连接断开仍可查询回执。
 
 [CLI](../../cli/README.md) 使用同一 API。`GET /v1/results/<id>` 按原回执身份查回 General 输入的 `event_ref` 和 `state`。状态为 `pending`、`failed`、`no_reply` 或 `reply`。`reply` 包含正文和投递状态。HTTP 的 `available` 表示可以读取。Telegram 使用与接收回执相同的聊天、更新和用户标识。

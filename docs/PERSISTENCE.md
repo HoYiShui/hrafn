@@ -170,6 +170,8 @@ reconciler 是“核心业务效果统一由 core 写”的必要例外：它在
 | Run 正常收尾 | agent | agent_runs、jobs、必要 run_events；同事务重查 Inbox 可处理输入。无需 scope.current_run_id 镜像，唯一索引表达活跃归属 |
 | 发布/替换提案 | core | proposals、proposal_items、proposal_views、proposal_view_items、outbox_messages、tool_calls；可同时关闭明确引用的 inbox 澄清；旧已发 attempt 保留 |
 | 本地写工具 | core | tool_calls 加该命令业务表/输入依据/必要 Outbox；事务内再次核验有效 claim、权限、版本和参数一致性 |
+| 确认只读授权 | core | accounts 内核对预期授权版本，首次授权登记已配置的账户身份。撤销与再授权递增版本。 |
+| 存储只读账户观察 | core | context_records；事务内复核活动 Session、绑定代次和授权版本，观察记录同时保存绑定和授权版本。 |
 | 绑定生效 | core | account_bindings、proposal_decisions/相关项、必要 Outbox；双向唯一约束不依赖先查结果 |
 | 解绑受理/完成 | core | account_bindings、对应输入/决定/项、Outbox；受理置 closing 仍占用，完成前确认旧本地发送已退出，再结束关系 |
 | 确认具体订单 | core | proposal_decisions、proposal_decision_items、proposal_items、jobs、必要 outbox_messages；同事务核对展示与前序屏障。系统屏障拒绝只存请求决定/回执，不建执行 Job，也不将提案记为用户拒绝 |

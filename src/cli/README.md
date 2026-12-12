@@ -43,8 +43,12 @@ Use `health-pin --request-id change-1 --revision 1 --enabled false` to disable t
 | `7` | `API_CONFIG` |
 | `8` | `UNAUTHORIZED` |
 | `9` | `NOT_FOUND` |
-| `10` | `IDEMPOTENCY_CONFLICT` or `REVISION_CONFLICT` |
+| `10` | `IDEMPOTENCY_CONFLICT`, `REVISION_CONFLICT`, or `ACCOUNT_IDENTITY_CONFLICT` |
 | `11` | `API_UNAVAILABLE`, including an unknown outcome after a timeout |
+
+## Read Session facts
+
+Use `account-read <account_ref>` to see the current read authorization. To change it, supply `grant` or `revoke`, `--revision` with the reported revision, and `--confirm`. Use `facts <session_ref> --refresh` after confirming the separate account binding. [Account setup and replay commands](../../docs/READ_ONLY_FACTS.md)
 
 ## Inspect a database
 

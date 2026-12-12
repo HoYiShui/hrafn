@@ -1,3 +1,3 @@
 # src/adapters/exchanges
 
-交易所协议与 WS 生命周期适配。未来由 core 持有发送能力，reconciler 持有读取授权，依赖 contracts 与 trading 的端口约定。具体 SDK 未选定，当前未实现。
+core 使用本模块读取公开 BTC 盘口及已授权账户的观察。HTTP 和 WebSocket 连接有期限及取消边界。行情按来源时间或交易所序号归并。价格和数量以十进制文本进入计算。交易提交与独立核对仍为后续阶段。[只读配置与验证](../../../docs/READ_ONLY_FACTS.md)

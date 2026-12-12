@@ -43,6 +43,10 @@ mise exec -- pnpm check
 
 待处理的 Session 文本会阻止确认。误发时由原发送者放弃指定文本，再重新确认。[放弃一条误发文本](docs/SESSION_BINDINGS.md#放弃一条误发文本)
 
+## 在本机读取行情和账户事实
+
+已配置的账户可以通过 `hrafn account-read` 预览、授权和撤销。确认独占绑定后，使用 `hrafn facts <session_ref> --refresh` 读取 Session 事实。用 `mise exec -- pnpm test:facts` 验证授权、盘口恢复、精度和合成 Mark 回放。[08 操作手册](docs/READ_ONLY_FACTS.md)
+
 ## 联调 General 对话
 
 06 的本机回放命令为 `mise exec -- pnpm test:general`。它分配临时数据库和回环端口，启动真实角色子进程和合成 Messages、Telegram 服务。无需提供凭据。
@@ -70,7 +74,7 @@ mise exec -- pnpm --silent hrafn receipt --request-id demo-1
 mise exec -- pnpm --silent hrafn result --request-id demo-1
 ```
 
-Telegram 回放另设 `TELEGRAM_API_BASE_URL=http://127.0.0.1:<端口>`、合成机器人凭据和用户及聊天白名单。用 `result --request-id=<聊天ID>:<更新ID> --telegram-user <用户ID>` 查询原输入。详见 [CLI](src/cli/README.md) 和 [角色启动配置](src/bootstrap/README.md)。General 仅讨论和查询健康。账户与行情尚未接入，所有交易写操作关闭。
+Telegram 回放另设 `TELEGRAM_API_BASE_URL=http://127.0.0.1:<端口>`、合成机器人凭据和用户及聊天白名单。用 `result --request-id=<聊天ID>:<更新ID> --telegram-user <用户ID>` 查询原输入。详见 [CLI](src/cli/README.md) 和 [角色启动配置](src/bootstrap/README.md)。General 讨论和查询健康。账户与行情通过独立的 Session 事实入口读取。
 
 ## 当前目录
 
@@ -104,6 +108,6 @@ tests/
   scenarios/          本机 HTTP、Telegram 和投递回放
 ```
 
-[SQLite 文件连接](src/store/README.md) 说明如何打开数据库、注册本地事务和恢复未知结果。core 使用 `node:http` 提供本机入口。Decimal 与交易所 SDK 仍待选。agent 可以有 LLM 配置但不能持交易所凭据。reconciler 只读交易所，通过业务接口写核对事实。runtime 负责编排，trading 和 delivery 保留各自职责。
+[SQLite 文件连接](src/store/README.md) 说明如何打开数据库、注册本地事务和恢复未知结果。core 使用 `node:http` 提供本机入口。只读 adapter 使用 Node HTTP、`ws` 和 `decimal.js`。agent 仅接收自身运行和模型配置。reconciler 只读交易所，通过业务接口写核对事实。runtime 负责编排，trading 和 delivery 保留各自职责。
 
 持久化说明见 [PERSISTENCE](docs/PERSISTENCE.md)。可运行的本机会话和断线恢复验证见 [场景说明](tests/scenarios/README.md)。真实模型、Telegram 群和交易所接入另行验收。
