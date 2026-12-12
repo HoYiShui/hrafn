@@ -6,6 +6,11 @@ const pending_input = z.object({ id: z.uuid(), kind: z.string(), seq: z.int(), r
 
 type PendingInput = z.infer<typeof pending_input>;
 
+export function is_session_batch_revoked(db: DatabaseSync, run: string, model_call: string) {
+  return !!db.prepare(`SELECT 1 FROM agent_runs WHERE id=? AND json_extract(error_json,'$.kind')='access_denied'
+    AND json_extract(error_json,'$.model_call_ref')=?`).get(run, model_call);
+}
+
 export const failed_session_input_ref = `CASE WHEN json_extract(f.state_json,'$.kind')='session_input_failed'
   THEN json_extract(f.state_json,'$.input_ref') END`;
 
