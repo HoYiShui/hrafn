@@ -6,7 +6,7 @@
 
 - `receipt` 查得到而 `result` 退出 9，可能是 agent 尚未将普通文本纳入 Run。确认 core 的 API 可用，并检查共享同一 SQLite 库、工具端口和工具令牌的 core 与 agent。agent 还需要可用的模型。仅启动 core 时仍能收件、发固定提醒和保存结构化 `/discuss`。[角色配置](../../../../src/bootstrap/README.md#进程边界)
 - `pending` 表示输入已纳入 Run。稍后使用原请求身份重查。`reply` 的 `text` 可能是澄清问题。HTTP 的 `delivery.status=available` 表示 CLI 可读，Telegram 的 `sent` 表示 core 已记录送达。`response_lost` 表示送达未知。
-- `failed` 时按 `notice` 核对已保存的记录。提示可结束时，用新请求 ID 向 `session <session_ref> --request-id <新ID>` 的标准输入提交 `{"kind":"finish_text","input_ref":"<event_ref>"}`。在 Telegram 中由原发送者在原 Topic 使用 `/finish <event_ref>`。`event_ref` 来自原收件回执。仅原发送者在原渠道、原 Session 可以结束已留存效果且没有未决调用或关联澄清的失败讨论。成功返回 `finished` 和 `retained_refs`，原请求的 `result` 返回 `no_reply`。提示可放弃且没有已保存效果时，可用 `withdraw_text` 或 `/withdraw`。[恢复手册](../../../../docs/SESSION_CONVERSATION.md#处理被拒绝的确认)
+- `failed` 时按 `notice` 核对已保存的记录。提示可结束时，用新请求 ID 向 `session <session_ref> --request-id <新ID>` 的标准输入提交 `{"kind":"finish_text","input_ref":"<event_ref>"}`。在 Telegram 中由原发送者在原 Topic 使用 `/finish <event_ref>`。`event_ref` 来自原收件回执。只有原发送者能在原渠道、原 Session 结束这条失败讨论。core 会核对已留存的效果，包括这条消息关闭的澄清。若仍有未决调用、无法核对的记录或澄清关闭依据，确认会继续受阻。成功返回 `finished` 和 `retained_refs`，后者只列本条消息新增的效果。原请求的 `result` 返回 `no_reply`。提示可放弃且没有已保存效果时，可用 `withdraw_text` 或 `/withdraw`。[恢复手册](../../../../docs/SESSION_CONVERSATION.md#处理被拒绝的确认)
 
 ## Topic 和确认
 
@@ -19,10 +19,10 @@
 
 - 用 `send` 和 `receipt` 比对两条收件回执。agent 启动前，两个 `result` 均退出 9，返回 `NOT_FOUND`。
 - 暂停合成模型回包时查得 `pending`。释放回包后查得同一原请求的 `reply`，HTTP 投递状态为 `available`。跨 Session 查回执和结果均退出 9。
-- 核对两个模型上下文各自的 `context.system.name`、输入事件和正文。恢复 Session 的续轮检查工具结果、证据引用、输入事件、证据原文和 `unverified`。回复 Session 的模型上下文及 CLI 历史均无此证据。
+- 核对两个模型上下文各自的 `context.system.name`、输入事件和正文。恢复 Session 的下一次请求中，成功的工具结果应省略 `is_error`。证据引用和修订号须与工具回执一致，同时核对输入事件、证据原文和 `unverified`。回复 Session 的模型上下文及 CLI 历史均无此证据。
 - 原 `result` 返回 `failed` 及 `finish_text` 指引。跨 Session 提交被拒绝。同源提交返回 `finished` 和完整的 `retained_refs`，原 `result` 变为 `no_reply`。用原 ID 重投 `finish_text`，比对完整结果和保留的证据。
 - 两条普通文本分别用原 ID 和原文重投，比对原收件回执及终态。同 ID 改正文均退出 10，返回 `IDEMPOTENCY_CONFLICT`。重投前后，持久记录有 2 条普通输入、3 次模型调用和 1 条普通文本回复。回复归属第一条输入。订单和订单尝试均为 0。
 
 专项和默认入口均校验场景已返回实际状态与计数。场景缺失或结果不符时，入口退出 1。即使场景失败，也会检查 API 端口和工具端口是否关闭。
 
-此检查覆盖本机 HTTP CLI。Topic、澄清和确认的组合行为可查阅仓库的[实进程回放](../../../../tests/recovery/session-conversation.test.ts)。真实模型和真实 Telegram 用户体验需单独验收。
+此检查覆盖本机 HTTP CLI。Topic 和确认的组合行为可查阅[实进程回放](../../../../tests/recovery/session-conversation.test.ts)。[澄清恢复测试](../../../../tests/recovery/session-clarification.test.ts)覆盖澄清关闭后回复失败和跨轮重申。真实模型和真实 Telegram 用户体验需单独验收。

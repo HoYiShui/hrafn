@@ -105,14 +105,14 @@ export async function verify_session_conversation({ cli, db_path, start_agent, w
       assert.equal(owner, second);
       assert.deepEqual(messages.map(({ role }) => role), ["user", "assistant", "user"]);
       assert.deepEqual(messages[1].content, [evidence_tool]);
-      const [saved] = z.tuple([z.object({ type: z.literal("tool_result"),
+      const [saved] = z.tuple([z.strictObject({ type: z.literal("tool_result"),
         tool_use_id: z.literal(evidence_tool.id), content: z.string(),
       })]).parse(messages[2].content);
       const result = z.object({ record_ref: z.uuid(), revision: z.literal(1) }).parse(JSON.parse(saved.content));
       assert.equal(basis.evidence_ref, result.record_ref);
       assert.equal(context.records.length, 1);
       const [record] = context.records;
-      assert.partialDeepStrictEqual(record, { kind: "evidence", record_ref: result.record_ref });
+      assert.partialDeepStrictEqual(record, { kind: "evidence", record_ref: result.record_ref, revision: result.revision });
       assert_evidence(JSON.parse(record.content_json), owner);
       continuation_ref = result.record_ref;
       calls.push("continuation");
@@ -176,7 +176,7 @@ export async function verify_session_conversation({ cli, db_path, start_agent, w
     assert.ok(failure.notice.includes(retained));
     const records = await read_records(second.session_ref);
     assert.equal(records.length, 1);
-    assert.partialDeepStrictEqual(records[0], { kind: "evidence", record_ref: retained });
+    assert.partialDeepStrictEqual(records[0], { kind: "evidence", record_ref: retained, revision: 1 });
     assert_evidence(records[0].content, second);
     const refused = await write_session(first.session_ref, finish);
     assert.partialDeepStrictEqual(refused, { state: "refused", reason: "not_finishable" });
