@@ -14,7 +14,7 @@ import {
   append_run_event, has_unfinished_steps, run_claim, tool_call_statuses_sql, verify_run_claim,
   type FinalizeOutcome, type RunClaim,
 } from "../runtime/run_lifecycle.js";
-import { get_session_active, list_session_candidates } from "../runtime/session-queue.js";
+import { get_session_active, is_session_batch_revoked, list_session_candidates } from "../runtime/session-queue.js";
 import { define_operation } from "../store/db-operation.js";
 import type { Database } from "../store/db.js";
 
@@ -151,7 +151,7 @@ function fail_run(db: DatabaseSync, claim: RunClaim, reason: "step_limit" | "mod
   const error = JSON.stringify({ kind: reason });
   const job = db.prepare(`UPDATE jobs SET status='dead_letter',error_json=?,finished_at=max(?,created_at)
     WHERE kind='session_driver' AND run_id=? AND status='running'`).run(error, now, claim.run_ref);
-  const run = db.prepare(`UPDATE agent_runs SET status='failed',error_json=?,finished_at=max(?,started_at),
+  const run = db.prepare(`UPDATE agent_runs SET status='failed',error_json=coalesce(error_json,?),finished_at=max(?,started_at),
     lease_owner=NULL,lease_expires_at=NULL WHERE id=? AND status='running'`).run(error, now, claim.run_ref);
   if (job.changes !== 1 || run.changes !== 1) throw new Error("Run and driver must fail together");
 }
@@ -197,7 +197,7 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
       if (plan.provider !== prior.provider) throw new Error("Unexpected model provider");
       const { allowed, receipts } = get_model_access(plan, bound.input);
       if (prior.status === "succeeded") {
-        if (allowed) {
+        if (allowed && !(claim.scope.kind === "session" && is_session_batch_revoked(db, run, prior.model_call_ref))) {
           const batch = get_tool_batch(db, claim, prior);
           const saved = batch.tools.filter(call => call.status === "succeeded" || (claim.scope.kind === "session" && call.status === "failed"));
           if (saved.length !== receipts.length || saved.some((call, i) => call.tool_call_ref !== receipts[i]?.tool_call_ref
@@ -205,13 +205,7 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
           return batch;
         }
         const saved = record_step_completion(db, { claim, model_call_ref: prior.model_call_ref, denied: true });
-        if (saved !== "completed") return { kind: "blocked" };
-        if (claim.scope.kind === "session" && db.prepare(`SELECT 1 FROM inbox_events
-          WHERE id=? AND run_id=? AND semantic_status='pending'`).get(bound.input.active_input_ref, run)) {
-          fail_run(db, claim, "access_denied");
-          return { kind: "blocked" };
-        }
-        return { kind: "idle" };
+        return saved === "completed" ? { kind: "idle" } : { kind: "blocked" };
       }
       if (prior.status === "running") record_model_failure(db, claim, prior, "response_lost", now);
       if (!allowed) {
@@ -329,8 +323,10 @@ function record_step_completion(db: DatabaseSync, { claim, model_call_ref: call,
   const row = get_latest_model(db, claim.run_ref);
   if (!row || row.model_call_ref !== call || row.status !== "succeeded") throw new Error("Missing saved model reply");
   const batch = get_tool_batch(db, claim, row);
+  const refused = row.provider === "anthropic" && (denied || (claim.scope.kind === "session"
+    && is_session_batch_revoked(db, claim.run_ref, call)));
   if (batch.tools.some(tool => tool.status !== "succeeded" && tool.status !== "failed")) {
-    if (denied && row.provider === "anthropic") fail_run(db, claim, "access_denied", row.step_ref);
+    if (refused) fail_run(db, claim, "access_denied", row.step_ref);
     return "unfinished";
   }
   if (row.step_status === "succeeded") return "completed";
@@ -342,6 +338,11 @@ function record_step_completion(db: DatabaseSync, { claim, model_call_ref: call,
     WHERE id=? AND status='running'`).run(now, row.step_ref);
   if (step.changes !== 1) throw new Error("Tool batch lost its step");
   append_run_event(db, claim, { kind: "step_finished", model_call_ref: call });
+  if (refused && claim.scope.kind === "session" && db.prepare(`SELECT 1 FROM inbox_events
+    WHERE id=? AND run_id=? AND semantic_status='pending'`).get(batch.input.active_input_ref, claim.run_ref)) {
+    fail_run(db, claim, "access_denied");
+    return "unfinished";
+  }
   return "completed";
 }
 
@@ -349,6 +350,9 @@ export function get_pending_tool_batch(db: DatabaseSync, claim: RunClaim) {
   const row = get_latest_model(db, claim.run_ref);
   if (row?.provider !== "anthropic" || row.status !== "succeeded" || row.step_status !== "running") {
     throw new Error("Expected a pending tool batch");
+  }
+  if (claim.scope.kind === "session" && is_session_batch_revoked(db, claim.run_ref, row.model_call_ref)) {
+    throw new Error("Revoked Session tool batch");
   }
   return get_tool_batch(db, claim, row);
 }

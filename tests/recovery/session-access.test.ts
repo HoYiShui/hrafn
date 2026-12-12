@@ -58,6 +58,15 @@ function setup_for_tests(t: TestContext) {
   function access(claim: RunClaim, server = core) {
     return execute(operations.get_session_access, { ...server, work: work(claim) });
   }
+  function interrupt_access(claim: RunClaim) {
+    const { mode, run } = operations.get_session_access;
+    run_transaction(db, mode, 1, undefined, () => {
+      const grant = run(db, { ...channels([]), work: work(claim) });
+      assert.equal(grant.allowed, false);
+      assert.equal(db.prepare("SELECT status FROM tool_calls").get()?.status, "failed");
+      throw new Error("synthetic interruption");
+    });
+  }
   function prepare(claim: RunClaim, grant = access(claim)) {
     return execute(operations.prepare_run_step, { claim, model: { provider: "anthropic", model: "synthetic", access: grant } });
   }
@@ -93,7 +102,8 @@ function setup_for_tests(t: TestContext) {
       assert.equal(db.prepare(`SELECT count(*) n FROM ${table}`).get()?.n, 0);
     }
   }
-  return { db, claim, channels, access, prepare, reply, register, commit, complete, send, result, withdraw, post, approve, assert_stopped };
+  return { db, claim, channels, access, interrupt_access, prepare, reply, register, commit, complete, send, result, withdraw,
+    post, approve, assert_stopped };
 }
 
 for (const follower of [false, true]) {
@@ -184,6 +194,8 @@ for (const alias of [false, true]) {
     assert.equal(grant.allowed, false);
     assert.deepEqual(grant.receipts, []);
     assert.deepEqual(app.access(old, denied), grant);
+    assert.throws(() => app.commit(registered), /Revoked Session tool batch/);
+    assert.throws(() => app.register(old, batch, 2), /Revoked Session tool batch/);
     app.db.prepare("UPDATE agent_runs SET lease_expires_at=? WHERE id=?").run(Date.now(), old.run_ref);
     const claim = app.claim();
     const restored = app.channels([first]);
@@ -203,6 +215,50 @@ for (const alias of [false, true]) {
     app.assert_stopped();
   });
 }
+
+test("Session completion after a lost denial cannot resume the rejected conversation", t => {
+  const app = setup_for_tests(t);
+  const a = app.send(first, "original question");
+  const old = app.claim();
+  const batch = app.reply(old, [read]);
+  app.register(old, batch, 0);
+  assert.equal(app.access(old, app.channels([])).allowed, false);
+  app.complete(old, batch);
+  assert.equal(app.result(a)?.state, "failed");
+  app.assert_stopped();
+  assert.equal(app.withdraw(a, first).state, "withdrawn");
+});
+
+test("Session revocation and the local registration roll back together on interruption", t => {
+  const app = setup_for_tests(t);
+  app.send(first, "rollback");
+  const claim = app.claim();
+  const batch = app.reply(claim, [read]);
+  app.register(claim, batch, 0);
+  assert.throws(() => app.interrupt_access(claim), /synthetic interruption/);
+  assert.equal(app.db.prepare("SELECT status FROM tool_calls").get()?.status, "running");
+  assert.equal(app.db.prepare("SELECT error_json FROM agent_runs").get()?.error_json, null);
+  assert.equal(app.access(claim).allowed, true);
+  const grant = app.access(claim, app.channels([]));
+  assert.equal(grant.allowed, false);
+  assert.equal(app.prepare(claim, grant).kind, "blocked");
+  app.assert_stopped();
+});
+
+test("Session recovery never treats an unknown outcome as an aborted registration", t => {
+  const app = setup_for_tests(t);
+  const a = app.send(first, "unknown outcome");
+  const claim = app.claim();
+  const batch = app.reply(claim, [read]);
+  const request = app.register(claim, batch, 0);
+  app.db.prepare("UPDATE tool_calls SET status='response_lost',finished_at=created_at WHERE id=?").run(request.host.tool_call_ref);
+  const before = app.db.prepare("SELECT * FROM tool_calls").get();
+  assert.equal(app.prepare(claim, app.access(claim, app.channels([]))).kind, "blocked");
+  assert.deepEqual(app.db.prepare("SELECT * FROM tool_calls").get(), before);
+  assert.equal(app.withdraw(a, first).reason, "not_withdrawable");
+  assert.equal(app.post(app.approve).reason, "pending_text");
+  app.assert_stopped();
+});
 
 test("Session access rechecks the whole saved request before recovering a pending disposition", t => {
   const app = setup_for_tests(t);
