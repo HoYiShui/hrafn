@@ -14,8 +14,9 @@ const tool = (name: string, id: string, input: object) => ({ type: "tool_use", i
 const text = (text: string) => ({ type: "text", text });
 const watch_row = z.object({ status: z.string(), revision: z.int() });
 const model_request = z.object({ messages: z.array(z.object({ role: z.string(), content: z.unknown() })) });
-const tool_results = z.array(z.object({ type: z.literal("tool_result"), tool_use_id: z.string(), content: z.string() }));
-const tool_failure = "Tool failed.\n";
+const tool_results = z.array(z.object({ type: z.literal("tool_result"), tool_use_id: z.string(), content: z.string(),
+  is_error: z.literal(true).optional() }));
+const rejection = JSON.stringify({ kind: "rejected", reason: "invalid_reference" });
 
 function answer_for_tests(res: ServerResponse, content: (ReturnType<typeof tool> | ReturnType<typeof text>)[]) {
   res.setHeader("content-type", "application/json");
@@ -97,6 +98,34 @@ async function setup_for_tests(t: TestContext) {
   return { db, approve, send, get_request, result, watch, watch_ref, event_ref, calls };
 }
 
+test("Session refuses a premature completion before cancellation and returns both results in order", async t => {
+  const app = await setup_for_tests(t);
+  const first = await app.get_request(0);
+  const { revision } = app.watch();
+  assert.equal(app.db.prepare("UPDATE watches SET revision=revision+1 WHERE id=? AND revision=?")
+    .run(app.watch_ref, revision).changes, 1);
+  const cancel = { kind: "observation", watch_ref: app.watch_ref, expected_revision: revision, reason: "用户要求取消" };
+  answer_for_tests(first.response, [tool("record_input_processing", "early", done), tool("cancel_watch", "stale", cancel)]);
+  const next = await app.get_request(1);
+  const results = tool_results.parse(next.body.messages.at(-1)?.content);
+  assert.deepEqual(results.map(result => result.tool_use_id), ["early", "stale"]);
+  assert.deepEqual(results.map(result => result.is_error), [true, true]);
+  assert.deepEqual(app.calls().map(call => call.status), ["failed", "failed"]);
+  assert.deepEqual(app.watch(), { status: "active", revision: revision + 1 });
+  assert.equal((await app.result()).state, "pending");
+  const replies = () => app.db.prepare("SELECT content_json FROM outbox_messages WHERE dedupe_key=?")
+    .all(`http:reply:${app.event_ref}`);
+  assert.equal(replies().length, 0);
+  const refused = await app.send(app.approve, "before-cancellation");
+  assert.equal(refused.reason, "pending_text");
+  assert.equal(app.db.prepare("SELECT count(*) n FROM account_bindings").get()?.n, 0);
+  const explanation = "观察版本已变化，本次未取消。";
+  answer_for_tests(next.response, [text(explanation)]);
+  await wait_for_for_tests(() => replies().length === 1);
+  assert.equal((await app.result()).text, explanation);
+  assert.deepEqual(await app.send(app.approve, "before-cancellation"), refused);
+});
+
 for (const explicit of [true, false]) {
   test(`Session stale cancellation preserves the approval barrier before ${explicit ? "explicit" : "implicit"} completion`, async t => {
     const app = await setup_for_tests(t);
@@ -127,17 +156,18 @@ for (const explicit of [true, false]) {
     assert.deepEqual(app.watch(), { status: "active", revision: observed.revision + 1 });
 
     if (explicit) {
-      assert.equal(results[1]?.content, `${tool_failure}{"kind":"rejected","reason":"invalid_reference"}`);
+      assert.equal(results[1]?.is_error, true);
+      assert.equal(results[1]?.content, rejection);
       answer_for_tests(next.response, [tool("cancel_watch", "retry-stale", cancel), tool("cancel_watch", "retry-again", cancel)]);
       const retry = await app.get_request(2);
       assert.deepEqual(tool_results.parse(retry.body.messages.at(-1)?.content), ["retry-stale", "retry-again"].map(tool_use_id => ({
-        type: "tool_result", tool_use_id, content: `${tool_failure}{"kind":"rejected","reason":"invalid_reference"}`,
+        type: "tool_result", tool_use_id, content: rejection, is_error: true,
       })));
       const current = { ...cancel, expected_revision: observed.revision + 1 };
       answer_for_tests(retry.response, [tool("cancel_watch", "current", current), tool("cancel_watch", "duplicate", current),
         tool("record_input_processing", "recovered-done", done)]);
     } else {
-      const failure_visible = results[0]?.content.startsWith(tool_failure);
+      const failure_visible = results[0]?.is_error === true;
       answer_for_tests(next.response, [text(failure_visible ? "观察版本已变化，本次未取消。" : reply)]);
     }
     await wait_for_for_tests(() => app.db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?")
@@ -154,7 +184,9 @@ for (const explicit of [true, false]) {
         ["failed", `session:${app.event_ref}:failed:${finishes[0]?.id}`], ["succeeded", `session:${app.event_ref}`],
       ]);
     }
-    assert.equal(results[0]?.content, `${tool_failure}{"kind":"rejected","reason":"invalid_reference"}`);
+    assert.equal(results[0]?.is_error, true);
+    assert.equal(results[0]?.content, rejection);
+    assert.equal(results.at(-1)?.is_error, undefined);
     assert.match(results.at(-1)?.content ?? "", /"context_json"/);
     assert.equal(app.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key=?").get(`http:reply:${app.event_ref}`)?.n, 1);
     assert.deepEqual(await app.send(app.approve, "early-approval"), refusal);

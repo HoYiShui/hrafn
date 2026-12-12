@@ -6,7 +6,8 @@ import type { RoleConfig } from "../../bootstrap/config.js";
 
 const user_content = z.union([z.string(), z.array(z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("text"), text: z.string() }),
-  z.strictObject({ type: z.literal("tool_result"), tool_use_id: z.string(), content: z.string() }),
+  z.strictObject({ type: z.literal("tool_result"), tool_use_id: z.string(), content: z.string(),
+    is_error: z.literal(true).exactOptional() }),
 ]))]);
 const request = z.strictObject({ model: z.string(), max_tokens: z.int().positive(), stream: z.literal(false), system: z.string(),
   messages: z.array(z.discriminatedUnion("role", [

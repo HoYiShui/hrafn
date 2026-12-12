@@ -150,13 +150,14 @@ function verify_invocation(db: DatabaseSync, args: Invocation) {
   if (!call || batch.model_call_ref !== host.model_call_ref || batch.input.active_input_ref !== host.input_ref
     || call.tool_name !== tool_name || call.args_json !== JSON.stringify(args.request.args)
     || preceding.some(t => t.status !== "succeeded" && t.status !== "failed")) throw new Error("Unbound Session tool");
-  const prior_failure = preceding.some(t => t.status === "failed");
+  const completion_blocked = tool_name === "record_input_processing" && (preceding.some(t => t.status === "failed")
+    || batch.tools.slice(index + 1).some(t => t.tool_name !== "record_input_processing"));
   const origin = get_origin(db, args, host, host.input_ref, host.run_ref, now);
   if (!origin || (origin.watch && (tool_name === "record_clarification_resolution" ||
     (args.request.tool_name === "record_input_processing" && args.request.args.kind === "blocking_clarification")))) {
     throw new Error("Ineligible Session input");
   }
-  return { claim, now, step: batch.step_ref, origin, prior_failure };
+  return { claim, now, step: batch.step_ref, origin, completion_blocked };
 }
 
 function register_session_tool(db: DatabaseSync, args: Invocation) {
@@ -169,7 +170,7 @@ function register_session_tool(db: DatabaseSync, args: Invocation) {
 function commit_session_tool(db: DatabaseSync, args: Invocation) {
   const { request } = args;
   const { host, tool_name } = request;
-  const { step, origin, now, claim, prior_failure } = verify_invocation(db, args);
+  const { step, origin, now, claim, completion_blocked } = verify_invocation(db, args);
   const registered = db.prepare("SELECT 1 FROM tool_calls WHERE id=?").get(host.tool_call_ref);
   const saved = registered ? lookup_call(db, request, step) : null;
   if (saved && saved.outcome.kind !== "duplicate") return saved;
@@ -194,8 +195,7 @@ function commit_session_tool(db: DatabaseSync, args: Invocation) {
     const basis = JSON.parse(z.string().parse(row?.snapshot)).basis;
     const current = get_session_basis(db, host.scope.session_ref, host.model_call_ref);
     const stale = !isDeepStrictEqual({ ...current }, basis);
-    const blocked = tool_name === "record_input_processing" && prior_failure;
-    const value = !blocked && !stale && row?.semantic_status === "pending" ? apply_session_tool(db, origin, request) : null;
+    const value = !completion_blocked && !stale && row?.semantic_status === "pending" ? apply_session_tool(db, origin, request) : null;
     result = receipt(request, value ? { kind: "accepted", value } : { kind: "rejected",
       reason: stale ? "item_not_applicable" : "invalid_reference" });
   }

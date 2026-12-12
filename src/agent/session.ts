@@ -34,9 +34,8 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
         LEFT JOIN tool_calls c ON c.id=t.canonical_call_id AND c.status='succeeded' AND c.input_id=t.input_id
         WHERE t.id=? AND t.model_call_id=? AND t.tool_name=? AND t.args_json=? AND t.input_id=? AND t.status IN ('succeeded','failed')`)
         .get(ref.tool_call_ref, z.uuid().parse(row.id), tool.tool_name, tool.args_json, active);
-      const result = z.string().parse(saved?.result);
-      return { type: "tool_result" as const, tool_use_id: tool.tool_use_id,
-        content: saved?.status === "failed" ? `Tool failed.\n${result}` : result };
+      return { type: "tool_result" as const, tool_use_id: tool.tool_use_id, content: z.string().parse(saved?.result),
+        ...(saved?.status === "failed" && { is_error: true }) };
     });
     messages.push({ role: "assistant", content }, { role: "user", content: results });
   }
