@@ -153,7 +153,7 @@ function get_committed_receipt(db, request_id, body) {
   }
 }
 
-async function run_cli(args, { env, input = "", exit = 0, code, private_values = [] }) {
+async function run_cli(args, { env, input = "", exit = 0, code, hint, private_values = [] }) {
   const result = await run_process_bounded(["src/cli/main.ts", ...args], { env, input }, 10_000);
   assert.equal(result.status, exit);
   assert.equal(result.signal, null);
@@ -165,7 +165,12 @@ async function run_cli(args, { env, input = "", exit = 0, code, private_values =
     return JSON.parse(result.stdout);
   }
   assert.equal(result.stdout, "");
-  assert.deepEqual(JSON.parse(result.stderr), { schema_version: 1, error: { code } });
+  const error = JSON.parse(result.stderr);
+  if (hint) {
+    assert.match(error.error.hint, hint);
+    delete error.error.hint;
+  }
+  assert.deepEqual(error, { schema_version: 1, error: { code } });
 }
 
 async function verify_core(dir, { drive = false, drive_session = false, pin = false } = {}) {

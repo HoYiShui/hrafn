@@ -26,7 +26,7 @@ MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NOD
 MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NODE_V8_COVERAGE TSX_DISABLE_CACHE=1 .cursor/skills/verify-hrafn/verify
 ```
 
-[功能地图](features/README.md)列出十条用户路径。默认运行驱动隔离 core 和真实 CLI，并运行 27 条回放，包含仓库原有的 26 条和本技能的 Topic 置顶回放。`session` 使用单独的 core 和空库，通过 CLI 写入并查询同一 Session。模型、Telegram 及交易所使用本机替身。使用合成账户和临时库。`mark-at` 的直接检查无需 core 或 API 配置。回放按场景名称和通过数核对结果。任一场景缺失、失败、跳过或取消时，入口退出 1。
+[功能地图](features/README.md)列出十条用户路径。默认运行驱动隔离 core 和真实 CLI，并运行 27 条回放，包含仓库原有的 26 条和本技能的 Topic 置顶回放。`session` 使用单独的 core 和空库，通过 CLI 写入并核对分页重组、全量历史和跨 Session 游标拒绝。模型、Telegram 及交易所使用本机替身。使用合成账户和临时库。`mark-at` 的直接检查无需 core 或 API 配置。回放按场景名称和通过数核对结果。任一场景缺失、失败、跳过或取消时，入口退出 1。
 
 ## Evidence
 
@@ -40,4 +40,4 @@ MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NOD
 
 ## Helpers
 
-`verify` 默认跑全部路径。`verify doctor` 只跑启动诊断。`verify inspect` 复跑仓库的只读检查。`verify health-pin` 检查未启用 Telegram 时的错误回包，并运行两条置顶回放。`verify session` 用真实 CLI 驱动 09 的观察、复议、证据、结构化讨论和 Memory。
+`verify` 默认跑全部路径。`verify doctor` 只跑启动诊断。`verify inspect` 复跑仓库的只读检查。`verify health-pin` 检查未启用 Telegram 时的错误回包，并运行两条置顶回放。`verify session` 用真实 CLI 驱动 09 的观察、复议、证据、结构化讨论和 Memory，并验证 [Session 分页](features/session.md#driving-it-with-verify)。
