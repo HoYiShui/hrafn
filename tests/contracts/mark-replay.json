@@ -1,0 +1,11 @@
+{
+  "exchange": "backpack",
+  "price_type": "Mark",
+  "source": "synthetic",
+  "bars": [
+    { "symbol": "BTC_USDC_PERP", "interval": "1h", "open_at_ms": 1769641200000, "observed_at_ms": 1769644800000, "open": "89243.9", "high": "89332.6", "low": "89074.8", "close": "89168.5" },
+    { "symbol": "BTC_USDC_PERP", "interval": "1h", "open_at_ms": 1769644800000, "observed_at_ms": 1769648400000, "open": "89166.3", "high": "89202.6", "low": "88775.8", "close": "89003.7" },
+    { "symbol": "SOL_USDC_PERP", "interval": "1h", "open_at_ms": 1769641200000, "observed_at_ms": 1769644800000, "open": "125.55", "high": "125.58", "low": "124.9", "close": "125.18" },
+    { "symbol": "SOL_USDC_PERP", "interval": "1h", "open_at_ms": 1769644800000, "observed_at_ms": 1769648400000, "open": "125.19", "high": "125.3", "low": "124.44", "close": "124.96" }
+  ]
+}

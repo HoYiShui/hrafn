@@ -2,10 +2,10 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { demo_account, refuse_session_command, session_confirmation, system_content,
+import { binding_account, demo_account, refuse_session_command, session_confirmation, system_content,
   type SessionConfirmation, type SessionDraft, type SessionInput, type SessionResult } from "../contracts/session.js";
 import { get_text_barrier } from "../runtime/session-text.js";
-import { apply_binding_decision, binding_intent, get_binding_refusal, get_binding_snapshot, has_demo_account } from "./bindings.js";
+import { apply_binding_decision, binding_intent, get_binding_refusal, get_binding_snapshot, has_binding_account } from "./bindings.js";
 
 const version_intent = z.object({ system_ref: z.uuid(), content: system_content,
   change: z.discriminatedUnion("kind", [z.object({ kind: z.literal("initial") }),
@@ -48,11 +48,17 @@ export function present_session_proposal(db: DatabaseSync, input: SessionInput, 
   } else {
     const account = draft.kind === "account_bind" ? draft.account_ref : db.prepare(`SELECT account_id FROM account_bindings
       WHERE session_id=? AND id=? AND status='active'`).get(session_ref, draft.binding_ref)?.account_id;
-    if (typeof account !== "string" || !has_demo_account(db, account)) {
-      return refuse_session_command("invalid_binding", "未找到本会话的有效合成账户或绑定。");
+    if (typeof account !== "string" || !has_binding_account(db, account)) {
+      return refuse_session_command("invalid_binding", "未找到本会话的有效账户或绑定。");
     }
     const snapshot = get_binding_snapshot(db, account, session_ref);
-    if (draft.kind === "account_bind") {
+    if (draft.kind === "account_bind" && !demo_account.safeParse(account).success) {
+      items.push({ kind: draft.kind, account, intent: { action: "bind", account_ref: account, snapshot } });
+      lines.push(`绑定只读账户 ${account}，当前代次 ${snapshot.account_generation}。`,
+        "持仓和挂单尚未核实，可能影响可用资金与风险。绑定不授予读取权限或交易批准。",
+        "保留已有持仓与挂单，不清仓、不撤单。空仓不会自动解绑。");
+      if (snapshot.account_owner || snapshot.session_owner) lines.push("已有占用。释放后请重新选择，本次请求不会自动生效。");
+    } else if (draft.kind === "account_bind") {
       const observation = db.prepare(`SELECT id,observed_at,json_array_length(content_json,'$.positions') positions,
         json_array_length(content_json,'$.open_orders') orders FROM context_records
         WHERE account_id=? AND kind='observation' AND source='synthetic' ORDER BY rowid DESC LIMIT 1`).get(account);
@@ -117,7 +123,7 @@ function evaluate_decision(db: DatabaseSync, input: SessionInput, items: Member[
   }
   const item = items[0];
   if (!item) throw new Error("Missing binding item");
-  const account = demo_account.parse(item.account_id);
+  const account = binding_account.parse(item.account_id);
   const intent = binding_intent.parse(JSON.parse(item.intent_json));
   const refusal = get_binding_refusal(db, session_ref, account, intent);
   if (refusal) return refusal;

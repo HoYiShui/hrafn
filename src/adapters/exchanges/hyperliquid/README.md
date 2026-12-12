@@ -1,3 +1,3 @@
 # src/adapters/exchanges/hyperliquid
 
-Hyperliquid 永续交易与行情/账户读取适配边界。未来依赖交易所端口协议，客户端及真实接入仍待验证；当前未实现。
+Hyperliquid 只读 adapter 通过 `l2Book` 读取 BTC 盘口，通过 `clearinghouseState` 和 `openOrders` 读取已授权账户观察。回环测试验证来源时间、精度和断流恢复。私有环境和交易执行留待后续验收。[只读配置与验证](../../../../docs/READ_ONLY_FACTS.md)

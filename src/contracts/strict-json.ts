@@ -2,6 +2,11 @@ type JsonReviver = (key: string, value: unknown, context?: { source: string }) =
 
 export function parse_json_with_unique_keys(text: string, reviver?: JsonReviver): unknown {
   const value: unknown = JSON.parse(text, reviver);
+  check_json_keys(text);
+  return value;
+}
+
+export function check_json_keys(text: string, forbidden?: string) {
   const object_keys: (Set<string> | null)[] = [];
   const tokens = /["{}\[\]]/g;
   const string_end = /["\\]/g;
@@ -28,6 +33,7 @@ export function parse_json_with_unique_keys(text: string, reviver?: JsonReviver)
         colon.lastIndex = tokens.lastIndex;
         if (keys && colon.test(text)) {
           const key: string = JSON.parse(text.slice(token.index, tokens.lastIndex));
+          if (key === forbidden) throw new SyntaxError("Forbidden JSON key");
           if (keys.has(key)) throw new SyntaxError("Duplicate JSON object key");
           keys.add(key);
         }
@@ -35,5 +41,4 @@ export function parse_json_with_unique_keys(text: string, reviver?: JsonReviver)
       }
     }
   }
-  return value;
 }

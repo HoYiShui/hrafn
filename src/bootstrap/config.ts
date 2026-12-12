@@ -62,6 +62,10 @@ const schemas = {
     TELEGRAM_HEALTH_CHAT_ID: telegram_chat_id.optional(),
     TELEGRAM_HEALTH_TOPIC_ID: telegram_topic_id.optional(),
     TELEGRAM_PINNED_STATUS: z.stringbool({ truthy: ["true"], falsy: ["false"] }).default(true),
+    HRAFN_MARKET: z.enum(["hyperliquid", "hyperliquid-testnet", "backpack"]).optional(),
+    HRAFN_HL_READ_REF: z.uuid().optional(),
+    HRAFN_BP_READ_REF: z.uuid().optional(),
+    BACKPACK_ACCOUNT_ID: nonblank.optional(),
     ...hyperliquid_query_fields,
     HYPERLIQUID_AGENT_PRIVATE_KEY: nonblank.optional(),
     BACKPACK_API_KEY: nonblank.optional(),
@@ -134,7 +138,12 @@ function select_config(source: Readonly<NodeJS.ProcessEnv>, shape: z.ZodRawShape
 }
 
 export function build_role_env(role: Role, source: Readonly<NodeJS.ProcessEnv>): NodeJS.ProcessEnv {
-  return select_config(source, role === "core" ? core_process.shape : schemas[role].shape);
+  if (role !== "core") return select_config(source, schemas[role].shape);
+  const shape = schemas.core.shape;
+  return select_config(source, { ...core_process.shape, HRAFN_MARKET: shape.HRAFN_MARKET,
+    ...(source.HRAFN_HL_READ_REF && { HRAFN_HL_READ_REF: shape.HRAFN_HL_READ_REF, ...hyperliquid_query_fields }),
+    ...(source.HRAFN_BP_READ_REF && { HRAFN_BP_READ_REF: shape.HRAFN_BP_READ_REF, BACKPACK_ACCOUNT_ID: shape.BACKPACK_ACCOUNT_ID,
+      BACKPACK_API_KEY: shape.BACKPACK_API_KEY, BACKPACK_API_SECRET: shape.BACKPACK_API_SECRET }) });
 }
 
 export function parse_role_config(role: Role, source: Readonly<NodeJS.ProcessEnv>): Result<RoleConfig, ParseError> {

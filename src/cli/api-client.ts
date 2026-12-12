@@ -2,8 +2,10 @@ import { parseArgs } from "node:util";
 import { z } from "zod";
 import { api_port, api_token, loopback, max_body_bytes, request_id, scope_selector, user_message } from "../adapters/http/protocol.js";
 import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
+import { read_grant_confirmation, read_grant_view } from "../contracts/account-read.js";
+import { session_facts } from "../contracts/facts.js";
 
-export const api_commands = z.enum(["send", "receipt", "result", "health", "health-pin"]);
+export const api_commands = z.enum(["send", "receipt", "result", "health", "health-pin", "facts", "account-read"]);
 type ApiCommand = z.infer<typeof api_commands>;
 
 export const api_usage = {
@@ -11,6 +13,8 @@ export const api_usage = {
   receipt: "receipt --request-id <id> [--scope <general|session:id>] [--telegram-user <id>]",
   result: "result --request-id <id> [--scope <general|session:id>] [--telegram-user <id>]",
   health: "health",
+  facts: "facts <session_ref> [--refresh]",
+  "account-read": "account-read <account_ref> [(grant|revoke) --revision <n> --confirm]",
   "health-pin": "health-pin --request-id <id> --revision <n> --enabled <true|false> [--chat-id=<id> [--topic-id <id>]]",
 } satisfies Record<ApiCommand, string>;
 
@@ -47,6 +51,7 @@ export const api_errors = {
   not_found: { code: "NOT_FOUND", exit: 9 },
   conflict: { code: "IDEMPOTENCY_CONFLICT", exit: 10 },
   revision_conflict: { code: "REVISION_CONFLICT", exit: 10 },
+  account_identity_conflict: { code: "ACCOUNT_IDENTITY_CONFLICT", exit: 10 },
   api_unavailable: { code: "API_UNAVAILABLE", exit: 11 },
 };
 
@@ -54,6 +59,23 @@ type ApiError = keyof typeof api_errors | "invalid_arguments";
 const revision_arg = z.string().regex(/^(0|[1-9][0-9]*)$/).transform(Number).pipe(z.int().nonnegative());
 
 function parse_client_options(command: ApiCommand, args: string[]) {
+  if (command === "facts") {
+    const id = z.uuid().safeParse(args[0]);
+    if (!id.success || args.length > 2 || (args.length === 2 && args[1] !== "--refresh")) return;
+    return { kind: command, id: id.data, refresh: args.length === 2 };
+  }
+  if (command === "account-read") {
+    const [ref, action, flag, value, confirm] = args;
+    const id = z.uuid().safeParse(ref);
+    if (!id.success) return;
+    if (args.length === 1) return { kind: command, id: id.data, body: undefined };
+    if (args.length !== 5 || flag !== "--revision" || confirm !== "--confirm") return;
+    const revision = revision_arg.safeParse(value);
+    if (!revision.success) return;
+    const confirmation = read_grant_confirmation.safeParse({ action, expected_revision: revision.data, confirmed: true });
+    if (confirmation.success) return { kind: command, id: id.data, body: JSON.stringify(confirmation.data) };
+    return;
+  }
   if (command === "health") return args.length ? undefined : { kind: "health" as const };
   const { values } = parseArgs({ args, options: {
     "request-id": { type: "string", multiple: true },
@@ -126,7 +148,13 @@ export async function run_api_command(command: ApiCommand, args: string[], write
   const url = new URL(`http://${loopback}:${port.data}/v1/health`);
   const headers = new Headers({ Authorization: `Bearer ${token.data}` });
   let body: string | undefined;
-  if (options.kind === "health-pin") {
+  if (options.kind === "facts") {
+    url.pathname = `/v1/sessions/${options.id}/facts`;
+    if (options.refresh) url.searchParams.set("refresh", "1");
+  } else if (options.kind === "account-read") {
+    url.pathname = `/v1/accounts/${options.id}/read-authorization`;
+    body = options.body;
+  } else if (options.kind === "health-pin") {
     url.pathname = "/v1/health/pin";
     body = options.body;
   } else if (options.kind !== "health") {
@@ -141,7 +169,7 @@ export async function run_api_command(command: ApiCommand, args: string[], write
   }
   if (body !== undefined && options.kind !== "health") {
     headers.set("Content-Type", "application/json");
-    headers.set("Idempotency-Key", options.id);
+    if (options.kind !== "account-read") headers.set("Idempotency-Key", options.id);
   }
   try {
     const response = await fetch(url, {
@@ -149,8 +177,10 @@ export async function run_api_command(command: ApiCommand, args: string[], write
       signal: AbortSignal.timeout(4500), redirect: "error",
     });
     if (response.status === 409) {
-      const revision = z.object({ error: z.object({ code: z.literal("REVISION_CONFLICT") }) });
-      return write_error(revision.safeParse(await read_response(response)).success ? "revision_conflict" : "conflict");
+      const schema = z.object({ error: z.object({ code: z.enum(["REVISION_CONFLICT", "ACCOUNT_IDENTITY_CONFLICT"]) }) });
+      const parsed = schema.safeParse(await read_response(response));
+      if (!parsed.success) return write_error("conflict");
+      return write_error(parsed.data.error.code === "REVISION_CONFLICT" ? "revision_conflict" : "account_identity_conflict");
     }
     if (!response.ok) {
       await response.body?.cancel();
@@ -159,7 +189,9 @@ export async function run_api_command(command: ApiCommand, args: string[], write
       if ([400, 413, 415].includes(response.status)) return write_error("invalid_arguments");
       return write_error("api_unavailable");
     }
-    const schema = options.kind === "health" ? health : options.kind === "health-pin" ? applied_pin
+    const schema = options.kind === "facts" ? session_facts.extend({ schema_version: z.literal(1), session_ref: z.literal(options.id) })
+      : options.kind === "account-read" ? read_grant_view.extend({ schema_version: z.literal(1), account_ref: z.literal(options.id) })
+      : options.kind === "health" ? health : options.kind === "health-pin" ? applied_pin
       : options.kind === "result" ? general_result : receipt;
     const parsed = schema.safeParse(await read_response(response));
     if (!parsed.success) return write_error("api_unavailable");

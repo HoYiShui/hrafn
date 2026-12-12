@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { SessionRuntime } from "../../bootstrap/session-runtime.js";
+import { read_grant_confirmation } from "../../contracts/account-read.js";
 import { create_session, session_command } from "../../contracts/session.js";
 import { can_access_telegram, telegram_user_id, type TelegramAccess } from "../telegram/protocol.js";
 import type { TelegramPollStatus } from "../telegram/poll.js";
@@ -29,10 +30,52 @@ export async function route_api_request(
   db: Database, request: ApiRequest, poll: TelegramPollStatus, sessions: SessionRuntime, telegram?: TelegramAccess,
 ): Promise<ApiResponse> {
   const { method, pathname, has_query, search_params, signal } = request;
+  const account_read = /^\/v1\/accounts\/([^/]+)\/read-authorization$/.exec(pathname);
+  if (account_read && !has_query) {
+    const ref = z.uuid().safeParse(account_read[1]);
+    if (!ref.success) reject_http(404, "NOT_FOUND");
+    if (method === "GET") {
+      const view = await sessions.get_read_authorization(ref.data, signal);
+      if (!view) reject_http(404, "NOT_FOUND");
+      return { status: 200, body: view };
+    }
+    if (method === "POST") {
+      const confirmation = read_grant_confirmation.safeParse(await request.read_json());
+      if (!confirmation.success) reject_http(400, "INVALID_READ_AUTHORIZATION_CONFIRMATION");
+      const result = await sessions.confirm_read_authorization(ref.data, confirmation.data, signal);
+      if (result.kind === "not_found") reject_http(404, "NOT_FOUND");
+      if (result.kind === "revision_conflict") reject_http(409, "REVISION_CONFLICT");
+      if (result.kind === "identity_conflict") reject_http(409, "ACCOUNT_IDENTITY_CONFLICT");
+      return { status: 200, body: result };
+    }
+  }
   if (!has_query && pathname === "/v1/sessions" && method === "POST") {
     const args = create_session.safeParse(await request.read_json());
     if (!args.success) reject_http(400, "INVALID_SESSION");
     return record_session_request(sessions, request, { kind: "create", args: args.data });
+  }
+  const replay = /^\/v1\/sessions\/([^/]+)\/mark-replay(?:\/([^/]+))?$/.exec(pathname);
+  if (replay) {
+    const session = z.uuid().safeParse(replay[1]);
+    const record_ref = replay[2];
+    if (!session.success || (record_ref ? method !== "GET" || !z.uuid().safeParse(record_ref).success : method !== "POST")) {
+      reject_http(404, "NOT_FOUND");
+    }
+    const cutoff = search_params.get("as_of_ms");
+    if (search_params.size !== 1 || !cutoff || !/^[1-9]\d{12}$/.test(cutoff)) reject_http(400, "INVALID_QUERY");
+    const input = record_ref ? { record_ref } : { text: await request.read_json_text() };
+    const body = await sessions.get_mark_replay(session.data, Number(cutoff), input, signal);
+    if (body === "invalid") reject_http(400, "INVALID_REPLAY");
+    if (!body) reject_http(404, "NOT_FOUND");
+    return { status: 200, body };
+  }
+  if (method === "GET" && pathname.startsWith("/v1/sessions/") && pathname.endsWith("/facts")) {
+    const ref = z.uuid().safeParse(pathname.slice("/v1/sessions/".length, -"/facts".length));
+    if (!ref.success) reject_http(404, "NOT_FOUND");
+    if (has_query && (search_params.size !== 1 || search_params.get("refresh") !== "1")) reject_http(400, "INVALID_QUERY");
+    const body = await sessions.get_session_facts(ref.data, has_query, signal);
+    if (!body) reject_http(404, "NOT_FOUND");
+    return { status: 200, body };
   }
   if (!has_query && pathname.startsWith("/v1/sessions/")) {
     const parsed = z.uuid().safeParse(pathname.slice("/v1/sessions/".length));

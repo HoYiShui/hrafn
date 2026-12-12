@@ -21,6 +21,7 @@ export type ApiRequest = Readonly<{
   signal: AbortSignal;
   get_header(name: string): string | undefined;
   read_json(): Promise<unknown>;
+  read_json_text(): Promise<string>;
 }>;
 
 export type ApiResponse = Readonly<{ status: number; body: object }>;
@@ -46,7 +47,7 @@ function write_response(res: ServerResponse, status: number, body: object, close
   res.end(json);
 }
 
-async function read_json_body(req: IncomingMessage, res: ServerResponse, signal: AbortSignal): Promise<unknown> {
+async function read_json_text(req: IncomingMessage, res: ServerResponse, signal: AbortSignal): Promise<string> {
   const length = req.headers["content-length"];
   if (length !== undefined && Number(length) > max_body_bytes) reject_http(413, "BODY_TOO_LARGE");
   if (req.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
@@ -65,7 +66,7 @@ async function read_json_body(req: IncomingMessage, res: ServerResponse, signal:
   }
   signal.throwIfAborted();
   try {
-    return parse_json_with_unique_keys(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, bytes)));
+    return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, bytes));
   } catch {
     return reject_http(400, "INVALID_JSON");
   }
@@ -116,7 +117,12 @@ export async function start_http(
         search_params: new URLSearchParams(search),
         signal,
         get_header: (name) => req.headersDistinct[name]?.length === 1 ? req.headersDistinct[name][0] : undefined,
-        read_json: () => read_json_body(req, res, signal),
+        read_json_text: () => read_json_text(req, res, signal),
+        read_json: async () => {
+          const text = await read_json_text(req, res, signal);
+          try { return parse_json_with_unique_keys(text); }
+          catch { reject_http(400, "INVALID_JSON"); }
+        },
       });
       signal.throwIfAborted();
       write_response(res, response.status, response.body, !req.complete);

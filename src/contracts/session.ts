@@ -4,6 +4,7 @@ const field = z.string().min(1).max(300).refine(value => value.isWellFormed() &&
   && !/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(value));
 export const create_session = z.strictObject({ name: field });
 export const demo_account = z.enum(["demo-empty", "demo-open"]);
+export const binding_account = z.union([demo_account, z.uuid()]);
 export const system_content = z.strictObject({ trading_logic: field, entry_exit_conditions: field, position_management: field });
 const arrangement = z.strictObject({ judgment: field, capital: field, risk: field });
 const episode_refs = z.array(z.uuid()).min(1).max(10).refine(ids => new Set(ids).size === ids.length);
@@ -11,7 +12,7 @@ export const session_draft = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("system_version"), content: system_content,
     completed_episode_refs: episode_refs.optional(), arrangement: arrangement.optional() }),
   z.strictObject({ kind: z.literal("arrangement"), arrangement }),
-  z.strictObject({ kind: z.literal("account_bind"), account_ref: demo_account }),
+  z.strictObject({ kind: z.literal("account_bind"), account_ref: binding_account }),
   z.strictObject({ kind: z.literal("account_unbind"), binding_ref: z.uuid() }),
 ]);
 export const decision = z.enum(["approve", "reject", "defer"]);
