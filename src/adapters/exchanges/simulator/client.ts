@@ -1,7 +1,7 @@
 import { request } from "node:http";
 import {
-  history, order_ref, simulator_host, simulator_port, simulator_token, submission, submission_reply,
-  type SimOrderRef, type Submission,
+  history, order_ref, simulator_account, simulator_account_id, simulator_host, simulator_port, simulator_token,
+  submission, submission_reply, type SimOrderRef, type Submission,
 } from "./protocol.js";
 
 type SimulatorAccess = Readonly<{ port: number; token: string }>;
@@ -59,6 +59,13 @@ export function create_simulator_sender(access: SimulatorAccess) {
   return {
     async submit_order(input: Submission, signal?: AbortSignal) {
       return submission_reply.parse(await request_json(endpoint, "/submit", signal, submission.parse(input)));
+    },
+    async get_account(account_id: string, signal?: AbortSignal) {
+      const account = simulator_account_id.parse(account_id);
+      const query = new URLSearchParams({ account_id: account });
+      const result = simulator_account.parse(await request_json(endpoint, `/account?${query}`, signal));
+      if (result.account_id !== account) throw new Error("Simulator response has an unexpected account identity");
+      return result;
     },
   };
 }

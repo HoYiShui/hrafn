@@ -22,7 +22,14 @@ function quantity_units(value: string): bigint {
   return BigInt(`${whole}${fraction.padEnd(80, "0")}`);
 }
 
-const submit_base = order_ref.extend({ quantity: positive_decimal });
+const market = z.enum(["BTC", "ETH", "SOL"]);
+export const simulator_trade = z.strictObject({
+  market,
+  side: z.enum(["buy", "sell"]),
+  position_effect: z.enum(["increase", "reduce"]),
+});
+
+const submit_base = order_ref.extend({ quantity: positive_decimal, trade: simulator_trade.optional() });
 export const submission = z.discriminatedUnion("fault", [
   submit_base.extend({ fault: simulator_fault.exclude(["partial_fill", "fail_protection"]) }),
   submit_base.extend({
@@ -34,6 +41,25 @@ export const submission = z.discriminatedUnion("fault", [
 export type Submission = z.infer<typeof submission>;
 
 const timestamp = z.int().nonnegative();
+export const simulator_account_id = z.enum(["sim-demo-empty", "sim-demo-open"]);
+const positions = z.array(z.strictObject({ market, side: z.enum(["long", "short"]), quantity: decimal }));
+export const simulator_account = z.strictObject({
+  account_id: z.string(),
+  observed_at_ms: timestamp,
+  positions,
+  margin: z.strictObject({
+    kind: z.literal("known"),
+    value: z.strictObject({ asset: z.literal("USDC"), available: decimal }),
+  }),
+  execution: z.strictObject({
+    frozen: z.boolean(),
+    combination: z.literal("independent"),
+    reducible: positions,
+    accounted_attempt_refs: z.array(z.uuid()),
+  }),
+});
+export type SimulatorAccount = z.infer<typeof simulator_account>;
+
 const id = z.int().positive();
 const order = order_ref.extend({
   order_id: id,
