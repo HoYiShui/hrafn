@@ -3,7 +3,7 @@ import { setTimeout } from "node:timers/promises";
 import { z } from "zod";
 import type { TelegramClient, TelegramResult } from "../adapters/telegram/client.js";
 import { telegram_target, type TelegramAccess } from "../adapters/telegram/protocol.js";
-import type { Database } from "../store/db.js";
+import { retry_database_while_busy, type Database } from "../store/db.js";
 import type { OutboxClaim, OutboxOutcome } from "./outbox-store.js";
 
 const delivered_message = z.object({ message_id: z.int().positive(), chat: z.object({ id: z.int() }),
@@ -79,14 +79,18 @@ function read_delivery_receipt(claim: OutboxClaim, remote: TelegramResult, chat_
 export async function run_outbox(db: Database, client: TelegramClient, access: TelegramAccess, signal: AbortSignal): Promise<void> {
   const owner = randomUUID();
   while (!signal.aborted) {
-    const claim = await db.execute("claim_outbox_message", { owner, now: Date.now() });
+    const claim = await retry_database_while_busy(async () => {
+      const now = Date.now();
+      if (!await db.execute("has_due_outbox_message", now, signal)) return null;
+      return db.execute("claim_outbox_message", { owner, now }, signal);
+    }, signal);
     if (!claim) {
       await setTimeout(200, undefined, { signal }).catch(() => {});
       continue;
     }
     const identity = { id: claim.id, owner, claim_generation: claim.claim_generation };
     const outcome = await deliver_message(claim, client, access, signal,
-      () => db.execute("is_outbox_claim_current", identity));
-    await db.execute("record_outbox_outcome", { ...identity, now: Date.now(), outcome });
+      () => retry_database_while_busy(() => db.execute("is_outbox_claim_current", identity), signal));
+    await retry_database_while_busy(() => db.execute("record_outbox_outcome", { ...identity, now: Date.now(), outcome }), signal);
   }
 }

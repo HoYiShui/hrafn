@@ -1,6 +1,6 @@
 import { setTimeout } from "node:timers/promises";
 import { record_inbound_event } from "../../runtime/ingress.js";
-import type { Database } from "../../store/db.js";
+import { retry_database_while_busy, type Database } from "../../store/db.js";
 import type { TelegramClient } from "./client.js";
 import { can_access_telegram, parse_telegram_input, type TelegramAccess } from "./protocol.js";
 
@@ -26,10 +26,11 @@ export async function poll_telegram(
         if (offset !== undefined && update.update_id < offset) continue;
         const input = parse_telegram_input(update);
         if (input && can_access_telegram(access, input.target.chat_id, input.user_id)) {
-          const scope = input.target.topic.kind === "general"
-            ? await db.execute("get_client_scope", "general", signal)
-            : await db.execute("get_telegram_topic_scope", input.target, signal);
-          if (scope) {
+          await retry_database_while_busy(async () => {
+            const scope = input.target.topic.kind === "general"
+              ? await db.execute("get_client_scope", "general", signal)
+              : await db.execute("get_telegram_topic_scope", input.target, signal);
+            if (!scope) return;
             const payload = input.kind === "user_message" ? { text: input.text } : { data: input.data };
             const authorization = { scope_ref: scope.id, source: access.source, principal: { kind: "user", id: input.user_id } } as const;
             const event = { source_event_id: String(update.update_id), kind: input.kind, payload_json: JSON.stringify({ ...payload, target: input.target }) };
@@ -41,7 +42,7 @@ export async function poll_telegram(
             } else {
               await record_inbound_event(db, authorization, event, { signal });
             }
-          }
+          }, signal);
         }
         // Telegram acknowledges this offset on the next poll. Before that, a restart can redeliver.
         offset = update.update_id + 1;

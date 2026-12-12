@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { setTimeout } from "node:timers/promises";
 import { z } from "zod";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_callback_for_tests, telegram_message_for_tests, topic_id, user_id } from "./telegram-fixture.js";
@@ -79,6 +80,44 @@ test("Telegram reconnects and keeps whitelisted General and mapped Topic events 
   await wait_for_for_tests(() => checked_offset);
   assert.deepEqual(await (await f.api(query)).json(), receipt);
   assert.equal(tg.calls.filter((call) => call.method === "sendMessage").length, 2);
+});
+
+test("an empty Telegram Outbox keeps serving reads during a SQLite writer lock", { timeout: 12_000 }, async (t) => {
+  const f = await create_core_fixture_for_tests(t);
+  const tg = await create_telegram_fixture_for_tests(t);
+  const core = await f.start(tg.env);
+  using writer = new DatabaseSync(f.db);
+  writer.exec("BEGIN IMMEDIATE");
+  const initial_polls = tg.calls.length;
+  await setTimeout(1500);
+  assert.equal(core.child.exitCode, null, "core exited while the empty Outbox had no work");
+  assert.equal(writer.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 0);
+  assert.ok(tg.calls.length > initial_polls);
+  assert.equal((await f.api("/v1/health")).status, 200);
+  writer.exec("ROLLBACK");
+});
+
+test("SQLite writer contention keeps Telegram offsets and send receipts recoverable", { timeout: 15_000 }, async (t) => {
+  const f = await create_core_fixture_for_tests(t);
+  const tg = await create_telegram_fixture_for_tests(t);
+  await f.start(tg.env);
+  using writer = new DatabaseSync(f.db);
+  writer.exec("BEGIN IMMEDIATE");
+  tg.updates.push(telegram_message_for_tests(31, "/hrafn_receipt"));
+  await setTimeout(1500);
+  assert.equal(writer.prepare("SELECT count(*) AS n FROM inbox_events").get()?.n, 0);
+  assert.ok(!tg.calls.some((call) => call.args.offset === 32));
+  tg.hooks.set("sendMessage", () => { writer.exec("BEGIN IMMEDIATE"); return false; });
+  writer.exec("ROLLBACK");
+  await wait_for_for_tests(() => tg.messages.size === 1, 3500);
+  await setTimeout(1500);
+  assert.equal(writer.prepare("SELECT status FROM outbox_messages").get()?.status, "sending");
+  writer.exec("ROLLBACK");
+  await wait_for_for_tests(() => tg.calls.some((call) => call.args.offset === 32)
+    && writer.prepare("SELECT status FROM outbox_messages").get()?.status === "sent");
+  const receipt = await f.api(`/v1/receipts/${chat_id}:31?telegram_user_id=${user_id}`);
+  assert.equal(receipt.status, 200);
+  assert.equal(tg.calls.filter((call) => call.method === "sendMessage").length, 1);
 });
 
 test("Telegram rejects ambiguous JSON and unexpected identities before recording Inbox or Outbox rows", { timeout: 12_000 }, async (t) => {

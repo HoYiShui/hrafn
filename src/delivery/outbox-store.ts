@@ -84,7 +84,18 @@ export function reconcile_health_receipt(db: DatabaseSync, claim_id: string, now
   refresh_health_outbox(db, now);
 }
 
+const next_outbox_message = `SELECT pending.id FROM outbox_messages pending
+  WHERE pending.status='queued' AND pending.next_attempt_at<=?
+  AND (pending.health_revision IS NULL OR pending.operation='unpin' OR EXISTS (
+    SELECT 1 FROM health_settings h WHERE h.desired_enabled=1 AND h.revision=pending.health_revision
+      AND h.target_snapshot_json=pending.target_snapshot_json))
+  AND NOT EXISTS (SELECT 1 FROM outbox_messages earlier WHERE earlier.managed_send_id=pending.managed_send_id
+    AND earlier.id<>pending.id AND earlier.status IN ('sending','response_lost'))
+  ORDER BY pending.operation<>'unpin', pending.next_attempt_at, pending.created_at, pending.id LIMIT 1`;
+
 export const outbox_operations = {
+  has_due_outbox_message: define_operation("read", instant, (db, now) =>
+    db.prepare(next_outbox_message).get(now) !== undefined),
   recover_outbox: define_operation("write", instant, (db, now) => {
     db.prepare(`UPDATE outbox_messages SET status='response_lost', lease_owner=NULL, lease_expires_at=NULL,
       delivery_result_json='{"kind":"response_lost"}' WHERE status='sending'`).run();
@@ -93,14 +104,7 @@ export const outbox_operations = {
   }),
   claim_outbox_message: define_operation("write", z.object({ owner: id, now: instant }), (db, { owner, now }) => {
     const row = db.prepare(`UPDATE outbox_messages SET status='sending', attempts=attempts+1, claim_generation=claim_generation+1,
-      lease_owner=?, lease_expires_at=? WHERE id=(SELECT pending.id FROM outbox_messages pending
-      WHERE pending.status='queued' AND pending.next_attempt_at<=?
-      AND (pending.health_revision IS NULL OR pending.operation='unpin' OR EXISTS (
-        SELECT 1 FROM health_settings h WHERE h.desired_enabled=1 AND h.revision=pending.health_revision
-          AND h.target_snapshot_json=pending.target_snapshot_json))
-      AND NOT EXISTS (SELECT 1 FROM outbox_messages earlier WHERE earlier.managed_send_id=pending.managed_send_id
-        AND earlier.id<>pending.id AND earlier.status IN ('sending','response_lost'))
-      ORDER BY pending.operation<>'unpin', pending.next_attempt_at, pending.created_at, pending.id LIMIT 1)
+      lease_owner=?, lease_expires_at=? WHERE id=(${next_outbox_message})
       RETURNING id, claim_generation, attempts, operation, target_snapshot_json, content_json, remote_message_id`).get(owner, now + 60_000, now);
     return row ? claim_row.parse(row) : null;
   }),
