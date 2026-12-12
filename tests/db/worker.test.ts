@@ -1,0 +1,403 @@
+import assert from "node:assert/strict";
+import { fork } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { after, test, type TestContext } from "node:test";
+import { setImmediate, setTimeout } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
+import { get_database_info, initialize_connection, run_transaction } from "../../src/store/db-connection.js";
+import { describe_failure } from "../../src/store/db-protocol.js";
+import { DatabaseError, open_database } from "../../src/store/db.js";
+import { open_fixture_database_for_tests } from "./worker-fixture.js";
+
+const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
+const worker_process = fileURLToPath(new URL("./worker-process.ts", import.meta.url));
+const busy_timeout_ms = 200;
+
+const fixture_root = mkdtempSync(join(process.cwd(), ".db-test-"));
+after(() => rmSync(fixture_root, { recursive: true, force: true }));
+
+function create_directory_for_tests(): string {
+  return mkdtempSync(join(fixture_root, "case-"));
+}
+
+function start_process_for_tests(t: TestContext, ...args: string[]) {
+  const child = fork(worker_process, args, { execArgv: ["--import", "tsx"], env: {}, stdio: ["ignore", "ignore", "ignore", "ipc"] });
+  const exit = once(child, "exit");
+  const message = Promise.race([
+    once(child, "message").then(([value]: unknown[]) => value),
+    exit.then(([code, signal]) => { throw new Error(`Fixture exited before reporting readiness (${code ?? signal})`); }),
+  ]);
+  void message.catch(() => {});
+  t.after(async () => {
+    child.kill("SIGKILL");
+    await exit;
+  });
+  return { child, exit, message };
+}
+
+async function wait_for_file_for_tests(path: string): Promise<void> {
+  const deadline = performance.now() + 5_000;
+  while (!existsSync(path)) {
+    assert.ok(performance.now() < deadline, "Fixture did not reach the expected boundary");
+    await setTimeout(5);
+  }
+}
+
+function is_failure(kind: DatabaseError["failure"]["kind"]) {
+  return (error: unknown) => error instanceof DatabaseError && error.failure.kind === kind;
+}
+
+function observe_outcome_for_tests(result: Promise<unknown>): () => unknown {
+  let outcome: unknown = "pending";
+  void result.then(
+    () => { outcome = "acknowledged"; },
+    (error: unknown) => { outcome = error instanceof DatabaseError ? error.failure.kind : error; },
+  );
+  return () => outcome;
+}
+
+function is_sqlite_failure(primary_code: number, extended_code: number) {
+  return (error: unknown) => {
+    const failure = describe_failure(error);
+    return failure.kind === "sqlite" && failure.primary_code === primary_code && failure.extended_code === extended_code;
+  };
+}
+
+test("initialization failure closes the file and rolls back partial schema", async (t) => {
+  const path = join(create_directory_for_tests(), "partial.sqlite");
+  const db = new DatabaseSync(path, { timeout: 20 });
+  const broken = schema.replace("PRAGMA user_version = 1;", "CREATE TABLE broken (");
+  await assert.rejects(initialize_connection(db, 20, broken), is_sqlite_failure(1, 1));
+  assert.equal(db.isOpen, false);
+  {
+    using reopened = new DatabaseSync(path);
+    assert.equal(reopened.prepare("SELECT count(*) AS n FROM sqlite_schema").get()?.n, 0);
+    assert.equal(reopened.prepare("PRAGMA user_version").get()?.user_version, 0);
+  }
+  const valid = await open_database(path);
+  await valid.close();
+});
+
+test("unknown versions and unknown catalogs are rejected without changing the existing files", async (t) => {
+  const dir = create_directory_for_tests();
+  for (const [name, sql] of [
+    ["foreign", "CREATE TABLE unrelated (id INTEGER); INSERT INTO unrelated VALUES (42)"],
+    ["foreign-owner", "PRAGMA application_id = 1234"],
+    ["future", "PRAGMA user_version = 2"],
+    ["empty-v1", "PRAGMA user_version = 1"],
+    ["foreign-v1", "CREATE TABLE unrelated (id INTEGER); PRAGMA user_version = 1"],
+  ] as const) {
+    const path = join(dir, `${name}.sqlite`);
+    {
+      using db = new DatabaseSync(path);
+      db.exec(sql);
+    }
+    const original = readFileSync(path);
+    await assert.rejects(open_database(path), is_failure("schema"));
+    assert.deepEqual(readFileSync(path), original);
+  }
+});
+
+test("independent processes converge on one initialized file and enforce connection settings", { timeout: 15_000 }, async (t) => {
+  const path = join(create_directory_for_tests(), "race.sqlite");
+  const processes = Array.from({ length: 4 }, () => start_process_for_tests(t, "open", path));
+  const expected = {
+    node_version: process.versions.node,
+    sqlite_version: /^\d+\.\d+\.\d+$/,
+    schema_version: 1,
+    journal_mode: "wal",
+    synchronous: 2,
+    foreign_keys: 1,
+    recursive_triggers: 1,
+    busy_timeout_ms: 5000,
+  };
+  for (const proc of processes) {
+    const info = await proc.message;
+    assert.ok(info && typeof info === "object" && "sqlite_version" in info && typeof info.sqlite_version === "string");
+    assert.match(info.sqlite_version, expected.sqlite_version);
+    assert.deepEqual(info, { ...expected, sqlite_version: info.sqlite_version });
+    assert.deepEqual(await proc.exit, [0, null]);
+  }
+  using db = new DatabaseSync(path);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 30);
+});
+
+test("opens a database built with standalone schema.sql and preserves committed data", async (t) => {
+  const path = join(create_directory_for_tests(), "standalone.sqlite");
+  {
+    using standalone = new DatabaseSync(path);
+    standalone.exec(schema);
+    const { schema_version, journal_mode, synchronous, foreign_keys, recursive_triggers, busy_timeout_ms } = get_database_info(standalone);
+    assert.deepEqual({ schema_version, journal_mode, synchronous, foreign_keys, recursive_triggers, busy_timeout_ms }, {
+      schema_version: 1, journal_mode: "wal", synchronous: 2, foreign_keys: 1, recursive_triggers: 1, busy_timeout_ms: 5000,
+    });
+    assert.equal(standalone.isTransaction, false);
+    standalone.exec("INSERT INTO trading_systems VALUES ('standalone', 'Synthetic', 'draft', 0, 0)");
+  }
+  const db = await open_fixture_database_for_tests(path, { busy_timeout_ms: 50 });
+  t.after(() => db.close());
+  assert.equal(await db.execute("get_system", "standalone"), true);
+  assert.equal((await db.execute("get_database_info", undefined)).busy_timeout_ms, 50);
+});
+
+test("typed operations can read and write atomically; close drains accepted work", async (t) => {
+  const path = join(create_directory_for_tests(), "close.sqlite");
+  const db = await open_fixture_database_for_tests(path);
+  t.after(() => db.close());
+  const writes = Array.from({ length: 4 }, () => db.execute("ensure_system", "same"));
+  const closing = db.close();
+  assert.equal(db.close(), closing);
+  await assert.rejects(db.execute("get_system", "same"), is_failure("closed"));
+  assert.deepEqual(await Promise.all(writes), [true, false, false, false].map((created) => ({ id: "same", created })));
+  await closing;
+  await assert.rejects(db.execute("get_system", "same"), is_failure("closed"));
+});
+
+test("a later reply settles a missing write reply even before close", async (t) => {
+  const path = join(create_directory_for_tests(), "reply-gap.sqlite");
+  const db = await open_fixture_database_for_tests(path);
+  t.after(() => db.close());
+  const outcome = observe_outcome_for_tests(db.execute("write_without_reply", "missing"));
+
+  assert.equal(await db.execute("get_system", "missing"), true);
+  assert.equal(outcome(), "outcome_unknown");
+  assert.deepEqual(await db.execute("ensure_system", "next"), { id: "next", created: true });
+});
+
+test("normal close settles a missing final write reply and preserves an acknowledged write", async (t) => {
+  const path = join(create_directory_for_tests(), "final-reply.sqlite");
+  const db = await open_fixture_database_for_tests(path);
+  t.after(() => db.close());
+  const received = db.execute("ensure_system", "received");
+  const outcome = observe_outcome_for_tests(db.execute("write_without_reply", "missing"));
+
+  await db.close();
+  assert.deepEqual(await received, { id: "received", created: true });
+  using reopened = new DatabaseSync(path, { readOnly: true });
+  assert.deepEqual(reopened.prepare("SELECT id FROM trading_systems ORDER BY id").all().map((row) => row.id), ["missing", "received"]);
+  assert.equal(outcome(), "outcome_unknown");
+});
+
+test("messageerror settles an unreadable write reply and leaves the connection usable", async (t) => {
+  const db = await open_fixture_database_for_tests(join(create_directory_for_tests(), "unreadable-reply.sqlite"));
+  t.after(() => db.close());
+  const unreadable = Promise.withResolvers<void>();
+  const emit = Worker.prototype.emit;
+  t.mock.method(Worker.prototype, "emit", function (this: Worker, event: string | symbol, ...args: unknown[]) {
+    const [message] = args;
+    if (event === "message" && message && typeof message === "object" && "kind" in message && message.kind === "result") {
+      unreadable.resolve();
+      return Reflect.apply(emit, this, ["messageerror", new Error("Synthetic deserialization failure")]);
+    }
+    return Reflect.apply(emit, this, [event, ...args]);
+  });
+
+  const outcome = observe_outcome_for_tests(db.execute("ensure_system", "unreadable"));
+  await unreadable.promise;
+  t.mock.restoreAll();
+  await setImmediate();
+  assert.equal(outcome(), "outcome_unknown");
+  assert.equal(await db.execute("get_system", "unreadable"), true);
+});
+
+test("unregistered operation names and invalid payloads leave the connection usable", async (t) => {
+  const db = await open_fixture_database_for_tests(join(create_directory_for_tests(), "input.sqlite"));
+  t.after(() => db.close());
+  await assert.rejects(Reflect.apply(db.execute, db, ["constructor", undefined]), is_failure("operation"));
+  await assert.rejects(Reflect.apply(db.execute, db, ["ensure_system", 1]), is_failure("operation"));
+  assert.deepEqual(await db.execute("list_systems", undefined), []);
+});
+
+test("deferred foreign key COMMIT failure rolls back and the original connection can write", async (t) => {
+  const path = join(create_directory_for_tests(), "commit.sqlite");
+  const db = await open_fixture_database_for_tests(path);
+  t.after(() => db.close());
+  await assert.rejects(db.execute("fail_commit", "invalid"), is_sqlite_failure(19, 787));
+  assert.equal(await db.execute("get_system", "invalid"), false);
+  assert.deepEqual(await db.execute("ensure_system", "valid"), { id: "valid", created: true });
+  await db.close();
+  const reopened = await open_fixture_database_for_tests(path);
+  t.after(() => reopened.close());
+  assert.deepEqual(await reopened.execute("list_systems", undefined), ["valid"]);
+});
+
+test("rollback failure discards the Worker and settles all queued requests", async (t) => {
+  const path = join(create_directory_for_tests(), "rollback.sqlite");
+  const db = await open_fixture_database_for_tests(path);
+  t.after(() => db.close());
+  const failed = db.execute("fail_rollback", "rollback-failure");
+  const queued = db.execute("ensure_system", "queued");
+  await Promise.all([
+    assert.rejects(failed, is_failure("rollback_failed")),
+    assert.rejects(queued, is_failure("outcome_unknown")),
+  ]);
+  await assert.rejects(db.execute("get_system", "queued"), is_failure("closed"));
+  await db.close();
+  const reopened = await open_fixture_database_for_tests(path);
+  t.after(() => reopened.close());
+  assert.deepEqual(await reopened.execute("list_systems", undefined), []);
+});
+
+test("cancellation cancels queued and uncommitted work and preserves an acknowledged commit", { timeout: 15_000 }, async (t) => {
+  const dir = create_directory_for_tests();
+  const db = await open_fixture_database_for_tests(join(dir, "cancel.sqlite"));
+  const active = new AbortController();
+  const queued = new AbortController();
+  const gate = { ready: join(dir, "active-ready"), release: join(dir, "active-release") };
+  const late = { ready: join(dir, "late-ready"), release: join(dir, "late-release") };
+  t.after(async () => {
+    writeFileSync(gate.release, "release");
+    writeFileSync(late.release, "release");
+    await db.close();
+  });
+
+  await assert.rejects(db.execute("ensure_system", "pre-aborted", AbortSignal.abort()), is_failure("cancelled"));
+  const active_result = assert.rejects(db.execute("pause_write", { id: "active", gate }, active.signal), is_failure("cancelled"));
+  const queued_result = assert.rejects(db.execute("ensure_system", "queued", queued.signal), is_failure("cancelled"));
+  await wait_for_file_for_tests(gate.ready);
+  active.abort();
+  queued.abort();
+  writeFileSync(gate.release, "release");
+  await Promise.all([active_result, queued_result]);
+
+  const late_abort = new AbortController();
+  const committed = db.execute("pause_after_commit", { id: "committed", gate: late }, late_abort.signal);
+  await wait_for_file_for_tests(late.ready);
+  late_abort.abort();
+  writeFileSync(late.release, "release");
+  await committed;
+  assert.deepEqual(await db.execute("list_systems", undefined), ["committed"]);
+});
+
+for (const after_commit of [false, true]) {
+  test(`Worker exit ${after_commit ? "after COMMIT before receipt" : "before COMMIT"} requires checking the identity`, async (t) => {
+    const path = join(create_directory_for_tests(), "exit.sqlite");
+    const db = await open_fixture_database_for_tests(path);
+    t.after(() => db.close());
+    const first = db.execute("exit_during_write", { id: "recover", after_commit });
+    const queued = db.execute("ensure_system", "queued");
+    await Promise.all([
+      assert.rejects(first, is_failure("outcome_unknown")),
+      assert.rejects(queued, is_failure("outcome_unknown")),
+    ]);
+    await db.close();
+    const reopened = await open_fixture_database_for_tests(path);
+    t.after(() => reopened.close());
+    assert.equal(await reopened.execute("get_system", "recover"), after_commit);
+    assert.equal(await reopened.execute("get_system", "queued"), false);
+    assert.deepEqual(await reopened.execute("ensure_system", "recover"), { id: "recover", created: !after_commit });
+  });
+}
+
+test("SIGKILL before and after COMMIT retains only the committed identity on reopen", { timeout: 15_000 }, async (t) => {
+  const dir = create_directory_for_tests();
+  const path = join(dir, "crash.sqlite");
+  for (const boundary of ["before_commit", "after_commit"]) {
+    const id = `killed_${boundary}`;
+    const ready = join(dir, `${boundary}.ready`);
+    const release = join(dir, `${boundary}.release`);
+    const proc = start_process_for_tests(t, `crash_${boundary}`, path, id, ready, release);
+    await wait_for_file_for_tests(ready);
+    assert.equal(proc.child.kill("SIGKILL"), true);
+    assert.deepEqual(await proc.exit, [null, "SIGKILL"]);
+    const reopened = await open_fixture_database_for_tests(path);
+    try {
+      assert.deepEqual(await reopened.execute("list_systems", undefined), boundary === "before_commit" ? [] : [id]);
+    } finally {
+      await reopened.close();
+    }
+  }
+});
+
+test("extended BUSY_SNAPSHOT is classified as BUSY and a bounded retry rereads the snapshot", async (t) => {
+  const path = join(create_directory_for_tests(), "snapshot.sqlite");
+  const db = await open_database(path);
+  await db.close();
+  using reader = new DatabaseSync(path);
+  using writer = new DatabaseSync(path);
+  const count = () => Number(reader.prepare("SELECT count(*) AS n FROM trading_systems").get()?.n);
+  const insert = (id: string) => writer.prepare("INSERT INTO trading_systems VALUES (?, 'Synthetic', 'draft', 0, 0)").run(id);
+  const upgrade = () => reader.exec("UPDATE trading_systems SET updated_at = 1");
+  assert.throws(() => run_transaction(reader, "read", 1, undefined, () => {
+    count();
+    insert("one");
+    upgrade();
+  }), is_sqlite_failure(5, 517));
+  assert.equal(reader.isTransaction, false);
+  const reads: number[] = [];
+  run_transaction(reader, "read", 2, undefined, () => {
+    const seen = count();
+    reads.push(seen);
+    if (seen === 1) insert("two");
+    upgrade();
+  });
+  assert.deepEqual(reads, [1, 2]);
+});
+
+test("a contended write can retry and observe the other process's committed identity", { timeout: 15_000 }, async (t) => {
+  const path = join(create_directory_for_tests(), "retry.sqlite");
+  const db = await open_fixture_database_for_tests(path, { busy_timeout_ms: 100, max_attempts: 5 });
+  t.after(() => db.close());
+  const holder = start_process_for_tests(t, "hold", path, "competing-id");
+  assert.equal(await holder.message, "locked");
+  const result = db.execute("ensure_system", "competing-id");
+  const release = setTimeout(225).then(() => holder.child.send("release"));
+  const [receipt] = await Promise.all([result, release]);
+  assert.deepEqual(receipt, { id: "competing-id", created: false });
+  assert.deepEqual(await holder.exit, [0, null]);
+  assert.deepEqual(await db.execute("list_systems", undefined), ["competing-id"]);
+});
+
+test("five rounds of process contention and 100 acknowledged short writes", { timeout: 25_000 }, async (t) => {
+  const dir = create_directory_for_tests();
+  for (let round = 1; round <= 5; round++) {
+    const path = join(dir, `probe-${round}.sqlite`);
+    const db = await open_fixture_database_for_tests(path, { busy_timeout_ms, max_attempts: 1 });
+    t.after(() => db.close());
+    const info = await db.execute("get_database_info", undefined);
+    const holder = start_process_for_tests(t, "hold", path, "contested");
+    assert.equal(await holder.message, "locked");
+
+    await db.execute("start_busy_probe", undefined);
+    const ticks: bigint[] = [];
+    const timer = setInterval(() => ticks.push(process.hrtime.bigint()), 10);
+    try {
+      await assert.rejects(db.execute("ensure_system", "contested"), is_sqlite_failure(5, 5));
+    } finally {
+      clearInterval(timer);
+    }
+    const { begin_ns, busy_ns } = await db.execute("read_busy_probe", undefined);
+    assert.ok(begin_ns > 0n && busy_ns > begin_ns);
+    const busy_ms = Number(busy_ns - begin_ns) / 1_000_000;
+    const callbacks = ticks.filter((tick) => tick >= begin_ns && tick <= busy_ns).length;
+    assert.ok(busy_ms > 150, `Expected more than 150 ms waiting for BUSY, got ${busy_ms}`);
+    assert.ok(callbacks >= 2, `Only ${callbacks} main-thread callbacks during the BUSY wait`);
+
+    holder.child.send("release");
+    assert.deepEqual(await holder.exit, [0, null]);
+    assert.deepEqual(await db.execute("ensure_system", "contested"), { id: "contested", created: false });
+
+    let successes = 0;
+    const writes_start = performance.now();
+    for (let index = 0; index < 100; index++) {
+      if ((await db.execute("ensure_system", `short-${index}`)).created) successes++;
+    }
+    const writes_ms = performance.now() - writes_start;
+    assert.equal(successes, 100);
+    const expected = ["contested", ...Array.from({ length: 100 }, (_, index) => `short-${index}`)].sort();
+    assert.deepEqual(await db.execute("list_systems", undefined), expected);
+    await db.close();
+    const reopened = await open_fixture_database_for_tests(path);
+    try {
+      assert.deepEqual(await reopened.execute("list_systems", undefined), expected);
+    } finally {
+      await reopened.close();
+    }
+    t.diagnostic(JSON.stringify({ round, node: info.node_version, sqlite: info.sqlite_version, busy_ms, callbacks, primary: 5,
+      extended: 5, successful_short_writes: successes, writes_ms }));
+  }
+});
