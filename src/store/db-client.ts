@@ -39,17 +39,34 @@ export async function connect_database<Operations extends DbOperations>(
   let state: State = { kind: "opening" };
   let next_id = 0;
 
+  function reject_unacknowledged(before = Infinity, cause?: unknown): void {
+    let error: DatabaseError | undefined;
+    for (const [id, request] of pending) {
+      if (id >= before) break;
+      error ??= new DatabaseError({ kind: "outcome_unknown", message: "Database Worker did not acknowledge the operation" }, { cause });
+      pending.delete(id);
+      request.reject(error);
+    }
+  }
+
   function fail(error: DatabaseError): void {
     if (state.kind === "failed" || state.kind === "closed") return;
     if (state.kind === "opening") opened.reject(error);
     state = { kind: "failed", error };
-    const unknown = new DatabaseError({ kind: "outcome_unknown", message: "Database Worker stopped before acknowledging the operation" }, { cause: error });
-    for (const request of pending.values()) request.reject(unknown);
-    pending.clear();
+    reject_unacknowledged(Infinity, error);
   }
 
   worker.on("error", (cause) => {
     fail(new DatabaseError({ kind: "worker_exited", message: "Database Worker failed" }, { cause }));
+  });
+  worker.on("messageerror", (cause: unknown) => {
+    if (state.kind === "opening") {
+      fail(new DatabaseError({ kind: "worker_exited", message: "Database Worker sent an unreadable opening reply" }, { cause }));
+      void worker.terminate();
+      return;
+    }
+    const oldest = pending.keys().next();
+    if (!oldest.done) reject_unacknowledged(oldest.value + 1, cause);
   });
   worker.once("exit", (code) => {
     fail(new DatabaseError({ kind: "worker_exited", message: `Database Worker exited with code ${code}` }));
@@ -65,10 +82,12 @@ export async function connect_database<Operations extends DbOperations>(
         fail(new DatabaseError(message.failure));
         break;
       case "closed":
+        reject_unacknowledged();
         state = { kind: "closed" };
         break;
       case "result":
       case "request_failed": {
+        reject_unacknowledged(message.id);
         const request = pending.get(message.id);
         pending.delete(message.id);
         if (message.kind === "result") request?.resolve(message.value);

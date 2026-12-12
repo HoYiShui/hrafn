@@ -10,6 +10,8 @@ const gate = z.object({ ready: z.string(), release: z.string() });
 let begin_ns = 0n;
 let busy_ns = 0n;
 
+export const drop_reply_for_tests = "drop_reply";
+
 export function record_busy_reply_for_tests(): void {
   if (begin_ns !== 0n) busy_ns = process.hrtime.bigint();
 }
@@ -47,6 +49,10 @@ export const fixture_operations = {
     if (db.prepare("SELECT id FROM trading_systems WHERE id = ?").get(id)) return { id, created: false };
     insert_system_for_tests(db, id);
     return { id, created: true };
+  }),
+  write_without_reply: define_operation("write", identity, (db, id) => {
+    insert_system_for_tests(db, id);
+    return drop_reply_for_tests;
   }),
   get_system: define_operation("read", identity, (db, id) =>
     db.prepare("SELECT id FROM trading_systems WHERE id = ?").get(id)?.id === id),

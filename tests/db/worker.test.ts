@@ -5,8 +5,9 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, test, type TestContext } from "node:test";
-import { setTimeout } from "node:timers/promises";
+import { setImmediate, setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 import { get_database_info, initialize_connection, run_transaction } from "../../src/store/db-connection.js";
 import { describe_failure } from "../../src/store/db-protocol.js";
 import { DatabaseError, open_database } from "../../src/store/db.js";
@@ -48,6 +49,15 @@ async function wait_for_file_for_tests(path: string): Promise<void> {
 
 function is_failure(kind: DatabaseError["failure"]["kind"]) {
   return (error: unknown) => error instanceof DatabaseError && error.failure.kind === kind;
+}
+
+function observe_outcome_for_tests(result: Promise<unknown>): () => unknown {
+  let outcome: unknown = "pending";
+  void result.then(
+    () => { outcome = "acknowledged"; },
+    (error: unknown) => { outcome = error instanceof DatabaseError ? error.failure.kind : error; },
+  );
+  return () => outcome;
 }
 
 function is_sqlite_failure(primary_code: number, extended_code: number) {
@@ -145,6 +155,53 @@ test("typed operations can read and write atomically; close drains accepted work
   assert.deepEqual(await Promise.all(writes), [true, false, false, false].map((created) => ({ id: "same", created })));
   await closing;
   await assert.rejects(db.execute("get_system", "same"), is_failure("closed"));
+});
+
+test("a later reply settles a missing write reply even before close", async (t) => {
+  const path = join(create_directory_for_tests(), "reply-gap.sqlite");
+  const db = await open_fixture_database_for_tests(path);
+  t.after(() => db.close());
+  const outcome = observe_outcome_for_tests(db.execute("write_without_reply", "missing"));
+
+  assert.equal(await db.execute("get_system", "missing"), true);
+  assert.equal(outcome(), "outcome_unknown");
+  assert.deepEqual(await db.execute("ensure_system", "next"), { id: "next", created: true });
+});
+
+test("normal close settles a missing final write reply and preserves an acknowledged write", async (t) => {
+  const path = join(create_directory_for_tests(), "final-reply.sqlite");
+  const db = await open_fixture_database_for_tests(path);
+  t.after(() => db.close());
+  const received = db.execute("ensure_system", "received");
+  const outcome = observe_outcome_for_tests(db.execute("write_without_reply", "missing"));
+
+  await db.close();
+  assert.deepEqual(await received, { id: "received", created: true });
+  using reopened = new DatabaseSync(path, { readOnly: true });
+  assert.deepEqual(reopened.prepare("SELECT id FROM trading_systems ORDER BY id").all().map((row) => row.id), ["missing", "received"]);
+  assert.equal(outcome(), "outcome_unknown");
+});
+
+test("messageerror settles an unreadable write reply and leaves the connection usable", async (t) => {
+  const db = await open_fixture_database_for_tests(join(create_directory_for_tests(), "unreadable-reply.sqlite"));
+  t.after(() => db.close());
+  const unreadable = Promise.withResolvers<void>();
+  const emit = Worker.prototype.emit;
+  t.mock.method(Worker.prototype, "emit", function (this: Worker, event: string | symbol, ...args: unknown[]) {
+    const [message] = args;
+    if (event === "message" && message && typeof message === "object" && "kind" in message && message.kind === "result") {
+      unreadable.resolve();
+      return Reflect.apply(emit, this, ["messageerror", new Error("Synthetic deserialization failure")]);
+    }
+    return Reflect.apply(emit, this, [event, ...args]);
+  });
+
+  const outcome = observe_outcome_for_tests(db.execute("ensure_system", "unreadable"));
+  await unreadable.promise;
+  t.mock.restoreAll();
+  await setImmediate();
+  assert.equal(outcome(), "outcome_unknown");
+  assert.equal(await db.execute("get_system", "unreadable"), true);
 });
 
 test("unregistered operation names and invalid payloads leave the connection usable", async (t) => {
