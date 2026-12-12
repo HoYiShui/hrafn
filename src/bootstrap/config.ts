@@ -1,5 +1,8 @@
 import { isAbsolute } from "node:path";
 import { z } from "zod";
+import {
+  simulator_fault, simulator_fill_quantities, simulator_port, simulator_token,
+} from "../adapters/exchanges/simulator/protocol.js";
 import { api_port, api_token, loopback } from "../adapters/http/protocol.js";
 import { telegram_bot_token, telegram_chat_id, telegram_topic_id, telegram_user_id } from "../adapters/telegram/protocol.js";
 import type { ParseError, Result } from "../contracts/protocols.js";
@@ -11,8 +14,16 @@ const http_url = z.url({ protocol: /^https?$/ }).refine(value => {
   return !url.username && !url.password && !url.search && !url.hash
     && (url.protocol === "https:" || url.hostname === loopback);
 });
+const database_path = nonblank.refine(path => isAbsolute(path) && !path.includes("\0")).optional();
+const simulator_env_port = z.string().regex(/^\d+$/).transform(Number).pipe(simulator_port);
+const simulator_send_fields = {
+  HRAFN_SIM_SEND_PORT: simulator_env_port.optional(),
+  HRAFN_SIM_SEND_TOKEN: simulator_token.optional(),
+  HRAFN_SIM_FAULT: simulator_fault.optional(),
+  HRAFN_SIM_FILL_QUANTITIES: z.string().refine(value => simulator_fill_quantities.safeParse(value.split(",")).success).optional(),
+};
 const shared_config = {
-  HRAFN_DB_PATH: nonblank.refine(path => isAbsolute(path) && !path.includes("\0")).optional(),
+  HRAFN_DB_PATH: database_path,
   TOOL_RUNTIME_PORT: api_port.optional(),
   TOOL_RUNTIME_TOKEN: api_token.optional(),
 };
@@ -51,6 +62,7 @@ const schemas = {
   core: z.object({
     kind: z.literal("core"),
     ...shared_config,
+    ...simulator_send_fields,
     API_HOST: z.literal(loopback).default(loopback),
     API_PORT: api_port.default(8000),
     API_AUTH_TOKEN: api_token.optional(),
@@ -72,6 +84,15 @@ const schemas = {
     BACKPACK_API_SECRET: nonblank.optional(),
   }).superRefine((config, ctx) => {
     require_config_group(config, ["TOOL_RUNTIME_PORT", "TOOL_RUNTIME_TOKEN"], ctx);
+    require_config_group(config, ["HRAFN_SIM_SEND_PORT", "HRAFN_SIM_SEND_TOKEN"], ctx);
+    if (config.HRAFN_SIM_SEND_PORT === undefined &&
+        (config.HRAFN_SIM_FAULT !== undefined || config.HRAFN_SIM_FILL_QUANTITIES !== undefined)) {
+      ctx.addIssue({ code: "custom", path: ["HRAFN_SIM_SEND_PORT"], message: "missing configuration" });
+    }
+    const uses_fills = config.HRAFN_SIM_FAULT === "partial_fill" || config.HRAFN_SIM_FAULT === "fail_protection";
+    if (uses_fills !== (config.HRAFN_SIM_FILL_QUANTITIES !== undefined)) {
+      ctx.addIssue({ code: "custom", path: ["HRAFN_SIM_FILL_QUANTITIES"], message: "invalid fill quantities configuration" });
+    }
     if (config.API_AUTH_TOKEN && config.TOOL_RUNTIME_TOKEN &&
         (config.API_AUTH_TOKEN === config.TOOL_RUNTIME_TOKEN || config.API_PORT === config.TOOL_RUNTIME_PORT)) {
       ctx.addIssue({ code: "custom", path: ["TOOL_RUNTIME_TOKEN"], message: "separate listeners required" });
@@ -103,19 +124,26 @@ const schemas = {
   }),
   reconciler: z.object({
     kind: z.literal("reconciler"),
+    HRAFN_DB_PATH: database_path,
+    HRAFN_SIM_READ_PORT: simulator_env_port.optional(),
+    HRAFN_SIM_READ_TOKEN: simulator_token.optional(),
     ...hyperliquid_query_fields,
     RECONCILER_BACKPACK_API_KEY: nonblank.optional(),
     RECONCILER_BACKPACK_API_SECRET: nonblank.optional(),
-  }).superRefine((config, ctx) => require_config_group(config, [
-    "RECONCILER_BACKPACK_API_KEY", "RECONCILER_BACKPACK_API_SECRET",
-  ], ctx)),
+  }).superRefine((config, ctx) => {
+    require_config_group(config, ["HRAFN_SIM_READ_PORT", "HRAFN_SIM_READ_TOKEN"], ctx);
+    require_config_group(config, ["RECONCILER_BACKPACK_API_KEY", "RECONCILER_BACKPACK_API_SECRET"], ctx);
+  }),
 };
 
 function build_core_config({
   API_AUTH_TOKEN: auth_token, API_HOST: host, API_PORT: port, ...config
 }: z.output<typeof schemas.core>) {
   const api: ApiConfig = auth_token === undefined ? { kind: "disabled" } : { kind: "enabled", host, port, auth_token };
-  return { ...config, api };
+  return {
+    ...config, api,
+    ...(config.HRAFN_SIM_SEND_PORT !== undefined && { HRAFN_SIM_FAULT: config.HRAFN_SIM_FAULT ?? "normal" }),
+  };
 }
 
 export type RoleConfig = Readonly<ReturnType<typeof build_core_config>
@@ -140,7 +168,7 @@ function select_config(source: Readonly<NodeJS.ProcessEnv>, shape: z.ZodRawShape
 export function build_role_env(role: Role, source: Readonly<NodeJS.ProcessEnv>): NodeJS.ProcessEnv {
   if (role !== "core") return select_config(source, schemas[role].shape);
   const shape = schemas.core.shape;
-  return select_config(source, { ...core_process.shape, HRAFN_MARKET: shape.HRAFN_MARKET,
+  return select_config(source, { ...core_process.shape, ...simulator_send_fields, HRAFN_MARKET: shape.HRAFN_MARKET,
     ...(source.HRAFN_HL_READ_REF && { HRAFN_HL_READ_REF: shape.HRAFN_HL_READ_REF, ...hyperliquid_query_fields }),
     ...(source.HRAFN_BP_READ_REF && { HRAFN_BP_READ_REF: shape.HRAFN_BP_READ_REF, BACKPACK_ACCOUNT_ID: shape.BACKPACK_ACCOUNT_ID,
       BACKPACK_API_KEY: shape.BACKPACK_API_KEY, BACKPACK_API_SECRET: shape.BACKPACK_API_SECRET }) });

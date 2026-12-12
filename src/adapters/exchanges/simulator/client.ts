@@ -1,0 +1,80 @@
+import { request } from "node:http";
+import {
+  history, order_ref, simulator_host, simulator_port, simulator_token, submission, submission_reply,
+  type SimOrderRef, type Submission,
+} from "./protocol.js";
+
+type SimulatorAccess = Readonly<{ port: number; token: string }>;
+
+export class SimulatorHttpError extends Error {
+  constructor(readonly status: number) {
+    super(`Simulator HTTP ${status}`);
+  }
+}
+
+function parse_simulator_access({ port, token }: SimulatorAccess): SimulatorAccess {
+  return { port: simulator_port.parse(port), token: simulator_token.parse(token) };
+}
+
+async function request_json(access: SimulatorAccess, path: string, signal?: AbortSignal, body?: Submission) {
+  const payload = body === undefined ? undefined : JSON.stringify(body);
+  const deadline = AbortSignal.timeout(10_000);
+  const req = request({
+    hostname: simulator_host, port: access.port, path, agent: false,
+    method: payload === undefined ? "GET" : "POST",
+    headers: { authorization: `Bearer ${access.token}` },
+    signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+  });
+  const closed = new Promise<void>(resolve => req.once("close", resolve));
+  try {
+    return await new Promise<unknown>((resolve, reject) => {
+      req.on("error", reject);
+      req.once("response", res => {
+        res.on("error", reject);
+        if (res.statusCode !== 200) {
+          reject(new SimulatorHttpError(res.statusCode ?? 0));
+          res.destroy();
+          return;
+        }
+        res.setEncoding("utf8");
+        let text = "";
+        res.on("data", chunk => { text += chunk; });
+        res.on("end", () => {
+          try {
+            resolve(JSON.parse(text));
+          } catch (error) {
+            reject(error);
+          }
+        });
+      });
+      req.end(payload);
+    });
+  } finally {
+    await closed;
+  }
+}
+
+export function create_simulator_sender(access: SimulatorAccess) {
+  const endpoint = parse_simulator_access(access);
+  return {
+    async submit_order(input: Submission, signal?: AbortSignal) {
+      return submission_reply.parse(await request_json(endpoint, "/submit", signal, submission.parse(input)));
+    },
+  };
+}
+
+export function create_simulator_reader(access: SimulatorAccess) {
+  const endpoint = parse_simulator_access(access);
+  return {
+    async get_history(ref: SimOrderRef, signal?: AbortSignal) {
+      const { account_id, client_order_id } = order_ref.parse(ref);
+      const query = new URLSearchParams({ account_id, client_order_id });
+      const result = history.parse(await request_json(endpoint, `/history?${query}`, signal));
+      if (result.kind === "found" &&
+          (result.order.account_id !== account_id || result.order.client_order_id !== client_order_id)) {
+        throw new Error("Simulator response has an unexpected order reference");
+      }
+      return result;
+    },
+  };
+}

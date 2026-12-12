@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { copyFileSync, cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,18 +51,25 @@ const core_env = {
   BACKPACK_API_KEY: "synthetic-core-key",
   BACKPACK_API_SECRET: "synthetic-core-secret",
 };
+const simulator_send_env = {
+  HRAFN_SIM_SEND_PORT: "8767", HRAFN_SIM_SEND_TOKEN: randomUUID(),
+  HRAFN_SIM_FAULT: "partial_fill", HRAFN_SIM_FILL_QUANTITIES: "1,2",
+};
+const simulator_read_env = { HRAFN_SIM_READ_PORT: "8767", HRAFN_SIM_READ_TOKEN: randomUUID() };
 const reconciler_env = {
   ...shared_exchange_env,
+  HRAFN_DB_PATH: runtime_env.HRAFN_DB_PATH,
+  ...simulator_read_env,
   RECONCILER_BACKPACK_API_KEY: "synthetic-query-key",
   RECONCILER_BACKPACK_API_SECRET: "synthetic-query-secret",
 };
 const env_by_role = { core: {
-  ...runtime_env, API_HOST: core_env.API_HOST, API_PORT: core_env.API_PORT, API_AUTH_TOKEN: core_env.API_AUTH_TOKEN,
+  ...runtime_env, ...simulator_send_env, API_HOST: core_env.API_HOST, API_PORT: core_env.API_PORT, API_AUTH_TOKEN: core_env.API_AUTH_TOKEN,
   DISPLAY_TZ: core_env.DISPLAY_TZ, TELEGRAM_BOT_TOKEN: core_env.TELEGRAM_BOT_TOKEN,
   TELEGRAM_ALLOWED_USER_IDS: core_env.TELEGRAM_ALLOWED_USER_IDS, TELEGRAM_ALLOWED_CHAT_IDS: core_env.TELEGRAM_ALLOWED_CHAT_IDS,
   TELEGRAM_PINNED_STATUS: core_env.TELEGRAM_PINNED_STATUS,
 }, agent: agent_env, reconciler: reconciler_env };
-const full_env = { ...core_env, ...agent_env, ...reconciler_env };
+const full_env = { ...core_env, ...agent_env, ...reconciler_env, ...simulator_send_env };
 
 const deny_startup_io = `import sqlite from 'node:sqlite';
 import { syncBuiltinESMExports } from 'node:module';
@@ -171,6 +179,52 @@ test("core can run without optional integrations and only enables authenticated 
   });
 });
 
+test("simulator config enables paired capabilities only in their assigned roles", () => {
+  const send = { HRAFN_SIM_SEND_PORT: "8767", HRAFN_SIM_SEND_TOKEN: randomUUID() };
+  const read = { HRAFN_SIM_READ_PORT: "8767", HRAFN_SIM_READ_TOKEN: randomUUID() };
+  const env = { ...agent_env, ...send, ...read };
+  for (const [role, allowed] of [["core", send], ["reconciler", read], ["agent", {}]] as const) {
+    const role_env = build_role_env(role, env);
+    assert.deepEqual(Object.fromEntries(Object.entries(role_env).filter(([key]) => key.startsWith("HRAFN_SIM_"))), allowed);
+  }
+  const core = parse_role_config("core", env);
+  assert.equal(core.kind, "ok");
+  assert.equal(core.value.kind, "core");
+  assert.equal(core.value.HRAFN_SIM_SEND_PORT, 8767);
+  assert.equal(core.value.HRAFN_SIM_FAULT, "normal");
+  const reconciler = parse_role_config("reconciler", env);
+  assert.equal(reconciler.kind, "ok");
+  assert.equal(reconciler.value.kind, "reconciler");
+  assert.equal(reconciler.value.HRAFN_SIM_READ_PORT, 8767);
+  assert.equal(reconciler.value.HRAFN_DB_PATH, env.HRAFN_DB_PATH);
+  const agent = parse_role_config("agent", env);
+  assert.deepEqual(agent, parse_role_config("agent", agent_env));
+
+  const partial = parse_role_config("core", {
+    ...env, HRAFN_SIM_FAULT: "partial_fill", HRAFN_SIM_FILL_QUANTITIES: "0.00000000000000000001,1.25",
+  });
+  assert.equal(partial.kind, "ok");
+  assert.equal(partial.value.kind, "core");
+  assert.equal(partial.value.HRAFN_SIM_FILL_QUANTITIES, "0.00000000000000000001,1.25");
+  const cases: readonly [Role, NodeJS.ProcessEnv, string, string][] = [
+    ["core", { ...send, HRAFN_SIM_SEND_PORT: "" }, "HRAFN_SIM_SEND_PORT", "missing"],
+    ["core", { ...send, HRAFN_SIM_SEND_TOKEN: "" }, "HRAFN_SIM_SEND_TOKEN", "missing"],
+    ["reconciler", { ...read, HRAFN_SIM_READ_PORT: "" }, "HRAFN_SIM_READ_PORT", "missing"],
+    ["reconciler", { ...read, HRAFN_SIM_READ_TOKEN: "" }, "HRAFN_SIM_READ_TOKEN", "missing"],
+    ["reconciler", { ...read, HRAFN_SIM_READ_PORT: "65536" }, "HRAFN_SIM_READ_PORT", "invalid"],
+    ["core", { ...send, HRAFN_SIM_SEND_TOKEN: "malformed" }, "HRAFN_SIM_SEND_TOKEN", "invalid"],
+    ["core", { HRAFN_SIM_FAULT: "drop_reply" }, "HRAFN_SIM_SEND_PORT", "missing"],
+    ["core", { ...send, HRAFN_SIM_FAULT: "fail_protection" }, "HRAFN_SIM_FILL_QUANTITIES", "missing"],
+    ["core", { ...send, HRAFN_SIM_FAULT: "partial_fill", HRAFN_SIM_FILL_QUANTITIES: "1,0" },
+      "HRAFN_SIM_FILL_QUANTITIES", "invalid"],
+  ];
+  for (const [role, value, field, reason] of cases) {
+    assert.deepEqual(parse_role_config(role, value), {
+      kind: "error", error: { path: [field], reason: `${reason} configuration` },
+    });
+  }
+});
+
 test("role config rejects missing partners and malformed settings with field-only diagnostics", () => {
   const cases: readonly [Role, NodeJS.ProcessEnv, string, string][] = [
     ["agent", { ANTHROPIC_API_KEY: "" }, "ANTHROPIC_API_KEY", "missing"],
@@ -204,7 +258,7 @@ test("role config rejects missing partners and malformed settings with field-onl
     kind: "ok", value: { kind: "agent", ANTHROPIC_API_KEY: agent_env.ANTHROPIC_API_KEY, LLM_MODEL: agent_env.LLM_MODEL },
   });
   assert.deepEqual(parse_role_config("reconciler", core_env), {
-    kind: "ok", value: { kind: "reconciler", ...shared_exchange_env },
+    kind: "ok", value: { kind: "reconciler", HRAFN_DB_PATH: runtime_env.HRAFN_DB_PATH, ...shared_exchange_env },
   });
 });
 
@@ -233,7 +287,8 @@ test("independent role processes receive only the allowlisted environment", () =
        const env_matches = isDeepStrictEqual(env, expected_env);
        const config_matches = config.kind === "ok" && (role === "core"
          ? config.value.kind === role : isDeepStrictEqual(config.value, { kind: role, ...expected_env,
-           ...(role === "agent" && { TOOL_RUNTIME_PORT: Number(expected_env.TOOL_RUNTIME_PORT) }) }));
+           ...(role === "agent" && { TOOL_RUNTIME_PORT: Number(expected_env.TOOL_RUNTIME_PORT) }),
+           ...(role === "reconciler" && { HRAFN_SIM_READ_PORT: Number(expected_env.HRAFN_SIM_READ_PORT) }) }));
        process.stdout.write(JSON.stringify({ env_matches, config_matches }));`, role,
     ], {
       env: { ...env, NODE_V8_COVERAGE: undefined },
@@ -257,7 +312,7 @@ const launcher_env = {
 function create_assembled_project_for_tests(t: TestContext, roles: readonly Role[] = probe_roles): string {
   const project = create_bootstrap_directory_for_tests(t);
   const bootstrap = join(project, "src/bootstrap");
-  for (const adapter of ["http", "telegram"]) {
+  for (const adapter of ["exchanges/simulator", "http", "telegram"]) {
     cpSync(fileURLToPath(new URL(`../../src/adapters/${adapter}/protocol.ts`, import.meta.url)),
       join(project, `src/adapters/${adapter}/protocol.ts`));
   }

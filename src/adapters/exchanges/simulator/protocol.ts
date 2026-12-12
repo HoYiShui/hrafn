@@ -1,0 +1,65 @@
+import { z } from "zod";
+
+export const simulator_host = "127.0.0.1";
+export const simulator_port = z.int().min(1).max(65_535);
+export const simulator_token = z.uuid();
+export const simulator_fault = z.enum([
+  "normal", "drop_reply", "defer_acceptance", "hide_filled_history", "partial_fill", "fail_protection",
+]);
+
+export const order_ref = z.strictObject({
+  account_id: z.string().regex(/^sim-[a-z0-9-]{1,64}$/),
+  client_order_id: z.string().regex(/^synthetic-[a-z0-9-]{1,64}$/),
+});
+export type SimOrderRef = z.infer<typeof order_ref>;
+
+const decimal = z.string().refine(value => /^\d{1,80}(?:\.\d{1,80})?$/.test(value), { abort: true });
+const positive_decimal = decimal.refine(value => /[1-9]/.test(value));
+export const simulator_fill_quantities = z.tuple([positive_decimal, positive_decimal]);
+
+function quantity_units(value: string): bigint {
+  const [whole, fraction = ""] = value.split(".");
+  return BigInt(`${whole}${fraction.padEnd(80, "0")}`);
+}
+
+const submit_base = order_ref.extend({ quantity: positive_decimal });
+export const submission = z.discriminatedUnion("fault", [
+  submit_base.extend({ fault: simulator_fault.exclude(["partial_fill", "fail_protection"]) }),
+  submit_base.extend({
+    fault: simulator_fault.extract(["partial_fill", "fail_protection"]),
+    fill_quantities: simulator_fill_quantities,
+  }),
+]).refine(value => !("fill_quantities" in value) ||
+  quantity_units(value.fill_quantities[0]) + quantity_units(value.fill_quantities[1]) < quantity_units(value.quantity));
+export type Submission = z.infer<typeof submission>;
+
+const timestamp = z.int().nonnegative();
+const id = z.int().positive();
+const order = order_ref.extend({
+  order_id: id,
+  accepted_at_ms: timestamp,
+  status: z.enum(["open", "partially_filled", "filled"]),
+  quantity: positive_decimal,
+  cumulative_filled: decimal,
+  remaining_quantity: decimal,
+  protection: z.enum(["not_requested", "failed"]),
+});
+const fill = z.strictObject({
+  fill_id: z.string(),
+  quantity: positive_decimal,
+  price: positive_decimal,
+  executed_at_ms: timestamp,
+});
+
+export const submission_reply = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("pending") }),
+  z.strictObject({ kind: z.literal("accepted"), order_id: id, duplicate: z.boolean() }),
+]);
+
+export const history = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("unknown"), observed_at_ms: timestamp }),
+  z.strictObject({
+    kind: z.literal("found"), observed_at_ms: timestamp, visible_at_ms: timestamp, order, fills: z.array(fill),
+  }),
+]);
+export type History = z.infer<typeof history>;
