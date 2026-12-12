@@ -12,6 +12,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { reserve_port_for_tests, wait_for_for_tests } from "../../../tests/scenarios/core-fixture.ts";
 import { verify_session } from "./session.mjs";
+import { verify_session_conversation } from "./session-conversation.mjs";
 
 const root = resolve(import.meta.dirname, "../../..");
 const mode = process.argv[2] ?? "all";
@@ -171,10 +172,31 @@ async function run_cli(args, { env, input = "", exit = 0, code, hint, private_va
     delete error.error.hint;
   }
   assert.deepEqual(error, { schema_version: 1, error: { code } });
+  return result.status;
 }
 
-async function verify_core(dir, { drive = false, drive_session = false, pin = false } = {}) {
+async function wait_ready(proc, kind) {
+  const deadline = AbortSignal.any([shutdown.signal, AbortSignal.timeout(7_000)]);
+  while (!proc.stdout.includes(`"kind":"${kind}"`)) {
+    assert.equal(proc.child.exitCode, null);
+    assert.equal(proc.child.signalCode, null);
+    await delay(20, undefined, { signal: deadline });
+  }
+}
+
+async function assert_port_closed(port) {
+  await new Promise((resolve, reject) => {
+    const socket = createConnection({ host: "127.0.0.1", port });
+    socket.on("error", (error) => error.code === "ECONNREFUSED" ? resolve() : reject(error));
+    socket.on("connect", () => { socket.destroy(); reject(new Error("loopback port still open")); });
+    socket.setTimeout(1000, () => { socket.destroy(); reject(new Error("loopback port probe timed out")); });
+  });
+}
+
+async function verify_core(dir, { drive = false, drive_session = false, conversation = false, pin = false } = {}) {
   const port = await reserve_port_for_tests();
+  const tool_port = conversation ? await reserve_port_for_tests() : undefined;
+  assert.notEqual(tool_port, port);
   const db = join(dir, "isolated.sqlite");
   const token = randomUUID();
   const wrong_token = randomUUID();
@@ -182,21 +204,14 @@ async function verify_core(dir, { drive = false, drive_session = false, pin = fa
   const changed_body = randomUUID();
   const request_id = randomUUID();
   const session_request_id = randomUUID();
-  const env = {
-    HOME: dir, TMPDIR: tmp, TSX_DISABLE_CACHE: "1",
-    HRAFN_DB_PATH: db, API_PORT: String(port), API_AUTH_TOKEN: token,
-  };
+  const local_env = { HOME: dir, TMPDIR: tmp, TSX_DISABLE_CACHE: "1", HRAFN_DB_PATH: db };
+  const tools = conversation ? { TOOL_RUNTIME_PORT: String(tool_port), TOOL_RUNTIME_TOKEN: randomUUID() } : {};
+  const env = { ...local_env, ...tools, API_PORT: String(port), API_AUTH_TOKEN: token };
   let running;
 
   async function start_core() {
-    const proc = start_process(["src/bootstrap/main.ts", "--roles=core"], { env });
-    running = proc;
-    const ready_deadline = AbortSignal.any([shutdown.signal, AbortSignal.timeout(7000)]);
-    while (!proc.stdout.includes('"kind":"core_ready"')) {
-      assert.equal(proc.child.exitCode, null);
-      assert.equal(proc.child.signalCode, null);
-      await delay(20, undefined, { signal: ready_deadline });
-    }
+    running = start_process(["src/bootstrap/main.ts", "--roles=core"], { env });
+    await wait_ready(running, "core_ready");
   }
 
   async function stop_core() {
@@ -212,8 +227,9 @@ async function verify_core(dir, { drive = false, drive_session = false, pin = fa
   }
 
   const private_values = [token, wrong_token, body, changed_body, request_id, session_request_id, db];
+  if (conversation) private_values.push(tools.TOOL_RUNTIME_TOKEN);
   const cli = (args, { auth = token, ...options } = {}) => run_cli(args, {
-    env: { ...env, API_AUTH_TOKEN: auth }, private_values, ...options,
+    env: { ...local_env, API_PORT: String(port), API_AUTH_TOKEN: auth }, private_values, ...options,
   });
 
   const health = {
@@ -229,6 +245,12 @@ async function verify_core(dir, { drive = false, drive_session = false, pin = fa
     if (drive_session) {
       await verify_session(cli, db);
       return;
+    }
+    if (conversation) {
+      const start_agent = (model_env) => start_process(["src/bootstrap/main.ts", "--roles=agent"], {
+        env: { ...local_env, ...tools, ...model_env },
+      });
+      return await verify_session_conversation({ cli, db_path: db, start_agent, wait_ready, assert_port_closed, signal: shutdown.signal });
     }
     if (drive || pin) {
       await cli(["health-pin", "--request-id", randomUUID(), "--revision", "0", "--enabled", "true", "--chat-id=-123"],
@@ -308,7 +330,7 @@ async function verify_core(dir, { drive = false, drive_session = false, pin = fa
     assert.deepEqual(await cli(receipt), expected);
     await cli(["receipt", ...session_id_args], not_found);
     await cli(["result", ...session_id_args, ...scope], not_found);
-    console.log("send receipt scope=session exit=0 cross_scope_reuse_exit=10 wrong_scope_exit=9 result_for_session_text_exit=9");
+    console.log("send receipt scope=session exit=0 cross_scope_reuse_exit=10 wrong_scope_exit=9 result_for_unclaimed_session_text_exit=9");
 
     const facts = ["facts", session_ref];
     const expected_facts = {
@@ -336,13 +358,18 @@ async function verify_core(dir, { drive = false, drive_session = false, pin = fa
     console.log("receipt exit=0 before_send_exit=9 after_stop_exit=11 restart=same");
     console.log("result exit=0 state=pending wrong_token_exit=8 missing_exit=9 after_stop_exit=11 restart=same");
   } finally {
-    await stop_core();
-    await new Promise((resolve, reject) => {
-      const socket = createConnection({ host: "127.0.0.1", port });
-      socket.on("error", (error) => error.code === "ECONNREFUSED" ? resolve() : reject(error));
-      socket.on("connect", () => { socket.destroy(); reject(new Error("core port still open")); });
-      socket.setTimeout(1000, () => { socket.destroy(); reject(new Error("core port probe timed out")); });
-    });
+    try {
+      await stop_core();
+    } finally {
+      try {
+        await assert_port_closed(port);
+      } finally {
+        if (conversation) {
+          await assert_port_closed(tool_port);
+          console.log("session-conversation tools_closed=ok");
+        }
+      }
+    }
     console.log("core stopped=ok loopback_closed=ok");
   }
 }
@@ -431,8 +458,8 @@ const replays = [
     expected: mark_tests, timeout_ms: 25_000 },
 ];
 
-if (process.argv.length > 3 || !["all", "doctor", "inspect", "health-pin", "session"].includes(mode)) {
-  console.error("用法：verify [all|doctor|inspect|health-pin|session]");
+if (process.argv.length > 3 || !["all", "doctor", "inspect", "health-pin", "session", "session-conversation"].includes(mode)) {
+  console.error("用法：verify [all|doctor|inspect|health-pin|session|session-conversation]");
   process.exit(2);
 }
 
@@ -443,12 +470,27 @@ const tmp = join(dir, "tmp");
 let stage = mode === "all" ? "core" : mode;
 try {
   mkdirSync(tmp);
-  await verify_core(dir, { drive: mode === "all", drive_session: mode === "session", pin: mode === "health-pin" });
+  let conversation = await verify_core(dir, { drive: mode === "all", drive_session: mode === "session",
+    conversation: mode === "session-conversation", pin: mode === "health-pin" });
   if (mode === "all") {
     stage = "session";
     const session_dir = join(dir, "session");
     mkdirSync(session_dir);
     await verify_core(session_dir, { drive_session: true });
+    stage = "session-conversation";
+    const conversation_dir = join(dir, "session-conversation");
+    mkdirSync(conversation_dir);
+    conversation = await verify_core(conversation_dir, { conversation: true });
+  }
+  if (mode === "session-conversation" || mode === "all") {
+    assert.deepEqual(conversation, {
+      unclaimed_exits: [9, 9], wrong_scope_exits: [9, 9], conflict_exits: [10, 10],
+      admitted: "pending", reply: "reply", delivery: "available", failed: "failed",
+      wrong_session: "not_finishable", finish_replay: "finished", recovered: "no_reply",
+      evidence_retained: 1, model_requests: 3, model_calls: 3, inputs: 2, replies: 1, first_replies: 1,
+      orders: 0, order_attempts: 0,
+    });
+    console.log(`session-conversation ${Object.entries(conversation).map(([key, value]) => `${key}=${value}`).join(" ")}`);
   }
   if (mode === "all") {
     stage = "mark-at-cli";
@@ -461,7 +503,7 @@ try {
   }
 } catch (error) {
   if (!shutdown.signal.aborted) {
-    const location = /^\s+at .*\/(verify|session\.mjs):(\d+):\d+\)?$/m.exec(error?.stack ?? "");
+    const location = /^\s+at .*\/(verify|session(?:-conversation)?\.mjs):(\d+):\d+\)?$/m.exec(error?.stack ?? "");
     console.error(`阶段失败：${stage}${location ? `（${location[1]} 第 ${location[2]} 行）` : ""}`);
     process.exitCode = 1;
   }
