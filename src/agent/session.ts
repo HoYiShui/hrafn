@@ -26,6 +26,9 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
       AND json_extract(c.state_json,'$.active_input_ref')=? ORDER BY c.sequence`).all(claim.run_ref, active);
   for (const row of previous) {
     const { content, tools } = parse_session_reply(String(row.response_json));
+    // The host completes text-only replies internally. If the input is still active,
+    // regenerate from the current snapshot without replaying the rejected draft or receipt.
+    if (!content.some(block => block.type === "tool_use")) continue;
     const refs = z.array(z.object({ tool_use_id: z.string(), tool_call_ref: z.uuid() })).parse(JSON.parse(String(row.tool_call_refs_json)));
     const results = tools.map((tool, index) => {
       const ref = refs[index];

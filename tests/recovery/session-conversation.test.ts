@@ -345,6 +345,108 @@ test("Telegram Topic reports only the failed input of a paused Session Run acros
   assert.deepEqual(batches.slice(3), [["second Topic text"]]);
 });
 
+test("Session regenerates a rejected text reply with current evidence and paired tool results", async t => {
+  const request = z.object({ messages: z.array(z.object({ role: z.string(), content: z.union([
+    z.string(), z.array(z.looseObject({ type: z.string(), id: z.string().optional(), tool_use_id: z.string().optional() })),
+  ]) })) });
+  const snapshot = z.object({ basis: z.object({ evidence_ref: z.uuid().nullable() }),
+    context: z.object({ records: z.array(z.object({ record_ref: z.uuid(), content_json: z.string() })) }) });
+  const signed = { type: "thinking", thinking: "checking the original input", signature: " +abc==\n" };
+  const redacted = { type: "redacted_thinking", data: " +xyz==\n" };
+  const explicit = [signed, redacted, tool("record_evidence", evidence, "save-evidence"),
+    tool("build_session_context", { source: { record_ref: randomUUID(), revision: 1 } }, "missing-source"),
+    tool("record_input_processing", { kind: "done", basis: "Reviewed the original input",
+      outcome: { kind: "reply", reply: { content: "已复核原始输入。" } } }, "final_reply")];
+  const stale_reply = "没有更新的材料。";
+  const stale_signature = "stale-draft-signature";
+  const new_claim = "补充材料称买盘回升";
+  const current_reply = "补充材料称买盘回升，目前尚未核实。";
+  const protocol_errors: string[][] = [];
+  let pending_stale: ServerResponse | undefined;
+  const app = await setup_for_tests(t, (body, res) => {
+    const { messages } = request.parse(JSON.parse(body));
+    const unpaired = messages.flatMap(({ role, content }, index) => {
+      if (role !== "user" || typeof content === "string") return [];
+      const prior = messages[index - 1];
+      const calls = prior?.role === "assistant" && Array.isArray(prior.content) ? prior.content : [];
+      return content.filter(result => result.type === "tool_result"
+        && !calls.some(call => call.type === "tool_use" && call.id === result.tool_use_id))
+        .map(result => String(result.tool_use_id));
+    });
+    if (unpaired.length) {
+      protocol_errors.push(unpaired);
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error",
+        message: `tool_result has no preceding tool_use: ${unpaired.join(", ")}` } }));
+      return;
+    }
+    if (app.requests.length === 1) return answer(res, explicit);
+    if (app.requests.length === 2) { pending_stale = res; return; }
+    if (app.requests.length === 3) return; // Leave a request in flight across the agent restart.
+    answer(res, [text(current_reply)]);
+  });
+  const session = await app.create("Current evidence");
+  const input = "review-current-evidence";
+  const { event_ref, scope_ref } = await app.send(session, input);
+  const agent = await app.start_agent();
+  await wait_for_for_tests(() => !!pending_stale);
+  const saved_requests = () => app.db.prepare(`SELECT m.request_json,m.response_json FROM model_calls m
+    JOIN agent_steps s ON s.id=m.step_id ORDER BY s.step_index`).all();
+  const read_snapshot = (body: string) => snapshot.parse(JSON.parse(z.string().parse(request.parse(JSON.parse(body)).messages[0]?.content)));
+  const previous = read_snapshot(z.string().parse(app.requests[1]));
+  const prior_evidence = z.uuid().parse(previous.basis.evidence_ref);
+  const saved = await app.post(session, { kind: "record_evidence", args: { ...evidence, content: { ...evidence.content, claim: new_claim } } });
+  assert.equal(saved.state, "recorded");
+  assert.ok(pending_stale);
+  answer(pending_stale, [{ ...signed, signature: stale_signature }, text(stale_reply)], "end_turn");
+
+  await wait_for_for_tests(() => app.requests.length >= 3);
+  const stored = saved_requests();
+  assert.deepEqual(stored.map(row => JSON.parse(z.string().parse(row.request_json))),
+    app.requests.slice(0, 3).map(body => JSON.parse(body)));
+  assert.ok(String(stored[1]?.response_json).includes(stale_signature));
+  const receipts = () => app.db.prepare(`SELECT t.id,t.tool_name,t.status,t.result_json,t.error_json
+    FROM tool_calls t JOIN agent_steps s ON s.id=t.step_id WHERE t.input_id=? ORDER BY s.step_index,t.rowid`).all(event_ref);
+  const original = receipts();
+  assert.deepEqual(original.map(row => [row.tool_name, row.status]), [
+    ["record_evidence", "succeeded"], ["build_session_context", "failed"],
+    ["record_input_processing", "failed"], ["record_input_processing", "failed"],
+  ]);
+  assert.deepEqual(JSON.parse(z.string().parse(original[2]?.error_json)), { kind: "rejected", reason: "invalid_reference" });
+  assert.deepEqual(JSON.parse(z.string().parse(original[3]?.error_json)), { kind: "rejected", reason: "item_not_applicable" });
+  if (protocol_errors.length) await wait_for_for_tests(() => !!app.db.prepare("SELECT 1 FROM agent_runs WHERE status='failed'").get());
+  assert.deepEqual(protocol_errors, [], "local upstream rejected unpaired tool results");
+  assert.equal((await app.result(session, input)).state, "pending");
+  const replies = () => app.db.prepare(`SELECT json_extract(content_json,'$.text') text FROM outbox_messages
+    WHERE scope_id=? AND dedupe_key=?`).all(scope_ref, `http:reply:${event_ref}`).map(row => row.text);
+  assert.deepEqual(replies(), []);
+
+  const regenerated = z.string().parse(app.requests[2]);
+  const current = read_snapshot(regenerated);
+  assert.notEqual(current.basis.evidence_ref, prior_evidence);
+  assert.equal(current.basis.evidence_ref, saved.record_ref);
+  assert.equal(current.context.records.find(record => record.record_ref === saved.record_ref)?.content_json.includes(new_claim), true);
+  assert.ok(!regenerated.includes(stale_reply) && !regenerated.includes(stale_signature));
+  assert.deepEqual(request.parse(JSON.parse(regenerated)).messages.slice(1), [
+    { role: "assistant", content: explicit },
+    { role: "user", content: [
+      { type: "tool_result", tool_use_id: "save-evidence", content: original[0]?.result_json },
+      { type: "tool_result", tool_use_id: "missing-source", content: original[1]?.error_json, is_error: true },
+      { type: "tool_result", tool_use_id: "final_reply", content: original[2]?.error_json, is_error: true },
+    ] },
+  ]);
+
+  agent.child.kill("SIGTERM");
+  assert.equal((await agent.finished).status, 0);
+  await app.start_agent();
+  await wait_for_for_tests(() => app.state(input) === "processed", 12000);
+  assert.deepEqual(app.requests.slice(2), [regenerated, regenerated]);
+  assert.deepEqual(saved_requests().map(row => row.request_json), stored.map(row => row.request_json));
+  assert.deepEqual(receipts().slice(0, original.length), original);
+  assert.equal((await app.result(session, input)).text, current_reply);
+  assert.deepEqual(replies(), [current_reply]);
+});
+
 for (const truncated of [true, false]) {
   test(`Session ${truncated ? "truncation runs no tools" : "keeps evidence after a failed continuation"} and accepts later text`, async t => {
     const signed = { type: "thinking", thinking: "", signature: " +abc==\n" };
