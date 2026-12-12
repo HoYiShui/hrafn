@@ -1,10 +1,11 @@
+import { isAbsolute } from "node:path";
 import { z } from "zod";
+import { api_port, api_token, loopback } from "../adapters/http/protocol.js";
 import type { ParseError, Result } from "../contracts/protocols.js";
 import type { Role } from "./options.js";
 
 const nonblank = z.string().refine((value) => value.trim().length > 0);
 const http_url = z.url({ protocol: /^https?$/ });
-const port = z.string().regex(/^[0-9]+$/).transform(Number).pipe(z.int().min(1).max(65535));
 const user_id = z.string().regex(/^[1-9][0-9]*$/);
 const chat_id = z.string().regex(/^-?[1-9][0-9]*$/);
 const id_list = z.string().transform((value) => value.split(",").map((id) => id.trim()));
@@ -39,9 +40,10 @@ function require_config_group(
 const schemas = {
   core: z.object({
     kind: z.literal("core"),
-    API_HOST: nonblank.default("127.0.0.1"),
-    API_PORT: port.default(8000),
-    API_AUTH_TOKEN: nonblank.optional(),
+    HRAFN_DB_PATH: nonblank.refine((path) => isAbsolute(path) && !path.includes("\0")).optional(),
+    API_HOST: z.literal(loopback).default(loopback),
+    API_PORT: api_port.default(8000),
+    API_AUTH_TOKEN: api_token.optional(),
     DISPLAY_TZ: z.string().refine(is_display_time_zone).default("Asia/Shanghai"),
     TELEGRAM_BOT_TOKEN: nonblank.optional(),
     TELEGRAM_ALLOWED_USER_IDS: id_list.pipe(z.tuple([user_id], user_id)).optional(),

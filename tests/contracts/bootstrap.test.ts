@@ -35,6 +35,7 @@ const shared_exchange_env = {
 };
 const core_env = {
   ...shared_exchange_env,
+  HRAFN_DB_PATH: "/synthetic/isolated.sqlite",
   API_HOST: "127.0.0.1",
   API_PORT: "8765",
   API_AUTH_TOKEN: "synthetic-api-token",
@@ -100,20 +101,20 @@ function run_bootstrap_for_tests(args: string[], cwd: string, env: NodeJS.Proces
   ], { cwd, env, encoding: "utf8", timeout: 5000 });
 }
 
-test("CLI help succeeds and describes the skeleton without creating files", (t) => {
+test("CLI help succeeds and describes core startup without creating files", (t) => {
   const directory = create_bootstrap_directory_for_tests(t);
   const result = run_bootstrap_for_tests(["--help"], directory);
   assert.ifError(result.error);
   assert.equal(result.status, 0);
   assert.match(result.stdout, /Usage:/);
-  assert.match(result.stdout, /skeleton: services are not implemented/);
+  assert.match(result.stdout, /Starts core/);
   assert.equal(result.stderr, "");
   assert.deepEqual(readdirSync(directory), []);
 });
 
-test("CLI rejects every valid selection before starting any role or creating a database", (t) => {
+test("CLI rejects unassembled selections before starting any role or creating a database", (t) => {
   const directory = create_bootstrap_directory_for_tests(t);
-  for (const selection of selections) {
+  for (const selection of selections.filter((selection) => selection !== "core")) {
     const result = run_bootstrap_for_tests([`--roles=${selection}`], directory, full_env);
     assert.ifError(result.error);
     assert.equal(result.status, 1);
@@ -246,6 +247,8 @@ function create_assembled_project_for_tests(t: TestContext, roles: readonly Role
   copyFileSync(fileURLToPath(new URL("../../package.json", import.meta.url)), join(project, "package.json"));
   symlinkSync(fileURLToPath(new URL("../../node_modules", import.meta.url)), join(project, "node_modules"), "dir");
   cpSync(fileURLToPath(new URL("../../src/bootstrap", import.meta.url)), bootstrap, { recursive: true });
+  cpSync(fileURLToPath(new URL("../../src/adapters/http/protocol.ts", import.meta.url)),
+    join(project, "src/adapters/http/protocol.ts"));
   writeFileSync(join(bootstrap, "assembled.ts"), `export const assembled_roles = new Set(${JSON.stringify(roles)});`);
   for (const role of roles) {
     writeFileSync(join(bootstrap, `${role}.ts`), `
@@ -353,6 +356,7 @@ test("pnpm dev rejects the whole selection before spawning roles if a later role
 test("CLI redacts invalid arguments and rejects missing config before opening SQLite or the network", (t) => {
   const directory = create_bootstrap_directory_for_tests(t);
   const cases: readonly [string, NodeJS.ProcessEnv, string][] = [
+    ["--roles=core", {}, "core: HRAFN_DB_PATH: missing configuration"],
     ["--roles=agent,synthetic-private-argument", full_env, "roles: expected a list of known roles"],
     ["--roles=agent,core", { API_AUTH_TOKEN: core_env.API_AUTH_TOKEN }, "agent: ANTHROPIC_API_KEY: missing configuration"],
     ["--roles=core,agent", { ...agent_env, TELEGRAM_BOT_TOKEN: core_env.TELEGRAM_BOT_TOKEN },

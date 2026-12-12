@@ -1,0 +1,104 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
+import { join, resolve } from "node:path";
+import type { TestContext } from "node:test";
+import { randomUUID } from "node:crypto";
+
+const root = resolve(import.meta.dirname, "../..");
+
+export async function reserve_port_for_tests(): Promise<number> {
+  const server = createServer();
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  server.close();
+  await once(server, "close");
+  return address.port;
+}
+
+export function run_entry_for_tests(entry: string, args: string[], env: NodeJS.ProcessEnv, input = "") {
+  const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", "--import", "tsx", entry, ...args], {
+    cwd: root, env: { ...env, NODE_V8_COVERAGE: undefined }, stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdin.on("error", () => {});
+  child.stdin.end(input);
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+  const finished = new Promise<{ status: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>(
+    (resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", (status, signal) => resolve({ status, signal, stdout, stderr }));
+    },
+  );
+  return { child, finished, get stdout() { return stdout; } };
+}
+
+export async function create_core_fixture_for_tests(t: TestContext) {
+  const dir = mkdtempSync(join(import.meta.dirname, ".core-"));
+  const token = randomUUID();
+  const db = join(dir, "isolated.sqlite");
+  const port = await reserve_port_for_tests();
+  const env = { HRAFN_DB_PATH: db, API_AUTH_TOKEN: token, API_PORT: String(port), HOME: dir };
+  const children = new Set<ReturnType<typeof run_entry_for_tests>>();
+  t.after(async () => {
+    for (const proc of children) proc.child.kill("SIGTERM");
+    const kill = setTimeout(() => {
+      for (const proc of children) proc.child.kill("SIGKILL");
+    }, 4000);
+    await Promise.allSettled([...children].map((proc) => proc.finished));
+    clearTimeout(kill);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function launch(extra: NodeJS.ProcessEnv = {}) {
+    const proc = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=core"], { ...env, ...extra });
+    children.add(proc);
+    void proc.finished.finally(() => children.delete(proc));
+    return proc;
+  }
+
+  async function start(extra: NodeJS.ProcessEnv = {}) {
+    const proc = launch(extra);
+    await wait_for_for_tests(() => proc.stdout.includes('"kind":"core_ready"'), 7000);
+    return proc;
+  }
+
+  function api(path: string, options: { method?: string; body?: object; id?: string; authorized?: boolean } = {}) {
+    const { method = "GET", body, id, authorized = true } = options;
+    return fetch(`http://127.0.0.1:${port}${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${authorized ? token : "invalid"}`,
+        ...(id && { "Idempotency-Key": id }),
+        ...(body && { "Content-Type": "application/json" }),
+      },
+      ...(body && { body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(6000),
+    });
+  }
+
+  function cli(args: string[], input = "", extra: NodeJS.ProcessEnv = {}) {
+    const proc = run_entry_for_tests("src/cli/main.ts", args, { ...env, ...extra }, input);
+    children.add(proc);
+    return proc.finished.then((result) => {
+      children.delete(proc);
+      assert.ok(!(result.stdout + result.stderr).includes(token));
+      return result;
+    });
+  }
+  return { db, token, port, launch, start, api, cli };
+}
+
+export async function wait_for_for_tests(test: () => boolean, deadline_ms = 5000): Promise<void> {
+  const deadline = performance.now() + deadline_ms;
+  while (!test()) {
+    assert.ok(performance.now() < deadline, "condition did not become true before the deadline");
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+  }
+}

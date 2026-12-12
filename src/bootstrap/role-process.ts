@@ -1,3 +1,4 @@
+import { assembled_roles } from "./assembled.js";
 import { parse_role_config, type RoleConfig } from "./config.js";
 import { parse_bootstrap_options } from "./options.js";
 
@@ -32,6 +33,18 @@ if (options.kind === "error" || options.value.kind !== "roles" || options.value.
     process.stderr.write(`${role}: ${[...config.error.path, config.error.reason].join(": ")}\n`);
     process.exitCode = 1;
   } else {
-    await start_role(config.value);
+    if (!assembled_roles.has(role)) {
+      process.stderr.write(`bootstrap not implemented: ${role}\n`);
+      process.exitCode = 1;
+    } else {
+      try {
+        await start_role(config.value);
+      } catch {
+        process.stderr.write(`${role}: service unavailable\n`);
+        process.exitCode = 1;
+      } finally {
+        if (process.connected) process.disconnect();
+      }
+    }
   }
 }
