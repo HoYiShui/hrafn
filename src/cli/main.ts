@@ -29,9 +29,10 @@ const errors = {
 };
 
 function write_error(kind: keyof typeof errors): number {
-  const { code, exit } = errors[kind];
-  process.stderr.write(`${JSON.stringify({ schema_version: 1, error: { code } })}\n`);
-  return exit;
+  const error = errors[kind];
+  const hint = "hint" in error ? error.hint : undefined;
+  process.stderr.write(`${JSON.stringify({ schema_version: 1, error: { code: error.code, hint } })}\n`);
+  return error.exit;
 }
 
 function parse_inspect_options(args: string[]): InspectOptions | undefined {
