@@ -144,6 +144,66 @@ for (const follower of [false, true]) {
   });
 }
 
+test("Session recovery keeps an ordinary input_not_eligible receipt distinct from a revoked registration", t => {
+  const app = setup_for_tests(t);
+  const a = app.send(first, "ineligible disposition");
+  const claim = app.claim();
+  const batch = app.reply(claim, [disposition]);
+  const request = app.register(claim, batch, 0);
+  const rejection = { kind: "rejected", reason: "input_not_eligible" };
+  app.db.prepare("UPDATE tool_calls SET status='failed',error_json=?,finished_at=created_at WHERE id=?")
+    .run(JSON.stringify(rejection), request.host.tool_call_ref);
+  const grant = app.access(claim, app.channels([first]));
+  assert.equal(grant.allowed, true);
+  assert.deepEqual(grant.receipts.map(receipt => receipt.outcome), [rejection]);
+  assert.equal(app.prepare(claim, grant).kind, "tools");
+  assert.equal(app.complete(claim, batch), "completed");
+  const next = app.prepare(claim);
+  assert.equal(next.kind, "model");
+  assert.equal(next.input.active_input_ref, a);
+  assert.equal(app.result(a)?.state, "pending");
+});
+
+for (const alias of [false, true]) {
+  test(`Session remembers a revoked ${alias ? "alias" : "registration"} across lost denial and renewed access`, t => {
+    const app = setup_for_tests(t);
+    const a = app.send(first, "preserve evidence");
+    const old = app.claim();
+    const unknown = { kind: "unknown", reason: "unavailable" };
+    const evidence = { type: "tool_use", name: "record_evidence", id: "original", input: { kind: "evidence", content: {
+      claim: "unverified report", sources: [{ kind: "current_input" }], event_time: unknown, published_time: unknown,
+      acquired_time: unknown, market: { kind: "not_applicable", reason: "no quote" },
+      verification: { kind: "unverified", limitations: "single report" }, assessments: [], dependents: [],
+    } } };
+    const batch = app.reply(old, [evidence, alias ? { ...evidence, id: "alias" } : read, disposition]);
+    assert.equal(app.commit(app.register(old, batch, 0)).outcome.kind, "accepted");
+    const original = app.db.prepare("SELECT * FROM tool_calls").get();
+    const registered = app.register(old, batch, 1);
+    const denied = app.channels([]);
+    const grant = app.access(old, denied);
+    assert.equal(grant.allowed, false);
+    assert.deepEqual(grant.receipts, []);
+    assert.deepEqual(app.access(old, denied), grant);
+    app.db.prepare("UPDATE agent_runs SET lease_expires_at=? WHERE id=?").run(Date.now(), old.run_ref);
+    const claim = app.claim();
+    const restored = app.channels([first]);
+    const retry = app.access(claim, restored);
+    assert.equal(retry.allowed, false);
+    assert.deepEqual(retry.receipts, []);
+    assert.equal(app.prepare(claim, retry).kind, "blocked");
+    assert.throws(() => app.commit(registered));
+    assert.deepEqual(app.db.prepare("SELECT * FROM tool_calls WHERE id=?").get(original?.id ?? null), original);
+    assert.equal(app.db.prepare("SELECT status FROM tool_calls WHERE id=?").get(registered.host.tool_call_ref)?.status,
+      alias ? "succeeded" : "failed");
+    assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE kind='evidence'").get()?.n, 1);
+    assert.equal(app.withdraw(a, first).reason, "not_withdrawable");
+    const done = app.post({ kind: "finish_text", input_ref: a }, first);
+    assert.equal(done.state, "finished");
+    assert.deepEqual(done.retained_refs, [app.db.prepare("SELECT id FROM context_records WHERE kind='evidence'").get()?.id]);
+    app.assert_stopped();
+  });
+}
+
 test("Session access rechecks the whole saved request before recovering a pending disposition", t => {
   const app = setup_for_tests(t);
   const a = app.send(first, "first input");
