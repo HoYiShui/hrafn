@@ -288,6 +288,63 @@ test("Telegram Session reports model and delivery failures and rechecks a retry 
   assert.equal(app.requests.length, cases.length);
 });
 
+test("Telegram Topic reports only the failed input of a paused Session Run across restart", async t => {
+  const tg = await create_telegram_fixture_for_tests(t);
+  const input_batch = z.object({ inputs: z.array(z.object({ text: z.string(), active: z.boolean() })) });
+  const request = z.object({ messages: z.tuple([z.object({ content: z.string() })]).rest(z.unknown()) });
+  const batches: string[][] = [];
+  const app = await setup_for_tests(t, (body, res) => {
+    const { content } = request.parse(JSON.parse(body)).messages[0];
+    const { inputs } = input_batch.parse(JSON.parse(content));
+    batches.push(inputs.map(input => input.text));
+    if (inputs.find(input => input.active)?.text === "first Topic text") {
+      res.writeHead(503, { "content-type": "application/json" });
+      res.end('{"type":"error","error":{"type":"overloaded_error","message":"synthetic failure"}}');
+      return;
+    }
+    answer(res, [text("follow-up reply")]);
+  }, tg.env);
+  const publish = (id: number, text: string) => tg.updates.push(telegram_message_for_tests(id, text, { thread: topic_id }));
+  publish(1, "/session queue");
+  await wait_for_for_tests(() => tg.messages.size === 1);
+  const session = z.uuid().parse(app.db.prepare("SELECT id FROM trading_sessions").get()?.id);
+  const read_result = async (id: number) => {
+    const res = await app.api(`/v1/results/${chat_id}:${id}?scope=session:${session}&telegram_user_id=${user_id}`);
+    assert.equal(res.status, 200);
+    return z.looseObject({ state: z.string(), event_ref: z.uuid() }).parse(await res.json());
+  };
+  publish(2, "first Topic text");
+  publish(3, "second Topic text");
+  await wait_for_for_tests(() => app.state("2") === "pending" && app.state("3") === "pending");
+  await app.start_agent();
+  const paused = app.db.prepare(`SELECT r.status FROM agent_runs r JOIN inbox_events e ON e.run_id=r.id
+    WHERE e.source_event_id='2' AND EXISTS (SELECT 1 FROM checkpoints f WHERE f.run_id=r.id
+      AND json_extract(f.state_json,'$.kind')='session_input_failed')`);
+  await wait_for_for_tests(() => paused.get()?.status === "queued", 8000);
+  const failure = await read_result(2);
+  const command = `/withdraw ${failure.event_ref}`;
+  assert.equal(failure.state, "failed");
+  assert.ok(String(failure.notice).includes(command));
+  assert.equal((await read_result(3)).state, "pending");
+  assert.deepEqual(batches, Array.from({ length: 3 }, () => ["first Topic text", "second Topic text"]));
+  const notices = () => tg.calls.filter(call => call.method === "sendMessage" && /处理失败|回复失败/.test(String(call.args.text)));
+  await wait_for_for_tests(() => notices().length > 0);
+  assert.deepEqual(notices().map(call => [call.args.text, call.args.message_thread_id]), [[failure.notice, topic_id]]);
+
+  app.core.child.kill("SIGTERM");
+  assert.equal((await app.core.finished).status, 0);
+  await app.start({ ...app.tools, ...tg.env });
+  assert.equal((await read_result(3)).state, "pending");
+  publish(4, command);
+  const replies = () => tg.calls.filter(call => call.method === "sendMessage" && call.args.text === "follow-up reply");
+  await wait_for_for_tests(() => replies().length > 0, 8000);
+  assert.equal((await read_result(2)).state, "no_reply");
+  assert.equal((await read_result(3)).state, "reply");
+  assert.deepEqual(replies().map(call => call.args.message_thread_id), [topic_id]);
+  assert.equal(notices().length, 1);
+  assert.deepEqual(batches.slice(3), [["second Topic text"]]);
+});
+
 for (const truncated of [true, false]) {
   test(`Session ${truncated ? "truncation runs no tools" : "keeps evidence after a failed continuation"} and accepts later text`, async t => {
     const signed = { type: "thinking", thinking: "", signature: " +abc==\n" };
