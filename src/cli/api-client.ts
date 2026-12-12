@@ -5,10 +5,11 @@ import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol
 import { read_grant_confirmation, read_grant_view } from "../contracts/account-read.js";
 import { session_facts } from "../contracts/facts.js";
 
-export const api_commands = z.enum(["send", "receipt", "result", "health", "health-pin", "facts", "account-read"]);
+export const api_commands = z.enum(["session", "send", "receipt", "result", "health", "health-pin", "facts", "account-read"]);
 type ApiCommand = z.infer<typeof api_commands>;
 
 export const api_usage = {
+  session: "session <new|session_ref> [--request-id <id> < command.json]",
   send: "send --request-id <id> [--scope <general|session:id>] < message.txt",
   receipt: "receipt --request-id <id> [--scope <general|session:id>] [--telegram-user <id>]",
   result: "result --request-id <id> [--scope <general|session:id>] [--telegram-user <id>]",
@@ -59,6 +60,15 @@ type ApiError = keyof typeof api_errors | "invalid_arguments";
 const revision_arg = z.string().regex(/^(0|[1-9][0-9]*)$/).transform(Number).pipe(z.int().nonnegative());
 
 function parse_client_options(command: ApiCommand, args: string[]) {
+  if (command === "session") {
+    const [ref, flag, value] = args;
+    if (ref !== "new" && !z.uuid().safeParse(ref).success) return;
+    const path = ref === "new" ? "/v1/sessions" : `/v1/sessions/${ref}`;
+    if (args.length === 1 && ref !== "new") return { kind: command, path, id: "" };
+    const id = request_id.safeParse(value);
+    if (args.length === 3 && flag === "--request-id" && id.success) return { kind: command, path, id: id.data };
+    return;
+  }
   if (command === "facts") {
     const id = z.uuid().safeParse(args[0]);
     if (!id.success || args.length > 2 || (args.length === 2 && args[1] !== "--refresh")) return;
@@ -108,7 +118,7 @@ function parse_client_options(command: ApiCommand, args: string[]) {
   return { kind: command, id: id.data, scope: scope.data, telegram_user: telegram_user.data };
 }
 
-async function read_message(): Promise<string | undefined> {
+async function read_message(json = false): Promise<string | undefined> {
   if (process.stdin.isTTY) return;
   const chunks: Buffer[] = [];
   let size = 0;
@@ -119,6 +129,7 @@ async function read_message(): Promise<string | undefined> {
     chunks.push(data);
   }
   const text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size));
+  if (json) return text;
   if (user_message.safeParse({ text }).success) return JSON.stringify({ text });
 }
 
@@ -148,7 +159,13 @@ export async function run_api_command(command: ApiCommand, args: string[], write
   const url = new URL(`http://${loopback}:${port.data}/v1/health`);
   const headers = new Headers({ Authorization: `Bearer ${token.data}` });
   let body: string | undefined;
-  if (options.kind === "facts") {
+  if (options.kind === "session") {
+    url.pathname = options.path;
+    if (options.id) {
+      try { body = await read_message(true); } catch { return write_error("invalid_arguments"); }
+      if (!body) return write_error("invalid_arguments");
+    }
+  } else if (options.kind === "facts") {
     url.pathname = `/v1/sessions/${options.id}/facts`;
     if (options.refresh) url.searchParams.set("refresh", "1");
   } else if (options.kind === "account-read") {
@@ -189,7 +206,8 @@ export async function run_api_command(command: ApiCommand, args: string[], write
       if ([400, 413, 415].includes(response.status)) return write_error("invalid_arguments");
       return write_error("api_unavailable");
     }
-    const schema = options.kind === "facts" ? session_facts.extend({ schema_version: z.literal(1), session_ref: z.literal(options.id) })
+    const schema = options.kind === "session" ? z.looseObject({ session_ref: z.uuid() })
+      : options.kind === "facts" ? session_facts.extend({ schema_version: z.literal(1), session_ref: z.literal(options.id) })
       : options.kind === "account-read" ? read_grant_view.extend({ schema_version: z.literal(1), account_ref: z.literal(options.id) })
       : options.kind === "health" ? health : options.kind === "health-pin" ? applied_pin
       : options.kind === "result" ? general_result : receipt;

@@ -4,6 +4,8 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { binding_account, demo_account, refuse_session_command, session_confirmation, system_content,
   type SessionConfirmation, type SessionDraft, type SessionInput, type SessionResult } from "../contracts/session.js";
+import { timer_intent } from "../contracts/watch.js";
+import { can_schedule_discussion, discussion_time, schedule_discussion } from "../watch/timer.js";
 import { get_text_barrier } from "../runtime/session-text.js";
 import { apply_binding_decision, binding_intent, get_binding_refusal, get_binding_snapshot, has_binding_account } from "./bindings.js";
 
@@ -11,7 +13,7 @@ const version_intent = z.object({ system_ref: z.uuid(), content: system_content,
   change: z.discriminatedUnion("kind", [z.object({ kind: z.literal("initial") }),
     z.object({ kind: z.literal("upgrade"), previous_version_ref: z.uuid(), completed_episode_refs: z.array(z.uuid()).min(1) })]),
   applicability: z.object({ kind: z.literal("future_episodes") }) });
-const member = z.object({ id: z.uuid(), kind: z.enum(["system_version", "arrangement", "account_bind", "account_unbind"]),
+const member = z.object({ id: z.uuid(), kind: z.enum(["system_version", "arrangement", "account_bind", "account_unbind", "discussion_timer"]),
   account_id: z.string().nullable(), intent_json: z.string(), status: z.string() });
 const view_row = z.object({ proposal_id: z.uuid(), display_json: z.string() });
 
@@ -45,6 +47,13 @@ export function present_session_proposal(db: DatabaseSync, input: SessionInput, 
       items.push({ kind: "arrangement", intent: { ...draft.arrangement, scope: { kind: "session", session_ref } } });
       lines.push(`本次判断　${judgment}`, `资金　${capital}`, `风险　${risk}`);
     }
+  } else if (draft.kind === "discussion_timer") {
+    const { kind, ...intent } = draft;
+    if (!can_schedule_discussion(db, input, intent)) {
+      return refuse_session_command("invalid_timer", "请选择本会话仍暂缓的提案和未来时刻，已有复议请先取消。");
+    }
+    items.push({ kind, intent: { ...intent, system_version_ref: version_ref } });
+    lines.push(`复议暂缓提案 ${intent.proposal_ref}，仅重开讨论。`, intent.purpose, discussion_time(intent));
   } else {
     const account = draft.kind === "account_bind" ? draft.account_ref : db.prepare(`SELECT account_id FROM account_bindings
       WHERE session_id=? AND id=? AND status='active'`).get(session_ref, draft.binding_ref)?.account_id;
@@ -86,7 +95,7 @@ export function present_session_proposal(db: DatabaseSync, input: SessionInput, 
   });
   const approve = session_confirmation.parse(draft.kind === "system_version" || draft.kind === "arrangement"
     ? { kind: "record_system_confirmation", args: { view_ref, decision: "approve", items: members } }
-    : { kind: "record_binding_confirmation", args: { view_ref, decision: "approve", item_refs: members.map(item => item.item_ref) } });
+    : { kind: draft.kind === "discussion_timer" ? "record_timer_confirmation" : "record_binding_confirmation", args: { view_ref, decision: "approve", item_refs: members.map(item => item.item_ref) } });
   lines.push("仅确认本展示全部内容，不授权交易。", `展示 ${view_ref}`);
   const display = { state: "presented", text: lines.join("\n"), approve } as const;
   db.prepare(`INSERT INTO proposal_views (id,proposal_id,session_id,revision,display_json,calculation_basis_json,
@@ -99,7 +108,7 @@ export function present_session_proposal(db: DatabaseSync, input: SessionInput, 
 }
 
 function evaluate_decision(db: DatabaseSync, input: SessionInput, items: Member[], command: SessionConfirmation,
-  decision_ref: string): SessionResult {
+  decision_ref: string, proposal_ref: string): SessionResult {
   const { session_ref } = input;
   if (items.some(item => item.status !== "proposed" && item.status !== "deferred")) {
     const hint = input.channel === "telegram" && command.kind === "record_binding_confirmation"
@@ -108,8 +117,8 @@ function evaluate_decision(db: DatabaseSync, input: SessionInput, items: Member[
   }
   const barrier = get_text_barrier(db, input);
   if (barrier) return barrier;
-  if (command.args.decision === "reject") return { state: "rejected", text: "已拒绝。", decision_ref };
-  if (command.args.decision === "defer") return { state: "deferred", text: "已暂缓，未批准。", decision_ref };
+  if (command.args.decision === "reject") return { state: "rejected", proposal_ref, text: "已拒绝。", decision_ref };
+  if (command.args.decision === "defer") return { state: "deferred", proposal_ref, text: `已暂缓提案 ${proposal_ref}，未批准。复议时间需另行确认。`, decision_ref };
   if (command.kind === "record_system_confirmation") {
     const version = items.find(item => item.kind === "system_version");
     if (!version) return { state: "confirmed", decision_ref, version_ref: null, text: "已记录本次安排，未授权交易。" };
@@ -122,7 +131,16 @@ function evaluate_decision(db: DatabaseSync, input: SessionInput, items: Member[
     return { state: "confirmed", decision_ref, version_ref, text: `已确认系统版本 ${version_ref}，适用于后续轮次，未授权交易。` };
   }
   const item = items[0];
-  if (!item) throw new Error("Missing binding item");
+  if (!item) throw new Error("Missing proposal item");
+  if (command.kind === "record_timer_confirmation") {
+    const intent = timer_intent.extend({ system_version_ref: z.uuid() }).parse(JSON.parse(item.intent_json));
+    if (intent.system_version_ref !== input.version_ref || !can_schedule_discussion(db, input, intent)) {
+      return refuse_session_command("invalid_timer", "时刻、系统版本或暂缓状态已变化，请重新展示。");
+    }
+    const watch_ref = randomUUID();
+    return { state: "scheduled", decision_ref, watch_ref, revision: 1,
+      text: `已确认复议 ${watch_ref}，第 1 版。${discussion_time(intent)}。到期只重开讨论，不批准交易。` };
+  }
   const account = binding_account.parse(item.account_id);
   const intent = binding_intent.parse(JSON.parse(item.intent_json));
   const refusal = get_binding_refusal(db, session_ref, account, intent);
@@ -165,9 +183,10 @@ export function record_session_confirmation(db: DatabaseSync, input: SessionInpu
   if (command.kind === "record_system_confirmation") {
     if (!isDeepStrictEqual(items.map(item => ({ kind: item.kind, item_ref: item.id })), command.args.items)) return invalid;
   } else if (items.length !== 1 || command.args.item_refs[0] !== first.id
-      || (first.kind !== "account_bind" && first.kind !== "account_unbind")) return invalid;
+      || (command.kind === "record_timer_confirmation" ? first.kind !== "discussion_timer"
+        : first.kind !== "account_bind" && first.kind !== "account_unbind")) return invalid;
   const decision_ref = randomUUID();
-  const result = { ...evaluate_decision(db, input, items, command, decision_ref), decision_ref };
+  const result = { ...evaluate_decision(db, input, items, command, decision_ref, proposal_id), decision_ref };
   db.prepare(`INSERT INTO proposal_decisions (id,request_id,view_id,proposal_id,session_id,input_id,action,outcome,
     selection_count,first_selected_item_id,principal_json,result_json,schema_version,created_at)
     SELECT ?,json_array(source,source_event_id),?,?,?,id,?,?,?,?,principal_json,?,1,? FROM inbox_events WHERE id=?`)
@@ -187,6 +206,8 @@ export function record_session_confirmation(db: DatabaseSync, input: SessionInpu
       .run(decision_ref, view_ref, result.state === "closing" ? "executing" : "completed", JSON.stringify(result), item.id);
     if (result.state === "confirmed" && result.version_ref && item.kind === "system_version") {
       apply_system_version(db, input, item, result.version_ref);
+    } else if (result.state === "scheduled") {
+      schedule_discussion(db, input, result.watch_ref, proposal_id, item.id, item.intent_json);
     } else if (result.state === "active" || result.state === "closing") {
       apply_binding_decision(db, input, item.id, binding_intent.parse(JSON.parse(item.intent_json)), result);
     }

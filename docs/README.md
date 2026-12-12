@@ -1,12 +1,13 @@
 # 文档索引
 
-当前已有产品与系统设计、SQLite DDL、声明协议、定向验证与 init 目录骨架。启动参数 parser 使用 Zod，角色入口明确未实现，尚无正式业务 handler 或 runtime。文档中的代表路径、类型声明和测试通过均不等于产品验收，真实模型、渠道、交易所接入与故障恢复仍须验证。
+当前可运行 core 与 agent，通过 HTTP、CLI 和 Telegram 使用已接入的功能。General 支持模型对话，Session 支持结构化讨论和固定提醒。各项本机回放、真实渠道联调和待验范围见[后端实施计划](BACKEND_PLAN.md)。
 
 ## 现行文档分工
 
 | 入口 | 权威范围 | 当前阶段 |
 | --- | --- | --- |
 | [后端实施计划](BACKEND_PLAN.md) | 合入依赖、调试 CLI 和分项验收 | 分开记录代码交付与真实环境验证 |
+| [09 持续跟进操作手册](SESSION_WATCH.md) | Watch、固定提醒、复议和结构化讨论 | 已有本机回放与 Telegram 客户端退出联调，待用户评阅 |
 | [PRD](PRD.md) | 产品目标、范围、行为与验收要求 | 产品定义，不代表实现完成 |
 | [DomainModel](DomainModel.md) | 对象身份、生命周期、职责与跨对象约束 | 领域设计草稿 |
 | [UsageScenario](UsageScenario.md) | 参考场景、作者证据与模拟交互边界 | 阅读版，不是历史成交或接入验收 |
@@ -15,14 +16,14 @@
 | [TechStack](TechStack.md) | 已定技术选择、候选依赖与接入限制 | TypeScript + Node.js 基线，候选依赖不等于已采纳 |
 | [术语表](glossary.md) | 现行 canonical vocabulary 与代码定位 | 词汇映射，不新增行为 |
 | [持久化设计](PERSISTENCE.md) | 物理存储取舍、读写责任和事务核对 | DDL 与协议设计说明 |
-| [schema.sql](../src/store/schema.sql)、[protocols.ts](../src/contracts/protocols.ts) | 可检查的表约束和声明协议 | 设计产物，无正式 handler 或 runtime |
+| [schema.sql](../src/store/schema.sql)、[protocols.ts](../src/contracts/protocols.ts) | 可检查的表约束和声明协议 | 已接入的行为见对应测试和操作手册 |
 | [ROADMAP](ROADMAP.md) | 后续演进方向 | 不自动扩大首版范围或承诺交付时间 |
 
 产品决策以 PRD 为依据，领域语义看 DomainModel，运行协议看 Architecture，物理设计看持久化文档与 SQL、协议文件。若存在矛盾，定位具体条款和受影响行为后确认，不按文件日期覆盖产品决策。
 
 开发命令见根目录 [README](../README.md#开发验证)，协作规则以 [AGENTS.md](../AGENTS.md) 为准，函数命名与提交规范见 [AGENTS_DEV.md](../AGENTS_DEV.md)。文档内的建议代码目录以仓库根目录为起点，不因本文档迁入 `docs/` 而改变代码位置。
 
-init 的现行目录与命令见 [README 入口骨架](../README.md#入口骨架)。DDL 与纯协议只保存在 src；[PERSISTENCE](PERSISTENCE.md) 保存持久化说明。`tests/db/` 保存原 37 个 SQL 测试，`tests/contracts/` 保留类型正负例并独立验证启动参数。恢复与场景目录目前仅有边界说明。
+代码布局见[当前目录](../README.md#当前目录)。`src/` 保存 DDL 和协议，[持久化设计](PERSISTENCE.md) 说明读写责任。`tests/db/` 和 `tests/contracts/` 验证数据库约束、类型及启动参数。复现命令见[恢复测试](../tests/recovery/README.md)和[场景测试](../tests/scenarios/README.md)。
 
 ## 本地参考与证据边界
 

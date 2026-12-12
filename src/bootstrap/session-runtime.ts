@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
+import { market_facts } from "../contracts/facts.js";
+import type { CoreWatchCommands } from "../contracts/protocols.js";
 import { create_mark_replay_reader } from "../context/mark.js";
 import type { read_grant_confirmation } from "../contracts/account-read.js";
 import type { z } from "zod";
@@ -69,8 +71,26 @@ export async function start_session_runtime(database: string, sources: FactSourc
   }
 
   const replay = create_mark_replay_reader();
+  const { get_session_facts, refresh_market } = create_fact_reader(db, sources, run_binding_work);
+  const market = sources.market;
+  async function sample_books(signal: AbortSignal) {
+    while (!signal.aborted) {
+      await retry_database_while_busy(async () => {
+        const tickets = await db.execute("list_book_watches", undefined);
+        if (!tickets.length) return;
+        if (market) await refresh_market(signal);
+        if (signal.aborted) return;
+        const sample = market ? { ...market_facts.parse(market.feed.get()), network: market.network } : null;
+        await db.execute("record_book_sample", { tickets, sample });
+      }, signal);
+      await setTimeout(1000, undefined, { signal }).catch(() => {});
+    }
+  }
+  const invalidate_watch_if_inapplicable: CoreWatchCommands["invalidate_watch_if_inapplicable"] =
+    command => db.execute("invalidate_watch_if_inapplicable", command);
   return {
     run_binding_work,
+    invalidate_watch_if_inapplicable,
     get_read_authorization: (account_ref: string, signal: AbortSignal) =>
       db.execute("get_read_authorization", get_read_account_lookup(account_ref), signal),
     confirm_read_authorization: (account_ref: string, confirmation: z.infer<typeof read_grant_confirmation>, signal: AbortSignal) =>
@@ -79,9 +99,27 @@ export async function start_session_runtime(database: string, sources: FactSourc
       if (!await db.execute("is_active_session", session_ref, signal)) return null;
       return replay(session_ref, as_of_ms, input);
     },
-    get_session_facts: create_fact_reader(db, sources, run_binding_work),
+    get_session_facts,
     record: (request: SessionRequest, signal?: AbortSignal) => db.execute("record_session_command", request, signal),
     history: (session_ref: string, signal?: AbortSignal) => db.execute("get_session_history", session_ref, signal),
+    sample_books,
+    async run_watches(signal: AbortSignal) {
+      await retry_database_while_busy(() => db.execute("recover_watch_work", undefined), signal);
+      while (!signal.aborted) {
+        await retry_database_while_busy(async () => {
+          if (await db.execute("has_watch_work", Date.now())) await db.execute("advance_watches", undefined);
+          if (await db.execute("has_memory_work", Date.now())) {
+            const claim = await db.execute("claim_memory_work", instance);
+            if (claim) await db.execute("commit_memory", claim);
+          }
+          for (const watch of await db.execute("list_pending_watches", undefined)) {
+            await db.execute("record_registration", { ...watch, now: Date.now(),
+              ...(market && { market: { exchange: market.feed.exchange, network: market.network } }) });
+          }
+        }, signal);
+        await setTimeout(100, undefined, { signal }).catch(() => {});
+      }
+    },
     async run_unbindings(signal: AbortSignal) {
       while (!signal.aborted) {
         await retry_database_while_busy(finish_unbindings, signal);

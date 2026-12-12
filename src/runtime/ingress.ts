@@ -14,7 +14,7 @@ const inbound_event = z.strictObject({
   kind: z.enum(["user_message", "user_callback", "watch", "order_update", "system"]),
   payload_json: z.string(),
 });
-const event_ref = identifier.brand<"EventRef">();
+export const event_ref = identifier.brand<"EventRef">();
 const receipt_row = z.object({ event_ref, seq: z.int().positive() });
 const record_request = z.strictObject({ authorization, event: inbound_event, received_at: z.int().nonnegative() });
 const receipt_request = z.strictObject({ authorization, source_event_id: identifier });
@@ -133,7 +133,15 @@ export const ingress_operations = {
   }),
 };
 
-function ensure_live_session_driver(db: DatabaseSync, scope_ref: string, event: EventRef, received_at: number): void {
+export function finish_idle_session_driver(db: DatabaseSync, scope_ref: string, now: number) {
+  db.prepare(`UPDATE jobs SET status='succeeded',finished_at=max(?,created_at)
+    WHERE scope_id=? AND kind='session_driver' AND status='queued' AND run_id IS NULL
+      AND NOT EXISTS (SELECT 1 FROM inbox_events WHERE scope_id=jobs.scope_id AND semantic_status='pending')
+      AND NOT EXISTS (SELECT 1 FROM agent_runs WHERE scope_id=jobs.scope_id AND status IN ('queued','running'))`)
+    .run(now, scope_ref);
+}
+
+export function ensure_live_session_driver(db: DatabaseSync, scope_ref: string, event: EventRef, received_at: number): void {
   db.prepare(`INSERT INTO jobs (id, kind, scope_id, dedupe_key, payload_json, schema_version,
       status, available_at, max_attempts, created_at)
     VALUES (?, 'session_driver', ?, ?, '{}', 1, 'queued', ?, 1, ?)

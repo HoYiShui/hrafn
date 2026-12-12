@@ -12,11 +12,11 @@ hrafn 是服务个人主观交易的持续协作 agent。它围绕用户的交�
 
 仓库保存产品与设计文档、参考场景，尚未实现完整产品。本地 `experiments/` 中的架构与模型工具循环实验不纳入版本控制，也不构成当前实现基线。场景原始附件不随当前版本提供，既有验证记录只描述当时工作。
 
-[运行时](src/runtime/README.md) 已实现 Inbox 持久接收、Run 认领、续租和收尾。[General 对话](src/agent/README.md) 通过 Anthropic Messages 请求模型，用 core 的 [ToolRuntime](src/tool_runtime/README.md) 查询健康或完成输入。Telegram 经 Outbox 投递，HTTP 客户端按请求 ID 查回结果。[恢复验收](tests/recovery/README.md) 使用本机合成服务。真实模型与 Telegram 联调仍待验证。交易所尚未接入。
+[运行时](src/runtime/README.md) 已实现 Inbox 持久接收、Run 认领、续租和收尾。[General 对话](src/agent/README.md) 通过 Anthropic Messages 请求模型，用 core 的 [ToolRuntime](src/tool_runtime/README.md) 查询健康或完成输入。Telegram 经 Outbox 投递，HTTP 客户端按请求 ID 查回结果。[恢复验收](tests/recovery/README.md) 使用本机合成服务。06 用真实模型和 Telegram 验证过一次 General 健康查询，重启后仍能查回原回复。09 验证了客户端退出后固定提醒仍能送达原话题。[09 联调记录](tests/scenarios/README.md#09-持续跟进)
 
 业务阅读入口为 [产品需求 PRD](docs/PRD.md)、[领域模型 DomainModel](docs/DomainModel.md)、[技术选型 TechStack](docs/TechStack.md) 和 [演进方向 ROADMAP](docs/ROADMAP.md)。[首个交易轮次的参考场景](docs/UsageScenario.md) 区分真实历史证据、推导数据与模拟交互；其中 if 线是共同设计的假设分支，止于模拟批准，不能当作历史成交或真实接入验收。该场景的 BTC、ETH、SOL 三个空头仓位属于同一交易轮次，任意一个尚未平仓，整轮仍为 ongoing；单个仓位退出不代表整轮结束。
 
-[用例分析 UseCaseAnalysis](docs/UseCaseAnalysis.md) 已按 W01 至 W11 补齐本层关键交互的代表时序，并维护 PRD 对应表、实现设计问题与真实验证缺口。代表路径已写出不等于产品已实现或验收通过。[领域模型 DomainModel](docs/DomainModel.md) 的 0.2 草稿接续这一层，定义稳定身份、生命周期、修改责任及跨对象约束。[后端系统设计稿 Architecture](docs/Architecture.md) 继续提出模块职责、关键内部接口、事务与并发恢复方案，以文字稿为准。旧版交互图仅在保留该文件的本机可查看，不纳入版本化文档，也不是权威依据。设计稿 0.7.3 确定 TypeScript + Node.js、精细接续、显式解绑、WS 生命周期、确认屏障与独立 reconciler，并在 [运行时协作协议](docs/Architecture.md#42-run-生命周期与输入接续协议) 中规定短 Run、跨 Run 待决状态、执行中追加输入及 SQLite 事务交接。模型工具经 core 内的 ToolRuntime 提交，后台整理 Job 使用独立受限身份。[持久化与协议设计](docs/PERSISTENCE.md) 接续这一层，给出取舍、全表读写矩阵和逐事务核对；[SQLite schema](src/store/schema.sql) 与 [TypeScript 协议](src/contracts/protocols.ts) 是本轮可检查的设计产物，尚无 ORM、Repository 或完整服务实现。General 已接入角色间的受限工具调用。core 已接入 Session 的结构化确认和合成账户绑定。Session 自然语言处理和交易所接入仍待实现。现行词汇映射见[术语表](docs/glossary.md)。
+[用例分析 UseCaseAnalysis](docs/UseCaseAnalysis.md) 已按 W01 至 W11 补齐本层关键交互的代表时序，并维护 PRD 对应表、实现设计问题与真实验证缺口。代表路径已写出不等于产品已实现或验收通过。[领域模型 DomainModel](docs/DomainModel.md) 的 0.2 草稿接续这一层，定义稳定身份、生命周期、修改责任及跨对象约束。[后端系统设计稿 Architecture](docs/Architecture.md) 继续提出模块职责、关键内部接口、事务与并发恢复方案，以文字稿为准。旧版交互图仅在保留该文件的本机可查看，不纳入版本化文档，也不是权威依据。设计稿 0.7.3 确定 TypeScript + Node.js、精细接续、显式解绑、WS 生命周期、确认屏障与独立 reconciler，并在 [运行时协作协议](docs/Architecture.md#42-run-生命周期与输入接续协议) 中规定短 Run、跨 Run 待决状态、执行中追加输入及 SQLite 事务交接。模型工具经 core 内的 ToolRuntime 提交，后台整理 Job 使用独立受限身份。[持久化与协议设计](docs/PERSISTENCE.md) 接续这一层，给出取舍、全表读写矩阵和逐事务核对；[SQLite schema](src/store/schema.sql) 与 [TypeScript 协议](src/contracts/protocols.ts) 是本轮可检查的设计产物，尚无 ORM、Repository 或完整服务实现。General 已接入角色间的受限工具调用。core 已接入 Session 的结构化确认和合成账户绑定。Session 自由文本的模型消费由 09b 交付。08 已提供只读行情和账户事实。交易所真实接入仍待验收。现行词汇映射见[术语表](docs/glossary.md)。
 
 General 的全局讨论、账户查询与健康使用独立 conversation scope，不为普通查询创建交易 Session。当前 persistence v0.1.3 提供 30 张 STRICT 表、证据/更正领域协议、用户界定新轮次的归属协议，以及持久健康置顶选择与 Outbox 操作。当前补丁另补静默/非提案完成、保留原项身份的删除、模型 active input 持久绑定与恢复、Watch 取消/替换及固定后台结果入口；外部事实首次归属与原发送来源分别说明。General 只拥有非交易权限。系统确认和账户绑定由 Session 的结构化入口处理。
 
@@ -46,6 +46,10 @@ mise exec -- pnpm check
 ## 在本机读取行情和账户事实
 
 已配置的账户可以通过 `hrafn account-read` 预览、授权和撤销。确认独占绑定后，使用 `hrafn facts <session_ref> --refresh` 读取 Session 事实。用 `mise exec -- pnpm test:facts` 验证授权、盘口恢复、精度和合成 Mark 回放。[08 操作手册](docs/READ_ONLY_FACTS.md)
+
+## 在同一 Session 持续跟进
+
+通过 `hrafn session <session_ref>` 读取观察、提醒和讨论历史。用同一命令提交结构化 Watch、证据和讨论。Telegram Topic 也支持 `/watches`、`/watch` 和 `/discuss`。普通 Session 自由文本由 09b 消费。运行 `mise exec -- pnpm test:watch` 检查本机回放和恢复。[09 操作手册及 CLI 响应限制](docs/SESSION_WATCH.md)
 
 ## 联调 General 对话
 

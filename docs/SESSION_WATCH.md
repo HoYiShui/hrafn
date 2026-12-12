@@ -1,0 +1,67 @@
+# 09 在同一 Session 跟进观察和复议
+
+core 可以登记 Watch、发送固定提醒、保存证据修订，并把用户讨论整理到 Memory。关闭客户端后，core 仍会扫描到期安排。复议到期只重开讨论，原提案保持暂缓。Watch 和 Memory Job 都没有交易批准权。
+
+## 在本机安排一次复查
+
+按 [07 启动独立服务](SESSION_BINDINGS.md#启动独立服务) 创建合成 Session，完成[系统确认](SESSION_BINDINGS.md#分别确认系统和绑定)。保留同一个 shell 的 `sid`、`API_PORT` 和一次性鉴权值。观察无需绑定账户。下面的例子只用本机 HTTP，约 10 秒后提醒你复核一个问题。
+
+```sh
+session09() {
+  mise exec -- pnpm --silent hrafn session "$sid" "$@"
+}
+version09=$(session09 | jq -er .version_ref)
+due09=$(mise exec -- node -p 'Date.now() + 10000')
+request09=$(jq -nc --arg sid "$sid" --arg version "$version09" --argjson due "$due09" '
+  {kind:"register_watch",args:{kind:"create",draft:{
+    kind:"observation",system_version_ref:$version,scope:{kind:"session",session_ref:$sid},
+    purpose:"回顾收盘判断",condition:"是否已收回前低",trigger:{kind:"review",due_at_ms:$due}
+  }}}')
+printf '%s\n' "$request09" | session09 --request-id review-09 | jq .
+```
+
+`registration: pending` 表示已提交申请。用 `session09 | jq .watches` 核对 `status`、`revision`、`capability_status` 和 `detail`。`active` 表示已登记。时间早于创建时刻、来源缺失或配置不匹配会留下 `interrupted` 和原因。重试同一请求时复用原 JSON 和请求 ID。查询当前状态时读取 Session，原请求 ID 始终返回原回执。
+
+到期后，按提醒编号回复，记录两条未来分支。
+
+```sh
+session09 | jq '.follow_up[] | {input_ref,text,delivery,event}'
+ref09=$(session09 | jq -er '.follow_up[-1].input_ref')
+jq -nc --arg ref "$ref09" '{kind:"discuss",follow_up_ref:$ref,text:"等下一次收盘再判断",
+  branches:["走强后观察新区间","再破前低时复核原判断"]}' | session09 --request-id discuss-09 | jq .
+session09 | jq '{watches,follow_up,records:.context.records,links:.context.links}'
+```
+
+`hrafn session <session_ref>` 读取全量历史。响应体超过 1 MiB 时，CLI 退出码为 `11`，错误码为 `API_UNAVAILABLE`。core 仍可通过已鉴权的 `GET /v1/sessions/<session_ref>` 返回完整 JSON。Session 历史分页另行交付。使用下方回放说明中的 HTTP 入口读取较长历史。
+
+`follow_up` 保留触发依据、原文和投递状态。HTTP 的 `sent` 表示可从 API 读取。Telegram 的 `sent` 表示已收到渠道成功回执。`discussed` 表示已保存本次观点。后台 Job 只读取授权的讨论记录和修订，另行保存 Memory 与来源边。未来分支不会自动增加观察。最后一次领取的租约过期后，耗尽次数的 Job 进入 `dead_letter`，后续讨论可继续整理。
+
+## 在 Topic 操作
+
+在原 Topic 发送 `/watches` 查看系统版本和最近 8 项。用 `/watch ` 加一行命令 JSON 提交观察、复议草案、证据或讨论。使用这个 Topic 自己的 Session 和版本编号。回复固定提醒时，把消息末尾的 `<回复>` 换成正文，保留 `/discuss` 和提醒编号。独立观点用 `/discuss 正文`。只发编号会收到格式提示，原提醒仍待处理。
+
+`/discuss` 由 core 按结构化命令保存。它可以引用本 Session 的固定提醒。通过 HTTP 提交 `kind: discuss` 或通过 `/watch` 提交命令 JSON 时，可同时填写 `branches`。普通 Session 自由文本只进入持久 Inbox，保持待处理，仍可能阻止确认。结构化讨论不会消费已有自由文本，也不会启动 Session 模型。自由文本的模型消费由 09b 单独交付。
+
+| 操作 | 命令与条件 |
+| --- | --- |
+| 注册或重试 | `register_watch` 的 `args.kind` 为 `create` 时提供 `draft`，为 `existing` 时提供 `watch_ref`。已生效的安排保留原条件和时间。 |
+| 取消或替换 | `cancel_watch` 的 `args` 含 `kind: observation`、`watch_ref`、`expected_revision` 和 `reason`。`replace_watch` 另带完整 `draft`，返回新编号。修订冲突时先重新查询。 |
+| 复议暂缓的提案 | 提交 `discussion_timer`，带 `proposal_ref`、`purpose`、未来的 `due_at_ms` 和 `time_zone`。核对原展示的 UTC 与当地时刻后，单独确认。HTTP 用原展示的 `approve` 对象，Topic 用原消息按钮。 |
+| 修改复议时间 | 先用 `cancel_discussion_timer` 取消，参数同取消观察，`args.kind` 为 `discussion_timer`。再提交新时刻并重新确认。 |
+
+Telegram 遇到限流后，core 在再次发送前核对原 Topic、发送权限和安排。已失效的状态回复和已变化的列表不再发送。提交申请和取消的回执描述已发生的操作。无法确认是否送达的消息保留 `response_lost`，不会盲目重发。
+
+## 选择观察来源
+
+| `trigger.kind` | 实际能力和限制 |
+| --- | --- |
+| `review` | `condition` 写在 `draft` 上。到 `due_at_ms` 提醒人工复核，不取新行情。可用 `interval_ms` 指定周期，最短 60 秒。下一期到点时上一期提醒失效。停机错过多期时合并为一次检查，说明缺失时段，沿原节奏继续。 |
+| `btc_bid_below` | 指定 `exchange`、`network` 和十进制字符串 `price`。仅使用与登记来源一致的 [08 盘口](READ_ONLY_FACTS.md)。陈旧报价不触发。有效 BTC 买一价严格低于阈值时完成一次观察。采样间隔内的行情未知。 |
+| `mark_replay` | `signal` 固定为 `btc_hour_reclaim_previous_utc_day_low`，省略 `condition`。仅对 `replay_mark` 提交的合成 Backpack BTC Mark 小时线核对下破并收回前一 UTC 日低点。没有实时订阅。 |
+| `unsupported` | 在 `trigger.source` 写明缺少的来源。core 显示能力限制，不生成条件成立的提醒。 |
+
+## 核对证据和历史
+
+`record_evidence` 保存来源、事件时间、发布时间、取得时间、市场口径和核实限制。未知时间要写原因。观察草案的 `basis` 引用本 Session 的 `record_ref` 和 `revision`。更正用 `correction.kind = replace` 和 `expected_revision` 追加后继记录。独立反证用 `counterevidence` 和 `against` 追加 `contradicts` 关联。两者都保留原文。core 根据已存依赖选择仍适用的观察，按 Session 汇总提醒。
+
+命令格式见 [Watch](../src/contracts/watch.ts)、[证据和讨论](../src/contracts/evidence.ts) 与 [Session](../src/contracts/session.ts)。[09 回放记录](../tests/scenarios/README.md#09-持续跟进) 给出本机重放命令、已完成的 Telegram 客户端退出联调，以及仍待用户评阅的事项。

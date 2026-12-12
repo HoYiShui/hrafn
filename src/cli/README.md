@@ -50,6 +50,12 @@ Use `health-pin --request-id change-1 --revision 1 --enabled false` to disable t
 
 Use `account-read <account_ref>` to see the current read authorization. To change it, supply `grant` or `revoke`, `--revision` with the reported revision, and `--confirm`. Use `facts <session_ref> --refresh` after confirming the separate account binding. [Account setup and replay commands](../../docs/READ_ONLY_FACTS.md)
 
+## Follow a Session
+
+Run `mise exec -- pnpm --silent hrafn session <session_ref>` to read Watch status, reminders, and discussion history. To submit a structured command, add `--request-id <id>` and pass its JSON on stdin. Use the same request ID and JSON after a disconnect. [Watch commands and examples](../../docs/SESSION_WATCH.md)
+
+The CLI reads the full Session history and returns `API_UNAVAILABLE` with exit `11` if the response exceeds 1 MiB. The running core can still return the complete response through authenticated `GET /v1/sessions/<session_ref>`. Pagination is a separate follow-up.
+
 ## Inspect a database
 
 `inspect` reads an existing Hrafn SQLite database. It requires database `PRAGMA user_version` 1. `--scope` selects an exact ConversationScope ID. `--limit` selects 1 to 100 recent rows per table and defaults to 20. Counts cover all matching rows.

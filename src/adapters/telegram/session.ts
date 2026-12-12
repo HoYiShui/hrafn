@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { context_command } from "../../contracts/evidence.js";
+import { watch_command, timer_intent } from "../../contracts/watch.js";
 import { create_session, decision, session_draft } from "../../contracts/session.js";
 import { parse_json_with_unique_keys } from "../../contracts/strict-json.js";
 import type { SessionRequest } from "../../tool_runtime/session.js";
@@ -32,6 +34,21 @@ export function parse_topic_command(input: Input, session: unknown, callback: un
     const ref = z.uuid().safeParse(input.text.slice("/withdraw ".length));
     return ref.success ? { kind: "command", session_ref, command: { kind: "withdraw_text", input_ref: ref.data } }
       : { kind: "invalid", session_ref };
+  }
+  if (/^\/discuss(?:\s|$)/u.test(input.text)) {
+    const body = input.text.slice("/discuss".length).trim();
+    const follow_up_ref = /^[\da-f-]{36}(?=\s|$)/iu.exec(body)?.[0];
+    const text = follow_up_ref ? body.slice(follow_up_ref.length).trimStart() : body;
+    const result = context_command.safeParse({ kind: "discuss", text, follow_up_ref });
+    return result.success ? { kind: "command", session_ref, command: result.data } : { kind: "invalid_discussion", session_ref };
+  }
+  if (input.text === "/watches") return { kind: "command", session_ref, command: { kind: "list_watches" } };
+  if (input.text.startsWith("/watch ")) {
+    try {
+      const value = parse_json_with_unique_keys(input.text.slice(7));
+      const command = z.union([watch_command, context_command, timer_intent.extend({ kind: z.literal("discussion_timer") })]).parse(value);
+      return { kind: "command", session_ref, command };
+    } catch { return { kind: "invalid_watch", session_ref }; }
   }
   const match = /^\/(bind|unbind|system) (.+)$/s.exec(input.text);
   if (!match) return;
