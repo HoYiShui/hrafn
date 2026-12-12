@@ -1,0 +1,168 @@
+import { DatabaseSync } from "node:sqlite";
+import {
+  get_execution_for_tests, receipt, stored_fill, stored_order, stored_submission,
+  type SimOrderRef, type Submission,
+} from "./protocol.js";
+
+export function open_ledger_for_tests() {
+  const db = new DatabaseSync("simulator.sqlite");
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = FULL;
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE IF NOT EXISTS receipts (
+      receipt_id INTEGER PRIMARY KEY,
+      request TEXT NOT NULL CHECK (json_valid(request)),
+      received_at INTEGER NOT NULL,
+      reply_dropped INTEGER NOT NULL DEFAULT 0 CHECK (reply_dropped IN (0, 1)),
+      peer_closed_at INTEGER
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS submissions (
+      account_id TEXT NOT NULL,
+      client_order_id TEXT NOT NULL,
+      first_receipt_id INTEGER UNIQUE NOT NULL REFERENCES receipts,
+      PRIMARY KEY (account_id, client_order_id)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS orders (
+      order_id INTEGER PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      client_order_id TEXT NOT NULL,
+      accepted_at INTEGER NOT NULL,
+      visible_at INTEGER,
+      status TEXT NOT NULL CHECK (status IN ('open', 'partially_filled', 'filled')),
+      quantity TEXT NOT NULL,
+      cumulative_filled TEXT NOT NULL,
+      remaining_quantity TEXT NOT NULL,
+      protection TEXT NOT NULL CHECK (protection IN ('not_requested', 'failed')),
+      UNIQUE (account_id, client_order_id),
+      FOREIGN KEY (account_id, client_order_id) REFERENCES submissions
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS fills (
+      fill_id TEXT PRIMARY KEY,
+      order_id INTEGER NOT NULL REFERENCES orders,
+      quantity TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS fills_by_order ON fills(order_id, fill_id);
+  `);
+
+  const order_columns = `order_id, account_id, client_order_id,
+    accepted_at AS accepted_at_ms, visible_at AS visible_at_ms, status, quantity,
+    cumulative_filled, remaining_quantity, protection`;
+  const submission_columns = `first_receipt_id, receipts.request FROM submissions
+    JOIN receipts ON receipt_id = first_receipt_id`;
+  const insert_receipt = db.prepare("INSERT INTO receipts(request, received_at) VALUES (?, ?)");
+  const insert_submission = db.prepare(`
+    INSERT INTO submissions(account_id, client_order_id, first_receipt_id) VALUES (?, ?, ?)
+    ON CONFLICT(account_id, client_order_id) DO NOTHING
+  `);
+  const select_submission = db.prepare(`SELECT ${submission_columns} WHERE account_id = ? AND client_order_id = ?`);
+  const select_order = db.prepare(`SELECT ${order_columns} FROM orders WHERE account_id = ? AND client_order_id = ?`);
+  const select_fills = db.prepare("SELECT fill_id, order_id, quantity FROM fills WHERE order_id = ? ORDER BY fill_id");
+  const insert_order = db.prepare(`
+    INSERT INTO orders(account_id, client_order_id, accepted_at, visible_at, status,
+      quantity, cumulative_filled, remaining_quantity, protection) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const insert_fill = db.prepare("INSERT INTO fills(fill_id, order_id, quantity) VALUES (?, ?, ?)");
+  const mark_dropped = db.prepare("UPDATE receipts SET reply_dropped = 1 WHERE receipt_id = ?");
+  const mark_peer_closed = db.prepare("UPDATE receipts SET peer_closed_at = ? WHERE receipt_id = ?");
+  const reveal_order = db.prepare("UPDATE orders SET visible_at = ? WHERE order_id = ? AND visible_at IS NULL");
+
+  function commit<T>(write: () => T): T {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = write();
+      db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  function accept_order(request: Submission) {
+    const { account_id, client_order_id, fault, quantity } = request;
+    const { status, cumulative_filled, remaining_quantity, protection, fills } = get_execution_for_tests(request);
+    const now = Date.now();
+    const { lastInsertRowid } = insert_order.run(account_id, client_order_id, now,
+      fault === "hide_filled_history" ? null : now, status, quantity, cumulative_filled, remaining_quantity, protection);
+    fills.forEach((value, index) => insert_fill.run(`${lastInsertRowid}-fill-${index + 1}`, lastInsertRowid, value));
+    return get_order({ account_id, client_order_id }).order_id;
+  }
+
+  function get_order(ref: SimOrderRef) {
+    return stored_order.parse(select_order.get(ref.account_id, ref.client_order_id));
+  }
+
+  function record_submission(request: Submission) {
+    return commit(() => {
+      const { account_id, client_order_id, fault } = request;
+      const payload = JSON.stringify(request);
+      const receipt_id = insert_receipt.run(payload, Date.now()).lastInsertRowid;
+      const first = insert_submission.run(account_id, client_order_id, receipt_id).changes === 1;
+      if (!first) {
+        if (select_submission.get(account_id, client_order_id)?.request !== payload) return { kind: "conflict" } as const;
+        const existing = select_order.get(account_id, client_order_id);
+        if (existing === undefined) return { kind: "pending" } as const;
+        return { kind: "accepted", order_id: stored_order.parse(existing).order_id, duplicate: true } as const;
+      }
+      if (fault === "defer_acceptance") return { kind: "deferred", receipt_id } as const;
+      const order_id = accept_order(request);
+      if (fault === "drop_reply" || fault === "hide_filled_history") {
+        mark_dropped.run(receipt_id);
+        return { kind: "drop_reply" } as const;
+      }
+      return { kind: "accepted", order_id, duplicate: false } as const;
+    });
+  }
+
+  function release_order({ account_id, client_order_id }: SimOrderRef) {
+    return commit(() => {
+      const existing = select_order.get(account_id, client_order_id);
+      if (existing !== undefined) {
+        const { order_id } = stored_order.parse(existing);
+        reveal_order.run(Date.now(), order_id);
+        return order_id;
+      }
+      const stored = select_submission.get(account_id, client_order_id);
+      return stored === undefined ? undefined : accept_order(stored_submission.parse(read_request(stored)).request);
+    });
+  }
+
+  function get_visible_order({ account_id, client_order_id }: SimOrderRef) {
+    const row = select_order.get(account_id, client_order_id);
+    if (row === undefined) return;
+    const { visible_at_ms, ...order } = stored_order.parse(row);
+    if (visible_at_ms !== null) return { visible_at_ms, order };
+  }
+
+  function list_fills(order_id: number) {
+    return select_fills.all(order_id).map(row => {
+      const { fill_id, quantity } = stored_fill.parse(row);
+      return { fill_id, quantity };
+    });
+  }
+
+  function inspect_ledger() {
+    const receipts = db.prepare(`SELECT receipt_id, request, received_at AS received_at_ms, reply_dropped,
+      peer_closed_at AS peer_closed_at_ms FROM receipts ORDER BY receipt_id`).all();
+    return {
+      receipts: receipts.map(row => receipt.parse({ ...read_request(row), reply_dropped: row.reply_dropped === 1 })),
+      submissions: db.prepare(`SELECT ${submission_columns} ORDER BY first_receipt_id`).all()
+        .map(row => stored_submission.parse(read_request(row))),
+      orders: db.prepare(`SELECT ${order_columns} FROM orders ORDER BY order_id`).all().map(row => stored_order.parse(row)),
+      fills: db.prepare("SELECT fill_id, order_id, quantity FROM fills ORDER BY order_id, fill_id").all()
+        .map(row => stored_fill.parse(row)),
+    };
+  }
+
+  return { record_submission, release_order, get_visible_order, list_fills, inspect_ledger,
+    record_peer_close(receipt_id: number | bigint) { mark_peer_closed.run(Date.now(), receipt_id); },
+    close() { db.close(); },
+  };
+}
+
+function read_request(row: Record<string, unknown>) {
+  if (typeof row.request !== "string") throw new Error("Invalid simulator ledger request");
+  const request: unknown = JSON.parse(row.request);
+  return { ...row, request };
+}

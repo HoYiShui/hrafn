@@ -1,0 +1,39 @@
+# 阶段 11 模拟交易所夹具协议
+
+`create_simulator_for_tests()` 分配本次测试专用的临时目录和 SQLite。`fixture.start()` 启动独立 Node 进程，在 `127.0.0.1` 上分配临时端口，返回 `send_access` 和 `read_access`。`fixture.stop()` 等待进程退出，`fixture.stop("SIGKILL")` 模拟强杀。再次 `start()` 打开同一账本并签发新的能力。`fixture.dispose()` 停止进程并删除该夹具创建的目录。
+
+## 发送和查询
+
+每笔请求以 `{ account_id, client_order_id }` 标识。账户使用 `sim-` 前缀，客户端订单标识使用 `synthetic-` 前缀。前缀后接受 1 至 64 个小写字母、数字或连字符。同一客户端标识可用于不同模拟账户。数量为正十进制字符串，整数及小数各最多 80 位，原始字符串保留。
+
+| 客户端 | HTTP | 结果 |
+| --- | --- | --- |
+| `create_sender_for_tests(send_access).submit_order(submission, signal?)` | `POST /submit` | `{ kind: "accepted", order_id, duplicate }`、`{ kind: "pending" }` 或传输错误 |
+| `create_reader_for_tests(read_access).get_history(ref)` | `GET /history` | `unknown` 或带订单、逐笔成交、可见和观察时间的 `found` |
+| `create_reader_for_tests(read_access).get_open_order(ref)` | `GET /open` | 当前订单或 `null` |
+| `create_reader_for_tests(read_access).list_events(ref)` | `GET /events` | 可按返回顺序投递的观察事件，含稳定事件标识 |
+
+GET 使用 `account_id`、`client_order_id` 查询参数。能力通过 `Authorization: Bearer …` 发送。错误能力返回 HTTP 403，非法输入返回 400。同一账户和客户端标识的有效提交每次都写入接收记录。相同参数返回原订单或 `pending`，不同参数返回 409。发送客户端可通过传输错误和 HTTP 状态区分结果。
+
+## 故障与测试控制
+
+提交包含 `quantity` 和 `fault`。部分成交故障另带 `fill_quantities`，包含两个正数量并且合计小于父单数量。
+
+| `fault` | 可观察行为 |
+| --- | --- |
+| `normal` | 受理并返回挂单 |
+| `drop_reply` | 提交受理事实后关闭连接 |
+| `defer_acceptance` | 持久记录请求，等待 `fixture.release(ref)`。即使客户端取消或模拟器重启，也可用原请求受理 |
+| `hide_filled_history` | 持久记录整笔成交后关闭连接，历史和事件保持隐藏，直到 `fixture.release(ref)`。当前挂单始终为空 |
+| `partial_fill` | 两笔逐笔成交，保留余单。事件包含重复和乱序的累计快照及逐笔成交 |
+| `fail_protection` | 同样保留两笔成交和余单，订单的保护状态为 `failed` |
+
+`fixture.inspect()` 经测试控制通道返回去重前接收记录、首次提交、订单、历史可见时间和逐笔成交。接收记录包含丢回复标记和延迟提交的客户端断连时间。`release` 与 `inspect` 只经父子进程 IPC 提供。重复 `release` 保留已有事实和可见时间。
+
+`Order` 分开报告 `quantity`、`cumulative_filled`、`remaining_quantity` 和 `protection`。`Fill` 保留原始 `fill_id` 和数量。部分成交的事件序列先给最新累计快照，再交错给出逆序和重复的逐笔成交、重复的最新快照，以及更旧的累计快照。跨重启查询同一序列会得到相同的事件标识、修订和内容。
+
+模拟器进程在新建临时目录内启动，环境变量不由父进程继承。发送和查询客户端使用固定地址 `127.0.0.1`，请求各发一次。传输错误由调用者判断后续动作。
+
+## 阶段 11 接入点
+
+场景从 `fixture.ts` 导入夹具及客户端。把 `send_access` 交给 core 执行角色，把 `read_access` 单独交给 reconciler，测试持有故障控制。阶段 11 负责批准、绑定、发送资格、事实归并和恢复。夹具验收命令为 `mise exec -- node --import tsx --test tests/scenarios/simulator.test.ts`。
