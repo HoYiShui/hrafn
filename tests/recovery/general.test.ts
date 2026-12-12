@@ -102,8 +102,8 @@ async function create_general_for_tests(t: TestContext, replay: (index: number, 
     assert.equal(response.status, 201);
     return z.object({ event_ref: z.uuid() }).parse(await response.json()).event_ref;
   }
-  function invoke(body: object, token = env.TOOL_RUNTIME_TOKEN) {
-    return fetch(`http://127.0.0.1:${env.TOOL_RUNTIME_PORT}/v1/tools`, { method: "POST", redirect: "error",
+  function invoke(body: object, token: string = env.TOOL_RUNTIME_TOKEN, path = "/v1/tools") {
+    return fetch(`http://127.0.0.1:${env.TOOL_RUNTIME_PORT}${path}`, { method: "POST", redirect: "error",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(4000) });
   }
   return { ...core, requests, sql, start, send, invoke, env };
@@ -486,6 +486,94 @@ test("General history follows the authenticated user and chat across runs", asyn
     { role: "user", content: "original question" }, { role: "assistant", content: "answer 1" },
   ]);
 });
+
+for (const phase of ["queued", "retry", "tools"]) {
+  test(`revocation at ${phase} keeps the input and history private and lets HTTP work advance`, async t => {
+    const telegram = await create_telegram_fixture_for_tests(t);
+    const app = await create_general_for_tests(t, (n, res) => {
+      if (n === 2 && phase === "retry") return void res.writeHead(429).end("{}");
+      return [text];
+    });
+    const core = await app.start("core", telegram.env);
+    const db = app.sql();
+    let held = false;
+    const proxy = await serve_for_tests(t, async (body, path, res) => {
+      if (path === "/v1/tools" && app.requests.length === 2) {
+        held = true;
+        res.destroy();
+        return;
+      }
+      const response = await app.invoke(JSON.parse(body), app.env.TOOL_RUNTIME_TOKEN, path);
+      res.writeHead(response.status).end(await response.text());
+    });
+    const agent = await app.start("agent", { TOOL_RUNTIME_PORT: proxy });
+    telegram.updates.push(telegram_message_for_tests(80, "private history"));
+    await wait_for_for_tests(() => telegram.messages.size === 1 && !!db.prepare("SELECT 1 FROM agent_runs WHERE status='succeeded'").get());
+    if (phase === "queued") await stop_for_tests(agent);
+    telegram.updates.push(telegram_message_for_tests(81, "private follow-up"));
+    await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM inbox_events WHERE source_event_id='81'").get());
+    if (phase !== "queued") {
+      await wait_for_for_tests(() => phase === "tools" ? held : !!db.prepare("SELECT 1 FROM model_calls WHERE status='failed'").get());
+      await stop_for_tests(agent);
+      db.exec("UPDATE agent_runs SET lease_expires_at=started_at+1 WHERE status='running'");
+    }
+    await stop_for_tests(core);
+    await app.start("core", { ...telegram.env, TELEGRAM_ALLOWED_USER_IDS: "43" });
+    assert.equal((await app.api("/v1/results/-111:81?telegram_user_id=42")).status, 404);
+    const before = app.requests.length;
+    const next = await app.send("allowed");
+    await app.start("agent");
+    const finished = () => !!db.prepare("SELECT 1 FROM inbox_events WHERE id=? AND semantic_status='processed'").get(next);
+    await wait_for_for_tests(() => finished() || JSON.stringify(app.requests.slice(before)).includes("private ") ||
+      !!db.prepare("SELECT 1 FROM agent_runs WHERE claim_generation>2").get(), 9000);
+    assert.ok(!JSON.stringify(app.requests.slice(before)).includes("private "), "revoked content reached Messages");
+    assert.ok(finished());
+    assert.equal(app.requests.length, before + 1);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM model_calls").get()?.n, before + 1);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 2);
+    const denied = db.prepare(`SELECT e.semantic_status,r.status FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id
+      WHERE e.source_event_id='81'`).get();
+    assert.deepEqual({ ...denied }, { semantic_status: "pending", status: "failed" });
+  });
+}
+
+for (const committed of [false, true]) {
+  test(`a permanent tool denial respects the durable outcome (committed=${committed})`, async t => {
+    const app = await create_general_for_tests(t, () => [text]);
+    await app.start("core");
+    const first = await app.send("denied");
+    const next = await app.send("after-denial");
+    let denied = 0;
+    const proxy = await serve_for_tests(t, async (body, path, res) => {
+      const payload = JSON.parse(body);
+      if (path === "/v1/tools" && tool_request.parse(payload).host.input_ref === first) {
+        denied++;
+        if (committed && denied === 1) {
+          assert.equal((await app.invoke(payload)).status, 200);
+          res.destroy();
+          return;
+        }
+        res.writeHead(403).end();
+        return;
+      }
+      const response = await app.invoke(payload, app.env.TOOL_RUNTIME_TOKEN, path);
+      res.writeHead(response.status).end(await response.text());
+    });
+    await app.start("agent", { TOOL_RUNTIME_PORT: proxy });
+    const db = app.sql();
+    const done = () => !!db.prepare(`SELECT 1 FROM inbox_events e JOIN agent_runs r ON e.run_id=r.id
+      WHERE e.id=? AND e.semantic_status='processed' AND r.status='succeeded'`).get(next);
+    await wait_for_for_tests(() => done() || denied >= 4, 8000);
+    assert.ok(done(), "permanent denial blocked the next input");
+    assert.ok(denied >= 1 && denied < 4);
+    const original = db.prepare(`SELECT e.semantic_status,r.status FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id
+      WHERE e.id=?`).get(first);
+    assert.deepEqual({ ...original }, committed ? { semantic_status: "processed", status: "succeeded" }
+      : { semantic_status: "pending", status: "failed" });
+    assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, committed ? 2 : 1);
+    assert.equal(app.requests.length, 2);
+  });
+}
 
 test("a lost third model attempt exhausts the saved budget before dispatch on restart", async t => {
   const app = await create_general_for_tests(t, (n, res) => {
