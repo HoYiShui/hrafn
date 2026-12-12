@@ -92,6 +92,60 @@ test("late registration and expired compaction owners cannot restore cancelled w
   assert.equal(db.prepare("SELECT count(*) n FROM context_records WHERE kind='memory'").get()?.n, 1);
 });
 
+test("Memory stops at max_attempts and claims later work past expired leases", async t => {
+  const { core, database, session_ref } = await setup_for_tests(t);
+  core.child.kill("SIGTERM");
+  await core.finished;
+  using db = new DatabaseSync(database);
+  const { session_operations } = await import("../../src/tool_runtime/session.js");
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const discuss = (text: string) => {
+    const receipt = session_operations.record_session_command.run(db, { origin: { channel: "http" }, now: Date.now(),
+      request_id: randomUUID(), operation: { kind: "command", session_ref, command: { kind: "discuss", text } } });
+    assert.equal(receipt.kind, "receipt");
+    return z.uuid().parse(JSON.parse(receipt.json).result.work_ref);
+  };
+  const first = discuss("反复中断");
+  const claim = () => memory_operations.claim_memory_work.run(db, randomUUID());
+  const ready = () => memory_operations.has_memory_work.run(db, Date.now());
+  const job = db.prepare("SELECT * FROM jobs WHERE id=?");
+  assert.equal(job.get(first)?.max_attempts, 3);
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const owner = claim();
+    assert.equal(owner?.work_ref, first);
+    assert.equal(job.get(first)?.attempts, attempt);
+    t.mock.timers.setTime(z.int().parse(job.get(first)?.lease_expires_at) - 1);
+    assert.equal(claim(), null);
+    assert.equal(job.get(first)?.status, "running");
+    t.mock.timers.tick(1);
+    assert.equal(ready(), true);
+    assert.equal(memory_operations.commit_memory.run(db, owner), false);
+  }
+  for (let i = 0; i < 32; i++) {
+    db.prepare("UPDATE jobs SET attempts=max_attempts WHERE id=?").run(discuss(`耗尽 ${i}`));
+  }
+  const later = discuss("保留后续观点");
+  const next = claim();
+  assert.ok(next);
+  assert.equal(next.work_ref, later);
+  const exhausted = job.get(first);
+  assert.equal(exhausted?.status, "dead_letter");
+  assert.equal(exhausted.attempts, 3);
+  assert.equal(exhausted.claim_generation, 3);
+  assert.equal(exhausted.lease_owner, null);
+  assert.equal(exhausted.lease_expires_at, null);
+  assert.equal(JSON.parse(String(exhausted.error_json)).kind, "attempts_exhausted");
+  assert.equal(memory_operations.commit_memory.run(db, next), true);
+  const dead = db.prepare("SELECT count(*) n FROM jobs WHERE status='dead_letter'");
+  assert.equal(dead.get()?.n, 32);
+  assert.equal(ready(), true);
+  assert.equal(claim(), null);
+  assert.equal(dead.get()?.n, 33);
+  assert.equal(ready(), false);
+  assert.deepEqual(db.prepare("SELECT json_extract(content_json,'$.content') content FROM context_records WHERE kind='memory'")
+    .all().map(row => row.content), ["保留后续观点"]);
+});
+
 test("discussion remembers both branches through a fixed background product without clearing older text", async t => {
   const { post, db, session_ref, api } = await setup_for_tests(t);
   const response = await api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id: "pending", body: { text: "先改一下" } });

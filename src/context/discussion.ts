@@ -51,8 +51,11 @@ export const memory_operations = {
     !!db.prepare(`SELECT 1 FROM jobs WHERE ${ready} LIMIT 1`).get(now, now)),
   claim_memory_work: define_operation("write", z.uuid(), (db, owner) => {
     const now = Date.now();
+    db.prepare(`UPDATE jobs SET status='dead_letter',finished_at=max(created_at,?),lease_owner=NULL,lease_expires_at=NULL,
+      error_json='{"kind":"attempts_exhausted"}' WHERE id IN (
+        SELECT id FROM jobs WHERE ${ready} AND attempts>=max_attempts ORDER BY rowid LIMIT 32)`).run(now, now, now);
     const row = db.prepare(`UPDATE jobs SET status='running',claim_generation=claim_generation+1,attempts=attempts+1,
-      lease_owner=?,lease_expires_at=? WHERE id=(SELECT id FROM jobs WHERE ${ready} ORDER BY rowid LIMIT 1)
+      lease_owner=?,lease_expires_at=? WHERE id=(SELECT id FROM jobs WHERE ${ready} AND attempts<max_attempts ORDER BY rowid LIMIT 1)
       RETURNING id work_ref,claim_generation,lease_owner owner`).get(owner, now + 5000, now, now);
     return row ? claim.parse(row) : null;
   }),
