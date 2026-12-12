@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { DecimalString } from "../../contracts/protocols.js";
-import { decimal, Finance, get_freshness, microseconds, milliseconds, parse_exchange_json, positive } from "./wire.js";
+import { decimal, get_freshness } from "../../contracts/facts.js";
+import { Finance, microseconds, milliseconds, parse_exchange_json, positive } from "./wire.js";
 
 export type Exchange = "hyperliquid" | "backpack";
 type Level = { price: DecimalString; quantity: DecimalString };
