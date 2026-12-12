@@ -4,12 +4,13 @@ import { inspect_database, type InspectOptions } from "./inspect.js";
 
 const default_limit = 20;
 const max_limit = 100;
-const help = `Usage: pnpm --silent hrafn inspect --db <path> [--scope <id>] [--limit <n>]
+const help = `Usage: pnpm --silent hrafn inspect --db <path> [--scope <id>] [--limit <n>] [--execution]
 
 Inspect an existing Hrafn SQLite database. Prints redacted JSON.
   --db <path>    Database file to inspect (required)
   --scope <id>   Filter by exact ConversationScope ID
   --limit <n>    Recent rows per table (1-${max_limit}, default ${default_limit})
+  --execution    Include order execution, reconciliation, and fill counts
   --help         Show this help
 
   pnpm --silent hrafn mark-at <as_of_ms> < replay.json   Read completed Backpack Mark bars offline
@@ -42,18 +43,21 @@ function parse_inspect_options(args: string[]): InspectOptions | undefined {
       db: { type: "string", multiple: true },
       scope: { type: "string", multiple: true },
       limit: { type: "string", multiple: true },
+      execution: { type: "boolean", multiple: true },
     },
   });
-  const { db, scope, limit } = values;
+  const { db, scope, limit, execution } = values;
   const path = db?.[0];
   const scope_id = scope?.[0];
   const requested_limit = limit?.[0] ?? String(default_limit);
   if (db?.length !== 1 || !path || path.includes("\0")) return undefined;
   if (scope && (scope.length !== 1 || !scope_id)) return undefined;
   if (limit && (limit.length !== 1 || !/^[1-9][0-9]{0,2}$/.test(requested_limit))) return undefined;
+  if (execution && execution.length !== 1) return undefined;
   const row_limit = Number(requested_limit);
   if (row_limit > max_limit) return undefined;
-  return scope_id === undefined ? { db: path, limit: row_limit } : { db: path, scope: scope_id, limit: row_limit };
+  const options = { db: path, limit: row_limit, execution: execution?.[0] === true };
+  return scope_id === undefined ? options : { ...options, scope: scope_id };
 }
 
 async function run_cli(args: string[]): Promise<number> {

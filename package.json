@@ -13,7 +13,7 @@
     "test:scenarios": "node --import tsx --test tests/scenarios/*.test.ts",
     "test:db": "node --import tsx --test tests/db/schema.test.ts tests/db/worker.test.ts",
     "test:bootstrap": "node --import tsx --test tests/contracts/*.test.ts",
-    "test:cli": "node --import tsx --test tests/cli/inspect.test.ts",
+    "test:cli": "node --import tsx --test tests/cli/inspect.test.ts tests/cli/inspect-execution.test.ts",
     "test:general": "node --import tsx --test tests/recovery/general.test.ts",
     "test:bindings": "node --import tsx --test tests/scenarios/session-*.test.ts",
     "test:facts": "node --import tsx --test tests/contracts/facts*.test.ts tests/contracts/*-facts.test.ts tests/contracts/feed.test.ts tests/contracts/mark.test.ts",
