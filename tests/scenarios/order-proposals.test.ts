@@ -430,7 +430,9 @@ for (const cut of ["before_commit", "after_commit"]) {
       "src/bootstrap/role-process.ts");
     const lost = await f.send(command, request_id).catch(() => null);
     assert.equal(lost, null);
-    assert.equal((await cut_core.finished).signal, "SIGKILL");
+    const interrupted = await cut_core.finished;
+    assert.equal(interrupted.signal, "SIGKILL");
+    assert.ok(interrupted.stdout.split("\n").includes(`order_cut ${cut} ${request_id}`));
     const saved = () => f.db.prepare(`SELECT id,processing_json FROM inbox_events WHERE source='http' AND source_event_id=?`).get(request_id);
     const jobs = () => f.db.prepare("SELECT item_id FROM jobs WHERE kind='submit_order'").all().map(row => row.item_id);
     const before_restart = saved();
