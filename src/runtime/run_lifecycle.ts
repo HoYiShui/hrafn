@@ -1,0 +1,128 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
+import { parse_claim_generation, parse_timestamp_ms } from "../contracts/parsers.js";
+import type {
+  ClaimGeneration, ConversationScopeRef, RunRef, SessionRef, TimestampMs,
+} from "../contracts/protocols.js";
+import { define_operation } from "../store/db-operation.js";
+
+const identifier = z.string().min(1).refine(value => value.isWellFormed() && !value.includes("\0"));
+const scope_ref = z.custom<ConversationScopeRef>(value => identifier.safeParse(value).success);
+const session_ref = z.custom<SessionRef>(value => identifier.safeParse(value).success);
+const scope = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("general"), scope_ref }),
+  z.strictObject({ kind: z.literal("session"), scope_ref, session_ref }),
+]);
+const lease = z.strictObject({ lease_owner: identifier, lease_ms: z.int().positive() });
+export const run_claim = z.strictObject({
+  run_ref: z.custom<RunRef>(value => identifier.safeParse(value).success),
+  scope,
+  lease_owner: identifier,
+  claim_generation: z.custom<ClaimGeneration>(value => parse_claim_generation(value).kind === "ok"),
+  lease_expires_at_ms: z.custom<TimestampMs>(value => parse_timestamp_ms(value).kind === "ok"),
+});
+export type RunClaim = Readonly<z.infer<typeof run_claim>>;
+export type RunWorker = Readonly<z.infer<typeof lease>>;
+export type FinalizeOutcome = "continue" | "unfinished" | "succeeded";
+
+function get_run_scope(db: DatabaseSync, id: string) {
+  const row = db.prepare("SELECT kind, id AS scope_ref, session_id AS session_ref FROM conversation_scopes WHERE id=?").get(id);
+  return scope.parse(row?.kind === "general" ? { kind: row.kind, scope_ref: row.scope_ref } : row);
+}
+
+export function verify_run_claim(db: DatabaseSync, claim: RunClaim): number {
+  const now = Date.now();
+  const valid = db.prepare(`SELECT 1 FROM agent_runs r JOIN conversation_scopes c ON c.id=r.scope_id
+    JOIN jobs j ON j.run_id=r.id AND j.kind='session_driver' AND j.status='running'
+    WHERE r.id=? AND r.status='running' AND r.scope_id=? AND c.kind=? AND c.session_id IS ?
+      AND r.lease_owner=? AND r.claim_generation=? AND r.lease_expires_at=? AND r.lease_expires_at>?`)
+    .get(claim.run_ref, claim.scope.scope_ref, claim.scope.kind,
+      claim.scope.kind === "session" ? claim.scope.session_ref : null,
+      claim.lease_owner, claim.claim_generation, claim.lease_expires_at_ms, now);
+  if (!valid) throw new Error("Invalid or expired Run claim");
+  return now;
+}
+
+function has_pending_input(db: DatabaseSync, id: string, run: string | null): boolean {
+  return !!db.prepare(`SELECT 1 FROM inbox_events WHERE scope_id=? AND semantic_status='pending'
+    AND (run_id IS NULL OR run_id=?) LIMIT 1`).get(id, run);
+}
+
+function claim_scope_work(db: DatabaseSync, request: RunWorker & { scope_ref: string }): RunClaim | null {
+  const { scope_ref: id, lease_owner, lease_ms } = request;
+  const now = Date.now();
+  const current = db.prepare(`SELECT id, lease_expires_at FROM agent_runs
+    WHERE scope_id=? AND status IN ('queued','running')`).get(id);
+  if (current && Number(current.lease_expires_at) > now) return null;
+  if (!current && !has_pending_input(db, id, null)) {
+    db.prepare(`UPDATE jobs SET status='succeeded', finished_at=max(?,created_at)
+      WHERE scope_id=? AND kind='session_driver' AND status='queued' AND available_at<=?`).run(now, id, now);
+    return null;
+  }
+
+  const run = current?.id ?? randomUUID();
+  const expires = z.int().parse(now + lease_ms);
+  const row = current
+    ? db.prepare(`UPDATE agent_runs SET status='running', started_at=coalesce(started_at,?),
+        lease_owner=?, lease_expires_at=?, claim_generation=claim_generation+1
+        WHERE id=? AND (status='queued' OR (status='running' AND lease_expires_at<=?))
+        RETURNING claim_generation`).get(now, lease_owner, expires, run, now)
+    : db.prepare(`INSERT INTO agent_runs
+        (id,scope_id,status,claim_generation,lease_owner,lease_expires_at,created_at,started_at)
+        VALUES (?,?,'running',1,?,?,?,?) RETURNING claim_generation`).get(run, id, lease_owner, expires, now, now);
+  const claim = run_claim.parse({ run_ref: run, scope: get_run_scope(db, id), lease_owner,
+    lease_expires_at_ms: expires, claim_generation: row?.claim_generation });
+  const driver = randomUUID();
+  const result = db.prepare(`INSERT INTO jobs (id,kind,scope_id,run_id,dedupe_key,payload_json,schema_version,
+      status,available_at,max_attempts,created_at) VALUES (?,'session_driver',?,?,?,'{}',1,'running',?,1,?)
+    ON CONFLICT(scope_id) WHERE kind='session_driver' AND status IN ('queued','running')
+    DO UPDATE SET status='running', run_id=excluded.run_id WHERE jobs.run_id IS NULL OR jobs.run_id=excluded.run_id`)
+    .run(driver, id, run, `session_driver:${driver}`, now, now);
+  if (result.changes !== 1) throw new Error("Conflicting session driver");
+  return claim;
+}
+
+export function has_unfinished_steps(db: DatabaseSync, run: RunRef): boolean {
+  return !!db.prepare(`SELECT 1 FROM agent_steps s WHERE s.run_id=? AND (
+    s.status<>'succeeded' OR EXISTS (SELECT 1 FROM model_calls m WHERE m.step_id=s.id AND m.status<>'succeeded')
+    OR EXISTS (SELECT 1 FROM tool_calls t WHERE t.step_id=s.id AND t.status IN ('running','response_lost'))
+    OR EXISTS (SELECT 1 FROM json_each(s.tool_call_refs_json) ref WHERE NOT EXISTS (
+      SELECT 1 FROM tool_calls t WHERE t.step_id=s.id AND t.id=json_extract(ref.value,'$.tool_call_ref')
+        AND t.status IN ('succeeded','failed')))) LIMIT 1`).get(run);
+}
+
+function finalize_run_if_idle(db: DatabaseSync, claim: RunClaim): FinalizeOutcome {
+  const now = verify_run_claim(db, claim);
+  if (has_unfinished_steps(db, claim.run_ref)) return "unfinished";
+  if (has_pending_input(db, claim.scope.scope_ref, claim.run_ref)) return "continue";
+  const run = db.prepare(`UPDATE agent_runs SET status='succeeded', finished_at=max(?,created_at,started_at),
+    lease_owner=NULL, lease_expires_at=NULL WHERE id=? AND status='running'`).run(now, claim.run_ref);
+  const driver = db.prepare(`UPDATE jobs SET status='succeeded', finished_at=max(?,created_at)
+    WHERE kind='session_driver' AND run_id=? AND status='running'`).run(now, claim.run_ref);
+  if (run.changes !== 1 || driver.changes !== 1) throw new Error("Run and driver must finish together");
+  return "succeeded";
+}
+
+export const run_operations = {
+  scan_ready_scopes: define_operation("read", z.undefined(), db => {
+    const now = Date.now();
+    return db.prepare(`WITH work(scope_id) AS (
+      SELECT scope_id FROM agent_runs WHERE status='queued' OR (status='running' AND lease_expires_at<=?)
+      UNION SELECT scope_id FROM jobs WHERE kind='session_driver' AND status='queued' AND available_at<=?
+      UNION SELECT scope_id FROM inbox_events WHERE semantic_status='pending' AND run_id IS NULL
+    ) SELECT scope_id FROM work WHERE NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.scope_id=work.scope_id
+      AND r.status='running' AND r.lease_expires_at>?) ORDER BY scope_id`).all(now, now, now)
+      .map(row => scope_ref.parse(row.scope_id));
+  }),
+  claim_scope_work: define_operation("write", lease.extend({ scope_ref: identifier }), claim_scope_work),
+  renew_run_claim: define_operation("write", z.strictObject({ claim: run_claim, lease_ms: z.int().positive() }),
+    (db, { claim, lease_ms }): RunClaim => {
+      const now = verify_run_claim(db, claim);
+      const expires = run_claim.shape.lease_expires_at_ms.parse(Math.max(now + lease_ms, claim.lease_expires_at_ms));
+      const result = db.prepare("UPDATE agent_runs SET lease_expires_at=? WHERE id=?").run(expires, claim.run_ref);
+      if (result.changes !== 1) throw new Error("Run claim renewal failed");
+      return { ...claim, lease_expires_at_ms: expires };
+    }),
+  finalize_run_if_idle: define_operation("write", run_claim, finalize_run_if_idle),
+};
