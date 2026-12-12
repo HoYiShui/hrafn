@@ -246,6 +246,13 @@ function is_terminal_order(status: Found["order"]["status"]): boolean {
   return status !== "open" && status !== "partially_filled";
 }
 
+function can_advance_order(previous: Found["order"], next: Found["order"]): boolean {
+  const cumulative = new Finance(next.cumulative_filled).cmp(previous.cumulative_filled);
+  return cumulative >= 0
+    && (!is_terminal_order(previous.status) || (next.status === previous.status && cumulative === 0))
+    && (previous.protection !== "failed" || next.protection === "failed");
+}
+
 function get_snapshot_merge(attempt: Attempt, prior: Found | null, next: Found): "advance" | "keep" | "conflict" {
   const order = next.order;
   const request = submission.safeParse(JSON.parse(attempt.request_json));
@@ -258,22 +265,20 @@ function get_snapshot_merge(attempt: Attempt, prior: Found | null, next: Found):
       || cumulative.gt(quantity) || remaining.gt(quantity)
       || (!is_terminal_order(order.status) && !cumulative.plus(remaining).eq(quantity))
       || (is_terminal_order(order.status) && !remaining.isZero())
-      || (order.status === "filled" && !quantity.eq(cumulative)) || (order.status === "open" && !cumulative.isZero())
+      || (order.status === "filled" && !quantity.eq(cumulative)) || (order.status === "cancelled" && cumulative.eq(quantity))
+      || (order.status === "open" && !cumulative.isZero())
       || (order.status === "partially_filled" && (cumulative.isZero() || remaining.isZero()))
       || next.fills.some(fill => !fill.fill_id || !new Finance(fill.price).gt(0) || fill.executed_at_ms < order.accepted_at_ms
         || fill.executed_at_ms > next.observed_at_ms)) return "conflict";
   if (!prior) return "advance";
   const previous = prior.order;
   if (previous.accepted_at_ms !== order.accepted_at_ms) return "conflict";
-  const comparison = cumulative.cmp(previous.cumulative_filled);
-  const same = comparison === 0 && remaining.eq(previous.remaining_quantity) && order.status === previous.status
-    && order.protection === previous.protection;
-  if (same) return next.observed_at_ms > prior.observed_at_ms ? "advance" : "keep";
-  if (next.observed_at_ms === prior.observed_at_ms) return "conflict";
-  if (next.observed_at_ms < prior.observed_at_ms) return comparison > 0 ? "conflict" : "keep";
-  if (comparison < 0 || (is_terminal_order(previous.status) && (order.status !== previous.status || comparison !== 0))
-      || (previous.protection === "failed" && order.protection !== "failed")) return "conflict";
-  return "advance";
+  const same = cumulative.eq(previous.cumulative_filled) && remaining.eq(previous.remaining_quantity)
+    && order.status === previous.status && order.protection === previous.protection;
+  if (same) return "keep";
+  if (next.observed_at_ms >= prior.observed_at_ms && can_advance_order(previous, order)) return "advance";
+  if (next.observed_at_ms <= prior.observed_at_ms && can_advance_order(order, previous)) return "keep";
+  return "conflict";
 }
 
 function apply_reconciliation(db: DatabaseSync, args: z.infer<typeof apply_args>): null {
@@ -319,7 +324,7 @@ function merge_order_history(db: DatabaseSync, job: Job, now: number, feedback: 
     enqueue_notice(db, job, `${state.status}:${new Finance(state.cumulative_filled).toFixed()}`, `核对结果 ${preview}`, now);
   }
   if (!fills.total.eq(state.cumulative_filled)) return defer_reconciliation(db, job, now, "fill_history_incomplete", feedback);
-  finish_reconciliation_claim(db, job, now, { kind: state.status === "partially_filled" ? "poll" : "complete" });
+  finish_reconciliation_claim(db, job, now, { kind: is_terminal_order(state.status) ? "complete" : "poll" });
 }
 
 export const reconciliation_operations = {

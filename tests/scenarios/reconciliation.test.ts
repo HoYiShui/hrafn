@@ -83,7 +83,7 @@ async function setup_for_tests(t: TestContext) {
     return { session, binding: bind_for_tests(db, session, 1) };
   });
 
-  function start(fault: "normal" | "hide_filled_history" | "partial_fill" | "fail_protection" = "normal") {
+  function start(fault: Submission["fault"] = "normal") {
     const attempt = randomUUID();
     const ref = { account_id: `sim-${account}`, client_order_id: `synthetic-${attempt}` };
     const base = { ...ref, quantity: "1.000000000000000000003" };
@@ -195,6 +195,103 @@ test("merge raw protection failure history and repeated out-of-order feedback un
   assert.equal(store.notices().filter(row => String(row.dedupe_key).endsWith(":protection_failed")).length, 1);
   assert.ok(store.notices().every(row => row.scope_id === store.session.scope_ref));
   assert.equal(store.attempt(attempt)?.manual_review_requested_at, null);
+});
+
+test("follow an open order through a fill and cancellation of the remainder", async t => {
+  const store = await setup_for_tests(t);
+  const { simulator, sender, reader } = await simulator_for_tests(t);
+  const { attempt, request, ref } = store.start();
+  const receipt = await sender.submit_order(request);
+  assert.equal(receipt.kind, "accepted");
+  store.receipt(attempt, receipt);
+  const first = store.claim();
+  assert.ok(first);
+  const open = await reader.get_history(ref);
+  assert.equal(open.kind, "found");
+  assert.equal(open.order.status, "open");
+  store.apply(first, open);
+  assert.equal(store.order(attempt)?.status, "open");
+  assert.equal(store.job(attempt)?.status, "queued");
+  assert.deepEqual(store.fills(), []);
+
+  await simulator.fill_next(ref, { sequence: 1, quantity: "0.100000000000000000001" });
+  const partial = await reader.get_history(ref);
+  assert.equal(partial.kind, "found");
+  assert.equal(partial.order.status, "partially_filled");
+  const next_due = due_for_tests(store, attempt);
+  const second = store.claim(next_due);
+  assert.ok(second);
+  store.apply(second, partial, next_due);
+  assert.equal(store.order(attempt)?.filled_quantity, "0.100000000000000000001");
+  assert_fills_for_tests(store.fills(), partial.fills);
+
+  await simulator.cancel_remaining(ref);
+  const cancelled = await reader.get_history(ref);
+  assert.equal(cancelled.kind, "found");
+  assert.equal(cancelled.order.status, "cancelled");
+  assert.equal(cancelled.order.remaining_quantity, "0");
+  // The reader has millisecond resolution. Cancellation can share the previous observation's timestamp.
+  const final_due = due_for_tests(store, attempt);
+  const third = store.claim(final_due);
+  assert.ok(third);
+  store.apply(third, { ...cancelled, observed_at_ms: partial.observed_at_ms }, final_due);
+  assert.equal(store.order(attempt)?.status, "cancelled");
+  assert.equal(store.order(attempt)?.filled_quantity, partial.order.cumulative_filled);
+  assert.equal(store.job(attempt)?.status, "succeeded");
+  assert.equal(store.claim(final_due + 60_000), null);
+  assert.equal(store.notices().filter(row => String(row.dedupe_key).includes(":cancelled:")).length, 1);
+
+  await store.reopen();
+  store.receipt(attempt, { kind: "pending" }, final_due);
+  store.apply(third, partial, final_due);
+  const raw = await simulator.inspect();
+  assert.equal(raw.receipts.length, 1);
+  assert.equal(raw.orders.length, 1);
+  assert.equal(store.order(attempt)?.status, raw.orders[0]?.status);
+  assert.equal(store.order(attempt)?.filled_quantity, raw.orders[0]?.cumulative_filled);
+  assert_fills_for_tests(store.fills(), raw.fills);
+});
+
+test("add only new fills after a partial execution and settle the fully filled order", async t => {
+  const store = await setup_for_tests(t);
+  const { simulator, sender, reader, events } = await simulator_for_tests(t);
+  const { attempt, request, ref } = store.start("partial_fill");
+  assert.equal((await sender.submit_order(request)).kind, "accepted");
+  const first = store.claim();
+  assert.ok(first);
+  const partial = await reader.get_history(ref);
+  assert.equal(partial.kind, "found");
+  store.apply(first, partial);
+  assert_fills_for_tests(store.fills(), partial.fills);
+
+  await simulator.fill_next(ref, { sequence: 3, quantity: "0.100000000000000000000" });
+  const progress = await reader.get_history(ref);
+  assert.equal(progress.kind, "found");
+  assert.equal(progress.order.status, "partially_filled");
+  const next_due = due_for_tests(store, attempt);
+  const second = store.claim(next_due);
+  assert.ok(second);
+  const raw_events = await events.list_events(ref);
+  const repeated = raw_events.flatMap(event => event.kind === "fill" ? [event.fill] : []).reverse();
+  store.apply(second, { ...progress, fills: repeated }, next_due);
+  assert.equal(store.order(attempt)?.filled_quantity, "0.800000000000000000002");
+  assert_fills_for_tests(store.fills(), progress.fills);
+
+  await simulator.fill_next(ref, { sequence: 4, quantity: progress.order.remaining_quantity });
+  const final = await reader.get_history(ref);
+  assert.equal(final.kind, "found");
+  assert.equal(final.order.status, "filled");
+  const final_due = due_for_tests(store, attempt);
+  const third = store.claim(final_due);
+  assert.ok(third);
+  store.apply(third, final, final_due);
+  assert.equal(store.job(attempt)?.status, "succeeded");
+  const raw = await simulator.inspect();
+  assert.equal(raw.receipts.length, 1);
+  assert.equal(raw.orders.length, 1);
+  assert.equal(store.order(attempt)?.status, raw.orders[0]?.status);
+  assert.equal(store.order(attempt)?.filled_quantity, request.quantity);
+  assert_fills_for_tests(store.fills(), raw.fills);
 });
 
 test("recover an expired claim after atomic notification failure and restart", async t => {
