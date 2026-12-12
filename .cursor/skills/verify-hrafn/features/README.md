@@ -8,7 +8,7 @@
 | [send](send.md) | 经回环 API 持久接收输入并处理同 ID 重投 |
 | [receipt](receipt.md) | 查回同一条持久回执，包括 core 重启之后 |
 | [health](health.md) | 核对 core 就绪、Telegram 状态和 Outbox 计数 |
-| [health-pin](health-pin.md) | 在本机回放中验证健康置顶修改、冲突和恢复 |
+| [health-pin](health-pin.md) | 在本机回放中验证 Topic 置顶、重投、撤顶、冲突和重启恢复 |
 | [result](result.md) | 按原请求查找处理状态、回复和投递状态 |
 | [facts](facts.md) | 读取或刷新 Session 行情和已授权的账户事实 |
 | [account-read](account-read.md) | 查看、授予或撤销合成账户的只读事实授权 |

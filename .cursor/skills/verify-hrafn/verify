@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { request } from "node:http";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -256,14 +257,24 @@ async function verify_core(dir, { drive = false } = {}) {
     await cli(result, unauthorized);
     assert.deepEqual(await cli(result), pending);
 
-    // The merged Session API creates just enough state for the CLI checks.
-    const created = await fetch(`http://127.0.0.1:${port}/v1/sessions`, {
-      method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json",
-        "idempotency-key": randomUUID() }, body: JSON.stringify({ name: "CLI verification" }),
-      redirect: "error", signal: AbortSignal.timeout(5_000),
+    const payload = JSON.stringify({ name: "CLI verification" });
+    const created = await new Promise((resolve, reject) => {
+      const req = request({
+        hostname: "127.0.0.1", port, path: "/v1/sessions", method: "POST",
+        agent: false, // Use a one-request agent that bypasses the environment-proxy global agent.
+        signal: AbortSignal.any([shutdown.signal, AbortSignal.timeout(5_000)]),
+        headers: {
+          authorization: `Bearer ${token}`, "content-type": "application/json",
+          "content-length": Buffer.byteLength(payload), "idempotency-key": randomUUID(),
+        },
+      }, resolve);
+      req.once("error", reject);
+      req.end(payload);
     });
-    assert.equal(created.status, 200);
-    const { session_ref } = z.object({ session_ref: z.uuid() }).parse(await created.json());
+    let session_body = "";
+    for await (const chunk of created.setEncoding("utf8")) session_body += chunk;
+    assert.equal(created.statusCode, 200);
+    const { session_ref } = z.object({ session_ref: z.uuid() }).parse(JSON.parse(session_body));
     const scope = ["--scope", `session:${session_ref}`];
     await cli([...receipt, ...scope], not_found);
     await cli([...send, ...scope], { input: body, exit: 10, code: "IDEMPOTENCY_CONFLICT" });
@@ -297,11 +308,6 @@ async function verify_core(dir, { drive = false } = {}) {
     await cli(["facts", randomUUID()], not_found);
     await cli(["account-read", randomUUID()], not_found);
     console.log("facts exit=0 read=unknown refresh=unknown monitoring=false wrong_token_exit=8 missing_exit=9 account_read_missing_exit=9");
-
-    const pin = ["health-pin", "--request-id", randomUUID(), "--revision", "0", "--enabled", "true", "--topic-id", "25"];
-    await cli(pin, { exit: 2, code: "INVALID_ARGUMENTS" });
-    await cli([...pin, "--chat-id=-111"], not_found);
-    console.log("health-pin topic_without_chat_exit=2 valid_topic_telegram_disabled_exit=9");
 
     await stop_core();
     await cli(receipt, { exit: 11, code: "API_UNAVAILABLE" });
@@ -347,7 +353,9 @@ async function verify_mark_at(dir) {
   console.log("mark-at exit=0 cutoffs=2 decimal=string missing=unknown replay=same invalid_exit=2");
 }
 
-async function run_replay(dir, { name, suite, fixtures = [], prefix = ".core-", expected, filter = false, timeout_ms }) {
+async function run_replay(dir, {
+  name, suite, fixtures = [], scratch_dir = dirname(core_fixture), prefix = ".core-", expected, filter = false, timeout_ms,
+}) {
   // Fixtures create scratch beside their source files. Copy them into this run's workspace.
   const workspace = join(dir, name);
   for (const file of [suite, ...fixtures]) {
@@ -378,14 +386,19 @@ async function run_replay(dir, { name, suite, fixtures = [], prefix = ".core-", 
   }
   const passed = [...result.stdout.matchAll(/^ok \d+ - (.+)$/gm)].map(([, title]) => title);
   assert.deepEqual(passed.sort(), [...expected].sort());
-  assert.ok(!readdirSync(dirname(join(workspace, suite))).some((entry) => entry.startsWith(prefix)));
+  assert.ok(!readdirSync(join(workspace, scratch_dir)).some((entry) => entry.startsWith(prefix)));
   console.log(`${name} replay_pass=${passed.length} skipped=0 cancelled=0 cleanup=ok`);
 }
 
 const replays = [
-  { name: "inspect", suite: "tests/cli/inspect.test.ts", prefix: ".inspect-", expected: inspect_tests, timeout_ms: 120_000 },
+  { name: "inspect", suite: "tests/cli/inspect.test.ts", scratch_dir: "tests/cli", prefix: ".inspect-",
+    expected: inspect_tests, timeout_ms: 120_000 },
   { name: "health-pin", suite: "tests/scenarios/core-telegram.test.ts", fixtures: telegram_fixtures,
     expected: [pin_test], filter: true, timeout_ms: 25_000 },
+  { name: "health-pin-topic", mode: "health-pin", suite: ".cursor/skills/verify-hrafn/health-pin-topic.test.mjs",
+    fixtures: telegram_fixtures,
+    expected: ["health-pin sends to the selected Topic and releases the same message across retries and restart"],
+    timeout_ms: 30_000 },
   { name: "receipt-topic", suite: "tests/scenarios/core-telegram.test.ts", fixtures: telegram_fixtures,
     expected: [topic_receipt_test], filter: true, timeout_ms: 25_000 },
   { name: "result-general", suite: "tests/recovery/general.test.ts", fixtures: telegram_fixtures,
@@ -415,7 +428,7 @@ try {
     await verify_mark_at(dir);
   }
   for (const replay of replays) {
-    if (mode !== "all" && mode !== replay.name) continue;
+    if (mode !== "all" && mode !== (replay.mode ?? replay.name)) continue;
     stage = replay.name;
     await run_replay(dir, replay);
   }
