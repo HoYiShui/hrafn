@@ -248,12 +248,35 @@ test("General rejects unusable content and invalid batches even alongside signed
     assert.throws(() => parse(content));
   }
   for (const content of [[thinking, text], [thinking, ...reads, { type: "server_tool_use" }],
+    [thinking, { ...completion, caller: { type: "code_execution_20260120", tool_id: "other" } }],
+    [thinking, { ...completion, caller: { type: "direct", extra: true } }],
+    [thinking, { ...completion, caller: { type: "unknown" } }],
     [thinking, ...reads, { ...completion, name: "unknown" }], [thinking, ...reads, { ...reads[0], id: "duplicate" }, { ...reads[1], id: "duplicate" }],
     [thinking, ...reads, { ...reads[0], id: "extra", caller: { type: "direct" }, input: { signature: "extra" } }],
     [thinking, ...reads, { ...completion, input: { ...completion.input, extra: true } }],
     [thinking, completion, { ...completion, id: "other", input: { ...completion.input, basis: "different" } }]]) {
     assert.throws(() => parse(content, "tool_use"));
   }
+});
+
+test("max_tokens stops a truncated batch without executing its prefix or retrying", async t => {
+  const app = await create_general_for_tests(t, (n, res) => {
+    if (n > 1) return [text];
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ id: "msg_cut", role: "assistant", type: "message", usage, stop_reason: "max_tokens",
+      content: [thinking, redacted, { ...completion, caller: { type: "direct" } }, { ...reads[0], input: null }] }));
+  });
+  await app.start("core,agent");
+  const first = await app.send("truncated");
+  const next = await app.send("after-truncation");
+  const db = app.sql();
+  await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM inbox_events WHERE id=? AND semantic_status='processed'").get(next));
+  assert.equal(app.requests.length, 2);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM tool_calls WHERE input_id=?").get(first)?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 1);
+  assert.equal((await (await app.api("/v1/results/truncated")).json()).state, "failed");
+  assert.equal(db.prepare("SELECT json_extract(error_json,'$.kind') AS kind FROM model_calls WHERE status='failed'").get()?.kind, "max_tokens");
+  assert_private_blocks_confined_for_tests(db);
 });
 
 for (const restart of ["core", "agent"]) {
