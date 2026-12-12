@@ -128,7 +128,9 @@ export function apply_watch_command(db: DatabaseSync, input: SessionInput, comma
     text: `已提交观察 ${watch_ref} 的注册申请。用 /watches 查看结果。${args.draft.trigger.kind === "mark_replay" ? mark_scope : "未确认注册前不保证监测"}。` };
 }
 
-export const stale_follow_up = `e.source='core:follow' AND e.semantic_status='pending' AND e.run_id IS NULL
+export const stale_follow_up = `e.source='core:follow' AND e.kind='watch' AND e.semantic_status='pending'
+  AND e.processing_json IS NULL AND (e.run_id IS NULL OR EXISTS (
+    SELECT 1 FROM agent_runs r WHERE r.id=e.run_id AND r.scope_id=e.scope_id AND r.status IN ('succeeded','failed','cancelled')))
   AND NOT (${current_follow_up})`;
 
 export function dismiss_stale_events(db: DatabaseSync, watch_ref: string | null, now: number) {
@@ -138,9 +140,10 @@ export function dismiss_stale_events(db: DatabaseSync, watch_ref: string | null,
         SELECT 1 FROM json_each(e.payload_json,'$.dependents') WHERE value=?))
       RETURNING id,scope_id`).all(now, now, watch_ref, watch_ref, watch_ref);
   for (const event of retired) {
+    const scope_ref = z.uuid().parse(event.scope_id);
     db.prepare(`UPDATE outbox_messages SET status='cancelled',finished_at=max(created_at,?)
-      WHERE dedupe_key=? AND status='queued'`).run(now, `follow:${event.id}`);
-    finish_idle_session_driver(db, z.uuid().parse(event.scope_id), now);
+      WHERE scope_id=? AND dedupe_key=? AND status='queued'`).run(now, scope_ref, `follow:${event.id}`);
+    finish_idle_session_driver(db, scope_ref, now);
   }
 }
 

@@ -122,7 +122,7 @@ function recover_receipts(db: DatabaseSync, work: Work, batch: ToolBatch, core_i
 }
 
 function dismiss_watch_input_if_stale(db: DatabaseSync, work: Work, input_ref: string, now: number) {
-  // The Watch scanner only retires unincorporated events. Keep this Run's binding and delivery history.
+  // The Watch scanner skips live Runs. Keep this Run's binding and delivery history.
   const retired = db.prepare(`UPDATE inbox_events AS e SET semantic_status='processed',processed_at=max(received_at,?),
       processing_json='{"kind":"inapplicable"}' WHERE e.id=? AND e.run_id=? AND e.scope_id=?
       AND e.source='core:follow' AND e.kind='watch' AND e.semantic_status='pending' AND NOT (${current_follow_up})`)

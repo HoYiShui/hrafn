@@ -83,8 +83,8 @@ async function setup_watch_for_tests(t: TestContext, channel: "http" | "telegram
   return { get db() { return db; }, path, core, execute, cancel, send, scope_ref, input_ref, restart, results };
 }
 
-async function prepare_watch_batch_for_tests(t: TestContext, content: object[]) {
-  const app = await setup_watch_for_tests(t, "telegram");
+async function prepare_watch_batch_for_tests(t: TestContext, content: object[], channel: "http" | "telegram" = "telegram") {
+  const app = await setup_watch_for_tests(t, channel);
   const { execute, core, scope_ref, input_ref } = app;
   function claim_work() {
     const claim = execute(operations.claim_scope_work, { scope_ref, lease_owner: randomUUID(), lease_ms: 90_000 });
@@ -169,6 +169,56 @@ test("Session agent closes a periodic Watch cancelled between tool registration 
     disposition: "inapplicable", reason: "input_not_eligible" });
   assert.deepEqual(results(), [[{ tool_call_ref: id, tool_use_id: "read", status: "failed" }]]);
 });
+
+for (const timing of ["cancel before max_tokens", "cancel after max_tokens", "restart after max_tokens", "next period"]) {
+  test(`Core retires a stale Watch input on a failed Run: ${timing}`, async t => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const { app, claim, calls, complete, prepare } = await prepare_watch_batch_for_tests(t, [read], "http");
+    const { execute, input_ref } = app;
+    execute(operations.register_session_tool, calls[0]);
+    assert.equal(execute(operations.commit_session_tool, calls[0]).outcome.kind, "accepted");
+    assert.equal(complete(claim), "completed");
+    const step = prepare(claim);
+    assert.equal(step.kind, "model");
+    assert.equal(step.input.active_input_ref, input_ref);
+    const event = () => app.db.prepare(`SELECT run_id,incorporated_checkpoint_id,semantic_status,processing_json
+      FROM inbox_events WHERE id=?`).get(input_ref);
+    const reminder = () => app.db.prepare("SELECT * FROM outbox_messages WHERE dedupe_key=?").get(`follow:${input_ref}`);
+    const tools = () => app.db.prepare("SELECT * FROM tool_calls").all();
+    const original = event(), sent = reminder(), receipts = tools(), results = app.results();
+    assert.equal(sent?.status, "sent");
+    assert.equal(original?.run_id, claim.run_ref);
+    assert.equal(original?.semantic_status, "pending");
+    if (timing === "cancel before max_tokens" || timing === "restart after max_tokens") app.cancel();
+    assert.equal(execute(operations.has_watch_work, Date.now()), false);
+    assert.deepEqual(event(), original);
+    assert.equal(execute(operations.record_model_failure, { claim, model_call_ref: step.model_call_ref, status: "max_tokens" }), false);
+    const run = () => app.db.prepare("SELECT * FROM agent_runs WHERE id=?").get(claim.run_ref);
+    const failed = run();
+    assert.equal(failed?.status, "failed");
+    assert.equal(JSON.parse(String(failed.error_json)).kind, "model_failure");
+    if (timing === "restart after max_tokens") {
+      await app.restart();
+      assert.deepEqual(event(), original);
+      execute(operations.recover_watch_work);
+    } else if (timing === "cancel after max_tokens") {
+      assert.equal(execute(operations.has_watch_work, Date.now()), false);
+      app.cancel();
+    } else {
+      if (timing === "next period") t.mock.timers.tick(60_000);
+      if (execute(operations.has_watch_work, Date.now())) execute(operations.advance_watches);
+    }
+    assert.deepEqual({ ...event() }, { ...original, semantic_status: "processed", processing_json: '{"kind":"inapplicable"}' });
+    assert.equal(execute(operations.has_watch_work, Date.now()), false);
+    assert.deepEqual(run(), failed);
+    assert.deepEqual(reminder(), sent);
+    assert.deepEqual(tools(), receipts);
+    assert.deepEqual(app.results(), results);
+    const pending = app.db.prepare(`SELECT json_extract(payload_json,'$.trigger_generation') generation FROM inbox_events
+      WHERE kind='watch' AND semantic_status='pending'`).all();
+    assert.deepEqual(pending.map(row => row.generation), timing === "next period" ? [2] : []);
+  });
+}
 
 test("A lost Watch denial survives restart and preserves the first result and the next period", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
