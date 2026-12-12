@@ -366,6 +366,56 @@ test("native callbacks and HTTP race for the same selected ItemRef", { timeout: 
     telegram_end_to_end_ms: stats(end_to_end.telegram) }));
 });
 
+test("both channels can commit first and the later choice leaves the same single job", { timeout: 150_000 }, async t => {
+  const f = await setup_orders_for_tests(t, true);
+  const { tg, db } = f;
+  assert.ok(tg);
+  const rounds = process.argv.includes("--five-rounds") ? 5 : 1;
+  const size = rounds === 5 ? 100 : 4;
+  const selected: string[] = [];
+  for (let round = 0; round < rounds; round++) {
+    const views = await Promise.all(Array.from({ length: size }, () => f.propose()));
+    const pairs = await Promise.all(views.map(async ({ approve }, index) => {
+      const { view_ref, item_refs } = approve.args;
+      const update = 2000 + round * size + index;
+      const position = index % 2;
+      const item = z.uuid().parse(item_refs[position]);
+      const callback = callback_for_tests(update, view_ref, await f.remote(view_ref), position + 1);
+      return { item, update, callback, choose: () => f.send(confirm(view_ref, [item]), `mixed-${update}`) };
+    }));
+    const native_first = pairs.slice(0, size / 2);
+    const http_first = pairs.slice(size / 2);
+    tg.updates.push(...native_first.map(pair => pair.callback));
+    const [approved] = await Promise.all([
+      Promise.all(http_first.map(pair => pair.choose())),
+      wait_for_for_tests(() => native_first.every(pair => !!get_native_receipt(db, pair.update)), 20_000),
+    ]);
+    for (const { body } of approved) assert.equal(body.state, "approved");
+    for (const pair of native_first) assert.equal(get_native_receipt(db, pair.update)?.state, "approved");
+    tg.updates.push(...http_first.map(pair => pair.callback));
+    const [refused] = await Promise.all([
+      Promise.all(native_first.map(pair => pair.choose())),
+      wait_for_for_tests(() => http_first.every(pair => !!get_native_receipt(db, pair.update)), 20_000),
+    ]);
+    for (const { body } of refused) assert.equal(body.reason, "already_decided");
+    for (const pair of http_first) assert.equal(get_native_receipt(db, pair.update)?.reason, "already_decided");
+    selected.push(...pairs.map(pair => pair.item));
+    const jobs = db.prepare("SELECT item_id,status FROM jobs WHERE kind='submit_order' ORDER BY item_id").all();
+    const items = db.prepare("SELECT id FROM proposal_items WHERE kind='order' AND status='approved' ORDER BY id").all();
+    const decisions = db.prepare(`SELECT d.first_selected_item_id id FROM proposal_decisions d
+      JOIN proposal_items i ON i.id=d.first_selected_item_id WHERE i.kind='order' AND d.action='approve'
+      AND d.outcome='accepted' ORDER BY d.first_selected_item_id`).all();
+    const expected = selected.toSorted();
+    assert.deepEqual(jobs.map(row => row.item_id), expected);
+    assert.ok(jobs.every(row => row.status === "queued"));
+    assert.deepEqual(items.map(row => row.id), expected);
+    assert.deepEqual(decisions.map(row => row.id), expected);
+    t.diagnostic(JSON.stringify({ round: round + 1, native_first: native_first.length, http_first: http_first.length, verified_jobs: jobs.length }));
+  }
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM orders").get()?.n, 0);
+});
+
 for (const cut of ["before_commit", "after_commit"]) {
   test(`SIGKILL at ${cut} preserves one approval after explicit redelivery`, { timeout: 30_000 }, async t => {
     const f = await setup_orders_for_tests(t);
