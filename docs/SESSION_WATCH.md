@@ -38,9 +38,11 @@ session09 | jq '{watches,follow_up,records:.context.records,links:.context.links
 
 ## 在 Topic 操作
 
-在原 Topic 发送 `/watches` 查看系统版本和最近 8 项。用 `/watch ` 加一行命令 JSON 提交观察、复议草案、证据或讨论。使用这个 Topic 自己的 Session 和版本编号。回复固定提醒时，把消息末尾的 `<回复>` 换成正文，保留 `/discuss` 和提醒编号。独立观点用 `/discuss 正文`。只发编号会收到格式提示，原提醒仍待处理。
+在原 Topic 发送 `/watches` 查看系统版本和最近 8 项。用 `/watch ` 加一行命令 JSON 提交观察、复议草案、证据或讨论。使用这个 Topic 自己的 Session 和版本编号。需要模型分析时，在本话题对机器人已发送的固定提醒点“回复”，直接输入问题。[普通对话与恢复](SESSION_CONVERSATION.md)
 
-`/discuss` 由 core 按结构化命令保存。它可以引用本 Session 的固定提醒。通过 HTTP 提交 `kind: discuss` 或通过 `/watch` 提交命令 JSON 时，可同时填写 `branches`。普通 Session 自由文本只进入持久 Inbox，保持待处理，仍可能阻止确认。结构化讨论不会消费已有自由文本，也不会启动 Session 模型。自由文本的模型消费由 09b 单独交付。
+只想保存观点或 agent 离线时，把提醒末尾的 `<回复>` 换成正文，保留 `/discuss` 和提醒编号。独立观点用 `/discuss 正文`。只发编号会收到格式提示，原提醒仍待处理。
+
+`/discuss` 由 core 按结构化命令保存。它可以引用本 Session 的固定提醒。通过 HTTP 提交 `kind: discuss` 或通过 `/watch` 提交命令 JSON 时，可同时填写 `branches`。结构化讨论不调用模型，也不会解除已有普通文本对确认的限制。
 
 | 操作 | 命令与条件 |
 | --- | --- |
