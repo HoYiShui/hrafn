@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { request } from "node:http";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { create_simulator_reader, create_simulator_sender,
+  SimulatorHttpError as AdapterHttpError,
+} from "../../src/adapters/exchanges/simulator/client.js";
+import { simulator_account, submission, type SimulatorAccount } from "../../src/adapters/exchanges/simulator/protocol.js";
 import { create_reader_for_tests, create_sender_for_tests, create_simulator_for_tests, SimulatorHttpError,
   type Access, type SimOrderRef, type Submission,
 } from "./simulator/fixture.js";
@@ -371,4 +376,178 @@ test("recover 50 hidden fills after a process kill using read access alone", asy
   assert.deepEqual(visible.fills, hidden.fills);
   assert.deepEqual(await fixture.inspect(), visible);
   t.diagnostic(`50-intent fixture round: ${Math.round(performance.now() - started_at)} ms`);
+});
+
+const empty_account = "sim-demo-empty";
+const open_account = "sim-demo-open";
+
+function create_trade_order(account_id: string, quantity: string, trade: NonNullable<Submission["trade"]>) {
+  const ref = randomUUID();
+  const order_ref = { account_id, client_order_id: `synthetic-${ref}` };
+  const order = { ...order_ref, quantity, trade, fault: "normal" } satisfies Submission;
+  return { ref, order, order_ref };
+}
+
+function assert_account(
+  { observed_at_ms, ...account }: SimulatorAccount, account_id: string, available: string,
+  positions: SimulatorAccount["positions"], reducible: SimulatorAccount["positions"], accounted_attempt_refs: string[],
+) {
+  assert.ok(Number.isSafeInteger(observed_at_ms) && observed_at_ms > 0);
+  assert.deepEqual(account, { account_id, positions, margin: { kind: "known", value: { asset: "USDC", available } },
+    execution: { frozen: false, combination: "independent", reducible, accounted_attempt_refs } });
+}
+
+function is_account_capacity_error(error: unknown) {
+  return error instanceof AdapterHttpError && error.status === 422;
+}
+
+const btc_long = { market: "BTC", side: "long", quantity: "1" } as const;
+const btc_buy = { market: "BTC", side: "buy", position_effect: "increase" } as const;
+const btc_reduce = { market: "BTC", side: "sell", position_effect: "reduce" } as const;
+
+test("read only the two demo accounts through the production sender", async t => {
+  const { fixture, access } = await start_fixture(t);
+  const sender = create_simulator_sender(access.send_access);
+  const reader = create_simulator_reader(access.read_access);
+  const endpoint = `/account?account_id=${empty_account}`;
+  assert.equal("get_account" in reader, false);
+  assert.equal("submit_order" in reader, false);
+  assert.equal(await request_status(access.read_access, "GET", endpoint), 403);
+  assert.equal(await request_status(access.send_access, "POST", endpoint), 404);
+  for (const path of ["/account", "/account?account_id=sim-alpha", `${endpoint}&account_id=${open_account}`,
+    `${endpoint}&client_order_id=synthetic-shared`]) {
+    assert.equal(await request_status(access.send_access, "GET", path), 400);
+  }
+  await assert.rejects(sender.get_account("sim-alpha"), { name: "ZodError" });
+  await assert.rejects(sender.get_account(empty_account, AbortSignal.abort()), { code: "ABORT_ERR" });
+
+  const empty = await sender.get_account(empty_account);
+  assert_account(empty, empty_account, "50000", [], [], []);
+  assert_account(await sender.get_account(open_account), open_account, "50000", [btc_long], [btc_long], []);
+  assert.equal(simulator_account.safeParse({ ...empty, orders: [] }).success, false);
+  assert.equal(simulator_account.safeParse({ ...empty, execution: { ...empty.execution, fill_ids: [] } }).success, false);
+  assert.equal(simulator_account.safeParse({ ...empty, positions: [{ ...btc_long, quantity: 1 }] }).success, false);
+
+  const { order } = create_trade_order(empty_account, "1", btc_buy);
+  for (const trade of [{ ...btc_buy, market: "DOGE" }, { ...btc_buy, side: "long" },
+    { ...btc_buy, position_effect: "close" }, { ...btc_buy, price: "1" }, null]) {
+    const invalid = { ...order, trade };
+    assert.equal(submission.safeParse(invalid).success, false);
+    assert.equal(await request_status(access.send_access, "POST", "/submit", JSON.stringify(invalid)), 400);
+  }
+  assert.deepEqual(await fixture.inspect(), { receipts: [], submissions: [], orders: [], fills: [] });
+  assert.equal((await sender.submit_order({ ...normal, account_id: open_account })).kind, "accepted");
+  assert_account(await sender.get_account(open_account), open_account, "50000", [btc_long], [btc_long], []);
+});
+
+test("hold margin once for increases and release only the cancelled remainder", async t => {
+  const { fixture, access } = await start_fixture(t);
+  const sender = create_simulator_sender(access.send_access);
+  const trade = create_trade_order(empty_account, "4", { market: "ETH", side: "sell", position_effect: "increase" });
+  const partial = { ...trade.order, fault: "partial_fill", fill_quantities: ["0.5", "0.25"] } satisfies Submission;
+  const result = await sender.submit_order(partial);
+  assert.equal(result.kind, "accepted");
+  assert.deepEqual(await sender.submit_order(partial), { ...result, duplicate: true });
+  const eth_short = { market: "ETH", side: "short", quantity: "0.75" } as const;
+  assert_account(await sender.get_account(empty_account), empty_account, "40000", [eth_short], [eth_short], [trade.ref]);
+
+  await fixture.fill_next(trade.order_ref, { sequence: 3, quantity: "0.1250000000000000000001" });
+  const filled = { ...eth_short, quantity: "0.8750000000000000000001" };
+  assert_account(await sender.get_account(empty_account), empty_account, "40000", [filled], [filled], [trade.ref]);
+  await fixture.cancel_remaining(trade.order_ref);
+  const available = "47812.49999999999999999975";
+  assert_account(await sender.get_account(empty_account), empty_account, available, [filled], [filled], [trade.ref]);
+  await assert.rejects(sender.submit_order(create_trade_order(empty_account, "0.96", btc_buy).order), is_account_capacity_error);
+
+  const other = create_trade_order(empty_account, "1", { market: "SOL", side: "buy", position_effect: "increase" });
+  assert.equal((await sender.submit_order(other.order)).kind, "accepted");
+  assert_account(await sender.get_account(empty_account), empty_account, "47712.49999999999999999975",
+    [filled], [filled], [trade.ref, other.ref]);
+  await fixture.cancel_remaining(other.order_ref);
+  assert_account(await sender.get_account(empty_account), empty_account, available, [filled], [filled], [trade.ref]);
+  assert_account(await sender.get_account(open_account), open_account, "50000", [btc_long], [btc_long], []);
+});
+
+test("accept only one of two concurrent orders competing for the same margin", async t => {
+  const { fixture, access } = await start_fixture(t);
+  const sender = create_simulator_sender(access.send_access);
+  const orders = [create_trade_order(empty_account, "1", btc_buy), create_trade_order(empty_account, "1", btc_buy)];
+  const results = await Promise.allSettled(orders.map(({ order }) => sender.submit_order(order)));
+  const [first_result, second_result] = results;
+  assert.ok(first_result && second_result);
+  assert.notEqual(first_result.status, second_result.status);
+  const accepted = results.find(result => result.status === "fulfilled");
+  const rejected = results.find(result => result.status === "rejected");
+  assert.equal(accepted?.value.kind, "accepted");
+  assert.ok(is_account_capacity_error(rejected?.reason));
+  const { receipts, orders: recorded } = await fixture.inspect();
+  assert.equal(receipts.length, 2);
+  assert.equal(recorded.length, 1);
+  const refs = orders.filter(({ order }) => order.client_order_id === recorded[0]?.client_order_id).map(({ ref }) => ref);
+  assert.equal(refs.length, 1);
+  assert_account(await sender.get_account(empty_account), empty_account, "0", [], [], refs);
+});
+
+test("freeze only the open reduction and release its unfilled quantity on cancellation", async t => {
+  const { fixture, access } = await start_fixture(t);
+  const sender = create_simulator_sender(access.send_access);
+  const trade = create_trade_order(open_account, "0.8", btc_reduce);
+  assert.equal((await sender.submit_order({ ...trade.order, fault: "partial_fill", fill_quantities: ["0.1", "0.2"] })).kind,
+    "accepted");
+  const held = { ...btc_long, quantity: "0.2" };
+  assert_account(await sender.get_account(open_account), open_account, "65000", [{ ...btc_long, quantity: "0.7" }],
+    [held], [trade.ref]);
+  const excess = create_trade_order(open_account, "0.3", btc_reduce);
+  await assert.rejects(sender.submit_order(excess.order), is_account_capacity_error);
+
+  await fixture.fill_next(trade.order_ref, { sequence: 3, quantity: "0.125" });
+  const residual = { ...btc_long, quantity: "0.575" };
+  assert_account(await sender.get_account(open_account), open_account, "71250", [residual], [held], [trade.ref]);
+  await fixture.cancel_remaining(trade.order_ref);
+  assert_account(await sender.get_account(open_account), open_account, "71250", [residual], [residual], [trade.ref]);
+  await assert.rejects(sender.submit_order(excess.order), is_account_capacity_error);
+  assert.equal((await sender.submit_order(create_trade_order(open_account, "0.575", btc_reduce).order)).kind, "accepted");
+  const current = await sender.get_account(open_account);
+  assert.deepEqual(current.positions, [residual]);
+  assert.deepEqual(current.execution.reducible, []);
+});
+
+test("account for hidden fills and delay accounting until acceptance, including after restart", async t => {
+  const { fixture, access } = await start_fixture(t);
+  const sender = create_simulator_sender(access.send_access);
+  const deferred = create_trade_order(empty_account, "0.3", btc_buy);
+  const controller = new AbortController();
+  const lost = assert.rejects(sender.submit_order({ ...deferred.order, fault: "defer_acceptance" }, controller.signal),
+    { code: "ABORT_ERR" });
+  try {
+    await wait_until(async () => (await fixture.inspect()).receipts.length === 1);
+    assert_account(await sender.get_account(empty_account), empty_account, "50000", [], [], []);
+  } finally {
+    controller.abort();
+    await lost;
+  }
+
+  const hidden = create_trade_order(empty_account, "0.8", btc_buy);
+  await assert.rejects(sender.submit_order({ ...hidden.order, fault: "hide_filled_history" }), { code: "ECONNRESET" });
+  const position = { ...btc_long, quantity: "0.8" };
+  assert_account(await sender.get_account(empty_account), empty_account, "10000", [position], [position], [hidden.ref]);
+  await fixture.stop("SIGKILL");
+  const restarted = await fixture.start();
+  const reader = create_simulator_reader(restarted.read_access);
+  const restarted_sender = create_simulator_sender(restarted.send_access);
+  assert.equal((await reader.get_history(hidden.order_ref)).kind, "unknown");
+  assert_account(await restarted_sender.get_account(empty_account), empty_account, "10000", [position], [position], [hidden.ref]);
+  await assert.rejects(fixture.release(deferred.order_ref), /insufficient_account_capacity/);
+  assert.equal((await reader.get_history(deferred.order_ref)).kind, "unknown");
+  await fixture.release(hidden.order_ref);
+  assert.equal((await reader.get_history(hidden.order_ref)).kind, "found");
+  assert_account(await restarted_sender.get_account(empty_account), empty_account, "10000", [position], [position], [hidden.ref]);
+
+  const reduction = create_trade_order(empty_account, "0.2", btc_reduce);
+  await assert.rejects(restarted_sender.submit_order({ ...reduction.order, fault: "hide_filled_history" }), { code: "ECONNRESET" });
+  await fixture.release(deferred.order_ref);
+  const residual = { ...btc_long, quantity: "0.6" };
+  assert_account(await restarted_sender.get_account(empty_account), empty_account, "5000",
+    [residual], [residual], [hidden.ref, reduction.ref, deferred.ref]);
+  assert.equal((await fixture.inspect()).receipts.length, 3);
 });
