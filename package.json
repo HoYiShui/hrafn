@@ -16,6 +16,7 @@
     "test:cli": "node --import tsx --test tests/cli/inspect.test.ts",
     "test:general": "node --import tsx --test tests/recovery/general.test.ts",
     "test:bindings": "node --import tsx --test tests/scenarios/session-*.test.ts",
+    "test:facts": "node --import tsx --test tests/contracts/facts*.test.ts tests/contracts/*-facts.test.ts tests/contracts/feed.test.ts tests/contracts/mark.test.ts",
     "test:binding-race": "node --import tsx tests/scenarios/session-race.test.ts --full-race",
     "test:recovery": "node --import tsx --test tests/recovery/*.test.ts",
     "hrafn": "node --disable-warning=ExperimentalWarning --import tsx src/cli/main.ts",

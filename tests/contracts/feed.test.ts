@@ -6,6 +6,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocketServer, type WebSocket } from "ws";
 import { MarketFeed } from "../../src/adapters/exchanges/feed.js";
+import { depth_stream } from "../../src/adapters/exchanges/market.js";
 import { read_exchange } from "../../src/adapters/exchanges/transport.js";
 
 async function loopback(t: TestContext) {
@@ -145,5 +146,71 @@ test("five interrupted feeds recover the newest snapshot after 1000 out-of-order
   }
   assert.deepEqual({ requests, subscriptions: peers.length }, { requests: 10, subscriptions: 10 });
   const [min, , median, , max] = results.sort((a, b) => a - b);
-  t.diagnostic(JSON.stringify({ min, median, max }));
+  t.diagnostic(JSON.stringify({ exchange: "hyperliquid", min, median, max }));
+});
+
+test("five Backpack feeds recover from a gap after 1000 repeated and out-of-order deltas each", async t => {
+  const { server, target } = await loopback(t);
+  const wss = new WebSocketServer({ server });
+  const peers: WebSocket[] = [];
+  const results: number[] = [];
+  const now = Date.now() - 5000;
+  const snapshot_id = 9007199254740993n;
+  let requests = 0;
+  t.after(() => wss.close());
+  wss.on("connection", peer => peer.on("message", data => {
+    assert.deepEqual(JSON.parse(data.toString()), { method: "SUBSCRIBE", params: [depth_stream] });
+    peers.push(peer);
+  }));
+  server.on("request", (req, res) => {
+    req.resume();
+    const offset = requests++ % 3;
+    const price = offset === 2 ? precise : "2";
+    res.end(`{"timestamp":${now + offset}000,"lastUpdateId":${snapshot_id + BigInt(offset)},"bids":[[${price},0.0100],["1","1"]],"asks":[["5","2"]]}`);
+  });
+  function delta(id: bigint) {
+    return `{"stream":"${depth_stream}","data":{"s":"BTC_USDC","e":"depth","T":${now + 1}000,"U":${id},"u":${id},"b":[["2","0"]],"a":[]}}`;
+  }
+  for (let round = 0; round < 5; round++) {
+    let frames = 0, obsolete = 0;
+    const feed = new MarketFeed("backpack", target, () => {
+      frames++;
+      if (feed.get().status === "current") obsolete++;
+    });
+    t.after(() => feed.stop());
+    const reconnect = async (connections: number) => {
+      await feed.connect(AbortSignal.timeout(2000));
+      await wait_until(() => peers.length === round * 3 + connections);
+    };
+    await reconnect(1);
+    assert.equal(feed.get().quote?.bid.price, "2");
+    peers.at(-1)!.send(delta(snapshot_id + 2n));
+    await wait_until(() => feed.get().reason === "gap");
+    frames = 0;
+    const start = performance.now();
+    peers.at(-1)!.terminate();
+    await wait_until(() => feed.get().reason === "disconnected");
+    await reconnect(2);
+    if (feed.get().status === "current") obsolete++;
+    const peer = peers.at(-1)!;
+    for (let i = 1; i <= 1000; i++) {
+      peer.send(delta(i % 5 === 0 ? snapshot_id + 2n : snapshot_id - BigInt(i)));
+    }
+    await wait_until(() => frames === 1000);
+    assert.equal(feed.get().quote, null);
+    await reconnect(3);
+    const restored = feed.get();
+    const elapsed = performance.now() - start;
+    const loss = Number(restored.quote?.bid.price !== precise) + Number(restored.quote?.bid.quantity !== "0.0100")
+      + Number(restored.update_id !== String(snapshot_id + 2n));
+    assert.equal(restored.status, "current");
+    assert.deepEqual({ obsolete, loss }, { obsolete: 0, loss: 0 });
+    results.push(elapsed);
+    t.diagnostic(JSON.stringify({ exchange: "backpack", round, frames, obsolete, loss, recovery_ms: elapsed }));
+    feed.stop();
+    assert.equal(feed.get().status, "stale");
+  }
+  assert.deepEqual({ requests, subscriptions: peers.length }, { requests: 15, subscriptions: 15 });
+  const [min, , median, , max] = results.sort((a, b) => a - b);
+  t.diagnostic(JSON.stringify({ exchange: "backpack", min, median, max }));
 });
