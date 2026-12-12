@@ -65,7 +65,7 @@ function has_pending_input(db: DatabaseSync, id: string, run: string | null): bo
     AND (run_id IS NULL OR run_id=?) LIMIT 1`).get(id, run);
 }
 
-const awaits_input_recovery = `EXISTS (SELECT 1 FROM inbox_events e WHERE e.run_id=r.id
+const awaits_input_recovery = `EXISTS (SELECT 1 FROM inbox_events e WHERE e.scope_id=r.scope_id AND e.run_id=r.id
   AND e.semantic_status='pending' AND ${failed_session_input})`;
 
 function claim_scope_work(db: DatabaseSync, request: RunWorker & { scope_ref: string }): RunClaim | null {

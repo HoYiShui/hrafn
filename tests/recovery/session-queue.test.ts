@@ -76,7 +76,8 @@ async function setup_queue_for_tests(t: TestContext, on_request: (res: ServerRes
   const state = (ref: string) => db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(ref)?.semantic_status;
   const visible = () => requests.map(body => z.object({ inputs: z.array(input) })
     .parse(JSON.parse(request.parse(body).messages[0].content)).inputs);
-  return { db, post, send, result, state, start_agent, visible };
+  const scope_ref = z.uuid().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session)?.id);
+  return { db, post, send, result, scope_ref, state, start_agent, visible };
 }
 
 test("Session shows queued conflicting text together and admits late text at the next model boundary", async t => {
@@ -100,6 +101,11 @@ test("Session shows queued conflicting text together and admits late text at the
   t.diagnostic(`visible=${JSON.stringify(seen.map(batch => batch.length))}`);
   assert.deepEqual(seen.map(batch => batch.map(row => row.input_ref)), [[first, second], [second, third], [third]]);
   assert.deepEqual(seen.map(batch => batch.filter(row => row.active).map(row => row.input_ref)), [[first], [second], [third]]);
+  const persisted = app.db.prepare(`SELECT c.state_json,t.input_id FROM model_calls m JOIN checkpoints c ON c.id=m.input_checkpoint_id
+    JOIN tool_calls t ON t.model_call_id=m.id ORDER BY c.sequence`).all();
+  assert.deepEqual(persisted.map(row => row.input_id), [first, second, third]);
+  assert.deepEqual(persisted.map(row => JSON.parse(z.string().parse(row.state_json))), seen.map(batch => ({ version: 1,
+    kind: "run_input", visible_input_refs: batch.map(row => row.input_ref), active_input_ref: batch.find(row => row.active)?.input_ref })));
   assert.deepEqual(seen[0]?.map(row => row.text), ["同意绑定", "等等，撤回同意"]);
   for (const [index, id] of ["first", "second", "third"].entries()) {
     assert.equal((await app.result(id)).text, `reply ${index + 1}`);
@@ -135,4 +141,37 @@ test("Session resumes incorporated follow-ups after explicit recovery of the fai
   assert.deepEqual(app.visible().map(batch => batch.map(row => row.input_ref)), [[first, second], [first, second], [first, second], [second]]);
   assert.equal(app.db.prepare("SELECT count(*) n FROM account_bindings").get()?.n, 0);
   assert.equal((await app.post(approve)).state, "active");
+});
+
+test("Session bounds model visibility and excludes unverified user and Watch sources", async t => {
+  let held: ServerResponse | undefined;
+  const app = await setup_queue_for_tests(t, (res, index) => {
+    if (index === 0) held = res;
+    else answer_for_tests(res, "queued reply");
+  });
+  const approve = response_fields.parse((await app.post({ kind: "account_bind", account_ref: "demo-empty" })).approve);
+  const seed = app.db.prepare(`INSERT INTO inbox_events (id,scope_id,seq,source,source_event_id,kind,payload_json,principal_json,
+    schema_version,received_at,semantic_status) VALUES (?, ?, (SELECT max(seq)+1 FROM inbox_events WHERE scope_id=?),
+    ?, ?, ?, ?, ?, 1, ?, 'pending')`);
+  const watch = randomUUID();
+  seed.run(watch, app.scope_ref, app.scope_ref, "core:follow", watch, "watch", '{"text":"unverified watch"}', null, Date.now());
+  const refs: string[] = [];
+  for (let i = 0; i < 8; i++) refs.push(await app.send(`queued-${i}`, `用户输入 ${i}`));
+  const forged = randomUUID();
+  seed.run(forged, app.scope_ref, app.scope_ref, "http", forged, "user_message", '{"text":"unverified user"}',
+    '{"kind":"user","id":"unrecognized"}', Date.now());
+  refs.push(await app.send("last-real", "用户输入 8"));
+  await app.start_agent();
+  await wait_for_for_tests(() => held !== undefined);
+  assert.deepEqual(app.visible()[0]?.map(row => row.input_ref), refs.slice(0, 8));
+  assert.equal((await app.post(approve)).reason, "pending_text");
+  assert.ok(held);
+  answer_for_tests(held, "queued reply");
+  await wait_for_for_tests(() => refs.every(ref => app.state(ref) === "processed"));
+  const seen = app.visible();
+  assert.deepEqual(seen.map(batch => batch.find(row => row.active)?.input_ref), refs);
+  assert.ok(seen.every(batch => batch.length <= 8 && batch.every(row => refs.includes(row.input_ref))));
+  assert.equal(app.state(forged), "pending");
+  assert.equal((await app.post(approve)).reason, "pending_text");
+  assert.equal(app.db.prepare(`SELECT count(*) n FROM proposal_decisions WHERE outcome='accepted'`).get()?.n, 0);
 });

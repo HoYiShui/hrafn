@@ -48,12 +48,13 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
   return { system, records, watches, pending_items, clarifications, history };
 }
 
-export function get_session_input(db: DatabaseSync, scope: string, active: string) {
+export function get_session_input(db: DatabaseSync, scope: string, input_ref: string) {
   const row = z.object({ seq: z.int(), kind: z.enum(["user_message", "watch"]), received_at_ms: z.int(),
-    payload_json: z.string() }).parse(db.prepare(`SELECT seq,kind,received_at received_at_ms,payload_json FROM inbox_events
-    WHERE id=? AND scope_id=? AND semantic_status='pending'`).get(active, scope));
+    payload_json: z.string() }).parse(db.prepare(`SELECT seq,kind,received_at received_at_ms,payload_json FROM inbox_events e
+    WHERE id=? AND scope_id=? AND semantic_status='pending' AND (kind<>'watch' OR (${current_follow_up}))`)
+    .get(input_ref, scope, Date.now()));
   const { seq, kind, received_at_ms } = row;
-  const origin = { input_ref: active, active: true, seq, kind, received_at_ms };
+  const origin = { input_ref, seq, kind, received_at_ms };
   if (kind === "watch") return { ...origin, event: JSON.parse(row.payload_json) };
   const { text, reply_to } = z.object({ text: z.string(), reply_to: z.string().optional() }).parse(JSON.parse(row.payload_json));
   const reminder = reply_to && db.prepare(`SELECT e.id input_ref,e.payload_json,m.id message_ref,
@@ -61,6 +62,6 @@ export function get_session_input(db: DatabaseSync, scope: string, active: strin
     FROM inbox_events a JOIN inbox_events e ON e.scope_id=a.scope_id AND e.seq<a.seq AND e.source='core:follow'
     JOIN outbox_messages m ON m.scope_id=e.scope_id AND m.dedupe_key='follow:'||e.id
       AND m.status='sent' AND m.result_remote_message_id=? AND m.target_snapshot_json=json_extract(a.payload_json,'$.target')
-    WHERE a.id=? AND a.scope_id=?`).get(Date.now(), reply_to, active, scope);
+    WHERE a.id=? AND a.scope_id=?`).get(Date.now(), reply_to, input_ref, scope);
   return { ...origin, text, reminder };
 }
