@@ -106,6 +106,7 @@ async function create_general_for_tests(t: TestContext, replay: (index: number, 
     return fetch(`http://127.0.0.1:${env.TOOL_RUNTIME_PORT}${path}`, { method: "POST", redirect: "error",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(4000) });
   }
+  const recovered: unknown[] = [];
   function proxy_tools(on_tool: (body: string, res: ServerResponse) => Promise<void>, offline = () => false) {
     return serve_for_tests(t, async (body, path, res) => {
       if (path === "/v1/tools") return on_tool(body, res);
@@ -114,10 +115,12 @@ async function create_general_for_tests(t: TestContext, replay: (index: number, 
       assert.deepEqual(Object.keys(work).sort(), ["claim_generation", "run_ref", "scope"]);
       if (offline()) return void res.writeHead(503).end();
       const response = await invoke(work, env.TOOL_RUNTIME_TOKEN, path);
-      res.writeHead(response.status).end(await response.text());
+      const data = await response.text();
+      if (response.ok) recovered.push(...z.object({ receipts: z.array(z.unknown()) }).parse(JSON.parse(data)).receipts);
+      res.writeHead(response.status).end(data);
     });
   }
-  return { ...core, requests, sql, start, send, invoke, proxy_tools, env };
+  return { ...core, requests, sql, start, send, invoke, proxy_tools, recovered, env };
 }
 
 test("the running core and agent children have independent allowlisted environments", async t => {
@@ -301,7 +304,6 @@ for (const restart of ["core", "agent"]) {
     let lost = false;
     let release = false;
     let saved: unknown;
-    let recovered: unknown;
     const proxy = await app.proxy_tools(async (body, res) => {
       const call = tool_request.parse(JSON.parse(body));
       calls.push(call);
@@ -318,7 +320,6 @@ for (const restart of ["core", "agent"]) {
         res.destroy();
         return;
       }
-      if (call.host.tool_call_ref === calls[0]?.host.tool_call_ref) recovered = result;
       res.end(JSON.stringify(result));
     }, () => restart === "core" && lost && !release);
     const agent = await app.start("agent", { TOOL_RUNTIME_PORT: proxy });
@@ -334,7 +335,9 @@ for (const restart of ["core", "agent"]) {
     assert.equal((await access({ ...work, input_ref: later })).status, 400);
     assert.equal((await access({ ...work, claim_generation: 999 })).status, 403);
     assert.equal((await app.api("/v1/general/access", { method: "POST", body: work })).status, 404);
-    assert.deepEqual(await (await access(work)).json(), { schema_version: 1, kind: "general_access", ...work, input_ref: ref, allowed: true });
+    assert.deepEqual(await (await access(work)).json(), {
+      schema_version: 1, kind: "general_access", ...work, input_ref: ref, allowed: true, receipts: [saved],
+    });
     const replay = await app.invoke(first);
     assert.deepEqual(await replay.json(), saved);
     for (const host of [{ input_ref: later }, { tool_call_ref: randomUUID() }, { claim_generation: 999 },
@@ -365,7 +368,8 @@ for (const restart of ["core", "agent"]) {
     assert.equal(db.prepare("SELECT count(*) AS n FROM agent_runs").get()?.n, 1);
     const rows = db.prepare("SELECT * FROM tool_calls WHERE input_id=? ORDER BY rowid").all(ref);
     assert.equal(rows.length, 2);
-    assert.deepEqual(recovered, saved);
+    assert.deepEqual(app.recovered.at(-1), saved);
+    assert.equal(calls.filter(call => call.host.tool_call_ref === first.host.tool_call_ref).length, 1);
     assert.equal(rows[0]?.id, first.host.tool_call_ref);
     assert.equal(rows[0]?.idempotency_key, `general:${ref}`);
     assert.equal(rows[0]?.claim_generation, first.host.claim_generation);

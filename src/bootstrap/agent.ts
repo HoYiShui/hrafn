@@ -9,13 +9,15 @@ import { open_database, retry_database_while_busy, type Database } from "../stor
 import type { RoleConfig } from "./config.js";
 
 type AgentConfig = Extract<RoleConfig, { kind: "agent" }>;
+const tool_timeout_ms = 4000;
+const busy_timeout_ms = 1000;
 
 function create_general_stepper(db: Database, config: AgentConfig, signal: AbortSignal) {
   const send = create_messages_client(config);
   function post_to_core(path: "/v1/tools" | "/v1/general/access", request: object) {
     return fetch(`http://${loopback}:${config.TOOL_RUNTIME_PORT}${path}`, {
       method: "POST", headers: { authorization: `Bearer ${config.TOOL_RUNTIME_TOKEN}`, "content-type": "application/json" },
-      body: JSON.stringify(request), redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(4000)]),
+      body: JSON.stringify(request), redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(tool_timeout_ms)]),
     });
   }
   async function request_model(claim: RunClaim, step: ModelStep) {
@@ -31,6 +33,8 @@ function create_general_stepper(db: Database, config: AgentConfig, signal: Abort
     request_model, resume_model: request_model,
     async resume_tools(claim, batch) {
       for (const call of batch.tools) {
+        if (call.status === "succeeded" || call.status === "failed") continue;
+        if (Date.now() + tool_timeout_ms + busy_timeout_ms >= claim.lease_expires_at_ms) return "renew";
         const request = general_request.parse({ kind: "general_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
           host: { scope: claim.scope, run_ref: claim.run_ref, claim_generation: claim.claim_generation,
             model_call_ref: batch.model_call_ref, input_ref: batch.input.active_input_ref, tool_call_ref: call.tool_call_ref } });
@@ -64,7 +68,7 @@ function create_general_stepper(db: Database, config: AgentConfig, signal: Abort
 
 async function run_general(db: Database, config: AgentConfig, signal: AbortSignal) {
   const authorize_step = create_general_stepper(db, config, signal);
-  const lease_ms = (config.LLM_TIMEOUT_MS ?? 30000) + 6000;
+  const lease_ms = (config.LLM_TIMEOUT_MS ?? 30000) + tool_timeout_ms + 2 * busy_timeout_ms;
   const lease_owner = randomUUID();
   while (!signal.aborted) {
     const general = await db.execute("get_client_scope", "general", signal);
@@ -77,8 +81,12 @@ async function run_general(db: Database, config: AgentConfig, signal: AbortSigna
     let delay = 500;
     while (!signal.aborted) {
       try {
+        if (Date.now() + tool_timeout_ms + busy_timeout_ms >= claim.lease_expires_at_ms) {
+          claim = await db.execute("renew_run_claim", { claim, lease_ms }, signal);
+        }
+        const stepper = await authorize_step(claim);
         claim = await db.execute("renew_run_claim", { claim, lease_ms }, signal);
-        const outcome = await advance_run(db, claim, await authorize_step(claim));
+        const outcome = await advance_run(db, claim, stepper);
         if (outcome !== "continue") break;
         delay = 100;
       } catch {
@@ -100,7 +108,7 @@ export async function start_agent(config: AgentConfig): Promise<void> {
   try {
     if (process.send && !process.connected) return;
     process.umask(0o077);
-    const db = await open_database(config.HRAFN_DB_PATH, { busy_timeout_ms: 1000 });
+    const db = await open_database(config.HRAFN_DB_PATH, { busy_timeout_ms });
     try {
       process.stdout.write(`${JSON.stringify({ kind: "agent_ready" })}\n`);
       await retry_database_while_busy(() => run_general(db, config, shutdown.signal), shutdown.signal);

@@ -52,7 +52,7 @@ export type RunStepper = {
   batch_size?: number;
   request_model(claim: RunClaim, step: ModelStep): Promise<ModelReply | null>;
   resume_model(claim: RunClaim, step: ModelStep): Promise<ModelReply | null>;
-  resume_tools(claim: RunClaim, batch: ToolBatch): Promise<void | "denied">;
+  resume_tools(claim: RunClaim, batch: ToolBatch): Promise<void | "denied" | "renew">;
 };
 
 function parse_run_input(claim: RunClaim, state: unknown): RunInput {
@@ -155,14 +155,14 @@ function fail_model_step_if_terminal(db: DatabaseSync, claim: RunClaim, step: St
   return true;
 }
 
-function can_access_general_input(claim: RunClaim, plan: z.infer<typeof model_plan>, input: RunInput) {
+function get_general_access(claim: RunClaim, plan: z.infer<typeof model_plan>, input: RunInput) {
   if (!("access" in plan) || claim.scope.kind !== "general" || plan.access.scope.scope_ref !== claim.scope.scope_ref
       || plan.access.run_ref !== claim.run_ref || plan.access.claim_generation !== claim.claim_generation
       || !input.active_input_ref || plan.access.input_ref !== input.active_input_ref
       || input.visible_input_refs.length !== 1 || input.visible_input_refs[0] !== input.active_input_ref) {
     throw new Error("General access does not match the active input");
   }
-  return plan.access.allowed;
+  return plan.access;
 }
 
 function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 32 }: z.infer<typeof request>): RunStep {
@@ -173,9 +173,15 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
     const bound = get_binding(claim, prior);
     if (prior.provider === "anthropic" || plan.provider === "anthropic") {
       if (plan.provider !== prior.provider) throw new Error("Unexpected model provider");
-      const allowed = can_access_general_input(claim, plan, bound.input);
+      const { allowed, receipts } = get_general_access(claim, plan, bound.input);
       if (prior.status === "succeeded") {
-        if (allowed) return get_tool_batch(db, claim, prior);
+        if (allowed) {
+          const batch = get_tool_batch(db, claim, prior);
+          const saved = batch.tools.filter(call => call.status === "succeeded");
+          if (saved.length !== receipts.length || saved.some((call, i) => call.tool_call_ref !== receipts[i]?.tool_call_ref
+            || call.tool_name !== receipts[i]?.tool_name)) throw new Error("Tool batch changed during recovery");
+          return batch;
+        }
         const saved = record_step_completion(db, { claim, model_call_ref: prior.model_call_ref, denied: true });
         return saved === "completed" ? { kind: "idle" } : { kind: "blocked" };
       }
@@ -224,7 +230,7 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
   if (pending.some(row => row.run_id === null)) {
     append_run_event(db, claim, { kind: "input_incorporated", input_checkpoint_ref: checkpoint });
   }
-  if (plan.provider === "anthropic" && !can_access_general_input(claim, plan, input)) {
+  if (plan.provider === "anthropic" && !get_general_access(claim, plan, input).allowed) {
     fail_general_run(db, claim, "access_denied");
     return { kind: "blocked" };
   }
@@ -328,9 +334,10 @@ export async function advance_run(db: Database, claim: RunClaim, stepper: RunSte
     batch = await db.execute("record_model_reply", { claim, model_call_ref: step.model_call_ref, reply: result });
   }
   if (batch) {
-    const resume = stepper.model.provider === "anthropic" || batch.tools.some(tool => tool.status !== "succeeded" && tool.status !== "failed");
-    const denied = resume && await stepper.resume_tools(claim, batch) === "denied";
-    const saved = await db.execute("record_step_completion", { claim, model_call_ref: batch.model_call_ref, denied });
+    const pending = batch.tools.some(tool => tool.status !== "succeeded" && tool.status !== "failed");
+    const outcome = pending ? await stepper.resume_tools(claim, batch) : undefined;
+    if (outcome === "renew") return "continue";
+    const saved = await db.execute("record_step_completion", { claim, model_call_ref: batch.model_call_ref, denied: outcome === "denied" });
     if (saved === "unfinished") return saved;
   }
   return db.execute("finalize_run_if_idle", claim);

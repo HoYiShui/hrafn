@@ -49,15 +49,28 @@ function verify_general_work(db: DatabaseSync, host: z.infer<typeof general_work
 
 function get_general_access(db: DatabaseSync, args: z.infer<typeof access_request>) {
   const { work } = args;
-  verify_general_work(db, work);
-  const current = db.prepare(`SELECT json_extract(c.state_json,'$.active_input_ref') AS id,s.run_id
+  const { claim } = verify_general_work(db, work);
+  const current = db.prepare(`SELECT json_extract(c.state_json,'$.active_input_ref') AS id,s.run_id,m.status
     FROM agent_steps s JOIN model_calls m ON m.step_id=s.id JOIN checkpoints c ON c.id=m.input_checkpoint_id
     WHERE s.run_id=? AND s.status='running' AND m.provider='anthropic' ORDER BY c.sequence DESC LIMIT 1`)
     .get(work.run_ref) ?? db.prepare(`SELECT id,run_id FROM inbox_events WHERE scope_id=? AND semantic_status='pending'
       AND (run_id=? OR run_id IS NULL) ORDER BY seq LIMIT 1`).get(work.scope.scope_ref, work.run_ref);
   const input_ref = general_access.shape.input_ref.parse(current?.id ?? null);
   const allowed = input_ref !== null && !!get_authorized_target(db, args, work, input_ref, current?.run_id === null ? null : work.run_ref);
-  return general_access.parse({ ...work, schema_version: 1, kind: "general_access", input_ref, allowed });
+  const receipts = [];
+  if (allowed && current?.status === "succeeded") {
+    const batch = get_pending_general_batch(db, claim);
+    if (batch.input.active_input_ref !== input_ref) throw new Error("Unbound tool batch");
+    for (const call of batch.tools) {
+      if (call.status !== "succeeded") continue;
+      const request = general_request.parse({ kind: "general_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
+        host: { ...work, input_ref, model_call_ref: batch.model_call_ref, tool_call_ref: call.tool_call_ref } });
+      const row = get_registered_tool(db, request, batch.step_ref);
+      if (row.status !== "succeeded" || !row.result) throw new Error("Missing saved result");
+      receipts.push(build_tool_receipt(request, row.result, row.canonical_call_id));
+    }
+  }
+  return general_access.parse({ ...work, schema_version: 1, kind: "general_access", input_ref, allowed, receipts });
 }
 
 function verify_invocation(db: DatabaseSync, args: Invocation) {
@@ -70,14 +83,20 @@ function verify_invocation(db: DatabaseSync, args: Invocation) {
     || call.tool_name !== tool_name || call.args_json !== json) throw new Error("Unbound tool request");
   const target = get_authorized_target(db, args, host, host.input_ref, host.run_ref);
   if (!target) throw new Error("Unauthorized input");
+  return { now, step: batch.step_ref, target, claim };
+}
+
+function get_tool_identity({ host, tool_name, args }: GeneralRequest) {
+  const json = JSON.stringify(args);
   const digest = createHash("sha256").update(json).digest("hex");
   const key = tool_name === "get_health_status" ? null : `general:${host.input_ref}`;
-  return { now, step: batch.step_ref, key, json, digest, target, claim };
+  return { key, json, digest };
 }
 
 function register_general_tool(db: DatabaseSync, args: Invocation) {
   const { host, tool_name } = args.request;
-  const { now, step, key, json, digest } = verify_invocation(db, args);
+  const { now, step } = verify_invocation(db, args);
+  const { key, json, digest } = get_tool_identity(args.request);
   if (db.prepare("SELECT 1 FROM tool_calls WHERE id=?").get(host.tool_call_ref)) return null;
   const original = db.prepare(`SELECT id,args_json,args_digest,step_id,input_id FROM tool_calls
     WHERE tool_name=? AND idempotency_key=?`).get(tool_name, key);
@@ -111,10 +130,9 @@ function record_general_input_processing(db: DatabaseSync, request: Extract<Gene
   return completion_result.parse({ input_ref: host.input_ref, message_refs: message_ref ? [message_ref] : [] });
 }
 
-function commit_general_tool(db: DatabaseSync, args: Invocation) {
-  const { request } = args;
+function get_registered_tool(db: DatabaseSync, request: GeneralRequest, step: string) {
   const { host, tool_name } = request;
-  const { now, step, key, json, digest, target, claim } = verify_invocation(db, args);
+  const { key, json, digest } = get_tool_identity(request);
   const row = db.prepare(`SELECT t.status,t.canonical_call_id,coalesce(c.result_json,t.result_json) AS result_json
     FROM tool_calls t LEFT JOIN tool_calls c ON c.id=t.canonical_call_id
     WHERE t.id=? AND t.host_call_id=t.id AND t.step_id=? AND t.model_call_id=? AND t.input_id=? AND t.tool_name=?
@@ -129,6 +147,25 @@ function commit_general_tool(db: DatabaseSync, args: Invocation) {
   if (row.status === "succeeded" || row.canonical_call_id) {
     result = schema.parse(JSON.parse(z.string().parse(row.result_json)));
     if ("input_ref" in result && result.input_ref !== host.input_ref) throw new Error("Mismatched saved input");
+  }
+  return { status: row.status, canonical_call_id: z.string().nullable().parse(row.canonical_call_id), result };
+}
+
+function build_tool_receipt({ host, tool_name }: GeneralRequest,
+  result: z.infer<typeof health_result | typeof completion_result>, canonical: string | null) {
+  const accepted = { kind: "accepted", value: result };
+  return tool_receipt.parse({ schema_version: 1, kind: "general_tool", tool_name, tool_call_ref: host.tool_call_ref,
+    outcome: canonical ? { kind: "duplicate", canonical_tool_call_ref: canonical, result: accepted } : accepted });
+}
+
+function commit_general_tool(db: DatabaseSync, args: Invocation) {
+  const { request } = args;
+  const { host } = request;
+  const { now, step, target, claim } = verify_invocation(db, args);
+  const row = get_registered_tool(db, request, step);
+  let result;
+  if (row.result) {
+    result = row.result;
   } else if (request.tool_name === "get_health_status") {
     const { pin } = health_operations.get_delivery_status.run(db, undefined);
     result = health_result.parse({ core: "ready", accounts: "not_connected", market_data: "not_connected",
@@ -137,9 +174,7 @@ function commit_general_tool(db: DatabaseSync, args: Invocation) {
   } else {
     result = record_general_input_processing(db, request, target, now);
   }
-  const accepted = { kind: "accepted", value: result };
-  const receipt = tool_receipt.parse({ schema_version: 1, kind: "general_tool", tool_name, tool_call_ref: host.tool_call_ref,
-    outcome: row.canonical_call_id ? { kind: "duplicate", canonical_tool_call_ref: row.canonical_call_id, result: accepted } : accepted });
+  const receipt = build_tool_receipt(request, result, row.canonical_call_id);
   verify_run_claim(db, claim);
   if (row.status === "succeeded") return receipt;
   const updated = db.prepare(`UPDATE tool_calls SET status='succeeded',result_json=?,claim_generation=?,finished_at=max(?,created_at)

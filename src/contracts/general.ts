@@ -22,9 +22,6 @@ const host = z.strictObject({
   tool_call_ref, model_call_ref: z.custom<ModelCallRef>(value => z.uuid().safeParse(value).success), input_ref,
 });
 export const general_work = host.pick({ scope: true, run_ref: true, claim_generation: true });
-export const general_access = general_work.extend({
-  schema_version: z.literal(1), kind: z.literal("general_access"), input_ref: input_ref.nullable(), allowed: z.boolean(),
-});
 const envelope = z.strictObject({ kind: z.literal("general_tool"), host });
 export const general_request = z.discriminatedUnion("tool_name", [
   envelope.extend({ tool_name: z.literal("get_health_status"), args: health }),
@@ -53,6 +50,11 @@ export const tool_receipt = z.discriminatedUnion("tool_name", [
   receipt.extend({ tool_name: z.literal("record_general_input_processing"), outcome: z.union([accepted,
     z.strictObject({ kind: z.literal("duplicate"), canonical_tool_call_ref: tool_call_ref, result: accepted })]) }),
 ]);
+
+export const general_access = general_work.extend({
+  schema_version: z.literal(1), kind: z.literal("general_access"), input_ref: input_ref.nullable(), allowed: z.boolean(),
+  receipts: z.array(tool_receipt).max(32),
+});
 
 type Matches<T, U extends T> = U;
 export type VerifiedGeneralRequest = Matches<GeneralToolRequest, GeneralRequest>;
