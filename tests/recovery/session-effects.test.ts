@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
+import { api_principal } from "../../src/adapters/http/protocol.js";
+import { parse_session_reply, session_request, type SessionTool } from "../../src/contracts/conversation.js";
+import { run_transaction } from "../../src/store/db-connection.js";
+import { database_operations } from "../../src/store/db-operations.js";
+import { session_operations } from "../../src/tool_runtime/session.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 
 const model = "synthetic-session-effects";
@@ -151,7 +157,7 @@ for (const explicit of [true, false]) {
       assert.equal(cancels[4]?.canonical_call_id, cancels[3]?.id);
       const finishes = app.calls().filter(call => call.tool_name === "record_input_processing");
       assert.deepEqual(finishes.map(call => [call.status, call.idempotency_key]), [
-        ["failed", `session:${app.event_ref}:failed:${finishes[0]?.id}`], ["succeeded", `session:${app.event_ref}`],
+        ["failed", `session:${app.event_ref}`], ["succeeded", `session:${app.event_ref}:retry`],
       ]);
     }
     assert.equal(results[0]?.content, `${tool_failure}{"kind":"rejected","reason":"invalid_reference"}`);
@@ -159,5 +165,201 @@ for (const explicit of [true, false]) {
     assert.equal(app.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key=?").get(`http:reply:${app.event_ref}`)?.n, 1);
     assert.deepEqual(await app.send(app.approve, "early-approval"), refusal);
     assert.equal((await app.send(app.approve, "new-approval")).state, "active");
+  });
+}
+
+function setup_registration_for_tests(t: TestContext, content: ReturnType<typeof tool>[]) {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
+  const operations = { ...database_operations, ...session_operations };
+  function execute<R>(operation: { mode: "read" | "write"; run(db: DatabaseSync, args: unknown): R }, args: unknown) {
+    return run_transaction(db, operation.mode, 1, undefined, () => operation.run(db, args));
+  }
+  const session = execute(operations.record_session_command, { operation: { kind: "create", args: { name: "Tool recovery" } },
+    origin: { channel: "http" }, request_id: randomUUID(), now: Date.now() });
+  assert.equal(session.kind, "receipt");
+  const session_ref = z.uuid().parse(JSON.parse(session.json).result.session_ref);
+  const scope_ref = z.uuid().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
+  const event = execute(operations.record_inbound_event, { received_at: Date.now(),
+    authorization: { scope_ref, source: "http", principal: api_principal }, event: { kind: "user_message",
+      source_event_id: randomUUID(), payload_json: JSON.stringify({ text: "Save discussion background" }) } });
+  assert.equal(event.kind, "accepted");
+  const input_ref = event.event_ref;
+  function claim_for_tests() {
+    const claim = execute(operations.claim_scope_work, { scope_ref, lease_owner: randomUUID(), lease_ms: 60_000 });
+    assert.ok(claim);
+    return claim;
+  }
+  let claim = claim_for_tests();
+  let core = { core_instance: randomUUID(), api_enabled: true, telegram: null };
+  const work = () => ({ scope: claim.scope, run_ref: claim.run_ref, claim_generation: claim.claim_generation });
+  const access = () => execute(operations.get_session_access, { ...core, work: work() });
+  const step = execute(operations.prepare_run_step, { claim, model: { provider: "anthropic", model, access: access() } });
+  assert.equal(step.kind, "model");
+  const response_json = JSON.stringify({ model, role: "assistant", type: "message", id: randomUUID(),
+    usage: { input_tokens: 42, output_tokens: 12 }, stop_reason: "tool_use", content });
+  const batch = execute(operations.record_model_reply, { claim, model_call_ref: step.model_call_ref,
+    reply: { response_json, tools: parse_session_reply(response_json).tools } });
+  assert.ok(batch);
+  const { tools, step_ref, model_call_ref } = batch;
+  function request_for_tests(index: number) {
+    const call = tools[index];
+    assert.ok(call);
+    const request = session_request.parse({ kind: "session_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
+      host: { ...work(), core_instance: core.core_instance, input_ref, tool_call_ref: call.tool_call_ref, model_call_ref } });
+    return { ...core, request };
+  }
+  function seed_call_for_tests(index: number, key: string, status: "running" | "failed", error: object | null = null) {
+    const { tool_name, args, host } = request_for_tests(index).request;
+    const json = JSON.stringify(args);
+    const now = Date.now();
+    db.prepare(`INSERT INTO tool_calls (id,step_id,model_call_id,input_id,host_call_id,tool_name,args_digest,args_json,
+      idempotency_key,status,claim_generation,schema_version,created_at,finished_at,error_json)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)`).run(host.tool_call_ref, step_ref, host.model_call_ref, input_ref,
+        host.tool_call_ref, tool_name, createHash("sha256").update(json).digest("hex"), json, key, status,
+        host.claim_generation, now, status === "failed" ? now : null, error ? JSON.stringify(error) : null);
+  }
+  function reclaim_for_tests() {
+    db.prepare("UPDATE agent_runs SET lease_expires_at=? WHERE id=?").run(Date.now(), claim.run_ref);
+    claim = claim_for_tests();
+    core = { ...core, core_instance: randomUUID() };
+  }
+  return { db, session_ref, input_ref, access, request: request_for_tests, seed: seed_call_for_tests, reclaim: reclaim_for_tests,
+    register: (index: number) => execute(operations.register_session_tool, request_for_tests(index)),
+    commit: (index: number) => execute(operations.commit_session_tool, request_for_tests(index)),
+    row: (index: number) => db.prepare("SELECT * FROM tool_calls WHERE id=?").get(request_for_tests(index).request.host.tool_call_ref),
+  };
+}
+
+function tool_receipt_for_tests(request: SessionTool, outcome: object) {
+  return { schema_version: 1, kind: "session_tool", tool_name: request.tool_name, tool_call_ref: request.host.tool_call_ref,
+    input_ref: request.host.input_ref, outcome };
+}
+
+test("Session commit rejects a saved retry with no failed business call", t => {
+  const app = setup_registration_for_tests(t, [tool("record_input_processing", "finish", done)]);
+  app.seed(0, `session:${app.input_ref}:retry`, "running");
+  const original = app.row(0);
+  assert.throws(() => app.register(0), /Invalid saved Session call/);
+  assert.throws(() => app.commit(0), /Invalid saved Session call/);
+  assert.deepEqual(app.row(0), original);
+  assert.equal(app.db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(app.input_ref)?.semantic_status, "pending");
+});
+
+for (const legacy of [false, true]) {
+  test(`Session commit resumes ${legacy ? "legacy" : "new"} registration and replays the original result`, t => {
+    const app = setup_registration_for_tests(t, [tool("record_input_processing", "finish", done)]);
+    const key = `session:${app.input_ref}`;
+    if (legacy) {
+      app.seed(0, key, "running");
+    } else {
+      assert.throws(() => app.commit(0), /Invalid saved Session call/);
+      assert.equal(app.row(0), undefined);
+      assert.equal(app.db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(app.input_ref)?.semantic_status, "pending");
+      app.register(0);
+    }
+    const running = app.row(0);
+    assert.equal(running?.status, "running");
+    assert.equal(running.idempotency_key, key);
+    assert.equal(running.finished_at, null);
+    assert.equal(running.result_json, null);
+    app.reclaim();
+    app.register(0);
+    assert.deepEqual(app.row(0), running);
+    const accepted = app.commit(0);
+    assert.equal(accepted.outcome.kind, "accepted");
+    const message_ref = z.uuid().parse(app.db.prepare("SELECT id FROM outbox_messages WHERE dedupe_key=?")
+      .get(`http:reply:${app.input_ref}`)?.id);
+    assert.deepEqual(accepted, tool_receipt_for_tests(app.request(0).request, { kind: "accepted",
+      value: { kind: "done", input_ref: app.input_ref, message_refs: [message_ref] } }));
+    const finished = app.row(0);
+    assert.equal(finished?.idempotency_key, key);
+    assert.equal(finished?.claim_generation, app.request(0).request.host.claim_generation);
+    assert.equal(finished?.created_at, running.created_at);
+    app.reclaim();
+    app.register(0);
+    assert.deepEqual(app.commit(0), accepted);
+    assert.deepEqual(app.access().receipts, [accepted]);
+    assert.deepEqual(app.row(0), finished);
+    assert.equal(app.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key=?").get(`http:reply:${app.input_ref}`)?.n, 1);
+  });
+}
+
+for (const legacy of [false, true]) {
+  test(`Session retries failed ${legacy ? "legacy and new" : "new"} effects and aliases the first success`, t => {
+    const source = randomUUID();
+    const args = { target: { kind: "create" }, sources: [{ record_ref: source, revision: 1 }], content: "Keep this background" };
+    const failure_count = legacy ? 5 : 3;
+    const success_index = failure_count;
+    const alias_index = success_index + 1;
+    const calls = Array.from({ length: failure_count + 2 }, (_, index) => tool("record_memory", `memory-${index}`, args));
+    const app = setup_registration_for_tests(t, [...calls, tool("build_session_context", "first-read", {}),
+      tool("build_session_context", "second-read", {})]);
+    const key = `session:${app.input_ref}:${createHash("sha256").update(JSON.stringify(args)).digest("hex")}`;
+    const rejected = { kind: "rejected", reason: "invalid_reference" };
+    const old_failures = legacy ? [key, `${key}:retry`, `${key}:failed:${app.request(2).request.host.tool_call_ref}`] : [];
+    for (const [index, old_key] of old_failures.entries()) app.seed(index, old_key, "failed", rejected);
+    const receipts = [];
+    for (let index = 0; index < failure_count; index++) {
+      app.register(index);
+      const stored = app.row(index);
+      assert.equal(stored?.status, index < old_failures.length ? "failed" : "running");
+      assert.equal(typeof stored?.idempotency_key, "string");
+      app.register(index);
+      assert.deepEqual(app.row(index), stored);
+      const result = app.commit(index);
+      assert.deepEqual(result, tool_receipt_for_tests(app.request(index).request, rejected));
+      assert.equal(app.row(index)?.idempotency_key, stored?.idempotency_key);
+      receipts.push(result);
+    }
+    assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE kind='memory'").get()?.n, 0);
+    app.db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
+      VALUES (?,'summary',?,'{}','synthetic',1,'{}',1,?)`).run(source, app.session_ref, Date.now());
+    app.register(success_index);
+    const accepted = app.commit(success_index);
+    const record_ref = z.uuid().parse(app.db.prepare("SELECT id FROM context_records WHERE kind='memory'").get()?.id);
+    assert.deepEqual(accepted, tool_receipt_for_tests(app.request(success_index).request,
+      { kind: "accepted", value: { record_ref, revision: 1 } }));
+    assert.deepEqual(app.commit(0), receipts[0]);
+    assert.deepEqual(app.commit(failure_count - 1), receipts.at(-1));
+    assert.deepEqual(app.commit(success_index), accepted);
+    const canonical = app.row(success_index);
+    const successful_key = z.string().parse(canonical?.idempotency_key);
+    assert.throws(() => app.seed(alias_index, successful_key, "running"),
+      /UNIQUE constraint failed: tool_calls.tool_name, tool_calls.idempotency_key/);
+    app.register(alias_index);
+    const alias = app.row(alias_index);
+    assert.equal(alias?.status, "running");
+    assert.equal(alias.idempotency_key, null);
+    assert.equal(alias.canonical_call_id, accepted.tool_call_ref);
+    assert.equal(alias.result_json, null);
+    assert.deepEqual(app.access().receipts, [...receipts, accepted]);
+    app.reclaim();
+    app.register(alias_index);
+    assert.deepEqual(app.row(alias_index), alias);
+    const duplicate = app.commit(alias_index);
+    assert.deepEqual(duplicate, tool_receipt_for_tests(app.request(alias_index).request,
+      { kind: "duplicate", canonical_tool_call_ref: accepted.tool_call_ref, result: accepted.outcome }));
+    const finished = app.row(alias_index);
+    assert.equal(finished?.status, "succeeded");
+    assert.deepEqual(app.commit(alias_index), duplicate);
+    assert.deepEqual(app.row(alias_index), finished);
+    assert.deepEqual(app.row(success_index), canonical);
+    receipts.push(accepted, duplicate);
+    for (const index of [alias_index + 1, alias_index + 2]) {
+      app.register(index);
+      assert.equal(app.row(index)?.status, "running");
+      assert.equal(app.row(index)?.idempotency_key, null);
+      assert.equal(app.row(index)?.canonical_call_id, null);
+      const result = app.commit(index);
+      assert.equal(result.outcome.kind, "accepted");
+      receipts.push(result);
+    }
+    assert.deepEqual(app.access().receipts, receipts);
+    assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE kind='memory'").get()?.n, 1);
+    assert.equal(app.db.prepare("SELECT count(*) n FROM context_links WHERE relation='derived_from' AND target_record_id=?").get(source)?.n, 1);
+    assert.equal(app.db.prepare("SELECT count(DISTINCT idempotency_key) n FROM tool_calls WHERE tool_name='record_memory'").get()?.n,
+      failure_count + 1);
   });
 }
