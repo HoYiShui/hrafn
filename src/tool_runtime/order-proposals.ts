@@ -3,11 +3,12 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { SessionTool } from "../contracts/conversation.js";
 import type { ModelCallRef } from "../contracts/protocols.js";
-import { refuse_session_command, type SessionInput } from "../contracts/session.js";
+import type { SessionInput } from "../contracts/session.js";
 import { get_session_input } from "../context/conversation.js";
-import { has_approval_barrier, type RunClaim } from "../runtime/run_lifecycle.js";
+import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { present_order_proposal, record_order_confirmation, replace_order_proposal_items } from "../trading/order-proposals.js";
 import { enqueue_proposal_message, read_proposal_view } from "../trading/proposal-views.js";
+import { get_model_order_approval_refusal, has_later_user_text } from "./order-feedback.js";
 import type { SessionOrigin } from "./session-effects.js";
 
 export type OrderTool = Extract<SessionTool, { tool_name: "get_proposal_view" | "create_proposal"
@@ -28,12 +29,6 @@ function is_order_view_referenced(original: NonNullable<ReturnType<typeof get_mo
   if (original.proposal_reply) return original.proposal_reply.view_ref === view_ref;
   return original.text.match(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/giu)
     ?.some(ref => ref.toLowerCase() === view_ref.toLowerCase()) ?? false;
-}
-
-function has_later_user_text(db: DatabaseSync, input: SessionInput) {
-  // The active text cannot authorize a write ahead of any later, unsettled user text, even in the visible batch.
-  return !!db.prepare(`SELECT 1 FROM inbox_events WHERE scope_id=? AND seq>? AND kind='user_message'
-    AND semantic_status IN ('pending','needs_clarification') LIMIT 1`).get(input.scope_ref, input.seq);
 }
 
 function get_clarifications_for_replacement(db: DatabaseSync, input: SessionInput, proposal_ref: string,
@@ -85,8 +80,7 @@ export function apply_order_tool(db: DatabaseSync, origin: SessionOrigin, reques
   if (request.tool_name === "record_order_confirmation") {
     const { args } = request;
     if (!is_order_view_referenced(original, args.view_ref)) return null;
-    const refusal = has_later_user_text(db, input) || has_approval_barrier(db, binding.claim, binding.model_call_ref)
-      ? refuse_session_command("pending_text", "已有后续或未处理的文本。请读完后从当前展示重新明确选择。") : undefined;
+    const refusal = args.decision === "approve" ? get_model_order_approval_refusal(db, input, args.item_refs, binding) : undefined;
     const result = record_order_confirmation(db, input, args, { ...(refusal && { refusal }),
       request_id: JSON.stringify(["session_tool", input.input_ref, args.view_ref]) });
     if (!result.decision_ref) return null;

@@ -178,6 +178,10 @@ for (const { source, action, matches } of structured_cases) {
     assert.equal(f.status(f.eth), "proposed");
     if (source === "http") assert.deepEqual(await f.command(selection, id), refused);
     else assert.deepEqual(f.native_row.get(id), native_before);
+    if (source === "http" && blocks) {
+      assert.equal((await f.command(f.confirmation("approve"))).state, "approved");
+      assert.deepEqual(f.jobs().map(row => ({ ...row })), [{ item_id: f.btc, status: "queued" }]);
+    }
   });
 }
 
@@ -198,7 +202,10 @@ for (const action of ["reject", "defer"] as const) {
     assert.equal(f.progress.get(withdrawal)?.semantic_status, "processed");
     assert.equal(f.status(f.btc), action === "reject" ? "rejected" : "deferred");
     assert.deepEqual(f.jobs().map(row => ({ ...row })), [{ item_id: f.btc, status: "cancelled" }]);
-    (await f.next_request(unrelated)).answer();
+    const follow_up = await f.next_request(unrelated);
+    assert.equal(f.progress.get(unrelated)?.semantic_status, "pending");
+    follow_up.answer();
+    await wait_for_for_tests(() => f.progress.get(unrelated)?.semantic_status === "processed");
   });
 }
 
@@ -239,10 +246,10 @@ test("a blocking question about approved unsent BTC remains open until committed
   (await f.next_request(removal)).answer(model_tool("replace_proposal_items", {
     proposal_ref: f.display.proposal_ref, expected_view_ref: f.view_ref, retained_item_refs: [f.eth],
     replacements: [{ kind: "remove", old_item_refs: [f.btc] }], resolves_clarification_refs: [ambiguous],
-    display_text: "保留 ETH",
   }));
-  await wait_for_for_tests(() => f.progress.get(ambiguous)?.semantic_status === "resolved");
+  await wait_for_for_tests(() => !!f.completed_tool.get(removal, "replace_proposal_items"));
   const resolved = f.progress.get(ambiguous);
+  assert.equal(resolved?.semantic_status, "resolved");
   assert.equal(resolved?.resolved_by_event_id, removal);
   assert.deepEqual(JSON.parse(z.string().parse(resolved?.resolution_json)).affected_item_refs, [f.btc]);
   assert.equal(f.status(f.btc), "superseded");
