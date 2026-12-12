@@ -1,9 +1,26 @@
 import { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
+import { simulator_account_id, type SimulatorAccount } from "../../../src/adapters/exchanges/simulator/protocol.js";
 import {
-  get_execution_for_tests, get_initial_order_revision_for_tests, get_order_after_fill_for_tests,
-  is_open_order_for_tests, order_update, receipt, stored_fill, stored_order, stored_submission,
+  format_units, get_execution_for_tests, get_initial_order_revision_for_tests, get_order_after_fill_for_tests,
+  is_open_order_for_tests, order, order_update, quantity_units, receipt, stored_fill, stored_order, stored_submission, submission,
   type ControlError, type Fill, type NextFill, type Order, type SimOrderRef, type Submission,
 } from "./protocol.js";
+
+type DemoAccountId = z.infer<typeof simulator_account_id>;
+type Position = SimulatorAccount["positions"][number];
+const collateral_per_unit = { BTC: 50_000n, ETH: 2_500n, SOL: 100n };
+const account_order = z.strictObject({
+  request: submission,
+  cumulative_filled: order.shape.cumulative_filled,
+  remaining_quantity: order.shape.remaining_quantity,
+});
+const attempt_ref = z.uuid();
+
+function get_position_side({ side, position_effect }: NonNullable<Submission["trade"]>): Position["side"] {
+  if (position_effect === "increase") return side === "buy" ? "long" : "short";
+  return side === "sell" ? "long" : "short";
+}
 
 export function open_ledger_for_tests() {
   const db = new DatabaseSync("simulator.sqlite");
@@ -70,6 +87,19 @@ export function open_ledger_for_tests() {
   const fill_columns = "fill_id, order_id, quantity, price, executed_at_ms";
   const select_fills = db.prepare(`SELECT ${fill_columns} FROM fills WHERE order_id = ? ORDER BY length(fill_id), fill_id`);
   const select_order_updates = db.prepare("SELECT revision, snapshot, fill_id FROM order_updates WHERE order_id = ? ORDER BY revision");
+  const select_account_orders = db.prepare(`
+    SELECT receipts.request,
+      coalesce(json_extract(updates.snapshot, '$.cumulative_filled'), orders.cumulative_filled) AS cumulative_filled,
+      coalesce(json_extract(updates.snapshot, '$.remaining_quantity'), orders.remaining_quantity) AS remaining_quantity
+    FROM orders
+    JOIN submissions USING (account_id, client_order_id)
+    JOIN receipts ON receipt_id = first_receipt_id
+    LEFT JOIN order_updates AS updates ON updates.order_id = orders.order_id AND updates.revision = (
+      SELECT max(revision) FROM order_updates WHERE order_id = orders.order_id
+    )
+    WHERE orders.account_id = ? AND json_type(receipts.request, '$.trade') = 'object'
+    ORDER BY orders.order_id
+  `);
   const insert_order_update = db.prepare("INSERT INTO order_updates(order_id, revision, snapshot, fill_id) VALUES (?, ?, ?, ?)");
   const insert_order = db.prepare(`
     INSERT INTO orders(account_id, client_order_id, accepted_at, visible_at, status,
@@ -92,7 +122,63 @@ export function open_ledger_for_tests() {
     }
   }
 
+  function get_account(account_id: DemoAccountId): SimulatorAccount {
+    const positions_by_key = new Map<string, Omit<Position, "quantity"> & { quantity: bigint; held: bigint }>();
+    if (account_id === "sim-demo-open") {
+      positions_by_key.set("BTC/long", { market: "BTC", side: "long", quantity: quantity_units("1"), held: 0n });
+    }
+    let available = quantity_units("50000");
+    const accounted_attempt_refs: string[] = [];
+    for (const row of select_account_orders.all(account_id)) {
+      const { request, cumulative_filled, remaining_quantity } = account_order.parse(read_request(row));
+      const { trade, client_order_id } = request;
+      if (trade === undefined) continue;
+      const filled = quantity_units(cumulative_filled);
+      const remaining = quantity_units(remaining_quantity);
+      if (filled + remaining === 0n) continue;
+      const { market, position_effect } = trade;
+      const side = get_position_side(trade);
+      const key = `${market}/${side}`;
+      const position = positions_by_key.get(key) ?? { market, side, quantity: 0n, held: 0n };
+      if (position_effect === "increase") {
+        position.quantity += filled;
+        available -= (filled + remaining) * collateral_per_unit[market];
+      } else {
+        position.quantity -= filled;
+        position.held += remaining;
+        available += filled * collateral_per_unit[market];
+      }
+      positions_by_key.set(key, position);
+      const ref = attempt_ref.safeParse(client_order_id.slice("synthetic-".length));
+      if (ref.success) accounted_attempt_refs.push(ref.data);
+    }
+    const positions: Position[] = [];
+    const reducible: Position[] = [];
+    for (const { market, side, quantity, held } of positions_by_key.values()) {
+      if (quantity > 0n) positions.push({ market, side, quantity: format_units(quantity) });
+      if (quantity > held) reducible.push({ market, side, quantity: format_units(quantity - held) });
+    }
+    return {
+      account_id, observed_at_ms: Date.now(), positions,
+      margin: { kind: "known", value: { asset: "USDC", available: format_units(available) } },
+      execution: { frozen: false, combination: "independent", reducible, accounted_attempt_refs },
+    };
+  }
+
+  function can_accept_order({ account_id, trade, quantity }: Submission) {
+    const account = simulator_account_id.safeParse(account_id);
+    if (!trade || !account.success) return true;
+    const { margin, execution } = get_account(account.data);
+    const units = quantity_units(quantity);
+    if (trade.position_effect === "increase") {
+      return units * collateral_per_unit[trade.market] <= quantity_units(margin.value.available);
+    }
+    const position = execution.reducible.find(p => p.market === trade.market && p.side === get_position_side(trade));
+    return position !== undefined && units <= quantity_units(position.quantity);
+  }
+
   function accept_order(request: Submission) {
+    if (!can_accept_order(request)) return;
     const { account_id, client_order_id, fault, quantity } = request;
     const { status, cumulative_filled, remaining_quantity, protection, fills } = get_execution_for_tests(request);
     const now = Date.now();
@@ -122,11 +208,14 @@ export function open_ledger_for_tests() {
       if (!first) {
         if (select_submission.get(account_id, client_order_id)?.request !== payload) return { kind: "conflict" } as const;
         const existing = select_order.get(account_id, client_order_id);
-        if (existing === undefined) return { kind: "pending" } as const;
+        if (existing === undefined) {
+          return { kind: fault === "defer_acceptance" ? "pending" : "insufficient_account_capacity" } as const;
+        }
         return { kind: "accepted", order_id: stored_order.parse(existing).order_id, duplicate: true } as const;
       }
       if (fault === "defer_acceptance") return { kind: "deferred", receipt_id } as const;
       const order_id = accept_order(request);
+      if (order_id === undefined) return { kind: "insufficient_account_capacity" } as const;
       if (fault === "drop_reply" || fault === "hide_filled_history") {
         mark_dropped.run(receipt_id);
         return { kind: "drop_reply" } as const;
@@ -141,10 +230,14 @@ export function open_ledger_for_tests() {
       if (existing !== undefined) {
         const { order_id } = stored_order.parse(existing);
         reveal_order.run(Date.now(), order_id);
-        return order_id;
+        return { kind: "released", order_id } as const;
       }
       const stored = select_submission.get(account_id, client_order_id);
-      return stored === undefined ? undefined : accept_order(stored_submission.parse(read_request(stored)).request);
+      if (stored === undefined) return { kind: "missing" } as const;
+      const { request } = stored_submission.parse(read_request(stored));
+      const order_id = request.fault === "defer_acceptance" ? accept_order(request) : undefined;
+      if (order_id === undefined) return reject_control("insufficient_account_capacity");
+      return { kind: "released", order_id } as const;
     });
   }
 
@@ -229,7 +322,7 @@ export function open_ledger_for_tests() {
     };
   }
 
-  return { record_submission, release_order, get_visible_order, list_fills, inspect_ledger,
+  return { get_account, record_submission, release_order, get_visible_order, list_fills, inspect_ledger,
     fill_next_for_tests, cancel_remaining_for_tests,
     record_peer_close(receipt_id: number | bigint) { mark_peer_closed.run(Date.now(), receipt_id); },
     close() { db.close(); },

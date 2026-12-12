@@ -133,6 +133,7 @@ export async function create_simulator_for_tests() {
     async release(ref: SimOrderRef) {
       const result = await get_running().command({ kind: "release", ref });
       if (result.kind === "missing") throw new Error("No simulator submission for the order reference");
+      if (result.kind === "control_rejected") throw new Error(`Simulator release rejected: ${result.reason}`);
       if (result.kind !== "released") throw new Error("Expected simulator release result");
     },
     async fill_next(ref: SimOrderRef, next: NextFill) {

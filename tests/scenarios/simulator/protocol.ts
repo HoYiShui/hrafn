@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { simulator_trade } from "../../../src/adapters/exchanges/simulator/protocol.js";
 
 export const loopback = "127.0.0.1";
 
@@ -11,19 +12,19 @@ export type SimOrderRef = z.infer<typeof order_ref>;
 const quantity = z.string().refine(value => /^\d{1,80}(?:\.\d{1,80})?$/.test(value), { abort: true });
 const positive_decimal = quantity.refine(value => /[1-9]/.test(value));
 
-function quantity_units(value: string): bigint {
+export function quantity_units(value: string): bigint {
   const [whole, fraction = ""] = value.split(".");
   return BigInt(`${whole}${fraction.padEnd(80, "0")}`);
 }
 
-function format_units(units: bigint): string {
+export function format_units(units: bigint): string {
   const digits = units.toString().padStart(81, "0");
   const whole = digits.slice(0, -80);
   const fraction = digits.slice(-80).replace(/0+$/, "");
   return fraction ? `${whole}.${fraction}` : whole;
 }
 
-const submit_base = order_ref.extend({ quantity: positive_decimal });
+const submit_base = order_ref.extend({ quantity: positive_decimal, trade: simulator_trade.optional() });
 export const submission = z.discriminatedUnion("fault", [
   submit_base.extend({ fault: z.enum(["normal", "drop_reply", "defer_acceptance", "hide_filled_history"]) }),
   submit_base.extend({
@@ -105,7 +106,9 @@ export const control_command = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("cancel_remaining"), request_id: id, ref: order_ref }),
 ]);
 export type ControlCommand = z.infer<typeof control_command>;
-const control_error = z.enum(["missing", "closed", "unexpected_sequence", "quantity_conflict", "excess_quantity"]);
+const control_error = z.enum([
+  "missing", "closed", "unexpected_sequence", "quantity_conflict", "excess_quantity", "insufficient_account_capacity",
+]);
 export const control_reply = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("inspected"), request_id: id, snapshot: ledger_snapshot }),
   z.strictObject({ kind: z.literal("released"), request_id: id }),

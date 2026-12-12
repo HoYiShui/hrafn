@@ -13,7 +13,17 @@
 | `create_reader_for_tests(read_access).get_open_order(ref)` | `GET /open` | 当前订单或 `null` |
 | `create_reader_for_tests(read_access).list_events(ref)` | `GET /events` | 可按返回顺序投递的观察事件，含稳定事件标识 |
 
-GET 使用 `account_id`、`client_order_id` 查询参数。能力通过 `Authorization: Bearer …` 发送。错误能力返回 HTTP 403，非法输入返回 400。同一账户和客户端标识的有效提交每次都写入接收记录。相同参数返回原订单或 `pending`，不同参数返回 409。发送客户端可通过传输错误和 HTTP 状态区分结果。
+订单查询使用 `account_id`、`client_order_id` 两个参数。能力通过 `Authorization: Bearer …` 发送。错误能力返回 HTTP 403，非法输入返回 400。同一账户和客户端标识的有效提交每次都写入接收记录。相同参数复用原结果，不同参数返回 409。发送客户端可通过传输错误和 HTTP 状态区分结果。
+
+## 账户快照
+
+生产发送端 `create_simulator_sender(send_access).get_account(account_id, signal?)` 使用 `GET /account`。该入口使用发送能力，仅接受一个 `account_id`，值为 `sim-demo-empty` 或 `sim-demo-open`。两个账户初始可用保证金均为 50000 USDC。`sim-demo-open` 初始持有 1 BTC 多仓，`sim-demo-empty` 初始为空仓。
+
+提交可带 `trade`，其中 `market` 为 `BTC`、`ETH` 或 `SOL`，`side` 为 `buy` 或 `sell`，`position_effect` 为 `increase` 或 `reduce`。缺少 `trade` 的提交沿用原订单行为。账户快照根据带 `trade` 的已受理订单计算持仓、可用保证金和可减数量。BTC、ETH、SOL 的每单位保证金分别为 50000、2500、100 USDC。
+
+增仓的成交和余单占用保证金。撤销增仓余单释放对应保证金。减仓余单冻结同方向的可减数量，成交释放持仓占用的保证金。`accounted_attempt_refs` 包含当前仍有成交或余单计入快照的客户端标识，去掉 `synthetic-` 之后只保留有效 UUID。隐藏成交在受理时计入快照，延迟提交在受理前没有账户影响。
+
+模拟器在受理事务内检查带 `trade` 的演练账户订单。可用保证金或可减数量不足时，即时提交返回 422。延迟提交的 `fixture.release(ref)` 抛出含 `insufficient_account_capacity` 的错误，该请求保留待受理状态。
 
 ## 故障与测试控制
 

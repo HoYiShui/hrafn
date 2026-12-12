@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { simulator_account_id } from "../../../src/adapters/exchanges/simulator/protocol.js";
 import { open_ledger_for_tests } from "./ledger.js";
 import { control_command, credentials, is_open_order_for_tests, list_order_events_for_tests, loopback, order_ref, submission,
   type ControlReply, type SimOrderRef,
@@ -47,6 +48,7 @@ process.once("message", (message: unknown) => {
       const result = ledger.record_submission(request);
       switch (result.kind) {
         case "conflict": return reply(res, 409, {});
+        case "insufficient_account_capacity": return reply(res, 422, {});
         case "drop_reply": return res.destroy();
         case "deferred": {
           const key = ref_key(request);
@@ -67,6 +69,12 @@ process.once("message", (message: unknown) => {
         }
         default: return reply(res, 200, result);
       }
+    }
+    if (req.method === "GET" && url.pathname === "/account") {
+      if (req.headers.authorization !== `Bearer ${send_token}`) return reply(res, 403, {});
+      const account = simulator_account_id.safeParse(url.searchParams.get("account_id"));
+      if (!account.success || url.searchParams.size !== 1) return reply(res, 400, {});
+      return reply(res, 200, ledger.get_account(account.data));
     }
     if (req.method === "GET" && ["/history", "/open", "/events"].includes(url.pathname)) {
       if (req.headers.authorization !== `Bearer ${read_token}`) return reply(res, 403, {});
@@ -120,14 +128,14 @@ process.once("message", (message: unknown) => {
       process.send?.({ ...ledger.cancel_remaining_for_tests(command.ref), request_id } satisfies ControlReply);
       return;
     }
-    const order_id = ledger.release_order(command.ref);
-    if (order_id === undefined) {
-      process.send?.({ kind: "missing", request_id } satisfies ControlReply);
+    const released = ledger.release_order(command.ref);
+    if (released.kind !== "released") {
+      process.send?.({ ...released, request_id } satisfies ControlReply);
       return;
     }
     const response = deferred_replies.get(ref_key(command.ref));
     if (response && !response.destroyed && !response.writableEnded) {
-      reply(response, 200, { kind: "accepted", order_id, duplicate: false });
+      reply(response, 200, { kind: "accepted", order_id: released.order_id, duplicate: false });
     }
     process.send?.({ kind: "released", request_id } satisfies ControlReply);
   });
