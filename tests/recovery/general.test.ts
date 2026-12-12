@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
+import { readFileSync, symlinkSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
@@ -635,6 +635,124 @@ for (const phase of ["queued", "retry", "tools"]) {
     const denied = db.prepare(`SELECT e.semantic_status,r.status FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id
       WHERE e.source_event_id='81'`).get();
     assert.deepEqual({ ...denied }, { semantic_status: "pending", status: "failed" });
+  });
+}
+
+for (const phase of ["first", "retry", "continuation", "authorized restart"]) {
+  test(`3450ms delayed General access across core restart (${phase})`, async t => {
+    const telegram = await create_telegram_fixture_for_tests(t);
+    const authorized = phase === "authorized restart";
+    const before = phase === "first" ? 1 : 2;
+    let refreshed = false;
+    let dispatched_after_refresh = false;
+    const app = await create_general_for_tests(t, (n, res) => {
+      if (n === 2 && phase === "retry") return void res.writeHead(429).end("{}");
+      if (n === 2 && before === 2) return reads;
+      if (n === before + 1) dispatched_after_refresh = refreshed;
+      return [text];
+    });
+    const core = await app.start("core", telegram.env);
+    const alias = `${app.db}.alias`;
+    symlinkSync(app.db, alias);
+    const db = app.sql();
+    let held = false;
+    let released = false;
+    const proxy = await serve_for_tests(t, async (body, path, res) => {
+      const work = JSON.parse(body);
+      const invoke = () => app.invoke(work, app.env.TOOL_RUNTIME_TOKEN, path);
+      const response = await invoke();
+      const original = await response.text();
+      if (path === "/v1/general/access" && app.requests.length === before) {
+        const access = z.object({ allowed: z.boolean(), input_ref: z.uuid() });
+        const current = access.parse(JSON.parse(original));
+        if (!held) {
+          held = true;
+          assert.equal(current.allowed, true);
+          assert.equal(current.input_ref, db.prepare("SELECT id FROM inbox_events WHERE source_event_id='91'").get()?.id);
+          const delay = setTimeout(3450);
+          await stop_for_tests(core);
+          await app.start("core", { ...telegram.env, TELEGRAM_ALLOWED_USER_IDS: authorized ? "42" : "43" });
+          const replacement = await invoke();
+          assert.equal(replacement.status, 200);
+          assert.deepEqual(access.parse(await replacement.json()), { ...current, allowed: authorized });
+          await delay;
+          assert.ok(!res.destroyed, "the original access request timed out");
+          released = true;
+        } else if (released) refreshed = true;
+      }
+      res.writeHead(response.status).end(original);
+    });
+    await app.start("agent", { HRAFN_DB_PATH: alias, TOOL_RUNTIME_PORT: proxy });
+    telegram.updates.push(telegram_message_for_tests(90, "private history"));
+    await wait_for_for_tests(() => telegram.messages.size === 1 && !!db.prepare("SELECT 1 FROM agent_runs WHERE status='succeeded'").get());
+    telegram.updates.push(telegram_message_for_tests(91, "private follow-up"));
+    await wait_for_for_tests(() => released, 9000);
+    const next = await app.send("public");
+    await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM inbox_events WHERE id=? AND semantic_status='processed'").get(next), 9000);
+    const received = app.requests.slice(before).map(req => JSON.stringify(req.messages));
+    const count = Number(authorized);
+    assert.deepEqual(["private history", "private follow-up"].map(value => received.filter(body => body.includes(value)).length),
+      [count, count], "Messages received history and current input after restart");
+    assert.ok(dispatched_after_refresh, "agent must obtain a new decision before dispatch");
+    assert.equal(app.requests.length, before + count + 1);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 2 + count);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM checkpoints WHERE kind='response_lost'").get()?.n, 0);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM model_calls").get()?.n, before + count + 1);
+    const row = db.prepare(`SELECT e.semantic_status,r.status FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id
+      WHERE e.source_event_id='91'`).get();
+    assert.deepEqual({ ...row }, authorized ? { semantic_status: "processed", status: "succeeded" }
+      : { semantic_status: "pending", status: "failed" });
+  });
+}
+
+for (const stop of ["shutdown", "SIGKILL"]) {
+  test(`General dispatch waits for a live core after ${stop}`, async t => {
+    const app = await create_general_for_tests(t, () => [text]);
+    const core = await app.start("core");
+    const db = app.sql();
+    const ref = await app.send("while-offline");
+    let offline = false;
+    let checked_again = false;
+    const proxy = await serve_for_tests(t, async (body, path, res) => {
+      if (offline) {
+        checked_again = true;
+        return void res.writeHead(503).end();
+      }
+      const response = await app.invoke(JSON.parse(body), app.env.TOOL_RUNTIME_TOKEN, path);
+      const data = await response.text();
+      if (checked_again) return void res.writeHead(response.status).end(data);
+      assert.equal(path, "/v1/general/access");
+      assert.equal(JSON.parse(data).allowed, true);
+      offline = true;
+      if (stop === "shutdown") {
+        await stop_for_tests(core);
+        res.end(data);
+      } else {
+        const child = execFileSync("pgrep", ["-P", String(core.child.pid), "-f", "role-process[.]ts"], { encoding: "utf8" }).trim();
+        assert.match(child, /^\d+$/);
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          res.end(data);
+          await setTimeout(150);
+          process.kill(Number(child), "SIGKILL");
+          assert.equal((await core.finished).status, 1);
+        } finally {
+          db.exec("ROLLBACK");
+        }
+      }
+    });
+    await app.start("agent", { TOOL_RUNTIME_PORT: proxy });
+    await wait_for_for_tests(() => checked_again || app.requests.length > 0);
+    assert.equal(app.requests.length, 0, "Messages reached while core was offline");
+    assert.equal(db.prepare("SELECT count(*) AS n FROM model_calls WHERE status='running'").get()?.n, 0);
+    await app.start("core");
+    offline = false;
+    await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM agent_runs WHERE status='succeeded'").get());
+    assert.equal(app.requests.length, 1);
+    assert.ok(JSON.stringify(app.requests[0]).includes(ref));
+    assert.equal(db.prepare("SELECT count(*) AS n FROM model_calls").get()?.n, 1);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM checkpoints WHERE kind IN ('failed','response_lost')").get()?.n, 0);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 1);
   });
 }
 
