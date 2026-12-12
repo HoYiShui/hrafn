@@ -1,0 +1,68 @@
+import { setTimeout } from "node:timers/promises";
+import { z } from "zod";
+import { telegram_updates } from "./protocol.js";
+
+const telegram_envelope = z.discriminatedUnion("ok", [
+  z.object({ ok: z.literal(true), result: z.unknown() }),
+  z.object({ ok: z.literal(false), error_code: z.int(), parameters: z.object({ retry_after: z.int().positive() }).optional() }),
+]);
+
+const get_updates_timeout_s = 20;
+const telegram_response_max_bytes = 2 * 1024 * 1024;
+
+type DeliveryMethod = "sendMessage" | "getChat" | "pinChatMessage" | "unpinChatMessage" | "editMessageText";
+export type TelegramResult = { kind: "ok"; value: unknown }
+  | { kind: "rejected"; retry_after_ms: number | null } | { kind: "unknown" };
+
+async function read_telegram_json(response: Response): Promise<unknown> {
+  if (!response.body) return;
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of response.body) {
+    size += chunk.length;
+    if (size > telegram_response_max_bytes) return;
+    chunks.push(chunk);
+  }
+  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size)));
+}
+
+export function create_telegram_client(token: string, base_url = "https://api.telegram.org") {
+  async function call(
+    method: DeliveryMethod | "getUpdates", args: object, signal: AbortSignal, timeout_ms: number,
+  ): Promise<TelegramResult> {
+    try {
+      const response = await fetch(`${base_url}/bot${token}/${method}`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(args),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(timeout_ms)]), redirect: "error",
+      });
+      const parsed = telegram_envelope.safeParse(await read_telegram_json(response));
+      if (!parsed.success) return { kind: "unknown" };
+      if (response.ok && parsed.data.ok) return { kind: "ok", value: parsed.data.result };
+      if (!parsed.data.ok && response.status === parsed.data.error_code && response.status >= 400 && response.status < 500) {
+        const retry_after_ms = response.status === 429 ? Math.max(1000, (parsed.data.parameters?.retry_after ?? 1) * 1000) : null;
+        return { kind: "rejected", retry_after_ms };
+      }
+    } catch {
+      return { kind: "unknown" };
+    }
+    return { kind: "unknown" };
+  }
+  return {
+    async get_updates(offset: number | undefined, signal: AbortSignal) {
+      const outcome = await call("getUpdates", { offset, timeout: get_updates_timeout_s, limit: 20,
+        allowed_updates: ["message", "callback_query"] }, signal, 26_000);
+      const updates = telegram_updates.safeParse(outcome.kind === "ok" ? outcome.value : undefined);
+      if (!updates.success) {
+        const delay = outcome.kind === "rejected" ? outcome.retry_after_ms ?? 1000 : 1000;
+        await setTimeout(delay, undefined, { signal });
+        return;
+      }
+      return updates.data;
+    },
+    request(method: DeliveryMethod, args: object, signal: AbortSignal) {
+      return call(method, args, signal, 4500);
+    },
+  };
+}
+
+export type TelegramClient = ReturnType<typeof create_telegram_client>;

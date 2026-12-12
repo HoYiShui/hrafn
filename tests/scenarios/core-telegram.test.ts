@@ -1,0 +1,151 @@
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { z } from "zod";
+import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { chat_id, create_telegram_fixture_for_tests, telegram_callback_for_tests, telegram_message_for_tests, topic_id, user_id } from "./telegram-fixture.js";
+
+const scope_receipt = z.looseObject({ scope_ref: z.string() });
+const pin_health = z.object({ pin: z.object({ revision: z.number(), enabled: z.boolean(), actual: z.array(z.object({ state: z.string() })) }) });
+const outbox_health = z.object({ outbox: z.array(z.object({ status: z.string(), count: z.number() })) });
+
+const target = { channel: "telegram", chat_id: String(chat_id), topic: { kind: "general" } };
+
+function seed_topic(path: string): void {
+  using sql = new DatabaseSync(path, { timeout: 1000 });
+  sql.exec(`PRAGMA foreign_keys=ON;
+    INSERT INTO trading_systems VALUES ('sys','Synthetic','draft',0,0);`);
+  const route = { ...target, topic: { kind: "topic", topic_id: String(topic_id) } };
+  sql.prepare(`INSERT INTO trading_sessions (id,system_id,status,route_json,schema_version,created_at)
+    VALUES ('test-session','sys','active',?,1,0)`).run(JSON.stringify(route));
+  sql.exec(`INSERT INTO conversation_scopes VALUES ('test-session-scope','session','test-session',0)`);
+}
+
+test("Telegram reconnects and keeps whitelisted General and mapped Topic events and replies in their scopes", { timeout: 18_000 }, async (t) => {
+  const f = await create_core_fixture_for_tests(t);
+  const tg = await create_telegram_fixture_for_tests(t);
+  const core = await f.start(tg.env);
+  seed_topic(f.db);
+  tg.updates.push(telegram_message_for_tests(13, "/health", { thread: 1 }),
+    telegram_message_for_tests(10, "/health", { user: 99 }), telegram_message_for_tests(11, "/health", { chat: -333 }),
+    telegram_callback_for_tests(12, 99), telegram_message_for_tests(14, "/hrafn_receipt", { thread: topic_id }),
+    telegram_message_for_tests(14, "/hrafn_receipt", { thread: topic_id }), telegram_message_for_tests(15, "synthetic ordinary text"),
+    telegram_message_for_tests(16, "/hrafn_receipt", { thread: 99 }), telegram_callback_for_tests(17, user_id),
+    telegram_message_for_tests(18, "/hrafn_receipt", { thread: topic_id, chat: -222 }));
+  let dropped = false;
+  let checked_offset = false;
+  using sql = new DatabaseSync(f.db, { readOnly: true });
+  tg.hooks.set("getUpdates", (call, res) => {
+    if (!dropped) { dropped = true; res.destroy(); return true; }
+    if (call.args.offset === 19) {
+      assert.equal(sql.prepare("SELECT count(*) AS n FROM inbox_events WHERE source LIKE 'telegram:%'").get()?.n, 4);
+      checked_offset = true;
+    }
+    return false;
+  });
+  await wait_for_for_tests(() => checked_offset && tg.messages.size === 2, 7000);
+  const sent = [...tg.messages.values()];
+  const reply = sent.find((item) => item.message_thread_id === topic_id);
+  assert.match(String(reply?.text), /Received\. Request ID: -111:14/);
+  assert.equal(reply?.chat_id, String(chat_id));
+  const general = sent.find((item) => item.message_thread_id === undefined);
+  assert.match(String(general?.text), /^Hrafn core ready/);
+  assert.equal(general?.chat_id, String(chat_id));
+  const query = `/v1/receipts/${chat_id}:14?scope=session:test-session&telegram_user_id=${user_id}`;
+  const found = await f.api(query);
+  assert.equal(found.status, 200);
+  const receipt = scope_receipt.parse(await found.json());
+  assert.equal(receipt.scope_ref, "test-session-scope");
+  const cli = await f.cli(["receipt", `--request-id=${chat_id}:14`, "--scope", "session:test-session", "--telegram-user", String(user_id)]);
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.deepEqual(JSON.parse(cli.stdout), receipt);
+  assert.ok(!(cli.stdout + cli.stderr + core.stdout).includes(tg.token));
+  assert.equal((await f.api(query, { authorized: false })).status, 401);
+  assert.equal((await f.api(query.replace("=42", "=43"))).status, 404);
+  assert.equal((await f.api(query.replace("session:test-session", "general"))).status, 404);
+  assert.equal((await f.api(`/v1/receipts/${chat_id}:12?scope=session:test-session&telegram_user_id=${user_id}`)).status, 404);
+  const api_session = await f.api("/v1/messages?scope=session:test-session", { method: "POST", id: "session-api", body: { text: "synthetic" } });
+  assert.equal(api_session.status, 201);
+  assert.equal(scope_receipt.parse(await api_session.json()).scope_ref, "test-session-scope");
+  assert.equal((await f.api("/v1/messages", { method: "POST", id: "session-api", body: { text: "synthetic" } })).status, 409);
+  core.child.kill("SIGTERM");
+  assert.equal((await core.finished).status, 0);
+  checked_offset = false;
+  await f.start(tg.env);
+  await wait_for_for_tests(() => checked_offset);
+  assert.deepEqual(await (await f.api(query)).json(), receipt);
+  assert.equal(tg.calls.filter((call) => call.method === "sendMessage").length, 2);
+});
+
+test("health pin uses durable choices, late receipts and targeted cleanup without overwriting another pin", { timeout: 15_000 }, async (t) => {
+  const f = await create_core_fixture_for_tests(t);
+  const tg = await create_telegram_fixture_for_tests(t);
+  const pin = Promise.withResolvers<void>();
+  t.after(() => pin.resolve());
+  tg.hooks.set("pinChatMessage", async () => { await pin.promise; return false; });
+  const core = await f.start({ ...tg.env, TELEGRAM_HEALTH_CHAT_ID: String(chat_id) });
+  await wait_for_for_tests(() => tg.calls.some((call) => call.method === "pinChatMessage"));
+  assert.equal((await f.api("/v1/health", { authorized: false })).status, 401);
+  assert.equal((await f.api("/v1/health/pin", { authorized: false, method: "POST", body: { enabled: false, expected_revision: 1 }, id: "denied" })).status, 401);
+  const off_args = ["health-pin", "--request-id", "disable-1", "--revision", "1", "--enabled", "false"];
+  const off = await f.cli(off_args);
+  assert.equal(off.status, 0, off.stderr);
+  assert.equal(JSON.parse(off.stdout).revision, 2);
+  const health = JSON.parse((await f.cli(["health"])).stdout);
+  assert.equal(health.pin.enabled, false);
+  assert.equal(health.pin.actual[0].state, "unknown");
+  assert.ok(!(JSON.stringify(health) + off.stdout + off.stderr).includes(tg.token));
+  pin.resolve();
+  await wait_for_for_tests(() => tg.calls.some((call) => call.method === "unpinChatMessage") && !tg.pins.has(String(chat_id)));
+  const first_remote = [...tg.messages.keys()][0];
+  assert.equal(tg.calls.find((call) => call.method === "unpinChatMessage")?.args.message_id, first_remote);
+  assert.equal((await f.cli(off_args)).stdout, off.stdout);
+  const stale = await f.cli(["health-pin", "--request-id", "another-disable", "--revision", "1", "--enabled", "false"]);
+  assert.equal(stale.status, 10);
+  assert.equal(JSON.parse(stale.stderr).error.code, "REVISION_CONFLICT");
+  const conflict = await f.cli(off_args.with(off_args.length - 1, "true"));
+  assert.equal(conflict.status, 10);
+  assert.equal(JSON.parse(conflict.stderr).error.code, "IDEMPOTENCY_CONFLICT");
+  const applied = await f.cli(["receipt", "--request-id", "disable-1"]);
+  assert.equal(JSON.parse(applied.stdout).event_ref, JSON.parse(off.stdout).event_ref);
+  core.child.kill("SIGTERM");
+  assert.equal((await core.finished).status, 0);
+  await f.start({ ...tg.env, TELEGRAM_HEALTH_CHAT_ID: String(chat_id), TELEGRAM_PINNED_STATUS: "true" });
+  const restarted = pin_health.parse(await (await f.api("/v1/health")).json());
+  assert.equal(restarted.pin.revision, 2);
+  assert.equal(restarted.pin.enabled, false);
+  assert.equal(restarted.pin.actual[0]?.state, "unpinned");
+  assert.equal(tg.messages.size, 1);
+  tg.pins.set(String(chat_id), 999);
+  const on = await f.api("/v1/health/pin", { method: "POST", id: "enable-2", body: { enabled: true, expected_revision: 2, target } });
+  assert.equal(on.status, 200);
+  using sql = new DatabaseSync(f.db, { readOnly: true });
+  await wait_for_for_tests(() => sql.prepare(`SELECT 1 FROM outbox_messages WHERE operation='pin'
+    AND health_revision=3 AND status='dead_letter' AND json_extract(delivery_result_json,'$.reason')='pin_conflict'`).get() !== undefined);
+  assert.equal(tg.calls.filter((call) => call.method === "pinChatMessage").length, 1);
+  assert.equal(tg.pins.get(String(chat_id)), 999);
+  assert.equal((await f.cli(["health-pin", "--help"])).status, 0);
+});
+
+test("an applied send with a lost response remains unknown across restart and is never sent again", { timeout: 13_000 }, async (t) => {
+  const f = await create_core_fixture_for_tests(t);
+  const tg = await create_telegram_fixture_for_tests(t);
+  tg.hooks.set("sendMessage", (call, res) => {
+    tg.messages.set(889, call.args);
+    res.destroy();
+    return true;
+  });
+  tg.updates.push(telegram_message_for_tests(21, "/hrafn_receipt"));
+  const core = await f.start(tg.env);
+  using sql = new DatabaseSync(f.db, { readOnly: true });
+  await wait_for_for_tests(() => sql.prepare("SELECT 1 FROM outbox_messages WHERE status='response_lost'").get() !== undefined);
+  assert.equal(tg.messages.size, 1);
+  core.child.kill("SIGKILL");
+  assert.equal((await core.finished).signal, "SIGKILL");
+  await f.start(tg.env);
+  await wait_for_for_tests(() => tg.calls.filter((call) => call.method === "getUpdates").length >= 4);
+  const health = outbox_health.parse(await (await f.api("/v1/health")).json());
+  assert.deepEqual(health.outbox, [{ status: "response_lost", count: 1 }]);
+  assert.equal((await f.api(`/v1/receipts/${chat_id}:21?telegram_user_id=${user_id}`)).status, 200);
+  assert.equal(tg.calls.filter((call) => call.method === "sendMessage").length, 1);
+});

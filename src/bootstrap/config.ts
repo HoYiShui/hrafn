@@ -1,13 +1,14 @@
 import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { api_port, api_token, loopback } from "../adapters/http/protocol.js";
+import { telegram_bot_token, telegram_chat_id, telegram_topic_id, telegram_user_id } from "../adapters/telegram/protocol.js";
 import type { ParseError, Result } from "../contracts/protocols.js";
 import type { Role } from "./options.js";
 
 const nonblank = z.string().refine((value) => value.trim().length > 0);
 const http_url = z.url({ protocol: /^https?$/ });
-const user_id = z.string().regex(/^[1-9][0-9]*$/);
-const chat_id = z.string().regex(/^-?[1-9][0-9]*$/);
+const telegram_replay_url = z.string().regex(/^http:\/\/127\.0\.0\.1:[0-9]+$/)
+  .refine((url) => api_port.safeParse(url.slice(url.lastIndexOf(":") + 1)).success);
 const id_list = z.string().transform((value) => value.split(",").map((id) => id.trim()));
 
 function is_display_time_zone(value: string): boolean {
@@ -45,9 +46,12 @@ const schemas = {
     API_PORT: api_port.default(8000),
     API_AUTH_TOKEN: api_token.optional(),
     DISPLAY_TZ: z.string().refine(is_display_time_zone).default("Asia/Shanghai"),
-    TELEGRAM_BOT_TOKEN: nonblank.optional(),
-    TELEGRAM_ALLOWED_USER_IDS: id_list.pipe(z.tuple([user_id], user_id)).optional(),
-    TELEGRAM_ALLOWED_CHAT_IDS: id_list.pipe(z.tuple([chat_id], chat_id)).optional(),
+    TELEGRAM_BOT_TOKEN: telegram_bot_token.optional(),
+    TELEGRAM_API_BASE_URL: telegram_replay_url.optional(),
+    TELEGRAM_ALLOWED_USER_IDS: id_list.pipe(z.tuple([telegram_user_id], telegram_user_id)).optional(),
+    TELEGRAM_ALLOWED_CHAT_IDS: id_list.pipe(z.tuple([telegram_chat_id], telegram_chat_id)).optional(),
+    TELEGRAM_HEALTH_CHAT_ID: telegram_chat_id.optional(),
+    TELEGRAM_HEALTH_TOPIC_ID: telegram_topic_id.optional(),
     TELEGRAM_PINNED_STATUS: z.stringbool({ truthy: ["true"], falsy: ["false"] }).default(true),
     ...hyperliquid_query_fields,
     HYPERLIQUID_AGENT_PRIVATE_KEY: nonblank.optional(),
@@ -58,6 +62,15 @@ const schemas = {
     require_config_group(config, [
       "TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_USER_IDS", "TELEGRAM_ALLOWED_CHAT_IDS",
     ], ctx);
+    if (config.TELEGRAM_API_BASE_URL && !config.TELEGRAM_BOT_TOKEN) {
+      ctx.addIssue({ code: "custom", path: ["TELEGRAM_BOT_TOKEN"], message: "missing configuration" });
+    }
+    if (config.TELEGRAM_HEALTH_CHAT_ID && !config.TELEGRAM_ALLOWED_CHAT_IDS?.includes(config.TELEGRAM_HEALTH_CHAT_ID)) {
+      ctx.addIssue({ code: "custom", path: ["TELEGRAM_HEALTH_CHAT_ID"], message: "invalid configuration" });
+    }
+    if (config.TELEGRAM_HEALTH_TOPIC_ID && !config.TELEGRAM_HEALTH_CHAT_ID) {
+      ctx.addIssue({ code: "custom", path: ["TELEGRAM_HEALTH_CHAT_ID"], message: "missing configuration" });
+    }
     if (config.HYPERLIQUID_AGENT_PRIVATE_KEY !== undefined && config.HYPERLIQUID_ACCOUNT_ADDRESS === undefined) {
       ctx.addIssue({ code: "custom", path: ["HYPERLIQUID_ACCOUNT_ADDRESS"], message: "missing configuration" });
     }

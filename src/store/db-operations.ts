@@ -1,5 +1,7 @@
 import { z } from "zod";
 import { step_operations } from "../agent/loop.js";
+import { health_operations } from "../delivery/health.js";
+import { outbox_operations } from "../delivery/outbox-store.js";
 import { client_scope_operations } from "../runtime/client-scopes.js";
 import { ingress_operations } from "../runtime/ingress.js";
 import { run_operations } from "../runtime/run_lifecycle.js";
@@ -14,4 +16,6 @@ export const database_operations = {
   ...run_operations,
   ...step_operations,
   ...client_scope_operations,
+  ...health_operations,
+  ...outbox_operations,
 } satisfies DbOperations;

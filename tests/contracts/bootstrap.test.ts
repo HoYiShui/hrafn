@@ -40,7 +40,7 @@ const core_env = {
   API_PORT: "8765",
   API_AUTH_TOKEN: "synthetic-api-token",
   DISPLAY_TZ: "UTC",
-  TELEGRAM_BOT_TOKEN: "synthetic-bot-token",
+  TELEGRAM_BOT_TOKEN: ["42", "synthetic-bot"].join(":"),
   TELEGRAM_ALLOWED_USER_IDS: "9007199254740993, 42",
   TELEGRAM_ALLOWED_CHAT_IDS: "-9007199254740993, 42",
   TELEGRAM_PINNED_STATUS: "FALSE",
@@ -244,11 +244,13 @@ const launcher_env = {
 function create_assembled_project_for_tests(t: TestContext, roles: readonly Role[] = probe_roles): string {
   const project = create_bootstrap_directory_for_tests(t);
   const bootstrap = join(project, "src/bootstrap");
+  for (const adapter of ["http", "telegram"]) {
+    cpSync(fileURLToPath(new URL(`../../src/adapters/${adapter}/protocol.ts`, import.meta.url)),
+      join(project, `src/adapters/${adapter}/protocol.ts`));
+  }
   copyFileSync(fileURLToPath(new URL("../../package.json", import.meta.url)), join(project, "package.json"));
   symlinkSync(fileURLToPath(new URL("../../node_modules", import.meta.url)), join(project, "node_modules"), "dir");
   cpSync(fileURLToPath(new URL("../../src/bootstrap", import.meta.url)), bootstrap, { recursive: true });
-  cpSync(fileURLToPath(new URL("../../src/adapters/http/protocol.ts", import.meta.url)),
-    join(project, "src/adapters/http/protocol.ts"));
   writeFileSync(join(bootstrap, "assembled.ts"), `export const assembled_roles = new Set(${JSON.stringify(roles)});`);
   for (const role of roles) {
     writeFileSync(join(bootstrap, `${role}.ts`), `
