@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { api_principal, user_message } from "../adapters/http/protocol.js";
-import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
+import { telegram_message_id, telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { get_pending_tool_batch, type ToolBatch } from "../agent/loop.js";
 import { get_session_basis } from "../context/conversation.js";
 import { session_access, session_receipt, session_request, session_work, type SessionTool } from "../contracts/conversation.js";
@@ -21,7 +21,8 @@ const invocation = channels.extend({ request: session_request });
 type Work = z.infer<typeof session_work>;
 type Receipt = z.infer<typeof session_receipt>;
 type Invocation = z.infer<typeof invocation>;
-const topic_message = z.strictObject({ target: telegram_target, text: z.string().min(1).max(8192), reply_to: z.string().optional() });
+const topic_message = z.strictObject({ target: telegram_target, text: z.string().min(1).max(8192),
+  reply_to: z.string().optional(), message_id: telegram_message_id.optional() });
 const principal = z.strictObject({ kind: z.literal("user"), id: z.string() });
 const session_row = z.object({ system_ref: z.uuid(), version_ref: z.uuid().nullable(), route_json: z.string(),
   source: z.string(), kind: z.string(), seq: z.int(), principal_json: z.string().nullable(), payload_json: z.string(),
