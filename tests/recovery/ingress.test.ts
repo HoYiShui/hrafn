@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { get_inbound_receipt, record_inbound_event, type InboundReceipt } from "../../src/runtime/ingress.js";
+import { get_inbound_receipt, record_inbound_event, type InboundReceipt, type IngressAuthorization } from "../../src/runtime/ingress.js";
 import { open_database } from "../../src/store/db.js";
 import { event, general } from "./ingress-fixtures.js";
 
@@ -65,7 +65,18 @@ test("receipts survive equivalent redelivery and sequence each scope independent
     { scope_id: "general", seq: 2, run_id: null, semantic_status: "pending" },
     { scope_id: "session-scope", seq: 1, run_id: null, semantic_status: "pending" },
   ]);
-  assert.equal(sql.prepare("SELECT received_at FROM inbox_events WHERE id = ?").get(receipt.event_ref)?.received_at, 100);
+  assert.deepEqual({ ...sql.prepare(`SELECT source, source_event_id, principal_json, received_at
+    FROM inbox_events WHERE id = ?`).get(receipt.event_ref) }, {
+    source: general.source, source_event_id: event.source_event_id,
+    principal_json: JSON.stringify(general.principal), received_at: 100,
+  });
+  const service: IngressAuthorization = {
+    source: "synthetic-watch", scope_ref: general.scope_ref, principal: { kind: "service", id: "sample-watch" },
+  };
+  const watched = await record_inbound_event(db, service, { ...event, kind: "watch" });
+  assert.equal(watched.kind, "accepted");
+  assert.equal(watched.seq, 3);
+  assert.deepEqual(await get_inbound_receipt(db, service, event.source_event_id), watched);
   assert.equal(sql.prepare("SELECT count(*) AS count FROM jobs WHERE kind = 'session_driver' AND status = 'queued'").get()?.count, 2);
 });
 
@@ -151,16 +162,31 @@ test("redelivery across driver completion never reopens a job; a new event wakes
   assert.notEqual(jobs[1]?.dedupe_key, original?.dedupe_key);
 });
 
-test("ambiguous JSON payloads never create Inbox or Job rows", async (t) => {
+test("Node and SQLite disagree on the value of a duplicate JSON key", () => {
+  using sql = new DatabaseSync(":memory:");
+  const payload = String.raw`{"text":"first","\u0074ext":"last"}`;
+  assert.deepEqual(JSON.parse(payload), { text: "last" });
+  assert.equal(sql.prepare("SELECT json_extract(?, '$.text') AS text").get(payload)?.text, "first");
+});
+
+test("ambiguous or malformed JSON never creates Inbox or Job rows", async (t) => {
   const { db, sql } = await open_inbox_for_tests(t);
   const invalid = { kind: "rejected", reason: "invalid_payload" };
   for (const payload_json of [
     '{"text":"A","text":"B"}',
     '{"nested":[{"text":"A","text":"B"}]}',
     String.raw`{"text":"A","\u0074ext":"B"}`,
+    String.raw`{"nested":[{"💡":1,"\ud83d\udca1":2}]}`,
+    String.raw`{"nested":{"":1,"":2}}`,
+    String.raw`{"text":"\ud800"}`,
+    String.raw`{"\udc00":"text"}`,
     '{"text":"\ud800"}',
+    '{}\0{"trailing":true}',
+    '{"text":"hello",}',
+    '{text:"hello"}',
+    '{"text":',
   ]) {
-    assert.deepEqual(await record_inbound_event(db, general, { ...event, payload_json }), invalid);
+    assert.deepEqual(await record_inbound_event(db, general, { ...event, payload_json }), invalid, JSON.stringify(payload_json));
   }
   assert.deepEqual(await get_inbound_receipt(db, general, event.source_event_id), { kind: "not_found" });
   assert.equal(sql.prepare("SELECT count(*) AS count FROM inbox_events").get()?.count, 0);
@@ -173,14 +199,26 @@ test("ambiguous JSON payloads never create Inbox or Job rows", async (t) => {
   assert.deepEqual(await record_inbound_event(db, general, {
     ...event, payload_json: '{"text":"A","text":"B","nested":[{"text":"A"},{"text":"B"}]}',
   }), invalid);
+  assert.deepEqual(await record_inbound_event(db, general, {
+    ...event, payload_json: String.raw`{"nested":[{"\u0074ext":"A"},{"text":"B"}],"\u0074ext":"B"}`,
+  }), receipt);
   assert.deepEqual(await get_inbound_receipt(db, general, event.source_event_id), receipt);
 });
 
-test("JSON comparison preserves distinct large numeric tokens", async (t) => {
-  const { db } = await open_inbox_for_tests(t);
-  const first = await record_inbound_event(db, general, { ...event, payload_json: '{"value":9007199254740992}' });
+test("JSON comparison and storage preserve exact large numeric tokens", async (t) => {
+  const { db, sql } = await open_inbox_for_tests(t);
+  const payload_json = '{"value":9007199254740992,"large":1e400}';
+  const first = await record_inbound_event(db, general, { ...event, payload_json });
   assert.equal(first.kind, "accepted");
-  assert.deepEqual(await record_inbound_event(db, general, { ...event, payload_json: '{"value":9007199254740993}' }), { kind: "conflict" });
+  assert.equal(sql.prepare("SELECT payload_json FROM inbox_events").get()?.payload_json, payload_json);
+  assert.deepEqual(await record_inbound_event(db, general, { ...event, payload_json: '{"large":1e400,"value":9007199254740992}' }), first);
+  for (const changed of [
+    '{"value":9007199254740993,"large":1e400}',
+    '{"value":9007199254740992,"large":2e400}',
+    '{"value":"9007199254740992","large":1e400}',
+  ]) {
+    assert.deepEqual(await record_inbound_event(db, general, { ...event, payload_json: changed }), { kind: "conflict" });
+  }
 });
 
 test("process SIGKILL leaves zero pairs before commit and one pair after commit", { timeout: 45_000 }, async (t) => {
@@ -216,11 +254,21 @@ test("process SIGKILL leaves zero pairs before commit and one pair after commit"
         const original = await get_inbound_receipt(reopened, general, event.source_event_id);
         if (cut === "before_commit") assert.deepEqual(original, { kind: "not_found" });
         else assert.equal(original.kind, "accepted");
-        const retry = await record_inbound_event(reopened, general, event);
+        const peer = await open();
+        const [retry, duplicate] = await Promise.all([
+          record_inbound_event(reopened, general, event),
+          record_inbound_event(peer, general, event),
+        ]);
         assert.equal(retry.kind, "accepted");
         assert.equal(retry.seq, 1);
+        assert.deepEqual(duplicate, retry);
         if (original.kind === "accepted") assert.deepEqual(retry, original);
         assert.equal(snapshot.prepare("SELECT count(*) AS count FROM inbox_events").get()?.count, 1);
+        const next = await record_inbound_event(peer, general, { ...event, source_event_id: "after-reopen" });
+        assert.equal(next.kind, "accepted");
+        assert.equal(next.seq, 2);
+        assert.notEqual(next.event_ref, retry.event_ref);
+        assert.equal(snapshot.prepare("SELECT count(*) AS count FROM inbox_events").get()?.count, 2);
         assert.equal(snapshot.prepare("SELECT count(*) AS count FROM jobs WHERE status = 'queued'").get()?.count, 1);
       });
     }

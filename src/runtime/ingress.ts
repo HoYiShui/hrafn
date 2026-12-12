@@ -51,15 +51,30 @@ export function get_inbound_receipt(
   return db.execute("get_inbound_receipt", request.data, signal);
 }
 
-// Preserve numeric JSON tokens when comparing payloads. JavaScript rounding must
-// not make distinct source values look identical.
 class JsonNumber {
   constructor(readonly source: string) {}
 }
 
-function parse_payload_json(text: string): unknown {
-  return JSON.parse(text, (_key: string, value: unknown, context?: { source: string }) =>
-    typeof value === "number" && context ? new JsonNumber(context.source) : value);
+function parse_payload_json(db: DatabaseSync, text: string): unknown {
+  if (!text.isWellFormed() || text.includes("\0")) return undefined;
+  const validation = db.prepare(`SELECT CASE WHEN json_valid(?) THEN NOT EXISTS (
+    SELECT 1 FROM json_tree(?) WHERE typeof(key) = 'text'
+    GROUP BY parent, key HAVING count(*) > 1
+  ) ELSE 0 END AS valid`).get(text, text);
+  if (validation?.valid !== 1) return undefined;
+
+  try {
+    return JSON.parse(text, (key: string, value: unknown, context?: { source: string }) => {
+      if (!key.isWellFormed() || (typeof value === "string" && !value.isWellFormed())) {
+        throw new SyntaxError("Invalid Unicode in JSON payload");
+      }
+      if (typeof value !== "number") return value;
+      if (!context) throw new SyntaxError("Missing JSON number source");
+      return new JsonNumber(context.source);
+    });
+  } catch {
+    return undefined;
+  }
 }
 
 function build_inbound_receipt(row: unknown): InboundReceipt {
@@ -78,19 +93,16 @@ export const ingress_operations = {
         || !db.prepare("SELECT 1 FROM conversation_scopes WHERE id = ?").get(grant.scope_ref)) {
       return { kind: "rejected", reason: "unauthorized" };
     }
-    let payload: unknown;
-    try {
-      payload = parse_payload_json(event.payload_json);
-    } catch {
-      return { kind: "rejected", reason: "invalid_payload" };
-    }
+    const payload = parse_payload_json(db, event.payload_json);
+    if (payload === undefined) return { kind: "rejected", reason: "invalid_payload" };
 
     const existing = db.prepare(`SELECT id AS event_ref, seq, scope_id, principal_json, kind, payload_json
       FROM inbox_events WHERE source = ? AND source_event_id = ?`).get(grant.source, event.source_event_id);
     if (existing) {
       if (existing.scope_id !== grant.scope_ref || !matches_principal(existing.principal_json, grant.principal)
           || existing.kind !== event.kind || typeof existing.payload_json !== "string"
-          || !isDeepStrictEqual(parse_payload_json(existing.payload_json), payload)) {
+          || (existing.payload_json !== event.payload_json
+            && !isDeepStrictEqual(parse_payload_json(db, existing.payload_json), payload))) {
         return { kind: "conflict" };
       }
       return build_inbound_receipt(existing);

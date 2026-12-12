@@ -1,3 +1,11 @@
-# src/runtime
+# Runtime
 
-归属持久输入、任务认领、Session/Run 编排、Sweeper 和到期扫描。未来依赖 contracts/store 及明确业务接口；交易规则归 trading，消息交付归 delivery，不把领域逻辑收进 runtime，也不新增微服务。当前未实现。
+## 消息持久接收
+
+`record_inbound_event(db, grant, event)` 接受可信调用方传入的 `IngressAuthorization`。调用方先认证来源并解析 principal 和 ConversationScope，再单独传入原始 `payload_json`、事件类型和 `source_event_id`。用户消息和回调需要用户 principal，其余输入需要服务 principal。HTTP 和 Telegram 入口在计划 05 接入。
+
+数据库 Worker 在一个 `BEGIN IMMEDIATE` 内按 `(source, source_event_id)` 去重，为新事件分配 scope 内的 `seq`，保存 pending Inbox，并为 scope 创建或复用一个活跃的 `session_driver`。Inbox 初始 Run 关联为空。旧 Job 结束后，新事件以自身的 `event_ref` 生成新 Job 的去重键。Worker 提交后才返回 `accepted`、`event_ref` 和 `seq`。
+
+同一来源事件的重投需要匹配原 scope、principal、事件类型和 JSON 内容。JSON 对象键顺序和空白无关，数组保留顺序，数字按原始 token 比较。畸形文本和任意层重复键返回 `invalid_payload`，含解码后相同的转义键。有效但异参的重投返回 `conflict`。
+
+回执丢失时，用 `get_inbound_receipt(db, grant, source_event_id)` 按原来源事件身份查回。查询匹配已授权的来源、scope 和 principal。Run 认领与恢复在计划 04 接入。 [本地演示与恢复验收](../../tests/recovery/README.md)
