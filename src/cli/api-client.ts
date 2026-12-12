@@ -4,12 +4,13 @@ import { api_port, api_token, loopback, max_body_bytes, request_id, scope_select
 import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { read_grant_confirmation, read_grant_view } from "../contracts/account-read.js";
 import { session_facts } from "../contracts/facts.js";
+import { max_api_response_bytes, session_history_cursor, session_history_limit, session_history_page } from "../contracts/session-history.js";
 
 export const api_commands = z.enum(["session", "send", "receipt", "result", "health", "health-pin", "facts", "account-read"]);
 type ApiCommand = z.infer<typeof api_commands>;
 
 export const api_usage = {
-  session: "session <new|session_ref> [--request-id <id> < command.json]",
+  session: "session <session_ref> [--limit <1-100> [--cursor <cursor>]]\n  pnpm --silent hrafn session <new|session_ref> --request-id <id> < command.json",
   send: "send --request-id <id> [--scope <general|session:id>] < message.txt",
   receipt: "receipt --request-id <id> [--scope <general|session:id>] [--telegram-user <id>]",
   result: "result --request-id <id> [--scope <general|session:id>] [--telegram-user <id>]",
@@ -23,7 +24,7 @@ export const api_help = `The client uses API_AUTH_TOKEN and API_PORT (default 80
 It connects to 127.0.0.1. Reuse --request-id after disconnect or timeout.
 Success prints JSON on stdout. Errors print a JSON code on stderr.
 Exit codes: 2 invalid arguments, 7 missing or invalid client config, 8 unauthorized,
-9 not found, 10 conflict, 11 unavailable or outcome unknown.`;
+9 not found, 10 conflict, 11 unavailable or outcome unknown, 12 response exceeds CLI limit.`;
 
 const status = z.enum(["queued", "sending", "response_lost", "sent", "dead_letter", "cancelled"]);
 const receipt = z.object({ schema_version: z.literal(1), kind: z.literal("accepted"),
@@ -54,6 +55,12 @@ export const api_errors = {
   revision_conflict: { code: "REVISION_CONFLICT", exit: 10 },
   account_identity_conflict: { code: "ACCOUNT_IDENTITY_CONFLICT", exit: 10 },
   api_unavailable: { code: "API_UNAVAILABLE", exit: 11 },
+  invalid_query: { code: "INVALID_QUERY", exit: 2 },
+  invalid_cursor: { code: "INVALID_CURSOR", exit: 2, hint: "Use the cursor with its original Session reference or restart without --cursor." },
+  response_too_large: { code: "RESPONSE_TOO_LARGE", exit: 12 },
+  session_history_too_large: { code: "RESPONSE_TOO_LARGE", exit: 12, hint: "Run session <session_ref> --limit 50 and follow next_cursor until it is null." },
+  session_history_item_too_large: { code: "SESSION_HISTORY_ITEM_TOO_LARGE", exit: 12,
+    hint: "Stream the authenticated GET /v1/sessions/<session_ref> without query parameters to a file." },
 };
 
 type ApiError = keyof typeof api_errors | "invalid_arguments";
@@ -61,10 +68,15 @@ const revision_arg = z.string().regex(/^(0|[1-9][0-9]*)$/).transform(Number).pip
 
 function parse_client_options(command: ApiCommand, args: string[]) {
   if (command === "session") {
-    const [ref, flag, value] = args;
+    const [ref, flag, value, cursor_flag, cursor] = args;
     if (ref !== "new" && !z.uuid().safeParse(ref).success) return;
     const path = ref === "new" ? "/v1/sessions" : `/v1/sessions/${ref}`;
-    if (args.length === 1 && ref !== "new") return { kind: command, path, id: "" };
+    if (ref !== "new" && args.length === 1) return { kind: "session-history" as const, path, ref, limit: undefined };
+    if (ref !== "new" && flag === "--limit" && (args.length === 3 || (args.length === 5 && cursor_flag === "--cursor"))) {
+      const limit = session_history_limit.safeParse(value);
+      if (!limit.success) return;
+      return { kind: "session-history" as const, path, ref, limit: limit.data, cursor };
+    }
     const id = request_id.safeParse(value);
     if (args.length === 3 && flag === "--request-id" && id.success) return { kind: command, path, id: id.data };
     return;
@@ -133,13 +145,15 @@ async function read_message(json = false): Promise<string | undefined> {
   if (user_message.safeParse({ text }).success) return JSON.stringify({ text });
 }
 
+class ResponseTooLarge extends Error {}
+
 async function read_response(response: Response): Promise<unknown> {
   if (!response.body) return;
   const chunks: Uint8Array[] = [];
   let size = 0;
   for await (const chunk of response.body) {
     size += chunk.length;
-    if (size > 1024 * 1024) return;
+    if (size > max_api_response_bytes) throw new ResponseTooLarge();
     chunks.push(chunk);
   }
   return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size)));
@@ -159,12 +173,17 @@ export async function run_api_command(command: ApiCommand, args: string[], write
   const url = new URL(`http://${loopback}:${port.data}/v1/health`);
   const headers = new Headers({ Authorization: `Bearer ${token.data}` });
   let body: string | undefined;
-  if (options.kind === "session") {
+  if (options.kind === "session-history") {
     url.pathname = options.path;
-    if (options.id) {
-      try { body = await read_message(true); } catch { return write_error("invalid_arguments"); }
-      if (!body) return write_error("invalid_arguments");
+    if (options.limit !== undefined) url.searchParams.set("limit", String(options.limit));
+    if (options.cursor !== undefined) {
+      if (!session_history_cursor.safeParse(options.cursor).success) return write_error("invalid_cursor");
+      url.searchParams.set("cursor", options.cursor);
     }
+  } else if (options.kind === "session") {
+    url.pathname = options.path;
+    try { body = await read_message(true); } catch { return write_error("invalid_arguments"); }
+    if (!body) return write_error("invalid_arguments");
   } else if (options.kind === "facts") {
     url.pathname = `/v1/sessions/${options.id}/facts`;
     if (options.refresh) url.searchParams.set("refresh", "1");
@@ -186,7 +205,7 @@ export async function run_api_command(command: ApiCommand, args: string[], write
   }
   if (body !== undefined && options.kind !== "health") {
     headers.set("Content-Type", "application/json");
-    if (options.kind !== "account-read") headers.set("Idempotency-Key", options.id);
+    if ("id" in options && options.kind !== "account-read") headers.set("Idempotency-Key", options.id);
   }
   try {
     const response = await fetch(url, {
@@ -200,6 +219,15 @@ export async function run_api_command(command: ApiCommand, args: string[], write
       return write_error(parsed.data.error.code === "REVISION_CONFLICT" ? "revision_conflict" : "account_identity_conflict");
     }
     if (!response.ok) {
+      if (options.kind === "session-history" && options.limit !== undefined && [400, 413].includes(response.status)) {
+        const error = z.object({ error: z.object({ code: z.string() }) }).safeParse(await read_response(response));
+        if (error.success) {
+          if (error.data.error.code === "SESSION_HISTORY_ITEM_TOO_LARGE") return write_error("session_history_item_too_large");
+          if (error.data.error.code === "INVALID_CURSOR") return write_error("invalid_cursor");
+          if (error.data.error.code === "INVALID_QUERY") return write_error("invalid_query");
+        }
+        return write_error("invalid_arguments");
+      }
       await response.body?.cancel();
       if (response.status === 401 || response.status === 403) return write_error("unauthorized");
       if (response.status === 404) return write_error("not_found");
@@ -207,6 +235,9 @@ export async function run_api_command(command: ApiCommand, args: string[], write
       return write_error("api_unavailable");
     }
     const schema = options.kind === "session" ? z.looseObject({ session_ref: z.uuid() })
+      : options.kind === "session-history" ? (options.limit === undefined
+        ? z.looseObject({ session_ref: z.literal(options.ref) })
+        : session_history_page.extend({ session_ref: z.literal(options.ref) }))
       : options.kind === "facts" ? session_facts.extend({ schema_version: z.literal(1), session_ref: z.literal(options.id) })
       : options.kind === "account-read" ? read_grant_view.extend({ schema_version: z.literal(1), account_ref: z.literal(options.id) })
       : options.kind === "health" ? health : options.kind === "health-pin" ? applied_pin
@@ -215,7 +246,11 @@ export async function run_api_command(command: ApiCommand, args: string[], write
     if (!parsed.success) return write_error("api_unavailable");
     process.stdout.write(`${JSON.stringify(parsed.data)}\n`);
     return 0;
-  } catch {
+  } catch (error) {
+    if (error instanceof ResponseTooLarge) {
+      return write_error(options.kind === "session-history" && options.limit === undefined
+        ? "session_history_too_large" : "response_too_large");
+    }
     return write_error("api_unavailable");
   }
 }

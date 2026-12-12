@@ -69,14 +69,16 @@ export function create_observation(db: DatabaseSync, input: SessionInput, draft:
   return ref;
 }
 
-export function list_watches(db: DatabaseSync, session_ref: string) {
-  return db.prepare(`SELECT id watch_ref,kind,status,revision,trigger_generation,next_due_at due_at_ms,
+export const session_watch_columns = `id watch_ref,kind,status,revision,trigger_generation,next_due_at due_at_ms,
     pinned_version_id system_version_ref,capability_status,json_extract(intent_json,'$.purpose') purpose,
     json_extract(intent_json,'$.trigger.kind') trigger,json_extract(intent_json,'$.trigger.signal') signal,
     json_extract(intent_json,'$.condition') condition,json_extract(intent_json,'$.trigger.source') missing_source,
     json_extract(intent_json,'$.trigger.price') price,json_extract(intent_json,'$.trigger.exchange') exchange,
     json_extract(intent_json,'$.trigger.network') network,timezone time_zone,json_extract(registration_json,'$.detail') detail,
-    json_extract(registration_json,'$.registration') registration FROM watches WHERE session_id=? ORDER BY rowid`).all(session_ref);
+    json_extract(registration_json,'$.registration') registration`;
+
+function list_watches(db: DatabaseSync, session_ref: string) {
+  return db.prepare(`SELECT ${session_watch_columns} FROM watches WHERE session_id=? ORDER BY rowid`).all(session_ref);
 }
 
 export function build_watch_list(db: DatabaseSync, session_ref: string, version_ref: string | null) {
