@@ -105,13 +105,28 @@ function record_market(db: DatabaseSync, session_ref: string, sample: FactReques
   let status = sample.status === "current" ? fresh : sample.status;
   let reason = status === sample.status ? sample.reason : status;
   let source;
-  if (row && typeof row.source_revision === "string" && time <= row.source_revision) {
-    const prior = market_facts.parse(JSON.parse(z.string().parse(row.content_json)));
+  if (row && typeof row.source_revision === "string") {
     if (time < row.source_revision) return unavailable("older_source");
-    if (status === "current" && !isDeepStrictEqual(prior.quote, sample.quote)) return unavailable("source_conflict");
-    if (status === "current" && sample.observed_at_ms !== prior.observed_at_ms) { status = "stale"; reason = "duplicate"; }
-    source = source_version.parse({ record_ref: row.record_ref, revision: row.revision });
-  } else {
+    if (sample.update_id !== null || time === row.source_revision) {
+      const prior = market_facts.parse(JSON.parse(z.string().parse(row.content_json)));
+      if (sample.update_id !== null && prior.update_id !== null && BigInt(sample.update_id) < BigInt(prior.update_id)) {
+        return unavailable("older_source");
+      }
+      if (sample.update_id === prior.update_id) {
+        if (status === "current" && (prior.quote || sample.update_id === null) && !isDeepStrictEqual(prior.quote, sample.quote)) {
+          return unavailable("source_conflict");
+        }
+        if (time === row.source_revision) {
+          if (status === "current" && (!prior.quote || sample.observed_at_ms !== prior.observed_at_ms)) {
+            status = "stale";
+            reason = "duplicate";
+          }
+          source = source_version.parse({ record_ref: row.record_ref, revision: row.revision });
+        }
+      }
+    }
+  }
+  if (!source) {
     const { network, ...book } = sample;
     source = record(db, session_ref, null, name, time, sample.observed_at_ms, book);
   }

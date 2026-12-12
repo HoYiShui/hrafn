@@ -15,6 +15,42 @@ const response = session_facts.extend({ schema_version: z.literal(1) });
 const grant_view = read_grant_view.extend({ schema_version: z.literal(1) });
 const quantity = "1.0000000000000000000000000000000000000000000090";
 
+test("Session facts accept successive Backpack sequences at the same exchange timestamp", async t => {
+  const server = createServer();
+  const wss = new WebSocketServer({ server });
+  const subscribed = Promise.withResolvers<WebSocket>();
+  const source_time_us = `${Date.now() - 1000}000`;
+  server.on("request", (_req, res) => res.end(`{"timestamp":${source_time_us},"lastUpdateId":10,"bids":[["2","1"],["1","1"]],"asks":[["4","2"]]}`));
+  wss.on("connection", peer => peer.once("message", () => subscribed.resolve(peer)));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  t.after(() => { for (const peer of wss.clients) peer.terminate(); wss.close(); server.closeAllConnections(); server.close(); });
+  const f = await create_core_fixture_for_tests(t);
+  const core = f.launch({ REPLAY_PORT: String(address.port), REPLAY_MARKET: "backpack", FIRST_REF: randomUUID(), SECOND_REF: randomUUID() },
+    "tests/contracts/facts-core.ts");
+  await wait_for_for_tests(() => core.stdout.includes("core_ready"));
+  const session = await f.api("/v1/sessions", { method: "POST", body: { name: "Depth" }, id: randomUUID() });
+  const { session_ref } = z.object({ session_ref: z.uuid() }).parse(await session.json());
+  const read = async (refresh = false) => response.parse(await (await f.api(`/v1/sessions/${session_ref}/facts${refresh ? "?refresh=1" : ""}`)).json()).market;
+  const first = await read(true);
+  assert.equal(first.status, "current");
+  assert.equal("quote" in first && first.quote?.bid.price, "2");
+  const peer = await subscribed.promise;
+  const send = (id: number) => peer.send(`{"stream":"depth.1000ms.BTC_USDC","data":{"s":"BTC_USDC","e":"depth","T":${source_time_us},"U":${id},"u":${id},"b":[["2","0"]],"a":[]}}`);
+  send(10);
+  send(11);
+  const delivered = once(peer, "pong");
+  peer.ping();
+  await delivered;
+  const updated = await read();
+  assert.equal(updated.status, "current", JSON.stringify(updated));
+  assert.equal("quote" in updated && updated.quote?.bid.price, "1");
+  assert.equal("update_id" in updated && updated.update_id, "11");
+  assert.equal("source" in updated && updated.source_time_us, source_time_us);
+});
+
 test("core isolates accounts, revocation and repeated bindings while a public feed disconnects", { timeout: 25000 }, async t => {
   const server = createServer();
   const wss = new WebSocketServer({ server });
