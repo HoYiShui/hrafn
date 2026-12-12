@@ -100,14 +100,3 @@ export function record_evidence(db: DatabaseSync, input: SessionInput, args: Evi
   return { state: "recorded", record_ref, revision, affected_sessions,
     text: `${correction ? change : "已记录陈述"} ${record_ref} v${revision}。${saved.boundary} ${content.verification.limitations}` };
 }
-
-export function list_session_context(db: DatabaseSync, session_ref: string) {
-  const records = db.prepare(`SELECT r.id record_ref,r.kind,r.source,r.revision,r.supersedes_id,r.created_at created_at_ms,
-    r.content_json, (SELECT id FROM context_records WHERE supersedes_id=r.id) successor_ref
-    FROM context_records r WHERE session_id=? AND account_id IS NULL AND
-    (kind IN ('evidence','correction','memory','summary') OR source IN ('mark_replay','discussion')) ORDER BY rowid`).all(session_ref);
-  const links = db.prepare(`SELECT source_record_id,relation,target_record_id,target_watch_id,target_item_id,target_episode_id,target_version_id
-    FROM context_links l JOIN context_records r ON l.source_record_id=r.id WHERE r.session_id=? AND r.account_id IS NULL ORDER BY l.rowid`)
-    .all(session_ref);
-  return { records: records.map(({ content_json, ...row }) => ({ ...row, content: JSON.parse(z.string().parse(content_json)) })), links };
-}

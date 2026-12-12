@@ -13,3 +13,4 @@
 | [facts](facts.md) | 读取或刷新 Session 行情和已授权的账户事实 |
 | [account-read](account-read.md) | 查看、授予或撤销合成账户的只读事实授权 |
 | [mark-at](mark-at.md) | 按截止时间离线重放 Backpack Mark |
+| [session](session.md) | 在同一 Session 核对 Watch、复议、证据和 Memory 的历史 |

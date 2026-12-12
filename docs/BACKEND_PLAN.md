@@ -29,11 +29,11 @@
 
 02a 与 01、02 可并行开发，03 可借此检查接收结果。以下是该项的交付要求。
 
-- [ ] 在 `src/cli/` 实现调试入口，接入 `package.json`。运行 `mise exec -- pnpm --silent hrafn --help` 应列出支持的命令。
-- [ ] `inspect --db <path>` 只读检查指定库的 Inbox、Run、Job 和 Outbox，支持按 scope 筛选。正在运行的 WAL 库应能看到已提交的记录，无法安全获取快照时应明确报错。缺失库不得初始化。
-- [ ] 在 `tests/cli/` 用独立进程验证结构化结果、敏感字段排除、无效参数、缺失库和未知库版本。失败时返回可区分的非零退出码。输出不得包含原始消息、账户、渠道身份或凭据。
+- [x] 在 `src/cli/` 实现调试入口，接入 `package.json`。运行 `mise exec -- pnpm --silent hrafn --help` 应列出支持的命令。合成实进程执行了该入口。见合入提交 `817752b` 和 [CLI 帮助用例](../tests/cli/inspect.test.ts)。
+- [x] `inspect --db <path>` 只读检查指定库的 Inbox、Run、Job 和 Outbox，支持按 scope 筛选。正在运行的 WAL 库应能看到已提交的记录，无法安全获取快照时应明确报错。缺失库不得初始化。合成实进程核对已提交记录、源文件与 sidecar 不变，并复现复制竞态和损坏 WAL。见 [inspect 回放](../tests/cli/inspect.test.ts)。
+- [x] 在 `tests/cli/` 用独立进程验证结构化结果、敏感字段排除、无效参数、缺失库和未知库版本。失败时返回可区分的非零退出码。输出不得包含原始消息、账户、渠道身份或凭据。合成实进程覆盖 14 项 `inspect` 用例，缺失库退出码为 3。`23bfc12` 加入 CLI 自测，`620a2da` 更新已合入命令的验证。见 [inspect 自测](../.cursor/skills/verify-hrafn/features/inspect.md)。
 
-接通输入后，合成数据仅进入隔离的演示库。05 的客户端命令通过已授权的 HTTP 入口接收消息、查回回执。重投沿用原请求 ID，不提供任意 SQL、批准或交易发送捷径。
+接通输入后，合成数据仅进入隔离的演示库。05 的客户端命令通过已授权的 HTTP 入口接收消息、查回回执。重投沿用原请求 ID，不提供任意 SQL、批准或交易发送捷径。`inspect` 在正常退出和已处理错误时清理副本，进程被强杀时可能留下私有临时副本。见 [inspect 使用说明](../src/cli/README.md#inspect-a-database)。
 
 ## P0 观察到的行为和驱动取舍
 
@@ -65,47 +65,51 @@
 
 ### 01 文件连接与事务
 
-- [ ] 从 `main` 开始，在 `src/store/db.ts`、同目录 Worker 与 `tests/db/` 实现连接生命周期。新库只初始化一次。并发打开不能重放 DDL，未知版本明确拒绝。保留 `schema.sql` 为唯一 DDL。沿用 [mise.toml](../mise.toml) 锁定的 Node.js 24.13.1。记录运行时 Node 与 SQLite 版本。因 `node:sqlite` 仍属实验性 API，升级前后在同一主机复跑并比较连接、竞争、取消、提交失败、强杀及重开结果。
-- [ ] 单测覆盖初始化失败关闭连接、关闭后拒绝请求、回滚失败废弃连接。构造连接时设置等待上限，每次显式设置并读回 WAL、FULL、外键、递归触发器与 `busy_timeout`。最后一项返回列名 `timeout`。
-- [ ] 实测用两个进程抢写同一文件。`BEGIN IMMEDIATE` 失败先辨别主码和扩展码。等待耗尽要返回失败。只对仍开启的事务回滚，重读后有界重试整笔本地操作。让延迟外键在提交时报错，再用原连接提交有效数据并重开核对。模拟取消、Worker 退出和丢回执，结果未知时按业务身份查证。网络调用始终在事务外。
-- [ ] 性能用独立持锁进程重复 P0。竞争连接等待超过 150 毫秒且确实收到 BUSY 时，主线程 10 毫秒回调少于 2 次即失败。无冲突的 100 笔短事务另外记录总耗时和成功数，少一笔即失败。
+- [x] 从 `main` 开始，在 `src/store/db.ts`、同目录 Worker 与 `tests/db/` 实现连接生命周期。新库只初始化一次。并发打开不能重放 DDL，未知版本明确拒绝。保留 `schema.sql` 为唯一 DDL。沿用 [mise.toml](../mise.toml) 锁定的 Node.js 24.13.1。记录运行时 Node 与 SQLite 版本。`c58a21b` 合入。合成实进程验证并发初始化和版本拒绝，基线为 Node.js 24.13.1、SQLite 3.51.2。见 [Worker 测试](../tests/db/worker.test.ts)。
+- [ ] `node:sqlite` 仍属实验性 API。升级前后在同一主机复跑并比较连接、竞争、取消、提交失败、强杀及重开结果。当前锁定版本已有基线，待下次升级时补齐同主机的升级前后对照。见 [数据库复跑说明](../src/store/README.md#等待与恢复)。
+- [x] 单测覆盖初始化失败关闭连接、关闭后拒绝请求、回滚失败废弃连接。构造连接时设置等待上限，每次显式设置并读回 WAL、FULL、外键、递归触发器与 `busy_timeout`。最后一项返回列名 `timeout`。单测与合成实进程分别验证故障和连接设置。见 [Worker 测试](../tests/db/worker.test.ts)。
+- [x] 实测用两个进程抢写同一文件。`BEGIN IMMEDIATE` 失败先辨别主码和扩展码。等待耗尽要返回失败。只对仍开启的事务回滚，重读后有界重试整笔本地操作。让延迟外键在提交时报错，再用原连接提交有效数据并重开核对。模拟取消、Worker 退出和丢回执，结果未知时按业务身份查证。网络调用始终在事务外。合成实进程核对 BUSY、原连接继续写入、强杀重开和原业务身份。单测核对 `BUSY_SNAPSHOT` 和整笔重试。见 [Worker 测试](../tests/db/worker.test.ts)及[事务边界](../src/store/README.md#注册本地操作)。
+- [x] 性能用独立持锁进程重复 P0。竞争连接等待超过 150 毫秒且确实收到 BUSY 时，主线程 10 毫秒回调少于 2 次即失败。无冲突的 100 笔短事务另外记录总耗时和成功数，少一笔即失败。合成实进程探针用 `mise exec -- pnpm test:db` 跑五轮，逐轮核对 BUSY 时间窗回调、100 笔确认和重开后记录，并输出耗时。见 [Worker 探针](../tests/db/worker.test.ts)。
 
 ### 02 协议边界与角色配置
 
-- [ ] 从 `main` 开始，在 `src/contracts/` 独立实现已用到的 parser，在 `src/bootstrap/` 按角色解析最小配置。`protocols.ts` 保持纯声明。未装配的角色组合继续整体拒绝。
-- [ ] 单测在 `tests/contracts/` 覆盖非法时间、代次、revision、十进制字符串、重复角色与脱敏错误。金融值不得经 JS `number` 中转。
-- [ ] 实测用合成配置启动子进程，缺项时不打开库或网络。验证 `agent` 无交易所凭据，`reconciler` 无交易发送能力。独立进程不得继承不属于自己的环境变量。
-- [ ] 性能用同一组 1000 份合成输入测解析总耗时，任一条错误接受、错误拒绝或发生外部 I/O 即失败。
+- [x] 从 `main` 开始，在 `src/contracts/` 独立实现已用到的 parser，在 `src/bootstrap/` 按角色解析最小配置。`protocols.ts` 保持纯声明。未装配的角色组合继续整体拒绝。`8bd0601` 合入。合成实进程验证未装配组合在启动任何角色前整体拒绝。见 [bootstrap 测试](../tests/contracts/bootstrap.test.ts)。
+- [x] 单测在 `tests/contracts/` 覆盖非法时间、代次、revision、十进制字符串、重复角色与脱敏错误。金融值不得经 JS `number` 中转。单测包含超出安全整数的精确十进制文本与字段级错误。见 [parser 测试](../tests/contracts/parsers.test.ts)和 [bootstrap 测试](../tests/contracts/bootstrap.test.ts)。
+- [x] 实测用合成配置启动子进程，缺项时不打开库或网络。验证 `agent` 无交易所凭据。独立进程不得继承不属于自己的环境变量。合成实进程覆盖启动前校验、各角色配置白名单和父进程覆盖率环境排除，并检查运行中 core 与 agent 的环境。见 [bootstrap 测试](../tests/contracts/bootstrap.test.ts)和 [General 进程回放](../tests/recovery/general.test.ts)。
+- [ ] 验证 `reconciler` 无交易发送能力。已验证合成子进程的配置白名单。当前未装配正式角色，待装配后实跑正式子进程并验证查询可用、交易发送不可用。见[角色装配](../src/bootstrap/assembled.ts)和 [reconciler 启动入口](../src/bootstrap/reconciler.ts)。
+- [x] 性能用同一组 1000 份合成输入测解析总耗时，任一条错误接受、错误拒绝或发生外部 I/O 即失败。单测探针跑五轮，每轮正确接受 500 份、拒绝 500 份，文件、SQLite 和网络 I/O 探针均为 0，并输出每轮耗时。见 [parser 探针](../tests/contracts/parsers.test.ts)。
 
 ### 03 消息持久接收
 
-- [ ] 依赖 01、02。在 `src/runtime/` 和 `tests/recovery/` 将已认证输入的来源去重、scope 内 seq 分配、Inbox 写入和唤醒 Job 创建或合并放进同一事务。提交后才确认接收，暂不绑定 Run。
-- [ ] 单测覆盖 General 与 Session 隔离、同文新事件、同来源重投和中途失败。未经授权的输入不得创建任务。同一来源身份携带不同内容要拒绝。上一轮唤醒任务结束后，新任务使用独立去重键。
-- [ ] 实测让 Worker 在提交前和提交后回执前分别退出。重开先看到 0 或 1 对记录。并发重投同一来源两次，只保留一条输入和一个活跃待办。再发相同文本的新事件，得到两个 seq 和一个待办。
-- [ ] 性能用 20 对并发重投记录确认耗时与待办数，同一来源重复入库、已确认输入丢失或出现多个活跃待办，任一发生即失败。
+- [x] 依赖 01、02。在 `src/runtime/` 和 `tests/recovery/` 将已认证输入的来源去重、scope 内 seq 分配、Inbox 写入和唤醒 Job 创建或合并放进同一事务。提交后才确认接收，暂不绑定 Run。`feb2fdd` 合入。合成 CLI 实进程查到 2 条 Inbox 与 1 个唤醒 Job，Run 与 Outbox 均为 0。见 [Inbox 演示](../tests/recovery/README.md#检查合成输入)。
+- [x] 单测覆盖 General 与 Session 隔离、同文新事件、同来源重投和中途失败。未经授权的输入不得创建任务。同一来源身份携带不同内容要拒绝。上一轮唤醒任务结束后，新任务使用独立去重键。单测核对原回执、独立 seq、回滚后可用的 seq 和新 Job 去重键。见 [Inbox 测试](../tests/recovery/ingress.test.ts)。
+- [x] 实测让 Worker 在提交前和提交后回执前分别退出。重开先看到 0 或 1 对记录。并发重投同一来源两次，只保留一条输入和一个活跃待办。再发相同文本的新事件，得到两个 seq 和一个待办。合成实进程在两个切断点各强杀 5 次，结果均符合预期。见 [Inbox 故障回放](../tests/recovery/README.md#重放故障)。
+- [x] 性能用 20 对并发重投记录确认耗时与待办数，同一来源重复入库、已确认输入丢失或出现多个活跃待办，任一发生即失败。合成负载回放五轮，每轮 40 次确认、20 条 Inbox、1 个活跃 Job，重开查回全部 20 个回执。见 [Inbox 回放记录](../tests/recovery/README.md#重放故障)。
 
 ### 04 Run 认领与恢复
 
-- [ ] 依赖 03。在 `src/runtime/`、`src/agent/` 和 `tests/recovery/` 实现短 Run、领取代次、持久扫描、checkpoint 和收尾时的 Inbox 重查。先将输入先提交与收尾先提交两种顺序写成可执行用例。
-- [ ] 单测覆盖失效 claim、待澄清输入、重复唤醒、并发认领与终态不可重开。待决提案允许跨 Run 保留。
-- [ ] 实测双进程交换提交顺序。输入先提交则原 Run 继续，收尾先提交则新 Run 承接。杀掉 Worker 后沿原 Run 和检查点接续，旧代次再写必须失败。
-- [ ] 性能并发注入 100 对输入与收尾，记录积压清空时长。任何 scope 出现 2 个非终态 Run，或两次完整扫描后仍有可处理输入无待办，均失败。
+- [x] 依赖 03。在 `src/runtime/`、`src/agent/` 和 `tests/recovery/` 实现短 Run、领取代次、持久扫描、checkpoint 和收尾时的 Inbox 重查。先将输入先提交与收尾先提交两种顺序写成可执行用例。`3acf78a` 合入。两种顺序均有合成实进程用例。见 [Run 接续回放](../tests/recovery/README.md#04-接续同一会话)。
+- [x] 单测覆盖失效 claim、待澄清输入、重复唤醒、并发认领与终态不可重开。待决提案允许跨 Run 保留。未决原调用与工具失败别名也有单测回归。见 [Run 单测](../tests/recovery/run-lifecycle.test.ts)和[别名回归结果](../tests/recovery/README.md#04-工具别名回归)。
+- [x] 实测双进程交换提交顺序。输入先提交则原 Run 继续，收尾先提交则新 Run 承接。杀掉 Worker 后沿原 Run 和检查点接续，旧代次再写必须失败。合成实进程验证两个顺序各 500 对。5 次强杀均沿原 Run 接续，只追加结果 checkpoint，旧代次写入均被拒。见 [Run 实测](../tests/recovery/README.md#04-本地实测)。
+- [x] 性能并发注入 100 对输入与收尾，记录积压清空时长。任何 scope 出现 2 个非终态 Run，或两次完整扫描后仍有可处理输入无待办，均失败。合成实进程每种顺序及自由竞争各跑五轮，每轮 100 对。全部 15 批积压归零，两类失败均为 0。见 [Run 五轮测量](../tests/recovery/README.md#04-本地实测)。
 
 ## 从对话到持续跟进
 
 ### 05 授权入口与消息投递
 
-- [ ] 依赖 03。在 `src/adapters/telegram/`、`src/adapters/http/`、`src/bootstrap/core.ts`、`src/bootstrap/main.ts` 与 `src/delivery/` 装配 core，按需提供健康查询。通过 `tests/scenarios/` 验证白名单和 Outbox。HTTP 框架先用取消和请求期限样例选定。
-- [ ] 单测覆盖 Topic 映射、未授权回调、重连、发送回执丢失与迟到的置顶回执。`response_lost` 保留未知结果，禁止盲目重发。
-- [ ] 实测对受控测试会话发消息并从 API 查回同一 scope 的持久记录。未授权请求在读取保护数据及模型调用前拒绝。拒绝的聊天不能查询健康详情。检查实际投递和开关置顶后的最终状态。对应 AC-15、19。
-- [ ] 性能用本地 HTTP 客户端重放 100 个已授权和 100 个未授权请求，记录入口确认耗时。越权访问次数必须为 0。模拟断网恢复后，已确认输入缺失数必须为 0。
+- [x] 依赖 03。在 `src/adapters/telegram/`、`src/adapters/http/`、`src/bootstrap/core.ts`、`src/bootstrap/main.ts` 与 `src/delivery/` 装配 core，按需提供健康查询。通过 `tests/scenarios/` 验证白名单和 Outbox。HTTP 框架先用取消和请求期限样例选定。`node:http` 的本机合成样例先验证请求期限与断开取消，五轮通过。`de31224` 合入后，仓库中的合成实进程用例可重放半包断连、期限、取消写入和提交后丢回包。见 [HTTP 场景](../tests/scenarios/core-http.test.ts)。
+- [ ] 单测覆盖 Topic 映射、未授权回调、重连、发送回执丢失与迟到的置顶回执。`response_lost` 保留未知结果，禁止盲目重发。这些断言已在合成 core 实进程与 Telegram 替身中执行，另覆盖重启、置顶快速替换、第三方置顶和旧版回执恢复。待补齐这五类场景的单测。见 [Telegram 场景](../tests/scenarios/core-telegram.test.ts)。
+- [x] 实测对受控测试会话发消息并从 API 查回同一 scope 的持久记录。未授权请求在读取保护数据及模型调用前拒绝。拒绝的聊天不能查询健康详情。检查实际投递和开关置顶后的最终状态。对应 AC-15、19。`de31224` 的历史真实授权联调中，`/health` 与 API 回执一致，独立健康消息投递、置顶、定向撤顶各 1 次，最终无置顶。该次联调中首条 `/hrafn_receipt` 的发送结果未知，未重发。合成实进程另核对未授权 HTTP 和 Telegram 请求、无健康回复，以及撤权后无模型请求。见 [入口场景](../tests/scenarios/README.md#本机消息场景)和 [General 故障回放](../tests/recovery/README.md#06-故障复现)。
+- [x] 性能用本地 HTTP 客户端重放 100 个已授权和 100 个未授权请求，记录入口确认耗时。越权访问次数必须为 0。模拟断网恢复后，已确认输入缺失数必须为 0。合成实进程回放五轮，每轮确认 100 条、拒绝 100 条、重启查回 100 条。另用本机代理切断已提交请求的回包，查回原回执。见 [05 回放记录](../tests/scenarios/README.md#05-回放记录)和 [断连场景](../tests/scenarios/core-http.test.ts)。
 
 ### 06 首次真实对话
 
-- [ ] 依赖 04、05。在 `src/agent/`、`src/bootstrap/agent.ts`、`src/adapters/llm/`、`src/tool_runtime/`、`src/adapters/http/` 与 `tests/recovery/` 接通 General 对话。用最小请求验证供应商 SDK 的工具调用、取消与错误传播。内部通道只接受已认证工作身份。
-- [ ] 单测让同一回复发起两次同名工具。整批调用绑定原 Active Input。核对 `ToolCallRef`、业务去重键、代次和只追加的结果 checkpoint。工具清单不得提供交易发送能力。首个工具已完成、第二个工具还未登记时，宿主必须核对持久化的整批调用，不能提前切换当前输入。
-- [ ] 实测完成一次 Telegram 对话，按 API 查回原记录。让 core 提交效果后丢掉内部回包，分别重启 core、agent。原调用查回同一结果，拒绝旧代次或伪造输入。记录实际模型请求、持久化步骤、回复和外部投递，隐藏凭据。对应 W10、W11。
-- [ ] 性能用固定模型回放 20 轮双工具回复，记录每轮从接收到 Outbox 提交的耗时。每轮应有 2 个独立调用，因恢复重复产生的业务效果必须为 0。真实模型耗时单列。
+- [x] 依赖 04、05。在 `src/agent/`、`src/bootstrap/agent.ts`、`src/adapters/llm/`、`src/tool_runtime/`、`src/adapters/http/` 与 `tests/recovery/` 接通 General 对话。用最小请求验证供应商 SDK 的工具调用、取消与错误传播。内部通道只接受已认证工作身份。`a9f1ed1` 合入。真实授权联调验证供应商工具调用，合成实进程经相同 SDK 验证超时取消、断连、429 和鉴权。见 [Messages 客户端](../src/adapters/llm/README.md)和 [General 回放](../tests/recovery/README.md#06-general-回放)。
+- [ ] 单测让同一回复发起两次同名工具。整批调用绑定原 Active Input。核对 `ToolCallRef`、业务去重键、代次和只追加的结果 checkpoint。工具清单不得提供交易发送能力。首个工具已完成、第二个工具还未登记时，宿主必须核对持久化的整批调用，不能提前切换当前输入。现有单测用两个不同工具核对批次边界。合成实进程用两次同名查询验证独立调用，拒绝交易工具，并在恢复时核对原输入、去重键与 checkpoint。待补齐同一回复发起两次同名工具的单测，并核对上述批次与恢复要求。见 [Run 单测](../tests/recovery/run-lifecycle.test.ts)和 [General 进程回放](../tests/recovery/general.test.ts)。
+- [x] 实测完成一次 Telegram 对话，按 API 查回原记录。让 core 提交效果后丢掉内部回包，分别重启 core、agent。原调用查回同一结果，拒绝旧代次或伪造输入。记录实际模型请求、持久化步骤、回复和外部投递，隐藏凭据。对应 W10、W11。`a9f1ed1` 的历史真实授权联调中，一条 Telegram 健康问题的输入正文内有重复文字，共收到 1 条回复。模型请求 2 次，分别为 686 和 1172 毫秒，持久化 4 步、2 个工具调用、6 个 checkpoint，实际投递 1 次。恢复原快照并重启后，原 API 查回同一结果，与数据库一致，未重发。合成实进程分别重启 core 和 agent，复用原调用结果，拦截旧代次、伪造输入与撤权后迟到的放行回包。见 [General 回放](../tests/recovery/README.md#06-general-回放)和 [core 实例换代记录](../tests/recovery/README.md#06-core-实例换代)。
+- [x] 性能用固定模型回放 20 轮双工具回复，记录每轮从接收到 Outbox 提交的耗时。每轮应有 2 个独立调用，因恢复重复产生的业务效果必须为 0。真实模型耗时单列。合成实进程分别回放查询加完成、两次同名查询后再完成。两组各跑五轮，每轮 20 条输入。每个双工具回复记录 2 个独立调用，同名查询组另记后续的完成调用。共 200 条回复，重复效果为 0。故障回放另核对重启后无重复提交。真实模型耗时见上一项。见 [五轮测量与逐条延迟](../tests/recovery/README.md#06-本机测量)。
+
+合入版本在新模型请求交给网络前检查 core 实例和授权。已交给网络的请求无法撤回。见 [core 实例换代记录](../tests/recovery/README.md#06-core-实例换代)。
 
 ### 07 交易系统和独占绑定
 

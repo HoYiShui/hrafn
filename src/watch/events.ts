@@ -167,15 +167,3 @@ export const watch_operations = {
     return null;
   }),
 };
-
-export function list_follow_up(db: DatabaseSync, session_ref: string) {
-  return db.prepare(`SELECT e.id input_ref,e.seq,e.received_at received_at_ms,e.semantic_status,e.payload_json,
-    m.id message_ref,m.status delivery,json_extract(m.content_json,'$.text') text,m.created_at queued_at_ms
-    FROM conversation_scopes c JOIN inbox_events e ON c.id=e.scope_id JOIN outbox_messages m ON m.dedupe_key='follow:'||e.id
-    WHERE c.session_id=? AND e.source='core:follow' ORDER BY e.seq`).all(session_ref).map(row => {
-      const { payload_json, ...fields } = z.object({ input_ref: z.uuid(), seq: z.int(), received_at_ms: instant,
-        semantic_status: z.string(), payload_json: z.string(), message_ref: z.uuid(), delivery: z.string(),
-        text: z.string(), queued_at_ms: instant }).parse(row);
-      return { ...fields, event: JSON.parse(payload_json) };
-    });
-}

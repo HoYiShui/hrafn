@@ -4,6 +4,7 @@
 
 ## Sub-features
 
+- 检查未启用 Telegram 时返回的错误。
 - 在指定的 Telegram Topic 开启健康置顶。
 - 关闭健康置顶并查回修改回执。
 - 识别重投和 revision 冲突。
@@ -17,6 +18,7 @@
 
 运行 `verify health-pin` 或 `verify`。[已有置顶回放](../../../../tests/scenarios/core-telegram.test.ts)和[Topic 置顶回放](../health-pin-topic.test.mjs)都使用回环上的 Telegram 替身。
 
+- **Telegram 未启用。** 在独立 core 上向合成 chat 提交 revision 0 的开启请求。CLI 退出 9，错误码为 `NOT_FOUND`。`health` 仍报告没有置顶设置且 Outbox 为空。
 - **开启 Topic 置顶。** 首次提交 revision 0，同时提供 `--chat-id` 和 `--topic-id`。CLI 退出 0，回执返回 revision 2。替身收到一条带有指定 `chat_id` 和 `message_thread_id` 的消息，并对该消息置顶。
 - **拒绝缺少 chat 的 Topic 参数。** 使用当前的非零 revision，只提供 `--topic-id`。CLI 退出 2，错误码为 `INVALID_ARGUMENTS`。
 - **查回和重投。** `receipt` 查回同一修改的 `event_ref`。重投开启和关闭请求均复用回执，替身各收到一次置顶和撤顶。在已有回放中，陈旧 revision 和同 ID 改参均退出 10，错误码分别为 `REVISION_CONFLICT` 和 `IDEMPOTENCY_CONFLICT`。

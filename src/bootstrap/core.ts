@@ -43,8 +43,9 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
       }
       await db.execute("recover_outbox", Date.now(), shutdown.signal);
       const poll_status: TelegramPollStatus = { connected: false, last_poll_at: null };
-      const stop_http = config.api.kind === "enabled"
-        ? await start_http(config.api, (request) => route_api_request(db, request, poll_status, sessions, telegram), shutdown.signal)
+      const api = config.api;
+      const stop_http = api.kind === "enabled"
+        ? await start_http(api, request => route_api_request(db, request, poll_status, sessions, api.auth_token, telegram), shutdown.signal)
         : undefined;
       const tasks: Promise<void>[] = [];
       let stop_tools;

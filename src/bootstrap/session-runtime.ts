@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
 import { market_facts } from "../contracts/facts.js";
 import type { CoreWatchCommands } from "../contracts/protocols.js";
+import type { HistoryPageRequest } from "../contracts/session-history.js";
 import { create_mark_replay_reader } from "../context/mark.js";
 import type { read_grant_confirmation } from "../contracts/account-read.js";
 import type { z } from "zod";
@@ -108,6 +109,7 @@ export async function start_session_runtime(database: string, sources: FactSourc
     get_session_facts,
     record: (request: SessionRequest, signal?: AbortSignal) => db.execute("record_session_command", request, signal),
     history: (session_ref: string, signal?: AbortSignal) => db.execute("get_session_history", session_ref, signal),
+    history_page: (request: HistoryPageRequest, signal: AbortSignal) => db.execute("get_session_history_page", request, signal),
     sample_books,
     async run_watches(signal: AbortSignal) {
       await retry_database_while_busy(() => db.execute("recover_watch_work", undefined), signal);

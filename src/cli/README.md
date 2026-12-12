@@ -39,12 +39,13 @@ Use `health-pin --request-id change-1 --revision 1 --enabled false` to disable t
 | Exit | API client result |
 | --- | --- |
 | `0` | Success or help |
-| `2` | `INVALID_ARGUMENTS` |
+| `2` | `INVALID_ARGUMENTS`, `INVALID_QUERY`, or `INVALID_CURSOR` |
 | `7` | `API_CONFIG` |
 | `8` | `UNAUTHORIZED` |
 | `9` | `NOT_FOUND` |
 | `10` | `IDEMPOTENCY_CONFLICT`, `REVISION_CONFLICT`, or `ACCOUNT_IDENTITY_CONFLICT` |
 | `11` | `API_UNAVAILABLE`, including an unknown outcome after a timeout |
+| `12` | `RESPONSE_TOO_LARGE` or `SESSION_HISTORY_ITEM_TOO_LARGE` |
 
 ## Read Session facts
 
@@ -54,7 +55,7 @@ Use `account-read <account_ref>` to see the current read authorization. To chang
 
 Run `mise exec -- pnpm --silent hrafn session <session_ref>` to read Watch status, reminders, and discussion history. To submit a structured command, add `--request-id <id>` and pass its JSON on stdin. Use the same request ID and JSON after a disconnect. [Watch commands and examples](../../docs/SESSION_WATCH.md)
 
-The CLI reads the full Session history and returns `API_UNAVAILABLE` with exit `11` if the response exceeds 1 MiB. The running core can still return the complete response through authenticated `GET /v1/sessions/<session_ref>`. Pagination is a separate follow-up.
+For a long history, use `session <session_ref> --limit 50` and pass each `next_cursor` to `--cursor` until it is `null`. See the [pagination guide](../../docs/SESSION_WATCH.md#分页读取长会话) for response fields and recovery steps.
 
 ## Inspect a database
 
