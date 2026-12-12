@@ -12,7 +12,7 @@ hrafn 是服务个人主观交易的持续协作 agent。它围绕用户的交�
 
 仓库保存产品与设计文档、参考场景，尚未实现完整产品。本地 `experiments/` 中的架构与模型工具循环实验不纳入版本控制，也不构成当前实现基线。场景原始附件不随当前版本提供，既有验证记录只描述当时工作。
 
-[运行时](src/runtime/README.md) 已实现 Inbox 持久接收、Run 认领、续租和收尾。[General 对话](src/agent/README.md) 通过 Anthropic Messages 请求模型，用 core 的 [ToolRuntime](src/tool_runtime/README.md) 查询健康或完成输入。Telegram 经 Outbox 投递，HTTP 客户端按请求 ID 查回结果。[恢复验收](tests/recovery/README.md) 使用本机合成服务。09 已联调 Telegram 客户端退出后的固定提醒，General 的真实模型与 Telegram 联调仍待验收。[09 联调记录](tests/scenarios/README.md#09-持续跟进)
+[运行时](src/runtime/README.md) 已实现 Inbox 持久接收、Run 认领、续租和收尾。[General 对话](src/agent/README.md) 通过 Anthropic Messages 请求模型，用 core 的 [ToolRuntime](src/tool_runtime/README.md) 查询健康或完成输入。Telegram 经 Outbox 投递，HTTP 客户端按请求 ID 查回结果。[恢复验收](tests/recovery/README.md) 使用本机合成服务。06 用真实模型和 Telegram 验证过一次 General 健康查询，重启后仍能查回原回复。09 验证了客户端退出后固定提醒仍能送达原话题。[09 联调记录](tests/scenarios/README.md#09-持续跟进)
 
 业务阅读入口为 [产品需求 PRD](docs/PRD.md)、[领域模型 DomainModel](docs/DomainModel.md)、[技术选型 TechStack](docs/TechStack.md) 和 [演进方向 ROADMAP](docs/ROADMAP.md)。[首个交易轮次的参考场景](docs/UsageScenario.md) 区分真实历史证据、推导数据与模拟交互；其中 if 线是共同设计的假设分支，止于模拟批准，不能当作历史成交或真实接入验收。该场景的 BTC、ETH、SOL 三个空头仓位属于同一交易轮次，任意一个尚未平仓，整轮仍为 ongoing；单个仓位退出不代表整轮结束。
 

@@ -129,7 +129,7 @@ PR #10 的本机验收覆盖回环 HTTP、Telegram Topic 回放、双进程抢�
 
 - [x] 依赖 08。已接入 Watch、复议 timer、证据更正、未来分支和 Memory。后台整理使用受限 Job。09 保存结构化讨论，普通 Session 自由文本的模型消费由 09b 单独交付。[操作手册](SESSION_WATCH.md)
 - [x] 本机测试覆盖观察注册失败、取消与替换、复议单独确认、到期中断、证据依赖、后台失效代次和模型停机时的固定提醒。历史保留旧证据和当前反证。
-- [x] 在同一 Session 按[参考场景](UsageScenario.md)两段截止时刻回放当时可知信息。获授权的 Telegram 客户端退出后，第一段零提醒，第二段在原 Topic 产生一次合成提醒。恢复和强杀重启后核对提醒、讨论、未来分支和 trace。复议只重开讨论。[联调记录](../tests/scenarios/README.md#telegram-客户端退出联调与用户评阅)
+- [x] 在同一 Session 按[参考场景](UsageScenario.md)两段截止时刻回放当时可知信息。第一段零提醒。退出本机 Telegram 客户端后回放第二段，原 Topic 收到一条合成提醒。分别核对客户端重新打开后的提醒和 core 强杀重启后的 trace，并用同一 Session 的 HTTP 接口补充讨论和未来分支。复议只重开讨论。[联调记录](../tests/scenarios/README.md#telegram-客户端退出联调与用户评阅)
 - [ ] 用户评阅提醒是否有用并记录反馈。订单批准留待 10 和 11 验证。09 对应 AC-03、04、05、09、10、20、22、24 至 29。
 - [x] 五轮各回放 100 个事件和 10 个到期项，核对到期至 Outbox 的延迟。取消项误触发、同一期 timer 重复生效和合格触发遗漏均为零。[负载与恢复记录](../tests/scenarios/README.md#09-持续跟进)
 
