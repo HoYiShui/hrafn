@@ -1,0 +1,75 @@
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { z } from "zod";
+import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { chat_id, create_telegram_fixture_for_tests, telegram_callback_for_tests, telegram_message_for_tests,
+  topic_id, user_id } from "./telegram-fixture.js";
+
+const markup = z.object({ inline_keyboard: z.array(z.array(z.object({ text: z.string(), callback_data: z.string().max(64) }))) });
+
+test("Telegram only accepts the displayed button in its authorized Topic and replays it once", async (t) => {
+  const tg = await create_telegram_fixture_for_tests(t);
+  const f = await create_core_fixture_for_tests(t);
+  const core = await f.start(tg.env);
+  using db = new DatabaseSync(f.db, { readOnly: true });
+  function message(id: number, text: string, thread = topic_id) {
+    tg.updates.push(telegram_message_for_tests(id, text, { thread }));
+  }
+  async function delivered(pattern: RegExp) {
+    const find = () => [...tg.messages].find(([, args]) => pattern.test(String(args.text)));
+    await wait_for_for_tests(() => !!find());
+    const match = find();
+    assert.ok(match);
+    const [id, args] = match;
+    assert.equal(args.message_thread_id, topic_id);
+    assert.equal(String(args.chat_id), String(chat_id));
+    await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM outbox_messages WHERE status='sent' AND result_remote_message_id=?").get(String(id)));
+    return { id, args };
+  }
+  function button(id: number, display: { id: number; args: Record<string, unknown> }, thread = topic_id, user = user_id) {
+    const callback = telegram_callback_for_tests(id, user);
+    const approve = markup.parse(display.args.reply_markup).inline_keyboard.flat().find(item => item.text === "确认");
+    assert.ok(approve);
+    callback.callback_query.data = approve.callback_data;
+    callback.callback_query.message.message_id = display.id;
+    callback.callback_query.message.message_thread_id = thread;
+    tg.updates.push(callback);
+  }
+  tg.updates.push(telegram_message_for_tests(1, "/session forbidden", { thread: topic_id, user: 999 }));
+  message(2, "/session topic-a");
+  await delivered(/请选择.*账户/);
+  const session = z.uuid().parse(db.prepare("SELECT id FROM trading_sessions").get()?.id);
+  assert.equal(db.prepare("SELECT count(*) n FROM trading_systems").get()?.n, 1);
+  message(3, "/bind demo-open");
+  const display = await delivered(/持仓和挂单，会影响/);
+  button(4, display, topic_id, 999);
+  button(5, display, 1);
+  button(6, { ...display, id: display.id + 42 });
+  await delivered(/原展示/);
+  assert.equal(db.prepare("SELECT count(*) n FROM proposal_decisions").get()?.n, 0);
+  button(7, display);
+  const reply = await delivered(/已独占/);
+  const binding = z.uuid().parse(db.prepare("SELECT id FROM account_bindings WHERE session_id=?").get(session)?.id);
+  assert.ok(String(reply.args.text).includes(binding));
+  const cli = await f.cli(["result", `--request-id=${chat_id}:7`, "--scope", `session:${session}`, "--telegram-user", String(user_id)]);
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.equal(JSON.parse(cli.stdout).text, reply.args.text);
+  message(8, '/system {"trading_logic":"趋势","entry_exit_conditions":"观察回撤","position_management":"分批"}');
+  button(9, await delivered(/首次确认系统/));
+  await delivered(/已确认系统版本/);
+  message(10, `/unbind ${binding}`);
+  button(11, await delivered(/关闭新入场/));
+  await delivered(/已释放/);
+  assert.equal(db.prepare("SELECT status FROM account_bindings WHERE id=?").get(binding)?.status, "closed");
+  core.child.kill("SIGTERM");
+  await core.finished;
+  const count = tg.messages.size;
+  message(12, "/bind demo-empty");
+  await f.start(tg.env);
+  await delivered(/合成快照为空/);
+  assert.equal(tg.messages.size, count + 1);
+  assert.equal(db.prepare("SELECT count(*) n FROM proposal_decisions").get()?.n, 3);
+  assert.equal(db.prepare("SELECT count(*) n FROM system_versions").get()?.n, 1);
+  assert.equal(db.prepare("SELECT count(*) n FROM account_bindings").get()?.n, 1);
+});

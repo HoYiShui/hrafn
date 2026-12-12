@@ -46,6 +46,13 @@ test("core preserves separate confirmations and invalidates both sides of a dela
   const a = await f.create("A");
   const b = await f.create("B");
   const draft = await f.post(a, system);
+  using audit = new DatabaseSync(f.db, { readOnly: true });
+  const observation = audit.prepare(`SELECT content_json FROM context_records WHERE account_id='demo-open' AND kind='observation'`);
+  const before = observation.all();
+  assert.equal(before.length, 1);
+  const facts = JSON.parse(z.string().parse(before[0]?.content_json));
+  assert.equal(facts.positions.length, 1);
+  assert.equal(facts.open_orders.length, 1);
   const old_account = await f.post(b, bind());
   const old_session = await f.post(a, bind("demo-empty"));
   const display = await f.post(a, bind());
@@ -77,4 +84,80 @@ test("core preserves separate confirmations and invalidates both sides of a dela
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
   assert.equal(db.prepare("SELECT count(*) n FROM account_bindings WHERE closed_at IS NULL").get()?.n, 1);
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+  assert.deepEqual(observation.all(), before);
+  assert.equal(db.prepare(`SELECT count(*) n FROM jobs WHERE kind='submit_order'`).get()?.n, 0);
+});
+
+test("HTTP verifies authority, complete selection, stable rejection and the Session text barrier", async t => {
+  const f = await setup_for_tests(t);
+  const a = await f.create("A");
+  const b = await f.create("B");
+  const display = await f.post(a, bind());
+  const approval = session_confirmation.parse(display.approve);
+  const args = { method: "POST", id: "unauthorized", authorized: false, body: approval };
+  assert.equal((await f.api(`${root}/${a}`, args)).status, 401);
+  assert.equal((await f.api(`${root}/${a}`, { authorized: false })).status, 401);
+  await f.post("general", approval, "general", 404);
+  await f.post(a, { ...approval, principal: "user" }, "forged", 400);
+  await f.post(a, { ...approval, kind: "record_order_confirmation" }, "trade", 400);
+  await f.post(a, { kind: "account_bind", account_ref: "external" }, "unknown", 400);
+  const refused = await f.post(b, approval, "other");
+  assert.equal(refused.reason, "invalid_selection");
+  await f.post(a, approval, "other", 409);
+  assert.deepEqual(await f.post(b, approval, "other"), refused);
+  const draft = await f.post(b, { ...system, arrangement: { judgment: "回撤", capital: "试验", risk: "中止" } });
+  const combined = session_confirmation.parse(draft.approve);
+  assert.equal(combined.kind, "record_system_confirmation");
+  const partial = { ...combined, args: { ...combined.args, items: combined.args.items.slice(0, 1) } };
+  assert.equal((await f.post(b, partial)).reason, "invalid_selection");
+  assert.equal((await f.post(b, combined)).state, "confirmed");
+  const later = { ...approval, args: { ...approval.args, decision: "defer" } };
+  assert.equal((await f.post(a, later, "later")).state, "deferred");
+  await f.post(a, approval, "later", 409);
+  const cli = await f.cli(["send", "--request-id", "pending", "--scope", `session:${a}`], JSON.stringify(approval));
+  assert.equal(cli.status, 0, cli.stderr);
+  const blocked = await f.post(a, approval, "blocked");
+  assert.equal(blocked.reason, "pending_text");
+  assert.deepEqual(await f.post(a, approval, "blocked"), blocked);
+  const rejected = await f.post(b, bind());
+  const reject = session_confirmation.parse(rejected.approve);
+  reject.args.decision = "reject";
+  assert.equal((await f.post(b, reject)).state, "rejected");
+  assert.equal((await f.approve(b, rejected)).reason, "already_decided");
+  using db = new DatabaseSync(f.db, { readOnly: true });
+  assert.equal(db.prepare("SELECT count(*) n FROM account_bindings").get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM proposal_items WHERE approval_decision_id IS NOT NULL").get()?.n, 2);
+  assert.equal(db.prepare("SELECT count(*) n FROM inbox_events WHERE source_event_id='unauthorized'").get()?.n, 0);
+  const result = await f.cli(["result", "--request-id", "blocked", "--scope", `session:${a}`]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).text, blocked.text);
+});
+
+test("new versions need completed episode evidence and leave old content intact", async t => {
+  const f = await setup_for_tests(t);
+  const id = await f.create("versioned");
+  const stale = await f.post(id, system);
+  const v1 = await f.approve(id, await f.post(id, system));
+  assert.equal((await f.approve(id, stale)).reason, "version_changed");
+  assert.equal((await f.post(id, system)).reason, "invalid_basis");
+  const episode = randomUUID();
+  const upgrade = { ...system, completed_episode_refs: [episode], content: { ...content, position_management: "调整" } };
+  assert.equal((await f.post(id, upgrade)).reason, "invalid_basis");
+  using db = new DatabaseSync(f.db);
+  db.exec("PRAGMA foreign_keys=ON");
+  assert.throws(() => db.prepare(`INSERT INTO trading_sessions (id,system_id,status,route_json,schema_version,created_at)
+    SELECT ?,system_id,'active','{}',1,created_at FROM trading_sessions WHERE id=?`).run(randomUUID(), id), /UNIQUE/);
+  const record = db.prepare(`INSERT INTO context_records
+    (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at) VALUES (?,?,?,'{}','synthetic',1,'{}',1,?)`);
+  record.run("opened", "attribution", id, Date.now());
+  record.run("ended", "receipt", id, Date.now());
+  db.prepare(`INSERT INTO trading_episodes (id,session_id,system_id,pinned_version_id,status,attribution_record_id,
+    closure_record_id,started_at,finished_at) SELECT ?,id,system_id,default_version_id,'ended','opened','ended',?,?
+    FROM trading_sessions WHERE id=?`).run(episode, Date.now(), Date.now(), id);
+  const v2 = await f.approve(id, await f.post(id, upgrade));
+  assert.equal(v2.state, "confirmed");
+  assert.notEqual(v1.version_ref, v2.version_ref);
+  assert.equal(db.prepare("SELECT pinned_version_id FROM trading_episodes").get()?.pinned_version_id, v1.version_ref);
+  assert.deepEqual((await f.history(id)).versions.map(item => item.content), [content, upgrade.content]);
+  assert.throws(() => db.exec("UPDATE system_versions SET definition_json='{}'"), /immutable/);
 });

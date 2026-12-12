@@ -52,9 +52,15 @@ export function present_session_proposal(db: DatabaseSync, input: SessionInput, 
     }
     const snapshot = get_binding_snapshot(db, account, session_ref);
     if (draft.kind === "account_bind") {
-      items.push({ kind: draft.kind, account, intent: { action: "bind", account_ref: account, snapshot } });
-      lines.push(`绑定合成账户 ${account}，当前代次 ${snapshot.account_generation}。`, account === "demo-open"
-        ? "合成快照有持仓和挂单，会影响可用资金与风险。保留原状，不清仓、不撤单、不继承批准。" : "合成快照为空。空仓不会自动解绑。");
+      const observation = db.prepare(`SELECT id,observed_at,json_array_length(content_json,'$.positions') positions,
+        json_array_length(content_json,'$.open_orders') orders FROM context_records
+        WHERE account_id=? AND kind='observation' AND source='synthetic' ORDER BY rowid DESC LIMIT 1`).get(account);
+      if (!observation) return refuse_session_command("missing_snapshot", "缺少合成账户快照。");
+      items.push({ kind: draft.kind, account, intent: { action: "bind", account_ref: account, snapshot, observation_ref: observation.id } });
+      lines.push(`绑定合成账户 ${account}，当前代次 ${snapshot.account_generation}。`,
+        `合成数据采集于 ${new Date(z.int().parse(observation.observed_at)).toISOString()}，持仓 ${observation.positions} 项，挂单 ${observation.orders} 项。`,
+        observation.positions === 0 && observation.orders === 0 ? "合成快照为空。空仓不会自动解绑。"
+          : "合成快照有持仓和挂单，会影响可用资金与风险。保留原状，不清仓、不撤单、不继承批准。");
       if (snapshot.account_owner || snapshot.session_owner) lines.push("已有占用。释放后请重新选择，本次请求不会自动生效。");
     } else {
       items.push({ kind: draft.kind, account, intent: { action: "unbind", binding_ref: draft.binding_ref, snapshot } });

@@ -16,6 +16,7 @@ const origin = z.discriminatedUnion("channel", [z.strictObject({ channel: z.lite
 const operation = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("create"), args: create_session }),
   z.strictObject({ kind: z.literal("command"), session_ref: z.uuid(), command: session_command }),
+  z.strictObject({ kind: z.literal("invalid"), session_ref: z.uuid() }),
   z.strictObject({ kind: z.literal("button"), session_ref: z.uuid(), view_ref: z.uuid(), decision, message_id: z.int().positive() }),
 ]);
 const request = z.strictObject({ origin, operation, request_id, now: z.int().nonnegative() });
@@ -43,6 +44,12 @@ function start_session(db: DatabaseSync, name: string, route: Target, now: numbe
       capabilities_json,read_authorization_json,schema_version,created_at)
       VALUES (?,'backpack','synthetic',?,'disabled','{}','{}',1,?) ON CONFLICT DO NOTHING`).run(account, account, now);
     if (!has_demo_account(db, account)) throw new Error("Synthetic account identity collision");
+    const facts = account === "demo-open" ? { positions: [{ market: "DEMO", quantity: "1" }],
+      open_orders: [{ market: "DEMO", quantity: "0.25" }] } : { positions: [], open_orders: [] };
+    db.prepare(`INSERT INTO context_records (id,kind,account_id,scope_json,source,revision,content_json,schema_version,observed_at,created_at)
+      SELECT ?,'observation',?,'{}','synthetic',1,?,1,?,? WHERE NOT EXISTS (SELECT 1 FROM context_records
+        WHERE account_id=? AND source='synthetic' AND kind='observation')`)
+      .run(randomUUID(), account, JSON.stringify(facts), now, now, account);
   }
   return { system_ref, session_ref, scope_ref, version_ref: null };
 }
@@ -68,6 +75,7 @@ function enqueue_session_reply(db: DatabaseSync, scope: string, destination: Tar
 
 function apply_session_command(db: DatabaseSync, input: SessionInput, action: SessionRequest["operation"], route: Target): SessionResult {
   if (action.kind === "create") return { state: "created", text: `已建立 ${action.args.name}，Session ${input.session_ref}。\n请选择哪个合成账户用于此会话？demo-empty 为空，demo-open 已有持仓和挂单。可先确认系统，绑定另行确认。${route.channel === "telegram" ? "\n发送 /bind demo-open 或 /bind demo-empty。" : ""}` };
+  if (action.kind === "invalid") return refuse_session_command("invalid_command", "格式有误，请检查 /system、/bind 或 /unbind 的参数。");
   if (action.kind === "button") {
     const row = db.prepare(`SELECT v.display_json FROM proposal_views v JOIN outbox_messages o ON o.view_id=v.id
       WHERE v.id=? AND v.session_id=? AND o.scope_id=? AND o.status='sent' AND o.result_remote_message_id=?
@@ -124,9 +132,12 @@ export const session_operations = {
     return { kind: "receipt", json } as const;
   }),
   list_closing_bindings: define_operation("read", z.undefined(), list_closing_bindings),
-  is_binding_active: define_operation("read", binding_identity, (db, binding) => !!db.prepare(`SELECT 1 FROM account_bindings b
-    JOIN trading_sessions s ON s.id=b.session_id AND s.status='active' WHERE b.id=? AND b.session_id=? AND b.account_id=?
-    AND b.binding_generation=? AND b.status='active'`).get(binding.binding_ref, binding.session_ref, binding.account_ref, binding.generation)),
+  admit_binding_work: define_operation("write", binding_identity, (db, binding) => !!db.prepare(`SELECT 1 FROM account_bindings b
+    JOIN trading_sessions s ON s.id=b.session_id AND s.status='active'
+    JOIN proposal_items i ON i.id=b.approval_item_id AND i.kind='account_bind' AND i.status='completed'
+    JOIN proposal_decisions d ON d.id=i.approval_decision_id AND d.outcome='accepted' AND d.action='approve'
+    WHERE b.id=? AND b.session_id=? AND b.account_id=? AND b.binding_generation=? AND b.status='active'`)
+    .get(binding.binding_ref, binding.session_ref, binding.account_ref, binding.generation)),
   release_binding: define_operation("write", z.strictObject({ binding: binding_identity, exited: z.int().nonnegative(),
     instance: z.uuid(), now: z.int() }), (db, { binding, exited, instance, now }) => {
     const result = release_binding(db, binding, exited, instance, now);

@@ -10,7 +10,7 @@ const delivered_message = z.object({ message_id: z.int().positive(), chat: z.obj
   message_thread_id: z.int().positive().optional() });
 const chat_info = z.object({ id: z.int(), pinned_message: z.object({ message_id: z.int().positive(),
   from: z.object({ id: z.int().positive(), is_bot: z.boolean() }).optional() }).optional() });
-const content_schema = z.object({ text: z.string().min(1).max(4096) });
+const content_schema = z.object({ text: z.string().min(1).max(4096), session_view: z.uuid().optional() });
 const channel_methods = { send: "sendMessage", pin: "pinChatMessage", unpin: "unpinChatMessage", edit: "editMessageText" } as const;
 
 type LocalOutcome = OutboxOutcome | { kind: "cancelled" } | { kind: "deferred" };
@@ -81,6 +81,13 @@ async function deliver_message(
     ...(claim.operation !== "send" && { message_id }),
     ...(claim.operation === "send" && thread !== undefined && { message_thread_id: thread }),
     ...(content.success && { text: content.data.text }),
+    ...(claim.operation === "send" && content.success && content.data.session_view && {
+      reply_markup: { inline_keyboard: [[
+        { text: "确认", callback_data: `session:approve:${content.data.session_view}` },
+        { text: "拒绝", callback_data: `session:reject:${content.data.session_view}` },
+        { text: "暂缓", callback_data: `session:defer:${content.data.session_view}` },
+      ]] },
+    }),
     ...(claim.operation === "pin" && { disable_notification: true }),
   };
   const remote = await client.request(channel_methods[claim.operation], params, signal);

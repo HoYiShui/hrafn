@@ -15,6 +15,8 @@
     "test:bootstrap": "node --import tsx --test tests/contracts/*.test.ts",
     "test:cli": "node --import tsx --test tests/cli/inspect.test.ts",
     "test:general": "node --import tsx --test tests/recovery/general.test.ts",
+    "test:bindings": "node --import tsx --test tests/scenarios/session-*.test.ts",
+    "test:binding-race": "node --import tsx tests/scenarios/session-race.test.ts --full-race",
     "test:recovery": "node --import tsx --test tests/recovery/*.test.ts",
     "hrafn": "node --disable-warning=ExperimentalWarning --import tsx src/cli/main.ts",
     "demo:inbox": "node --disable-warning=ExperimentalWarning --import tsx tests/recovery/ingress-demo.ts",

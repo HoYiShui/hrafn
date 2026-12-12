@@ -29,7 +29,7 @@ export async function start_session_runtime(database: string) {
     groups.set(key, group);
     group.live.add(execution);
     try {
-      if (!await db.execute("is_binding_active", binding) || controller.signal.aborted) return false;
+      if (!await db.execute("admit_binding_work", binding) || controller.signal.aborted) return false;
       await work(controller.signal);
       return true;
     } finally {

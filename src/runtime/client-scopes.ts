@@ -50,13 +50,13 @@ export const client_scope_operations = {
   }),
   get_telegram_topic_scope: define_operation("read", telegram_target, (db, target) => {
     if (target.topic.kind !== "topic") return null;
-    const rows = db.prepare(`SELECT c.id, c.kind FROM conversation_scopes c
+    const rows = db.prepare(`SELECT c.id, c.kind, c.session_id session_ref FROM conversation_scopes c
       JOIN trading_sessions s ON s.id=c.session_id WHERE c.kind='session' AND s.status='active'
       AND json_extract(s.route_json, '$.channel')='telegram'
       AND json_extract(s.route_json, '$.chat_id')=?
       AND json_extract(s.route_json, '$.topic.kind')='topic'
       AND json_extract(s.route_json, '$.topic.topic_id')=? LIMIT 2`).all(target.chat_id, target.topic.topic_id);
-    return rows.length === 1 ? scope_row.parse(rows[0]) : null;
+    return rows.length === 1 ? scope_row.extend({ session_ref: z.string() }).parse(rows[0]) : null;
   }),
   get_client_scope: define_operation("read", scope_selector, (db, selector) => {
     const row = selector === "general"

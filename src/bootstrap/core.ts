@@ -56,7 +56,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>):
         }
         if (!shutdown.signal.aborted) {
           tasks.push(sessions.run_unbindings(shutdown.signal));
-          if (client && telegram) tasks.push(poll_telegram(db, client, telegram, poll_status, shutdown.signal),
+          if (client && telegram) tasks.push(poll_telegram(db, client, telegram, poll_status, sessions, shutdown.signal),
             run_outbox(db, client, telegram, shutdown.signal));
           process.stdout.write(`${JSON.stringify({ kind: "core_ready", api_enabled: !!stop_http })}\n`);
           await Promise.race([once(shutdown.signal, "abort"), ...tasks]);

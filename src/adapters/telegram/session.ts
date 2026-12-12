@@ -1,0 +1,42 @@
+import { z } from "zod";
+import { create_session, decision, session_draft } from "../../contracts/session.js";
+import { parse_json_with_unique_keys } from "../../contracts/strict-json.js";
+import type { SessionRequest } from "../../tool_runtime/session.js";
+import type { parse_telegram_input } from "./protocol.js";
+
+type Input = NonNullable<ReturnType<typeof parse_telegram_input>>;
+const message_id = z.object({ message: z.object({ message_id: z.int().positive() }) });
+
+export function parse_topic_command(input: Input, session: unknown, callback: unknown): SessionRequest["operation"] | undefined {
+  if (input.target.topic.kind !== "topic") return;
+  if (input.kind === "user_message" && input.text.startsWith("/session ")) {
+    const args = create_session.safeParse({ name: input.text.slice(9) });
+    if (args.success) return { kind: "create", args: args.data };
+  }
+  const id = z.uuid().safeParse(session);
+  if (!id.success) return;
+  const session_ref = id.data;
+  if (input.kind === "user_callback") {
+    const [prefix, value, view, extra] = input.data.split(":");
+    const action = decision.safeParse(value);
+    const ref = z.uuid().safeParse(view);
+    const origin = message_id.safeParse(callback);
+    if (prefix === "session" && extra === undefined && action.success && ref.success && origin.success) {
+      return { kind: "button", session_ref, view_ref: ref.data, decision: action.data, message_id: origin.data.message.message_id };
+    }
+    return;
+  }
+  const match = /^\/(bind|unbind|system) (.+)$/s.exec(input.text);
+  if (!match) return;
+  const [, command, value] = match;
+  let payload: unknown;
+  try {
+    payload = command === "bind" ? { kind: "account_bind", account_ref: value }
+      : command === "unbind" ? { kind: "account_unbind", binding_ref: value }
+      : { kind: "system_version", content: parse_json_with_unique_keys(value ?? "") };
+  } catch {
+    return { kind: "invalid", session_ref };
+  }
+  const parsed = session_draft.safeParse(payload);
+  return parsed.success ? { kind: "command", session_ref, command: parsed.data } : { kind: "invalid", session_ref };
+}
