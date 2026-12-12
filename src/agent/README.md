@@ -4,4 +4,6 @@
 
 [General 步进器](../bootstrap/agent.ts) 每次选择一条输入。[请求](general.ts) 包含当前输入和同一来源、用户与目标最近六次有回复的对话。查询后，下一请求按原 `tool_use_id` 回填工具结果。纯文本回复也通过 core 的 [ToolRuntime](../tool_runtime/README.md) 提交。agent 不持有交易所凭据，不直接写核心业务表。
 
-同一输入最多请求 12 个模型步骤。单个步骤累计三次已记录的模型失败或丢回包后，Run 失败，原输入保留为 `pending`。后续输入可以启动新 Run。详见[恢复测试](../../tests/recovery/README.md)。
+构建或重派模型请求前，agent 通过[内部通道](../adapters/http/README.md)向当前 core 核对权限。agent 检查返回的 scope、Run、领取代次和 Active Input。core 不可用时不会发送模型请求。撤权后，未处理输入保留在原 Run，不再发送其正文和历史。未完成的步骤和 Run 失败，Job 进入 `dead_letter`。后续输入可以启动新 Run。
+
+同一输入最多执行 12 个模型步骤。每步最多尝试三次。重启发现仍为 `running` 的模型请求时，agent 先记录 `response_lost`，用同一步骤的持久 checkpoint 核对剩余次数。次数用尽或回复截断时，Run 失败，原输入保留为 `pending`。详见[恢复测试](../../tests/recovery/README.md#06-general-回放)。
