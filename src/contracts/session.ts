@@ -1,11 +1,12 @@
 import { z } from "zod";
 import { decimal } from "./facts.js";
+import { binding_account, order_confirmation, order_decision, order_proposal, order_publication, order_receipt, order_replacement } from "./order-proposals.js";
+export { binding_account } from "./order-proposals.js";
 import { context_command, type ContextResult } from "./evidence.js";
 import { note as field, timer_intent, watch_command, type WatchResult } from "./watch.js";
 
 export const create_session = z.strictObject({ name: field });
 export const demo_account = z.enum(["demo-empty", "demo-open"]);
-export const binding_account = z.union([demo_account, z.uuid()]);
 export const system_content = z.strictObject({ trading_logic: field, entry_exit_conditions: field, position_management: field });
 const arrangement = z.strictObject({ judgment: field, capital: field, risk: field });
 const episode_refs = z.array(z.uuid()).min(1).max(10).refine(ids => new Set(ids).size === ids.length);
@@ -17,7 +18,7 @@ export const session_draft = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("account_bind"), account_ref: binding_account }),
   z.strictObject({ kind: z.literal("account_unbind"), binding_ref: z.uuid() }),
 ]);
-export const decision = z.enum(["approve", "reject", "defer"]);
+export const decision = order_decision;
 const selection = { view_ref: z.uuid(), decision };
 export const session_confirmation = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("record_timer_confirmation"), args: z.strictObject({ ...selection,
@@ -31,7 +32,7 @@ export const withdraw_text = z.strictObject({ kind: z.literal("withdraw_text"), 
 export const replay_mark = z.strictObject({ kind: z.literal("replay_mark"), as_of_ms: z.int().min(1_000_000_000_000).max(9_999_999_999_999),
   text: z.string().min(1), fills: z.array(z.strictObject({ market: z.enum(["BTC", "ETH", "SOL"]), trade_id: field,
     event_at_ms: z.int().nonnegative(), acquired_at_ms: z.int().nonnegative(), delta: decimal })).max(256).optional() });
-export const session_command = z.union([session_draft, session_confirmation, withdraw_text, withdraw_text.extend({ kind: z.literal("finish_text") }),
+export const session_command = z.union([session_draft, session_confirmation, order_proposal, order_confirmation, order_replacement, withdraw_text, withdraw_text.extend({ kind: z.literal("finish_text") }),
   watch_command, context_command, replay_mark]);
 export type SessionDraft = z.infer<typeof session_draft>;
 export type SessionConfirmation = z.infer<typeof session_confirmation>;
@@ -41,6 +42,8 @@ export type SessionInput = Session & { input_ref: string; seq: number; now: numb
 export type SessionResult =
   | WatchResult
   | ContextResult
+  | z.infer<typeof order_publication>
+  | z.infer<typeof order_receipt>
   | { state: "created"; text: string }
   | { state: "presented"; text: string; approve: SessionConfirmation }
   | { state: "finished"; finished_input_ref: string; retained_refs: string[]; text: string }

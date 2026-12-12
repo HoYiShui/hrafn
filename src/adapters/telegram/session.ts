@@ -19,12 +19,14 @@ export function parse_topic_command(input: Input, session: unknown, callback: un
   if (!id.success) return;
   const session_ref = id.data;
   if (input.kind === "user_callback") {
-    const [prefix, value, view, extra] = input.data.split(":");
+    const [prefix, value, view, item, extra] = input.data.split(":");
     const action = decision.safeParse(value);
     const ref = z.uuid().safeParse(view);
     const origin = message_id.safeParse(callback);
-    if (prefix === "session" && extra === undefined && action.success && ref.success && origin.success) {
-      return { kind: "button", session_ref, view_ref: ref.data, decision: action.data, message_id: origin.data.message.message_id };
+    if (prefix === "session" && extra === undefined && action.success && ref.success && origin.success
+      && (item === undefined || /^[1-8]$/u.test(item))) {
+      return { kind: "button", session_ref, view_ref: ref.data, decision: action.data, message_id: origin.data.message.message_id,
+        ...(item !== undefined && { ordinal: Number(item) }) };
     }
     return;
   }

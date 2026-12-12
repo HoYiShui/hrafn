@@ -108,6 +108,8 @@ export async function start_session_runtime(database: string, sources: FactSourc
     },
     get_session_facts,
     record: (request: SessionRequest, signal?: AbortSignal) => db.execute("record_session_command", request, signal),
+    get_proposal_view: (session_ref: string, view_ref: string, signal: AbortSignal) =>
+      db.execute("get_proposal_view", { session_ref, view_ref }, signal),
     history: (session_ref: string, signal?: AbortSignal) => db.execute("get_session_history", session_ref, signal),
     history_page: (request: HistoryPageRequest, signal: AbortSignal) => db.execute("get_session_history_page", request, signal),
     sample_books,

@@ -7,6 +7,7 @@ import { binding_account, demo_account, refuse_session_command, session_confirma
 import { timer_intent } from "../contracts/watch.js";
 import { can_schedule_discussion, discussion_time, schedule_discussion } from "../watch/timer.js";
 import { get_text_barrier } from "../runtime/session-text.js";
+import { get_proposal_view, record_proposal_decision, seal_proposal_view } from "./proposal-views.js";
 import { apply_binding_decision, binding_intent, get_binding_refusal, get_binding_snapshot, has_binding_account } from "./bindings.js";
 
 const version_intent = z.object({ system_ref: z.uuid(), content: system_content,
@@ -15,7 +16,6 @@ const version_intent = z.object({ system_ref: z.uuid(), content: system_content,
   applicability: z.object({ kind: z.literal("future_episodes") }) });
 const member = z.object({ id: z.uuid(), kind: z.enum(["system_version", "arrangement", "account_bind", "account_unbind", "discussion_timer"]),
   account_id: z.string().nullable(), intent_json: z.string(), status: z.string() });
-const view_row = z.object({ proposal_id: z.uuid(), display_json: z.string() });
 
 type Member = z.infer<typeof member>;
 type DraftItem = { kind: Member["kind"]; intent: object; account?: string };
@@ -98,12 +98,7 @@ export function present_session_proposal(db: DatabaseSync, input: SessionInput, 
     : { kind: draft.kind === "discussion_timer" ? "record_timer_confirmation" : "record_binding_confirmation", args: { view_ref, decision: "approve", item_refs: members.map(item => item.item_ref) } });
   lines.push("仅确认本展示全部内容，不授权交易。", `展示 ${view_ref}`);
   const display = { state: "presented", text: lines.join("\n"), approve } as const;
-  db.prepare(`INSERT INTO proposal_views (id,proposal_id,session_id,revision,display_json,calculation_basis_json,
-    replacement_map_json,schema_version,created_at) VALUES (?,?,?,1,?,?,'[]',1,?)`)
-    .run(view_ref, proposal, session_ref, JSON.stringify(display), JSON.stringify({ input_ref: input.input_ref }), now);
-  members.forEach(({ item_ref }, index) => db.prepare(`INSERT INTO proposal_view_items
-    (view_id,item_id,proposal_id,session_id,ordinal) VALUES (?,?,?,?,?)`).run(view_ref, item_ref, proposal, session_ref, index));
-  db.prepare("UPDATE proposal_views SET sealed_at=? WHERE id=?").run(now, view_ref);
+  seal_proposal_view(db, input, proposal, view_ref, 1, display, members.map(item => item.item_ref), { input_ref: input.input_ref }, []);
   return display;
 }
 
@@ -168,16 +163,14 @@ function apply_system_version(db: DatabaseSync, input: SessionInput, item: Membe
 
 export function record_session_confirmation(db: DatabaseSync, input: SessionInput, command: SessionConfirmation): SessionResult {
   const { view_ref, decision } = command.args;
-  const { session_ref, input_ref, now } = input;
+  const { session_ref } = input;
   const invalid = refuse_session_command("invalid_selection", "请选择本会话中的完整原展示。");
-  const view = view_row.safeParse(db.prepare(`SELECT proposal_id,display_json FROM proposal_views
-    WHERE id=? AND session_id=? AND sealed_at IS NOT NULL`).get(view_ref, session_ref));
-  if (!view.success) return invalid;
-  const { proposal_id, display_json } = view.data;
-  const original = session_confirmation.safeParse(JSON.parse(display_json).approve);
+  const view = get_proposal_view(db, session_ref, view_ref);
+  if (!view) return invalid;
+  const { proposal_ref: proposal_id } = view;
+  const original = session_confirmation.safeParse(view.display.approve);
   if (!original.success || !isDeepStrictEqual(original.data, { kind: command.kind, args: { ...command.args, decision: "approve" } })) return invalid;
-  const items = db.prepare(`SELECT i.id,i.kind,i.status,i.account_id,i.intent_json FROM proposal_view_items m
-    JOIN proposal_items i ON i.id=m.item_id WHERE m.view_id=? ORDER BY m.ordinal`).all(view_ref).map(row => member.parse(row));
+  const items = view.items.map(row => member.parse({ ...row, id: row.item_ref }));
   const first = items[0];
   if (!first) return invalid;
   if (command.kind === "record_system_confirmation") {
@@ -186,15 +179,10 @@ export function record_session_confirmation(db: DatabaseSync, input: SessionInpu
       || (command.kind === "record_timer_confirmation" ? first.kind !== "discussion_timer"
         : first.kind !== "account_bind" && first.kind !== "account_unbind")) return invalid;
   const decision_ref = randomUUID();
-  const result = { ...evaluate_decision(db, input, items, command, decision_ref, proposal_id), decision_ref };
-  db.prepare(`INSERT INTO proposal_decisions (id,request_id,view_id,proposal_id,session_id,input_id,action,outcome,
-    selection_count,first_selected_item_id,principal_json,result_json,schema_version,created_at)
-    SELECT ?,json_array(source,source_event_id),?,?,?,id,?,?,?,?,principal_json,?,1,? FROM inbox_events WHERE id=?`)
-    .run(decision_ref, view_ref, proposal_id, session_ref, decision, result.state === "refused" ? "rejected" : "accepted",
-      items.length, first.id, JSON.stringify(result), now, input_ref);
-  items.forEach((item, index) => db.prepare(`INSERT INTO proposal_decision_items
-    (decision_id,view_id,item_id,proposal_id,session_id,ordinal,selection_count) VALUES (?,?,?,?,?,?,?)`)
-    .run(decision_ref, view_ref, item.id, proposal_id, session_ref, index, items.length));
+  const result = { ...(view.current ? evaluate_decision(db, input, items, command, decision_ref, proposal_id)
+    : refuse_session_command("stale_view", "原展示已替换，请从当前展示重新选择。")), decision_ref };
+  const item_refs = items.map(item => item.id);
+  record_proposal_decision(db, input, { view_ref, decision, item_refs }, proposal_id, item_refs, result);
   if (result.state === "refused") return result;
   db.prepare("UPDATE proposals SET status=? WHERE id=?").run(decision === "defer" ? "deferred" : "decided", proposal_id);
   for (const item of items) {
