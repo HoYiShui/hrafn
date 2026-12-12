@@ -25,6 +25,7 @@ const receipt_outcome = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("sent"), remote_id: z.string().nullable() }),
   z.object({ kind: z.literal(["observed_pinned", "observed_unpinned"]) }),
   z.object({ kind: z.literal("response_lost") }),
+  z.object({ kind: z.literal("pin_conflict"), bot_message_id: id.nullable() }),
   z.object({ kind: z.literal("pin_unverified"), retry_at: instant, reason: pin_verification_reason }),
   z.object({ kind: z.literal("rejected"), retry_at: instant.nullable(),
     reason: z.enum(["remote_rejected", "pin_conflict", ...pin_verification_reason.options]) }),
@@ -105,6 +106,36 @@ export function reconcile_health_receipt(db: DatabaseSync, claim_id: string, now
   refresh_health_outbox(db, now);
 }
 
+const prior_pin_in_chat = `pin.operation='pin' AND pin.health_revision<pending.health_revision
+  AND json_extract(pin.target_snapshot_json,'$.chat_id')=json_extract(pending.target_snapshot_json,'$.chat_id')`;
+
+function resolve_pin_conflict(db: DatabaseSync, claim_id: string, bot_message_id: string | null, now: number):
+  | { kind: "deferred"; reason: "managed_pin_cleanup_pending"; retry_at: number }
+  | { kind: "rejected"; reason: "pin_conflict"; retry_at: null; conflict_checked: true } {
+  const blocker = bot_message_id === null ? undefined : db.prepare(`SELECT CASE
+      WHEN pin.status='response_lost' THEN max(pin.next_attempt_at,?) ELSE ? END AS retry_at
+    FROM outbox_messages pending JOIN outbox_messages pin ON ${prior_pin_in_chat}
+    WHERE pending.id=? AND pin.remote_message_id=? AND pin.status IN ('response_lost','sent')
+      AND NOT EXISTS (SELECT 1 FROM outbox_messages cleanup WHERE cleanup.managed_send_id=pin.managed_send_id
+        AND cleanup.operation='unpin' AND ${completed_health_unpin})`)
+    .get(now + 1000, now + 60_000, claim_id, bot_message_id);
+  return blocker ? { kind: "deferred", reason: "managed_pin_cleanup_pending", retry_at: instant.parse(blocker.retry_at) }
+    : { kind: "rejected", reason: "pin_conflict", retry_at: null, conflict_checked: true };
+}
+
+function reopen_legacy_pin_conflict(db: DatabaseSync, now: number): void {
+  // Older conflicts did not record ownership. Recheck only the current pin when an older pin could have blocked it.
+  db.prepare(`UPDATE outbox_messages AS pending SET status='queued', finished_at=NULL, next_attempt_at=?,
+      attempts=max(attempts-1,0), delivery_result_json=NULL
+    WHERE pending.operation='pin' AND pending.status='dead_letter'
+      AND json_extract(pending.delivery_result_json,'$.reason')='pin_conflict'
+      AND json_extract(pending.delivery_result_json,'$.conflict_checked') IS NOT 1
+      AND EXISTS (SELECT 1 FROM health_settings h WHERE h.desired_enabled=1 AND h.revision=pending.health_revision
+        AND h.managed_send_id=pending.managed_send_id AND h.target_snapshot_json=pending.target_snapshot_json)
+      AND EXISTS (SELECT 1 FROM outbox_messages pin WHERE ${prior_pin_in_chat} AND pin.created_at<=pending.finished_at
+        AND (pin.status='response_lost' OR (pin.status='sent' AND pin.finished_at>=pending.finished_at)))`).run(now);
+}
+
 const pin_needs_verification = `pending.operation='pin' AND pending.status='response_lost'`;
 const deliverable_cleanup = `(cleanup.status='queued' OR (cleanup.status='response_lost' AND cleanup.attempts<3))
   AND EXISTS (${confirmed_health_pin} AND pin.managed_send_id=cleanup.managed_send_id)`;
@@ -137,6 +168,7 @@ export const outbox_operations = {
       next_attempt_at=CASE WHEN operation='pin' THEN max(next_attempt_at,?) ELSE next_attempt_at END
       WHERE status='sending'`).run(now + 1000);
     refresh_health_outbox(db, now);
+    reopen_legacy_pin_conflict(db, now);
     return null;
   }),
   claim_outbox_message: define_operation("write", z.object({ owner: id, now: instant }), (db, { owner, now }) => {
@@ -156,12 +188,14 @@ export const outbox_operations = {
           AND h.target_snapshot_json=m.target_snapshot_json))`).get(claim.id, claim.owner, claim.claim_generation) !== undefined),
   record_outbox_outcome: define_operation("write", z.object({ id, owner: id, claim_generation: revision, now: instant,
     outcome: z.union([receipt_outcome, z.object({ kind: z.literal(["cancelled", "deferred"]) })]) }), (db, args) => {
-    const { outcome, now } = args;
+    const { now } = args;
+    const outcome = args.outcome.kind === "pin_conflict"
+      ? resolve_pin_conflict(db, args.id, args.outcome.bot_message_id, now) : args.outcome;
     const status = outcome.kind === "deferred" ? "queued"
       : outcome.kind === "rejected" ? (outcome.retry_at === null ? "dead_letter" : "queued")
       : outcome.kind === "pin_unverified" ? "response_lost"
       : outcome.kind === "observed_pinned" || outcome.kind === "observed_unpinned" ? "sent" : outcome.kind;
-    const retry_at = outcome.kind === "rejected" || outcome.kind === "pin_unverified" ? outcome.retry_at : null;
+    const retry_at = "retry_at" in outcome ? outcome.retry_at : null;
     const terminal = status === "sent" || status === "dead_letter" || status === "cancelled";
     const write = db.prepare(`UPDATE outbox_messages SET status=?,delivery_result_json=?,result_remote_message_id=?,
       lease_owner=NULL,lease_expires_at=NULL,finished_at=CASE WHEN ? THEN max(created_at,?) END,

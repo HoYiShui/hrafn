@@ -459,6 +459,117 @@ test("a replacement pin waits for rate-limited cleanup and pins after the old me
   ]);
 });
 
+for (const scenario of ["topic switch", "disable and re-enable", "third-party pin", "legacy dead letter"] as const) {
+  test(`a lost health pin receipt does not strand its replacement after ${scenario}`, { timeout: 15_000 }, async (t) => {
+    const f = await create_core_fixture_for_tests(t);
+    const tg = await create_telegram_fixture_for_tests(t);
+    const chat = String(chat_id);
+    const old_topic = String(topic_id);
+    const new_topic = scenario === "disable and re-enable" ? old_topic : String(topic_id + 1);
+    const foreign_id = 999;
+    const env = { ...tg.env, TELEGRAM_HEALTH_CHAT_ID: chat, TELEGRAM_HEALTH_TOPIC_ID: old_topic };
+    const applied = Promise.withResolvers<number>();
+    const drop_receipt = Promise.withResolvers<void>();
+    t.after(() => drop_receipt.resolve());
+    tg.hooks.set("pinChatMessage", async (call, res) => {
+      tg.hooks.delete("pinChatMessage");
+      const message_id = Number(call.args.message_id);
+      tg.pins.set(chat, message_id);
+      applied.resolve(message_id);
+      await drop_receipt.promise;
+      res.destroy();
+      return true;
+    });
+    const core = await f.start(env);
+    const old_id = await applied.promise;
+    using sql = new DatabaseSync(f.db, { readOnly: true });
+    const pin_row = (revision: number) => sql.prepare(`SELECT status, claim_generation,
+      json_extract(delivery_result_json,'$.reason') AS reason FROM outbox_messages
+      WHERE operation='pin' AND health_revision=?`).get(revision);
+    const change = (id: string, body: object) => f.api("/v1/health/pin", { method: "POST", id, body });
+    const prior = { enabled: false, expected_revision: 1 };
+    const toggled = scenario === "disable and re-enable";
+    if (toggled) assert.equal((await change("turn-pin-off", prior)).status, 200);
+    const revision = toggled ? 3 : 2;
+    const replacement = { enabled: true, expected_revision: revision - 1,
+      target: { ...target, topic: { kind: "topic", topic_id: new_topic } } };
+    const on = await change("replace-health-pin", replacement);
+    assert.equal(on.status, 200);
+    const setting_receipt = z.object({ revision: z.number() });
+    assert.equal(setting_receipt.parse(await on.json()).revision, revision);
+
+    const legacy = scenario === "legacy dead letter";
+    tg.hooks.set("getChat", (_call, res) => {
+      if (pin_row(1)?.status === "sending") {
+        res.end(JSON.stringify({ ok: true, result: { id: chat_id } }));
+        return true;
+      }
+      tg.hooks.delete("getChat");
+      if (!legacy) return false;
+      res.end(JSON.stringify({ ok: true, result: { id: chat_id,
+        pinned_message: { message_id: old_id, from: { id: 900, is_bot: true } } } }));
+      return true;
+    });
+    drop_receipt.resolve();
+    tg.updates.push(telegram_message_for_tests(94, "/health"));
+    await wait_for_for_tests(() => pin_row(revision)?.reason != null);
+    assert.equal(pin_row(revision)?.status, legacy ? "dead_letter" : "queued", JSON.stringify(pin_row(revision)));
+    assert.ok(["response_lost", "sending"].includes(String(pin_row(1)?.status)));
+    const health_before = pin_health.parse(await (await f.api("/v1/health")).json()).pin;
+    assert.equal(health_before.actual[0]?.state, "unknown");
+    const delayed_off = await change(toggled ? "turn-pin-off" : "late-pin-off", prior);
+    assert.equal(delayed_off.status, toggled ? 200 : 409);
+    if (toggled) assert.equal(setting_receipt.parse(await delayed_off.json()).revision, 2);
+    await wait_for_for_tests(() => sql.prepare(`SELECT 1 FROM outbox_messages WHERE health_revision IS NULL
+      AND operation='send' AND status='sent'`).get() !== undefined);
+    assert.equal(pin_row(revision)?.status, legacy ? "dead_letter" : "queued");
+
+    if (legacy) {
+      await wait_for_for_tests(() => sql.prepare("SELECT 1 FROM outbox_messages WHERE operation='unpin' AND status='sent'").get() !== undefined);
+      assert.equal(tg.pins.has(chat), false);
+    }
+    core.child.kill("SIGKILL");
+    assert.equal((await core.finished).signal, "SIGKILL");
+    if (legacy) {
+      using writer = new DatabaseSync(f.db);
+      const saved = writer.prepare(`UPDATE outbox_messages SET delivery_result_json=json_remove(delivery_result_json,'$.conflict_checked')
+        WHERE operation='pin' AND health_revision=? AND status='dead_letter'`).run(revision);
+      assert.equal(saved.changes, 1);
+    }
+    if (scenario === "third-party pin") tg.pins.set(chat, foreign_id);
+    const reopened = await f.start({ ...env, TELEGRAM_PINNED_STATUS: "false" });
+    const receipt = await f.api(`/v1/receipts/${chat_id}:94?telegram_user_id=${user_id}`);
+    assert.equal(receipt.status, 200);
+    assert.equal(z.object({ delivery: z.object({ status: z.string() }) }).parse(await receipt.json()).delivery.status, "sent");
+    assert.ok([...tg.messages.values()].some((message) => String(message.text).startsWith("Hrafn core ready")));
+    await wait_for_for_tests(() => pin_row(revision)?.status === (scenario === "third-party pin" ? "dead_letter" : "sent"));
+    const health = pin_health.parse(await (await f.api("/v1/health")).json()).pin;
+    assert.equal(health.enabled, true);
+    assert.equal(health.revision, revision);
+    const mutations = tg.calls.filter((call) => call.method === "pinChatMessage" || call.method === "unpinChatMessage")
+      .map((call) => [call.method, call.args.message_id]);
+    if (scenario === "third-party pin") {
+      assert.equal(pin_row(revision)?.reason, "pin_conflict");
+      assert.equal(health.actual[0]?.state, "unknown");
+      assert.equal(tg.pins.get(chat), foreign_id);
+      assert.deepEqual(mutations, [["pinChatMessage", old_id]]);
+      const conflict = pin_row(revision);
+      reopened.child.kill("SIGTERM");
+      assert.equal((await reopened.finished).status, 0);
+      await f.start(env);
+      assert.deepEqual(pin_row(revision), conflict);
+      assert.equal(tg.pins.get(chat), foreign_id);
+    } else {
+      const new_id = tg.pins.get(chat);
+      assert.ok(new_id !== undefined && new_id !== old_id);
+      assert.equal(tg.messages.get(new_id)?.message_thread_id, Number(new_topic));
+      assert.deepEqual(health.actual.map((row) => row.state), ["unpinned", "pinned"]);
+      assert.deepEqual(health.pending, []);
+      assert.deepEqual(mutations, [["pinChatMessage", old_id], ["unpinChatMessage", old_id], ["pinChatMessage", new_id]]);
+    }
+  });
+}
+
 test("an applied send with a lost response remains unknown across restart and is never sent again", { timeout: 13_000 }, async (t) => {
   const f = await create_core_fixture_for_tests(t);
   const tg = await create_telegram_fixture_for_tests(t);

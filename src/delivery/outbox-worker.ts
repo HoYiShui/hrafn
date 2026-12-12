@@ -62,7 +62,8 @@ async function deliver_message(
         : reject_delivery(claim, "pin_state_unavailable", retry_after);
     }
     const pinned = chat.data.pinned_message;
-    const is_owned = pinned?.message_id === message_id && pinned.from?.is_bot && access.source === `telegram:${pinned.from.id}`;
+    const from_current_bot = pinned?.from?.is_bot === true && access.source === `telegram:${pinned.from.id}`;
+    const is_owned = pinned?.message_id === message_id && from_current_bot;
     if (verify_pin) {
       if (is_owned) return { kind: "observed_pinned" };
       return defer_pin_verification(claim, pinned ? "unpin_state_unverified" : "pin_not_observed");
@@ -71,7 +72,7 @@ async function deliver_message(
       if (!pinned) return { kind: "observed_unpinned" };
       if (!is_owned) return reject_delivery(claim, "unpin_state_unverified");
     } else if (pinned && !is_owned) {
-      return reject_delivery(claim, "pin_conflict");
+      return { kind: "pin_conflict", bot_message_id: from_current_bot ? String(pinned.message_id) : null };
     }
   }
   if (!await is_current()) return { kind: "cancelled" };

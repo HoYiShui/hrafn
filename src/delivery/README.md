@@ -10,4 +10,4 @@ pin 回包丢失后，原 Outbox 项保留旧目标和 `response_lost`。core �
 
 只有查到相同 chat、相同消息 ID，且验证作者为当前 bot，core 才确认未决 pin 并允许对过时消息发送带该 ID 的 `unpinChatMessage`。撤顶前再核对所有权。已确认 pin 后丢失 unpin 回包时，空查询可确认 `unpinned`。查到无关置顶时，core 保留它并显示 `unpin_state_unverified`。
 
-同一 chat 中有已确认的旧 pin 等待撤顶时，新 pin 等旧撤顶完成或达到重试上限。尝试新 pin 前，core 通过 `getChat` 检查可见置顶，发现其他置顶便保留它并记录 `pin_conflict`。Telegram Bot API 的 `getChat` 只提供一个置顶，且缺少原子比较并置顶接口。
+同一 chat 中有已确认的旧 pin 等待撤顶时，新 pin 等旧撤顶完成或达到重试上限。尝试新 pin 前，core 通过 `getChat` 检查可见置顶。同一 chat 的旧健康置顶若同时匹配当前 bot 作者和 Outbox 的待清理消息，新 pin 延后检查，普通消息继续投递。其他置顶保留原样，新 pin 记录 `pin_conflict`。重启时，core 对可能被旧未决 pin 阻塞的当前旧版死信重新检查一次。Telegram Bot API 的 `getChat` 只提供一个置顶，且缺少原子比较并置顶接口。
