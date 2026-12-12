@@ -94,6 +94,15 @@ function append_page(history, page) {
   for (const [key, items] of Object.entries(get_history_rows(page))) rows[key].push(...items);
 }
 
+async function wait_for_cli_batch(calls) {
+  // Let every CLI finish its process-group cleanup before the caller can tear down core.
+  const results = await Promise.allSettled(calls);
+  return results.map((result) => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  });
+}
+
 async function verify_history_pages(cli, history, other_ref) {
   const args = ["session", history.session_ref];
   const counts = Object.fromEntries(Object.entries(get_history_rows(history)).map(([key, rows]) => [key, rows.length]));
@@ -106,14 +115,17 @@ async function verify_history_pages(cli, history, other_ref) {
   assert.ok(typeof cursor === "string" && cursor.length > 0);
   const next_args = [...args, "--limit", String(limit), "--cursor", cursor];
   const second = await cli(next_args);
-  assert.deepEqual(await cli(next_args), second);
+  const [retried] = await wait_for_cli_batch([
+    cli(next_args),
+    cli(["session", other_ref, "--limit", String(limit), "--cursor", cursor], {
+      exit: 2, code: "INVALID_CURSOR", hint: /original Session reference.*without --cursor/,
+    }),
+    cli([...args, "--cursor", cursor], invalid_arguments),
+  ]);
+  assert.deepEqual(retried, second);
 
-  await cli(["session", other_ref, "--limit", String(limit), "--cursor", cursor], {
-    exit: 2, code: "INVALID_CURSOR", hint: /original Session reference.*without --cursor/,
-  });
   const bad_limits = ["0", "101", "1.5"];
-  for (const value of bad_limits) await cli([...args, "--limit", value], invalid_arguments);
-  await cli([...args, "--cursor", cursor], invalid_arguments);
+  await wait_for_cli_batch(bad_limits.map((value) => cli([...args, "--limit", value], invalid_arguments)));
 
   const joined = structuredClone(first_history);
   const count_rows = (page) => Object.values(get_history_rows(page)).reduce((sum, rows) => sum + rows.length, 0);
@@ -273,24 +285,30 @@ export async function verify_session(cli, database) {
   assert.partialDeepStrictEqual(previous, { watch_ref: old_watch, status: "superseded", trigger_generation: 0 });
   assert.partialDeepStrictEqual(current, { watch_ref, status: "active", trigger_generation: 1 });
   const { first_history, cursor, pages, counts, invalid_limit_cases } = await verify_history_pages(cli, history, other_ref);
+  assert.equal(first_history.watches.some((watch) => watch.watch_ref === watch_ref), false,
+    "The Watch to cancel must be outside the first page");
   const cancelled = await post(ref, { kind: "cancel_watch", args: {
     kind: "observation", watch_ref, expected_revision: current.revision, reason: "Review finished",
   } });
   assert.partialDeepStrictEqual(cancelled, { state: "cancelled", watch_ref, revision: current.revision + 1 });
-  const final = await read();
-  assert.partialDeepStrictEqual(final.watches[2], { watch_ref, status: "cancelled", revision: cancelled.revision });
+  const [final, resumed, fresh] = await wait_for_cli_batch([
+    read(),
+    cli(["session", ref, "--limit", "100", "--cursor", cursor]),
+    cli(["session", ref, "--limit", "100"]),
+  ]);
+  const cancelled_watch = { watch_ref, status: "cancelled", revision: cancelled.revision };
+  assert.partialDeepStrictEqual(final.watches[2], cancelled_watch);
   assert.deepEqual(final.follow_up, history.follow_up);
   assert.deepEqual(final.context, history.context);
   assert.equal(final.events.length, history.events.length + 1);
   assert.deepEqual(final.events.slice(0, -1), history.events);
-  const resumed = await cli(["session", ref, "--limit", "100", "--cursor", cursor]);
   assert.equal(resumed.kind, "session_history_page");
   assert.equal(resumed.next_cursor, null);
+  assert.partialDeepStrictEqual(resumed.watches.find((watch) => watch.watch_ref === watch_ref), cancelled_watch);
   const frozen = structuredClone(first_history);
   append_page(frozen, resumed);
   const watches = [...first_history.watches, ...final.watches.slice(first_history.watches.length)];
   assert.deepEqual(frozen, { ...history, watches });
-  const fresh = await cli(["session", ref, "--limit", "100"]);
   assert.deepEqual(fresh, { ...final, kind: "session_history_page", next_cursor: null });
 
   console.log(`session exit=0 created=${session_count} missing_exit=9 same_id_replays=4 changed_args_exit=10 conflicts=3`);
