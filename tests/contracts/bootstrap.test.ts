@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { copyFileSync, cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { test } from "node:test";
-import { ZodError } from "zod";
-import { parse_bootstrap_options } from "../../src/bootstrap/options.js";
+import { test, type TestContext } from "node:test";
+import { build_role_env, parse_role_config } from "../../src/bootstrap/config.js";
+import { parse_bootstrap_options, type Role } from "../../src/bootstrap/options.js";
 
 const selections = [
   "core", "agent", "reconciler",
@@ -25,34 +24,84 @@ const invalid_args = [
   ["--unknown"], ["--roles=core", "extra"],
 ];
 
+const agent_env = {
+  ANTHROPIC_API_KEY: "synthetic-llm-key",
+  ANTHROPIC_BASE_URL: "https://llm.example.invalid/v1",
+  LLM_MODEL: "synthetic-model",
+};
+const shared_exchange_env = {
+  HYPERLIQUID_NETWORK: "TESTNET",
+  HYPERLIQUID_ACCOUNT_ADDRESS: "synthetic-account",
+};
+const core_env = {
+  ...shared_exchange_env,
+  API_HOST: "127.0.0.1",
+  API_PORT: "8765",
+  API_AUTH_TOKEN: "synthetic-api-token",
+  DISPLAY_TZ: "UTC",
+  TELEGRAM_BOT_TOKEN: "synthetic-bot-token",
+  TELEGRAM_ALLOWED_USER_IDS: "9007199254740993, 42",
+  TELEGRAM_ALLOWED_CHAT_IDS: "-9007199254740993, 42",
+  TELEGRAM_PINNED_STATUS: "FALSE",
+  HYPERLIQUID_AGENT_PRIVATE_KEY: "synthetic-signing-key",
+  BACKPACK_API_KEY: "synthetic-core-key",
+  BACKPACK_API_SECRET: "synthetic-core-secret",
+};
+const reconciler_env = {
+  ...shared_exchange_env,
+  RECONCILER_BACKPACK_API_KEY: "synthetic-query-key",
+  RECONCILER_BACKPACK_API_SECRET: "synthetic-query-secret",
+};
+const env_by_role = { core: core_env, agent: agent_env, reconciler: reconciler_env };
+const full_env = { ...core_env, ...agent_env, ...reconciler_env };
+
+const deny_startup_io = `import sqlite from 'node:sqlite';
+import { syncBuiltinESMExports } from 'node:module';
+import { Socket, Server } from 'node:net';
+function deny() {
+  process.stderr.write('unexpected startup I/O\\n');
+  throw new Error('unexpected startup I/O');
+}
+sqlite.DatabaseSync = Socket.prototype.connect = Server.prototype.listen = globalThis.fetch = deny;
+syncBuiltinESMExports();`;
+
 test("bootstrap parser accepts all 15 ordered nonempty role selections", () => {
   for (const selection of selections) {
     assert.deepEqual(parse_bootstrap_options([`--roles=${selection}`]), {
-      kind: "roles", roles: selection.split(","),
+      kind: "ok", value: { kind: "roles", roles: selection.split(",") },
     });
   }
 });
 
 test("bootstrap parser accepts standalone help", () => {
-  assert.deepEqual(parse_bootstrap_options(["--help"]), { kind: "help" });
+  assert.deepEqual(parse_bootstrap_options(["--help"]), { kind: "ok", value: { kind: "help" } });
 });
 
 test("bootstrap parser rejects empty, unknown, duplicate and unrelated arguments", () => {
   for (const args of invalid_args) {
-    assert.throws(() => parse_bootstrap_options(args), ZodError, JSON.stringify(args));
+    assert.equal(parse_bootstrap_options(args).kind, "error", JSON.stringify(args));
   }
+  assert.deepEqual(parse_bootstrap_options(["--roles=agent,agent"]), {
+    kind: "error", error: { path: ["roles"], reason: "duplicate roles" },
+  });
 });
 
-function run_bootstrap_for_tests(args: string[], cwd: string) {
+function create_bootstrap_directory_for_tests(t: TestContext): string {
+  const directory = mkdtempSync(fileURLToPath(new URL("./.bootstrap-", import.meta.url)));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+function run_bootstrap_for_tests(args: string[], cwd: string, env: NodeJS.ProcessEnv = {}) {
   return spawnSync(process.execPath, [
-    "--import", import.meta.resolve("tsx"),
+    "--disable-warning=ExperimentalWarning", "--import", import.meta.resolve("tsx"),
+    "--import", `data:text/javascript,${encodeURIComponent(deny_startup_io)}`,
     fileURLToPath(new URL("../../src/bootstrap/main.ts", import.meta.url)), ...args,
-  ], { cwd, encoding: "utf8", timeout: 5000 });
+  ], { cwd, env, encoding: "utf8", timeout: 5000 });
 }
 
 test("CLI help succeeds and describes the skeleton without creating files", (t) => {
-  const directory = mkdtempSync(join(tmpdir(), "hrafn-bootstrap-"));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const directory = create_bootstrap_directory_for_tests(t);
   const result = run_bootstrap_for_tests(["--help"], directory);
   assert.ifError(result.error);
   assert.equal(result.status, 0);
@@ -63,10 +112,9 @@ test("CLI help succeeds and describes the skeleton without creating files", (t) 
 });
 
 test("CLI rejects every valid selection before starting any role or creating a database", (t) => {
-  const directory = mkdtempSync(join(tmpdir(), "hrafn-bootstrap-"));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const directory = create_bootstrap_directory_for_tests(t);
   for (const selection of selections) {
-    const result = run_bootstrap_for_tests([`--roles=${selection}`], directory);
+    const result = run_bootstrap_for_tests([`--roles=${selection}`], directory, full_env);
     assert.ifError(result.error);
     assert.equal(result.status, 1);
     assert.equal(result.stdout, "");
@@ -76,8 +124,7 @@ test("CLI rejects every valid selection before starting any role or creating a d
 });
 
 test("CLI rejects invalid arguments without entering role startup", (t) => {
-  const directory = mkdtempSync(join(tmpdir(), "hrafn-bootstrap-"));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const directory = create_bootstrap_directory_for_tests(t);
   for (const args of invalid_args) {
     const result = run_bootstrap_for_tests(args, directory);
     assert.ifError(result.error);
@@ -85,6 +132,244 @@ test("CLI rejects invalid arguments without entering role startup", (t) => {
     assert.equal(result.stdout, "");
     assert.doesNotMatch(result.stderr, /bootstrap not implemented/);
     assert.notEqual(result.stderr, "");
+    assert.deepEqual(readdirSync(directory), []);
+  }
+});
+
+test("core parses opt-in API and Telegram settings with exact Telegram IDs", () => {
+  const result = parse_role_config("core", full_env);
+  assert.equal(result.kind, "ok");
+  assert.equal(result.value.kind, "core");
+  assert.deepEqual(result.value.api, {
+    kind: "enabled", host: "127.0.0.1", port: 8765, auth_token: core_env.API_AUTH_TOKEN,
+  });
+  assert.deepEqual(result.value.TELEGRAM_ALLOWED_USER_IDS, ["9007199254740993", "42"]);
+  assert.deepEqual(result.value.TELEGRAM_ALLOWED_CHAT_IDS, ["-9007199254740993", "42"]);
+  assert.equal(result.value.TELEGRAM_PINNED_STATUS, false);
+  assert.equal(result.value.DISPLAY_TZ, "UTC");
+});
+
+test("core can run without optional integrations and only enables authenticated API config", () => {
+  const disabled = parse_role_config("core", { API_AUTH_TOKEN: "" });
+  assert.deepEqual(disabled, { kind: "ok", value: {
+    kind: "core", api: { kind: "disabled" }, DISPLAY_TZ: "Asia/Shanghai",
+    TELEGRAM_PINNED_STATUS: true, HYPERLIQUID_NETWORK: "TESTNET",
+  } });
+  const enabled = parse_role_config("core", { API_AUTH_TOKEN: core_env.API_AUTH_TOKEN });
+  assert.equal(enabled.kind, "ok");
+  assert.equal(enabled.value.kind, "core");
+  assert.deepEqual(enabled.value.api, {
+    kind: "enabled", host: "127.0.0.1", port: 8000, auth_token: core_env.API_AUTH_TOKEN,
+  });
+});
+
+test("role config rejects missing partners and malformed settings with field-only diagnostics", () => {
+  const cases: readonly [Role, NodeJS.ProcessEnv, string, string][] = [
+    ["agent", { ANTHROPIC_API_KEY: "" }, "ANTHROPIC_API_KEY", "missing"],
+    ["agent", { ANTHROPIC_API_KEY: agent_env.ANTHROPIC_API_KEY }, "LLM_MODEL", "missing"],
+    ["agent", { ...agent_env, ANTHROPIC_BASE_URL: "file:///synthetic-secret" }, "ANTHROPIC_BASE_URL", "invalid"],
+    ["core", { API_PORT: "65536" }, "API_PORT", "invalid"],
+    ["core", { API_PORT: "1e3" }, "API_PORT", "invalid"],
+    ["core", { API_AUTH_TOKEN: " " }, "API_AUTH_TOKEN", "invalid"],
+    ["core", { DISPLAY_TZ: "synthetic-invalid-zone" }, "DISPLAY_TZ", "invalid"],
+    ["core", { TELEGRAM_BOT_TOKEN: core_env.TELEGRAM_BOT_TOKEN }, "TELEGRAM_ALLOWED_USER_IDS", "missing"],
+    ["core", { ...core_env, TELEGRAM_ALLOWED_CHAT_IDS: "-1,,2" }, "TELEGRAM_ALLOWED_CHAT_IDS", "invalid"],
+    ["core", { ...core_env, TELEGRAM_ALLOWED_USER_IDS: "-1" }, "TELEGRAM_ALLOWED_USER_IDS", "invalid"],
+    ["core", { TELEGRAM_PINNED_STATUS: "synthetic-invalid" }, "TELEGRAM_PINNED_STATUS", "invalid"],
+    ["core", { HYPERLIQUID_NETWORK: "synthetic-invalid" }, "HYPERLIQUID_NETWORK", "invalid"],
+    ["core", { HYPERLIQUID_AGENT_PRIVATE_KEY: core_env.HYPERLIQUID_AGENT_PRIVATE_KEY }, "HYPERLIQUID_ACCOUNT_ADDRESS", "missing"],
+    ["core", { BACKPACK_API_SECRET: core_env.BACKPACK_API_SECRET }, "BACKPACK_API_KEY", "missing"],
+    ["reconciler", { ...core_env, RECONCILER_BACKPACK_API_KEY: reconciler_env.RECONCILER_BACKPACK_API_KEY },
+      "RECONCILER_BACKPACK_API_SECRET", "missing"],
+  ];
+  for (const [role, env, field, reason] of cases) {
+    assert.deepEqual(parse_role_config(role, env), {
+      kind: "error", error: { path: [field], reason: `${reason} configuration` },
+    });
+  }
+  assert.deepEqual(parse_role_config("agent", { ANTHROPIC_API_KEY: agent_env.ANTHROPIC_API_KEY, LLM_MODEL: agent_env.LLM_MODEL }), {
+    kind: "ok", value: { kind: "agent", ANTHROPIC_API_KEY: agent_env.ANTHROPIC_API_KEY, LLM_MODEL: agent_env.LLM_MODEL },
+  });
+  assert.deepEqual(parse_role_config("reconciler", core_env), {
+    kind: "ok", value: { kind: "reconciler", ...shared_exchange_env },
+  });
+});
+
+test("independent role processes receive only the allowlisted environment", () => {
+  const source = {
+    ...full_env, NODE_OPTIONS: "--synthetic-denied-option", UNRELATED_SECRET: "synthetic-unrelated",
+    __CF_USER_TEXT_ENCODING: "synthetic-parent-value",
+  };
+  const config_url = JSON.stringify(new URL("../../src/bootstrap/config.ts", import.meta.url).href);
+  const roles: readonly Role[] = ["core", "agent", "reconciler"];
+  for (const role of roles) {
+    const env = build_role_env(role, source);
+    assert.deepEqual(env, env_by_role[role]);
+    const child = spawnSync(process.execPath, [
+      "--import", import.meta.resolve("tsx"), "--input-type=module", "--eval",
+      `import { readFileSync } from "node:fs";
+       import { isDeepStrictEqual } from "node:util";
+       import { parse_role_config } from ${config_url};
+       const [, role] = process.argv;
+       const env = { ...process.env };
+       if (process.platform === "darwin" && env.__CF_USER_TEXT_ENCODING !== "synthetic-parent-value") {
+         delete env.__CF_USER_TEXT_ENCODING;
+       }
+       const expected_env = JSON.parse(readFileSync(0, "utf8"));
+       const config = parse_role_config(role, env);
+       const env_matches = isDeepStrictEqual(env, expected_env);
+       const config_matches = config.kind === "ok" && (role === "core"
+         ? config.value.kind === role : isDeepStrictEqual(config.value, { kind: role, ...expected_env }));
+       process.stdout.write(JSON.stringify({ env_matches, config_matches }));`, role,
+    ], {
+      env: { ...env, NODE_V8_COVERAGE: undefined },
+      input: JSON.stringify(env_by_role[role]),
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(child.stdout, JSON.stringify({ env_matches: true, config_matches: true }), role);
+  }
+});
+
+const probe_roles: readonly Role[] = ["agent", "reconciler"];
+const launcher_env = {
+  ...full_env,
+  UNRELATED_SECRET: "synthetic-unrelated",
+  __CF_USER_TEXT_ENCODING: "synthetic-parent-value",
+};
+
+function create_assembled_project_for_tests(t: TestContext, roles: readonly Role[] = probe_roles): string {
+  const project = create_bootstrap_directory_for_tests(t);
+  const bootstrap = join(project, "src/bootstrap");
+  copyFileSync(fileURLToPath(new URL("../../package.json", import.meta.url)), join(project, "package.json"));
+  symlinkSync(fileURLToPath(new URL("../../node_modules", import.meta.url)), join(project, "node_modules"), "dir");
+  cpSync(fileURLToPath(new URL("../../src/bootstrap", import.meta.url)), bootstrap, { recursive: true });
+  writeFileSync(join(bootstrap, "assembled.ts"), `export const assembled_roles = new Set(${JSON.stringify(roles)});`);
+  for (const role of roles) {
+    writeFileSync(join(bootstrap, `${role}.ts`), `
+      import { isDeepStrictEqual } from "node:util";
+      export function start_${role}() {
+        const env = { ...process.env };
+        if (process.platform === "darwin" && env.__CF_USER_TEXT_ENCODING !== "synthetic-parent-value") {
+          delete env.__CF_USER_TEXT_ENCODING;
+        }
+        const expected = ${JSON.stringify(env_by_role[role])};
+        const argv = [...process.execArgv, ...process.argv];
+        const config_values = ${JSON.stringify(Object.values(launcher_env))};
+        process.stdout.write("role " + JSON.stringify({
+          role: ${JSON.stringify(role)}, parent: process.ppid,
+          allowed_env: isDeepStrictEqual(env, expected),
+          clean_argv: !config_values.some(value => argv.some(arg => arg.includes(value))),
+        }) + "\\n");
+      }
+    `);
+  }
+  return project;
+}
+
+function run_assembled_project_for_tests(project: string, command: string, args: string[], env: NodeJS.ProcessEnv = launcher_env) {
+  const probe = `
+    import { resolve } from "node:path";
+    const entry = process.argv[1] && resolve(process.argv[1]);
+    if (entry === ${JSON.stringify(join(project, "src/bootstrap/main.ts"))}) {
+      const keys = ${JSON.stringify(Object.keys(env))};
+      process.stdout.write("dispatcher " + JSON.stringify({
+        pid: process.pid,
+        source_env: keys.every(key => Object.hasOwn(process.env, key)),
+      }) + "\\n");
+    }
+    if (entry === ${JSON.stringify(join(project, "src/bootstrap/role-process.ts"))}) {
+      throw new Error("role inherited the dispatcher preload");
+    }
+  `;
+  return spawnSync(command, args, {
+    cwd: project,
+    env: { PATH: process.env.PATH, ...env, NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(probe)}` },
+    encoding: "utf8",
+    timeout: 10000,
+  });
+}
+
+for (const role of probe_roles) {
+  test(`pnpm start:${role} gives the downstream role only its own environment`, (t) => {
+    const project = create_assembled_project_for_tests(t);
+    const result = run_assembled_project_for_tests(project, "pnpm", [`start:${role}`]);
+    assert.ifError(result.error);
+    const dispatcher = /^dispatcher {"pid":(\d+),"source_env":true}$/m.exec(result.stdout);
+    assert.ok(dispatcher, "the trusted dispatcher should see the full synthetic environment");
+    const expected = { role, parent: Number(dispatcher[1]), allowed_env: true, clean_argv: true };
+    assert.ok(result.stdout.split("\n").includes(`role ${JSON.stringify(expected)}`),
+      `expected an isolated ${role} child of the dispatcher\n${result.stdout}${result.stderr}`);
+    assert.equal(result.status, 0, result.stderr);
+  });
+}
+
+test("the dispatcher keeps ambient Node coverage out of all role processes", (t) => {
+  const roles: readonly Role[] = ["core", "agent", "reconciler"];
+  const project = create_assembled_project_for_tests(t, roles);
+  const coverage_dir = join(project, "coverage");
+  const result = run_assembled_project_for_tests(project, process.execPath, [
+    "--import", "tsx", "src/bootstrap/main.ts", `--roles=${roles.join(",")}`,
+  ], { ...launcher_env, NODE_V8_COVERAGE: coverage_dir });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  const dispatcher = /^dispatcher {"pid":(\d+),"source_env":true}$/m.exec(result.stdout);
+  assert.ok(dispatcher, "the dispatcher should see the full environment, including coverage");
+
+  const covered_scripts = readdirSync(coverage_dir).flatMap((file) => {
+    const report: { result: { url: string }[] } = JSON.parse(readFileSync(join(coverage_dir, file), "utf8"));
+    return report.result.map(({ url }) => url);
+  });
+  assert.ok(covered_scripts.some((url) => url.endsWith("/src/bootstrap/main.ts")),
+    "the dispatcher should write a coverage report");
+  const role_reports = covered_scripts.filter((url) => url.endsWith("/src/bootstrap/role-process.ts"));
+  assert.equal(role_reports.length, 0, "role processes should write no coverage reports");
+
+  for (const role of roles) {
+    const expected = { role, parent: Number(dispatcher[1]), allowed_env: true, clean_argv: true };
+    assert.ok(result.stdout.split("\n").includes(`role ${JSON.stringify(expected)}`),
+      `expected an isolated ${role} child of the dispatcher\n${result.stdout}${result.stderr}`);
+  }
+});
+
+test("pnpm dev rejects the whole selection before spawning roles if a later role fails preflight", (t) => {
+  const project = create_assembled_project_for_tests(t);
+  const cases: readonly [string, NodeJS.ProcessEnv, string][] = [
+    ["agent,core", launcher_env, "bootstrap not implemented: agent,core"],
+    ["agent,reconciler", { ...launcher_env, RECONCILER_BACKPACK_API_SECRET: "" },
+      "reconciler: RECONCILER_BACKPACK_API_SECRET: missing configuration"],
+  ];
+  for (const [selection, env, error] of cases) {
+    const result = run_assembled_project_for_tests(project, "pnpm", ["dev", `--roles=${selection}`], env);
+    assert.ifError(result.error);
+    assert.equal(result.status, 1);
+    assert.ok(result.stderr.split("\n").includes(error), result.stderr);
+    assert.doesNotMatch(result.stdout, /^role /m);
+  }
+});
+
+test("CLI redacts invalid arguments and rejects missing config before opening SQLite or the network", (t) => {
+  const directory = create_bootstrap_directory_for_tests(t);
+  const cases: readonly [string, NodeJS.ProcessEnv, string][] = [
+    ["--roles=agent,synthetic-private-argument", full_env, "roles: expected a list of known roles"],
+    ["--roles=agent,core", { API_AUTH_TOKEN: core_env.API_AUTH_TOKEN }, "agent: ANTHROPIC_API_KEY: missing configuration"],
+    ["--roles=core,agent", { ...agent_env, TELEGRAM_BOT_TOKEN: core_env.TELEGRAM_BOT_TOKEN },
+      "core: TELEGRAM_ALLOWED_USER_IDS: missing configuration"],
+    ["--roles=core,agent", { ...core_env, ANTHROPIC_BASE_URL: "file:///synthetic-private-url" },
+      "agent: ANTHROPIC_API_KEY: missing configuration"],
+    ["--roles=agent", { ...agent_env, ANTHROPIC_BASE_URL: "file:///synthetic-private-url" },
+      "agent: ANTHROPIC_BASE_URL: invalid configuration"],
+    ["--roles=reconciler", { ...core_env, RECONCILER_BACKPACK_API_SECRET: reconciler_env.RECONCILER_BACKPACK_API_SECRET },
+      "reconciler: RECONCILER_BACKPACK_API_KEY: missing configuration"],
+  ];
+  for (const [arg, env, error] of cases) {
+    const child = run_bootstrap_for_tests([arg], directory, env);
+    assert.ifError(child.error);
+    assert.equal(child.status, 1);
+    assert.equal(child.stdout, "");
+    assert.equal(child.stderr, `${error}\n`);
     assert.deepEqual(readdirSync(directory), []);
   }
 });

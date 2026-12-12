@@ -1,19 +1,29 @@
 import { z } from "zod";
+import type { NonEmpty, ParseError, Result } from "../contracts/protocols.js";
 
-const roles_schema = z.array(z.enum(["core", "agent", "reconciler"]))
-  .nonempty()
-  .refine((roles) => new Set(roles).size === roles.length, "Duplicate roles are not allowed");
+const role_schema = z.enum(["core", "agent", "reconciler"]);
+const roles_schema = z.tuple([role_schema], role_schema);
 
-const options_schema = z.union([
-  z.tuple([z.literal("--help")]).transform(() => ({ kind: "help" as const })),
-  z.tuple([z.string().startsWith("--roles=")])
-    .transform(([argument]) => argument.slice("--roles=".length).split(","))
-    .pipe(roles_schema)
-    .transform((roles) => ({ kind: "roles" as const, roles })),
-]);
+export type Role = z.infer<typeof role_schema>;
+export type BootstrapOptions = Readonly<{ kind: "help" }>
+  | Readonly<{ kind: "roles"; roles: NonEmpty<Role> }>;
 
-export type BootstrapOptions = z.infer<typeof options_schema>;
+export function parse_bootstrap_options(args: readonly string[]): Result<BootstrapOptions, ParseError> {
+  const [argument] = args;
+  if (args.length !== 1 || argument === undefined) {
+    return { kind: "error", error: { path: [], reason: "expected --help or --roles" } };
+  }
+  if (argument === "--help") return { kind: "ok", value: { kind: "help" } };
+  if (!argument.startsWith("--roles=")) {
+    return { kind: "error", error: { path: ["roles"], reason: "expected --roles" } };
+  }
 
-export function parse_bootstrap_options(args: readonly string[]): BootstrapOptions {
-  return options_schema.parse(args);
+  const parsed = roles_schema.safeParse(argument.slice("--roles=".length).split(","));
+  if (!parsed.success) {
+    return { kind: "error", error: { path: ["roles"], reason: "expected a list of known roles" } };
+  }
+  if (new Set(parsed.data).size !== parsed.data.length) {
+    return { kind: "error", error: { path: ["roles"], reason: "duplicate roles" } };
+  }
+  return { kind: "ok", value: { kind: "roles", roles: parsed.data } };
 }
