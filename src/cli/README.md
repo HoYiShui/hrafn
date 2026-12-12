@@ -6,6 +6,7 @@ Run these commands from the repository root.
 mise exec -- pnpm --silent hrafn --help
 mise exec -- pnpm --silent hrafn inspect --db ./fixture.sqlite
 mise exec -- pnpm --silent hrafn inspect --db ./fixture.sqlite --scope general-scope --limit 5
+mise exec -- pnpm --silent hrafn inspect --execution --db ./fixture.sqlite
 ```
 
 ## Send and recover a loopback receipt
@@ -62,6 +63,21 @@ For a long history, use `session <session_ref> --limit 50` and pass each `next_c
 `inspect` reads an existing Hrafn SQLite database. It requires database `PRAGMA user_version` 1. `--scope` selects an exact ConversationScope ID. `--limit` selects 1 to 100 recent rows per table and defaults to 20. Counts cover all matching rows.
 
 Success prints one JSON object to stdout. It includes status counts and recent diagnostics for Inbox, AgentRun, Job, and Outbox. The output uses allowlisted status, kind, and operation labels, plus counters and timestamps. It omits row IDs, scope IDs, message bodies, account and channel identifiers, and credentials.
+
+Add `--execution` to include an `execution` object in the same snapshot. It contains only counts under fixed keys.
+
+| Key | Counts |
+| --- | --- |
+| `jobs.submit_order`, `jobs.reconcile_order` | Total jobs and counts for `queued`, `running`, `succeeded`, `cancelled`, and `dead_letter` |
+| `order_attempts` | Total attempts and counts for `prepared`, `running`, `succeeded`, `failed`, and `response_lost` |
+| `order_attempts.unknown` | Attempts in `response_lost` or with a reconciliation outcome of `unknown`. Each matching attempt counts once. |
+| `order_attempts.manual_review_requested` | Attempts with a recorded manual review request |
+| `orders` | Total orders and counts for `unknown`, `open`, `partially_filled`, `filled`, `cancelled`, `rejected`, and `expired` |
+| `fills.total` | Stored fill rows, counted independently of job, attempt, and order states |
+
+With `--scope`, jobs match the exact ConversationScope ID. Attempts match the Session that owns the scope. Orders and fills each match their own stored origin Session. General has zero execution counts. Omit `--scope` to count across the whole database, including unattributed orders and fills. `--limit` applies to recent diagnostics only.
+
+`--execution` reads aggregate counts from the private snapshot and reuses the same exit codes. It runs with the trading services offline.
 
 `inspect` copies the main file and any WAL from read-only file descriptors. SQLite recovers the WAL and runs the read transaction in a private temporary directory. The command needs temporary disk space for the copy and SQLite's sidecars. It removes the directory on success and handled errors. Abrupt termination can leave a private `hrafn-inspect-*` directory in the system temporary directory.
 

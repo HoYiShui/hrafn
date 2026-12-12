@@ -10,6 +10,7 @@ export interface InspectOptions {
   db: string;
   scope?: string;
   limit: number;
+  execution?: boolean;
 }
 
 type Query = {
@@ -92,20 +93,51 @@ const outbox = {
     COUNT(*) FILTER (WHERE status = 'sending' AND lease_expires_at <= ${check_time}) AS expired_leases`,
 } satisfies Query;
 
+function count_statuses(states: readonly string[], column = "status") {
+  return states.map((state) => `COUNT(*) FILTER (WHERE ${column} = '${state}') AS ${state}`).join(", ");
+}
+
 function read_diagnostics(db: DatabaseSync, options: InspectOptions, query: Query) {
   const scope_params = options.scope === undefined ? [] : [options.scope];
   const where = options.scope === undefined ? "" : "WHERE scope_id = ?";
   const state_column = query.state_column ?? "status";
-  const counts = query.states.map((state) => `COUNT(*) FILTER (WHERE ${state_column} = '${state}') AS ${state}`);
+  const counts = count_statuses(query.states, state_column);
   const labels = Object.entries({ [state_column]: query.states, ...query.labels }).map(([column, values]) =>
     `CASE ${column} COLLATE BINARY ${values.map((value) => `WHEN '${value}' THEN '${value}'`).join(" ")} END AS ${column}`,
   );
   const numbers = Object.entries(query.numbers).map(([label, column]) => `CAST(${column} AS INTEGER) AS ${label}`);
   return {
-    counts: db.prepare(`SELECT COUNT(*) AS total, ${counts.join(", ")}${query.health ?? ""} FROM main.${query.table} ${where}`)
+    counts: db.prepare(`SELECT COUNT(*) AS total, ${counts}${query.health ?? ""} FROM main.${query.table} ${where}`)
       .get(...scope_params),
     recent: db.prepare(`SELECT ${[...labels, ...numbers].join(", ")} FROM main.${query.table}
       ${where} ORDER BY ${query.order} LIMIT ?`).all(...scope_params, options.limit),
+  };
+}
+
+const execution_tables = ["order_attempts", "orders", "fills"];
+const attempt_statuses = ["prepared", "running", "succeeded", "failed", "response_lost"];
+const order_statuses = ["unknown", "open", "partially_filled", "filled", "cancelled", "rejected", "expired"];
+
+function read_execution_counts(db: DatabaseSync, scope: string | undefined) {
+  const scope_params = scope === undefined ? [] : [scope];
+  const job_scope = scope === undefined ? "" : "AND scope_id = ?";
+  const session = "(SELECT session_id FROM main.conversation_scopes WHERE id = ?)";
+  const attempt_scope = scope === undefined ? "" : `WHERE session_id = ${session}`;
+  const fact_scope = scope === undefined ? "" : `WHERE origin_session_id = ${session}`;
+  const count_jobs = db.prepare(`SELECT COUNT(*) AS total, ${count_statuses(jobs.states)}
+    FROM main.jobs WHERE kind = ? ${job_scope}`);
+  return {
+    jobs: {
+      submit_order: count_jobs.get("submit_order", ...scope_params),
+      reconcile_order: count_jobs.get("reconcile_order", ...scope_params),
+    },
+    order_attempts: db.prepare(`SELECT COUNT(*) AS total, ${count_statuses(attempt_statuses)},
+      COUNT(*) FILTER (WHERE status = 'response_lost' OR reconciliation_outcome = 'unknown') AS unknown,
+      COUNT(*) FILTER (WHERE manual_review_requested_at IS NOT NULL) AS manual_review_requested
+      FROM main.order_attempts ${attempt_scope}`).get(...scope_params),
+    orders: db.prepare(`SELECT COUNT(*) AS total, ${count_statuses(order_statuses)} FROM main.orders ${fact_scope}`)
+      .get(...scope_params),
+    fills: db.prepare(`SELECT COUNT(*) AS total FROM main.fills ${fact_scope}`).get(...scope_params),
   };
 }
 
@@ -197,6 +229,7 @@ function copy_snapshot_file(path: string, status: BigIntStats, destination: stri
 function read_database_snapshot(db: DatabaseSync, options: InspectOptions) {
   const tables = db.prepare("SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'table' AND strict = 1").all();
   const required_tables = ["conversation_scopes", inbox.table, runs.table, jobs.table, outbox.table];
+  if (options.execution) required_tables.push(...execution_tables);
   if (!required_tables.every((name) => tables.some((table) => table.name === name))) {
     return { kind: "database_unavailable" } as const;
   }
@@ -216,6 +249,7 @@ function read_database_snapshot(db: DatabaseSync, options: InspectOptions) {
     runs: read_diagnostics(db, options, runs),
     jobs: read_diagnostics(db, options, jobs),
     outbox: read_diagnostics(db, options, outbox),
+    ...(options.execution ? { execution: read_execution_counts(db, options.scope) } : {}),
   };
   return { kind: "ok", report } as const;
 }
