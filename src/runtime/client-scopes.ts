@@ -38,11 +38,10 @@ export const client_scope_operations = {
       FROM inbox_events WHERE scope_id=? AND source=? AND principal_json=? AND kind='user_message'
       AND json_extract(payload_json,'$.target')=? AND json_extract(payload_json,'$.message_id')=?`)
       .get(scope_ref, source, JSON.stringify(principal), target_json, reply.message_id))) return null;
-    // Keep the original payload for redeliveries accepted before native message IDs were retained.
-    const legacy = message_id && db.prepare(`SELECT 1 FROM inbox_events WHERE source=? AND source_event_id=?
+    const redelivered_without_native_id = message_id && db.prepare(`SELECT 1 FROM inbox_events WHERE source=? AND source_event_id=?
       AND json_type(payload_json,'$.message_id') IS NULL`).get(source, source_event_id);
     const result = ingress_operations.record_inbound_event.run(db, { authorization, received_at, event: {
-      source_event_id, kind: "user_message", payload_json: JSON.stringify({ text, target, reply_to, message_id: legacy ? undefined : message_id }),
+      source_event_id, kind: "user_message", payload_json: JSON.stringify({ text, target, reply_to, message_id: redelivered_without_native_id ? undefined : message_id }),
     } });
     if (result.kind !== "accepted") return result;
     const pending = db.prepare(`SELECT 1 FROM inbox_events WHERE id=? AND semantic_status='pending' AND run_id IS NULL`)
