@@ -12,6 +12,8 @@ Inspect an existing Hrafn SQLite database. Prints redacted JSON.
   --limit <n>    Recent rows per table (1-${max_limit}, default ${default_limit})
   --help         Show this help
 
+  pnpm --silent hrafn mark-at <as_of_ms> < replay.json   Read completed Backpack Mark bars offline
+
 ${Object.values(api_usage).map((usage) => `  pnpm --silent hrafn ${usage}`).join("\n")}
 
 ${api_help}
@@ -59,6 +61,23 @@ async function run_cli(args: string[]): Promise<number> {
     (command === "inspect" && flags.length === 1 && flags[0] === "--help")) {
     process.stdout.write(help);
     return 0;
+  }
+  if (command === "mark-at") {
+    const [cutoff] = flags;
+    if (flags.length !== 1 || !cutoff || !/^[1-9]\d{12}$/.test(cutoff) || process.stdin.isTTY) return write_error("invalid_arguments");
+    try {
+      const { get_mark_facts_at } = await import("../context/mark.js");
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for await (const chunk of process.stdin) {
+        size += chunk.length;
+        if (size > 2 * 1024 * 1024) return write_error("invalid_arguments");
+        chunks.push(chunk);
+      }
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
+      process.stdout.write(`${JSON.stringify(get_mark_facts_at(text, Number(cutoff)))}\n`);
+      return 0;
+    } catch { return write_error("invalid_arguments"); }
   }
   const api_command = api_commands.safeParse(command);
   if (api_command.success) {
