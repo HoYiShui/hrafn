@@ -1,5 +1,7 @@
 import { z } from "zod";
+import { step_operations } from "../agent/loop.js";
 import { ingress_operations } from "../runtime/ingress.js";
+import { run_operations } from "../runtime/run_lifecycle.js";
 import { get_database_info } from "./db-connection.js";
 import { define_operation, type DbOperations } from "./db-operation.js";
 
@@ -8,4 +10,6 @@ export { define_operation, type DbOperation, type DbOperations } from "./db-oper
 export const database_operations = {
   get_database_info: define_operation("read", z.undefined(), get_database_info),
   ...ingress_operations,
+  ...run_operations,
+  ...step_operations,
 } satisfies DbOperations;
