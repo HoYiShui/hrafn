@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test, type TestContext } from "node:test";
@@ -221,7 +221,12 @@ test("independent role processes receive only the allowlisted environment", () =
        const config_matches = config.kind === "ok" && (role === "core"
          ? config.value.kind === role : isDeepStrictEqual(config.value, { kind: role, ...expected_env }));
        process.stdout.write(JSON.stringify({ env_matches, config_matches }));`, role,
-    ], { env, input: JSON.stringify(env_by_role[role]), encoding: "utf8", timeout: 5000 });
+    ], {
+      env: { ...env, NODE_V8_COVERAGE: undefined },
+      input: JSON.stringify(env_by_role[role]),
+      encoding: "utf8",
+      timeout: 5000,
+    });
     assert.ifError(child.error);
     assert.equal(child.status, 0, child.stderr);
     assert.equal(child.stdout, JSON.stringify({ env_matches: true, config_matches: true }), role);
@@ -235,14 +240,14 @@ const launcher_env = {
   __CF_USER_TEXT_ENCODING: "synthetic-parent-value",
 };
 
-function create_assembled_project_for_tests(t: TestContext): string {
+function create_assembled_project_for_tests(t: TestContext, roles: readonly Role[] = probe_roles): string {
   const project = create_bootstrap_directory_for_tests(t);
   const bootstrap = join(project, "src/bootstrap");
   copyFileSync(fileURLToPath(new URL("../../package.json", import.meta.url)), join(project, "package.json"));
   symlinkSync(fileURLToPath(new URL("../../node_modules", import.meta.url)), join(project, "node_modules"), "dir");
   cpSync(fileURLToPath(new URL("../../src/bootstrap", import.meta.url)), bootstrap, { recursive: true });
-  writeFileSync(join(bootstrap, "assembled.ts"), `export const assembled_roles = new Set(${JSON.stringify(probe_roles)});`);
-  for (const role of probe_roles) {
+  writeFileSync(join(bootstrap, "assembled.ts"), `export const assembled_roles = new Set(${JSON.stringify(roles)});`);
+  for (const role of roles) {
     writeFileSync(join(bootstrap, `${role}.ts`), `
       import { isDeepStrictEqual } from "node:util";
       export function start_${role}() {
@@ -300,6 +305,34 @@ for (const role of probe_roles) {
     assert.equal(result.status, 0, result.stderr);
   });
 }
+
+test("pnpm dev keeps ambient Node coverage in the dispatcher and out of all role processes", (t) => {
+  const roles: readonly Role[] = ["core", "agent", "reconciler"];
+  const project = create_assembled_project_for_tests(t, roles);
+  const coverage_dir = join(project, "coverage");
+  const result = run_pnpm_bootstrap_for_tests(project, ["dev", `--roles=${roles.join(",")}`], {
+    ...launcher_env, NODE_V8_COVERAGE: coverage_dir,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  const dispatcher = /^dispatcher {"pid":(\d+),"source_env":true}$/m.exec(result.stdout);
+  assert.ok(dispatcher, "the dispatcher should see the full environment, including coverage");
+
+  const covered_scripts = readdirSync(coverage_dir).flatMap((file) => {
+    const report: { result: { url: string }[] } = JSON.parse(readFileSync(join(coverage_dir, file), "utf8"));
+    return report.result.map(({ url }) => url);
+  });
+  assert.ok(covered_scripts.some((url) => url.endsWith("/src/bootstrap/main.ts")),
+    "the dispatcher should write a coverage report");
+  const role_reports = covered_scripts.filter((url) => url.endsWith("/src/bootstrap/role-process.ts"));
+  assert.equal(role_reports.length, 0, "role processes should write no coverage reports");
+
+  for (const role of roles) {
+    const expected = { role, parent: Number(dispatcher[1]), allowed_env: true, clean_argv: true };
+    assert.ok(result.stdout.split("\n").includes(`role ${JSON.stringify(expected)}`),
+      `expected an isolated ${role} child of the dispatcher\n${result.stdout}${result.stderr}`);
+  }
+});
 
 test("pnpm dev rejects the whole selection before spawning roles if a later role fails preflight", (t) => {
   const project = create_assembled_project_for_tests(t);

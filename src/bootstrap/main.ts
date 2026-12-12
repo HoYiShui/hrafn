@@ -32,7 +32,8 @@ function start_role_processes(roles: readonly Role[], source: Readonly<NodeJS.Pr
   const loader = import.meta.resolve("tsx");
   const children = roles.map((role) => {
     const child = spawn(process.execPath, ["--import", loader, entry, `--roles=${role}`], {
-      env: build_role_env(role, source),
+      // Node copies parent coverage into a spawn environment unless it has this own key.
+      env: { ...build_role_env(role, source), NODE_V8_COVERAGE: undefined },
       shell: false,
       stdio: "inherit",
     });
