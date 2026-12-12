@@ -5,6 +5,7 @@ import { refuse_session_command, type SessionInput, type SessionResult } from ".
 import { instant, mark_scope, mark_signal, observation, type ObservationDraft, type WatchCommand } from "../contracts/watch.js";
 import { finish_idle_session_driver } from "../runtime/ingress.js";
 import { define_operation } from "../store/db-operation.js";
+import { timer_target_is_deferred } from "./timer.js";
 
 const current_version = `EXISTS (SELECT 1 FROM trading_sessions s
   JOIN system_versions v ON v.system_id=s.system_id AND v.id=w.pinned_version_id
@@ -23,9 +24,10 @@ const current_scope = `EXISTS (SELECT 1 FROM trading_sessions s
       OR (json_extract(w.scope_json,'$.kind')='episodes' AND json_extract(w.scope_json,'$.episode_refs[0]')=e.id))
     AND (w.kind='observation' OR EXISTS (SELECT 1 FROM proposal_items i
       JOIN proposal_decisions d ON d.id=i.approval_decision_id AND d.action='approve' AND d.outcome='accepted'
-      JOIN proposals p ON p.id=json_extract(w.intent_json,'$.proposal_ref') AND p.session_id=s.id AND p.status='deferred'
+      JOIN proposals p ON p.id=json_extract(w.intent_json,'$.proposal_ref') AND p.session_id=s.id
       WHERE i.id=w.approval_item_id AND i.kind='discussion_timer' AND i.status='completed'
-        AND i.intent_json=w.intent_json AND (w.status='completed' OR w.next_due_at=json_extract(i.intent_json,'$.due_at_ms')))))`;
+        AND i.intent_json=w.intent_json AND ${timer_target_is_deferred}
+        AND (w.status='completed' OR w.next_due_at=json_extract(i.intent_json,'$.due_at_ms')))))`;
 
 export const invalidation_reason = `CASE WHEN NOT ${current_scope} THEN 'scope_exited'
   WHEN NOT ${current_version} THEN 'version_obsolete' END`;

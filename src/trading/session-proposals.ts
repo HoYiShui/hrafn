@@ -4,8 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { binding_account, demo_account, refuse_session_command, session_confirmation, system_content,
   type SessionConfirmation, type SessionDraft, type SessionInput, type SessionResult } from "../contracts/session.js";
-import { timer_intent } from "../contracts/watch.js";
-import { can_schedule_discussion, discussion_time, schedule_discussion } from "../watch/timer.js";
+import { build_discussion_intent, can_schedule_discussion, discussion_time, schedule_discussion, stored_timer_intent } from "../watch/timer.js";
 import { get_text_barrier } from "../runtime/session-text.js";
 import { get_proposal_view, record_proposal_decision, seal_proposal_view } from "./proposal-views.js";
 import { apply_binding_decision, binding_intent, get_binding_refusal, get_binding_snapshot, has_binding_account } from "./bindings.js";
@@ -48,12 +47,14 @@ export function present_session_proposal(db: DatabaseSync, input: SessionInput, 
       lines.push(`本次判断　${judgment}`, `资金　${capital}`, `风险　${risk}`);
     }
   } else if (draft.kind === "discussion_timer") {
-    const { kind, ...intent } = draft;
-    if (!can_schedule_discussion(db, input, intent)) {
+    const { kind, ...args } = draft;
+    const intent = build_discussion_intent(db, input, args);
+    if (!intent) {
       return refuse_session_command("invalid_timer", "请选择本会话仍暂缓的提案和未来时刻，已有复议请先取消。");
     }
-    items.push({ kind, intent: { ...intent, system_version_ref: version_ref } });
-    lines.push(`复议暂缓提案 ${intent.proposal_ref}，仅重开讨论。`, intent.purpose, discussion_time(intent));
+    items.push({ kind, intent });
+    lines.push(`复议暂缓提案 ${intent.proposal_ref}，仅重开讨论。`,
+      `暂缓项 ${intent.deferred_items.map(item => item.item_ref).join(", ")}`, intent.purpose, discussion_time(intent));
   } else {
     const account = draft.kind === "account_bind" ? draft.account_ref : db.prepare(`SELECT account_id FROM account_bindings
       WHERE session_id=? AND id=? AND status='active'`).get(session_ref, draft.binding_ref)?.account_id;
@@ -128,8 +129,8 @@ function evaluate_decision(db: DatabaseSync, input: SessionInput, items: Member[
   const item = items[0];
   if (!item) throw new Error("Missing proposal item");
   if (command.kind === "record_timer_confirmation") {
-    const intent = timer_intent.extend({ system_version_ref: z.uuid() }).parse(JSON.parse(item.intent_json));
-    if (intent.system_version_ref !== input.version_ref || !can_schedule_discussion(db, input, intent)) {
+    const intent = stored_timer_intent.parse(JSON.parse(item.intent_json));
+    if (!can_schedule_discussion(db, input, intent)) {
       return refuse_session_command("invalid_timer", "时刻、系统版本或暂缓状态已变化，请重新展示。");
     }
     const watch_ref = randomUUID();
