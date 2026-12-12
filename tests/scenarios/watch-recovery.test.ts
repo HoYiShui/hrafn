@@ -1,0 +1,84 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { z } from "zod";
+import { outbox_operations } from "../../src/delivery/outbox-store.js";
+import { watch_operations } from "../../src/watch/events.js";
+import { wait_for_for_tests } from "./core-fixture.js";
+import { user_id } from "./telegram-fixture.js";
+import { watch_topic_for_tests } from "./watch-fixture.js";
+
+const mark = { kind: "mark_replay", signal: "btc_hour_reclaim_previous_utc_day_low" };
+const live = "SELECT count(*) n FROM jobs WHERE kind='session_driver' AND status IN ('queued','running')";
+
+test("late delivery cannot use a previous review generation or send it after recovery", async t => {
+  const { core, db, register, f, tg } = await watch_topic_for_tests(t);
+  const due_at_ms = Date.now() + 60_000;
+  await register({ purpose: "周期", condition: "前低", trigger: { kind: "review", due_at_ms, interval_ms: 60_000 } });
+  await wait_for_for_tests(() => db.prepare("SELECT status FROM watches").get()?.status === "active");
+  core.child.kill("SIGTERM");
+  await core.finished;
+  using writer = new DatabaseSync(f.db);
+  t.mock.timers.enable({ apis: ["Date"], now: due_at_ms });
+  watch_operations.advance_watches.run(writer, undefined);
+  const owner = randomUUID();
+  const previous = outbox_operations.claim_outbox_message.run(writer, { owner, now: Date.now() });
+  assert.ok(previous);
+  const source = z.string().parse(db.prepare("SELECT source FROM inbox_events WHERE seq=1").get()?.source);
+  const claim = { owner, source, users: [String(user_id)], id: previous.id, claim_generation: previous.claim_generation };
+  assert.equal(outbox_operations.is_outbox_claim_current.run(writer, claim), true);
+  t.mock.timers.tick(60_000);
+  watch_operations.advance_watches.run(writer, undefined);
+  assert.equal(db.prepare("SELECT trigger_generation FROM watches").get()?.trigger_generation, 2);
+  assert.equal(outbox_operations.is_outbox_claim_current.run(writer, claim), false);
+  assert.equal(db.prepare("SELECT count(*) n FROM inbox_events WHERE semantic_status='pending'").get()?.n, 1);
+  outbox_operations.record_outbox_outcome.run(writer, { ...claim, now: Date.now(), outcome: { kind: "deferred" } });
+  t.mock.timers.reset();
+  writer.prepare("UPDATE outbox_messages SET next_attempt_at=? WHERE status='queued'").run(Date.now());
+  await f.start(tg.env);
+  await wait_for_for_tests(() => db.prepare("SELECT count(*) n FROM outbox_messages WHERE status='sent' AND dedupe_key LIKE 'follow:%'").get()?.n === 1);
+  await wait_for_for_tests(() => db.prepare("SELECT status FROM outbox_messages WHERE id=?").get(previous.id)?.status === "cancelled");
+  const sent = [...tg.messages.values()].filter(row => String(row.text).includes("计划复查"));
+  assert.equal(sent.length, 1);
+  assert.ok(String(sent[0]?.text).includes(new Date(due_at_ms + 60_000).toISOString()));
+});
+
+test("only the final cancellation or replacement retires the shared wake-up", async t => {
+  const { db, register, post, draft } = await watch_topic_for_tests(t);
+  const trigger = { kind: "review", due_at_ms: Date.now() + 650, interval_ms: 60_000 };
+  const first = await register({ purpose: "复查甲", condition: "甲", trigger });
+  const second = await register({ purpose: "复查乙", condition: "乙", trigger });
+  await wait_for_for_tests(() => db.prepare("SELECT count(*) n FROM inbox_events WHERE kind='watch'").get()?.n === 2);
+  const args = { kind: "observation", watch_ref: first, expected_revision: 3, reason: "到期后取消" };
+  assert.equal((await post({ kind: "cancel_watch", args })).state, "cancelled");
+  assert.equal(db.prepare(live).get()?.n, 1);
+  assert.equal((await post({ kind: "replace_watch", args: { ...args, watch_ref: second,
+    draft: { ...draft, purpose: "换回放", trigger: mark } } })).state, "registered");
+  assert.equal(db.prepare("SELECT count(*) n FROM inbox_events WHERE semantic_status='pending'").get()?.n, 0);
+  assert.equal(db.prepare(live).get()?.n, 0);
+});
+
+test("pending and active legacy text conditions expire without stopping valid registrations", async t => {
+  const { db, f, core, tg, register, draft, post } = await watch_topic_for_tests(t);
+  const ref = await register({ purpose: "已知条件", trigger: mark });
+  await wait_for_for_tests(() => db.prepare("SELECT status FROM watches").get()?.status === "active");
+  const scope = /BTC Mark 小时线下破并收回前一 UTC 日低点/u;
+  assert.match(String((await post({ kind: "register_watch", args: { kind: "existing", watch_ref: ref } })).text), scope);
+  assert.match(String((await post({ kind: "list_watches" })).text), scope);
+  core.child.kill("SIGTERM");
+  await core.finished;
+  using writer = new DatabaseSync(f.db);
+  const old = { ...draft, trigger: { kind: "mark_replay" }, condition: "只观察 ETH 清算", purpose: "旧观察" };
+  for (const status of ["pending", "active"]) {
+    writer.prepare(`INSERT INTO watches (id,session_id,system_id,pinned_version_id,kind,intent_json,scope_json,
+      registration_json,capability_status,status,schema_version,created_at)
+      SELECT ?,session_id,system_id,pinned_version_id,kind,?,scope_json,registration_json,capability_status,?,1,created_at
+      FROM watches WHERE id=?`).run(randomUUID(), JSON.stringify(old), status, ref);
+  }
+  await f.start(tg.env);
+  await wait_for_for_tests(() => db.prepare("SELECT count(*) n FROM watches WHERE status='cancelled'").get()?.n === 2);
+  const fresh = await register({ purpose: "注册仍可用", trigger: mark });
+  await wait_for_for_tests(() => db.prepare("SELECT status FROM watches WHERE id=?").get(fresh)?.status === "active");
+  assert.equal(db.prepare("SELECT count(*) n FROM inbox_events WHERE kind='watch'").get()?.n, 0);
+});

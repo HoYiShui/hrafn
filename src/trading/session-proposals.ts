@@ -5,7 +5,7 @@ import { z } from "zod";
 import { binding_account, demo_account, refuse_session_command, session_confirmation, system_content,
   type SessionConfirmation, type SessionDraft, type SessionInput, type SessionResult } from "../contracts/session.js";
 import { timer_intent } from "../contracts/watch.js";
-import { can_schedule_discussion, schedule_discussion } from "../watch/timer.js";
+import { can_schedule_discussion, discussion_time, schedule_discussion } from "../watch/timer.js";
 import { get_text_barrier } from "../runtime/session-text.js";
 import { apply_binding_decision, binding_intent, get_binding_refusal, get_binding_snapshot, has_binding_account } from "./bindings.js";
 
@@ -53,8 +53,7 @@ export function present_session_proposal(db: DatabaseSync, input: SessionInput, 
       return refuse_session_command("invalid_timer", "请选择本会话仍暂缓的提案和未来时刻，已有复议请先取消。");
     }
     items.push({ kind, intent: { ...intent, system_version_ref: version_ref } });
-    lines.push(`复议暂缓提案 ${intent.proposal_ref}，仅重开讨论。`, intent.purpose,
-      `${new Date(intent.due_at_ms).toISOString()}（${intent.time_zone} 当地时间 ${new Date(intent.due_at_ms).toLocaleString("zh-CN", { timeZone: intent.time_zone })}）`);
+    lines.push(`复议暂缓提案 ${intent.proposal_ref}，仅重开讨论。`, intent.purpose, discussion_time(intent));
   } else {
     const account = draft.kind === "account_bind" ? draft.account_ref : db.prepare(`SELECT account_id FROM account_bindings
       WHERE session_id=? AND id=? AND status='active'`).get(session_ref, draft.binding_ref)?.account_id;
@@ -140,7 +139,7 @@ function evaluate_decision(db: DatabaseSync, input: SessionInput, items: Member[
     }
     const watch_ref = randomUUID();
     return { state: "scheduled", decision_ref, watch_ref, revision: 1,
-      text: `已确认复议 ${watch_ref}，第 1 版。到期只重开讨论，不批准交易。` };
+      text: `已确认复议 ${watch_ref}，第 1 版。${discussion_time(intent)}。到期只重开讨论，不批准交易。` };
   }
   const account = binding_account.parse(item.account_id);
   const intent = binding_intent.parse(JSON.parse(item.intent_json));

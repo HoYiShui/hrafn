@@ -8,6 +8,7 @@ import { instant, observation } from "../contracts/watch.js";
 import { ensure_live_session_driver, event_ref } from "../runtime/ingress.js";
 import { define_operation } from "../store/db-operation.js";
 import { applicable, dismiss_stale_events } from "./lifecycle.js";
+import { discussion_time } from "./timer.js";
 
 export function enqueue_follow_up(db: DatabaseSync, session_ref: string, key: string, payload: object, text: string, now: number) {
   const scope = z.object({ scope_id: z.uuid(), route_json: z.string() }).parse(db.prepare(`SELECT c.id scope_id,s.route_json
@@ -39,6 +40,7 @@ export function trigger_watch(db: DatabaseSync, watch: Watch, now: number, text:
     status=?,finished_at=?,next_due_at=? WHERE id=? AND status='active' AND revision=? AND trigger_generation=? AND ${applicable}`)
     .run(done ? "completed" : "active", done ? now : null, done ? null : next.due, watch.id, watch.revision, generation - 1);
   if (changed.changes !== 1) throw new Error("Watch changed during trigger");
+  if (generation > 1) dismiss_stale_events(db, watch.id, now);
   return enqueue_follow_up(db, watch.session_id, `${watch.id}:${generation}`, { kind: watch.kind, watch_ref: watch.id,
     trigger_generation: generation, system_version_ref: watch.pinned_version_id, ...facts }, text, now);
 }
@@ -52,9 +54,9 @@ function trigger_due_watches(db: DatabaseSync, now: number) {
     const time = new Date(due_at_ms).toISOString();
     if (watch.kind === "discussion_timer") {
       const { proposal_ref, purpose, time_zone } = JSON.parse(watch.intent_json);
-      const local = new Date(due_at_ms).toLocaleString("zh-CN", { timeZone: time_zone, hourCycle: "h23" });
-      trigger_watch(db, watch, now, `复议到期 ${time}（${time_zone} 当地时间 ${local}）\n${purpose}\n原提案 ${proposal_ref} 仍暂缓。`,
-        { proposal_ref, due_at_ms }, { kind: "complete" });
+      const due = discussion_time({ due_at_ms, time_zone });
+      trigger_watch(db, watch, now, `复议到期 ${due}\n${purpose}\n原提案 ${proposal_ref} 仍暂缓。`,
+        { proposal_ref, due_at_ms, time_zone }, { kind: "complete" });
     } else {
       const { trigger, purpose, condition } = observation.parse(JSON.parse(watch.intent_json));
       if (trigger.kind !== "review") throw new Error("Expected scheduled observation");

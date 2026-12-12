@@ -169,8 +169,15 @@ test("core recovers an overdue timer and a review once without opening an order"
   const { db, post, draft, watch } = f;
   const proposal_ref = await defer_for_tests(post);
   const due_at_ms = Date.now() + 1200;
-  const display = await post({ kind: "discussion_timer", proposal_ref, time_zone: "UTC", due_at_ms, purpose: "复议原安排" });
+  const time_zone = "Asia/Shanghai";
+  const display = await post({ kind: "discussion_timer", proposal_ref, time_zone, due_at_ms, purpose: "复议原安排" });
   const timer = await post(z.looseObject({}).parse(display.approve));
+  const utc = new Date(due_at_ms).toISOString();
+  const local = new Date(due_at_ms).toLocaleString("zh-CN", { timeZone: time_zone, hourCycle: "h23" });
+  for (const text of [display.text, timer.text]) {
+    assert.ok(String(text).includes(utc));
+    assert.ok(String(text).includes(`${time_zone} 当地时间 ${local}`));
+  }
   const review = { ...draft, condition: "前低", trigger: { kind: "review", due_at_ms } };
   const cancelled = z.uuid().parse((await post(register(review))).watch_ref);
   const retained = z.uuid().parse((await post(register(review))).watch_ref);
@@ -194,6 +201,10 @@ test("core recovers an overdue timer and a review once without opening an order"
   assert.deepEqual(new Set(events.all().map(row => row.id)), new Set([retained, timer.watch_ref]));
   for (const event of events.all()) {
     assert.match(String(event.text), /分析暂停/);
+    if (event.id === timer.watch_ref) {
+      assert.ok(String(event.text).includes(utc));
+      assert.ok(String(event.text).includes(`${time_zone} 当地时间 ${local}`));
+    }
     assert.equal(watch(String(event.id))?.trigger_generation, 1);
   }
   assert.equal(watch(cancelled)?.trigger_generation, 0);

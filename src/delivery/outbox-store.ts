@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import type { TelegramTarget } from "../contracts/protocols.js";
 import { define_operation } from "../store/db-operation.js";
+import { current_follow_up } from "../watch/lifecycle.js";
 
 export const outbox_operation = z.enum(["send", "pin", "edit", "unpin"]);
 export const outbox_status = z.enum(["queued", "sending", "response_lost", "sent", "dead_letter", "cancelled"]);
@@ -229,14 +230,8 @@ export const outbox_operations = {
         JOIN trading_systems t ON t.id=s.system_id AND t.status='active'
         JOIN inbox_events owner ON owner.scope_id=c.id AND owner.seq=1 AND owner.source=?
         JOIN inbox_events e ON e.scope_id=c.id AND e.source='core:follow' AND e.id=?
-        LEFT JOIN watches w ON w.session_id=s.id AND w.id=json_extract(e.payload_json,'$.watch_ref')
         WHERE m.id=? AND json_extract(owner.payload_json,'$.target')=m.target_snapshot_json
-          AND (json_extract(e.payload_json,'$.watch_ref') IS NULL OR (w.status IN ('active','completed')
-            AND w.trigger_generation>=json_extract(e.payload_json,'$.trigger_generation')
-            AND ((w.episode_id IS NULL AND w.pinned_version_id=s.default_version_id) OR EXISTS
-              (SELECT 1 FROM trading_episodes p WHERE p.id=w.episode_id AND p.status='ongoing' AND p.pinned_version_id=w.pinned_version_id))
-            AND (w.kind<>'discussion_timer' OR EXISTS (SELECT 1 FROM proposals p
-              WHERE p.id=json_extract(w.intent_json,'$.proposal_ref') AND p.status='deferred'))))`)
+          AND (${current_follow_up})`)
         .get(claim.source, key.slice("follow:".length), claim.id);
       return typeof origin?.user_id === "string" && claim.users.includes(origin.user_id);
     }

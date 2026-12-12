@@ -9,6 +9,7 @@ import { fact_operations } from "../context/facts.js";
 import { get_session_history } from "../context/session.js";
 import { create_session, decision, demo_account, refuse_session_command, session_command, session_confirmation,
   type Session, type SessionInput, type SessionResult } from "../contracts/session.js";
+import { finish_idle_session_driver } from "../runtime/ingress.js";
 import { withdraw_session_text } from "../runtime/session-text.js";
 import { define_operation } from "../store/db-operation.js";
 import { replay_session_mark } from "../watch/replay.js";
@@ -164,13 +165,7 @@ export const session_operations = {
       system_ref: active.system_ref, input_ref, ...result } });
     db.prepare("UPDATE inbox_events SET semantic_status='processed',processed_at=?,processing_json=? WHERE id=?")
       .run(now, json, input_ref);
-    if (result.state === "withdrawn") {
-      db.prepare(`UPDATE jobs SET status='succeeded',finished_at=max(?,created_at)
-        WHERE scope_id=? AND kind='session_driver' AND status='queued' AND run_id IS NULL
-          AND NOT EXISTS (SELECT 1 FROM inbox_events WHERE scope_id=jobs.scope_id AND semantic_status='pending')
-          AND NOT EXISTS (SELECT 1 FROM agent_runs WHERE scope_id=jobs.scope_id AND status IN ('queued','running'))`)
-        .run(now, active.scope_ref);
-    }
+    finish_idle_session_driver(db, active.scope_ref, now);
     return { kind: "receipt", json } as const;
   }),
   list_closing_bindings: define_operation("read", z.undefined(), list_closing_bindings),

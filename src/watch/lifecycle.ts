@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { refuse_session_command, type SessionInput, type SessionResult } from "../contracts/session.js";
 import { instant, mark_scope, mark_signal, observation, type ObservationDraft, type WatchCommand } from "../contracts/watch.js";
+import { finish_idle_session_driver } from "../runtime/ingress.js";
 import { define_operation } from "../store/db-operation.js";
 
 export const applicable = `EXISTS (SELECT 1 FROM trading_sessions s
@@ -20,7 +21,15 @@ export const applicable = `EXISTS (SELECT 1 FROM trading_sessions s
       JOIN proposal_decisions d ON d.id=i.approval_decision_id AND d.action='approve' AND d.outcome='accepted'
       JOIN proposals p ON p.id=json_extract(w.intent_json,'$.proposal_ref') AND p.session_id=s.id AND p.status='deferred'
       WHERE i.id=w.approval_item_id AND i.kind='discussion_timer' AND i.status='completed'
-        AND i.intent_json=w.intent_json AND w.next_due_at=json_extract(i.intent_json,'$.due_at_ms'))))`;
+        AND i.intent_json=w.intent_json AND (w.status='completed' OR w.next_due_at=json_extract(i.intent_json,'$.due_at_ms')))))`;
+
+export const current_follow_up = `EXISTS (SELECT 1 FROM watches w JOIN conversation_scopes c ON c.session_id=w.session_id
+  WHERE c.id=e.scope_id AND w.id=json_extract(e.payload_json,'$.watch_ref') AND w.status IN ('active','completed')
+    AND w.trigger_generation=json_extract(e.payload_json,'$.trigger_generation')
+    AND w.pinned_version_id=json_extract(e.payload_json,'$.system_version_ref') AND ${applicable})
+  OR (json_extract(e.payload_json,'$.kind')='evidence' AND EXISTS (
+    SELECT 1 FROM json_each(e.payload_json,'$.dependents') d JOIN watches w ON w.id=d.value
+    JOIN conversation_scopes c ON c.session_id=w.session_id WHERE c.id=e.scope_id AND w.status IN ('active','pending') AND ${applicable}))`;
 
 const invalid = () => refuse_session_command("invalid_watch", "请核对本会话、观察用途、有效范围、版本和当前修订号。用 /watches 查询。");
 
@@ -104,9 +113,16 @@ export function apply_watch_command(db: DatabaseSync, input: SessionInput, comma
 }
 
 export function dismiss_stale_events(db: DatabaseSync, watch_ref: string, now: number) {
-  db.prepare(`UPDATE inbox_events SET semantic_status='processed',processed_at=?,processing_json='{"kind":"inapplicable"}'
-    WHERE source='core:follow' AND semantic_status='pending' AND run_id IS NULL
-      AND json_extract(payload_json,'$.watch_ref')=?`).run(now, watch_ref);
+  const retired = db.prepare(`UPDATE inbox_events AS e SET semantic_status='processed',processed_at=max(received_at,?),
+      processing_json='{"kind":"inapplicable"}' WHERE source='core:follow' AND semantic_status='pending' AND run_id IS NULL
+      AND (json_extract(payload_json,'$.watch_ref')=? OR EXISTS (
+        SELECT 1 FROM json_each(e.payload_json,'$.dependents') WHERE value=?))
+      AND NOT (${current_follow_up}) RETURNING id,scope_id`).all(now, watch_ref, watch_ref);
+  for (const event of retired) {
+    db.prepare(`UPDATE outbox_messages SET status='cancelled',finished_at=max(created_at,?)
+      WHERE dedupe_key=? AND status='queued'`).run(now, `follow:${event.id}`);
+    finish_idle_session_driver(db, z.uuid().parse(event.scope_id), now);
+  }
 }
 
 const pending = z.object({ watch_ref: z.uuid(), revision: z.int(), intent_json: z.string(), created_at: instant });

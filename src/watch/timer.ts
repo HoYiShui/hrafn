@@ -3,6 +3,12 @@ import { z } from "zod";
 import type { SessionInput } from "../contracts/session.js";
 import { timer_intent, type TimerIntent } from "../contracts/watch.js";
 
+export function discussion_time({ due_at_ms, time_zone }: Pick<TimerIntent, "due_at_ms" | "time_zone">) {
+  const date = new Date(due_at_ms);
+  const local = date.toLocaleString("zh-CN", { timeZone: time_zone, hourCycle: "h23" });
+  return `UTC ${date.toISOString()}（${time_zone} 当地时间 ${local}）`;
+}
+
 export function can_schedule_discussion(db: DatabaseSync, input: SessionInput, intent: TimerIntent) {
   return !!input.version_ref && intent.due_at_ms > input.now && !!db.prepare(`SELECT 1 FROM proposals p
     JOIN proposal_items i ON i.proposal_id=p.id AND i.status='deferred' AND i.kind<>'discussion_timer'

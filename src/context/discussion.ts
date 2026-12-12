@@ -5,6 +5,7 @@ import type { Discussion } from "../contracts/evidence.js";
 import { source_version } from "../contracts/facts.js";
 import { refuse_session_command, type SessionInput, type SessionResult } from "../contracts/session.js";
 import { define_operation } from "../store/db-operation.js";
+import { current_follow_up } from "../watch/lifecycle.js";
 import { can_read_source } from "./evidence.js";
 
 export function record_discussion(db: DatabaseSync, input: SessionInput, discussion: Discussion): SessionResult {
@@ -14,19 +15,12 @@ export function record_discussion(db: DatabaseSync, input: SessionInput, discuss
     return refuse_session_command("invalid_source", "无法引用这条材料，请核对本会话的记录和修订号。");
   }
   if (follow_up_ref) {
-    const event = db.prepare(`SELECT e.id FROM inbox_events e LEFT JOIN watches w ON w.session_id=?
-      AND w.id=json_extract(e.payload_json,'$.watch_ref') WHERE e.id=? AND e.scope_id=? AND e.source='core:follow'
-      AND e.kind='watch' AND e.seq<? AND (json_extract(e.payload_json,'$.watch_ref') IS NULL OR
-        (w.status IN ('active','completed') AND w.trigger_generation=json_extract(e.payload_json,'$.trigger_generation')
-          AND (w.pinned_version_id=? OR EXISTS (SELECT 1 FROM trading_episodes p WHERE p.id=w.episode_id AND p.status='ongoing'
-            AND p.pinned_version_id=w.pinned_version_id))))`).get(session_ref, follow_up_ref, scope_ref, input.seq, input.version_ref);
+    const event = db.prepare(`SELECT e.id FROM inbox_events e WHERE e.id=? AND e.scope_id=? AND e.source='core:follow'
+      AND e.kind='watch' AND e.seq<? AND (${current_follow_up})`).get(follow_up_ref, scope_ref, input.seq);
     if (!event) return refuse_session_command("invalid_follow_up", "这条提醒不属于本会话或已失效。可另行记录新观点。");
     db.prepare(`UPDATE inbox_events SET semantic_status='processed',processed_at=?,processing_json=?
       WHERE id=? AND semantic_status='pending' AND run_id IS NULL`)
       .run(now, JSON.stringify({ kind: "discussion", input_ref }), follow_up_ref);
-    db.prepare(`UPDATE jobs SET status='succeeded',finished_at=max(created_at,?) WHERE scope_id=? AND kind='session_driver'
-      AND run_id IS NULL AND status='queued' AND NOT EXISTS (SELECT 1 FROM inbox_events WHERE scope_id=? AND semantic_status='pending')`)
-      .run(now, scope_ref, scope_ref);
   }
   const record_ref = randomUUID(), work_ref = randomUUID();
   db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
