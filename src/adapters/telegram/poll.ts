@@ -50,8 +50,10 @@ export async function poll_telegram(
               await db.execute("record_telegram_command", { request: { authorization, event, received_at: Date.now() },
                 command, target: input.target }, signal);
             } else if (scope.kind === "session" && input.kind === "user_message") {
-              await db.execute("record_topic_text", { request: { authorization, event, received_at: Date.now() },
-                target: input.target }, signal);
+              const reply = input.reply;
+              if (reply?.kind === "invalid" || (reply?.kind === "bot_message" && reply.bot_source !== access.source)) return;
+              await db.execute("record_topic_text", { authorization, source_event_id: event.source_event_id, received_at: Date.now(),
+                target: input.target, text: input.text, ...(reply?.kind === "bot_message" && { reply_to: reply.message_id }) }, signal);
             } else {
               await record_inbound_event(db, authorization, event, { signal });
             }

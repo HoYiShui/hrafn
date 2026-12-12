@@ -5,6 +5,8 @@ import type { TelegramTarget } from "../../contracts/protocols.js";
 export const telegram_user_id = z.string().regex(/^[1-9][0-9]*$/);
 export const telegram_chat_id = z.string().regex(/^-?[1-9][0-9]*$/);
 export const telegram_topic_id = telegram_user_id.refine((value) => value !== "1");
+export const telegram_message_id = telegram_user_id;
+export const telegram_text = z.string().min(1).max(8192).refine((value) => value.isWellFormed() && !value.includes("\0"));
 export const telegram_bot_token = z.string().regex(/^[1-9][0-9]*:[A-Za-z0-9_-]+$/);
 export const telegram_target = z.strictObject({
   channel: z.literal("telegram"), chat_id: telegram_chat_id,
@@ -31,8 +33,12 @@ const native_message = z.looseObject({
 const native_update = z.object({ update_id: native_id.nonnegative().max(Number.MAX_SAFE_INTEGER - 1) });
 const native_text = native_message.extend({
   from: native_user, sender_chat: z.never().optional(),
-  text: z.string().min(1).max(8192).refine((value) => value.isWellFormed() && !value.includes("\0")),
+  text: telegram_text,
 }).refine((message) => !has_self_reported_authority(message));
+const native_reply_parent = native_message.extend({
+  message_id: native_id.positive(), from: z.object({ id: native_id.positive(), is_bot: z.boolean() }).optional(),
+});
+
 const native_callback = z.looseObject({
   message: native_message.refine((message) => !has_self_reported_authority(message)), from: native_user,
   data: z.string().min(1).max(64).refine((value) => value.isWellFormed() && !value.includes("\0")),
@@ -40,6 +46,21 @@ const native_callback = z.looseObject({
 
 export const telegram_updates = z.array(z.looseObject(native_update.shape)).max(100);
 type TelegramUpdate = z.infer<typeof telegram_updates>[number];
+
+type TopicReply = { kind: "none" } | { kind: "invalid" } | { kind: "bot_message"; bot_source: string; message_id: string };
+
+function parse_topic_reply(message: z.infer<typeof native_text>, thread: string): TopicReply {
+  if (message.external_reply !== undefined) return { kind: "invalid" };
+  if (message.reply_to_message === undefined) return { kind: "none" };
+  const parent = native_reply_parent.safeParse(message.reply_to_message);
+  if (!parent.success || parent.data.chat.id !== message.chat.id ||
+      (parent.data.message_thread_id !== undefined && String(parent.data.message_thread_id) !== thread)) return { kind: "invalid" };
+  const { message_id, from, message_thread_id, is_topic_message } = parent.data;
+  // Telegram can report the Topic's root as the parent of ordinary messages.
+  if (String(message_id) === thread) return { kind: "none" };
+  if (!from?.is_bot || !is_topic_message || message_thread_id === undefined) return { kind: "invalid" };
+  return { kind: "bot_message", bot_source: `telegram:${from.id}`, message_id: String(message_id) };
+}
 
 export function parse_telegram_input(update: TelegramUpdate) {
   if (has_self_reported_authority(update) || (Object.hasOwn(update, "message") && Object.hasOwn(update, "callback_query"))) return;
@@ -55,6 +76,7 @@ export function parse_telegram_input(update: TelegramUpdate) {
     topic: origin.is_topic_message && thread !== undefined && thread > 1
       ? { kind: "topic", topic_id: String(thread) } : { kind: "general" } };
   const common = { target, user_id: String(user.id) };
-  if (message.success) return { ...common, kind: "user_message" as const, text: message.data.text };
+  if (message.success) return { ...common, kind: "user_message" as const, text: message.data.text,
+    reply: target.topic.kind === "topic" ? parse_topic_reply(message.data, target.topic.topic_id) : undefined };
   if (callback.success) return { ...common, kind: "user_callback" as const, data: callback.data.data };
 }

@@ -16,7 +16,7 @@ const inbound_event = z.strictObject({
 });
 export const event_ref = identifier.brand<"EventRef">();
 const receipt_row = z.object({ event_ref, seq: z.int().positive() });
-const record_request = z.strictObject({ authorization, event: inbound_event, received_at: z.int().nonnegative() });
+export const inbound_record_request = z.strictObject({ authorization, event: inbound_event, received_at: z.int().nonnegative() });
 const receipt_request = z.strictObject({ authorization, source_event_id: identifier });
 
 type IngressDatabase = Pick<Database, "execute">;
@@ -35,7 +35,7 @@ export function record_inbound_event(
   { received_at = Date.now(), signal }: { received_at?: number; signal?: AbortSignal } = {},
 ): Promise<RecordInboundOutcome> {
   if (!grant) return Promise.resolve({ kind: "rejected", reason: "unauthorized" });
-  const request = record_request.safeParse({ authorization: grant, event, received_at });
+  const request = inbound_record_request.safeParse({ authorization: grant, event, received_at });
   if (!request.success) return Promise.resolve({ kind: "rejected", reason: "invalid_payload" });
   return db.execute("record_inbound_event", request.data, signal);
 }
@@ -87,7 +87,7 @@ function matches_principal(stored: unknown, identity: IngressAuthorization["prin
 }
 
 export const ingress_operations = {
-  record_inbound_event: define_operation("write", record_request, (db, request): RecordInboundOutcome => {
+  record_inbound_event: define_operation("write", inbound_record_request, (db, request): RecordInboundOutcome => {
     const { authorization: grant, event, received_at } = request;
     const is_user_event = event.kind === "user_message" || event.kind === "user_callback";
     if ((grant.principal.kind === "user") !== is_user_event
