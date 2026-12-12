@@ -1,0 +1,320 @@
+#!/usr/bin/env -S node --disable-warning=ExperimentalWarning --import tsx
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { createConnection } from "node:net";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
+import { z } from "zod";
+import { reserve_port_for_tests, wait_for_for_tests } from "../../../tests/scenarios/core-fixture.ts";
+
+const root = resolve(import.meta.dirname, "../../..");
+const mode = process.argv[2] ?? "all";
+if (process.argv.length > 3 || !["all", "doctor", "inspect", "health-pin"].includes(mode)) {
+  console.error("用法：verify [all|doctor|inspect|health-pin]");
+  process.exit(2);
+}
+
+const inspect_tests = [
+  "help and invalid input leave the isolated directory empty",
+  "inspect returns bounded redacted diagnostics and leaves checkpointed WAL databases unchanged",
+  "inspect sees committed WAL data and leaves the live database and both sidecars unchanged",
+  "inspect rejects a WAL that loses a committed transaction during recovery",
+  "inspect accepts checkpointed, reused, and empty WALs",
+  "inspect rejects a recovered commit with the same frame boundary and different checksums",
+  "inspect rejects both names of a hard-linked database with committed WAL data",
+  "inspect leaves no sidecars when the writer closes during source discovery",
+  "inspect rejects a snapshot when a writer commits during the copy",
+  "inspect rejects different valid SHM headers sampled across the copy",
+  "inspect rejects an invalid SHM header checksum even when both copies agree",
+  "inspect rejects version zero and unknown versions, including committed WAL changes",
+  "inspect rejects an active rollback journal without changing its files",
+  "inspect rejects invalid databases and incomplete WAL pairs without creating or changing files",
+];
+const pin_test = "health pin uses durable choices, late receipts and targeted cleanup without overwriting another pin";
+const committed_receipt = z.strictObject({
+  event_ref: z.uuid(), scope_ref: z.string().min(1).max(256).regex(/\S/), seq: z.literal(1),
+});
+
+const shutdown = new AbortController();
+const children = new Set();
+
+function interrupt(signal) {
+  if (shutdown.signal.aborted) return;
+  process.exitCode = signal === "SIGINT" ? 130 : 143;
+  shutdown.abort();
+  for (const proc of children) void proc.stop().catch(() => {});
+}
+
+function start_process(args, { cwd = root, env, input = "" }) {
+  shutdown.signal.throwIfAborted();
+  const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", "--import", "tsx", ...args], {
+    cwd, env: { ...env, NODE_V8_COVERAGE: undefined },
+    detached: true, stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
+  child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+  child.stdin.on("error", () => {});
+  child.stdin.end(input);
+
+  function signal_group(signal) {
+    if (child.pid === undefined) return false;
+    try {
+      process.kill(-child.pid, signal);
+      return true;
+    } catch (error) {
+      if (error.code === "ESRCH") return false;
+      if (process.platform === "darwin" && error.code === "EPERM") {
+        // Darwin can report EPERM while a same-user group contains only zombies.
+        return child.exitCode === null && child.signalCode === null;
+      }
+      throw error;
+    }
+  }
+
+  let stopping;
+  function stop() {
+    return stopping ??= (async () => {
+      // Each launch owns its process group, including roles, test workers and CLI grandchildren.
+      if (!signal_group("SIGTERM")) return;
+      try {
+        await wait_for_for_tests(() => !signal_group(0), 500);
+      } catch {
+        signal_group("SIGKILL");
+        await wait_for_for_tests(() => !signal_group(0), 500);
+      }
+    })();
+  }
+
+  const closed = new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", (status, signal) => resolve({ status, signal, stdout, stderr }));
+  });
+  const finished = closed.finally(async () => {
+    await stop();
+    children.delete(proc);
+  });
+  const proc = { child, finished, stop, get stdout() { return stdout; } };
+  children.add(proc);
+  void finished.catch(() => {});
+  return proc;
+}
+
+async function run_process_bounded(args, options, timeout_ms) {
+  const proc = start_process(args, options);
+  const timeout = new AbortController();
+  const signal = AbortSignal.any([shutdown.signal, timeout.signal]);
+  try {
+    const result = await Promise.race([
+      proc.finished,
+      delay(timeout_ms, undefined, { signal }).then(() => { throw new Error("child process timed out"); }),
+    ]);
+    shutdown.signal.throwIfAborted();
+    return result;
+  } finally {
+    timeout.abort();
+    await proc.stop();
+  }
+}
+
+function get_committed_receipt(db, request_id, body) {
+  const sql = new DatabaseSync(db, { readOnly: true });
+  try {
+    const rows = sql.prepare(`SELECT inbox.id AS event_ref, inbox.scope_id AS scope_ref, inbox.seq
+      FROM inbox_events AS inbox JOIN conversation_scopes AS scope ON scope.id = inbox.scope_id
+      WHERE scope.kind = 'general' AND inbox.source = 'http' AND inbox.source_event_id = ?
+        AND inbox.kind = 'user_message' AND inbox.semantic_status = 'pending'
+        AND json_extract(inbox.payload_json, '$.text') = ?`).all(request_id, body);
+    assert.equal(rows.length, 1);
+    return { schema_version: 1, kind: "accepted", ...committed_receipt.parse(rows[0]) };
+  } finally {
+    sql.close();
+  }
+}
+
+async function verify_core(dir) {
+  const port = await reserve_port_for_tests();
+  const db = join(dir, "isolated.sqlite");
+  const token = randomUUID();
+  const wrong_token = randomUUID();
+  const body = randomUUID();
+  const changed_body = randomUUID();
+  const request_id = randomUUID();
+  const env = {
+    HOME: dir, TMPDIR: dir, TSX_DISABLE_CACHE: "1",
+    HRAFN_DB_PATH: db, API_PORT: String(port), API_AUTH_TOKEN: token,
+  };
+  let running;
+
+  async function start_core() {
+    const proc = start_process(["src/bootstrap/main.ts", "--roles=core"], { env });
+    running = proc;
+    const ready_deadline = AbortSignal.any([shutdown.signal, AbortSignal.timeout(7000)]);
+    while (!proc.stdout.includes('"kind":"core_ready"')) {
+      assert.equal(proc.child.exitCode, null);
+      assert.equal(proc.child.signalCode, null);
+      await delay(20, undefined, { signal: ready_deadline });
+    }
+  }
+
+  async function stop_core() {
+    if (!running) return;
+    const proc = running;
+    running = undefined;
+    await proc.stop();
+    const result = await proc.finished;
+    if (!shutdown.signal.aborted) {
+      assert.equal(result.status, 0);
+      assert.equal(result.signal, null);
+    }
+  }
+
+  async function run_cli(args, { input = "", auth = token, exit = 0, code } = {}) {
+    const result = await run_process_bounded(["src/cli/main.ts", ...args], {
+      env: { ...env, API_AUTH_TOKEN: auth }, input,
+    }, 10_000);
+    assert.equal(result.status, exit);
+    assert.equal(result.signal, null);
+    for (const secret of [token, wrong_token, body, changed_body, request_id]) {
+      assert.ok(!(result.stdout + result.stderr).includes(secret));
+    }
+    if (exit === 0) {
+      assert.equal(result.stderr, "");
+      return JSON.parse(result.stdout);
+    }
+    assert.equal(result.stdout, "");
+    assert.deepEqual(JSON.parse(result.stderr), { schema_version: 1, error: { code } });
+  }
+
+  const health = {
+    schema_version: 1, kind: "health", core: "ready",
+    telegram: { enabled: false, connected: false, last_poll_at: null }, outbox: [], pin: null,
+  };
+  try {
+    await start_core();
+    assert.deepEqual(await run_cli(["health"]), health);
+    await run_cli(["health"], { auth: wrong_token, exit: 8, code: "UNAUTHORIZED" });
+    console.log("health exit=0 core=ready telegram=disabled outbox=0 wrong_token_exit=8 code=UNAUTHORIZED");
+    if (mode === "doctor") return;
+
+    const send = ["send", "--request-id", request_id];
+    const receipt = ["receipt", "--request-id", request_id];
+    await run_cli(receipt, { exit: 9, code: "NOT_FOUND" });
+    await run_cli(send, { input: body, auth: wrong_token, exit: 8, code: "UNAUTHORIZED" });
+    await run_cli(receipt, { exit: 9, code: "NOT_FOUND" });
+    const accepted = await run_cli(send, { input: body });
+    const expected = get_committed_receipt(db, request_id, body);
+    assert.deepEqual(accepted, expected);
+    assert.deepEqual(await run_cli(send, { input: body }), expected);
+    await run_cli(send, { input: changed_body, exit: 10, code: "IDEMPOTENCY_CONFLICT" });
+    assert.deepEqual(await run_cli(receipt), expected);
+    assert.deepEqual(get_committed_receipt(db, request_id, body), expected);
+    console.log("send exit=0 accepted seq=1 committed_event=ok scope=general replay=same wrong_token_exit=8 conflict_exit=10 code=IDEMPOTENCY_CONFLICT");
+
+    assert.ok(statSync(`${db}-wal`).size > 32);
+    const snapshot = await run_cli(["inspect", "--db", db, "--scope", expected.scope_ref, "--limit", "1"]);
+    assert.partialDeepStrictEqual(snapshot, {
+      schema_version: 1, scope: "general", limit: 1,
+      inbox: { counts: { total: 1, pending: 1 }, recent: [{ kind: "user_message", seq: 1 }] },
+      jobs: { counts: { total: 1, queued: 1 }, recent: [{ kind: "session_driver", status: "queued" }] },
+      runs: { counts: { total: 0 }, recent: [] }, outbox: { counts: { total: 0 }, recent: [] },
+    });
+    for (const ref of [expected.scope_ref, expected.event_ref]) {
+      assert.ok(!JSON.stringify(snapshot).includes(ref));
+    }
+    console.log("inspect exit=0 wal=active inbox=1 pending=1 jobs=1 queued=1 runs=0 outbox=0");
+
+    await stop_core();
+    await run_cli(receipt, { exit: 11, code: "API_UNAVAILABLE" });
+    await start_core();
+    assert.deepEqual(await run_cli(receipt), expected);
+    assert.deepEqual(await run_cli(["health"]), health);
+    console.log("receipt exit=0 before_send_exit=9 after_stop_exit=11 restart=same");
+  } finally {
+    await stop_core();
+    await new Promise((resolve, reject) => {
+      const socket = createConnection({ host: "127.0.0.1", port });
+      socket.on("error", (error) => error.code === "ECONNREFUSED" ? resolve() : reject(error));
+      socket.on("connect", () => { socket.destroy(); reject(new Error("core port still open")); });
+      socket.setTimeout(1000, () => { socket.destroy(); reject(new Error("core port probe timed out")); });
+    });
+    console.log("core stopped=ok loopback_closed=ok");
+  }
+}
+
+async function run_replay(dir, { name, suite, fixtures = [], prefix, expected, filter, timeout_ms }) {
+  // Fixtures create scratch beside their source files. Copy them into this run's workspace.
+  const workspace = join(dir, name);
+  for (const file of [suite, ...fixtures]) {
+    const target = join(workspace, file);
+    mkdirSync(dirname(target), { recursive: true });
+    copyFileSync(join(root, file), target);
+  }
+  for (const entry of ["src", "node_modules", "package.json", "tsconfig.json"]) {
+    symlinkSync(join(root, entry), join(workspace, entry));
+  }
+  const result = await run_process_bounded([
+    "--test", "--test-reporter=tap", ...(filter ? [`--test-name-pattern=^${RegExp.escape(filter)}$`] : []), suite,
+  ], {
+    cwd: workspace,
+    env: {
+      PATH: process.env.PATH, HOME: dir, TMPDIR: dir,
+      COREPACK_HOME: process.env.COREPACK_HOME ?? join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), "node/corepack"),
+      COREPACK_ENABLE_NETWORK: "0", TSX_DISABLE_CACHE: "1",
+    },
+  }, timeout_ms);
+  assert.equal(result.status, 0);
+  assert.equal(result.signal, null);
+  for (const [field, count] of Object.entries({
+    tests: expected.length, pass: expected.length, fail: 0, cancelled: 0, skipped: 0, todo: 0,
+  })) {
+    assert.match(result.stdout, new RegExp(`^# ${field} ${count}$`, "m"));
+  }
+  const passed = [...result.stdout.matchAll(/^ok \d+ - (.+)$/gm)].map(([, title]) => title);
+  assert.deepEqual(passed.sort(), [...expected].sort());
+  assert.ok(!readdirSync(dirname(join(workspace, suite))).some((entry) => entry.startsWith(prefix)));
+  console.log(`${name} replay_pass=${passed.length} skipped=0 cancelled=0 cleanup=ok`);
+}
+
+const dir = mkdtempSync(join(import.meta.dirname, ".run-"));
+process.on("SIGTERM", interrupt);
+process.on("SIGINT", interrupt);
+let stage = "core";
+try {
+  if (mode === "doctor" || mode === "all") await verify_core(dir);
+  if (mode === "inspect" || mode === "all") {
+    stage = "inspect";
+    await run_replay(dir, { name: stage, suite: "tests/cli/inspect.test.ts", prefix: ".inspect-",
+      expected: inspect_tests, timeout_ms: 120_000 });
+  }
+  if (mode === "health-pin" || mode === "all") {
+    stage = "health-pin";
+    await run_replay(dir, { name: stage, suite: "tests/scenarios/core-telegram.test.ts", prefix: ".core-",
+      fixtures: ["tests/scenarios/core-fixture.ts", "tests/scenarios/telegram-fixture.ts"],
+      expected: [pin_test], filter: pin_test, timeout_ms: 25_000 });
+  }
+} catch {
+  if (!shutdown.signal.aborted) {
+    console.error(`阶段失败：${stage}`);
+    process.exitCode = 1;
+  }
+} finally {
+  try {
+    const stopped = await Promise.allSettled([...children].map((proc) => proc.stop()));
+    rmSync(dir, { recursive: true, force: true });
+    assert.ok(!existsSync(dir));
+    assert.ok(stopped.every((result) => result.status === "fulfilled"));
+    console.log("scratch cleanup=ok");
+  } catch {
+    console.error("临时资源清理失败");
+    if (!shutdown.signal.aborted) process.exitCode = 1;
+  } finally {
+    process.off("SIGTERM", interrupt);
+    process.off("SIGINT", interrupt);
+  }
+}

@@ -1,0 +1,24 @@
+# inspect
+
+检查 SQLite 中已提交的诊断状态。
+
+## Sub-features
+
+- 查看 Inbox、AgentRun、Job 和 Outbox 的计数及近期状态。
+- 按 ConversationScope ID 和条数筛选。
+
+## How to get to it (user POV)
+
+使用 `pnpm --silent hrafn inspect --db <隔离库路径> [--scope <id>] [--limit <n>]`。
+
+## Driving it with verify
+
+前置条件为已按[验证入口](../SKILL.md)完成离线安装。
+
+- **读取活跃库。** 运行 `verify`。它在独立 core 活跃的 WAL 上读取 General。退出 0，恰有 1 条 `pending` Inbox 和 1 条 `queued` Job，AgentRun 与 Outbox 都为空。结果省略正文、输入引用和 scope 引用。
+
+- **检查快照边界。** 运行 `verify inspect`，复用 [CLI 测试](../../../../tests/cli/inspect.test.ts)。测试核对已提交记录可见、未提交记录不可见、数据库和两份 WAL sidecar 的内容及时间戳不变。缺失库退出 3，未知版本退出 6，无法安全取快照退出 4。
+
+## Gotchas
+
+`--scope` 接收库中的 ConversationScope ID。缺失库保持缺失。
