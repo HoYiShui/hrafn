@@ -83,16 +83,23 @@ function receipt(request: SessionTool, outcome: unknown): Receipt {
 function lookup_call(db: DatabaseSync, request: SessionTool, step: string) {
   const { host, tool_name } = request;
   const { key, json, digest } = get_identity(request);
-  const row = db.prepare(`SELECT t.status,t.canonical_call_id,coalesce(c.result_json,t.result_json) result,t.error_json
+  const row = db.prepare(`WITH RECURSIVE attempts(id,idempotency_key,status) AS (
+    SELECT id,idempotency_key,status FROM tool_calls WHERE tool_name=:tool AND idempotency_key=:key AND input_id=:input
+    UNION ALL
+    SELECT t.id,t.idempotency_key,t.status FROM attempts a JOIN tool_calls t ON t.tool_name=:tool AND t.input_id=:input
+      AND t.idempotency_key=CASE WHEN a.idempotency_key=:key THEN :key||':retry' ELSE :key||':retry:'||a.id END
+    WHERE a.status='failed'
+  ) SELECT t.status,t.canonical_call_id,coalesce(c.result_json,t.result_json) result,t.error_json
     FROM tool_calls t LEFT JOIN tool_calls c ON c.id=t.canonical_call_id
-    WHERE t.id=? AND t.host_call_id=t.id AND t.step_id=? AND t.model_call_id=? AND t.input_id=? AND t.tool_name=?
-      AND t.args_json=? AND t.args_digest=? AND t.claim_generation<=? AND
-      ((t.canonical_call_id IS NULL AND (t.idempotency_key IS ? OR t.idempotency_key=?||':retry'
-          OR (t.status='failed' AND t.idempotency_key=?||':failed:'||t.id)))
-        OR (c.idempotency_key IN (?,?||':retry') AND c.status='succeeded' AND c.input_id=t.input_id
-          AND c.args_json=t.args_json AND c.tool_name=t.tool_name AND c.canonical_call_id IS NULL))`)
-    .get(host.tool_call_ref, step, host.model_call_ref, host.input_ref, tool_name, json, digest, host.claim_generation,
-      key, key, key, key, key);
+    WHERE t.id=:call AND t.host_call_id=t.id AND t.step_id=:step AND t.model_call_id=:model AND t.input_id=:input AND t.tool_name=:tool
+      AND t.args_json=:json AND t.args_digest=:digest AND t.claim_generation<=:generation
+      AND (t.canonical_call_id IS NULL OR (c.idempotency_key IS NOT NULL AND c.status='succeeded' AND c.input_id=t.input_id
+        AND c.args_json=t.args_json AND c.args_digest=t.args_digest AND c.tool_name=t.tool_name AND c.canonical_call_id IS NULL))
+      AND (coalesce(c.idempotency_key,t.idempotency_key) IS :key
+        OR (t.status='failed' AND t.idempotency_key=:key||':failed:'||t.id)
+        OR EXISTS (SELECT 1 FROM attempts WHERE id=coalesce(t.canonical_call_id,t.id)))`)
+    .get({ call: host.tool_call_ref, step, model: host.model_call_ref, input: host.input_ref, tool: tool_name,
+      json, digest, generation: host.claim_generation, key });
   if (!row) throw new Error("Invalid saved Session call");
   if (row.status === "failed") return receipt(request, JSON.parse(z.string().parse(row.error_json)));
   if (row.status !== "succeeded" && !row.canonical_call_id) return null;
@@ -182,8 +189,28 @@ function verify_invocation(db: DatabaseSync, args: Invocation) {
 
 function register_session_tool(db: DatabaseSync, args: Invocation) {
   const { request } = args;
-  const { step } = verify_invocation(db, args);
-  if (db.prepare("SELECT 1 FROM tool_calls WHERE id=?").get(request.host.tool_call_ref)) lookup_call(db, request, step);
+  const { host, tool_name } = request;
+  const { step, now } = verify_invocation(db, args);
+  if (db.prepare("SELECT 1 FROM tool_calls WHERE id=?").get(host.tool_call_ref)) {
+    lookup_call(db, request, step);
+    return null;
+  }
+  const { key, json, digest } = get_identity(request);
+  const find_effect = db.prepare(`SELECT id,input_id,args_json,args_digest,status FROM tool_calls
+    WHERE tool_name=? AND idempotency_key=?`);
+  let effect_key = key;
+  let original = find_effect.get(tool_name, effect_key);
+  // Keep the legacy first retry key. Later keys depend on the preceding failed call.
+  while (key && original?.input_id === host.input_ref && original.status === "failed") {
+    effect_key = effect_key === key ? `${key}:retry` : `${key}:retry:${z.uuid().parse(original.id)}`;
+    original = find_effect.get(tool_name, effect_key);
+  }
+  if (original && (original.status !== "succeeded" || original.input_id !== host.input_ref
+    || original.args_json !== json || original.args_digest !== digest)) throw new Error("Conflicting Session effect");
+  db.prepare(`INSERT INTO tool_calls (id,step_id,model_call_id,input_id,host_call_id,tool_name,args_digest,args_json,
+    idempotency_key,canonical_call_id,status,claim_generation,schema_version,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,'running',?,1,?)`).run(host.tool_call_ref, step, host.model_call_ref, host.input_ref,
+      host.tool_call_ref, tool_name, digest, json, original ? null : effect_key, original?.id ?? null, host.claim_generation, now);
   return null;
 }
 
@@ -191,24 +218,11 @@ function commit_session_tool(db: DatabaseSync, args: Invocation) {
   const { request } = args;
   const { host, tool_name } = request;
   const { step, origin, now, claim, completion_blocked } = verify_invocation(db, args);
-  const registered = db.prepare("SELECT 1 FROM tool_calls WHERE id=?").get(host.tool_call_ref);
-  const saved = registered ? lookup_call(db, request, step) : null;
-  if (saved && saved.outcome.kind !== "duplicate") return saved;
+  const saved = lookup_call(db, request, step);
+  if (saved && (saved.outcome.kind !== "duplicate"
+    || db.prepare("SELECT status FROM tool_calls WHERE id=?").get(host.tool_call_ref)?.status === "succeeded")) return saved;
 
-  const { key, json, digest } = get_identity(request);
-  const find_effect = db.prepare(`SELECT id,args_json,args_digest,status,result_json FROM tool_calls
-    WHERE tool_name=? AND input_id=? AND idempotency_key=?`);
-  const initial = key ? find_effect.get(tool_name, host.input_ref, key) : undefined;
-  const effect_key = initial?.status === "failed" ? `${key}:retry` : key;
-  const original = !registered && effect_key ? (effect_key === key ? initial : find_effect.get(tool_name, host.input_ref, effect_key)) : undefined;
-  if (original && (original.status !== "succeeded" || original.args_json !== json || original.args_digest !== digest)) {
-    throw new Error("Conflicting Session effect");
-  }
   let result = saved;
-  if (original) {
-    result = receipt(request, { kind: "duplicate", canonical_tool_call_ref: original.id,
-      result: { kind: "accepted", value: JSON.parse(z.string().parse(original.result_json)) } });
-  }
   if (!result) {
     const row = db.prepare(`SELECT json_extract(m.request_json,'$.messages[0].content') snapshot,e.semantic_status
       FROM model_calls m JOIN inbox_events e ON e.id=? WHERE m.id=?`).get(host.input_ref, host.model_call_ref);
@@ -224,18 +238,9 @@ function commit_session_tool(db: DatabaseSync, args: Invocation) {
   const value_json = outcome.kind === "accepted" ? JSON.stringify(outcome.value) : null;
   const error_json = outcome.kind === "rejected" ? JSON.stringify(outcome) : null;
   verify_run_claim(db, claim);
-  if (registered) {
-    const changed = db.prepare(`UPDATE tool_calls SET status=?,result_json=?,error_json=?,claim_generation=?,finished_at=max(?,created_at)
-      WHERE id=? AND status IN ('running','response_lost')`).run(status, value_json, error_json, host.claim_generation, now, host.tool_call_ref);
-    if (changed.changes !== 1 && !saved) throw new Error("Tool result conflict");
-  } else {
-    const stored_key = outcome.kind === "duplicate" ? null : error_json && key ? `${key}:failed:${host.tool_call_ref}` : effect_key;
-    db.prepare(`INSERT INTO tool_calls (id,step_id,model_call_id,input_id,host_call_id,tool_name,args_digest,args_json,
-      idempotency_key,canonical_call_id,status,claim_generation,schema_version,created_at,finished_at,result_json,error_json)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?)`).run(host.tool_call_ref, step, host.model_call_ref, host.input_ref,
-        host.tool_call_ref, tool_name, digest, json, stored_key, original?.id ?? null, status, host.claim_generation,
-        now, now, value_json, error_json);
-  }
+  const changed = db.prepare(`UPDATE tool_calls SET status=?,result_json=?,error_json=?,claim_generation=?,finished_at=max(?,created_at)
+    WHERE id=? AND status IN ('running','response_lost')`).run(status, value_json, error_json, host.claim_generation, now, host.tool_call_ref);
+  if (changed.changes !== 1) throw new Error("Tool result conflict");
   return result;
 }
 
