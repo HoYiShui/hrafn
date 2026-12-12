@@ -16,7 +16,7 @@ export function record_discussion(db: DatabaseSync, input: SessionInput, discuss
   }
   if (follow_up_ref) {
     const event = db.prepare(`SELECT e.id FROM inbox_events e WHERE e.id=? AND e.scope_id=? AND e.source='core:follow'
-      AND e.kind='watch' AND e.seq<? AND (${current_follow_up})`).get(follow_up_ref, scope_ref, input.seq);
+      AND e.kind='watch' AND e.seq<? AND (${current_follow_up})`).get(follow_up_ref, scope_ref, input.seq, now);
     if (!event) return refuse_session_command("invalid_follow_up", "这条提醒不属于本会话或已失效。可另行记录新观点。");
     db.prepare(`UPDATE inbox_events SET semantic_status='processed',processed_at=?,processing_json=?
       WHERE id=? AND semantic_status='pending' AND run_id IS NULL`)

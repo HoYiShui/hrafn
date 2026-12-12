@@ -34,6 +34,7 @@ export const applicable = `(${invalidation_reason} IS NULL)`;
 export const current_follow_up = `EXISTS (SELECT 1 FROM watches w JOIN conversation_scopes c ON c.session_id=w.session_id
   WHERE c.id=e.scope_id AND w.id=json_extract(e.payload_json,'$.watch_ref') AND w.status IN ('active','completed')
     AND w.trigger_generation=json_extract(e.payload_json,'$.trigger_generation')
+    AND (w.next_due_at IS NULL OR w.next_due_at>?)
     AND w.pinned_version_id=json_extract(e.payload_json,'$.system_version_ref') AND ${applicable})
   OR (json_extract(e.payload_json,'$.kind')='evidence' AND EXISTS (
     SELECT 1 FROM json_each(e.payload_json,'$.dependents') d JOIN watches w ON w.id=d.value
@@ -133,7 +134,7 @@ export function dismiss_stale_events(db: DatabaseSync, watch_ref: string | null,
       processing_json='{"kind":"inapplicable"}' WHERE ${stale_follow_up}
       AND (? IS NULL OR json_extract(payload_json,'$.watch_ref')=? OR EXISTS (
         SELECT 1 FROM json_each(e.payload_json,'$.dependents') WHERE value=?))
-      RETURNING id,scope_id`).all(now, watch_ref, watch_ref, watch_ref);
+      RETURNING id,scope_id`).all(now, now, watch_ref, watch_ref, watch_ref);
   for (const event of retired) {
     db.prepare(`UPDATE outbox_messages SET status='cancelled',finished_at=max(created_at,?)
       WHERE dedupe_key=? AND status='queued'`).run(now, `follow:${event.id}`);

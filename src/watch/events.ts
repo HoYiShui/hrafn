@@ -149,7 +149,7 @@ export const watch_operations = {
   }),
   has_watch_work: define_operation("read", instant, (db, now) => !!db.prepare(`SELECT 1 FROM watches w
     WHERE (status='active' AND next_due_at<=?) OR (${invalid})
-    UNION ALL SELECT 1 FROM inbox_events e WHERE ${stale_follow_up} LIMIT 1`).get(now)),
+    UNION ALL SELECT 1 FROM inbox_events e WHERE ${stale_follow_up} LIMIT 1`).get(now, now)),
   advance_watches: define_operation("write", z.undefined(), db => {
     const now = Date.now();
     const expired = db.prepare(`SELECT session_id session_ref,id watch_ref,revision expected_revision,

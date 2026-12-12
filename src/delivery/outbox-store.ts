@@ -247,7 +247,7 @@ export const outbox_operations = {
         JOIN inbox_events e ON e.scope_id=c.id AND e.source='core:follow' AND e.id=?
         WHERE m.id=? AND json_extract(owner.payload_json,'$.target')=m.target_snapshot_json
           AND (${current_follow_up})`)
-        .get(claim.source, key.slice("follow:".length), claim.id);
+        .get(claim.source, key.slice("follow:".length), claim.id, Date.now());
       return typeof origin?.user_id === "string" && claim.users.includes(origin.user_id);
     }
     const prefix = key.startsWith(telegram_reply) ? telegram_reply : key.startsWith(telegram_pending) ? telegram_pending : null;

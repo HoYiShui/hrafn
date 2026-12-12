@@ -179,6 +179,51 @@ test("overdue reviews report the gap once and resume on the original cadence", a
   assert.equal(db.prepare("SELECT trigger_generation FROM watches").get()?.trigger_generation, 2);
 });
 
+test("the next due time invalidates a review before scanning and beyond the first 32 watches", async t => {
+  const { core, db, register, f, session_ref } = await watch_topic_for_tests(t);
+  const due_at_ms = Date.now() + 120_000;
+  const interval_ms = 60_000;
+  const watch_ref = await register({ purpose: "周期复核", condition: "前低", trigger: { kind: "review", due_at_ms, interval_ms } });
+  await register({ purpose: "停机排队", condition: "收盘", trigger: { kind: "review", due_at_ms, interval_ms } });
+  for (let i = 0; i < 32; i++) {
+    await register({ purpose: `先到期 ${i}`, condition: "收盘", trigger: { kind: "review", due_at_ms: due_at_ms + 30_000 } });
+  }
+  await wait_for_for_tests(() => db.prepare("SELECT count(*) n FROM watches WHERE status='active'").get()?.n === 34);
+  core.child.kill("SIGTERM");
+  await core.finished;
+  using writer = new DatabaseSync(f.db);
+  t.mock.timers.enable({ apis: ["Date"], now: due_at_ms });
+  const scan = () => watch_operations.advance_watches.run(writer, undefined);
+  scan();
+  const owner = randomUUID();
+  const source = z.string().parse(db.prepare("SELECT source FROM inbox_events WHERE seq=1").get()?.source);
+  const claim = outbox_operations.claim_outbox_message.run(writer, { owner, now: Date.now() });
+  assert.ok(claim);
+  const current = () => outbox_operations.is_outbox_claim_current.run(writer, { ...claim, owner, source, users: [String(user_id)] });
+  t.mock.timers.tick(interval_ms - 1);
+  assert.equal(current(), true);
+  t.mock.timers.tick(1);
+  assert.equal(current(), false);
+  const { session_operations } = await import("../../src/tool_runtime/session.js");
+  const follow_up_ref = z.uuid().parse(db.prepare(`SELECT e.id FROM inbox_events e JOIN outbox_messages m
+    ON m.dedupe_key='follow:'||e.id WHERE m.id=?`).get(claim.id)?.id);
+  const reply = session_operations.record_session_command.run(writer, { origin: { channel: "http" }, now: Date.now(),
+    request_id: randomUUID(), operation: { kind: "command", session_ref,
+      command: { kind: "discuss", follow_up_ref, text: "旧观察" } } });
+  assert.equal(reply.kind, "receipt");
+  assert.equal(JSON.parse(reply.json).result.reason, "invalid_follow_up");
+  watch_operations.recover_watch_work.run(writer, undefined);
+  assert.equal(db.prepare("SELECT status FROM outbox_messages WHERE dedupe_key LIKE 'follow:%' AND id<>?").get(claim.id)?.status, "cancelled");
+  scan();
+  const periodic = db.prepare("SELECT trigger_generation FROM watches WHERE id=?");
+  assert.equal(periodic.get(watch_ref)?.trigger_generation, 1);
+  assert.equal(current(), false);
+  assert.equal(db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(follow_up_ref)?.semantic_status, "processed");
+  scan();
+  assert.equal(periodic.get(watch_ref)?.trigger_generation, 2);
+  assert.equal(db.prepare("SELECT count(*) n FROM inbox_events WHERE kind='watch' AND semantic_status='pending'").get()?.n, 34);
+});
+
 test("late delivery cannot use a previous review generation or send it after recovery", async t => {
   const { core, db, register, f, tg } = await watch_topic_for_tests(t);
   const due_at_ms = Date.now() + 60_000;
