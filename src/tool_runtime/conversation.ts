@@ -8,6 +8,7 @@ import { get_pending_tool_batch, type ToolBatch } from "../agent/loop.js";
 import { get_session_basis } from "../context/conversation.js";
 import { session_access, session_receipt, session_request, session_work, type SessionTool } from "../contracts/conversation.js";
 import { run_claim, verify_run_claim } from "../runtime/run_lifecycle.js";
+import { get_session_active, list_session_candidates } from "../runtime/session-queue.js";
 import { define_operation } from "../store/db-operation.js";
 import { current_follow_up } from "../watch/lifecycle.js";
 import { apply_session_tool, type SessionOrigin } from "./session-effects.js";
@@ -113,18 +114,26 @@ function recover_receipts(db: DatabaseSync, work: Work, batch: ToolBatch, core_i
 function get_session_access(db: DatabaseSync, args: z.infer<typeof access_request>) {
   const { work } = args;
   const { claim, now } = verify_work(db, work);
-  const open = db.prepare(`SELECT c.state_json,m.status FROM agent_steps s JOIN model_calls m ON m.step_id=s.id
-    JOIN checkpoints c ON c.id=m.input_checkpoint_id AND c.run_id=s.run_id WHERE s.run_id=? AND s.status='running'
+  const prior = db.prepare(`SELECT c.state_json,m.status,s.status step_status FROM agent_steps s JOIN model_calls m ON m.step_id=s.id
+    JOIN checkpoints c ON c.id=m.input_checkpoint_id AND c.run_id=s.run_id WHERE s.run_id=?
       AND m.provider='anthropic' ORDER BY c.sequence DESC LIMIT 1`).get(work.run_ref);
-  const pending = db.prepare(`SELECT id,run_id FROM inbox_events WHERE scope_id=? AND semantic_status='pending'
-    AND (run_id=? OR run_id IS NULL) ORDER BY seq LIMIT 1`).get(work.scope.scope_ref, work.run_ref);
-  const input_ref = open ? JSON.parse(String(open.state_json)).active_input_ref : pending?.id ?? null;
-  const run = open || pending?.run_id ? work.run_ref : null;
-  const allowed = !!input_ref && !!get_origin(db, args, work, input_ref, run, now);
-  const receipts = allowed && open?.status === "succeeded"
-    ? recover_receipts(db, work, get_pending_tool_batch(db, claim), args.core_instance) : [];
-  return session_access.parse({ ...work, kind: "session_access", schema_version: 1, input_ref, allowed,
-    visible_input_refs: input_ref ? [input_ref] : [], receipts });
+  const snapshot = prior && z.object({ active_input_ref: z.uuid().nullable(), visible_input_refs: session_access.shape.visible_input_refs })
+    .parse(JSON.parse(z.string().parse(prior.state_json)));
+  const access = { ...work, kind: "session_access", schema_version: 1 };
+  if (prior?.step_status === "running" && snapshot) {
+    const { active_input_ref: input_ref, visible_input_refs } = snapshot;
+    const refs = prior.status === "succeeded" && input_ref ? [input_ref] : visible_input_refs;
+    const allowed = input_ref !== null && refs.every(ref => get_origin(db, args, work, ref, work.run_ref, now));
+    const receipts = allowed && prior.status === "succeeded"
+      ? recover_receipts(db, work, get_pending_tool_batch(db, claim), args.core_instance) : [];
+    return session_access.parse({ ...access, input_ref, allowed, candidate_input_refs: visible_input_refs, visible_input_refs, receipts });
+  }
+  const previous = snapshot?.active_input_ref ?? null;
+  const candidates = list_session_candidates(db, work.scope.scope_ref, work.run_ref, previous);
+  const readable = new Set(candidates.filter(row => get_origin(db, args, work, row.id, row.run_id, now)).map(row => row.id));
+  const active = get_session_active(candidates, previous, readable);
+  return session_access.parse({ ...access, input_ref: active?.id ?? null, allowed: !!active && readable.has(active.id),
+    candidate_input_refs: candidates.map(row => row.id), visible_input_refs: [...readable], receipts: [] });
 }
 
 function verify_invocation(db: DatabaseSync, args: Invocation) {

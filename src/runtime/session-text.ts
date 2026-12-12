@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { refuse_session_command, type SessionInput, type SessionResult } from "../contracts/session.js";
+import { failed_session_input } from "./session-queue.js";
 
 export function get_pending_text_notice(channel: "http" | "telegram", input_ref: string, stage: "receipt" | "barrier" = "receipt") {
   const command = channel === "telegram" ? `/withdraw ${input_ref}`
@@ -21,7 +22,8 @@ function recovery(db: DatabaseSync, input_ref: string): {
     WHERE e.id=? AND c.kind='session' AND e.kind='user_message' AND e.semantic_status='pending'
       AND e.processing_json IS NULL AND e.needs_clarification=0 AND e.clarification_json IS NULL
       AND e.clarification_message_id IS NULL AND json_type(e.payload_json,'$.text')='text'
-      AND (e.run_id IS NULL OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.id=e.run_id AND r.scope_id=e.scope_id AND r.status='failed'))
+      AND (e.run_id IS NULL OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.id=e.run_id AND r.scope_id=e.scope_id
+        AND (r.status='failed' OR (r.status='queued' AND ${failed_session_input}))))
       AND NOT EXISTS (SELECT 1 FROM inbox_events q WHERE q.resolved_by_event_id=e.id)
       AND NOT EXISTS (SELECT 1 FROM proposal_decisions d WHERE d.input_id=e.id)
       AND NOT EXISTS (SELECT 1 FROM outbox_messages m WHERE m.scope_id=e.scope_id AND m.dedupe_key IN

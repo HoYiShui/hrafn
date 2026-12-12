@@ -75,8 +75,10 @@ export const session_receipt = z.strictObject({ schema_version: z.literal(1), ki
   tool_name: z.enum(Object.keys(catalog)), tool_call_ref: z.uuid(), input_ref: z.uuid(),
   outcome: z.union([accepted, z.strictObject({ kind: z.literal("duplicate"), canonical_tool_call_ref: z.uuid(), result: accepted }),
     z.strictObject({ kind: z.literal("rejected"), reason: z.enum(["invalid_reference", "item_not_applicable", "input_not_eligible"]) })]) });
+export const session_batch_limit = 8;
+const batch_refs = z.array(z.uuid()).max(session_batch_limit);
 export const session_access = session_work.extend({ schema_version: z.literal(1), kind: z.literal("session_access"),
-  input_ref: z.uuid().nullable(), allowed: z.boolean(), visible_input_refs: z.array(z.uuid()).max(8),
+  input_ref: z.uuid().nullable(), allowed: z.boolean(), candidate_input_refs: batch_refs, visible_input_refs: batch_refs,
   receipts: z.array(session_receipt).max(32) });
 export const session_access_response = session_access.extend({ core_instance: z.uuidv4() });
 

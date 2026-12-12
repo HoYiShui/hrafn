@@ -14,6 +14,7 @@ import {
   append_run_event, has_unfinished_steps, run_claim, tool_call_statuses_sql, verify_run_claim,
   type FinalizeOutcome, type RunClaim,
 } from "../runtime/run_lifecycle.js";
+import { get_session_active, list_session_candidates } from "../runtime/session-queue.js";
 import { define_operation } from "../store/db-operation.js";
 import type { Database } from "../store/db.js";
 
@@ -48,7 +49,7 @@ export type ToolBatch = BoundStep & {
   kind: "tools";
   tools: (z.infer<typeof mapping> & { status: z.infer<typeof tool_status> })[];
 };
-export type RunStep = ModelStep | ToolBatch | { kind: "idle" } | { kind: "blocked" };
+export type RunStep = ModelStep | ToolBatch | { kind: "idle" } | { kind: "blocked" } | { kind: "reauthorize" };
 export type RunStepper = {
   model: z.infer<typeof model_plan>;
   batch_size?: number;
@@ -128,10 +129,24 @@ function get_tool_batch(db: DatabaseSync, claim: RunClaim, row: ModelRow): ToolB
 
 function fail_run(db: DatabaseSync, claim: RunClaim, reason: "step_limit" | "model_failure" | "access_denied", step?: StepRef) {
   const now = verify_run_claim(db, claim);
+  const prior = claim.scope.kind === "session" && get_latest_model(db, claim.run_ref);
+  const active = prior && get_binding(claim, prior).input.active_input_ref;
+  const followers = active && db.prepare(`SELECT 1 FROM inbox_events WHERE run_id=? AND id<>? AND semantic_status='pending' LIMIT 1`)
+    .get(claim.run_ref, active);
+  if (followers && prior && prior.status === "succeeded" && reason === "access_denied" && step) return;
   if (step) {
     const update = db.prepare(`UPDATE agent_steps SET status='failed',finished_at=max(?,created_at)
       WHERE id=? AND run_id=? AND status='running'`).run(now, step, claim.run_ref);
     if (update.changes !== 1) throw new Error("Missing open step");
+  }
+  if (followers && prior && active && (step || reason === "step_limit")) {
+    if (prior.status === "response_lost") db.prepare("UPDATE model_calls SET status='failed' WHERE id=?").run(prior.model_call_ref);
+    append_checkpoint(db, claim.run_ref, prior.step_ref, { version: 1, kind: "session_input_failed", input_ref: active,
+      model_call_ref: prior.model_call_ref, reason }, now);
+    const run = db.prepare(`UPDATE agent_runs SET status='queued',lease_owner=NULL,lease_expires_at=NULL
+      WHERE id=? AND status='running'`).run(claim.run_ref);
+    if (run.changes !== 1) throw new Error("Failed Session input lost its Run");
+    return;
   }
   const error = JSON.stringify({ kind: reason });
   const job = db.prepare(`UPDATE jobs SET status='dead_letter',error_json=?,finished_at=max(?,created_at)
@@ -163,7 +178,7 @@ function get_model_access(claim: RunClaim, plan: z.infer<typeof model_plan>, inp
   if (!("access" in plan) || !isDeepStrictEqual(plan.access.scope, claim.scope)
       || plan.access.run_ref !== claim.run_ref || plan.access.claim_generation !== claim.claim_generation
       || !input.active_input_ref || plan.access.input_ref !== input.active_input_ref
-      || (plan.access.kind === "session_access" ? !isDeepStrictEqual(plan.access.visible_input_refs, input.visible_input_refs)
+      || (plan.access.kind === "session_access" ? plan.access.allowed && !isDeepStrictEqual(plan.access.visible_input_refs, input.visible_input_refs)
         : input.visible_input_refs.length !== 1 || input.visible_input_refs[0] !== input.active_input_ref)) {
     throw new Error("Access does not match the active input");
   }
@@ -204,14 +219,30 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
   }
   if (has_unfinished_steps(db, run)) return { kind: "blocked" };
 
-  const pending = db.prepare(`SELECT id,kind,run_id FROM inbox_events WHERE scope_id=? AND semantic_status='pending'
-    AND (run_id=? OR run_id IS NULL) ORDER BY seq LIMIT max(?,(SELECT count(*) FROM inbox_events
-      WHERE scope_id=? AND run_id=? AND semantic_status='pending'))`)
-    .all(claim.scope.scope_ref, run, batch_size, claim.scope.scope_ref, run).map(row => pending_input.parse(row));
-  if (!pending.length) return { kind: "idle" };
   const previous = prior && get_binding(claim, prior).input.active_input_ref;
-  const active = pending.find(row => row.id === previous)
-    ?? pending.find(row => row.kind === "user_message" || row.kind === "user_callback") ?? pending[0];
+  let pending: z.infer<typeof pending_input>[];
+  let active: z.infer<typeof pending_input> | undefined;
+  if ("access" in plan && plan.access.kind === "session_access") {
+    const candidates = list_session_candidates(db, claim.scope.scope_ref, run, previous);
+    const readable = new Set(plan.access.visible_input_refs);
+    active = get_session_active(candidates, previous, readable);
+    if (plan.access.input_ref !== (active?.id ?? null)
+      || !isDeepStrictEqual(plan.access.candidate_input_refs, candidates.map(row => row.id))) return { kind: "reauthorize" };
+    if (!active) return { kind: "idle" };
+    pending = candidates.filter(row => readable.has(row.id));
+    if (candidates.some(row => row.run_id !== null && row !== active && (!plan.access.allowed || !readable.has(row.id)))) {
+      return { kind: "blocked" };
+    }
+    if (!plan.access.allowed) pending = [active];
+  } else {
+    pending = db.prepare(`SELECT id,kind,run_id FROM inbox_events WHERE scope_id=? AND semantic_status='pending'
+      AND (run_id=? OR run_id IS NULL) ORDER BY seq LIMIT max(?,(SELECT count(*) FROM inbox_events
+        WHERE scope_id=? AND run_id=? AND semantic_status='pending'))`)
+      .all(claim.scope.scope_ref, run, batch_size, claim.scope.scope_ref, run).map(row => pending_input.parse(row));
+    if (!pending.length) return { kind: "idle" };
+    active = pending.find(row => row.id === previous)
+      ?? pending.find(row => row.kind === "user_message" || row.kind === "user_callback") ?? pending[0];
+  }
   const input = parse_run_input(claim, { version: 1, kind: "run_input",
     visible_input_refs: pending.map(row => row.id), active_input_ref: active?.id });
   if (plan.provider === "anthropic" && claim.scope.kind === "general" && pending.length !== 1) {
@@ -332,6 +363,7 @@ export const step_operations = {
 export async function advance_run(db: Database, claim: RunClaim, stepper: RunStepper): Promise<FinalizeOutcome> {
   const step = await db.execute("prepare_run_step", { claim, model: stepper.model, batch_size: stepper.batch_size });
   if (step.kind === "blocked") return "unfinished";
+  if (step.kind === "reauthorize") return "continue";
   if (step.kind === "idle") return db.execute("finalize_run_if_idle", claim);
   let batch: ToolBatch | null;
   if (step.kind === "tools") batch = step;
