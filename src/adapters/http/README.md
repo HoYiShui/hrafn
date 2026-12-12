@@ -13,4 +13,6 @@
 
 `node:http` 将请求头限制为 8 KiB 并设置 2 秒头部期限。应用从解析完成的请求头起计 3 秒，JSON 请求体上限为 32 KiB。断开和截止会取消读体及尚未提交的数据库调用。提交后连接断开仍可查询回执。
 
-运行中的 API 与 [CLI](../../cli/README.md) 共用这些回执。agent 的 ToolRuntime 内部通道仍在后续计划中。
+[CLI](../../cli/README.md) 使用同一 API。`GET /v1/results/<id>` 按原回执身份查回 General 输入的 `event_ref` 和 `state`。状态为 `pending`、`failed`、`no_reply` 或 `reply`。`reply` 包含正文和投递状态。HTTP 的 `available` 表示可以读取。Telegram 使用与接收回执相同的聊天、更新和用户标识。
+
+`POST /v1/tools` 仅在独立的回环端口上接受 `TOOL_RUNTIME_TOKEN`。外部 API 令牌不能调用[内部工具](../../tool_runtime/README.md)。

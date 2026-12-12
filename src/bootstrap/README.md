@@ -1,4 +1,4 @@
-# 启动 core
+# 启动 core 和 agent
 
 用 `pnpm start:core` 启动 core。为 `HRAFN_DB_PATH` 指定隔离 SQLite 文件的绝对路径。父目录须已存在。core 缺少该变量时在创建角色进程前退出。
 
@@ -16,8 +16,12 @@
 
 ## 进程边界
 
-`pnpm dev` 和 `pnpm start:*` 通过 `main.ts` 进入配置分发者。分发者校验所有选定角色后才启动任何进程。当前装配 core。包含 agent 或 reconciler 的选择整体退出，错误仅包含字段路径或角色名。
+运行 `mise exec -- pnpm dev --roles=core,agent` 启动两个子进程。也可分别运行 `pnpm start:core` 和 `pnpm start:agent`。`main.ts` 在创建进程前校验全部选定角色。包含 reconciler 的选择整体退出。
 
-`build_role_env` 只给每个子进程传递该角色所需的环境变量。当前只有 core 接收 `HRAFN_DB_PATH`。凭据不进入角色命令行。`NODE_OPTIONS`、`NODE_V8_COVERAGE` 和其他角色的配置留在父进程。
+两个角色共享 `HRAFN_DB_PATH`、`TOOL_RUNTIME_PORT` 和 `TOOL_RUNTIME_TOKEN`。core 单独运行时可同时省略后两项以禁用工具服务。工具端口与令牌须和外部 API 分开。只有 core 接收 API 与 Telegram 配置。
+
+只有 agent 接收 `ANTHROPIC_API_KEY` 和 `LLM_MODEL`，两项都必填。`LLM_TIMEOUT_MS` 默认 30000，范围为 1 至 300000 毫秒。`ANTHROPIC_BASE_URL` 可选。离线测试必须指向本机回放服务，见 [General 联调](../../README.md#联调-general-对话)。
+
+`build_role_env` 按角色筛选环境变量。两个子进程都不接收交易所配置、`NODE_OPTIONS` 或 `NODE_V8_COVERAGE`。凭据不进入角色命令行。
 
 同一个数据库文件只允许一个 core。core 持有独立的 `.core-lock` 文件锁，直到 HTTP、轮询、Outbox 和数据库线程全部退出。`SIGINT`、`SIGTERM` 或分发者的 IPC 断开都会取消新工作并等待在途调用结束。请保留运行中的数据文件和锁文件。
