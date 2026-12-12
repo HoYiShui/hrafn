@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
@@ -10,9 +12,11 @@ import type { RunClaim } from "../../src/runtime/run_lifecycle.js";
 import { run_transaction } from "../../src/store/db-connection.js";
 import { database_operations } from "../../src/store/db-operations.js";
 import { session_operations } from "../../src/tool_runtime/session.js";
+import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
+import { chat_id, create_telegram_fixture_for_tests, topic_id } from "../scenarios/telegram-fixture.js";
 
 const source = "telegram:123";
-const target = { channel: "telegram", chat_id: "-100", topic: { kind: "topic", topic_id: "12" } };
+const target = { channel: "telegram", chat_id: String(chat_id), topic: { kind: "topic", topic_id: String(topic_id) } };
 const first = "42";
 const second = "43";
 const private_text = "second sender private text";
@@ -20,10 +24,10 @@ const read = { type: "tool_use", id: "read", name: "build_session_context", inpu
 const disposition = { type: "tool_use", id: "finish", name: "record_input_processing", input: {
   kind: "done", basis: "original answer", outcome: { kind: "reply", reply: { content: "obsolete answer" } } } };
 
-function setup_for_tests(t: TestContext) {
-  const db = new DatabaseSync(":memory:");
+function setup_for_tests(t: TestContext, path?: string) {
+  const db = new DatabaseSync(path ?? ":memory:", { timeout: 1000 });
   t.after(() => db.close());
-  db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
+  if (!path) db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
   const operations = { ...database_operations, ...session_operations };
   function execute<R>(operation: { mode: "read" | "write"; run(db: DatabaseSync, args: unknown): R }, args: unknown) {
     return run_transaction(db, operation.mode, 1, undefined, () => operation.run(db, args));
@@ -51,7 +55,7 @@ function setup_for_tests(t: TestContext) {
     assert.ok(work);
     return work;
   }
-  const channels = (users: string[]) => ({ core_instance: randomUUID(), api_enabled: true,
+  const channels = (users: string[], core_instance: string = randomUUID()) => ({ core_instance, api_enabled: true,
     telegram: { source, chats: [target.chat_id], users } });
   const core = channels([first, second]);
   const work = ({ scope, run_ref, claim_generation }: RunClaim) => ({ scope, run_ref, claim_generation });
@@ -80,13 +84,13 @@ function setup_for_tests(t: TestContext) {
     assert.ok(batch);
     return batch;
   }
-  function register(claim: RunClaim, batch: ToolBatch, index: number) {
+  function register(claim: RunClaim, batch: ToolBatch, index: number, server = core) {
     const call = batch.tools[index];
     assert.ok(call);
     const request = { kind: "session_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
-      host: { ...work(claim), core_instance: core.core_instance, input_ref: batch.input.active_input_ref,
+      host: { ...work(claim), core_instance: server.core_instance, input_ref: batch.input.active_input_ref,
         tool_call_ref: call.tool_call_ref, model_call_ref: batch.model_call_ref } };
-    execute(operations.register_session_tool, { ...core, request });
+    execute(operations.register_session_tool, { ...server, request });
     return request;
   }
   const commit = (request: object, server = core) => execute(operations.commit_session_tool, { ...server, request });
@@ -129,7 +133,6 @@ for (const follower of [false, true]) {
     assert.deepEqual(grant.receipts, []);
     app.prepare(claim, grant);
     const call = app.db.prepare("SELECT status,input_id FROM tool_calls WHERE id=?").get(request.host.tool_call_ref);
-    t.diagnostic(JSON.stringify({ call, run: app.db.prepare("SELECT status FROM agent_runs").get(), a: app.result(a), b: b && app.result(b) }));
     assert.equal(call?.status, "failed");
     assert.equal(call.input_id, a);
     assert.equal(saved?.status, "succeeded");
@@ -216,6 +219,65 @@ for (const alias of [false, true]) {
   });
 }
 
+test("Restarted core rejects a saved disposition and agent sends only fresh text to the model", async t => {
+  const tg = await create_telegram_fixture_for_tests(t, 123);
+  const fixture = await create_core_fixture_for_tests(t);
+  const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  const first_core = await fixture.start({ ...tools, ...tg.env });
+  const app = setup_for_tests(t, fixture.db);
+  const a = app.send(first, "original request");
+  const b = app.send(second, private_text);
+  const claim = app.claim();
+  const batch = app.reply(claim, [{ type: "text", text: private_text }, disposition]);
+  const post = (path: string, body: object) => fetch(`http://127.0.0.1:${tools.TOOL_RUNTIME_PORT}/v1/${path}`, {
+    method: "POST", headers: { authorization: `Bearer ${tools.TOOL_RUNTIME_TOKEN}`, "content-type": "application/json" },
+    body: JSON.stringify(body), signal: AbortSignal.timeout(4000),
+  });
+  const { scope, run_ref, claim_generation } = claim;
+  const response = await post("session/access", { scope, run_ref, claim_generation });
+  const { core_instance } = z.object({ allowed: z.literal(true), core_instance: z.uuid() }).parse(await response.json());
+  const request = app.register(claim, batch, 0, app.channels([first, second], core_instance));
+  first_core.child.kill("SIGKILL");
+  assert.equal((await first_core.finished).signal, "SIGKILL");
+  await fixture.start({ ...tools, ...tg.env, TELEGRAM_ALLOWED_USER_IDS: first });
+  const denied = await post("tools", request);
+  assert.equal(denied.status, 403);
+  await denied.body?.cancel();
+  app.db.prepare("UPDATE agent_runs SET lease_expires_at=? WHERE id=?").run(Date.now(), run_ref);
+  const fresh = app.send(first, "fresh message");
+  const requests: string[] = [];
+  const model = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    requests.push(Buffer.concat(chunks).toString());
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ model: "synthetic", role: "assistant", type: "message", id: randomUUID(),
+      usage: { input_tokens: 5, output_tokens: 8 }, stop_reason: "end_turn", content: [{ type: "text", text: "fresh answer" }] }));
+  });
+  model.listen(0, "127.0.0.1");
+  await once(model, "listening");
+  const address = model.address();
+  assert.ok(address && typeof address !== "string");
+  const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: fixture.db,
+    ANTHROPIC_API_KEY: randomUUID(), LLM_MODEL: "synthetic", ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}` });
+  try {
+    await wait_for_for_tests(() => [...tg.messages.values()].some(message => message.text === "fresh answer"), 8000);
+    assert.equal(app.result(a)?.state, "failed");
+    assert.equal(app.result(b)?.state, "failed");
+    assert.equal(app.result(fresh)?.state, "reply");
+    assert.equal(requests.length, 1);
+    assert.match(String(requests[0]), /fresh message/);
+    assert.doesNotMatch(String(requests[0]), /original request|second sender private text|obsolete answer/);
+    assert.ok(!tg.calls.some(call => String(call.args.text).includes("obsolete answer")));
+    assert.equal(app.post(app.approve).reason, "pending_text");
+  } finally {
+    agent.child.kill("SIGTERM");
+    await agent.finished;
+    model.close();
+    model.closeAllConnections();
+  }
+});
+
 test("Session completion after a lost denial cannot resume the rejected conversation", t => {
   const app = setup_for_tests(t);
   const a = app.send(first, "original question");
@@ -289,7 +351,6 @@ test("Session revocation of a visible sender after a read never resends the prio
   const checkpoints = app.db.prepare("SELECT * FROM checkpoints ORDER BY sequence").all();
   const result = app.db.prepare("SELECT * FROM tool_calls").get();
   const next = app.prepare(claim, app.access(claim, app.channels([first])));
-  t.diagnostic(JSON.stringify({ next: next.kind, run: app.db.prepare("SELECT status FROM agent_runs").get(), a: app.result(a), b: app.result(b) }));
   assert.equal(next.kind, "blocked");
   assert.equal(app.result(a)?.state, "failed");
   assert.equal(app.result(b)?.state, "failed");
