@@ -108,11 +108,11 @@ function create_bootstrap_directory_for_tests(t: TestContext): string {
   return directory;
 }
 
-function run_bootstrap_for_tests(args: string[], cwd: string, env: NodeJS.ProcessEnv = {}) {
+function run_bootstrap_for_tests(args: string[], cwd: string, env: NodeJS.ProcessEnv = {}, entry = "main.ts") {
   return spawnSync(process.execPath, [
     "--disable-warning=ExperimentalWarning", "--import", import.meta.resolve("tsx"),
     "--import", `data:text/javascript,${encodeURIComponent(deny_startup_io)}`,
-    fileURLToPath(new URL("../../src/bootstrap/main.ts", import.meta.url)), ...args,
+    fileURLToPath(new URL(`../../src/bootstrap/${entry}`, import.meta.url)), ...args,
   ], { cwd, env, encoding: "utf8", timeout: 5000 });
 }
 
@@ -127,15 +127,32 @@ test("CLI help succeeds and describes core startup without creating files", (t) 
   assert.deepEqual(readdirSync(directory), []);
 });
 
-test("CLI rejects unassembled selections before starting any role or creating a database", (t) => {
+test("CLI rejects every selection missing reconciler read authorization before starting any role", (t) => {
   const directory = create_bootstrap_directory_for_tests(t);
+  const env = { ...full_env, HRAFN_DB_PATH: join(directory, "not-created.sqlite"),
+    HRAFN_SIM_READ_PORT: "", HRAFN_SIM_READ_TOKEN: "" };
   for (const selection of selections.filter(selection => selection.includes("reconciler"))) {
-    const result = run_bootstrap_for_tests([`--roles=${selection}`], directory, full_env);
+    const result = run_bootstrap_for_tests([`--roles=${selection}`], directory, env);
     assert.ifError(result.error);
     assert.equal(result.status, 1);
     assert.equal(result.stdout, "");
-    assert.equal(result.stderr, `bootstrap not implemented: ${selection}\n`);
+    assert.equal(result.stderr, "reconciler: HRAFN_SIM_READ_PORT: missing configuration\n");
     assert.deepEqual(readdirSync(directory), []);
+  }
+});
+
+test("both reconciler startup entry points reject incomplete database and read configuration", (t) => {
+  const directory = create_bootstrap_directory_for_tests(t);
+  const env = { ...full_env, HRAFN_DB_PATH: join(directory, "not-created.sqlite") };
+  for (const entry of ["main.ts", "role-process.ts"]) {
+    for (const field of ["HRAFN_DB_PATH", "HRAFN_SIM_READ_PORT", "HRAFN_SIM_READ_TOKEN"]) {
+      const result = run_bootstrap_for_tests(["--roles=reconciler"], directory, { ...env, [field]: "" }, entry);
+      assert.ifError(result.error);
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, "");
+      assert.equal(result.stderr, `reconciler: ${field}: missing configuration\n`);
+      assert.deepEqual(readdirSync(directory), []);
+    }
   }
 });
 

@@ -187,3 +187,16 @@ export function parse_role_config(role: Role, source: Readonly<NodeJS.ProcessEnv
   const reason = typeof field === "string" && !(field in env) ? "missing configuration" : "invalid configuration";
   return { kind: "error", error: { path, reason } };
 }
+
+const required_startup_fields = {
+  core: ["HRAFN_DB_PATH"],
+  agent: ["HRAFN_DB_PATH", "TOOL_RUNTIME_PORT", "TOOL_RUNTIME_TOKEN"],
+  reconciler: ["HRAFN_DB_PATH", "HRAFN_SIM_READ_PORT", "HRAFN_SIM_READ_TOKEN"],
+} satisfies Record<Role, readonly string[]>;
+
+export function parse_role_config_for_startup(role: Role, source: Readonly<NodeJS.ProcessEnv>): Result<RoleConfig, ParseError> {
+  const parsed = parse_role_config(role, source);
+  if (parsed.kind === "error") return parsed;
+  const missing = required_startup_fields[role].find(field => !Object.hasOwn(parsed.value, field));
+  return missing === undefined ? parsed : { kind: "error", error: { path: [missing], reason: "missing configuration" } };
+}
