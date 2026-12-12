@@ -41,7 +41,10 @@ const level = z.strictObject({ price: decimal, quantity: decimal });
 export const market_facts = z.strictObject({ exchange, market: z.enum(["BTC", "BTC_USDC"]), status, reason: identifier,
   transport: z.enum(["rest", "ws"]).nullable(), observed_at_ms: timestamp.nullable(), source_time_us: source_time,
   update_id: z.string().regex(/^\d{1,30}$/).nullable(), quote: z.strictObject({ bid: level, ask: level }).nullable() });
+const unavailable = z.strictObject({ kind: z.literal("unknown"), reason: identifier });
 export const session_facts = z.strictObject({ kind: z.literal("session_facts"), session_ref: z.uuid(),
+  monitoring: z.literal(false), backpack_mark: z.strictObject({ BTC: unavailable, ETH: unavailable, SOL: unavailable }),
+  sol_spot_hedge: unavailable,
   account: z.union([account_facts, z.strictObject({ status: z.literal("unknown"), reason: identifier })]),
   market: z.union([market_facts.extend({ source: source_version, network: identifier }),
     z.strictObject({ status: z.literal("unknown"), reason: identifier })]) });

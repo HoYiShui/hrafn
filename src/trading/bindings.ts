@@ -1,14 +1,14 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { demo_account, refuse_session_command, type SessionInput, type SessionResult } from "../contracts/session.js";
+import { binding_account, demo_account, refuse_session_command, type SessionInput, type SessionResult } from "../contracts/session.js";
 
 const open_binding = z.object({ binding_ref: z.string(), account_ref: z.string(), session_ref: z.string(),
   status: z.enum(["active", "closing"]), generation: z.int().positive() });
 const snapshot = z.object({ account_generation: z.int().nonnegative(), session_count: z.int().nonnegative(),
   account_owner: open_binding.nullable(), session_owner: open_binding.nullable() });
 export const binding_intent = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("bind"), account_ref: demo_account, snapshot }),
+  z.object({ action: z.literal("bind"), account_ref: binding_account, snapshot }),
   z.object({ action: z.literal("unbind"), binding_ref: z.uuid(), snapshot }),
 ]);
 export type BindingIntent = z.infer<typeof binding_intent>;
@@ -41,8 +41,14 @@ export function has_demo_account(db: DatabaseSync, account: string) {
     AND capabilities_json='{}' AND read_authorization_json='{}'`).get(account);
 }
 
+export function has_binding_account(db: DatabaseSync, account: string) {
+  if (!z.uuid().safeParse(account).success) return has_demo_account(db, account);
+  return !!db.prepare(`SELECT 1 FROM accounts WHERE id=? AND network IN ('MAINNET','TESTNET','replay')
+    AND credential_config_ref='core:'||exchange||':read' AND json_extract(capabilities_json,'$.read_only')=1`).get(account);
+}
+
 export function get_binding_refusal(db: DatabaseSync, session: string, account: string, intent: BindingIntent) {
-  if (!has_demo_account(db, account)) return refuse_session_command("invalid_account", "仅允许合成账户。");
+  if (!has_binding_account(db, account)) return refuse_session_command("invalid_account", "账户不可用。");
   const before = intent.snapshot;
   const current = get_binding_snapshot(db, account, session);
   if (intent.action === "bind") {
@@ -86,7 +92,7 @@ export function apply_binding_decision(db: DatabaseSync, input: SessionInput, it
 }
 
 export const binding_identity = z.strictObject({ binding_ref: z.uuid(), session_ref: z.uuid(),
-  account_ref: demo_account, generation: z.int().positive() });
+  account_ref: binding_account, generation: z.int().positive() });
 export type BindingIdentity = z.infer<typeof binding_identity>;
 
 export function list_closing_bindings(db: DatabaseSync) {

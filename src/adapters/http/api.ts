@@ -34,6 +34,14 @@ export async function route_api_request(
     if (!args.success) reject_http(400, "INVALID_SESSION");
     return record_session_request(sessions, request, { kind: "create", args: args.data });
   }
+  if (method === "GET" && pathname.startsWith("/v1/sessions/") && pathname.endsWith("/facts")) {
+    const ref = z.uuid().safeParse(pathname.slice("/v1/sessions/".length, -"/facts".length));
+    if (!ref.success) reject_http(404, "NOT_FOUND");
+    if (has_query && (search_params.size !== 1 || search_params.get("refresh") !== "1")) reject_http(400, "INVALID_QUERY");
+    const body = await sessions.get_session_facts(ref.data, has_query, signal);
+    if (!body) reject_http(404, "NOT_FOUND");
+    return { status: 200, body };
+  }
   if (!has_query && pathname.startsWith("/v1/sessions/")) {
     const parsed = z.uuid().safeParse(pathname.slice("/v1/sessions/".length));
     if (!parsed.success) reject_http(404, "NOT_FOUND");

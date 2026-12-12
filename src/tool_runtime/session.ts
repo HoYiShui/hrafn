@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { api_principal, request_id } from "../adapters/http/protocol.js";
 import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
+import { fact_operations } from "../context/facts.js";
 import { get_session_history } from "../context/session.js";
 import { create_session, decision, demo_account, refuse_session_command, session_command, session_confirmation,
   type Session, type SessionInput, type SessionResult } from "../contracts/session.js";
@@ -111,6 +112,7 @@ function apply_session_command(db: DatabaseSync, input: SessionInput, action: Se
 }
 
 export const session_operations = {
+  ...fact_operations,
   get_session_history,
   record_session_command: define_operation("write", request, (db, args) => {
     const { origin, operation, request_id, now } = args;

@@ -8,11 +8,12 @@ import { poll_telegram, type TelegramPollStatus } from "../adapters/telegram/pol
 import type { TelegramAccess } from "../adapters/telegram/protocol.js";
 import { run_outbox } from "../delivery/outbox-worker.js";
 import { open_database } from "../store/db.js";
+import { create_fact_sources } from "../tool_runtime/facts.js";
 import type { RoleConfig } from "./config.js";
 import { start_session_runtime } from "./session-runtime.js";
 import { resolve_core_database, start_core_instance } from "./core-lock.js";
 
-export async function start_core(config: Extract<RoleConfig, { kind: "core" }>): Promise<void> {
+export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, sources = create_fact_sources(config)): Promise<void> {
   if (!config.HRAFN_DB_PATH) throw new Error("HRAFN_DB_PATH required");
   const shutdown = new AbortController();
   let externally_stopped = false;
@@ -24,7 +25,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>):
     if (process.send && !process.connected) return;
     process.umask(0o077);
     const path = resolve_core_database(config.HRAFN_DB_PATH);
-    await using sessions = await start_session_runtime(path);
+    await using sessions = await start_session_runtime(path, sources);
     const db = await open_database(path, { busy_timeout_ms: 1000, max_attempts: 1 });
     try {
       if (shutdown.signal.aborted) return;

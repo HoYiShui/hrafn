@@ -2,8 +2,9 @@ import { parseArgs } from "node:util";
 import { z } from "zod";
 import { api_port, api_token, loopback, max_body_bytes, request_id, scope_selector, user_message } from "../adapters/http/protocol.js";
 import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
+import { session_facts } from "../contracts/facts.js";
 
-export const api_commands = z.enum(["send", "receipt", "result", "health", "health-pin"]);
+export const api_commands = z.enum(["send", "receipt", "result", "health", "health-pin", "facts"]);
 type ApiCommand = z.infer<typeof api_commands>;
 
 export const api_usage = {
@@ -11,6 +12,7 @@ export const api_usage = {
   receipt: "receipt --request-id <id> [--scope <general|session:id>] [--telegram-user <id>]",
   result: "result --request-id <id> [--scope <general|session:id>] [--telegram-user <id>]",
   health: "health",
+  facts: "facts <session_ref> [--refresh]",
   "health-pin": "health-pin --request-id <id> --revision <n> --enabled <true|false> [--chat-id=<id> [--topic-id <id>]]",
 } satisfies Record<ApiCommand, string>;
 
@@ -54,6 +56,11 @@ type ApiError = keyof typeof api_errors | "invalid_arguments";
 const revision_arg = z.string().regex(/^(0|[1-9][0-9]*)$/).transform(Number).pipe(z.int().nonnegative());
 
 function parse_client_options(command: ApiCommand, args: string[]) {
+  if (command === "facts") {
+    const id = z.uuid().safeParse(args[0]);
+    if (!id.success || args.length > 2 || (args.length === 2 && args[1] !== "--refresh")) return;
+    return { kind: command, id: id.data, refresh: args.length === 2 };
+  }
   if (command === "health") return args.length ? undefined : { kind: "health" as const };
   const { values } = parseArgs({ args, options: {
     "request-id": { type: "string", multiple: true },
@@ -126,7 +133,10 @@ export async function run_api_command(command: ApiCommand, args: string[], write
   const url = new URL(`http://${loopback}:${port.data}/v1/health`);
   const headers = new Headers({ Authorization: `Bearer ${token.data}` });
   let body: string | undefined;
-  if (options.kind === "health-pin") {
+  if (options.kind === "facts") {
+    url.pathname = `/v1/sessions/${options.id}/facts`;
+    if (options.refresh) url.searchParams.set("refresh", "1");
+  } else if (options.kind === "health-pin") {
     url.pathname = "/v1/health/pin";
     body = options.body;
   } else if (options.kind !== "health") {
@@ -159,7 +169,8 @@ export async function run_api_command(command: ApiCommand, args: string[], write
       if ([400, 413, 415].includes(response.status)) return write_error("invalid_arguments");
       return write_error("api_unavailable");
     }
-    const schema = options.kind === "health" ? health : options.kind === "health-pin" ? applied_pin
+    const schema = options.kind === "facts" ? session_facts.extend({ schema_version: z.literal(1), session_ref: z.literal(options.id) })
+      : options.kind === "health" ? health : options.kind === "health-pin" ? applied_pin
       : options.kind === "result" ? general_result : receipt;
     const parsed = schema.safeParse(await read_response(response));
     if (!parsed.success) return write_error("api_unavailable");

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
 import { connect_database } from "../store/db-client.js";
 import { retry_database_while_busy } from "../store/db.js";
+import { create_fact_reader, type FactSources } from "../tool_runtime/facts.js";
 import type { session_operations, SessionRequest } from "../tool_runtime/session.js";
 import type { BindingIdentity } from "../trading/bindings.js";
 import { acquire_core_lock, resolve_core_database } from "./core-lock.js";
@@ -10,7 +11,7 @@ type Execution = { controller: AbortController; done: Promise<void> };
 type Group = { live: Set<Execution>; closing: boolean; exited: number };
 export type SessionRuntime = Awaited<ReturnType<typeof start_session_runtime>>;
 
-export async function start_session_runtime(database: string) {
+export async function start_session_runtime(database: string, sources: FactSources = { accounts: [] }) {
   const path = resolve_core_database(database);
   const lock = acquire_core_lock(path);
   const instance = randomUUID();
@@ -58,6 +59,7 @@ export async function start_session_runtime(database: string) {
 
   return {
     run_binding_work,
+    get_session_facts: create_fact_reader(db, sources, run_binding_work),
     record: (request: SessionRequest, signal?: AbortSignal) => db.execute("record_session_command", request, signal),
     history: (session_ref: string, signal?: AbortSignal) => db.execute("get_session_history", session_ref, signal),
     async run_unbindings(signal: AbortSignal) {
@@ -68,6 +70,7 @@ export async function start_session_runtime(database: string) {
     },
     async [Symbol.asyncDispose]() {
       stopping = true;
+      sources.market?.feed.stop();
       const executions = Array.from(groups.values()).flatMap(group => Array.from(group.live));
       for (const execution of executions) execution.controller.abort();
       await Promise.all(executions.map(execution => execution.done));
