@@ -24,8 +24,8 @@ export function telegram_callback_for_tests(update_id: number, user: number) {
 type Call = { method: string; args: Record<string, unknown> };
 type Hook = (call: Call, response: ServerResponse) => Promise<boolean> | boolean;
 
-export async function create_telegram_fixture_for_tests(t: TestContext) {
-  const token = `781:${randomUUID()}`;
+export async function create_telegram_fixture_for_tests(t: TestContext, bot_id = 781) {
+  const token = `${bot_id}:${randomUUID()}`;
   const calls: Call[] = [];
   const hooks = new Map<string, Hook>();
   const pins = new Map<string, number>();

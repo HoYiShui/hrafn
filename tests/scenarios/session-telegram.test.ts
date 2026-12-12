@@ -386,6 +386,63 @@ for (const revoked of [true, false]) {
   });
 }
 
+test("Topic cancels queued Session replies when their bot or Topic route changes", async t => {
+  const tg = await create_telegram_fixture_for_tests(t);
+  const next_bot = await create_telegram_fixture_for_tests(t, 782);
+  const f = await create_core_fixture_for_tests(t);
+  const core = await f.start(tg.env);
+  using db = new DatabaseSync(f.db, { readOnly: true });
+  const { message, delivered } = topic_for_tests(tg, db);
+  message(1, "/session original");
+  await delivered(/请选择.*账户/u);
+  const reply = db.prepare(`SELECT o.status,o.attempts FROM inbox_events e JOIN outbox_messages o
+    ON o.dedupe_key IN ('telegram:reply:'||e.id,'telegram:pending:'||e.id) WHERE e.source_event_id=?`);
+  function limit_next_send(fixture: typeof tg) {
+    fixture.hooks.set("sendMessage", (_call, response) => {
+      fixture.hooks.delete("sendMessage");
+      response.writeHead(429).end(JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 2 } }));
+      return true;
+    });
+  }
+  async function wait_for_retry(request: string) {
+    await wait_for_for_tests(() => reply.get(request)?.status === "queued" && reply.get(request)?.attempts === 1);
+  }
+  async function wait_for_terminal(request: string) {
+    await wait_for_for_tests(() => ["sent", "cancelled"].includes(String(reply.get(request)?.status)));
+    assert.equal(reply.get(request)?.status, "cancelled");
+  }
+
+  limit_next_send(tg);
+  message(2, "/session duplicate");
+  await wait_for_retry("2");
+  assert.equal(core.child.kill("SIGTERM"), true);
+  assert.equal((await core.finished).status, 0);
+  const rotated = await f.start(next_bot.env);
+  await wait_for_terminal("2");
+  assert.equal(next_bot.calls.filter(c => c.method === "sendMessage").length, 0);
+  assert.equal(next_bot.messages.size, 0);
+
+  limit_next_send(next_bot);
+  next_bot.updates.push(telegram_message_for_tests(3, "待处理文本", { thread: topic_id }));
+  await wait_for_retry("3");
+  assert.equal(rotated.child.kill("SIGTERM"), true);
+  assert.equal((await rotated.finished).status, 0);
+  const moved = topic_id + 1;
+  using writer = new DatabaseSync(f.db);
+  assert.equal(writer.prepare("UPDATE trading_sessions SET route_json=json_set(route_json,'$.topic.topic_id',?)")
+    .run(String(moved)).changes, 1);
+  const before_restart = next_bot.calls.length;
+  await f.start(next_bot.env);
+  await wait_for_terminal("3");
+  assert.equal(next_bot.calls.slice(before_restart).filter(c => c.method === "sendMessage").length, 0);
+  assert.equal(next_bot.messages.size, 0);
+  next_bot.updates.push(telegram_message_for_tests(4, "/binding", { thread: moved }));
+  await wait_for_for_tests(() => reply.get("4")?.status === "sent");
+  const [lookup] = next_bot.messages.values();
+  assert.equal(lookup?.message_thread_id, moved);
+  assert.match(String(lookup?.text), /当前未绑定/u);
+});
+
 for (const state of ["closing", "active"] as const) {
   test(`Topic suppresses a rate-limited ${state} notice after release and rebinding`, async t => {
     const tg = await create_telegram_fixture_for_tests(t);
