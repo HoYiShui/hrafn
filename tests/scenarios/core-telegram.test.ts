@@ -81,6 +81,61 @@ test("Telegram reconnects and keeps whitelisted General and mapped Topic events 
   assert.equal(tg.calls.filter((call) => call.method === "sendMessage").length, 2);
 });
 
+test("Telegram rejects ambiguous JSON and unexpected identities before recording Inbox or Outbox rows", { timeout: 12_000 }, async (t) => {
+  const f = await create_core_fixture_for_tests(t);
+  const tg = await create_telegram_fixture_for_tests(t);
+  const update = telegram_message_for_tests(30, "/hrafn_receipt");
+  const payloads = [
+    `{"ok":true,"ok":true,"result":[${JSON.stringify(update)}]}`,
+    String.raw`{"ok":true,"result":[${JSON.stringify(update).replace('"id":42', '"id":99,"\\u0069d":42')} ]}`,
+    JSON.stringify({ ok: true, result: [
+      { ...telegram_message_for_tests(31, "/hrafn_receipt"), principal: { kind: "user", id: "claimed" } },
+      { ...telegram_message_for_tests(32, "/hrafn_receipt"), callback_query: {} },
+      { ...telegram_message_for_tests(33, "/hrafn_receipt"), message: { ...update.message, sender_chat: { id: chat_id } } },
+    ] }),
+    `{"ok":true,"result":[${JSON.stringify(telegram_message_for_tests(34, "/hrafn_receipt")).replace('"id":42', '"id":42.00000000000000001')}]}`,
+  ];
+  tg.hooks.set("getUpdates", (_call, res) => {
+    const payload = payloads.shift();
+    if (payload === undefined) return false;
+    res.end(payload);
+    return true;
+  });
+  tg.updates.push(telegram_message_for_tests(35, "/hrafn_receipt"));
+  await f.start(tg.env);
+  using sql = new DatabaseSync(f.db, { readOnly: true });
+  await wait_for_for_tests(() => tg.calls.some((call) => call.method === "getUpdates" && call.args.offset === 36));
+  const rows = sql.prepare("SELECT source_event_id FROM inbox_events ORDER BY seq").all();
+  assert.deepEqual(rows.map((row) => row.source_event_id), ["35"]);
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 1);
+  assert.equal((await f.api(`/v1/receipts/${chat_id}:35?telegram_user_id=${user_id}`)).status, 200);
+});
+
+test("health pin rejects duplicate JSON fields, self-reported identities and dot IDs", { timeout: 10_000 }, async (t) => {
+  const f = await create_core_fixture_for_tests(t);
+  const tg = await create_telegram_fixture_for_tests(t);
+  await f.start(tg.env);
+  const choice = { enabled: false, expected_revision: 0, target };
+  const valid = JSON.stringify(choice);
+  const cases: readonly [string, string, string][] = [
+    ["duplicate", valid.replace('"kind":"general"', '"kind":"topic","kind":"general"'), "INVALID_JSON"],
+    ["claimed", JSON.stringify({ ...choice, principal: { kind: "user", id: "claimed" } }), "INVALID_HEALTH_SETTING"],
+    [".", valid, "INVALID_REQUEST_ID"],
+    ["..", valid, "INVALID_REQUEST_ID"],
+  ];
+  for (const [id, body, code] of cases) {
+    await t.test(id, async () => {
+      const result = await f.api("/v1/health/pin", { method: "POST", id, body });
+      assert.equal(result.status, 400);
+      assert.deepEqual(await result.json(), { schema_version: 1, error: { code } });
+    });
+  }
+  using sql = new DatabaseSync(f.db, { readOnly: true });
+  for (const table of ["inbox_events", "jobs", "health_settings", "outbox_messages"]) {
+    assert.equal(sql.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n, 0, table);
+  }
+});
+
 test("health pin uses durable choices, late receipts and targeted cleanup without overwriting another pin", { timeout: 15_000 }, async (t) => {
   const f = await create_core_fixture_for_tests(t);
   const tg = await create_telegram_fixture_for_tests(t);

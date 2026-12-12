@@ -69,16 +69,16 @@ export async function create_core_fixture_for_tests(t: TestContext) {
     return proc;
   }
 
-  function api(path: string, options: { method?: string; body?: object; id?: string; authorized?: boolean } = {}) {
+  function api(path: string, options: { method?: string; body?: object | string; id?: string; authorized?: boolean } = {}) {
     const { method = "GET", body, id, authorized = true } = options;
     return fetch(`http://127.0.0.1:${port}${path}`, {
       method,
       headers: {
         Authorization: `Bearer ${authorized ? token : "invalid"}`,
         ...(id && { "Idempotency-Key": id }),
-        ...(body && { "Content-Type": "application/json" }),
+        ...(body !== undefined && { "Content-Type": "application/json" }),
       },
-      ...(body && { body: JSON.stringify(body) }),
+      ...(body !== undefined && { body: typeof body === "string" ? body : JSON.stringify(body) }),
       signal: AbortSignal.timeout(6000),
     });
   }

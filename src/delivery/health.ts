@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { telegram_target } from "../adapters/telegram/protocol.js";
-import { api_principal } from "../adapters/http/protocol.js";
+import { api_principal, request_id } from "../adapters/http/protocol.js";
 import { ingress_operations } from "../runtime/ingress.js";
 import { define_operation } from "../store/db-operation.js";
 import { enqueue_message, get_health_setting, health_text, outbox_operation, outbox_status, refresh_health_outbox } from "./outbox-store.js";
@@ -69,7 +69,7 @@ export const health_operations = {
       return null;
     }),
   get_delivery_status: define_operation("read", z.undefined(), get_delivery_status),
-  update_health_setting: define_operation("write", z.object({ input: health_choice, request_id: id,
+  update_health_setting: define_operation("write", z.object({ input: health_choice, request_id,
     allowed_chats: z.array(id), now: instant }), (db, { input, request_id, allowed_chats, now }) => {
     const previous = get_health_setting(db);
     const target = input.target ?? (previous && telegram_target.parse(JSON.parse(previous.target_snapshot_json)));

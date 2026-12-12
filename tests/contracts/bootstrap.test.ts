@@ -248,6 +248,8 @@ function create_assembled_project_for_tests(t: TestContext, roles: readonly Role
     cpSync(fileURLToPath(new URL(`../../src/adapters/${adapter}/protocol.ts`, import.meta.url)),
       join(project, `src/adapters/${adapter}/protocol.ts`));
   }
+  cpSync(fileURLToPath(new URL("../../src/contracts/ingress-authority.ts", import.meta.url)),
+    join(project, "src/contracts/ingress-authority.ts"));
   copyFileSync(fileURLToPath(new URL("../../package.json", import.meta.url)), join(project, "package.json"));
   symlinkSync(fileURLToPath(new URL("../../node_modules", import.meta.url)), join(project, "node_modules"), "dir");
   cpSync(fileURLToPath(new URL("../../src/bootstrap", import.meta.url)), bootstrap, { recursive: true });

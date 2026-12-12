@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { has_self_reported_authority } from "../contracts/ingress-authority.js";
 import { define_operation } from "../store/db-operation.js";
 import type { Database } from "../store/db.js";
 
@@ -94,7 +95,9 @@ export const ingress_operations = {
       return { kind: "rejected", reason: "unauthorized" };
     }
     const payload = parse_payload_json(db, event.payload_json);
-    if (payload === undefined) return { kind: "rejected", reason: "invalid_payload" };
+    if (payload === undefined || has_self_reported_authority(payload)) {
+      return { kind: "rejected", reason: "invalid_payload" };
+    }
 
     const existing = db.prepare(`SELECT id AS event_ref, seq, scope_id, principal_json, kind, payload_json
       FROM inbox_events WHERE source = ? AND source_event_id = ?`).get(grant.source, event.source_event_id);

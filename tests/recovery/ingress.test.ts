@@ -92,6 +92,10 @@ test("ingress rejects unauthenticated and self-authorizing input without writes"
   assert.deepEqual(await record_inbound_event(db, general, { ...event, source: "self-claimed" }), invalid);
   assert.deepEqual(await record_inbound_event(db, general, { ...event, kind: "watch" }), denied);
   assert.deepEqual(await record_inbound_event(db, general, { ...event, payload_json: "invalid JSON" }), invalid);
+  for (const field of ["principal", "authorization", "authorized", "source", "source_event_id", "scope_ref"]) {
+    const payload_json = JSON.stringify({ text: "synthetic", [field]: "claimed" });
+    assert.deepEqual(await record_inbound_event(db, general, { ...event, payload_json }), invalid, field);
+  }
   assert.deepEqual(await record_inbound_event(db, { ...general, scope_ref: "missing" }, event), denied);
   assert.deepEqual(await get_inbound_receipt(db, null, event.source_event_id), denied);
   assert.equal(sql.prepare("SELECT count(*) AS count FROM inbox_events").get()?.count, 0);

@@ -15,14 +15,14 @@ export function get_request_id(request: ApiRequest): string {
 export async function route_api_request(
   db: Database, request: ApiRequest, poll: TelegramPollStatus, telegram?: TelegramAccess,
 ): Promise<ApiResponse> {
-  const { method, url, signal } = request;
-  const is_send = method === "POST" && url.pathname === "/v1/messages";
-  const is_receipt = method === "GET" && url.pathname.startsWith("/v1/receipts/");
-  if (method === "GET" && url.pathname === "/v1/health" && !url.search) {
+  const { method, pathname, has_query, search_params, signal } = request;
+  const is_send = method === "POST" && pathname === "/v1/messages";
+  const is_receipt = method === "GET" && pathname.startsWith("/v1/receipts/");
+  if (method === "GET" && pathname === "/v1/health" && !has_query) {
     const delivery = await db.execute("get_delivery_status", undefined, signal);
     return { status: 200, body: { kind: "health", core: "ready", telegram: { enabled: !!telegram, ...poll }, ...delivery } };
   }
-  if (method === "POST" && url.pathname === "/v1/health/pin" && !url.search) {
+  if (method === "POST" && pathname === "/v1/health/pin" && !has_query) {
     if (!telegram) reject_http(404, "NOT_FOUND");
     const id = get_request_id(request);
     const choice = health_choice.safeParse(await request.read_json());
@@ -36,13 +36,13 @@ export async function route_api_request(
     return { status: 200, body: result };
   }
   if (!is_send && !is_receipt) reject_http(404, "NOT_FOUND");
-  const selector = scope_selector.safeParse(url.searchParams.get("scope") ?? "general");
-  const telegram_user = url.searchParams.get("telegram_user_id");
-  if (!selector.success || url.searchParams.size !== Number(url.searchParams.has("scope")) + Number(telegram_user !== null)
+  const selector = scope_selector.safeParse(search_params.get("scope") ?? "general");
+  const telegram_user = search_params.get("telegram_user_id");
+  if (!selector.success || search_params.size !== Number(search_params.has("scope")) + Number(telegram_user !== null)
       || (is_send && telegram_user !== null)) {
     reject_http(400, "INVALID_SCOPE");
   }
-  const id = is_send ? get_request_id(request) : url.pathname.slice("/v1/receipts/".length);
+  const id = is_send ? get_request_id(request) : pathname.slice("/v1/receipts/".length);
   if (!request_id.safeParse(id).success) reject_http(400, "INVALID_REQUEST_ID");
   const [, chat_id, update_id] = /^(-?[1-9][0-9]*):(0|[1-9][0-9]*)$/.exec(id) ?? [];
   if (telegram_user !== null && (!telegram || !chat_id || !telegram_user_id.safeParse(telegram_user).success

@@ -3,7 +3,8 @@ import { z } from "zod";
 export const loopback = "127.0.0.1";
 export const api_port = z.string().regex(/^[0-9]+$/).transform(Number).pipe(z.int().min(1).max(65535));
 export const api_token = z.string().max(4096).regex(/^[!-~]+$/);
-export const request_id = z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/);
+export const request_id = z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/)
+  .refine((id) => id !== "." && id !== "..");
 export const scope_selector = z.string().regex(/^(general|session:[A-Za-z0-9_.:-]{1,128})$/);
 export const user_message = z.strictObject({ text: z.string().min(1).max(4096)
   .refine((value) => value.isWellFormed() && !value.includes("\0")) });

@@ -1,5 +1,6 @@
 import { setTimeout } from "node:timers/promises";
 import { z } from "zod";
+import { parse_json_with_unique_keys } from "../../contracts/strict-json.js";
 import { telegram_updates } from "./protocol.js";
 
 const telegram_envelope = z.discriminatedUnion("ok", [
@@ -9,6 +10,7 @@ const telegram_envelope = z.discriminatedUnion("ok", [
 
 const get_updates_timeout_s = 20;
 const telegram_response_max_bytes = 2 * 1024 * 1024;
+const telegram_integer_fields = new Set(["id", "update_id", "message_id", "message_thread_id", "date"]);
 
 type DeliveryMethod = "sendMessage" | "getChat" | "pinChatMessage" | "unpinChatMessage" | "editMessageText";
 export type TelegramResult = { kind: "ok"; value: unknown }
@@ -23,7 +25,12 @@ async function read_telegram_json(response: Response): Promise<unknown> {
     if (size > telegram_response_max_bytes) return;
     chunks.push(chunk);
   }
-  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size)));
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size));
+  return parse_json_with_unique_keys(text, (key, value, context) => {
+    if (typeof value === "number" && telegram_integer_fields.has(key)
+        && (!context || !/^-?[0-9]+$/.test(context.source))) return NaN;
+    return value;
+  });
 }
 
 export function create_telegram_client(token: string, base_url = "https://api.telegram.org") {

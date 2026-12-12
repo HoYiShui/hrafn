@@ -56,6 +56,78 @@ test("CLI sends, recovers and exposes redacted machine-readable output and exit 
   assert_error(await f.cli(receipts), 11, "API_UNAVAILABLE");
 });
 
+test("CLI rejects dot segments and round-trips valid request IDs", { timeout: 20_000 }, async (t) => {
+  const f = await create_core_fixture_for_tests(t);
+  await f.start();
+  for (const id of [".", ".."]) {
+    await t.test(id, async () => {
+      const args = ["--request-id", id];
+      const sent = await f.cli(["send", ...args], "synthetic");
+      const found = await f.cli(["receipt", ...args]);
+      assert.deepEqual([sent.status, found.status], [2, 2]);
+      assert_error(sent, 2, "INVALID_ARGUMENTS");
+      assert_error(found, 2, "INVALID_ARGUMENTS");
+    });
+  }
+  const args = ["--request-id=-.cli:receipt_"];
+  const sent = await f.cli(["send", ...args], `synthetic with braces and a quote: {"`);
+  assert.equal(sent.status, 0, sent.stderr);
+  assert.deepEqual(await f.cli(["receipt", ...args]), sent);
+  using sql = new DatabaseSync(f.db, { readOnly: true });
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM inbox_events").get()?.n, 1);
+});
+
+test("HTTP rejects dot segments and round-trips valid request IDs", { timeout: 10_000 }, async (t) => {
+  const f = await create_core_fixture_for_tests(t);
+  await f.start();
+  const send = (id: string) => f.api("/v1/messages", { method: "POST", body: { text: "synthetic" }, id });
+  for (const id of [".", "..", "%2e", "a/b", "a?b", "a#b", "a".repeat(129)]) {
+    await t.test(id, async () => {
+      const result = await send(id);
+      assert.equal(result.status, 400);
+      assert.deepEqual(await result.json(), { schema_version: 1, error: { code: "INVALID_REQUEST_ID" } });
+    });
+  }
+  for (const id of [".", "..", "%2e", ".%2E"]) {
+    const socket = createConnection(f.port, "127.0.0.1");
+    const response = socket_response(socket);
+    socket.write(`GET /v1/receipts/${id} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${f.token}\r\nConnection: close\r\n\r\n`);
+    assert.match(await response, /^HTTP\/1.1 400/);
+  }
+  const valid = ["...", ".leading", "trailing.", "AZaz09_:-.test".padEnd(128, "a")];
+  for (const id of valid) {
+    const sent = await send(id);
+    assert.equal(sent.status, 201);
+    const found = await f.api(`/v1/receipts/${id}`);
+    assert.equal(found.status, 200);
+    assert.deepEqual(await found.json(), await sent.json());
+  }
+  using sql = new DatabaseSync(f.db, { readOnly: true });
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM inbox_events").get()?.n, valid.length);
+});
+
+test("HTTP rejects duplicate JSON fields and self-reported identities without a receipt", { timeout: 10_000 }, async (t) => {
+  const f = await create_core_fixture_for_tests(t);
+  await f.start();
+  const inputs: readonly [string, string][] = [
+    ['{"text":"one","text":"two"}', "INVALID_JSON"],
+    [String.raw`{"\u0074ext":"one","text":"one"}`, "INVALID_JSON"],
+    ['{"text":"synthetic","principal":{"kind":"user","id":"claimed"}}', "INVALID_MESSAGE"],
+  ];
+  for (const [index, [body, code]] of inputs.entries()) {
+    await t.test(code, async () => {
+      const id = `invalid-${index}`;
+      const result = await f.api("/v1/messages", { method: "POST", id, body });
+      assert.equal(result.status, 400);
+      assert.deepEqual(await result.json(), { schema_version: 1, error: { code } });
+      assert.equal((await f.api(`/v1/receipts/${id}`)).status, 404);
+    });
+  }
+  using sql = new DatabaseSync(f.db, { readOnly: true });
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM inbox_events").get()?.n, 0);
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM jobs").get()?.n, 0);
+});
+
 test("HTTP limits and cancellation apply before effects and authorization precedes body reads", { timeout: 20_000 }, async (t) => {
   const f = await create_core_fixture_for_tests(t);
   await f.start();

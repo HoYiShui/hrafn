@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { on } from "node:events";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { ApiConfig } from "../../bootstrap/config.js";
+import { parse_json_with_unique_keys } from "../../contracts/strict-json.js";
 import { max_body_bytes } from "./protocol.js";
 
 const request_deadline_ms = 3000;
@@ -14,7 +15,9 @@ export class HttpError extends Error {
 
 export type ApiRequest = Readonly<{
   method: string | undefined;
-  url: URL;
+  pathname: string;
+  has_query: boolean;
+  search_params: URLSearchParams;
   signal: AbortSignal;
   get_header(name: string): string | undefined;
   read_json(): Promise<unknown>;
@@ -62,7 +65,7 @@ async function read_json_body(req: IncomingMessage, res: ServerResponse, signal:
   }
   signal.throwIfAborted();
   try {
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, bytes)));
+    return parse_json_with_unique_keys(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, bytes)));
   } catch {
     return reject_http(400, "INVALID_JSON");
   }
@@ -93,13 +96,19 @@ export async function start_http(
       if (req.headers.expect && req.headers.expect.toLowerCase() !== "100-continue") {
         reject_http(417, "EXPECTATION_FAILED");
       }
-      if (!req.url?.startsWith("/") || req.url.startsWith("//") || req.url.includes("\\")) {
+      const target = req.url;
+      if (!target?.startsWith("/") || target.startsWith("//") || target.includes("\\") || target.includes("#")) {
         reject_http(400, "INVALID_REQUEST");
       }
       signal.throwIfAborted();
+      const query_start = target.indexOf("?");
+      const pathname = query_start === -1 ? target : target.slice(0, query_start);
+      const search = query_start === -1 ? "" : target.slice(query_start);
       const response = await route({
         method: req.method,
-        url: new URL(req.url, "http://127.0.0.1"),
+        pathname,
+        has_query: search.length > 1,
+        search_params: new URLSearchParams(search),
         signal,
         get_header: (name) => req.headersDistinct[name]?.length === 1 ? req.headersDistinct[name][0] : undefined,
         read_json: () => read_json_body(req, res, signal),

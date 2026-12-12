@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { has_self_reported_authority } from "../../contracts/ingress-authority.js";
 import type { TelegramTarget } from "../../contracts/protocols.js";
 
 export const telegram_user_id = z.string().regex(/^[1-9][0-9]*$/);
@@ -18,9 +19,11 @@ export function can_access_telegram(access: TelegramAccess, chat_id: string, use
 }
 
 const native_id = z.int();
-const native_user = z.object({ id: native_id.positive(), is_bot: z.literal(false) });
-const native_message = z.object({
-  chat: z.object({ id: native_id.refine((value) => value !== 0) }),
+const native_user = z.looseObject({ id: native_id.positive(), is_bot: z.literal(false) })
+  .refine((user) => !has_self_reported_authority(user));
+const native_message = z.looseObject({
+  chat: z.looseObject({ id: native_id.refine((value) => value !== 0) })
+    .refine((chat) => !has_self_reported_authority(chat)),
   message_thread_id: native_id.positive().optional(),
   is_topic_message: z.boolean().optional(),
   date: native_id.positive(),
@@ -29,19 +32,19 @@ const native_update = z.object({ update_id: native_id.nonnegative().max(Number.M
 const native_text = native_message.extend({
   from: native_user, sender_chat: z.never().optional(),
   text: z.string().min(1).max(8192).refine((value) => value.isWellFormed() && !value.includes("\0")),
-});
-const native_callback = z.object({
-  message: native_message, from: native_user,
+}).refine((message) => !has_self_reported_authority(message));
+const native_callback = z.looseObject({
+  message: native_message.refine((message) => !has_self_reported_authority(message)), from: native_user,
   data: z.string().min(1).max(64).refine((value) => value.isWellFormed() && !value.includes("\0")),
-});
+}).refine((callback) => !has_self_reported_authority(callback));
 
 export const telegram_updates = z.array(z.looseObject(native_update.shape)).max(100);
 type TelegramUpdate = z.infer<typeof telegram_updates>[number];
 
 export function parse_telegram_input(update: TelegramUpdate) {
+  if (has_self_reported_authority(update) || (Object.hasOwn(update, "message") && Object.hasOwn(update, "callback_query"))) return;
   const message = native_text.safeParse(update.message);
   const callback = native_callback.safeParse(update.callback_query);
-  if (message.success === callback.success) return;
   const origin = message.success ? message.data : callback.data?.message;
   const user = message.success ? message.data.from : callback.data?.from;
   if (!origin || !user) return;
