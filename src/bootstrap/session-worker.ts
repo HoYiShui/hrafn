@@ -2,8 +2,12 @@ import { parentPort, workerData } from "node:worker_threads";
 import type { WorkerOptions } from "../store/db-protocol.js";
 import { serve_database } from "../store/db-service.js";
 import { session_operations } from "../tool_runtime/session.js";
+import { execution_operations } from "../trading/execution.js";
+
+const operations = { ...session_operations, ...execution_operations };
+export type SessionOperations = typeof operations;
 
 if (!parentPort) throw new Error("Session worker requires core");
 const port = parentPort;
 const options: WorkerOptions = workerData;
-await serve_database(port, options, session_operations, message => port.postMessage(message));
+await serve_database(port, options, operations, message => port.postMessage(message));

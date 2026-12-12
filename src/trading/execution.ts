@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { simulator_fault, simulator_fill_quantities, submission } from "../adapters/exchanges/simulator/protocol.js";
-import type { AttemptRef, ItemRef } from "../contracts/protocols.js";
+import { simulator_fault, simulator_fill_quantities, submission, submission_reply } from "../adapters/exchanges/simulator/protocol.js";
+import type { AttemptRef, ItemRef, OrderRef } from "../contracts/protocols.js";
 import { define_operation } from "../store/db-operation.js";
-import { binding_identity } from "./bindings.js";
+import { binding_identity, record_demo_observation } from "./bindings.js";
+import { record_submission_result } from "./reconciliation.js";
 import { calculate_execution } from "./execution-sizing.js";
 import { cancel_order_job, has_applicable_order_approval, simulation_payload } from "./order-proposals.js";
 
@@ -120,7 +121,38 @@ function start_submission(db: DatabaseSync, args: z.infer<typeof claim>) {
   return { kind: "dispatch", request, expires_at } as const;
 }
 
+function complete_accepted_items(db: DatabaseSync) {
+  db.prepare(`UPDATE proposal_items AS i SET status='completed',execution_json=json_object('attempt_ref',a.id,'state','accepted')
+    FROM order_attempts a WHERE a.item_id=i.id AND i.status='executing' AND a.status='succeeded'
+      AND a.operation_key='place' AND a.client_order_id='synthetic-'||a.id`).run();
+}
+
+function refresh_simulation(db: DatabaseSync) {
+  complete_accepted_items(db);
+  const now = Date.now();
+  const rows = db.prepare(`SELECT b.id binding_ref,b.account_id account_ref,b.session_id session_ref,b.binding_generation generation
+    FROM account_bindings b LEFT JOIN context_records r ON r.id=(SELECT n.id FROM context_records n
+      WHERE n.kind='observation' AND n.source='synthetic' AND n.session_id=b.session_id AND n.account_id=b.account_id
+        AND json_extract(n.scope_json,'$.binding_ref')=b.id AND json_extract(n.scope_json,'$.generation')=b.binding_generation
+      ORDER BY n.created_at DESC,n.rowid DESC LIMIT 1)
+    WHERE b.status='active' AND b.account_id IN ('demo-open','demo-empty')
+      AND (r.id IS NULL OR (json_extract(r.scope_json,'$.simulator')=1 AND r.created_at<=?))`).all(now - 15_000);
+  for (const row of rows) record_demo_observation(db, binding_identity.parse(row), now);
+  return null;
+}
+
+const order_id = z.uuid().pipe(z.custom<OrderRef>(value => z.uuid().safeParse(value).success));
+const feedback = z.strictObject({ attempt_ref: attempt_id, result: z.union([submission_reply, z.strictObject({ kind: z.literal("unknown") })]) });
+
 export const execution_operations = {
+  refresh_simulation: define_operation("write", z.undefined(), refresh_simulation),
+  record_submission_result: define_operation("write", feedback, (db, { attempt_ref, result }) => {
+    record_submission_result(db, attempt_ref, result, Date.now());
+    complete_accepted_items(db);
+    const row = db.prepare(`SELECT o.id FROM orders o JOIN order_attempts a ON a.id=o.attempt_id
+      WHERE a.id=? AND a.status='succeeded' AND o.exchange_namespace='simulator'`).get(attempt_ref);
+    return row ? order_id.parse(row.id) : null;
+  }),
   get_next_submission: define_operation("read", z.undefined(), get_next_submission),
   get_submission_binding: define_operation("read", item_id, get_submission_binding),
   prepare_submission: define_operation("write", preparation, prepare_submission),

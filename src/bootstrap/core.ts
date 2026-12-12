@@ -1,4 +1,6 @@
 import { once } from "node:events";
+import { create_simulator_sender } from "../adapters/exchanges/simulator/client.js";
+import { simulator_fill_quantities } from "../adapters/exchanges/simulator/protocol.js";
 import { route_api_request } from "../adapters/http/api.js";
 import { route_tool_request } from "../adapters/http/tools.js";
 import { loopback } from "../adapters/http/protocol.js";
@@ -25,7 +27,10 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
     if (process.send && !process.connected) return;
     process.umask(0o077);
     const path = resolve_core_database(config.HRAFN_DB_PATH);
-    await using sessions = await start_session_runtime(path, sources);
+    const { HRAFN_SIM_SEND_PORT: port, HRAFN_SIM_SEND_TOKEN: send_token, HRAFN_SIM_FILL_QUANTITIES: fills } = config;
+    const simulation = port && send_token ? { sender: create_simulator_sender({ port, token: send_token }),
+      fault: config.HRAFN_SIM_FAULT ?? "normal", ...(fills && { fill_quantities: simulator_fill_quantities.parse(fills.split(",")) }) } : undefined;
+    await using sessions = await start_session_runtime(path, sources, simulation);
     const db = await open_database(path, { busy_timeout_ms: 1000, max_attempts: 1 });
     try {
       if (shutdown.signal.aborted) return;
@@ -59,6 +64,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
         if (!shutdown.signal.aborted) {
           tasks.push(sessions.run_unbindings(shutdown.signal), sessions.run_watches(shutdown.signal),
             sessions.sample_books(shutdown.signal));
+          if (simulation) tasks.push(sessions.run_submissions(shutdown.signal));
           if (client && telegram) tasks.push(poll_telegram(db, client, telegram, poll_status, sessions, shutdown.signal),
             run_outbox(db, client, telegram, shutdown.signal));
           process.stdout.write(`${JSON.stringify({ kind: "core_ready", api_enabled: !!stop_http })}\n`);
