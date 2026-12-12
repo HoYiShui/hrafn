@@ -11,6 +11,7 @@ import { create_session, decision, demo_account, refuse_session_command, session
   type Session, type SessionInput, type SessionResult } from "../contracts/session.js";
 import { withdraw_session_text } from "../runtime/session-text.js";
 import { define_operation } from "../store/db-operation.js";
+import { replay_session_mark } from "../watch/replay.js";
 import { watch_operations } from "../watch/events.js";
 import { apply_watch_command, registration_operations } from "../watch/lifecycle.js";
 import { account_read_operations } from "../trading/account-read.js";
@@ -89,7 +90,7 @@ function enqueue_session_reply(db: DatabaseSync, scope: string, destination: Tar
 }
 
 function apply_session_command(db: DatabaseSync, input: SessionInput, action: SessionRequest["operation"],
-  route: Target): SessionResult | ReturnType<typeof get_topic_binding_status> {
+  route: Target): SessionResult | ReturnType<typeof get_topic_binding_status> | ReturnType<typeof replay_session_mark> {
   if (action.kind === "binding_status") return get_topic_binding_status(db, input.session_ref);
   if (action.kind === "create") {
     const hint = route.channel === "telegram" ? "\n发送 /bind demo-open 或 /bind demo-empty。发送 /binding 查看当前绑定和解绑方式。" : "";
@@ -114,6 +115,7 @@ function apply_session_command(db: DatabaseSync, input: SessionInput, action: Se
     if (route.channel !== "http") return refuse_session_command("button_required", "请使用原展示按钮。");
     return record_session_confirmation(db, input, command);
   }
+  if (command.kind === "replay_mark") return replay_session_mark(db, input, command);
   if (command.kind === "record_evidence") return record_evidence(db, input, command.args);
   if (command.kind === "discuss") return record_discussion(db, input, command);
   if ("args" in command || command.kind === "list_watches") return apply_watch_command(db, input, command);
