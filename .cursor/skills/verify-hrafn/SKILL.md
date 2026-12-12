@@ -36,7 +36,9 @@ MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NOD
 MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NODE_V8_COVERAGE TSX_DISABLE_CACHE=1 .cursor/skills/verify-hrafn/verify session-conversation
 ```
 
-入口用空库启动 core，通过 `health` 后用真实 CLI `session`、`send`、`receipt` 和 `result` 核对收件和未认领 404。随后启动共享该库和工具通道的 agent，由回环合成模型驱动 `pending`、`reply`、`failed` 和原发送者执行 `finish_text` 后的 `no_reply`。两个合成 Session 的输入和回复保持隔离，订单及订单尝试为零。旧 `result-session` 回放仍查结构化回复。
+入口用空库启动 core，通过 `health` 后用真实 CLI `session`、`send`、`receipt` 和 `result` 核对收件和未认领时的退出码 9。随后启动共享该库和工具通道的 agent，由回环合成模型驱动 `pending`、`reply`、`failed` 和原发送者执行 `finish_text` 后的 `no_reply`。
+
+两个 Session 分别用原 ID 和原文重投。回执及结果保持一致，同 ID 改正文退出 10。`finish_text` 用原 ID 重投时返回原结果，并保留原证据。专项和默认入口都核对实际状态、3 次模型调用和 1 条普通文本回复。输出来自本次运行的观察值。旧 `result-session` 回放仍查结构化回复。
 
 Telegram 直接引用仅限本机器人在原聊天、原 Topic、原 Session 已送达的固定提醒。失败指引允许原发送者在原 Topic 用 `/finish` 保留已存记录。前序未处理文本和 `needs_clarification` 阻止确认，关闭澄清后要重新核对展示并发起新确认。真实对话需要 core、agent、同库工具通道和可用模型。上述 CLI 自测使用 HTTP 和合成模型。实际 Topic 对话、澄清和确认流程见[Session 自由对话地图](features/session-conversation.md)。
 

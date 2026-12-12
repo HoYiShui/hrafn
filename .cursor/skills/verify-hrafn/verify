@@ -172,6 +172,7 @@ async function run_cli(args, { env, input = "", exit = 0, code, hint, private_va
     delete error.error.hint;
   }
   assert.deepEqual(error, { schema_version: 1, error: { code } });
+  return result.status;
 }
 
 async function wait_ready(proc, kind) {
@@ -249,8 +250,7 @@ async function verify_core(dir, { drive = false, drive_session = false, conversa
       const start_agent = (model_env) => start_process(["src/bootstrap/main.ts", "--roles=agent"], {
         env: { ...local_env, ...tools, ...model_env },
       });
-      await verify_session_conversation({ cli, db_path: db, start_agent, wait_ready, assert_port_closed, signal: shutdown.signal });
-      return;
+      return await verify_session_conversation({ cli, db_path: db, start_agent, wait_ready, assert_port_closed, signal: shutdown.signal });
     }
     if (drive || pin) {
       await cli(["health-pin", "--request-id", randomUUID(), "--revision", "0", "--enabled", "true", "--chat-id=-123"],
@@ -358,13 +358,19 @@ async function verify_core(dir, { drive = false, drive_session = false, conversa
     console.log("receipt exit=0 before_send_exit=9 after_stop_exit=11 restart=same");
     console.log("result exit=0 state=pending wrong_token_exit=8 missing_exit=9 after_stop_exit=11 restart=same");
   } finally {
-    await stop_core();
-    await assert_port_closed(port);
-    console.log("core stopped=ok loopback_closed=ok");
-    if (conversation) {
-      await assert_port_closed(tool_port);
-      console.log("session-conversation tools_closed=ok");
+    try {
+      await stop_core();
+    } finally {
+      try {
+        await assert_port_closed(port);
+      } finally {
+        if (conversation) {
+          await assert_port_closed(tool_port);
+          console.log("session-conversation tools_closed=ok");
+        }
+      }
     }
+    console.log("core stopped=ok loopback_closed=ok");
   }
 }
 
@@ -464,7 +470,7 @@ const tmp = join(dir, "tmp");
 let stage = mode === "all" ? "core" : mode;
 try {
   mkdirSync(tmp);
-  await verify_core(dir, { drive: mode === "all", drive_session: mode === "session",
+  let conversation = await verify_core(dir, { drive: mode === "all", drive_session: mode === "session",
     conversation: mode === "session-conversation", pin: mode === "health-pin" });
   if (mode === "all") {
     stage = "session";
@@ -474,7 +480,17 @@ try {
     stage = "session-conversation";
     const conversation_dir = join(dir, "session-conversation");
     mkdirSync(conversation_dir);
-    await verify_core(conversation_dir, { conversation: true });
+    conversation = await verify_core(conversation_dir, { conversation: true });
+  }
+  if (mode === "session-conversation" || mode === "all") {
+    assert.deepEqual(conversation, {
+      unclaimed_exits: [9, 9], wrong_scope_exits: [9, 9], conflict_exits: [10, 10],
+      admitted: "pending", reply: "reply", delivery: "available", failed: "failed",
+      wrong_session: "not_finishable", finish_replay: "finished", recovered: "no_reply",
+      evidence_retained: 1, model_requests: 3, model_calls: 3, inputs: 2, replies: 1, first_replies: 1,
+      orders: 0, order_attempts: 0,
+    });
+    console.log(`session-conversation ${Object.entries(conversation).map(([key, value]) => `${key}=${value}`).join(" ")}`);
   }
   if (mode === "all") {
     stage = "mark-at-cli";

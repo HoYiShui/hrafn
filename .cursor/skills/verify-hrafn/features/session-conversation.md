@@ -17,9 +17,12 @@
 
 先执行 `verify doctor`，再运行 `verify session-conversation`。默认 `verify` 也包含这项检查。入口用一次性的隔离数据库、随机请求 ID 和令牌，启动真实 core、agent 和 CLI。合成模型只监听本机回环。通过两个 Session 核对下列结果。
 
-- 用真实 `send` 和 `receipt` 比对收件回执。agent 启动前，两个 `result` 均退出 9，返回 `NOT_FOUND`。
-- 暂停合成模型回包时查得 `pending`。释放回包后查得同一原请求的 `reply`，HTTP 结果为 `available`。跨 Session 查收件及结果均退出 9。
-- 模型为另一条消息保存一条未核实证据，后续回包触发失败。原 `result` 返回 `failed` 及 `finish_text` 指引。跨 Session 提交被拒绝。同源提交保留证据并使原结果变为 `no_reply`，原回执可重查。
-- 检查两个模型上下文、已存证据和各自的回复归属。订单和订单尝试均为 0。输出仅含状态和计数。结束时核对进程、回环端口和临时目录均已清理。
+- 用 `send` 和 `receipt` 比对两条收件回执。agent 启动前，两个 `result` 均退出 9，返回 `NOT_FOUND`。
+- 暂停合成模型回包时查得 `pending`。释放回包后查得同一原请求的 `reply`，HTTP 投递状态为 `available`。跨 Session 查回执和结果均退出 9。
+- 核对两个模型上下文各自的 `context.system.name`、输入事件和正文。恢复 Session 的续轮检查工具结果、证据引用、输入事件、证据原文和 `unverified`。回复 Session 的模型上下文及 CLI 历史均无此证据。
+- 原 `result` 返回 `failed` 及 `finish_text` 指引。跨 Session 提交被拒绝。同源提交返回 `finished` 和完整的 `retained_refs`，原 `result` 变为 `no_reply`。用原 ID 重投 `finish_text`，比对完整结果和保留的证据。
+- 两条普通文本分别用原 ID 和原文重投，比对原收件回执及终态。同 ID 改正文均退出 10，返回 `IDEMPOTENCY_CONFLICT`。重投前后，持久记录有 2 条普通输入、3 次模型调用和 1 条普通文本回复。回复归属第一条输入。订单和订单尝试均为 0。
+
+专项和默认入口均校验场景已返回实际状态与计数。场景缺失或结果不符时，入口退出 1。即使场景失败，也会检查 API 端口和工具端口是否关闭。
 
 此检查覆盖本机 HTTP CLI。Topic、澄清和确认的组合行为可查阅仓库的[实进程回放](../../../../tests/recovery/session-conversation.test.ts)。真实模型和真实 Telegram 用户体验需单独验收。

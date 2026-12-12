@@ -17,7 +17,7 @@
 
 - **发送。** 运行 `verify`。错误令牌退出 8，查回仍退出 9。授权发送退出 0，输出 `accepted`、`seq=1`。
 - **重投。** 同一次运行中，相同输入重投返回相同回执。同 ID 改正文退出 10，返回 `IDEMPOTENCY_CONFLICT`。`inspect` 确认 Inbox 和唤醒 Job 各一条。
-- **Session 文本。** 用新请求 ID 发送，返回独立的 `event_ref` 和收件时的待处理提示。跨范围重用请求 ID 退出 10。查询时使用原范围，错误范围退出 9。agent 纳入 Run 后可查询处理结果。[Session 自由对话](session-conversation.md)
+- **Session 文本。** 用新请求 ID 发送，返回独立的 `event_ref` 和收件时的待处理提示。查询时使用原范围，错误范围退出 9。跨范围重用请求 ID 退出 10。`verify session-conversation` 在两个 Session 中使用原 ID 和原正文重投，核对原回执、模型调用与回复次数，另查同 ID 改正文退出 10。[Session 自由对话](session-conversation.md)
 
 ## Gotchas
 
