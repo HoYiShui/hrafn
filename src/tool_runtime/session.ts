@@ -6,6 +6,7 @@ import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol
 import { get_session_history } from "../context/session.js";
 import { create_session, decision, demo_account, refuse_session_command, session_command, session_confirmation,
   type Session, type SessionInput, type SessionResult } from "../contracts/session.js";
+import { withdraw_session_text } from "../runtime/session-text.js";
 import { define_operation } from "../store/db-operation.js";
 import { binding_identity, has_demo_account, list_closing_bindings, release_binding } from "../trading/bindings.js";
 import { present_session_proposal, record_session_confirmation } from "../trading/session-proposals.js";
@@ -75,7 +76,7 @@ function enqueue_session_reply(db: DatabaseSync, scope: string, destination: Tar
 
 function apply_session_command(db: DatabaseSync, input: SessionInput, action: SessionRequest["operation"], route: Target): SessionResult {
   if (action.kind === "create") return { state: "created", text: `已建立 ${action.args.name}，Session ${input.session_ref}。\n请选择哪个合成账户用于此会话？demo-empty 为空，demo-open 已有持仓和挂单。可先确认系统，绑定另行确认。${route.channel === "telegram" ? "\n发送 /bind demo-open 或 /bind demo-empty。" : ""}` };
-  if (action.kind === "invalid") return refuse_session_command("invalid_command", "格式有误，请检查 /system、/bind 或 /unbind 的参数。");
+  if (action.kind === "invalid") return refuse_session_command("invalid_command", "格式有误，请检查 /system、/bind、/unbind 或 /withdraw 的参数。放弃误发文本须指定一个输入编号。");
   if (action.kind === "button") {
     const row = db.prepare(`SELECT v.display_json FROM proposal_views v JOIN outbox_messages o ON o.view_id=v.id
       WHERE v.id=? AND v.session_id=? AND o.scope_id=? AND o.status='sent' AND o.result_remote_message_id=?
@@ -88,6 +89,7 @@ function apply_session_command(db: DatabaseSync, input: SessionInput, action: Se
     return record_session_confirmation(db, input, command);
   }
   const { command } = action;
+  if (command.kind === "withdraw_text") return withdraw_session_text(db, input, command.input_ref);
   if (command.kind === "record_binding_confirmation" || command.kind === "record_system_confirmation") {
     if (route.channel !== "http") return refuse_session_command("button_required", "请使用原展示按钮。");
     return record_session_confirmation(db, input, command);
@@ -129,6 +131,13 @@ export const session_operations = {
       system_ref: active.system_ref, input_ref, ...result } });
     db.prepare("UPDATE inbox_events SET semantic_status='processed',processed_at=?,processing_json=? WHERE id=?")
       .run(now, json, input_ref);
+    if (result.state === "withdrawn") {
+      db.prepare(`UPDATE jobs SET status='succeeded',finished_at=max(?,created_at)
+        WHERE scope_id=? AND kind='session_driver' AND status='queued' AND run_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM inbox_events WHERE scope_id=jobs.scope_id AND semantic_status='pending')
+          AND NOT EXISTS (SELECT 1 FROM agent_runs WHERE scope_id=jobs.scope_id AND status IN ('queued','running'))`)
+        .run(now, active.scope_ref);
+    }
     return { kind: "receipt", json } as const;
   }),
   list_closing_bindings: define_operation("read", z.undefined(), list_closing_bindings),

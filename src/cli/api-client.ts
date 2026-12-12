@@ -22,7 +22,7 @@ Exit codes: 2 invalid arguments, 7 missing or invalid client config, 8 unauthori
 
 const status = z.enum(["queued", "sending", "response_lost", "sent", "dead_letter", "cancelled"]);
 const receipt = z.object({ schema_version: z.literal(1), kind: z.literal("accepted"),
-  event_ref: z.uuid(), seq: z.int().positive(), scope_ref: z.string().min(1).max(256),
+  event_ref: z.uuid(), seq: z.int().positive(), scope_ref: z.string().min(1).max(256), notice: z.string().max(512).optional(),
   delivery: z.object({ status, attempts: z.int().nonnegative(), finished_at: z.int().nonnegative().nullable() }).optional() });
 const result = z.object({ schema_version: z.literal(1), kind: z.literal("result"), event_ref: z.uuid() });
 const general_result = z.discriminatedUnion("state", [

@@ -6,6 +6,7 @@ import type { TelegramPollStatus } from "../telegram/poll.js";
 import { health_choice } from "../../delivery/health.js";
 import type { Database } from "../../store/db.js";
 import { get_inbound_receipt, record_inbound_event, type IngressAuthorization } from "../../runtime/ingress.js";
+import { get_pending_text_notice } from "../../runtime/session-text.js";
 import { api_principal, request_id, scope_selector, user_message } from "./protocol.js";
 import { reject_http, type ApiRequest, type ApiResponse } from "./server.js";
 
@@ -93,7 +94,8 @@ export async function route_api_request(
     }, { signal });
     if (outcome.kind === "conflict") reject_http(409, "IDEMPOTENCY_CONFLICT");
     if (outcome.kind !== "accepted") reject_http(400, "INVALID_MESSAGE");
-    return { status: 201, body: { ...outcome, scope_ref: scope.id } };
+    return { status: 201, body: { ...outcome, scope_ref: scope.id,
+      ...(scope.kind === "session" && { notice: get_pending_text_notice("http", outcome.event_ref) }) } };
   }
   const outcome = telegram_user !== null && chat_id && update_id
     ? await db.execute("get_telegram_receipt", { chat_id, request: { authorization: grant, source_event_id: update_id } }, signal)

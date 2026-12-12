@@ -49,6 +49,9 @@ export async function poll_telegram(
             if (command) {
               await db.execute("record_telegram_command", { request: { authorization, event, received_at: Date.now() },
                 command, target: input.target }, signal);
+            } else if (scope.kind === "session" && input.kind === "user_message") {
+              await db.execute("record_topic_text", { request: { authorization, event, received_at: Date.now() },
+                target: input.target }, signal);
             } else {
               await record_inbound_event(db, authorization, event, { signal });
             }

@@ -22,7 +22,8 @@ export const session_confirmation = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("record_binding_confirmation"), args: z.strictObject({ ...selection,
     item_refs: z.tuple([z.uuid()]) }) }),
 ]);
-export const session_command = z.union([session_draft, session_confirmation]);
+export const withdraw_text = z.strictObject({ kind: z.literal("withdraw_text"), input_ref: z.uuid() });
+export const session_command = z.union([session_draft, session_confirmation, withdraw_text]);
 export type SessionDraft = z.infer<typeof session_draft>;
 export type SessionConfirmation = z.infer<typeof session_confirmation>;
 export type SessionCommand = z.infer<typeof session_command>;
@@ -31,7 +32,8 @@ export type SessionInput = Session & { input_ref: string; seq: number; now: numb
 export type SessionResult =
   | { state: "created"; text: string }
   | { state: "presented"; text: string; approve: SessionConfirmation }
-  | { state: "refused"; reason: string; text: string; owner_session_ref?: string; decision_ref?: string }
+  | { state: "withdrawn"; withdrawn_input_ref: string; text: string }
+  | { state: "refused"; reason: string; text: string; owner_session_ref?: string; decision_ref?: string; pending_input_ref?: string }
   | { state: "rejected" | "deferred"; text: string; decision_ref: string }
   | { state: "confirmed"; text: string; version_ref: string | null; decision_ref: string }
   | { state: "active" | "closing"; text: string; binding_ref: string; generation: number; decision_ref: string };

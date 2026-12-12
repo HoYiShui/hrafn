@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { telegram_chat_id, telegram_target } from "../adapters/telegram/protocol.js";
-import { outbox_status } from "../delivery/outbox-store.js";
+import { enqueue_message, outbox_status } from "../delivery/outbox-store.js";
+import { get_pending_text_notice } from "./session-text.js";
 import { define_operation } from "../store/db-operation.js";
 import { scope_selector } from "../adapters/http/protocol.js";
 import { ingress_operations } from "./ingress.js";
@@ -14,6 +15,17 @@ export const client_scope_operations = {
     db.prepare(`INSERT INTO conversation_scopes (id, kind, created_at) VALUES (?, 'general', ?)
       ON CONFLICT(kind) WHERE kind='general' DO NOTHING`).run(randomUUID(), now);
     return null;
+  }),
+  record_topic_text: define_operation("write", z.strictObject({ request: ingress_operations.record_inbound_event.input,
+    target: telegram_target }), (db, { request, target }) => {
+    const result = ingress_operations.record_inbound_event.run(db, request);
+    if (result.kind !== "accepted") return result;
+    const pending = db.prepare(`SELECT 1 FROM inbox_events e JOIN conversation_scopes c ON e.scope_id=c.id
+      WHERE e.id=? AND c.kind='session' AND e.kind='user_message' AND e.semantic_status='pending' AND e.run_id IS NULL`)
+      .get(result.event_ref);
+    if (pending) enqueue_message(db, { scope_id: request.authorization.scope_ref, target,
+      key: `telegram:pending:${result.event_ref}`, text: get_pending_text_notice("telegram", result.event_ref), now: request.received_at });
+    return result;
   }),
   get_telegram_receipt: define_operation("read", z.object({ chat_id: telegram_chat_id,
     request: ingress_operations.get_inbound_receipt.input }), (db, { chat_id, request }) => {

@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { demo_account, refuse_session_command, session_confirmation, system_content,
   type SessionConfirmation, type SessionDraft, type SessionInput, type SessionResult } from "../contracts/session.js";
+import { get_text_barrier } from "../runtime/session-text.js";
 import { apply_binding_decision, binding_intent, get_binding_refusal, get_binding_snapshot, has_demo_account } from "./bindings.js";
 
 const version_intent = z.object({ system_ref: z.uuid(), content: system_content,
@@ -93,14 +94,12 @@ export function present_session_proposal(db: DatabaseSync, input: SessionInput, 
 
 function evaluate_decision(db: DatabaseSync, input: SessionInput, items: Member[], command: SessionConfirmation,
   decision_ref: string): SessionResult {
-  const { session_ref, scope_ref, seq } = input;
+  const { session_ref } = input;
   if (items.some(item => item.status !== "proposed" && item.status !== "deferred")) {
     return refuse_session_command("already_decided", "本展示已处理。");
   }
-  if (db.prepare(`SELECT 1 FROM inbox_events WHERE scope_id=? AND seq<? AND kind='user_message'
-    AND semantic_status IN ('pending','needs_clarification')`).get(scope_ref, seq)) {
-    return refuse_session_command("pending_text", "前序文本尚未处理，处理后请重新确认。");
-  }
+  const barrier = get_text_barrier(db, input);
+  if (barrier) return barrier;
   if (command.args.decision === "reject") return { state: "rejected", text: "已拒绝。", decision_ref };
   if (command.args.decision === "defer") return { state: "deferred", text: "已暂缓，未批准。", decision_ref };
   if (command.kind === "record_system_confirmation") {

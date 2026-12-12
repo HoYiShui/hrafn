@@ -3,7 +3,10 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
+import { advance_run } from "../../src/agent/loop.js";
 import { session_confirmation } from "../../src/contracts/session.js";
+import { open_database } from "../../src/store/db.js";
+import { create_stepper_for_tests, reply } from "../recovery/run-fixtures.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
 
 const content = { trading_logic: "趋势回撤", entry_exit_conditions: "收回前低后观察，跌破退出", position_management: "分批" };
@@ -131,6 +134,129 @@ test("HTTP verifies authority, complete selection, stable rejection and the Sess
   const result = await f.cli(["result", "--request-id", "blocked", "--scope", `session:${a}`]);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(JSON.parse(result.stdout).text, blocked.text);
+});
+
+test("only explicit withdrawal of one mistaken text permits a fresh unbind confirmation after restart", async t => {
+  const f = await setup_for_tests(t);
+  const a = await f.create("A");
+  const b = await f.create("B");
+  const active = await f.approve(a, await f.post(a, bind()));
+  const send = async (id: string) => {
+    const response = await f.api(`/v1/messages?scope=session:${a}`, { method: "POST", id, body: { text: "我选 demo-open" } });
+    assert.equal(response.status, 201);
+    const receipt = z.object({ event_ref: z.uuid(), notice: z.string() }).parse(await response.json());
+    assert.ok(receipt.notice.includes(receipt.event_ref));
+    assert.match(receipt.notice, /withdraw_text/);
+    return receipt.event_ref;
+  };
+  const first = await send("first");
+  const second = await send("second");
+  const draft = unbind(z.uuid().parse(active.binding_ref));
+  const original = await f.post(a, draft);
+  const refusal = await f.approve(a, original, "refused");
+  assert.equal(refusal.reason, "pending_text");
+  f.core.child.kill("SIGTERM");
+  await f.core.finished;
+  await f.start();
+  const fresh = await f.post(a, draft);
+  assert.equal((await f.approve(a, fresh)).reason, "pending_text");
+  const withdraw = (input_ref: string) => ({ kind: "withdraw_text", input_ref });
+  await f.post(a, { kind: "withdraw_text", input_refs: [first, second] }, "batch", 400);
+  await f.post(a, { ...withdraw(first), decision: "approve" }, "conflated", 400);
+  const general = await f.api("/v1/messages", { method: "POST", id: "general", body: { text: JSON.stringify(withdraw(first)) } });
+  const general_ref = z.object({ event_ref: z.uuid() }).parse(await general.json()).event_ref;
+  assert.equal((await f.post(a, withdraw(general_ref))).reason, "not_withdrawable");
+  const withdrawn = await f.post(a, withdraw(first), "withdraw");
+  assert.equal(withdrawn.state, "withdrawn");
+  assert.equal(refusal.pending_input_ref, first);
+  assert.match(z.string().parse(refusal.text), /withdraw_text/);
+  assert.deepEqual(await f.post(a, withdraw(first), "withdraw"), withdrawn);
+  await f.post(a, withdraw(second), "withdraw", 409);
+  assert.equal((await f.post(b, withdraw(second))).reason, "not_withdrawable");
+  assert.equal((await f.post(a, withdraw(first))).reason, "not_withdrawable");
+  assert.equal((await f.approve(a, fresh)).pending_input_ref, second);
+  assert.equal((await f.post(a, withdraw(second))).state, "withdrawn");
+  assert.deepEqual(await f.approve(a, original, "refused"), refusal);
+  assert.equal((await f.history(a)).bindings[0]?.status, "active");
+  assert.equal(await send("first"), first);
+  assert.equal((await f.approve(a, fresh)).state, "closing");
+  using db = new DatabaseSync(f.db, { readOnly: true });
+  await wait_for_for_tests(() => db.prepare("SELECT status FROM account_bindings").get()?.status === "closed");
+  const event = db.prepare("SELECT * FROM inbox_events WHERE id=?").get(first);
+  assert.equal(event?.semantic_status, "processed");
+  assert.equal(JSON.parse(z.string().parse(event?.payload_json)).text, "我选 demo-open");
+  assert.equal(JSON.parse(z.string().parse(event?.processing_json)).withdrawn_by_input_ref, withdrawn.input_ref);
+  assert.equal(db.prepare("SELECT count(*) n FROM proposal_decisions WHERE outcome='accepted'").get()?.n, 2);
+});
+
+test("withdrawal retires only the idle Session wakeup in scan_ready_scopes and CLI inspect", async t => {
+  const f = await setup_for_tests(t);
+  const id = await f.create("idle");
+  const send = async (key: string) => {
+    const response = await f.api(`/v1/messages?scope=session:${id}`, { method: "POST", id: key, body: { text: "我选 demo-open" } });
+    return z.object({ scope_ref: z.uuid(), event_ref: z.uuid() }).parse(await response.json());
+  };
+  const first = await send("first");
+  const { scope_ref, event_ref } = await send("second");
+  const db = await open_database(f.db);
+  t.after(() => db.close());
+  const check = async (ready: boolean, queued: number, running: number) => {
+    const scopes = await db.execute("scan_ready_scopes", undefined);
+    const inspect = await f.cli(["inspect", "--db", f.db, "--scope", scope_ref]);
+    assert.equal(inspect.status, 0, inspect.stderr);
+    const { jobs } = z.object({ jobs: z.object({ counts: z.object({ queued: z.int(), running: z.int() }) }) }).parse(JSON.parse(inspect.stdout));
+    assert.deepEqual({ ready: scopes.some(scope => scope === scope_ref), ...jobs.counts }, { ready, queued, running });
+  };
+  const draft = await f.post(id, bind());
+  const original = await f.approve(id, draft, "blocked");
+  assert.equal(original.reason, "pending_text");
+  const withdraw = async (input_ref: string) => {
+    assert.equal((await f.post(id, { kind: "withdraw_text", input_ref })).state, "withdrawn");
+  };
+  await withdraw(first.event_ref);
+  await check(true, 1, 0);
+  await withdraw(event_ref);
+  await check(false, 0, 0);
+  assert.deepEqual(await f.approve(id, draft, "blocked"), original);
+  assert.deepEqual((await f.history(id)).bindings, []);
+  assert.equal((await f.approve(id, draft)).state, "active");
+  const next = await send("third");
+  await check(true, 1, 0);
+  const claim = await db.execute("claim_scope_work", { scope_ref, lease_owner: "offline", lease_ms: 30000 });
+  assert.ok(claim);
+  await withdraw(next.event_ref);
+  await check(false, 0, 1);
+  assert.equal(await db.execute("finalize_run_if_idle", claim), "succeeded");
+  await check(false, 0, 0);
+});
+
+test("withdrawal cannot resolve an incorporated blocking clarification", async t => {
+  const f = await setup_for_tests(t);
+  const id = await f.create("clarification");
+  const display = await f.post(id, bind());
+  const response = await f.api(`/v1/messages?scope=session:${id}`, { method: "POST", id: "ambiguous", body: { text: "等等" } });
+  const { scope_ref, event_ref } = z.object({ scope_ref: z.uuid(), event_ref: z.uuid() }).parse(await response.json());
+  using sql = new DatabaseSync(f.db);
+  const db = await open_database(f.db);
+  try {
+    const claim = await db.execute("claim_scope_work", { scope_ref, lease_owner: "offline", lease_ms: 30000 });
+    assert.ok(claim);
+    const target = sql.prepare("SELECT id FROM proposals").get()?.id;
+    await advance_run(db, claim, { ...create_stepper_for_tests(sql), async request_model() {
+      const incorporated = sql.prepare("SELECT run_id,semantic_status FROM inbox_events WHERE id=?").get(event_ref);
+      assert.equal(incorporated?.run_id, claim.run_ref);
+      assert.equal(incorporated?.semantic_status, "pending");
+      assert.equal((await f.post(id, { kind: "withdraw_text", input_ref: event_ref })).reason, "not_withdrawable");
+      return { ...reply, tools: reply.tools.map(tool => ({ ...tool,
+        args_json: JSON.stringify({ kind: "blocking_clarification", targets: [target] }) })) };
+    } });
+  } finally { await db.close(); }
+  const row = sql.prepare("SELECT * FROM inbox_events WHERE id=?");
+  const before = row.get(event_ref);
+  assert.equal(before?.semantic_status, "needs_clarification");
+  assert.equal((await f.post(id, { kind: "withdraw_text", input_ref: event_ref })).reason, "not_withdrawable");
+  assert.deepEqual(row.get(event_ref), before);
+  assert.equal((await f.approve(id, display)).reason, "pending_text");
 });
 
 test("new versions need completed episode evidence and leave old content intact", async t => {

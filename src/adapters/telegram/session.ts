@@ -26,6 +26,11 @@ export function parse_topic_command(input: Input, session: unknown, callback: un
     }
     return;
   }
+  if (/^\/withdraw(?:\s|$)/u.test(input.text)) {
+    const ref = z.uuid().safeParse(input.text.slice("/withdraw ".length));
+    return ref.success ? { kind: "command", session_ref, command: { kind: "withdraw_text", input_ref: ref.data } }
+      : { kind: "invalid", session_ref };
+  }
   const match = /^\/(bind|unbind|system) (.+)$/s.exec(input.text);
   if (!match) return;
   const [, command, value] = match;
