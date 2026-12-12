@@ -1,3 +1,9 @@
 # src/adapters/llm
 
-模型供应商协议适配。未来由 agent 使用 LLM 配置，依赖 contracts；不接受交易所凭据或提供交易发送能力。具体 SDK 未选定，当前未实现。
+[Messages 客户端](messages.ts) 使用 `@anthropic-ai/sdk` 发送已持久化的非流式请求。它关闭 SDK 自动重试与日志，拒绝重定向，在关闭或超时时取消请求。
+
+SDK 完成异步准备后，当前请求的 `fetch` 回调同步核对授权实例。检查未通过时返回 `not_dispatched`，由 [agent](../../agent/README.md) 重新获取授权。交给原生 `fetch` 后断连或超时返回 `response_lost`，明确错误返回 `failed`。agent 沿用原请求和输入 checkpoint 恢复。上游可能已处理丢失回包的请求。
+
+[回复解析](../../contracts/general.ts) 校验工具白名单、参数、调用 ID 和用量。`tool_use` 可省略 `caller`，或按 SDK 0.78.0 提供 `{"type":"direct"}`。General 拒绝服务端工具和未知调用来源。`stop_reason=max_tokens` 表示截断，整批不执行，当前步骤直接失败。
+
+`model_calls` 保存通过验证的原始回复和后续请求。签名 `thinking` 和 `redacted_thinking` 只在同一 Active Input 的工具接续中按原顺序回填到 assistant 消息。后续输入的对话历史、CLI 和 Outbox 只取用户可见正文。请按敏感数据保护数据库。配置见[角色启动](../../bootstrap/README.md)。

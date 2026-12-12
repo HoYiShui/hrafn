@@ -12,11 +12,11 @@ hrafn 是服务个人主观交易的持续协作 agent。它围绕用户的交�
 
 仓库保存产品与设计文档、参考场景，尚未实现完整产品。本地 `experiments/` 中的架构与模型工具循环实验不纳入版本控制，也不构成当前实现基线。场景原始附件不随当前版本提供，既有验证记录只描述当时工作。
 
-[运行时](src/runtime/README.md) 已实现 Inbox 持久接收、Run 认领、续租和收尾。[模型步骤](src/agent/README.md) 已支持固定输入、保存回复和按 checkpoint 恢复工具批次。[恢复验收](tests/recovery/README.md) 使用合成输入和离线步进器。真实模型、ToolRuntime、渠道和交易所尚未接入。当前后端已确定为 TypeScript + Node.js，具体能力与待选依赖见 TechStack 0.14；归档仅供历史参考。
+[运行时](src/runtime/README.md) 已实现 Inbox 持久接收、Run 认领、续租和收尾。[General 对话](src/agent/README.md) 通过 Anthropic Messages 请求模型，用 core 的 [ToolRuntime](src/tool_runtime/README.md) 查询健康或完成输入。Telegram 经 Outbox 投递，HTTP 客户端按请求 ID 查回结果。[恢复验收](tests/recovery/README.md) 使用本机合成服务。真实模型与 Telegram 联调仍待验证。交易所尚未接入。
 
 业务阅读入口为 [产品需求 PRD](docs/PRD.md)、[领域模型 DomainModel](docs/DomainModel.md)、[技术选型 TechStack](docs/TechStack.md) 和 [演进方向 ROADMAP](docs/ROADMAP.md)。[首个交易轮次的参考场景](docs/UsageScenario.md) 区分真实历史证据、推导数据与模拟交互；其中 if 线是共同设计的假设分支，止于模拟批准，不能当作历史成交或真实接入验收。该场景的 BTC、ETH、SOL 三个空头仓位属于同一交易轮次，任意一个尚未平仓，整轮仍为 ongoing；单个仓位退出不代表整轮结束。
 
-[用例分析 UseCaseAnalysis](docs/UseCaseAnalysis.md) 已按 W01 至 W11 补齐本层关键交互的代表时序，并维护 PRD 对应表、实现设计问题与真实验证缺口。代表路径已写出不等于产品已实现或验收通过。[领域模型 DomainModel](docs/DomainModel.md) 的 0.2 草稿接续这一层，定义稳定身份、生命周期、修改责任及跨对象约束。[后端系统设计稿 Architecture](docs/Architecture.md) 继续提出模块职责、关键内部接口、事务与并发恢复方案，以文字稿为准。旧版交互图仅在保留该文件的本机可查看，不纳入版本化文档，也不是权威依据。设计稿 0.7.3 确定 TypeScript + Node.js、精细接续、显式解绑、WS 生命周期、确认屏障与独立 reconciler，并在 [运行时协作协议](docs/Architecture.md#42-run-生命周期与输入接续协议) 中规定短 Run、跨 Run 待决状态、执行中追加输入及 SQLite 事务交接。模型工具经 core 内的 ToolRuntime 提交，后台整理 Job 使用独立受限身份。[持久化与协议设计](docs/PERSISTENCE.md) 接续这一层，给出取舍、全表读写矩阵和逐事务核对；[SQLite schema](src/store/schema.sql) 与 [TypeScript 协议](src/contracts/protocols.ts) 是本轮可检查的设计产物，尚无 ORM、Repository 或完整服务实现。角色间的工具调用与两家交易所接入仍待实现验证。现行词汇映射见[术语表](docs/glossary.md)。
+[用例分析 UseCaseAnalysis](docs/UseCaseAnalysis.md) 已按 W01 至 W11 补齐本层关键交互的代表时序，并维护 PRD 对应表、实现设计问题与真实验证缺口。代表路径已写出不等于产品已实现或验收通过。[领域模型 DomainModel](docs/DomainModel.md) 的 0.2 草稿接续这一层，定义稳定身份、生命周期、修改责任及跨对象约束。[后端系统设计稿 Architecture](docs/Architecture.md) 继续提出模块职责、关键内部接口、事务与并发恢复方案，以文字稿为准。旧版交互图仅在保留该文件的本机可查看，不纳入版本化文档，也不是权威依据。设计稿 0.7.3 确定 TypeScript + Node.js、精细接续、显式解绑、WS 生命周期、确认屏障与独立 reconciler，并在 [运行时协作协议](docs/Architecture.md#42-run-生命周期与输入接续协议) 中规定短 Run、跨 Run 待决状态、执行中追加输入及 SQLite 事务交接。模型工具经 core 内的 ToolRuntime 提交，后台整理 Job 使用独立受限身份。[持久化与协议设计](docs/PERSISTENCE.md) 接续这一层，给出取舍、全表读写矩阵和逐事务核对；[SQLite schema](src/store/schema.sql) 与 [TypeScript 协议](src/contracts/protocols.ts) 是本轮可检查的设计产物，尚无 ORM、Repository 或完整服务实现。General 已接入角色间的受限工具调用。Session 工具与两家交易所接入仍待实现。现行词汇映射见[术语表](docs/glossary.md)。
 
 General 的全局讨论、账户查询与健康使用独立 conversation scope，不为普通查询创建交易 Session。当前 persistence v0.1.3 提供 30 张 STRICT 表、证据/更正领域协议、用户界定新轮次的归属协议，以及持久健康置顶选择与 Outbox 操作。当前补丁另补静默/非提案完成、保留原项身份的删除、模型 active input 持久绑定与恢复、Watch 取消/替换及固定后台结果入口；外部事实首次归属与原发送来源分别说明。General 不获得交易确认、绑定或归属权限；业务 handler 尚未实现。
 
@@ -35,11 +35,34 @@ mise exec -- pnpm check
 
 `pnpm typecheck` 检查源码、协议声明及类型正负样例，保留 NodeNext ESM、strict、exactOptionalPropertyTypes 与 noUncheckedIndexedAccess。`pnpm test:db` 执行 SQLite schema、文件竞争和恢复测试。`pnpm test:bootstrap` 验证协议解析与角色配置。`pnpm test:cli` 验证[只读调试命令](src/cli/README.md)。`pnpm test:recovery` 验证 Inbox 和 Run 的并发与故障恢复。`pnpm test:scenarios` 验证本机 HTTP、Telegram 与投递。`pnpm check` 运行类型检查和以上五组测试。tsx 只负责运行 TypeScript，类型检查由 tsc 执行。
 
-## 启动 core 与查回回执
+## 联调 General 对话
 
-为 `HRAFN_DB_PATH` 设置隔离 SQLite 文件的绝对路径，再运行 `mise exec -- pnpm start:core`。设置 `API_AUTH_TOKEN` 可启用本机 API。`mise exec -- pnpm --silent hrafn --help` 列出接收、回执、健康和检查命令。完整示例见 [CLI](src/cli/README.md) 和 [角色启动配置](src/bootstrap/README.md)。
+06 的本机回放命令为 `mise exec -- pnpm test:general`。它分配临时数据库和回环端口，启动真实角色子进程和合成 Messages、Telegram 服务。无需提供凭据。
 
-当前入口直接执行 TypeScript。`dev` 和 `start:*` 在创建子进程前校验所有选定角色的配置。含 agent 或 reconciler 的组合整体退出。
+手动联调时，在干净环境准备本机 Anthropic Messages 回放服务。将 `REPLAY_PORT` 设为它监听的端口。以下命令生成一次性测试配置。不要向回放服务提供真实密钥。
+
+```sh
+export HRAFN_DB_PATH="$(mktemp -d)/general.sqlite"
+export API_PORT=8000 TOOL_RUNTIME_PORT=8001
+export API_AUTH_TOKEN="$(openssl rand -hex 32)"
+export TOOL_RUNTIME_TOKEN="$(openssl rand -hex 32)"
+export ANTHROPIC_API_KEY="$(openssl rand -hex 32)"
+export ANTHROPIC_BASE_URL="http://127.0.0.1:${REPLAY_PORT:?set local replay port}"
+export LLM_MODEL=synthetic-messages LLM_TIMEOUT_MS=30000
+mise exec -- pnpm dev --roles=core,agent
+```
+
+分开启动可在共享上述配置的两个终端分别运行 `mise exec -- pnpm start:core` 和 `mise exec -- pnpm start:agent`。两者共用数据库和内部工具配置。core 可单独运行 05 入口，省略两个 `TOOL_RUNTIME_*` 变量即关闭内部监听。外部 API 和内部工具均只监听 `127.0.0.1`，使用不同端口和令牌。reconciler 尚未装配。
+
+在继承相同 API 配置的终端发送消息。保留请求 ID。`receipt` 返回接收回执。`result` 查询该请求的回复与交付进度，未完成时可稍后再查。
+
+```sh
+printf '%s' '现在可以查询账户吗？' | mise exec -- pnpm --silent hrafn send --request-id demo-1
+mise exec -- pnpm --silent hrafn receipt --request-id demo-1
+mise exec -- pnpm --silent hrafn result --request-id demo-1
+```
+
+Telegram 回放另设 `TELEGRAM_API_BASE_URL=http://127.0.0.1:<端口>`、合成机器人凭据和用户及聊天白名单。用 `result --request-id=<聊天ID>:<更新ID> --telegram-user <用户ID>` 查询原输入。详见 [CLI](src/cli/README.md) 和 [角色启动配置](src/bootstrap/README.md)。General 仅讨论和查询健康。账户与行情尚未接入，所有交易写操作关闭。
 
 ## 当前目录
 

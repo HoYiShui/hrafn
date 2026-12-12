@@ -1,3 +1,3 @@
 # src/adapters
 
-外部协议接入边界。未来依赖 contracts 与应用接口，转换并校验外部输入；连接、重连与订阅恢复在本层管理，不自行修改业务对象。各子目录均未实现，SDK 与 HTTP 框架未选定。
+core 提供[本机 HTTP 入口](http/README.md) 和 [Telegram 轮询](telegram/README.md)。agent 使用 [Anthropic Messages](llm/README.md)。适配器转换和校验协议数据，由应用层提交业务变更。交易所适配器尚未接入。

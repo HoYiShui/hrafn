@@ -14,6 +14,7 @@
     "test:db": "node --import tsx --test tests/db/schema.test.ts tests/db/worker.test.ts",
     "test:bootstrap": "node --import tsx --test tests/contracts/*.test.ts",
     "test:cli": "node --import tsx --test tests/cli/inspect.test.ts",
+    "test:general": "node --import tsx --test tests/recovery/general.test.ts",
     "test:recovery": "node --import tsx --test tests/recovery/*.test.ts",
     "hrafn": "node --disable-warning=ExperimentalWarning --import tsx src/cli/main.ts",
     "demo:inbox": "node --disable-warning=ExperimentalWarning --import tsx tests/recovery/ingress-demo.ts",
@@ -29,6 +30,7 @@
     "typescript": "5.9.3"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "0.78.0",
     "zod": "4.6.7"
   }
 }

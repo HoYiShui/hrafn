@@ -13,6 +13,6 @@ General 使用唯一 General scope。论坛内没有 `is_topic_message: true` �
 | `/hrafn_receipt` | 在 General 或已映射的 Topic 排队一条接收回复。回复包含 `<chat_id>:<update_id>`，用它和原 Telegram user ID 查回相同 scope 的回执。 |
 | `/health` | 在 General 排队一条确定性健康摘要。 |
 
-命令与回复入队同事务提交。core 持久接收后才在下一次轮询传入更大的 offset。遇到 `SQLITE_BUSY` 时，core 退避并重试写入，后续更新等待当前输入提交。重启后，已确认更新由 Telegram 保留消费位置，重投更新由 bot ID 和 update ID 去重。普通文字和已授权回调进入 Inbox，后续语义处理属于 Run 与模型计划。
+命令与回复入队同事务提交。core 持久接收后才在下一次轮询传入更大的 offset。遇到 `SQLITE_BUSY` 时，core 退避并重试写入，后续更新等待当前输入提交。重启后，已确认更新由 Telegram 保留消费位置，重投更新由 bot ID 和 update ID 去重。普通文字和已授权回调进入 Inbox。agent 处理 General 输入，core 将回复排入原聊天的 Outbox。Session 的模型处理尚未接入。
 
 通过 [启动配置](../../bootstrap/README.md) 设置凭据和明确目标。真实群权限、机器人隐私模式、论坛 Topic 和管理员置顶行为由真实群联调核验。

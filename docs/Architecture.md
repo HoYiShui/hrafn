@@ -2,7 +2,7 @@
 
 文档版本：0.7.3\
 日期：2026-12-12\
-状态：系统设计讨论稿，已同步 core 内 ToolRuntime、受限本机工具通道及阻塞性澄清关闭协议，并补齐提案、观察、消息、账户事实与人工归属契约，尚未实现
+状态：系统设计讨论稿。General 已接通 core 内的 ToolRuntime 和本机工具通道。提案、观察、账户事实与人工归属等交易契约仍待实现。
 
 运行协议以本文为准；TechStack 0.14 已同步短 Run、跨 Run 待决状态与开发验证工具链。
 
@@ -29,7 +29,7 @@
 
 ### 1.2 模块、所有权与依赖
 
-下列 TypeScript 模块目录已在 init 中建立，业务模块目前只有职责说明。`src/bootstrap/` 提供明确未实现的角色入口，唯一可运行边界是启动参数解析与帮助输出。
+下表列出各模块的设计职责。`src/bootstrap/` 已支持 core 和 agent 以独立进程运行 General 对话。交易工具和 reconciler 仍待实现。
 
 | 模块 | 负责什么 | 权威写入与依赖 |
 | --- | --- | --- |
@@ -69,7 +69,7 @@ core 执行 worker 与 reconciler 都调用 `trading.reconcile_submission`。rec
 
 `src/bootstrap/` 按上述角色组装依赖，生产推荐三进程，开发可合并。ToolRuntime 是 core 内正式模块，不增加第四个进程或通用远程服务框架。开发合并启动仍执行相同的身份、代次、schema 与权限校验契约。共享数据库不证明操作系统安全沙箱已经成立。跨进程交接引用持久业务事实：批准与 ItemRef 执行待办同事务保存，core 读取现行批准、绑定与事实，内存通知仅唤醒。agent 解析自然语言或请求业务命令时仍遵守宿主身份和原输入接受契约，不提供模型直接下单工具。
 
-Tailscale 只解决连通，API 仍做应用认证。Linux 与 systemd 沿用部署方向，后端使用 mise 固定 Node.js 24.13.1 与 pnpm 10.29.2，TypeScript 5.9.3 和 tsx 4.23.15 用于设计验证；生产构建配置及真实角色生命周期待实现。当前入口直接运行 TS。`pnpm start:core` 使用显式 `HRAFN_DB_PATH` 启动 Telegram long poll、Outbox 与可选的本机 HTTP 调试入口。`pnpm dev --roles=core,agent` 在任何角色启动前整体报 `bootstrap not implemented` 并以 1 退出。角色和配置细节见 [启动文档](../src/bootstrap/README.md)。关闭时先停止领取新任务，再处理尚未退出的实际调用；客户端关闭不停止后端。角色重启不清空领取历史、checkpoint 或未决请求。
+Tailscale 只解决连通，API 仍做应用认证。Linux 与 systemd 沿用部署方向，后端使用 mise 固定 Node.js 24.13.1 与 pnpm 10.29.2，当前用 TypeScript 5.9.3 和 tsx 4.23.15 直接运行 TS。`pnpm start:core` 使用显式 `HRAFN_DB_PATH`，按配置启用 Telegram long poll、Outbox 和本机 HTTP 入口。`pnpm dev --roles=core,agent` 在角色配置校验通过后启动两个子进程。角色和配置细节见 [启动文档](../src/bootstrap/README.md)。关闭时先停止领取新任务，再处理尚未退出的实际调用；客户端关闭不停止后端。角色重启不清空领取历史、checkpoint 或未决请求。
 
 Hyperliquid 与 Backpack 都属于首版，Hyperliquid 优先调试且交易只覆盖永续。共用端口名称不抹平两家账户、签名、请求身份、订单历史和保护语义。实测未完成的组合在能力视图中明确显示未验证。本文不新增任何真实账户操作授权。
 
@@ -278,6 +278,10 @@ new_episode 是归属命令的受限分支，模型不能自由 create_episode �
 ### 3.3 工具执行与结果恢复契约
 
 ToolRuntime 位于 core 的 `tool_runtime` 模块。本机通道采用监听 `127.0.0.1` 的内部 HTTP 与共享鉴权 token，agent 使用 Node.js 原生 `fetch`。该监听与对外入口分离，认证也分开；token 来自受限配置，不进入模型输入、业务日志或错误内容。这是三进程内部通道，不是独立通用远程服务框架。内部鉴权不等于交易批准。
+
+General 首发、重试和同一输入的后续模型请求都通过 `POST /v1/general/access` 核对工作身份。core 从持久化状态选取当前输入，再验证来源、用户与目标。对仍在执行的工具批次，core 在授权后按原映射查回成功回执。agent 只接续未完成的调用，并在整批结束后单独提交结果 checkpoint。
+
+`claim_generation` 标识 Run 领取代次，`core_instance` 标识作出授权决定的工具服务实例。core 重启时前者可以保持不变，后者每次重新生成。agent 收到决定后和 SDK 派发前都同步检查[实例锁](../src/bootstrap/README.md#进程边界)。失效时重新申请授权。最后一次检查与调用原生 `fetch` 之间没有异步等待。已交给网络层的请求无法靠撤权收回，core 仍会核验随后的工具调用。见 [General 恢复验收](../tests/recovery/README.md#06-general-回放)。
 
 Session 工具请求将模型参数与宿主上下文 `{scope, run_ref, claim_generation, tool_call_ref, model_call_ref, input_ref}` 分开。宿主先持久保存模型请求的 input checkpoint 关联、原回复及整批 ToolCallRef 映射，再发工具请求。core 从 model_call → checkpoint 读取 active input，对照 input_ref、步骤和 scope；同 Run 已纳入不足以证明当前资格，不相信 agent 自由填写的 host。core 查询 SQLite，反验活跃 Run、当前有效领取代次、所属 Session，以及调用身份与宿主持久步骤的关联；Principal 与 SessionScope 从可信持久记录解析，不信任模型自报。需要用户依据的自然语言确认、修改或澄清关闭命令，其 input_ref 由宿主强制注入，须属于当前 Session、是真实用户消息且是当前 Run 正在处理的合格输入。Watch 或任意历史消息不能充当新批准。读取工具可由 Watch 唤醒，不要求所有工具都有用户消息。
 

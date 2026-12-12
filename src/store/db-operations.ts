@@ -5,6 +5,7 @@ import { outbox_operations } from "../delivery/outbox-store.js";
 import { client_scope_operations } from "../runtime/client-scopes.js";
 import { ingress_operations } from "../runtime/ingress.js";
 import { run_operations } from "../runtime/run_lifecycle.js";
+import { general_operations } from "../tool_runtime/general.js";
 import { get_database_info } from "./db-connection.js";
 import { define_operation, type DbOperations } from "./db-operation.js";
 
@@ -15,6 +16,7 @@ export const database_operations = {
   ...ingress_operations,
   ...run_operations,
   ...step_operations,
+  ...general_operations,
   ...client_scope_operations,
   ...health_operations,
   ...outbox_operations,

@@ -24,7 +24,9 @@ const invalid_args = [
   ["--unknown"], ["--roles=core", "extra"],
 ];
 
+const runtime_env = { HRAFN_DB_PATH: "/synthetic/isolated.sqlite", TOOL_RUNTIME_PORT: "8766", TOOL_RUNTIME_TOKEN: "synthetic-tool-token" };
 const agent_env = {
+  ...runtime_env,
   ANTHROPIC_API_KEY: "synthetic-llm-key",
   ANTHROPIC_BASE_URL: "https://llm.example.invalid/v1",
   LLM_MODEL: "synthetic-model",
@@ -35,7 +37,7 @@ const shared_exchange_env = {
 };
 const core_env = {
   ...shared_exchange_env,
-  HRAFN_DB_PATH: "/synthetic/isolated.sqlite",
+  ...runtime_env,
   API_HOST: "127.0.0.1",
   API_PORT: "8765",
   API_AUTH_TOKEN: "synthetic-api-token",
@@ -53,7 +55,12 @@ const reconciler_env = {
   RECONCILER_BACKPACK_API_KEY: "synthetic-query-key",
   RECONCILER_BACKPACK_API_SECRET: "synthetic-query-secret",
 };
-const env_by_role = { core: core_env, agent: agent_env, reconciler: reconciler_env };
+const env_by_role = { core: {
+  ...runtime_env, API_HOST: core_env.API_HOST, API_PORT: core_env.API_PORT, API_AUTH_TOKEN: core_env.API_AUTH_TOKEN,
+  DISPLAY_TZ: core_env.DISPLAY_TZ, TELEGRAM_BOT_TOKEN: core_env.TELEGRAM_BOT_TOKEN,
+  TELEGRAM_ALLOWED_USER_IDS: core_env.TELEGRAM_ALLOWED_USER_IDS, TELEGRAM_ALLOWED_CHAT_IDS: core_env.TELEGRAM_ALLOWED_CHAT_IDS,
+  TELEGRAM_PINNED_STATUS: core_env.TELEGRAM_PINNED_STATUS,
+}, agent: agent_env, reconciler: reconciler_env };
 const full_env = { ...core_env, ...agent_env, ...reconciler_env };
 
 const deny_startup_io = `import sqlite from 'node:sqlite';
@@ -114,7 +121,7 @@ test("CLI help succeeds and describes core startup without creating files", (t) 
 
 test("CLI rejects unassembled selections before starting any role or creating a database", (t) => {
   const directory = create_bootstrap_directory_for_tests(t);
-  for (const selection of selections.filter((selection) => selection !== "core")) {
+  for (const selection of selections.filter(selection => selection.includes("reconciler"))) {
     const result = run_bootstrap_for_tests([`--roles=${selection}`], directory, full_env);
     assert.ifError(result.error);
     assert.equal(result.status, 1);
@@ -169,6 +176,11 @@ test("role config rejects missing partners and malformed settings with field-onl
     ["agent", { ANTHROPIC_API_KEY: "" }, "ANTHROPIC_API_KEY", "missing"],
     ["agent", { ANTHROPIC_API_KEY: agent_env.ANTHROPIC_API_KEY }, "LLM_MODEL", "missing"],
     ["agent", { ...agent_env, ANTHROPIC_BASE_URL: "file:///synthetic-secret" }, "ANTHROPIC_BASE_URL", "invalid"],
+    ["core", { ...full_env, TOOL_RUNTIME_TOKEN: core_env.API_AUTH_TOKEN }, "TOOL_RUNTIME_TOKEN", "invalid"],
+    ["core", { ...full_env, TOOL_RUNTIME_PORT: core_env.API_PORT }, "TOOL_RUNTIME_TOKEN", "invalid"],
+    ["core", { TOOL_RUNTIME_PORT: "9000" }, "TOOL_RUNTIME_TOKEN", "missing"],
+    ["agent", { ...agent_env, ANTHROPIC_BASE_URL: "http://example.invalid" }, "ANTHROPIC_BASE_URL", "invalid"],
+    ["agent", { ...agent_env, LLM_TIMEOUT_MS: "0" }, "LLM_TIMEOUT_MS", "invalid"],
     ["core", { API_PORT: "65536" }, "API_PORT", "invalid"],
     ["core", { API_PORT: "1e3" }, "API_PORT", "invalid"],
     ["core", { API_AUTH_TOKEN: " " }, "API_AUTH_TOKEN", "invalid"],
@@ -220,7 +232,8 @@ test("independent role processes receive only the allowlisted environment", () =
        const config = parse_role_config(role, env);
        const env_matches = isDeepStrictEqual(env, expected_env);
        const config_matches = config.kind === "ok" && (role === "core"
-         ? config.value.kind === role : isDeepStrictEqual(config.value, { kind: role, ...expected_env }));
+         ? config.value.kind === role : isDeepStrictEqual(config.value, { kind: role, ...expected_env,
+           ...(role === "agent" && { TOOL_RUNTIME_PORT: Number(expected_env.TOOL_RUNTIME_PORT) }) }));
        process.stdout.write(JSON.stringify({ env_matches, config_matches }));`, role,
     ], {
       env: { ...env, NODE_V8_COVERAGE: undefined },
