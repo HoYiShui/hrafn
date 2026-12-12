@@ -26,7 +26,7 @@ MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NOD
 MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NODE_V8_COVERAGE TSX_DISABLE_CACHE=1 .cursor/skills/verify-hrafn/verify
 ```
 
-[功能地图](features/README.md)列出五条用户路径。HTTP 场景通过真实 CLI 驱动自己的 core。`health-pin` 只运行仓库已有的本机 Telegram 回放。使用合成输入和临时库，勿向此入口传入用户库、现有端口或凭据。
+[功能地图](features/README.md)列出五条用户路径。HTTP 场景通过真实 CLI 驱动自己的 core，并用隔离库中已提交的 General Inbox 事件核对完整回执，包括重放和重启后的回执。`inspect` 回放要求指定的 14 项场景全部通过，`health-pin` 精确运行指定的一项本机 Telegram 场景。回放中出现跳过、取消或待办即失败。使用合成输入和临时库。
 
 ## Evidence
 
@@ -34,7 +34,7 @@ MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NOD
 
 ## Cleanup
 
-等待入口退出。关闭本次启动的进程后删除自己的临时目录，并检查回环连接和文件清理。`cleanup=ok` 表示隔离状态已清理，可保留并核对该次脱敏输出。
+入口为每次运行创建单独的临时目录，回放夹具也在该目录内生成文件。正常退出、收到 SIGTERM 或收到 SIGINT 时，入口关闭自己启动的进程组并删除本次临时目录。SIGTERM 和 SIGINT 分别退出 143 和 130。`scratch cleanup=ok` 表示本次临时目录已移除。
 
 ## Helpers
 
