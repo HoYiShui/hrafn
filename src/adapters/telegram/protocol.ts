@@ -35,9 +35,17 @@ const native_text = native_message.extend({
   from: native_user, sender_chat: z.never().optional(),
   text: telegram_text,
 }).refine((message) => !has_self_reported_authority(message));
+const native_message_identity = z.object({ message_id: native_id.positive() });
 const native_reply_parent = native_message.extend({
-  message_id: native_id.positive(), from: z.object({ id: native_id.positive(), is_bot: z.boolean() }).optional(),
-});
+  ...native_message_identity.shape,
+  from: z.looseObject({ id: native_id.positive(), is_bot: z.boolean() })
+    .refine((user) => !has_self_reported_authority(user)).optional(),
+}).refine((message) => !has_self_reported_authority(message));
+
+export function parse_telegram_message_id(message: unknown): string | undefined {
+  const parsed = native_message_identity.safeParse(message);
+  if (parsed.success) return String(parsed.data.message_id);
+}
 
 const native_callback = z.looseObject({
   message: native_message.refine((message) => !has_self_reported_authority(message)), from: native_user,
@@ -47,7 +55,11 @@ const native_callback = z.looseObject({
 export const telegram_updates = z.array(z.looseObject(native_update.shape)).max(100);
 type TelegramUpdate = z.infer<typeof telegram_updates>[number];
 
-type TopicReply = { kind: "invalid" } | { kind: "bot_message"; bot_source: string; message_id: string };
+export const topic_reply = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("self_message"), message_id: telegram_message_id }),
+  z.strictObject({ kind: z.literal("bot_message"), bot_source: z.string(), message_id: telegram_message_id }),
+]);
+type TopicReply = { kind: "invalid" } | z.infer<typeof topic_reply>;
 
 function parse_topic_reply(message: z.infer<typeof native_text>, thread: string): TopicReply | undefined {
   if (message.external_reply !== undefined) return { kind: "invalid" };
@@ -58,8 +70,10 @@ function parse_topic_reply(message: z.infer<typeof native_text>, thread: string)
   const { message_id, from, message_thread_id, is_topic_message } = parent.data;
   // Telegram can report the Topic's root as the parent of ordinary messages.
   if (String(message_id) === thread) return;
-  if (!from?.is_bot || !is_topic_message || message_thread_id === undefined) return { kind: "invalid" };
-  return { kind: "bot_message", bot_source: `telegram:${from.id}`, message_id: String(message_id) };
+  if (!from || !is_topic_message || message_thread_id === undefined) return { kind: "invalid" };
+  if (from.is_bot) return { kind: "bot_message", bot_source: `telegram:${from.id}`, message_id: String(message_id) };
+  if (from.id !== message.from.id || parent.data.sender_chat !== undefined) return { kind: "invalid" };
+  return { kind: "self_message", message_id: String(message_id) };
 }
 
 export function parse_telegram_input(update: TelegramUpdate) {

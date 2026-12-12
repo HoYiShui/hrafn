@@ -13,6 +13,7 @@ import { z } from "zod";
 import { reserve_port_for_tests, wait_for_for_tests } from "../../../tests/scenarios/core-fixture.ts";
 import { verify_session } from "./session.mjs";
 import { verify_session_conversation } from "./session-conversation.mjs";
+import { verify_order_proposals } from "./order-proposals.mjs";
 
 const root = resolve(import.meta.dirname, "../../..");
 const mode = process.argv[2] ?? "all";
@@ -193,7 +194,7 @@ async function assert_port_closed(port) {
   });
 }
 
-async function verify_core(dir, { drive = false, drive_session = false, conversation = false, pin = false } = {}) {
+async function verify_core(dir, { drive = false, drive_session = false, conversation = false, orders = false, pin = false } = {}) {
   const port = await reserve_port_for_tests();
   const tool_port = conversation ? await reserve_port_for_tests() : undefined;
   assert.notEqual(tool_port, port);
@@ -251,6 +252,9 @@ async function verify_core(dir, { drive = false, drive_session = false, conversa
         env: { ...local_env, ...tools, ...model_env },
       });
       return await verify_session_conversation({ cli, db_path: db, start_agent, wait_ready, assert_port_closed, signal: shutdown.signal });
+    }
+    if (orders) {
+      return await verify_order_proposals({ cli, db_path: db, start_core, stop_core });
     }
     if (drive || pin) {
       await cli(["health-pin", "--request-id", randomUUID(), "--revision", "0", "--enabled", "true", "--chat-id=-123"],
@@ -458,8 +462,8 @@ const replays = [
     expected: mark_tests, timeout_ms: 25_000 },
 ];
 
-if (process.argv.length > 3 || !["all", "doctor", "inspect", "health-pin", "session", "session-conversation"].includes(mode)) {
-  console.error("用法：verify [all|doctor|inspect|health-pin|session|session-conversation]");
+if (process.argv.length > 3 || !["all", "doctor", "inspect", "health-pin", "session", "session-conversation", "order-proposals"].includes(mode)) {
+  console.error("用法：verify [all|doctor|inspect|health-pin|session|session-conversation|order-proposals]");
   process.exit(2);
 }
 
@@ -471,7 +475,7 @@ let stage = mode === "all" ? "core" : mode;
 try {
   mkdirSync(tmp);
   let conversation = await verify_core(dir, { drive: mode === "all", drive_session: mode === "session",
-    conversation: mode === "session-conversation", pin: mode === "health-pin" });
+    conversation: mode === "session-conversation", orders: mode === "order-proposals", pin: mode === "health-pin" });
   if (mode === "all") {
     stage = "session";
     const session_dir = join(dir, "session");
@@ -493,6 +497,10 @@ try {
     console.log(`session-conversation ${Object.entries(conversation).map(([key, value]) => `${key}=${value}`).join(" ")}`);
   }
   if (mode === "all") {
+    stage = "order-proposals";
+    const orders_dir = join(dir, "order-proposals");
+    mkdirSync(orders_dir);
+    await verify_core(orders_dir, { orders: true });
     stage = "mark-at-cli";
     await verify_mark_at(dir);
   }
@@ -503,7 +511,7 @@ try {
   }
 } catch (error) {
   if (!shutdown.signal.aborted) {
-    const location = /^\s+at .*\/(verify|session(?:-conversation)?\.mjs):(\d+):\d+\)?$/m.exec(error?.stack ?? "");
+    const location = /^\s+at .*\/(verify|(?:session(?:-conversation)?|order-proposals)\.mjs):(\d+):\d+\)?$/m.exec(error?.stack ?? "");
     console.error(`阶段失败：${stage}${location ? `（${location[1]} 第 ${location[2]} 行）` : ""}`);
     process.exitCode = 1;
   }

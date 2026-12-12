@@ -1,6 +1,6 @@
 ---
 name: verify-hrafn
-description: 在隔离工作树验证 Hrafn 调试 CLI，包括 inspect、send、receipt、health、health-pin、result、facts、account-read、mark-at、session 分页和 Session 自由对话。
+description: 在隔离工作树验证 Hrafn 调试 CLI，包括 inspect、send、receipt、health、health-pin、result、facts、account-read、mark-at、session 分页、Session 自由对话和订单展示与选择。
 ---
 
 # 验证 Hrafn 调试 CLI
@@ -26,7 +26,7 @@ MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NOD
 MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NODE_V8_COVERAGE TSX_DISABLE_CACHE=1 .cursor/skills/verify-hrafn/verify
 ```
 
-[功能地图](features/README.md)列出十条用户路径。默认运行驱动隔离 core 和真实 CLI，并运行 27 条回放，包含仓库原有的 26 条和本技能的 Topic 置顶回放。`session` 使用单独的 core 和空库，通过 CLI 写入并核对分页重组、全量历史和跨 Session 游标拒绝。模型、Telegram 及交易所使用本机替身。使用合成账户和临时库。`mark-at` 的直接检查无需 core 或 API 配置。回放按场景名称和通过数核对结果。任一场景缺失、失败、跳过或取消时，入口退出 1。
+[功能地图](features/README.md)列出默认入口覆盖的路径。默认运行驱动隔离 core 和真实 CLI，并运行 27 条回放，包含仓库原有的 26 条和本技能的 Topic 置顶回放。`session`、`session-conversation` 和 `order-proposals` 各用独立 core 和空库。模型、Telegram 及交易所使用本机替身。使用合成账户和临时库。`mark-at` 的直接检查无需 core 或 API 配置。回放按场景名称和通过数核对结果。任一场景缺失、失败、跳过或取消时，入口退出 1。
 
 ### Session 自由对话自测
 
@@ -41,6 +41,14 @@ MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NOD
 两个 Session 分别用原 ID 和原文重投。回执及结果保持一致，同 ID 改正文退出 10。`finish_text` 用原 ID 重投时返回原结果，并保留原证据。专项和默认入口都核对实际状态、3 次模型调用和 1 条普通文本回复。输出来自本次运行的观察值。旧 `result-session` 回放仍查结构化回复。
 
 Telegram 直接引用仅限本机器人在原聊天、原 Topic、原 Session 已送达的固定提醒。失败指引允许原发送者在原 Topic 用 `/finish` 保留已存记录。前序未处理文本和 `needs_clarification` 阻止确认，关闭澄清后要重新核对展示并发起新确认。真实对话需要 core、agent、同库工具通道和可用模型。上述 CLI 自测使用 HTTP 和合成模型。实际 Topic 对话、澄清和确认流程见[Session 自由对话地图](features/session-conversation.md)。
+
+### 订单展示与选择自测
+
+```sh
+MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NODE_V8_COVERAGE TSX_DISABLE_CACHE=1 .cursor/skills/verify-hrafn/verify order-proposals
+```
+
+通过 CLI 绑定合成账户、发布并读取两版订单展示、处理拒绝并批准指定子集。重启 core 后用原请求 ID 重投，核对批准和拒绝结果及 `submit_order` 待办 ID。验证范围和退出码见[订单展示与选择](features/order-proposals.md)。
 
 ## Evidence
 

@@ -8,6 +8,7 @@
 - `pnpm --silent hrafn session <session_ref>` 读取全量历史，受 1 MiB 响应上限约束。
 - `pnpm --silent hrafn session <session_ref> --limit 50` 开始分页。`--limit` 接受整数 `1` 至 `100`，限制一页七个集合的记录总数。1 MiB 上限可能让一页提前结束。
 - `pnpm --silent hrafn session <session_ref> --limit 50 --cursor <next_cursor>` 接续同一个 Session。处理当前页后保存 `next_cursor`，遇到 `null` 时结束。请求失败时，用请求该页的原游标重试。按各集合原有的顺序追加 `versions`、`bindings`、`events`、`watches`、`context.records`、`context.links` 和 `follow_up`。
+- `pnpm --silent hrafn session <session_ref> --view <view_ref>` 读取订单展示和可选项。核对 `current` 后按本次决定提交明确的项。[订单展示与选择](order-proposals.md)
 - `pnpm --silent hrafn session <session_ref> --request-id <id> < command.json` 提交结构化命令。用同一 ID 和参数重试会返回原回执。用同一 ID 改参会退出 10，错误码为 `IDEMPOTENCY_CONFLICT`。
 
 [09 操作手册](../../../../docs/SESSION_WATCH.md#分页读取长会话)给出分页示例。

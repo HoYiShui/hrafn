@@ -4,7 +4,9 @@
 
 在已授权的 Topic 发 `/session 回撤观察` 创建 Session。已有 Session 时直接发文字。收到固定提醒后，点“回复”发“这次复查依据是什么？”模型回复会回到原 Topic。追问或回答澄清时，在原 Topic 发新消息。
 
-直接引用仅限本机器人在同一聊天、Topic 和 Session 发送成功的固定提醒。core 按消息编号查回原文、触发依据和当前适用性，忽略客户端引文。跨话题引用或引用普通回复时，core 不接收这条提问。
+直接回复本机器人在同一聊天、Topic 和 Session 成功发送的固定提醒或订单展示时，core 按消息编号查回原文和依据，忽略客户端引文。跨话题引用、引用他人的消息或机器人的一般回答时，core 不接收这条提问。
+
+也可以在原话题回复自己先前的普通消息，补充或撤回刚才的要求。core 核对发送者和原消息编号，只接收新正文。这样回复不等于引用订单展示。旧消息若没有保存原生编号，系统无法核实自回复。请在原话题发一条独立的新消息，或直接回复要修改的[订单展示](ORDER_PROPOSALS.md#在原-telegram-topic-选择)，并检查回执。
 
 agent 离线时，core 仍可发固定提醒。用 `/discuss <提醒编号> 正文` 记录观点，独立讨论用 `/discuss 正文`。两者都不调用模型，也不处理已有普通文本。[查看 Watch 与提醒编号](SESSION_WATCH.md#在-topic-操作)
 
@@ -59,7 +61,7 @@ chat09b result --scope "session:$sid" --request-id demo-ask-09b
 
 模型可引用本 Session 的系统版本、观察、证据、历史讨论和 Memory。核对来源时，用 `chat09b session "$sid"` 查看 `context.records` 和 `context.links`，对照 `record_ref` 和 `revision`。[Session 工具](../src/tool_runtime/README.md)只把当前输入记为未核实证据，可根据可读记录新增 Memory。有已确认系统版本时可申请一次定时复查，取消普通观察须核对修订号。
 
-core 重新检查 Watch 的适用性。Watch 保留触发来源，不重复发送固定提醒，不能冒充用户、关闭澄清或批准操作。系统和绑定仍走[结构化确认](SESSION_BINDINGS.md#分别确认系统和绑定)。对话工具不能批准或发送订单。订单提案与独立批准留待 10。
+core 重新检查 Watch 的适用性。Watch 保留触发来源，不重复发送固定提醒，不能冒充用户、关闭澄清或批准操作。系统和绑定仍走[结构化确认](SESSION_BINDINGS.md#分别确认系统和绑定)。阶段 10 允许对话工具呈现订单提案并记录当前用户的明确选择。批准止于登记待办。[提案与独立批准](ORDER_PROPOSALS.md)
 
 ## 09b 验证记录
 
@@ -71,7 +73,7 @@ mise exec -- .cursor/skills/verify-hrafn/verify session-conversation
 mise exec -- node --disable-warning=ExperimentalWarning --import tsx --test tests/recovery/session-*.test.ts
 ```
 
-两条合成输入分别走正常回复和保存证据后回复截断。三次模型调用只生成一条普通回复。第二条输入由原发送者结束后保留一条证据，重投返回相同记录。共 50 项 Session 恢复测试通过。另在仅启动 core 的[话题回放](../tests/scenarios/watch-replay.test.ts)中核对固定提醒和 `/discuss`。发送结果未知时保留 `response_lost`，重启后没有补发。
+两条合成输入分别走正常回复和保存证据后回复截断。三次模型调用只生成一条普通回复。第二条输入由原发送者结束后保留一条证据，重投返回相同记录。`e8a3819` 上的 50 项 Session 恢复测试全部通过。另在仅启动 core 的[话题回放](../tests/scenarios/watch-replay.test.ts)中核对固定提醒和 `/discuss`。发送结果未知时保留 `response_lost`，重启后没有补发。
 
 以下是本机独立故障实验。每轮让第一条 Session 的模型请求等待，同时发送第二条 Session 输入与一条 General 输入。从发送这两条消息前计时，直到从独立数据库连接观察到两条都已处理。再释放第一条请求，核对三份回复和收件回执，强杀并重启两个角色，按原请求身份重投。
 

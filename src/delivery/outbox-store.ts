@@ -7,6 +7,7 @@ import { failed_session_input, failed_session_input_ref } from "../runtime/sessi
 import { get_failed_text_notice } from "../runtime/session-text.js";
 import { define_operation } from "../store/db-operation.js";
 import { applicable, build_watch_list, current_follow_up } from "../watch/lifecycle.js";
+import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
 
 export const outbox_operation = z.enum(["send", "pin", "edit", "unpin"]);
 export const outbox_status = z.enum(["queued", "sending", "response_lost", "sent", "dead_letter", "cancelled"]);
@@ -214,11 +215,13 @@ function has_committed_session_reply(db: DatabaseSync, message_ref: string, inpu
     JOIN tool_calls t ON t.step_id=step.id AND t.id=json_extract(e.processing_json,'$.tool_call_ref')
     WHERE e.id=? AND e.semantic_status IN ('processed','needs_clarification','resolved')
       AND json_extract(e.processing_json,'$.outcome.kind')='reply'
-      AND t.status='succeeded' AND t.tool_name='record_input_processing' AND t.input_id=e.id
+      AND t.status='succeeded' AND t.input_id=e.id
       AND t.canonical_call_id IS NULL AND t.claim_generation<=r.claim_generation
-      AND (json_extract(t.result_json,'$.question_message_ref')=? OR EXISTS (
-        SELECT 1 FROM json_each(t.result_json,'$.message_refs') ref WHERE ref.value=?))`)
-    .get(input_ref, message_ref, message_ref);
+      AND ((t.tool_name='record_input_processing' AND (json_extract(t.result_json,'$.question_message_ref')=? OR EXISTS (
+        SELECT 1 FROM json_each(t.result_json,'$.message_refs') ref WHERE ref.value=?)))
+        OR (t.tool_name IN ('create_proposal','replace_proposal_items','record_order_confirmation')
+          AND json_extract(t.result_json,'$.message_ref')=?))`)
+    .get(input_ref, message_ref, message_ref, message_ref);
 }
 
 function is_telegram_session_reply_current(db: DatabaseSync, claim: z.infer<typeof claim_authorization>, input_ref: string,
@@ -252,9 +255,11 @@ function is_telegram_session_reply_current(db: DatabaseSync, claim: z.infer<type
   if (row.matches_receipt !== 1) return false;
   if (row.processing_kind === "session") {
     if (row.input_kind !== "user_message" || !has_committed_session_reply(db, claim.id, input_ref)) return false;
-    return row.reply_to === null || (typeof row.reply_to === "string" && has_sent_topic_reminder(db, {
-      scope_id: id.parse(row.scope_id), source: claim.source, target_json: z.string().parse(row.target_snapshot_json), remote_id: row.reply_to,
-    }));
+    if (row.reply_to === null) return true;
+    const scope_ref = id.parse(row.scope_id);
+    const reply = { source: claim.source, target_json: z.string().parse(row.target_snapshot_json), remote_id: id.parse(row.reply_to) };
+    return has_sent_topic_reminder(db, { scope_id: scope_ref, ...reply })
+      || !!get_delivered_topic_proposal(db, { scope_ref, ...reply });
   }
   if (row.processing_kind !== "session_command") return false;
   if (row.expected_status === "watches") {
@@ -276,6 +281,33 @@ function is_telegram_session_reply_current(db: DatabaseSync, claim: z.infer<type
     return row.id === row.binding_ref && row.binding_generation === row.generation && row.status === row.expected_status;
   }
   return true;
+}
+
+function is_order_message_current(db: DatabaseSync, claim: z.infer<typeof claim_authorization>) {
+  const row = db.prepare(`SELECT json_extract(owner.principal_json,'$.id') owner_id,e.source,
+    json_extract(e.principal_json,'$.id') user_id FROM outbox_messages m
+    JOIN conversation_scopes c ON c.id=m.scope_id
+    JOIN trading_sessions s ON s.id=c.session_id AND s.status='active' AND s.route_json=m.target_snapshot_json
+    JOIN trading_systems sys ON sys.id=s.system_id AND sys.status<>'archived'
+    JOIN inbox_events owner ON owner.scope_id=c.id AND owner.seq=1 AND owner.source=?
+      AND json_extract(owner.payload_json,'$.target')=m.target_snapshot_json
+    LEFT JOIN proposal_views v ON v.id=m.view_id AND v.session_id=s.id AND v.sealed_at IS NOT NULL
+    LEFT JOIN tool_calls t ON t.status='succeeded' AND t.canonical_call_id IS NULL
+      AND t.tool_name IN ('create_proposal','replace_proposal_items','record_order_confirmation')
+      AND json_extract(t.result_json,'$.message_ref')=m.id
+      AND (m.dedupe_key='order-tool:'||t.id OR m.dedupe_key LIKE '%:reply:'||t.input_id)
+    JOIN inbox_events e ON e.id=coalesce(json_extract(v.calculation_basis_json,'$.input_ref'),t.input_id) AND e.scope_id=c.id
+    WHERE m.id=? AND m.operation='send' AND e.kind='user_message'
+      AND ((e.source='http' AND json_extract(e.principal_json,'$.id')='api-operator')
+        OR (e.source=? AND json_extract(e.payload_json,'$.target')=m.target_snapshot_json))
+      AND ((t.id IS NOT NULL AND t.input_id=e.id) OR (e.semantic_status='processed'
+        AND json_extract(e.processing_json,'$.message_ref')=m.id AND json_extract(e.processing_json,'$.result.session_ref')=s.id))
+      AND (m.view_id IS NULL OR (v.id IS NOT NULL
+        AND json_extract(v.display_json,'$.text')=json_extract(m.content_json,'$.text')
+        AND NOT EXISTS (SELECT 1 FROM proposal_views newer WHERE newer.proposal_id=v.proposal_id
+          AND newer.revision>v.revision AND newer.sealed_at IS NOT NULL)))`).get(claim.source, claim.id, claim.source);
+  return typeof row?.owner_id === "string" && claim.users.includes(row.owner_id)
+    && (row.source === "http" || (typeof row.user_id === "string" && claim.users.includes(row.user_id)));
 }
 
 export const outbox_operations = {
@@ -303,7 +335,7 @@ export const outbox_operations = {
     return claim_row.parse({ ...row, mode: candidate.mode });
   }),
   is_outbox_claim_current: define_operation("read", claim_authorization, (db, claim) => {
-    const message = db.prepare(`SELECT m.dedupe_key,c.kind scope_kind FROM outbox_messages m
+    const message = db.prepare(`SELECT m.dedupe_key,c.kind scope_kind,json_type(m.content_json,'$.order_labels')='array' order_view FROM outbox_messages m
       JOIN conversation_scopes c ON c.id=m.scope_id WHERE m.id=? AND m.status='sending' AND m.lease_owner=?
       AND m.claim_generation=? AND (m.health_revision IS NULL OR m.operation='unpin' OR EXISTS (
         SELECT 1 FROM health_settings h WHERE h.desired_enabled=1 AND h.revision=m.health_revision
@@ -311,6 +343,7 @@ export const outbox_operations = {
     if (!message) return false;
     if (message.scope_kind !== "session") return true;
     const key = z.string().parse(message.dedupe_key);
+    if (message.order_view === 1 || key.startsWith("order-tool:")) return is_order_message_current(db, claim);
     if (key.startsWith("follow:")) {
       const origin = db.prepare(`SELECT json_extract(owner.principal_json,'$.id') user_id
         FROM outbox_messages m JOIN conversation_scopes c ON c.id=m.scope_id

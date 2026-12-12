@@ -15,12 +15,16 @@ import { close_session_text } from "../runtime/session-text.js";
 import { define_operation } from "../store/db-operation.js";
 import { replay_session_mark } from "../watch/replay.js";
 import { watch_operations } from "../watch/events.js";
+import { order_confirmation, order_view_request } from "../contracts/order-proposals.js";
+import { invalidate_orders_for_unbinding, present_order_proposal, record_order_confirmation, replace_order_proposal_items } from "../trading/order-proposals.js";
+import { enqueue_proposal_message, get_delivered_topic_proposal, read_proposal_view } from "../trading/proposal-views.js";
 import { apply_watch_command, registration_operations } from "../watch/lifecycle.js";
 import { account_read_operations } from "../trading/account-read.js";
 import { binding_identity, get_topic_binding_status, has_demo_account, list_closing_bindings, release_binding } from "../trading/bindings.js";
 import { present_session_proposal, record_session_confirmation } from "../trading/session-proposals.js";
 
 import { conversation_operations } from "./conversation.js";
+import { get_order_display_target, session_target } from "./order-proposals.js";
 
 const origin = z.discriminatedUnion("channel", [z.strictObject({ channel: z.literal("http") }),
   z.strictObject({ channel: z.literal("telegram"), source: z.string().regex(/^telegram:[1-9]\d*$/), user_id: telegram_user_id,
@@ -32,13 +36,16 @@ const operation = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("invalid"), session_ref: z.uuid() }),
   z.strictObject({ kind: z.literal("invalid_watch"), session_ref: z.uuid() }),
   z.strictObject({ kind: z.literal("invalid_discussion"), session_ref: z.uuid() }),
-  z.strictObject({ kind: z.literal("button"), session_ref: z.uuid(), view_ref: z.uuid(), decision, message_id: z.int().positive() }),
+  z.strictObject({ kind: z.literal("button"), session_ref: z.uuid(), view_ref: z.uuid(), decision,
+    message_id: z.int().positive(), ordinal: z.int().min(1).max(8).optional() }),
+  z.strictObject({ kind: z.literal("order_selection"), session_ref: z.uuid(), decision,
+    message_id: z.int().positive(), ordinals: z.array(z.int().min(1).max(8)).min(1).max(8)
+      .refine(values => new Set(values).size === values.length) }),
 ]);
 const request = z.strictObject({ origin, operation, request_id, now: z.int().nonnegative() });
 const session = z.object({ session_ref: z.uuid(), scope_ref: z.uuid(), system_ref: z.uuid(), version_ref: z.uuid().nullable() });
 const named_session = session.extend({ name: z.string() });
-const target = z.union([telegram_target, z.strictObject({ channel: z.literal("http") })]);
-type Target = z.infer<typeof target>;
+type Target = z.infer<typeof session_target>;
 export type SessionRequest = z.input<typeof request>;
 
 function start_session(db: DatabaseSync, name: string, route: Target, now: number): Session {
@@ -95,8 +102,8 @@ function enqueue_session_reply(db: DatabaseSync, scope: string, destination: Tar
   return id;
 }
 
-function apply_session_command(db: DatabaseSync, input: SessionInput, action: SessionRequest["operation"],
-  route: Target): SessionResult | ReturnType<typeof get_topic_binding_status> | ReturnType<typeof replay_session_mark> {
+function apply_session_command(db: DatabaseSync, input: SessionInput, action: z.output<typeof operation>,
+  route: Target, source: string): SessionResult | ReturnType<typeof get_topic_binding_status> | ReturnType<typeof replay_session_mark> {
   if (action.kind === "binding_status") return get_topic_binding_status(db, input.session_ref);
   if (action.kind === "create") {
     const hint = route.channel === "telegram" ? "\n发送 /bind demo-open 或 /bind demo-empty。发送 /binding 查看当前绑定和解绑方式。" : "";
@@ -107,14 +114,23 @@ function apply_session_command(db: DatabaseSync, input: SessionInput, action: Se
     "未记录观点。请发送 /discuss 正文，或 /discuss 提醒编号 正文。正文限单行 1 至 300 字。");
   if (action.kind === "invalid_watch") return refuse_session_command("invalid_watch",
     `未登记，请检查 /watch 的 JSON。${mark_scope}。trigger 使用 {"kind":"mark_replay","signal":"${mark_signal}"}，省略 condition。其他来源可选 unsupported，按时复查可选 review。`);
-  if (action.kind === "button") {
-    const row = db.prepare(`SELECT v.display_json FROM proposal_views v JOIN outbox_messages o ON o.view_id=v.id
-      WHERE v.id=? AND v.session_id=? AND o.scope_id=? AND o.status='sent' AND o.result_remote_message_id=?
-        AND o.target_snapshot_json=?`).get(action.view_ref, input.session_ref, input.scope_ref, String(action.message_id), JSON.stringify(route));
-    if (route.channel !== "telegram" || typeof row?.display_json !== "string") {
+  if (action.kind === "button" || action.kind === "order_selection") {
+    const row = get_delivered_topic_proposal(db, { scope_ref: input.scope_ref, source, remote_id: String(action.message_id),
+      target_json: JSON.stringify(route) });
+    if (route.channel !== "telegram" || !row || (action.kind === "button" && row.view_ref !== action.view_ref)) {
       return refuse_session_command("invalid_display", "请使用本话题中已送达的原展示。");
     }
-    const command = session_confirmation.parse(JSON.parse(row.display_json).approve);
+    const original = JSON.parse(row.display_json).approve;
+    const order = order_confirmation.safeParse(original);
+    const ordinals = action.kind === "order_selection" ? action.ordinals : action.ordinal === undefined ? [] : [action.ordinal];
+    if (order.success) {
+      const refs = order.data.args.item_refs;
+      const selected = ordinals.length ? ordinals.map(ordinal => refs[ordinal - 1]) : refs;
+      if (!selected.every(ref => ref !== undefined)) return refuse_session_command("invalid_selection", "请选择原展示中的项。");
+      return record_order_confirmation(db, input, { view_ref: row.view_ref, item_refs: selected, decision: action.decision });
+    }
+    if (ordinals.length) return refuse_session_command("invalid_selection", "该展示不支持按项选择。");
+    const command = session_confirmation.parse(original);
     command.args.decision = action.decision;
     return record_session_confirmation(db, input, command);
   }
@@ -126,6 +142,12 @@ function apply_session_command(db: DatabaseSync, input: SessionInput, action: Se
     || command.kind === "record_timer_confirmation") {
     if (route.channel !== "http") return refuse_session_command("button_required", "请使用原展示按钮。");
     return record_session_confirmation(db, input, command);
+  }
+  if (command.kind === "order") return present_order_proposal(db, input, command.items);
+  if (command.kind === "replace_proposal_items") return replace_order_proposal_items(db, input, command.args);
+  if (command.kind === "record_order_confirmation") {
+    if (route.channel !== "http") return refuse_session_command("button_required", "请使用原展示按钮。");
+    return record_order_confirmation(db, input, command.args);
   }
   if (command.kind === "replay_mark") return replay_session_mark(db, input, command);
   if (command.kind === "record_evidence") return record_evidence(db, input, command.args);
@@ -143,6 +165,7 @@ export const session_operations = {
   ...memory_operations,
   get_session_history,
   get_session_history_page,
+  get_proposal_view: define_operation("read", order_view_request, (db, args) => read_proposal_view(db, args.session_ref, args.view_ref)),
   record_session_command: define_operation("write", request, (db, args) => {
     const { origin, operation, request_id, now } = args;
     const source = origin.channel === "http" ? "http" : origin.source;
@@ -171,9 +194,13 @@ export const session_operations = {
     const input = { ...active, input_ref, now, channel: origin.channel, seq: z.int().parse(row?.seq) };
     const result = existing
       ? refuse_session_command("session_exists", `本话题已存在 Session：${existing.name}（${existing.session_ref}）。发送 /binding 查看当前绑定和解绑方式。`)
-      : apply_session_command(db, input, operation, route);
-    const message_ref = enqueue_session_reply(db, active.scope_ref, route, `${route.channel}:reply:${input_ref}`, now,
-      result.text, result.state === "presented" ? result.approve.args.view_ref : undefined);
+      : apply_session_command(db, input, operation, route, source);
+    if (result.state === "closing") invalidate_orders_for_unbinding(db, result.binding_ref, active.session_ref, now);
+    const order = result.state === "presented" && result.approve.kind === "record_order_confirmation" ? result.approve.args : null;
+    const destination = order ? get_order_display_target(db, active.session_ref) : route;
+    const message_ref = enqueue_proposal_message(db, input, destination, `${route.channel}:reply:${input_ref}`, result.text,
+      result.state === "presented" ? result.approve.args.view_ref : undefined,
+      order?.item_refs.map((_, index) => String(index + 1)));
     const json = JSON.stringify({ kind: "session_command", message_ref, result: { session_ref: active.session_ref,
       system_ref: active.system_ref, input_ref, ...result } });
     db.prepare("UPDATE inbox_events SET semantic_status='processed',processed_at=?,processing_json=? WHERE id=?")
@@ -192,7 +219,7 @@ export const session_operations = {
     instance: z.uuid(), now: z.int() }), (db, { binding, exited, instance, now }) => {
     const result = release_binding(db, binding, exited, instance, now);
     if (!result) return null;
-    const route = target.parse(JSON.parse(result.payload_json).target);
+    const route = session_target.parse(JSON.parse(result.payload_json).target);
     return enqueue_session_reply(db, result.scope_ref, route, `binding:closed:${result.item}`, result.at,
       `已释放 ${binding.account_ref} 第 ${binding.generation} 代绑定 ${binding.binding_ref}。持仓和挂单保留，重新绑定需要另行确认。`);
   }),

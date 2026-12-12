@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { api_principal, user_message } from "../adapters/http/protocol.js";
-import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
+import { telegram_message_id, telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { get_pending_tool_batch, type ToolBatch } from "../agent/loop.js";
 import { get_session_basis } from "../context/conversation.js";
 import { session_access, session_receipt, session_request, session_work, type SessionTool } from "../contracts/conversation.js";
@@ -12,6 +12,7 @@ import { get_session_active, is_session_batch_revoked, list_session_candidates }
 import { define_operation } from "../store/db-operation.js";
 import { current_follow_up } from "../watch/lifecycle.js";
 import { apply_session_tool, type SessionOrigin } from "./session-effects.js";
+import { apply_order_tool } from "./order-proposals.js";
 
 const channels = z.strictObject({ api_enabled: z.boolean(), core_instance: z.uuid(),
   telegram: z.strictObject({ source: z.string(), users: z.array(telegram_user_id), chats: z.array(z.string()) }).nullable() });
@@ -20,7 +21,8 @@ const invocation = channels.extend({ request: session_request });
 type Work = z.infer<typeof session_work>;
 type Receipt = z.infer<typeof session_receipt>;
 type Invocation = z.infer<typeof invocation>;
-const topic_message = z.strictObject({ target: telegram_target, text: z.string().min(1).max(8192), reply_to: z.string().optional() });
+const topic_message = z.strictObject({ target: telegram_target, text: z.string().min(1).max(8192),
+  reply_to: z.string().optional(), message_id: telegram_message_id.optional() });
 const principal = z.strictObject({ kind: z.literal("user"), id: z.string() });
 const session_row = z.object({ system_ref: z.uuid(), version_ref: z.uuid().nullable(), route_json: z.string(),
   source: z.string(), kind: z.string(), seq: z.int(), principal_json: z.string().nullable(), payload_json: z.string(),
@@ -70,8 +72,11 @@ function get_identity(request: SessionTool) {
   const json = JSON.stringify(request.args);
   const digest = createHash("sha256").update(json).digest("hex");
   const { input_ref } = request.host;
-  const key = request.tool_name === "build_session_context" ? null : request.tool_name === "record_input_processing"
-    ? `session:${input_ref}` : `session:${input_ref}:${digest}`;
+  const key = request.tool_name === "build_session_context" || request.tool_name === "get_proposal_view" ? null
+    : request.tool_name === "record_input_processing" ? `session:${input_ref}`
+    : request.tool_name === "record_order_confirmation" ? `session:${input_ref}:${"choices" in request.args ? "choices" : request.args.view_ref}`
+    : request.tool_name === "replace_proposal_items" ? `session:${input_ref}:${request.args.expected_view_ref}`
+    : `session:${input_ref}:${digest}`;
   return { json, digest, key };
 }
 
@@ -196,7 +201,8 @@ function verify_invocation(db: DatabaseSync, args: Invocation) {
     (args.request.tool_name === "record_input_processing" && args.request.args.kind === "blocking_clarification")))) {
     throw new Error("Ineligible Session input");
   }
-  return { claim, now, step: batch.step_ref, origin, completion_blocked };
+  const finish_order_input = index === batch.tools.length - 1 && preceding.every(t => t.status === "succeeded");
+  return { claim, now, step: batch.step_ref, origin, completion_blocked, finish_order_input, model_call_ref: batch.model_call_ref };
 }
 
 function register_session_tool(db: DatabaseSync, args: Invocation) {
@@ -229,7 +235,7 @@ function register_session_tool(db: DatabaseSync, args: Invocation) {
 function commit_session_tool(db: DatabaseSync, args: Invocation) {
   const { request } = args;
   const { host, tool_name } = request;
-  const { step, origin, now, claim, completion_blocked } = verify_invocation(db, args);
+  const { step, origin, now, claim, completion_blocked, finish_order_input, model_call_ref } = verify_invocation(db, args);
   const saved = lookup_call(db, request, step);
   if (saved && (saved.outcome.kind !== "duplicate"
     || db.prepare("SELECT status FROM tool_calls WHERE id=?").get(host.tool_call_ref)?.status === "succeeded")) return saved;
@@ -238,10 +244,15 @@ function commit_session_tool(db: DatabaseSync, args: Invocation) {
   if (!result) {
     const row = db.prepare(`SELECT json_extract(m.request_json,'$.messages[0].content') snapshot,e.semantic_status
       FROM model_calls m JOIN inbox_events e ON e.id=? WHERE m.id=?`).get(host.input_ref, host.model_call_ref);
-    const basis = JSON.parse(z.string().parse(row?.snapshot)).basis;
+    const snapshot = JSON.parse(z.string().parse(row?.snapshot));
     const current = get_session_basis(db, host.scope.session_ref, host.model_call_ref);
-    const stale = !isDeepStrictEqual({ ...current }, basis);
-    const value = !completion_blocked && !stale && row?.semantic_status === "pending" ? apply_session_tool(db, origin, request) : null;
+    const stale = !isDeepStrictEqual({ ...current }, snapshot.basis);
+    const value = !completion_blocked && !stale && row?.semantic_status === "pending"
+      ? tool_name === "get_proposal_view" || tool_name === "create_proposal" || tool_name === "replace_proposal_items"
+        || tool_name === "record_order_confirmation"
+        ? apply_order_tool(db, origin, request, { claim, model_call_ref, snapshot, finish: finish_order_input })
+        : apply_session_tool(db, origin, request)
+      : null;
     result = receipt(request, value ? { kind: "accepted", value } : { kind: "rejected",
       reason: stale ? "item_not_applicable" : "invalid_reference" });
   }

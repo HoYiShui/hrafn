@@ -63,8 +63,8 @@ export async function create_core_fixture_for_tests(t: TestContext) {
     return proc;
   }
 
-  async function start(extra: NodeJS.ProcessEnv = {}) {
-    const proc = launch(extra);
+  async function start(extra: NodeJS.ProcessEnv = {}, entry?: string) {
+    const proc = launch(extra, entry);
     await wait_for_for_tests(() => proc.stdout.includes('"kind":"core_ready"'), 7000);
     return proc;
   }

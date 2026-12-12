@@ -16,3 +16,5 @@
 | [session](session.md) | 核对 Watch、复议、证据和 Memory，并分页重组完整 Session 历史 |
 
 [Session 自由对话](session-conversation.md)串起 `send`、`receipt`、`result` 和 `session`，覆盖普通文本的收件、回复与失败恢复。
+
+[订单展示与选择](order-proposals.md)使用 `session --view` 核对展示，通过 `session --request-id` 批准指定项，并验证待办与拒绝结果在重启后仍可查回。

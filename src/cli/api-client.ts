@@ -10,7 +10,7 @@ export const api_commands = z.enum(["session", "send", "receipt", "result", "hea
 type ApiCommand = z.infer<typeof api_commands>;
 
 export const api_usage = {
-  session: "session <session_ref> [--limit <1-100> [--cursor <cursor>]]\n  pnpm --silent hrafn session <new|session_ref> --request-id <id> < command.json",
+  session: "session <session_ref> [--limit <1-100> [--cursor <cursor>] | --view <view_ref>]\n  pnpm --silent hrafn session <new|session_ref> --request-id <id> < command.json",
   send: "send --request-id <id> [--scope <general|session:id>] < message.txt",
   receipt: "receipt --request-id <id> [--scope <general|session:id>] [--telegram-user <id>]",
   result: "result --request-id <id> [--scope <general|session:id>] [--telegram-user <id>]",
@@ -77,6 +77,11 @@ function parse_client_options(command: ApiCommand, args: string[]) {
       const limit = session_history_limit.safeParse(value);
       if (!limit.success) return;
       return { kind: "session-history" as const, path, ref, limit: limit.data, cursor };
+    }
+    if (ref !== "new" && args.length === 3 && flag === "--view") {
+      const view = z.uuid().safeParse(value);
+      if (view.success) return { kind: "session-view" as const, path: `${path}/views/${view.data}`, view_ref: view.data };
+      return;
     }
     const id = request_id.safeParse(value);
     if (args.length === 3 && flag === "--request-id" && id.success) return { kind: command, path, id: id.data };
@@ -181,6 +186,8 @@ export async function run_api_command(command: ApiCommand, args: string[], write
       if (!session_history_cursor.safeParse(options.cursor).success) return write_error("invalid_cursor");
       url.searchParams.set("cursor", options.cursor);
     }
+  } else if (options.kind === "session-view") {
+    url.pathname = options.path;
   } else if (options.kind === "session") {
     url.pathname = options.path;
     try { body = await read_message(true); } catch { return write_error("invalid_arguments"); }
@@ -235,7 +242,9 @@ export async function run_api_command(command: ApiCommand, args: string[], write
       if ([400, 413, 415].includes(response.status)) return write_error("invalid_arguments");
       return write_error("api_unavailable");
     }
-    const schema = options.kind === "session" ? z.looseObject({ session_ref: z.uuid() })
+    const schema = options.kind === "session-view" ? z.looseObject({ view_ref: z.literal(options.view_ref),
+      proposal_ref: z.uuid(), revision: z.int().positive(), current: z.boolean(), text: z.string() })
+      : options.kind === "session" ? z.looseObject({ session_ref: z.uuid() })
       : options.kind === "session-history" ? (options.limit === undefined
         ? z.looseObject({ session_ref: z.literal(options.ref) })
         : session_history_page.extend({ session_ref: z.literal(options.ref) }))

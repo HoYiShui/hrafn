@@ -100,7 +100,7 @@ function recovery(db: DatabaseSync, input_ref: string): {
     if (call.canonical_call_id && (call.original_status !== "succeeded" || call.original_input !== input_ref)) return;
     if (call.status === "failed" && !call.canonical_call_id) continue;
     if (call.status !== "succeeded") return;
-    if (call.tool_name === "build_session_context") continue;
+    if (call.tool_name === "build_session_context" || call.tool_name === "get_proposal_view") continue;
     if (call.tool_name === "record_clarification_resolution") {
       if (call.canonical_call_id) continue;
       const refs = get_clarification_effect_refs(db, input_ref, call);

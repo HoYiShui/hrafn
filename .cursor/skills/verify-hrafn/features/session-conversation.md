@@ -11,7 +11,8 @@
 ## Topic 和确认
 
 - 在已授权的 Telegram Topic 继续讨论。直接引用只接受本机器人在同一聊天、Topic 和 Session 已成功发送的固定提醒。core 依消息编号读取原提醒及依据。模型回复回到原 Topic。普通追问或回答澄清时，在原 Topic 发新消息。[Telegram 对话](../../../../docs/SESSION_CONVERSATION.md#在-telegram-继续讨论)
-- 前序文本待处理或标记为 `needs_clarification` 时，同 Session 确认返回 `pending_text`。原发送者另发消息明确澄清无需修改或放弃原请求，等待 core 关闭阻塞澄清。关闭澄清只改变输入状态。核对当前展示后，用新请求 ID 或再次点击确认。重投旧确认会返回原拒绝。系统和账户绑定走各自的结构化确认。订单提案和独立批准依赖 10，Session 对话工具无法批准或发送订单。[结构化确认](../../../../docs/SESSION_BINDINGS.md#分别确认系统和绑定)
+- 前序文本待处理或标记为 `needs_clarification` 时，同 Session 确认返回 `pending_text`。原发送者另发消息明确澄清无需修改或放弃原请求，等待 core 关闭阻塞澄清。关闭澄清只改变输入状态。核对当前展示后，用新请求 ID 或再次点击确认。重投旧确认会返回原拒绝。系统和账户绑定走各自的结构化确认。[结构化确认](../../../../docs/SESSION_BINDINGS.md#分别确认系统和绑定)
+- 阶段 10 的 Session 对话工具可根据当前用户的明确确认，记录当前订单展示中指定的项。批准只登记 `submit_order` 待办，发送属于阶段 11。[订单展示与选择](order-proposals.md)
 
 ## Driving it with verify
 

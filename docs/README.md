@@ -9,6 +9,7 @@
 | [后端实施计划](BACKEND_PLAN.md) | 合入依赖、调试 CLI 和分项验收 | 分开记录代码交付与真实环境验证 |
 | [09 持续跟进操作手册](SESSION_WATCH.md) | Watch、固定提醒、复议和结构化讨论 | 已有本机回放与 Telegram 客户端退出联调，待用户评阅 |
 | [09b Session 对话与恢复](SESSION_CONVERSATION.md) | 原话题回复、CLI 收件与结果、失败恢复和澄清 | 验收进度见[实施计划](BACKEND_PLAN.md#09b-同一-session-自由对话) |
+| [10 提案与独立批准](ORDER_PROPOSALS.md) | 封存展示、原 Topic 选择、API、CLI 与回放证据 | 本机合成回放通过，真实渠道与模型待验 |
 | [PRD](PRD.md) | 产品目标、范围、行为与验收要求 | 产品定义，不代表实现完成 |
 | [DomainModel](DomainModel.md) | 对象身份、生命周期、职责与跨对象约束 | 领域设计草稿 |
 | [UsageScenario](UsageScenario.md) | 参考场景、作者证据与模拟交互边界 | 阅读版，不是历史成交或接入验收 |

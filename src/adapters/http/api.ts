@@ -25,7 +25,10 @@ async function record_session_request(sessions: SessionRuntime, request: ApiRequ
     request_id: get_request_id(request), now: Date.now() }, request.signal);
   if (result.kind === "conflict") reject_http(409, "IDEMPOTENCY_CONFLICT");
   if (result.kind !== "receipt") reject_http(404, "NOT_FOUND");
-  return { status: 200, body: JSON.parse(result.json).result };
+  const body = JSON.parse(result.json).result;
+  const invalid_order_selection = operation.kind === "command" && operation.command.kind === "record_order_confirmation"
+    && body.state === "refused" && body.reason === "invalid_selection";
+  return { status: invalid_order_selection ? 400 : 200, body };
 }
 
 function sign_history_cursor(payload: string, key: string) {
@@ -107,6 +110,14 @@ export async function route_api_request(
     if (!ref.success) reject_http(404, "NOT_FOUND");
     if (has_query && (search_params.size !== 1 || search_params.get("refresh") !== "1")) reject_http(400, "INVALID_QUERY");
     const body = await sessions.get_session_facts(ref.data, has_query, signal);
+    if (!body) reject_http(404, "NOT_FOUND");
+    return { status: 200, body };
+  }
+  const view = /^\/v1\/sessions\/([^/]+)\/views\/([^/]+)$/.exec(pathname);
+  if (view && method === "GET" && !has_query) {
+    const refs = z.tuple([z.uuid(), z.uuid()]).safeParse(view.slice(1));
+    if (!refs.success) reject_http(404, "NOT_FOUND");
+    const body = await sessions.get_proposal_view(...refs.data, signal);
     if (!body) reject_http(404, "NOT_FOUND");
     return { status: 200, body };
   }

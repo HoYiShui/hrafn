@@ -1,18 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { telegram_chat_id, telegram_message_id, telegram_target, telegram_text } from "../adapters/telegram/protocol.js";
+import { telegram_chat_id, telegram_message_id, telegram_target, telegram_text, topic_reply } from "../adapters/telegram/protocol.js";
 import { enqueue_message, has_sent_topic_reminder, outbox_status } from "../delivery/outbox-store.js";
 import { get_failed_text_notice, get_pending_text_notice } from "./session-text.js";
 import { failed_session_input } from "./session-queue.js";
 import { define_operation } from "../store/db-operation.js";
 import { scope_selector } from "../adapters/http/protocol.js";
+import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
 import { inbound_record_request, ingress_operations } from "./ingress.js";
 
 const scope_row = z.object({ id: z.string(), kind: z.enum(["general", "session"]) });
 const reply_delivery = z.object({ status: outbox_status, attempts: z.int().nonnegative(), finished_at: z.int().nonnegative().nullable() });
 const topic_text = inbound_record_request.omit({ event: true }).extend({
   source_event_id: inbound_record_request.shape.event.shape.source_event_id,
-  target: telegram_target, text: telegram_text, reply_to: telegram_message_id.optional(),
+  target: telegram_target, text: telegram_text, message_id: telegram_message_id.optional(), reply: topic_reply.optional(),
 });
 const topic_receipt_grace_ms = 2000;
 
@@ -23,16 +24,24 @@ export const client_scope_operations = {
     return null;
   }),
   record_topic_text: define_operation("write", topic_text, (db, args) => {
-    const { authorization, target, text, reply_to, source_event_id, received_at } = args;
-    const { scope_ref, source } = authorization;
+    const { authorization, target, text, message_id, reply, source_event_id, received_at } = args;
+    const { scope_ref, source, principal } = authorization;
     const target_json = JSON.stringify(target);
     if (target.topic.kind !== "topic" || !db.prepare(`SELECT 1 FROM conversation_scopes c
       JOIN trading_sessions s ON s.id=c.session_id AND s.status='active' AND s.route_json=?
       JOIN trading_systems t ON t.id=s.system_id AND t.status<>'archived' WHERE c.id=? AND c.kind='session'`)
       .get(target_json, scope_ref)) return null;
-    if (reply_to && !has_sent_topic_reminder(db, { scope_id: scope_ref, source, target_json, remote_id: reply_to })) return null;
+    const reply_to = reply?.kind === "bot_message" ? reply.message_id : undefined;
+    if (reply_to && !has_sent_topic_reminder(db, { scope_id: scope_ref, source, target_json, remote_id: reply_to })
+      && !get_delivered_topic_proposal(db, { scope_ref, source, target_json, remote_id: reply_to })) return null;
+    if (reply?.kind === "self_message" && (!message_id || message_id === reply.message_id || !db.prepare(`SELECT 1
+      FROM inbox_events WHERE scope_id=? AND source=? AND principal_json=? AND kind='user_message'
+      AND json_extract(payload_json,'$.target')=? AND json_extract(payload_json,'$.message_id')=?`)
+      .get(scope_ref, source, JSON.stringify(principal), target_json, reply.message_id))) return null;
+    const redelivered_without_native_id = message_id && db.prepare(`SELECT 1 FROM inbox_events WHERE source=? AND source_event_id=?
+      AND json_type(payload_json,'$.message_id') IS NULL`).get(source, source_event_id);
     const result = ingress_operations.record_inbound_event.run(db, { authorization, received_at, event: {
-      source_event_id, kind: "user_message", payload_json: JSON.stringify({ text, target, reply_to }),
+      source_event_id, kind: "user_message", payload_json: JSON.stringify({ text, target, reply_to, message_id: redelivered_without_native_id ? undefined : message_id }),
     } });
     if (result.kind !== "accepted") return result;
     const pending = db.prepare(`SELECT 1 FROM inbox_events WHERE id=? AND semantic_status='pending' AND run_id IS NULL`)

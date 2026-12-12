@@ -10,7 +10,23 @@ const delivered_message = z.object({ message_id: z.int().positive(), chat: z.obj
   message_thread_id: z.int().positive().optional() });
 const chat_info = z.object({ id: z.int(), pinned_message: z.object({ message_id: z.int().positive(),
   from: z.object({ id: z.int().positive(), is_bot: z.boolean() }).optional() }).optional() });
-const content_schema = z.object({ text: z.string().min(1).max(4096), session_view: z.uuid().optional() });
+const order_labels = z.array(z.string().regex(/^[1-8]$/u)).max(8);
+const content_schema = z.object({ text: z.string().min(1).max(4096), session_view: z.uuid().optional(),
+  order_labels: order_labels.min(1).optional(), actionable_order_labels: order_labels.optional() });
+
+function get_proposal_keyboard(view: string, members?: string[], actionable = members) {
+  const row = (label: string, suffix = "") => [
+    { text: `确认${label}`, callback_data: `session:approve:${view}${suffix}` },
+    { text: `拒绝${label}`, callback_data: `session:reject:${view}${suffix}` },
+    { text: `暂缓${label}`, callback_data: `session:defer:${view}${suffix}` },
+  ];
+  if (!members) return { inline_keyboard: [row("")] };
+  const ordinals = members.filter(ordinal => actionable?.includes(ordinal));
+  if (!ordinals.length) return undefined;
+  const all = ordinals.length === members.length;
+  const individual = !all || ordinals.length > 1 ? ordinals.map(item => row(`第 ${item} 项`, `:${item}`)) : [];
+  return { inline_keyboard: all ? [row("全部"), ...individual] : individual };
+}
 const channel_methods = { send: "sendMessage", pin: "pinChatMessage", unpin: "unpinChatMessage", edit: "editMessageText" } as const;
 
 type LocalOutcome = OutboxOutcome | { kind: "cancelled" } | { kind: "deferred" };
@@ -77,17 +93,13 @@ async function deliver_message(
   }
   if (!await is_current()) return { kind: "cancelled" };
   if (signal.aborted) return { kind: "deferred" };
+  const keyboard = claim.operation === "send" && content.success && content.data.session_view
+    ? get_proposal_keyboard(content.data.session_view, content.data.order_labels, content.data.actionable_order_labels) : undefined;
   const params = { chat_id,
     ...(claim.operation !== "send" && { message_id }),
     ...(claim.operation === "send" && thread !== undefined && { message_thread_id: thread }),
     ...(content.success && { text: content.data.text }),
-    ...(claim.operation === "send" && content.success && content.data.session_view && {
-      reply_markup: { inline_keyboard: [[
-        { text: "确认", callback_data: `session:approve:${content.data.session_view}` },
-        { text: "拒绝", callback_data: `session:reject:${content.data.session_view}` },
-        { text: "暂缓", callback_data: `session:defer:${content.data.session_view}` },
-      ]] },
-    }),
+    ...(keyboard && { reply_markup: keyboard }),
     ...(claim.operation === "pin" && { disable_notification: true }),
   };
   const remote = await client.request(channel_methods[claim.operation], params, signal);

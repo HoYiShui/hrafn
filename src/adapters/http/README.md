@@ -29,6 +29,10 @@
 
 普通客户端用 `POST /v1/sessions/<session_ref>` 提交 `withdraw_text` 或 `finish_text`。请求头带新的 `Idempotency-Key`，正文的 `input_ref` 填原收件回执的 `event_ref`。
 
+## 订单展示与选择
+
+`GET /v1/sessions/<session_ref>/views/<view_ref>` 读取封存展示，`current` 表示是否仍是该提案的最新版本。`POST /v1/sessions/<session_ref>` 支持 `order`、`replace_proposal_items` 和 `record_order_confirmation`，均带 `Idempotency-Key`。按当前展示明确填写选择，批准后只登记对应的待办。[请求示例与回放](../../../docs/ORDER_PROPOSALS.md)
+
 ## 内部工具通道
 
 Session 用 `POST /v1/session/access` 核验当前工作，经 `POST /v1/tools` 提交 `kind: session_tool`。两个接口都使用独立的回环工具端口和工具令牌。

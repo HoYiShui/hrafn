@@ -18,6 +18,8 @@
     "test:bindings": "node --import tsx --test tests/scenarios/session-*.test.ts",
     "test:facts": "node --import tsx --test tests/contracts/facts*.test.ts tests/contracts/*-facts.test.ts tests/contracts/feed.test.ts tests/contracts/mark.test.ts",
     "test:binding-race": "node --import tsx tests/scenarios/session-race.test.ts --full-race",
+    "test:order-proposals": "node --import tsx --test tests/scenarios/order-proposals.test.ts",
+    "test:order-proposals-load": "node --import tsx tests/scenarios/order-proposals.test.ts --five-rounds",
     "test:watch": "node --import tsx --test tests/scenarios/watch*.test.ts",
     "test:watch-load": "node --import tsx tests/scenarios/watch-load.test.ts --five-rounds",
     "test:recovery": "node --import tsx --test tests/recovery/*.test.ts",
