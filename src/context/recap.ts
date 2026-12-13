@@ -5,7 +5,8 @@ import { simulator_trade } from "../adapters/exchanges/simulator/protocol.js";
 import { telegram_target } from "../adapters/telegram/protocol.js";
 import { decimal, source_version } from "../contracts/facts.js";
 import { parse_claim_generation } from "../contracts/parsers.js";
-import type { BackgroundJobAuthorization, BackgroundResultRequest, ClaimGeneration, EpisodeRef, ToolCallRef, WorkRef } from "../contracts/protocols.js";
+import type { BackgroundResultRequest, ClaimGeneration, ToolCallRef, WorkRef } from "../contracts/protocols.js";
+import { recap_basis, recap_sources, stored_recap_authorization } from "../contracts/recap.js";
 import { define_operation } from "../store/db-operation.js";
 
 const instant = z.int().min(0).max(8_640_000_000_000_000);
@@ -13,26 +14,20 @@ const work_ref = z.custom<WorkRef>(value => z.uuid().safeParse(value).success);
 const tool_call_ref = z.custom<ToolCallRef>(value => z.uuid().safeParse(value).success);
 const claim_generation = z.custom<ClaimGeneration>(value => parse_claim_generation(value).kind === "ok");
 const host = z.strictObject({ work_ref, tool_call_ref, claim_generation });
-const sources = z.tuple([source_version], source_version).refine(rows => new Set(rows.map(r => r.record_ref)).size === rows.length);
-const authorized = z.strictObject({ kind: z.literal("recap"),
-  episode_refs: z.tuple([z.custom<EpisodeRef>(value => z.uuid().safeParse(value).success)]), sources,
-  target: z.strictObject({ kind: z.literal("create") }) });
-const authorization = z.strictObject({ job_kind: z.literal("recap"), product_kind: z.literal("recap"),
-  authorized: authorized.extend({ kind: authorized.shape.kind.default("recap") }) }) satisfies z.ZodType<BackgroundJobAuthorization>;
 const request: z.ZodType<BackgroundResultRequest, BackgroundResultRequest> = z.strictObject({ kind: z.literal("background_result"),
-  tool_name: z.literal("submit_background_result"), host, payload: authorized.extend({ content: z.string().min(1) }) });
+  tool_name: z.literal("submit_background_result"), host, payload: recap_basis.extend({ content: z.string().min(1) }) });
 const receipt = z.strictObject({ record_ref: z.uuid(), revision: z.literal(1), message_ref: z.uuid() });
 const route = z.union([z.strictObject({ channel: z.literal("http") }), telegram_target]);
 const episode = z.object({ pinned_version_ref: z.uuid(), started_at_ms: instant, finished_at_ms: instant,
   participation: source_version, closure: source_version });
-const closure_content = z.object({ pinned_version_ref: z.uuid(), finished_at_ms: instant, participation: sources });
+const closure_content = z.object({ pinned_version_ref: z.uuid(), finished_at_ms: instant, participation: recap_sources });
 const participation_content = z.object({ pinned_version_ref: z.uuid(), executed_at_ms: instant });
 const amount = decimal.refine(value => !value.startsWith("-") && /[1-9]/.test(value)).optional().catch(undefined);
 const trade = z.object({ ...simulator_trade.shape, quantity: amount, price: amount });
 const job = z.object({ work_ref, scope_id: z.uuid(), session_id: z.uuid(), dedupe_key: z.string(), payload_json: z.string(),
   claim_generation, owner: z.uuid() });
 type Job = z.output<typeof job>;
-type Basis = z.output<typeof episode> & { authorized: z.output<typeof authorized>; activity?: string[] };
+type Basis = z.output<typeof episode> & { authorized: z.output<typeof recap_basis>; activity?: string[] };
 export type RecapClaim = z.output<typeof host> & Basis & { owner: string };
 
 function summarize_trades(trades: z.output<typeof trade>[]) {
@@ -64,7 +59,7 @@ const job_fields = `SELECT j.id work_ref,j.scope_id,c.session_id,j.dedupe_key,j.
   FROM jobs j JOIN conversation_scopes c ON c.id=j.scope_id AND c.kind='session'`;
 
 function get_basis(db: DatabaseSync, row: Job): Basis | null {
-  const parsed = authorization.safeParse(JSON.parse(row.payload_json));
+  const parsed = stored_recap_authorization.safeParse(JSON.parse(row.payload_json));
   if (!parsed.success) return null;
   const { authorized } = parsed.data;
   const [ref] = authorized.episode_refs;

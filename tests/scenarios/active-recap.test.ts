@@ -275,6 +275,7 @@ test("HTTP verifies Episode, Job authorization and recap sources before returnin
   assert.equal(missing.episode_ref, absent.id);
   assert.equal(missing.reason, "not_generated");
   assert.equal((await read(old.id)).text, recap_text);
+  assert.equal((await read(old.id.toUpperCase())).text, recap_text);
   const queued = store_episode_for_tests(seed, own, now + 10);
   store_recap_job_for_tests(seed, queued, "queued");
   assert.equal((await read()).progress, "queued");
@@ -333,7 +334,7 @@ test("HTTP combines requested recaps in order and retains the original receipt",
   store_recap_job_for_tests(seed, foreign, "succeeded");
   const foreign_record = store_recap_for_tests(seed, foreign, { text: raw_source });
   const missing_ref = randomUUID();
-  const command = { kind: "read_recap", episode_refs: [pending.id, historical.id, foreign.id, missing_ref, ongoing.id, incomplete.id] };
+  const command = { kind: "read_recap", episode_refs: [pending.id, historical.id.toUpperCase(), foreign.id, missing_ref, ongoing.id, incomplete.id] };
   const path = `/v1/sessions/${own}`;
   const request = (id: string, body: object = command, authorized = true) => f.api(path, { method: "POST", id, body, authorized });
   async function read(id: string) {

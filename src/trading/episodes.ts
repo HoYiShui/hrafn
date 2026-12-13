@@ -97,7 +97,6 @@ function record_participation(db: DatabaseSync, fact: ConfirmedFill, current: Ep
 
 type Closure = Extract<ReturnType<typeof get_closure>, { kind: "verified" }>;
 type Recap = Extract<BackgroundJobAuthorization, { job_kind: "recap" }>;
-type RecapPayload = Omit<Recap, "authorized"> & { authorized: Omit<Recap["authorized"], "kind"> };
 
 // The closure evidence, terminal state and fixed authorization must commit together.
 function finish_episode(db: DatabaseSync, current: Episode, proof: Closure, now: number) {
@@ -109,8 +108,8 @@ function finish_episode(db: DatabaseSync, current: Episode, proof: Closure, now:
     WHERE id=? AND status='ongoing'`).run(proof.finished_at, closure.record_ref, id);
   if (updated.changes !== 1) throw new Error("Episode closure conflict");
   const payload = { job_kind: "recap", product_kind: "recap", authorized: {
-    episode_refs: [id], sources: [closure, ...proof.sources], target: { kind: "create" },
-  } } satisfies RecapPayload;
+    kind: "recap", episode_refs: [id], sources: [closure, ...proof.sources], target: { kind: "create" },
+  } } satisfies Recap;
   db.prepare(`INSERT INTO jobs (id,kind,scope_id,dedupe_key,payload_json,schema_version,status,available_at,max_attempts,created_at)
     VALUES (?,'recap',(SELECT id FROM conversation_scopes WHERE session_id=?),?,?,1,'queued',?,3,?)`)
     .run(randomUUID(), session_id, `recap:${id}`, JSON.stringify(payload), now, now);

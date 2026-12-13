@@ -531,7 +531,7 @@ test("partial exits, one flat market and stale snapshots wait, all flat commits 
   const payload = JSON.parse(z.string().parse(job?.payload_json));
   const sources = z.array(z.object({ record_ref: z.uuid(), revision: z.int() })).parse(payload.authorized.sources);
   assert.deepEqual(payload, { job_kind: "recap", product_kind: "recap", authorized: {
-    episode_refs: [episode.id], target: { kind: "create" }, sources,
+    kind: "recap", episode_refs: [episode.id], target: { kind: "create" }, sources,
   } });
   const ids = new Set(sources.map(s => s.record_ref));
   assert.ok(ids.has(episode.attribution_record_id));

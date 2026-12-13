@@ -1,19 +1,15 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { source_version } from "../contracts/facts.js";
+import { recap_basis, stored_recap_authorization } from "../contracts/recap.js";
 import type { CombinedRecapResult, ReadRecap, RecapResult } from "../contracts/session.js";
 import { get_episode_history_grants, get_recap_content } from "./episode-history.js";
 
 const telegram_text_limit = 4096;
 const episode = z.object({ id: z.uuid(), status: z.enum(["ongoing", "ended"]), pinned_version_id: z.uuid(),
   attribution_record_id: z.uuid(), closure_record_id: z.uuid().nullable() });
-const recap_basis = z.strictObject({ kind: z.literal("recap"), episode_refs: z.tuple([z.uuid()]),
-  sources: z.array(source_version).min(2), target: z.strictObject({ kind: z.literal("create") }) });
-const authorization = z.strictObject({ job_kind: z.literal("recap"), product_kind: z.literal("recap"),
-  authorized: recap_basis.extend({ kind: z.literal("recap").optional() }) });
 const recap_product = recap_basis.extend({ content: z.string().refine(text => text.trim().length > 0) });
 
-type RecapBasis = z.output<typeof authorization>["authorized"];
+type RecapBasis = z.output<typeof recap_basis>;
 type Episode = z.output<typeof episode>;
 
 type RecapScope = { session_ref: string; scope_ref: string };
@@ -61,7 +57,7 @@ export function read_episode_recap(db: DatabaseSync, { session_ref, scope_ref }:
   if (!job) return { state: "recap_unavailable", reason: "not_generated", episode_ref, text: "该轮次尚未生成回顾。" };
   const unavailable = { state: "recap_unavailable", reason: "no_verified_recap", episode_ref,
     text: "该轮次暂无可核验的回顾资料。" } satisfies RecapResult;
-  const parsed = authorization.safeParse(JSON.parse(z.string().parse(job.payload_json)));
+  const parsed = stored_recap_authorization.safeParse(JSON.parse(z.string().parse(job.payload_json)));
   if (!parsed.success || parsed.data.authorized.episode_refs[0] !== episode_ref) return unavailable;
   const basis = parsed.data.authorized;
   const refs = new Set<string>(basis.sources.map(source => source.record_ref));

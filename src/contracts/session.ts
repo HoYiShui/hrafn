@@ -32,10 +32,11 @@ export const withdraw_text = z.strictObject({ kind: z.literal("withdraw_text"), 
 export const replay_mark = z.strictObject({ kind: z.literal("replay_mark"), as_of_ms: z.int().min(1_000_000_000_000).max(9_999_999_999_999),
   text: z.string().min(1), fills: z.array(z.strictObject({ market: z.enum(["BTC", "ETH", "SOL"]), trade_id: field,
     event_at_ms: z.int().nonnegative(), acquired_at_ms: z.int().nonnegative(), delta: decimal })).max(256).optional() });
+const recap_ref = z.uuid().toLowerCase();
 export const read_recap = z.union([
-  z.strictObject({ kind: z.literal("read_recap"), episode_ref: z.uuid().optional() }),
-  z.strictObject({ kind: z.literal("read_recap"), episode_refs: z.array(z.uuid()).min(2).max(10)
-    .refine(refs => new Set(refs.map(ref => ref.toLowerCase())).size === refs.length) }),
+  z.strictObject({ kind: z.literal("read_recap"), episode_ref: recap_ref.optional() }),
+  z.strictObject({ kind: z.literal("read_recap"), episode_refs: z.array(recap_ref).min(2).max(10)
+    .refine(refs => new Set(refs).size === refs.length) }),
 ]);
 export type ReadRecap = z.infer<typeof read_recap>;
 export const session_command = z.union([session_draft, session_confirmation, order_proposal, order_confirmation, order_replacement, withdraw_text, withdraw_text.extend({ kind: z.literal("finish_text") }),
