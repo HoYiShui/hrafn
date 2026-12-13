@@ -33,14 +33,16 @@ const record_fields = `r.id record_ref,r.kind,r.source,r.revision,r.created_at c
     WHEN r.kind='attribution' OR ${is_episode_evidence} THEN 'null'
     WHEN length(r.content_json)<=4096 THEN r.content_json ELSE json_object('excerpt',substr(r.content_json,1,2048),'partial',1) END content_json`;
 
-function is_model_memory_current(db: DatabaseSync, session: string, input_ref: string, record_ref: string) {
+function is_model_memory_current(db: DatabaseSync, session: string, input_ref: string, record_ref: string,
+  batch?: WatchCancellationBatch) {
   const call = db.prepare(`SELECT m.request_json FROM tool_calls t JOIN model_calls m ON m.id=t.model_call_id
     WHERE t.input_id=? AND t.tool_name='record_memory' AND t.status='succeeded' AND t.canonical_call_id IS NULL
       AND t.result_json->>'$.record_ref'=?`).get(input_ref, record_ref);
-  return !call || is_model_session_context_current(db, session, input_ref, z.string().parse(call.request_json));
+  return !call || are_session_contexts_current(db, session, input_ref, get_model_contexts(z.string().parse(call.request_json)), batch);
 }
 
-function is_model_record_readable(db: DatabaseSync, session: string, record_ref: string, active?: string) {
+function is_model_record_readable(db: DatabaseSync, session: string, record_ref: string, active?: string,
+  batch?: WatchCancellationBatch) {
   // Only the edge from an explicit correction to its own predecessor can cite a replaced revision.
   const sources = db.prepare(`WITH RECURSIVE sources(id, own_predecessor) AS (
     SELECT :ref,0 UNION
@@ -87,12 +89,13 @@ function is_model_record_readable(db: DatabaseSync, session: string, record_ref:
     if (typeof row.recap_json === "string" && !has_readable_recap_body(db, session,
       grants ??= get_episode_history_grants(db, session), ref, row.recap_json)) return false;
     if (row.kind === "memory" && row.source === "agent" && typeof row.input_ref === "string"
-      && !is_model_memory_current(db, session, row.input_ref, ref)) return false;
+      && !is_model_memory_current(db, session, row.input_ref, ref, batch)) return false;
   }
   return true;
 }
 
-function project_model_record(db: DatabaseSync, session: string, row: Record<string, SQLOutputValue>, grants?: string, active?: string) {
+function project_model_record(db: DatabaseSync, session: string, row: Record<string, SQLOutputValue>,
+  grants?: string, active?: string, batch?: WatchCancellationBatch) {
   if (row.kind === "recap" && typeof row.content_json === "string") {
     const recap = get_recap_content(db, session, grants ?? get_episode_history_grants(db, session),
       z.uuid().parse(row.record_ref), row.content_json, true);
@@ -104,14 +107,15 @@ function project_model_record(db: DatabaseSync, session: string, row: Record<str
     return { ...row, content_json: JSON.stringify(get_episode_evidence_content(db, session,
       grants ?? get_episode_history_grants(db, session), row.record_ref, source.data)) };
   }
-  if (!is_model_record_readable(db, session, row.record_ref, active)) return;
+  if (!is_model_record_readable(db, session, row.record_ref, active, batch)) return;
   return row;
 }
 
-export function get_readable_record(db: DatabaseSync, session: string, source: { record_ref: string; revision: number }, active?: string) {
+export function get_readable_record(db: DatabaseSync, session: string, source: { record_ref: string; revision: number }, active?: string,
+  batch?: WatchCancellationBatch) {
   const row = db.prepare(`SELECT ${record_fields} FROM context_records r WHERE ${readable} AND r.id=? AND r.revision=?`)
     .get(session, source.record_ref, source.revision);
-  return row && project_model_record(db, session, row, undefined, active);
+  return row && project_model_record(db, session, row, undefined, active, batch);
 }
 
 export function read_session_history(db: DatabaseSync, session: string, active: string, query: SessionHistoryQuery) {
@@ -174,6 +178,8 @@ function get_reply_request(db: DatabaseSync, input_ref: string) {
 }
 
 function are_session_contexts_current(db: DatabaseSync, session: string, active: string, contexts: unknown[], batch?: WatchCancellationBatch) {
+  const read_record = (db: DatabaseSync, session: string, source: Parameters<typeof get_readable_record>[2], active: string) =>
+    get_readable_record(db, session, source, active, batch);
   const readable_discussion = db.prepare(`SELECT 1 FROM inbox_events a
     JOIN conversation_scopes c ON c.id=a.scope_id AND c.kind='session' AND c.session_id=?
     JOIN inbox_events e ON ${prior_user_discussion}
@@ -183,13 +189,13 @@ function are_session_contexts_current(db: DatabaseSync, session: string, active:
   for (const { active, snapshot } of pending) {
     if (typeof snapshot === "object" && snapshot !== null && "history_query" in snapshot
       && (!("input_ref" in snapshot) || snapshot.input_ref !== active)) return false;
-    if (!is_session_history_snapshot_current(db, session, snapshot, get_readable_record, batch)) return false;
+    if (!is_session_history_snapshot_current(db, session, snapshot, read_record, batch)) return false;
     const context = context_snapshot.safeParse(snapshot);
     const records = context.success && context.data.records ? context.data.records : [snapshot];
     for (const entry of records) {
       const saved = model_record_snapshot.safeParse(entry);
       if (!saved.success) continue;
-      const current = get_readable_record(db, session, saved.data, active);
+      const current = read_record(db, session, saved.data, active);
       if (current?.content_json !== saved.data.content_json || current.successor_ref !== (saved.data.successor_ref ?? null)) return false;
     }
     if (!context.success) continue;

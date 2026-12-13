@@ -45,7 +45,7 @@ function setup_sampling_for_tests(t: TestContext, cooldown_ms = 120_000) {
   }
   const session_ref = z.uuid().parse(command({ kind: "create", args: { name: "Watch sampling" } }, start - 1_000, true).session_ref);
   const scope_ref = z.uuid().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
-  const post = (body: unknown, now?: number) => command({ kind: "command", session_ref, command: body }, now);
+  const post = (body: unknown, now?: number, via_topic = false) => command({ kind: "command", session_ref, command: body }, now, via_topic);
   const proposal = post({ kind: "system_version", content: { trading_logic: "Observe", entry_exit_conditions: "Review",
     position_management: "Discuss" } }, start - 1_000);
   const version_ref = z.uuid().parse(post(proposal.approve, start - 1_000).version_ref);
@@ -123,7 +123,7 @@ function setup_sampling_for_tests(t: TestContext, cooldown_ms = 120_000) {
     return claim();
   }
   const result = (event_ref: string) => execute(operations.get_client_result, { event_ref, scope_ref });
-  function can_send_for_tests(event_ref: string) {
+  function can_send_for_tests(event_ref: string, users = [user_id]) {
     let message;
     const owner = randomUUID();
     const now = Date.now();
@@ -134,7 +134,7 @@ function setup_sampling_for_tests(t: TestContext, cooldown_ms = 120_000) {
       message = execute(operations.claim_outbox_message, { owner, now });
       assert.ok(message);
     } while (message.id !== id);
-    return execute(operations.is_outbox_claim_current, { id, owner, claim_generation: message.claim_generation, source, users: [user_id] });
+    return execute(operations.is_outbox_claim_current, { id, owner, claim_generation: message.claim_generation, source, users });
   }
   function watch_text() {
     const route = telegram_target.parse(target);
@@ -155,11 +155,30 @@ function read_revision_for_tests(receipt: ReturnType<typeof operations.commit_se
 }
 
 const prior_watch_reply = "Both observations are active.";
+const prior_watch_memory = "Both Watch observations were found active.";
+const no_reply = { type: "tool_use", id: "done", name: "record_input_processing",
+  input: { kind: "done", basis: "Discussion background saved", outcome: { kind: "no_reply", reason: "no_action_required",
+    explanation: "No message needed" } } };
 
-function prepare_watch_cancellations_for_tests(t: TestContext, prior_reply?: string) {
+const prior_reads = ["reply", "memory", "derived record", "search_context"] as const;
+const context_source = z.object({ record_ref: z.uuid(), revision: z.int() });
+
+function prepare_watch_cancellations_for_tests(t: TestContext, prior?: (typeof prior_reads)[number]) {
   const app = setup_sampling_for_tests(t);
   const second_ref = app.register("Review another observation", start - 2_000);
-  const list_input_ref = app.send(prior_reply ? "List my active observations" : "List and cancel both observations");
+  function record_evidence_for_tests(claim: string, source?: z.infer<typeof context_source>) {
+    const unknown = { kind: "unknown", reason: "not supplied" };
+    const result = app.post({ kind: "record_evidence", args: { kind: "evidence", content: {
+      claim, sources: [{ kind: "current_input" }, ...(source ? [{ kind: "record", source }] : [])],
+      event_time: unknown, published_time: unknown, acquired_time: unknown,
+      market: { kind: "not_applicable", reason: "no quote" },
+      verification: { kind: "unverified", limitations: "single report" }, assessments: [], dependents: [],
+    } } }, Date.now(), true);
+    assert.equal(result.state, "recorded");
+    return context_source.parse(result);
+  }
+  const evidence = prior && prior !== "reply" ? record_evidence_for_tests("User asked to track both observations") : undefined;
+  const list_input_ref = app.send(prior ? "List my active observations" : "List and cancel both observations");
   const claim = app.claim();
   const read = app.reply(claim, { ...list, input: { status: "active", limit: 2 } });
   const receipt = read.commit();
@@ -167,13 +186,42 @@ function prepare_watch_cancellations_for_tests(t: TestContext, prior_reply?: str
   assert.deepEqual(listed.map(row => row.revision), [2, 2]);
   assert.equal(read.complete(), "completed");
   let input_ref = list_input_ref;
-  if (prior_reply) {
-    const reply = app.reply(claim, text(prior_reply));
+  let memory: z.infer<typeof context_source> | undefined;
+  if (evidence) {
+    const save = app.reply(claim, { type: "tool_use", id: "remember-watch-list", name: "record_memory",
+      input: { target: { kind: "create" }, sources: [evidence],
+        content: prior_watch_memory } });
+    assert.match(save.request_json, /"tool_use_id":"watch-list"/u);
+    const saved = save.commit().outcome;
+    assert.equal(saved.kind, "accepted");
+    memory = context_source.parse(saved.value);
+    assert.equal(save.complete(), "completed");
+  }
+  if (prior) {
+    const reply = app.reply(claim, prior === "reply" ? text(prior_watch_reply) : no_reply);
     assert.match(reply.request_json, /"tool_use_id":"watch-list"/u);
     assert.equal(reply.commit().outcome.kind, "accepted");
     assert.equal(reply.complete(), "completed");
-    assert.equal(app.result(list_input_ref)?.text, prior_reply);
-    input_ref = app.send("Cancel both observations from your previous reply");
+    if (prior === "reply") assert.equal(app.result(list_input_ref)?.text, prior_watch_reply);
+  }
+  if (prior === "derived record" || prior === "search_context") {
+    for (let index = 0; index < 5; index++) {
+      assert.equal(app.post({ kind: "discuss", text: `Unrelated discussion ${index}` }, Date.now(), true).state, "discussed");
+    }
+  }
+  const derived = prior === "derived record" ? record_evidence_for_tests("The observation list is useful", memory) : undefined;
+  if (prior) input_ref = app.send("Cancel both previously listed observations");
+  if (prior === "search_context") {
+    assert.ok(memory);
+    const search = app.reply(claim, { type: "tool_use", id: "find-watch-memory", name: "search_context",
+      input: { query: prior_watch_memory } });
+    assert.ok(!search.request_json.includes(memory.record_ref));
+    const outcome = search.commit().outcome;
+    assert.equal(outcome.kind, "accepted");
+    const { context_json } = z.object({ context_json: z.string() }).parse(outcome.value);
+    const matches = z.object({ matches: z.array(z.object({ source: context_source })) }).parse(JSON.parse(context_json)).matches;
+    assert.deepEqual(matches.map(match => match.source), [memory]);
+    assert.equal(search.complete(), "completed");
   }
   function cancel_for_tests(index: number, id: string, reason = "User requested cancellation") {
     const watch = listed[index];
@@ -182,7 +230,7 @@ function prepare_watch_cancellations_for_tests(t: TestContext, prior_reply?: str
       expected_revision: watch.revision, reason } };
   }
   const states = () => listed.map(({ watch_ref }) => ({ ...app.db.prepare("SELECT status,revision FROM watches WHERE id=?").get(watch_ref) }));
-  return { ...app, owner: claim, read, input_ref, list_input_ref, second_ref, cancel: cancel_for_tests, states };
+  return { ...app, owner: claim, read, input_ref, list_input_ref, second_ref, memory, derived, cancel: cancel_for_tests, states };
 }
 
 for (const reclaim of [false, true]) {
@@ -219,18 +267,24 @@ for (const reclaim of [false, true]) {
 
 function read_watch_request_for_tests(request_json: string) {
   const { messages } = z.object({ messages: z.array(z.object({ content: z.unknown() })) }).parse(JSON.parse(request_json));
-  const { context } = z.object({ context: watch_list.extend({ history: z.array(z.object({ input_ref: z.uuid(), reply: z.string().nullable() })) }) })
+  const { context } = z.object({ context: watch_list.extend({ records: z.array(context_source), history: z.array(z.object({ input_ref: z.uuid(), reply: z.string().nullable() })) }) })
     .parse(JSON.parse(z.string().parse(messages[0]?.content)));
   return { messages, context };
 }
 
-for (const reclaim of [false, true]) {
-  test(`Session Watch batch from a prior reply keeps both cancellations ${reclaim ? "after reclaim" : "on continuation"}`, t => {
-    const app = prepare_watch_cancellations_for_tests(t, prior_watch_reply);
+for (const prior of prior_reads) for (const reclaim of [false, true]) {
+  test(`Session Watch batch from a prior ${prior} keeps both cancellations ${reclaim ? "after reclaim" : "on continuation"}`, t => {
+    const app = prepare_watch_cancellations_for_tests(t, prior);
     const batch = app.batch(app.owner, [app.cancel(0, "first-cancel"), app.cancel(1, "second-cancel")]);
     const initial = read_watch_request_for_tests(batch.request_json);
-    assert.deepEqual(initial.context.history, [{ input_ref: app.list_input_ref, reply: prior_watch_reply }]);
-    assert.equal(initial.messages.length, 1);
+    assert.deepEqual(initial.context.history, [{ input_ref: app.list_input_ref, reply: prior === "reply" ? prior_watch_reply : null }]);
+    const records = initial.context.records.map(record => record.record_ref);
+    if (app.memory) {
+      assert.equal(records.includes(app.memory.record_ref), prior === "memory");
+      assert.ok(batch.request_json.includes(app.memory.record_ref));
+    }
+    if (app.derived) assert.ok(records.includes(app.derived.record_ref));
+    assert.equal(initial.messages.length, prior === "search_context" ? 3 : 1);
     batch.register(0);
     const first = batch.commit(0);
     assert.equal(first.outcome.kind, "accepted");
@@ -258,16 +312,19 @@ for (const reclaim of [false, true]) {
     assert.deepEqual(results.map(result => [result.tool_use_id, JSON.parse(result.content)]),
       [["first-cancel", first.outcome.value], ["second-cancel", second.outcome.value]]);
     assert.equal(messages.length, 3);
+    if (app.memory) assert.ok(!finish.request_json.includes(app.memory.record_ref));
+    if (app.derived) assert.ok(!context.records.some(record => record.record_ref === app.derived?.record_ref));
+    assert.doesNotMatch(finish.request_json, /find-watch-memory|Both Watch observations were found active/u);
     assert.equal(finish.commit().outcome.kind, "accepted");
     assert.equal(finish.complete(), "completed");
     assert.equal(app.result(app.input_ref)?.text, "Both observations were cancelled.");
   });
 }
 
-for (const prior_reply of [undefined, prior_watch_reply]) {
-  const origin = prior_reply ? " from a prior reply" : "";
+for (const prior of [undefined, "reply", "memory"] as const) {
+  const origin = prior ? ` from a prior ${prior}` : "";
   test(`Session Watch batch${origin} still rejects a fresh call after an external list change`, t => {
-    const app = prepare_watch_cancellations_for_tests(t, prior_reply);
+    const app = prepare_watch_cancellations_for_tests(t, prior);
     const batch = app.batch(app.owner, [app.cancel(0, "first-cancel"), app.cancel(1, "second-cancel")]);
     batch.register(0);
     assert.equal(batch.commit(0).outcome.kind, "accepted");
@@ -277,11 +334,11 @@ for (const prior_reply of [undefined, prior_watch_reply]) {
     assert.deepEqual(app.states(), [{ status: "cancelled", revision: 3 }, { status: "active", revision: 2 }]);
     assert.equal(batch.complete(), "completed");
     const next = app.reply(app.owner, text("The list changed."));
-    assert.doesNotMatch(next.request_json, /first-cancel|second-cancel|watch-list|Both observations are active/u);
+    assert.doesNotMatch(next.request_json, /first-cancel|second-cancel|watch-list|Both observations are active|Both Watch observations were found active/u);
   });
 
   test(`Session Watch batch${origin} refuses remaining cancellation and receipts after Telegram access is revoked`, t => {
-    const app = prepare_watch_cancellations_for_tests(t, prior_reply);
+    const app = prepare_watch_cancellations_for_tests(t, prior);
     const batch = app.batch(app.owner, [app.cancel(0, "first-cancel"), app.cancel(1, "second-cancel")]);
     batch.register(0);
     assert.equal(batch.commit(0).outcome.kind, "accepted");
@@ -293,6 +350,27 @@ for (const prior_reply of [undefined, prior_watch_reply]) {
     assert.equal(app.access(owner).allowed, false);
     assert.throws(() => batch.commit(1, owner), /revoked/i);
     assert.deepEqual(app.states(), [{ status: "cancelled", revision: 3 }, { status: "active", revision: 2 }]);
+  });
+}
+
+for (const change of ["external list change", "Telegram revocation"]) {
+  test(`Session Watch reply based on a Memory is withheld after ${change}`, t => {
+    const app = prepare_watch_cancellations_for_tests(t, "memory");
+    const reply = app.reply(app.owner, text(prior_watch_reply));
+    assert.ok(reply.request_json.includes(prior_watch_memory));
+    assert.equal(reply.commit().outcome.kind, "accepted");
+    assert.equal(reply.complete(), "completed");
+    assert.equal(app.result(app.input_ref)?.text, prior_watch_reply);
+    if (change === "external list change") {
+      app.register("Externally added observation", start - 500);
+      assert.notEqual(app.result(app.input_ref)?.text, prior_watch_reply);
+      assert.equal(app.can_send_for_tests(app.input_ref), false);
+      app.send("Review current Watches");
+      assert.doesNotMatch(app.reply(app.owner, text("Review the current list")).request_json,
+        /Both observations are active|Both Watch observations were found active/u);
+    } else {
+      assert.equal(app.can_send_for_tests(app.input_ref, ["43"]), false);
+    }
   });
 }
 
