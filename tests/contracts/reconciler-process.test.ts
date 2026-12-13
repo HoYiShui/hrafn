@@ -116,23 +116,45 @@ test("the standalone reconciler denies a send token and records cancelled histor
   assert.equal(raw.fills.length, 2);
 
   using db = new DatabaseSync(fixture.path, { readOnly: true });
-  const job = db.prepare("SELECT status,claim_generation FROM jobs WHERE id=?");
-  const denied = await fixture.launch(send_access).finished;
-  assert.equal(denied.status, 1);
-  assert.match(denied.stderr, /reconciler: simulator read authorization denied/);
-  assert.ok(!denied.stderr.includes(send_access.token));
-  assert.deepEqual({ ...job.get(attempt) }, { status: "queued", claim_generation: 1 });
-  assert.equal(db.prepare("SELECT count(*) AS n FROM orders").get()?.n, 0);
+  const job = db.prepare("SELECT status,claim_generation,error_json FROM jobs WHERE id=?");
+  const attempt_state = db.prepare(`SELECT status,reconciliation_outcome,manual_review_requested_at
+    FROM order_attempts WHERE id=?`);
+  const reviews = db.prepare(`SELECT content_json FROM context_records WHERE source='simulator:manual_review'
+    AND json_extract(scope_json,'$.attempt_ref')=?`);
+  const notices = db.prepare("SELECT dedupe_key FROM outbox_messages ORDER BY dedupe_key");
+  const denied_reason = '{"reason":"read_authorization_unavailable"}';
+  for (const claim_generation of [1, 2]) {
+    const denied = await fixture.launch(send_access).finished;
+    assert.equal(denied.status, 1);
+    assert.match(denied.stderr, /reconciler: simulator read authorization denied/);
+    assert.ok(!denied.stderr.includes(send_access.token));
+    assert.deepEqual({ ...job.get(attempt) }, { status: "queued", claim_generation, error_json: denied_reason });
+    assert.equal(db.prepare("SELECT count(*) AS n FROM orders").get()?.n, 0);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM fills").get()?.n, 0);
+    const pending = attempt_state.get(attempt);
+    assert.equal(pending?.status, "response_lost");
+    assert.equal(pending.reconciliation_outcome, "unknown");
+    assert.equal(typeof pending.manual_review_requested_at, "number");
+    assert.deepEqual(reviews.all(attempt).map(row => row.content_json), [denied_reason]);
+    assert.deepEqual(notices.all().map(row => row.dedupe_key), [`reconcile_order:${attempt}:manual_review`]);
+  }
 
   const reconciler = fixture.launch(read_access, {
     HRAFN_SIM_SEND_PORT: String(send_access.port), HRAFN_SIM_SEND_TOKEN: send_access.token,
   });
   await wait_for_for_tests(() => job.get(attempt)?.status === "succeeded");
   assert.match(reconciler.stdout, /"kind":"reconciler_ready"/);
-  assert.deepEqual({ ...job.get(`send-${attempt}`) }, { status: "queued", claim_generation: 0 });
-  const order = db.prepare(`SELECT o.status,o.filled_quantity,r.content_json FROM orders o
+  assert.deepEqual({ ...job.get(attempt) }, { status: "succeeded", claim_generation: 3, error_json: null });
+  assert.equal(attempt_state.get(attempt)?.reconciliation_outcome, "succeeded");
+  assert.deepEqual({ ...job.get(`send-${attempt}`) }, { status: "queued", claim_generation: 0, error_json: null });
+  assert.deepEqual(reviews.all(attempt).map(row => row.content_json), [denied_reason]);
+  assert.deepEqual(notices.all().map(row => row.dedupe_key), [
+    `reconcile_order:${attempt}:cancelled:${raw.order.cumulative_filled}`, `reconcile_order:${attempt}:manual_review`,
+  ]);
+  const order = db.prepare(`SELECT o.status,o.exchange_order_id,o.filled_quantity,r.content_json FROM orders o
     JOIN context_records r ON r.id=o.last_observation_id WHERE o.attempt_id=?`).get(attempt);
   assert.equal(order?.status, "cancelled");
+  assert.equal(order.exchange_order_id, String(accepted.order_id));
   assert.equal(order.filled_quantity, raw.order.cumulative_filled);
   assert.ok(typeof order.content_json === "string");
   assert.deepEqual(JSON.parse(order.content_json).order, raw.order);
@@ -146,6 +168,63 @@ test("the standalone reconciler denies a send token and records cancelled histor
   assert.equal(stopped.status, 0, stopped.stderr);
   assert.equal(stopped.signal, null);
 });
+
+for (const [status, name] of [
+  [403, "an /events 403 blocks backfill even when history is available"],
+  [503, "503 on both read endpoints keeps the reconciliation pending"],
+] satisfies [number, string][]) {
+  test(name, { timeout: 15_000 }, async t => {
+    const fixture = create_reconciler_fixture_for_tests(t);
+    const simulator = await create_simulator_for_tests();
+    t.after(() => simulator.dispose());
+    const { attempt, ref, submission } = await queue_reconciliation_for_tests(fixture.path);
+    const { send_access, read_access } = await simulator.start();
+    assert.equal((await create_simulator_sender(send_access).submit_order(submission)).kind, "accepted");
+    const reader = create_reader_for_tests(read_access);
+    const history = await reader.get_history(ref);
+    assert.equal(history.kind, "found");
+
+    const token = randomUUID();
+    const requests: string[] = [];
+    const server = createServer((req, res) => {
+      requests.push(`${req.method} ${req.url}`);
+      if (req.headers.authorization !== `Bearer ${token}`) return res.writeHead(401).end();
+      if (requests.length > 2) return;
+      if (req.url?.startsWith("/history?") && status === 403) {
+        return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(history));
+      }
+      return res.writeHead(status).end();
+    });
+    server.listen(0, "127.0.0.1");
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    await once(server, "listening");
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const reconciler = fixture.launch({ port: address.port, token });
+    using db = new DatabaseSync(fixture.path, { readOnly: true });
+    const job = db.prepare("SELECT status,error_json FROM jobs WHERE id=?");
+    const reason = status === 403 ? "read_authorization_unavailable" : "history_unknown";
+    if (status === 403) {
+      const denied = await reconciler.finished;
+      assert.equal(denied.status, 1);
+      assert.match(denied.stderr, /reconciler: simulator read authorization denied/);
+      assert.deepEqual({ ...job.get(attempt) }, { status: "queued", error_json: JSON.stringify({ reason }) });
+    } else {
+      await wait_for_for_tests(() => job.get(attempt)?.status === "queued" && job.get(attempt)?.error_json !== null);
+      assert.equal(job.get(attempt)?.error_json, JSON.stringify({ reason }));
+      assert.ok(reconciler.child.kill("SIGTERM"));
+      const stopped = await reconciler.finished;
+      assert.equal(stopped.status, 0, stopped.stderr);
+      assert.doesNotMatch(stopped.stderr, /authorization denied/);
+    }
+    const query = new URLSearchParams(ref);
+    assert.deepEqual(requests.slice(0, 2), [`GET /history?${query}`, `GET /events?${query}`]);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM orders").get()?.n, 0);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM fills").get()?.n, 0);
+    const reviews = db.prepare("SELECT content_json FROM context_records WHERE source='simulator:manual_review'").all();
+    assert.deepEqual(reviews.map(row => row.content_json), status === 403 ? [JSON.stringify({ reason })] : []);
+  });
+}
 
 test("terminating the dispatcher closes an in-flight history query and the database Worker", { timeout: 10_000 }, async t => {
   const fixture = create_reconciler_fixture_for_tests(t);
@@ -167,12 +246,13 @@ test("terminating the dispatcher closes an in-flight history query and the datab
   const reconciler = fixture.launch({ port: address.port, token });
   await Promise.race([started.promise, reconciler.finished.then(result => assert.fail(result.stderr))]);
   assert.deepEqual(requests, [{ method: "GET", url: `/history?${new URLSearchParams(ref)}`, authorization: `Bearer ${token}` }]);
+  using db = new DatabaseSync(fixture.path, { timeout: 0 });
+  db.exec("BEGIN IMMEDIATE; ROLLBACK");
   assert.ok(reconciler.child.kill("SIGTERM"));
   const [stopped] = await Promise.all([reconciler.finished, closed.promise]);
   assert.equal(stopped.status, 0, stopped.stderr);
   assert.equal(stopped.signal, null);
   assert.equal(requests.length, 1);
-  using db = new DatabaseSync(fixture.path);
   db.exec("BEGIN IMMEDIATE; ROLLBACK");
   const job = db.prepare("SELECT status,claim_generation FROM jobs WHERE id=?").get(attempt);
   assert.equal(job?.claim_generation, 1);

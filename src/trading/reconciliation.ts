@@ -1,13 +1,16 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { SimulatorHttpError, type create_simulator_reader } from "../adapters/exchanges/simulator/client.js";
 import {
   event_batch, fill_event, found_history, has_event_order_ref, history, published_order_snapshot, submission,
-  type EventBatch, type History, type SubmissionResult,
+  type EventBatch, type History, type SimOrderRef, type SubmissionResult,
 } from "../adapters/exchanges/simulator/protocol.js";
 import { Finance } from "../adapters/exchanges/wire.js";
 import { demo_account } from "../contracts/session.js";
+import type { DatabaseClient } from "../store/db-client.js";
 import { define_operation } from "../store/db-operation.js";
+import { retry_database_while_busy } from "../store/db.js";
 import { has_demo_account } from "./bindings.js";
 
 const namespace = "simulator";
@@ -16,7 +19,11 @@ const follow_up_ms = 1_000;
 const maximum_backoff_ms = 60_000;
 const instant = z.int().min(0).max(Number.MAX_SAFE_INTEGER - maximum_backoff_ms);
 const owner_args = z.strictObject({ owner: z.string().min(1), now: instant });
-const apply_args = owner_args.extend({ attempt_ref: z.uuid(), generation: z.int().positive(), history, events: event_batch.optional() });
+const claim_args = owner_args.extend({ attempt_ref: z.uuid(), generation: z.int().positive() });
+const apply_args = z.union([
+  claim_args.extend({ history, events: event_batch.optional() }),
+  claim_args.extend({ reason: z.literal("read_authorization_unavailable") }),
+]);
 const attempt_row = z.object({
   attempt_ref: z.uuid(), account_id: demo_account, session_id: z.string(), binding_id: z.string(),
   binding_generation: z.int().positive(), client_order_id: z.string(), request_json: z.string(),
@@ -349,13 +356,16 @@ function has_valid_fills(fills: Fill[], observed_at_ms: number, accepted_at_ms =
 }
 
 function apply_reconciliation(db: DatabaseSync, args: z.infer<typeof apply_args>): null {
-  const { owner, now, attempt_ref, generation, history: feedback, events } = args;
+  const { owner, now, attempt_ref, generation } = args;
   const row = db.prepare(`${jobs} AND a.id=? AND j.created_at<=? AND j.status='running' AND j.lease_owner=?
     AND j.claim_generation=? AND j.lease_expires_at>? AND j.lease_expires_at<=?`).get(attempt_ref, now, owner, generation, now, now + lease_ms);
   if (!row) return null;
   const job = job_row.parse(row);
-  if (!has_demo_account(db, job.account_id)) defer_reconciliation(db, job, now, "read_authorization_unavailable");
-  else merge_order_feedback(db, job, now, feedback, events);
+  if ("reason" in args || !has_demo_account(db, job.account_id)) {
+    defer_reconciliation(db, job, now, "read_authorization_unavailable");
+  } else {
+    merge_order_feedback(db, job, now, args.history, args.events);
+  }
   return null;
 }
 
@@ -465,3 +475,49 @@ export const reconciliation_operations = {
   claim_reconciliation: define_operation("write", owner_args, claim_reconciliation),
   apply_reconciliation: define_operation("write", apply_args, apply_reconciliation),
 };
+
+type ReconciliationReader = Pick<ReturnType<typeof create_simulator_reader>, "get_history" | "list_events">;
+type ReconciliationWriter = Pick<DatabaseClient<Pick<typeof reconciliation_operations, "apply_reconciliation">>, "execute">;
+
+function ignore_unavailable_read(error: unknown): undefined {
+  if (error instanceof SimulatorHttpError && (error.status >= 500 || [404, 405, 408, 429].includes(error.status))) return;
+  if (error instanceof Error && "code" in error && typeof error.code === "string"
+    && ["ABORT_ERR", "ETIMEDOUT", "ECONNRESET", "ECONNREFUSED", "EPIPE"].includes(error.code)) return;
+  throw error;
+}
+
+async function read_order_feedback(
+  reader: ReconciliationReader, ref: SimOrderRef, signal: AbortSignal,
+): Promise<{ history: History; events: EventBatch | undefined }> {
+  const query_signal = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+  const history_signal = AbortSignal.any([query_signal, AbortSignal.timeout(5_000)]);
+  const history = await reader.get_history(ref, history_signal).catch(ignore_unavailable_read);
+  signal.throwIfAborted();
+  const events = await reader.list_events(ref, query_signal).catch(ignore_unavailable_read);
+  signal.throwIfAborted();
+  return { history: history ?? { kind: "unknown", observed_at_ms: Date.now() }, events };
+}
+
+export async function reconcile_submission({ attempt, owner, reader, db, signal }: {
+  attempt: NonNullable<ReturnType<typeof claim_reconciliation>>;
+  owner: string;
+  reader: ReconciliationReader;
+  db: ReconciliationWriter;
+  signal: AbortSignal;
+}): Promise<"read_authorization_unavailable" | undefined> {
+  const { attempt_ref, account_id, client_order_id, generation } = attempt;
+  let feedback: Awaited<ReturnType<typeof read_order_feedback>> | { reason: "read_authorization_unavailable" };
+  try {
+    feedback = await read_order_feedback(reader, { account_id: `sim-${account_id}`, client_order_id }, signal);
+  } catch (error) {
+    signal.throwIfAborted();
+    feedback = error instanceof SimulatorHttpError && error.status === 403
+      ? { reason: "read_authorization_unavailable" }
+      : { history: { kind: "unknown", observed_at_ms: Date.now() }, events: undefined };
+  }
+
+  await retry_database_while_busy(() => db.execute("apply_reconciliation", {
+    owner, now: Date.now(), attempt_ref, generation, ...feedback,
+  }, signal), signal);
+  return "reason" in feedback ? feedback.reason : undefined;
+}
