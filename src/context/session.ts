@@ -3,11 +3,12 @@ import { z } from "zod";
 import { system_content } from "../contracts/session.js";
 import { cursor_signature_bytes, episode_evidence_source, history_collections, history_cursor_payload, history_page_request,
   max_api_response_bytes, type HistoryPageRequest } from "../contracts/session-history.js";
-import { instant } from "../contracts/watch.js";
+import { instant, market_watch_reply, market_watch_source } from "../contracts/watch.js";
 import { define_operation } from "../store/db-operation.js";
 import type { DbValue } from "../store/db-protocol.js";
-import { session_watch_columns } from "../watch/lifecycle.js";
+import { current_market_watch, session_watch_columns } from "../watch/lifecycle.js";
 import { get_recap_command_receipt, recap_receipt_unavailable } from "./active-recap.js";
+import { is_session_reply_current } from "./conversation.js";
 import { execution_notification_query } from "./execution-notifications.js";
 import { episode_history_query, fill_history_query, get_episode_evidence_content, get_episode_history_grants, get_recap_content, is_episode_evidence,
   is_readable_account_attribution, is_session_recap, order_history_query } from "./episode-history.js";
@@ -20,7 +21,20 @@ const binding = z.object({ binding_ref: z.uuid(), account_ref: z.string(), gener
 const event = z.object({ input_ref: z.uuid(), seq: z.int(), received_at_ms: z.int(), text: z.string() });
 const follow_up = z.object({ input_ref: z.uuid(), seq: z.int(), received_at_ms: instant,
   semantic_status: z.string(), payload_json: z.string(), message_ref: z.uuid(), delivery: z.string(),
-  text: z.string(), queued_at_ms: instant });
+  text: z.string(), queued_at_ms: instant, source: z.string() });
+
+const readable_http_market_reply = `(${current_market_watch}
+  AND m.operation='send' AND m.view_id IS NULL AND m.health_revision IS NULL
+  AND m.status='sent' AND m.delivery_result_json->>'kind'='api_available'
+  AND m.target_snapshot_json='{"channel":"http"}' AND s.route_json=m.target_snapshot_json
+  AND e.payload_json->'$.target'=m.target_snapshot_json AND typeof(m.content_json->>'text')='text'
+  AND e.semantic_status='processed' AND e.processing_json->>'kind'='session'
+  AND e.processing_json->>'$.result.session_ref'=s.id AND e.processing_json->>'$.outcome.kind'='reply'
+  AND e.processing_json->>'message_ref'=m.id
+  AND EXISTS (SELECT 1 FROM tool_calls t JOIN json_each(t.result_json,'$.message_refs') ref
+    WHERE t.id=e.processing_json->>'tool_call_ref' AND t.input_id=e.id AND t.model_call_id IS NOT NULL
+      AND t.tool_name='record_input_processing' AND t.status='succeeded' AND t.canonical_call_id IS NULL
+      AND t.result_json->>'input_ref'=e.id AND ref.value=m.id))`;
 
 type HistoryCollection = typeof history_collections[number];
 type Row = Record<string, SQLOutputValue>;
@@ -29,7 +43,7 @@ type HistoryQuery<Result extends HistoryRow> = {
   columns: string;
   scope: string;
   key: string;
-  parse: (row: Row, db: DatabaseSync, history: HistoryScope) => Result;
+  parse: (row: Row, db: DatabaseSync, history: HistoryScope) => Result | null;
   by_system?: true;
   account_scoped?: true;
 };
@@ -88,14 +102,17 @@ const queries = {
     key: "l.rowid", parse: keep_row,
   },
   follow_up: {
-    columns: `e.id input_ref,e.seq,e.received_at received_at_ms,e.semantic_status,e.payload_json,
+    columns: `e.id input_ref,e.seq,e.received_at received_at_ms,e.semantic_status,e.payload_json,e.source,
       m.id message_ref,m.status delivery,json_extract(m.content_json,'$.text') text,m.created_at queued_at_ms`,
-    scope: `FROM conversation_scopes c JOIN inbox_events e ON c.id=e.scope_id
-      JOIN outbox_messages m ON m.dedupe_key='follow:'||e.id AND m.scope_id=e.scope_id
-      WHERE c.session_id=? AND e.source='core:follow'`,
+    scope: `FROM conversation_scopes c JOIN trading_sessions s ON s.id=c.session_id
+      JOIN inbox_events e ON c.id=e.scope_id
+      JOIN outbox_messages m ON m.scope_id=e.scope_id AND m.dedupe_key=(CASE e.source
+        WHEN 'core:follow' THEN 'follow:' WHEN '${market_watch_source}' THEN '${market_watch_reply}' END)||e.id
+      WHERE c.session_id=? AND (e.source='core:follow' OR ${readable_http_market_reply})`,
     key: "e.seq",
-    parse(row) {
-      const { payload_json, ...fields } = follow_up.parse(row);
+    parse(row, db) {
+      const { payload_json, source, ...fields } = follow_up.parse(row);
+      if (source === market_watch_source && !is_session_reply_current(db, fields.input_ref)) return null;
       return { ...fields, event: JSON.parse(payload_json) };
     },
   },
@@ -143,7 +160,7 @@ function scope_args(query: HistoryQuery<HistoryRow>, history: HistoryScope) {
 
 function list_history_rows<Result extends HistoryRow>(db: DatabaseSync, query: HistoryQuery<Result>, history: HistoryScope) {
   return db.prepare(`SELECT ${query.columns} ${query.scope} ORDER BY ${query.key}`).all(...scope_args(query, history))
-    .map(row => query.parse(row, db, history));
+    .map(row => query.parse(row, db, history)).filter(row => row !== null);
 }
 
 export const get_session_history = define_operation("read", z.uuid(), (db, session_ref) => {
@@ -172,20 +189,24 @@ function get_history_upper_bounds(db: DatabaseSync, history: HistoryScope) {
 }
 
 type HistoryCursor = z.infer<typeof history_cursor_payload>;
+type HistoryBounds = Pick<HistoryCursor, "through" | "follow_up_outbox_through">;
 
-function* list_history_page_rows(db: DatabaseSync, history: HistoryScope, through: HistoryCursor["through"],
-  { limit, cursor }: HistoryPageRequest) {
+function* list_history_page_rows(db: DatabaseSync, history: HistoryScope, bounds: HistoryBounds,
+  cursor: HistoryPageRequest["cursor"]) {
   const start = cursor ? history_collections.indexOf(cursor.collection) : 0;
   for (const collection of history_collections.slice(start)) {
     const after = cursor?.collection === collection ? cursor.after : 0;
-    const upper = through[collection] ?? 0;
+    const upper = bounds.through[collection] ?? 0;
     if (after >= upper) continue;
     const query: HistoryQuery<HistoryRow> = queries[collection];
+    const outbox_through = collection === "follow_up" ? bounds.follow_up_outbox_through : undefined;
+    const publication_bound = outbox_through === undefined ? "" : "AND m.rowid<=?";
     const rows = db.prepare(`SELECT ${query.key} AS history_key,${query.columns} ${query.scope}
-      AND ${query.key}>? AND ${query.key}<=? ORDER BY ${query.key} LIMIT ?`)
-      .iterate(...scope_args(query, history), after, upper, limit + 1);
+      AND ${query.key}>? AND ${query.key}<=? ${publication_bound} ORDER BY ${query.key}`)
+      .iterate(...scope_args(query, history), after, upper, ...(outbox_through === undefined ? [] : [outbox_through]));
     for (const { history_key, ...row } of rows) {
-      yield { collection, after: z.int().positive().parse(history_key), row, parse: query.parse };
+      const item = query.parse(row, db, history);
+      if (item !== null) yield { collection, after: z.int().positive().parse(history_key), item };
     }
   }
 }
@@ -194,7 +215,15 @@ export const get_session_history_page = define_operation("read", history_page_re
   const session = get_session_metadata(db, request.session_ref);
   if (!session) return { kind: "not_found" } as const;
   const history = get_history_scope(db, session);
-  const through = request.cursor?.through ?? get_history_upper_bounds(db, history);
+  const bounds: HistoryBounds = request.cursor ? {
+    through: request.cursor.through, follow_up_outbox_through: request.cursor.follow_up_outbox_through,
+  } : {
+    through: get_history_upper_bounds(db, history),
+    // HTTP market replies enter Outbox already published, possibly long after their input.
+    follow_up_outbox_through: history_cursor_payload.shape.follow_up_outbox_through.unwrap().parse(
+      db.prepare(`SELECT coalesce(max(m.rowid), 0) AS last FROM outbox_messages m
+        JOIN conversation_scopes c ON c.id=m.scope_id WHERE c.session_id=?`).get(session.session_ref)?.last),
+  };
   const collections: Record<HistoryCollection, HistoryRow[]> = {
     versions: [], bindings: [], events: [], watches: [], records: [], links: [], follow_up: [], execution_notifications: [],
     episodes: [], episode_records: [], orders: [], fills: [],
@@ -204,15 +233,14 @@ export const get_session_history_page = define_operation("read", history_page_re
   const build_page = () => ({ ...page, context: { records: [...records, ...episode_records], links },
     execution_notifications: execution_notifications.length ? execution_notifications : undefined });
   const base_bytes = Buffer.byteLength(JSON.stringify({ schema_version: 1, ...page })) + 1;
-  const rows = list_history_page_rows(db, history, through, request);
+  const rows = list_history_page_rows(db, history, bounds, request.cursor);
   let bytes = base_bytes;
   let prefix: { count: number; next_cursor: string } | undefined;
   try {
     let current = rows.next();
     for (let count = 1; count <= request.limit && !current.done; count++) {
-      const { collection, after, row, parse } = current.value;
+      const { collection, after, item } = current.value;
       const target = collections[collection];
-      const item = parse(row, db, history);
       const follows_item = target.length > 0 || (collection === "episode_records" && records.length > 0);
       bytes += Buffer.byteLength(JSON.stringify(item)) + Number(follows_item);
       if (collection === "execution_notifications" && target.length === 0) {
@@ -224,7 +252,7 @@ export const get_session_history_page = define_operation("read", history_page_re
       current = rows.next();
       if (current.done) break;
       const next_cursor = Buffer.from(JSON.stringify({
-        version: 1, session_ref: session.session_ref, through, collection, after,
+        version: 1, session_ref: session.session_ref, ...bounds, collection, after,
       } satisfies HistoryCursor)).toString("base64url");
       const cursor_bytes = next_cursor.length + cursor_signature_bytes - 2;
       if (bytes + cursor_bytes <= max_api_response_bytes) prefix = { count, next_cursor };

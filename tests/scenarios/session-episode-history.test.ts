@@ -185,11 +185,13 @@ test("automatic episode evidence is traceable by revision while the binding and 
     assert.equal(get_readable_record(f.db, f.other.session, ref(record_ref)), undefined);
     assert.equal(get_readable_record(f.db, f.own.session, { record_ref, revision: 2 }), undefined);
   }
+  const active = z.uuid().parse(f.db.prepare(`SELECT e.id FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id
+    WHERE c.session_id=? AND e.seq=1`).get(f.own.session)?.id);
   const saved = { context_json: JSON.stringify(query(closure_ref)) };
   const model_request = JSON.stringify({ messages: [{ content: JSON.stringify({ context: {} }) },
     { content: [{ type: "tool_result", content: JSON.stringify(saved) }] }] });
-  assert.ok(is_session_context_result_current(f.db, f.own.session, saved));
-  assert.ok(is_model_session_context_current(f.db, f.own.session, model_request));
+  assert.ok(is_session_context_result_current(f.db, f.own.session, active, saved));
+  assert.ok(is_model_session_context_current(f.db, f.own.session, active, model_request));
   const first = await f.read(path, "?limit=1");
   assert.ok(first.next_cursor);
   const continuation = page_query(first.next_cursor, 100);
@@ -209,8 +211,8 @@ test("automatic episode evidence is traceable by revision while the binding and 
   assert.deepEqual(revoked.orders, []);
   assert.deepEqual(revoked.fills, []);
   for (const record_ref of expected.keys()) assert.equal(query(record_ref)?.content_json, "null");
-  assert.equal(is_session_context_result_current(f.db, f.own.session, saved), false);
-  assert.equal(is_model_session_context_current(f.db, f.own.session, model_request), false);
+  assert.equal(is_session_context_result_current(f.db, f.own.session, active, saved), false);
+  assert.equal(is_model_session_context_current(f.db, f.own.session, active, model_request), false);
   grant.run("{}");
   f.db.exec("BEGIN IMMEDIATE");
   try {
@@ -459,7 +461,8 @@ test("saved order and fill context checks the individual source, binding and rea
   const add_fact = () => f.facts({ origin: f.other.session, account, observation_scope: { binding_ref: binding, generation: 1 } });
   const fact = add_fact();
   const grant = f.db.prepare("UPDATE accounts SET read_authorization_json=? WHERE id=?");
-  const make_context = () => build_session_context(f.db, f.other.session, scope, randomUUID());
+  const active = z.uuid().parse(f.db.prepare("SELECT id FROM inbox_events WHERE scope_id=? AND seq=1").get(scope)?.id);
+  const make_context = () => build_session_context(f.db, f.other.session, scope, active);
   const { orders, fills, fact_snapshot_digests } = make_context();
   assert.deepEqual(orders.map(row => row.order_ref), [fact.order_ref]);
   assert.deepEqual(fills.map(row => row.fill_ref), [fact.fill_ref]);
@@ -468,14 +471,14 @@ test("saved order and fill context checks the individual source, binding and rea
     fact_snapshot_digests: { orders: context.orders ? fact_snapshot_digests.orders : [],
       fills: context.fills ? fact_snapshot_digests.fills : [] } });
   const request = (context: unknown) => JSON.stringify({ messages: [{ content: JSON.stringify({ context }) }] });
-  const orders_current = () => is_model_session_context_current(f.db, f.other.session, request(snapshot({ orders })));
-  const fills_current = () => is_session_context_result_current(f.db, f.other.session, { context_json: JSON.stringify(snapshot({ fills })) });
+  const orders_current = () => is_model_session_context_current(f.db, f.other.session, active, request(snapshot({ orders })));
+  const fills_current = () => is_session_context_result_current(f.db, f.other.session, active, { context_json: JSON.stringify(snapshot({ fills })) });
   const saved_tool_request = JSON.stringify({ messages: [{ content: JSON.stringify({ context: {} }) },
     { content: [{ type: "tool_result", content: JSON.stringify({ context_json: JSON.stringify(snapshot({ fills })) }) }] }] });
   assert.equal(orders_current(), true);
   assert.equal(fills_current(), true);
-  assert.equal(is_model_session_context_current(f.db, f.other.session, saved_tool_request), true);
-  assert.equal(is_model_session_context_current(f.db, f.other.session, request({ records: [], orders, fills })), false);
+  assert.equal(is_model_session_context_current(f.db, f.other.session, active, saved_tool_request), true);
+  assert.equal(is_model_session_context_current(f.db, f.other.session, active, request({ records: [], orders, fills })), false);
 
   // More than a full page of new facts leaves the saved references outside the recent projection.
   for (let i = 0; i < 9; i++) add_fact();
@@ -491,7 +494,7 @@ test("saved order and fill context checks the individual source, binding and rea
       FROM context_records WHERE id=?`).run(randomUUID(), fact.source);
     assert.equal(orders_current(), false);
     assert.equal(fills_current(), false);
-    assert.equal(is_model_session_context_current(f.db, f.other.session, saved_tool_request), false);
+    assert.equal(is_model_session_context_current(f.db, f.other.session, active, saved_tool_request), false);
   } finally {
     f.db.exec("ROLLBACK TO source_change; RELEASE source_change");
   }
@@ -514,12 +517,12 @@ test("saved order and fill context checks the individual source, binding and rea
   assert.equal(orders_current(), false);
   assert.equal(fills_current(), false);
   const current = request(make_context());
-  assert.equal(is_model_session_context_current(f.db, f.other.session, current), true);
+  assert.equal(is_model_session_context_current(f.db, f.other.session, active, current), true);
   const unbind = await f.post(f.other.path, { kind: "account_unbind", binding_ref: binding });
   assert.equal((await f.post(f.other.path, z.looseObject({}).parse(unbind.approve))).state, "closing");
   await wait_for_for_tests(() => f.db.prepare("SELECT status FROM account_bindings WHERE id=?").get(binding)?.status === "closed");
   assert.ok((await f.read(f.other.path)).fills.length > 0);
-  assert.equal(is_model_session_context_current(f.db, f.other.session, current), false);
+  assert.equal(is_model_session_context_current(f.db, f.other.session, active, current), false);
 });
 
 test("model Session context bounds recent episode material and reads a recap by revision", { timeout: 30_000 }, async t => {

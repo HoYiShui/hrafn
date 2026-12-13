@@ -379,6 +379,11 @@ function can_read_recap_body(db: DatabaseSync, session: string, record_ref: stri
   return episode_refs.every(ref => bound_episodes.has(ref));
 }
 
+export function has_readable_recap_body(db: DatabaseSync, session: string, grants: string, record_ref: string, json: string) {
+  const product = get_recap_product(db, session, record_ref, json);
+  return product !== null && can_read_recap_body(db, session, record_ref, grants, product);
+}
+
 export function get_recap_content(db: DatabaseSync, session: string, grants: string, record_ref: string, json: string,
   model = false) {
   const product = get_recap_product(db, session, record_ref, json);

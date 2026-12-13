@@ -5,15 +5,15 @@ import {
 import { basename, dirname, join, resolve } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
+// @ts-expect-error The standalone recovery command runs through Node's native TypeScript loader.
+import { identify_schema } from "../src/store/schema-catalog.ts";
 
 const usage = `Usage:
   backup --db PATH --output PATH
   restore --backup PATH --confirmed-ids PATH --output PATH
   export --db PATH --output PATH
 `;
-const schema_version = 1;
 const sqlite_sidecars = ["-journal", "-wal", "-shm"];
-const catalog_query = "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name";
 
 type FailureCode =
   | "invalid_arguments" | "unsafe_path" | "destination_exists" | "unsupported_database"
@@ -73,17 +73,10 @@ export function check_destination(path: string): void {
   }
 }
 
-function check_schema(db: DatabaseSync): void {
-  if (db.prepare("PRAGMA main.user_version").get()?.user_version !== schema_version ||
-      db.prepare("PRAGMA main.application_id").get()?.application_id !== 0) {
-    throw new RecoveryFailure("unsupported_database");
-  }
-  using reference = new DatabaseSync(":memory:");
-  reference.exec(readFileSync(new URL("../src/store/schema.sql", import.meta.url), "utf8"));
-  const objects = db.prepare(catalog_query).all().filter(({ name }) => !String(name).startsWith("sqlite_stat"));
-  if (JSON.stringify(objects) !== JSON.stringify(reference.prepare(catalog_query).all())) {
-    throw new RecoveryFailure("unsupported_database");
-  }
+function check_schema(db: DatabaseSync) {
+  const schema = identify_schema(db);
+  if (schema.kind === "current" || schema.kind === "upgradeable") return schema;
+  throw new RecoveryFailure("unsupported_database");
 }
 
 function check_integrity(db: DatabaseSync): void {
@@ -165,7 +158,9 @@ async function stage_snapshot(source: SnapshotSource, staged: string): Promise<n
   return await backup(db, staged);
 }
 
-export function open_validated_snapshot(staged: string): DatabaseSync {
+type SnapshotSchemaPolicy = "current_only" | "preserve" | "upgrade";
+
+export function open_validated_snapshot(staged: string, policy: SnapshotSchemaPolicy = "current_only"): DatabaseSync {
   // SQLite's read-only connection skips CHECK constraint violations during integrity_check.
   const db = new DatabaseSync(staged);
   try {
@@ -173,8 +168,18 @@ export function open_validated_snapshot(staged: string): DatabaseSync {
     if (db.prepare("PRAGMA main.journal_mode = DELETE").get()?.journal_mode !== "delete") {
       throw new RecoveryFailure("not_standalone");
     }
-    check_schema(db);
+    const schema = check_schema(db);
+    if (schema.kind === "upgradeable" && policy === "current_only") {
+      throw new RecoveryFailure("unsupported_database");
+    }
     check_integrity(db);
+    if (schema.kind === "upgradeable" && policy === "upgrade") {
+      db.exec("BEGIN IMMEDIATE");
+      db.exec(schema.sql);
+      if (identify_schema(db).kind !== "current") throw new RecoveryFailure("unsupported_database");
+      check_integrity(db);
+      db.exec("COMMIT");
+    }
     return db;
   } catch (error) {
     db.close();
@@ -192,9 +197,10 @@ async function copy_database(copy: DatabaseCopy) {
   if (copy.kind === "restore" && dirname(source) === dirname(destination)) throw new RecoveryFailure("unsafe_path");
   using temporary = mkdtempDisposableSync(join(dirname(destination), ".hrafn-recovery-"));
   const staged = join(temporary.path, "snapshot.sqlite");
-  const pages = await stage_snapshot({ kind: copy.kind === "backup" ? "live" : "standalone", path: source }, staged);
+  const restoring = copy.kind === "restore";
+  const pages = await stage_snapshot({ kind: restoring ? "standalone" : "live", path: source }, staged);
   {
-    using db = open_validated_snapshot(staged);
+    using db = open_validated_snapshot(staged, restoring ? "upgrade" : "preserve");
     if (copy.kind === "restore") verify_confirmed_ids(db, copy.confirmed_ids);
   }
   check_standalone_database(staged);
@@ -207,7 +213,7 @@ async function export_summary(source: string, destination: string) {
   using temporary = mkdtempDisposableSync(join(dirname(destination), ".hrafn-recovery-"));
   const snapshot = join(temporary.path, "snapshot.sqlite");
   await stage_snapshot({ kind: "standalone", path: source }, snapshot);
-  using db = open_validated_snapshot(snapshot);
+  using db = open_validated_snapshot(snapshot, "preserve");
   const counts = db.prepare(`SELECT
     (SELECT COUNT(*) FROM main.inbox_events) AS inbox_events,
     (SELECT COUNT(*) FROM main.inbox_events WHERE semantic_status = 'pending') AS pending_inputs,

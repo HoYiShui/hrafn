@@ -198,7 +198,10 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
     if (prior.provider === "anthropic" || plan.provider === "anthropic") {
       if (plan.provider !== prior.provider) throw new Error("Unexpected model provider");
       const { allowed, receipts } = get_model_access(plan, bound.input);
-      const current = claim.scope.kind !== "session" || is_model_session_context_current(db, claim.scope.session_ref, prior.request_json);
+      const active = bound.input.active_input_ref;
+      const current = claim.scope.kind !== "session" || (active !== null
+        && is_model_session_context_current(db, claim.scope.session_ref, active, prior.request_json,
+          prior.status === "succeeded" ? prior.model_call_ref : undefined));
       if (prior.status === "succeeded") {
         if (allowed && current && !(claim.scope.kind === "session" && is_session_batch_revoked(db, run, prior.model_call_ref))) {
           const batch = get_tool_batch(db, claim, prior);

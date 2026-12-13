@@ -21,11 +21,17 @@ MISE_OFFLINE=1 mise exec -- node --disable-warning=ExperimentalWarning ops/sqlit
 MISE_OFFLINE=1 mise exec -- node --disable-warning=ExperimentalWarning ops/sqlite-recovery.ts export --db "$restored_db" --output "$summary_json"
 ```
 
-`backup` 从只读连接取得 SQLite 快照，包括活跃 WAL 中的已提交数据。SQLite 读取源库时可能创建 WAL sidecar。`restore` 和 `export` 接受当前仓库 SQLite 版本 1 的独立副本。三条命令均在私有暂存副本上运行 `integrity_check` 和 `foreign_key_check`。`restore` 在查到清单中的每一个原始 ID 后发布副本。缺失任一 ID 时返回 `confirmed_id_missing`。`export` 只写固定键和全库整数计数。统计导出也限授权用途，计数可能透露活动量。
+`backup` 从只读连接取得 SQLite 快照，包括活跃 WAL 中的已提交数据。SQLite 读取源库时可能创建 WAL sidecar。三条命令接受当前结构和两种精确匹配的版本 1 旧库。第一种尚未加入行情工具，第二种已有行情工具但尚未分离 Watch 采样表。命令在私有暂存副本上运行 `integrity_check` 和 `foreign_key_check`。`restore` 和 `export` 要求输入是独立副本。`restore` 在查到清单中的每一个原始 ID 后发布副本。缺失任一 ID 时返回 `confirmed_id_missing`。`export` 只写固定键和全库整数计数。统计导出也限授权用途，计数可能透露活动量。
 
 目的文件及其 SQLite sidecar 路径必须空闲。并发命令指向同一个路径时，只有一个能发布文件。成功和错误回执使用 JSON。退出码 `2` 表示参数错误，`1` 表示文件或校验错误。进程被强制终止时，输出目录中的 `.hrafn-recovery-*` 可能保留敏感暂存文件。
 
 恢复副本保留未决状态。接入运行时之前，按运行协议核对账户和订单。入口授权、健康置顶、服务失联和模型故障下的接续属于运行时验证。[部署手册](DEPLOYMENT.md)提供 systemd 示例。目标机仍待部署验证。
+
+## 首次升级与回滚
+
+1. 停止旧版各角色。在新版首次开库前，用新版 `backup` 保存旧库。记录独立备份的 SHA-256。可用 `export` 核对备份中的计数。源库和备份都保留旧结构。
+2. 保留旧数据目录和独立备份。用新版 `restore` 将备份恢复到另一个私有目录，逐条核对确认 ID。`restore` 只升级新副本。让新版各角色指向该副本。
+3. 回滚时先停止新版各角色，核对切换后新增的确认输入和未决外部操作。确认可以切回后，使用旧版程序和旧数据目录。需要从备份回滚时，先核对校验值，再将独立备份复制到新的私有目录供旧版打开。保留新版数据以便核对切换期间的记录。
 
 ## 重跑合成恢复验证
 

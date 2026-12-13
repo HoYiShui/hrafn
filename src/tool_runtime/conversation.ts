@@ -6,12 +6,15 @@ import { api_principal, user_message } from "../adapters/http/protocol.js";
 import { telegram_message_id, telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { get_pending_tool_batch, type ToolBatch } from "../agent/loop.js";
 import { get_session_basis, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
-import { session_access, session_receipt, session_request, session_work, type SessionTool } from "../contracts/conversation.js";
+import { is_market_watch_tool, session_access, session_receipt, session_request, session_work, type SessionTool } from "../contracts/conversation.js";
+import { is_market_tool, market_tool, parse_market_result, public_market_result } from "../contracts/market.js";
+import { is_session_read_tool } from "../contracts/session-search.js";
 import { run_claim, verify_run_claim } from "../runtime/run_lifecycle.js";
 import { get_session_active, is_session_batch_revoked, list_session_candidates } from "../runtime/session-queue.js";
 import { define_operation } from "../store/db-operation.js";
 import { is_fact_attribution_input } from "../trading/fact-attribution.js";
-import { current_follow_up } from "../watch/lifecycle.js";
+import { market_watch_source } from "../contracts/watch.js";
+import { current_watch_input } from "../watch/lifecycle.js";
 import { apply_session_tool, type SessionOrigin } from "./session-effects.js";
 import { apply_order_tool } from "./order-proposals.js";
 
@@ -19,7 +22,7 @@ const channels = z.strictObject({ api_enabled: z.boolean(), core_instance: z.uui
   telegram: z.strictObject({ source: z.string(), users: z.array(telegram_user_id), chats: z.array(z.string()) }).nullable() });
 const access_request = channels.extend({ work: session_work });
 const invocation = channels.extend({ request: session_request });
-const commit_request = invocation.extend({ simulate: z.boolean().optional() });
+const commit_request = invocation.extend({ simulate: z.boolean().optional(), market_result: public_market_result.optional() });
 type Work = z.infer<typeof session_work>;
 type Receipt = z.infer<typeof session_receipt>;
 type Invocation = z.infer<typeof invocation>;
@@ -40,7 +43,7 @@ function get_origin(db: DatabaseSync, { api_enabled, telegram }: z.infer<typeof 
   input_ref: string, run: string | null, now: number): SessionOrigin | null {
   const row = session_row.safeParse(db.prepare(`SELECT s.system_id system_ref,s.default_version_id version_ref,s.route_json,
     e.source,e.kind,e.seq,e.principal_json,e.payload_json,owner.source owner_source,json_extract(owner.principal_json,'$.id') owner_id,
-    CASE WHEN e.kind='watch' THEN (${current_follow_up}) ELSE 1 END eligible
+    CASE WHEN e.kind='watch' THEN ${current_watch_input} ELSE 1 END eligible
     FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
     JOIN trading_sessions s ON s.id=c.session_id AND s.status='active' JOIN trading_systems t ON t.id=s.system_id AND t.status<>'archived'
     JOIN inbox_events owner ON owner.scope_id=c.id AND owner.seq=1
@@ -50,31 +53,34 @@ function get_origin(db: DatabaseSync, { api_enabled, telegram }: z.infer<typeof 
   const { source, kind, seq, principal_json, payload_json, route_json, system_ref, version_ref, owner_id, owner_source } = row.data;
   const common = { seq, system_ref, version_ref, now, input_ref, session_ref: scope.session_ref, scope_ref: scope.scope_ref };
   const watch = kind === "watch";
+  const origin = !watch ? "user" : source === market_watch_source ? "market_watch" : "fixed_watch";
   const payload = JSON.parse(payload_json);
   const user = principal.safeParse(principal_json && JSON.parse(principal_json));
   if (watch) {
-    if (source !== "core:follow" || principal_json !== null || row.data.eligible !== 1
-      || !db.prepare(`SELECT 1 FROM outbox_messages WHERE scope_id=? AND dedupe_key=? AND target_snapshot_json=?
-        AND operation='send' AND status<>'cancelled'`).get(scope.scope_ref, `follow:${input_ref}`, route_json)) return null;
+    if (principal_json !== null || row.data.eligible !== 1) return null;
+    if (origin === "market_watch") {
+      if (!isDeepStrictEqual(payload.target, JSON.parse(route_json))) return null;
+    } else if (!db.prepare(`SELECT 1 FROM outbox_messages WHERE scope_id=? AND dedupe_key=? AND target_snapshot_json=?
+      AND operation='send' AND status<>'cancelled'`).get(scope.scope_ref, `follow:${input_ref}`, route_json)) return null;
   } else if (kind !== "user_message" || !user.success) return null;
   if (watch ? owner_source === "http" : source === "http") {
     if (!api_enabled || (watch ? owner_id !== api_principal.id || JSON.parse(route_json).channel !== "http"
       : user.data?.id !== api_principal.id || !user_message.safeParse(payload).success)) return null;
-    return { input: { ...common, channel: "http" }, target: { channel: "http" }, watch };
+    return { input: { ...common, channel: "http" }, target: { channel: "http" }, kind: origin };
   }
   const id = watch ? owner_id : user.data?.id;
   if (!telegram || (watch ? owner_source : source) !== telegram.source || !id || !telegram.users.includes(id)) return null;
   const target = telegram_target.safeParse(JSON.parse(route_json));
   if (!target.success || target.data.topic.kind !== "topic" || !telegram.chats.includes(target.data.chat_id)) return null;
   if (!watch && (!topic_message.safeParse(payload).success || !isDeepStrictEqual(payload.target, target.data))) return null;
-  return { input: { ...common, channel: "telegram" }, target: target.data, watch };
+  return { input: { ...common, channel: "telegram" }, target: target.data, kind: origin };
 }
 
 function get_identity(request: SessionTool) {
   const json = JSON.stringify(request.args);
   const digest = createHash("sha256").update(json).digest("hex");
   const { input_ref } = request.host;
-  const key = request.tool_name === "build_session_context" || request.tool_name === "get_proposal_view" ? null
+  const key = is_session_read_tool(request.tool_name) ? null
     : request.tool_name === "record_input_processing" ? `session:${input_ref}`
     : request.tool_name === "record_order_confirmation" ? `session:${input_ref}:${"choices" in request.args ? "choices" : request.args.view_ref}`
     : request.tool_name === "replace_proposal_items" ? `session:${input_ref}:${request.args.expected_view_ref}`
@@ -85,6 +91,10 @@ function get_identity(request: SessionTool) {
 function receipt(request: SessionTool, outcome: unknown): Receipt {
   const { tool_call_ref, input_ref } = request.host;
   const parsed = session_receipt.parse({ schema_version: 1, kind: "session_tool", tool_name: request.tool_name, tool_call_ref, input_ref, outcome });
+  if (is_market_tool(request.tool_name) && parsed.outcome.kind !== "rejected") {
+    const { value } = parsed.outcome.kind === "duplicate" ? parsed.outcome.result : parsed.outcome;
+    parse_market_result(market_tool.parse(request), value);
+  }
   if (request.tool_name === "record_fact_attribution" && parsed.outcome.kind !== "rejected") {
     const { value } = parsed.outcome.kind === "duplicate" ? parsed.outcome.result : parsed.outcome;
     const { fact, target, expected_revision } = request.args;
@@ -121,8 +131,10 @@ function lookup_call(db: DatabaseSync, request: SessionTool, step: string) {
   if (row.status === "failed") return receipt(request, JSON.parse(z.string().parse(row.error_json)));
   if (row.status !== "succeeded" && !row.canonical_call_id) return null;
   const saved: unknown = JSON.parse(z.string().parse(row.result));
-  const value = tool_name === "build_session_context" && !is_session_context_result_current(db, host.scope.session_ref, saved)
-    ? { context_json: "null" } : saved;
+  if (is_session_read_tool(tool_name) && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, saved)) {
+    return receipt(request, { kind: "rejected", reason: "item_not_applicable" });
+  }
+  const value = saved;
   const result = { kind: "accepted", value };
   return receipt(request, row.canonical_call_id ? { kind: "duplicate", canonical_tool_call_ref: row.canonical_call_id, result } : result);
 }
@@ -141,11 +153,12 @@ function recover_receipts(db: DatabaseSync, work: Work, batch: ToolBatch, core_i
   return receipts;
 }
 
-function dismiss_watch_input_if_stale(db: DatabaseSync, work: Work, input_ref: string, now: number) {
-  // The Watch scanner skips live Runs. Keep this Run's binding and delivery history.
+function dismiss_fixed_watch_input_if_stale(db: DatabaseSync, work: Work, input_ref: string, now: number) {
+  // The fixed Watch scanner skips live Runs. Keep this Run's binding and delivery history.
   const retired = db.prepare(`UPDATE inbox_events AS e SET semantic_status='processed',processed_at=max(received_at,?),
       processing_json='{"kind":"inapplicable"}' WHERE e.id=? AND e.run_id=? AND e.scope_id=?
-      AND e.source='core:follow' AND e.kind='watch' AND e.semantic_status='pending' AND NOT (${current_follow_up})`)
+      AND e.source='core:follow' AND e.kind='watch' AND e.semantic_status='pending'
+      AND NOT ${current_watch_input}`)
     .run(now, input_ref, work.run_ref, work.scope.scope_ref, now);
   if (retired.changes) db.prepare(`UPDATE outbox_messages SET status='cancelled',finished_at=max(created_at,?)
     WHERE scope_id=? AND dedupe_key=? AND status='queued'`).run(now, work.scope.scope_ref, `follow:${input_ref}`);
@@ -160,14 +173,14 @@ function get_session_access(db: DatabaseSync, args: z.infer<typeof access_reques
     WHERE s.run_id=? AND m.provider='anthropic' ORDER BY c.sequence DESC LIMIT 1`).get(work.run_ref);
   const snapshot = prior && z.object({ active_input_ref: z.uuid().nullable(), visible_input_refs: session_access.shape.visible_input_refs })
     .parse(JSON.parse(z.string().parse(prior.state_json)));
-  if (prior?.input_kind === "watch" && snapshot?.active_input_ref) dismiss_watch_input_if_stale(db, work, snapshot.active_input_ref, now);
+  if (prior?.input_kind === "watch" && snapshot?.active_input_ref) dismiss_fixed_watch_input_if_stale(db, work, snapshot.active_input_ref, now);
   const access = { ...work, kind: "session_access", schema_version: 1 };
   if (prior?.step_status === "running" && snapshot) {
     const { active_input_ref: input_ref, visible_input_refs } = snapshot;
     const revoked = prior.status === "succeeded" && is_session_batch_revoked(db, work.run_ref, z.uuid().parse(prior.id));
     const batch = prior.status === "succeeded" && !revoked ? get_pending_tool_batch(db, claim) : null;
     const allowed = !revoked && input_ref !== null && visible_input_refs.every(ref => get_origin(db, args, work, ref, work.run_ref, now))
-      && is_model_session_context_current(db, work.scope.session_ref, z.string().parse(prior.request_json));
+      && is_model_session_context_current(db, work.scope.session_ref, input_ref, z.string().parse(prior.request_json), batch?.model_call_ref);
     if (!allowed && batch && batch.tools.some(call => call.status === "running" || call.status === "unregistered")) {
       // Persist the refusal with the local registrations so losing the access response cannot revive the remaining calls.
       const error = JSON.stringify({ kind: "access_denied", model_call_ref: batch.model_call_ref });
@@ -213,8 +226,9 @@ function verify_invocation(db: DatabaseSync, args: Invocation) {
   const completion_blocked = tool_name === "record_input_processing" && (preceding.some(t => t.status === "failed")
     || batch.tools.slice(index + 1).some(t => t.tool_name !== "record_input_processing"));
   const origin = get_origin(db, args, host, host.input_ref, host.run_ref, now);
-  if (!origin || (origin.watch && (tool_name === "record_clarification_resolution" || tool_name === "record_fact_attribution" ||
-    (args.request.tool_name === "record_input_processing" && args.request.args.kind === "blocking_clarification")))) {
+  if (!origin || (origin.kind === "market_watch" && !is_market_watch_tool(tool_name))
+    || (origin.kind !== "user" && (tool_name === "record_clarification_resolution" || tool_name === "record_fact_attribution" ||
+      (args.request.tool_name === "record_input_processing" && args.request.args.kind === "blocking_clarification")))) {
     throw new Error("Ineligible Session input");
   }
   const finish_order_input = index === batch.tools.length - 1 && preceding.every(t => t.status === "succeeded");
@@ -226,8 +240,8 @@ function register_session_tool(db: DatabaseSync, args: Invocation) {
   const { host, tool_name } = request;
   const { step, now } = verify_invocation(db, args);
   if (db.prepare("SELECT 1 FROM tool_calls WHERE id=?").get(host.tool_call_ref)) {
-    lookup_call(db, request, step);
-    return null;
+    const saved = lookup_call(db, request, step);
+    return is_market_tool(tool_name) ? saved : null;
   }
   const { key, json, digest } = get_identity(request);
   const find_effect = db.prepare(`SELECT id,input_id,args_json,args_digest,status FROM tool_calls
@@ -262,16 +276,19 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
       json_extract(e.payload_json,'$.text') text FROM model_calls m JOIN inbox_events e ON e.id=? WHERE m.id=?`)
       .get(host.input_ref, host.model_call_ref);
     const snapshot = JSON.parse(z.string().parse(row?.snapshot));
-    const current = get_session_basis(db, host.scope.session_ref, host.model_call_ref);
-    const stale = !isDeepStrictEqual({ ...current }, snapshot.basis)
-      || !is_model_session_context_current(db, host.scope.session_ref, z.string().parse(row?.request_json));
+    const include_watch_cancellations = tool_name === "cancel_watch";
+    const current = get_session_basis(db, host.scope.session_ref, host.input_ref, { model_call_ref, include_watch_cancellations });
+    const stale = !isDeepStrictEqual(current, snapshot.basis)
+      || !is_model_session_context_current(db, host.scope.session_ref, host.input_ref, z.string().parse(row?.request_json),
+        include_watch_cancellations ? model_call_ref : undefined);
     const approval_blocked = tool_name === "record_order_confirmation" && is_fact_attribution_input(row?.text);
     const value = !completion_blocked && !stale && !approval_blocked && row?.semantic_status === "pending"
       ? tool_name === "get_proposal_view" || tool_name === "create_proposal" || tool_name === "replace_proposal_items"
         || tool_name === "record_order_confirmation"
         ? apply_order_tool(db, { ...origin, input: { ...origin.input, simulate: args.simulate === true } }, request,
           { claim, model_call_ref, snapshot, finish: finish_order_input })
-        : apply_session_tool(db, origin, request)
+        : is_market_tool(tool_name) ? parse_market_result(market_tool.parse(request), args.market_result)
+          : apply_session_tool(db, origin, request)
       : null;
     result = receipt(request, value ? { kind: "accepted", value } : { kind: "rejected",
       reason: stale && !approval_blocked ? "item_not_applicable" : "invalid_reference" });

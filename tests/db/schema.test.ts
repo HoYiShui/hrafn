@@ -40,11 +40,11 @@ function create_background_step_for_tests(db: DatabaseSync, job: string): void {
     VALUES (?, ?, 0, 'context', 'running', '{}', 1, 0)`).run(`step-${job}`, job);
 }
 
-test("bootstrap creates exactly 30 STRICT tables without REAL columns and enables connection guards", (t) => {
+test("bootstrap creates exactly 31 STRICT tables without REAL columns and enables connection guards", (t) => {
   const db = create_database_for_tests(t);
   const tables = db.prepare(`SELECT name, strict FROM pragma_table_list
     WHERE schema = 'main' AND type = 'table' AND name NOT LIKE 'sqlite_%'`).all();
-  assert.equal(tables.length, 30);
+  assert.equal(tables.length, 31);
   const persistence = readFileSync(new URL("../../docs/PERSISTENCE.md", import.meta.url), "utf8");
   const documentedTables = [...persistence.matchAll(/^\| ([a-z_]+) \|/gm)].map((match) => match[1]);
   assert.deepEqual(tables.map((table) => table.name).sort(), documentedTables.sort());

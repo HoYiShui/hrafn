@@ -11,10 +11,14 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { run_recovery } from "../../ops/sqlite-recovery.js";
 import { ingress_operations, type InboundReceipt, type IngressAuthorization } from "../../src/runtime/ingress.js";
+import { initialize_connection } from "../../src/store/db-connection.js";
 import { record_proposal_decision, seal_proposal_view } from "../../src/trading/proposal-views.js";
 
 const cli = fileURLToPath(new URL("../../ops/sqlite-recovery.ts", import.meta.url));
 const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
+const market_tools = /,\n      'get_candles','get_market_snapshot'/;
+const pre_market_schema = `${schema.replace(market_tools, "")}
+DROP TABLE market_watch_state;`;
 const payload = JSON.stringify({ message: "synthetic-private-message", token: "synthetic-private-token", text: "x".repeat(512) });
 const target = { channel: "telegram", chat_id: "synthetic-private-chat", topic: { kind: "general" } };
 const grant = {
@@ -37,10 +41,10 @@ function create_paths_for_tests(root: string) {
   };
 }
 
-function open_source_for_tests(path: string): DatabaseSync {
+function open_source_for_tests(path: string, schema_sql = schema): DatabaseSync {
   closeSync(openSync(path, "wx", 0o600));
   const db = new DatabaseSync(path);
-  db.exec(schema);
+  db.exec(schema_sql);
   db.exec(`PRAGMA wal_autocheckpoint = 0;
     INSERT INTO trading_systems VALUES ('synthetic-system','Synthetic system','draft',1000,1000);
     INSERT INTO trading_sessions (id, system_id, status, route_json, schema_version, created_at)
@@ -315,6 +319,192 @@ test("invalid SQLite schema, database version, integrity and foreign keys preven
     assert.deepEqual(readdirSync(join(root.path, "backup")), []);
     assert.deepEqual(readdirSync(join(root.path, "restore")), ["confirmed.json"]);
   }
+});
+
+test("exact pre-market v1 backups and exports preserve the old schema while restore upgrades a new copy", () => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-legacy-recovery-"));
+  const paths = create_paths_for_tests(root.path);
+  assert.match(schema, market_tools);
+  const trigger = "SELECT sql FROM sqlite_schema WHERE name='tools_general_capabilities'";
+  const catalog = "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name";
+  let receipt;
+  let original_work;
+  let original_catalog;
+  {
+    using db = open_source_for_tests(paths.source, pre_market_schema);
+    db.exec("BEGIN IMMEDIATE");
+    receipt = record_input_for_tests(db, 1);
+    seed_unfinished_work_for_tests(db, receipt);
+    db.exec("COMMIT");
+    original_work = get_unfinished_work_for_tests(db);
+    db.exec("ANALYZE");
+    original_catalog = db.prepare(catalog).all();
+    assert.doesNotMatch(String(db.prepare(trigger).get()?.sql), market_tools);
+    assert.equal(db.prepare("PRAGMA journal_mode = DELETE").get()?.journal_mode, "delete");
+  }
+  const read_file = (path: string) => ({ bytes: readFileSync(path), mtime: statSync(path, { bigint: true }).mtimeNs });
+  chmodSync(paths.source, 0o400);
+  const original_source = read_file(paths.source);
+  const saved = run_cli_for_tests("backup", "--db", paths.source, "--output", paths.backup);
+  assert.equal(saved.status, 0, saved.stderr);
+  assert.equal(statSync(paths.backup).mode & 0o777, 0o600);
+  chmodSync(paths.backup, 0o400);
+  const original_backup = read_file(paths.backup);
+  {
+    using db = new DatabaseSync(paths.backup, { readOnly: true });
+    assert.equal(db.prepare("PRAGMA journal_mode").get()?.journal_mode, "delete");
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 1);
+    assert.deepEqual(db.prepare(catalog).all(), original_catalog);
+    assert.deepEqual(get_unfinished_work_for_tests(db), original_work);
+  }
+
+  const args = ["restore", "--backup", paths.backup, "--confirmed-ids", paths.manifest, "--output", paths.restored];
+  writeFileSync(paths.manifest, JSON.stringify(["synthetic-missing-original"]), { mode: 0o600 });
+  reject_cli_for_tests("confirmed_id_missing", ...args);
+  assert.deepEqual(read_file(paths.backup), original_backup);
+  assert.deepEqual(readdirSync(join(root.path, "restore")), ["confirmed.json"]);
+
+  const backup_summary = join(root.path, "restore", "backup-summary.json");
+  chmodSync(paths.backup, 0o440);
+  reject_cli_for_tests("unsafe_path", "export", "--db", paths.backup, "--output", backup_summary);
+  assert.ok(!existsSync(backup_summary));
+  chmodSync(paths.backup, 0o400);
+  for (const { source, output } of [
+    { source: paths.source, output: paths.summary },
+    { source: paths.backup, output: backup_summary },
+  ]) {
+    const exported = run_cli_for_tests("export", "--db", source, "--output", output);
+    assert.equal(exported.status, 0, exported.stderr);
+    assert.equal(statSync(output).mode & 0o777, 0o600);
+    assert.deepEqual(JSON.parse(readFileSync(output, "utf8")), {
+      format_version: 1,
+      counts: {
+        inbox_events: 1, pending_inputs: 1, inputs_needing_clarification: 0, unfinished_jobs: 2,
+        unknown_order_attempts: 1, undecided_proposal_items: 1, unfinished_watches: 1, unknown_outbox_messages: 1,
+      },
+    });
+  }
+
+  writeFileSync(paths.manifest, JSON.stringify([receipt.event_ref]));
+  const restored = run_cli_for_tests(...args);
+  assert.equal(restored.status, 0, restored.stderr);
+  assert.equal(JSON.parse(restored.stdout).confirmed_ids_checked, 1);
+  assert.deepEqual(read_file(paths.source), original_source);
+  assert.deepEqual(read_file(paths.backup), original_backup);
+  assert.deepEqual(readdirSync(join(root.path, "source")), ["source.sqlite"]);
+  assert.deepEqual(readdirSync(join(root.path, "backup")), ["backup.sqlite"]);
+  assert.deepEqual(readdirSync(join(root.path, "restore")).sort(),
+    ["backup-summary.json", "confirmed.json", "restored.sqlite", "summary.json"]);
+  using db = new DatabaseSync(paths.restored, { readOnly: true });
+  using expected = new DatabaseSync(":memory:");
+  expected.exec(schema);
+  assert.deepEqual(db.prepare(trigger).get(), expected.prepare(trigger).get());
+  assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 1);
+  assert.equal(db.prepare("PRAGMA journal_mode").get()?.journal_mode, "delete");
+  assert.equal(db.prepare("SELECT id FROM inbox_events").get()?.id, receipt.event_ref);
+  assert.deepEqual(get_unfinished_work_for_tests(db), original_work);
+});
+
+for (const generation of ["pre-market", "pre-sampling"]) {
+  test(`restore and startup upgrade ${generation} v1 without losing confirmed inputs or approvals`, async () => {
+    using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-legacy-restore-"));
+    const paths = create_paths_for_tests(root.path);
+    assert.match(schema, market_tools);
+    const trigger = "SELECT sql FROM sqlite_schema WHERE name='tools_general_capabilities'";
+    let receipt;
+    let original_work;
+    {
+      const legacy_schema = generation === "pre-market" ? schema.replace(market_tools, "") : schema;
+      using db = open_source_for_tests(paths.backup, legacy_schema);
+      db.exec("DROP TABLE market_watch_state");
+      db.exec("BEGIN IMMEDIATE");
+      receipt = record_input_for_tests(db, 1);
+      seed_unfinished_work_for_tests(db, receipt);
+      db.exec("COMMIT");
+      original_work = get_unfinished_work_for_tests(db);
+      assert.equal(market_tools.test(String(db.prepare(trigger).get()?.sql)), generation === "pre-sampling");
+      db.exec("ANALYZE");
+      assert.equal(db.prepare("PRAGMA journal_mode = DELETE").get()?.journal_mode, "delete");
+    }
+    chmodSync(paths.backup, 0o400);
+    const read_source = () => ({ bytes: readFileSync(paths.backup),
+      stat: statSync(paths.backup, { bigint: true }).mtimeNs, files: readdirSync(join(root.path, "backup")) });
+    const original = read_source();
+    const args = ["restore", "--backup", paths.backup, "--confirmed-ids", paths.manifest, "--output", paths.restored];
+    writeFileSync(paths.manifest, JSON.stringify(["synthetic-missing-original"]), { mode: 0o600 });
+    reject_cli_for_tests("confirmed_id_missing", ...args);
+    assert.deepEqual(read_source(), original);
+    assert.deepEqual(readdirSync(join(root.path, "restore")), ["confirmed.json"]);
+
+    writeFileSync(paths.manifest, JSON.stringify([receipt.event_ref]));
+    const restored = run_cli_for_tests(...args);
+    assert.equal(restored.status, 0, restored.stderr);
+    assert.equal(JSON.parse(restored.stdout).confirmed_ids_checked, 1);
+    assert.deepEqual(read_source(), original);
+    assert.deepEqual(readdirSync(join(root.path, "restore")).sort(), ["confirmed.json", "restored.sqlite"]);
+    using restored_db = new DatabaseSync(paths.restored);
+    assert.equal(restored_db.prepare("PRAGMA journal_mode").get()?.journal_mode, "delete");
+
+    writeFileSync(paths.source, original.bytes, { mode: 0o600 });
+    const startup_db = new DatabaseSync(paths.source);
+    await initialize_connection(startup_db, 1000);
+    using initialized = startup_db;
+    using expected = new DatabaseSync(":memory:");
+    expected.exec(schema);
+    for (const db of [restored_db, initialized]) {
+      assert.deepEqual(db.prepare(trigger).get(), expected.prepare(trigger).get());
+      assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 1);
+      assert.equal(db.prepare("SELECT id FROM inbox_events").get()?.id, receipt.event_ref);
+      assert.deepEqual(get_unfinished_work_for_tests(db), original_work);
+      db.exec("INSERT INTO market_watch_state (watch_id,checked_slot_ms) VALUES ('synthetic-watch',60000)");
+      assert.throws(() => db.exec("DELETE FROM market_watch_state"), /preserve Watch sampling state/u);
+      assert.equal(db.prepare("SELECT checked_slot_ms FROM market_watch_state").get()?.checked_slot_ms, 60_000);
+    }
+  });
+}
+
+test("backup captures a closed pre-market WAL database as a standalone legacy copy", () => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-legacy-wal-"));
+  const paths = create_paths_for_tests(root.path);
+  let receipt;
+  {
+    using db = open_source_for_tests(paths.source, pre_market_schema);
+    assert.equal(db.prepare("PRAGMA journal_mode").get()?.journal_mode, "wal");
+    receipt = record_input_for_tests(db, 1);
+  }
+  assert.deepEqual(readdirSync(join(root.path, "source")), ["source.sqlite"]);
+  const source_bytes = readFileSync(paths.source);
+  reject_cli_for_tests("not_standalone", "export", "--db", paths.source, "--output", paths.summary);
+  const saved = run_cli_for_tests("backup", "--db", paths.source, "--output", paths.backup);
+  assert.equal(saved.status, 0, saved.stderr);
+  assert.deepEqual(readFileSync(paths.source), source_bytes);
+  assert.deepEqual(readdirSync(join(root.path, "backup")), ["backup.sqlite"]);
+  using db = new DatabaseSync(paths.backup, { readOnly: true });
+  assert.equal(db.prepare("PRAGMA journal_mode").get()?.journal_mode, "delete");
+  assert.equal(db.prepare("SELECT id FROM inbox_events").get()?.id, receipt.event_ref);
+  const trigger = db.prepare("SELECT sql FROM sqlite_schema WHERE name='tools_general_capabilities'").get()?.sql;
+  assert.ok(typeof trigger === "string");
+  assert.doesNotMatch(trigger, market_tools);
+});
+
+test("backup, restore and export reject a pre-market v1 lookalike with another catalog change", () => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-legacy-lookalike-"));
+  const paths = create_paths_for_tests(root.path);
+  {
+    using db = open_source_for_tests(paths.source, pre_market_schema);
+    db.exec("DROP TRIGGER tools_session_capabilities");
+    assert.equal(db.prepare("PRAGMA journal_mode = DELETE").get()?.journal_mode, "delete");
+  }
+  const before = readFileSync(paths.source);
+  writeFileSync(paths.manifest, "[]", { mode: 0o600 });
+  reject_cli_for_tests("unsupported_database", "backup", "--db", paths.source, "--output", paths.backup);
+  reject_cli_for_tests("unsupported_database", "restore", "--backup", paths.source, "--confirmed-ids", paths.manifest,
+    "--output", paths.restored);
+  reject_cli_for_tests("unsupported_database", "export", "--db", paths.source, "--output", paths.summary);
+  assert.deepEqual(readFileSync(paths.source), before);
+  assert.deepEqual(readdirSync(join(root.path, "source")), ["source.sqlite"]);
+  assert.deepEqual(readdirSync(join(root.path, "backup")), []);
+  assert.deepEqual(readdirSync(join(root.path, "restore")), ["confirmed.json"]);
 });
 
 test("a manifest with the right count and a missing original ID fails without leaking the ID", () => {

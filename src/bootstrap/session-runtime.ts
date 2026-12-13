@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
+import { create_hyperliquid_market, type PublicMarketReader } from "../adapters/exchanges/hyperliquid/public-market.js";
+import { is_market_tool, market_tool } from "../contracts/market.js";
 import { market_facts } from "../contracts/facts.js";
 import type { CoreTrading, CoreWatchCommands, SubmissionOutcome } from "../contracts/protocols.js";
 import { SimulatorCapacityError, type create_simulator_sender } from "../adapters/exchanges/simulator/client.js";
@@ -16,6 +18,8 @@ import { DatabaseError, ignore_shutdown_cancellation, retry_database_while_busy 
 import { create_fact_reader, type FactSources } from "../tool_runtime/facts.js";
 import type { session_operations, SessionRequest } from "../tool_runtime/session.js";
 import type { BindingIdentity } from "../trading/bindings.js";
+import type { MarketWatchSource } from "../contracts/market-watch.js";
+import { get_market_watch_slot, read_market_watch_samples } from "../watch/market.js";
 import { acquire_core_lock, resolve_core_database } from "./core-lock.js";
 
 type Execution = { controller: AbortController; done: Promise<void> };
@@ -26,7 +30,8 @@ export type RecapBuilder = (claim: Parameters<typeof build_recap_result>[0], sig
 
 type Simulation = { sender: ReturnType<typeof create_simulator_sender>; fault: Submission["fault"]; fill_quantities?: [string, string] };
 
-export async function start_session_runtime(database: string, sources: FactSources = { accounts: [] }, simulation?: Simulation) {
+export async function start_session_runtime(database: string, sources: FactSources = { accounts: [] }, simulation?: Simulation,
+  public_market: PublicMarketReader = create_hyperliquid_market(false)) {
   const path = resolve_core_database(database);
   const lock = acquire_core_lock(path);
   const instance = randomUUID();
@@ -209,6 +214,10 @@ export async function start_session_runtime(database: string, sources: FactSourc
   const replay = create_mark_replay_reader();
   const { get_session_facts, refresh_market } = create_fact_reader(db, sources, run_binding_work, refresh_simulated_account);
   const market = sources.market;
+  const market_watch: MarketWatchSource | undefined = public_market.enabled ? {
+    get_candles: (args, signal) => public_market.read_market({ tool_name: "get_candles", args }, signal),
+    get_market_snapshot: (args, signal) => public_market.read_market({ tool_name: "get_market_snapshot", args }, signal),
+  } : undefined;
   async function sample_books(signal: AbortSignal) {
     while (!signal.aborted) {
       await retry_database_while_busy(async () => {
@@ -228,9 +237,12 @@ export async function start_session_runtime(database: string, sources: FactSourc
     get_session_access: (args: z.input<typeof session_operations.get_session_access.input>, signal: AbortSignal) =>
       db.execute("get_session_access", args, signal),
     async invoke_tool(args: z.input<typeof session_operations.register_session_tool.input>, signal: AbortSignal) {
-      await db.execute("register_session_tool", args, signal);
+      const saved = await db.execute("register_session_tool", args, signal);
+      if (saved) return saved;
+      const market_result = is_market_tool(args.request.tool_name)
+        ? await public_market.read_market(market_tool.parse(args.request), signal) : undefined;
       return with_session_entry(args.request.host.scope.session_ref,
-        () => db.execute("commit_session_tool", { ...args, simulate: !!simulation }, signal));
+        () => db.execute("commit_session_tool", { ...args, simulate: !!simulation, market_result }, signal));
     },
     run_binding_work,
     invalidate_watch_if_inapplicable,
@@ -250,6 +262,22 @@ export async function start_session_runtime(database: string, sources: FactSourc
     history: (session_ref: string, signal?: AbortSignal) => db.execute("get_session_history", session_ref, signal),
     history_page: (request: HistoryPageRequest, signal: AbortSignal) => db.execute("get_session_history_page", request, signal),
     sample_books,
+    sample_market_watches(signal: AbortSignal) {
+      return ignore_shutdown_cancellation(async () => {
+        while (!signal.aborted) {
+          const slot = get_market_watch_slot(Date.now());
+          const tickets = await retry_database_while_busy(() => db.execute("list_due_market_watches", { slot }, signal), signal);
+          if (tickets.length) {
+            const readings = await read_market_watch_samples(market_watch, tickets, slot, signal);
+            if (signal.aborted) return;
+            await retry_database_while_busy(() => db.execute("record_market_watch_samples", {
+              slot, tickets, readings, checked_at_ms: Date.now(),
+            }), signal);
+          }
+          await setTimeout(1000, undefined, { signal });
+        }
+      }, signal);
+    },
     run_episodes(signal: AbortSignal) {
       return ignore_shutdown_cancellation(async () => {
         while (!signal.aborted) {
@@ -287,7 +315,7 @@ export async function start_session_runtime(database: string, sources: FactSourc
             if (claim) await db.execute("commit_memory", claim);
           }
           for (const watch of await db.execute("list_pending_watches", undefined)) {
-            await db.execute("record_registration", { ...watch, now: Date.now(),
+            await db.execute("record_registration", { ...watch, now: Date.now(), market_watch: !!market_watch,
               ...(market && { market: { exchange: market.feed.exchange, network: market.network } }) });
           }
         }, signal);

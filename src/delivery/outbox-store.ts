@@ -9,7 +9,8 @@ import type { TelegramTarget } from "../contracts/protocols.js";
 import { failed_session_input, failed_session_input_ref } from "../runtime/session-queue.js";
 import { get_failed_text_notice, model_pause_notice } from "../runtime/session-text.js";
 import { define_operation } from "../store/db-operation.js";
-import { applicable, build_watch_list, current_follow_up } from "../watch/lifecycle.js";
+import { market_watch_reply } from "../contracts/watch.js";
+import { applicable, build_watch_list, current_follow_up, current_market_watch } from "../watch/lifecycle.js";
 import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
 
 export const outbox_operation = z.enum(["send", "pin", "edit", "unpin"]);
@@ -281,6 +282,21 @@ function has_committed_session_reply(db: DatabaseSync, message_ref: string, inpu
     .get(input_ref, message_ref, message_ref, message_ref);
 }
 
+function is_market_watch_reply_current(db: DatabaseSync, claim: z.infer<typeof claim_authorization>, input_ref: string) {
+  const origin = db.prepare(`SELECT owner.principal_json->>'id' user_id
+    FROM outbox_messages m JOIN conversation_scopes c ON c.id=m.scope_id AND c.kind='session'
+    JOIN trading_sessions s ON s.id=c.session_id AND s.status='active' AND s.route_json=m.target_snapshot_json
+    JOIN inbox_events owner ON owner.scope_id=c.id AND owner.seq=1 AND owner.source=? AND owner.kind='user_message'
+      AND owner.principal_json->>'kind'='user' AND owner.payload_json->'target'=m.target_snapshot_json
+    JOIN inbox_events e ON e.scope_id=c.id AND e.id=? AND e.payload_json->'target'=m.target_snapshot_json
+      AND e.processing_json->>'kind'='session' AND e.processing_json->>'message_ref'=m.id
+      AND e.processing_json->>'$.result.session_ref'=s.id
+    WHERE m.id=? AND m.operation='send' AND m.view_id IS NULL AND m.target_snapshot_json->>'$.topic.kind'='topic'
+      AND ${current_market_watch}`).get(claim.source, input_ref, claim.id);
+  return typeof origin?.user_id === "string" && claim.users.includes(origin.user_id)
+    && has_committed_session_reply(db, claim.id, input_ref) && is_session_reply_current(db, input_ref);
+}
+
 function is_telegram_session_reply_current(db: DatabaseSync, claim: z.infer<typeof claim_authorization>, input_ref: string,
   prefix: (typeof telegram_session_prefixes)[number]): boolean {
   const row = db.prepare(`SELECT e.kind input_kind,json_extract(e.principal_json,'$.id') user_id,
@@ -415,6 +431,7 @@ export const outbox_operations = {
       return typeof origin?.user_id === "string" && claim.users.includes(origin.user_id);
     }
     if (message.order_view === 1 || key.startsWith("order-tool:")) return is_order_message_current(db, claim);
+    if (key.startsWith(market_watch_reply)) return is_market_watch_reply_current(db, claim, key.slice(market_watch_reply.length));
     if (key.startsWith("follow:")) {
       const origin = db.prepare(`SELECT json_extract(owner.principal_json,'$.id') user_id
         FROM outbox_messages m JOIN conversation_scopes c ON c.id=m.scope_id

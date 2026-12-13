@@ -44,7 +44,8 @@ test("two same-name calls retain separate ToolCallRefs and one business effect t
   assert.equal(first.input.active_input_ref, original.event_ref);
   assert.deepEqual(first.input.visible_input_refs, [original.event_ref]);
   const request = JSON.parse(first.model.request_json);
-  assert.deepEqual(request.tools.map(({ name }: { name: string }) => name), ["get_health_status", tool_name]);
+  assert.deepEqual(request.tools.map(({ name }: { name: string }) => name),
+    ["get_candles", "get_market_snapshot", "get_health_status", tool_name]);
 
   const response_json = JSON.stringify({ role: "assistant", type: "message", id: "synthetic-reply", stop_reason: "tool_use",
     usage: { input_tokens: 10, output_tokens: 10 }, content: ["use-one", "use-two"].map(id => ({

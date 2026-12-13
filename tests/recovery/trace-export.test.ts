@@ -303,6 +303,48 @@ test("missing, malformed or unsafe grants and out-of-scope requests deny before 
   assert.deepEqual(readdirSync(join(root.path, "output")), []);
 });
 
+for (const generation of ["pre-market", "pre-sampling", "unknown"]) {
+  test(`authorized Trace checks the exact ${generation} backup without rewriting it`, () => {
+    using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-trace-legacy-"));
+    const paths = create_paths_for_tests(root.path);
+    writeFileSync(paths.backup, "", { flag: "wx", mode: 0o600 });
+    {
+      using db = new DatabaseSync(paths.backup);
+      const legacy = schema.replace(/,\n\s*'get_candles','get_market_snapshot'/, "");
+      assert.notEqual(legacy, schema);
+      db.exec(generation === "pre-market" ? legacy : schema);
+      db.exec("DROP TABLE market_watch_state");
+      db.exec("BEGIN IMMEDIATE");
+      seed_trace_for_tests(db);
+      db.exec("COMMIT");
+      if (generation === "unknown") db.exec("DROP TRIGGER tools_session_capabilities");
+      assert.equal(db.prepare("PRAGMA journal_mode = DELETE").get()?.journal_mode, "delete");
+    }
+    chmodSync(paths.backup, 0o400);
+    const original = readFileSync(paths.backup);
+    const args = trace_args_for_tests(paths);
+    authorize_trace_for_tests(paths, [other_session]);
+    reject_export_for_tests("unauthorized", args);
+    authorize_trace_for_tests(paths, [session]);
+    if (generation === "unknown") {
+      reject_export_for_tests("unsupported_database", args);
+      assert.deepEqual(readdirSync(join(root.path, "output")), []);
+    } else {
+      const result = run_cli_for_tests(args);
+      assert.equal(result.status, 0, result.stderr);
+      const json = readFileSync(paths.output, "utf8");
+      const { records } = trace.parse(JSON.parse(json));
+      assert.equal(records.filter(row => row.type === "session").length, 1);
+      assert.deepEqual(records.filter(row => row.type === "input").map(row => row.ordinal), [1, 2, 3]);
+      assert.ok(records.every(row => row.at < 9000));
+      for (const value of [session, other_session, ...Object.values(secret_content)]) assert.ok(!json.includes(value));
+      assert.equal(statSync(paths.output).mode & 0o777, 0o600);
+    }
+    assert.deepEqual(readFileSync(paths.backup), original);
+    assert.deepEqual(readdirSync(join(root.path, "backup")).sort(), ["authorization.json", "backup.sqlite"]);
+  });
+}
+
 test("only the exact granted standalone backup is eligible and unknown Sessions stay private", async () => {
   using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-trace-test-"));
   const paths = create_paths_for_tests(root.path);

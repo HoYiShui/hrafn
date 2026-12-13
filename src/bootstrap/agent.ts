@@ -6,6 +6,7 @@ import { create_messages_client } from "../adapters/llm/messages.js";
 import { advance_run, type ModelStep, type RunStepper } from "../agent/loop.js";
 import { session_access_response, session_receipt, session_request } from "../contracts/conversation.js";
 import { general_access_response, general_request, tool_receipt } from "../contracts/general.js";
+import { is_market_tool, market_tool, parse_market_result } from "../contracts/market.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { open_database, retry_database_while_busy, type Database } from "../store/db.js";
 import type { RoleConfig } from "./config.js";
@@ -27,13 +28,19 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
   }
   async function request_model(can_dispatch: () => boolean, claim: RunClaim, step: ModelStep) {
     if (step.model.provider !== "anthropic") throw new Error("Incompatible pending request");
+    if (claim.scope.kind === "session") {
+      const { access } = await get_core_access(claim);
+      if (!access.allowed || access.kind !== "session_access" || access.input_ref !== step.input.active_input_ref) {
+        throw new CoreAccessUnavailable("Session model input changed before dispatch");
+      }
+    }
     const outcome = await send(step.model.request_json, signal, can_dispatch, claim.scope.kind);
     if (outcome.kind === "reply") return outcome.reply;
     const retry = await db.execute("record_model_failure", { claim, model_call_ref: step.model_call_ref, status: outcome.kind });
     if (retry) throw new Error("Model request interrupted");
     return null;
   }
-  return async function authorize_step({ scope, run_ref, claim_generation }: RunClaim, timeout_ms = tool_timeout_ms) {
+  async function get_core_access({ scope, run_ref, claim_generation }: RunClaim, timeout_ms = tool_timeout_ms) {
     const response = await post_to_core(`/v1/${scope.kind}/access`, { scope, run_ref, claim_generation }, timeout_ms).catch((error: unknown) => {
       if (error instanceof TypeError) throw new CoreAccessUnavailable("Model access fetch failed", { cause: error });
       throw error;
@@ -48,6 +55,11 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
     if (access.run_ref !== run_ref || access.claim_generation !== claim_generation || !isDeepStrictEqual(access.scope, scope)) {
       throw new Error("Access does not match the Run claim");
     }
+    return { core_instance, access };
+  }
+  return async function authorize_step(claim: RunClaim, timeout_ms = tool_timeout_ms) {
+    const { scope, run_ref, claim_generation } = claim;
+    const { core_instance, access } = await get_core_access(claim, timeout_ms);
     const can_dispatch = () => is_core_instance_live(path, core_instance);
     if (!can_dispatch()) throw new CoreAccessUnavailable("Model access expired");
     const dispatch = request_model.bind(null, can_dispatch);
@@ -81,6 +93,10 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
           const receipt = (scope.kind === "session" ? session_receipt : tool_receipt).parse(await result.json());
           if (receipt.tool_call_ref !== call.tool_call_ref || receipt.tool_name !== call.tool_name) {
             throw new Error("Mismatched tool receipt");
+          }
+          if (is_market_tool(receipt.tool_name) && receipt.outcome.kind !== "rejected") {
+            const { value } = receipt.outcome.kind === "duplicate" ? receipt.outcome.result : receipt.outcome;
+            parse_market_result(market_tool.parse(request), value);
           }
           if (receipt.kind === "session_tool") {
             if (receipt.input_ref !== host.input_ref) throw new Error("Mismatched Session input");

@@ -196,14 +196,15 @@ test("recap details require the original current binding, read grant and source 
   }
   const read = (id: string, body = single) => json(path, id, body);
   const result = () => json(`/v1/results/first?scope=session:${session}`);
-  const model = () => build_session_context(seed, session, scope, randomUUID());
+  const active = z.uuid().parse(seed.prepare("SELECT id FROM inbox_events WHERE scope_id=? AND seq=1").get(scope)?.id);
+  const model = () => build_session_context(seed, session, scope, active);
   const by_revision = () => get_readable_record(seed, session, { record_ref, revision: 1 });
   const first = await read("first");
   const both = await json(path, "combined", combined);
   const model_request = JSON.stringify({ messages: [{ content: JSON.stringify({ context: model() }) }] });
   const tool_request = JSON.stringify({ messages: [{ content: JSON.stringify({ context: {} }) },
     { content: [{ type: "tool_result", content: JSON.stringify({ context_json: JSON.stringify(by_revision()) }) }] }] });
-  const cached_model_is_current = (request: string) => is_model_session_context_current(seed, session, request);
+  const cached_model_is_current = (request: string) => is_model_session_context_current(seed, session, active, request);
   assert.ok(cached_model_is_current(model_request) && cached_model_is_current(tool_request));
   for (const value of [first, both, await read("first"), await result(), await json(path), await json(`${path}?limit=100`), model(), by_revision()]) {
     assert.ok(JSON.stringify(value).includes(price));

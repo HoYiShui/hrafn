@@ -63,6 +63,8 @@ chat09b result --scope "session:$sid" --request-id demo-ask-09b
 
 模型可引用本 Session 的系统版本、观察、证据、历史讨论和 Memory。核对来源时，用 `chat09b session "$sid"` 查看 `context.records` 和 `context.links`，对照 `record_ref` 和 `revision`。[Session 工具](../src/tool_runtime/README.md)只把当前输入记为未核实证据，可根据可读记录新增 Memory。有已确认系统版本时可申请一次定时复查，取消普通观察须核对修订号。
 
+模型只读取同一发送者在原渠道和原 Session 更早留下的待澄清原文、追问和引用。Telegram 输入还须匹配原 Topic。固定提醒和行情观察的 Watch 输入没有用户身份，模型收到的澄清列表为空。续跑和读取已保存的工具结果时，core 按原活动输入重新核对澄清来源。待澄清输入仍按原规则阻止确认。
+
 core 重新检查 Watch 的适用性。Watch 保留触发来源，不重复发送固定提醒，不能冒充用户、关闭澄清或批准操作。系统和绑定仍走[结构化确认](SESSION_BINDINGS.md#分别确认系统和绑定)。阶段 10 允许对话工具呈现订单提案并记录当前用户的明确选择。批准止于登记待办。[提案与独立批准](ORDER_PROPOSALS.md)
 
 ## 09b 验证记录
