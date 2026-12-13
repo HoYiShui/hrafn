@@ -483,6 +483,7 @@ const replays = [
   ], timeout_ms: 30_000 },
   { name: "simulated-execution", suite: "tests/scenarios/simulated-execution.test.ts", fixtures: simulator_fixtures, expected: [
     "recover lost submission replies with core stopped and check no resend across restarts",
+    "a second market waits for the first receipt and resumes after manual review is requested",
     "requires separate simulator capabilities and leaves execution disabled without a sender",
     "unbind an in-flight sender and reconcile late acceptance to its original Session and binding",
     "reconcile partial_fill without replacing the parent order",
