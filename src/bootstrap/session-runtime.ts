@@ -12,7 +12,7 @@ import type { read_grant_confirmation } from "../contracts/account-read.js";
 import { demo_account } from "../contracts/session.js";
 import type { z } from "zod";
 import { connect_database } from "../store/db-client.js";
-import { DatabaseError, retry_database_while_busy } from "../store/db.js";
+import { DatabaseError, ignore_shutdown_cancellation, retry_database_while_busy } from "../store/db.js";
 import { create_fact_reader, type FactSources } from "../tool_runtime/facts.js";
 import type { session_operations, SessionRequest } from "../tool_runtime/session.js";
 import type { BindingIdentity } from "../trading/bindings.js";
@@ -250,29 +250,31 @@ export async function start_session_runtime(database: string, sources: FactSourc
     history: (session_ref: string, signal?: AbortSignal) => db.execute("get_session_history", session_ref, signal),
     history_page: (request: HistoryPageRequest, signal: AbortSignal) => db.execute("get_session_history_page", request, signal),
     sample_books,
-    async run_episodes(signal: AbortSignal) {
-      while (!signal.aborted) {
-        await retry_database_while_busy(async () => {
-          if (await db.execute("has_episode_work", Date.now(), signal)) {
-            await db.execute("advance_episodes", undefined, signal);
-          }
-        }, signal);
-        await setTimeout(100, undefined, { signal });
-      }
+    run_episodes(signal: AbortSignal) {
+      return ignore_shutdown_cancellation(async () => {
+        while (!signal.aborted) {
+          await retry_database_while_busy(async () => {
+            if (await db.execute("has_episode_work", Date.now(), signal)) {
+              await db.execute("advance_episodes", undefined, signal);
+            }
+          }, signal);
+          await setTimeout(100, undefined, { signal });
+        }
+      }, signal);
     },
     async run_recaps(signal: AbortSignal, build: RecapBuilder = build_recap_result) {
       while (!signal.aborted) {
-        const claim = await retry_database_while_busy(async () => {
-          if (await db.execute("has_recap_work", Date.now(), signal)) {
-            return db.execute("claim_recap_work", instance, signal);
-          }
-        }, signal);
-        if (!claim) {
+        const request = await ignore_shutdown_cancellation(async () => {
+          const claim = await retry_database_while_busy(async () => {
+            if (await db.execute("has_recap_work", Date.now(), signal)) {
+              return db.execute("claim_recap_work", instance, signal);
+            }
+          }, signal);
+          if (claim) return build(claim, signal);
           await setTimeout(100, undefined, { signal });
-          continue;
-        }
-        const request = await build(claim, signal);
-        await retry_database_while_busy(() => db.execute("submit_background_result", { owner: instance, request }, signal), signal);
+        }, signal);
+        if (request === undefined) continue;
+        await retry_database_while_busy(() => db.execute("submit_background_result", { owner: instance, request }), signal);
       }
     },
     async run_watches(signal: AbortSignal) {
