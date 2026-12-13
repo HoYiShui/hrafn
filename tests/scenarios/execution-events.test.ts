@@ -6,6 +6,8 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
+import { connect_database } from "../../src/store/db-client.js";
+import type { reconciliation_operations } from "../../src/trading/reconciliation.js";
 import { create_core_fixture_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { create_reader_for_tests, create_simulator_for_tests } from "./simulator/fixture.js";
 import type { Event } from "./simulator/protocol.js";
@@ -115,16 +117,19 @@ test("standalone reconciler discovers a filled order through events after the si
   });
   assert.equal((await f.reader.get_history(f.ref)).kind, "unknown");
   assert.deepEqual(await f.reader.list_events(f.ref), []);
-  start_reconciler_for_tests(t, f.path, access);
+  const run = start_reconciler_for_tests(t, f.path, access);
   await wait_for_for_tests(() => f.job.get()?.status === "queued" && f.job.get()?.claim_generation === 1);
   assert.equal(f.attempt.get()?.status, "response_lost");
   assert.equal(f.order.get(), undefined);
   assert.deepEqual(f.fills.all(), []);
   await f.simulator.release(f.ref);
   await wait_for_for_tests(() => f.job.get()?.status === "succeeded");
+  await run.stop();
   assert.ok(access.requests.includes("GET /events"));
   assert.ok(access.requests.every(request => request === "GET /history" || request === "GET /events"));
   assert.deepEqual({ ...f.order.get() }, { status: "filled", filled_quantity: "0.01", revision: 1 });
+  assert.equal(f.db.prepare(`SELECT c.source FROM orders o JOIN context_records c ON c.id=o.last_observation_id`).get()?.source,
+    "simulator:order_event");
   assert.equal(f.attempt.get()?.status, "succeeded");
   const venue = await f.simulator.inspect();
   assert.equal(venue.receipts.length, 1);
@@ -152,15 +157,17 @@ test("merge a fill before its snapshot across restart and add a late fill after 
   await wait_for_for_tests(() => f.job.get()?.status === "queued" && f.job.get()?.claim_generation === 1);
   assert.deepEqual(f.fills.all(), []);
   assert.equal(f.order.get()?.status, "unknown");
+  assert.equal(f.db.prepare("SELECT count(*) AS n FROM context_records WHERE source='simulator:fill_event'").get()?.n, 1);
   await first_run.stop();
   delivery = [cancelled, old, cancelled];
-  start_reconciler_for_tests(t, f.path, access);
+  const resumed = start_reconciler_for_tests(t, f.path, access);
   await wait_for_for_tests(() => f.order.get()?.status === "cancelled" && f.job.get()?.status === "queued");
   const terminal = f.order.get();
   assert.equal(terminal?.filled_quantity, cancelled.order.cumulative_filled);
   assert.deepEqual(f.fills.all().map(row => ({ ...row })), [{ exchange_fill_id: first.fill.fill_id, quantity: first.fill.quantity }]);
   delivery = [late, old, late];
   await wait_for_for_tests(() => f.job.get()?.status === "succeeded");
+  await resumed.stop();
   assert.deepEqual(f.order.get(), terminal);
   assert.deepEqual(f.fills.all().map(row => ({ ...row })), [first.fill, late.fill]
     .sort((a, b) => a.fill_id.localeCompare(b.fill_id)).map(fill => ({ exchange_fill_id: fill.fill_id, quantity: fill.quantity })));
@@ -176,14 +183,59 @@ test("history settles the order when events are empty or unsupported", { timeout
     else if (supported) reply(res, []);
     else res.writeHead(404).end();
   });
-  start_reconciler_for_tests(t, f.path, access);
+  const run = start_reconciler_for_tests(t, f.path, access);
   await wait_for_for_tests(() => f.order.get()?.status === "partially_filled");
   assert.ok(access.requests.includes("GET /events"));
   supported = false;
   await f.simulator.cancel_remaining(f.ref);
   await wait_for_for_tests(() => f.job.get()?.status === "succeeded");
+  await run.stop();
   assert.equal(f.order.get()?.status, "cancelled");
   assert.equal(f.fills.all().length, 2);
+  assert_no_resend(f);
+});
+
+test("the restricted Worker validates identity and shares one fill ledger across history and events", { timeout: 20_000 }, async t => {
+  const f = await submit_for_tests(t, "partial_fill");
+  const partial = await f.reader.get_history(f.ref);
+  assert.equal(partial.kind, "found");
+  const events = await f.reader.list_events(f.ref);
+  const old = events.find(event => event.kind === "order_snapshot" && event.order.status === "open");
+  const early = events.find(event => event.kind === "fill" && event.fill.fill_id === partial.fills[0]?.fill_id);
+  const overlapping = events.find(event => event.kind === "fill" && event.fill.fill_id === partial.fills[1]?.fill_id);
+  assert.ok(old?.kind === "order_snapshot" && early?.kind === "fill" && overlapping?.kind === "fill");
+  const worker = new URL("../../src/bootstrap/reconcile-worker.ts", import.meta.url);
+  const db = await connect_database<typeof reconciliation_operations>(worker, f.path, {});
+  t.after(() => db.close());
+  const owner = randomUUID();
+  let now = Date.now();
+  async function apply(history: typeof partial, events: Event[]) {
+    const claim = await db.execute("claim_reconciliation", { owner, now });
+    assert.ok(claim);
+    await db.execute("apply_reconciliation", { attempt_ref: claim.attempt_ref, generation: claim.generation,
+      owner, now, history, events: { observed_at_ms: now, events } });
+    const due = f.db.prepare("SELECT available_at FROM jobs WHERE kind='reconcile_order'").get()?.available_at;
+    now = z.int().parse(due);
+  }
+
+  await apply(partial, [{ ...early, client_order_id: "synthetic-other-order" }]);
+  assert.match(String(f.job.get()?.error_json), /order_identity_conflict/);
+  assert.deepEqual({ ...f.db.prepare("SELECT content_json FROM context_records WHERE source='simulator:manual_review'").get() },
+    { content_json: '{"reason":"order_identity_conflict"}' });
+  assert.equal(f.order.get()?.status, "unknown");
+  assert.deepEqual(f.fills.all(), []);
+  await apply({ ...partial, order: old.order, fills: [] }, [early, early]);
+  assert.equal(f.order.get()?.status, "open");
+  assert.deepEqual(f.fills.all(), []);
+  await f.simulator.cancel_remaining(f.ref);
+  const final = await f.reader.get_history(f.ref);
+  assert.equal(final.kind, "found");
+  now = Math.max(now, final.observed_at_ms);
+  await apply({ ...final, fills: [overlapping.fill] }, [overlapping, old, overlapping]);
+  assert.equal(f.job.get()?.status, "succeeded");
+  assert.equal(f.order.get()?.status, "cancelled");
+  assert.equal(f.order.get()?.filled_quantity, final.order.cumulative_filled);
+  assert.deepEqual(f.fills.all().map(row => ({ ...row })), final.fills.map(fill => ({ exchange_fill_id: fill.fill_id, quantity: fill.quantity })));
   assert_no_resend(f);
 });
 

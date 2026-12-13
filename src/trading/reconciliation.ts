@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { history, submission, type History, type SubmissionResult } from "../adapters/exchanges/simulator/protocol.js";
+import {
+  event_batch, fill_event, found_history, has_event_order_ref, history, published_order_snapshot, submission,
+  type EventBatch, type History, type SubmissionResult,
+} from "../adapters/exchanges/simulator/protocol.js";
 import { Finance } from "../adapters/exchanges/wire.js";
 import { demo_account } from "../contracts/session.js";
 import { define_operation } from "../store/db-operation.js";
@@ -13,7 +16,7 @@ const follow_up_ms = 1_000;
 const maximum_backoff_ms = 60_000;
 const instant = z.int().min(0).max(Number.MAX_SAFE_INTEGER - maximum_backoff_ms);
 const owner_args = z.strictObject({ owner: z.string().min(1), now: instant });
-const apply_args = owner_args.extend({ attempt_ref: z.uuid(), generation: z.int().positive(), history });
+const apply_args = owner_args.extend({ attempt_ref: z.uuid(), generation: z.int().positive(), history, events: event_batch.optional() });
 const attempt_row = z.object({
   attempt_ref: z.uuid(), account_id: demo_account, session_id: z.string(), binding_id: z.string(),
   binding_generation: z.int().positive(), client_order_id: z.string(), request_json: z.string(),
@@ -32,8 +35,10 @@ const fill_row = z.object({
 type Attempt = z.infer<typeof attempt_row>;
 type Job = z.infer<typeof job_row>;
 type NativeOrder = z.infer<typeof order_row>;
-type Found = Extract<History, { kind: "found" }>;
+type Found = z.infer<typeof found_history>;
+type Snapshot = Found | z.infer<typeof published_order_snapshot>;
 type Fill = Found["fills"][number];
+type FillEvent = z.infer<typeof fill_event>;
 type ReviewReason = "history_unknown" | "order_identity_conflict" | "fill_identity_conflict" | "order_snapshot_conflict"
   | "fill_history_incomplete" | "read_authorization_unavailable";
 
@@ -230,21 +235,19 @@ function is_same_fill(previous: Pick<Fill, "quantity" | "price"> & { executed_at
     && new Finance(previous.price).eq(fill.price);
 }
 
-function get_fill_merge(db: DatabaseSync, attempt: Attempt, native: NativeOrder | null, snapshot: Found) {
+function get_fill_merge(db: DatabaseSync, attempt: Attempt, native: NativeOrder | null, candidates: Fill[]) {
   const unique = new Map<string, Fill>();
   const find_fill = db.prepare(`SELECT order_id,origin_session_id,price,quantity,executed_at FROM fills
     WHERE account_id=? AND exchange_namespace=? AND exchange_fill_id=?`);
-  let cumulative = new Finance(0);
   let total = new Finance(0);
   const additions: Fill[] = [];
-  for (const fill of snapshot.fills) {
+  for (const fill of candidates) {
     const duplicate = unique.get(fill.fill_id);
     if (duplicate) {
       if (!is_same_fill(duplicate, fill)) return { kind: "conflict", reason: "fill_identity_conflict" } as const;
       continue;
     }
     unique.set(fill.fill_id, fill);
-    cumulative = cumulative.plus(fill.quantity);
     const row = find_fill.get(attempt.account_id, namespace, fill.fill_id);
     if (!row) {
       additions.push(fill);
@@ -263,15 +266,13 @@ function get_fill_merge(db: DatabaseSync, attempt: Attempt, native: NativeOrder 
       total = total.plus(z.string().parse(quantity));
     }
   }
-  if (cumulative.gt(snapshot.order.cumulative_filled)) return { kind: "conflict", reason: "order_snapshot_conflict" } as const;
   return { kind: "merge", additions, total } as const;
 }
 
-function get_previous_history(order: NativeOrder | null): Found | null {
-  if (order?.source !== "simulator:history") return null;
-  const previous = history.parse(JSON.parse(order.content_json));
-  if (previous.kind !== "found") throw new Error("Order observation has no simulator order");
-  return previous;
+function get_previous_snapshot(order: NativeOrder | null): Snapshot | null {
+  if (order?.source === "simulator:history") return found_history.parse(JSON.parse(order.content_json));
+  if (order?.source === "simulator:order_event") return published_order_snapshot.parse(JSON.parse(order.content_json));
+  return null;
 }
 
 function is_terminal_order(status: Found["order"]["status"]): boolean {
@@ -285,77 +286,178 @@ function can_advance_order(previous: Found["order"], next: Found["order"]): bool
     && (previous.protection !== "failed" || next.protection === "failed");
 }
 
-function get_snapshot_merge(attempt: Attempt, prior: Found | null, next: Found): "advance" | "keep" | "conflict" {
-  const order = next.order;
-  const request = submission.safeParse(JSON.parse(attempt.request_json));
+function is_valid_snapshot(request: z.infer<typeof submission>, snapshot: Snapshot): boolean {
+  const { order, observed_at_ms } = snapshot;
   const cumulative = new Finance(order.cumulative_filled);
   const remaining = new Finance(order.remaining_quantity);
   const quantity = new Finance(order.quantity);
-  if (!request.success || order.client_order_id !== attempt.client_order_id || order.account_id !== `sim-${attempt.account_id}`
-      || request.data.account_id !== order.account_id || request.data.client_order_id !== order.client_order_id
-      || !quantity.eq(request.data.quantity) || order.accepted_at_ms > next.visible_at_ms || next.visible_at_ms > next.observed_at_ms
-      || cumulative.gt(quantity) || remaining.gt(quantity)
-      || (!is_terminal_order(order.status) && !cumulative.plus(remaining).eq(quantity))
-      || (is_terminal_order(order.status) && !remaining.isZero())
-      || (order.status === "filled" && !quantity.eq(cumulative)) || (order.status === "cancelled" && cumulative.eq(quantity))
-      || (order.status === "open" && !cumulative.isZero())
-      || (order.status === "partially_filled" && (cumulative.isZero() || remaining.isZero()))
-      || next.fills.some(fill => !fill.fill_id || !new Finance(fill.price).gt(0) || fill.executed_at_ms < order.accepted_at_ms
-        || fill.executed_at_ms > next.observed_at_ms)) return "conflict";
+  const terminal = is_terminal_order(order.status);
+  const visible_at_ms = "visible_at_ms" in snapshot ? snapshot.visible_at_ms : observed_at_ms;
+  return order.client_order_id === request.client_order_id && order.account_id === request.account_id
+    && quantity.eq(request.quantity) && order.accepted_at_ms <= visible_at_ms && visible_at_ms <= observed_at_ms
+    && cumulative.lte(quantity) && remaining.lte(quantity)
+    && (terminal ? remaining.isZero() : cumulative.plus(remaining).eq(quantity))
+    && (order.status !== "filled" || quantity.eq(cumulative)) && (order.status !== "cancelled" || cumulative.lt(quantity))
+    && (order.status !== "open" || cumulative.isZero())
+    && (order.status !== "partially_filled" || (!cumulative.isZero() && !remaining.isZero()));
+}
+
+function get_snapshot_merge(prior: Snapshot | null, next: Snapshot): "advance" | "keep" | "conflict" {
   if (!prior) return "advance";
   const previous = prior.order;
+  const { order } = next;
   if (previous.accepted_at_ms !== order.accepted_at_ms) return "conflict";
-  const same = cumulative.eq(previous.cumulative_filled) && remaining.eq(previous.remaining_quantity)
+  const same = new Finance(order.cumulative_filled).eq(previous.cumulative_filled)
+    && new Finance(order.remaining_quantity).eq(previous.remaining_quantity)
     && order.status === previous.status && order.protection === previous.protection;
   if (same) return "keep";
-  if (next.observed_at_ms >= prior.observed_at_ms && can_advance_order(previous, order)) return "advance";
-  if (next.observed_at_ms <= prior.observed_at_ms && can_advance_order(order, previous)) return "keep";
+  if ("revision" in next && "revision" in prior) {
+    if (next.revision > prior.revision && can_advance_order(previous, order)) return "advance";
+    if (next.revision < prior.revision && can_advance_order(order, previous)) return "keep";
+  } else {
+    // Delivery time orders history reads. An event replay can include any older revision.
+    const ordered = "visible_at_ms" in next && "visible_at_ms" in prior;
+    if ((!ordered || next.observed_at_ms >= prior.observed_at_ms) && can_advance_order(previous, order)) return "advance";
+    if ((!ordered || next.observed_at_ms <= prior.observed_at_ms) && can_advance_order(order, previous)) return "keep";
+  }
   return "conflict";
 }
 
+function get_event_snapshot(request: z.infer<typeof submission>, batch: EventBatch | undefined) {
+  let latest: z.infer<typeof published_order_snapshot> | null = null;
+  if (!batch) return { kind: "snapshot", latest } as const;
+  const snapshots = batch.events.filter(event => event.kind === "order_snapshot").sort((a, b) => a.revision - b.revision);
+  for (const { revision, order } of snapshots) {
+    const next = { kind: "found", revision, order, observed_at_ms: batch.observed_at_ms } satisfies Snapshot;
+    if (!is_valid_snapshot(request, next) || get_snapshot_merge(latest, next) === "conflict") {
+      return { kind: "conflict" } as const;
+    }
+    latest = next;
+  }
+  return { kind: "snapshot", latest } as const;
+}
+
+function list_buffered_fills(db: DatabaseSync, attempt: Attempt, order_id: number): FillEvent[] {
+  return db.prepare(`SELECT content_json FROM context_records WHERE kind='observation' AND source='simulator:fill_event'
+    AND session_id=? AND account_id=? AND json_extract(scope_json,'$.attempt_ref')=? AND json_extract(content_json,'$.order_id')=?`)
+    .all(attempt.session_id, attempt.account_id, attempt.attempt_ref, order_id)
+    .map(row => fill_event.parse(JSON.parse(z.string().parse(row.content_json))));
+}
+
+function has_valid_fills(fills: Fill[], observed_at_ms: number, accepted_at_ms = 0): boolean {
+  return fills.every(fill => fill.fill_id && fill.executed_at_ms >= accepted_at_ms && fill.executed_at_ms <= observed_at_ms);
+}
+
 function apply_reconciliation(db: DatabaseSync, args: z.infer<typeof apply_args>): null {
-  const { owner, now, attempt_ref, generation, history: feedback } = args;
+  const { owner, now, attempt_ref, generation, history: feedback, events } = args;
   const row = db.prepare(`${jobs} AND a.id=? AND j.created_at<=? AND j.status='running' AND j.lease_owner=?
     AND j.claim_generation=? AND j.lease_expires_at>? AND j.lease_expires_at<=?`).get(attempt_ref, now, owner, generation, now, now + lease_ms);
   if (!row) return null;
   const job = job_row.parse(row);
   if (!has_demo_account(db, job.account_id)) defer_reconciliation(db, job, now, "read_authorization_unavailable");
-  else if (feedback.kind === "unknown") defer_reconciliation(db, job, now, "history_unknown", feedback);
-  else merge_order_history(db, job, now, feedback);
+  else merge_order_feedback(db, job, now, feedback, events);
   return null;
 }
 
-function merge_order_history(db: DatabaseSync, job: Job, now: number, feedback: Found): void {
-  const native_id = String(feedback.order.order_id);
-  const native = get_native_order(db, job, native_id);
-  if (native.kind === "conflict") return defer_reconciliation(db, job, now, "order_identity_conflict", feedback);
-  const prior = get_previous_history(native.value);
-  const snapshot = get_snapshot_merge(job, prior, feedback);
-  if (snapshot === "conflict") return defer_reconciliation(db, job, now, "order_snapshot_conflict", feedback);
-  const fills = get_fill_merge(db, job, native.value, feedback);
-  if (fills.kind === "conflict") return defer_reconciliation(db, job, now, fills.reason, feedback);
-  const state = snapshot === "keep" && prior ? prior.order : feedback.order;
-  if (fills.total.gt(state.cumulative_filled)) return defer_reconciliation(db, job, now, "order_snapshot_conflict", feedback);
+function merge_order_feedback(db: DatabaseSync, job: Job, now: number, feedback: History, batch?: EventBatch): void {
+  const from_history = feedback.kind === "found" ? feedback : null;
+  const first_event = batch?.events[0];
+  const native_id = from_history?.order.order_id ?? first_event?.order_id;
+  if (native_id === undefined) return defer_reconciliation(db, job, now, "history_unknown", feedback);
+  const ref = { account_id: `sim-${job.account_id}`, client_order_id: job.client_order_id };
+  const request = submission.safeParse(JSON.parse(job.request_json));
+  if (!request.success || request.data.account_id !== ref.account_id || request.data.client_order_id !== ref.client_order_id
+      || (from_history && (from_history.order.account_id !== ref.account_id || from_history.order.client_order_id !== ref.client_order_id))
+      || (first_event && first_event.order_id !== native_id) || (batch && !has_event_order_ref(ref, batch.events))) {
+    return defer_reconciliation(db, job, now, "order_identity_conflict");
+  }
+  const native = get_native_order(db, job, String(native_id));
+  if (native.kind === "conflict") return defer_reconciliation(db, job, now, "order_identity_conflict");
+  const evidence = first_event ? { history: feedback, events: batch } : feedback;
+  const prior = get_previous_snapshot(native.value);
+  const published = get_event_snapshot(request.data, batch);
+  if (published.kind === "conflict" || (from_history && !is_valid_snapshot(request.data, from_history))) {
+    return defer_reconciliation(db, job, now, "order_snapshot_conflict", evidence);
+  }
 
-  if (snapshot === "advance" || fills.additions.length > 0) {
-    const evidence_id = record_feedback(db, job, "observation", "simulator:history", feedback, now, feedback.observed_at_ms);
-    const order_id = record_native_order(db, job, native.value, native_id, evidence_id, now,
-      snapshot === "advance" ? state : undefined);
+  let snapshot = prior;
+  for (const candidate of [from_history, published.latest]) {
+    if (!candidate) continue;
+    const merge = get_snapshot_merge(snapshot, candidate);
+    if (merge === "conflict") return defer_reconciliation(db, job, now, "order_snapshot_conflict", evidence);
+    if (merge === "advance") snapshot = candidate;
+  }
+
+  const history_fills = from_history?.fills ?? [];
+  const history_by_id = new Map(history_fills.map(fill => [fill.fill_id, fill]));
+  const observed_fills = batch?.events.filter(event => event.kind === "fill") ?? [];
+  const buffered_fills = list_buffered_fills(db, job, native_id);
+  const event_fills = [...buffered_fills, ...observed_fills].map(event => event.fill);
+  const observed_at_ms = Math.max(feedback.observed_at_ms, batch?.observed_at_ms ?? 0);
+  const accepted_at_ms = snapshot?.order.accepted_at_ms;
+  if (!has_valid_fills(history_fills, feedback.observed_at_ms, accepted_at_ms)
+      || (batch && !has_valid_fills(observed_fills.map(event => event.fill), batch.observed_at_ms, accepted_at_ms))
+      || event_fills.some(fill => accepted_at_ms !== undefined && fill.executed_at_ms < accepted_at_ms)) {
+    return defer_reconciliation(db, job, now, "order_snapshot_conflict", evidence);
+  }
+  let fills = get_fill_merge(db, job, native.value, [...history_fills, ...event_fills]);
+  if (fills.kind === "conflict") return defer_reconciliation(db, job, now, fills.reason, evidence);
+  const history_total = [...history_by_id.values()].reduce((total, fill) => total.plus(fill.quantity), new Finance(0));
+  if ((from_history && history_total.gt(from_history.order.cumulative_filled)) || fills.total.gt(request.data.quantity)) {
+    return defer_reconciliation(db, job, now, "order_snapshot_conflict", evidence);
+  }
+
+  const waiting_for_snapshot = !snapshot || fills.total.gt(snapshot.order.cumulative_filled);
+  if (waiting_for_snapshot) {
+    if (snapshot && is_terminal_order(snapshot.order.status)) {
+      return defer_reconciliation(db, job, now, "order_snapshot_conflict", evidence);
+    }
+    const confirmed = get_fill_merge(db, job, native.value, history_fills);
+    if (confirmed.kind === "conflict") return defer_reconciliation(db, job, now, confirmed.reason, evidence);
+    if (snapshot && confirmed.total.gt(snapshot.order.cumulative_filled)) {
+      return defer_reconciliation(db, job, now, "order_snapshot_conflict", evidence);
+    }
+    // A fill can lead the order snapshot across polls and restarts. Keep the evidence until it can be attributed.
+    const unconfirmed = new Set(fills.additions.map(fill => fill.fill_id));
+    for (const { fill } of buffered_fills) unconfirmed.delete(fill.fill_id);
+    for (const fill of confirmed.additions) unconfirmed.delete(fill.fill_id);
+    for (const event of observed_fills) {
+      if (unconfirmed.delete(event.fill.fill_id)) record_feedback(db, job, "observation", "simulator:fill_event", event, now, observed_at_ms);
+    }
+    fills = confirmed;
+  }
+  if (!snapshot) return defer_reconciliation(db, job, now, "history_unknown", feedback);
+
+  const advanced = snapshot !== prior;
+  const state = snapshot.order;
+  const snapshot_id = advanced ? record_feedback(db, job, "observation",
+    "revision" in snapshot ? "simulator:order_event" : "simulator:history", snapshot, now, snapshot.observed_at_ms) : null;
+  const order_id = snapshot_id === null ? native.value?.id : record_native_order(db, job, native.value, String(native_id), snapshot_id, now, state);
+  if (order_id === undefined) throw new Error("Reconciled snapshot has no order");
+  if (snapshot_id !== null) mark_submission_accepted(db, job, snapshot_id, now);
+
+  if (fills.additions.length > 0) {
+    const fills_from_history = from_history && fills.additions.every(fill => history_by_id.has(fill.fill_id));
+    const shared_observation = fills_from_history && snapshot === from_history ? snapshot_id : null;
+    const fill_observation = shared_observation ?? (fills_from_history
+      ? record_feedback(db, job, "observation", "simulator:history", from_history, now, from_history.observed_at_ms)
+      : record_feedback(db, job, "observation", "simulator:fill_events", { order_id: native_id, fills: fills.additions }, now, observed_at_ms));
     const insert = db.prepare(`INSERT INTO fills (id,account_id,exchange_namespace,exchange_fill_id,order_id,origin_session_id,
       attribution_source,price,quantity,observation_id,executed_at,recorded_at) VALUES (?,?,?,?,?,?,'submission',?,?,?,?,?)`);
     for (const fill of fills.additions) {
       insert.run(randomUUID(), job.account_id, namespace, fill.fill_id, order_id, job.session_id,
-        fill.price, fill.quantity, evidence_id, fill.executed_at_ms, now);
+        fill.price, fill.quantity, fill_observation, fill.executed_at_ms, now);
     }
-    mark_submission_accepted(db, job, evidence_id, now);
   }
   const preview = `${state.status}，累计成交 ${state.cumulative_filled}，余量 ${state.remaining_quantity}。`;
   if (state.protection === "failed") enqueue_notice(db, job, "protection_failed", `保护不足。${preview}`, now);
-  if (snapshot === "advance" && (!prior || prior.order.status !== state.status
+  if (advanced && (!prior || prior.order.status !== state.status
       || !new Finance(state.cumulative_filled).eq(prior.order.cumulative_filled))) {
     enqueue_notice(db, job, `${state.status}:${new Finance(state.cumulative_filled).toFixed()}`, `核对结果 ${preview}`, now);
   }
-  if (!fills.total.eq(state.cumulative_filled)) return defer_reconciliation(db, job, now, "fill_history_incomplete", feedback);
+  if (waiting_for_snapshot || !fills.total.eq(state.cumulative_filled)) {
+    return defer_reconciliation(db, job, now, "fill_history_incomplete", evidence);
+  }
   finish_reconciliation_claim(db, job, now, { kind: is_terminal_order(state.status) ? "complete" : "poll" });
 }
 

@@ -103,10 +103,27 @@ export const submission_rejection = z.strictObject({
 export const submission_result = z.union([submission_reply, submission_rejection, z.strictObject({ kind: z.literal("unknown") })]);
 export type SubmissionResult = z.infer<typeof submission_result>;
 
+const order_observation = z.strictObject({ kind: z.literal("found"), observed_at_ms: timestamp, order });
+export const found_history = order_observation.extend({ visible_at_ms: timestamp, fills: z.array(fill) });
 export const history = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("unknown"), observed_at_ms: timestamp }),
-  z.strictObject({
-    kind: z.literal("found"), observed_at_ms: timestamp, visible_at_ms: timestamp, order, fills: z.array(fill),
-  }),
+  found_history,
 ]);
 export type History = z.infer<typeof history>;
+
+const event_ref = order_ref.extend({ event_id: z.string().min(1), order_id: id });
+export const published_order_snapshot = order_observation.extend({ revision: id });
+export const fill_event = event_ref.extend({ kind: z.literal("fill"), fill });
+const order_events = z.array(z.discriminatedUnion("kind", [
+  event_ref.extend({ kind: z.literal("order_snapshot"), revision: id, order }),
+  fill_event,
+]));
+export const event_batch = z.strictObject({ observed_at_ms: timestamp, events: order_events });
+export type EventBatch = z.infer<typeof event_batch>;
+
+export function has_event_order_ref(ref: SimOrderRef, events: EventBatch["events"]): boolean {
+  const order_id = events[0]?.order_id;
+  return events.every(event => event.account_id === ref.account_id && event.client_order_id === ref.client_order_id
+    && event.order_id === order_id && (event.kind === "fill" || (event.order.order_id === order_id
+      && event.order.account_id === ref.account_id && event.order.client_order_id === ref.client_order_id)));
+}

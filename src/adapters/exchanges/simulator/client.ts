@@ -1,6 +1,7 @@
 import { request } from "node:http";
 import {
-  history, order_ref, simulator_account, simulator_account_id, simulator_host, simulator_port, simulator_token,
+  event_batch, has_event_order_ref, history, order_ref, simulator_account, simulator_account_id, simulator_host, simulator_port,
+  simulator_token,
   submission, submission_capacity_error_body, submission_rejection, submission_reply, type SimOrderRef, type Submission,
 } from "./protocol.js";
 
@@ -104,6 +105,16 @@ export function create_simulator_reader(access: SimulatorAccess) {
         throw new Error("Simulator response has an unexpected order reference");
       }
       return result;
+    },
+    async list_events(ref: SimOrderRef, signal?: AbortSignal) {
+      const requested = order_ref.parse(ref);
+      const query = new URLSearchParams(requested);
+      const result = await request_json(endpoint, `/events?${query}`, signal);
+      const batch = event_batch.parse({ observed_at_ms: Date.now(), events: result });
+      if (!has_event_order_ref(requested, batch.events)) {
+        throw new Error("Simulator events have an unexpected order reference");
+      }
+      return batch;
     },
   };
 }

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
 import { create_simulator_reader, SimulatorHttpError } from "../adapters/exchanges/simulator/client.js";
-import type { History } from "../adapters/exchanges/simulator/protocol.js";
+import type { EventBatch, History, SimOrderRef } from "../adapters/exchanges/simulator/protocol.js";
 import { connect_database, type DatabaseClient } from "../store/db-client.js";
 import { retry_database_while_busy } from "../store/db.js";
 import type { reconciliation_operations } from "../trading/reconciliation.js";
@@ -10,6 +10,20 @@ import { resolve_core_database } from "./core-lock.js";
 
 type ReconcileDatabase = DatabaseClient<typeof reconciliation_operations>;
 type SimulatorReader = ReturnType<typeof create_simulator_reader>;
+
+function ignore_unsupported_read(error: unknown): undefined {
+  if (error instanceof SimulatorHttpError && [404, 405, 501].includes(error.status)) return undefined;
+  throw error;
+}
+
+async function read_order_feedback(reader: SimulatorReader, ref: SimOrderRef, signal: AbortSignal) {
+  const query_signal = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+  const history = await reader.get_history(ref, query_signal).catch(ignore_unsupported_read);
+  const events = await reader.list_events(ref, query_signal).catch(ignore_unsupported_read);
+  return { history: history ?? { kind: "unknown", observed_at_ms: Date.now() }, events } satisfies {
+    history: History; events: EventBatch | undefined;
+  };
+}
 
 async function run_reconciliation(db: ReconcileDatabase, reader: SimulatorReader, signal: AbortSignal): Promise<void> {
   const owner = randomUUID();
@@ -23,18 +37,18 @@ async function run_reconciliation(db: ReconcileDatabase, reader: SimulatorReader
     }
 
     const { attempt_ref, account_id, client_order_id, generation } = claim;
-    let history: History;
+    let feedback: Awaited<ReturnType<typeof read_order_feedback>>;
     let query_error: unknown;
     try {
       if (account_id !== "demo-open" && account_id !== "demo-empty") throw new Error("Unsupported simulator account");
-      history = await reader.get_history({ account_id: `sim-${account_id}`, client_order_id }, signal);
+      feedback = await read_order_feedback(reader, { account_id: `sim-${account_id}`, client_order_id }, signal);
     } catch (error) {
       query_error = error;
-      history = { kind: "unknown", observed_at_ms: Date.now() };
+      feedback = { history: { kind: "unknown", observed_at_ms: Date.now() }, events: undefined };
     }
 
     await retry_database_while_busy(() => db.execute("apply_reconciliation", {
-      owner, now: Date.now(), attempt_ref, generation, history,
+      owner, now: Date.now(), attempt_ref, generation, ...feedback,
     }), signal);
     if (query_error instanceof SimulatorHttpError && query_error.status === 403) {
       process.stderr.write("reconciler: simulator read authorization denied\n");
