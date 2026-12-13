@@ -1,0 +1,216 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createServer, type ServerResponse } from "node:http";
+import { dirname } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test, type TestContext } from "node:test";
+import { z } from "zod";
+import { create_core_fixture_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { create_reader_for_tests, create_simulator_for_tests } from "./simulator/fixture.js";
+import type { Event } from "./simulator/protocol.js";
+
+const confirmations = z.object({ approve: z.looseObject({ kind: z.string() }) });
+
+async function submit_for_tests(t: TestContext, fault: "partial_fill" | "hide_filled_history") {
+  const app = await create_core_fixture_for_tests(t);
+  const simulator = await create_simulator_for_tests();
+  t.after(() => simulator.dispose());
+  const { send_access, read_access } = await simulator.start();
+  const core = await app.start({ HRAFN_SIM_SEND_PORT: String(send_access.port), HRAFN_SIM_SEND_TOKEN: send_access.token,
+    HRAFN_SIM_FAULT: fault, ...(fault === "partial_fill" && { HRAFN_SIM_FILL_QUANTITIES: "0.002,0.003" }) });
+  const created = await app.cli(["session", "new", "--request-id", randomUUID()], JSON.stringify({ name: "execution events" }));
+  assert.equal(created.status, 0, created.stderr);
+  const { session_ref } = z.object({ session_ref: z.uuid() }).parse(JSON.parse(created.stdout));
+  async function post(body: object) {
+    const response = await app.api(`/v1/sessions/${session_ref}`, { method: "POST", id: randomUUID(), body });
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+  async function approve(draft: object) {
+    return post(confirmations.parse(await post(draft)).approve);
+  }
+  const { version_ref } = z.object({ version_ref: z.uuid() }).parse(await approve({ kind: "system_version", content: {
+    trading_logic: "synthetic", entry_exit_conditions: "synthetic", position_management: "synthetic",
+  } }));
+  const { binding_ref } = z.object({ binding_ref: z.uuid() }).parse(await approve({ kind: "account_bind", account_ref: "demo-empty" }));
+  const approved = await approve({ kind: "order", items: [{ action: "place", account_ref: "demo-empty", binding_ref,
+    system_version_ref: version_ref, market: "BTC", side: "buy", position_effect: "increase",
+    quantity: { kind: "absolute", quantity: "0.01", unit: "base" }, method: { kind: "market" }, protections: [],
+    account_impact: "synthetic event replay" }] });
+  assert.equal(z.object({ state: z.string() }).parse(approved).state, "approved");
+  const db = new DatabaseSync(app.db, { readOnly: true });
+  t.after(() => db.close());
+  const attempt = db.prepare("SELECT client_order_id,status FROM order_attempts");
+  await wait_for_for_tests(() => attempt.get()?.status === (fault === "partial_fill" ? "succeeded" : "response_lost"));
+  assert.ok(core.child.kill("SIGTERM"));
+  const stopped = await core.finished;
+  assert.equal(stopped.status, 0, stopped.stderr);
+  const ref = { account_id: "sim-demo-empty", client_order_id: z.string().parse(attempt.get()?.client_order_id) };
+  return { path: app.db, db, attempt, ref, simulator, reader: create_reader_for_tests(read_access),
+    fills: db.prepare("SELECT exchange_fill_id,quantity FROM fills ORDER BY exchange_fill_id"),
+    order: db.prepare("SELECT status,filled_quantity,revision FROM orders"),
+    job: db.prepare("SELECT status,claim_generation,error_json FROM jobs WHERE kind='reconcile_order'") };
+}
+
+type Fixture = Awaited<ReturnType<typeof submit_for_tests>>;
+
+type ReadRoute = (path: string, res: ServerResponse) => void | Promise<void>;
+
+async function start_reader_endpoint_for_tests(t: TestContext, ref: Fixture["ref"], route: ReadRoute) {
+  const token = randomUUID();
+  const requests: string[] = [];
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    requests.push(`${req.method} ${url.pathname}`);
+    if (req.headers.authorization !== `Bearer ${token}` || req.method !== "GET"
+      || url.search !== `?${new URLSearchParams(ref)}`) {
+      res.writeHead(403).end();
+      return;
+    }
+    void Promise.resolve(route(url.pathname, res)).catch(() => res.destroy());
+  });
+  const listening = once(server, "listening");
+  server.listen(0, "127.0.0.1");
+  await listening;
+  t.after(() => { server.closeAllConnections(); return server[Symbol.asyncDispose](); });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  return { token, port: address.port, requests };
+}
+
+function start_reconciler_for_tests(t: TestContext, path: string, access: { port: number; token: string }) {
+  const run = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=reconciler"], {
+    HRAFN_DB_PATH: path, HOME: dirname(path), HRAFN_SIM_READ_PORT: String(access.port), HRAFN_SIM_READ_TOKEN: access.token,
+  });
+  async function stop() {
+    if (run.child.exitCode !== null || run.child.signalCode !== null) return;
+    run.child.kill("SIGTERM");
+    const timeout = setTimeout(() => run.child.kill("SIGKILL"), 3000);
+    try {
+      const result = await run.finished;
+      assert.equal(result.status, 0, result.stderr);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+  t.after(stop);
+  return { stop };
+}
+
+function reply(res: ServerResponse, body: unknown) {
+  res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
+}
+
+function assert_no_resend(f: Fixture) {
+  const send = f.db.prepare("SELECT status,claim_generation FROM jobs WHERE kind='submit_order'").get();
+  assert.deepEqual({ ...send }, { status: "succeeded", claim_generation: 1 });
+}
+
+test("standalone reconciler discovers a filled order through events after the simulator reveals it", { timeout: 20_000 }, async t => {
+  const f = await submit_for_tests(t, "hide_filled_history");
+  const access = await start_reader_endpoint_for_tests(t, f.ref, async (path, res) => {
+    if (path === "/events") reply(res, await f.reader.list_events(f.ref));
+    else res.writeHead(404).end();
+  });
+  assert.equal((await f.reader.get_history(f.ref)).kind, "unknown");
+  assert.deepEqual(await f.reader.list_events(f.ref), []);
+  start_reconciler_for_tests(t, f.path, access);
+  await wait_for_for_tests(() => f.job.get()?.status === "queued" && f.job.get()?.claim_generation === 1);
+  assert.equal(f.attempt.get()?.status, "response_lost");
+  assert.equal(f.order.get(), undefined);
+  assert.deepEqual(f.fills.all(), []);
+  await f.simulator.release(f.ref);
+  await wait_for_for_tests(() => f.job.get()?.status === "succeeded");
+  assert.ok(access.requests.includes("GET /events"));
+  assert.ok(access.requests.every(request => request === "GET /history" || request === "GET /events"));
+  assert.deepEqual({ ...f.order.get() }, { status: "filled", filled_quantity: "0.01", revision: 1 });
+  assert.equal(f.attempt.get()?.status, "succeeded");
+  const venue = await f.simulator.inspect();
+  assert.equal(venue.receipts.length, 1);
+  assert.deepEqual(f.fills.all().map(row => ({ ...row })), venue.fills.map(fill => ({
+    exchange_fill_id: fill.fill_id, quantity: fill.quantity,
+  })));
+  assert_no_resend(f);
+});
+
+test("merge a fill before its snapshot across restart and add a late fill after cancellation", { timeout: 25_000 }, async t => {
+  const f = await submit_for_tests(t, "partial_fill");
+  await f.simulator.cancel_remaining(f.ref);
+  const events = await f.reader.list_events(f.ref);
+  const [first, late] = events.filter(event => event.kind === "fill");
+  const old = events.find(event => event.kind === "order_snapshot" && event.order.status === "open");
+  const cancelled = events.find(event => event.kind === "order_snapshot" && event.order.status === "cancelled");
+  assert.ok(first && late && old && cancelled?.kind === "order_snapshot");
+  assert.notEqual(first.fill.fill_id, late.fill.fill_id);
+  let delivery: Event[] = [first, first];
+  const access = await start_reader_endpoint_for_tests(t, f.ref, (path, res) => {
+    if (path === "/events") reply(res, delivery);
+    else reply(res, { kind: "unknown", observed_at_ms: Date.now() });
+  });
+  const first_run = start_reconciler_for_tests(t, f.path, access);
+  await wait_for_for_tests(() => f.job.get()?.status === "queued" && f.job.get()?.claim_generation === 1);
+  assert.deepEqual(f.fills.all(), []);
+  assert.equal(f.order.get()?.status, "unknown");
+  await first_run.stop();
+  delivery = [cancelled, old, cancelled];
+  start_reconciler_for_tests(t, f.path, access);
+  await wait_for_for_tests(() => f.order.get()?.status === "cancelled" && f.job.get()?.status === "queued");
+  const terminal = f.order.get();
+  assert.equal(terminal?.filled_quantity, cancelled.order.cumulative_filled);
+  assert.deepEqual(f.fills.all().map(row => ({ ...row })), [{ exchange_fill_id: first.fill.fill_id, quantity: first.fill.quantity }]);
+  delivery = [late, old, late];
+  await wait_for_for_tests(() => f.job.get()?.status === "succeeded");
+  assert.deepEqual(f.order.get(), terminal);
+  assert.deepEqual(f.fills.all().map(row => ({ ...row })), [first.fill, late.fill]
+    .sort((a, b) => a.fill_id.localeCompare(b.fill_id)).map(fill => ({ exchange_fill_id: fill.fill_id, quantity: fill.quantity })));
+  assert.equal((await f.simulator.inspect()).receipts.length, 1);
+  assert_no_resend(f);
+});
+
+test("history settles the order when events are empty or unsupported", { timeout: 20_000 }, async t => {
+  const f = await submit_for_tests(t, "partial_fill");
+  let supported = true;
+  const access = await start_reader_endpoint_for_tests(t, f.ref, async (path, res) => {
+    if (path === "/history") reply(res, await f.reader.get_history(f.ref));
+    else if (supported) reply(res, []);
+    else res.writeHead(404).end();
+  });
+  start_reconciler_for_tests(t, f.path, access);
+  await wait_for_for_tests(() => f.order.get()?.status === "partially_filled");
+  assert.ok(access.requests.includes("GET /events"));
+  supported = false;
+  await f.simulator.cancel_remaining(f.ref);
+  await wait_for_for_tests(() => f.job.get()?.status === "succeeded");
+  assert.equal(f.order.get()?.status, "cancelled");
+  assert.equal(f.fills.all().length, 2);
+  assert_no_resend(f);
+});
+
+test("wrong event identities cannot write facts, and shutdown cancels an in-flight events read", { timeout: 20_000 }, async t => {
+  const f = await submit_for_tests(t, "partial_fill");
+  const events = await f.reader.list_events(f.ref);
+  const snapshot = events.find(event => event.kind === "order_snapshot");
+  assert.ok(snapshot);
+  const close = Promise.withResolvers<void>();
+  const open = Promise.withResolvers<void>();
+  let event_reads = 0;
+  const access = await start_reader_endpoint_for_tests(t, f.ref, (path, res) => {
+    if (path === "/history") return reply(res, { kind: "unknown", observed_at_ms: Date.now() });
+    event_reads++;
+    if (event_reads === 1) return reply(res, [{ ...snapshot, account_id: "sim-demo-open" }]);
+    if (event_reads === 2) return reply(res, [{ ...snapshot, order: { ...snapshot.order, order_id: snapshot.order_id + 1 } }]);
+    res.once("close", () => close.resolve());
+    open.resolve();
+  });
+  const run = start_reconciler_for_tests(t, f.path, access);
+  await wait_for_for_tests(() => event_reads >= 3);
+  await open.promise;
+  await run.stop();
+  await close.promise;
+  assert.equal(f.order.get()?.status, "unknown");
+  assert.deepEqual(f.fills.all(), []);
+  assert.equal(event_reads, 3);
+  assert.equal((await f.simulator.inspect()).receipts.length, 1);
+  assert_no_resend(f);
+});
