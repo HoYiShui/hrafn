@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { telegram_target } from "../adapters/telegram/protocol.js";
-import type { TestnetReadAccess } from "../contracts/hl-testnet.js";
+import { testnet_job, type TestnetReadAccess } from "../contracts/hl-testnet.js";
 import { get_testnet_read_revision } from "./hl-testnet-grant.js";
 import type { TestnetOrderIdentity } from "./hl-testnet-records.js";
 
@@ -31,9 +31,10 @@ function build_notice_text(notice: Notice): string {
   }
 }
 
+const notice_key_prefix = `'${testnet_notice_prefix}'||a.account_id||':'||a.id||':'`;
 export const testnet_notice_attempt = `a.id=m.content_json->>'attempt_ref' AND a.session_id=s.id
   AND a.sent_at<=m.created_at AND a.request_json->>'mode'='hyperliquid_testnet'
-  AND m.dedupe_key GLOB ('${testnet_notice_prefix}'||a.account_id||':'||a.id||':*')`;
+  AND m.dedupe_key GLOB (${notice_key_prefix}||'*')`;
 const notice_binding = `b.id=a.binding_id AND b.account_id=a.account_id AND b.session_id=a.session_id AND b.closed_at IS NULL`;
 const active_owner = `owner.scope_id=c.id AND owner.seq=1 AND owner.kind='user_message'
   AND owner.principal_json->>'kind'='user' AND owner.payload_json->'target'=s.route_json`;
@@ -80,6 +81,14 @@ export function is_testnet_notice_current(db: DatabaseSync, claim: {
     JOIN account_bindings b ON ${notice_binding}
     WHERE m.id=? AND a.account_id=? AND m.content_json->>'read_revision'=? AND m.operation='send'
       AND m.view_id IS NULL AND m.health_revision IS NULL AND m.target_snapshot_json->>'channel'='telegram'
-      AND m.target_snapshot_json->>'$.topic.kind'='topic'`).get(claim.source, claim.id, access.account_ref, access.read_revision);
+      AND m.target_snapshot_json->>'$.topic.kind'='topic'
+      AND CASE WHEN m.content_json->>'kind'='order_update' THEN
+        NOT EXISTS (SELECT 1 FROM outbox_messages confirmed WHERE confirmed.dedupe_key=
+          (${notice_key_prefix}||'protection_failed:'||substr(m.dedupe_key,length(${notice_key_prefix}||'order_update:')+1)))
+        AND NOT EXISTS (SELECT 1 FROM context_records r WHERE r.account_id=a.account_id AND r.session_id=a.session_id
+          AND r.source='hyperliquid:testnet:manual_review' AND r.scope_json->>'attempt_ref'=a.id AND r.content_json->>'reason'='conflict')
+        AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.attempt_id=a.id AND j.kind='reconcile_order' AND j.payload_json=?
+          AND j.dedupe_key='reconcile_order:'||a.id AND j.error_json->>'reason'='conflict')
+      ELSE 1 END`).get(claim.source, claim.id, access.account_ref, access.read_revision, testnet_job);
   return typeof origin?.user_id === "string" && claim.users.includes(origin.user_id);
 }

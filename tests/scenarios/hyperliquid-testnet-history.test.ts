@@ -9,7 +9,11 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { computeAddress } from "ethers";
 import { z } from "zod";
+import { create_telegram_client } from "../../src/adapters/telegram/client.js";
 import { reconcile_due_testnet_attempt } from "../../src/bootstrap/testnet-reconciliation.js";
+import type { outbox_operations } from "../../src/delivery/outbox-store.js";
+import { run_outbox } from "../../src/delivery/outbox-worker.js";
+import { enqueue_testnet_notice_if_current } from "../../src/trading/hl-testnet-notices.js";
 import { testnet_job } from "../../src/contracts/hl-testnet.js";
 import { candle_interval_ms } from "../../src/contracts/market-watch.js";
 import { session_history_page } from "../../src/contracts/session-history.js";
@@ -546,4 +550,123 @@ test("Testnet preserves cancellation fills and a conflicting identity across res
   const notices = get_session_history.run(fixture.db, fixture.session_ref)?.execution_notifications;
   assert.deepEqual(notices?.map(notice => notice.kind), ["fill", "manual_review"]);
   assert.match(notices?.[1]?.text ?? "", /核对证据冲突，执行结果未知/u);
+});
+
+test("Testnet rechecks a rate-limited protection risk notice after restart", { timeout: 25_000 }, async t => {
+  for (const evidence of ["confirmed", "conflicting"] as const) {
+    await t.test(evidence, async t => {
+      const app = await create_core_fixture_for_tests(t);
+      const fixture = await create_history_fixture_for_tests(t, 4000, { path: app.db, telegram: true });
+      const { db, access } = fixture;
+      const at = fixture.sent_at;
+      const rows: object[] = [];
+      await start_info_for_tests(t, () => rows, lookup => ({ status: "order", order: lookup === stop_loss_cloid
+        ? { status: "reduceOnlyRejected", statusTimestamp: at + 10, order: native_order({ timestamp: at, oid: 42,
+          cloid: lookup, side: "A", limitPx: "1700", sz: "1", triggerPx: "1750", isTrigger: true, reduceOnly: true }) }
+        : { status: "open", statusTimestamp: at, order: native_order({ timestamp: at, sz: "0.75", cloid }) } }));
+      const fixture_fetch = globalThis.fetch;
+      t.mock.method(globalThis, "fetch", (input: Parameters<typeof fetch>[0], init?: RequestInit) =>
+        fixture_fetch(input instanceof URL ? input.href : input, init));
+      assert.equal(await fixture.reconcile(true), true);
+      const outbox = z.object({ id: z.uuid(), dedupe_key: z.string(), status: z.string(), attempts: z.int(),
+        next_attempt_at: z.int(), delivery_result_json: z.string().nullable() });
+      const get_notice_for_tests = (key: string) => outbox.parse(db.prepare(`SELECT id,dedupe_key,status,attempts,next_attempt_at,
+        delivery_result_json FROM outbox_messages WHERE dedupe_key GLOB ?`).get(key));
+      const risk = get_notice_for_tests("testnet:notice:*:order_update:*");
+      assert.equal(risk.status, "queued");
+      const stop_risk = /报告拒绝止损子单.*成交明细未核齐/u;
+      const sibling_risk = /报告拒绝止盈子单.*成交明细未核齐/u;
+      const confirmation = /已确认拒绝止损子单/u;
+      const conflict = /核对证据冲突/u;
+      const deliveries: string[] = [];
+      const errors: unknown[] = [];
+      const bot = `123:${"s".repeat(35)}`;
+      const telegram = createServer(async (req, res) => {
+        try {
+          assert.equal(req.method, "POST");
+          assert.equal(req.url, `/bot${bot}/sendMessage`);
+          const chunks = [];
+          for await (const chunk of req) chunks.push(chunk);
+          const { text } = z.strictObject({ chat_id: z.literal(topic.chat_id), message_thread_id: z.literal(71), text: z.string() })
+            .parse(JSON.parse(Buffer.concat(chunks).toString()));
+          deliveries.push(text);
+          if (deliveries.length === 1 && stop_risk.test(text)) {
+            res.writeHead(429).end(JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 60 } }));
+            return;
+          }
+          res.end(JSON.stringify({ ok: true, result: { message_id: deliveries.length, chat: { id: Number(topic.chat_id) }, message_thread_id: 71 } }));
+        } catch (error) {
+          errors.push(error);
+          res.writeHead(500).end();
+        }
+      });
+      telegram.listen(0, "127.0.0.1");
+      await once(telegram, "listening");
+      const address = telegram.address();
+      assert.ok(address && typeof address === "object");
+      t.after(() => { telegram.closeAllConnections(); telegram.close(); assert.deepEqual(errors, []); });
+      const client = create_telegram_client(bot, `http://127.0.0.1:${address.port}`);
+      async function deliver_until_for_tests(condition: () => boolean) {
+        const worker = await connect_database<typeof outbox_operations>(
+          new URL("../../src/bootstrap/reconcile-worker.ts", import.meta.url), app.db, {});
+        const shutdown = new AbortController();
+        try {
+          await worker.execute("recover_outbox", { account_ref: access.account_ref, now: Date.now() });
+          const delivery = run_outbox(worker, client, { source: telegram_origin.source,
+            users: new Set([telegram_origin.user_id]), chats: new Set([topic.chat_id]) }, shutdown.signal, { testnet_access: access });
+          try {
+            await Promise.race([delivery, wait_for_for_tests(condition)]);
+          } finally {
+            shutdown.abort();
+            await delivery;
+          }
+        } finally {
+          await worker.close();
+        }
+      }
+      const read_risk = () => get_notice_for_tests(risk.dedupe_key);
+      await deliver_until_for_tests(() => {
+        const notice = read_risk();
+        return notice.attempts === 1 && notice.status !== "sending";
+      });
+      const backed_off = read_risk();
+      assert.equal(backed_off.status, "queued");
+      assert.ok(backed_off.next_attempt_at > Date.now());
+      assert.deepEqual(JSON.parse(z.string().parse(backed_off.delivery_result_json)),
+        { kind: "rejected", reason: "remote_rejected", retry_at: backed_off.next_attempt_at });
+      assert.equal(deliveries.length, 1);
+      assert.match(deliveries[0] ?? "", stop_risk);
+
+      rows.push(native_fill({ time: at, sz: "0.25" }));
+      if (evidence === "conflicting") rows.push(native_fill({ time: at + 1, sz: "0.1", side: "A", oid: 42, tid: 2 }));
+      assert.equal(await fixture.reconcile(true), true);
+      const newer_kind = evidence === "confirmed" ? "protection_failed" : "manual_review";
+      const newer = get_notice_for_tests(`testnet:notice:*:${newer_kind}:*`);
+      assert.equal(newer.status, "queued");
+      if (evidence === "confirmed") {
+        const attempt_ref = z.uuid().parse(db.prepare("SELECT id FROM order_attempts").get()?.id);
+        run_transaction(db, "write", 1, undefined, () => enqueue_testnet_notice_if_current(db,
+          { read_revision: access.read_revision, telegram: true }, attempt_ref, randomUUID(),
+          { kind: "order_update", role: "take_profit" }, Date.now()));
+      } else {
+        assert.equal(fixture.summary().state, "conflict");
+      }
+      const has_pending_notices = (excluded_ref: string) => db.prepare(`SELECT 1 FROM outbox_messages
+        WHERE dedupe_key GLOB 'testnet:notice:*' AND id<>? AND status IN ('queued','sending')`).get(excluded_ref);
+      await deliver_until_for_tests(() => !has_pending_notices(risk.id));
+      const sent = get_notice_for_tests(newer.dedupe_key);
+      assert.equal(sent.status, "sent");
+      assert.equal(deliveries.filter(text => (evidence === "confirmed" ? confirmation : conflict).test(text)).length, 1);
+      assert.equal(deliveries.filter(text => sibling_risk.test(text)).length, evidence === "confirmed" ? 1 : 0);
+      assert.deepEqual(read_risk(), backed_off);
+
+      await fixture.restart();
+      assert.ok(read_risk().next_attempt_at > Date.now());
+      db.prepare("UPDATE outbox_messages SET next_attempt_at=? WHERE id=?").run(Date.now(), risk.id);
+      await deliver_until_for_tests(() => !has_pending_notices(""));
+      assert.equal(deliveries.filter(text => stop_risk.test(text)).length, 1, "only the initial 429 may reach Telegram");
+      assert.equal(read_risk().status, "cancelled");
+      assert.deepEqual(get_notice_for_tests(newer.dedupe_key), sent);
+    });
+  }
 });
