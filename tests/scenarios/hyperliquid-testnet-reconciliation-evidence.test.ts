@@ -10,6 +10,7 @@ import { native_order_status, type ObservationEnvelope } from "../../src/adapter
 import { testnet_grant, testnet_job } from "../../src/contracts/hl-testnet.js";
 import type { ItemRef } from "../../src/contracts/protocols.js";
 import { order_confirmation, order_publication, order_receipt } from "../../src/contracts/order-proposals.js";
+import { get_session_history } from "../../src/context/session.js";
 import { initialize_connection, run_transaction } from "../../src/store/db-connection.js";
 import { session_operations } from "../../src/tool_runtime/session.js";
 import { account_read_operations } from "../../src/trading/account-read.js";
@@ -25,11 +26,13 @@ const cloid = `0x${"34".repeat(16)}`;
 const child_cloid = `0x${"57".repeat(16)}`;
 const child = testnet_order_identity.parse({ role: "take_profit", cloid: child_cloid, quantity: "1", price: "120", side: "sell",
   reduce_only: true, trigger_price: "120" });
+const stop_loss = testnet_order_identity.parse({ role: "stop_loss", cloid: `0x${"58".repeat(16)}`, quantity: "1", price: "80", side: "sell",
+  reduce_only: true, trigger_price: "80" });
 
 const day_ms = 24 * 60 * 60 * 1000;
 
 async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped = false, age_ms = 5000 }: {
-  side?: "buy" | "sell"; grouped?: boolean; age_ms?: number;
+  side?: "buy" | "sell"; grouped?: boolean | "both"; age_ms?: number;
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "hrafn-tn-evidence-"));
   const path = join(dir, "synthetic.sqlite");
@@ -107,7 +110,7 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
         client_order_id: cancel ? `0x${"78".repeat(16)}` : cloid, signer_address: `0x${"56".repeat(20)}`,
         grant: { grant_ref: randomUUID(), fingerprint: "0".repeat(64) }, read_revision: 1, nonce: at, expires_at_ms: now,
         notional_usdc: "100", action_hash: "0".repeat(64), ...(cancel ? { target: { order_ref: operation.target_ref, oid: "42", identity: parent } }
-          : { orders: grouped ? [parent, child] : [parent] }) });
+          : { orders: [parent, ...(grouped ? [child] : []), ...(grouped === "both" ? [stop_loss] : [])] }) });
       db.prepare(`INSERT INTO order_attempts (id,item_id,account_id,session_id,binding_id,client_order_id,operation_key,request_json,
         calculation_record_id,receipt_record_id,status,schema_version,created_at,sent_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?,?)`)
         .run(attempt_ref, item_ref, account_ref, session_ref, binding_ref, request.client_order_id, request.operation_key,
@@ -190,7 +193,7 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
     });
   }
   return { get db() { return db; }, place, parent, order, order_for_tests, fill_for_tests, cancel_for_tests, restart_for_tests,
-    approve_next_place_for_tests, register_place_for_tests, sent_at, cancel_at, access, scope };
+    approve_next_place_for_tests, register_place_for_tests, sent_at, cancel_at, access, scope, session_ref };
 }
 
 test("Testnet checks a fill from an earlier page against a late rejection after restart", async t => {
@@ -469,6 +472,138 @@ test("Testnet keeps protection unknown when overflow dropped the rejected child'
   assert.ok(f.place.state()?.manual_review_requested_at);
   assert.equal(f.db.prepare(`SELECT coalesce(json_array_length(error_json,'$.pending_fills'),0) n
     FROM jobs WHERE kind='reconcile_order'`).get()?.n, 0);
+});
+
+test("Testnet defers protection failure when a covered page is missing the parent's executions", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: true });
+  const snapshot_at = f.sent_at + 20;
+  const parent = f.order_for_tests("filled", "0", snapshot_at);
+  const rejected = f.order_for_tests("rejected", "1", f.sent_at + 30, { identity: child, oid: 43 });
+  const notifications = () => get_session_history.run(f.db, f.session_ref)?.execution_notifications ?? [];
+  const summary = f.place.run([parent, rejected]);
+  assert.deepEqual(notifications().map(notice => notice.kind), ["order_update"]);
+  assert.match(notifications()[0]?.text ?? "", /拒绝止盈子单.*成交明细未核齐.*保护覆盖量未知/u);
+  assert.equal(summary.state, "succeeded");
+  assert.equal(summary.protection, "unknown");
+  assert.equal(summary.history_complete, false);
+  assert.equal(f.place.job(), "queued");
+
+  await f.restart_for_tests();
+  assert.equal(f.place.run([]).protection, "unknown");
+  assert.deepEqual(notifications().map(notice => notice.kind), ["order_update"]);
+  const fill = f.fill_for_tests(snapshot_at, "1");
+  const completed = f.place.run([], [fill, fill]);
+  assert.equal(completed.state, "succeeded");
+  assert.equal(completed.protection, "insufficient");
+  assert.equal(completed.history_complete, true);
+  assert.equal(f.place.job(), "succeeded");
+  await f.restart_for_tests();
+  assert.equal(get_testnet_reconciliation.run(f.db, f.access), undefined);
+  assert.deepEqual(notifications().map(notice => notice.kind), ["order_update", "fill", "protection_failed"]);
+});
+
+test("Testnet retains a later-listed sibling's early execution gap across restart and newer snapshots", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: "both" });
+  const at = f.sent_at + 20;
+  const parent = f.order_for_tests("filled", "0", at);
+  const rejected = f.order_for_tests("rejected", "1", at + 10, { identity: child, oid: 43 });
+  const stop = (status: "open" | "filled", remaining: string, time: number) =>
+    f.order_for_tests(status, remaining, time, { identity: stop_loss, oid: 44 });
+  const late_fill = { ...f.fill_for_tests(at + 5, "0.4", "80", 2), side: "A", oid: 44 };
+  const first = f.place.run([parent, rejected, stop("open", "0.6", at)], [f.fill_for_tests(at, "1"), late_fill]);
+  assert.equal(first.protection, "unknown");
+  assert.deepEqual(f.place.notices_for_tests(), ["fill", "fill", "order_update"]);
+
+  await f.restart_for_tests();
+  const final_fill = { ...late_fill, time: at + 20, sz: "0.6", tid: 3 };
+  const after = f.place.run([stop("filled", "0", at + 20)], [late_fill, final_fill]);
+  assert.deepEqual(after.orders[2], { status: "filled", verified_fill_quantity: "1" });
+  assert.equal(after.protection, "unknown");
+  assert.equal(after.history_complete, false);
+  assert.equal(f.place.job(), "queued");
+  assert.deepEqual(f.place.notices_for_tests(), ["fill", "fill", "order_update", "fill"]);
+});
+
+test("Testnet evaluates each protection rejection at its own time and still notifies for an unsettled group", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: "both" });
+  const at = f.sent_at + 30;
+  const parent = f.order_for_tests("open", "0.7", at);
+  const tp = f.order_for_tests("rejected", "1", at - 10, { identity: child, oid: 43 });
+  const sl = f.order_for_tests("rejected", "1", at, { identity: stop_loss, oid: 44 });
+  const first = f.fill_for_tests(at, "0.1");
+  const second = f.fill_for_tests(at, "0.2", "100", 2);
+  const notices = () => (get_session_history.run(f.db, f.session_ref)?.execution_notifications ?? [])
+    .filter(notice => notice.kind !== "fill").map(notice => [notice.kind, /拒绝止盈子单/u.test(notice.text)]);
+  const summary = f.place.run([parent, tp, sl], [first, first]);
+  assert.deepEqual(summary.orders[0], { status: "partially_filled", verified_fill_quantity: "0.1" });
+  assert.equal(summary.protection, "insufficient");
+  assert.equal(summary.history_complete, false);
+  assert.deepEqual(notices(), [["protection_failed", true], ["order_update", false]]);
+  await f.restart_for_tests();
+  const recovered = f.place.run([], [second]);
+  assert.equal(recovered.history_complete, false);
+  assert.equal(f.place.job(), "queued");
+  assert.deepEqual(recovered.orders[0], { status: "partially_filled", verified_fill_quantity: "0.3" });
+  f.place.run([parent, tp, sl], [first, second, second]);
+  assert.deepEqual(notices(), [["protection_failed", true], ["order_update", false], ["protection_failed", false]]);
+  assert.equal(f.place.notices_for_tests().filter(kind => kind === "fill").length, 2);
+});
+
+test("Testnet does not add a risk update for a child with an existing protection failure notice", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: true });
+  const at = f.sent_at + 20;
+  const rejected = f.order_for_tests("rejected", "1", at + 10, { identity: child, oid: 43 });
+  const open = f.place.run([f.order_for_tests("open", "1", at - 10), rejected]);
+  assert.equal(open.protection, "insufficient");
+  assert.equal(open.history_complete, false);
+  await f.restart_for_tests();
+  const partial = f.place.run([f.order_for_tests("open", "0.5", at)], [f.fill_for_tests(at, "0.25")]);
+  assert.equal(partial.protection, "unknown");
+  assert.deepEqual(f.place.notices_for_tests(), ["protection_failed", "fill"]);
+});
+
+test("Testnet rolls back delayed gap recovery when the rejected child has a conflicting fill", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: true });
+  const at = f.sent_at + 20;
+  const rejected = f.order_for_tests("rejected", "1", at + 10, { identity: child, oid: 43 });
+  const initial = f.place.run([f.order_for_tests("filled", "0", at), rejected]);
+  assert.equal(initial.protection, "unknown");
+  await f.restart_for_tests();
+  const parent_fill = f.fill_for_tests(at, "1");
+  const child_fill = { ...f.fill_for_tests(at + 10, "0.1", "120", 2), side: "A", oid: 43 };
+  const outcome = f.place.run([], [parent_fill, child_fill]);
+  assert.equal(outcome.state, "conflict");
+  assert.equal(f.place.state()?.status, "succeeded");
+  assert.equal(f.place.job(), "queued");
+  assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+  assert.deepEqual(f.place.notices_for_tests(), ["order_update", "manual_review"]);
+  f.place.run([], [parent_fill]);
+  assert.deepEqual(f.place.notices_for_tests(), ["order_update", "manual_review"]);
+});
+
+test("Testnet rejects excess executions strictly before a saved cumulative snapshot", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: true });
+  const at = f.sent_at + 20;
+  const rejected = f.order_for_tests("rejected", "1", at + 10, { identity: child, oid: 43 });
+  assert.equal(f.place.run([f.order_for_tests("open", "0.9", at), rejected]).protection, "unknown");
+  await f.restart_for_tests();
+  const summary = f.place.run([f.order_for_tests("filled", "0", at + 20)],
+    [f.fill_for_tests(at - 1, "0.2"), f.fill_for_tests(at + 20, "0.8", "100", 2)]);
+  assert.equal(summary.state, "conflict");
+  assert.equal(f.order()?.filled_quantity, "0.1");
+  assert.deepEqual(f.place.notices_for_tests(), ["order_update", "manual_review"]);
+});
+
+test("Testnet accepts an excess execution in the same millisecond as the cumulative snapshot", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: true });
+  const at = f.sent_at + 20;
+  const parent = f.order_for_tests("open", "0.7", at);
+  const rejected = f.order_for_tests("rejected", "1", at, { identity: child, oid: 43 });
+  const summary = f.place.run([parent, rejected], [f.fill_for_tests(at, "0.4")]);
+  assert.equal(summary.state, "succeeded");
+  assert.equal(summary.protection, "insufficient");
+  assert.equal(summary.history_complete, false);
+  assert.deepEqual(f.place.notices_for_tests(), ["fill", "protection_failed"]);
 });
 
 test("Testnet defers protection failure across a missing fill page until the range is read", async t => {

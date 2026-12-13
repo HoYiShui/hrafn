@@ -8,12 +8,12 @@ import type { TestnetOrderIdentity } from "./hl-testnet-records.js";
 
 export const testnet_notice_prefix = "testnet:notice:";
 export const testnet_notice_content = z.object({ text: z.string().min(1).max(512), attempt_ref: z.uuid(),
-  read_revision: z.int().positive(), kind: z.enum(["fill", "account_anomaly", "protection_failed", "manual_review"]) });
+  read_revision: z.int().positive(), kind: z.enum(["fill", "account_anomaly", "order_update", "protection_failed", "manual_review"]) });
 
 type Role = TestnetOrderIdentity["role"];
 type Notice = { kind: "fill"; role: Role; quantity: string; price: string }
   | { kind: "account_anomaly"; role: Role }
-  | { kind: "protection_failed"; role: Exclude<Role, "parent"> }
+  | { kind: "order_update" | "protection_failed"; role: Exclude<Role, "parent"> }
   | { kind: "manual_review"; reason: "conflict" | "insufficient_evidence" };
 export type TestnetNoticeDelivery = { read_revision: number; telegram: boolean };
 
@@ -23,6 +23,7 @@ function build_notice_text(notice: Notice): string {
   switch (notice.kind) {
     case "fill": return `Hyperliquid Testnet：${role_label[notice.role]}已核实一笔成交。数量 ${notice.quantity}，成交价 ${notice.price}。`;
     case "account_anomaly": return `Hyperliquid Testnet：交易所报告${role_label[notice.role]}因保证金原因取消。最终累计成交量未知。`;
+    case "order_update": return `Hyperliquid Testnet：交易所报告拒绝${role_label[notice.role]}。成交明细未核齐，保护覆盖量未知，仍有保护不足的风险。`;
     case "protection_failed": return `Hyperliquid Testnet：交易所已确认拒绝${role_label[notice.role]}。保护覆盖量未知。`;
     case "manual_review": return notice.reason === "conflict"
       ? "Hyperliquid Testnet：核对证据冲突，执行结果未知，需要人工核对。"
@@ -53,12 +54,15 @@ export function enqueue_testnet_notice_if_current(db: DatabaseSync, delivery: Te
     if (!target.success || target.data.topic.kind !== "topic") return;
   }
   const status = http ? "sent" : delivery.telegram ? "queued" : "cancelled";
+  const key_prefix = `${testnet_notice_prefix}${z.uuid().parse(route.account_id)}:${attempt_ref}:`;
+  if (notice.kind === "order_update" && db.prepare("SELECT 1 FROM outbox_messages WHERE dedupe_key=?")
+    .get(`${key_prefix}protection_failed:${evidence_key}`)) return;
   const content = testnet_notice_content.parse({ attempt_ref, text: build_notice_text(notice), kind: notice.kind,
     read_revision: delivery.read_revision });
   db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,schema_version,
     status,next_attempt_at,created_at,finished_at,delivery_result_json) VALUES (?,?,?,?,?,1,?,?,?,?,?)
     ON CONFLICT(dedupe_key) DO NOTHING`).run(randomUUID(), z.uuid().parse(route.scope_ref),
-      `${testnet_notice_prefix}${z.uuid().parse(route.account_id)}:${attempt_ref}:${notice.kind}:${evidence_key}`, route.route_json,
+      `${key_prefix}${notice.kind}:${evidence_key}`, route.route_json,
       JSON.stringify(content), status, now, now, status === "queued" ? null : now, http ? '{"kind":"api_available"}' : null);
 }
 
