@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { simulator_account, simulator_fault, simulator_fill_quantities, submission, submission_result } from "../adapters/exchanges/simulator/protocol.js";
 import type { AttemptRef, ItemRef, OrderRef } from "../contracts/protocols.js";
+import { demo_account } from "../contracts/session.js";
 import { define_operation } from "../store/db-operation.js";
 import { binding_identity, has_demo_account } from "./bindings.js";
 import { record_submission_result } from "./reconciliation.js";
@@ -29,9 +30,10 @@ const candidate = `FROM jobs j JOIN proposal_items i ON i.id=j.item_id AND i.sta
     AND ((j.status='queued' AND j.available_at<=?) OR (j.status='running' AND j.lease_expires_at<=?))
     AND NOT EXISTS (SELECT 1 FROM order_attempts a WHERE a.item_id=i.id AND a.status<>'prepared')`;
 
-function get_next_submission(db: DatabaseSync) {
+function get_next_submission(db: DatabaseSync, account_ref?: z.infer<typeof demo_account>) {
   const now = Date.now();
-  const row = db.prepare(`SELECT i.id ${candidate} ORDER BY j.available_at,j.rowid LIMIT 1`).get(simulation_payload, now, now);
+  const row = db.prepare(`SELECT i.id ${candidate} AND (? IS NULL OR b.account_id=?) ORDER BY j.available_at,j.rowid LIMIT 1`)
+    .get(simulation_payload, now, now, account_ref ?? null, account_ref ?? null);
   return row ? item_id.parse(row.id) : null;
 }
 
@@ -208,7 +210,7 @@ export const execution_operations = {
     if (row?.status === "failed" && row.reconciliation_outcome === "failed") return { kind: "rejected" } as const;
     return null;
   }),
-  get_next_submission: define_operation("read", z.undefined(), get_next_submission),
+  get_next_submission: define_operation("read", demo_account.optional(), get_next_submission),
   get_submission_binding: define_operation("read", item_id, get_submission_binding),
   prepare_submission: define_operation("write", preparation, prepare_submission),
   start_submission: define_operation("write", claim, start_submission),

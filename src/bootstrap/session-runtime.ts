@@ -8,6 +8,7 @@ import type { SessionOperations } from "./session-worker.js";
 import type { HistoryPageRequest } from "../contracts/session-history.js";
 import { create_mark_replay_reader } from "../context/mark.js";
 import type { read_grant_confirmation } from "../contracts/account-read.js";
+import { demo_account } from "../contracts/session.js";
 import type { z } from "zod";
 import { connect_database } from "../store/db-client.js";
 import { DatabaseError, retry_database_while_busy } from "../store/db.js";
@@ -77,10 +78,11 @@ export async function start_session_runtime(database: string, sources: FactSourc
     return group;
   }
 
-  async function refresh_accounts(binding_ref?: string, signal?: AbortSignal) {
+  async function refresh_accounts(binding_ref?: string, signal?: AbortSignal, account_ref?: z.infer<typeof demo_account>) {
     if (!simulation) return;
     const { sender } = simulation;
-    const bindings = await db.execute("list_due_simulated_accounts", binding_ref);
+    const bindings = (await db.execute("list_due_simulated_accounts", binding_ref))
+      .filter(binding => account_ref === undefined || binding.account_ref === account_ref);
     await Promise.all(bindings.map(binding => run_binding_work(binding, async cancelled => {
       const stop = signal ? AbortSignal.any([signal, cancelled]) : cancelled;
       if (stop.aborted) return;
@@ -117,9 +119,11 @@ export async function start_session_runtime(database: string, sources: FactSourc
     }
   }
 
-  async function run_submissions(shutdown: AbortSignal) {
+  async function run_submissions(core_shutdown: AbortSignal) {
     if (!simulation) throw new Error("Simulation is disabled");
     const { sender, ...settings } = simulation;
+    const stop = new AbortController();
+    const shutdown = AbortSignal.any([core_shutdown, stop.signal]);
     const submit_approved_item: CoreTrading["submit_approved_item"] = async item_ref => {
       const binding = await db.execute("get_submission_binding", item_ref);
       if (!binding) return { kind: "rejected", reason: "approval_invalid" };
@@ -153,24 +157,37 @@ export async function start_session_runtime(database: string, sources: FactSourc
       });
       return outcome;
     };
-    let next_refresh = 0;
-    while (!shutdown.aborted) {
-      try {
-        const item = await retry_database_while_busy(async () => {
-          if (Date.now() >= next_refresh) {
-            await db.execute("complete_accepted_items", undefined);
-            await refresh_accounts(undefined, shutdown);
-            next_refresh = Date.now() + 1000;
-          }
-          const item_ref = await db.execute("get_next_submission", undefined);
-          if (item_ref && !shutdown.aborted) await submit_approved_item(item_ref);
-          return item_ref;
-        }, shutdown);
-        if (item) continue;
-      } catch (error) {
-        if (!(error instanceof DatabaseError && error.failure.kind === "outcome_unknown")) throw error;
+    let next_completion = 0;
+    const workers = demo_account.options.map(async account_ref => {
+      let next_refresh = 0;
+      while (!shutdown.aborted) {
+        try {
+          const item = await retry_database_while_busy(async () => {
+            const now = Date.now();
+            if (now >= next_completion) {
+              next_completion = now + 1000;
+              await db.execute("complete_accepted_items", undefined);
+            }
+            if (now >= next_refresh) {
+              await refresh_accounts(undefined, shutdown, account_ref);
+              next_refresh = Date.now() + 1000;
+            }
+            const item_ref = await db.execute("get_next_submission", account_ref);
+            if (item_ref && !shutdown.aborted) await submit_approved_item(item_ref);
+            return item_ref;
+          }, shutdown);
+          if (item) continue;
+        } catch (error) {
+          if (!(error instanceof DatabaseError && error.failure.kind === "outcome_unknown")) throw error;
+        }
+        await setTimeout(50, undefined, { signal: shutdown }).catch(() => {});
       }
-      await setTimeout(50, undefined, { signal: shutdown }).catch(() => {});
+    });
+    try {
+      await Promise.all(workers);
+    } finally {
+      stop.abort();
+      await Promise.allSettled(workers);
     }
   }
 
