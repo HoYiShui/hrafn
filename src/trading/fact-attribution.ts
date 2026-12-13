@@ -249,6 +249,9 @@ export function record_fact_attribution(db: DatabaseSync, input: SessionInput, r
           binding: binding.binding_ref, generation: binding.generation })) return null;
     episode_ref = target.episode_ref;
   } else if (target.kind === "new_episode") {
+    // An order can retain its original episode while a later fill starts another one.
+    if (fact.episode_id !== null || (ref.kind === "order" && db.prepare(`SELECT 1 FROM fills
+      WHERE order_id=? AND account_id=? AND episode_id IS NOT NULL LIMIT 1`).get(fact.id, binding.account_ref))) return null;
     const start = get_new_episode_sources(db, input, binding, fact, ref, target);
     if (!start) return null;
     sources.add(start.participation);

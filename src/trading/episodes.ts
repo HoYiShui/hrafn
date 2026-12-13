@@ -114,6 +114,7 @@ function finish_episode(db: DatabaseSync, current: Episode, proof: Closure, now:
   const closure = record_evidence(db, { session_id, episode_id: id, binding_ref, generation, source: "episode:closure",
     observed_at: proof.finished_at, now, sources,
     content: { finished_at_ms: proof.finished_at, boundary: proof.boundary,
+      manual_start_ref: current.manual ? current.attribution_record_id : null,
       pinned_version_ref: current.pinned_version_id, participation: proof.sources } });
   if (current.manual) {
     // Keep the private decision traceable without adding it to the authorized sources.

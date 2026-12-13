@@ -36,9 +36,9 @@ function setup_for_tests(t: TestContext, initial = "0") {
     t.mock.timers.tick(1);
     return Date.now();
   }
-  function record(operation: object) {
+  function record(operation: object, request_id = randomUUID()) {
     const result = execute(ops.record_session_command, { origin: { channel: "http" }, operation,
-      request_id: randomUUID(), now: tick(), simulate: true });
+      request_id, now: tick(), simulate: true });
     assert.equal(result.kind, "receipt");
     return z.looseObject({ state: z.string(), session_ref: z.uuid() }).parse(JSON.parse(result.json).result);
   }
@@ -112,7 +112,7 @@ function setup_for_tests(t: TestContext, initial = "0") {
   function fill(position_effect: "increase" | "reduce", quantity = "0.02") {
     return submit(position_effect, quantity)();
   }
-  function attribute(args: object) {
+  function attribute(args: object, finish_rejected = false) {
     const event = execute(ops.record_inbound_event, { received_at: tick(), authorization: { scope_ref, source: "http", principal: api_principal },
       event: { kind: "user_message", source_event_id: randomUUID(), payload_json: JSON.stringify({ text: `/attribute ${JSON.stringify(args)}` }) } });
     assert.equal(event.kind, "accepted");
@@ -138,13 +138,11 @@ function setup_for_tests(t: TestContext, initial = "0") {
       execute(ops.register_session_tool, request);
       const response = execute(ops.commit_session_tool, request);
       assert.deepEqual(execute(ops.commit_session_tool, request), response);
-      if (response.outcome.kind === "accepted") {
-        assert.equal(execute(ops.record_step_completion, { claim, model_call_ref: step.model_call_ref }), "completed");
-      }
+      assert.equal(execute(ops.record_step_completion, { claim, model_call_ref: step.model_call_ref }), "completed");
       return response;
     }
     const response = invoke({ type: "tool_use", id: "attribute", name: "record_fact_attribution", input: args });
-    if (response.outcome.kind === "accepted") {
+    if (response.outcome.kind === "accepted" || finish_rejected) {
       const done = invoke({ type: "tool_use", id: "done", name: "record_input_processing", input: { kind: "done", basis: "Reviewed",
         outcome: { kind: "reply", reply: { content: "Reviewed" } } } });
       assert.equal(done.outcome.kind, "accepted");
@@ -163,7 +161,8 @@ function setup_for_tests(t: TestContext, initial = "0") {
     assert.equal(execute(ops.has_episode_work, Date.now()), false);
   }
   const episodes = () => db.prepare("SELECT * FROM trading_episodes ORDER BY started_at").all().map(row => episode.parse(row));
-  const read_recap = (episode_ref: string) => send({ kind: "read_recap", episode_ref });
+  const read_recap = (episode_ref: string, request_id?: ReturnType<typeof randomUUID>) => record({ kind: "command", session_ref,
+    command: { kind: "read_recap", episode_ref } }, request_id);
   function recap(episode_ref: string) {
     const owner = randomUUID();
     const claim = execute(ops.claim_recap_work, owner);
@@ -195,6 +194,179 @@ function setup_for_tests(t: TestContext, initial = "0") {
     binding.generation = z.literal(2).parse(next.generation);
   }
   return { db, submit, fill, refresh, attribute, command, drain, episodes, recap, read_recap, rebind, binding, execute, ops };
+}
+
+type Fixture = ReturnType<typeof setup_for_tests>;
+type Fill = ReturnType<Fixture["fill"]>;
+
+function finish_round_for_tests(f: Fixture, opening: Fill) {
+  f.refresh("0.02");
+  const exit = f.fill("reduce");
+  f.refresh("0");
+  f.drain();
+  const ended = f.episodes().at(-1);
+  assert.ok(ended?.closure_record_id);
+  assert.equal(ended.started_at, opening.executed_at_ms);
+  assert.equal(ended.finished_at, exit.executed_at_ms);
+  return { ended, exit, previous: { kind: "ended_episode", episode_ref: ended.id,
+    closure: { record_ref: ended.closure_record_id, revision: 1 } } };
+}
+
+function correct_exit_for_tests(f: Fixture, exit: Fill, target: { kind: "unresolved" } | { kind: "episode"; episode_ref: string }) {
+  const current = f.db.prepare("SELECT revision FROM fills WHERE id=?").get(exit.fill_ref);
+  assert.equal(f.attribute({ fact: { kind: "fill", fill_ref: exit.fill_ref }, expected_revision: current?.revision,
+    basis: private_basis, target }).kind, "accepted");
+}
+
+test("a new round cannot move the original order when only its remainder belongs to that round", t => {
+  const f = setup_for_tests(t);
+  const fill_original = f.submit("increase", "0.04");
+  const first = finish_round_for_tests(f, fill_original("0.02"));
+  const old_recap = f.recap(first.ended.id);
+  const remainder = fill_original("0.02");
+  f.refresh("0.02");
+  const state = () => [f.episodes(), f.db.prepare("SELECT * FROM orders WHERE id=?").get(remainder.order_ref),
+    f.db.prepare("SELECT * FROM fills WHERE id=?").get(remainder.fill_ref),
+    f.db.prepare("SELECT count(*) n FROM context_records WHERE kind='attribution'").get(),
+    f.db.prepare("SELECT count(*) n FROM context_links").get()];
+  const before = state();
+  assert.equal(f.attribute(f.command(remainder, "order", first.previous), true).kind, "rejected");
+  assert.deepEqual(state(), before);
+  assert.equal(f.read_recap(first.ended.id).text, old_recap);
+  const { episode_ref } = created.parse(f.attribute(f.command(remainder, "fill", first.previous))).value.target;
+  assert.equal(finish_round_for_tests(f, remainder).ended.id, episode_ref);
+  assert.match(f.recap(episode_ref), /BTC 买入增仓 0\.02/);
+});
+
+for (const start of ["remainder", "separate order"] as const) {
+  test(`the previous round must still be closed before finishing a manual ${start}`, t => {
+    const f = setup_for_tests(t);
+    const fill_original = f.submit("increase", "0.04");
+    const first = finish_round_for_tests(f, fill_original("0.02"));
+    f.recap(first.ended.id);
+    const opening = start === "remainder" ? fill_original("0.02") : f.fill("increase");
+    f.refresh("0.02");
+    const { episode_ref } = created.parse(f.attribute(f.command(opening, "fill", first.previous))).value.target;
+    f.drain();
+    correct_exit_for_tests(f, first.exit, { kind: "unresolved" });
+    const exit = f.fill("reduce");
+    f.refresh("0");
+    f.drain();
+    const current = f.episodes().at(-1);
+    assert.equal(current?.status, "ongoing");
+    assert.equal(current.started_at, opening.executed_at_ms);
+    assert.equal(f.db.prepare("SELECT id FROM jobs WHERE dedupe_key=?").get(`recap:${episode_ref}`), undefined);
+    correct_exit_for_tests(f, first.exit, { kind: "episode", episode_ref: first.ended.id });
+    f.drain();
+    assert.equal(f.episodes().at(-1)?.finished_at, exit.executed_at_ms);
+    assert.match(f.recap(episode_ref), /BTC 卖出减仓 0\.02/);
+  });
+}
+
+for (const stage of ["claimed", "published"] as const) {
+  test(`five rounds recheck earlier closure evidence when recap is ${stage}`, t => {
+    const f = setup_for_tests(t);
+    const fill_original = f.submit("increase", "0.10");
+    const first = finish_round_for_tests(f, fill_original("0.02"));
+    let prior = first;
+    let earlier = first;
+    for (let round = 2; round <= 5; round++) {
+      f.recap(prior.ended.id);
+      const opening = fill_original("0.02");
+      f.refresh("0.02");
+      created.parse(f.attribute(f.command(opening, "fill", prior.previous)));
+      prior = finish_round_for_tests(f, opening);
+      if (round === 3 && stage === "published") earlier = prior;
+    }
+    const work = f.execute(f.ops.claim_recap_work, randomUUID());
+    assert.ok(work);
+    const request = build_recap_result(work);
+    const publish = () => f.execute(f.ops.submit_background_result, { owner: work.owner, request });
+    const receipt = stage === "published" ? publish() : null;
+    const request_id = randomUUID();
+    const read = () => f.read_recap(prior.ended.id, request_id);
+    const read_history = () => {
+      const history = f.execute(f.ops.get_session_history, f.binding.session_ref);
+      const records = z.array(z.object({ record_ref: z.uuid(), content: z.unknown() })).parse(history?.context.records);
+      return z.object({ content: z.string() }).parse(records.find(record => record.record_ref === receipt?.record_ref)?.content).content;
+    };
+    const saved = receipt && read();
+    if (stage === "published") {
+      assert.ok(saved);
+      assert.equal(saved.text, request.payload.content);
+      assert.equal(read_history(), request.payload.content);
+    }
+    correct_exit_for_tests(f, earlier.exit, { kind: "unresolved" });
+    if (stage === "claimed") {
+      assert.equal(publish(), null);
+      assert.equal(f.db.prepare("SELECT status FROM jobs WHERE id=?").get(work.work_ref)?.status, "cancelled");
+      assert.equal(f.db.prepare("SELECT id FROM outbox_messages WHERE dedupe_key=?").get(`recap:${prior.ended.id}`), undefined);
+      correct_exit_for_tests(f, earlier.exit, { kind: "episode", episode_ref: earlier.ended.id });
+      assert.equal(publish(), null);
+    } else {
+      const hidden = "交易轮次已结束。当前只能查看回顾摘要和可读的依据。余单和观察安排独立跟进。";
+      assert.equal(f.read_recap(prior.ended.id).text, hidden);
+      assert.deepEqual(read(), { ...saved, text: hidden });
+      assert.equal(read_history(), hidden);
+      assert.deepEqual(publish(), receipt);
+      assert.match(String(f.read_recap(first.ended.id).text), /BTC 买入增仓 0\.02/);
+      correct_exit_for_tests(f, earlier.exit, { kind: "episode", episode_ref: earlier.ended.id });
+      assert.deepEqual(read(), saved);
+      assert.equal(read_history(), request.payload.content);
+    }
+    assert.equal(f.episodes().filter(e => e.status === "ended").length, 5);
+  });
+}
+
+for (const mode of ["legacy closure", "self-referential closure"] as const) {
+  test(`manual start verifies a previous ${mode}`, t => {
+    const f = setup_for_tests(t);
+    const first = finish_round_for_tests(f, f.fill("increase"));
+    f.recap(first.ended.id);
+    const opening = f.fill("increase");
+    f.refresh("0.02");
+    const start = created.parse(f.attribute(f.command(opening, "fill", first.previous))).value;
+    const second = finish_round_for_tests(f, opening);
+    f.recap(second.ended.id);
+    const closure_ref = randomUUID();
+    const decision = mode === "self-referential closure" ? randomUUID() : null;
+    f.db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,
+      schema_version,observed_at,created_at) SELECT ?,kind,session_id,scope_json,source,revision,
+      CASE WHEN ? IS NULL THEN json_remove(content_json,'$.manual_start_ref') ELSE json_set(content_json,'$.manual_start_ref',?) END,
+      schema_version,observed_at,created_at FROM context_records WHERE id=?`)
+      .run(closure_ref, decision, decision, second.previous.closure.record_ref);
+    const link = f.db.prepare(`INSERT INTO context_links (id,source_record_id,relation,target_record_id,created_at)
+      VALUES (?,?,'derived_from',?,?)`);
+    for (const source of f.db.prepare("SELECT target_record_id FROM context_links WHERE source_record_id=? AND relation='derived_from'")
+      .all(second.previous.closure.record_ref)) link.run(randomUUID(), closure_ref, z.uuid().parse(source.target_record_id), Date.now());
+    f.db.prepare("UPDATE trading_episodes SET closure_record_id=? WHERE id=?").run(closure_ref, second.ended.id);
+    const previous = { ...second.previous, closure: { record_ref: closure_ref, revision: 1 } };
+    if (decision) {
+      f.db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,revision,content_json,
+        schema_version,created_at) SELECT ?,kind,session_id,account_id,scope_json,source,revision,
+        json_set(content_json,'$.previous',json(?)),schema_version,created_at FROM context_records WHERE id=?`)
+        .run(decision, JSON.stringify(previous), start.attribution_record_ref);
+      f.db.prepare("INSERT INTO context_links (id,source_record_id,relation,target_episode_id,created_at) VALUES (?,?,'supports',?,?)")
+        .run(randomUUID(), decision, second.ended.id, Date.now());
+      f.db.prepare("INSERT INTO context_links (id,source_record_id,relation,target_record_id,created_at) VALUES (?,?,'derived_from',?,?)")
+        .run(randomUUID(), decision, closure_ref, Date.now());
+    }
+    const next = f.fill("increase");
+    f.refresh("0.02");
+    const outcome = f.attribute(f.command(next, "fill", previous));
+    if (decision) {
+      assert.equal(outcome.kind, "rejected");
+      assert.equal(f.episodes().length, 2);
+    } else {
+      const { episode_ref } = created.parse(outcome).value.target;
+      assert.equal(finish_round_for_tests(f, next).ended.id, episode_ref);
+      const text = f.recap(episode_ref);
+      correct_exit_for_tests(f, first.exit, { kind: "unresolved" });
+      assert.doesNotMatch(String(f.read_recap(episode_ref).text), /BTC 买入增仓/);
+      correct_exit_for_tests(f, first.exit, { kind: "episode", episode_ref: first.ended.id });
+      assert.equal(f.read_recap(episode_ref).text, text);
+    }
+  });
 }
 
 for (const origin of ["automatic order", "reviewed order"]) test(`a manually attributed remainder closes and recaps each round (${origin})`, t => {

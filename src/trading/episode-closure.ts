@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { found_history, simulator_account, simulator_order_impacts, simulator_trade } from "../adapters/exchanges/simulator/protocol.js";
 import { Finance } from "../adapters/exchanges/wire.js";
+import { has_current_episode_predecessor } from "../context/recap-evidence.js";
 import { source_version } from "../contracts/facts.js";
 import type { SourceVersion } from "../contracts/protocols.js";
 import { has_demo_account } from "./bindings.js";
@@ -210,8 +211,9 @@ export function get_closure(db: DatabaseSync, episode: Episode, now: number, bef
   const last = parts.fills.at(-1)!;
   const first = parts.fills.reduce((a, b) => a.sent_at <= b.sent_at ? a : b);
   const crosses_episodes = parts.fills.some(fill => fill.from_prior_episode);
-  const boundary = crosses_episodes ? get_previous_episode_boundary(db, episode) : undefined;
-  if (crosses_episodes && !boundary) return;
+  const previous_episode = crosses_episodes ? get_previous_episode_boundary(db, episode) : undefined;
+  if (crosses_episodes && !previous_episode) return;
+  const boundary = previous_episode?.boundary;
   const baseline_ref = boundary?.snapshot.record_ref ?? first.basis_ref;
   const binding = db.prepare(`SELECT account_id,opened_at,closed_at FROM account_bindings
     WHERE id=? AND session_id=? AND binding_generation=?`).get(episode.binding_ref, episode.session_id, episode.generation);
@@ -269,6 +271,8 @@ export function get_closure(db: DatabaseSync, episode: Episode, now: number, bef
       if (db.prepare(`SELECT 1 FROM fills WHERE account_id=? AND (origin_session_id=? OR origin_session_id IS NULL)
         AND episode_id IS NULL AND executed_at BETWEEN ? AND ? LIMIT 1`)
         .get(binding.account_id, episode.session_id, episode.started_at, snapshot.observed_at)) return;
+      if ((episode.manual || previous_episode) && !has_current_episode_predecessor(db, episode,
+        episode.manual ? episode.attribution_record_id : null, previous_episode)) return;
       const sources: SourceVersion[] = parts.fills.map(({ record_ref, revision }) => source_version.parse({ record_ref, revision }));
       return { kind: "verified" as const, finished_at: last.executed_at, sources, historical: before_execution !== undefined,
         start, boundary, participation_ref: parts.start.anchor.record_ref,

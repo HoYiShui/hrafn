@@ -104,8 +104,11 @@ export const episode_boundary = z.object({ closure: source_version, snapshot: so
 
 export function get_previous_episode_boundary(db: DatabaseSync, episode: {
   session_id: string; binding_ref: string; generation: number; started_at: number;
-}) {
-  const row = db.prepare(`SELECT c.id closure_ref,c.revision closure_revision,v.id snapshot_ref,v.revision snapshot_revision
+}, closure_ref?: string) {
+  const predecessor = closure_ref === undefined ? `SELECT id FROM trading_episodes WHERE session_id=:session_id AND status='ended'
+      AND finished_at<:started_at ORDER BY finished_at DESC,started_at DESC,rowid DESC LIMIT 1`
+    : `SELECT scope_json->>'episode_ref' FROM context_records WHERE id=:closure_ref`;
+  const row = db.prepare(`SELECT e.id episode_ref,c.id closure_ref,c.revision closure_revision,v.id snapshot_ref,v.revision snapshot_revision
     FROM trading_episodes e JOIN context_records c ON c.id=e.closure_record_id AND c.session_id=e.session_id
     JOIN account_bindings b ON b.id=:binding_ref AND b.binding_generation=:generation AND b.session_id=e.session_id
     JOIN context_records v ON v.id=c.content_json->>'$.sources[0].record_ref' AND v.revision=c.content_json->>'$.sources[0].revision'
@@ -116,17 +119,18 @@ export function get_previous_episode_boundary(db: DatabaseSync, episode: {
       AND (v.scope_json->>'binding_generation' IS NULL OR v.scope_json->>'binding_generation'=b.binding_generation)
       AND v.scope_json->>'read_grant_revision' IS NULL
     JOIN context_links l ON l.source_record_id=c.id AND l.relation='derived_from' AND l.target_record_id=v.id
-    WHERE e.id=(SELECT id FROM trading_episodes WHERE session_id=:session_id AND status='ended'
-      AND finished_at<:started_at ORDER BY finished_at DESC,started_at DESC,rowid DESC LIMIT 1)
+    WHERE e.id=(${predecessor}) AND e.session_id=:session_id AND e.status='ended' AND e.finished_at<:started_at
+      AND (:closure_ref IS NULL OR c.id=:closure_ref)
       AND c.kind='attribution' AND c.source='episode:closure' AND c.account_id IS NULL AND c.scope_json->>'episode_ref'=e.id
       AND c.scope_json->>'binding_ref'=b.id AND c.scope_json->>'generation'=b.binding_generation
       AND c.observed_at=e.finished_at AND c.content_json->>'finished_at_ms'=e.finished_at
       AND c.content_json->>'pinned_version_ref'=e.pinned_version_id
       AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id IN (c.id,v.id))`)
-    .get({ session_id: episode.session_id, binding_ref: episode.binding_ref, generation: episode.generation, started_at: episode.started_at });
+    .get({ session_id: episode.session_id, binding_ref: episode.binding_ref, generation: episode.generation,
+      started_at: episode.started_at, closure_ref: closure_ref ?? null });
   const result = episode_boundary.safeParse({ closure: { record_ref: row?.closure_ref, revision: row?.closure_revision },
     snapshot: { record_ref: row?.snapshot_ref, revision: row?.snapshot_revision } });
-  if (result.success) return result.data;
+  if (result.success && typeof row?.episode_ref === "string") return { episode_ref: row.episode_ref, boundary: result.data };
 }
 
 const confirmed_fill = `SELECT f.id fill_ref,f.revision fill_revision,f.episode_id fill_episode,f.exchange_fill_id,f.executed_at,
