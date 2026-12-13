@@ -323,7 +323,13 @@ test("a second market waits for the first receipt and resumes after manual revie
   using db = new DatabaseSync(f.app.db, { readOnly: true, timeout: 1000 });
   const scope = z.string().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session.session_ref)?.id);
   const inspect = async () => {
-    const result = await f.app.cli(["inspect", "--execution", "--db", f.app.db, "--scope", scope]);
+    const result = await wait_for_evidence("stable live WAL snapshot",
+      () => f.app.cli(["inspect", "--execution", "--db", f.app.db, "--scope", scope]), value => {
+        if (value.status !== 4) return true;
+        assert.equal(value.stdout, "");
+        assert.deepEqual(JSON.parse(value.stderr), { schema_version: 1, error: { code: "DATABASE_SNAPSHOT_UNAVAILABLE" } });
+        return false;
+      }, 5000);
     assert.equal(result.status, 0, result.stderr);
     return z.object({ execution: z.object({ order_attempts: z.object({ total: z.int(), unknown: z.int(), manual_review_requested: z.int() }),
       orders: z.object({ total: z.int() }), fills: z.object({ total: z.int() }) }) }).parse(JSON.parse(result.stdout)).execution;
