@@ -39,7 +39,7 @@ macOS 可在私有目录用相同的 `env -i` 调用 `run` 和 `verify`。`run` 
 | 同一备份 | 停旧 core 并探测旧端口已关闭。用 `ops/sqlite-recovery.ts backup` 和 `restore` 在两个私有目录发布 `0600` 文件。启动恢复侧进程前用只读 SQLite 查询同一副本，核对 `response_lost` attempt、活跃 Watch、待决提案和未触发定时器。 |
 | 只读核对优先 | 使用原模拟器账本注入 `0.004` 的部分成交并撤余。读取令牌可以查询订单历史，用同一令牌请求 `/submit` 得到 `403`。恢复侧仅启动 reconciler，直至原 `reconcile_order` Job 成功。核对原 attempt ID、提案项、绑定、操作键和客户端订单 ID，订单与 Fill 都保留原 Session 归属与模拟器原生 ID。核对期间 core 的 HTTP 端口不可达，模拟器提交回执数组保持原值。 |
 | 授权与接管查询 | 新 core 首次启动时关闭发送。新 API 令牌可读取原 Session、封存展示和回执。旧令牌查询原回执返回 `401`。无效令牌读取 Session 或展示、提交文本或批准也返回 `401`。错误 scope、错误 Telegram 用户的回执查询返回 `404`。旧按钮来自原 Topic 已投递消息，非白名单用户和错误 Topic 的点击未进入 Inbox。 |
-| 双端重投 | 核对完原待办，再显式启用模拟发送。从 HTTP 重投原请求 ID，并同时用新 HTTP 请求 ID 和 Telegram 原按钮重投同一批准。原请求返回完整原回包，两条新输入各记录 `already_decided`。只有原决定获接受。提交 Job、attempt、Order 和 Fill 的行与重投前一致，模拟器账本仍只有 1 次提交。 |
+| 双端重投 | 核对完原待办后，从 HTTP 重投原请求 ID，并同时用新 HTTP 请求 ID 和 Telegram 原按钮重投同一批准。原请求返回完整原回包。`run` 演练保持恢复侧禁发，两条新输入均记录 `binding_or_basis_changed`。常规端到端测试在重投前重新启用模拟发送，两条新输入均记录 `already_decided`。两种场景都只有原决定获接受。提交 Job、attempt、Order 和 Fill 的行与重投前一致，模拟器账本仍只有 1 次提交。 |
 | Watch 与提案控制 | 对比恢复前后的 Watch ID、Session、系统版本、revision、触发代次和下次到期时间，也对比原提案的封存展示与原项。来源不可用的 Watch 保持 `interrupted`。旧 revision 撤销被拒，当前 revision 可撤销原活动 Watch。原展示仍允许拒绝原 SOL 项，原 ETH 项维持 `deferred`。同一 Session 和三个 Watch 各只保留一条记录。 |
 
 ## 待办和计时口径
