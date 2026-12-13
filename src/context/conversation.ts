@@ -20,8 +20,9 @@ const record_fields = `r.id record_ref,r.kind,r.source,r.revision,r.created_at c
 
 function project_model_record(db: DatabaseSync, session: string, row: Record<string, SQLOutputValue>, grants?: string) {
   if (row.kind === "recap" && typeof row.content_json === "string") {
-    return { ...row, content_json: JSON.stringify(get_recap_content(db, session,
-      grants ?? get_episode_history_grants(db, session), z.uuid().parse(row.record_ref), row.content_json, true)) };
+    const recap = get_recap_content(db, session, grants ?? get_episode_history_grants(db, session),
+      z.uuid().parse(row.record_ref), row.content_json, true);
+    return recap ? { ...row, content_json: JSON.stringify(recap) } : undefined;
   }
   const source = episode_evidence_source.safeParse(row.source);
   if (row.kind !== "attribution" || !source.success || typeof row.record_ref !== "string") return row;
@@ -104,8 +105,14 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
     db.prepare(`SELECT ${record_fields} FROM context_records r WHERE ${readable} AND r.kind IN (${kinds})
       ORDER BY r.rowid DESC LIMIT 5`).all(session));
   const recaps = db.prepare(`SELECT ${record_fields} FROM context_records r WHERE r.session_id=? AND r.account_id IS NULL
-    AND ${is_session_recap} ORDER BY r.rowid DESC LIMIT 3`).all(session).map(row => project_model_record(db, session, row, grants));
-  records.push(...recaps);
+    AND ${is_session_recap} ORDER BY r.rowid DESC`);
+  let visible_recaps = 0;
+  for (const row of recaps.iterate(session)) {
+    const recap = project_model_record(db, session, row, grants);
+    if (!recap) continue;
+    records.push(recap);
+    if (++visible_recaps === 3) break;
+  }
   const watches = db.prepare(`SELECT id watch_ref,kind,pinned_version_id version_ref,status,revision,next_due_at due_at_ms,
     capability_status,json_extract(intent_json,'$.purpose') purpose,json_extract(intent_json,'$.condition') condition
     FROM watches WHERE session_id=? ORDER BY rowid DESC LIMIT 12`).all(session);

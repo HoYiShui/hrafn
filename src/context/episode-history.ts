@@ -2,6 +2,7 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
 import { read_account_identity } from "../contracts/account-read.js";
 import { source_version } from "../contracts/facts.js";
+import { recap_basis, stored_recap_authorization } from "../contracts/recap.js";
 import { episode_evidence_source, history_episode, history_episode_closure, history_episode_participation,
   history_fill, history_order, max_episode_participation_refs } from "../contracts/session-history.js";
 import { get_read_grant_revision } from "../trading/account-read.js";
@@ -216,6 +217,37 @@ const recap_target = z.discriminatedUnion("kind", [z.object({ kind: z.literal("c
 const recap_product = z.object({ kind: z.literal("recap"), episode_refs: z.array(z.uuid()).min(1),
   sources: z.array(z.object(source_version.shape)), target: recap_target, content: z.string() });
 
+const generated_recap = recap_basis.extend({ content: z.string().refine(text => text.trim().length > 0) });
+
+function get_recap_product(db: DatabaseSync, session: string, record_ref: string, json: string) {
+  const row = db.prepare(`SELECT r.source,e.id episode_ref,j.payload_json
+    FROM context_records r JOIN conversation_scopes c ON c.session_id=r.session_id AND c.kind='session'
+    LEFT JOIN trading_episodes e ON e.id=r.scope_json->>'episode_ref' AND e.session_id=r.session_id AND e.status='ended'
+      AND e.pinned_version_id=r.scope_json->>'system_version_ref'
+    LEFT JOIN jobs j ON j.scope_id=c.id AND j.kind='recap' AND j.dedupe_key='recap:'||e.id AND j.status='succeeded'
+    WHERE r.session_id=? AND r.id=? AND r.kind='recap' AND r.account_id IS NULL`).get(session, record_ref);
+  if (!row) return null;
+  const value = JSON.parse(json);
+  if (row.source !== "recap") {
+    // Older Session records may have a revision target and no background Job.
+    const legacy = recap_product.safeParse(value);
+    return !row.payload_json && legacy.success ? legacy.data : null;
+  }
+  if (typeof row.payload_json !== "string") return null;
+  const job = stored_recap_authorization.safeParse(JSON.parse(row.payload_json));
+  const product = generated_recap.safeParse(value);
+  if (!job.success || !product.success) return null;
+  const { authorized } = job.data;
+  if (authorized.episode_refs[0] !== row.episode_ref || product.data.episode_refs[0] !== row.episode_ref) return null;
+  const versions = new Map(authorized.sources.map(source => [source.record_ref, source.revision]));
+  if (product.data.sources.length !== versions.size || product.data.sources.some(s => versions.get(s.record_ref) !== s.revision)) return null;
+  const links = db.prepare(`SELECT target_record_id,target_episode_id FROM context_links
+    WHERE source_record_id=? AND relation='derived_from'`).all(record_ref);
+  const linked = new Set(links.map(link => link.target_record_id));
+  if (!links.some(link => link.target_episode_id === row.episode_ref) || !authorized.sources.every(s => linked.has(s.record_ref))) return null;
+  return product.data;
+}
+
 const recap_source = z.object({ session_id: z.uuid().nullable(), account_id: z.string().nullable(),
   binding_ref: z.uuid().nullable(), generation: z.int().positive().nullable(), binding_generation: z.int().positive().nullable(),
   read_grant_revision: z.int().nonnegative().nullable(), dependencies: z.string().nullable(),
@@ -245,10 +277,7 @@ function can_read_recap_body(db: DatabaseSync, session: string, record_ref: stri
     .all(session, JSON.stringify(episode_refs)).map(row => source_version.extend({ episode_ref: z.uuid() }).parse(row));
   const pending = [...sources, ...anchors];
   const seen = new Map<string, number>();
-  const verified_episodes = new Set<string>();
-  const episode_sources = db.prepare(`SELECT s.value->>'record_ref' record_ref,s.value->>'revision' revision
-    FROM json_each(?) s JOIN context_records r ON r.id=s.value->>'record_ref'
-    WHERE r.scope_json->>'episode_ref'=?`);
+  let verified_participation = false;
   let account_scoped = false;
   let grant_attested = false;
   for (const { record_ref, revision } of pending) {
@@ -265,13 +294,11 @@ function can_read_recap_body(db: DatabaseSync, session: string, record_ref: stri
       || (source.session_id !== session && (source.session_id !== null || source.account_id === null))) return false;
     if (source.native_participation) {
       const episode_ref = source.episode_ref;
-      if (!episode_ref || !episode_refs.includes(episode_ref)) return false;
-      if (!verified_episodes.has(episode_ref)) {
-        // Read the frozen product sources through the same current-fact proof used at commit.
-        // Anchors and dependencies must not silently complete an incomplete product source set.
-        const frozen = episode_sources.all(JSON.stringify(sources), episode_ref).map(row => source_version.parse(row));
-        if (!get_current_recap_evidence(db, { session_ref: session, episode_ref, sources: frozen })) return false;
-        verified_episodes.add(episode_ref);
+      if (!episode_ref || episode_refs.length !== 1 || episode_refs[0] !== episode_ref) return false;
+      if (!verified_participation) {
+        // Verify the full frozen set before adding anchors or projecting readable sources.
+        if (!get_current_recap_evidence(db, { session_ref: session, episode_ref, sources })) return false;
+        verified_participation = true;
       }
     }
     const { binding_ref, generation, binding_generation, read_grant_revision } = source;
@@ -304,19 +331,19 @@ function can_read_recap_body(db: DatabaseSync, session: string, record_ref: stri
 
 export function get_recap_content(db: DatabaseSync, session: string, grants: string, record_ref: string, json: string,
   model = false) {
-  const parsed = recap_product.safeParse(JSON.parse(json));
-  if (!parsed.success) return null;
-  const { content, episode_refs, target, sources } = parsed.data;
+  const product = get_recap_product(db, session, record_ref, json);
+  if (!product) return null;
+  const { content, episode_refs, target, sources } = product;
   if (target.kind === "revise" && !db.prepare(`SELECT 1 FROM context_records
     WHERE session_id=? AND account_id IS NULL AND id=? AND revision=?`).get(session, target.record_ref, target.expected_revision)) return null;
   const readable = db.prepare(`SELECT 1 FROM context_records r WHERE r.session_id=?1 AND r.id=?3 AND r.revision=?4
     AND (r.account_id IS NULL OR ${is_readable_account_attribution("r")})
     AND NOT EXISTS (SELECT 1 FROM context_records successor WHERE successor.supersedes_id=r.id)`);
   const visible = sources.filter(source => readable.get(session, grants, source.record_ref, source.revision));
-  const body = can_read_recap_body(db, session, record_ref, grants, parsed.data) ? content
+  const body = can_read_recap_body(db, session, record_ref, grants, product) ? content
     : "交易轮次已结束。当前只能查看回顾摘要和可读的依据。余单和观察安排独立跟进。";
-  if (!model) return { ...parsed.data, sources: visible, content: body };
+  if (!model) return { ...product, sources: visible, content: body };
   const text = body.slice(0, 384).toWellFormed();
-  return { ...parsed.data, episode_refs: episode_refs.slice(0, 3), sources: visible.slice(0, 4), content: text,
+  return { ...product, episode_refs: episode_refs.slice(0, 3), sources: visible.slice(0, 4), content: text,
     ...(text !== body || episode_refs.length > 3 || visible.length > 4 ? { partial: true } : {}) };
 }

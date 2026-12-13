@@ -75,7 +75,7 @@ function store_recap_for_tests(db: DatabaseSync, episode: Episode, fields: { tex
       fields.record_session ?? episode.session);
   const link = db.prepare(`INSERT INTO context_links (id,source_record_id,relation,target_record_id,target_episode_id,created_at)
     VALUES (?,?,'derived_from',?,?,?)`);
-  for (const source of sources) link.run(randomUUID(), id, source.record_ref, null, episode.at);
+  for (const ref of new Set(sources.map(source => source.record_ref))) link.run(randomUUID(), id, ref, null, episode.at);
   for (const ref of product.episode_refs) link.run(randomUUID(), id, null, ref, episode.at);
   return id;
 }
@@ -307,6 +307,39 @@ test("HTTP verifies Episode, Job authorization and recap sources before returnin
   const stale = await read(old.id);
   assert.equal(stale.reason, "no_verified_recap");
   assert.equal(stale.record_ref, undefined);
+});
+
+test("invalid recap sources cannot displace the latest three authorized episodes", async t => {
+  const f = await create_core_fixture_for_tests(t);
+  await f.start();
+  const session = z.uuid().parse((await post(f, "", { name: "Recap source revisions" })).session_ref);
+  await confirm_system(f, session);
+  using db = new DatabaseSync(f.db, { timeout: 1000 });
+  const scope = z.uuid().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session)?.id);
+  const now = Date.now();
+  const episodes = [3, 2, 1, 0].map(age => {
+    const episode = store_episode_for_tests(db, session, now - age);
+    store_recap_job_for_tests(db, episode, "succeeded");
+    return { episode, record_ref: store_recap_for_tests(db, episode) };
+  });
+  const latest = episodes.at(-1);
+  assert.ok(latest);
+  const { episode } = latest;
+  const [closure, participation] = episode.authorization.sources;
+  assert.ok(closure && participation);
+  const forged = [[{ ...closure, revision: 2 }, participation], [closure], [closure, closure]].map(sources =>
+    store_recap_for_tests(db, { ...episode, authorization: { ...episode.authorization, sources } }, { text: raw_source }));
+  const model = build_session_context(db, session, scope, randomUUID());
+  assert.deepEqual(model.records.filter(row => row.kind === "recap").map(row => row.record_ref),
+    episodes.slice(1).reverse().map(row => row.record_ref));
+  const history = await f.api(`/v1/sessions/${session}`);
+  assert.equal(history.status, 200);
+  assert.doesNotMatch(await history.text(), new RegExp(raw_source));
+  for (const record_ref of forged) {
+    const row = get_readable_record(db, session, { record_ref, revision: 1 });
+    assert.doesNotMatch(JSON.stringify(row ?? null), new RegExp(raw_source));
+  }
+  assert.equal((await post(f, session, { kind: "read_recap", episode_ref: episode.id })).record_ref, latest.record_ref);
 });
 
 test("HTTP combines requested recaps in order and retains the original receipt", async t => {
