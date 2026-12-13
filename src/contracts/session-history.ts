@@ -42,16 +42,17 @@ export const execution_notifications = z.array(execution_notification).optional(
 
 export const history_episode = z.object({
   episode_ref: z.uuid(), pinned_version_ref: z.uuid(), status: z.enum(["ongoing", "ended"]), started_at_ms: history_key,
-  finished_at_ms: history_key.nullable(), attribution_record_ref: z.string(), closure_record_ref: z.string().nullable(),
+  finished_at_ms: history_key.nullable(), attribution_record_ref: z.string().nullable(), closure_record_ref: z.string().nullable(),
 });
 const attribution = {
   revision: history_key.positive(), account_ref: z.union([z.uuid(), z.enum(["demo-open", "demo-empty"])]),
   episode_ref: z.uuid().nullable(), attribution_source: z.enum(["submission", "user", "exchange", "unresolved"]),
-  source: source_version.nullable(), observed_at_ms: history_key.nullable(),
+  source: source_version.nullable(), observed_at_ms: history_key.nullable(), attribution: source_version.optional(),
 };
 export const history_order = z.object({
   ...attribution, order_ref: z.uuid(), status: z.enum(["unknown", "open", "partially_filled", "filled", "cancelled", "rejected", "expired"]),
   quantity: notice_quantity.nullable(), filled_quantity: notice_quantity.nullable(), recorded_at_ms: history_key,
+  occurred_at_ms: history_key.nullable().optional(),
 });
 export const history_fill = z.object({
   ...attribution, fill_ref: z.uuid(), order_ref: z.uuid().nullable(), price: notice_quantity, quantity: notice_quantity,

@@ -8,8 +8,8 @@ import { define_operation } from "../store/db-operation.js";
 import type { DbValue } from "../store/db-protocol.js";
 import { session_watch_columns } from "../watch/lifecycle.js";
 import { execution_notification_query } from "./execution-notifications.js";
-import { episode_history_query, fill_history_query, get_recap_content, is_episode_evidence, is_session_recap,
-  list_episode_history_accounts, order_history_query } from "./episode-history.js";
+import { episode_history_query, fill_history_query, get_episode_history_grants, get_recap_content, is_episode_evidence,
+  is_readable_account_attribution, is_session_recap, order_history_query } from "./episode-history.js";
 
 const system_metadata = z.object({ system_ref: z.uuid(), version_ref: z.uuid().nullable(), name: z.string() });
 const version = z.object({ version_ref: z.uuid(), revision: z.int(), definition_json: z.string(), item_ref: z.uuid() });
@@ -28,7 +28,7 @@ type HistoryQuery<Result extends HistoryRow> = {
   columns: string;
   scope: string;
   key: string;
-  parse: (row: Row, db: DatabaseSync, session: string) => Result;
+  parse: (row: Row, db: DatabaseSync, history: HistoryScope) => Result;
   by_system?: true;
   account_scoped?: true;
 };
@@ -98,11 +98,14 @@ const queries = {
   episodes: episode_history_query,
   episode_records: {
     columns: `${record_columns},CASE WHEN r.kind='recap' THEN r.content_json END content_json`,
-    scope: `FROM context_records r WHERE r.session_id=? AND r.account_id IS NULL AND NOT ${legacy_record}
-      AND (${is_session_recap} OR r.kind='attribution' OR ${is_episode_evidence})`,
+    scope: `FROM context_records r WHERE r.session_id=?1 AND NOT ${legacy_record}
+      AND ((r.account_id IS NULL AND (${is_session_recap} OR r.kind='attribution' OR ${is_episode_evidence}))
+        OR ${is_readable_account_attribution("r")})`,
     key: "r.rowid",
-    parse({ content_json, ...row }, db, session) {
-      return { ...row, content: typeof content_json === "string" ? get_recap_content(db, session, content_json) : null };
+    account_scoped: true,
+    parse({ content_json, ...row }, db, history) {
+      return { ...row, content: typeof content_json === "string"
+        ? get_recap_content(db, history.session_ref, history.account_grants, content_json) : null };
     },
   },
   orders: order_history_query,
@@ -118,19 +121,19 @@ function get_session_metadata(db: DatabaseSync, session_ref: string) {
 type SessionMetadata = NonNullable<ReturnType<typeof get_session_metadata>>;
 
 function get_history_scope(db: DatabaseSync, session: SessionMetadata) {
-  return { ...session, readable_accounts: JSON.stringify(list_episode_history_accounts(db, session.session_ref)) };
+  return { ...session, account_grants: get_episode_history_grants(db, session.session_ref) };
 }
 
 type HistoryScope = ReturnType<typeof get_history_scope>;
 
 function scope_args(query: HistoryQuery<HistoryRow>, history: HistoryScope) {
-  if (query.account_scoped) return [history.session_ref, history.readable_accounts];
+  if (query.account_scoped) return [history.session_ref, history.account_grants];
   return [query.by_system ? history.system_ref : history.session_ref];
 }
 
 function list_history_rows<Result extends HistoryRow>(db: DatabaseSync, query: HistoryQuery<Result>, history: HistoryScope) {
   return db.prepare(`SELECT ${query.columns} ${query.scope} ORDER BY ${query.key}`).all(...scope_args(query, history))
-    .map(row => query.parse(row, db, history.session_ref));
+    .map(row => query.parse(row, db, history));
 }
 
 export const get_session_history = define_operation("read", z.uuid(), (db, session_ref) => {
@@ -199,7 +202,7 @@ export const get_session_history_page = define_operation("read", history_page_re
     for (let count = 1; count <= request.limit && !current.done; count++) {
       const { collection, after, row, parse } = current.value;
       const target = collections[collection];
-      const item = parse(row, db, session.session_ref);
+      const item = parse(row, db, history);
       const follows_item = target.length > 0 || (collection === "episode_records" && records.length > 0);
       bytes += Buffer.byteLength(JSON.stringify(item)) + Number(follows_item);
       if (collection === "execution_notifications" && target.length === 0) {

@@ -35,8 +35,8 @@ async function setup_for_tests(t: TestContext) {
     trading_logic: "Synthetic rules", entry_exit_conditions: "Synthetic conditions", position_management: "Synthetic limits",
   } });
   const version = z.uuid().parse((await post(own.path, z.looseObject({}).parse(system.approve))).version_ref);
-  async function bind(path: string) {
-    const draft = await post(path, { kind: "account_bind", account_ref: "demo-empty" });
+  async function bind(path: string, account_ref = "demo-empty") {
+    const draft = await post(path, { kind: "account_bind", account_ref });
     const confirmed = await post(path, z.looseObject({}).parse(draft.approve));
     assert.equal(confirmed.state, "active");
     return z.uuid().parse(confirmed.binding_ref);
@@ -47,17 +47,17 @@ async function setup_for_tests(t: TestContext) {
   db.exec("PRAGMA foreign_keys=ON");
   const now = Date.now();
 
-  function record(kind: string, session: string, content: object, account: string | null = null) {
+  function record(kind: string, session: string, content: object, account: string | null = null,
+    scope = {}, source = "synthetic", created_at = now) {
     const id = randomUUID();
     db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,revision,content_json,
-      schema_version,observed_at,created_at) VALUES (?,?,?,?,'{}','synthetic',1,?,1,?,?)`)
-      .run(id, kind, session, account, JSON.stringify(content), now, now);
+      schema_version,observed_at,created_at) VALUES (?,?,?,?,?,?,1,?,1,?,?)`)
+      .run(id, kind, session, account, JSON.stringify(scope), source, JSON.stringify(content), now, created_at);
     return id;
   }
 
-  function episode() {
+  function episode(attribution_record_ref = record("attribution", own.session, { snapshot: private_value })) {
     const episode_ref = randomUUID();
-    const attribution_record_ref = record("attribution", own.session, { snapshot: private_value });
     const closure_record_ref = record("receipt", own.session, { request: private_value });
     db.prepare(`INSERT INTO trading_episodes (id,session_id,system_id,pinned_version_id,status,attribution_record_id,
       closure_record_id,started_at,finished_at) SELECT ?,id,system_id,?,'ended',?,?,?,? FROM trading_sessions WHERE id=?`)
@@ -123,9 +123,9 @@ test("HTTP and CLI read the episode and attribution facts without raw evidence",
   const first = await f.read();
   assert.deepEqual(first.episodes, [episode]);
   assert.deepEqual(first.orders.map(row => [row.order_ref, row.revision]), [[own.order_ref, 3], [external.order_ref, 3]]);
-  assert.deepEqual(first.fills.map(row => [row.fill_ref, row.revision, row.executed_at_ms, row.source]),
-    [[own.fill_ref, 2, f.now, { record_ref: own.source, revision: 1 }],
-      [external.fill_ref, 2, f.now, { record_ref: external.source, revision: 1 }]]);
+  assert.deepEqual(first.fills.map(row => [row.fill_ref, row.order_ref, row.revision, row.executed_at_ms, row.source]),
+    [[own.fill_ref, own.order_ref, 2, f.now, { record_ref: own.source, revision: 1 }],
+      [external.fill_ref, external.order_ref, 2, f.now, { record_ref: external.source, revision: 1 }]]);
   assert.ok(!JSON.stringify(first).includes(unbound.order_ref));
   assert.ok(!JSON.stringify(first).includes(foreign.source));
   assert.deepEqual(first.context.records.find(row => row.record_ref === recap)?.content, {
@@ -229,6 +229,91 @@ test("signed Session pages freeze added collections and recheck account grants",
   assert.deepEqual(current.orders, []);
   assert.deepEqual(current.fills, []);
   assert.deepEqual(current.episodes, before.episodes);
+});
+
+test("manual attribution history keeps Session episodes and rechecks evidence visibility on every page", { timeout: 30_000 }, async t => {
+  const f = await setup_for_tests(t);
+  const scope_ref = z.uuid().parse(f.db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(f.own.session)?.id);
+  const scope = { scope_ref, binding_ref: f.binding, generation: 1 };
+  const payload = { basis: private_value, observation: { request: private_value } };
+  const evidence = f.record("attribution", f.own.session, payload, "demo-empty", scope, "user");
+  const hidden = [
+    f.record("attribution", f.own.session, payload, "demo-empty", { ...scope, generation: 2 }, "user"),
+    f.record("attribution", f.own.session, payload, "demo-open", scope, "user"),
+    f.record("attribution", f.other.session, payload, "demo-empty", scope, "user"),
+    f.record("attribution", f.own.session, payload, "demo-empty", scope, "agent"),
+    f.record("attribution", f.own.session, payload, "demo-empty", { ...scope, read_grant_revision: 1 }, "user"),
+    f.record("observation", f.own.session, payload, "demo-empty", scope, "user"),
+    f.record("attribution", f.own.session, payload, "demo-empty", { ...scope, scope_ref: randomUUID() }, "user"),
+  ];
+  const manual = f.episode(evidence);
+  const hidden_episodes = hidden.map(ref => ({ ...f.episode(ref), attribution_record_ref: null }));
+  const recap = f.recap(manual, "Manual episode recap", f.own.session, evidence);
+  const facts = f.facts({ origin: f.own.session, order_episode: manual.episode_ref });
+  f.db.prepare("UPDATE orders SET attribution_record_id=?,revision=revision+1 WHERE id=?").run(evidence, facts.order_ref);
+  f.db.prepare("UPDATE fills SET attribution_record_id=?,revision=revision+1 WHERE id=?").run(hidden[1] ?? null, facts.fill_ref);
+  const first = await f.read();
+  assert.deepEqual(first.episodes, [manual, ...hidden_episodes]);
+  assert.deepEqual(first.orders[0]?.attribution, { record_ref: evidence, revision: 1 });
+  assert.equal(first.fills[0]?.attribution, undefined);
+  assert.deepEqual(first.context.records.find(row => row.record_ref === evidence), {
+    record_ref: evidence, kind: "attribution", source: "user", revision: 1, created_at_ms: f.now,
+    supersedes_id: null, successor_ref: null, content: null,
+  });
+  assert.deepEqual(first.context.records.find(row => row.record_ref === recap)?.content, {
+    kind: "recap", episode_refs: [manual.episode_ref], sources: [
+      { record_ref: manual.closure_record_ref, revision: 1 }, { record_ref: evidence, revision: 1 },
+    ], target: { kind: "create" }, content: "Manual episode recap",
+  });
+  for (const ref of hidden) assert.ok(!JSON.stringify(first).includes(ref));
+  assert.equal(get_readable_record(f.db, f.own.session, { record_ref: hidden[5] ?? "", revision: 1 }), undefined);
+
+  const page = await f.read(f.own.path, "?limit=1");
+  assert.ok(page.next_cursor);
+  const later = f.record("attribution", f.own.session, payload, "demo-empty", scope, "user");
+  const next = await f.read(f.own.path, page_query(page.next_cursor, 100));
+  assert.ok(next.context.records.some(row => row.record_ref === evidence));
+  assert.ok(!JSON.stringify(next).includes(later));
+  assert.equal(next.next_cursor, null);
+
+  const unbind = await f.post(f.own.path, { kind: "account_unbind", binding_ref: f.binding });
+  assert.equal((await f.post(f.own.path, z.looseObject({}).parse(unbind.approve))).state, "closing");
+  await wait_for_for_tests(() => f.db.prepare("SELECT status FROM account_bindings WHERE id=?").get(f.binding)?.status === "closed");
+  await f.bind(f.other.path);
+  assert.equal((await f.read()).episodes[0]?.attribution_record_ref, evidence);
+  assert.ok(!JSON.stringify(await f.read(f.other.path)).includes(evidence));
+
+  f.db.prepare(`UPDATE accounts SET read_authorization_json='{"account_facts":false,"revision":1}' WHERE id='demo-empty'`).run();
+  const revoked = await f.read(f.own.path, page_query(page.next_cursor, 100));
+  assert.deepEqual(revoked.episodes, [{ ...manual, attribution_record_ref: null }, ...hidden_episodes]);
+  assert.deepEqual(revoked.orders, []);
+  assert.deepEqual(revoked.fills, []);
+  assert.ok(!JSON.stringify(revoked).includes(evidence));
+  const model = build_session_context(f.db, f.own.session, scope_ref, randomUUID());
+  assert.ok(!JSON.stringify(model).includes(evidence));
+  assert.ok(!JSON.stringify(model).includes(private_value));
+});
+
+test("manual evidence from a revoked grant stays hidden after a new grant", { timeout: 30_000 }, async t => {
+  const f = await setup_for_tests(t);
+  const account = randomUUID();
+  f.db.prepare(`INSERT INTO accounts (id,exchange,network,external_account_id,credential_config_ref,
+    capabilities_json,read_authorization_json,schema_version,created_at)
+    VALUES (?,'hyperliquid','replay','synthetic-account','core:hyperliquid:read','{"read_only":true}',?,1,?)`)
+    .run(account, '{"account_facts":true,"revision":1}', f.now);
+  const binding_ref = await f.bind(f.other.path, account);
+  const scope_ref = z.uuid().parse(f.db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(f.other.session)?.id);
+  const add_evidence = (revision: number) => f.record("attribution", f.other.session, { basis: private_value }, account,
+    { scope_ref, binding_ref, generation: 1, read_grant_revision: revision }, "user", Date.now());
+  const applied = f.db.prepare(`UPDATE accounts SET read_authorization_json=? WHERE id=?`);
+  const old = add_evidence(1);
+  assert.ok((await f.read(f.other.path)).context.records.some(record => record.record_ref === old));
+  applied.run('{"account_facts":false,"revision":2}', account);
+  assert.ok(!(await f.read(f.other.path)).context.records.some(record => record.record_ref === old));
+  applied.run('{"account_facts":true,"revision":3}', account);
+  const current = add_evidence(3);
+  assert.deepEqual((await f.read(f.other.path, "?limit=100")).context.records
+    .filter(record => record.kind === "attribution").map(record => record.record_ref), [current]);
 });
 
 test("model Session context bounds recent episode material and reads a recap by revision", { timeout: 30_000 }, async t => {
