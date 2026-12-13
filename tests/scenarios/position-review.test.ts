@@ -6,9 +6,13 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
+import type { TelegramClient } from "../../src/adapters/telegram/client.js";
 import { session_facts } from "../../src/contracts/facts.js";
 import { session_command, session_confirmation } from "../../src/contracts/session.js";
+import { outbox_operations } from "../../src/delivery/outbox-store.js";
+import { run_outbox } from "../../src/delivery/outbox-worker.js";
 import { initialize_connection, run_transaction } from "../../src/store/db-connection.js";
+import { open_database } from "../../src/store/db.js";
 import { session_operations, type SessionRequest } from "../../src/tool_runtime/session.js";
 import { record_synthetic_execution_observation } from "../../src/trading/synthetic-execution-facts.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
@@ -111,10 +115,11 @@ test("a normal partial fill is explained before the reconciler writes any fills"
   assert.deepEqual(f.outbox(), []);
 });
 
-test("a synthetic topic gets a readable review without creating a deliverable message", async t => {
+test("an unexplained change queues one review for the original Topic and rechecks it before sending", async t => {
   const dir = mkdtempSync(join(tmpdir(), "hrafn-review-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  using db = new DatabaseSync(join(dir, "review.sqlite"));
+  const path = join(dir, "review.sqlite");
+  using db = new DatabaseSync(path);
   await initialize_connection(db, 500);
   const write = <T>(op: () => T) => run_transaction(db, "write", 1, undefined, op);
   const origin: SessionRequest["origin"] = { channel: "telegram", source: "telegram:7", user_id: "8", raw: "synthetic",
@@ -145,12 +150,63 @@ test("a synthetic topic gets a readable review without creating a deliverable me
   assert.equal(record("1").kind, "recorded");
   assert.equal(record("1.0000").kind, "recorded");
   assert.equal(record("0.5", now - 31_000).kind, "blocked");
-  const read = () => z.array(z.object({ source: z.string() }))
+  const read = () => z.array(z.object({ source: z.string(), content: z.unknown() }))
     .parse(session_operations.get_session_history.run(db, session_ref)?.context.records)
     .filter(row => row.source === "position_review");
   assert.deepEqual(read(), []);
+  const changed = record("0.5");
+  assert.equal(changed.kind, "recorded");
   assert.equal(record("0.5").kind, "recorded");
-  assert.equal(record("0.5").kind, "recorded");
-  assert.equal(read()?.length, 1);
-  assert.equal(db.prepare(`SELECT count(*) n FROM outbox_messages WHERE dedupe_key LIKE 'position-review:%'`).get()?.n, 0);
+  assert.equal(read().length, 1);
+  const rows = db.prepare(`SELECT id,dedupe_key,status,target_snapshot_json FROM outbox_messages
+    WHERE dedupe_key LIKE 'position-review:%'`).all();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]?.dedupe_key, `position-review:${changed.record_ref}`);
+  assert.equal(rows[0]?.status, "queued");
+  assert.equal(rows[0]?.target_snapshot_json, JSON.stringify(origin.target));
+
+  db.prepare(`UPDATE outbox_messages SET status='cancelled',finished_at=?
+    WHERE status='queued' AND id<>?`).run(now, z.uuid().parse(rows[0]?.id));
+  const owner = randomUUID();
+  const claim = write(() => outbox_operations.claim_outbox_message.run(db, { owner, now }));
+  assert.ok(claim);
+  assert.equal(claim.id, rows[0]?.id);
+  const authorized = { id: claim.id, owner, claim_generation: claim.claim_generation, source: origin.source, users: [origin.user_id] };
+  const is_current = (auth = authorized) => outbox_operations.is_outbox_claim_current.run(db, auth);
+  assert.equal(is_current(), true);
+  assert.equal(is_current({ ...authorized, users: ["18"] }), false);
+  assert.equal(is_current({ ...authorized, source: "telegram:17" }), false);
+
+  db.exec("SAVEPOINT invalid_review");
+  db.prepare("UPDATE trading_sessions SET route_json=json_set(route_json,'$.topic.topic_id','20') WHERE id=?").run(session_ref);
+  assert.equal(is_current(), false);
+  db.exec("ROLLBACK TO invalid_review");
+  db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,revision,content_json,
+    schema_version,created_at,supersedes_id) SELECT ?,'correction',session_id,account_id,scope_json,source,revision+1,'{}',1,?,id
+    FROM context_records WHERE id=?`).run(randomUUID(), now, changed.record_ref);
+  assert.equal(is_current(), false);
+  db.exec("ROLLBACK TO invalid_review; RELEASE invalid_review");
+  assert.equal(is_current(), true);
+  write(() => outbox_operations.record_outbox_outcome.run(db, { ...authorized, outcome: { kind: "deferred" }, now }));
+
+  const worker = await open_database(path);
+  const stop = new AbortController();
+  const sends: unknown[] = [];
+  const client: TelegramClient = {
+    async request(method, params) {
+      sends.push({ method, params });
+      stop.abort();
+      return { kind: "ok", value: { message_id: 50, chat: { id: -9 }, message_thread_id: 10 } };
+    },
+    async get_updates() { assert.fail("Outbox must not poll Telegram"); },
+  };
+  try {
+    await run_outbox(worker, client, { source: origin.source, users: new Set([origin.user_id]), chats: new Set([origin.target.chat_id]) },
+      AbortSignal.any([stop.signal, AbortSignal.timeout(2000)]));
+  } finally {
+    await worker.close();
+  }
+  const { text } = z.object({ text: z.string() }).parse(read()[0]?.content);
+  assert.deepEqual(sends, [{ method: "sendMessage", params: { chat_id: "-9", message_thread_id: 10, text } }]);
+  assert.equal(db.prepare("SELECT status FROM outbox_messages WHERE id=?").get(claim.id)?.status, "sent");
 });

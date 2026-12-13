@@ -9,6 +9,9 @@ import { z } from "zod";
 import { read_grant_view } from "../../src/contracts/account-read.js";
 import { session_facts } from "../../src/contracts/facts.js";
 import { session_confirmation } from "../../src/contracts/session.js";
+import { outbox_operations } from "../../src/delivery/outbox-store.js";
+import { initialize_connection, run_transaction } from "../../src/store/db-connection.js";
+import { session_operations, type SessionRequest } from "../../src/tool_runtime/session.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
 
 const three_shorts = [["BTC", "-1"], ["ETH", "-2"], ["SOL", "-3"]];
@@ -38,13 +41,23 @@ test("read-only position review requires complete fresh observations in the same
   const account_ref = randomUUID();
   await app.start({ REPLAY_PORT: String(address.port), FIRST_REF: account_ref, SECOND_REF: randomUUID() }, "tests/contracts/facts-core.ts");
   using audit = new DatabaseSync(app.db, { readOnly: true });
+  using sql = new DatabaseSync(app.db, { timeout: 1000 });
+  await initialize_connection(sql, 1000);
+  const write = <T>(op: () => T) => run_transaction(sql, "write", 1, undefined, op);
+  const origin = { channel: "telegram", source: "telegram:7", user_id: "8", raw: "synthetic",
+    target: { channel: "telegram", chat_id: "-9", topic: { kind: "topic", topic_id: "10" } } } satisfies SessionRequest["origin"];
+  const created = write(() => session_operations.record_session_command.run(sql, { origin, request_id: randomUUID(),
+    now: Date.now(), operation: { kind: "create", args: { name: "Read-only review" } } }));
+  assert.equal(created.kind, "receipt");
+  const { result: { session_ref } } = z.object({ result: z.object({ session_ref: z.uuid() }) }).parse(JSON.parse(created.json));
+  write(() => sql.prepare("UPDATE outbox_messages SET status='cancelled',finished_at=max(?,created_at) WHERE status='queued'")
+    .run(Date.now()));
   const root = "/v1/sessions";
   const posted = async (path: string, body: object) => {
     const reply = await app.api(path, { method: "POST", id: randomUUID(), body });
     assert.equal(reply.status, 200);
     return reply.json();
   };
-  const { session_ref } = z.object({ session_ref: z.uuid() }).parse(await posted(root, { name: "Read-only review" }));
   const path = `${root}/${session_ref}`;
   const confirm = async (draft: object) => {
     const view = z.object({ approve: session_confirmation }).parse(await posted(path, draft));
@@ -100,17 +113,38 @@ test("read-only position review requires complete fresh observations in the same
   assert.deepEqual(await sample(smaller.slice(0, 2), same_time), changed);
   assert.equal(count(), 1);
 
+  const owner = randomUUID();
+  const claim = write(() => outbox_operations.claim_outbox_message.run(sql, { owner, now: Date.now() }));
+  assert.ok(claim);
+  assert.equal(audit.prepare("SELECT dedupe_key FROM outbox_messages WHERE id=?").get(claim.id)?.dedupe_key,
+    `position-review:${changed.source.record_ref}`);
+  const auth = { id: claim.id, owner, claim_generation: claim.claim_generation, source: origin.source, users: [origin.user_id] };
+  const is_current = () => outbox_operations.is_outbox_claim_current.run(audit, auth);
+  assert.equal(is_current(), true);
+
   await change_grant("revoke", 1);
+  assert.equal(is_current(), false);
   assert.equal((await sample([])).reason, "no_read_authorization");
   await change_grant("grant", 2);
+  assert.equal(is_current(), false);
   assert.equal((await sample([])).status, "current");
   assert.equal(count(), 1);
 
+  assert.equal((await sample(smaller)).status, "current");
+  assert.equal(count(), 2);
+  const later = write(() => outbox_operations.claim_outbox_message.run(sql, { owner, now: Date.now() }));
+  assert.ok(later);
+  const is_later_current = () => outbox_operations.is_outbox_claim_current.run(audit,
+    { ...auth, id: later.id, claim_generation: later.claim_generation });
+  assert.equal(is_later_current(), true);
+
   assert.equal(z.object({ state: z.string() }).parse(await confirm({ kind: "account_unbind", binding_ref: binding.binding_ref })).state,
     "closing");
+  assert.equal(is_later_current(), false);
   await wait_for_for_tests(() => audit.prepare("SELECT status FROM account_bindings WHERE id=?").get(binding.binding_ref)?.status === "closed");
   assert.equal(z.object({ generation: z.number() }).parse(await confirm({ kind: "account_bind", account_ref })).generation, 2);
+  assert.equal(is_later_current(), false);
   assert.equal((await sample(three_shorts)).status, "current");
-  assert.equal(count(), 1);
-  assert.equal(audit.prepare(`SELECT count(*) n FROM outbox_messages WHERE dedupe_key LIKE 'position-review:%'`).get()?.n, 1);
+  assert.equal(count(), 2);
+  assert.equal(audit.prepare(`SELECT count(*) n FROM outbox_messages WHERE dedupe_key LIKE 'position-review:%'`).get()?.n, 2);
 });

@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { telegram_target } from "../adapters/telegram/protocol.js";
+import { read_episode_recap } from "../context/active-recap.js";
+import { is_position_review_current, position_review_prefix } from "../context/position-review.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
 import { failed_session_input, failed_session_input_ref } from "../runtime/session-queue.js";
 import { get_failed_text_notice } from "../runtime/session-text.js";
@@ -209,6 +211,40 @@ export function has_sent_topic_reminder(db: DatabaseSync, args: {
 }
 
 const claim_authorization = z.object({ id, owner: id, claim_generation: revision, source: id, users: z.array(id) });
+const recap_prefix = "recap:";
+const topic_notice = z.object({ session_ref: z.uuid(), scope_ref: z.uuid(), system_ref: z.uuid(), version_ref: z.uuid().nullable(),
+  user_id: id, content_json: z.string() });
+const notice_content = z.strictObject({ text: id });
+
+function is_topic_notice_current(db: DatabaseSync, claim: z.infer<typeof claim_authorization>, key: string): boolean {
+  const origin = topic_notice.safeParse(db.prepare(`SELECT s.id session_ref,c.id scope_ref,s.system_id system_ref,
+      s.default_version_id version_ref,owner.principal_json->>'id' user_id,m.content_json
+    FROM outbox_messages m JOIN conversation_scopes c ON c.id=m.scope_id AND c.kind='session'
+    JOIN trading_sessions s ON s.id=c.session_id AND s.status='active' AND s.route_json=m.target_snapshot_json
+    JOIN trading_systems t ON t.id=s.system_id AND t.status<>'archived'
+    JOIN inbox_events owner ON owner.scope_id=c.id AND owner.seq=1 AND owner.source=? AND owner.kind='user_message'
+      AND owner.principal_json->>'kind'='user' AND owner.payload_json->>'target'=m.target_snapshot_json
+    WHERE m.id=? AND m.operation='send' AND m.view_id IS NULL AND m.health_revision IS NULL
+      AND m.target_snapshot_json->>'channel'='telegram' AND m.target_snapshot_json->>'$.topic.kind'='topic'`)
+    .get(claim.source, claim.id));
+  if (!origin.success || !claim.users.includes(origin.data.user_id)) return false;
+  const { session_ref, scope_ref, content_json } = origin.data;
+  const content = notice_content.safeParse(JSON.parse(content_json));
+  if (!content.success) return false;
+  const { text } = content.data;
+  if (key.startsWith(position_review_prefix)) {
+    return is_position_review_current(db, { session_ref, record_ref: key.slice(position_review_prefix.length), text });
+  }
+  const recap = read_episode_recap(db, origin.data, key.slice(recap_prefix.length));
+  if (recap.state !== "recap_available" || recap.text !== text) return false;
+  return !!db.prepare(`SELECT 1 FROM jobs j
+    JOIN agent_steps step ON step.background_job_id=j.id AND step.kind='tool' AND step.status='succeeded'
+    JOIN tool_calls call ON call.step_id=step.id AND call.tool_name='submit_background_result' AND call.status='succeeded'
+      AND call.idempotency_key=j.dedupe_key AND call.claim_generation=j.claim_generation AND call.canonical_call_id IS NULL
+    WHERE j.scope_id=? AND j.dedupe_key=? AND j.kind='recap' AND j.status='succeeded'
+      AND call.result_json->>'message_ref'=? AND call.result_json->>'record_ref'=?`)
+    .get(scope_ref, key, claim.id, recap.record_ref);
+}
 
 function has_committed_session_reply(db: DatabaseSync, message_ref: string, input_ref: string): boolean {
   return !!db.prepare(`SELECT 1 FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id AND r.scope_id=e.scope_id
@@ -342,8 +378,9 @@ export const outbox_operations = {
         SELECT 1 FROM health_settings h WHERE h.desired_enabled=1 AND h.revision=m.health_revision
           AND h.target_snapshot_json=m.target_snapshot_json))`).get(claim.id, claim.owner, claim.claim_generation);
     if (!message) return false;
-    if (message.scope_kind !== "session") return true;
     const key = z.string().parse(message.dedupe_key);
+    if (key.startsWith(position_review_prefix) || key.startsWith(recap_prefix)) return is_topic_notice_current(db, claim, key);
+    if (message.scope_kind !== "session") return true;
     if (message.order_view === 1 || key.startsWith("order-tool:")) return is_order_message_current(db, claim);
     if (key.startsWith("follow:")) {
       const origin = db.prepare(`SELECT json_extract(owner.principal_json,'$.id') user_id
