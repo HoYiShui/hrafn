@@ -2,7 +2,8 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
 import { read_account_identity } from "../contracts/account-read.js";
 import { source_version } from "../contracts/facts.js";
-import { history_episode, history_fill, history_order } from "../contracts/session-history.js";
+import { episode_evidence_source, history_episode, history_episode_closure, history_episode_participation,
+  history_fill, history_order, max_episode_participation_refs } from "../contracts/session-history.js";
 import { get_read_grant_revision } from "../trading/account-read.js";
 import { has_demo_account } from "../trading/bindings.js";
 
@@ -128,6 +129,82 @@ function list_recent_facts<Result>(db: DatabaseSync, query: { columns: string; s
 
 export const is_episode_evidence = `EXISTS (SELECT 1 FROM trading_episodes e WHERE e.session_id=r.session_id
   AND (e.attribution_record_id=r.id OR e.closure_record_id=r.id))`;
+const episode_evidence_scope = z.object({ record_ref: z.uuid(), content_json: z.string(), episode_ref: z.uuid(),
+  pinned_version_ref: z.uuid(), account_ref: z.string(), binding_ref: z.uuid(), generation: z.int().positive(),
+  read_grant_revision: z.int().nonnegative().nullable(), finished_at_ms: z.int().nonnegative().nullable() });
+const participation_content = history_episode_participation.omit({ kind: true, episode_ref: true });
+const closure_content = history_episode_closure.omit({ kind: true, episode_ref: true, participation: true, partial: true }).extend({
+  participation: z.array(source_version).min(1),
+});
+
+export function get_episode_evidence_content(db: DatabaseSync, session: string, grants: string, record_ref: string,
+  source: z.output<typeof episode_evidence_source>) {
+  const get_evidence = db.prepare(`SELECT r.id record_ref,r.content_json,e.id episode_ref,e.pinned_version_id pinned_version_ref,
+      b.account_id account_ref,b.id binding_ref,b.binding_generation generation,g.value read_grant_revision,e.finished_at finished_at_ms
+    FROM context_records r
+    JOIN trading_episodes e ON e.id=r.scope_json->>'episode_ref' AND e.session_id=r.session_id
+    JOIN account_bindings b ON b.id=r.scope_json->>'binding_ref' AND b.session_id=r.session_id
+      AND b.binding_generation=r.scope_json->>'generation' AND json_type(r.scope_json,'$.generation')='integer'
+    JOIN json_each(:grants) g ON g.key=b.account_id
+    WHERE r.session_id=:session AND r.id=:ref AND (:revision IS NULL OR r.revision=:revision)
+      AND r.source=:source AND r.kind='attribution' AND r.account_id IS NULL AND b.status='active' AND b.closed_at IS NULL
+      AND r.observed_at>=b.opened_at AND (r.scope_json->>'read_grant_revision') IS g.value
+      AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)
+      AND (r.source='episode:participation' OR (e.status='ended' AND e.closure_record_id=r.id))`);
+  const binding = episode_evidence_scope.safeParse(get_evidence.get({ session, grants, ref: record_ref, source, revision: null }));
+  if (!binding.success) return null;
+  const { episode_ref, pinned_version_ref, content_json, finished_at_ms, binding_ref, account_ref, generation,
+    read_grant_revision } = binding.data;
+  const source_is_readable = db.prepare(`SELECT 1 FROM context_records r
+    JOIN context_links l ON l.target_record_id=r.id AND l.source_record_id=:evidence AND l.relation='derived_from'
+    WHERE r.id=:record_ref AND r.revision=:revision AND r.session_id=:session AND r.account_id=:account_ref
+      AND r.kind IN ('observation','calculation') AND r.scope_json->>'binding_ref'=:binding_ref
+      AND coalesce(r.scope_json->>'generation',r.scope_json->>'binding_generation')=:generation
+      AND (r.scope_json->>'read_grant_revision') IS :read_grant_revision
+      AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)`);
+  const sources_are_readable = (evidence: string, sources: z.output<typeof source_version>[]) =>
+    sources.every(ref => !!source_is_readable.get({ ...ref, session, evidence, account_ref, binding_ref, generation, read_grant_revision }));
+
+  const get_participation = db.prepare(`SELECT 1 FROM fills f
+    JOIN orders p ON p.id=f.order_id AND p.account_id=f.account_id AND p.exchange_namespace=f.exchange_namespace
+    JOIN order_attempts t ON t.id=p.attempt_id AND t.session_id=:session AND t.binding_id=:binding_ref AND t.account_id=f.account_id
+    JOIN trading_sessions s ON s.id=:session JOIN json_each(:grants) permitted ON permitted.key=f.account_id
+    JOIN context_records o ON o.id=f.observation_id JOIN context_records po ON po.id=p.last_observation_id
+    JOIN context_records a ON a.id=p.attribution_record_id AND a.kind='attribution' AND a.source='episode:participation'
+      AND a.session_id=s.id AND a.account_id IS NULL AND a.scope_json->>'episode_ref'=:episode_ref
+      AND a.scope_json->>'binding_ref'=:binding_ref AND a.scope_json->>'generation'=:generation
+      AND (a.scope_json->>'read_grant_revision') IS permitted.value
+    WHERE f.id=:fill_ref AND f.revision=:fill_revision AND f.executed_at=:executed_at_ms AND f.attribution_record_id=:evidence
+      AND p.id=:order_ref AND p.revision>=:order_revision AND f.account_id=:account_ref
+      AND f.episode_id=:episode_ref AND p.episode_id=f.episode_id AND f.origin_session_id=s.id AND p.origin_session_id=s.id
+      AND f.attribution_source='submission' AND p.attribution_source='submission'
+      AND ${is_readable_session_fact("f", "o")} AND ${is_readable_session_fact("p", "po")}
+      AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=a.id)`);
+  function project_participation(evidence: string, json: string) {
+    const parsed = participation_content.safeParse(JSON.parse(json));
+    if (!parsed.success) return null;
+    const { basis, sources, pinned_version_ref: version, ...fact } = parsed.data;
+    if (version !== pinned_version_ref || !sources.some(ref => ref.record_ref === basis.record_ref && ref.revision === basis.revision)
+      || !get_participation.get({ ...fact, session, grants, evidence, episode_ref, account_ref, binding_ref, generation })
+      || !sources_are_readable(evidence, sources)) return null;
+    return { kind: "participation" as const, episode_ref, ...parsed.data };
+  }
+
+  if (source === "episode:participation") return project_participation(record_ref, content_json);
+  const parsed = closure_content.safeParse(JSON.parse(content_json));
+  if (!parsed.success) return null;
+  const closure = parsed.data;
+  if (closure.pinned_version_ref !== pinned_version_ref || closure.finished_at_ms !== finished_at_ms
+    || !sources_are_readable(record_ref, closure.sources)) return null;
+  for (const ref of closure.participation) {
+    const row = get_evidence.get({ session, grants, ref: ref.record_ref, revision: ref.revision, source: "episode:participation" });
+    if (row?.episode_ref !== episode_ref || row.binding_ref !== binding_ref || typeof row.content_json !== "string"
+      || !project_participation(ref.record_ref, row.content_json)) return null;
+  }
+  return { kind: "closure" as const, ...closure, episode_ref, participation: closure.participation.slice(0, max_episode_participation_refs),
+    ...(closure.participation.length > max_episode_participation_refs && { partial: true as const }) };
+}
+
 export const is_session_recap = `(r.kind='recap' AND json_type(r.content_json,'$.episode_refs')='array'
   AND json_array_length(r.content_json,'$.episode_refs')>0
   AND NOT EXISTS (SELECT 1 FROM json_each(r.content_json,'$.episode_refs') ref

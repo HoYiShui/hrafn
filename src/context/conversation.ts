@@ -1,8 +1,9 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
+import { episode_evidence_source } from "../contracts/session-history.js";
 import { current_follow_up } from "../watch/lifecycle.js";
 import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
-import { build_episode_context, get_episode_history_grants, get_recap_content, is_episode_evidence,
+import { build_episode_context, get_episode_evidence_content, get_episode_history_grants, get_recap_content, is_episode_evidence,
   is_session_recap } from "./episode-history.js";
 
 const readable = `r.session_id=? AND r.account_id IS NULL AND (r.kind IN ('memory','summary','evidence','correction','attribution')
@@ -18,10 +19,14 @@ const record_fields = `r.id record_ref,r.kind,r.source,r.revision,r.created_at c
     WHEN length(r.content_json)<=4096 THEN r.content_json ELSE json_object('excerpt',substr(r.content_json,1,2048),'partial',1) END content_json`;
 
 function project_model_record(db: DatabaseSync, session: string, row: Record<string, SQLOutputValue>, grants?: string) {
-  return row.kind === "recap" && typeof row.content_json === "string"
-    ? { ...row, content_json: JSON.stringify(get_recap_content(db, session,
-      grants ?? get_episode_history_grants(db, session), z.uuid().parse(row.record_ref), row.content_json, true)) }
-    : row;
+  if (row.kind === "recap" && typeof row.content_json === "string") {
+    return { ...row, content_json: JSON.stringify(get_recap_content(db, session,
+      grants ?? get_episode_history_grants(db, session), z.uuid().parse(row.record_ref), row.content_json, true)) };
+  }
+  const source = episode_evidence_source.safeParse(row.source);
+  if (row.kind !== "attribution" || !source.success || typeof row.record_ref !== "string") return row;
+  return { ...row, content_json: JSON.stringify(get_episode_evidence_content(db, session,
+    grants ?? get_episode_history_grants(db, session), row.record_ref, source.data)) };
 }
 
 export function get_readable_record(db: DatabaseSync, session: string, source: { record_ref: string; revision: number }) {
@@ -30,14 +35,17 @@ export function get_readable_record(db: DatabaseSync, session: string, source: {
   return row && project_model_record(db, session, row);
 }
 
-const recap_snapshot = z.object({ kind: z.literal("recap"), record_ref: z.uuid(), revision: z.int().positive(), content_json: z.string() });
+const protected_record_snapshot = z.object({ record_ref: z.uuid(), revision: z.int().positive(), content_json: z.string() });
+const scoped_record_snapshot = z.discriminatedUnion("kind", [protected_record_snapshot.extend({ kind: z.literal("recap") }),
+  protected_record_snapshot.extend({ kind: z.literal("attribution"), source: episode_evidence_source })]);
 const context_snapshot = z.object({ records: z.array(z.unknown()) });
 
 export function is_recap_context_current(db: DatabaseSync, session: string, snapshot: unknown) {
   const context = context_snapshot.safeParse(snapshot);
   return (context.success ? context.data.records : [snapshot]).every(entry => {
-    const recap = recap_snapshot.safeParse(entry);
-    return !recap.success || get_readable_record(db, session, recap.data)?.content_json === recap.data.content_json;
+    const record = scoped_record_snapshot.safeParse(entry);
+    if (!record.success || (record.data.kind === "attribution" && record.data.content_json === "null")) return true;
+    return get_readable_record(db, session, record.data)?.content_json === record.data.content_json;
   });
 }
 

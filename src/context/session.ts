@@ -1,7 +1,7 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
 import { system_content } from "../contracts/session.js";
-import { cursor_signature_bytes, history_collections, history_cursor_payload, history_page_request,
+import { cursor_signature_bytes, episode_evidence_source, history_collections, history_cursor_payload, history_page_request,
   max_api_response_bytes, type HistoryPageRequest } from "../contracts/session-history.js";
 import { instant } from "../contracts/watch.js";
 import { define_operation } from "../store/db-operation.js";
@@ -9,7 +9,7 @@ import type { DbValue } from "../store/db-protocol.js";
 import { session_watch_columns } from "../watch/lifecycle.js";
 import { get_recap_command_receipt, recap_receipt_unavailable } from "./active-recap.js";
 import { execution_notification_query } from "./execution-notifications.js";
-import { episode_history_query, fill_history_query, get_episode_history_grants, get_recap_content, is_episode_evidence,
+import { episode_history_query, fill_history_query, get_episode_evidence_content, get_episode_history_grants, get_recap_content, is_episode_evidence,
   is_readable_account_attribution, is_session_recap, order_history_query } from "./episode-history.js";
 
 const system_metadata = z.object({ system_ref: z.uuid(), version_ref: z.uuid().nullable(), name: z.string() });
@@ -109,8 +109,13 @@ const queries = {
     key: "r.rowid",
     account_scoped: true,
     parse({ content_json, ...row }, db, history) {
-      return { ...row, content: typeof content_json === "string"
-        ? get_recap_content(db, history.session_ref, history.account_grants, z.uuid().parse(row.record_ref), content_json) : null };
+      const source = episode_evidence_source.safeParse(row.source);
+      const content = typeof content_json === "string"
+        ? get_recap_content(db, history.session_ref, history.account_grants, z.uuid().parse(row.record_ref), content_json)
+        : row.kind === "attribution" && source.success && typeof row.record_ref === "string"
+          ? get_episode_evidence_content(db, history.session_ref, history.account_grants, row.record_ref, source.data)
+          : null;
+      return { ...row, content };
     },
   },
   orders: order_history_query,

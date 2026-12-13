@@ -40,6 +40,19 @@ export const execution_notification = z.object({
 });
 export const execution_notifications = z.array(execution_notification).optional();
 
+export const episode_evidence_source = z.enum(["episode:participation", "episode:closure"]);
+export const max_episode_participation_refs = 32;
+const episode_evidence = z.object({ episode_ref: z.uuid(), pinned_version_ref: z.uuid(),
+  sources: z.array(source_version).min(1).max(4) });
+export const history_episode_participation = episode_evidence.extend({
+  kind: z.literal("participation"), basis: source_version, executed_at_ms: history_key,
+  order_ref: z.uuid(), order_revision: history_key.positive(), fill_ref: z.uuid(), fill_revision: history_key.positive(),
+});
+export const history_episode_closure = episode_evidence.extend({
+  kind: z.literal("closure"), finished_at_ms: history_key,
+  participation: z.array(source_version).min(1).max(max_episode_participation_refs), partial: z.literal(true).optional(),
+});
+
 export const history_episode = z.object({
   episode_ref: z.uuid(), pinned_version_ref: z.uuid(), status: z.enum(["ongoing", "ended"]), started_at_ms: history_key,
   finished_at_ms: history_key.nullable(), attribution_record_ref: z.string().nullable(), closure_record_ref: z.string().nullable(),

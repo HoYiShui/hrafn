@@ -3,9 +3,11 @@ import { createHmac, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { z } from "zod";
-import { build_session_context, get_readable_record } from "../../src/context/conversation.js";
-import { history_collections, session_history_cursor } from "../../src/contracts/session-history.js";
-import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { build_session_context, get_readable_record, is_model_recap_context_current,
+  is_recap_tool_result_current } from "../../src/context/conversation.js";
+import { history_collections, max_api_response_bytes, session_history_cursor } from "../../src/contracts/session-history.js";
+import { create_core_fixture_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { create_simulator_for_tests } from "./simulator/fixture.js";
 
 const history = z.looseObject({
   episodes: z.array(z.record(z.string(), z.unknown())),
@@ -16,9 +18,9 @@ const history = z.looseObject({
 });
 const private_value = "synthetic-private-snapshot-and-request";
 
-async function setup_for_tests(t: TestContext) {
+async function setup_for_tests(t: TestContext, core_env?: NodeJS.ProcessEnv) {
   const app = await create_core_fixture_for_tests(t);
-  await app.start();
+  await app.start(core_env);
   async function post(path: string, body: object) {
     const response = await app.api(path, { method: "POST", id: randomUUID(), body });
     const value = z.looseObject({}).parse(await response.json());
@@ -96,7 +98,7 @@ async function setup_for_tests(t: TestContext) {
     assert.ok(!JSON.stringify(value).includes(private_value));
     return history.parse(value);
   }
-  return { app, own, other, db, now, record, episode, recap, facts, read, post, bind, binding };
+  return { app, own, other, db, now, record, episode, recap, facts, read, post, bind, binding, version };
 }
 
 function page_query(cursor: string, limit = 1) {
@@ -108,6 +110,135 @@ function sign_cursor_for_tests(token: string, payload: object) {
   const signature = createHmac("sha256", token).update("hrafn:session-history:").update(data).digest("base64url");
   return `${data}.${signature}`;
 }
+
+test("automatic episode evidence is traceable by revision while the binding and grant remain current", { timeout: 40_000 }, async t => {
+  const simulator = await create_simulator_for_tests();
+  t.after(() => simulator.dispose());
+  const { send_access, read_access } = await simulator.start();
+  const f = await setup_for_tests(t, { HRAFN_SIM_SEND_PORT: String(send_access.port), HRAFN_SIM_SEND_TOKEN: send_access.token });
+  const reconciler = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=reconciler"], {
+    HRAFN_DB_PATH: f.app.db, HRAFN_SIM_READ_PORT: String(read_access.port), HRAFN_SIM_READ_TOKEN: read_access.token,
+  });
+  t.after(async () => {
+    reconciler.child.kill("SIGTERM");
+    const result = await reconciler.finished;
+    assert.equal(result.status, 0, result.stderr);
+  });
+  await wait_for_for_tests(() => reconciler.stdout.includes('"kind":"reconciler_ready"'), 7000);
+  const refresh = async () => assert.equal((await f.app.api(`${f.own.path}/facts?refresh=1`)).status, 200);
+  await refresh();
+
+  async function trade(position_effect: "increase" | "reduce") {
+    const draft = await f.post(f.own.path, { kind: "order", items: [{ action: "place", market: "BTC",
+      side: position_effect === "increase" ? "sell" : "buy", position_effect, account_ref: "demo-empty",
+      binding_ref: f.binding, system_version_ref: f.version, quantity: { kind: "absolute", unit: "base", quantity: "0.02" },
+      method: { kind: "market" }, protections: [], account_impact: "Synthetic order" }] });
+    const approval = await f.post(f.own.path, z.looseObject({}).parse(draft.approve));
+    assert.equal(approval.state, "approved");
+    const [item] = z.tuple([z.uuid()]).parse(approval.item_refs);
+    const attempt = () => f.db.prepare("SELECT client_order_id FROM order_attempts WHERE item_id=? AND status='succeeded'").get(item);
+    await wait_for_for_tests(() => !!attempt());
+    const client_order_id = z.string().parse(attempt()?.client_order_id);
+    const { fill_id } = await simulator.fill_next({ account_id: "sim-demo-empty", client_order_id }, { sequence: 1, quantity: "0.02" });
+    const stored = () => f.db.prepare(`SELECT f.id fill_ref,f.revision fill_revision,o.id order_ref,o.revision order_revision,
+      f.executed_at executed_at_ms,f.episode_id episode_ref,f.attribution_record_id record_ref
+      FROM fills f JOIN orders o ON o.id=f.order_id WHERE f.exchange_fill_id=? AND f.episode_id IS NOT NULL`).get(fill_id);
+    await refresh();
+    await wait_for_for_tests(() => !!stored());
+    return z.object({ fill_ref: z.uuid(), fill_revision: z.int(), order_ref: z.uuid(), order_revision: z.int(),
+      executed_at_ms: z.int(), episode_ref: z.uuid(), record_ref: z.uuid() }).parse(stored());
+  }
+  const opened = await trade("increase");
+  const closed = await trade("reduce");
+  assert.equal(opened.episode_ref, closed.episode_ref);
+  const ended = () => f.db.prepare("SELECT closure_record_id FROM trading_episodes WHERE id=? AND status='ended'").get(opened.episode_ref);
+  await wait_for_for_tests(() => !!ended());
+  const closure_ref = z.uuid().parse(ended()?.closure_record_id);
+  const revisions = z.array(z.object({ record_ref: z.uuid(), revision: z.int() }));
+  const raw = (ref: string) => JSON.parse(z.string().parse(f.db.prepare("SELECT content_json FROM context_records WHERE id=?").get(ref)?.content_json));
+  const ref = (record_ref: string) => ({ record_ref, revision: 1 });
+  const expected = new Map<string, { kind: string }>();
+  for (const { record_ref, ...fact } of [opened, closed]) {
+    const { basis, sources } = z.object({ basis: revisions.element, sources: revisions }).parse(raw(record_ref));
+    const content = { kind: "participation", ...fact, pinned_version_ref: f.version, basis, sources };
+    expected.set(record_ref, content);
+  }
+  const closure = { kind: "closure", episode_ref: opened.episode_ref, pinned_version_ref: f.version,
+    finished_at_ms: closed.executed_at_ms, sources: z.object({ sources: revisions }).parse(raw(closure_ref)).sources,
+    participation: [ref(opened.record_ref), ref(closed.record_ref)] };
+  expected.set(closure_ref, closure);
+  const query = (record_ref: string) => get_readable_record(f.db, f.own.session, ref(record_ref));
+  const check = (result: z.infer<typeof history>, visible: boolean) => {
+    for (const [record_ref, content] of expected) {
+      const record = result.context.records.find(row => row.record_ref === record_ref);
+      assert.equal(record?.revision, 1);
+      assert.equal(record?.source, `episode:${content.kind}`);
+      assert.deepEqual(record?.content, visible ? content : null);
+    }
+  };
+  const path = f.own.path;
+  const response = await f.app.api(path, { authorized: false });
+  assert.equal(response.status, 401);
+  check(await f.read(), true);
+  for (const record_ref of expected.keys()) {
+    assert.deepEqual(JSON.parse(z.string().parse(query(record_ref)?.content_json)), expected.get(record_ref));
+    assert.equal(get_readable_record(f.db, f.other.session, ref(record_ref)), undefined);
+    assert.equal(get_readable_record(f.db, f.own.session, { record_ref, revision: 2 }), undefined);
+  }
+  const saved = { context_json: JSON.stringify(query(closure_ref)) };
+  const model_request = JSON.stringify({ messages: [{ content: JSON.stringify({ context: {} }) },
+    { content: [{ type: "tool_result", content: JSON.stringify(saved) }] }] });
+  assert.ok(is_recap_tool_result_current(f.db, f.own.session, saved));
+  assert.ok(is_model_recap_context_current(f.db, f.own.session, model_request));
+  const first = await f.read(path, "?limit=1");
+  assert.ok(first.next_cursor);
+  const continuation = page_query(first.next_cursor, 100);
+  const page = await f.app.api(path + continuation);
+  assert.equal(page.status, 200);
+  const text = await page.text();
+  assert.ok(Buffer.byteLength(text) <= max_api_response_bytes);
+  check(history.parse(JSON.parse(text)), true);
+  const cli = await f.app.cli(["session", f.own.session, "--limit", "100"]);
+  assert.equal(cli.status, 0, cli.stderr);
+  check(history.parse(JSON.parse(cli.stdout)), true);
+
+  const grant = f.db.prepare("UPDATE accounts SET read_authorization_json=? WHERE id='demo-empty'");
+  grant.run('{"account_facts":false,"revision":1}');
+  const revoked = await f.read(path, continuation);
+  check(revoked, false);
+  assert.deepEqual(revoked.orders, []);
+  assert.deepEqual(revoked.fills, []);
+  for (const record_ref of expected.keys()) assert.equal(query(record_ref)?.content_json, "null");
+  assert.equal(is_recap_tool_result_current(f.db, f.own.session, saved), false);
+  assert.equal(is_model_recap_context_current(f.db, f.own.session, model_request), false);
+  grant.run("{}");
+  f.db.exec("BEGIN IMMEDIATE");
+  try {
+    const replacement = f.record("attribution", f.own.session, { basis: private_value }, "demo-empty", {}, "user");
+    assert.equal(f.db.prepare("UPDATE fills SET attribution_record_id=?,revision=revision+1 WHERE id=?")
+      .run(replacement, closed.fill_ref).changes, 1);
+    assert.equal(query(closed.record_ref)?.content_json, "null");
+    assert.equal(query(closure_ref)?.content_json, "null");
+  } finally {
+    f.db.exec("ROLLBACK");
+  }
+
+  f.db.prepare(`INSERT INTO context_records (id,kind,session_id,supersedes_id,scope_json,source,revision,content_json,
+    schema_version,created_at) VALUES (?,'attribution',?,?,'{}','user',2,?,1,?)`)
+    .run(randomUUID(), f.own.session, opened.record_ref, JSON.stringify({ account: private_value }), Date.now());
+  const corrected = await f.read();
+  for (const record_ref of [opened.record_ref, closure_ref]) {
+    assert.equal(corrected.context.records.find(row => row.record_ref === record_ref)?.content, null);
+    assert.equal(query(record_ref)?.content_json, "null");
+  }
+  assert.deepEqual(corrected.context.records.find(row => row.record_ref === closed.record_ref)?.content, expected.get(closed.record_ref));
+  const unbind = await f.post(path, { kind: "account_unbind", binding_ref: f.binding });
+  assert.equal((await f.post(path, z.looseObject({}).parse(unbind.approve))).state, "closing");
+  await wait_for_for_tests(() => f.db.prepare("SELECT status FROM account_bindings WHERE id=?").get(f.binding)?.status === "closed");
+  assert.notEqual(await f.bind(path), f.binding);
+  check(await f.read(), false);
+  assert.equal(query(closed.record_ref)?.content_json, "null");
+});
 
 test("HTTP and CLI read the episode and attribution facts without raw evidence", { timeout: 30_000 }, async t => {
   const f = await setup_for_tests(t);
