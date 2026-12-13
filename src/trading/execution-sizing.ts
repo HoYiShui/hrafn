@@ -4,6 +4,7 @@ import { Finance } from "../adapters/exchanges/wire.js";
 import { order_intent, type OrderIntentFields } from "../contracts/order-proposals.js";
 import { parse_json_with_unique_keys } from "../contracts/strict-json.js";
 import { has_demo_account } from "./bindings.js";
+import { get_execution_impact_block } from "./execution-impact.js";
 import { get_execution_observation, get_ratio_observation, is_fresh_execution_observation,
   parse_market_positions, type ExecutionScope, type ObservedPosition } from "./synthetic-execution-facts.js";
 export { record_synthetic_execution_observation } from "./synthetic-execution-facts.js";
@@ -169,11 +170,8 @@ export function calculate_execution(db: DatabaseSync, item_ref: string, now: num
   }
   if (current.source.observed_at < original.source.observed_at) return blocked("stale_account_observation");
   if (original.facts.execution.frozen || original.facts.execution.combination !== "independent") return blocked("original_account_restricted");
-  const changed = get_market_position_signature(current.facts.positions, rule.market)
-    !== get_market_position_signature(original.facts.positions, rule.market);
-  const newly_accounted = current.facts.execution.accounted_attempt_refs
-    .some(ref => !original.facts.execution.accounted_attempt_refs.includes(ref));
-  if (changed && (intent.position_effect === "reduce" || !newly_accounted)) return blocked("position_changed");
+  if (intent.position_effect === "reduce" && get_market_position_signature(current.facts.positions, rule.market)
+    !== get_market_position_signature(original.facts.positions, rule.market)) return blocked("position_changed");
 
   const position = current.facts.positions.find(p => p.market === rule.market && p.side === opposite);
   const available = new Finance(current.facts.margin.value.available);
@@ -188,9 +186,10 @@ export function calculate_execution(db: DatabaseSync, item_ref: string, now: num
     return blocked("position_direction_conflict");
   }
   if (available.lt(required)) return blocked("insufficient_collateral");
-  if (!available.eq(original.facts.margin.value.available) && !newly_accounted) return blocked("collateral_changed");
-
   const trade = { market: symbol.data, side: intent.side, position_effect: intent.position_effect };
+  const impact_block = get_execution_impact_block(db, { scope, original, current, trade });
+  if (impact_block) return blocked(impact_block);
+
   return { kind: "ready", quantity: quantity.toFixed(), trade, calculation: {
     item_ref, view_ref: item.view_id, decision_ref: item.decision_id, account_ref: intent.account_ref,
     binding_ref: intent.binding_ref, position_effect: intent.position_effect, side: intent.side, sealed_basis: basis, rule,

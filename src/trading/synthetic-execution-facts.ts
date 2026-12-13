@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { simulator_order_impacts } from "../adapters/exchanges/simulator/protocol.js";
 import { Finance } from "../adapters/exchanges/wire.js";
 import { decimal } from "../contracts/facts.js";
 import { demo_account } from "../contracts/session.js";
@@ -17,7 +18,8 @@ const known_positions = z.union([positions, z.object({ kind: z.literal("known"),
 const snapshot = z.looseObject({ positions: known_positions, margin: z.object({ kind: z.literal("known"), value: z.object({
   asset: z.literal("USDC"), available: nonnegative,
 }) }), execution: z.strictObject({ frozen: z.boolean(), combination: z.enum(["independent", "unresolved"]),
-  reducible: positions, accounted_attempt_refs: z.array(z.uuid()).refine(refs => new Set(refs).size === refs.length).default([]) }) })
+  reducible: positions, accounted_attempt_refs: z.array(z.uuid()).refine(refs => new Set(refs).size === refs.length).default([]),
+  order_impacts: simulator_order_impacts.optional() }) })
   .refine(data => data.execution.reducible.every(reducible => {
     const held = data.positions.find(p => p.market === reducible.market && p.side === reducible.side);
     return held !== undefined && new Finance(reducible.quantity).lte(held.quantity);
@@ -98,7 +100,8 @@ export function record_synthetic_execution_observation(db: DatabaseSync, input: 
     return { kind: "blocked", reason: "invalid_synthetic_observation" };
   }
   const facts = snapshot.safeParse(parse_observation_json(content_json));
-  if (!facts.success || !is_fresh_execution_observation({ observed_at, created_at: now }, now)) {
+  if (!facts.success || facts.data.execution.order_impacts !== undefined
+    || !is_fresh_execution_observation({ observed_at, created_at: now }, now)) {
     return { kind: "blocked", reason: "invalid_synthetic_observation" };
   }
   if (!has_demo_account(db, account_ref) || !db.prepare(`SELECT 1 FROM account_bindings

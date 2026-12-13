@@ -168,12 +168,14 @@ function record_simulated_account(db: DatabaseSync, { binding, account }: z.infe
   const { account_id, observed_at_ms, execution, ...facts } = account;
   const now = Date.now();
   if (account_id !== `sim-${account_ref}` || !has_demo_account(db, account_ref)
-    || observed_at_ms > now || now - observed_at_ms > 30_000) return false;
+    || observed_at_ms > now || now - observed_at_ms > 30_000
+    || execution.order_impacts?.some(impact => impact.accepted_at_ms > observed_at_ms)) return false;
   const active = db.prepare(`SELECT 1 FROM account_bindings WHERE id=? AND session_id=? AND account_id=?
     AND binding_generation=? AND status='active' AND opened_at<=? AND closed_at IS NULL`)
     .get(binding_ref, session_ref, account_ref, generation, observed_at_ms);
   if (!active) return false;
   const accounted = db.prepare(`SELECT id FROM order_attempts WHERE binding_id=? AND account_id=? AND session_id=?
+    AND operation_key='place' AND client_order_id='synthetic-'||id AND status IN ('running','response_lost','succeeded')
     AND sent_at<=? AND id IN (SELECT value FROM json_each(?))`)
     .all(binding_ref, account_ref, session_ref, observed_at_ms, JSON.stringify(execution.accounted_attempt_refs));
   const content = { ...facts, execution: { ...execution, accounted_attempt_refs: accounted.map(row => row.id) } };

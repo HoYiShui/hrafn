@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { simulator_account_id, type SimulatorAccount } from "../../../src/adapters/exchanges/simulator/protocol.js";
+import { simulator_account_id, simulator_collateral_per_unit as collateral_per_unit,
+  type SimulatorAccount } from "../../../src/adapters/exchanges/simulator/protocol.js";
 import {
   format_units, get_execution_for_tests, get_initial_order_revision_for_tests, get_order_after_fill_for_tests,
   is_open_order_for_tests, order, order_update, quantity_units, receipt, stored_fill, stored_order, stored_submission, submission,
@@ -9,9 +10,9 @@ import {
 
 type DemoAccountId = z.infer<typeof simulator_account_id>;
 type Position = SimulatorAccount["positions"][number];
-const collateral_per_unit = { BTC: 50_000n, ETH: 2_500n, SOL: 100n };
 const account_order = z.strictObject({
   request: submission,
+  accepted_at_ms: order.shape.accepted_at_ms,
   cumulative_filled: order.shape.cumulative_filled,
   remaining_quantity: order.shape.remaining_quantity,
 });
@@ -88,7 +89,7 @@ export function open_ledger_for_tests() {
   const select_fills = db.prepare(`SELECT ${fill_columns} FROM fills WHERE order_id = ? ORDER BY length(fill_id), fill_id`);
   const select_order_updates = db.prepare("SELECT revision, snapshot, fill_id FROM order_updates WHERE order_id = ? ORDER BY revision");
   const select_account_orders = db.prepare(`
-    SELECT receipts.request,
+    SELECT receipts.request, orders.accepted_at AS accepted_at_ms,
       coalesce(json_extract(updates.snapshot, '$.cumulative_filled'), orders.cumulative_filled) AS cumulative_filled,
       coalesce(json_extract(updates.snapshot, '$.remaining_quantity'), orders.remaining_quantity) AS remaining_quantity
     FROM orders
@@ -129,24 +130,29 @@ export function open_ledger_for_tests() {
     }
     let available = quantity_units("50000");
     const accounted_attempt_refs: string[] = [];
+    const order_impacts: NonNullable<SimulatorAccount["execution"]["order_impacts"]> = [];
     for (const row of select_account_orders.all(account_id)) {
-      const { request, cumulative_filled, remaining_quantity } = account_order.parse(read_request(row));
+      const { request, accepted_at_ms, cumulative_filled, remaining_quantity } = account_order.parse(read_request(row));
       const { trade, client_order_id } = request;
       if (trade === undefined) continue;
       const filled = quantity_units(cumulative_filled);
       const remaining = quantity_units(remaining_quantity);
-      if (filled + remaining === 0n) continue;
       const { market, position_effect } = trade;
+      const increase = position_effect === "increase";
+      const collateral = (increase ? filled + remaining : filled) * collateral_per_unit[market];
+      order_impacts.push({ client_order_id, accepted_at_ms, trade, cumulative_filled, remaining_quantity,
+        collateral: format_units(collateral) });
+      if (filled + remaining === 0n) continue;
       const side = get_position_side(trade);
       const key = `${market}/${side}`;
       const position = positions_by_key.get(key) ?? { market, side, quantity: 0n, held: 0n };
-      if (position_effect === "increase") {
+      if (increase) {
         position.quantity += filled;
-        available -= (filled + remaining) * collateral_per_unit[market];
+        available -= collateral;
       } else {
         position.quantity -= filled;
         position.held += remaining;
-        available += filled * collateral_per_unit[market];
+        available += collateral;
       }
       positions_by_key.set(key, position);
       const ref = attempt_ref.safeParse(client_order_id.slice("synthetic-".length));
@@ -161,7 +167,7 @@ export function open_ledger_for_tests() {
     return {
       account_id, observed_at_ms: Date.now(), positions,
       margin: { kind: "known", value: { asset: "USDC", available: format_units(available) } },
-      execution: { frozen: false, combination: "independent", reducible, accounted_attempt_refs },
+      execution: { frozen: false, combination: "independent", reducible, accounted_attempt_refs, order_impacts },
     };
   }
 

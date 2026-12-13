@@ -43,6 +43,17 @@ export type Submission = z.infer<typeof submission>;
 const timestamp = z.int().nonnegative();
 export const simulator_account_id = z.enum(["sim-demo-empty", "sim-demo-open"]);
 const positions = z.array(z.strictObject({ market, side: z.enum(["long", "short"]), quantity: decimal }));
+export const simulator_collateral_per_unit = { BTC: 50_000n, ETH: 2_500n, SOL: 100n };
+const order_impact = z.strictObject({
+  client_order_id: order_ref.shape.client_order_id,
+  accepted_at_ms: timestamp,
+  trade: simulator_trade,
+  cumulative_filled: decimal,
+  remaining_quantity: decimal,
+  collateral: decimal,
+});
+export const simulator_order_impacts = z.array(order_impact)
+  .refine(entries => new Set(entries.map(entry => entry.client_order_id)).size === entries.length);
 export const simulator_account = z.strictObject({
   account_id: z.string(),
   observed_at_ms: timestamp,
@@ -56,6 +67,7 @@ export const simulator_account = z.strictObject({
     combination: z.literal("independent"),
     reducible: positions,
     accounted_attempt_refs: z.array(z.uuid()),
+    order_impacts: simulator_order_impacts.optional(),
   }),
 });
 export type SimulatorAccount = z.infer<typeof simulator_account>;
