@@ -3,6 +3,9 @@ import { evidence } from "./evidence.js";
 import { assistant_blocks, completion, general_work, parse_complete_message, response } from "./general.js";
 import { instant, note } from "./watch.js";
 import { order_confirmation, order_intent, order_publication, order_receipt, order_replacement } from "./order-proposals.js";
+import { parse_revision, parse_timestamp_ms } from "./parsers.js";
+import type { ContextRecordRef, EpisodeRef, FactAttributionArgs, FactAttributionReceipt, FillRef, OrderRef,
+  Revision, SystemVersionRef, TimestampMs, UserInputRef } from "./protocols.js";
 
 const order_item = z.strictObject({ kind: z.literal("order"), intent: order_intent });
 const create_proposal = z.strictObject({ items: z.array(order_item).min(1).max(8) });
@@ -41,6 +44,31 @@ const review = z.strictObject({ kind: z.literal("create"), draft: z.strictObject
   condition: note, purpose: note, trigger: z.strictObject({ kind: z.literal("review"), due_at_ms: instant }),
   basis: z.array(reference).min(1).max(16).optional() }) });
 const cancel = z.strictObject({ kind: z.literal("observation"), watch_ref: z.uuid(), expected_revision: z.int().positive(), reason: note });
+function attribution_ref<T extends string>() {
+  return z.uuid().pipe(z.custom<T>(value => z.uuid().safeParse(value).success));
+}
+
+const fill_ref = z.strictObject({ kind: z.literal("fill"), fill_ref: attribution_ref<FillRef>() });
+const fact = z.discriminatedUnion("kind", [fill_ref,
+  z.strictObject({ kind: z.literal("order"), order_ref: attribution_ref<OrderRef>() })]);
+const episode = z.strictObject({ kind: z.literal("episode"), episode_ref: attribution_ref<EpisodeRef>() });
+const unresolved = z.strictObject({ kind: z.literal("unresolved") });
+const attribution_revision = z.int().positive().pipe(z.custom<Revision>(value => parse_revision(value).kind === "ok"));
+const attribution_source = z.strictObject({ record_ref: attribution_ref<ContextRecordRef>(), revision: attribution_revision });
+export const fact_attribution_args = z.strictObject({ fact, basis: note, expected_revision: attribution_revision,
+  target: z.discriminatedUnion("kind", [episode, unresolved, z.strictObject({ kind: z.literal("new_episode"),
+    system_version_ref: attribution_ref<SystemVersionRef>(), start: z.strictObject({
+      fact: z.discriminatedUnion("kind", [fill_ref, z.strictObject({ kind: z.literal("participation_observation"), source: attribution_source })]),
+      started_at_ms: instant.pipe(z.custom<TimestampMs>(value => parse_timestamp_ms(value).kind === "ok")),
+    }), previous: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("first_episode") }),
+      episode.extend({ kind: z.literal("ended_episode"), closure: attribution_source })]),
+  })]),
+}) satisfies z.ZodType<FactAttributionArgs>;
+const fact_attribution_receipt = z.strictObject({ fact, input_ref: attribution_ref<UserInputRef>(),
+  attribution_record_ref: attribution_ref<ContextRecordRef>(), revision: attribution_revision,
+  target: z.discriminatedUnion("kind", [episode.extend({ disposition: z.enum(["existing", "created"]) }), unresolved]),
+}) satisfies z.ZodType<FactAttributionReceipt>;
+
 const catalog = {
   build_session_context: [context, "Read current Session context or one accessible record at the given revision."],
   get_proposal_view: [z.strictObject({ view_ref: z.uuid() }), "Read an original sealed Session display and its exact items. Reading or quoting never grants confirmation."],
@@ -48,6 +76,8 @@ const catalog = {
   replace_proposal_items: [replace_proposal_items, "When the active user explicitly requests a change to a specific display, supply its current ViewRef, all retained refs and disjoint remove or replace groups. No selection carries over to changed items."],
   record_order_confirmation: [order_choices, "Record all explicit decisions from this active user in one final call. Group by original display and decision. Include only explicitly selected items, each once, even for defer or reject. Clarify unclear scope or conditions. No order is sent."],
   record_evidence: [statement, "Save an unverified claim from this active input. Use unknown times with reasons when unavailable."],
+  record_fact_attribution: [fact_attribution_args, "Record the exact arguments in the active user's /attribute JSON command. "
+    + "Use the authorized fact reference and revision. Attribution grants no order approval and changes no native exchange facts."],
   record_memory: [memory, "Save discussion background based on current records. Never store authorization or balances."],
   register_watch: [review, "Request a one-time review in this Session under its confirmed system version. No execution."],
   cancel_watch: [cancel, "Cancel an ordinary observation at its expected revision. Cannot cancel a discussion timer."],
@@ -57,7 +87,8 @@ const catalog = {
 export const session_tools = Object.entries(catalog).map(([name, [schema, description]]) => {
   const { $schema, ...fields } = z.toJSONSchema(schema, {
     target: "draft-7",
-    ...((name === "create_proposal" || name === "replace_proposal_items") && { io: "input" as const }),
+    ...((name === "create_proposal" || name === "replace_proposal_items" || name === "record_fact_attribution")
+      && { io: "input" as const }),
     override({ jsonSchema }) {
       const { items } = jsonSchema;
       if (!Array.isArray(items) || items.length > 1) return;
@@ -80,7 +111,7 @@ function command<N extends keyof typeof catalog>(name: N) {
 }
 export const session_request = z.discriminatedUnion("tool_name", [
   command("build_session_context"), command("record_evidence"), command("record_memory"), command("register_watch"),
-  command("cancel_watch"), command("record_clarification_resolution"), command("record_input_processing"),
+  command("cancel_watch"), command("record_clarification_resolution"), command("record_fact_attribution"), command("record_input_processing"),
   command("get_proposal_view"), command("create_proposal"), command("replace_proposal_items"),
   command("record_order_confirmation").extend({ args: z.union([order_choices, order_confirmation.shape.args]) }),
 ]);
@@ -93,6 +124,7 @@ const result = z.union([
   z.strictObject({ watch_ref: z.uuid(), revision: z.int().positive(), registration: z.literal("pending") }),
   z.strictObject({ watch_ref: z.uuid(), revision: z.int().positive(), status: z.literal("cancelled") }),
   z.strictObject({ context_json: z.string() }),
+  fact_attribution_receipt,
   order_publication.extend({ ...proposal_message.shape, closures: z.array(closure) }),
   order_receipt.extend(proposal_message.shape),
   order_refusal.extend(proposal_message.shape),
@@ -102,7 +134,14 @@ const accepted = z.strictObject({ kind: z.literal("accepted"), value: result });
 export const session_receipt = z.strictObject({ schema_version: z.literal(1), kind: z.literal("session_tool"),
   tool_name: z.enum(Object.keys(catalog)), tool_call_ref: z.uuid(), input_ref: z.uuid(),
   outcome: z.union([accepted, z.strictObject({ kind: z.literal("duplicate"), canonical_tool_call_ref: z.uuid(), result: accepted }),
-    z.strictObject({ kind: z.literal("rejected"), reason: z.enum(["invalid_reference", "item_not_applicable", "input_not_eligible"]) })]) });
+    z.strictObject({ kind: z.literal("rejected"), reason: z.enum(["invalid_reference", "item_not_applicable", "input_not_eligible"]) })]) })
+  .refine(({ tool_name, outcome, input_ref }) => {
+    if (outcome.kind === "rejected") return true;
+    const { value } = outcome.kind === "duplicate" ? outcome.result : outcome;
+    return "attribution_record_ref" in value
+      ? tool_name === "record_fact_attribution" && value.input_ref === input_ref
+      : tool_name !== "record_fact_attribution";
+  }, "Mismatched fact attribution receipt");
 export const session_batch_limit = 8;
 const batch_refs = z.array(z.uuid()).max(session_batch_limit);
 export const session_access = session_work.extend({ schema_version: z.literal(1), kind: z.literal("session_access"),

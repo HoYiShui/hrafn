@@ -200,7 +200,151 @@ for (const explicit of [true, false]) {
   });
 }
 
-function setup_registration_for_tests(t: TestContext, content: ReturnType<typeof tool>[]) {
+const attribution_tool = "record_fact_attribution";
+const reject_attribution = { kind: "rejected", reason: "invalid_reference" };
+
+function seed_attribution_fill_for_tests(db: DatabaseSync, fill_ref: string, executed_at: number, account = "demo-empty",
+  observed_fill_id = "native-fill") {
+  const source = randomUUID();
+  const content = { order_id: 1, fills: [{ fill_id: observed_fill_id, price: "10.25", quantity: "0.2", executed_at_ms: executed_at }] };
+  db.prepare(`INSERT INTO context_records (id,kind,account_id,scope_json,source,revision,content_json,schema_version,observed_at,created_at)
+    VALUES (?,'observation',?,'{}','simulator:fill_events',1,?,1,?,?)`).run(source, account, JSON.stringify(content), executed_at, executed_at);
+  db.prepare(`INSERT INTO fills (id,account_id,exchange_namespace,exchange_fill_id,attribution_source,price,quantity,observation_id,executed_at,recorded_at)
+    VALUES (?,?,'BTC','native-fill','exchange','10.25','0.2',?,?,?)`).run(fill_ref, account, source, executed_at, executed_at);
+}
+
+test("current user attribution creates an Episode once and commits its receipt with the fact revision", (t) => {
+  const fill_ref = randomUUID();
+  let started_at_ms = 0;
+  const fact = { kind: "fill", fill_ref };
+  const app = setup_registration_for_tests(t, version_ref => {
+    started_at_ms = Date.now();
+    const args = { fact, target: { kind: "new_episode", system_version_ref: version_ref,
+      start: { fact, started_at_ms }, previous: { kind: "first_episode" } }, basis: "这笔外部成交开启新一轮", expected_revision: 1 };
+    return { text: `/attribute ${JSON.stringify(args)}`, content: [tool(attribution_tool, "first", args),
+      tool(attribution_tool, "duplicate", args), tool(attribution_tool, "changed", { ...args, basis: "另一段理由" })] };
+  });
+  seed_attribution_fill_for_tests(app.db, fill_ref, started_at_ms);
+  assert.throws(() => app.commit(0), /Invalid saved Session call/);
+  app.register(0);
+  const authorized = app.request(0);
+  assert.throws(() => app.run_commit({ ...authorized, core_instance: randomUUID() }), /Expired core instance/);
+  assert.throws(() => app.run_commit({ ...authorized, request: { ...authorized.request,
+    host: { ...authorized.request.host, input_ref: randomUUID() } } }), /Unbound Session tool/);
+  assert.throws(() => app.run_commit({ ...authorized, request: { ...authorized.request,
+    args: { ...authorized.request.args, expected_revision: 7 } } }), /Unbound Session tool/);
+  app.db.exec(`CREATE TEMP TRIGGER reject_attribution_receipt BEFORE UPDATE ON tool_calls WHEN NEW.status='succeeded'
+    BEGIN SELECT RAISE(ABORT, 'receipt cut'); END;`);
+  assert.throws(() => app.commit(0), /receipt cut/);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM trading_episodes").get()?.n, 0);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE kind='attribution'").get()?.n, 0);
+  assert.equal(app.db.prepare("SELECT revision FROM fills WHERE id=?").get(fill_ref)?.revision, 1);
+  app.db.exec("DROP TRIGGER reject_attribution_receipt");
+  const accepted = app.commit(0).outcome;
+  assert.equal(accepted.kind, "accepted");
+  const saved = z.object({ revision: z.literal(2), input_ref: z.literal(app.input_ref), attribution_record_ref: z.uuid(),
+    target: z.object({ kind: z.literal("episode"), disposition: z.literal("created"), episode_ref: z.uuid() }) }).parse(accepted.value);
+  assert.deepEqual(accepted.value, { ...saved, fact });
+  assert.deepEqual(JSON.parse(z.string().parse(app.row(0)?.result_json)), accepted.value);
+  assert.deepEqual({ ...app.db.prepare(`SELECT origin_session_id,episode_id,attribution_source,exchange_fill_id,quantity,revision
+    FROM fills WHERE id=?`).get(fill_ref) }, { origin_session_id: app.session_ref, episode_id: saved.target.episode_ref,
+    attribution_source: "user", exchange_fill_id: "native-fill", quantity: "0.2", revision: 2 });
+  app.reclaim();
+  assert.throws(() => app.run_commit(authorized), /Invalid or expired Run claim/);
+  assert.equal(app.access().receipts[0]?.outcome.kind, "accepted");
+  app.register(1);
+  assert.deepEqual(app.commit(1).outcome, { kind: "duplicate", canonical_tool_call_ref: authorized.request.host.tool_call_ref,
+    result: accepted });
+  app.register(2);
+  assert.deepEqual(app.commit(2).outcome, reject_attribution);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM trading_episodes").get()?.n, 1);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE kind='attribution'").get()?.n, 1);
+});
+
+for (const scenario of ["unrelated text", "revoked account", "another account", "stale revision", "mismatched native fill",
+  "superseding input"] as const) {
+  test(`manual attribution rejects ${scenario}`, (t) => {
+    const fill_ref = randomUUID();
+    const args = { fact: { kind: "fill", fill_ref }, target: { kind: "unresolved" }, basis: "请保留待定",
+      expected_revision: scenario === "stale revision" ? 2 : 1 };
+    const app = setup_registration_for_tests(t, () => ({ text: scenario === "unrelated text" ? "请勿改变归属"
+      : `/attribute ${JSON.stringify(args)}`, content: [tool(attribution_tool, "attempt", args)] }));
+    seed_attribution_fill_for_tests(app.db, fill_ref, Date.now() - 100, scenario === "another account" ? "demo-open" : "demo-empty",
+      scenario === "mismatched native fill" ? "different-fill" : "native-fill");
+    if (scenario === "superseding input") app.receive_text("请撤销之前的界定");
+    if (scenario === "revoked account") {
+      app.db.exec(`UPDATE accounts SET read_authorization_json='{"account_facts":false,"revision":1}' WHERE id='demo-empty'`);
+    }
+    app.register(0);
+    assert.deepEqual(app.commit(0).outcome, reject_attribution);
+    assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE kind='attribution'").get()?.n, 0);
+    assert.equal(app.db.prepare("SELECT revision FROM fills WHERE id=?").get(fill_ref)?.revision, 1);
+  });
+}
+
+for (const scenario of ["ended", "wrong closure revision", "still ongoing", "existing episode", "unresolved"] as const) {
+  test(`manual attribution checks Episode evidence for ${scenario}`, t => {
+    const fact = { kind: "fill", fill_ref: randomUUID() };
+    const episode_ref = randomUUID();
+    const closure_ref = randomUUID();
+    let version = "";
+    let start = 0;
+    const app = setup_registration_for_tests(t, version_ref => {
+      version = version_ref;
+      start = Date.now();
+      const target = scenario === "existing episode" ? { kind: "episode", episode_ref }
+        : scenario === "unresolved" ? { kind: "unresolved" }
+        : { kind: "new_episode", system_version_ref: version_ref, start: { fact, started_at_ms: start },
+          previous: { kind: "ended_episode", episode_ref, closure: { record_ref: closure_ref,
+            revision: scenario === "wrong closure revision" ? 2 : 1 } } };
+      const args = { fact, target, expected_revision: scenario === "unresolved" ? 2 : 1, basis: "Current user attribution" };
+      return { text: `/attribute ${JSON.stringify(args)}`, content: [tool(attribution_tool, "attribute", args)] };
+    });
+    seed_attribution_fill_for_tests(app.db, fact.fill_ref, start);
+    app.db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
+      VALUES (?,'observation',?,'{}','core',1,'{}',1,?)`).run(closure_ref, app.session_ref, start - 1);
+    const ongoing = scenario === "still ongoing" || scenario === "existing episode" || scenario === "unresolved";
+    app.db.prepare(`INSERT INTO trading_episodes (id,session_id,system_id,pinned_version_id,status,attribution_record_id,
+      closure_record_id,started_at,finished_at) SELECT ?,id,system_id,?,?,?,?,?,? FROM trading_sessions WHERE id=?`)
+      .run(episode_ref, version, ongoing ? "ongoing" : "ended", closure_ref, ongoing ? null : closure_ref,
+        start - 2, ongoing ? null : start - 1, app.session_ref);
+    if (scenario === "unresolved") {
+      app.db.prepare(`UPDATE fills SET origin_session_id=?,episode_id=?,attribution_record_id=?,revision=revision+1 WHERE id=?`)
+        .run(app.session_ref, episode_ref, closure_ref, fact.fill_ref);
+    }
+    app.register(0);
+    const outcome = app.commit(0).outcome;
+    if (scenario === "wrong closure revision" || scenario === "still ongoing") {
+      assert.deepEqual(outcome, reject_attribution);
+      assert.equal(app.db.prepare("SELECT revision FROM fills WHERE id=?").get(fact.fill_ref)?.revision, 1);
+    } else {
+      assert.equal(outcome.kind, "accepted");
+      assert.ok("attribution_record_ref" in outcome.value);
+      const { target, revision } = outcome.value;
+      assert.equal(revision, scenario === "unresolved" ? 3 : 2);
+      const updated = app.db.prepare("SELECT origin_session_id,episode_id FROM fills WHERE id=?").get(fact.fill_ref);
+      assert.equal(updated?.origin_session_id, app.session_ref);
+      if (scenario === "ended") {
+        assert.equal(target.kind, "episode");
+        assert.equal(target.disposition, "created");
+        assert.notEqual(target.episode_ref, episode_ref);
+        assert.equal(updated?.episode_id, target.episode_ref);
+        assert.equal(app.db.prepare("SELECT status FROM trading_episodes WHERE id=?").get(episode_ref)?.status, "ended");
+      } else if (scenario === "existing episode") {
+        assert.deepEqual(target, { kind: "episode", disposition: "existing", episode_ref });
+        assert.equal(updated?.episode_id, episode_ref);
+      } else {
+        assert.deepEqual(target, { kind: "unresolved" });
+        assert.equal(updated?.episode_id, null);
+      }
+    }
+    assert.equal(app.db.prepare("SELECT count(*) n FROM trading_episodes").get()?.n, scenario === "ended" ? 2 : 1);
+  });
+}
+
+type AttributionFixture = (version_ref: string) => { content: ReturnType<typeof tool>[]; text: string };
+
+function setup_registration_for_tests(t: TestContext, fixture: ReturnType<typeof tool>[] | AttributionFixture) {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
   db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
@@ -213,11 +357,30 @@ function setup_registration_for_tests(t: TestContext, content: ReturnType<typeof
   assert.equal(session.kind, "receipt");
   const session_ref = z.uuid().parse(JSON.parse(session.json).result.session_ref);
   const scope_ref = z.uuid().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
-  const event = execute(operations.record_inbound_event, { received_at: Date.now(),
-    authorization: { scope_ref, source: "http", principal: api_principal }, event: { kind: "user_message",
-      source_event_id: randomUUID(), payload_json: JSON.stringify({ text: "Save discussion background" }) } });
-  assert.equal(event.kind, "accepted");
-  const input_ref = event.event_ref;
+  function confirm_for_tests(command: object) {
+    const send = (operation: object) => execute(operations.record_session_command, { operation,
+      origin: { channel: "http" }, request_id: randomUUID(), now: Date.now() });
+    const draft = send({ kind: "command", session_ref, command });
+    assert.equal(draft.kind, "receipt");
+    const { approve } = JSON.parse(draft.json).result;
+    const confirmed = send({ kind: "command", session_ref, command: approve });
+    assert.equal(confirmed.kind, "receipt");
+    return JSON.parse(confirmed.json).result;
+  }
+  const { content, text } = typeof fixture === "function" ? (() => {
+    const version = confirm_for_tests({ kind: "system_version", content: { trading_logic: "synthetic",
+      entry_exit_conditions: "synthetic", position_management: "synthetic" } });
+    assert.equal(confirm_for_tests({ kind: "account_bind", account_ref: "demo-empty" }).state, "active");
+    return fixture(z.uuid().parse(version.version_ref));
+  })() : { content: fixture, text: "Save discussion background" };
+  function receive_text_for_tests(text: string) {
+    const event = execute(operations.record_inbound_event, { received_at: Date.now(),
+      authorization: { scope_ref, source: "http", principal: api_principal }, event: { kind: "user_message",
+        source_event_id: randomUUID(), payload_json: JSON.stringify({ text }) } });
+    assert.equal(event.kind, "accepted");
+    return event.event_ref;
+  }
+  const input_ref = receive_text_for_tests(text);
   function claim_for_tests() {
     const claim = execute(operations.claim_scope_work, { scope_ref, lease_owner: randomUUID(), lease_ms: 60_000 });
     assert.ok(claim);
@@ -258,8 +421,10 @@ function setup_registration_for_tests(t: TestContext, content: ReturnType<typeof
     core = { ...core, core_instance: randomUUID() };
   }
   return { db, session_ref, input_ref, access, request: request_for_tests, seed: seed_call_for_tests, reclaim: reclaim_for_tests,
+    receive_text: receive_text_for_tests,
     register: (index: number) => execute(operations.register_session_tool, request_for_tests(index)),
     commit: (index: number) => execute(operations.commit_session_tool, request_for_tests(index)),
+    run_commit: (request: unknown) => execute(operations.commit_session_tool, request),
     row: (index: number) => db.prepare("SELECT * FROM tool_calls WHERE id=?").get(request_for_tests(index).request.host.tool_call_ref),
   };
 }
