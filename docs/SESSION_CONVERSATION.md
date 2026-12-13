@@ -55,6 +55,8 @@ chat09b result --scope "session:$sid" --request-id demo-ask-09b
 
 如果 `/attribute` 已保存归属更正，但原模型回复因快照失效而中止，按 `notice` 使用 `/finish` 或 `finish_text`。core 会核对原工具回执、当前订单或成交、对应观测和读取授权。结束成功后，`retained_refs` 包含保留的归属记录。需要解绑时，请重新确认。
 
+如果 `record_evidence` 已保存一条新证据，而本轮模型引用的另一条旧证据随后被更正，恢复原批次时可能出现 `access_denied`。先查这条输入的 `notice`。若提示可保留已保存的记录，原发送者核对后可在原渠道使用 `/finish` 或 `finish_text`，再检查 `retained_refs`。需要继续讨论时，发一条新消息并引用更正后的证据。
+
 处理失败输入后，逐条用原请求 ID 查同批消息的 `result`。仍为 `pending` 的消息会继续处理。若权限变化导致整批 `failed`，恢复权限不会自动重放这些消息。每条失败消息都要由原发送者在原渠道按各自的 `notice` 处理，包括未被撤权的发送者。未处理完的前序文本仍会阻止确认。
 
 全部前序文本处理完后，重新核对展示，换新请求 ID 或再次点击确认。重投旧请求始终返回原拒绝。

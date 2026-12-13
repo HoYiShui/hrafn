@@ -6,7 +6,9 @@ English · [简体中文](README.md)
 
 Hrafn is a personal AI assistant for discretionary trading. In a Telegram topic, you can explain why a pullback caught your attention, schedule a review after the close, and compare your reasoning with later fills. The TypeScript backend keeps conversations, reminders, and trading records in SQLite. It can follow up while your client is closed.
 
-**Order submission is off by default.** General and session topics can read public Hyperliquid mainnet data. [Testnet execution](docs/HL_TESTNET.md) requires explicit configuration, a time-limited grant, and approval for each item. It has only been tested with synthetic data. Mainnet order submission is disabled. Backpack orders are covered by offline replays.
+**Order submission is off by default.** General and session topics can read public Hyperliquid mainnet data. [Testnet execution](docs/HL_TESTNET.md) requires explicit configuration and a time-limited grant. To approve individual items, use the buttons on the original proposal or an [authenticated HTTP request](docs/ORDER_PROPOSALS.md#在本机读取和选择). Text replies cannot approve Testnet orders.
+
+Testnet orders have only been tested with synthetic data. Mainnet order submission is disabled. The public order book recovered automatically in one disconnect drill. Long-term stability and clean shutdown remain unverified. Backpack orders are covered by offline replays. [See the acceptance results](docs/BACKEND_ACCEPTANCE.md#个人内测验收).
 
 ## What it does
 
