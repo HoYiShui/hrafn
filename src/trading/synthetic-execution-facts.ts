@@ -27,9 +27,9 @@ const snapshot = z.looseObject({ positions: known_positions, margin: z.object({ 
 const observation = z.object({ record_ref: z.uuid(), revision: z.int().positive(), observed_at: timestamp,
   created_at: timestamp, content_json: z.string() });
 const scope_schema = binding_identity.extend({ account_ref: demo_account });
-const version = observation.pick({ record_ref: true, revision: true });
+export const execution_observation_ref = observation.pick({ record_ref: true, revision: true });
 const observation_input = scope_schema.extend({ observed_at: timestamp, now: timestamp, content: z.unknown(),
-  supersedes: version.optional() });
+  supersedes: execution_observation_ref.optional() });
 
 export type ExecutionScope = z.input<typeof binding_identity>;
 export type ObservedPosition = z.infer<typeof position>;
@@ -56,16 +56,25 @@ export function parse_market_positions(raw: unknown, market: string) {
   if (parsed.success) return parsed.data;
 }
 
-export function get_execution_observation(db: DatabaseSync, scope: ExecutionScope, before: number | null) {
+type ObservationLookup = { kind: "current" } | { kind: "seal" | "legacy"; at: number }
+  | { kind: "pinned"; reference: z.infer<typeof execution_observation_ref> };
+
+export function get_execution_observation(db: DatabaseSync, scope: ExecutionScope, lookup: ObservationLookup = { kind: "current" }) {
   const { account_ref, session_ref, binding_ref, generation } = scope;
-  const result = observation.extend({ superseded: z.literal(0) }).safeParse(db.prepare(`SELECT
-    r.id record_ref,r.revision,r.observed_at,r.created_at,r.content_json,
-    EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id AND (? IS NULL OR n.created_at<?)) superseded
-    FROM context_records r WHERE r.kind='observation' AND r.source='synthetic' AND r.account_id=?
-      AND r.session_id=? AND json_extract(r.scope_json,'$.binding_ref')=? AND json_extract(r.scope_json,'$.generation')=?
-      AND (? IS NULL OR r.created_at<?)
-    ORDER BY r.observed_at DESC,r.created_at DESC,r.rowid DESC LIMIT 1`)
-    .get(before, before, account_ref, session_ref, binding_ref, generation, before, before));
+  const columns = "r.id record_ref,r.revision,r.observed_at,r.created_at,r.content_json";
+  const scoped = `r.kind='observation' AND r.source='synthetic' AND r.account_id=? AND r.session_id=?
+    AND json_extract(r.scope_json,'$.binding_ref')=? AND json_extract(r.scope_json,'$.generation')=?`;
+  const at = "at" in lookup ? lookup.at : null;
+  const comparison = lookup.kind === "legacy" ? "<" : "<=";
+  const row = lookup.kind === "pinned"
+    ? db.prepare(`SELECT ${columns},0 superseded FROM context_records r WHERE ${scoped} AND r.id=? AND r.revision=?`)
+      .get(account_ref, session_ref, binding_ref, generation, lookup.reference.record_ref, lookup.reference.revision)
+    : db.prepare(`SELECT ${columns},EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id
+        AND (? IS NULL OR n.created_at${comparison}?)) superseded
+      FROM context_records r WHERE ${scoped} AND (? IS NULL OR r.created_at${comparison}?)
+      ORDER BY r.observed_at DESC,r.created_at DESC,r.rowid DESC LIMIT 1`)
+      .get(at, at, account_ref, session_ref, binding_ref, generation, at, at);
+  const result = observation.extend({ superseded: z.literal(0) }).safeParse(row);
   if (!result.success) return { kind: "blocked", reason: "missing_account_observation" } as const;
   const { content_json, superseded: _, ...source } = result.data;
   const facts = snapshot.safeParse(parse_observation_json(content_json));
@@ -73,7 +82,7 @@ export function get_execution_observation(db: DatabaseSync, scope: ExecutionScop
   return { kind: "observation" as const, source, facts: facts.data };
 }
 
-export function get_ratio_observation(db: DatabaseSync, scope: ExecutionScope, basis: z.infer<typeof version>) {
+export function get_ratio_observation(db: DatabaseSync, scope: ExecutionScope, basis: z.infer<typeof execution_observation_ref>) {
   const { account_ref, session_ref, binding_ref, generation } = scope;
   const result = observation.safeParse(db.prepare(`SELECT r.id record_ref,r.revision,r.observed_at,r.created_at,r.content_json
     FROM context_records r WHERE r.id=? AND r.revision=? AND r.kind='observation' AND r.source='synthetic' AND r.account_id=?

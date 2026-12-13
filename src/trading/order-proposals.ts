@@ -10,6 +10,7 @@ import { parse_timestamp_ms } from "../contracts/parsers.js";
 import { get_text_barrier } from "../runtime/session-text.js";
 import { has_demo_account } from "./bindings.js";
 import { get_actionable_order_item_refs, get_proposal_view, record_proposal_decision, seal_proposal_view } from "./proposal-views.js";
+import { execution_observation_ref, get_execution_observation } from "./synthetic-execution-facts.js";
 
 export const simulation_payload = JSON.stringify({ simulation: true });
 
@@ -19,9 +20,10 @@ type Quantity = Place["quantity"];
 const cancellation_basis = z.object({ exchange_namespace: z.string(), exchange_order_id: z.string(),
   quantity: z.string().nullable(), price: z.string().nullable(), status: z.enum(["open", "partially_filled"]) });
 const order_basis = z.object({ item_ref: z.uuid(), generation: z.int().positive(), version_ref: z.uuid(),
-  quantities: z.array(z.string()), cancellation: z.union([cancellation_basis, z.string()]).nullable() });
+  quantities: z.array(z.string()), cancellation: z.union([cancellation_basis, z.string()]).nullable(),
+  account_observation: execution_observation_ref.nullable().optional() });
 type OrderBasis = z.infer<typeof order_basis>;
-type CurrentBasis = Omit<OrderBasis, "item_ref" | "cancellation"> & { cancellation: z.infer<typeof cancellation_basis> | null };
+type CurrentBasis = Omit<OrderBasis, "item_ref" | "cancellation" | "account_observation"> & { cancellation: z.infer<typeof cancellation_basis> | null };
 type OrderAvailability = { kind: "actionable"; status?: string } | { kind: "inactive"; status: string };
 type DisplayItem = { basis: OrderBasis; intent: OrderIntentFields; availability: OrderAvailability };
 const position = z.object({ market: z.string(), side: z.enum(["long", "short"]), quantity: decimal });
@@ -90,7 +92,13 @@ function build_order_basis(db: DatabaseSync, input: OrderContext, intent: OrderI
 
 function build_order_item(db: DatabaseSync, input: OrderContext, intent: OrderIntentFields): DisplayItem | null {
   const basis = build_order_basis(db, input, intent);
-  return basis ? { intent, basis: { item_ref: randomUUID(), ...basis }, availability: { kind: "actionable" } } : null;
+  if (!basis) return null;
+  const observation = intent.action === "place" ? get_execution_observation(db, {
+    account_ref: intent.account_ref, session_ref: input.session_ref, binding_ref: intent.binding_ref, generation: basis.generation,
+  }, { kind: "seal", at: input.now }) : undefined;
+  const account_observation = observation?.kind === "observation" ? execution_observation_ref.parse(observation.source) : null;
+  return { intent, basis: { item_ref: randomUUID(), ...basis, ...(observation && { account_observation }) },
+    availability: { kind: "actionable" } };
 }
 
 function render_cancellation_basis(basis: z.infer<typeof cancellation_basis>) {

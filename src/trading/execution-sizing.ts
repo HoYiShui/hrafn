@@ -1,11 +1,13 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { history } from "../adapters/exchanges/simulator/protocol.js";
 import { Finance } from "../adapters/exchanges/wire.js";
+import { decimal } from "../contracts/facts.js";
 import { order_intent, type OrderIntentFields } from "../contracts/order-proposals.js";
 import { parse_json_with_unique_keys } from "../contracts/strict-json.js";
 import { has_demo_account } from "./bindings.js";
 import { get_execution_impact_block } from "./execution-impact.js";
-import { get_execution_observation, get_ratio_observation, is_fresh_execution_observation,
+import { execution_observation_ref, get_execution_observation, get_ratio_observation, is_fresh_execution_observation,
   parse_market_positions, type ExecutionScope, type ObservedPosition } from "./synthetic-execution-facts.js";
 export { record_synthetic_execution_observation } from "./synthetic-execution-facts.js";
 
@@ -16,13 +18,19 @@ const rules = {
 } as const;
 const market = z.enum(["BTC", "ETH", "SOL"]);
 const sealed_basis = z.object({ items: z.array(z.object({ item_ref: z.uuid(), generation: z.int().positive(),
-  version_ref: z.uuid(), quantities: z.array(z.string()), cancellation: z.unknown() })) });
+  version_ref: z.uuid(), quantities: z.array(z.string()), cancellation: z.unknown(),
+  account_observation: execution_observation_ref.nullable().optional() })) });
 const approved_item = z.object({ intent_json: z.string(), calculation_basis_json: z.string(), account_id: z.string(),
-  session_id: z.uuid(), proposal_id: z.uuid(), view_id: z.uuid(), decision_id: z.uuid(),
+  session_id: z.uuid(), proposal_id: z.uuid(), view_id: z.uuid(), current_view_id: z.uuid(), decision_id: z.uuid(),
   sealed_at: z.int().nonnegative(), approved_at: z.int().nonnegative(), ordinal: z.int().nonnegative() });
-const view_item = z.object({ intent_json: z.string(), status: z.string(), item_ref: z.uuid(), ordinal: z.int().nonnegative() });
+const view_item = z.object({ intent_json: z.string(), status: z.string(), item_ref: z.uuid(), ordinal: z.int().nonnegative(),
+  started: z.union([z.literal(0), z.literal(1)]) });
 const attempt = z.object({ attempt_ref: z.uuid(), status: z.string(), sent_at: z.int().nonnegative().nullable(),
-  finished_at: z.int().nonnegative().nullable(), reconciliation_outcome: z.string().nullable(), binding_id: z.uuid() });
+  finished_at: z.int().nonnegative().nullable(), reconciliation_outcome: z.string().nullable(), binding_id: z.uuid(),
+  client_order_id: z.string() });
+const cancelled_order = z.object({ exchange_order_id: z.string(), account_id: z.string(), filled_quantity: decimal,
+  observed_at: z.int().nonnegative(), content_json: z.string() });
+const started_attempt = "(a.sent_at IS NOT NULL OR a.status IN ('running','response_lost','succeeded'))";
 const floor_policies = new Set(["floor", "向下", "向下取整", "向下按合成市场步长"]);
 
 type Blocked = { kind: "blocked"; reason: string };
@@ -42,23 +50,49 @@ function parse_stored_json(json: string): unknown {
 
 function get_approved_item(db: DatabaseSync, item_ref: string) {
   return approved_item.safeParse(db.prepare(`SELECT i.intent_json,i.account_id,i.session_id,i.proposal_id,
-    v.id view_id,v.calculation_basis_json,v.sealed_at,d.id decision_id,d.created_at approved_at,m.ordinal
+    v.id view_id,v.calculation_basis_json,v.sealed_at,d.id decision_id,d.created_at approved_at,m.view_id current_view_id,m.ordinal
     FROM proposal_items i JOIN proposal_views v ON v.id=i.approved_view_id
     JOIN proposal_decisions d ON d.id=i.approval_decision_id AND d.action='approve' AND d.outcome='accepted'
-    JOIN proposal_view_items m ON m.view_id=v.id AND m.item_id=i.id
+    JOIN proposal_view_items approved ON approved.view_id=v.id AND approved.item_id=i.id
+    JOIN proposal_view_items m ON m.item_id=i.id AND m.view_id=(SELECT id FROM proposal_views
+      WHERE proposal_id=i.proposal_id AND sealed_at IS NOT NULL ORDER BY revision DESC LIMIT 1)
     WHERE i.id=? AND i.kind='order' AND i.status IN ('approved','executing')`).get(item_ref));
+}
+
+function get_zero_fill_cancellation_at(db: DatabaseSync, entry: z.infer<typeof attempt>) {
+  if (entry.sent_at === null || entry.status !== "succeeded" || entry.reconciliation_outcome !== "succeeded") return;
+  const [order, other] = db.prepare(`SELECT o.status,o.exchange_order_id,o.account_id,o.filled_quantity,r.content_json,r.observed_at,
+      (o.exchange_namespace='simulator' AND o.attribution_source='submission' AND r.kind='observation'
+        AND r.source='simulator:history' AND r.account_id=o.account_id AND r.session_id=o.origin_session_id
+        AND json_extract(r.scope_json,'$.attempt_ref')=o.attempt_id AND json_extract(r.scope_json,'$.binding_ref')=?
+        AND NOT EXISTS (SELECT 1 FROM fills f WHERE f.order_id=o.id)) verified
+    FROM orders o JOIN context_records r ON r.id=o.last_observation_id WHERE o.attempt_id=? LIMIT 2`)
+    .all(entry.binding_id, entry.attempt_ref);
+  if (!order || other || order.verified !== 1 || order.status !== "cancelled") return;
+  const row = cancelled_order.safeParse(order);
+  if (!row.success || !new Finance(row.data.filled_quantity).isZero()) return;
+  const evidence = history.safeParse(parse_stored_json(row.data.content_json));
+  if (!evidence.success || evidence.data.kind !== "found" || evidence.data.fills.length !== 0) return;
+  const native = evidence.data.order;
+  if (native.status === "cancelled" && String(native.order_id) === row.data.exchange_order_id
+    && native.client_order_id === entry.client_order_id && native.account_id === `sim-${row.data.account_id}`
+    && evidence.data.observed_at_ms === row.data.observed_at && row.data.observed_at >= entry.sent_at
+    && new Finance(native.cumulative_filled).isZero() && new Finance(native.remaining_quantity).isZero()) {
+    return evidence.data.observed_at_ms;
+  }
 }
 
 function get_combination_predecessors(db: DatabaseSync, item: z.infer<typeof approved_item>, intent: Place, item_ref: string) {
   if (db.prepare(`SELECT 1 FROM proposal_items i
     WHERE (i.kind='order' AND i.proposal_id=? AND i.approval_decision_id IS NOT NULL AND EXISTS (
-      SELECT 1 FROM order_attempts a WHERE a.item_id=i.id) AND NOT EXISTS (
+      SELECT 1 FROM order_attempts a WHERE a.item_id=i.id AND ${started_attempt}) AND NOT EXISTS (
       SELECT 1 FROM proposal_view_items m WHERE m.view_id=? AND m.item_id=i.id))
     OR (i.kind='arrangement' AND i.session_id=? AND i.status IN ('approved','executing','completed')) LIMIT 1`)
-    .get(item.proposal_id, item.view_id, item.session_id)) return blocked("unresolved_combination");
-  const siblings = z.array(view_item).safeParse(db.prepare(`SELECT i.id item_ref,i.intent_json,i.status,m.ordinal
+    .get(item.proposal_id, item.current_view_id, item.session_id)) return blocked("unresolved_combination");
+  const siblings = z.array(view_item).safeParse(db.prepare(`SELECT i.id item_ref,i.intent_json,i.status,m.ordinal,
+    EXISTS (SELECT 1 FROM order_attempts a WHERE a.item_id=i.id AND ${started_attempt}) started
     FROM proposal_view_items m JOIN proposal_items i ON i.id=m.item_id
-    WHERE m.view_id=? AND (i.approval_decision_id IS NOT NULL OR i.id=?) ORDER BY m.ordinal`).all(item.view_id, item_ref));
+    WHERE m.view_id=? AND i.approval_decision_id IS NOT NULL ORDER BY m.ordinal`).all(item.current_view_id));
   if (!siblings.success) return blocked("unresolved_combination");
   if (siblings.data.length === 1) return { kind: "known" as const, attempts: [] };
   for (const sibling of siblings.data) {
@@ -69,10 +103,11 @@ function get_combination_predecessors(db: DatabaseSync, item: z.infer<typeof app
       return blocked("unresolved_combination");
     }
   }
-  const attempts: { attempt_ref: string; finished_at: number }[] = [];
-  for (const sibling of siblings.data.filter(entry => entry.ordinal < item.ordinal)) {
+  const attempts: { attempt_ref: string; observed_after: number; requires_accounting: boolean }[] = [];
+  for (const sibling of siblings.data) {
+    if (sibling.item_ref === item_ref || (sibling.ordinal > item.ordinal && !sibling.started)) continue;
     if (!["completed", "failed", "deferred", "rejected"].includes(sibling.status)) return blocked("awaiting_combination_predecessor");
-    const observed = z.array(attempt).safeParse(db.prepare(`SELECT id attempt_ref,status,sent_at,finished_at,reconciliation_outcome,binding_id
+    const observed = z.array(attempt).safeParse(db.prepare(`SELECT id attempt_ref,status,sent_at,finished_at,reconciliation_outcome,binding_id,client_order_id
       FROM order_attempts WHERE item_id=?`).all(sibling.item_ref));
     if (!observed.success || observed.data.some(entry => entry.binding_id !== intent.binding_ref)) return blocked("unresolved_combination");
     for (const entry of observed.data) {
@@ -81,7 +116,9 @@ function get_combination_predecessors(db: DatabaseSync, item: z.infer<typeof app
         return blocked("awaiting_combination_predecessor");
       }
       if (entry.sent_at !== null || entry.status === "succeeded") {
-        attempts.push({ attempt_ref: entry.attempt_ref, finished_at: entry.finished_at });
+        const cancelled_at = get_zero_fill_cancellation_at(db, entry);
+        attempts.push({ attempt_ref: entry.attempt_ref, observed_after: Math.max(entry.finished_at, cancelled_at ?? 0),
+          requires_accounting: cancelled_at === undefined });
       }
     }
     if (sibling.status === "completed" && observed.data.length === 0) return blocked("awaiting_combination_predecessor");
@@ -156,15 +193,19 @@ export function calculate_execution(db: DatabaseSync, item_ref: string, now: num
   if (sized.kind === "blocked") return sized;
   const { quantity, target, ratio_basis } = sized;
 
-  const current = get_execution_observation(db, scope, null);
+  const current = get_execution_observation(db, scope);
   if (current.kind === "blocked") return current;
   if (!is_fresh_execution_observation(current.source, now)) return blocked("stale_account_observation");
   if (current.facts.execution.frozen) return blocked("account_frozen");
   if (current.facts.execution.combination !== "independent") return blocked("unresolved_combination");
-  if (group.attempts.some(entry => current.source.observed_at < entry.finished_at
-    || !current.facts.execution.accounted_attempt_refs.includes(entry.attempt_ref))) return blocked("awaiting_combination_observation");
+  if (group.attempts.some(entry => current.source.observed_at < entry.observed_after
+    || (entry.requires_accounting && !current.facts.execution.accounted_attempt_refs.includes(entry.attempt_ref)))) {
+    return blocked("awaiting_combination_observation");
+  }
 
-  const original = get_execution_observation(db, scope, item.sealed_at);
+  if (basis.account_observation === null) return blocked("missing_original_account_observation");
+  const original = get_execution_observation(db, scope, basis.account_observation
+    ? { kind: "pinned", reference: basis.account_observation } : { kind: "legacy", at: item.sealed_at });
   if (original.kind === "blocked" || !is_fresh_execution_observation(original.source, item.sealed_at)) {
     return blocked("missing_original_account_observation");
   }
