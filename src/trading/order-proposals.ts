@@ -152,13 +152,30 @@ function has_current_order_basis(db: DatabaseSync, input: OrderContext, item: { 
     && isDeepStrictEqual(current.quantities, quantities) && isDeepStrictEqual(current_cancellation, cancellation);
 }
 
-function render_order(item: DisplayItem, ordinal: number, grant?: TestnetGrant) {
+const testnet_http_confirmation = "通过 HTTP 提交 record_order_confirmation";
+
+function has_telegram_order_route(db: DatabaseSync, session_ref: string) {
+  return !!db.prepare(`SELECT 1 FROM trading_sessions WHERE id=?
+    AND route_json->>'channel'='telegram' AND route_json->>'$.topic.kind'='topic'`).get(session_ref);
+}
+
+function render_testnet_order_approval(telegram: boolean) {
+  const buttons = telegram
+    ? "若原展示有对应项的确认按钮，可逐项点击。原展示只有一项时，「确认全部」只确认该项。" : "";
+  return `${buttons}${testnet_http_confirmation}，填写当前展示的 view_ref、decision=approve 和所选项的 item_refs。`;
+}
+
+function render_order(item: DisplayItem, ordinal: number, telegram: boolean, grant?: TestnetGrant) {
   const { intent, basis, availability } = item;
   const { generation, version_ref, quantities, item_ref, cancellation } = basis;
   if (availability.kind !== "actionable") {
     const target = intent.action === "place" ? intent.market : `撤单 ${intent.order_ref}`;
-    const status = availability.kind === "approved" ? `已批准，尚未发送。撤回可回复 /choose reject ${ordinal}` : availability.status;
-    return `${ordinal}. ${target} · ${status}（项 ${item_ref}）`;
+    if (availability.kind !== "approved") return `${ordinal}. ${target} · ${availability.status}（项 ${item_ref}）`;
+    const reply = `回复本条展示 /choose reject ${ordinal}`;
+    const withdrawal = basis.testnet
+      ? `${telegram ? `在 Telegram ${reply}，或` : ""}${testnet_http_confirmation}（当前 view_ref，decision=reject，item_refs 选本项）`
+      : `回复 /choose reject ${ordinal}`;
+    return `${ordinal}. ${target} · 已批准，尚未发送。撤回可${withdrawal}（项 ${item_ref}）`;
   }
   const status = availability.status ? ` · ${availability.status}` : "";
   const network = basis.testnet && grant ? `Hyperliquid Testnet · 授权 ${grant.grant_ref} · 单项上限 ${grant.max_order_usdc} USDC · 截止 ${new Date(grant.expires_at_ms).toISOString()}\n` : "";
@@ -176,12 +193,16 @@ function render_order(item: DisplayItem, ordinal: number, grant?: TestnetGrant) 
   return `${ordinal}. ${intent.market} ${intent.side === "buy" ? "买入" : "卖出"}${intent.position_effect === "reduce" ? "减仓" : "增仓"} · ${execution}${status}\n${details}\n数量 ${quantities[0]}\n保护 ${protection.join("；") || "未要求"}\n预期影响 ${intent.account_impact}。实际成交、资金与保证金影响未知。`;
 }
 
-function render_order_view_choices(view_ref: string, ordinals: readonly number[], simulate: boolean, testnet: boolean) {
+function render_order_view_choices({ view_ref, ordinals, simulate, testnet, telegram }: {
+  view_ref: string; ordinals: readonly number[]; simulate: boolean; testnet: boolean; telegram: boolean;
+}) {
   const view = `展示 ${view_ref}。`;
   if (!ordinals.length) return `${view}当前没有可批准项。`;
+  const choices = `${view}可操作项 ${ordinals.join(",")}。`;
+  if (testnet) return `${choices}确认后将重新核对测试网账户与市场，再尝试提交。${render_testnet_order_approval(telegram)}`;
   const example = ordinals.slice(0, 2).join(",");
-  const effect = simulate ? "确认后会核对账户并尝试提交到本机模拟交易所。" : testnet ? "确认后将重新核对测试网账户与市场，再尝试提交。" : "确认只登记待办。";
-  return `${view}可操作项 ${ordinals.join(",")}。${effect}按项选择时，回复本消息 /choose approve ${example}（按需填写项号）。`;
+  const effect = simulate ? "确认后会核对账户并尝试提交到本机模拟交易所。" : "确认只登记待办。";
+  return `${choices}${effect}按项选择时，回复本消息 /choose approve ${example}（按需填写项号）。`;
 }
 
 function publish_order_view(db: DatabaseSync, input: SessionInput, proposal_ref: string, revision: number,
@@ -190,8 +211,10 @@ function publish_order_view(db: DatabaseSync, input: SessionInput, proposal_ref:
   const item_refs = items.map(item => item.basis.item_ref);
   const actionable = items.flatMap((item, index) => item.availability.kind === "actionable" ? [index + 1] : []);
   const actionable_item_refs = items.filter(item => item.availability.kind === "actionable").map(item => item.basis.item_ref);
-  const text = [`订单提案 ${proposal_ref} · 第 ${revision} 版`, ...items.map((item, i) => render_order(item, i + 1, input.testnet)),
-    render_order_view_choices(view_ref, actionable, input.simulate === true, items.some(item => !!item.basis.testnet))].join("\n\n");
+  const telegram = items.some(item => !!item.basis.testnet) && has_telegram_order_route(db, input.session_ref);
+  const testnet = items.some(item => item.availability.kind === "actionable" && !!item.basis.testnet);
+  const text = [`订单提案 ${proposal_ref} · 第 ${revision} 版`, ...items.map((item, i) => render_order(item, i + 1, telegram, input.testnet)),
+    render_order_view_choices({ view_ref, ordinals: actionable, simulate: input.simulate === true, testnet, telegram })].join("\n\n");
   if (text.length > 4096) return refuse_session_command("display_too_large", "展示超过渠道限制，请分成较小的提案。");
   if (revision === 1) db.prepare("INSERT INTO proposals (id,session_id,status,created_at) VALUES (?,?,'presented',?)")
     .run(proposal_ref, input.session_ref, input.now);
@@ -387,7 +410,8 @@ export function record_order_confirmation(db: DatabaseSync, input: SessionInput,
   const barrier = options.refusal ?? get_text_barrier(db, input);
   const refusal = barrier ?? (!view.current ? refuse_session_command("stale_view", "原展示已替换，请从当前展示重新选择。") : undefined)
     ?? (decision === "approve" && testnet && !db.prepare("SELECT 1 FROM inbox_events WHERE id=? AND scope_id=? AND kind='user_callback'")
-      .get(input.input_ref, input.scope_ref) ? refuse_session_command("invalid_selection", "测试网执行须由用户从原展示独立确认所选项。") : undefined)
+      .get(input.input_ref, input.scope_ref) ? refuse_session_command("invalid_selection",
+      `测试网订单须由用户独立确认，文字不能批准。${render_testnet_order_approval(has_telegram_order_route(db, input.session_ref))}`) : undefined)
     ?? (decision === "approve" && view.simulation !== (input.simulate === true)
       ? refuse_session_command("binding_or_basis_changed", "执行模式已变化，请重新生成展示后确认。") : undefined)
     ?? (decision === "approve" && items.some(item => ["deferred", "superseded"].includes(item.status) && item.approval_decision_id !== null)

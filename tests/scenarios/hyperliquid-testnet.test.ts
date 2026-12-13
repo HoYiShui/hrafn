@@ -409,7 +409,12 @@ for (const [scenario, title] of tests) test(title, { timeout: 45_000 }, async t 
     const text_decision = () => state.prepare(`SELECT result_json FROM tool_calls
       WHERE tool_name='record_order_confirmation' AND status='succeeded'`).get();
     await wait_for_for_tests(() => !!text_decision());
-    assert.equal(z.object({ state: z.string() }).parse(JSON.parse(z.string().parse(text_decision()?.result_json))).state, "refused");
+    const refusal = z.object({ state: z.string(), reason: z.string(), text: z.string() })
+      .parse(JSON.parse(z.string().parse(text_decision()?.result_json)));
+    assert.equal(refusal.state, "refused");
+    assert.equal(refusal.reason, "invalid_selection");
+    assert.match(refusal.text, /文字不能批准.*HTTP.*record_order_confirmation.*item_refs/u);
+    assert.doesNotMatch(refusal.text, /按钮|\/choose/u);
     assert.deepEqual(reads, []);
     assert.equal(state.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
     assert.equal(state.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);

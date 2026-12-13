@@ -9,6 +9,8 @@ import { z } from "zod";
 import type { TestnetGrant } from "../../src/contracts/hl-testnet.js";
 import { order_publication, type OrderSelection } from "../../src/contracts/order-proposals.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { create_telegram_fixture_for_tests, telegram_callback_for_tests, telegram_message_for_tests,
+  topic_id, user_id } from "./telegram-fixture.js";
 
 const entry = "tests/scenarios/hyperliquid-testnet-process.ts";
 const response_body = z.looseObject({});
@@ -18,7 +20,7 @@ const account_address = `0x${"a".repeat(40)}`;
 const fixture_key = `0x${createHash("sha256").update("synthetic proposal revisions").digest("hex")}`;
 const signer_address = computeAddress(fixture_key).toLowerCase();
 
-async function setup_proposals_for_tests(t: TestContext) {
+async function setup_proposals_for_tests(t: TestContext, telegram?: Awaited<ReturnType<typeof create_telegram_fixture_for_tests>>) {
   const app = await create_core_fixture_for_tests(t);
   const account_ref = randomUUID();
   const grant: TestnetGrant = { grant_ref: randomUUID(), account_ref, account_address, signer_address,
@@ -74,7 +76,7 @@ async function setup_proposals_for_tests(t: TestContext) {
   t.after(() => { mock.closeAllConnections(); mock.close(); assert.deepEqual(failures, []); });
   const address = mock.address();
   assert.ok(address && typeof address !== "string");
-  const start = (current_grant = grant) => app.start({ HRAFN_HL_TESTNET_EXECUTE: "true",
+  const start = (current_grant = grant) => app.start({ ...telegram?.env, HRAFN_HL_TESTNET_EXECUTE: "true",
     HRAFN_HL_TESTNET_GRANT: JSON.stringify(current_grant), HRAFN_HL_TESTNET_SIGNING_KEY: fixture_key,
     HL_TESTNET_FIXTURE_URL: `http://127.0.0.1:${address.port}`, HRAFN_HL_READ_REF: account_ref,
     HYPERLIQUID_NETWORK: "TESTNET", HYPERLIQUID_ACCOUNT_ADDRESS: account_address }, entry);
@@ -92,7 +94,17 @@ async function setup_proposals_for_tests(t: TestContext) {
   }
   const authorization = `/v1/accounts/${account_ref}/read-authorization`;
   assert.equal((await post(authorization, { action: "grant", expected_revision: 0, confirmed: true })).revision, 1);
-  const session = z.uuid().parse((await post("/v1/sessions", { name: "Synthetic Testnet proposal revisions" })).session_ref);
+  const db = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
+  t.after(() => db.close());
+  let session: string;
+  if (telegram) {
+    telegram.updates.push(telegram_message_for_tests(1, "/session Synthetic Testnet proposal revisions", { thread: topic_id }));
+    const read_session = db.prepare("SELECT id FROM trading_sessions");
+    await wait_for_for_tests(() => !!read_session.get());
+    session = z.uuid().parse(read_session.get()?.id);
+  } else {
+    session = z.uuid().parse((await post("/v1/sessions", { name: "Synthetic Testnet proposal revisions" })).session_ref);
+  }
   const path = `/v1/sessions/${session}`;
   const send = (body: object, id?: string) => post(path, body, id);
   const system = approval_display.parse(await send({ kind: "system_version", content: { trading_logic: "synthetic",
@@ -109,23 +121,96 @@ async function setup_proposals_for_tests(t: TestContext) {
       retained_item_refs, replacements } });
   const confirm = (view: z.infer<typeof publication>, item: string, decision: OrderSelection["decision"] = "approve", id?: string) =>
     send({ ...view.approve, args: { ...view.approve.args, item_refs: [item], decision } }, id);
-  const db = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
-  t.after(() => db.close());
   const item = (id: string) => db.prepare("SELECT status,approval_decision_id,approved_view_id,superseded_by_view_id FROM proposal_items WHERE id=?").get(id);
   const job = (id: string) => db.prepare("SELECT id,status,available_at,created_at FROM jobs WHERE kind='submit_order' AND item_id=?").get(id);
   const attempts = () => db.prepare("SELECT item_id,status,client_order_id FROM order_attempts ORDER BY rowid").all();
   const preflight_blocked = (id: string) => Number(job(id)?.available_at) > Number(job(id)?.created_at);
-  return { draft, revise, confirm, intent, item, job, attempts, sends, restart, grant, preflight_blocked, send,
+  return { db, draft, revise, confirm, intent, item, job, attempts, sends, restart, grant, preflight_blocked, send,
     send_text: (text: string) => post(`/v1/messages?scope=session:${session}`, { text }),
     allow_submission() { can_submit = true; }, reveal_order() { visible = true; }, status_reads: () => status_reads };
 }
 
 function remove(item_ref: string) { return { kind: "remove", old_item_refs: [item_ref] }; }
 
+test("an HTTP-created Testnet proposal guides choices on the delivered Telegram display", { timeout: 25_000 }, async t => {
+  const telegram = await create_telegram_fixture_for_tests(t);
+  const f = await setup_proposals_for_tests(t, telegram);
+  const delivered = f.db.prepare("SELECT result_remote_message_id FROM outbox_messages WHERE view_id=? AND status='sent'");
+  const receipt = f.db.prepare(`SELECT processing_json FROM inbox_events WHERE source LIKE 'telegram:%' AND source_event_id=?`);
+  const keyboard = z.object({ inline_keyboard: z.array(z.array(z.object({ callback_data: z.string() }))) });
+  async function get_delivery_for_tests(view: z.infer<typeof publication>) {
+    const { view_ref } = view.approve.args;
+    await wait_for_for_tests(() => typeof delivered.get(view_ref)?.result_remote_message_id === "string");
+    const remote = Number(delivered.get(view_ref)?.result_remote_message_id);
+    const message = telegram.messages.get(remote);
+    assert.ok(message);
+    assert.equal(message.text, view.text);
+    const markup = keyboard.optional().parse(message.reply_markup);
+    return { remote, text: z.string().parse(message.text), buttons: markup?.inline_keyboard.flat().map(button => button.callback_data) };
+  }
+  async function send_update_for_tests(update: { update_id: number }) {
+    telegram.updates.push(update);
+    const id = String(update.update_id);
+    await wait_for_for_tests(() => typeof receipt.get(id)?.processing_json === "string");
+    return z.object({ result: response_body }).parse(JSON.parse(z.string().parse(receipt.get(id)?.processing_json))).result;
+  }
+  function reply_for_tests(update: number, text: string, remote: number) {
+    const message = telegram_message_for_tests(update, text, { thread: topic_id });
+    return { ...message, message: { ...message.message, reply_to_message: {
+      chat: message.message.chat, message_id: remote, is_topic_message: true, message_thread_id: topic_id,
+      from: { id: Number(telegram.token.split(":")[0]), is_bot: true }, date: 1,
+    } } };
+  }
+
+  const first = await f.draft("49000", "48000", "47000");
+  const { view_ref } = first.approve.args;
+  const [a, b, c] = z.tuple([z.uuid(), z.uuid(), z.uuid()]).parse(first.approve.args.item_refs);
+  const original = await get_delivery_for_tests(first);
+  assert.deepEqual(original.buttons?.filter(button => button.startsWith("session:approve:")),
+    [view_ref, `${view_ref}:1`, `${view_ref}:2`, `${view_ref}:3`].map(ref => `session:approve:${ref}`));
+  const refused = await send_update_for_tests(reply_for_tests(2, "/choose approve 1", original.remote));
+  assert.equal(refused.reason, "invalid_selection");
+  assert.equal(f.job(a), undefined);
+  assert.doesNotMatch(original.text, /\/choose approve/u);
+  assert.match(original.text, /原展示.*对应项.*按钮/u);
+  assert.match(original.text, /HTTP.*record_order_confirmation.*item_refs/u);
+  assert.match(z.string().parse(refused.text), /原展示.*对应项.*按钮.*HTTP/u);
+
+  const callback = telegram_callback_for_tests(3, user_id);
+  callback.callback_query.message.message_id = original.remote;
+  const button = original.buttons?.find(value => value === `session:approve:${view_ref}:2`);
+  assert.ok(button);
+  callback.callback_query.data = button;
+  assert.equal((await send_update_for_tests(callback)).state, "approved");
+  assert.ok(f.job(b));
+  assert.equal(f.job(c), undefined);
+
+  const second = publication.parse(await f.revise(first, [a, b], [remove(c)]));
+  const revised = await get_delivery_for_tests(second);
+  assert.deepEqual(second.actionable_item_refs, [a]);
+  assert.deepEqual(revised.buttons, ["approve", "reject", "defer"]
+    .map(decision => `session:${decision}:${second.approve.args.view_ref}:1`));
+  assert.doesNotMatch(revised.text, /\/choose approve/u);
+  assert.match(revised.text, /可操作项 1。/u);
+  assert.match(revised.text, /撤回.*\/choose reject 2.*HTTP/u);
+  const third = publication.parse(await f.revise(second, [b], [remove(a)]));
+  const without_buttons = await get_delivery_for_tests(third);
+  assert.equal(without_buttons.buttons, undefined);
+  assert.match(without_buttons.text, /当前没有可批准项/u);
+  assert.doesNotMatch(without_buttons.text, /按钮|\/choose approve/u);
+  assert.match(without_buttons.text, /撤回.*\/choose reject 1.*HTTP/u);
+  assert.equal((await send_update_for_tests(reply_for_tests(4, "/choose reject 1", without_buttons.remote))).state, "rejected");
+  assert.equal(f.job(b)?.status, "cancelled");
+  assert.deepEqual(f.attempts(), []);
+  assert.deepEqual(f.sends, []);
+});
+
 test("a retained Testnet item submits once under its original approval after removing a sibling", { timeout: 25_000 }, async t => {
   const f = await setup_proposals_for_tests(t);
   const first = await f.draft("49000", "48000", "47000");
   const [a, b, c] = z.tuple([z.uuid(), z.uuid(), z.uuid()]).parse(first.approve.args.item_refs);
+  assert.match(first.text, /HTTP.*record_order_confirmation.*approve.*item_refs/u);
+  assert.doesNotMatch(first.text, /按钮|\/choose/u);
   const approval_id = randomUUID();
   const approved = await f.confirm(first, a, "approve", approval_id);
   assert.equal(approved.state, "approved");
@@ -210,7 +295,9 @@ test("a changed Testnet basis retires an unsent approval and a replacement needs
   assert.notEqual(new_approval.decision_ref, approved.decision_ref);
   assert.equal(f.item(replacement)?.approved_view_id, third.approve.args.view_ref);
   const fourth = publication.parse(await f.revise(third, [replacement], [remove(c)]));
-  assert.match(fourth.text, /撤回可回复 \/choose reject 1/u);
+  assert.match(fourth.text, /撤回.*HTTP.*record_order_confirmation.*reject.*item_refs/u);
+  assert.match(fourth.text, /当前没有可批准项/u);
+  assert.doesNotMatch(fourth.text, /按钮|\/choose/u);
   assert.equal((await f.confirm(third, replacement, "reject")).reason, "stale_view");
   assert.equal((await f.confirm(fourth, replacement, "reject")).state, "rejected");
   assert.equal(f.job(replacement)?.status, "cancelled");

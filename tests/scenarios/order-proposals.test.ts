@@ -199,6 +199,7 @@ test("the original Topic selects explicit items and preserves a blocked callback
   assert.ok(f.tg);
   const tg = f.tg;
   const original = await f.propose([f.intent("BTC"), f.intent("ETH"), f.intent("SOL")]);
+  assert.match(original.text, /确认只登记待办。.*\/choose approve 1,2/u);
   const { view_ref, item_refs } = original.approve.args;
   const [btc, eth, sol] = z.tuple([z.uuid(), z.uuid(), z.uuid()]).parse(item_refs);
   const remote = await f.remote(view_ref);
