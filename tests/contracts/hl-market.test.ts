@@ -280,6 +280,8 @@ test("an existing v1 database upgrades its General capability trigger without re
   {
     using db = new DatabaseSync(fixture.db);
     await initialize_connection(db, 1000, schema.replace(match, ""));
+    // This generation predates both public market tools and separate sampling state.
+    db.exec("DROP TABLE market_watch_state");
     db.prepare("INSERT INTO conversation_scopes(id,kind,created_at) VALUES(?,'general',?)").run("legacy", cut);
     db.exec(`INSERT INTO agent_runs (id,scope_id,status,claim_generation,lease_owner,lease_expires_at,created_at,started_at)
       VALUES ('legacy-run','legacy','running',1,'synthetic-worker',100,0,0);
@@ -311,6 +313,7 @@ test("an existing v1 database upgrades its General capability trigger without re
     await initialize_connection(db, 1000);
     const trigger = db.prepare("SELECT sql FROM sqlite_schema WHERE name='tools_general_capabilities'").get();
     assert.match(String(trigger?.sql), match);
+    assert.equal(db.prepare("SELECT count(*) n FROM sqlite_schema WHERE tbl_name='market_watch_state' AND type IN ('table','trigger')").get()?.n, 2);
     assert.equal(db.prepare("SELECT created_at FROM conversation_scopes WHERE id='legacy'").get()?.created_at, cut);
     assert.equal(db.prepare("SELECT tool_name FROM tool_calls WHERE id='saved-health'").get()?.tool_name, "get_health_status");
     if (attempt === 0) {
