@@ -21,8 +21,7 @@ const lease_ms = 15_000;
 // Observations are still fresh at exactly 30 seconds of age.
 const observation_expiry_ms = 30_001;
 const observation_time = z.object({ observed_at: z.int().nonnegative() });
-const submission_observations = z.object({ original_observation: observation_time,
-  current_observation: observation_time, ratio_basis: observation_time.nullable() });
+const submission_observations = z.object({ current_observation: observation_time, ratio_basis: observation_time.nullable() });
 const candidate = `FROM jobs j JOIN proposal_items i ON i.id=j.item_id AND i.status='approved' AND i.kind='order'
   JOIN conversation_scopes c ON c.id=j.scope_id AND c.session_id=i.session_id
   JOIN account_bindings b ON b.id=json_extract(i.intent_json,'$.binding_ref') AND b.account_id=i.account_id
@@ -132,9 +131,8 @@ function start_submission(db: DatabaseSync, args: z.infer<typeof claim>) {
   if (request.quantity !== size.quantity || request.trade?.market !== size.trade.market || request.trade.side !== size.trade.side
       || request.trade.position_effect !== size.trade.position_effect || request.account_id !== `sim-${binding.account_ref}`
       || request.client_order_id !== `synthetic-${attempt_ref}`) return block_submission(db, item_ref, "prepared_request_changed", now);
-  const { original_observation, current_observation, ratio_basis } = submission_observations.parse(size.calculation);
-  const observation_expires_at = Math.min(original_observation.observed_at, current_observation.observed_at,
-    ratio_basis?.observed_at ?? Infinity) + observation_expiry_ms;
+  const { current_observation, ratio_basis } = submission_observations.parse(size.calculation);
+  const observation_expires_at = Math.min(current_observation.observed_at, ratio_basis?.observed_at ?? Infinity) + observation_expiry_ms;
   const lease_expires_at = z.int().parse(job.lease_expires_at);
   const at = Date.now();
   if (at >= lease_expires_at) return null;

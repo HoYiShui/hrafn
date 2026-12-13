@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
+import { create_simulator_sender } from "../../src/adapters/exchanges/simulator/client.js";
 import { simulator_account, type SimulatorAccount } from "../../src/adapters/exchanges/simulator/protocol.js";
 import { order_publication } from "../../src/contracts/order-proposals.js";
 import { session_command, session_confirmation } from "../../src/contracts/session.js";
@@ -13,10 +14,11 @@ import { session_operations, type SessionRequest } from "../../src/tool_runtime/
 import { binding_identity, release_binding } from "../../src/trading/bindings.js";
 import { calculate_execution, record_synthetic_execution_observation } from "../../src/trading/execution-sizing.js";
 import { execution_operations } from "../../src/trading/execution.js";
+import { create_simulator_for_tests } from "./simulator/fixture.js";
 
 type OrderImpact = NonNullable<SimulatorAccount["execution"]["order_impacts"]>[number];
 
-async function setup_impact_for_tests(t: TestContext, positions: SimulatorAccount["positions"] = []) {
+async function setup_impact_for_tests(t: TestContext, positions: SimulatorAccount["positions"] = [], initial_now = Date.now()) {
   const dir = mkdtempSync(join(import.meta.dirname, ".impact-"));
   const db = new DatabaseSync(join(dir, "impact.sqlite"));
   t.after(() => {
@@ -24,8 +26,9 @@ async function setup_impact_for_tests(t: TestContext, positions: SimulatorAccoun
     rmSync(dir, { recursive: true, force: true });
   });
   await initialize_connection(db, 500);
-  let now = Date.now();
-  t.mock.method(Date, "now", () => ++now);
+  let now = initial_now;
+  const clock = t.mock.method(Date, "now", () => ++now);
+  const set_time_for_tests = (at: number) => clock.mock.mockImplementation(() => at);
   const write = <T>(operation: () => T) => run_transaction(db, "write", 1, undefined, operation);
   function command_for_tests(operation: SessionRequest["operation"]) {
     const reply = write(() => session_operations.record_session_command.run(db, {
@@ -56,19 +59,24 @@ async function setup_impact_for_tests(t: TestContext, positions: SimulatorAccoun
     execution_operations.record_simulated_account.run(db, { binding, account: { ...account, observed_at_ms } }));
   assert.equal(record_account_for_tests(empty, empty.observed_at_ms), true);
 
-  function approve_order_for_tests(market: "BTC" | "ETH", overrides: object = {}) {
+  function present_order_for_tests(market: "BTC" | "ETH", overrides: object = {}) {
     const order = { action: "place", account_ref, binding_ref: binding.binding_ref, system_version_ref, market, side: "buy",
       position_effect: "increase", quantity: { kind: "absolute", quantity: "0.01", unit: "base" }, method: { kind: "market" },
       protections: [], account_impact: `Synthetic ${market} market order`, ...overrides };
-    const { approve } = z.object({ approve: order_publication.shape.approve }).parse(command({ kind: "order", items: [order] }));
-    assert.equal(command(approve).state, "approved");
+    const { approve, text } = z.object({ approve: order_publication.shape.approve, text: order_publication.shape.text })
+      .parse(command({ kind: "order", items: [order] }));
     const [item_ref] = approve.args.item_refs;
     assert.ok(item_ref);
+    return { approve, text, item_ref };
+  }
+  function approve_order_for_tests(market: "BTC" | "ETH", overrides: object = {}) {
+    const { approve, item_ref } = present_order_for_tests(market, overrides);
+    assert.equal(command(approve).state, "approved");
     return item_ref;
   }
-  function prepare_order_for_tests(item_ref: ReturnType<typeof approve_order_for_tests>, account: typeof empty) {
+  function prepare_order_for_tests(item_ref: string, account: SimulatorAccount) {
     return write(() => execution_operations.prepare_submission.run(db, {
-      item_ref, binding, owner: randomUUID(), account, fault: "drop_reply",
+      item_ref, binding, owner: randomUUID(), account, fault: "normal",
     }));
   }
   function start_order_for_tests(item_ref: ReturnType<typeof approve_order_for_tests>, account = empty) {
@@ -91,8 +99,189 @@ async function setup_impact_for_tests(t: TestContext, positions: SimulatorAccoun
     assert.equal(record_account_for_tests(empty), true);
   }
   return { db, get binding() { return binding; }, empty, approve_order_for_tests, prepare_order_for_tests, record_account_for_tests,
-    start_order_for_tests, check_account_for_tests, rebind_account_for_tests, write };
+    start_order_for_tests, check_account_for_tests, rebind_account_for_tests, write, command, present_order_for_tests, set_time_for_tests };
 }
+
+test("an absolute order can dispatch after a late confirmation with a fresh venue account", async t => {
+  const simulator = await create_simulator_for_tests();
+  t.after(() => simulator.dispose());
+  const { send_access } = await simulator.start();
+  const sender = create_simulator_sender(send_access);
+  const f = await setup_impact_for_tests(t, [], Date.now() - 31_000);
+  const { approve, text, item_ref } = f.present_order_for_tests("BTC");
+  const full = f.present_order_for_tests("BTC", { quantity: { kind: "absolute", quantity: "1", unit: "base" } });
+  assert.match(text, /数量 0\.01 base/);
+  const sealed_at = z.int().parse(f.db.prepare("SELECT sealed_at FROM proposal_views WHERE id=?")
+    .get(approve.args.view_ref)?.sealed_at);
+
+  const current = await sender.get_account(f.empty.account_id);
+  const confirmed_at = current.observed_at_ms;
+  f.set_time_for_tests(confirmed_at);
+  assert.ok(confirmed_at - sealed_at > 30_000);
+  assert.equal(f.command(approve).state, "approved");
+  const prepared = f.prepare_order_for_tests(item_ref, current);
+  assert.equal(prepared?.kind, "prepared");
+  const grant = f.write(() => execution_operations.start_submission.run(f.db, prepared.claim));
+  const item = f.db.prepare("SELECT status,execution_json FROM proposal_items WHERE id=?").get(item_ref);
+  assert.equal(grant?.kind, "dispatch", `confirmation ${confirmed_at - sealed_at} ms after sealing, account age 0 ms, `
+    + `prepare=${prepared.kind}, start=${grant?.kind}, item=${JSON.stringify(item)}`);
+  assert.equal(grant.expires_at, confirmed_at + 15_000);
+  assert.equal(grant.request.quantity, "0.01");
+  const result = await sender.submit_order(grant.request, undefined, grant.expires_at);
+  assert.equal(result.kind, "accepted");
+  const with_hold = await sender.get_account(f.empty.account_id);
+  f.set_time_for_tests(with_hold.observed_at_ms);
+  f.write(() => execution_operations.record_submission_result.run(f.db, { attempt_ref: prepared.claim.attempt_ref, result }));
+  assert.equal(with_hold.margin.value.available, "49500");
+  assert.equal(f.command(full.approve).state, "approved");
+  assert.equal(f.prepare_order_for_tests(full.item_ref, with_hold)?.kind, "blocked");
+  assert_blocked_item_for_tests(f.db, full.item_ref, "insufficient_collateral");
+
+  const { account_id, client_order_id } = grant.request;
+  const venue_order = { account_id, client_order_id };
+  await simulator.fill_next(venue_order, { sequence: 1, quantity: "0.004" });
+  const with_position = await sender.get_account(f.empty.account_id);
+  f.set_time_for_tests(with_position.observed_at_ms);
+  assert.equal(f.record_account_for_tests(with_position), true);
+  const reduction = f.approve_order_for_tests("BTC", { side: "sell", position_effect: "reduce",
+    quantity: { kind: "absolute", quantity: "0.003", unit: "base" } });
+  const pending = f.prepare_order_for_tests(reduction, with_position);
+  assert.equal(pending?.kind, "prepared");
+  await simulator.fill_next(venue_order, { sequence: 2, quantity: "0.004" });
+  const changed = await sender.get_account(f.empty.account_id);
+  f.set_time_for_tests(changed.observed_at_ms);
+  assert.equal(f.record_account_for_tests(changed), true);
+  assert.equal(f.write(() => execution_operations.start_submission.run(f.db, pending.claim))?.kind, "blocked");
+  assert_blocked_item_for_tests(f.db, reduction, "position_changed");
+
+  const ledger = await simulator.inspect();
+  assert.deepEqual(ledger.receipts.map(receipt => receipt.request), [grant.request]);
+  assert.equal(ledger.orders.length, 1);
+  assert.equal(ledger.fills.length, 2);
+  t.diagnostic(`confirmation ${confirmed_at - sealed_at} ms after sealing, account age 0 ms, prepare=prepared, start=dispatch; `
+    + "one submission, venue hold blocked full-size purchase, venue fill blocked stale reduction");
+});
+
+function assert_blocked_item_for_tests(db: DatabaseSync, item_ref: string, reason: string) {
+  const item = db.prepare("SELECT status,execution_json FROM proposal_items WHERE id=?").get(item_ref);
+  assert.equal(item?.status, "failed");
+  assert.deepEqual(JSON.parse(z.string().parse(item.execution_json)), { reason });
+  assert.equal(db.prepare("SELECT 1 FROM order_attempts WHERE item_id=? AND sent_at IS NOT NULL").get(item_ref), undefined);
+}
+
+function get_observation_ref_for_tests(db: DatabaseSync) {
+  return z.object({ record_ref: z.uuid(), revision: z.int().positive() }).parse(db.prepare(
+    "SELECT id record_ref,revision FROM context_records WHERE kind='observation' AND source='synthetic' ORDER BY rowid DESC LIMIT 1",
+  ).get());
+}
+
+function half_position_for_tests(basis: ReturnType<typeof get_observation_ref_for_tests>) {
+  return { side: "sell", position_effect: "reduce",
+    quantity: { kind: "proportion", ratio: "0.5", basis, basis_description: "Half the position", rounding_policy: "floor" } };
+}
+
+const btc_long = [{ market: "BTC", side: "long", quantity: "1" }] satisfies SimulatorAccount["positions"];
+
+for (const basis of ["current account", "proportional quantity"]) {
+  for (const age of [30_000, 30_001]) {
+    test(`${basis} observation at ${age} ms ${age === 30_000 ? "grants dispatch" : "blocks dispatch"}`, async t => {
+      const proportional = basis === "proportional quantity";
+      const f = await setup_impact_for_tests(t, proportional ? btc_long : []);
+      const observed_at = f.empty.observed_at_ms;
+      const { approve, item_ref } = f.present_order_for_tests("BTC",
+        proportional ? half_position_for_tests(get_observation_ref_for_tests(f.db)) : undefined);
+      f.set_time_for_tests(observed_at + 29_999);
+      assert.equal(f.command(approve).state, "approved");
+      const prepared = f.prepare_order_for_tests(item_ref, { ...f.empty, observed_at_ms: proportional ? Date.now() : observed_at });
+      assert.equal(prepared?.kind, "prepared");
+
+      f.set_time_for_tests(observed_at + age);
+      const grant = f.write(() => execution_operations.start_submission.run(f.db, prepared.claim));
+      if (age === 30_000) {
+        assert.equal(grant?.kind, "dispatch");
+        assert.equal(grant.expires_at, observed_at + 30_001);
+        assert.equal(grant.request.quantity, proportional ? "0.5" : "0.01");
+      } else {
+        assert.equal(grant?.kind, "blocked");
+        assert_blocked_item_for_tests(f.db, item_ref, proportional ? "invalid_proportion_observation" : "stale_account_observation");
+      }
+    });
+  }
+}
+
+test("an expired lease can recover the same prepared request after the sealed observation ages", async t => {
+  const f = await setup_impact_for_tests(t);
+  const item_ref = f.approve_order_for_tests("BTC");
+  const prepared_at = f.empty.observed_at_ms + 25_000;
+  f.set_time_for_tests(prepared_at);
+  const prepared = f.prepare_order_for_tests(item_ref, { ...f.empty, observed_at_ms: prepared_at });
+  assert.equal(prepared?.kind, "prepared");
+  const get_attempt = f.db.prepare("SELECT id,request_json,calculation_record_id,sent_at FROM order_attempts WHERE item_id=?");
+  const original = get_attempt.get(item_ref);
+  const start = (claim: typeof prepared.claim) => f.write(() => execution_operations.start_submission.run(f.db, claim));
+
+  const recovered_at = prepared_at + 15_000;
+  f.set_time_for_tests(recovered_at);
+  assert.equal(start(prepared.claim), null);
+  assert.equal(execution_operations.get_next_submission.run(f.db, undefined), item_ref);
+  assert.deepEqual(get_attempt.get(item_ref), original);
+  const recovered = f.prepare_order_for_tests(item_ref, { ...f.empty, observed_at_ms: recovered_at });
+  assert.equal(recovered?.kind, "prepared");
+  assert.equal(recovered.claim.attempt_ref, prepared.claim.attempt_ref);
+  assert.equal(recovered.claim.generation, prepared.claim.generation + 1);
+  assert.notEqual(recovered.claim.owner, prepared.claim.owner);
+  assert.deepEqual(get_attempt.get(item_ref), original);
+  assert.equal(start(prepared.claim), null);
+  const grant = start(recovered.claim);
+  assert.equal(grant?.kind, "dispatch");
+  assert.equal(grant.expires_at, recovered_at + 15_000);
+  assert.equal(JSON.stringify(grant.request), original?.request_json);
+  assert.equal(start(recovered.claim), null);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM jobs WHERE kind='reconcile_order'").get()?.n, 1);
+});
+
+test("a fresh account cannot repair an original observation that was stale at sealing", async t => {
+  const f = await setup_impact_for_tests(t);
+  f.set_time_for_tests(f.empty.observed_at_ms + 30_001);
+  const item_ref = f.approve_order_for_tests("BTC");
+  assert.equal(f.prepare_order_for_tests(item_ref, { ...f.empty, observed_at_ms: Date.now() })?.kind, "blocked");
+  assert_blocked_item_for_tests(f.db, item_ref, "missing_original_account_observation");
+});
+
+for (const basis of ["original account", "current account", "proportional quantity"]) {
+  test(`a correction to the ${basis} observation blocks a prepared order`, async t => {
+    const proportional = basis === "proportional quantity";
+    const f = await setup_impact_for_tests(t, proportional ? btc_long : []);
+    const first = get_observation_ref_for_tests(f.db);
+    if (proportional) assert.equal(f.record_account_for_tests(f.empty), true);
+    const item_ref = f.approve_order_for_tests("BTC", proportional ? half_position_for_tests(first) : undefined);
+    const prepared = f.prepare_order_for_tests(item_ref, { ...f.empty, observed_at_ms: Date.now() });
+    assert.equal(prepared?.kind, "prepared");
+
+    const current = basis === "current account";
+    const content = current ? { ...f.empty, execution: { ...f.empty.execution, frozen: true } } : f.empty;
+    const correction = f.write(() => record_synthetic_execution_observation(f.db, { ...f.binding, content,
+      supersedes: current ? get_observation_ref_for_tests(f.db) : first, observed_at: Date.now(), now: Date.now(),
+    }));
+    assert.equal(correction.kind, "recorded", JSON.stringify(correction));
+    assert.equal(f.write(() => execution_operations.start_submission.run(f.db, prepared.claim))?.kind, "blocked");
+    assert_blocked_item_for_tests(f.db, item_ref,
+      current ? "account_frozen" : proportional ? "approval_invalid" : "original_account_observation_superseded");
+  });
+}
+
+test("deferring an approval revokes the prepared order's eligibility to dispatch", async t => {
+  const f = await setup_impact_for_tests(t);
+  const { approve, item_ref } = f.present_order_for_tests("BTC");
+  assert.equal(f.command(approve).state, "approved");
+  const prepared = f.prepare_order_for_tests(item_ref, { ...f.empty, observed_at_ms: Date.now() });
+  assert.equal(prepared?.kind, "prepared");
+  assert.equal(f.command({ ...approve, args: { ...approve.args, decision: "defer" } }).state, "deferred");
+  assert.equal(f.write(() => execution_operations.start_submission.run(f.db, prepared.claim)), null);
+  const attempt = f.db.prepare("SELECT status,sent_at FROM order_attempts WHERE id=?").get(prepared.claim.attempt_ref);
+  assert.deepEqual({ ...attempt }, { status: "failed", sent_at: null });
+  assert.equal(f.db.prepare("SELECT 1 FROM jobs WHERE kind='reconcile_order'").get(), undefined);
+});
 
 test("an accounted ETH hold cannot authorize an external BTC increase", async t => {
   const f = await setup_impact_for_tests(t);
