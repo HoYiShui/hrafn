@@ -21,4 +21,6 @@
 
 [模拟执行与独立核对](simulated-execution.md)使用 `inspect --execution` 查看执行计数，并比对模拟器的原始接收、订单、成交和数据库事实。
 
+[Hyperliquid 离线核对](../../../../src/adapters/exchanges/hyperliquid/README.md)用 `verify hyperliquid` 检查回执与成交到达顺序、只读核对和账户隔离。
+
 [交易轮次和回顾](episodes.md)核对三币成交、分批退出、原系统版本、全平后的回顾以及重启时的输入回执。

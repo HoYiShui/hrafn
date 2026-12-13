@@ -500,6 +500,23 @@ const replays = [
     "reconcile partial_fill without replacing the parent order",
     "reconcile fail_protection without replacing the parent order",
   ], subtests: ["round 1 with 1 independent intents"], timeout_ms: 60_000 },
+  { name: "hyperliquid", suite: "tests/scenarios/hyperliquid-reconciliation.test.ts",
+    fixtures: ["tests/scenarios/hyperliquid-fixture.ts", "tests/scenarios/hyperliquid-replay.ts"], expected: [
+      "a reopened database reconciles a lost reply by cloid, without core, a second send or duplicate fills",
+      "a WS fill before order history stays unassigned until its original order is verified",
+      "read grants fence the query and the write, including revoke and regrant inside a read",
+      "a committed running attempt survives a missing receipt and an expired read lease after unbinding",
+      "a late send failure and an overlapping reader cannot undo a verified outcome",
+      "a conflicting submission ID with early receipt keeps the verified fill and blocks completion",
+      "a conflicting submission ID with late receipt keeps the verified fill and blocks completion",
+      "a mismatched order id or conflicting fill never overwrites evidence or advances the order",
+      "a separately approved cancel preserves parent fills with early feedback",
+      "a separately approved cancel preserves parent fills with late feedback",
+      "a separately approved cancel preserves parent fills with lost feedback",
+      "a separately approved cancel preserves parent fills with conflicting feedback",
+      "a cancelled replay order needs all individual fills for its final remainder",
+      "two replay accounts share one signer, never their native orders or fills",
+    ], timeout_ms: 60_000 },
   { name: "episodes", suite: "tests/scenarios/episodes.test.ts",
     fixtures: [...simulator_fixtures, "tests/scenarios/telegram-fixture.ts", "tests/scenarios/paused-recap.ts"], expected: [
       "three short markets close together and only a separately approved upgrade changes a later episode",
@@ -508,7 +525,7 @@ const replays = [
     ], timeout_ms: 120_000 },
 ];
 
-const modes = ["all", "doctor", "inspect", "health-pin", "session", "session-conversation", "order-proposals", "simulated-execution", "episodes"];
+const modes = ["all", "doctor", "inspect", "health-pin", "session", "session-conversation", "order-proposals", "simulated-execution", "episodes", "hyperliquid"];
 if (process.argv.length > 3 || !modes.includes(mode)) {
   console.error(`用法：verify [${modes.join("|")}]`);
   process.exit(2);
