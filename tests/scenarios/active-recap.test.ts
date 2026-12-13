@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { z } from "zod";
+import { build_session_context, get_readable_record, is_model_recap_context_current } from "../../src/context/conversation.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id, user_id } from "./telegram-fixture.js";
 
@@ -26,14 +27,17 @@ async function confirm_system(f: Core, session: string) {
 }
 
 // Start at the persisted boundary supplied by the Episode and recap workers.
-function store_episode_for_tests(db: DatabaseSync, session: string, at: number, ended = true) {
+function store_episode_for_tests(db: DatabaseSync, session: string, at: number, ended = true,
+  binding?: { binding_ref: string; generation: number; read_grant_revision: number; quantity: string; price: string }) {
   const id = randomUUID();
   const participation = randomUUID();
   const closure = ended ? randomUUID() : null;
   const evidence = db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
     VALUES (?,'attribution',?,?,?,1,?,1,?)`);
-  evidence.run(participation, session, JSON.stringify({ episode_ref: id }), "episode:participation", JSON.stringify({ private: raw_source }), at - 1);
-  if (closure) evidence.run(closure, session, JSON.stringify({ episode_ref: id }), "episode:closure", JSON.stringify({ private: raw_source }), at);
+  const { quantity, price, ...access } = binding ?? {};
+  const scope = JSON.stringify({ episode_ref: id, ...access });
+  evidence.run(participation, session, scope, "episode:participation", JSON.stringify({ private: raw_source, quantity, price }), at - 1);
+  if (closure) evidence.run(closure, session, scope, "episode:closure", JSON.stringify({ private: raw_source }), at);
   assert.equal(db.prepare(`INSERT INTO trading_episodes (id,session_id,system_id,pinned_version_id,status,attribution_record_id,
     closure_record_id,started_at,finished_at) SELECT ?,id,system_id,default_version_id,?,?,?,?,? FROM trading_sessions WHERE id=?`)
     .run(id, ended ? "ended" : "ongoing", participation, closure, at - 1, ended ? at : null, session).changes, 1);
@@ -150,6 +154,94 @@ test("CLI reads the latest ended Episode and independently replies to each new r
   assert.deepEqual(protected_state(audit), completed);
   assert.equal((await f.api(path, { method: "POST", id: "first", body: { ...command, episode_ref: in_flight.id } })).status, 409);
   assert.equal((await f.api(path, { method: "POST", id: "invalid", body: { ...command, episode_ref: "wrong" } })).status, 400);
+});
+
+test("recap details require the original current binding, read grant and source revisions across reads and replays", async t => {
+  const f = await create_core_fixture_for_tests(t);
+  await f.start();
+  const session = z.uuid().parse((await post(f, "", { name: "grant-scoped recap" })).session_ref);
+  await confirm_system(f, session);
+  using seed = new DatabaseSync(f.db, { timeout: 1000 });
+  const account = randomUUID();
+  const grant = JSON.stringify({ account_facts: true, revision: 1 });
+  seed.prepare(`INSERT INTO accounts (id,exchange,network,external_account_id,credential_config_ref,capabilities_json,
+    read_authorization_json,schema_version,created_at) VALUES (?,'hyperliquid','replay','recap-fixture','core:hyperliquid:read',
+    '{"read_only":true}',?,1,?)`).run(account, grant, Date.now());
+  async function bind() {
+    const draft = await post(f, session, { kind: "account_bind", account_ref: account });
+    const result = await post(f, session, z.looseObject({}).parse(draft.approve));
+    assert.equal(result.state, "active");
+    return z.uuid().parse(result.binding_ref);
+  }
+  const binding_ref = await bind();
+  const quantity = "0.123456789";
+  const price = "65432.109";
+  const text = `合成回顾：成交 ${quantity}，成交价 ${price}。`;
+  const now = Date.now() + 2;
+  const episode = store_episode_for_tests(seed, session, now, true,
+    { binding_ref, generation: 1, read_grant_revision: 1, quantity, price });
+  store_recap_job_for_tests(seed, episode, "succeeded");
+  const record_ref = store_recap_for_tests(seed, episode, { text });
+  const another = store_episode_for_tests(seed, session, now - 1);
+  store_recap_job_for_tests(seed, another, "succeeded");
+  store_recap_for_tests(seed, another);
+  const path = `/v1/sessions/${session}`;
+  const single = { kind: "read_recap", episode_ref: episode.id };
+  const combined = { kind: "read_recap", episode_refs: [another.id, episode.id] };
+  const scope = z.uuid().parse(seed.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session)?.id);
+  async function json(pathname: string, id?: string, body?: object) {
+    const response = await f.api(pathname, body && { method: "POST", id: z.string().parse(id), body });
+    assert.equal(response.status, 200, await response.clone().text());
+    return response.json();
+  }
+  const read = (id: string, body = single) => json(path, id, body);
+  const result = () => json(`/v1/results/first?scope=session:${session}`);
+  const model = () => build_session_context(seed, session, scope, randomUUID());
+  const by_revision = () => get_readable_record(seed, session, { record_ref, revision: 1 });
+  const first = await read("first");
+  const both = await json(path, "combined", combined);
+  const model_request = JSON.stringify({ messages: [{ content: JSON.stringify({ context: model() }) }] });
+  const tool_request = JSON.stringify({ messages: [{ content: JSON.stringify({ context: {} }) },
+    { content: [{ type: "tool_result", content: JSON.stringify({ context_json: JSON.stringify(by_revision()) }) }] }] });
+  const cached_model_is_current = (request: string) => is_model_recap_context_current(seed, session, request);
+  assert.ok(cached_model_is_current(model_request) && cached_model_is_current(tool_request));
+  for (const value of [first, both, await read("first"), await result(), await json(path), await json(`${path}?limit=100`), model(), by_revision()]) {
+    assert.ok(JSON.stringify(value).includes(price));
+  }
+  const change_grant = (allowed: boolean, revision: number) => seed.prepare("UPDATE accounts SET read_authorization_json=? WHERE id=?")
+    .run(JSON.stringify({ account_facts: allowed, revision }), account);
+  async function assert_hidden(label: string) {
+    const detail = result_schema.parse(await read(`new-${label}`));
+    const replay = result_schema.parse(await read("first"));
+    assert.equal(replay.input_ref, result_schema.parse(first).input_ref);
+    for (const [entry, value] of Object.entries({ fresh: detail, replay, combined: await json(path, "combined", combined),
+      result: await result(), history: await json(path), page: await json(`${path}?limit=100`), model: model(), revision: by_revision() })) {
+      const output = JSON.stringify(value);
+      assert.ok(!output.includes(price) && !output.includes(quantity), `${label} ${entry} returned the original details`);
+      assert.ok(output.includes(episode.id) || entry === "result", `${label} ${entry} lost the recap reference`);
+    }
+    assert.match(detail.text, /交易轮次|回顾/u);
+  }
+  change_grant(false, 2);
+  await assert_hidden("revoked");
+  assert.equal(cached_model_is_current(model_request), false);
+  assert.equal(cached_model_is_current(tool_request), false);
+  change_grant(true, 3);
+  await assert_hidden("regranted");
+  change_grant(true, 1);
+  supersede_recap_source_for_tests(seed, episode);
+  await assert_hidden("superseded");
+  const newer = store_episode_for_tests(seed, session, now + 1, true,
+    { binding_ref, generation: 1, read_grant_revision: 1, quantity, price });
+  store_recap_job_for_tests(seed, newer, "succeeded");
+  store_recap_for_tests(seed, newer, { text });
+  const unbind = await post(f, session, { kind: "account_unbind", binding_ref });
+  assert.equal((await post(f, session, z.looseObject({}).parse(unbind.approve))).state, "closing");
+  const latest = { kind: "read_recap", episode_ref: newer.id };
+  assert.doesNotMatch(result_schema.parse(await read("closing", latest)).text, new RegExp(price, "u"));
+  await wait_for_for_tests(() => seed.prepare("SELECT status FROM account_bindings WHERE id=?").get(binding_ref)?.status === "closed");
+  assert.notEqual(await bind(), binding_ref);
+  assert.doesNotMatch(result_schema.parse(await read("rebound", latest)).text, new RegExp(price, "u"));
 });
 
 test("HTTP verifies Episode, Job authorization and recap sources before returning text", async t => {
@@ -284,9 +376,14 @@ test("HTTP combines requested recaps in order and retains the original receipt",
 
   seed.prepare("UPDATE jobs SET status='succeeded',finished_at=?,lease_owner=NULL,lease_expires_at=NULL WHERE id=?").run(now, work);
   const record_ref = store_recap_for_tests(seed, pending);
+  assert.deepEqual(await read("combined"), first);
   supersede_recap_source_for_tests(seed, historical);
   const completed = protected_state(audit);
-  assert.deepEqual(await read("combined"), first);
+  const replay = await read("combined");
+  assert.equal(replay.input_ref, first.input_ref);
+  assert.deepEqual(replay.recaps[0], first.recaps[0]);
+  assert.equal(replay.recaps[1]?.reason, "no_verified_recap");
+  assert.ok(!replay.text.includes(historical_text));
   const fresh = await read("fresh-combined");
   assert.deepEqual(fresh.recaps.slice(0, 2).map(r => [r.state, r.record_ref, r.reason]), [
     ["recap_available", record_ref, undefined], ["recap_unavailable", undefined, "no_verified_recap"],

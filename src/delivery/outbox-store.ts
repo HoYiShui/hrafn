@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { telegram_target } from "../adapters/telegram/protocol.js";
-import { read_episode_recap } from "../context/active-recap.js";
+import { get_recap_command_receipt, read_episode_recap } from "../context/active-recap.js";
+import { is_session_reply_recap_current } from "../context/conversation.js";
 import { is_position_review_current, position_review_prefix } from "../context/position-review.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
 import { failed_session_input, failed_session_input_ref } from "../runtime/session-queue.js";
@@ -291,7 +292,8 @@ function is_telegram_session_reply_current(db: DatabaseSync, claim: z.infer<type
   if (row.processing_kind === "telegram_command") return row.input_kind === "user_message";
   if (row.matches_receipt !== 1) return false;
   if (row.processing_kind === "session") {
-    if (row.input_kind !== "user_message" || !has_committed_session_reply(db, claim.id, input_ref)) return false;
+    if (row.input_kind !== "user_message" || !has_committed_session_reply(db, claim.id, input_ref)
+      || !is_session_reply_recap_current(db, input_ref)) return false;
     if (row.reply_to === null) return true;
     const scope_ref = id.parse(row.scope_id);
     const reply = { source: claim.source, target_json: z.string().parse(row.target_snapshot_json), remote_id: id.parse(row.reply_to) };
@@ -299,6 +301,8 @@ function is_telegram_session_reply_current(db: DatabaseSync, claim: z.infer<type
       || !!get_delivered_topic_proposal(db, { scope_ref, ...reply });
   }
   if (row.processing_kind !== "session_command") return false;
+  const recap = get_recap_command_receipt(db, input_ref);
+  if (recap !== undefined) return recap?.message_ref === claim.id && recap.result.text === row.text;
   if (row.expected_status === "watches") {
     return row.text === build_watch_list(db, id.parse(row.session_ref), id.nullable().parse(row.default_version_id));
   }

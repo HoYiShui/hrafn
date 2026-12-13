@@ -7,6 +7,7 @@ import { instant } from "../contracts/watch.js";
 import { define_operation } from "../store/db-operation.js";
 import type { DbValue } from "../store/db-protocol.js";
 import { session_watch_columns } from "../watch/lifecycle.js";
+import { get_recap_command_receipt, recap_receipt_unavailable } from "./active-recap.js";
 import { execution_notification_query } from "./execution-notifications.js";
 import { episode_history_query, fill_history_query, get_episode_history_grants, get_recap_content, is_episode_evidence,
   is_readable_account_attribution, is_session_recap, order_history_query } from "./episode-history.js";
@@ -58,7 +59,11 @@ const queries = {
     columns: `e.id input_ref,e.seq,e.received_at received_at_ms,json_extract(e.processing_json,'$.result.text') text`,
     scope: `FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id
       WHERE c.session_id=? AND json_extract(e.processing_json,'$.kind')='session_command'`,
-    key: "e.seq", parse: row => event.parse(row),
+    key: "e.seq", parse(row, db) {
+      const entry = event.parse(row);
+      const recap = get_recap_command_receipt(db, entry.input_ref);
+      return recap === undefined ? entry : { ...entry, text: recap?.result.text ?? recap_receipt_unavailable };
+    },
   },
   watches: {
     columns: session_watch_columns, scope: "FROM watches WHERE session_id=?", key: "rowid", parse: keep_row,
@@ -105,7 +110,7 @@ const queries = {
     account_scoped: true,
     parse({ content_json, ...row }, db, history) {
       return { ...row, content: typeof content_json === "string"
-        ? get_recap_content(db, history.session_ref, history.account_grants, content_json) : null };
+        ? get_recap_content(db, history.session_ref, history.account_grants, z.uuid().parse(row.record_ref), content_json) : null };
     },
   },
   orders: order_history_query,

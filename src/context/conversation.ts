@@ -20,7 +20,7 @@ const record_fields = `r.id record_ref,r.kind,r.source,r.revision,r.created_at c
 function project_model_record(db: DatabaseSync, session: string, row: Record<string, SQLOutputValue>, grants?: string) {
   return row.kind === "recap" && typeof row.content_json === "string"
     ? { ...row, content_json: JSON.stringify(get_recap_content(db, session,
-      grants ?? get_episode_history_grants(db, session), row.content_json, true)) }
+      grants ?? get_episode_history_grants(db, session), z.uuid().parse(row.record_ref), row.content_json, true)) }
     : row;
 }
 
@@ -28,6 +28,48 @@ export function get_readable_record(db: DatabaseSync, session: string, source: {
   const row = db.prepare(`SELECT ${record_fields} FROM context_records r WHERE ${readable} AND r.id=? AND r.revision=?`)
     .get(session, source.record_ref, source.revision);
   return row && project_model_record(db, session, row);
+}
+
+const recap_snapshot = z.object({ kind: z.literal("recap"), record_ref: z.uuid(), revision: z.int().positive(), content_json: z.string() });
+const context_snapshot = z.object({ records: z.array(z.unknown()) });
+
+export function is_recap_context_current(db: DatabaseSync, session: string, snapshot: unknown) {
+  const context = context_snapshot.safeParse(snapshot);
+  return (context.success ? context.data.records : [snapshot]).every(entry => {
+    const recap = recap_snapshot.safeParse(entry);
+    return !recap.success || get_readable_record(db, session, recap.data)?.content_json === recap.data.content_json;
+  });
+}
+
+const model_snapshot = z.object({ context: z.unknown() });
+const tool_context = z.object({ context_json: z.string() });
+const model_messages = z.object({ messages: z.array(z.object({ content: z.union([z.string(), z.array(z.unknown())]) })) });
+const tool_result = z.object({ type: z.literal("tool_result"), content: z.string() });
+
+export function is_recap_tool_result_current(db: DatabaseSync, session: string, result: unknown) {
+  const value = tool_context.safeParse(result);
+  return !value.success || is_recap_context_current(db, session, JSON.parse(value.data.context_json));
+}
+
+export function is_model_recap_context_current(db: DatabaseSync, session: string, request_json: string) {
+  const request = model_messages.safeParse(JSON.parse(request_json));
+  if (!request.success) return true;
+  const first = request.data.messages[0]?.content;
+  if (typeof first !== "string" || !first.startsWith("{")) return true;
+  const input = model_snapshot.safeParse(JSON.parse(first));
+  return (!input.success || is_recap_context_current(db, session, input.data.context))
+    && request.data.messages.every(message => typeof message.content === "string" || message.content.every(block => {
+      const result = tool_result.safeParse(block);
+      return !result.success || is_recap_tool_result_current(db, session, JSON.parse(result.data.content));
+    }));
+}
+
+export function is_session_reply_recap_current(db: DatabaseSync, input_ref: string) {
+  const row = db.prepare(`SELECT c.session_id,m.request_json FROM inbox_events e
+    JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
+    JOIN tool_calls t ON t.id=e.processing_json->>'tool_call_ref' AND t.input_id=e.id
+    JOIN model_calls m ON m.id=t.model_call_id WHERE e.id=? AND e.processing_json->>'kind'='session'`).get(input_ref);
+  return !row || is_model_recap_context_current(db, z.uuid().parse(row.session_id), z.string().parse(row.request_json));
 }
 
 export function get_session_basis(db: DatabaseSync, session: string, model_call?: string) {
@@ -65,7 +107,8 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
       AND json_extract(e.payload_json,'$.target') IS json_extract(a.payload_json,'$.target')
     LEFT JOIN outbox_messages o ON o.scope_id=e.scope_id AND o.id=json_extract(e.processing_json,'$.message_ref')
     WHERE a.id=? AND a.scope_id=? AND e.semantic_status IN ('processed','resolved')
-      AND json_extract(e.processing_json,'$.kind')='session' ORDER BY e.seq DESC LIMIT 6`).all(active, scope).reverse();
+      AND json_extract(e.processing_json,'$.kind')='session' ORDER BY e.seq DESC LIMIT 6`).all(active, scope).reverse()
+    .map(row => row.reply === null || is_session_reply_recap_current(db, z.uuid().parse(row.input_ref)) ? row : { ...row, reply: null });
   const order_views = db.prepare(`SELECT v.id view_ref,v.proposal_id proposal_ref,v.revision,v.display_json,
     (SELECT json_group_array(json_object('item_ref',i.id,'status',i.status) ORDER BY m.ordinal)
       FROM proposal_view_items m JOIN proposal_items i ON i.id=m.item_id WHERE m.view_id=v.id) items_json

@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { api_principal, request_id } from "../adapters/http/protocol.js";
 import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
-import { read_session_recap } from "../context/active-recap.js";
+import { get_recap_command_receipt, read_session_recap } from "../context/active-recap.js";
 import { record_discussion, memory_operations } from "../context/discussion.js";
 import { record_evidence } from "../context/evidence.js";
 import { fact_operations } from "../context/facts.js";
@@ -178,13 +178,15 @@ export const session_operations = {
     const principal = origin.channel === "http" ? api_principal : { kind: "user", id: origin.user_id };
     const payload = JSON.stringify({ operation, target: route, raw: origin.channel === "telegram" ? origin.raw : undefined });
     const user = JSON.stringify(principal);
-    const prior = db.prepare(`SELECT payload_json,principal_json,processing_json FROM inbox_events
+    const prior = db.prepare(`SELECT id,payload_json,principal_json,processing_json FROM inbox_events
       WHERE source=? AND source_event_id=?`).get(source, request_id);
     if (prior) {
       if (prior.payload_json !== payload || prior.principal_json !== user || typeof prior.processing_json !== "string") {
         return { kind: "conflict" } as const;
       }
-      return { kind: "receipt", json: prior.processing_json } as const;
+      const recap = get_recap_command_receipt(db, z.uuid().parse(prior.id));
+      if (recap === null) return { kind: "not_found" } as const;
+      return { kind: "receipt", json: recap === undefined ? prior.processing_json : JSON.stringify(recap) } as const;
     }
     const existing = operation.kind === "create" ? get_active_session_for_topic(db, route) : null;
     const active = operation.kind === "create" ? existing ?? start_session(db, operation.args.name, route, now)

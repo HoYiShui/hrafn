@@ -20,7 +20,7 @@ const origin = { channel: "telegram", source: "telegram:7", user_id: "8", raw: "
   target: { channel: "telegram", chat_id: "-9", topic: { kind: "topic", topic_id: "10" } } } satisfies SessionRequest["origin"];
 const access = { source: origin.source, chats: new Set([origin.target.chat_id]), users: new Set([origin.user_id]) };
 
-async function queue_recap_for_tests(t: TestContext) {
+async function queue_recap_for_tests(t: TestContext, with_trade = false) {
   const dir = mkdtempSync(join(tmpdir(), "hrafn-episode-delivery-"));
   const path = join(dir, "recap.sqlite");
   const sql = new DatabaseSync(path);
@@ -45,6 +45,8 @@ async function queue_recap_for_tests(t: TestContext) {
   const pinned_version_ref = z.uuid().parse(command(draft.approve, http).version_ref);
   const scope_ref = z.uuid().parse(sql.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
 
+  const binding = with_trade ? z.uuid().parse(command(command({ kind: "account_bind", account_ref: "demo-empty" }, http).approve,
+    http).binding_ref) : undefined;
   const episode_ref = randomUUID();
   const participation = { record_ref: randomUUID(), revision: 1 };
   const closure = { record_ref: randomUUID(), revision: 1 };
@@ -57,9 +59,10 @@ async function queue_recap_for_tests(t: TestContext) {
   write(() => {
     const evidence = sql.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,
       schema_version,created_at) VALUES (?,'attribution',?,?,?,1,?,1,?)`);
-    const scope = JSON.stringify({ episode_ref });
+    const scope = JSON.stringify({ episode_ref, ...(binding && { binding_ref: binding, generation: 1 }) });
+    const trade = with_trade ? { market: "BTC", side: "sell", position_effect: "increase", quantity: "0.456789", price: "76543.219" } : {};
     evidence.run(participation.record_ref, session_ref, scope, "episode:participation",
-      JSON.stringify({ pinned_version_ref, executed_at_ms }), start);
+      JSON.stringify({ pinned_version_ref, executed_at_ms, ...trade }), start);
     evidence.run(closure.record_ref, session_ref, scope, "episode:closure",
       JSON.stringify({ pinned_version_ref, finished_at_ms, participation: [participation] }), start);
     sql.prepare(`INSERT INTO trading_episodes (id,session_id,system_id,pinned_version_id,status,attribution_record_id,
@@ -111,6 +114,52 @@ test("the claimed recap needs the original bot, authorized Session owner, curren
   assert.equal(is_current({ ...authorized, id: orphan.id, claim_generation: orphan.claim_generation }), false);
   assert.equal(sql.prepare("SELECT status FROM outbox_messages WHERE dedupe_key=?").get(key)?.status, "cancelled");
 });
+
+for (const kind of ["notice", "requested"] as const) {
+  for (const revoked of [false, true]) {
+    test(`Topic ${kind} recap detail ${revoked ? "stops after read revocation" : "retries with current authorization"}`, async t => {
+      const { path, sql, write, receipt, read, text } = await queue_recap_for_tests(t, true);
+      assert.match(text, /0\.456789.*76543\.219/u);
+      let message_ref = receipt.message_ref;
+      if (kind === "requested") {
+        write(() => sql.prepare("UPDATE outbox_messages SET status='cancelled',finished_at=? WHERE id=?").run(Date.now(), receipt.message_ref));
+        const result = read();
+        assert.equal(result.text, text);
+        message_ref = z.uuid().parse(sql.prepare("SELECT id FROM outbox_messages WHERE dedupe_key='telegram:reply:'||?").get(
+          z.uuid().parse(result.input_ref))?.id);
+      }
+      const db = await open_database(path);
+      const sent: unknown[] = [];
+      const client: TelegramClient = {
+        async request(method, params) {
+          assert.equal(method, "sendMessage");
+          sent.push(params);
+          if (sent.length === 1) {
+            if (revoked) write(() => sql.prepare(`UPDATE accounts SET read_authorization_json='{"account_facts":false,"revision":1}'
+              WHERE id='demo-empty'`).run());
+            return { kind: "rejected", retry_after_ms: 50 };
+          }
+          return { kind: "ok", value: { message_id: 42, chat: { id: -9 }, message_thread_id: 10 } };
+        },
+        async get_updates() { assert.fail("Outbox must not poll Telegram"); },
+      };
+      const stop = new AbortController();
+      const delivery = run_outbox(db, client, access, stop.signal);
+      const status = () => sql.prepare("SELECT status,attempts FROM outbox_messages WHERE id=?").get(message_ref);
+      try {
+        await wait_for_for_tests(() => ["sent", "cancelled"].includes(z.string().parse(status()?.status)), 3000);
+        assert.deepEqual({ ...status() }, { status: revoked ? "cancelled" : "sent", attempts: 2 });
+        assert.equal(sent.length, revoked ? 1 : 2);
+        for (const params of sent) assert.deepEqual(params, { chat_id: "-9", message_thread_id: 10, text });
+        assert.equal(outbox_operations.has_due_outbox_message.run(sql, Date.now() + 60_000), false);
+      } finally {
+        stop.abort();
+        await delivery;
+        await db.close();
+      }
+    });
+  }
+}
 
 for (const destination of ["authorized", "revoked user", "revoked chat"] as const) {
   test(`recap delivery with ${destination} access keeps the original Session history`, async t => {

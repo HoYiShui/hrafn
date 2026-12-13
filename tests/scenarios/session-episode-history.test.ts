@@ -130,7 +130,7 @@ test("HTTP and CLI read the episode and attribution facts without raw evidence",
   assert.ok(!JSON.stringify(first).includes(foreign.source));
   assert.deepEqual(first.context.records.find(row => row.record_ref === recap)?.content, {
     kind: "recap", episode_refs: [episode.episode_ref], sources: [{ record_ref: episode.closure_record_ref, revision: 1 }],
-    target: { kind: "create" }, content: "Synthetic recap",
+    target: { kind: "create" }, content: "交易轮次已结束。当前只能查看回顾摘要和可读的依据。余单和观察安排独立跟进。",
   });
   assert.equal(first.context.records.find(row => row.record_ref === episode.closure_record_ref)?.revision, 1);
   assert.equal((await f.read(f.other.path)).fills.length, 0);

@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { general_access, parse_general_reply } from "../contracts/general.js";
 import { parse_session_reply, session_access } from "../contracts/conversation.js";
+import { is_model_recap_context_current } from "../context/conversation.js";
 import { build_session_request } from "./session.js";
 import { build_general_request } from "./general.js";
 import type {
@@ -196,8 +197,9 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
     if (prior.provider === "anthropic" || plan.provider === "anthropic") {
       if (plan.provider !== prior.provider) throw new Error("Unexpected model provider");
       const { allowed, receipts } = get_model_access(plan, bound.input);
+      const current = claim.scope.kind !== "session" || is_model_recap_context_current(db, claim.scope.session_ref, prior.request_json);
       if (prior.status === "succeeded") {
-        if (allowed && !(claim.scope.kind === "session" && is_session_batch_revoked(db, run, prior.model_call_ref))) {
+        if (allowed && current && !(claim.scope.kind === "session" && is_session_batch_revoked(db, run, prior.model_call_ref))) {
           const batch = get_tool_batch(db, claim, prior);
           const saved = batch.tools.filter(call => call.status === "succeeded" || (claim.scope.kind === "session" && call.status === "failed"));
           if (saved.length !== receipts.length || saved.some((call, i) => call.tool_call_ref !== receipts[i]?.tool_call_ref
@@ -208,7 +210,7 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
         return saved === "completed" ? { kind: "idle" } : { kind: "blocked" };
       }
       if (prior.status === "running") record_model_failure(db, claim, prior, "response_lost", now);
-      if (!allowed) {
+      if (!allowed || !current) {
         fail_run(db, claim, "access_denied", prior.step_ref);
         return { kind: "blocked" };
       }
