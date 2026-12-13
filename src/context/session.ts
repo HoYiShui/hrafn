@@ -7,6 +7,7 @@ import { instant } from "../contracts/watch.js";
 import { define_operation } from "../store/db-operation.js";
 import type { DbValue } from "../store/db-protocol.js";
 import { session_watch_columns } from "../watch/lifecycle.js";
+import { execution_notification_query } from "./execution-notifications.js";
 
 const system_metadata = z.object({ system_ref: z.uuid(), version_ref: z.uuid().nullable(), name: z.string() });
 const version = z.object({ version_ref: z.uuid(), revision: z.int(), definition_json: z.string(), item_ref: z.uuid() });
@@ -79,6 +80,7 @@ const queries = {
       return { ...fields, event: JSON.parse(payload_json) };
     },
   },
+  execution_notifications: execution_notification_query,
 } satisfies Record<HistoryCollection, HistoryQuery<HistoryRow>>;
 
 function get_session_metadata(db: DatabaseSync, session_ref: string) {
@@ -100,11 +102,13 @@ function list_history_rows<Result extends HistoryRow>(db: DatabaseSync, query: H
 export const get_session_history = define_operation("read", z.uuid(), (db, session_ref) => {
   const session = get_session_metadata(db, session_ref);
   if (!session) return null;
+  const notices = list_history_rows(db, queries.execution_notifications, session);
   return { ...session, versions: list_history_rows(db, queries.versions, session),
     bindings: list_history_rows(db, queries.bindings, session), events: list_history_rows(db, queries.events, session),
     watches: list_history_rows(db, queries.watches, session), context: {
       records: list_history_rows(db, queries.records, session), links: list_history_rows(db, queries.links, session),
-    }, follow_up: list_history_rows(db, queries.follow_up, session) };
+    }, follow_up: list_history_rows(db, queries.follow_up, session),
+    execution_notifications: notices.length ? notices : undefined };
 });
 
 function get_history_upper_bounds(db: DatabaseSync, session: SessionMetadata) {
@@ -112,7 +116,7 @@ function get_history_upper_bounds(db: DatabaseSync, session: SessionMetadata) {
     const query: HistoryQuery<HistoryRow> = queries[collection];
     const last = db.prepare(`SELECT ${query.key} AS key ${query.scope} ORDER BY ${query.key} DESC LIMIT 1`)
       .get(scope_ref(query, session));
-    return [collection, last?.key ?? 0];
+    return [collection, collection === "execution_notifications" ? last?.key : last?.key ?? 0];
   })));
 }
 
@@ -123,11 +127,12 @@ function* list_history_page_rows(db: DatabaseSync, session: SessionMetadata, thr
   const start = cursor ? history_collections.indexOf(cursor.collection) : 0;
   for (const collection of history_collections.slice(start)) {
     const after = cursor?.collection === collection ? cursor.after : 0;
-    if (after >= through[collection]) continue;
+    const upper = through[collection] ?? 0;
+    if (after >= upper) continue;
     const query: HistoryQuery<HistoryRow> = queries[collection];
     const rows = db.prepare(`SELECT ${query.key} AS history_key,${query.columns} ${query.scope}
       AND ${query.key}>? AND ${query.key}<=? ORDER BY ${query.key} LIMIT ?`)
-      .iterate(scope_ref(query, session), after, through[collection], limit + 1);
+      .iterate(scope_ref(query, session), after, upper, limit + 1);
     for (const { history_key, ...row } of rows) {
       yield { collection, after: z.int().positive().parse(history_key), row, parse: query.parse };
     }
@@ -139,10 +144,11 @@ export const get_session_history_page = define_operation("read", history_page_re
   if (!session) return { kind: "not_found" } as const;
   const through = request.cursor?.through ?? get_history_upper_bounds(db, session);
   const collections: Record<HistoryCollection, HistoryRow[]> = {
-    versions: [], bindings: [], events: [], watches: [], records: [], links: [], follow_up: [],
+    versions: [], bindings: [], events: [], watches: [], records: [], links: [], follow_up: [], execution_notifications: [],
   };
-  const { records, links, ...fields } = collections;
+  const { records, links, execution_notifications, ...fields } = collections;
   const page = { ...session, kind: "session_history_page", ...fields, context: { records, links }, next_cursor: null };
+  const with_notifications = () => ({ ...page, execution_notifications: execution_notifications.length ? execution_notifications : undefined });
   const base_bytes = Buffer.byteLength(JSON.stringify({ schema_version: 1, ...page })) + 1;
   const rows = list_history_page_rows(db, session, through, request);
   let bytes = base_bytes;
@@ -154,6 +160,9 @@ export const get_session_history_page = define_operation("read", history_page_re
       const target = collections[collection];
       const item = parse(row);
       bytes += Buffer.byteLength(JSON.stringify(item)) + Number(target.length > 0);
+      if (collection === "execution_notifications" && target.length === 0) {
+        bytes += Buffer.byteLength(',"execution_notifications":[]');
+      }
       if (bytes > max_api_response_bytes) break;
       target.push(item);
 
@@ -165,7 +174,7 @@ export const get_session_history_page = define_operation("read", history_page_re
       const cursor_bytes = next_cursor.length + cursor_signature_bytes - 2;
       if (bytes + cursor_bytes <= max_api_response_bytes) prefix = { count, next_cursor };
     }
-    if (current.done) return { kind: "page", body: page } as const;
+    if (current.done) return { kind: "page", body: with_notifications() } as const;
   } finally {
     rows.return(undefined);
   }
@@ -177,5 +186,5 @@ export const get_session_history_page = define_operation("read", history_page_re
     target.length = Math.min(target.length, remaining);
     remaining -= target.length;
   }
-  return { kind: "page" as const, body: { ...page, next_cursor: prefix.next_cursor } };
+  return { kind: "page" as const, body: { ...with_notifications(), next_cursor: prefix.next_cursor } };
 });
