@@ -20,8 +20,8 @@ const model_request = z.object({ model: z.literal(model), system: z.string(), to
 const result_blocks = z.array(z.object({ type: z.literal("tool_result"), tool_use_id: z.string(), content: z.string(),
   is_error: z.boolean().optional() }));
 
-for (const setting of ["hyperliquid", "hyperliquid-testnet"] as const) {
-  test(`Telegram General and Session use the public tools with HRAFN_MARKET=${setting}`, { timeout: 25_000 }, async t => {
+for (const setting of ["hyperliquid", "hyperliquid-testnet", undefined] as const) {
+  test(`Telegram General and Session use the public tools with HRAFN_MARKET=${setting ?? "unset"}`, { timeout: 25_000 }, async t => {
     const enabled = setting === "hyperliquid";
     let agent: ReturnType<typeof run_entry_for_tests> | undefined;
     t.after(async () => {
@@ -38,6 +38,7 @@ for (const setting of ["hyperliquid", "hyperliquid-testnet"] as const) {
     const tool_token = randomUUID();
     const model_token = randomUUID();
     const market_queries: unknown[] = [];
+    let interrupted_candle: unknown;
     const errors: unknown[] = [];
     const answers = new Map<string, string>();
     const turns = { general: 0, session: 0 };
@@ -68,6 +69,12 @@ for (const setting of ["hyperliquid", "hyperliquid-testnet"] as const) {
               interval: z.literal("15m"), startTime: z.number(), endTime: z.number() }) }).parse(body);
             const { coin, interval } = request.req;
             assert.deepEqual(request.req, { coin, interval, startTime: cutoff - 900_000, endTime: cutoff - 1 });
+            if (coin === "BTC" && !interrupted_candle) {
+              interrupted_candle = body;
+              res.destroy();
+              return;
+            }
+            if (coin === "BTC") assert.deepEqual(body, interrupted_candle);
             res.end(JSON.stringify([0, 1].map(i => ({ s: coin, i: interval, t: cutoff + (i - 1) * 900_000,
               T: cutoff + i * 900_000 - 1, o: price, c: price, h: price, l: price, v: amount }))));
           }
@@ -152,8 +159,9 @@ for (const setting of ["hyperliquid", "hyperliquid-testnet"] as const) {
       assert.deepEqual(errors, []);
     });
     const runtime = { TOOL_RUNTIME_PORT: tool_port, TOOL_RUNTIME_TOKEN: tool_token };
-    await fixture.start({ ...tg.env, ...runtime, HL_MARKET_FIXTURE_PORT: String(address.port), HRAFN_MARKET: setting,
-      HRAFN_HL_READ_REF: randomUUID(), HYPERLIQUID_NETWORK: "TESTNET", HYPERLIQUID_ACCOUNT_ADDRESS: `0x${"ab".repeat(20)}` },
+    await fixture.start({ ...tg.env, ...runtime, HL_MARKET_FIXTURE_PORT: String(address.port),
+      ...(setting !== undefined && { HRAFN_MARKET: setting }), HRAFN_HL_READ_REF: randomUUID(), HYPERLIQUID_NETWORK: "TESTNET",
+      HYPERLIQUID_ACCOUNT_ADDRESS: `0x${"ab".repeat(20)}` },
       "tests/scenarios/hl-market-core.ts");
     const started = run_entry_for_tests("src/bootstrap/role-process.ts", ["--roles=agent"], { ...runtime, HRAFN_DB_PATH: fixture.db,
       LLM_MODEL: model, ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}`, ANTHROPIC_API_KEY: model_token, LLM_TIMEOUT_MS: "2000" });
@@ -170,7 +178,7 @@ for (const setting of ["hyperliquid", "hyperliquid-testnet"] as const) {
     assert.equal(replies.find(message => message.text === answers.get("general"))?.message_thread_id, undefined);
     assert.ok(replies.some(message => message.text === answers.get("general")));
     assert.equal(replies.find(message => message.text === answers.get("session"))?.message_thread_id, topic_id);
-    assert.equal(market_queries.length, enabled ? 6 : 0);
+    assert.equal(market_queries.length, enabled ? 7 : 0);
     using sql = new DatabaseSync(fixture.db, { readOnly: true });
     const calls = sql.prepare(`SELECT tool_name, status, idempotency_key FROM tool_calls
       WHERE tool_name IN ('get_candles','get_market_snapshot')`).all();
