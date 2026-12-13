@@ -72,15 +72,16 @@ async function create_order_client_for_tests(core: Awaited<ReturnType<typeof cre
     return { item_ref, replay: () => send(display.approve, id) };
   };
   async function refresh_account_for_tests() {
-    const response = await core.api(`/v1/sessions/${session_ref}/facts?refresh=1`);
-    assert.equal(response.status, 200);
+    const result = await core.cli(["facts", session_ref, "--refresh"]);
+    assert.equal(result.status, 0, result.stderr);
     const facts = session_facts.extend({ schema_version: z.literal(1), session_ref: z.literal(session_ref) })
-      .parse(await response.json());
+      .parse(JSON.parse(result.stdout));
     assert.equal(facts.account.status, "current");
     assert.equal(facts.account.account_ref, intent.account_ref);
     assert.equal(facts.account.binding_ref, binding_ref);
     assert.equal(facts.account.generation, active.generation);
     assert.ok(facts.account.source.record_ref);
+    assert.ok(facts.account.source.revision > 0);
   }
   return { approve, present, send, binding_ref, refresh_account_for_tests,
     unbind: () => decide({ kind: "account_unbind", binding_ref }) };
