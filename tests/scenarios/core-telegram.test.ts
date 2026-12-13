@@ -171,7 +171,7 @@ test("an empty Telegram Outbox keeps serving reads during a SQLite writer lock",
   const f = await create_core_fixture_for_tests(t);
   const tg = await create_telegram_fixture_for_tests(t);
   const core = await f.start(tg.env);
-  using writer = new DatabaseSync(f.db);
+  using writer = new DatabaseSync(f.db, { timeout: 1000 });
   writer.exec("BEGIN IMMEDIATE");
   const initial_polls = tg.calls.length;
   await setTimeout(1500);
@@ -186,7 +186,7 @@ test("SQLite writer contention keeps Telegram offsets and send receipts recovera
   const f = await create_core_fixture_for_tests(t);
   const tg = await create_telegram_fixture_for_tests(t);
   await f.start(tg.env);
-  using writer = new DatabaseSync(f.db);
+  using writer = new DatabaseSync(f.db, { timeout: 1000 });
   writer.exec("BEGIN IMMEDIATE");
   tg.updates.push(telegram_message_for_tests(31, "/hrafn_receipt"));
   await setTimeout(1500);

@@ -205,7 +205,21 @@ test("renewal errors yield the slot after authorization and leave the input reco
     assert.equal(app.state(session.event_ref)?.semantic_status, "pending");
     assert.equal(app.attempts.filter(attempt => attempt.scope.scope_ref === session.scope_ref).length, 1);
   }
+  const initial = sessions.map(({ scope_ref }) => z.object({ id: z.string(), claim_generation: z.int(), lease_expires_at: z.int() })
+    .parse(app.get_run(scope_ref)));
+  const last_expiry = Math.max(...initial.map(run => run.lease_expires_at));
   faults.exec("DROP TRIGGER inject_session_renewal_failure");
-  await wait_for_for_tests(() => sessions.every(({ scope_ref }) => app.get_run(scope_ref)?.status === "succeeded"));
+  await wait_for_for_tests(() => sessions.every(({ scope_ref }) => app.get_run(scope_ref)?.status === "succeeded"),
+    Math.max(0, last_expiry - Date.now()) + 2500);
+  for (const [index, { scope_ref, event_ref }] of sessions.entries()) {
+    const run = app.get_run(scope_ref);
+    const previous = initial[index];
+    assert.ok(previous && run);
+    assert.equal(run.id, previous.id);
+    assert.equal(run.claim_generation, previous.claim_generation + 1);
+    assert.deepEqual({ ...app.state(event_ref) }, { semantic_status: "processed", run_id: previous.id });
+    assert.equal(app.requests.filter(body => body.includes(event_ref)).length, 1);
+  }
   assert.equal(app.requests.length, sessions.length + 1);
+  t.diagnostic(`four original Runs reclaimed and completed ${Date.now() - last_expiry} ms after the last lease expired`);
 });
