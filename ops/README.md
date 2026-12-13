@@ -4,7 +4,7 @@
 | --- | --- |
 | 启动和检查服务 | [部署与角色隔离](DEPLOYMENT.md) · [健康与故障恢复](CONTINUITY.md) |
 | 首次练习备份和恢复 | [创建纯合成备份并测量积压清空时间](DRILL.md) |
-| 接管原服务 | [先核对未决订单，再恢复 Watch 和批准入口](TAKEOVER.md) |
+| 接管原服务 | [先核对未决订单，再恢复 Watch 和批准入口](TAKEOVER.md) · [在目标机执行一次合成接管](TAKEOVER.md#在目标-linux-用户态-systemd-上运行) |
 | 只交付指定会话的脱敏摘要 | [授权 Trace 导出](TRACE_EXPORT.md) |
 | 查看各项已测范围 | [后端验收清单](../docs/BACKEND_ACCEPTANCE.md) |
 
