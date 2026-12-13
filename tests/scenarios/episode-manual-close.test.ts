@@ -116,35 +116,38 @@ function setup_for_tests(t: TestContext, initial = "0") {
     const event = execute(ops.record_inbound_event, { received_at: tick(), authorization: { scope_ref, source: "http", principal: api_principal },
       event: { kind: "user_message", source_event_id: randomUUID(), payload_json: JSON.stringify({ text: `/attribute ${JSON.stringify(args)}` }) } });
     assert.equal(event.kind, "accepted");
+    const { event_ref } = event;
     const claim = execute(ops.claim_scope_work, { scope_ref, lease_owner: randomUUID(), lease_ms: 60_000 });
     assert.ok(claim);
     const core = { core_instance: randomUUID(), api_enabled: true, telegram: null };
     const work = { scope: claim.scope, run_ref: claim.run_ref, claim_generation: claim.claim_generation };
-    const access = execute(ops.get_session_access, { ...core, work });
-    const model = "synthetic-episode";
-    const step = execute(ops.prepare_run_step, { claim, model: { provider: "anthropic", model, access } });
-    assert.equal(step.kind, "model");
-    const response_json = JSON.stringify({ model, role: "assistant", type: "message", id: randomUUID(),
-      usage: { input_tokens: 10, output_tokens: 10 }, stop_reason: "tool_use", content: [
-        { type: "tool_use", id: "attribute", name: "record_fact_attribution", input: args },
-        { type: "tool_use", id: "done", name: "record_input_processing", input: { kind: "done", basis: "Reviewed",
-          outcome: { kind: "reply", reply: { content: "Reviewed" } } } },
-      ] });
-    const batch = execute(ops.record_model_reply, { claim, model_call_ref: step.model_call_ref,
-      reply: { response_json, tools: parse_session_reply(response_json).tools } });
-    assert.ok(batch);
-    const requests = batch.tools.map(call => ({ ...core, request: session_request.parse({ kind: "session_tool",
-      tool_name: call.tool_name, args: JSON.parse(call.args_json), host: { ...work, input_ref: event.event_ref,
-        core_instance: core.core_instance, tool_call_ref: call.tool_call_ref, model_call_ref: batch.model_call_ref } }) }));
-    const [request, done] = requests;
-    assert.ok(request && done);
-    execute(ops.register_session_tool, request);
-    const response = execute(ops.commit_session_tool, request);
-    assert.deepEqual(execute(ops.commit_session_tool, request), response);
+    function invoke(tool: object) {
+      const access = execute(ops.get_session_access, { ...core, work });
+      const model = "synthetic-episode";
+      const step = execute(ops.prepare_run_step, { claim, model: { provider: "anthropic", model, access } });
+      assert.equal(step.kind, "model");
+      const response_json = JSON.stringify({ model, role: "assistant", type: "message", id: randomUUID(),
+        usage: { input_tokens: 10, output_tokens: 10 }, stop_reason: "tool_use", content: [tool] });
+      const batch = execute(ops.record_model_reply, { claim, model_call_ref: step.model_call_ref,
+        reply: { response_json, tools: parse_session_reply(response_json).tools } });
+      const res = batch?.tools[0];
+      assert.ok(res);
+      const request = { ...core, request: session_request.parse({ kind: "session_tool", tool_name: res.tool_name,
+        args: JSON.parse(res.args_json), host: { ...work, input_ref: event_ref,
+          core_instance: core.core_instance, tool_call_ref: res.tool_call_ref, model_call_ref: step.model_call_ref } }) };
+      execute(ops.register_session_tool, request);
+      const response = execute(ops.commit_session_tool, request);
+      assert.deepEqual(execute(ops.commit_session_tool, request), response);
+      if (response.outcome.kind === "accepted") {
+        assert.equal(execute(ops.record_step_completion, { claim, model_call_ref: step.model_call_ref }), "completed");
+      }
+      return response;
+    }
+    const response = invoke({ type: "tool_use", id: "attribute", name: "record_fact_attribution", input: args });
     if (response.outcome.kind === "accepted") {
-      execute(ops.register_session_tool, done);
-      assert.equal(execute(ops.commit_session_tool, done).outcome.kind, "accepted");
-      assert.equal(execute(ops.record_step_completion, { claim, model_call_ref: batch.model_call_ref }), "completed");
+      const done = invoke({ type: "tool_use", id: "done", name: "record_input_processing", input: { kind: "done", basis: "Reviewed",
+        outcome: { kind: "reply", reply: { content: "Reviewed" } } } });
+      assert.equal(done.outcome.kind, "accepted");
       assert.equal(execute(ops.finalize_run_if_idle, claim), "succeeded");
     }
     return response.outcome;

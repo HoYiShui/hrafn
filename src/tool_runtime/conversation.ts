@@ -5,7 +5,7 @@ import { z } from "zod";
 import { api_principal, user_message } from "../adapters/http/protocol.js";
 import { telegram_message_id, telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { get_pending_tool_batch, type ToolBatch } from "../agent/loop.js";
-import { get_session_basis, is_model_recap_context_current, is_recap_tool_result_current } from "../context/conversation.js";
+import { get_session_basis, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
 import { session_access, session_receipt, session_request, session_work, type SessionTool } from "../contracts/conversation.js";
 import { run_claim, verify_run_claim } from "../runtime/run_lifecycle.js";
 import { get_session_active, is_session_batch_revoked, list_session_candidates } from "../runtime/session-queue.js";
@@ -121,7 +121,7 @@ function lookup_call(db: DatabaseSync, request: SessionTool, step: string) {
   if (row.status === "failed") return receipt(request, JSON.parse(z.string().parse(row.error_json)));
   if (row.status !== "succeeded" && !row.canonical_call_id) return null;
   const saved: unknown = JSON.parse(z.string().parse(row.result));
-  const value = tool_name === "build_session_context" && !is_recap_tool_result_current(db, host.scope.session_ref, saved)
+  const value = tool_name === "build_session_context" && !is_session_context_result_current(db, host.scope.session_ref, saved)
     ? { context_json: "null" } : saved;
   const result = { kind: "accepted", value };
   return receipt(request, row.canonical_call_id ? { kind: "duplicate", canonical_tool_call_ref: row.canonical_call_id, result } : result);
@@ -167,7 +167,7 @@ function get_session_access(db: DatabaseSync, args: z.infer<typeof access_reques
     const revoked = prior.status === "succeeded" && is_session_batch_revoked(db, work.run_ref, z.uuid().parse(prior.id));
     const batch = prior.status === "succeeded" && !revoked ? get_pending_tool_batch(db, claim) : null;
     const allowed = !revoked && input_ref !== null && visible_input_refs.every(ref => get_origin(db, args, work, ref, work.run_ref, now))
-      && is_model_recap_context_current(db, work.scope.session_ref, z.string().parse(prior.request_json));
+      && is_model_session_context_current(db, work.scope.session_ref, z.string().parse(prior.request_json));
     if (!allowed && batch && batch.tools.some(call => call.status === "running" || call.status === "unregistered")) {
       // Persist the refusal with the local registrations so losing the access response cannot revive the remaining calls.
       const error = JSON.stringify({ kind: "access_denied", model_call_ref: batch.model_call_ref });
@@ -264,7 +264,7 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
     const snapshot = JSON.parse(z.string().parse(row?.snapshot));
     const current = get_session_basis(db, host.scope.session_ref, host.model_call_ref);
     const stale = !isDeepStrictEqual({ ...current }, snapshot.basis)
-      || !is_model_recap_context_current(db, host.scope.session_ref, z.string().parse(row?.request_json));
+      || !is_model_session_context_current(db, host.scope.session_ref, z.string().parse(row?.request_json));
     const approval_blocked = tool_name === "record_order_confirmation" && is_fact_attribution_input(row?.text);
     const value = !completion_blocked && !stale && !approval_blocked && row?.semantic_status === "pending"
       ? tool_name === "get_proposal_view" || tool_name === "create_proposal" || tool_name === "replace_proposal_items"
@@ -274,7 +274,7 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
         : apply_session_tool(db, origin, request)
       : null;
     result = receipt(request, value ? { kind: "accepted", value } : { kind: "rejected",
-      reason: stale ? "item_not_applicable" : "invalid_reference" });
+      reason: stale && !approval_blocked ? "item_not_applicable" : "invalid_reference" });
   }
   const { outcome } = result;
   const status = outcome.kind === "rejected" ? "failed" : "succeeded";

@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { session_facts } from "../../src/contracts/facts.js";
-import { create_core_fixture_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { history_fill } from "../../src/contracts/session-history.js";
+import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { create_simulator_for_tests } from "./simulator/fixture.js";
+import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id } from "./telegram-fixture.js";
 
 const system = { kind: "system_version", content: { trading_logic: "synthetic shorts",
   entry_exit_conditions: "explicit orders", position_management: "take half, then close" } };
@@ -14,13 +18,14 @@ const episode_row = z.object({ id: z.uuid(), pinned_version_id: z.uuid(), status
   closure_record_id: z.uuid().nullable(), started_at: z.int(), finished_at: z.int().nullable() });
 const sizes = [["BTC", "0.02", "0.01"], ["ETH", "0.2", "0.1"], ["SOL", "2", "1"]] as const;
 
-async function create_market_session_for_tests(t: TestContext, entry?: string) {
+async function create_market_session_for_tests(t: TestContext, options: { entry?: string; core_env?: NodeJS.ProcessEnv;
+  telegram?: Awaited<ReturnType<typeof create_telegram_fixture_for_tests>> } = {}) {
   const simulator = await create_simulator_for_tests();
   t.after(() => simulator.dispose());
   const { send_access, read_access } = await simulator.start();
   const app = await create_core_fixture_for_tests(t);
   const send = { HRAFN_SIM_SEND_PORT: String(send_access.port), HRAFN_SIM_SEND_TOKEN: send_access.token };
-  const core = await app.start(send, entry);
+  const core = await app.start({ ...send, ...options.telegram?.env, ...options.core_env }, options.entry);
   const db = new DatabaseSync(app.db, { readOnly: true, timeout: 1500 });
   t.after(() => db.close());
   const reader = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=reconciler"], {
@@ -33,8 +38,16 @@ async function create_market_session_for_tests(t: TestContext, entry?: string) {
   });
   await wait_for_for_tests(() => reader.stdout.includes('"kind":"reconciler_ready"'), 7000);
 
-  const created = await app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name: "Synthetic shorts" } });
-  const { session_ref } = z.object({ session_ref: z.uuid() }).parse(await created.json());
+  let session_ref: string;
+  if (options.telegram) {
+    options.telegram.updates.push(telegram_message_for_tests(1, "/session Synthetic shorts", { thread: topic_id }));
+    const created = () => db.prepare("SELECT id FROM trading_sessions WHERE route_json->>'channel'='telegram'").get();
+    await wait_for_for_tests(() => !!created());
+    session_ref = z.uuid().parse(created()?.id);
+  } else {
+    const created = await app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name: "Synthetic shorts" } });
+    session_ref = z.object({ session_ref: z.uuid() }).parse(await created.json()).session_ref;
+  }
   const path = `/v1/sessions/${session_ref}`;
   async function command(body: object, id: string = randomUUID()) {
     const response = await app.api(path, { method: "POST", id, body });
@@ -209,10 +222,86 @@ test("three short markets close together and only a separately approved upgrade 
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
 });
 
+test("an ordinary reply about a closed Episode stops exposing fills after account read revocation", { timeout: 40_000 }, async t => {
+  const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  const telegram = await create_telegram_fixture_for_tests(t);
+  const f = await create_market_session_for_tests(t, { entry: "tests/scenarios/paused-recap.ts", core_env: tools, telegram });
+  await f.trade("BTC", "0.01", "increase");
+  await f.trade("BTC", "0.01", "reduce");
+  await wait_for_for_tests(() => f.episodes()[0]?.status === "ended" && f.core.stdout.includes("recap_claimed"));
+  assert.equal(f.db.prepare("SELECT count(*) n FROM context_records WHERE kind='recap'").get()?.n, 0);
+
+  const model_context = z.object({ fills: z.array(history_fill), history: z.array(z.object({ reply: z.string().nullable() })) });
+  const seen: z.infer<typeof model_context>[] = [];
+  const model = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const { messages: [first] } = z.object({ messages: z.tuple([z.object({ content: z.string() })], z.unknown()) })
+      .parse(JSON.parse(Buffer.concat(chunks).toString()));
+    const { context } = z.object({ context: model_context }).parse(JSON.parse(first.content));
+    seen.push(context);
+    const price = context.fills[0]?.price;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ id: randomUUID(), type: "message", role: "assistant", model: "synthetic-fills", stop_reason: "end_turn",
+      usage: { input_tokens: 10, output_tokens: 10 }, content: [{ type: "text", text: price ? `最近成交价 ${price}` : "当前无可读成交" }] }));
+  });
+  model.listen(0, "127.0.0.1");
+  await once(model, "listening");
+  const address = model.address();
+  assert.ok(address && typeof address !== "string");
+  t.after(() => { model.close(); model.closeAllConnections(); });
+  const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: f.app.db,
+    LLM_MODEL: "synthetic-fills", ANTHROPIC_API_KEY: randomUUID(), ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}` });
+  t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
+
+  const scope = `?scope=session:${f.session_ref}`;
+  async function ask() {
+    const id = randomUUID();
+    const response = await f.app.api(`/v1/messages${scope}`, { method: "POST", id, body: { text: "最近成交价是多少？" } });
+    assert.equal(response.status, 201);
+    const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await response.json());
+    await wait_for_for_tests(() => !!f.db.prepare("SELECT 1 FROM outbox_messages WHERE dedupe_key='http:reply:'||?").get(event_ref), 8000);
+    return id;
+  }
+  async function read(id: string) {
+    const result = await f.app.api(`/v1/results/${id}${scope}`);
+    assert.equal(result.status, 200);
+    return z.object({ state: z.literal("reply"), text: z.string() }).parse(await result.json()).text;
+  }
+  const id = await ask();
+  const original = `最近成交价 ${history_fill.parse(seen[0]?.fills[0]).price}`;
+  assert.equal(await read(id), original);
+
+  await f.trade("ETH", "0.01", "increase");
+  assert.equal(await read(id), original, "an unrelated fill must leave the original reply available");
+  let deliveries = 0;
+  telegram.hooks.set("sendMessage", ({ args }, response) => {
+    if (typeof args.text !== "string" || !args.text.startsWith("最近成交价 ")) return false;
+    if (++deliveries !== 1) return false;
+    using sql = new DatabaseSync(f.app.db, { timeout: 1500 });
+    assert.equal(sql.prepare(`UPDATE accounts SET read_authorization_json='{"account_facts":false,"revision":1}'
+      WHERE id='demo-empty'`).run().changes, 1);
+    response.writeHead(429).end(JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 1 } }));
+    return true;
+  });
+  telegram.updates.push(telegram_message_for_tests(2, "最近成交价是多少？", { thread: topic_id }));
+  const delivery = () => f.db.prepare(`SELECT o.status,o.attempts FROM outbox_messages o
+    JOIN inbox_events e ON o.dedupe_key='telegram:reply:'||e.id WHERE e.source='telegram:781' AND e.source_event_id='2'`).get();
+  await wait_for_for_tests(() => ["sent", "cancelled"].includes(String(delivery()?.status)), 8000);
+  assert.deepEqual({ ...delivery() }, { status: "cancelled", attempts: 2 });
+  assert.equal(deliveries, 1, "the revoked reply must not reach the Telegram endpoint on retry");
+
+  const next = await ask();
+  assert.deepEqual(seen.at(-1)?.fills, []);
+  assert.equal(await read(next), "当前无可读成交");
+  assert.equal(await read(id), "当前无法查看这条回复。请重新查询。");
+  assert.deepEqual(seen.at(-1)?.history, [{ reply: null }]);
+});
+
 const rounds = process.argv.includes("--twenty-rounds") ? 20 : 2;
 
 test(`receive the next input after each of ${rounds} closures while a recap is in flight`, { timeout: 120_000 }, async t => {
-  const f = await create_market_session_for_tests(t, "tests/scenarios/paused-recap.ts");
+  const f = await create_market_session_for_tests(t, { entry: "tests/scenarios/paused-recap.ts" });
   const { app, db, core, recaps, episodes, session_ref } = f;
   const scope = `session:${session_ref}`;
   const event = db.prepare(`SELECT id, scope_id, seq, received_at, json_extract(payload_json,'$.text') text

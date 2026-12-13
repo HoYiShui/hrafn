@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { z } from "zod";
-import { build_session_context, get_readable_record, is_model_recap_context_current } from "../../src/context/conversation.js";
+import { build_session_context, get_readable_record, is_model_session_context_current } from "../../src/context/conversation.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id, user_id } from "./telegram-fixture.js";
 
@@ -203,7 +203,7 @@ test("recap details require the original current binding, read grant and source 
   const model_request = JSON.stringify({ messages: [{ content: JSON.stringify({ context: model() }) }] });
   const tool_request = JSON.stringify({ messages: [{ content: JSON.stringify({ context: {} }) },
     { content: [{ type: "tool_result", content: JSON.stringify({ context_json: JSON.stringify(by_revision()) }) }] }] });
-  const cached_model_is_current = (request: string) => is_model_recap_context_current(seed, session, request);
+  const cached_model_is_current = (request: string) => is_model_session_context_current(seed, session, request);
   assert.ok(cached_model_is_current(model_request) && cached_model_is_current(tool_request));
   for (const value of [first, both, await read("first"), await result(), await json(path), await json(`${path}?limit=100`), model(), by_revision()]) {
     assert.ok(JSON.stringify(value).includes(price));

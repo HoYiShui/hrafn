@@ -3,8 +3,8 @@ import { createHmac, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { z } from "zod";
-import { build_session_context, get_readable_record, is_model_recap_context_current,
-  is_recap_tool_result_current } from "../../src/context/conversation.js";
+import { build_session_context, get_readable_record, is_model_session_context_current,
+  is_session_context_result_current } from "../../src/context/conversation.js";
 import { history_collections, max_api_response_bytes, session_history_cursor } from "../../src/contracts/session-history.js";
 import { create_core_fixture_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { create_simulator_for_tests } from "./simulator/fixture.js";
@@ -75,9 +75,9 @@ async function setup_for_tests(t: TestContext, core_env?: NodeJS.ProcessEnv) {
       target: { kind: "create" }, content: text, private: private_value });
   }
 
-  function facts({ origin, observed_session = origin ?? own.session, account = "demo-empty", order_episode = null }:
-    { origin: string | null; observed_session?: string; account?: string; order_episode?: string | null }) {
-    const source = record("observation", observed_session, { request: private_value, snapshot: private_value }, account);
+  function facts({ origin, observed_session = origin ?? own.session, account = "demo-empty", order_episode = null, observation_scope = {} }:
+    { origin: string | null; observed_session?: string; account?: string; order_episode?: string | null; observation_scope?: object }) {
+    const source = record("observation", observed_session, { request: private_value, snapshot: private_value }, account, observation_scope);
     const order_ref = randomUUID();
     const fill_ref = randomUUID();
     db.prepare(`INSERT INTO orders (id,revision,account_id,exchange_namespace,exchange_order_id,origin_session_id,episode_id,
@@ -188,8 +188,8 @@ test("automatic episode evidence is traceable by revision while the binding and 
   const saved = { context_json: JSON.stringify(query(closure_ref)) };
   const model_request = JSON.stringify({ messages: [{ content: JSON.stringify({ context: {} }) },
     { content: [{ type: "tool_result", content: JSON.stringify(saved) }] }] });
-  assert.ok(is_recap_tool_result_current(f.db, f.own.session, saved));
-  assert.ok(is_model_recap_context_current(f.db, f.own.session, model_request));
+  assert.ok(is_session_context_result_current(f.db, f.own.session, saved));
+  assert.ok(is_model_session_context_current(f.db, f.own.session, model_request));
   const first = await f.read(path, "?limit=1");
   assert.ok(first.next_cursor);
   const continuation = page_query(first.next_cursor, 100);
@@ -209,8 +209,8 @@ test("automatic episode evidence is traceable by revision while the binding and 
   assert.deepEqual(revoked.orders, []);
   assert.deepEqual(revoked.fills, []);
   for (const record_ref of expected.keys()) assert.equal(query(record_ref)?.content_json, "null");
-  assert.equal(is_recap_tool_result_current(f.db, f.own.session, saved), false);
-  assert.equal(is_model_recap_context_current(f.db, f.own.session, model_request), false);
+  assert.equal(is_session_context_result_current(f.db, f.own.session, saved), false);
+  assert.equal(is_model_session_context_current(f.db, f.own.session, model_request), false);
   grant.run("{}");
   f.db.exec("BEGIN IMMEDIATE");
   try {
@@ -445,6 +445,81 @@ test("manual evidence from a revoked grant stays hidden after a new grant", { ti
   const current = add_evidence(3);
   assert.deepEqual((await f.read(f.other.path, "?limit=100")).context.records
     .filter(record => record.kind === "attribution").map(record => record.record_ref), [current]);
+});
+
+test("saved order and fill context checks the individual source, binding and read grant revisions", { timeout: 30_000 }, async t => {
+  const f = await setup_for_tests(t);
+  const account = randomUUID();
+  f.db.prepare(`INSERT INTO accounts (id,exchange,network,external_account_id,credential_config_ref,
+    capabilities_json,read_authorization_json,schema_version,created_at)
+    VALUES (?,'hyperliquid','replay','synthetic-facts','core:hyperliquid:read','{"read_only":true}','{"account_facts":true,"revision":1}',1,?)`)
+    .run(account, f.now);
+  const binding = await f.bind(f.other.path, account);
+  const scope = z.uuid().parse(f.db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(f.other.session)?.id);
+  const add_fact = () => f.facts({ origin: f.other.session, account, observation_scope: { binding_ref: binding, generation: 1 } });
+  const fact = add_fact();
+  const grant = f.db.prepare("UPDATE accounts SET read_authorization_json=? WHERE id=?");
+  const make_context = () => build_session_context(f.db, f.other.session, scope, randomUUID());
+  const { orders, fills, fact_snapshot_digests } = make_context();
+  assert.deepEqual(orders.map(row => row.order_ref), [fact.order_ref]);
+  assert.deepEqual(fills.map(row => row.fill_ref), [fact.fill_ref]);
+
+  const snapshot = (context: { orders?: typeof orders; fills?: typeof fills }) => ({ records: [], ...context,
+    fact_snapshot_digests: { orders: context.orders ? fact_snapshot_digests.orders : [],
+      fills: context.fills ? fact_snapshot_digests.fills : [] } });
+  const request = (context: unknown) => JSON.stringify({ messages: [{ content: JSON.stringify({ context }) }] });
+  const orders_current = () => is_model_session_context_current(f.db, f.other.session, request(snapshot({ orders })));
+  const fills_current = () => is_session_context_result_current(f.db, f.other.session, { context_json: JSON.stringify(snapshot({ fills })) });
+  const saved_tool_request = JSON.stringify({ messages: [{ content: JSON.stringify({ context: {} }) },
+    { content: [{ type: "tool_result", content: JSON.stringify({ context_json: JSON.stringify(snapshot({ fills })) }) }] }] });
+  assert.equal(orders_current(), true);
+  assert.equal(fills_current(), true);
+  assert.equal(is_model_session_context_current(f.db, f.other.session, saved_tool_request), true);
+  assert.equal(is_model_session_context_current(f.db, f.other.session, request({ records: [], orders, fills })), false);
+
+  // More than a full page of new facts leaves the saved references outside the recent projection.
+  for (let i = 0; i < 9; i++) add_fact();
+  assert.ok(!make_context().fills.some(row => row.fill_ref === fact.fill_ref));
+  assert.equal(orders_current(), true);
+  assert.equal(fills_current(), true);
+
+  f.db.exec("SAVEPOINT source_change");
+  try {
+    f.db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,supersedes_id,scope_json,source,revision,
+      content_json,schema_version,observed_at,created_at)
+      SELECT ?,kind,session_id,account_id,id,scope_json,source,revision+1,content_json,schema_version,observed_at,created_at
+      FROM context_records WHERE id=?`).run(randomUUID(), fact.source);
+    assert.equal(orders_current(), false);
+    assert.equal(fills_current(), false);
+    assert.equal(is_model_session_context_current(f.db, f.other.session, saved_tool_request), false);
+  } finally {
+    f.db.exec("ROLLBACK TO source_change; RELEASE source_change");
+  }
+  f.db.exec("SAVEPOINT fact_change");
+  try {
+    f.db.prepare("UPDATE orders SET revision=revision+1 WHERE id=?").run(fact.order_ref);
+    assert.equal(orders_current(), false);
+    assert.equal(fills_current(), true);
+    f.db.prepare("UPDATE fills SET revision=revision+1 WHERE id=?").run(fact.fill_ref);
+    assert.equal(fills_current(), false);
+  } finally {
+    f.db.exec("ROLLBACK TO fact_change; RELEASE fact_change");
+  }
+
+  grant.run('{"account_facts":false,"revision":2}', account);
+  assert.equal(orders_current(), false);
+  assert.equal(fills_current(), false);
+  grant.run('{"account_facts":true,"revision":3}', account);
+  assert.ok(make_context().fills.length > 0);
+  assert.equal(orders_current(), false);
+  assert.equal(fills_current(), false);
+  const current = request(make_context());
+  assert.equal(is_model_session_context_current(f.db, f.other.session, current), true);
+  const unbind = await f.post(f.other.path, { kind: "account_unbind", binding_ref: binding });
+  assert.equal((await f.post(f.other.path, z.looseObject({}).parse(unbind.approve))).state, "closing");
+  await wait_for_for_tests(() => f.db.prepare("SELECT status FROM account_bindings WHERE id=?").get(binding)?.status === "closed");
+  assert.ok((await f.read(f.other.path)).fills.length > 0);
+  assert.equal(is_model_session_context_current(f.db, f.other.session, current), false);
 });
 
 test("model Session context bounds recent episode material and reads a recap by revision", { timeout: 30_000 }, async t => {

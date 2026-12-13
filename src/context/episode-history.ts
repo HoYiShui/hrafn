@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
 import { read_account_identity } from "../contracts/account-read.js";
@@ -118,15 +119,65 @@ export function build_episode_context(db: DatabaseSync, session: string, grants:
     return { ...episode, closure: get_source_version(episode.closure_record_ref, row.closure_revision),
       attribution: get_source_version(episode.attribution_record_ref, row.attribution_revision) };
   });
-  const orders = list_recent_facts(db, order_history_query, session, grants);
-  const fills = list_recent_facts(db, fill_history_query, session, grants);
-  return { episodes, orders, fills };
+  const orders = list_recent_model_facts(db, order_history_query, session, grants);
+  const fills = list_recent_model_facts(db, fill_history_query, session, grants);
+  return { episodes, orders: orders.map(row => row.fact), fills: fills.map(row => row.fact),
+    fact_snapshot_digests: { orders: orders.map(row => row.snapshot_digest), fills: fills.map(row => row.snapshot_digest) } };
 }
 
-function list_recent_facts<Result>(db: DatabaseSync, query: { columns: string; scope: string; key: string; parse: (row: Row) => Result },
-  session: string, grants: string) {
-  return db.prepare(`SELECT ${query.columns} ${query.scope} ORDER BY ${query.key} DESC LIMIT 8`)
-    .all(session, grants).map(query.parse);
+type FactQuery<Result> = { columns: string; scope: string; key: string; parse: (row: Row) => Result };
+
+function select_model_facts(query: FactQuery<unknown>) {
+  return `SELECT ${query.columns},o.id source_ref,permitted.value grant_revision,
+    (SELECT json_array(b.id,b.binding_generation,b.status) FROM account_bindings b
+      WHERE b.session_id=s.id AND b.account_id=f.account_id
+        AND (o.scope_json->>'binding_ref' IS NULL OR b.id=o.scope_json->>'binding_ref')
+        AND (coalesce(o.scope_json->>'binding_generation',o.scope_json->>'generation') IS NULL
+          OR b.binding_generation=coalesce(o.scope_json->>'binding_generation',o.scope_json->>'generation'))
+        AND (o.scope_json->>'binding_ref' IS NOT NULL
+          OR coalesce(o.scope_json->>'binding_generation',o.scope_json->>'generation') IS NOT NULL
+          OR (coalesce(o.observed_at,o.created_at)>=b.opened_at
+            AND (b.closed_at IS NULL OR coalesce(o.observed_at,o.created_at)<=b.closed_at)))
+      ORDER BY b.binding_generation DESC LIMIT 1) fact_binding
+    ${query.scope} AND fact_binding IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id IN (o.id,a.id))`;
+}
+
+function project_model_fact<Result>(query: FactQuery<Result>, row: Row) {
+  const fact = query.parse(row);
+  // The digest pins even sources whose references are omitted from the model projection.
+  const snapshot_digest = createHash("sha256").update(JSON.stringify([
+    fact, row.grant_revision, row.fact_binding, row.source_ref, row.observation_revision,
+  ])).digest("hex");
+  return { fact, snapshot_digest };
+}
+
+function list_recent_model_facts<Result>(db: DatabaseSync, query: FactQuery<Result>, session: string, grants: string) {
+  return db.prepare(`${select_model_facts(query)} ORDER BY ${query.key} DESC LIMIT 8`)
+    .all(session, grants).map(row => project_model_fact(query, row));
+}
+
+const fact_snapshot_digest = z.string().regex(/^[0-9a-f]{64}$/);
+const order_snapshots = z.array(history_order.pick({ order_ref: true }));
+const fill_snapshots = z.array(history_fill.pick({ fill_ref: true }));
+const fact_snapshot_digests = z.object({ orders: z.array(fact_snapshot_digest), fills: z.array(fact_snapshot_digest) });
+
+export function are_model_facts_current(db: DatabaseSync, session: string, context: { orders?: unknown; fills?: unknown;
+  fact_snapshot_digests?: unknown }) {
+  const orders = order_snapshots.safeParse(context.orders ?? []);
+  const fills = fill_snapshots.safeParse(context.fills ?? []);
+  if (!orders.success || !fills.success) return false;
+  if (!orders.data.length && !fills.data.length) return true;
+  const digests = fact_snapshot_digests.safeParse(context.fact_snapshot_digests);
+  if (!digests.success || digests.data.orders.length !== orders.data.length || digests.data.fills.length !== fills.data.length) return false;
+  const { orders: order_digests, fills: fill_digests } = digests.data;
+  const grants = get_episode_history_grants(db, session);
+  function is_fact_current(query: FactQuery<unknown>, ref: string, digest: string | undefined) {
+    const row = db.prepare(`${select_model_facts(query)} AND f.id=?3`).get(session, grants, ref);
+    return !!row && project_model_fact(query, row).snapshot_digest === digest;
+  }
+  return orders.data.every((order, index) => is_fact_current(order_history_query, order.order_ref, order_digests[index]))
+    && fills.data.every((fill, index) => is_fact_current(fill_history_query, fill.fill_ref, fill_digests[index]));
 }
 
 export const is_episode_evidence = `EXISTS (SELECT 1 FROM trading_episodes e WHERE e.session_id=r.session_id

@@ -56,14 +56,14 @@ function setup_for_tests(t: TestContext, options: { path?: string; telegram?: bo
     const core = { core_instance: randomUUID(), api_enabled: true, telegram: null };
     const work = { scope: claim.scope, run_ref: claim.run_ref, claim_generation: claim.claim_generation };
     const model = "synthetic-attribution";
-    // A correction can invalidate the recap in the first model input. Reply from a fresh input after committing it.
+    // The attribution can change a trade fact from the first model input. Reply from a fresh snapshot.
     const tools = [
       { type: "tool_use", id: "attribute", name: "record_fact_attribution", input: args },
       { type: "tool_use", id: "finish", name: "record_input_processing", input: { kind: "done", basis: "归属已记录",
         outcome: { kind: "reply", reply: { content: "归属已记录。" } } } },
     ];
-    const published = db.prepare("SELECT 1 FROM context_records WHERE session_id=? AND kind='recap'").get(session_ref);
-    for (const content of published ? tools.map(tool => [tool]) : [tools]) {
+    for (const tool of tools) {
+      const content = [tool];
       const access = run(session_operations.get_session_access, { ...core, work });
       const step: ReturnType<typeof ops.prepare_run_step.run> = run(ops.prepare_run_step,
         { claim, model: { provider: "anthropic", model, access } });

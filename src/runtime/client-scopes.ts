@@ -3,7 +3,7 @@ import { z } from "zod";
 import { telegram_chat_id, telegram_message_id, telegram_target, telegram_text, topic_reply } from "../adapters/telegram/protocol.js";
 import { enqueue_message, has_sent_topic_reminder, outbox_status } from "../delivery/outbox-store.js";
 import { get_recap_command_receipt, recap_receipt_unavailable } from "../context/active-recap.js";
-import { is_session_reply_recap_current } from "../context/conversation.js";
+import { is_session_reply_current } from "../context/conversation.js";
 import { get_failed_text_notice, get_pending_text_notice } from "./session-text.js";
 import { failed_session_input } from "./session-queue.js";
 import { define_operation } from "../store/db-operation.js";
@@ -81,8 +81,8 @@ export const client_scope_operations = {
     if (row.status) {
       const delivery = reply_delivery.parse(row);
       const recap = get_recap_command_receipt(db, args.event_ref);
-      const text = recap === undefined && is_session_reply_recap_current(db, args.event_ref)
-        ? z.string().parse(row.text) : recap?.result.text ?? recap_receipt_unavailable;
+      const text = recap !== undefined ? recap?.result.text ?? recap_receipt_unavailable
+        : is_session_reply_current(db, args.event_ref) ? z.string().parse(row.text) : "当前无法查看这条回复。请重新查询。";
       return { state: "reply" as const, text,
         delivery: row.delivery === "api_available" ? { ...delivery, status: "available" as const } : delivery };
     }
