@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
 import { market_facts } from "../contracts/facts.js";
 import type { CoreTrading, CoreWatchCommands, SubmissionOutcome } from "../contracts/protocols.js";
-import type { create_simulator_sender } from "../adapters/exchanges/simulator/client.js";
+import { SimulatorCapacityError, type create_simulator_sender } from "../adapters/exchanges/simulator/client.js";
 import type { Submission } from "../adapters/exchanges/simulator/protocol.js";
 import type { SessionOperations } from "./session-worker.js";
 import type { HistoryPageRequest } from "../contracts/session-history.js";
@@ -138,7 +138,8 @@ export async function start_session_runtime(database: string, sources: FactSourc
           if (signal.aborted) return null;
           const grant = await db.execute("start_submission", claim);
           if (grant?.kind !== "dispatch") return grant;
-          const reply = sender.submit_order(grant.request, signal, grant.expires_at).catch(() => ({ kind: "unknown" } as const));
+          const reply = sender.submit_order(grant.request, signal, grant.expires_at).catch((error: unknown) =>
+            error instanceof SimulatorCapacityError ? error.rejection : { kind: "unknown" } as const);
           return { kind: "sent", reply } as const;
         });
         if (!dispatch) return;

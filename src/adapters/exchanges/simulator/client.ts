@@ -12,7 +12,9 @@ export class SimulatorHttpError extends Error {
   }
 }
 
-class SimulatorCapacityError extends SimulatorHttpError {
+export class SimulatorCapacityError extends SimulatorHttpError {
+  readonly rejection = submission_rejection.parse({ kind: "rejected", reason: "insufficient_account_capacity", http_status: 422 });
+
   constructor() {
     super(422);
   }
@@ -27,8 +29,11 @@ async function request_json(access: SimulatorAccess, path: string, signal?: Abor
   const payload = submission_request && JSON.stringify(submission_request.body);
   const deadline = AbortSignal.timeout(10_000);
   const request_signal = signal ? AbortSignal.any([signal, deadline]) : deadline;
-  request_signal.throwIfAborted();
-  if (submission_request && Date.now() >= submission_request.expires_at) throw new Error("Submission grant expired");
+  if (submission_request) {
+    if (request_signal.aborted) throw Object.assign(new Error("The operation was aborted", { cause: request_signal.reason }),
+      { name: "AbortError", code: "ABORT_ERR" });
+    if (Date.now() >= submission_request.expires_at) throw new Error("Submission grant expired");
+  }
   const req = request({
     hostname: simulator_host, port: access.port, path, agent: false,
     method: payload === undefined ? "GET" : "POST",
@@ -75,14 +80,7 @@ export function create_simulator_sender(access: SimulatorAccess) {
   const endpoint = parse_simulator_access(access);
   return {
     async submit_order(input: Submission, signal?: AbortSignal, expires_at = Infinity) {
-      try {
-        return submission_reply.parse(await request_json(endpoint, "/submit", signal, { body: submission.parse(input), expires_at }));
-      } catch (error) {
-        if (error instanceof SimulatorCapacityError) {
-          return submission_rejection.parse({ kind: "rejected", reason: "insufficient_account_capacity", http_status: error.status });
-        }
-        throw error;
-      }
+      return submission_reply.parse(await request_json(endpoint, "/submit", signal, { body: submission.parse(input), expires_at }));
     },
     async get_account(account_id: string, signal?: AbortSignal) {
       const account = simulator_account_id.parse(account_id);

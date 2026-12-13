@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { test } from "node:test";
-import { create_simulator_sender } from "../../src/adapters/exchanges/simulator/client.js";
+import { create_simulator_sender, SimulatorCapacityError } from "../../src/adapters/exchanges/simulator/client.js";
 import { create_simulator_for_tests } from "./simulator/fixture.js";
 
 test("the sender can initiate a request before the deadline and sends nothing at the deadline or after cancellation", async t => {
@@ -54,6 +54,10 @@ test("only the complete simulator 422 capacity response proves rejection", async
   const sender = create_simulator_sender({ port: address.port, token: randomUUID() });
   const request = { account_id: "sim-demo-empty", client_order_id: `synthetic-${randomUUID()}`,
     quantity: "0.01", trade: { market: "BTC", side: "buy", position_effect: "increase" }, fault: "normal" } as const;
-  assert.deepEqual(await sender.submit_order(request), rejected);
-  while (responses.length > 0) await assert.rejects(sender.submit_order(request));
+  await assert.rejects(sender.submit_order(request), error => {
+    assert.ok(error instanceof SimulatorCapacityError);
+    assert.deepEqual(error.rejection, rejected);
+    return true;
+  });
+  while (responses.length > 0) await assert.rejects(sender.submit_order(request), error => !(error instanceof SimulatorCapacityError));
 });
