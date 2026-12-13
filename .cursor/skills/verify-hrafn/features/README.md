@@ -4,7 +4,7 @@
 
 | 命令 | 用户能确认什么 |
 | --- | --- |
-| [inspect](inspect.md) | 查看已提交的诊断状态和脱敏执行计数 |
+| [inspect](inspect.md) | 查看已提交的诊断状态、脱敏执行计数和行情 Watch 回执，核对缺样原因与重评投递 |
 | [send](send.md) | 经回环 API 持久接收输入并处理同 ID 重投 |
 | [receipt](receipt.md) | 查回同一条持久回执，包括 core 重启之后 |
 | [health](health.md) | 核对 core 就绪、Telegram 状态和 Outbox 计数 |

@@ -20,6 +20,7 @@ const mode = process.argv[2] ?? "all";
 const inspect_tests = [
   "help and invalid input leave the isolated directory empty",
   "inspect returns bounded redacted diagnostics and leaves checkpointed WAL databases unchanged",
+  "inspect reports a single Session input failure from its failed Run",
   "inspect reports only the current Session input failure before withdraw_text",
   "inspect reports only the current Session input failure before finish_text",
   "inspect watch reports persisted evidence follow-ups only for their dependent Watches",
@@ -36,6 +37,20 @@ const inspect_tests = [
   "inspect rejects version zero and unknown versions, including committed WAL changes",
   "inspect rejects an active rollback journal without changing its files",
   "inspect rejects invalid databases and incomplete WAL pairs without creating or changing files",
+];
+const market_inspect_tests = [
+  "inspect preserves a missed market slot after the sampling clock moves backward",
+  "inspect rejects a rollback receipt that skips the watch registration slot",
+  "inspect keeps a missing check and its delivery in a batch with a market trigger",
+  "inspect watch bounds market delivery lookups to candidate Inbox events",
+  "inspect rejects incompatible receipts whose check time predates the market slot",
+  "inspect follows market receipts through sampling, crossing, cooldown, a gap, and coalesced Watch inputs",
+  "inspect follows surviving checks through chained rechecks and keeps each batch's delivery evidence",
+  "inspect keeps the original coalesced reply when a surviving passive check is rechecked without a reply",
+  "inspect follows a market recheck whose cancellation request predates the original reply",
+  "inspect leaves incompatible and oversized receipts, Inbox payloads, and replies unlinked",
+  "inspect rejects forged rechecks and preserves sent and unknown delivery outcomes",
+  "inspect reports six saved tool calls and limits model requests without claiming a market sample",
 ];
 const pin_test = "health pin uses durable choices, late receipts and targeted cleanup without overwriting another pin";
 const topic_receipt_test = "HTTP and CLI recover a Telegram Topic receipt using an exact Unicode session ID";
@@ -435,7 +450,7 @@ async function run_replay(dir, {
     .map((entry) => join(entry.parentPath, entry.name)).sort();
   const before = fixture_entries();
   const result = await run_process_bounded([
-    "--test", "--test-reporter=tap",
+    "--test", "--test-concurrency=1", "--test-reporter=tap",
     ...(filter ? [`--test-name-pattern=^(?:${expected.map((title) => RegExp.escape(title)).join("|")})$`] : []), suite,
   ], {
     cwd: workspace,
@@ -464,6 +479,8 @@ async function run_replay(dir, {
 const replays = [
   { name: "inspect", suite: "tests/cli/inspect.test.ts",
     expected: inspect_tests, timeout_ms: 120_000 },
+  { name: "inspect-market", mode: "inspect", suite: "tests/scenarios/market-inspect.test.ts",
+    fixtures: [core_fixture], expected: market_inspect_tests, timeout_ms: 120_000 },
   { name: "health-pin", suite: "tests/scenarios/core-telegram.test.ts", fixtures: telegram_fixtures,
     expected: [pin_test], filter: true, timeout_ms: 25_000 },
   { name: "health-pin-topic", mode: "health-pin", suite: ".cursor/skills/verify-hrafn/health-pin-topic.test.mjs",

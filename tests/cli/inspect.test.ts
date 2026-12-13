@@ -438,6 +438,57 @@ function post_session_command_for_tests(db: DatabaseSync, operation: object, now
   return z.looseObject({}).parse(JSON.parse(receipt.json).result);
 }
 
+test("inspect reports a single Session input failure from its failed Run", (t) => {
+  const { home, data } = create_sandbox_for_tests(t);
+  const path = join(data, "session-failure.sqlite");
+  using db = new DatabaseSync(path);
+  db.exec(schema);
+  const now = Date.now();
+  const session_ref = z.uuid().parse(post_session_command_for_tests(db, { kind: "create", args: { name: "Synthetic" } }, now).session_ref);
+  const scope_ref = z.uuid().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
+  function execute<R>(op: { mode: "read" | "write"; run(db: DatabaseSync, args: unknown): R }, args: unknown) {
+    return run_transaction(db, op.mode, 1, undefined, () => op.run(db, args));
+  }
+  const receipt = execute(database_operations.record_inbound_event, { received_at: now,
+    authorization: { scope_ref, source: "http", principal: api_principal }, event: { kind: "user_message",
+      source_event_id: randomUUID(), payload_json: JSON.stringify({ text: private_text }) } });
+  assert.equal(receipt.kind, "accepted");
+  const { event_ref } = receipt;
+  const claim = execute(database_operations.claim_scope_work, { scope_ref, lease_owner: randomUUID(), lease_ms: 60_000 });
+  assert.ok(claim);
+  const { run_ref, scope, claim_generation } = claim;
+  const access = execute(session_operations.get_session_access, { api_enabled: true, telegram: null, core_instance: randomUUID(),
+    work: { run_ref, scope, claim_generation } });
+  const step = execute(database_operations.prepare_run_step, { claim, model: { provider: "anthropic", model: "synthetic", access } });
+  assert.equal(step.kind, "model");
+  assert.equal(execute(database_operations.record_model_failure, { claim, model_call_ref: step.model_call_ref, status: "max_tokens" }), false);
+  assert.equal(db.prepare(`SELECT 1 FROM checkpoints WHERE run_id=? AND state_json->>'$.kind'='session_input_failed'`).get(run_ref), undefined);
+  assert.equal(execute(database_operations.get_client_result, { event_ref, scope_ref })?.state, "failed");
+
+  const inspect = (...args: string[]) => {
+    const output = run_cli_for_tests(home, "inspect", ...args, "--db", path);
+    assert.equal(output.status, 0, output.stderr);
+    assert.equal(output.stderr, "");
+    return JSON.parse(output.stdout);
+  };
+  const assert_failure = (reason: string | null) => {
+    const run = inspect("run", run_ref);
+    const lookup = inspect("scope", scope_ref, "--event", event_ref);
+    for (const report of [run, lookup]) {
+      assert.partialDeepStrictEqual(report.run, { run_ref, status: "failed", error_kind: reason });
+    }
+    assert.partialDeepStrictEqual(run.model_calls.rows, [{ model_call_ref: step.model_call_ref, error_kind: "max_tokens" }]);
+    assert.equal(run.inputs.rows.length, 1);
+    const inputs = [run.inputs.rows[0], lookup.lookup.event];
+    for (const input of inputs) assert.partialDeepStrictEqual(input, { event_ref, semantic_status: "pending" });
+    const expected = { outcome: "failed", failure_reason: reason };
+    assert.deepEqual(inputs.map(({ outcome, failure_reason }) => ({ outcome, failure_reason })), [expected, expected]);
+  };
+  assert_failure("model_failure");
+  db.prepare("UPDATE agent_runs SET error_json=? WHERE id=?").run(JSON.stringify({ kind: private_text }), run_ref);
+  assert_failure(null);
+});
+
 for (const close of ["withdraw_text", "finish_text"] as const) {
   test(`inspect reports only the current Session input failure before ${close}`, (t) => {
     const { home, data } = create_sandbox_for_tests(t);
