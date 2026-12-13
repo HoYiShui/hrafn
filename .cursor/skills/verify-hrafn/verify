@@ -20,6 +20,8 @@ const mode = process.argv[2] ?? "all";
 const inspect_tests = [
   "help and invalid input leave the isolated directory empty",
   "inspect returns bounded redacted diagnostics and leaves checkpointed WAL databases unchanged",
+  "inspect watch reports persisted evidence follow-ups only for their dependent Watches",
+  "inspect scope reports the structured replayed outcome from a persisted Session command",
   "inspect sees committed WAL data and leaves the live database and both sidecars unchanged",
   "inspect rejects a WAL that loses a committed transaction during recovery",
   "inspect accepts checkpointed, reused, and empty WALs",
