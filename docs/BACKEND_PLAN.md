@@ -178,9 +178,11 @@ PR #10 的本机验收覆盖回环 HTTP、Telegram Topic 回放、双进程抢�
 ### 13 Hyperliquid
 
 - [ ] 依赖 12。改 `src/adapters/exchanges/hyperliquid/` 和 `tests/scenarios/`，在明确授权的环境验证选定交易路径。
-- [ ] 单测按脱敏响应核验签名输入、精度、标识、超时、撤单、部分成交与保护状态。确认 SDK 不会隐式重发。
+- [x] [合成回放](../src/adapters/exchanges/hyperliquid/README.md)覆盖签名输入、精度、标识、超时、撤单、部分成交和保护状态。回放入口只接受合成输运，未接入正式发送调度。
+- [ ] 在获准的环境确认实际签名、输运和 SDK 不会隐式重发。
 - [ ] 实测分列鉴权、提交、撤单、保护单建立、触发、成交与核对证据。按逐项授权执行，未发生的状态保持待验。记录实际订单数、抵押边界和部分成交后的保护情况。对应 AC-08、11、12、18、21。
-- [ ] 性能本地回放 100 对 REST 和 WS 重复回执，记录合并耗时。重复成交、隐式重发、跨账户归属错误必须为 0。
+- [x] [本机核对](../tests/scenarios/hyperliquid-reconciliation.test.ts)五轮各 100 对 REST 和 WS 回执。逐笔比对两个账户的成交，重复入账、额外发送、跨账户归属错误均为 0。[计时和范围](../src/adapters/exchanges/hyperliquid/README.md#本机合成证据)
+- [x] [离线回归](../tests/scenarios/hyperliquid-reconciliation.test.ts)覆盖撤单回执早到、迟到和丢失时原订单新增的 0.2 成交，以及同批冲突时原订单和成交保持原值。提交回执与已核实的订单 ID 冲突时，两种到达顺序均保留事实并要求复核。`inspect --execution` 验证两种顺序的计数一致。
 
 ### 14 Backpack
 

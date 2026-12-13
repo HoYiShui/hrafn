@@ -26,7 +26,7 @@ MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NOD
 MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NODE_V8_COVERAGE TSX_DISABLE_CACHE=1 .cursor/skills/verify-hrafn/verify
 ```
 
-[功能地图](features/README.md)列出默认入口覆盖的路径。默认运行驱动隔离 core 和真实 CLI，并运行 44 条回放（含模拟执行的单轮子用例和三条轮次回放）。`session`、`session-conversation` 和 `order-proposals` 各用独立 core 和空库。模型、Telegram 及交易所使用本机替身。使用合成账户和临时库。`mark-at` 的直接检查无需 core 或 API 配置。回放按场景名称和通过数核对结果。任一场景缺失、失败、跳过或取消时，入口退出 1。
+[功能地图](features/README.md)列出默认入口覆盖的路径。默认运行驱动隔离 core 和真实 CLI，并运行 58 条回放（含模拟执行的单轮子用例、三条轮次回放和 14 条 Hyperliquid 核对）。`session`、`session-conversation` 和 `order-proposals` 各用独立 core 和空库。模型、Telegram 及交易所使用本机替身。使用合成账户和临时库。`mark-at` 的直接检查无需 core 或 API 配置。回放按场景名称和通过数核对结果。任一场景缺失、失败、跳过或取消时，入口退出 1。
 
 ### Session 自由对话自测
 
@@ -65,6 +65,14 @@ MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NOD
 ```
 
 使用独立 core、核对进程和模拟器，验证三币持仓分批退出、系统改进提案的生效范围以及回顾中断后的恢复。专项和默认入口各跑三条场景，包括成交读取权撤回后的回复与重投。二十轮负载单独运行，见[交易轮次和回顾地图](features/episodes.md)。
+
+### Hyperliquid 离线执行自测
+
+14 个场景覆盖丢回执、早到成交、撤单新增成交、提交回执冲突和跨账户隔离。用 `inspect --execution` 核对两种回执时序的成交、任务和人工复核计数。完整专项运行 `mise exec -- pnpm test:hyperliquid`。全部使用合成输运。
+
+```sh
+MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NODE_V8_COVERAGE TSX_DISABLE_CACHE=1 .cursor/skills/verify-hrafn/verify hyperliquid
+```
 
 ## Evidence
 

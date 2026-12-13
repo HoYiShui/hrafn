@@ -81,7 +81,7 @@ Add `--execution` to include an `execution` object in the same snapshot. It cont
 
 With `--scope`, jobs match the exact ConversationScope ID. Attempts match the Session that owns the scope. Orders and fills each match their own stored origin Session. General has zero execution counts. Omit `--scope` to count across the whole database, including unattributed orders and fills. `--limit` applies to recent diagnostics only.
 
-`--execution` reads aggregate counts from the private snapshot and reuses the same exit codes. It runs with the trading services offline.
+`--execution` reads aggregate counts from the private snapshot and reuses the same exit codes. It runs with the trading services offline. A Hyperliquid replay attempt can count toward both `succeeded` and `manual_review_requested` when its submission report conflicts with the independently verified order. The queued reconciliation job and the verified order and fills are counted separately.
 
 `inspect` copies the main file and any WAL from read-only file descriptors. SQLite recovers the WAL and runs the read transaction in a private temporary directory. The command needs temporary disk space for the copy and SQLite's sidecars. It removes the directory on success and handled errors. Abrupt termination can leave a private `hrafn-inspect-*` directory in the system temporary directory.
 
