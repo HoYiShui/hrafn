@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import type { Socket } from "node:net";
@@ -62,10 +63,15 @@ test("one HTTP deadline covers headers and trickling body, cancellation reaches 
   assert.deepEqual({ requests, closed }, { requests: 5, closed: 3 });
 });
 
-test("a cancelled or stalled WebSocket upgrade cannot subscribe or start a late REST read", async t => {
+test("a stopped, cancelled, or stalled Hyperliquid upgrade closes without starting REST", async t => {
   const { server, target } = await loopback(t);
-  let upgrades = 0, requests = 0;
-  server.on("upgrade", () => { upgrades++; });
+  let upgrades = 0, closed = 0, requests = 0;
+  server.on("upgrade", (_req, socket) => {
+    upgrades++;
+    socket.on("close", () => { closed++; });
+    socket.on("end", () => socket.end());
+    socket.resume();
+  });
   server.on("request", () => { requests++; });
   const feed = new MarketFeed("hyperliquid", target);
   t.after(() => feed.stop());
@@ -76,9 +82,13 @@ test("a cancelled or stalled WebSocket upgrade cannot subscribe or start a late 
   await once(server, "upgrade");
   controller.abort();
   await dialing;
+  const stopping = feed.connect(AbortSignal.timeout(2000));
+  await once(server, "upgrade");
+  feed.stop();
+  await stopping;
   await feed.connect(AbortSignal.timeout(150));
-  await delay(80);
-  assert.deepEqual({ upgrades, requests }, { upgrades: 2, requests: 0 });
+  await wait_until(() => closed === 3);
+  assert.deepEqual({ upgrades, requests }, { upgrades: 3, requests: 0 });
   assert.equal(feed.get().status, "unknown");
 });
 
@@ -94,6 +104,129 @@ async function wait_until(condition: () => boolean) {
   }
   assert.fail("loopback event not received");
 }
+
+test("the same Hyperliquid feed stops with code 1000 twice and subscribes once per connection", async t => {
+  const { server, target } = await loopback(t);
+  const wss = new WebSocketServer({ server });
+  const connections: { peer: WebSocket; messages: unknown[] }[] = [];
+  const queries: unknown[] = [];
+  const now = Date.now() - 5000;
+  wss.on("connection", peer => {
+    const messages: unknown[] = [];
+    connections.push({ peer, messages });
+    peer.on("message", data => messages.push(JSON.parse(data.toString())));
+  });
+  server.on("request", async (req, res) => {
+    assert.equal(req.method, "POST");
+    assert.equal(req.url, "/info");
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    queries.push(JSON.parse(Buffer.concat(chunks).toString()));
+    res.end(snapshot(now, "2"));
+  });
+  let frames = 0;
+  const feed = new MarketFeed("hyperliquid", target, () => { frames++; });
+  t.after(() => feed.stop());
+  for (let round = 0; round < 2; round++) {
+    await feed.connect(AbortSignal.timeout(2000));
+    assert.equal(feed.get().status, round === 0 ? "current" : "stale");
+    const connection = connections[round];
+    assert.ok(connection);
+    const { peer, messages } = connection;
+    peer.send(`{"channel":"l2Book","data":${snapshot(now + round + 1, "3")}}`);
+    await wait_until(() => frames === round + 1);
+    assert.equal(feed.get().quote?.bid.price, "3");
+
+    const closed = once(peer, "close", { signal: AbortSignal.timeout(2000) });
+    feed.stop();
+    feed.stop();
+    assert.equal(feed.get().reason, "disconnected");
+    assert.equal(feed.get().quote, null);
+    const [code] = await closed;
+    assert.equal(code, 1000);
+    assert.deepEqual(messages, [{ method: "subscribe", subscription: { type: "l2Book", coin: "BTC" } }]);
+  }
+  assert.equal(connections.length, 2);
+  assert.deepEqual(queries, [{ type: "l2Book", coin: "BTC" }, { type: "l2Book", coin: "BTC" }]);
+});
+
+test("Hyperliquid reconnect cancels the old REST read while its socket closes", async t => {
+  const { server, target } = await loopback(t);
+  const wss = new WebSocketServer({ server });
+  const peers: WebSocket[] = [];
+  let requests = 0;
+  let cancelled = false;
+  let frames = 0;
+  const now = Date.now() - 5000;
+  wss.on("connection", peer => {
+    peers.push(peer);
+    if (peers.length === 1) peer.once("message", () => peer.pause());
+  });
+  server.on("request", (req, res) => {
+    req.resume();
+    if (++requests === 1) {
+      res.once("close", () => { cancelled = true; });
+      res.write("{");
+    } else res.end(snapshot(now, "2"));
+  });
+  const feed = new MarketFeed("hyperliquid", target, () => { frames++; });
+  t.after(() => feed.stop());
+  const first = feed.connect(AbortSignal.timeout(2000));
+  await wait_until(() => peers[0]?.isPaused === true && requests === 1);
+  const old_peer = peers[0];
+  assert.ok(old_peer);
+  const old_closed = once(old_peer, "close", { signal: AbortSignal.timeout(2000) });
+  const second = feed.connect(AbortSignal.timeout(2000));
+  old_peer.send(`{"channel":"l2Book","data":${snapshot(now + 1, "4")}}`);
+  await Promise.all([first, second]);
+  await wait_until(() => cancelled);
+  assert.equal(feed.get().quote?.bid.price, "2");
+  old_peer.resume();
+  assert.equal((await old_closed)[0], 1000);
+  assert.equal(frames, 0);
+  assert.equal(feed.get().quote?.bid.price, "2");
+
+  const active_peer = peers[1];
+  assert.ok(active_peer);
+  const active_closed = once(active_peer, "close", { signal: AbortSignal.timeout(2000) });
+  active_peer.send(Buffer.from([0]));
+  assert.equal((await active_closed)[0], 1006);
+  assert.equal(feed.get().reason, "disconnected");
+});
+
+test("a Hyperliquid peer withholding its close reply cannot keep the process alive", async t => {
+  const { server, target } = await loopback(t);
+  const wss = new WebSocketServer({ server });
+  const subscribed = Promise.withResolvers<WebSocket>();
+  wss.on("connection", peer => peer.once("message", () => {
+    peer.pause();
+    subscribed.resolve(peer);
+  }));
+  server.on("request", async (req, res) => {
+    req.resume();
+    await subscribed.promise;
+    res.end(snapshot(Date.now(), "2"));
+  });
+  const entry = new URL("../../src/adapters/exchanges/feed.ts", import.meta.url);
+  const child = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "--eval", `
+    import assert from "node:assert/strict";
+    import { MarketFeed } from ${JSON.stringify(entry.href)};
+    const feed = new MarketFeed("hyperliquid", { kind: "replay", port: ${target.port} });
+    await feed.connect(AbortSignal.timeout(2000));
+    assert.equal(feed.get().status, "current");
+    const stopped_at = performance.now();
+    process.once("exit", () => {
+      assert.ok(performance.now() - stopped_at >= 400, "the peer got no grace period to respond");
+    });
+    feed.stop();
+  `], { env: { TSX_DISABLE_CACHE: "1" }, stdio: ["ignore", "ignore", "inherit"] });
+  t.after(() => child.kill("SIGKILL"));
+  assert.deepEqual(await once(child, "exit", { signal: AbortSignal.timeout(2500) }), [0, null]);
+  const peer = await subscribed.promise;
+  const closed = once(peer, "close", { signal: AbortSignal.timeout(2000) });
+  peer.resume();
+  assert.equal((await closed)[0], 1000);
+});
 
 test("five interrupted feeds recover the newest snapshot after 1000 out-of-order and repeated messages each", async t => {
   const { server, target } = await loopback(t);
