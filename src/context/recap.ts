@@ -1,13 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { simulator_trade } from "../adapters/exchanges/simulator/protocol.js";
 import { telegram_target } from "../adapters/telegram/protocol.js";
-import { decimal, source_version } from "../contracts/facts.js";
+import { source_version } from "../contracts/facts.js";
 import { parse_claim_generation } from "../contracts/parsers.js";
 import type { BackgroundResultRequest, ClaimGeneration, ToolCallRef, WorkRef } from "../contracts/protocols.js";
-import { recap_basis, recap_sources, stored_recap_authorization } from "../contracts/recap.js";
+import { recap_basis, stored_recap_authorization } from "../contracts/recap.js";
 import { define_operation } from "../store/db-operation.js";
+import { get_current_recap_evidence, type RecapTrade } from "./recap-evidence.js";
 
 const instant = z.int().min(0).max(8_640_000_000_000_000);
 const work_ref = z.custom<WorkRef>(value => z.uuid().safeParse(value).success);
@@ -18,19 +18,15 @@ const request: z.ZodType<BackgroundResultRequest, BackgroundResultRequest> = z.s
   tool_name: z.literal("submit_background_result"), host, payload: recap_basis.extend({ content: z.string().min(1) }) });
 const receipt = z.strictObject({ record_ref: z.uuid(), revision: z.literal(1), message_ref: z.uuid() });
 const route = z.union([z.strictObject({ channel: z.literal("http") }), telegram_target]);
-const episode = z.object({ pinned_version_ref: z.uuid(), started_at_ms: instant, finished_at_ms: instant,
-  participation: source_version, closure: source_version });
-const closure_content = z.object({ pinned_version_ref: z.uuid(), finished_at_ms: instant, participation: recap_sources });
-const participation_content = z.object({ pinned_version_ref: z.uuid(), executed_at_ms: instant });
-const amount = decimal.refine(value => !value.startsWith("-") && /[1-9]/.test(value)).optional().catch(undefined);
-const trade = z.object({ ...simulator_trade.shape, quantity: amount, price: amount });
 const job = z.object({ work_ref, scope_id: z.uuid(), session_id: z.uuid(), dedupe_key: z.string(), payload_json: z.string(),
   claim_generation, owner: z.uuid() });
 type Job = z.output<typeof job>;
-type Basis = z.output<typeof episode> & { authorized: z.output<typeof recap_basis>; activity?: string[] };
+type Basis = Omit<NonNullable<ReturnType<typeof get_current_recap_evidence>>, "trades"> & {
+  authorized: z.output<typeof recap_basis>; activity?: string[];
+};
 export type RecapClaim = z.output<typeof host> & Basis & { owner: string };
 
-function summarize_trades(trades: z.output<typeof trade>[]) {
+function summarize_trades(trades: RecapTrade[]) {
   const actions = new Map<string, { count: number; detail: string }>();
   for (const { market, side, position_effect, quantity, price } of trades) {
     const label = `${market} ${side === "buy" ? "买入" : "卖出"}${position_effect === "increase" ? "增仓" : "减仓"}`;
@@ -64,42 +60,10 @@ function get_basis(db: DatabaseSync, row: Job): Basis | null {
   const { authorized } = parsed.data;
   const [ref] = authorized.episode_refs;
   if (row.dedupe_key !== `recap:${ref}`) return null;
-  const ended = db.prepare(`SELECT pinned_version_id pinned_version_ref,started_at started_at_ms,finished_at finished_at_ms,
-    attribution_record_id,closure_record_id FROM trading_episodes WHERE id=? AND session_id=? AND status='ended'`)
-    .get(ref, row.session_id);
-  if (!ended) return null;
-  const participation = authorized.sources.find(s => s.record_ref === ended.attribution_record_id);
-  const closure = authorized.sources.find(s => s.record_ref === ended.closure_record_id);
-  if (!participation || !closure || participation.record_ref === closure.record_ref) return null;
-  const data = episode.safeParse({ ...ended, participation, closure });
-  if (!data.success) return null;
-  const { pinned_version_ref, started_at_ms, finished_at_ms } = data.data;
-  const records = db.prepare(`SELECT r.id,r.content_json FROM json_each(?) s JOIN context_records r
-    ON r.id=s.value->>'record_ref' AND r.revision=s.value->>'revision'
-    WHERE r.session_id=? AND r.account_id IS NULL AND r.kind='attribution' AND r.scope_json->>'episode_ref'=?
-      AND r.source=CASE WHEN r.id=? THEN 'episode:closure' ELSE 'episode:participation' END
-      AND NOT EXISTS (SELECT 1 FROM context_records WHERE supersedes_id=r.id)
-    ORDER BY r.content_json->>'executed_at_ms',s.key`).all(JSON.stringify(authorized.sources), row.session_id, ref, closure.record_ref);
-  if (records.length !== authorized.sources.length) return null;
-  const revisions = new Map(authorized.sources.map(s => [s.record_ref, s.revision]));
-  revisions.delete(closure.record_ref);
-  const trades: z.output<typeof trade>[] = [];
-  for (const record of records) {
-    const content: unknown = JSON.parse(z.string().parse(record.content_json));
-    if (record.id === closure.record_ref) {
-      const proof = closure_content.safeParse(content);
-      if (!proof.success || proof.data.pinned_version_ref !== pinned_version_ref || proof.data.finished_at_ms !== finished_at_ms
-        || proof.data.participation.length !== revisions.size
-        || proof.data.participation.some(s => revisions.get(s.record_ref) !== s.revision)) return null;
-    } else {
-      const fill = participation_content.safeParse(content);
-      if (!fill.success || fill.data.pinned_version_ref !== pinned_version_ref || fill.data.executed_at_ms < started_at_ms
-        || fill.data.executed_at_ms > finished_at_ms) return null;
-      const detail = trade.safeParse(content);
-      if (detail.success) trades.push(detail.data);
-    }
-  }
-  return { ...data.data, authorized, ...(trades.length ? { activity: summarize_trades(trades) } : {}) };
+  const evidence = get_current_recap_evidence(db, { session_ref: row.session_id, episode_ref: ref, sources: authorized.sources });
+  if (!evidence) return null;
+  const { trades, ...basis } = evidence;
+  return { ...basis, authorized, ...(trades.length ? { activity: summarize_trades(trades) } : {}) };
 }
 
 const recap_call = `SELECT j.status,t.result_json,s.id step_id,t.id tool_call_ref,t.args_json FROM jobs j

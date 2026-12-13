@@ -15,7 +15,7 @@ import { session_operations } from "../../src/tool_runtime/session.js";
 
 type Evidence = {
   record_ref: string; revision: number; source: string; session: string; episode: string;
-  account: string | null; content: Record<string, unknown>;
+  account: string | null; scope?: Record<string, unknown>; content: Record<string, unknown>;
 };
 
 async function setup_for_tests(t: TestContext) {
@@ -40,18 +40,18 @@ async function setup_for_tests(t: TestContext) {
   const version = z.uuid().parse(command(system.approve).version_ref);
   const scope = z.uuid().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
 
-  // Exercise recovery at the episode writer's durable Job boundary, independently of fill attribution.
+  // These session-only records exercise Job recovery. Native fills are produced by episode-recap-correction.test.ts.
   function queue_recap_for_tests(adjust?: (records: { entry: Evidence; exit: Evidence; ending: Evidence }) => void) {
-    const episode = randomUUID(), work = randomUUID(), binding_ref = randomUUID();
+    const episode = randomUUID(), work = randomUUID();
     function evidence(source: string, content: object): Evidence {
       return { record_ref: randomUUID(), revision: 1, source, session: session_ref, episode, account: null,
         content: { ...content, pinned_version_ref: version, private: "other-account-detail", account_id: "demo-empty",
           route_json: "private-route", pnl: "-100.00" } };
     }
     const entry = evidence("episode:participation", { market: "BTC", side: "sell", position_effect: "increase",
-      executed_at_ms: 1000, quantity: "0.1234567890123456789", price: "54000.10", fill_ref: randomUUID() });
+      executed_at_ms: 1000, quantity: "0.1234567890123456789", price: "54000.10" });
     const exit = evidence("episode:participation", { market: "BTC", side: "buy", position_effect: "reduce",
-      executed_at_ms: 2000, quantity: "0.1234567890123456789", price: "54000.20", fill_ref: randomUUID() });
+      executed_at_ms: 2000, quantity: "0.1234567890123456789", price: "54000.20" });
     const source = ({ record_ref, revision }: Evidence) => ({ record_ref, revision });
     const ending = evidence("episode:closure", { finished_at_ms: 3000, participation: [source(entry), source(exit)] });
     ending.revision = 2;
@@ -63,7 +63,7 @@ async function setup_for_tests(t: TestContext) {
       const add = db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,revision,
         content_json,schema_version,created_at) VALUES (?,'attribution',?,?,?,?,?,?,1,3000)`);
       for (const record of [entry, exit, ending]) {
-        add.run(record.record_ref, record.session, record.account, JSON.stringify({ episode_ref: record.episode, binding_ref, generation: 1 }),
+        add.run(record.record_ref, record.session, record.account, JSON.stringify({ ...record.scope, episode_ref: record.episode }),
           record.source, record.revision, JSON.stringify(record.content));
       }
       db.prepare(`INSERT INTO trading_episodes (id,session_id,system_id,pinned_version_id,status,attribution_record_id,started_at)
@@ -151,6 +151,8 @@ test("only the current, visible participation and closure of this Session and ep
     app.queue_recap_for_tests(({ exit }) => { exit.source = "discussion"; }),
     app.queue_recap_for_tests(({ entry }) => { entry.revision++; }),
     app.queue_recap_for_tests(({ exit }) => { exit.content.pinned_version_ref = randomUUID(); }),
+    app.queue_recap_for_tests(({ exit }) => { exit.content.fill_ref = randomUUID(); }),
+    app.queue_recap_for_tests(({ exit }) => { exit.scope = { binding_ref: randomUUID(), generation: 1 }; }),
     app.queue_recap_for_tests(({ ending, entry }) => {
       ending.content.participation = [{ record_ref: entry.record_ref, revision: entry.revision }];
     }),
