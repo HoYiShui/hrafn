@@ -138,13 +138,12 @@ export async function start_session_runtime(database: string, sources: FactSourc
           if (signal.aborted) return null;
           const grant = await db.execute("start_submission", claim);
           if (grant?.kind !== "dispatch") return grant;
-          if (signal.aborted || Date.now() >= grant.expires_at) return { kind: "unknown" } as const;
-          const reply = sender.submit_order(grant.request, signal).catch(() => ({ kind: "unknown" } as const));
+          const reply = sender.submit_order(grant.request, signal, grant.expires_at).catch(() => ({ kind: "unknown" } as const));
           return { kind: "sent", reply } as const;
         });
         if (!dispatch) return;
         if (dispatch.kind === "blocked") { outcome = dispatch; return; }
-        const result = dispatch.kind === "sent" ? await dispatch.reply : dispatch;
+        const result = await dispatch.reply;
         const order = await db.execute("record_submission_result", { attempt_ref, result });
         outcome = order ? { kind: "accepted", attempt_ref, order_refs: [order] }
           : { kind: "unresolved", attempt_ref, next_action: "reconcile_only",

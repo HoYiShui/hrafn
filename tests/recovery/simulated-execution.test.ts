@@ -88,21 +88,23 @@ async function start_fixture_for_tests(t: TestContext, fault: Submission["fault"
     return post(session, displayed.parse(await post(session, body)).approve);
   }
 
-  async function open_session() {
+  async function open_session(account_ref = account) {
     const { session_ref } = z.object({ session_ref: z.uuid() }).parse(await post("", { name: "synthetic execution cut" }));
     const { version_ref } = z.object({ version_ref: z.uuid() }).parse(await confirm(session_ref, { kind: "system_version",
       content: { trading_logic: "synthetic", entry_exit_conditions: "synthetic", position_management: "synthetic" } }));
     const binding = z.object({ state: z.literal("active"), binding_ref: z.uuid(), generation: z.int().positive() })
-      .parse(await confirm(session_ref, { kind: "account_bind", account_ref: account }));
-    return { session_ref, version_ref, ...binding };
+      .parse(await confirm(session_ref, { kind: "account_bind", account_ref }));
+    return { session_ref, version_ref, account_ref, ...binding };
   }
 
-  async function approve_order(session: Awaited<ReturnType<typeof open_session>>) {
+  async function approve_order(session: Awaited<ReturnType<typeof open_session>>, basis?: { record_ref: string; revision: number }) {
     const draft = displayed.extend({ approve: z.looseObject({ kind: z.literal("record_order_confirmation"),
       args: z.object({ view_ref: z.uuid(), item_refs: z.tuple([z.uuid()]), decision: z.literal("approve") }) }) })
-      .parse(await post(session.session_ref, { kind: "order", items: [{ action: "place", account_ref: account,
-        binding_ref: session.binding_ref, system_version_ref: session.version_ref, market: "BTC", side: "buy",
-        position_effect: "increase", quantity: { kind: "absolute", quantity, unit: "base" }, method: { kind: "market" },
+      .parse(await post(session.session_ref, { kind: "order", items: [{ action: "place", account_ref: session.account_ref,
+        binding_ref: session.binding_ref, system_version_ref: session.version_ref, market: "BTC", side: basis ? "sell" : "buy",
+        position_effect: basis ? "reduce" : "increase", quantity: basis
+          ? { kind: "proportion", ratio: "0.5", basis, basis_description: "半仓", rounding_policy: "floor" }
+          : { kind: "absolute", quantity, unit: "base" }, method: { kind: "market" },
         protections: [], account_impact: "synthetic recovery" }] }));
     const receipt = await post(session.session_ref, draft.approve);
     assert.equal(receipt.state, "approved", JSON.stringify(receipt));
@@ -136,7 +138,7 @@ function get_attempt_for_tests(db: DatabaseSync, session: Session, item: string)
   const [attempt] = z.tuple([original]).parse(db.prepare(`SELECT a.*,b.binding_generation FROM order_attempts a
     JOIN account_bindings b ON b.id=a.binding_id`).all());
   assert.equal(attempt.item_id, item);
-  assert.equal(attempt.account_id, account);
+  assert.equal(attempt.account_id, session.account_ref);
   assert.equal(attempt.session_id, session.session_ref);
   assert.equal(attempt.binding_id, session.binding_ref);
   assert.equal(attempt.binding_generation, session.generation);
@@ -347,4 +349,42 @@ test("a live core that receives a dispatch grant after its lease expires cannot 
   assert.deepEqual(db.prepare("SELECT id FROM orders UNION ALL SELECT id FROM fills").all(), []);
   assert.deepEqual(await f.simulator.inspect(), empty_ledger);
   t.diagnostic("expired dispatch delivered to live core; 0 submit receipts and original attempt remains unknown");
+});
+
+test("a committed dispatch cannot send after its proportion observation expires inside the lease", { timeout: 30_000 }, async t => {
+  const f = await start_fixture_for_tests(t, "normal");
+  const core = await f.start_core("dispatch");
+  const session = await f.open_session("demo-open");
+  using db = new DatabaseSync(f.app.db, { timeout: 500 });
+  const basis = { record_ref: randomUUID(), revision: 1 };
+  const observed_at = Date.now() - 28_000;
+  db.prepare(`INSERT INTO context_records (id,kind,account_id,scope_json,source,revision,content_json,
+    schema_version,observed_at,created_at) VALUES (?,'observation','demo-open','{}','synthetic',1,?,1,?,?)`)
+    .run(basis.record_ref, JSON.stringify({ positions: [{ market: "BTC", side: "long", quantity: "1" }] }), observed_at, observed_at);
+  const item = await f.approve_order(session, basis);
+  const point = await wait_for_cut_for_tests(core);
+  assert.equal(point.kind, "dispatch");
+  const attempt = get_attempt_for_tests(db, session, item);
+  const observation_expires_at = observed_at + 30_001;
+  assert.ok(z.int().parse(get_attempt_state_for_tests(db, attempt.id).sent_at) < observation_expires_at);
+  await wait_for_evidence("proportion observation expired", Date.now, now => now >= observation_expires_at);
+  writeFileSync(core.resume, "", { flag: "wx" });
+  const settled = await wait_for_evidence("core handled its dispatch grant", () => get_attempt_state_for_tests(db, attempt.id),
+    row => row.status !== "running");
+  assert.deepEqual(await f.simulator.inspect(), empty_ledger);
+  assert.equal(point.expires_at, observation_expires_at);
+  assert.equal(settled.status, "response_lost");
+  assert.equal(settled.reconciliation_outcome, "unknown");
+
+  const unbind = await f.confirm(session.session_ref, { kind: "account_unbind", binding_ref: session.binding_ref });
+  assert.equal(unbind.state, "closing");
+  await wait_for_evidence("old binding released", () => db.prepare("SELECT status FROM account_bindings WHERE id=?")
+    .get(session.binding_ref)?.status, status => status === "closed");
+  await stop_role_for_tests(core);
+  const reconciler = f.start_reconciler();
+  await wait_for_evidence("expired dispatch reconciled as unknown", () => get_reconciliation_for_tests(db, attempt.id),
+    row => row.status === "queued" && row.error_json === '{"reason":"history_unknown"}');
+  await stop_role_for_tests(reconciler);
+  assert.deepEqual(get_attempt_for_tests(db, session, item), attempt);
+  assert.deepEqual(await f.simulator.inspect(), empty_ledger);
 });

@@ -16,14 +16,18 @@ function parse_simulator_access({ port, token }: SimulatorAccess): SimulatorAcce
   return { port: simulator_port.parse(port), token: simulator_token.parse(token) };
 }
 
-async function request_json(access: SimulatorAccess, path: string, signal?: AbortSignal, body?: Submission) {
-  const payload = body === undefined ? undefined : JSON.stringify(body);
+async function request_json(access: SimulatorAccess, path: string, signal?: AbortSignal,
+  submission_request?: { body: Submission; expires_at: number }) {
+  const payload = submission_request && JSON.stringify(submission_request.body);
   const deadline = AbortSignal.timeout(10_000);
+  const request_signal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  request_signal.throwIfAborted();
+  if (submission_request && Date.now() >= submission_request.expires_at) throw new Error("Submission grant expired");
   const req = request({
     hostname: simulator_host, port: access.port, path, agent: false,
     method: payload === undefined ? "GET" : "POST",
     headers: { authorization: `Bearer ${access.token}` },
-    signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+    signal: request_signal,
   });
   const closed = new Promise<void>(resolve => req.once("close", resolve));
   try {
@@ -57,8 +61,8 @@ async function request_json(access: SimulatorAccess, path: string, signal?: Abor
 export function create_simulator_sender(access: SimulatorAccess) {
   const endpoint = parse_simulator_access(access);
   return {
-    async submit_order(input: Submission, signal?: AbortSignal) {
-      return submission_reply.parse(await request_json(endpoint, "/submit", signal, submission.parse(input)));
+    async submit_order(input: Submission, signal?: AbortSignal, expires_at = Infinity) {
+      return submission_reply.parse(await request_json(endpoint, "/submit", signal, { body: submission.parse(input), expires_at }));
     },
     async get_account(account_id: string, signal?: AbortSignal) {
       const account = simulator_account_id.parse(account_id);

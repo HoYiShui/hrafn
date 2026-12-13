@@ -16,6 +16,11 @@ const preparation = z.strictObject({ item_ref: item_id, owner: z.uuid(), binding
 const claim = z.strictObject({ item_ref: item_id, owner: z.uuid(), generation: z.int().positive(),
   attempt_ref: attempt_id, binding: binding_identity });
 const lease_ms = 15_000;
+// Observations are still fresh at exactly 30 seconds of age.
+const observation_expiry_ms = 30_001;
+const observation_time = z.object({ observed_at: z.int().nonnegative() });
+const submission_observations = z.object({ original_observation: observation_time,
+  current_observation: observation_time, ratio_basis: observation_time.nullable() });
 const pending_text = `EXISTS (SELECT 1 FROM inbox_events e WHERE e.scope_id=j.scope_id AND e.kind='user_message'
   AND e.semantic_status IN ('pending','needs_clarification'))`;
 const candidate = `FROM jobs j JOIN proposal_items i ON i.id=j.item_id AND i.status='approved' AND i.kind='order'
@@ -130,9 +135,14 @@ function start_submission(db: DatabaseSync, args: z.infer<typeof claim>) {
   if (request.quantity !== size.quantity || request.trade?.market !== size.trade.market || request.trade.side !== size.trade.side
       || request.trade.position_effect !== size.trade.position_effect || request.account_id !== `sim-${binding.account_ref}`
       || request.client_order_id !== `synthetic-${attempt_ref}`) return block_submission(db, item_ref, "prepared_request_changed", now);
-  const expires_at = z.int().parse(job.lease_expires_at);
+  const { original_observation, current_observation, ratio_basis } = submission_observations.parse(size.calculation);
+  const observation_expires_at = Math.min(original_observation.observed_at, current_observation.observed_at,
+    ratio_basis?.observed_at ?? Infinity) + observation_expiry_ms;
+  const lease_expires_at = z.int().parse(job.lease_expires_at);
   const at = Date.now();
-  if (at >= expires_at) return null;
+  if (at >= lease_expires_at) return null;
+  if (at >= observation_expires_at) return block_submission(db, item_ref, "stale_account_observation", at);
+  const expires_at = Math.min(lease_expires_at, observation_expires_at);
   const changed = db.prepare(`UPDATE order_attempts SET status='running',sent_at=?,revision=revision+1
     WHERE id=? AND status='prepared' AND sent_at IS NULL`).run(at, attempt_ref);
   if (changed.changes !== 1) return null;
