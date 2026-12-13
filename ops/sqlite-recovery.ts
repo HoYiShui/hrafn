@@ -73,9 +73,9 @@ export function check_destination(path: string): void {
   }
 }
 
-function check_schema(db: DatabaseSync, allow_pre_market: boolean) {
+function check_schema(db: DatabaseSync) {
   const schema = identify_schema(db);
-  if (schema.kind === "current" || (allow_pre_market && schema.kind === "pre_market")) return schema;
+  if (schema.kind === "current" || schema.kind === "pre_market") return schema;
   throw new RecoveryFailure("unsupported_database");
 }
 
@@ -89,11 +89,11 @@ function check_integrity(db: DatabaseSync): void {
   }
 }
 
-function open_database_for_read(path: string, allow_pre_market: boolean): DatabaseSync {
+function open_database_for_read(path: string): DatabaseSync {
   const db = new DatabaseSync(path, { readOnly: true, timeout: 1000 });
   try {
     db.exec("PRAGMA trusted_schema = OFF; BEGIN");
-    check_schema(db, allow_pre_market);
+    check_schema(db);
     return db;
   } catch (error) {
     db.close();
@@ -146,7 +146,7 @@ export function publish_private_file(staged: string, destination: string): void 
 
 type SnapshotSource = { kind: "live" | "standalone"; path: string };
 
-async function stage_snapshot(source: SnapshotSource, staged: string, allow_pre_market = false): Promise<number> {
+async function stage_snapshot(source: SnapshotSource, staged: string): Promise<number> {
   check_private_file(source.path, true);
   if (source.kind === "standalone") {
     check_standalone_database(source.path);
@@ -154,11 +154,13 @@ async function stage_snapshot(source: SnapshotSource, staged: string, allow_pre_
     for (const suffix of sqlite_sidecars) check_private_file(source.path + suffix, false);
   }
   closeSync(openSync(staged, "wx", 0o600));
-  using db = open_database_for_read(source.path, allow_pre_market);
+  using db = open_database_for_read(source.path);
   return await backup(db, staged);
 }
 
-export function open_validated_snapshot(staged: string, upgrade_pre_market = false): DatabaseSync {
+type SnapshotSchemaPolicy = "current_only" | "preserve" | "upgrade_pre_market";
+
+export function open_validated_snapshot(staged: string, policy: SnapshotSchemaPolicy = "current_only"): DatabaseSync {
   // SQLite's read-only connection skips CHECK constraint violations during integrity_check.
   const db = new DatabaseSync(staged);
   try {
@@ -166,9 +168,12 @@ export function open_validated_snapshot(staged: string, upgrade_pre_market = fal
     if (db.prepare("PRAGMA main.journal_mode = DELETE").get()?.journal_mode !== "delete") {
       throw new RecoveryFailure("not_standalone");
     }
-    const schema = check_schema(db, upgrade_pre_market);
+    const schema = check_schema(db);
+    if (schema.kind === "pre_market" && policy === "current_only") {
+      throw new RecoveryFailure("unsupported_database");
+    }
     check_integrity(db);
-    if (schema.kind === "pre_market") {
+    if (schema.kind === "pre_market" && policy === "upgrade_pre_market") {
       db.exec("BEGIN IMMEDIATE");
       upgrade_market_schema(db, schema.trigger_sql);
       db.exec("COMMIT");
@@ -191,9 +196,9 @@ async function copy_database(copy: DatabaseCopy) {
   using temporary = mkdtempDisposableSync(join(dirname(destination), ".hrafn-recovery-"));
   const staged = join(temporary.path, "snapshot.sqlite");
   const restoring = copy.kind === "restore";
-  const pages = await stage_snapshot({ kind: restoring ? "standalone" : "live", path: source }, staged, restoring);
+  const pages = await stage_snapshot({ kind: restoring ? "standalone" : "live", path: source }, staged);
   {
-    using db = open_validated_snapshot(staged, restoring);
+    using db = open_validated_snapshot(staged, restoring ? "upgrade_pre_market" : "preserve");
     if (copy.kind === "restore") verify_confirmed_ids(db, copy.confirmed_ids);
   }
   check_standalone_database(staged);
@@ -206,7 +211,7 @@ async function export_summary(source: string, destination: string) {
   using temporary = mkdtempDisposableSync(join(dirname(destination), ".hrafn-recovery-"));
   const snapshot = join(temporary.path, "snapshot.sqlite");
   await stage_snapshot({ kind: "standalone", path: source }, snapshot);
-  using db = open_validated_snapshot(snapshot);
+  using db = open_validated_snapshot(snapshot, "preserve");
   const counts = db.prepare(`SELECT
     (SELECT COUNT(*) FROM main.inbox_events) AS inbox_events,
     (SELECT COUNT(*) FROM main.inbox_events WHERE semantic_status = 'pending') AS pending_inputs,
