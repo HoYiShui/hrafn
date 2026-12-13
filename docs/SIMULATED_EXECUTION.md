@@ -31,7 +31,7 @@ mise exec -- pnpm --silent hrafn session "$SESSION_REF" --limit 50
 mise exec -- pnpm --silent hrafn session "$SESSION_REF" --view "$VIEW_REF"
 ```
 
-按 `item_ref` 在 `calculation_basis.items` 中找到对应项。若模拟下单项的 `account_observation` 为空，表示展示时缺少账户依据。内部记录的原因为 `missing_original_account_observation`。事后刷新不会补发旧批准。先刷新并核实账户，再生成新展示，请用户重新确认。可用[重启场景](../tests/scenarios/execution.test.ts)复跑首份快照延迟的情况。
+按 `item_ref` 在 `calculation_basis.items` 中找到对应项。若模拟下单项的 `account_observation` 为空，表示展示时缺少账户依据。在下方重启演练中，提交前已取得最新快照，内部记录的原因为 `missing_original_account_observation`。如果提交时仍查不到快照，或数量未通过步长检查，系统会先记录对应检查的失败原因。事后刷新不会补发旧批准。先刷新并核实账户，再生成新展示，请用户重新确认。可用[重启场景](../tests/scenarios/execution.test.ts)复跑首份快照延迟的情况。
 
 读取会话通知时，将 `session --limit` 返回的 `next_cursor` 传给 `--cursor` 直至为空。明确拒单不会形成成交，人工复核记录在恢复后仍可查。
 
