@@ -345,6 +345,36 @@ test("recover an expired claim after atomic notification failure and restart", a
   assert.deepEqual(store.db.prepare("PRAGMA foreign_key_check").all(), []);
 });
 
+test("expired reconciliation claims do not count as observed failures", async t => {
+  const store = await setup_for_tests(t);
+  const { attempt } = store.start("hide_filled_history");
+  let due = now;
+  for (let abandoned = 0; abandoned < 3; abandoned++) {
+    const interrupted = store.claim(due);
+    assert.ok(interrupted);
+    const expiry = store.job(attempt)?.lease_expires_at;
+    assert.ok(typeof expiry === "number");
+    await store.reopen();
+    due = expiry;
+  }
+  const first = store.claim(due);
+  assert.ok(first);
+  assert.equal(first.generation, 4);
+  store.apply(first, { kind: "unknown", observed_at_ms: due }, due);
+  assert.equal(store.attempt(attempt)?.manual_review_requested_at, null);
+  assert.equal(store.job(attempt)?.attempts, 1);
+  assert.equal(due_for_tests(store, attempt), due + 250);
+  const next = due_for_tests(store, attempt);
+  const second = store.claim(next);
+  assert.ok(second);
+  store.apply(first, { kind: "unknown", observed_at_ms: next }, next);
+  assert.equal(store.notices().length, 0);
+  store.apply(second, { kind: "unknown", observed_at_ms: next }, next);
+  assert.equal(store.job(attempt)?.attempts, 2);
+  assert.equal(store.notices().length, 1);
+  assert.equal(store.attempt(attempt)?.manual_review_requested_at, next);
+});
+
 test("back off hidden filled history, request one manual review and recover without resending", async t => {
   const store = await setup_for_tests(t);
   const { simulator, sender, reader, events } = await simulator_for_tests(t);

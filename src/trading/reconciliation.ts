@@ -196,14 +196,14 @@ function finish_reconciliation_claim(db: DatabaseSync, job: Job, now: number,
     return;
   }
   const retry = next.kind === "retry";
-  const delay = retry ? Math.min(maximum_backoff_ms, 250 * 2 ** Math.min(Math.max(0, job.attempts - 1), 8)) : follow_up_ms;
+  const delay = retry ? Math.min(maximum_backoff_ms, 250 * 2 ** Math.min(job.attempts, 8)) : follow_up_ms;
   db.prepare(`UPDATE jobs SET status='queued',lease_owner=NULL,lease_expires_at=NULL,available_at=?,attempts=?,error_json=?
-    WHERE id=?`).run(now + delay, retry ? job.attempts : 0, retry ? JSON.stringify({ reason: next.reason }) : null, job.job_id);
+    WHERE id=?`).run(now + delay, retry ? job.attempts + 1 : 0, retry ? JSON.stringify({ reason: next.reason }) : null, job.job_id);
 }
 
 function defer_reconciliation(db: DatabaseSync, job: Job, now: number, reason: ReviewReason, evidence?: object): void {
   if (reason !== "fill_history_incomplete") mark_submission_unknown(db, job);
-  if (job.attempts >= job.max_attempts || (reason !== "history_unknown" && reason !== "fill_history_incomplete")) {
+  if (job.attempts + 1 >= job.max_attempts || (reason !== "history_unknown" && reason !== "fill_history_incomplete")) {
     request_manual_review(db, job, reason, now, evidence);
   }
   finish_reconciliation_claim(db, job, now, { kind: "retry", reason });
@@ -216,10 +216,10 @@ function claim_reconciliation(db: DatabaseSync, { owner, now }: z.infer<typeof o
   if (!row) return null;
   const job = job_row.parse(row);
   const generation = job.generation + 1;
-  db.prepare(`UPDATE jobs SET status='running',claim_generation=?,lease_owner=?,lease_expires_at=?,attempts=attempts+1
+  db.prepare(`UPDATE jobs SET status='running',claim_generation=?,lease_owner=?,lease_expires_at=?
     WHERE id=?`).run(generation, owner, now + lease_ms, job.job_id);
   if (!has_demo_account(db, job.account_id)) {
-    defer_reconciliation(db, { ...job, attempts: job.attempts + 1 }, now, "read_authorization_unavailable");
+    defer_reconciliation(db, job, now, "read_authorization_unavailable");
     return null;
   }
   return { attempt_ref: job.attempt_ref, account_id: job.account_id, client_order_id: job.client_order_id, generation };
