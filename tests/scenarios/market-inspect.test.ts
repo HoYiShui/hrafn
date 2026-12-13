@@ -267,7 +267,7 @@ test("inspect watch bounds market delivery lookups to candidate Inbox events", a
     return prepare(measured);
   });
 
-  for (const [session_ref, scope_id] of [[foreign_session, foreign_scope], [session, scope]]) {
+  for (const [session_ref, scope_id] of [[foreign_session, foreign_scope], [session, scope]] as const) {
     run_transaction(writer, "write", 1, undefined, () => {
       for (let index = 0; index < 128; index++) {
         const result = session_operations.record_session_command.run(writer, { origin: { channel: "http" },
