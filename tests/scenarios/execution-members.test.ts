@@ -62,7 +62,7 @@ function setup_members_for_tests(t: TestContext) {
     assert.equal(dispatch?.kind, "dispatch");
     return { attempt_ref: prepared.claim.attempt_ref, request: dispatch.request };
   }
-  return { db, write, scope, intent, present, replace, approve, observe, prepare, start, get now() { return now; } };
+  return { db, write, scope, intent, present, replace, approve, observe, prepare, start, send, get now() { return now; } };
 }
 
 const observation_ref = z.object({ record_ref: z.uuid(), revision: z.int().positive() });
@@ -105,6 +105,25 @@ test("an opposite BTC replacement blocks both its own submission and the retaine
   }
   assert.equal(f.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
 });
+
+for (const decision of ["reject", "defer"] as const) {
+  test(`retained buy can proceed after ${decision} withdraws an approved opposite replacement before dispatch`, t => {
+    const f = setup_members_for_tests(t);
+    f.observe();
+    const draft = f.present([f.intent, { ...f.intent, market: "ETH" }]);
+    const [retained, old] = z.tuple([z.uuid(), z.uuid()]).parse(draft.approve.args.item_refs);
+    f.approve(draft, [retained]);
+    const revised = f.replace(draft, [retained], [{ kind: "replace", old_item_refs: [old], new_items: [{ ...f.intent, side: "sell" }] }]);
+    const [, opposite] = z.tuple([z.uuid(), z.uuid()]).parse(revised.approve.args.item_refs);
+    f.approve(revised, [opposite]);
+    assert.deepEqual(calculate_execution(f.db, retained, Date.now()), { kind: "blocked", reason: "unresolved_combination" });
+    const result = f.send({ ...revised.approve, args: { ...revised.approve.args, item_refs: [opposite], decision } });
+    assert.equal(result.state, decision === "reject" ? "rejected" : "deferred");
+    assert.equal(f.db.prepare("SELECT status FROM jobs WHERE item_id=?").get(opposite)?.status, "cancelled");
+    assert.equal(f.start(retained).request.trade?.side, "buy");
+    assert.deepEqual(f.db.prepare("SELECT item_id FROM order_attempts").all().map(row => row.item_id), [retained]);
+  });
+}
 
 test("a replacement displayed before a retained in-flight item waits on the original attempt", t => {
   const f = setup_members_for_tests(t);

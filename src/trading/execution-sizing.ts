@@ -107,8 +107,9 @@ function get_combination_predecessors(db: DatabaseSync, item: z.infer<typeof app
     FROM proposal_view_items m JOIN proposal_items i ON i.id=m.item_id
     WHERE m.view_id=? AND i.approval_decision_id IS NOT NULL ORDER BY m.ordinal`).all(item.current_view_id));
   if (!siblings.success) return blocked("unresolved_combination");
-  if (siblings.data.length === 1) return { kind: "known" as const, attempts: [] };
-  for (const sibling of siblings.data) {
+  const members = siblings.data.filter(sibling => sibling.started || !["deferred", "rejected"].includes(sibling.status));
+  if (members.length === 1) return { kind: "known" as const, attempts: [] };
+  for (const sibling of members) {
     const parsed = order_intent.safeParse(parse_stored_json(sibling.intent_json));
     if (!parsed.success || parsed.data.action !== "place" || parsed.data.account_ref !== intent.account_ref
       || parsed.data.binding_ref !== intent.binding_ref || (parsed.data.market === intent.market
@@ -117,7 +118,7 @@ function get_combination_predecessors(db: DatabaseSync, item: z.infer<typeof app
     }
   }
   const attempts: { attempt_ref: string; observed_after: number; requires_accounting: boolean }[] = [];
-  for (const sibling of siblings.data) {
+  for (const sibling of members) {
     if (sibling.item_ref === item_ref || (sibling.ordinal > item.ordinal && !sibling.started)) continue;
     if (!["completed", "failed", "deferred", "rejected"].includes(sibling.status)) return blocked("awaiting_combination_predecessor");
     const observed = z.array(attempt).safeParse(db.prepare(`SELECT id attempt_ref,status,sent_at,finished_at,reconciliation_outcome,binding_id,client_order_id
