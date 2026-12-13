@@ -64,6 +64,8 @@ mise exec -- pnpm --silent hrafn inspect --execution --db "$HRAFN_DB_PATH" --sco
 
 配置发送端口与令牌会启用本机模拟提交。切换模式或升级后，旧展示要重新生成并逐项确认。只启用核对进程可离线补查，无需发送能力。
 
+历史或事件查询返回 403 时，核对进程将 `read_authorization_unavailable` 写入原核对待办，登记人工复核后退出。恢复只读授权再启动核对进程即可继续查询原请求。若两路查询均暂时不可用，待办记录 `history_unknown` 并退避重查。两种情况都不应重新提交订单。
+
 `HRAFN_SIM_FAULT` 默认 `normal`。测试可选择 `drop_reply`、`defer_acceptance`、`hide_filled_history`、`partial_fill` 或 `fail_protection`。后两种还需用 `HRAFN_SIM_FILL_QUANTITIES` 指定两个以逗号分隔的正十进制数，合计须小于订单量。
 
 ## 资金和核对边界
