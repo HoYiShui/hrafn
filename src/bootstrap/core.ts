@@ -13,10 +13,11 @@ import { run_outbox } from "../delivery/outbox-worker.js";
 import { open_database } from "../store/db.js";
 import { create_fact_sources } from "../tool_runtime/facts.js";
 import type { RoleConfig } from "./config.js";
-import { start_session_runtime } from "./session-runtime.js";
+import { start_session_runtime, type RecapBuilder } from "./session-runtime.js";
 import { resolve_core_database, start_core_instance } from "./core-lock.js";
 
-export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, sources = create_fact_sources(config)): Promise<void> {
+export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, sources = create_fact_sources(config),
+  build_recap?: RecapBuilder): Promise<void> {
   if (!config.HRAFN_DB_PATH) throw new Error("HRAFN_DB_PATH required");
   const shutdown = new AbortController();
   let externally_stopped = false;
@@ -64,7 +65,8 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
         }
         if (!shutdown.signal.aborted) {
           tasks.push(sessions.run_unbindings(shutdown.signal), sessions.run_watches(shutdown.signal),
-            sessions.sample_books(shutdown.signal));
+            sessions.sample_books(shutdown.signal), sessions.run_episodes(shutdown.signal),
+            sessions.run_recaps(shutdown.signal, build_recap));
           if (simulation) tasks.push(sessions.run_submissions(shutdown.signal));
           if (client && telegram) {
             const proposal_sends = create_telegram_proposal_sends();

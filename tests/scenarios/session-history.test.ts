@@ -49,6 +49,7 @@ const rows = z.array(object);
 const history = z.object({
   schema_version: z.literal(1), session_ref: z.uuid(), system_ref: z.uuid(), version_ref: z.uuid().nullable(), name: z.string(),
   versions: rows, bindings: rows, events: rows, watches: rows, context: z.object({ records: rows, links: rows }), follow_up: rows,
+  episodes: rows, orders: rows, fills: rows,
 });
 const page = history.extend({ kind: z.literal("session_history_page"), next_cursor: z.string().nullable() });
 
@@ -81,7 +82,8 @@ async function read_page(f: Fixture, session_ref: string, limit: number, cursor?
   const data = page.parse(JSON.parse(result.stdout));
   assert.equal(data.session_ref, session_ref);
   const count = data.versions.length + data.bindings.length + data.events.length + data.watches.length
-    + data.context.records.length + data.context.links.length + data.follow_up.length;
+    + data.context.records.length + data.context.links.length + data.follow_up.length
+    + data.episodes.length + data.orders.length + data.fills.length;
   assert.ok(count <= limit);
   if (data.next_cursor) assert.ok(count > 0);
   return { data, bytes };
@@ -89,7 +91,9 @@ async function read_page(f: Fixture, session_ref: string, limit: number, cursor?
 
 function append_page(into: z.infer<typeof history>, from: z.infer<typeof page>) {
   for (const key of ["session_ref", "system_ref", "version_ref", "name"] as const) assert.equal(from[key], into[key]);
-  for (const key of ["versions", "bindings", "events", "watches", "follow_up"] as const) into[key].push(...from[key]);
+  for (const key of ["versions", "bindings", "events", "watches", "follow_up", "episodes", "orders", "fills"] as const) {
+    into[key].push(...from[key]);
+  }
   into.context.records.push(...from.context.records);
   into.context.links.push(...from.context.links);
 }
@@ -250,7 +254,7 @@ test("CLI returns a fitting terminal page even when its first record cannot carr
   for (const limit of [2, 100]) {
     await t.test(`limit ${limit} returns both terminal records`, async () => {
       const tail = await read_page(f, session_ref, limit, cursor);
-      assert.equal(tail.bytes, 1_048_526);
+      assert.equal(tail.bytes, 1_048_526 + Buffer.byteLength(',"episodes":[],"orders":[],"fills":[]'));
       assert.equal(tail.data.next_cursor, null);
       const joined = history.parse(creation.data);
       append_page(joined, tail.data);

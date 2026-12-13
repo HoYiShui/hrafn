@@ -3,6 +3,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { simulator_order_impacts } from "../adapters/exchanges/simulator/protocol.js";
 import { Finance } from "../adapters/exchanges/wire.js";
+import { record_position_review } from "../context/position-review.js";
+import { get_synthetic_position_deltas } from "../context/position-review-synthetic.js";
 import { decimal } from "../contracts/facts.js";
 import { demo_account } from "../contracts/session.js";
 import { parse_json_with_unique_keys } from "../contracts/strict-json.js";
@@ -96,6 +98,38 @@ export function get_ratio_observation(db: DatabaseSync, scope: ExecutionScope, b
   if (content.success) return { ...source, positions: content.data.positions };
 }
 
+export function review_synthetic_positions(db: DatabaseSync, args: {
+  scope: ExecutionScope; record_ref: string; now: number; simulator: boolean;
+}) {
+  const { scope, record_ref, now, simulator } = args;
+  const { account_ref, session_ref, binding_ref, generation } = scope;
+  if (!has_demo_account(db, account_ref)) return;
+  const rows = db.prepare(`SELECT r.id record_ref,r.revision,r.observed_at,r.created_at,r.content_json
+    FROM context_records r WHERE r.kind='observation' AND r.source='synthetic' AND r.account_id=? AND r.session_id=?
+      AND json_extract(r.scope_json,'$.binding_ref')=? AND json_extract(r.scope_json,'$.generation')=?
+      AND (json_type(r.scope_json,'$.simulator') IS 'true')=?
+      AND r.rowid<=(SELECT rowid FROM context_records WHERE id=?)
+      AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)
+    ORDER BY r.observed_at DESC,r.created_at DESC,r.rowid DESC LIMIT 2`)
+    .all(account_ref, session_ref, binding_ref, generation, simulator ? 1 : 0, record_ref);
+  const current = observation.safeParse(rows[0]);
+  const previous = observation.safeParse(rows[1]);
+  if (!current.success || !previous.success || current.data.record_ref !== record_ref
+    || !is_fresh_execution_observation(current.data, now) || !is_fresh_execution_observation(previous.data, now)) return;
+  const after = snapshot.safeParse(parse_observation_json(current.data.content_json));
+  const before = snapshot.safeParse(parse_observation_json(previous.data.content_json));
+  if (!after.success || !before.success) return;
+  record_position_review(db, {
+    scope, now,
+    current: { record_ref, time_us: BigInt(current.data.observed_at) * 1000n, positions: after.data.positions },
+    previous: { record_ref: previous.data.record_ref, time_us: BigInt(previous.data.observed_at) * 1000n,
+      positions: before.data.positions },
+    explain: () => get_synthetic_position_deltas(db, scope,
+      { ...before.data.execution, observed_at: previous.data.observed_at },
+      { ...after.data.execution, observed_at: current.data.observed_at }),
+  });
+}
+
 export function record_synthetic_execution_observation(db: DatabaseSync, input: unknown): RecordObservationResult {
   const parsed = observation_input.safeParse(input);
   if (!parsed.success) return { kind: "blocked", reason: "invalid_synthetic_observation" };
@@ -135,5 +169,8 @@ export function record_synthetic_execution_observation(db: DatabaseSync, input: 
     content_json,schema_version,observed_at,created_at) VALUES (?,'observation',?,?,?,'synthetic',?,?,?,1,?,?)`)
     .run(record_ref, session_ref, account_ref, JSON.stringify({ binding_ref, generation }), revision,
       supersedes?.record_ref ?? null, content_json, observed_at, now);
+  if (!supersedes) review_synthetic_positions(db, {
+    scope: { account_ref, session_ref, binding_ref, generation }, record_ref, now, simulator: false,
+  });
   return { kind: "recorded", record_ref, revision };
 }

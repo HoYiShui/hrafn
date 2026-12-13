@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
+import { session_history_page } from "../../src/contracts/session-history.js";
 import { create_core_fixture_for_tests, run_entry_for_tests } from "./core-fixture.js";
 import { create_reader_for_tests, create_sender_for_tests, create_simulator_for_tests, SimulatorHttpError,
   type Access, type History, type Submission } from "./simulator/fixture.js";
@@ -273,6 +274,12 @@ async function replay_lost_replies(t: TestContext, size: number) {
   assert.deepEqual(visible.receipts, hidden.receipts);
   assert.deepEqual(visible.submissions, hidden.submissions);
   assert.deepEqual(visible.fills, hidden.fills);
+  const now = Date.now();
+  const claim_wait = z.object({ active_claims: z.int(), latest_lease_remaining_ms: z.int(), latest_retry_wait_ms: z.int() })
+    .parse(db.prepare(`SELECT count(CASE WHEN status='running' AND lease_expires_at>? THEN 1 END) active_claims,
+      max(0,coalesce(max(CASE WHEN status='running' THEN lease_expires_at-? END),0)) latest_lease_remaining_ms,
+      max(0,coalesce(max(CASE WHEN status='queued' THEN available_at-? END),0)) latest_retry_wait_ms
+      FROM jobs WHERE kind='reconcile_order'`).get(now, now, now));
   const started_at = performance.now();
   const reconciler = f.start_reconciler();
   await wait_for_reconciliation(reconciler, db, size, size);
@@ -287,7 +294,7 @@ async function replay_lost_replies(t: TestContext, size: number) {
   assert.deepEqual(await f.simulator.inspect(), visible);
   assert.deepEqual(get_terminal_reconciliation(db), terminal);
   const evidence = { intents: size, requests: visible.receipts.length, orders: visible.orders.length,
-    fills: visible.fills.length, reconciler_start_to_drained_ms: Math.round(drain_ms) };
+    fills: visible.fills.length, ...claim_wait, reconciler_start_to_drained_ms: Math.round(drain_ms) };
   t.diagnostic(JSON.stringify(evidence));
   return evidence;
 }
@@ -445,6 +452,24 @@ test("unbind an in-flight sender and reconcile late acceptance to its original S
   await wait_for_order_facts_for_tests(reconciler, db, accepted);
   assert_reconciled_orders(db, original, items, accepted);
   await stop_role_for_tests(reconciler);
+  const [original_attempt] = list_attempts(db);
+  assert.ok(original_attempt);
+  assert.partialDeepStrictEqual(db.prepare(`SELECT c.session_id,c.account_id,json_extract(c.scope_json,'$.binding_ref') binding_ref,
+    json_extract(c.scope_json,'$.binding_generation') binding_generation FROM orders o
+    JOIN context_records c ON c.id=o.last_observation_id WHERE o.attempt_id=?`).get(original_attempt.id), {
+    session_id: original.session_ref, account_id: account, binding_ref: original.binding_ref, binding_generation: original.generation,
+  });
+
+  const recovered = await f.start_core(false);
+  const history = await f.app.api(`/v1/sessions/${original.session_ref}?limit=100`);
+  assert.equal(history.status, 200);
+  const original_notices = session_history_page.parse(await history.json()).execution_notifications;
+  assert.ok(original_notices?.some(notice => notice.attempt_ref === original_attempt.id && notice.item_ref === original_attempt.item_id
+    && notice.kind === "order_update" && notice.acceptance === "accepted" && notice.order_status === "open"));
+  const rebound_history = await f.app.api(`/v1/sessions/${rebound.session_ref}?limit=100`);
+  assert.equal(rebound_history.status, 200);
+  assert.equal(session_history_page.parse(await rebound_history.json()).execution_notifications, undefined);
+  await stop_role_for_tests(recovered);
   assert.deepEqual(await f.simulator.inspect(), accepted);
 });
 

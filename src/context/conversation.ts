@@ -1,20 +1,123 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
+import { episode_evidence_source } from "../contracts/session-history.js";
 import { current_follow_up } from "../watch/lifecycle.js";
 import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
+import { are_model_facts_current, build_episode_context, get_episode_evidence_content, get_episode_history_grants, get_recap_content,
+  is_episode_evidence, is_session_recap } from "./episode-history.js";
 
-const readable = `r.session_id=? AND r.account_id IS NULL AND (r.kind IN ('memory','summary','evidence','correction')
-  OR (r.kind='receipt' AND r.source='discussion') OR r.kind='observation')`;
+const readable = `r.session_id=? AND r.account_id IS NULL AND (r.kind IN ('memory','summary','evidence','correction','attribution')
+  OR (r.kind='receipt' AND r.source='discussion') OR r.kind='observation' OR ${is_session_recap} OR ${is_episode_evidence})`;
 const speaker_fields = `CASE WHEN e.source='http' THEN 'http' WHEN e.source LIKE 'telegram:%' THEN 'telegram' END channel,
   (SELECT 'speaker-'||first.seq FROM inbox_events first WHERE first.scope_id=e.scope_id
     AND first.source=e.source AND first.principal_json=e.principal_json ORDER BY first.seq LIMIT 1) actor`;
 const record_fields = `r.id record_ref,r.kind,r.source,r.revision,r.created_at created_at_ms,r.observed_at observed_at_ms,
-  r.supersedes_id,(SELECT id FROM context_records WHERE supersedes_id=r.id) successor_ref,
-  CASE WHEN length(r.content_json)<=4096 THEN r.content_json ELSE json_object('excerpt',substr(r.content_json,1,2048),'partial',1) END content_json`;
+  (SELECT id FROM context_records p WHERE p.id=r.supersedes_id AND p.session_id=r.session_id AND p.account_id IS NULL) supersedes_id,
+  (SELECT id FROM context_records s WHERE s.supersedes_id=r.id AND s.session_id=r.session_id AND s.account_id IS NULL) successor_ref,
+  CASE WHEN r.kind='recap' THEN r.content_json
+    WHEN r.kind='attribution' OR ${is_episode_evidence} THEN 'null'
+    WHEN length(r.content_json)<=4096 THEN r.content_json ELSE json_object('excerpt',substr(r.content_json,1,2048),'partial',1) END content_json`;
+
+function project_model_record(db: DatabaseSync, session: string, row: Record<string, SQLOutputValue>, grants?: string) {
+  if (row.kind === "recap" && typeof row.content_json === "string") {
+    const recap = get_recap_content(db, session, grants ?? get_episode_history_grants(db, session),
+      z.uuid().parse(row.record_ref), row.content_json, true);
+    return recap ? { ...row, content_json: JSON.stringify(recap) } : undefined;
+  }
+  const source = episode_evidence_source.safeParse(row.source);
+  if (row.kind !== "attribution" || !source.success || typeof row.record_ref !== "string") return row;
+  return { ...row, content_json: JSON.stringify(get_episode_evidence_content(db, session,
+    grants ?? get_episode_history_grants(db, session), row.record_ref, source.data)) };
+}
 
 export function get_readable_record(db: DatabaseSync, session: string, source: { record_ref: string; revision: number }) {
-  return db.prepare(`SELECT ${record_fields} FROM context_records r WHERE ${readable} AND r.id=? AND r.revision=?`)
+  const row = db.prepare(`SELECT ${record_fields} FROM context_records r WHERE ${readable} AND r.id=? AND r.revision=?`)
     .get(session, source.record_ref, source.revision);
+  return row && project_model_record(db, session, row);
+}
+
+const protected_record_snapshot = z.object({ record_ref: z.uuid(), revision: z.int().positive(), content_json: z.string() });
+const scoped_record_snapshot = z.discriminatedUnion("kind", [protected_record_snapshot.extend({ kind: z.literal("recap") }),
+  protected_record_snapshot.extend({ kind: z.literal("attribution"), source: episode_evidence_source })]);
+const context_snapshot = z.object({ records: z.array(z.unknown()).optional(), orders: z.unknown().optional(), fills: z.unknown().optional(),
+  fact_snapshot_digests: z.unknown().optional(), history: z.array(z.object({ input_ref: z.uuid(), reply: z.string().nullable() })).optional() });
+
+export function is_recap_context_current(db: DatabaseSync, session: string, snapshot: unknown) {
+  const context = context_snapshot.safeParse(snapshot);
+  return (context.success && context.data.records ? context.data.records : [snapshot]).every(entry => {
+    const record = scoped_record_snapshot.safeParse(entry);
+    if (!record.success || (record.data.kind === "attribution" && record.data.content_json === "null")) return true;
+    return get_readable_record(db, session, record.data)?.content_json === record.data.content_json;
+  });
+}
+
+const model_snapshot = z.object({ context: z.unknown() });
+const tool_context = z.object({ context_json: z.string() });
+const model_messages = z.object({ messages: z.array(z.object({ content: z.union([z.string(), z.array(z.unknown())]) })) });
+const tool_result = z.object({ type: z.literal("tool_result"), content: z.string() });
+
+function get_tool_context(result: unknown): unknown[] {
+  const value = tool_context.safeParse(result);
+  return value.success ? [JSON.parse(value.data.context_json)] : [];
+}
+
+function get_model_contexts(request_json: string): unknown[] {
+  const request = model_messages.safeParse(JSON.parse(request_json));
+  if (!request.success) return [];
+  const first = request.data.messages[0]?.content;
+  if (typeof first !== "string" || !first.startsWith("{")) return [];
+  const input = model_snapshot.safeParse(JSON.parse(first));
+  const contexts = input.success ? [input.data.context] : [];
+  for (const message of request.data.messages) {
+    if (typeof message.content === "string") continue;
+    for (const block of message.content) {
+      const result = tool_result.safeParse(block);
+      if (result.success) contexts.push(...get_tool_context(JSON.parse(result.data.content)));
+    }
+  }
+  return contexts;
+}
+
+const reply_request = z.object({ session_id: z.uuid(), request_json: z.string() });
+
+function get_reply_request(db: DatabaseSync, input_ref: string) {
+  const row = db.prepare(`SELECT c.session_id,m.request_json FROM inbox_events e
+    JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
+    JOIN tool_calls t ON t.id=e.processing_json->>'tool_call_ref' AND t.input_id=e.id
+    JOIN model_calls m ON m.id=t.model_call_id WHERE e.id=? AND e.processing_json->>'kind'='session'`).get(input_ref);
+  return row && reply_request.parse(row);
+}
+
+function are_session_contexts_current(db: DatabaseSync, session: string, contexts: unknown[]) {
+  const checked_replies = new Set<string>();
+  for (const snapshot of contexts) {
+    if (!is_recap_context_current(db, session, snapshot)) return false;
+    const context = context_snapshot.safeParse(snapshot);
+    if (!context.success) continue;
+    if (!are_model_facts_current(db, session, context.data)) return false;
+    // Quoted replies can carry facts even after those facts leave the recent projection.
+    for (const { input_ref, reply } of context.data.history ?? []) {
+      if (reply === null || checked_replies.has(input_ref)) continue;
+      checked_replies.add(input_ref);
+      const previous = get_reply_request(db, input_ref);
+      if (previous?.session_id !== session) return false;
+      contexts.push(...get_model_contexts(previous.request_json));
+    }
+  }
+  return true;
+}
+
+export function is_session_context_result_current(db: DatabaseSync, session: string, result: unknown) {
+  return are_session_contexts_current(db, session, get_tool_context(result));
+}
+
+export function is_model_session_context_current(db: DatabaseSync, session: string, request_json: string) {
+  return are_session_contexts_current(db, session, get_model_contexts(request_json));
+}
+
+export function is_session_reply_current(db: DatabaseSync, input_ref: string) {
+  const row = get_reply_request(db, input_ref);
+  return !row || is_model_session_context_current(db, row.session_id, row.request_json);
 }
 
 export function get_session_basis(db: DatabaseSync, session: string, model_call?: string) {
@@ -26,14 +129,29 @@ export function get_session_basis(db: DatabaseSync, session: string, model_call?
 }
 
 export function build_session_context(db: DatabaseSync, session: string, scope: string, active: string) {
-  const system = db.prepare(`SELECT t.name,t.status,v.id version_ref,v.revision,v.definition_json,v.created_at created_at_ms
-    FROM trading_sessions s JOIN trading_systems t ON t.id=s.system_id
+  const system = db.prepare(`SELECT t.name,t.status,v.id version_ref,v.revision,v.definition_json,v.applicability_json,
+    v.created_at created_at_ms FROM trading_sessions s JOIN trading_systems t ON t.id=s.system_id
+    JOIN conversation_scopes c ON c.session_id=s.id AND c.kind='session'
     LEFT JOIN system_versions v ON v.id=s.default_version_id AND v.system_id=t.id
-    WHERE s.id=? AND s.status='active' AND t.status<>'archived'`).get(session);
+    WHERE s.id=? AND c.id=? AND s.status='active' AND t.status<>'archived'`).get(session, scope);
   if (!system) throw new Error("Inactive Session");
+  const ongoing_episode_version = db.prepare(`SELECT e.id episode_ref,v.id version_ref,v.revision,v.definition_json,
+    v.created_at created_at_ms FROM trading_episodes e
+    JOIN system_versions v ON v.id=e.pinned_version_id AND v.system_id=e.system_id
+    WHERE e.session_id=? AND e.status='ongoing'`).get(session) ?? null;
+  const grants = get_episode_history_grants(db, session);
   const records = ["'evidence','correction'", "'memory','summary','receipt'", "'observation'"].flatMap(kinds =>
     db.prepare(`SELECT ${record_fields} FROM context_records r WHERE ${readable} AND r.kind IN (${kinds})
       ORDER BY r.rowid DESC LIMIT 5`).all(session));
+  const recaps = db.prepare(`SELECT ${record_fields} FROM context_records r WHERE r.session_id=? AND r.account_id IS NULL
+    AND ${is_session_recap} ORDER BY r.rowid DESC`);
+  let visible_recaps = 0;
+  for (const row of recaps.iterate(session)) {
+    const recap = project_model_record(db, session, row, grants);
+    if (!recap) continue;
+    records.push(recap);
+    if (++visible_recaps === 3) break;
+  }
   const watches = db.prepare(`SELECT id watch_ref,kind,pinned_version_id version_ref,status,revision,next_due_at due_at_ms,
     capability_status,json_extract(intent_json,'$.purpose') purpose,json_extract(intent_json,'$.condition') condition
     FROM watches WHERE session_id=? ORDER BY rowid DESC LIMIT 12`).all(session);
@@ -48,7 +166,8 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
       AND json_extract(e.payload_json,'$.target') IS json_extract(a.payload_json,'$.target')
     LEFT JOIN outbox_messages o ON o.scope_id=e.scope_id AND o.id=json_extract(e.processing_json,'$.message_ref')
     WHERE a.id=? AND a.scope_id=? AND e.semantic_status IN ('processed','resolved')
-      AND json_extract(e.processing_json,'$.kind')='session' ORDER BY e.seq DESC LIMIT 6`).all(active, scope).reverse();
+      AND json_extract(e.processing_json,'$.kind')='session' ORDER BY e.seq DESC LIMIT 6`).all(active, scope).reverse()
+    .map(row => row.reply === null || is_session_reply_current(db, z.uuid().parse(row.input_ref)) ? row : { ...row, reply: null });
   const order_views = db.prepare(`SELECT v.id view_ref,v.proposal_id proposal_ref,v.revision,v.display_json,
     (SELECT json_group_array(json_object('item_ref',i.id,'status',i.status) ORDER BY m.ordinal)
       FROM proposal_view_items m JOIN proposal_items i ON i.id=m.item_id WHERE m.view_id=v.id) items_json
@@ -58,7 +177,8 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
     ORDER BY v.rowid DESC LIMIT 8`).all(session);
   const order_binding = db.prepare(`SELECT id binding_ref,account_id account_ref,binding_generation generation
     FROM account_bindings WHERE session_id=? AND status='active'`).get(session);
-  return { system, records, watches, pending_items, clarifications, history, order_views, order_binding };
+  return { system, ongoing_episode_version, records, watches, pending_items, clarifications, history, order_views, order_binding,
+    ...build_episode_context(db, session, grants) };
 }
 
 const input_row = z.object({ seq: z.int(), received_at_ms: z.int(), source: z.string(), payload_json: z.string() });

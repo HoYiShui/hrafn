@@ -6,6 +6,7 @@ import type { SessionInput } from "../contracts/session.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
 import { build_session_context, get_readable_record } from "../context/conversation.js";
 import { record_evidence } from "../context/evidence.js";
+import { record_fact_attribution } from "../trading/fact-attribution.js";
 import { apply_watch_command } from "../watch/lifecycle.js";
 
 export type SessionOrigin = { input: SessionInput; target: TelegramTarget | { channel: "http" }; watch: boolean };
@@ -94,6 +95,7 @@ export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, requ
     }
     case "record_input_processing": return record_input_processing(db, origin, request);
     case "record_clarification_resolution": return watch ? null : record_clarification_resolution(db, input, request);
+    case "record_fact_attribution": return watch ? null : record_fact_attribution(db, input, request);
     case "record_evidence": {
       const saved = record_evidence(db, input, request.args);
       return saved.state === "recorded" ? { record_ref: saved.record_ref, revision: saved.revision, affected_sessions: [] } : null;

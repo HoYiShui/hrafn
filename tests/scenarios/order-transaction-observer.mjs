@@ -22,7 +22,7 @@ const cut_request = process.env.HRAFN_TEST_ORDER_CUT_REQUEST;
 
 DatabaseSync.prototype.prepare = function (sql) {
   const statement = prepare.call(this, sql);
-  if (sql.startsWith("SELECT payload_json,principal_json,processing_json FROM inbox_events")) {
+  if (/^SELECT\s+[^;]+?\s+FROM inbox_events\s+WHERE source=\? AND source_event_id=\?$/u.test(sql)) {
     const get = statement.get;
     const db = this;
     statement.get = function (source, request) {

@@ -5,11 +5,12 @@ import { z } from "zod";
 import { api_principal, user_message } from "../adapters/http/protocol.js";
 import { telegram_message_id, telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { get_pending_tool_batch, type ToolBatch } from "../agent/loop.js";
-import { get_session_basis } from "../context/conversation.js";
+import { get_session_basis, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
 import { session_access, session_receipt, session_request, session_work, type SessionTool } from "../contracts/conversation.js";
 import { run_claim, verify_run_claim } from "../runtime/run_lifecycle.js";
 import { get_session_active, is_session_batch_revoked, list_session_candidates } from "../runtime/session-queue.js";
 import { define_operation } from "../store/db-operation.js";
+import { is_fact_attribution_input } from "../trading/fact-attribution.js";
 import { current_follow_up } from "../watch/lifecycle.js";
 import { apply_session_tool, type SessionOrigin } from "./session-effects.js";
 import { apply_order_tool } from "./order-proposals.js";
@@ -83,7 +84,17 @@ function get_identity(request: SessionTool) {
 
 function receipt(request: SessionTool, outcome: unknown): Receipt {
   const { tool_call_ref, input_ref } = request.host;
-  return session_receipt.parse({ schema_version: 1, kind: "session_tool", tool_name: request.tool_name, tool_call_ref, input_ref, outcome });
+  const parsed = session_receipt.parse({ schema_version: 1, kind: "session_tool", tool_name: request.tool_name, tool_call_ref, input_ref, outcome });
+  if (request.tool_name === "record_fact_attribution" && parsed.outcome.kind !== "rejected") {
+    const { value } = parsed.outcome.kind === "duplicate" ? parsed.outcome.result : parsed.outcome;
+    const { fact, target, expected_revision } = request.args;
+    if (!("attribution_record_ref" in value) || !isDeepStrictEqual(value.fact, fact) || value.revision !== expected_revision + 1
+      || (target.kind === "unresolved" ? value.target.kind !== "unresolved"
+        : value.target.kind !== "episode" || (target.kind === "episode"
+          ? value.target.episode_ref !== target.episode_ref || value.target.disposition !== "existing"
+          : value.target.disposition !== "created"))) throw new Error("Invalid saved fact attribution receipt");
+  }
+  return parsed;
 }
 
 function lookup_call(db: DatabaseSync, request: SessionTool, step: string) {
@@ -109,7 +120,10 @@ function lookup_call(db: DatabaseSync, request: SessionTool, step: string) {
   if (!row) throw new Error("Invalid saved Session call");
   if (row.status === "failed") return receipt(request, JSON.parse(z.string().parse(row.error_json)));
   if (row.status !== "succeeded" && !row.canonical_call_id) return null;
-  const result = { kind: "accepted", value: JSON.parse(z.string().parse(row.result)) };
+  const saved: unknown = JSON.parse(z.string().parse(row.result));
+  const value = tool_name === "build_session_context" && !is_session_context_result_current(db, host.scope.session_ref, saved)
+    ? { context_json: "null" } : saved;
+  const result = { kind: "accepted", value };
   return receipt(request, row.canonical_call_id ? { kind: "duplicate", canonical_tool_call_ref: row.canonical_call_id, result } : result);
 }
 
@@ -140,7 +154,7 @@ function dismiss_watch_input_if_stale(db: DatabaseSync, work: Work, input_ref: s
 function get_session_access(db: DatabaseSync, args: z.infer<typeof access_request>) {
   const { work } = args;
   const { claim, now } = verify_work(db, work);
-  const prior = db.prepare(`SELECT c.state_json,m.id,m.status,s.status step_status,e.kind input_kind
+  const prior = db.prepare(`SELECT c.state_json,m.id,m.status,m.request_json,s.status step_status,e.kind input_kind
     FROM agent_steps s JOIN model_calls m ON m.step_id=s.id JOIN checkpoints c ON c.id=m.input_checkpoint_id AND c.run_id=s.run_id
     LEFT JOIN inbox_events e ON e.id=json_extract(c.state_json,'$.active_input_ref')
     WHERE s.run_id=? AND m.provider='anthropic' ORDER BY c.sequence DESC LIMIT 1`).get(work.run_ref);
@@ -152,7 +166,8 @@ function get_session_access(db: DatabaseSync, args: z.infer<typeof access_reques
     const { active_input_ref: input_ref, visible_input_refs } = snapshot;
     const revoked = prior.status === "succeeded" && is_session_batch_revoked(db, work.run_ref, z.uuid().parse(prior.id));
     const batch = prior.status === "succeeded" && !revoked ? get_pending_tool_batch(db, claim) : null;
-    const allowed = !revoked && input_ref !== null && visible_input_refs.every(ref => get_origin(db, args, work, ref, work.run_ref, now));
+    const allowed = !revoked && input_ref !== null && visible_input_refs.every(ref => get_origin(db, args, work, ref, work.run_ref, now))
+      && is_model_session_context_current(db, work.scope.session_ref, z.string().parse(prior.request_json));
     if (!allowed && batch && batch.tools.some(call => call.status === "running" || call.status === "unregistered")) {
       // Persist the refusal with the local registrations so losing the access response cannot revive the remaining calls.
       const error = JSON.stringify({ kind: "access_denied", model_call_ref: batch.model_call_ref });
@@ -198,7 +213,7 @@ function verify_invocation(db: DatabaseSync, args: Invocation) {
   const completion_blocked = tool_name === "record_input_processing" && (preceding.some(t => t.status === "failed")
     || batch.tools.slice(index + 1).some(t => t.tool_name !== "record_input_processing"));
   const origin = get_origin(db, args, host, host.input_ref, host.run_ref, now);
-  if (!origin || (origin.watch && (tool_name === "record_clarification_resolution" ||
+  if (!origin || (origin.watch && (tool_name === "record_clarification_resolution" || tool_name === "record_fact_attribution" ||
     (args.request.tool_name === "record_input_processing" && args.request.args.kind === "blocking_clarification")))) {
     throw new Error("Ineligible Session input");
   }
@@ -243,12 +258,15 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
 
   let result = saved;
   if (!result) {
-    const row = db.prepare(`SELECT json_extract(m.request_json,'$.messages[0].content') snapshot,e.semantic_status
-      FROM model_calls m JOIN inbox_events e ON e.id=? WHERE m.id=?`).get(host.input_ref, host.model_call_ref);
+    const row = db.prepare(`SELECT m.request_json,json_extract(m.request_json,'$.messages[0].content') snapshot,e.semantic_status,
+      json_extract(e.payload_json,'$.text') text FROM model_calls m JOIN inbox_events e ON e.id=? WHERE m.id=?`)
+      .get(host.input_ref, host.model_call_ref);
     const snapshot = JSON.parse(z.string().parse(row?.snapshot));
     const current = get_session_basis(db, host.scope.session_ref, host.model_call_ref);
-    const stale = !isDeepStrictEqual({ ...current }, snapshot.basis);
-    const value = !completion_blocked && !stale && row?.semantic_status === "pending"
+    const stale = !isDeepStrictEqual({ ...current }, snapshot.basis)
+      || !is_model_session_context_current(db, host.scope.session_ref, z.string().parse(row?.request_json));
+    const approval_blocked = tool_name === "record_order_confirmation" && is_fact_attribution_input(row?.text);
+    const value = !completion_blocked && !stale && !approval_blocked && row?.semantic_status === "pending"
       ? tool_name === "get_proposal_view" || tool_name === "create_proposal" || tool_name === "replace_proposal_items"
         || tool_name === "record_order_confirmation"
         ? apply_order_tool(db, { ...origin, input: { ...origin.input, simulate: args.simulate === true } }, request,
@@ -256,7 +274,7 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
         : apply_session_tool(db, origin, request)
       : null;
     result = receipt(request, value ? { kind: "accepted", value } : { kind: "rejected",
-      reason: stale ? "item_not_applicable" : "invalid_reference" });
+      reason: stale && !approval_blocked ? "item_not_applicable" : "invalid_reference" });
   }
   const { outcome } = result;
   const status = outcome.kind === "rejected" ? "failed" : "succeeded";

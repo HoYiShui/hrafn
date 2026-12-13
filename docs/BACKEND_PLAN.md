@@ -77,7 +77,7 @@
 - [x] 从 `main` 开始，在 `src/contracts/` 独立实现已用到的 parser，在 `src/bootstrap/` 按角色解析最小配置。`protocols.ts` 保持纯声明。未装配的角色组合继续整体拒绝。`8bd0601` 合入。合成实进程验证未装配组合在启动任何角色前整体拒绝。见 [bootstrap 测试](../tests/contracts/bootstrap.test.ts)。
 - [x] 单测在 `tests/contracts/` 覆盖非法时间、代次、revision、十进制字符串、重复角色与脱敏错误。金融值不得经 JS `number` 中转。单测包含超出安全整数的精确十进制文本与字段级错误。见 [parser 测试](../tests/contracts/parsers.test.ts)和 [bootstrap 测试](../tests/contracts/bootstrap.test.ts)。
 - [x] 实测用合成配置启动子进程，缺项时不打开库或网络。验证 `agent` 无交易所凭据。独立进程不得继承不属于自己的环境变量。合成实进程覆盖启动前校验、各角色配置白名单和父进程覆盖率环境排除，并检查运行中 core 与 agent 的环境。见 [bootstrap 测试](../tests/contracts/bootstrap.test.ts)和 [General 进程回放](../tests/recovery/general.test.ts)。
-- [ ] 验证 `reconciler` 无交易发送能力。已验证合成子进程的配置白名单。当前未装配正式角色，待装配后实跑正式子进程并验证查询可用、交易发送不可用。见[角色装配](../src/bootstrap/assembled.ts)和 [reconciler 启动入口](../src/bootstrap/reconciler.ts)。
+- [x] 已在模拟环境用正式入口启动独立 `reconciler`，用只读能力核实撤单与两笔成交，拒绝误用发送凭据和调度写操作。见[角色装配](../src/bootstrap/assembled.ts)、[启动入口](../src/bootstrap/reconciler.ts)和[进程契约](../tests/contracts/reconciler-process.test.ts)。两家交易所的实际权限仍需分别验证。
 - [x] 性能用同一组 1000 份合成输入测解析总耗时，任一条错误接受、错误拒绝或发生外部 I/O 即失败。单测探针跑五轮，每轮正确接受 500 份、拒绝 500 份，文件、SQLite 和网络 I/O 探针均为 0，并输出每轮耗时。见 [parser 探针](../tests/contracts/parsers.test.ts)。
 
 ### 03 消息持久接收
@@ -167,10 +167,11 @@ PR #10 的本机验收覆盖回环 HTTP、Telegram Topic 回放、双进程抢�
 
 ### 12 交易轮次和回顾
 
-- [ ] 依赖 11。在 `src/trading/`、`src/context/`、`src/delivery/`、`tests/scenarios/` 连接成交归属、人工界定、结束与后台 recap。系统改进经独立提案确认。
-- [ ] 单测覆盖部分退出、全部核实平仓、余单、旧成交迟到和异常外部操作。每 Session 至多一个 ongoing 轮次。单个标的平仓不结束整轮。
-- [ ] 实测以脱敏三币场景验证同轮归属，另造模拟成交补齐平仓阶段。外部变化交用户界定，不追认批准。下一轮工作与 recap 并行，原系统和空仓 Session 继续接收事件。对应 AC-13、14、22 至 24、27。
-- [ ] 性能回放 20 轮结束和下一轮输入，记录新输入接收时间。故意挂起 recap，出现一次必须等 recap 才能接收输入即失败。
+- [x] [交易轮次与回顾](TRADING_EPISODES.md)连接成交归属、用户界定、全平依据与独立回顾任务。支持指定单轮或合并查询。系统改进经单独提案确认，历史版本保持不变。
+- [x] [生命周期](../tests/scenarios/episode-lifecycle.test.ts)覆盖部分退出、全部核实平仓、余单和迟到成交。每 Session 至多一轮进行中。单个标的平仓不结束整轮。[仓位变化](../tests/scenarios/position-review.test.ts)由用户核对，不能追认批准。
+- [x] [人工界定](../tests/scenarios/episode-manual-close.test.ts)和[旧绑定核对](../tests/scenarios/episode-former-binding.test.ts)保留原始事实及其代次。缺少订单和成交时可[单独记录仓位说明](POSITION_EXPLANATION.md)。[回顾更正](../tests/scenarios/episode-recap-correction.test.ts)核对修订、读权和投递依据。
+- [x] [本机三币演练](../tests/scenarios/episodes.test.ts)独立构造 BTC、ETH 和 SOL 开仓、分别减半和逐币全平成交。核对同轮归属、回顾、后续轮次及系统版本。原始对话的 U9 和 U12 只记录模拟批准。对应 AC-13、14、22 至 24、27 的本机部分。原话题投递使用回环替身。
+- [x] `mise exec -- pnpm test:episodes-load` 挂起首轮回顾，逐轮核对新输入的接收、提交回执和独立连接查回时间。20 轮均在恢复回顾前收到新输入。强杀后每轮只有一份回顾和一条 HTTP 投递，再次重启无重复。[复验方法](../.cursor/skills/verify-hrafn/features/episodes.md)
 
 ## 两家交易所与恢复验收
 

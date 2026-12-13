@@ -53,6 +53,8 @@ chat09b result --scope "session:$sid" --request-id demo-ask-09b
 
 如果这条消息关闭了澄清，随后处理失败，按 `notice` 对这条消息的 `input_ref` 提交 `finish_text`。core 会核对成功工具回执和关闭依据。`retained_refs` 只列这条消息新增的效果。重申以前的关闭决定会保留原处理人和原回执。若这次没有新增效果，按提示使用 `withdraw_text`。
 
+如果 `/attribute` 已保存归属更正，但原模型回复因快照失效而中止，按 `notice` 使用 `/finish` 或 `finish_text`。core 会核对原工具回执、当前订单或成交、对应观测和读取授权。结束成功后，`retained_refs` 包含保留的归属记录。需要解绑时，请重新确认。
+
 处理失败输入后，逐条用原请求 ID 查同批消息的 `result`。仍为 `pending` 的消息会继续处理。若权限变化导致整批 `failed`，恢复权限不会自动重放这些消息。每条失败消息都要由原发送者在原渠道按各自的 `notice` 处理，包括未被撤权的发送者。未处理完的前序文本仍会阻止确认。
 
 全部前序文本处理完后，重新核对展示，换新请求 ID 或再次点击确认。重投旧请求始终返回原拒绝。

@@ -22,6 +22,8 @@
     "test:order-proposals-load": "node --import tsx tests/scenarios/order-proposals.test.ts --five-rounds",
     "test:execution": "node --import tsx --test tests/contracts/reconciler-process.test.ts tests/contracts/simulator-protocol.test.ts tests/scenarios/execution*.test.ts tests/scenarios/reconciliation.test.ts tests/scenarios/simulat*.test.ts tests/cli/inspect-execution.test.ts",
     "test:execution-load": "node --import tsx tests/scenarios/simulated-execution.test.ts --five-rounds",
+    "test:episodes": "node --import tsx --test tests/scenarios/episode*.test.ts tests/scenarios/active-recap.test.ts tests/scenarios/session-episode-history.test.ts tests/scenarios/position-review*.test.ts tests/recovery/recap*.test.ts && node --import tsx --test --test-name-pattern='attribution' tests/recovery/session-effects.test.ts tests/scenarios/execution.test.ts",
+    "test:episodes-load": "node --import tsx tests/scenarios/episodes.test.ts --twenty-rounds",
     "test:watch": "node --import tsx --test tests/scenarios/watch*.test.ts",
     "test:watch-load": "node --import tsx tests/scenarios/watch-load.test.ts --five-rounds",
     "test:recovery": "node --import tsx --test tests/recovery/*.test.ts",

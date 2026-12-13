@@ -58,6 +58,8 @@ With simulation enabled, confirm the demo account binding, then run `facts <sess
 
 Run `mise exec -- pnpm --silent hrafn session <session_ref>` to read Watch status, reminders, and discussion history. To submit a structured command, add `--request-id <id>` and pass its JSON on stdin. Use the same request ID and JSON after a disconnect. [Watch commands and examples](../../docs/SESSION_WATCH.md)
 
+Read `episodes` to see each episode’s pinned version and closure reference. Match `orders` and `fills` by `episode_ref` and look for `kind=recap` in `context.records`. An empty position list alone cannot establish closure. Send `{"kind":"read_recap"}` on stdin to request the most recently closed episode. Specify `episode_ref` for a single episode or `episode_refs` for two to ten distinct episodes. See [episode history and recap requests](../../docs/TRADING_EPISODES.md).
+
 For a long history, use `session <session_ref> --limit 50` and pass each `next_cursor` to `--cursor` until it is `null`. See the [pagination guide](../../docs/SESSION_WATCH.md#分页读取长会话) for response fields and recovery steps.
 
 ## Inspect a database

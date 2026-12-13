@@ -16,12 +16,18 @@ export type BindingIntent = z.infer<typeof binding_intent>;
 export function get_topic_binding_status(db: DatabaseSync, session_ref: string) {
   const row = db.prepare(`SELECT id binding_ref,account_id account_ref,session_id session_ref,status,
     binding_generation generation FROM account_bindings WHERE session_id=? AND closed_at IS NULL`).get(session_ref);
-  if (!row) return { state: "unbound", text: "本话题当前未绑定账户。发送 /bind demo-open 或 /bind demo-empty 查看绑定展示。" } as const;
+  const pending = db.prepare(`SELECT 1 FROM trading_episodes e
+    JOIN context_records r ON r.id=e.attribution_record_id AND r.session_id=e.session_id
+    JOIN account_bindings b ON b.id=r.scope_json->>'binding_ref' AND b.session_id=e.session_id
+      AND b.binding_generation=r.scope_json->>'generation' AND b.status='closed'
+    WHERE e.session_id=? AND e.status='ongoing'`).get(session_ref)
+    ? "\n原绑定的交易轮次仍在进行，是否全平待核对。读取授权有效时，可核对旧单成交和解绑前留存的持仓观测。原绑定不能下单或撤单，新绑定不继承批准。" : "";
+  if (!row) return { state: "unbound", text: `本话题当前未绑定账户。发送 /bind demo-open 或 /bind demo-empty 查看绑定展示。${pending}` } as const;
   const { binding_ref, account_ref, generation, status } = open_binding.parse(row);
   const text = status === "active"
     ? `本话题当前绑定 ${account_ref} 第 ${generation} 代（active）。发送下行命令查看解绑展示，单独确认后才会解绑。\n/unbind ${binding_ref}`
     : `解绑处理中，${account_ref} 第 ${generation} 代仍占用（closing）。绑定 ${binding_ref}。稍后发送 /binding 查看进度。`;
-  return { state: status, binding_ref, account_ref, generation, text };
+  return { state: status, binding_ref, account_ref, generation, text: text + pending };
 }
 
 export function get_binding_snapshot(db: DatabaseSync, account: string, session: string) {

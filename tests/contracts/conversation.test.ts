@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parse_session_reply, session_tools } from "../../src/contracts/conversation.js";
+import { parse_session_reply, session_receipt, session_tools } from "../../src/contracts/conversation.js";
 import { parse_general_reply, TruncatedMessageError } from "../../src/contracts/general.js";
 
 const signed = { type: "thinking", thinking: "", signature: " +abc==\n" };
@@ -27,7 +27,7 @@ test("Session evidence uses fixed-length arrays with a single item schema on the
 
 test("Session tool batches preserve signatures, reject truncated prefixes and expose no order dispatch", () => {
   assert.deepEqual(session_tools.map(t => t.name).sort(), ["build_session_context", "cancel_watch", "create_proposal",
-    "get_proposal_view", "record_clarification_resolution", "record_evidence", "record_input_processing", "record_memory",
+    "get_proposal_view", "record_clarification_resolution", "record_evidence", "record_fact_attribution", "record_input_processing", "record_memory",
     "record_order_confirmation", "register_watch", "replace_proposal_items"]);
   const next = { ...read, id: "two" };
   const parsed = parse_session_reply(reply([read, next]));
@@ -50,4 +50,28 @@ test("Session tool batches preserve signatures, reject truncated prefixes and ex
   assert.throws(() => parse_session_reply(reply([], "end_turn")));
   const final = parse_session_reply(reply([{ type: "text", text: "answer" }], "end_turn"));
   assert.equal(final.tools[0]?.tool_name, "record_input_processing");
+});
+
+test("attribution tool args carry no host or approval fields and receipts bind their input", () => {
+  const input_ref = "c31d95d4-e57a-4dc2-a093-d4b08d532a51";
+  const ref = "a9000cc5-8cd4-4357-8a50-5f0cff00dd78";
+  const name = "record_fact_attribution";
+  const input = { fact: { kind: "fill", fill_ref: ref }, expected_revision: 1, basis: "Keep this pending",
+    target: { kind: "unresolved" } };
+  const block = { ...read, name, input };
+  const schema = session_tools.find(tool => tool.name === name)?.input_schema;
+  assert.ok(schema);
+  assert.equal(schema.additionalProperties, false);
+  assert.doesNotMatch(JSON.stringify(schema), /"(input_ref|approval_item_ref|attempt_ref)":/);
+  assert.equal(parse_session_reply(reply([block])).tools[0]?.tool_name, name);
+  assert.throws(() => parse_general_reply(reply([block])));
+  for (const extra of [{ input_ref }, { approval_item_ref: ref }, { attempt_ref: ref }, { fact: { kind: "position", account_ref: ref } }]) {
+    assert.throws(() => parse_session_reply(reply([{ ...block, input: { ...input, ...extra } }])));
+  }
+  const value = { fact: input.fact, target: input.target, attribution_record_ref: ref, input_ref, revision: 2 };
+  const envelope = { kind: "session_tool", schema_version: 1, tool_name: name, tool_call_ref: ref, input_ref };
+  assert.equal(session_receipt.safeParse({ ...envelope, outcome: { kind: "accepted", value } }).success, true);
+  assert.equal(session_receipt.safeParse({ ...envelope, outcome: { kind: "accepted", value: { ...value, input_ref: ref } } }).success, false);
+  assert.equal(session_receipt.safeParse({ ...envelope, outcome: { kind: "accepted", value: { record_ref: ref, revision: 2 } } }).success, false);
+  assert.equal(session_receipt.safeParse({ ...envelope, tool_name: "record_memory", outcome: { kind: "accepted", value } }).success, false);
 });

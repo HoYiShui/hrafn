@@ -86,6 +86,10 @@ test("HTTP and the CLI process can read the original Session's durable execution
   await wait_for_for_tests(() => !!delivery.get(scope_ref), 15_000);
   const message_ref = z.uuid().parse(delivery.get(scope_ref)?.id);
   const attempt_ref = z.uuid().parse(db.prepare("SELECT id FROM order_attempts WHERE item_id=?").get(item_ref)?.id);
+  const attributed = db.prepare(`SELECT count(*) n FROM fills f JOIN orders o ON o.id=f.order_id
+    JOIN trading_episodes e ON e.id=f.episode_id AND e.id=o.episode_id
+    WHERE o.attempt_id=? AND e.session_id=? AND e.status='ongoing'`);
+  await wait_for_for_tests(() => attributed.get(attempt_ref, session.session_ref)?.n === 2);
 
   const history = await read_history(app, session.path);
   const rows = notices.parse(history.execution_notifications);
@@ -165,9 +169,24 @@ test("HTTP and the CLI process can read the original Session's durable execution
 
   db.prepare(`UPDATE accounts SET read_authorization_json='{"account_facts":false,"revision":1}' WHERE id='demo-empty'`).run();
   assert.equal((await read_history(app, session.path)).execution_notifications, undefined);
-  const revoked = session_history_page.parse(await read_history(app, page_path(session.path, 1, notification_cursor)));
-  assert.equal(revoked.execution_notifications, undefined);
-  assert.equal(revoked.next_cursor, null);
+  const expected = z.object({ episodes: z.array(object), context: z.object({ records: z.array(object) }) }).parse(history);
+  const remaining = [];
+  for (let next: string | null = notification_cursor; next !== null;) {
+    assert.ok(remaining.length < expected.episodes.length + expected.context.records.length);
+    const revoked = session_history_page.parse(await read_history(app, page_path(session.path, 1, next)));
+    assert.equal(revoked.execution_notifications, undefined);
+    assert.deepEqual(revoked.orders, []);
+    assert.deepEqual(revoked.fills, []);
+    assert.equal((revoked.episodes?.length ?? 0) + revoked.context.records.length, 1);
+    remaining.push(...(revoked.episodes ?? []), ...revoked.context.records);
+    next = revoked.next_cursor;
+  }
+  const participation = expected.context.records.filter(record => record.source === "episode:participation");
+  assert.equal(participation.length, 2);
+  for (const record of participation) assert.equal(object.parse(record.content).kind, "participation");
+  const visible = expected.context.records.map(record => record.source === "episode:participation"
+    ? { ...record, content: null } : record);
+  assert.deepEqual(remaining, [...expected.episodes, ...visible]);
   assert.equal(db.prepare("SELECT count(*) n FROM inbox_events WHERE payload_json LIKE ?").get(`%${message_ref}%`)?.n, 0);
   assert.ok(!core.stdout.includes(message_ref));
   assert.ok(!reconciler.stdout.includes(message_ref));

@@ -5,7 +5,7 @@ import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol
 import { read_grant_confirmation, read_grant_view } from "../contracts/account-read.js";
 import { session_facts } from "../contracts/facts.js";
 import { execution_notifications, max_api_response_bytes, session_history_cursor, session_history_limit,
-  session_history_page } from "../contracts/session-history.js";
+  session_episode_history, session_history_page } from "../contracts/session-history.js";
 
 export const api_commands = z.enum(["session", "send", "receipt", "result", "health", "health-pin", "facts", "account-read"]);
 type ApiCommand = z.infer<typeof api_commands>;
@@ -247,7 +247,7 @@ export async function run_api_command(command: ApiCommand, args: string[], write
       proposal_ref: z.uuid(), revision: z.int().positive(), current: z.boolean(), text: z.string() })
       : options.kind === "session" ? z.looseObject({ session_ref: z.uuid() })
       : options.kind === "session-history" ? (options.limit === undefined
-        ? z.looseObject({ session_ref: z.literal(options.ref), execution_notifications })
+        ? z.looseObject({ session_ref: z.literal(options.ref), execution_notifications, ...session_episode_history })
         : session_history_page.extend({ session_ref: z.literal(options.ref) }))
       : options.kind === "facts" ? session_facts.extend({ schema_version: z.literal(1), session_ref: z.literal(options.id) })
       : options.kind === "account-read" ? read_grant_view.extend({ schema_version: z.literal(1), account_ref: z.literal(options.id) })

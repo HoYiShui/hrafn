@@ -8,6 +8,7 @@ import { define_operation } from "../store/db-operation.js";
 import { binding_identity, has_demo_account } from "./bindings.js";
 import { record_submission_result } from "./reconciliation.js";
 import { calculate_execution } from "./execution-sizing.js";
+import { review_synthetic_positions } from "./synthetic-execution-facts.js";
 import { cancel_order_job, has_applicable_order_approval, simulation_payload } from "./order-proposals.js";
 
 const item_id = z.uuid().pipe(z.custom<ItemRef>(value => z.uuid().safeParse(value).success));
@@ -173,10 +174,12 @@ function record_simulated_account(db: DatabaseSync, { binding, account }: z.infe
     AND sent_at<=? AND id IN (SELECT value FROM json_each(?))`)
     .all(binding_ref, account_ref, session_ref, observed_at_ms, JSON.stringify(execution.accounted_attempt_refs));
   const content = { ...facts, execution: { ...execution, accounted_attempt_refs: accounted.map(row => row.id) } };
+  const record_ref = randomUUID();
   db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,revision,content_json,
     schema_version,observed_at,created_at) VALUES (?,'observation',?,?,?,'synthetic',1,?,1,?,?)`)
-    .run(randomUUID(), session_ref, account_ref, JSON.stringify({ binding_ref, generation, simulator: true }),
+    .run(record_ref, session_ref, account_ref, JSON.stringify({ binding_ref, generation, simulator: true }),
       JSON.stringify(content), observed_at_ms, now);
+  review_synthetic_positions(db, { scope: binding, record_ref, now, simulator: true });
   return true;
 }
 

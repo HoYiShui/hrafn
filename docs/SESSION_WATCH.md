@@ -77,7 +77,7 @@ fi
 
 先处理当前页。若 `next_cursor` 为 `null`，读取已结束。否则保存当前页与游标，继续用同一个 Session 引用请求下一页。请求失败时，可以用原游标重试同一页。`--limit` 接受 1 至 100，是一页所有集合的记录数上限。CLI 的 1 MiB 字节限制可能让页面提前结束。
 
-分页响应保留 `versions`、`bindings`、`events`、`watches`、`context.records`、`context.links` 和 `follow_up`。每个集合按原顺序追加到结果中。所有页面都包含 Session 和系统信息。首请求确定各集合的读取上界。后续提交的记录从新一轮读取开始可见。每页独立读取当时已提交的内容，所以状态、系统信息及旧证据的 `successor_ref` 可能变化。省略 `--cursor` 开始新一轮，获取新追加的更正和来源。游标绑定原 Session。core 使用原数据库和同一 API 凭据重启后，仍可接续。恢复备份、替换数据库或轮换 API 凭据后，请从第一页重新读取。
+分页响应保留 `versions`、`bindings`、`events`、`watches`、`context.records`、`context.links`、`follow_up`、`episodes`、`orders` 和 `fills`。有执行通知的页面还会返回 `execution_notifications`。轮次回顾和归属依据在 `context.records` 中。每个集合按原顺序追加到结果中。所有页面都包含 Session 和系统信息。首请求确定各集合的读取上界。后续提交的记录从新一轮读取开始可见。每页独立读取当时已提交的内容，所以状态、系统信息及旧证据的 `successor_ref` 可能变化。省略 `--cursor` 开始新一轮，获取新追加的更正和来源。游标绑定原 Session。core 使用原数据库和同一 API 凭据重启后，仍可接续。恢复备份、替换数据库或轮换 API 凭据后，请从第一页重新读取。
 
 `GET /v1/sessions/<session_ref>` 和 `hrafn session <session_ref>` 在 `execution_notifications` 中返回 HTTP Session 的模拟执行通知。`message_ref` 标识原 Outbox 消息，`item_ref` 标识已批准的提案项，核对通知还带有 `attempt_ref`。`acceptance` 表示截至该条通知的受理状态。成交量、余量和保护字段为 `null` 时，该条通知没有对应事实。
 

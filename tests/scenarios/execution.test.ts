@@ -12,7 +12,7 @@ import { session_operations } from "../../src/tool_runtime/session.js";
 import { execution_operations as execution } from "../../src/trading/execution.js";
 import { create_simulator_reader } from "../../src/adapters/exchanges/simulator/client.js";
 import { reconciliation_operations as reconciliation } from "../../src/trading/reconciliation.js";
-import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { create_simulator_for_tests } from "./simulator/fixture.js";
 import { demo_empty_btc_execution_facts, record_execution_observation_for_tests } from "./execution-sizing-fixture.js";
 
@@ -83,9 +83,99 @@ async function create_order_client_for_tests(core: Awaited<ReturnType<typeof cre
     assert.ok(facts.account.source.record_ref);
     assert.ok(facts.account.source.revision > 0);
   }
-  return { approve, present, send, binding_ref, refresh_account_for_tests,
+  return { approve, present, send, session_ref, binding_ref, system_version_ref: z.uuid().parse(system.version_ref), refresh_account_for_tests,
     unbind: () => decide({ kind: "account_unbind", binding_ref }) };
 }
+
+test("manual attribution of a reconciled order preserves its original submission and approval", async t => {
+  const app = await create_core_fixture_for_tests(t);
+  const simulator = await create_simulator_for_tests();
+  t.after(() => simulator.dispose());
+  const { send_access, read_access } = await simulator.start();
+  const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  await app.start({ ...tools, HRAFN_SIM_SEND_PORT: String(send_access.port), HRAFN_SIM_SEND_TOKEN: send_access.token },
+    "src/bootstrap/role-process.ts");
+  const reconciler = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=reconciler"], { HRAFN_DB_PATH: app.db,
+    HRAFN_SIM_READ_PORT: String(read_access.port), HRAFN_SIM_READ_TOKEN: read_access.token });
+  t.after(async () => { reconciler.child.kill("SIGTERM"); await reconciler.finished; });
+  const session = await create_order_client_for_tests(app);
+  await session.refresh_account_for_tests();
+  const { item_ref } = await session.approve();
+  const db = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
+  t.after(() => db.close());
+  const get_order = () => db.prepare(`SELECT o.* FROM orders o JOIN order_attempts a ON a.id=o.attempt_id WHERE a.item_id=?`).get(item_ref);
+  const get_fill = () => db.prepare(`SELECT f.* FROM fills f JOIN orders o ON o.id=f.order_id
+    JOIN order_attempts a ON a.id=o.attempt_id WHERE a.item_id=?`).get(item_ref);
+  await wait_for_for_tests(() => !!get_order(), 8000);
+  const [submission] = (await simulator.inspect()).receipts;
+  assert.ok(submission);
+  const { account_id, client_order_id } = submission.request;
+  await simulator.fill_next({ account_id, client_order_id }, { sequence: 1, quantity: "0.01" });
+  await wait_for_for_tests(() => !!get_fill()?.episode_id && !db.prepare(`SELECT 1 FROM jobs
+    WHERE item_id=? AND kind='reconcile_order' AND status IN ('queued','running')`).get(item_ref), 8000);
+  const order = get_order();
+  const fill = get_fill();
+  assert.ok(order && fill);
+  const pending = z.object({ approve: z.object({ args: z.object({ view_ref: z.uuid(), item_refs: z.array(z.uuid()),
+    decision: z.literal("approve") }) }) }).parse(await session.present());
+  const get_approvals = () => db.prepare("SELECT * FROM proposal_decisions ORDER BY rowid").all();
+  const get_attempt = () => db.prepare("SELECT * FROM order_attempts WHERE item_id=?").get(item_ref);
+  const approvals = get_approvals();
+  const attempt = get_attempt();
+  const attribution = { fact: { kind: "order", order_ref: order.id }, expected_revision: order.revision,
+    target: { kind: "unresolved" },
+    basis: `Hold this order for review. Keep the actual fill. Display ${pending.approve.args.view_ref} is background.` };
+  const model = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const payload = z.object({ messages: z.array(z.object({ role: z.string() })) }).parse(JSON.parse(Buffer.concat(chunks).toString()));
+    const first = payload.messages.length === 1;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ id: randomUUID(), type: "message", role: "assistant", model: "synthetic-attribution",
+      stop_reason: first ? "tool_use" : "end_turn", usage: { input_tokens: 10, output_tokens: 10 }, content: first
+        ? [{ type: "tool_use", id: "attribution", name: "record_fact_attribution", input: attribution },
+          { type: "tool_use", id: "approval", name: "record_order_confirmation", input: { choices: [pending.approve.args] } }]
+        : [{ type: "text", text: "Recorded the attribution." }] }));
+  });
+  model.listen(0, "127.0.0.1");
+  await once(model, "listening");
+  const address = model.address();
+  assert.ok(address && typeof address !== "string");
+  t.after(() => { model.close(); model.closeAllConnections(); });
+  const response = await app.api(`/v1/messages?scope=session:${session.session_ref}`, {
+    method: "POST", id: randomUUID(), body: { text: `/attribute ${JSON.stringify(attribution)}` },
+  });
+  assert.equal(response.status, 201);
+  const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await response.json());
+  const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: app.db,
+    LLM_MODEL: "synthetic-attribution", ANTHROPIC_API_KEY: randomUUID(), ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}` });
+  t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
+  const get_receipt = () => db.prepare(`SELECT status,result_json,error_json FROM tool_calls
+    WHERE tool_name='record_fact_attribution' AND input_id=?`).get(event_ref);
+  const get_approval_receipt = () => db.prepare(`SELECT status,error_json FROM tool_calls
+    WHERE tool_name='record_order_confirmation' AND input_id=?`).get(event_ref);
+  await wait_for_for_tests(() => ["succeeded", "failed"].includes(String(get_approval_receipt()?.status)), 8000);
+  assert.deepEqual({ ...get_approval_receipt() }, { status: "failed", error_json: '{"kind":"rejected","reason":"invalid_reference"}' });
+  const [pending_item] = pending.approve.args.item_refs;
+  assert.equal(db.prepare("SELECT status FROM proposal_items WHERE id=?").get(z.uuid().parse(pending_item))?.status, "proposed");
+  const receipt = get_receipt();
+  assert.equal(receipt?.status, "succeeded", JSON.stringify(receipt));
+  const result = z.object({ input_ref: z.literal(event_ref), attribution_record_ref: z.uuid(), revision: z.int().positive(),
+    target: z.object({ kind: z.literal("unresolved") }) })
+    .parse(JSON.parse(z.string().parse(receipt?.result_json)));
+  assert.equal(result.revision, z.int().parse(order.revision) + 1);
+  assert.equal(order.attribution_source, "submission");
+  assert.equal(order.origin_session_id, session.session_ref);
+  assert.ok(fill.episode_id);
+  assert.equal(order.episode_id, fill.episode_id);
+  assert.equal(db.prepare("SELECT count(*) n FROM trading_episodes").get()?.n, 1);
+  assert.deepEqual({ ...get_order() }, { ...order, revision: result.revision, episode_id: null,
+    attribution_record_id: result.attribution_record_ref });
+  assert.deepEqual(get_fill(), fill);
+  assert.deepEqual(get_attempt(), attempt);
+  assert.deepEqual(get_approvals(), approvals);
+  assert.equal((await simulator.inspect()).orders.length, 1);
+});
 
 test("approval cannot silently change a proposal-only view into a simulated submission", async t => {
   const f = await create_core_fixture_for_tests(t);
@@ -95,19 +185,22 @@ test("approval cannot silently change a proposal-only view into a simulated subm
   const initial = await f.start();
   const session = await create_order_client_for_tests(f);
   const draft = await session.present();
-  assert.match(z.string().parse(draft.text), /只登记待办/);
+  assert.match(z.string().parse(draft.text), /确认只登记待办。/u);
+  assert.doesNotMatch(z.string().parse(draft.text), /模拟交易所/u);
   initial.child.kill("SIGTERM");
   assert.equal((await initial.finished).status, 0);
   const core = await f.start({ HRAFN_SIM_SEND_PORT: String(send_access.port), HRAFN_SIM_SEND_TOKEN: send_access.token });
-  const refused = await session.send(draft.approve);
-  assert.equal(refused.state, "refused");
-  assert.equal(refused.reason, "binding_or_basis_changed");
+  const expected_refusal = { state: "refused", reason: "binding_or_basis_changed",
+    text: "执行模式已变化，请重新生成展示后确认。" };
+  assert.partialDeepStrictEqual(await session.send(draft.approve), expected_refusal);
+  await session.refresh_account_for_tests();
   const enabled = await session.present();
-  assert.match(z.string().parse(enabled.text), /模拟交易所/);
+  assert.match(z.string().parse(enabled.text), /确认后会核对账户并尝试提交到本机模拟交易所。/u);
+  assert.doesNotMatch(z.string().parse(enabled.text), /只登记待办/u);
   core.child.kill("SIGTERM");
   assert.equal((await core.finished).status, 0);
   await f.start();
-  assert.equal((await session.send(enabled.approve)).state, "refused");
+  assert.partialDeepStrictEqual(await session.send(enabled.approve), expected_refusal);
   using db = new DatabaseSync(f.db, { readOnly: true });
   assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
   assert.equal((await simulator.inspect()).receipts.length, 0);
