@@ -6,6 +6,7 @@ import { create_messages_client } from "../adapters/llm/messages.js";
 import { advance_run, type ModelStep, type RunStepper } from "../agent/loop.js";
 import { session_access_response, session_receipt, session_request } from "../contracts/conversation.js";
 import { general_access_response, general_request, tool_receipt } from "../contracts/general.js";
+import { is_market_tool, market_tool, parse_market_result } from "../contracts/market.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { open_database, retry_database_while_busy, type Database } from "../store/db.js";
 import type { RoleConfig } from "./config.js";
@@ -92,6 +93,10 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
           const receipt = (scope.kind === "session" ? session_receipt : tool_receipt).parse(await result.json());
           if (receipt.tool_call_ref !== call.tool_call_ref || receipt.tool_name !== call.tool_name) {
             throw new Error("Mismatched tool receipt");
+          }
+          if (is_market_tool(receipt.tool_name) && receipt.outcome.kind !== "rejected") {
+            const { value } = receipt.outcome.kind === "duplicate" ? receipt.outcome.result : receipt.outcome;
+            parse_market_result(market_tool.parse(request), value);
           }
           if (receipt.kind === "session_tool") {
             if (receipt.input_ref !== host.input_ref) throw new Error("Mismatched Session input");

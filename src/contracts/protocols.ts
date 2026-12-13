@@ -1,6 +1,8 @@
 /** Protocol sketch: Architecture 0.7.3 / DomainModel 0.2 / PRD 0.16.
  * Declarations only; not runtime validation, an ORM, or a table-field mirror.
  */
+import type { MarketArgsByName, MarketResultByName } from "./market.js";
+
 declare const brand: unique symbol;
 type Branded<T, Name extends string> = T & { readonly [brand]: Name };
 export type SessionRef = Branded<string, "SessionRef">;
@@ -334,7 +336,7 @@ export type FactAttributionArgs = Readonly<{
   basis: string; expected_revision: Revision;
 }>;
 /** Model-visible parameters exclude host identities; core supplies the current input. */
-export interface ToolArgsByName {
+export interface ToolArgsByName extends MarketArgsByName {
   get_account_facts: Readonly<{ account_ref: AccountRef }>;
   get_proposal_view: Readonly<{ view_ref: ViewRef }>;
   create_proposal: ProposalDraft;
@@ -430,7 +432,7 @@ export type GeneralExecutionContext = Readonly<{
   model_call_ref: ModelCallRef;
   input_ref?: GeneralInputRef;
 }>;
-export interface GeneralToolArgsByName {
+export interface GeneralToolArgsByName extends MarketArgsByName {
   get_account_facts: ToolArgsByName["get_account_facts"];
   get_health_status: Readonly<Record<string, never>>;
   enqueue_message: MessageDraft;
@@ -543,7 +545,7 @@ export type AccountFacts = Readonly<{
   margin: SnapshotField<Readonly<{ asset: string; equity: DecimalString;
     used: DecimalString; available: DecimalString; maintenance: DecimalString }>>;
 }>;
-export interface ToolResultByName {
+export interface ToolResultByName extends MarketResultByName {
   get_account_facts: AccountFacts;
   get_proposal_view: ProposalReceipt & Readonly<{
     items: NonEmpty<Readonly<{ item_ref: ItemRef; draft: ProposalItemDraft }>> }>;
@@ -572,7 +574,7 @@ export type SessionToolResponse = { [N in ToolName]: Readonly<{
 export type BackgroundReceipt = Readonly<{ kind: "context_record";
   record_ref: ContextRecordRef; revision: Revision }>
   | Readonly<{ kind: "message"; message_ref: MessageRef }>;
-export interface GeneralToolResultByName {
+export interface GeneralToolResultByName extends MarketResultByName {
   get_account_facts: AccountFacts;
   get_health_status: HealthStatus;
   enqueue_message: ToolResultByName["enqueue_message"];

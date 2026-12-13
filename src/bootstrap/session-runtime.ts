@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
+import { create_hyperliquid_market, type PublicMarketReader } from "../adapters/exchanges/hyperliquid/public-market.js";
+import { is_market_tool, market_tool } from "../contracts/market.js";
 import { market_facts } from "../contracts/facts.js";
 import type { CoreTrading, CoreWatchCommands, SubmissionOutcome } from "../contracts/protocols.js";
 import { SimulatorCapacityError, type create_simulator_sender } from "../adapters/exchanges/simulator/client.js";
@@ -26,7 +28,8 @@ export type RecapBuilder = (claim: Parameters<typeof build_recap_result>[0], sig
 
 type Simulation = { sender: ReturnType<typeof create_simulator_sender>; fault: Submission["fault"]; fill_quantities?: [string, string] };
 
-export async function start_session_runtime(database: string, sources: FactSources = { accounts: [] }, simulation?: Simulation) {
+export async function start_session_runtime(database: string, sources: FactSources = { accounts: [] }, simulation?: Simulation,
+  public_market: PublicMarketReader = create_hyperliquid_market(false)) {
   const path = resolve_core_database(database);
   const lock = acquire_core_lock(path);
   const instance = randomUUID();
@@ -228,9 +231,12 @@ export async function start_session_runtime(database: string, sources: FactSourc
     get_session_access: (args: z.input<typeof session_operations.get_session_access.input>, signal: AbortSignal) =>
       db.execute("get_session_access", args, signal),
     async invoke_tool(args: z.input<typeof session_operations.register_session_tool.input>, signal: AbortSignal) {
-      await db.execute("register_session_tool", args, signal);
+      const saved = await db.execute("register_session_tool", args, signal);
+      if (saved) return saved;
+      const market_result = is_market_tool(args.request.tool_name)
+        ? await public_market.read_market(market_tool.parse(args.request), signal) : undefined;
       return with_session_entry(args.request.host.scope.session_ref,
-        () => db.execute("commit_session_tool", { ...args, simulate: !!simulation }, signal));
+        () => db.execute("commit_session_tool", { ...args, simulate: !!simulation, market_result }, signal));
     },
     run_binding_work,
     invalidate_watch_if_inapplicable,

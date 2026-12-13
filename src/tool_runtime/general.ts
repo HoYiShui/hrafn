@@ -4,8 +4,9 @@ import { z } from "zod";
 import { api_principal, user_message } from "../adapters/http/protocol.js";
 import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { get_pending_tool_batch } from "../agent/loop.js";
-import { completion_result, general_access, general_request, general_work, health_result, tool_receipt,
+import { completion_result, general_access, general_request, general_work, health_result, parse_general_tool_result, tool_receipt,
   type GeneralRequest } from "../contracts/general.js";
+import { is_market_tool, public_market_result } from "../contracts/market.js";
 import { health_operations } from "../delivery/health.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
 import { run_claim, verify_run_claim } from "../runtime/run_lifecycle.js";
@@ -14,6 +15,7 @@ import { define_operation } from "../store/db-operation.js";
 const channels = z.strictObject({ api_enabled: z.boolean(),
   telegram: z.strictObject({ source: z.string(), users: z.array(telegram_user_id), chats: z.array(z.string()) }).nullable() });
 const invocation = channels.extend({ request: general_request });
+const commit_request = invocation.extend({ market_result: public_market_result.optional(), market_enabled: z.boolean().optional() });
 const access_request = channels.extend({ work: general_work });
 type Invocation = z.infer<typeof invocation>;
 type Target = TelegramTarget | { channel: "http"; input_ref: string };
@@ -89,7 +91,7 @@ function verify_invocation(db: DatabaseSync, args: Invocation) {
 function get_tool_identity({ host, tool_name, args }: GeneralRequest) {
   const json = JSON.stringify(args);
   const digest = createHash("sha256").update(json).digest("hex");
-  const key = tool_name === "get_health_status" ? null : `general:${host.input_ref}`;
+  const key = tool_name === "record_general_input_processing" ? `general:${host.input_ref}` : null;
   return { key, json, digest };
 }
 
@@ -97,7 +99,13 @@ function register_general_tool(db: DatabaseSync, args: Invocation) {
   const { host, tool_name } = args.request;
   const { now, step } = verify_invocation(db, args);
   const { key, json, digest } = get_tool_identity(args.request);
-  if (db.prepare("SELECT 1 FROM tool_calls WHERE id=?").get(host.tool_call_ref)) return null;
+  if (db.prepare("SELECT 1 FROM tool_calls WHERE id=?").get(host.tool_call_ref)) {
+    if (is_market_tool(tool_name)) {
+      const { result, canonical_call_id } = get_registered_tool(db, args.request, step);
+      if (result) return build_tool_receipt(args.request, result, canonical_call_id);
+    }
+    return null;
+  }
   const original = db.prepare(`SELECT id,args_json,args_digest,step_id,input_id FROM tool_calls
     WHERE tool_name=? AND idempotency_key=?`).get(tool_name, key);
   if (original && (original.args_json !== json || original.args_digest !== digest || original.step_id !== step
@@ -142,23 +150,22 @@ function get_registered_tool(db: DatabaseSync, request: GeneralRequest, step: st
       AND c.args_digest=t.args_digest AND c.canonical_call_id IS NULL))`)
     .get(host.tool_call_ref, step, host.model_call_ref, host.input_ref, tool_name, json, digest, host.claim_generation, key, key);
   if (!row) throw new Error("Conflicting tool identity");
-  const schema = tool_name === "get_health_status" ? health_result : completion_result;
   let result;
   if (row.status === "succeeded" || row.canonical_call_id) {
-    result = schema.parse(JSON.parse(z.string().parse(row.result_json)));
+    result = parse_general_tool_result(tool_name, request.args, JSON.parse(z.string().parse(row.result_json)));
     if ("input_ref" in result && result.input_ref !== host.input_ref) throw new Error("Mismatched saved input");
   }
   return { status: row.status, canonical_call_id: z.string().nullable().parse(row.canonical_call_id), result };
 }
 
 function build_tool_receipt({ host, tool_name }: GeneralRequest,
-  result: z.infer<typeof health_result | typeof completion_result>, canonical: string | null) {
+  result: ReturnType<typeof parse_general_tool_result>, canonical: string | null) {
   const accepted = { kind: "accepted", value: result };
   return tool_receipt.parse({ schema_version: 1, kind: "general_tool", tool_name, tool_call_ref: host.tool_call_ref,
     outcome: canonical ? { kind: "duplicate", canonical_tool_call_ref: canonical, result: accepted } : accepted });
 }
 
-function commit_general_tool(db: DatabaseSync, args: Invocation) {
+function commit_general_tool(db: DatabaseSync, args: z.infer<typeof commit_request>) {
   const { request } = args;
   const { host } = request;
   const { now, step, target, claim } = verify_invocation(db, args);
@@ -168,11 +175,14 @@ function commit_general_tool(db: DatabaseSync, args: Invocation) {
     result = row.result;
   } else if (request.tool_name === "get_health_status") {
     const { pin } = health_operations.get_delivery_status.run(db, undefined);
-    result = health_result.parse({ core: "ready", accounts: "not_connected", market_data: "not_connected",
+    result = health_result.parse({ core: "ready", accounts: "not_connected",
+      market_data: args.market_enabled ? "configured" : "not_connected",
       desired: pin && { enabled: pin.enabled, revision: pin.revision },
       pending: pin?.pending.map(({ operation, status }) => ({ operation, status })) ?? [] });
-  } else {
+  } else if (request.tool_name === "record_general_input_processing") {
     result = record_general_input_processing(db, request, target, now);
+  } else {
+    result = parse_general_tool_result(request.tool_name, request.args, args.market_result);
   }
   const receipt = build_tool_receipt(request, result, row.canonical_call_id);
   verify_run_claim(db, claim);
@@ -187,5 +197,5 @@ function commit_general_tool(db: DatabaseSync, args: Invocation) {
 export const general_operations = {
   get_general_access: define_operation("read", access_request, get_general_access),
   register_general_tool: define_operation("write", invocation, register_general_tool),
-  commit_general_tool: define_operation("write", invocation, commit_general_tool),
+  commit_general_tool: define_operation("write", commit_request, commit_general_tool),
 };

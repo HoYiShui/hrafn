@@ -66,7 +66,8 @@ async function create_general_for_tests(t: TestContext, replay: (index: number, 
     assert.deepEqual(JSON.parse(String(stored?.request_json)), JSON.parse(body));
     for (const secret of [env.TOOL_RUNTIME_TOKEN, env.ANTHROPIC_API_KEY, core.token]) assert.ok(!body.includes(secret));
     const parsed = request.parse(JSON.parse(body));
-    assert.deepEqual(parsed.tools.map(tool => tool.name).sort(), ["get_health_status", "record_general_input_processing"]);
+    assert.deepEqual(parsed.tools.map(tool => tool.name).sort(),
+      ["get_candles", "get_health_status", "get_market_snapshot", "record_general_input_processing"]);
     requests.push(parsed);
     const content = replay(requests.length, res);
     if (!content) return;

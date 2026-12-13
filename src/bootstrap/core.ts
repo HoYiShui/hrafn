@@ -1,4 +1,5 @@
 import { once } from "node:events";
+import { create_hyperliquid_market } from "../adapters/exchanges/hyperliquid/public-market.js";
 import { create_simulator_sender } from "../adapters/exchanges/simulator/client.js";
 import { simulator_fill_quantities } from "../adapters/exchanges/simulator/protocol.js";
 import { route_api_request } from "../adapters/http/api.js";
@@ -32,7 +33,8 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
     const { HRAFN_SIM_SEND_PORT: port, HRAFN_SIM_SEND_TOKEN: send_token, HRAFN_SIM_FILL_QUANTITIES: fills } = config;
     const simulation = port && send_token ? { sender: create_simulator_sender({ port, token: send_token }),
       fault: config.HRAFN_SIM_FAULT ?? "normal", ...(fills && { fill_quantities: simulator_fill_quantities.parse(fills.split(",")) }) } : undefined;
-    await using sessions = await start_session_runtime(path, sources, simulation);
+    const market = create_hyperliquid_market(config.HRAFN_MARKET === "hyperliquid");
+    await using sessions = await start_session_runtime(path, sources, simulation, market);
     const db = await open_database(path, { busy_timeout_ms: 1000, max_attempts: 1 });
     try {
       if (shutdown.signal.aborted) return;
@@ -61,7 +63,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
           const instance = start_core_instance(path, shutdown.signal);
           stop_tools = await start_http({ kind: "enabled", host: loopback,
             port: config.TOOL_RUNTIME_PORT, auth_token: config.TOOL_RUNTIME_TOKEN },
-            request => route_tool_request(db, sessions, request, instance, !!stop_http, telegram), shutdown.signal);
+            request => route_tool_request(db, sessions, request, instance, !!stop_http, market, telegram), shutdown.signal);
         }
         if (!shutdown.signal.aborted) {
           tasks.push(sessions.run_unbindings(shutdown.signal), sessions.run_watches(shutdown.signal),

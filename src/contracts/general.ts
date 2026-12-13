@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { candles_result, is_market_tool, market_catalog, market_snapshot_result, market_tool, parse_market_result,
+  type MarketResultByName } from "./market.js";
 import { parse_json_with_unique_keys } from "./strict-json.js";
 import type { GeneralInputRef, GeneralToolArgsByName, GeneralToolRequest, GeneralToolResultByName, HealthStatus,
   ClaimGeneration, ConversationScopeRef, MessageRef, ModelCallRef, RunRef, ToolCallRef, ToolOutcome } from "./protocols.js";
@@ -25,16 +27,20 @@ export const general_work = host.pick({ scope: true, run_ref: true, claim_genera
 const envelope = z.strictObject({ kind: z.literal("general_tool"), host });
 export const general_request = z.discriminatedUnion("tool_name", [
   envelope.extend({ tool_name: z.literal("get_health_status"), args: health }),
+  envelope.extend({ tool_name: z.literal("get_candles"), args: market_catalog.get_candles[0] }),
+  envelope.extend({ tool_name: z.literal("get_market_snapshot"), args: market_catalog.get_market_snapshot[0] }),
   envelope.extend({ tool_name: z.literal("record_general_input_processing"), args: completion }),
 ]);
 export type GeneralRequest = z.infer<typeof general_request>;
+type GeneralResult = HealthProjection | GeneralToolResultByName["record_general_input_processing"]
+  | MarketResultByName[keyof MarketResultByName];
 type HealthProjection = {
   desired: Pick<HealthStatus["desired"], "enabled" | "revision"> | null;
   pending: Pick<HealthStatus["pending"][number], "operation" | "status">[];
-  core: "ready"; accounts: "not_connected"; market_data: "not_connected";
+  core: "ready"; accounts: "not_connected"; market_data: "not_connected" | "configured";
 };
 export const health_result = z.strictObject({ core: z.literal("ready"), accounts: z.literal("not_connected"),
-  market_data: z.literal("not_connected"), desired: z.strictObject({ enabled: z.boolean(),
+  market_data: z.enum(["not_connected", "configured"]), desired: z.strictObject({ enabled: z.boolean(),
     revision: z.custom<HealthStatus["desired"]["revision"]>(v => z.int().positive().safeParse(v).success) }).nullable(),
   pending: z.array(z.strictObject({ operation: z.enum(["send", "pin", "unpin", "edit"]),
     status: z.enum(["queued", "sending", "response_lost"]) })),
@@ -46,7 +52,9 @@ export const completion_result = z.strictObject({ input_ref,
 const receipt = z.strictObject({ schema_version: z.literal(1), kind: z.literal("general_tool"), tool_call_ref });
 const accepted = z.strictObject({ kind: z.literal("accepted"), value: completion_result });
 export const tool_receipt = z.discriminatedUnion("tool_name", [
-  receipt.extend({ tool_name: z.literal("get_health_status"), outcome: z.strictObject({ kind: z.literal("accepted"), value: health_result }) }),
+  receipt.extend({ tool_name: z.literal("get_health_status"), outcome: accepted.extend({ value: health_result }) }),
+  receipt.extend({ tool_name: z.literal("get_candles"), outcome: accepted.extend({ value: candles_result }) }),
+  receipt.extend({ tool_name: z.literal("get_market_snapshot"), outcome: accepted.extend({ value: market_snapshot_result }) }),
   receipt.extend({ tool_name: z.literal("record_general_input_processing"), outcome: z.union([accepted,
     z.strictObject({ kind: z.literal("duplicate"), canonical_tool_call_ref: tool_call_ref, result: accepted })]) }),
 ]);
@@ -58,17 +66,25 @@ export const general_access = general_work.extend({
 
 export const general_access_response = general_access.extend({ core_instance: z.uuidv4() });
 
+export function parse_general_tool_result(tool_name: GeneralRequest["tool_name"], args: unknown, value: unknown) {
+  if (is_market_tool(tool_name)) return parse_market_result(market_tool.parse({ tool_name, args }), value);
+  return tool_name === "get_health_status" ? health_result.parse(value) : completion_result.parse(value);
+}
+
 type Matches<T, U extends T> = U;
 export type VerifiedGeneralRequest = Matches<GeneralToolRequest, GeneralRequest>;
-export type VerifiedGeneralOutcome = Matches<ToolOutcome<HealthProjection | GeneralToolResultByName["record_general_input_processing"]>,
+export type VerifiedGeneralOutcome = Matches<ToolOutcome<GeneralResult>,
   z.infer<typeof tool_receipt>["outcome"]>;
 
-function input_schema(schema: typeof health | typeof completion) {
+function input_schema(schema: z.ZodType) {
   const { $schema, ...fields } = z.toJSONSchema(schema, { target: "draft-7" });
   return { ...fields, type: "object" as const };
 }
 
 export const general_tools = [
+  { name: "get_candles", description: market_catalog.get_candles[1], input_schema: input_schema(market_catalog.get_candles[0]) },
+  { name: "get_market_snapshot", description: market_catalog.get_market_snapshot[1],
+    input_schema: input_schema(market_catalog.get_market_snapshot[0]) },
   { name: "get_health_status", description: "Read core readiness, pending deliveries and data availability.", input_schema: input_schema(health) },
   { name: "record_general_input_processing", description: "Finish this input with one reply or a reason for silence. Call only once.",
     input_schema: input_schema(completion) },
@@ -95,6 +111,8 @@ export const assistant_blocks = [
 ] as const;
 export const general_assistant_content = z.array(z.union([...assistant_blocks,
   use, use.extend({ name: z.literal("record_general_input_processing"), input: completion }),
+  use.extend({ name: z.literal("get_candles"), input: market_catalog.get_candles[0] }),
+  use.extend({ name: z.literal("get_market_snapshot"), input: market_catalog.get_market_snapshot[0] }),
 ])).min(1).max(32);
 export const response = z.object({ role: z.literal("assistant"), type: z.literal("message"), id,
   stop_reason: z.enum(["tool_use", "end_turn", "stop_sequence"]), content: general_assistant_content,

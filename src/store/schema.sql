@@ -775,7 +775,8 @@ CREATE TRIGGER tools_general_capabilities BEFORE INSERT ON tool_calls
 WHEN EXISTS (SELECT 1 FROM agent_steps s JOIN agent_runs r ON r.id=s.run_id
   JOIN conversation_scopes c ON c.id=r.scope_id WHERE s.id=NEW.step_id AND c.kind='general')
 BEGIN
-    SELECT CASE WHEN NEW.tool_name NOT IN ('get_account_facts','get_health_status','enqueue_message','record_general_input_processing')
+    SELECT CASE WHEN NEW.tool_name NOT IN ('get_account_facts','get_health_status','enqueue_message','record_general_input_processing',
+      'get_candles','get_market_snapshot')
     THEN RAISE(ABORT,'General has no trading tool capability') END;
     SELECT CASE WHEN NEW.tool_name IN ('record_general_input_processing','enqueue_message') AND NEW.input_id IS NULL
     THEN RAISE(ABORT,'General completion or message requires active input') END;

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { is_market_tool } from "./market.js";
 
 const limit = z.int().min(1).max(12).optional();
 const page = { limit, offset: z.int().min(0).max(10000).optional() };
@@ -25,5 +26,5 @@ export function is_session_history_tool(name: string): name is SessionHistoryQue
 }
 
 export function is_session_read_tool(name: string) {
-  return name === "build_session_context" || name === "get_proposal_view" || is_session_history_tool(name);
+  return name === "build_session_context" || name === "get_proposal_view" || is_session_history_tool(name) || is_market_tool(name);
 }

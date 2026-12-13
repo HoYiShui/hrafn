@@ -68,7 +68,19 @@ function initialize_schema(db: DatabaseSync, schema: string): void {
     using reference = new DatabaseSync(":memory:");
     reference.exec(schema);
     const objects = catalog.filter(({ name }) => !String(name).startsWith("sqlite_stat"));
-    if (JSON.stringify(objects) === JSON.stringify(reference.prepare(CATALOG).all())) return;
+    const expected = reference.prepare(CATALOG).all();
+    if (JSON.stringify(objects) === JSON.stringify(expected)) return;
+    // The v1 market upgrade changes one trigger. Require the complete previous catalog before replacing it.
+    const trigger = expected.find(row => row.type === "trigger" && row.name === "tools_general_capabilities");
+    if (typeof trigger?.sql === "string") {
+      const previous_sql = trigger.sql.replace(",\n      'get_candles','get_market_snapshot'", "");
+      const previous = expected.map(row => row === trigger ? { ...row, sql: previous_sql } : row);
+      if (JSON.stringify(objects) === JSON.stringify(previous)) {
+        db.exec("DROP TRIGGER tools_general_capabilities");
+        db.exec(trigger.sql);
+        return;
+      }
+    }
   }
   throw new DatabaseError({ kind: "schema", message: `Unrecognized SQLite schema (version ${version})` });
 }

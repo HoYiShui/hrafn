@@ -7,6 +7,7 @@ import { telegram_message_id, telegram_target, telegram_user_id } from "../adapt
 import { get_pending_tool_batch, type ToolBatch } from "../agent/loop.js";
 import { get_session_basis, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
 import { session_access, session_receipt, session_request, session_work, type SessionTool } from "../contracts/conversation.js";
+import { is_market_tool, market_tool, parse_market_result, public_market_result } from "../contracts/market.js";
 import { is_session_read_tool } from "../contracts/session-search.js";
 import { run_claim, verify_run_claim } from "../runtime/run_lifecycle.js";
 import { get_session_active, is_session_batch_revoked, list_session_candidates } from "../runtime/session-queue.js";
@@ -20,7 +21,7 @@ const channels = z.strictObject({ api_enabled: z.boolean(), core_instance: z.uui
   telegram: z.strictObject({ source: z.string(), users: z.array(telegram_user_id), chats: z.array(z.string()) }).nullable() });
 const access_request = channels.extend({ work: session_work });
 const invocation = channels.extend({ request: session_request });
-const commit_request = invocation.extend({ simulate: z.boolean().optional() });
+const commit_request = invocation.extend({ simulate: z.boolean().optional(), market_result: public_market_result.optional() });
 type Work = z.infer<typeof session_work>;
 type Receipt = z.infer<typeof session_receipt>;
 type Invocation = z.infer<typeof invocation>;
@@ -86,6 +87,10 @@ function get_identity(request: SessionTool) {
 function receipt(request: SessionTool, outcome: unknown): Receipt {
   const { tool_call_ref, input_ref } = request.host;
   const parsed = session_receipt.parse({ schema_version: 1, kind: "session_tool", tool_name: request.tool_name, tool_call_ref, input_ref, outcome });
+  if (is_market_tool(request.tool_name) && parsed.outcome.kind !== "rejected") {
+    const { value } = parsed.outcome.kind === "duplicate" ? parsed.outcome.result : parsed.outcome;
+    parse_market_result(market_tool.parse(request), value);
+  }
   if (request.tool_name === "record_fact_attribution" && parsed.outcome.kind !== "rejected") {
     const { value } = parsed.outcome.kind === "duplicate" ? parsed.outcome.result : parsed.outcome;
     const { fact, target, expected_revision } = request.args;
@@ -229,8 +234,8 @@ function register_session_tool(db: DatabaseSync, args: Invocation) {
   const { host, tool_name } = request;
   const { step, now } = verify_invocation(db, args);
   if (db.prepare("SELECT 1 FROM tool_calls WHERE id=?").get(host.tool_call_ref)) {
-    lookup_call(db, request, step);
-    return null;
+    const saved = lookup_call(db, request, step);
+    return is_market_tool(tool_name) ? saved : null;
   }
   const { key, json, digest } = get_identity(request);
   const find_effect = db.prepare(`SELECT id,input_id,args_json,args_digest,status FROM tool_calls
@@ -274,7 +279,8 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
         || tool_name === "record_order_confirmation"
         ? apply_order_tool(db, { ...origin, input: { ...origin.input, simulate: args.simulate === true } }, request,
           { claim, model_call_ref, snapshot, finish: finish_order_input })
-        : apply_session_tool(db, origin, request)
+        : is_market_tool(tool_name) ? parse_market_result(market_tool.parse(request), args.market_result)
+          : apply_session_tool(db, origin, request)
       : null;
     result = receipt(request, value ? { kind: "accepted", value } : { kind: "rejected",
       reason: stale && !approval_blocked ? "item_not_applicable" : "invalid_reference" });
