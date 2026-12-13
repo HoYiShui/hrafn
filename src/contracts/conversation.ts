@@ -2,7 +2,7 @@ import { z } from "zod";
 import { evidence } from "./evidence.js";
 import { assistant_blocks, completion, general_work, parse_complete_message, response } from "./general.js";
 import { is_market_tool, market_catalog, public_market_result } from "./market.js";
-import { instant, note } from "./watch.js";
+import { instant, market_watch_trigger, note } from "./watch.js";
 import { order_confirmation, order_intent, order_publication, order_receipt, order_replacement } from "./order-proposals.js";
 import { parse_revision, parse_timestamp_ms } from "./parsers.js";
 import { get_episode_args, list_episodes_args, list_watches_args, search_context_args } from "./session-search.js";
@@ -42,9 +42,12 @@ const statement = evidence.options[0].extend({ content: evidence.options[0].shap
 }) });
 const memory = z.strictObject({ target: z.strictObject({ kind: z.literal("create") }),
   sources: z.array(reference).min(1).max(16), content: note });
-const review = z.strictObject({ kind: z.literal("create"), draft: z.strictObject({ kind: z.literal("observation"),
-  condition: note, purpose: note, trigger: z.strictObject({ kind: z.literal("review"), due_at_ms: instant }),
-  basis: z.array(reference).min(1).max(16).optional() }) });
+const watch_draft = z.strictObject({ kind: z.literal("observation"), condition: note, purpose: note,
+  basis: z.array(reference).min(1).max(16).optional() });
+const register_watch = z.strictObject({ kind: z.literal("create"), draft: z.union([
+  watch_draft.extend({ trigger: z.strictObject({ kind: z.literal("review"), due_at_ms: instant }) }),
+  watch_draft.extend({ trigger: market_watch_trigger, condition: note.optional() }),
+]) });
 const cancel = z.strictObject({ kind: z.literal("observation"), watch_ref: z.uuid(), expected_revision: z.int().positive(), reason: note });
 function attribution_ref<T extends string>() {
   return z.uuid().pipe(z.custom<T>(value => z.uuid().safeParse(value).success));
@@ -88,7 +91,10 @@ const catalog = {
   record_fact_attribution: [fact_attribution_args, "Record the exact arguments in the active user's /attribute JSON command. "
     + "Use the authorized fact reference and revision. Attribution grants no order approval and changes no native exchange facts."],
   record_memory: [memory, "Save discussion background based on current records. Never store authorization or balances."],
-  register_watch: [review, "Request a one-time review in this Session under its confirmed system version. No execution."],
+  register_watch: [register_watch, "Register an ordinary observation under this Session's confirmed system version. "
+    + "Use candle_close for Hyperliquid Mainnet UTC 1h, 4h or 1d closed candles. Put the question to evaluate in condition. "
+    + "Use price_cross for sampled Hyperliquid Mainnet perpetual best bid crossing a decimal price up or down, with per-Watch cooldown_ms. "
+    + "Use review for an explicit one-time fixed reminder. Registration grants no trading authority."],
   cancel_watch: [cancel, "Cancel an ordinary observation at its expected revision. Cannot cancel a discussion timer."],
   record_clarification_resolution: [resolution, "Close only named open questions explicitly clarified or abandoned by the current user without business changes."],
   record_input_processing: [processing, "Finish the active input once. Ask a blocking question only about an existing pending proposal or item."],
@@ -96,8 +102,8 @@ const catalog = {
 export const session_tools = Object.entries(catalog).map(([name, [schema, description]]) => {
   const { $schema, ...fields } = z.toJSONSchema(schema, {
     target: "draft-7",
-    ...((name === "create_proposal" || name === "replace_proposal_items" || name === "record_fact_attribution")
-      && { io: "input" as const }),
+    ...((name === "create_proposal" || name === "replace_proposal_items" || name === "record_fact_attribution"
+      || name === "register_watch") && { io: "input" as const }),
     override({ jsonSchema }) {
       const { items } = jsonSchema;
       if (!Array.isArray(items) || items.length > 1) return;
@@ -109,6 +115,10 @@ export const session_tools = Object.entries(catalog).map(([name, [schema, descri
   });
   return { name, description, input_schema: { ...fields, type: "object" as const } };
 });
+
+export function is_market_watch_tool(name: string) {
+  return name === "build_session_context" || name === "get_proposal_view" || name === "record_input_processing";
+}
 
 export const session_work = general_work.extend({ scope: z.strictObject({ kind: z.literal("session"),
   scope_ref: z.uuid(), session_ref: z.uuid() }) });

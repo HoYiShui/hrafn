@@ -84,7 +84,7 @@ export function apply_order_tool(db: DatabaseSync, origin: SessionOrigin, reques
     const view = read_proposal_view(db, input.session_ref, request.args.view_ref);
     return view ? { context_json: JSON.stringify(view) } : null;
   }
-  if (origin.watch || !binding.finish) return null;
+  if (origin.kind !== "user" || !binding.finish) return null;
   const original = get_model_order_input(db, input, binding.snapshot);
   if (!original) return null;
   if (request.tool_name === "record_order_confirmation") {

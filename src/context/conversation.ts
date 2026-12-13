@@ -2,7 +2,7 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
 import { episode_evidence_source } from "../contracts/session-history.js";
 import type { SessionHistoryQuery } from "../contracts/session-search.js";
-import { current_follow_up } from "../watch/lifecycle.js";
+import { current_follow_up, current_watch_input } from "../watch/lifecycle.js";
 import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
 import { are_model_facts_current, build_episode_context, get_episode_evidence_content, get_episode_history_grants, get_recap_content,
   has_readable_recap_body, is_episode_evidence, is_session_recap } from "./episode-history.js";
@@ -268,11 +268,14 @@ const session_input = z.discriminatedUnion("kind", [input_row.extend({ kind: z.l
 
 export function get_session_input(db: DatabaseSync, scope: string, input_ref: string) {
   const row = session_input.parse(db.prepare(`SELECT seq,kind,source,received_at received_at_ms,payload_json,${speaker_fields} FROM inbox_events e
-    WHERE id=? AND scope_id=? AND semantic_status='pending' AND (kind<>'watch' OR (${current_follow_up}))`)
+    WHERE id=? AND scope_id=? AND semantic_status='pending' AND (kind<>'watch' OR ${current_watch_input})`)
     .get(input_ref, scope, Date.now()));
   const { seq, kind, received_at_ms } = row;
   const origin = { input_ref, seq, received_at_ms };
-  if (kind === "watch") return { ...origin, kind, event: JSON.parse(row.payload_json) };
+  if (kind === "watch") {
+    const { target: _route, ...event } = JSON.parse(row.payload_json);
+    return { ...origin, kind, event };
+  }
   const { text, reply_to, target } = z.object({ text: z.string(), reply_to: z.string().optional(),
     target: z.object({ channel: z.literal("telegram"), chat_id: z.string(), topic: z.object({
       kind: z.literal("topic"), topic_id: z.string(),

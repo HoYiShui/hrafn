@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { refuse_session_command, type SessionInput, type SessionResult } from "../contracts/session.js";
-import { instant, mark_scope, mark_signal, observation, type ObservationDraft, type WatchCommand } from "../contracts/watch.js";
+import { instant, mark_scope, mark_signal, market_watch_source, observation, type ObservationDraft, type WatchCommand } from "../contracts/watch.js";
 import { finish_idle_session_driver } from "../runtime/ingress.js";
 import { define_operation } from "../store/db-operation.js";
 import { timer_target_is_deferred } from "./timer.js";
@@ -41,6 +41,16 @@ export const current_follow_up = `EXISTS (SELECT 1 FROM watches w JOIN conversat
   OR (json_extract(e.payload_json,'$.kind')='evidence' AND EXISTS (
     SELECT 1 FROM json_each(e.payload_json,'$.dependents') d JOIN watches w ON w.id=d.value
     JOIN conversation_scopes c ON c.session_id=w.session_id WHERE c.id=e.scope_id AND w.status IN ('active','pending') AND ${applicable}))`;
+
+export const current_market_watch = `(e.source='${market_watch_source}' AND e.kind='watch' AND e.principal_json IS NULL
+  AND json_extract(e.payload_json,'$.kind')='market_observation'
+  AND json_array_length(e.payload_json,'$.checks')>0 AND NOT EXISTS (
+    SELECT 1 FROM json_each(e.payload_json,'$.checks') check_entry WHERE NOT EXISTS (
+      SELECT 1 FROM watches w JOIN conversation_scopes c ON c.session_id=w.session_id
+      WHERE c.id=e.scope_id AND w.id=json_extract(check_entry.value,'$.watch_ref')
+        AND w.kind='observation' AND w.status='active' AND ${applicable})))`;
+
+export const current_watch_input = `((e.source='core:follow' AND (${current_follow_up})) OR ${current_market_watch})`;
 
 const invalid = () => refuse_session_command("invalid_watch", "请核对本会话、观察用途、有效范围、版本和当前修订号。用 /watches 查询。");
 
@@ -130,17 +140,18 @@ export function apply_watch_command(db: DatabaseSync, input: SessionInput, comma
     text: `已提交观察 ${watch_ref} 的注册申请。用 /watches 查看结果。${args.draft.trigger.kind === "mark_replay" ? mark_scope : "未确认注册前不保证监测"}。` };
 }
 
-export const stale_follow_up = `e.source='core:follow' AND e.kind='watch' AND e.semantic_status='pending'
+export const stale_follow_up = `e.source IN ('core:follow','${market_watch_source}') AND e.kind='watch' AND e.semantic_status='pending'
   AND e.processing_json IS NULL AND (e.run_id IS NULL OR EXISTS (
     SELECT 1 FROM agent_runs r WHERE r.id=e.run_id AND r.scope_id=e.scope_id AND r.status IN ('succeeded','failed','cancelled')))
-  AND NOT (${current_follow_up})`;
+  AND NOT (${current_watch_input})`;
 
 export function dismiss_stale_events(db: DatabaseSync, watch_ref: string | null, now: number) {
   const retired = db.prepare(`UPDATE inbox_events AS e SET semantic_status='processed',processed_at=max(received_at,?),
       processing_json='{"kind":"inapplicable"}' WHERE ${stale_follow_up}
       AND (? IS NULL OR json_extract(payload_json,'$.watch_ref')=? OR EXISTS (
-        SELECT 1 FROM json_each(e.payload_json,'$.dependents') WHERE value=?))
-      RETURNING id,scope_id`).all(now, now, watch_ref, watch_ref, watch_ref);
+        SELECT 1 FROM json_each(e.payload_json,'$.dependents') WHERE value=?) OR EXISTS (
+        SELECT 1 FROM json_each(e.payload_json,'$.checks') WHERE json_extract(value,'$.watch_ref')=?))
+      RETURNING id,scope_id`).all(now, now, watch_ref, watch_ref, watch_ref, watch_ref);
   for (const event of retired) {
     const scope_ref = z.uuid().parse(event.scope_id);
     db.prepare(`UPDATE outbox_messages SET status='cancelled',finished_at=max(created_at,?)
@@ -153,13 +164,22 @@ const pending = z.object({ watch_ref: z.uuid(), revision: z.int(), intent_json: 
 export const registration_operations = {
   list_pending_watches: define_operation("read", z.undefined(), db => db.prepare(`SELECT id watch_ref,revision,intent_json,created_at
     FROM watches WHERE status='pending' AND kind='observation' ORDER BY rowid LIMIT 32`).all().map(row => pending.parse(row))),
-  record_registration: define_operation("write", pending.extend({ now: instant,
+  record_registration: define_operation("write", pending.extend({ now: instant, market_watch: z.boolean().optional(),
     market: z.object({ exchange: z.string(), network: z.string() }).optional() }), (db, args) => {
     const parsed = observation.safeParse(JSON.parse(args.intent_json));
     if (!parsed.success) return false;
     const { trigger } = parsed.data;
     const review = trigger.kind === "review";
     const book = trigger.kind === "btc_bid_below";
+    if (trigger.kind === "candle_close" || trigger.kind === "price_cross") {
+      const supported = args.market_watch === true;
+      return db.prepare(`UPDATE watches AS w SET revision=revision+1,status=?,capability_status=?,
+        registration_json=json_set(registration_json,'$.registration',?,'$.detail',?,'$.market_registered_at_ms',?)
+        WHERE id=? AND revision=? AND status='pending' AND intent_json=? AND ${applicable}`)
+        .run(supported ? "active" : "interrupted", supported ? "degraded" : "unavailable", supported ? "registered" : "unsupported",
+          supported ? "等待 Hyperliquid 主网新鲜行情，条件未知" : "缺少 Hyperliquid 主网观察来源，条件未知",
+          args.now, args.watch_ref, args.revision, args.intent_json).changes === 1;
+    }
     const unsupported = trigger.kind === "unsupported" || (book && (trigger.exchange !== args.market?.exchange
       || trigger.network !== args.market.network));
     const registration = unsupported ? "unsupported" : review && trigger.due_at_ms < args.created_at ? "failed" : "registered";

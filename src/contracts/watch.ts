@@ -18,6 +18,16 @@ export const timer_intent = z.strictObject({ proposal_ref: z.uuid(), due_at_ms: 
     try { new Intl.DateTimeFormat("en", { timeZone: zone }); return true; } catch { return false; }
   }) });
 export const mark_signal = "btc_hour_reclaim_previous_utc_day_low";
+export const market_watch_source = "core:market-watch";
+export const market_watch_reply = "watch-reply:";
+export const watch_instrument = z.enum(["BTC", "ETH", "SOL"]);
+export const candle_interval = z.enum(["1h", "4h", "1d"]);
+export const positive_price = decimal.refine(price => !price.startsWith("-") && /[1-9]/.test(price));
+export const candle_close_trigger = z.strictObject({ kind: z.literal("candle_close"), instrument: watch_instrument, interval: candle_interval });
+export const price_cross_trigger = z.strictObject({ kind: z.literal("price_cross"), instrument: watch_instrument,
+  price: z.string().regex(/^\d{1,64}(?:\.\d{1,64})?$/).pipe(positive_price),
+  direction: z.enum(["up", "down"]), cooldown_ms: z.int().nonnegative().max(604_800_000) });
+export const market_watch_trigger = z.discriminatedUnion("kind", [candle_close_trigger, price_cross_trigger]);
 export const observation = z.strictObject({ kind: z.literal("observation"), system_version_ref: z.uuid(),
   scope: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("session"), session_ref: z.uuid() }),
     z.strictObject({ kind: z.literal("episodes"), episode_refs: z.tuple([z.uuid()]) })]),
@@ -25,13 +35,14 @@ export const observation = z.strictObject({ kind: z.literal("observation"), syst
   trigger: z.discriminatedUnion("kind", [
     z.strictObject({ kind: z.literal("review"), due_at_ms: instant, interval_ms: z.int().min(60_000).max(31_536_000_000).optional() }),
     z.strictObject({ kind: z.literal("mark_replay"), signal: z.literal(mark_signal) }),
-    z.strictObject({ kind: z.literal("btc_bid_below"), price: decimal.refine(price => !price.startsWith("-") && /[1-9]/.test(price)),
+    z.strictObject({ kind: z.literal("btc_bid_below"), price: positive_price,
       exchange: z.enum(["hyperliquid", "backpack"]), network: z.enum(["MAINNET", "TESTNET", "replay"]) }),
+    ...market_watch_trigger.options,
     z.strictObject({ kind: z.literal("unsupported"), source: note }),
   ]),
 }).refine(({ trigger, condition }) => {
   if (trigger.kind === "review") return condition !== undefined;
-  return trigger.kind === "unsupported" || condition === undefined;
+  return trigger.kind !== "mark_replay" && trigger.kind !== "btc_bid_below" || condition === undefined;
 });
 export const mark_scope = "仅合成回放，Backpack BTC Mark 小时线下破并收回前一 UTC 日低点，无实时监测";
 const cancellation = z.strictObject({ kind: z.literal("observation"), watch_ref: z.uuid(),
