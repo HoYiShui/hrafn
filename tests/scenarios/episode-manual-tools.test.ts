@@ -44,11 +44,13 @@ test("real Session tools start an episode and correct order and fill attribution
   }
   const version = z.uuid().parse((await approve({ kind: "system_version", content: { trading_logic: "synthetic",
     entry_exit_conditions: "synthetic", position_management: "synthetic" } })).version_ref);
-  const binding = z.uuid().parse((await approve({ kind: "account_bind", account_ref: "demo-empty" })).binding_ref);
+  const binding = z.uuid().parse((await approve({ kind: "account_bind", account_ref: "demo-open" })).binding_ref);
   const refresh = await app.cli(["facts", session, "--refresh"]);
   assert.equal(refresh.status, 0, refresh.stderr);
-  const approval = await approve({ kind: "order", items: [{ action: "place", account_ref: "demo-empty", binding_ref: binding,
-    system_version_ref: version, market: "BTC", side: "buy", position_effect: "increase",
+  assert.partialDeepStrictEqual(JSON.parse(refresh.stdout), { account: { positions: { kind: "known",
+    value: [{ market: "BTC", side: "long", quantity: "1" }] } } });
+  const approval = await approve({ kind: "order", items: [{ action: "place", account_ref: "demo-open", binding_ref: binding,
+    system_version_ref: version, market: "BTC", side: "sell", position_effect: "reduce",
     quantity: { kind: "absolute", unit: "base", quantity: "0.01" }, method: { kind: "market" },
     protections: [], account_impact: "synthetic" }] });
   assert.equal(approval.state, "approved");

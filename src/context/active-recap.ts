@@ -36,7 +36,7 @@ function get_verified_recap(db: DatabaseSync, session_ref: string, ended: Episod
   return null;
 }
 
-function read_episode_recap(db: DatabaseSync, { session_ref, scope_ref }: Session, requested_ref?: string): RecapResult {
+export function read_episode_recap(db: DatabaseSync, { session_ref, scope_ref }: Session, requested_ref?: string): RecapResult {
   const columns = "SELECT id,status,pinned_version_id,attribution_record_id,closure_record_id FROM trading_episodes WHERE session_id=?";
   const row = requested_ref === undefined
     ? db.prepare(`${columns} AND status='ended' ORDER BY finished_at DESC,started_at DESC,id DESC LIMIT 1`).get(session_ref)

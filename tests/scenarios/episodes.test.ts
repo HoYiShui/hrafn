@@ -198,6 +198,12 @@ test("three short markets close together and only a separately approved upgrade 
   assert.partialDeepStrictEqual(await f.command({ kind: "read_recap", episode_ref: first.id }), {
     state: "recap_available", record_ref: archive.id, episode_ref: first.id, text: archive.text,
   });
+  await wait_for_for_tests(() => recaps().filter(row => row.status === "succeeded").length === 2);
+  const combined = await f.command({ kind: "read_recap", episode_refs: [second.episode_ref, first.id] });
+  assert.partialDeepStrictEqual(combined, { state: "recap_combined", text_omitted: false, recaps: [
+    { state: "recap_available", episode_ref: second.episode_ref },
+    { state: "recap_available", episode_ref: first.id, record_ref: archive.id, text: archive.text },
+  ] });
   assert.equal(recaps().length, 2);
   assert.equal((await f.simulator.inspect()).receipts.length, 12);
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
