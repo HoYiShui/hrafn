@@ -6,6 +6,9 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { z } from "zod";
+import { run_transaction } from "../../src/store/db-connection.js";
+import { session_operations } from "../../src/tool_runtime/session.js";
 
 const root = resolve(import.meta.dirname, "../..");
 const schema = readFileSync(join(root, "src/store/schema.sql"), "utf8");
@@ -423,6 +426,125 @@ function assert_detail_reports_for_tests(t: TestContext) {
   }
   assert.deepEqual(snapshot_files_for_tests(data), before);
 }
+
+function post_session_command_for_tests(db: DatabaseSync, operation: object, now: number) {
+  const receipt = run_transaction(db, "write", 1, undefined, () => session_operations.record_session_command.run(db, {
+    origin: { channel: "http" }, operation, now, request_id: randomUUID(),
+  }));
+  assert.equal(receipt.kind, "receipt");
+  return z.looseObject({}).parse(JSON.parse(receipt.json).result);
+}
+
+test("inspect watch reports persisted evidence follow-ups only for their dependent Watches", (t) => {
+  const { home, data } = create_sandbox_for_tests(t);
+  const path = join(data, "correction.sqlite");
+  using db = new DatabaseSync(path);
+  db.exec(schema);
+  let now = 10;
+  const session = z.uuid().parse(post_session_command_for_tests(db, { kind: "create", args: { name: "Synthetic" } }, now).session_ref);
+  const command = (command: unknown) => post_session_command_for_tests(db, { kind: "command", session_ref: session, command }, ++now);
+  const proposal = command({ kind: "system_version", content: { trading_logic: private_text,
+    entry_exit_conditions: private_text, position_management: private_text } });
+  const version = z.uuid().parse(command(proposal.approve).version_ref);
+  const unknown = { kind: "unknown", reason: private_text };
+  const content = { claim: private_text, sources: [{ kind: "current_input" }], event_time: unknown,
+    published_time: unknown, acquired_time: unknown, market: { kind: "not_applicable", reason: private_text },
+    verification: { kind: "unverified", limitations: private_text }, assessments: [], dependents: [] };
+  const original = z.uuid().parse(command({ kind: "record_evidence", args: { kind: "evidence", content } }).record_ref);
+  const register = (record_ref?: string) => z.uuid().parse(command({ kind: "register_watch",
+    args: { kind: "create", draft: { kind: "observation", system_version_ref: version, purpose: private_text,
+      scope: { kind: "session", session_ref: session }, trigger: { kind: "mark_replay", signal: "btc_hour_reclaim_previous_utc_day_low" },
+      basis: record_ref === undefined ? undefined : [{ record_ref, revision: 1 }] } } }).watch_ref);
+  const watch_ref = register(original);
+  const same_purpose = register();
+  const delivery = z.object({ input_ref: z.uuid(), notification: z.object({ message_ref: z.uuid() }) });
+  const responses = [
+    { kind: "counterevidence", against: { record_ref: original, revision: 1 } },
+    { kind: "replace", record_ref: original, expected_revision: 1 },
+  ].map(correction => command({ kind: "record_evidence", args: { kind: "correction", content, correction, reason: private_text } }));
+  const messages = responses.map(response => {
+    const [{ input_ref, notification }] = z.tuple([delivery]).parse(response.affected_sessions);
+    assert.deepEqual({ ...db.prepare(`SELECT m.status, m.delivery_result_json->>'$.kind' result_kind,
+      e.payload_json->>'$.dependents' dependents FROM inbox_events e JOIN outbox_messages m
+      ON m.scope_id=e.scope_id AND m.dedupe_key='follow:'||e.id WHERE e.id=? AND m.id=?`)
+      .get(input_ref, notification.message_ref) }, {
+      status: "sent", result_kind: "api_available", dependents: JSON.stringify([watch_ref]),
+    });
+    return { event_ref: input_ref, message_ref: notification.message_ref, purpose: "follow_up", status: "sent", result_kind: "api_available" };
+  }).reverse();
+
+  const scope = z.uuid().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session)?.id);
+  const other_scope = randomUUID();
+  db.prepare("INSERT INTO conversation_scopes VALUES (?,'general',NULL,1)").run(other_scope);
+  const add_event = db.prepare(`INSERT INTO inbox_events (id,scope_id,source,source_event_id,kind,seq,payload_json,
+    schema_version,received_at,semantic_status) VALUES (?,?,?,?,?,?,?,1,?,'pending')`);
+  const add_message = db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,status,
+    schema_version,next_attempt_at,created_at,finished_at,delivery_result_json)
+    VALUES (?,?,?,'{"channel":"http"}',?,'sent',1,?,?,?,'{"kind":"api_available"}')`);
+  const message_text = JSON.stringify({ text: private_text });
+  for (const message of messages) {
+    add_message.run(randomUUID(), scope, `http:reply:${message.event_ref}`, message_text, now, now, now);
+  }
+  for (const [event_scope, message_scope, source, kind, payload_kind, dependents, padding] of [
+    [other_scope, other_scope, "core:follow", "watch", "evidence", [watch_ref]],
+    [scope, other_scope, "core:follow", "watch", "evidence", [watch_ref]],
+    [scope, scope, "http", "watch", "evidence", [watch_ref]],
+    [scope, scope, "core:follow", "system", "evidence", [watch_ref]],
+    [scope, scope, "core:follow", "watch", "observation", [watch_ref]],
+    [scope, scope, "core:follow", "watch", "evidence", { watch_ref }],
+    [scope, scope, "core:follow", "watch", "evidence", [watch_ref], "x".repeat(1024 * 1024)],
+  ] as const) {
+    const event = randomUUID(), record_ref = randomUUID(), seq = ++now + 100;
+    add_event.run(event, event_scope, source, `evidence:${record_ref}:${session}`, kind, seq,
+      JSON.stringify({ kind: payload_kind, record_ref, revision: 1, dependents, padding }), now);
+    add_message.run(randomUUID(), message_scope, `follow:${event}`, message_text, now, now, now);
+  }
+
+  const before = snapshot_files_for_tests(data);
+  const inspect_watch = (ref: string, ...args: string[]) => {
+    const result = run_cli_for_tests(home, "inspect", "watch", ref, "--db", path, ...args);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, "");
+    assert.doesNotMatch(result.stdout, /dependents|content_json|dedupe_key/);
+    return JSON.parse(result.stdout);
+  };
+  const full = inspect_watch(watch_ref);
+  assert.partialDeepStrictEqual(full, {
+    trigger_state: "not_triggered", triggers: { rows: [], truncated: false },
+    deliveries: { state: "recorded", rows: messages, truncated: false },
+  });
+  assert.equal(full.deliveries.rows.length, messages.length);
+  assert.partialDeepStrictEqual(inspect_watch(watch_ref, "--limit", "1"), {
+    deliveries: { state: "recorded", rows: messages.slice(0, 1), truncated: true },
+  });
+  assert.deepEqual(inspect_watch(same_purpose).deliveries, { state: "not_recorded", rows: [], truncated: false });
+  assert.deepEqual(snapshot_files_for_tests(data), before);
+});
+
+test("inspect scope reports the structured replayed outcome from a persisted Session command", (t) => {
+  const { home, data } = create_sandbox_for_tests(t);
+  const path = join(data, "replay.sqlite");
+  using db = new DatabaseSync(path);
+  db.exec(schema);
+  const session_ref = z.uuid().parse(post_session_command_for_tests(db, { kind: "create", args: { name: private_text } }, 1).session_ref);
+  const as_of_ms = 1_800_000_000_000;
+  const result = post_session_command_for_tests(db, { kind: "command", session_ref, command: { kind: "replay_mark", as_of_ms,
+    text: JSON.stringify({ exchange: "backpack", price_type: "Mark", source: "synthetic", bars: [] }),
+    fills: [{ market: "BTC", trade_id: private_text, delta: "98765.4321", event_at_ms: as_of_ms - 1, acquired_at_ms: as_of_ms - 1 }],
+  } }, as_of_ms);
+  const event = z.uuid().parse(result.input_ref);
+  const scope = z.uuid().parse(db.prepare("SELECT scope_id FROM inbox_events WHERE id=?").get(event)?.scope_id);
+  assert.equal(db.prepare("SELECT processing_json->>'$.result.state' AS state FROM inbox_events WHERE id=?").get(event)?.state, "replayed");
+  const before = snapshot_files_for_tests(data);
+  const read = run_cli_for_tests(home, "inspect", "scope", scope, "--db", path, "--event", event);
+  assert.equal(read.status, 0, read.stderr);
+  assert.equal(read.stderr, "");
+  assert.doesNotMatch(read.stdout, /98765\.4321|snapshot|processing_json/);
+  assert.partialDeepStrictEqual(JSON.parse(read.stdout), { lookup: { state: "matched", event: {
+    event_ref: event, semantic_status: "processed", processing_kind: "session_command", outcome: "replayed", no_reply_reason: null,
+  } } });
+  assert.deepEqual(snapshot_files_for_tests(data), before);
+});
 
 function prepare_inbox_insert_for_tests(db: DatabaseSync) {
   return db.prepare(`INSERT INTO inbox_events (id, scope_id, source, source_event_id, kind, seq,

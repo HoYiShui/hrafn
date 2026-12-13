@@ -1,6 +1,6 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import {
-  input_kinds, limit_rows, project_model_request, project_tool_call, read_count, read_elapsed_ms, read_json, read_label,
+  input_kinds, json_limit_bytes, limit_rows, project_model_request, project_tool_call, read_count, read_elapsed_ms, read_json, read_label,
   read_object, read_ref, record_kinds, select_json, type DiagnosticRow,
 } from "./inspect-projection.js";
 
@@ -15,12 +15,17 @@ const joined_run = `LEFT JOIN main.agent_runs r ON r.id=e.run_id AND r.scope_id=
 const input_columns = `e.id, e.source, e.kind, e.seq, e.semantic_status, e.received_at, e.incorporated_at, e.processed_at,
   e.resolved_at, e.run_id, r.id linked_run_id,
   e.processing_json->>'$.kind' processing_kind, e.processing_json->>'$.outcome.kind' outcome,
-  e.processing_json->>'$.outcome.reason' no_reply_reason`;
+  e.processing_json->>'$.outcome.reason' no_reply_reason, e.processing_json->>'$.result.state' command_state`;
 const run_event_columns = `v.id, v.run_id, v.kind, v.sequence, v.created_at`;
-const watch_events = `e.scope_id=w.scope_id AND e.source='core:follow' AND e.kind='watch'
+const watch_follow_ups = `e.scope_id=w.scope_id AND e.source='core:follow' AND e.kind='watch'`;
+const watch_events = `${watch_follow_ups}
   AND e.payload_json->>'$.watch_ref'=w.id AND json_type(e.payload_json,'$.trigger_generation')='integer'
   AND (e.payload_json->>'$.trigger_generation') BETWEEN 1 AND w.trigger_generation
   AND e.source_event_id=w.id||':'||(e.payload_json->>'$.trigger_generation')`;
+const watch_evidence_events = `${watch_follow_ups} AND CASE WHEN octet_length(e.payload_json)<=${json_limit_bytes} THEN (
+  e.payload_json->>'$.kind'='evidence' AND e.source_event_id='evidence:'||(e.payload_json->>'$.record_ref')||':'||w.session_id
+  AND json_type(e.payload_json,'$.dependents')='array' AND EXISTS (
+    SELECT 1 FROM json_each(e.payload_json,'$.dependents') d WHERE d.type='text' AND d.value=w.id)) END`;
 const watch_scope = `SELECT w.id, w.session_id, w.trigger_generation, c.id scope_id
   FROM main.watches w JOIN main.conversation_scopes c ON c.session_id=w.session_id AND c.kind='session' WHERE w.id=?`;
 
@@ -40,7 +45,8 @@ function project_run(row: DiagnosticRow) {
 }
 
 function project_input(row: DiagnosticRow) {
-  const outcome = read_label(row.outcome, ["reply", "no_reply"]);
+  const outcome = row.processing_kind === "session_command" && row.command_state === "replayed" ? "replayed"
+    : read_label(row.outcome, ["reply", "no_reply"]);
   return {
     event_ref: read_ref(row.id),
     kind: read_label(row.kind, input_kinds),
@@ -80,8 +86,9 @@ function read_deliveries(db: DatabaseSync, events: string, params: SQLInputValue
         WHEN 'telegram:failed:'||e.id THEN 'failure_notice' WHEN 'http:reply:'||e.id THEN 'reply'
         WHEN 'telegram:reply:'||e.id THEN 'reply' ELSE 'linked_message' END AS purpose
     FROM inputs e JOIN main.outbox_messages m ON m.scope_id=e.scope_id AND (
-      m.id IN (e.clarification_message_id, e.processing_json->>'$.message_ref') OR
-      m.dedupe_key IN ('follow:'||e.id, 'http:reply:'||e.id, 'telegram:reply:'||e.id, 'telegram:pending:'||e.id, 'telegram:failed:'||e.id))
+      m.dedupe_key='follow:'||e.id OR (e.follow_up_only=0 AND (
+        m.id IN (e.clarification_message_id, e.processing_json->>'$.message_ref') OR
+        m.dedupe_key IN ('http:reply:'||e.id, 'telegram:reply:'||e.id, 'telegram:pending:'||e.id, 'telegram:failed:'||e.id))))
     ORDER BY m.created_at DESC, m.id, e.id LIMIT ?`).all(...params, limit + 1);
   return {
     state: rows.length ? "recorded" : "not_recorded",
@@ -156,7 +163,7 @@ function read_run(db: DatabaseSync, id: string, limit: number) {
     run_events: limit_rows(events, limit, project_run_event),
     model_calls,
     tool_calls: limit_rows(tools, limit, project_tool_call),
-    deliveries: read_deliveries(db, `SELECT e.* FROM main.inbox_events e WHERE e.run_id=? AND e.scope_id=?`,
+    deliveries: read_deliveries(db, `SELECT e.*, 0 follow_up_only FROM main.inbox_events e WHERE e.run_id=? AND e.scope_id=?`,
       [id, scope_id], limit),
   } } as const;
 }
@@ -280,7 +287,10 @@ function read_watch(db: DatabaseSync, id: string, limit: number) {
     basis: limit_rows(basis, limit, row => ({ record_ref: read_ref(row.id), kind: read_label(row.kind, record_kinds),
       revision: read_count(row.revision), observed_at_ms: read_count(row.observed_at),
       relation: read_label(row.relation, ["supports", "contradicts", "derived_from", "shared_with", "depends_on"]) })),
-    deliveries: read_deliveries(db, `SELECT e.* FROM (${watch_scope}) w JOIN main.inbox_events e ON ${watch_events}`, [id], limit),
+    deliveries: read_deliveries(db, `WITH w AS (${watch_scope})
+      SELECT e.*, 0 follow_up_only FROM w JOIN main.inbox_events e ON ${watch_events}
+      UNION ALL
+      SELECT e.*, 1 follow_up_only FROM w JOIN main.inbox_events e ON ${watch_evidence_events}`, [id], limit),
   } } as const;
 }
 

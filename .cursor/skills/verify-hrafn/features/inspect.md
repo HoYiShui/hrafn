@@ -9,7 +9,8 @@
 - 用 `--execution` 查看提交和核对 Job、订单提交记录、订单和成交的脱敏计数。
 - 按时间、事件 ID 或请求 ID 查找同一 ConversationScope 内的 Run。
 - 查看 Run 保存的模型请求结构、工具调用、`no_reply` 原因和 Outbox 结果。
-- 查看 Watch 的注册状态、触发证据和固定提醒的投递状态。
+- 查看 Session 命令保存的 `replayed` 结果。
+- 查看 Watch 的注册状态、触发证据，以及触发和证据更正提醒的 Outbox 状态。
 
 ## How to get to it (user POV)
 
@@ -44,4 +45,8 @@ pnpm --silent hrafn inspect watch <watch_ref> --db <path> [--limit <n>]
 
 `model_call_recorded` 表示已保存模型请求。运行中或丢失响应的请求可能无法判断服务商是否收到。Outbox 的 `api_available` 表示 HTTP 结果可取。`response_lost` 表示外部投递结果未知。
 
+合成 Mark 回放成功后，用 `inspect scope <id> --db <path> --event <event_ref>` 查看保存的命令结果。`lookup.event.outcome` 为 `replayed`，输出仅包含诊断字段，省略回放快照和回复正文。
+
 Watch 的 `trigger_state` 跟踪最新一次触发记录。`not_triggered` 表示触发代次为零。`trigger_record_missing` 表示触发代次已推进但缺少对应事件。`sample_history` 为 `unknown`。触发事件里保存的观测时间和证据可以核对，未持久化的采样和评估结果仍为未知。
+
+证据更正或新增独立反证后，`deliveries` 会列出同一 ConversationScope 中明确关联该 Watch ID 的固定提醒。关联依据是 Inbox 事件保存的 `dependents`，提醒以 `purpose: "follow_up"` 显示。`triggers` 和 `trigger_state` 仍只反映 Watch 自身的触发。

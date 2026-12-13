@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-const json_limit_bytes = 1024 * 1024;
+export const json_limit_bytes = 1024 * 1024;
 const uuid = z.uuid();
 const tool_names = ["get_health_status", "record_general_input_processing", "build_session_context", "get_proposal_view",
   "create_proposal", "replace_proposal_items", "record_order_confirmation", "record_evidence", "record_fact_attribution",
