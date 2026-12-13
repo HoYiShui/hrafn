@@ -20,6 +20,8 @@ const mode = process.argv[2] ?? "all";
 const inspect_tests = [
   "help and invalid input leave the isolated directory empty",
   "inspect returns bounded redacted diagnostics and leaves checkpointed WAL databases unchanged",
+  "inspect reports only the current Session input failure before withdraw_text",
+  "inspect reports only the current Session input failure before finish_text",
   "inspect watch reports persisted evidence follow-ups only for their dependent Watches",
   "inspect scope reports the structured replayed outcome from a persisted Session command",
   "inspect sees committed WAL data and leaves the live database and both sidecars unchanged",

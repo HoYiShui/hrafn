@@ -7,7 +7,10 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
+import { api_principal } from "../../src/adapters/http/protocol.js";
+import { parse_session_reply } from "../../src/contracts/conversation.js";
 import { run_transaction } from "../../src/store/db-connection.js";
+import { database_operations } from "../../src/store/db-operations.js";
 import { session_operations } from "../../src/tool_runtime/session.js";
 
 const root = resolve(import.meta.dirname, "../..");
@@ -433,6 +436,117 @@ function post_session_command_for_tests(db: DatabaseSync, operation: object, now
   }));
   assert.equal(receipt.kind, "receipt");
   return z.looseObject({}).parse(JSON.parse(receipt.json).result);
+}
+
+for (const close of ["withdraw_text", "finish_text"] as const) {
+  test(`inspect reports only the current Session input failure before ${close}`, (t) => {
+    const { home, data } = create_sandbox_for_tests(t);
+    const path = join(data, "session-failure.sqlite");
+    using db = new DatabaseSync(path);
+    db.exec(schema);
+    const now = Date.now();
+    const session_ref = z.uuid().parse(post_session_command_for_tests(db, { kind: "create", args: { name: "Synthetic" } }, now).session_ref);
+    const scope_ref = z.uuid().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
+    function execute<R>(op: { mode: "read" | "write"; run(db: DatabaseSync, args: unknown): R }, args: unknown) {
+      return run_transaction(db, op.mode, 1, undefined, () => op.run(db, args));
+    }
+    const inputs = [1, 2].map(index => {
+      const receipt = execute(database_operations.record_inbound_event, { received_at: now + index,
+        authorization: { scope_ref, source: "http", principal: api_principal }, event: { kind: "user_message",
+          source_event_id: randomUUID(), payload_json: JSON.stringify({ text: `${private_text}-${index}` }) } });
+      assert.equal(receipt.kind, "accepted");
+      return receipt.event_ref;
+    });
+    const [first, second] = z.tuple([z.uuid(), z.uuid()]).parse(inputs);
+    const claim = execute(database_operations.claim_scope_work, { scope_ref, lease_owner: randomUUID(), lease_ms: 60_000 });
+    assert.ok(claim);
+    const { run_ref, scope, claim_generation } = claim;
+    const work = { run_ref, scope, claim_generation };
+    const core = { api_enabled: true, telegram: null, core_instance: randomUUID() };
+    const model = "synthetic";
+    const prepare = () => execute(database_operations.prepare_run_step, { claim, model: { provider: "anthropic", model,
+      access: execute(session_operations.get_session_access, { ...core, work }) } });
+    let step = prepare();
+    assert.equal(step.kind, "model");
+    assert.equal(step.input.active_input_ref, first);
+    assert.deepEqual(step.input.visible_input_refs, inputs);
+
+    if (close === "finish_text") {
+      const unknown = { kind: "unknown", reason: private_text };
+      const response_json = JSON.stringify({ model, role: "assistant", type: "message", id: randomUUID(),
+        usage: { input_tokens: 5, output_tokens: 8 }, stop_reason: "tool_use", content: [
+          { type: "tool_use", id: "save", name: "record_evidence", input: { kind: "evidence", content: {
+            claim: private_text, sources: [{ kind: "current_input" }], event_time: unknown, published_time: unknown,
+            acquired_time: unknown, market: { kind: "not_applicable", reason: private_text },
+            verification: { kind: "unverified", limitations: private_text }, assessments: [], dependents: [],
+          } } },
+        ] });
+      const batch = execute(database_operations.record_model_reply, { claim, model_call_ref: step.model_call_ref,
+        reply: { response_json, tools: parse_session_reply(response_json).tools } });
+      const call = batch?.tools[0];
+      assert.ok(call);
+      const tool = { ...core, request: { kind: "session_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
+        host: { ...work, core_instance: core.core_instance, input_ref: first, tool_call_ref: call.tool_call_ref,
+          model_call_ref: step.model_call_ref } } };
+      execute(session_operations.register_session_tool, tool);
+      assert.equal(execute(session_operations.commit_session_tool, tool).outcome.kind, "accepted");
+      assert.equal(execute(database_operations.record_step_completion, { claim, model_call_ref: step.model_call_ref }), "completed");
+      step = prepare();
+      assert.equal(step.kind, "model");
+    }
+    assert.equal(execute(database_operations.record_model_failure, { claim, model_call_ref: step.model_call_ref, status: "max_tokens" }), false);
+    const result = (event_ref: string) => execute(database_operations.get_client_result, { event_ref, scope_ref });
+    assert.equal(result(first)?.state, "failed");
+    assert.deepEqual(result(second), { state: "pending" });
+    assert.deepEqual({ ...db.prepare("SELECT status,error_json FROM agent_runs WHERE id=?").get(run_ref) },
+      { status: "queued", error_json: null });
+
+    const inspect = (kind: string, id: string, ...args: string[]) => {
+      const output = run_cli_for_tests(home, "inspect", kind, id, "--db", path, ...args);
+      assert.equal(output.status, 0, output.stderr);
+      assert.equal(output.stderr, "");
+      return JSON.parse(output.stdout);
+    };
+    const assert_input_reports = (event_ref: string, expected: object) => {
+      const run = inspect("run", run_ref);
+      const lookup = inspect("scope", scope_ref, "--event", event_ref);
+      for (const report of [run, lookup]) assert.partialDeepStrictEqual(report.run, { run_ref, status: "queued", error_kind: null });
+      const input = run.inputs.rows.find((row: { event_ref: string }) => row.event_ref === event_ref);
+      assert.partialDeepStrictEqual(input, { event_ref, ...expected });
+      assert.deepEqual(lookup.lookup.event, input);
+      return run;
+    };
+    const run = assert_input_reports(first, { outcome: "failed", failure_reason: "model_failure", semantic_status: "pending" });
+    assert.partialDeepStrictEqual(run.model_calls.rows.at(-1), { model_call_ref: step.model_call_ref, error_kind: "max_tokens" });
+    assert.partialDeepStrictEqual(run.inputs.rows[1], { event_ref: second, semantic_status: "pending", outcome: null, failure_reason: null });
+
+    if (close === "withdraw_text") {
+      const other_run = randomUUID(), other_step = randomUUID();
+      db.prepare(`INSERT INTO agent_runs (id,scope_id,status,created_at,finished_at) VALUES (?,?,'failed',?,?)`)
+        .run(other_run, scope_ref, now, now);
+      db.prepare(`INSERT INTO agent_steps (id,run_id,step_index,kind,status,tool_call_refs_json,schema_version,created_at,finished_at)
+        VALUES (?,?,0,'model','failed','[]',1,?,?)`).run(other_step, other_run, now, now);
+      const append = db.prepare(`INSERT INTO checkpoints (id,run_id,step_id,sequence,schema_version,state_json,created_at)
+        VALUES (?,?,?,(SELECT coalesce(max(sequence),0)+1 FROM checkpoints WHERE run_id=?),1,?,?)`);
+      append.run(randomUUID(), other_run, other_step, other_run, JSON.stringify({ kind: "session_input_failed",
+        input_ref: second, reason: "step_limit" }), now);
+      append.run(randomUUID(), run_ref, step.step_ref, run_ref, JSON.stringify({ kind: "failed", input_ref: second,
+        reason: "step_limit" }), now);
+      assert_input_reports(second, { semantic_status: "pending", outcome: null, failure_reason: null });
+      append.run(randomUUID(), run_ref, step.step_ref, run_ref, JSON.stringify({ kind: "session_input_failed",
+        input_ref: first, reason: private_text }), now);
+      assert_input_reports(first, { semantic_status: "pending", outcome: "failed", failure_reason: null });
+    }
+
+    const closed = post_session_command_for_tests(db, { kind: "command", session_ref,
+      command: { kind: close, input_ref: first } }, Date.now());
+    const [state, processing_kind] = close === "withdraw_text" ? ["withdrawn", "withdrawn_text"] : ["finished", "finished_text"];
+    assert.equal(closed.state, state);
+    assert.deepEqual(result(first), { state: "no_reply" });
+    assert.deepEqual(result(second), { state: "pending" });
+    assert_input_reports(first, { semantic_status: "processed", processing_kind, outcome: "no_reply",
+      no_reply_reason: "no_action_required", failure_reason: null });
+  });
 }
 
 test("inspect watch reports persisted evidence follow-ups only for their dependent Watches", (t) => {

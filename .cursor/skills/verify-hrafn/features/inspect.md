@@ -9,7 +9,7 @@
 - 用 `--execution` 查看提交和核对 Job、订单提交记录、订单和成交的脱敏计数。
 - 按时间、事件 ID 或请求 ID 查找同一 ConversationScope 内的 Run。
 - 查看 Run 保存的模型请求结构、工具调用、`no_reply` 原因和 Outbox 结果。
-- 查看 Session 命令保存的 `replayed` 结果。
+- 查看 Session 当前的输入级失败和命令保存的 `replayed` 结果。
 - 查看 Watch 的注册状态、触发证据，以及触发和证据更正提醒的 Outbox 状态。
 
 ## How to get to it (user POV)
@@ -35,7 +35,7 @@ pnpm --silent hrafn inspect watch <watch_ref> --db <path> [--limit <n>]
 
 - **读取活跃库。** 运行 `verify`。它在独立 core 活跃的 WAL 上读取 General。退出 0，恰有 1 条 `pending` Inbox 和 1 条 `queued` Job，AgentRun 与 Outbox 都为空。结果省略正文、输入引用和 scope 引用。
 
-- **检查详情和快照边界。** 运行 `mise exec -- .cursor/skills/verify-hrafn/verify inspect`。[CLI 测试](../../../../tests/cli/inspect.test.ts)用合成库核对 Run 归属、逐次模型请求、工具结果、Watch 证据、Outbox 回执、脱敏及限额。测试核对已提交记录可见、未提交记录不可见、数据库和两份 WAL sidecar 的内容及时间戳不变。缺失库退出 3，未知版本退出 6，无法安全取快照退出 4。
+- **检查详情和快照边界。** 运行 `mise exec -- .cursor/skills/verify-hrafn/verify inspect`。[CLI 测试](../../../../tests/cli/inspect.test.ts)用合成库核对 Run 归属、逐次模型请求、工具结果、Watch 证据、Outbox 回执、脱敏及限额。双输入用例核对 `max_tokens` 后的输入级失败、错误关联过滤、撤回和结束后的结果，以及原文脱敏。快照用例核对已提交记录可见、未提交记录不可见、数据库和两份 WAL sidecar 的内容及时间戳不变。缺失库退出 3，未知版本退出 6，无法安全取快照退出 4。
 
 - **核对执行计数。** 运行默认 `verify` 或 `verify simulated-execution`。两者都检查活跃 core 的空库，并回放两个 [执行统计测试](../../../../tests/cli/inspect-execution.test.ts)。回放核对两个 Session scope、General 和全库的计数，检查已提交 WAL、未提交行、源文件不变和脱敏错误。见[模拟执行专项](simulated-execution.md#运行专项)。
 
@@ -44,6 +44,10 @@ pnpm --silent hrafn inspect watch <watch_ref> --db <path> [--limit <n>]
 `--scope` 接收库中的 ConversationScope ID。缺失库保持缺失。成交计数来自已存储的 Fill 行。
 
 `model_call_recorded` 表示已保存模型请求。运行中或丢失响应的请求可能无法判断服务商是否收到。Outbox 的 `api_available` 表示 HTTP 结果可取。`response_lost` 表示外部投递结果未知。
+
+用 `inspect run` 或 `inspect scope --event` 查看输入结果。仍为 `pending` 的 Session 输入如果有同一 Run 中对应的失败 Checkpoint，`outcome` 为 `failed`。`failure_reason` 仅显示 `step_limit`、`model_failure` 或 `model_unavailable`，其他值显示 `null`。`max_tokens` 出现在对应模型调用的 `error_kind`，其输入级原因是 `model_failure`。
+
+同一 Run 中其他待处理输入的 `outcome` 仍为 `null`。Run 可保持 `queued`，其 `error_kind` 为 `null`。撤回或结束输入后，`processing_kind` 分别显示 `withdrawn_text` 或 `finished_text`，`outcome` 为 `no_reply`，`failure_reason` 为 `null`。
 
 合成 Mark 回放成功后，用 `inspect scope <id> --db <path> --event <event_ref>` 查看保存的命令结果。`lookup.event.outcome` 为 `replayed`，输出仅包含诊断字段，省略回放快照和回复正文。
 

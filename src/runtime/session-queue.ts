@@ -14,8 +14,9 @@ export function is_session_batch_revoked(db: DatabaseSync, run: string, model_ca
 export const failed_session_input_ref = `CASE WHEN json_extract(f.state_json,'$.kind')='session_input_failed'
   THEN json_extract(f.state_json,'$.input_ref') END`;
 
-export const failed_session_input = `EXISTS (SELECT 1 FROM checkpoints f WHERE f.run_id=e.run_id
-  AND ${failed_session_input_ref}=e.id)`;
+export const failed_session_input_match = `f.run_id=e.run_id AND ${failed_session_input_ref}=e.id`;
+
+export const failed_session_input = `EXISTS (SELECT 1 FROM checkpoints f WHERE ${failed_session_input_match})`;
 
 export function list_session_candidates(db: DatabaseSync, scope_ref: string, run_ref: string, previous: string | null) {
   // While the active input is pending, earlier text that regains access must stay outside this Run.

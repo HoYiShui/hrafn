@@ -1,4 +1,5 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
+import { failed_session_input_match } from "../runtime/session-queue.js";
 import {
   input_kinds, json_limit_bytes, limit_rows, project_model_request, project_tool_call, read_count, read_elapsed_ms, read_json, read_label,
   read_object, read_ref, record_kinds, select_json, type DiagnosticRow,
@@ -15,7 +16,12 @@ const joined_run = `LEFT JOIN main.agent_runs r ON r.id=e.run_id AND r.scope_id=
 const input_columns = `e.id, e.source, e.kind, e.seq, e.semantic_status, e.received_at, e.incorporated_at, e.processed_at,
   e.resolved_at, e.run_id, r.id linked_run_id,
   e.processing_json->>'$.kind' processing_kind, e.processing_json->>'$.outcome.kind' outcome,
-  e.processing_json->>'$.outcome.reason' no_reply_reason, e.processing_json->>'$.result.state' command_state`;
+  e.processing_json->>'$.outcome.reason' no_reply_reason, e.processing_json->>'$.result.state' command_state,
+  CASE WHEN e.semantic_status='pending' AND r.id IS NOT NULL AND EXISTS (
+    SELECT 1 FROM main.conversation_scopes c WHERE c.id=e.scope_id AND c.kind='session') THEN (
+    SELECT coalesce(f.state_json->>'$.reason', '') FROM main.checkpoints f
+    WHERE ${failed_session_input_match} ORDER BY f.sequence DESC LIMIT 1
+  ) END input_failure_reason`;
 const run_event_columns = `v.id, v.run_id, v.kind, v.sequence, v.created_at`;
 const watch_follow_ups = `e.scope_id=w.scope_id AND e.source='core:follow' AND e.kind='watch'`;
 const watch_events = `${watch_follow_ups}
@@ -46,7 +52,7 @@ function project_run(row: DiagnosticRow) {
 
 function project_input(row: DiagnosticRow) {
   const outcome = row.processing_kind === "session_command" && row.command_state === "replayed" ? "replayed"
-    : read_label(row.outcome, ["reply", "no_reply"]);
+    : read_label(row.outcome, ["reply", "no_reply"]) ?? (row.input_failure_reason !== null ? "failed" : null);
   return {
     event_ref: read_ref(row.id),
     kind: read_label(row.kind, input_kinds),
@@ -63,6 +69,7 @@ function project_input(row: DiagnosticRow) {
     processing_kind: read_label(row.processing_kind, ["general", "session", "session_command", "telegram_command",
       "inapplicable", "finished_text", "withdrawn_text"]),
     outcome,
+    failure_reason: outcome === "failed" ? read_label(row.input_failure_reason, ["step_limit", "model_failure", "model_unavailable"]) : null,
     no_reply_reason: outcome === "no_reply" ? read_label(row.no_reply_reason, ["no_action_required", "already_addressed"]) : null,
   };
 }
