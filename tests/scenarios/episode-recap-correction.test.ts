@@ -47,25 +47,28 @@ function setup_for_tests(t: TestContext) {
     const core = { core_instance: randomUUID(), api_enabled: true, telegram: null };
     const work = { scope: claim.scope, run_ref: claim.run_ref, claim_generation: claim.claim_generation };
     const model = "synthetic-attribution";
-    const access = run(session_operations.get_session_access, { ...core, work });
-    const step = run(ops.prepare_run_step, { claim, model: { provider: "anthropic", model, access } });
-    assert.equal(step.kind, "model");
-    const response_json = JSON.stringify({ id: randomUUID(), type: "message", role: "assistant", model, stop_reason: "tool_use",
-      usage: { input_tokens: 10, output_tokens: 10 }, content: [
-        { type: "tool_use", id: "attribute", name: "record_fact_attribution", input: args },
-        { type: "tool_use", id: "finish", name: "record_input_processing", input: { kind: "done", basis: "归属已记录",
-          outcome: { kind: "reply", reply: { content: "归属已记录。" } } } },
-      ] });
-    const model_call_ref = step.model_call_ref;
-    const batch = run(ops.record_model_reply, { claim, model_call_ref, reply: { response_json, tools: parse_session_reply(response_json).tools } });
-    assert.equal(batch?.tools.length, 2);
-    for (const call of batch.tools) {
+    // A correction can invalidate the recap in the first model input. Reply from a fresh input after committing it.
+    for (const tool of [
+      { type: "tool_use", id: "attribute", name: "record_fact_attribution", input: args },
+      { type: "tool_use", id: "finish", name: "record_input_processing", input: { kind: "done", basis: "归属已记录",
+        outcome: { kind: "reply", reply: { content: "归属已记录。" } } } },
+    ]) {
+      const access = run(session_operations.get_session_access, { ...core, work });
+      const step = run(ops.prepare_run_step, { claim, model: { provider: "anthropic", model, access } });
+      assert.equal(step.kind, "model");
+      const response_json = JSON.stringify({ id: randomUUID(), type: "message", role: "assistant", model, stop_reason: "tool_use",
+        usage: { input_tokens: 10, output_tokens: 10 }, content: [tool] });
+      const model_call_ref = step.model_call_ref;
+      const batch = run(ops.record_model_reply, { claim, model_call_ref, reply: { response_json, tools: parse_session_reply(response_json).tools } });
+      assert.equal(batch?.tools.length, 1);
+      const call = batch.tools[0]!;
       const request = session_request.parse({ kind: "session_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
         host: { ...work, core_instance: core.core_instance, input_ref: event.event_ref, tool_call_ref: call.tool_call_ref, model_call_ref } });
       run(session_operations.register_session_tool, { ...core, request });
-      assert.equal(run(session_operations.commit_session_tool, { ...core, request }).outcome.kind, "accepted");
+      const response = run(session_operations.commit_session_tool, { ...core, request });
+      assert.equal(response.outcome.kind, "accepted", JSON.stringify({ tool: call.tool_name, response }));
+      assert.equal(run(ops.record_step_completion, { claim, model_call_ref }), "completed");
     }
-    assert.equal(run(ops.record_step_completion, { claim, model_call_ref }), "completed");
     assert.equal(run(ops.finalize_run_if_idle, claim), "succeeded");
     const after = get_fact(kind);
     assert.equal(after.revision, before.revision + 1);

@@ -6,6 +6,7 @@ import { episode_evidence_source, history_episode, history_episode_closure, hist
   history_fill, history_order, max_episode_participation_refs } from "../contracts/session-history.js";
 import { get_read_grant_revision } from "../trading/account-read.js";
 import { has_demo_account } from "../trading/bindings.js";
+import { get_current_recap_evidence } from "./recap-evidence.js";
 
 type Row = Record<string, SQLOutputValue>;
 
@@ -218,7 +219,8 @@ const recap_product = z.object({ kind: z.literal("recap"), episode_refs: z.array
 const recap_source = z.object({ session_id: z.uuid().nullable(), account_id: z.string().nullable(),
   binding_ref: z.uuid().nullable(), generation: z.int().positive().nullable(), binding_generation: z.int().positive().nullable(),
   read_grant_revision: z.int().nonnegative().nullable(), dependencies: z.string().nullable(),
-  trade: z.literal([0, 1]), superseded: z.literal([0, 1]), matching_fill: z.literal([0, 1]), matching_scope: z.literal([0, 1]) });
+  episode_ref: z.uuid().nullable(), native_participation: z.literal([0, 1]),
+  trade: z.literal([0, 1]), superseded: z.literal([0, 1]), matching_scope: z.literal([0, 1]) });
 
 function can_read_recap_body(db: DatabaseSync, session: string, record_ref: string, grants: string,
   { episode_refs, sources }: z.output<typeof recap_product>) {
@@ -232,10 +234,8 @@ function can_read_recap_body(db: DatabaseSync, session: string, record_ref: stri
       (json_type(r.content_json,'$.quantity') IS NOT NULL OR json_type(r.content_json,'$.price') IS NOT NULL
         OR json_type(r.content_json,'$.fill_ref') IS NOT NULL OR json_type(r.content_json,'$.order_ref') IS NOT NULL) trade,
       EXISTS (SELECT 1 FROM context_records successor WHERE successor.supersedes_id=r.id) superseded,
-      (r.source<>'episode:participation' OR r.content_json->>'fill_ref' IS NULL OR EXISTS (
-        SELECT 1 FROM fills f JOIN account_bindings b ON b.account_id=f.account_id AND b.session_id=f.origin_session_id
-        WHERE f.id=r.content_json->>'fill_ref' AND b.session_id=r.session_id AND b.id=r.scope_json->>'binding_ref'
-          AND f.episode_id=r.scope_json->>'episode_ref' AND f.attribution_record_id=r.id)) matching_fill,
+      r.scope_json->>'episode_ref' episode_ref,
+      (r.source='episode:participation' AND r.content_json->>'fill_ref' IS NOT NULL) native_participation,
       (r.scope_json->>'scope_ref' IS NULL OR EXISTS (SELECT 1 FROM conversation_scopes c WHERE c.kind='session'
           AND c.id=r.scope_json->>'scope_ref' AND c.session_id=r.session_id)) matching_scope
     FROM context_records r WHERE r.id=? AND r.revision=?`);
@@ -245,6 +245,10 @@ function can_read_recap_body(db: DatabaseSync, session: string, record_ref: stri
     .all(session, JSON.stringify(episode_refs)).map(row => source_version.extend({ episode_ref: z.uuid() }).parse(row));
   const pending = [...sources, ...anchors];
   const seen = new Map<string, number>();
+  const verified_episodes = new Set<string>();
+  const episode_sources = db.prepare(`SELECT s.value->>'record_ref' record_ref,s.value->>'revision' revision
+    FROM json_each(?) s JOIN context_records r ON r.id=s.value->>'record_ref'
+    WHERE r.scope_json->>'episode_ref'=?`);
   let account_scoped = false;
   let grant_attested = false;
   for (const { record_ref, revision } of pending) {
@@ -257,8 +261,19 @@ function can_read_recap_body(db: DatabaseSync, session: string, record_ref: stri
     if (!found.success) return false;
     seen.set(record_ref, revision);
     const source = found.data;
-    if (source.superseded || !source.matching_fill || !source.matching_scope
+    if (source.superseded || !source.matching_scope
       || (source.session_id !== session && (source.session_id !== null || source.account_id === null))) return false;
+    if (source.native_participation) {
+      const episode_ref = source.episode_ref;
+      if (!episode_ref || !episode_refs.includes(episode_ref)) return false;
+      if (!verified_episodes.has(episode_ref)) {
+        // Read the frozen product sources through the same current-fact proof used at commit.
+        // Anchors and dependencies must not silently complete an incomplete product source set.
+        const frozen = episode_sources.all(JSON.stringify(sources), episode_ref).map(row => source_version.parse(row));
+        if (!get_current_recap_evidence(db, { session_ref: session, episode_ref, sources: frozen })) return false;
+        verified_episodes.add(episode_ref);
+      }
+    }
     const { binding_ref, generation, binding_generation, read_grant_revision } = source;
     if (source.account_id !== null || binding_ref !== null || generation !== null || binding_generation !== null
       || read_grant_revision !== null || source.trade) {
