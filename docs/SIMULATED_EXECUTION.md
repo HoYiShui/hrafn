@@ -25,9 +25,15 @@ mise exec -- pnpm --silent hrafn session "$SESSION_REF" --limit 50
 
 第一条刷新当前绑定的持仓和挂单。重启时，`core_ready` 只表示服务已启动，已有绑定的首份快照可能还在路上。展示新订单前，确认 `account.status` 为 `current`，账户、`binding_ref` 和 `generation` 与当前绑定一致，且 `account.source` 带有原始引用和修订号。比例减仓也要用这份来源。
 
-若展示时缺少原始账户依据，事后刷新不能让该项获得发送资格。出现 `missing_original_account_observation` 时，先刷新并核实依据，再生成新展示，请用户重新确认。旧批准不会补发。可用[重启场景](../tests/scenarios/execution.test.ts)复跑首份快照延迟的情况。
+如果会话通知显示 `blocked` 和 `not_submitted`，可将 `VIEW_REF` 设为原展示的标识，查当时封存的下单依据。
 
-第二条读取该会话的通知。将返回的 `next_cursor` 传给 `--cursor` 直至为空。明确拒单不会形成成交，人工复核记录在恢复后仍可查。
+```sh
+mise exec -- pnpm --silent hrafn session "$SESSION_REF" --view "$VIEW_REF"
+```
+
+按 `item_ref` 在 `calculation_basis.items` 中找到对应项。若模拟下单项的 `account_observation` 为空，表示展示时缺少账户依据。内部记录的原因为 `missing_original_account_observation`。事后刷新不会补发旧批准。先刷新并核实账户，再生成新展示，请用户重新确认。可用[重启场景](../tests/scenarios/execution.test.ts)复跑首份快照延迟的情况。
+
+读取会话通知时，将 `session --limit` 返回的 `next_cursor` 传给 `--cursor` 直至为空。明确拒单不会形成成交，人工复核记录在恢复后仍可查。
 
 ## 观察同一个隔离库
 

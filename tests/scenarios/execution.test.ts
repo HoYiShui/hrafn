@@ -171,6 +171,12 @@ test("a late first account reply cannot authorize an order displayed before the 
   const result = await session.send(early.approve);
   assert.equal(result.state, "approved");
   const [early_ref] = z.tuple([z.uuid()]).parse(result.item_refs);
+  const { args } = z.object({ args: z.object({ view_ref: z.uuid() }) }).parse(early.approve);
+  const view = await f.cli(["session", early.session_ref, "--view", args.view_ref]);
+  assert.equal(view.status, 0, view.stderr);
+  assert.partialDeepStrictEqual(JSON.parse(view.stdout), {
+    view_ref: args.view_ref, calculation_basis: { items: [{ item_ref: early_ref, account_observation: null }] },
+  });
   using db = new DatabaseSync(f.db, { readOnly: true, timeout: 1000 });
   const item = db.prepare("SELECT status,execution_json FROM proposal_items WHERE id=?");
   await wait_for_for_tests(() => item.get(early_ref)?.status === "failed");
