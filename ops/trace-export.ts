@@ -240,7 +240,7 @@ export async function export_trace(args: string[]) {
 
   const staged = join(temporary.path, "trace.json");
   {
-    using db = open_validated_snapshot(snapshot);
+    using db = open_validated_snapshot(snapshot, "preserve");
     db.exec("PRAGMA query_only = ON; BEGIN");
     if (!db.prepare("SELECT 1 FROM trading_sessions WHERE id = ?").get(session)) throw new TraceDenial();
     const records = list_trace_records(db, session);

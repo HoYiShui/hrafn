@@ -2,6 +2,8 @@
 
 `trace-export.ts` 从已有的独立 SQLite 备份导出单个 TradingSession 的 Trace 摘要，供本机授权评审。SQLite 恢复使用受保护的完整备份，操作见 [本机备份与恢复](README.md)。Trace 摘要不具备恢复或重放交易的能力。
 
+导出支持当前结构和[备份手册](README.md)列出的两种旧版结构。授权摘要必须对应原备份的确切字节。导出在私有副本上读取旧结构，不升级数据库。未知结构会被拒绝。
+
 ## 授权和运行
 
 1. 由有权读取备份的本机操作员确认本次导出的 Session。使用 `shasum -a 256 "$backup_db"` 计算已有备份的 SHA-256。使用 [`sqlite-recovery.ts backup`](README.md) 生成的独立备份，确保执行时原文件保持静止。
