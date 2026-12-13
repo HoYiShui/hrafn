@@ -9,6 +9,8 @@ import { read_grant_revision } from "../contracts/account-read.js";
 import { define_operation } from "../store/db-operation.js";
 import { get_read_grant_revision } from "../trading/account-read.js";
 import { binding_identity, has_demo_account, type BindingIdentity } from "../trading/bindings.js";
+import { review_synthetic_positions } from "../trading/synthetic-execution-facts.js";
+import { record_position_review } from "./position-review.js";
 
 const account_scope = binding_identity.extend({ exchange: z.enum(["backpack", "hyperliquid"]), network: z.string(),
   external_account_id: z.string(), credential_config_ref: z.string(), read_authorization_json: z.string(),
@@ -47,8 +49,17 @@ function record(db: DatabaseSync, session_ref: string, account: (BindingIdentity
 }
 
 const stored = z.object({ record_ref: z.uuid(), revision: z.int(), content_json: z.string(), source_revision: z.string().nullable(),
-  binding_ref: z.uuid(), read_grant_revision: read_grant_revision.nullable() });
+  session_ref: z.uuid().nullable(), binding_ref: z.uuid(), generation: z.int().positive().nullable(),
+  read_grant_revision: read_grant_revision.nullable() });
 const content = z.strictObject({ data: account_observation, conflict: z.boolean() });
+
+function get_review_snapshot(record_ref: string, clock: string | null, { data, conflict }: z.infer<typeof content>, now: number) {
+  const { source_time_us, observed_at_ms, positions, additional } = data;
+  if (!clock || clock !== source_time_us || conflict || positions.kind !== "known" || additional?.kind === "positionQuery"
+    || get_freshness(clock, observed_at_ms, now) !== "current") return;
+  return { record_ref, time_us: BigInt(clock), positions: positions.value };
+}
+
 function primary(data: Observation) {
   return JSON.stringify([data.balances, data.positions, data.margin, data.reported]);
 }
@@ -68,7 +79,8 @@ function get_simulated_account_facts(db: DatabaseSync, account: AccountScope) {
   if (!row.success) return unavailable("not_observed");
   const { record_ref, revision, observed_at_ms, content_json } = row.data;
   const source_time_us = String(BigInt(observed_at_ms) * 1000n);
-  const status = get_freshness(source_time_us, observed_at_ms, Date.now());
+  const now = Date.now();
+  const status = get_freshness(source_time_us, observed_at_ms, now);
   const data = simulated_content.safeParse(JSON.parse(content_json));
   if (!data.success) return unavailable("incomplete_account_observation");
   const not_reported = missing("not_reported");
@@ -82,7 +94,9 @@ function get_simulated_account_facts(db: DatabaseSync, account: AccountScope) {
     reducible: current ? known(reducible) : missing(status),
     open_orders: current ? (open_orders ? known(open_orders.map(order => ({ ...order, price: not_reported }))) : not_reported)
       : missing(status) });
-  return facts.success ? facts.data : unavailable("incomplete_account_observation");
+  if (!facts.success) return unavailable("incomplete_account_observation");
+  if (current) review_synthetic_positions(db, { scope: account, record_ref, now, simulator: true });
+  return facts.data;
 }
 
 function get_account_facts(db: DatabaseSync, account: AccountScope, request: FactRequest["account"]) {
@@ -92,9 +106,11 @@ function get_account_facts(db: DatabaseSync, account: AccountScope, request: Fac
   if (grant_revision === undefined) return unavailable("no_read_authorization");
   if (request.kind === "unavailable") return unavailable(request.reason);
   const { account_ref, session_ref, exchange, network, binding_ref, generation } = account;
+  const now = Date.now();
   const name = `${exchange}:${network}:account`;
-  const latest = db.prepare(`SELECT id record_ref,revision,content_json,source_revision,
-    json_extract(scope_json,'$.binding_ref') binding_ref,json_extract(scope_json,'$.read_grant_revision') read_grant_revision
+  const latest = db.prepare(`SELECT id record_ref,revision,content_json,source_revision,session_id session_ref,
+    json_extract(scope_json,'$.binding_ref') binding_ref,json_extract(scope_json,'$.generation') generation,
+    json_extract(scope_json,'$.read_grant_revision') read_grant_revision
     FROM context_records WHERE account_id=? AND kind='observation' AND source=?
     AND (?=0 OR source_revision IS NOT NULL) ORDER BY rowid DESC LIMIT 1`);
   const last = stored.optional().parse(latest.get(account_ref, name, 0));
@@ -103,7 +119,7 @@ function get_account_facts(db: DatabaseSync, account: AccountScope, request: Fac
   let source = previous && source_version.parse({ record_ref: previous.record_ref, revision: previous.revision });
   if (request.kind === "observed") {
     const data = request.data;
-    const clock = get_freshness(data.source_time_us, data.observed_at_ms, Date.now()) === "unknown" ? null : data.source_time_us;
+    const clock = get_freshness(data.source_time_us, data.observed_at_ms, now) === "unknown" ? null : data.source_time_us;
     const watermark = stored.optional().parse(latest.get(account_ref, name, 1));
     let conflict = false, append = true;
     if (clock && watermark?.source_revision && clock <= watermark.source_revision) {
@@ -114,14 +130,18 @@ function get_account_facts(db: DatabaseSync, account: AccountScope, request: Fac
       append = conflict;
     }
     if (append) {
+      const before = sample && previous?.session_ref === session_ref && previous.generation === generation
+        ? get_review_snapshot(previous.record_ref, previous.source_revision, sample, now) : undefined;
       sample = { data, conflict };
       source = record(db, session_ref, { ...account, read_grant_revision: grant_revision }, name, clock, data.observed_at_ms, sample);
+      const after = get_review_snapshot(source.record_ref, clock, sample, now);
+      if (before && after) record_position_review(db, { scope: account, previous: before, current: after, now });
     }
   }
   if (!sample || !source) return unavailable("not_observed");
   const { data, conflict } = sample;
   const { observed_at_ms, source_time_us } = data;
-  const status = conflict ? "unknown" : get_freshness(source_time_us, observed_at_ms, Date.now());
+  const status = conflict ? "unknown" : get_freshness(source_time_us, observed_at_ms, now);
   const reason = conflict ? "source_conflict" : !source_time_us ? "missing_source_time" : status === "unknown" ? "invalid_time" : status;
   const current = status === "current";
   return account_facts.parse({ account_ref, binding_ref, generation, exchange, network, observed_at_ms, source_time_us,
