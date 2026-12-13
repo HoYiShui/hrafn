@@ -45,7 +45,7 @@ mise exec -- pnpm --silent hrafn session "$sid" |
   jq '.follow_up[] | select(.event.kind == "market_observation") | {input_ref,message_ref,text,delivery,event}'
 ```
 
-分页时用 `--limit 50` 并按[分页步骤](#分页读取长会话)接续，每页都可用同一个 `jq` 筛选。`delivery: sent` 表示提醒已发布到 API。`event.checks` 是这次模型评估的行情检查，同批检查对应一条回复。无回复或尚未发布时没有提醒条目。每次读取都会重新核对 Watch 是否仍适用，以及模型使用的账户事实和来源是否仍可读。取消同批 Watch 可使原混合回复从历史中消失。普通文本的回复继续按[原请求查询](SESSION_CONVERSATION.md#看结果决定下一步)，Telegram 行情提醒在原 Topic 查看。
+分页时用 `--limit 50` 并按[分页步骤](#分页读取长会话)接续，每页都可用同一个 `jq` 筛选。`delivery: sent` 表示提醒已发布到 API。`event.checks` 是这次模型评估的行情检查，同批检查对应一条回复。无回复或尚未发布时没有提醒条目。每次读取都会重新核对 Watch 是否仍适用，以及模型使用的账户事实和来源是否仍可读。取消同批 Watch 或撤销账户读取授权后，引用失效检查或事实的回复会从后续读取中消失。普通文本的回复继续按[原请求查询](SESSION_CONVERSATION.md#看结果决定下一步)，Telegram 行情提醒在原 Topic 查看。
 
 ## 在 Topic 操作
 
@@ -88,7 +88,9 @@ fi
 
 先处理当前页。若 `next_cursor` 为 `null`，读取已结束。否则保存当前页与游标，继续用同一个 Session 引用请求下一页。请求失败时，可以用原游标重试同一页。`--limit` 接受 1 至 100，是一页所有集合的记录数上限。CLI 的 1 MiB 字节限制可能让页面提前结束。
 
-分页响应保留 `versions`、`bindings`、`events`、`watches`、`context.records`、`context.links`、`follow_up`、`episodes`、`orders` 和 `fills`。有执行通知的页面还会返回 `execution_notifications`。轮次回顾和归属依据在 `context.records` 中。每个集合按原顺序追加到结果中。所有页面都包含 Session 和系统信息。首请求确定各集合的读取上界。后续提交的记录从新一轮读取开始可见。每页独立读取当时已提交的内容，所以状态、系统信息及旧证据的 `successor_ref` 可能变化。省略 `--cursor` 开始新一轮，获取新追加的更正和来源。游标绑定原 Session。core 使用原数据库和同一 API 凭据重启后，仍可接续。恢复备份、替换数据库或轮换 API 凭据后，请从第一页重新读取。
+分页响应保留 `versions`、`bindings`、`events`、`watches`、`context.records`、`context.links`、`follow_up`、`episodes`、`orders` 和 `fills`。有执行通知的页面还会返回 `execution_notifications`。轮次回顾和归属依据在 `context.records` 中。每个集合按原顺序追加到结果中。所有页面都包含 Session 和系统信息。首请求确定各集合的读取上界。每页独立读取当时已提交的内容，所以状态、系统信息及旧证据的 `successor_ref` 可能变化。游标绑定原 Session。core 使用原数据库和同一 API 凭据重启后，仍可接续。恢复备份、替换数据库或轮换 API 凭据后，请从第一页重新读取。
+
+首请求也确定 `follow_up` 的发布上界，条目仍按输入顺序返回。即使行情输入已经在读取上界内，首请求之后才发布的回复也只在新一轮读取中出现。已发布的行情回复仍受每页的 Watch 和授权检查约束。旧游标可以继续使用，沿用原输入上界，同一轮内可能看到晚发布的行情回复。省略 `--cursor` 开始新一轮，获取新发布的回复及新追加的记录。
 
 `GET /v1/sessions/<session_ref>` 和 `hrafn session <session_ref>` 在 `execution_notifications` 中返回 HTTP Session 的模拟执行通知。`message_ref` 标识原 Outbox 消息，`item_ref` 标识已批准的提案项，核对通知还带有 `attempt_ref`。`acceptance` 表示截至该条通知的受理状态。成交量、余量和保护字段为 `null` 时，该条通知没有对应事实。
 

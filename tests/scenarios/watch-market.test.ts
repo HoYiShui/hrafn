@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
@@ -202,15 +202,14 @@ async function run_watch_dialogue_for_tests(t: TestContext, setting: "hyperliqui
   assert.equal(count("SELECT count(*) n FROM jobs WHERE kind='submit_order'"), 0);
 }
 
-test("HTTP Session history shows completed market Watch replies", { timeout: 30_000 }, async t => {
+async function create_http_watch_fixture_for_tests(t: TestContext, account_ref?: string) {
   const close = Math.floor(Date.now() / day) * day - day;
   t.mock.timers.enable({ apis: ["Date"], now: close - 20_000 });
   const f = await create_core_fixture_for_tests(t);
   const llm = await start_model_for_tests(t);
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
-  const account_ref = randomUUID();
   const config = parse_role_config("core", { ...tools, HRAFN_DB_PATH: f.db, HRAFN_MARKET: "hyperliquid",
-    HRAFN_HL_READ_REF: account_ref, HYPERLIQUID_ACCOUNT_ADDRESS: `0x${"ab".repeat(20)}`,
+    ...(account_ref && { HRAFN_HL_READ_REF: account_ref, HYPERLIQUID_ACCOUNT_ADDRESS: `0x${"ab".repeat(20)}` }),
     API_PORT: String(f.port), API_AUTH_TOKEN: f.token });
   assert.equal(config.kind, "ok");
   assert.equal(config.value.kind, "core");
@@ -237,20 +236,38 @@ test("HTTP Session history shows completed market Watch replies", { timeout: 30_
     assert.equal(res.status, 200, JSON.stringify(result));
     return result;
   }
+  const db = new DatabaseSync(f.db, { timeout: 1000 });
+  t.after(() => db.close());
+  function start_agent_for_tests() {
+    const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, ...llm.env, HRAFN_DB_PATH: f.db });
+    t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
+  }
   const create_for_tests = async (name: string) => z.uuid().parse((await post_for_tests("/v1/sessions", { name })).session_ref);
+  return { close, f, llm, db, start_agent_for_tests, post_for_tests, create_for_tests };
+}
+
+const http_follow_up = z.looseObject({ input_ref: z.uuid(), seq: z.int(), message_ref: z.uuid(), text: z.string(), delivery: z.string(),
+  event: z.looseObject({ kind: z.string() }) });
+const http_history = z.object({ follow_up: z.array(http_follow_up), next_cursor: z.string().nullable().optional() });
+
+test("HTTP Session history shows completed market Watch replies", { timeout: 30_000 }, async t => {
+  const account_ref = randomUUID();
+  const { close, f, llm, db, start_agent_for_tests, post_for_tests, create_for_tests } = await create_http_watch_fixture_for_tests(t, account_ref);
   const session_ref = await create_for_tests("Synthetic HTTP Watch");
   const other_ref = await create_for_tests("Other HTTP Session");
   const path = `/v1/sessions/${session_ref}`;
   const other_path = `/v1/sessions/${other_ref}`;
   const command_for_tests = (body: object) => post_for_tests(path, body);
   const approve_for_tests = (draft: Record<string, unknown>) => command_for_tests(z.looseObject({}).parse(draft.approve));
-  const follow_up = z.object({ input_ref: z.uuid(), message_ref: z.uuid(), text: z.string(), delivery: z.string(),
-    event: z.looseObject({ kind: z.string() }) });
-  const history = z.object({ follow_up: z.array(follow_up), next_cursor: z.string().nullable().optional() });
   async function read_for_tests(url = path) {
     const response = await f.api(url);
     assert.equal(response.status, 200);
-    return history.parse(await response.json());
+    return http_history.parse(await response.json());
+  }
+  async function read_cli_for_tests(cursor?: string) {
+    const cli = await f.cli(["session", session_ref, "--limit", "100", ...(cursor ? ["--cursor", cursor] : [])]);
+    assert.equal(cli.status, 0, cli.stderr);
+    return http_history.parse(JSON.parse(cli.stdout));
   }
   const continue_for_tests = (cursor: string, limit: number) => `${path}?${new URLSearchParams({ limit: String(limit), cursor })}`;
   async function read_all_follow_up_for_tests() {
@@ -263,8 +280,6 @@ test("HTTP Session history shows completed market Watch replies", { timeout: 30_
     }
     return items;
   }
-  const db = new DatabaseSync(f.db, { timeout: 1000 });
-  t.after(() => db.close());
   const scope_ref = z.uuid().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
   const proposal = await command_for_tests({ kind: "system_version", content: { trading_logic: "Synthetic logic",
     entry_exit_conditions: "Synthetic conditions", position_management: "Synthetic management" } });
@@ -286,8 +301,7 @@ test("HTTP Session history shows completed market Watch replies", { timeout: 30_
     assert.equal(result.state, "cancelled");
   }
 
-  const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, ...llm.env, HRAFN_DB_PATH: f.db });
-  t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
+  start_agent_for_tests();
   const send_text = (step: Awaited<ReturnType<typeof llm.next>>, text: string) => step.send([{ type: "text", text }], "end_turn");
   const scope_query = `?scope=session:${session_ref}`;
   const ordinary = await f.api(`/v1/messages${scope_query}`, { method: "POST", id: "ordinary-watch-question",
@@ -369,6 +383,7 @@ test("HTTP Session history shows completed market Watch replies", { timeout: 30_
   assert.equal(delivery_for_tests(mixed_text)?.status, "sent");
   assert.deepEqual((await read_for_tests()).follow_up, []);
   assert.deepEqual((await read_for_tests(continue_for_tests(frozen, 100))).follow_up, []);
+  assert.deepEqual((await read_cli_for_tests(frozen)).follow_up, []);
 
   const grant_path = `/v1/accounts/${account_ref}/read-authorization`;
   const grant = await post_for_tests(grant_path, { action: "grant", expected_revision: 0, confirmed: true });
@@ -414,6 +429,7 @@ test("HTTP Session history shows completed market Watch replies", { timeout: 30_
   assert.equal(delivery_for_tests(private_text)?.status, "sent");
   assert.deepEqual((await read_for_tests()).follow_up, []);
   assert.deepEqual((await read_for_tests(continue_for_tests(before_revoke, 100))).follow_up, []);
+  assert.deepEqual((await read_cli_for_tests(before_revoke)).follow_up, []);
 
   t.mock.timers.setTime(close + 3 * hour + 11_000);
   const public_text = "Synthetic HTTP BTC close alert";
@@ -428,11 +444,90 @@ test("HTTP Session history shows completed market Watch replies", { timeout: 30_
   assert.equal(last[0]?.message_ref, public_ref);
   assert.match(last[1]?.text ?? "", /固定提醒.*模型分析暂停/);
   assert.deepEqual(await read_all_follow_up_for_tests(), last);
-  const cli = await f.cli(["session", session_ref, "--limit", "100"]);
-  assert.equal(cli.status, 0, cli.stderr);
-  assert.deepEqual(history.parse(JSON.parse(cli.stdout)).follow_up, last);
+  assert.deepEqual((await read_cli_for_tests()).follow_up, last);
   assert.deepEqual((await read_for_tests(continue_for_tests(before_revoke, 100))).follow_up, []);
   await assert_ordinary_reply_for_tests();
+});
+
+test("Session history keeps its first page's publication boundary", { timeout: 20_000 }, async t => {
+  const { close, f, llm, db, start_agent_for_tests, post_for_tests, create_for_tests } = await create_http_watch_fixture_for_tests(t);
+  const session_ref = await create_for_tests("Synthetic history publication window");
+  const path = `/v1/sessions/${session_ref}`;
+  const proposal = await post_for_tests(path, { kind: "system_version", content: { trading_logic: "Synthetic logic",
+    entry_exit_conditions: "Synthetic conditions", position_management: "Synthetic management" } });
+  const { version_ref } = await post_for_tests(path, z.looseObject({}).parse(proposal.approve));
+  const drafts = [
+    { purpose: "Synthetic market close", trigger: { kind: "candle_close", instrument: "BTC", interval: "1h" } },
+    { purpose: "Synthetic fixed review", condition: "Review the close", trigger: { kind: "review", due_at_ms: close + 12_000 } },
+  ];
+  for (const draft of drafts) {
+    const registered = await post_for_tests(path, { kind: "register_watch", args: { kind: "create", draft: {
+      ...draft, kind: "observation", system_version_ref: version_ref, scope: { kind: "session", session_ref },
+    } } });
+    assert.equal(registered.state, "registered");
+  }
+  const active_watches = db.prepare("SELECT count(*) n FROM watches WHERE session_id=? AND status='active'");
+  await wait_for_for_tests(() => active_watches.get(session_ref)?.n === 2);
+  start_agent_for_tests();
+  t.mock.timers.setTime(close + 11_000);
+  const delayed = await llm.next(0);
+
+  async function read_for_tests(limit: number, cursor?: string) {
+    const query = new URLSearchParams({ limit: String(limit), ...(cursor && { cursor }) });
+    const response = await f.api(`${path}?${query}`);
+    assert.equal(response.status, 200);
+    return http_history.loose().parse(await response.json());
+  }
+  async function assert_cli_page_for_tests(expected: Awaited<ReturnType<typeof read_for_tests>>, cursor?: string) {
+    const cli = await f.cli(["session", session_ref, "--limit", "100", ...(cursor ? ["--cursor", cursor] : [])]);
+    assert.equal(cli.status, 0, cli.stderr);
+    assert.deepEqual(JSON.parse(cli.stdout), expected);
+  }
+
+  const empty = await read_for_tests(1);
+  const empty_cursor = z.string().parse(empty.next_cursor);
+  assert.deepEqual((await read_for_tests(100, empty_cursor)).follow_up, []);
+  t.mock.timers.setTime(close + 13_000);
+  const fixed = db.prepare(`SELECT 1 FROM inbox_events e JOIN outbox_messages m ON m.dedupe_key='follow:'||e.id
+    JOIN conversation_scopes c ON c.id=e.scope_id WHERE c.session_id=? AND e.seq=7 AND m.status='sent'`);
+  await wait_for_for_tests(() => !!fixed.get(session_ref));
+  const cursor = z.string().parse((await read_for_tests(1)).next_cursor);
+  const before = await read_for_tests(100, cursor);
+  assert.deepEqual(before.follow_up.map(row => [row.seq, row.event.kind]), [[7, "observation"]]);
+  assert.match(before.follow_up[0]?.text ?? "", /固定提醒/);
+  const middle_cursor = z.string().parse((await read_for_tests(1, cursor)).next_cursor);
+
+  const raw_cursor = JSON.parse(Buffer.from(cursor.split(".")[0] ?? "", "base64url").toString("utf8"));
+  const legacy = z.object({ version: z.literal(1), session_ref: z.uuid(), through: z.looseObject({ follow_up: z.literal(7) }),
+    collection: z.string(), after: z.int() }).parse(raw_cursor);
+  const payload = Buffer.from(JSON.stringify(legacy)).toString("base64url");
+  const signature = createHmac("sha256", f.token).update("hrafn:session-history:").update(payload).digest("base64url");
+  const legacy_cursor = `${payload}.${signature}`;
+  assert.deepEqual((await read_for_tests(100, legacy_cursor)).follow_up, before.follow_up);
+  const legacy_middle = z.string().parse((await read_for_tests(1, legacy_cursor)).next_cursor);
+
+  delayed.send([{ type: "text", text: "Synthetic delayed BTC close reply" }], "end_turn");
+  const published = db.prepare(`SELECT 1 FROM inbox_events e JOIN outbox_messages m ON m.dedupe_key=?||e.id
+    JOIN conversation_scopes c ON c.id=e.scope_id WHERE c.session_id=? AND e.seq=6 AND m.status='sent'`);
+  await wait_for_for_tests(() => !!published.get(market_watch_reply, session_ref));
+  const after = await read_for_tests(100, cursor);
+  t.diagnostic(JSON.stringify({ same_cursor_before: before.follow_up.map(row => row.seq), same_cursor_after: after.follow_up.map(row => row.seq) }));
+  assert.deepEqual(after.follow_up, before.follow_up);
+  assert.deepEqual((await read_for_tests(100, middle_cursor)).follow_up, before.follow_up);
+  const empty_tail = await read_for_tests(100, empty_cursor);
+  assert.deepEqual(empty_tail.follow_up, []);
+  await assert_cli_page_for_tests(empty_tail, empty_cursor);
+  await assert_cli_page_for_tests(after, cursor);
+
+  const fresh = await read_for_tests(100);
+  assert.deepEqual(fresh.follow_up.map(row => [row.seq, row.event.kind]), [[6, "market_observation"], [7, "observation"]]);
+  assert.equal(fresh.follow_up[0]?.text, "Synthetic delayed BTC close reply");
+  await assert_cli_page_for_tests(fresh);
+  for (const old_cursor of [legacy_cursor, legacy_middle]) {
+    const old_tail = await read_for_tests(100, old_cursor);
+    assert.deepEqual(old_tail.follow_up, fresh.follow_up);
+    await assert_cli_page_for_tests(old_tail, old_cursor);
+  }
 });
 
 test("Topic Watch uses public mainnet closes, stays silent or reaches the original Topic", t => run_watch_dialogue_for_tests(t, "hyperliquid"));

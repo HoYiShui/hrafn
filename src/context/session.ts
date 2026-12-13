@@ -189,18 +189,21 @@ function get_history_upper_bounds(db: DatabaseSync, history: HistoryScope) {
 }
 
 type HistoryCursor = z.infer<typeof history_cursor_payload>;
+type HistoryBounds = Pick<HistoryCursor, "through" | "follow_up_outbox_through">;
 
-function* list_history_page_rows(db: DatabaseSync, history: HistoryScope, through: HistoryCursor["through"],
+function* list_history_page_rows(db: DatabaseSync, history: HistoryScope, bounds: HistoryBounds,
   cursor: HistoryPageRequest["cursor"]) {
   const start = cursor ? history_collections.indexOf(cursor.collection) : 0;
   for (const collection of history_collections.slice(start)) {
     const after = cursor?.collection === collection ? cursor.after : 0;
-    const upper = through[collection] ?? 0;
+    const upper = bounds.through[collection] ?? 0;
     if (after >= upper) continue;
     const query: HistoryQuery<HistoryRow> = queries[collection];
+    const outbox_through = collection === "follow_up" ? bounds.follow_up_outbox_through : undefined;
+    const publication_bound = outbox_through === undefined ? "" : "AND m.rowid<=?";
     const rows = db.prepare(`SELECT ${query.key} AS history_key,${query.columns} ${query.scope}
-      AND ${query.key}>? AND ${query.key}<=? ORDER BY ${query.key}`)
-      .iterate(...scope_args(query, history), after, upper);
+      AND ${query.key}>? AND ${query.key}<=? ${publication_bound} ORDER BY ${query.key}`)
+      .iterate(...scope_args(query, history), after, upper, ...(outbox_through === undefined ? [] : [outbox_through]));
     for (const { history_key, ...row } of rows) {
       const item = query.parse(row, db, history);
       if (item !== null) yield { collection, after: z.int().positive().parse(history_key), item };
@@ -212,7 +215,15 @@ export const get_session_history_page = define_operation("read", history_page_re
   const session = get_session_metadata(db, request.session_ref);
   if (!session) return { kind: "not_found" } as const;
   const history = get_history_scope(db, session);
-  const through = request.cursor?.through ?? get_history_upper_bounds(db, history);
+  const bounds: HistoryBounds = request.cursor ? {
+    through: request.cursor.through, follow_up_outbox_through: request.cursor.follow_up_outbox_through,
+  } : {
+    through: get_history_upper_bounds(db, history),
+    // HTTP market replies enter Outbox already published, possibly long after their input.
+    follow_up_outbox_through: history_cursor_payload.shape.follow_up_outbox_through.unwrap().parse(
+      db.prepare(`SELECT coalesce(max(m.rowid), 0) AS last FROM outbox_messages m
+        JOIN conversation_scopes c ON c.id=m.scope_id WHERE c.session_id=?`).get(session.session_ref)?.last),
+  };
   const collections: Record<HistoryCollection, HistoryRow[]> = {
     versions: [], bindings: [], events: [], watches: [], records: [], links: [], follow_up: [], execution_notifications: [],
     episodes: [], episode_records: [], orders: [], fills: [],
@@ -222,7 +233,7 @@ export const get_session_history_page = define_operation("read", history_page_re
   const build_page = () => ({ ...page, context: { records: [...records, ...episode_records], links },
     execution_notifications: execution_notifications.length ? execution_notifications : undefined });
   const base_bytes = Buffer.byteLength(JSON.stringify({ schema_version: 1, ...page })) + 1;
-  const rows = list_history_page_rows(db, history, through, request.cursor);
+  const rows = list_history_page_rows(db, history, bounds, request.cursor);
   let bytes = base_bytes;
   let prefix: { count: number; next_cursor: string } | undefined;
   try {
@@ -241,7 +252,7 @@ export const get_session_history_page = define_operation("read", history_page_re
       current = rows.next();
       if (current.done) break;
       const next_cursor = Buffer.from(JSON.stringify({
-        version: 1, session_ref: session.session_ref, through, collection, after,
+        version: 1, session_ref: session.session_ref, ...bounds, collection, after,
       } satisfies HistoryCursor)).toString("base64url");
       const cursor_bytes = next_cursor.length + cursor_signature_bytes - 2;
       if (bytes + cursor_bytes <= max_api_response_bytes) prefix = { count, next_cursor };

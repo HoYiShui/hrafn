@@ -18,6 +18,7 @@ export const history_cursor_payload = z.strictObject({
     records: history_key, links: history_key, follow_up: history_key, execution_notifications: history_key.optional(),
     episodes: history_key.optional(), episode_records: history_key.optional(), orders: history_key.optional(), fills: history_key.optional(),
   }),
+  follow_up_outbox_through: history_key.optional(),
   collection,
   after: history_key.positive(),
 }).refine(cursor => cursor.after <= (cursor.through[cursor.collection] ?? 0));
