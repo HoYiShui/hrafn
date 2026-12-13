@@ -5,7 +5,7 @@ import { Finance } from "../adapters/exchanges/wire.js";
 import { source_version } from "../contracts/facts.js";
 import type { SourceVersion } from "../contracts/protocols.js";
 import { has_demo_account } from "./bindings.js";
-import { is_current_user_attribution, parse_fact_json } from "./episode-facts.js";
+import { cross_episode_fill, get_previous_episode_boundary, is_current_user_attribution, parse_fact_json } from "./episode-facts.js";
 import type { Episode } from "./episodes.js";
 import { is_fresh_execution_observation } from "./synthetic-execution-facts.js";
 
@@ -20,6 +20,7 @@ const component = simulator_trade.extend({
   quantity: found_history.shape.fills.element.shape.quantity, order_quantity: found_history.shape.order.shape.quantity,
   filled_quantity: found_history.shape.order.shape.cumulative_filled, record_ref: z.uuid(), revision: z.int().positive(),
   basis_ref: z.uuid(), basis_revision: z.int().positive(), sent_at: z.int(),
+  from_prior_episode: z.literal([0, 1]).transform(Boolean),
 });
 type Component = z.infer<typeof component>;
 type Account = z.infer<typeof account>;
@@ -66,20 +67,22 @@ function get_participation_start(db: DatabaseSync, episode: Episode, fills: Comp
 
 function get_components(db: DatabaseSync, episode: Episode) {
   const rows = db.prepare(`SELECT f.id fill_ref,o.id order_ref,f.quantity,f.executed_at,o.quantity order_quantity,o.filled_quantity,
-    a.id attempt_ref,a.client_order_id,a.sent_at,
+    o.episode_id<>f.episode_id from_prior_episode,a.id attempt_ref,a.client_order_id,a.sent_at,
     r.id record_ref,r.revision,json_extract(r.content_json,'$.market') market,json_extract(r.content_json,'$.side') side,
     json_extract(r.content_json,'$.position_effect') position_effect,json_extract(r.content_json,'$.accepted_at_ms') accepted_at,
     json_extract(r.content_json,'$.basis.record_ref') basis_ref,json_extract(r.content_json,'$.basis.revision') basis_revision
     FROM context_records r
     LEFT JOIN fills f ON f.id=r.content_json->>'fill_ref' AND f.episode_id=:episode AND f.attribution_source='submission'
       AND f.executed_at=r.content_json->>'executed_at_ms' AND f.quantity=r.content_json->>'quantity' AND f.price=r.content_json->>'price'
-    LEFT JOIN orders o ON o.id=f.order_id AND o.episode_id=f.episode_id AND o.attribution_source='submission'
-      AND o.id=r.content_json->>'order_ref'
-    LEFT JOIN order_attempts a ON a.id=o.attempt_id AND a.binding_id=:binding AND a.session_id=:session
+    LEFT JOIN orders o ON o.id=f.order_id AND o.attribution_source='submission' AND o.id=r.content_json->>'order_ref'
+      AND o.account_id=f.account_id AND o.exchange_namespace=f.exchange_namespace AND o.origin_session_id=f.origin_session_id
+    LEFT JOIN order_attempts a ON a.id=o.attempt_id AND a.binding_id=:binding AND a.session_id=:session AND a.account_id=o.account_id
       AND a.id=r.content_json->>'attempt_ref'
       AND ((f.attribution_record_id=r.id AND f.revision=r.content_json->>'fill_revision') OR ${is_current_user_attribution("f")})
-      AND (EXISTS (SELECT 1 FROM context_records p WHERE p.id=o.attribution_record_id AND p.source='episode:participation'
-        AND p.scope_json->>'episode_ref'=:episode AND p.content_json->>'order_ref'=o.id) OR ${is_current_user_attribution("o")})
+      AND ((o.episode_id=f.episode_id AND (EXISTS (SELECT 1 FROM context_records p WHERE p.id=o.attribution_record_id
+        AND p.source='episode:participation' AND p.scope_json->>'episode_ref'=:episode AND p.content_json->>'order_ref'=o.id)
+        OR ${is_current_user_attribution("o")})) OR ${cross_episode_fill})
+      AND r.content_json->>'order_episode_ref' IS CASE WHEN o.episode_id<>f.episode_id THEN o.episode_id END
     WHERE r.session_id=:session AND r.kind='attribution' AND r.source='episode:participation' AND r.account_id IS NULL
       AND r.scope_json->>'episode_ref'=:episode AND r.scope_json->>'binding_ref'=:binding AND r.scope_json->>'generation'=:generation
       AND r.content_json->>'pinned_version_ref'=:version AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)
@@ -105,10 +108,6 @@ function get_components(db: DatabaseSync, episode: Episode) {
     orders.set(fill.client_order_id, group);
   }
   if ([...quantities].some(([key, q]) => key === start.initial_key ? !q.isNegative() : !q.isZero())) return;
-  for (const fills of orders.values()) {
-    const total = fills.reduce((sum, fill) => sum.plus(fill.quantity), zero);
-    if (!total.eq(fills[0]!.filled_quantity)) return;
-  }
   return { fills: result.data, orders, start, keys: new Set(quantities.keys()) };
 }
 
@@ -127,8 +126,26 @@ function has_unresolved_entry(db: DatabaseSync, episode: Episode, account_id: st
     && unresolved.get(account_id, impact.client_order_id, episode.session_id, episode.binding_ref));
 }
 
+function get_prior_order_impacts(parts: Components, baseline: Account) {
+  const impacts = new Map(baseline.execution.order_impacts.map(impact => [impact.client_order_id, impact]));
+  const accounted = new Set(baseline.execution.accounted_attempt_refs);
+  for (const [client, fills] of parts.orders) {
+    const first = fills[0]!;
+    const impact = impacts.get(client);
+    const carried = new Finance(impact?.cumulative_filled ?? "0");
+    if (first.from_prior_episode ? !impact || !carried.gt(0) || !accounted.has(first.attempt_ref)
+      : !carried.isZero()) return;
+    const total = fills.reduce((sum, fill) => sum.plus(fill.quantity), carried);
+    if (!total.eq(first.filled_quantity)) return;
+  }
+  return impacts;
+}
+
+type PriorOrderImpacts = NonNullable<ReturnType<typeof get_prior_order_impacts>>;
+
 // Compare the venue's observed quantities with its own per-order impacts. An unexplained change cannot be allocated locally.
-function get_evidence_state(parts: Components, baseline: Account, current: Account, at: number, previous: Map<string, Amount>) {
+function get_evidence_state(parts: Components, baseline: Account, current: Account, at: number, previous: Map<string, Amount>,
+  prior: PriorOrderImpacts) {
   const quantities = new Map<string, Amount>();
   const initial = parts.start.initial_key;
   if (initial) {
@@ -139,7 +156,6 @@ function get_evidence_state(parts: Components, baseline: Account, current: Accou
   const seen = new Set<string>();
   let complete = true;
   const accounted = new Set(current.execution.accounted_attempt_refs);
-  const prior = new Map(baseline.execution.order_impacts.map(impact => [impact.client_order_id, impact]));
   for (const impact of current.execution.order_impacts) {
     const { client_order_id, trade, cumulative_filled, accepted_at_ms } = impact;
     const amount = new Finance(cumulative_filled);
@@ -152,8 +168,9 @@ function get_evidence_state(parts: Components, baseline: Account, current: Accou
     const first = fills[0]!;
     if (trade.market !== first.market || trade.side !== first.side || trade.position_effect !== first.position_effect
       || accepted_at_ms !== first.accepted_at || accepted_at_ms > at || !accounted.has(first.attempt_ref)) return "conflict";
+    const carried = new Finance(prior.get(client_order_id)?.cumulative_filled ?? "0");
     // Within one millisecond the observation can include a prefix of the fills, never part of a fill.
-    let total = zero;
+    let total = carried;
     for (const fill of fills) {
       if (fill.executed_at > at || (fill.executed_at === at && total.eq(amount))) break;
       total = total.plus(fill.quantity);
@@ -163,7 +180,8 @@ function get_evidence_state(parts: Components, baseline: Account, current: Accou
     previous.set(client_order_id, amount);
     if (!amount.eq(first.filled_quantity)) complete = false;
     const before = quantities.get(key) ?? zero;
-    quantities.set(key, trade.position_effect === "increase" ? before.plus(amount) : before.minus(amount));
+    const delta = amount.minus(carried);
+    quantities.set(key, trade.position_effect === "increase" ? before.plus(delta) : before.minus(delta));
     seen.add(client_order_id);
   }
   for (const [client, fills] of parts.orders) {
@@ -191,6 +209,10 @@ export function get_closure(db: DatabaseSync, episode: Episode, now: number, bef
   if (!parts) return;
   const last = parts.fills.at(-1)!;
   const first = parts.fills.reduce((a, b) => a.sent_at <= b.sent_at ? a : b);
+  const crosses_episodes = parts.fills.some(fill => fill.from_prior_episode);
+  const boundary = crosses_episodes ? get_previous_episode_boundary(db, episode) : undefined;
+  if (crosses_episodes && !boundary) return;
+  const baseline_ref = boundary?.snapshot.record_ref ?? first.basis_ref;
   const binding = db.prepare(`SELECT account_id,opened_at,closed_at FROM account_bindings
     WHERE id=? AND session_id=? AND binding_generation=?`).get(episode.binding_ref, episode.session_id, episode.generation);
   if (typeof binding?.account_id !== "string" || !has_demo_account(db, binding.account_id)) return;
@@ -205,7 +227,7 @@ export function get_closure(db: DatabaseSync, episode: Episode, now: number, bef
       AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)
     ORDER BY r.created_at,r.rowid`).iterate({ ...binding, session: episode.session_id, basis: first.basis_ref,
       binding: episode.binding_ref, generation: episode.generation });
-  let baseline: Account | undefined;
+  let baseline: { account: Account; impacts: PriorOrderImpacts } | undefined;
   let previous_at = 0;
   const previous = new Map<string, Amount>();
   const bases = new Map<string, number>();
@@ -216,7 +238,7 @@ export function get_closure(db: DatabaseSync, episode: Episode, now: number, bef
   const start = parts.start.observation;
   let start_verified = !start;
   for (const raw of snapshots) {
-    if (!baseline && raw.id !== first.basis_ref) continue;
+    if (!baseline && raw.id !== baseline_ref && !bases.has(`${raw.id}/${raw.revision}`)) continue;
     const result = observation.safeParse(raw);
     if (!result.success) return;
     const snapshot = result.data;
@@ -229,15 +251,17 @@ export function get_closure(db: DatabaseSync, episode: Episode, now: number, bef
     if (sent_at !== undefined && !is_fresh_execution_observation(snapshot, sent_at)) return;
     bases.delete(key);
     if (!baseline) {
-      baseline = facts.data;
-      if (has_unresolved_entry(db, episode, binding.account_id, baseline)) return;
+      if (snapshot.id !== baseline_ref) continue;
+      const impacts = get_prior_order_impacts(parts, facts.data);
+      if (!impacts || has_unresolved_entry(db, episode, binding.account_id, facts.data)) return;
+      baseline = { account: facts.data, impacts };
     }
     if (start && snapshot.id === start.record_ref) {
       if (snapshot.revision !== start.revision || snapshot.observed_at !== episode.started_at) return;
       start_verified = true;
     }
     previous_at = snapshot.observed_at;
-    const state = get_evidence_state(parts, baseline, facts.data, previous_at, previous);
+    const state = get_evidence_state(parts, baseline.account, facts.data, previous_at, previous, baseline.impacts);
     if (state === "conflict") return;
     // A later execution bounds a historical interval. Only a current observation must still be fresh at the poll.
     if (start_verified && state === "complete" && snapshot.observed_at >= last.executed_at && !bases.size
@@ -247,7 +271,7 @@ export function get_closure(db: DatabaseSync, episode: Episode, now: number, bef
         .get(binding.account_id, episode.session_id, episode.started_at, snapshot.observed_at)) return;
       const sources: SourceVersion[] = parts.fills.map(({ record_ref, revision }) => source_version.parse({ record_ref, revision }));
       return { kind: "verified" as const, finished_at: last.executed_at, sources, historical: before_execution !== undefined,
-        start, participation_ref: parts.start.anchor.record_ref,
+        start, boundary, participation_ref: parts.start.anchor.record_ref,
         observed_at: snapshot.observed_at, created_at: snapshot.created_at,
         snapshot: source_version.parse({ record_ref: snapshot.id, revision: snapshot.revision }) };
     }

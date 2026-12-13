@@ -6,6 +6,7 @@ import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { api_principal } from "../../src/adapters/http/protocol.js";
 import type { SimulatorAccount } from "../../src/adapters/exchanges/simulator/protocol.js";
+import { Finance } from "../../src/adapters/exchanges/wire.js";
 import { build_recap_result, recap_operations } from "../../src/context/recap.js";
 import { parse_session_reply, session_request } from "../../src/contracts/conversation.js";
 import { run_transaction } from "../../src/store/db-connection.js";
@@ -69,7 +70,7 @@ function setup_for_tests(t: TestContext, initial = "0") {
     assert.equal(execute(ops.record_simulated_account, { binding, account: account() }), true);
   }
   refresh(initial);
-  function fill(position_effect: "increase" | "reduce", quantity = "0.02") {
+  function submit(position_effect: "increase" | "reduce", quantity: string) {
     const trade = { market: "BTC", side: position_effect === "increase" ? "buy" : "sell", position_effect } as const;
     const approved = approve({ kind: "order", items: [{ action: "place", ...trade, account_ref, binding_ref: binding.binding_ref,
       system_version_ref: version, quantity: { kind: "absolute", unit: "base", quantity },
@@ -82,23 +83,34 @@ function setup_for_tests(t: TestContext, initial = "0") {
     assert.equal(dispatch?.kind, "dispatch");
     const { client_order_id } = dispatch.request;
     const accepted_at_ms = tick();
-    const order_id = impacts.push({ trade, client_order_id, accepted_at_ms, cumulative_filled: quantity,
-      remaining_quantity: "0", collateral: "0" });
+    const impact = { trade, client_order_id, accepted_at_ms, cumulative_filled: "0", remaining_quantity: quantity, collateral: "0" };
+    const order_id = impacts.push(impact);
     execute(ops.record_submission_result, { attempt_ref, result: { kind: "accepted", order_id, duplicate: false } });
-    const executed_at_ms = tick();
-    const owner = "reconciler", now = tick();
-    const claim = execute(ops.claim_reconciliation, { owner, now });
-    assert.equal(claim?.attempt_ref, attempt_ref);
-    execute(ops.apply_reconciliation, { attempt_ref, generation: claim.generation, owner, now, history: {
-      kind: "found", observed_at_ms: now, visible_at_ms: now,
-      fills: [{ fill_id: `fill-${order_id}`, quantity, price: "100.000000000000000001", executed_at_ms }],
-      order: { account_id, order_id, client_order_id, quantity, accepted_at_ms, cumulative_filled: quantity,
-        remaining_quantity: "0", status: "filled", protection: "not_requested" },
-    } });
-    return z.object({ order_ref: z.uuid(), order_revision: z.int(), fill_ref: z.uuid(), fill_revision: z.int(),
-      executed_at_ms: z.int(), observation_id: z.uuid() }).parse(db.prepare(`SELECT o.id order_ref,o.revision order_revision,
-      f.id fill_ref,f.revision fill_revision,f.executed_at executed_at_ms,f.observation_id FROM orders o JOIN fills f ON f.order_id=o.id
-      WHERE o.attempt_id=?`).get(attempt_ref));
+    const fills: { fill_id: string; quantity: string; price: string; executed_at_ms: number }[] = [];
+    return (amount = quantity) => {
+      if (fills.length) t.mock.timers.tick(1_000);
+      const executed_at_ms = tick();
+      const fill_id = `fill-${order_id}-${fills.length + 1}`;
+      fills.push({ fill_id, quantity: amount, price: "100.000000000000000001", executed_at_ms });
+      impact.cumulative_filled = new Finance(impact.cumulative_filled).plus(amount).toFixed();
+      impact.remaining_quantity = new Finance(quantity).minus(impact.cumulative_filled).toFixed();
+      const owner = "reconciler", now = tick();
+      const claim = execute(ops.claim_reconciliation, { owner, now });
+      assert.equal(claim?.attempt_ref, attempt_ref);
+      execute(ops.apply_reconciliation, { attempt_ref, generation: claim.generation, owner, now, history: {
+        kind: "found", observed_at_ms: now, visible_at_ms: now, fills,
+        order: { account_id, order_id, client_order_id, quantity, accepted_at_ms, cumulative_filled: impact.cumulative_filled,
+          remaining_quantity: impact.remaining_quantity, status: impact.remaining_quantity === "0" ? "filled" : "partially_filled",
+          protection: "not_requested" },
+      } });
+      return z.object({ order_ref: z.uuid(), order_revision: z.int(), fill_ref: z.uuid(), fill_revision: z.int(),
+        executed_at_ms: z.int(), observation_id: z.uuid() }).parse(db.prepare(`SELECT o.id order_ref,o.revision order_revision,
+        f.id fill_ref,f.revision fill_revision,f.executed_at executed_at_ms,f.observation_id FROM orders o JOIN fills f ON f.order_id=o.id
+        WHERE o.attempt_id=? AND f.exchange_fill_id=?`).get(attempt_ref, fill_id));
+    };
+  }
+  function fill(position_effect: "increase" | "reduce", quantity = "0.02") {
+    return submit(position_effect, quantity)();
   }
   function attribute(args: object) {
     const event = execute(ops.record_inbound_event, { received_at: tick(), authorization: { scope_ref, source: "http", principal: api_principal },
@@ -148,6 +160,7 @@ function setup_for_tests(t: TestContext, initial = "0") {
     assert.equal(execute(ops.has_episode_work, Date.now()), false);
   }
   const episodes = () => db.prepare("SELECT * FROM trading_episodes ORDER BY started_at").all().map(row => episode.parse(row));
+  const read_recap = (episode_ref: string) => send({ kind: "read_recap", episode_ref });
   function recap(episode_ref: string) {
     const owner = randomUUID();
     const claim = execute(ops.claim_recap_work, owner);
@@ -156,7 +169,7 @@ function setup_for_tests(t: TestContext, initial = "0") {
     const receipt = execute(ops.submit_background_result, { owner, request });
     assert.ok(receipt);
     assert.deepEqual(execute(ops.submit_background_result, { owner, request }), receipt);
-    const result = send({ kind: "read_recap", episode_ref });
+    const result = read_recap(episode_ref);
     assert.equal(result.state, "recap_available");
     assert.equal(result.record_ref, receipt.record_ref);
     assert.equal(result.text, request.payload.content);
@@ -178,8 +191,77 @@ function setup_for_tests(t: TestContext, initial = "0") {
     binding.binding_ref = z.uuid().parse(next.binding_ref);
     binding.generation = z.literal(2).parse(next.generation);
   }
-  return { db, fill, refresh, attribute, command, drain, episodes, recap, rebind, binding, execute, ops };
+  return { db, submit, fill, refresh, attribute, command, drain, episodes, recap, read_recap, rebind, binding, execute, ops };
 }
+
+for (const origin of ["automatic order", "reviewed order"]) test(`a manually attributed remainder closes and recaps each round (${origin})`, t => {
+  const f = setup_for_tests(t);
+  const fill_original = f.submit("increase", "0.04");
+  const opening = fill_original("0.02");
+  f.refresh("0.02");
+  if (origin === "reviewed order") created.parse(f.attribute(f.command(opening, "order")));
+  const first_exit = f.fill("reduce");
+  f.refresh("0");
+  f.drain();
+  const [prior] = f.episodes();
+  assert.ok(prior?.closure_record_id);
+  assert.equal(prior.finished_at, first_exit.executed_at_ms);
+  const identity = f.db.prepare(`SELECT id,account_id,exchange_namespace,exchange_order_id,attempt_id,
+    origin_session_id,attribution_source,episode_id,attribution_record_id FROM orders WHERE id=?`);
+  const original = identity.get(opening.order_ref);
+  assert.equal(original?.episode_id, prior.id);
+
+  const remainder = fill_original("0.02");
+  assert.equal(remainder.order_ref, opening.order_ref);
+  f.refresh("0.02");
+  f.drain();
+  assert.deepEqual(f.episodes(), [prior]);
+  assert.equal(f.db.prepare("SELECT episode_id FROM fills WHERE id=?").get(remainder.fill_ref)?.episode_id, null);
+
+  const manual = created.parse(f.attribute(f.command(remainder, "fill", { kind: "ended_episode", episode_ref: prior.id,
+    closure: { record_ref: prior.closure_record_id, revision: 1 } }))).value;
+  const id = manual.target.episode_ref;
+  const second_exit = f.fill("reduce");
+  f.refresh("0");
+  f.drain();
+  assert.deepEqual(f.episodes().map(e => [e.id, e.status, e.started_at, e.finished_at]), [
+    [prior.id, "ended", opening.executed_at_ms, first_exit.executed_at_ms],
+    [id, "ended", remainder.executed_at_ms, second_exit.executed_at_ms],
+  ], `episode work remaining: ${f.execute(f.ops.has_episode_work, Date.now())}`);
+  assert.deepEqual(f.episodes()[0], prior);
+  assert.deepEqual(identity.get(remainder.order_ref), original);
+  const assigned = f.db.prepare(`SELECT episode_id,order_id,attribution_record_id,revision FROM fills WHERE id=?`).get(remainder.fill_ref);
+  assert.deepEqual({ ...assigned }, { episode_id: id, order_id: opening.order_ref,
+    attribution_record_id: manual.attribution_record_ref, revision: manual.revision });
+
+  const evidence = f.db.prepare(`SELECT r.scope_json->>'episode_ref' episode_ref,r.content_json->>'fill_ref' fill_ref,
+    r.content_json->>'quantity' quantity FROM context_records r WHERE r.source='episode:participation' ORDER BY r.content_json->>'executed_at_ms'`);
+  assert.deepEqual(evidence.all().map(r => [r.episode_ref, r.fill_ref, r.quantity]), [
+    [prior.id, opening.fill_ref, "0.02"], [prior.id, first_exit.fill_ref, "0.02"],
+    [id, remainder.fill_ref, "0.02"], [id, second_exit.fill_ref, "0.02"],
+  ]);
+  for (const episode_ref of [prior.id, id]) {
+    const text = f.recap(episode_ref);
+    assert.match(text, /BTC 买入增仓 0\.02[，。]/);
+    assert.match(text, /BTC 卖出减仓 0\.02[，。]/);
+    assert.doesNotMatch(text, /BTC (买入增仓|卖出减仓) 0\.04/);
+  }
+  f.drain();
+  assert.equal(f.db.prepare("SELECT count(*) n FROM context_records WHERE source='episode:closure'").get()?.n, 2);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM jobs WHERE kind='recap' AND status='succeeded'").get()?.n, 2);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM context_records WHERE kind='recap'").get()?.n, 2);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key IN (?,?)").get(`recap:${prior.id}`, `recap:${id}`)?.n, 2);
+
+  const boundary = f.db.prepare(`SELECT c.content_json->>'$.boundary.snapshot.record_ref' snapshot_ref,
+    c.content_json->>'$.boundary.closure.record_ref' closure_ref FROM context_records c WHERE c.id=?`)
+    .get(f.episodes()[1]?.closure_record_id ?? null);
+  assert.equal(boundary?.closure_ref, prior.closure_record_id);
+  const snapshot_ref = z.uuid().parse(boundary?.snapshot_ref);
+  assert.equal(f.db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,revision,content_json,
+    schema_version,created_at,supersedes_id) SELECT ?,'correction',session_id,account_id,scope_json,source,revision+1,'{}',1,?,id
+    FROM context_records WHERE id=?`).run(randomUUID(), Date.now(), snapshot_ref).changes, 1);
+  assert.doesNotMatch(String(f.read_recap(id).text), /BTC 买入增仓/);
+});
 
 for (const kind of ["order", "fill"] as const) {
   test(`manual ${kind} starts from a reconciled fill, closes once and reopens after the previous closure`, t => {

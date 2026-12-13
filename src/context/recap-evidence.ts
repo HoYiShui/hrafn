@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { simulator_trade } from "../adapters/exchanges/simulator/protocol.js";
 import { decimal, source_version } from "../contracts/facts.js";
-import { parse_fact_json } from "../trading/episode-facts.js";
+import { cross_episode_fill, episode_boundary, get_previous_episode_boundary, parse_fact_json } from "../trading/episode-facts.js";
 
 const instant = z.int().min(0).max(8_640_000_000_000_000);
 const revision = z.int().positive();
@@ -13,11 +13,12 @@ const scope = z.object({ binding_ref: z.uuid().optional(), generation: revision.
   binding_generation: revision.optional(), scope_ref: z.uuid().optional(), read_grant_revision: z.int().nonnegative().optional() });
 const evidence_row = z.object({ id: z.uuid(), scope_json: z.string(), content_json: z.string() });
 const fact_row = z.object({ fill_revision: revision, fill_attribution: z.uuid(), order_revision: revision,
-  order_attribution: z.uuid(), observation_ref: z.uuid(), observation_revision: revision });
-const closure_content = z.object({ pinned_version_ref: z.uuid(), finished_at_ms: instant, participation: sources });
+  order_attribution: z.uuid(), order_episode: z.uuid(), observation_ref: z.uuid(), observation_revision: revision });
+const closure_content = z.object({ pinned_version_ref: z.uuid(), finished_at_ms: instant, participation: sources,
+  boundary: episode_boundary.optional() });
 const participation_content = z.looseObject({ pinned_version_ref: z.uuid(), executed_at_ms: instant });
 const fact_identity = { fill_ref: z.uuid(), fill_revision: revision, order_ref: z.uuid(), order_revision: revision,
-  attempt_ref: z.uuid(), attempt_revision: revision, sources: sources.refine(rows => rows.length > 0) };
+  order_episode_ref: z.uuid().optional(), attempt_ref: z.uuid(), attempt_revision: revision, sources: sources.refine(rows => rows.length > 0) };
 const native_participation = participation_content.extend({ ...fact_identity, ...simulator_trade.shape, quantity: decimal, price: decimal });
 const amount = decimal.refine(value => !value.startsWith("-") && /[1-9]/.test(value)).optional().catch(undefined);
 const trade = z.object({ ...simulator_trade.shape, quantity: amount, price: amount });
@@ -28,10 +29,10 @@ type RecapEvidenceRequest = { session_ref: string; episode_ref: string;
   sources: readonly { record_ref: string; revision: number }[] };
 
 const current_fact = `SELECT f.revision fill_revision,f.attribution_record_id fill_attribution,o.revision order_revision,
-    o.attribution_record_id order_attribution,v.id observation_ref,v.revision observation_revision
+    o.attribution_record_id order_attribution,o.episode_id order_episode,v.id observation_ref,v.revision observation_revision
   FROM fills f JOIN orders o ON o.id=f.order_id AND o.account_id=f.account_id AND o.exchange_namespace=f.exchange_namespace
   JOIN order_attempts a ON a.id=o.attempt_id AND a.id=:attempt_ref AND a.binding_id=:binding_ref
-    AND a.operation_key='place' AND a.status='succeeded'
+    AND a.operation_key='place' AND a.status='succeeded' AND a.account_id=f.account_id AND a.session_id=:session_ref
     AND a.request_json->>'$.trade.market'=:market AND a.request_json->>'$.trade.side'=:side
     AND a.request_json->>'$.trade.position_effect'=:position_effect
   JOIN proposal_items i ON i.id=a.item_id AND i.pinned_version_id=:version
@@ -40,7 +41,7 @@ const current_fact = `SELECT f.revision fill_revision,f.attribution_record_id fi
     AND v.scope_json->>'binding_generation'=:generation
     AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=v.id)
   WHERE f.id=:fill_ref AND f.account_id=:account AND f.origin_session_id=:session_ref AND f.episode_id=:episode_ref
-    AND o.id=:order_ref AND o.origin_session_id=:session_ref AND o.episode_id=:episode_ref
+    AND o.id=:order_ref AND o.origin_session_id=:session_ref AND (o.episode_id=:episode_ref OR ${cross_episode_fill})
     AND f.attribution_source='submission' AND o.attribution_source='submission'
     AND f.executed_at=:executed_at_ms AND f.quantity=:quantity AND f.price=:price
     AND f.revision>=:fill_revision AND o.revision>=:order_revision AND a.revision>=:attempt_revision`;
@@ -62,7 +63,8 @@ const current_user_attribution = `SELECT 1 FROM context_records u
     AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=u.id OR n.supersedes_id=v.id)`;
 
 function has_current_native_participation(db: DatabaseSync, refs: Omit<RecapEvidenceRequest, "sources">,
-  version: string, closure_scope: z.output<typeof scope>, participation: Evidence[]) {
+  version: string, started_at: number, closure_scope: z.output<typeof scope>, boundary: z.output<typeof episode_boundary> | undefined,
+  participation: Evidence[]) {
   const { binding_ref, generation } = closure_scope;
   const { session_ref, episode_ref } = refs;
   if (!binding_ref || generation === undefined || (closure_scope.binding_generation ?? generation) !== generation) return false;
@@ -83,6 +85,12 @@ function has_current_native_participation(db: DatabaseSync, refs: Omit<RecapEvid
     facts.push({ record_ref: entry.record_ref, proof });
   }
   if (db.prepare("SELECT count(*) n FROM fills WHERE episode_id=?").get(episode_ref)?.n !== fills.size) return false;
+  if (facts.some(({ proof }) => proof.order_episode_ref !== undefined) !== Boolean(boundary)) return false;
+  if (boundary) {
+    const current = get_previous_episode_boundary(db, { session_id: session_ref, binding_ref, generation, started_at });
+    if (!current || current.closure.record_ref !== boundary.closure.record_ref || current.closure.revision !== boundary.closure.revision
+      || current.snapshot.record_ref !== boundary.snapshot.record_ref || current.snapshot.revision !== boundary.snapshot.revision) return false;
+  }
 
   const lookup = db.prepare(current_fact);
   const user = db.prepare(current_user_attribution);
@@ -94,6 +102,7 @@ function has_current_native_participation(db: DatabaseSync, refs: Omit<RecapEvid
       order_ref, order_revision, attempt_ref, attempt_revision, executed_at_ms, quantity, price, market, side, position_effect }));
     if (!result.success) return false;
     const current = result.data;
+    if (proof.order_episode_ref !== (current.order_episode === episode_ref ? undefined : current.order_episode)) return false;
     if (!proof.sources.some(s => s.record_ref === current.observation_ref && s.revision === current.observation_revision)) return false;
 
     // A manual opening can precede its native participation record at the same fill revision.
@@ -103,7 +112,7 @@ function has_current_native_participation(db: DatabaseSync, refs: Omit<RecapEvid
       kind: "fill", fact_path: "$.fact.fill_ref", fact_ref: fill_ref, observation: current.observation_ref,
       minimum_revision: current.fill_revision, current_revision: current.fill_revision })) return false;
     // Multiple fills may share an order. Its native attribution can point to any verified participation for that order.
-    if (orders.get(current.order_attribution) !== order_ref) {
+    if (current.order_episode === episode_ref && orders.get(current.order_attribution) !== order_ref) {
       if (!user.get({ ...refs_and_account, attribution: current.order_attribution, kind: "order", fact_path: "$.fact.order_ref",
         fact_ref: order_ref, observation: null, minimum_revision: 2, current_revision: current.order_revision })) return false;
     }
@@ -148,6 +157,7 @@ export function get_current_recap_evidence(db: DatabaseSync, { session_ref, epis
   const evidence: Evidence[] = [];
   const trades: RecapTrade[] = [];
   let closure_scope: z.output<typeof scope> | undefined;
+  let boundary: z.output<typeof episode_boundary> | undefined;
   for (const raw of rows) {
     const row = evidence_row.parse(raw);
     const record_scope = scope.safeParse(parse_fact_json(row.scope_json));
@@ -159,6 +169,7 @@ export function get_current_recap_evidence(db: DatabaseSync, { session_ref, epis
         || proof.data.participation.length !== revisions.size
         || proof.data.participation.some(s => revisions.get(s.record_ref) !== s.revision)) return null;
       closure_scope = record_scope.data;
+      boundary = proof.data.boundary;
     } else {
       const proof = participation_content.safeParse(content);
       if (!proof.success || proof.data.pinned_version_ref !== pinned_version_ref || proof.data.executed_at_ms < started_at_ms
@@ -169,7 +180,7 @@ export function get_current_recap_evidence(db: DatabaseSync, { session_ref, epis
     }
   }
   const refs = { session_ref, episode_ref };
-  if (!closure_scope || (!is_session_only_evidence(db, refs, closure_scope, evidence)
-    && !has_current_native_participation(db, refs, pinned_version_ref, closure_scope, evidence))) return null;
+  if (!closure_scope || ((boundary || !is_session_only_evidence(db, refs, closure_scope, evidence))
+    && !has_current_native_participation(db, refs, pinned_version_ref, started_at_ms, closure_scope, boundary, evidence))) return null;
   return { pinned_version_ref, started_at_ms, finished_at_ms, participation, closure, trades };
 }

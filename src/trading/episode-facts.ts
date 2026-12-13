@@ -50,19 +50,83 @@ export const pending_participation = `f.attribution_source='submission' AND (o.e
       AND NOT EXISTS (SELECT 1 FROM context_records p WHERE p.session_id=e.session_id AND p.kind='attribution'
         AND p.source='episode:participation' AND p.scope_json->>'episode_ref'=e.id AND p.content_json->>'fill_ref'=f.id)))`;
 
-export function is_current_user_attribution(fact: "f" | "o") {
+export function is_current_user_attribution(subject: "f" | "o" | "ended_order") {
+  const fact = subject === "f" ? "f" : "o";
   const kind = fact === "f" ? "fill" : "order";
   const observation = fact === "f" ? "f.observation_id" : "o.last_observation_id";
-  return `EXISTS (SELECT 1 FROM context_records u JOIN context_records v ON v.id=${observation}
+  const attestation = subject !== "ended_order"
+    ? `v.id=${observation} AND u.content_json->>'revision'=${fact}.revision`
+    : `v.account_id=a.account_id AND v.session_id=a.session_id AND v.kind IN ('observation','receipt')
+      AND v.scope_json->>'attempt_ref'=a.id AND v.scope_json->>'client_order_id'=a.client_order_id
+      AND v.scope_json->>'binding_ref'=b.id AND v.scope_json->>'binding_generation'=b.binding_generation
+      AND json_type(u.content_json,'$.revision')='integer' AND u.content_json->>'revision' BETWEEN 2 AND ${fact}.revision`;
+  return `EXISTS (SELECT 1 FROM context_records u JOIN context_records v ON v.id=u.content_json->>'$.observation.record_ref'
     JOIN account_bindings b ON b.id=a.binding_id AND b.session_id=a.session_id AND b.account_id=a.account_id
     JOIN conversation_scopes s ON s.id=u.scope_json->>'scope_ref' AND s.session_id=a.session_id
     WHERE u.id=${fact}.attribution_record_id AND u.kind='attribution' AND u.source='user'
       AND u.session_id=a.session_id AND u.account_id=a.account_id AND u.scope_json->>'binding_ref'=b.id
-      AND u.scope_json->>'generation'=b.binding_generation AND u.content_json->>'revision'=${fact}.revision
+      AND u.scope_json->>'generation'=b.binding_generation AND ${attestation}
       AND u.content_json->>'$.fact.kind'='${kind}' AND u.content_json->>'$.fact.${kind}_ref'=${fact}.id
       AND u.content_json->>'$.target.kind'='episode' AND u.content_json->>'$.target.episode_ref'=${fact}.episode_id
-      AND u.content_json->>'$.observation.record_ref'=v.id AND u.content_json->>'$.observation.revision'=v.revision
+      AND u.content_json->>'$.observation.revision'=v.revision
+      AND u.content_json->>'$.prior.revision'=u.content_json->>'revision'-1
+      AND EXISTS (SELECT 1 FROM context_links l WHERE l.source_record_id=u.id AND l.relation='derived_from' AND l.target_record_id=v.id)
       AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id IN (u.id,v.id)))`;
+}
+
+// A later fill may participate by explicit assignment while its order still belongs to an ended episode.
+export const cross_episode_fill = `(${is_current_user_attribution("f")} AND EXISTS (
+  SELECT 1 FROM trading_episodes e JOIN trading_episodes next ON next.id=f.episode_id AND next.session_id=e.session_id
+  JOIN account_bindings b ON b.id=a.binding_id AND b.session_id=e.session_id AND b.account_id=a.account_id
+  JOIN context_records c ON c.id=e.closure_record_id AND c.kind='attribution' AND c.source='episode:closure'
+    AND c.session_id=e.session_id AND c.account_id IS NULL AND c.scope_json->>'episode_ref'=e.id
+    AND c.scope_json->>'binding_ref'=b.id AND c.scope_json->>'generation'=b.binding_generation
+    AND c.observed_at=e.finished_at AND c.content_json->>'finished_at_ms'=e.finished_at
+    AND c.content_json->>'pinned_version_ref'=e.pinned_version_id
+  JOIN json_each(c.content_json,'$.participation') s
+  JOIN context_records p ON p.id=s.value->>'record_ref' AND p.revision=s.value->>'revision' AND p.kind='attribution'
+    AND p.source='episode:participation' AND p.session_id=e.session_id AND p.account_id IS NULL
+    AND p.scope_json->>'episode_ref'=e.id AND p.scope_json->>'binding_ref'=b.id AND p.scope_json->>'generation'=b.binding_generation
+    AND p.content_json->>'order_ref'=o.id AND p.content_json->>'attempt_ref'=a.id AND p.content_json->>'order_episode_ref' IS NULL
+    AND p.content_json->>'pinned_version_ref'=e.pinned_version_id
+  JOIN fills prior ON prior.id=p.content_json->>'fill_ref' AND prior.order_id=o.id AND prior.episode_id=e.id
+    AND prior.attribution_source='submission' AND prior.origin_session_id=e.session_id AND prior.account_id=o.account_id
+    AND prior.executed_at BETWEEN e.started_at AND e.finished_at AND prior.executed_at=p.content_json->>'executed_at_ms'
+    AND prior.quantity=p.content_json->>'quantity' AND prior.price=p.content_json->>'price'
+  WHERE e.id=o.episode_id AND e.session_id=a.session_id AND e.status='ended'
+    AND e.finished_at<next.started_at AND f.executed_at>=next.started_at
+    AND (o.attribution_record_id=p.id OR ${is_current_user_attribution("ended_order")})
+    AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id IN (c.id,p.id))
+    AND NOT EXISTS (SELECT 1 FROM json_each(p.content_json,'$.sources') s JOIN context_records n
+      ON n.supersedes_id=s.value->>'record_ref')))`;
+
+export const episode_boundary = z.object({ closure: source_version, snapshot: source_version });
+
+export function get_previous_episode_boundary(db: DatabaseSync, episode: {
+  session_id: string; binding_ref: string; generation: number; started_at: number;
+}) {
+  const row = db.prepare(`SELECT c.id closure_ref,c.revision closure_revision,v.id snapshot_ref,v.revision snapshot_revision
+    FROM trading_episodes e JOIN context_records c ON c.id=e.closure_record_id AND c.session_id=e.session_id
+    JOIN account_bindings b ON b.id=:binding_ref AND b.binding_generation=:generation AND b.session_id=e.session_id
+    JOIN context_records v ON v.id=c.content_json->>'$.sources[0].record_ref' AND v.revision=c.content_json->>'$.sources[0].revision'
+      AND v.kind='observation' AND v.source='synthetic' AND v.session_id=e.session_id AND v.account_id=b.account_id
+      AND v.scope_json->>'binding_ref'=b.id AND v.scope_json->>'generation'=b.binding_generation
+      AND json_type(v.scope_json,'$.simulator')='true' AND v.observed_at BETWEEN e.finished_at AND :started_at
+      AND v.created_at<=c.created_at
+      AND (v.scope_json->>'binding_generation' IS NULL OR v.scope_json->>'binding_generation'=b.binding_generation)
+      AND v.scope_json->>'read_grant_revision' IS NULL
+    JOIN context_links l ON l.source_record_id=c.id AND l.relation='derived_from' AND l.target_record_id=v.id
+    WHERE e.id=(SELECT id FROM trading_episodes WHERE session_id=:session_id AND status='ended'
+      AND finished_at<:started_at ORDER BY finished_at DESC,started_at DESC,rowid DESC LIMIT 1)
+      AND c.kind='attribution' AND c.source='episode:closure' AND c.account_id IS NULL AND c.scope_json->>'episode_ref'=e.id
+      AND c.scope_json->>'binding_ref'=b.id AND c.scope_json->>'generation'=b.binding_generation
+      AND c.observed_at=e.finished_at AND c.content_json->>'finished_at_ms'=e.finished_at
+      AND c.content_json->>'pinned_version_ref'=e.pinned_version_id
+      AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id IN (c.id,v.id))`)
+    .get({ session_id: episode.session_id, binding_ref: episode.binding_ref, generation: episode.generation, started_at: episode.started_at });
+  const result = episode_boundary.safeParse({ closure: { record_ref: row?.closure_ref, revision: row?.closure_revision },
+    snapshot: { record_ref: row?.snapshot_ref, revision: row?.snapshot_revision } });
+  if (result.success) return result.data;
 }
 
 const confirmed_fill = `SELECT f.id fill_ref,f.revision fill_revision,f.episode_id fill_episode,f.exchange_fill_id,f.executed_at,
@@ -92,6 +156,7 @@ const confirmed_fill = `SELECT f.id fill_ref,f.revision fill_revision,f.episode_
   JOIN context_records s ON s.id=f.observation_id AND ${observation_scope("s")}
   WHERE f.id=? AND f.exchange_namespace='simulator' AND o.attribution_source='submission'
     AND ${pending_participation} AND (f.episode_id IS NULL OR ${is_current_user_attribution("f")})
+    AND (f.episode_id IS NULL OR o.episode_id IS NULL OR o.episode_id=f.episode_id OR ${cross_episode_fill})
     AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=c.id)
     AND f.executed_at<=s.observed_at AND s.observed_at<=s.created_at AND s.created_at<=f.recorded_at
     AND f.recorded_at<=? AND r.observed_at<=r.created_at AND r.created_at<=o.recorded_at AND o.recorded_at<=?`;

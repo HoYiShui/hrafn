@@ -28,7 +28,10 @@ function get_fill_change(db: DatabaseSync, fill_ref: string, now: number): Chang
   const ongoing = active && episode.safeParse(active);
   if (ongoing && !ongoing.success) return;
   let current = ongoing?.data ?? null;
-  if (!current || row.sent_at <= current.started_at) {
+  if (row.fill_episode && row.order_episode && row.fill_episode !== row.order_episode) {
+    // get_confirmed_fill has verified the explicit assignment and the original order's prior participation.
+    if (current?.id !== row.fill_episode) return;
+  } else if (!current || row.sent_at <= current.started_at) {
     const prior = db.prepare(`${select_episode} WHERE e.session_id=? AND e.status='ended'
       AND e.finished_at>=? ORDER BY e.finished_at LIMIT 1`).get(row.session_ref, row.sent_at);
     if (prior) {
@@ -47,7 +50,8 @@ function get_fill_change(db: DatabaseSync, fill_ref: string, now: number): Chang
     if (proof) return { kind: "closure", current, proof };
   }
   if (current) {
-    if (current.pinned_version_id !== row.version_ref || (row.order_episode && row.order_episode !== current.id)) return;
+    if (current.pinned_version_id !== row.version_ref || (row.order_episode && row.order_episode !== current.id
+      && row.fill_episode !== current.id)) return;
   } else if (row.order_episode || trade.position_effect !== "increase") return;
   return { kind: "participation", fact, current };
 }
@@ -75,6 +79,7 @@ function record_participation(db: DatabaseSync, fact: ConfirmedFill, current: Ep
       quantity: row.quantity, price: row.price, fee: row.fee, fee_asset: row.fee_asset,
       executed_at_ms: row.executed_at, fill_ref: row.fill_ref, fill_revision: row.fill_revision + (row.fill_episode ? 0 : 1),
       order_ref: row.order_ref, order_revision: row.order_revision + (row.order_episode ? 0 : 1),
+      ...(row.order_episode && row.order_episode !== id ? { order_episode_ref: row.order_episode } : {}),
       attempt_ref: row.attempt_ref, attempt_revision: row.attempt_revision, item_ref: row.item_ref,
       decision_ref: row.decision_ref, pinned_version_ref: row.version_ref } });
   if (!current) {
@@ -103,9 +108,12 @@ type Recap = Extract<BackgroundJobAuthorization, { job_kind: "recap" }>;
 // The closure evidence, terminal state and fixed authorization must commit together.
 function finish_episode(db: DatabaseSync, current: Episode, proof: Closure, now: number) {
   const { id, session_id, binding_ref, generation } = current;
+  const sources = [proof.snapshot];
+  if (proof.start) sources.push(proof.start);
+  if (proof.boundary) sources.push(proof.boundary.closure, proof.boundary.snapshot);
   const closure = record_evidence(db, { session_id, episode_id: id, binding_ref, generation, source: "episode:closure",
-    observed_at: proof.finished_at, now, sources: proof.start ? [proof.snapshot, proof.start] : [proof.snapshot],
-    content: { finished_at_ms: proof.finished_at,
+    observed_at: proof.finished_at, now, sources,
+    content: { finished_at_ms: proof.finished_at, boundary: proof.boundary,
       pinned_version_ref: current.pinned_version_id, participation: proof.sources } });
   if (current.manual) {
     // Keep the private decision traceable without adding it to the authorized sources.
