@@ -21,6 +21,8 @@
 
 提交可带 `trade`，其中 `market` 为 `BTC`、`ETH` 或 `SOL`，`side` 为 `buy` 或 `sell`，`position_effect` 为 `increase` 或 `reduce`。缺少 `trade` 的提交沿用原订单行为。账户快照根据带 `trade` 的已受理订单计算持仓、可用保证金和可减数量。BTC、ETH、SOL 的每单位保证金分别为 50000、2500、100 USDC。
 
+账户快照的顶层 `open_orders` 列出带 `trade` 的订单中仍有余量的订单，包含 `exchange_order_id`、`market`、`side` 和 `remaining_quantity`。空数组表示没有这类挂单。旧版模拟器可以省略该字段。
+
 增仓的成交和余单占用保证金。撤销增仓余单释放对应保证金。减仓余单冻结同方向的可减数量，成交释放持仓占用的保证金。`accounted_attempt_refs` 包含当前仍有成交或余单计入快照的客户端标识，去掉 `synthetic-` 之后只保留有效 UUID。隐藏成交在受理时计入快照，延迟提交在受理前没有账户影响。
 
 模拟器在受理事务内检查带 `trade` 的演练账户订单。可用保证金或可减数量不足时，即时提交返回 422。延迟提交的 `fixture.release(ref)` 抛出含 `insufficient_account_capacity` 的错误，该请求保留待受理状态。

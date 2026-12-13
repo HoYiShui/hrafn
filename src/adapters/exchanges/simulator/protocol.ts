@@ -58,6 +58,8 @@ export const simulator_account = z.strictObject({
   account_id: z.string(),
   observed_at_ms: timestamp,
   positions,
+  open_orders: z.array(z.strictObject({ exchange_order_id: z.string().regex(/^[1-9]\d{0,15}$/),
+    market, side: simulator_trade.shape.side, remaining_quantity: positive_decimal })).optional(),
   margin: z.strictObject({
     kind: z.literal("known"),
     value: z.strictObject({ asset: z.literal("USDC"), available: decimal }),

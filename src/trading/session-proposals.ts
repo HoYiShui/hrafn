@@ -69,15 +69,28 @@ export function present_session_proposal(db: DatabaseSync, input: SessionInput, 
         "保留已有持仓与挂单，不清仓、不撤单。空仓不会自动解绑。");
       if (snapshot.account_owner || snapshot.session_owner) lines.push("已有占用。释放后请重新选择，本次请求不会自动生效。");
     } else if (draft.kind === "account_bind") {
-      const observation = db.prepare(`SELECT id,observed_at,json_array_length(content_json,'$.positions') positions,
-        json_array_length(content_json,'$.open_orders') orders FROM context_records
-        WHERE account_id=? AND kind='observation' AND source='synthetic' ORDER BY rowid DESC LIMIT 1`).get(account);
-      if (!observation) return refuse_session_command("missing_snapshot", "缺少合成账户快照。");
-      items.push({ kind: draft.kind, account, intent: { action: "bind", account_ref: account, snapshot, observation_ref: observation.id } });
-      lines.push(`绑定合成账户 ${account}，当前代次 ${snapshot.account_generation}。`,
-        `合成数据采集于 ${new Date(z.int().parse(observation.observed_at)).toISOString()}，持仓 ${observation.positions} 项，挂单 ${observation.orders} 项。`,
-        observation.positions === 0 && observation.orders === 0 ? "合成快照为空。空仓不会自动解绑。"
-          : "合成快照有持仓和挂单，会影响可用资金与风险。保留原状，不清仓、不撤单、不继承批准。");
+      const simulator_history = input.simulate === true;
+      const observation = db.prepare(`SELECT observed_at,
+        CASE WHEN json_type(content_json,'$.positions')='array' THEN json_array_length(content_json,'$.positions') END positions,
+        CASE WHEN json_type(content_json,'$.open_orders')='array' THEN json_array_length(content_json,'$.open_orders') END orders
+        FROM context_records WHERE account_id=? AND kind='observation' AND source='synthetic'
+        AND ((?=0 AND session_id IS NULL AND scope_json='{}') OR (?=1 AND session_id=?
+          AND json_type(scope_json,'$.simulator')='true' AND json_extract(scope_json,'$.generation')=?))
+        ORDER BY observed_at DESC, rowid DESC LIMIT 1`).get(account, Number(simulator_history), Number(simulator_history),
+        session_ref, snapshot.account_generation);
+      if (!observation && !simulator_history) return refuse_session_command("missing_snapshot", "缺少合成账户快照。");
+      items.push({ kind: draft.kind, account, intent: { action: "bind", account_ref: account, snapshot } });
+      lines.push(`绑定合成账户 ${account}，当前代次 ${snapshot.account_generation}。`);
+      if (observation) {
+        const time = new Date(z.int().parse(observation.observed_at)).toISOString();
+        const positions = observation.positions === null ? "未知" : `${observation.positions} 项`;
+        const orders = observation.orders === null ? "未知" : `${observation.orders} 项`;
+        lines.push(`${simulator_history ? "本会话上一代" : ""}合成数据采集于 ${time}，持仓 ${positions}，挂单 ${orders}。`);
+      } else {
+        lines.push("持仓和挂单尚未核实，绑定后可查询本代观测。");
+      }
+      lines.push(observation?.positions === 0 && observation.orders === 0 ? "合成快照为空。空仓不会自动解绑。"
+        : `${simulator_history ? "" : "合成快照有"}持仓和挂单，会影响可用资金与风险。保留原状，不清仓、不撤单、不继承批准。`);
       if (snapshot.account_owner || snapshot.session_owner) lines.push("已有占用。释放后请重新选择，本次请求不会自动生效。");
     } else {
       items.push({ kind: draft.kind, account, intent: { action: "unbind", binding_ref: draft.binding_ref, snapshot } });

@@ -13,6 +13,7 @@ type Position = SimulatorAccount["positions"][number];
 const account_order = z.strictObject({
   request: submission,
   accepted_at_ms: order.shape.accepted_at_ms,
+  order_id: order.shape.order_id,
   cumulative_filled: order.shape.cumulative_filled,
   remaining_quantity: order.shape.remaining_quantity,
 });
@@ -89,7 +90,7 @@ export function open_ledger_for_tests() {
   const select_fills = db.prepare(`SELECT ${fill_columns} FROM fills WHERE order_id = ? ORDER BY length(fill_id), fill_id`);
   const select_order_updates = db.prepare("SELECT revision, snapshot, fill_id FROM order_updates WHERE order_id = ? ORDER BY revision");
   const select_account_orders = db.prepare(`
-    SELECT receipts.request, orders.accepted_at AS accepted_at_ms,
+    SELECT receipts.request, orders.order_id, orders.accepted_at AS accepted_at_ms,
       coalesce(json_extract(updates.snapshot, '$.cumulative_filled'), orders.cumulative_filled) AS cumulative_filled,
       coalesce(json_extract(updates.snapshot, '$.remaining_quantity'), orders.remaining_quantity) AS remaining_quantity
     FROM orders
@@ -130,13 +131,16 @@ export function open_ledger_for_tests() {
     }
     let available = quantity_units("50000");
     const accounted_attempt_refs: string[] = [];
+    const open_orders: NonNullable<SimulatorAccount["open_orders"]> = [];
     const order_impacts: NonNullable<SimulatorAccount["execution"]["order_impacts"]> = [];
     for (const row of select_account_orders.all(account_id)) {
-      const { request, accepted_at_ms, cumulative_filled, remaining_quantity } = account_order.parse(read_request(row));
+      const { request, order_id, accepted_at_ms, cumulative_filled, remaining_quantity } = account_order.parse(read_request(row));
       const { trade, client_order_id } = request;
       if (trade === undefined) continue;
       const filled = quantity_units(cumulative_filled);
       const remaining = quantity_units(remaining_quantity);
+      if (remaining > 0n) open_orders.push({ exchange_order_id: String(order_id), market: trade.market,
+        side: trade.side, remaining_quantity });
       const { market, position_effect } = trade;
       const increase = position_effect === "increase";
       const collateral = (increase ? filled + remaining : filled) * collateral_per_unit[market];
@@ -165,7 +169,7 @@ export function open_ledger_for_tests() {
       if (quantity > held) reducible.push({ market, side, quantity: format_units(quantity - held) });
     }
     return {
-      account_id, observed_at_ms: Date.now(), positions,
+      account_id, observed_at_ms: Date.now(), positions, open_orders,
       margin: { kind: "known", value: { asset: "USDC", available: format_units(available) } },
       execution: { frozen: false, combination: "independent", reducible, accounted_attempt_refs, order_impacts },
     };

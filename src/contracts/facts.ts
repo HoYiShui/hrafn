@@ -18,8 +18,9 @@ function field<T extends z.ZodType>(schema: T) {
   ]);
 }
 const balances = field(z.array(z.strictObject({ asset: identifier, total: decimal, available: decimal })));
-const positions = field(z.array(z.strictObject({ market: identifier, side: z.enum(["long", "short"]), quantity: decimal,
-  entry_price: field(decimal), unrealized_pnl: field(decimal) })));
+const position_quantity = z.strictObject({ market: identifier, side: z.enum(["long", "short"]), quantity: decimal });
+const positions = field(z.array(position_quantity.extend({ entry_price: field(decimal), unrealized_pnl: field(decimal) })));
+const reducible = field(z.array(position_quantity));
 const orders = field(z.array(z.strictObject({ exchange_order_id: identifier, market: identifier, side: z.enum(["buy", "sell"]),
   remaining_quantity: decimal, price: field(decimal) })));
 const margin = field(z.strictObject({ asset: identifier, equity: decimal, used: decimal, available: decimal, maintenance: decimal }));
@@ -33,7 +34,7 @@ export const account_observation = z.strictObject({ ...fields, source_time_us: s
 export type Observation = z.output<typeof account_observation>;
 export const source_version = z.strictObject({ record_ref: z.custom<ContextRecordRef>(v => z.uuid().safeParse(v).success),
   revision: z.custom<Revision>(v => parse_revision(v).kind === "ok") });
-export const account_facts = z.strictObject({ ...fields, account_ref: z.custom<AccountRef>(v => z.uuid().safeParse(v).success
+export const account_facts = z.strictObject({ ...fields, reducible: reducible.optional(), account_ref: z.custom<AccountRef>(v => z.uuid().safeParse(v).success
     || v === "demo-open" || v === "demo-empty"), observed_at_ms: timestamp, source: source_version,
   source_time_us: source_time, status, reason: identifier, exchange, network: identifier,
   binding_ref: z.uuid(), generation: z.int().positive() }) satisfies z.ZodType<AccountFacts>;

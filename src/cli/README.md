@@ -52,6 +52,8 @@ Use `health-pin --request-id change-1 --revision 1 --enabled false` to disable t
 
 Use `account-read <account_ref>` to see the current read authorization. To change it, supply `grant` or `revoke`, `--revision` with the reported revision, and `--confirm`. Use `facts <session_ref> --refresh` after confirming the separate account binding. [Account setup and replay commands](../../docs/READ_ONLY_FACTS.md)
 
+With simulation enabled, confirm the demo account binding, then run `facts <session_ref> --refresh`. Copy `account.source` into the proportion order's `quantity.basis`. Read the current position and its available reduction quantity in `account.positions` and `account.reducible`. A legacy simulator response with no `open_orders` field appears as unknown in the CLI.
+
 ## Follow a Session
 
 Run `mise exec -- pnpm --silent hrafn session <session_ref>` to read Watch status, reminders, and discussion history. To submit a structured command, add `--request-id <id>` and pass its JSON on stdin. Use the same request ID and JSON after a disconnect. [Watch commands and examples](../../docs/SESSION_WATCH.md)

@@ -78,16 +78,20 @@ export async function start_session_runtime(database: string, sources: FactSourc
     return group;
   }
 
+  const refresh_simulated_account = simulation && (async (binding: BindingIdentity, signal: AbortSignal) => {
+    if (signal.aborted) return false;
+    const account = await simulation.sender.get_account(`sim-${binding.account_ref}`, signal).catch(() => null);
+    if (!account || signal.aborted) return false;
+    return db.execute("record_simulated_account", { binding, account });
+  });
+
   async function refresh_accounts(binding_ref?: string, signal?: AbortSignal, account_ref?: z.infer<typeof demo_account>) {
-    if (!simulation) return;
-    const { sender } = simulation;
+    if (!refresh_simulated_account) return;
     const bindings = (await db.execute("list_due_simulated_accounts", binding_ref))
       .filter(binding => account_ref === undefined || binding.account_ref === account_ref);
     await Promise.all(bindings.map(binding => run_binding_work(binding, async cancelled => {
       const stop = signal ? AbortSignal.any([signal, cancelled]) : cancelled;
-      if (stop.aborted) return;
-      const account = await sender.get_account(`sim-${binding.account_ref}`, stop).catch(() => null);
-      if (account && !stop.aborted) await db.execute("record_simulated_account", { binding, account });
+      await refresh_simulated_account(binding, stop);
     })));
   }
 
@@ -200,7 +204,7 @@ export async function start_session_runtime(database: string, sources: FactSourc
   }
 
   const replay = create_mark_replay_reader();
-  const { get_session_facts, refresh_market } = create_fact_reader(db, sources, run_binding_work);
+  const { get_session_facts, refresh_market } = create_fact_reader(db, sources, run_binding_work, refresh_simulated_account);
   const market = sources.market;
   async function sample_books(signal: AbortSignal) {
     while (!signal.aborted) {
