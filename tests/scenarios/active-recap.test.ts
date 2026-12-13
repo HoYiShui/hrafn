@@ -50,7 +50,7 @@ function store_recap_job_for_tests(db: DatabaseSync, episode: Episode, status: "
   assert.equal(db.prepare(`INSERT INTO jobs (id,kind,scope_id,dedupe_key,payload_json,schema_version,status,available_at,max_attempts,
     created_at,finished_at,claim_generation,lease_owner,lease_expires_at)
     SELECT ?,'recap',id,?,?,1,?,?,3,?,?,?,?,? FROM conversation_scopes WHERE session_id=?`)
-    .run(work, `recap:${episode.id}`, JSON.stringify(payload), status, episode.at, episode.at,
+    .run(work, `recap:${episode.id}`, JSON.stringify(payload), status, status === "queued" ? episode.at + 60_000 : episode.at, episode.at,
       finished ? episode.at : null, running ? 1 : 0, running ? randomUUID() : null, running ? episode.at + 60_000 : null, episode.session).changes, 1);
   return work;
 }

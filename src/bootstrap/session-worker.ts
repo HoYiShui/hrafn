@@ -3,8 +3,10 @@ import type { WorkerOptions } from "../store/db-protocol.js";
 import { serve_database } from "../store/db-service.js";
 import { session_operations } from "../tool_runtime/session.js";
 import { execution_operations } from "../trading/execution.js";
+import { episode_operations } from "../trading/episodes.js";
+import { recap_operations } from "../context/recap.js";
 
-const operations = { ...session_operations, ...execution_operations };
+const operations = { ...session_operations, ...execution_operations, ...episode_operations, ...recap_operations };
 export type SessionOperations = typeof operations;
 
 if (!parentPort) throw new Error("Session worker requires core");

@@ -111,7 +111,7 @@ test("manual attribution of a reconciled order preserves its original submission
   assert.ok(submission);
   const { account_id, client_order_id } = submission.request;
   await simulator.fill_next({ account_id, client_order_id }, { sequence: 1, quantity: "0.01" });
-  await wait_for_for_tests(() => !!get_fill() && !db.prepare(`SELECT 1 FROM jobs
+  await wait_for_for_tests(() => !!get_fill()?.episode_id && !db.prepare(`SELECT 1 FROM jobs
     WHERE item_id=? AND kind='reconcile_order' AND status IN ('queued','running')`).get(item_ref), 8000);
   const order = get_order();
   const fill = get_fill();
@@ -123,9 +123,8 @@ test("manual attribution of a reconciled order preserves its original submission
   const approvals = get_approvals();
   const attempt = get_attempt();
   const attribution = { fact: { kind: "order", order_ref: order.id }, expected_revision: order.revision,
-    target: { kind: "new_episode", system_version_ref: session.system_version_ref,
-      start: { fact: { kind: "fill", fill_ref: fill.id }, started_at_ms: fill.executed_at }, previous: { kind: "first_episode" } },
-    basis: `Use the actual fill to start this episode. Display ${pending.approve.args.view_ref} is background.` };
+    target: { kind: "unresolved" },
+    basis: `Hold this order for review. Keep the actual fill. Display ${pending.approve.args.view_ref} is background.` };
   const model = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -162,12 +161,15 @@ test("manual attribution of a reconciled order preserves its original submission
   const receipt = get_receipt();
   assert.equal(receipt?.status, "succeeded", JSON.stringify(receipt));
   const result = z.object({ input_ref: z.literal(event_ref), attribution_record_ref: z.uuid(), revision: z.int().positive(),
-    target: z.object({ kind: z.literal("episode"), disposition: z.literal("created"), episode_ref: z.uuid() }) })
+    target: z.object({ kind: z.literal("unresolved") }) })
     .parse(JSON.parse(z.string().parse(receipt?.result_json)));
   assert.equal(result.revision, z.int().parse(order.revision) + 1);
   assert.equal(order.attribution_source, "submission");
   assert.equal(order.origin_session_id, session.session_ref);
-  assert.deepEqual({ ...get_order() }, { ...order, revision: result.revision, episode_id: result.target.episode_ref,
+  assert.ok(fill.episode_id);
+  assert.equal(order.episode_id, fill.episode_id);
+  assert.equal(db.prepare("SELECT count(*) n FROM trading_episodes").get()?.n, 1);
+  assert.deepEqual({ ...get_order() }, { ...order, revision: result.revision, episode_id: null,
     attribution_record_id: result.attribution_record_ref });
   assert.deepEqual(get_fill(), fill);
   assert.deepEqual(get_attempt(), attempt);
