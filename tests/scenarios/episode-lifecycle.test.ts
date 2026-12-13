@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { constants, DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import type { SimulatorAccount } from "../../src/adapters/exchanges/simulator/protocol.js";
@@ -229,6 +229,157 @@ for (const kind of ["fill", "order"] as const) {
   });
 }
 
+function insert_unverified_fills(f: ReturnType<typeof setup_for_tests>, count: number) {
+  const unverified = f.db.prepare(`INSERT INTO fills (id,account_id,exchange_namespace,exchange_fill_id,order_id,
+    origin_session_id,attribution_source,price,quantity,observation_id,executed_at,recorded_at)
+    SELECT ?,account_id,exchange_namespace,?,order_id,origin_session_id,attribution_source,price,quantity,
+      observation_id,?,? FROM fills WHERE exchange_fill_id='fill-1-1'`);
+  const at = f.tick();
+  f.write(() => {
+    for (let i = 0; i < count; i++) unverified.run(randomUUID(), `absent-${at}-${i}`, at, at);
+  });
+}
+
+test("new unverified rows cannot keep a complete flat interval waiting indefinitely", t => {
+  const f = setup_for_tests(t, "disk");
+  f.submit("BTC", "0.02").fill();
+  f.refresh([short("BTC", "0.02")]);
+  const closed = f.submit("BTC", "0.02", "reduce").fill();
+  f.refresh([]);
+  f.restart();
+  for (let i = 0; i < 2; i++) {
+    assert.ok(f.has_work());
+    f.advance();
+  }
+  for (let i = 0; i < 5 && !f.jobs().length; i++) {
+    insert_unverified_fills(f, 40);
+    if (f.has_work()) f.advance();
+  }
+  assert.equal(f.episodes()[0]?.finished_at, closed);
+  assert.equal(f.jobs().length, 1);
+});
+
+test("the worker reaches later verified fills under concurrent writes and leaves idle polls read-only", t => {
+  const f = setup_for_tests(t, "disk");
+  f.submit("BTC", "0.02").fill();
+  insert_unverified_fills(f, 65);
+  f.refresh([short("BTC", "0.02")]);
+  f.submit("ETH", "0.2").fill();
+  f.restart();
+  for (let i = 0; i < 8; i++) {
+    f.refresh([short("BTC", "0.02"), short("ETH", "0.2")]);
+    if (f.has_work()) f.advance();
+  }
+  assert.equal(f.db.prepare("SELECT count(*) n FROM fills WHERE episode_id IS NOT NULL").get()?.n, 2);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM fills WHERE episode_id IS NULL").get()?.n, 65);
+  f.write(() => {
+    for (let i = 0; i < 8; i++) assert.equal(f.has_work(), false);
+  });
+});
+
+test("a later order revision can corroborate a fill without appending a new fill or snapshot", t => {
+  const f = setup_for_tests(t, "disk");
+  const at = f.submit("BTC", "0.02").fill();
+  const revise = f.db.prepare("UPDATE orders SET status=?,revision=revision+1");
+  revise.run("unknown");
+  f.restart();
+  assert.equal(f.has_work(), false);
+  revise.run("filled");
+  f.drain();
+  assert.equal(f.episodes()[0]?.started_at, at);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM fills WHERE episode_id IS NOT NULL").get()?.n, 1);
+});
+
+test("idle polls and an unplanned write do not rescan episode evidence", t => {
+  const f = setup_for_tests(t);
+  f.submit("BTC", "0.02").fill();
+  f.drain();
+  f.db.setAuthorizer((action, table) => action === constants.SQLITE_READ
+    && (table === "fills" || table === "trading_episodes" || table === "context_records")
+    ? constants.SQLITE_DENY : constants.SQLITE_OK);
+  for (let i = 0; i < 10; i++) assert.equal(f.has_work(), false);
+  f.advance();
+});
+
+test("an earlier read clock cannot permanently hide an already recorded fill", t => {
+  const f = setup_for_tests(t);
+  const at = f.submit("BTC", "0.02").fill();
+  assert.equal(episode_operations.has_episode_work.run(f.db, at - 1), false);
+  f.drain();
+  assert.equal(f.episodes()[0]?.started_at, at);
+});
+
+test("a flat snapshot committed after the poll timestamp is checked again without another write", t => {
+  const f = setup_for_tests(t);
+  f.submit("BTC", "0.02").fill();
+  f.refresh([short("BTC", "0.02")]);
+  f.submit("BTC", "0.02", "reduce").fill();
+  f.drain();
+  const before = Date.now();
+  f.refresh([]);
+  assert.equal(episode_operations.has_episode_work.run(f.db, before), false);
+  f.drain();
+  assert.equal(f.jobs().length, 1);
+});
+
+test("a reduction after a verified flat interval cannot attach to the ended participation on recovery", t => {
+  const f = setup_for_tests(t, "disk");
+  f.submit("BTC", "0.02").fill();
+  f.refresh([short("BTC", "0.02")]);
+  const closed = f.submit("BTC", "0.02", "reduce").fill();
+  f.refresh([]);
+  f.refresh([short("ETH", "0.2")]);
+  const later = f.submit("ETH", "0.2", "reduce").fill();
+  f.refresh([]);
+  f.restart();
+  f.drain();
+  assert.equal(f.episodes()[0]?.finished_at, closed);
+  assert.equal(f.jobs().length, 1);
+  assert.equal(f.db.prepare("SELECT episode_id FROM fills WHERE executed_at=?").get(later)?.episode_id, null);
+});
+
+for (const unknown of ["order", "fill", "position"] as const) {
+  test(`a new ${unknown} of uncertain attribution on another market blocks closure`, t => {
+    const f = setup_for_tests(t);
+    f.submit("BTC", "0.02").fill();
+    f.refresh([short("BTC", "0.02")]);
+    f.drain();
+    if (unknown !== "position") {
+      const eth = f.submit("ETH", "0.2");
+      eth.fill();
+      f.attribute(unknown, eth.attempt_ref, null);
+    }
+    f.refresh([short("BTC", "0.02"), short("ETH", "0.2")]);
+    f.submit("BTC", "0.02", "reduce").fill();
+    f.refresh([short("ETH", "0.2")]);
+    f.drain();
+    assert.equal(f.episodes()[0]?.status, "ongoing");
+    assert.deepEqual(f.jobs(), []);
+  });
+}
+
+test("an unresolved fill that contradicts a flat snapshot cannot be ignored", t => {
+  const f = setup_for_tests(t);
+  f.submit("BTC", "0.02").fill();
+  f.refresh([short("BTC", "0.02")]);
+  f.drain();
+  const exit = f.submit("BTC", "0.02", "reduce");
+  f.refresh([short("BTC", "0.02")]);
+  const eth = f.submit("ETH", "0.2");
+  const publish = exit.defer_fill();
+  eth.fill();
+  f.attribute("fill", eth.attempt_ref, null);
+  publish();
+  const account = f.account();
+  account.positions = [];
+  account.execution.reducible = [];
+  account.execution.order_impacts = account.execution.order_impacts?.filter(i => i.trade.market !== "ETH") ?? [];
+  assert.ok(execution.record_simulated_account.run(f.db, { binding: f.binding, account }));
+  f.drain();
+  assert.equal(f.episodes()[0]?.status, "ongoing");
+  assert.deepEqual(f.jobs(), []);
+});
+
 test("an unresolved second market cannot disappear from an otherwise flat episode", t => {
   const f = setup_for_tests(t);
   f.submit("BTC", "0.02").fill();
@@ -446,18 +597,23 @@ for (const reason of ["external change", "preexisting same-side exposure", "miss
   });
 }
 
-test("a delayed observation of an earlier fill uses the original generation, never the replacement's flat snapshot", t => {
-  const f = setup_for_tests(t);
+test("a fill reported the next day uses its execution time and original generation, never the replacement's flat snapshot", t => {
+  const f = setup_for_tests(t, "disk");
   const order = f.submit("BTC", "0.02");
   const at = f.tick();
   assert.equal(f.approve({ kind: "account_unbind", binding_ref: f.binding_ref }).state, "closing");
   f.write(() => session_operations.release_binding.run(f.db, { binding: f.binding, exited: 1, instance: randomUUID(), now: f.tick() }));
   const replacement = f.approve({ kind: "account_bind", account_ref });
   assert.equal(replacement.generation, 2);
+  f.tick(86_400_000);
   order.fill("0.02", at);
   const binding = { ...f.binding, binding_ref: replacement.binding_ref, generation: 2 };
   assert.ok(execution.record_simulated_account.run(f.db, { binding, account: f.account() }));
+  f.restart();
   f.drain();
+  assert.ok(f.db.prepare(`SELECT 1 FROM fills f JOIN context_records r ON r.id=f.observation_id
+    WHERE f.executed_at=? AND f.recorded_at>=? AND r.content_json->>'$.fills[0].executed_at_ms'=f.executed_at`)
+    .get(at, at + 86_400_000));
   assert.equal(f.episodes()[0]?.started_at, at);
   assert.equal(f.episodes()[0]?.status, "ongoing");
   assert.equal(f.db.prepare(`SELECT json_extract(r.scope_json,'$.binding_ref') b FROM fills f

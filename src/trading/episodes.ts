@@ -28,17 +28,20 @@ function get_fill_change(db: DatabaseSync, fill_ref: string, now: number): Chang
   const ongoing = active && episode.safeParse(active);
   if (ongoing && !ongoing.success) return;
   let current = ongoing?.data ?? null;
-  if (!current || row.sent_at < current.started_at) {
+  if (!current || row.sent_at <= current.started_at) {
     const prior = db.prepare(`${select_episode} WHERE e.session_id=? AND e.status='ended'
       AND e.finished_at>=? ORDER BY e.finished_at LIMIT 1`).get(row.session_ref, row.sent_at);
     if (prior) {
       const parsed = episode.safeParse(prior);
-      if (!parsed.success || row.executed_at < parsed.data.started_at || row.executed_at > parsed.data.finished_at!) return;
+      if (!parsed.success || parsed.data.finished_at === null || row.executed_at < parsed.data.started_at
+        || row.executed_at > parsed.data.finished_at) return;
       current = parsed.data;
     }
   }
-  if (current?.status === "ongoing" && trade.position_effect === "increase" && row.executed_at > current.started_at) {
+  if (current && row.executed_at < current.started_at && trade.position_effect === "reduce") return;
+  if (current?.status === "ongoing" && row.executed_at > current.started_at) {
     const proof = get_closure(db, current, now);
+    if (proof?.kind === "deferred") return;
     if (proof && proof.observed_at < row.executed_at) return { kind: "closure", current, proof };
   }
   if (current) {
@@ -82,17 +85,17 @@ function record_participation(db: DatabaseSync, fact: ConfirmedFill, current: Ep
   }
   if (!row.order_episode) {
     const change = db.prepare(`UPDATE orders SET episode_id=?,attribution_record_id=?,revision=revision+1
-      WHERE id=? AND revision=? AND attribution_source='submission' AND episode_id IS NULL`)
+      WHERE id=? AND revision=? AND attribution_source='submission' AND episode_id IS NULL AND attribution_record_id IS NULL`)
       .run(id, attribution.record_ref, row.order_ref, row.order_revision);
     if (change.changes !== 1) throw new Error("Order attribution conflict");
   }
   const change = db.prepare(`UPDATE fills SET episode_id=?,attribution_record_id=?,revision=revision+1
-    WHERE id=? AND revision=? AND attribution_source='submission' AND episode_id IS NULL`)
+    WHERE id=? AND revision=? AND attribution_source='submission' AND episode_id IS NULL AND attribution_record_id IS NULL`)
     .run(id, attribution.record_ref, row.fill_ref, row.fill_revision);
   if (change.changes !== 1) throw new Error("Fill attribution conflict");
 }
 
-type Closure = NonNullable<ReturnType<typeof get_closure>>;
+type Closure = Extract<ReturnType<typeof get_closure>, { kind: "verified" }>;
 type Recap = Extract<BackgroundJobAuthorization, { job_kind: "recap" }>;
 type RecapPayload = Omit<Recap, "authorized"> & { authorized: Omit<Recap["authorized"], "kind"> };
 
@@ -113,33 +116,58 @@ function finish_episode(db: DatabaseSync, current: Episode, proof: Closure, now:
     .run(randomUUID(), session_id, `recap:${id}`, JSON.stringify(payload), now, now);
 }
 
-// Cursors are only scan hints. Restart reads the append-only inputs again, and a rollback leaves the candidate visible.
-const cursors = new WeakMap<DatabaseSync, { fill: number; context: number }>();
-function get_next_change(db: DatabaseSync, now: number): Change | undefined {
-  const cursor = cursors.get(db) ?? { fill: 0, context: 0 };
-  cursors.set(db, cursor);
-  const rows = db.prepare(`SELECT rowid,id,episode_id,attribution_source FROM fills WHERE rowid>? ORDER BY rowid LIMIT 32`).all(cursor.fill);
-  for (const row of rows) {
-    if (!row.episode_id && row.attribution_source === "submission") {
-      const change = get_fill_change(db, z.string().parse(row.id), now);
-      if (change) return change;
-    }
-    cursor.fill = z.int().parse(row.rowid);
+type Scan = {
+  revision: string;
+  retry_at: number;
+  fills: { through: number; executed_at: number; rowid: number } | null;
+  session: string;
+  complete: boolean;
+};
+const scans = new WeakMap<DatabaseSync, Scan>();
+const batch = 32;
+
+// Bound each pass by insertion order, but evaluate participation in execution order.
+// A revision change during the pass schedules another pass instead of starving later pages.
+function get_next_change(db: DatabaseSync, now: number, revision: string): Change | undefined {
+  let scan = scans.get(db);
+  if (scan?.complete && scan.revision === revision && now < scan.retry_at) return;
+  if (!scan || scan.complete) {
+    const through = z.int().parse(db.prepare("SELECT coalesce(max(rowid),0) last_fill FROM fills").get()?.last_fill);
+    scan = { revision, retry_at: Infinity, fills: { through, executed_at: -1, rowid: 0 }, session: "", complete: false };
+    scans.set(db, scan);
   }
-  const checked = new Set<string>();
-  const events = db.prepare(`SELECT rowid,session_id,source FROM context_records WHERE rowid>? ORDER BY rowid LIMIT 128`).all(cursor.context);
-  for (const event of events) {
-    if ((event.source === "synthetic" || event.source === "episode:participation")
-      && typeof event.session_id === "string" && !checked.has(event.session_id)) {
-      checked.add(event.session_id);
-      const result = episode.safeParse(db.prepare(`${select_episode} WHERE e.session_id=? AND e.status='ongoing'`).get(event.session_id));
-      if (result.success) {
-        const proof = get_closure(db, result.data, now);
-        if (proof) return { kind: "closure", current: result.data, proof } as const;
+  if (scan.fills) {
+    const rows = db.prepare(`SELECT f.rowid,f.id,f.executed_at,max(f.recorded_at,o.recorded_at) ready_at
+      FROM fills f JOIN orders o ON o.id=f.order_id
+      WHERE f.rowid<=? AND f.episode_id IS NULL AND f.attribution_source='submission' AND f.attribution_record_id IS NULL
+        AND (o.episode_id IS NOT NULL OR o.attribution_record_id IS NULL)
+        AND (f.executed_at,f.rowid)>(?,?) ORDER BY f.executed_at,f.rowid LIMIT ?`)
+      .all(scan.fills.through, scan.fills.executed_at, scan.fills.rowid, batch);
+    for (const row of rows) {
+      const ready = z.int().parse(row.ready_at);
+      if (ready > now) scan.retry_at = Math.min(scan.retry_at, ready);
+      else {
+        const change = get_fill_change(db, z.string().parse(row.id), now);
+        if (change) return change;
       }
+      scan.fills.executed_at = z.int().parse(row.executed_at);
+      scan.fills.rowid = z.int().parse(row.rowid);
     }
-    cursor.context = z.int().parse(event.rowid);
+    if (rows.length === batch) return;
+    scan.fills = null;
   }
+  const active = db.prepare(`${select_episode} WHERE e.status='ongoing' AND e.session_id>?
+    ORDER BY e.session_id LIMIT ?`).all(scan.session, batch);
+  for (const row of active) {
+    const result = episode.safeParse(row);
+    if (result.success) {
+      const proof = get_closure(db, result.data, now);
+      if (proof?.kind === "verified") return { kind: "closure", current: result.data, proof };
+      if (proof?.kind === "deferred") scan.retry_at = Math.min(scan.retry_at, proof.retry_at);
+    }
+    scan.session = z.string().parse(row.session_id);
+  }
+  scan.complete = active.length < batch;
 }
 
 // data_version covers other connections, total_changes covers this worker. Never apply a stale read plan.
@@ -151,19 +179,21 @@ const pending = new WeakMap<DatabaseSync, { change: Change; revision: string }>(
 export const episode_operations = {
   has_episode_work: define_operation("read", z.int().nonnegative(), (db, now) => {
     pending.delete(db);
-    const change = get_next_change(db, now);
+    const revision = z.string().parse(get_database_revision(db));
+    const change = get_next_change(db, now, revision);
     if (!change) return false;
-    pending.set(db, { change, revision: z.string().parse(get_database_revision(db)) });
+    scans.delete(db);
+    pending.set(db, { change, revision });
     return true;
   }),
   advance_episodes: define_operation("write", z.undefined(), db => {
     const now = Date.now();
     const plan = pending.get(db);
     pending.delete(db);
-    if (plan && plan.revision !== get_database_revision(db)) return null;
-    const change = plan?.change ?? get_next_change(db, now);
-    if (change?.kind === "participation") record_participation(db, change.fact, change.current, now);
-    if (change?.kind === "closure" && is_fresh_execution_observation(change.proof, now)) {
+    if (!plan || plan.revision !== get_database_revision(db)) return null;
+    const { change } = plan;
+    if (change.kind === "participation") record_participation(db, change.fact, change.current, now);
+    if (change.kind === "closure" && is_fresh_execution_observation(change.proof, now)) {
       finish_episode(db, change.current, change.proof, now);
     }
     return null;

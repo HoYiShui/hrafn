@@ -54,7 +54,7 @@ const confirmed_fill = `SELECT f.id fill_ref,f.revision fill_revision,f.exchange
   JOIN order_attempts a ON a.id=o.attempt_id AND a.operation_key='place' AND a.status='succeeded'
     AND a.client_order_id='synthetic-'||a.id AND a.sent_at<=f.executed_at
   JOIN account_bindings b ON b.id=a.binding_id AND b.opened_at<=a.sent_at
-    AND (b.closed_at IS NULL OR f.executed_at<=b.closed_at)
+    AND (b.closed_at IS NULL OR f.executed_at<b.closed_at)
   JOIN proposal_items i ON i.id=a.item_id AND i.kind='order' AND i.status IN ('executing','completed')
   JOIN proposal_decisions d ON d.id=i.approval_decision_id AND d.action='approve' AND d.outcome='accepted'
     AND d.created_at<=a.sent_at
@@ -65,8 +65,10 @@ const confirmed_fill = `SELECT f.id fill_ref,f.revision fill_revision,f.exchange
   JOIN context_records r ON r.id=o.last_observation_id AND ${observation_scope("r")}
   JOIN context_records s ON s.id=f.observation_id AND ${observation_scope("s")}
   WHERE f.id=? AND f.exchange_namespace='simulator' AND f.attribution_source='submission'
-    AND o.attribution_source='submission' AND f.executed_at<=s.observed_at AND s.observed_at<=s.created_at
-    AND s.created_at<=? AND r.observed_at<=r.created_at AND r.created_at<=?`;
+    AND f.episode_id IS NULL AND f.attribution_record_id IS NULL
+    AND o.attribution_source='submission' AND (o.episode_id IS NOT NULL OR o.attribution_record_id IS NULL)
+    AND f.executed_at<=s.observed_at AND s.observed_at<=s.created_at AND s.created_at<=f.recorded_at
+    AND f.recorded_at<=? AND r.observed_at<=r.created_at AND r.created_at<=o.recorded_at AND o.recorded_at<=?`;
 
 export function get_confirmed_fill(db: DatabaseSync, fill_ref: string, now: number) {
   const parsed = native_fill.safeParse(db.prepare(confirmed_fill).get(fill_ref, now, now));
