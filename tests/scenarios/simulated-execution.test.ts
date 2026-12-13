@@ -126,20 +126,6 @@ async function create_execution_session(app: App) {
 
 type ExecutionSession = Awaited<ReturnType<typeof create_execution_session>>;
 
-function record_execution_observation_for_tests(app: App, session: ExecutionSession) {
-  using db = new DatabaseSync(app.db, { timeout: 5000 });
-  db.exec("PRAGMA foreign_keys=ON");
-  // Sizing selects the latest observation that strictly predates the sealed view.
-  const observed_at = Date.now() - 1;
-  db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,revision,
-    content_json,schema_version,observed_at,created_at) VALUES (?,'observation',?,?,?,'synthetic',1,?,1,?,?)`)
-    .run(randomUUID(), session.session_ref, account, JSON.stringify({ binding_ref: session.binding_ref,
-      generation: session.generation }), JSON.stringify({ positions: [], open_orders: [],
-      margin: { kind: "known", value: { asset: "USDC", available: "50000" } },
-      execution: { frozen: false, combination: "independent", reducible: [] },
-    }), observed_at, observed_at);
-}
-
 async function present_order(app: App, session: ExecutionSession) {
   return order_display.parse(await post_session(app, session.session_ref, { kind: "order", items: [{ action: "place",
     account_ref: account, binding_ref: session.binding_ref, system_version_ref: session.version_ref, market: "BTC", side: "buy",
@@ -149,7 +135,6 @@ async function present_order(app: App, session: ExecutionSession) {
 }
 
 async function approve_orders(app: App, session: ExecutionSession, size: number) {
-  record_execution_observation_for_tests(app, session);
   const drafts = await Promise.all(Array.from({ length: size }, () => present_order(app, session)));
   for (const [index, { approve }] of drafts.entries()) {
     const receipt = index === 0 ? await call_session_cli(app, session.session_ref, approve)
@@ -324,6 +309,56 @@ test("recover lost submission replies with core stopped and check no resend acro
   }
 });
 
+test("a second market waits for the first receipt and resumes after manual review is requested", { timeout: 60_000 }, async t => {
+  const f = await start_execution_for_tests(t, "hide_filled_history");
+  const core = await f.start_core();
+  const session = await create_execution_session(f.app);
+  const items = ["BTC", "ETH"].map(market => ({ action: "place", account_ref: account, binding_ref: session.binding_ref,
+    system_version_ref: session.version_ref, market, side: "sell", position_effect: "increase",
+    quantity: { kind: "absolute", quantity, unit: "base" }, method: { kind: "market" },
+    protections: [], account_impact: "independent simulated markets" }));
+  const draft = display.parse(await post_session(f.app, session.session_ref, { kind: "order", items }));
+  const approval = await call_session_cli(f.app, session.session_ref, draft.approve);
+  const [first, second] = z.tuple([z.uuid(), z.uuid()]).parse(approval.item_refs);
+  using db = new DatabaseSync(f.app.db, { readOnly: true, timeout: 1000 });
+  const scope = z.string().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session.session_ref)?.id);
+  const inspect = async () => {
+    const result = await f.app.cli(["inspect", "--execution", "--db", f.app.db, "--scope", scope]);
+    assert.equal(result.status, 0, result.stderr);
+    return z.object({ execution: z.object({ order_attempts: z.object({ total: z.int(), unknown: z.int(), manual_review_requested: z.int() }),
+      orders: z.object({ total: z.int() }), fills: z.object({ total: z.int() }) }) }).parse(JSON.parse(result.stdout)).execution;
+  };
+  const waiting = db.prepare(`SELECT status,json_extract(error_json,'$.reason') reason FROM jobs WHERE kind='submit_order' AND item_id=?`);
+  await wait_for_role_evidence(core, "second member still pending", () => waiting.get(second),
+    row => row?.status === "queued" && row.reason === "awaiting_combination_predecessor");
+  const reconciler = f.start_reconciler();
+  const reviews = db.prepare("SELECT count(*) n FROM order_attempts WHERE manual_review_requested_at IS NOT NULL");
+  await wait_for_role_evidence(reconciler, "durable manual review", () => reviews.get()?.n, n => n === 1);
+  const held = await f.simulator.inspect();
+  assert_original_attempts(db, session, [first], held);
+  assert.equal(held.receipts.length, 1);
+  assert.deepEqual(await inspect(), { order_attempts: { total: 1, unknown: 1, manual_review_requested: 1 },
+    orders: { total: 0 }, fills: { total: 0 } });
+  await f.simulator.release(get_submission_ref(held));
+  const resumed = await wait_for_role_evidence(core, "second member dispatched once", () => f.simulator.inspect(),
+    ledger => ledger.receipts.length === 2);
+  assert.deepEqual(resumed.receipts.map(row => row.request.trade?.market), ["BTC", "ETH"]);
+  await f.simulator.release(order_ref.parse({ account_id: resumed.receipts[1]?.request.account_id,
+    client_order_id: resumed.receipts[1]?.request.client_order_id }));
+  await wait_for_reconciliation(reconciler, db, 2, 2);
+  const settled = await inspect();
+  assert.equal(settled.order_attempts.unknown, 0);
+  assert.equal(settled.order_attempts.manual_review_requested, reviews.get()?.n);
+  assert.equal(settled.orders.total, 2);
+  assert.equal(settled.fills.total, 2);
+  const ledger = await f.simulator.inspect();
+  assert_reconciled_orders(db, session, [first, second], ledger);
+  assert.equal(ledger.receipts.length, 2);
+  assert.equal(db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key=?").get(`submit_order:${second}:waiting`)?.n, 1);
+  assert.equal(db.prepare(`SELECT count(*) n FROM outbox_messages WHERE dedupe_key LIKE 'reconcile_order:%:manual_review'`).get()?.n,
+    reviews.get()?.n);
+});
+
 test("requires separate simulator capabilities and leaves execution disabled without a sender", { timeout: 30_000 }, async t => {
   const f = await start_execution_for_tests(t, "normal");
   const denied = { account_id: `sim-${account}`, client_order_id: `synthetic-${randomUUID()}` };
@@ -353,7 +388,6 @@ test("unbind an in-flight sender and reconcile late acceptance to its original S
   const core = await f.start_core();
   using db = new DatabaseSync(f.app.db, { readOnly: true, timeout: 500 });
   const original = await create_execution_session(f.app);
-  record_execution_observation_for_tests(f.app, original);
   const stale = await present_order(f.app, original);
   const unbind = display.parse(await post_session(f.app, original.session_ref, {
     kind: "account_unbind", binding_ref: original.binding_ref,
