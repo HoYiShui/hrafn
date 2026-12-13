@@ -23,7 +23,11 @@ mise exec -- pnpm --silent hrafn facts "$SESSION_REF" --refresh
 mise exec -- pnpm --silent hrafn session "$SESSION_REF" --limit 50
 ```
 
-第一条读取当前绑定的持仓和挂单。比例减仓使用 `account.source` 中的原始引用和修订号。若绑定已失效或依据过期，重新查询并展示给用户确认。第二条读取该会话的通知。将返回的 `next_cursor` 传给 `--cursor` 直至为空。明确拒单不会形成成交，人工复核记录在恢复后仍可查。
+第一条刷新当前绑定的持仓和挂单。重启时，`core_ready` 只表示服务已启动，已有绑定的首份快照可能还在路上。展示新订单前，确认 `account.status` 为 `current`，账户、`binding_ref` 和 `generation` 与当前绑定一致，且 `account.source` 带有原始引用和修订号。比例减仓也要用这份来源。
+
+若展示时缺少原始账户依据，事后刷新不能让该项获得发送资格。出现 `missing_original_account_observation` 时，先刷新并核实依据，再生成新展示，请用户重新确认。旧批准不会补发。可用[重启场景](../tests/scenarios/execution.test.ts)复跑首份快照延迟的情况。
+
+第二条读取该会话的通知。将返回的 `next_cursor` 传给 `--cursor` 直至为空。明确拒单不会形成成交，人工复核记录在恢复后仍可查。
 
 ## 观察同一个隔离库
 

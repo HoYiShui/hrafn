@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { readFileSync } from "node:fs";
+import { createServer, request } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { z } from "zod";
+import { session_facts } from "../../src/contracts/facts.js";
 import { run_transaction } from "../../src/store/db-connection.js";
 import { session_operations } from "../../src/tool_runtime/session.js";
 import { execution_operations as execution } from "../../src/trading/execution.js";
@@ -68,7 +71,19 @@ async function create_order_client_for_tests(core: Awaited<ReturnType<typeof cre
     const [item_ref] = z.tuple([z.uuid()]).parse(result.item_refs);
     return { item_ref, replay: () => send(display.approve, id) };
   };
-  return { approve, present, send, binding_ref, unbind: () => decide({ kind: "account_unbind", binding_ref }) };
+  async function refresh_account_for_tests() {
+    const response = await core.api(`/v1/sessions/${session_ref}/facts?refresh=1`);
+    assert.equal(response.status, 200);
+    const facts = session_facts.extend({ schema_version: z.literal(1), session_ref: z.literal(session_ref) })
+      .parse(await response.json());
+    assert.equal(facts.account.status, "current");
+    assert.equal(facts.account.account_ref, intent.account_ref);
+    assert.equal(facts.account.binding_ref, binding_ref);
+    assert.equal(facts.account.generation, active.generation);
+    assert.ok(facts.account.source.record_ref);
+  }
+  return { approve, present, send, binding_ref, refresh_account_for_tests,
+    unbind: () => decide({ kind: "account_unbind", binding_ref }) };
 }
 
 test("approval cannot silently change a proposal-only view into a simulated submission", async t => {
@@ -117,6 +132,61 @@ test("a previously accepted order freezes collateral for the next independent in
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 1);
 });
 
+test("a late first account reply cannot authorize an order displayed before the restart refresh", async t => {
+  const f = await create_core_fixture_for_tests(t);
+  const simulator = await create_simulator_for_tests();
+  t.after(() => simulator.dispose());
+  const { send_access } = await simulator.start();
+  const initial = await f.start();
+  const session = await create_order_client_for_tests(f);
+  initial.child.kill("SIGTERM");
+  assert.equal((await initial.finished).status, 0);
+
+  const release = Promise.withResolvers<void>();
+  let held = false;
+  const proxy = createServer((incoming, response) => {
+    const upstream = request({ host: "127.0.0.1", port: send_access.port, method: incoming.method,
+      path: incoming.url, headers: incoming.headers, agent: false }, async reply => {
+      reply.on("error", () => response.destroy());
+      if (incoming.url?.startsWith("/account?")) {
+        held = true;
+        await release.promise;
+      }
+      response.writeHead(reply.statusCode ?? 502, reply.headers);
+      reply.pipe(response);
+    });
+    upstream.on("error", () => response.destroy());
+    incoming.pipe(upstream);
+  });
+  t.after(() => { release.resolve(); proxy.close(); proxy.closeAllConnections(); });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  const address = proxy.address();
+  assert.ok(address && typeof address !== "string");
+  await f.start({ HRAFN_SIM_SEND_PORT: String(address.port), HRAFN_SIM_SEND_TOKEN: send_access.token });
+  await wait_for_for_tests(() => held);
+  const early = await session.present();
+  release.resolve();
+  await session.refresh_account_for_tests();
+  const result = await session.send(early.approve);
+  assert.equal(result.state, "approved");
+  const [early_ref] = z.tuple([z.uuid()]).parse(result.item_refs);
+  using db = new DatabaseSync(f.db, { readOnly: true, timeout: 1000 });
+  const item = db.prepare("SELECT status,execution_json FROM proposal_items WHERE id=?");
+  await wait_for_for_tests(() => item.get(early_ref)?.status === "failed");
+  assert.equal(JSON.parse(z.string().parse(item.get(early_ref)?.execution_json)).reason, "missing_original_account_observation");
+  assert.equal((await simulator.inspect()).receipts.length, 0);
+  const fresh = await session.approve();
+  await fresh.replay();
+  const attempt = db.prepare("SELECT status FROM order_attempts WHERE item_id=?");
+  await wait_for_for_tests(() => attempt.get(fresh.item_ref)?.status === "succeeded");
+  assert.equal(attempt.get(early_ref), undefined);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 1);
+  const ledger = await simulator.inspect();
+  assert.equal(ledger.receipts.length, 1);
+  assert.equal(ledger.orders.length, 1);
+});
+
 test("enabling core sends only new approvals and reconciles the native order after core exits", async t => {
   const f = await create_core_fixture_for_tests(t);
   const simulator = await create_simulator_for_tests();
@@ -130,6 +200,7 @@ test("enabling core sends only new approvals and reconciles the native order aft
   const core = await f.start({ HRAFN_SIM_SEND_PORT: String(send_access.port), HRAFN_SIM_SEND_TOKEN: send_access.token });
   using db = new DatabaseSync(f.db, { timeout: 1000 });
   assert.equal((await historical.replay()).state, "approved");
+  await session.refresh_account_for_tests();
   const current = await session.approve();
   await current.replay();
   await wait_for_for_tests(() => db.prepare("SELECT status FROM order_attempts WHERE item_id=?").get(current.item_ref)?.status === "succeeded");
@@ -138,6 +209,8 @@ test("enabling core sends only new approvals and reconciles the native order aft
   const ledger = await simulator.inspect();
   assert.equal(ledger.receipts.length, 1);
   assert.equal(ledger.orders.length, 1);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 1);
+  assert.equal(db.prepare("SELECT id FROM order_attempts WHERE item_id=?").get(historical.item_ref), undefined);
   const prior = db.prepare("SELECT status,payload_json FROM jobs WHERE item_id=?").get(historical.item_ref);
   assert.deepEqual({ ...prior }, { status: "queued", payload_json: "{}" });
   const attempt = db.prepare("SELECT id,binding_id,request_json FROM order_attempts WHERE item_id=?").get(current.item_ref);
