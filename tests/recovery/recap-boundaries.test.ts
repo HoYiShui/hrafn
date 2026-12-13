@@ -177,6 +177,8 @@ test("a malformed Session route does not interrupt recap processing for the next
   }).then(() => undefined, (error: unknown) => String(error));
   assert.equal(f.reader.prepare("SELECT count(*) n FROM context_records WHERE session_id=? AND kind='recap'").get(malformed.session_ref)?.n, 0);
   assert.equal(f.reader.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key=?").get(malformed.key)?.n, 0);
+  assert.partialDeepStrictEqual(f.reader.prepare("SELECT status,error_json,lease_owner FROM jobs WHERE id=?").get(malformed.work),
+    { status: "cancelled", error_json: '{"kind":"invalid_route"}', lease_owner: null });
   const next_status = f.reader.prepare("SELECT status FROM jobs WHERE id=?").get(next.work)?.status;
   assert.equal(next_status, "succeeded", failure);
   assert.equal(failure, undefined);

@@ -73,7 +73,7 @@ const recap_call = `SELECT j.status,t.result_json,s.id step_id,t.id tool_call_re
     AND t.idempotency_key=j.dedupe_key AND s.tool_call_refs_json=json_array(t.id) AND p.state_json->>'tool_call_ref'=t.id
     AND (j.status='succeeded' OR (j.status='running' AND p.state_json->>'owner'=j.lease_owner))`;
 
-function close_failed_work(db: DatabaseSync, id: string, now: number, reason: "attempts_exhausted" | "source_changed" | "invalid_checkpoint") {
+function close_failed_work(db: DatabaseSync, id: string, now: number, reason: "attempts_exhausted" | "source_changed" | "invalid_checkpoint" | "invalid_route") {
   const error = JSON.stringify({ kind: reason });
   db.prepare(`UPDATE jobs SET status=?,lease_owner=NULL,lease_expires_at=NULL,finished_at=max(created_at,?),error_json=?
     WHERE id=?`).run(reason === "attempts_exhausted" ? "dead_letter" : "cancelled", now, error, id);
@@ -146,7 +146,12 @@ function submit_background_result(db: DatabaseSync, { owner, request }: z.output
     return null;
   }
   const session = db.prepare("SELECT route_json FROM trading_sessions WHERE id=?").get(row.session_id);
-  const target = route.parse(JSON.parse(z.string().parse(session?.route_json)));
+  const destination = route.safeParse(typeof session?.route_json === "string" ? JSON.parse(session.route_json) : null);
+  if (!destination.success) {
+    close_failed_work(db, row.work_ref, now, "invalid_route");
+    return null;
+  }
+  const target = destination.data;
   const result = receipt.parse({ record_ref: randomUUID(), revision: 1, message_ref: randomUUID() });
   const scope = { episode_ref: basis.authorized.episode_refs[0], system_version_ref: basis.pinned_version_ref };
   // A lost lease must discard the product, delivery and receipt together without failing the worker request.
