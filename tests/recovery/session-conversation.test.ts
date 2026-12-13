@@ -322,7 +322,7 @@ async function confirm_system_for_tests(app: Awaited<ReturnType<typeof setup_for
   return z.uuid().parse((await app.post(session, z.looseObject({}).parse(draft.approve))).version_ref);
 }
 
-test("Telegram Session accepts only a delivered reminder from this bot and Topic and sends one reply", async t => {
+async function verify_telegram_reminder_reply_for_tests(t: TestContext, agent_start: "before_question" | "after_notice") {
   const tg = await create_telegram_fixture_for_tests(t, 781);
   const app = await setup_for_tests(t, (body, res) => answer(res, [text(body.includes("native-question") ? "native-answer" : "silent-watch")]), tg.env);
   const topic = (id: number, text: string) => telegram_message_for_tests(id, text, { thread: topic_id });
@@ -351,23 +351,46 @@ test("Telegram Session accepts only a delivered reminder from this bot and Topic
   const external = topic(28, "bad-reference");
   const external_reply = { ...external, message: { ...external.message,
     external_reply: { message_id: parent.message_id, chat: { id: -222 } } } };
+  if (agent_start === "before_question") {
+    await app.start_agent();
+    const processed_watch = app.db.prepare("SELECT 1 FROM inbox_events WHERE source='core:follow' AND semantic_status='processed'");
+    await wait_for_for_tests(() => !!processed_watch.get());
+  }
   tg.updates.push(reply(20, { from: { id: 782, is_bot: true } }), reply(21, { message_thread_id: topic_id + 1 }),
     reply(22, { chat: { id: -222 } }), reply(23, { from: { id: 781, is_bot: false } }), reply(24, { message_id: 999 }),
     reply(25, { message_id: 701 }), reply(26, { message_thread_id: topic_id + 1 }, { thread: topic_id + 1, chat: chat_id }),
     reply(27, { chat: { id: -222 } }, { thread: topic_id, chat: -222 }), external_reply, reply(question_id));
   await wait_for_for_tests(() => tg.calls.some(c => c.args.offset === question_id + 1));
-  const recorded = app.db.prepare(`SELECT source_event_id,payload_json FROM inbox_events WHERE source='telegram:781'
+  const recorded = app.db.prepare(`SELECT id,source_event_id,payload_json,run_id FROM inbox_events WHERE source='telegram:781'
     AND CAST(source_event_id AS INTEGER)>=20`).all();
   assert.deepEqual(recorded.map(row => row.source_event_id), [String(question_id)]);
   assert.equal(JSON.parse(String(recorded[0]?.payload_json)).reply_to, reminder.remote);
-  const query = `/v1/results/${chat_id}:${question_id}?scope=session:${session}&telegram_user_id=${user_id}`;
-  assert.equal((await app.api(query)).status, 404);
-  await app.start_agent();
+  const event_ref = z.uuid().parse(recorded[0]?.id);
+  const outbox = app.db.prepare(`SELECT status,created_at,finished_at,result_remote_message_id remote,
+    json_extract(content_json,'$.text') text FROM outbox_messages WHERE dedupe_key=?`);
+  const pending_key = `telegram:pending:${event_ref}`;
+  if (agent_start === "after_notice") {
+    assert.equal(recorded[0]?.run_id, null);
+    const query = `/v1/results/${chat_id}:${question_id}?scope=session:${session}&telegram_user_id=${user_id}`;
+    assert.equal((await app.api(query)).status, 404);
+    await wait_for_for_tests(() => outbox.get(pending_key)?.status === "sent");
+    const notice = z.object({ created_at: z.int(), finished_at: z.int(), remote: z.string(), text: z.string() })
+      .parse(outbox.get(pending_key));
+    const elapsed_ms = notice.finished_at - notice.created_at;
+    assert.ok(elapsed_ms >= 2000);
+    const message = tg.messages.get(Number(notice.remote));
+    assert.partialDeepStrictEqual(message, { text: notice.text, message_thread_id: topic_id });
+    assert.equal(String(message?.chat_id), String(chat_id));
+    assert.equal(tg.messages.size, 5);
+    assert.equal(app.requests.length, 0);
+    t.diagnostic(`pending notice delivered after ${elapsed_ms} ms, before agent startup`);
+    await app.start_agent();
+  }
   await wait_for_for_tests(() => app.state(String(question_id)) === "processed");
-  await wait_for_for_tests(() => [...tg.messages.values()].some(m => m.text === "native-answer"));
-  await wait_for_for_tests(() => app.db.prepare("SELECT status FROM outbox_messages WHERE dedupe_key LIKE 'telegram:pending:%'")
-    .get()?.status === "cancelled");
-  assert.equal(tg.messages.size, 5);
+  await wait_for_for_tests(() => outbox.get(`telegram:reply:${event_ref}`)?.status === "sent");
+  await wait_for_for_tests(() => outbox.get(pending_key)?.finished_at != null);
+  assert.equal(outbox.get(pending_key)?.status, agent_start === "before_question" ? "cancelled" : "sent");
+  assert.equal(tg.messages.size, agent_start === "before_question" ? 5 : 6);
   const replies = [...tg.messages.values()].filter(message => message.text === "native-answer");
   assert.equal(replies.length, 1);
   assert.equal(replies[0]?.message_thread_id, topic_id);
@@ -392,7 +415,13 @@ test("Telegram Session accepts only a delivered reminder from this bot and Topic
   await wait_for_for_tests(() => next_bot.calls.some(call => call.args.offset === 32));
   assert.equal(app.state("31"), undefined);
   assert.equal(next_bot.calls.filter(call => call.method === "sendMessage").length, 0);
-});
+}
+
+test("Telegram Session accepts only a delivered reminder from this bot and Topic and sends one reply with a warm agent", t =>
+  verify_telegram_reminder_reply_for_tests(t, "before_question"));
+
+test("Telegram Session accepts only a delivered reminder from this bot and Topic and sends one reply after a pending notice", t =>
+  verify_telegram_reminder_reply_for_tests(t, "after_notice"));
 
 test("Telegram Session reports model and delivery failures and rechecks a retry after revocation", async t => {
   const tg = await create_telegram_fixture_for_tests(t);
