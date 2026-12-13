@@ -2,16 +2,45 @@
 
 [端到端测试](../tests/recovery/takeover.test.ts)使用同一份合成 SQLite 备份和同一模拟器账本。旧 core 退出后，从备份恢复到另一私有目录。恢复库先由独立的 reconciler 核对，再交给新 core。适用范围见 [AC-16、AC-19](../docs/PRD.md#8-验收场景与真实使用评审)和 [W11](../docs/UseCaseAnalysis.md#path-w11)。
 
+## 在目标 Linux 用户态 systemd 上运行
+
+在目标机的仓库根目录运行。使用项目锁定版本的 Node.js 和已离线安装的依赖。用户态 unit 需要能创建私有用户、挂载和网络命名空间。演练在启动角色前检查网络命名空间只包含 `lo`。
+
+```sh
+set -eu
+umask 077
+root=$(mktemp -d "${XDG_RUNTIME_DIR:?}/hrafn-takeover.XXXXXXXX")
+node_path=$(MISE_OFFLINE=1 MISE_AUTO_INSTALL=0 mise which node)
+systemd-run --user --wait --pipe --collect --working-directory="$PWD" \
+	--property=Type=oneshot --property=TimeoutStartSec=110s --property=TimeoutStopSec=5s \
+	--property=PrivateUsers=yes --property=PrivateNetwork=yes --property=PrivateTmp=yes \
+	--property=ProtectSystem=strict --property="ReadWritePaths=$root" \
+	--property=NoNewPrivileges=yes --property=UMask=0077 \
+	/usr/bin/env -i HOME="$root" TMPDIR="$root" TSX_DISABLE_CACHE=1 \
+	"$node_path" --disable-warning=ExperimentalWarning --import tsx ops/takeover.ts run --bundle "$root/bundle"
+
+env -i HOME="$root" TMPDIR="$root" TSX_DISABLE_CACHE=1 \
+	"$node_path" --disable-warning=ExperimentalWarning --import tsx ops/takeover.ts verify --bundle "$root/bundle"
+```
+
+`run` 从空库创建合成数据。旧 core 只向该轮的回环模拟器提交一次，用丢回包制造未决 OrderAttempt。独立 reconciler 只读取原模拟器账本。两次启动恢复侧 core 都关闭订单发送。HTTP 和 Telegram 回放使用进程生成的临时令牌，角色只接收本轮的配置，agent 不启动。
+
+两条命令成功时都输出一行 JSON。核对 `simulator_submissions` 为 `[1,1,1]`，`new_submit_jobs` 为 `0`，两次回执比对都等于 `confirmed_ids_checked`。原 HTTP 批准请求返回原回包。用新 HTTP 请求和原 Telegram 按钮重复批准时，发送模式变化使两条新输入都被拒绝。独立的 `verify` 在私有临时副本上复验两份快照的 SHA-256、完整性、外键和原收件身份，再从 SQLite 检查原核对 Job、OrderAttempt、Order、Fill、Watch、提案项和重复批准。`verify` 还会按原 Session 和回调来源核对两条重投记录。交换 HTTP 与 Telegram 的输入引用会使核验失败。回环授权状态、HTTP 回执比对次数和模拟器提交次数来自 `run` 期间的探针，保存在 `summary.json`。
+
+`bundle` 仅包含 `summary.json`、`before.sqlite` 和 `after.sqlite`。目录为 `0700`，文件为 `0600`。源库、运行中的恢复库和校验副本在退出时清理。记录 systemd 退出结果和核验摘要后，移除本轮创建的私有目录。
+
+macOS 可在私有目录用相同的 `env -i` 调用 `run` 和 `verify`。`run` 自动通过 `sandbox-exec` 限制出站到回环并限制演练子进程写入私有目录。
+
 ## 逐项证据
 
 | 项目 | 测试中的观察与断言 |
 | --- | --- |
-| 独立确认记录 | 在备份前，用认证 HTTP 回执查询记录 13 个 `event_ref`，包括 Telegram 创建 Session、HTTP 原批准、Watch、提案和 General 输入。将 ID 写到恢复侧的独立私有目录，交给 `ops/sqlite-recovery.ts restore --confirmed-ids`。恢复工具逐个验证 ID。接管后用原请求标识和 scope 查询，逐个比较 `event_ref`、`scope_ref` 和 `seq`。 |
+| 独立确认记录 | 在备份前，用认证 HTTP 回执查询记录 14 个 `event_ref`，包括 Telegram 创建 Session、HTTP 原批准、Watch、提案和 General 输入。将 ID 写到恢复侧的独立私有目录，交给 `ops/sqlite-recovery.ts restore --confirmed-ids`。恢复工具逐个验证 ID。该合成场景在停机前确认每条用户消息和回调，因此 `verify` 还从 `before.sqlite` 独立读取所有 `user_message` 和 `user_callback` 的 ID。清单可乱序，缺项、重复或多项都会被拒绝。对每条原输入，比对两份快照的 `id`、`scope_id`、`source`、`source_event_id`、`kind` 和 `seq`。接管后再用原请求标识和 scope 查询，逐个比较 `event_ref`、`scope_ref` 和 `seq`。 |
 | 同一备份 | 停旧 core 并探测旧端口已关闭。用 `ops/sqlite-recovery.ts backup` 和 `restore` 在两个私有目录发布 `0600` 文件。启动恢复侧进程前用只读 SQLite 查询同一副本，核对 `response_lost` attempt、活跃 Watch、待决提案和未触发定时器。 |
 | 只读核对优先 | 使用原模拟器账本注入 `0.004` 的部分成交并撤余。读取令牌可以查询订单历史，用同一令牌请求 `/submit` 得到 `403`。恢复侧仅启动 reconciler，直至原 `reconcile_order` Job 成功。核对原 attempt ID、提案项、绑定、操作键和客户端订单 ID，订单与 Fill 都保留原 Session 归属与模拟器原生 ID。核对期间 core 的 HTTP 端口不可达，模拟器提交回执数组保持原值。 |
 | 授权与接管查询 | 新 core 首次启动时关闭发送。新 API 令牌可读取原 Session、封存展示和回执。旧令牌查询原回执返回 `401`。无效令牌读取 Session 或展示、提交文本或批准也返回 `401`。错误 scope、错误 Telegram 用户的回执查询返回 `404`。旧按钮来自原 Topic 已投递消息，非白名单用户和错误 Topic 的点击未进入 Inbox。 |
-| 双端重投 | 核对完原待办，再显式启用模拟发送。从 HTTP 重投原请求 ID，并同时用新 HTTP 请求 ID 和 Telegram 原按钮重投同一批准。原请求返回完整原回包，两条新输入各记录 `already_decided`。只有原决定获接受。提交 Job、attempt、Order 和 Fill 的行与重投前一致，模拟器账本仍只有 1 次提交。 |
-| Watch 与提案控制 | 对比恢复前后的 Watch ID、Session、系统版本、revision、触发代次和下次到期时间，也对比原提案的封存展示与原项。旧 revision 撤销被拒，当前 revision 可撤销原 Watch。原展示仍允许拒绝原 SOL 项，原 ETH 项维持 `deferred`。同一 Session 和两个 Watch 各只保留一条记录。 |
+| 双端重投 | 核对完原待办后，从 HTTP 重投原请求 ID，并同时用新 HTTP 请求 ID 和 Telegram 原按钮重投同一批准。原请求返回完整原回包。`run` 演练保持恢复侧禁发，两条新输入均记录 `binding_or_basis_changed`。常规端到端测试在重投前重新启用模拟发送，两条新输入均记录 `already_decided`。两种场景都只有原决定获接受。提交 Job、attempt、Order 和 Fill 的行与重投前一致，模拟器账本仍只有 1 次提交。 |
+| Watch 与提案控制 | 对比恢复前后的 Watch ID、Session、系统版本、revision、触发代次和下次到期时间，也对比原提案的封存展示与原项。来源不可用的 Watch 保持 `interrupted`。旧 revision 撤销被拒，当前 revision 可撤销原活动 Watch。原展示仍允许拒绝原 SOL 项，原 ETH 项维持 `deferred`。同一 Session 和三个 Watch 各只保留一条记录。 |
 
 ## 待办和计时口径
 
@@ -21,9 +50,9 @@
 
 以 `performance.now()` 在启动各角色之前取起点。首次可查以认证读取原批准回执成功为终点。核对一列以原 `reconcile_order` Job 首次读到 `succeeded` 为终点。到期扫描一列以首次同时读到原 Watch `completed` 和提醒 Outbox `sent` 为终点。首次查询和到期扫描从同一次 core 启动起并行观测。观测轮询间隔为 20 ms。三项均包含对应进程启动及调度，备份、恢复、停机等待与随后双端重投另计。
 
-## 五轮实跑
+## 既有五轮实跑
 
-五轮均通过。每轮从真实入口重新生成合成库，未填充到指定大小，也未复用同一字节快照。五轮备份恰好均为 716800 字节、175 页。每轮核对 13 个确认 ID，完成 1 个核对 Job、1 条到期 Watch 和 1 条提醒投递。模拟器提交数每轮均为 1，重投期间新增 0 次。
+以下为增加 `interrupted` Watch 和目标机入口前的记录。五轮均通过。每轮从真实入口重新生成合成库，未填充到指定大小，也未复用同一字节快照。五轮备份恰好均为 716800 字节、175 页。每轮核对 13 个确认 ID，完成 1 个核对 Job、1 条到期 Watch 和 1 条提醒投递。模拟器提交数每轮均为 1，重投期间新增 0 次。
 
 | 轮次 | 备份字节数 | 首次可查（ms） | 核对终态（ms） | 到期扫描终态（ms） |
 | --- | ---: | ---: | ---: | ---: |

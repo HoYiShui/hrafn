@@ -30,6 +30,10 @@ function get_replay_snapshot({ as_of_ms, text, fills = [] }: Replay) {
 
 export function replay_session_mark(db: DatabaseSync, input: SessionInput, replay: Replay) {
   const { session_ref, now, input_ref } = input;
+  const later_replay = db.prepare(`SELECT 1 FROM context_records WHERE session_id=? AND kind='observation'
+    AND source='mark_replay' AND account_id IS NULL AND observed_at>? LIMIT 1`).get(session_ref, replay.as_of_ms);
+  if (later_replay) return refuse_session_command("replay_cutoff_regressed",
+    "此会话已有更晚的历史回放截点。请新建空白会话，按截点顺序回放。");
   let snapshot;
   try { snapshot = get_replay_snapshot(replay); } catch {
     return refuse_session_command("invalid_replay", "请检查合成行情、成交身份和取得时间。");
