@@ -185,19 +185,22 @@ test("approval cannot silently change a proposal-only view into a simulated subm
   const initial = await f.start();
   const session = await create_order_client_for_tests(f);
   const draft = await session.present();
-  assert.match(z.string().parse(draft.text), /只登记待办/);
+  assert.match(z.string().parse(draft.text), /确认只登记待办。/u);
+  assert.doesNotMatch(z.string().parse(draft.text), /模拟交易所/u);
   initial.child.kill("SIGTERM");
   assert.equal((await initial.finished).status, 0);
   const core = await f.start({ HRAFN_SIM_SEND_PORT: String(send_access.port), HRAFN_SIM_SEND_TOKEN: send_access.token });
-  const refused = await session.send(draft.approve);
-  assert.equal(refused.state, "refused");
-  assert.equal(refused.reason, "binding_or_basis_changed");
+  const expected_refusal = { state: "refused", reason: "binding_or_basis_changed",
+    text: "执行模式已变化，请重新生成展示后确认。" };
+  assert.partialDeepStrictEqual(await session.send(draft.approve), expected_refusal);
+  await session.refresh_account_for_tests();
   const enabled = await session.present();
-  assert.match(z.string().parse(enabled.text), /模拟交易所/);
+  assert.match(z.string().parse(enabled.text), /确认后会核对账户并尝试提交到本机模拟交易所。/u);
+  assert.doesNotMatch(z.string().parse(enabled.text), /只登记待办/u);
   core.child.kill("SIGTERM");
   assert.equal((await core.finished).status, 0);
   await f.start();
-  assert.equal((await session.send(enabled.approve)).state, "refused");
+  assert.partialDeepStrictEqual(await session.send(enabled.approve), expected_refusal);
   using db = new DatabaseSync(f.db, { readOnly: true });
   assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
   assert.equal((await simulator.inspect()).receipts.length, 0);

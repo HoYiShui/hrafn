@@ -14,9 +14,11 @@ mise exec -- node --import tsx --test tests/recovery/simulated-execution.test.ts
 
 第一条核对数量、账户、角色、账本和 CLI。第二条每轮批准 50 个单次意图，运行五轮。模拟器受理后丢回包，先隐藏订单历史，再让独立核对进程在 core 停机期间补查。每轮逐一核对客户端标识、原绑定、去重前接收记录、订单和成交。第三条在准备提交后、发送资格提交后中断进程，并让存活的发送者跨过租约期限。代码入口见[正式进程演练](../tests/scenarios/simulated-execution.test.ts)、[强杀恢复](../tests/recovery/simulated-execution.test.ts)和[CLI 自测](../.cursor/skills/verify-hrafn/features/simulated-execution.md)。
 
+排查清空长尾时，查看核对进程启动前仍有效的领取数 `active_claims`、最长剩余租约 `latest_lease_remaining_ms` 和已排队待办的最长剩余退避 `latest_retry_wait_ms`。旧进程退出时若有已领取但尚未写入结果的查询，后继进程在该领取的 15 秒租约到期后接续原查询。用模拟器的原始请求计数确认期间没有重发。
+
 ## 从已授权会话调试
 
-在隔离的 HTTP 服务上绑定合成账户。将 `SESSION_REF` 设成创建会话时返回的标识。命令沿用[CLI 的本机授权配置](../src/cli/README.md)。
+在隔离的 HTTP 服务上绑定 `demo-open` 或 `demo-empty`。把 `SESSION_REF` 设成创建会话时返回的标识。CLI 使用本机 HTTP 授权。等价的刷新入口是 `GET /v1/sessions/<session_ref>/facts?refresh=1`。合成观测专项从空库回放半仓计算、挂单余量和重绑后的观测来源。[CLI 授权配置](../src/cli/README.md) · [合成观测专项](../tests/scenarios/execution-facts.test.ts)
 
 ```sh
 mise exec -- pnpm --silent hrafn facts "$SESSION_REF" --refresh
@@ -62,7 +64,7 @@ mise exec -- pnpm --silent hrafn inspect --execution --db "$HRAFN_DB_PATH" --sco
 | `pnpm start:reconciler` | `HRAFN_SIM_READ_PORT` 和 `HRAFN_SIM_READ_TOKEN` 只读查询 `/events` 和 `/history`。数据库线程只接受领取核对和写入核对结果两种操作。 |
 | `pnpm start:agent` | 不接收上述模拟器配置。工具列表没有发送入口。 |
 
-配置发送端口与令牌会启用本机模拟提交。切换模式或升级后，旧展示要重新生成并逐项确认。只启用核对进程可离线补查，无需发送能力。
+配置发送端口与令牌会启用本机模拟提交。新展示会写明「确认后会核对账户并尝试提交到本机模拟交易所」。切换执行模式后，批准旧展示会返回 `binding_or_basis_changed` 并提示重新生成展示。先刷新合成账户事实，再生成订单展示并逐项确认。从仅登记待办的版本升级并启用模拟提交时也按这个顺序操作。只启用核对进程可离线补查，无需发送能力。
 
 历史或事件查询返回 403 时，核对进程将 `read_authorization_unavailable` 写入原核对待办，登记人工复核后退出。恢复只读授权再启动核对进程即可继续查询原请求。若两路查询均暂时不可用，待办记录 `history_unknown` 并退避重查。两种情况都不应重新提交订单。
 
