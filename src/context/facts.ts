@@ -9,7 +9,6 @@ import { read_grant_revision } from "../contracts/account-read.js";
 import { define_operation } from "../store/db-operation.js";
 import { get_read_grant_revision } from "../trading/account-read.js";
 import { binding_identity, has_demo_account, type BindingIdentity } from "../trading/bindings.js";
-import { review_synthetic_positions } from "../trading/synthetic-execution-facts.js";
 import { record_position_review } from "./position-review.js";
 
 const account_scope = binding_identity.extend({ exchange: z.enum(["backpack", "hyperliquid"]), network: z.string(),
@@ -95,7 +94,6 @@ function get_simulated_account_facts(db: DatabaseSync, account: AccountScope) {
     open_orders: current ? (open_orders ? known(open_orders.map(order => ({ ...order, price: not_reported }))) : not_reported)
       : missing(status) });
   if (!facts.success) return unavailable("incomplete_account_observation");
-  if (current) review_synthetic_positions(db, { scope: account, record_ref, now, simulator: true });
   return facts.data;
 }
 

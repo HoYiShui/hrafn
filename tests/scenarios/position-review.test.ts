@@ -68,6 +68,9 @@ test("nonempty onboarding shows exposure and an unexplained change asks once in 
   assert.equal((await f.simulate_external_order({ account_id: "sim-demo-open", client_order_id: external_ref, fault: "partial_fill",
     quantity: "0.5", fill_quantities: ["0.1", "0.15"], trade: { market: "BTC", side: "sell", position_effect: "reduce" } })).kind,
     "accepted");
+  const automatic = f.audit.prepare(`SELECT count(*) n FROM context_records WHERE session_id=? AND source='position_review'`);
+  await wait_for_for_tests(() => automatic.get(session)?.n === 1, 25_000);
+  assert.equal(f.outbox().length, 1);
   const remaining = [{ market: "BTC", side: "long", quantity: "0.75" }];
   assert.deepEqual(await f.positions(session), remaining);
   assert.deepEqual(await f.positions(session), remaining);
