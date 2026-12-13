@@ -181,7 +181,12 @@ test("HTTP and the CLI process can read the original Session's durable execution
     remaining.push(...(revoked.episodes ?? []), ...revoked.context.records);
     next = revoked.next_cursor;
   }
-  assert.deepEqual(remaining, [...expected.episodes, ...expected.context.records]);
+  const participation = expected.context.records.filter(record => record.source === "episode:participation");
+  assert.equal(participation.length, 2);
+  for (const record of participation) assert.equal(object.parse(record.content).kind, "participation");
+  const visible = expected.context.records.map(record => record.source === "episode:participation"
+    ? { ...record, content: null } : record);
+  assert.deepEqual(remaining, [...expected.episodes, ...visible]);
   assert.equal(db.prepare("SELECT count(*) n FROM inbox_events WHERE payload_json LIKE ?").get(`%${message_ref}%`)?.n, 0);
   assert.ok(!core.stdout.includes(message_ref));
   assert.ok(!reconciler.stdout.includes(message_ref));
