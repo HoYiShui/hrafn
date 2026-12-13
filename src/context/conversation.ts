@@ -43,8 +43,16 @@ function is_model_record_readable(db: DatabaseSync, session: string, record_ref:
       (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id) successor,
       CASE WHEN :active IS NULL OR r.content_json->>'$.input_ref' IS NULL THEN 1 ELSE EXISTS (
         SELECT 1 FROM inbox_events e JOIN inbox_events a ON a.id=:active AND a.scope_id=e.scope_id
-        WHERE e.id=r.content_json->>'$.input_ref' AND e.seq<=a.seq AND e.source=a.source AND e.principal_json IS a.principal_json
-          AND (e.source='http' OR e.payload_json->>'$.target' IS a.payload_json->>'$.target')) END readable_origin
+        WHERE e.id=r.content_json->>'$.input_ref' AND e.source=a.source AND e.principal_json IS a.principal_json
+          AND (e.source='http' OR e.payload_json->>'$.target' IS a.payload_json->>'$.target')
+          AND (e.seq<=a.seq OR (
+            -- An explicit evidence command can invalidate an in-flight draft. Regeneration needs that exact receipt.
+            a.kind='user_message' AND a.principal_json IS NOT NULL AND e.kind='user_message'
+            AND r.kind IN ('evidence','correction') AND r.source='user' AND e.semantic_status='processed'
+            AND e.payload_json->>'$.operation.kind'='command' AND e.payload_json->>'$.operation.command.kind'='record_evidence'
+            AND e.processing_json->>'$.kind'='session_command' AND e.processing_json->>'$.result.state'='recorded'
+            AND e.processing_json->>'$.result.session_ref'=r.session_id AND e.processing_json->>'$.result.input_ref'=e.id
+            AND e.processing_json->>'$.result.record_ref'=r.id))) END readable_origin
     FROM sources JOIN context_records r ON r.id=sources.id`);
   const matching_binding = db.prepare(`SELECT 1 FROM account_bindings b JOIN json_each(?1) g ON g.key=b.account_id
     WHERE b.session_id=?2 AND b.status='active' AND b.closed_at IS NULL

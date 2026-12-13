@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import type { ToolBatch } from "../../src/agent/loop.js";
+import { build_session_context } from "../../src/context/conversation.js";
 import { parse_session_reply, session_batch_limit } from "../../src/contracts/conversation.js";
 import { has_approval_barrier, type RunClaim } from "../../src/runtime/run_lifecycle.js";
 import { run_transaction } from "../../src/store/db-connection.js";
@@ -444,6 +445,29 @@ function history_record(app: HistoryFixture, kind: string, content: object, opti
       JSON.stringify(content), Date.now() - 5);
   return { record_ref: ref, revision: options.predecessor ? 2 : 1 };
 }
+
+test("Session regeneration sees only the sender's exact later evidence receipt", t => {
+  const app = setup_for_tests(t);
+  const active = app.send(first, "review evidence");
+  const other = app.send(second, "review independently");
+  const unknown = { kind: "unknown", reason: "not supplied" };
+  const saved = app.post({ kind: "record_evidence", args: { kind: "evidence", content: {
+    claim: "new evidence for the first sender", sources: [{ kind: "current_input" }],
+    event_time: unknown, published_time: unknown, acquired_time: unknown,
+    market: { kind: "not_applicable", reason: "no quote" },
+    verification: { kind: "unverified", limitations: "single report" }, assessments: [], dependents: [],
+  } } }, first);
+  assert.equal(saved.state, "recorded");
+  const input_ref = z.uuid().parse(saved.input_ref);
+  const later = app.send(first, "future message");
+  for (const [kind, origin] of [["memory", input_ref], ["evidence", input_ref], ["evidence", later]] as const) {
+    history_record(app, kind, { input_ref: origin, content: { claim: "unrelated" } }, { source: "user" });
+  }
+  const visible = (id: string) => build_session_context(app.db, app.session_ref, app.scope_ref, id).records
+    .map(row => row.record_ref);
+  assert.deepEqual(visible(active), [saved.record_ref]);
+  assert.deepEqual(visible(other), []);
+});
 
 function confirm_history_command(app: HistoryFixture, command: object) {
   return app.post(z.looseObject({}).parse(app.post(command).approve));
