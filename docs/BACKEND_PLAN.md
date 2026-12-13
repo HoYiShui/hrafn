@@ -169,6 +169,7 @@ PR #10 的本机验收覆盖回环 HTTP、Telegram Topic 回放、双进程抢�
 
 - [x] [交易轮次与回顾](TRADING_EPISODES.md)连接成交归属、用户界定、全平依据与独立回顾任务。支持指定单轮或合并查询。系统改进经单独提案确认，历史版本保持不变。
 - [x] [生命周期](../tests/scenarios/episode-lifecycle.test.ts)覆盖部分退出、全部核实平仓、余单和迟到成交。每 Session 至多一轮进行中。单个标的平仓不结束整轮。[仓位变化](../tests/scenarios/position-review.test.ts)由用户核对，不能追认批准。
+- [x] [人工界定](../tests/scenarios/episode-manual-close.test.ts)和[旧绑定核对](../tests/scenarios/episode-former-binding.test.ts)保留原始事实及其代次。缺少订单和成交时可[单独记录仓位说明](POSITION_EXPLANATION.md)。[回顾更正](../tests/scenarios/episode-recap-correction.test.ts)核对修订、读权和投递依据。
 - [x] [本机三币演练](../tests/scenarios/episodes.test.ts)独立构造 BTC、ETH 和 SOL 开仓、分别减半和逐币全平成交。核对同轮归属、回顾、后续轮次及系统版本。原始对话的 U9 和 U12 只记录模拟批准。对应 AC-13、14、22 至 24、27 的本机部分。原话题投递使用回环替身。
 - [x] `mise exec -- pnpm test:episodes-load` 挂起首轮回顾，逐轮核对新输入的接收、提交回执和独立连接查回时间。20 轮均在恢复回顾前收到新输入。强杀后每轮只有一份回顾和一条 HTTP 投递，再次重启无重复。[复验方法](../.cursor/skills/verify-hrafn/features/episodes.md)
 
