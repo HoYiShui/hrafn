@@ -7,8 +7,9 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests } from "../scenarios/core-fixture.js";
-import { reconciliation_operations } from "../../src/trading/reconciliation.js";
 import { run_transaction } from "../../src/store/db-connection.js";
+import { execution_operations } from "../../src/trading/execution.js";
+import { reconciliation_operations } from "../../src/trading/reconciliation.js";
 import { create_reader_for_tests, create_sender_for_tests, create_simulator_for_tests, type Submission } from "../scenarios/simulator/fixture.js";
 import { order_ref, submission } from "../scenarios/simulator/protocol.js";
 
@@ -99,8 +100,8 @@ async function start_fixture_for_tests(t: TestContext, fault: Submission["fault"
     return { session_ref, version_ref, account_ref, ...binding };
   }
 
-  async function approve_order(session: Awaited<ReturnType<typeof open_session>>, basis?: { record_ref: string; revision: number }) {
-    const draft = displayed.extend({ approve: z.looseObject({ kind: z.literal("record_order_confirmation"),
+  async function present_order(session: Awaited<ReturnType<typeof open_session>>, basis?: { record_ref: string; revision: number }) {
+    return displayed.extend({ approve: z.looseObject({ kind: z.literal("record_order_confirmation"),
       args: z.object({ view_ref: z.uuid(), item_refs: z.tuple([z.uuid()]), decision: z.literal("approve") }) }) })
       .parse(await post(session.session_ref, { kind: "order", items: [{ action: "place", account_ref: session.account_ref,
         binding_ref: session.binding_ref, system_version_ref: session.version_ref, market: "BTC", side: basis ? "sell" : "buy",
@@ -108,13 +109,17 @@ async function start_fixture_for_tests(t: TestContext, fault: Submission["fault"
           ? { kind: "proportion", ratio: "0.5", basis, basis_description: "半仓", rounding_policy: "floor" }
           : { kind: "absolute", quantity, unit: "base" }, method: { kind: "market" },
         protections: [], account_impact: "synthetic recovery" }] }));
-    const receipt = await post(session.session_ref, draft.approve);
+  }
+
+  async function approve_order(...args: Parameters<typeof present_order>) {
+    const draft = await present_order(...args);
+    const receipt = await post(args[0].session_ref, draft.approve);
     assert.equal(receipt.state, "approved", JSON.stringify(receipt));
     return draft.approve.args.item_refs[0];
   }
 
   return { app, simulator, reader: create_reader_for_tests(read_access), sender: create_sender_for_tests(send_access),
-    launch_core, start_core, start_reconciler, open_session, approve_order, confirm };
+    launch_core, start_core, start_reconciler, open_session, present_order, approve_order, confirm, post };
 }
 
 type Session = Awaited<ReturnType<Awaited<ReturnType<typeof start_fixture_for_tests>>["open_session"]>>;
@@ -437,3 +442,45 @@ test("a real capacity rejection settles the original attempt while a reconciler 
   await stop_role_for_tests(core);
   assert.deepEqual(await f.simulator.inspect(), ledger);
 });
+
+for (const expire_claim of [false, true]) {
+  const phase = expire_claim ? "reclaiming" : "starting";
+  test(`pending text blocks a new confirmation and permits ${phase} a previously approved submission`, { timeout: 30_000 }, async t => {
+    const f = await start_fixture_for_tests(t, "normal");
+    const core = await f.start_core("prepared");
+    const session = await f.open_session();
+    const next = await f.present_order(session);
+    const item = await f.approve_order(session);
+    const point = await wait_for_cut_for_tests(core);
+    assert.equal(point.kind, "prepared");
+    using db = new DatabaseSync(f.app.db, { timeout: 500 });
+    const attempt = get_attempt_for_tests(db, session, item);
+    const text = await f.app.api(`/v1/messages?scope=session:${session.session_ref}`, {
+      method: "POST", id: randomUUID(), body: { text: "请讲讲观察记录" },
+    });
+    assert.equal(text.status, 201);
+    const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await text.json());
+    if (expire_claim) {
+      db.prepare(`UPDATE jobs SET lease_expires_at=created_at+1 WHERE item_id=? AND kind='submit_order'`).run(item);
+      assert.equal(execution_operations.get_next_submission.run(db, undefined), item);
+      assert.equal(execution_operations.get_submission_binding.run(db, item)?.binding_ref, session.binding_ref);
+    }
+    writeFileSync(core.resume, "", { flag: "wx" });
+    const refused = await f.post(session.session_ref, next.approve);
+    assert.equal(refused.state, "refused");
+    assert.equal(refused.reason, "pending_text");
+    const job = db.prepare("SELECT status,claim_generation FROM jobs WHERE item_id=? AND kind='submit_order'");
+    const settled = await wait_for_evidence("approved submission left its send claim", () => job.get(item),
+      row => row?.status !== "running");
+    assert.equal(settled?.status, "succeeded");
+    assert.equal(settled?.claim_generation, point.claim.generation + Number(expire_claim));
+    await wait_for_evidence("the original attempt received its acceptance", () => get_attempt_state_for_tests(db, attempt.id),
+      row => row.status === "succeeded");
+    assert.equal(db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(event_ref)?.semantic_status, "pending");
+    assert.equal(job.get(next.approve.args.item_refs[0]), undefined);
+    await stop_role_for_tests(core);
+    const ledger = await f.simulator.inspect();
+    assert.equal(ledger.receipts.length, 1);
+    assert.equal(ledger.receipts[0]?.request.client_order_id, attempt.client_order_id);
+  });
+}

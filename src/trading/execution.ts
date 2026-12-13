@@ -21,15 +21,13 @@ const observation_expiry_ms = 30_001;
 const observation_time = z.object({ observed_at: z.int().nonnegative() });
 const submission_observations = z.object({ original_observation: observation_time,
   current_observation: observation_time, ratio_basis: observation_time.nullable() });
-const pending_text = `EXISTS (SELECT 1 FROM inbox_events e WHERE e.scope_id=j.scope_id AND e.kind='user_message'
-  AND e.semantic_status IN ('pending','needs_clarification'))`;
 const candidate = `FROM jobs j JOIN proposal_items i ON i.id=j.item_id AND i.status='approved' AND i.kind='order'
   JOIN conversation_scopes c ON c.id=j.scope_id AND c.session_id=i.session_id
   JOIN account_bindings b ON b.id=json_extract(i.intent_json,'$.binding_ref') AND b.account_id=i.account_id
     AND b.session_id=i.session_id AND b.status='active' AND b.closed_at IS NULL
   WHERE j.kind='submit_order' AND j.payload_json=? AND j.dedupe_key='submit_order:'||i.id
     AND ((j.status='queued' AND j.available_at<=?) OR (j.status='running' AND j.lease_expires_at<=?))
-    AND NOT ${pending_text} AND NOT EXISTS (SELECT 1 FROM order_attempts a WHERE a.item_id=i.id AND a.status<>'prepared')`;
+    AND NOT EXISTS (SELECT 1 FROM order_attempts a WHERE a.item_id=i.id AND a.status<>'prepared')`;
 
 function get_next_submission(db: DatabaseSync) {
   const now = Date.now();
@@ -114,7 +112,7 @@ function prepare_submission(db: DatabaseSync, args: z.infer<typeof preparation>)
 function start_submission(db: DatabaseSync, args: z.infer<typeof claim>) {
   const { item_ref, binding, owner, generation, attempt_ref } = args;
   const now = Date.now();
-  const job = db.prepare(`SELECT j.id,j.scope_id,j.lease_expires_at,a.request_json,${pending_text} pending
+  const job = db.prepare(`SELECT j.id,j.scope_id,j.lease_expires_at,a.request_json
     FROM jobs j JOIN order_attempts a ON a.item_id=j.item_id AND a.status='prepared' AND a.operation_key='place'
     JOIN account_bindings b ON b.id=a.binding_id AND b.binding_generation=? AND b.status='active'
     JOIN conversation_scopes c ON c.id=j.scope_id AND c.session_id=a.session_id
@@ -125,10 +123,6 @@ function start_submission(db: DatabaseSync, args: z.infer<typeof claim>) {
       binding.binding_ref, binding.account_ref, binding.session_ref);
   if (!job) return null;
   const id = z.uuid().parse(job.id);
-  if (job.pending) {
-    db.prepare(`UPDATE jobs SET status='queued',lease_owner=NULL,lease_expires_at=NULL WHERE id=?`).run(id);
-    return null;
-  }
   const size = size_approved_item(db, item_ref, now);
   if (size.kind === "blocked") return block_submission(db, item_ref, size.reason, now);
   const request = submission.parse(JSON.parse(z.string().parse(job.request_json)));
