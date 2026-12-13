@@ -581,9 +581,25 @@ const replays = [
       "an ordinary reply about a closed Episode stops exposing fills after account read revocation",
       "receive the next input after each of 2 closures while a recap is in flight",
     ], timeout_ms: 120_000 },
+  { name: "recovery", suite: "tests/recovery/deployment.test.ts",
+    fixtures: [...telegram_fixtures, "ops/sqlite-recovery.ts"], filter: true, expected: [
+      "a private SQLite backup restores a receipt but inspect omits identifying data and old API authorization fails",
+    ], timeout_ms: 35_000 },
+  { name: "recovery-takeover", mode: "recovery", suite: "tests/recovery/general.test.ts",
+    fixtures: telegram_fixtures, filter: true, expected: [
+      "Telegram General model pause after takeover (user_message, revoked=false)",
+      "Telegram General model pause after takeover (user_message, revoked=true)",
+      "Telegram General model pause after takeover (user_callback, revoked=false)",
+      "Telegram General model pause after takeover (user_callback, revoked=true)",
+      "a lost third model attempt exhausts the saved budget before dispatch on restart",
+    ], timeout_ms: 60_000 },
+  { name: "recovery-continuity", mode: "recovery", suite: "tests/recovery/service-continuity.test.ts",
+    fixtures: telegram_fixtures, expected: [
+      "the loopback model pauses once, health stays fresh across client reconnect, and recovery replies once",
+    ], timeout_ms: 35_000 },
 ];
 
-const modes = ["all", "doctor", "inspect", "health-pin", "session", "session-conversation", "order-proposals", "simulated-execution", "episodes", "hyperliquid", "backpack"];
+const modes = ["all", "doctor", "inspect", "health-pin", "session", "session-conversation", "order-proposals", "simulated-execution", "episodes", "hyperliquid", "backpack", "recovery"];
 if (process.argv.length > 3 || !modes.includes(mode)) {
   console.error(`用法：verify [${modes.join("|")}]`);
   process.exit(2);

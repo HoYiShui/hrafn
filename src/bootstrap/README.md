@@ -24,7 +24,7 @@ General 和 [Session 对话](../../docs/SESSION_CONVERSATION.md)都需要 core �
 
 只有 agent 接收 `ANTHROPIC_API_KEY` 和 `LLM_MODEL`，两项都必填。`LLM_TIMEOUT_MS` 默认 30000，范围为 1 至 300000 毫秒。`ANTHROPIC_BASE_URL` 可选。离线测试必须指向本机回放服务，见 [General 联调](../../README.md#联调-general-对话)。
 
-`build_role_env` 按角色筛选环境变量。core 接收已选择的只读交易所配置。agent 接收自身运行和模型配置。角色启动时省略 `NODE_OPTIONS` 和 `NODE_V8_COVERAGE`，凭据经环境传入。[只读账户和行情配置](../../docs/READ_ONLY_FACTS.md#在本机授权和撤销)
+`build_role_env` 按角色筛选环境变量。core 接收已选择的只读交易所配置。agent 接收自身运行和模型配置。角色进程还接收显式设置的 `TMPDIR` 和 `TSX_DISABLE_CACHE`。角色启动时省略 `NODE_OPTIONS` 和 `NODE_V8_COVERAGE`，凭据经环境传入。[只读账户和行情配置](../../docs/READ_ONLY_FACTS.md#在本机授权和撤销)
 
 同一个数据库文件只允许一个 core。core 和 agent 都解析数据库的真实路径，拒绝悬空链接和有多个硬链接的数据库。core 持有独立的 `.core-lock` 文件锁，直到 HTTP、轮询、Outbox 和数据库线程全部退出。
 

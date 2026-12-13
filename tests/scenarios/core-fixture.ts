@@ -84,7 +84,9 @@ export async function create_core_fixture_for_tests(t: TestContext) {
   }
 
   function cli(args: string[], input = "", extra: NodeJS.ProcessEnv = {}) {
-    const proc = run_entry_for_tests("src/cli/main.ts", args, { ...env, ...extra }, input);
+    const proc = run_entry_for_tests("src/cli/main.ts", args, {
+      ...env, TMPDIR: process.env.TMPDIR ?? dir, TSX_DISABLE_CACHE: "1", ...extra,
+    }, input);
     children.add(proc);
     return proc.finished.then((result) => {
       children.delete(proc);

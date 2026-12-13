@@ -4,7 +4,7 @@ import { telegram_chat_id, telegram_message_id, telegram_target, telegram_text, 
 import { enqueue_message, has_sent_topic_reminder, outbox_status } from "../delivery/outbox-store.js";
 import { get_recap_command_receipt, recap_receipt_unavailable } from "../context/active-recap.js";
 import { is_session_reply_current } from "../context/conversation.js";
-import { get_failed_text_notice, get_pending_text_notice } from "./session-text.js";
+import { get_failed_text_notice, get_pending_text_notice, model_pause_notice } from "./session-text.js";
 import { failed_session_input } from "./session-queue.js";
 import { define_operation } from "../store/db-operation.js";
 import { scope_selector } from "../adapters/http/protocol.js";
@@ -66,7 +66,7 @@ export const client_scope_operations = {
   }),
   get_client_result: define_operation("read", z.object({ event_ref: z.uuid(), scope_ref: z.string() }), (db, args) => {
     const row = db.prepare(`SELECT c.kind, e.semantic_status, r.status AS run_status, o.status, o.attempts, o.finished_at,
-      ${failed_session_input} AS input_failed,
+      ${failed_session_input} AS input_failed, r.error_json->>'$.kind' AS run_error,
       json_extract(o.content_json,'$.text') AS text, json_extract(o.delivery_result_json,'$.kind') AS delivery,
       json_extract(e.processing_json,'$.outcome.kind') AS outcome
       FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND (c.kind='general'
@@ -87,8 +87,11 @@ export const client_scope_operations = {
         delivery: row.delivery === "api_available" ? { ...delivery, status: "available" as const } : delivery };
     }
     if (row.outcome === "no_reply") return { state: "no_reply" as const };
-    if (row.run_status === "failed" || row.input_failed === 1) return { state: "failed" as const,
-      ...(row.kind === "session" && { notice: get_failed_text_notice(db, args.event_ref) }) };
+    if (row.run_status === "failed" || row.input_failed === 1) {
+      const notice = row.kind === "session" ? get_failed_text_notice(db, args.event_ref)
+        : row.run_error === "model_unavailable" ? model_pause_notice : undefined;
+      return { state: "failed" as const, ...(notice && { notice }) };
+    }
     return row.semantic_status === "pending" ? { state: "pending" as const } : null;
   }),
   get_telegram_topic_scope: define_operation("read", telegram_target, (db, target) => {

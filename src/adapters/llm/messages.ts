@@ -37,6 +37,9 @@ export function create_messages_client(config: Extract<RoleConfig, { kind: "agen
       return { kind: "reply" as const, reply: { response_json, tools } };
     } catch (error) {
       if (error instanceof TruncatedMessageError) return { kind: "max_tokens" as const };
+      if (error instanceof Anthropic.APIError && error.status !== undefined && (error.status === 429 || error.status >= 500)) {
+        return { kind: "unavailable" as const };
+      }
       if (error instanceof Anthropic.APIConnectionError || signal.aborted || error instanceof TypeError) {
         return dispatched ? { kind: "response_lost" as const } : { kind: "not_dispatched" as const };
       }
