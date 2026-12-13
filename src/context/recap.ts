@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { telegram_target } from "../adapters/telegram/protocol.js";
-import { source_version } from "../contracts/facts.js";
 import { parse_claim_generation } from "../contracts/parsers.js";
 import type { BackgroundResultRequest, ClaimGeneration, ToolCallRef, WorkRef } from "../contracts/protocols.js";
 import { recap_basis, stored_recap_authorization } from "../contracts/recap.js";

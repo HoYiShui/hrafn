@@ -96,12 +96,12 @@ function has_current_native_participation(db: DatabaseSync, refs: Omit<RecapEvid
     const current = result.data;
     if (!proof.sources.some(s => s.record_ref === current.observation_ref && s.revision === current.observation_revision)) return false;
 
-    // /attribute appends a decision and advances the fact's pointer without superseding native participation.
-    if (current.fill_attribution !== record_ref || current.fill_revision !== fill_revision) {
-      if (current.fill_revision <= fill_revision || !user.get({ ...refs_and_account, attribution: current.fill_attribution,
-        kind: "fill", fact_path: "$.fact.fill_ref", fact_ref: fill_ref, observation: current.observation_ref,
-        minimum_revision: current.fill_revision, current_revision: current.fill_revision })) return false;
-    }
+    // A manual opening can precede its native participation record at the same fill revision.
+    if (current.fill_attribution === record_ref) {
+      if (current.fill_revision !== fill_revision) return false;
+    } else if (!user.get({ ...refs_and_account, attribution: current.fill_attribution,
+      kind: "fill", fact_path: "$.fact.fill_ref", fact_ref: fill_ref, observation: current.observation_ref,
+      minimum_revision: current.fill_revision, current_revision: current.fill_revision })) return false;
     // Multiple fills may share an order. Its native attribution can point to any verified participation for that order.
     if (orders.get(current.order_attribution) !== order_ref) {
       if (!user.get({ ...refs_and_account, attribution: current.order_attribution, kind: "order", fact_path: "$.fact.order_ref",

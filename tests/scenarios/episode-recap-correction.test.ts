@@ -153,7 +153,8 @@ function setup_for_tests(t: TestContext) {
     const id = randomUUID();
     const evidence = randomUUID();
     db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
-      VALUES (?,'observation',?,'{}','synthetic',1,'{}',1,?)`).run(evidence, session_ref, Date.now());
+      VALUES (?,'observation',?,?,'synthetic',1,'{}',1,?)`)
+      .run(evidence, session_ref, JSON.stringify({ binding_ref, generation: binding.generation }), Date.now());
     db.prepare(`INSERT INTO trading_episodes (id,session_id,system_id,pinned_version_id,status,attribution_record_id,started_at)
       VALUES (?,?,?,?,'ongoing',?,?)`).run(id, session_ref, ended.system_id, version_ref, evidence, ended.started_at);
     return id;
