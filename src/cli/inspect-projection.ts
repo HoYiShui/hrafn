@@ -4,7 +4,8 @@ export const json_limit_bytes = 1024 * 1024;
 const uuid = z.uuid();
 const tool_names = ["get_health_status", "record_general_input_processing", "build_session_context", "get_proposal_view",
   "create_proposal", "replace_proposal_items", "record_order_confirmation", "record_evidence", "record_fact_attribution",
-  "record_memory", "register_watch", "cancel_watch", "record_clarification_resolution", "record_input_processing"] as const;
+  "record_memory", "register_watch", "cancel_watch", "record_clarification_resolution", "record_input_processing",
+  "get_market_snapshot", "get_candles", "list_watches", "search_context", "list_episodes", "get_episode"] as const;
 export const input_kinds = ["user_message", "user_callback", "watch", "order_update", "system"] as const;
 export const record_kinds = ["evidence", "correction", "memory", "recap", "summary", "observation", "receipt",
   "attribution", "sender_stopped", "binding_release", "calculation"] as const;

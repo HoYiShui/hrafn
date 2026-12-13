@@ -116,7 +116,7 @@
 | 已有演练 | 工作量与观测 | 计时终点 |
 | --- | --- | --- |
 | [General 合成演练](../ops/DRILL.md#重跑本地验证) | macOS arm64、Node.js 24.13.1，五份各 671,744 字节。每轮 1 条已完成、8 条待处理。共查回并重投 45 条，未新增 Inbox 或 Outbox。 | 从启动角色前到首条回执可查，中位 853 ms。到排队及运行中 Job 归零，中位 1,253 ms。无待核对订单。 |
-| [同一备份接管](../ops/TAKEOVER.md#五轮实跑) | macOS、Node.js 24.13.1，五轮重新生成，各 716,800 字节。每轮原模拟提交一次，到期提醒一次。 | 从各自角色启动前到原回执可查、原核对完成、到期 Watch 完成且提醒送达，中位分别为 3,515、1,677、3,606 ms。agent 停用，仍有待分析输入和未来安排。 |
+| [同一备份接管](../ops/TAKEOVER.md#既有五轮实跑) | macOS、Node.js 24.13.1，五轮重新生成，各 716,800 字节。每轮原模拟提交一次，到期提醒一次。 | 从各自角色启动前到原回执可查、原核对完成、到期 Watch 完成且提醒送达，中位分别为 3,515、1,677、3,606 ms。agent 停用，仍有待分析输入和未来安排。 |
 
 两组工作量和终点不同。接管专项通过时，[同次全检](../ops/TAKEOVER.md#相邻校验与限制)仍有沙盒进程查询受限及提醒超时，后续场景组未运行。上述结果不能用于判定集成版全检或目标主机性能。
 
@@ -191,6 +191,12 @@ mise exec -- pnpm test:execution-load
 mise exec -- pnpm test:episodes
 mise exec -- pnpm test:episodes-load
 mise exec -- pnpm test:ops
+```
+
+用下列命令验收行情 Watch 诊断。单条 Session 文本触发 `max_tokens` 后，`inspect run` 和 `inspect scope --event` 都应显示 `failed` 和 `model_failure`。预期 `inspect replay_pass=19`、`inspect-market replay_pass=12`，两组均无跳过或取消，末尾显示 `tmpdir entries=0` 和 `scratch cleanup=ok`。同会话和另一会话各有 128 条普通回复时，行情投递查询的候选分支不应匹配这些普通输入。只有基线采样的批次没有投递。同槽重评只计一次触发，旧批与重评投递各自可查。采样时钟回拨到所选槽之前时，符合采样周期和注册时间的 `missed_slot` 回执保留缺样原因，`input` 为空且该批次没有投递证据。正常批次中的缺样项可查看同批触发的投递。错 scope、乱序重评和不符合采样规则的倒序回执均被拒绝。[行情 Watch 验证](../.cursor/skills/verify-hrafn/features/inspect.md#行情-watch-专项)
+
+```sh
+mise exec -- env -u NODE_OPTIONS -u NODE_V8_COVERAGE TSX_DISABLE_CACHE=1 .cursor/skills/verify-hrafn/verify inspect
 ```
 
 [隔离回放](../.cursor/skills/verify-hrafn/SKILL.md)支持单独运行恢复用例。完整五轮和网络隔离方法见两所说明、[连续性演练](../ops/CONTINUITY.md)与[接管复跑](../ops/TAKEOVER.md#重放)。

@@ -1,8 +1,12 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
+import { z } from "zod";
+import { candle_interval_ms, market_watch_query, market_watch_sample, market_watch_slot_ms, parse_watch_candle } from "../contracts/market-watch.js";
+import { instant, market_watch_reply, market_watch_source, market_watch_trigger, positive_price } from "../contracts/watch.js";
+import { market_watch_recheck_key } from "../runtime/market-watch.js";
 import { failed_session_input_match } from "../runtime/session-queue.js";
 import {
-  input_kinds, json_limit_bytes, limit_rows, project_model_request, project_tool_call, read_count, read_elapsed_ms, read_json, read_label,
-  read_object, read_ref, record_kinds, select_json, type DiagnosticRow,
+  input_kinds, json_limit_bytes, limit_rows, project_model_request, project_tool_call, read_count, read_elapsed_ms, read_json,
+  read_label, read_object, read_ref, record_kinds, select_json, type DiagnosticRow,
 } from "./inspect-projection.js";
 
 export type ScopeLookup = { kind: "event"; id: string } | { kind: "request"; id: string; source: string | undefined };
@@ -12,15 +16,23 @@ export type InspectTarget = { kind: "run"; id: string } | { kind: "watch"; id: s
 const run_columns = `r.id, r.scope_id, c.kind scope_kind, r.status, r.claim_generation, r.created_at, r.started_at,
   r.finished_at, r.error_json->>'$.kind' error_kind`;
 const run_source = `FROM main.agent_runs r JOIN main.conversation_scopes c ON c.id=r.scope_id`;
+const run_failure_reasons = ["step_limit", "model_failure", "model_unavailable", "access_denied"] as const;
 const joined_run = `LEFT JOIN main.agent_runs r ON r.id=e.run_id AND r.scope_id=e.scope_id`;
+const market_processing = `e.semantic_status='processed' AND e.run_id IS NOT NULL
+  AND octet_length(e.processing_json)<=${json_limit_bytes} AND e.processing_json->>'$.kind'='session'
+  AND e.processing_json->>'$.result.session_ref'=(SELECT c.session_id FROM main.conversation_scopes c
+    WHERE c.id=e.scope_id AND c.kind='session')`;
 const input_columns = `e.id, e.source, e.kind, e.seq, e.semantic_status, e.received_at, e.incorporated_at, e.processed_at,
   e.resolved_at, e.run_id, r.id linked_run_id,
+  e.source<>'${market_watch_source}' OR (r.id IS NOT NULL AND ${market_processing}) outcome_recorded,
   e.processing_json->>'$.kind' processing_kind, e.processing_json->>'$.outcome.kind' outcome,
   e.processing_json->>'$.outcome.reason' no_reply_reason, e.processing_json->>'$.result.state' command_state,
-  CASE WHEN e.semantic_status='pending' AND r.id IS NOT NULL AND EXISTS (
-    SELECT 1 FROM main.conversation_scopes c WHERE c.id=e.scope_id AND c.kind='session') THEN (
-    SELECT coalesce(f.state_json->>'$.reason', '') FROM main.checkpoints f
-    WHERE ${failed_session_input_match} ORDER BY f.sequence DESC LIMIT 1
+  CASE WHEN e.semantic_status='pending' AND r.id IS NOT NULL THEN coalesce(
+    (SELECT coalesce(f.state_json->>'$.reason', '') FROM main.checkpoints f
+      WHERE ${failed_session_input_match} AND EXISTS (
+        SELECT 1 FROM main.conversation_scopes c WHERE c.id=e.scope_id AND c.kind='session')
+      ORDER BY f.sequence DESC LIMIT 1),
+    CASE WHEN r.status='failed' AND e.kind='user_message' THEN coalesce(r.error_json->>'$.kind', '') END
   ) END input_failure_reason`;
 const run_event_columns = `v.id, v.run_id, v.kind, v.sequence, v.created_at`;
 const watch_follow_ups = `e.scope_id=w.scope_id AND e.source='core:follow' AND e.kind='watch'`;
@@ -32,8 +44,13 @@ const watch_evidence_events = `${watch_follow_ups} AND CASE WHEN octet_length(e.
   e.payload_json->>'$.kind'='evidence' AND e.source_event_id='evidence:'||(e.payload_json->>'$.record_ref')||':'||w.session_id
   AND json_type(e.payload_json,'$.dependents')='array' AND EXISTS (
     SELECT 1 FROM json_each(e.payload_json,'$.dependents') d WHERE d.type='text' AND d.value=w.id)) END`;
-const watch_scope = `SELECT w.id, w.session_id, w.trigger_generation, c.id scope_id
-  FROM main.watches w JOIN main.conversation_scopes c ON c.session_id=w.session_id AND c.kind='session' WHERE w.id=?`;
+const market_trigger_kinds = ["candle_close", "price_cross"] as const;
+const market_dispositions = ["baseline", "no_crossing", "cooldown", "triggered", "unknown"] as const;
+const watch_scopes = `SELECT w.id, w.session_id, w.pinned_version_id, w.trigger_generation, c.id scope_id,
+    w.intent_json->>'$.trigger.kind' trigger_kind, w.kind, w.intent_json->'$.trigger' trigger_json,
+    w.registration_json->>'$.market_registered_at_ms' registered_at_ms
+  FROM main.watches w JOIN main.conversation_scopes c ON c.session_id=w.session_id AND c.kind='session'`;
+const watch_scope = `${watch_scopes} WHERE w.id=?`;
 
 function project_run(row: DiagnosticRow) {
   return {
@@ -46,18 +63,19 @@ function project_run(row: DiagnosticRow) {
     finished_at_ms: read_count(row.finished_at),
     elapsed_ms: read_elapsed_ms(row.started_at, row.finished_at),
     claim_generation: read_count(row.claim_generation),
-    error_kind: read_label(row.error_kind, ["step_limit", "model_failure", "model_unavailable", "access_denied"]),
+    error_kind: read_label(row.error_kind, run_failure_reasons),
   };
 }
 
 function project_input(row: DiagnosticRow) {
+  const recorded_outcome = row.outcome_recorded === 1 ? read_label(row.outcome, ["reply", "no_reply"]) : null;
   const outcome = row.processing_kind === "session_command" && row.command_state === "replayed" ? "replayed"
-    : read_label(row.outcome, ["reply", "no_reply"]) ?? (row.input_failure_reason !== null ? "failed" : null);
+    : recorded_outcome ?? (row.input_failure_reason !== null ? "failed" : null);
   return {
     event_ref: read_ref(row.id),
     kind: read_label(row.kind, input_kinds),
     channel: row.source === "http" ? "http" : typeof row.source === "string" && /^telegram:[0-9]+$/.test(row.source)
-      ? "telegram" : row.source === "core:follow" ? "core" : null,
+      ? "telegram" : row.source === "core:follow" || row.source === market_watch_source ? "core" : null,
     seq: read_count(row.seq),
     received_at_ms: read_count(row.received_at),
     incorporated_at_ms: read_count(row.incorporated_at),
@@ -69,7 +87,7 @@ function project_input(row: DiagnosticRow) {
     processing_kind: read_label(row.processing_kind, ["general", "session", "session_command", "telegram_command",
       "inapplicable", "finished_text", "withdrawn_text"]),
     outcome,
-    failure_reason: outcome === "failed" ? read_label(row.input_failure_reason, ["step_limit", "model_failure", "model_unavailable"]) : null,
+    failure_reason: outcome === "failed" ? read_label(row.input_failure_reason, run_failure_reasons) : null,
     no_reply_reason: outcome === "no_reply" ? read_label(row.no_reply_reason, ["no_action_required", "already_addressed"]) : null,
   };
 }
@@ -85,34 +103,42 @@ function project_run_event(row: DiagnosticRow) {
   };
 }
 
-function read_deliveries(db: DatabaseSync, events: string, params: SQLInputValue[], limit: number) {
-  const rows = db.prepare(`WITH inputs AS (${events})
-    SELECT e.id input_id, m.id, m.operation, m.status, m.attempts, m.created_at, m.finished_at,
-      m.target_snapshot_json->>'$.channel' channel, m.delivery_result_json->>'$.kind' result_kind,
+const delivery_columns = `m.id, m.operation, m.status, m.attempts, m.created_at, m.finished_at,
+  m.target_snapshot_json->>'$.channel' channel, m.delivery_result_json->>'$.kind' result_kind`;
+const market_delivery = `m.dedupe_key='${market_watch_reply}'||e.id AND m.operation='send' AND m.view_id IS NULL
+  AND m.id=e.processing_json->>'$.message_ref' AND ${market_processing} AND e.processing_json->>'$.outcome.kind'='reply'
+  AND EXISTS (SELECT 1 FROM main.agent_runs r WHERE r.id=e.run_id AND r.scope_id=e.scope_id)
+  AND json_type(e.payload_json,'$.target')='object' AND json(m.target_snapshot_json)=e.payload_json->'$.target'`;
+
+function project_delivery(row: DiagnosticRow) {
+  return {
+    event_ref: read_ref(row.input_id),
+    message_ref: read_ref(row.id),
+    purpose: read_label(row.purpose, ["follow_up", "reply", "pending_notice", "failure_notice", "linked_message"]),
+    channel: read_label(row.channel, ["http", "telegram"]),
+    operation: read_label(row.operation, ["send", "pin", "unpin", "edit"]),
+    status: read_label(row.status, ["queued", "sending", "sent", "response_lost", "dead_letter", "cancelled"]),
+    result_kind: read_label(row.result_kind, ["api_available", "sent", "response_lost", "rejected", "cancelled", "deferred",
+      "observed_pinned", "observed_unpinned", "pin_conflict", "pin_unverified"]),
+    attempts: read_count(row.attempts),
+    created_at_ms: read_count(row.created_at),
+    finished_at_ms: read_count(row.finished_at),
+  };
+}
+
+function read_deliveries(db: DatabaseSync, events: string, params: SQLInputValue[], limit: number, market_history?: string) {
+  const rows = db.prepare(`WITH RECURSIVE ${market_history ? `${market_history}, ` : ""}inputs AS (${events})
+    SELECT e.id input_id, ${delivery_columns},
       CASE m.dedupe_key WHEN 'follow:'||e.id THEN 'follow_up' WHEN 'telegram:pending:'||e.id THEN 'pending_notice'
         WHEN 'telegram:failed:'||e.id THEN 'failure_notice' WHEN 'http:reply:'||e.id THEN 'reply'
-        WHEN 'telegram:reply:'||e.id THEN 'reply' ELSE 'linked_message' END AS purpose
-    FROM inputs e JOIN main.outbox_messages m ON m.scope_id=e.scope_id AND (
-      m.dedupe_key='follow:'||e.id OR (e.follow_up_only=0 AND (
-        m.id IN (e.clarification_message_id, e.processing_json->>'$.message_ref') OR
-        m.dedupe_key IN ('http:reply:'||e.id, 'telegram:reply:'||e.id, 'telegram:pending:'||e.id, 'telegram:failed:'||e.id))))
-    ORDER BY m.created_at DESC, m.id, e.id LIMIT ?`).all(...params, limit + 1);
-  return {
-    state: rows.length ? "recorded" : "not_recorded",
-    ...limit_rows(rows, limit, row => ({
-      event_ref: read_ref(row.input_id),
-      message_ref: read_ref(row.id),
-      purpose: read_label(row.purpose, ["follow_up", "reply", "pending_notice", "failure_notice", "linked_message"]),
-      channel: read_label(row.channel, ["http", "telegram"]),
-      operation: read_label(row.operation, ["send", "pin", "unpin", "edit"]),
-      status: read_label(row.status, ["queued", "sending", "sent", "response_lost", "dead_letter", "cancelled"]),
-      result_kind: read_label(row.result_kind, ["api_available", "sent", "response_lost", "rejected", "cancelled", "deferred",
-        "observed_pinned", "observed_unpinned", "pin_conflict", "pin_unverified"]),
-      attempts: read_count(row.attempts),
-      created_at_ms: read_count(row.created_at),
-      finished_at_ms: read_count(row.finished_at),
-    })),
-  };
+        WHEN 'telegram:reply:'||e.id THEN 'reply' WHEN '${market_watch_reply}'||e.id THEN 'reply' ELSE 'linked_message' END AS purpose
+    FROM inputs e JOIN main.outbox_messages m ON m.scope_id=e.scope_id AND CASE WHEN e.source='${market_watch_source}' THEN (
+      ${market_delivery}
+    ) WHEN e.follow_up_only=1 THEN m.dedupe_key='follow:'||e.id ELSE (
+      m.id IN (e.clarification_message_id, e.processing_json->>'$.message_ref') OR
+      m.dedupe_key IN ('follow:'||e.id, 'http:reply:'||e.id, 'telegram:reply:'||e.id, 'telegram:pending:'||e.id, 'telegram:failed:'||e.id)
+    ) END ORDER BY m.created_at DESC, m.id, e.id LIMIT ?`).all(...params, limit + 1);
+  return { state: rows.length ? "recorded" : "not_recorded", ...limit_rows(rows, limit, project_delivery) };
 }
 
 function read_run(db: DatabaseSync, id: string, limit: number) {
@@ -170,8 +196,9 @@ function read_run(db: DatabaseSync, id: string, limit: number) {
     run_events: limit_rows(events, limit, project_run_event),
     model_calls,
     tool_calls: limit_rows(tools, limit, project_tool_call),
-    deliveries: read_deliveries(db, `SELECT e.*, 0 follow_up_only FROM main.inbox_events e WHERE e.run_id=? AND e.scope_id=?`,
-      [id, scope_id], limit),
+    deliveries: read_deliveries(db, `SELECT e.*, 0 follow_up_only FROM run_inputs e WHERE e.source<>'${market_watch_source}'
+      OR EXISTS (SELECT 1 FROM market_attempts a WHERE a.event_id=e.id AND a.disposition='triggered')`,
+    [id, scope_id, scope_id], limit, run_market_history),
   } } as const;
 }
 
@@ -243,16 +270,216 @@ function project_watch_trigger(row: DiagnosticRow) {
   };
 }
 
+const market_receipt = z.object({
+  trigger: market_watch_trigger, query: market_watch_query, sample: market_watch_sample,
+  slot_ms: instant, checked_at_ms: instant, disposition: z.enum(market_dispositions), skipped_slots: z.int().nonnegative(),
+  previous: z.object({ price: positive_price, source_time_ms: instant }).nullable().optional(),
+  cooldown_until_ms: instant.nullable().optional(),
+});
+
+function read_market_receipt(value: unknown, observed_at: unknown, registered_at: unknown) {
+  const parsed = market_receipt.safeParse(read_json(value));
+  if (!parsed.success) return null;
+  const receipt = parsed.data;
+  const { sample, query, trigger, slot_ms, checked_at_ms, disposition } = receipt;
+  if (query.kind !== trigger.kind || query.instrument !== trigger.instrument || query.as_of_ms > slot_ms) return null;
+  if (slot_ms > checked_at_ms) {
+    // A backward clock step between selecting and committing a slot records a miss without an evaluation.
+    if (sample.status !== "unknown" || sample.reason !== "missed_slot" || slot_ms % market_watch_slot_ms !== 0
+      || receipt.previous !== undefined || receipt.cooldown_until_ms !== undefined) return null;
+    if (query.kind === "candle_close" && (trigger.kind !== "candle_close" || query.interval !== trigger.interval)) return null;
+    const interval_ms = query.kind === "candle_close" ? candle_interval_ms[query.interval] : market_watch_slot_ms;
+    const registration = instant.safeParse(registered_at);
+    if (!registration.success || query.as_of_ms !== slot_ms - slot_ms % interval_ms) return null;
+    const registered_slot = registration.data - registration.data % interval_ms;
+    if (receipt.skipped_slots >= (query.as_of_ms - registered_slot) / interval_ms) return null;
+  }
+  if (sample.status === "unknown") return observed_at === null && disposition === "unknown" ? receipt : null;
+  if (disposition === "unknown" || query.as_of_ms !== slot_ms || sample.observed_at_ms !== observed_at
+    || sample.observed_at_ms > checked_at_ms || sample.source_time_ms > sample.observed_at_ms) return null;
+  if (query.kind === "candle_close") {
+    return trigger.kind === "candle_close" && query.interval === trigger.interval && disposition === "triggered"
+      && parse_watch_candle(query, sample).status === "current" ? receipt : null;
+  }
+  return sample.kind === "best_bid" && sample.instrument === query.instrument && sample.source_time_ms >= slot_ms
+    && (disposition === "baseline" ? receipt.previous === null : receipt.previous != null) ? receipt : null;
+}
+
+// A recheck keeps the request timestamp. The Inbox sequence records when it was appended.
+const next_market_batch = `n.source=e.source AND n.source_event_id='${market_watch_recheck_key}'||e.id
+  AND n.scope_id=e.scope_id AND n.seq>e.seq AND n.kind=e.kind AND n.principal_json IS NULL AND n.schema_version=e.schema_version
+  AND e.semantic_status='processed'
+  AND ((e.processing_json='{"kind":"inapplicable"}' AND e.processed_at=max(e.received_at,n.received_at)) OR EXISTS (
+    SELECT 1 FROM main.outbox_messages m WHERE m.scope_id=e.scope_id AND ${market_delivery} AND m.status='cancelled'
+  )) AND CASE WHEN octet_length(n.payload_json)<=${json_limit_bytes} THEN (
+    json_remove(n.payload_json,'$.checks')=json_remove(e.payload_json,'$.checks')
+    AND json_type(n.payload_json,'$.checks')='array'
+    AND json_array_length(n.payload_json,'$.checks')<json_array_length(e.payload_json,'$.checks')
+  ) END`;
+
+const market_batch_checks = `market_originals AS MATERIALIZED (
+    SELECT e.id,e.scope_id,e.seq,e.source_event_id,e.received_at,e.payload_json,e.payload_json->>'$.slot_ms' slot_ms
+    FROM original_events e WHERE e.kind='watch' AND e.principal_json IS NULL AND e.schema_version=1
+    AND CASE WHEN octet_length(e.payload_json)<=${json_limit_bytes} THEN (
+      e.payload_json->>'$.kind'='market_observation' AND json_type(e.payload_json,'$.slot_ms')='integer'
+      AND json_type(e.payload_json,'$.target')='object' AND json_type(e.payload_json,'$.checks')='array'
+      AND e.received_at>=e.payload_json->>'$.slot_ms'
+    ) END
+  ), market_batches(parent_event_id,event_id,seq,payload_json) AS MATERIALIZED (
+    SELECT NULL,id,seq,payload_json FROM market_originals
+    UNION ALL
+    SELECT e.id,n.id,n.seq,n.payload_json FROM market_batches b JOIN main.inbox_events e ON e.id=b.event_id
+    JOIN main.inbox_events n ON ${next_market_batch}
+  ), market_batch_checks AS MATERIALIZED (
+    SELECT b.event_id,j.key ordinal,j.value check_json,CAST(j.value->>'$.watch_ref' AS TEXT) watch_id,
+      CAST(j.value->>'$.record_ref' AS TEXT) record_id,j.value->>'$.disposition' disposition,
+      count(*) OVER (PARTITION BY b.event_id,CAST(j.value->>'$.watch_ref' AS TEXT)) watch_check_count
+    FROM market_batches b CROSS JOIN json_each(b.payload_json,'$.checks') j WHERE j.type='object'
+  )`;
+
+const market_receipt_fields = `r.id, r.content_json, r.observed_at, r.created_at, w.id watch_id, w.session_id, w.scope_id,
+  w.registered_at_ms, r.content_json->>'$.slot_ms' slot_ms, r.content_json->>'$.query.as_of_ms' as_of_ms`;
+const market_receipt_matches_watch = `r.session_id=w.session_id AND r.kind='receipt'
+  AND r.account_id IS NULL AND r.source='${market_watch_source}' AND r.revision=1 AND r.schema_version=1
+  AND r.scope_json->>'$.watch_ref'=w.id AND r.content_json->>'$.watch_ref'=w.id
+  AND r.scope_json->>'$.system_version_ref'=w.pinned_version_id AND r.content_json->>'$.system_version_ref'=w.pinned_version_id
+  AND w.kind='observation' AND w.trigger_kind IN ('candle_close','price_cross')
+  AND r.content_json->'$.trigger'=w.trigger_json
+  AND json_type(r.content_json,'$.slot_ms')='integer' AND json_type(r.content_json,'$.query.as_of_ms')='integer'
+  AND r.source_revision=CAST(r.content_json->>'$.query.as_of_ms' AS TEXT)
+  AND r.created_at=r.content_json->>'$.checked_at_ms'`;
+
+// The Inbox check is the receipt minus its storage timestamps, plus the pinned record ref.
+// Each edge must preserve exact checks in parent order before a receipt can follow it.
+const market_attempts = `market_roots AS MATERIALIZED (
+    SELECT q.id record_id,q.watch_id,e.id event_id,e.seq,
+      market_receipt_disposition(q.content_json,q.observed_at,q.registered_at_ms) disposition
+    FROM receipts q CROSS JOIN market_originals e ON e.scope_id=q.scope_id AND e.slot_ms=q.slot_ms
+      AND e.source_event_id=q.session_id||':'||q.slot_ms AND e.received_at=q.created_at
+    CROSS JOIN market_batch_checks j ON j.event_id=e.id AND j.watch_id=q.watch_id AND j.record_id=q.id AND j.watch_check_count=1
+    WHERE EXISTS (SELECT 1 FROM market_batch_checks c WHERE c.event_id=e.id AND c.disposition='triggered')
+    AND CASE WHEN octet_length(q.content_json)<=${json_limit_bytes} THEN
+      json_remove(j.check_json,'$.record_ref')=json_remove(q.content_json,'$.slot_ms','$.checked_at_ms') END
+  ), market_edges AS MATERIALIZED (
+    SELECT b.parent_event_id,b.event_id,b.seq FROM market_batches b WHERE b.parent_event_id IS NOT NULL
+      AND EXISTS (SELECT 1 FROM market_batch_checks c WHERE c.event_id=b.event_id AND c.disposition='triggered')
+      AND b.payload_json->'$.checks'=(
+        SELECT json_group_array(json(p.check_json) ORDER BY p.ordinal) FROM market_batch_checks p
+        WHERE p.event_id=b.parent_event_id AND EXISTS (
+          SELECT 1 FROM market_batch_checks c WHERE c.event_id=b.event_id AND c.check_json=p.check_json
+        )
+      )
+  ), market_attempts(record_id,watch_id,event_id,seq,disposition) AS (
+    SELECT record_id,watch_id,event_id,seq,disposition FROM market_roots WHERE disposition IS NOT NULL
+    UNION ALL
+    SELECT a.record_id,a.watch_id,b.event_id,b.seq,a.disposition FROM market_attempts a
+    JOIN market_edges b ON b.parent_event_id=a.event_id
+    CROSS JOIN market_batch_checks j ON j.event_id=b.event_id AND j.watch_id=a.watch_id AND j.record_id=a.record_id
+  )`;
+
+// For triggers and deliveries, start with the receipts referenced by actual Inbox entries.
+const inbox_market_history = `${market_batch_checks}, receipts AS MATERIALIZED (
+    SELECT DISTINCT ${market_receipt_fields} FROM market_originals e
+    JOIN market_batch_checks j ON j.event_id=e.id AND j.watch_check_count=1
+    CROSS JOIN main.context_records r ON r.id=j.record_id
+    CROSS JOIN w ON w.scope_id=e.scope_id AND w.id=j.watch_id
+    WHERE ${market_receipt_matches_watch}
+  ), ${market_attempts}`;
+
+const watch_market_history = `w AS (${watch_scope}), original_events AS (
+    SELECT e.* FROM w JOIN main.inbox_events e ON e.scope_id=w.scope_id
+    WHERE e.source='${market_watch_source}' AND e.source_event_id GLOB w.session_id||':*'
+  ), ${inbox_market_history}`;
+
+// Walk back only from this Run's inputs, then validate the chain forward from its original receipt.
+const run_market_history = `run_inputs AS MATERIALIZED (SELECT * FROM main.inbox_events WHERE run_id=? AND scope_id=?),
+  w AS (${watch_scopes} WHERE c.id=?), ancestors(id,scope_id,source_event_id,seq) AS (
+    SELECT id,scope_id,source_event_id,seq FROM run_inputs WHERE source='${market_watch_source}'
+    UNION
+    SELECT e.id,e.scope_id,e.source_event_id,e.seq FROM ancestors n JOIN main.inbox_events e
+      ON n.source_event_id='${market_watch_recheck_key}'||e.id AND e.id=substr(n.source_event_id,${market_watch_recheck_key.length + 1})
+      AND e.source='${market_watch_source}' AND e.scope_id=n.scope_id AND e.seq<n.seq
+  ), original_events AS (
+    SELECT e.* FROM ancestors a JOIN main.conversation_scopes c ON c.id=a.scope_id
+    JOIN main.inbox_events e ON e.id=a.id WHERE a.source_event_id GLOB c.session_id||':*'
+  ), ${inbox_market_history}`;
+
+const latest_market_input = `e.id=(SELECT a.event_id FROM market_attempts a WHERE a.record_id=q.id ORDER BY a.seq DESC LIMIT 1)`;
+const market_input_columns = `${input_columns}, json_array_length(e.payload_json,'$.checks') check_count`;
+const market_receipt_columns = `q.id record_id, q.observed_at, q.registered_at_ms, q.slot_ms, q.as_of_ms, q.created_at checked_at_ms,
+  ${select_json("q.content_json", "receipt_json")}`;
+
+function project_market_check(row: DiagnosticRow) {
+  const receipt = read_market_receipt(row.receipt_json, row.observed_at, row.registered_at_ms);
+  const sample = receipt?.sample;
+  const current = sample?.status === "current" ? sample : null;
+  const missing = sample?.status === "unknown" ? sample : null;
+  return {
+    state: row.receipt_json_oversize === 1 ? "size_limit" : receipt ? "recorded" : "unknown",
+    record_ref: read_ref(row.record_id),
+    slot_ms: read_count(row.slot_ms),
+    as_of_ms: read_count(row.as_of_ms),
+    checked_at_ms: read_count(row.checked_at_ms),
+    sample: {
+      state: current ? "fresh" : missing ? "missing" : "unknown",
+      reason: missing?.reason ?? null,
+      source_time_ms: current?.source_time_ms ?? null,
+      observed_at_ms: current?.observed_at_ms ?? null,
+    },
+    disposition: receipt?.disposition ?? "unknown",
+    direction: receipt?.trigger.kind === "price_cross" ? receipt.trigger.direction : null,
+    skipped_slots: receipt?.skipped_slots ?? null,
+    previous_source_time_ms: receipt?.previous?.source_time_ms ?? null,
+    cooldown_until_ms: receipt?.cooldown_until_ms ?? null,
+  };
+}
+
+function project_market_input(row: DiagnosticRow) {
+  const check_count = read_count(row.check_count);
+  return { ...project_input(row), check_count, coalesced: check_count === null ? null : check_count > 1 };
+}
+
+function read_market_watch(db: DatabaseSync, id: string, limit: number, watch: DiagnosticRow) {
+  const checks = limit_rows(db.prepare(`WITH RECURSIVE w AS (${watch_scope}), receipts AS MATERIALIZED (
+      SELECT ${market_receipt_fields} FROM w JOIN main.context_records r ON ${market_receipt_matches_watch}
+      ORDER BY as_of_ms DESC, r.created_at DESC, r.id LIMIT ?
+    ), original_events AS (
+      SELECT DISTINCT e.* FROM receipts q JOIN main.inbox_events e ON e.source='${market_watch_source}'
+        AND e.source_event_id=q.session_id||':'||q.slot_ms AND e.scope_id=q.scope_id AND e.received_at=q.created_at
+    ), ${market_batch_checks}, ${market_attempts}
+    SELECT ${market_receipt_columns}, ${market_input_columns}
+    FROM receipts q LEFT JOIN main.inbox_events e ON ${latest_market_input} ${joined_run}
+    ORDER BY q.as_of_ms DESC, q.created_at DESC, q.id`).iterate(id, limit + 1), limit, row => ({
+    ...project_market_check(row), input: row.id === null ? null : project_market_input(row),
+  }));
+  const triggers = limit_rows(db.prepare(`WITH RECURSIVE ${watch_market_history}
+    SELECT ${market_input_columns}, ${market_receipt_columns}
+    FROM receipts q JOIN main.inbox_events e ON ${latest_market_input} ${joined_run}
+    WHERE q.content_json->>'$.disposition'='triggered' ORDER BY q.slot_ms DESC, e.seq DESC, q.id LIMIT ?`).iterate(id, limit + 1), limit,
+  row => ({ ...project_market_input(row), evidence: project_market_check(row) }));
+  // Keep the candidate IDs outermost in the Inbox lookup, even when the delivery join is flattened.
+  const deliveries = read_deliveries(db, `SELECT e.*, 0 follow_up_only FROM (SELECT DISTINCT event_id FROM market_attempts) a
+    CROSS JOIN main.inbox_events e ON e.id=a.event_id
+    UNION ALL SELECT e.*, 1 follow_up_only FROM w JOIN main.inbox_events e ON ${watch_evidence_events}`, [id], limit, watch_market_history);
+  const trigger_state = watch.trigger_generation === 0 ? "not_triggered"
+    : triggers.rows[0]?.evidence.slot_ms === watch.last_trigger_at ? "recorded" : "trigger_record_missing";
+  return { trigger_state, sample_history: checks.rows.some(row => row.state === "recorded") ? "recorded" : "unknown",
+    market_checks: checks, triggers, deliveries };
+}
+
 function read_watch(db: DatabaseSync, id: string, limit: number) {
   const watch = db.prepare(`SELECT w.id, w.kind, w.status, w.capability_status, w.revision, w.trigger_generation, w.next_due_at,
     w.created_at, w.finished_at, w.pinned_version_id, c.id scope_id,
     w.intent_json->>'$.trigger.kind' trigger_kind, w.intent_json->>'$.trigger.due_at_ms' trigger_due_at,
     w.intent_json->>'$.due_at_ms' timer_due_at, w.intent_json->>'$.trigger.interval_ms' interval_ms,
     w.intent_json->>'$.trigger.exchange' exchange, w.intent_json->>'$.trigger.network' network,
-    w.registration_json->>'$.registration' registration, w.registration_json->>'$.reason' registration_reason
+    w.registration_json->>'$.registration' registration, w.registration_json->>'$.reason' registration_reason,
+    w.registration_json->>'$.market_last_trigger_at_ms' last_trigger_at
     FROM main.watches w LEFT JOIN main.conversation_scopes c ON c.session_id=w.session_id AND c.kind='session' WHERE w.id=?`).get(id);
   if (!watch) return { kind: "watch_not_found" } as const;
-  const events = db.prepare(`WITH w AS (${watch_scope})
+  const market_kind = watch.kind === "observation" ? read_label(watch.trigger_kind, market_trigger_kinds) : null;
+  const market = market_kind ? read_market_watch(db, id, limit, watch) : null;
+  const events = market ? [] : db.prepare(`WITH w AS (${watch_scope})
     SELECT ${input_columns}, ${select_json("e.payload_json", "payload_json")}, e.payload_json->>'$.trigger_generation' trigger_generation,
       cr.id record_id, cr.revision record_revision, cr.kind record_kind
     FROM w JOIN main.inbox_events e ON ${watch_events} ${joined_run}
@@ -260,6 +487,16 @@ function read_watch(db: DatabaseSync, id: string, limit: number) {
       AND cr.revision=e.payload_json->>'$.source.revision' AND cr.session_id=w.session_id AND cr.account_id IS NULL AND cr.kind='observation'
     ORDER BY trigger_generation DESC, e.seq DESC LIMIT ?`).iterate(id, limit + 1);
   const triggers = limit_rows(events, limit, project_watch_trigger);
+  const diagnostics = market ?? {
+    trigger_state: watch.trigger_generation === 0 ? "not_triggered"
+      : triggers.rows[0]?.trigger_generation === watch.trigger_generation ? "recorded" : "trigger_record_missing",
+    sample_history: "unknown",
+    triggers,
+    deliveries: read_deliveries(db, `WITH w AS (${watch_scope})
+      SELECT e.*, 0 follow_up_only FROM w JOIN main.inbox_events e ON ${watch_events}
+      UNION ALL
+      SELECT e.*, 1 follow_up_only FROM w JOIN main.inbox_events e ON ${watch_evidence_events}`, [id], limit),
+  };
   const basis = db.prepare(`SELECT r.id, r.kind, r.revision, r.observed_at, l.relation FROM main.watches w
     JOIN main.context_links l ON l.target_watch_id=w.id
     JOIN main.context_records r ON r.id=l.source_record_id AND r.session_id=w.session_id AND r.account_id IS NULL
@@ -278,7 +515,7 @@ function read_watch(db: DatabaseSync, id: string, limit: number) {
       revision: read_count(watch.revision),
       trigger_generation: read_count(watch.trigger_generation),
       trigger_kind: watch.kind === "discussion_timer" ? "discussion_timer"
-        : read_label(watch.trigger_kind, ["review", "mark_replay", "btc_bid_below", "unsupported"]),
+        : market_kind ?? read_label(watch.trigger_kind, ["review", "mark_replay", "btc_bid_below", "unsupported"]),
       exchange: read_label(watch.exchange, ["hyperliquid", "backpack"]),
       network: read_label(watch.network, ["MAINNET", "TESTNET", "replay"]),
       due_at_ms: read_count(watch.kind === "discussion_timer" ? watch.timer_due_at : watch.trigger_due_at),
@@ -287,21 +524,16 @@ function read_watch(db: DatabaseSync, id: string, limit: number) {
       created_at_ms: read_count(watch.created_at),
       finished_at_ms: read_count(watch.finished_at),
     },
-    trigger_state: watch.trigger_generation === 0 ? "not_triggered"
-      : triggers.rows[0]?.trigger_generation === watch.trigger_generation ? "recorded" : "trigger_record_missing",
-    sample_history: "unknown",
-    triggers,
+    ...diagnostics,
     basis: limit_rows(basis, limit, row => ({ record_ref: read_ref(row.id), kind: read_label(row.kind, record_kinds),
       revision: read_count(row.revision), observed_at_ms: read_count(row.observed_at),
       relation: read_label(row.relation, ["supports", "contradicts", "derived_from", "shared_with", "depends_on"]) })),
-    deliveries: read_deliveries(db, `WITH w AS (${watch_scope})
-      SELECT e.*, 0 follow_up_only FROM w JOIN main.inbox_events e ON ${watch_events}
-      UNION ALL
-      SELECT e.*, 1 follow_up_only FROM w JOIN main.inbox_events e ON ${watch_evidence_events}`, [id], limit),
   } } as const;
 }
 
 export function read_inspect_target(db: DatabaseSync, target: InspectTarget, limit: number) {
+  db.function("market_receipt_disposition", { deterministic: true, directOnly: true },
+    (json, observed_at, registered_at) => read_market_receipt(json, observed_at, registered_at)?.disposition ?? null);
   switch (target.kind) {
     case "run": return read_run(db, target.id, limit);
     case "scope": return read_scope(db, target, limit);

@@ -26,7 +26,7 @@ MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NOD
 MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NODE_V8_COVERAGE TSX_DISABLE_CACHE=1 .cursor/skills/verify-hrafn/verify
 ```
 
-[功能地图](features/README.md)列出默认入口覆盖的路径。默认运行驱动隔离 core 和真实 CLI，并运行 214 条回放（含模拟执行的单轮子用例、三条轮次回放、14 条 Hyperliquid 核对、149 条 Backpack 核对及七条恢复回放）。`session`、`session-conversation` 和 `order-proposals` 各用独立 core 和空库。模型、Telegram 及交易所使用本机替身。使用合成账户和临时库。`mark-at` 的直接检查无需 core 或 API 配置。回放按场景名称和通过数核对结果。任一场景缺失、失败、跳过或取消时，入口退出 1。
+[功能地图](features/README.md)列出默认入口覆盖的路径。默认运行驱动隔离 core 和真实 CLI，回放清单有 231 项，其中 `verify inspect` 核对 19 条 CLI 回放和 12 条行情 Watch 回放。`session`、`session-conversation` 和 `order-proposals` 各用独立 core 和空库。模型、Telegram 及交易所使用本机替身。使用合成账户和临时库。`mark-at` 的直接检查无需 core 或 API 配置。回放按场景名称和通过数核对结果。任一场景缺失、失败、跳过或取消时，入口退出 1。
 
 ### Session 自由对话自测
 
