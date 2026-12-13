@@ -2,6 +2,7 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
 import { episode_evidence_source } from "../contracts/session-history.js";
 import type { SessionHistoryQuery } from "../contracts/session-search.js";
+import { market_watch_source } from "../contracts/watch.js";
 import { current_follow_up, current_watch_input } from "../watch/lifecycle.js";
 import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
 import { are_model_facts_current, build_episode_context, get_episode_evidence_content, get_episode_history_grants, get_recap_content,
@@ -231,9 +232,12 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
     records.push(recap);
     if (++visible_recaps === 3) break;
   }
-  const watches = db.prepare(`SELECT id watch_ref,kind,pinned_version_id version_ref,status,revision,next_due_at due_at_ms,
-    capability_status,json_extract(intent_json,'$.purpose') purpose,json_extract(intent_json,'$.condition') condition
-    FROM watches WHERE session_id=? ORDER BY rowid DESC LIMIT 12`).all(session);
+  const watches = db.prepare(`SELECT w.id watch_ref,w.kind,w.pinned_version_id version_ref,w.status,w.revision,w.next_due_at due_at_ms,
+    w.capability_status,json_extract(w.intent_json,'$.purpose') purpose,json_extract(w.intent_json,'$.condition') condition
+    FROM watches w LEFT JOIN inbox_events a ON a.id=? AND a.scope_id=?
+    WHERE w.session_id=? AND (a.source IS NOT '${market_watch_source}' OR EXISTS (
+      SELECT 1 FROM json_each(a.payload_json,'$.checks') c WHERE json_extract(c.value,'$.watch_ref')=w.id))
+    ORDER BY w.rowid DESC LIMIT 12`).all(active, scope, session);
   const pending_items = db.prepare(`SELECT i.proposal_id proposal_ref,i.id item_ref,i.kind,i.status FROM proposal_items i
     WHERE i.session_id=? AND i.status IN ('proposed','deferred') ORDER BY i.rowid DESC LIMIT 16`).all(session);
   const clarifications = db.prepare(`SELECT e.id clarification_ref,e.seq,${speaker_fields},json_extract(e.payload_json,'$.text') original,

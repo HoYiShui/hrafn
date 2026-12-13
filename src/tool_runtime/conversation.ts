@@ -153,11 +153,11 @@ function recover_receipts(db: DatabaseSync, work: Work, batch: ToolBatch, core_i
   return receipts;
 }
 
-function dismiss_watch_input_if_stale(db: DatabaseSync, work: Work, input_ref: string, now: number) {
-  // The Watch scanner skips live Runs. Keep this Run's binding and delivery history.
+function dismiss_fixed_watch_input_if_stale(db: DatabaseSync, work: Work, input_ref: string, now: number) {
+  // The fixed Watch scanner skips live Runs. Keep this Run's binding and delivery history.
   const retired = db.prepare(`UPDATE inbox_events AS e SET semantic_status='processed',processed_at=max(received_at,?),
       processing_json='{"kind":"inapplicable"}' WHERE e.id=? AND e.run_id=? AND e.scope_id=?
-      AND e.source IN ('core:follow','${market_watch_source}') AND e.kind='watch' AND e.semantic_status='pending'
+      AND e.source='core:follow' AND e.kind='watch' AND e.semantic_status='pending'
       AND NOT ${current_watch_input}`)
     .run(now, input_ref, work.run_ref, work.scope.scope_ref, now);
   if (retired.changes) db.prepare(`UPDATE outbox_messages SET status='cancelled',finished_at=max(created_at,?)
@@ -173,7 +173,7 @@ function get_session_access(db: DatabaseSync, args: z.infer<typeof access_reques
     WHERE s.run_id=? AND m.provider='anthropic' ORDER BY c.sequence DESC LIMIT 1`).get(work.run_ref);
   const snapshot = prior && z.object({ active_input_ref: z.uuid().nullable(), visible_input_refs: session_access.shape.visible_input_refs })
     .parse(JSON.parse(z.string().parse(prior.state_json)));
-  if (prior?.input_kind === "watch" && snapshot?.active_input_ref) dismiss_watch_input_if_stale(db, work, snapshot.active_input_ref, now);
+  if (prior?.input_kind === "watch" && snapshot?.active_input_ref) dismiss_fixed_watch_input_if_stale(db, work, snapshot.active_input_ref, now);
   const access = { ...work, kind: "session_access", schema_version: 1 };
   if (prior?.step_status === "running" && snapshot) {
     const { active_input_ref: input_ref, visible_input_refs } = snapshot;
