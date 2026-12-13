@@ -18,7 +18,8 @@ const deadline_ms = 10_000;
 
 function launch_simulator(cwd: string) {
   const child = fork(new URL("./server.ts", import.meta.url), [], {
-    cwd, env: {}, execArgv: ["--import", import.meta.resolve("tsx")],
+    cwd, env: { TMPDIR: cwd, TSX_DISABLE_CACHE: "1", NODE_V8_COVERAGE: undefined },
+    execArgv: ["--import", import.meta.resolve("tsx")],
     stdio: ["ignore", "ignore", "inherit", "ipc"],
   });
   const send_token = randomUUID();
