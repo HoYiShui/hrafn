@@ -42,7 +42,8 @@ function setup_for_tests(t: TestContext, options: { path?: string; telegram?: bo
   const get_fact = (kind: "order" | "fill", attempt_ref = closing_attempt): z.output<typeof fact> => fact.parse(kind === "order"
     ? db.prepare("SELECT * FROM orders WHERE attempt_id=?").get(attempt_ref)
     : db.prepare("SELECT f.* FROM fills f JOIN orders o ON o.id=f.order_id WHERE o.attempt_id=?").get(attempt_ref));
-  function attribute(kind: "order" | "fill", target: Attribution["target"], attempt_ref = closing_attempt): z.output<typeof fact> {
+  function attribute(kind: "order" | "fill", target: Attribution["target"], attempt_ref = closing_attempt,
+    expected_outcome: "accepted" | "rejected" = "accepted"): z.output<typeof fact> {
     const before = get_fact(kind, attempt_ref);
     const args = fact_attribution_args.parse({ fact: kind === "fill" ? { kind, fill_ref: before.id } : { kind, order_ref: before.id },
       target, expected_revision: before.revision, basis: "Review the synthetic closing trade" });
@@ -78,12 +79,20 @@ function setup_for_tests(t: TestContext, options: { path?: string; telegram?: bo
           host: { ...work, core_instance: core.core_instance, input_ref: event.event_ref, tool_call_ref: call.tool_call_ref, model_call_ref } });
         run(session_operations.register_session_tool, { ...core, request });
         const response = run(session_operations.commit_session_tool, { ...core, request });
-        assert.equal(response.outcome.kind, "accepted", JSON.stringify({ tool: call.tool_name, response }));
+        if (call.tool_name === "record_fact_attribution" && expected_outcome === "rejected") {
+          assert.deepEqual(response.outcome, { kind: "rejected", reason: "invalid_reference" });
+        } else {
+          assert.equal(response.outcome.kind, "accepted", JSON.stringify({ tool: call.tool_name, response }));
+        }
       }
       assert.equal(run(ops.record_step_completion, { claim, model_call_ref }), "completed");
     }
     assert.equal(run(ops.finalize_run_if_idle, claim), "succeeded");
     const after = get_fact(kind, attempt_ref);
+    if (expected_outcome === "rejected") {
+      assert.deepEqual(after, before);
+      return after;
+    }
     assert.equal(after.revision, before.revision + 1);
     if (target.kind === "new_episode") assert.ok(after.episode_id);
     else assert.equal(after.episode_id, target.kind === "episode" ? target.episode_ref : null);
@@ -133,8 +142,8 @@ function setup_for_tests(t: TestContext, options: { path?: string; telegram?: bo
   const model_is_current = (snapshot: unknown) => is_recap_context_current(db, session_ref, snapshot);
   const read_product = (record_ref: string, product: unknown) => get_recap_content(db, session_ref,
     get_episode_history_grants(db, session_ref), record_ref, JSON.stringify(product));
-  return { db, ended, job, get_fact, attribute, other_episode_for_tests, claim, submit, products, outbox, background_calls,
-    evidence, tick, read, history, model_record, model_is_current, read_product };
+  return { db, ended, version_ref, fill_order_for_tests, job, get_fact, attribute, other_episode_for_tests, claim, submit,
+    products, outbox, background_calls, evidence, tick, read, history, model_record, model_is_current, read_product };
 }
 
 for (const scenario of ["unresolved before claim", "moved after claim", "order unresolved after claim"] as const) {
@@ -210,6 +219,32 @@ test("three lost recap leases fence old submissions and close the original call"
 });
 
 const hidden_body = "交易轮次已结束。当前只能查看回顾摘要和可读的依据。余单和观察安排独立跟进。";
+
+for (const change of ["unresolved", "reaffirmed"] as const) {
+  test(`manual new_episode rechecks the previous closing fill after ${change} attribution`, t => {
+    const app = setup_for_tests(t);
+    const claim = app.claim();
+    assert.ok(claim);
+    assert.ok(app.submit(claim));
+    const text = build_recap_result(claim).payload.content;
+    assert.equal(app.read().text, text);
+
+    const unresolved = change === "unresolved";
+    app.attribute("fill", unresolved ? { kind: "unresolved" } : { kind: "episode", episode_ref: app.ended.id });
+    assert.equal(app.read().text, unresolved ? hidden_body : text);
+
+    const attempt = app.fill_order_for_tests("increase", false);
+    const opening = app.get_fact("fill", attempt);
+    const started_at_ms = z.int().parse(app.db.prepare("SELECT executed_at FROM fills WHERE id=?").get(opening.id)?.executed_at);
+    const result = app.attribute("fill", { kind: "new_episode", system_version_ref: app.version_ref,
+      start: { fact: { kind: "fill", fill_ref: opening.id }, started_at_ms },
+      previous: { kind: "ended_episode", episode_ref: app.ended.id, closure: claim.closure },
+    }, attempt, unresolved ? "rejected" : "accepted");
+    const episodes = app.db.prepare("SELECT id,status FROM trading_episodes ORDER BY started_at").all().map(row => ({ ...row }));
+    assert.deepEqual(episodes, unresolved ? [{ id: app.ended.id, status: "ended" }]
+      : [{ id: app.ended.id, status: "ended" }, { id: result.episode_id, status: "ongoing" }]);
+  });
+}
 
 for (const manual of [false, true]) {
   for (const delivery of ["automatic", "requested"] as const) {

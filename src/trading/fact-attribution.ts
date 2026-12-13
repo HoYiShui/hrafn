@@ -4,14 +4,16 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { found_history, published_order_snapshot, submission_reply } from "../adapters/exchanges/simulator/protocol.js";
 import { Finance } from "../adapters/exchanges/wire.js";
+import { get_current_recap_evidence } from "../context/recap-evidence.js";
 import { fact_attribution_args, type SessionTool } from "../contracts/conversation.js";
-import { account_observation, decimal, get_freshness } from "../contracts/facts.js";
+import { account_observation, decimal, get_freshness, source_version } from "../contracts/facts.js";
 import type { FactAttributionArgs } from "../contracts/protocols.js";
 import type { SessionInput } from "../contracts/session.js";
 import { parse_json_with_unique_keys } from "../contracts/strict-json.js";
 import { instant } from "../contracts/watch.js";
 import { get_read_grant_revision } from "./account-read.js";
 import { has_demo_account } from "./bindings.js";
+import { parse_fact_json } from "./episode-facts.js";
 import { is_fresh_execution_observation, parse_market_positions } from "./synthetic-execution-facts.js";
 
 type AttributionTool = Extract<SessionTool, { tool_name: "record_fact_attribution" }>;
@@ -161,27 +163,29 @@ function get_participation_observation(db: DatabaseSync, input: SessionInput, bi
   }
 }
 
+const frozen_closure = z.object({ participation: z.array(source_version) });
+
 function get_previous_closure(db: DatabaseSync, input: SessionInput, binding: AttributionBinding, target: NewEpisode) {
-  if (db.prepare("SELECT 1 FROM trading_episodes WHERE session_id=? AND status='ongoing'").get(input.session_ref)) return;
-  const latest = db.prepare(`SELECT e.id,e.finished_at,r.id closure_ref,r.revision FROM trading_episodes e
-    LEFT JOIN context_records p ON p.id=e.attribution_record_id AND p.session_id=e.session_id
+  const { session_ref, now } = input;
+  if (db.prepare("SELECT 1 FROM trading_episodes WHERE session_id=? AND status='ongoing'").get(session_ref)) return;
+  const latest = db.prepare(`SELECT e.id,e.finished_at,r.id closure_ref,r.revision,r.source,r.content_json FROM trading_episodes e
+    LEFT JOIN context_records p ON p.id=e.attribution_record_id AND p.session_id=e.session_id AND p.source='core'
     LEFT JOIN context_records r ON r.id=e.closure_record_id AND r.session_id=e.session_id AND r.created_at<=?
       AND (r.account_id IS NULL OR r.account_id=?) AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)
-      AND ((r.source='core' AND r.kind='observation' AND p.source='core') OR
-        (r.source='episode:closure' AND r.kind='attribution' AND r.account_id IS NULL
-        AND r.scope_json->>'episode_ref'=e.id AND r.observed_at=e.finished_at
-        AND r.content_json->>'finished_at_ms'=e.finished_at AND r.content_json->>'pinned_version_ref'=e.pinned_version_id
-        AND p.source='episode:participation' AND p.account_id IS NULL AND p.scope_json->>'episode_ref'=e.id
-        AND p.scope_json->>'binding_ref'=r.scope_json->>'binding_ref' AND p.scope_json->>'generation'=r.scope_json->>'generation'
-        AND EXISTS (SELECT 1 FROM json_each(r.content_json,'$.participation') s
-          WHERE s.value->>'record_ref'=p.id AND s.value->>'revision'=p.revision)
-        AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=p.id)))
+      AND ((r.source='core' AND r.kind='observation' AND p.id IS NOT NULL) OR
+        (r.source='episode:closure' AND r.kind='attribution' AND r.observed_at=e.finished_at))
     WHERE e.session_id=? AND e.status='ended' ORDER BY e.finished_at DESC,e.started_at DESC,e.rowid DESC LIMIT 1`)
-    .get(input.now, binding.account_ref, input.session_ref);
+    .get(now, binding.account_ref, session_ref);
   if (target.previous.kind === "first_episode") return latest ? undefined : null;
-  if (latest?.id === target.previous.episode_ref && typeof latest.finished_at === "number"
-    && latest.finished_at < target.start.started_at_ms && latest.closure_ref === target.previous.closure.record_ref
-    && latest.revision === target.previous.closure.revision) return target.previous.closure.record_ref;
+  const { episode_ref, closure } = target.previous;
+  if (latest?.id !== episode_ref || typeof latest.finished_at !== "number" || latest.finished_at >= target.start.started_at_ms
+    || latest.closure_ref !== closure.record_ref || latest.revision !== closure.revision) return;
+  if (latest.source === "core") return closure.record_ref;
+  if (typeof latest.content_json !== "string") return;
+  const frozen = frozen_closure.safeParse(parse_fact_json(latest.content_json));
+  if (frozen.success && get_current_recap_evidence(db, { session_ref, episode_ref, sources: [closure, ...frozen.data.participation] })) {
+    return closure.record_ref;
+  }
 }
 
 function get_new_episode_sources(db: DatabaseSync, input: SessionInput, binding: AttributionBinding,
