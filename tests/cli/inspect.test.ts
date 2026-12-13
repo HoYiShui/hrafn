@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { copyFileSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -109,6 +110,7 @@ test("help and invalid input leave the isolated directory empty", (t) => {
   assert.match(help.stdout, /Usage: pnpm --silent hrafn inspect --db/);
   assert.match(help.stdout, /--scope <id>/);
   assert.match(help.stdout, /--limit <n>/);
+  for (const kind of ["run", "scope", "watch"]) assert.ok(help.stdout.includes(`inspect ${kind} <id>`));
 
   const db = join(data, `${private_text}.sqlite`);
   for (const args of [
@@ -119,6 +121,13 @@ test("help and invalid input leave the isolated directory empty", (t) => {
     ["inspect", "--db", db, "--limit", "2.5"],
     ["inspect", "--db", db, "--db", db],
     ["inspect", "--db", db, "--unknown", private_text],
+    ["inspect", "run", "--db", db],
+    ["inspect", "run", "run-id", "--db", db, "--scope", "scope-id"],
+    ["inspect", "watch", "watch-id", "--db", db, "--execution"],
+    ["inspect", "scope", "scope-id", "--db", db, "--since-ms", "11", "--until-ms", "10"],
+    ["inspect", "scope", "scope-id", "--db", db, "--until-ms", "9007199254740992"],
+    ["inspect", "scope", "scope-id", "--db", db, "--source", "http"],
+    ["inspect", "scope", "scope-id", "--db", db, "--request", "request-id", "--event", "event-id"],
   ]) {
     assert_cli_error_for_tests(run_cli_for_tests(home, ...args), 2, "INVALID_ARGUMENTS");
   }
@@ -191,7 +200,229 @@ test("inspect returns bounded redacted diagnostics and leaves checkpointed WAL d
 
   assert_cli_error_for_tests(run_cli_for_tests(home, "inspect", "--db", path, "--scope", "' OR 1=1 --"), 5, "SCOPE_NOT_FOUND");
   assert.deepEqual(snapshot_files_for_tests(data), before);
+  assert_detail_reports_for_tests(t);
 });
+
+function seed_detail_records_for_tests(db: DatabaseSync) {
+  const scope = randomUUID(), general = randomUUID(), run = randomUUID(), general_run = randomUUID(), queued = randomUUID();
+  const input = randomUUID(), duplicate = randomUUID(), trigger = randomUUID(), other = randomUUID(), run_event = randomUUID();
+  const boundary = randomUUID(), boundary2 = randomUUID(), checkpoint = randomUUID(), checkpoint2 = randomUUID();
+  const step = randomUUID(), step2 = randomUUID(), model = randomUUID(), model2 = randomUUID(), tool = randomUUID();
+  const version = randomUUID(), evidence = randomUUID(), unrelated = randomUUID(), notice = randomUUID(), reminder = randomUUID();
+  const watch = randomUUID(), waiting_watch = randomUUID(), missing_trigger = randomUUID();
+  const request_id = `${private_text}-request`;
+  db.exec(schema);
+  db.exec("PRAGMA wal_autocheckpoint=0");
+  db.exec(`BEGIN;
+    INSERT INTO trading_systems VALUES ('system','${private_text}','active',1,1);
+    INSERT INTO trading_sessions (id,system_id,status,route_json,schema_version,created_at)
+      VALUES ('session','system','active','{"channel":"telegram","chat_id":"${private_text}"}',1,1);
+    INSERT INTO conversation_scopes VALUES ('${scope}','session','session',1), ('${general}','general',NULL,1);
+    INSERT INTO inbox_events (id,scope_id,source,source_event_id,kind,seq,payload_json,principal_json,schema_version,received_at,semantic_status)
+      VALUES ('approval','${scope}','http','approval','user_message',1,'{}','{}',1,1,'pending'),
+      ('${input}','${scope}','http','${request_id}','user_message',2,'{"text":"${private_text}"}','{"id":"${private_text}"}',1,12,'pending'),
+      ('${duplicate}','${scope}','telegram:123456','${request_id}','user_message',3,'{}','{}',1,13,'pending'),
+      ('${other}','${general}','telegram:234567','${request_id}','user_message',1,'{}','{}',1,12,'pending');
+    INSERT INTO proposals VALUES ('proposal','session','presented',1);
+    INSERT INTO proposal_items (id,proposal_id,session_id,system_id,kind,intent_json,schema_version,status,created_at)
+      VALUES ('item','proposal','session','system','system_version','{}',1,'proposed',1);
+    INSERT INTO proposal_views (id,proposal_id,session_id,revision,display_json,calculation_basis_json,replacement_map_json,schema_version,created_at)
+      VALUES ('view','proposal','session',1,'{}','{}','[]',1,1);
+    INSERT INTO proposal_view_items VALUES ('view','item','proposal','session',0);
+    UPDATE proposal_views SET sealed_at=1 WHERE id='view';
+    INSERT INTO proposal_decisions (id,request_id,view_id,proposal_id,session_id,input_id,action,outcome,selection_count,
+      first_selected_item_id,principal_json,result_json,schema_version,created_at)
+      VALUES ('decision','approval','view','proposal','session','approval','approve','accepted',1,'item','{}','{}',1,1);
+    INSERT INTO proposal_decision_items VALUES ('decision','view','item','proposal','session',0,1);
+    UPDATE proposal_items SET approval_decision_id='decision',approved_view_id='view',status='approved' WHERE id='item';
+    INSERT INTO system_versions VALUES ('${version}','system',1,1,'{}','{}','item',1);
+    INSERT INTO agent_runs (id,scope_id,status,created_at,started_at,claim_generation,lease_owner,lease_expires_at)
+      VALUES ('${run}','${scope}','running',10,10,1,'${private_text}',100);
+    INSERT INTO agent_steps (id,run_id,step_index,kind,status,tool_call_refs_json,schema_version,created_at,finished_at)
+      VALUES ('${boundary}','${run}',0,'input_boundary','succeeded','[]',1,12,12),
+      ('${step}','${run}',1,'model','succeeded','[]',1,14,16),
+      ('${boundary2}','${run}',2,'input_boundary','succeeded','[]',1,17,17),
+      ('${step2}','${run}',3,'model','succeeded','[]',1,18,20);
+    INSERT INTO checkpoints (id,run_id,step_id,sequence,schema_version,state_json,created_at) VALUES
+      ('${checkpoint}','${run}','${boundary}',1,1,'{"version":1,"kind":"run_input","visible_input_refs":["${input}"],"active_input_ref":"${input}"}',12),
+      ('${checkpoint2}','${run}','${boundary2}',2,1,'{"version":1,"kind":"run_input","visible_input_refs":["${input}"],"active_input_ref":"${input}"}',17);
+    UPDATE inbox_events SET run_id='${run}',incorporated_at=12,incorporated_checkpoint_id='${checkpoint}' WHERE id='${input}';
+    INSERT INTO run_events VALUES ('${run_event}','${run}',1,'step_finished','{"detail":"${private_text}"}',1,20);
+  `);
+  function insert_model_for_tests(id: string, owner_step: string, bound: string, count: number, at: number, include_tool_result: boolean) {
+    const request = {
+      model: private_text, system: private_text, max_tokens: 2048,
+      messages: [{ role: "user", content: JSON.stringify({ inputs: [{ active: true, input_ref: input, kind: "user_message", seq: 2,
+        text: private_text }], basis: { version_ref: version }, context: { system: { version_ref: version, revision: 1 },
+        records: Array.from({ length: count }, () => ({ kind: "evidence", content_json: private_text })),
+        order_binding: { account_ref: other }, history: [{ text: private_text }], fills: [{ price: "98765.4321" }] },
+      }) }, ...(include_tool_result ? [{ role: "assistant", content: [{ type: "tool_use", name: "build_session_context",
+        input: { private: private_text } }] }, { role: "user", content: [{ type: "tool_result", content: JSON.stringify({
+          context_json: JSON.stringify({ records: [{ kind: "memory", content_json: private_text }] }),
+        }) }] }] : [])],
+      tools: [{ name: "build_session_context", description: private_text }, { name: private_text }],
+    };
+    db.prepare(`INSERT INTO model_calls (id,step_id,input_checkpoint_id,provider,model,request_json,response_json,status,
+      input_tokens,output_tokens,cached_tokens,latency_ms,schema_version,created_at,finished_at)
+      VALUES (?,?,?,'anthropic',?,?,?,'succeeded',?,?,?,2,1,?,?)`)
+      .run(id, owner_step, bound, private_text, JSON.stringify(request), JSON.stringify({ content: private_text }),
+        count * 100, 5, count, at, at + 2);
+  }
+  insert_model_for_tests(model, step, checkpoint, 1, 14, false);
+  const args = JSON.stringify({ source: { record_ref: evidence, revision: 1 }, [private_text]: private_text });
+  db.prepare(`INSERT INTO tool_calls (id,step_id,model_call_id,input_id,host_call_id,tool_name,args_digest,args_json,
+    idempotency_key,status,result_json,claim_generation,schema_version,created_at,finished_at)
+    VALUES (?,?,?,?,?,'build_session_context',?,?,?,'succeeded',?,1,1,15,16)`)
+    .run(tool, step, model, input, tool, private_text, args, private_text,
+      JSON.stringify({ context_json: JSON.stringify({ records: [{ kind: "memory", content_json: private_text }] }) }));
+  db.prepare(`INSERT INTO tool_calls (id,step_id,model_call_id,input_id,host_call_id,tool_name,args_digest,args_json,
+    canonical_call_id,status,claim_generation,schema_version,created_at,finished_at)
+    VALUES (?,?,?,?,?,'build_session_context',?,?,?,'succeeded',1,1,15,16)`)
+    .run(randomUUID(), step, model, input, randomUUID(), private_text, args, tool);
+  insert_model_for_tests(model2, step2, checkpoint2, 2, 18, true);
+  db.exec(`
+    UPDATE inbox_events SET semantic_status='processed',processed_at=21,
+      processing_json='{"kind":"session","outcome":{"kind":"no_reply","reason":"already_addressed","explanation":"${private_text}"}}'
+      WHERE id='${input}';
+    UPDATE agent_runs SET status='succeeded',finished_at=22,lease_owner=NULL,lease_expires_at=NULL WHERE id='${run}';
+    INSERT INTO watches (id,session_id,system_id,pinned_version_id,kind,intent_json,scope_json,registration_json,capability_status,status,
+      revision,trigger_generation,schema_version,created_at)
+      VALUES ('${watch}','session','system','${version}','observation','{"trigger":{"kind":"mark_replay"},"purpose":"${private_text}"}',
+        '{}','{"registration":"registered","detail":"${private_text}"}','available','active',2,1,1,5),
+      ('${waiting_watch}','session','system','${version}','observation','{"trigger":{"kind":"btc_bid_below","price":"98765.4321"}}',
+        '{}','{"registration":"registered"}','degraded','active',2,0,1,6),
+      ('${missing_trigger}','session','system','${version}','observation','{}','{}','{}','available','active',2,1,1,6);
+    INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,schema_version,observed_at,created_at)
+      VALUES ('${evidence}','observation','session','{}','mark_replay',1,'{"secret":"${private_text}"}',1,23,24),
+      ('${unrelated}','observation','session','{}','mark_replay',1,'{}',1,24,25);
+    INSERT INTO context_links (id,source_record_id,relation,target_watch_id,created_at)
+      VALUES ('basis','${evidence}','depends_on','${watch}',24);
+    INSERT INTO inbox_events (id,scope_id,source,source_event_id,kind,seq,payload_json,schema_version,received_at,semantic_status)
+      VALUES ('${trigger}','${scope}','core:follow','${watch}:1','watch',4,
+        '{"watch_ref":"${watch}","trigger_generation":1,"source":{"record_ref":"${evidence}","revision":1},"as_of_ms":23,"monitoring":false}',1,25,'pending'),
+      ('unrelated-trigger','${scope}','core:follow','other:1','watch',5,
+        '{"watch_ref":"${watch}","trigger_generation":1,"source":{"record_ref":"${unrelated}","revision":1}}',1,26,'pending');
+    INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,status,schema_version,next_attempt_at,
+      attempts,created_at,finished_at,result_remote_message_id,delivery_result_json)
+      VALUES ('${notice}','${scope}','telegram:pending:${input}','{"channel":"telegram","chat_id":"${private_text}"}',
+        '{"text":"${private_text}"}','response_lost',1,15,1,12,NULL,NULL,'{"kind":"response_lost","detail":"${private_text}"}'),
+      ('${reminder}','${scope}','follow:${trigger}','{"channel":"http"}','{"text":"${private_text}"}',
+        'sent',1,25,0,25,25,'${private_text}','{"kind":"api_available"}'),
+      ('wrong-scope','${general}','http:reply:${input}','{"channel":"http"}','{}','queued',1,20,0,20,NULL,NULL,NULL);
+    INSERT INTO agent_runs (id,scope_id,status,created_at,started_at,claim_generation,lease_owner,lease_expires_at)
+      VALUES ('${general_run}','${general}','running',30,30,1,'${private_text}',100);
+    INSERT INTO agent_steps (id,run_id,step_index,kind,status,tool_call_refs_json,schema_version,created_at,finished_at)
+      VALUES ('general-boundary','${general_run}',0,'input_boundary','succeeded','[]',1,30,30),
+      ('general-model','${general_run}',1,'model','succeeded','[]',1,31,32),
+      ('general-boundary-2','${general_run}',2,'input_boundary','succeeded','[]',1,33,33),
+      ('general-model-2','${general_run}',3,'model','failed','[]',1,34,35);
+    INSERT INTO checkpoints (id,run_id,step_id,sequence,schema_version,state_json,created_at)
+      SELECT 'general-checkpoint-'||idx,'${general_run}',owner,idx,1,
+        '{"version":1,"kind":"run_input","visible_input_refs":["${other}"],"active_input_ref":"${other}"}',30
+      FROM (SELECT 1 idx,'general-boundary' owner UNION ALL SELECT 2,'general-boundary-2');
+    UPDATE inbox_events SET run_id='${general_run}',incorporated_at=30,incorporated_checkpoint_id='general-checkpoint-1' WHERE id='${other}';
+  `);
+  const model_request = { system: private_text, messages: [{ role: "user", content: private_text },
+    { role: "assistant", content: private_text }, { role: "user", content: JSON.stringify({ input_ref: other, active: true, text: private_text }) }] };
+  const add_general_model = db.prepare(`INSERT INTO model_calls (id,step_id,input_checkpoint_id,provider,model,request_json,
+    status,response_json,error_json,schema_version,created_at,finished_at) VALUES (?,?,?,'anthropic',?,?,?, ?,?,1,31,35)`);
+  add_general_model.run(randomUUID(), "general-model", "general-checkpoint-1", private_text, JSON.stringify(model_request),
+    "succeeded", "{}", null);
+  add_general_model.run(randomUUID(), "general-model-2", "general-checkpoint-2", private_text,
+    JSON.stringify({ ...model_request, system: private_text.repeat(60_000) }), "failed", null, '{"kind":"not_dispatched"}');
+  db.exec(`UPDATE agent_runs SET status='failed',finished_at=36,lease_owner=NULL,lease_expires_at=NULL WHERE id='${general_run}';
+    INSERT INTO agent_runs (id,scope_id,status,created_at) VALUES ('${queued}','${general}','queued',37);
+    COMMIT;
+  `);
+  return { scope, general, run, general_run, queued, input, duplicate, other, run_event, model, model2, version, watch, waiting_watch,
+    missing_trigger, trigger, notice, reminder, evidence, request_id };
+}
+
+function assert_detail_reports_for_tests(t: TestContext) {
+  const { home, data } = create_sandbox_for_tests(t);
+  const path = join(data, `${private_text}-details.sqlite`);
+  using writer = new DatabaseSync(path);
+  const refs = seed_detail_records_for_tests(writer);
+  const before = snapshot_files_for_tests(data);
+  const read = (kind: string, id: string, ...args: string[]) => {
+    const result = run_cli_for_tests(home, "inspect", kind, id, "--db", path, ...args);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, "");
+    assert.equal(result.stdout.trimEnd().split("\n").length, 1);
+    assert.doesNotMatch(result.stdout, /98765\.4321|telegram:(123456|234567)|chat_id|account_ref|_json|unrelated-trigger/);
+    assert.ok(!result.stdout.includes(refs.other) || id === refs.general || id === refs.general_run);
+    return JSON.parse(result.stdout);
+  };
+  const run = read("run", refs.run);
+  assert.partialDeepStrictEqual(run, {
+    schema_version: 1, kind: "run", execution: "model_call_recorded", run: { run_ref: refs.run, status: "succeeded", elapsed_ms: 12 },
+    inputs: { rows: [{ event_ref: refs.input, outcome: "no_reply", no_reply_reason: "already_addressed" }] },
+    model_calls: { rows: [
+      { model_call_ref: refs.model, active_input_ref: refs.input, visible_input_count: 1, latency_ms: 2,
+        tokens: { input: 100, output: 5, cached: 1 }, request: { state: "recorded", system_prompt_present: true,
+          session_snapshot: { basis: { version_ref: refs.version }, context: { sections: { records: 1, fills: 1 },
+            record_counts: { evidence: 1 }, order_binding_present: true } }, tool_contexts: { rows: [] } } },
+      { model_call_ref: refs.model2, tokens: { input: 200 }, request: { session_snapshot: { context: { sections: { records: 2 } } },
+        tool_contexts: { rows: [{ message_index: 2, block_index: 0, context: { record_counts: { memory: 1 } } }] } } },
+    ] },
+    deliveries: { rows: [{ event_ref: refs.input, message_ref: refs.notice, purpose: "pending_notice", status: "response_lost",
+      result_kind: "response_lost" }], truncated: false },
+  });
+  assert.equal(run.deliveries.rows.length, 1);
+  assert.equal(run.tool_calls.rows.length, 2);
+  for (const tool of run.tool_calls.rows) assert.partialDeepStrictEqual(tool, { model_call_ref: refs.model, elapsed_ms: 1,
+    args: { state: "recorded", source_revision: 1 }, result: { context: { sections: { records: 1 } } } });
+  assert.ok(run.tool_calls.rows.some((tool: { canonical_result: unknown }) => tool.canonical_result === "linked"));
+  const bounded = read("run", refs.run, "--limit", "1");
+  assert.equal(bounded.model_calls.rows.length, 1);
+  assert.equal(bounded.model_calls.truncated, true);
+  assert.equal(bounded.model_calls.rows[0].request.tools.truncated, true);
+  assert.equal(bounded.tool_calls.rows.length, 1);
+  assert.equal(bounded.tool_calls.truncated, true);
+  assert.equal(read("run", refs.queued).execution, "not_started");
+  const general = read("run", refs.general_run);
+  assert.deepEqual(general.model_calls.rows[0].request.messages.rows, [
+    { role: "user", kind: "text" }, { role: "assistant", kind: "text" }, { role: "user", kind: "active_input" },
+  ]);
+  assert.equal(general.model_calls.rows[0].active_input_ref, refs.other);
+  assert.equal(general.model_calls.rows[1].error_kind, "not_dispatched");
+  assert.deepEqual(general.model_calls.rows[1].request, { state: "size_limit" });
+
+  const scope = read("scope", refs.scope, "--since-ms", "12", "--until-ms", "20", "--limit", "1");
+  assert.deepEqual(scope.inputs.rows.map((event: { event_ref: string }) => event.event_ref), [refs.duplicate]);
+  assert.equal(scope.inputs.truncated, true);
+  assert.equal(scope.runs.rows[0].run_ref, refs.run);
+  assert.equal(scope.run_events.rows[0].event_ref, refs.run_event);
+  assert.deepEqual(read("scope", refs.scope, "--request", refs.request_id, "--limit", "1").lookup, { state: "ambiguous" });
+  const by_request = read("scope", refs.scope, "--request", refs.request_id, "--source", "http");
+  assert.equal(by_request.lookup.event.event_ref, refs.input);
+  assert.equal(by_request.run.run_ref, refs.run);
+  assert.equal(read("scope", refs.scope, "--event", refs.run_event).run.run_ref, refs.run);
+  const pending = read("scope", refs.scope, "--event", refs.duplicate);
+  assert.equal(pending.lookup.event.run_state, "not_run");
+  assert.equal(pending.run, null);
+  assert.deepEqual(read("scope", refs.general, "--event", refs.input).lookup, { state: "not_found" });
+  assert.deepEqual(read("scope", refs.scope, "--event", refs.input, "--since-ms", "13").lookup, { state: "not_found" });
+
+  const watch = read("watch", refs.watch);
+  assert.partialDeepStrictEqual(watch, {
+    sample_history: "unknown", trigger_state: "recorded",
+    watch: { registration: "registered", capability_status: "available", trigger_kind: "mark_replay", trigger_generation: 1 },
+    triggers: { rows: [{ event_ref: refs.trigger, run_state: "not_run", evidence: { state: "linked", record_ref: refs.evidence,
+      monitoring: false, as_of_ms: 23, observed_at_ms: null } }], truncated: false },
+    basis: { rows: [{ record_ref: refs.evidence, relation: "depends_on" }] },
+    deliveries: { rows: [{ message_ref: refs.reminder, purpose: "follow_up", status: "sent", result_kind: "api_available" }] },
+  });
+  assert.equal(watch.triggers.rows.length, 1);
+  assert.partialDeepStrictEqual(read("watch", refs.waiting_watch), { trigger_state: "not_triggered", sample_history: "unknown",
+    deliveries: { state: "not_recorded", rows: [] } });
+  assert.equal(read("watch", refs.missing_trigger).trigger_state, "trigger_record_missing");
+  for (const [kind, exit, error] of [["scope", 5, "SCOPE_NOT_FOUND"], ["run", 9, "RUN_NOT_FOUND"],
+    ["watch", 9, "WATCH_NOT_FOUND"]] as const) {
+    assert_cli_error_for_tests(run_cli_for_tests(home, "inspect", kind, private_text, "--db", path), exit, error);
+  }
+  assert.deepEqual(snapshot_files_for_tests(data), before);
+}
 
 function prepare_inbox_insert_for_tests(db: DatabaseSync) {
   return db.prepare(`INSERT INTO inbox_events (id, scope_id, source, source_event_id, kind, seq,
@@ -229,6 +460,11 @@ test("inspect sees committed WAL data and leaves the live database and both side
       recent: [{ received_at_ms: 9 }, { received_at_ms: 8 }, { received_at_ms: 3 }, { received_at_ms: 2 }],
     },
   });
+  for (const [request, expected] of [["latest-wal-event", "matched"], ["uncommitted", "not_found"]] as const) {
+    const detail = run_cli_for_tests(home, "inspect", "scope", "general-scope", "--db", alias, "--request", request);
+    assert.equal(detail.status, 0, detail.stderr);
+    assert.equal(JSON.parse(detail.stdout).lookup.state, expected);
+  }
   assert.deepEqual(snapshot_files_for_tests(data), before);
   writer.exec("ROLLBACK");
 });

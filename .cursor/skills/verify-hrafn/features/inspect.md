@@ -7,10 +7,26 @@
 - 查看 Inbox、AgentRun、Job 和 Outbox 的计数及近期状态。
 - 按 ConversationScope ID 和条数筛选。
 - 用 `--execution` 查看提交和核对 Job、订单提交记录、订单和成交的脱敏计数。
+- 按时间、事件 ID 或请求 ID 查找同一 ConversationScope 内的 Run。
+- 查看 Run 保存的模型请求结构、工具调用、`no_reply` 原因和 Outbox 结果。
+- 查看 Watch 的注册状态、触发证据和固定提醒的投递状态。
 
 ## How to get to it (user POV)
 
-使用 `pnpm --silent hrafn inspect --db <隔离库路径> [--scope <id>] [--limit <n>] [--execution]`。
+```sh
+pnpm --silent hrafn inspect --db <path> [--scope <id>] [--limit <n>] [--execution]
+pnpm --silent hrafn inspect scope <id> --db <path> [--since-ms <ms>] [--until-ms <ms>] [--limit <n>]
+pnpm --silent hrafn inspect scope <id> --db <path> --event <event_ref>
+pnpm --silent hrafn inspect scope <id> --db <path> --request <source_event_id> [--source <source>]
+pnpm --silent hrafn inspect run <run_ref> --db <path> [--limit <n>]
+pnpm --silent hrafn inspect watch <watch_ref> --db <path> [--limit <n>]
+```
+
+时间边界为 UTC 毫秒，包含端点。时间线按 Inbox 接收时间和 Run 事件发生时间选记录，并列出执行区间与窗口重叠的 Run。`--event` 匹配内部 Inbox 或 Run 事件 ID。HTTP 查询的 `--request` 值为请求的幂等键。同一个 ID 可来自多个 Inbox source，结果为 `ambiguous` 时用 `--source` 指定确切来源，例如 `http`。
+
+`lookup.state` 为 `not_found` 表示在指定 scope 和时间内缺少该记录。已存在的 Inbox 记录用 `run_state` 区分尚未纳入 Run 的 `not_run`、关联 Run 缺失的 `run_record_missing` 和 `linked`。归属查找依赖持久化关联。找到 Run 后用其 `run_ref` 查看详情。
+
+详情输出为一行 JSON。每组行数由 `--limit` 控制，默认 20，上限 100，出现额外行时 `truncated` 为 `true`。模型请求和工具 JSON 超过 1 MiB 时对应投影返回 `size_limit`。敏感正文、账户和路由标识、密钥及模型自由文本均省略。错误仍在 stderr 输出机器 JSON，Scope 缺失退出 5，Run 和 Watch 缺失退出 9，分别用 `RUN_NOT_FOUND` 和 `WATCH_NOT_FOUND` 区分。
 
 ## Driving it with verify
 
@@ -18,10 +34,14 @@
 
 - **读取活跃库。** 运行 `verify`。它在独立 core 活跃的 WAL 上读取 General。退出 0，恰有 1 条 `pending` Inbox 和 1 条 `queued` Job，AgentRun 与 Outbox 都为空。结果省略正文、输入引用和 scope 引用。
 
-- **检查快照边界。** 运行 `verify inspect`，复用 [CLI 测试](../../../../tests/cli/inspect.test.ts)。测试核对已提交记录可见、未提交记录不可见、数据库和两份 WAL sidecar 的内容及时间戳不变。缺失库退出 3，未知版本退出 6，无法安全取快照退出 4。
+- **检查详情和快照边界。** 运行 `mise exec -- .cursor/skills/verify-hrafn/verify inspect`。[CLI 测试](../../../../tests/cli/inspect.test.ts)用合成库核对 Run 归属、逐次模型请求、工具结果、Watch 证据、Outbox 回执、脱敏及限额。测试核对已提交记录可见、未提交记录不可见、数据库和两份 WAL sidecar 的内容及时间戳不变。缺失库退出 3，未知版本退出 6，无法安全取快照退出 4。
 
 - **核对执行计数。** 运行默认 `verify` 或 `verify simulated-execution`。两者都检查活跃 core 的空库，并回放两个 [执行统计测试](../../../../tests/cli/inspect-execution.test.ts)。回放核对两个 Session scope、General 和全库的计数，检查已提交 WAL、未提交行、源文件不变和脱敏错误。见[模拟执行专项](simulated-execution.md#运行专项)。
 
 ## Gotchas
 
 `--scope` 接收库中的 ConversationScope ID。缺失库保持缺失。成交计数来自已存储的 Fill 行。
+
+`model_call_recorded` 表示已保存模型请求。运行中或丢失响应的请求可能无法判断服务商是否收到。Outbox 的 `api_available` 表示 HTTP 结果可取。`response_lost` 表示外部投递结果未知。
+
+Watch 的 `trigger_state` 跟踪最新一次触发记录。`not_triggered` 表示触发代次为零。`trigger_record_missing` 表示触发代次已推进但缺少对应事件。`sample_history` 为 `unknown`。触发事件里保存的观测时间和证据可以核对，未持久化的采样和评估结果仍为未知。

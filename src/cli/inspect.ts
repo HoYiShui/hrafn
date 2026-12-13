@@ -5,12 +5,14 @@ import {
 import { endianness, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { read_inspect_target, type InspectTarget } from "./inspect-details.js";
 
 export interface InspectOptions {
   db: string;
-  scope?: string;
+  scope?: string | undefined;
   limit: number;
   execution?: boolean;
+  target?: InspectTarget;
 }
 
 type Query = {
@@ -230,9 +232,13 @@ function read_database_snapshot(db: DatabaseSync, options: InspectOptions) {
   const tables = db.prepare("SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'table' AND strict = 1").all();
   const required_tables = ["conversation_scopes", inbox.table, runs.table, jobs.table, outbox.table];
   if (options.execution) required_tables.push(...execution_tables);
+  if (options.target?.kind === "run") required_tables.push("run_events", "agent_steps", "model_calls", "checkpoints", "tool_calls");
+  if (options.target?.kind === "scope") required_tables.push("run_events");
+  if (options.target?.kind === "watch") required_tables.push("watches", "context_records", "context_links");
   if (!required_tables.every((name) => tables.some((table) => table.name === name))) {
     return { kind: "database_unavailable" } as const;
   }
+  if (options.target) return read_inspect_target(db, options.target, options.limit);
 
   let scope: "all" | "general" | "session" = "all";
   if (options.scope !== undefined) {
