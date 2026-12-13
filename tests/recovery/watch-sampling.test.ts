@@ -1,0 +1,254 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { test, type TestContext } from "node:test";
+import { z } from "zod";
+import { parse_topic_command } from "../../src/adapters/telegram/session.js";
+import { telegram_target } from "../../src/adapters/telegram/protocol.js";
+import { parse_session_reply } from "../../src/contracts/conversation.js";
+import { market_watch_sample } from "../../src/contracts/market-watch.js";
+import { market_watch_source } from "../../src/contracts/watch.js";
+import type { RunClaim } from "../../src/runtime/run_lifecycle.js";
+import { run_transaction } from "../../src/store/db-connection.js";
+import { database_operations } from "../../src/store/db-operations.js";
+import { session_operations } from "../../src/tool_runtime/session.js";
+
+import { market_watch_operations } from "../../src/watch/market.js";
+
+const operations = { ...database_operations, ...session_operations, ...market_watch_operations };
+const model = "synthetic-watch-sampling";
+const source = "telegram:123";
+const user_id = "42";
+const target = { channel: "telegram", chat_id: "-321", topic: { kind: "topic", topic_id: "7" } };
+const core = { api_enabled: true, telegram: { source, users: [user_id], chats: [target.chat_id] }, core_instance: randomUUID() };
+const minute = 60_000;
+const start = Math.floor(Date.now() / minute) * minute - 10 * minute;
+const list = { type: "tool_use", id: "watch-list", name: "list_watches", input: {} };
+const text = (value: string) => ({ type: "text", text: value });
+const watch_list = z.object({ watches: z.array(z.object({ watch_ref: z.uuid(), status: z.string(), revision: z.int() })) });
+const check = z.object({ disposition: z.string(), slot_ms: z.int(), cooldown_until_ms: z.int().nullable().optional(),
+  sample: market_watch_sample });
+
+function setup_sampling_for_tests(t: TestContext, cooldown_ms = 120_000) {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
+  function execute<R>(operation: { mode: "read" | "write"; run(db: DatabaseSync, args: unknown): R }, args?: unknown) {
+    return run_transaction(db, operation.mode, 1, undefined, () => operation.run(db, args));
+  }
+  function command(operation: object, now = Date.now(), via_topic = false) {
+    const origin = via_topic ? { channel: "telegram", source, user_id, target, raw: "/session Watch sampling" } : { channel: "http" };
+    const receipt = execute(operations.record_session_command, { operation, origin, request_id: randomUUID(), now });
+    assert.equal(receipt.kind, "receipt");
+    return z.looseObject({ state: z.string(), text: z.string() }).parse(JSON.parse(receipt.json).result);
+  }
+  const session_ref = z.uuid().parse(command({ kind: "create", args: { name: "Watch sampling" } }, start - 1_000, true).session_ref);
+  const scope_ref = z.uuid().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
+  const post = (body: unknown, now?: number) => command({ kind: "command", session_ref, command: body }, now);
+  const proposal = post({ kind: "system_version", content: { trading_logic: "Observe", entry_exit_conditions: "Review",
+    position_management: "Discuss" } }, start - 1_000);
+  const version_ref = z.uuid().parse(post(proposal.approve, start - 1_000).version_ref);
+  const draft = { kind: "observation", system_version_ref: version_ref, scope: { kind: "session", session_ref },
+    purpose: "Review BTC", condition: "Cross 100", trigger: { kind: "price_cross", instrument: "BTC", price: "100", direction: "up", cooldown_ms } };
+  const watch_ref = z.uuid().parse(post({ kind: "register_watch", args: { kind: "create", draft } }, start - 1_000).watch_ref);
+  const [pending] = execute(operations.list_pending_watches);
+  assert.ok(pending);
+  assert.ok(execute(operations.record_registration, { ...pending, now: start - 1_000, market_watch: true }));
+
+  function prepare_sample(slot_index: number, source_offset: number, price: string | null) {
+    const slot = start + slot_index * minute;
+    const source_time_ms = slot + source_offset;
+    const checked_at_ms = source_time_ms + 1_000;
+    const tickets = execute(operations.list_due_market_watches, { slot });
+    assert.equal(tickets.length, 1);
+    const sample = price === null ? { status: "unknown", reason: "source_unavailable" }
+      : { status: "current", kind: "best_bid", venue: "hyperliquid", network: "MAINNET", instrument_type: "perpetual", instrument: "BTC",
+        observed_at_ms: checked_at_ms, source_time_ms, price };
+    return () => execute(operations.record_market_watch_samples, { slot, checked_at_ms, tickets, readings: [{ query: tickets[0]?.query, sample }] });
+  }
+  const sample = (slot: number, offset: number, price: string | null) => prepare_sample(slot, offset, price)();
+  const checks = () => db.prepare("SELECT content_json FROM context_records WHERE source=? ORDER BY rowid").all(market_watch_source)
+    .map(row => check.parse(JSON.parse(z.string().parse(row.content_json))));
+  const emissions = () => db.prepare("SELECT source_event_id FROM inbox_events WHERE source=? ORDER BY seq").all(market_watch_source)
+    .map(row => row.source_event_id);
+  function send(value: string) {
+    const received_at = Date.now();
+    const result = execute(operations.record_inbound_event, { received_at, authorization: { scope_ref, source, principal: { kind: "user", id: user_id } },
+      event: { kind: "user_message", source_event_id: randomUUID(), payload_json: JSON.stringify({ target, text: value }) } });
+    assert.equal(result.kind, "accepted");
+    return result.event_ref;
+  }
+  function claim() {
+    const value = execute(operations.claim_scope_work, { scope_ref, lease_owner: randomUUID(), lease_ms: 90_000 });
+    assert.ok(value);
+    return value;
+  }
+  const work = ({ scope, run_ref, claim_generation }: RunClaim) => ({ scope, run_ref, claim_generation });
+  const access = (claim: RunClaim) => execute(operations.get_session_access, { ...core, work: work(claim) });
+  function reply(claim: RunClaim, block: object) {
+    const step = execute(operations.prepare_run_step, { claim, model: { provider: "anthropic", model, access: access(claim) } });
+    assert.equal(step.kind, "model");
+    const response_json = JSON.stringify({ model, role: "assistant", type: "message", id: randomUUID(), usage: { input_tokens: 5, output_tokens: 8 },
+      stop_reason: "type" in block && block.type === "tool_use" ? "tool_use" : "end_turn", content: [block] });
+    const batch = execute(operations.record_model_reply, { claim, model_call_ref: step.model_call_ref,
+      reply: { response_json, tools: parse_session_reply(response_json).tools } });
+    assert.ok(batch);
+    const [call] = batch.tools;
+    assert.ok(call);
+    const args = { ...core, request: { kind: "session_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
+      host: { ...work(claim), core_instance: core.core_instance, input_ref: batch.input.active_input_ref,
+        tool_call_ref: call.tool_call_ref, model_call_ref: batch.model_call_ref } } };
+    execute(operations.register_session_tool, args);
+    const request_json = z.string().parse(db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(batch.model_call_ref)?.request_json);
+    return { request_json, commit: () => execute(operations.commit_session_tool, args),
+      complete: () => execute(operations.record_step_completion, { claim, model_call_ref: batch.model_call_ref }) };
+  }
+  const result = (event_ref: string) => execute(operations.get_client_result, { event_ref, scope_ref });
+  function can_send_for_tests(event_ref: string) {
+    let message;
+    const owner = randomUUID();
+    const now = Date.now();
+    // The original Session confirmation and informational notices can precede the reply.
+    const id = db.prepare("SELECT id FROM outbox_messages WHERE dedupe_key=?").get(`telegram:reply:${event_ref}`)?.id;
+    assert.ok(id);
+    do {
+      message = execute(operations.claim_outbox_message, { owner, now });
+      assert.ok(message);
+    } while (message.id !== id);
+    return execute(operations.is_outbox_claim_current, { id, owner, claim_generation: message.claim_generation, source, users: [user_id] });
+  }
+  function watch_text() {
+    const route = telegram_target.parse(target);
+    const operation = parse_topic_command({ kind: "user_message", target: route, user_id, text: "/watches" }, session_ref, {}, source);
+    assert.ok(operation);
+    return command(operation, Date.now(), true).text;
+  }
+  return { db, session_ref, watch_ref, draft, prepare_sample, sample, checks, emissions, send, claim, access, reply, result,
+    can_send_for_tests, post, watch_text };
+}
+
+function read_revision_for_tests(receipt: ReturnType<typeof operations.commit_session_tool.run>, watch_ref: string) {
+  assert.equal(receipt.outcome.kind, "accepted");
+  const context = z.object({ context_json: z.string() }).parse(receipt.outcome.value);
+  const watch = watch_list.parse(JSON.parse(context.context_json)).watches.find(row => row.watch_ref === watch_ref);
+  assert.equal(watch?.status, "active");
+  return watch.revision;
+}
+
+test("A fresh same-price poll keeps the previous Watch list, cached tool result and unrelated reply readable and sendable", t => {
+  const app = setup_sampling_for_tests(t);
+  app.sample(0, 11_000, "99");
+  const first = app.send("List my Watches");
+  const claim = app.claim();
+  const read = app.reply(claim, list);
+  const revision = read_revision_for_tests(read.commit(), app.watch_ref);
+  assert.equal(revision, 3);
+  assert.equal(read.complete(), "completed");
+  const original = app.reply(claim, text("BTC Watch is active."));
+  assert.equal(original.commit().outcome.kind, "accepted");
+  assert.equal(original.complete(), "completed");
+  assert.equal(app.result(first)?.text, "BTC Watch is active.");
+
+  const arithmetic = app.send("What is 2+2?");
+  const answer = app.reply(claim, text("2+2=4"));
+  assert.match(answer.request_json, /BTC Watch is active\./u);
+  assert.equal(answer.commit().outcome.kind, "accepted");
+  assert.equal(answer.complete(), "completed");
+  assert.equal(app.result(arithmetic)?.text, "2+2=4");
+
+  app.send("List my Watches again");
+  const cached = app.reply(claim, list);
+  const prior_receipt = cached.commit();
+  assert.equal(read_revision_for_tests(prior_receipt, app.watch_ref), revision);
+  app.sample(1, 11_000, "99");
+  assert.deepEqual(app.checks().map(row => row.disposition), ["baseline", "no_crossing"]);
+  assert.deepEqual(app.emissions(), []);
+  const replayed = cached.commit();
+  const access_receipt = app.access(claim).receipts[0];
+  assert.deepEqual({ watch: app.watch_text().includes(`v${revision} active`), original: app.result(first)?.text,
+    replay: replayed.outcome.kind, cache: access_receipt?.outcome.kind,
+    arithmetic: app.result(arithmetic)?.text, may_send: app.can_send_for_tests(arithmetic) },
+  { watch: true, original: "BTC Watch is active.", replay: "accepted", cache: "accepted", arithmetic: "2+2=4", may_send: true });
+  assert.deepEqual(replayed, prior_receipt);
+  assert.deepEqual(access_receipt, prior_receipt);
+  assert.equal(cached.complete(), "completed");
+  const finish = app.reply(claim, text("The Watch is still active."));
+  assert.equal(finish.commit().outcome.kind, "accepted");
+  assert.equal(finish.complete(), "completed");
+
+  const change = app.post({ kind: "cancel_watch", args: { kind: "observation", watch_ref: app.watch_ref, expected_revision: revision,
+    reason: "End the Watch" } });
+  assert.equal(change.state, "cancelled");
+  assert.doesNotMatch(String(app.result(first)?.text), /BTC Watch is active/u);
+  const fresh = app.send("What is 3+3?");
+  const next = app.reply(claim, text("3+3=6"));
+  assert.doesNotMatch(next.request_json, /BTC Watch is active|The Watch is still active|2\+2=4/u);
+  assert.equal(next.commit().outcome.kind, "accepted");
+  assert.equal(next.complete(), "completed");
+  assert.equal(app.result(fresh)?.text, "3+3=6");
+});
+
+for (const kind of ["cancel_watch", "replace_watch"] as const) {
+  test(`${kind} accepts the listed Watch version after sampling and rejects an old version`, t => {
+    const app = setup_sampling_for_tests(t);
+    app.sample(0, 11_000, "99");
+    const input_ref = app.send("List current Watch revisions");
+    const claim = app.claim();
+    const read = app.reply(claim, list);
+    const revision = read_revision_for_tests(read.commit(), app.watch_ref);
+    const duplicate = app.prepare_sample(1, 12_000, "99");
+    app.sample(1, 11_000, "99");
+    duplicate();
+    assert.deepEqual(app.checks().map(row => row.disposition), ["baseline", "no_crossing"]);
+    const command = (expected_revision: number) => ({ kind, args: { kind: "observation", watch_ref: app.watch_ref, expected_revision,
+      reason: "User requested a change", ...(kind === "replace_watch" && { draft: app.draft }) } });
+    assert.equal(app.post(command(revision - 1)).state, "refused");
+    const result = app.post(command(revision));
+    assert.equal(result.state, kind === "cancel_watch" ? "cancelled" : "registered");
+    assert.equal(kind === "cancel_watch" ? result.revision : result.previous_revision, revision + 1);
+    assert.equal(app.post(command(revision)).state, "refused");
+    assert.equal(read.commit().outcome.kind, "rejected");
+    assert.equal(app.access(claim).receipts[0]?.outcome.kind, "rejected");
+    assert.equal(app.result(input_ref)?.state, "pending");
+    assert.throws(() => app.db.prepare("UPDATE watches SET revision=revision+2 WHERE id=?").run(app.watch_ref), /watches update requires revision \+1/);
+  });
+}
+
+for (const { cooldown, first, second, elapsed, expected } of [
+  { cooldown: 120_000, first: 58_000, second: 11_000, elapsed: 73_000, expected: "cooldown" },
+  { cooldown: 150_000, first: 11_000, second: 58_000, elapsed: 167_000, expected: "triggered" },
+  { cooldown: 150_000, first: 11_000, second: 41_000, elapsed: 150_000, expected: "triggered" },
+]) {
+  test(`${cooldown / 1000}s cooldown after ${elapsed / 1000}s of source time is ${expected}`, t => {
+    const app = setup_sampling_for_tests(t, cooldown);
+    app.sample(0, 11_000, "99");
+    app.sample(1, first, "100");
+    app.sample(2, 11_000, "99");
+    app.sample(3, second, "100");
+    const checks = app.checks();
+    const first_bid = checks[1]?.sample;
+    const second_bid = checks[3]?.sample;
+    assert.ok(first_bid?.status === "current" && second_bid?.status === "current");
+    assert.equal(second_bid.source_time_ms - first_bid.source_time_ms, elapsed);
+    assert.deepEqual({ disposition: checks[3]?.disposition, until: checks[3]?.cooldown_until_ms, emissions: app.emissions() },
+      { disposition: expected, until: first_bid.source_time_ms + cooldown,
+        emissions: [1, ...(expected === "triggered" ? [3] : [])].map(index => `${app.session_ref}:${start + index * minute}`) });
+  });
+}
+
+test("A missing book rebuilds the crossing baseline and retains the last emitted source-time cooldown", t => {
+  const app = setup_sampling_for_tests(t, 230_000);
+  app.sample(0, 11_000, "99");
+  app.sample(1, 58_000, "100");
+  app.sample(2, 11_000, null);
+  app.sample(3, 11_000, "99");
+  app.sample(4, 11_000, "100");
+  const last_trigger = app.db.prepare("SELECT json_extract(registration_json,'$.market_last_trigger_at_ms') slot FROM watches WHERE id=?");
+  assert.equal(last_trigger.get(app.watch_ref)?.slot, start + minute);
+  app.sample(5, 11_000, "99");
+  app.sample(6, 11_000, "100");
+  assert.equal(last_trigger.get(app.watch_ref)?.slot, start + 6 * minute);
+  assert.deepEqual(app.checks().map(row => row.disposition), ["baseline", "triggered", "unknown", "baseline", "cooldown", "no_crossing", "triggered"]);
+  assert.deepEqual(app.emissions(), [1, 6].map(index => `${app.session_ref}:${start + index * minute}`));
+});

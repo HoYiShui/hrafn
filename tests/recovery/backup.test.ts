@@ -16,7 +16,8 @@ import { record_proposal_decision, seal_proposal_view } from "../../src/trading/
 const cli = fileURLToPath(new URL("../../ops/sqlite-recovery.ts", import.meta.url));
 const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
 const market_tools = /,\n      'get_candles','get_market_snapshot'/;
-const pre_market_schema = schema.replace(market_tools, "");
+const pre_market_schema = `${schema.replace(market_tools, "")}
+DROP TABLE market_watch_state;`;
 const payload = JSON.stringify({ message: "synthetic-private-message", token: "synthetic-private-token", text: "x".repeat(512) });
 const target = { channel: "telegram", chat_id: "synthetic-private-chat", topic: { kind: "general" } };
 const grant = {

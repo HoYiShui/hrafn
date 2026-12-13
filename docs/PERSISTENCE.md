@@ -19,7 +19,7 @@
 
 ### 1.2 表数是软目标，关系不能假装成正文
 
-本稿选择 30 张表：12 张运行、归属与交付表，18 张业务及关系表。新增 conversation_scopes 与专用 health_settings，分别承载 General 运行归属和持久健康选择。没有为达到 24 张而合并 `proposal_view_items`、`proposal_decisions`、`proposal_decision_items` 和 `context_links`。它们分别保护展示成员、独立确认事实、具体选择范围与可查询来源依赖。JSON 触发器也可校验选择集合，但要同时证明类型、成员、重复、修改与删除的行为；保留关系表及复合外键更直接。
+持久化目录包含 31 张表，其中 `market_watch_state` 保存行情 Watch 的内部采样状态。新增 conversation_scopes 与专用 health_settings，分别承载 General 运行归属和持久健康选择。没有为达到 24 张而合并 `proposal_view_items`、`proposal_decisions`、`proposal_decision_items` 和 `context_links`。它们分别保护展示成员、独立确认事实、具体选择范围与可查询来源依赖。JSON 触发器也可校验选择集合，但要同时证明类型、成员、重复、修改与删除的行为；保留关系表及复合外键更直接。
 
 比较过两种完整候选：紧凑候选合并步骤、checkpoint、模型调用，并合并提案与展示；关系优先候选另拆授权、版本适用、归属、投递尝试和工具效果。前者丢掉本轮明确希望保留的运行边界，后者超过首版必要规模。本稿保留运行骨架，采用紧凑候选的低频内容合并和工具结果自引用，保留关系候选的展示成员及确认事实。独立复核推荐增加确认选择关系表，已采纳；还据此补明稳定提交子步骤键、禁止工具结果别名链，以及成交可以独立于原订单归入后续轮次。
 
@@ -137,6 +137,7 @@ Outbox 的 response_lost 表示未知送达，清除领取但不当作完成，�
 | orders | 账户及交易所规定命名空间内原订单身份唯一 | RW | R | RW（事实归并） |
 | fills | 账户及交易所规定命名空间内原成交身份唯一；订单可后关联 | RW | R | RW（事实归并） |
 | watches | 跟进意图、版本、注册状态、触发序号及自身扫描时间 | RW | R | R |
+| market_watch_state | 行情 Watch 的最近采样 slot、盘口基线和上次触发的交易所时间 | RW | — | — |
 | context_records | 版本化证据、关键观测与整理产物；来源身份和修订关系 | RW | R | RW（观测范围） |
 | context_links | 有类型的来源、目标和依赖边；同一边不重复 | RW | R | RW（观测关联） |
 | inbox_events | source/source_event_id 与 scope/seq 唯一；输入、进度、澄清 | RW | RW（仅纳入标记） | W（事实事件插入） |

@@ -14,23 +14,28 @@ const slot_ms = 60_000;
 const publication_delay_ms = 10_000;
 const book_stale_after_ms = 30_000;
 const scan = z.strictObject({ slot: instant.refine(value => value % slot_ms === 0) });
-const ticket = z.strictObject({ watch_ref: z.uuid(), revision: z.int().positive(), query: market_watch_query });
+const ticket = z.strictObject({ watch_ref: z.uuid(), revision: z.int().positive(), previous_slot: instant.nullable(), query: market_watch_query });
 type Ticket = z.infer<typeof ticket>;
 const reading = z.strictObject({ query: market_watch_query, sample: market_watch_sample });
 const commit = scan.extend({ checked_at_ms: instant, tickets: z.array(ticket), readings: z.array(reading) });
 const bid_baseline = z.strictObject({ price: positive_price, source_time_ms: instant });
 const row = z.object({ watch_ref: z.uuid(), session_id: z.uuid(), pinned_version_id: z.uuid(), revision: z.int().positive(),
-  registered_at_ms: instant, previous_slot: instant.nullable(), last_trigger_at_ms: instant.nullable(),
-  baseline_json: z.string().nullable(), intent_json: z.string() });
-const active_market_watches = `SELECT w.id watch_ref,w.session_id,w.pinned_version_id,w.revision,w.intent_json,
+  capability_status: z.string(), detail: z.string().nullable(), registered_at_ms: instant, previous_slot: instant.nullable(),
+  legacy_trigger_slot: instant.nullable(),
+  last_trigger_source_time_ms: instant.nullable(), baseline_json: z.string().nullable(), intent_json: z.string() });
+type Watch = z.infer<typeof row>;
+const active_market_watches = `SELECT w.id watch_ref,w.session_id,w.pinned_version_id,w.revision,w.intent_json,w.capability_status,
     json_extract(w.registration_json,'$.market_registered_at_ms') registered_at_ms,
-    json_extract(w.registration_json,'$.market_checked_slot_ms') previous_slot,
-    json_extract(w.registration_json,'$.market_last_trigger_at_ms') last_trigger_at_ms,
-    json_extract(w.registration_json,'$.market_bid_baseline') baseline_json
-  FROM watches w WHERE w.kind='observation' AND w.status='active'
+    json_extract(w.registration_json,'$.detail') detail,
+    coalesce(s.checked_slot_ms,json_extract(w.registration_json,'$.market_checked_slot_ms')) previous_slot,
+    CASE WHEN s.watch_id IS NULL THEN json_extract(w.registration_json,'$.market_last_trigger_at_ms') END legacy_trigger_slot,
+    s.last_trigger_source_time_ms,
+    CASE WHEN s.watch_id IS NULL THEN json_extract(w.registration_json,'$.market_bid_baseline') ELSE s.baseline_json END baseline_json
+  FROM watches w LEFT JOIN market_watch_state s ON s.watch_id=w.id
+  WHERE w.kind='observation' AND w.status='active'
     AND json_extract(w.intent_json,'$.trigger.kind') IN ('candle_close','price_cross') AND ${applicable}`;
 
-function get_due_check(watch: z.infer<typeof row>, slot: number) {
+function get_due_check(watch: Watch, slot: number) {
   const { trigger, purpose, condition } = observation.parse(JSON.parse(watch.intent_json));
   if (trigger.kind !== "candle_close" && trigger.kind !== "price_cross") return null;
   const duration = trigger.kind === "candle_close" ? candle_interval_ms[trigger.interval] : slot_ms;
@@ -90,16 +95,28 @@ function get_current_sample(query: Ticket["query"], observed: MarketWatchSample 
   return observed;
 }
 
-function evaluate_crossing(watch: z.infer<typeof row>, trigger: z.infer<typeof price_cross_trigger>, slot: number,
-  bid: Extract<MarketWatchSample, { kind: "best_bid" }>) {
+function get_last_trigger_source_time(db: DatabaseSync, watch: Watch) {
+  if (watch.legacy_trigger_slot === null) return watch.last_trigger_source_time_ms;
+  // Earlier databases stored the trigger slot on the Watch and the source time in its receipt.
+  const receipt = db.prepare(`SELECT json_extract(content_json,'$.sample.source_time_ms') source_time_ms
+    FROM context_records WHERE session_id=? AND kind='receipt' AND source=? AND source_revision=?
+      AND json_extract(scope_json,'$.watch_ref')=? AND json_extract(content_json,'$.disposition')='triggered'
+      AND json_extract(content_json,'$.sample.kind')='best_bid'`).get(watch.session_id, market_watch_source,
+    String(watch.legacy_trigger_slot), watch.watch_ref);
+  return instant.nullable().parse(receipt?.source_time_ms ?? null);
+}
+
+function evaluate_crossing(watch: Watch, trigger: z.infer<typeof price_cross_trigger>, slot: number,
+  bid: Extract<MarketWatchSample, { kind: "best_bid" }>, last_trigger_source_time_ms: number | null) {
   const previous = watch.previous_slot === slot - slot_ms && watch.baseline_json !== null
     ? bid_baseline.parse(JSON.parse(watch.baseline_json)) : null;
-  const cooldown_until_ms = watch.last_trigger_at_ms === null ? null : watch.last_trigger_at_ms + trigger.cooldown_ms;
+  const cooldown_until_ms = last_trigger_source_time_ms === null ? null : last_trigger_source_time_ms + trigger.cooldown_ms;
   if (!previous) return { disposition: "baseline", previous, cooldown_until_ms };
   const before = new Decimal(previous.price).cmp(trigger.price);
   const after = new Decimal(bid.price).cmp(trigger.price);
   const crossed = trigger.direction === "up" ? before < 0 && after >= 0 : before > 0 && after <= 0;
-  const disposition = !crossed ? "no_crossing" : cooldown_until_ms !== null && slot < cooldown_until_ms ? "cooldown" : "triggered";
+  const cooling_down = cooldown_until_ms !== null && bid.source_time_ms < cooldown_until_ms;
+  const disposition = !crossed ? "no_crossing" : cooling_down ? "cooldown" : "triggered";
   return { disposition, previous, cooldown_until_ms };
 }
 
@@ -107,15 +124,18 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
   const by_query = new Map(readings.map(({ query, sample }) => [get_query_key(query), sample]));
   const sessions = new Map<string, { triggers: number; checks: object[] }>();
   const get_watch = db.prepare(`${active_market_watches} AND w.id=? AND w.revision=?`);
-  for (const { watch_ref, revision } of tickets) {
+  for (const { watch_ref, revision, previous_slot } of tickets) {
     const saved = get_watch.get(watch_ref, revision);
     if (!saved) continue;
     const watch = row.parse(saved);
+    // The write transaction serializes commits. The previous slot also fences in-flight reads after an internal sample.
+    if (watch.previous_slot !== previous_slot) continue;
     const due = get_due_check(watch, slot);
     if (!due) continue;
     const sample = get_current_sample(due.query, by_query.get(get_query_key(due.query)), slot, checked_at_ms);
+    const last_trigger_source_time_ms = due.trigger.kind === "price_cross" ? get_last_trigger_source_time(db, watch) : null;
     const evaluation = due.trigger.kind === "price_cross" && sample.status === "current" && sample.kind === "best_bid"
-      ? evaluate_crossing(watch, due.trigger, slot, sample)
+      ? evaluate_crossing(watch, due.trigger, slot, sample, last_trigger_source_time_ms)
       : { disposition: sample.status === "current" ? "triggered" : "unknown" };
     const triggered = evaluation.disposition === "triggered";
     const current = sample.status === "current";
@@ -127,13 +147,20 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
       .run(record_ref, watch.session_id, JSON.stringify({ watch_ref, system_version_ref: watch.pinned_version_id }), market_watch_source,
         String(due.query.as_of_ms), JSON.stringify({ ...check, slot_ms: slot, checked_at_ms }),
         sample.status === "current" ? sample.observed_at_ms : null, checked_at_ms);
-    const changed = db.prepare(`UPDATE watches SET revision=revision+1,trigger_generation=trigger_generation+?,
-      capability_status=?,registration_json=json_set(registration_json,'$.market_checked_slot_ms',?,
-        '$.market_bid_baseline',json(?),'$.market_last_trigger_at_ms',?,'$.detail',?)
-      WHERE id=? AND revision=?`).run(Number(triggered), current ? "available" : "degraded", due.query.as_of_ms,
-        JSON.stringify(baseline), triggered ? slot : watch.last_trigger_at_ms,
-        current ? "已取得 Hyperliquid 主网新鲜行情" : "缺少新鲜行情，条件未知", watch_ref, revision);
-    if (changed.changes !== 1) throw new Error("Market Watch revision changed");
+    db.prepare(`INSERT INTO market_watch_state (watch_id,checked_slot_ms,baseline_json,last_trigger_source_time_ms)
+      VALUES (?,?,?,?) ON CONFLICT(watch_id) DO UPDATE SET checked_slot_ms=excluded.checked_slot_ms,
+        baseline_json=excluded.baseline_json,last_trigger_source_time_ms=excluded.last_trigger_source_time_ms`)
+      .run(watch_ref, due.query.as_of_ms, baseline === null ? null : JSON.stringify(baseline),
+        triggered && current && sample.kind === "best_bid" ? sample.source_time_ms : last_trigger_source_time_ms);
+    const capability_status = current ? "available" : "degraded";
+    const detail = current ? "已取得 Hyperliquid 主网新鲜行情" : "缺少新鲜行情，条件未知";
+    if (triggered || capability_status !== watch.capability_status || detail !== watch.detail) {
+      const changed = db.prepare(`UPDATE watches SET revision=revision+1,trigger_generation=trigger_generation+?,
+        capability_status=?,registration_json=CASE WHEN ? THEN json_set(registration_json,'$.detail',?,'$.market_last_trigger_at_ms',?)
+          ELSE json_set(registration_json,'$.detail',?) END WHERE id=? AND revision=?`)
+        .run(Number(triggered), capability_status, Number(triggered), detail, slot, detail, watch_ref, revision);
+      if (changed.changes !== 1) throw new Error("Market Watch revision changed");
+    }
     const session = sessions.get(watch.session_id) ?? { triggers: 0, checks: [] };
     session.triggers += Number(triggered);
     session.checks.push({ ...check, record_ref });
@@ -150,7 +177,7 @@ export const market_watch_operations = {
     .all().flatMap(value => {
       const watch = row.parse(value);
       const due = get_due_check(watch, slot);
-      return due ? [{ watch_ref: watch.watch_ref, revision: watch.revision, query: due.query }] : [];
+      return due ? [{ watch_ref: watch.watch_ref, revision: watch.revision, previous_slot: watch.previous_slot, query: due.query }] : [];
     })),
   record_market_watch_samples: define_operation("write", commit, record_market_watch_samples),
 };

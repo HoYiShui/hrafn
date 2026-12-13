@@ -32,16 +32,21 @@ export function identify_schema(db: DatabaseSync, schema_sql?: string) {
   const expected = reference.prepare(catalog_query).all();
   const current_catalog = JSON.stringify(expected);
   if (catalog === current_catalog) return { kind: "current" } as const;
-  if (createHash("sha256").update(catalog).digest("hex") === pre_market_v1_catalog) {
-    const trigger = expected.find(({ type, name }) => type === "trigger" && name === general_trigger);
-    if (typeof trigger?.sql === "string") {
-      const upgraded = objects.map(row => row.type === "trigger" && row.name === general_trigger ? trigger : row);
-      if (JSON.stringify(upgraded) === current_catalog) return { kind: "pre_market", trigger_sql: trigger.sql } as const;
+  const sampling = expected.find(({ type, name }) => type === "table" && name === "market_watch_state");
+  if (typeof sampling?.sql === "string") {
+    const preceding_catalog = JSON.stringify(expected.filter(({ tbl_name }) => tbl_name !== sampling.name));
+    const sampling_sql = expected.filter(({ tbl_name }) => tbl_name === sampling.name)
+      .flatMap(({ sql }) => typeof sql === "string" ? [sql] : []).join(";\n");
+    if (catalog === preceding_catalog) return { kind: "upgradeable", sql: sampling_sql } as const;
+    if (createHash("sha256").update(catalog).digest("hex") === pre_market_v1_catalog) {
+      const trigger = expected.find(({ type, name }) => type === "trigger" && name === general_trigger);
+      if (typeof trigger?.sql === "string") {
+        const upgraded = objects.map(row => row.type === "trigger" && row.name === general_trigger ? trigger : row);
+        if (JSON.stringify(upgraded) === preceding_catalog) {
+          return { kind: "upgradeable", sql: `DROP TRIGGER ${general_trigger};\n${trigger.sql};\n${sampling_sql}` } as const;
+        }
+      }
     }
   }
   return { kind: "unrecognized", version } as const;
-}
-
-export function upgrade_market_schema(db: DatabaseSync, trigger_sql: string): void {
-  db.exec(`DROP TRIGGER ${general_trigger};\n${trigger_sql}`);
 }

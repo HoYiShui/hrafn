@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
 // @ts-expect-error The standalone recovery command runs through Node's native TypeScript loader.
-import { identify_schema, upgrade_market_schema } from "../src/store/schema-catalog.ts";
+import { identify_schema } from "../src/store/schema-catalog.ts";
 
 const usage = `Usage:
   backup --db PATH --output PATH
@@ -75,7 +75,7 @@ export function check_destination(path: string): void {
 
 function check_schema(db: DatabaseSync) {
   const schema = identify_schema(db);
-  if (schema.kind === "current" || schema.kind === "pre_market") return schema;
+  if (schema.kind === "current" || schema.kind === "upgradeable") return schema;
   throw new RecoveryFailure("unsupported_database");
 }
 
@@ -158,7 +158,7 @@ async function stage_snapshot(source: SnapshotSource, staged: string): Promise<n
   return await backup(db, staged);
 }
 
-type SnapshotSchemaPolicy = "current_only" | "preserve" | "upgrade_pre_market";
+type SnapshotSchemaPolicy = "current_only" | "preserve" | "upgrade";
 
 export function open_validated_snapshot(staged: string, policy: SnapshotSchemaPolicy = "current_only"): DatabaseSync {
   // SQLite's read-only connection skips CHECK constraint violations during integrity_check.
@@ -169,13 +169,15 @@ export function open_validated_snapshot(staged: string, policy: SnapshotSchemaPo
       throw new RecoveryFailure("not_standalone");
     }
     const schema = check_schema(db);
-    if (schema.kind === "pre_market" && policy === "current_only") {
+    if (schema.kind === "upgradeable" && policy === "current_only") {
       throw new RecoveryFailure("unsupported_database");
     }
     check_integrity(db);
-    if (schema.kind === "pre_market" && policy === "upgrade_pre_market") {
+    if (schema.kind === "upgradeable" && policy === "upgrade") {
       db.exec("BEGIN IMMEDIATE");
-      upgrade_market_schema(db, schema.trigger_sql);
+      db.exec(schema.sql);
+      if (identify_schema(db).kind !== "current") throw new RecoveryFailure("unsupported_database");
+      check_integrity(db);
       db.exec("COMMIT");
     }
     return db;
@@ -198,7 +200,7 @@ async function copy_database(copy: DatabaseCopy) {
   const restoring = copy.kind === "restore";
   const pages = await stage_snapshot({ kind: restoring ? "standalone" : "live", path: source }, staged);
   {
-    using db = open_validated_snapshot(staged, restoring ? "upgrade_pre_market" : "preserve");
+    using db = open_validated_snapshot(staged, restoring ? "upgrade" : "preserve");
     if (copy.kind === "restore") verify_confirmed_ids(db, copy.confirmed_ids);
   }
   check_standalone_database(staged);

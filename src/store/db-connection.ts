@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { setTimeout } from "node:timers/promises";
 import { cancelled, DatabaseError, describe_failure } from "./db-protocol.js";
-import { identify_schema, read_schema_sql, schema_version, upgrade_market_schema } from "./schema-catalog.js";
+import { identify_schema, read_schema_sql, schema_version } from "./schema-catalog.js";
 
 export type TransactionMode = "read" | "write";
 
@@ -57,8 +57,8 @@ function initialize_schema(db: DatabaseSync, schema: string): void {
       throw new DatabaseError({ kind: "schema", message: "Initial SQLite schema did not set the expected version" });
     case "current":
       return;
-    case "pre_market":
-      upgrade_market_schema(db, catalog.trigger_sql);
+    case "upgradeable":
+      db.exec(catalog.sql);
       return;
     case "unsupported":
       throw new DatabaseError({ kind: "schema", message: `Unsupported SQLite schema version or application (version ${catalog.version})` });

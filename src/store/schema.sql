@@ -387,6 +387,13 @@ CREATE TABLE watches (
 ) STRICT;
 CREATE INDEX watches_due ON watches(next_due_at) WHERE status='active' AND next_due_at IS NOT NULL;
 
+CREATE TABLE market_watch_state (
+    watch_id TEXT PRIMARY KEY REFERENCES watches(id),
+    checked_slot_ms INTEGER NOT NULL CHECK (checked_slot_ms >= 0),
+    baseline_json TEXT CHECK (json_valid(baseline_json)),
+    last_trigger_source_time_ms INTEGER CHECK (last_trigger_source_time_ms >= 0)
+) STRICT;
+
 CREATE TABLE context_records (
     id TEXT PRIMARY KEY,
     kind TEXT NOT NULL CHECK (kind IN ('evidence','correction','memory','recap','summary','observation','receipt','attribution','sender_stopped','binding_release','calculation')),
@@ -1114,6 +1121,7 @@ CREATE TRIGGER outbox_messages_no_delete BEFORE DELETE ON outbox_messages BEGIN 
 CREATE TRIGGER orders_no_delete BEFORE DELETE ON orders BEGIN SELECT RAISE(ABORT,'preserve orders history'); END;
 CREATE TRIGGER fills_no_delete BEFORE DELETE ON fills BEGIN SELECT RAISE(ABORT,'preserve fills history'); END;
 CREATE TRIGGER watches_no_delete BEFORE DELETE ON watches BEGIN SELECT RAISE(ABORT,'preserve watches history'); END;
+CREATE TRIGGER market_watch_state_no_delete BEFORE DELETE ON market_watch_state BEGIN SELECT RAISE(ABORT,'preserve Watch sampling state'); END;
 CREATE TRIGGER jobs_no_delete BEFORE DELETE ON jobs BEGIN SELECT RAISE(ABORT,'preserve jobs history'); END;
 CREATE TRIGGER agent_runs_no_delete BEFORE DELETE ON agent_runs BEGIN SELECT RAISE(ABORT,'preserve agent_runs history'); END;
 CREATE TRIGGER agent_steps_no_delete BEFORE DELETE ON agent_steps BEGIN SELECT RAISE(ABORT,'preserve agent_steps history'); END;
