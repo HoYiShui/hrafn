@@ -1,0 +1,357 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempDisposableSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { z } from "zod";
+import { run_recovery } from "../../ops/sqlite-recovery.js";
+import { export_trace } from "../../ops/trace-export.js";
+import { record_proposal_decision, seal_proposal_view } from "../../src/trading/proposal-views.js";
+
+const cli = fileURLToPath(new URL("../../ops/trace-export.ts", import.meta.url));
+const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
+const session = "synthetic-selected-session";
+const other_session = "synthetic-other-session";
+const scope = "synthetic-selected-scope";
+const system = "synthetic-system";
+const secret_content = {
+  text: "SYNTHETIC_FREE_TEXT",
+  uri: "https://example.invalid/SYNTHETIC_URL",
+  auth: "SYNTHETIC_AUTH_SAMPLE",
+  config: "SYNTHETIC_CONFIG_SAMPLE",
+  account_value: "1234567890.0123456789",
+};
+const body = JSON.stringify(secret_content);
+const opaque = z.uuidv4();
+const trace = z.strictObject({ format_version: z.literal(1), records: z.array(z.strictObject({
+  type: z.string(), ref: opaque, at: z.int(), ordinal: z.int().optional(),
+  details: z.record(z.string(), z.union([z.string(), z.int()])),
+  links: z.record(z.string(), z.union([opaque, z.array(opaque)])),
+})) });
+
+function create_paths_for_tests(root: string) {
+  for (const name of ["source", "backup", "output"]) mkdirSync(join(root, name), { mode: 0o700 });
+  return {
+    source: join(root, "source", "source.sqlite"), backup: join(root, "backup", "backup.sqlite"),
+    grant: join(root, "backup", "authorization.json"), output: join(root, "output", "trace.json"),
+  };
+}
+
+type Paths = ReturnType<typeof create_paths_for_tests>;
+
+function authorize_trace_for_tests(paths: Paths, ids: string[], backup = paths.backup) {
+  writeFileSync(paths.grant, JSON.stringify({ format_version: 1, purpose: "trace_export",
+    backup_sha256: createHash("sha256").update(readFileSync(backup)).digest("hex"), session_ids: ids,
+  }), { mode: 0o600 });
+}
+
+function seed_trace_for_tests(db: DatabaseSync) {
+  db.exec(`INSERT INTO trading_systems VALUES ('${system}','SYNTHETIC_SYSTEM_NAME','active',100,100);
+    INSERT INTO trading_sessions (id,system_id,status,route_json,schema_version,created_at,archived_at) VALUES
+      ('${session}','${system}','active','${body}',1,100,NULL),
+      ('${other_session}','${system}','archived','${body}',1,9000,9001);
+    INSERT INTO conversation_scopes VALUES ('${scope}','session','${session}',100),
+      ('synthetic-other-scope','session','${other_session}',9000),('synthetic-general-scope','general',NULL,9000);
+    INSERT INTO accounts VALUES ('synthetic-account','backpack','SYNTHETIC_NETWORK','SYNTHETIC_EXTERNAL_ACCOUNT',
+      'SYNTHETIC_CREDENTIAL_REF','${body}','${body}',1,100);
+    INSERT INTO inbox_events (id,scope_id,source,source_event_id,kind,seq,payload_json,principal_json,schema_version,received_at,semantic_status) VALUES
+      ('synthetic-input-1','${scope}','SYNTHETIC_SOURCE','first','user_message',1,'${body}','{"id":"SYNTHETIC_USER","kind":"user"}',1,110,'pending'),
+      ('synthetic-input-2','${scope}','SYNTHETIC_SOURCE','second','user_callback',2,'${body}','{"kind":"user","id":"SYNTHETIC_USER"}',1,111,'pending'),
+      ('synthetic-input-3','${scope}','SYNTHETIC_SOURCE_ALT','third','user_message',3,'${body}','{"kind":"user","id":"SYNTHETIC_USER"}',1,111,'pending'),
+      ('synthetic-other-input','synthetic-other-scope','SYNTHETIC_SOURCE','other','user_message',1,'${body}','{"kind":"user","id":"SYNTHETIC_USER"}',1,9002,'pending'),
+      ('synthetic-general-input','synthetic-general-scope','SYNTHETIC_SOURCE','general','user_message',1,'${body}',NULL,1,9003,'pending');
+    INSERT INTO agent_runs (id,scope_id,status,claim_generation,lease_owner,lease_expires_at,created_at,started_at) VALUES
+      ('synthetic-run','${scope}','running',1,'SYNTHETIC_LEASE',900,112,113),
+      ('synthetic-other-run','synthetic-other-scope','queued',0,NULL,NULL,9004,NULL);
+    INSERT INTO agent_steps (id,run_id,step_index,kind,status,tool_call_refs_json,schema_version,created_at,finished_at) VALUES
+      ('synthetic-boundary','synthetic-run',0,'input_boundary','succeeded','{}',1,114,114),
+      ('synthetic-model-step','synthetic-run',1,'model','succeeded','{}',1,114,116),
+      ('synthetic-tool-step','synthetic-run',2,'tool','failed','${body}',1,116,117);
+    INSERT INTO checkpoints (id,run_id,step_id,sequence,schema_version,state_json,created_at) VALUES
+      ('synthetic-checkpoint','synthetic-run','synthetic-boundary',1,1,
+        '{"version":1,"kind":"run_input","active_input_ref":"synthetic-input-1","visible_input_refs":["synthetic-input-1","synthetic-input-2"]}',114);
+    UPDATE inbox_events SET run_id='synthetic-run', incorporated_at=114, incorporated_checkpoint_id='synthetic-checkpoint'
+      WHERE id IN ('synthetic-input-1','synthetic-input-2');
+    INSERT INTO model_calls (id,step_id,input_checkpoint_id,provider,model,request_json,response_json,status,cost,schema_version,created_at,finished_at) VALUES
+      ('synthetic-model','synthetic-model-step','synthetic-checkpoint','SYNTHETIC_PROVIDER','SYNTHETIC_MODEL','${body}','${body}',
+       'succeeded','${secret_content.account_value}',1,115,116);
+    INSERT INTO tool_calls (id,step_id,model_call_id,input_id,host_call_id,tool_name,args_digest,args_json,status,error_json,claim_generation,schema_version,created_at,finished_at) VALUES
+      ('synthetic-tool','synthetic-tool-step','synthetic-model','synthetic-input-1','SYNTHETIC_HOST_CALL','SYNTHETIC_TOOL_NAME',
+       'SYNTHETIC_DIGEST','${body}','response_lost','${body}',1,1,116,117);
+    INSERT INTO run_events VALUES
+      ('synthetic-run-event-1','synthetic-run',1,'input_incorporated','{"input_checkpoint_ref":"synthetic-checkpoint"}',1,114),
+      ('synthetic-run-event-2','synthetic-run',2,'step_finished','{"model_call_ref":"synthetic-model"}',1,114);
+    INSERT INTO context_records (id,kind,session_id,account_id,supersedes_id,scope_json,source,revision,content_json,schema_version,observed_at,created_at) VALUES
+      ('synthetic-evidence','evidence','${session}',NULL,NULL,'${body}','SYNTHETIC_SOURCE',1,
+        '{"input_ref":"synthetic-input-1","content":{"claim":"SYNTHETIC_CLAIM","event_time":{"kind":"known","at_ms":105},
+         "published_time":{"kind":"unknown","reason":"SYNTHETIC_REASON","at_ms":9007},"acquired_time":{"kind":"known","at_ms":107},
+         "verification":{"kind":"unverified","limitations":"SYNTHETIC_LIMIT"}}}',1,107,119),
+      ('synthetic-correction','correction','${session}',NULL,'synthetic-evidence','{}','SYNTHETIC_SOURCE',2,'${body}',1,NULL,120),
+      ('synthetic-calculation','calculation','${session}','synthetic-account',NULL,'{}','SYNTHETIC_SOURCE',1,'${body}',1,121,121),
+      ('synthetic-other-context','observation','${other_session}','synthetic-account',NULL,'{}','SYNTHETIC_SOURCE',1,'${body}',1,9005,9005),
+      ('synthetic-unowned-context','observation',NULL,'synthetic-account',NULL,'{}','SYNTHETIC_SOURCE',1,'${body}',1,9006,9006);
+    INSERT INTO context_links (id,source_record_id,relation,target_record_id,created_at) VALUES
+      ('synthetic-local-link','synthetic-correction','derived_from','synthetic-evidence',122),
+      ('synthetic-cross-link','synthetic-evidence','depends_on','synthetic-other-context',123),
+      ('synthetic-reverse-link','synthetic-other-context','depends_on','synthetic-evidence',124),
+      ('synthetic-unowned-link','synthetic-evidence','derived_from','synthetic-unowned-context',125);`);
+
+  const input = { scope_ref: scope, session_ref: session, system_ref: system, input_ref: "synthetic-input-2", seq: 2,
+    now: 130, version_ref: null, channel: "http" } satisfies Parameters<typeof seal_proposal_view>[1];
+  for (const kind of ["system_version", "account_bind", "order"]) {
+    const proposal = `synthetic-${kind}-proposal`;
+    const item = `synthetic-${kind}-item`;
+    const view = `synthetic-${kind}-view`;
+    const decision_ref = `synthetic-${kind}-decision`;
+    db.prepare("INSERT INTO proposals VALUES (?,?,'presented',126)").run(proposal, session);
+    db.prepare(`INSERT INTO proposal_items (id,proposal_id,session_id,system_id,account_id,kind,intent_json,schema_version,status,created_at)
+      VALUES (?,?,?,?,?,?,?,1,'proposed',127)`).run(item, proposal, session, system,
+      kind === "system_version" ? null : "synthetic-account", kind, body);
+    seal_proposal_view(db, input, proposal, view, 1, secret_content, [item], {}, []);
+    record_proposal_decision(db, { ...input, now: 131 }, { view_ref: view, decision: "approve", item_refs: [item] },
+      proposal, [item], { decision_ref, state: "approved" }, `${decision_ref}-request`);
+    db.prepare("UPDATE proposal_items SET status='approved', approval_decision_id=?, approved_view_id=? WHERE id=?")
+      .run(decision_ref, view, item);
+  }
+  db.exec(`INSERT INTO system_versions VALUES ('synthetic-version','${system}',1,1,'${body}','${body}','synthetic-system_version-item',133);
+    UPDATE trading_sessions SET default_version_id='synthetic-version' WHERE id='${session}';
+    INSERT INTO trading_episodes (id,session_id,system_id,pinned_version_id,status,attribution_record_id,started_at)
+      VALUES ('synthetic-episode','${session}','${system}','synthetic-version','ongoing','synthetic-evidence',134);
+    INSERT INTO account_bindings (id,account_id,session_id,approval_item_id,binding_generation,status,opened_at)
+      VALUES ('synthetic-binding','synthetic-account','${session}','synthetic-account_bind-item',1,'active',135);
+    INSERT INTO order_attempts (id,item_id,account_id,session_id,binding_id,client_order_id,operation_key,request_json,
+      calculation_record_id,status,reconciliation_outcome,schema_version,created_at,sent_at)
+      VALUES ('synthetic-attempt','synthetic-order-item','synthetic-account','${session}','synthetic-binding','SYNTHETIC_CLIENT_ORDER',
+        'SYNTHETIC_OPERATION_KEY','${body}','synthetic-calculation','response_lost','unknown',1,136,137);
+    INSERT INTO orders (id,account_id,exchange_namespace,exchange_order_id,origin_session_id,attribution_source,status,
+      price,quantity,last_observation_id,schema_version,recorded_at) VALUES
+      ('synthetic-external-order','synthetic-account','SYNTHETIC_MARKET','SYNTHETIC_EXTERNAL_ORDER','${other_session}',
+       'exchange','open','${secret_content.account_value}','3','synthetic-other-context',1,9007);
+    INSERT INTO orders (id,account_id,exchange_namespace,exchange_order_id,attempt_id,origin_session_id,episode_id,
+      attribution_source,attribution_record_id,parent_order_id,status,price,quantity,last_observation_id,schema_version,recorded_at) VALUES
+      ('synthetic-order','synthetic-account','SYNTHETIC_MARKET','SYNTHETIC_ORDER','synthetic-attempt','${session}','synthetic-episode',
+       'submission','synthetic-evidence','synthetic-external-order','unknown','${secret_content.account_value}','3','synthetic-other-context',1,138);
+    INSERT INTO fills (id,account_id,exchange_namespace,exchange_fill_id,order_id,origin_session_id,attribution_source,price,quantity,fee,
+      observation_id,executed_at,recorded_at) VALUES
+      ('synthetic-fill','synthetic-account','SYNTHETIC_MARKET','SYNTHETIC_FILL','synthetic-order','${session}','submission',
+       '${secret_content.account_value}','3','0.72','synthetic-calculation',137,139);
+    INSERT INTO watches (id,session_id,system_id,pinned_version_id,episode_id,kind,intent_json,scope_json,registration_json,
+      capability_status,status,schema_version,created_at) VALUES
+      ('synthetic-watch','${session}','${system}','synthetic-version','synthetic-episode','observation','${body}','${body}',
+        '${body}','unverified','active',1,140);
+    INSERT INTO outbox_messages (id,scope_id,view_id,dedupe_key,target_snapshot_json,content_json,schema_version,status,next_attempt_at,created_at) VALUES
+      ('synthetic-delivery','${scope}','synthetic-order-view','synthetic-dedupe','${body}','${body}',1,'response_lost',140,140);
+    INSERT INTO jobs (id,kind,scope_id,item_id,attempt_id,dedupe_key,payload_json,schema_version,status,available_at,max_attempts,created_at) VALUES
+      ('synthetic-job','reconcile_order','${scope}','synthetic-order-item','synthetic-attempt','synthetic-job','${body}',1,'queued',141,2,141);`);
+}
+
+async function create_backup_for_tests(paths: Paths, seed = false) {
+  writeFileSync(paths.source, "", { flag: "wx", mode: 0o600 });
+  {
+    using db = new DatabaseSync(paths.source);
+    db.exec(schema);
+    if (seed) {
+      db.exec("BEGIN IMMEDIATE");
+      seed_trace_for_tests(db);
+      db.exec("COMMIT");
+    }
+  }
+  await run_recovery(["backup", "--db", paths.source, "--output", paths.backup]);
+}
+
+function trace_args_for_tests(paths: Paths, selected = session) {
+  return ["--backup", paths.backup, "--authorization", paths.grant, "--session", selected, "--output", paths.output];
+}
+
+function run_cli_for_tests(args: string[]) {
+  const result = spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", "--import", "tsx", cli, ...args], {
+    env: { TMPDIR: process.env.TMPDIR, TSX_DISABLE_CACHE: "1", NODE_V8_COVERAGE: undefined },
+    encoding: "utf8", timeout: 10_000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.signal, null);
+  return result;
+}
+
+function reject_export_for_tests(code: string, args: string[]) {
+  const result = run_cli_for_tests(args);
+  assert.equal(result.status, code === "invalid_arguments" ? 2 : 1, result.stderr);
+  assert.equal(result.stdout, "");
+  assert.equal(result.stderr, JSON.stringify({ ok: false, error: code }) + "\n");
+}
+
+test("authorized Trace keeps sequence, evidence boundaries and decision-to-outcome links inside one Session", async () => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-trace-test-"));
+  const paths = create_paths_for_tests(root.path);
+  await create_backup_for_tests(paths, true);
+  authorize_trace_for_tests(paths, [session, other_session]);
+  chmodSync(paths.backup, 0o400);
+  const original = readFileSync(paths.backup);
+  const result = run_cli_for_tests(trace_args_for_tests(paths));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '{"ok":true,"format_version":1}\n');
+  assert.equal(result.stderr, "");
+  assert.equal(statSync(paths.output).mode & 0o777, 0o600);
+  const json = readFileSync(paths.output, "utf8");
+  const { records } = trace.parse(JSON.parse(json));
+  const by_type = (type: string) => records.filter(record => record.type === type);
+  const find = (type: string, match: (record: typeof records[number]) => boolean = () => true) => {
+    const found = by_type(type).find(match);
+    assert.ok(found, type);
+    return found;
+  };
+  assert.ok(records.every(record => record.at < 9000));
+  assert.deepEqual(records.map(record => record.at), records.map(record => record.at).sort((a, b) => a - b));
+  assert.equal(new Set(records.map(record => record.ref)).size, records.length);
+  assert.equal(by_type("session").length, 1);
+  assert.equal(by_type("run").length, 1);
+  assert.equal(by_type("order").length, 1);
+  assert.equal(by_type("context").length, 3);
+  assert.deepEqual(by_type("input").map(record => record.ordinal), [1, 2, 3]);
+  const first = find("input", row => row.ordinal === 1);
+  const second = find("input", row => row.ordinal === 2);
+  const third = find("input", row => row.ordinal === 3);
+  assert.ok(first.links.actor_ref);
+  assert.equal(first.links.actor_ref, second.links.actor_ref);
+  assert.notEqual(first.links.actor_ref, third.links.actor_ref);
+  const checkpoint = find("checkpoint");
+  const model = find("model_call");
+  const tool = find("tool_call");
+  assert.deepEqual(checkpoint.links.visible_input_refs, [first.ref, second.ref]);
+  assert.equal(checkpoint.links.active_input_ref, first.ref);
+  assert.equal(first.links.incorporated_checkpoint_ref, checkpoint.ref);
+  assert.equal(first.links.run_ref, find("run").ref);
+  assert.equal(model.links.input_checkpoint_ref, checkpoint.ref);
+  assert.equal(tool.links.model_call_ref, model.ref);
+  assert.equal(tool.links.input_ref, first.ref);
+  assert.equal(tool.details.status, "response_lost");
+  assert.deepEqual(by_type("run_event").map(row => [row.ordinal, row.links.checkpoint_ref ?? row.links.model_call_ref]),
+    [[1, checkpoint.ref], [2, model.ref]]);
+  const evidence = find("context", row => row.details.kind === "evidence");
+  const correction = find("context", row => row.details.kind === "correction");
+  assert.equal(evidence.links.input_ref, first.ref);
+  assert.deepEqual(evidence.details, { kind: "evidence", revision: 1, observed_at: 107, event_time: 105,
+    acquired_time: 107, verification: "unverified" });
+  assert.equal(correction.links.supersedes_ref, evidence.ref);
+  assert.deepEqual(by_type("evidence_link").map(row => row.links),
+    [{ source_record_ref: correction.ref, target_record_ref: evidence.ref }]);
+  const item = find("item", row => row.details.kind === "order");
+  const approval = find("decision", row => row.ref === item.links.approval_decision_ref);
+  const attempt = find("attempt");
+  const order = find("order");
+  assert.deepEqual(approval.details, { action: "approve", outcome: "accepted" });
+  assert.equal(approval.links.input_ref, second.ref);
+  assert.equal(find("decision_item", row => row.links.decision_ref === approval.ref).links.item_ref, item.ref);
+  assert.equal(find("view_item", row => row.links.item_ref === item.ref).links.view_ref, approval.links.view_ref);
+  assert.equal(attempt.links.item_ref, item.ref);
+  assert.equal(attempt.links.binding_ref, find("binding").ref);
+  assert.equal(attempt.links.account_ref, find("binding").links.account_ref);
+  assert.equal(attempt.details.status, "response_lost");
+  assert.equal(attempt.details.reconciliation_outcome, "unknown");
+  assert.equal(order.links.attempt_ref, attempt.ref);
+  assert.equal(order.links.parent_order_ref, undefined);
+  assert.equal(order.links.last_observation_ref, undefined);
+  assert.equal(find("fill").links.order_ref, order.ref);
+  assert.equal(find("job").links.attempt_ref, attempt.ref);
+  assert.equal(find("watch").links.episode_ref, find("episode").ref);
+  assert.equal(find("session").links.default_version_ref, find("version").ref);
+  assert.equal(find("delivery").links.view_ref, approval.links.view_ref);
+  assert.equal(find("delivery").details.status, "response_lost");
+
+  for (const marker of ["synthetic-", "SYNTHETIC_", ...Object.values(secret_content), root.path]) {
+    assert.ok(!json.includes(marker), marker);
+    assert.ok(!result.stdout.includes(marker), marker);
+  }
+  const second_output = join(root.path, "output", "second.json");
+  await export_trace(trace_args_for_tests({ ...paths, output: second_output }));
+  const fresh = trace.parse(JSON.parse(readFileSync(second_output, "utf8")));
+  assert.equal(fresh.records.length, records.length);
+  for (const record of records) assert.ok(!fresh.records.some(row => row.ref === record.ref));
+  assert.deepEqual(readFileSync(paths.backup), original);
+  assert.equal(statSync(paths.backup).mode & 0o777, 0o400);
+  assert.deepEqual(readdirSync(join(root.path, "backup")).sort(), ["authorization.json", "backup.sqlite"]);
+  assert.deepEqual(readdirSync(join(root.path, "output")).sort(), ["second.json", "trace.json"]);
+});
+
+test("missing, malformed or unsafe grants and out-of-scope requests deny before opening SQLite", async () => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-trace-test-"));
+  const paths = create_paths_for_tests(root.path);
+  // A readable but invalid SQLite file distinguishes grant denial from opening the backup.
+  writeFileSync(paths.backup, "SYNTHETIC_INVALID_SQLITE", { mode: 0o600 });
+  const args = trace_args_for_tests(paths);
+  reject_export_for_tests("unauthorized", args);
+  writeFileSync(paths.grant, '{"all":true}', { mode: 0o600 });
+  reject_export_for_tests("unauthorized", args);
+  authorize_trace_for_tests(paths, [other_session]);
+  reject_export_for_tests("unauthorized", args);
+  authorize_trace_for_tests(paths, [session, session]);
+  reject_export_for_tests("unauthorized", args);
+  authorize_trace_for_tests(paths, [session]);
+  chmodSync(paths.grant, 0o640);
+  reject_export_for_tests("unauthorized", args);
+  chmodSync(paths.grant, 0o600);
+  const alias = join(root.path, "backup", "authorization-link.json");
+  symlinkSync(paths.grant, alias);
+  reject_export_for_tests("unauthorized", trace_args_for_tests({ ...paths, grant: alias }));
+  reject_export_for_tests("integrity_check_failed", args);
+  reject_export_for_tests("invalid_arguments", [...args, "--session", other_session]);
+  reject_export_for_tests("invalid_arguments", trace_args_for_tests(paths, ""));
+  assert.deepEqual(readdirSync(join(root.path, "output")), []);
+});
+
+test("only the exact granted standalone backup is eligible and unknown Sessions stay private", async () => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-trace-test-"));
+  const paths = create_paths_for_tests(root.path);
+  await create_backup_for_tests(paths);
+  const differently_granted = join(root.path, "backup", "other.sqlite");
+  writeFileSync(differently_granted, "SYNTHETIC_OTHER_BACKUP", { mode: 0o600 });
+  authorize_trace_for_tests(paths, [session], differently_granted);
+  reject_export_for_tests("unauthorized", trace_args_for_tests(paths));
+  authorize_trace_for_tests(paths, [session]);
+  reject_export_for_tests("unauthorized", trace_args_for_tests(paths));
+  reject_export_for_tests("unauthorized", trace_args_for_tests({ ...paths, backup: paths.source }));
+  authorize_trace_for_tests(paths, [session], paths.source);
+  reject_export_for_tests("not_standalone", trace_args_for_tests({ ...paths, backup: paths.source }));
+  chmodSync(paths.backup, 0o644);
+  reject_export_for_tests("unsafe_path", trace_args_for_tests(paths));
+  assert.deepEqual(readdirSync(join(root.path, "output")), []);
+});
+
+test("existing destinations and concurrent publication preserve the first file", async () => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-trace-test-"));
+  const paths = create_paths_for_tests(root.path);
+  await create_backup_for_tests(paths, true);
+  authorize_trace_for_tests(paths, [session]);
+  const args = trace_args_for_tests(paths);
+  const sidecar = `${paths.output}-wal`;
+  writeFileSync(sidecar, "SYNTHETIC_KEEP_SIDECAR", { mode: 0o600 });
+  reject_export_for_tests("destination_exists", args);
+  assert.equal(readFileSync(sidecar, "utf8"), "SYNTHETIC_KEEP_SIDECAR");
+  const results = await Promise.allSettled([export_trace(trace_args_for_tests({ ...paths, output: paths.output + ".new" })),
+    export_trace(trace_args_for_tests({ ...paths, output: paths.output + ".new" }))]);
+  assert.equal(results.filter(row => row.status === "fulfilled").length, 1);
+  for (const row of results) if (row.status === "rejected") assert.match(String(row.reason), /destination_exists/);
+  const output = paths.output + ".new";
+  const published = readFileSync(output);
+  reject_export_for_tests("destination_exists", trace_args_for_tests({ ...paths, output }));
+  assert.deepEqual(readFileSync(output), published);
+  trace.parse(JSON.parse(published.toString("utf8")));
+  assert.deepEqual(readdirSync(join(root.path, "output")).sort(), ["trace.json-wal", "trace.json.new"]);
+});
+
+test("a granted backup violating a stored status constraint cannot leak it into the export", async () => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-trace-test-"));
+  const paths = create_paths_for_tests(root.path);
+  await create_backup_for_tests(paths, true);
+  {
+    using db = new DatabaseSync(paths.backup);
+    db.exec("PRAGMA ignore_check_constraints = ON; UPDATE proposals SET status = 'SYNTHETIC_FREE_TEXT'");
+  }
+  authorize_trace_for_tests(paths, [session]);
+  reject_export_for_tests("integrity_check_failed", trace_args_for_tests(paths));
+  assert.deepEqual(readdirSync(join(root.path, "output")), []);
+});

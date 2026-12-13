@@ -26,6 +26,7 @@
     "test:hyperliquid": "node --import tsx --test tests/scenarios/hyperliquid*.test.ts",
     "test:backpack": "node --import tsx --test tests/scenarios/backpack*.test.ts",
     "test:backpack:offline": "node --import tsx --test tests/scenarios/backpack-offline.test.ts",
+    "test:ops": "node --import tsx --test tests/recovery/backup.test.ts tests/recovery/deployment*.test.ts tests/recovery/drill.test.ts tests/recovery/general.test.ts tests/recovery/service-continuity.test.ts tests/recovery/takeover.test.ts tests/recovery/trace-export.test.ts",
     "test:episodes-load": "node --import tsx tests/scenarios/episodes.test.ts --twenty-rounds",
     "test:watch": "node --import tsx --test tests/scenarios/watch*.test.ts",
     "test:watch-load": "node --import tsx tests/scenarios/watch-load.test.ts --five-rounds",

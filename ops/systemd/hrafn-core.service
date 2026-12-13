@@ -1,0 +1,21 @@
+[Unit]
+Description=Hrafn core (offline)
+
+[Service]
+Type=exec
+User=hrafn
+Group=hrafn
+WorkingDirectory=/opt/hrafn/app
+EnvironmentFile=/etc/hrafn/core.env
+ExecStart=/opt/hrafn/node/bin/node --import tsx src/bootstrap/main.ts --roles=core
+Restart=no
+KillMode=mixed
+TimeoutStopSec=60s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/hrafn
+IPAddressDeny=any
+IPAddressAllow=localhost

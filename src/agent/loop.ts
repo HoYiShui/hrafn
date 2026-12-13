@@ -128,7 +128,7 @@ function get_tool_batch(db: DatabaseSync, claim: RunClaim, row: ModelRow): ToolB
   return { ...bound, kind: "tools", tools };
 }
 
-function fail_run(db: DatabaseSync, claim: RunClaim, reason: "step_limit" | "model_failure" | "access_denied", step?: StepRef) {
+function fail_run(db: DatabaseSync, claim: RunClaim, reason: "step_limit" | "model_failure" | "model_unavailable" | "access_denied", step?: StepRef) {
   const now = verify_run_claim(db, claim);
   // A revoked input can also be present in the saved conversation of another sender.
   const prior = reason !== "access_denied" && claim.scope.kind === "session" && get_latest_model(db, claim.run_ref);
@@ -157,7 +157,7 @@ function fail_run(db: DatabaseSync, claim: RunClaim, reason: "step_limit" | "mod
   if (job.changes !== 1 || run.changes !== 1) throw new Error("Run and driver must fail together");
 }
 
-const model_failure = z.enum(["failed", "response_lost", "max_tokens", "not_dispatched"]);
+const model_failure = z.enum(["failed", "response_lost", "max_tokens", "not_dispatched", "unavailable"]);
 
 function record_model_failure(db: DatabaseSync, claim: RunClaim, row: ModelRow, reason: z.infer<typeof model_failure>, now: number) {
   const status = reason === "response_lost" ? "response_lost" : "failed";
@@ -171,7 +171,8 @@ function fail_model_step_if_terminal(db: DatabaseSync, claim: RunClaim, step: St
   const exhausted = reason === "max_tokens" || db.prepare(`SELECT 1 FROM checkpoints WHERE run_id=? AND step_id=?
     AND json_extract(state_json,'$.kind') IN ('failed','response_lost') LIMIT 1 OFFSET 2`).get(claim.run_ref, step);
   if (!exhausted) return false;
-  fail_run(db, claim, "model_failure", step);
+  const unavailable = reason === "unavailable" || reason === "response_lost";
+  fail_run(db, claim, unavailable ? "model_unavailable" : "model_failure", step);
   return true;
 }
 
@@ -214,7 +215,8 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
         fail_run(db, claim, "access_denied", prior.step_ref);
         return { kind: "blocked" };
       }
-      if (fail_model_step_if_terminal(db, claim, prior.step_ref)) return { kind: "blocked" };
+      const reason = prior.status === "running" || prior.status === "response_lost" ? "response_lost" : "failed";
+      if (fail_model_step_if_terminal(db, claim, prior.step_ref, reason)) return { kind: "blocked" };
       db.prepare(`UPDATE model_calls SET status='running',finished_at=NULL WHERE id=?`).run(prior.model_call_ref);
     } else if (prior.status === "succeeded") return get_tool_batch(db, claim, prior);
     else if (prior.status === "failed") return { kind: "blocked" };

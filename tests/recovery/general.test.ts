@@ -91,7 +91,9 @@ async function create_general_for_tests(t: TestContext, replay: (index: number, 
     connection?.close();
   });
   async function start(selection: string, extra: NodeJS.ProcessEnv = {}) {
-    const proc = run_entry_for_tests("src/bootstrap/main.ts", [`--roles=${selection}`], { ...env, ...extra });
+    const proc = run_entry_for_tests("src/bootstrap/main.ts", [`--roles=${selection}`], {
+      TMPDIR: process.env.TMPDIR, TSX_DISABLE_CACHE: "1", ...env, ...extra,
+    });
     children.add(proc);
     await wait_for_for_tests(() => proc.child.exitCode !== null || selection.split(",").every(role => proc.stdout.includes(`${role}_ready`)), 9000);
     if (proc.child.exitCode !== null) assert.fail((await proc.finished).stderr);
@@ -221,7 +223,7 @@ test("General replays signed blocks only in the same input's assistant turns", a
   const reply = await app.cli(["result", "--request-id", "signed"]);
   assert.equal(reply.status, 0);
   assert.equal(JSON.parse(reply.stdout).text, answer);
-  const report = await app.cli(["inspect", "--db", app.db]);
+  const report = await app.cli(["inspect", "--db", app.db], "", { TMPDIR: process.env.TMPDIR, TSX_DISABLE_CACHE: "1" });
   assert.equal(report.status, 0);
   assert.ok(!JSON.stringify([sent, reply, report]).includes(private_marker));
   await app.send("later");
@@ -631,6 +633,29 @@ test("Telegram General delivers one reply and restricts result lookup to the ori
   }
 });
 
+test("a rate-limited General reply is cancelled if its original user is removed before restart", async t => {
+  const tg = await create_telegram_fixture_for_tests(t);
+  const app = await create_general_for_tests(t, () => [text]);
+  tg.hooks.set("sendMessage", (_call, response) => {
+    response.writeHead(429).end(JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 10 } }));
+    return true;
+  });
+  const core = await app.start("core", tg.env);
+  await app.start("agent");
+  tg.updates.push(telegram_message_for_tests(31, "status"));
+  const db = app.sql();
+  const original = db.prepare("SELECT status,attempts FROM outbox_messages WHERE dedupe_key LIKE 'telegram:reply:%'");
+  await wait_for_for_tests(() => original.get()?.attempts === 1 && original.get()?.status === "queued");
+  await stop_for_tests(core);
+  tg.hooks.delete("sendMessage");
+  db.exec("UPDATE outbox_messages SET next_attempt_at=created_at WHERE status='queued'");
+  await app.start("core", { ...tg.env, TELEGRAM_ALLOWED_USER_IDS: "43" });
+  await wait_for_for_tests(() => ["sent", "cancelled"].includes(String(original.get()?.status)));
+  assert.equal(original.get()?.status, "cancelled");
+  assert.equal(tg.calls.filter(call => call.method === "sendMessage").length, 1);
+  assert.equal(tg.messages.size, 0);
+});
+
 test("General history follows the authenticated user and chat across runs", async t => {
   const telegram = await create_telegram_fixture_for_tests(t);
   const app = await create_general_for_tests(t, n => [{ type: "text", text: `answer ${n}` }]);
@@ -898,6 +923,88 @@ for (const committed of [false, true]) {
   });
 }
 
+for (const kind of ["user_message", "user_callback"]) {
+  for (const revoked of [false, true]) {
+    test(`Telegram General model pause after takeover (${kind}, revoked=${revoked})`, async t => {
+      const bot = 781;
+      const tg = await create_telegram_fixture_for_tests(t, bot);
+      const app = await create_general_for_tests(t, (n, res) => {
+        if (n < 3) res.writeHead(503).end("{}");
+        if (n > 3) return [text];
+      });
+      if (revoked) {
+        tg.hooks.set("sendMessage", (_call, response) => {
+          response.writeHead(429).end(JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 60 } }));
+          return true;
+        });
+      }
+      const core = await app.start("core", tg.env);
+      const agent = await app.start("agent", { LLM_TIMEOUT_MS: "10000" });
+      const update = kind === "user_message" ? telegram_message_for_tests(91, "status") : {
+        update_id: 91, callback_query: { id: "synthetic-91", from: { id: 42, is_bot: false }, data: "status",
+          message: { message_id: 1, date: 1, chat: { id: -111 }, from: { id: bot, is_bot: true } } },
+      };
+      tg.updates.push(update);
+      await wait_for_for_tests(() => app.requests.length === 3);
+      const db = app.sql();
+      const original = db.prepare(`SELECT e.id,e.kind,e.semantic_status,e.source,e.principal_json,c.kind AS scope_kind,
+        r.status,r.claim_generation FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id
+        JOIN agent_runs r ON r.id=e.run_id WHERE e.source_event_id='91'`);
+      const input = original.get();
+      const id = z.uuid().parse(input?.id);
+      assert.partialDeepStrictEqual(input, { kind, source: `telegram:${bot}`, principal_json: '{"kind":"user","id":"42"}',
+        scope_kind: "general", status: "running", claim_generation: 1 });
+      assert.partialDeepStrictEqual(db.prepare("SELECT status,error_json FROM model_calls").get(),
+        { status: "running", error_json: '{"kind":"unavailable"}' });
+      assert.deepEqual(db.prepare(`SELECT state_json->>'$.kind' AS kind FROM checkpoints
+        WHERE state_json->>'$.kind' IN ('failed','response_lost') ORDER BY sequence`).all().map(row => row.kind), ["failed", "failed"]);
+      const child = execFileSync("pgrep", ["-P", String(agent.child.pid), "-f", "role-process[.]ts"], { encoding: "utf8" }).trim();
+      assert.match(child, /^\d+$/);
+      process.kill(Number(child), "SIGKILL");
+      assert.equal((await agent.finished).status, 1);
+      db.exec("UPDATE agent_runs SET lease_expires_at=started_at+1 WHERE status='running'");
+      await app.start("agent");
+      await wait_for_for_tests(() => original.get()?.status === "failed");
+      assert.partialDeepStrictEqual(original.get(), { semantic_status: "pending", claim_generation: 2 });
+      assert.equal(db.prepare("SELECT error_json FROM model_calls").get()?.error_json, '{"kind":"response_lost"}');
+      const result = await app.api("/v1/results/-111:91?telegram_user_id=42");
+      assert.equal(result.status, 200);
+      const paused = z.object({ state: z.literal("failed"), event_ref: z.literal(id), notice: z.string() }).parse(await result.json());
+      assert.match(paused.notice, /模型分析已暂停/u);
+      assert.equal((await app.api("/v1/results/-111:91?telegram_user_id=43")).status, 404);
+      assert.equal(app.requests.length, 3);
+      const outbox = db.prepare(`SELECT id,status,attempts,json_extract(content_json,'$.text') AS text,
+        json_extract(target_snapshot_json,'$.topic.kind') AS topic FROM outbox_messages WHERE dedupe_key=?`);
+      const key = `telegram:failed:${id}`;
+      try {
+        await wait_for_for_tests(() => outbox.get(key)?.attempts === 1 && outbox.get(key)?.status === (revoked ? "queued" : "sent"));
+      } finally {
+        assert.equal(outbox.all(key).length, 1, `Telegram Outbox pause count for ${kind}`);
+      }
+      const notice = outbox.get(key);
+      assert.partialDeepStrictEqual(notice, { text: paused.notice, topic: "general" });
+      await stop_for_tests(core);
+      tg.updates.push(update, telegram_message_for_tests(92, "recover", { user: 43 }));
+      if (revoked) {
+        tg.hooks.delete("sendMessage");
+        db.prepare("UPDATE outbox_messages SET next_attempt_at=created_at WHERE dedupe_key=?").run(key);
+      }
+      await app.start("core", revoked ? { ...tg.env, TELEGRAM_ALLOWED_USER_IDS: "43" } : tg.env);
+      if (revoked) {
+        await wait_for_for_tests(() => outbox.get(key)?.status === "cancelled");
+        assert.equal((await app.api("/v1/results/-111:91?telegram_user_id=42")).status, 404);
+      }
+      await wait_for_for_tests(() => tg.messages.size === (revoked ? 1 : 2));
+      assert.deepEqual([...tg.messages.values()].map(message => [message.chat_id, message.message_thread_id, message.text]),
+        (revoked ? [answer] : [paused.notice, answer]).map(content => ["-111", undefined, content]));
+      assert.deepEqual(tg.calls.filter(call => call.method === "sendMessage").map(call => call.args.text), [paused.notice, answer]);
+      assert.equal(outbox.get(key)?.id, notice?.id);
+      assert.equal(db.prepare("SELECT count(*) AS n FROM inbox_events WHERE source_event_id='91'").get()?.n, 1);
+      assert.equal(app.requests.length, 4);
+    });
+  }
+}
+
 test("a lost third model attempt exhausts the saved budget before dispatch on restart", async t => {
   const app = await create_general_for_tests(t, (n, res) => {
     if (n < 3) res.writeHead(429).end("{}");
@@ -921,6 +1028,10 @@ test("a lost third model attempt exhausts the saved budget before dispatch on re
     WHERE kind IN ('failed','response_lost') ORDER BY sequence`).all();
   assert.deepEqual(failures.map(row => row.kind), ["failed", "failed", "response_lost"]);
   assert.equal(app.requests.filter(request => JSON.stringify(request).includes(original)).length, 3);
+  const paused = await app.api("/v1/results/third-attempt");
+  assert.equal(paused.status, 200);
+  const reply = z.object({ state: z.literal("failed"), event_ref: z.literal(original), notice: z.string() });
+  assert.match(reply.parse(await paused.json()).notice, /模型分析已暂停/u);
   assert.equal(app.requests.length, 4);
   assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 1);
   const failed = db.prepare(`SELECT e.semantic_status,r.status AS run,s.status AS step,m.status AS model,j.status AS job

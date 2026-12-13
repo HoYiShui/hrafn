@@ -326,7 +326,9 @@ const launcher_env = {
   __CF_USER_TEXT_ENCODING: "synthetic-parent-value",
 };
 
-function create_assembled_project_for_tests(t: TestContext, roles: readonly Role[] = probe_roles): string {
+function create_assembled_project_for_tests(
+  t: TestContext, roles: readonly Role[] = probe_roles, loader_env: NodeJS.ProcessEnv = {},
+): string {
   const project = create_bootstrap_directory_for_tests(t);
   const bootstrap = join(project, "src/bootstrap");
   for (const adapter of ["exchanges/simulator", "http", "telegram"]) {
@@ -347,7 +349,7 @@ function create_assembled_project_for_tests(t: TestContext, roles: readonly Role
         if (process.platform === "darwin" && env.__CF_USER_TEXT_ENCODING !== "synthetic-parent-value") {
           delete env.__CF_USER_TEXT_ENCODING;
         }
-        const expected = ${JSON.stringify(env_by_role[role])};
+        const expected = ${JSON.stringify({ ...env_by_role[role], ...loader_env })};
         const argv = [...process.execArgv, ...process.argv];
         const config_values = ${JSON.stringify(Object.values(launcher_env))};
         process.stdout.write("role " + JSON.stringify({
@@ -398,13 +400,14 @@ for (const role of probe_roles) {
   });
 }
 
-test("the dispatcher keeps ambient Node coverage out of all role processes", (t) => {
+test("the dispatcher forwards temp and cache settings and omits ambient coverage for every role", (t) => {
   const roles: readonly Role[] = ["core", "agent", "reconciler"];
-  const project = create_assembled_project_for_tests(t, roles);
+  const loader_env = { TMPDIR: create_bootstrap_directory_for_tests(t), TSX_DISABLE_CACHE: "1" };
+  const project = create_assembled_project_for_tests(t, roles, loader_env);
   const coverage_dir = join(project, "coverage");
   const result = run_assembled_project_for_tests(project, process.execPath, [
     "--import", "tsx", "src/bootstrap/main.ts", `--roles=${roles.join(",")}`,
-  ], { ...launcher_env, NODE_V8_COVERAGE: coverage_dir });
+  ], { ...launcher_env, ...loader_env, NODE_V8_COVERAGE: coverage_dir });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
   const dispatcher = /^dispatcher {"pid":(\d+),"source_env":true}$/m.exec(result.stdout);

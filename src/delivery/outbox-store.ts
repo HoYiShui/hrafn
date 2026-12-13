@@ -7,7 +7,7 @@ import { is_session_reply_current } from "../context/conversation.js";
 import { is_position_review_current, position_review_prefix } from "../context/position-review.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
 import { failed_session_input, failed_session_input_ref } from "../runtime/session-queue.js";
-import { get_failed_text_notice } from "../runtime/session-text.js";
+import { get_failed_text_notice, model_pause_notice } from "../runtime/session-text.js";
 import { define_operation } from "../store/db-operation.js";
 import { applicable, build_watch_list, current_follow_up } from "../watch/lifecycle.js";
 import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
@@ -174,26 +174,45 @@ const next_outbox_message = `SELECT pending.id,
     SELECT 1 FROM agent_runs r WHERE r.scope_id=pending.scope_id AND r.status='running' AND r.lease_expires_at>$now))
   ORDER BY pending.operation<>'unpin', pending.next_attempt_at, pending.created_at, pending.id LIMIT 1`;
 
+const pending_telegram_input = `e.semantic_status='pending' AND e.processing_json IS NULL`;
+const general_model_pause = `e.kind IN ('user_message','user_callback')
+  AND r.status='failed' AND r.error_json->>'$.kind'='model_unavailable'
+  AND e.principal_json->>'$.kind'='user' AND e.payload_json->>'$.target.channel'='telegram'
+  AND e.payload_json->>'$.target.topic.kind'='general'`;
+
 // The Session driver appends the failure as the last checkpoint in the transaction that pauses the Run.
-const next_failed_topic_text = `SELECT e.id, e.scope_id, s.route_json
+const next_failed_telegram_input = `SELECT e.id,e.scope_id,c.kind,coalesce(s.route_json,e.payload_json->'$.target') target_json
   FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id AND r.scope_id=e.scope_id
-  JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
-  JOIN trading_sessions s ON s.id=c.session_id AND s.status='active'
-  WHERE e.semantic_status='pending' AND e.kind='user_message' AND e.processing_json IS NULL AND e.source GLOB 'telegram:[0-9]*'
-    AND json_extract(e.payload_json,'$.target')=s.route_json AND json_extract(s.route_json,'$.topic.kind')='topic'
-    AND CASE r.status WHEN 'failed' THEN 1 WHEN 'queued' THEN e.id=(
-      SELECT ${failed_session_input_ref} FROM checkpoints f WHERE f.run_id=r.id ORDER BY f.sequence DESC LIMIT 1) END
+  JOIN conversation_scopes c ON c.id=e.scope_id
+  LEFT JOIN trading_sessions s ON s.id=c.session_id AND s.status='active'
+  WHERE ${pending_telegram_input} AND e.source GLOB 'telegram:[0-9]*'
+    AND ((c.kind='general' AND ${general_model_pause}) OR (c.kind='session' AND e.kind='user_message'
+      AND json_extract(e.payload_json,'$.target')=s.route_json AND json_extract(s.route_json,'$.topic.kind')='topic'
+      AND CASE r.status WHEN 'failed' THEN 1 WHEN 'queued' THEN e.id=(
+        SELECT ${failed_session_input_ref} FROM checkpoints f WHERE f.run_id=r.id ORDER BY f.sequence DESC LIMIT 1) END))
     AND NOT EXISTS (SELECT 1 FROM outbox_messages m WHERE m.dedupe_key IN ('${telegram_failed}'||e.id,'${telegram_reply}'||e.id))
   ORDER BY r.finished_at,e.seq LIMIT 1`;
 
-function enqueue_failed_topic_notice_if_needed(db: DatabaseSync, now: number): boolean {
-  const row = db.prepare(next_failed_topic_text).get();
+function enqueue_failed_telegram_notice_if_needed(db: DatabaseSync, now: number): boolean {
+  const row = db.prepare(next_failed_telegram_input).get();
   if (!row) return false;
   const input_ref = id.parse(row.id);
-  const target = telegram_target.parse(JSON.parse(z.string().parse(row.route_json)));
+  const target = telegram_target.parse(JSON.parse(z.string().parse(row.target_json)));
   enqueue_message(db, { scope_id: id.parse(row.scope_id), target, key: `${telegram_failed}${input_ref}`,
-    text: get_failed_text_notice(db, input_ref), now });
+    text: row.kind === "general" ? model_pause_notice : get_failed_text_notice(db, input_ref), now });
   return true;
+}
+
+function is_general_model_pause_current(db: DatabaseSync, claim: z.infer<typeof claim_authorization>, input_ref: string) {
+  const row = db.prepare(`SELECT e.principal_json->>'$.id' AS user_id FROM outbox_messages m
+    JOIN inbox_events e ON e.id=? AND e.scope_id=m.scope_id
+    JOIN agent_runs r ON r.id=e.run_id AND r.scope_id=e.scope_id
+    WHERE m.id=? AND m.operation='send' AND e.source=?
+      AND json_extract(e.payload_json,'$.target')=m.target_snapshot_json
+      AND ${pending_telegram_input} AND ${general_model_pause} AND json_extract(m.content_json,'$.text')=?
+      AND NOT EXISTS (SELECT 1 FROM outbox_messages reply WHERE reply.dedupe_key='${telegram_reply}'||e.id)`)
+    .get(input_ref, claim.id, claim.source, model_pause_notice);
+  return typeof row?.user_id === "string" && claim.users.includes(row.user_id);
 }
 
 export function has_sent_topic_reminder(db: DatabaseSync, args: {
@@ -353,7 +372,7 @@ function is_order_message_current(db: DatabaseSync, claim: z.infer<typeof claim_
 
 export const outbox_operations = {
   has_due_outbox_message: define_operation("read", instant, (db, now) =>
-    db.prepare(next_outbox_message).get({ now }) !== undefined || db.prepare(next_failed_topic_text).get() !== undefined),
+    db.prepare(next_outbox_message).get({ now }) !== undefined || db.prepare(next_failed_telegram_input).get() !== undefined),
   recover_outbox: define_operation("write", instant, (db, now) => {
     db.prepare(`UPDATE outbox_messages SET status='response_lost', lease_owner=NULL, lease_expires_at=NULL,
       delivery_result_json='{"kind":"response_lost"}',
@@ -366,7 +385,7 @@ export const outbox_operations = {
   claim_outbox_message: define_operation("write", z.object({ owner: id, now: instant }), (db, { owner, now }) => {
     const due = db.prepare(next_outbox_message);
     let next = due.get({ now });
-    if (!next && enqueue_failed_topic_notice_if_needed(db, now)) next = due.get({ now });
+    if (!next && enqueue_failed_telegram_notice_if_needed(db, now)) next = due.get({ now });
     if (!next) return null;
     const candidate = outbox_candidate.parse(next);
     const row = db.prepare(`UPDATE outbox_messages SET status='sending', attempts=attempts+1, claim_generation=claim_generation+1,
@@ -384,7 +403,17 @@ export const outbox_operations = {
     if (!message) return false;
     const key = z.string().parse(message.dedupe_key);
     if (key.startsWith(position_review_prefix) || key.startsWith(recap_prefix)) return is_topic_notice_current(db, claim, key);
-    if (message.scope_kind !== "session") return true;
+    if (message.scope_kind !== "session") {
+      if (key.startsWith(telegram_failed)) return is_general_model_pause_current(db, claim, key.slice(telegram_failed.length));
+      if (!key.startsWith(telegram_reply)) return true;
+      const origin = db.prepare(`SELECT e.principal_json->>'$.id' user_id FROM outbox_messages m
+        JOIN inbox_events e ON e.scope_id=m.scope_id AND e.id=? AND e.source=?
+        WHERE m.id=? AND m.operation='send' AND e.principal_json->>'$.kind'='user'
+          AND e.payload_json->'$.target'=m.target_snapshot_json AND e.semantic_status='processed'
+          AND (e.processing_json->>'$.message_ref'=m.id OR e.processing_json->>'$.kind'='telegram_command')`)
+        .get(key.slice(telegram_reply.length), claim.source, claim.id);
+      return typeof origin?.user_id === "string" && claim.users.includes(origin.user_id);
+    }
     if (message.order_view === 1 || key.startsWith("order-tool:")) return is_order_message_current(db, claim);
     if (key.startsWith("follow:")) {
       const origin = db.prepare(`SELECT json_extract(owner.principal_json,'$.id') user_id

@@ -5,7 +5,9 @@ import { get_episode_history_grants, is_readable_account_attribution } from "../
 import { session_receipt } from "../contracts/conversation.js";
 import { refuse_session_command, type SessionInput, type SessionResult } from "../contracts/session.js";
 import { note } from "../contracts/watch.js";
-import { failed_session_input } from "./session-queue.js";
+import { failed_session_input, failed_session_input_ref } from "./session-queue.js";
+
+export const model_pause_notice = "模型分析已暂停，本条输入尚未完成。";
 
 export function get_pending_text_notice(channel: "http" | "telegram", input_ref: string, stage: "receipt" | "barrier" = "receipt") {
   const command = channel === "telegram" ? `/withdraw ${input_ref}`
@@ -164,12 +166,17 @@ function recovery(db: DatabaseSync, input_ref: string): {
 }
 
 export function get_failed_text_notice(db: DatabaseSync, input_ref: string) {
+  const paused = db.prepare(`SELECT 1 FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id
+    WHERE e.id=? AND (r.status='failed' AND r.error_json->>'$.kind'='model_unavailable'
+      OR EXISTS (SELECT 1 FROM checkpoints f WHERE f.run_id=r.id AND ${failed_session_input_ref}=e.id
+        AND f.state_json->>'$.reason'='model_unavailable'))`).get(input_ref);
+  const notice = paused ? model_pause_notice : "";
   const action = recovery(db, input_ref);
-  if (!action) return "处理失败。仍有待核对的调用、业务记录或关联澄清，不能放弃。确认仍被阻止。";
-  if (action.kind === "withdraw_text") return `处理失败。${get_pending_text_notice(action.channel, input_ref)}`;
+  if (!action) return `处理失败。${notice}仍有待核对的调用、业务记录或关联澄清，不能放弃。确认仍被阻止。`;
+  if (action.kind === "withdraw_text") return `处理失败。${notice}${get_pending_text_notice(action.channel, input_ref)}`;
   const command = action.channel === "telegram" ? `/finish ${input_ref}`
     : `POST /v1/sessions/<session_ref>\n${JSON.stringify({ kind: action.kind, input_ref })}`;
-  return `回复失败，已保存 ${action.effects.length} 条记录（${action.effects.slice(0, 4).join("、")}）。请核对记录，勿重发。` +
+  return `回复失败，已保存 ${action.effects.length} 条记录（${action.effects.slice(0, 4).join("、")}）。${notice}请核对记录，勿重发。` +
     `原发送者可明确结束本条讨论，保留已保存的效果。未批准任何操作，之后须重新确认。\n${command}`;
 }
 
