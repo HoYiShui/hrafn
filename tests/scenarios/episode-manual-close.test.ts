@@ -132,6 +132,8 @@ function setup_for_tests(t: TestContext, initial = "0") {
     if (response.outcome.kind === "accepted") {
       execute(ops.register_session_tool, done);
       assert.equal(execute(ops.commit_session_tool, done).outcome.kind, "accepted");
+      assert.equal(execute(ops.record_step_completion, { claim, model_call_ref: batch.model_call_ref }), "completed");
+      assert.equal(execute(ops.finalize_run_if_idle, claim), "succeeded");
     }
     return response.outcome;
   }
@@ -158,10 +160,25 @@ function setup_for_tests(t: TestContext, initial = "0") {
     assert.equal(result.state, "recap_available");
     assert.equal(result.record_ref, receipt.record_ref);
     assert.equal(result.text, request.payload.content);
-    assert.doesNotMatch(JSON.stringify([claim, request, result]), new RegExp(private_basis));
+    const history = execute(ops.get_session_history, session_ref);
+    const delivery = db.prepare("SELECT content_json FROM outbox_messages WHERE id=?").get(receipt.message_ref);
+    const job = db.prepare("SELECT payload_json FROM jobs WHERE id=?").get(claim.work_ref);
+    assert.ok(history && delivery && job);
+    assert.doesNotMatch(JSON.stringify([claim, request, result, history, delivery, job]), new RegExp(private_basis));
+    assert.equal(db.prepare(`SELECT count(*) n FROM context_records r JOIN json_each(?,'$.authorized.sources') s
+      ON s.value->>'record_ref'=r.id AND s.value->>'revision'=r.revision WHERE r.kind='attribution' AND r.account_id IS NULL
+      AND r.session_id=? AND r.scope_json->>'episode_ref'=? AND r.source IN ('episode:closure','episode:participation')`)
+      .get(z.string().parse(job.payload_json), session_ref, episode_ref)?.n, claim.authorized.sources.length);
     return z.string().parse(result.text);
   }
-  return { db, fill, refresh, attribute, command, drain, episodes, recap, approve, binding, execute, ops };
+  function rebind() {
+    assert.equal(approve({ kind: "account_unbind", binding_ref: binding.binding_ref }).state, "closing");
+    execute(ops.release_binding, { binding, exited: 1, instance: randomUUID(), now: Date.now() });
+    const next = approve({ kind: "account_bind", account_ref });
+    binding.binding_ref = z.uuid().parse(next.binding_ref);
+    binding.generation = z.literal(2).parse(next.generation);
+  }
+  return { db, fill, refresh, attribute, command, drain, episodes, recap, rebind, binding, execute, ops };
 }
 
 for (const kind of ["order", "fill"] as const) {
@@ -192,6 +209,18 @@ for (const kind of ["order", "fill"] as const) {
     f.drain();
     assert.deepEqual(f.episodes().map(e => [e.id, e.status, e.finished_at]),
       [[prior.id, "ended", prior.finished_at], [id, "ended", closing.executed_at_ms]]);
+    const [ended] = f.episodes().filter(e => e.id === id);
+    assert.ok(ended);
+    const native = f.db.prepare(`SELECT r.id FROM context_records r JOIN context_links l ON l.source_record_id=r.id
+      WHERE r.id=? AND r.source='episode:participation' AND r.account_id IS NULL AND r.content_json->>'fill_ref'=?
+        AND r.content_json->>'executed_at_ms'=? AND l.target_record_id=? AND l.relation='derived_from'`)
+      .get(ended.attribution_record_id, opening.fill_ref, opening.executed_at_ms, opening.observation_id);
+    assert.ok(native);
+    const evidence = f.db.prepare(`SELECT l.target_record_id FROM context_records u JOIN context_links l ON l.source_record_id=u.id
+      WHERE u.id=? AND u.account_id=? AND u.source='user' AND u.content_json->>'basis'=? AND l.relation='derived_from'`)
+      .all(manual.attribution_record_ref, f.binding.account_ref, private_basis);
+    assert.ok(evidence.some(row => row.target_record_id === prior.closure_record_id));
+    assert.ok(evidence.some(row => row.target_record_id === opening.observation_id));
     const text = f.recap(id);
     assert.match(text, /BTC 买入增仓/);
     assert.match(text, /BTC 卖出减仓 2 笔/);
@@ -212,6 +241,65 @@ for (const kind of ["order", "fill"] as const) {
     assert.equal(f.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key=?").get(`recap:${id}`)?.n, 1);
   });
 }
+
+test("reaffirming a manual fill reuses its native evidence and permits a new round before recap", t => {
+  const f = setup_for_tests(t);
+  const entry = f.fill("increase");
+  f.refresh("0.02");
+  const command = f.command(entry, "fill");
+  const manual = created.parse(f.attribute(command)).value;
+  const id = manual.target.episode_ref;
+  f.drain();
+  const native = f.db.prepare(`SELECT id FROM context_records WHERE source='episode:participation'
+    AND content_json->>'fill_ref'=?`).get(entry.fill_ref);
+  assert.ok(native);
+  const cleared = f.attribute({ ...command, expected_revision: manual.revision, target: { kind: "unresolved" } });
+  assert.equal(cleared.kind, "accepted");
+  f.fill("reduce");
+  f.refresh("0");
+  f.drain();
+  assert.equal(f.episodes()[0]?.status, "ongoing");
+  assert.equal(f.db.prepare("SELECT count(*) n FROM jobs WHERE kind='recap'").get()?.n, 0);
+  const confirmed = f.attribute({ ...command, expected_revision: manual.revision + 1, target: { kind: "episode", episode_ref: id } });
+  assert.equal(confirmed.kind, "accepted");
+  f.drain();
+  const [ended] = f.episodes();
+  assert.ok(ended?.closure_record_id);
+  assert.equal(ended.attribution_record_id, native.id);
+  const previous = { kind: "ended_episode", episode_ref: id, closure: { record_ref: ended.closure_record_id, revision: 1 } };
+  const next = created.parse(f.attribute(f.command(f.fill("increase"), "order", previous))).value;
+  f.drain();
+  assert.deepEqual(f.episodes().map(e => [e.id, e.status]), [[id, "ended"], [next.target.episode_ref, "ongoing"]]);
+  assert.match(f.recap(id), /BTC 买入增仓/);
+});
+
+test("a failed recap enqueue rolls back the private-to-native link and can be retried once", t => {
+  const f = setup_for_tests(t);
+  const opening = f.fill("increase");
+  f.refresh("0.02");
+  const manual = created.parse(f.attribute(f.command(opening, "fill"))).value;
+  const id = manual.target.episode_ref;
+  f.fill("reduce");
+  f.drain();
+  const before = f.episodes();
+  assert.equal(before[0]?.attribution_record_id, manual.attribution_record_ref);
+  f.refresh("0");
+  const links = () => f.db.prepare("SELECT count(*) n FROM context_links WHERE source_record_id=? AND target_episode_id=?")
+    .get(manual.attribution_record_ref, id)?.n;
+  assert.equal(f.execute(f.ops.has_episode_work, Date.now()), true);
+  f.db.exec(`CREATE TEMP TRIGGER fail_job BEFORE INSERT ON jobs WHEN NEW.kind='recap'
+    BEGIN SELECT RAISE(ABORT,'recap interrupted'); END`);
+  assert.throws(() => f.execute(f.ops.advance_episodes), /recap interrupted/);
+  assert.deepEqual(f.episodes(), before);
+  assert.equal(links(), 0);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM context_records WHERE source='episode:closure'").get()?.n, 0);
+  f.db.exec("DROP TRIGGER fail_job");
+  f.drain();
+  assert.equal(links(), 1);
+  f.recap(id);
+  f.drain();
+  assert.equal(f.db.prepare("SELECT count(*) n FROM jobs WHERE kind='recap'").get()?.n, 1);
+});
 
 for (const start of ["participation_observation", "fill", "stale observation"] as const) {
   test(`manual reduction with pre-existing exposure starts from ${start} without inventing an entry`, t => {
@@ -247,6 +335,16 @@ for (const start of ["participation_observation", "fill", "stale observation"] a
   });
 }
 
+test("a partial manual reduction cannot explain a flat snapshot of pre-existing exposure", t => {
+  const f = setup_for_tests(t, "0.02");
+  const reduction = f.fill("reduce", "0.01");
+  const manual = created.parse(f.attribute(f.command(reduction, "fill"))).value;
+  f.refresh("0");
+  f.drain();
+  assert.deepEqual(f.episodes().map(e => [e.id, e.status]), [[manual.target.episode_ref, "ongoing"]]);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM jobs WHERE kind='recap'").get()?.n, 0);
+});
+
 test("manual attribution cannot move a new binding's fill to an older generation's episode", t => {
   const f = setup_for_tests(t);
   f.fill("increase");
@@ -254,11 +352,7 @@ test("manual attribution cannot move a new binding's fill to an older generation
   f.drain();
   const [first] = f.episodes();
   assert.ok(first);
-  assert.equal(f.approve({ kind: "account_unbind", binding_ref: f.binding.binding_ref }).state, "closing");
-  f.execute(f.ops.release_binding, { binding: f.binding, exited: 1, instance: randomUUID(), now: Date.now() });
-  const next = f.approve({ kind: "account_bind", account_ref: f.binding.account_ref });
-  f.binding.binding_ref = z.uuid().parse(next.binding_ref);
-  f.binding.generation = z.literal(2).parse(next.generation);
+  f.rebind();
   f.refresh("0");
   const fill = f.fill("increase");
   const result = f.attribute({ ...f.command(fill, "fill"), target: { kind: "episode", episode_ref: first.id } });
@@ -266,7 +360,24 @@ test("manual attribution cannot move a new binding's fill to an older generation
   assert.equal(f.db.prepare("SELECT revision FROM fills WHERE id=?").get(fill.fill_ref)?.revision, fill.fill_revision);
 });
 
-for (const mismatch of ["closure revision", "closure scope", "fact revision", "observation generation"] as const) {
+for (const kind of ["order", "fill"] as const) {
+  test(`rebinding cannot clear the previous generation's manual ${kind} attribution`, t => {
+    const f = setup_for_tests(t);
+    const entry = f.fill("increase");
+    const command = f.command(entry, kind);
+    const manual = created.parse(f.attribute(command)).value;
+    f.refresh("0.02");
+    f.drain();
+    f.rebind();
+    const result = f.attribute({ ...command, expected_revision: manual.revision, target: { kind: "unresolved" } });
+    assert.equal(result.kind, "rejected");
+    const table = kind === "order" ? "orders" : "fills";
+    assert.equal(f.db.prepare(`SELECT revision FROM ${table} WHERE id=? AND episode_id=? AND attribution_record_id=?`)
+      .get(entry[`${kind}_ref`], manual.target.episode_ref, manual.attribution_record_ref)?.revision, manual.revision);
+  });
+}
+
+for (const mismatch of ["closure revision", "closure scope", "fact revision", "observation generation", "observation attempt"] as const) {
   test(`manual new_episode rejects a mismatched ${mismatch} without changing either episode or fact`, t => {
     const f = setup_for_tests(t);
     f.fill("increase");
@@ -278,13 +389,14 @@ for (const mismatch of ["closure revision", "closure scope", "fact revision", "o
     assert.ok(prior?.closure_record_id);
     const fill = f.fill("increase");
     const closure = { record_ref: prior.closure_record_id, revision: mismatch === "closure revision" ? 2 : 1 };
-    if (mismatch === "closure scope" || mismatch === "observation generation") {
+    if (mismatch === "closure scope" || mismatch === "observation generation" || mismatch === "observation attempt") {
       const conflict = randomUUID();
       const wrong_scope = mismatch === "closure scope";
+      const field = wrong_scope ? "$.episode_ref" : mismatch === "observation attempt" ? "$.attempt_ref" : "$.generation";
       f.db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,revision,content_json,
         schema_version,observed_at,created_at) SELECT ?,kind,session_id,account_id,json_set(scope_json,?,?),source,
         revision,content_json,schema_version,observed_at,created_at FROM context_records WHERE id=?`)
-        .run(conflict, wrong_scope ? "$.episode_ref" : "$.generation", wrong_scope ? randomUUID() : 2,
+        .run(conflict, field, mismatch === "observation generation" ? 2 : randomUUID(),
           wrong_scope ? closure.record_ref : fill.observation_id);
       if (wrong_scope) {
         f.db.prepare("UPDATE trading_episodes SET closure_record_id=? WHERE id=?").run(conflict, prior.id);

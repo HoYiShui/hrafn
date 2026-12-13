@@ -5,7 +5,7 @@ import { Finance } from "../adapters/exchanges/wire.js";
 import { source_version } from "../contracts/facts.js";
 import type { SourceVersion } from "../contracts/protocols.js";
 import { has_demo_account } from "./bindings.js";
-import { parse_fact_json } from "./episode-facts.js";
+import { is_current_user_attribution, parse_fact_json } from "./episode-facts.js";
 import type { Episode } from "./episodes.js";
 import { is_fresh_execution_observation } from "./synthetic-execution-facts.js";
 
@@ -15,6 +15,7 @@ const account = simulator_account.omit({ account_id: true, observed_at_ms: true 
 const observation = z.object({ id: z.uuid(), revision: z.int().positive(), observed_at: z.int().nonnegative(),
   created_at: z.int().nonnegative(), content_json: z.string(), simulator: z.literal("true") });
 const component = simulator_trade.extend({
+  fill_ref: z.uuid(), order_ref: z.uuid(),
   attempt_ref: z.uuid(), client_order_id: z.string(), accepted_at: z.int(), executed_at: z.int(),
   quantity: found_history.shape.fills.element.shape.quantity, order_quantity: found_history.shape.order.shape.quantity,
   filled_quantity: found_history.shape.order.shape.cumulative_filled, record_ref: z.uuid(), revision: z.int().positive(),
@@ -30,8 +31,41 @@ function get_position_key(trade: z.infer<typeof simulator_trade>) {
   return `${trade.market}/${long ? "long" : "short"}`;
 }
 
+function get_participation_start(db: DatabaseSync, episode: Episode, fills: Component[]) {
+  if (!episode.manual) {
+    const anchor = fills.find(fill => fill.record_ref === episode.attribution_record_id);
+    if (anchor) return { anchor, observation: null, initial_key: null };
+    return;
+  }
+  // The private decision selects a fact. Only the independently reconciled participation can authorize a recap.
+  const first = fills[0];
+  if (!first || first.executed_at < episode.started_at) return;
+  const start = db.prepare(`SELECT u.content_json->>'$.start.fact.kind' kind,
+      u.content_json->>'$.start.fact.source.record_ref' record_ref,u.content_json->>'$.start.fact.source.revision' revision
+    FROM context_records u JOIN account_bindings b ON b.id=:binding AND b.binding_generation=:generation
+      AND b.account_id=u.account_id AND b.session_id=u.session_id
+    JOIN conversation_scopes s ON s.id=u.scope_json->>'scope_ref' AND s.session_id=u.session_id
+    WHERE u.id=:id AND u.kind='attribution' AND u.source='user' AND u.session_id=:session
+      AND u.content_json->>'$.target.kind'='episode' AND u.content_json->>'$.target.disposition'='created'
+      AND u.content_json->>'$.target.episode_ref'=:episode AND u.content_json->>'system_version_ref'=:version
+      AND u.content_json->>'$.start.started_at_ms'=:at AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=u.id)
+      AND ((u.content_json->>'$.fact.kind'='fill' AND u.content_json->>'$.fact.fill_ref'=:fill)
+        OR (u.content_json->>'$.fact.kind'='order' AND u.content_json->>'$.fact.order_ref'=:order))
+      AND (u.content_json->>'$.start.fact.kind'='participation_observation' OR u.content_json->>'$.start.fact.fill_ref'=:fill)`)
+    .get({ binding: episode.binding_ref, generation: episode.generation, session: episode.session_id,
+      id: episode.attribution_record_id, episode: episode.id, version: episode.pinned_version_id,
+      at: episode.started_at, fill: first.fill_ref, order: first.order_ref });
+  if (start?.kind === "fill" && first.executed_at === episode.started_at) {
+    return { anchor: first, observation: null, initial_key: first.position_effect === "reduce" ? get_position_key(first) : null };
+  }
+  if (start?.kind === "participation_observation") {
+    const source = source_version.safeParse({ record_ref: start.record_ref, revision: start.revision });
+    if (source.success) return { anchor: first, observation: source.data, initial_key: get_position_key(first) };
+  }
+}
+
 function get_components(db: DatabaseSync, episode: Episode) {
-  const rows = db.prepare(`SELECT f.quantity,f.executed_at,o.quantity order_quantity,o.filled_quantity,
+  const rows = db.prepare(`SELECT f.id fill_ref,o.id order_ref,f.quantity,f.executed_at,o.quantity order_quantity,o.filled_quantity,
     a.id attempt_ref,a.client_order_id,a.sent_at,
     r.id record_ref,r.revision,json_extract(r.content_json,'$.market') market,json_extract(r.content_json,'$.side') side,
     json_extract(r.content_json,'$.position_effect') position_effect,json_extract(r.content_json,'$.accepted_at_ms') accepted_at,
@@ -39,43 +73,43 @@ function get_components(db: DatabaseSync, episode: Episode) {
     FROM context_records r
     LEFT JOIN fills f ON f.id=r.content_json->>'fill_ref' AND f.episode_id=:episode AND f.attribution_source='submission'
       AND f.executed_at=r.content_json->>'executed_at_ms' AND f.quantity=r.content_json->>'quantity' AND f.price=r.content_json->>'price'
-      AND ((f.attribution_record_id=r.id AND f.revision=r.content_json->>'fill_revision') OR EXISTS (
-        SELECT 1 FROM context_records u WHERE u.id=f.attribution_record_id AND u.kind='attribution' AND u.source='user'
-          AND u.session_id=r.session_id AND u.account_id=f.account_id AND u.scope_json->>'binding_ref'=:binding
-          AND u.scope_json->>'generation'=:generation AND u.content_json->>'revision'=f.revision
-          AND u.content_json->>'$.fact.kind'='fill' AND u.content_json->>'$.fact.fill_ref'=f.id
-          AND u.content_json->>'$.target.kind'='episode' AND u.content_json->>'$.target.episode_ref'=:episode
-          AND u.content_json->>'$.observation.record_ref'=f.observation_id
-          AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=u.id)))
     LEFT JOIN orders o ON o.id=f.order_id AND o.episode_id=f.episode_id AND o.attribution_source='submission'
       AND o.id=r.content_json->>'order_ref'
     LEFT JOIN order_attempts a ON a.id=o.attempt_id AND a.binding_id=:binding AND a.session_id=:session
       AND a.id=r.content_json->>'attempt_ref'
+      AND ((f.attribution_record_id=r.id AND f.revision=r.content_json->>'fill_revision') OR ${is_current_user_attribution("f")})
+      AND (EXISTS (SELECT 1 FROM context_records p WHERE p.id=o.attribution_record_id AND p.source='episode:participation'
+        AND p.scope_json->>'episode_ref'=:episode AND p.content_json->>'order_ref'=o.id) OR ${is_current_user_attribution("o")})
     WHERE r.session_id=:session AND r.kind='attribution' AND r.source='episode:participation' AND r.account_id IS NULL
-      AND r.scope_json->>'episode_ref'=:episode AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)
+      AND r.scope_json->>'episode_ref'=:episode AND r.scope_json->>'binding_ref'=:binding AND r.scope_json->>'generation'=:generation
+      AND r.content_json->>'pinned_version_ref'=:version AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)
+      AND NOT EXISTS (SELECT 1 FROM json_each(r.content_json,'$.sources') source JOIN context_records n
+        ON n.supersedes_id=source.value->>'record_ref')
     ORDER BY f.executed_at,f.rowid`).all({ episode: episode.id, binding: episode.binding_ref,
-      generation: episode.generation, session: episode.session_id });
+      generation: episode.generation, session: episode.session_id, version: episode.pinned_version_id });
   if (rows.length !== db.prepare("SELECT count(*) n FROM fills WHERE episode_id=?").get(episode.id)?.n) return;
   const result = z.array(component).safeParse(rows);
-  if (!result.success || !result.data.some(row => row.record_ref === episode.attribution_record_id)) return;
+  if (!result.success || new Set(result.data.map(row => row.fill_ref)).size !== rows.length) return;
+  const start = get_participation_start(db, episode, result.data);
+  if (!start) return;
   const orders = new Map<string, Component[]>();
   const quantities = new Map<string, Amount>();
   for (const fill of result.data) {
     const key = get_position_key(fill);
     const before = quantities.get(key) ?? zero;
     const after = fill.position_effect === "increase" ? before.plus(fill.quantity) : before.minus(fill.quantity);
-    if (after.isNegative()) return;
+    if (after.isNegative() && key !== start.initial_key) return;
     quantities.set(key, after);
     const group = orders.get(fill.client_order_id) ?? [];
     group.push(fill);
     orders.set(fill.client_order_id, group);
   }
-  if ([...quantities.values()].some(q => !q.isZero())) return;
+  if ([...quantities].some(([key, q]) => key === start.initial_key ? !q.isNegative() : !q.isZero())) return;
   for (const fills of orders.values()) {
     const total = fills.reduce((sum, fill) => sum.plus(fill.quantity), zero);
     if (!total.eq(fills[0]!.filled_quantity)) return;
   }
-  return { fills: result.data, orders, keys: new Set(quantities.keys()) };
+  return { fills: result.data, orders, start, keys: new Set(quantities.keys()) };
 }
 
 type Components = NonNullable<ReturnType<typeof get_components>>;
@@ -96,6 +130,12 @@ function has_unresolved_entry(db: DatabaseSync, episode: Episode, account_id: st
 // Compare the venue's observed quantities with its own per-order impacts. An unexplained change cannot be allocated locally.
 function get_evidence_state(parts: Components, baseline: Account, current: Account, at: number, previous: Map<string, Amount>) {
   const quantities = new Map<string, Amount>();
+  const initial = parts.start.initial_key;
+  if (initial) {
+    const held = baseline.positions.find(position => `${position.market}/${position.side}` === initial);
+    if (!held || !new Finance(held.quantity).gt(0)) return "conflict";
+    quantities.set(initial, new Finance(held.quantity));
+  }
   const seen = new Set<string>();
   let complete = true;
   const accounted = new Set(current.execution.accounted_attempt_refs);
@@ -129,6 +169,7 @@ function get_evidence_state(parts: Components, baseline: Account, current: Accou
   for (const [client, fills] of parts.orders) {
     if (!seen.has(client) && (previous.has(client) || fills[0]!.executed_at < at)) return "conflict";
   }
+  if (complete && seen.size === parts.orders.size && [...quantities.values()].some(quantity => !quantity.isZero())) return "conflict";
   const actual = new Map<string, string>();
   for (const position of current.positions) {
     const key = `${position.market}/${position.side}`;
@@ -164,7 +205,13 @@ export function get_closure(db: DatabaseSync, episode: Episode, now: number, bef
   let baseline: Account | undefined;
   let previous_at = 0;
   const previous = new Map<string, Amount>();
-  const bases = new Map(parts.fills.map(fill => [`${fill.basis_ref}/${fill.basis_revision}`, fill.sent_at]));
+  const bases = new Map<string, number>();
+  for (const fill of parts.fills) {
+    const key = `${fill.basis_ref}/${fill.basis_revision}`;
+    bases.set(key, Math.max(bases.get(key) ?? 0, fill.sent_at));
+  }
+  const start = parts.start.observation;
+  let start_verified = !start;
   for (const raw of snapshots) {
     if (!baseline && raw.id !== first.basis_ref) continue;
     const result = observation.safeParse(raw);
@@ -182,17 +229,22 @@ export function get_closure(db: DatabaseSync, episode: Episode, now: number, bef
       baseline = facts.data;
       if (has_unresolved_entry(db, episode, binding.account_id, baseline)) return;
     }
+    if (start && snapshot.id === start.record_ref) {
+      if (snapshot.revision !== start.revision || snapshot.observed_at !== episode.started_at) return;
+      start_verified = true;
+    }
     previous_at = snapshot.observed_at;
     const state = get_evidence_state(parts, baseline, facts.data, previous_at, previous);
     if (state === "conflict") return;
     // A later execution bounds a historical interval. Only a current observation must still be fresh at the poll.
-    if (state === "complete" && snapshot.observed_at >= last.executed_at && !bases.size
+    if (start_verified && state === "complete" && snapshot.observed_at >= last.executed_at && !bases.size
       && (before_execution !== undefined || is_fresh_execution_observation(snapshot, now))) {
       if (db.prepare(`SELECT 1 FROM fills WHERE account_id=? AND (origin_session_id=? OR origin_session_id IS NULL)
         AND episode_id IS NULL AND executed_at BETWEEN ? AND ? LIMIT 1`)
         .get(binding.account_id, episode.session_id, episode.started_at, snapshot.observed_at)) return;
       const sources: SourceVersion[] = parts.fills.map(({ record_ref, revision }) => source_version.parse({ record_ref, revision }));
       return { kind: "verified" as const, finished_at: last.executed_at, sources, historical: before_execution !== undefined,
+        start, participation_ref: parts.start.anchor.record_ref,
         observed_at: snapshot.observed_at, created_at: snapshot.created_at,
         snapshot: source_version.parse({ record_ref: snapshot.id, revision: snapshot.revision }) };
     }

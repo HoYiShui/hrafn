@@ -93,9 +93,14 @@ function get_attribution_fact(db: DatabaseSync, input: SessionInput, binding: At
     LEFT JOIN context_records prior ON prior.id=f.attribution_record_id
     WHERE f.id=:id AND f.account_id=:account AND r.account_id=f.account_id
       AND (prior.session_id IS NULL OR prior.session_id=:session) AND (prior.account_id IS NULL OR prior.account_id=:account)
-      AND (a.id IS NULL OR ((json_extract(r.scope_json,'$.binding_ref') IS NULL OR json_extract(r.scope_json,'$.binding_ref')=a.binding_id)
-        AND (json_extract(r.scope_json,'$.binding_generation') IS NULL OR json_extract(r.scope_json,'$.binding_generation')=b.binding_generation)))`)
-    .get({ id, account: binding.account_ref, session: input.session_ref }));
+      AND (prior.source IS NOT 'user' OR (prior.scope_json->>'binding_ref'=:binding AND prior.scope_json->>'generation'=:generation))
+      AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)
+      AND (a.id IS NULL OR (r.session_id=a.session_id AND r.scope_json->>'attempt_ref'=a.id
+        AND r.scope_json->>'client_order_id'=a.client_order_id AND r.scope_json->>'binding_ref'=a.binding_id
+        AND r.scope_json->>'binding_generation'=b.binding_generation))
+      AND (r.scope_json->>'generation' IS NULL OR r.scope_json->>'binding_generation' IS NULL
+        OR r.scope_json->>'generation'=r.scope_json->>'binding_generation')`)
+    .get({ id, account: binding.account_ref, session: input.session_ref, binding: binding.binding_ref, generation: binding.generation }));
   if (!parsed.success) return;
   const fact = parsed.data;
   const { session_ref, now } = input;
@@ -110,8 +115,7 @@ function get_attribution_fact(db: DatabaseSync, input: SessionInput, binding: At
   if ((binding.demo && !has_simulator_fact(fact, ref))
     || (fact.grant_revision !== null && fact.grant_revision !== binding.read_grant_revision)) return;
   if (fact.binding_ref !== null || fact.generation !== null) {
-    if (!db.prepare(`SELECT 1 FROM account_bindings WHERE id=? AND binding_generation=? AND account_id=? AND session_id=?`)
-      .get(fact.binding_ref, fact.generation, binding.account_ref, session_ref)) return;
+    if (fact.binding_ref !== binding.binding_ref || fact.generation !== binding.generation) return;
   } else if (db.prepare(`SELECT 1 FROM account_bindings WHERE account_id=? AND session_id<>?
     AND opened_at<=? AND (closed_at IS NULL OR closed_at>=?)`)
     .get(binding.account_ref, session_ref, fact.occurred_at ?? fact.recorded_at, fact.occurred_at ?? fact.recorded_at)) return;
@@ -160,9 +164,18 @@ function get_participation_observation(db: DatabaseSync, input: SessionInput, bi
 function get_previous_closure(db: DatabaseSync, input: SessionInput, binding: AttributionBinding, target: NewEpisode) {
   if (db.prepare("SELECT 1 FROM trading_episodes WHERE session_id=? AND status='ongoing'").get(input.session_ref)) return;
   const latest = db.prepare(`SELECT e.id,e.finished_at,r.id closure_ref,r.revision FROM trading_episodes e
+    LEFT JOIN context_records p ON p.id=e.attribution_record_id AND p.session_id=e.session_id
     LEFT JOIN context_records r ON r.id=e.closure_record_id AND r.session_id=e.session_id AND r.created_at<=?
-      AND (r.account_id IS NULL OR r.account_id=?) AND r.source NOT IN ('user','agent','discussion')
-      AND r.kind IN ('observation','attribution','evidence') AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)
+      AND (r.account_id IS NULL OR r.account_id=?) AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)
+      AND ((r.source='core' AND r.kind='observation' AND p.source='core') OR
+        (r.source='episode:closure' AND r.kind='attribution' AND r.account_id IS NULL
+        AND r.scope_json->>'episode_ref'=e.id AND r.observed_at=e.finished_at
+        AND r.content_json->>'finished_at_ms'=e.finished_at AND r.content_json->>'pinned_version_ref'=e.pinned_version_id
+        AND p.source='episode:participation' AND p.account_id IS NULL AND p.scope_json->>'episode_ref'=e.id
+        AND p.scope_json->>'binding_ref'=r.scope_json->>'binding_ref' AND p.scope_json->>'generation'=r.scope_json->>'generation'
+        AND EXISTS (SELECT 1 FROM json_each(r.content_json,'$.participation') s
+          WHERE s.value->>'record_ref'=p.id AND s.value->>'revision'=p.revision)
+        AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=p.id)))
     WHERE e.session_id=? AND e.status='ended' ORDER BY e.finished_at DESC,e.started_at DESC,e.rowid DESC LIMIT 1`)
     .get(input.now, binding.account_ref, input.session_ref);
   if (target.previous.kind === "first_episode") return latest ? undefined : null;
@@ -175,7 +188,6 @@ function get_new_episode_sources(db: DatabaseSync, input: SessionInput, binding:
   fact: AttributionFact, ref: FactRef, target: NewEpisode) {
   const { started_at_ms, fact: start } = target.start;
   if (target.system_version_ref !== input.version_ref || started_at_ms > input.now
-    || (fact.binding_ref !== null && fact.binding_ref !== binding.binding_ref)
     || !db.prepare("SELECT 1 FROM system_versions WHERE id=? AND system_id=? AND created_at<=?")
       .get(target.system_version_ref, input.system_ref, started_at_ms)) return;
   const closure = get_previous_closure(db, input, binding, target);
@@ -183,7 +195,7 @@ function get_new_episode_sources(db: DatabaseSync, input: SessionInput, binding:
   if (start.kind === "fill") {
     const participation = ref.kind === "fill" && ref.fill_ref === start.fill_ref ? fact : get_attribution_fact(db, input, binding, start);
     if (!participation || (ref.kind === "fill" ? ref.fill_ref !== start.fill_ref : participation.order_id !== ref.order_ref)
-      || participation.occurred_at !== started_at_ms || (participation.binding_ref !== null && participation.binding_ref !== binding.binding_ref)) return;
+      || participation.occurred_at !== started_at_ms) return;
     return { participation: participation.observation_ref, closure };
   }
   const participation = get_participation_observation(db, input, binding, fact, target.start);
@@ -223,9 +235,14 @@ export function record_fact_attribution(db: DatabaseSync, input: SessionInput, r
   const record_ref = randomUUID();
   let episode_ref = null;
   if (target.kind === "episode") {
-    if (fact.occurred_at === null || !db.prepare(`SELECT 1 FROM trading_episodes WHERE id=? AND session_id=?
-      AND started_at<=? AND (finished_at IS NULL OR finished_at>=?)`)
-      .get(target.episode_ref, session_ref, fact.occurred_at, fact.occurred_at)) return null;
+    if (fact.occurred_at === null || !db.prepare(`SELECT 1 FROM trading_episodes e JOIN context_records r ON r.id=e.attribution_record_id
+        AND r.session_id=e.session_id AND (r.account_id IS NULL OR r.account_id=:account)
+        WHERE e.id=:episode AND e.session_id=:session AND e.started_at<=:at AND (e.finished_at IS NULL OR e.finished_at>=:at)
+          AND ((r.scope_json->>'binding_ref'=:binding AND r.scope_json->>'generation'=:generation)
+            OR (r.source='core' AND r.kind='observation' AND r.scope_json->>'binding_ref' IS NULL AND r.scope_json->>'generation' IS NULL))
+          AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)`)
+        .get({ episode: target.episode_ref, session: session_ref, at: fact.occurred_at, account: binding.account_ref,
+          binding: binding.binding_ref, generation: binding.generation })) return null;
     episode_ref = target.episode_ref;
   } else if (target.kind === "new_episode") {
     const start = get_new_episode_sources(db, input, binding, fact, ref, target);

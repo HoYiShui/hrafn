@@ -5,15 +5,15 @@ import { source_version } from "../contracts/facts.js";
 import type { BackgroundJobAuthorization, EpisodeRef, SourceVersion } from "../contracts/protocols.js";
 import { define_operation } from "../store/db-operation.js";
 import { get_closure } from "./episode-closure.js";
-import { get_confirmed_fill, type ConfirmedFill } from "./episode-facts.js";
+import { get_confirmed_fill, pending_participation, type ConfirmedFill } from "./episode-facts.js";
 import { is_fresh_execution_observation } from "./synthetic-execution-facts.js";
 
 const episode_ref = z.custom<EpisodeRef>(value => z.uuid().safeParse(value).success);
 const episode = z.object({ id: episode_ref, status: z.enum(["ongoing", "ended"]), pinned_version_id: z.uuid(),
   session_id: z.uuid(), started_at: z.int(), finished_at: z.int().nullable(), attribution_record_id: z.uuid(),
-  binding_ref: z.uuid(), generation: z.int().positive() });
+  binding_ref: z.uuid(), generation: z.int().positive(), manual: z.literal([0, 1]).transform(Boolean) });
 export type Episode = z.infer<typeof episode>;
-const select_episode = `SELECT e.*,json_extract(r.scope_json,'$.binding_ref') binding_ref,
+const select_episode = `SELECT e.*,r.source='user' manual,json_extract(r.scope_json,'$.binding_ref') binding_ref,
   json_extract(r.scope_json,'$.generation') generation FROM trading_episodes e
   JOIN context_records r ON r.id=e.attribution_record_id AND r.session_id=e.session_id`;
 
@@ -38,7 +38,8 @@ function get_fill_change(db: DatabaseSync, fill_ref: string, now: number): Chang
       current = parsed.data;
     }
   }
-  if (current && row.executed_at < current.started_at && trade.position_effect === "reduce") return;
+  if (row.fill_episode && row.fill_episode !== current?.id) return;
+  if (current && row.executed_at < current.started_at && (current.manual || trade.position_effect === "reduce")) return;
   if (current?.status === "ongoing" && row.executed_at > current.started_at) {
     const proof = get_closure(db, current, now, row.executed_at);
     if (proof?.kind === "deferred") return;
@@ -72,7 +73,7 @@ function record_participation(db: DatabaseSync, fact: ConfirmedFill, current: Ep
     generation: row.generation, source: "episode:participation", observed_at: row.executed_at, now, sources: [...sources, fact.basis],
     content: { ...trade, basis: fact.basis, accepted_at_ms: fact.order.accepted_at_ms,
       quantity: row.quantity, price: row.price, fee: row.fee, fee_asset: row.fee_asset,
-      executed_at_ms: row.executed_at, fill_ref: row.fill_ref, fill_revision: row.fill_revision + 1,
+      executed_at_ms: row.executed_at, fill_ref: row.fill_ref, fill_revision: row.fill_revision + (row.fill_episode ? 0 : 1),
       order_ref: row.order_ref, order_revision: row.order_revision + (row.order_episode ? 0 : 1),
       attempt_ref: row.attempt_ref, attempt_revision: row.attempt_revision, item_ref: row.item_ref,
       decision_ref: row.decision_ref, pinned_version_ref: row.version_ref } });
@@ -89,6 +90,7 @@ function record_participation(db: DatabaseSync, fact: ConfirmedFill, current: Ep
       .run(id, attribution.record_ref, row.order_ref, row.order_revision);
     if (change.changes !== 1) throw new Error("Order attribution conflict");
   }
+  if (row.fill_episode) return;
   const change = db.prepare(`UPDATE fills SET episode_id=?,attribution_record_id=?,revision=revision+1
     WHERE id=? AND revision=? AND attribution_source='submission' AND episode_id IS NULL AND attribution_record_id IS NULL`)
     .run(id, attribution.record_ref, row.fill_ref, row.fill_revision);
@@ -102,10 +104,17 @@ type Recap = Extract<BackgroundJobAuthorization, { job_kind: "recap" }>;
 function finish_episode(db: DatabaseSync, current: Episode, proof: Closure, now: number) {
   const { id, session_id, binding_ref, generation } = current;
   const closure = record_evidence(db, { session_id, episode_id: id, binding_ref, generation, source: "episode:closure",
-    observed_at: proof.finished_at, now, sources: [proof.snapshot], content: { finished_at_ms: proof.finished_at,
+    observed_at: proof.finished_at, now, sources: proof.start ? [proof.snapshot, proof.start] : [proof.snapshot],
+    content: { finished_at_ms: proof.finished_at,
       pinned_version_ref: current.pinned_version_id, participation: proof.sources } });
-  const updated = db.prepare(`UPDATE trading_episodes SET status='ended',finished_at=?,closure_record_id=?
-    WHERE id=? AND status='ongoing'`).run(proof.finished_at, closure.record_ref, id);
+  if (current.manual) {
+    // Keep the private decision traceable without adding it to the authorized sources.
+    db.prepare(`INSERT INTO context_links (id,source_record_id,relation,target_episode_id,created_at)
+      VALUES (?,?,'supports',?,?)`).run(randomUUID(), current.attribution_record_id, id, now);
+  }
+  const updated = db.prepare(`UPDATE trading_episodes SET status='ended',finished_at=?,closure_record_id=?,attribution_record_id=?
+    WHERE id=? AND status='ongoing' AND attribution_record_id=?`)
+    .run(proof.finished_at, closure.record_ref, proof.participation_ref, id, current.attribution_record_id);
   if (updated.changes !== 1) throw new Error("Episode closure conflict");
   const payload = { job_kind: "recap", product_kind: "recap", authorized: {
     kind: "recap", episode_refs: [id], sources: [closure, ...proof.sources], target: { kind: "create" },
@@ -138,8 +147,7 @@ function get_next_change(db: DatabaseSync, now: number, revision: string): Chang
   if (scan.fills) {
     const rows = db.prepare(`SELECT f.rowid,f.id,f.executed_at,max(f.recorded_at,o.recorded_at) ready_at
       FROM fills f JOIN orders o ON o.id=f.order_id
-      WHERE f.rowid<=? AND f.episode_id IS NULL AND f.attribution_source='submission' AND f.attribution_record_id IS NULL
-        AND (o.episode_id IS NOT NULL OR o.attribution_record_id IS NULL)
+      WHERE f.rowid<=? AND ${pending_participation}
         AND f.executed_at BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER} AND ready_at BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER}
         AND (f.executed_at,f.rowid)>(?,?) ORDER BY f.executed_at,f.rowid LIMIT ?`)
       .all(scan.fills.through, scan.fills.executed_at, scan.fills.rowid, batch);

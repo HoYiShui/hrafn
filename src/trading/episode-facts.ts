@@ -12,7 +12,7 @@ const instant = z.int().nonnegative();
 const fill_events = z.strictObject({ order_id: z.int().positive(), fills: found_history.shape.fills });
 const calculation = z.object({ current_observation: z.object(source_version.shape), submitted_quantity: z.string() });
 const native_fill = z.object({
-  fill_ref: z.uuid(), fill_revision: revision, exchange_fill_id: z.string().min(1), executed_at: instant,
+  fill_ref: z.uuid(), fill_revision: revision, fill_episode: z.uuid().nullable(), exchange_fill_id: z.string().min(1), executed_at: instant,
   quantity: z.string(), price: z.string(), fee: z.string().nullable(), fee_asset: z.string().nullable(),
   order_ref: z.uuid(), order_revision: revision, exchange_order_id: z.string(), order_episode: z.uuid().nullable(),
   order_quantity: z.string(), filled_quantity: z.string(), order_status: z.string(),
@@ -36,10 +36,35 @@ function observation_scope(alias: "r" | "s") {
     AND json_extract(${alias}.scope_json,'$.client_order_id')=a.client_order_id
     AND json_extract(${alias}.scope_json,'$.binding_ref')=b.id
     AND json_extract(${alias}.scope_json,'$.binding_generation')=b.binding_generation
+    AND (${alias}.scope_json->>'generation' IS NULL OR ${alias}.scope_json->>'generation'=b.binding_generation)
     AND NOT EXISTS (SELECT 1 FROM context_records next WHERE next.supersedes_id=${alias}.id)`;
 }
 
-const confirmed_fill = `SELECT f.id fill_ref,f.revision fill_revision,f.exchange_fill_id,f.executed_at,
+// An explicit user assignment can still be missing the native participation record.
+// Unresolved decisions and re-affirmations of an existing participation never enter this scan.
+export const pending_participation = `f.attribution_source='submission' AND (o.episode_id IS NOT NULL OR o.attribution_record_id IS NULL)
+  AND ((f.episode_id IS NULL AND f.attribution_record_id IS NULL) OR EXISTS (
+    SELECT 1 FROM context_records u JOIN trading_episodes e ON e.id=f.episode_id AND e.status='ongoing'
+    WHERE u.id=f.attribution_record_id AND u.kind='attribution' AND u.source='user' AND u.session_id=e.session_id
+      AND NOT EXISTS (SELECT 1 FROM context_records p WHERE p.session_id=e.session_id AND p.kind='attribution'
+        AND p.source='episode:participation' AND p.scope_json->>'episode_ref'=e.id AND p.content_json->>'fill_ref'=f.id)))`;
+
+export function is_current_user_attribution(fact: "f" | "o") {
+  const kind = fact === "f" ? "fill" : "order";
+  const observation = fact === "f" ? "f.observation_id" : "o.last_observation_id";
+  return `EXISTS (SELECT 1 FROM context_records u JOIN context_records v ON v.id=${observation}
+    JOIN account_bindings b ON b.id=a.binding_id AND b.session_id=a.session_id AND b.account_id=a.account_id
+    JOIN conversation_scopes s ON s.id=u.scope_json->>'scope_ref' AND s.session_id=a.session_id
+    WHERE u.id=${fact}.attribution_record_id AND u.kind='attribution' AND u.source='user'
+      AND u.session_id=a.session_id AND u.account_id=a.account_id AND u.scope_json->>'binding_ref'=b.id
+      AND u.scope_json->>'generation'=b.binding_generation AND u.content_json->>'revision'=${fact}.revision
+      AND u.content_json->>'$.fact.kind'='${kind}' AND u.content_json->>'$.fact.${kind}_ref'=${fact}.id
+      AND u.content_json->>'$.target.kind'='episode' AND u.content_json->>'$.target.episode_ref'=${fact}.episode_id
+      AND u.content_json->>'$.observation.record_ref'=v.id AND u.content_json->>'$.observation.revision'=v.revision
+      AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id IN (u.id,v.id)))`;
+}
+
+const confirmed_fill = `SELECT f.id fill_ref,f.revision fill_revision,f.episode_id fill_episode,f.exchange_fill_id,f.executed_at,
   f.quantity,f.price,f.fee,f.fee_asset,o.id order_ref,o.revision order_revision,o.exchange_order_id,
   o.episode_id order_episode,o.quantity order_quantity,o.filled_quantity,o.status order_status,
   a.id attempt_ref,a.revision attempt_revision,a.client_order_id,a.sent_at,b.id binding_ref,
@@ -64,9 +89,9 @@ const confirmed_fill = `SELECT f.id fill_ref,f.revision fill_revision,f.exchange
     AND json_extract(c.content_json,'$.item_ref')=i.id AND json_extract(c.content_json,'$.decision_ref')=d.id
   JOIN context_records r ON r.id=o.last_observation_id AND ${observation_scope("r")}
   JOIN context_records s ON s.id=f.observation_id AND ${observation_scope("s")}
-  WHERE f.id=? AND f.exchange_namespace='simulator' AND f.attribution_source='submission'
-    AND f.episode_id IS NULL AND f.attribution_record_id IS NULL
-    AND o.attribution_source='submission' AND (o.episode_id IS NOT NULL OR o.attribution_record_id IS NULL)
+  WHERE f.id=? AND f.exchange_namespace='simulator' AND o.attribution_source='submission'
+    AND ${pending_participation} AND (f.episode_id IS NULL OR ${is_current_user_attribution("f")})
+    AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=c.id)
     AND f.executed_at<=s.observed_at AND s.observed_at<=s.created_at AND s.created_at<=f.recorded_at
     AND f.recorded_at<=? AND r.observed_at<=r.created_at AND r.created_at<=o.recorded_at AND o.recorded_at<=?`;
 
