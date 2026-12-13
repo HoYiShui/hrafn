@@ -1,0 +1,111 @@
+![A raven overlooking a mountain ridge and a candlestick chart](docs/assets/hrafn-banner.svg)
+
+# Hrafn
+
+English · [简体中文](README.md)
+
+Hrafn is a personal AI assistant for discretionary trading. In a Telegram topic, you can explain why a pullback caught your attention, schedule a review after the close, and compare your reasoning with later fills. The TypeScript backend keeps conversations, reminders, and trading records in SQLite. It can follow up while your client is closed.
+
+**Order execution is limited to local simulation.** Order submission, cancellation, and fill reconciliation for Hyperliquid and Backpack have only been tested with offline replays. Live trading remains unverified.
+
+## What it does
+
+- **Ongoing conversations.** Discuss the market in General or start a dedicated session for a trading system. Each trading episode retains the rules and reasoning behind it, even as the conversation continues.
+- **Market and account data.** Grant [read access](docs/READ_ONLY_FACTS.md) and [bind the account](docs/SESSION_BINDINGS.md) separately to inspect the order book, positions, and open orders. Hrafn flags stale or missing source times and omits the affected values.
+- **Scheduled reviews.** Set a [Watch](docs/SESSION_WATCH.md) and reply directly to the reminder with new evidence or a change of plan. A reminder about a deferred proposal only reopens the discussion.
+- **Order decisions.** Approve, reject, or defer individual items in an [order proposal](docs/ORDER_PROPOSALS.md). By default, Hrafn queues approved items. Enable the [local simulator](docs/SIMULATED_EXECUTION.md) to submit simulated orders.
+- **Trading recaps.** One episode can span several markets. Hrafn generates a recap once it verifies that all positions have closed. Send `/recap` in the original topic or [compare several episodes](docs/TRADING_EPISODES.md).
+
+## Quick start
+
+Install [mise](https://mise.jdx.dev/getting-started.html) first. The [project configuration](mise.toml) pins Node.js 24.13.1 and pnpm 10.29.2. This replay uses a temporary database and a local simulator. You can run it without a model key, Telegram bot, or exchange account.
+
+```bash
+git clone https://github.com/HoYiShui/hrafn.git
+cd hrafn
+mise trust mise.toml
+mise install
+mise exec -- pnpm install --frozen-lockfile
+mise exec -- .cursor/skills/verify-hrafn/verify episodes
+```
+
+The [three-market replay](.cursor/skills/verify-hrafn/features/episodes.md) opens short positions in BTC, ETH, and SOL and closes them in stages. The episode stays open while the SOL position remains. Hrafn generates a recap once all three positions have closed.
+
+Look for `episodes replay_pass=3 skipped=0 cancelled=0 cleanup=ok` and `scratch cleanup=ok` to confirm that all three checks passed and the replay removed its temporary directory.
+
+To send your own messages, [configure the database, tool service, and Anthropic Messages model](src/bootstrap/README.md). Set up [Telegram](src/adapters/telegram/README.md) or the [CLI](docs/SESSION_CONVERSATION.md#在本机发送一条合成消息), then run `mise exec -- pnpm dev --roles=core,agent`. On Telegram, send `/session Pullback` in an authorized topic to start a session.
+
+## Architecture
+
+```mermaid
+flowchart TD
+  Clients["Telegram · CLI / HTTP"] <--> Core["core · Intake, permissions and delivery"]
+  Core <-->|ToolRuntime| Agent["agent · Conversations"]
+  Core <--> DB[("SQLite · Sessions, reminders and fills")]
+  Core -->|Approved simulation| Simulator["Local exchange simulator"]
+  Agent <-->|Messages| Model["Language model"]
+  Agent <-->|Checkpoints| DB
+  DB <-->|Checks and results| Reconciler["reconciler · Order checks"]
+  Simulator -->|Read-only data| Reconciler
+
+  classDef edgeNode fill:#FFF1D6,stroke:#B97727,color:#432E17
+  classDef role fill:#142E40,stroke:#528D9A,color:#FFFFFF
+  classDef state fill:#D8F2EB,stroke:#358679,color:#133E3A
+  class Clients,Model,Simulator edgeNode
+  class Core,Agent,Reconciler role
+  class DB state
+```
+
+`core` saves each message in the Inbox before returning a receipt. `agent` resumes from a checkpoint and submits results through restricted tools in `core`. It holds no exchange credentials. `core` sends Telegram replies through the Outbox. CLI clients can retrieve results by request ID.
+
+If a simulated order submission times out, `reconciler` can look it up by its original identifier even while `core` is offline. It can record what it finds but cannot resubmit the order.
+
+[Architecture](docs/Architecture.md) · [Persistence](docs/PERSISTENCE.md) · [Operations and recovery](ops/README.md) · [Documentation](docs/README.md)
+
+<details>
+<summary>Source directory guide</summary>
+
+- Messages and tools · [Bootstrap](src/bootstrap/README.md) · [Adapters](src/adapters/README.md) · [Runtime](src/runtime/README.md) · [Agent](src/agent/README.md) · [ToolRuntime](src/tool_runtime/README.md) · [Delivery](src/delivery/README.md)
+- Trading and data · [Trading](src/trading/README.md) · [Watch](src/watch/README.md) · [Context](src/context/README.md) · [Contracts](src/contracts/README.md) · [SQLite](src/store/README.md)
+
+</details>
+
+### Local debugging
+
+Run `mise exec -- pnpm --silent hrafn --help` to see the [CLI commands](src/cli/README.md). After a disconnect, use `receipt` to check whether Hrafn saved the message and `result` to check the reply and delivery status. To inspect a single session, [export a redacted trace](ops/TRACE_EXPORT.md) from a separate backup.
+
+## Development
+
+```bash
+mise exec -- pnpm check
+```
+
+`check` runs the type checker and the database, bootstrap, CLI, [recovery](tests/recovery/README.md), and [scenario](tests/scenarios/README.md) tests. The [acceptance checklist](docs/BACKEND_ACCEPTANCE.md) tracks real Telegram delivery, exchange integration, and recovery on the target host separately.
+
+<details>
+<summary>Test a General conversation</summary>
+
+Run `mise exec -- pnpm test:general` to start separate `core` and `agent` processes with a temporary database and local stand-ins for Messages and Telegram. The [General replay](tests/recovery/README.md#06-general-回放) covers message delivery, retries, and restarts.
+
+For a manual test, start a local Messages replay service in a clean environment. Set `REPLAY_PORT` to its listening port. This example generates disposable test credentials.
+
+```bash
+export HRAFN_DB_PATH="$(mktemp -d)/general.sqlite"
+export API_PORT=8000 TOOL_RUNTIME_PORT=8001
+export API_AUTH_TOKEN="$(openssl rand -hex 32)"
+export TOOL_RUNTIME_TOKEN="$(openssl rand -hex 32)"
+export ANTHROPIC_API_KEY="$(openssl rand -hex 32)"
+export ANTHROPIC_BASE_URL="http://127.0.0.1:${REPLAY_PORT:?set local replay port}"
+export LLM_MODEL=synthetic-messages LLM_TIMEOUT_MS=30000
+mise exec -- pnpm dev --roles=core,agent
+```
+
+In another terminal with the same `API_PORT` and `API_AUTH_TOKEN`, send a message and look up the receipt. Reuse the request ID to check the result later.
+
+```bash
+printf '%s' 'How is the service running?' | mise exec -- pnpm --silent hrafn send --request-id demo-1
+mise exec -- pnpm --silent hrafn receipt --request-id demo-1
+mise exec -- pnpm --silent hrafn result --request-id demo-1
+```
+
+</details>
