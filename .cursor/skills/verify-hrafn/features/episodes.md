@@ -29,7 +29,7 @@ MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NOD
 
 强制结束挂起的 core，重启正常入口。每个已结束轮次应有一个成功任务、一份回顾、一份工具回执和一条 HTTP 投递记录。再次重启，逐条读取原输入回执并比较投递标识。HTTP 的 `sent` 表示结果已可查询，Telegram 的实际送达另验。
 
-默认入口和专项各回放两条场景，暂停测试运行两轮。二十轮负载单独运行。
+默认入口和专项各回放三条场景。第三项检查前一轮回顾挂起时下一条输入能否落库，运行两轮。第二项在 Telegram 限流后撤回账户读取权，确认原请求只返回不可读提示、历史隐藏旧正文、重投取消。二十轮负载单独运行。
 
 ```sh
 MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NODE_V8_COVERAGE TSX_DISABLE_CACHE=1 pnpm test:episodes-load

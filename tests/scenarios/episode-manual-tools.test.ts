@@ -85,19 +85,22 @@ test("real Session tools start an episode and correct order and fill attribution
     [fill.id, order.id, fill.revision, fill.executed_at]);
   assert.ok(z.int().positive().parse(visible_order.occurred_at_ms) <= visible_fill.executed_at_ms);
 
-  const model_contexts: z.infer<typeof context_view>[] = [];
+  const model_contexts = new Map<string, z.infer<typeof context_view>[]>();
   const model = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk);
     const { messages } = z.object({ messages: z.array(z.object({ content: z.unknown() })) }).parse(JSON.parse(Buffer.concat(chunks).toString()));
-    const first = messages.length === 1;
+    const { context, inputs } = z.object({ context: context_view, inputs: z.array(z.object({
+      input_ref: z.uuid(), active: z.boolean(), text: z.string() })) }).parse(JSON.parse(z.string().parse(messages[0]?.content)));
+    const active = inputs.find(input => input.active);
+    assert.ok(active);
+    const contexts = model_contexts.get(active.input_ref) ?? [];
+    contexts.push(context);
+    model_contexts.set(active.input_ref, contexts);
+    const first = contexts.length === 1;
     let content: object[] = [{ type: "text", text: "归属已记录。" }];
     if (first) {
-      const { context, inputs } = z.object({ context: context_view, inputs: z.array(z.object({ active: z.boolean(), text: z.string() })) })
-        .parse(JSON.parse(z.string().parse(messages[0]?.content)));
-      model_contexts.push(context);
-      const command = z.string().parse(inputs.find(input => input.active)?.text);
-      const args = fact_attribution_args.parse(JSON.parse(command.slice("/attribute ".length)));
+      const args = fact_attribution_args.parse(JSON.parse(active.text.slice("/attribute ".length)));
       content = [{ type: "tool_use", id: "attribution", name: "record_fact_attribution", input: args }];
     }
     res.setHeader("content-type", "application/json");
@@ -121,7 +124,10 @@ test("real Session tools start an episode and correct order and fill attribution
     await wait_for_for_tests(() => ["succeeded", "failed"].includes(String(get_result()?.status)), 8000);
     const result = get_result();
     assert.equal(result?.status, "succeeded", JSON.stringify(result));
-    return receipt.parse(JSON.parse(z.string().parse(result?.result_json)));
+    await wait_for_for_tests(() => db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(event_ref)?.semantic_status === "processed", 8000);
+    const contexts = model_contexts.get(event_ref);
+    assert.ok(contexts && contexts.length >= 2);
+    return { ...receipt.parse(JSON.parse(z.string().parse(result?.result_json))), contexts };
   }
 
   const created = await attribute({ fact: { kind: "order", order_ref: visible_order.order_ref }, expected_revision: visible_order.revision,
@@ -136,14 +142,23 @@ test("real Session tools start an episode and correct order and fill attribution
   const [attributed] = after.orders ?? [];
   assert.ok(attributed);
   assert.equal(attributed.revision, created.revision);
+  const episode_ref = created.target.episode_ref;
+  await wait_for_for_tests(() => load_fill()?.episode_id === episode_ref, 8000);
+  assert.equal(load_fill()?.revision, visible_fill.revision + 1);
   const corrected = await attribute({ fact: { kind: "order", order_ref: attributed.order_ref }, expected_revision: attributed.revision,
     target: { kind: "unresolved" }, basis: "Put the order attribution back under review." });
   assert.equal(corrected.target.kind, "unresolved");
-  assert.deepEqual(model_contexts.at(-1)?.episodes.map(episode => [episode.episode_ref, episode.attribution]),
+  assert.deepEqual(corrected.contexts[0]?.episodes.map(episode => [episode.episode_ref, episode.attribution]),
     [[created.target.episode_ref, { record_ref: created.attribution_record_ref, revision: 1 }]]);
-  assert.deepEqual(model_contexts.at(-1)?.orders.map(row => [row.order_ref, row.revision]), [[attributed.order_ref, attributed.revision]]);
-  const [reconciled_fill] = after.fills ?? [];
+  assert.deepEqual(corrected.contexts[0]?.orders.map(row => [row.order_ref, row.revision]), [[attributed.order_ref, attributed.revision]]);
+  assert.deepEqual(corrected.contexts.at(-1)?.orders.map(row => [row.order_ref, row.revision]), [[attributed.order_ref, corrected.revision]]);
+  const refreshed = await read();
+  const [reconciled_fill] = refreshed.fills ?? [];
   assert.ok(reconciled_fill);
+  assert.equal(reconciled_fill.fill_ref, visible_fill.fill_ref);
+  assert.equal(reconciled_fill.episode_ref, episode_ref);
+  assert.equal(reconciled_fill.revision, visible_fill.revision + 1);
+  assert.equal(refreshed.orders?.[0]?.revision, corrected.revision);
   const linked = await attribute({ fact: { kind: "fill", fill_ref: reconciled_fill.fill_ref }, expected_revision: reconciled_fill.revision,
     target: { kind: "episode", episode_ref: created.target.episode_ref }, basis: "Include the reconciled fill in this round." });
   assert.deepEqual(linked.target, { kind: "episode", episode_ref: created.target.episode_ref, disposition: "existing" });

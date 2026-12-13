@@ -501,8 +501,9 @@ const replays = [
     "reconcile fail_protection without replacing the parent order",
   ], subtests: ["round 1 with 1 independent intents"], timeout_ms: 60_000 },
   { name: "episodes", suite: "tests/scenarios/episodes.test.ts",
-    fixtures: [...simulator_fixtures, "tests/scenarios/paused-recap.ts"], expected: [
+    fixtures: [...simulator_fixtures, "tests/scenarios/telegram-fixture.ts", "tests/scenarios/paused-recap.ts"], expected: [
       "three short markets close together and only a separately approved upgrade changes a later episode",
+      "an ordinary reply about a closed Episode stops exposing fills after account read revocation",
       "receive the next input after each of 2 closures while a recap is in flight",
     ], timeout_ms: 120_000 },
 ];
