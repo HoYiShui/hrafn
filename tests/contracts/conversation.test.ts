@@ -27,8 +27,9 @@ test("Session evidence uses fixed-length arrays with a single item schema on the
 
 test("Session tool batches preserve signatures, reject truncated prefixes and expose no order dispatch", () => {
   assert.deepEqual(session_tools.map(t => t.name).sort(), ["build_session_context", "cancel_watch", "create_proposal",
-    "get_proposal_view", "record_clarification_resolution", "record_evidence", "record_fact_attribution", "record_input_processing", "record_memory",
-    "record_order_confirmation", "register_watch", "replace_proposal_items"]);
+    "get_episode", "get_proposal_view", "list_episodes", "list_watches", "record_clarification_resolution", "record_evidence",
+    "record_fact_attribution", "record_input_processing", "record_memory", "record_order_confirmation", "register_watch",
+    "replace_proposal_items", "search_context"]);
   const next = { ...read, id: "two" };
   const parsed = parse_session_reply(reply([read, next]));
   assert.deepEqual(parsed.content, [signed, read, next]);

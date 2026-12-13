@@ -77,8 +77,9 @@ function setup_for_tests(t: TestContext, path?: string) {
   function reply(claim: RunClaim, content: object[], server = core) {
     const step = prepare(claim, access(claim, server));
     assert.equal(step.kind, "model");
+    const stop_reason = content.some(block => "type" in block && block.type === "tool_use") ? "tool_use" : "end_turn";
     const response_json = JSON.stringify({ model: "synthetic", role: "assistant", type: "message", id: randomUUID(),
-      usage: { input_tokens: 5, output_tokens: 8 }, stop_reason: "tool_use", content });
+      usage: { input_tokens: 5, output_tokens: 8 }, stop_reason, content });
     const batch = execute(operations.record_model_reply, { claim, model_call_ref: step.model_call_ref,
       reply: { response_json, tools: parse_session_reply(response_json).tools } });
     assert.ok(batch);
@@ -111,8 +112,8 @@ function setup_for_tests(t: TestContext, path?: string) {
     assert.equal(complete(claim, batch), "completed");
   }
   const finalize = (claim: RunClaim) => execute(operations.finalize_run_if_idle, claim);
-  return { db, claim, channels, access, interrupt_access, prepare, reply, register, commit, complete, send, result, withdraw,
-    post, approve, assert_stopped, complete_single_tool, finalize };
+  return { db, session_ref, scope_ref, command, claim, channels, access, interrupt_access, prepare, reply, register, commit,
+    complete, send, result, withdraw, post, approve, assert_stopped, complete_single_tool, finalize };
 }
 
 test("Session defers restored earlier text until the active sender finishes across claims", t => {
@@ -422,6 +423,211 @@ test("Session access rechecks the whole saved request before recovering a pendin
   assert.equal(app.withdraw(b, second).state, "withdrawn");
   app.assert_stopped();
 });
+
+const history_tool = (name: string, input: object = {}, id = name) => ({ type: "tool_use", id, name, input });
+const history_text = (text: string) => ({ type: "text", text });
+type HistoryFixture = ReturnType<typeof setup_for_tests>;
+
+function history_result(receipt: ReturnType<HistoryFixture["commit"]>) {
+  assert.equal(receipt.outcome.kind, "accepted");
+  assert.ok("context_json" in receipt.outcome.value);
+  return JSON.parse(receipt.outcome.value.context_json);
+}
+
+function history_record(app: HistoryFixture, kind: string, content: object, options: { session?: string; scope?: object;
+  account?: string; predecessor?: string; source?: string } = {}) {
+  const ref = randomUUID();
+  app.db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,supersedes_id,scope_json,source,revision,
+    content_json,schema_version,created_at) VALUES (?,?,?,?,?,?,?,?,?,1,?)`)
+    .run(ref, kind, options.session ?? app.session_ref, options.account ?? null, options.predecessor ?? null,
+      JSON.stringify(options.scope ?? {}), options.source ?? "synthetic", options.predecessor ? 2 : 1,
+      JSON.stringify(content), Date.now() - 5);
+  return { record_ref: ref, revision: options.predecessor ? 2 : 1 };
+}
+
+function confirm_history_command(app: HistoryFixture, command: object) {
+  return app.post(z.looseObject({}).parse(app.post(command).approve));
+}
+
+function create_history_version(app: HistoryFixture, session = app.session_ref) {
+  const post = (command: object) => app.command({ kind: "command", session_ref: session, command });
+  const draft = post({ kind: "system_version", content: { trading_logic: "Synthetic rules",
+    entry_exit_conditions: "Synthetic entry", position_management: "Synthetic limits" } });
+  return z.uuid().parse(post(z.looseObject({}).parse(draft.approve)).version_ref);
+}
+
+function create_history_episode(app: HistoryFixture, version: string, time: number, scope: object = {}) {
+  const episode_ref = randomUUID();
+  const opening = history_record(app, "evidence", { content: { claim: "Synthetic participation" } }, { scope });
+  const closure = history_record(app, "evidence", { content: { claim: "Synthetic closure" } }, { scope });
+  app.db.prepare(`INSERT INTO trading_episodes (id,session_id,system_id,pinned_version_id,status,attribution_record_id,
+    closure_record_id,started_at,finished_at) SELECT ?,id,system_id,?,'ended',?,?,?,? FROM trading_sessions WHERE id=?`)
+    .run(episode_ref, version, opening.record_ref, closure.record_ref, time, time + 1, app.session_ref);
+  return { episode_ref, opening, closure };
+}
+
+test("Session history searches beyond the recent window by literal phrase and replays exact citations", t => {
+  const app = setup_for_tests(t);
+  const phrase = "走势_100% 'A+B'";
+  const old_text = `当时的观点 ${phrase}，等回撤确认。`;
+  const old_input = app.send(first, old_text);
+  const claim = app.claim();
+  app.complete_single_tool(claim, app.reply(claim, [history_text("已记下当时的观点") ]));
+  const source = history_record(app, "evidence", { content: { claim: `${"前情".repeat(200)} ${phrase} 原证据` }, input_ref: old_input,
+    credential_config_ref: "sensitive-field-canary" });
+  const discussion = app.post({ kind: "discuss", text: `${phrase} 的原讨论` }, first);
+  assert.equal(discussion.state, "discussed");
+  for (let index = 0; index < 7; index++) {
+    app.send(first, `近况 ${index} 走势X100Y 'AAAB'`);
+    app.complete_single_tool(claim, app.reply(claim, [history_text("已阅读") ]));
+    history_record(app, "evidence", { content: { claim: `较近的依据 ${index}` } });
+  }
+  app.send(second, `${phrase} private speaker canary`);
+  app.complete_single_tool(claim, app.reply(claim, [history_text("另一个人已回复") ]));
+  const other = app.command({ kind: "create", args: { name: "Another Session" } }).session_ref;
+  history_record(app, "memory", { content: `${phrase} cross-Session canary` }, { session: other });
+  history_record(app, "memory", { content: `${phrase} account canary` }, { account: "demo-empty" });
+  const input = app.send(first, "请找回早先的判断及出处");
+  const results = [history_tool("search_context", { query: phrase.toLowerCase() }),
+    history_tool("search_context", { query: phrase, limit: 1 }, "bounded"),
+    history_tool("search_context", { query: "unmatched _% '" }, "empty")];
+  const batch = app.reply(claim, results);
+  const request = z.string().parse(app.db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(batch.model_call_ref)?.request_json);
+  for (const name of ["search_context", "list_episodes", "get_episode", "list_watches"]) assert.match(request, new RegExp(`"name":"${name}"`, "u"));
+  assert.doesNotMatch(request, /等回撤确认|原证据|private speaker canary|cross-Session canary|account canary/u);
+  const [full, bounded, empty] = results.map((_, index) => history_result(app.commit(app.register(claim, batch, index))));
+  assert.equal(full.matches.length, 3);
+  assert.equal(full.truncated, false);
+  assert.deepEqual(full.matches.find((hit: { kind: string }) => hit.kind === "discussion"), {
+    kind: "discussion", input_ref: old_input, seq: 2 + 1, received_at_ms: full.matches.find((hit: { kind: string }) => hit.kind === "discussion").received_at_ms,
+    excerpt: old_text, partial: false,
+  });
+  assert.ok(full.matches.some((hit: { source?: typeof source; discussion?: { input_ref: string }; partial: boolean }) =>
+    hit.source?.record_ref === source.record_ref && hit.source.revision === 1 && hit.discussion?.input_ref === old_input && hit.partial));
+  assert.ok(full.matches.some((hit: { source?: typeof source }) => hit.source?.record_ref === discussion.record_ref));
+  assert.equal(bounded.matches.length, 1);
+  assert.equal(bounded.truncated, true);
+  assert.deepEqual([empty.matches, empty.truncated], [[], false]);
+  assert.doesNotMatch(JSON.stringify(full), /canary|credential_config_ref|走势X100Y/u);
+  assert.equal(app.complete(claim, batch), "completed");
+  const answer = app.reply(claim, [history_text("当时的观点是等回撤确认，见原讨论和第 1 版证据。")]);
+  const follow_up = z.string().parse(app.db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(answer.model_call_ref)?.request_json);
+  assert.match(follow_up, /等回撤确认/u);
+  assert.match(follow_up, /原证据/u);
+  assert.doesNotMatch(follow_up, /canary/u);
+  app.complete_single_tool(claim, answer);
+  assert.match(String(app.result(input)?.state === "reply" && app.result(input)?.text), /第 1 版证据/u);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM proposal_decisions").get()?.n, 0);
+});
+
+test("Session history gives separate bounded Episode and Watch projections with pinned versions", t => {
+  const app = setup_for_tests(t);
+  const version = create_history_version(app);
+  const oldest = create_history_episode(app, version, 100);
+  for (let n = 0; n < 7; n++) create_history_episode(app, version, 200 + n);
+  const other = app.command({ kind: "create", args: { name: "Foreign episode" } }).session_ref;
+  const foreign = randomUUID();
+  const foreign_version = create_history_version(app, other);
+  const foreign_record = history_record(app, "evidence", { content: { claim: "Foreign episode basis" } }, { session: other });
+  app.db.prepare(`INSERT INTO trading_episodes (id,session_id,system_id,pinned_version_id,status,attribution_record_id,started_at)
+    SELECT ?,id,system_id,?,'ongoing',?,0 FROM trading_sessions WHERE id=?`)
+    .run(foreign, foreign_version, foreign_record.record_ref, other);
+  const watch_refs = Array.from({ length: 13 }, (_, index) => {
+    const id = randomUUID();
+    app.db.prepare(`INSERT INTO watches (id,session_id,system_id,pinned_version_id,kind,intent_json,scope_json,registration_json,
+      capability_status,status,schema_version,created_at) SELECT ?,id,system_id,?,'observation',?,?,'{}','unverified','pending',1,?
+      FROM trading_sessions WHERE id=?`).run(id, version, '{"credential_config_ref":"watch canary"}',
+      JSON.stringify({ kind: "session", session_ref: app.session_ref }), index, app.session_ref);
+    return id;
+  });
+  const upgrade = confirm_history_command(app, { kind: "system_version", completed_episode_refs: [oldest.episode_ref],
+    content: { trading_logic: "Updated synthetic rules", entry_exit_conditions: "Updated entry", position_management: "Updated limits" } });
+  assert.notEqual(z.uuid().parse(upgrade.version_ref), version);
+  app.send(first, "查早期轮次和观察安排");
+  const claim = app.claim();
+  const batch = app.reply(claim, [history_tool("list_episodes", { status: "ended", limit: 1, offset: 7 }),
+    history_tool("get_episode", { episode_ref: oldest.episode_ref }),
+    history_tool("get_episode", { episode_ref: foreign }, "foreign"),
+    history_tool("list_watches", { kind: "observation", status: "pending", limit: 1, offset: 12 }),
+    history_tool("list_watches", { limit: 1 }, "recent")]);
+  const [episodes, detail, inaccessible, watches, recent] = batch.tools.map((_, index) =>
+    history_result(app.commit(app.register(claim, batch, index))));
+  assert.deepEqual(episodes.episodes, [{ episode_ref: oldest.episode_ref, pinned_version_ref: version, version_revision: 1,
+    status: "ended", started_at_ms: 100, finished_at_ms: 101 }]);
+  assert.equal(episodes.truncated, false);
+  assert.equal(detail.episode.participation.record_ref, oldest.opening.record_ref);
+  assert.equal(detail.episode.closure.record_ref, oldest.closure.record_ref);
+  assert.equal(detail.episode.closure.revision, 1);
+  assert.equal(inaccessible.episode, null);
+  assert.deepEqual(watches.watches.map((watch: { watch_ref: string; revision: number; version_ref: string }) =>
+    [watch.watch_ref, watch.revision, watch.version_ref]), [[watch_refs[0], 1, version]]);
+  assert.equal(watches.truncated, false);
+  assert.equal(recent.truncated, true);
+  assert.doesNotMatch(JSON.stringify([episodes, detail, inaccessible, watches, recent]), /canary|intent_json|account_id|registration_json/u);
+  assert.equal(app.complete(claim, batch), "completed");
+  app.complete_single_tool(claim, app.reply(claim, [history_text("已找到早期轮次和观察安排") ]));
+});
+
+for (const change of ["revision", "read grant", "binding"] as const) {
+  test(`Session history discards a cached result and suppresses a prior reply after a ${change} change`, t => {
+    const app = setup_for_tests(t);
+    const account_ref = randomUUID();
+    app.db.prepare(`INSERT INTO accounts (id,exchange,network,external_account_id,credential_config_ref,capabilities_json,
+      read_authorization_json,schema_version,created_at) VALUES (?,'backpack','replay','synthetic-history','core:backpack:read',
+      '{"read_only":true}','{"account_facts":true,"revision":1}',1,0)`).run(account_ref);
+    const binding_ref = z.uuid().parse(confirm_history_command(app, { kind: "account_bind", account_ref }).binding_ref);
+    const secret = `历史追溯词 ${change} 受保护正文`;
+    const record = history_record(app, "evidence", { content: { claim: secret } }, {
+      scope: { binding_ref, generation: 1, read_grant_revision: 1 },
+    });
+    for (let index = 0; index < 6; index++) history_record(app, "evidence", { content: { claim: `较近依据 ${index}` } });
+    const echoed = app.send(first, "第一次请引用历史追溯词");
+    const claim = app.claim();
+    const find = history_tool("search_context", { query: "历史追溯词" });
+    const batch = app.reply(claim, [find]);
+    assert.match(JSON.stringify(history_result(app.commit(app.register(claim, batch, 0)))), /受保护正文/u);
+    assert.equal(app.complete(claim, batch), "completed");
+    app.complete_single_tool(claim, app.reply(claim, [history_text(secret)]));
+    const before = app.result(echoed);
+    assert.equal(before?.state, "reply");
+    assert.equal(before.text, secret);
+
+    const pending = change === "binding" ? null : (() => {
+      app.send(second, "再次查历史追溯词");
+      const batch = app.reply(claim, [find]);
+      const invocation = app.register(claim, batch, 0);
+      assert.match(JSON.stringify(history_result(app.commit(invocation))), /受保护正文/u);
+      assert.equal(app.access(claim).receipts[0]?.outcome.kind, "accepted");
+      return { batch, invocation };
+    })();
+    if (change === "revision") {
+      history_record(app, "correction", { content: { claim: "已更新历史追溯词" } }, { predecessor: record.record_ref });
+    } else if (change === "read grant") {
+      app.db.prepare("UPDATE accounts SET read_authorization_json=? WHERE id=?")
+        .run('{"account_facts":false,"revision":2}', account_ref);
+    } else {
+      assert.equal(confirm_history_command(app, { kind: "account_unbind", binding_ref }).state, "closing");
+    }
+    if (pending) {
+      assert.deepEqual(app.commit(pending.invocation).outcome, { kind: "rejected", reason: "item_not_applicable" });
+      const receipts = app.access(claim).receipts;
+      assert.deepEqual(receipts.map(receipt => receipt.outcome.kind), ["rejected"]);
+      assert.doesNotMatch(JSON.stringify(receipts), /受保护正文/u);
+      assert.equal(app.complete(claim, pending.batch), "completed");
+    } else app.send(first, "再次查历史追溯词");
+    const after = app.result(echoed);
+    assert.equal(after?.state, "reply");
+    assert.doesNotMatch(after.text, /受保护正文/u);
+    const fresh = app.reply(claim, [find]);
+    const request = z.string().parse(app.db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(fresh.model_call_ref)?.request_json);
+    assert.doesNotMatch(request, /受保护正文/u);
+    const result = history_result(app.commit(app.register(claim, fresh, 0)));
+    assert.doesNotMatch(JSON.stringify(result), /受保护正文/u);
+    const records = result.matches.filter((match: { kind: string }) => match.kind === "record");
+    assert.equal(records.length, change === "revision" ? 1 : 0);
+    if (change === "revision") assert.equal(records[0].source.revision, 2);
+  });
+}
 
 test("Session revocation of a visible sender after a read never resends the prior conversation", t => {
   const app = setup_for_tests(t);

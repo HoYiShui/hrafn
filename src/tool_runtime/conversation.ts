@@ -7,6 +7,7 @@ import { telegram_message_id, telegram_target, telegram_user_id } from "../adapt
 import { get_pending_tool_batch, type ToolBatch } from "../agent/loop.js";
 import { get_session_basis, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
 import { session_access, session_receipt, session_request, session_work, type SessionTool } from "../contracts/conversation.js";
+import { is_session_read_tool } from "../contracts/session-search.js";
 import { run_claim, verify_run_claim } from "../runtime/run_lifecycle.js";
 import { get_session_active, is_session_batch_revoked, list_session_candidates } from "../runtime/session-queue.js";
 import { define_operation } from "../store/db-operation.js";
@@ -74,7 +75,7 @@ function get_identity(request: SessionTool) {
   const json = JSON.stringify(request.args);
   const digest = createHash("sha256").update(json).digest("hex");
   const { input_ref } = request.host;
-  const key = request.tool_name === "build_session_context" || request.tool_name === "get_proposal_view" ? null
+  const key = is_session_read_tool(request.tool_name) ? null
     : request.tool_name === "record_input_processing" ? `session:${input_ref}`
     : request.tool_name === "record_order_confirmation" ? `session:${input_ref}:${"choices" in request.args ? "choices" : request.args.view_ref}`
     : request.tool_name === "replace_proposal_items" ? `session:${input_ref}:${request.args.expected_view_ref}`
@@ -121,8 +122,10 @@ function lookup_call(db: DatabaseSync, request: SessionTool, step: string) {
   if (row.status === "failed") return receipt(request, JSON.parse(z.string().parse(row.error_json)));
   if (row.status !== "succeeded" && !row.canonical_call_id) return null;
   const saved: unknown = JSON.parse(z.string().parse(row.result));
-  const value = tool_name === "build_session_context" && !is_session_context_result_current(db, host.scope.session_ref, saved)
-    ? { context_json: "null" } : saved;
+  if (is_session_read_tool(tool_name) && !is_session_context_result_current(db, host.scope.session_ref, saved)) {
+    return receipt(request, { kind: "rejected", reason: "item_not_applicable" });
+  }
+  const value = saved;
   const result = { kind: "accepted", value };
   return receipt(request, row.canonical_call_id ? { kind: "duplicate", canonical_tool_call_ref: row.canonical_call_id, result } : result);
 }

@@ -27,13 +27,19 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
   }
   async function request_model(can_dispatch: () => boolean, claim: RunClaim, step: ModelStep) {
     if (step.model.provider !== "anthropic") throw new Error("Incompatible pending request");
+    if (claim.scope.kind === "session") {
+      const { access } = await get_core_access(claim);
+      if (!access.allowed || access.kind !== "session_access" || access.input_ref !== step.input.active_input_ref) {
+        throw new CoreAccessUnavailable("Session model input changed before dispatch");
+      }
+    }
     const outcome = await send(step.model.request_json, signal, can_dispatch, claim.scope.kind);
     if (outcome.kind === "reply") return outcome.reply;
     const retry = await db.execute("record_model_failure", { claim, model_call_ref: step.model_call_ref, status: outcome.kind });
     if (retry) throw new Error("Model request interrupted");
     return null;
   }
-  return async function authorize_step({ scope, run_ref, claim_generation }: RunClaim, timeout_ms = tool_timeout_ms) {
+  async function get_core_access({ scope, run_ref, claim_generation }: RunClaim, timeout_ms = tool_timeout_ms) {
     const response = await post_to_core(`/v1/${scope.kind}/access`, { scope, run_ref, claim_generation }, timeout_ms).catch((error: unknown) => {
       if (error instanceof TypeError) throw new CoreAccessUnavailable("Model access fetch failed", { cause: error });
       throw error;
@@ -48,6 +54,11 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
     if (access.run_ref !== run_ref || access.claim_generation !== claim_generation || !isDeepStrictEqual(access.scope, scope)) {
       throw new Error("Access does not match the Run claim");
     }
+    return { core_instance, access };
+  }
+  return async function authorize_step(claim: RunClaim, timeout_ms = tool_timeout_ms) {
+    const { scope, run_ref, claim_generation } = claim;
+    const { core_instance, access } = await get_core_access(claim, timeout_ms);
     const can_dispatch = () => is_core_instance_live(path, core_instance);
     if (!can_dispatch()) throw new CoreAccessUnavailable("Model access expired");
     const dispatch = request_model.bind(null, can_dispatch);

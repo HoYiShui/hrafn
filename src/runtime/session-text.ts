@@ -4,6 +4,7 @@ import { z } from "zod";
 import { get_episode_history_grants, is_readable_account_attribution } from "../context/episode-history.js";
 import { session_receipt } from "../contracts/conversation.js";
 import { refuse_session_command, type SessionInput, type SessionResult } from "../contracts/session.js";
+import { is_session_read_tool } from "../contracts/session-search.js";
 import { note } from "../contracts/watch.js";
 import { failed_session_input, failed_session_input_ref } from "./session-queue.js";
 
@@ -126,7 +127,7 @@ function recovery(db: DatabaseSync, input_ref: string): {
     if (call.canonical_call_id && (call.original_status !== "succeeded" || call.original_input !== input_ref)) return;
     if (call.status === "failed" && !call.canonical_call_id) continue;
     if (call.status !== "succeeded") return;
-    if (call.tool_name === "build_session_context" || call.tool_name === "get_proposal_view") continue;
+    if (typeof call.tool_name === "string" && is_session_read_tool(call.tool_name)) continue;
     if (call.tool_name === "record_clarification_resolution") {
       if (call.canonical_call_id) continue;
       const refs = get_clarification_effect_refs(db, input_ref, call);

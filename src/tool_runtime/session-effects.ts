@@ -4,7 +4,7 @@ import type { SessionTool } from "../contracts/conversation.js";
 import { source_version } from "../contracts/facts.js";
 import type { SessionInput } from "../contracts/session.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
-import { build_session_context, get_readable_record } from "../context/conversation.js";
+import { build_session_context, get_readable_record, read_session_history } from "../context/conversation.js";
 import { record_evidence } from "../context/evidence.js";
 import { record_fact_attribution } from "../trading/fact-attribution.js";
 import { apply_watch_command } from "../watch/lifecycle.js";
@@ -89,8 +89,15 @@ export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, requ
   const { session_ref, version_ref, scope_ref, input_ref, now } = input;
   switch (request.tool_name) {
     case "build_session_context": {
-      const value = request.args.source ? get_readable_record(db, session_ref, request.args.source)
+      const value = request.args.source ? get_readable_record(db, session_ref, request.args.source, input_ref)
         : build_session_context(db, session_ref, scope_ref, input_ref);
+      return value ? { context_json: JSON.stringify(value) } : null;
+    }
+    case "search_context":
+    case "list_episodes":
+    case "get_episode":
+    case "list_watches": {
+      const value = read_session_history(db, session_ref, input_ref, request);
       return value ? { context_json: JSON.stringify(value) } : null;
     }
     case "record_input_processing": return record_input_processing(db, origin, request);
@@ -103,7 +110,7 @@ export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, requ
     case "record_memory": {
       const sources = new Set<string>();
       for (const ref of request.args.sources) {
-        const record = get_readable_record(db, session_ref, ref);
+        const record = get_readable_record(db, session_ref, ref, input_ref);
         if (!record || record.successor_ref) return null;
         sources.add(ref.record_ref);
       }
