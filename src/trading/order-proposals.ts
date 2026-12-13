@@ -128,11 +128,12 @@ function render_order(item: DisplayItem, ordinal: number) {
   return `${ordinal}. ${intent.market} ${intent.side === "buy" ? "买入" : "卖出"}${intent.position_effect === "reduce" ? "减仓" : "增仓"} · ${execution}${status}\n${details}\n数量 ${quantities[0]}\n保护 ${protection.join("；") || "未要求"}\n预期影响 ${intent.account_impact}。实际成交、资金与保证金影响未知。`;
 }
 
-function render_order_view_choices(view_ref: string, ordinals: readonly number[]) {
+function render_order_view_choices(view_ref: string, ordinals: readonly number[], simulate: boolean) {
   const view = `展示 ${view_ref}。`;
   if (!ordinals.length) return `${view}当前没有可操作项。`;
   const example = ordinals.slice(0, 2).join(",");
-  return `${view}可操作项 ${ordinals.join(",")}。确认只登记待办。按项选择时，回复本消息 /choose approve ${example}（按需填写项号）。`;
+  const effect = simulate ? "确认后会核对账户并尝试提交到本机模拟交易所。" : "确认只登记待办。";
+  return `${view}可操作项 ${ordinals.join(",")}。${effect}按项选择时，回复本消息 /choose approve ${example}（按需填写项号）。`;
 }
 
 function publish_order_view(db: DatabaseSync, input: SessionInput, proposal_ref: string, revision: number,
@@ -142,7 +143,7 @@ function publish_order_view(db: DatabaseSync, input: SessionInput, proposal_ref:
   const actionable = items.flatMap((item, index) => item.availability.kind === "actionable" ? [index + 1] : []);
   const actionable_item_refs = items.filter(item => item.availability.kind === "actionable").map(item => item.basis.item_ref);
   const text = [`订单提案 ${proposal_ref} · 第 ${revision} 版`, ...items.map((item, i) => render_order(item, i + 1)),
-    render_order_view_choices(view_ref, actionable)].join("\n\n");
+    render_order_view_choices(view_ref, actionable, input.simulate === true)].join("\n\n");
   if (text.length > 4096) return refuse_session_command("display_too_large", "展示超过渠道限制，请分成较小的提案。");
   if (revision === 1) db.prepare("INSERT INTO proposals (id,session_id,status,created_at) VALUES (?,?,'presented',?)")
     .run(proposal_ref, input.session_ref, input.now);
@@ -156,7 +157,7 @@ function publish_order_view(db: DatabaseSync, input: SessionInput, proposal_ref:
       JSON.stringify(intent), input.now);
   }
   seal_proposal_view(db, input, proposal_ref, view_ref, revision, display, item_refs,
-    { input_ref: input.input_ref, items: items.map(item => item.basis) }, replacement_map);
+    { input_ref: input.input_ref, items: items.map(item => item.basis), ...(input.simulate && { simulation: true }) }, replacement_map);
   return display;
 }
 
@@ -180,16 +181,17 @@ export function has_applicable_order_approval(db: DatabaseSync, item_ref: string
   const input = { session_ref: z.uuid().parse(row.session_id), version_ref: z.uuid().nullable().parse(row.default_version_id), now };
   const view = get_order_items(db, input, z.uuid().parse(row.approved_view_id));
   const item = view?.items.find(entry => entry.item_ref === item_ref);
-  return !!item && has_current_order_basis(db, input, item);
+  return !!view?.simulation && !!item && has_current_order_basis(db, input, item);
 }
 
 function get_order_items(db: DatabaseSync, input: Pick<SessionInput, "session_ref">, view_ref: string) {
   const view = get_proposal_view(db, input.session_ref, view_ref);
   if (!view || !view.items.every(item => item.kind === "order")) return null;
-  const { items } = z.object({ items: z.array(order_basis) }).parse(view.calculation_basis);
+  const { items, simulation } = z.object({ items: z.array(order_basis), simulation: z.boolean().default(false) })
+    .parse(view.calculation_basis);
   const actionable_item_refs = get_actionable_order_item_refs(view.display);
   const by_item = new Map(items.map(item => [item.item_ref, item]));
-  return { ...view, actionable_item_refs, items: view.items.map(item => {
+  return { ...view, simulation, actionable_item_refs, items: view.items.map(item => {
     const basis = order_basis.parse(by_item.get(item.item_ref));
     return { ...item, basis, intent: order_intent.parse(JSON.parse(item.intent_json)) };
   }) };
@@ -279,6 +281,8 @@ export function record_order_confirmation(db: DatabaseSync, input: SessionInput,
   const item_refs = items.map(item => item.item_ref);
   const barrier = options.refusal ?? get_text_barrier(db, input);
   const refusal = barrier ?? (!view.current ? refuse_session_command("stale_view", "原展示已替换，请从当前展示重新选择。") : undefined)
+    ?? (decision === "approve" && view.simulation !== (input.simulate === true)
+      ? refuse_session_command("binding_or_basis_changed", "执行模式已变化，请重新生成展示后确认。") : undefined)
     ?? (decision === "approve" && items.some(item => item.status === "deferred" && item.approval_decision_id !== null)
       ? refuse_session_command("needs_new_item", "先前批准的待办已取消。若要继续，请生成替换项并从新展示确认。") : undefined)
     ?? (items.some(item => !["proposed", "deferred", "approved"].includes(item.status)
@@ -288,7 +292,9 @@ export function record_order_confirmation(db: DatabaseSync, input: SessionInput,
       || view.actionable_item_refs?.includes(item.item_ref) === false)
       ? refuse_session_command("binding_or_basis_changed", "账户授权、绑定代次、版本或计算依据已变化。") : undefined);
   const state = decision === "approve" ? "approved" : decision === "reject" ? "rejected" : "deferred";
-  const text = state === "approved" ? "已批准所选项并登记待办，尚未发送订单。"
+  const approved = view.simulation ? "已批准所选项，等待账户核验和模拟提交。受理及成交以核对结果为准。"
+    : "已批准所选项并登记待办，尚未发送订单。";
+  const text = state === "approved" ? approved
     : state === "rejected" ? "已拒绝所选项。" : "已暂缓所选项。复议时间须另行确认。";
   const result = refusal ? { ...refusal, decision_ref } : order_receipt.parse({ state, proposal_ref: view.proposal_ref,
     view_ref, item_refs, decision_ref, text });

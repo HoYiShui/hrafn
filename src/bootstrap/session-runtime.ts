@@ -77,18 +77,34 @@ export async function start_session_runtime(database: string, sources: FactSourc
     return group;
   }
 
+  async function refresh_accounts(binding_ref?: string, signal?: AbortSignal) {
+    if (!simulation) return;
+    const { sender } = simulation;
+    const bindings = await db.execute("list_due_simulated_accounts", binding_ref);
+    await Promise.all(bindings.map(binding => run_binding_work(binding, async cancelled => {
+      const stop = signal ? AbortSignal.any([signal, cancelled]) : cancelled;
+      if (stop.aborted) return;
+      const account = await sender.get_account(`sim-${binding.account_ref}`, stop).catch(() => null);
+      if (account && !stop.aborted) await db.execute("record_simulated_account", { binding, account });
+    })));
+  }
+
   async function record(request: SessionRequest, signal?: AbortSignal) {
     const { operation } = request;
     const commit = () => db.execute("record_session_command", { ...request, simulate: !!simulation }, signal);
     if (operation.kind === "create") return commit();
-    return with_session_entry(operation.session_ref, async () => {
-      const reply = await commit();
-      if (reply.kind === "receipt") {
-        const { result } = JSON.parse(reply.json);
+    let activated: string | undefined;
+    const reply = await with_session_entry(operation.session_ref, async () => {
+      const saved = await commit();
+      if (saved.kind === "receipt") {
+        const { result } = JSON.parse(saved.json);
         if (result.state === "closing" && groups.has(result.binding_ref)) close_binding_entry(result.binding_ref);
+        if (result.state === "active") activated = result.binding_ref;
       }
-      return reply;
+      return saved;
     });
+    if (activated && simulation) await refresh_accounts(activated, signal);
+    return reply;
   }
 
   async function finish_unbindings() {
@@ -111,7 +127,9 @@ export async function start_session_runtime(database: string, sources: FactSourc
       await run_binding_work(binding, async cancelled => {
         const signal = AbortSignal.any([shutdown, cancelled]);
         if (signal.aborted) return;
-        const prepared = await db.execute("prepare_submission", { item_ref, owner: instance, binding, ...settings });
+        const account = await sender.get_account(`sim-${binding.account_ref}`, signal).catch(() => null);
+        if (signal.aborted) return;
+        const prepared = await db.execute("prepare_submission", { item_ref, owner: instance, binding, account, ...settings });
         if (!prepared || signal.aborted) return;
         if (prepared.kind === "blocked") { outcome = prepared; return; }
         const { claim } = prepared;
@@ -139,7 +157,8 @@ export async function start_session_runtime(database: string, sources: FactSourc
       try {
         const item = await retry_database_while_busy(async () => {
           if (Date.now() >= next_refresh) {
-            await db.execute("refresh_simulation", undefined);
+            await db.execute("complete_accepted_items", undefined);
+            await refresh_accounts(undefined, shutdown);
             next_refresh = Date.now() + 1000;
           }
           const item_ref = await db.execute("get_next_submission", undefined);

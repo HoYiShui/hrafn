@@ -72,19 +72,6 @@ export function get_binding_refusal(db: DatabaseSync, session: string, account: 
   }
 }
 
-export function record_demo_observation(db: DatabaseSync, binding: BindingIdentity, now: number) {
-  const { account_ref, session_ref, binding_ref, generation } = binding;
-  if (!has_demo_account(db, account_ref)) return;
-  const positions = account_ref === "demo-open" ? [{ market: "BTC", side: "long", quantity: "1" }] : [];
-  const facts = { positions, open_orders: account_ref === "demo-open" ? [{ market: "DEMO", quantity: "0.25" }] : [],
-    margin: { kind: "known", value: { asset: "USDC", available: "50000" } },
-    execution: { frozen: false, combination: "independent", reducible: positions } };
-  db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,revision,content_json,
-    schema_version,observed_at,created_at) VALUES (?,'observation',?,?,?,'synthetic',1,?,1,?,?)`)
-    .run(randomUUID(), session_ref, account_ref, JSON.stringify({ binding_ref, generation, simulator: true }),
-      JSON.stringify(facts), now, now);
-}
-
 export function apply_binding_decision(db: DatabaseSync, input: SessionInput, item: string,
   intent: BindingIntent, result: Extract<SessionResult, { state: "active" | "closing" }>) {
   const { now, scope_ref, session_ref } = input;
@@ -96,8 +83,6 @@ export function apply_binding_decision(db: DatabaseSync, input: SessionInput, it
   if (intent.action === "bind") {
     db.prepare(`INSERT INTO account_bindings (id,account_id,session_id,approval_item_id,binding_generation,status,opened_at)
       VALUES (?,?,?,?,?,'active',?)`).run(result.binding_ref, intent.account_ref, session_ref, item, result.generation, now);
-    if (input.simulate) record_demo_observation(db, { session_ref, account_ref: intent.account_ref,
-      binding_ref: result.binding_ref, generation: result.generation }, now);
   } else {
     const update = db.prepare(`UPDATE account_bindings SET status='closing',closing_at=max(?,opened_at),unbind_item_id=?
       WHERE id=? AND session_id=? AND binding_generation=? AND status='active'`)

@@ -11,6 +11,7 @@ import { create_simulator_reader } from "../../src/adapters/exchanges/simulator/
 import { reconciliation_operations as reconciliation } from "../../src/trading/reconciliation.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { create_simulator_for_tests } from "./simulator/fixture.js";
+import { demo_empty_btc_execution_facts, record_execution_observation_for_tests } from "./execution-sizing-fixture.js";
 
 function approve_order_for_tests(db: DatabaseSync, simulate = false) {
   db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
@@ -31,6 +32,8 @@ function approve_order_for_tests(db: DatabaseSync, simulate = false) {
   const intent = { action: "place", account_ref: "demo-empty", binding_ref, system_version_ref: version.version_ref,
     market: "BTC", side: "buy", position_effect: "increase", quantity: { kind: "absolute", unit: "base", quantity: "1" },
     method: { kind: "market" }, protections: [], account_impact: "synthetic" };
+  if (simulate) record_execution_observation_for_tests(db, { account_ref: "demo-empty", session_ref, binding_ref,
+    generation: 1, observed_at: now, content: demo_empty_btc_execution_facts });
   const approval = send(send({ kind: "order", items: [intent] }).approve);
   assert.equal(approval.state, "approved");
   const [item_ref] = z.tuple([z.uuid()]).parse(approval.item_refs);
@@ -56,16 +59,63 @@ async function create_order_client_for_tests(core: Awaited<ReturnType<typeof cre
   const intent = { action: "place", account_ref: "demo-empty", binding_ref, system_version_ref: system.version_ref,
     market: "BTC", side: "buy", position_effect: "increase", quantity: { kind: "absolute", unit: "base", quantity: "0.01" },
     method: { kind: "market" }, protections: [], account_impact: "synthetic" };
-  const approve = async () => {
-    const display = await send({ kind: "order", items: [intent] });
+  const present = (quantity = "0.01") => send({ kind: "order", items: [{ ...intent, quantity: { ...intent.quantity, quantity } }] });
+  const approve = async (quantity?: string) => {
+    const display = await present(quantity);
     const id = randomUUID();
     const result = await send(display.approve, id);
     assert.equal(result.state, "approved");
     const [item_ref] = z.tuple([z.uuid()]).parse(result.item_refs);
     return { item_ref, replay: () => send(display.approve, id) };
   };
-  return { approve, binding_ref, unbind: () => decide({ kind: "account_unbind", binding_ref }) };
+  return { approve, present, send, binding_ref, unbind: () => decide({ kind: "account_unbind", binding_ref }) };
 }
+
+test("approval cannot silently change a proposal-only view into a simulated submission", async t => {
+  const f = await create_core_fixture_for_tests(t);
+  const simulator = await create_simulator_for_tests();
+  t.after(() => simulator.dispose());
+  const { send_access } = await simulator.start();
+  const initial = await f.start();
+  const session = await create_order_client_for_tests(f);
+  const draft = await session.present();
+  assert.match(z.string().parse(draft.text), /只登记待办/);
+  initial.child.kill("SIGTERM");
+  assert.equal((await initial.finished).status, 0);
+  const core = await f.start({ HRAFN_SIM_SEND_PORT: String(send_access.port), HRAFN_SIM_SEND_TOKEN: send_access.token });
+  const refused = await session.send(draft.approve);
+  assert.equal(refused.state, "refused");
+  assert.equal(refused.reason, "binding_or_basis_changed");
+  const enabled = await session.present();
+  assert.match(z.string().parse(enabled.text), /模拟交易所/);
+  core.child.kill("SIGTERM");
+  assert.equal((await core.finished).status, 0);
+  await f.start();
+  assert.equal((await session.send(enabled.approve)).state, "refused");
+  using db = new DatabaseSync(f.db, { readOnly: true });
+  assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+  assert.equal((await simulator.inspect()).receipts.length, 0);
+});
+
+test("a previously accepted order freezes collateral for the next independent intent", async t => {
+  const f = await create_core_fixture_for_tests(t);
+  const simulator = await create_simulator_for_tests();
+  t.after(() => simulator.dispose());
+  const { send_access } = await simulator.start();
+  await f.start({ HRAFN_SIM_SEND_PORT: String(send_access.port), HRAFN_SIM_SEND_TOKEN: send_access.token });
+  const session = await create_order_client_for_tests(f);
+  using db = new DatabaseSync(f.db, { readOnly: true, timeout: 1000 });
+  const first = await session.approve("0.75");
+  const second = await session.approve("0.5");
+  const item = db.prepare("SELECT status,execution_json FROM proposal_items WHERE id=?");
+  await wait_for_for_tests(() => [first, second].every(order =>
+    ["completed", "failed"].includes(String(item.get(order.item_ref)?.status))));
+  assert.equal(item.get(first.item_ref)?.status, "completed");
+  assert.equal(item.get(second.item_ref)?.status, "failed");
+  assert.equal(JSON.parse(z.string().parse(item.get(second.item_ref)?.execution_json)).reason, "insufficient_collateral");
+  assert.equal((await simulator.inspect()).receipts.length, 1);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 1);
+});
 
 test("enabling core sends only new approvals and reconciles the native order after core exits", async t => {
   const f = await create_core_fixture_for_tests(t);
@@ -94,7 +144,7 @@ test("enabling core sends only new approvals and reconciles the native order aft
   assert.equal(attempt?.binding_id, session.binding_ref);
   assert.deepEqual(JSON.parse(z.string().parse(attempt?.request_json)), ledger.receipts[0]?.request);
   assert.deepEqual(ledger.receipts[0]?.request, { account_id: "sim-demo-empty", client_order_id: `synthetic-${attempt?.id}`,
-    quantity: "0.01", fault: "normal" });
+    quantity: "0.01", trade: { market: "BTC", side: "buy", position_effect: "increase" }, fault: "normal" });
   assert.equal(db.prepare("SELECT status FROM orders").get()?.status, "unknown");
   const owner = randomUUID();
   const claim = run_transaction(db, "write", 1, undefined, () => reconciliation.claim_reconciliation.run(db, { owner, now: Date.now() }));
@@ -145,7 +195,11 @@ function prepare_order_for_tests(db: DatabaseSync, item_ref: string) {
   const binding = execution.get_submission_binding.run(db, item_ref);
   assert.ok(binding);
   const prepared = run_transaction(db, "write", 1, undefined, () => execution.prepare_submission.run(db, {
-    binding, item_ref, owner: randomUUID(), fault: "normal",
+    binding, item_ref, owner: randomUUID(), fault: "normal", account: {
+      account_id: "sim-demo-empty", observed_at_ms: Date.now(), positions: [],
+      margin: { kind: "known", value: { asset: "USDC", available: "50000" } },
+      execution: { frozen: false, combination: "independent", reducible: [], accounted_attempt_refs: [] },
+    },
   }));
   assert.equal(prepared?.kind, "prepared");
   return prepared.claim;
@@ -161,7 +215,7 @@ test("the first committed transition consumes the send job and queues reconcilia
   const grant = start();
   assert.equal(grant?.kind, "dispatch");
   assert.deepEqual(grant.request, { account_id: "sim-demo-empty", client_order_id: `synthetic-${claim.attempt_ref}`,
-    quantity: "1", fault: "normal" });
+    quantity: "1", trade: { market: "BTC", side: "buy", position_effect: "increase" }, fault: "normal" });
   assert.equal(start(), null);
   assert.equal(execution.get_next_submission.run(db, undefined), null);
   const result = db.prepare(`SELECT a.status,a.request_json,r.content_json,j.dedupe_key FROM order_attempts a
