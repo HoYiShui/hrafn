@@ -7,6 +7,7 @@ import { loopback } from "../adapters/http/protocol.js";
 import { start_http } from "../adapters/http/server.js";
 import { create_telegram_client } from "../adapters/telegram/client.js";
 import { poll_telegram, type TelegramPollStatus } from "../adapters/telegram/poll.js";
+import { create_telegram_proposal_sends } from "../adapters/telegram/proposal-send.js";
 import type { TelegramAccess } from "../adapters/telegram/protocol.js";
 import { run_outbox } from "../delivery/outbox-worker.js";
 import { open_database } from "../store/db.js";
@@ -65,8 +66,11 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
           tasks.push(sessions.run_unbindings(shutdown.signal), sessions.run_watches(shutdown.signal),
             sessions.sample_books(shutdown.signal));
           if (simulation) tasks.push(sessions.run_submissions(shutdown.signal));
-          if (client && telegram) tasks.push(poll_telegram(db, client, telegram, poll_status, sessions, shutdown.signal),
-            run_outbox(db, client, telegram, shutdown.signal));
+          if (client && telegram) {
+            const proposal_sends = create_telegram_proposal_sends();
+            tasks.push(poll_telegram(db, client, telegram, poll_status, sessions, shutdown.signal, proposal_sends),
+              run_outbox(db, client, telegram, shutdown.signal, proposal_sends));
+          }
           process.stdout.write(`${JSON.stringify({ kind: "core_ready", api_enabled: !!stop_http })}\n`);
           await Promise.race([once(shutdown.signal, "abort"), ...tasks]);
         }

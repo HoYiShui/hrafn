@@ -120,6 +120,135 @@ test("a visible Telegram keyboard preserves an ordinal rejection while its send 
   await replay_reject_button_for_tests(t, "before_receipt");
 });
 
+async function hold_order_keyboard_for_tests(t: TestContext) {
+  const topic = await watch_topic_for_tests(t);
+  const { tg, db, post, version_ref } = topic;
+  const binding = await bind_account_for_tests(post);
+  const release = Promise.withResolvers<void>();
+  t.after(() => release.resolve());
+  let shown: { text: string; data: string } | undefined;
+  tg.hooks.set("sendMessage", async ({ args }, response) => {
+    const keyboard = markup.safeParse(args.reply_markup);
+    if (!keyboard.success || args.message_thread_id !== topic_id) return false;
+    const approve = keyboard.data.inline_keyboard.flat().find(button => button.text === "确认第 2 项");
+    if (!approve) return false;
+    assert.equal(args.chat_id, String(chat_id));
+    shown = { text: z.string().parse(args.text), data: approve.callback_data };
+    await release.promise;
+    response.end(JSON.stringify({ ok: true, result: { message_id, chat: { id: chat_id }, message_thread_id: topic_id } }));
+    return true;
+  });
+  const display = order_display.parse(await post({ kind: "order", items: ["BTC", "ETH"].map(market =>
+    build_order_for_tests(market, binding, z.uuid().parse(version_ref))) }));
+  const { view_ref } = display.approve.args;
+  const delivery_query = db.prepare("SELECT status,result_remote_message_id FROM outbox_messages WHERE view_id=?");
+  const delivery = () => delivery_query.get(view_ref);
+  await wait_for_for_tests(() => shown !== undefined);
+  const button = shown;
+  assert.ok(button);
+  assert.equal(delivery()?.status, "sending");
+  assert.equal(button.data, `session:approve:${view_ref}:2`);
+  const callback = (id: number, overrides: { user?: number; remote?: number; thread?: number; author?: number; data?: string } = {}) => {
+    const native = telegram_callback_for_tests(id, overrides.user ?? user_id);
+    return { ...native, callback_query: { ...native.callback_query, data: overrides.data ?? button.data,
+      message: { ...native.callback_query.message, message_id: overrides.remote ?? message_id,
+        message_thread_id: overrides.thread ?? topic_id, from: { ...bot, id: overrides.author ?? bot.id }, text: button.text } } };
+  };
+  const inbox = db.prepare("SELECT id, seq, processing_json FROM inbox_events WHERE source=? AND source_event_id=?");
+  const update = (id: number) => inbox.get(`telegram:${bot.id}`, String(id));
+  const result = (id: number) => receipt.parse(JSON.parse(z.string().parse(update(id)?.processing_json))).result;
+  const acknowledged = (id: number) => tg.calls.some(call => call.method === "getUpdates" && call.args.offset === id + 1);
+  const decisions = () => db.prepare(`SELECT d.outcome FROM proposal_decisions d WHERE d.view_id=?`).all(view_ref).map(row => row.outcome);
+  return { ...topic, binding, view_ref, display, delivery, callback, update, result, acknowledged, decisions, release: release.resolve };
+}
+
+test("a held Telegram send only delays buttons for its own Topic and view", { timeout: 15_000 }, async t => {
+  const f = await hold_order_keyboard_for_tests(t);
+  f.tg.updates.push(telegram_message_for_tests(2, "/session 另一话题", { thread: topic_id + 1 }));
+  await wait_for_for_tests(() => f.acknowledged(2));
+  f.tg.updates.push(f.callback(3, { data: `session:approve:${randomUUID()}:2` }),
+    f.callback(4, { thread: topic_id + 1 }), f.callback(5, { user: 999 }));
+  await wait_for_for_tests(() => f.acknowledged(5));
+  assert.equal(f.delivery()?.status, "sending");
+  for (const id of [3, 4]) assert.equal(f.result(id).reason, "invalid_display");
+  assert.equal(f.update(5), undefined);
+
+  const before_wrong_id = f.tg.calls.length;
+  f.tg.updates.push(f.callback(6, { remote: message_id + 1 }));
+  await wait_for_for_tests(() => f.tg.calls.slice(before_wrong_id).some(call => call.method === "getUpdates"));
+  f.release();
+  await wait_for_for_tests(() => f.delivery()?.status === "sent" && f.acknowledged(6));
+  assert.equal(f.result(6).reason, "invalid_display");
+  f.tg.updates.push(f.callback(7, { author: bot.id + 1 }));
+  await wait_for_for_tests(() => f.acknowledged(7));
+  assert.equal(f.update(7), undefined);
+  assert.deepEqual(f.decisions(), []);
+});
+
+test("a waiting button keeps polling order while the same Session replaces the view and exits its binding", { timeout: 15_000 }, async t => {
+  const f = await hold_order_keyboard_for_tests(t);
+  const calls_before_callback = f.tg.calls.length;
+  f.message(3, "/binding");
+  f.tg.updates.push(f.callback(2));
+  await wait_for_for_tests(() => f.tg.calls.slice(calls_before_callback).some(call => call.method === "getUpdates"));
+  const [first, second] = z.tuple([z.uuid(), z.uuid()]).parse(f.display.approve.args.item_refs);
+  const replaced = await f.post({ kind: "replace_proposal_items", args: { proposal_ref: f.display.proposal_ref,
+    expected_view_ref: f.view_ref, retained_item_refs: [first], replacements: [{ kind: "remove", old_item_refs: [second] }] } });
+  assert.equal(replaced.state, "presented");
+  const unbind = z.object({ approve: confirmation }).parse(await f.post({ kind: "account_unbind", binding_ref: f.binding }));
+  assert.equal((await f.post(unbind.approve)).state, "closing");
+  const binding = f.db.prepare("SELECT closed_at FROM account_bindings WHERE id=?");
+  await wait_for_for_tests(() => typeof binding.get(f.binding)?.closed_at === "number");
+  assert.equal(f.delivery()?.status, "sending");
+  assert.equal(f.update(2), undefined);
+  assert.equal(f.update(3), undefined);
+  assert.equal(f.acknowledged(2), false);
+  f.release();
+  await wait_for_for_tests(() => f.acknowledged(3));
+  assert.equal(f.result(2).reason, "stale_view");
+  assert.equal(f.result(3).state, "unbound");
+  assert.deepEqual(f.decisions(), ["rejected"]);
+  assert.equal(Number(f.update(3)?.seq), Number(f.update(2)?.seq) + 1);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+});
+
+test("a button is refused when the held Telegram send times out", { timeout: 15_000 }, async t => {
+  const f = await hold_order_keyboard_for_tests(t);
+  f.tg.updates.push(f.callback(2));
+  await wait_for_for_tests(() => f.acknowledged(2), 6000);
+  assert.equal(f.delivery()?.status, "response_lost");
+  assert.equal(f.delivery()?.result_remote_message_id, null);
+  assert.equal(f.result(2).reason, "invalid_display");
+  assert.deepEqual(f.decisions(), []);
+});
+
+test("shutdown cancels a waiting button and replay refuses an unknown send outcome", { timeout: 20_000 }, async t => {
+  const f = await hold_order_keyboard_for_tests(t);
+  const calls_before_callback = f.tg.calls.length;
+  f.tg.updates.push(f.callback(2));
+  await wait_for_for_tests(() => f.tg.calls.slice(calls_before_callback).some(call => call.method === "getUpdates"));
+  assert.ok(f.core.child.kill("SIGTERM"));
+  assert.equal((await f.core.finished).status, 0);
+  assert.equal(f.update(2), undefined);
+  assert.equal(f.acknowledged(2), false);
+  assert.equal(f.delivery()?.status, "response_lost");
+  assert.equal(f.delivery()?.result_remote_message_id, null);
+  f.release();
+  const restarted = await f.f.start(f.tg.env);
+  await wait_for_for_tests(() => f.acknowledged(2));
+  assert.equal(f.result(2).reason, "invalid_display");
+  const stored = f.update(2);
+
+  assert.ok(restarted.child.kill("SIGTERM"));
+  assert.equal((await restarted.finished).status, 0);
+  const calls_before_replay = f.tg.calls.length;
+  await f.f.start(f.tg.env);
+  await wait_for_for_tests(() => f.tg.calls.slice(calls_before_replay).some(call => call.method === "getUpdates" && call.args.offset === 3));
+  assert.deepEqual(f.update(2), stored);
+  assert.deepEqual(f.decisions(), []);
+  assert.equal(f.tg.calls.filter(call => call.method === "sendMessage" && JSON.stringify(call.args.reply_markup)?.includes(f.view_ref)).length, 1);
+});
+
 test("legacy Topic text keeps its Inbox identity when Telegram redelivers it with a message_id", async t => {
   const { core, f, tg, db, message } = await watch_topic_for_tests(t);
   const query = db.prepare(`SELECT id,scope_id,seq,payload_json,semantic_status,processing_json
