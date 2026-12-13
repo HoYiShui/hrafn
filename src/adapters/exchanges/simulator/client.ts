@@ -1,7 +1,7 @@
 import { request } from "node:http";
 import {
   history, order_ref, simulator_account, simulator_account_id, simulator_host, simulator_port, simulator_token,
-  submission, submission_reply, type SimOrderRef, type Submission,
+  submission, submission_capacity_error_body, submission_rejection, submission_reply, type SimOrderRef, type Submission,
 } from "./protocol.js";
 
 type SimulatorAccess = Readonly<{ port: number; token: string }>;
@@ -9,6 +9,12 @@ type SimulatorAccess = Readonly<{ port: number; token: string }>;
 export class SimulatorHttpError extends Error {
   constructor(readonly status: number) {
     super(`Simulator HTTP ${status}`);
+  }
+}
+
+class SimulatorCapacityError extends SimulatorHttpError {
+  constructor() {
+    super(422);
   }
 }
 
@@ -35,7 +41,8 @@ async function request_json(access: SimulatorAccess, path: string, signal?: Abor
       req.on("error", reject);
       req.once("response", res => {
         res.on("error", reject);
-        if (res.statusCode !== 200) {
+        const capacity_rejection = submission_request?.body.trade !== undefined && res.statusCode === 422;
+        if (res.statusCode !== 200 && !capacity_rejection) {
           reject(new SimulatorHttpError(res.statusCode ?? 0));
           res.destroy();
           return;
@@ -45,7 +52,13 @@ async function request_json(access: SimulatorAccess, path: string, signal?: Abor
         res.on("data", chunk => { text += chunk; });
         res.on("end", () => {
           try {
-            resolve(JSON.parse(text));
+            const body: unknown = JSON.parse(text);
+            if (capacity_rejection) {
+              submission_capacity_error_body.parse(body);
+              reject(new SimulatorCapacityError());
+              return;
+            }
+            resolve(body);
           } catch (error) {
             reject(error);
           }
@@ -62,7 +75,14 @@ export function create_simulator_sender(access: SimulatorAccess) {
   const endpoint = parse_simulator_access(access);
   return {
     async submit_order(input: Submission, signal?: AbortSignal, expires_at = Infinity) {
-      return submission_reply.parse(await request_json(endpoint, "/submit", signal, { body: submission.parse(input), expires_at }));
+      try {
+        return submission_reply.parse(await request_json(endpoint, "/submit", signal, { body: submission.parse(input), expires_at }));
+      } catch (error) {
+        if (error instanceof SimulatorCapacityError) {
+          return submission_rejection.parse({ kind: "rejected", reason: "insufficient_account_capacity", http_status: error.status });
+        }
+        throw error;
+      }
     },
     async get_account(account_id: string, signal?: AbortSignal) {
       const account = simulator_account_id.parse(account_id);

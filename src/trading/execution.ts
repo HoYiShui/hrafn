@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { simulator_account, simulator_fault, simulator_fill_quantities, submission, submission_reply } from "../adapters/exchanges/simulator/protocol.js";
+import { simulator_account, simulator_fault, simulator_fill_quantities, submission, submission_result } from "../adapters/exchanges/simulator/protocol.js";
 import type { AttemptRef, ItemRef, OrderRef } from "../contracts/protocols.js";
 import { define_operation } from "../store/db-operation.js";
 import { binding_identity, has_demo_account } from "./bindings.js";
@@ -197,7 +197,7 @@ function list_due_simulated_accounts(db: DatabaseSync, binding_ref?: string) {
 }
 
 const order_id = z.uuid().pipe(z.custom<OrderRef>(value => z.uuid().safeParse(value).success));
-const feedback = z.strictObject({ attempt_ref: attempt_id, result: z.union([submission_reply, z.strictObject({ kind: z.literal("unknown") })]) });
+const feedback = z.strictObject({ attempt_ref: attempt_id, result: submission_result });
 
 export const execution_operations = {
   complete_accepted_items: define_operation("write", z.undefined(), complete_accepted_items),
@@ -206,9 +206,11 @@ export const execution_operations = {
   record_submission_result: define_operation("write", feedback, (db, { attempt_ref, result }) => {
     record_submission_result(db, attempt_ref, result, Date.now());
     complete_accepted_items(db);
-    const row = db.prepare(`SELECT o.id FROM orders o JOIN order_attempts a ON a.id=o.attempt_id
-      WHERE a.id=? AND a.status='succeeded' AND o.exchange_namespace='simulator'`).get(attempt_ref);
-    return row ? order_id.parse(row.id) : null;
+    const row = db.prepare(`SELECT a.status,a.reconciliation_outcome,o.id FROM order_attempts a
+      LEFT JOIN orders o ON o.attempt_id=a.id AND o.exchange_namespace='simulator' WHERE a.id=?`).get(attempt_ref);
+    if (row?.status === "succeeded" && row.id !== null) return { kind: "accepted", order_ref: order_id.parse(row.id) } as const;
+    if (row?.status === "failed" && row.reconciliation_outcome === "failed") return { kind: "rejected" } as const;
+    return null;
   }),
   get_next_submission: define_operation("read", z.undefined(), get_next_submission),
   get_submission_binding: define_operation("read", item_id, get_submission_binding),

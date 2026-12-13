@@ -144,10 +144,11 @@ export async function start_session_runtime(database: string, sources: FactSourc
         if (!dispatch) return;
         if (dispatch.kind === "blocked") { outcome = dispatch; return; }
         const result = await dispatch.reply;
-        const order = await db.execute("record_submission_result", { attempt_ref, result });
-        outcome = order ? { kind: "accepted", attempt_ref, order_refs: [order] }
-          : { kind: "unresolved", attempt_ref, next_action: "reconcile_only",
-            reason: result.kind === "unknown" ? "submission_unknown" : "reconciliation_pending" };
+        const recorded = await db.execute("record_submission_result", { attempt_ref, result });
+        if (recorded?.kind === "accepted") outcome = { kind: "accepted", attempt_ref, order_refs: [recorded.order_ref] };
+        else if (recorded?.kind === "rejected") outcome = { kind: "rejected", reason: "exchange_rejected", attempt_ref };
+        else outcome = { kind: "unresolved", attempt_ref, next_action: "reconcile_only",
+          reason: result.kind === "unknown" ? "submission_unknown" : "reconciliation_pending" };
       });
       return outcome;
     };

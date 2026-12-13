@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { history, submission, submission_reply, type History } from "../adapters/exchanges/simulator/protocol.js";
+import { history, submission, type History, type SubmissionResult } from "../adapters/exchanges/simulator/protocol.js";
 import { Finance } from "../adapters/exchanges/wire.js";
 import { demo_account } from "../contracts/session.js";
 import { define_operation } from "../store/db-operation.js";
@@ -34,7 +34,6 @@ type Job = z.infer<typeof job_row>;
 type NativeOrder = z.infer<typeof order_row>;
 type Found = Extract<History, { kind: "found" }>;
 type Fill = Found["fills"][number];
-type SubmissionResult = z.infer<typeof submission_reply> | { kind: "unknown" };
 type ReviewReason = "history_unknown" | "order_identity_conflict" | "fill_identity_conflict" | "order_snapshot_conflict"
   | "fill_history_incomplete" | "read_authorization_unavailable";
 
@@ -142,11 +141,35 @@ function record_submission_receipt(db: DatabaseSync, attempt: Attempt, result: S
   return saved ? z.string().parse(saved.id) : record_feedback(db, attempt, "receipt", "simulator:submission", result, now);
 }
 
+function record_submission_rejection(db: DatabaseSync, attempt: Attempt,
+  result: Extract<SubmissionResult, { kind: "rejected" }>, now: number): void {
+  if (attempt.status === "succeeded") return;
+  const request = submission.safeParse(JSON.parse(attempt.request_json));
+  if (!request.success || !request.data.trade || request.data.account_id !== `sim-${attempt.account_id}`
+    || request.data.client_order_id !== attempt.client_order_id) {
+    mark_submission_unknown(db, attempt);
+    return;
+  }
+  const receipt_id = record_submission_receipt(db, attempt, result, now);
+  const updated = db.prepare(`UPDATE order_attempts SET status='failed',reconciliation_outcome='failed',
+    receipt_record_id=?,finished_at=max(created_at,?),revision=revision+1 WHERE id=? AND revision=?`)
+    .run(receipt_id, now, attempt.attempt_ref, attempt.revision);
+  if (updated.changes !== 1) throw new Error("Order attempt changed during reconciliation");
+  db.prepare(`UPDATE proposal_items SET status='failed',execution_json=json_object('attempt_ref',?,'reason',?)
+    WHERE id=(SELECT item_id FROM order_attempts WHERE id=?) AND status='executing'`)
+    .run(attempt.attempt_ref, result.reason, attempt.attempt_ref);
+  db.prepare(`UPDATE jobs SET status='succeeded',lease_owner=NULL,lease_expires_at=NULL,finished_at=max(created_at,?),error_json=NULL
+    WHERE attempt_id=? AND kind='reconcile_order' AND scope_id=? AND dedupe_key=? AND status IN ('queued','running')`)
+    .run(now, attempt.attempt_ref, attempt.scope_id, `reconcile_order:${attempt.attempt_ref}`);
+  enqueue_notice(db, attempt, "rejected", "交易所拒绝，账户可用保证金或可减数量不足。", now);
+}
+
 // The sender invokes this inside its own write transaction, after entering the sending lifecycle.
 export function record_submission_result(db: DatabaseSync, attempt_ref: string, result: SubmissionResult, now: number): void {
   const row = db.prepare(`${attempts} ${attempt_source} WHERE a.id=? AND a.sent_at<=? AND ${reconcilable_attempt}`).get(attempt_ref, now);
   if (!row) return;
   const attempt = attempt_row.parse(row);
+  if (result.kind === "rejected") return record_submission_rejection(db, attempt, result, now);
   if (result.kind !== "accepted") {
     const receipt_id = record_submission_receipt(db, attempt, result, now);
     mark_submission_unknown(db, attempt, receipt_id);

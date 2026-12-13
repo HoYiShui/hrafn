@@ -82,6 +82,13 @@ export const submission_reply = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("accepted"), order_id: id, duplicate: z.boolean() }),
 ]);
 
+export const submission_capacity_error_body = z.strictObject({});
+export const submission_rejection = z.strictObject({
+  kind: z.literal("rejected"), reason: z.literal("insufficient_account_capacity"), http_status: z.literal(422),
+});
+export const submission_result = z.union([submission_reply, submission_rejection, z.strictObject({ kind: z.literal("unknown") })]);
+export type SubmissionResult = z.infer<typeof submission_result>;
+
 export const history = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("unknown"), observed_at_ms: timestamp }),
   z.strictObject({

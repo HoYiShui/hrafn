@@ -7,7 +7,9 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests } from "../scenarios/core-fixture.js";
-import { create_reader_for_tests, create_simulator_for_tests, type Submission } from "../scenarios/simulator/fixture.js";
+import { reconciliation_operations } from "../../src/trading/reconciliation.js";
+import { run_transaction } from "../../src/store/db-connection.js";
+import { create_reader_for_tests, create_sender_for_tests, create_simulator_for_tests, type Submission } from "../scenarios/simulator/fixture.js";
 import { order_ref, submission } from "../scenarios/simulator/protocol.js";
 
 const entry = "src/bootstrap/role-process.ts";
@@ -111,8 +113,8 @@ async function start_fixture_for_tests(t: TestContext, fault: Submission["fault"
     return draft.approve.args.item_refs[0];
   }
 
-  return { app, simulator, reader: create_reader_for_tests(read_access), launch_core, start_core, start_reconciler,
-    open_session, approve_order, confirm };
+  return { app, simulator, reader: create_reader_for_tests(read_access), sender: create_sender_for_tests(send_access),
+    launch_core, start_core, start_reconciler, open_session, approve_order, confirm };
 }
 
 type Session = Awaited<ReturnType<Awaited<ReturnType<typeof start_fixture_for_tests>>["open_session"]>>;
@@ -387,4 +389,51 @@ test("a committed dispatch cannot send after its proportion observation expires 
   await stop_role_for_tests(reconciler);
   assert.deepEqual(get_attempt_for_tests(db, session, item), attempt);
   assert.deepEqual(await f.simulator.inspect(), empty_ledger);
+});
+
+test("a real capacity rejection settles the original attempt while a reconciler holds an unknown result", { timeout: 30_000 }, async t => {
+  const f = await start_fixture_for_tests(t, "normal");
+  const core = await f.start_core("dispatch");
+  const session = await f.open_session();
+  const item = await f.approve_order(session);
+  const point = await wait_for_cut_for_tests(core);
+  assert.equal(point.kind, "dispatch");
+  using db = new DatabaseSync(f.app.db, { timeout: 500 });
+  const attempt = get_attempt_for_tests(db, session, item);
+  const competing_order = await f.sender.submit_order({ ...point.request, client_order_id: `synthetic-${randomUUID()}`, quantity: "1" });
+  assert.equal(competing_order.kind, "accepted");
+
+  const owner = randomUUID();
+  const txn = <T>(apply: () => T) => run_transaction(db, "write", 1, undefined, apply);
+  const claim = txn(() => reconciliation_operations.claim_reconciliation.run(db, { owner, now: Date.now() }));
+  assert.equal(claim?.attempt_ref, attempt.id);
+  const ref = order_ref.parse({ account_id: point.request.account_id, client_order_id: point.request.client_order_id });
+  const history = await f.reader.get_history(ref);
+  assert.equal(history.kind, "unknown");
+
+  writeFileSync(core.resume, "", { flag: "wx" });
+  const settled = await wait_for_evidence("core received the capacity rejection", () => get_attempt_state_for_tests(db, attempt.id),
+    row => row.status !== "running");
+  const ledger = await f.simulator.inspect();
+  assert.equal(ledger.receipts.length, 2);
+  assert.deepEqual(ledger.receipts[1]?.request, point.request);
+  assert.equal(ledger.orders.length, 1);
+  assert.equal(ledger.orders[0]?.order_id, competing_order.order_id);
+  assert.equal(settled.status, "failed");
+  assert.equal(settled.reconciliation_outcome, "failed");
+  assert.deepEqual(get_reconciliation_for_tests(db, attempt.id), { status: "succeeded", claim_generation: claim.generation, error_json: null });
+  txn(() => reconciliation_operations.apply_reconciliation.run(db, { owner, now: Date.now(),
+    attempt_ref: attempt.id, generation: claim.generation, history }));
+  assert.deepEqual(get_attempt_state_for_tests(db, attempt.id), settled);
+  assert.equal(db.prepare("SELECT status FROM proposal_items WHERE id=?").get(item)?.status, "failed");
+  const receipt = db.prepare(`SELECT r.content_json FROM context_records r JOIN order_attempts a ON a.receipt_record_id=r.id
+    WHERE a.id=?`).get(attempt.id);
+  assert.deepEqual(JSON.parse(z.string().parse(receipt?.content_json)),
+    { kind: "rejected", reason: "insufficient_account_capacity", http_status: 422 });
+  const notices = db.prepare("SELECT content_json FROM outbox_messages WHERE dedupe_key=?").all(`reconcile_order:${attempt.id}:rejected`);
+  assert.equal(notices.length, 1);
+  assert.match(z.string().parse(notices[0]?.content_json), /保证金|可减数量/);
+  assert.deepEqual(db.prepare("SELECT id FROM orders UNION ALL SELECT id FROM fills").all(), []);
+  await stop_role_for_tests(core);
+  assert.deepEqual(await f.simulator.inspect(), ledger);
 });
