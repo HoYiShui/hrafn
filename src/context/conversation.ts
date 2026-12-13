@@ -178,9 +178,9 @@ function are_session_contexts_current(db: DatabaseSync, session: string, active:
     JOIN conversation_scopes c ON c.id=a.scope_id AND c.kind='session' AND c.session_id=?
     JOIN inbox_events e ON ${prior_user_discussion}
     WHERE a.id=? AND e.id=? AND e.semantic_status IN (?,?)`);
-  const pending = contexts.map(snapshot => ({ active, snapshot, batch }));
+  const pending = contexts.map(snapshot => ({ active, snapshot }));
   const checked_replies = new Set<string>();
-  for (const { active, snapshot, batch } of pending) {
+  for (const { active, snapshot } of pending) {
     if (typeof snapshot === "object" && snapshot !== null && "history_query" in snapshot
       && (!("input_ref" in snapshot) || snapshot.input_ref !== active)) return false;
     if (!is_session_history_snapshot_current(db, session, snapshot, get_readable_record, batch)) return false;
@@ -204,13 +204,13 @@ function are_session_contexts_current(db: DatabaseSync, session: string, active:
       if (!readable_discussion.get(session, active, clarification_ref, "needs_clarification", "resolved")) return false;
       if (clarification_question.safeParse(JSON.parse(clarification_json)).success) quoted.push(clarification_ref);
     }
-    // Validate each quoted reply against the input that produced it.
+    // Each quoted reply uses its own input. Cancellation receipts stay bound to the outer batch.
     for (const input_ref of quoted) {
       if (checked_replies.has(input_ref)) continue;
       checked_replies.add(input_ref);
       const previous = get_reply_request(db, input_ref);
       if (previous?.session_id !== session) return false;
-      pending.push(...get_model_contexts(previous.request_json).map(snapshot => ({ active: input_ref, snapshot, batch: undefined })));
+      pending.push(...get_model_contexts(previous.request_json).map(snapshot => ({ active: input_ref, snapshot })));
     }
   }
   return true;

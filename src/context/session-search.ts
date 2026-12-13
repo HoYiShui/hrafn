@@ -175,6 +175,5 @@ export function is_session_history_snapshot_current(db: DatabaseSync, session: s
   const saved = session_history_snapshot.safeParse(snapshot);
   if (!saved.success) return false;
   const { input_ref, history_query } = saved.data;
-  return JSON.stringify(get_session_history_result(db, session, input_ref, history_query, read_record,
-    batch?.input_ref === input_ref ? batch : undefined)) === JSON.stringify(snapshot);
+  return JSON.stringify(get_session_history_result(db, session, input_ref, history_query, read_record, batch)) === JSON.stringify(snapshot);
 }

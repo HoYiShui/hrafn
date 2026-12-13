@@ -154,15 +154,27 @@ function read_revision_for_tests(receipt: ReturnType<typeof operations.commit_se
   return watch.revision;
 }
 
-function prepare_watch_cancellations_for_tests(t: TestContext) {
+const prior_watch_reply = "Both observations are active.";
+
+function prepare_watch_cancellations_for_tests(t: TestContext, prior_reply?: string) {
   const app = setup_sampling_for_tests(t);
   const second_ref = app.register("Review another observation", start - 2_000);
-  const input_ref = app.send("List and cancel both observations");
+  const list_input_ref = app.send(prior_reply ? "List my active observations" : "List and cancel both observations");
   const claim = app.claim();
   const read = app.reply(claim, { ...list, input: { status: "active", limit: 2 } });
-  const listed = [app.watch_ref, second_ref].map(watch_ref => ({ watch_ref, revision: read_revision_for_tests(read.commit(), watch_ref) }));
+  const receipt = read.commit();
+  const listed = [app.watch_ref, second_ref].map(watch_ref => ({ watch_ref, revision: read_revision_for_tests(receipt, watch_ref) }));
   assert.deepEqual(listed.map(row => row.revision), [2, 2]);
   assert.equal(read.complete(), "completed");
+  let input_ref = list_input_ref;
+  if (prior_reply) {
+    const reply = app.reply(claim, text(prior_reply));
+    assert.match(reply.request_json, /"tool_use_id":"watch-list"/u);
+    assert.equal(reply.commit().outcome.kind, "accepted");
+    assert.equal(reply.complete(), "completed");
+    assert.equal(app.result(list_input_ref)?.text, prior_reply);
+    input_ref = app.send("Cancel both observations from your previous reply");
+  }
   function cancel_for_tests(index: number, id: string, reason = "User requested cancellation") {
     const watch = listed[index];
     assert.ok(watch);
@@ -170,7 +182,7 @@ function prepare_watch_cancellations_for_tests(t: TestContext) {
       expected_revision: watch.revision, reason } };
   }
   const states = () => listed.map(({ watch_ref }) => ({ ...app.db.prepare("SELECT status,revision FROM watches WHERE id=?").get(watch_ref) }));
-  return { ...app, owner: claim, read, input_ref, second_ref, cancel: cancel_for_tests, states };
+  return { ...app, owner: claim, read, input_ref, list_input_ref, second_ref, cancel: cancel_for_tests, states };
 }
 
 for (const reclaim of [false, true]) {
@@ -205,33 +217,84 @@ for (const reclaim of [false, true]) {
   });
 }
 
-test("Session Watch batch still rejects a fresh call after an external list change", t => {
-  const app = prepare_watch_cancellations_for_tests(t);
-  const batch = app.batch(app.owner, [app.cancel(0, "first-cancel"), app.cancel(1, "second-cancel")]);
-  batch.register(0);
-  assert.equal(batch.commit(0).outcome.kind, "accepted");
-  batch.register(1);
-  app.register("Externally added observation", start - 500);
-  assert.deepEqual(batch.commit(1).outcome, { kind: "rejected", reason: "item_not_applicable" });
-  assert.deepEqual(app.states(), [{ status: "cancelled", revision: 3 }, { status: "active", revision: 2 }]);
-  assert.equal(batch.complete(), "completed");
-  assert.doesNotMatch(app.reply(app.owner, text("The list changed.")).request_json, /first-cancel|second-cancel|watch-list/u);
-});
+function read_watch_request_for_tests(request_json: string) {
+  const { messages } = z.object({ messages: z.array(z.object({ content: z.unknown() })) }).parse(JSON.parse(request_json));
+  const { context } = z.object({ context: watch_list.extend({ history: z.array(z.object({ input_ref: z.uuid(), reply: z.string().nullable() })) }) })
+    .parse(JSON.parse(z.string().parse(messages[0]?.content)));
+  return { messages, context };
+}
 
-test("Session Watch batch refuses remaining cancellation and receipts after Telegram access is revoked", t => {
-  const app = prepare_watch_cancellations_for_tests(t);
-  const batch = app.batch(app.owner, [app.cancel(0, "first-cancel"), app.cancel(1, "second-cancel")]);
-  batch.register(0);
-  assert.equal(batch.commit(0).outcome.kind, "accepted");
-  batch.register(1);
-  const owner = app.reclaim(app.owner);
-  const revoked = app.access(owner, ["43"]);
-  assert.equal(revoked.allowed, false);
-  assert.deepEqual(revoked.receipts, []);
-  assert.equal(app.access(owner).allowed, false);
-  assert.throws(() => batch.commit(1, owner), /revoked/i);
-  assert.deepEqual(app.states(), [{ status: "cancelled", revision: 3 }, { status: "active", revision: 2 }]);
-});
+for (const reclaim of [false, true]) {
+  test(`Session Watch batch from a prior reply keeps both cancellations ${reclaim ? "after reclaim" : "on continuation"}`, t => {
+    const app = prepare_watch_cancellations_for_tests(t, prior_watch_reply);
+    const batch = app.batch(app.owner, [app.cancel(0, "first-cancel"), app.cancel(1, "second-cancel")]);
+    const initial = read_watch_request_for_tests(batch.request_json);
+    assert.deepEqual(initial.context.history, [{ input_ref: app.list_input_ref, reply: prior_watch_reply }]);
+    assert.equal(initial.messages.length, 1);
+    batch.register(0);
+    const first = batch.commit(0);
+    assert.equal(first.outcome.kind, "accepted");
+    batch.register(1);
+    const owner = reclaim ? app.reclaim(app.owner) : app.owner;
+    if (reclaim) {
+      const access = app.access(owner);
+      t.diagnostic(JSON.stringify({ allow_resume: access.allowed, recovered_receipts: access.receipts.length, watches: app.states() }));
+      assert.equal(access.allowed, true);
+      assert.deepEqual(access.receipts, [first]);
+      assert.equal(app.prepare(owner).kind, "tools");
+    }
+    const second = batch.commit(1, owner);
+    t.diagnostic(JSON.stringify({ first: first.outcome.kind, second: second.outcome, watches: app.states() }));
+    assert.equal(second.outcome.kind, "accepted");
+    assert.deepEqual(app.states(), [{ status: "cancelled", revision: 3 }, { status: "cancelled", revision: 3 }]);
+    assert.equal(batch.complete(owner), "completed");
+
+    const finish = app.reply(owner, text("Both observations were cancelled."));
+    const { messages, context } = read_watch_request_for_tests(finish.request_json);
+    assert.deepEqual(context.history, [{ input_ref: app.list_input_ref, reply: null }]);
+    assert.deepEqual(context.watches.map(({ status, revision }) => ({ status, revision })), app.states());
+    const results = z.array(z.object({ type: z.literal("tool_result"), tool_use_id: z.string(), content: z.string() }))
+      .parse(messages[2]?.content);
+    assert.deepEqual(results.map(result => [result.tool_use_id, JSON.parse(result.content)]),
+      [["first-cancel", first.outcome.value], ["second-cancel", second.outcome.value]]);
+    assert.equal(messages.length, 3);
+    assert.equal(finish.commit().outcome.kind, "accepted");
+    assert.equal(finish.complete(), "completed");
+    assert.equal(app.result(app.input_ref)?.text, "Both observations were cancelled.");
+  });
+}
+
+for (const prior_reply of [undefined, prior_watch_reply]) {
+  const origin = prior_reply ? " from a prior reply" : "";
+  test(`Session Watch batch${origin} still rejects a fresh call after an external list change`, t => {
+    const app = prepare_watch_cancellations_for_tests(t, prior_reply);
+    const batch = app.batch(app.owner, [app.cancel(0, "first-cancel"), app.cancel(1, "second-cancel")]);
+    batch.register(0);
+    assert.equal(batch.commit(0).outcome.kind, "accepted");
+    batch.register(1);
+    app.register("Externally added observation", start - 500);
+    assert.deepEqual(batch.commit(1).outcome, { kind: "rejected", reason: "item_not_applicable" });
+    assert.deepEqual(app.states(), [{ status: "cancelled", revision: 3 }, { status: "active", revision: 2 }]);
+    assert.equal(batch.complete(), "completed");
+    const next = app.reply(app.owner, text("The list changed."));
+    assert.doesNotMatch(next.request_json, /first-cancel|second-cancel|watch-list|Both observations are active/u);
+  });
+
+  test(`Session Watch batch${origin} refuses remaining cancellation and receipts after Telegram access is revoked`, t => {
+    const app = prepare_watch_cancellations_for_tests(t, prior_reply);
+    const batch = app.batch(app.owner, [app.cancel(0, "first-cancel"), app.cancel(1, "second-cancel")]);
+    batch.register(0);
+    assert.equal(batch.commit(0).outcome.kind, "accepted");
+    batch.register(1);
+    const owner = app.reclaim(app.owner);
+    const revoked = app.access(owner, ["43"]);
+    assert.equal(revoked.allowed, false);
+    assert.deepEqual(revoked.receipts, []);
+    assert.equal(app.access(owner).allowed, false);
+    assert.throws(() => batch.commit(1, owner), /revoked/i);
+    assert.deepEqual(app.states(), [{ status: "cancelled", revision: 3 }, { status: "active", revision: 2 }]);
+  });
+}
 
 test("Session Watch batch keeps exact retries idempotent and refuses an old revision for the same Watch", t => {
   const app = prepare_watch_cancellations_for_tests(t);
