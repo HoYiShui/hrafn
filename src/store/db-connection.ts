@@ -1,13 +1,11 @@
-import { readFileSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { setTimeout } from "node:timers/promises";
 import { cancelled, DatabaseError, describe_failure } from "./db-protocol.js";
+import { identify_schema, read_schema_sql, schema_version, upgrade_market_schema } from "./schema-catalog.js";
 
 export type TransactionMode = "read" | "write";
 
-const SCHEMA_VERSION = 1;
 const SQLITE_BUSY = 5;
-const CATALOG = "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name";
 
 function is_busy(error: unknown): boolean {
   const failure = describe_failure(error);
@@ -51,38 +49,22 @@ function rollback(db: DatabaseSync): void {
 }
 
 function initialize_schema(db: DatabaseSync, schema: string): void {
-  const version = db.prepare("PRAGMA user_version").get()?.user_version;
-  const application_id = db.prepare("PRAGMA application_id").get()?.application_id;
-  if (application_id !== 0 || (version !== 0 && version !== SCHEMA_VERSION)) {
-    throw new DatabaseError({ kind: "schema", message: `Unsupported SQLite schema version or application (version ${version})` });
+  const catalog = identify_schema(db, schema);
+  switch (catalog.kind) {
+    case "empty":
+      db.exec(schema);
+      if (db.prepare("PRAGMA user_version").get()?.user_version === schema_version) return;
+      throw new DatabaseError({ kind: "schema", message: "Initial SQLite schema did not set the expected version" });
+    case "current":
+      return;
+    case "pre_market":
+      upgrade_market_schema(db, catalog.trigger_sql);
+      return;
+    case "unsupported":
+      throw new DatabaseError({ kind: "schema", message: `Unsupported SQLite schema version or application (version ${catalog.version})` });
+    case "unrecognized":
+      throw new DatabaseError({ kind: "schema", message: `Unrecognized SQLite schema (version ${catalog.version})` });
   }
-
-  const catalog = db.prepare(CATALOG).all();
-  if (version === 0 && catalog.length === 0) {
-    db.exec(schema);
-    if (db.prepare("PRAGMA user_version").get()?.user_version === SCHEMA_VERSION) return;
-    throw new DatabaseError({ kind: "schema", message: "Initial SQLite schema did not set the expected version" });
-  }
-
-  if (version === SCHEMA_VERSION) {
-    using reference = new DatabaseSync(":memory:");
-    reference.exec(schema);
-    const objects = catalog.filter(({ name }) => !String(name).startsWith("sqlite_stat"));
-    const expected = reference.prepare(CATALOG).all();
-    if (JSON.stringify(objects) === JSON.stringify(expected)) return;
-    // The v1 market upgrade changes one trigger. Require the complete previous catalog before replacing it.
-    const trigger = expected.find(row => row.type === "trigger" && row.name === "tools_general_capabilities");
-    if (typeof trigger?.sql === "string") {
-      const previous_sql = trigger.sql.replace(",\n      'get_candles','get_market_snapshot'", "");
-      const previous = expected.map(row => row === trigger ? { ...row, sql: previous_sql } : row);
-      if (JSON.stringify(objects) === JSON.stringify(previous)) {
-        db.exec("DROP TRIGGER tools_general_capabilities");
-        db.exec(trigger.sql);
-        return;
-      }
-    }
-  }
-  throw new DatabaseError({ kind: "schema", message: `Unrecognized SQLite schema (version ${version})` });
 }
 
 export function get_database_info(db: DatabaseSync) {
@@ -100,7 +82,7 @@ export function get_database_info(db: DatabaseSync) {
 
 export async function initialize_connection(db: DatabaseSync, busy_timeout_ms: number, schema_sql?: string): Promise<void> {
   try {
-    const script = schema_sql ?? readFileSync(new URL("./schema.sql", import.meta.url), "utf8");
+    const script = schema_sql ?? read_schema_sql();
     const schema = extract_schema_body(script);
     db.exec(`PRAGMA busy_timeout = ${busy_timeout_ms};
       PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;`);

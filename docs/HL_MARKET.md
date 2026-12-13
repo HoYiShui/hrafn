@@ -16,4 +16,4 @@
 
 ## SQLite 兼容性
 
-运行时首次写入打开已知的旧 v1 库时，会在事务中更新 General 工具权限触发器。CLI `inspect` 可以读取旧库快照。当前 `ops/sqlite-recovery.ts` 校验完整目录，旧目录的库或备份会收到 `unsupported_database`。升级后生成的备份使用当前目录。
+运行时打开已知的旧 v1 库时，会在事务中更新 General 工具权限触发器。CLI `inspect` 可以读取旧库快照。`ops/sqlite-recovery.ts restore` 核对旧备份的完整 SQLite 目录，在暂存副本中升级触发器，验证已确认的输入 ID 后再发布恢复文件。源备份保持原样。

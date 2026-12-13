@@ -12,6 +12,7 @@ import { general_request, tool_receipt } from "../../src/contracts/general.js";
 import { candles_result, market_snapshot_result, parse_market_result } from "../../src/contracts/market.js";
 import { initialize_connection } from "../../src/store/db-connection.js";
 import { create_fact_sources } from "../../src/tool_runtime/facts.js";
+import { create_model_for_tests } from "../db/model-fixtures.js";
 import { create_core_fixture_for_tests } from "../scenarios/core-fixture.js";
 
 const signal = new AbortController().signal;
@@ -273,10 +274,29 @@ test("an existing v1 database upgrades its General capability trigger without re
   const match = /,\n\s*'get_candles','get_market_snapshot'/;
   assert.match(schema, match);
   const fixture = await create_core_fixture_for_tests(t);
+  const insert_legacy_tool_call = `INSERT INTO tool_calls
+    (id,step_id,model_call_id,input_id,host_call_id,tool_name,args_digest,args_json,status,claim_generation,schema_version,created_at)
+    VALUES (?,'step-legacy-run',?,?,?,?,'synthetic-digest','{}','running',1,1,0)`;
   {
     using db = new DatabaseSync(fixture.db);
     await initialize_connection(db, 1000, schema.replace(match, ""));
     db.prepare("INSERT INTO conversation_scopes(id,kind,created_at) VALUES(?,'general',?)").run("legacy", cut);
+    db.exec(`INSERT INTO agent_runs (id,scope_id,status,claim_generation,lease_owner,lease_expires_at,created_at,started_at)
+      VALUES ('legacy-run','legacy','running',1,'synthetic-worker',100,0,0);
+      INSERT INTO agent_steps (id,run_id,step_index,kind,status,tool_call_refs_json,schema_version,created_at)
+      VALUES ('step-legacy-run','legacy-run',0,'tool','running','{}',1,0);
+      INSERT INTO checkpoints (id,run_id,step_id,sequence,schema_version,state_json,created_at)
+      VALUES ('checkpoint-legacy-run','legacy-run','step-legacy-run',1,1,'{}',0);
+      INSERT INTO inbox_events
+        (id,scope_id,source,source_event_id,kind,seq,payload_json,principal_json,schema_version,received_at,semantic_status)
+      VALUES ('legacy-input','legacy','synthetic-source','synthetic-message','user_message',1,'{}','{}',1,0,'pending');
+      UPDATE inbox_events SET run_id='legacy-run',incorporated_at=1,incorporated_checkpoint_id='checkpoint-legacy-run'
+      WHERE id='legacy-input';`);
+    create_model_for_tests(db, "legacy-run", "legacy-input");
+    const call = db.prepare(insert_legacy_tool_call);
+    call.run("saved-health", "model-legacy-run", "legacy-input", "saved-health", "get_health_status");
+    assert.throws(() => call.run("old-market", "model-legacy-run", "legacy-input", "old-market", "get_candles"),
+      /General has no trading tool capability/);
   }
   const directory = dirname(fixture.db);
   const before = { names: readdirSync(directory), bytes: readFileSync(fixture.db),
@@ -292,6 +312,23 @@ test("an existing v1 database upgrades its General capability trigger without re
     const trigger = db.prepare("SELECT sql FROM sqlite_schema WHERE name='tools_general_capabilities'").get();
     assert.match(String(trigger?.sql), match);
     assert.equal(db.prepare("SELECT created_at FROM conversation_scopes WHERE id='legacy'").get()?.created_at, cut);
+    assert.equal(db.prepare("SELECT tool_name FROM tool_calls WHERE id='saved-health'").get()?.tool_name, "get_health_status");
+    if (attempt === 0) {
+      const call = db.prepare(insert_legacy_tool_call);
+      for (const tool of ["get_account_facts", "get_health_status", "enqueue_message", "record_general_input_processing",
+        "get_candles", "get_market_snapshot"]) {
+        call.run(tool, "model-legacy-run", "legacy-input", tool, tool);
+      }
+      assert.throws(() => call.run("new-order", "model-legacy-run", "legacy-input", "new-order", "create_proposal"),
+        /General has no trading tool capability/);
+      db.exec(`UPDATE tool_calls SET status='succeeded',finished_at=1,result_json='{}' WHERE step_id='step-legacy-run';
+        UPDATE inbox_events SET semantic_status='processed',processed_at=2,processing_json='{}' WHERE id='legacy-input'`);
+      create_model_for_tests(db, "legacy-run", null, "model-null-input");
+      for (const tool of ["enqueue_message", "record_general_input_processing"]) {
+        assert.throws(() => call.run(`${tool}-null`, "model-null-input", null, `${tool}-null`, tool),
+          /General completion or message requires active input/);
+      }
+    }
   }
   const backup = join(directory, "backup.sqlite");
   const restore_dir = join(directory, "restore");

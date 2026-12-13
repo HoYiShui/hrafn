@@ -5,15 +5,15 @@ import {
 import { basename, dirname, join, resolve } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
+// @ts-expect-error The standalone recovery command runs through Node's native TypeScript loader.
+import { identify_schema, upgrade_market_schema } from "../src/store/schema-catalog.ts";
 
 const usage = `Usage:
   backup --db PATH --output PATH
   restore --backup PATH --confirmed-ids PATH --output PATH
   export --db PATH --output PATH
 `;
-const schema_version = 1;
 const sqlite_sidecars = ["-journal", "-wal", "-shm"];
-const catalog_query = "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name";
 
 type FailureCode =
   | "invalid_arguments" | "unsafe_path" | "destination_exists" | "unsupported_database"
@@ -73,17 +73,10 @@ export function check_destination(path: string): void {
   }
 }
 
-function check_schema(db: DatabaseSync): void {
-  if (db.prepare("PRAGMA main.user_version").get()?.user_version !== schema_version ||
-      db.prepare("PRAGMA main.application_id").get()?.application_id !== 0) {
-    throw new RecoveryFailure("unsupported_database");
-  }
-  using reference = new DatabaseSync(":memory:");
-  reference.exec(readFileSync(new URL("../src/store/schema.sql", import.meta.url), "utf8"));
-  const objects = db.prepare(catalog_query).all().filter(({ name }) => !String(name).startsWith("sqlite_stat"));
-  if (JSON.stringify(objects) !== JSON.stringify(reference.prepare(catalog_query).all())) {
-    throw new RecoveryFailure("unsupported_database");
-  }
+function check_schema(db: DatabaseSync, allow_pre_market: boolean) {
+  const schema = identify_schema(db);
+  if (schema.kind === "current" || (allow_pre_market && schema.kind === "pre_market")) return schema;
+  throw new RecoveryFailure("unsupported_database");
 }
 
 function check_integrity(db: DatabaseSync): void {
@@ -96,11 +89,11 @@ function check_integrity(db: DatabaseSync): void {
   }
 }
 
-function open_database_for_read(path: string): DatabaseSync {
+function open_database_for_read(path: string, allow_pre_market: boolean): DatabaseSync {
   const db = new DatabaseSync(path, { readOnly: true, timeout: 1000 });
   try {
     db.exec("PRAGMA trusted_schema = OFF; BEGIN");
-    check_schema(db);
+    check_schema(db, allow_pre_market);
     return db;
   } catch (error) {
     db.close();
@@ -153,7 +146,7 @@ export function publish_private_file(staged: string, destination: string): void 
 
 type SnapshotSource = { kind: "live" | "standalone"; path: string };
 
-async function stage_snapshot(source: SnapshotSource, staged: string): Promise<number> {
+async function stage_snapshot(source: SnapshotSource, staged: string, allow_pre_market = false): Promise<number> {
   check_private_file(source.path, true);
   if (source.kind === "standalone") {
     check_standalone_database(source.path);
@@ -161,11 +154,11 @@ async function stage_snapshot(source: SnapshotSource, staged: string): Promise<n
     for (const suffix of sqlite_sidecars) check_private_file(source.path + suffix, false);
   }
   closeSync(openSync(staged, "wx", 0o600));
-  using db = open_database_for_read(source.path);
+  using db = open_database_for_read(source.path, allow_pre_market);
   return await backup(db, staged);
 }
 
-export function open_validated_snapshot(staged: string): DatabaseSync {
+export function open_validated_snapshot(staged: string, upgrade_pre_market = false): DatabaseSync {
   // SQLite's read-only connection skips CHECK constraint violations during integrity_check.
   const db = new DatabaseSync(staged);
   try {
@@ -173,8 +166,13 @@ export function open_validated_snapshot(staged: string): DatabaseSync {
     if (db.prepare("PRAGMA main.journal_mode = DELETE").get()?.journal_mode !== "delete") {
       throw new RecoveryFailure("not_standalone");
     }
-    check_schema(db);
+    const schema = check_schema(db, upgrade_pre_market);
     check_integrity(db);
+    if (schema.kind === "pre_market") {
+      db.exec("BEGIN IMMEDIATE");
+      upgrade_market_schema(db, schema.trigger_sql);
+      db.exec("COMMIT");
+    }
     return db;
   } catch (error) {
     db.close();
@@ -192,9 +190,10 @@ async function copy_database(copy: DatabaseCopy) {
   if (copy.kind === "restore" && dirname(source) === dirname(destination)) throw new RecoveryFailure("unsafe_path");
   using temporary = mkdtempDisposableSync(join(dirname(destination), ".hrafn-recovery-"));
   const staged = join(temporary.path, "snapshot.sqlite");
-  const pages = await stage_snapshot({ kind: copy.kind === "backup" ? "live" : "standalone", path: source }, staged);
+  const restoring = copy.kind === "restore";
+  const pages = await stage_snapshot({ kind: restoring ? "standalone" : "live", path: source }, staged, restoring);
   {
-    using db = open_validated_snapshot(staged);
+    using db = open_validated_snapshot(staged, restoring);
     if (copy.kind === "restore") verify_confirmed_ids(db, copy.confirmed_ids);
   }
   check_standalone_database(staged);
