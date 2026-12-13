@@ -1,3 +1,4 @@
+import { testnet_grant } from "../contracts/hl-testnet.js";
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
@@ -22,7 +23,8 @@ const channels = z.strictObject({ api_enabled: z.boolean(), core_instance: z.uui
   telegram: z.strictObject({ source: z.string(), users: z.array(telegram_user_id), chats: z.array(z.string()) }).nullable() });
 const access_request = channels.extend({ work: session_work });
 const invocation = channels.extend({ request: session_request });
-const commit_request = invocation.extend({ simulate: z.boolean().optional(), market_result: public_market_result.optional() });
+const commit_request = invocation.extend({ simulate: z.boolean().optional(), market_result: public_market_result.optional(),
+  testnet: testnet_grant.optional() });
 type Work = z.infer<typeof session_work>;
 type Receipt = z.infer<typeof session_receipt>;
 type Invocation = z.infer<typeof invocation>;
@@ -285,7 +287,7 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
     const value = !completion_blocked && !stale && !approval_blocked && row?.semantic_status === "pending"
       ? tool_name === "get_proposal_view" || tool_name === "create_proposal" || tool_name === "replace_proposal_items"
         || tool_name === "record_order_confirmation"
-        ? apply_order_tool(db, { ...origin, input: { ...origin.input, simulate: args.simulate === true } }, request,
+        ? apply_order_tool(db, { ...origin, input: { ...origin.input, simulate: args.simulate === true, testnet: args.testnet } }, request,
           { claim, model_call_ref, snapshot, finish: finish_order_input })
         : is_market_tool(tool_name) ? parse_market_result(market_tool.parse(request), args.market_result)
           : apply_session_tool(db, origin, request)

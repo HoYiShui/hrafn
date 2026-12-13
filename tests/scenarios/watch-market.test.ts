@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
-import { once } from "node:events";
-import { createServer, type ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
@@ -11,56 +9,13 @@ import { candle_interval_ms } from "../../src/contracts/market.js";
 import { market_watch_reply, market_watch_source } from "../../src/contracts/watch.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id, user_id } from "./telegram-fixture.js";
+import { silence, start_model_for_tests, tool } from "./watch-model-fixture.js";
 
-const model = "synthetic-market-watch";
 const hour = 3_600_000;
 const day = hour * 24;
-const request_schema = z.object({ messages: z.array(z.object({ content: z.unknown() })),
-  tools: z.array(z.object({ name: z.string() })) });
 const candle_request = z.strictObject({ type: z.literal("candleSnapshot"), req: z.strictObject({
   coin: z.literal("BTC"), interval: z.enum(["1h", "4h", "1d"]), startTime: z.int(), endTime: z.int(),
 }) });
-
-async function start_model_for_tests(t: TestContext) {
-  const requests: { body: z.infer<typeof request_schema>; response: ServerResponse }[] = [];
-  const errors: unknown[] = [];
-  const server = createServer(async (request, response) => {
-    try {
-      assert.equal(request.url, "/v1/messages");
-      const chunks: Buffer[] = [];
-      for await (const chunk of request) chunks.push(chunk);
-      requests.push({ body: request_schema.parse(JSON.parse(Buffer.concat(chunks).toString())), response });
-    } catch (error) {
-      errors.push(error);
-      response.destroy();
-    }
-  });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
-  t.after(async () => {
-    const closed = new Promise<void>(resolve => server.close(() => resolve()));
-    server.closeAllConnections();
-    await closed;
-    assert.deepEqual(errors, []);
-  });
-  return { requests, env: { ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}`, ANTHROPIC_API_KEY: randomUUID(), LLM_MODEL: model,
-    LLM_TIMEOUT_MS: "12000" }, async next(index: number) {
-    await wait_for_for_tests(() => requests.length > index, 7000);
-    const request = requests[index];
-    assert.ok(request);
-    return { body: request.body, send(content: object[], stop_reason = "tool_use") {
-      request.response.setHeader("content-type", "application/json");
-      request.response.end(JSON.stringify({ id: randomUUID(), type: "message", role: "assistant", model,
-        content, stop_reason, usage: { input_tokens: 10, output_tokens: 8 } }));
-    } };
-  } };
-}
-
-const tool = (id: string, name: string, input: object) => ({ type: "tool_use", id, name, input });
-const silence = tool("silent", "record_input_processing", { kind: "done", basis: "No new setup",
-  outcome: { kind: "no_reply", reason: "no_action_required", explanation: "The close adds no new information." } });
 
 async function run_watch_dialogue_for_tests(t: TestContext, setting: "hyperliquid" | "hyperliquid-testnet" | undefined) {
   const enabled = setting === "hyperliquid";

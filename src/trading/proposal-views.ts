@@ -7,7 +7,8 @@ import type { OrderSelection } from "../contracts/order-proposals.js";
 const view_record = z.object({ view_ref: z.uuid(), proposal_ref: z.uuid(), revision: z.int().positive(), current: z.int(),
   display_json: z.string(), calculation_basis_json: z.string(), replacement_map_json: z.string() });
 const member = z.object({ item_ref: z.uuid(), kind: z.string(), status: z.string(), account_id: z.string().nullable(),
-  pinned_version_id: z.string().nullable(), intent_json: z.string(), approval_decision_id: z.string().nullable() });
+  pinned_version_id: z.string().nullable(), intent_json: z.string(), approval_decision_id: z.string().nullable(),
+  testnet_execution_json: z.string().nullable() });
 export type ProposalMember = z.infer<typeof member>;
 
 export function get_proposal_view(db: DatabaseSync, session_ref: string, view_ref: string) {
@@ -17,7 +18,8 @@ export function get_proposal_view(db: DatabaseSync, session_ref: string, view_re
     FROM proposal_views v WHERE v.id=? AND v.session_id=? AND v.sealed_at IS NOT NULL`).get(view_ref, session_ref));
   if (!row.success) return null;
   const { display_json, calculation_basis_json, replacement_map_json, current, ...identity } = row.data;
-  const items = db.prepare(`SELECT i.id item_ref,i.kind,i.status,i.account_id,i.pinned_version_id,i.intent_json,i.approval_decision_id
+  const items = db.prepare(`SELECT i.id item_ref,i.kind,i.status,i.account_id,i.pinned_version_id,i.intent_json,i.approval_decision_id,
+    CASE WHEN i.execution_json->>'network'='TESTNET' THEN i.execution_json END testnet_execution_json
     FROM proposal_view_items m JOIN proposal_items i ON i.id=m.item_id WHERE m.view_id=? ORDER BY m.ordinal`)
     .all(view_ref).map(row => member.parse(row));
   return { ...identity, current: current === 1, display: JSON.parse(display_json), calculation_basis: JSON.parse(calculation_basis_json),
@@ -48,7 +50,8 @@ export function read_proposal_view(db: DatabaseSync, session_ref: string, view_r
     WHERE s.id=? AND s.status='active' AND t.status<>'archived'`).get(session_ref)) return null;
   return { ...view.display, proposal_ref: view.proposal_ref, view_ref, revision: view.revision, current: view.current,
     calculation_basis: view.calculation_basis, replacement_map: view.replacement_map,
-    items: view.items.map(item => ({ item_ref: item.item_ref, kind: item.kind, intent: JSON.parse(item.intent_json), status: item.status })) };
+    items: view.items.map(item => ({ item_ref: item.item_ref, kind: item.kind, intent: JSON.parse(item.intent_json), status: item.status,
+      ...(item.testnet_execution_json && { execution: JSON.parse(item.testnet_execution_json) }) })) };
 }
 
 export function seal_proposal_view(db: DatabaseSync, input: SessionInput, proposal_ref: string, view_ref: string,

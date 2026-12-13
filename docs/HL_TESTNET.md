@@ -1,0 +1,67 @@
+# Hyperliquid Testnet 执行与核对
+
+17B 沿用 Session 的账户绑定、封存展示和逐项确认。Testnet 的写入和核对默认关闭。17A 主网市场分析有独立配置。
+
+支持默认 perpetual DEX 的绝对数量 GTC 限价增仓、reduce-only 减仓，以及对原 Session 已核实单笔挂单的另行批准撤单。减仓须与测试网仓位反向，且不得超过可减数量。保护组只支持起始仓位为零的增仓。
+
+## 启用条件
+
+- 通过既有 `/v1/accounts/<account_ref>/read-authorization` 授予测试网账户读取权限，再在 Session 明确批准绑定。账户读取配置使用 `HRAFN_HL_READ_REF`、`HYPERLIQUID_ACCOUNT_ADDRESS` 和 `HYPERLIQUID_NETWORK=TESTNET`。
+- core 显式设置 `HRAFN_HL_TESTNET_EXECUTE=true` 和独立 `HRAFN_HL_TESTNET_GRANT`。授权 JSON 指定 `grant_ref`、`account_ref`、`account_address`、`signer_address`、`read_revision`、`starts_at_ms`、`expires_at_ms`、`market`、`max_order_usdc`、`max_total_usdc`、`max_actions` 和 `allow_cancel`。有效期上限为一小时。同账户同授权的总限额和次数按已登记的 Attempt 计算。金额是十进制字符串。
+- `HRAFN_HL_TESTNET_SIGNING_KEY` 仅传给启用执行的 core，必须对应授权中的独立签名代理。core 从 Testnet 核实代理、账户抵押、持仓、默认 DEX 精度和盘口。开仓检查按订单限价与盘口卖一的较大者计算名义金额，保守使用未冻结资金。另行批准撤单消耗一次授权动作。启用 Testnet 执行的 core 不能同时启用模拟发送。
+- 使用 Session 的正式提案和确认请求逐项选择。发送前在同一事务重验原展示、批准所选项、读授权版本和绑定，登记 `running` Attempt、签名 nonce 与核对待办。同一数据库内，同一 Testnet 签名代理跨账户共用 nonce 序列。签名过期时间受执行授权、签名代理有效期和事实新鲜度限制。时钟回拨使下一个 nonce 超出签名时间窗时，发送待办继续等待。登记后只发起一次请求。`response_lost` 保留到查询足以证明结果。
+
+## 核对与恢复
+
+core 退出后，单独启动 `mise exec -- pnpm start:reconciler`。核对需要数据库路径和 `HRAFN_HL_TESTNET_READ`。其 JSON 包含 `account_ref`、`account_address` 和当前 `read_revision`。Testnet reconciler 与 core 互斥，使用 `orderStatus` 和非聚合的 `userFillsByTime`，按原绑定、cloid、OID 和成交身份核对。某次查询暂时查不到订单时，已查实的订单仍可接收去重后的逐笔成交。证据冲突时保留既有事实，并记录人工核对原因。
+
+撤单发送前，core 按批准时的账户、Session、绑定、OID 和 cloid 核对单笔订单。展示时系统将累计成交量以十进制字符串写入撤单依据。批准绑定该值，系统不会用本机记录时间反推当时的成交量。旧展示缺少该值时仍可查阅，撤销尚未终结的订单需要重新展示并确认。目标状态和累计成交量与封存展示的依据一致时，core 执行原批准。查询失败、证据过期、目标身份不符、交易所状态时间回退或累计成交量低于已核实值时，保留待核实状态，发送次数为零。
+
+如果核实到目标仍可撤销，但已出现或继续部分成交，原撤单项以 `cancel_basis_changed` 结束。原展示的 `items[].execution.requires_confirmation` 为 `true`。重新展示该订单并取得新的逐项确认后，才能撤销当前余量。旧确认回执仍可查回。如果独立查询确认目标已终结，系统以 `target_already_terminal` 结束该撤单项，保留订单和成交证据，发送次数同样为零。
+
+已经发送的撤单须同时有本次提交的成功回执和独立查询中对应的 `canceled` 状态才能确认为成功。成交抢先、保证金取消等已查实的其他终态使本次撤单失败。丢失回执后查到 `canceled` 时，订单可标为已取消，本次撤单仍待复核。Testnet 的已取消快照缺少可确认的最终累计成交量，核对继续追踪逐笔成交。
+
+成交核对每轮最多查询一页，时间窗包含两端，最长 24 小时。满页时拆分时间窗，重启后接着已保存的进度查询。缺页时重查原区间。如果单个毫秒内仍然满页，时间分页无法证明完整性，`history_complete` 保持为 `false`。这类重查只读取成交记录，绝不重发订单。
+
+查单超时但先收到成交时，核对任务会把待确认的成交、翻页进度和证据版本一起保存。每个任务最多暂存 2,000 条候选成交。核实订单归属后，同一笔成交只入账一次。候选超过上限时，`history_complete` 保持为 `false`，保护状态保持为 `unknown`，并暂停发布保护失败通知。
+
+证据冲突会回滚本轮订单、成交入账和对应通知。核对任务把先前暂存和本轮新收到的尚未入账成交写入 `fill_conflict` 记录，供人工核对。即使冲突发生在订单归属校验阶段，成交证据也会保留。每个 Attempt 对每种人工核对原因只记录一次，最多产生一条人工核对通知。已记录 `insufficient_evidence` 的 Attempt 后续发现冲突时，仍记录 `conflict` 并冻结同一账户的新 Attempt 登记。冻结在重启后继续生效，也适用于旧版只在核对任务进度中保留的冲突。
+
+2,000 条的限制只适用于待确认的成交。冲突档案按完整成交事实去重，同一成交编号的不同版本都会保留，累计条数没有硬上限。查询按账户和时间窗返回数据，档案可能包含同账户其他订单尚未归属的成交。请按账户敏感数据保护数据库和备份。脱敏 Trace 仅导出记录类型、时间和关联等元数据，不包含待确认成交或冲突档案正文。
+
+结果未知或存在冲突时，核对任务按失败次数退避，从 0.5 秒起，最长 30 秒。父单结果已知但历史仍待核实时，下次核对安排在 1 秒后。这些间隔从写入进度时开始计算，网络等待和其他任务可能使实际间隔更长。冲突不会因重查而自动解除。
+
+升级后，已运行且缺少证据版本的未决任务可能丢过成交证据。系统用持久化的核对尝试次数、游标和未完成的执行摘要识别这类任务。旧版处理缺页或满页二分时，游标起点可能保持原值。父单先核实、子单仍超时时，旧版也可能留下零次重试和空进度。识别到证据缺口后，`history_complete` 保持为 `false`，系统请求人工核对并暂停发布保护失败通知。新版任务可以凭完整读取的空页继续核对。升级只处理未决任务，已结案任务保持原记录。
+
+原展示可从 `GET /v1/sessions/<session_ref>/views/<view_ref>` 查回。Testnet 执行摘要列出各角色已核实的 OID、订单状态与逐笔成交数量。`history_complete` 表示相关历史是否已核齐。`mise exec -- pnpm hrafn inspect --db <path> --execution` 可检查 Attempt、Orders、Fills 与待核对数量。对已登记但结果未知的请求，重启 core 后先核对，重投原批准只返回原回执。
+
+### 核对通知
+
+Telegram 投递默认关闭。需要投递时，在 Testnet reconciler 设置 `HRAFN_HL_TESTNET_NOTIFY=true`，并提供原 Session 使用的 `TELEGRAM_BOT_TOKEN`、`TELEGRAM_ALLOWED_CHAT_IDS` 和 `TELEGRAM_ALLOWED_USER_IDS`。已启用 Testnet 执行的 core 也可使用同一开关。reconciler 可在 core 和 agent 离线、没有行情更新时投递。通知只发往原 Session 的 Telegram Topic。每次发送前检查原绑定、当前读取授权版本、原机器人、用户和聊天许可。
+
+通知涵盖新核实的逐笔成交、交易所报告的保证金取消、已核实的止盈或止损子单拒绝，以及需要人工核对的未知结果。撤单预检和独立核对都可以先发现保证金取消。两条路径按原下单尝试和订单去重，只产生一条异常通知。保护覆盖量和最终累计成交量在证据不足时仍为未知。重复核对和重启按同一事实去重。发送结果未知显示为 `response_lost`，系统不会自动补发。关闭投递期间新增的 Telegram 通知显示为 `cancelled`。启用投递后从新核实的事实开始。
+
+使用 `mise exec -- pnpm --silent hrafn session <session_ref>` 或 `GET /v1/sessions/<session_ref>` 查看 `execution_notifications`。`delivery` 为 `available` 表示 HTTP Session 的通知可在历史中读取。Telegram Session 显示 Outbox 投递状态。账户读取授权版本变更后，该版本的通知从 Session 历史中隐藏。
+
+### TP/SL
+
+`allow_protection` 默认为省略或关闭。启用后，每个子单需要明确的 `limit_price`、由 `mark` 触发的 `trigger_price` 和与父单一致的绝对数量。展示逐项列出触发价和子单限价。提交前使用测试网 mark 检查触发方向，并对父单和子单核对精度和额度。
+
+`max_order_usdc` 逐腿检查。父单按数量乘订单限价与盘口卖一的较大者计算。每个子单按数量乘子单限价计算。`max_total_usdc` 累加同账户、同一 `grant_ref` 下全部已登记订单腿的名义额，包括本次拟发的父单和子单。历史 Attempt 按保存的父单名义额和子单数量、限价计算。结果未知的 Attempt 继续计入，撤单只消耗一次授权动作。
+
+父单、止盈和止损各有独立 cloid。系统用交易所明确回传的 cloid 或独立查询核实 OID 的归属。数组位置只能说明报告的排列顺序。组内同一个 OID 被两笔订单认领时，系统回滚本轮订单、成交和通知，转交人工核对。子单可先入库，之后即使当轮未再次查到子单，父单入库也会补上关联。系统核实组内各 OID 的归属，并确认成交历史完整覆盖子单的拒绝时刻后，才显示 `insufficient` 并发布保护失败通知。缺页期间保持 `unknown`，重查成功后可确认子单拒绝。单毫秒满页且时间分页无法补全的历史会使保护状态继续保持 `unknown`。保护组的撤销、触发后实际覆盖量和兄弟单状态需要独立验证。当前用户入口仅接受单笔挂单撤单。
+
+## 本机验证
+
+使用隔离 SQLite、合成账户和本机替身。仓库验证不接触外部交易所。
+
+```sh
+mise exec -- pnpm install --offline --frozen-lockfile
+mise exec -- node --import tsx --test --test-concurrency=1 \
+  tests/scenarios/hyperliquid-testnet*.test.ts tests/scenarios/hyperliquid-nonce.test.ts
+mise exec -- node --import tsx --test --test-concurrency=1 \
+  --test-name-pattern='MessagePack|per-leg reports' tests/scenarios/hyperliquid.test.ts
+mise exec -- pnpm typecheck
+```
+
+测试网鉴权、实际下单、撤单、成交和保护行为均需分别取得授权并记录证据。

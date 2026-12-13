@@ -1,0 +1,749 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test, type TestContext } from "node:test";
+import { z } from "zod";
+import { native_order_status, type ObservationEnvelope } from "../../src/adapters/exchanges/hyperliquid/observations.js";
+import { testnet_grant, testnet_job } from "../../src/contracts/hl-testnet.js";
+import type { ItemRef } from "../../src/contracts/protocols.js";
+import { order_confirmation, order_publication, order_receipt } from "../../src/contracts/order-proposals.js";
+import { initialize_connection, run_transaction } from "../../src/store/db-connection.js";
+import { session_operations } from "../../src/tool_runtime/session.js";
+import { account_read_operations } from "../../src/trading/account-read.js";
+import { testnet_reconciliation_operations } from "../../src/trading/hl-testnet-reconciliation.js";
+import { testnet_execution_operations } from "../../src/trading/hl-testnet-execution.js";
+import { record_testnet_evidence, testnet_order_identity, testnet_request, testnet_scope,
+  type TestnetOrderIdentity } from "../../src/trading/hl-testnet-records.js";
+import { record_proposal_decision, seal_proposal_view } from "../../src/trading/proposal-views.js";
+
+const { get_testnet_reconciliation, apply_testnet_reconciliation } = testnet_reconciliation_operations;
+const account_address = `0x${"12".repeat(20)}`;
+const cloid = `0x${"34".repeat(16)}`;
+const child_cloid = `0x${"57".repeat(16)}`;
+const child = testnet_order_identity.parse({ role: "take_profit", cloid: child_cloid, quantity: "1", price: "120", side: "sell",
+  reduce_only: true, trigger_price: "120" });
+
+const day_ms = 24 * 60 * 60 * 1000;
+
+async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped = false, age_ms = 5000 }: {
+  side?: "buy" | "sell"; grouped?: boolean; age_ms?: number;
+} = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "hrafn-tn-evidence-"));
+  const path = join(dir, "synthetic.sqlite");
+  let db = new DatabaseSync(path);
+  t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+  await initialize_connection(db, 500);
+  const now = Date.now() - 100;
+  const sent_at = now - age_ms;
+  async function restart_for_tests() {
+    db.close();
+    db = new DatabaseSync(path);
+    await initialize_connection(db, 500);
+  }
+  const account_ref = randomUUID();
+  const access = { account_ref, account_address, read_revision: 1 };
+  const scope = testnet_scope.parse({ account_id: account_ref, external_account_id: account_address, exchange: "hyperliquid", network: "testnet" });
+  const market = "BTC";
+  const parent = testnet_order_identity.parse({ role: "parent", cloid, quantity: "1", price: "100", side, reduce_only: false });
+  const grant = testnet_grant.parse({ grant_ref: randomUUID(), account_ref, account_address, signer_address: `0x${"56".repeat(20)}`,
+    read_revision: 1, starts_at_ms: now - 1000, expires_at_ms: now + 60_000, market,
+    max_order_usdc: "200", max_total_usdc: "400", max_actions: 4, allow_cancel: false });
+  function record_for_tests(operation: object, at = now): unknown {
+    const receipt = session_operations.record_session_command.run(db,
+      { origin: { channel: "http" }, request_id: randomUUID(), now: at, operation, testnet: grant });
+    assert.equal(receipt.kind, "receipt");
+    return JSON.parse(receipt.json).result;
+  }
+  const { session_ref, system_ref, binding_ref, scope_ref } = run_transaction(db, "write", 1, undefined, () => {
+    account_read_operations.confirm_read_authorization.run(db, { account_ref, now,
+      configured: { account_ref, exchange: "hyperliquid", network: "TESTNET", external_account_id: account_address },
+      confirmation: { action: "grant", confirmed: true, expected_revision: 0 } });
+    const { session_ref, system_ref } = z.object({ session_ref: z.uuid(), system_ref: z.uuid() })
+      .parse(record_for_tests({ kind: "create", args: { name: "Synthetic reconciliation evidence" } }));
+    const command = (value: object) => record_for_tests({ kind: "command", session_ref, command: value });
+    const pending = z.object({ approve: z.object({ kind: z.string(), args: z.unknown() }) })
+      .parse(command({ kind: "account_bind", account_ref }));
+    const { binding_ref } = z.object({ binding_ref: z.uuid() }).parse(command(pending.approve));
+    const scope_ref = z.uuid().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
+    return { session_ref, system_ref, binding_ref, scope_ref };
+  });
+
+  function start_attempt_for_tests(operation: { operation_key: "place" } | { operation_key: "cancel"; target_ref: string;
+    preflight: ObservationEnvelope; reply: "acknowledged" | "rejected" }, at: number) {
+    return run_transaction(db, "write", 1, undefined, () => {
+      const proposal_ref = randomUUID();
+      const view_ref = randomUUID();
+      const decision_ref = randomUUID();
+      const item_ref = z.custom<ItemRef>(value => z.uuid().safeParse(value).success).parse(randomUUID());
+      const attempt_ref = randomUUID();
+      const confirmation = order_confirmation.parse({ kind: "record_order_confirmation", args: {
+        view_ref, decision: "approve", item_refs: [item_ref],
+      } });
+      function input_for_tests(kind: "user_message" | "user_callback", payload: object) {
+        const input_ref = randomUUID();
+        const row = db.prepare(`INSERT INTO inbox_events (id,scope_id,source,source_event_id,kind,seq,payload_json,principal_json,
+          schema_version,received_at,semantic_status,processed_at,processing_json) VALUES (?,?,'synthetic',?,?,
+          (SELECT coalesce(max(seq),0)+1 FROM inbox_events WHERE scope_id=?),?,'{"kind":"user","id":"synthetic"}',1,?,'processed',?,'{}')
+          RETURNING seq`).get(input_ref, scope_ref, input_ref, kind, scope_ref, JSON.stringify(payload), now, now);
+        return { input_ref, seq: z.int().parse(row?.seq), now, channel: "http" as const, session_ref, system_ref, scope_ref, version_ref: null };
+      }
+      db.prepare("INSERT INTO proposals (id,session_id,status,created_at) VALUES (?,?,'presented',?)").run(proposal_ref, session_ref, now);
+      db.prepare(`INSERT INTO proposal_items (id,proposal_id,session_id,system_id,account_id,kind,intent_json,schema_version,status,created_at)
+        VALUES (?,?,?,?,?,'order','{}',1,'proposed',?)`).run(item_ref, proposal_ref, session_ref, system_ref, account_ref, now);
+      seal_proposal_view(db, input_for_tests("user_message", {}), proposal_ref, view_ref, 1, {}, [item_ref], {}, []);
+      record_proposal_decision(db, input_for_tests("user_callback", confirmation), confirmation.args, proposal_ref, [item_ref],
+        order_receipt.parse({ state: "approved", decision_ref, proposal_ref, view_ref, item_refs: [item_ref], text: "Synthetic" }));
+      db.prepare("UPDATE proposal_items SET status='executing',approval_decision_id=?,approved_view_id=? WHERE id=?")
+        .run(decision_ref, view_ref, item_ref);
+      const evidence_scope = { attempt_ref, account_ref, session_ref, binding_ref };
+      const cancel = operation.operation_key === "cancel";
+      const calculation_ref = record_testnet_evidence(db, evidence_scope, "calculation", "preflight", cancel ? { cancel: operation.preflight } : {}, at);
+      const receipt_ref = cancel ? record_testnet_evidence(db, evidence_scope, "receipt", "submission",
+        { kind: "cancel_report", state: operation.reply }, at + 20) : null;
+      const request = testnet_request.parse({ mode: "hyperliquid_testnet", market, scope, operation_key: operation.operation_key,
+        client_order_id: cancel ? `0x${"78".repeat(16)}` : cloid, signer_address: `0x${"56".repeat(20)}`,
+        grant: { grant_ref: randomUUID(), fingerprint: "0".repeat(64) }, read_revision: 1, nonce: at, expires_at_ms: now,
+        notional_usdc: "100", action_hash: "0".repeat(64), ...(cancel ? { target: { order_ref: operation.target_ref, oid: "42", identity: parent } }
+          : { orders: grouped ? [parent, child] : [parent] }) });
+      db.prepare(`INSERT INTO order_attempts (id,item_id,account_id,session_id,binding_id,client_order_id,operation_key,request_json,
+        calculation_record_id,receipt_record_id,status,schema_version,created_at,sent_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?,?)`)
+        .run(attempt_ref, item_ref, account_ref, session_ref, binding_ref, request.client_order_id, request.operation_key,
+          JSON.stringify(request), calculation_ref, receipt_ref, cancel ? "response_lost" : "running", at, at);
+      db.prepare(`INSERT INTO jobs (id,kind,scope_id,attempt_id,dedupe_key,payload_json,schema_version,status,available_at,max_attempts,created_at)
+        VALUES (?,'reconcile_order',?,?,?,?,1,'queued',0,3,?)`).run(randomUUID(), scope_ref, attempt_ref, `reconcile_order:${attempt_ref}`, testnet_job, at);
+      return {
+        run(observations: ObservationEnvelope[], rows: object[] | null = [], page_scope = scope) {
+          return run_transaction(db, "write", 1, undefined, () => {
+            db.prepare(`UPDATE jobs SET available_at=CASE WHEN attempt_id=? THEN 0 ELSE ? END
+              WHERE kind='reconcile_order' AND status='queued'`)
+              .run(attempt_ref, now + 60_000);
+            const next = get_testnet_reconciliation.run(db, access);
+            assert.equal(next?.row.attempt_ref, attempt_ref);
+            apply_testnet_reconciliation.run(db, { access, attempt_ref, revision: next.row.revision, fills_through: next.history.through_ms,
+              observations: rows === null ? observations : [...observations, { scope: page_scope, market,
+                observed_at_ms: next.history.through_ms, source: "rest_fills", aggregate_by_time: false, text: JSON.stringify(rows) }] });
+            return z.object({ state: z.string(), protection: z.string(), history_complete: z.boolean(), orders: z.array(z.object({
+              status: z.string(), verified_fill_quantity: z.string().optional(),
+            })) }).parse(JSON.parse(z.string().parse(db.prepare("SELECT execution_json FROM proposal_items WHERE id=?").get(item_ref)?.execution_json)));
+          });
+        },
+        record_receipt_for_tests(orders: { role: string; cloid: string; state: string; exchange_order_id?: string; echoed_cloid?: string }[]) {
+          run_transaction(db, "write", 1, undefined, () => testnet_execution_operations.record_testnet_submission.run(db,
+            { attempt_ref, receipt: { kind: "order_reports", orders } }));
+        },
+        notices_for_tests: () => db.prepare(`SELECT content_json->>'kind' kind FROM outbox_messages
+          WHERE content_json->>'attempt_ref'=? ORDER BY rowid`).all(attempt_ref).map(row => row.kind),
+        state: () => db.prepare("SELECT status,reconciliation_outcome,manual_review_requested_at FROM order_attempts WHERE id=?").get(attempt_ref),
+        job: () => db.prepare("SELECT status FROM jobs WHERE attempt_id=?").get(attempt_ref)?.status,
+      };
+    });
+  }
+
+  function order_for_tests(status: z.output<typeof native_order_status>, remaining: string, at: number, opts: {
+    identity?: TestnetOrderIdentity; oid?: number; by_oid?: boolean; observed_at?: number;
+  } = {}): ObservationEnvelope {
+    const { identity = parent, oid = 42, by_oid = false, observed_at = now } = opts;
+    return { scope, market, source: "rest_order_status", observed_at_ms: observed_at,
+      lookup: by_oid ? { kind: "oid", value: String(oid) } : { kind: "cloid", value: identity.cloid },
+      text: JSON.stringify({ status: "order", order: { status, statusTimestamp: at, order: { oid, coin: market,
+        side: identity.side === "buy" ? "B" : "A", limitPx: identity.price, origSz: identity.quantity, sz: remaining, timestamp: sent_at,
+        cloid: identity.cloid, isTrigger: !!identity.trigger_price, triggerPx: identity.trigger_price ?? "0",
+        reduceOnly: identity.reduce_only, isPositionTpsl: false, children: [] } } }) };
+  }
+  function fill_for_tests(time: number, sz: string, px = "100", tid = 1) {
+    return { coin: market, side: side === "buy" ? "B" : "A", oid: 42, time, sz, px, tid, hash: `0x${"a".repeat(64)}`, fee: "0", feeToken: "USDC" };
+  }
+  const place = start_attempt_for_tests({ operation_key: "place" }, sent_at);
+  const order = () => db.prepare("SELECT id,status,filled_quantity,parent_order_id FROM orders WHERE exchange_order_id='42'").get();
+  const cancel_at = sent_at + 2500;
+  function cancel_for_tests(reply: "acknowledged" | "rejected" = "acknowledged") {
+    const target_ref = z.uuid().parse(order()?.id);
+    return start_attempt_for_tests({ operation_key: "cancel", target_ref, reply,
+      preflight: order_for_tests("open", "0.7", sent_at + 10, { by_oid: true, observed_at: cancel_at - 70 }) }, cancel_at);
+  }
+  function approve_next_place_for_tests() {
+    return run_transaction(db, "write", 1, undefined, () => {
+      const at = Date.now();
+      const command = (value: object) => record_for_tests({ kind: "command", session_ref, command: value }, at);
+      const system = z.object({ approve: z.looseObject({}) }).parse(command({ kind: "system_version", content: {
+        trading_logic: "synthetic", entry_exit_conditions: "synthetic", position_management: "synthetic",
+      } }));
+      const { version_ref } = z.object({ version_ref: z.uuid() }).parse(command(system.approve));
+      const proposal = order_publication.loose().parse(command({ kind: "order", items: [{ action: "place", account_ref, binding_ref,
+        system_version_ref: version_ref, market, side, position_effect: "increase", account_impact: "synthetic",
+        protections: [], quantity: { kind: "absolute", quantity: "1", unit: "base" },
+        method: { kind: "limit", price: "100", time_in_force: "GTC" } }] }));
+      z.object({ state: z.literal("approved") }).parse(command(proposal.approve));
+      return z.uuid().parse(proposal.approve.args.item_refs[0]);
+    });
+  }
+  function register_place_for_tests(item_ref: string) {
+    return run_transaction(db, "write", 1, undefined, () => {
+      const at = Date.now();
+      return testnet_execution_operations.start_testnet_submission.run(db, { grant, item_ref,
+        facts: { scope, asset: { network: "testnet", dex: "", coin: market, index: 0, szDecimals: 4 }, observed_at: at,
+          account_at: at, book_at: at, available: "1000", position: "0", bid: "100", ask: "101", mark: "100",
+          open_orders: 0, signer_address: grant.signer_address, signer_valid_until: grant.expires_at_ms } });
+    });
+  }
+  return { get db() { return db; }, place, parent, order, order_for_tests, fill_for_tests, cancel_for_tests, restart_for_tests,
+    approve_next_place_for_tests, register_place_for_tests, sent_at, cancel_at, access, scope };
+}
+
+test("Testnet checks a fill from an earlier page against a late rejection after restart", async t => {
+  const f = await create_fixture_for_tests(t, { age_ms: day_ms + 5000 });
+  const at = f.sent_at + 10;
+  assert.equal(f.place.run([], [f.fill_for_tests(at, "0.25")]).state, "unknown");
+  assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+  assert.equal(f.db.prepare(`SELECT error_json->>'$.history.start_ms' start FROM jobs WHERE kind='reconcile_order'`).get()?.start,
+    f.sent_at - 2000 + day_ms);
+  await f.restart_for_tests();
+  const summary = f.place.run([f.order_for_tests("rejected", "1", at + day_ms)]);
+  assert.deepEqual({ state: summary.state, history_complete: summary.history_complete, job: f.place.job(),
+    fills: f.db.prepare("SELECT count(*) n FROM fills").get()?.n, notices: f.place.notices_for_tests() },
+  { state: "conflict", history_complete: false, job: "queued", fills: 0, notices: ["manual_review"] });
+  assert.deepEqual({ ...f.db.prepare(`SELECT content_json->>'$.fills[0].fact.exchange_order_id' oid,
+    content_json->>'$.fills[0].fact.quantity' quantity FROM context_records WHERE source='hyperliquid:testnet:fill_conflict'`).get() },
+  { oid: "42", quantity: "0.25" });
+  assert.equal(f.place.run([]).state, "conflict");
+  assert.deepEqual(f.db.prepare(`SELECT content_json->>'reason' reason FROM context_records
+    WHERE source='hyperliquid:testnet:manual_review'`).all().map(row => row.reason), ["conflict"]);
+  assert.deepEqual(f.place.notices_for_tests(), ["manual_review"]);
+});
+
+for (const oid_collision of [false, true]) {
+  test(`Testnet preserves all rolled-back fills ${oid_collision ? "without an order on the conflict" : "across a child rejection"}`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: true, age_ms: day_ms + 5000 });
+    const at = f.sent_at + 10;
+    const parent_fill = f.fill_for_tests(at, "1");
+    const child_fill = { ...f.fill_for_tests(at + 1, "0.25", "120", 2), oid: 43, side: "A" };
+    const next_fill = { ...child_fill, time: at + day_ms, tid: 3 };
+    assert.equal(f.place.run([], [parent_fill, child_fill]).state, "unknown");
+    assert.equal(f.db.prepare("SELECT json_array_length(error_json,'$.pending_fills') n FROM jobs WHERE kind='reconcile_order'").get()?.n, 2);
+    if (oid_collision) {
+      f.place.run([], null);
+      f.place.run([], null);
+      assert.deepEqual(f.place.notices_for_tests(), ["manual_review"]);
+    }
+    await f.restart_for_tests();
+    const orders = [f.order_for_tests("filled", "0", at),
+      f.order_for_tests("rejected", "1", at + day_ms, { identity: child, oid: oid_collision ? 42 : 43 })];
+    const summary = f.place.run(orders, [next_fill]);
+    assert.equal(summary.state, "conflict");
+    assert.equal(summary.history_complete, false);
+    assert.equal(f.place.job(), "queued");
+    assert.equal(f.db.prepare("SELECT count(*) n FROM orders").get()?.n, 0);
+    assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+    const archived = () => f.db.prepare(`SELECT entry.value->>'$.fact.exchange_order_id' oid,
+      entry.value->>'$.fact.executed_at' executed_at FROM context_records, json_each(content_json,'$.fills') entry
+      WHERE source='hyperliquid:testnet:fill_conflict' ORDER BY executed_at`).all().map(row => [row.oid, row.executed_at]);
+    assert.deepEqual(archived(), [["42", at], ["43", at + 1], ["43", at + day_ms]]);
+    await f.restart_for_tests();
+    assert.equal(f.place.run(orders, [next_fill]).state, "conflict");
+    assert.deepEqual(archived(), [["42", at], ["43", at + 1], ["43", at + day_ms]]);
+    assert.deepEqual(f.place.notices_for_tests(), ["manual_review"]);
+  });
+}
+
+for (const scenario of ["child fill", "OID collision", "normal child rejection"] as const) {
+  test(`Testnet registration after an insufficient-evidence review and ${scenario}`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: true });
+    const at = f.sent_at + 10;
+    const review_reasons = () => f.db.prepare(`SELECT content_json->>'reason' reason FROM context_records
+      WHERE source='hyperliquid:testnet:manual_review' ORDER BY rowid`).all().map(row => row.reason);
+    for (let i = 0; i < 3; i++) assert.equal(f.place.run([]).state, "unknown");
+    assert.deepEqual(review_reasons(), ["insufficient_evidence"]);
+    const reviewed_at = f.place.state()?.manual_review_requested_at;
+    assert.ok(reviewed_at);
+    const parent_fill = f.fill_for_tests(at, "1");
+    const child_fill = { ...f.fill_for_tests(at, "0.25", "120", 2), oid: 43, side: "A" };
+    const settled = f.place.run([f.order_for_tests("filled", "0", at)], scenario === "child fill"
+      ? [parent_fill, child_fill] : [parent_fill]);
+    assert.equal(settled.state, "succeeded");
+    assert.equal(settled.history_complete, false);
+    assert.equal(f.place.state()?.status, "succeeded");
+
+    const item_ref = f.approve_next_place_for_tests();
+    await f.restart_for_tests();
+    const rejected = f.order_for_tests("rejected", "1", at + 1, { identity: child, oid: scenario === "OID collision" ? 42 : 43 });
+    const conflict = scenario !== "normal child rejection";
+    const summary = f.place.run([rejected]);
+    assert.equal(summary.state, conflict ? "conflict" : "succeeded");
+    assert.equal(summary.history_complete, !conflict);
+    if (conflict) {
+      await f.restart_for_tests();
+      assert.equal(f.place.run([rejected]).state, "conflict");
+    }
+    assert.deepEqual({ registration: f.register_place_for_tests(item_ref)?.kind, reasons: review_reasons(),
+      attempts: f.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n },
+    { registration: conflict ? undefined : "dispatch", reasons: conflict ? ["insufficient_evidence", "conflict"] : ["insufficient_evidence"],
+      attempts: conflict ? 1 : 2 });
+    assert.equal(f.place.state()?.manual_review_requested_at, reviewed_at);
+    assert.deepEqual(f.place.notices_for_tests(), conflict ? ["manual_review", "fill"] : ["manual_review", "fill", "protection_failed"]);
+  });
+}
+
+test("Testnet freezes registration on a saved conflict before the older review record can be repaired", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: true });
+  const at = f.sent_at + 10;
+  for (let i = 0; i < 3; i++) f.place.run([]);
+  assert.equal(f.place.run([f.order_for_tests("filled", "0", at)], [f.fill_for_tests(at, "1")]).state, "succeeded");
+  // 511460d saved the conflict in reconciliation progress even when it suppressed the review record.
+  f.db.prepare(`UPDATE jobs SET error_json=json_set(error_json,'$.reason','conflict') WHERE kind='reconcile_order'`).run();
+  const item_ref = f.approve_next_place_for_tests();
+  await f.restart_for_tests();
+  assert.equal(f.register_place_for_tests(item_ref)?.kind, undefined);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 1);
+  assert.equal(f.place.run([]).state, "conflict");
+  assert.deepEqual(f.db.prepare(`SELECT content_json->>'reason' reason FROM context_records
+    WHERE source='hyperliquid:testnet:manual_review' ORDER BY rowid`).all().map(row => row.reason), ["insufficient_evidence", "conflict"]);
+  assert.deepEqual(f.place.notices_for_tests(), ["manual_review", "fill"]);
+});
+
+for (const legacy of ["missing_fill_page", "bisected_page", "empty_progress"] as const) {
+  test(`Testnet replays 2e820ac ${legacy} without declaring history complete`, async t => {
+    const grouped = legacy === "empty_progress";
+    const f = await create_fixture_for_tests(t, { grouped });
+    const at = f.sent_at + 10;
+    const fill = f.fill_for_tests(at, "1");
+    const parent = f.order_for_tests("filled", "0", at);
+    const child_fill = { ...fill, oid: 43, side: "A", px: "120", tid: 2 };
+    const first_page = grouped ? [fill, child_fill] : legacy === "bisected_page"
+      ? [fill, ...Array.from({ length: 1999 }, (_, tid) => ({ ...fill, coin: "ETH", tid }))] : [fill];
+    f.place.run(grouped ? [parent] : [], first_page);
+    if (legacy === "missing_fill_page") f.place.run([], null);
+
+    // Recreate the progress fields emitted by 2e820ac for the same inputs.
+    // That release retained no candidate fills, and otherwise wrote the same attempt count and incomplete summary.
+    const job = () => f.db.prepare("SELECT attempts, error_json FROM jobs WHERE kind='reconcile_order'").get();
+    const progress = z.object({ history: z.object({ start_ms: z.number(), end_ms: z.number(), through_ms: z.number() }).optional(),
+      reason: z.string().optional() }).parse(JSON.parse(z.string().parse(job()?.error_json ?? "{}")));
+    if (grouped) {
+      assert.equal(job()?.attempts, 0);
+      assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 1);
+      f.db.prepare("UPDATE jobs SET error_json=NULL WHERE kind='reconcile_order'").run();
+    } else {
+      const { history, reason } = progress;
+      assert.equal(job()?.attempts, legacy === "missing_fill_page" ? 2 : 1);
+      assert.ok(history);
+      assert.equal(history.start_ms, f.sent_at - 2000);
+      assert.equal(reason, legacy === "missing_fill_page" ? "missing_fill_page" : "unknown");
+      if (legacy === "bisected_page") {
+        assert.equal(history.end_ms, history.start_ms + Math.floor((history.through_ms - history.start_ms) / 2));
+      } else {
+        assert.equal(history.end_ms, history.through_ms);
+      }
+      f.db.prepare("UPDATE jobs SET error_json=? WHERE kind='reconcile_order'").run(JSON.stringify({ history, reason }));
+    }
+    await f.restart_for_tests();
+    const rejection = f.order_for_tests("rejected", "1", at, grouped ? { identity: child, oid: 43 } : {});
+    const result = f.place.run([rejection]);
+    const after_coverage = legacy === "bisected_page" ? f.place.run([rejection]) : result;
+    assert.equal(after_coverage.history_complete, false);
+    assert.equal(f.place.job(), "queued");
+    assert.equal(after_coverage.protection, grouped ? "unknown" : "not_requested");
+    const notices = grouped ? ["fill", "manual_review"] : ["manual_review"];
+    assert.deepEqual(f.place.notices_for_tests(), notices);
+    await f.restart_for_tests();
+    assert.equal(f.place.run([rejection]).history_complete, false);
+    assert.deepEqual(f.place.notices_for_tests(), notices);
+  });
+}
+
+test("Testnet completes a current group with no pending fills after a late receipt and child rejection", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: true });
+  const at = f.sent_at + 10;
+  const parent = f.order_for_tests("filled", "0", at);
+  assert.equal(f.place.run([parent], [f.fill_for_tests(at, "1")]).history_complete, false);
+  assert.equal(f.place.job(), "queued");
+  assert.deepEqual({ ...f.db.prepare(`SELECT attempts, json_array_length(error_json,'$.pending_fills') pending
+    FROM jobs WHERE kind='reconcile_order'`).get() }, { attempts: 0, pending: null });
+  f.place.record_receipt_for_tests([build_report_for_tests(f.parent, "42"), build_report_for_tests(child, "43")]);
+  await f.restart_for_tests();
+  const verified = f.place.run([f.order_for_tests("rejected", "1", at, { identity: child, oid: 43 })]);
+  assert.equal(verified.history_complete, true);
+  assert.equal(verified.protection, "insufficient");
+  assert.equal(f.place.job(), "succeeded");
+  assert.deepEqual(f.place.notices_for_tests(), ["fill", "protection_failed"]);
+});
+
+for (const age_ms of [5000, day_ms + 5000]) test(`Testnet claims prior fills after identity verification (${age_ms < day_ms ? "same range" : "next day"})`, async t => {
+  const f = await create_fixture_for_tests(t, { age_ms });
+  const at = f.sent_at + 10;
+  const fill = f.fill_for_tests(at, "1");
+  assert.equal(f.place.run([], [fill, fill]).state, "unknown");
+  assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+  const summary = f.place.run([f.order_for_tests("filled", "0", at)]);
+  assert.equal(summary.history_complete, true);
+  assert.deepEqual(summary.orders, [{ status: "filled", verified_fill_quantity: "1" }]);
+  assert.deepEqual(f.place.notices_for_tests(), ["fill"]);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 1);
+});
+
+test("Testnet ignores unrelated orders and excludes a different account's fill page", async t => {
+  const f = await create_fixture_for_tests(t, { age_ms: day_ms + 5000 });
+  const at = f.sent_at + 10;
+  const fill = f.fill_for_tests(at, "1");
+  f.place.run([], [fill], testnet_scope.parse({ ...f.scope, account_id: randomUUID(), external_account_id: `0x${"ab".repeat(20)}` }));
+  assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+  f.place.run([], [{ ...fill, oid: 99 }, { ...fill, coin: "ETH" }]);
+  const summary = f.place.run([f.order_for_tests("rejected", "1", at)]);
+  assert.equal(summary.state, "failed");
+  assert.equal(summary.history_complete, true);
+  assert.deepEqual(f.place.notices_for_tests(), []);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+  assert.equal(f.db.prepare("SELECT error_json FROM jobs WHERE kind='reconcile_order'").get()?.error_json, null);
+});
+
+test("Testnet rejects an in-flight fill reconciliation after read authority is revoked", async t => {
+  const f = await create_fixture_for_tests(t, { age_ms: day_ms + 5000 });
+  const at = f.sent_at + 10;
+  f.place.run([], [f.fill_for_tests(at, "1")]);
+  f.db.prepare("UPDATE jobs SET available_at=0 WHERE kind='reconcile_order'").run();
+  const next = get_testnet_reconciliation.run(f.db, f.access);
+  assert.ok(next);
+  const job = () => f.db.prepare("SELECT * FROM jobs WHERE kind='reconcile_order'").get();
+  const pending = job();
+  run_transaction(f.db, "write", 1, undefined, () => {
+    account_read_operations.confirm_read_authorization.run(f.db, { account_ref: f.access.account_ref, now: Date.now(),
+      confirmation: { action: "revoke", confirmed: true, expected_revision: f.access.read_revision } });
+    apply_testnet_reconciliation.run(f.db, { access: f.access, attempt_ref: next.row.attempt_ref, revision: next.row.revision,
+      fills_through: next.history.through_ms, observations: [f.order_for_tests("filled", "0", at)] });
+  });
+  assert.equal(get_testnet_reconciliation.run(f.db, f.access), undefined);
+  assert.deepEqual(job(), pending);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+  assert.deepEqual(f.place.notices_for_tests(), []);
+});
+
+test("Testnet preserves a repeated fill across bisection and a saturated millisecond", async t => {
+  const f = await create_fixture_for_tests(t, { age_ms: day_ms + 5000 });
+  const at = f.sent_at - 2000;
+  const later = f.fill_for_tests(at + 2000, "1", "100", 2001);
+  const crowded = Array.from({ length: 1999 }, (_, tid) => ({ ...later, coin: "ETH", oid: 5, time: at, tid }));
+  const unresolved = { ...later, oid: 99, time: at, tid: 2000 };
+  let saturated_at_boundary = false;
+  for (let i = 0; i < 30 && !saturated_at_boundary; i++) {
+    const cursor = f.db.prepare(`SELECT error_json->>'$.history.end_ms' end_ms FROM jobs WHERE kind='reconcile_order'`).get();
+    saturated_at_boundary = cursor?.end_ms === at;
+    assert.equal(f.place.run([], [...crowded, unresolved]).state, "unknown");
+  }
+  assert.ok(saturated_at_boundary);
+  const progress = () => f.db.prepare(`SELECT error_json->>'$.saturated_millisecond' saturated,
+    json_array_length(error_json,'$.pending_fills') n FROM jobs WHERE kind='reconcile_order'`).get();
+  assert.deepEqual({ ...progress() }, { saturated: 1, n: 1 });
+  assert.equal(f.place.run([], [later]).history_complete, false);
+  await f.restart_for_tests();
+  const summary = f.place.run([f.order_for_tests("filled", "0", later.time)]);
+  assert.equal(summary.history_complete, false);
+  assert.deepEqual(summary.orders, [{ status: "filled", verified_fill_quantity: "1" }]);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 1);
+  assert.equal(progress()?.saturated, 1);
+});
+
+test("Testnet keeps protection unknown when overflow dropped the rejected child's fill", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: true, age_ms: day_ms + 5000 });
+  const at = f.sent_at + 10;
+  const parent_fill = f.fill_for_tests(at, "1", "100", 2002);
+  const first = Array.from({ length: 1500 }, (_, tid) => ({ ...f.fill_for_tests(at, "1", "100", tid), oid: 100 + tid }));
+  const next = Array.from({ length: 500 }, (_, tid) => ({ ...f.fill_for_tests(at + day_ms, "1", "100", 1500 + tid), oid: 1600 + tid }));
+  const dropped = { ...f.fill_for_tests(at + day_ms, "0.25", "120", 2001), side: "A", oid: 43 };
+  assert.equal(f.place.run([f.order_for_tests("filled", "0", at)], [parent_fill, ...first]).state, "succeeded");
+  f.place.run([], [...next, dropped]);
+  const job = f.db.prepare(`SELECT json_array_length(error_json,'$.pending_fills') n,
+    error_json->>'$.pending_fills[1999].fact.exchange_order_id' last_oid,
+    error_json->>'$.fill_evidence_truncated' truncated FROM jobs WHERE kind='reconcile_order'`).get();
+  assert.deepEqual({ ...job }, { n: 2000, last_oid: "2099", truncated: 1 });
+  await f.restart_for_tests();
+  const rejected = f.order_for_tests("rejected", "1", at + day_ms, { identity: child, oid: 43 });
+  for (let i = 0; i < 2; i++) {
+    const summary = f.place.run([rejected]);
+    assert.equal(summary.protection, "unknown");
+    assert.equal(summary.history_complete, false);
+    assert.equal(f.place.job(), "queued");
+    assert.deepEqual(f.place.notices_for_tests(), ["fill", "manual_review"]);
+  }
+  assert.ok(f.place.state()?.manual_review_requested_at);
+  assert.equal(f.db.prepare(`SELECT coalesce(json_array_length(error_json,'$.pending_fills'),0) n
+    FROM jobs WHERE kind='reconcile_order'`).get()?.n, 0);
+});
+
+test("Testnet defers protection failure across a missing fill page until the range is read", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: true });
+  const at = f.sent_at + 10;
+  f.place.run([f.order_for_tests("filled", "0", at)], [f.fill_for_tests(at, "1")]);
+  const rejected = f.order_for_tests("rejected", "1", at, { identity: child, oid: 43 });
+  const missing = f.place.run([rejected], null);
+  assert.equal(missing.protection, "unknown");
+  assert.equal(missing.history_complete, false);
+  assert.deepEqual(f.place.notices_for_tests(), ["fill"]);
+  await f.restart_for_tests();
+  const covered = f.place.run([]);
+  assert.equal(covered.protection, "insufficient");
+  assert.equal(covered.history_complete, true);
+  assert.deepEqual(f.place.notices_for_tests(), ["fill", "protection_failed"]);
+});
+
+test("Testnet cannot verify protection failure across a saturated millisecond", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: true });
+  const parent = f.order_for_tests("filled", "0", f.sent_at);
+  const fill = f.fill_for_tests(f.sent_at, "1");
+  const boundary = f.sent_at - 2000;
+  const crowded = Array.from({ length: 2000 }, (_, tid) => ({ ...fill, coin: "ETH", time: boundary, tid }));
+  const progress = () => f.db.prepare(`SELECT error_json->>'$.saturated_millisecond' saturated,
+    error_json->>'$.history.start_ms' start FROM jobs WHERE kind='reconcile_order'`).get();
+  for (let i = 0; i < 30 && !progress()?.saturated; i++) f.place.run([], crowded);
+  assert.deepEqual({ ...progress() }, { saturated: 1, start: boundary + 1 });
+  await f.restart_for_tests();
+  const rejected = f.order_for_tests("rejected", "1", f.sent_at, { identity: child, oid: 43 });
+  const summary = f.place.run([parent, rejected], [fill]);
+  assert.equal(summary.protection, "unknown");
+  assert.equal(summary.history_complete, false);
+  assert.equal(f.place.job(), "queued");
+  assert.deepEqual(f.place.notices_for_tests(), ["manual_review", "fill"]);
+});
+
+test("Testnet treats an already advanced cursor without tracked evidence as incomplete", async t => {
+  const f = await create_fixture_for_tests(t, { age_ms: day_ms + 5000 });
+  f.place.run([]);
+  f.db.prepare(`UPDATE jobs SET error_json=json_remove(error_json,'$.pending_fills') WHERE kind='reconcile_order'`).run();
+  const summary = f.place.run([f.order_for_tests("rejected", "1", f.sent_at + day_ms)]);
+  assert.equal(summary.history_complete, false);
+  assert.equal(f.place.job(), "queued");
+  assert.deepEqual(f.place.notices_for_tests(), ["manual_review"]);
+});
+
+test("Testnet rejects a rejection that would erase cumulative execution with an empty fill page", async t => {
+  const { db, ...f } = await create_fixture_for_tests(t);
+  assert.equal(f.place.run([f.order_for_tests("open", "0.7", f.sent_at + 10)]).state, "succeeded");
+  const prior = f.order();
+  const rejected = f.order_for_tests("rejected", "1", f.sent_at + 20);
+  const summary = f.place.run([rejected]);
+  assert.equal(summary.state, "conflict");
+  assert.equal(summary.history_complete, false);
+  assert.equal(f.order()?.filled_quantity, "0.3");
+  assert.deepEqual(f.order(), prior);
+  assert.equal(f.place.job(), "queued");
+  assert.ok(f.place.state()?.manual_review_requested_at);
+  assert.equal(f.place.run([rejected]).state, "conflict");
+  assert.equal(db.prepare("SELECT count(*) n FROM context_records WHERE source='hyperliquid:testnet:manual_review'").get()?.n, 1);
+});
+
+for (const { side, price } of [{ side: "buy", price: "120" }, { side: "sell", price: "80" }] as const) {
+  test(`Testnet ${side} fill cannot cross its limit`, async t => {
+    const { db, ...f } = await create_fixture_for_tests(t, { side });
+    const at = f.sent_at + 10;
+    const summary = f.place.run([f.order_for_tests("filled", "0", at)], [f.fill_for_tests(at, "1", price)]);
+    assert.equal(summary.state, "conflict");
+    assert.equal(summary.history_complete, false);
+    assert.equal(db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+  });
+}
+
+test("Testnet detects executions already in excess of the snapshot's cumulative quantity", async t => {
+  const { db, ...f } = await create_fixture_for_tests(t);
+  const at = f.sent_at + 20;
+  const summary = f.place.run([f.order_for_tests("open", "0.7", at)], [f.fill_for_tests(at - 1, "0.4", "95")]);
+  assert.equal(summary.state, "conflict");
+  assert.equal(summary.history_complete, false);
+  assert.equal(db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+});
+
+test("Testnet accepts later fills, matching duplicates, and an older compatible open snapshot", async t => {
+  const { db, ...f } = await create_fixture_for_tests(t, { side: "sell" });
+  const at = f.sent_at + 20;
+  const first = f.fill_for_tests(at - 1, "0.3", "105");
+  const next = f.fill_for_tests(at + 1, "0.2", "110");
+  assert.deepEqual(f.place.run([f.order_for_tests("open", "0.7", at)], [first, next, next]).orders,
+    [{ status: "partially_filled", verified_fill_quantity: "0.5" }]);
+  assert.equal(f.place.run([f.order_for_tests("open", "1", at - 2)], [first]).state, "succeeded");
+  assert.equal(f.order()?.filled_quantity, "0.3");
+  const final = f.fill_for_tests(at + 2, "0.5", "100");
+  assert.equal(f.place.run([f.order_for_tests("filled", "0", at + 2)], [first, next, final]).history_complete, true);
+  assert.equal(db.prepare("SELECT count(*) n FROM fills").get()?.n, 3);
+});
+
+test("Testnet cannot ignore an older rejection that contradicts newer, known execution", async t => {
+  const { db, ...f } = await create_fixture_for_tests(t);
+  const at = f.sent_at + 20;
+  f.place.run([f.order_for_tests("open", "0.7", at)]);
+  assert.equal(f.place.run([f.order_for_tests("rejected", "1", at - 1)]).state, "conflict");
+  assert.equal(f.order()?.filled_quantity, "0.3");
+});
+
+test("Testnet freezes conflicting duplicated fill identities and preserves old fills", async t => {
+  const { db, ...f } = await create_fixture_for_tests(t);
+  const at = f.sent_at + 20;
+  const status = f.order_for_tests("open", "0.7", at);
+  const fill = f.fill_for_tests(at, "0.3");
+  assert.equal(f.place.run([status], [fill]).state, "succeeded");
+  assert.equal(f.place.run([status], [fill, { ...fill, px: "99" }]).state, "conflict");
+  assert.deepEqual(db.prepare("SELECT quantity,price FROM fills").all().map(row => [row.quantity, row.price]), [["0.3", "100"]]);
+});
+
+test("Testnet can link an independently visible child later, and freezes conflicting parent/child OIDs", async t => {
+  const { db, ...f } = await create_fixture_for_tests(t, { grouped: true });
+  const at = f.sent_at + 20;
+  const child_status = f.order_for_tests("open", "1", at, { identity: child, oid: 43 });
+  assert.equal(f.place.run([child_status]).state, "unknown");
+  const parent_status = f.order_for_tests("open", "0.7", at);
+  assert.equal(f.place.run([parent_status]).state, "succeeded");
+  assert.equal(db.prepare("SELECT parent_order_id FROM orders WHERE exchange_order_id='43'").get()?.parent_order_id, f.order()?.id);
+  const conflict = f.order_for_tests("open", "1", at + 1, { identity: child, oid: 42 });
+  assert.equal(f.place.run([parent_status, conflict]).state, "conflict");
+  assert.equal(f.place.job(), "queued");
+});
+
+function build_report_for_tests(identity: TestnetOrderIdentity, oid: string, echoed = true) {
+  return { role: identity.role, cloid: identity.cloid, state: "resting", exchange_order_id: oid,
+    ...(echoed && { echoed_cloid: identity.cloid }) };
+}
+
+for (const reverse of [false, true]) {
+  test(`Testnet OID ownership rejects ${reverse ? "parent" : "child"} evidence when the echoed owner query times out`, async t => {
+    const { db, ...f } = await create_fixture_for_tests(t, { grouped: true });
+    const owner = reverse ? child : f.parent;
+    const other = reverse ? f.parent : child;
+    f.place.record_receipt_for_tests([build_report_for_tests(owner, "42")]);
+    // A timed-out owner lookup is absent from the batch, just as in the reconciliation worker.
+    const observation = f.order_for_tests(reverse ? "marginCanceled" : "rejected", "1", f.sent_at + 20, { identity: other });
+    const summary = f.place.run([observation]);
+    assert.equal(summary.state, "conflict");
+    assert.equal(summary.history_complete, false);
+    assert.equal(db.prepare("SELECT count(*) n FROM orders").get()?.n, 0);
+    assert.equal(db.prepare("SELECT count(*) n FROM context_records WHERE source='hyperliquid:testnet:rest_order_status'").get()?.n, 0);
+    assert.deepEqual(f.place.notices_for_tests(), ["manual_review"]);
+    assert.ok(f.place.state()?.manual_review_requested_at);
+    assert.equal(f.place.job(), "queued");
+    assert.equal(f.place.run([observation]).state, "conflict");
+    assert.deepEqual(f.place.notices_for_tests(), ["manual_review"]);
+  });
+
+  test(`Testnet OID ownership checks a late ${reverse ? "child" : "parent"} receipt against saved facts without new status reads`, async t => {
+    const { db, ...f } = await create_fixture_for_tests(t, { grouped: true });
+    const owner = reverse ? child : f.parent;
+    const other = reverse ? f.parent : child;
+    const initial = f.place.run([f.order_for_tests(reverse ? "open" : "rejected", "1", f.sent_at + 20, { identity: other })]);
+    assert.deepEqual(f.place.notices_for_tests(), []);
+    assert.equal(initial.protection, "unknown");
+    const saved = db.prepare("SELECT * FROM orders").all();
+    assert.equal(saved.length, 1);
+    f.place.record_receipt_for_tests([build_report_for_tests(owner, "42")]);
+    const summary = f.place.run([]);
+    assert.equal(summary.state, "conflict");
+    assert.equal(summary.history_complete, false);
+    assert.deepEqual(db.prepare("SELECT * FROM orders").all(), saved);
+    assert.deepEqual(f.place.notices_for_tests(), ["manual_review"]);
+    assert.ok(f.place.state()?.manual_review_requested_at);
+    assert.equal(f.place.job(), "queued");
+  });
+}
+
+test("Testnet OID ownership rejects duplicate echoed owners in one receipt even when all status reads time out", async t => {
+  const { db, ...f } = await create_fixture_for_tests(t, { grouped: true });
+  f.place.record_receipt_for_tests([build_report_for_tests(f.parent, "42"), build_report_for_tests(child, "42")]);
+  assert.equal(f.place.run([]).state, "conflict");
+  assert.equal(db.prepare("SELECT count(*) n FROM orders").get()?.n, 0);
+  assert.deepEqual(f.place.notices_for_tests(), ["manual_review"]);
+  assert.ok(f.place.state()?.manual_review_requested_at);
+});
+
+test("Testnet OID ownership rolls back all facts and notices from conflicting status reads in one batch", async t => {
+  const { db, ...f } = await create_fixture_for_tests(t, { grouped: true });
+  const summary = f.place.run([f.order_for_tests("marginCanceled", "1", f.sent_at + 20),
+    f.order_for_tests("rejected", "1", f.sent_at + 20, { identity: child })]);
+  assert.equal(summary.state, "conflict");
+  assert.equal(db.prepare("SELECT count(*) n FROM orders").get()?.n, 0);
+  assert.deepEqual(f.place.notices_for_tests(), ["manual_review"]);
+});
+
+for (const echoed of [false, true]) {
+  test(`Testnet OID ownership completes a group with ${echoed ? "matching echoed identities" : "reordered unbound array slots"}`, async t => {
+    const { db, ...f } = await create_fixture_for_tests(t, { grouped: true });
+    f.place.record_receipt_for_tests([build_report_for_tests(f.parent, echoed ? "42" : "43", echoed),
+      build_report_for_tests(child, echoed ? "43" : "42", echoed)]);
+    const at = f.sent_at + 20;
+    const summary = f.place.run([f.order_for_tests("filled", "0", at),
+      f.order_for_tests("rejected", "1", at, { identity: child, oid: 43 })], [f.fill_for_tests(at, "1")]);
+    assert.equal(summary.state, "succeeded");
+    assert.equal(summary.history_complete, true);
+    assert.equal(f.place.job(), "succeeded");
+    assert.equal(f.place.state()?.manual_review_requested_at, null);
+    assert.equal(db.prepare("SELECT parent_order_id FROM orders WHERE exchange_order_id='43'").get()?.parent_order_id, f.order()?.id);
+    assert.deepEqual(f.place.notices_for_tests().sort(), ["fill", "protection_failed"]);
+  });
+}
+
+test("Testnet OID ownership reports a saved rejection once a distinct parent OID is verified", async t => {
+  const { db, ...f } = await create_fixture_for_tests(t, { grouped: true });
+  const at = f.sent_at + 20;
+  const rejected = f.order_for_tests("rejected", "1", at, { identity: child, oid: 43 });
+  const initial = f.place.run([rejected]);
+  assert.deepEqual(f.place.notices_for_tests(), []);
+  assert.equal(initial.protection, "unknown");
+
+  const verified = f.place.run([f.order_for_tests("filled", "0", at)], [f.fill_for_tests(at, "1")]);
+  assert.equal(verified.protection, "insufficient");
+  assert.equal(verified.history_complete, true);
+  assert.equal(f.place.job(), "succeeded");
+  assert.equal(db.prepare("SELECT parent_order_id FROM orders WHERE exchange_order_id='43'").get()?.parent_order_id, f.order()?.id);
+  assert.deepEqual(f.place.notices_for_tests().sort(), ["fill", "protection_failed"]);
+});
+
+for (const conflict of [false, true]) {
+  test(`Testnet OID ownership rechecks a completed group when a ${conflict ? "conflicting" : "matching"} receipt arrives late`, async t => {
+    const { db, ...f } = await create_fixture_for_tests(t, { grouped: true });
+    const at = f.sent_at + 20;
+    const initial = f.place.run([f.order_for_tests("filled", "0", at),
+      f.order_for_tests("rejected", "1", at, { identity: child, oid: 43 })], [f.fill_for_tests(at, "1")]);
+    assert.equal(initial.history_complete, true);
+    assert.equal(f.place.job(), "succeeded");
+    const prior = f.place.state();
+    const saved = db.prepare("SELECT * FROM orders").all();
+    f.place.record_receipt_for_tests([build_report_for_tests(f.parent, conflict ? "43" : "42")]);
+    assert.equal(f.place.job(), "queued");
+    assert.deepEqual(f.place.state(), prior);
+    const summary = f.place.run([]);
+    assert.equal(summary.state, conflict ? "conflict" : "succeeded");
+    assert.equal(summary.history_complete, !conflict);
+    assert.deepEqual(db.prepare("SELECT * FROM orders").all(), saved);
+    assert.deepEqual(f.place.notices_for_tests().sort(), conflict ? ["fill", "manual_review", "protection_failed"] : ["fill", "protection_failed"]);
+    const next_job = f.place.job();
+    // A duplicate sender callback must neither replace the original receipt nor requeue settled work.
+    f.place.record_receipt_for_tests([build_report_for_tests(f.parent, "99")]);
+    assert.equal(db.prepare("SELECT count(*) n FROM context_records WHERE source='hyperliquid:testnet:submission'").get()?.n, 1);
+    assert.equal(f.place.job(), next_job);
+  });
+}
+
+const cancel_cases = [
+  { name: "clock skew", native: "canceled", offset: -40, reply: "acknowledged", expected: "unknown" },
+  { name: "older cancellation", native: "canceled", offset: -200, reply: "acknowledged", expected: "unknown" },
+  { name: "ordered acknowledgment", native: "canceled", offset: 20, reply: "acknowledged", expected: "succeeded" },
+  { name: "fill wins", native: "filled", offset: -40, reply: "acknowledged", expected: "failed" },
+  { name: "venue cancellation", native: "marginCanceled", offset: -40, reply: "acknowledged", expected: "failed" },
+  { name: "explicit rejection", native: "open", offset: 20, reply: "rejected", expected: "failed" },
+] as const;
+
+for (const { name, native, offset, reply, expected } of cancel_cases) test(`Testnet cancel with ${name}`, async t => {
+  const { db, ...f } = await create_fixture_for_tests(t);
+  f.place.run([f.order_for_tests("open", "0.7", f.sent_at + 10)]);
+  const cancel = f.cancel_for_tests(reply);
+  const observation = f.order_for_tests(native, native === "filled" ? "0" : "0.7", f.cancel_at + offset);
+  const summary = cancel.run([observation]);
+  assert.equal(summary.state, expected);
+  assert.equal(cancel.state()?.reconciliation_outcome, expected);
+  assert.equal(summary.history_complete, false);
+  if (expected === "unknown") {
+    assert.equal(cancel.state()?.status, "response_lost");
+    assert.equal(f.order()?.status, "cancelled");
+    assert.equal(cancel.run([observation]).state, "unknown");
+    assert.equal(cancel.run([observation]).state, "unknown");
+    assert.ok(cancel.state()?.manual_review_requested_at);
+  }
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 2);
+  assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+});

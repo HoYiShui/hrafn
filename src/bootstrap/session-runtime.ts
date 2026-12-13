@@ -1,3 +1,4 @@
+import { run_testnet_execution, type TestnetExecution } from "./testnet-execution.js";
 import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
 import { create_hyperliquid_market, type PublicMarketReader } from "../adapters/exchanges/hyperliquid/public-market.js";
@@ -31,7 +32,8 @@ export type RecapBuilder = (claim: Parameters<typeof build_recap_result>[0], sig
 type Simulation = { sender: ReturnType<typeof create_simulator_sender>; fault: Submission["fault"]; fill_quantities?: [string, string] };
 
 export async function start_session_runtime(database: string, sources: FactSources = { accounts: [] }, simulation?: Simulation,
-  public_market: PublicMarketReader = create_hyperliquid_market(false)) {
+  public_market: PublicMarketReader = create_hyperliquid_market(false), testnet_execution?: TestnetExecution) {
+  const testnet = testnet_execution?.grant;
   const path = resolve_core_database(database);
   const lock = acquire_core_lock(path);
   const instance = randomUUID();
@@ -105,7 +107,7 @@ export async function start_session_runtime(database: string, sources: FactSourc
 
   async function record(request: SessionRequest, signal?: AbortSignal) {
     const { operation } = request;
-    const commit = () => db.execute("record_session_command", { ...request, simulate: !!simulation }, signal);
+    const commit = () => db.execute("record_session_command", { ...request, simulate: !!simulation, testnet }, signal);
     if (operation.kind === "create") return commit();
     let activated: string | undefined;
     const reply = await with_session_entry(operation.session_ref, async () => {
@@ -242,7 +244,7 @@ export async function start_session_runtime(database: string, sources: FactSourc
       const market_result = is_market_tool(args.request.tool_name)
         ? await public_market.read_market(market_tool.parse(args.request), signal) : undefined;
       return with_session_entry(args.request.host.scope.session_ref,
-        () => db.execute("commit_session_tool", { ...args, simulate: !!simulation, market_result }, signal));
+        () => db.execute("commit_session_tool", { ...args, simulate: !!simulation, market_result, testnet }, signal));
     },
     run_binding_work,
     invalidate_watch_if_inapplicable,
@@ -321,6 +323,9 @@ export async function start_session_runtime(database: string, sources: FactSourc
         }, signal);
         await setTimeout(100, undefined, { signal }).catch(() => {});
       }
+    },
+    async run_testnet(signal: AbortSignal) {
+      if (testnet_execution) await run_testnet_execution(db, testnet_execution, with_session_entry, signal);
     },
     async run_unbindings(signal: AbortSignal) {
       while (!signal.aborted) {

@@ -6,14 +6,14 @@ English · [简体中文](README.md)
 
 Hrafn is a personal AI assistant for discretionary trading. In a Telegram topic, you can explain why a pullback caught your attention, schedule a review after the close, and compare your reasoning with later fills. The TypeScript backend keeps conversations, reminders, and trading records in SQLite. It can follow up while your client is closed.
 
-**Order execution is limited to local simulation.** Order submission, cancellation, and fill reconciliation for Hyperliquid and Backpack have only been tested with offline replays. Live trading remains unverified.
+**Order submission is off by default.** General and session topics can read public Hyperliquid mainnet data. [Testnet execution](docs/HL_TESTNET.md) requires explicit configuration, a time-limited grant, and approval for each item. It has only been tested with synthetic data. Mainnet order submission is disabled. Backpack orders are covered by offline replays.
 
 ## What it does
 
 - **Ongoing conversations.** Discuss the market in General or start a dedicated session for a trading system. Each trading episode retains the rules and reasoning behind it, even as the conversation continues.
-- **Market and account data.** Grant [read access](docs/READ_ONLY_FACTS.md) and [bind the account](docs/SESSION_BINDINGS.md) separately to inspect the order book, positions, and open orders. Hrafn flags stale or missing source times and omits the affected values.
-- **Scheduled reviews.** Set a [Watch](docs/SESSION_WATCH.md) and reply directly to the reminder with new evidence or a change of plan. A reminder about a deferred proposal only reopens the discussion.
-- **Order decisions.** Approve, reject, or defer individual items in an [order proposal](docs/ORDER_PROPOSALS.md). By default, Hrafn queues approved items. Enable the [local simulator](docs/SIMULATED_EXECUTION.md) to submit simulated orders.
+- **Market and account data.** Enable [public market data](docs/HL_MARKET.md) to query closed candles and snapshots for BTC, ETH, and SOL. Positions and open orders require separate [read access](docs/READ_ONLY_FACTS.md) and an [account binding](docs/SESSION_BINDINGS.md).
+- **Market watches and reviews.** Set a [Watch](docs/SESSION_WATCH.md) for a price crossing or a candle close. Hrafn evaluates simultaneous closes together in each session and can stay silent. With Testnet notifications enabled, verified fills, margin cancellations, and rejected protective orders still generate separate alerts. A deferred proposal only reopens for discussion.
+- **Order decisions.** Approve, reject, or defer individual items in an [order proposal](docs/ORDER_PROPOSALS.md). Try the [local simulator](docs/SIMULATED_EXECUTION.md) first and check the results in the original topic.
 - **Trading recaps.** One episode can span several markets. Hrafn generates a recap once it verifies that all positions have closed. Send `/recap` in the original topic or [compare several episodes](docs/TRADING_EPISODES.md).
 
 ## Quick start
@@ -32,6 +32,8 @@ mise exec -- .cursor/skills/verify-hrafn/verify episodes
 The [three-market replay](.cursor/skills/verify-hrafn/features/episodes.md) opens short positions in BTC, ETH, and SOL and closes them in stages. The episode stays open while the SOL position remains. Hrafn generates a recap once all three positions have closed.
 
 Look for `episodes replay_pass=3 skipped=0 cancelled=0 cleanup=ok` and `scratch cleanup=ok` to confirm that all three checks passed and the replay removed its temporary directory.
+
+To investigate a missing reminder, run `mise exec -- .cursor/skills/verify-hrafn/verify inspect`. This [offline walkthrough](.cursor/skills/verify-hrafn/features/inspect.md) distinguishes a condition that never triggered, a deliberate decision to stay silent, and a delivery failure.
 
 To send your own messages, [configure the database, tool service, and Anthropic Messages model](src/bootstrap/README.md). Set up [Telegram](src/adapters/telegram/README.md) or the [CLI](docs/SESSION_CONVERSATION.md#在本机发送一条合成消息), then run `mise exec -- pnpm dev --roles=core,agent`. On Telegram, send `/session Pullback` in an authorized topic to start a session.
 

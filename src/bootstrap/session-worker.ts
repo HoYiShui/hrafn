@@ -7,8 +7,11 @@ import { episode_operations } from "../trading/episodes.js";
 import { recap_operations } from "../context/recap.js";
 
 import { market_watch_operations } from "../watch/market.js";
+import { testnet_execution_operations } from "../trading/hl-testnet-execution.js";
+import { testnet_reconciliation_operations } from "../trading/hl-testnet-reconciliation.js";
 
-const operations = { ...session_operations, ...execution_operations, ...episode_operations, ...recap_operations, ...market_watch_operations };
+const operations = { ...session_operations, ...execution_operations, ...episode_operations, ...recap_operations,
+  ...market_watch_operations, ...testnet_execution_operations, ...testnet_reconciliation_operations };
 export type SessionOperations = typeof operations;
 
 if (!parentPort) throw new Error("Session worker requires core");

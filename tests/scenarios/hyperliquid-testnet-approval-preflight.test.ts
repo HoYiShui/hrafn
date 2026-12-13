@@ -1,0 +1,464 @@
+import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { DatabaseSync } from "node:sqlite";
+import { test, type TestContext } from "node:test";
+import { computeAddress } from "ethers";
+import { z } from "zod";
+import { testnet_freshness_ms } from "../../src/adapters/exchanges/hyperliquid/testnet-info.js";
+import type { TestnetGrant } from "../../src/contracts/hl-testnet.js";
+import { order_publication } from "../../src/contracts/order-proposals.js";
+import { testnet_execution_operations } from "../../src/trading/hl-testnet-execution.js";
+import { testnet_reconciliation_operations } from "../../src/trading/hl-testnet-reconciliation.js";
+import { testnet_request } from "../../src/trading/hl-testnet-records.js";
+import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
+
+const account_address = `0x${"a".repeat(40)}`;
+const synthetic_key = `0x${createHash("sha256").update("offline Testnet approval preflight").digest("hex")}`;
+const signer_address = computeAddress(synthetic_key).toLowerCase();
+const json_object = z.looseObject({});
+const approval_display = z.object({ approve: json_object });
+const publication = z.object({ ...order_publication.shape, actionable_item_refs: z.array(z.uuid()) });
+const cancel_basis = z.object({ items: z.array(z.object({ cancellation: z.object({ filled_quantity: z.string().optional() }).nullable() })) });
+const oid = 71;
+
+async function create_preflight_fixture_for_tests(t: TestContext, { initial_remaining = "1", update_offset = 0,
+  max_total_usdc = "200", place_first = true } = {}) {
+  const app = await create_core_fixture_for_tests(t);
+  const account_ref = randomUUID();
+  const grant: TestnetGrant = { grant_ref: randomUUID(), account_ref, account_address, signer_address, read_revision: 1,
+    starts_at_ms: Date.now() - 1000, expires_at_ms: Date.now() + 60_000, market: "BTC",
+    max_order_usdc: "100", max_total_usdc, max_actions: 4, allow_cancel: true, allow_protection: true };
+  const writes: unknown[] = [];
+  const errors: unknown[] = [];
+  const children = new Set<string>();
+  let preflights = 0;
+  let cloid = "";
+  let created_at = 0;
+  let reconciled_remaining = initial_remaining;
+  let cancel_remaining = initial_remaining;
+  let cancel_update_offset = update_offset;
+  let cancel_unknown = false;
+  let hold_cancel: Promise<void> | undefined;
+  let release_cancel: (() => void) | undefined;
+  const status_response = (remaining: string, offset: number) => ({ status: "order", order: { status: "open",
+    statusTimestamp: created_at + offset, order: { coin: "BTC", side: "B", limitPx: "50", sz: remaining,
+      origSz: "1", oid, timestamp: created_at, cloid, isTrigger: false, triggerPx: "0", reduceOnly: false,
+      isPositionTpsl: false, children: [] } } });
+  const server = createServer(async (req, res) => {
+    try {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const query = json_object.parse(JSON.parse(Buffer.concat(chunks).toString()));
+      const respond = (body: object) => res.end(JSON.stringify(body));
+      if (req.url === "/exchange") {
+        const action = z.object({ type: z.enum(["order", "cancel"]) }).parse(query.action);
+        writes.push(query.action);
+        if (action.type === "cancel") {
+          assert.deepEqual(query.action, { type: "cancel", cancels: [{ a: 0, o: oid }] });
+          return respond({ status: "ok", response: { type: "cancel", data: { statuses: ["success"] } } });
+        }
+        const { orders: [parent, ...protections] } = z.object({ orders: z.array(z.object({ c: z.string() })).min(1) }).parse(query.action);
+        assert.ok(parent);
+        cloid = parent.c;
+        created_at = Date.now() - update_offset;
+        for (const child of protections) children.add(child.c);
+        const statuses = [parent, ...protections].map((_, index) => ({ resting: { oid: oid + index } }));
+        return respond({ status: "ok", response: { type: "order", data: { statuses } } });
+      }
+      assert.equal(req.url, "/info");
+      if (query.type !== "metaAndAssetCtxs" && query.type !== "l2Book") assert.equal(query.user, account_address);
+      switch (query.type) {
+        case "metaAndAssetCtxs": return respond([{ universe: [{ name: "BTC", szDecimals: 4 }] }, [{ markPx: "50" }]]);
+        case "clearinghouseState": return respond({ time: Date.now(), withdrawable: "1000", assetPositions: [] });
+        case "l2Book": return respond({ time: Date.now(), coin: "BTC", levels: [[{ px: "50", sz: "1" }], [{ px: "51", sz: "1" }]] });
+        case "openOrders": return respond([]);
+        case "extraAgents": return respond([{ address: signer_address, validUntil: Date.now() + 60_000 }]);
+        case "userFillsByTime": return respond([]);
+        case "orderStatus": {
+          if (query.oid === oid) {
+            preflights++;
+            await hold_cancel;
+            return respond(cancel_unknown ? { status: "unknownOid" } : status_response(cancel_remaining, cancel_update_offset));
+          }
+          if (typeof query.oid === "string" && children.has(query.oid)) return respond({ status: "unknownOid" });
+          assert.equal(query.oid, cloid);
+          return respond(status_response(reconciled_remaining, update_offset));
+        }
+        default: assert.fail(`Unexpected query ${query.type}`);
+      }
+    } catch (error) {
+      errors.push(error);
+      res.statusCode = 500;
+      res.end();
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { release_cancel?.(); server.closeAllConnections(); server.close(); assert.deepEqual(errors, []); });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const start = () => app.start({ HRAFN_HL_TESTNET_EXECUTE: "true", HRAFN_HL_TESTNET_GRANT: JSON.stringify(grant),
+    HRAFN_HL_TESTNET_SIGNING_KEY: synthetic_key, HL_TESTNET_FIXTURE_URL: `http://127.0.0.1:${address.port}`,
+    HRAFN_HL_READ_REF: account_ref, HYPERLIQUID_NETWORK: "TESTNET", HYPERLIQUID_ACCOUNT_ADDRESS: account_address },
+  "tests/scenarios/hyperliquid-testnet-process.ts");
+  const core = await start();
+  async function stop() {
+    core.child.kill("SIGTERM");
+    const result = await core.finished;
+    assert.equal(result.status, 0, result.stderr);
+  }
+  const post = async (path: string, body: object, id: string = randomUUID()) => json_object.parse(await (await app.api(path,
+    { method: "POST", body, id })).json());
+  assert.equal((await post(`/v1/accounts/${account_ref}/read-authorization`,
+    { action: "grant", expected_revision: 0, confirmed: true })).revision, 1);
+  const session_ref = z.uuid().parse((await post("/v1/sessions", { name: "Offline Testnet preflight" })).session_ref);
+  const path = `/v1/sessions/${session_ref}`;
+  const system = approval_display.parse(await post(path, { kind: "system_version", content: { trading_logic: "synthetic",
+    entry_exit_conditions: "synthetic", position_management: "synthetic" } }));
+  const system_version_ref = z.uuid().parse((await post(path, system.approve)).version_ref);
+  const binding = approval_display.parse(await post(path, { kind: "account_bind", account_ref }));
+  const binding_ref = z.uuid().parse((await post(path, binding.approve)).binding_ref);
+  const propose = async (...intents: object[]) => publication.parse(await post(path, { kind: "order",
+    items: intents.map(intent => ({ account_ref, binding_ref, ...intent })) }));
+  const approve = (proposal: z.output<typeof order_publication>, id?: string) => post(path, proposal.approve, id);
+  const read_view = async (proposal: z.output<typeof order_publication>) =>
+    json_object.parse(await (await app.api(`${path}/views/${proposal.approve.args.view_ref}`)).json());
+  const db = new DatabaseSync(app.db, { readOnly: true });
+  t.after(() => db.close());
+  const quantity = { kind: "absolute", quantity: "1", unit: "base" };
+  const place = (protections: object[] = []) => propose({ action: "place", system_version_ref, market: "BTC", side: "buy",
+    position_effect: "increase", account_impact: "synthetic", protections, quantity,
+    method: { kind: "limit", price: "50", time_in_force: "GTC" } });
+  const order = () => db.prepare("SELECT id,status,filled_quantity,last_observation_id FROM orders").get();
+  if (place_first) {
+    assert.equal((await approve(await place())).state, "approved");
+    await wait_for_for_tests(() => !!order());
+  }
+  const cancel_intent = () => ({ action: "cancel", account_ref, binding_ref, order_ref: order()?.id, reason: "synthetic cancellation" });
+  const cancel = (...siblings: object[]) => propose(cancel_intent(), ...siblings);
+  const revise = (proposal: z.output<typeof order_publication>, retained_item_refs: string[], replacements: object[]) =>
+    post(path, { kind: "replace_proposal_items", args: { proposal_ref: proposal.proposal_ref,
+      expected_view_ref: proposal.approve.args.view_ref, retained_item_refs, replacements } });
+  const item = (ref: string) => db.prepare("SELECT status,execution_json FROM proposal_items WHERE id=?").get(ref);
+  const job = (ref: string) => db.prepare("SELECT status,available_at,created_at FROM jobs WHERE kind='submit_order' AND item_id=?").get(ref);
+  const attempts = () => db.prepare("SELECT operation_key,request_json,status FROM order_attempts ORDER BY rowid").all();
+  const nonce = () => db.prepare("SELECT last_nonce FROM signer_nonces").get()?.last_nonce;
+  const did_delay = (ref: string) => Number(job(ref)?.available_at) > Number(job(ref)?.created_at);
+  const observation_time = () => z.int().parse(db.prepare("SELECT created_at FROM context_records WHERE id=?")
+    .get(z.uuid().parse(order()?.last_observation_id))?.created_at);
+  const seal_time = (proposal: z.output<typeof order_publication>) => z.int().parse(db.prepare("SELECT sealed_at FROM proposal_views WHERE id=?")
+    .get(proposal.approve.args.view_ref)?.sealed_at);
+  return { approve, cancel, cancel_intent, revise, place, read_view, order, item, job, attempts, nonce, writes, did_delay,
+    observation_time, seal_time, start, stop, get preflights() { return preflights; },
+    get_next_for_tests(now: number) {
+      const clock = t.mock.method(Date, "now", () => now);
+      try { return testnet_execution_operations.get_next_testnet_submission.run(db, grant); }
+      finally { clock.mock.restore(); }
+    },
+    restore_legacy_cancel_view_for_tests(proposal: z.output<typeof order_publication>) {
+      using isolated = new DatabaseSync(app.db);
+      const trigger = z.string().parse(isolated.prepare("SELECT sql FROM sqlite_schema WHERE name='proposal_views_no_update'").get()?.sql);
+      isolated.exec("BEGIN IMMEDIATE; DROP TRIGGER proposal_views_no_update;");
+      isolated.prepare(`UPDATE proposal_views SET calculation_basis_json=json_remove(calculation_basis_json,'$.items[0].cancellation.filled_quantity'),
+        display_json=json_set(display_json,'$.text',replace(display_json->>'$.text',' · 累计成交 0','')) WHERE id=?`)
+        .run(proposal.approve.args.view_ref);
+      isolated.exec(trigger);
+      isolated.exec("COMMIT");
+    },
+    reconcile_at_for_tests(now: number, remaining: string) {
+      using isolated = new DatabaseSync(app.db);
+      const clock = t.mock.method(Date, "now", () => now);
+      isolated.exec("BEGIN IMMEDIATE");
+      try {
+        isolated.prepare("UPDATE jobs SET available_at=? WHERE kind='reconcile_order' AND status='queued'").run(now);
+        const access = { account_ref, account_address, read_revision: grant.read_revision };
+        const { get_testnet_reconciliation, apply_testnet_reconciliation } = testnet_reconciliation_operations;
+        const next = get_testnet_reconciliation.run(isolated, access);
+        assert.ok(next);
+        apply_testnet_reconciliation.run(isolated, { access, attempt_ref: next.row.attempt_ref, revision: next.row.revision,
+          fills_through: next.history.through_ms, observations: [
+            { scope: next.request.scope, source: "rest_order_status", market: "BTC", observed_at_ms: now,
+              lookup: { kind: "cloid", value: cloid }, text: JSON.stringify(status_response(remaining, update_offset)) },
+            { scope: next.request.scope, source: "rest_fills", market: "BTC", observed_at_ms: now, aggregate_by_time: false, text: "[]" },
+          ] });
+        isolated.exec("COMMIT");
+      } catch (error) {
+        isolated.exec("ROLLBACK");
+        throw error;
+      } finally { clock.mock.restore(); }
+    },
+    propose_with_other_binding: () => post(path, { kind: "order", items: [{ ...cancel_intent(), binding_ref: randomUUID() }] }),
+    set_cancel_remaining(remaining: string, offset = update_offset) {
+      cancel_remaining = remaining;
+      cancel_update_offset = offset;
+    },
+    set_reconciled_remaining(remaining: string) { reconciled_remaining = remaining; },
+    set_cancel_unknown(value = true) { cancel_unknown = value; },
+    hold_cancel_for_tests() {
+      hold_cancel = new Promise<void>(resolve => { release_cancel = resolve; });
+    },
+    run_cancel_preflight_for_tests(item_ref: string, { observed_at, account_id = account_ref }: { observed_at: number; account_id?: string }) {
+      using isolated = new DatabaseSync(app.db);
+      isolated.exec("BEGIN IMMEDIATE");
+      try {
+        const now = Date.now();
+        const scope = { account_id: account_ref, external_account_id: account_address, exchange: "hyperliquid", network: "testnet" };
+        return testnet_execution_operations.start_testnet_submission.run(isolated, { grant, item_ref,
+          facts: { scope, asset: { network: "testnet", dex: "", coin: "BTC", index: 0, szDecimals: 4 }, observed_at: now,
+            account_at: now, book_at: now, available: "1000", position: "0", bid: "50", ask: "51", mark: "50",
+            open_orders: 0, signer_address, signer_valid_until: now + 60_000 },
+          cancel: { scope: { ...scope, account_id }, source: "rest_order_status", market: "BTC", observed_at_ms: observed_at,
+            lookup: { kind: "oid", value: String(oid) }, text: JSON.stringify(status_response(cancel_remaining, cancel_update_offset)) },
+        });
+      } finally { isolated.exec("ROLLBACK"); }
+    } };
+}
+
+test("Testnet settles an approved cancel when the open order becomes partially filled", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t);
+  const original = await f.cancel();
+  const [item_ref] = original.approve.args.item_refs;
+  assert.ok(item_ref);
+  const nonce = f.nonce();
+  const approval_id = randomUUID();
+  f.set_cancel_remaining("0.7");
+  const accepted = await f.approve(original, approval_id);
+  assert.equal(accepted.state, "approved");
+  await wait_for_for_tests(() => f.item(item_ref)?.status !== "approved" || f.preflights >= 2).catch(error => {
+    throw new Error(`cancel stayed ${f.item(item_ref)?.status}; submit job ${f.job(item_ref)?.status}; order ${f.order()?.status}`, { cause: error });
+  });
+  assert.equal(f.item(item_ref)?.status, "failed", `cancel stayed ${f.item(item_ref)?.status} after ${f.preflights} preflights`);
+  const view = await f.read_view(original);
+  const execution = z.object({ items: z.array(z.object({ execution: z.object({ state: z.literal("failed"),
+    reason: z.literal("cancel_basis_changed"), requires_confirmation: z.literal(true), observation_ref: z.uuid() }) })) }).parse(view);
+  assert.equal(execution.items[0]?.execution.observation_ref, f.order()?.last_observation_id);
+  assert.equal(f.job(item_ref)?.status, "cancelled");
+  assert.equal(f.order()?.filled_quantity, "0.3");
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.attempts().length, 1);
+  assert.equal(f.nonce(), nonce);
+  assert.deepEqual(await f.approve(original, approval_id), accepted);
+  assert.equal((await f.approve(original)).state, "refused");
+  assert.equal(f.job(item_ref)?.status, "cancelled");
+  const fresh = await f.cancel();
+  assert.match(fresh.text, /partially_filled/u);
+  assert.equal(f.writes.length, 1);
+  assert.equal((await f.approve(fresh)).state, "approved");
+  await wait_for_for_tests(() => f.writes.length === 2);
+  assert.deepEqual(f.attempts().map(row => row.operation_key), ["place", "cancel"]);
+  const request = testnet_request.parse(JSON.parse(z.string().parse(f.attempts()[1]?.request_json)));
+  assert.equal(request.operation_key, "cancel");
+  assert.equal(request.target.order_ref, f.order()?.id);
+  assert.equal(request.target.oid, String(oid));
+});
+
+test("Testnet sends zero cancels when cumulative fill goes backwards from 0.3 to 0.1", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { initial_remaining: "0.7" });
+  const original = await f.cancel();
+  const [item_ref] = original.approve.args.item_refs;
+  assert.ok(item_ref);
+  const saved = f.order();
+  const nonce = f.nonce();
+  f.set_cancel_remaining("0.9");
+  assert.equal((await f.approve(original)).state, "approved");
+  await wait_for_for_tests(() => f.writes.length > 1 || Number(f.job(item_ref)?.available_at) > Number(f.job(item_ref)?.created_at));
+  assert.equal(f.writes.length, 1, "an old 0.1 snapshot must leave the 0.3 order untouched and send zero cancels");
+  assert.equal(f.attempts().length, 1);
+  assert.equal(f.nonce(), nonce);
+  assert.deepEqual(f.order(), saved);
+  assert.equal(f.item(item_ref)?.status, "approved");
+  assert.equal(f.job(item_ref)?.status, "queued");
+});
+
+test("Testnet settles a cancel when reconciliation advances a still-partial order", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { initial_remaining: "0.7" });
+  const proposal = await f.cancel();
+  const [ref] = proposal.approve.args.item_refs;
+  assert.ok(ref);
+  const nonce = f.nonce();
+  f.set_cancel_unknown();
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.did_delay(ref));
+  f.set_reconciled_remaining("0.5");
+  await wait_for_for_tests(() => f.job(ref)?.status === "cancelled");
+  assert.equal(f.order()?.filled_quantity, "0.5");
+  assert.equal(f.item(ref)?.status, "failed");
+  assert.match(z.string().parse(f.item(ref)?.execution_json), /cancel_basis_changed/u);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.attempts().length, 1);
+  assert.equal(f.nonce(), nonce);
+});
+
+test("Testnet keeps an approved 0.1 cancel from sending after reconciliation records 0.3 on a rolled-back clock", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { initial_remaining: "0.9" });
+  assert.equal(f.order()?.filled_quantity, "0.1");
+  const initial_at = f.observation_time();
+  await wait_for_for_tests(() => Date.now() > initial_at + 20);
+  const sealed = await f.cancel();
+  const [ref] = sealed.approve.args.item_refs;
+  assert.ok(ref);
+  assert.match(sealed.text, /累计成交 0\.1/u);
+  const before = await f.read_view(sealed);
+  assert.equal(cancel_basis.parse(before.calculation_basis).items[0]?.cancellation?.filled_quantity, "0.1");
+  const nonce = f.nonce();
+  const approval_id = randomUUID();
+  f.set_cancel_unknown();
+  const approved = await f.approve(sealed, approval_id);
+  assert.equal(approved.state, "approved");
+  await wait_for_for_tests(() => f.did_delay(ref));
+  await f.stop();
+
+  const due = z.int().parse(f.job(ref)?.available_at);
+  assert.equal(f.get_next_for_tests(due)?.kind, "cancel");
+  const sealed_at = f.seal_time(sealed);
+  f.reconcile_at_for_tests(sealed_at - 1, "0.7");
+  assert.equal(f.order()?.filled_quantity, "0.3");
+  assert.ok(initial_at < f.observation_time() && f.observation_time() < sealed_at);
+  assert.deepEqual(f.get_next_for_tests(due), { kind: "inapplicable", item_ref: ref });
+  f.set_reconciled_remaining("0.7");
+  f.set_cancel_remaining("0.7");
+  f.set_cancel_unknown(false);
+  await f.start();
+  await wait_for_for_tests(() => f.job(ref)?.status !== "queued");
+  assert.equal(f.job(ref)?.status, "cancelled", "the later 0.3 evidence must require a new approval");
+  assert.equal(f.item(ref)?.status, "failed");
+  assert.match(z.string().parse(f.item(ref)?.execution_json), /cancel_basis_changed/u);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.attempts().length, 1);
+  assert.equal(f.nonce(), nonce);
+  const historical = await f.read_view(sealed);
+  assert.deepEqual(historical.calculation_basis, before.calculation_basis);
+  assert.equal(historical.text, before.text);
+  assert.deepEqual(await f.approve(sealed, approval_id), approved);
+  assert.equal((await f.approve(sealed)).state, "refused");
+  const fresh = await f.cancel();
+  assert.match(fresh.text, /累计成交 0\.3/u);
+  assert.equal(f.writes.length, 1);
+  assert.equal((await f.approve(fresh)).state, "approved");
+  await wait_for_for_tests(() => f.writes.length === 2);
+  assert.deepEqual(f.attempts().map(attempt => attempt.operation_key), ["place", "cancel"]);
+});
+
+test("Testnet requires a replacement view when cumulative fill changes before approval", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { initial_remaining: "0.9" });
+  const first = await f.cancel({ ...f.cancel_intent(), reason: "synthetic sibling" });
+  const [ref, sibling] = z.tuple([z.uuid(), z.uuid()]).parse(first.approve.args.item_refs);
+  assert.deepEqual(first.actionable_item_refs, [ref, sibling]);
+  f.set_reconciled_remaining("0.7");
+  f.set_cancel_remaining("0.7");
+  await wait_for_for_tests(() => f.order()?.filled_quantity === "0.3");
+  const selection = { ...first.approve, args: { ...first.approve.args, item_refs: [ref] } };
+  assert.equal((await f.approve({ ...first, approve: selection })).reason, "binding_or_basis_changed");
+  assert.equal(f.job(ref), undefined);
+  const second = publication.parse(await f.revise(first, [ref], [{ kind: "remove", old_item_refs: [sibling] }]));
+  assert.deepEqual(second.actionable_item_refs, []);
+  assert.match(second.text, /原依据已变化/u);
+  assert.equal((await f.approve(second)).reason, "binding_or_basis_changed");
+  const third = publication.parse(await f.revise(second, [], [{ kind: "replace", old_item_refs: [ref], new_items: [f.cancel_intent()] }]));
+  const [replacement] = z.tuple([z.uuid()]).parse(third.approve.args.item_refs);
+  assert.notEqual(replacement, ref);
+  assert.deepEqual(third.actionable_item_refs, [replacement]);
+  assert.match(third.text, /累计成交 0\.3/u);
+  assert.equal((await f.read_view(first)).text, first.text);
+  assert.equal((await f.approve(second)).reason, "stale_view");
+  assert.equal(f.job(replacement), undefined);
+  assert.equal(f.writes.length, 1);
+  assert.equal((await f.approve(third)).state, "approved");
+  await wait_for_for_tests(() => f.writes.length === 2);
+});
+
+test("Testnet reads legacy cancels but never infers a missing cumulative fill", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t);
+  const pending = await f.cancel();
+  const approved = await f.cancel();
+  const [pending_ref] = z.tuple([z.uuid()]).parse(pending.approve.args.item_refs);
+  const [approved_ref] = z.tuple([z.uuid()]).parse(approved.approve.args.item_refs);
+  const nonce = f.nonce();
+  f.set_cancel_unknown();
+  assert.equal((await f.approve(approved)).state, "approved");
+  await wait_for_for_tests(() => f.did_delay(approved_ref));
+  await f.stop();
+  f.restore_legacy_cancel_view_for_tests(pending);
+  f.restore_legacy_cancel_view_for_tests(approved);
+  assert.deepEqual(f.get_next_for_tests(z.int().parse(f.job(approved_ref)?.available_at)),
+    { kind: "inapplicable", item_ref: approved_ref });
+  f.set_cancel_unknown(false);
+  await f.start();
+  const history = await f.read_view(approved);
+  assert.deepEqual(cancel_basis.parse(history.calculation_basis).items, [{ cancellation: {} }]);
+  assert.doesNotMatch(z.string().parse(history.text), /累计成交/u);
+  assert.equal((await f.approve(pending)).reason, "binding_or_basis_changed");
+  assert.equal(f.job(pending_ref), undefined);
+  await wait_for_for_tests(() => f.job(approved_ref)?.status === "cancelled");
+  assert.match(z.string().parse(f.item(approved_ref)?.execution_json), /cancel_basis_changed/u);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.attempts().length, 1);
+  assert.equal(f.nonce(), nonce);
+  const after = await f.read_view(approved);
+  assert.deepEqual(after.calculation_basis, history.calculation_basis);
+  assert.equal(after.text, history.text);
+});
+
+test("Testnet rejects rollback, expired cancel evidence, and a different account or binding", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { initial_remaining: "0.7", update_offset: 100 });
+  assert.equal((await f.propose_with_other_binding()).state, "refused");
+  const proposal = await f.cancel();
+  const [ref] = proposal.approve.args.item_refs;
+  assert.ok(ref);
+  const order = f.order();
+  const nonce = f.nonce();
+  f.hold_cancel_for_tests();
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.preflights === 1);
+  assert.equal(f.run_cancel_preflight_for_tests(ref, { observed_at: Date.now(), account_id: randomUUID() }), undefined);
+  assert.equal(f.run_cancel_preflight_for_tests(ref, { observed_at: Date.now() - testnet_freshness_ms - 1 }), undefined);
+  f.set_cancel_remaining("0.7", 0);
+  assert.equal(f.run_cancel_preflight_for_tests(ref, { observed_at: Date.now() }), undefined);
+  assert.equal(f.item(ref)?.status, "approved");
+  assert.equal(f.job(ref)?.status, "queued");
+  assert.deepEqual(f.order(), order);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.attempts().length, 1);
+  assert.equal(f.nonce(), nonce);
+});
+
+const protection = (purpose: string, trigger_price: string, limit_price: string) => ({
+  purpose, trigger_basis: "mark", trigger_price, limit_price, quantity: { kind: "absolute", quantity: "1", unit: "base" },
+});
+const group = [protection("take_profit", "61", "60"), protection("stop_loss", "40", "39")];
+
+for (const scenario of [{ cap: "149.99", protections: group },
+  { cap: "300", protections: [protection("take_profit", "121", "120")] }]) {
+  test(`Testnet sends no protected order when a grant limit fails at total cap ${scenario.cap}`, { timeout: 15_000 }, async t => {
+    const f = await create_preflight_fixture_for_tests(t, { place_first: false, max_total_usdc: scenario.cap });
+    const proposal = await f.place(scenario.protections);
+    const [ref] = proposal.approve.args.item_refs;
+    assert.ok(ref);
+    assert.equal((await f.approve(proposal)).state, "approved");
+    await wait_for_for_tests(() => f.writes.length > 0 || f.did_delay(ref));
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.attempts(), []);
+    assert.equal(f.nonce(), undefined);
+  });
+}
+
+test("Testnet spends exactly 150 USDC across three legs and carries that spend into a later approval", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { place_first: false, max_total_usdc: "150" });
+  assert.equal((await f.approve(await f.place(group))).state, "approved");
+  await wait_for_for_tests(() => f.attempts()[0]?.status === "succeeded");
+  const request = testnet_request.parse(JSON.parse(z.string().parse(f.attempts()[0]?.request_json)));
+  assert.equal(request.operation_key, "place");
+  assert.equal(request.notional_usdc, "51");
+  assert.deepEqual(request.orders.map(order => order.price), ["50", "60", "39"]);
+  const nonce = f.nonce();
+  const next = await f.place();
+  const [ref] = next.approve.args.item_refs;
+  assert.ok(ref);
+  assert.equal((await f.approve(next)).state, "approved");
+  await wait_for_for_tests(() => f.writes.length > 1 || f.did_delay(ref));
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.attempts().length, 1);
+  assert.equal(f.nonce(), nonce);
+});

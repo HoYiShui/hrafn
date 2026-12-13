@@ -6,14 +6,14 @@
 
 Hrafn 是为个人主观交易设计的常驻 AI 助手。你可以在 Telegram 里记下为什么关注一次回撤，安排收盘后复查，再回到原话题，对照当时的判断和后来的成交。TypeScript 后端用 SQLite 保存会话、提醒和交易记录。即使你关闭客户端，后端仍能按时提醒你。
 
-**订单执行目前限于本机模拟。** Hyperliquid 和 Backpack 的下单、撤单与成交核对只做过离线回放，尚未通过实盘验收。
+**默认不发单。** 在 General 或原话题里可以查询 Hyperliquid 主网公开行情。[测试网执行](docs/HL_TESTNET.md)需要单独启用、限时授权和逐项批准，目前仅用合成数据验证。主网交易未开放。Backpack 仍处于离线订单回放阶段。
 
 ## 主要能力
 
 - **持续对话**　在 General 里讨论市场。为一套交易系统创建专属会话，在同一话题里跟进多轮交易，保留每轮采用的规则和判断依据。
-- **行情与账户**　分别确认[账户读取权限](docs/READ_ONLY_FACTS.md)和[会话绑定](docs/SESSION_BINDINGS.md)，再查看盘口、持仓与挂单。数据过期或来源时间不明时，Hrafn 会标记状态并留空相应数值。
-- **定时复查**　用 [Watch](docs/SESSION_WATCH.md) 安排提醒。你可以直接回复原提醒，补充证据或调整计划。暂缓提案的复议时间到了，Hrafn 只会重开讨论。
-- **逐项确认**　对同一份[订单提案](docs/ORDER_PROPOSALS.md)中的不同项分别批准、拒绝或暂缓。默认只登记获批项，启用[本机模拟器](docs/SIMULATED_EXECUTION.md)后才能模拟提交。
+- **行情与账户**　启用[公开行情](docs/HL_MARKET.md)后可查 BTC、ETH 和 SOL 的已收盘 K 线和市场快照。查看持仓与挂单还需要[账户读取授权](docs/READ_ONLY_FACTS.md)和[会话绑定](docs/SESSION_BINDINGS.md)。
+- **观察与复议**　用 [Watch](docs/SESSION_WATCH.md) 跟踪价位穿越或收盘。同一会话里同时收盘的周期合并评估，可以保持静默。开启测试网通知后，已核实的成交、保证金取消和保护单拒绝仍会独立通知。到期复议只重开讨论。
+- **逐项确认**　对同一份[订单提案](docs/ORDER_PROPOSALS.md)中的不同项分别批准、拒绝或暂缓。你可以先用[本机模拟器](docs/SIMULATED_EXECUTION.md)演练，随后在原话题查看结果。
 - **交易回顾**　一轮交易可以包含多个币种。Hrafn 核实所有仓位都已平仓后，会生成本轮回顾。在原话题发送 `/recap` 即可查看，也可以[对照多轮交易](docs/TRADING_EPISODES.md)。
 
 ## 快速开始
@@ -32,6 +32,8 @@ mise exec -- .cursor/skills/verify-hrafn/verify episodes
 [三币回放](.cursor/skills/verify-hrafn/features/episodes.md)模拟在同一轮里做空 BTC、ETH 和 SOL，再分批平仓。只剩 SOL 时，这一轮仍在进行。全部平仓后才生成回顾。
 
 输出包含 `episodes replay_pass=3 skipped=0 cancelled=0 cleanup=ok` 和 `scratch cleanup=ok`，表示三项检查通过，临时目录已清理。
+
+想查一条提醒为什么没发，可以运行 `mise exec -- .cursor/skills/verify-hrafn/verify inspect`。这组[离线诊断](.cursor/skills/verify-hrafn/features/inspect.md)演示如何区分没有触发、主动静默和投递失败。
 
 <a name="入口骨架"></a>
 

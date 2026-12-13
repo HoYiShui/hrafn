@@ -123,7 +123,7 @@ export type OrderMethod = Readonly<{ kind: "market" }>
       execution: Readonly<{ kind: "market" }> | Readonly<{ kind: "limit"; price: DecimalString }> }>;
 export type Protection = Readonly<{
   purpose: "take_profit" | "stop_loss"; trigger_price: DecimalString;
-  trigger_basis: "mark" | "last" | "index"; quantity: Quantity;
+  trigger_basis: "mark" | "last" | "index"; quantity: Quantity; limit_price?: DecimalString | undefined;
 }>;
 /** Only proposal items carry requested order intent; no send operation is a tool. */
 export type OrderIntent =

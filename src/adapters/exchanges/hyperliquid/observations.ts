@@ -1,10 +1,10 @@
 import { z } from "zod";
 import { Finance } from "../wire.js";
 import { canonical_decimal, nonnegative_decimal, parse_native_json, positive_decimal, wire_id, wire_time } from "./native.js";
-import { account_scope, address, cloid, exchange_namespace, is_same_account, market, order_lookup,
+import { account_id, account_scope, address, cloid, exchange_namespace, is_same_account, market, native_id, order_lookup,
   timestamp_ms, type AccountScope, type OrderLookup } from "./scope.js";
 
-const side = z.enum(["B", "A"]).transform(value => value === "B" ? "buy" : "sell");
+const side = z.enum(["B", "A"]).transform((value): "buy" | "sell" => value === "B" ? "buy" : "sell");
 const hash = z.string().regex(/^0x[0-9a-fA-F]{64}$/).transform(value => value.toLowerCase());
 const coin = z.string().min(1).max(128);
 const fill = z.object({ coin: market, side, hash, tid: wire_id, oid: wire_id, time: wire_time,
@@ -29,21 +29,20 @@ const ws_fills = z.object({ channel: z.literal("userFills"), data: z.object({ us
 const rest_fills = z.array(z.object({ coin }).passthrough());
 
 const provenance_fields = { scope: account_scope, market, observed_at_ms: z.int().nonnegative().transform(value => timestamp_ms.parse(value)), text: z.string() };
-const envelope = z.discriminatedUnion("source", [
+export const observation_envelope = z.discriminatedUnion("source", [
   z.strictObject({ ...provenance_fields, source: z.literal("rest_fills"), aggregate_by_time: z.literal(false) }),
   z.strictObject({ ...provenance_fields, source: z.literal("ws_fills"), aggregate_by_time: z.literal(false) }),
   z.strictObject({ ...provenance_fields, source: z.literal("rest_order_status"), lookup: order_lookup }),
   z.strictObject({ ...provenance_fields, source: z.literal("ws_order_updates") }),
 ]);
-export type ObservationEnvelope = z.input<typeof envelope>;
+export type ObservationEnvelope = z.input<typeof observation_envelope>;
 
 type FactIdentity = Readonly<{ account_id: AccountScope["account_id"]; exchange_namespace: typeof exchange_namespace;
   exchange_order_id: string }>;
-export type FillFact = Readonly<FactIdentity & {
-  exchange_fill_id: string; price: z.output<typeof positive_decimal>; quantity: z.output<typeof positive_decimal>;
-  fee: z.output<typeof canonical_decimal>; fee_asset: string; executed_at: z.output<typeof wire_time>;
-  market: string; side: z.output<typeof side>; native_hash: string;
-}>;
+export const fill_fact = z.object({ account_id, exchange_namespace: z.literal(exchange_namespace), exchange_order_id: native_id,
+  exchange_fill_id: z.string().max(74), price: positive_decimal, quantity: positive_decimal, fee: canonical_decimal,
+  fee_asset: z.string().max(32), executed_at: timestamp_ms, market, side: z.enum(["buy", "sell"]), native_hash: hash }).readonly();
+export type FillFact = z.output<typeof fill_fact>;
 type OrderFact = Readonly<FactIdentity & {
   status: "unknown" | "open" | "partially_filled" | "filled" | "cancelled" | "rejected";
   price: z.output<typeof nonnegative_decimal>; quantity: z.output<typeof positive_decimal>;
@@ -103,8 +102,30 @@ function parse_order_fact(scope: AccountScope, row: z.output<typeof ws_order>, o
     market: order.coin, side: order.side, client_order_id: order.cloid ?? null };
 }
 
+const testnet_fill_page_limit = 2000;
+const testnet_fill_rows = rest_fills.max(testnet_fill_page_limit);
+export type TestnetFillRange = { start_ms: number; end_ms: number };
+
+export function parse_testnet_fill_page(expected_scope: AccountScope, input: ObservationEnvelope, range: TestnetFillRange) {
+  const { scope, market, observed_at_ms, source, text } = observation_envelope.parse(input);
+  if (source !== "rest_fills" || scope.network !== "testnet" || !is_same_account(expected_scope, scope)) {
+    throw new Error("Hyperliquid Testnet fill page identity mismatch");
+  }
+  const rows = testnet_fill_rows.parse(parse_native_json(text));
+  for (const row of rows) {
+    const time = wire_time.parse(row.time);
+    if (time < range.start_ms || time > range.end_ms || time > observed_at_ms) {
+      throw new Error("Hyperliquid Testnet fill is outside its query range");
+    }
+  }
+  const fills = rows.filter(row => row.coin === market).map(row => parse_fill_fact(scope, row, observed_at_ms));
+  const observation = { scope, market, observed_at_ms, raw_json: text, kind: "fills", source, fills } satisfies Observation;
+  // The limit applies to the account-wide response, before market filtering or deduplication.
+  return { observation, saturated: rows.length === testnet_fill_page_limit };
+}
+
 export function parse_exchange_observation(expected_scope: AccountScope, input: ObservationEnvelope): Observation {
-  const parsed = envelope.parse(input);
+  const parsed = observation_envelope.parse(input);
   const { scope, market: requested_market, observed_at_ms, source, text } = parsed;
   if (!is_same_account(account_scope.parse(expected_scope), scope)) throw new Error("Hyperliquid observation account mismatch");
   const raw = parse_native_json(text);
