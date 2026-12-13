@@ -11,6 +11,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { run_recovery } from "../../ops/sqlite-recovery.js";
 import { ingress_operations, type InboundReceipt, type IngressAuthorization } from "../../src/runtime/ingress.js";
+import { initialize_connection } from "../../src/store/db-connection.js";
 import { record_proposal_decision, seal_proposal_view } from "../../src/trading/proposal-views.js";
 
 const cli = fileURLToPath(new URL("../../ops/sqlite-recovery.ts", import.meta.url));
@@ -403,6 +404,64 @@ test("exact pre-market v1 backups and exports preserve the old schema while rest
   assert.equal(db.prepare("SELECT id FROM inbox_events").get()?.id, receipt.event_ref);
   assert.deepEqual(get_unfinished_work_for_tests(db), original_work);
 });
+
+for (const generation of ["pre-market", "pre-sampling"]) {
+  test(`restore and startup upgrade ${generation} v1 without losing confirmed inputs or approvals`, async () => {
+    using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-legacy-restore-"));
+    const paths = create_paths_for_tests(root.path);
+    assert.match(schema, market_tools);
+    const trigger = "SELECT sql FROM sqlite_schema WHERE name='tools_general_capabilities'";
+    let receipt;
+    let original_work;
+    {
+      const legacy_schema = generation === "pre-market" ? schema.replace(market_tools, "") : schema;
+      using db = open_source_for_tests(paths.backup, legacy_schema);
+      db.exec("DROP TABLE market_watch_state");
+      db.exec("BEGIN IMMEDIATE");
+      receipt = record_input_for_tests(db, 1);
+      seed_unfinished_work_for_tests(db, receipt);
+      db.exec("COMMIT");
+      original_work = get_unfinished_work_for_tests(db);
+      assert.equal(market_tools.test(String(db.prepare(trigger).get()?.sql)), generation === "pre-sampling");
+      db.exec("ANALYZE");
+      assert.equal(db.prepare("PRAGMA journal_mode = DELETE").get()?.journal_mode, "delete");
+    }
+    chmodSync(paths.backup, 0o400);
+    const read_source = () => ({ bytes: readFileSync(paths.backup),
+      stat: statSync(paths.backup, { bigint: true }).mtimeNs, files: readdirSync(join(root.path, "backup")) });
+    const original = read_source();
+    const args = ["restore", "--backup", paths.backup, "--confirmed-ids", paths.manifest, "--output", paths.restored];
+    writeFileSync(paths.manifest, JSON.stringify(["synthetic-missing-original"]), { mode: 0o600 });
+    reject_cli_for_tests("confirmed_id_missing", ...args);
+    assert.deepEqual(read_source(), original);
+    assert.deepEqual(readdirSync(join(root.path, "restore")), ["confirmed.json"]);
+
+    writeFileSync(paths.manifest, JSON.stringify([receipt.event_ref]));
+    const restored = run_cli_for_tests(...args);
+    assert.equal(restored.status, 0, restored.stderr);
+    assert.equal(JSON.parse(restored.stdout).confirmed_ids_checked, 1);
+    assert.deepEqual(read_source(), original);
+    assert.deepEqual(readdirSync(join(root.path, "restore")).sort(), ["confirmed.json", "restored.sqlite"]);
+    using restored_db = new DatabaseSync(paths.restored);
+    assert.equal(restored_db.prepare("PRAGMA journal_mode").get()?.journal_mode, "delete");
+
+    writeFileSync(paths.source, original.bytes, { mode: 0o600 });
+    const startup_db = new DatabaseSync(paths.source);
+    await initialize_connection(startup_db, 1000);
+    using initialized = startup_db;
+    using expected = new DatabaseSync(":memory:");
+    expected.exec(schema);
+    for (const db of [restored_db, initialized]) {
+      assert.deepEqual(db.prepare(trigger).get(), expected.prepare(trigger).get());
+      assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 1);
+      assert.equal(db.prepare("SELECT id FROM inbox_events").get()?.id, receipt.event_ref);
+      assert.deepEqual(get_unfinished_work_for_tests(db), original_work);
+      db.exec("INSERT INTO market_watch_state (watch_id,checked_slot_ms) VALUES ('synthetic-watch',60000)");
+      assert.throws(() => db.exec("DELETE FROM market_watch_state"), /preserve Watch sampling state/u);
+      assert.equal(db.prepare("SELECT checked_slot_ms FROM market_watch_state").get()?.checked_slot_ms, 60_000);
+    }
+  });
+}
 
 test("backup captures a closed pre-market WAL database as a standalone legacy copy", () => {
   using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-legacy-wal-"));

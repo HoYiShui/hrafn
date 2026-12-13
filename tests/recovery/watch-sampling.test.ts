@@ -237,6 +237,28 @@ for (const { cooldown, first, second, elapsed, expected } of [
   });
 }
 
+test("A pre-sampling Watch inherits the cooldown from its last trigger receipt", t => {
+  const app = setup_sampling_for_tests(t);
+  app.sample(0, 11_000, "99");
+  app.sample(1, 58_000, "100");
+  app.sample(2, 11_000, "99");
+  // Recreate the legacy registration and leave its real trigger receipt in place.
+  app.db.prepare(`UPDATE watches SET revision=revision+1,registration_json=json_set(registration_json,
+    '$.market_checked_slot_ms',s.checked_slot_ms,'$.market_bid_baseline',json(s.baseline_json))
+    FROM market_watch_state s WHERE watches.id=s.watch_id AND watches.id=?`).run(app.watch_ref);
+  const schema = z.array(z.object({ sql: z.string() })).parse(app.db.prepare(`SELECT sql FROM sqlite_schema
+    WHERE tbl_name='market_watch_state' AND sql IS NOT NULL ORDER BY type`).all());
+  app.db.exec("DROP TABLE market_watch_state");
+  app.db.exec(schema.map(({ sql }) => sql).join(";\n"));
+
+  app.sample(3, 11_000, "100");
+  assert.deepEqual(app.checks().map(row => row.disposition), ["baseline", "triggered", "no_crossing", "cooldown"]);
+  assert.equal(app.checks().at(-1)?.cooldown_until_ms, start + minute + 58_000 + 120_000);
+  assert.deepEqual(app.emissions(), [`${app.session_ref}:${start + minute}`]);
+  assert.equal(app.db.prepare("SELECT last_trigger_source_time_ms FROM market_watch_state WHERE watch_id=?")
+    .get(app.watch_ref)?.last_trigger_source_time_ms, start + minute + 58_000);
+});
+
 test("A missing book rebuilds the crossing baseline and retains the last emitted source-time cooldown", t => {
   const app = setup_sampling_for_tests(t, 230_000);
   app.sample(0, 11_000, "99");
