@@ -25,7 +25,7 @@ env -i HOME="$root" TMPDIR="$root" TSX_DISABLE_CACHE=1 \
 
 `run` 从空库创建合成数据。旧 core 只向该轮的回环模拟器提交一次，用丢回包制造未决 OrderAttempt。独立 reconciler 只读取原模拟器账本。两次启动恢复侧 core 都关闭订单发送。HTTP 和 Telegram 回放使用进程生成的临时令牌，角色只接收本轮的配置，agent 不启动。
 
-两条命令成功时都输出一行 JSON。核对 `simulator_submissions` 为 `[1,1,1]`，`new_submit_jobs` 为 `0`，两次回执比对都等于 `confirmed_ids_checked`。原 HTTP 批准请求返回原回包。用新 HTTP 请求和原 Telegram 按钮重复批准时，发送模式变化使两条新输入都被拒绝。独立的 `verify` 在私有临时副本上复验两份快照的 SHA-256、完整性、外键和原收件身份，再从 SQLite 检查原核对 Job、OrderAttempt、Order、Fill、Watch、提案项和重复批准。回环授权状态、HTTP 回执比对次数和模拟器提交次数来自 `run` 期间的探针，保存在 `summary.json`。
+两条命令成功时都输出一行 JSON。核对 `simulator_submissions` 为 `[1,1,1]`，`new_submit_jobs` 为 `0`，两次回执比对都等于 `confirmed_ids_checked`。原 HTTP 批准请求返回原回包。用新 HTTP 请求和原 Telegram 按钮重复批准时，发送模式变化使两条新输入都被拒绝。独立的 `verify` 在私有临时副本上复验两份快照的 SHA-256、完整性、外键和原收件身份，再从 SQLite 检查原核对 Job、OrderAttempt、Order、Fill、Watch、提案项和重复批准。`verify` 还会按原 Session 和回调来源核对两条重投记录。交换 HTTP 与 Telegram 的输入引用会使核验失败。回环授权状态、HTTP 回执比对次数和模拟器提交次数来自 `run` 期间的探针，保存在 `summary.json`。
 
 `bundle` 仅包含 `summary.json`、`before.sqlite` 和 `after.sqlite`。目录为 `0700`，文件为 `0600`。源库、运行中的恢复库和校验副本在退出时清理。记录 systemd 退出结果和核验摘要后，移除本轮创建的私有目录。
 

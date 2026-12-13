@@ -53,6 +53,14 @@ export function verify_takeover_receipts(before: DatabaseSync, after: DatabaseSy
   for (const row of expected) assert.deepEqual(restored.get(row.id ?? null), row);
 }
 
+export function verify_replay_channels(db: DatabaseSync, session_ref: string, http_ref: string, telegram_ref: string) {
+  const callback = db.prepare(`SELECT e.source FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id
+    WHERE c.session_id=? AND e.id=? AND e.kind='user_callback'`);
+  assert.equal(callback.get(session_ref, http_ref)?.source, "http");
+  const source = callback.get(session_ref, telegram_ref)?.source;
+  assert.ok(typeof source === "string" && /^telegram:.+$/u.test(source));
+}
+
 async function verify_bundle(bundle: string) {
   assert.ok(lstatSync(bundle).isDirectory(), "Expected a private bundle directory");
   const path = get_private_path(join(bundle, "summary.json"));
@@ -140,6 +148,7 @@ async function verify_bundle(bundle: string) {
     [approval_input_ref, "accepted"], [replay_http_input_ref, "rejected"], [replay_telegram_input_ref, "rejected"],
   ]));
   assert.equal(decisions.length, 3);
+  verify_replay_channels(after, session_ref, replay_http_input_ref, replay_telegram_input_ref);
   const replays = decisions.filter(row => row.outcome === "rejected");
   assert.deepEqual(replays.map(row => row.reason), ["binding_or_basis_changed", "binding_or_basis_changed"]);
   return {

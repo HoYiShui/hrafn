@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { get_private_path } from "../../ops/sqlite-recovery.js";
-import { verify_takeover_receipts, type TakeoverEvidence } from "../../ops/takeover.js";
+import { verify_replay_channels, verify_takeover_receipts, type TakeoverEvidence } from "../../ops/takeover.js";
 import { session_facts } from "../../src/contracts/facts.js";
 import { reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 import { create_reader_for_tests, create_simulator_for_tests } from "../scenarios/simulator/fixture.js";
@@ -267,6 +267,7 @@ test("one restored backup preserves and controls the original attempt, Watch and
   verify_takeover_receipts(original_db, db, [...confirmed_ids].reverse());
   const duplicate = [...confirmed_ids.slice(1), general.event_ref];
   assert.throws(() => verify_takeover_receipts(original_db, db, duplicate), assert.AssertionError);
+  assert.throws(() => verify_takeover_receipts(original_db, db, [...confirmed_ids, randomUUID()]), assert.AssertionError);
   assert.throws(() => verify_takeover_receipts(original_db, db, confirmed_ids.slice(1)), assert.AssertionError);
   assert.throws(() => verify_takeover_receipts(original_db, db, [general.event_ref]), assert.AssertionError);
   const read_attempts = () => db.prepare(attempt_query).all().map(row => attempt_row.parse(row));
@@ -441,6 +442,9 @@ test("one restored backup preserves and controls the original attempt, Watch and
   ]));
   assert.equal(decisions.length, 3);
   assert.equal(decisions[0]?.id, decision_ref);
+  verify_replay_channels(db, session_ref, fresh_receipt.event_ref, replay_receipt.event_ref);
+  assert.throws(() => verify_replay_channels(db, session_ref, replay_receipt.event_ref, fresh_receipt.event_ref), assert.AssertionError);
+  assert.throws(() => verify_replay_channels(db, randomUUID(), fresh_receipt.event_ref, replay_receipt.event_ref), assert.AssertionError);
 
   async function take_control(body: object) {
     return response_body.parse(await require_status(await target.api(path, { method: "POST", id: randomUUID(), body }), 200));
