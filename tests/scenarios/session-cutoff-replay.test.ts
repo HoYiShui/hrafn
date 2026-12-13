@@ -56,6 +56,80 @@ const replay_result = z.object({ state: z.literal("replayed"), record_ref: z.uui
 const known_hour = z.object({ kind: z.literal("known"), value: z.object({ low: z.string(), close: z.string(), close_at_ms: z.int() }) });
 const mark_snapshot = z.object({ hour: known_hour, previous_utc_day_low: object, reclaimed_previous_low: object });
 
+test("a new cutoff replay cannot rewind a Session past a committed Mark observation", async t => {
+  const app = await create_core_fixture_for_tests(t);
+  await app.start();
+  async function create_session_for_tests(name: string) {
+    const created = await app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name } });
+    assert.equal(created.status, 200);
+    return z.uuid().parse(object.parse(await created.json()).session_ref);
+  }
+  const session_ref = await create_session_for_tests("合成回放倒退");
+  const path = `/v1/sessions/${session_ref}`;
+  const post = async (body: object, id = randomUUID()) => {
+    const response = await app.api(path, { method: "POST", id, body });
+    assert.equal(response.status, 200);
+    return object.parse(await response.json());
+  };
+  const early_command = create_replay_for_tests(early_cutoff, "77777.7");
+  const early_id = randomUUID();
+  const early_receipt = await post(early_command, early_id);
+  const early = replay_result.parse(early_receipt);
+  const future_command = create_replay_for_tests(a9_cutoff + hour, "77777.7");
+  const revision = await app.api(path, { method: "POST", id: early_id, body: future_command });
+  assert.equal(revision.status, 409);
+  const invalid = await post({ ...future_command, text: "{}" });
+  assert.equal(invalid.state, "refused");
+  assert.equal(invalid.reason, "invalid_replay");
+
+  const later_command = create_replay_for_tests(a9_cutoff, "77777.7");
+  const later = replay_result.parse(await post(later_command));
+  assert.equal(mark_snapshot.parse(later.snapshot.BTC).hour.value.close, "63358.3");
+
+  const rewind_id = randomUUID();
+  const rewind = await post(early_command, rewind_id);
+  using db = new DatabaseSync(app.db, { readOnly: true });
+  const scope_ref = z.uuid().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
+  const context = (input_ref: string) => build_session_context(db, session_ref, scope_ref, input_ref);
+  if (rewind.state === "replayed") {
+    const accepted = replay_result.parse(rewind);
+    const close = mark_snapshot.parse(accepted.snapshot.BTC).hour.value.close;
+    const leaked = context(accepted.input_ref).records.some(row => row.record_ref === later.record_ref
+      && z.string().parse(row.content_json).includes("63358.3"));
+    assert.fail(`08:25 rewind was accepted with close ${close}. Context contains the 09:00 close 63358.3: ${leaked}`);
+  }
+  assert.equal(rewind.state, "refused");
+  assert.equal(rewind.reason, "replay_cutoff_regressed");
+  assert.match(z.string().parse(rewind.text), /空白.*按.*顺序回放/u);
+  assert.equal(rewind.snapshot, undefined);
+  assert.equal(rewind.record_ref, undefined);
+  assert.deepEqual(await post(early_command, rewind_id), rewind);
+  assert.deepEqual(await post(early_command, early_id), early_receipt);
+  const receipt = await app.api(`/v1/results/${early_id}?scope=session:${session_ref}`);
+  assert.equal(receipt.status, 200);
+  const original = object.parse(await receipt.json());
+  assert.equal(original.event_ref, early.input_ref);
+  assert.equal(original.text, early_receipt.text);
+
+  const mark_path = `${path}/mark-replay`;
+  const loaded = await app.api(`${mark_path}?as_of_ms=${a9_cutoff}`, { method: "POST", body: later_command.text });
+  assert.equal(loaded.status, 200);
+  const evidence = z.object({ evidence: z.object({ record_ref: z.uuid() }) }).parse(await loaded.json()).evidence;
+  const queried = await app.api(`${mark_path}/${evidence.record_ref}?as_of_ms=${early_cutoff}`);
+  assert.equal(queried.status, 200);
+  const facts = z.object({ facts: object }).parse(await queried.json()).facts;
+  assert.deepEqual(facts.BTC, early.snapshot.BTC);
+  assert.doesNotMatch(JSON.stringify(facts), /63358\.3/u);
+  const observations = db.prepare("SELECT id FROM context_records WHERE session_id=? AND source='mark_replay' ORDER BY rowid");
+  assert.deepEqual(observations.all(session_ref).map(row => row.id), [early.record_ref, later.record_ref]);
+
+  const fresh_ref = await create_session_for_tests("空白合成回放");
+  const restarted = await app.api(`/v1/sessions/${fresh_ref}`, { method: "POST", id: randomUUID(), body: early_command });
+  assert.equal(restarted.status, 200);
+  const restarted_replay = replay_result.parse(await restarted.json());
+  assert.deepEqual(restarted_replay.snapshot, early.snapshot);
+});
+
 test("Session context replays only material visible at each cutoff and keeps A9 separate from U10–U12", async t => {
   const app = await create_core_fixture_for_tests(t);
   await app.start();
