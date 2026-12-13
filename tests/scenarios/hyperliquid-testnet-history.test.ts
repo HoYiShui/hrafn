@@ -38,7 +38,7 @@ const topic = { channel: "telegram", chat_id: "-100456", topic: { kind: "topic",
 const telegram_origin = { channel: "telegram", source: "telegram:123", user_id: "456", target: topic, raw: "/start" } as const;
 
 async function create_history_fixture_for_tests(t: TestContext, age_ms = 4000,
-  setup?: { path: string; telegram: boolean; session_created_at?: number }) {
+  setup?: { path?: string; telegram: boolean; session_created_at?: number }) {
   const dir = mkdtempSync(join(tmpdir(), "hrafn-tn-history-"));
   const path = setup?.path ?? join(dir, "synthetic.sqlite");
   const db = new DatabaseSync(path);
@@ -299,6 +299,45 @@ test("Testnet makes reconciled fills and margin cancellations available in Sessi
   assert.equal(notifications()?.length, 2);
 });
 
+test("Testnet preserves prior facts when late fills contradict a snapshot before protection rejection", async t => {
+  const fixture = await create_history_fixture_for_tests(t, 4000, { telegram: true });
+  const at = fixture.sent_at;
+  const rows = [native_fill({ time: at, sz: "0.25" })];
+  let confirmed = false;
+  await start_info_for_tests(t, () => rows, lookup => {
+    if (lookup === stop_loss_cloid) {
+      return confirmed ? { status: "order", order: { status: "reduceOnlyRejected", statusTimestamp: at + 10,
+        order: native_order({ timestamp: at, oid: 42, cloid: lookup, side: "A", limitPx: "1700", sz: "1",
+          triggerPx: "1750", isTrigger: true, reduceOnly: true }) } } : { status: "unknownOid" };
+    }
+    return { status: "order", order: { status: confirmed ? "marginCanceled" : "open", statusTimestamp: at + 10,
+      order: native_order({ timestamp: at, sz: confirmed ? "0.625" : "0.75", cloid }) } };
+  });
+  const orders = () => fixture.db.prepare("SELECT status,filled_quantity,exchange_updated_at FROM orders").all()
+    .map(row => [row.status, row.filled_quantity, row.exchange_updated_at]);
+  const fills = () => fixture.db.prepare("SELECT quantity,executed_at FROM fills ORDER BY executed_at").all()
+    .map(row => [row.quantity, row.executed_at]);
+  const notices = () => (get_session_history.run(fixture.db, fixture.session_ref)?.execution_notifications ?? [])
+    .map(({ kind, delivery }) => [kind, delivery]);
+  assert.equal(await fixture.reconcile(), true);
+  assert.deepEqual(orders(), [["partially_filled", "0.25", at + 10]]);
+  assert.deepEqual(fills(), [["0.25", at]]);
+  assert.deepEqual(notices(), [["fill", "cancelled"]]);
+
+  confirmed = true;
+  rows.push(native_fill({ time: at + 1, tid: 2, sz: "0.125" }));
+  await fixture.restart();
+  assert.equal(await fixture.reconcile(true), true);
+  assert.deepEqual(fixture.summary(), { state: "conflict", history_complete: false });
+  assert.deepEqual(orders(), [["partially_filled", "0.25", at + 10]]);
+  assert.deepEqual(fills(), [["0.25", at]]);
+  assert.deepEqual(notices(), [["fill", "cancelled"], ["manual_review", "queued"]]);
+  const archived = fixture.db.prepare(`SELECT content_json->>'$.fills[0].fact.quantity' quantity,
+    content_json->>'$.fills[0].fact.executed_at' executed_at FROM context_records
+    WHERE source='hyperliquid:testnet:fill_conflict'`).all().map(row => [row.quantity, row.executed_at]);
+  assert.deepEqual(archived, [["0.125", at + 1]]);
+});
+
 test("A silent market Watch preserves Testnet notifications to the original Topic across restarts", { timeout: 25_000 }, async t => {
   const app = await create_core_fixture_for_tests(t);
   const hour = candle_interval_ms["1h"];
@@ -314,8 +353,8 @@ test("A silent market Watch preserves Testnet notifications to the original Topi
         order: native_order({ timestamp: at, oid: 42, cloid: lookup, side: "A", limitPx: "1700", sz: "1",
           triggerPx: "1750", isTrigger: true, reduceOnly: true }) } } : { status: "unknownOid" };
     }
-    return { status: "order", order: { status: confirmed ? "marginCanceled" : "open", statusTimestamp: at + 10,
-      order: native_order({ timestamp: at, sz: confirmed ? "0.625" : "0.75", cloid }) } };
+    return { status: "order", order: { status: confirmed ? "marginCanceled" : "open", statusTimestamp: confirmed ? at + 10 : at,
+      order: native_order({ timestamp: at, sz: confirmed ? "0.555" : "0.75", cloid }) } };
   });
   const deliveries: string[] = [];
   const errors: unknown[] = [];

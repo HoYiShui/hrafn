@@ -594,6 +594,32 @@ test("Testnet rejects excess executions strictly before a saved cumulative snaps
   assert.deepEqual(f.place.notices_for_tests(), ["order_update", "manual_review"]);
 });
 
+for (const child_status of ["rejected", "open", "sibling missing"] as const) {
+  test(`Testnet rolls back a historical excess on the first fill page with ${child_status}`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: child_status === "sibling missing" ? "both" : true,
+      age_ms: day_ms + 5000 });
+    const at = f.sent_at + 20;
+    const child_order = f.order_for_tests(child_status === "open" ? "open" : "rejected", "1", at + 10, { identity: child, oid: 43 });
+    const page_start = () => f.db.prepare(`SELECT error_json->>'$.history.start_ms' start
+      FROM jobs WHERE kind='reconcile_order'`).get()?.start;
+    f.place.run([f.order_for_tests("open", "0.9", at), child_order]);
+    assert.equal(page_start(), f.sent_at - 2000 + day_ms);
+    f.place.run([]);
+    assert.equal(page_start(), null);
+    const saved = f.db.prepare("SELECT * FROM orders ORDER BY exchange_order_id").all();
+    const notices = child_status === "rejected" ? ["order_update"] : [];
+    assert.deepEqual(f.place.notices_for_tests(), notices);
+    await f.restart_for_tests();
+
+    const summary = f.place.run([f.order_for_tests("filled", "0", at + 20)],
+      [f.fill_for_tests(at - 1, "0.2"), f.fill_for_tests(at + 20, "0.8", "100", 2)]);
+    assert.deepEqual({ state: summary.state, history_complete: summary.history_complete, job: f.place.job(),
+      fills: f.db.prepare("SELECT count(*) n FROM fills").get()?.n, notices: f.place.notices_for_tests() },
+    { state: "conflict", history_complete: false, job: "queued", fills: 0, notices: [...notices, "manual_review"] });
+    assert.deepEqual(f.db.prepare("SELECT * FROM orders ORDER BY exchange_order_id").all(), saved);
+  });
+}
+
 test("Testnet accepts an excess execution in the same millisecond as the cumulative snapshot", async t => {
   const f = await create_fixture_for_tests(t, { grouped: true });
   const at = f.sent_at + 20;
@@ -621,6 +647,42 @@ test("Testnet defers protection failure across a missing fill page until the ran
   assert.equal(covered.history_complete, true);
   assert.deepEqual(f.place.notices_for_tests(), ["fill", "protection_failed"]);
 });
+
+for (const { name, offset, gap, late_status, early_notices, final_notices } of [
+  { name: "a gap at the rejection boundary", offset: 0, gap: true, late_status: false,
+    early_notices: ["order_update"], final_notices: ["order_update"] },
+  { name: "a rejection learned during a later page failure", offset: 0, gap: true, late_status: true,
+    early_notices: ["order_update"], final_notices: ["order_update"] },
+  { name: "a rejection one millisecond past the prefix", offset: 1, gap: true, late_status: false,
+    early_notices: [], final_notices: ["order_update"] },
+  { name: "no known cumulative gap", offset: 0, gap: false, late_status: false,
+    early_notices: ["fill"], final_notices: ["fill", "protection_failed"] },
+]) {
+  test(`Testnet handles ${name} when the next fill page is missing`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: true, age_ms: day_ms + 5000 });
+    const boundary = f.sent_at - 2000 + day_ms - 1;
+    const parent = f.order_for_tests("filled", "0", boundary);
+    const rejected = f.order_for_tests("rejected", "1", boundary + offset, { identity: child, oid: 43 });
+    assert.equal(f.place.run(late_status ? [parent] : [parent, rejected], null).protection, "unknown");
+    assert.deepEqual(f.place.notices_for_tests(), []);
+    const first_page = f.place.run([], gap ? [] : [f.fill_for_tests(boundary, "1")]);
+    assert.equal(first_page.protection, "unknown");
+    assert.equal(first_page.history_complete, false);
+    assert.deepEqual(f.place.notices_for_tests(), late_status ? [] : early_notices);
+
+    await f.restart_for_tests();
+    const missing = f.place.run([rejected], null);
+    assert.equal(missing.protection, "unknown");
+    assert.equal(missing.history_complete, false);
+    assert.equal(f.place.job(), "queued");
+    assert.deepEqual(f.place.notices_for_tests(), early_notices);
+
+    const finished = f.place.run([]);
+    assert.equal(finished.protection, gap ? "unknown" : "insufficient");
+    assert.equal(finished.history_complete, !gap);
+    assert.deepEqual(f.place.notices_for_tests(), final_notices);
+  });
+}
 
 test("Testnet cannot verify protection failure across a saturated millisecond", async t => {
   const f = await create_fixture_for_tests(t, { grouped: true });
