@@ -10,6 +10,7 @@ const recap_text = "合成回顾：本轮已核实全平，保留参与和结束
 const raw_source = "synthetic-private-source";
 const system = { trading_logic: "合成趋势", entry_exit_conditions: "合成回撤", position_management: "合成分批" };
 const result_schema = z.looseObject({ state: z.string(), text: z.string() });
+const combined_schema = result_schema.extend({ recaps: z.array(result_schema), text_omitted: z.boolean() });
 type Core = Awaited<ReturnType<typeof create_core_fixture_for_tests>>;
 
 async function post(f: Core, session: string, body: object) {
@@ -56,7 +57,7 @@ function store_recap_job_for_tests(db: DatabaseSync, episode: Episode, status: "
 }
 
 function store_recap_for_tests(db: DatabaseSync, episode: Episode, fields: { text?: string; record_session?: string; revision?: number;
-  source_ref?: string; extra_episode?: string; source?: string } = {}) {
+  source_ref?: string; extra_episode?: string; source?: string; version_ref?: string } = {}) {
   const id = randomUUID();
   const { authorization } = episode;
   const sources = authorization.sources.map((source, i) => i ? source : {
@@ -65,8 +66,9 @@ function store_recap_for_tests(db: DatabaseSync, episode: Episode, fields: { tex
   const product = { ...authorization, kind: "recap", content: fields.text ?? recap_text, sources,
     episode_refs: [...authorization.episode_refs, ...(fields.extra_episode ? [fields.extra_episode] : [])] };
   db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
-    SELECT ?,'recap',id,json_object('episode_ref',?,'system_version_ref',default_version_id),?,1,?,1,? FROM trading_sessions WHERE id=?`)
-    .run(id, episode.id, fields.source ?? "recap", JSON.stringify(product), episode.at, fields.record_session ?? episode.session);
+    SELECT ?,'recap',id,json_object('episode_ref',?,'system_version_ref',coalesce(?,default_version_id)),?,1,?,1,? FROM trading_sessions WHERE id=?`)
+    .run(id, episode.id, fields.version_ref ?? null, fields.source ?? "recap", JSON.stringify(product), episode.at,
+      fields.record_session ?? episode.session);
   const link = db.prepare(`INSERT INTO context_links (id,source_record_id,relation,target_record_id,target_episode_id,created_at)
     VALUES (?,?,'derived_from',?,?,?)`);
   for (const source of sources) link.run(randomUUID(), id, source.record_ref, null, episode.at);
@@ -74,8 +76,17 @@ function store_recap_for_tests(db: DatabaseSync, episode: Episode, fields: { tex
   return id;
 }
 
+function supersede_recap_source_for_tests(db: DatabaseSync, episode: Episode) {
+  const original = episode.authorization.sources[0]?.record_ref;
+  assert.ok(original);
+  assert.equal(db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,supersedes_id,
+    content_json,schema_version,created_at)
+    SELECT ?,kind,session_id,scope_json,source,revision+1,id,content_json,schema_version,? FROM context_records WHERE id=?`)
+    .run(randomUUID(), Date.now(), original).changes, 1);
+}
+
 function protected_state(db: DatabaseSync) {
-  return ["jobs", "trading_episodes", "system_versions", "proposal_decisions", "context_records", "context_links", "agent_runs", "order_attempts"]
+  return ["jobs", "trading_episodes", "system_versions", "proposal_decisions", "context_records", "context_links", "agent_runs", "model_calls", "order_attempts"]
     .map(table => db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
 }
 
@@ -183,13 +194,106 @@ test("HTTP verifies Episode, Job authorization and recap sources before returnin
   const foreign_source = foreign.authorization.sources[0]?.record_ref;
   assert.ok(foreign_source);
   for (const fields of [{ revision: 9 }, { extra_episode: foreign.id }, { source_ref: foreign_source }, { source: "discussion" },
-    { record_session: other }]) {
+    { record_session: other }, { version_ref: randomUUID() }]) {
     store_recap_for_tests(seed, bad, { ...fields, text: raw_source });
     assert.equal((await read()).reason, "no_verified_recap");
   }
   const invalid_job = store_episode_for_tests(seed, own, now + 40);
   store_recap_job_for_tests(seed, { ...invalid_job, authorization: foreign.authorization }, "queued");
   assert.equal((await read()).reason, "no_verified_recap");
+
+  const wrong_scope = store_episode_for_tests(seed, own, now + 50);
+  const unrelated = old.authorization.sources.at(-1);
+  assert.ok(unrelated);
+  const mixed = { ...wrong_scope, authorization: { ...wrong_scope.authorization, sources: [...wrong_scope.authorization.sources, unrelated] } };
+  store_recap_job_for_tests(seed, mixed, "succeeded");
+  store_recap_for_tests(seed, mixed, { text: raw_source });
+  assert.equal((await read()).reason, "no_verified_recap");
+
+  supersede_recap_source_for_tests(seed, old);
+  const stale = await read(old.id);
+  assert.equal(stale.reason, "no_verified_recap");
+  assert.equal(stale.record_ref, undefined);
+});
+
+test("HTTP combines requested recaps in order and retains the original receipt", async t => {
+  const f = await create_core_fixture_for_tests(t);
+  await f.start();
+  const own = z.uuid().parse((await post(f, "", { name: "combined recaps" })).session_ref);
+  const other = z.uuid().parse((await post(f, "", { name: "other session" })).session_ref);
+  await confirm_system(f, own);
+  await confirm_system(f, other);
+  using seed = new DatabaseSync(f.db, { timeout: 1000 });
+  const now = Date.now();
+  const historical = store_episode_for_tests(seed, own, now - 5);
+  store_recap_job_for_tests(seed, historical, "succeeded");
+  const historical_text = "合成旧轮回顾：保留当时的判断。";
+  const historical_record = store_recap_for_tests(seed, historical, { text: historical_text });
+  const upgrade = await post(f, own, { kind: "system_version", content: { ...system, trading_logic: "合成新版" },
+    completed_episode_refs: [historical.id] });
+  assert.equal((await post(f, own, z.looseObject({}).parse(upgrade.approve))).state, "confirmed");
+  const pending = store_episode_for_tests(seed, own, now - 3);
+  const work = store_recap_job_for_tests(seed, pending, "running");
+  const incomplete = store_episode_for_tests(seed, own, now - 2);
+  store_recap_job_for_tests(seed, incomplete, "succeeded");
+  const ongoing = store_episode_for_tests(seed, own, now, false);
+  const foreign = store_episode_for_tests(seed, other, now);
+  store_recap_job_for_tests(seed, foreign, "succeeded");
+  const foreign_record = store_recap_for_tests(seed, foreign, { text: raw_source });
+  const missing_ref = randomUUID();
+  const command = { kind: "read_recap", episode_refs: [pending.id, historical.id, foreign.id, missing_ref, ongoing.id, incomplete.id] };
+  const path = `/v1/sessions/${own}`;
+  const request = (id: string, body: object = command, authorized = true) => f.api(path, { method: "POST", id, body, authorized });
+  async function read(id: string) {
+    const response = await request(id);
+    assert.equal(response.status, 200, await response.clone().text());
+    return combined_schema.parse(await response.json());
+  }
+
+  using audit = new DatabaseSync(f.db, { readOnly: true });
+  const before = protected_state(audit);
+  assert.equal((await request("unauthorized-combined", command, false)).status, 401);
+  for (const [index, fields] of [
+    { episode_refs: [] }, { episode_refs: [historical.id] }, { episode_refs: Array.from({ length: 11 }, () => randomUUID()) },
+    { episode_refs: [historical.id, "invalid"] }, { episode_refs: [historical.id, historical.id] },
+    { episode_refs: [historical.id, historical.id.toUpperCase()] },
+    { episode_refs: [historical.id, pending.id], episode_ref: historical.id },
+  ].entries()) {
+    assert.equal((await request(`invalid-combined-${index}`, { kind: "read_recap", ...fields })).status, 400);
+  }
+  const max = await request("ten", { kind: "read_recap", episode_refs: Array.from({ length: 10 }, () => randomUUID()) });
+  assert.equal(max.status, 200, await max.clone().text());
+  assert.equal(combined_schema.parse(await max.json()).recaps.length, 10);
+  const first = await read("combined");
+  assert.equal(first.state, "recap_combined");
+  assert.equal(first.text_omitted, false);
+  assert.deepEqual(first.recaps.map(r => [r.state, r.episode_ref, r.record_ref, r.progress ?? r.reason]), [
+    ["recap_pending", pending.id, undefined, "running"],
+    ["recap_available", historical.id, historical_record, undefined],
+    ["recap_unavailable", undefined, undefined, "episode_not_found"],
+    ["recap_unavailable", undefined, undefined, "episode_not_found"],
+    ["recap_unavailable", ongoing.id, undefined, "episode_ongoing"],
+    ["recap_unavailable", incomplete.id, undefined, "no_verified_recap"],
+  ]);
+  assert.deepEqual(first.recaps[2], first.recaps[3]);
+  assert.ok(first.text.includes(historical_text) && first.text.includes(historical_record));
+  assert.ok(first.text.indexOf(pending.id) >= 0 && first.text.indexOf(pending.id) < first.text.indexOf(historical.id));
+  const receipt = JSON.stringify(first);
+  for (const value of [foreign.id, missing_ref, foreign_record, raw_source]) assert.ok(!receipt.includes(value));
+  assert.deepEqual(protected_state(audit), before);
+
+  seed.prepare("UPDATE jobs SET status='succeeded',finished_at=?,lease_owner=NULL,lease_expires_at=NULL WHERE id=?").run(now, work);
+  const record_ref = store_recap_for_tests(seed, pending);
+  supersede_recap_source_for_tests(seed, historical);
+  const completed = protected_state(audit);
+  assert.deepEqual(await read("combined"), first);
+  const fresh = await read("fresh-combined");
+  assert.deepEqual(fresh.recaps.slice(0, 2).map(r => [r.state, r.record_ref, r.reason]), [
+    ["recap_available", record_ref, undefined], ["recap_unavailable", undefined, "no_verified_recap"],
+  ]);
+  assert.ok(!fresh.text.includes(historical_text));
+  assert.equal((await request("combined", { ...command, episode_refs: [...command.episode_refs].reverse() })).status, 409);
+  assert.deepEqual(protected_state(audit), completed);
 });
 
 test("Telegram Topic replies use the current authorized user and replay the original receipt", async t => {
@@ -250,4 +354,80 @@ test("Telegram Topic replies use the current authorized user and replay the orig
   assert.equal(prior.get("8"), undefined);
   assert.equal([...tg.messages.values()].at(-1)?.text, recap_text);
   assert.deepEqual(protected_state(audit), before);
+});
+
+test("Telegram delivers combined recaps up to its text limit and offers single lookups above it", async t => {
+  const tg = await create_telegram_fixture_for_tests(t);
+  const f = await create_core_fixture_for_tests(t);
+  await f.start(tg.env);
+  using audit = new DatabaseSync(f.db, { readOnly: true });
+  let id = 0;
+  async function send(text: string) {
+    const count = tg.messages.size;
+    tg.updates.push(telegram_message_for_tests(++id, text, { thread: topic_id }));
+    await wait_for_for_tests(() => tg.calls.some(c => c.method === "getUpdates" && c.args.offset === id + 1));
+    await wait_for_for_tests(() => tg.messages.size === count + 1);
+    const message = [...tg.messages.values()].at(-1);
+    assert.equal(message?.message_thread_id, topic_id);
+    assert.equal(message?.reply_markup, undefined);
+    return z.string().min(1).max(4096).parse(message?.text);
+  }
+
+  await send("/session combined recap topic");
+  const session = z.uuid().parse(audit.prepare("SELECT id FROM trading_sessions WHERE route_json->>'$.topic.topic_id'=?")
+    .get(String(topic_id))?.id);
+  await confirm_system(f, session);
+  using seed = new DatabaseSync(f.db, { timeout: 1000 });
+  const now = Date.now();
+  const older = store_episode_for_tests(seed, session, now - 4);
+  const newer = store_episode_for_tests(seed, session, now - 2);
+  const pending = store_episode_for_tests(seed, session, now);
+  store_recap_job_for_tests(seed, older, "succeeded");
+  store_recap_job_for_tests(seed, newer, "succeeded");
+  store_recap_job_for_tests(seed, pending, "queued");
+  store_recap_for_tests(seed, older);
+  const newer_text = "合成新轮回顾。";
+  const newer_record = store_recap_for_tests(seed, newer, { text: newer_text });
+  const command = `/recap ${newer.id}  ${older.id} ${pending.id}`;
+  const before = protected_state(audit);
+  const normal = await send(command);
+  assert.ok(normal.indexOf(newer_text) >= 0 && normal.indexOf(newer_text) < normal.indexOf(recap_text));
+  assert.ok(normal.includes(newer_record) && normal.includes(pending.id) && normal.includes("正在排队"));
+  assert.match(await send(`/recap ${older.id} ${older.id}`), /以空格分隔/u);
+  assert.deepEqual(protected_state(audit), before);
+
+  const exact_text = `${recap_text}${"合".repeat(4096 - normal.length - 2)}📖`;
+  store_recap_for_tests(seed, older, { text: exact_text });
+  const exact = await send(command);
+  assert.equal(exact.length, 4096);
+  assert.ok(exact.includes(exact_text));
+  const long_text = `${exact_text}。`;
+  const older_record = store_recap_for_tests(seed, older, { text: long_text });
+  const after = protected_state(audit);
+  const compact = await send(command);
+  assert.match(compact, /超过 Telegram 字数限制.*逐个发送 \/recap/u);
+  for (const ref of [newer.id, newer_record, older.id, older_record, pending.id]) assert.ok(compact.includes(ref));
+  assert.match(compact, /正在排队/u);
+  assert.ok(!compact.includes(recap_text) && !compact.includes(newer_text));
+  const receipt = await f.cli(["result", `--request-id=${chat_id}:${id}`, "--scope", `session:${session}`, "--telegram-user", String(user_id)]);
+  assert.equal(receipt.status, 0, receipt.stderr);
+  const reply = result_schema.parse(JSON.parse(receipt.stdout));
+  assert.equal(reply.state, "reply");
+  assert.equal(reply.text, compact);
+  const stored = audit.prepare("SELECT processing_json FROM inbox_events WHERE source='telegram:781' AND source_event_id=?").get(String(id));
+  const { result } = z.object({ result: combined_schema }).parse(JSON.parse(z.string().parse(stored?.processing_json)));
+  assert.equal(result.text_omitted, true);
+  assert.equal(result.text, compact);
+  assert.equal(result.recaps[1]?.text, long_text);
+  const http = combined_schema.parse(await post(f, session, { kind: "read_recap", episode_refs: [newer.id, older.id, pending.id] }));
+  assert.equal(http.text_omitted, false);
+  assert.equal(http.text.length, 4097);
+  assert.ok(http.text.includes(long_text));
+  assert.equal(await send(`/recap ${older.id}`), long_text);
+  assert.deepEqual(protected_state(audit), after);
+
+  const oversized = `${recap_text}${"合".repeat(4097 - recap_text.length)}`;
+  store_recap_for_tests(seed, older, { text: oversized });
+  assert.match(await send(`/recap ${older.id}`), /超过 Telegram 字数限制.*CLI 或 HTTP 单查/u);
+  assert.equal((await post(f, session, { kind: "read_recap", episode_ref: older.id })).text, oversized);
 });

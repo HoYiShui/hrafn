@@ -49,8 +49,10 @@ export function parse_topic_command(input: Input, session: unknown, callback: un
       : { kind: "invalid", session_ref };
   }
   if (/^\/recap(?:\s|$)/u.test(input.text)) {
-    const episode_ref = input.text.slice("/recap".length).trim();
-    const recap = read_recap.safeParse({ kind: "read_recap", episode_ref: episode_ref || undefined });
+    const args = input.text.slice("/recap".length).trim();
+    const episode_refs = args ? args.split(/\s+/u) : [];
+    const recap = read_recap.safeParse({ kind: "read_recap",
+      ...(episode_refs.length > 1 ? { episode_refs } : { episode_ref: episode_refs[0] }) });
     return recap.success ? { kind: "command", session_ref, command: recap.data } : { kind: "invalid_recap", session_ref };
   }
   if (/^\/discuss(?:\s|$)/u.test(input.text)) {

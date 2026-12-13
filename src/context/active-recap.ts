@@ -1,8 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { source_version } from "../contracts/facts.js";
-import type { RecapResult, Session } from "../contracts/session.js";
+import type { CombinedRecapResult, ReadRecap, RecapResult, Session, SessionInput } from "../contracts/session.js";
 
+const telegram_text_limit = 4096;
 const episode = z.object({ id: z.uuid(), status: z.enum(["ongoing", "ended"]), pinned_version_id: z.uuid(),
   attribution_record_id: z.uuid(), closure_record_id: z.uuid().nullable() });
 const recap_basis = z.strictObject({ kind: z.literal("recap"), episode_refs: z.tuple([z.uuid()]),
@@ -35,7 +36,7 @@ function get_verified_recap(db: DatabaseSync, session_ref: string, ended: Episod
   return null;
 }
 
-export function read_episode_recap(db: DatabaseSync, { session_ref, scope_ref }: Session, requested_ref?: string): RecapResult {
+function read_episode_recap(db: DatabaseSync, { session_ref, scope_ref }: Session, requested_ref?: string): RecapResult {
   const columns = "SELECT id,status,pinned_version_id,attribution_record_id,closure_record_id FROM trading_episodes WHERE session_id=?";
   const row = requested_ref === undefined
     ? db.prepare(`${columns} AND status='ended' ORDER BY finished_at DESC,started_at DESC,id DESC LIMIT 1`).get(session_ref)
@@ -59,8 +60,11 @@ export function read_episode_recap(db: DatabaseSync, { session_ref, scope_ref }:
   const refs = new Set<string>(basis.sources.map(source => source.record_ref));
   if (refs.size !== basis.sources.length || !refs.has(ended.attribution_record_id)
     || !ended.closure_record_id || !refs.has(ended.closure_record_id)) return unavailable;
-  const evidence = db.prepare("SELECT 1 FROM context_records WHERE session_id=? AND id=? AND revision=?");
-  if (!basis.sources.every(source => evidence.get(session_ref, source.record_ref, source.revision))) return unavailable;
+  const evidence = db.prepare(`SELECT 1 FROM context_records r WHERE r.session_id=? AND r.id=? AND r.revision=?
+    AND r.account_id IS NULL AND r.kind='attribution' AND r.scope_json->>'episode_ref'=? AND r.source=?
+    AND NOT EXISTS (SELECT 1 FROM context_records WHERE supersedes_id=r.id)`);
+  if (!basis.sources.every(({ record_ref, revision }) => evidence.get(session_ref, record_ref, revision, episode_ref,
+    record_ref === ended.closure_record_id ? "episode:closure" : "episode:participation"))) return unavailable;
 
   if (job.status === "queued" || job.status === "running") return { state: "recap_pending", episode_ref, progress: job.status,
     text: job.status === "queued" ? "该轮次的回顾正在排队。" : "该轮次的回顾正在处理，暂未完成。" };
@@ -68,4 +72,33 @@ export function read_episode_recap(db: DatabaseSync, { session_ref, scope_ref }:
     text: "该轮次的回顾任务已结束，未生成回顾。" };
   const recap = get_verified_recap(db, session_ref, ended, basis);
   return recap ? { state: "recap_available", episode_ref, ...recap } : unavailable;
+}
+
+function format_recap_reference(recap: RecapResult) {
+  const episode = "episode_ref" in recap ? `轮次 ${recap.episode_ref}` : "轮次未知";
+  return recap.state === "recap_available" ? `${episode}\n回顾记录 ${recap.record_ref}` : episode;
+}
+
+function format_combined_recap(recaps: RecapResult[], omit_body = false) {
+  return recaps.map((recap, index) => {
+    const text = omit_body && recap.state === "recap_available" ? "已核验回顾，正文请单查。" : recap.text;
+    return `第 ${index + 1} 项 · ${format_recap_reference(recap)}\n${text}`;
+  }).join("\n\n");
+}
+
+export function read_session_recap(db: DatabaseSync, input: SessionInput, command: ReadRecap): RecapResult | CombinedRecapResult {
+  const text_limit = input.channel === "telegram" ? telegram_text_limit : Infinity;
+  if (!("episode_refs" in command)) {
+    const recap = read_episode_recap(db, input, command.episode_ref);
+    return recap.text.length <= text_limit ? recap : { ...recap,
+      text: `${format_recap_reference(recap)}\n回顾正文超过 Telegram 字数限制。请通过 CLI 或 HTTP 单查。` };
+  }
+
+  const recaps = command.episode_refs.map(ref => read_episode_recap(db, input, ref));
+  const full_text = format_combined_recap(recaps);
+  const text_omitted = full_text.length > text_limit;
+  const text = text_omitted
+    ? `合并回顾超过 Telegram 字数限制。请逐个发送 /recap <轮次 UUID> 查看完整回顾。\n\n${format_combined_recap(recaps, true)}`
+    : full_text;
+  return { state: "recap_combined", recaps, text_omitted, text };
 }
