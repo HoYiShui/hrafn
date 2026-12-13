@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { history } from "../adapters/exchanges/simulator/protocol.js";
+import { found_history, published_order_snapshot, submission_rejection } from "../adapters/exchanges/simulator/protocol.js";
 import { Finance } from "../adapters/exchanges/wire.js";
 import { decimal } from "../contracts/facts.js";
 import { order_intent, type OrderIntentFields } from "../contracts/order-proposals.js";
@@ -59,11 +59,23 @@ function get_approved_item(db: DatabaseSync, item_ref: string) {
     WHERE i.id=? AND i.kind='order' AND i.status IN ('approved','executing')`).get(item_ref));
 }
 
-function get_zero_fill_cancellation_at(db: DatabaseSync, entry: z.infer<typeof attempt>) {
-  if (entry.sent_at === null || entry.status !== "succeeded" || entry.reconciliation_outcome !== "succeeded") return;
-  const [order, other] = db.prepare(`SELECT o.status,o.exchange_order_id,o.account_id,o.filled_quantity,r.content_json,r.observed_at,
+function get_unfilled_termination_at(db: DatabaseSync, entry: z.infer<typeof attempt>) {
+  if (entry.sent_at === null) return;
+  if (entry.status === "failed" && entry.reconciliation_outcome === "failed") {
+    const receipt = db.prepare(`SELECT r.content_json FROM order_attempts a JOIN context_records r ON r.id=a.receipt_record_id
+      WHERE a.id=? AND r.kind='receipt' AND r.source='simulator:submission' AND r.account_id=a.account_id
+        AND r.session_id=a.session_id AND json_extract(r.scope_json,'$.attempt_ref')=a.id
+        AND json_extract(r.scope_json,'$.binding_ref')=a.binding_id AND json_extract(r.scope_json,'$.client_order_id')=a.client_order_id
+        AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.attempt_id=a.id)`).get(entry.attempt_ref);
+    if (typeof receipt?.content_json === "string" && submission_rejection.safeParse(parse_stored_json(receipt.content_json)).success) {
+      return entry.finished_at ?? undefined;
+    }
+    return;
+  }
+  if (entry.status !== "succeeded" || entry.reconciliation_outcome !== "succeeded") return;
+  const [order, other] = db.prepare(`SELECT o.status,o.exchange_order_id,o.account_id,o.filled_quantity,r.source,r.content_json,r.observed_at,
       (o.exchange_namespace='simulator' AND o.attribution_source='submission' AND r.kind='observation'
-        AND r.source='simulator:history' AND r.account_id=o.account_id AND r.session_id=o.origin_session_id
+        AND r.source IN ('simulator:history','simulator:order_event') AND r.account_id=o.account_id AND r.session_id=o.origin_session_id
         AND json_extract(r.scope_json,'$.attempt_ref')=o.attempt_id AND json_extract(r.scope_json,'$.binding_ref')=?
         AND NOT EXISTS (SELECT 1 FROM fills f WHERE f.order_id=o.id)) verified
     FROM orders o JOIN context_records r ON r.id=o.last_observation_id WHERE o.attempt_id=? LIMIT 2`)
@@ -71,8 +83,9 @@ function get_zero_fill_cancellation_at(db: DatabaseSync, entry: z.infer<typeof a
   if (!order || other || order.verified !== 1 || order.status !== "cancelled") return;
   const row = cancelled_order.safeParse(order);
   if (!row.success || !new Finance(row.data.filled_quantity).isZero()) return;
-  const evidence = history.safeParse(parse_stored_json(row.data.content_json));
-  if (!evidence.success || evidence.data.kind !== "found" || evidence.data.fills.length !== 0) return;
+  const schema = order.source === "simulator:history" ? found_history : published_order_snapshot;
+  const evidence = schema.safeParse(parse_stored_json(row.data.content_json));
+  if (!evidence.success || ("fills" in evidence.data && evidence.data.fills.length !== 0)) return;
   const native = evidence.data.order;
   if (native.status === "cancelled" && String(native.order_id) === row.data.exchange_order_id
     && native.client_order_id === entry.client_order_id && native.account_id === `sim-${row.data.account_id}`
@@ -116,9 +129,9 @@ function get_combination_predecessors(db: DatabaseSync, item: z.infer<typeof app
         return blocked("awaiting_combination_predecessor");
       }
       if (entry.sent_at !== null || entry.status === "succeeded") {
-        const cancelled_at = get_zero_fill_cancellation_at(db, entry);
-        attempts.push({ attempt_ref: entry.attempt_ref, observed_after: Math.max(entry.finished_at, cancelled_at ?? 0),
-          requires_accounting: cancelled_at === undefined });
+        const unfilled_at = get_unfilled_termination_at(db, entry);
+        attempts.push({ attempt_ref: entry.attempt_ref, observed_after: Math.max(entry.finished_at, unfilled_at ?? 0),
+          requires_accounting: unfilled_at === undefined });
       }
     }
     if (sibling.status === "completed" && observed.data.length === 0) return blocked("awaiting_combination_predecessor");

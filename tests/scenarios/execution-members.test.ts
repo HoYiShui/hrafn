@@ -121,6 +121,37 @@ test("a replacement displayed before a retained in-flight item waits on the orig
   assert.equal(f.db.prepare("SELECT status FROM jobs WHERE attempt_id=?").get(attempt_ref)?.status, "queued");
 });
 
+for (const source of ["event", "rejection"] as const) {
+  test(`a confirmed zero-effect ${source} releases the next member after an account refresh`, t => {
+    const f = setup_members_for_tests(t);
+    f.observe();
+    const draft = f.present([f.intent, { ...f.intent, market: "ETH" }]);
+    const [first, next] = z.tuple([z.uuid(), z.uuid()]).parse(draft.approve.args.item_refs);
+    f.approve(draft);
+    const { attempt_ref, request } = f.start(first);
+    if (source === "rejection") {
+      f.write(() => execution.record_submission_result.run(f.db, { attempt_ref, result: {
+        kind: "rejected", http_status: 422, reason: "insufficient_account_capacity",
+      } }));
+    } else {
+      const owner = randomUUID();
+      const claim = f.write(() => reconciliation.claim_reconciliation.run(f.db, { owner, now: Date.now() }));
+      assert.ok(claim);
+      const observed_at_ms = Date.now();
+      const ref = { order_id: 1, account_id: request.account_id, client_order_id: request.client_order_id };
+      f.write(() => reconciliation.apply_reconciliation.run(f.db, {
+        owner, attempt_ref, generation: claim.generation, now: observed_at_ms, history: { kind: "unknown", observed_at_ms },
+        events: { observed_at_ms, events: [{ ...ref, kind: "order_snapshot", event_id: "cancelled", revision: 2,
+          order: { ...ref, accepted_at_ms: observed_at_ms, status: "cancelled", quantity: request.quantity,
+            cumulative_filled: "0", remaining_quantity: "0", protection: "not_requested" } }] },
+      }));
+      f.write(() => execution.complete_accepted_items.run(f.db, undefined));
+    }
+    f.observe(facts, { observed_at: Date.now() });
+    assert.deepEqual(get_ready_calculation_for_tests(f.db, next, Date.now()).preceding_attempt_refs, [attempt_ref]);
+  });
+}
+
 for (const cumulative_filled of ["0", "0.004"]) {
   test(`a reconciled zero-remaining cancellation with ${cumulative_filled} filled gates the successor by its observed effect`, t => {
     const f = setup_members_for_tests(t);
@@ -168,11 +199,13 @@ test("a later arrival in the seal millisecond cannot replace the pinned account 
   const snapshot = f.observe(facts, { observed_at: f.now + 1, supersedes: initial });
   const draft = f.present([f.intent]);
   const [item_ref] = z.tuple([z.uuid()]).parse(draft.approve.args.item_refs);
-  const late = f.observe(facts, { supersedes: snapshot });
+  const late = f.observe();
   f.approve(draft);
   const calculation = get_ready_calculation_for_tests(f.db, item_ref, f.now);
   assert.deepEqual(calculation.original_observation, snapshot);
   assert.deepEqual(calculation.current_observation, late);
+  f.observe(facts, { supersedes: calculation.original_observation });
+  assert.deepEqual(calculate_execution(f.db, item_ref, f.now), { kind: "blocked", reason: "original_account_observation_superseded" });
 });
 
 test("an account snapshot arriving after a new seal cannot supply an absent original", t => {
@@ -200,9 +233,11 @@ test("an older seal without an observation reference keeps its strict timestamp 
       VALUES (?,?,?,?,0)`).run(legacy_view, item_ref, draft.proposal_ref, f.scope.session_ref);
     f.db.prepare("UPDATE proposal_views SET sealed_at=created_at WHERE id=?").run(legacy_view);
   });
-  const late = f.observe(facts, { supersedes: original });
+  const late = f.observe();
   f.approve({ ...draft, approve: { ...draft.approve, args: { ...draft.approve.args, view_ref: legacy_view } } });
   const calculation = get_ready_calculation_for_tests(f.db, item_ref, f.now);
   assert.deepEqual(calculation.original_observation, original);
   assert.deepEqual(calculation.current_observation, late);
+  f.observe(facts, { supersedes: calculation.original_observation });
+  assert.deepEqual(calculate_execution(f.db, item_ref, f.now), { kind: "blocked", reason: "original_account_observation_superseded" });
 });
