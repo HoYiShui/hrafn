@@ -11,15 +11,20 @@ import { resolve_core_database } from "./core-lock.js";
 type ReconcileDatabase = DatabaseClient<typeof reconciliation_operations>;
 type SimulatorReader = ReturnType<typeof create_simulator_reader>;
 
-function ignore_unsupported_read(error: unknown): undefined {
-  if (error instanceof SimulatorHttpError && [404, 405, 501].includes(error.status)) return undefined;
+function ignore_unavailable_read(error: unknown): undefined {
+  if (error instanceof SimulatorHttpError && (error.status >= 500 || [404, 405, 408, 429].includes(error.status))) return;
+  if (error instanceof Error && "code" in error && typeof error.code === "string"
+    && ["ABORT_ERR", "ETIMEDOUT", "ECONNRESET", "ECONNREFUSED", "EPIPE"].includes(error.code)) return;
   throw error;
 }
 
 async function read_order_feedback(reader: SimulatorReader, ref: SimOrderRef, signal: AbortSignal) {
   const query_signal = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-  const history = await reader.get_history(ref, query_signal).catch(ignore_unsupported_read);
-  const events = await reader.list_events(ref, query_signal).catch(ignore_unsupported_read);
+  const history_signal = AbortSignal.any([query_signal, AbortSignal.timeout(5_000)]);
+  const history = await reader.get_history(ref, history_signal).catch(ignore_unavailable_read);
+  signal.throwIfAborted();
+  const events = await reader.list_events(ref, query_signal).catch(ignore_unavailable_read);
+  signal.throwIfAborted();
   return { history: history ?? { kind: "unknown", observed_at_ms: Date.now() }, events } satisfies {
     history: History; events: EventBatch | undefined;
   };

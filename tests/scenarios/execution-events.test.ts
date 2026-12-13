@@ -175,6 +175,33 @@ test("merge a fill before its snapshot across restart and add a late fill after 
   assert_no_resend(f);
 });
 
+for (const unavailable of ["/events", "/history"]) {
+  test(`complete feedback settles a lost reply when ${unavailable} returns 503`, { timeout: 20_000 }, async t => {
+    const f = await submit_for_tests(t, "hide_filled_history");
+    await f.simulator.release(f.ref);
+    const access = await start_reader_endpoint_for_tests(t, f.ref, async (path, res) => {
+      if (path === unavailable) res.writeHead(503).end();
+      else if (path === "/history") reply(res, await f.reader.get_history(f.ref));
+      else reply(res, await f.reader.list_events(f.ref));
+    });
+    const run = start_reconciler_for_tests(t, f.path, access);
+    await wait_for_for_tests(() => f.job.get()?.claim_generation === 1 && f.job.get()?.status !== "running");
+    await run.stop();
+    assert.equal(f.job.get()?.status, "succeeded");
+    assert.deepEqual(access.requests, ["GET /history", "GET /events"]);
+    assert.equal(f.attempt.get()?.status, "succeeded");
+    assert.equal(f.order.get()?.status, "filled");
+    const venue = await f.simulator.inspect();
+    assert.equal(venue.receipts.length, 1);
+    assert.equal(venue.fills.length, 1);
+    assert.deepEqual(f.fills.all().map(row => ({ ...row })), venue.fills.map(fill => ({
+      exchange_fill_id: fill.fill_id, quantity: fill.quantity,
+    })));
+    assert.equal(f.db.prepare("SELECT manual_review_requested_at FROM order_attempts").get()?.manual_review_requested_at, null);
+    assert_no_resend(f);
+  });
+}
+
 test("history settles the order when events are empty or unsupported", { timeout: 20_000 }, async t => {
   const f = await submit_for_tests(t, "partial_fill");
   let supported = true;
