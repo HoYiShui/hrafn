@@ -23,4 +23,6 @@
 
 [Hyperliquid 离线核对](../../../../src/adapters/exchanges/hyperliquid/README.md)用 `verify hyperliquid` 检查回执与成交到达顺序、只读核对和账户隔离。
 
+[Backpack 离线核对](../../../../src/adapters/exchanges/backpack/README.md)用 `verify backpack` 核对分批证据、保护状态、终态累计量与重启恢复。即使查询先确认了成交，迟到回执里声明的保护条件也要逐项追踪。当回执与终态累计量矛盾，或同一笔成交的手续费金额或币种互相矛盾时，系统保留核对待办。回放分别验证同批、分批和反序到达。超出批准数量的回执不能核实原订单。保护子单证据矛盾时，父单已核实的成交仍然保留，保护条件继续核对。
+
 [交易轮次和回顾](episodes.md)核对三币成交、分批退出、原系统版本、全平后的回顾以及重启时的输入回执。

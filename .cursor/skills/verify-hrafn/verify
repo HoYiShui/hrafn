@@ -517,6 +517,64 @@ const replays = [
       "a cancelled replay order needs all individual fills for its final remainder",
       "two replay accounts share one signer, never their native orders or fills",
     ], timeout_ms: 60_000 },
+  { name: "backpack", suite: "tests/scenarios/backpack-offline.test.ts",
+    fixtures: ["tests/scenarios/execution-sizing-fixture.ts"], filter: true, expected: [
+      "a read-only reconciler restores the original order and one int64 fill after core exits",
+      "cancellation needs separate approval and independent Cancelled evidence after 202 or a timeout",
+      "an early child failure survives restart and overrides an older armed update",
+      "unassigned child updates require matching account, market, native order and parent evidence",
+      "a filled parent keeps protection pending until the child is terminal (same batch)",
+      "a filled parent keeps protection pending until the child is terminal (parent first)",
+      "a filled parent keeps protection pending until the child is terminal (child first)",
+      "each declared protection needs its own terminal evidence",
+      "the persisted execution receipt requires independent evidence for the same native order",
+      "persisted protection receipts and child evidence stay isolated between accounts sharing order IDs",
+      "persisted protection with no protection terms follows independent child evidence after restart",
+      "persisted protection with receipt only follows independent child evidence after restart",
+      "persisted protection with history only follows independent child evidence after restart",
+      "persisted protection with agreement follows independent child evidence after restart",
+      "persisted protection with price conflict follows independent child evidence after restart",
+      "persisted protection with trigger reference conflict follows independent child evidence after restart",
+      "persisted protection with both protections in the receipt follows independent child evidence after restart",
+      "persisted protection with protections across both sources follows independent child evidence after restart",
+      "a fill without a client id waits for its parent and is persisted once across batches",
+      "buffered fills stay isolated by account, market and native order until identity is known",
+      "Cancelled without a final quantity cannot reuse a previous zero",
+      "Expired without a final quantity cannot reuse a previous zero",
+      "a killed sender leaves a running attempt that only read reconciliation can settle",
+      "late Backpack receipts reconcile verified parents across restart",
+      "a checked duplicate receipt keeps an incomplete fill pending",
+      "an in-flight Backpack read uses the newly committed receipt",
+      "Backpack placement receipt cumulative quantity must agree with independent terminal evidence",
+      "Backpack duplicate trade fees preserve conflicts across reconciliation batches",
+      "a receipt above the approved quantity cannot validate a partially filled order",
+      "Backpack protection waits for consistent terminal child quantities",
+      "Backpack protection retains child fill conflicts without losing the verified parent",
+    ], subtests: [
+      "missing stop", "no protection", "terminal stop", "order identity conflict",
+      "history terms conflict", "unknown response", "checked duplicate",
+      ...["Cancelled", "Expired"].flatMap(status => [
+        "partial receipt above terminal", "partial receipt below terminal", "partial receipt equal to terminal",
+        "new receipt with zero", "partial receipt without cumulative quantity",
+        "partial receipt without cumulative quantity and positive terminal", "statusless receipt above terminal",
+      ].flatMap(name => ["receipt first", "independent read first"].map(order => `${status}, ${name}, ${order}`))),
+      ...["receipt first", "independent read first"].map(order =>
+        `Filled, filled receipt without cumulative quantity and terminal below order total, ${order}`),
+      ...["complete duplicate", "conflicting fee", "conflicting fee asset", "one missing fee", "one missing fee asset"]
+        .flatMap(name => ["one batch", "original row first", "alternate row first"].map(order => `${name}, ${order}`)),
+      ...[
+        "partial without cumulative then cancelled at zero", "partial above cancelled total",
+        "partial with no final cumulative", "partial with no fill details", "partial then cancelled with complete fills",
+        "partial without cumulative then cancelled with complete fills", "terminal snapshot below another terminal snapshot",
+        "filled cumulative below the child order quantity", "conflicting child order quantities",
+        "filled cumulative supplied by complete trade evidence",
+      ].flatMap(name => ["one batch", "forward across restart", "reverse across restart"].map(order => `child ${name}, ${order}`)),
+      ...[
+        "complete repeated fill", "conflicting fee", "conflicting fee asset", "conflicting fill quantity",
+        "conflicting fill price", "one missing fee", "one missing fee asset", "one missing fill price", "both fills missing price",
+      ].flatMap(name => ["one batch", "forward across restart", "reverse across restart", "fill before child link"]
+        .map(order => `child ${name}, ${order}`)),
+    ], timeout_ms: 60_000 },
   { name: "episodes", suite: "tests/scenarios/episodes.test.ts",
     fixtures: [...simulator_fixtures, "tests/scenarios/telegram-fixture.ts", "tests/scenarios/paused-recap.ts"], expected: [
       "three short markets close together and only a separately approved upgrade changes a later episode",
@@ -525,7 +583,7 @@ const replays = [
     ], timeout_ms: 120_000 },
 ];
 
-const modes = ["all", "doctor", "inspect", "health-pin", "session", "session-conversation", "order-proposals", "simulated-execution", "episodes", "hyperliquid"];
+const modes = ["all", "doctor", "inspect", "health-pin", "session", "session-conversation", "order-proposals", "simulated-execution", "episodes", "hyperliquid", "backpack"];
 if (process.argv.length > 3 || !modes.includes(mode)) {
   console.error(`用法：verify [${modes.join("|")}]`);
   process.exit(2);
