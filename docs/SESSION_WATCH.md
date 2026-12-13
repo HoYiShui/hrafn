@@ -25,8 +25,8 @@ printf '%s\n' "$request09" | session09 --request-id review-09 | jq .
 到期后，按提醒编号回复，记录两条未来分支。
 
 ```sh
-session09 | jq '.follow_up[] | {input_ref,text,delivery,event}'
-ref09=$(session09 | jq -er '.follow_up[-1].input_ref')
+session09 | jq '.follow_up[] | select(.event.kind != "market_observation") | {input_ref,text,delivery,event}'
+ref09=$(session09 | jq -er '[.follow_up[] | select(.event.kind != "market_observation")] | last | .input_ref')
 jq -nc --arg ref "$ref09" '{kind:"discuss",follow_up_ref:$ref,text:"等下一次收盘再判断",
   branches:["走强后观察新区间","再破前低时复核原判断"]}' | session09 --request-id discuss-09 | jq .
 session09 | jq '{watches,follow_up,records:.context.records,links:.context.links}'
@@ -35,6 +35,17 @@ session09 | jq '{watches,follow_up,records:.context.records,links:.context.links
 `hrafn session <session_ref>` 读取全量历史。长会话请按下文分页读取。
 
 `follow_up` 保留触发依据、原文和投递状态。HTTP 的 `sent` 表示可从 API 读取。Telegram 的 `sent` 表示已收到渠道成功回执。`discussed` 表示已保存本次观点。后台 Job 只读取授权的讨论记录和修订，另行保存 Memory 与来源边。未来分支不会自动增加观察。最后一次领取的租约过期后，耗尽次数的 Job 进入 `dead_letter`，后续讨论可继续整理。
+
+## 读取 HTTP 行情提醒
+
+在创建行情 Watch 的 HTTP Session 中，用同一个 API 令牌读取 `GET /v1/sessions/<session_ref>`，或运行以下命令。`sid` 使用会话编号。
+
+```sh
+mise exec -- pnpm --silent hrafn session "$sid" |
+  jq '.follow_up[] | select(.event.kind == "market_observation") | {input_ref,message_ref,text,delivery,event}'
+```
+
+分页时用 `--limit 50` 并按[分页步骤](#分页读取长会话)接续，每页都可用同一个 `jq` 筛选。`delivery: sent` 表示提醒已发布到 API。`event.checks` 是这次模型评估的行情检查，同批检查对应一条回复。无回复或尚未发布时没有提醒条目。每次读取都会重新核对 Watch 是否仍适用，以及模型使用的账户事实和来源是否仍可读。取消同批 Watch 可使原混合回复从历史中消失。普通文本的回复继续按[原请求查询](SESSION_CONVERSATION.md#看结果决定下一步)，Telegram 行情提醒在原 Topic 查看。
 
 ## 在 Topic 操作
 
