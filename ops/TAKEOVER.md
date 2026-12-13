@@ -35,7 +35,7 @@ macOS 可在私有目录用相同的 `env -i` 调用 `run` 和 `verify`。`run` 
 
 | 项目 | 测试中的观察与断言 |
 | --- | --- |
-| 独立确认记录 | 在备份前，用认证 HTTP 回执查询记录 14 个 `event_ref`，包括 Telegram 创建 Session、HTTP 原批准、Watch、提案和 General 输入。将 ID 写到恢复侧的独立私有目录，交给 `ops/sqlite-recovery.ts restore --confirmed-ids`。恢复工具逐个验证 ID。接管后用原请求标识和 scope 查询，逐个比较 `event_ref`、`scope_ref` 和 `seq`。 |
+| 独立确认记录 | 在备份前，用认证 HTTP 回执查询记录 14 个 `event_ref`，包括 Telegram 创建 Session、HTTP 原批准、Watch、提案和 General 输入。将 ID 写到恢复侧的独立私有目录，交给 `ops/sqlite-recovery.ts restore --confirmed-ids`。恢复工具逐个验证 ID。该合成场景在停机前确认每条用户消息和回调，因此 `verify` 还从 `before.sqlite` 独立读取所有 `user_message` 和 `user_callback` 的 ID。清单可乱序，缺项、重复或多项都会被拒绝。对每条原输入，比对两份快照的 `id`、`scope_id`、`source`、`source_event_id`、`kind` 和 `seq`。接管后再用原请求标识和 scope 查询，逐个比较 `event_ref`、`scope_ref` 和 `seq`。 |
 | 同一备份 | 停旧 core 并探测旧端口已关闭。用 `ops/sqlite-recovery.ts backup` 和 `restore` 在两个私有目录发布 `0600` 文件。启动恢复侧进程前用只读 SQLite 查询同一副本，核对 `response_lost` attempt、活跃 Watch、待决提案和未触发定时器。 |
 | 只读核对优先 | 使用原模拟器账本注入 `0.004` 的部分成交并撤余。读取令牌可以查询订单历史，用同一令牌请求 `/submit` 得到 `403`。恢复侧仅启动 reconciler，直至原 `reconcile_order` Job 成功。核对原 attempt ID、提案项、绑定、操作键和客户端订单 ID，订单与 Fill 都保留原 Session 归属与模拟器原生 ID。核对期间 core 的 HTTP 端口不可达，模拟器提交回执数组保持原值。 |
 | 授权与接管查询 | 新 core 首次启动时关闭发送。新 API 令牌可读取原 Session、封存展示和回执。旧令牌查询原回执返回 `401`。无效令牌读取 Session 或展示、提交文本或批准也返回 `401`。错误 scope、错误 Telegram 用户的回执查询返回 `404`。旧按钮来自原 Topic 已投递消息，非白名单用户和错误 Topic 的点击未进入 Inbox。 |

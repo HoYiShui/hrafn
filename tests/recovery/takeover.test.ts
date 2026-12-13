@@ -263,7 +263,10 @@ test("one restored backup preserves and controls the original attempt, Watch and
   assert.equal(statSync(backup).mode & 0o777, 0o600);
   assert.equal(statSync(target.db).mode & 0o777, 0o600);
   using db = new DatabaseSync(target.db, { readOnly: true, timeout: 1000 });
+  verify_takeover_receipts(original_db, db, confirmed_ids);
   verify_takeover_receipts(original_db, db, [...confirmed_ids].reverse());
+  const duplicate = [...confirmed_ids.slice(1), general.event_ref];
+  assert.throws(() => verify_takeover_receipts(original_db, db, duplicate), assert.AssertionError);
   assert.throws(() => verify_takeover_receipts(original_db, db, confirmed_ids.slice(1)), assert.AssertionError);
   assert.throws(() => verify_takeover_receipts(original_db, db, [general.event_ref]), assert.AssertionError);
   const read_attempts = () => db.prepare(attempt_query).all().map(row => attempt_row.parse(row));
