@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { api_principal, request_id } from "../adapters/http/protocol.js";
 import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
+import { read_episode_recap } from "../context/active-recap.js";
 import { record_discussion, memory_operations } from "../context/discussion.js";
 import { record_evidence } from "../context/evidence.js";
 import { fact_operations } from "../context/facts.js";
@@ -36,6 +37,7 @@ const operation = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("invalid"), session_ref: z.uuid() }),
   z.strictObject({ kind: z.literal("invalid_watch"), session_ref: z.uuid() }),
   z.strictObject({ kind: z.literal("invalid_discussion"), session_ref: z.uuid() }),
+  z.strictObject({ kind: z.literal("invalid_recap"), session_ref: z.uuid() }),
   z.strictObject({ kind: z.literal("button"), session_ref: z.uuid(), view_ref: z.uuid(), decision,
     message_id: z.int().positive(), ordinal: z.int().min(1).max(8).optional() }),
   z.strictObject({ kind: z.literal("order_selection"), session_ref: z.uuid(), decision,
@@ -110,6 +112,8 @@ function apply_session_command(db: DatabaseSync, input: SessionInput, action: z.
     return { state: "created", text: `已建立 ${action.args.name}，Session ${input.session_ref}。\n请选择哪个合成账户用于此会话？demo-empty 为空，demo-open 已有持仓和挂单。可先确认系统，绑定另行确认。${hint}` };
   }
   if (action.kind === "invalid") return refuse_session_command("invalid_command", "格式有误，请检查 /system、/bind、/unbind 或 /withdraw 的参数。用 /binding 查询本话题，无需参数。放弃误发文本须指定一个输入编号。");
+  if (action.kind === "invalid_recap") return refuse_session_command("invalid_command",
+    "请发送 /recap 查看最近已结束轮次，或发送 /recap 加一个轮次 UUID。");
   if (action.kind === "invalid_discussion") return refuse_session_command("invalid_command",
     "未记录观点。请发送 /discuss 正文，或 /discuss 提醒编号 正文。正文限单行 1 至 300 字。");
   if (action.kind === "invalid_watch") return refuse_session_command("invalid_watch",
@@ -135,6 +139,7 @@ function apply_session_command(db: DatabaseSync, input: SessionInput, action: z.
     return record_session_confirmation(db, input, command);
   }
   const { command } = action;
+  if (command.kind === "read_recap") return read_episode_recap(db, input, command.episode_ref);
   if (command.kind === "withdraw_text" || command.kind === "finish_text") {
     return close_session_text(db, input, command.input_ref, command.kind);
   }
@@ -205,7 +210,9 @@ export const session_operations = {
       system_ref: active.system_ref, input_ref, ...result } });
     db.prepare("UPDATE inbox_events SET semantic_status='processed',processed_at=?,processing_json=? WHERE id=?")
       .run(now, json, input_ref);
-    finish_idle_session_driver(db, active.scope_ref, now);
+    if (operation.kind !== "invalid_recap" && !(operation.kind === "command" && operation.command.kind === "read_recap")) {
+      finish_idle_session_driver(db, active.scope_ref, now);
+    }
     return { kind: "receipt", json } as const;
   }),
   list_closing_bindings: define_operation("read", z.undefined(), list_closing_bindings),

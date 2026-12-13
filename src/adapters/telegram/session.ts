@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { context_command } from "../../contracts/evidence.js";
 import { watch_command, timer_intent } from "../../contracts/watch.js";
-import { create_session, decision, session_draft } from "../../contracts/session.js";
+import { create_session, decision, read_recap, session_draft } from "../../contracts/session.js";
 import { parse_json_with_unique_keys } from "../../contracts/strict-json.js";
 import type { SessionRequest } from "../../tool_runtime/session.js";
 import type { parse_telegram_input } from "./protocol.js";
@@ -47,6 +47,11 @@ export function parse_topic_command(input: Input, session: unknown, callback: un
     const ref = z.uuid().safeParse(input.text.slice(finish ? "/finish ".length : "/withdraw ".length));
     return ref.success ? { kind: "command", session_ref, command: { kind: finish ? "finish_text" : "withdraw_text", input_ref: ref.data } }
       : { kind: "invalid", session_ref };
+  }
+  if (/^\/recap(?:\s|$)/u.test(input.text)) {
+    const episode_ref = input.text.slice("/recap".length).trim();
+    const recap = read_recap.safeParse({ kind: "read_recap", episode_ref: episode_ref || undefined });
+    return recap.success ? { kind: "command", session_ref, command: recap.data } : { kind: "invalid_recap", session_ref };
   }
   if (/^\/discuss(?:\s|$)/u.test(input.text)) {
     const body = input.text.slice("/discuss".length).trim();
