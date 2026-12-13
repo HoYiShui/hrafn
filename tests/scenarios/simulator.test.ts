@@ -7,6 +7,7 @@ import { create_simulator_reader, create_simulator_sender,
   SimulatorHttpError as AdapterHttpError,
 } from "../../src/adapters/exchanges/simulator/client.js";
 import { simulator_account, submission, type SimulatorAccount } from "../../src/adapters/exchanges/simulator/protocol.js";
+import { quantity_units } from "./simulator/protocol.js";
 import { create_reader_for_tests, create_sender_for_tests, create_simulator_for_tests, SimulatorHttpError,
   type Access, type SimOrderRef, type Submission,
 } from "./simulator/fixture.js";
@@ -394,8 +395,23 @@ function assert_account(
   open_orders: NonNullable<SimulatorAccount["open_orders"]> = [],
 ) {
   assert.ok(Number.isSafeInteger(observed_at_ms) && observed_at_ms > 0);
+  const { order_impacts } = account.execution;
+  assert.ok(order_impacts);
+  assert.equal(new Set(order_impacts.map(order => order.client_order_id)).size, order_impacts.length);
+  const accounted = order_impacts.filter(order => quantity_units(order.cumulative_filled) + quantity_units(order.remaining_quantity) > 0n);
+  assert.deepEqual(accounted.map(order => order.client_order_id), accounted_attempt_refs.map(ref => `synthetic-${ref}`));
+  let balance = quantity_units("50000");
+  for (const impact of order_impacts) {
+    assert.ok(impact.accepted_at_ms <= observed_at_ms);
+    const increase = impact.trade.position_effect === "increase";
+    const rate = { BTC: 50_000n, ETH: 2500n, SOL: 100n }[impact.trade.market];
+    const base = quantity_units(impact.cumulative_filled) + (increase ? quantity_units(impact.remaining_quantity) : 0n);
+    assert.equal(quantity_units(impact.collateral), base * rate);
+    balance += increase ? -base * rate : base * rate;
+  }
+  assert.equal(balance, quantity_units(available));
   assert.deepEqual(account, { account_id, positions, open_orders, margin: { kind: "known", value: { asset: "USDC", available } },
-    execution: { frozen: false, combination: "independent", reducible, accounted_attempt_refs } });
+    execution: { frozen: false, combination: "independent", reducible, accounted_attempt_refs, order_impacts } });
 }
 
 function is_account_capacity_error(error: unknown) {
