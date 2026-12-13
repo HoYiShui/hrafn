@@ -4,12 +4,14 @@ import { setTimeout } from "node:timers/promises";
 import { record_inbound_event } from "../../runtime/ingress.js";
 import { retry_database_while_busy, type Database } from "../../store/db.js";
 import type { TelegramClient } from "./client.js";
+import type { TelegramProposalSends } from "./proposal-send.js";
 import { can_access_telegram, parse_telegram_input, parse_telegram_message_id, type TelegramAccess } from "./protocol.js";
 
 export type TelegramPollStatus = { last_poll_at: number | null; connected: boolean };
 
 export async function poll_telegram(
   db: Database, client: TelegramClient, access: TelegramAccess, status: TelegramPollStatus, sessions: SessionRuntime, signal: AbortSignal,
+  proposal_sends?: TelegramProposalSends,
 ): Promise<void> {
   let offset: number | undefined;
   let updated_at = 0;
@@ -26,8 +28,9 @@ export async function poll_telegram(
       for (const update of updates.sort((a, b) => a.update_id - b.update_id)) {
         signal.throwIfAborted();
         if (offset !== undefined && update.update_id < offset) continue;
-        const input = parse_telegram_input(update);
+        const input = parse_telegram_input(update, access.source);
         if (input && can_access_telegram(access, input.target.chat_id, input.user_id)) {
+          let proposal_send_wait: Promise<void> | undefined;
           await retry_database_while_busy(async () => {
             const reply = input.kind === "user_message" ? input.reply : undefined;
             if (reply?.kind === "invalid" || (reply?.kind === "bot_message" && reply.bot_source !== access.source)) return;
@@ -38,6 +41,10 @@ export async function poll_telegram(
               : parse_topic_command(input, scope && "session_ref" in scope ? scope.session_ref : null,
                 update.callback_query, access.source);
             if (operation) {
+              if (operation.kind === "button" && input.kind === "user_callback" && scope && proposal_sends) {
+                await (proposal_send_wait ??= proposal_sends.wait_for_proposal_send_bounded({ scope_ref: scope.id,
+                  source: access.source, target_json: JSON.stringify(input.target), data: input.data }, signal));
+              }
               await sessions.record({ operation, now: Date.now(), request_id: String(update.update_id), origin: {
                 channel: "telegram", source: access.source, user_id: input.user_id, target: input.target,
                 raw: input.kind === "user_message" ? input.text : input.data,

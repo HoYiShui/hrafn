@@ -1,6 +1,6 @@
 ---
 name: verify-hrafn
-description: 在隔离工作树验证 Hrafn 调试 CLI，包括 inspect、send、receipt、health、health-pin、result、facts、account-read、mark-at、session 分页、Session 自由对话和订单展示与选择。
+description: 在隔离工作树验证 Hrafn 调试 CLI，包括 inspect、send、receipt、health、health-pin、result、facts、account-read、mark-at、session 分页、Session 自由对话、订单展示与选择、模拟执行与独立核对。
 ---
 
 # 验证 Hrafn 调试 CLI
@@ -26,7 +26,7 @@ MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NOD
 MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NODE_V8_COVERAGE TSX_DISABLE_CACHE=1 .cursor/skills/verify-hrafn/verify
 ```
 
-[功能地图](features/README.md)列出默认入口覆盖的路径。默认运行驱动隔离 core 和真实 CLI，并运行 27 条回放，包含仓库原有的 26 条和本技能的 Topic 置顶回放。`session`、`session-conversation` 和 `order-proposals` 各用独立 core 和空库。模型、Telegram 及交易所使用本机替身。使用合成账户和临时库。`mark-at` 的直接检查无需 core 或 API 配置。回放按场景名称和通过数核对结果。任一场景缺失、失败、跳过或取消时，入口退出 1。
+[功能地图](features/README.md)列出默认入口覆盖的路径。默认运行驱动隔离 core 和真实 CLI，并运行 41 条回放（含模拟执行的单轮子用例）。`session`、`session-conversation` 和 `order-proposals` 各用独立 core 和空库。模型、Telegram 及交易所使用本机替身。使用合成账户和临时库。`mark-at` 的直接检查无需 core 或 API 配置。回放按场景名称和通过数核对结果。任一场景缺失、失败、跳过或取消时，入口退出 1。
 
 ### Session 自由对话自测
 
@@ -50,6 +50,14 @@ MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NOD
 
 通过 CLI 绑定合成账户、发布并读取两版订单展示、处理拒绝并批准指定子集。重启 core 后用原请求 ID 重投，核对批准和拒绝结果及 `submit_order` 待办 ID。验证范围和退出码见[订单展示与选择](features/order-proposals.md)。
 
+### 模拟执行与独立核对自测
+
+```sh
+MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NODE_V8_COVERAGE TSX_DISABLE_CACHE=1 .cursor/skills/verify-hrafn/verify simulated-execution
+```
+
+通过 `health` 检查真实 core 后，用 `inspect --execution` 校验空库执行计数。专项随后检查 WAL 计数、`facts --refresh` 的比例依据、挂单余量、会话通知分页与模拟执行。子进程使用隔离环境与本机回环，代理和私有配置不传入。默认入口和专项都给模拟执行回放 60 秒。五轮负载独立运行。见[模拟执行与独立核对地图](features/simulated-execution.md)。
+
 ## Evidence
 
 保留入口的标准输出及退出码。证据只包含断言通过后的命令、状态和计数。不要收集原始 CLI 回包、进程日志、数据库、令牌或身份字段。每次运行的脱敏输出可以重定向到工作树内自行指定的证据文件，证据文件不放进提交。
@@ -62,4 +70,4 @@ MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NOD
 
 ## Helpers
 
-`verify` 默认跑全部路径。`verify doctor` 只跑启动诊断。`verify inspect` 复跑仓库的只读检查。`verify health-pin` 检查未启用 Telegram 时的错误回包，并运行两条置顶回放。`verify session` 用真实 CLI 驱动 09 的观察、复议、证据、结构化讨论和 Memory，并验证 [Session 分页](features/session.md#driving-it-with-verify)。`verify session-conversation` 单独检查 [09b 的普通文本与恢复](features/session-conversation.md#driving-it-with-verify)。
+`verify` 默认跑全部路径。`verify doctor` 只跑启动诊断。`verify inspect` 复跑仓库的只读检查。`verify health-pin` 检查未启用 Telegram 时的错误回包，并运行两条置顶回放。`verify session` 用真实 CLI 驱动 09 的观察、复议、证据、结构化讨论和 Memory，并验证 [Session 分页](features/session.md#driving-it-with-verify)。`verify session-conversation` 单独检查 [09b 的普通文本与恢复](features/session-conversation.md#driving-it-with-verify)。`verify simulated-execution` 单独检查[模拟执行与核对](features/simulated-execution.md#运行专项)。

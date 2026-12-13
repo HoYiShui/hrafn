@@ -1,5 +1,5 @@
 import { assembled_roles } from "./assembled.js";
-import { parse_role_config, type RoleConfig } from "./config.js";
+import { parse_role_config_for_startup, type RoleConfig } from "./config.js";
 import { parse_bootstrap_options } from "./options.js";
 
 async function start_role(config: RoleConfig): Promise<void> {
@@ -28,7 +28,7 @@ if (options.kind === "error" || options.value.kind !== "roles" || options.value.
   process.exitCode = 1;
 } else {
   const [role] = options.value.roles;
-  const config = parse_role_config(role, process.env);
+  const config = parse_role_config_for_startup(role, process.env);
   if (config.kind === "error") {
     process.stderr.write(`${role}: ${[...config.error.path, config.error.reason].join(": ")}\n`);
     process.exitCode = 1;

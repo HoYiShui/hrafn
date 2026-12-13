@@ -48,7 +48,8 @@ export function parse_telegram_message_id(message: unknown): string | undefined 
 }
 
 const native_callback = z.looseObject({
-  message: native_message.refine((message) => !has_self_reported_authority(message)), from: native_user,
+  message: native_message.extend({ from: native_reply_parent.shape.from, sender_chat: z.never().optional() })
+    .refine((message) => !has_self_reported_authority(message)), from: native_user,
   data: z.string().min(1).max(64).refine((value) => value.isWellFormed() && !value.includes("\0")),
 }).refine((callback) => !has_self_reported_authority(callback));
 
@@ -76,7 +77,7 @@ function parse_topic_reply(message: z.infer<typeof native_text>, thread: string)
   return { kind: "self_message", message_id: String(message_id) };
 }
 
-export function parse_telegram_input(update: TelegramUpdate) {
+export function parse_telegram_input(update: TelegramUpdate, source?: string) {
   if (has_self_reported_authority(update) || (Object.hasOwn(update, "message") && Object.hasOwn(update, "callback_query"))) return;
   const message = native_text.safeParse(update.message);
   const callback = native_callback.safeParse(update.callback_query);
@@ -94,5 +95,9 @@ export function parse_telegram_input(update: TelegramUpdate) {
     const reply = target.topic.kind === "topic" ? parse_topic_reply(message.data, target.topic.topic_id) : undefined;
     return { ...common, kind: "user_message" as const, text: message.data.text, ...(reply && { reply }) };
   }
-  if (callback.success) return { ...common, kind: "user_callback" as const, data: callback.data.data };
+  if (callback.success) {
+    const author = callback.data.message.from;
+    if (source && author && (!author.is_bot || `telegram:${author.id}` !== source)) return;
+    return { ...common, kind: "user_callback" as const, data: callback.data.data };
+  }
 }

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
 import { z } from "zod";
 import type { TelegramClient, TelegramResult } from "../adapters/telegram/client.js";
+import type { TelegramProposalSends } from "../adapters/telegram/proposal-send.js";
 import { telegram_target, type TelegramAccess } from "../adapters/telegram/protocol.js";
 import { retry_database_while_busy, type Database } from "../store/db.js";
 import type { OutboxClaim, OutboxOutcome } from "./outbox-store.js";
@@ -50,6 +51,7 @@ function defer_pin_verification(claim: OutboxClaim,
 async function deliver_message(
   claim: OutboxClaim, client: TelegramClient, access: TelegramAccess, signal: AbortSignal,
   is_current: () => Promise<boolean>,
+  start_proposal_send: (send: Parameters<TelegramProposalSends["start_proposal_send"]>[0]) => void,
 ): Promise<LocalOutcome> {
   const verify_pin = claim.mode === "verify_pin";
   const target = telegram_target.safeParse(parse_delivery_json(claim.target_snapshot_json));
@@ -102,6 +104,10 @@ async function deliver_message(
     ...(keyboard && { reply_markup: keyboard }),
     ...(claim.operation === "pin" && { disable_notification: true }),
   };
+  if (keyboard && topic.kind === "topic" && content.success && claim.view_id === content.data.session_view) {
+    start_proposal_send({ scope_ref: claim.scope_id, source: access.source, target_json: claim.target_snapshot_json,
+      buttons: keyboard.inline_keyboard.flat().map(button => button.callback_data) });
+  }
   const remote = await client.request(channel_methods[claim.operation], params, signal);
   return read_delivery_receipt(claim, remote, chat_id, thread);
 }
@@ -122,7 +128,9 @@ function read_delivery_receipt(claim: OutboxClaim, remote: TelegramResult, chat_
   return { kind: "response_lost" };
 }
 
-export async function run_outbox(db: Database, client: TelegramClient, access: TelegramAccess, signal: AbortSignal): Promise<void> {
+export async function run_outbox(db: Database, client: TelegramClient, access: TelegramAccess, signal: AbortSignal,
+  proposal_sends?: TelegramProposalSends,
+): Promise<void> {
   const owner = randomUUID();
   const authorization = { source: access.source, users: [...access.users] };
   while (!signal.aborted) {
@@ -136,8 +144,14 @@ export async function run_outbox(db: Database, client: TelegramClient, access: T
       continue;
     }
     const identity = { id: claim.id, owner, claim_generation: claim.claim_generation };
-    const outcome = await deliver_message(claim, client, access, signal,
-      () => retry_database_while_busy(() => db.execute("is_outbox_claim_current", { ...identity, ...authorization }), signal));
-    await retry_database_while_busy(() => db.execute("record_outbox_outcome", { ...identity, now: Date.now(), outcome }), signal);
+    let finish_proposal_send: (() => void) | undefined;
+    try {
+      const outcome = await deliver_message(claim, client, access, signal,
+        () => retry_database_while_busy(() => db.execute("is_outbox_claim_current", { ...identity, ...authorization }), signal),
+        send => { finish_proposal_send = proposal_sends?.start_proposal_send(send); });
+      await retry_database_while_busy(() => db.execute("record_outbox_outcome", { ...identity, now: Date.now(), outcome }), signal);
+    } finally {
+      finish_proposal_send?.();
+    }
   }
 }

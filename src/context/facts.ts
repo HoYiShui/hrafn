@@ -2,16 +2,17 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { simulator_account } from "../adapters/exchanges/simulator/protocol.js";
 import { account_facts, account_observation, get_freshness, market_facts, missing, session_facts,
   source_version, type Observation } from "../contracts/facts.js";
 import { read_grant_revision } from "../contracts/account-read.js";
 import { define_operation } from "../store/db-operation.js";
 import { get_read_grant_revision } from "../trading/account-read.js";
-import { binding_identity, type BindingIdentity } from "../trading/bindings.js";
+import { binding_identity, has_demo_account, type BindingIdentity } from "../trading/bindings.js";
 
 const account_scope = binding_identity.extend({ exchange: z.enum(["backpack", "hyperliquid"]), network: z.string(),
   external_account_id: z.string(), credential_config_ref: z.string(), read_authorization_json: z.string(),
-  capabilities_json: z.string() });
+  capabilities_json: z.string(), demo: z.boolean() });
 export type AccountScope = z.infer<typeof account_scope>;
 const scope = z.strictObject({ session_ref: z.uuid(), account: account_scope.nullable() });
 
@@ -22,13 +23,14 @@ function get_scope(db: DatabaseSync, session_ref: string) {
     a.read_authorization_json,a.capabilities_json FROM account_bindings b JOIN accounts a ON a.id=b.account_id
     JOIN proposal_items i ON i.id=b.approval_item_id AND i.kind='account_bind' AND i.status='completed'
     JOIN proposal_decisions d ON d.id=i.approval_decision_id AND d.outcome='accepted' AND d.action='approve'
-    WHERE b.session_id=? AND b.status='active'`).get(session_ref);
-  return { session_ref, account: row ? account_scope.parse(row) : null };
+    WHERE b.session_id=? AND b.status='active' AND b.closed_at IS NULL`).get(session_ref);
+  return { session_ref, account: row ? account_scope.parse({ ...row, demo: has_demo_account(db, z.string().parse(row.account_ref)) }) : null };
 }
 
 const input = z.strictObject({ scope, market: market_facts.extend({ network: z.string() }).nullable(),
   account: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("unavailable"), reason: z.string() }),
-    z.strictObject({ kind: z.literal("stored") }), z.strictObject({ kind: z.literal("observed"), data: account_observation })]) });
+    z.strictObject({ kind: z.literal("stored") }), z.strictObject({ kind: z.literal("simulated") }),
+    z.strictObject({ kind: z.literal("observed"), data: account_observation })]) });
 export type FactRequest = z.input<typeof input>;
 const unavailable = (reason: string) => ({ status: "unknown" as const, reason });
 
@@ -51,7 +53,41 @@ function primary(data: Observation) {
   return JSON.stringify([data.balances, data.positions, data.margin, data.reported]);
 }
 
+const simulated_content = z.object({ positions: simulator_account.shape.positions, open_orders: simulator_account.shape.open_orders,
+  execution: z.object({ reducible: simulator_account.shape.execution.shape.reducible }) });
+const simulated_observation = source_version.extend({ observed_at_ms: z.int().nonnegative(), content_json: z.string() });
+
+function get_simulated_account_facts(db: DatabaseSync, account: AccountScope) {
+  const { account_ref, session_ref, exchange, network, binding_ref, generation } = account;
+  const row = simulated_observation.safeParse(db.prepare(`SELECT id record_ref, revision, observed_at observed_at_ms, content_json
+    FROM context_records WHERE kind='observation' AND source='synthetic' AND account_id=? AND session_id=?
+      AND json_extract(scope_json,'$.binding_ref')=? AND json_extract(scope_json,'$.generation')=?
+      AND json_type(scope_json,'$.simulator')='true'
+      AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=context_records.id)
+    ORDER BY observed_at DESC, created_at DESC, rowid DESC LIMIT 1`).get(account_ref, session_ref, binding_ref, generation));
+  if (!row.success) return unavailable("not_observed");
+  const { record_ref, revision, observed_at_ms, content_json } = row.data;
+  const source_time_us = String(BigInt(observed_at_ms) * 1000n);
+  const status = get_freshness(source_time_us, observed_at_ms, Date.now());
+  const data = simulated_content.safeParse(JSON.parse(content_json));
+  if (!data.success) return unavailable("incomplete_account_observation");
+  const not_reported = missing("not_reported");
+  const known = <T>(value: T) => ({ kind: "known" as const, value });
+  const { positions, execution: { reducible }, open_orders } = data.data;
+  const current = status === "current";
+  const facts = account_facts.safeParse({ account_ref, binding_ref, generation, exchange, network, observed_at_ms, source_time_us,
+    source: { record_ref, revision }, status, reason: status, balances: not_reported, margin: missing("incomplete_margin"),
+    positions: current ? known(positions.map(p => ({ ...p, entry_price: not_reported, unrealized_pnl: not_reported })))
+      : missing(status),
+    reducible: current ? known(reducible) : missing(status),
+    open_orders: current ? (open_orders ? known(open_orders.map(order => ({ ...order, price: not_reported }))) : not_reported)
+      : missing(status) });
+  return facts.success ? facts.data : unavailable("incomplete_account_observation");
+}
+
 function get_account_facts(db: DatabaseSync, account: AccountScope, request: FactRequest["account"]) {
+  if (request.kind === "simulated") return account.demo ? get_simulated_account_facts(db, account) : unavailable("no_read_authorization");
+  if (account.demo && request.kind === "unavailable") return unavailable(request.reason);
   const grant_revision = get_read_grant_revision(account);
   if (grant_revision === undefined) return unavailable("no_read_authorization");
   if (request.kind === "unavailable") return unavailable(request.reason);

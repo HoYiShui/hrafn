@@ -537,6 +537,7 @@ export type AccountFacts = Readonly<{
   positions: SnapshotField<readonly Readonly<{ market: string; side: "long" | "short";
     quantity: DecimalString; entry_price: SnapshotField<DecimalString>;
     unrealized_pnl: SnapshotField<DecimalString> }>[]>;
+  reducible?: SnapshotField<readonly Readonly<{ market: string; side: "long" | "short"; quantity: DecimalString }>[]> | undefined;
   open_orders: SnapshotField<readonly Readonly<{ exchange_order_id: string; market: string;
     side: "buy" | "sell"; remaining_quantity: DecimalString; price: SnapshotField<DecimalString> }>[]>;
   margin: SnapshotField<Readonly<{ asset: string; equity: DecimalString;

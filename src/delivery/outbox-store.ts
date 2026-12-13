@@ -18,7 +18,8 @@ const instant = z.int().nonnegative();
 const revision = z.int().positive();
 const outbox_candidate = z.object({ id, mode: z.enum(["deliver", "verify_pin"]) });
 const claim_row = outbox_candidate.extend({ claim_generation: revision, attempts: revision, operation: outbox_operation,
-  target_snapshot_json: z.string(), content_json: z.string(), remote_message_id: z.string().nullable() });
+  scope_id: id, view_id: z.string().nullable(), target_snapshot_json: z.string(), content_json: z.string(),
+  remote_message_id: z.string().nullable() });
 export type OutboxClaim = z.infer<typeof claim_row>;
 const health_row = z.object({ scope_id: id, revision, desired_enabled: z.literal([0, 1]),
   target_snapshot_json: z.string(), managed_send_id: id.nullable() });
@@ -330,7 +331,7 @@ export const outbox_operations = {
     const candidate = outbox_candidate.parse(next);
     const row = db.prepare(`UPDATE outbox_messages SET status='sending', attempts=attempts+1, claim_generation=claim_generation+1,
       lease_owner=?, lease_expires_at=? WHERE id=?
-      RETURNING id, claim_generation, attempts, operation, target_snapshot_json, content_json, remote_message_id`)
+      RETURNING id, claim_generation, attempts, operation, scope_id, view_id, target_snapshot_json, content_json, remote_message_id`)
       .get(owner, now + 60_000, candidate.id);
     return claim_row.parse({ ...row, mode: candidate.mode });
   }),

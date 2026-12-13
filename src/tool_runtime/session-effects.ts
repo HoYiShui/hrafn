@@ -20,8 +20,8 @@ function record_input_processing(db: DatabaseSync, { input, target, watch }: Ses
       if (!db.prepare(`SELECT 1 FROM proposal_items i WHERE i.session_id=?
         AND i.${ref.kind === "item" ? "id" : "proposal_id"}=?
         AND (i.status IN ('proposed','deferred') OR (i.kind='order' AND i.status='approved'
-          AND EXISTS (SELECT 1 FROM jobs j WHERE j.item_id=i.id AND j.kind='submit_order' AND j.status='queued')
-          AND NOT EXISTS (SELECT 1 FROM order_attempts a WHERE a.item_id=i.id)))`)
+          AND EXISTS (SELECT 1 FROM jobs j WHERE j.item_id=i.id AND j.kind='submit_order' AND j.status IN ('queued','running'))
+          AND NOT EXISTS (SELECT 1 FROM order_attempts a WHERE a.item_id=i.id AND a.status<>'prepared')))`)
         .get(session_ref, ref.kind === "item" ? ref.item_ref : ref.proposal_ref)) return null;
     }
   }

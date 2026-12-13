@@ -20,6 +20,8 @@
     "test:binding-race": "node --import tsx tests/scenarios/session-race.test.ts --full-race",
     "test:order-proposals": "node --import tsx --test tests/scenarios/order-proposals.test.ts",
     "test:order-proposals-load": "node --import tsx tests/scenarios/order-proposals.test.ts --five-rounds",
+    "test:execution": "node --import tsx --test tests/contracts/reconciler-process.test.ts tests/contracts/simulator-protocol.test.ts tests/scenarios/execution*.test.ts tests/scenarios/reconciliation.test.ts tests/scenarios/simulat*.test.ts tests/cli/inspect-execution.test.ts",
+    "test:execution-load": "node --import tsx tests/scenarios/simulated-execution.test.ts --five-rounds",
     "test:watch": "node --import tsx --test tests/scenarios/watch*.test.ts",
     "test:watch-load": "node --import tsx tests/scenarios/watch-load.test.ts --five-rounds",
     "test:recovery": "node --import tsx --test tests/recovery/*.test.ts",

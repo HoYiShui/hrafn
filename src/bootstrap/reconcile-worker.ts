@@ -1,0 +1,10 @@
+import { parentPort, workerData } from "node:worker_threads";
+import type { WorkerOptions } from "../store/db-protocol.js";
+import { serve_database } from "../store/db-service.js";
+import { reconciliation_operations } from "../trading/reconciliation.js";
+
+if (!parentPort) throw new Error("Reconciliation Worker requires a parent port");
+const port = parentPort;
+const options: WorkerOptions = workerData;
+const { claim_reconciliation, apply_reconciliation } = reconciliation_operations;
+await serve_database(port, options, { claim_reconciliation, apply_reconciliation }, message => port.postMessage(message));

@@ -38,7 +38,7 @@ export type SessionDraft = z.infer<typeof session_draft>;
 export type SessionConfirmation = z.infer<typeof session_confirmation>;
 export type SessionCommand = z.infer<typeof session_command>;
 export type Session = { session_ref: string; scope_ref: string; system_ref: string; version_ref: string | null };
-export type SessionInput = Session & { input_ref: string; seq: number; now: number; channel: "http" | "telegram" };
+export type SessionInput = Session & { input_ref: string; seq: number; now: number; channel: "http" | "telegram"; simulate?: boolean };
 export type SessionResult =
   | WatchResult
   | ContextResult

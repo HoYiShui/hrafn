@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { ParseError } from "../contracts/protocols.js";
 import { assembled_roles } from "./assembled.js";
-import { build_role_env, parse_role_config } from "./config.js";
+import { build_role_env, parse_role_config_for_startup } from "./config.js";
 import { parse_bootstrap_options, type Role } from "./options.js";
 
 const usage = `Usage: pnpm dev --help
@@ -10,9 +10,11 @@ const usage = `Usage: pnpm dev --help
 
        pnpm dev --roles=agent
        pnpm dev --roles=core,agent
+       pnpm start:reconciler
 
-Starts core and agent in isolated processes. Set API_AUTH_TOKEN to enable the loopback API.
+Starts core, agent and reconciler in isolated processes. Set API_AUTH_TOKEN to enable the loopback API.
 Agent needs HRAFN_DB_PATH, TOOL_RUNTIME_PORT, TOOL_RUNTIME_TOKEN, ANTHROPIC_API_KEY and LLM_MODEL.
+Reconciler needs HRAFN_DB_PATH, HRAFN_SIM_READ_PORT and HRAFN_SIM_READ_TOKEN.
 Every selected role must pass preflight before any role starts.
 `;
 
@@ -22,17 +24,11 @@ function format_parse_error(error: ParseError): string {
 
 function get_bootstrap_failure(roles: readonly Role[], source: Readonly<NodeJS.ProcessEnv>): string | undefined {
   for (const role of roles) {
-    const config = parse_role_config(role, source);
+    const config = parse_role_config_for_startup(role, source);
     if (config.kind === "error") return `${role}: ${format_parse_error(config.error)}`;
   }
   if (roles.some((role) => !assembled_roles.has(role))) {
     return `bootstrap not implemented: ${roles.join(",")}`;
-  }
-  if (roles.includes("core") && !source.HRAFN_DB_PATH) return "core: HRAFN_DB_PATH: missing configuration";
-  if (roles.includes("agent")) {
-    for (const field of ["HRAFN_DB_PATH", "TOOL_RUNTIME_PORT", "TOOL_RUNTIME_TOKEN"]) {
-      if (!source[field]) return `agent: ${field}: missing configuration`;
-    }
   }
 }
 

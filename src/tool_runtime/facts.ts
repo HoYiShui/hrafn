@@ -35,7 +35,8 @@ export function create_fact_sources(config: Core): FactSources {
 }
 
 type BindingWork = (identity: BindingIdentity, work: (signal: AbortSignal) => Promise<void>) => Promise<boolean>;
-export function create_fact_reader(db: DatabaseClient<typeof session_operations>, sources: FactSources, run_binding_work: BindingWork) {
+export function create_fact_reader(db: DatabaseClient<typeof session_operations>, sources: FactSources, run_binding_work: BindingWork,
+  refresh_simulated_account?: (binding: BindingIdentity, signal: AbortSignal) => Promise<boolean>) {
   const market = sources.market;
   let connecting: Promise<void> | undefined;
   async function refresh_market(signal: AbortSignal) {
@@ -46,22 +47,32 @@ export function create_fact_reader(db: DatabaseClient<typeof session_operations>
 
   async function query_account(scope: AccountScope | null, refresh: boolean, caller: AbortSignal): Promise<FactRequest["account"]> {
     const denied = { kind: "unavailable", reason: "no_read_authorization" } as const;
-    if (!scope || get_read_grant_revision(scope) === undefined) return denied;
+    if (!scope) return denied;
     const { binding_ref, session_ref, generation, account_ref } = scope;
-    const source = sources.accounts.find(s => s.ref === account_ref && s.access.exchange === scope.exchange
-      && s.external_id === scope.external_account_id && (s.target.kind === "replay" ? "replay" : s.target.network) === scope.network);
-    if (!source) return denied;
-    if (!refresh) return { kind: "stored" };
+    const binding = { binding_ref, session_ref, generation, account_ref };
+    const simulator = scope.demo ? refresh_simulated_account : undefined;
+    const source = get_read_grant_revision(scope) === undefined ? undefined : sources.accounts.find(s =>
+      s.ref === account_ref && s.access.exchange === scope.exchange && s.external_id === scope.external_account_id
+      && (s.target.kind === "replay" ? "replay" : s.target.network) === scope.network);
+    if (!simulator && !source) return denied;
+    if (!refresh) return simulator ? { kind: "simulated" } : { kind: "stored" };
     let result: FactRequest["account"] = { kind: "unavailable", reason: "request_failed" };
-    await run_binding_work({ binding_ref, session_ref, generation, account_ref }, async signal => {
+    await run_binding_work(binding, async signal => {
       const active = AbortSignal.any([signal, caller]);
-      const check = await db.execute("get_fact_scope", session_ref, active);
-      if (!isDeepStrictEqual(check?.account, scope)) return;
       try {
-        const data = await read_account(source.target, source.access, active);
-        active.throwIfAborted();
-        result = { kind: "observed", data };
-      } catch { caller.throwIfAborted(); }
+        const check = await db.execute("get_fact_scope", session_ref, active);
+        if (!isDeepStrictEqual(check?.account, scope)) return;
+        if (simulator) {
+          if (await simulator(binding, active) && !active.aborted) result = { kind: "simulated" };
+        } else if (source) {
+          const data = await read_account(source.target, source.access, active).catch(() => null);
+          caller.throwIfAborted();
+          if (data && !active.aborted) result = { kind: "observed", data };
+        }
+      } catch (error) {
+        caller.throwIfAborted();
+        if (!signal.aborted) throw error;
+      }
     });
     return result;
   }

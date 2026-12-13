@@ -1,13 +1,17 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
 import { market_facts } from "../contracts/facts.js";
-import type { CoreWatchCommands } from "../contracts/protocols.js";
+import type { CoreTrading, CoreWatchCommands, SubmissionOutcome } from "../contracts/protocols.js";
+import { SimulatorCapacityError, type create_simulator_sender } from "../adapters/exchanges/simulator/client.js";
+import type { Submission } from "../adapters/exchanges/simulator/protocol.js";
+import type { SessionOperations } from "./session-worker.js";
 import type { HistoryPageRequest } from "../contracts/session-history.js";
 import { create_mark_replay_reader } from "../context/mark.js";
 import type { read_grant_confirmation } from "../contracts/account-read.js";
+import { demo_account } from "../contracts/session.js";
 import type { z } from "zod";
 import { connect_database } from "../store/db-client.js";
-import { retry_database_while_busy } from "../store/db.js";
+import { DatabaseError, retry_database_while_busy } from "../store/db.js";
 import { create_fact_reader, type FactSources } from "../tool_runtime/facts.js";
 import type { session_operations, SessionRequest } from "../tool_runtime/session.js";
 import type { BindingIdentity } from "../trading/bindings.js";
@@ -17,14 +21,31 @@ type Execution = { controller: AbortController; done: Promise<void> };
 type Group = { live: Set<Execution>; closing: boolean; exited: number };
 export type SessionRuntime = Awaited<ReturnType<typeof start_session_runtime>>;
 
-export async function start_session_runtime(database: string, sources: FactSources = { accounts: [] }) {
+type Simulation = { sender: ReturnType<typeof create_simulator_sender>; fault: Submission["fault"]; fill_quantities?: [string, string] };
+
+export async function start_session_runtime(database: string, sources: FactSources = { accounts: [] }, simulation?: Simulation) {
   const path = resolve_core_database(database);
   const lock = acquire_core_lock(path);
   const instance = randomUUID();
-  const db = await connect_database<typeof session_operations>(new URL("./session-worker.ts", import.meta.url), path,
+  const db = await connect_database<SessionOperations>(new URL("./session-worker.ts", import.meta.url), path,
     { busy_timeout_ms: 500, max_attempts: 3 }).catch(error => { lock.close(); throw error; });
   const groups = new Map<string, Group>();
+  const entries = new Map<string, Promise<void>>();
   let stopping = false;
+
+  // A Session has at most one open binding. Hold its turn through request initiation, never through the reply.
+  async function with_session_entry<T>(session_ref: string, enter: () => Promise<T>): Promise<T> {
+    const prior = entries.get(session_ref);
+    const next = Promise.withResolvers<void>();
+    entries.set(session_ref, next.promise);
+    try {
+      if (prior) await prior;
+      return await enter();
+    } finally {
+      if (entries.get(session_ref) === next.promise) entries.delete(session_ref);
+      next.resolve();
+    }
+  }
 
   async function run_binding_work(binding: BindingIdentity, work: (signal: AbortSignal) => Promise<void>) {
     const key = binding.binding_ref;
@@ -41,25 +62,136 @@ export async function start_session_runtime(database: string, sources: FactSourc
       return true;
     } finally {
       group.live.delete(execution);
-      if (!group.closing && !group.live.size) groups.delete(key);
+      if (group.closing) group.exited++;
+      else if (!group.live.size) groups.delete(key);
       completion.resolve();
     }
+  }
+
+  function close_binding_entry(key: string) {
+    const group = groups.get(key) ?? { live: new Set<Execution>(), closing: false, exited: 0 };
+    if (!group.closing) {
+      group.closing = true;
+      groups.set(key, group);
+      for (const execution of group.live) execution.controller.abort();
+    }
+    return group;
+  }
+
+  const refresh_simulated_account = simulation && (async (binding: BindingIdentity, signal: AbortSignal) => {
+    if (signal.aborted) return false;
+    const account = await simulation.sender.get_account(`sim-${binding.account_ref}`, signal).catch(() => null);
+    if (!account || signal.aborted) return false;
+    return db.execute("record_simulated_account", { binding, account });
+  });
+
+  async function refresh_accounts(binding_ref?: string, signal?: AbortSignal, account_ref?: z.infer<typeof demo_account>) {
+    if (!refresh_simulated_account) return;
+    const bindings = (await db.execute("list_due_simulated_accounts", binding_ref))
+      .filter(binding => account_ref === undefined || binding.account_ref === account_ref);
+    await Promise.all(bindings.map(binding => run_binding_work(binding, async cancelled => {
+      const stop = signal ? AbortSignal.any([signal, cancelled]) : cancelled;
+      await refresh_simulated_account(binding, stop);
+    })));
+  }
+
+  async function record(request: SessionRequest, signal?: AbortSignal) {
+    const { operation } = request;
+    const commit = () => db.execute("record_session_command", { ...request, simulate: !!simulation }, signal);
+    if (operation.kind === "create") return commit();
+    let activated: string | undefined;
+    const reply = await with_session_entry(operation.session_ref, async () => {
+      const saved = await commit();
+      if (saved.kind === "receipt") {
+        const { result } = JSON.parse(saved.json);
+        if (result.state === "closing" && groups.has(result.binding_ref)) close_binding_entry(result.binding_ref);
+        if (result.state === "active") activated = result.binding_ref;
+      }
+      return saved;
+    });
+    if (activated && simulation) await refresh_accounts(activated, signal);
+    return reply;
   }
 
   async function finish_unbindings() {
     for (const binding of await db.execute("list_closing_bindings", undefined)) {
       const key = binding.binding_ref;
-      let group = groups.get(key);
-      if (!group?.closing) {
-        group ??= { live: new Set(), closing: false, exited: 0 };
-        group.closing = true;
-        group.exited = group.live.size;
-        groups.set(key, group);
-        for (const execution of group.live) execution.controller.abort();
-      }
+      const group = close_binding_entry(key);
       if (group.live.size) continue;
       await db.execute("release_binding", { binding, exited: group.exited, instance, now: Date.now() });
       groups.delete(key);
+    }
+  }
+
+  async function run_submissions(core_shutdown: AbortSignal) {
+    if (!simulation) throw new Error("Simulation is disabled");
+    const { sender, ...settings } = simulation;
+    const stop = new AbortController();
+    const shutdown = AbortSignal.any([core_shutdown, stop.signal]);
+    const submit_approved_item: CoreTrading["submit_approved_item"] = async item_ref => {
+      const binding = await db.execute("get_submission_binding", item_ref);
+      if (!binding) return { kind: "rejected", reason: "approval_invalid" };
+      let outcome: SubmissionOutcome = { kind: "rejected", reason: "binding_invalid" };
+      await run_binding_work(binding, async cancelled => {
+        const signal = AbortSignal.any([shutdown, cancelled]);
+        if (signal.aborted) return;
+        const account = await sender.get_account(`sim-${binding.account_ref}`, signal).catch(() => null);
+        if (signal.aborted) return;
+        const prepared = await db.execute("prepare_submission", { item_ref, owner: instance, binding, account, ...settings });
+        if (!prepared || signal.aborted) return;
+        if (prepared.kind === "blocked") { outcome = prepared; return; }
+        const { claim } = prepared;
+        const { attempt_ref } = claim;
+        const dispatch = await with_session_entry(binding.session_ref, async () => {
+          if (signal.aborted) return null;
+          const grant = await db.execute("start_submission", claim);
+          if (grant?.kind !== "dispatch") return grant;
+          const reply = sender.submit_order(grant.request, signal, grant.expires_at).catch((error: unknown) =>
+            error instanceof SimulatorCapacityError ? error.rejection : { kind: "unknown" } as const);
+          return { kind: "sent", reply } as const;
+        });
+        if (!dispatch) return;
+        if (dispatch.kind === "blocked") { outcome = dispatch; return; }
+        const result = await dispatch.reply;
+        const recorded = await db.execute("record_submission_result", { attempt_ref, result });
+        if (recorded?.kind === "accepted") outcome = { kind: "accepted", attempt_ref, order_refs: [recorded.order_ref] };
+        else if (recorded?.kind === "rejected") outcome = { kind: "rejected", reason: "exchange_rejected", attempt_ref };
+        else outcome = { kind: "unresolved", attempt_ref, next_action: "reconcile_only",
+          reason: result.kind === "unknown" ? "submission_unknown" : "reconciliation_pending" };
+      });
+      return outcome;
+    };
+    let next_completion = 0;
+    const workers = demo_account.options.map(async account_ref => {
+      let next_refresh = 0;
+      while (!shutdown.aborted) {
+        try {
+          const item = await retry_database_while_busy(async () => {
+            const now = Date.now();
+            if (now >= next_completion) {
+              next_completion = now + 1000;
+              await db.execute("complete_accepted_items", undefined);
+            }
+            if (now >= next_refresh) {
+              await refresh_accounts(undefined, shutdown, account_ref);
+              next_refresh = Date.now() + 1000;
+            }
+            const item_ref = await db.execute("get_next_submission", account_ref);
+            if (item_ref && !shutdown.aborted) await submit_approved_item(item_ref);
+            return item_ref;
+          }, shutdown);
+          if (item) continue;
+        } catch (error) {
+          if (!(error instanceof DatabaseError && error.failure.kind === "outcome_unknown")) throw error;
+        }
+        await setTimeout(50, undefined, { signal: shutdown }).catch(() => {});
+      }
+    });
+    try {
+      await Promise.all(workers);
+    } finally {
+      stop.abort();
+      await Promise.allSettled(workers);
     }
   }
 
@@ -72,7 +204,7 @@ export async function start_session_runtime(database: string, sources: FactSourc
   }
 
   const replay = create_mark_replay_reader();
-  const { get_session_facts, refresh_market } = create_fact_reader(db, sources, run_binding_work);
+  const { get_session_facts, refresh_market } = create_fact_reader(db, sources, run_binding_work, refresh_simulated_account);
   const market = sources.market;
   async function sample_books(signal: AbortSignal) {
     while (!signal.aborted) {
@@ -94,7 +226,8 @@ export async function start_session_runtime(database: string, sources: FactSourc
       db.execute("get_session_access", args, signal),
     async invoke_tool(args: z.input<typeof session_operations.register_session_tool.input>, signal: AbortSignal) {
       await db.execute("register_session_tool", args, signal);
-      return db.execute("commit_session_tool", args, signal);
+      return with_session_entry(args.request.host.scope.session_ref,
+        () => db.execute("commit_session_tool", { ...args, simulate: !!simulation }, signal));
     },
     run_binding_work,
     invalidate_watch_if_inapplicable,
@@ -107,7 +240,8 @@ export async function start_session_runtime(database: string, sources: FactSourc
       return replay(session_ref, as_of_ms, input);
     },
     get_session_facts,
-    record: (request: SessionRequest, signal?: AbortSignal) => db.execute("record_session_command", request, signal),
+    record,
+    run_submissions,
     get_proposal_view: (session_ref: string, view_ref: string, signal: AbortSignal) =>
       db.execute("get_proposal_view", { session_ref, view_ref }, signal),
     history: (session_ref: string, signal?: AbortSignal) => db.execute("get_session_history", session_ref, signal),

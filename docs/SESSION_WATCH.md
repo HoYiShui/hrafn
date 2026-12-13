@@ -79,6 +79,12 @@ fi
 
 分页响应保留 `versions`、`bindings`、`events`、`watches`、`context.records`、`context.links` 和 `follow_up`。每个集合按原顺序追加到结果中。所有页面都包含 Session 和系统信息。首请求确定各集合的读取上界。后续提交的记录从新一轮读取开始可见。每页独立读取当时已提交的内容，所以状态、系统信息及旧证据的 `successor_ref` 可能变化。省略 `--cursor` 开始新一轮，获取新追加的更正和来源。游标绑定原 Session。core 使用原数据库和同一 API 凭据重启后，仍可接续。恢复备份、替换数据库或轮换 API 凭据后，请从第一页重新读取。
 
+`GET /v1/sessions/<session_ref>` 和 `hrafn session <session_ref>` 在 `execution_notifications` 中返回 HTTP Session 的模拟执行通知。`message_ref` 标识原 Outbox 消息，`item_ref` 标识已批准的提案项，核对通知还带有 `attempt_ref`。`acceptance` 表示截至该条通知的受理状态。成交量、余量和保护字段为 `null` 时，该条通知没有对应事实。
+
+交易所明确拒单时，通知的 `kind` 为 `rejected`，`acceptance` 为 `not_accepted`，并保留原 `attempt_ref`。`order_status`、`filled_quantity`、`remaining_quantity` 和 `protection` 都为 `null`。发送前拦截的通知仍用 `blocked` 和 `not_submitted`。
+
+分页时，在 `follow_up` 之后追加 `execution_notifications`，并计入同一个 `limit`。当前页没有可读通知时省略该字段。每次读取都检查当前授权。缺少通知上界的旧游标仍可续读。要查看完整的执行通知，请从首页重新读取。
+
 | CLI 错误 | 退出码 | 恢复方式 |
 | --- | --- | --- |
 | `RESPONSE_TOO_LARGE` | `12` | 用 `session <ref> --limit 50` 开始分页。 |
