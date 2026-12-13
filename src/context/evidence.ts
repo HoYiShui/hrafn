@@ -5,11 +5,26 @@ import type { Evidence, EvidenceTarget } from "../contracts/evidence.js";
 import { refuse_session_command, type SessionInput, type SessionResult } from "../contracts/session.js";
 import { enqueue_follow_up } from "../watch/events.js";
 import { applicable } from "../watch/lifecycle.js";
+import { can_reference_position_review } from "./position-review.js";
+
+const user_statement = z.union([
+  z.object({ text: z.string() }).transform(payload => payload.text),
+  z.object({ operation: z.object({ kind: z.literal("command"), command: z.object({ kind: z.literal("record_evidence"),
+    args: z.object({ content: z.object({ claim: z.string() }) }),
+  }) }) }).transform(payload => payload.operation.command.args.content.claim),
+]);
 
 type Source = { record_ref: string; revision: number };
+
+function get_evidence_source(db: DatabaseSync, session: string, ref: Source) {
+  const row = db.prepare(`SELECT source FROM context_records WHERE session_id=? AND id=? AND revision=? AND account_id IS NULL
+    AND kind IN ('evidence','correction','memory','summary','observation')`).get(session, ref.record_ref, ref.revision);
+  if (!row || (row.source === "position_review" && !can_reference_position_review(db, session, ref.record_ref))) return;
+  return row;
+}
+
 export function can_read_source(db: DatabaseSync, session: string, source: Source) {
-  return !!db.prepare(`SELECT 1 FROM context_records WHERE session_id=? AND id=? AND revision=? AND account_id IS NULL
-    AND kind IN ('evidence','correction','memory','summary','observation')`).get(session, source.record_ref, source.revision);
+  return !!get_evidence_source(db, session, source);
 }
 
 function get_target(db: DatabaseSync, input: SessionInput, target: EvidenceTarget) {
@@ -46,8 +61,17 @@ export function record_evidence(db: DatabaseSync, input: SessionInput, args: Evi
     AND semantic_status='pending' AND (kind='watch' OR (kind='user_message' AND principal_json IS NOT NULL))`)
     .get(input_ref, input.scope_ref, input.seq);
   if (!origin || [content.event_time, content.published_time, content.acquired_time].some(t => t.kind === "known" && t.at_ms > now)) return denied;
+  const from_input = content.sources.some(source => source.kind === "current_input");
+  let review_ref: string | null = null;
   for (const source of content.sources) {
-    if (source.kind === "record" && !can_read_source(db, session_ref, source.source)) return denied;
+    if (source.kind !== "record") continue;
+    const record = get_evidence_source(db, session_ref, source.source);
+    if (!record) return denied;
+    if (record.source === "position_review") {
+      if (origin.kind !== "user_message" || !from_input || content.verification.kind !== "unverified"
+        || (review_ref && review_ref !== source.source.record_ref)) return denied;
+      review_ref = source.source.record_ref;
+    }
   }
   const correction = args.kind === "correction" ? args.correction : null;
   const parent = correction?.kind === "replace" ? { record_ref: correction.record_ref, revision: correction.expected_revision }
@@ -59,6 +83,9 @@ export function record_evidence(db: DatabaseSync, input: SessionInput, args: Evi
       .get(parent.record_ref, parent.revision, session_ref, supersedes);
     if (!old) return refuse_session_command("revision_conflict", "原证据不存在或已被修订，请查看最新版本。独立反证可单独追加。");
   }
+  if (supersedes && db.prepare(`SELECT 1 FROM context_links l JOIN context_records r ON r.id=l.target_record_id
+    WHERE l.source_record_id=? AND l.relation='derived_from' AND r.source='position_review' AND r.id IS NOT ?`)
+    .get(supersedes, review_ref)) return denied;
   const dependents = parent ? list_dependents(db, parent.record_ref) : [];
   if (content.dependents.some(target => target.kind !== "watch" || !dependents.some(d =>
     d.session_id === session_ref && d.id === target.watch_ref))) return denied;
@@ -76,9 +103,11 @@ export function record_evidence(db: DatabaseSync, input: SessionInput, args: Evi
   const record_ref = randomUUID();
   const revision = correction?.kind === "replace" ? correction.expected_revision + 1 : 1;
   const source = origin.kind === "watch" ? "watch" : "user";
-  const original = JSON.parse(z.string().parse(origin.payload_json));
+  const payload: unknown = JSON.parse(z.string().parse(origin.payload_json));
+  const statement = from_input && source === "user" ? user_statement.safeParse(payload) : undefined;
+  if (statement && !statement.success) return denied;
   const saved = { ...args, input_ref, source, received_at_ms: origin.received_at, verification_by: source,
-    ...(content.sources.some(s => s.kind === "current_input") && { original: source === "watch" ? original : original.text }),
+    ...(from_input && { original: source === "watch" ? payload : statement?.data }),
     boundary: "来源陈述按原样保存，未独立核实。未知不等于反证。" };
   db.prepare(`INSERT INTO context_records (id,kind,session_id,supersedes_id,scope_json,source,revision,
     content_json,schema_version,observed_at,created_at) VALUES (?,?,?,?,?,?,?, ?,1,?,?)`)

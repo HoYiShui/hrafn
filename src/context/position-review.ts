@@ -81,7 +81,15 @@ const review_account = z.object({ account_ref: z.string(), exchange: z.enum(["ba
   source: z.string(), grant_revision: z.int().nonnegative().nullable() });
 
 export function is_position_review_current(db: DatabaseSync, args: { session_ref: string; record_ref: string; text: string }): boolean {
-  if (args.text !== text) return false;
+  return args.text === text && is_review_basis_current(db, args.session_ref, { kind: "observation", record_ref: args.record_ref });
+}
+
+export function can_reference_position_review(db: DatabaseSync, session_ref: string, record_ref: string): boolean {
+  return is_review_basis_current(db, session_ref, { kind: "review", record_ref });
+}
+
+function is_review_basis_current(db: DatabaseSync, session_ref: string, ref: { kind: "observation" | "review"; record_ref: string }): boolean {
+  const id = ref.kind === "review" ? "review.id" : "observed.id";
   const account = review_account.safeParse(db.prepare(`SELECT a.id account_ref,a.exchange,a.credential_config_ref,
       a.capabilities_json,a.read_authorization_json,observed.source,observed.scope_json->>'read_grant_revision' grant_revision
     FROM context_records review
@@ -96,10 +104,10 @@ export function is_position_review_current(db: DatabaseSync, args: { session_ref
       AND b.account_id=observed.account_id AND b.binding_generation=observed.scope_json->>'generation'
       AND b.status='active' AND b.closed_at IS NULL
     JOIN accounts a ON a.id=b.account_id
-    WHERE observed.id=? AND review.session_id=? AND prior.id<>observed.id
+    WHERE ${id}=? AND review.session_id=? AND prior.id<>observed.id
       AND review.kind='summary' AND review.source=? AND review.content_json=?
       AND NOT EXISTS (SELECT 1 FROM context_records newer WHERE newer.supersedes_id IN (review.id,observed.id,prior.id))`)
-    .get(args.record_ref, args.session_ref, source, JSON.stringify({ kind: source, text })));
+    .get(ref.record_ref, session_ref, source, JSON.stringify({ kind: source, text })));
   if (!account.success) return false;
   const basis = account.data;
   if (basis.source === "synthetic") return basis.grant_revision === null && has_demo_account(db, basis.account_ref);
