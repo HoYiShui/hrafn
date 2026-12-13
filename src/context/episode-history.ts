@@ -347,7 +347,6 @@ function can_read_recap_body(db: DatabaseSync, session: string, record_ref: stri
       const episode_ref = source.episode_ref;
       if (!episode_ref || episode_refs.length !== 1 || episode_refs[0] !== episode_ref) return false;
       if (!verified_participation) {
-        // Verify the full frozen set before adding anchors or projecting readable sources.
         if (!get_current_recap_evidence(db, { session_ref: session, episode_ref, sources })) return false;
         verified_participation = true;
       }
