@@ -12,7 +12,9 @@ MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NOD
 
 1. 从空库启动真实 core，通过 CLI `health` 检查就绪，再用 `inspect --execution --db` 检查空库的执行计数。
 2. 回放 [inspect 执行计数](../../../../tests/cli/inspect-execution.test.ts)。核对打开 WAL 时的已提交计数、ConversationScope 隔离、未提交写入的排除、脱敏错误和源文件不变。
-3. 回放[模拟执行场景](../../../../tests/scenarios/simulated-execution.test.ts)。丢回执场景只跑一轮、一个独立意图。其余用例核对双币等待与恢复、缺少发送或查询能力、解绑后迟到受理、部分成交和保护失败。双币用例在第一笔历史不可见期间读取 CLI 的未知计数和人工复核记录。第二笔须等待第一笔核实。两笔成交后再次读取，未知数归零，人工复核历史保留。
+3. 通过 [CLI 账户查询](../../../../tests/scenarios/execution-facts.test.ts)刷新 `demo-open` 的持仓，引用返回的版本批准半仓，核实 0.5 BTC 请求和挂单余量。解绑换代后核查新来源。
+4. 用 HTTP 和 CLI 读取[原会话通知](../../../../tests/scenarios/execution-notifications.test.ts)。核对未发送、等待、明确拒绝、保护失败、人工复核和逐页读取。撤销读取权后不能用旧游标继续读取。
+5. 回放[模拟执行场景](../../../../tests/scenarios/simulated-execution.test.ts)。丢回执场景只跑一轮、一个独立意图。其余用例核对双币等待与恢复、缺少发送或查询能力、解绑后迟到受理、部分成交和保护失败。双币用例在第一笔历史不可见期间读取 CLI 的未知计数和人工复核记录。第二笔须等待第一笔核实。两笔成交后再次读取，未知数归零，人工复核历史保留。
 
 丢回执场景按客户端订单标识比对模拟器去重前的原始接收与 `order_attempts`，再逐笔比对模拟器订单、成交与 `orders`、`fills`。历史暂不可见时，核对保留未知。历史可见后，core 停止期间的 `reconciler` 清空核对待办。core 再启动后，原始接收和数据库终态都保持一致。
 

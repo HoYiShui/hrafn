@@ -14,6 +14,17 @@ mise exec -- node --import tsx --test tests/recovery/simulated-execution.test.ts
 
 第一条核对数量、账户、角色、账本和 CLI。第二条每轮批准 50 个单次意图，运行五轮。模拟器受理后丢回包，先隐藏订单历史，再让独立核对进程在 core 停机期间补查。每轮逐一核对客户端标识、原绑定、去重前接收记录、订单和成交。第三条在准备提交后、发送资格提交后中断进程，并让存活的发送者跨过租约期限。代码入口见[正式进程演练](../tests/scenarios/simulated-execution.test.ts)、[强杀恢复](../tests/recovery/simulated-execution.test.ts)和[CLI 自测](../.cursor/skills/verify-hrafn/features/simulated-execution.md)。
 
+## 从已授权会话调试
+
+在隔离的 HTTP 服务上绑定合成账户。将 `SESSION_REF` 设成创建会话时返回的标识。命令沿用[CLI 的本机授权配置](../src/cli/README.md)。
+
+```sh
+mise exec -- pnpm --silent hrafn facts "$SESSION_REF" --refresh
+mise exec -- pnpm --silent hrafn session "$SESSION_REF" --limit 50
+```
+
+第一条读取当前绑定的持仓和挂单。比例减仓使用 `account.source` 中的原始引用和修订号。若绑定已失效或依据过期，重新查询并展示给用户确认。第二条读取该会话的通知。将返回的 `next_cursor` 传给 `--cursor` 直至为空。明确拒单不会形成成交，人工复核记录在恢复后仍可查。
+
 ## 观察同一个隔离库
 
 ```sh
@@ -38,8 +49,10 @@ mise exec -- pnpm --silent hrafn inspect --execution --db "$HRAFN_DB_PATH" --sco
 | 角色 | 配置与行为 |
 | --- | --- |
 | `pnpm start:core` | 同时提供 `HRAFN_SIM_SEND_PORT`、`HRAFN_SIM_SEND_TOKEN` 后才开启。读 `/account` 并提交 `/submit`。 |
-| `pnpm start:reconciler` | `HRAFN_SIM_READ_PORT` 和 `HRAFN_SIM_READ_TOKEN` 只可查询 `/history`。数据库线程只接受领取核对和写入核对结果两种操作。 |
+| `pnpm start:reconciler` | `HRAFN_SIM_READ_PORT` 和 `HRAFN_SIM_READ_TOKEN` 只读查询 `/events` 和 `/history`。数据库线程只接受领取核对和写入核对结果两种操作。 |
 | `pnpm start:agent` | 不接收上述模拟器配置。工具列表没有发送入口。 |
+
+配置发送端口与令牌会启用本机模拟提交。切换模式或升级后，旧展示要重新生成并逐项确认。只启用核对进程可离线补查，无需发送能力。
 
 `HRAFN_SIM_FAULT` 默认 `normal`。测试可选择 `drop_reply`、`defer_acceptance`、`hide_filled_history`、`partial_fill` 或 `fail_protection`。后两种还需用 `HRAFN_SIM_FILL_QUANTITIES` 指定两个以逗号分隔的正十进制数，合计须小于订单量。
 
@@ -51,4 +64,4 @@ mise exec -- pnpm --silent hrafn inspect --execution --db "$HRAFN_DB_PATH" --sco
 
 准备阶段保存原批准、计算和请求。只有首次将尝试从 `prepared` 提交为 `running` 并收到原事务结果的 core 才能发起一次调用。该事务同时登记核对待办。解绑关闭新调用并等待在途工作退出。晚到的结果仍归原尝试和绑定。网络调用在数据库事务外执行。
 
-历史不可见时保持未知并退避。持续缺证据时请求人工复核，继续查询。受理、实际成交和剩余数量分开记录。累计量不与逐笔成交相加。终态和成交明细一致后结束核对。对未知请求不要重复提交。
+事件和历史查询按原账户、命名空间和原生标识归并。只有事件提供完整证据时也能核实结果。证据不足时保持未知并退避。第一次失败后等待 250 毫秒，随后指数退避。只有已提交的失败结果计入重试次数。领取中断不会提前触发人工复核。持续缺证据时请求人工复核并继续查询。受理、实际成交和剩余数量分开记录。累计量不与逐笔成交相加。终态和成交明细一致后结束核对。对未知请求不要重复提交。

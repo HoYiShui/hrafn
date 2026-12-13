@@ -481,6 +481,17 @@ const replays = [
     "inspect execution counts committed rows by ConversationScope with a live WAL",
     "inspect execution fails with redacted errors and preserves the source files",
   ], timeout_ms: 30_000 },
+  { name: "execution-facts", mode: "simulated-execution", suite: "tests/scenarios/execution-facts.test.ts",
+    fixtures: simulator_fixtures, expected: [
+      "CLI facts supply a usable half-position basis and show the simulator's open remainder",
+      "rebinding avoids null counts and simulation-off preserves denied facts",
+    ], timeout_ms: 45_000 },
+  { name: "execution-notifications", mode: "simulated-execution", suite: "tests/scenarios/execution-notifications.test.ts",
+    fixtures: simulator_fixtures, expected: [
+      "HTTP and the CLI process can read the original Session's durable execution notices",
+      "HTTP and CLI history show an explicit exchange rejection",
+      "manual review and combination waits remain readable before settlement",
+    ], timeout_ms: 60_000 },
   { name: "simulated-execution", suite: "tests/scenarios/simulated-execution.test.ts", fixtures: simulator_fixtures, expected: [
     "recover lost submission replies with core stopped and check no resend across restarts",
     "a second market waits for the first receipt and resumes after manual review is requested",

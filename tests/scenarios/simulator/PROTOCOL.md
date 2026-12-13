@@ -25,6 +25,8 @@
 
 增仓的成交和余单占用保证金。撤销增仓余单释放对应保证金。减仓余单冻结同方向的可减数量，成交释放持仓占用的保证金。`accounted_attempt_refs` 包含当前仍有成交或余单计入快照的客户端标识，去掉 `synthetic-` 之后只保留有效 UUID。隐藏成交在受理时计入快照，延迟提交在受理前没有账户影响。
 
+`execution.order_impacts` 对每个带 `trade` 的已受理订单列出 `client_order_id`、`accepted_at_ms`、`trade`、`cumulative_filled`、`remaining_quantity` 和 `collateral`。增仓的 `collateral` 是成交和余量占用的保证金，减仓时是已成交部分释放的金额。零成交撤余保留一项零影响记录，`accounted_attempt_refs` 中不再计入这一项。core 按账户、原绑定代次、市场、方向和金额核实变化。
+
 模拟器在受理事务内检查带 `trade` 的演练账户订单。可用保证金或可减数量不足时，即时提交返回 422。延迟提交的 `fixture.release(ref)` 抛出含 `insufficient_account_capacity` 的错误，该请求保留待受理状态。
 
 ## 故障与测试控制
