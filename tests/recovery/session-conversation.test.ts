@@ -351,10 +351,12 @@ async function verify_telegram_reminder_reply_for_tests(t: TestContext, agent_st
   const external = topic(28, "bad-reference");
   const external_reply = { ...external, message: { ...external.message,
     external_reply: { message_id: parent.message_id, chat: { id: -222 } } } };
+  const processed_watch = app.db.prepare(`SELECT 1 FROM inbox_events e JOIN outbox_messages m
+    ON m.scope_id=e.scope_id AND m.dedupe_key='follow:'||e.id
+    WHERE e.source='core:follow' AND e.kind='watch' AND e.semantic_status='processed' AND m.result_remote_message_id=?`);
   if (agent_start === "before_question") {
     await app.start_agent();
-    const processed_watch = app.db.prepare("SELECT 1 FROM inbox_events WHERE source='core:follow' AND semantic_status='processed'");
-    await wait_for_for_tests(() => !!processed_watch.get());
+    await wait_for_for_tests(() => !!processed_watch.get(reminder.remote));
   }
   tg.updates.push(reply(20, { from: { id: 782, is_bot: true } }), reply(21, { message_thread_id: topic_id + 1 }),
     reply(22, { chat: { id: -222 } }), reply(23, { from: { id: 781, is_bot: false } }), reply(24, { message_id: 999 }),
@@ -389,6 +391,8 @@ async function verify_telegram_reminder_reply_for_tests(t: TestContext, agent_st
   await wait_for_for_tests(() => app.state(String(question_id)) === "processed");
   await wait_for_for_tests(() => outbox.get(`telegram:reply:${event_ref}`)?.status === "sent");
   await wait_for_for_tests(() => outbox.get(pending_key)?.finished_at != null);
+  // The queued question can finish before the reminder's own model turn.
+  if (agent_start === "after_notice") await wait_for_for_tests(() => !!processed_watch.get(reminder.remote));
   assert.equal(outbox.get(pending_key)?.status, agent_start === "before_question" ? "cancelled" : "sent");
   assert.equal(tg.messages.size, agent_start === "before_question" ? 5 : 6);
   const replies = [...tg.messages.values()].filter(message => message.text === "native-answer");
