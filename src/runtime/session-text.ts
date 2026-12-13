@@ -1,6 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { get_episode_history_grants, is_readable_account_attribution } from "../context/episode-history.js";
+import { session_receipt } from "../contracts/conversation.js";
 import { refuse_session_command, type SessionInput, type SessionResult } from "../contracts/session.js";
 import { note } from "../contracts/watch.js";
 import { failed_session_input } from "./session-queue.js";
@@ -75,6 +77,28 @@ function get_clarification_effect_refs(db: DatabaseSync, input_ref: string, row:
   return effects;
 }
 
+function get_fact_attribution_effect_ref(db: DatabaseSync, session_ref: string, input_ref: string, call: Record<string, unknown>) {
+  if (call.host_call_id !== call.id || typeof call.result !== "string") return;
+  const receipt = session_receipt.safeParse({ schema_version: 1, kind: "session_tool", tool_name: "record_fact_attribution",
+    tool_call_ref: call.id, input_ref, outcome: { kind: "accepted", value: JSON.parse(call.result) } });
+  if (!receipt.success || receipt.data.outcome.kind !== "accepted" || !("attribution_record_ref" in receipt.data.outcome.value)) return;
+  const { attribution_record_ref, fact, revision, target } = receipt.data.outcome.value;
+  const order = fact.kind === "order";
+  const row = db.prepare(`SELECT r.content_json->'$.fact' fact, r.content_json->'$.target' target FROM context_records r
+    JOIN account_bindings b ON b.id=r.scope_json->>'binding_ref' AND b.status='active'
+    JOIN ${order ? "orders" : "fills"} f ON f.attribution_record_id=r.id AND f.account_id=r.account_id
+    JOIN context_records o ON o.id=f.${order ? "last_observation_id" : "observation_id"} AND o.account_id=r.account_id
+    WHERE r.session_id=?1 AND ${is_readable_account_attribution("r")} AND r.id=?3 AND r.revision=1
+      AND f.id=?4 AND f.revision=?5 AND f.episode_id IS ?6 AND (f.origin_session_id=?1 OR f.origin_session_id IS NULL)
+      AND r.content_json->>'$.input_ref'=?7 AND r.content_json->>'$.tool_call_ref'=?8 AND r.content_json->>'$.revision'=?5
+      AND r.content_json->>'$.observation.record_ref'=o.id AND r.content_json->>'$.observation.revision'=o.revision
+      AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id IN (r.id,o.id))`)
+    .get(session_ref, get_episode_history_grants(db, session_ref), attribution_record_ref, order ? fact.order_ref : fact.fill_ref,
+      revision, target.kind === "episode" ? target.episode_ref : null, input_ref, receipt.data.tool_call_ref);
+  if (typeof row?.fact === "string" && typeof row.target === "string"
+    && isDeepStrictEqual(JSON.parse(row.fact), fact) && isDeepStrictEqual(JSON.parse(row.target), target)) return attribution_record_ref;
+}
+
 function recovery(db: DatabaseSync, input_ref: string): {
   kind: "finish_text" | "withdraw_text"; channel: SessionInput["channel"]; effects: string[];
 } | undefined {
@@ -106,6 +130,13 @@ function recovery(db: DatabaseSync, input_ref: string): {
       const refs = get_clarification_effect_refs(db, input_ref, call);
       if (!refs) return;
       for (const ref of refs) closed_clarifications.add(ref);
+      continue;
+    }
+    if (call.tool_name === "record_fact_attribution") {
+      if (call.canonical_call_id) continue;
+      const ref = get_fact_attribution_effect_ref(db, session, input_ref, call);
+      if (!ref) return;
+      effects.add(ref);
       continue;
     }
     const result = JSON.parse(z.string().parse(call.result));

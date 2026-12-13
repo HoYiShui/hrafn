@@ -142,8 +142,133 @@ function setup_for_tests(t: TestContext, options: { path?: string; telegram?: bo
   const model_is_current = (snapshot: unknown) => is_recap_context_current(db, session_ref, snapshot);
   const read_product = (record_ref: string, product: unknown) => get_recap_content(db, session_ref,
     get_episode_history_grants(db, session_ref), record_ref, JSON.stringify(product));
-  return { db, ended, version_ref, fill_order_for_tests, job, get_fact, attribute, other_episode_for_tests, claim, submit,
+  return { db, ended, session_ref, scope_ref, binding_ref, run, post, version_ref,
+    fill_order_for_tests, job, get_fact, attribute, other_episode_for_tests, claim, submit,
     products, outbox, background_calls, evidence, tick, read, history, model_record, model_is_current, read_product };
+}
+
+for (const [kind, scenario] of [["order", "unregistered finish"], ["fill", "registered finish"], ["fill", "stale completion"],
+  ["fill", "revoked read grant"], ["order", "external revision"], ["fill", "superseded observation"]] as const) {
+  test(`Session takeover after a committed ${kind} correction with ${scenario}`, t => {
+    const app = setup_for_tests(t);
+    const { db, run, session_ref, scope_ref, binding_ref } = app;
+    const post_command_for_tests = (command: unknown, request_id: ReturnType<typeof randomUUID> = randomUUID()) =>
+      app.post({ kind: "command", session_ref, command }, undefined, request_id);
+    const unbind = post_command_for_tests({ kind: "account_unbind", binding_ref });
+    assert.equal(unbind.state, "presented");
+    const before = app.get_fact(kind);
+    assert.equal(before.episode_id, app.ended.id);
+    const args = fact_attribution_args.parse({
+      fact: kind === "order" ? { kind, order_ref: before.id } : { kind, fill_ref: before.id },
+      target: { kind: "unresolved" }, expected_revision: before.revision, basis: "Review the synthetic closing trade",
+    });
+    const ops = database_operations;
+    const input = run(ops.record_inbound_event, { received_at: app.tick(), authorization: { scope_ref, source: "http", principal: api_principal },
+      event: { kind: "user_message", source_event_id: randomUUID(), payload_json: JSON.stringify({ text: `/attribute ${JSON.stringify(args)}` }) } });
+    assert.equal(input.kind, "accepted");
+    const input_ref = input.event_ref;
+    const core = { core_instance: randomUUID(), api_enabled: true, telegram: null };
+    const claim_for_tests = () => {
+      const claim = run(ops.claim_scope_work, { scope_ref, lease_owner: randomUUID(), lease_ms: 60_000 });
+      assert.ok(claim);
+      return claim;
+    };
+    const initial = claim_for_tests();
+    const access_for_tests = ({ scope, run_ref, claim_generation }: typeof initial, api_enabled = true) =>
+      run(session_operations.get_session_access, { ...core, api_enabled, work: { scope, run_ref, claim_generation } });
+    const model = "synthetic-attribution-takeover";
+    const prepare_for_tests = (claim: typeof initial, access = access_for_tests(claim)) =>
+      run(ops.prepare_run_step, { claim, model: { provider: "anthropic", model, access } });
+    const step = prepare_for_tests(initial);
+    assert.equal(step.kind, "model");
+    const model_call_ref = step.model_call_ref;
+    const content = [{ type: "tool_use", id: "attribute", name: "record_fact_attribution", input: args },
+      { type: "tool_use", id: "finish", name: "record_input_processing", input: { kind: "done", basis: "归属已记录",
+        outcome: { kind: "reply", reply: { content: "归属已记录。" } } } }];
+    const response_json = JSON.stringify({ id: randomUUID(), type: "message", role: "assistant", model, stop_reason: "tool_use",
+      usage: { input_tokens: 10, output_tokens: 10 }, content });
+    const batch = run(ops.record_model_reply, { claim: initial, model_call_ref, reply: { response_json, tools: parse_session_reply(response_json).tools } });
+    assert.ok(batch);
+    const request_for_tests = (index: number, claim: typeof initial) => {
+      const call = batch.tools[index];
+      assert.ok(call);
+      return { ...core, request: session_request.parse({ kind: "session_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
+        host: { scope: claim.scope, run_ref: claim.run_ref, claim_generation: claim.claim_generation,
+          core_instance: core.core_instance, input_ref, tool_call_ref: call.tool_call_ref, model_call_ref } }) };
+    };
+    const attribution = request_for_tests(0, initial);
+    run(session_operations.register_session_tool, attribution);
+    const receipt = run(session_operations.commit_session_tool, attribution);
+    assert.equal(receipt.outcome.kind, "accepted");
+    const corrected = app.get_fact(kind);
+    assert.equal(corrected.episode_id, null);
+    assert.equal(corrected.revision, before.revision + 1);
+    assert.ok(corrected.attribution_record_id);
+
+    const registered = scenario === "registered finish" || scenario === "revoked read grant";
+    const original_finish = request_for_tests(1, initial);
+    if (registered) run(session_operations.register_session_tool, original_finish);
+    if (scenario === "revoked read grant") {
+      assert.equal(db.prepare(`UPDATE accounts SET read_authorization_json='{"account_facts":false,"revision":1}'
+        WHERE id='demo-empty'`).run().changes, 1);
+    } else if (scenario === "external revision") {
+      assert.equal(db.prepare("UPDATE orders SET revision=revision+1 WHERE id=?").run(before.id).changes, 1);
+    } else if (scenario === "superseded observation") {
+      assert.equal(db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,revision,content_json,
+        schema_version,created_at,supersedes_id)
+        SELECT ?,'correction',session_id,account_id,scope_json,source,revision+1,'{}',1,?,id FROM context_records
+        WHERE id=(SELECT observation_id FROM fills WHERE id=?)`).run(randomUUID(), app.tick(), before.id).changes, 1);
+    }
+    const expected_fact = app.get_fact(kind);
+    app.tick(60_001);
+    const takeover = claim_for_tests();
+    assert.equal(takeover.run_ref, initial.run_ref);
+    assert.equal(takeover.claim_generation, initial.claim_generation + 1);
+    assert.throws(() => run(session_operations.commit_session_tool, original_finish), /Invalid or expired Run claim/);
+    const remaining = request_for_tests(1, takeover);
+    if (scenario === "stale completion") {
+      run(session_operations.register_session_tool, remaining);
+      assert.deepEqual(run(session_operations.commit_session_tool, remaining).outcome, { kind: "rejected", reason: "item_not_applicable" });
+    }
+    const grant = access_for_tests(takeover, scenario !== "revoked read grant");
+    assert.equal(grant.allowed, false);
+    assert.deepEqual(grant.receipts, []);
+    let current = takeover;
+    if (scenario !== "stale completion") {
+      assert.throws(() => run(session_operations.commit_session_tool, remaining), /Revoked Session tool batch/);
+      app.tick(60_001);
+      current = claim_for_tests();
+      assert.equal(current.run_ref, takeover.run_ref);
+      assert.equal(current.claim_generation, takeover.claim_generation + 1);
+      assert.throws(() => run(session_operations.commit_session_tool, remaining), /Invalid or expired Run claim/);
+      const renewed = access_for_tests(current);
+      assert.equal(renewed.allowed, false);
+      assert.deepEqual(renewed.receipts, []);
+      assert.throws(() => run(session_operations.commit_session_tool, request_for_tests(1, current)), /Revoked Session tool batch/);
+    }
+    assert.equal(prepare_for_tests(current).kind, "blocked");
+    assert.equal(db.prepare("SELECT json_extract(error_json,'$.kind') reason FROM agent_runs WHERE id=?").get(current.run_ref)?.reason, "access_denied");
+    assert.equal(db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(input_ref)?.semantic_status, "pending");
+    assert.equal(post_command_for_tests(unbind.approve).reason, "pending_text");
+    assert.equal(post_command_for_tests({ kind: "withdraw_text", input_ref }).reason, "not_withdrawable");
+
+    const finish = { kind: "finish_text", input_ref };
+    const request_id = randomUUID();
+    const finished = post_command_for_tests(finish, request_id);
+    if (scenario === "revoked read grant" || scenario === "external revision" || scenario === "superseded observation") {
+      assert.equal(finished.reason, "not_finishable");
+      assert.equal(post_command_for_tests(unbind.approve).reason, "pending_text");
+    } else {
+      assert.partialDeepStrictEqual(finished, { state: "finished", finished_input_ref: input_ref, retained_refs: [corrected.attribution_record_id] });
+      assert.deepEqual(post_command_for_tests(finish, request_id), finished);
+      assert.equal(post_command_for_tests(finish).reason, "not_finishable");
+      assert.equal(post_command_for_tests(unbind.approve).state, "closing");
+    }
+    assert.equal(db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key=?").get(`http:reply:${input_ref}`)?.n, 0);
+    assert.equal(db.prepare(`SELECT count(*) n FROM context_records WHERE kind='attribution' AND content_json->>'$.input_ref'=?`)
+      .get(input_ref)?.n, 1);
+    assert.deepEqual(app.get_fact(kind), expected_fact);
+  });
 }
 
 for (const scenario of ["unresolved before claim", "moved after claim", "order unresolved after claim"] as const) {
