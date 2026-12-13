@@ -146,6 +146,93 @@ test("snapshot keeps asset context when the order book is stale, malformed, empt
   assert.equal(fetch.mock.callCount(), before);
 });
 
+test("public info retries a transient transport failure at most once", async t => {
+  const request = { tool_name: "get_candles", args: { instrument: "BTC", interval: "1h", as_of_ms: cut } } as const;
+  const frames = [native_bar("BTC", "1h", cut - 3_600_000, 3_600_000)];
+  const reset = new TypeError("fetch failed", { cause: Object.assign(new Error("synthetic reset"), { code: "ECONNRESET" }) });
+  const socket_closed = new TypeError("terminated", { cause: Object.assign(new Error("synthetic close"), { code: "UND_ERR_SOCKET" }) });
+  let first_failure = "connect";
+  let recover = true;
+  const fetch = t.mock.method(globalThis, "fetch", async (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
+    assert.equal(assert_public_info(input, init).type, "candleSnapshot");
+    const attempt = fetch.mock.callCount();
+    if (attempt === 0 && first_failure === "connect") throw reset;
+    if (attempt === 1 && recover) return Response.json(frames);
+    return new Response(new ReadableStream({ start(controller) { controller.error(socket_closed); } }));
+  });
+  const market = create_hyperliquid_market(true);
+  for (first_failure of ["connect", "body"]) {
+    fetch.mock.resetCalls();
+    const result = candles_result.parse(await market.read_market(request, signal));
+    assert.equal(result.status, "current");
+    assert.equal(fetch.mock.callCount(), 2);
+  }
+  fetch.mock.resetCalls();
+  recover = false;
+  const failed = candles_result.parse(await market.read_market(request, signal));
+  assert.equal(failed.status, "unavailable");
+  assert.equal(failed.reason, "request_failed");
+  assert.equal(fetch.mock.callCount(), 2);
+});
+
+test("public info leaves HTTP errors, invalid payloads and cancellation at one attempt", async t => {
+  const request = { tool_name: "get_candles", args: { instrument: "BTC", interval: "15m", as_of_ms: cut } } as const;
+  const market = create_hyperliquid_market(true);
+  let respond = () => new Response(null, { status: 429 });
+  const fetch = t.mock.method(globalThis, "fetch", async () => respond());
+  const cases = [
+    [() => new Response(null, { status: 429 }), "request_failed"],
+    [() => new Response(null, { status: 503 }), "request_failed"],
+    [() => new Response("{invalid"), "invalid_response"],
+    [() => new Response("a".repeat(512 * 1024 + 1)), "invalid_response"],
+    [() => { throw new TypeError("fetch failed", { cause: Object.assign(new Error("synthetic TLS failure"),
+      { code: "CERT_HAS_EXPIRED" }) }); }, "request_failed"],
+  ] as const;
+  for (const [next, reason] of cases) {
+    fetch.mock.resetCalls();
+    respond = next;
+    const result = candles_result.parse(await market.read_market(request, signal));
+    assert.equal(result.status, "unavailable");
+    assert.equal(result.reason, reason);
+    assert.equal(fetch.mock.callCount(), 1);
+  }
+  const controller = new AbortController();
+  const cancellation = new Error("synthetic caller cancellation");
+  fetch.mock.resetCalls();
+  respond = () => {
+    controller.abort(cancellation);
+    throw Object.assign(new Error("synthetic cancellation reset"), { code: "ECONNRESET" });
+  };
+  await assert.rejects(market.read_market(request, controller.signal), error => error === cancellation);
+  assert.equal(fetch.mock.callCount(), 1);
+  await assert.rejects(market.read_market(request, controller.signal), error => error === cancellation);
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test("public info shares the 2000 ms deadline with its retry", async t => {
+  const deadline = new AbortController();
+  const timeout = t.mock.method(AbortSignal, "timeout", () => deadline.signal);
+  const reset = Object.assign(new Error("synthetic reset"), { code: "ECONNRESET" });
+  let first_signal: AbortSignal | null | undefined;
+  const fetch = t.mock.method(globalThis, "fetch", async (_input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
+    if (!first_signal) {
+      first_signal = init?.signal;
+      assert.ok(first_signal);
+      throw reset;
+    }
+    assert.equal(init?.signal, first_signal);
+    deadline.abort(new DOMException("synthetic deadline", "TimeoutError"));
+    first_signal.throwIfAborted();
+    return Response.json([]);
+  });
+  const result = candles_result.parse(await create_hyperliquid_market(true).read_market({ tool_name: "get_candles",
+    args: { instrument: "ETH", interval: "15m", as_of_ms: cut } }, signal));
+  assert.equal(result.status, "unavailable");
+  assert.equal(result.reason, "request_failed");
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.deepEqual(timeout.mock.calls.map(call => call.arguments), [[2000]]);
+});
+
 test("market protocol rejects external selectors and binds results to the scope's original tool", async () => {
   const id = randomUUID();
   const base = { run_ref: id, claim_generation: 1, tool_call_ref: id, input_ref: id, model_call_ref: id };

@@ -8,6 +8,10 @@ import { Finance } from "../wire.js";
 
 const info_url = "https://api.hyperliquid.xyz/info";
 const response_limit = 512 * 1024;
+const transient_network_codes = new Set([
+  "EAI_AGAIN", "ECONNABORTED", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH", "EPIPE", "ETIMEDOUT",
+  "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET",
+]);
 const native_time = z.custom<LosslessNumber>(isLosslessNumber).transform(value => value.value)
   .pipe(z.string().regex(/^\d{1,16}$/)).transform(Number).pipe(market_timestamp);
 const native_bar = z.object({ s: market_instrument, i: z.string(), t: native_time, T: native_time,
@@ -45,6 +49,15 @@ async function read_body_bounded(body: ReadableStream<Uint8Array>) {
   }
 }
 
+function is_transient_network_error(error: unknown): boolean {
+  if (!(error instanceof Error) || error.name === "AbortError") return false;
+  if (error instanceof AggregateError) {
+    return error.errors.length > 0 && error.errors.every(is_transient_network_error);
+  }
+  if ("code" in error && typeof error.code === "string") return transient_network_codes.has(error.code);
+  return is_transient_network_error(error.cause);
+}
+
 async function request_public_info(query: PublicQuery, signal: AbortSignal) {
   try {
     signal.throwIfAborted();
@@ -56,14 +69,17 @@ async function request_public_info(query: PublicQuery, signal: AbortSignal) {
     }
     const bytes = response.body && await read_body_bounded(response.body);
     return bytes ? { kind: "body", bytes } as const : { kind: "invalid_response" } as const;
-  } catch {
-    return { kind: "request_failed" } as const;
+  } catch (error) {
+    return { kind: "request_failed", retry: is_transient_network_error(error) } as const;
   }
 }
 
 async function query_public_info<T>(query: PublicQuery, caller: AbortSignal, decode: (raw: unknown) => T) {
   const signal = AbortSignal.any([caller, AbortSignal.timeout(2000)]);
-  const result = await request_public_info(query, signal);
+  let result = await request_public_info(query, signal);
+  if (result.kind === "request_failed" && result.retry && !signal.aborted) {
+    result = await request_public_info(query, signal);
+  }
   caller.throwIfAborted();
   if (signal.aborted) return { kind: "request_failed" } as const;
   if (result.kind !== "body") return { kind: result.kind } as const;
