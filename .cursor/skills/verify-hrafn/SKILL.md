@@ -26,7 +26,7 @@ MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NOD
 MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NODE_V8_COVERAGE TSX_DISABLE_CACHE=1 .cursor/skills/verify-hrafn/verify
 ```
 
-[功能地图](features/README.md)列出默认入口覆盖的路径。默认运行驱动隔离 core 和真实 CLI，并运行 58 条回放（含模拟执行的单轮子用例、三条轮次回放和 14 条 Hyperliquid 核对）。`session`、`session-conversation` 和 `order-proposals` 各用独立 core 和空库。模型、Telegram 及交易所使用本机替身。使用合成账户和临时库。`mark-at` 的直接检查无需 core 或 API 配置。回放按场景名称和通过数核对结果。任一场景缺失、失败、跳过或取消时，入口退出 1。
+[功能地图](features/README.md)列出默认入口覆盖的路径。默认运行驱动隔离 core 和真实 CLI，并运行 207 条回放（含模拟执行的单轮子用例、三条轮次回放、14 条 Hyperliquid 核对和 149 条 Backpack 核对）。`session`、`session-conversation` 和 `order-proposals` 各用独立 core 和空库。模型、Telegram 及交易所使用本机替身。使用合成账户和临时库。`mark-at` 的直接检查无需 core 或 API 配置。回放按场景名称和通过数核对结果。任一场景缺失、失败、跳过或取消时，入口退出 1。
 
 ### Session 自由对话自测
 
@@ -72,6 +72,14 @@ MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NOD
 
 ```sh
 MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NODE_V8_COVERAGE TSX_DISABLE_CACHE=1 .cursor/skills/verify-hrafn/verify hyperliquid
+```
+
+### Backpack 离线执行自测
+
+以下入口用合成账户核对 Backpack。149 项检查覆盖独立批准、先到的保护与成交、父子单三种到达顺序、保护条件冲突、止盈止损分别核对、撤余、进程中止和账户隔离。回放还会检查超量、迟到与重复回执，分别核对父子单终态累计量、逐笔成交、手续费和重启后的保护待办。完整专项运行 `mise exec -- pnpm test:backpack`。
+
+```sh
+MISE_OFFLINE=1 COREPACK_ENABLE_NETWORK=0 mise exec -- env -u NODE_OPTIONS -u NODE_V8_COVERAGE TSX_DISABLE_CACHE=1 .cursor/skills/verify-hrafn/verify backpack
 ```
 
 ## Evidence
