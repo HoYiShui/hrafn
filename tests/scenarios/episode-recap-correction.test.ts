@@ -5,20 +5,15 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { api_principal } from "../../src/adapters/http/protocol.js";
-import type { SimulatorAccount } from "../../src/adapters/exchanges/simulator/protocol.js";
 import { get_current_recap_evidence } from "../../src/context/recap-evidence.js";
 import { build_recap_result, recap_operations } from "../../src/context/recap.js";
 import { fact_attribution_args, parse_session_reply, session_request } from "../../src/contracts/conversation.js";
 import { run_transaction } from "../../src/store/db-connection.js";
 import { database_operations } from "../../src/store/db-operations.js";
 import { session_operations } from "../../src/tool_runtime/session.js";
-import { episode_operations } from "../../src/trading/episodes.js";
-import { execution_operations } from "../../src/trading/execution.js";
-import { reconciliation_operations } from "../../src/trading/reconciliation.js";
+import { close_episode_for_tests } from "./closed-episode.js";
 
 type Attribution = z.input<typeof fact_attribution_args>;
-const episode = z.object({ id: z.uuid(), system_id: z.uuid(), attribution_record_id: z.uuid(), closure_record_id: z.uuid(),
-  started_at: z.int(), finished_at: z.int(), status: z.literal("ended") });
 const fact = z.object({ id: z.uuid(), revision: z.int(), episode_id: z.uuid().nullable(), attribution_record_id: z.uuid() });
 
 function setup_for_tests(t: TestContext) {
@@ -26,82 +21,12 @@ function setup_for_tests(t: TestContext) {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
   db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
-  function run<R>(op: { mode: "read" | "write"; run(db: DatabaseSync, args: unknown): R }, args: unknown) {
-    return run_transaction(db, op.mode, 1, undefined, () => op.run(db, args));
-  }
   function tick(ms = 1) {
     t.mock.timers.tick(ms);
     return Date.now();
   }
-  function post(operation: object) {
-    const receipt = run(session_operations.record_session_command, { operation, origin: { channel: "http" },
-      request_id: randomUUID(), now: tick(), simulate: true });
-    assert.equal(receipt.kind, "receipt");
-    return z.looseObject({}).parse(JSON.parse(receipt.json).result);
-  }
-  const session_ref = z.uuid().parse(post({ kind: "create", args: { name: "Synthetic recap correction" } }).session_ref);
-  const scope_ref = z.uuid().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
-  function approve(draft: object) {
-    const command = (command: unknown) => post({ kind: "command", session_ref, command });
-    const proposal = command(draft);
-    assert.equal(proposal.state, "presented");
-    return command(proposal.approve);
-  }
-  const version_ref = z.uuid().parse(approve({ kind: "system_version", content: { trading_logic: "synthetic",
-    entry_exit_conditions: "synthetic", position_management: "synthetic" } }).version_ref);
-  const account_ref = "demo-empty", account_id = `sim-${account_ref}`;
-  const binding_ref = z.uuid().parse(approve({ kind: "account_bind", account_ref }).binding_ref);
-  const binding = { session_ref, account_ref, binding_ref, generation: 1 };
-  type Impact = NonNullable<SimulatorAccount["execution"]["order_impacts"]>[number];
-  const impacts: Impact[] = [];
-  function account(): SimulatorAccount {
-    const positions: SimulatorAccount["positions"] = impacts.length === 1
-      ? [{ market: "BTC", side: "short", quantity: "0.02" }] : [];
-    return { account_id, observed_at_ms: tick(), positions, open_orders: [],
-      margin: { kind: "known", value: { asset: "USDC", available: "50000" } },
-      execution: { frozen: false, combination: "independent", reducible: positions, order_impacts: impacts,
-        accounted_attempt_refs: impacts.map(impact => impact.client_order_id.slice("synthetic-".length)) } };
-  }
-  function refresh() {
-    assert.equal(run(execution_operations.record_simulated_account, { binding, account: account() }), true);
-  }
-  function fill_order_for_tests(position_effect: "increase" | "reduce") {
-    const quantity = "0.02";
-    const trade: Impact["trade"] = { market: "BTC", side: position_effect === "increase" ? "sell" : "buy", position_effect };
-    const approval = approve({ kind: "order", items: [{ action: "place", ...trade, account_ref, binding_ref,
-      system_version_ref: version_ref, quantity: { kind: "absolute", unit: "base", quantity }, method: { kind: "market" },
-      protections: [], account_impact: "synthetic" }] });
-    assert.equal(approval.state, "approved");
-    const [item_ref] = z.tuple([z.uuid()]).parse(approval.item_refs);
-    const prepared = run(execution_operations.prepare_submission, { item_ref, owner: randomUUID(), binding,
-      account: account(), fault: "normal" });
-    assert.equal(prepared?.kind, "prepared");
-    const { attempt_ref } = prepared.claim;
-    const dispatch = run(execution_operations.start_submission, prepared.claim);
-    assert.equal(dispatch?.kind, "dispatch");
-    const { client_order_id } = dispatch.request;
-    const accepted_at_ms = tick(), executed_at_ms = tick();
-    const order_id = impacts.push({ trade, client_order_id, accepted_at_ms, cumulative_filled: quantity,
-      remaining_quantity: "0", collateral: "0" });
-    run(execution_operations.record_submission_result, { attempt_ref, result: { kind: "accepted", order_id, duplicate: false } });
-    const owner = "reconciler";
-    const claimed = run(reconciliation_operations.claim_reconciliation, { owner, now: tick() });
-    assert.equal(claimed?.attempt_ref, attempt_ref);
-    const now = tick();
-    run(reconciliation_operations.apply_reconciliation, { attempt_ref, generation: claimed.generation, now, owner, history: {
-      kind: "found", observed_at_ms: now, visible_at_ms: now,
-      fills: [{ fill_id: `fill-${order_id}`, quantity, price: "99.01", executed_at_ms }],
-      order: { account_id, order_id, client_order_id, quantity, accepted_at_ms, cumulative_filled: quantity,
-        remaining_quantity: "0", status: "filled", protection: "not_requested" },
-    } });
-    refresh();
-    while (run(episode_operations.has_episode_work, Date.now())) run(episode_operations.advance_episodes, undefined);
-    return attempt_ref;
-  }
-  refresh();
-  fill_order_for_tests("increase");
-  const closing_attempt = fill_order_for_tests("reduce");
-  const ended = episode.parse(db.prepare("SELECT * FROM trading_episodes WHERE session_id=?").get(session_ref));
+  const { session_ref, scope_ref, version_ref, binding_ref, binding, closing_attempt, ended, run } =
+    close_episode_for_tests(db, tick, { channel: "http" });
   const key = `recap:${ended.id}`;
   const job = () => db.prepare("SELECT * FROM jobs WHERE dedupe_key=?").get(key);
   assert.equal(job()?.status, "queued");

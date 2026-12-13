@@ -14,6 +14,7 @@ import { run_outbox } from "../../src/delivery/outbox-worker.js";
 import { initialize_connection, run_transaction } from "../../src/store/db-connection.js";
 import { open_database } from "../../src/store/db.js";
 import { session_operations, type SessionRequest } from "../../src/tool_runtime/session.js";
+import { close_episode_for_tests } from "./closed-episode.js";
 import { wait_for_for_tests } from "./core-fixture.js";
 
 const origin = { channel: "telegram", source: "telegram:7", user_id: "8", raw: "synthetic",
@@ -34,44 +35,56 @@ async function queue_recap_for_tests(t: TestContext, with_trade = false) {
     assert.equal(result.kind, "receipt");
     return z.object({ result: z.looseObject({}) }).parse(JSON.parse(result.json)).result;
   }
-  const { session_ref, system_ref } = z.object({ session_ref: z.uuid(), system_ref: z.uuid() })
-    .parse(post({ kind: "create", args: { name: "Synthetic recap Topic" } }));
-  function command(body: unknown, from: SessionRequest["origin"]) {
-    return post({ kind: "command", session_ref, command: session_command.parse(body) }, from);
-  }
-  const http = { channel: "http" } satisfies SessionRequest["origin"];
-  const draft = command({ kind: "system_version", content: { trading_logic: "合成", entry_exit_conditions: "合成",
-    position_management: "合成" } }, http);
-  const pinned_version_ref = z.uuid().parse(command(draft.approve, http).version_ref);
-  const scope_ref = z.uuid().parse(sql.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
+  function queue_legacy_for_tests() {
+    const { session_ref, system_ref } = z.object({ session_ref: z.uuid(), system_ref: z.uuid() })
+      .parse(post({ kind: "create", args: { name: "Synthetic recap Topic" } }));
+    const submit = (body: unknown, from: SessionRequest["origin"]) => post({ kind: "command", session_ref, command: session_command.parse(body) }, from);
+    const http = { channel: "http" } satisfies SessionRequest["origin"];
+    const draft = submit({ kind: "system_version", content: { trading_logic: "合成", entry_exit_conditions: "合成",
+      position_management: "合成" } }, http);
+    const pinned_version_ref = z.uuid().parse(submit(draft.approve, http).version_ref);
+    const scope_ref = z.uuid().parse(sql.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
 
-  const binding = with_trade ? z.uuid().parse(command(command({ kind: "account_bind", account_ref: "demo-empty" }, http).approve,
-    http).binding_ref) : undefined;
-  const episode_ref = randomUUID();
-  const participation = { record_ref: randomUUID(), revision: 1 };
-  const closure = { record_ref: randomUUID(), revision: 1 };
-  const finished_at_ms = start - 1;
-  const executed_at_ms = start - 2;
+    const episode_ref = randomUUID();
+    const participation = { record_ref: randomUUID(), revision: 1 };
+    const closure = { record_ref: randomUUID(), revision: 1 };
+    const finished_at_ms = start - 1;
+    const executed_at_ms = start - 2;
+    const key = `recap:${episode_ref}`;
+    const authorized = { kind: "recap", episode_refs: [episode_ref], sources: [participation, closure], target: { kind: "create" } };
+    const job = { job_kind: "recap", product_kind: "recap", authorized };
+    // Start at the Episode writer's durable boundary. The real recap operations create the product and Outbox row.
+    write(() => {
+      const evidence = sql.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,
+        schema_version,created_at) VALUES (?,'attribution',?,?,?,1,?,1,?)`);
+      const scope = JSON.stringify({ episode_ref });
+      evidence.run(participation.record_ref, session_ref, scope, "episode:participation",
+        JSON.stringify({ pinned_version_ref, executed_at_ms }), start);
+      evidence.run(closure.record_ref, session_ref, scope, "episode:closure",
+        JSON.stringify({ pinned_version_ref, finished_at_ms, participation: [participation] }), start);
+      sql.prepare(`INSERT INTO trading_episodes (id,session_id,system_id,pinned_version_id,status,attribution_record_id,
+        closure_record_id,started_at,finished_at) VALUES (?,?,?,?,'ended',?,?,?,?)`)
+        .run(episode_ref, session_ref, system_ref, pinned_version_ref, participation.record_ref, closure.record_ref, executed_at_ms, finished_at_ms);
+      sql.prepare(`INSERT INTO jobs (id,scope_id,kind,dedupe_key,payload_json,schema_version,status,available_at,max_attempts,created_at)
+        VALUES (?,?,'recap',?,?,1,'queued',?,3,?)`).run(randomUUID(), scope_ref, key, JSON.stringify(job), start, start);
+    });
+    return { session_ref, system_ref, scope_ref, episode_ref };
+  }
+  function queue_native_for_tests() {
+    t.mock.timers.enable({ apis: ["Date"], now: start - 1000 });
+    try {
+      const { session_ref, scope_ref, ended } = close_episode_for_tests(sql, () => {
+        t.mock.timers.tick(1);
+        return Date.now();
+      }, origin);
+      return { session_ref, scope_ref, system_ref: ended.system_id, episode_ref: ended.id };
+    } finally {
+      t.mock.timers.reset();
+    }
+  }
+  const { session_ref, scope_ref, system_ref, episode_ref } = with_trade ? queue_native_for_tests() : queue_legacy_for_tests();
   const key = `recap:${episode_ref}`;
-  const authorized = { episode_refs: [episode_ref], sources: [participation, closure], target: { kind: "create" } };
-  const job = { job_kind: "recap", product_kind: "recap", authorized };
-  // Start at the Episode writer's durable boundary. The real recap operations create the product and Outbox row.
-  write(() => {
-    const evidence = sql.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,
-      schema_version,created_at) VALUES (?,'attribution',?,?,?,1,?,1,?)`);
-    const scope = JSON.stringify({ episode_ref, ...(binding && { binding_ref: binding, generation: 1 }) });
-    const trade = with_trade ? { market: "BTC", side: "sell", position_effect: "increase", quantity: "0.456789", price: "76543.219" } : {};
-    evidence.run(participation.record_ref, session_ref, scope, "episode:participation",
-      JSON.stringify({ pinned_version_ref, executed_at_ms, ...trade }), start);
-    evidence.run(closure.record_ref, session_ref, scope, "episode:closure",
-      JSON.stringify({ pinned_version_ref, finished_at_ms, participation: [participation] }), start);
-    sql.prepare(`INSERT INTO trading_episodes (id,session_id,system_id,pinned_version_id,status,attribution_record_id,
-      closure_record_id,started_at,finished_at) VALUES (?,?,?,?,'ended',?,?,?,?)`)
-      .run(episode_ref, session_ref, system_ref, pinned_version_ref, participation.record_ref, closure.record_ref, executed_at_ms, finished_at_ms);
-    sql.prepare(`INSERT INTO jobs (id,scope_id,kind,dedupe_key,payload_json,schema_version,status,available_at,max_attempts,created_at)
-      VALUES (?,?,'recap',?,?,1,'queued',?,3,?)`).run(randomUUID(), scope_ref, key, JSON.stringify(job), start, start);
-    sql.prepare("UPDATE outbox_messages SET status='cancelled',finished_at=? WHERE status='queued'").run(start);
-  });
+  write(() => sql.prepare("UPDATE outbox_messages SET status='cancelled',finished_at=? WHERE status='queued'").run(start));
   const owner = randomUUID();
   const work = write(() => recap_operations.claim_recap_work.run(sql, owner));
   assert.ok(work);
@@ -81,7 +94,7 @@ async function queue_recap_for_tests(t: TestContext, with_trade = false) {
   assert.deepEqual(write(() => recap_operations.submit_background_result.run(sql, { owner, request })), receipt);
   assert.equal(sql.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key=?").get(key)?.n, 1);
   return { path, sql, write, receipt, session_ref, scope_ref, system_ref, key, text: request.payload.content,
-    read: () => command({ kind: "read_recap", episode_ref }, origin) };
+    read: () => post({ kind: "command", session_ref, command: session_command.parse({ kind: "read_recap", episode_ref }) }) };
 }
 
 test("the claimed recap needs the original bot, authorized Session owner, current Topic and committed context", async t => {
@@ -119,7 +132,8 @@ for (const kind of ["notice", "requested"] as const) {
   for (const revoked of [false, true]) {
     test(`Topic ${kind} recap detail ${revoked ? "stops after read revocation" : "retries with current authorization"}`, async t => {
       const { path, sql, write, receipt, read, text } = await queue_recap_for_tests(t, true);
-      assert.match(text, /0\.456789.*76543\.219/u);
+      assert.match(text, /BTC 卖出增仓 0\.02，成交价 99\.01/u);
+      assert.match(text, /BTC 买入减仓 0\.02，成交价 99\.01/u);
       let message_ref = receipt.message_ref;
       if (kind === "requested") {
         write(() => sql.prepare("UPDATE outbox_messages SET status='cancelled',finished_at=? WHERE id=?").run(Date.now(), receipt.message_ref));
