@@ -81,11 +81,16 @@ export function get_session_basis(db: DatabaseSync, session: string, model_call?
 }
 
 export function build_session_context(db: DatabaseSync, session: string, scope: string, active: string) {
-  const system = db.prepare(`SELECT t.name,t.status,v.id version_ref,v.revision,v.definition_json,v.created_at created_at_ms
-    FROM trading_sessions s JOIN trading_systems t ON t.id=s.system_id
+  const system = db.prepare(`SELECT t.name,t.status,v.id version_ref,v.revision,v.definition_json,v.applicability_json,
+    v.created_at created_at_ms FROM trading_sessions s JOIN trading_systems t ON t.id=s.system_id
+    JOIN conversation_scopes c ON c.session_id=s.id AND c.kind='session'
     LEFT JOIN system_versions v ON v.id=s.default_version_id AND v.system_id=t.id
-    WHERE s.id=? AND s.status='active' AND t.status<>'archived'`).get(session);
+    WHERE s.id=? AND c.id=? AND s.status='active' AND t.status<>'archived'`).get(session, scope);
   if (!system) throw new Error("Inactive Session");
+  const ongoing_episode_version = db.prepare(`SELECT e.id episode_ref,v.id version_ref,v.revision,v.definition_json,
+    v.created_at created_at_ms FROM trading_episodes e
+    JOIN system_versions v ON v.id=e.pinned_version_id AND v.system_id=e.system_id
+    WHERE e.session_id=? AND e.status='ongoing'`).get(session) ?? null;
   const grants = get_episode_history_grants(db, session);
   const records = ["'evidence','correction'", "'memory','summary','receipt'", "'observation'"].flatMap(kinds =>
     db.prepare(`SELECT ${record_fields} FROM context_records r WHERE ${readable} AND r.kind IN (${kinds})
@@ -118,7 +123,7 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
     ORDER BY v.rowid DESC LIMIT 8`).all(session);
   const order_binding = db.prepare(`SELECT id binding_ref,account_id account_ref,binding_generation generation
     FROM account_bindings WHERE session_id=? AND status='active'`).get(session);
-  return { system, records, watches, pending_items, clarifications, history, order_views, order_binding,
+  return { system, ongoing_episode_version, records, watches, pending_items, clarifications, history, order_views, order_binding,
     ...build_episode_context(db, session, grants) };
 }
 

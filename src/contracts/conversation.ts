@@ -70,7 +70,8 @@ const fact_attribution_receipt = z.strictObject({ fact, input_ref: attribution_r
 }) satisfies z.ZodType<FactAttributionReceipt>;
 
 const catalog = {
-  build_session_context: [context, "Read current Session context or one accessible record at the given revision."],
+  build_session_context: [context, "Read current Session context, including the ongoing Episode's pinned SystemVersion and the "
+    + "confirmed default for future Episodes, or read one accessible record at the given revision."],
   get_proposal_view: [z.strictObject({ view_ref: z.uuid() }), "Read an original sealed Session display and its exact items. Reading or quoting never grants confirmation."],
   create_proposal: [create_proposal, "Present specific orders for separate user confirmation. Core renders account, binding, terms, and risk from each intent. No order is sent."],
   replace_proposal_items: [replace_proposal_items, "When the active user explicitly requests a change to a specific display, supply its current ViewRef, all retained refs and disjoint remove or replace groups. No selection carries over to changed items."],
