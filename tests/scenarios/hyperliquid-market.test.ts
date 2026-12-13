@@ -84,12 +84,14 @@ for (const setting of ["hyperliquid", "hyperliquid-testnet"] as const) {
           assert.equal(tools.length, 1);
           assert.equal(tools[0]?.input_schema.additionalProperties, false);
         }
-        if (scope === "general") assert.ok(request.tools.every(tool => tool.name !== "create_proposal"));
+        if (scope === "general") assert.ok(request.tools.every(tool => tool.name !== "create_proposal" && tool.name !== "search_context"));
+        else assert.equal(request.tools.filter(tool => tool.name === "search_context").length, 1);
         assert.ok(request.tools.every(tool => tool.name !== "trading.submit_approved_item"));
         turns[scope]++;
         const instrument = scope === "general" ? "BTC" : "SOL";
         const calls = [
           { type: "tool_use", id: `${scope}-bars`, name: "get_candles", input: { instrument, interval: "15m", limit: 1, as_of_ms: cutoff + 45 } },
+          ...(scope === "session" ? [{ type: "tool_use", id: "session-history", name: "search_context", input: { query: prompt.general } }] : []),
           { type: "tool_use", id: `${scope}-snapshot`, name: "get_market_snapshot", input: { instrument: "BTC" } },
         ];
         const response = (content: object[], stop_reason: string) => res.end(JSON.stringify({ role: "assistant", type: "message", model,
@@ -103,7 +105,11 @@ for (const setting of ["hyperliquid", "hyperliquid-testnet"] as const) {
           assert.deepEqual(results.map(r => r.tool_use_id), calls.map(c => c.id));
           assert.ok(results.every(r => !r.is_error));
           const candles = candles_result.parse(JSON.parse(results[0]?.content ?? "null"));
-          const snapshot = market_snapshot_result.parse(JSON.parse(results[1]?.content ?? "null"));
+          const snapshot = market_snapshot_result.parse(JSON.parse(results.at(-1)?.content ?? "null"));
+          if (scope === "session") {
+            const history = z.object({ context_json: z.string() }).parse(JSON.parse(results[1]?.content ?? "null"));
+            assert.deepEqual(JSON.parse(history.context_json).matches, []);
+          }
           assert.equal(candles.instrument, instrument);
           assert.equal(candles.network, "MAINNET");
           assert.equal(snapshot.network, "MAINNET");
