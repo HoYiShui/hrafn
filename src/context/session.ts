@@ -8,6 +8,8 @@ import { define_operation } from "../store/db-operation.js";
 import type { DbValue } from "../store/db-protocol.js";
 import { session_watch_columns } from "../watch/lifecycle.js";
 import { execution_notification_query } from "./execution-notifications.js";
+import { episode_history_query, fill_history_query, get_recap_content, is_episode_evidence, is_session_recap,
+  list_episode_history_accounts, order_history_query } from "./episode-history.js";
 
 const system_metadata = z.object({ system_ref: z.uuid(), version_ref: z.uuid().nullable(), name: z.string() });
 const version = z.object({ version_ref: z.uuid(), revision: z.int(), definition_json: z.string(), item_ref: z.uuid() });
@@ -26,10 +28,17 @@ type HistoryQuery<Result extends HistoryRow> = {
   columns: string;
   scope: string;
   key: string;
-  parse: (row: Row) => Result;
+  parse: (row: Row, db: DatabaseSync, session: string) => Result;
   by_system?: true;
+  account_scoped?: true;
 };
 const keep_row = (row: Row) => row;
+
+const legacy_record = `(r.kind NOT IN ('attribution','recap') AND
+  (r.kind IN ('evidence','correction','memory','summary') OR r.source IN ('mark_replay','discussion')))`;
+const record_columns = `r.id record_ref,r.kind,r.source,r.revision,r.created_at created_at_ms,
+  (SELECT p.id FROM context_records p WHERE p.id=r.supersedes_id AND p.session_id=r.session_id AND p.account_id IS NULL) supersedes_id,
+  (SELECT s.id FROM context_records s WHERE s.supersedes_id=r.id AND s.session_id=r.session_id AND s.account_id IS NULL) successor_ref`;
 
 const queries = {
   versions: {
@@ -55,17 +64,22 @@ const queries = {
     columns: session_watch_columns, scope: "FROM watches WHERE session_id=?", key: "rowid", parse: keep_row,
   },
   records: {
-    columns: `r.id record_ref,r.kind,r.source,r.revision,r.supersedes_id,r.created_at created_at_ms,
-      r.content_json,(SELECT s.id FROM context_records s
-        WHERE s.supersedes_id=r.id AND s.session_id=r.session_id AND s.account_id IS NULL) successor_ref`,
-    scope: `FROM context_records r WHERE session_id=? AND account_id IS NULL AND
-      (kind IN ('evidence','correction','memory','summary') OR source IN ('mark_replay','discussion'))`,
+    columns: `${record_columns},CASE WHEN NOT ${is_episode_evidence} THEN r.content_json END content_json`,
+    scope: `FROM context_records r WHERE r.session_id=? AND r.account_id IS NULL AND ${legacy_record}`,
     key: "r.rowid",
-    parse({ content_json, ...row }) { return { ...row, content: JSON.parse(z.string().parse(content_json)) }; },
+    parse({ content_json, ...row }) { return { ...row, content: content_json === null ? null : JSON.parse(z.string().parse(content_json)) }; },
   },
   links: {
     columns: "source_record_id,relation,target_record_id,target_watch_id,target_item_id,target_episode_id,target_version_id",
-    scope: `FROM context_links l JOIN context_records r ON l.source_record_id=r.id WHERE r.session_id=? AND r.account_id IS NULL`,
+    scope: `FROM context_links l JOIN context_records r ON l.source_record_id=r.id WHERE r.session_id=? AND r.account_id IS NULL
+      AND (l.target_record_id IS NULL OR EXISTS (SELECT 1 FROM context_records p WHERE p.id=l.target_record_id
+        AND p.session_id=r.session_id AND p.account_id IS NULL))
+      AND (l.target_episode_id IS NULL OR EXISTS (SELECT 1 FROM trading_episodes e WHERE e.id=l.target_episode_id AND e.session_id=r.session_id))
+      AND (l.target_watch_id IS NULL OR EXISTS (SELECT 1 FROM watches w WHERE w.id=l.target_watch_id AND w.session_id=r.session_id))
+      AND (l.target_item_id IS NULL OR EXISTS (SELECT 1 FROM proposal_items i WHERE i.id=l.target_item_id AND i.session_id=r.session_id))
+      AND (l.target_version_id IS NULL OR EXISTS (SELECT 1 FROM system_versions v JOIN trading_sessions s ON s.system_id=v.system_id
+        WHERE v.id=l.target_version_id AND s.id=r.session_id))
+      AND (l.target_session_id IS NULL OR l.target_session_id=r.session_id)`,
     key: "l.rowid", parse: keep_row,
   },
   follow_up: {
@@ -81,6 +95,18 @@ const queries = {
     },
   },
   execution_notifications: execution_notification_query,
+  episodes: episode_history_query,
+  episode_records: {
+    columns: `${record_columns},CASE WHEN r.kind='recap' THEN r.content_json END content_json`,
+    scope: `FROM context_records r WHERE r.session_id=? AND r.account_id IS NULL AND NOT ${legacy_record}
+      AND (${is_session_recap} OR r.kind='attribution' OR ${is_episode_evidence})`,
+    key: "r.rowid",
+    parse({ content_json, ...row }, db, session) {
+      return { ...row, content: typeof content_json === "string" ? get_recap_content(db, session, content_json) : null };
+    },
+  },
+  orders: order_history_query,
+  fills: fill_history_query,
 } satisfies Record<HistoryCollection, HistoryQuery<HistoryRow>>;
 
 function get_session_metadata(db: DatabaseSync, session_ref: string) {
@@ -91,38 +117,50 @@ function get_session_metadata(db: DatabaseSync, session_ref: string) {
 
 type SessionMetadata = NonNullable<ReturnType<typeof get_session_metadata>>;
 
-function scope_ref(query: HistoryQuery<HistoryRow>, session: SessionMetadata) {
-  return query.by_system ? session.system_ref : session.session_ref;
+function get_history_scope(db: DatabaseSync, session: SessionMetadata) {
+  return { ...session, readable_accounts: JSON.stringify(list_episode_history_accounts(db, session.session_ref)) };
 }
 
-function list_history_rows<Result extends HistoryRow>(db: DatabaseSync, query: HistoryQuery<Result>, session: SessionMetadata) {
-  return db.prepare(`SELECT ${query.columns} ${query.scope} ORDER BY ${query.key}`).all(scope_ref(query, session)).map(query.parse);
+type HistoryScope = ReturnType<typeof get_history_scope>;
+
+function scope_args(query: HistoryQuery<HistoryRow>, history: HistoryScope) {
+  if (query.account_scoped) return [history.session_ref, history.readable_accounts];
+  return [query.by_system ? history.system_ref : history.session_ref];
+}
+
+function list_history_rows<Result extends HistoryRow>(db: DatabaseSync, query: HistoryQuery<Result>, history: HistoryScope) {
+  return db.prepare(`SELECT ${query.columns} ${query.scope} ORDER BY ${query.key}`).all(...scope_args(query, history))
+    .map(row => query.parse(row, db, history.session_ref));
 }
 
 export const get_session_history = define_operation("read", z.uuid(), (db, session_ref) => {
   const session = get_session_metadata(db, session_ref);
   if (!session) return null;
-  const notices = list_history_rows(db, queries.execution_notifications, session);
-  return { ...session, versions: list_history_rows(db, queries.versions, session),
-    bindings: list_history_rows(db, queries.bindings, session), events: list_history_rows(db, queries.events, session),
-    watches: list_history_rows(db, queries.watches, session), context: {
-      records: list_history_rows(db, queries.records, session), links: list_history_rows(db, queries.links, session),
-    }, follow_up: list_history_rows(db, queries.follow_up, session),
-    execution_notifications: notices.length ? notices : undefined };
+  const history = get_history_scope(db, session);
+  const notices = list_history_rows(db, queries.execution_notifications, history);
+  return { ...session, versions: list_history_rows(db, queries.versions, history),
+    bindings: list_history_rows(db, queries.bindings, history), events: list_history_rows(db, queries.events, history),
+    watches: list_history_rows(db, queries.watches, history), context: {
+      records: [...list_history_rows(db, queries.records, history), ...list_history_rows(db, queries.episode_records, history)],
+      links: list_history_rows(db, queries.links, history),
+    }, follow_up: list_history_rows(db, queries.follow_up, history),
+    execution_notifications: notices.length ? notices : undefined,
+    episodes: list_history_rows(db, queries.episodes, history), orders: list_history_rows(db, queries.orders, history),
+    fills: list_history_rows(db, queries.fills, history) };
 });
 
-function get_history_upper_bounds(db: DatabaseSync, session: SessionMetadata) {
+function get_history_upper_bounds(db: DatabaseSync, history: HistoryScope) {
   return history_cursor_payload.shape.through.parse(Object.fromEntries(history_collections.map(collection => {
     const query: HistoryQuery<HistoryRow> = queries[collection];
     const last = db.prepare(`SELECT ${query.key} AS key ${query.scope} ORDER BY ${query.key} DESC LIMIT 1`)
-      .get(scope_ref(query, session));
-    return [collection, collection === "execution_notifications" ? last?.key : last?.key ?? 0];
+      .get(...scope_args(query, history));
+    return [collection, history_cursor_payload.shape.through.shape[collection].isOptional() ? last?.key : last?.key ?? 0];
   })));
 }
 
 type HistoryCursor = z.infer<typeof history_cursor_payload>;
 
-function* list_history_page_rows(db: DatabaseSync, session: SessionMetadata, through: HistoryCursor["through"],
+function* list_history_page_rows(db: DatabaseSync, history: HistoryScope, through: HistoryCursor["through"],
   { limit, cursor }: HistoryPageRequest) {
   const start = cursor ? history_collections.indexOf(cursor.collection) : 0;
   for (const collection of history_collections.slice(start)) {
@@ -132,7 +170,7 @@ function* list_history_page_rows(db: DatabaseSync, session: SessionMetadata, thr
     const query: HistoryQuery<HistoryRow> = queries[collection];
     const rows = db.prepare(`SELECT ${query.key} AS history_key,${query.columns} ${query.scope}
       AND ${query.key}>? AND ${query.key}<=? ORDER BY ${query.key} LIMIT ?`)
-      .iterate(scope_ref(query, session), after, upper, limit + 1);
+      .iterate(...scope_args(query, history), after, upper, limit + 1);
     for (const { history_key, ...row } of rows) {
       yield { collection, after: z.int().positive().parse(history_key), row, parse: query.parse };
     }
@@ -142,15 +180,18 @@ function* list_history_page_rows(db: DatabaseSync, session: SessionMetadata, thr
 export const get_session_history_page = define_operation("read", history_page_request, (db, request) => {
   const session = get_session_metadata(db, request.session_ref);
   if (!session) return { kind: "not_found" } as const;
-  const through = request.cursor?.through ?? get_history_upper_bounds(db, session);
+  const history = get_history_scope(db, session);
+  const through = request.cursor?.through ?? get_history_upper_bounds(db, history);
   const collections: Record<HistoryCollection, HistoryRow[]> = {
     versions: [], bindings: [], events: [], watches: [], records: [], links: [], follow_up: [], execution_notifications: [],
+    episodes: [], episode_records: [], orders: [], fills: [],
   };
-  const { records, links, execution_notifications, ...fields } = collections;
+  const { records, episode_records, links, execution_notifications, ...fields } = collections;
   const page = { ...session, kind: "session_history_page", ...fields, context: { records, links }, next_cursor: null };
-  const with_notifications = () => ({ ...page, execution_notifications: execution_notifications.length ? execution_notifications : undefined });
+  const build_page = () => ({ ...page, context: { records: [...records, ...episode_records], links },
+    execution_notifications: execution_notifications.length ? execution_notifications : undefined });
   const base_bytes = Buffer.byteLength(JSON.stringify({ schema_version: 1, ...page })) + 1;
-  const rows = list_history_page_rows(db, session, through, request);
+  const rows = list_history_page_rows(db, history, through, request);
   let bytes = base_bytes;
   let prefix: { count: number; next_cursor: string } | undefined;
   try {
@@ -158,8 +199,9 @@ export const get_session_history_page = define_operation("read", history_page_re
     for (let count = 1; count <= request.limit && !current.done; count++) {
       const { collection, after, row, parse } = current.value;
       const target = collections[collection];
-      const item = parse(row);
-      bytes += Buffer.byteLength(JSON.stringify(item)) + Number(target.length > 0);
+      const item = parse(row, db, session.session_ref);
+      const follows_item = target.length > 0 || (collection === "episode_records" && records.length > 0);
+      bytes += Buffer.byteLength(JSON.stringify(item)) + Number(follows_item);
       if (collection === "execution_notifications" && target.length === 0) {
         bytes += Buffer.byteLength(',"execution_notifications":[]');
       }
@@ -174,7 +216,7 @@ export const get_session_history_page = define_operation("read", history_page_re
       const cursor_bytes = next_cursor.length + cursor_signature_bytes - 2;
       if (bytes + cursor_bytes <= max_api_response_bytes) prefix = { count, next_cursor };
     }
-    if (current.done) return { kind: "page", body: with_notifications() } as const;
+    if (current.done) return { kind: "page", body: build_page() } as const;
   } finally {
     rows.return(undefined);
   }
@@ -186,5 +228,5 @@ export const get_session_history_page = define_operation("read", history_page_re
     target.length = Math.min(target.length, remaining);
     remaining -= target.length;
   }
-  return { kind: "page" as const, body: { ...with_notifications(), next_cursor: prefix.next_cursor } };
+  return { kind: "page" as const, body: { ...build_page(), next_cursor: prefix.next_cursor } };
 });

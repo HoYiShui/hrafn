@@ -1,20 +1,31 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
 import { current_follow_up } from "../watch/lifecycle.js";
 import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
+import { build_episode_context, get_recap_content, is_episode_evidence, is_session_recap } from "./episode-history.js";
 
-const readable = `r.session_id=? AND r.account_id IS NULL AND (r.kind IN ('memory','summary','evidence','correction')
-  OR (r.kind='receipt' AND r.source='discussion') OR r.kind='observation')`;
+const readable = `r.session_id=? AND r.account_id IS NULL AND (r.kind IN ('memory','summary','evidence','correction','attribution')
+  OR (r.kind='receipt' AND r.source='discussion') OR r.kind='observation' OR ${is_session_recap} OR ${is_episode_evidence})`;
 const speaker_fields = `CASE WHEN e.source='http' THEN 'http' WHEN e.source LIKE 'telegram:%' THEN 'telegram' END channel,
   (SELECT 'speaker-'||first.seq FROM inbox_events first WHERE first.scope_id=e.scope_id
     AND first.source=e.source AND first.principal_json=e.principal_json ORDER BY first.seq LIMIT 1) actor`;
 const record_fields = `r.id record_ref,r.kind,r.source,r.revision,r.created_at created_at_ms,r.observed_at observed_at_ms,
-  r.supersedes_id,(SELECT id FROM context_records WHERE supersedes_id=r.id) successor_ref,
-  CASE WHEN length(r.content_json)<=4096 THEN r.content_json ELSE json_object('excerpt',substr(r.content_json,1,2048),'partial',1) END content_json`;
+  (SELECT id FROM context_records p WHERE p.id=r.supersedes_id AND p.session_id=r.session_id AND p.account_id IS NULL) supersedes_id,
+  (SELECT id FROM context_records s WHERE s.supersedes_id=r.id AND s.session_id=r.session_id AND s.account_id IS NULL) successor_ref,
+  CASE WHEN r.kind='recap' THEN r.content_json
+    WHEN r.kind='attribution' OR ${is_episode_evidence} THEN 'null'
+    WHEN length(r.content_json)<=4096 THEN r.content_json ELSE json_object('excerpt',substr(r.content_json,1,2048),'partial',1) END content_json`;
+
+function project_model_record(db: DatabaseSync, session: string, row: Record<string, SQLOutputValue>) {
+  return row.kind === "recap" && typeof row.content_json === "string"
+    ? { ...row, content_json: JSON.stringify(get_recap_content(db, session, row.content_json, true)) }
+    : row;
+}
 
 export function get_readable_record(db: DatabaseSync, session: string, source: { record_ref: string; revision: number }) {
-  return db.prepare(`SELECT ${record_fields} FROM context_records r WHERE ${readable} AND r.id=? AND r.revision=?`)
+  const row = db.prepare(`SELECT ${record_fields} FROM context_records r WHERE ${readable} AND r.id=? AND r.revision=?`)
     .get(session, source.record_ref, source.revision);
+  return row && project_model_record(db, session, row);
 }
 
 export function get_session_basis(db: DatabaseSync, session: string, model_call?: string) {
@@ -34,6 +45,9 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
   const records = ["'evidence','correction'", "'memory','summary','receipt'", "'observation'"].flatMap(kinds =>
     db.prepare(`SELECT ${record_fields} FROM context_records r WHERE ${readable} AND r.kind IN (${kinds})
       ORDER BY r.rowid DESC LIMIT 5`).all(session));
+  const recaps = db.prepare(`SELECT ${record_fields} FROM context_records r WHERE r.session_id=? AND r.account_id IS NULL
+    AND ${is_session_recap} ORDER BY r.rowid DESC LIMIT 3`).all(session).map(row => project_model_record(db, session, row));
+  records.push(...recaps);
   const watches = db.prepare(`SELECT id watch_ref,kind,pinned_version_id version_ref,status,revision,next_due_at due_at_ms,
     capability_status,json_extract(intent_json,'$.purpose') purpose,json_extract(intent_json,'$.condition') condition
     FROM watches WHERE session_id=? ORDER BY rowid DESC LIMIT 12`).all(session);
@@ -58,7 +72,8 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
     ORDER BY v.rowid DESC LIMIT 8`).all(session);
   const order_binding = db.prepare(`SELECT id binding_ref,account_id account_ref,binding_generation generation
     FROM account_bindings WHERE session_id=? AND status='active'`).get(session);
-  return { system, records, watches, pending_items, clarifications, history, order_views, order_binding };
+  return { system, records, watches, pending_items, clarifications, history, order_views, order_binding,
+    ...build_episode_context(db, session) };
 }
 
 const input_row = z.object({ seq: z.int(), received_at_ms: z.int(), source: z.string(), payload_json: z.string() });

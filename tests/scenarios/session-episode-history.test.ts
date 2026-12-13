@@ -1,0 +1,271 @@
+import assert from "node:assert/strict";
+import { createHmac, randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import test, { type TestContext } from "node:test";
+import { z } from "zod";
+import { build_session_context, get_readable_record } from "../../src/context/conversation.js";
+import { history_collections, session_history_cursor } from "../../src/contracts/session-history.js";
+import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
+
+const history = z.looseObject({
+  episodes: z.array(z.record(z.string(), z.unknown())),
+  orders: z.array(z.record(z.string(), z.unknown())),
+  fills: z.array(z.record(z.string(), z.unknown())),
+  context: z.object({ records: z.array(z.record(z.string(), z.unknown())), links: z.array(z.unknown()) }),
+  next_cursor: z.string().nullable().optional(),
+});
+const private_value = "synthetic-private-snapshot-and-request";
+
+async function setup_for_tests(t: TestContext) {
+  const app = await create_core_fixture_for_tests(t);
+  await app.start();
+  async function post(path: string, body: object) {
+    const response = await app.api(path, { method: "POST", id: randomUUID(), body });
+    const value = z.looseObject({}).parse(await response.json());
+    assert.equal(response.status, 200, JSON.stringify(value));
+    return value;
+  }
+  async function create(name: string) {
+    const session = z.uuid().parse((await post("/v1/sessions", { name })).session_ref);
+    return { session, path: `/v1/sessions/${session}` };
+  }
+  const own = await create("Episode history");
+  const other = await create("Other Session");
+  const system = await post(own.path, { kind: "system_version", content: {
+    trading_logic: "Synthetic rules", entry_exit_conditions: "Synthetic conditions", position_management: "Synthetic limits",
+  } });
+  const version = z.uuid().parse((await post(own.path, z.looseObject({}).parse(system.approve))).version_ref);
+  async function bind(path: string) {
+    const draft = await post(path, { kind: "account_bind", account_ref: "demo-empty" });
+    const confirmed = await post(path, z.looseObject({}).parse(draft.approve));
+    assert.equal(confirmed.state, "active");
+    return z.uuid().parse(confirmed.binding_ref);
+  }
+  const binding = await bind(own.path);
+  const db = new DatabaseSync(app.db, { timeout: 1000 });
+  t.after(() => db.close());
+  db.exec("PRAGMA foreign_keys=ON");
+  const now = Date.now();
+
+  function record(kind: string, session: string, content: object, account: string | null = null) {
+    const id = randomUUID();
+    db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,revision,content_json,
+      schema_version,observed_at,created_at) VALUES (?,?,?,?,'{}','synthetic',1,?,1,?,?)`)
+      .run(id, kind, session, account, JSON.stringify(content), now, now);
+    return id;
+  }
+
+  function episode() {
+    const episode_ref = randomUUID();
+    const attribution_record_ref = record("attribution", own.session, { snapshot: private_value });
+    const closure_record_ref = record("receipt", own.session, { request: private_value });
+    db.prepare(`INSERT INTO trading_episodes (id,session_id,system_id,pinned_version_id,status,attribution_record_id,
+      closure_record_id,started_at,finished_at) SELECT ?,id,system_id,?,'ended',?,?,?,? FROM trading_sessions WHERE id=?`)
+      .run(episode_ref, version, attribution_record_ref, closure_record_ref, now - 1, now, own.session);
+    return { episode_ref, pinned_version_ref: version, status: "ended", started_at_ms: now - 1, finished_at_ms: now,
+      attribution_record_ref, closure_record_ref };
+  }
+
+  function recap(round: ReturnType<typeof episode>, text: string, session = own.session, extra_source?: string) {
+    return record("recap", session, { kind: "recap", episode_refs: [round.episode_ref],
+      sources: [{ record_ref: round.closure_record_ref, revision: 1 },
+        ...(extra_source ? [{ record_ref: extra_source, revision: 1 }] : [])],
+      target: { kind: "create" }, content: text, private: private_value });
+  }
+
+  function facts({ origin, observed_session = origin ?? own.session, account = "demo-empty", order_episode = null }:
+    { origin: string | null; observed_session?: string; account?: string; order_episode?: string | null }) {
+    const source = record("observation", observed_session, { request: private_value, snapshot: private_value }, account);
+    const order_ref = randomUUID();
+    const fill_ref = randomUUID();
+    db.prepare(`INSERT INTO orders (id,revision,account_id,exchange_namespace,exchange_order_id,origin_session_id,episode_id,
+      attribution_source,attribution_record_id,status,quantity,filled_quantity,last_observation_id,schema_version,recorded_at)
+      VALUES (?,3,?,'test',?,?,?,'user',?,'filled','0.125','0.125',?,1,?)`)
+      .run(order_ref, account, private_value + order_ref, origin, order_episode, order_episode ? source : null, source, now);
+    db.prepare(`INSERT INTO fills (id,revision,account_id,exchange_namespace,exchange_fill_id,order_id,origin_session_id,
+      episode_id,attribution_source,attribution_record_id,price,quantity,observation_id,executed_at,recorded_at)
+      VALUES (?,2,?,'test',?,?,?,?,'user',?,'123.456','0.125',?,?,?)`)
+      .run(fill_ref, account, private_value + fill_ref, order_ref, origin, order_episode, order_episode ? source : null, source, now, now);
+    return { order_ref, fill_ref, source };
+  }
+
+  async function read(path = own.path, query = "") {
+    const response = await app.api(path + query);
+    assert.equal(response.status, 200);
+    const value = JSON.parse(await response.text());
+    assert.ok(!JSON.stringify(value).includes(private_value));
+    return history.parse(value);
+  }
+  return { app, own, other, db, now, record, episode, recap, facts, read, post, bind, binding };
+}
+
+function page_query(cursor: string, limit = 1) {
+  return `?${new URLSearchParams({ limit: String(limit), cursor })}`;
+}
+
+function sign_cursor_for_tests(token: string, payload: object) {
+  const data = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const signature = createHmac("sha256", token).update("hrafn:session-history:").update(data).digest("base64url");
+  return `${data}.${signature}`;
+}
+
+test("HTTP and CLI read the episode and attribution facts without raw evidence", { timeout: 30_000 }, async t => {
+  const f = await setup_for_tests(t);
+  const episode = f.episode();
+  const own = f.facts({ origin: f.own.session, order_episode: episode.episode_ref });
+  const external = f.facts({ origin: null });
+  const foreign = f.facts({ origin: f.other.session });
+  const unbound = f.facts({ origin: f.own.session, account: "demo-open" });
+  const recap = f.recap(episode, "Synthetic recap", f.own.session, foreign.source);
+  f.recap(episode, "Wrong Session", f.other.session);
+  f.db.prepare(`INSERT INTO context_links (id,source_record_id,relation,target_record_id,created_at)
+    VALUES (?,?,'derived_from',?,?)`).run(randomUUID(), recap, foreign.source, f.now);
+  const first = await f.read();
+  assert.deepEqual(first.episodes, [episode]);
+  assert.deepEqual(first.orders.map(row => [row.order_ref, row.revision]), [[own.order_ref, 3], [external.order_ref, 3]]);
+  assert.deepEqual(first.fills.map(row => [row.fill_ref, row.revision, row.executed_at_ms, row.source]),
+    [[own.fill_ref, 2, f.now, { record_ref: own.source, revision: 1 }],
+      [external.fill_ref, 2, f.now, { record_ref: external.source, revision: 1 }]]);
+  assert.ok(!JSON.stringify(first).includes(unbound.order_ref));
+  assert.ok(!JSON.stringify(first).includes(foreign.source));
+  assert.deepEqual(first.context.records.find(row => row.record_ref === recap)?.content, {
+    kind: "recap", episode_refs: [episode.episode_ref], sources: [{ record_ref: episode.closure_record_ref, revision: 1 }],
+    target: { kind: "create" }, content: "Synthetic recap",
+  });
+  assert.equal(first.context.records.find(row => row.record_ref === episode.closure_record_ref)?.revision, 1);
+  assert.equal((await f.read(f.other.path)).fills.length, 0);
+  assert.equal((await f.read(f.other.path)).context.records.find(row => row.kind === "recap"), undefined);
+
+  for (const options of [[], ["--limit", "100"]]) {
+    const cli = await f.app.cli(["session", f.own.session, ...options]);
+    assert.equal(cli.status, 0, cli.stderr);
+    const reply = history.parse(JSON.parse(cli.stdout));
+    assert.deepEqual(reply.episodes, first.episodes);
+    assert.deepEqual(reply.orders, first.orders);
+    assert.deepEqual(reply.fills, first.fills);
+    assert.deepEqual(reply.context, first.context);
+  }
+
+  const draft = await f.post(f.own.path, { kind: "account_unbind", binding_ref: f.binding });
+  assert.equal((await f.post(f.own.path, z.looseObject({}).parse(draft.approve))).state, "closing");
+  await wait_for_for_tests(() => f.db.prepare("SELECT status FROM account_bindings WHERE id=?").get(f.binding)?.status === "closed");
+  await f.bind(f.other.path);
+  assert.deepEqual((await f.read()).orders.map(row => row.order_ref), [own.order_ref]);
+  assert.deepEqual((await f.read(f.other.path)).orders.map(row => row.order_ref), [foreign.order_ref]);
+});
+
+test("signed Session pages freeze added collections and recheck account grants", { timeout: 30_000 }, async t => {
+  const f = await setup_for_tests(t);
+  const original = f.episode();
+  const original_recap = f.recap(original, "First recap");
+  const original_facts = f.facts({ origin: f.own.session });
+  const observed = await f.read(f.own.path, "?limit=1");
+  assert.ok(observed.next_cursor);
+  const later = f.episode();
+  const later_recap = f.recap(later, "Later recap");
+  const later_facts = f.facts({ origin: f.own.session });
+  const before = await f.read();
+  const collected = { episodes: [...observed.episodes], orders: [...observed.orders], fills: [...observed.fills],
+    records: [...observed.context.records] };
+  let cursor: string | null | undefined = observed.next_cursor;
+  let facts_cursor: string | undefined;
+  for (let i = 0; cursor && i < 40; i++) {
+    const signed = cursor.split(".")[0] ?? "";
+    const payload = JSON.parse(Buffer.from(signed, "base64url").toString("utf8"));
+    const page = await f.read(f.own.path, page_query(cursor));
+    if (payload.collection === "orders") facts_cursor = cursor;
+    collected.episodes.push(...page.episodes);
+    collected.orders.push(...page.orders);
+    collected.fills.push(...page.fills);
+    collected.records.push(...page.context.records);
+    cursor = page.next_cursor;
+  }
+  assert.equal(cursor, null);
+  assert.deepEqual(collected.episodes, [original]);
+  assert.deepEqual(collected.orders.map(row => row.order_ref), [original_facts.order_ref]);
+  assert.deepEqual(collected.fills.map(row => row.fill_ref), [original_facts.fill_ref]);
+  assert.deepEqual(collected.records.filter(row => row.kind === "recap").map(row => row.record_ref), [original_recap]);
+  assert.ok(!JSON.stringify(collected).includes(later_recap));
+  assert.ok(!JSON.stringify(collected).includes(later_facts.fill_ref));
+  assert.equal(before.episodes.length, 2);
+  assert.equal((await f.app.api(f.other.path + page_query(observed.next_cursor))).status, 400);
+
+  const older = sign_cursor_for_tests(f.app.token, { version: 1, session_ref: f.own.session, collection: "versions", after: 1,
+    through: { versions: 1, bindings: 99, events: 99, watches: 0, records: 10000, links: 0, follow_up: 0 } });
+  assert.ok(older.length <= 512);
+  const legacy = await f.read(f.own.path, page_query(older, 100));
+  const legacy_cli = await f.app.cli(["session", f.own.session, "--limit", "100", "--cursor", older]);
+  assert.equal(legacy_cli.status, 0, legacy_cli.stderr);
+  assert.deepEqual(history.parse(JSON.parse(legacy_cli.stdout)), legacy);
+  assert.ok(Array.isArray(legacy.events) && legacy.events.length > 0);
+  assert.deepEqual(legacy.episodes, []);
+  assert.deepEqual(legacy.orders, []);
+  assert.deepEqual(legacy.fills, []);
+  assert.equal(legacy.context.records.some(row => row.kind === "recap"), false);
+  assert.equal(legacy.next_cursor, null);
+
+  const long_token = sign_cursor_for_tests(f.app.token, { version: 1, session_ref: f.own.session, collection: "versions", after: 1,
+    through: Object.fromEntries(history_collections.map(key => [key, Number.MAX_SAFE_INTEGER])) });
+  assert.ok(long_token.length > 512 && long_token.length <= 768);
+  const long_page = await f.read(f.own.path, page_query(long_token));
+  assert.ok(long_page.next_cursor && long_page.next_cursor.length > 512 && long_page.next_cursor.length <= 768);
+  const long_cli = await f.app.cli(["session", f.own.session, "--limit", "1", "--cursor", long_token]);
+  assert.equal(long_cli.status, 0, long_cli.stderr);
+  assert.deepEqual(history.parse(JSON.parse(long_cli.stdout)), long_page);
+  const over_limit = sign_cursor_for_tests(f.app.token, { padding: "x".repeat(768) });
+  assert.equal(session_history_cursor.safeParse(over_limit).success, false);
+  assert.equal((await f.app.api(f.own.path + page_query(over_limit))).status, 400);
+  const bad_cli = await f.app.cli(["session", f.own.session, "--limit", "1", "--cursor", over_limit]);
+  assert.notEqual(bad_cli.status, 0);
+  assert.equal(JSON.parse(bad_cli.stderr).error.code, "INVALID_CURSOR");
+
+  assert.ok(facts_cursor);
+  f.db.prepare(`UPDATE accounts SET read_authorization_json='{"account_facts":false,"revision":1}' WHERE id='demo-empty'`).run();
+  const revoked = await f.read(f.own.path, page_query(facts_cursor, 100));
+  assert.deepEqual(revoked.orders, []);
+  assert.deepEqual(revoked.fills, []);
+  assert.equal(revoked.next_cursor, null);
+  const current = await f.read();
+  assert.deepEqual(current.orders, []);
+  assert.deepEqual(current.fills, []);
+  assert.deepEqual(current.episodes, before.episodes);
+});
+
+test("model Session context bounds recent episode material and reads a recap by revision", { timeout: 30_000 }, async t => {
+  const f = await setup_for_tests(t);
+  const old = f.episode();
+  const long = '回🙂\\"'.repeat(1800);
+  const old_recap = f.recap(old, long);
+  const other_record = f.record("receipt", f.other.session, { request: private_value });
+  for (let i = 0; i < 20; i++) {
+    const round = f.episode();
+    f.recap(round, long);
+    f.facts({ origin: f.own.session, order_episode: round.episode_ref });
+  }
+  const scope = z.uuid().parse(f.db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(f.own.session)?.id);
+  const current = () => z.looseObject({ episodes: z.array(z.unknown()), orders: z.array(z.unknown()), fills: z.array(z.unknown()),
+    records: z.array(z.object({ kind: z.string(), content_json: z.string() })) })
+    .parse(build_session_context(f.db, f.own.session, scope, randomUUID()));
+  const view = current();
+  const recaps = view.records.filter(row => row.kind === "recap");
+  assert.ok(view.episodes.length > 0 && view.episodes.length <= 6);
+  for (const episode of view.episodes) {
+    const entry = z.object({ closure_record_ref: z.uuid(), closure: z.object({ record_ref: z.uuid(), revision: z.literal(1) }) }).parse(episode);
+    assert.equal(entry.closure.record_ref, entry.closure_record_ref);
+  }
+  assert.ok(view.orders.length > 0 && view.orders.length <= 8);
+  assert.ok(view.fills.length > 0 && view.fills.length <= 8);
+  assert.ok(recaps.length > 0 && recaps.length <= 3);
+  assert.ok(Buffer.byteLength(JSON.stringify({ episodes: view.episodes, orders: view.orders, fills: view.fills, recaps })) <= 14_000);
+  assert.ok(!JSON.stringify(view).includes(private_value));
+  const loaded = get_readable_record(f.db, f.own.session, { record_ref: old_recap, revision: 1 });
+  assert.equal(loaded?.record_ref, old_recap);
+  assert.ok(Buffer.byteLength(z.string().parse(loaded?.content_json)) <= 4096);
+  assert.equal(get_readable_record(f.db, f.own.session, { record_ref: old_recap, revision: 2 }), undefined);
+  assert.equal(get_readable_record(f.db, f.other.session, { record_ref: old_recap, revision: 1 }), undefined);
+  assert.equal(get_readable_record(f.db, f.own.session, { record_ref: other_record, revision: 1 }), undefined);
+  assert.equal(get_readable_record(f.db, f.own.session, { record_ref: old.closure_record_ref, revision: 1 })?.revision, 1);
+  f.db.prepare(`UPDATE accounts SET read_authorization_json='{"account_facts":false,"revision":1}' WHERE id='demo-empty'`).run();
+  assert.deepEqual(current().orders, []);
+  assert.deepEqual(current().fills, []);
+});
