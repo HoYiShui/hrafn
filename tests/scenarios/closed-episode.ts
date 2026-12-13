@@ -12,13 +12,13 @@ import type { DatabaseSync } from "node:sqlite";
 const episode = z.object({ id: z.uuid(), system_id: z.uuid(), attribution_record_id: z.uuid(), closure_record_id: z.uuid(),
   started_at: z.int(), finished_at: z.int(), status: z.literal("ended") });
 
-export function close_episode_for_tests(db: DatabaseSync, tick: () => number, create_origin: SessionRequest["origin"]) {
+export function create_episode_fixture_for_tests(db: DatabaseSync, tick: () => number, create_origin: SessionRequest["origin"]) {
   function run<R>(op: { mode: "read" | "write"; run(db: DatabaseSync, args: unknown): R }, args: unknown) {
     return run_transaction(db, op.mode, 1, undefined, () => op.run(db, args));
   }
-  function post(operation: object, origin: SessionRequest["origin"] = { channel: "http" }) {
+  function post(operation: object, origin: SessionRequest["origin"] = { channel: "http" }, request_id = randomUUID()) {
     const receipt = run(session_operations.record_session_command, { operation, origin,
-      request_id: randomUUID(), now: tick(), simulate: true });
+      request_id, now: tick(), simulate: true });
     assert.equal(receipt.kind, "receipt");
     return z.looseObject({}).parse(JSON.parse(receipt.json).result);
   }
@@ -48,7 +48,7 @@ export function close_episode_for_tests(db: DatabaseSync, tick: () => number, cr
   function refresh() {
     assert.equal(run(execution_operations.record_simulated_account, { binding, account: account() }), true);
   }
-  function fill_order_for_tests(position_effect: "increase" | "reduce") {
+  function fill_order_for_tests(position_effect: "increase" | "reduce", advance = true) {
     const quantity = "0.02";
     const trade: Impact["trade"] = { market: "BTC", side: position_effect === "increase" ? "sell" : "buy", position_effect };
     const approval = approve({ kind: "order", items: [{ action: "place", ...trade, account_ref, binding_ref,
@@ -78,12 +78,20 @@ export function close_episode_for_tests(db: DatabaseSync, tick: () => number, cr
         remaining_quantity: "0", status: "filled", protection: "not_requested" },
     } });
     refresh();
-    while (run(episode_operations.has_episode_work, Date.now())) run(episode_operations.advance_episodes, undefined);
+    if (advance) while (run(episode_operations.has_episode_work, Date.now())) run(episode_operations.advance_episodes, undefined);
     return attempt_ref;
   }
   refresh();
-  fill_order_for_tests("increase");
-  const closing_attempt = fill_order_for_tests("reduce");
-  const ended = episode.parse(db.prepare("SELECT * FROM trading_episodes WHERE session_id=?").get(session_ref));
-  return { session_ref, scope_ref, version_ref, binding_ref, binding, closing_attempt, ended, run };
+  function close() {
+    const closing_attempt = fill_order_for_tests("reduce");
+    const ended = episode.parse(db.prepare("SELECT * FROM trading_episodes WHERE session_id=?").get(session_ref));
+    return { closing_attempt, ended };
+  }
+  return { session_ref, scope_ref, version_ref, binding_ref, binding, run, post, fill_order_for_tests, close };
+}
+
+export function close_episode_for_tests(db: DatabaseSync, tick: () => number, origin: SessionRequest["origin"]) {
+  const fixture = create_episode_fixture_for_tests(db, tick, origin);
+  fixture.fill_order_for_tests("increase");
+  return { session_ref: fixture.session_ref, scope_ref: fixture.scope_ref, ...fixture.close() };
 }
