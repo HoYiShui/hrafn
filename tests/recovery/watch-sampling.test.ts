@@ -21,7 +21,7 @@ const model = "synthetic-watch-sampling";
 const source = "telegram:123";
 const user_id = "42";
 const target = { channel: "telegram", chat_id: "-321", topic: { kind: "topic", topic_id: "7" } };
-const core = { api_enabled: true, telegram: { source, users: [user_id], chats: [target.chat_id] }, core_instance: randomUUID() };
+const core = { api_enabled: true, telegram: { source, users: [user_id, "43"], chats: [target.chat_id] }, core_instance: randomUUID() };
 const minute = 60_000;
 const start = Math.floor(Date.now() / minute) * minute - 10 * minute;
 const list = { type: "tool_use", id: "watch-list", name: "list_watches", input: {} };
@@ -51,10 +51,14 @@ function setup_sampling_for_tests(t: TestContext, cooldown_ms = 120_000) {
   const version_ref = z.uuid().parse(post(proposal.approve, start - 1_000).version_ref);
   const draft = { kind: "observation", system_version_ref: version_ref, scope: { kind: "session", session_ref },
     purpose: "Review BTC", condition: "Cross 100", trigger: { kind: "price_cross", instrument: "BTC", price: "100", direction: "up", cooldown_ms } };
-  const watch_ref = z.uuid().parse(post({ kind: "register_watch", args: { kind: "create", draft } }, start - 1_000).watch_ref);
-  const [pending] = execute(operations.list_pending_watches);
-  assert.ok(pending);
-  assert.ok(execute(operations.record_registration, { ...pending, now: start - 1_000, market_watch: true }));
+  function register_for_tests(purpose: string, now = start - 1_000) {
+    const watch_ref = z.uuid().parse(post({ kind: "register_watch", args: { kind: "create", draft: { ...draft, purpose } } }, now).watch_ref);
+    const pending = execute(operations.list_pending_watches).find(watch => watch.watch_ref === watch_ref);
+    assert.ok(pending);
+    assert.ok(execute(operations.record_registration, { ...pending, now, market_watch: true }));
+    return watch_ref;
+  }
+  const watch_ref = register_for_tests(draft.purpose);
 
   function prepare_sample(slot_index: number, source_offset: number, price: string | null) {
     const slot = start + slot_index * minute;
@@ -72,9 +76,9 @@ function setup_sampling_for_tests(t: TestContext, cooldown_ms = 120_000) {
     .map(row => check.parse(JSON.parse(z.string().parse(row.content_json))));
   const emissions = () => db.prepare("SELECT source_event_id FROM inbox_events WHERE source=? ORDER BY seq").all(market_watch_source)
     .map(row => row.source_event_id);
-  function send(value: string) {
+  function send(value: string, actor = user_id) {
     const received_at = Date.now();
-    const result = execute(operations.record_inbound_event, { received_at, authorization: { scope_ref, source, principal: { kind: "user", id: user_id } },
+    const result = execute(operations.record_inbound_event, { received_at, authorization: { scope_ref, source, principal: { kind: "user", id: actor } },
       event: { kind: "user_message", source_event_id: randomUUID(), payload_json: JSON.stringify({ target, text: value }) } });
     assert.equal(result.kind, "accepted");
     return result.event_ref;
@@ -85,24 +89,38 @@ function setup_sampling_for_tests(t: TestContext, cooldown_ms = 120_000) {
     return value;
   }
   const work = ({ scope, run_ref, claim_generation }: RunClaim) => ({ scope, run_ref, claim_generation });
-  const access = (claim: RunClaim) => execute(operations.get_session_access, { ...core, work: work(claim) });
-  function reply(claim: RunClaim, block: object) {
-    const step = execute(operations.prepare_run_step, { claim, model: { provider: "anthropic", model, access: access(claim) } });
+  const access = (claim: RunClaim, users = core.telegram.users) => execute(operations.get_session_access,
+    { ...core, telegram: { ...core.telegram, users }, work: work(claim) });
+  const prepare = (claim: RunClaim) => execute(operations.prepare_run_step, { claim, model: { provider: "anthropic", model, access: access(claim) } });
+  function batch_for_tests(claim: RunClaim, content: object[]) {
+    const step = prepare(claim);
     assert.equal(step.kind, "model");
     const response_json = JSON.stringify({ model, role: "assistant", type: "message", id: randomUUID(), usage: { input_tokens: 5, output_tokens: 8 },
-      stop_reason: "type" in block && block.type === "tool_use" ? "tool_use" : "end_turn", content: [block] });
+      stop_reason: content.some(block => "type" in block && block.type === "tool_use") ? "tool_use" : "end_turn", content });
     const batch = execute(operations.record_model_reply, { claim, model_call_ref: step.model_call_ref,
       reply: { response_json, tools: parse_session_reply(response_json).tools } });
     assert.ok(batch);
-    const [call] = batch.tools;
-    assert.ok(call);
-    const args = { ...core, request: { kind: "session_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
-      host: { ...work(claim), core_instance: core.core_instance, input_ref: batch.input.active_input_ref,
-        tool_call_ref: call.tool_call_ref, model_call_ref: batch.model_call_ref } } };
-    execute(operations.register_session_tool, args);
-    const request_json = z.string().parse(db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(batch.model_call_ref)?.request_json);
-    return { request_json, commit: () => execute(operations.commit_session_tool, args),
-      complete: () => execute(operations.record_step_completion, { claim, model_call_ref: batch.model_call_ref }) };
+    const { tools, input, model_call_ref } = batch;
+    function args_for_tests(index: number, owner: RunClaim) {
+      const call = tools[index];
+      assert.ok(call);
+      return { ...core, request: { kind: "session_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
+        host: { ...work(owner), core_instance: core.core_instance, input_ref: input.active_input_ref,
+          tool_call_ref: call.tool_call_ref, model_call_ref } } };
+    }
+    return { request_json: step.model.request_json,
+      register: (index: number, owner = claim) => execute(operations.register_session_tool, args_for_tests(index, owner)),
+      commit: (index: number, owner = claim) => execute(operations.commit_session_tool, args_for_tests(index, owner)),
+      complete: (owner = claim) => execute(operations.record_step_completion, { claim: owner, model_call_ref }) };
+  }
+  function reply(claim: RunClaim, block: object) {
+    const batch = batch_for_tests(claim, [block]);
+    batch.register(0);
+    return { ...batch, commit: () => batch.commit(0) };
+  }
+  function reclaim_for_tests(owner: RunClaim) {
+    db.prepare("UPDATE agent_runs SET lease_expires_at=? WHERE id=?").run(Date.now(), owner.run_ref);
+    return claim();
   }
   const result = (event_ref: string) => execute(operations.get_client_result, { event_ref, scope_ref });
   function can_send_for_tests(event_ref: string) {
@@ -125,7 +143,7 @@ function setup_sampling_for_tests(t: TestContext, cooldown_ms = 120_000) {
     return command(operation, Date.now(), true).text;
   }
   return { db, session_ref, watch_ref, draft, prepare_sample, sample, checks, emissions, send, claim, access, reply, result,
-    can_send_for_tests, post, watch_text };
+    can_send_for_tests, post, watch_text, prepare, batch: batch_for_tests, register: register_for_tests, reclaim: reclaim_for_tests };
 }
 
 function read_revision_for_tests(receipt: ReturnType<typeof operations.commit_session_tool.run>, watch_ref: string) {
@@ -135,6 +153,111 @@ function read_revision_for_tests(receipt: ReturnType<typeof operations.commit_se
   assert.equal(watch?.status, "active");
   return watch.revision;
 }
+
+function prepare_watch_cancellations_for_tests(t: TestContext) {
+  const app = setup_sampling_for_tests(t);
+  const second_ref = app.register("Review another observation", start - 2_000);
+  const input_ref = app.send("List and cancel both observations");
+  const claim = app.claim();
+  const read = app.reply(claim, { ...list, input: { status: "active", limit: 2 } });
+  const listed = [app.watch_ref, second_ref].map(watch_ref => ({ watch_ref, revision: read_revision_for_tests(read.commit(), watch_ref) }));
+  assert.deepEqual(listed.map(row => row.revision), [2, 2]);
+  assert.equal(read.complete(), "completed");
+  function cancel_for_tests(index: number, id: string, reason = "User requested cancellation") {
+    const watch = listed[index];
+    assert.ok(watch);
+    return { type: "tool_use", id, name: "cancel_watch", input: { kind: "observation", watch_ref: watch.watch_ref,
+      expected_revision: watch.revision, reason } };
+  }
+  const states = () => listed.map(({ watch_ref }) => ({ ...app.db.prepare("SELECT status,revision FROM watches WHERE id=?").get(watch_ref) }));
+  return { ...app, owner: claim, read, input_ref, second_ref, cancel: cancel_for_tests, states };
+}
+
+for (const reclaim of [false, true]) {
+  test(`Session Watch batch keeps both cancellations and their receipts ${reclaim ? "after reclaim" : "on continuation"}`, t => {
+    const app = prepare_watch_cancellations_for_tests(t);
+    const batch = app.batch(app.owner, [app.cancel(0, "first-cancel"), app.cancel(1, "second-cancel")]);
+    assert.match(batch.request_json, /watch-list/u);
+    batch.register(0);
+    const first = batch.commit(0);
+    assert.equal(first.outcome.kind, "accepted");
+    batch.register(1);
+    const owner = reclaim ? app.reclaim(app.owner) : app.owner;
+    if (reclaim) {
+      const access = app.access(owner);
+      t.diagnostic(JSON.stringify({ allow_resume: access.allowed, recovered_receipts: access.receipts.length }));
+      assert.equal(access.allowed, true);
+      assert.deepEqual(access.receipts, [first]);
+      assert.equal(app.prepare(owner).kind, "tools");
+    }
+    const second = batch.commit(1, owner);
+    assert.equal(batch.complete(owner), "completed");
+    const finish = app.reply(owner, text("Both observations were cancelled."));
+    const ids = [...finish.request_json.matchAll(/"tool_use_id":"([^"]+)"/gu)].map(match => match[1]);
+    t.diagnostic(JSON.stringify({ effects: [first.outcome.kind, second.outcome.kind], replayed_tool_results: ids, watches: app.states() }));
+    assert.equal(second.outcome.kind, "accepted");
+    assert.deepEqual(app.states(), [{ status: "cancelled", revision: 3 }, { status: "cancelled", revision: 3 }]);
+    assert.deepEqual(ids, ["first-cancel", "second-cancel"]);
+    assert.doesNotMatch(finish.request_json, /"id":"watch-list"/u);
+    assert.equal(finish.commit().outcome.kind, "accepted");
+    assert.equal(finish.complete(), "completed");
+    assert.equal(app.result(app.input_ref)?.text, "Both observations were cancelled.");
+  });
+}
+
+test("Session Watch batch still rejects a fresh call after an external list change", t => {
+  const app = prepare_watch_cancellations_for_tests(t);
+  const batch = app.batch(app.owner, [app.cancel(0, "first-cancel"), app.cancel(1, "second-cancel")]);
+  batch.register(0);
+  assert.equal(batch.commit(0).outcome.kind, "accepted");
+  batch.register(1);
+  app.register("Externally added observation", start - 500);
+  assert.deepEqual(batch.commit(1).outcome, { kind: "rejected", reason: "item_not_applicable" });
+  assert.deepEqual(app.states(), [{ status: "cancelled", revision: 3 }, { status: "active", revision: 2 }]);
+  assert.equal(batch.complete(), "completed");
+  assert.doesNotMatch(app.reply(app.owner, text("The list changed.")).request_json, /first-cancel|second-cancel|watch-list/u);
+});
+
+test("Session Watch batch refuses remaining cancellation and receipts after Telegram access is revoked", t => {
+  const app = prepare_watch_cancellations_for_tests(t);
+  const batch = app.batch(app.owner, [app.cancel(0, "first-cancel"), app.cancel(1, "second-cancel")]);
+  batch.register(0);
+  assert.equal(batch.commit(0).outcome.kind, "accepted");
+  batch.register(1);
+  const owner = app.reclaim(app.owner);
+  const revoked = app.access(owner, ["43"]);
+  assert.equal(revoked.allowed, false);
+  assert.deepEqual(revoked.receipts, []);
+  assert.equal(app.access(owner).allowed, false);
+  assert.throws(() => batch.commit(1, owner), /revoked/i);
+  assert.deepEqual(app.states(), [{ status: "cancelled", revision: 3 }, { status: "active", revision: 2 }]);
+});
+
+test("Session Watch batch keeps exact retries idempotent and refuses an old revision for the same Watch", t => {
+  const app = prepare_watch_cancellations_for_tests(t);
+  const batch = app.batch(app.owner, [app.cancel(0, "original-cancel"), app.cancel(0, "duplicate-cancel"),
+    app.cancel(0, "old-revision", "A different cancellation request"), app.cancel(1, "second-cancel")]);
+  batch.register(0);
+  const first = batch.commit(0);
+  assert.equal(first.outcome.kind, "accepted");
+  batch.register(1);
+  assert.deepEqual(batch.commit(1).outcome, { kind: "duplicate", canonical_tool_call_ref: first.tool_call_ref, result: first.outcome });
+  batch.register(2);
+  assert.deepEqual(batch.commit(2).outcome, { kind: "rejected", reason: "invalid_reference" });
+  batch.register(3);
+  assert.equal(batch.commit(3).outcome.kind, "accepted");
+  assert.equal(batch.complete(), "completed");
+  const finish = app.reply(app.owner, text("Both observations were cancelled."));
+  assert.equal(finish.commit().outcome.kind, "accepted");
+  assert.equal(finish.complete(), "completed");
+  assert.deepEqual(app.states(), [{ status: "cancelled", revision: 3 }, { status: "cancelled", revision: 3 }]);
+
+  app.send("Cancel the observation", "43");
+  const other = app.batch(app.owner, [app.cancel(0, "other-actor")]);
+  assert.doesNotMatch(other.request_json, /original-cancel|duplicate-cancel|watch-list|Both observations were cancelled/u);
+  other.register(0);
+  assert.deepEqual(other.commit(0).outcome, { kind: "rejected", reason: "invalid_reference" });
+});
 
 test("A fresh same-price poll keeps the previous Watch list, cached tool result and unrelated reply readable and sendable", t => {
   const app = setup_sampling_for_tests(t);

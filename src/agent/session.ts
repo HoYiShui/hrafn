@@ -54,7 +54,10 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     WHERE s.run_id=? AND s.status='succeeded' AND m.status='succeeded'
       AND json_extract(c.state_json,'$.active_input_ref')=? ORDER BY c.sequence`).all(claim.run_ref, active);
   for (const row of previous) {
-    if (!is_model_session_context_current(db, session_ref, active, z.string().parse(row.request_json))) continue;
+    const model_call_ref = z.uuid().parse(row.id);
+    const request_json = z.string().parse(row.request_json);
+    const current = is_model_session_context_current(db, session_ref, active, request_json);
+    if (!current && !is_model_session_context_current(db, session_ref, active, request_json, model_call_ref)) continue;
     const { content, tools } = parse_session_reply(String(row.response_json));
     // The host completes text-only replies internally. If the input is still active,
     // regenerate from the current snapshot without replaying the rejected draft or receipt.
@@ -66,7 +69,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
       const saved = db.prepare(`SELECT t.status,coalesce(c.result_json,t.result_json,t.error_json) result FROM tool_calls t
         LEFT JOIN tool_calls c ON c.id=t.canonical_call_id AND c.status='succeeded' AND c.input_id=t.input_id
         WHERE t.id=? AND t.model_call_id=? AND t.tool_name=? AND t.args_json=? AND t.input_id=? AND t.status IN ('succeeded','failed')`)
-        .get(ref.tool_call_ref, z.uuid().parse(row.id), tool.tool_name, tool.args_json, active);
+        .get(ref.tool_call_ref, model_call_ref, tool.tool_name, tool.args_json, active);
       const content = z.string().parse(saved?.result);
       if (saved?.status === "succeeded" && is_market_tool(tool.tool_name)) {
         parse_market_result(market_tool.parse({ tool_name: tool.tool_name, args: JSON.parse(tool.args_json) }), JSON.parse(content));
@@ -74,8 +77,18 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
       return { type: "tool_result" as const, tool_use_id: tool.tool_use_id, content,
         ...(saved?.status === "failed" && { is_error: true }) };
     });
-    if (results.every(result => is_session_context_result_current(db, session_ref, active, JSON.parse(result.content)))) {
-      messages.push({ role: "assistant", content }, { role: "user", content: results });
+    if (current) {
+      if (results.every(result => is_session_context_result_current(db, session_ref, active, JSON.parse(result.content)))) {
+        messages.push({ role: "assistant", content }, { role: "user", content: results });
+      }
+      continue;
+    }
+    // These cancellations account for the changed list. Replay their receipts with the fresh Session context.
+    const cancellation_ids = new Set(tools.filter(tool => tool.tool_name === "cancel_watch").map(tool => tool.tool_use_id));
+    const cancellation_results = results.filter(result => cancellation_ids.has(result.tool_use_id));
+    if (cancellation_results.some(result => !result.is_error)) {
+      const cancellations = content.filter(block => block.type === "tool_use" && cancellation_ids.has(block.id));
+      messages.push({ role: "assistant", content: cancellations }, { role: "user", content: cancellation_results });
     }
   }
   const market_observation = inputs.some(input => input.active && input.kind === "watch" && input.event.kind === "market_observation");

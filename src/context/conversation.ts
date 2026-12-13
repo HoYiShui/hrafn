@@ -8,7 +8,7 @@ import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
 import { are_model_facts_current, build_episode_context, get_episode_evidence_content, get_episode_history_grants, get_recap_content,
   has_readable_recap_body, is_episode_evidence, is_session_recap } from "./episode-history.js";
 import { can_reference_position_review } from "./position-review.js";
-import { get_session_history_result, is_session_history_snapshot_current } from "./session-search.js";
+import { get_session_history_result, is_session_history_snapshot_current, type WatchCancellationBatch } from "./session-search.js";
 
 const readable = `r.session_id=? AND r.account_id IS NULL AND (r.kind IN ('memory','summary','evidence','correction','attribution')
   OR (r.kind='receipt' AND r.source='discussion') OR r.kind='observation' OR ${is_session_recap} OR ${is_episode_evidence})`;
@@ -173,17 +173,17 @@ function get_reply_request(db: DatabaseSync, input_ref: string) {
   return row && reply_request.parse(row);
 }
 
-function are_session_contexts_current(db: DatabaseSync, session: string, active: string, contexts: unknown[]) {
+function are_session_contexts_current(db: DatabaseSync, session: string, active: string, contexts: unknown[], batch?: WatchCancellationBatch) {
   const readable_discussion = db.prepare(`SELECT 1 FROM inbox_events a
     JOIN conversation_scopes c ON c.id=a.scope_id AND c.kind='session' AND c.session_id=?
     JOIN inbox_events e ON ${prior_user_discussion}
     WHERE a.id=? AND e.id=? AND e.semantic_status IN (?,?)`);
-  const pending = contexts.map(snapshot => ({ active, snapshot }));
+  const pending = contexts.map(snapshot => ({ active, snapshot, batch }));
   const checked_replies = new Set<string>();
-  for (const { active, snapshot } of pending) {
+  for (const { active, snapshot, batch } of pending) {
     if (typeof snapshot === "object" && snapshot !== null && "history_query" in snapshot
       && (!("input_ref" in snapshot) || snapshot.input_ref !== active)) return false;
-    if (!is_session_history_snapshot_current(db, session, snapshot, get_readable_record)) return false;
+    if (!is_session_history_snapshot_current(db, session, snapshot, get_readable_record, batch)) return false;
     const context = context_snapshot.safeParse(snapshot);
     const records = context.success && context.data.records ? context.data.records : [snapshot];
     for (const entry of records) {
@@ -210,7 +210,7 @@ function are_session_contexts_current(db: DatabaseSync, session: string, active:
       checked_replies.add(input_ref);
       const previous = get_reply_request(db, input_ref);
       if (previous?.session_id !== session) return false;
-      pending.push(...get_model_contexts(previous.request_json).map(snapshot => ({ active: input_ref, snapshot })));
+      pending.push(...get_model_contexts(previous.request_json).map(snapshot => ({ active: input_ref, snapshot, batch: undefined })));
     }
   }
   return true;
@@ -220,8 +220,9 @@ export function is_session_context_result_current(db: DatabaseSync, session: str
   return are_session_contexts_current(db, session, active, get_tool_context(result));
 }
 
-export function is_model_session_context_current(db: DatabaseSync, session: string, active: string, request_json: string) {
-  return are_session_contexts_current(db, session, active, get_model_contexts(request_json));
+export function is_model_session_context_current(db: DatabaseSync, session: string, active: string, request_json: string, model_call_ref?: string) {
+  return are_session_contexts_current(db, session, active, get_model_contexts(request_json),
+    model_call_ref === undefined ? undefined : { input_ref: active, model_call_ref });
 }
 
 export function is_session_reply_current(db: DatabaseSync, input_ref: string) {

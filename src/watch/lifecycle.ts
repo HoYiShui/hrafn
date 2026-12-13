@@ -108,7 +108,7 @@ export function build_watch_list(db: DatabaseSync, session_ref: string, version_
   return [`系统版本 ${version_ref ?? "尚未确认"}，最近 8 项`, ...lines].join("\n");
 }
 
-export function apply_watch_command(db: DatabaseSync, input: SessionInput, command: WatchCommand): SessionResult {
+export function apply_watch_command(db: DatabaseSync, input: SessionInput, command: WatchCommand, tool_call_ref?: string): SessionResult {
   if (command.kind === "list_watches") {
     return { state: "watches", text: build_watch_list(db, input.session_ref, input.version_ref) };
   }
@@ -133,10 +133,13 @@ export function apply_watch_command(db: DatabaseSync, input: SessionInput, comma
   if ("draft" in args && !is_valid_draft(db, input, args.draft)) return invalid();
   if ("expected_revision" in args) {
     const status = command.kind === "replace_watch" ? "superseded" : "cancelled";
-    const changed = db.prepare(`UPDATE watches AS w SET status=?,revision=revision+1,finished_at=?,next_due_at=NULL,
-      registration_json=json_set(registration_json,'$.reason',?,'$.ended_by',?) WHERE id=? AND session_id=?
-      AND kind=? AND revision=? AND finished_at IS NULL AND ${applicable}`)
-      .run(status, input.now, args.reason, input.input_ref, args.watch_ref, input.session_ref, args.kind, args.expected_revision);
+    const changed = db.prepare(`UPDATE watches AS w SET status=:status,revision=revision+1,finished_at=:now,next_due_at=NULL,
+      registration_json=json_set(CASE WHEN :tool IS NULL THEN registration_json ELSE json_set(registration_json,
+        '$.cancellation',json_object('tool_call_ref',:tool,'previous_status',status,'previous_due_at_ms',next_due_at)) END,
+        '$.reason',:reason,'$.ended_by',:input) WHERE id=:watch AND session_id=:session
+      AND kind=:kind AND revision=:revision AND finished_at IS NULL AND ${applicable}`)
+      .run({ status, now: input.now, tool: command.kind === "cancel_watch" ? tool_call_ref ?? null : null, reason: args.reason,
+        input: input.input_ref, watch: args.watch_ref, session: input.session_ref, kind: args.kind, revision: args.expected_revision });
     if (changed.changes !== 1) return invalid();
     dismiss_stale_events(db, args.watch_ref, input.now);
     if (status === "cancelled") return { state: status, watch_ref: args.watch_ref, revision: args.expected_revision + 1,

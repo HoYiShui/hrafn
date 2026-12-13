@@ -132,7 +132,7 @@ export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, requ
     }
     case "cancel_watch": {
       if (kind !== "user") return null;
-      const saved = apply_watch_command(db, input, { kind: "cancel_watch", args: request.args });
+      const saved = apply_watch_command(db, input, { kind: "cancel_watch", args: request.args }, request.host.tool_call_ref);
       return saved.state === "cancelled" ? { status: saved.state, watch_ref: saved.watch_ref, revision: saved.revision } : null;
     }
   }
