@@ -36,26 +36,26 @@ export type FactRequest = z.input<typeof input>;
 const unavailable = (reason: string) => ({ status: "unknown" as const, reason });
 
 function record(db: DatabaseSync, session_ref: string, account: (BindingIdentity & { read_grant_revision: number }) | null,
-  source: string, source_revision: string | null, observed_at_ms: number, content: object) {
+  source: string, source_revision: string | null, observed_at_ms: number, content: object, now: number) {
   const record_ref = randomUUID();
   const binding = account ? { binding_ref: account.binding_ref, generation: account.generation,
     read_grant_revision: account.read_grant_revision } : {};
   db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,source_revision,revision,
     content_json,schema_version,observed_at,created_at) VALUES (?,'observation',?,?,?,?,?,1,?,1,?,?)`)
     .run(record_ref, session_ref, account?.account_ref ?? null, JSON.stringify(binding), source, source_revision,
-      JSON.stringify(content), observed_at_ms, Date.now());
+      JSON.stringify(content), observed_at_ms, now);
   return source_version.parse({ record_ref, revision: 1 });
 }
 
 const stored = z.object({ record_ref: z.uuid(), revision: z.int(), content_json: z.string(), source_revision: z.string().nullable(),
   session_ref: z.uuid().nullable(), binding_ref: z.uuid(), generation: z.int().positive().nullable(),
-  read_grant_revision: read_grant_revision.nullable() });
+  read_grant_revision: read_grant_revision.nullable(), created_at_ms: z.int().nonnegative(), superseded: z.literal([0, 1]) });
 const content = z.strictObject({ data: account_observation, conflict: z.boolean() });
 
-function get_review_snapshot(record_ref: string, clock: string | null, { data, conflict }: z.infer<typeof content>, now: number) {
+function get_review_snapshot(record_ref: string, clock: string | null, { data, conflict }: z.infer<typeof content>, saved_at_ms: number) {
   const { source_time_us, observed_at_ms, positions, additional } = data;
   if (!clock || clock !== source_time_us || conflict || positions.kind !== "known" || additional?.kind === "positionQuery"
-    || get_freshness(clock, observed_at_ms, now) !== "current") return;
+    || get_freshness(clock, observed_at_ms, saved_at_ms) !== "current") return;
   return { record_ref, time_us: BigInt(clock), positions: positions.value };
 }
 
@@ -106,11 +106,12 @@ function get_account_facts(db: DatabaseSync, account: AccountScope, request: Fac
   const { account_ref, session_ref, exchange, network, binding_ref, generation } = account;
   const now = Date.now();
   const name = `${exchange}:${network}:account`;
-  const latest = db.prepare(`SELECT id record_ref,revision,content_json,source_revision,session_id session_ref,
-    json_extract(scope_json,'$.binding_ref') binding_ref,json_extract(scope_json,'$.generation') generation,
-    json_extract(scope_json,'$.read_grant_revision') read_grant_revision
-    FROM context_records WHERE account_id=? AND kind='observation' AND source=?
-    AND (?=0 OR source_revision IS NOT NULL) ORDER BY rowid DESC LIMIT 1`);
+  const latest = db.prepare(`SELECT r.id record_ref,r.revision,r.content_json,r.source_revision,r.session_id session_ref,
+    json_extract(r.scope_json,'$.binding_ref') binding_ref,json_extract(r.scope_json,'$.generation') generation,
+    json_extract(r.scope_json,'$.read_grant_revision') read_grant_revision,r.created_at created_at_ms,
+    EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id) superseded
+    FROM context_records r WHERE r.account_id=? AND r.kind='observation' AND r.source=?
+    AND (?=0 OR r.source_revision IS NOT NULL) ORDER BY r.rowid DESC LIMIT 1`);
   const last = stored.optional().parse(latest.get(account_ref, name, 0));
   const previous = last?.binding_ref === binding_ref && last.read_grant_revision === grant_revision ? last : undefined;
   let sample = previous && content.parse(JSON.parse(previous.content_json));
@@ -129,9 +130,10 @@ function get_account_facts(db: DatabaseSync, account: AccountScope, request: Fac
     }
     if (append) {
       const before = sample && previous?.session_ref === session_ref && previous.generation === generation
-        ? get_review_snapshot(previous.record_ref, previous.source_revision, sample, now) : undefined;
+        && previous.superseded === 0 && previous.created_at_ms <= now
+        ? get_review_snapshot(previous.record_ref, previous.source_revision, sample, previous.created_at_ms) : undefined;
       sample = { data, conflict };
-      source = record(db, session_ref, { ...account, read_grant_revision: grant_revision }, name, clock, data.observed_at_ms, sample);
+      source = record(db, session_ref, { ...account, read_grant_revision: grant_revision }, name, clock, data.observed_at_ms, sample, now);
       const after = get_review_snapshot(source.record_ref, clock, sample, now);
       if (before && after) record_position_review(db, { scope: account, previous: before, current: after, now });
     }
@@ -182,7 +184,7 @@ export function record_market(db: DatabaseSync, session_ref: string, sample: Fac
   }
   if (!source) {
     const { network, ...book } = sample;
-    source = record(db, session_ref, null, name, time, sample.observed_at_ms, book);
+    source = record(db, session_ref, null, name, time, sample.observed_at_ms, book, Date.now());
   }
   return { ...sample, status, reason, source, quote: status === "current" ? sample.quote : null };
 }
