@@ -44,6 +44,15 @@ function get_snapshot_digest(path: string) {
   return { bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
 }
 
+export function verify_takeover_receipts(before: DatabaseSync, after: DatabaseSync, confirmed_ids: readonly string[]) {
+  // The synthetic source acknowledges every incoming user message and callback before stopping.
+  const fields = "id,scope_id,source,source_event_id,kind,seq";
+  const expected = before.prepare(`SELECT ${fields} FROM inbox_events WHERE kind IN ('user_message','user_callback')`).all();
+  assert.deepEqual([...confirmed_ids].sort(), expected.map(row => z.uuid().parse(row.id)).sort());
+  const restored = after.prepare(`SELECT ${fields} FROM inbox_events WHERE id=?`);
+  for (const row of expected) assert.deepEqual(restored.get(row.id ?? null), row);
+}
+
 async function verify_bundle(bundle: string) {
   assert.ok(lstatSync(bundle).isDirectory(), "Expected a private bundle directory");
   const path = get_private_path(join(bundle, "summary.json"));
@@ -71,10 +80,7 @@ async function verify_bundle(bundle: string) {
   const after_snapshot = await restore_snapshot("after");
   using before = new DatabaseSync(before_snapshot.copy, { readOnly: true });
   using after = new DatabaseSync(after_snapshot.copy, { readOnly: true });
-  const receipt_query = "SELECT id,scope_id,seq FROM inbox_events WHERE id=?";
-  const before_receipt = before.prepare(receipt_query);
-  const after_receipt = after.prepare(receipt_query);
-  for (const id of confirmed_ids) assert.deepEqual(after_receipt.get(id), before_receipt.get(id));
+  verify_takeover_receipts(before, after, confirmed_ids);
   assert.ok(confirmed_ids.includes(approval_input_ref));
 
   const attempt_query = "SELECT id,item_id,binding_id,client_order_id,operation_key,status FROM order_attempts";

@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { get_private_path } from "../../ops/sqlite-recovery.js";
-import type { TakeoverEvidence } from "../../ops/takeover.js";
+import { verify_takeover_receipts, type TakeoverEvidence } from "../../ops/takeover.js";
 import { session_facts } from "../../src/contracts/facts.js";
 import { reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 import { create_reader_for_tests, create_simulator_for_tests } from "../scenarios/simulator/fixture.js";
@@ -263,6 +263,9 @@ test("one restored backup preserves and controls the original attempt, Watch and
   assert.equal(statSync(backup).mode & 0o777, 0o600);
   assert.equal(statSync(target.db).mode & 0o777, 0o600);
   using db = new DatabaseSync(target.db, { readOnly: true, timeout: 1000 });
+  verify_takeover_receipts(original_db, db, [...confirmed_ids].reverse());
+  assert.throws(() => verify_takeover_receipts(original_db, db, confirmed_ids.slice(1)), assert.AssertionError);
+  assert.throws(() => verify_takeover_receipts(original_db, db, [general.event_ref]), assert.AssertionError);
   const read_attempts = () => db.prepare(attempt_query).all().map(row => attempt_row.parse(row));
   const read_watch = (ref: string) => watch_row.parse(db.prepare(watch_query).get(ref));
   const items = db.prepare(items_query);
