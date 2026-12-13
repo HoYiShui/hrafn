@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { constants, DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
-import type { SimulatorAccount } from "../../src/adapters/exchanges/simulator/protocol.js";
+import { simulator_collateral_per_unit, type SimulatorAccount } from "../../src/adapters/exchanges/simulator/protocol.js";
 import { Finance } from "../../src/adapters/exchanges/wire.js";
 import { run_transaction } from "../../src/store/db-connection.js";
 import { session_operations } from "../../src/tool_runtime/session.js";
@@ -18,26 +18,30 @@ type Positions = SimulatorAccount["positions"];
 type Market = Positions[number]["market"];
 type Impact = NonNullable<SimulatorAccount["execution"]["order_impacts"]>[number];
 const account_ref = "demo-empty";
-const account_id = "sim-demo-empty";
 const short = (market: Market, quantity: string) => ({ market, side: "short" as const, quantity });
 
-function setup_for_tests(t: TestContext, storage: "memory" | "disk" = "memory") {
-  t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+function setup_for_tests(t: TestContext, storage: "memory" | "disk" | { db: DatabaseSync; account_ref: "demo-open" } = "memory") {
+  const shared = typeof storage === "object";
+  const account_ref = shared ? storage.account_ref : "demo-empty";
+  const account_id = `sim-${account_ref}`;
   const directory = storage === "disk" ? mkdtempSync(join(tmpdir(), "episode-")) : null;
   const path = directory ? join(directory, "facts.db") : ":memory:";
-  const db = new DatabaseSync(path);
+  const db = shared ? storage.db : new DatabaseSync(path);
   let worker = db;
   function restart() {
     assert.ok(directory);
     if (worker !== db) worker.close();
     worker = new DatabaseSync(path);
   }
-  t.after(() => {
-    if (worker !== db) worker.close();
-    db.close();
-    if (directory) rmSync(directory, { recursive: true });
-  });
-  db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
+  if (!shared) {
+    t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+    t.after(() => {
+      if (worker !== db) worker.close();
+      db.close();
+      if (directory) rmSync(directory, { recursive: true });
+    });
+    db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
+  }
   const write = <T>(run: () => T) => run_transaction(db, "write", 1, undefined, run);
   function tick(ms = 1) {
     t.mock.timers.tick(ms);
@@ -64,8 +68,10 @@ function setup_for_tests(t: TestContext, storage: "memory" | "disk" = "memory") 
   const impacts: Impact[] = [];
   let positions: Positions = [];
   function account(): SimulatorAccount {
+    const available = impacts.reduce((total, impact) => impact.trade.position_effect === "increase"
+      ? total.minus(impact.collateral) : total.plus(impact.collateral), new Finance("50000"));
     return { account_id, observed_at_ms: tick(), positions, open_orders: [],
-      margin: { kind: "known", value: { asset: "USDC", available: "50000" } },
+      margin: { kind: "known", value: { asset: "USDC", available: available.toFixed() } },
       execution: { frozen: false, combination: "independent", reducible: positions, order_impacts: impacts,
         accounted_attempt_refs: impacts.map(i => i.client_order_id.slice("synthetic-".length)) } };
   }
@@ -89,22 +95,34 @@ function setup_for_tests(t: TestContext, storage: "memory" | "disk" = "memory") 
     const dispatch = write(() => execution.start_submission.run(db, prepared.claim));
     assert.equal(dispatch?.kind, "dispatch");
     const { client_order_id } = dispatch.request;
+    const collateral = (amount: string) => new Finance(amount).times(simulator_collateral_per_unit[market].toString()).toFixed();
     const impact: Impact = { trade, client_order_id, accepted_at_ms: tick(), cumulative_filled: "0",
-      remaining_quantity: quantity, collateral: "0" };
+      remaining_quantity: quantity, collateral: position_effect === "increase" ? collateral(quantity) : "0" };
     const order_id = impacts.push(impact);
     write(() => execution.record_submission_result.run(db, { attempt_ref, result: { kind: "accepted", order_id, duplicate: false } }));
     const fills: { fill_id: string; quantity: string; price: string; executed_at_ms: number }[] = [];
-    function defer_fill(amount = quantity, executed_at_ms = tick()) {
+    function defer_fill(amount = quantity, executed_at_ms = tick(), history: "pending" | "unknown" = "pending") {
       const fill_id = `fill-${order_id}-${fills.length + 1}`;
       fills.push({ fill_id, quantity: amount, price: "99.00000000000000000001", executed_at_ms });
       impact.cumulative_filled = new Finance(impact.cumulative_filled).plus(amount).toFixed();
       impact.remaining_quantity = new Finance(quantity).minus(impact.cumulative_filled).toFixed();
+      if (position_effect === "reduce") impact.collateral = collateral(impact.cumulative_filled);
       const owner = "reconciler";
-      const claim = write(() => reconciliation.claim_reconciliation.run(db, { now: tick(), owner }));
-      assert.equal(claim?.attempt_ref, attempt_ref);
-      return () => {
+      function claim() {
+        const job = write(() => reconciliation.claim_reconciliation.run(db, { now: tick(), owner }));
+        assert.equal(job?.attempt_ref, attempt_ref);
+        return job.generation;
+      }
+      const first = claim();
+      if (history === "unknown") {
         const now = tick();
-        write(() => reconciliation.apply_reconciliation.run(db, { attempt_ref, generation: claim.generation, now, owner, history: {
+        write(() => reconciliation.apply_reconciliation.run(db, { attempt_ref, generation: first, now, owner,
+          history: { kind: "unknown", observed_at_ms: now } }));
+      }
+      return () => {
+        const generation = history === "unknown" ? claim() : first;
+        const now = tick();
+        write(() => reconciliation.apply_reconciliation.run(db, { attempt_ref, generation, now, owner, history: {
           kind: "found", observed_at_ms: now, visible_at_ms: now, fills,
           order: { account_id, order_id, client_order_id, quantity, accepted_at_ms: impact.accepted_at_ms,
             cumulative_filled: impact.cumulative_filled, remaining_quantity: impact.remaining_quantity,
@@ -290,6 +308,31 @@ test("a later order revision can corroborate a fill without appending a new fill
   assert.equal(f.db.prepare("SELECT count(*) n FROM fills WHERE episode_id IS NOT NULL").get()?.n, 1);
 });
 
+for (const invalid of ["order total", "recording time"]) {
+  test(`an invalid ${invalid} cannot stop another Session's episode work`, t => {
+    const f = setup_for_tests(t);
+    const other = setup_for_tests(t, { db: f.db, account_ref: "demo-open" });
+    f.submit("BTC", "0.02").fill();
+    f.refresh([short("BTC", "0.02")]);
+    f.submit("BTC", "0.02", "reduce").fill();
+    if (invalid === "order total") {
+      f.drain();
+      f.db.exec("UPDATE orders SET filled_quantity='invalid',revision=revision+1");
+    } else {
+      f.db.exec("UPDATE fills SET recorded_at=9223372036854775807,revision=revision+1");
+    }
+    f.refresh([]);
+    other.submit("ETH", "0.2").fill();
+    other.refresh([short("ETH", "0.2")]);
+    const closed = other.submit("ETH", "0.2", "reduce").fill();
+    other.refresh([]);
+    f.drain();
+    const ended = f.episodes().filter(e => e.status === "ended");
+    assert.deepEqual(ended.map(e => e.finished_at), [closed]);
+    assert.deepEqual(f.jobs().map(j => j.dedupe_key), [`recap:${ended[0]!.id}`]);
+  });
+}
+
 test("idle polls and an unplanned write do not rescan episode evidence", t => {
   const f = setup_for_tests(t);
   f.submit("BTC", "0.02").fill();
@@ -355,6 +398,48 @@ for (const unknown of ["order", "fill", "position"] as const) {
     f.drain();
     assert.equal(f.episodes()[0]?.status, "ongoing");
     assert.deepEqual(f.jobs(), []);
+  });
+}
+
+for (const when of ["before", "after"]) {
+  test(`an ETH fill ${when} BTC entry with unknown history keeps the episode open until ETH exits`, t => {
+    const f = setup_for_tests(t, "disk");
+    const btc = short("BTC", "0.02"), eth = short("ETH", "0.2"), external = short("SOL", "1");
+    f.refresh([external]);
+    function enter_btc() {
+      const at = f.submit("BTC", "0.02").fill();
+      f.refresh(when === "before" ? [external, eth, btc] : [external, btc]);
+      return at;
+    }
+    const btc_at = when === "after" ? enter_btc() : null;
+    const order = f.submit("ETH", "0.2");
+    const eth_at = f.tick();
+    const reconcile = order.defer_fill("0.2", eth_at, "unknown");
+    f.refresh(when === "before" ? [external, eth] : [external, eth, btc]);
+    const opened = btc_at ?? enter_btc();
+    f.submit("BTC", "0.02", "reduce").fill();
+    f.refresh([external, eth]);
+    assert.equal(f.db.prepare("SELECT status FROM orders WHERE attempt_id=?").get(order.attempt_ref)?.status, "unknown");
+    assert.ok(f.db.prepare(`SELECT 1 FROM context_records r,json_each(r.content_json,'$.execution.order_impacts') i
+      WHERE r.source='synthetic' AND r.observed_at=? AND i.value->>'client_order_id'=?
+        AND i.value->>'cumulative_filled'='0.2' AND i.value->>'collateral'='500'`).get(Date.now(), `synthetic-${order.attempt_ref}`));
+    f.restart();
+    f.drain();
+    assert.deepEqual(f.jobs(), []);
+    assert.deepEqual(f.episodes().map(e => [e.status, e.started_at]), [["ongoing", opened]]);
+    const id = f.episodes()[0]!.id;
+    f.tick(250);
+    reconcile();
+    f.drain();
+    assert.deepEqual(f.jobs(), []);
+    assert.deepEqual(f.episodes().map(e => [e.id, e.status, e.started_at]), [[id, "ongoing", Math.min(opened, eth_at)]]);
+    const closed = f.submit("ETH", "0.2", "reduce").fill();
+    f.refresh([external]);
+    f.restart();
+    f.drain();
+    assert.deepEqual(f.episodes().map(e => [e.id, e.status, e.finished_at]), [[id, "ended", closed]]);
+    assert.equal(f.db.prepare("SELECT count(*) n FROM fills WHERE episode_id=?").get(id)?.n, 4);
+    assert.deepEqual(f.jobs().map(j => j.dedupe_key), [`recap:${id}`]);
   });
 }
 
@@ -548,6 +633,83 @@ test("partial exits, one flat market and stale snapshots wait, all flat commits 
   assert.deepEqual(f.db.prepare("PRAGMA foreign_key_check").all(), []);
 });
 
+test("an observation in the closing millisecond can precede the final fill", t => {
+  const f = setup_for_tests(t);
+  const btc = short("BTC", "0.02");
+  f.submit("BTC", "0.02").fill();
+  f.refresh([btc]);
+  const exit = f.submit("BTC", "0.02", "reduce");
+  f.refresh([btc]);
+  const closed = exit.fill("0.02", Date.now());
+  f.drain();
+  assert.deepEqual(f.episodes().map(e => e.status), ["ongoing"]);
+  assert.deepEqual(f.jobs(), []);
+  f.refresh([]);
+  const flat = Date.now();
+  f.drain();
+  assert.equal(f.episodes()[0]?.finished_at, closed);
+  assert.equal(f.jobs().length, 1);
+  assert.equal(f.db.prepare(`SELECT r.observed_at FROM context_links l JOIN context_records r ON r.id=l.target_record_id
+    WHERE l.source_record_id=?`).get(f.episodes()[0]!.closure_record_id)?.observed_at, flat);
+});
+
+for (const conflict of ["regression", "fraction of a fill"]) {
+  test(`a same-millisecond ${conflict} in cumulative impact cannot prove closure`, t => {
+    const f = setup_for_tests(t);
+    const open = f.submit("BTC", "0.02");
+    const at = open.fill();
+    const account = f.account();
+    const impact = account.execution.order_impacts![0]!;
+    const record = (quantity: string) => {
+      const positions = quantity === "0" ? [] : [short("BTC", quantity)];
+      const remaining_quantity = new Finance("0.02").minus(quantity).toFixed();
+      assert.ok(execution.record_simulated_account.run(f.db, { binding: f.binding, account: { ...account,
+        observed_at_ms: at, positions, execution: { ...account.execution, reducible: positions,
+          order_impacts: [{ ...impact, cumulative_filled: quantity, remaining_quantity }] } } }));
+    };
+    if (conflict === "regression") record("0.02");
+    record(conflict === "regression" ? "0" : "0.01");
+    f.refresh([short("BTC", "0.02")]);
+    f.submit("BTC", "0.02", "reduce").fill();
+    f.refresh([]);
+    f.drain();
+    assert.deepEqual(f.episodes().map(e => e.status), ["ongoing"]);
+    assert.deepEqual(f.jobs(), []);
+  });
+}
+
+for (const conflict of [false, true]) {
+  test(`long history replay checks every intervening order impact (conflict=${conflict})`, t => {
+    const f = setup_for_tests(t);
+    f.submit("BTC", "0.02").fill();
+    f.refresh([short("BTC", "0.02")]);
+    const sample = f.db.prepare(`SELECT id FROM context_records WHERE source='synthetic' ORDER BY rowid DESC LIMIT 1`).get();
+    const source = z.uuid().parse(sample?.id);
+    const copy = f.db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,revision,
+      content_json,schema_version,observed_at,created_at) SELECT ?,kind,session_id,account_id,scope_json,source,revision,
+      CASE WHEN ? THEN json_set(content_json,'$.execution.order_impacts[0].remaining_quantity','0.02') ELSE content_json END,
+      schema_version,?,? FROM context_records WHERE id=?`);
+    const count = 1_000;
+    f.write(() => {
+      for (let i = 0; i < count; i++) {
+        const at = f.tick();
+        assert.equal(copy.run(randomUUID(), conflict && i === count / 2 ? 1 : 0, at, at, source).changes, 1);
+      }
+    });
+    const closed = f.submit("BTC", "0.02", "reduce").fill();
+    f.refresh([]);
+    f.submit("ETH", "0.2").fill();
+    f.tick(31_000);
+    f.refresh([short("ETH", "0.2")]);
+    const start = performance.now();
+    f.drain();
+    const elapsed = performance.now() - start;
+    assert.deepEqual(f.episodes().map(e => e.finished_at), conflict ? [null] : [closed, null]);
+    assert.equal(f.jobs().length, conflict ? 0 : 1);
+    t.diagnostic(`Replay including attribution and closure over ${count} extra observations took ${elapsed.toFixed(2)} ms`);
+  });
+}
+
 test("split fills reconcile once with the cumulative order and preserve an unrelated external position", t => {
   const f = setup_for_tests(t);
   const external = short("SOL", "1");
@@ -670,6 +832,51 @@ test("pending recap does not block a new episode and a future-only upgrade canno
   assert.deepEqual(f.episodes()[0], ended);
   assert.deepEqual(f.episodes().map(e => e.pinned_version_id), [f.version_ref, f.version_ref, next]);
   assert.deepEqual(f.jobs().map(job => job.status), ["queued", "queued"]);
+});
+
+for (const delay of [31_000, 7 * 86_400_000]) {
+  test(`recovery preserves the recorded flat boundary after ${delay} ms and a refresh`, t => {
+    const f = setup_for_tests(t, "disk");
+    const opened = f.submit("BTC", "0.02").fill();
+    f.refresh([short("BTC", "0.02")]);
+    const closed = f.submit("BTC", "0.02", "reduce").fill();
+    f.refresh([]);
+    const flat = Date.now();
+    const next = f.submit("ETH", "0.2").fill();
+    f.tick(delay);
+    f.restart();
+    f.refresh([short("ETH", "0.2")]);
+    f.drain();
+    f.restart();
+    f.drain();
+    const episodes = f.episodes();
+    assert.deepEqual(episodes.map(e => [e.status, e.started_at, e.finished_at]),
+      [["ended", opened, closed], ["ongoing", next, null]]);
+    assert.deepEqual(f.db.prepare("SELECT episode_id FROM fills ORDER BY executed_at").all().map(r => r.episode_id),
+      [episodes[0]!.id, episodes[0]!.id, episodes[1]!.id]);
+    assert.deepEqual(f.jobs().map(j => j.dedupe_key), [`recap:${episodes[0]!.id}`]);
+    assert.equal(f.db.prepare(`SELECT r.observed_at FROM context_links l JOIN context_records r ON r.id=l.target_record_id
+      WHERE l.source_record_id=? AND l.relation='derived_from'`).get(episodes[0]!.closure_record_id)?.observed_at, flat);
+  });
+}
+
+test("a flat observation already stale at insertion cannot establish a historical boundary", t => {
+  const f = setup_for_tests(t);
+  f.submit("BTC", "0.02").fill();
+  f.refresh([short("BTC", "0.02")]);
+  f.submit("BTC", "0.02", "reduce").fill();
+  const { observed_at_ms, execution: impacts, margin, open_orders } = f.account();
+  const now = f.tick(30_001);
+  f.db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,revision,content_json,
+    schema_version,observed_at,created_at) VALUES (?,'observation',?,?,?,'synthetic',1,?,1,?,?)`)
+    .run(randomUUID(), f.session_ref, account_ref, JSON.stringify({ binding_ref: f.binding_ref, generation: 1, simulator: true }),
+      JSON.stringify({ positions: [], execution: { ...impacts, reducible: [] }, margin, open_orders }), observed_at_ms, now);
+  f.refresh([]);
+  f.submit("ETH", "0.2").fill();
+  f.refresh([short("ETH", "0.2")]);
+  f.drain();
+  assert.deepEqual(f.episodes().map(e => e.status), ["ongoing"]);
+  assert.deepEqual(f.jobs(), []);
 });
 
 test("recovery separates independently verified flat intervals before attributing later fills", t => {

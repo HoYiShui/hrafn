@@ -40,9 +40,9 @@ function get_fill_change(db: DatabaseSync, fill_ref: string, now: number): Chang
   }
   if (current && row.executed_at < current.started_at && trade.position_effect === "reduce") return;
   if (current?.status === "ongoing" && row.executed_at > current.started_at) {
-    const proof = get_closure(db, current, now);
+    const proof = get_closure(db, current, now, row.executed_at);
     if (proof?.kind === "deferred") return;
-    if (proof && proof.observed_at < row.executed_at) return { kind: "closure", current, proof };
+    if (proof) return { kind: "closure", current, proof };
   }
   if (current) {
     if (current.binding_ref !== row.binding_ref || current.generation !== row.generation
@@ -140,6 +140,7 @@ function get_next_change(db: DatabaseSync, now: number, revision: string): Chang
       FROM fills f JOIN orders o ON o.id=f.order_id
       WHERE f.rowid<=? AND f.episode_id IS NULL AND f.attribution_source='submission' AND f.attribution_record_id IS NULL
         AND (o.episode_id IS NOT NULL OR o.attribution_record_id IS NULL)
+        AND f.executed_at BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER} AND ready_at BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER}
         AND (f.executed_at,f.rowid)>(?,?) ORDER BY f.executed_at,f.rowid LIMIT ?`)
       .all(scan.fills.through, scan.fills.executed_at, scan.fills.rowid, batch);
     for (const row of rows) {
@@ -192,7 +193,8 @@ export const episode_operations = {
     if (!plan || plan.revision !== get_database_revision(db)) return null;
     const { change } = plan;
     if (change.kind === "participation") record_participation(db, change.fact, change.current, now);
-    if (change.kind === "closure" && is_fresh_execution_observation(change.proof, now)) {
+    if (change.kind === "closure" && (change.proof.historical
+      ? change.proof.created_at <= now : is_fresh_execution_observation(change.proof, now))) {
       finish_episode(db, change.current, change.proof, now);
     }
     return null;
