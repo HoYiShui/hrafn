@@ -1,0 +1,474 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
+import { fill_fact, native_order_status, observation_envelope, parse_exchange_observation, parse_testnet_fill_page,
+  type FillFact, type Observation, type OrderObservation } from "../adapters/exchanges/hyperliquid/observations.js";
+import { testnet_read_access, testnet_job, type TestnetReadAccess } from "../contracts/hl-testnet.js";
+import { define_operation } from "../store/db-operation.js";
+import { get_testnet_read_revision, TestnetDecimal } from "./hl-testnet-grant.js";
+import { enqueue_testnet_notice_if_current, type TestnetNoticeDelivery } from "./hl-testnet-notices.js";
+import { record_testnet_evidence, require_testnet_update, testnet_request, type TestnetOrderIdentity, type TestnetRequest } from "./hl-testnet-records.js";
+
+const row_schema = z.object({ attempt_ref: z.uuid(), account_ref: z.uuid(), session_ref: z.uuid(), binding_ref: z.uuid(),
+  item_ref: z.uuid(), job_ref: z.uuid(), request_json: z.string(), sent_at: z.int(), revision: z.int(), attempts: z.int(),
+  status: z.enum(["running", "response_lost", "succeeded", "failed"]), receipt_record_id: z.uuid().nullable(),
+  history_json: z.string().nullable(), manual_review_requested_at: z.int().nullable() });
+type Row = z.infer<typeof row_schema>;
+const max_fill_range_ms = 24 * 60 * 60 * 1000;
+const max_pending_fills = 2000;
+const fill_evidence_version = 1;
+const history_time = z.int().nonnegative();
+const history_cursor = z.object({ start_ms: history_time, end_ms: history_time, through_ms: history_time })
+  .refine(({ start_ms, end_ms, through_ms }) => start_ms <= end_ms && end_ms <= through_ms && end_ms - start_ms < max_fill_range_ms);
+const fill_evidence = z.object({ fact: fill_fact, observed_at_ms: history_time });
+type FillEvidence = z.output<typeof fill_evidence>;
+const reconciliation_progress = z.object({ history: history_cursor.optional(),
+  reason: z.enum(["conflict", "unknown", "missing_fill_page", "saturated_fill_millisecond", "unretained_fill_evidence"]).optional(),
+  saturated_millisecond: z.boolean().optional(), pending_fills: z.array(fill_evidence).max(max_pending_fills).optional(),
+  fill_evidence_truncated: z.boolean().optional(), evidence_version: z.literal(fill_evidence_version).optional(),
+  legacy_fill_evidence_gap: z.boolean().optional() });
+type HistoryCursor = z.infer<typeof history_cursor>;
+
+function build_testnet_history_range(start_ms: number, through_ms: number): HistoryCursor {
+  return { start_ms, end_ms: Math.min(through_ms, start_ms + max_fill_range_ms - 1), through_ms };
+}
+
+const select_job = `SELECT a.id attempt_ref,a.account_id account_ref,a.session_id session_ref,a.binding_id binding_ref,
+  a.item_id item_ref,j.id job_ref,a.request_json,a.sent_at,a.revision,j.attempts,a.status,a.receipt_record_id,
+  j.error_json->>'$.history' history_json,a.manual_review_requested_at
+  FROM jobs j JOIN order_attempts a ON a.id=j.attempt_id JOIN accounts ac ON ac.id=a.account_id
+  WHERE j.kind='reconcile_order' AND j.payload_json=? AND j.status='queued' AND j.dedupe_key='reconcile_order:'||a.id
+    AND a.status<>'prepared' AND a.sent_at IS NOT NULL AND a.request_json->>'mode'='hyperliquid_testnet'
+    AND ac.id=? AND ac.exchange='hyperliquid' AND ac.network='TESTNET' AND ac.external_account_id=?`;
+
+function get_testnet_reconciliation(db: DatabaseSync, access: TestnetReadAccess, attempt_ref?: string, through_ms?: number) {
+  if (get_testnet_read_revision(db, access.account_ref, access.account_address) !== access.read_revision) return;
+  const now = Date.now();
+  const raw = db.prepare(`${select_job} AND (? IS NULL OR a.id=?) AND j.available_at<=? ORDER BY j.available_at,j.rowid LIMIT 1`)
+    .get(testnet_job, access.account_ref, access.account_address, attempt_ref ?? null, attempt_ref ?? null, now);
+  if (!raw) return;
+  const row = row_schema.parse(raw);
+  const request = testnet_request.parse(JSON.parse(row.request_json));
+  if (request.scope.account_id !== access.account_ref || request.scope.external_account_id !== access.account_address) return;
+  const placement = request.operation_key === "cancel" ? db.prepare(`SELECT a.sent_at,
+    r.content_json->>'$.fact.created_at_ms' created_at FROM orders o
+    JOIN order_attempts a ON a.id=o.attempt_id JOIN context_records r ON r.id=o.last_observation_id
+    WHERE o.id=? AND o.account_id=? AND o.origin_session_id=?`).get(request.target.order_ref, row.account_ref, row.session_ref) : undefined;
+  const fills_since = Math.max(0, Math.min(row.sent_at, z.int().parse(placement?.sent_at ?? row.sent_at),
+    z.int().parse(placement?.created_at ?? row.sent_at)) - 2000);
+  const history = row.history_json === null ? build_testnet_history_range(fills_since, through_ms ?? now)
+    : history_cursor.parse(JSON.parse(row.history_json));
+  if (history.start_ms < fills_since || history.start_ms > history.end_ms || history.through_ms > now
+    || (through_ms !== undefined && history.through_ms !== through_ms)) return;
+  return { row, request, history, fills_since };
+}
+
+const stored_order = z.object({ id: z.uuid(), attempt_id: z.uuid().nullable(), origin_session_id: z.uuid().nullable(),
+  attribution_source: z.string(), revision: z.int(), exchange_order_id: z.string(), status: z.string(), parent_order_id: z.uuid().nullable(),
+  filled_quantity: z.string().nullable(), price: z.string().nullable(), quantity: z.string().nullable(), exchange_updated_at: z.int().nullable(),
+  role: z.string().nullable(), cloid: z.string().nullable() });
+const observed_order = stored_order.extend({ quantity: z.string(), exchange_updated_at: z.int(), observed_at: z.int(),
+  created_at: z.int(), native_status: native_order_status, snapshot_filled_quantity: z.string().nullable() });
+const order_columns = `o.id,o.attempt_id,o.origin_session_id,o.attribution_source,o.revision,o.exchange_order_id,o.status,o.parent_order_id,
+  o.filled_quantity,o.price,o.quantity,o.exchange_updated_at,o.native_relationship_json->>'role' role,o.native_relationship_json->>'cloid' cloid,
+  r.observed_at,r.content_json->>'$.fact.created_at_ms' created_at,r.content_json->>'$.fact.native_status' native_status,
+  r.content_json->>'$.fact.filled_quantity' snapshot_filled_quantity`;
+const terminal_order = new Set(["filled", "cancelled", "rejected", "expired"]);
+type ObservedOrder = z.infer<typeof observed_order>;
+class TestnetEvidenceConflict extends Error {
+  constructor(readonly order?: ObservedOrder) { super(); }
+}
+
+function get_testnet_order_oids_by_cloid(db: DatabaseSync, row: Row,
+  request: Extract<TestnetRequest, { operation_key: "place" }>, observations: Observation[]) {
+  const cloids_by_oid = new Map<string, string>();
+  const oids_by_cloid = new Map<string, string>();
+  function record_oid_owner(cloid: string, oid: string) {
+    const owner = cloids_by_oid.get(oid);
+    const prior_oid = oids_by_cloid.get(cloid);
+    if ((owner !== undefined && owner !== cloid) || (prior_oid !== undefined && prior_oid !== oid)) {
+      throw new TestnetEvidenceConflict();
+    }
+    cloids_by_oid.set(oid, cloid);
+    oids_by_cloid.set(cloid, oid);
+  }
+  for (const identity of request.orders) {
+    // An array slot in a group is insufficient to bind an OID to a particular cloid.
+    const reports = db.prepare(`SELECT report.value->>'exchange_order_id' oid FROM context_records r, json_each(r.content_json,'$.orders') report
+      WHERE r.id=? AND r.source='hyperliquid:testnet:submission' AND report.value->>'exchange_order_id' IS NOT NULL
+        AND (report.value->>'echoed_cloid'=? OR (?=1 AND report.value->>'echoed_cloid' IS NULL
+          AND report.value->>'role'=? AND report.value->>'cloid'=?))`)
+      .all(row.receipt_record_id, identity.cloid, Number(request.orders.length === 1), identity.role, identity.cloid);
+    for (const report of reports) record_oid_owner(identity.cloid, z.string().parse(report.oid));
+  }
+  // Check saved facts even when every current status query timed out or the receipt arrived late.
+  const saved = db.prepare(`SELECT exchange_order_id oid,native_relationship_json->>'cloid' cloid,
+    native_relationship_json->>'role' role FROM orders WHERE attempt_id=?`).all(row.attempt_ref);
+  for (const order of saved) {
+    const identity = request.orders.find(identity => identity.cloid === order.cloid && identity.role === order.role);
+    if (!identity) throw new TestnetEvidenceConflict();
+    record_oid_owner(identity.cloid, z.string().parse(order.oid));
+  }
+  for (const observation of observations) {
+    if (observation.kind !== "orders" || observation.source !== "rest_order_status") continue;
+    for (const order of observation.orders) {
+      if (order.source !== "rest_order_status" || order.lookup.kind !== "cloid") continue;
+      const identity = request.orders.find(identity => identity.cloid === order.lookup.value);
+      if (!identity) continue;
+      if (order.fact.client_order_id !== identity.cloid) throw new TestnetEvidenceConflict();
+      record_oid_owner(identity.cloid, order.fact.exchange_order_id);
+    }
+  }
+  return oids_by_cloid;
+}
+
+function record_testnet_order(db: DatabaseSync, row: Row, request: TestnetRequest, identity: TestnetOrderIdentity,
+  observation: Extract<OrderObservation, { source: "rest_order_status" }>, observed_at: number, now: number, delivery: TestnetNoticeDelivery) {
+  const { fact, details } = observation;
+  const is_cancel = request.operation_key === "cancel";
+  const min_time = is_cancel ? 0 : row.sent_at - 2000;
+  if (fact.created_at_ms < min_time || fact.client_order_id !== identity.cloid || fact.market !== request.market
+    || fact.side !== identity.side || fact.quantity !== identity.quantity || fact.price !== identity.price || details.reduce_only !== identity.reduce_only
+    || details.is_trigger !== !!identity.trigger_price || (identity.trigger_price && details.trigger_price !== identity.trigger_price)
+    || details.position_tpsl || (is_cancel && request.target.oid !== fact.exchange_order_id)) throw new TestnetEvidenceConflict();
+  const by_oid = db.prepare(`SELECT ${order_columns} FROM orders o JOIN context_records r ON r.id=o.last_observation_id
+    WHERE o.account_id=? AND o.exchange_namespace='perp' AND o.exchange_order_id=?`).get(row.account_ref, fact.exchange_order_id);
+  const by_identity = is_cancel ? [] : db.prepare(`SELECT id FROM orders
+    WHERE attempt_id=? AND (native_relationship_json->>'role'=? OR native_relationship_json->>'cloid'=?)`)
+    .all(row.attempt_ref, identity.role, identity.cloid);
+  if (by_identity.length > 1
+    || (by_identity[0] && by_identity[0].id !== by_oid?.id) || (is_cancel && by_oid?.id !== request.target.order_ref)
+    || (by_oid && ((!is_cancel && by_oid.attempt_id !== row.attempt_ref) || by_oid.origin_session_id !== row.session_ref
+      || by_oid.attribution_source !== "submission" || by_oid.role !== identity.role || by_oid.cloid !== identity.cloid))) {
+    throw new TestnetEvidenceConflict();
+  }
+  const prior = by_oid ? observed_order.parse(by_oid) : undefined;
+  if (prior) {
+    if (prior.created_at !== fact.created_at_ms
+      || (fact.status === "rejected" && prior.filled_quantity !== null && prior.filled_quantity !== "0")
+      || (prior.status === "rejected" && fact.filled_quantity !== null && fact.filled_quantity !== "0")) {
+      throw new TestnetEvidenceConflict();
+    }
+    const quantity_change = prior.filled_quantity !== null && fact.filled_quantity !== null
+      ? new TestnetDecimal(fact.filled_quantity).cmp(prior.filled_quantity) : 0;
+    const same_time = fact.exchange_updated_at === prior.exchange_updated_at;
+    if (fact.exchange_updated_at < prior.exchange_updated_at) {
+      if (terminal_order.has(fact.status) || (prior.snapshot_filled_quantity !== null && quantity_change > 0)) {
+        throw new TestnetEvidenceConflict();
+      }
+      return;
+    }
+    if (terminal_order.has(prior.status) && (!same_time || prior.native_status !== fact.native_status)) {
+      if (same_time && !terminal_order.has(fact.status)) return;
+      throw new TestnetEvidenceConflict();
+    }
+    if (quantity_change < 0) {
+      if (same_time && !terminal_order.has(fact.status)) return;
+      throw new TestnetEvidenceConflict();
+    }
+    if (same_time && prior.native_status === fact.native_status && prior.status === fact.status
+      && (fact.filled_quantity === null || fact.filled_quantity === prior.filled_quantity)) return;
+  }
+
+  const ref = record_testnet_evidence(db, row, "observation", "rest_order_status", observation, now, observed_at);
+  if (prior) require_testnet_update(db.prepare(`UPDATE orders SET status=?,filled_quantity=coalesce(?,filled_quantity),last_observation_id=?,
+    exchange_updated_at=?,revision=revision+1 WHERE id=? AND revision=?`)
+    .run(fact.status, fact.filled_quantity, ref, fact.exchange_updated_at, prior.id, prior.revision));
+  const order_ref = prior?.id ?? randomUUID();
+  if (!prior) db.prepare(`INSERT INTO orders (id,account_id,exchange_namespace,exchange_order_id,attempt_id,origin_session_id,attribution_source,
+    native_relationship_json,status,price,quantity,filled_quantity,last_observation_id,schema_version,exchange_updated_at,recorded_at)
+    VALUES (?,?,'perp',?,?,?,'submission',?,?,?,?,?,?,1,?,?)`).run(order_ref, row.account_ref, fact.exchange_order_id, row.attempt_ref,
+    row.session_ref, JSON.stringify({ role: identity.role, cloid: identity.cloid }), fact.status, fact.price,
+    fact.quantity, fact.filled_quantity, ref, fact.exchange_updated_at, now);
+  const origin = prior ? prior.attempt_id : row.attempt_ref;
+  if (!origin) return;
+  if (fact.native_status === "marginCanceled") {
+    enqueue_testnet_notice_if_current(db, delivery, origin, order_ref, { kind: "account_anomaly", role: identity.role }, now);
+  }
+}
+
+function record_testnet_fills(db: DatabaseSync, row: Row, order: ObservedOrder, identity: TestnetOrderIdentity,
+  evidence: readonly FillEvidence[], now: number, delivery: TestnetNoticeDelivery) {
+  const fills = new Map<string, FillFact>();
+  for (const { fact: fill, observed_at_ms } of evidence) {
+    const prior = fills.get(fill.exchange_fill_id);
+    if (prior && JSON.stringify(prior) === JSON.stringify(fill)) continue;
+    if (prior && (prior.exchange_order_id === order.exchange_order_id || fill.exchange_order_id === order.exchange_order_id)) {
+      throw new TestnetEvidenceConflict(order);
+    }
+    fills.set(fill.exchange_fill_id, fill);
+    if (fill.exchange_order_id !== order.exchange_order_id) continue;
+    if (fill.side !== identity.side) throw new TestnetEvidenceConflict(order);
+    const fill_ref = record_testnet_fill(db, row, order, fill, observed_at_ms, now);
+    if (fill_ref && order.attempt_id) enqueue_testnet_notice_if_current(db, delivery, order.attempt_id, fill_ref,
+      { kind: "fill", role: identity.role, quantity: fill.quantity, price: fill.price }, now);
+  }
+  const saved = db.prepare("SELECT exchange_fill_id,price,quantity,executed_at FROM fills WHERE order_id=?").all(order.id);
+  const terminal = terminal_order.has(order.status);
+  let total = new TestnetDecimal(0);
+  let before_snapshot = new TestnetDecimal(0);
+  for (const fill of saved) {
+    const duplicate = fills.get(z.string().parse(fill.exchange_fill_id));
+    const executed_at = z.int().parse(fill.executed_at);
+    const price = new TestnetDecimal(z.string().parse(fill.price));
+    if ((duplicate && duplicate.exchange_order_id !== order.exchange_order_id) || executed_at < order.created_at
+      || (terminal && executed_at > order.exchange_updated_at)
+      || (identity.side === "buy" ? price.gt(identity.price) : price.lt(identity.price))) {
+      throw new TestnetEvidenceConflict(order);
+    }
+    const quantity = z.string().parse(fill.quantity);
+    total = total.plus(quantity);
+    // Independent reads can see executions in the same millisecond or after the status timestamp.
+    if (executed_at < order.exchange_updated_at) before_snapshot = before_snapshot.plus(quantity);
+  }
+  if (total.gt(order.quantity)
+    || (order.status === "rejected" && (!total.isZero() || (order.filled_quantity !== null && order.filled_quantity !== "0")))
+    || (order.snapshot_filled_quantity !== null && before_snapshot.gt(order.snapshot_filled_quantity))) {
+    throw new TestnetEvidenceConflict(order);
+  }
+  return total;
+}
+
+function record_testnet_fill(db: DatabaseSync, row: Row, order: ObservedOrder, fill: FillFact, observed_at: number, now: number) {
+  const existing = db.prepare(`SELECT f.order_id, r.content_json FROM fills f JOIN context_records r ON r.id=f.observation_id
+    WHERE f.account_id=? AND f.exchange_namespace='perp' AND f.exchange_fill_id=?`).get(row.account_ref, fill.exchange_fill_id);
+  if (existing) {
+    if (existing.order_id !== order.id || existing.content_json !== JSON.stringify(fill)) throw new TestnetEvidenceConflict(order);
+    return;
+  }
+  const ref = record_testnet_evidence(db, row, "observation", "rest_fills", fill, now, observed_at);
+  const fill_ref = randomUUID();
+  db.prepare(`INSERT INTO fills (id,account_id,exchange_namespace,exchange_fill_id,order_id,origin_session_id,attribution_source,
+    price,quantity,fee,fee_asset,observation_id,executed_at,recorded_at)
+    VALUES (?,?,'perp',?,?,?,'submission',?,?,?,?,?,?,?)`).run(fill_ref, row.account_ref, fill.exchange_fill_id, order.id,
+    row.session_ref, fill.price, fill.quantity, fill.fee, fill.fee_asset, ref, fill.executed_at, now);
+  return fill_ref;
+}
+
+function record_testnet_fill_conflict(db: DatabaseSync, row: Row, evidence: readonly FillEvidence[], order: ObservedOrder | undefined, now: number) {
+  if (evidence.length === 0) return;
+  // Compare full facts so a conflicting version of a saved fill stays available for review.
+  const fill_ids = [...new Set(evidence.map(({ fact }) => fact.exchange_fill_id))];
+  const recorded = new Set(db.prepare(`SELECT r.content_json fact FROM fills f JOIN context_records r ON r.id=f.observation_id
+    WHERE f.account_id=? AND f.exchange_namespace='perp' AND f.exchange_fill_id IN (SELECT value FROM json_each(?))
+    UNION ALL SELECT entry.value->'$.fact' FROM context_records r, json_each(r.content_json,'$.fills') entry
+    WHERE r.session_id=? AND r.kind='observation' AND r.source='hyperliquid:testnet:fill_conflict' AND r.scope_json->>'attempt_ref'=?`)
+    .all(row.account_ref, JSON.stringify(fill_ids), row.session_ref, row.attempt_ref).map(record => record.fact));
+  const fills = evidence.filter(({ fact }) => !recorded.has(JSON.stringify(fact)));
+  if (fills.length === 0) return;
+  const order_evidence = order && { exchange_order_id: order.exchange_order_id, native_status: order.native_status,
+    exchange_updated_at: order.exchange_updated_at, snapshot_filled_quantity: order.snapshot_filled_quantity };
+  record_testnet_evidence(db, row, "observation", "fill_conflict", { ...order_evidence, fills }, now);
+}
+
+function list_unverified_testnet_fills(db: DatabaseSync, row: Row, evidence: readonly FillEvidence[]) {
+  if (evidence.length === 0) return [];
+  const oids = [...new Set(evidence.map(({ fact }) => fact.exchange_order_id))];
+  const known = new Set(db.prepare(`SELECT exchange_order_id FROM orders WHERE account_id=? AND exchange_namespace='perp'
+    AND exchange_order_id IN (SELECT value FROM json_each(?))`).all(row.account_ref, JSON.stringify(oids))
+    .map(order => order.exchange_order_id));
+  return evidence.filter(({ fact }) => !known.has(fact.exchange_order_id));
+}
+
+function get_testnet_cancel_outcome(db: DatabaseSync, row: Row, order: ObservedOrder, target_verified: boolean) {
+  const receipt = db.prepare(`SELECT content_json->>'state' state FROM context_records
+    WHERE id=? AND source='hyperliquid:testnet:submission' AND content_json->>'kind'='cancel_report'`).get(row.receipt_record_id);
+  if (order.status === "cancelled" && order.native_status === "canceled") {
+    if (receipt?.state === "rejected") return "failed";
+    // The status timestamp is on the exchange clock. An overlap with local dispatch leaves causality unresolved.
+    return receipt?.state === "acknowledged" && order.observed_at >= row.sent_at && order.exchange_updated_at > row.sent_at
+      ? "succeeded" : "unknown";
+  }
+  if (terminal_order.has(order.status) || (receipt?.state === "rejected" && (target_verified || row.status === "failed"))) return "failed";
+  return "unknown";
+}
+
+function apply_testnet_observations(db: DatabaseSync, row: Row, request: TestnetRequest, observations: Observation[],
+  fills: readonly FillEvidence[], covered_through: number | undefined, has_prior_fill_evidence_gap: boolean,
+  now: number, delivery: TestnetNoticeDelivery) {
+  const identities = request.operation_key === "place" ? request.orders : [request.target.identity];
+  const oids = request.operation_key === "place" ? get_testnet_order_oids_by_cloid(db, row, request, observations) : undefined;
+  let target_verified = false;
+  for (const identity of identities) {
+    const matches = observations.flatMap(entry => entry.kind === "orders" && entry.source === "rest_order_status"
+      ? entry.orders.filter(found => found.source === "rest_order_status" && found.lookup.kind === "cloid" && found.lookup.value === identity.cloid)
+        .map(found => ({ found, observed_at: entry.observed_at_ms })) : []);
+    const [match] = matches;
+    if (matches.length > 1) throw new TestnetEvidenceConflict();
+    if (match?.found.source === "rest_order_status") {
+      record_testnet_order(db, row, request, identity, match.found, match.observed_at, now, delivery);
+      if (request.operation_key === "cancel") target_verified = true;
+    }
+  }
+  const saved = db.prepare(`SELECT ${order_columns} FROM orders o JOIN context_records r ON r.id=o.last_observation_id
+    WHERE o.account_id=? AND o.origin_session_id=? AND o.attribution_source='submission' AND o.exchange_namespace='perp'
+      AND ${request.operation_key === "place" ? "o.attempt_id" : "o.id"}=?`)
+    .all(row.account_ref, row.session_ref, request.operation_key === "place" ? row.attempt_ref : request.target.order_ref)
+    .map(record => observed_order.parse(record));
+  const parent = saved.find(order => order.role === "parent");
+  const matched = identities.map(identity => ({ identity,
+    order: saved.find(candidate => candidate.role === identity.role && candidate.cloid === identity.cloid) }));
+  const unverified = matched.some(({ order }) => !order) ? list_unverified_testnet_fills(db, row, fills) : [];
+  const pending_fills_truncated = unverified.length > max_pending_fills;
+  const can_verify_protection = !has_prior_fill_evidence_gap && !pending_fills_truncated
+    && identities.length > 1 && oids?.size === identities.length;
+  let complete = covered_through !== undefined;
+  let has_rejected_protection = false;
+  const orders = matched.map(({ identity, order }) => {
+    const { role } = identity;
+    if (!order) {
+      complete = false;
+      return { role, status: "unknown" };
+    }
+    if (request.operation_key === "place") {
+      const parent_ref = role === "parent" ? undefined : parent?.id;
+      if (order.parent_order_id !== null && order.parent_order_id !== parent_ref) throw new TestnetEvidenceConflict();
+      if (order.parent_order_id === null && parent_ref) {
+        require_testnet_update(db.prepare(`UPDATE orders SET parent_order_id=?,revision=revision+1 WHERE id=? AND revision=?`)
+          .run(parent_ref, order.id, order.revision));
+      }
+    }
+    const total = record_testnet_fills(db, row, order, identity, fills, now, delivery);
+    const status_covered = order.exchange_updated_at <= (covered_through ?? -1);
+    if (can_verify_protection && status_covered && role !== "parent" && order.status === "rejected" && order.attempt_id) {
+      has_rejected_protection = true;
+      enqueue_testnet_notice_if_current(db, delivery, order.attempt_id, order.id, { kind: "protection_failed", role }, now);
+    }
+    // Testnet cancelled snapshots lack an independently verified final cumulative quantity.
+    complete &&= status_covered && (order.status === "rejected" || (order.status === "filled" && total.eq(order.quantity)));
+    return { role, oid: order.exchange_order_id, status: order.status, verified_fill_quantity: total.toFixed() };
+  });
+  const protection = has_rejected_protection ? "insufficient" : identities.length > 1 ? "unknown" : "not_requested";
+  const evidence = { orders, protection };
+  const state = !parent || parent.status === "unknown" ? "unknown"
+    : request.operation_key === "cancel" ? get_testnet_cancel_outcome(db, row, parent, target_verified)
+    : parent.status === "rejected" ? "failed" : "succeeded";
+  return { state, complete: state !== "unknown" && complete, evidence,
+    pending_fills: unverified.slice(0, max_pending_fills), pending_fills_truncated } as const;
+}
+
+function advance_testnet_history_range(cursor: HistoryCursor, saturated: boolean): HistoryCursor | undefined {
+  const { start_ms, end_ms, through_ms } = cursor;
+  if (saturated && start_ms < end_ms) {
+    // A full account page provides no ordering guarantee. Bisect inclusive ranges without dropping a millisecond.
+    return { ...cursor, end_ms: start_ms + Math.floor((end_ms - start_ms) / 2) };
+  }
+  if (end_ms < through_ms) return build_testnet_history_range(end_ms + 1, through_ms);
+}
+
+const apply = z.object({ access: testnet_read_access, attempt_ref: z.uuid(), revision: z.int(),
+  fills_through: history_time, observations: z.array(observation_envelope).max(4), notify_telegram: z.boolean().optional() });
+function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof apply>) {
+  const selected = get_testnet_reconciliation(db, args.access, args.attempt_ref, args.fills_through);
+  if (!selected || args.revision !== selected.row.revision) return;
+  const { request, row, history, fills_since } = selected;
+  const stored = db.prepare(`SELECT coalesce(j.error_json,'{}') progress,
+    p.execution_json->>'attempt_ref'=j.attempt_id AND p.execution_json->>'history_complete'=0 incomplete_history
+    FROM jobs j JOIN proposal_items p ON p.id=? WHERE j.id=?`).get(row.item_ref, row.job_ref);
+  const progress = reconciliation_progress.parse(JSON.parse(z.string().parse(stored?.progress)));
+  // Legacy attempts reset the retry count on a known outcome, even when a child was still missing.
+  const legacy_fill_evidence_gap = progress.legacy_fill_evidence_gap === true || (progress.evidence_version === undefined
+    && (row.attempts > 0 || progress.history !== undefined || stored?.incomplete_history === 1));
+  const delivery = { read_revision: args.access.read_revision, telegram: args.notify_telegram === true };
+  const now = Date.now();
+  const envelopes = args.observations.filter(envelope => envelope.observed_at_ms >= row.sent_at
+    && envelope.observed_at_ms <= now && envelope.market === request.market);
+  const observations = envelopes.flatMap(envelope => {
+    if (envelope.source !== "rest_order_status") return [];
+    try { return [parse_exchange_observation(request.scope, envelope)]; } catch { return []; }
+  });
+  const pages = envelopes.filter(envelope => envelope.source === "rest_fills" && envelope.observed_at_ms >= history.through_ms);
+  const [page] = pages;
+  let fills;
+  if (page && pages.length === 1) {
+    try { fills = parse_testnet_fill_page(request.scope, page, history); } catch { /* Retry the same range. */ }
+  }
+  const next_history = fills ? advance_testnet_history_range(history, fills.saturated) : history;
+  // Without a cursor inside a millisecond, this truncation cannot be recovered by time paging.
+  const saturated_millisecond = progress.saturated_millisecond === true
+    || (fills?.saturated === true && history.start_ms === history.end_ms);
+  const covered_through = !next_history && !saturated_millisecond ? history.through_ms : undefined;
+  const page_fills = fills?.observation.fills.map(fact => ({ fact, observed_at_ms: fills.observation.observed_at_ms })) ?? [];
+  const distinct = new Map<string, FillEvidence>();
+  for (const entry of [...progress.pending_fills ?? [], ...page_fills]) {
+    const key = JSON.stringify(entry.fact);
+    if (!distinct.has(key)) distinct.set(key, entry);
+  }
+  const evidence = [...distinct.values()];
+  let fill_evidence_truncated = progress.fill_evidence_truncated === true
+    || (history.start_ms > fills_since && progress.pending_fills === undefined);
+  let pending_fills: FillEvidence[] = [];
+  let result;
+  let conflict = false;
+  db.exec("SAVEPOINT testnet_evidence");
+  try {
+    if (progress.reason === "conflict") throw new TestnetEvidenceConflict();
+    result = apply_testnet_observations(db, row, request, observations, evidence, covered_through,
+      legacy_fill_evidence_gap || fill_evidence_truncated, now, delivery);
+    fill_evidence_truncated ||= result.pending_fills_truncated;
+    pending_fills = result.pending_fills;
+    db.exec("RELEASE testnet_evidence");
+  } catch (error) {
+    db.exec("ROLLBACK TO testnet_evidence; RELEASE testnet_evidence");
+    if (!(error instanceof TestnetEvidenceConflict)) throw error;
+    conflict = true;
+    record_testnet_fill_conflict(db, row, evidence, error.order, now);
+    result = { state: "unknown", complete: false, evidence: { orders: [],
+      protection: request.operation_key === "place" && request.orders.length > 1 ? "unknown" : "not_requested" } } as const;
+  }
+  const has_fill_evidence_gap = legacy_fill_evidence_gap || fill_evidence_truncated;
+  const review = conflict || has_fill_evidence_gap || (result.state === "unknown" && row.attempts >= 2);
+  if (review) {
+    const reason = conflict ? "conflict" : "insufficient_evidence";
+    const recorded_review = db.prepare(`SELECT 1 FROM context_records WHERE account_id=? AND session_id=?
+      AND source='hyperliquid:testnet:manual_review' AND scope_json->>'attempt_ref'=? AND content_json->>'reason'=?`)
+      .get(row.account_ref, row.session_ref, row.attempt_ref, reason);
+    if (!recorded_review) record_testnet_evidence(db, row, "observation", "manual_review", { reason }, now);
+    if (row.manual_review_requested_at === null) {
+      enqueue_testnet_notice_if_current(db, delivery, row.attempt_ref, reason, { kind: "manual_review", reason }, now);
+    }
+  }
+  if (result.state === "unknown") {
+    require_testnet_update(db.prepare(`UPDATE order_attempts SET status=CASE WHEN status='running' THEN 'response_lost' ELSE status END,
+      reconciliation_outcome=CASE WHEN status IN ('running','response_lost') THEN 'unknown' ELSE reconciliation_outcome END,
+      manual_review_requested_at=coalesce(manual_review_requested_at,?),revision=revision+1 WHERE id=? AND revision=?`)
+      .run(review ? now : null, row.attempt_ref, row.revision));
+  } else if (row.status === "running" || row.status === "response_lost") {
+    const receipt = record_testnet_evidence(db, row, "receipt", "reconciled", { outcome: result.state }, now);
+    require_testnet_update(db.prepare(`UPDATE order_attempts SET status=?,reconciliation_outcome=?,receipt_record_id=coalesce(receipt_record_id,?),
+      finished_at=?,manual_review_requested_at=coalesce(manual_review_requested_at,?),revision=revision+1 WHERE id=? AND revision=?`)
+      .run(result.state, result.state, receipt, now, review ? now : null, row.attempt_ref, row.revision));
+    db.prepare("UPDATE proposal_items SET status=? WHERE id=? AND status='executing'")
+      .run(result.state === "succeeded" ? "completed" : "failed", row.item_ref);
+  } else {
+    // A settled attempt may still have queued fill history. Version every cursor update.
+    require_testnet_update(db.prepare(`UPDATE order_attempts SET manual_review_requested_at=coalesce(manual_review_requested_at,?),
+      revision=revision+1 WHERE id=? AND revision=?`).run(review ? now : null, row.attempt_ref, row.revision));
+  }
+  const done = result.complete && !has_fill_evidence_gap;
+  const summary = JSON.stringify({ attempt_ref: row.attempt_ref, network: "TESTNET", state: conflict ? "conflict" : result.state,
+    ...result.evidence, history_complete: done });
+  db.prepare("UPDATE proposal_items SET execution_json=? WHERE id=? AND execution_json IS NOT ?")
+    .run(summary, row.item_ref, summary);
+  const delay = result.state === "unknown" ? Math.min(30_000, 500 * 2 ** Math.min(row.attempts, 6)) : 1000;
+  // Commit the cursor and its pending evidence together so a retry sees both or neither.
+  const next_progress: z.infer<typeof reconciliation_progress> = {
+    evidence_version: fill_evidence_version,
+    history: conflict ? history : next_history,
+    saturated_millisecond: saturated_millisecond || undefined,
+    pending_fills: pending_fills.length > 0 || next_history || result.state === "unknown" ? pending_fills : undefined,
+    fill_evidence_truncated: fill_evidence_truncated || undefined,
+    legacy_fill_evidence_gap: legacy_fill_evidence_gap || undefined,
+    reason: conflict ? "conflict" : !fills ? "missing_fill_page" : saturated_millisecond ? "saturated_fill_millisecond" :
+      has_fill_evidence_gap ? "unretained_fill_evidence" : result.state === "unknown" ? "unknown" : undefined,
+  };
+  require_testnet_update(db.prepare(`UPDATE jobs SET status=?,available_at=?,finished_at=?,attempts=?,error_json=? WHERE id=? AND status='queued'`)
+    .run(done ? "succeeded" : "queued", now + delay, done ? now : null, result.state === "unknown" ? row.attempts + 1 : 0,
+      done ? null : JSON.stringify(next_progress), row.job_ref));
+  return undefined;
+}
+
+export const testnet_reconciliation_operations = {
+  get_testnet_reconciliation: define_operation("read", testnet_read_access, get_testnet_reconciliation),
+  apply_testnet_reconciliation: define_operation("write", apply, apply_testnet_reconciliation),
+};

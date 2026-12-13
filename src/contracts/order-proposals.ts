@@ -30,7 +30,7 @@ const method = z.discriminatedUnion("kind", [market,
     execution: z.discriminatedUnion("kind", [market, z.strictObject({ kind: z.literal("limit"), price: positive })]) }),
 ]);
 const protection = z.strictObject({ purpose: z.enum(["take_profit", "stop_loss"]),
-  trigger_price: positive, trigger_basis, quantity });
+  trigger_price: positive, trigger_basis, quantity, limit_price: positive.optional() });
 const account = { account_ref: binding_account.pipe(z.custom<AccountRef>(value => binding_account.safeParse(value).success)),
   binding_ref: uuid_ref<BindingRef>() };
 export const order_intent = z.discriminatedUnion("action", [

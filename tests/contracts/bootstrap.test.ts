@@ -279,6 +279,17 @@ test("role config rejects missing partners and malformed settings with field-onl
   });
 });
 
+test("reconciler ignores Telegram configuration unless Testnet notifications are enabled", () => {
+  const unrelated = { ...core_env, TELEGRAM_ALLOWED_USER_IDS: "invalid", TELEGRAM_API_BASE_URL: "invalid" };
+  for (const flag of [undefined, "false"]) {
+    const source = { ...unrelated, HRAFN_HL_TESTNET_NOTIFY: flag };
+    const child = build_role_env("reconciler", source);
+    assert.ok(!Object.keys(child).some(key => key.startsWith("TELEGRAM_")));
+    assert.deepEqual(parse_role_config("reconciler", source), { kind: "ok", value: { kind: "reconciler", ...child } });
+  }
+  assert.equal(parse_role_config("reconciler", { ...unrelated, HRAFN_HL_TESTNET_NOTIFY: "true" }).kind, "error");
+});
+
 test("independent role processes receive only the allowlisted environment", () => {
   const source = {
     ...full_env, NODE_OPTIONS: "--synthetic-denied-option", UNRELATED_SECRET: "synthetic-unrelated",
@@ -335,8 +346,10 @@ function create_assembled_project_for_tests(
     cpSync(fileURLToPath(new URL(`../../src/adapters/${adapter}/protocol.ts`, import.meta.url)),
       join(project, `src/adapters/${adapter}/protocol.ts`));
   }
-  cpSync(fileURLToPath(new URL("../../src/contracts/ingress-authority.ts", import.meta.url)),
-    join(project, "src/contracts/ingress-authority.ts"));
+  for (const contract of ["ingress-authority", "hl-testnet", "strict-json"]) {
+    cpSync(fileURLToPath(new URL(`../../src/contracts/${contract}.ts`, import.meta.url)),
+      join(project, `src/contracts/${contract}.ts`));
+  }
   copyFileSync(fileURLToPath(new URL("../../package.json", import.meta.url)), join(project, "package.json"));
   symlinkSync(fileURLToPath(new URL("../../node_modules", import.meta.url)), join(project, "node_modules"), "dir");
   cpSync(fileURLToPath(new URL("../../src/bootstrap", import.meta.url)), bootstrap, { recursive: true });

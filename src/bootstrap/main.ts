@@ -14,7 +14,7 @@ const usage = `Usage: pnpm dev --help
 
 Starts core, agent and reconciler in isolated processes. Set API_AUTH_TOKEN to enable the loopback API.
 Agent needs HRAFN_DB_PATH, TOOL_RUNTIME_PORT, TOOL_RUNTIME_TOKEN, ANTHROPIC_API_KEY and LLM_MODEL.
-Reconciler needs HRAFN_DB_PATH, HRAFN_SIM_READ_PORT and HRAFN_SIM_READ_TOKEN.
+Reconciler needs HRAFN_DB_PATH and either HRAFN_HL_TESTNET_READ or the simulator read settings.
 Every selected role must pass preflight before any role starts.
 `;
 

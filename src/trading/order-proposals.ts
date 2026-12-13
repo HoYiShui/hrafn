@@ -2,40 +2,52 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { nonnegative_decimal } from "../adapters/exchanges/hyperliquid/native.js";
 import { order_intent, order_publication, order_receipt, type OrderIntentFields, type OrderReplacement,
   type OrderSelection } from "../contracts/order-proposals.js";
+import { build_testnet_basis, testnet_basis, testnet_job, type TestnetGrant } from "../contracts/hl-testnet.js";
 import { refuse_session_command, type SessionInput } from "../contracts/session.js";
 import { decimal } from "../contracts/facts.js";
 import { parse_timestamp_ms } from "../contracts/parsers.js";
 import { get_text_barrier } from "../runtime/session-text.js";
+import { is_testnet_grant_active, is_testnet_intent_allowed } from "./hl-testnet-grant.js";
 import { has_demo_account } from "./bindings.js";
 import { get_actionable_order_item_refs, get_proposal_view, record_proposal_decision, seal_proposal_view } from "./proposal-views.js";
 import { execution_observation_ref, get_execution_observation } from "./synthetic-execution-facts.js";
 
 export const simulation_payload = JSON.stringify({ simulation: true });
 
-type OrderContext = Pick<SessionInput, "session_ref" | "version_ref" | "now">;
+type OrderContext = Pick<SessionInput, "session_ref" | "version_ref" | "now" | "testnet" | "simulate">;
 type Place = Extract<OrderIntentFields, { action: "place" }>;
 type Quantity = Place["quantity"];
 const cancellation_basis = z.object({ exchange_namespace: z.string(), exchange_order_id: z.string(),
-  quantity: z.string().nullable(), price: z.string().nullable(), status: z.enum(["open", "partially_filled"]) });
+  quantity: z.string().nullable(), price: z.string().nullable(), status: z.enum(["open", "partially_filled"]),
+  filled_quantity: nonnegative_decimal.optional() });
+type CancellationBasis = z.output<typeof cancellation_basis>;
+const cancellable_status = cancellation_basis.shape.status;
 const order_basis = z.object({ item_ref: z.uuid(), generation: z.int().positive(), version_ref: z.uuid(),
   quantities: z.array(z.string()), cancellation: z.union([cancellation_basis, z.string()]).nullable(),
-  account_observation: execution_observation_ref.nullable().optional() });
+  testnet: testnet_basis.optional(), account_observation: execution_observation_ref.nullable().optional() });
 type OrderBasis = z.infer<typeof order_basis>;
-type CurrentBasis = Omit<OrderBasis, "item_ref" | "cancellation" | "account_observation"> & { cancellation: z.infer<typeof cancellation_basis> | null };
-type OrderAvailability = { kind: "actionable"; status?: string } | { kind: "inactive"; status: string };
+type CurrentBasis = Omit<OrderBasis, "item_ref" | "cancellation" | "account_observation"> & { cancellation: CancellationBasis | null };
+type OrderAvailability = { kind: "actionable"; status?: string } | { kind: "approved" }
+  | { kind: "inactive" | "approval_invalidated"; status: string };
 type DisplayItem = { basis: OrderBasis; intent: OrderIntentFields; availability: OrderAvailability };
 const position = z.object({ market: z.string(), side: z.enum(["long", "short"]), quantity: decimal });
 const positions = z.union([z.array(position), z.object({ value: z.array(position), kind: z.literal("known") })]);
 
 function get_order_binding(db: DatabaseSync, input: OrderContext, intent: OrderIntentFields) {
-  if (!has_demo_account(db, intent.account_ref)) return;
-  return db.prepare(`SELECT b.binding_generation generation FROM account_bindings b
+  const grant = input.testnet;
+  const testnet = !input.simulate && grant && is_testnet_intent_allowed(intent, grant)
+    && is_testnet_grant_active(db, grant, input.now) ? build_testnet_basis(grant) : undefined;
+  if (!testnet && (!has_demo_account(db, intent.account_ref)
+    || (intent.action === "place" && intent.protections.some(order => order.limit_price !== undefined)))) return;
+  const binding = db.prepare(`SELECT b.binding_generation generation FROM account_bindings b
     JOIN proposal_items i ON i.id=b.approval_item_id AND i.kind='account_bind' AND i.status='completed'
     JOIN proposal_decisions d ON d.id=i.approval_decision_id AND d.action='approve' AND d.outcome='accepted'
     WHERE b.session_id=? AND b.account_id=? AND b.id=? AND b.status='active' AND b.closed_at IS NULL`)
     .get(input.session_ref, intent.account_ref, intent.binding_ref);
+  return binding && { generation: z.int().positive().parse(binding.generation), testnet };
 }
 
 function get_order_version(db: DatabaseSync, input: OrderContext) {
@@ -69,16 +81,37 @@ function get_quantity_basis(db: DatabaseSync, input: OrderContext, intent: Place
   return `比例 ${quantity.ratio} × ${entry.side === "short" ? "空仓" : "多仓"} ${entry.quantity}（${record_ref} v${revision}，${date.toISOString()}）；${quantity.basis_description}；${quantity.rounding_policy}`;
 }
 
-function build_order_basis(db: DatabaseSync, input: OrderContext, intent: OrderIntentFields): CurrentBasis | null {
+function build_order_basis(db: DatabaseSync, input: OrderContext, intent: OrderIntentFields,
+  terminal_target_basis?: CancellationBasis): CurrentBasis | null {
   const binding = get_order_binding(db, input, intent);
   const version_ref = get_order_version(db, input);
   if (!binding || !version_ref) return null;
   const generation = z.int().positive().parse(binding.generation);
+  const testnet = binding.testnet;
   if (intent.action === "cancel") {
-    const row = db.prepare(`SELECT exchange_namespace,exchange_order_id,quantity,price,status FROM orders
-      WHERE id=? AND account_id=? AND origin_session_id=? AND status IN ('open','partially_filled')`)
-      .get(intent.order_ref, intent.account_ref, input.session_ref);
-    return row ? { generation, version_ref, quantities: [], cancellation: cancellation_basis.parse(row) } : null;
+    const row = db.prepare(`SELECT exchange_namespace,exchange_order_id,quantity,price,status,filled_quantity FROM orders
+      WHERE id=? AND account_id=? AND origin_session_id=? AND (status IN ('open','partially_filled')
+        OR (? AND status IN ('filled','cancelled','rejected')))`)
+      .get(intent.order_ref, intent.account_ref, input.session_ref, terminal_target_basis ? 1 : 0);
+    if (!row) return null;
+    if (testnet && !db.prepare(`SELECT 1 FROM orders o JOIN order_attempts a ON a.id=o.attempt_id
+      WHERE o.id=? AND a.binding_id=? AND a.request_json->>'mode'='hyperliquid_testnet'
+        AND a.request_json->>'market'=? AND json_array_length(a.request_json,'$.orders')=1
+        AND o.attribution_source='submission' AND o.exchange_namespace='perp'`)
+      .get(intent.order_ref, intent.binding_ref, input.testnet?.market ?? null)) return null;
+    const { filled_quantity, ...order } = row;
+    const status = cancellable_status.safeParse(order.status);
+    // A terminal target can only settle an unsent cancel. Check its identity against the approval.
+    const settled = !status.success && terminal_target_basis;
+    const cancellation = settled
+      ? cancellation_basis.parse({ ...order, status: settled.status, ...("filled_quantity" in settled && { filled_quantity: settled.filled_quantity }) })
+      : cancellation_basis.parse(order);
+    if (testnet && !settled) {
+      const fill = nonnegative_decimal.safeParse(filled_quantity);
+      if (!fill.success) return null;
+      cancellation.filled_quantity = fill.data;
+    }
+    return { generation, version_ref, quantities: [], cancellation, testnet };
   }
   if (intent.system_version_ref !== version_ref) return null;
   const quantities = [];
@@ -87,13 +120,13 @@ function build_order_basis(db: DatabaseSync, input: OrderContext, intent: OrderI
     if (basis === undefined) return null;
     quantities.push(basis);
   }
-  return { generation, version_ref, quantities, cancellation: null };
+  return { generation, version_ref, quantities, cancellation: null, testnet };
 }
 
 function build_order_item(db: DatabaseSync, input: OrderContext, intent: OrderIntentFields): DisplayItem | null {
   const basis = build_order_basis(db, input, intent);
   if (!basis) return null;
-  const observation = intent.action === "place" ? get_execution_observation(db, {
+  const observation = intent.action === "place" && !basis.testnet ? get_execution_observation(db, {
     account_ref: intent.account_ref, session_ref: input.session_ref, binding_ref: intent.binding_ref, generation: basis.generation,
   }, { kind: "seal", at: input.now }) : undefined;
   const account_observation = observation?.kind === "observation" ? execution_observation_ref.parse(observation.source) : null;
@@ -101,29 +134,52 @@ function build_order_item(db: DatabaseSync, input: OrderContext, intent: OrderIn
     availability: { kind: "actionable" } };
 }
 
-function render_cancellation_basis(basis: z.infer<typeof cancellation_basis>) {
-  return `${basis.exchange_namespace} 数量 ${basis.quantity ?? "未知"} 价格 ${basis.price ?? "未知"}（${basis.status}）`;
+function render_cancellation_basis(basis: CancellationBasis) {
+  const filled = basis.filled_quantity === undefined ? "" : ` · 累计成交 ${basis.filled_quantity}`;
+  return `${basis.exchange_namespace} 数量 ${basis.quantity ?? "未知"} 价格 ${basis.price ?? "未知"}（${basis.status}）${filled}`;
 }
 
-function has_current_order_basis(db: DatabaseSync, input: OrderContext, item: { intent: OrderIntentFields; basis: OrderBasis }) {
-  const current = build_order_basis(db, input, item.intent);
-  if (!current) return false;
+function has_current_order_basis(db: DatabaseSync, input: OrderContext, item: { intent: OrderIntentFields; basis: OrderBasis },
+  allow_terminal_cancel_target = false) {
   const { generation, version_ref, quantities, cancellation } = item.basis;
+  const terminal_target_basis = allow_terminal_cancel_target && cancellation && typeof cancellation === "object" ? cancellation : undefined;
+  const current = build_order_basis(db, input, item.intent, terminal_target_basis);
+  if (!current) return false;
   const current_cancellation = typeof cancellation === "string" && current.cancellation
     ? render_cancellation_basis(current.cancellation) : current.cancellation;
-  return current.generation === generation && current.version_ref === version_ref
+  return isDeepStrictEqual(current.testnet, item.basis.testnet)
+    && current.generation === generation && current.version_ref === version_ref
     && isDeepStrictEqual(current.quantities, quantities) && isDeepStrictEqual(current_cancellation, cancellation);
 }
 
-function render_order(item: DisplayItem, ordinal: number) {
+const testnet_http_confirmation = "通过 HTTP 提交 record_order_confirmation";
+
+function has_telegram_order_route(db: DatabaseSync, session_ref: string) {
+  return !!db.prepare(`SELECT 1 FROM trading_sessions WHERE id=?
+    AND route_json->>'channel'='telegram' AND route_json->>'$.topic.kind'='topic'`).get(session_ref);
+}
+
+function render_testnet_order_approval(telegram: boolean) {
+  const buttons = telegram
+    ? "若原展示有对应项的确认按钮，可逐项点击。原展示只有一项时，「确认全部」只确认该项。" : "";
+  return `${buttons}${testnet_http_confirmation}，填写当前展示的 view_ref、decision=approve 和所选项的 item_refs。`;
+}
+
+function render_order(item: DisplayItem, ordinal: number, telegram: boolean, grant?: TestnetGrant) {
   const { intent, basis, availability } = item;
   const { generation, version_ref, quantities, item_ref, cancellation } = basis;
-  if (availability.kind === "inactive") {
+  if (availability.kind !== "actionable") {
     const target = intent.action === "place" ? intent.market : `撤单 ${intent.order_ref}`;
-    return `${ordinal}. ${target} · ${availability.status}（项 ${item_ref}）`;
+    if (availability.kind !== "approved") return `${ordinal}. ${target} · ${availability.status}（项 ${item_ref}）`;
+    const reply = `回复本条展示 /choose reject ${ordinal}`;
+    const withdrawal = basis.testnet
+      ? `${telegram ? `在 Telegram ${reply}，或` : ""}${testnet_http_confirmation}（当前 view_ref，decision=reject，item_refs 选本项）`
+      : `回复 /choose reject ${ordinal}`;
+    return `${ordinal}. ${target} · 已批准，尚未发送。撤回可${withdrawal}（项 ${item_ref}）`;
   }
   const status = availability.status ? ` · ${availability.status}` : "";
-  const details = `${intent.account_ref} 第 ${generation} 代 · 绑定 ${intent.binding_ref}\n系统版本 ${version_ref} · 项 ${item_ref}`;
+  const network = basis.testnet && grant ? `Hyperliquid Testnet · 授权 ${grant.grant_ref} · 单项上限 ${grant.max_order_usdc} USDC · 截止 ${new Date(grant.expires_at_ms).toISOString()}\n` : "";
+  const details = `${network}${intent.account_ref} 第 ${generation} 代 · 绑定 ${intent.binding_ref}\n系统版本 ${version_ref} · 项 ${item_ref}`;
   if (intent.action === "cancel") {
     const order = typeof cancellation === "object" && cancellation
       ? `${render_cancellation_basis(cancellation)} · 外部订单 ${cancellation.exchange_order_id}` : cancellation;
@@ -132,16 +188,21 @@ function render_order(item: DisplayItem, ordinal: number) {
   const { method } = intent;
   const execution = method.kind === "market" ? "市价" : method.kind === "limit" ? `限价 ${method.price} ${method.time_in_force}`
     : `触发 ${method.trigger_basis} ${method.trigger_price} → ${method.execution.kind === "market" ? "市价" : `限价 ${method.execution.price}`}`;
-  const protection = intent.protections.map((p, i) => `${p.purpose === "take_profit" ? "止盈" : "止损"} ${p.trigger_basis} ${p.trigger_price} ${quantities[i + 1]}`);
+  const protection = intent.protections.map((p, i) => `${p.purpose === "take_profit" ? "止盈" : "止损"} ${p.trigger_basis} ${p.trigger_price}`
+    + `${p.limit_price ? ` → 限价 ${p.limit_price}` : ""} ${quantities[i + 1]}`);
   return `${ordinal}. ${intent.market} ${intent.side === "buy" ? "买入" : "卖出"}${intent.position_effect === "reduce" ? "减仓" : "增仓"} · ${execution}${status}\n${details}\n数量 ${quantities[0]}\n保护 ${protection.join("；") || "未要求"}\n预期影响 ${intent.account_impact}。实际成交、资金与保证金影响未知。`;
 }
 
-function render_order_view_choices(view_ref: string, ordinals: readonly number[], simulate: boolean) {
+function render_order_view_choices({ view_ref, ordinals, simulate, testnet, telegram }: {
+  view_ref: string; ordinals: readonly number[]; simulate: boolean; testnet: boolean; telegram: boolean;
+}) {
   const view = `展示 ${view_ref}。`;
-  if (!ordinals.length) return `${view}当前没有可操作项。`;
+  if (!ordinals.length) return `${view}当前没有可批准项。`;
+  const choices = `${view}可操作项 ${ordinals.join(",")}。`;
+  if (testnet) return `${choices}确认后将重新核对测试网账户与市场，再尝试提交。${render_testnet_order_approval(telegram)}`;
   const example = ordinals.slice(0, 2).join(",");
   const effect = simulate ? "确认后会核对账户并尝试提交到本机模拟交易所。" : "确认只登记待办。";
-  return `${view}可操作项 ${ordinals.join(",")}。${effect}按项选择时，回复本消息 /choose approve ${example}（按需填写项号）。`;
+  return `${choices}${effect}按项选择时，回复本消息 /choose approve ${example}（按需填写项号）。`;
 }
 
 function publish_order_view(db: DatabaseSync, input: SessionInput, proposal_ref: string, revision: number,
@@ -150,8 +211,10 @@ function publish_order_view(db: DatabaseSync, input: SessionInput, proposal_ref:
   const item_refs = items.map(item => item.basis.item_ref);
   const actionable = items.flatMap((item, index) => item.availability.kind === "actionable" ? [index + 1] : []);
   const actionable_item_refs = items.filter(item => item.availability.kind === "actionable").map(item => item.basis.item_ref);
-  const text = [`订单提案 ${proposal_ref} · 第 ${revision} 版`, ...items.map((item, i) => render_order(item, i + 1)),
-    render_order_view_choices(view_ref, actionable, input.simulate === true)].join("\n\n");
+  const telegram = items.some(item => !!item.basis.testnet) && has_telegram_order_route(db, input.session_ref);
+  const testnet = items.some(item => item.availability.kind === "actionable" && !!item.basis.testnet);
+  const text = [`订单提案 ${proposal_ref} · 第 ${revision} 版`, ...items.map((item, i) => render_order(item, i + 1, telegram, input.testnet)),
+    render_order_view_choices({ view_ref, ordinals: actionable, simulate: input.simulate === true, testnet, telegram })].join("\n\n");
   if (text.length > 4096) return refuse_session_command("display_too_large", "展示超过渠道限制，请分成较小的提案。");
   if (revision === 1) db.prepare("INSERT INTO proposals (id,session_id,status,created_at) VALUES (?,?,'presented',?)")
     .run(proposal_ref, input.session_ref, input.now);
@@ -192,6 +255,49 @@ export function has_applicable_order_approval(db: DatabaseSync, item_ref: string
   return !!view?.simulation && !!item && has_current_order_basis(db, input, item);
 }
 
+export function get_approved_testnet_item(db: DatabaseSync, item_ref: string, grant: TestnetGrant, now: number,
+  options: { allow_terminal_cancel_target?: boolean } = {}) {
+  const row = db.prepare(`SELECT i.session_id session_ref,i.approved_view_id view_ref,s.default_version_id version_ref,
+    i.approval_decision_id decision_ref,j.id job_ref,c.id scope_ref,latest.view_id latest_view_ref
+    FROM proposal_items i JOIN trading_sessions s ON s.id=i.session_id AND s.status='active'
+    JOIN proposal_view_items latest ON latest.item_id=i.id AND latest.view_id=(
+      SELECT id FROM proposal_views WHERE proposal_id=i.proposal_id AND sealed_at IS NOT NULL ORDER BY revision DESC LIMIT 1)
+    JOIN trading_systems t ON t.id=s.system_id AND t.status='active'
+    JOIN conversation_scopes c ON c.session_id=s.id
+    JOIN account_bindings b ON b.id=i.intent_json->>'binding_ref' AND b.account_id=i.account_id AND b.session_id=s.id
+    JOIN proposal_views v ON v.id=i.approved_view_id AND v.proposal_id=i.proposal_id AND v.sealed_at>=b.opened_at
+    JOIN proposal_decisions d ON d.id=i.approval_decision_id AND d.view_id=v.id AND d.action='approve' AND d.outcome='accepted'
+    JOIN proposal_decision_items m ON m.decision_id=d.id AND m.item_id=i.id AND m.view_id=v.id AND m.session_id=s.id
+    JOIN inbox_events e ON e.id=d.input_id AND e.scope_id=c.id AND e.kind='user_callback' AND e.semantic_status='processed'
+      AND e.principal_json=d.principal_json AND e.received_at BETWEEN v.sealed_at AND d.created_at
+    JOIN inbox_events draft ON draft.id=v.calculation_basis_json->>'input_ref' AND draft.scope_id=c.id
+      AND draft.kind='user_message' AND draft.semantic_status='processed' AND draft.seq<e.seq
+    JOIN jobs j ON j.scope_id=c.id AND j.item_id=i.id AND j.kind='submit_order' AND j.dedupe_key='submit_order:'||i.id
+      AND j.status='queued' AND j.payload_json=? AND j.available_at<=? AND j.attempts=0
+    WHERE i.id=? AND i.account_id=? AND i.kind='order' AND i.status='approved' AND i.superseded_by_view_id IS NULL
+      AND d.created_at BETWEEN ? AND ? AND v.sealed_at>=?
+      AND NOT EXISTS (SELECT 1 FROM inbox_events p WHERE p.scope_id=c.id AND p.kind='user_message'
+        AND p.semantic_status IN ('pending','needs_clarification'))
+      AND NOT EXISTS (SELECT 1 FROM order_attempts a WHERE a.item_id=i.id)`)
+    .get(testnet_job, now, item_ref, grant.account_ref, grant.starts_at_ms, now, grant.starts_at_ms);
+  if (!row) return;
+  const { session_ref, version_ref, view_ref, scope_ref, job_ref, decision_ref, latest_view_ref } = z.object({
+    session_ref: z.uuid(), version_ref: z.uuid().nullable(), view_ref: z.uuid(), scope_ref: z.uuid(), job_ref: z.uuid(),
+    decision_ref: z.uuid(), latest_view_ref: z.uuid(),
+  }).parse(row);
+  const input = { session_ref, version_ref, now, testnet: grant };
+  const view = get_order_items(db, input, view_ref);
+  const item = view?.items.find(entry => entry.item_ref === item_ref);
+  if (!view || view.simulation || !view.actionable_item_refs?.includes(item_ref) || !item?.basis.testnet
+    || item.pinned_version_id !== item.basis.version_ref || !has_current_order_basis(db, input, item, options.allow_terminal_cancel_target)) return;
+  if (latest_view_ref !== view_ref) {
+    const latest = get_order_items(db, input, latest_view_ref);
+    const retained = latest?.items.find(entry => entry.item_ref === item_ref);
+    if (!latest || latest.simulation || !retained || !isDeepStrictEqual(retained.basis, item.basis)) return;
+  }
+  return { session_ref, scope_ref, job_ref, view_ref, decision_ref, item };
+}
+
 function get_order_items(db: DatabaseSync, input: Pick<SessionInput, "session_ref">, view_ref: string) {
   const view = get_proposal_view(db, input.session_ref, view_ref);
   if (!view || !view.items.every(item => item.kind === "order")) return null;
@@ -205,11 +311,20 @@ function get_order_items(db: DatabaseSync, input: Pick<SessionInput, "session_re
   }) };
 }
 
-function get_retained_order_availability(db: DatabaseSync, input: SessionInput,
-  item: NonNullable<ReturnType<typeof get_order_items>>["items"][number]): OrderAvailability {
+const invalidated_approval_status = "原批准已失效，须替换后重新批准";
+
+function get_retained_order_availability(db: DatabaseSync, input: SessionInput, view: NonNullable<ReturnType<typeof get_order_items>>,
+  item: typeof view.items[number]): OrderAvailability {
   switch (item.status) {
     case "rejected": return { kind: "inactive", status: "已拒绝" };
-    case "approved": return { kind: "inactive", status: "已批准" };
+    case "approved":
+      if (has_started_submission(db, item.item_ref)) return { kind: "inactive", status: "已进入发送流程" };
+      if (view.simulation !== (input.simulate === true) || !has_current_order_basis(db, input, item)) {
+        return { kind: "approval_invalidated", status: invalidated_approval_status };
+      }
+      return { kind: "approved" };
+    case "superseded": return { kind: "inactive", status: invalidated_approval_status };
+    case "executing": return { kind: "inactive", status: "已进入发送流程" };
     case "completed": return { kind: "inactive", status: "已完成" };
     case "failed": return { kind: "inactive", status: "执行失败" };
     case "deferred":
@@ -223,7 +338,8 @@ function get_retained_order_availability(db: DatabaseSync, input: SessionInput,
 }
 
 function has_started_submission(db: DatabaseSync, item_ref: string) {
-  return !!db.prepare("SELECT 1 FROM order_attempts WHERE item_id=? AND status<>'prepared'").get(item_ref);
+  return !!db.prepare(`SELECT 1 FROM order_attempts WHERE item_id=?
+    AND (sent_at IS NOT NULL OR status IN ('running','response_lost','succeeded'))`).get(item_ref);
 }
 
 export function cancel_order_job(db: DatabaseSync, item_ref: string, now: number) {
@@ -251,7 +367,8 @@ export function replace_order_proposal_items(db: DatabaseSync, input: SessionInp
   }
   const retained = new Set(retained_item_refs);
   const affected = view.items.filter(item => !retained.has(item.item_ref));
-  if (affected.some(item => !["proposed", "deferred", "approved"].includes(item.status) || has_started_submission(db, item.item_ref))) {
+  if (affected.some(item => !["proposed", "deferred", "approved", "superseded"].includes(item.status)
+    || has_started_submission(db, item.item_ref))) {
     return refuse_session_command("item_not_applicable", "已拒绝或进入发送流程的项不能修改。已发订单须另行确认撤单。");
   }
   const groups = replacements.map(group => ({ ...group,
@@ -261,16 +378,18 @@ export function replace_order_proposal_items(db: DatabaseSync, input: SessionInp
   const group_by_first_item = new Map(added.map(group => [view.items.find(item => group.old_item_refs.includes(item.item_ref))?.item_ref,
     group.items]));
   const next = view.items.flatMap<DisplayItem>(item => retained.has(item.item_ref)
-    ? [{ intent: item.intent, basis: item.basis, availability: get_retained_order_availability(db, input, item) }]
+    ? [{ intent: item.intent, basis: item.basis, availability: get_retained_order_availability(db, input, view, item) }]
     : group_by_first_item.get(item.item_ref) ?? []);
   if (next.length === 0 || next.length > 8) return refuse_session_command("invalid_replacement", "新展示须有 1 至 8 项。全部拒绝须明确确认拒绝。");
   const result = publish_order_view(db, input, view.proposal_ref, view.revision + 1, next,
     added.map(group => ({ kind: group.kind, old_item_refs: group.old_item_refs, new_item_refs: group.items.map(i => i.basis.item_ref) })));
   if (result.state !== "presented") return result;
   const view_ref = result.approve.args.view_ref;
-  for (const item of affected) {
-    db.prepare("UPDATE proposal_items SET status='superseded',superseded_by_view_id=? WHERE id=?").run(view_ref, item.item_ref);
-    cancel_order_job(db, item.item_ref, input.now);
+  const superseded = [...affected.filter(item => item.status !== "superseded").map(item => item.item_ref),
+    ...next.filter(item => item.availability.kind === "approval_invalidated").map(item => item.basis.item_ref)];
+  for (const item_ref of superseded) {
+    db.prepare("UPDATE proposal_items SET status='superseded',superseded_by_view_id=? WHERE id=?").run(view_ref, item_ref);
+    cancel_order_job(db, item_ref, input.now);
   }
   update_order_proposal_status(db, view.proposal_ref, view_ref);
   return result;
@@ -287,11 +406,15 @@ export function record_order_confirmation(db: DatabaseSync, input: SessionInput,
   }
   const decision_ref = randomUUID();
   const item_refs = items.map(item => item.item_ref);
+  const testnet = items.some(item => !!item.basis.testnet);
   const barrier = options.refusal ?? get_text_barrier(db, input);
   const refusal = barrier ?? (!view.current ? refuse_session_command("stale_view", "原展示已替换，请从当前展示重新选择。") : undefined)
+    ?? (decision === "approve" && testnet && !db.prepare("SELECT 1 FROM inbox_events WHERE id=? AND scope_id=? AND kind='user_callback'")
+      .get(input.input_ref, input.scope_ref) ? refuse_session_command("invalid_selection",
+      `测试网订单须由用户独立确认，文字不能批准。${render_testnet_order_approval(has_telegram_order_route(db, input.session_ref))}`) : undefined)
     ?? (decision === "approve" && view.simulation !== (input.simulate === true)
       ? refuse_session_command("binding_or_basis_changed", "执行模式已变化，请重新生成展示后确认。") : undefined)
-    ?? (decision === "approve" && items.some(item => item.status === "deferred" && item.approval_decision_id !== null)
+    ?? (decision === "approve" && items.some(item => ["deferred", "superseded"].includes(item.status) && item.approval_decision_id !== null)
       ? refuse_session_command("needs_new_item", "先前批准的待办已取消。若要继续，请生成替换项并从新展示确认。") : undefined)
     ?? (items.some(item => !["proposed", "deferred", "approved"].includes(item.status)
       || (decision === "approve" ? item.approval_decision_id !== null : has_started_submission(db, item.item_ref)))
@@ -301,6 +424,7 @@ export function record_order_confirmation(db: DatabaseSync, input: SessionInput,
       ? refuse_session_command("binding_or_basis_changed", "账户授权、绑定代次、版本或计算依据已变化。") : undefined);
   const state = decision === "approve" ? "approved" : decision === "reject" ? "rejected" : "deferred";
   const approved = view.simulation ? "已批准所选项，等待账户核验和模拟提交。受理及成交以核对结果为准。"
+    : testnet ? "已批准所选项，等待测试网账户与市场核验。受理及成交以核对结果为准。"
     : "已批准所选项并登记待办，尚未发送订单。";
   const text = state === "approved" ? approved
     : state === "rejected" ? "已拒绝所选项。" : "已暂缓所选项。复议时间须另行确认。";
@@ -308,13 +432,14 @@ export function record_order_confirmation(db: DatabaseSync, input: SessionInput,
     view_ref, item_refs, decision_ref, text });
   record_proposal_decision(db, input, selection, view.proposal_ref, item_refs, result, options.request_id);
   if (result.state === "refused") return result;
-  for (const item_ref of item_refs) {
+  for (const { item_ref, basis } of items) {
     if (state === "approved") {
       db.prepare("UPDATE proposal_items SET status='approved',approval_decision_id=?,approved_view_id=? WHERE id=?")
         .run(decision_ref, view_ref, item_ref);
       db.prepare(`INSERT INTO jobs (id,kind,scope_id,item_id,dedupe_key,payload_json,schema_version,status,available_at,max_attempts,created_at)
         VALUES (?,'submit_order',?,?,?,?,1,'queued',?,1,?)`)
-        .run(randomUUID(), input.scope_ref, item_ref, `submit_order:${item_ref}`, input.simulate ? simulation_payload : "{}", input.now, input.now);
+        .run(randomUUID(), input.scope_ref, item_ref, `submit_order:${item_ref}`, basis.testnet ? testnet_job : input.simulate ? simulation_payload : "{}",
+          input.now, input.now);
     } else {
       db.prepare("UPDATE proposal_items SET status=? WHERE id=?").run(state, item_ref);
       cancel_order_job(db, item_ref, input.now);

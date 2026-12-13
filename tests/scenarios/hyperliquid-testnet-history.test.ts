@@ -1,0 +1,510 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test, type TestContext } from "node:test";
+import { computeAddress } from "ethers";
+import { z } from "zod";
+import { reconcile_due_testnet_attempt } from "../../src/bootstrap/testnet-reconciliation.js";
+import { testnet_job } from "../../src/contracts/hl-testnet.js";
+import { candle_interval_ms } from "../../src/contracts/market-watch.js";
+import { session_history_page } from "../../src/contracts/session-history.js";
+import { market_watch_reply, market_watch_source } from "../../src/contracts/watch.js";
+import { get_session_history } from "../../src/context/session.js";
+import type { ItemRef } from "../../src/contracts/protocols.js";
+import { order_confirmation, order_receipt } from "../../src/contracts/order-proposals.js";
+import { connect_database } from "../../src/store/db-client.js";
+import { initialize_connection, run_transaction } from "../../src/store/db-connection.js";
+import { session_operations, type SessionRequest } from "../../src/tool_runtime/session.js";
+import { account_read_operations } from "../../src/trading/account-read.js";
+import type { testnet_reconciliation_operations } from "../../src/trading/hl-testnet-reconciliation.js";
+import { record_testnet_evidence, testnet_request } from "../../src/trading/hl-testnet-records.js";
+import { record_proposal_decision, seal_proposal_view } from "../../src/trading/proposal-views.js";
+import { registration_operations } from "../../src/watch/lifecycle.js";
+import { market_watch_operations } from "../../src/watch/market.js";
+import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { market, native_fill, native_order, shared_oid, wire_json } from "./hyperliquid-replay.js";
+import { silence, start_model_for_tests } from "./watch-model-fixture.js";
+
+const account_address = `0x${"12".repeat(20)}`;
+const cloid = `0x${"34".repeat(16)}`;
+const cap = 2000;
+const stop_loss_cloid = `0x${"78".repeat(16)}`;
+const topic = { channel: "telegram", chat_id: "-100456", topic: { kind: "topic", topic_id: "71" } } as const;
+const telegram_origin = { channel: "telegram", source: "telegram:123", user_id: "456", target: topic, raw: "/start" } as const;
+
+async function create_history_fixture_for_tests(t: TestContext, age_ms = 4000,
+  setup?: { path: string; telegram: boolean; session_created_at?: number }) {
+  const dir = mkdtempSync(join(tmpdir(), "hrafn-tn-history-"));
+  const path = setup?.path ?? join(dir, "synthetic.sqlite");
+  const db = new DatabaseSync(path);
+  await initialize_connection(db, 500);
+  const open = () => connect_database<typeof testnet_reconciliation_operations>(
+    new URL("../../src/bootstrap/reconcile-worker.ts", import.meta.url), path, {});
+  let worker = await open();
+  t.after(async () => { await worker.close(); db.close(); rmSync(dir, { recursive: true, force: true }); });
+  const account_ref = randomUUID();
+  const access = { account_ref, account_address, read_revision: 1 };
+  const configured = { account_ref, exchange: "hyperliquid", network: "TESTNET", external_account_id: account_address };
+  const now = Date.now();
+  const sent_at = now - age_ms;
+  const attempt_ref = randomUUID();
+  const result = z.object({ session_ref: z.uuid(), system_ref: z.uuid(), binding_ref: z.uuid().optional(),
+    version_ref: z.uuid().optional(), watch_ref: z.uuid().optional(),
+    approve: z.object({ kind: z.string(), args: z.unknown() }).optional() });
+  function record_for_tests(operation: object, origin: SessionRequest["origin"] = { channel: "http" }, at = now) {
+    const outcome = session_operations.record_session_command.run(db, { origin, request_id: randomUUID(), now: at, operation });
+    assert.equal(outcome.kind, "receipt");
+    return result.parse(JSON.parse(outcome.json).result);
+  }
+  const { session_ref, item_ref, scope_ref } = run_transaction(db, "write", 1, undefined, () => {
+    account_read_operations.confirm_read_authorization.run(db, { account_ref, configured, now,
+      confirmation: { action: "grant", confirmed: true, expected_revision: 0 } });
+    const { session_ref, system_ref } = record_for_tests({ kind: "create", args: { name: "Synthetic fill history" } },
+      setup?.telegram ? telegram_origin : undefined, setup?.session_created_at);
+    const command = (value: object) => record_for_tests({ kind: "command", session_ref, command: value });
+    const pending = command({ kind: "account_bind", account_ref });
+    assert.ok(pending.approve);
+    const binding_ref = z.uuid().parse(command(pending.approve).binding_ref);
+    const scope_ref = z.uuid().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
+    const proposal_ref = randomUUID();
+    const view_ref = randomUUID();
+    const decision_ref = randomUUID();
+    const item_ref = z.custom<ItemRef>(value => z.uuid().safeParse(value).success).parse(randomUUID());
+    const selection = order_confirmation.parse({ kind: "record_order_confirmation", args: { view_ref, decision: "approve", item_refs: [item_ref] } });
+    function input_for_tests(kind: "user_message" | "user_callback", payload: object) {
+      const input_ref = randomUUID();
+      const row = db.prepare(`INSERT INTO inbox_events (id,scope_id,source,source_event_id,kind,seq,payload_json,principal_json,
+        schema_version,received_at,semantic_status,processed_at,processing_json) VALUES (?,?,'synthetic',?,?,
+        (SELECT coalesce(max(seq),0)+1 FROM inbox_events WHERE scope_id=?),?,'{"kind":"user","id":"synthetic"}',1,?,'processed',?,'{}')
+        RETURNING seq`).get(input_ref, scope_ref, input_ref, kind, scope_ref, JSON.stringify(payload), now, now);
+      return { input_ref, seq: z.int().parse(row?.seq), now, channel: "http" as const, session_ref, system_ref, scope_ref, version_ref: null };
+    }
+    db.prepare("INSERT INTO proposals (id,session_id,status,created_at) VALUES (?,?,'presented',?)").run(proposal_ref, session_ref, now);
+    db.prepare(`INSERT INTO proposal_items (id,proposal_id,session_id,system_id,account_id,kind,intent_json,schema_version,status,created_at)
+      VALUES (?,?,?,?,?,'order','{}',1,'proposed',?)`).run(item_ref, proposal_ref, session_ref, system_ref, account_ref, now);
+    seal_proposal_view(db, input_for_tests("user_message", {}), proposal_ref, view_ref, 1, {}, [item_ref], {}, []);
+    const approval = input_for_tests("user_callback", selection);
+    record_proposal_decision(db, approval, selection.args, proposal_ref, [item_ref], order_receipt.parse({
+      state: "approved", decision_ref, proposal_ref, view_ref, item_refs: [item_ref], text: "Synthetic" }));
+    db.prepare("UPDATE proposal_items SET status='executing',approval_decision_id=?,approved_view_id=? WHERE id=?")
+      .run(decision_ref, view_ref, item_ref);
+    const calculation = record_testnet_evidence(db, { attempt_ref, account_ref, session_ref, binding_ref }, "calculation", "synthetic", {}, now);
+    const request = testnet_request.parse({ mode: "hyperliquid_testnet", operation_key: "place", market,
+      scope: { exchange: configured.exchange, network: "testnet", external_account_id: account_address, account_id: account_ref },
+      client_order_id: cloid, signer_address: `0x${"56".repeat(20)}`, grant: { grant_ref: randomUUID(), fingerprint: "0".repeat(64) },
+      read_revision: 1, nonce: sent_at, expires_at_ms: now, notional_usdc: "1900", action_hash: "0".repeat(64),
+      orders: [{ role: "parent", cloid, quantity: "1", price: "1900", side: "buy", reduce_only: false },
+        ...(setup?.telegram ? [{ role: "stop_loss", cloid: stop_loss_cloid, quantity: "1", price: "1700", side: "sell",
+          reduce_only: true, trigger_price: "1750" }] : [])] });
+    db.prepare(`INSERT INTO order_attempts (id,item_id,account_id,session_id,binding_id,client_order_id,operation_key,request_json,
+      calculation_record_id,status,schema_version,created_at,sent_at) VALUES (?,?,?,?,?,?,'place',?,?,'running',1,?,?)`)
+      .run(attempt_ref, item_ref, account_ref, session_ref, binding_ref, cloid, JSON.stringify(request), calculation, sent_at, sent_at);
+    db.prepare(`INSERT INTO jobs (id,kind,scope_id,item_id,attempt_id,dedupe_key,payload_json,schema_version,status,available_at,max_attempts,created_at)
+      VALUES (?,'reconcile_order',?,?,?,?,?,1,'queued',?,1,?)`).run(randomUUID(), scope_ref, item_ref, attempt_ref,
+        `reconcile_order:${attempt_ref}`, testnet_job, now, now);
+    return { session_ref, item_ref, scope_ref };
+  });
+  return { db, sent_at, session_ref, item_ref, scope_ref, account_ref, access,
+    record_market_close_for_tests(close: number) {
+      run_transaction(db, "write", 1, undefined, () => {
+        const registered_at = close - 1000;
+        const command = (value: object) => record_for_tests({ kind: "command", session_ref, command: value }, undefined, registered_at);
+        const version = command({ kind: "system_version", content: { trading_logic: "Observe the close",
+          entry_exit_conditions: "Synthetic", position_management: "Synthetic" } });
+        assert.ok(version.approve);
+        const system_version_ref = z.uuid().parse(command(version.approve).version_ref);
+        const trigger = { kind: "candle_close", instrument: "BTC", interval: "1h" } as const;
+        const { watch_ref } = command({ kind: "register_watch", args: { kind: "create", draft: { kind: "observation",
+          system_version_ref, scope: { kind: "session", session_ref }, purpose: "Review the BTC close", trigger } } });
+        const pending = registration_operations.list_pending_watches.run(db, undefined).find(watch => watch.watch_ref === watch_ref);
+        assert.ok(pending);
+        assert.ok(registration_operations.record_registration.run(db, { ...pending, now: registered_at, market_watch: true }));
+        const tickets = market_watch_operations.list_due_market_watches.run(db, { slot: close });
+        assert.deepEqual(tickets.map(ticket => ticket.watch_ref), [watch_ref]);
+        const checked_at_ms = close + 11_000;
+        market_watch_operations.record_market_watch_samples.run(db, { slot: close, checked_at_ms, tickets,
+          readings: [{ query: { ...trigger, as_of_ms: close }, sample: { status: "current", kind: "candles", venue: "hyperliquid",
+            network: "MAINNET", instrument: "BTC", instrument_type: "perpetual", basis: "perpetual_trade_ohlcv", interval: "1h",
+            as_of_ms: close, observed_at_ms: checked_at_ms, source_time_ms: close, requested_count: 1, missing_count: 0,
+            forming_excluded: false, candles: [{ open_time_ms: close - candle_interval_ms["1h"], close_time_ms: close,
+              open: "100", high: "102", low: "99", close: "101", volume: "2" }] } }] });
+      });
+    },
+    revoke() {
+      account_read_operations.confirm_read_authorization.run(db, { account_ref, now: Date.now(),
+        confirmation: { action: "revoke", confirmed: true, expected_revision: 1 } });
+    },
+    async restart() { await worker.close(); worker = await open(); },
+    async reconcile(notify_telegram = false) {
+      db.prepare("UPDATE jobs SET available_at=0 WHERE kind='reconcile_order' AND status='queued'").run();
+      return reconcile_due_testnet_attempt(worker, access, AbortSignal.timeout(6000), notify_telegram);
+    },
+    summary() {
+      return z.object({ state: z.string(), history_complete: z.boolean() }).parse(JSON.parse(z.string().parse(
+        db.prepare("SELECT execution_json FROM proposal_items WHERE id=?").get(item_ref)?.execution_json)));
+    },
+  };
+}
+
+const fill_query = z.object({ startTime: z.int(), endTime: z.int().optional(), aggregateByTime: z.literal(false) });
+type FillQuery = z.output<typeof fill_query>;
+async function start_info_for_tests(t: TestContext, response: (query: FillQuery) => object[] | undefined,
+  order: (lookup: string) => object) {
+  const queries: FillQuery[] = [];
+  const errors: unknown[] = [];
+  const server = createServer(async (req, res) => {
+    try {
+      assert.equal(req.method, "POST");
+      assert.equal(req.url, "/info");
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const query = z.object({ type: z.string(), user: z.literal(account_address) }).passthrough()
+        .parse(JSON.parse(Buffer.concat(chunks).toString()));
+      if (query.type === "orderStatus") {
+        const oid = z.enum([cloid, stop_loss_cloid]).parse(query.oid);
+        res.end(wire_json(order(oid)));
+      } else {
+        assert.equal(query.type, "userFillsByTime");
+        const range = fill_query.parse(query);
+        queries.push(range);
+        const fills = response(range);
+        if (fills === undefined) res.writeHead(503).end();
+        else res.end(wire_json(fills));
+      }
+    } catch (error) {
+      errors.push(error);
+      res.writeHead(500).end();
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const url = `http://127.0.0.1:${address.port}`;
+  const fetch_local = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    if (typeof input === "string" && input.startsWith("http://127.0.0.1:")) return fetch_local(input, init);
+    assert.equal(input, "https://api.hyperliquid-testnet.xyz/info");
+    return fetch_local(`${url}/info`, init);
+  });
+  t.after(() => { server.closeAllConnections(); server.close(); assert.deepEqual(errors, []); });
+  return { queries, url };
+}
+
+test("Testnet fills beyond an account-wide page restore the verified total after restart", async t => {
+  const fixture = await create_history_fixture_for_tests(t);
+  const first = fixture.sent_at - 2000;
+  const last = first + 1000;
+  const left = native_fill({ time: first, sz: "0.25", tid: 11 });
+  const same_ms = native_fill({ time: first, sz: "0.25", tid: 12 });
+  const right = native_fill({ time: last, sz: "0.5", tid: 13 });
+  const fills = [left, same_ms, right];
+  const account_fills = [left, same_ms, ...Array.from({ length: cap - 3 }, (_, tid) =>
+    native_fill({ coin: "BTC", time: first + 1 + tid % 500, tid, oid: 5 })),
+    native_fill({ coin: "BTC", time: first, tid: 11 }), left, right];
+  const { queries } = await start_info_for_tests(t, ({ startTime, endTime }) => account_fills
+    .filter(fill => Number(fill.time) >= startTime && Number(fill.time) <= (endTime ?? Infinity)).slice(0, cap).reverse(), () => ({
+    status: "order", order: { status: "filled", statusTimestamp: last,
+      order: native_order({ timestamp: first, sz: "0", cloid }) },
+  }));
+  assert.equal(await fixture.reconcile(), true);
+  assert.equal(fixture.summary().history_complete, false);
+  await fixture.restart();
+  for (let i = 0; i < 20 && !fixture.summary().history_complete; i++) await fixture.reconcile();
+  const recorded = fixture.db.prepare(`SELECT f.exchange_fill_id,f.quantity,f.origin_session_id,f.attribution_source,
+    o.exchange_order_id,r.source FROM fills f JOIN orders o ON o.id=f.order_id JOIN context_records r ON r.id=f.observation_id
+    ORDER BY f.exchange_fill_id`).all().map(row => Object.values(row));
+  assert.deepEqual(recorded, fills.map((fill, index) => [`${market}:${fill.time}:${fill.tid}`, index < 2 ? "0.25" : "0.5",
+    fixture.session_ref, "submission", String(shared_oid), "hyperliquid:testnet:rest_fills"]));
+  assert.equal(fixture.summary().history_complete, true);
+  assert.equal(fixture.db.prepare("SELECT status FROM jobs WHERE kind='reconcile_order'").get()?.status, "succeeded");
+  assert.ok(queries.every(query => query.endTime !== undefined && query.endTime >= query.startTime));
+  assert.equal(queries[0]?.startTime, first);
+  assert.equal(queries[1]?.startTime, first);
+  assert.ok((queries[1]?.endTime ?? Infinity) < (queries[0]?.endTime ?? 0));
+  assert.ok(queries.some((query, index) => query.startTime === (queries[index - 1]?.endTime ?? Infinity) + 1));
+});
+
+const day_ms = 86_400_000;
+
+test("Testnet retries the exact missing page after restart even when saved fills already match the order", async t => {
+  const fixture = await create_history_fixture_for_tests(t, day_ms + 4000);
+  const first = fixture.sent_at - 2000;
+  const boundary = first + day_ms - 1;
+  const fill = native_fill({ time: boundary, sz: "1" });
+  let unavailable = true;
+  const { queries } = await start_info_for_tests(t, query => query.startTime === first ? [fill] : unavailable ? undefined : [], () => ({
+    status: "order", order: { status: "filled", statusTimestamp: boundary,
+      order: native_order({ timestamp: first, sz: "0", cloid }) },
+  }));
+  await fixture.reconcile();
+  assert.equal(fixture.db.prepare("SELECT quantity FROM fills").get()?.quantity, "1");
+  assert.equal(fixture.summary().history_complete, false);
+  await fixture.reconcile();
+  assert.equal(fixture.summary().history_complete, false);
+  assert.equal(fixture.db.prepare("SELECT status FROM jobs WHERE kind='reconcile_order'").get()?.status, "queued");
+  assert.equal(queries.length, 2);
+  assert.equal(queries[0]?.endTime, boundary);
+  assert.equal(queries[1]?.startTime, boundary + 1);
+  await fixture.restart();
+  unavailable = false;
+  await fixture.reconcile();
+  assert.equal(queries.length, 3);
+  assert.deepEqual(queries[1], queries[2]);
+  assert.equal(fixture.summary().history_complete, true);
+});
+
+test("Testnet keeps an uncovered millisecond pending while retaining later fills", async t => {
+  const fixture = await create_history_fixture_for_tests(t);
+  const first = fixture.sent_at - 2000;
+  const last = first + 2;
+  const crowded = Array.from({ length: cap }, (_, tid) => native_fill({ coin: "BTC", time: first, tid, oid: 5 }));
+  const later = native_fill({ time: last, sz: "1" });
+  let retain_crowded = true;
+  const { queries } = await start_info_for_tests(t, ({ startTime, endTime }) => {
+    const eligible = retain_crowded && startTime <= first ? crowded : [];
+    return startTime <= last && last <= (endTime ?? Infinity) ? [...eligible, later].slice(0, cap) : eligible;
+  }, () => ({ status: "order", order: { status: "filled", statusTimestamp: last,
+    order: native_order({ timestamp: first, sz: "0", cloid }) } }));
+  for (let i = 0; i < 20 && !fixture.db.prepare("SELECT 1 FROM fills").get(); i++) await fixture.reconcile();
+  assert.ok(queries.some(query => query.startTime === first && query.endTime === first));
+  assert.equal(fixture.db.prepare("SELECT quantity FROM fills").get()?.quantity, "1");
+  assert.equal(fixture.summary().history_complete, false);
+  await fixture.restart();
+  retain_crowded = false;
+  await fixture.reconcile();
+  assert.equal(fixture.summary().history_complete, false);
+  assert.equal(fixture.db.prepare("SELECT json_extract(error_json,'$.reason') reason FROM jobs WHERE kind='reconcile_order'").get()?.reason,
+    "saturated_fill_millisecond");
+});
+
+test("Testnet makes reconciled fills and margin cancellations available in Session history", async t => {
+  const fixture = await create_history_fixture_for_tests(t);
+  const at = fixture.sent_at;
+  await start_info_for_tests(t, () => [native_fill({ time: at, sz: "0.25" })], () => ({ status: "order", order: {
+    status: "marginCanceled", statusTimestamp: at, order: native_order({ timestamp: at, sz: "0.75", cloid }),
+  } }));
+  await fixture.reconcile();
+  assert.equal(fixture.db.prepare("SELECT quantity FROM fills").get()?.quantity, "0.25");
+  assert.equal(fixture.db.prepare("SELECT status FROM orders").get()?.status, "cancelled");
+  const notifications = () => get_session_history.run(fixture.db, fixture.session_ref)?.execution_notifications;
+  assert.deepEqual(notifications()?.map(notice => notice.kind).sort(), ["account_anomaly", "fill"]);
+  await fixture.restart();
+  await fixture.reconcile();
+  assert.equal(notifications()?.length, 2);
+});
+
+test("A silent market Watch preserves Testnet notifications to the original Topic across restarts", { timeout: 25_000 }, async t => {
+  const app = await create_core_fixture_for_tests(t);
+  const hour = candle_interval_ms["1h"];
+  const close = Math.floor((Date.now() - 11_000) / hour) * hour;
+  const fixture = await create_history_fixture_for_tests(t, 4000,
+    { path: app.db, telegram: true, session_created_at: close - 2000 });
+  const at = fixture.sent_at;
+  const rows = [native_fill({ time: at, sz: "0.25" })];
+  let confirmed = false;
+  const { url, queries } = await start_info_for_tests(t, () => rows, lookup => {
+    if (lookup === stop_loss_cloid) {
+      return confirmed ? { status: "order", order: { status: "reduceOnlyRejected", statusTimestamp: at + 10,
+        order: native_order({ timestamp: at, oid: 42, cloid: lookup, side: "A", limitPx: "1700", sz: "1",
+          triggerPx: "1750", isTrigger: true, reduceOnly: true }) } } : { status: "unknownOid" };
+    }
+    return { status: "order", order: { status: confirmed ? "marginCanceled" : "open", statusTimestamp: at + 10,
+      order: native_order({ timestamp: at, sz: confirmed ? "0.625" : "0.75", cloid }) } };
+  });
+  const deliveries: string[] = [];
+  const errors: unknown[] = [];
+  let core_online = false;
+  const bot = `123:${"s".repeat(35)}`;
+  const telegram = createServer(async (req, res) => {
+    try {
+      assert.equal(req.method, "POST");
+      if (core_online && req.url === `/bot${bot}/getUpdates`) {
+        req.resume();
+        res.end('{"ok":true,"result":[]}');
+        return;
+      }
+      assert.equal(req.url, `/bot${bot}/sendMessage`);
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const { text } = z.strictObject({ chat_id: z.literal(topic.chat_id), message_thread_id: z.literal(71), text: z.string() })
+        .parse(JSON.parse(Buffer.concat(chunks).toString()));
+      if (text.startsWith("Hyperliquid Testnet")) deliveries.push(text);
+      else assert.ok(core_online && text.startsWith("已建立 Synthetic fill history"));
+      assert.ok(!text.includes(account_address) && !text.includes(cloid) && !text.includes(String(shared_oid)));
+      if (text.includes("0.125")) { res.destroy(); return; }
+      res.end(JSON.stringify({ ok: true, result: { message_id: deliveries.length + 100, chat: { id: Number(topic.chat_id) }, message_thread_id: 71 } }));
+    } catch (error) {
+      errors.push(error);
+      res.writeHead(500).end();
+    }
+  });
+  telegram.listen(0, "127.0.0.1");
+  await once(telegram, "listening");
+  const address = telegram.address();
+  assert.ok(address && typeof address === "object");
+  t.after(() => { telegram.closeAllConnections(); telegram.close(); assert.deepEqual(errors, []); });
+  const entry = "tests/scenarios/hyperliquid-testnet-process.ts";
+  const env = { HRAFN_DB_PATH: app.db, HL_TESTNET_FIXTURE_URL: url, TSX_DISABLE_CACHE: "1",
+    HRAFN_HL_TESTNET_READ: JSON.stringify(fixture.access), TELEGRAM_BOT_TOKEN: bot,
+    TELEGRAM_ALLOWED_USER_IDS: telegram_origin.user_id, TELEGRAM_ALLOWED_CHAT_IDS: topic.chat_id,
+    TELEGRAM_API_BASE_URL: `http://127.0.0.1:${address.port}` };
+  async function start_for_tests(notify?: "true", user: string = telegram_origin.user_id) {
+    const process = run_entry_for_tests(entry, ["--roles=reconciler"],
+      { ...env, HRAFN_HL_TESTNET_NOTIFY: notify, TELEGRAM_ALLOWED_USER_IDS: user });
+    t.after(async () => { process.child.kill("SIGTERM"); await process.finished; });
+    await wait_for_for_tests(() => process.stdout.includes('"kind":"reconciler_ready"'));
+    return async () => {
+      process.child.kill("SIGTERM");
+      const stopped = await process.finished;
+      assert.equal(stopped.status, 0, stopped.stderr);
+    };
+  }
+  const history = () => get_session_history.run(fixture.db, fixture.session_ref)?.execution_notifications ?? [];
+  const notices = () => history().map(({ kind, delivery }) => [kind, delivery]);
+  let stop = await start_for_tests();
+  await wait_for_for_tests(() => notices().length === 1);
+  assert.deepEqual(notices(), [["fill", "cancelled"]]);
+  assert.deepEqual(deliveries, []);
+  await stop();
+
+  confirmed = true;
+  rows.push(native_fill({ time: at + 1, tid: 2, sz: "0.125" }));
+  assert.equal(await fixture.reconcile(true), true);
+  assert.deepEqual(notices().slice(1).sort(), [["account_anomaly", "queued"], ["fill", "queued"], ["protection_failed", "queued"]]);
+  const queued = history();
+
+  fixture.record_market_close_for_tests(close);
+  const { db, scope_ref } = fixture;
+  const watch = db.prepare(`SELECT id,semantic_status FROM inbox_events WHERE scope_id=? AND source=? AND source_event_id=? AND kind='watch'`)
+    .get(scope_ref, market_watch_source, `${fixture.session_ref}:${close}`);
+  assert.equal(watch?.semantic_status, "pending");
+  const watch_input = z.uuid().parse(watch?.id);
+  const llm = await start_model_for_tests(t);
+  const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  core_online = true;
+  const watch_core = await app.start({ ...env, ...tools }, entry);
+  const agent = run_entry_for_tests(entry, ["--roles=agent"], { ...tools, ...llm.env, HRAFN_DB_PATH: app.db,
+    HL_TESTNET_FIXTURE_URL: url, TSX_DISABLE_CACHE: "1" });
+  t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
+  const step = await llm.next(0);
+  const model_input = z.object({ inputs: z.array(z.object({ kind: z.string(), active: z.boolean(),
+    event: z.object({ kind: z.string() }) })) });
+  const request = model_input.parse(JSON.parse(z.string().parse(step.body.messages[0]?.content)));
+  assert.deepEqual(request.inputs.filter(input => input.active), [{ kind: "watch", active: true, event: { kind: "market_observation" } }]);
+  step.send([silence]);
+  const disposition = () => db.prepare(`SELECT e.semantic_status, e.processing_json->>'$.outcome.kind' outcome,
+    e.processing_json->>'$.outcome.reason' reason, e.processing_json->>'$.message_ref' message_ref,
+    c.tool_name, c.status FROM inbox_events e JOIN tool_calls c ON c.input_id=e.id AND c.id=e.processing_json->>'$.tool_call_ref'
+    WHERE e.id=?`).get(watch_input);
+  await wait_for_for_tests(() => disposition()?.status === "succeeded");
+  const saved_disposition = { semantic_status: "processed", outcome: "no_reply", reason: "no_action_required", message_ref: null,
+    tool_name: "record_input_processing", status: "succeeded" };
+  assert.deepEqual({ ...disposition() }, saved_disposition);
+  const watch_replies = () => db.prepare("SELECT id FROM outbox_messages WHERE scope_id=? AND dedupe_key GLOB ?")
+    .all(scope_ref, `${market_watch_reply}*`);
+  assert.deepEqual(watch_replies(), []);
+  assert.deepEqual(get_session_history.run(db, fixture.session_ref)?.follow_up, []);
+  assert.deepEqual(history(), queued);
+  assert.deepEqual(deliveries, []);
+  agent.child.kill("SIGTERM");
+  const stopped_agent = await agent.finished;
+  assert.equal(stopped_agent.status, 0, stopped_agent.stderr);
+  watch_core.child.kill("SIGTERM");
+  const stopped_watch_core = await watch_core.finished;
+  assert.equal(stopped_watch_core.status, 0, stopped_watch_core.stderr);
+  core_online = false;
+
+  stop = await start_for_tests("true");
+  await wait_for_for_tests(() => notices().length === 4 && notices().every(([, status]) => status !== "queued" && status !== "sending"));
+  assert.deepEqual(notices().slice(1).sort(), [["account_anomaly", "sent"], ["fill", "response_lost"], ["protection_failed", "sent"]]);
+  assert.deepEqual(deliveries.slice().sort(), history().slice(1).map(notice => notice.text).sort());
+  assert.ok(deliveries.some(text => /已核实一笔成交。数量 0\.125/u.test(text)));
+  assert.ok(deliveries.some(text => /保证金原因取消。最终累计成交量未知/u.test(text)));
+  assert.ok(deliveries.some(text => /已确认拒绝止损子单。保护覆盖量未知/u.test(text)));
+  await stop();
+
+  const delivered = history();
+  const queried = queries.length;
+  const next_reconciliation = () => z.int().parse(db.prepare("SELECT available_at FROM jobs WHERE kind='reconcile_order'").get()?.available_at);
+  const scheduled = next_reconciliation();
+  stop = await start_for_tests("true");
+  await wait_for_for_tests(() => queries.length > queried && next_reconciliation() > scheduled);
+  await stop();
+  assert.equal(deliveries.length, 3);
+  assert.deepEqual(history(), delivered);
+  assert.deepEqual({ ...disposition() }, saved_disposition);
+  assert.deepEqual(watch_replies(), []);
+
+  const signing_key = `0x${"0".repeat(63)}1`;
+  core_online = true;
+  rows.push(native_fill({ time: at + 2, tid: 3, sz: "0.05" }));
+  const core = await app.start({ ...env, HRAFN_HL_TESTNET_EXECUTE: "true", HRAFN_HL_TESTNET_NOTIFY: "true",
+    HRAFN_HL_TESTNET_SIGNING_KEY: signing_key, HRAFN_HL_TESTNET_GRANT: JSON.stringify({ ...fixture.access,
+      grant_ref: randomUUID(), signer_address: computeAddress(signing_key).toLowerCase(), starts_at_ms: at,
+      expires_at_ms: at + 60_000, market, max_order_usdc: "100", max_total_usdc: "100", max_actions: 1, allow_cancel: false }) }, entry);
+  await wait_for_for_tests(() => notices().length === 5 && notices().at(-1)?.[1] === "sent");
+  assert.equal(deliveries.length, 4);
+  const api = await app.api(`/v1/sessions/${fixture.session_ref}?limit=100`);
+  assert.equal(api.status, 200);
+  assert.deepEqual(session_history_page.parse(await api.json()).execution_notifications, history());
+  const cli = await app.cli(["session", fixture.session_ref]);
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.deepEqual(session_history_page.pick({ execution_notifications: true }).parse(JSON.parse(cli.stdout)).execution_notifications, history());
+  core.child.kill("SIGTERM");
+  assert.equal((await core.finished).status, 0);
+  core_online = false;
+
+  rows.push(native_fill({ time: at + 3, tid: 4, sz: "0.01" }));
+  await fixture.reconcile(true);
+  assert.deepEqual(notices().at(-1), ["fill", "queued"]);
+  stop = await start_for_tests("true", "457");
+  await wait_for_for_tests(() => notices().at(-1)?.[1] === "cancelled");
+  await stop();
+  assert.equal(deliveries.length, 4);
+
+  rows.push(native_fill({ time: at + 4, tid: 5, sz: "0.01" }));
+  await fixture.reconcile(true);
+  assert.deepEqual(notices().at(-1), ["fill", "queued"]);
+  fixture.revoke();
+  stop = await start_for_tests("true");
+  await wait_for_for_tests(() => fixture.db.prepare(`SELECT status FROM outbox_messages WHERE dedupe_key GLOB 'testnet:notice:*'
+    ORDER BY rowid DESC LIMIT 1`).get()?.status === "cancelled");
+  await stop();
+  assert.deepEqual(history(), []);
+  assert.equal(deliveries.length, 4);
+  assert.equal(fixture.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+});
+
+test("Testnet preserves cancellation fills and a conflicting identity across restarts", async t => {
+  const fixture = await create_history_fixture_for_tests(t);
+  const at = fixture.sent_at;
+  const fill = native_fill({ time: at, sz: "0.25" });
+  let rows = [fill];
+  await start_info_for_tests(t, () => rows, () => ({ status: "order", order: { status: "canceled", statusTimestamp: at,
+    order: native_order({ timestamp: at, sz: "0.75", cloid }) } }));
+  await fixture.reconcile();
+  assert.equal(fixture.summary().history_complete, false);
+  assert.deepEqual({ ...fixture.db.prepare("SELECT status,filled_quantity FROM orders").get() },
+    { status: "cancelled", filled_quantity: null });
+  assert.equal(fixture.db.prepare("SELECT quantity FROM fills").get()?.quantity, "0.25");
+  await fixture.restart();
+  rows = [native_fill({ time: at, sz: "0.25", oid: 42 })];
+  await fixture.reconcile();
+  assert.deepEqual(fixture.summary(), { state: "conflict", history_complete: false });
+  await fixture.restart();
+  rows = [fill];
+  await fixture.reconcile();
+  assert.deepEqual(fixture.summary(), { state: "conflict", history_complete: false });
+  assert.deepEqual(fixture.db.prepare("SELECT quantity FROM fills").all().map(row => row.quantity), ["0.25"]);
+  assert.equal(fixture.db.prepare(`SELECT count(*) n FROM context_records WHERE source='hyperliquid:testnet:manual_review'
+    AND content_json->>'reason'='conflict'`).get()?.n, 1);
+  const notices = get_session_history.run(fixture.db, fixture.session_ref)?.execution_notifications;
+  assert.deepEqual(notices?.map(notice => notice.kind), ["fill", "manual_review"]);
+  assert.match(notices?.[1]?.text ?? "", /核对证据冲突，执行结果未知/u);
+});

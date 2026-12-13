@@ -5,12 +5,14 @@ import { telegram_target } from "../adapters/telegram/protocol.js";
 import { get_recap_command_receipt, read_episode_recap } from "../context/active-recap.js";
 import { is_session_reply_current } from "../context/conversation.js";
 import { is_position_review_current, position_review_prefix } from "../context/position-review.js";
+import { testnet_read_access } from "../contracts/hl-testnet.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
 import { failed_session_input, failed_session_input_ref } from "../runtime/session-queue.js";
 import { get_failed_text_notice, model_pause_notice } from "../runtime/session-text.js";
 import { define_operation } from "../store/db-operation.js";
 import { market_watch_reply } from "../contracts/watch.js";
 import { applicable, build_watch_list, current_follow_up, current_market_watch } from "../watch/lifecycle.js";
+import { is_testnet_notice_current, testnet_notice_prefix } from "../trading/hl-testnet-notices.js";
 import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
 
 export const outbox_operation = z.enum(["send", "pin", "edit", "unpin"]);
@@ -154,9 +156,19 @@ const pin_needs_verification = `pending.operation='pin' AND pending.status='resp
 const deliverable_cleanup = `(cleanup.status='queued' OR (cleanup.status='response_lost' AND cleanup.attempts<3))
   AND EXISTS (${confirmed_health_pin} AND pin.managed_send_id=cleanup.managed_send_id)`;
 
+const outbox_scan = z.union([instant, z.object({ now: instant, account_ref: z.uuid() })])
+  .transform(args => typeof args === "number" ? { now: args, account_ref: undefined } : args);
+const outbox_claim_args = z.object({ owner: id, now: instant, account_ref: z.uuid().optional() });
+const outbox_partition = `CASE WHEN $account_pattern IS NULL THEN dedupe_key NOT GLOB '${testnet_notice_prefix}*'
+  ELSE dedupe_key GLOB $account_pattern END`;
+
+function get_outbox_account_pattern(account_ref?: string) {
+  return account_ref ? `${testnet_notice_prefix}${account_ref}:*` : null;
+}
+
 const next_outbox_message = `SELECT pending.id,
     CASE WHEN ${pin_needs_verification} THEN 'verify_pin' ELSE 'deliver' END AS mode
-  FROM outbox_messages pending WHERE pending.next_attempt_at<=$now AND (pending.status='queued'
+  FROM outbox_messages pending WHERE (${outbox_partition}) AND pending.next_attempt_at<=$now AND (pending.status='queued'
     OR (${pin_needs_verification} AND NOT EXISTS (SELECT 1 FROM outbox_messages cleanup
       WHERE cleanup.managed_send_id=pending.managed_send_id AND cleanup.operation='unpin' AND ${completed_health_unpin}))
     OR (pending.operation='unpin' AND pending.status='response_lost' AND pending.attempts<3))
@@ -231,7 +243,8 @@ export function has_sent_topic_reminder(db: DatabaseSync, args: {
   return matches.length === 1;
 }
 
-const claim_authorization = z.object({ id, owner: id, claim_generation: revision, source: id, users: z.array(id) });
+const claim_authorization = z.object({ id, owner: id, claim_generation: revision, source: id, users: z.array(id),
+  testnet_access: testnet_read_access.optional() });
 const recap_prefix = "recap:";
 const topic_notice = z.object({ session_ref: z.uuid(), scope_ref: z.uuid(), system_ref: z.uuid(), version_ref: z.uuid().nullable(),
   user_id: id, content_json: z.string() });
@@ -387,21 +400,27 @@ function is_order_message_current(db: DatabaseSync, claim: z.infer<typeof claim_
 }
 
 export const outbox_operations = {
-  has_due_outbox_message: define_operation("read", instant, (db, now) =>
-    db.prepare(next_outbox_message).get({ now }) !== undefined || db.prepare(next_failed_telegram_input).get() !== undefined),
-  recover_outbox: define_operation("write", instant, (db, now) => {
+  has_due_outbox_message: define_operation("read", outbox_scan, (db, { now, account_ref }) => {
+    return db.prepare(next_outbox_message).get({ now, account_pattern: get_outbox_account_pattern(account_ref) }) !== undefined
+      || (account_ref === undefined && db.prepare(next_failed_telegram_input).get() !== undefined);
+  }),
+  recover_outbox: define_operation("write", outbox_scan, (db, { now, account_ref }) => {
     db.prepare(`UPDATE outbox_messages SET status='response_lost', lease_owner=NULL, lease_expires_at=NULL,
       delivery_result_json='{"kind":"response_lost"}',
-      next_attempt_at=CASE WHEN operation='pin' THEN max(next_attempt_at,?) ELSE next_attempt_at END
-      WHERE status='sending'`).run(now + 1000);
-    refresh_health_outbox(db, now);
-    reopen_legacy_pin_conflict(db, now);
+      next_attempt_at=CASE WHEN operation='pin' THEN max(next_attempt_at,$pin_retry) ELSE next_attempt_at END
+      WHERE status='sending' AND (${outbox_partition})`).run({ pin_retry: now + 1000,
+      account_pattern: get_outbox_account_pattern(account_ref) });
+    if (account_ref === undefined) {
+      refresh_health_outbox(db, now);
+      reopen_legacy_pin_conflict(db, now);
+    }
     return null;
   }),
-  claim_outbox_message: define_operation("write", z.object({ owner: id, now: instant }), (db, { owner, now }) => {
+  claim_outbox_message: define_operation("write", outbox_claim_args, (db, { owner, now, account_ref }) => {
     const due = db.prepare(next_outbox_message);
-    let next = due.get({ now });
-    if (!next && enqueue_failed_telegram_notice_if_needed(db, now)) next = due.get({ now });
+    const scan = { now, account_pattern: get_outbox_account_pattern(account_ref) };
+    let next = due.get(scan);
+    if (!next && account_ref === undefined && enqueue_failed_telegram_notice_if_needed(db, now)) next = due.get(scan);
     if (!next) return null;
     const candidate = outbox_candidate.parse(next);
     const row = db.prepare(`UPDATE outbox_messages SET status='sending', attempts=attempts+1, claim_generation=claim_generation+1,
@@ -418,6 +437,8 @@ export const outbox_operations = {
           AND h.target_snapshot_json=m.target_snapshot_json))`).get(claim.id, claim.owner, claim.claim_generation);
     if (!message) return false;
     const key = z.string().parse(message.dedupe_key);
+    if (key.startsWith(testnet_notice_prefix)) return is_testnet_notice_current(db, claim);
+    if (claim.testnet_access) return false;
     if (key.startsWith(position_review_prefix) || key.startsWith(recap_prefix)) return is_topic_notice_current(db, claim, key);
     if (message.scope_kind !== "session") {
       if (key.startsWith(telegram_failed)) return is_general_model_pause_current(db, claim, key.slice(telegram_failed.length));

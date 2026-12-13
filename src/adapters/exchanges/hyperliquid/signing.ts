@@ -58,12 +58,16 @@ function encode_msgpack_action(value: MsgpackValue): Buffer {
     ...fields.flatMap(([key, field]) => [encode_msgpack_action(key), encode_msgpack_action(field)])]);
 }
 
+export function get_latest_signing_nonce(args: { expires_after: number; now_ms: number }) {
+  return Math.min(args.now_ms + max_nonce_ahead_ms, args.expires_after - 1);
+}
+
 export function validate_signing_window(args: { nonce: number; expires_after: number; now_ms: number }): void {
   const nonce = timestamp_ms.parse(args.nonce);
   const expiry = timestamp_ms.parse(args.expires_after);
   const now = timestamp_ms.parse(args.now_ms);
-  if (nonce < now - max_nonce_age_ms || nonce > now + max_nonce_ahead_ms || expiry <= now || expiry <= nonce ||
-      expiry - nonce > max_action_lifetime_ms) throw new Error("Hyperliquid signing window is invalid or expired");
+  if (nonce < now - max_nonce_age_ms || nonce > get_latest_signing_nonce({ now_ms: now, expires_after: expiry })
+    || expiry <= now || expiry - nonce > max_action_lifetime_ms) throw new Error("Hyperliquid signing window is invalid or expired");
 }
 
 export function encode_signing_input(args: {

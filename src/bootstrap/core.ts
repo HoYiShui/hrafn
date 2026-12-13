@@ -34,7 +34,13 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
     const simulation = port && send_token ? { sender: create_simulator_sender({ port, token: send_token }),
       fault: config.HRAFN_SIM_FAULT ?? "normal", ...(fills && { fill_quantities: simulator_fill_quantities.parse(fills.split(",")) }) } : undefined;
     const market = create_hyperliquid_market(config.HRAFN_MARKET === "hyperliquid");
-    await using sessions = await start_session_runtime(path, sources, simulation, market);
+    const grant = config.HRAFN_HL_TESTNET_GRANT;
+    const signing_key = config.HRAFN_HL_TESTNET_SIGNING_KEY;
+    const notify_testnet = config.HRAFN_HL_TESTNET_NOTIFY === "true";
+    const testnet = config.HRAFN_HL_TESTNET_EXECUTE === "true" && grant && signing_key
+      ? { grant, notify_telegram: notify_testnet, send: (await import("../adapters/exchanges/hyperliquid/testnet-sender.js"))
+        .create_testnet_sender(signing_key, grant.signer_address) } : undefined;
+    await using sessions = await start_session_runtime(path, sources, simulation, market, testnet);
     const db = await open_database(path, { busy_timeout_ms: 1000, max_attempts: 1 });
     try {
       if (shutdown.signal.aborted) return;
@@ -51,6 +57,9 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
         } }, shutdown.signal);
       }
       await db.execute("recover_outbox", Date.now(), shutdown.signal);
+      const testnet_access = testnet && { account_ref: testnet.grant.account_ref, account_address: testnet.grant.account_address,
+        read_revision: testnet.grant.read_revision };
+      if (testnet_access) await db.execute("recover_outbox", { now: Date.now(), account_ref: testnet_access.account_ref }, shutdown.signal);
       const poll_status: TelegramPollStatus = { connected: false, last_poll_at: null };
       const api = config.api;
       const stop_http = api.kind === "enabled"
@@ -70,10 +79,12 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
             sessions.sample_books(shutdown.signal), sessions.sample_market_watches(shutdown.signal), sessions.run_episodes(shutdown.signal),
             sessions.run_recaps(shutdown.signal, build_recap));
           if (simulation) tasks.push(sessions.run_submissions(shutdown.signal));
+          if (testnet) tasks.push(sessions.run_testnet(shutdown.signal));
           if (client && telegram) {
             const proposal_sends = create_telegram_proposal_sends();
             tasks.push(poll_telegram(db, client, telegram, poll_status, sessions, shutdown.signal, proposal_sends),
-              run_outbox(db, client, telegram, shutdown.signal, proposal_sends));
+              run_outbox(db, client, telegram, shutdown.signal, { proposal_sends }));
+            if (notify_testnet && testnet_access) tasks.push(run_outbox(db, client, telegram, shutdown.signal, { testnet_access }));
           }
           process.stdout.write(`${JSON.stringify({ kind: "core_ready", api_enabled: !!stop_http })}\n`);
           await Promise.race([once(shutdown.signal, "abort"), ...tasks]);

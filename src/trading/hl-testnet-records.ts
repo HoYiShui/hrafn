@@ -1,0 +1,38 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
+import { nonnegative_decimal, positive_decimal } from "../adapters/exchanges/hyperliquid/native.js";
+import { account_scope, address, cloid, market, native_id } from "../adapters/exchanges/hyperliquid/scope.js";
+import { testnet_basis } from "../contracts/hl-testnet.js";
+
+export const testnet_scope = account_scope.unwrap().extend({ network: z.literal("testnet") });
+export const testnet_order_identity = z.object({ role: z.enum(["parent", "take_profit", "stop_loss"]), cloid,
+  quantity: positive_decimal, price: positive_decimal, side: z.enum(["buy", "sell"]), reduce_only: z.boolean(),
+  trigger_price: positive_decimal.optional() });
+export type TestnetOrderIdentity = z.output<typeof testnet_order_identity>;
+export const testnet_cancel_target = z.object({ order_ref: z.uuid(), oid: native_id, identity: testnet_order_identity });
+const request = z.object({ mode: z.literal("hyperliquid_testnet"), scope: testnet_scope, market, client_order_id: cloid,
+  signer_address: address, grant: testnet_basis, read_revision: z.int().positive(), nonce: z.int().nonnegative(),
+  expires_at_ms: z.int().positive(), notional_usdc: nonnegative_decimal, action_hash: z.string().regex(/^[0-9a-f]{64}$/u) });
+export const testnet_request = z.discriminatedUnion("operation_key", [
+  request.extend({ operation_key: z.literal("place"), orders: z.array(testnet_order_identity).min(1).max(3)
+    .refine(orders => orders[0]?.role === "parent" && orders.every(order => (order.role === "parent") === !order.trigger_price)
+      && new Set(orders.map(order => order.role)).size === orders.length && new Set(orders.map(order => order.cloid)).size === orders.length) }),
+  request.extend({ operation_key: z.literal("cancel"), target: testnet_cancel_target }),
+]);
+export type TestnetRequest = z.output<typeof testnet_request>;
+
+export type TestnetAttemptScope = { attempt_ref: string; account_ref: string; session_ref: string; binding_ref: string };
+export function record_testnet_evidence(db: DatabaseSync, scope: TestnetAttemptScope, kind: "receipt" | "observation" | "calculation",
+  source: string, content: object, now: number, observed_at = now) {
+  const id = randomUUID();
+  db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,revision,content_json,
+    observed_at,schema_version,created_at) VALUES (?,?,?,?,?,?,1,?,?,1,?)`).run(id, kind, scope.session_ref, scope.account_ref,
+    JSON.stringify({ attempt_ref: scope.attempt_ref, binding_ref: scope.binding_ref }), `hyperliquid:testnet:${source}`,
+    JSON.stringify(content), observed_at, now);
+  return id;
+}
+
+export function require_testnet_update({ changes }: { changes: number | bigint }) {
+  if (Number(changes) !== 1) throw new Error("Testnet execution state changed");
+}

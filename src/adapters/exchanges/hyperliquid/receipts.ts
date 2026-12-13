@@ -15,8 +15,8 @@ const order_status = z.union([
 const cancel_status = z.union([z.literal("success"), z.strictObject({ error: z.string().min(1) })]);
 
 type ReportedOrderState =
-  | { kind: "resting"; exchange_order_id: string }
-  | { kind: "execution_summary"; exchange_order_id: string; total_quantity: string; average_price: string }
+  | { kind: "resting"; exchange_order_id: string; echoed_cloid?: string }
+  | { kind: "execution_summary"; exchange_order_id: string; total_quantity: string; average_price: string; echoed_cloid?: string }
   | { kind: "waiting_for_fill" | "waiting_for_trigger" }
   | { kind: "rejected"; error: string }
   | { kind: "unknown" };
@@ -30,20 +30,18 @@ type ExchangeReceipt =
 
 type Reply = { kind: "timeout" | "connection_lost" } | { kind: "response"; status: number; text: string };
 
-function parse_order_report(value: unknown, client_order_id: string): ReportedOrderState {
+function parse_order_report(value: unknown, requested_cloids: ReadonlySet<string>): ReportedOrderState {
   const result = order_status.safeParse(value);
   if (!result.success) return { kind: "unknown" };
   const status = result.data;
   if (status === "waitingForFill") return { kind: "waiting_for_fill" };
   if (status === "waitingForTrigger") return { kind: "waiting_for_trigger" };
   if ("error" in status) return { kind: "rejected", error: status.error };
-  if ("resting" in status) {
-    if (status.resting.cloid && status.resting.cloid !== client_order_id) return { kind: "unknown" };
-    return { kind: "resting", exchange_order_id: status.resting.oid };
-  }
-  if (status.filled.cloid && status.filled.cloid !== client_order_id) return { kind: "unknown" };
-  return { kind: "execution_summary", exchange_order_id: status.filled.oid,
-    total_quantity: status.filled.totalSz, average_price: status.filled.avgPx };
+  const { oid, cloid: echoed_cloid } = "resting" in status ? status.resting : status.filled;
+  if (echoed_cloid && !requested_cloids.has(echoed_cloid)) return { kind: "unknown" };
+  const identity = { exchange_order_id: oid, ...(echoed_cloid && { echoed_cloid }) };
+  if ("resting" in status) return { kind: "resting", ...identity };
+  return { kind: "execution_summary", ...identity, total_quantity: status.filled.totalSz, average_price: status.filled.avgPx };
 }
 
 function unresolved(reason: Extract<ExchangeReceipt, { kind: "unresolved" }>["reason"]): ExchangeReceipt {
@@ -60,8 +58,9 @@ export function parse_submission_receipt(args: { prepared: PreparedAction; origi
     const { statuses } = response.data;
     if (prepared.kind === "place" && response.type === "order" && statuses.length === prepared.orders.length) {
       // Status array slots are reports only. Reconciliation resolves the requested cloids independently.
+      const requested_cloids = new Set(prepared.orders.map(({ wire }) => wire.c));
       const reports = prepared.orders.map(({ role, wire }, index) => ({ role, client_order_id: wire.c,
-        state: parse_order_report(statuses[index], wire.c) }));
+        state: parse_order_report(statuses[index], requested_cloids) }));
       return { kind: "order_reports", reports, next_action: "reconcile_only" };
     }
     if (prepared.kind === "cancel" && prepared.action.type === "cancel" && response.type === "cancel" && statuses.length === 1) {
