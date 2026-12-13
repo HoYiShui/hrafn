@@ -48,7 +48,8 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const { session_ref, scope_ref } = claim.scope;
   const inputs = visible.map(ref => ({ ...get_session_input(db, scope_ref, ref), active: ref === active }));
   const context = build_session_context(db, session_ref, scope_ref, active);
-  const messages: MessageParam[] = [{ role: "user", content: JSON.stringify({ inputs, context, basis: get_session_basis(db, session_ref) }) }];
+  const basis = get_session_basis(db, session_ref, active);
+  const messages: MessageParam[] = [{ role: "user", content: JSON.stringify({ inputs, context, basis }) }];
   const previous = db.prepare(`SELECT m.id,m.request_json,m.response_json,s.tool_call_refs_json FROM model_calls m
     JOIN agent_steps s ON s.id=m.step_id JOIN checkpoints c ON c.id=m.input_checkpoint_id
     WHERE s.run_id=? AND s.status='succeeded' AND m.status='succeeded'

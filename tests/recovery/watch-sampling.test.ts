@@ -230,7 +230,7 @@ function prepare_watch_cancellations_for_tests(t: TestContext, prior?: (typeof p
       expected_revision: watch.revision, reason } };
   }
   const states = () => listed.map(({ watch_ref }) => ({ ...app.db.prepare("SELECT status,revision FROM watches WHERE id=?").get(watch_ref) }));
-  return { ...app, owner: claim, read, input_ref, list_input_ref, second_ref, memory, derived, cancel: cancel_for_tests, states };
+  return { ...app, owner: claim, read, input_ref, list_input_ref, second_ref, evidence, memory, derived, cancel: cancel_for_tests, states };
 }
 
 for (const reclaim of [false, true]) {
@@ -267,9 +267,11 @@ for (const reclaim of [false, true]) {
 
 function read_watch_request_for_tests(request_json: string) {
   const { messages } = z.object({ messages: z.array(z.object({ content: z.unknown() })) }).parse(JSON.parse(request_json));
-  const { context } = z.object({ context: watch_list.extend({ records: z.array(context_source), history: z.array(z.object({ input_ref: z.uuid(), reply: z.string().nullable() })) }) })
-    .parse(JSON.parse(z.string().parse(messages[0]?.content)));
-  return { messages, context };
+  const { context, basis } = z.object({
+    context: watch_list.extend({ records: z.array(context_source), history: z.array(z.object({ input_ref: z.uuid(), reply: z.string().nullable() })) }),
+    basis: z.object({ evidence_ref: z.uuid().nullable() }),
+  }).parse(JSON.parse(z.string().parse(messages[0]?.content)));
+  return { messages, context, basis };
 }
 
 for (const prior of prior_reads) for (const reclaim of [false, true]) {
@@ -304,7 +306,8 @@ for (const prior of prior_reads) for (const reclaim of [false, true]) {
     assert.equal(batch.complete(owner), "completed");
 
     const finish = app.reply(owner, text("Both observations were cancelled."));
-    const { messages, context } = read_watch_request_for_tests(finish.request_json);
+    const { messages, context, basis } = read_watch_request_for_tests(finish.request_json);
+    assert.equal(basis.evidence_ref, app.evidence?.record_ref ?? null);
     assert.deepEqual(context.history, [{ input_ref: app.list_input_ref, reply: null }]);
     assert.deepEqual(context.watches.map(({ status, revision }) => ({ status, revision })), app.states());
     const results = z.array(z.object({ type: z.literal("tool_result"), tool_use_id: z.string(), content: z.string() }))
@@ -321,11 +324,15 @@ for (const prior of prior_reads) for (const reclaim of [false, true]) {
   });
 }
 
-for (const prior of [undefined, "reply", "memory"] as const) {
+for (const prior of [undefined, ...prior_reads]) {
   const origin = prior ? ` from a prior ${prior}` : "";
   test(`Session Watch batch${origin} still rejects a fresh call after an external list change`, t => {
     const app = prepare_watch_cancellations_for_tests(t, prior);
     const batch = app.batch(app.owner, [app.cancel(0, "first-cancel"), app.cancel(1, "second-cancel")]);
+    const initial = read_watch_request_for_tests(batch.request_json);
+    assert.equal(initial.basis.evidence_ref, app.derived?.record_ref ?? app.evidence?.record_ref ?? null);
+    if (app.memory) assert.ok(batch.request_json.includes(app.memory.record_ref));
+    if (prior === "search_context") assert.match(batch.request_json, /find-watch-memory/u);
     batch.register(0);
     assert.equal(batch.commit(0).outcome.kind, "accepted");
     batch.register(1);
@@ -333,13 +340,28 @@ for (const prior of [undefined, "reply", "memory"] as const) {
     assert.deepEqual(batch.commit(1).outcome, { kind: "rejected", reason: "item_not_applicable" });
     assert.deepEqual(app.states(), [{ status: "cancelled", revision: 3 }, { status: "active", revision: 2 }]);
     assert.equal(batch.complete(), "completed");
+    const saved_records = () => app.db.prepare("SELECT * FROM context_records ORDER BY rowid").all();
+    const saved_links = () => app.db.prepare("SELECT * FROM context_links ORDER BY source_record_id, target_record_id, relation").all();
+    const original = { records: saved_records(), links: saved_links() };
     const next = app.reply(app.owner, text("The list changed."));
-    assert.doesNotMatch(next.request_json, /first-cancel|second-cancel|watch-list|Both observations are active|Both Watch observations were found active/u);
+    const { context, basis } = read_watch_request_for_tests(next.request_json);
+    assert.doesNotMatch(next.request_json, /first-cancel|second-cancel|watch-list|find-watch-memory|Both observations are active|Both Watch observations were found active/u);
+    if (app.memory) assert.ok(!next.request_json.includes(app.memory.record_ref));
+    if (app.derived) assert.ok(!context.records.some(record => record.record_ref === app.derived?.record_ref));
+    assert.equal(basis.evidence_ref, app.evidence?.record_ref ?? null, "the new basis must use the latest readable evidence");
+    if (app.derived) assert.ok(!next.request_json.includes(app.derived.record_ref));
+    assert.equal(next.commit().outcome.kind, "accepted");
+    assert.equal(next.complete(), "completed");
+    assert.deepEqual({ records: saved_records(), links: saved_links() }, original);
+    assert.ok(app.db.prepare("SELECT 1 FROM model_calls WHERE request_json=?").get(batch.request_json));
   });
 
   test(`Session Watch batch${origin} refuses remaining cancellation and receipts after Telegram access is revoked`, t => {
     const app = prepare_watch_cancellations_for_tests(t, prior);
     const batch = app.batch(app.owner, [app.cancel(0, "first-cancel"), app.cancel(1, "second-cancel")]);
+    if (app.memory) assert.ok(batch.request_json.includes(app.memory.record_ref));
+    if (app.derived) assert.ok(batch.request_json.includes(app.derived.record_ref));
+    if (prior === "search_context") assert.match(batch.request_json, /find-watch-memory/u);
     batch.register(0);
     assert.equal(batch.commit(0).outcome.kind, "accepted");
     batch.register(1);
@@ -349,9 +371,48 @@ for (const prior of [undefined, "reply", "memory"] as const) {
     assert.deepEqual(revoked.receipts, []);
     assert.equal(app.access(owner).allowed, false);
     assert.throws(() => batch.commit(1, owner), /revoked/i);
+    const count_calls = () => app.db.prepare("SELECT count(*) AS count FROM model_calls").get()?.count;
+    const before = count_calls();
+    assert.ok(["idle", "blocked"].includes(app.prepare(owner).kind));
+    assert.equal(count_calls(), before);
     assert.deepEqual(app.states(), [{ status: "cancelled", revision: 3 }, { status: "active", revision: 2 }]);
   });
 }
+
+test("Session evidence basis excludes same-batch evidence and rejects a draft after a new evidence command", t => {
+  const app = setup_sampling_for_tests(t);
+  const input_ref = app.send("Review the current observation");
+  const owner = app.claim();
+  const unknown = { kind: "unknown", reason: "not supplied" };
+  const content = { claim: "The closing price was reported higher", sources: [{ kind: "current_input" }],
+    event_time: unknown, published_time: unknown, acquired_time: unknown,
+    market: { kind: "not_applicable", reason: "no quote" },
+    verification: { kind: "unverified", limitations: "single report" }, assessments: [], dependents: [] };
+  const batch = app.batch(owner, [
+    { type: "tool_use", id: "save-evidence", name: "record_evidence", input: { kind: "evidence", content } },
+    list,
+  ]);
+  assert.equal(read_watch_request_for_tests(batch.request_json).basis.evidence_ref, null);
+  batch.register(0);
+  const saved = batch.commit(0).outcome;
+  assert.equal(saved.kind, "accepted");
+  batch.register(1);
+  assert.equal(batch.commit(1).outcome.kind, "accepted");
+  assert.equal(batch.complete(), "completed");
+
+  const draft = app.reply(owner, text("The first observation was reviewed."));
+  assert.equal(read_watch_request_for_tests(draft.request_json).basis.evidence_ref, context_source.parse(saved.value).record_ref);
+  const fresh = app.post({ kind: "record_evidence", args: { kind: "evidence", content: { ...content, claim: "A later report arrived" } } }, Date.now(), true);
+  assert.equal(fresh.state, "recorded");
+  assert.deepEqual(draft.commit().outcome, { kind: "rejected", reason: "item_not_applicable" });
+  assert.equal(draft.complete(), "completed");
+
+  const next = app.reply(owner, text("The later report is still unverified."));
+  assert.equal(read_watch_request_for_tests(next.request_json).basis.evidence_ref, context_source.parse(fresh).record_ref);
+  assert.equal(next.commit().outcome.kind, "accepted");
+  assert.equal(next.complete(), "completed");
+  assert.equal(app.result(input_ref)?.text, "The later report is still unverified.");
+});
 
 for (const change of ["external list change", "Telegram revocation"]) {
   test(`Session Watch reply based on a Memory is withheld after ${change}`, t => {

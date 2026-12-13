@@ -138,6 +138,7 @@ test("Session replay rejects a saved read receipt with evidence from another use
   const claim = app.claim();
   const step = app.prepare(claim);
   assert.equal(step.kind, "model");
+  assert.ok(!step.model.request_json.includes(ref.record_ref));
   const call = app.accept_tool(claim, step.model_call_ref, { type: "tool_use", id: "read", name: "build_session_context", input: {} });
   assert.equal(app.access(claim).receipts[0]?.outcome.kind, "accepted");
   const record = get_readable_record(app.db, app.session_ref, ref, app.send(alice));
@@ -225,6 +226,16 @@ test("Session keeps an explicit user's correction chain readable during regenera
     current: is_model_session_context_current(app.db, app.session_ref, active, model_request_for_tests(regenerated)),
   }, { before: [first.record_ref], first_correction: [second.record_ref], later_correction: [third.record_ref],
     follow_up: [third.record_ref], other_user: [], stale: false, current: true });
+
+  const claim = app.claim();
+  const step = app.prepare(claim);
+  assert.equal(step.kind, "model");
+  const { messages } = z.object({ messages: z.tuple([z.object({ content: z.string() })]).rest(z.unknown()) })
+    .parse(JSON.parse(step.model.request_json));
+  const { basis } = z.object({ basis: z.object({ evidence_ref: z.uuid() }) }).parse(JSON.parse(messages[0].content));
+  assert.equal(basis.evidence_ref, third.record_ref);
+  app.accept_tool(claim, step.model_call_ref, { type: "tool_use", id: "read-correction", name: "build_session_context",
+    input: { source: third } });
 });
 
 test("Session keeps rejecting invalid sources alongside an explicit correction chain", t => {

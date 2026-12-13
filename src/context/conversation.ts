@@ -236,12 +236,22 @@ export function is_session_reply_current(db: DatabaseSync, input_ref: string) {
   return !row || is_model_session_context_current(db, row.session_id, input_ref, row.request_json);
 }
 
-export function get_session_basis(db: DatabaseSync, session: string, model_call?: string) {
-  return db.prepare(`SELECT s.default_version_id version_ref, (SELECT r.id FROM context_records r
-    WHERE r.session_id=s.id AND r.account_id IS NULL AND r.kind IN ('evidence','correction')
+export function get_session_basis(db: DatabaseSync, session: string, active: string,
+  call?: { model_call_ref: string; include_watch_cancellations: boolean }) {
+  const version = db.prepare("SELECT default_version_id version_ref FROM trading_sessions WHERE id=?").get(session);
+  if (!version) return;
+  const candidates = db.prepare(`SELECT r.id record_ref FROM context_records r
+    WHERE r.session_id=? AND r.account_id IS NULL AND r.kind IN ('evidence','correction')
+    AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)
     AND NOT EXISTS (SELECT 1 FROM tool_calls t WHERE t.model_call_id=? AND t.tool_name='record_evidence'
       AND t.status='succeeded' AND json_extract(t.result_json,'$.record_ref')=r.id)
-    ORDER BY r.rowid DESC LIMIT 1) evidence_ref FROM trading_sessions s WHERE s.id=?`).get(model_call ?? null, session);
+    ORDER BY r.rowid DESC`);
+  const batch = call?.include_watch_cancellations ? { input_ref: active, model_call_ref: call.model_call_ref } : undefined;
+  for (const row of candidates.iterate(session, call?.model_call_ref ?? null)) {
+    const ref = z.uuid().parse(row.record_ref);
+    if (is_model_record_readable(db, session, ref, active, batch)) return { ...version, evidence_ref: ref };
+  }
+  return { ...version, evidence_ref: null };
 }
 
 export function build_session_context(db: DatabaseSync, session: string, scope: string, active: string) {

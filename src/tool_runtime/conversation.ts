@@ -276,10 +276,11 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
       json_extract(e.payload_json,'$.text') text FROM model_calls m JOIN inbox_events e ON e.id=? WHERE m.id=?`)
       .get(host.input_ref, host.model_call_ref);
     const snapshot = JSON.parse(z.string().parse(row?.snapshot));
-    const current = get_session_basis(db, host.scope.session_ref, host.model_call_ref);
-    const stale = !isDeepStrictEqual({ ...current }, snapshot.basis)
+    const include_watch_cancellations = tool_name === "cancel_watch";
+    const current = get_session_basis(db, host.scope.session_ref, host.input_ref, { model_call_ref, include_watch_cancellations });
+    const stale = !isDeepStrictEqual(current, snapshot.basis)
       || !is_model_session_context_current(db, host.scope.session_ref, host.input_ref, z.string().parse(row?.request_json),
-        tool_name === "cancel_watch" ? model_call_ref : undefined);
+        include_watch_cancellations ? model_call_ref : undefined);
     const approval_blocked = tool_name === "record_order_confirmation" && is_fact_attribution_input(row?.text);
     const value = !completion_blocked && !stale && !approval_blocked && row?.semantic_status === "pending"
       ? tool_name === "get_proposal_view" || tool_name === "create_proposal" || tool_name === "replace_proposal_items"
