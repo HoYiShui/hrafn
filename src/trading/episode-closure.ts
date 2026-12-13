@@ -191,17 +191,20 @@ export function get_closure(db: DatabaseSync, episode: Episode, now: number, bef
   if (!parts) return;
   const last = parts.fills.at(-1)!;
   const first = parts.fills.reduce((a, b) => a.sent_at <= b.sent_at ? a : b);
-  const binding = db.prepare(`SELECT account_id FROM account_bindings WHERE id=? AND session_id=? AND binding_generation=?`)
-    .get(episode.binding_ref, episode.session_id, episode.generation);
+  const binding = db.prepare(`SELECT account_id,opened_at,closed_at FROM account_bindings
+    WHERE id=? AND session_id=? AND binding_generation=?`).get(episode.binding_ref, episode.session_id, episode.generation);
   if (typeof binding?.account_id !== "string" || !has_demo_account(db, binding.account_id)) return;
   const snapshots = db.prepare(`SELECT r.id,r.revision,r.observed_at,r.created_at,r.content_json,
     json_type(r.scope_json,'$.simulator') simulator FROM context_records r
-    WHERE r.session_id=? AND r.kind='observation' AND r.account_id=? AND r.source='synthetic'
-      AND r.created_at>=(SELECT created_at FROM context_records WHERE id=?)
-      AND json_extract(r.scope_json,'$.binding_ref')=? AND json_extract(r.scope_json,'$.generation')=?
+    WHERE r.session_id=:session AND r.kind='observation' AND r.account_id=:account_id AND r.source='synthetic'
+      AND r.observed_at>=:opened_at AND (:closed_at IS NULL OR r.observed_at<:closed_at)
+      AND r.created_at>=(SELECT created_at FROM context_records WHERE id=:basis)
+      AND r.scope_json->>'binding_ref'=:binding AND r.scope_json->>'generation'=:generation
+      AND (r.scope_json->>'binding_generation' IS NULL OR r.scope_json->>'binding_generation'=:generation)
+      AND r.scope_json->>'read_grant_revision' IS NULL
       AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)
-    ORDER BY r.created_at,r.rowid`).iterate(episode.session_id, binding.account_id, first.basis_ref,
-      episode.binding_ref, episode.generation);
+    ORDER BY r.created_at,r.rowid`).iterate({ ...binding, session: episode.session_id, basis: first.basis_ref,
+      binding: episode.binding_ref, generation: episode.generation });
   let baseline: Account | undefined;
   let previous_at = 0;
   const previous = new Map<string, Amount>();

@@ -39,6 +39,7 @@ function get_fill_change(db: DatabaseSync, fill_ref: string, now: number): Chang
     }
   }
   if (row.fill_episode && row.fill_episode !== current?.id) return;
+  if (current && (current.binding_ref !== row.binding_ref || current.generation !== row.generation)) return;
   if (current && row.executed_at < current.started_at && (current.manual || trade.position_effect === "reduce")) return;
   if (current?.status === "ongoing" && row.executed_at > current.started_at) {
     const proof = get_closure(db, current, now, row.executed_at);
@@ -46,8 +47,7 @@ function get_fill_change(db: DatabaseSync, fill_ref: string, now: number): Chang
     if (proof) return { kind: "closure", current, proof };
   }
   if (current) {
-    if (current.binding_ref !== row.binding_ref || current.generation !== row.generation
-      || current.pinned_version_id !== row.version_ref || (row.order_episode && row.order_episode !== current.id)) return;
+    if (current.pinned_version_id !== row.version_ref || (row.order_episode && row.order_episode !== current.id)) return;
   } else if (row.order_episode || trade.position_effect !== "increase") return;
   return { kind: "participation", fact, current };
 }

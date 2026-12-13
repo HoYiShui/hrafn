@@ -36,6 +36,7 @@ function observation_scope(alias: "r" | "s") {
     AND json_extract(${alias}.scope_json,'$.client_order_id')=a.client_order_id
     AND json_extract(${alias}.scope_json,'$.binding_ref')=b.id
     AND json_extract(${alias}.scope_json,'$.binding_generation')=b.binding_generation
+    AND ${alias}.scope_json->>'read_grant_revision' IS NULL
     AND (${alias}.scope_json->>'generation' IS NULL OR ${alias}.scope_json->>'generation'=b.binding_generation)
     AND NOT EXISTS (SELECT 1 FROM context_records next WHERE next.supersedes_id=${alias}.id)`;
 }
