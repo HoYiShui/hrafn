@@ -5,7 +5,7 @@ import { source_version } from "../contracts/facts.js";
 import type { SessionInput } from "../contracts/session.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
 import { market_watch_reply } from "../contracts/watch.js";
-import { build_session_context, get_readable_record, read_session_history } from "../context/conversation.js";
+import { build_session_context, get_readable_record, prior_user_discussion, read_session_history } from "../context/conversation.js";
 import { record_evidence } from "../context/evidence.js";
 import { record_fact_attribution } from "../trading/fact-attribution.js";
 import { apply_watch_command } from "../watch/lifecycle.js";
@@ -55,15 +55,13 @@ function record_input_processing(db: DatabaseSync, { input, target, kind }: Sess
 function record_clarification_resolution(db: DatabaseSync, input: SessionInput, { args, host }: Resolution) {
   const refs = new Set(args.clarification_refs);
   if (refs.size !== args.clarification_refs.length) return null;
-  const get_clarification = db.prepare(`SELECT q.resolved_by_event_id FROM inbox_events q
-    JOIN inbox_events a ON a.id=? AND q.scope_id=a.scope_id
-    WHERE q.id=? AND q.seq<a.seq AND q.source=a.source AND q.principal_json=a.principal_json
-      AND a.kind='user_message' AND a.semantic_status='pending'
-      AND json_extract(q.payload_json,'$.target') IS json_extract(a.payload_json,'$.target')
-      AND json_extract(q.clarification_json,'$.kind')='blocking_clarification'
-      AND ((q.semantic_status='needs_clarification' AND q.needs_clarification=1)
-        OR (q.semantic_status='resolved' AND q.needs_clarification=0
-          AND json_extract(q.resolution_json,'$.kind')=? AND json_extract(q.resolution_json,'$.explanation')=?))`);
+  const get_clarification = db.prepare(`SELECT e.resolved_by_event_id FROM inbox_events a
+    JOIN inbox_events e ON ${prior_user_discussion}
+    WHERE a.id=? AND e.id=? AND a.semantic_status='pending'
+      AND json_extract(e.clarification_json,'$.kind')='blocking_clarification'
+      AND ((e.semantic_status='needs_clarification' AND e.needs_clarification=1)
+        OR (e.semantic_status='resolved' AND e.needs_clarification=0
+          AND json_extract(e.resolution_json,'$.kind')=? AND json_extract(e.resolution_json,'$.explanation')=?))`);
   // Validate the whole request before updating any open clarification.
   const open_refs = [];
   const closures = [];

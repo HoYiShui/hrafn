@@ -10,7 +10,7 @@ import { start_core } from "../../src/bootstrap/core.js";
 import { candle_interval_ms } from "../../src/contracts/market.js";
 import { market_watch_reply, market_watch_source } from "../../src/contracts/watch.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
-import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id } from "./telegram-fixture.js";
+import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id, user_id } from "./telegram-fixture.js";
 
 const model = "synthetic-market-watch";
 const hour = 3_600_000;
@@ -99,15 +99,16 @@ async function run_watch_dialogue_for_tests(t: TestContext, setting: "hyperliqui
     agent = core = undefined;
   }
   t.after(stop_roles);
-  function start_core_for_tests() {
-    core = start_core(core_config);
+  function start_core_for_tests(config = core_config) {
+    core = start_core(config);
     void core.catch(() => {});
   }
   function start_agent_for_tests() {
     agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, ...llm.env, HRAFN_DB_PATH: env.db });
   }
   start_core_for_tests();
-  const message = (id: number, text: string) => tg.updates.push(telegram_message_for_tests(id, text, { thread: topic_id }));
+  const message = (id: number, text: string, user = user_id) =>
+    tg.updates.push(telegram_message_for_tests(id, text, { thread: topic_id, user }));
   message(1, "/session 观察趋势");
   await wait_for_for_tests(() => tg.messages.size === 1, 7000);
   const db = new DatabaseSync(env.db, { readOnly: true, timeout: 1000 });
@@ -172,17 +173,52 @@ async function run_watch_dialogue_for_tests(t: TestContext, setting: "hyperliqui
   await wait_for_for_tests(() => messages()[0]?.processing_json !== null);
   assert.equal(JSON.parse(z.string().parse(messages()[0]?.processing_json)).outcome.kind, "no_reply");
   assert.equal(count(`SELECT count(*) n FROM outbox_messages WHERE dedupe_key LIKE '${market_watch_reply}%' OR dedupe_key LIKE 'follow:%'`), 0);
+  const pending = await post({ kind: "account_bind", account_ref: "demo-empty" });
+  assert.equal(pending.state, "presented");
+  const proposal_ref = z.uuid().parse(db.prepare("SELECT proposal_id FROM proposal_items WHERE session_id=? AND kind='account_bind'")
+    .get(session)?.proposal_id);
+  const original = "先核对合成绑定提案的原始请求";
+  const question = "合成追问：要修改这条绑定提案吗？";
+  message(3, original, user_id + 1);
+  const clarification = await llm.next(2);
+  clarification.send([tool("clarify", "record_input_processing", { kind: "blocking_clarification",
+    targets: [{ kind: "proposal", proposal_ref }], question: { content: question } })]);
+  const get_clarification = db.prepare(`SELECT id,principal_json,semantic_status,clarification_json FROM inbox_events
+    WHERE source='telegram:781' AND source_event_id='3' AND kind='user_message'`);
+  await wait_for_for_tests(() => get_clarification.get()?.semantic_status === "needs_clarification");
+  const opened = get_clarification.get();
+  assert.equal(JSON.parse(z.string().parse(opened?.principal_json)).id, String(user_id + 1));
+  assert.equal(JSON.parse(z.string().parse(opened?.clarification_json)).question.content, question);
+
+  const restarted = parse_role_config("core", { ...tools, ...tg.env, HRAFN_DB_PATH: env.db, HRAFN_MARKET: "hyperliquid",
+    API_PORT: String(env.port), API_AUTH_TOKEN: env.token, TELEGRAM_ALLOWED_USER_IDS: String(user_id) });
+  assert.equal(restarted.kind, "ok");
+  assert.equal(restarted.value.kind, "core");
   await stop_roles();
-  start_core_for_tests();
+  const polls = () => tg.calls.filter(call => call.method === "getUpdates").length;
+  const before_restart = polls();
+  start_core_for_tests(restarted.value);
   start_agent_for_tests();
-  await wait_for_for_tests(() => tg.calls.filter(call => call.method === "getUpdates").length > 3);
+  await wait_for_for_tests(() => polls() > before_restart);
   t.mock.timers.setTime(close + hour + 11_000);
-  const second = await llm.next(2);
+  const second = await llm.next(3);
   assert.deepEqual(requested.slice(3), [{ coin: "BTC", interval: "1h", startTime: close, endTime: close + hour - 1 }]);
+  assert.equal(messages()[1]?.principal_json, null);
+  assert.deepEqual(get_clarification.get(), opened);
+  const snapshot = z.string().parse(second.body.messages[0]?.content);
+  assert.deepEqual(JSON.parse(snapshot).context.clarifications, []);
+  assert.ok(!snapshot.includes(original) && !snapshot.includes(question));
+  second.send([tool("read-context", "build_session_context", {})]);
+  const continued = await llm.next(4);
+  const result = z.array(z.object({ type: z.literal("tool_result"), content: z.string() })).parse(continued.body.messages[2]?.content);
+  const context_json = z.object({ context_json: z.string() }).parse(JSON.parse(z.string().parse(result[0]?.content))).context_json;
+  assert.deepEqual(JSON.parse(context_json).clarifications, []);
+  assert.ok(!context_json.includes(original) && !context_json.includes(question));
+  t.diagnostic("After revocation and restart: BTC close principal is null; request and tool each contain 0 clarifications.");
   // Resume the real delivery clock used by the database worker for Outbox scheduling.
   t.mock.timers.reset();
   const notification = "BTC 一小时收盘已回到观察价位。";
-  second.send([{ type: "text", text: notification }], "end_turn");
+  continued.send([{ type: "text", text: notification }], "end_turn");
   await wait_for_for_tests(() => [...tg.messages.values()].some(message => message.text === notification)).catch(error => {
     const reply = db.prepare("SELECT status,attempts,delivery_result_json FROM outbox_messages WHERE dedupe_key LIKE 'watch-reply:%'").get();
     throw new Error(JSON.stringify(reply), { cause: error });

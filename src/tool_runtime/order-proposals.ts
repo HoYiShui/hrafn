@@ -5,7 +5,7 @@ import { telegram_target } from "../adapters/telegram/protocol.js";
 import type { SessionTool } from "../contracts/conversation.js";
 import type { ModelCallRef } from "../contracts/protocols.js";
 import type { SessionInput } from "../contracts/session.js";
-import { get_session_input } from "../context/conversation.js";
+import { get_session_input, prior_user_discussion } from "../context/conversation.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { present_order_proposal, record_order_confirmation, replace_order_proposal_items } from "../trading/order-proposals.js";
 import { enqueue_proposal_message, read_proposal_view } from "../trading/proposal-views.js";
@@ -36,10 +36,8 @@ function is_order_view_referenced(original: NonNullable<ReturnType<typeof get_mo
 function get_clarifications_for_replacement(db: DatabaseSync, input: SessionInput, proposal_ref: string,
   affected: string[], refs: string[]) {
   if (new Set(refs).size !== refs.length) return null;
-  const read = db.prepare(`SELECT q.clarification_json FROM inbox_events q JOIN inbox_events a ON a.id=? AND a.scope_id=q.scope_id
-    WHERE q.id=? AND q.seq<a.seq AND q.semantic_status='needs_clarification' AND q.needs_clarification=1
-      AND q.source=a.source AND q.principal_json=a.principal_json
-      AND json_extract(q.payload_json,'$.target') IS json_extract(a.payload_json,'$.target')`);
+  const read = db.prepare(`SELECT e.clarification_json FROM inbox_events a JOIN inbox_events e ON ${prior_user_discussion}
+    WHERE a.id=? AND e.id=? AND e.semantic_status='needs_clarification' AND e.needs_clarification=1`);
   const target = z.discriminatedUnion("kind", [z.object({ kind: z.literal("proposal"), proposal_ref: z.uuid() }),
     z.object({ kind: z.literal("item"), item_ref: z.uuid() })]);
   const closure = z.object({ kind: z.literal("blocking_clarification"), targets: z.array(target).min(1) });

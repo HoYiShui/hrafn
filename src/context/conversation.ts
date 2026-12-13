@@ -12,6 +12,9 @@ import { get_session_history_result, is_session_history_snapshot_current } from 
 
 const readable = `r.session_id=? AND r.account_id IS NULL AND (r.kind IN ('memory','summary','evidence','correction','attribution')
   OR (r.kind='receipt' AND r.source='discussion') OR r.kind='observation' OR ${is_session_recap} OR ${is_episode_evidence})`;
+export const prior_user_discussion = `e.scope_id=a.scope_id AND a.kind='user_message' AND e.kind='user_message' AND e.seq<a.seq
+  AND e.source=a.source AND e.principal_json=a.principal_json
+  AND json_extract(e.payload_json,'$.target') IS json_extract(a.payload_json,'$.target')`;
 const speaker_fields = `CASE WHEN e.source='http' THEN 'http' WHEN e.source LIKE 'telegram:%' THEN 'telegram' END channel,
   (SELECT 'speaker-'||first.seq FROM inbox_events first WHERE first.scope_id=e.scope_id
     AND first.source=e.source AND first.principal_json=e.principal_json ORDER BY first.seq LIMIT 1) actor`;
@@ -26,7 +29,7 @@ function is_model_memory_current(db: DatabaseSync, session: string, input_ref: s
   const call = db.prepare(`SELECT m.request_json FROM tool_calls t JOIN model_calls m ON m.id=t.model_call_id
     WHERE t.input_id=? AND t.tool_name='record_memory' AND t.status='succeeded' AND t.canonical_call_id IS NULL
       AND t.result_json->>'$.record_ref'=?`).get(input_ref, record_ref);
-  return !call || is_model_session_context_current(db, session, z.string().parse(call.request_json));
+  return !call || is_model_session_context_current(db, session, input_ref, z.string().parse(call.request_json));
 }
 
 function is_model_record_readable(db: DatabaseSync, session: string, record_ref: string, active?: string) {
@@ -156,9 +159,14 @@ function get_reply_request(db: DatabaseSync, input_ref: string) {
   return row && reply_request.parse(row);
 }
 
-function are_session_contexts_current(db: DatabaseSync, session: string, contexts: unknown[]) {
+function are_session_contexts_current(db: DatabaseSync, session: string, active: string, contexts: unknown[]) {
+  const readable_clarification = db.prepare(`SELECT 1 FROM inbox_events a
+    JOIN conversation_scopes c ON c.id=a.scope_id AND c.kind='session' AND c.session_id=?
+    JOIN inbox_events e ON ${prior_user_discussion}
+    WHERE a.id=? AND e.id=? AND e.semantic_status IN ('needs_clarification','resolved')`);
+  const pending = contexts.map(snapshot => ({ active, snapshot }));
   const checked_replies = new Set<string>();
-  for (const snapshot of contexts) {
+  for (const { active, snapshot } of pending) {
     if (!is_session_history_snapshot_current(db, session, snapshot, get_readable_record)) return false;
     const context = context_snapshot.safeParse(snapshot);
     const records = context.success && context.data.records ? context.data.records : [snapshot];
@@ -171,32 +179,33 @@ function are_session_contexts_current(db: DatabaseSync, session: string, context
     if (!context.success) continue;
     if (!are_model_facts_current(db, session, context.data)) return false;
     const quoted = (context.data.history ?? []).filter(row => row.reply !== null).map(row => row.input_ref);
-    for (const question of context.data.clarifications ?? []) {
-      if (clarification_question.safeParse(JSON.parse(question.clarification_json)).success) quoted.push(question.clarification_ref);
+    for (const { clarification_ref, clarification_json } of context.data.clarifications ?? []) {
+      if (!readable_clarification.get(session, active, clarification_ref)) return false;
+      if (clarification_question.safeParse(JSON.parse(clarification_json)).success) quoted.push(clarification_ref);
     }
-    // Quoted replies and questions can carry facts after those facts leave the recent projection.
+    // Validate each quoted reply against the input that produced it.
     for (const input_ref of quoted) {
       if (checked_replies.has(input_ref)) continue;
       checked_replies.add(input_ref);
       const previous = get_reply_request(db, input_ref);
       if (previous?.session_id !== session) return false;
-      contexts.push(...get_model_contexts(previous.request_json));
+      pending.push(...get_model_contexts(previous.request_json).map(snapshot => ({ active: input_ref, snapshot })));
     }
   }
   return true;
 }
 
-export function is_session_context_result_current(db: DatabaseSync, session: string, result: unknown) {
-  return are_session_contexts_current(db, session, get_tool_context(result));
+export function is_session_context_result_current(db: DatabaseSync, session: string, active: string, result: unknown) {
+  return are_session_contexts_current(db, session, active, get_tool_context(result));
 }
 
-export function is_model_session_context_current(db: DatabaseSync, session: string, request_json: string) {
-  return are_session_contexts_current(db, session, get_model_contexts(request_json));
+export function is_model_session_context_current(db: DatabaseSync, session: string, active: string, request_json: string) {
+  return are_session_contexts_current(db, session, active, get_model_contexts(request_json));
 }
 
 export function is_session_reply_current(db: DatabaseSync, input_ref: string) {
   const row = get_reply_request(db, input_ref);
-  return !row || is_model_session_context_current(db, row.session_id, row.request_json);
+  return !row || is_model_session_context_current(db, row.session_id, input_ref, row.request_json);
 }
 
 export function get_session_basis(db: DatabaseSync, session: string, model_call?: string) {
@@ -250,8 +259,9 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
     WHERE i.session_id=? AND i.status IN ('proposed','deferred') ORDER BY i.rowid DESC LIMIT 16`).all(session);
   const clarifications = db.prepare(`SELECT e.id clarification_ref,e.seq,${speaker_fields},json_extract(e.payload_json,'$.text') original,
     e.clarification_json,json_remove(e.clarification_json,'$.question') current_targets,
-    e.clarification_message_id question_message_ref FROM inbox_events e WHERE e.scope_id=? AND e.needs_clarification=1 ORDER BY e.seq`)
-    .all(scope).map(({ current_targets, ...row }) => is_session_reply_current(db, z.uuid().parse(row.clarification_ref))
+    e.clarification_message_id question_message_ref FROM inbox_events a JOIN inbox_events e ON ${prior_user_discussion}
+    WHERE a.id=? AND a.scope_id=? AND e.needs_clarification=1 ORDER BY e.seq`)
+    .all(active, scope).map(({ current_targets, ...row }) => is_session_reply_current(db, z.uuid().parse(row.clarification_ref))
       ? row : { ...row, clarification_json: current_targets });
   const history = db.prepare(`SELECT e.id input_ref,e.seq,e.received_at received_at_ms,json_extract(e.payload_json,'$.text') text,
     json_extract(o.content_json,'$.text') reply FROM inbox_events a JOIN inbox_events e ON e.scope_id=a.scope_id

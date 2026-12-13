@@ -54,7 +54,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     WHERE s.run_id=? AND s.status='succeeded' AND m.status='succeeded'
       AND json_extract(c.state_json,'$.active_input_ref')=? ORDER BY c.sequence`).all(claim.run_ref, active);
   for (const row of previous) {
-    if (!is_model_session_context_current(db, session_ref, z.string().parse(row.request_json))) continue;
+    if (!is_model_session_context_current(db, session_ref, active, z.string().parse(row.request_json))) continue;
     const { content, tools } = parse_session_reply(String(row.response_json));
     // The host completes text-only replies internally. If the input is still active,
     // regenerate from the current snapshot without replaying the rejected draft or receipt.
@@ -74,7 +74,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
       return { type: "tool_result" as const, tool_use_id: tool.tool_use_id, content,
         ...(saved?.status === "failed" && { is_error: true }) };
     });
-    if (results.every(result => is_session_context_result_current(db, session_ref, JSON.parse(result.content)))) {
+    if (results.every(result => is_session_context_result_current(db, session_ref, active, JSON.parse(result.content)))) {
       messages.push({ role: "assistant", content }, { role: "user", content: results });
     }
   }
