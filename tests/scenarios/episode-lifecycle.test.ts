@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
@@ -19,10 +21,22 @@ const account_ref = "demo-empty";
 const account_id = "sim-demo-empty";
 const short = (market: Market, quantity: string) => ({ market, side: "short" as const, quantity });
 
-function setup_for_tests(t: TestContext) {
+function setup_for_tests(t: TestContext, storage: "memory" | "disk" = "memory") {
   t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
-  const db = new DatabaseSync(":memory:");
-  t.after(() => db.close());
+  const directory = storage === "disk" ? mkdtempSync(join(tmpdir(), "episode-")) : null;
+  const path = directory ? join(directory, "facts.db") : ":memory:";
+  const db = new DatabaseSync(path);
+  let worker = db;
+  function restart() {
+    assert.ok(directory);
+    if (worker !== db) worker.close();
+    worker = new DatabaseSync(path);
+  }
+  t.after(() => {
+    if (worker !== db) worker.close();
+    db.close();
+    if (directory) rmSync(directory, { recursive: true });
+  });
   db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
   const write = <T>(run: () => T) => run_transaction(db, "write", 1, undefined, run);
   function tick(ms = 1) {
@@ -80,39 +94,217 @@ function setup_for_tests(t: TestContext) {
     const order_id = impacts.push(impact);
     write(() => execution.record_submission_result.run(db, { attempt_ref, result: { kind: "accepted", order_id, duplicate: false } }));
     const fills: { fill_id: string; quantity: string; price: string; executed_at_ms: number }[] = [];
-    function fill(amount = quantity, executed_at_ms = tick()) {
+    function defer_fill(amount = quantity, executed_at_ms = tick()) {
       const fill_id = `fill-${order_id}-${fills.length + 1}`;
       fills.push({ fill_id, quantity: amount, price: "99.00000000000000000001", executed_at_ms });
       impact.cumulative_filled = new Finance(impact.cumulative_filled).plus(amount).toFixed();
       impact.remaining_quantity = new Finance(quantity).minus(impact.cumulative_filled).toFixed();
-      const now = tick();
       const owner = "reconciler";
-      const claim = write(() => reconciliation.claim_reconciliation.run(db, { now, owner }));
+      const claim = write(() => reconciliation.claim_reconciliation.run(db, { now: tick(), owner }));
       assert.equal(claim?.attempt_ref, attempt_ref);
-      write(() => reconciliation.apply_reconciliation.run(db, { attempt_ref, generation: claim.generation, now, owner, history: {
-        kind: "found", observed_at_ms: now, visible_at_ms: now, fills,
-        order: { account_id, order_id, client_order_id, quantity, accepted_at_ms: impact.accepted_at_ms,
-          cumulative_filled: impact.cumulative_filled, remaining_quantity: impact.remaining_quantity,
-          status: impact.remaining_quantity === "0" ? "filled" : "partially_filled", protection: "not_requested" },
-      } }));
-      assert.ok(db.prepare("SELECT 1 FROM fills WHERE exchange_fill_id=?").get(fill_id));
-      return executed_at_ms;
+      return () => {
+        const now = tick();
+        write(() => reconciliation.apply_reconciliation.run(db, { attempt_ref, generation: claim.generation, now, owner, history: {
+          kind: "found", observed_at_ms: now, visible_at_ms: now, fills,
+          order: { account_id, order_id, client_order_id, quantity, accepted_at_ms: impact.accepted_at_ms,
+            cumulative_filled: impact.cumulative_filled, remaining_quantity: impact.remaining_quantity,
+            status: impact.remaining_quantity === "0" ? "filled" : "partially_filled", protection: "not_requested" },
+        } }));
+        assert.ok(db.prepare("SELECT 1 FROM fills WHERE exchange_fill_id=?").get(fill_id));
+        return executed_at_ms;
+      };
     }
-    return { fill, attempt_ref };
+    const fill = (amount?: string, at?: number) => defer_fill(amount, at)();
+    return { fill, defer_fill, attempt_ref };
   }
   const episodes = () => db.prepare("SELECT * FROM trading_episodes ORDER BY started_at").all().map(row => z.object({
     id: z.uuid(), status: z.string(), started_at: z.int(), finished_at: z.int().nullable(), pinned_version_id: z.uuid(),
     attribution_record_id: z.uuid(), closure_record_id: z.uuid().nullable(),
   }).parse(row));
   const jobs = () => db.prepare("SELECT * FROM jobs WHERE kind='recap'").all();
-  const has_work = () => run_transaction(db, "read", 1, undefined, () => episode_operations.has_episode_work.run(db, Date.now()));
-  const advance = () => write(() => episode_operations.advance_episodes.run(db, undefined));
+  // Reproduce record_fact_attribution's persisted user decision on the submission-only base.
+  function attribute(kind: "fill" | "order", attempt: string, episode_ref: string | null) {
+    const table = kind === "fill" ? "fills" : "orders";
+    const from = kind === "fill" ? "fills f JOIN orders o ON o.id=f.order_id" : "orders f";
+    const source = kind === "fill" ? "f.observation_id" : "f.last_observation_id";
+    const owner = kind === "fill" ? "o" : "f";
+    return write(() => {
+      const row = z.object({ id: z.uuid(), revision: z.int(), episode_id: z.uuid().nullable(),
+        attribution_record_id: z.uuid().nullable(), record_ref: z.uuid(), observation_revision: z.int(), scope_ref: z.uuid() })
+        .parse(db.prepare(`SELECT f.id,f.revision,f.episode_id,f.attribution_record_id,r.id record_ref,
+          r.revision observation_revision,c.id scope_ref FROM ${from} JOIN context_records r ON r.id=${source}
+          JOIN conversation_scopes c ON c.session_id=f.origin_session_id WHERE ${owner}.attempt_id=?`).get(attempt));
+      const fact = kind === "fill" ? { kind, fill_ref: row.id } : { kind, order_ref: row.id };
+      const target = episode_ref ? { kind: "episode", episode_ref, disposition: "existing" } : { kind: "unresolved" };
+      const prior = { episode_ref: row.episode_id, attribution_record_ref: row.attribution_record_id, revision: row.revision };
+      const observation = { record_ref: row.record_ref, revision: row.observation_revision };
+      const record = randomUUID(), now = tick();
+      db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,revision,content_json,schema_version,created_at)
+        VALUES (?,'attribution',?,?,?,'user',1,?,1,?)`).run(record, session_ref, account_ref,
+        JSON.stringify({ scope_ref: row.scope_ref, binding_ref, generation: 1 }), JSON.stringify({ fact, target, prior,
+          revision: row.revision + 1, observation, input_ref: randomUUID(), tool_call_ref: randomUUID(), basis: "manual review" }), now);
+      db.prepare(`INSERT INTO context_links (id,source_record_id,relation,target_record_id,created_at)
+        VALUES (?,?,'derived_from',?,?)`).run(randomUUID(), record, row.record_ref, now);
+      assert.equal(db.prepare(`UPDATE ${table} SET episode_id=?,attribution_record_id=?,revision=revision+1
+        WHERE id=? AND revision=? AND attribution_source='submission'`).run(episode_ref, record, row.id, row.revision).changes, 1);
+      return record;
+    });
+  }
+  const has_work = () => run_transaction(worker, "read", 1, undefined, () => episode_operations.has_episode_work.run(worker, Date.now()));
+  const advance = () => run_transaction(worker, "write", 1, undefined, () => episode_operations.advance_episodes.run(worker, undefined));
   function drain() {
     for (let i = 0; i < 20 && has_work(); i++) advance();
     assert.equal(has_work(), false);
   }
   return { db, write, tick, refresh, account, approve, submit, episodes, jobs, version_ref, session_ref, binding_ref,
-    binding, drain, advance, has_work };
+    binding, drain, advance, has_work, restart, attribute };
+}
+
+for (const mode of ["online", "recovery"]) {
+  test(`${mode} attributes a reduction recorded before its earlier opening fill`, t => {
+    const f = setup_for_tests(t, "disk");
+    const publish = f.submit("BTC", "0.02").defer_fill();
+    f.refresh([short("BTC", "0.02")]);
+    const closed = f.submit("BTC", "0.02", "reduce").fill();
+    f.refresh([]);
+    f.restart();
+    f.write(() => {
+      for (let i = 0; i < 10; i++) assert.equal(f.has_work(), false);
+    });
+    assert.deepEqual(f.episodes(), []);
+    const opened = publish();
+    if (mode === "recovery") f.restart();
+    f.drain();
+    assert.deepEqual(f.episodes().map(e => [e.started_at, e.finished_at, e.status]), [[opened, closed, "ended"]]);
+    assert.equal(f.db.prepare("SELECT count(*) n FROM fills WHERE episode_id=?").get(f.episodes()[0]!.id)?.n, 2);
+    f.restart();
+    assert.equal(f.has_work(), false);
+    assert.equal(f.jobs().length, 1);
+  });
+}
+
+for (const kind of ["fill", "order"] as const) {
+  test(`a user-unresolved ${kind} survives a stale plan and restart`, t => {
+    const f = setup_for_tests(t, "disk");
+    const open = f.submit("BTC", "0.02");
+    open.fill();
+    f.refresh([short("BTC", "0.02")]);
+    f.restart();
+    assert.ok(f.has_work());
+    const record = f.attribute(kind, open.attempt_ref, null);
+    f.advance();
+    assert.deepEqual(f.episodes(), []);
+    f.restart();
+    f.drain();
+    assert.deepEqual(f.episodes(), []);
+    assert.ok(f.db.prepare(`SELECT 1 FROM ${kind === "fill" ? "fills" : "orders"} WHERE episode_id IS NULL
+      AND attribution_source='submission' AND attribution_record_id=?`).get(record));
+  });
+
+  test(`reaffirming the ${kind} preserves native participation and wakes closure`, t => {
+    const f = setup_for_tests(t, "disk");
+    const opening = f.submit("BTC", "0.02");
+    opening.fill();
+    f.refresh([short("BTC", "0.02")]);
+    const closing = f.submit("BTC", "0.02", "reduce");
+    closing.fill();
+    f.drain();
+    const episode = f.episodes()[0]!;
+    const unresolved = f.attribute(kind, closing.attempt_ref, null);
+    f.refresh([]);
+    f.restart();
+    f.drain();
+    assert.deepEqual(f.episodes(), [episode]);
+    assert.deepEqual(f.jobs(), []);
+    assert.ok(f.db.prepare(`SELECT 1 FROM ${kind === "fill" ? "fills" : "orders"} WHERE attribution_record_id=?`).get(unresolved));
+    f.attribute(kind, closing.attempt_ref, episode.id);
+    f.attribute(kind, closing.attempt_ref, episode.id);
+    f.drain();
+    assert.equal(f.episodes()[0]?.status, "ended");
+    assert.equal(f.jobs().length, 1);
+    const evidence = f.db.prepare(`SELECT r.source,r.id FROM jobs j,json_each(j.payload_json,'$.authorized.sources') s
+      JOIN context_records r ON r.id=s.value->>'record_ref' WHERE j.kind='recap' ORDER BY s.key`).all();
+    assert.deepEqual(evidence.map(row => row.source), ["episode:closure", "episode:participation", "episode:participation"]);
+    assert.equal(evidence[1]?.id, episode.attribution_record_id);
+  });
+}
+
+test("an unresolved second market cannot disappear from an otherwise flat episode", t => {
+  const f = setup_for_tests(t);
+  f.submit("BTC", "0.02").fill();
+  f.refresh([short("BTC", "0.02")]);
+  const eth = f.submit("ETH", "0.2");
+  eth.fill();
+  f.refresh([short("BTC", "0.02"), short("ETH", "0.2")]);
+  f.drain();
+  f.attribute("fill", eth.attempt_ref, null);
+  f.submit("BTC", "0.02", "reduce").fill();
+  f.refresh([short("ETH", "0.2")]);
+  f.drain();
+  assert.equal(f.episodes()[0]?.status, "ongoing");
+  assert.deepEqual(f.jobs(), []);
+});
+
+test("confirming an opening fill twice keeps its original recap evidence after restart", t => {
+  const f = setup_for_tests(t, "disk");
+  const open = f.submit("BTC", "0.02");
+  open.fill();
+  f.refresh([short("BTC", "0.02")]);
+  f.drain();
+  const episode = f.episodes()[0]!;
+  f.attribute("fill", open.attempt_ref, episode.id);
+  const decision = f.attribute("fill", open.attempt_ref, episode.id);
+  f.submit("BTC", "0.02", "reduce").fill();
+  f.refresh([]);
+  f.restart();
+  f.drain();
+  assert.equal(f.episodes()[0]?.status, "ended");
+  assert.ok(f.db.prepare("SELECT 1 FROM fills WHERE attribution_record_id=? AND episode_id=?").get(decision, episode.id));
+  assert.ok(f.db.prepare(`SELECT 1 FROM jobs j,json_each(j.payload_json,'$.authorized.sources') s
+    WHERE j.kind='recap' AND s.value->>'record_ref'=?`).get(episode.attribution_record_id));
+});
+
+test("an earlier reduction of external exposure cannot backdate a later episode", t => {
+  const f = setup_for_tests(t, "disk");
+  f.refresh([short("BTC", "0.02")]);
+  f.submit("BTC", "0.02", "reduce").fill();
+  f.refresh([]);
+  const started = f.submit("ETH", "0.2").fill();
+  f.drain();
+  f.restart();
+  f.drain();
+  assert.equal(f.episodes()[0]?.started_at, started);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM fills WHERE episode_id IS NULL").get()?.n, 1);
+});
+
+for (const when of ["at release", "after replacement"]) {
+  test(`old order executed ${when} retains its source and stays unassigned`, t => {
+    const f = setup_for_tests(t, "disk");
+    const order = f.submit("BTC", "0.02");
+    assert.equal(f.approve({ kind: "account_unbind", binding_ref: f.binding_ref }).state, "closing");
+    const released = f.tick();
+    f.write(() => session_operations.release_binding.run(f.db, { binding: f.binding, exited: 1, instance: randomUUID(), now: released }));
+    assert.equal(f.approve({ kind: "account_bind", account_ref }).generation, 2);
+    const at = order.fill("0.02", when === "at release" ? released : f.tick());
+    f.drain();
+    f.restart();
+    f.drain();
+    assert.deepEqual(f.episodes(), []);
+    assert.ok(f.db.prepare(`SELECT 1 FROM fills f JOIN orders o ON f.order_id=o.id JOIN order_attempts a ON a.id=o.attempt_id
+      WHERE f.executed_at=? AND f.origin_session_id=? AND a.binding_id=? AND f.episode_id IS NULL AND o.episode_id IS NULL`)
+      .get(at, f.session_ref, f.binding_ref));
+  });
+}
+
+for (const conflict of ["native time", "recorded time"]) {
+  test(`a conflicting ${conflict} cannot start an episode`, t => {
+    const f = setup_for_tests(t);
+    f.submit("BTC", "0.02").fill();
+    const change = conflict === "native time" ? "executed_at=executed_at+1" : "recorded_at=executed_at-1";
+    f.db.exec(`UPDATE fills SET ${change},revision=revision+1`);
+    f.drain();
+    assert.deepEqual(f.episodes(), []);
+  });
 }
 
 test("only confirmed fills start participation and concurrent entries share the pinned episode", t => {
