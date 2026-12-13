@@ -70,7 +70,7 @@ export LLM_MODEL=synthetic-messages LLM_TIMEOUT_MS=30000
 mise exec -- pnpm dev --roles=core,agent
 ```
 
-分开启动可在共享上述配置的两个终端分别运行 `mise exec -- pnpm start:core` 和 `mise exec -- pnpm start:agent`。两者共用数据库和内部工具配置。core 可单独运行 05 入口，省略两个 `TOOL_RUNTIME_*` 变量即关闭内部监听。外部 API 和内部工具均只监听 `127.0.0.1`，使用不同端口和令牌。reconciler 尚未装配。
+分开启动可在共享上述配置的两个终端分别运行 `mise exec -- pnpm start:core` 和 `mise exec -- pnpm start:agent`。两者共用数据库和内部工具配置。core 可单独运行 05 入口，省略两个 `TOOL_RUNTIME_*` 变量即关闭内部监听。外部 API 和内部工具均只监听 `127.0.0.1`，使用不同端口和令牌。[本机模拟执行与独立核对](docs/SIMULATED_EXECUTION.md)默认关闭。`pnpm start:reconciler` 需要同一隔离数据库和模拟器查询配置。
 
 在继承相同 API 配置的终端发送消息。保留请求 ID。`receipt` 返回接收回执。`result` 查询该请求的回复与交付进度，未完成时可稍后再查。
 
