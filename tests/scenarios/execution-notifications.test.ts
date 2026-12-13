@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
@@ -170,6 +172,53 @@ test("HTTP and the CLI process can read the original Session's durable execution
   assert.ok(!core.stdout.includes(message_ref));
   assert.ok(!reconciler.stdout.includes(message_ref));
   t.diagnostic(`Standalone CLI matched HTTP for ${rows.length} notices and replayed a one-row signed page`);
+});
+
+test("HTTP and CLI history show an explicit exchange rejection", { timeout: 30_000 }, async t => {
+  const app = await create_core_fixture_for_tests(t);
+  await using exchange = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (req.method === "POST" && url.pathname === "/submit") {
+      req.resume();
+      res.writeHead(422).end("{}");
+    } else if (req.method === "GET" && url.pathname === "/account") {
+      res.end(JSON.stringify({ account_id: url.searchParams.get("account_id"), observed_at_ms: Date.now(), positions: [],
+        margin: { kind: "known", value: { asset: "USDC", available: "50000" } },
+        execution: { frozen: false, combination: "independent", reducible: [], accounted_attempt_refs: [] } }));
+    } else {
+      res.writeHead(404).end();
+    }
+  }).listen(0, "127.0.0.1");
+  await once(exchange, "listening");
+  const address = exchange.address();
+  assert.ok(address && typeof address !== "string");
+  await app.start({ HRAFN_SIM_SEND_PORT: String(address.port), HRAFN_SIM_SEND_TOKEN: randomUUID() },
+    "src/bootstrap/role-process.ts");
+  const session = await create_execution_session(app);
+  const draft = display.parse(await post_session(app, session.path, { kind: "order", items: [order_item(session)] }));
+  const approved = await post_session(app, session.path, draft.approve);
+  assert.equal(approved.state, "approved");
+  const [item_ref] = z.tuple([z.uuid()]).parse(approved.item_refs);
+  using db = new DatabaseSync(app.db, { timeout: 1000 });
+  const outbox = db.prepare(`SELECT m.id message_ref,a.id attempt_ref,m.created_at created_at_ms FROM order_attempts a
+    JOIN outbox_messages m ON m.dedupe_key='reconcile_order:'||a.id||':rejected'
+    WHERE a.item_id=? AND json_extract(m.delivery_result_json,'$.kind')='api_available'`);
+  await wait_for_for_tests(() => !!outbox.get(item_ref));
+
+  const history = await read_history(app, session.path);
+  const rows = notices.parse(history.execution_notifications ?? []);
+  assert.equal(rows.length, 1, "HTTP history is missing the committed rejection");
+  assert.deepEqual(rows[0], { ...outbox.get(item_ref), item_ref, kind: "rejected", acceptance: "not_accepted",
+    order_status: null, filled_quantity: null, remaining_quantity: null, protection: null,
+    text: "交易所拒绝，订单未受理。账户可用保证金或可减数量不足。" });
+  const cli = await app.cli(["session", session.session_ref, "--limit", "100"]);
+  assert.equal(cli.status, 0, cli.stderr);
+  const page = session_history_page.parse(JSON.parse(cli.stdout));
+  assert.equal(page.next_cursor, null);
+  assert.deepEqual(page.execution_notifications, rows);
+
+  db.prepare(`UPDATE accounts SET read_authorization_json='{"account_facts":false,"revision":1}' WHERE id='demo-empty'`).run();
+  assert.equal((await read_history(app, session.path)).execution_notifications, undefined);
 });
 
 test("manual review and combination waits remain readable before settlement", { timeout: 30_000 }, async t => {

@@ -31,9 +31,10 @@ export const execution_notification_query = {
     CASE WHEN typeof(m.content_json->>'text')='text' AND length(m.content_json->>'text')<=512
       THEN m.content_json->>'text' ELSE '' END text,
     EXISTS (SELECT 1 ${prior_notice} AND prior.dedupe_key='reconcile_order:'||a.id||':protection_failed') protection_failed,
-    CASE WHEN ${suffix}='manual_review' THEN EXISTS (SELECT 1 ${prior_notice}
-      AND prior.dedupe_key GLOB ('reconcile_order:'||a.id||':*')
-      AND (${prior_suffix} IN ('accepted','protection_failed') OR ${known_order(prior_suffix)})) ELSE 1 END accepted`,
+    CASE WHEN ${suffix}='rejected' THEN 0
+      WHEN ${suffix}='manual_review' THEN EXISTS (SELECT 1 ${prior_notice}
+        AND prior.dedupe_key GLOB ('reconcile_order:'||a.id||':*')
+        AND (${prior_suffix} IN ('accepted','protection_failed') OR ${known_order(prior_suffix)})) ELSE 1 END accepted`,
   scope: `FROM conversation_scopes c JOIN trading_sessions s ON s.id=c.session_id
     JOIN outbox_messages m ON m.scope_id=c.id
     LEFT JOIN order_attempts a ON a.id=${attempt_ref} AND a.session_id=s.id AND a.operation_key='place'
@@ -47,7 +48,7 @@ export const execution_notification_query = {
       AND m.target_snapshot_json='{"channel":"http"}' AND s.route_json=m.target_snapshot_json
       AND m.status='sent' AND json_extract(m.delivery_result_json,'$.kind')='api_available'
       AND ((a.id IS NOT NULL AND (m.dedupe_key='reconcile_order:'||a.id||':'||${suffix})
-          AND (${suffix} IN ('accepted','manual_review','protection_failed') OR ${known_order(suffix)}))
+          AND (${suffix} IN ('accepted','rejected','manual_review','protection_failed') OR ${known_order(suffix)}))
         OR (a.id IS NULL AND m.dedupe_key IN ('submit_order:'||i.id||':waiting','submit_order:'||i.id||':blocked')))`,
   key: "m.rowid",
   parse(row: Record<string, SQLOutputValue>) {
@@ -63,12 +64,14 @@ export const execution_notification_query = {
       waiting: "订单项尚未发送。等待前项结果和最新账户事实，核实后再检查。",
       blocked: `订单项未发送。${blocked_detail.get(reason) ?? "请核实账户、交易条件和原批准范围，重新生成展示后确认。"}`,
       accepted: "交易所已受理。成交与余量待核对。",
+      rejected: "交易所拒绝，订单未受理。账户可用保证金或可减数量不足。",
       manual_review: "核对证据不足，需要人工复核。",
       order_update: `核对结果：${preview}`,
       protection_failed: `保护不足。${preview}`,
     };
-    return execution_notification.parse({ ...refs, kind: notice_kind,
-      acceptance: unsent ? "not_submitted" : accepted ? "accepted" : "unknown",
+    const acceptance = unsent ? "not_submitted" : notice_kind === "rejected" ? "not_accepted"
+      : accepted ? "accepted" : "unknown";
+    return execution_notification.parse({ ...refs, kind: notice_kind, acceptance,
       order_status: has_order ? status ?? null : null,
       filled_quantity: has_order ? filled ?? null : null, remaining_quantity: has_order ? remaining ?? null : null,
       protection: has_order ? protection_failed ? "failed" : "not_requested" : null, text: descriptions[notice_kind] });

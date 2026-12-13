@@ -30,8 +30,8 @@ export type HistoryPageRequest = z.infer<typeof history_page_request>;
 const notice_quantity = z.string().regex(/^\d{1,80}(?:\.\d{1,80})?$/);
 export const execution_notification = z.object({
   message_ref: z.uuid(), item_ref: z.uuid(), attempt_ref: z.uuid().nullable(), created_at_ms: history_key,
-  kind: z.enum(["waiting", "blocked", "accepted", "manual_review", "order_update", "protection_failed"]),
-  acceptance: z.enum(["not_submitted", "unknown", "accepted"]),
+  kind: z.enum(["waiting", "blocked", "accepted", "rejected", "manual_review", "order_update", "protection_failed"]),
+  acceptance: z.enum(["not_submitted", "unknown", "accepted", "not_accepted"]),
   order_status: z.enum(["open", "partially_filled", "filled", "cancelled"]).nullable(),
   filled_quantity: notice_quantity.nullable(), remaining_quantity: notice_quantity.nullable(),
   protection: z.enum(["not_requested", "failed"]).nullable(), text: z.string(),

@@ -81,7 +81,9 @@ fi
 
 `GET /v1/sessions/<session_ref>` 和 `hrafn session <session_ref>` 在 `execution_notifications` 中返回 HTTP Session 的模拟执行通知。`message_ref` 标识原 Outbox 消息，`item_ref` 标识已批准的提案项，核对通知还带有 `attempt_ref`。`acceptance` 表示截至该条通知的受理状态。成交量、余量和保护字段为 `null` 时，该条通知没有对应事实。
 
-分页时，在 `follow_up` 之后追加 `execution_notifications`，并计入同一个 `limit`。当前页没有可读通知时省略该字段。每次读取都检查当前授权。升级前签发的游标继续读取原快照，重新从首页开始后可看到执行通知。
+交易所明确拒单时，通知的 `kind` 为 `rejected`，`acceptance` 为 `not_accepted`，并保留原 `attempt_ref`。`order_status`、`filled_quantity`、`remaining_quantity` 和 `protection` 都为 `null`。发送前拦截的通知仍用 `blocked` 和 `not_submitted`。
+
+分页时，在 `follow_up` 之后追加 `execution_notifications`，并计入同一个 `limit`。当前页没有可读通知时省略该字段。每次读取都检查当前授权。缺少通知上界的旧游标仍可续读。要查看完整的执行通知，请从首页重新读取。
 
 | CLI 错误 | 退出码 | 恢复方式 |
 | --- | --- | --- |
