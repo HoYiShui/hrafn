@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { mkdirSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { test, type TestContext } from "node:test";
+import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
+import { get_private_path } from "../../ops/sqlite-recovery.js";
+import type { TakeoverEvidence } from "../../ops/takeover.js";
 import { session_facts } from "../../src/contracts/facts.js";
-import { create_core_fixture_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
+import { reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 import { create_reader_for_tests, create_simulator_for_tests } from "../scenarios/simulator/fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_callback_for_tests, telegram_message_for_tests,
   topic_id, user_id } from "../scenarios/telegram-fixture.js";
@@ -15,6 +18,33 @@ import { chat_id, create_telegram_fixture_for_tests, telegram_callback_for_tests
 const bootstrap = "src/bootstrap/main.ts";
 const startup_deadline_ms = 15_000;
 const subprocess_env = { TMPDIR: process.env.TMPDIR, TSX_DISABLE_CACHE: "1" };
+type LaunchCore = (env: NodeJS.ProcessEnv) => ReturnType<typeof run_entry_for_tests>;
+
+async function create_takeover_core_for_tests(dir: string, launch_core: LaunchCore) {
+  mkdirSync(dir, { mode: 0o700 });
+  const db = join(dir, "isolated.sqlite");
+  const port = await reserve_port_for_tests();
+  const token = randomUUID();
+  return {
+    db, port, token,
+    launch: (env: NodeJS.ProcessEnv) => launch_core({ ...env, HRAFN_DB_PATH: db, API_PORT: String(port), API_AUTH_TOKEN: token }),
+    api(path: string, { method = "GET", body, id, authorized = true }: {
+      method?: string; body?: object; id?: string; authorized?: boolean;
+    } = {}) {
+      return fetch(`http://127.0.0.1:${port}${path}`, {
+        method, redirect: "error", signal: AbortSignal.timeout(6000),
+        headers: { authorization: `Bearer ${authorized ? token : "invalid"}`,
+          ...(id && { "idempotency-key": id }), ...(body && { "content-type": "application/json" }) },
+        ...(body && { body: JSON.stringify(body) }),
+      }).catch((error: unknown) => {
+        if (error instanceof DOMException && error.name === "TimeoutError") {
+          throw new Error(`Timed out on ${method} ${path}`, { cause: error });
+        }
+        throw error;
+      });
+    },
+  };
+}
 const receipt = z.object({ event_ref: z.uuid(), scope_ref: z.uuid(), seq: z.int().positive() });
 const response_body = z.looseObject({});
 const display = z.object({ approve: z.looseObject({ kind: z.string() }) });
@@ -40,7 +70,17 @@ async function stop_role_for_tests(role: ReturnType<typeof run_entry_for_tests>)
 
 function require_status(response: Response, status: number) {
   assert.equal(response.status, status, `${response.url}: ${response.status}`);
-  return response.json();
+  return response.json().catch((error: unknown) => {
+    throw new Error(`Could not read response from ${response.url}`, { cause: error });
+  });
+}
+
+async function observe_denial<Status extends number>(request: Promise<Response>, expected: Status): Promise<Status> {
+  const response = await request;
+  const status = response.status;
+  assert.equal(status, expected, response.url);
+  await response.text();
+  return status;
 }
 
 async function wait_for_role_ready_for_tests(role: ReturnType<typeof run_entry_for_tests>, kind: string) {
@@ -70,16 +110,28 @@ async function run_recovery_for_tests(args: string[]) {
     .parse(JSON.parse(result.stdout));
 }
 
-function launch_reconciler_for_tests(t: TestContext, env: NodeJS.ProcessEnv) {
-  const role = run_entry_for_tests(bootstrap, ["--roles=reconciler"], { ...subprocess_env, ...env });
-  t.after(() => stop_role_for_tests(role));
-  return role;
-}
-
 test("one restored backup preserves and controls the original attempt, Watch and pending proposal", { timeout: 90_000 }, async t => {
+  const evidence_dir = process.env.HRAFN_TAKEOVER_EVIDENCE_DIR;
+  const summary_path = evidence_dir === undefined ? undefined : get_private_path(join(evidence_dir, "summary.json"));
+  const work = mkdtempSync(join(tmpdir(), "hrafn-takeover-"));
+  const roles: ReturnType<typeof run_entry_for_tests>[] = [];
+  t.after(async () => {
+    try {
+      await Promise.all(roles.map(stop_role_for_tests));
+    } finally {
+      rmSync(work, { force: true, recursive: true });
+    }
+  });
+  function launch_role(role: "core" | "reconciler", env: NodeJS.ProcessEnv) {
+    const launched = run_entry_for_tests(bootstrap, [`--roles=${role}`], {
+      ...env, TMPDIR: work, HOME: work, TSX_DISABLE_CACHE: "1",
+    });
+    roles.push(launched);
+    return launched;
+  }
   const tg = await create_telegram_fixture_for_tests(t);
-  const source = await create_core_fixture_for_tests(t);
-  const target = await create_core_fixture_for_tests(t);
+  const source = await create_takeover_core_for_tests(join(work, "source"), env => launch_role("core", env));
+  const target = await create_takeover_core_for_tests(join(work, "target"), env => launch_role("core", env));
   const simulator = await create_simulator_for_tests();
   t.after(() => simulator.dispose());
   const { read_access, send_access } = await simulator.start();
@@ -147,13 +199,21 @@ test("one restored backup preserves and controls the original attempt, Watch and
   assert.equal(attempt.binding_id, binding_ref);
 
   const watch_due = Date.now() + 120_000;
-  const watch_ref = z.uuid().parse((await command({ kind: "register_watch", args: { kind: "create", draft: {
+  const watch_draft = {
     kind: "observation", scope: { kind: "session", session_ref }, system_version_ref: version_ref,
     purpose: "synthetic future review", condition: "check the plan", trigger: { kind: "review", due_at_ms: watch_due },
-  } } })).watch_ref);
+  };
+  const watch_ref = z.uuid().parse((await command({ kind: "register_watch", args: { kind: "create", draft: watch_draft } })).watch_ref);
   const watch_query = "SELECT id,session_id,pinned_version_id,status,revision,trigger_generation,next_due_at FROM watches WHERE id=?";
-  await wait_for_for_tests(() => original_db.prepare(watch_query).get(watch_ref)?.status === "active");
-  const watch = watch_row.parse(original_db.prepare(watch_query).get(watch_ref));
+  const source_watch = original_db.prepare(watch_query);
+  await wait_for_for_tests(() => source_watch.get(watch_ref)?.status === "active");
+  const watch = watch_row.parse(source_watch.get(watch_ref));
+  const interrupted_watch_ref = z.uuid().parse((await command({ kind: "register_watch", args: { kind: "create", draft: {
+    ...watch_draft, purpose: "synthetic unavailable observation", trigger: { kind: "unsupported", source: "synthetic volume" },
+  } } })).watch_ref);
+  await wait_for_for_tests(() => source_watch.get(interrupted_watch_ref)?.status === "interrupted");
+  const interrupted_watch = watch_row.parse(source_watch.get(interrupted_watch_ref));
+  assert.equal(interrupted_watch.trigger_generation, 0);
   const pending = order_display.parse(await command({ kind: "order", items: [intent("ETH"), intent("SOL")] }));
   const { view_ref: pending_view_ref, item_refs } = pending.approve.args;
   const [deferred_item, pending_item] = z.tuple([z.uuid(), z.uuid()]).parse(item_refs);
@@ -195,9 +255,7 @@ test("one restored backup preserves and controls the original attempt, Watch and
   await assert.rejects(source.api("/v1/health"), /fetch failed/);
   assert.ok(Date.now() < timer_due, "source core must stop before the discussion timer is due");
 
-  const backup_dir = join(dirname(source.db), "backup");
-  mkdirSync(backup_dir, { mode: 0o700 });
-  const backup = join(backup_dir, "snapshot.sqlite");
+  const backup = summary_path ? join(dirname(summary_path), "before.sqlite") : join(dirname(source.db), "snapshot.sqlite");
   const saved = await run_recovery_for_tests(["backup", "--db", source.db, "--output", backup]);
   const restored = await run_recovery_for_tests(["restore", "--backup", backup, "--confirmed-ids", manifest, "--output", target.db]);
   assert.equal(restored.confirmed_ids_checked, original_receipts.size);
@@ -211,6 +269,7 @@ test("one restored backup preserves and controls the original attempt, Watch and
   assert.deepEqual(items.all(pending.proposal_ref), original_items);
   assert.deepEqual(read_attempts(), [attempt]);
   assert.deepEqual(read_watch(watch_ref), watch);
+  assert.deepEqual(read_watch(interrupted_watch_ref), interrupted_watch);
   const original_timer = watch_row.parse(original_db.prepare(watch_query).get(timer_ref));
   assert.equal(original_timer.status, "active");
   assert.equal(original_timer.next_due_at, timer_due);
@@ -232,17 +291,18 @@ test("one restored backup preserves and controls the original attempt, Watch and
   const expected_order = await simulator.cancel_remaining(order_ref);
   const reader = create_reader_for_tests(read_access);
   assert.equal((await reader.get_history(order_ref)).kind, "found");
-  const denied_send = await fetch(`http://127.0.0.1:${read_access.port}/submit`, { method: "POST",
+  const read_token_submit = await observe_denial(fetch(`http://127.0.0.1:${read_access.port}/submit`, { method: "POST",
     headers: { Authorization: `Bearer ${read_access.token}`, "Content-Type": "application/json" },
-    body: JSON.stringify(sent.request), signal: AbortSignal.timeout(3000) });
-  assert.equal(denied_send.status, 403);
+    body: JSON.stringify(sent.request), redirect: "error", signal: AbortSignal.timeout(6000) }).catch((error: unknown) => {
+    throw new Error("Could not check simulator read-only authorization", { cause: error });
+  }), 403);
 
   const reconcile_job = db.prepare("SELECT id,status FROM jobs WHERE kind='reconcile_order' AND attempt_id=?");
   const reconcile_id = z.uuid().parse(reconcile_job.get(attempt.id)?.id);
   assert.equal(reconcile_job.get(attempt.id)?.status, "queued");
   await assert.rejects(target.api("/v1/health"), /fetch failed/);
   const reconcile_started = performance.now();
-  const reconciler = launch_reconciler_for_tests(t, { HRAFN_DB_PATH: target.db,
+  const reconciler = launch_role("reconciler", { HRAFN_DB_PATH: target.db,
     HRAFN_SIM_READ_PORT: String(read_access.port), HRAFN_SIM_READ_TOKEN: read_access.token });
   await wait_for_for_tests(() => reconcile_job.get(attempt.id)?.status === "succeeded", startup_deadline_ms);
   const reconcile_ms = Math.round(performance.now() - reconcile_started);
@@ -261,7 +321,8 @@ test("one restored backup preserves and controls the original attempt, Watch and
   const fills = read_fills();
   assert.deepEqual(fills.map(row => ({ ...row })), [{ id: z.uuid().parse(fills[0]?.id), order_id, origin_session_id: session_ref,
     quantity: "0.004", exchange_fill_id: expected_fill.fill_id }]);
-  assert.deepEqual((await simulator.inspect()).receipts, ledger.receipts);
+  const reconciled_ledger = await simulator.inspect();
+  assert.deepEqual(reconciled_ledger.receipts, ledger.receipts);
 
   // Make the timer overdue while both application roles are offline.
   await delay(Math.max(0, timer_due - Date.now() + 10));
@@ -296,34 +357,48 @@ test("one restored backup preserves and controls the original attempt, Watch and
   const pending_model_inputs = db.prepare(`SELECT count(*) AS n FROM inbox_events WHERE semantic_status='pending'
     AND id IN (?,?)`).get(general.event_ref, z.uuid().parse(follow[0]?.id))?.n;
   assert.equal(pending_model_inputs, 2);
-  for (const [url, expected] of original_receipts) {
-    assert.deepEqual(receipt.parse(await require_status(await target.api(url), 200)), expected);
+  async function verify_receipts() {
+    let matched = 0;
+    for (const [url, expected] of original_receipts) {
+      assert.deepEqual(receipt.parse(await require_status(await target.api(url), 200)), expected);
+      matched++;
+    }
+    return matched;
   }
+  const restored_receipts = await verify_receipts();
   const history = z.object({ session_ref: z.uuid(), orders: z.array(z.object({ status: z.string() })),
     fills: z.array(z.object({ quantity: z.string() })) }).parse(await require_status(await target.api(path), 200));
   assert.deepEqual(history, { session_ref, orders: [{ status: "cancelled" }], fills: [{ quantity: "0.004" }] });
   assert.deepEqual(await require_status(await target.api(view_path), 200), original_view);
   const old_api = (url: string) => fetch(`http://127.0.0.1:${target.port}${url}`, {
-    headers: { Authorization: `Bearer ${source.token}` }, signal: AbortSignal.timeout(3000),
+    headers: { Authorization: `Bearer ${source.token}` }, redirect: "error", signal: AbortSignal.timeout(6000),
   });
-  assert.equal((await old_api(approval_receipt_path)).status, 401);
-  assert.equal((await target.api(path, { authorized: false })).status, 401);
-  assert.equal((await target.api(view_path, { authorized: false })).status, 401);
-  assert.equal((await target.api(path, { method: "POST", id: randomUUID(), body: pending.approve, authorized: false })).status, 401);
-  assert.equal((await target.api("/v1/messages", { method: "POST", id: randomUUID(), body: { text: "denied" }, authorized: false })).status, 401);
-  assert.equal((await target.api(`/v1/receipts/${approval_id}?scope=general`)).status, 404);
-  assert.equal((await target.api(telegram_receipt_path(1, 43))).status, 404);
+  const authorization_statuses = {
+    read_token_submit,
+    old_api_token: await observe_denial(old_api(approval_receipt_path), 401),
+    unauthenticated_session: await observe_denial(target.api(path, { authorized: false }), 401),
+    unauthenticated_view: await observe_denial(target.api(view_path, { authorized: false }), 401),
+    unauthenticated_approval: await observe_denial(target.api(path, {
+      method: "POST", id: randomUUID(), body: pending.approve, authorized: false,
+    }), 401),
+    unauthenticated_message: await observe_denial(target.api("/v1/messages", {
+      method: "POST", id: randomUUID(), body: { text: "denied" }, authorized: false,
+    }), 401),
+    wrong_scope: await observe_denial(target.api(`/v1/receipts/${approval_id}?scope=general`), 404),
+    wrong_telegram_user: await observe_denial(target.api(telegram_receipt_path(1, 43)), 404),
+  };
   assert.deepEqual((await simulator.inspect()).receipts, ledger.receipts);
 
-  // The first takeover had no sender. Prove replay also stays inert with a live sender.
+  // The ordinary regression also checks replay with a simulator sender available.
   const submit_jobs = db.prepare("SELECT id,item_id,status FROM jobs WHERE kind='submit_order'");
   const original_jobs = submit_jobs.all();
   assert.equal(original_jobs.length, 1);
   assert.equal(original_jobs[0]?.item_id, item_ref);
   assert.equal(original_jobs[0]?.status, "succeeded");
   await stop_role_for_tests(restored_core);
-  const replay_core = target.launch({ ...subprocess_env, ...tg.env, ...send_env });
+  const replay_core = target.launch({ ...tg.env, ...(!summary_path && send_env) });
   await wait_for_role_ready_for_tests(replay_core, "core_ready");
+  const restarted_receipts = await verify_receipts();
   function callback(update: number, user = user_id, thread = topic_id) {
     const input = telegram_callback_for_tests(update, user);
     input.callback_query.message.message_id = message_id;
@@ -338,11 +413,13 @@ test("one restored backup preserves and controls the original attempt, Watch and
   tg.updates.push(callback(2, 999), callback(3, user_id, topic_id + 1), callback(4));
   const telegram_replay = db.prepare(`SELECT id,
     json_extract(processing_json,'$.result.reason') reason FROM inbox_events WHERE source LIKE 'telegram:%' AND source_event_id=?`);
-  const replay_telegram = wait_for_for_tests(() => telegram_replay.get("4")?.reason === "already_decided", 8000);
+  const replay_telegram = wait_for_for_tests(() => typeof telegram_replay.get("4")?.reason === "string", 8000);
   const [exact, fresh] = await Promise.all([exact_replay, fresh_replay, replay_telegram]);
   assert.deepEqual(await require_status(exact, 200), original_approval);
   const fresh_result = response_body.parse(await require_status(fresh, 200));
-  assert.equal(fresh_result.reason, "already_decided");
+  const replay_reason = summary_path ? "binding_or_basis_changed" : "already_decided";
+  assert.equal(fresh_result.reason, replay_reason);
+  assert.equal(telegram_replay.get("4")?.reason, replay_reason);
   const fresh_receipt = receipt.parse(await require_status(await target.api(`/v1/receipts/${new_request_id}?scope=${scope}`), 200));
   assert.equal(telegram_replay.get("2"), undefined);
   assert.equal(telegram_replay.get("3"), undefined);
@@ -350,7 +427,7 @@ test("one restored backup preserves and controls the original attempt, Watch and
   assert.equal(replay_receipt.event_ref, telegram_replay.get("4")?.id);
   assert.equal(replay_receipt.scope_ref, first.value.scope_ref);
   assert.notEqual(replay_receipt.event_ref, first.value.event_ref);
-  assert.equal((await target.api(telegram_receipt_path(4, 999))).status, 404);
+  const unauthorized_telegram_replay_receipt = await observe_denial(target.api(telegram_receipt_path(4, 999)), 404);
   const decisions = db.prepare(`SELECT d.id,d.input_id,d.outcome FROM proposal_decisions d
     JOIN proposal_decision_items i ON i.decision_id=d.id WHERE i.item_id=? ORDER BY d.rowid`).all(item_ref);
   assert.deepEqual(new Map(decisions.map(row => [row.input_id, row.outcome])), new Map([
@@ -380,7 +457,8 @@ test("one restored backup preserves and controls the original attempt, Watch and
     [deferred_item]: "deferred", [pending_item]: "rejected",
   });
   assert.equal(db.prepare("SELECT count(*) AS n FROM trading_sessions").get()?.n, 1);
-  assert.equal(db.prepare("SELECT count(*) AS n FROM watches").get()?.n, 2);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM watches").get()?.n, 3);
+  assert.deepEqual(read_watch(interrupted_watch_ref), interrupted_watch);
   assert.deepEqual(timer_follow.all(timer_ref), follow);
   assert.equal([...tg.messages.values()].filter(entry => String(entry.text).includes("synthetic due review")).length, 1);
   assert.deepEqual(submit_jobs.all(), original_jobs);
@@ -390,6 +468,28 @@ test("one restored backup preserves and controls the original attempt, Watch and
   const final_ledger = await simulator.inspect();
   assert.deepEqual(final_ledger.receipts, ledger.receipts);
   await stop_role_for_tests(replay_core);
+
+  if (summary_path) {
+    const after = join(dirname(summary_path), "after.sqlite");
+    await run_recovery_for_tests(["backup", "--db", target.db, "--output", after]);
+    const before_bytes = readFileSync(backup);
+    const after_bytes = readFileSync(after);
+    for (const token of [source.token, target.token, tg.token, read_access.token, send_access.token]) {
+      assert.ok(!before_bytes.includes(token) && !after_bytes.includes(token), "A snapshot contains a fixture credential");
+    }
+    const evidence: TakeoverEvidence = {
+      format_version: 1,
+      before_sha256: createHash("sha256").update(before_bytes).digest("hex"),
+      after_sha256: createHash("sha256").update(after_bytes).digest("hex"),
+      confirmed_ids, restored_receipts, restarted_receipts, session_ref, attempt_ref: attempt.id, reconcile_job_ref: reconcile_id,
+      future_watch_ref: watch_ref, interrupted_watch_ref, timer_ref, proposal_ref: pending.proposal_ref,
+      proposed_item_ref: pending_item, deferred_item_ref: deferred_item, approval_input_ref: first.value.event_ref,
+      replay_http_input_ref: fresh_receipt.event_ref, replay_telegram_input_ref: replay_receipt.event_ref,
+      simulator_submissions: [ledger.receipts.length, reconciled_ledger.receipts.length, final_ledger.receipts.length],
+      authorization_statuses: { ...authorization_statuses, unauthorized_telegram_replay_receipt },
+    };
+    writeFileSync(summary_path, JSON.stringify(evidence, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+  }
 
   t.diagnostic(JSON.stringify({ snapshot_bytes, snapshot_pages: saved.pages, confirmed_ids: confirmed_ids.length,
     first_query_ms: first.ms, reconcile_terminal_ms: reconcile_ms, overdue_scan_terminal_ms: scan_ms,
