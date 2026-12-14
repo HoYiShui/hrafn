@@ -4,6 +4,7 @@ import { z } from "zod";
 import { build_session_context, get_session_basis, get_session_input, is_model_session_context_current,
   is_session_context_result_current } from "../context/conversation.js";
 import { list_input_watch_registrations } from "../context/session-search.js";
+import { is_watch_proposal_read_current } from "../context/watch-closes.js";
 import { is_market_watch_tool, parse_session_reply, session_tools, watch_registration_receipt } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result } from "../contracts/market.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
@@ -69,12 +70,16 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     if (input.kind !== "watch") return { ...input, active: active_input };
     return { ...input, active: active_input, event: build_market_watch_display_for_model(input.event) ?? input.event };
   });
+  const active_input = inputs.find(input => input.active);
+  const is_watch = active_input?.kind === "watch";
+  const market_observation = is_watch && active_input.event.kind === "market_observation";
   const registrations = list_input_watch_registrations(db, session_ref, active);
   const registered_watches = new Set(registrations.map(receipt => receipt.watch_ref));
   const context = { ...build_session_context(db, session_ref, scope_ref, active),
     ...(registrations.length && { watch_registrations: registrations.slice(0, 32) }) };
   const basis = get_session_basis(db, session_ref, active);
   const messages: MessageParam[] = [];
+  const replayed_model_call_refs: string[] = [];
   const watch_registration_failures: { tool_use_id: string; reason: z.infer<typeof stale_registration>["reason"] }[] = [];
   const previous = db.prepare(`SELECT m.id,m.request_json,m.response_json,s.tool_call_refs_json FROM model_calls m
     JOIN agent_steps s ON s.id=m.step_id JOIN checkpoints c ON c.id=m.input_checkpoint_id
@@ -83,8 +88,9 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   for (const row of previous) {
     const model_call_ref = z.uuid().parse(row.id);
     const request_json = z.string().parse(row.request_json);
-    const current = is_model_session_context_current(db, session_ref, active, request_json);
-    if (!current && !is_model_session_context_current(db, session_ref, active, request_json, model_call_ref)) continue;
+    const current = is_model_session_context_current(db, session_ref, active, request_json, { model_call_ref });
+    if (!current && (market_observation || !is_model_session_context_current(db, session_ref, active, request_json,
+      { model_call_ref, include_watch_cancellations: true }))) continue;
     const { content, tools } = parse_session_reply(String(row.response_json));
     // The host completes text-only replies internally. If the input is still active,
     // regenerate from the current snapshot without replaying the rejected draft or receipt.
@@ -107,11 +113,15 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     if (current) {
       if (results.every((result, index) => {
         const saved: unknown = JSON.parse(result.content);
-        if (!result.is_error && tools[index]?.tool_name === "register_watch"
+        const tool = tools[index];
+        if (!result.is_error && tool?.tool_name === "register_watch"
           && !registered_watches.has(watch_registration_receipt.parse(saved).watch_ref)) return false;
+        if (market_observation && !result.is_error && tool?.tool_name === "get_proposal_view"
+          && !is_watch_proposal_read_current(db, session_ref, tool.args_json, result.content)) return false;
         return is_session_context_result_current(db, session_ref, active, saved);
       })) {
         messages.push({ role: "assistant", content }, { role: "user", content: results });
+        replayed_model_call_refs.push(model_call_ref);
       }
       continue;
     }
@@ -130,11 +140,8 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   }
   messages.unshift({ role: "user", content: JSON.stringify({ inputs, context: { ...context,
     ...(watch_registration_failures.length && { watch_registration_failures }) }, basis }) });
-  const active_input = inputs.find(input => input.active);
-  const is_watch = active_input?.kind === "watch";
-  const market_observation = is_watch && active_input.event.kind === "market_observation";
   const tools = market_observation ? session_tools.filter(({ name }) => is_market_watch_tool(name)) : session_tools;
   const request: MessageCreateParamsNonStreaming = { model, system: market_observation ? system + close_evidence : system,
     messages, tools, max_tokens: is_watch ? 4096 : 2048, stream: false };
-  return JSON.stringify(request);
+  return { request_json: JSON.stringify(request), watch_replay_refs: market_observation ? replayed_model_call_refs : undefined };
 }

@@ -88,7 +88,8 @@ test("Session requests use the pinned version for an ongoing Episode and the new
   const claim = run_transaction(db, "write", 1, undefined, () => run_operations.claim_scope_work.run(db,
     { scope_ref: own.scope_ref, lease_owner: "synthetic", lease_ms: 10_000 }));
   assert.ok(claim);
-  const build_request_for_tests = (ref: string) => model_request.parse(JSON.parse(build_session_request(db, claim, "synthetic", ref, [ref])));
+  const build_request_for_tests = (ref: string) =>
+    model_request.parse(JSON.parse(build_session_request(db, claim, "synthetic", ref, [ref]).request_json));
   const request = build_request_for_tests(event_ref);
   const snapshot: unknown = JSON.parse(request.messages[0].content);
   assert.partialDeepStrictEqual(snapshot, {

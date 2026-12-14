@@ -1,7 +1,7 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { get_session_tool_args_json, session_assistant_content, session_context_args, watch_registration_receipt } from "../contracts/conversation.js";
+import { parse_session_reply, session_assistant_content, session_context_args, watch_registration_receipt } from "../contracts/conversation.js";
 import { episode_evidence_source } from "../contracts/session-history.js";
 import type { SessionHistoryQuery } from "../contracts/session-search.js";
 import { market_watch_source } from "../contracts/watch.js";
@@ -11,7 +11,7 @@ import { are_model_facts_current, build_episode_context, get_episode_evidence_co
   has_readable_recap_body, is_episode_evidence, is_session_recap } from "./episode-history.js";
 import { can_reference_position_review } from "./position-review.js";
 import { get_session_history_result, is_session_history_snapshot_current, list_input_watch_registrations, type WatchCancellationBatch } from "./session-search.js";
-import { create_delivered_watch_close_reader, type WatchReadReceipt } from "./watch-closes.js";
+import { create_delivered_watch_close_reader, get_watch_request_contexts, type WatchReadReceipt } from "./watch-closes.js";
 
 const readable = `r.session_id=? AND r.account_id IS NULL AND (r.kind IN ('memory','summary','evidence','correction','attribution')
   OR (r.kind='receipt' AND r.source='discussion') OR r.kind='observation' OR ${is_session_recap} OR ${is_episode_evidence})`;
@@ -216,10 +216,11 @@ function get_model_contexts(request_json: string): unknown[] {
   return contexts;
 }
 
-const reply_request = z.object({ session_id: z.uuid(), request_json: z.string() });
+const reply_request = z.object({ session_id: z.uuid(), request_json: z.string(), model_call_ref: z.string(), market_watch: z.int() });
 
 function get_reply_request(db: DatabaseSync, input_ref: string) {
-  const row = db.prepare(`SELECT c.session_id,m.request_json FROM inbox_events e
+  const row = db.prepare(`SELECT c.session_id,m.request_json,m.id model_call_ref,
+    (e.kind='watch' AND e.source='${market_watch_source}') market_watch FROM inbox_events e
     JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
     JOIN tool_calls t ON t.id=e.processing_json->>'tool_call_ref' AND t.input_id=e.id
     JOIN model_calls m ON m.id=t.model_call_id WHERE e.id=? AND e.processing_json->>'kind'='session'`).get(input_ref);
@@ -237,16 +238,26 @@ function get_watch_model_contexts(request_json: string, reads: readonly WatchRea
     const assistant = messages[index];
     const user = messages[index + 1];
     if (assistant?.role !== "assistant" || user?.role !== "user") return;
-    const uses = session_assistant_content.parse(assistant.content).filter(block => block.type === "tool_use");
+    const content = session_assistant_content.parse(assistant.content);
     const results = z.array(tool_result).parse(user.content);
-    if (!uses.length || uses.length !== results.length) return;
-    const model_call_ref = reads[read_index]?.model_call_ref;
+    const first_read = reads[read_index];
+    if (!first_read) return;
+    let original: ReturnType<typeof parse_session_reply>;
+    try {
+      original = parse_session_reply(first_read.response_json);
+    } catch {
+      return;
+    }
+    const uses = content.filter(block => block.type === "tool_use");
+    if (!uses.length || uses.length !== results.length || uses.length !== original.tools.length
+      || !isDeepStrictEqual(content, original.content)) return;
+    const model_call_ref = first_read.model_call_ref;
     for (const [position, use] of uses.entries()) {
       const read = reads[read_index++];
       const result = results[position];
       if (!read || !result || read.model_call_ref !== model_call_ref || read.tool_name !== use.name
         || read.tool_use_id !== use.id || result.tool_use_id !== use.id
-        || read.args_json !== get_session_tool_args_json(use.name, use.input) || read.content !== result.content
+        || read.args_json !== original.tools[position]?.args_json || read.content !== result.content
         || (result.is_error ?? false) !== (read.status === "failed")) return;
       if (read.status === "failed" || use.name !== "build_session_context") continue;
       const { source } = session_context_args.parse(use.input);
@@ -265,10 +276,9 @@ function get_watch_model_contexts(request_json: string, reads: readonly WatchRea
 function create_session_context_reader(db: DatabaseSync, session: string): SessionContextReader {
   const reader: SessionContextReader = {
     checking_memories: new Set(),
-    get_watch_closes: create_delivered_watch_close_reader(db, session, (input_ref, request_json, reads) => {
-      const contexts = get_watch_model_contexts(request_json, reads);
-      return !!contexts && are_session_contexts_current(db, session, reader, input_ref, contexts);
-    }, (active, source) => !!get_session_record(db, session, reader, source, active)),
+    get_watch_closes: create_delivered_watch_close_reader(db, session,
+      (input_ref, model_call_ref) => is_watch_request_current(db, session, reader, input_ref, model_call_ref),
+      (active, source) => !!get_session_record(db, session, reader, source, active)),
   };
   return reader;
 }
@@ -332,15 +342,33 @@ export function is_session_context_result_current(db: DatabaseSync, session: str
   return are_session_contexts_current(db, session, create_session_context_reader(db, session), active, get_tool_context(result));
 }
 
-export function is_model_session_context_current(db: DatabaseSync, session: string, active: string, request_json: string, model_call_ref?: string) {
-  return are_session_contexts_current(db, session, create_session_context_reader(db, session), active, get_model_contexts(request_json),
-    model_call_ref === undefined ? undefined : { input_ref: active, model_call_ref });
+function is_watch_request_current(db: DatabaseSync, session: string, reader: SessionContextReader, active: string, model_call_ref: string) {
+  try {
+    const contexts = get_watch_request_contexts(db, session, active, model_call_ref, get_watch_model_contexts);
+    return !!contexts && are_session_contexts_current(db, session, reader, active, contexts);
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof z.ZodError) return false;
+    throw error;
+  }
+}
+
+export function is_model_session_context_current(db: DatabaseSync, session: string, active: string, request_json: string,
+  call?: { model_call_ref: string; include_watch_cancellations?: boolean }) {
+  const reader = create_session_context_reader(db, session);
+  if (call && db.prepare("SELECT 1 FROM inbox_events WHERE id=? AND kind='watch' AND source=?").get(active, market_watch_source)) {
+    return is_watch_request_current(db, session, reader, active, call.model_call_ref);
+  }
+  return are_session_contexts_current(db, session, reader, active, get_model_contexts(request_json),
+    call?.include_watch_cancellations ? { input_ref: active, model_call_ref: call.model_call_ref } : undefined);
 }
 
 function is_readable_session_reply_current(db: DatabaseSync, input_ref: string, reader?: SessionContextReader) {
   const row = get_reply_request(db, input_ref);
-  return !row || are_session_contexts_current(db, row.session_id, reader ?? create_session_context_reader(db, row.session_id),
-    input_ref, get_model_contexts(row.request_json));
+  if (!row) return true;
+  reader ??= create_session_context_reader(db, row.session_id);
+  return row.market_watch
+    ? is_watch_request_current(db, row.session_id, reader, input_ref, row.model_call_ref)
+    : are_session_contexts_current(db, row.session_id, reader, input_ref, get_model_contexts(row.request_json));
 }
 
 export function is_session_reply_current(db: DatabaseSync, input_ref: string) {
