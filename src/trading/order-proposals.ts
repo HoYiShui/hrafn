@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { nonnegative_decimal } from "../adapters/exchanges/hyperliquid/native.js";
-import { order_intent, order_publication, order_receipt, type OrderIntentFields, type OrderReplacement,
+import { order_confirmation, order_intent, order_publication, order_receipt, type OrderIntentFields, type OrderReplacement,
   type OrderSelection } from "../contracts/order-proposals.js";
 import { build_testnet_basis, testnet_basis, testnet_job, type TestnetGrant } from "../contracts/hl-testnet.js";
 import { refuse_session_command, type SessionInput } from "../contracts/session.js";
@@ -14,7 +14,7 @@ import { is_testnet_grant_active, is_testnet_intent_allowed, TestnetDecimal } fr
 import { get_protected_cancel_target, get_protected_cancel_warning } from "./hl-testnet-protected-cancel.js";
 import { protected_cancel_basis } from "./hl-testnet-records.js";
 import { has_demo_account } from "./bindings.js";
-import { get_actionable_order_item_refs, get_proposal_view, record_proposal_decision, seal_proposal_view } from "./proposal-views.js";
+import { get_actionable_order_item_refs, get_proposal_view, read_proposal_view, record_proposal_decision, seal_proposal_view } from "./proposal-views.js";
 import { execution_observation_ref, get_execution_observation } from "./synthetic-execution-facts.js";
 
 export const simulation_payload = JSON.stringify({ simulation: true });
@@ -329,6 +329,20 @@ function has_protected_cancel_warning(view: { display: unknown; items: readonly 
   return view.items.length === 1 && display.success && display.data.text.split("\n").includes(get_protected_cancel_warning(protection));
 }
 
+function has_superseded_order_observation(db: DatabaseSync, input: OrderContext,
+  view: { simulation: boolean; sealed_at: number }, item: { intent: OrderIntentFields; basis: OrderBasis }) {
+  const { intent, basis } = item;
+  if (!view.simulation || intent.action !== "place" || basis.account_observation === null) return false;
+  let observation_ref = basis.account_observation?.record_ref;
+  if (observation_ref === undefined) {
+    const original = get_execution_observation(db, {
+      account_ref: intent.account_ref, session_ref: input.session_ref, binding_ref: intent.binding_ref, generation: basis.generation,
+    }, { kind: "legacy", at: view.sealed_at });
+    if (original.kind === "observation") observation_ref = original.source.record_ref;
+  }
+  return observation_ref !== undefined && !!db.prepare("SELECT 1 FROM context_records WHERE supersedes_id=?").get(observation_ref);
+}
+
 function get_order_items(db: DatabaseSync, input: Pick<SessionInput, "session_ref">, view_ref: string) {
   const view = get_proposal_view(db, input.session_ref, view_ref);
   if (!view || !view.items.every(item => item.kind === "order")) return null;
@@ -339,6 +353,35 @@ function get_order_items(db: DatabaseSync, input: Pick<SessionInput, "session_re
   return { ...view, simulation, actionable_item_refs, items: view.items.map(item => {
     const basis = order_basis.parse(by_item.get(item.item_ref));
     return { ...item, basis, intent: order_intent.parse(JSON.parse(item.intent_json)) };
+  }) };
+}
+
+export function list_current_order_choices(db: DatabaseSync, input: OrderContext & { simulate: boolean }, view_ref: string) {
+  const view = get_order_items(db, input, view_ref);
+  if (!view?.current || view.simulation !== input.simulate || db.prepare(`SELECT 1 FROM inbox_events e
+    JOIN conversation_scopes c ON c.id=e.scope_id AND c.session_id=?
+    WHERE e.kind='user_message' AND e.semantic_status IN ('pending','needs_clarification') LIMIT 1`).get(input.session_ref)) return [];
+  return view.items.flatMap((item, index) => item.approval_decision_id === null
+    && (item.status === "proposed" || item.status === "deferred")
+    && view.actionable_item_refs?.includes(item.item_ref) !== false && has_current_order_basis(db, input, item)
+    && !has_superseded_order_observation(db, input, view, item) ? [index + 1] : []);
+}
+
+export function read_http_proposal_view(db: DatabaseSync, args: {
+  session_ref: string; view_ref: string; simulate?: boolean | undefined; testnet?: TestnetGrant | undefined;
+}) {
+  const { session_ref, view_ref } = args;
+  const view = read_proposal_view(db, session_ref, view_ref);
+  if (!view) return null;
+  const approval = order_confirmation.safeParse(view.approve);
+  if (!approval.success) return view;
+  const version_ref = z.uuid().nullable().parse(db.prepare("SELECT default_version_id FROM trading_sessions WHERE id=?")
+    .get(session_ref)?.default_version_id);
+  const choices = list_current_order_choices(db, { ...args, version_ref, now: Date.now(), simulate: args.simulate === true }, view_ref);
+  const actionable_item_refs = approval.data.args.item_refs.filter((_, index) => choices.includes(index + 1));
+  const { approve: _, ...display } = view;
+  return { ...display, actionable_item_refs, ...(actionable_item_refs.length > 0 && {
+    approve: { ...approval.data, args: { ...approval.data.args, item_refs: actionable_item_refs } },
   }) };
 }
 
@@ -360,9 +403,11 @@ function get_retained_order_availability(db: DatabaseSync, input: SessionInput, 
     case "failed": return { kind: "inactive", status: "执行失败" };
     case "deferred":
       if (item.approval_decision_id !== null) return { kind: "inactive", status: "已暂缓，原批准已取消，不可再次批准" };
-      if (!has_current_order_basis(db, input, item)) return { kind: "inactive", status: "已暂缓，原依据已变化" };
+      if (!has_current_order_basis(db, input, item) || has_superseded_order_observation(db, input, view, item)) {
+        return { kind: "inactive", status: "已暂缓，原依据已变化" };
+      }
       return { kind: "actionable", status: "已暂缓" };
-    case "proposed": return has_current_order_basis(db, input, item)
+    case "proposed": return has_current_order_basis(db, input, item) && !has_superseded_order_observation(db, input, view, item)
       ? { kind: "actionable" } : { kind: "inactive", status: "原依据已变化" };
     default: return { kind: "inactive", status: "当前不可确认" };
   }
@@ -450,8 +495,9 @@ export function record_order_confirmation(db: DatabaseSync, input: SessionInput,
     ?? (items.some(item => !["proposed", "deferred", "approved"].includes(item.status)
       || (decision === "approve" ? item.approval_decision_id !== null : has_started_submission(db, item.item_ref)))
       ? refuse_session_command("already_decided", "所选项已处理或已进入发送流程，请重新选择。") : undefined)
-    ?? (decision === "approve" && items.some(item => !has_protected_cancel_warning(view, item.basis) || !has_current_order_basis(db, input, item)
-      || view.actionable_item_refs?.includes(item.item_ref) === false)
+    ?? (decision === "approve" && items.some(item => !has_protected_cancel_warning(view, item.basis)
+      || !has_current_order_basis(db, input, item) || view.actionable_item_refs?.includes(item.item_ref) === false
+      || has_superseded_order_observation(db, input, view, item))
       ? refuse_session_command("binding_or_basis_changed", "账户授权、绑定代次、版本或计算依据已变化。") : undefined);
   const state = decision === "approve" ? "approved" : decision === "reject" ? "rejected" : "deferred";
   const approved = view.simulation ? "已批准所选项，等待账户核验和模拟提交。受理及成交以核对结果为准。"

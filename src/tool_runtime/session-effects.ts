@@ -5,8 +5,10 @@ import { source_version } from "../contracts/facts.js";
 import type { SessionInput } from "../contracts/session.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
 import { market_watch_reply } from "../contracts/watch.js";
-import { build_session_context, get_readable_record, prior_user_discussion, read_session_history } from "../context/conversation.js";
+import { build_memory_failure_notice, build_session_context, count_input_clarification_closures, get_input_memory_failure, get_readable_record, prior_user_discussion, read_session_history } from "../context/conversation.js";
 import { record_evidence } from "../context/evidence.js";
+import { are_session_clarification_targets_current, memory_clarification_question } from "../context/session-clarifications.js";
+import { build_input_memory_failure_reply, get_input_attribution_summary } from "../context/session-results.js";
 import { record_fact_attribution } from "../trading/fact-attribution.js";
 import { build_market_watch_close_label } from "../watch/close-display.js";
 import { apply_watch_command } from "../watch/lifecycle.js";
@@ -19,20 +21,20 @@ type Resolution = Extract<SessionTool, { tool_name: "record_clarification_resolu
 function record_input_processing(db: DatabaseSync, origin: SessionOrigin, { args, host }: Processing) {
   const { input, target, kind } = origin;
   const { scope_ref, input_ref, now, session_ref } = input;
-  if (args.kind === "blocking_clarification") {
-    if (kind !== "user") return null;
-    for (const ref of args.targets) {
-      if (!db.prepare(`SELECT 1 FROM proposal_items i WHERE i.session_id=?
-        AND i.${ref.kind === "item" ? "id" : "proposal_id"}=?
-        AND (i.status IN ('proposed','deferred') OR (i.kind='order' AND i.status='approved'
-          AND EXISTS (SELECT 1 FROM jobs j WHERE j.item_id=i.id AND j.kind='submit_order' AND j.status IN ('queued','running'))
-          AND NOT EXISTS (SELECT 1 FROM order_attempts a WHERE a.item_id=i.id AND a.status<>'prepared')))`)
-        .get(session_ref, ref.kind === "item" ? ref.item_ref : ref.proposal_ref)) return null;
-    }
-  }
   const blocking = args.kind === "blocking_clarification";
-  const outcome = kind === "fixed_watch" ? { kind: "no_reply" as const, reason: "already_addressed", explanation: "Fixed reminder recorded by core" }
-    : blocking ? { kind: "reply" as const, reply: args.question } : args.outcome;
+  if (blocking && (kind !== "user" || !are_session_clarification_targets_current(db, session_ref, args.targets))) return null;
+  const memory_failure = kind === "user" ? get_input_memory_failure(db, input_ref) : undefined;
+  const closed_clarifications = memory_failure ? count_input_clarification_closures(db, session_ref, input_ref) : 0;
+  const attribution = memory_failure ? get_input_attribution_summary(db, session_ref, input_ref) : undefined;
+  const question = blocking ? memory_failure ? { content: memory_clarification_question } : args.question : null;
+  const outcome = memory_failure ? { kind: "reply" as const, reply: { content: [
+    build_input_memory_failure_reply(db, session_ref, input_ref, build_memory_failure_notice(memory_failure), host.model_call_ref,
+      closed_clarifications, attribution),
+    question?.content,
+  ].filter(Boolean).join("\n") } }
+    : kind === "fixed_watch" ? { kind: "no_reply" as const, reason: "already_addressed", explanation: "Fixed reminder recorded by core" }
+    : args.kind === "blocking_clarification" ? { kind: "reply" as const, reply: args.question } : args.outcome;
+  if (outcome.kind === "reply" && outcome.reply.content.length > 4096) return null;
   const message_ref = outcome.kind === "reply" ? randomUUID() : null;
   if (outcome.kind === "reply") {
     const http = target.channel === "http";
@@ -48,11 +50,13 @@ function record_input_processing(db: DatabaseSync, origin: SessionOrigin, { args
         http ? '{"kind":"api_available"}' : null);
   }
   const processing = JSON.stringify({ kind: "session", result: { session_ref }, message_ref, tool_call_ref: host.tool_call_ref,
-    basis: blocking ? "blocking_clarification" : args.basis, outcome: outcome.kind === "reply" ? { kind: "reply" } : outcome });
+    basis: blocking ? "blocking_clarification" : memory_failure ? "memory_result" : args.basis,
+    ...(memory_failure && { memory_failure }), ...(closed_clarifications && { closed_clarifications }), ...(attribution && { attribution }),
+    outcome: outcome.kind === "reply" ? { kind: "reply" } : outcome });
   const changed = db.prepare(`UPDATE inbox_events SET semantic_status=?,needs_clarification=?,clarification_json=?,
       clarification_message_id=?,processed_at=CASE WHEN ?=0 THEN max(received_at,?) END,processing_json=?
     WHERE id=? AND scope_id=? AND run_id=? AND semantic_status='pending' AND processing_json IS NULL`)
-    .run(blocking ? "needs_clarification" : "processed", Number(blocking), blocking ? JSON.stringify(args) : null,
+    .run(blocking ? "needs_clarification" : "processed", Number(blocking), question ? JSON.stringify({ ...args, question }) : null,
       blocking ? message_ref : null, Number(blocking), now, processing, input_ref, scope_ref, host.run_ref);
   if (changed.changes !== 1) throw new Error("Input processing conflict");
   return blocking ? { kind: args.kind, clarification_ref: input_ref, question_message_ref: message_ref, targets: args.targets }

@@ -138,21 +138,23 @@ const watch_cancellation_join = `LEFT JOIN tool_calls t ON t.id=w.registration_j
   AND w.status='cancelled' AND t.result_json->>'$.status'=w.status
   AND t.result_json->>'$.watch_ref'=w.id AND t.result_json->>'$.revision'=w.revision`;
 
-export function list_input_watch_registrations(db: DatabaseSync, session: string, registration_input: string, batch?: WatchCancellationBatch) {
-  // Project the committed effect for this input without reading the model request or its sibling results.
+export function list_input_watch_registrations(db: DatabaseSync, session: string, registration_input: string,
+  cancellation?: WatchCancellationBatch, { finishing_model_call_ref }: { finishing_model_call_ref?: string } = {}) {
+  // The finishing tool can report a committed registration before its own step finishes.
   const rows = db.prepare(`SELECT w.id watch_ref,r.result_json->>'$.revision' revision,r.result_json->>'$.registration' registration
     FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
     JOIN tool_calls r ON r.input_id=e.id AND r.tool_name='register_watch' AND r.status='succeeded' AND r.canonical_call_id IS NULL
     JOIN model_calls m ON m.id=r.model_call_id AND m.status='succeeded' AND m.provider='anthropic'
-    JOIN agent_steps s ON s.id=m.step_id AND s.id=r.step_id AND s.run_id=e.run_id AND s.status='succeeded'
+    JOIN agent_steps s ON s.id=m.step_id AND s.id=r.step_id AND s.run_id=e.run_id
+      AND (s.status='succeeded' OR (s.status='running' AND m.id=:finishing_model))
     JOIN checkpoints cp ON cp.id=m.input_checkpoint_id AND cp.run_id=s.run_id AND cp.state_json->>'$.active_input_ref'=e.id
     JOIN watches w ON w.id=r.result_json->>'$.watch_ref' AND w.session_id=c.session_id
       AND w.kind='observation' AND w.registration_json->>'$.input_ref'=e.id
     ${watch_cancellation_join}
     WHERE e.id=:registration_input AND e.kind='user_message' AND c.session_id=:session AND ${applicable}
       AND (w.status NOT IN ('cancelled','superseded') OR t.id IS NOT NULL)
-    ORDER BY cp.sequence DESC, r.rowid DESC`).all({ session, registration_input,
-      model: batch?.model_call_ref ?? null, cancellation_input: batch?.input_ref ?? null });
+    ORDER BY cp.sequence DESC, r.rowid DESC`).all({ session, registration_input, finishing_model: finishing_model_call_ref ?? null,
+      model: cancellation?.model_call_ref ?? null, cancellation_input: cancellation?.input_ref ?? null });
   return z.array(watch_registration_receipt).parse(rows);
 }
 

@@ -224,6 +224,12 @@ test("one restored backup preserves and controls the original attempt, Watch and
   const original_view = response_body.parse(await require_status(await source.api(view_path), 200));
   assert.equal(original_view.current, true);
   assert.deepEqual(original_view.actionable_item_refs, [deferred_item, pending_item]);
+  assert.deepEqual(original_view.approve, pending.approve);
+  const sealed_view_query = `SELECT display_json,calculation_basis_json,replacement_map_json,sealed_at FROM proposal_views WHERE id=?`;
+  const sealed_view = original_db.prepare(sealed_view_query).get(pending_view_ref);
+  assert.ok(sealed_view);
+  const { approve: _approve, ...restored_display } = original_view;
+  const disabled_view = { ...restored_display, actionable_item_refs: [] };
   const items_query = "SELECT id,status FROM proposal_items WHERE proposal_id=? ORDER BY id";
   const original_items = original_db.prepare(items_query).all(pending.proposal_ref);
   assert.deepEqual(Object.fromEntries(original_items.map(row => [row.id, row.status])), {
@@ -376,7 +382,8 @@ test("one restored backup preserves and controls the original attempt, Watch and
   const history = z.object({ session_ref: z.uuid(), orders: z.array(z.object({ status: z.string() })),
     fills: z.array(z.object({ quantity: z.string() })) }).parse(await require_status(await target.api(path), 200));
   assert.deepEqual(history, { session_ref, orders: [{ status: "cancelled" }], fills: [{ quantity: "0.004" }] });
-  assert.deepEqual(await require_status(await target.api(view_path), 200), original_view);
+  assert.deepEqual(await require_status(await target.api(view_path), 200), disabled_view);
+  assert.deepEqual(db.prepare(sealed_view_query).get(pending_view_ref), sealed_view);
   const old_api = (url: string) => fetch(`http://127.0.0.1:${target.port}${url}`, {
     headers: { Authorization: `Bearer ${source.token}` }, redirect: "error", signal: AbortSignal.timeout(6000),
   });
@@ -455,7 +462,8 @@ test("one restored backup preserves and controls the original attempt, Watch and
   const cancelled = await take_control({ kind: "cancel_watch", args: cancel });
   assert.equal(cancelled.state, "cancelled");
   assert.deepEqual(read_watch(watch_ref), { ...watch, status: "cancelled", next_due_at: null, revision: watch.revision + 1 });
-  assert.deepEqual(await require_status(await target.api(view_path), 200), original_view);
+  assert.deepEqual(await require_status(await target.api(view_path), 200), summary_path ? disabled_view : original_view);
+  assert.deepEqual(db.prepare(sealed_view_query).get(pending_view_ref), sealed_view);
   const rejected = await take_control({ kind: pending.approve.kind,
     args: { view_ref: pending_view_ref, item_refs: [pending_item], decision: "reject" } });
   assert.deepEqual(approval.extend({ state: z.literal("rejected"), proposal_ref: z.uuid(), view_ref: z.uuid(),

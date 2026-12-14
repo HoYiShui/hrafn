@@ -5,7 +5,7 @@ import type { TelegramClient, TelegramResult } from "../adapters/telegram/client
 import type { TelegramProposalSends } from "../adapters/telegram/proposal-send.js";
 import { telegram_target, type TelegramAccess } from "../adapters/telegram/protocol.js";
 import { ignore_shutdown_cancellation, retry_database_while_busy } from "../store/db.js";
-import type { TestnetReadAccess } from "../contracts/hl-testnet.js";
+import type { TestnetGrant, TestnetReadAccess } from "../contracts/hl-testnet.js";
 import type { outbox_operations, OutboxClaim, OutboxOutcome } from "./outbox-store.js";
 import type { DatabaseClient } from "../store/db-client.js";
 
@@ -123,7 +123,7 @@ function read_delivery_receipt(claim: OutboxClaim, remote: TelegramResult, chat_
       if (parsed.success && String(parsed.data.chat.id) === chat_id
           && (parsed.data.message_thread_id ?? 1) === (thread ?? 1)
           && (claim.operation === "send" || String(parsed.data.message_id) === claim.remote_message_id)) {
-        return { kind: "sent", remote_id: String(parsed.data.message_id) };
+        return { kind: "sent", remote_id: String(parsed.data.message_id), replacement_text: claim.replacement_text };
       }
     }
   }
@@ -132,18 +132,20 @@ function read_delivery_receipt(claim: OutboxClaim, remote: TelegramResult, chat_
 
 export async function run_outbox(db: Pick<DatabaseClient<typeof outbox_operations>, "execute">,
   client: TelegramClient, access: TelegramAccess, signal: AbortSignal,
-  options?: { proposal_sends?: TelegramProposalSends; testnet_access?: TestnetReadAccess },
+  options?: { proposal_sends?: TelegramProposalSends; testnet_access?: TestnetReadAccess;
+    simulate?: boolean; testnet?: TestnetGrant | undefined },
 ): Promise<void> {
   const owner = randomUUID();
-  const testnet_access = options?.testnet_access;
-  const authorization = { source: access.source, users: [...access.users], testnet_access };
+  const { testnet_access, simulate, testnet } = options ?? {};
+  const order_mode = { simulate, testnet };
+  const authorization = { source: access.source, users: [...access.users], testnet_access, ...order_mode };
   const account_ref = testnet_access?.account_ref;
   while (!signal.aborted) {
     const claim = await ignore_shutdown_cancellation(async () => {
       const next = await retry_database_while_busy(async () => {
         const now = Date.now();
         if (!await db.execute("has_due_outbox_message", account_ref ? { now, account_ref } : now, signal)) return null;
-        return db.execute("claim_outbox_message", { owner, now, account_ref }, signal);
+        return db.execute("claim_outbox_message", { owner, now, account_ref, ...order_mode }, signal);
       }, signal);
       if (!next) await setTimeout(200, undefined, { signal });
       return next;
@@ -153,7 +155,7 @@ export async function run_outbox(db: Pick<DatabaseClient<typeof outbox_operation
     let finish_proposal_send: (() => void) | undefined;
     try {
       const outcome = await ignore_shutdown_cancellation(() => deliver_message(claim, client, access, signal,
-        () => retry_database_while_busy(() => db.execute("is_outbox_claim_current", { ...identity, ...authorization }), signal),
+        () => retry_database_while_busy(() => db.execute("is_outbox_claim_current", { ...identity, ...authorization, content_json: claim.content_json }), signal),
         send => { finish_proposal_send = options?.proposal_sends?.start_proposal_send(send); }), signal);
       if (outcome === undefined) return;
       await retry_database_while_busy(() => db.execute("record_outbox_outcome", { ...identity, now: Date.now(), outcome }), signal);

@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import { testnet_grant } from "../contracts/hl-testnet.js";
 import { telegram_chat_id, telegram_message_id, telegram_target, telegram_text, topic_reply } from "../adapters/telegram/protocol.js";
 import { enqueue_message, has_sent_topic_reminder, outbox_status } from "../delivery/outbox-store.js";
 import { get_recap_command_receipt, recap_receipt_unavailable } from "../context/active-recap.js";
-import { is_session_reply_current } from "../context/conversation.js";
+import { get_legacy_memory_order_reply } from "../context/session-results.js";
+import { get_legacy_memory_clarification_reply, is_session_reply_current } from "../context/conversation.js";
 import { get_failed_text_notice, get_pending_text_notice, model_pause_notice } from "./session-text.js";
 import { failed_session_input } from "./session-queue.js";
 import { define_operation } from "../store/db-operation.js";
@@ -18,6 +20,7 @@ const topic_text = inbound_record_request.omit({ event: true }).extend({
   target: telegram_target, text: telegram_text, message_id: telegram_message_id.optional(), reply: topic_reply.optional(),
 });
 const topic_receipt_grace_ms = 2000;
+const unavailable_reply = "当前无法查看这条回复。请重新查询。";
 
 export const client_scope_operations = {
   ensure_general_scope: define_operation("write", z.int().nonnegative(), (db, now) => {
@@ -64,10 +67,20 @@ export const client_scope_operations = {
       WHERE dedupe_key=? AND scope_id=?`).get(`telegram:reply:${receipt.event_ref}`, authorization.scope_ref);
     return delivery ? { ...receipt, delivery: reply_delivery.parse(delivery) } : receipt;
   }),
-  get_client_result: define_operation("read", z.object({ event_ref: z.uuid(), scope_ref: z.string() }), (db, args) => {
+  get_client_result: define_operation("read", z.object({ event_ref: z.uuid(), scope_ref: z.string(),
+    simulate: z.boolean().optional(), testnet: testnet_grant.optional() }), (db, args) => {
     const row = db.prepare(`SELECT c.kind, e.semantic_status, r.status AS run_status, o.status, o.attempts, o.finished_at,
-      ${failed_session_input} AS input_failed, r.error_json->>'$.kind' AS run_error,
+      ${failed_session_input} AS input_failed, r.error_json->>'$.kind' AS run_error, o.id AS message_ref,
       json_extract(o.content_json,'$.text') AS text, json_extract(o.delivery_result_json,'$.kind') AS delivery,
+      CASE WHEN o.status='sent' AND o.delivery_result_json->>'$.kind'='sent' AND o.result_remote_message_id IS NOT NULL
+        THEN o.delivery_result_json->>'$.replacement_text' END AS replacement_text,
+      CASE WHEN json_type(o.delivery_result_json,'$.replacement_text')='text' THEN EXISTS (
+        SELECT 1 FROM trading_sessions s JOIN trading_systems t ON t.id=s.system_id
+        WHERE s.id=c.session_id AND s.status='active' AND t.status<>'archived' AND s.route_json=o.target_snapshot_json
+          AND (e.source='http' OR e.payload_json->'$.target'=o.target_snapshot_json)
+          AND NOT EXISTS (SELECT 1 FROM tool_calls call WHERE call.id=e.processing_json->>'$.tool_call_ref'
+            AND r.error_json->>'$.kind'='access_denied' AND r.error_json->>'$.model_call_ref'=call.model_call_id)
+      ) END AS replacement_readable,
       json_extract(e.processing_json,'$.outcome.kind') AS outcome
       FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND (c.kind='general'
         OR (c.kind='session' AND (json_extract(e.processing_json,'$.kind') IN ('session_command','withdrawn_text')
@@ -81,8 +94,12 @@ export const client_scope_operations = {
     if (row.status) {
       const delivery = reply_delivery.parse(row);
       const recap = get_recap_command_receipt(db, args.event_ref);
+      // A replacement in a successful delivery receipt is the body that was sent.
       const text = recap !== undefined ? recap?.result.text ?? recap_receipt_unavailable
-        : is_session_reply_current(db, args.event_ref) ? z.string().parse(row.text) : "当前无法查看这条回复。请重新查询。";
+        : typeof row.replacement_text === "string" ? (row.replacement_readable === 1 ? row.replacement_text : unavailable_reply)
+        : is_session_reply_current(db, args.event_ref) ? z.string().parse(row.text)
+        : get_legacy_memory_order_reply(db, z.uuid().parse(row.message_ref), args.event_ref, args)
+          ?? get_legacy_memory_clarification_reply(db, z.uuid().parse(row.message_ref), args.event_ref) ?? unavailable_reply;
       return { state: "reply" as const, text,
         delivery: row.delivery === "api_available" ? { ...delivery, status: "available" as const } : delivery };
     }

@@ -84,8 +84,8 @@ async function setup_for_tests(t: TestContext, respond: (body: string, res: Serv
     return z.looseObject({}).parse(await res.json());
   }
   const create = async (name: string) => z.uuid().parse((await post("", { name })).session_ref);
-  async function send(session: string, id: string) {
-    const response = await app.api(`/v1/messages${session && `?scope=session:${session}`}`, { method: "POST", id, body: { text: id } });
+  async function send(session: string, id: string, text = id) {
+    const response = await app.api(`/v1/messages${session && `?scope=session:${session}`}`, { method: "POST", id, body: { text } });
     assert.equal(response.status, 201);
     return z.object({ event_ref: z.uuid(), scope_ref: z.uuid() }).parse(await response.json());
   }
@@ -96,6 +96,102 @@ async function setup_for_tests(t: TestContext, respond: (body: string, res: Serv
   }
   const state = (id: string) => db.prepare("SELECT semantic_status FROM inbox_events WHERE source_event_id=?").get(id)?.semantic_status;
   return { ...app, db, core, tools, requests, start_agent, create, post, send, result, state };
+}
+
+const memory_request = z.object({ messages: z.array(z.object({ role: z.string(), content: z.unknown() })) });
+const ema_preference = "这次临时看 EMA20，帮我记住这个偏好。";
+const memory_notice = /记忆.*未成功.*上下文记录.*重试/s;
+
+for (const ending of ["text", "done", "no_reply", "retry", "mixed", "withdraw_text", "finish_text"] as const) {
+  test(`Session makes a rejected EMA20 memory visible through ${ending}`, async t => {
+    const claim = "已记住这次用 EMA20。";
+    const independent_reply = "查询结果仍然有效。".padEnd(3900, "。 ");
+    const saved_evidence = ending === "finish_text" || ending === "retry";
+    const terminal_failure = ending === "withdraw_text" || ending === "finish_text";
+    let input_ref: string;
+    const memory_args = () => ({ target: { kind: "create" }, sources: [{ record_ref: input_ref, revision: 1 }],
+      content: "本次临时看 EMA20" });
+    const app = await setup_for_tests(t, (_, res) => {
+      if (app.requests.length === 1) return answer(res, [tool("record_memory", memory_args(), "save-ema"),
+        ...(saved_evidence ? [tool("record_evidence", { ...evidence, content: { ...evidence.content, claim: ema_preference } }, "source")] : []),
+        ...(ending === "mixed" ? [tool("build_session_context", {}, "query")] : [])]);
+      if (ending === "mixed" && app.requests.length === 2) return answer(res, [tool("register_watch", { kind: "create",
+        draft: { kind: "observation", purpose: "复查", condition: "前低",
+          trigger: { kind: "review", due_at_ms: Date.now() + 60_000 } } }, "watch")]);
+      if (terminal_failure && app.requests.length < 5) return answer(res, [], "end_turn");
+      if (ending === "retry" && app.requests.length === 2) {
+        const { messages } = memory_request.parse(JSON.parse(z.string().parse(app.requests[1])));
+        const results = z.array(z.object({ tool_use_id: z.string(), content: z.string() })).parse(messages[2]?.content);
+        const source = z.object({ record_ref: z.uuid(), revision: z.int() }).parse(JSON.parse(results[1]!.content));
+        return answer(res, [tool("record_memory", { ...memory_args(), sources: [source] }, "retry-ema")]);
+      }
+      if (app.requests.length > (terminal_failure ? 4 : ending === "retry" || ending === "mixed" ? 3 : 2)) return answer(res, [text("新输入已读。")]);
+      if (ending === "text" || ending === "retry") return answer(res, [text(claim)]);
+      const outcome = ending === "no_reply" ? { kind: "no_reply", reason: "already_addressed", explanation: "已处理" }
+        : { kind: "reply", reply: { content: ending === "mixed" ? independent_reply : claim } };
+      return answer(res, [tool("record_input_processing", { kind: "done", basis: "讨论完毕", outcome,
+        ...(ending === "mixed" && { memory_failure_acknowledged: true }) }, "finish-ema")]);
+    });
+    const session = await app.create("Synthetic EMA preference");
+    if (ending === "mixed") await confirm_system_for_tests(app, session);
+    ({ event_ref: input_ref } = await app.send(session, "ema", ema_preference));
+    await app.start_agent();
+    await (terminal_failure ? wait_for_for_tests(() => !!app.db.prepare("SELECT 1 FROM agent_runs WHERE status='failed'").get(), 8000)
+      : wait_for_for_tests(() => app.state("ema") === "processed"));
+
+    const requests = app.requests.map(body => memory_request.parse(JSON.parse(body)));
+    const snapshot = JSON.parse(z.string().parse(requests[0]?.messages[0]?.content));
+    assert.deepEqual(snapshot.inputs.map(({ input_ref, text, active }: { input_ref: string; text: string; active: boolean }) =>
+      ({ input_ref, text, active })), [{ input_ref, text: ema_preference, active: true }]);
+    assert.deepEqual(requests[1]?.messages[1]?.content instanceof Array && requests[1].messages[1].content[0],
+      tool("record_memory", memory_args(), "save-ema"));
+    const rejected = { kind: "rejected", reason: "invalid_reference" };
+    const continuation = JSON.parse(z.string().parse(requests[1]?.messages[0]?.content));
+    assert.equal(continuation.context.memory_save_failed, true);
+    const results = z.array(z.unknown()).parse(requests[1]?.messages[2]?.content);
+    assert.deepEqual(results[0], { type: "tool_result", tool_use_id: "save-ema", is_error: true, content: JSON.stringify(rejected) });
+    const calls = app.db.prepare(`SELECT tool_name,status,error_json FROM tool_calls WHERE input_id=? ORDER BY rowid`).all(input_ref);
+    assert.deepEqual({ ...calls[0] }, { tool_name: "record_memory", status: "failed", error_json: JSON.stringify(rejected) });
+    const memory_count = app.db.prepare("SELECT count(*) n FROM context_records WHERE kind='memory'").get()?.n;
+    assert.equal(memory_count, ending === "retry" ? 1 : 0);
+    const result = await app.result(session, "ema");
+    t.diagnostic(JSON.stringify({ memory: rejected, memory_count, state: result.state,
+      text: typeof result.text === "string" ? result.text.slice(0, 140) : undefined, notice: result.notice }));
+    if (terminal_failure) {
+      assert.equal(result.state, "failed");
+      assert.match(String(result.notice), new RegExp(ending));
+      assert.match(String(result.notice), memory_notice);
+      const closed = await app.post(session, { kind: ending, input_ref });
+      assert.equal(closed.state, ending === "finish_text" ? "finished" : "withdrawn");
+      assert.match(String(closed.text), memory_notice);
+      if (saved_evidence) {
+        assert.deepEqual(closed.retained_refs, app.db.prepare("SELECT id FROM context_records WHERE kind='evidence'").all().map(row => row.id));
+      }
+    } else {
+      assert.equal(calls.at(-1)?.status, "succeeded");
+      assert.equal(result.state, "reply");
+      if (ending === "retry") assert.equal(result.text, claim);
+      else {
+        assert.match(String(result.text), memory_notice);
+        assert.ok(!String(result.text).includes(claim));
+        if (ending === "mixed") {
+          assert.deepEqual(calls.filter(call => call.status !== "succeeded").map(call => call.tool_name), ["record_memory"]);
+          assert.ok(calls.some(call => call.tool_name === "register_watch" && call.status === "succeeded"), JSON.stringify(calls));
+          assert.match(String(result.text), /已保存 1 项观察登记/);
+          assert.match(String(result.text), /单独.*提问/);
+          assert.ok(!String(result.text).includes(independent_reply));
+          assert.ok(String(result.text).length <= 4096);
+          assert.equal(app.db.prepare("SELECT count(*) n FROM watches").get()?.n, 1);
+        }
+      }
+    }
+    await app.send(session, "next-ema", "请继续讨论其他内容。");
+    await wait_for_for_tests(() => app.state("next-ema") === "processed");
+    assert.equal((await app.result(session, "next-ema")).text, "新输入已读。");
+    const next = memory_request.parse(JSON.parse(z.string().parse(app.requests.at(-1))));
+    assert.equal(next.messages.length, 1);
+    assert.equal(JSON.parse(z.string().parse(next.messages[0]?.content)).context.memory_save_failed, undefined);
+  });
 }
 
 test("Session parses a selected order from active text and blocks approval if later text has arrived", async t => {
@@ -194,6 +290,8 @@ test("a native reply keeps its original order display and closes a change questi
   const unclear = "第二项得改改";
   const change = "去掉第二项，保留第一项";
   const approve = "第一项按展示的市价减仓，我确认";
+  const mixed = "请准备相同提案并记住临时偏好";
+  let mixed_turn = 0;
   let intents: object[] = [];
   let view = "";
   let proposal = "";
@@ -203,9 +301,15 @@ test("a native reply keeps its original order display and closes a change questi
   const app = await setup_for_tests(t, (body, res) => {
     const request = JSON.parse(body);
     const active = JSON.parse(request.messages[0].content).inputs.find((input: { active: boolean }) => input.active);
-    if (active.text === initial) {
-      return answer(res, [tool("create_proposal", { items: intents.map(intent => ({ kind: "order", intent })) })]);
+    const proposal_tool = () => tool("create_proposal", { items: intents.map(intent => ({ kind: "order", intent })) });
+    if (active.text === mixed) {
+      mixed_turn++;
+      if (mixed_turn === 1) return answer(res, [tool("record_memory", { target: { kind: "create" },
+        sources: [{ record_ref: active.input_ref, revision: 1 }], content: "临时偏好" }), proposal_tool()]);
+      if (mixed_turn === 2) return answer(res, [proposal_tool()]);
+      return answer(res, [text("提案处理说明。")]);
     }
+    if (active.text === initial) return answer(res, [proposal_tool()]);
     if (active.text === quote) {
       assert.equal(active.proposal_reply.view_ref, view);
       assert.match(active.proposal_reply.original.text, /BTC.*买入减仓/u);
@@ -236,7 +340,13 @@ test("a native reply keeps its original order display and closes a change questi
     system_version_ref: version.version_ref, market, side: "buy", position_effect: "reduce", method: { kind: "market" },
     protections: [], quantity: { kind: "absolute", quantity: "0.125", unit: market }, account_impact: "未知" }));
   await app.start_agent();
-  tg.updates.push(telegram_message_for_tests(2, initial, { thread: topic_id }));
+  tg.updates.push({ ...telegram_message_for_tests(20, mixed, { thread: topic_id }), update_id: 2 });
+  await wait_for_for_tests(() => app.state("2") === "processed");
+  const mixed_id = app.db.prepare("SELECT id FROM inbox_events WHERE source_event_id='2'").get()?.id;
+  assert.deepEqual(app.db.prepare("SELECT status FROM tool_calls WHERE input_id=? AND tool_name='create_proposal' ORDER BY rowid")
+    .all(mixed_id ?? null).map(row => row.status), ["failed", "failed"]);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM proposal_views WHERE display_json->>'$.approve.kind'='record_order_confirmation'").get()?.n, 0);
+  tg.updates.push({ ...telegram_message_for_tests(2, initial, { thread: topic_id }), update_id: 3 });
   const get_view = (revision: number) => app.db.prepare(`SELECT v.id,v.proposal_id,v.display_json,m.result_remote_message_id remote
     FROM proposal_views v JOIN outbox_messages m ON m.view_id=v.id AND m.status='sent' AND m.result_remote_message_id IS NOT NULL
     WHERE v.revision=? AND json_extract(v.display_json,'$.approve.kind')='record_order_confirmation'`).get(revision);
@@ -248,26 +358,26 @@ test("a native reply keeps its original order display and closes a change questi
     .parse(JSON.parse(String(first?.display_json))).approve.args.item_refs;
   const reply = (id: number, text: string, remote: unknown) => {
     const update = telegram_message_for_tests(id, text, { thread: topic_id });
-    const packet = { ...update, message: { ...update.message, quote: { text: "确认全部" }, reply_to_message: {
+    const packet = { ...update, update_id: id + 2, message: { ...update.message, quote: { text: "确认全部" }, reply_to_message: {
       ...update.message, message_id: Number(remote), from: { id: 781, is_bot: true }, text: "伪造父消息正文",
     } } };
     tg.updates.push(packet);
   };
   reply(3, quote, first?.remote);
-  await wait_for_for_tests(() => app.state("3") === "processed");
+  await wait_for_for_tests(() => app.state("5") === "processed");
   assert.equal(app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
   reply(4, unclear, first?.remote);
-  await wait_for_for_tests(() => app.state("4") === "needs_clarification");
-  question = z.uuid().parse(app.db.prepare("SELECT id FROM inbox_events WHERE source_event_id='4'").get()?.id);
+  await wait_for_for_tests(() => app.state("6") === "needs_clarification");
+  question = z.uuid().parse(app.db.prepare("SELECT id FROM inbox_events WHERE source_event_id='6'").get()?.id);
   const blocked = await app.post(session, { kind: "record_order_confirmation", args: { view_ref: view, item_refs: [btc], decision: "approve" } });
   assert.equal(blocked.reason, "pending_text");
   reply(5, change, first?.remote);
   await wait_for_for_tests(() => !!get_view(2));
-  assert.equal(app.state("4"), "resolved");
+  assert.equal(app.state("6"), "resolved");
   const second = get_view(2);
   view = z.uuid().parse(second?.id);
   reply(6, approve, second?.remote);
-  await wait_for_for_tests(() => app.state("6") === "processed");
+  await wait_for_for_tests(() => app.state("8") === "processed");
   assert.equal(app.db.prepare("SELECT item_id FROM jobs WHERE kind='submit_order'").get()?.item_id, btc);
   assert.equal(app.db.prepare("SELECT status FROM proposal_items WHERE id=?").get(eth)?.status, "superseded");
   await wait_for_for_tests(() => [...tg.messages.values()].some(message => String(message.text).includes("已批准所选项")));
