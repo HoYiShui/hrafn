@@ -312,7 +312,7 @@ test("Testnet preserves prior facts when late fills contradict a snapshot before
     if (lookup === stop_loss_cloid) {
       return confirmed ? { status: "order", order: { status: "reduceOnlyRejected", statusTimestamp: at + 10,
         order: native_order({ timestamp: at, oid: 42, cloid: lookup, side: "A", limitPx: "1700", sz: "1",
-          triggerPx: "1750", isTrigger: true, reduceOnly: true }) } } : { status: "unknownOid" };
+          triggerPx: "1750", isTrigger: true, reduceOnly: true, orderType: "Stop Limit" }) } } : { status: "unknownOid" };
     }
     return { status: "order", order: { status: confirmed ? "marginCanceled" : "open", statusTimestamp: at + 10,
       order: native_order({ timestamp: at, sz: confirmed ? "0.625" : "0.75", cloid }) } };
@@ -355,7 +355,7 @@ test("A silent market Watch preserves Testnet notifications to the original Topi
     if (lookup === stop_loss_cloid) {
       return confirmed ? { status: "order", order: { status: "reduceOnlyRejected", statusTimestamp: at + 10,
         order: native_order({ timestamp: at, oid: 42, cloid: lookup, side: "A", limitPx: "1700", sz: "1",
-          triggerPx: "1750", isTrigger: true, reduceOnly: true }) } } : { status: "unknownOid" };
+          triggerPx: "1750", isTrigger: true, reduceOnly: true, orderType: "Stop Limit" }) } } : { status: "unknownOid" };
     }
     return { status: "order", order: { status: confirmed ? "marginCanceled" : "open", statusTimestamp: confirmed ? at + 10 : at,
       order: native_order({ timestamp: at, sz: confirmed ? "0.555" : "0.75", cloid }) } };
@@ -562,7 +562,7 @@ test("Testnet rechecks a rate-limited protection risk notice after restart", { t
       const rows: object[] = [];
       await start_info_for_tests(t, () => rows, lookup => ({ status: "order", order: lookup === stop_loss_cloid
         ? { status: "reduceOnlyRejected", statusTimestamp: at + 10, order: native_order({ timestamp: at, oid: 42,
-          cloid: lookup, side: "A", limitPx: "1700", sz: "1", triggerPx: "1750", isTrigger: true, reduceOnly: true }) }
+          cloid: lookup, side: "A", limitPx: "1700", sz: "1", triggerPx: "1750", isTrigger: true, reduceOnly: true, orderType: "Stop Limit" }) }
         : { status: "open", statusTimestamp: at, order: native_order({ timestamp: at, sz: "0.75", cloid }) } }));
       const fixture_fetch = globalThis.fetch;
       t.mock.method(globalThis, "fetch", (input: Parameters<typeof fetch>[0], init?: RequestInit) =>

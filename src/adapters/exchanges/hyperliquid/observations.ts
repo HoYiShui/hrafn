@@ -12,7 +12,28 @@ const fill = z.object({ coin: market, side, hash, tid: wire_id, oid: wire_id, ti
 const basic_order = z.object({ coin: market, side, limitPx: nonnegative_decimal, sz: nonnegative_decimal, oid: wire_id,
   timestamp: wire_time, origSz: positive_decimal, cloid: cloid.nullish() });
 const detailed_order = basic_order.extend({ isTrigger: z.boolean(), triggerPx: nonnegative_decimal,
-  reduceOnly: z.boolean(), isPositionTpsl: z.boolean(), children: z.array(z.unknown()) });
+  reduceOnly: z.boolean(), isPositionTpsl: z.boolean(), children: z.array(z.unknown()),
+  orderType: z.unknown().optional(), triggerCondition: z.unknown().optional(), tif: z.unknown().optional() });
+const protection_limit_type = z.enum(["Take Profit Limit", "Stop Limit"]);
+const triggered_protection = z.object({ orderType: protection_limit_type, isTrigger: z.literal(false), triggerPx: z.literal("0"),
+  triggerCondition: z.literal("Triggered"), tif: z.literal("Gtc"), reduceOnly: z.literal(true),
+  isPositionTpsl: z.literal(false), children: z.tuple([]) });
+type ProtectionOrder = { kind: "original"; order_type: z.output<typeof protection_limit_type> | undefined }
+  | { kind: "triggered"; order_type: z.output<typeof protection_limit_type> } | { kind: "unsupported" };
+
+function parse_testnet_protection_order(order: z.output<typeof detailed_order>): ProtectionOrder {
+  if (order.isTrigger) {
+    const order_type = protection_limit_type.safeParse(order.orderType).data;
+    if (order.children.length === 0 && (order.orderType === undefined || order_type !== undefined)) {
+      return { kind: "original", order_type };
+    }
+  } else {
+    const triggered = triggered_protection.safeParse(order);
+    if (triggered.success) return { kind: "triggered", order_type: triggered.data.orderType };
+  }
+  return { kind: "unsupported" };
+}
+
 export const native_order_status = z.enum(["open", "filled", "canceled", "triggered", "rejected", "marginCanceled",
   "vaultWithdrawalCanceled", "openInterestCapCanceled", "selfTradeCanceled", "reduceOnlyCanceled", "siblingFilledCanceled",
   "delistedCanceled", "liquidatedCanceled", "scheduledCancel", "tickRejected", "minTradeNtlRejected", "perpMarginRejected",
@@ -53,7 +74,8 @@ type OrderFact = Readonly<FactIdentity & {
 }>;
 export type OrderObservation = Readonly<{ fact: OrderFact } & (
   { source: "rest_order_status"; lookup: OrderLookup; details: Readonly<{ is_trigger: boolean;
-      trigger_price: z.output<typeof nonnegative_decimal>; reduce_only: boolean; position_tpsl: boolean; children: readonly unknown[] }> } |
+      trigger_price: z.output<typeof nonnegative_decimal>; reduce_only: boolean; position_tpsl: boolean; children: readonly unknown[];
+      protection_order?: ProtectionOrder }> } |
   { source: "ws_order_updates" }
 )>;
 export type Observation = Readonly<{ scope: AccountScope; observed_at_ms: z.output<typeof timestamp_ms>;
@@ -148,7 +170,9 @@ export function parse_exchange_observation(expected_scope: AccountScope, input: 
         throw new Error("Hyperliquid order status does not match its lookup");
       }
       const details = { is_trigger: order.isTrigger, trigger_price: order.triggerPx, reduce_only: order.reduceOnly,
-        position_tpsl: order.isPositionTpsl, children: order.children };
+        position_tpsl: order.isPositionTpsl, children: order.children,
+        ...(scope.network === "testnet" && (order.isTrigger || order.triggerCondition === "Triggered")
+          ? { protection_order: parse_testnet_protection_order(order) } : {}) };
       return { ...metadata, kind: "orders", source, orders: [{ source, lookup, details,
         fact: parse_order_fact(scope, result.order, observed_at_ms) }] };
     }
