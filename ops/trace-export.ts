@@ -1,7 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, constants, copyFileSync, mkdtempDisposableSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempDisposableSync, readFileSync,
+  rmdirSync, statSync, writeFileSync,
+} from "node:fs";
 import { open } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
 import { z } from "zod";
@@ -21,7 +24,7 @@ const authorization = z.strictObject({
 });
 
 type TraceErrorCode = RecoveryFailure["code"] | "unauthorized" | "local_operation_failed"
-  | "session_unavailable" | "invalid_projection" | "receipt_publication_failed";
+  | "session_unavailable" | "invalid_projection" | "destination_reserved" | "receipt_publication_failed";
 
 class TraceFailure extends Error {
   constructor(readonly code: TraceErrorCode) {
@@ -270,19 +273,80 @@ function parse_export_args(args: string[]) {
 
 type ExportRequest = ReturnType<typeof parse_export_args>;
 
-function get_receipt_destination(path: string, request: ExportRequest): string {
-  const destination = get_private_path(path);
-  for (const other of [request.backup, request.grant_path, request.output]) {
-    let candidate = resolve(other);
-    try {
-      candidate = get_private_path(other);
-    } catch {
-      // An unsafe or missing parent will be reported by the export itself.
-    }
-    if (destination === candidate) throw new TraceFailure("unsafe_path");
+const reservation_dir = ".hrafn-trace-reservations";
+const sqlite_sidecar_suffixes = ["-journal", "-wal", "-shm"];
+
+function check_trace_destination_name(path: string): void {
+  const name = basename(resolve(path)).toLowerCase();
+  if (name === reservation_dir || sqlite_sidecar_suffixes.some(suffix => name.endsWith(suffix))) {
+    throw new TraceFailure("unsafe_path");
   }
+}
+
+function check_trace_path_aliases(destination: string, other_paths: string[]): void {
+  const parent = dirname(destination);
+  const { dev, ino } = statSync(parent);
+  const names = other_paths.flatMap(path => {
+    try {
+      const candidate = get_private_path(path);
+      const stat = statSync(dirname(candidate));
+      return stat.dev === dev && stat.ino === ino ? [basename(candidate)] : [];
+    } catch {
+      // The export checks unsafe or missing parents when it accesses those paths.
+      return [];
+    }
+  });
+  const reserved_names = [reservation_dir, ...names, ...names.flatMap(name => sqlite_sidecar_suffixes.map(suffix => name + suffix))];
+  // Ask the filesystem which spellings name the same entry, including paths that do not exist yet.
+  using probe = mkdtempDisposableSync(join(parent, ".hrafn-trace-names-"));
+  writeFileSync(join(probe.path, basename(destination)), "", { flag: "wx", mode: 0o600 });
+  if (reserved_names.some(name => existsSync(join(probe.path, name)))) throw new TraceFailure("unsafe_path");
+}
+
+function has_errno(error: unknown, code: string): boolean {
+  return error instanceof Error && "code" in error && error.code === code;
+}
+
+function reserve_trace_destination(destination: string): Disposable {
   check_destination(destination);
-  return destination;
+  const directory = join(dirname(destination), reservation_dir);
+  const reservation = join(directory, basename(destination));
+  while (true) {
+    try {
+      mkdirSync(directory, { mode: 0o700 });
+    } catch (error) {
+      if (!has_errno(error, "EEXIST")) throw error;
+      const stat = lstatSync(directory, { throwIfNoEntry: false });
+      if (!stat) continue;
+      if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o700) {
+        throw new TraceFailure("unsafe_path");
+      }
+    }
+    try {
+      mkdirSync(reservation, { mode: 0o700 });
+      break;
+    } catch (error) {
+      if (has_errno(error, "ENOENT")) continue; // Another publisher removed the empty directory.
+      if (!has_errno(error, "EEXIST")) throw error;
+      check_destination(destination);
+      throw new TraceFailure("destination_reserved");
+    }
+  }
+  const lease = { [Symbol.dispose]() {
+    rmdirSync(reservation);
+    try {
+      rmdirSync(directory);
+    } catch (error) {
+      if (!has_errno(error, "ENOENT") && !has_errno(error, "ENOTEMPTY") && !has_errno(error, "EEXIST")) throw error;
+    }
+  } };
+  try {
+    check_destination(destination);
+    return lease;
+  } catch (error) {
+    lease[Symbol.dispose]();
+    throw error;
+  }
 }
 
 async function verify_backup_digest(path: string, expected: string): Promise<void> {
@@ -295,7 +359,7 @@ async function verify_backup_digest(path: string, expected: string): Promise<voi
 
 type TraceRecords = ReturnType<typeof list_trace_records>;
 type CoverageGap = { type: "market_watch_state" } & (
-  { reason: "unsupported_snapshot" } | { reason: "no_persisted_state"; watches: number }
+  { reason: "unsupported_snapshot" } | { reason: "legacy_state_not_projected" | "no_persisted_state"; watches: number }
 );
 
 function get_trace_coverage(db: DatabaseSync, session: string, records: TraceRecords, has_market_state: boolean) {
@@ -303,10 +367,16 @@ function get_trace_coverage(db: DatabaseSync, session: string, records: TraceRec
   for (const { type } of records) records_by_type[type] = (records_by_type[type] ?? 0) + 1;
   const missing: CoverageGap[] = [];
   if (has_market_state) {
-    const watches = integer.parse(db.prepare(`SELECT count(*) AS missing FROM watches
-      WHERE ${owned_session} AND ${market_watch}
-      AND NOT EXISTS (SELECT 1 FROM market_watch_state WHERE watch_id = watches.id)`).get({ session })?.missing);
-    if (watches > 0) missing.push({ type: "market_watch_state", reason: "no_persisted_state", watches });
+    const counts = db.prepare(`SELECT count(*) AS total, count(*) FILTER (WHERE
+      json_extract(registration_json, '$.market_checked_slot_ms') IS NOT NULL
+      OR json_extract(registration_json, '$.market_bid_baseline') IS NOT NULL
+      OR json_extract(registration_json, '$.market_last_trigger_at_ms') IS NOT NULL) AS legacy
+      FROM watches WHERE ${owned_session} AND ${market_watch}
+      AND NOT EXISTS (SELECT 1 FROM market_watch_state WHERE watch_id = watches.id)`).get({ session });
+    const legacy = integer.parse(counts?.legacy);
+    const unsampled = integer.parse(counts?.total) - legacy;
+    if (legacy > 0) missing.push({ type: "market_watch_state", reason: "legacy_state_not_projected", watches: legacy });
+    if (unsampled > 0) missing.push({ type: "market_watch_state", reason: "no_persisted_state", watches: unsampled });
   } else {
     missing.push({ type: "market_watch_state", reason: "unsupported_snapshot" });
   }
@@ -346,21 +416,29 @@ function publish_trace_receipt(path: string, data: object): void {
 
 export async function export_trace(args: string[]) {
   const request = parse_export_args(args);
-  const { backup, session, output } = request;
-  let receipt: string | undefined;
+  const { backup, grant_path, session, output } = request;
+  check_trace_destination_name(output);
+  using publications = new DisposableStack();
+  const receipt = request.receipt ? get_private_path(request.receipt) : undefined;
+  if (receipt !== undefined) {
+    check_trace_destination_name(receipt);
+    check_trace_path_aliases(receipt, [backup, grant_path, output]);
+    publications.use(reserve_trace_destination(receipt));
+  }
+
   let authorization_result: "unverified" | "granted" | "denied" = "unverified";
   let delivered: ReturnType<typeof read_trace>["summary"] = null;
   let failure: TraceFailure | undefined;
   try {
-    if (request.receipt) receipt = get_receipt_destination(request.receipt, request);
     const grant = read_authorization(request);
     const source = get_private_path(backup);
     check_private_file(source, true);
     await verify_backup_digest(source, grant.backup_sha256);
     authorization_result = "granted";
-    check_standalone_database(source);
     const destination = get_private_path(output);
-    check_destination(destination);
+    check_trace_path_aliases(destination, [source, grant_path]);
+    check_standalone_database(source);
+    publications.use(reserve_trace_destination(destination));
 
     using temporary = mkdtempDisposableSync(join(dirname(destination), ".hrafn-trace-"));
     const snapshot = join(temporary.path, "snapshot.sqlite");

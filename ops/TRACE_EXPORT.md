@@ -36,8 +36,10 @@
 | --- | --- |
 | `denied` | 在打开 SQLite 前拒绝。`coverage` 和 `artifact` 为 `null`。 |
 | `not_delivered` | 本次未发布 Trace，例如备份结构未知、授权 Session 在备份中缺失或目标已占用。`coverage` 和 `artifact` 为 `null`。 |
-| `partial` | 已发布 Trace。`missing` 标明已知旧结构缺少 `market_watch_state`，或当前结构中有多少个行情 Watch 尚无持久采样状态。 |
+| `partial` | 已发布 Trace。`missing` 标明哪类行情 Watch 采样状态未能投影。 |
 | `complete` | 已发布 Trace，`missing` 为空。完成范围限于下述脱敏投影。 |
+
+`missing` 中的 `unsupported_snapshot` 表示已知旧结构缺少 `market_watch_state` 表。当前结构中，`legacy_state_not_projected` 计入仅在旧版注册字段中保留了采样状态的 Watch，`no_persisted_state` 计入两处均无采样状态的 Watch。
 
 `coverage.records_by_type` 计数以实际发布记录为准。`artifact` 包含 Trace 的格式版本、记录数、字节数和 SHA-256。用 `shasum -a 256 "$trace_json"` 与 `artifact.sha256` 核对。本次失败时 `error` 记录固定原因。授权清单选中的 Session 在库中不存在时，回执为 `not_delivered`，原因是 `session_unavailable`，命令仍沿用 `unauthorized` 错误码。发布完整或部分 Trace 且回执成功时，退出码为 `0`。参数错误退出 `2`，授权、处理或发布错误退出 `1`。标准输出和标准错误仅输出固定状态和错误码。
 
@@ -50,8 +52,10 @@
 
 ## 发布、故障与留存
 
-Trace 和回执分别以 `0600` 原子发布。已有文件、符号链接或对应的 SQLite sidecar 路径会阻止发布。请求回执时，命令先检查回执目标。Trace 处理结束后才发布回执。两个文件各自使用无覆盖硬链接发布，进程中断或回执发布失败时，Trace 可能已生成。收到 `receipt_publication_failed` 时，检查两个目标及其摘要。重试使用新路径。文件发布前会同步文件内容，目录项的断电耐久性仍待目标环境验证。
+命令在授权检查前独占预留回执目标，在暂存快照前独占预留 Trace 目标。两处预留持续到回执发布结束。回执目标已预留时，另一个请求以 `destination_reserved` 退出。仅共享 Trace 目标的请求可以把失败记录写入自己的回执。已有目标返回 `destination_exists`，保留原文件。
 
-正常结束会清理暂存文件。强制停止或清理失败时，输出目录可能残留 `.hrafn-trace-*`，其中的 `snapshot.sqlite` 是完整备份副本。回执目录可能残留 `.hrafn-trace-receipt-*`，其中只暂存回执。确认进程已退出，再按对应数据的访问和留存要求处理。命令不自动轮换或删除已发布文件和授权清单。按批准的期限保管并清理它们。摘要的时间、状态和计数仍可能透露业务活动。
+Trace 和回执各自通过硬链接以 `0600` 原子发布，文件发布前会同步内容。等价的 Trace 和回执路径，以及以任意大小写拼写的 `-wal`、`-shm` 或 `-journal` 结尾的目标，都返回 `unsafe_path`。对应的现存 SQLite sidecar 也会阻止发布。两个文件之间存在进程中断窗口。收到 `receipt_publication_failed` 或发现进程中断时，检查两个目标。若有回执，核对 Trace 摘要。重试使用新路径。目录项的断电耐久性仍待目标环境验证。
+
+正常结束会释放预留并清理暂存文件。强制停止或清理失败时，目标父目录可能残留 `.hrafn-trace-reservations`，其中与目标同名的空目录会继续阻止导出。确认使用这些目标的进程均已退出后，再移除相应的预留目录。`.hrafn-trace-*` 暂存目录中的 `snapshot.sqlite` 是完整备份副本，`.hrafn-trace-receipt-*` 中只暂存回执。按批准的期限保管并清理暂存文件、已发布文件和授权清单。摘要的时间、状态和计数仍可能透露业务活动。
 
 本机离线合成验证覆盖 AC-19 和 Q-12 中的授权拒绝、投影、缺项和发布行为。目标 Linux 文件系统、在线身份鉴别、真实业务数据与断电恢复仍待对应环境验证。重跑入口见 [Trace 导出用例](../tests/recovery/trace-export.test.ts)。
