@@ -487,6 +487,10 @@ for (const invalidation of ["revoked grant", "superseded observation"]) {
     const last = resume();
     assert.equal(JSON.parse(last.step.model.request_json).messages.length, 3);
     last.complete_for_tests("Synthetic regenerated analysis");
+    // This batch is absent from the replay, even though it belongs to the same Watch input.
+    f.db.exec("DROP TRIGGER checkpoints_no_delete");
+    assert.equal(f.db.prepare("DELETE FROM checkpoints WHERE step_id=? AND state_json->>'$.kind'='model_result'")
+      .run(first.step.step_ref).changes, 1);
     assert.match(f.deliver_for_tests("501"), /Core 已验收盘（UTC）.*BTC 1h/);
     assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
     const recall = f.start_model_for_tests().step.model.request_json;
@@ -660,6 +664,117 @@ test("Watch recall requires replayed tool calls and results in their persisted b
     assert.deepEqual(recall_for_tests(), revoked ? undefined : expected_recall_for_tests(f.slot));
   }
 });
+
+for (const version of [1, 2]) {
+  test(`Watch v${version} replay requires the original ordered checkpoints and receipts`, t => {
+    const f = start_siblings_for_tests(t);
+    f.deliver_for_tests("500");
+    f.cancel_for_tests(f.eth_ref);
+    const exact = "102.0000000000000000001";
+    const { record_ref, revision } = record_recall_observation_for_tests(f, exact);
+    f.sample_for_tests(f.slot, "101");
+    const first = f.start_model_for_tests();
+    const resume = () => f.start_model_for_tests(f.scope_ref, [user_id], first.claim);
+    const source_arg = { revision, record_ref };
+    first.commit_batch_for_tests([
+      { name: "build_session_context", input: { source: source_arg } },
+      { name: "get_proposal_view", input: { view_ref: randomUUID() } },
+    ], ["accepted", "rejected"]);
+    t.mock.timers.tick(1);
+    const second = resume();
+    second.commit_for_tests({ name: "build_session_context", input: {} });
+    t.mock.timers.tick(1);
+    const last = resume();
+    const { messages } = JSON.parse(last.step.model.request_json);
+    assert.equal(messages.length, 5);
+    assert.deepEqual(Object.keys(messages[1].content[0].input.source), Object.keys(source_arg));
+    assert.ok(messages[2].content[0].content.includes(exact));
+    assert.equal(messages[2].content[1].is_error, true);
+    assert.equal(messages[4].content[0].is_error, undefined);
+    last.complete_for_tests("Synthetic delivered Watch brief");
+    const outbox = { ...f.claim_reply_for_tests(), source, users: [user_id] };
+    const is_current = () => f.run(ops.is_outbox_claim_current, outbox);
+
+    f.db.exec("DROP TRIGGER checkpoints_no_update; DROP TRIGGER checkpoints_no_delete");
+    if (version === 1) {
+      f.db.exec("DROP TRIGGER model_calls_identity_immutable; DROP TRIGGER model_calls_success_immutable");
+      assert.equal(f.db.prepare("DELETE FROM checkpoints WHERE run_id=? AND state_json->>'$.kind'='watch_request'")
+        .run(first.claim.run_ref).changes, 3);
+      assert.equal(f.db.prepare("UPDATE model_calls SET schema_version=1 WHERE id IN (?,?,?)")
+        .run(first.step.model_call_ref, second.step.model_call_ref, last.step.model_call_ref).changes, 3);
+    }
+    const queries = count_recall_queries_for_tests(t, f.db);
+    assert.equal(is_current(), true);
+    assert.equal(queries.tools, version === 1 ? 1 : 3);
+
+    const read_checkpoint = (kind: string) => z.object({ id: z.uuid(), sequence: z.int(), state_json: z.string() }).parse(
+      f.db.prepare("SELECT id,sequence,state_json FROM checkpoints WHERE step_id=? AND state_json->>'$.kind'=?")
+        .get(first.step.step_ref, kind));
+    const reply = read_checkpoint("model_result");
+    const done = read_checkpoint("tool_result");
+    const replace = f.db.prepare("UPDATE checkpoints SET state_json=? WHERE id=?");
+    const reply_state = JSON.parse(reply.state_json);
+    const done_state = JSON.parse(done.state_json);
+    for (const [label, checkpoint, state] of [
+      ["missing model result", reply, { ...reply_state, kind: "missing" }],
+      ["wrong model round", reply, { ...reply_state, model_call_ref: second.step.model_call_ref }],
+      ["wrong saved host call", reply, { ...reply_state,
+        tools: [{ ...reply_state.tools[0], host_call_id: randomUUID() }, reply_state.tools[1]] }],
+      ["changed saved arguments", reply, { ...reply_state,
+        tools: [{ ...reply_state.tools[0], args_json: '{"source":{}}' }, reply_state.tools[1]] }],
+      ["reordered saved mapping", reply, { ...reply_state, tools: reply_state.tools.toReversed() }],
+      ["missing completion", done, { ...done_state, kind: "missing" }],
+      ["wrong completion round", done, { ...done_state, model_call_ref: second.step.model_call_ref }],
+      ["wrong completion phase", done, { ...done_state, last: "model_result" }],
+      ["wrong completion status", done, { ...done_state,
+        completed_tool_result: [{ ...done_state.completed_tool_result[0], status: "failed" }, done_state.completed_tool_result[1]] }],
+      ["reordered completions", done, { ...done_state, completed_tool_result: done_state.completed_tool_result.toReversed() }],
+    ] as const) {
+      assert.equal(replace.run(JSON.stringify(state), checkpoint.id).changes, 1);
+      assert.equal(is_current(), false, label);
+      assert.equal(replace.run(checkpoint.state_json, checkpoint.id).changes, 1);
+    }
+
+    const next_sequence = z.int().parse(f.db.prepare("SELECT max(sequence)+1 AS next FROM checkpoints WHERE run_id=?")
+      .get(first.claim.run_ref)?.next);
+    const move = f.db.prepare("UPDATE checkpoints SET sequence=? WHERE id=?");
+    move.run(next_sequence, done.id);
+    assert.equal(is_current(), false, "completion after the replay boundary");
+    move.run(done.sequence, reply.id);
+    move.run(reply.sequence, done.id);
+    assert.equal(is_current(), false, "completion before the model result");
+    move.run(next_sequence, reply.id);
+    move.run(done.sequence, done.id);
+    move.run(reply.sequence, reply.id);
+
+    const duplicate = randomUUID();
+    f.db.prepare(`INSERT INTO checkpoints (id,run_id,step_id,sequence,schema_version,state_json,created_at)
+      SELECT ?,run_id,step_id,?,schema_version,state_json,created_at FROM checkpoints WHERE id=?`).run(duplicate, next_sequence, reply.id);
+    assert.equal(is_current(), false, "duplicate model result");
+    f.db.prepare("DELETE FROM checkpoints WHERE id=?").run(duplicate);
+
+    const failed = z.object({ id: z.uuid(), error_json: z.string() }).parse(f.db.prepare(`SELECT id,error_json FROM tool_calls
+      WHERE model_call_id=? AND status='failed'`).get(first.step.model_call_ref));
+    const replace_error = f.db.prepare("UPDATE tool_calls SET error_json=? WHERE id=?");
+    replace_error.run(null, failed.id);
+    assert.equal(is_current(), false, "missing failed receipt");
+    replace_error.run(failed.error_json, failed.id);
+
+    const reorder_keys = (value: Record<string, unknown>) => Object.fromEntries(Object.entries(value).reverse());
+    replace.run(JSON.stringify({ ...reply_state, tools: reply_state.tools.map(reorder_keys) }), reply.id);
+    replace.run(JSON.stringify({ ...done_state, completed_tool_result: done_state.completed_tool_result.map(reorder_keys) }), done.id);
+    assert.equal(is_current(), true, "JSON object key order");
+    f.run(ops.record_outbox_outcome, { ...outbox, now: Date.now(), outcome: { kind: "sent", remote_id: "501" } });
+    assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+    const recall = f.start_model_for_tests();
+    assert.deepEqual(get_recall_for_tests(recall.step.model.request_json), expected_recall_for_tests(f.slot));
+    recall.complete_for_tests("已核对收盘。");
+
+    replace.run(JSON.stringify({ ...reply_state, kind: "missing" }), reply.id);
+    assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+    assert.equal(get_recall_for_tests(f.start_model_for_tests().step.model.request_json), undefined);
+  });
+}
 
 test("Watch recall requires new request checkpoints and still reads complete legacy requests", t => {
   const f = start_siblings_for_tests(t);

@@ -13,18 +13,25 @@ const delivered_brief = z.object({ input_ref: z.uuid(), target_json: z.string(),
 const watch_request = z.object({ request_json: z.string(), run_ref: z.uuid(), boundary_sequence: z.int(), boundary_at: z.int(),
   claim_generation: z.int().positive(), schema_version: z.union([z.literal(1), z.literal(2)]), provenance_json: z.string() });
 const legacy_watch_batch = z.object({ model_call_ref: z.uuid(), request_json: z.string(), response_json: z.string(),
-  boundary_at: z.int(), boundary_sequence: z.int(), completed_sequence: z.int(), tool_count: z.int().nonnegative() });
+  boundary_at: z.int(), boundary_sequence: z.int() });
 const watch_request_checkpoint = z.strictObject({ version: z.literal(1), kind: z.literal("watch_request"),
   model_call_ref: z.uuid(), replayed_model_call_refs: z.array(z.uuid()).max(11), request_digest: z.string() });
 const observation = market_observation.extend({ slot_ms: instant });
 const candle_entry = z.object({ query: z.object({ kind: z.literal("candle_close") }), disposition: z.string().optional() });
 const watch_basis = z.array(source_version).max(16);
-const read_receipt = z.object({ tool_name: z.enum(["build_session_context", "get_proposal_view", "record_input_processing"]),
-  model_call_ref: z.uuid(), tool_use_id: z.string(), args_json: z.string(), status: z.enum(["succeeded", "failed"]),
-  content: z.string(), response_json: z.string(), finished_at: z.int() });
+const saved_receipt = z.object({ tool_call_ref: z.uuid(),
+  tool_name: z.enum(["build_session_context", "get_proposal_view", "record_input_processing"]),
+  args_json: z.string(), status: z.enum(["succeeded", "failed"]), content: z.string(), finished_at: z.int() });
+const saved_tools = z.array(z.strictObject({ ...saved_receipt.pick({ tool_call_ref: true, tool_name: true, args_json: true }).shape,
+  tool_use_id: z.string(), host_call_id: z.uuid() })).min(1).max(32);
+const completed_tools = z.array(z.strictObject({ tool_call_ref: z.uuid(), tool_use_id: z.string(), status: saved_receipt.shape.status })).max(32);
+const receipt_batch = z.object({ model_call_ref: z.uuid(), response_json: z.string(), boundary_sequence: z.int(), boundary_at: z.int(),
+  completed_sequence: z.int(), step_tools_json: z.string(), saved_tools_json: z.string(), completed_tools_json: z.string(), receipts_json: z.string() });
+export type WatchReadReceipt = Omit<z.infer<typeof saved_receipt>, "tool_call_ref"> & {
+  model_call_ref: string; tool_use_id: string; response_json: string; completed_sequence: number;
+};
 const proposal_read = z.looseObject({ view_ref: z.uuid(), current: z.boolean(),
   items: z.array(z.looseObject({ status: z.string(), execution: z.unknown().optional() })) });
-export type WatchReadReceipt = z.infer<typeof read_receipt>;
 export type LegacyWatchBatch = z.infer<typeof legacy_watch_batch>;
 type IsWatchRequestReadable = (input_ref: string, model_call_ref: string) => boolean;
 type Source = z.infer<typeof source_version>;
@@ -92,46 +99,66 @@ export function is_watch_proposal_read_current(db: DatabaseSync, session: string
 
 function list_watch_receipts(db: DatabaseSync, input: string, model_call_ref: string, request: z.infer<typeof watch_request>,
   sources: string[]) {
-  // Only batches completed before this request's input boundary can supply replayed results.
-  const rows = db.prepare(`SELECT dep.tool_name,dep.args_json,dep.status,dep.finished_at,m.id model_call_ref,m.response_json,
-      CASE dep.status WHEN 'succeeded' THEN dep.result_json WHEN 'failed' THEN dep.error_json END content,
-      ref.value->>'tool_use_id' tool_use_id
-    FROM tool_calls dep
-    LEFT JOIN agent_steps s ON s.id=dep.step_id AND s.run_id=:run AND s.kind='model' AND s.status='succeeded'
-    LEFT JOIN model_calls m ON m.id=dep.model_call_id AND m.step_id=s.id AND m.status='succeeded' AND m.provider='anthropic'
-    LEFT JOIN checkpoints c ON c.id=m.input_checkpoint_id AND c.run_id=s.run_id
-      AND c.state_json->>'kind'='run_input' AND c.state_json->>'$.active_input_ref'=dep.input_id
-    LEFT JOIN json_each(s.tool_call_refs_json) ref ON c.sequence<:boundary AND ref.value->>'tool_call_ref'=dep.id
-      AND ref.value->>'tool_name'=dep.tool_name AND ref.value->>'args_json'=dep.args_json
-      AND dep.host_call_id=dep.id AND dep.canonical_call_id IS NULL AND dep.claim_generation<=:generation
-      AND EXISTS (SELECT 1 FROM checkpoints done JOIN json_each(done.state_json,'$.completed_tool_result') result
-        ON result.key=ref.key AND result.value->>'tool_call_ref'=dep.id AND result.value->>'tool_use_id'=ref.value->>'tool_use_id'
-        AND result.value->>'status'=dep.status WHERE done.run_id=s.run_id AND done.step_id=s.id
-        AND c.sequence<done.sequence AND done.sequence<:boundary AND done.state_json->>'kind'='tool_result'
-        AND done.state_json->>'model_call_ref'=m.id AND done.state_json->>'version'=1
-        AND json_array_length(done.state_json,'$.completed_tool_result')=json_array_length(s.tool_call_refs_json))
-    WHERE dep.input_id=:input AND dep.model_call_id<>:model AND dep.model_call_id IN (SELECT value FROM json_each(:sources))
-      AND dep.status IN ('succeeded','failed')
-    ORDER BY c.sequence,ref.key`).all({ run: request.run_ref, boundary: request.boundary_sequence, generation: request.claim_generation,
+  // The source list bounds the batches whose original checkpoints and receipts must agree.
+  const rows = db.prepare(`SELECT m.id model_call_ref,m.response_json,c.sequence boundary_sequence,
+      min(c.created_at,m.created_at) boundary_at,s.tool_call_refs_json step_tools_json,
+      reply.state_json->'$.tools' saved_tools_json,done.state_json->'$.completed_tool_result' completed_tools_json,
+      done.sequence completed_sequence,
+      (SELECT json_group_array(json_object(
+        'tool_call_ref',CASE WHEN dep.step_id=s.id AND dep.host_call_id=dep.id AND dep.canonical_call_id IS NULL
+          AND dep.claim_generation<=:generation THEN dep.id END,
+        'tool_name',dep.tool_name,'args_json',dep.args_json,'status',dep.status,'finished_at',dep.finished_at,
+        'content',CASE dep.status WHEN 'succeeded' THEN dep.result_json WHEN 'failed' THEN dep.error_json END))
+        FROM tool_calls dep WHERE dep.model_call_id=m.id AND dep.input_id=:input
+          AND dep.status IN ('succeeded','failed')) receipts_json
+    FROM model_calls m JOIN agent_steps s ON s.id=m.step_id AND s.run_id=:run AND s.kind='model' AND s.status='succeeded'
+    JOIN checkpoints c ON c.id=m.input_checkpoint_id AND c.run_id=s.run_id AND c.state_json->>'$.kind'='run_input'
+      AND c.state_json->>'$.active_input_ref'=:input AND c.schema_version=1 AND c.state_json->>'$.version'=1
+    LEFT JOIN checkpoints reply ON reply.id=(SELECT CASE WHEN count(*)=1 THEN min(p.id) END FROM checkpoints p
+      WHERE p.run_id=s.run_id AND p.step_id=s.id AND p.state_json->>'$.kind'='model_result')
+      AND reply.schema_version=1 AND reply.state_json->>'$.model_call_ref'=m.id AND reply.state_json->>'$.version'=1
+      AND reply.state_json->>'$.last'='model_result'
+    LEFT JOIN checkpoints done ON done.id=(SELECT CASE WHEN count(*)=1 THEN min(p.id) END FROM checkpoints p
+      WHERE p.run_id=s.run_id AND p.step_id=s.id AND p.state_json->>'$.kind'='tool_result')
+      AND done.schema_version=1 AND done.state_json->>'$.model_call_ref'=m.id AND done.state_json->>'$.version'=1
+      AND done.state_json->>'$.last'='tool_result' AND c.sequence<reply.sequence
+      AND reply.sequence<done.sequence AND done.sequence<:boundary
+    WHERE m.id<>:model AND m.id IN (SELECT value FROM json_each(:sources)) AND m.provider='anthropic' AND m.status='succeeded'
+    ORDER BY c.sequence`).all({ run: request.run_ref, boundary: request.boundary_sequence, generation: request.claim_generation,
       input, model: model_call_ref, sources: JSON.stringify(sources) });
-  return z.array(read_receipt).parse(rows);
+  const reads: WatchReadReceipt[] = [];
+  let previous_completion = 0;
+  for (const batch of z.array(receipt_batch).max(11).parse(rows)) {
+    const { model_call_ref, response_json, completed_sequence } = batch;
+    if (previous_completion >= batch.boundary_sequence) return;
+    previous_completion = completed_sequence;
+    const tools = saved_tools.parse(JSON.parse(batch.saved_tools_json));
+    if (!isDeepStrictEqual(tools, JSON.parse(batch.step_tools_json))) return;
+    const completed = completed_tools.parse(JSON.parse(batch.completed_tools_json));
+    const receipts = z.array(saved_receipt).max(32).parse(JSON.parse(batch.receipts_json));
+    const by_ref = new Map(receipts.map(({ tool_call_ref, ...receipt }) => [tool_call_ref, receipt]));
+    if (tools.length !== completed.length || tools.length !== receipts.length) return;
+    for (const [index, { tool_call_ref, host_call_id, tool_use_id, tool_name, args_json }] of tools.entries()) {
+      const receipt = by_ref.get(tool_call_ref);
+      const result = completed[index];
+      if (!receipt || !result || host_call_id !== tool_call_ref || receipt.tool_name !== tool_name || receipt.args_json !== args_json
+        || result.tool_call_ref !== tool_call_ref || result.tool_use_id !== tool_use_id || result.status !== receipt.status
+        || receipt.finished_at < batch.boundary_at || receipt.finished_at > request.boundary_at) return;
+      by_ref.delete(tool_call_ref);
+      reads.push({ ...receipt, tool_use_id, model_call_ref, response_json, completed_sequence });
+    }
+  }
+  return reads;
 }
 
 function list_legacy_watch_batches(db: DatabaseSync, input: string, request: z.infer<typeof watch_request>) {
   // Start at the saved model responses so even a batch with every tool row missing must be accounted for.
   return z.array(legacy_watch_batch).max(11).parse(db.prepare(`SELECT m.id model_call_ref,m.request_json,m.response_json,
-    min(c.created_at,m.created_at) boundary_at,c.sequence boundary_sequence,json_array_length(s.tool_call_refs_json) tool_count,
-    CASE WHEN count(*)=1 AND c.sequence<reply.sequence AND reply.sequence<done.sequence AND done.sequence<:boundary
-      AND reply.state_json->>'$.model_call_ref'=m.id AND reply.state_json->>'$.version'=1
-      AND reply.state_json->>'$.last'='model_result' AND reply.state_json->'$.tools'=json(s.tool_call_refs_json)
-      AND done.state_json->>'$.model_call_ref'=m.id AND done.state_json->>'$.version'=1 AND done.state_json->>'$.last'='tool_result'
-      THEN done.sequence END completed_sequence
+    min(c.created_at,m.created_at) boundary_at,c.sequence boundary_sequence
     FROM agent_steps s JOIN model_calls m ON m.step_id=s.id AND m.provider='anthropic' AND m.status='succeeded'
-    JOIN checkpoints c ON c.id=m.input_checkpoint_id AND c.run_id=s.run_id AND c.state_json->>'kind'='run_input'
+    JOIN checkpoints c ON c.id=m.input_checkpoint_id AND c.run_id=s.run_id AND c.state_json->>'$.kind'='run_input'
       AND c.state_json->>'$.active_input_ref'=:input AND c.sequence<:boundary
-    LEFT JOIN checkpoints reply ON reply.run_id=s.run_id AND reply.step_id=s.id AND reply.state_json->>'$.kind'='model_result'
-    LEFT JOIN checkpoints done ON done.run_id=s.run_id AND done.step_id=s.id AND done.state_json->>'$.kind'='tool_result'
-    WHERE s.run_id=:run AND s.kind='model' AND s.status='succeeded' GROUP BY m.id ORDER BY c.sequence`)
+    WHERE s.run_id=:run AND s.kind='model' AND s.status='succeeded' ORDER BY c.sequence`)
     .all({ input, boundary: request.boundary_sequence, run: request.run_ref }));
 }
 
@@ -158,8 +185,9 @@ export function get_watch_request_contexts(db: DatabaseSync, session: string, in
     if (request.schema_version === 2) {
       const [proof] = z.tuple([watch_request_checkpoint]).parse(JSON.parse(request.provenance_json));
       if (proof.model_call_ref !== ref || proof.request_digest !== createHash("sha256").update(request.request_json).digest("hex")) return;
-      reads = list_watch_receipts(db, input_ref, ref, request, proof.replayed_model_call_refs);
-      if (!isDeepStrictEqual(proof.replayed_model_call_refs, [...new Set(reads.map(read => read.model_call_ref))])) return;
+      const receipts = list_watch_receipts(db, input_ref, ref, request, proof.replayed_model_call_refs);
+      if (!receipts || !isDeepStrictEqual(proof.replayed_model_call_refs, [...new Set(receipts.map(read => read.model_call_ref))])) return;
+      reads = receipts;
     } else {
       if (request.provenance_json !== "[]") return;
       const saved = earlier_legacy_reads?.get(ref);
@@ -167,6 +195,7 @@ export function get_watch_request_contexts(db: DatabaseSync, session: string, in
       else {
         const batches = list_legacy_watch_batches(db, input_ref, request);
         const receipts = list_watch_receipts(db, input_ref, ref, request, batches.map(batch => batch.model_call_ref));
+        if (!receipts) return;
         const selection = select_legacy_reads(request.request_json, receipts, batches, request.boundary_at, request.boundary_sequence);
         if (!selection) return;
         reads = selection.reads;

@@ -303,20 +303,20 @@ function get_legacy_watch_records(snapshot: unknown, at: number, sequence: numbe
   });
 }
 
-function get_legacy_watch_batch(batch: LegacyWatchBatch, reads: WatchReadReceipt[], boundary_at: number) {
+function get_legacy_watch_batch(batch: LegacyWatchBatch, reads: WatchReadReceipt[]) {
   let original: ReturnType<typeof parse_session_reply>;
   try {
     original = parse_session_reply(batch.response_json);
   } catch {
     return;
   }
-  if (reads.length !== original.tools.length || reads.length !== batch.tool_count) return;
+  const completed_sequence = reads[0]?.completed_sequence;
+  if (completed_sequence === undefined || reads.length !== original.tools.length) return;
   const records: LegacyWatchRecord[] = [];
   let finished_at = batch.boundary_at;
   for (const [index, read] of reads.entries()) {
     const use = original.tools[index];
-    if (!use || use.tool_name !== read.tool_name || use.tool_use_id !== read.tool_use_id || use.args_json !== read.args_json
-      || read.finished_at < batch.boundary_at || read.finished_at > boundary_at) return;
+    if (!use || use.tool_name !== read.tool_name || use.tool_use_id !== read.tool_use_id || use.args_json !== read.args_json) return;
     finished_at = Math.max(finished_at, read.finished_at);
     if (read.status === "failed") {
       if (!rejected_watch_read.safeParse(JSON.parse(read.content)).success) return;
@@ -324,7 +324,7 @@ function get_legacy_watch_batch(batch: LegacyWatchBatch, reads: WatchReadReceipt
     else if (read.tool_name === "build_session_context") {
       const snapshot = get_watch_read_context(read.args_json, read.content);
       if (!snapshot) return;
-      records.push(...get_legacy_watch_records(snapshot, read.finished_at, batch.completed_sequence));
+      records.push(...get_legacy_watch_records(snapshot, read.finished_at, completed_sequence));
     } else {
       const [snapshot] = get_tool_context(JSON.parse(read.content));
       const { view_ref } = z.strictObject({ view_ref: z.uuid() }).parse(JSON.parse(read.args_json));
@@ -333,7 +333,7 @@ function get_legacy_watch_batch(batch: LegacyWatchBatch, reads: WatchReadReceipt
   }
   // Core synthesizes a finishing tool for text-only drafts. The legacy writer skipped replaying those drafts.
   const content = original.content.some(block => block.type === "tool_use") ? original.content : undefined;
-  return { content, reads, records, finished_at, completed_sequence: batch.completed_sequence };
+  return { content, reads, records, finished_at, completed_sequence };
 }
 
 function create_legacy_watch_correction_reader(db: DatabaseSync, session: string) {
@@ -415,7 +415,7 @@ function select_legacy_watch_reads(db: DatabaseSync, session: string, request_js
     }
     if (message_index !== request.messages.length) return;
     if (!("model_call_ref" in target)) return { reads: replayed, earlier_reads };
-    const batch = get_legacy_watch_batch(target, reads_by_call.get(target.model_call_ref) ?? [], boundary_at);
+    const batch = get_legacy_watch_batch(target, reads_by_call.get(target.model_call_ref) ?? []);
     if (!batch) return;
     earlier_reads.set(target.model_call_ref, replayed);
     dependencies.push(...batch.records);
