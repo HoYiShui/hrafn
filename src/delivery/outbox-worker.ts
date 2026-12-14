@@ -5,7 +5,7 @@ import type { TelegramClient, TelegramResult } from "../adapters/telegram/client
 import type { TelegramProposalSends } from "../adapters/telegram/proposal-send.js";
 import { telegram_target, type TelegramAccess } from "../adapters/telegram/protocol.js";
 import { ignore_shutdown_cancellation, retry_database_while_busy } from "../store/db.js";
-import type { TestnetReadAccess } from "../contracts/hl-testnet.js";
+import type { TestnetGrant, TestnetReadAccess } from "../contracts/hl-testnet.js";
 import type { outbox_operations, OutboxClaim, OutboxOutcome } from "./outbox-store.js";
 import type { DatabaseClient } from "../store/db-client.js";
 
@@ -132,18 +132,20 @@ function read_delivery_receipt(claim: OutboxClaim, remote: TelegramResult, chat_
 
 export async function run_outbox(db: Pick<DatabaseClient<typeof outbox_operations>, "execute">,
   client: TelegramClient, access: TelegramAccess, signal: AbortSignal,
-  options?: { proposal_sends?: TelegramProposalSends; testnet_access?: TestnetReadAccess; simulate?: boolean },
+  options?: { proposal_sends?: TelegramProposalSends; testnet_access?: TestnetReadAccess;
+    simulate?: boolean; testnet?: TestnetGrant | undefined },
 ): Promise<void> {
   const owner = randomUUID();
-  const { testnet_access, simulate } = options ?? {};
-  const authorization = { source: access.source, users: [...access.users], testnet_access, simulate };
+  const { testnet_access, simulate, testnet } = options ?? {};
+  const order_mode = { simulate, testnet };
+  const authorization = { source: access.source, users: [...access.users], testnet_access, ...order_mode };
   const account_ref = testnet_access?.account_ref;
   while (!signal.aborted) {
     const claim = await ignore_shutdown_cancellation(async () => {
       const next = await retry_database_while_busy(async () => {
         const now = Date.now();
         if (!await db.execute("has_due_outbox_message", account_ref ? { now, account_ref } : now, signal)) return null;
-        return db.execute("claim_outbox_message", { owner, now, account_ref, simulate }, signal);
+        return db.execute("claim_outbox_message", { owner, now, account_ref, ...order_mode }, signal);
       }, signal);
       if (!next) await setTimeout(200, undefined, { signal });
       return next;

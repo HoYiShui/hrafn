@@ -33,7 +33,7 @@ type Simulation = { sender: ReturnType<typeof create_simulator_sender>; fault: S
 
 export async function start_session_runtime(database: string, sources: FactSources = { accounts: [] }, simulation?: Simulation,
   public_market: PublicMarketReader = create_hyperliquid_market(false), testnet_execution?: TestnetExecution) {
-  const testnet = testnet_execution?.grant;
+  const order_mode = { simulate: !!simulation, testnet: testnet_execution?.grant };
   const path = resolve_core_database(database);
   const lock = acquire_core_lock(path);
   const instance = randomUUID();
@@ -107,7 +107,7 @@ export async function start_session_runtime(database: string, sources: FactSourc
 
   async function record(request: SessionRequest, signal?: AbortSignal) {
     const { operation } = request;
-    const commit = () => db.execute("record_session_command", { ...request, simulate: !!simulation, testnet }, signal);
+    const commit = () => db.execute("record_session_command", { ...request, ...order_mode }, signal);
     if (operation.kind === "create") return commit();
     let activated: string | undefined;
     const reply = await with_session_entry(operation.session_ref, async () => {
@@ -244,7 +244,7 @@ export async function start_session_runtime(database: string, sources: FactSourc
       const market_result = is_market_tool(args.request.tool_name)
         ? await public_market.read_market(market_tool.parse(args.request), signal) : undefined;
       return with_session_entry(args.request.host.scope.session_ref,
-        () => db.execute("commit_session_tool", { ...args, simulate: !!simulation, market_result, testnet }, signal));
+        () => db.execute("commit_session_tool", { ...args, ...order_mode, market_result }, signal));
     },
     run_binding_work,
     invalidate_watch_if_inapplicable,
@@ -258,10 +258,10 @@ export async function start_session_runtime(database: string, sources: FactSourc
     },
     get_session_facts,
     record,
-    simulate_orders: !!simulation,
+    order_mode,
     run_submissions,
     get_proposal_view: (session_ref: string, view_ref: string, signal: AbortSignal) =>
-      db.execute("get_proposal_view", { session_ref, view_ref, simulate: !!simulation, testnet }, signal),
+      db.execute("get_proposal_view", { session_ref, view_ref, ...order_mode }, signal),
     history: (session_ref: string, signal?: AbortSignal) => db.execute("get_session_history", session_ref, signal),
     history_page: (request: HistoryPageRequest, signal: AbortSignal) => db.execute("get_session_history_page", request, signal),
     sample_books,

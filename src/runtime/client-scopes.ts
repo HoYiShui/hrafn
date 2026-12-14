@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import { testnet_grant } from "../contracts/hl-testnet.js";
 import { telegram_chat_id, telegram_message_id, telegram_target, telegram_text, topic_reply } from "../adapters/telegram/protocol.js";
 import { enqueue_message, has_sent_topic_reminder, outbox_status } from "../delivery/outbox-store.js";
 import { get_recap_command_receipt, recap_receipt_unavailable } from "../context/active-recap.js";
@@ -66,7 +67,8 @@ export const client_scope_operations = {
       WHERE dedupe_key=? AND scope_id=?`).get(`telegram:reply:${receipt.event_ref}`, authorization.scope_ref);
     return delivery ? { ...receipt, delivery: reply_delivery.parse(delivery) } : receipt;
   }),
-  get_client_result: define_operation("read", z.object({ event_ref: z.uuid(), scope_ref: z.string(), simulate: z.boolean().optional() }), (db, args) => {
+  get_client_result: define_operation("read", z.object({ event_ref: z.uuid(), scope_ref: z.string(),
+    simulate: z.boolean().optional(), testnet: testnet_grant.optional() }), (db, args) => {
     const row = db.prepare(`SELECT c.kind, e.semantic_status, r.status AS run_status, o.status, o.attempts, o.finished_at,
       ${failed_session_input} AS input_failed, r.error_json->>'$.kind' AS run_error, o.id AS message_ref,
       json_extract(o.content_json,'$.text') AS text, json_extract(o.delivery_result_json,'$.kind') AS delivery,
@@ -96,7 +98,7 @@ export const client_scope_operations = {
       const text = recap !== undefined ? recap?.result.text ?? recap_receipt_unavailable
         : typeof row.replacement_text === "string" ? (row.replacement_readable === 1 ? row.replacement_text : unavailable_reply)
         : is_session_reply_current(db, args.event_ref) ? z.string().parse(row.text)
-        : get_legacy_memory_order_reply(db, z.uuid().parse(row.message_ref), args.event_ref, args.simulate)
+        : get_legacy_memory_order_reply(db, z.uuid().parse(row.message_ref), args.event_ref, args)
           ?? get_legacy_memory_clarification_reply(db, z.uuid().parse(row.message_ref), args.event_ref) ?? unavailable_reply;
       return { state: "reply" as const, text,
         delivery: row.delivery === "api_available" ? { ...delivery, status: "available" as const } : delivery };
