@@ -692,6 +692,101 @@ test("Watch recall requires new request checkpoints and still reads complete leg
   assert.equal(recall(), undefined);
 });
 
+for (const scenario of ["original correction", "earlier witness", "late correction", "backdated correction", "no correction",
+  "different source", "replacement pair", "missing tools", "missing receipt", "missing completion"] as const) {
+  test(`legacy Watch replay omission requires original proof: ${scenario}`, t => {
+    const f = start_siblings_for_tests(t);
+    f.deliver_for_tests("500");
+    f.cancel_for_tests(f.eth_ref);
+    const source_record = record_recall_observation_for_tests(f, "Synthetic superseded observation");
+    for (let i = 0; i < 5; i++) record_recall_observation_for_tests(f, `Synthetic observation ${i}`);
+    f.sample_for_tests(f.slot, "101");
+    const first = f.start_model_for_tests();
+    const [read] = first.commit_batch_for_tests([
+      { name: "build_session_context", input: { source: source_record } },
+      { name: "get_proposal_view", input: { view_ref: randomUUID() } },
+    ], ["accepted", "rejected"], "Synthetic abandoned batch");
+    assert.ok(read?.outcome.kind === "accepted" && "context_json" in read.outcome.value);
+    assert.ok(!first.step.model.request_json.includes(source_record.record_ref));
+    const observation_read = JSON.parse(read.outcome.value.context_json);
+    assert.equal(observation_read.successor_ref, null);
+    const successor_ref = randomUUID();
+    const replace_observation = (created_at: number) => f.db.prepare(`INSERT INTO context_records
+      (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at,supersedes_id)
+      SELECT ?,kind,session_id,scope_json,coalesce(?,source),revision+1,'{"observation":"Synthetic corrected observation"}',1,?,id
+      FROM context_records WHERE id=?`).run(successor_ref, scenario === "different source" ? "unrelated" : null,
+      created_at, source_record.record_ref);
+    t.mock.timers.tick(1);
+    const correction_time = Date.now();
+    const corrected_before_request = !["late correction", "backdated correction", "no correction"].includes(scenario);
+    if (corrected_before_request) replace_observation(correction_time);
+    t.mock.timers.tick(1);
+    const next = f.start_model_for_tests(f.scope_ref, [user_id], first.claim);
+    let last = next;
+    if (scenario === "earlier witness") {
+      next.commit_batch_for_tests([{ name: "get_proposal_view", input: { view_ref: randomUUID() } }], ["rejected"]);
+      for (let i = 0; i < 5; i++) record_recall_observation_for_tests(f, `Synthetic newer observation ${i}`);
+      t.mock.timers.tick(1);
+      last = f.start_model_for_tests(f.scope_ref, [user_id], first.claim);
+      assert.doesNotMatch(last.step.model.request_json, new RegExp(`${successor_ref}|Synthetic abandoned batch`));
+    }
+    const request = JSON.parse(last.step.model.request_json);
+    const witness_request = JSON.parse(next.step.model.request_json);
+    assert.equal(witness_request.messages.length, corrected_before_request ? 1 : 3);
+    if (corrected_before_request) {
+      const { context } = JSON.parse(witness_request.messages[0].content);
+      assert.ok(context.records.some((record: { record_ref: string; supersedes_id: string; revision: number }) =>
+        record.record_ref === successor_ref && record.supersedes_id === source_record.record_ref && record.revision === 2));
+    }
+    last.complete_for_tests("Synthetic completed Watch brief");
+    const outbox = { ...f.claim_reply_for_tests(), source, users: [user_id] };
+    assert.equal(f.run(ops.is_outbox_claim_current, outbox), true);
+
+    t.mock.timers.tick(1);
+    if (scenario === "late correction" || scenario === "backdated correction") {
+      replace_observation(scenario === "backdated correction" ? correction_time : Date.now());
+    }
+    f.db.exec("DROP TRIGGER checkpoints_no_delete; DROP TRIGGER model_calls_identity_immutable; DROP TRIGGER model_calls_success_immutable");
+    f.db.prepare("DELETE FROM checkpoints WHERE run_id=? AND state_json->>'$.kind'='watch_request'").run(first.claim.run_ref);
+    f.db.prepare("UPDATE model_calls SET schema_version=1 WHERE id IN (?,?,?)")
+      .run(first.step.model_call_ref, next.step.model_call_ref, last.step.model_call_ref);
+    if (!corrected_before_request || scenario === "replacement pair") {
+      request.messages.splice(1);
+      if (scenario === "late correction") {
+        const initial = JSON.parse(request.messages[0].content);
+        initial.context.records.push({ ...observation_read, record_ref: successor_ref, revision: 2,
+          supersedes_id: source_record.record_ref, created_at_ms: Date.now(), content_json: '{"observation":"Synthetic corrected observation"}' });
+        request.messages[0].content = JSON.stringify(initial);
+      }
+      if (scenario === "replacement pair") request.messages.push(
+        { role: "assistant", content: [{ type: "tool_use", id: "tool-0", name: "build_session_context", input: {} }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "tool-0", content: read.outcome.value.context_json }] });
+      f.db.prepare("UPDATE model_calls SET request_json=? WHERE id=?").run(JSON.stringify(request), last.step.model_call_ref);
+    }
+    if (scenario === "missing tools") {
+      f.db.exec("DROP TRIGGER tool_calls_no_delete");
+      assert.equal(f.db.prepare("DELETE FROM tool_calls WHERE model_call_id=?").run(first.step.model_call_ref).changes, 2);
+    }
+    if (scenario === "missing receipt") {
+      f.db.prepare("UPDATE tool_calls SET error_json=NULL WHERE model_call_id=? AND tool_name='get_proposal_view'")
+        .run(first.step.model_call_ref);
+    }
+    if (scenario === "missing completion") {
+      assert.equal(f.db.prepare("DELETE FROM checkpoints WHERE step_id=? AND state_json->>'$.kind'='tool_result'")
+        .run(first.step.step_ref).changes, 1);
+    }
+    const allowed = scenario === "original correction" || scenario === "earlier witness";
+    assert.equal(f.run(ops.is_outbox_claim_current, outbox), allowed);
+    if (allowed) {
+      f.run(ops.record_outbox_outcome, { ...outbox, now: Date.now(), outcome: { kind: "sent", remote_id: "501" } });
+      assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+      const recall = f.start_model_for_tests().step.model.request_json;
+      assert.deepEqual(get_recall_for_tests(recall), expected_recall_for_tests(f.slot));
+      assert.doesNotMatch(recall, /Synthetic abandoned batch|Synthetic completed Watch brief/);
+    }
+  });
+}
+
 test("a delivered Watch brief can depend on a verified read of a sealed proposal", t => {
   const f = start_siblings_for_tests(t);
   f.deliver_for_tests("500");

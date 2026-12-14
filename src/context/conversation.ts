@@ -11,7 +11,7 @@ import { are_model_facts_current, build_episode_context, get_episode_evidence_co
   has_readable_recap_body, is_episode_evidence, is_session_recap } from "./episode-history.js";
 import { can_reference_position_review } from "./position-review.js";
 import { get_session_history_result, is_session_history_snapshot_current, list_input_watch_registrations, type WatchCancellationBatch } from "./session-search.js";
-import { create_delivered_watch_close_reader, get_watch_request_contexts, type WatchReadReceipt } from "./watch-closes.js";
+import { create_delivered_watch_close_reader, get_watch_request_contexts, type LegacyWatchBatch, type WatchReadReceipt } from "./watch-closes.js";
 
 const readable = `r.session_id=? AND r.account_id IS NULL AND (r.kind IN ('memory','summary','evidence','correction','attribution')
   OR (r.kind='receipt' AND r.source='discussion') OR r.kind='observation' OR ${is_session_recap} OR ${is_episode_evidence})`;
@@ -227,11 +227,27 @@ function get_reply_request(db: DatabaseSync, input_ref: string) {
   return row && reply_request.parse(row);
 }
 
-function get_watch_model_contexts(request_json: string, reads: readonly WatchReadReceipt[]) {
+function get_watch_model_snapshot(request_json: string) {
   const { messages: [first, ...messages] } = model_messages.parse(JSON.parse(request_json));
   if (first?.role !== "user" || typeof first.content !== "string" || messages.length % 2 !== 0) return;
   const { context } = model_snapshot.parse(JSON.parse(first.content));
-  if (!session_context_snapshot.safeParse(context).success) return;
+  if (session_context_snapshot.safeParse(context).success) return { context, messages };
+}
+
+function get_watch_read_context(args_json: string, content: string) {
+  const { source } = session_context_args.parse(JSON.parse(args_json));
+  const [snapshot] = get_tool_context(JSON.parse(content));
+  if (source) {
+    const saved = model_record_snapshot.parse(snapshot);
+    if (saved.record_ref !== source.record_ref || saved.revision !== source.revision) return;
+  } else if (!session_context_snapshot.safeParse(snapshot).success) return;
+  return snapshot;
+}
+
+function get_watch_model_contexts(request_json: string, reads: readonly WatchReadReceipt[]) {
+  const request = get_watch_model_snapshot(request_json);
+  if (!request) return;
+  const { context, messages } = request;
   const contexts = [context];
   let read_index = 0;
   for (let index = 0; index < messages.length; index += 2) {
@@ -260,17 +276,101 @@ function get_watch_model_contexts(request_json: string, reads: readonly WatchRea
         || read.args_json !== original.tools[position]?.args_json || read.content !== result.content
         || (result.is_error ?? false) !== (read.status === "failed")) return;
       if (read.status === "failed" || use.name !== "build_session_context") continue;
-      const { source } = session_context_args.parse(use.input);
-      const [snapshot] = get_tool_context(JSON.parse(result.content));
-      if (source) {
-        const saved = model_record_snapshot.parse(snapshot);
-        if (saved.record_ref !== source.record_ref || saved.revision !== source.revision) return;
-      } else if (!session_context_snapshot.safeParse(snapshot).success) return;
+      const snapshot = get_watch_read_context(read.args_json, result.content);
+      if (!snapshot) return;
       contexts.push(snapshot);
     }
     if (reads[read_index]?.model_call_ref === model_call_ref) return;
   }
   if (read_index === reads.length) return contexts;
+}
+
+const legacy_observation = model_record_snapshot.extend({ kind: z.literal("observation"), source: z.string(),
+  created_at_ms: z.int(), successor_ref: z.null() });
+const legacy_correction = model_record_snapshot.extend({ kind: z.enum(["observation", "correction"]), source: z.string(),
+  created_at_ms: z.int(), supersedes_id: z.uuid() });
+const rejected_watch_read = z.strictObject({ kind: z.literal("rejected"),
+  reason: z.enum(["invalid_reference", "item_not_applicable", "input_not_eligible"]) });
+
+function select_legacy_watch_reads(db: DatabaseSync, session: string, request_json: string, receipts: WatchReadReceipt[],
+  batches: LegacyWatchBatch[], boundary_at: number) {
+  const request = get_watch_model_snapshot(request_json);
+  if (!request) return;
+  const earlier = batches.map(batch => {
+    const snapshot = get_watch_model_snapshot(batch.request_json);
+    return snapshot && { ...batch, records: context_snapshot.parse(snapshot.context).records ?? [] };
+  });
+  const find_correction = db.prepare(`SELECT n.id record_ref,n.kind,n.created_at created_at_ms,
+      CASE WHEN length(n.content_json)<=4096 THEN n.content_json
+        ELSE json_object('excerpt',substr(n.content_json,1,2048),'partial',1) END content_json
+    FROM context_records r JOIN context_records n ON n.supersedes_id=r.id
+      AND n.session_id=r.session_id AND n.account_id IS r.account_id AND n.source=r.source AND n.scope_json=r.scope_json
+      AND n.revision=r.revision+1 AND n.kind IN ('observation','correction')
+    WHERE r.id=:record AND r.session_id=:session AND r.account_id IS NULL AND r.kind='observation'
+      AND r.source=:source AND r.revision=:revision AND r.created_at=:created AND r.created_at<=:read_at
+      AND n.created_at BETWEEN :read_at AND :boundary_at
+      AND :content=CASE WHEN length(r.content_json)<=4096 THEN r.content_json
+        ELSE json_object('excerpt',substr(r.content_json,1,2048),'partial',1) END`);
+  const witnesses = [...earlier, { records: context_snapshot.parse(request.context).records ?? [], boundary_at }]
+    .map(snapshot => (snapshot?.records ?? []).flatMap(record => {
+      const parsed = legacy_correction.safeParse(record);
+      return parsed.success && snapshot && parsed.data.created_at_ms <= snapshot.boundary_at ? [parsed.data] : [];
+    }));
+  const replayed: WatchReadReceipt[] = [];
+  let message_index = 0;
+  for (const [batch_index, batch] of earlier.entries()) {
+    if (!batch) return;
+    const reads = receipts.filter(read => read.model_call_ref === batch.model_call_ref);
+    let original: ReturnType<typeof parse_session_reply>;
+    try {
+      original = parse_session_reply(batch.response_json);
+    } catch {
+      return;
+    }
+    if (reads.length !== original.tools.length || reads.length !== batch.tool_count) return;
+    const snapshots = batch.records.map(record => ({ record, at: batch.boundary_at }));
+    for (const [index, read] of reads.entries()) {
+      const use = original.tools[index];
+      if (!use || use.tool_name !== read.tool_name || use.tool_use_id !== read.tool_use_id || use.args_json !== read.args_json
+        || read.finished_at < batch.boundary_at || read.finished_at > boundary_at) return;
+      if (read.status === "failed") {
+        if (!rejected_watch_read.safeParse(JSON.parse(read.content)).success) return;
+      } else if (read.tool_name === "record_input_processing") return;
+      else if (read.tool_name === "build_session_context") {
+        const snapshot = get_watch_read_context(read.args_json, read.content);
+        if (!snapshot) return;
+        const records = context_snapshot.parse(snapshot).records ?? [snapshot];
+        for (const record of records) snapshots.push({ record, at: read.finished_at });
+      } else {
+        const [snapshot] = get_tool_context(JSON.parse(read.content));
+        const view = z.object({ view_ref: z.uuid() });
+        if (view.parse(snapshot).view_ref !== view.parse(JSON.parse(read.args_json)).view_ref) return;
+      }
+    }
+    // Core synthesizes a finishing tool for text-only drafts, which the old writer never replayed.
+    if (!original.content.some(block => block.type === "tool_use")) continue;
+    // A later saved initial snapshot must corroborate the exact revision edge. A backdated row alone cannot prove omission.
+    const later_witnesses = witnesses.slice(batch_index + 1).flat();
+    const omitted = snapshots.some(({ record, at }) => {
+      const parsed = legacy_observation.safeParse(record);
+      if (!parsed.success) return false;
+      const old = parsed.data;
+      const candidates = later_witnesses.filter(witness => witness.supersedes_id === old.record_ref
+        && witness.source === old.source && witness.revision === old.revision + 1);
+      if (!candidates.length) return false;
+      const successor = find_correction.get({ session, record: old.record_ref, source: old.source, revision: old.revision,
+        created: old.created_at_ms, read_at: at, boundary_at, content: old.content_json });
+      return successor && candidates.some(witness => witness.record_ref === successor.record_ref
+        && witness.kind === successor.kind && witness.created_at_ms === successor.created_at_ms
+        && witness.content_json === successor.content_json);
+    });
+    if (omitted) continue;
+    const assistant = request.messages[message_index];
+    if (assistant?.role !== "assistant" || !isDeepStrictEqual(assistant.content, original.content)) return;
+    replayed.push(...reads);
+    message_index += 2;
+  }
+  if (message_index === request.messages.length) return replayed;
 }
 
 function create_session_context_reader(db: DatabaseSync, session: string): SessionContextReader {
@@ -344,7 +444,8 @@ export function is_session_context_result_current(db: DatabaseSync, session: str
 
 function is_watch_request_current(db: DatabaseSync, session: string, reader: SessionContextReader, active: string, model_call_ref: string) {
   try {
-    const contexts = get_watch_request_contexts(db, session, active, model_call_ref, get_watch_model_contexts);
+    const contexts = get_watch_request_contexts(db, session, active, model_call_ref, get_watch_model_contexts,
+      (request, reads, batches, boundary_at) => select_legacy_watch_reads(db, session, request, reads, batches, boundary_at));
     return !!contexts && are_session_contexts_current(db, session, reader, active, contexts);
   } catch (error) {
     if (error instanceof SyntaxError || error instanceof z.ZodError) return false;
