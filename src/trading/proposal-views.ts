@@ -5,7 +5,7 @@ import type { SessionInput } from "../contracts/session.js";
 import type { OrderSelection } from "../contracts/order-proposals.js";
 
 const view_record = z.object({ view_ref: z.uuid(), proposal_ref: z.uuid(), revision: z.int().positive(), current: z.int(),
-  display_json: z.string(), calculation_basis_json: z.string(), replacement_map_json: z.string() });
+  display_json: z.string(), calculation_basis_json: z.string(), replacement_map_json: z.string(), sealed_at: z.int().nonnegative() });
 const member = z.object({ item_ref: z.uuid(), kind: z.string(), status: z.string(), account_id: z.string().nullable(),
   pinned_version_id: z.string().nullable(), intent_json: z.string(), approval_decision_id: z.string().nullable(),
   testnet_execution_json: z.string().nullable() });
@@ -13,7 +13,7 @@ export type ProposalMember = z.infer<typeof member>;
 
 export function get_proposal_view(db: DatabaseSync, session_ref: string, view_ref: string) {
   const row = view_record.safeParse(db.prepare(`SELECT v.id view_ref,v.proposal_id proposal_ref,v.revision,v.display_json,
-    v.calculation_basis_json,v.replacement_map_json,NOT EXISTS (SELECT 1 FROM proposal_views n
+    v.calculation_basis_json,v.replacement_map_json,v.sealed_at,NOT EXISTS (SELECT 1 FROM proposal_views n
       WHERE n.proposal_id=v.proposal_id AND n.revision>v.revision AND n.sealed_at IS NOT NULL) current
     FROM proposal_views v WHERE v.id=? AND v.session_id=? AND v.sealed_at IS NOT NULL`).get(view_ref, session_ref));
   if (!row.success) return null;
@@ -29,7 +29,8 @@ export function get_proposal_view(db: DatabaseSync, session_ref: string, view_re
 export function get_delivered_topic_proposal(db: DatabaseSync, origin: {
   scope_ref: string; source: string; target_json: string; remote_id: string;
 }) {
-  const matches = db.prepare(`SELECT v.id view_ref,v.display_json,m.id message_ref FROM outbox_messages m
+  const matches = db.prepare(`SELECT v.id view_ref,v.display_json,m.id message_ref,
+    json_extract(m.delivery_result_json,'$.replacement_text') replacement_text FROM outbox_messages m
     JOIN conversation_scopes c ON c.id=m.scope_id
     JOIN trading_sessions s ON s.id=c.session_id AND s.route_json=m.target_snapshot_json
     JOIN proposal_views v ON v.id=m.view_id AND v.session_id=s.id AND v.sealed_at IS NOT NULL
@@ -41,7 +42,11 @@ export function get_delivered_topic_proposal(db: DatabaseSync, origin: {
       AND json_extract(m.content_json,'$.session_view')=v.id
       AND json_extract(m.content_json,'$.text')=json_extract(v.display_json,'$.text') LIMIT 2`)
     .all(origin.source, origin.scope_ref, origin.target_json, origin.remote_id);
-  return matches.length === 1 ? z.object({ view_ref: z.uuid(), display_json: z.string(), message_ref: z.uuid() }).parse(matches[0]) : null;
+  if (matches.length !== 1) return null;
+  const { replacement_text, ...original } = z.object({ view_ref: z.uuid(), display_json: z.string(), message_ref: z.uuid(),
+    replacement_text: z.string().nullable() }).parse(matches[0]);
+  return replacement_text === null ? { kind: "original" as const, ...original }
+    : { kind: "replacement" as const, message_ref: original.message_ref };
 }
 
 export function read_proposal_view(db: DatabaseSync, session_ref: string, view_ref: string) {

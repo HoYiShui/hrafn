@@ -190,7 +190,7 @@ export async function route_api_request(
     : await get_inbound_receipt(db, grant, id, signal);
   if (outcome.kind !== "accepted") reject_http(404, "NOT_FOUND");
   if (is_result) {
-    const result = await db.execute("get_client_result", { event_ref: outcome.event_ref, scope_ref: scope.id }, signal);
+    const result = await db.execute("get_client_result", { event_ref: outcome.event_ref, scope_ref: scope.id, ...sessions.order_mode }, signal);
     if (!result) reject_http(404, "NOT_FOUND");
     return { status: 200, body: { kind: "result", event_ref: outcome.event_ref, ...result } };
   }
