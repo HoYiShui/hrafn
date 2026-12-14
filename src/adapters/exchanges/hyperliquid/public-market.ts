@@ -1,5 +1,6 @@
 import { isLosslessNumber, parse, type LosslessNumber } from "lossless-json";
 import { z } from "zod";
+import type { MarketWatchSource } from "../../../contracts/market-watch.js";
 import { book_stale_after_ms, candles_result, default_candle_count, get_candle_window, market_context_fields,
   market_instrument, market_snapshot_result, market_timestamp, nonnegative_market_decimal, positive_market_decimal,
   public_market_identity, type MarketArgsByName, type MarketTool } from "../../../contracts/market.js";
@@ -12,12 +13,15 @@ const transient_network_codes = new Set([
   "EAI_AGAIN", "ECONNABORTED", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH", "EPIPE", "ETIMEDOUT",
   "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET",
 ]);
-const native_time = z.custom<LosslessNumber>(isLosslessNumber).transform(value => value.value)
+const native_number = z.custom<LosslessNumber>(isLosslessNumber);
+const native_time = native_number.transform(value => value.value)
   .pipe(z.string().regex(/^\d{1,16}$/)).transform(Number).pipe(market_timestamp);
 const native_bar = z.object({ s: market_instrument, i: z.string(), t: native_time, T: native_time,
   o: positive_market_decimal, h: positive_market_decimal, l: positive_market_decimal, c: positive_market_decimal,
   v: nonnegative_market_decimal });
-const native_bars = z.array(native_bar).max(200);
+const native_candle_rows = z.array(z.unknown()).max(200);
+const native_bars = native_candle_rows.pipe(z.array(native_bar));
+const native_candle_open = z.object({ t: native_number });
 const native_context = z.tuple([z.object({ universe: z.array(z.object({ name: z.string() })).max(1024) }),
   z.array(z.unknown()).max(1024)]);
 const asset_fields = z.object({ markPx: positive_market_decimal.nullish(), oraclePx: positive_market_decimal.nullish(),
@@ -113,6 +117,38 @@ function decode_candles(raw: unknown, args: MarketArgsByName["get_candles"], win
   }));
 }
 
+function decode_watch_candles(raw: unknown, args: MarketArgsByName["get_candles"], window: ReturnType<typeof get_candle_window>) {
+  const { start, end, duration } = window;
+  const buckets = new Map<number, unknown[]>();
+  for (const row of native_candle_rows.parse(raw)) {
+    // A row without an exact open time could belong to the current bucket.
+    const { t } = native_candle_open.parse(row);
+    const time = new Finance(t.value);
+    // A nonzero significand can underflow to zero at extreme exponents.
+    if (!time.isInteger() || (time.isZero() && /^[^e]*[1-9]/i.test(t.value))) {
+      throw new Error("Unlocatable candle open time");
+    }
+    const open_time_ms = market_timestamp.parse(time.toNumber());
+    if (open_time_ms < start || open_time_ms >= end) continue;
+    const open = open_time_ms - open_time_ms % duration;
+    const bucket = buckets.get(open);
+    if (bucket) bucket.push(row);
+    else buckets.set(open, [row]);
+  }
+  const candles: ReturnType<typeof decode_candles> = [];
+  for (let open = end - duration; open >= start; open -= duration) {
+    const bucket = buckets.get(open);
+    if (!bucket) break;
+    try {
+      candles.unshift(...decode_candles(bucket, args, window));
+    } catch (error) {
+      if (open === end - duration) throw error;
+      break;
+    }
+  }
+  return candles;
+}
+
 function decode_asset_context(raw: unknown, { instrument }: MarketArgsByName["get_market_snapshot"]) {
   const [{ universe }, contexts] = native_context.parse(raw);
   const names = universe.map(asset => asset.name);
@@ -135,7 +171,7 @@ function decode_book(raw: unknown, { instrument }: MarketArgsByName["get_market_
 }
 
 export function create_hyperliquid_market(enabled: boolean) {
-  async function get_candles(args: MarketArgsByName["get_candles"], signal: AbortSignal) {
+  async function get_candles(args: MarketArgsByName["get_candles"], signal: AbortSignal, decode = decode_candles) {
     const started = Date.now();
     const { instrument, interval, as_of_ms = started, limit = default_candle_count } = args;
     const common = { ...public_market_identity, kind: "candles", basis: "perpetual_trade_ohlcv",
@@ -147,7 +183,7 @@ export function create_hyperliquid_market(enabled: boolean) {
     const window = get_candle_window(as_of_ms, interval, limit);
     const { start, end } = window;
     const result = end === 0 ? { kind: "data", value: [] } as const : await query_public_info({ type: "candleSnapshot",
-      req: { coin: instrument, interval, startTime: start, endTime: end - 1 } }, signal, raw => decode_candles(raw, args, window));
+      req: { coin: instrument, interval, startTime: start, endTime: end - 1 } }, signal, raw => decode(raw, args, window));
     const observed_at_ms = Math.max(started, Date.now());
     if (result.kind !== "data") return candles_result.parse({ ...common, status: "unavailable", reason: result.kind,
       source_time_ms: null, observed_at_ms });
@@ -155,6 +191,10 @@ export function create_hyperliquid_market(enabled: boolean) {
     const latest = candles.at(-1)?.close_time_ms ?? null;
     return candles_result.parse({ ...common, status: latest === null ? "missing" : latest === end ? "current" : "stale",
       observed_at_ms, source_time_ms: latest, forming_excluded: as_of_ms !== end, missing_count: limit - candles.length, candles });
+  }
+
+  function get_watch_candles(args: Parameters<MarketWatchSource["get_candles"]>[0], signal: AbortSignal) {
+    return get_candles(args, signal, decode_watch_candles);
   }
 
   async function get_market_snapshot(args: MarketArgsByName["get_market_snapshot"], signal: AbortSignal) {
@@ -185,6 +225,6 @@ export function create_hyperliquid_market(enabled: boolean) {
   function read_market(request: MarketTool, signal: AbortSignal) {
     return request.tool_name === "get_candles" ? get_candles(request.args, signal) : get_market_snapshot(request.args, signal);
   }
-  return { enabled, read_market };
+  return { enabled, read_market, get_watch_candles };
 }
 export type PublicMarketReader = ReturnType<typeof create_hyperliquid_market>;
