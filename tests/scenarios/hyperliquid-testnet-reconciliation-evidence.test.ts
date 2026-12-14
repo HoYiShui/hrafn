@@ -146,15 +146,15 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
   }
 
   function order_for_tests(status: z.output<typeof native_order_status>, remaining: string, at: number, opts: {
-    identity?: TestnetOrderIdentity; oid?: number; by_oid?: boolean; observed_at?: number;
+    identity?: TestnetOrderIdentity; oid?: number; by_oid?: boolean; observed_at?: number; native?: Record<string, unknown>;
   } = {}): ObservationEnvelope {
-    const { identity = parent, oid = 42, by_oid = false, observed_at = now } = opts;
+    const { identity = parent, oid = 42, by_oid = false, observed_at = now, native } = opts;
     return { scope, market, source: "rest_order_status", observed_at_ms: observed_at,
       lookup: by_oid ? { kind: "oid", value: String(oid) } : { kind: "cloid", value: identity.cloid },
       text: JSON.stringify({ status: "order", order: { status, statusTimestamp: at, order: { oid, coin: market,
         side: identity.side === "buy" ? "B" : "A", limitPx: identity.price, origSz: identity.quantity, sz: remaining, timestamp: sent_at,
         cloid: identity.cloid, isTrigger: !!identity.trigger_price, triggerPx: identity.trigger_price ?? "0",
-        reduceOnly: identity.reduce_only, isPositionTpsl: false, children: [] } } }) };
+        reduceOnly: identity.reduce_only, isPositionTpsl: false, children: [], ...native } } }) };
   }
   function fill_for_tests(time: number, sz: string, px = "100", tid = 1) {
     return { coin: market, side: side === "buy" ? "B" : "A", oid: 42, time, sz, px, tid, hash: `0x${"a".repeat(64)}`, fee: "0", feeToken: "USDC" };
@@ -197,6 +197,36 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
   return { get db() { return db; }, place, parent, order, order_for_tests, fill_for_tests, cancel_for_tests, restart_for_tests,
     approve_next_place_for_tests, register_place_for_tests, sent_at, cancel_at, access, scope, session_ref };
 }
+
+test("Testnet reconciles a filled take profit and its sibling cancellation on the original OIDs", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: "both" });
+  const opened_at = f.sent_at + 10;
+  const triggered_at = opened_at + 10;
+  const take_profit = { identity: child, oid: 43 };
+  const sibling = { identity: stop_loss, oid: 44, native: { orderType: "Stop Limit" } };
+  const parent = f.order_for_tests("filled", "0", opened_at, { native: { orderType: "Limit" } });
+  const parent_fill = f.fill_for_tests(opened_at, "1");
+  assert.equal(f.place.run([parent,
+    f.order_for_tests("open", "1", opened_at, { ...take_profit, native: { orderType: "Take Profit Limit" } }),
+    f.order_for_tests("open", "1", opened_at, sibling)], [parent_fill]).state, "succeeded");
+
+  const filled = f.order_for_tests("filled", "0", triggered_at, { ...take_profit, native: {
+    timestamp: triggered_at, orderType: "Take Profit Limit", isTrigger: false, triggerPx: "0", triggerCondition: "Triggered", tif: "Gtc",
+  } });
+  const canceled = f.order_for_tests("siblingFilledCanceled", "0", triggered_at, sibling);
+  const child_fill = { ...f.fill_for_tests(triggered_at, "1", "120", 2), oid: 43, side: "A" };
+  for (let i = 0; i < 2; i++) {
+    const summary = f.place.run([parent, filled, canceled], [parent_fill, child_fill]);
+    assert.deepEqual(summary, { state: "succeeded", protection: "unknown", history_complete: false, orders: [
+      { status: "filled", verified_fill_quantity: "1" }, { status: "filled", verified_fill_quantity: "1" },
+      { status: "cancelled", verified_fill_quantity: "0" },
+    ] });
+  }
+  assert.deepEqual(f.db.prepare(`SELECT o.exchange_order_id oid,count(*) n FROM fills f JOIN orders o ON o.id=f.order_id
+    GROUP BY oid ORDER BY oid`).all().map(row => [row.oid, row.n]), [["42", 1], ["43", 1]]);
+  assert.equal(f.db.prepare("SELECT filled_quantity FROM orders WHERE exchange_order_id='44'").get()?.filled_quantity, "0");
+  assert.deepEqual(f.place.notices_for_tests(), ["fill", "fill"]);
+});
 
 test("Testnet checks a fill from an earlier page against a late rejection after restart", async t => {
   const f = await create_fixture_for_tests(t, { age_ms: day_ms + 5000 });
