@@ -42,9 +42,12 @@ const system = "You are Hrafn in one TradingSession. Answer the active input in 
   + "For other Watch events, the fixed reminder is already queued. Do not repeat it. "
   + "During normal Session dialogue, use register_watch when following a market condition across closes would help. "
   + "Treat context.watch_registrations as successful registration requests saved for this active input. Acknowledge each new Watch briefly and avoid repeating a successful call. "
+  + "Treat context.watch_registration_failures as earlier registration attempts rejected for this input. Retry unresolved registrations only when supported by the active input and fresh context. "
   + "A pending registration confirms the request was saved. Claim active monitoring only when current Watch status and source availability support it. "
   + "Wait for tool results before finishing. If a tool fails, retry with current information when appropriate or explain what failed and what remains unresolved. "
   + "Finish with text up to 4096 characters or record_input_processing. Do not disclose internal IDs.";
+
+const stale_registration = z.strictObject({ kind: z.literal("rejected"), reason: z.literal("item_not_applicable") });
 
 export function build_session_request(db: DatabaseSync, claim: RunClaim, model: string, active: string, visible: readonly string[]) {
   if (claim.scope.kind !== "session") throw new Error("Expected Session scope");
@@ -55,7 +58,8 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const context = { ...build_session_context(db, session_ref, scope_ref, active),
     ...(registrations.length && { watch_registrations: registrations.slice(0, 32) }) };
   const basis = get_session_basis(db, session_ref, active);
-  const messages: MessageParam[] = [{ role: "user", content: JSON.stringify({ inputs, context, basis }) }];
+  const messages: MessageParam[] = [];
+  const watch_registration_failures: { tool_use_id: string; reason: z.infer<typeof stale_registration>["reason"] }[] = [];
   const previous = db.prepare(`SELECT m.id,m.request_json,m.response_json,s.tool_call_refs_json FROM model_calls m
     JOIN agent_steps s ON s.id=m.step_id JOIN checkpoints c ON c.id=m.input_checkpoint_id
     WHERE s.run_id=? AND s.status='succeeded' AND m.status='succeeded'
@@ -98,11 +102,18 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     // These cancellations account for the changed list. Replay their receipts with the fresh Session context.
     const cancellation_ids = new Set(tools.filter(tool => tool.tool_name === "cancel_watch").map(tool => tool.tool_use_id));
     const cancellation_results = results.filter(result => cancellation_ids.has(result.tool_use_id));
-    if (cancellation_results.some(result => !result.is_error)) {
-      const cancellations = content.filter(block => block.type === "tool_use" && cancellation_ids.has(block.id));
-      messages.push({ role: "assistant", content: cancellations }, { role: "user", content: cancellation_results });
+    if (!cancellation_results.some(result => !result.is_error)) continue;
+    const cancellations = content.filter(block => block.type === "tool_use" && cancellation_ids.has(block.id));
+    messages.push({ role: "assistant", content: cancellations }, { role: "user", content: cancellation_results });
+    // Keep the rejection fact in the fresh context without replaying the stale registration arguments.
+    for (const [index, result] of results.entries()) {
+      if (!result.is_error || tools[index]?.tool_name !== "register_watch") continue;
+      const rejection = stale_registration.safeParse(JSON.parse(result.content));
+      if (rejection.success) watch_registration_failures.push({ tool_use_id: result.tool_use_id, reason: rejection.data.reason });
     }
   }
+  messages.unshift({ role: "user", content: JSON.stringify({ inputs, context: { ...context,
+    ...(watch_registration_failures.length && { watch_registration_failures }) }, basis }) });
   const active_input = inputs.find(input => input.active);
   const is_watch = active_input?.kind === "watch";
   const market_observation = is_watch && active_input.event.kind === "market_observation";

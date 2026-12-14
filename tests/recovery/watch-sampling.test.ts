@@ -275,6 +275,131 @@ function read_watch_request_for_tests(request_json: string) {
   return { messages, context, basis };
 }
 
+const registered_watch_reply = "Observations A and B were requested.";
+const replacement_watch_purpose = "Replacement observation C";
+
+function prepare_registered_watch_cancellations_for_tests(t: TestContext) {
+  const app = setup_sampling_for_tests(t);
+  const prior = app.send("Register observations A and B");
+  const owner = app.claim();
+  const { scope: _scope, system_version_ref: _version, ...draft } = app.draft;
+  const register = (id: string, purpose: string) => ({ type: "tool_use", id, name: "register_watch",
+    input: { kind: "create", draft: { ...draft, purpose } } });
+  const registration = app.batch(owner, [register("register-a", "Observation A"), register("register-b", "Observation B")]);
+  const receipts = [0, 1].map(index => {
+    registration.register(index);
+    const { outcome } = registration.commit(index);
+    assert.equal(outcome.kind, "accepted");
+    return watch_registration_receipt.parse(outcome.value);
+  });
+  assert.equal(registration.complete(), "completed");
+  const confirmation = app.reply(owner, text(registered_watch_reply));
+  assert.match(confirmation.request_json, /"tool_use_id":"register-a".*"tool_use_id":"register-b"/u);
+  assert.equal(confirmation.commit().outcome.kind, "accepted");
+  assert.equal(confirmation.complete(), "completed");
+  assert.equal(app.result(prior)?.text, registered_watch_reply);
+  const cancellations = receipts.map(({ watch_ref, revision }, index) => ({ type: "tool_use", id: `cancel-${index + 1}`,
+    name: "cancel_watch", input: { kind: "observation", watch_ref, expected_revision: revision, reason: "User request" } }));
+  const states = () => receipts.map(({ watch_ref }) => app.db.prepare("SELECT status FROM watches WHERE id=?").get(watch_ref)?.status);
+  const replacements = () => app.db.prepare("SELECT id FROM watches WHERE intent_json->>'$.purpose'=?").all(replacement_watch_purpose).map(row => row.id);
+  return { ...app, prior, owner, register, cancellations, states, replacements };
+}
+
+for (const reclaim of [false, true]) {
+  test(`Session reports a rejected Watch registration after two cancellations ${reclaim ? "after reclaim" : "on continuation"}`, t => {
+    const app = prepare_registered_watch_cancellations_for_tests(t);
+    const input = app.send("Cancel observations A and B, then register observation C");
+    const registration = app.register("register-c", replacement_watch_purpose);
+    const stale_draft = "All three operations succeeded.";
+    const batch = app.batch(app.owner, [...app.cancellations, registration, text(stale_draft)]);
+    assert.match(batch.request_json, new RegExp(registered_watch_reply, "u"));
+    assert.doesNotMatch(batch.request_json, /"tool_use_id":"watch-list"/u);
+    const receipts = [0, 1, 2].map(index => {
+      batch.register(index);
+      return batch.commit(index);
+    });
+    assert.deepEqual(receipts.slice(0, 2).map(receipt => receipt.outcome.kind), ["accepted", "accepted"]);
+    const rejected = { kind: "rejected", reason: "item_not_applicable" };
+    assert.deepEqual(receipts[2]?.outcome, rejected);
+    assert.deepEqual(app.states(), ["cancelled", "cancelled"]);
+    assert.deepEqual(app.replacements(), []);
+    const owner = reclaim ? app.reclaim(app.owner) : app.owner;
+    if (reclaim) {
+      const access = app.access(owner);
+      assert.equal(access.allowed, true);
+      assert.deepEqual(access.receipts, receipts);
+      assert.equal(app.prepare(owner).kind, "tools");
+    }
+    assert.equal(batch.complete(owner), "completed");
+
+    const retry = app.reply(owner, { ...registration, id: "retry-register-c" });
+    const { messages, context } = read_watch_request_for_tests(retry.request_json);
+    assert.deepEqual(context.history, [{ input_ref: app.prior, reply: null }]);
+    assert.equal(messages.length, 3);
+    assert.deepEqual(messages[1]?.content, app.cancellations);
+    assert.deepEqual(messages[2]?.content, receipts.slice(0, 2).map(({ outcome }, index) => {
+      assert.equal(outcome.kind, "accepted");
+      return { type: "tool_result", tool_use_id: `cancel-${index + 1}`, content: JSON.stringify(outcome.value) };
+    }));
+    const fresh = JSON.parse(z.string().parse(messages[0]?.content));
+    assert.deepEqual(fresh.context.watch_registration_failures, [{ tool_use_id: "register-c", reason: rejected.reason }]);
+    for (const stale of [registered_watch_reply, stale_draft, replacement_watch_purpose]) {
+      assert.ok(!retry.request_json.includes(stale), `Rebuilt request included ${stale}`);
+    }
+    const { outcome } = retry.commit();
+    assert.equal(outcome.kind, "accepted");
+    const registered = watch_registration_receipt.parse(outcome.value);
+    assert.equal(retry.complete(), "completed");
+    const reply = "Observations A and B were cancelled. The request for observation C was saved.";
+    const finish = app.reply(owner, text(reply));
+    assert.match(finish.request_json, /"tool_use_id":"retry-register-c"/u);
+    assert.equal(finish.commit().outcome.kind, "accepted");
+    assert.equal(finish.complete(), "completed");
+    assert.equal(app.result(input)?.text, reply);
+    assert.deepEqual(app.replacements(), [registered.watch_ref]);
+  });
+}
+
+test("Session refuses a mixed Watch batch after Telegram access is revoked", t => {
+  const app = prepare_registered_watch_cancellations_for_tests(t);
+  app.send("Cancel observations A and B, then register observation C");
+  const batch = app.batch(app.owner, [...app.cancellations, app.register("register-c", replacement_watch_purpose)]);
+  for (const index of [0, 1]) {
+    batch.register(index);
+    assert.equal(batch.commit(index).outcome.kind, "accepted");
+  }
+  batch.register(2);
+  const owner = app.reclaim(app.owner);
+  const access = app.access(owner, ["43"]);
+  assert.equal(access.allowed, false);
+  assert.deepEqual(access.receipts, []);
+  assert.equal(app.access(owner).allowed, false);
+  assert.throws(() => batch.commit(2, owner), /revoked/i);
+  const count = () => app.db.prepare("SELECT count(*) n FROM model_calls").get()?.n;
+  const before = count();
+  assert.ok(["idle", "blocked"].includes(app.prepare(owner).kind));
+  assert.equal(count(), before);
+  assert.deepEqual(app.states(), ["cancelled", "cancelled"]);
+  assert.deepEqual(app.replacements(), []);
+});
+
+test("Session split Watch cancellations carry only the second cancellation receipt into the final request", t => {
+  const app = prepare_registered_watch_cancellations_for_tests(t);
+  app.send("Cancel observations A and B");
+  for (const cancellation of app.cancellations) {
+    const batch = app.reply(app.owner, cancellation);
+    assert.equal(batch.commit().outcome.kind, "accepted");
+    assert.equal(batch.complete(), "completed");
+  }
+  const finish = app.reply(app.owner, text("Observations A and B were cancelled."));
+  const ids = [...finish.request_json.matchAll(/"tool_use_id":"([^"]+)"/gu)].map(match => match[1]);
+  assert.deepEqual(ids, ["cancel-2"]);
+  assert.deepEqual(app.states(), ["cancelled", "cancelled"]);
+  assert.ok(!finish.request_json.includes(registered_watch_reply));
+  assert.equal(finish.commit().outcome.kind, "accepted");
+  assert.equal(finish.complete(), "completed");
+});
+
 for (const prior of prior_reads) for (const reclaim of [false, true]) {
   test(`Session Watch batch from a prior ${prior} keeps both cancellations ${reclaim ? "after reclaim" : "on continuation"}`, t => {
     const app = prepare_watch_cancellations_for_tests(t, prior);
