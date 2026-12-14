@@ -123,7 +123,7 @@ function read_delivery_receipt(claim: OutboxClaim, remote: TelegramResult, chat_
       if (parsed.success && String(parsed.data.chat.id) === chat_id
           && (parsed.data.message_thread_id ?? 1) === (thread ?? 1)
           && (claim.operation === "send" || String(parsed.data.message_id) === claim.remote_message_id)) {
-        return { kind: "sent", remote_id: String(parsed.data.message_id) };
+        return { kind: "sent", remote_id: String(parsed.data.message_id), replacement_text: claim.replacement_text };
       }
     }
   }

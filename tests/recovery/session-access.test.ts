@@ -9,8 +9,9 @@ import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { route_api_request } from "../../src/adapters/http/api.js";
 import type { TelegramClient } from "../../src/adapters/telegram/client.js";
+import { poll_telegram } from "../../src/adapters/telegram/poll.js";
 import type { ToolBatch } from "../../src/agent/loop.js";
-import type { SessionRuntime } from "../../src/bootstrap/session-runtime.js";
+import { start_session_runtime, type SessionRuntime } from "../../src/bootstrap/session-runtime.js";
 import { refuse_session_command, type SessionInput } from "../../src/contracts/session.js";
 import { build_session_context, get_input_memory_failure } from "../../src/context/conversation.js";
 import { parse_session_reply, session_batch_limit } from "../../src/contracts/conversation.js";
@@ -25,7 +26,8 @@ import { open_database } from "../../src/store/db.js";
 import { record_order_choices } from "../../src/tool_runtime/order-choices.js";
 import { session_operations } from "../../src/tool_runtime/session.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
-import { chat_id, create_telegram_fixture_for_tests, topic_id } from "../scenarios/telegram-fixture.js";
+import { chat_id, create_telegram_fixture_for_tests, telegram_callback_for_tests, telegram_message_for_tests,
+  topic_id } from "../scenarios/telegram-fixture.js";
 
 const source = "telegram:123";
 const target = { channel: "telegram", chat_id: String(chat_id), topic: { kind: "topic", topic_id: String(topic_id) } };
@@ -1087,7 +1089,7 @@ for (const mode of ["retry", "corrected context", "wrong receipt", "prior closur
   });
 }
 
-for (const mode of ["current", "ended", "revoked", "http", "simulation enabled", "simulation disabled"] as const) {
+for (const mode of ["current", "corrected model", "ended", "revoked", "http", "simulation enabled", "simulation disabled"] as const) {
   test(`Memory #43 recovers a legacy proposal after Telegram 429 (${mode})`, async t => {
     const sealed_simulation = mode === "simulation disabled";
     const simulate = mode === "simulation enabled";
@@ -1099,43 +1101,42 @@ for (const mode of ["current", "ended", "revoked", "http", "simulation enabled",
     const intent = order_intent.parse({ action: "place", account_ref: "demo-empty", binding_ref: binding.binding_ref,
       system_version_ref: version_ref, market: "BTC", side: "buy", position_effect: "increase", method: { kind: "market" },
       protections: [], quantity: { kind: "absolute", quantity: "0.125", unit: "BTC" }, account_impact: "旧展示中的模型说明" });
+    const evidence = mode === "corrected model" ? history_record(app, "evidence", { content: { claim: "Synthetic model evidence" } }) : undefined;
     const channel = mode === "http" ? "http" : "telegram";
     const active = app.send(channel === "http" ? "api-operator" : first, "记住偏好并拟订一项订单", channel);
     const claim = app.claim();
     const memory = app.reply(claim, [failed_memory_for_tests(active)]);
     assert.deepEqual(app.commit(app.register(claim, memory, 0)).outcome, { kind: "rejected", reason: "invalid_reference" });
     assert.equal(app.complete(claim, memory), "completed");
-    const proposal = app.reply(claim, [history_tool("create_proposal", { items: [{ kind: "order", intent }] })]);
-    const request = app.register(claim, proposal, 0);
-    const now = Date.now();
-    // Restore the order result that 92e44dd could seal in the next step after invalid_reference.
-    const message_ref = run_transaction(app.db, "write", 1, undefined, () => {
-      const system_ref = z.uuid().parse(app.db.prepare("SELECT system_id FROM trading_sessions WHERE id=?").get(app.session_ref)?.system_id);
-      const seq = z.int().parse(app.db.prepare("SELECT seq FROM inbox_events WHERE id=?").get(active)?.seq);
-      const input: SessionInput = { session_ref: app.session_ref, scope_ref: app.scope_ref, system_ref, version_ref,
-        input_ref: active, seq, now, channel, simulate: sealed_simulation };
-      const result = present_order_proposal(app.db, input, [intent]);
-      assert.equal(result.state, "presented");
-      const { actionable_item_refs: _, ...display } = result;
-      const message_ref = enqueue_proposal_message(app.db, input, target, `${channel}:reply:${active}`, display.text, display.approve.args.view_ref, ["1"]);
-      app.db.prepare(`UPDATE inbox_events SET semantic_status='processed',processed_at=?,processing_json=? WHERE id=?`)
-        .run(now, JSON.stringify({ kind: "session", result: { session_ref: app.session_ref }, message_ref,
-          tool_call_ref: request.host.tool_call_ref, outcome: { kind: "reply" } }), active);
-      app.db.prepare("UPDATE tool_calls SET status='succeeded',result_json=?,finished_at=? WHERE id=?")
-        .run(JSON.stringify({ ...display, closures: [], message_ref }), now, request.host.tool_call_ref);
-      return message_ref;
-    });
+    // Legacy commits skipped the failed Memory lookup, including when they served the first attempt.
+    const prepare = app.db.prepare.bind(app.db);
+    const legacy = t.mock.method(app.db, "prepare", (sql: string) => prepare(sql.includes("SELECT t.id,t.status,t.args_json->>'$.content' content")
+      ? sql.replace(" ORDER BY t.rowid DESC", " AND 0 ORDER BY t.rowid DESC") : sql));
+    const core = app.channels([first]);
+    const proposal = app.reply(claim, [history_tool("create_proposal", { items: [{ kind: "order", intent }] })], core);
+    const commit_core = { ...core, simulate: sealed_simulation };
+    const { outcome } = app.commit(app.register(claim, proposal, 0, core), commit_core);
+    assert.equal(outcome.kind, "accepted");
+    const original = order_publication.strip().extend({ message_ref: z.uuid() }).parse(outcome.value);
     assert.equal(app.complete(claim, proposal), "completed");
-    const view_ref = z.uuid().parse(app.db.prepare("SELECT view_id FROM outbox_messages WHERE id=?").get(message_ref)?.view_id);
+    assert.equal(app.finalize(claim), "succeeded");
+    const { message_ref } = original;
+    const { view_ref } = original.approve.args;
+    const now = Date.now();
     const stored = z.string().parse(app.db.prepare("SELECT content_json FROM outbox_messages WHERE id=?").get(message_ref)?.content_json);
     assert.deepEqual(JSON.parse(stored).actionable_order_labels, ["1"]);
     const owner = randomUUID();
     const initial = claim_session_reply_for_tests(app, message_ref, owner, now, sealed_simulation);
-    if (mode_changed) assert.match(JSON.parse(initial.content_json).text, /当前可选项 1/);
+    assert.equal(initial.content_json, stored);
     const retry_at = now + 30_000;
     database_operations.record_outbox_outcome.run(app.db, { id: message_ref, owner, now, claim_generation: initial.claim_generation,
       outcome: { kind: "rejected", reason: "remote_rejected", retry_at } });
+    legacy.mock.restore();
     app.reopen_for_tests();
+    if (evidence) {
+      assert.ok(get_request_for_tests(app, proposal).includes(evidence.record_ref));
+      history_record(app, "correction", { content: { claim: "Corrected synthetic evidence" } }, { predecessor: evidence.record_ref });
+    }
     if (mode === "ended") app.db.prepare("UPDATE proposal_items SET status='rejected' WHERE kind='order' AND session_id=?").run(app.session_ref);
     const retry = claim_session_reply_for_tests(app, message_ref, owner, retry_at, simulate);
     assert.equal(retry.attempts, 2);
@@ -1152,7 +1153,7 @@ for (const mode of ["current", "ended", "revoked", "http", "simulation enabled",
     assert.equal(body.order_labels, undefined);
     assert.equal(body.actionable_order_labels, undefined);
     assert.equal(current(app.db, { ...identity, users: [first] }), true);
-    if (mode === "ended" || mode_changed) {
+    if (mode === "ended" || mode_changed || evidence) {
       assert.doesNotMatch(text, new RegExp(view_ref));
       assert.doesNotMatch(text, /record_order_confirmation|\/choose|当前可选项/);
       assert.match(text, /原订单展示当前不可用/);
@@ -1167,28 +1168,91 @@ for (const mode of ["current", "ended", "revoked", "http", "simulation enabled",
     if (mode_changed) {
       assert.equal(current(app.db, { ...identity, users: [first], content_json: initial.content_json }), false);
       assert.match(z.string().parse(app.result(active, null)?.text), /原订单展示当前不可用/);
-      const runtime = { simulate_orders: simulate, get_proposal_view: async (session_ref: string, view_ref: string) =>
-        session_operations.get_proposal_view.run(app.db, { session_ref, view_ref }) } as unknown as SessionRuntime;
-      const response = await route_api_request({} as Awaited<ReturnType<typeof open_database>>, {
-        method: "GET", pathname: `/v1/sessions/${app.session_ref}/views/${view_ref}`, has_query: false,
-        search_params: new URLSearchParams(), signal: new AbortController().signal, get_header: () => undefined,
-        read_json: async () => assert.fail("Unexpected request body"), read_json_text: async () => assert.fail("Unexpected request body"),
-      }, { last_poll_at: null, connected: false }, runtime, "");
-      assert.equal(response.status, 200);
-      const sealed = order_publication.strip().parse(response.body);
-      assert.match(sealed.text, /旧展示中的模型说明/);
-      const confirmation = app.command({ kind: "command", session_ref: app.session_ref, command: sealed.approve },
-        undefined, randomUUID(), simulate);
-      assert.partialDeepStrictEqual(confirmation, { state: "refused", reason: "binding_or_basis_changed" });
-      assert.equal(app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
     }
-    if (mode === "current") {
-      assert.match(z.string().parse(app.result(active, null)?.text), /原订单展示当前不可用/);
+    const runtime = { simulate_orders: simulate, get_proposal_view: async (session_ref: string, view_ref: string) =>
+      session_operations.get_proposal_view.run(app.db, { session_ref, view_ref, simulate }) } as unknown as SessionRuntime;
+    const response = await route_api_request({} as Awaited<ReturnType<typeof open_database>>, {
+      method: "GET", pathname: `/v1/sessions/${app.session_ref}/views/${view_ref}`, has_query: false,
+      search_params: new URLSearchParams(), signal: new AbortController().signal, get_header: () => undefined,
+      read_json: async () => assert.fail("Unexpected request body"), read_json_text: async () => assert.fail("Unexpected request body"),
+    }, { last_poll_at: null, connected: false }, runtime, "");
+    assert.equal(response.status, 200);
+    const view = z.looseObject({ text: z.string(), actionable_item_refs: z.array(z.uuid()),
+      items: z.array(z.object({ status: z.string() })) }).parse(response.body);
+    assert.equal(view.text, original.text);
+    assert.deepEqual(view.items, [{ status: mode === "ended" ? "rejected" : "proposed" }]);
+    if (mode_changed || mode === "ended") {
+      assert.equal(view.approve, undefined);
+      assert.deepEqual(view.actionable_item_refs, []);
+    } else {
+      assert.deepEqual(view.approve, original.approve);
+      assert.deepEqual(view.actionable_item_refs, original.approve.args.item_refs);
+    }
+    assert.doesNotMatch(text, /\/choose/);
+
+    // Shutdown before dispatch can release the claim. The restarted sender recomputes its body and authorization.
+    database_operations.record_outbox_outcome.run(app.db, { ...identity, now: retry_at, outcome: { kind: "deferred" } });
+    app.reopen_for_tests();
+    const db = await open_database(app.path);
+    try {
+      t.mock.timers.enable({ apis: ["Date"], now: retry_at });
       const remote_id = "1234";
-      assert.match(text, /\/choose approve 1/);
-      database_operations.record_outbox_outcome.run(app.db, { ...identity, now: retry_at, outcome: { kind: "sent", remote_id } });
-      assert.equal(get_delivered_topic_proposal(app.db,
-        { scope_ref: app.scope_ref, source, target_json: JSON.stringify(target), remote_id })?.view_ref, view_ref);
+      const end = new AbortController();
+      const sends: object[] = [];
+      const access = { source, chats: new Set([target.chat_id]), users: new Set([first]) };
+      const client: TelegramClient = {
+        async get_updates() { assert.fail("Outbox must not poll"); },
+        async request(method, args) {
+          assert.equal(method, "sendMessage");
+          sends.push(args);
+          end.abort();
+          return { kind: "ok", value: { chat: { id: chat_id }, message_thread_id: topic_id, message_id: Number(remote_id) } };
+        },
+      };
+      await db.execute("recover_outbox", retry_at);
+      await run_outbox(db, client, access, AbortSignal.any([end.signal, AbortSignal.timeout(2_000)]), { simulate });
+      assert.deepEqual(sends, [{ chat_id: target.chat_id, message_thread_id: topic_id, text }]);
+      const receipt = { kind: "sent", remote_id, replacement_text: text };
+      app.reopen_for_tests();
+      assert.partialDeepStrictEqual(app.db.prepare("SELECT * FROM outbox_messages WHERE id=?").get(message_ref),
+        { content_json: stored, delivery_result_json: JSON.stringify(receipt), status: "sent", result_remote_message_id: remote_id, attempts: 2 });
+      assert.throws(() => database_operations.record_outbox_outcome.run(app.db,
+        { ...identity, now: retry_at, outcome: { kind: "sent", remote_id } }), /outbox claim no longer current/);
+      assert.deepEqual(get_delivered_topic_proposal(app.db,
+        { scope_ref: app.scope_ref, source, target_json: JSON.stringify(target), remote_id }), { kind: "replacement", message_ref });
+      if (mode_changed) {
+        assert.match(z.string().parse(app.result(active, sealed_simulation)?.text), /当前可选项 1/);
+        assert.doesNotMatch(z.string().parse(app.result(active, sealed_simulation)?.text), /\/choose/);
+      }
+      if (evidence) {
+        const parent = { ...telegram_message_for_tests(Number(remote_id), text, { thread: topic_id }).message,
+          from: { id: 123, is_bot: true } };
+        const choose = telegram_message_for_tests(501, "/choose approve 1", { thread: topic_id });
+        const button = telegram_callback_for_tests(502, Number(first));
+        const reply = telegram_message_for_tests(503, "那就按第一项执行", { thread: topic_id });
+        await using sessions = await start_session_runtime(app.path);
+        const polling = new AbortController();
+        await poll_telegram(db, { ...client, async get_updates(offset) {
+          if (offset !== undefined) { polling.abort(); return []; }
+          return [{ ...choose, message: { ...choose.message, reply_to_message: parent } },
+            { ...button, callback_query: { ...button.callback_query, message: parent, data: `session:approve:${view_ref}:1` } },
+            { ...reply, message: { ...reply.message, reply_to_message: parent } }];
+        } }, access, { last_poll_at: null, connected: false }, sessions, polling.signal);
+        const decisions = app.db.prepare(`SELECT processing_json->>'$.result.reason' reason FROM inbox_events
+          WHERE source=? AND source_event_id IN ('501','502') ORDER BY seq`).all(source);
+        assert.deepEqual(decisions.map(row => row.reason), ["invalid_display", "invalid_display"]);
+        const resumed = app.claim();
+        const follow_up = app.reply(resumed, [history_tool("record_order_confirmation", original.approve.args)]);
+        const snapshot = z.string().parse(JSON.parse(get_request_for_tests(app, follow_up)).messages[0].content);
+        assert.match(snapshot, /那就按第一项执行/);
+        assert.doesNotMatch(snapshot, /proposal_reply|旧展示中的模型说明/);
+        assert.equal(app.commit(app.register(resumed, follow_up, 0)).outcome.kind, "rejected");
+        assert.equal(app.db.prepare("SELECT count(*) n FROM proposal_decisions WHERE view_id=?").get(view_ref)?.n, 0);
+        assert.equal(app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+      }
+    } finally {
+      t.mock.timers.reset();
+      await db.close();
     }
   });
 }
@@ -1586,8 +1650,13 @@ for (const [kind, mode] of [
     } else assert.equal(readback, text);
     assert.deepEqual(read_effects(), effects);
     const new_input = app.send(sender, "复核历史", channel);
-    const projected = build_session_context(app.db, app.session_ref, app.scope_ref, new_input).history;
-    assert.deepEqual(projected.map(row => [row.input_ref, row.reply]), [[prior, null], [input_ref, null]]);
+    const projected = build_session_context(app.db, app.session_ref, app.scope_ref, new_input);
+    assert.deepEqual(projected.history.map(row => [row.input_ref, row.reply]), [[prior, null], [input_ref, null]]);
+    if (save_memory) {
+      const saved = app.db.prepare(`SELECT id FROM context_records WHERE kind='memory' AND content_json->>'$.input_ref'=?`).get(input_ref);
+      assert.ok(saved);
+      assert.ok(projected.records.every(record => record.record_ref !== saved.id));
+    }
   });
 }
 

@@ -69,9 +69,17 @@ test("HTTP seals specific orders and refuses a retained item from the preceding 
   assert.equal((await post(app, session, confirm(first.approve.args.view_ref, [btc]))).body.reason, "stale_view");
   const read = await app.api(`/v1/sessions/${session}/views/${first.approve.args.view_ref}`);
   assert.equal(read.status, 200);
-  assert.equal(display.parse(await read.json()).text, first.text);
+  const historical = z.looseObject({ text: z.string(), current: z.boolean(), actionable_item_refs: z.array(z.uuid()) }).parse(await read.json());
+  assert.equal(historical.text, first.text);
+  assert.equal(historical.current, false);
+  assert.equal(historical.approve, undefined);
+  assert.deepEqual(historical.actionable_item_refs, []);
   const accepted = await post(app, session, confirm(second.approve.args.view_ref, [btc]));
   assert.equal(accepted.body.state, "approved");
+  const latest = await app.api(`/v1/sessions/${session}/views/${second.approve.args.view_ref}`);
+  assert.equal(latest.status, 200);
+  assert.partialDeepStrictEqual(await latest.json(), { current: true, actionable_item_refs: [replacement],
+    approve: confirm(second.approve.args.view_ref, [replacement]), items: [{ status: "approved" }, { status: "proposed" }] });
   using db = new DatabaseSync(app.db, { readOnly: true });
   assert.deepEqual(db.prepare("SELECT item_id,status,payload_json FROM jobs WHERE kind='submit_order'").all().map(row => ({ ...row })),
     [{ item_id: btc, status: "queued", payload_json: "{}" }]);

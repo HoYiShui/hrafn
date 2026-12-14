@@ -28,7 +28,7 @@ const outbox_candidate = z.object({ id, mode: z.enum(["deliver", "verify_pin"]) 
 const claim_row = outbox_candidate.extend({ claim_generation: revision, attempts: revision, operation: outbox_operation,
   scope_id: id, view_id: z.string().nullable(), target_snapshot_json: z.string(), content_json: z.string(),
   remote_message_id: z.string().nullable() });
-export type OutboxClaim = z.infer<typeof claim_row>;
+export type OutboxClaim = z.infer<typeof claim_row> & { replacement_text?: string };
 const health_row = z.object({ scope_id: id, revision, desired_enabled: z.literal([0, 1]),
   target_snapshot_json: z.string(), managed_send_id: id.nullable() });
 export type HealthSettingRow = z.infer<typeof health_row>;
@@ -36,7 +36,7 @@ const managed_send_row = z.object({ id, scope_id: id, target_snapshot_json: z.st
 const pin_verification_reason = z.enum(["pin_not_observed", "pin_state_unavailable", "unpin_state_unverified",
   "invalid_delivery", "target_not_allowed"]);
 const receipt_outcome = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("sent"), remote_id: z.string().nullable() }),
+  z.object({ kind: z.literal("sent"), remote_id: z.string().nullable(), replacement_text: id.optional() }),
   z.object({ kind: z.literal(["observed_pinned", "observed_unpinned"]) }),
   z.object({ kind: z.literal("response_lost") }),
   z.object({ kind: z.literal("pin_conflict"), bot_message_id: id.nullable() }),
@@ -444,7 +444,7 @@ export const outbox_operations = {
       && get_legacy_memory_clarification_reply(db, claim.id, key.slice(telegram_reply.length), { require_current: false });
     const input_ref = /^(?:telegram|http):reply:(.+)$/u.exec(key)?.[1];
     const reply = text || (input_ref && get_legacy_memory_order_reply(db, claim.id, input_ref, simulate));
-    return reply ? { ...claim, content_json: JSON.stringify({ text: reply }) } : claim;
+    return reply ? { ...claim, content_json: JSON.stringify({ text: reply }), replacement_text: reply } : claim;
   }),
   is_outbox_claim_current: define_operation("read", claim_authorization, (db, claim) => {
     const message = db.prepare(`SELECT m.dedupe_key,c.kind scope_kind,json_type(m.content_json,'$.order_labels')='array' order_view FROM outbox_messages m

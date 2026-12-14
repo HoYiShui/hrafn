@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { nonnegative_decimal } from "../adapters/exchanges/hyperliquid/native.js";
-import { order_intent, order_publication, order_receipt, type OrderIntentFields, type OrderReplacement,
+import { order_confirmation, order_intent, order_publication, order_receipt, type OrderIntentFields, type OrderReplacement,
   type OrderSelection } from "../contracts/order-proposals.js";
 import { build_testnet_basis, testnet_basis, testnet_job, type TestnetGrant } from "../contracts/hl-testnet.js";
 import { refuse_session_command, type SessionInput } from "../contracts/session.js";
@@ -12,7 +12,7 @@ import { parse_timestamp_ms } from "../contracts/parsers.js";
 import { get_text_barrier } from "../runtime/session-text.js";
 import { is_testnet_grant_active, is_testnet_intent_allowed } from "./hl-testnet-grant.js";
 import { has_demo_account } from "./bindings.js";
-import { get_actionable_order_item_refs, get_proposal_view, record_proposal_decision, seal_proposal_view } from "./proposal-views.js";
+import { get_actionable_order_item_refs, get_proposal_view, read_proposal_view, record_proposal_decision, seal_proposal_view } from "./proposal-views.js";
 import { execution_observation_ref, get_execution_observation } from "./synthetic-execution-facts.js";
 
 export const simulation_payload = JSON.stringify({ simulation: true });
@@ -317,9 +317,27 @@ export function list_current_order_choices(db: DatabaseSync, input: OrderContext
     JOIN conversation_scopes c ON c.id=e.scope_id AND c.session_id=?
     WHERE e.kind='user_message' AND e.semantic_status IN ('pending','needs_clarification') LIMIT 1`).get(input.session_ref)) return [];
   return view.items.flatMap((item, index) => item.approval_decision_id === null
-    && (item.status === "proposed" || item.status === "deferred") && !item.basis.testnet
+    && (item.status === "proposed" || item.status === "deferred")
     && view.actionable_item_refs?.includes(item.item_ref) !== false && has_current_order_basis(db, input, item)
     ? [index + 1] : []);
+}
+
+export function read_http_proposal_view(db: DatabaseSync, args: {
+  session_ref: string; view_ref: string; simulate?: boolean | undefined; testnet?: TestnetGrant | undefined;
+}) {
+  const { session_ref, view_ref } = args;
+  const view = read_proposal_view(db, session_ref, view_ref);
+  if (!view) return null;
+  const approval = order_confirmation.safeParse(view.approve);
+  if (!approval.success) return view;
+  const version_ref = z.uuid().nullable().parse(db.prepare("SELECT default_version_id FROM trading_sessions WHERE id=?")
+    .get(session_ref)?.default_version_id);
+  const choices = list_current_order_choices(db, { ...args, version_ref, now: Date.now(), simulate: args.simulate === true }, view_ref);
+  const actionable_item_refs = approval.data.args.item_refs.filter((_, index) => choices.includes(index + 1));
+  const { approve: _, ...display } = view;
+  return { ...display, actionable_item_refs, ...(actionable_item_refs.length > 0 && {
+    approve: { ...approval.data, args: { ...approval.data.args, item_refs: actionable_item_refs } },
+  }) };
 }
 
 const invalidated_approval_status = "原批准已失效，须替换后重新批准";

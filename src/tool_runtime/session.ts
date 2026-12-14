@@ -18,8 +18,9 @@ import { define_operation } from "../store/db-operation.js";
 import { replay_session_mark } from "../watch/replay.js";
 import { watch_operations } from "../watch/events.js";
 import { order_confirmation, order_view_request } from "../contracts/order-proposals.js";
-import { invalidate_orders_for_unbinding, present_order_proposal, record_order_confirmation, replace_order_proposal_items } from "../trading/order-proposals.js";
-import { enqueue_proposal_message, get_delivered_topic_proposal, read_proposal_view } from "../trading/proposal-views.js";
+import { invalidate_orders_for_unbinding, present_order_proposal, read_http_proposal_view, record_order_confirmation,
+  replace_order_proposal_items } from "../trading/order-proposals.js";
+import { enqueue_proposal_message, get_delivered_topic_proposal } from "../trading/proposal-views.js";
 import { apply_watch_command, registration_operations } from "../watch/lifecycle.js";
 import { account_read_operations } from "../trading/account-read.js";
 import { binding_identity, get_topic_binding_status, has_demo_account, list_closing_bindings, release_binding } from "../trading/bindings.js";
@@ -122,7 +123,7 @@ function apply_session_command(db: DatabaseSync, input: SessionInput, action: z.
   if (action.kind === "button" || action.kind === "order_selection") {
     const row = get_delivered_topic_proposal(db, { scope_ref: input.scope_ref, source, remote_id: String(action.message_id),
       target_json: JSON.stringify(route) });
-    if (route.channel !== "telegram" || !row || (action.kind === "button" && row.view_ref !== action.view_ref)) {
+    if (route.channel !== "telegram" || row?.kind !== "original" || (action.kind === "button" && row.view_ref !== action.view_ref)) {
       return refuse_session_command("invalid_display", "请使用本话题中已送达的原展示。");
     }
     const original = JSON.parse(row.display_json).approve;
@@ -171,7 +172,8 @@ export const session_operations = {
   ...memory_operations,
   get_session_history,
   get_session_history_page,
-  get_proposal_view: define_operation("read", order_view_request, (db, args) => read_proposal_view(db, args.session_ref, args.view_ref)),
+  get_proposal_view: define_operation("read", order_view_request.extend({ simulate: z.boolean().optional(), testnet: testnet_grant.optional() }),
+    read_http_proposal_view),
   record_session_command: define_operation("write", request.extend({ simulate: z.boolean().optional(), testnet: testnet_grant.optional() }), (db, args) => {
     const { origin, operation, request_id, now } = args;
     const source = origin.channel === "http" ? "http" : origin.source;

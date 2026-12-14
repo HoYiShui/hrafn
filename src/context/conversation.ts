@@ -486,12 +486,14 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
       AND json_extract(e.processing_json,'$.kind')='session' ORDER BY e.seq DESC LIMIT 6`).all(active, scope).reverse()
     .map(row => row.reply === null || is_session_reply_current(db, z.uuid().parse(row.input_ref)) ? row : { ...row, reply: null });
   const order_views = db.prepare(`SELECT v.id view_ref,v.proposal_id proposal_ref,v.revision,v.display_json,
+    v.calculation_basis_json->>'$.input_ref' input_ref,
     (SELECT json_group_array(json_object('item_ref',i.id,'status',i.status) ORDER BY m.ordinal)
       FROM proposal_view_items m JOIN proposal_items i ON i.id=m.item_id WHERE m.view_id=v.id) items_json
     FROM proposal_views v WHERE v.session_id=? AND v.sealed_at IS NOT NULL
       AND json_extract(v.display_json,'$.approve.kind')='record_order_confirmation'
       AND NOT EXISTS (SELECT 1 FROM proposal_views n WHERE n.proposal_id=v.proposal_id AND n.revision>v.revision AND n.sealed_at IS NOT NULL)
-    ORDER BY v.rowid DESC LIMIT 8`).all(session);
+    ORDER BY v.rowid DESC LIMIT 8`).all(session).map(({ input_ref, ...view }) =>
+      typeof input_ref === "string" && !is_session_reply_current(db, input_ref) ? { ...view, display_json: null } : view);
   const order_binding = db.prepare(`SELECT id binding_ref,account_id account_ref,binding_generation generation
     FROM account_bindings WHERE session_id=? AND status='active'`).get(session);
   return { system, ongoing_episode_version, records, watches, pending_items, clarifications, history, order_views, order_binding,
@@ -518,7 +520,7 @@ export function get_session_input(db: DatabaseSync, scope: string, input_ref: st
     }) }).optional() }).parse(JSON.parse(row.payload_json));
   const delivered = reply_to && target && get_delivered_topic_proposal(db, { scope_ref: scope, source: row.source,
     target_json: JSON.stringify(target), remote_id: reply_to });
-  const proposal_reply = delivered ? { view_ref: delivered.view_ref, message_ref: delivered.message_ref,
+  const proposal_reply = delivered && delivered.kind === "original" ? { view_ref: delivered.view_ref, message_ref: delivered.message_ref,
     original: JSON.parse(delivered.display_json) } : undefined;
   const reminder = reply_to && db.prepare(`SELECT e.id input_ref,e.payload_json,m.id message_ref,
       json_extract(m.content_json,'$.text') text,(${current_follow_up}) applicable

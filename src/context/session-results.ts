@@ -8,7 +8,7 @@ import { list_current_order_choices } from "../trading/order-proposals.js";
 import { list_input_watch_registrations } from "./session-search.js";
 
 const legacy_order_reply = z.object({ session_ref: z.uuid(), view_ref: z.uuid().nullable(), version_ref: z.uuid().nullable(),
-  request_json: z.string(), args_json: z.string(), result_json: z.string(), channel: z.enum(["http", "telegram"]),
+  request_json: z.string(), args_json: z.string(), result_json: z.string(),
   tool_name: z.enum(["create_proposal", "replace_proposal_items", "record_order_confirmation"]) });
 
 const legacy_choices = z.union([order_confirmation.shape.args,
@@ -74,7 +74,7 @@ function list_legacy_order_decision_results(db: DatabaseSync, session_ref: strin
 
 export function get_legacy_memory_order_reply(db: DatabaseSync, message_ref: string, input_ref: string, simulate?: boolean) {
   const row = legacy_order_reply.safeParse(db.prepare(`SELECT s.id session_ref,s.default_version_id version_ref,o.view_id view_ref,
-      m.request_json,t.args_json,t.result_json,o.target_snapshot_json->>'$.channel' channel,t.tool_name
+      m.request_json,t.args_json,t.result_json,t.tool_name
     FROM outbox_messages o JOIN inbox_events e ON e.scope_id=o.scope_id AND e.id=?
     JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
     JOIN trading_sessions s ON s.id=c.session_id AND s.status='active'
@@ -98,7 +98,7 @@ export function get_legacy_memory_order_reply(db: DatabaseSync, message_ref: str
           AND o.target_snapshot_json->>'$.topic.kind'='topic' AND o.dedupe_key='telegram:reply:'||e.id))`)
     .get(input_ref, message_ref));
   if (!row.success) return;
-  const { session_ref, view_ref, version_ref, request_json, channel, tool_name, args_json, result_json } = row.data;
+  const { session_ref, view_ref, version_ref, request_json, tool_name, args_json, result_json } = row.data;
   const { status: context_status, memory } = get_committed_order_context(db, session_ref, input_ref, request_json);
   if (!memory && context_status !== "legacy_memory_failure") return;
   const notices = memory ? [build_memory_failure_notice(memory)] : [];
@@ -123,8 +123,7 @@ export function get_legacy_memory_order_reply(db: DatabaseSync, message_ref: str
     : list_current_order_choices(db, { session_ref, version_ref, now: Date.now(), simulate }, view_ref);
   if (!choices.length) return [...notices, "原订单展示当前不可用。"].join("\n");
   return [...notices, `订单提案仍待确认。请先查阅原展示 GET /v1/sessions/${session_ref}/views/${view_ref}。`,
-    `当前可选项 ${choices.join(",")}。可通过 HTTP 提交 record_order_confirmation 明确选择。`,
-    ...(channel === "telegram" ? [`也可回复本消息 /choose approve ${choices[0]}（按需填写项号）。`] : [])].join("\n");
+    `当前可选项 ${choices.join(",")}。可通过 HTTP 提交 record_order_confirmation 明确选择。`].join("\n");
 }
 
 const record_ref = z.object({ record_ref: z.uuid(), revision: z.int().positive() });
