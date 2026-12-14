@@ -47,7 +47,8 @@ const system = "You are Hrafn in one TradingSession. Answer the active input in 
   + "Wait for tool results before finishing. If a tool fails, retry with current information when appropriate or explain what failed and what remains unresolved. "
   + "Finish with text up to 4096 characters or record_input_processing. Do not disclose internal IDs.";
 
-const close_evidence = " For candle_close checks, sample.candles contains the bar ending at the slot. "
+const close_evidence = ' For each candle_close check with sample.status "current", sample.candles contains the bar ending at that check\'s query.as_of_ms. '
+  + 'A sample with status "unknown", including missed_slot, provides no close evidence. Use each check\'s own cutoff within a mixed batch. '
   + "Use sample.previous_candles in order from oldest to newest before that bar only when the user's Watch condition needs earlier closes. "
   + "Two consecutive close-to-close changes require three closes from the same check. If a required close is absent, that comparison is unknown.";
 

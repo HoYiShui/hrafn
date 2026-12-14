@@ -8,7 +8,7 @@ import { z } from "zod";
 import { create_hyperliquid_market } from "../../src/adapters/exchanges/hyperliquid/public-market.js";
 import { get_session_input } from "../../src/context/conversation.js";
 import { parse_session_reply, session_request } from "../../src/contracts/conversation.js";
-import { candle_interval, candle_interval_ms, market_candle } from "../../src/contracts/market.js";
+import { candle_interval, candle_interval_ms, candles_result, market_candle } from "../../src/contracts/market.js";
 import { candle_query, parse_watch_candle } from "../../src/contracts/market-watch.js";
 import { market_watch_reply, market_watch_source } from "../../src/contracts/watch.js";
 import { run_transaction } from "../../src/store/db-connection.js";
@@ -109,9 +109,10 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000) {
     const step = run(ops.prepare_run_step, { claim, model: { provider: "anthropic", model, access: access_for_tests() } });
     assert.equal(step.kind, "model");
     const { model_call_ref, input } = step;
-    function reply_for_tests(text: string) {
-      const response_json = JSON.stringify({ id: randomUUID(), type: "message", role: "assistant", model, stop_reason: "end_turn",
-        usage: { input_tokens: 10, output_tokens: 10 }, content: [{ type: "text", text }] });
+    function reply_for_tests(reply: string | { name: string; input: object }) {
+      const content = typeof reply === "string" ? [{ type: "text", text: reply }] : [{ type: "tool_use", id: "tool", ...reply }];
+      const response_json = JSON.stringify({ id: randomUUID(), type: "message", role: "assistant", model,
+        stop_reason: typeof reply === "string" ? "end_turn" : "tool_use", usage: { input_tokens: 10, output_tokens: 10 }, content });
       const batch = run(ops.record_model_reply, { claim, model_call_ref, reply: { response_json, tools: parse_session_reply(response_json).tools } });
       assert.ok(batch);
       const [call] = batch.tools;
@@ -167,7 +168,7 @@ test("the first close Watch request carries three closed OHLCV bars per due inte
   assert.equal(tickets.length, 5);
   const market = create_hyperliquid_market(true);
   const readings = await read_market_watch_samples({
-    get_candles: (args, signal) => market.read_market({ tool_name: "get_candles", args }, signal),
+    get_candles: market.get_watch_candles,
     get_market_snapshot: (args, signal) => market.read_market({ tool_name: "get_market_snapshot", args }, signal),
   }, tickets, slot, new AbortController().signal);
   assert.ok(readings.every(({ sample }) => sample.status === "current"), JSON.stringify(readings));
@@ -262,6 +263,86 @@ test("a missing history bar keeps the latest close and never bridges a gap", asy
     assert.deepEqual(parse_watch_candle(query, { ...current, previous_candles }), { status: "unknown", reason: "invalid_sample" });
   }
 });
+
+test("native candle flaws truncate Watch history without losing an unambiguous close", async t => {
+  const f = start_siblings_for_tests(t);
+  const { slot } = f;
+  f.cancel_for_tests(f.eth_ref);
+  const tickets = f.run(market_watch_operations.list_due_market_watches, { slot });
+  const query = candle_query.parse(tickets[0]?.query);
+  const bar = (offset: number) => ({ s: "BTC", i: "1h", t: slot + (offset - 1) * hour, T: slot + offset * hour - 1,
+    o: "100", h: "110", l: "99", c: "105", v: "2" });
+  const [oldest, previous, latest, forming] = [bar(-2), bar(-1), bar(0), bar(1)];
+  const normalized = ({ t, T, o, h, l, c, v }: ReturnType<typeof bar>) => ({
+    open_time_ms: t, close_time_ms: T + 1, open: o, high: h, low: l, close: c, volume: v,
+  });
+  const market = create_hyperliquid_market(true);
+  const signal = new AbortController().signal;
+  const args = { instrument: query.instrument, interval: query.interval, as_of_ms: slot };
+  const cases = [
+    { name: "missing predecessor", bars: [oldest, latest], history: [] },
+    { name: "duplicate oldest", bars: [latest, oldest, previous, oldest], history: [previous], strict_reject: true },
+    { name: "conflicting predecessor", bars: [oldest, { ...previous, c: "104" }, latest, previous], history: [], strict_reject: true },
+    { name: "inverted historical prices", bars: [latest, previous, { ...oldest, h: "98" }], history: [previous], strict_reject: true },
+    { name: "malformed historical decimal", bars: [oldest, { ...previous, v: "invalid" }, latest], history: [], strict_reject: true },
+    { name: "bad historical interval", bars: [oldest, { ...previous, T: previous.T - 1 }, latest], history: [], strict_reject: true },
+    { name: "wrong historical instrument", bars: [oldest, { ...previous, s: "ETH" }, latest], history: [], strict_reject: true },
+    { name: "duplicate latest", bars: [previous, latest, latest], strict_reject: true },
+    { name: "conflicting latest", bars: [previous, latest, { ...latest, c: "104" }], strict_reject: true },
+    { name: "bad latest prices beside a valid close", bars: [previous, latest, { ...latest, l: "109" }], strict_reject: true },
+    { name: "bad latest prices alone", bars: [previous, { ...latest, c: "111" }], strict_reject: true },
+    { name: "bad latest timestamp", bars: [previous, { ...latest, t: latest.t + 1 }], strict_reject: true },
+    { name: "forming bar cannot replace a missing close", bars: [oldest, previous] },
+  ];
+  for (const { name, bars, history, strict_reject } of cases) await t.test(name, async sub => {
+    const fetch = sub.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+      const { req } = z.object({ req: z.object({ startTime: z.int() }) }).parse(JSON.parse(z.string().parse(init.body)));
+      return Response.json([...bars, forming].filter(bar => bar.t >= req.startTime));
+    });
+    if (strict_reject) {
+      const strict = await market.read_market({ tool_name: "get_candles", args: { ...args, limit: 3 } }, signal);
+      assert.partialDeepStrictEqual(strict, { status: "unavailable", reason: "invalid_response" });
+    }
+    if (history) {
+      const single = candles_result.parse(await market.read_market({ tool_name: "get_candles", args: { ...args, limit: 1 } }, signal));
+      assert.equal(single.status, "current");
+      assert.deepEqual(single.candles, [normalized(latest)]);
+    }
+    fetch.mock.resetCalls();
+    const [reading] = await read_market_watch_samples({
+      get_candles: market.get_watch_candles,
+      async get_market_snapshot() { assert.fail("unexpected book request"); },
+    }, tickets, slot, signal);
+    assert.ok(reading);
+    assert.equal(fetch.mock.callCount(), 1);
+    assert.deepEqual(JSON.parse(z.string().parse(fetch.mock.calls[0]?.arguments[1]?.body)), {
+      type: "candleSnapshot", req: { coin: "BTC", interval: "1h", startTime: slot - 3 * hour, endTime: slot - 1 },
+    });
+    const { sample } = reading;
+    assert.equal(sample.status, history ? "current" : "unknown");
+    if (history) {
+      assert.ok(sample.status === "current" && sample.kind === "candles");
+      assert.equal(sample.source_time_ms, slot);
+      assert.deepEqual(sample.candles, [normalized(latest)]);
+      assert.deepEqual(sample.previous_candles, history.length ? history.map(normalized) : undefined);
+    }
+  });
+});
+
+for (const name of ["get_candles", "cancel_watch"]) {
+  test(`a close Watch cannot invoke ${name}`, t => {
+    const f = start_siblings_for_tests(t);
+    f.sample_for_tests(f.slot, "101");
+    const { auth, reply_for_tests } = f.start_model_for_tests();
+    const before = f.db.prepare("SELECT status,revision FROM watches WHERE id=?").get(f.btc_ref);
+    const { request } = reply_for_tests({ name, input: name === "get_candles"
+      ? { instrument: "BTC", interval: "1h", limit: 3, as_of_ms: f.slot }
+      : { kind: "observation", watch_ref: f.btc_ref, expected_revision: before?.revision, reason: "synthetic cancellation" } });
+    assert.throws(() => f.run(ops.register_session_tool, { ...auth, request }), /Ineligible Session input/);
+    assert.equal(f.db.prepare("SELECT status FROM tool_calls WHERE id=?").get(request.host.tool_call_ref), undefined);
+    assert.deepEqual(f.db.prepare("SELECT status,revision FROM watches WHERE id=?").get(f.btc_ref), before);
+  });
+}
 
 for (const disposition of ["triggered", "baseline"]) {
   test(`cancelling the ETH ${disposition} check after sampling preserves the BTC 1h close`, t => {

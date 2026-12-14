@@ -217,7 +217,7 @@ export async function start_session_runtime(database: string, sources: FactSourc
   const { get_session_facts, refresh_market } = create_fact_reader(db, sources, run_binding_work, refresh_simulated_account);
   const market = sources.market;
   const market_watch: MarketWatchSource | undefined = public_market.enabled ? {
-    get_candles: (args, signal) => public_market.read_market({ tool_name: "get_candles", args }, signal),
+    get_candles: public_market.get_watch_candles,
     get_market_snapshot: (args, signal) => public_market.read_market({ tool_name: "get_market_snapshot", args }, signal),
   } : undefined;
   async function sample_books(signal: AbortSignal) {

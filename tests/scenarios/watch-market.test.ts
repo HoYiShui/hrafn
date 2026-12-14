@@ -41,11 +41,12 @@ async function create_topic_watch_fixture_for_tests(t: TestContext, setting: "hy
     assert.deepEqual(init.headers, { "content-type": "application/json" });
     const { req } = candle_request.parse(JSON.parse(z.string().parse(init.body)));
     requested.push(req);
-    const bar = { s: req.coin, i: req.interval, t: req.endTime + 1 - candle_interval_ms[req.interval], T: req.endTime,
+    const duration = candle_interval_ms[req.interval];
+    const bar = { s: req.coin, i: req.interval, t: req.endTime + 1 - duration, T: req.endTime,
       o: "100.0000000000000000001", h: "102", l: "99", c: "101.0000000000000000001", v: "2.3" };
-    // Return the forming bar too, so the Watch must still evaluate only the closed one.
-    return Response.json(req.interval === "15m"
-      ? [bar, { ...bar, t: req.endTime + 1, T: req.endTime + 15 * 60_000, c: "102" }] : [bar]);
+    const previous = { ...bar, t: bar.t - duration, T: bar.T - duration };
+    const forming = { ...bar, t: bar.t + duration, T: bar.T + duration, c: "102" };
+    return Response.json(req.interval === "15m" ? [previous, bar, previous, forming] : [bar]);
   });
   let core: Promise<void> | undefined;
   let agent: ReturnType<typeof run_entry_for_tests> | undefined;
@@ -620,6 +621,32 @@ test("Topic 15m Watch merges at the hour, stays silent and resumes at the next f
   await evaluate_silently_for_tests(2, next, ["15m"]);
   assert.deepEqual(requested.slice(4), [{ coin: "BTC", interval: "15m", startTime: next - 3 * quarter, endTime: next - 1 }]);
   assert.deepEqual(events().map(event => event.source_event_id), [`${session}:${close}`, `${session}:${next}`]);
+
+  await stop_roles();
+  const resumed = close + 4 * hour + quarter;
+  t.mock.timers.setTime(resumed + 11_000);
+  start_core_for_tests();
+  start_agent_for_tests();
+  const mixed = await llm.next(3);
+  const { inputs } = JSON.parse(z.string().parse(mixed.body.messages[0]?.content));
+  assert.equal(inputs.length, 1);
+  const checks = inputs[0].event.checks;
+  assert.equal(checks.length, 3);
+  assert.partialDeepStrictEqual(checks.find(({ query }: { query: { interval: string } }) => query.interval === "15m"), {
+    query: { as_of_ms: resumed }, disposition: "triggered", sample: { status: "current", source_time_ms: resumed,
+      candles: [{ close_time_ms: resumed }] },
+  });
+  for (const interval of ["1h", "4h"]) {
+    const check = checks.find(({ query }: { query: { interval: string } }) => query.interval === interval);
+    assert.partialDeepStrictEqual(check, { query: { as_of_ms: resumed - quarter }, disposition: "unknown" });
+    assert.deepEqual(check.sample, { status: "unknown", reason: "missed_slot" });
+  }
+  assert.deepEqual(requested.slice(5), [{ coin: "BTC", interval: "15m", startTime: resumed - 3 * quarter, endTime: resumed - 1 }]);
+  assert.deepEqual(mixed.body.tools.map(({ name }) => name), ["build_session_context", "get_proposal_view", "record_input_processing"]);
+  assert.match(mixed.body.system, /with sample\.status "current".*ending at that check's query\.as_of_ms/);
+  assert.match(mixed.body.system, /"unknown", including missed_slot, provides no close evidence/);
+  mixed.send([silence]);
+  await wait_for_for_tests(() => typeof events().find(event => event.source_event_id === `${session}:${resumed}`)?.processing_json === "string");
 });
 
 test("Topic Watch uses public mainnet closes, stays silent or reaches the original Topic", t => run_watch_dialogue_for_tests(t, "hyperliquid"));
