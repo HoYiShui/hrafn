@@ -24,7 +24,8 @@ const fill_evidence = z.object({ fact: fill_fact, observed_at_ms: history_time }
 type FillEvidence = z.output<typeof fill_evidence>;
 const reconciliation_progress = z.object({ history: history_cursor.optional(),
   reason: z.enum(["conflict", "unknown", "missing_fill_page", "saturated_fill_millisecond", "unretained_fill_evidence"]).optional(),
-  saturated_millisecond: z.boolean().optional(), pending_fills: z.array(fill_evidence).max(max_pending_fills).optional(),
+  saturated_millisecond: z.boolean().optional(), first_saturated_ms: history_time.optional(),
+  pending_fills: z.array(fill_evidence).max(max_pending_fills).optional(),
   fill_evidence_truncated: z.boolean().optional(), evidence_version: z.literal(fill_evidence_version).optional(),
   legacy_fill_evidence_gap: z.boolean().optional() });
 type HistoryCursor = z.infer<typeof history_cursor>;
@@ -141,7 +142,7 @@ type RestOrderStatus = Extract<OrderObservation, { source: "rest_order_status" }
 type RecordLateOriginal = (observation: RestOrderStatus, observed_at: number) => void;
 
 function record_testnet_late_original_if_new(db: DatabaseSync, row: Row, observation: RestOrderStatus, observed_at: number,
-  known_created_at: number | null, record: RecordLateOriginal) {
+  prior: ObservedOrder, record: RecordLateOriginal) {
   const { fact } = observation;
   const saved = db.prepare(`SELECT content_json->>'$.fact.created_at_ms' created_at,
     content_json->>'$.fact.native_status' native_status,content_json->>'$.fact.exchange_updated_at' updated_at
@@ -149,9 +150,11 @@ function record_testnet_late_original_if_new(db: DatabaseSync, row: Row, observa
       AND scope_json->>'attempt_ref'=? AND scope_json->>'binding_ref'=? AND source='hyperliquid:testnet:protection_original'
       AND content_json->>'$.fact.exchange_order_id'=? AND content_json->>'$.fact.client_order_id'=?`)
     .all(row.session_ref, row.account_ref, row.sent_at, row.attempt_ref, row.binding_ref, fact.exchange_order_id, fact.client_order_id);
-  const created_at = known_created_at ?? saved[0]?.created_at;
+  const created_at = prior.protection_trigger ? prior.protection_trigger.original_created_at_ms ?? saved[0]?.created_at : prior.created_at;
   if (created_at !== undefined && fact.created_at_ms !== created_at) throw new TestnetEvidenceConflict();
-  if (created_at === undefined || (fact.native_status === "triggered" && !saved.some(entry =>
+  // Before activation, keep old open times so a later transition can check their ordering.
+  const retain_status_time = fact.native_status === "triggered" || (!prior.protection_trigger && fact.native_status === "open");
+  if (created_at === undefined || (retain_status_time && !saved.some(entry =>
     entry.native_status === fact.native_status && entry.updated_at === fact.exchange_updated_at))) {
     record(observation, observed_at);
   }
@@ -189,14 +192,19 @@ function record_testnet_order(db: DatabaseSync, row: Row, request: TestnetReques
   const prior = by_oid ? observed_order.parse(by_oid) : undefined;
   const prior_trigger = prior?.protection_trigger;
   const activates = triggered && !prior_trigger;
-  if (activates && prior && (terminal_order.has(prior.status) || fact.created_at_ms < prior.exchange_updated_at
-    || (prior.filled_quantity !== null && prior.filled_quantity !== "0"))) throw new TestnetEvidenceConflict();
+  if (activates && prior) {
+    // An original trigger constrains executions, and may be reported after activation was created.
+    const precedes_prior = prior.native_status === "triggered" ? fact.exchange_updated_at < prior.exchange_updated_at
+      : fact.created_at_ms < prior.exchange_updated_at;
+    if (terminal_order.has(prior.status) || fact.created_at_ms < prior.created_at || precedes_prior
+      || (prior.filled_quantity !== null && prior.filled_quantity !== "0")) throw new TestnetEvidenceConflict();
+  }
   if (is_protection && prior && prior_trigger && !triggered) {
     // The original trigger report can supply a later fill bound without replacing the saved state.
     const latest = fact.native_status === "triggered" ? prior.exchange_updated_at : prior.created_at;
     if ((fact.status !== "open" && fact.native_status !== "triggered") || fact.exchange_updated_at > latest
       || fact.created_at_ms > prior.created_at) throw new TestnetEvidenceConflict();
-    record_testnet_late_original_if_new(db, row, observation, observed_at, prior_trigger.original_created_at_ms, record_late_original);
+    record_testnet_late_original_if_new(db, row, observation, observed_at, prior, record_late_original);
     return;
   }
   if (prior) {
@@ -210,12 +218,15 @@ function record_testnet_order(db: DatabaseSync, row: Row, request: TestnetReques
     const same_time = fact.exchange_updated_at === prior.exchange_updated_at;
     if (protection?.kind === "original" && fact.native_status === "triggered"
       && (fact.exchange_updated_at < prior.exchange_updated_at || (same_time && terminal_order.has(prior.status)))) {
-      record_testnet_late_original_if_new(db, row, observation, observed_at, prior.created_at, record_late_original);
+      record_testnet_late_original_if_new(db, row, observation, observed_at, prior, record_late_original);
       return;
     }
     if (fact.exchange_updated_at < prior.exchange_updated_at) {
       if (terminal_order.has(fact.status) || (prior.snapshot_filled_quantity !== null && quantity_change > 0)) {
         throw new TestnetEvidenceConflict();
+      }
+      if (protection?.kind === "original" && prior.native_status === "triggered" && fact.status === "open") {
+        record_testnet_late_original_if_new(db, row, observation, observed_at, prior, record_late_original);
       }
       return;
     }
@@ -256,28 +267,32 @@ const saved_fill = z.object({ exchange_fill_id: z.string(), price: z.string(), q
 type Execution = z.output<typeof saved_fill>;
 
 const protection_trigger_snapshot = cumulative_snapshot.omit({ quantity: true });
-type OrderHistory = { snapshots: CumulativeSnapshot[]; first_original_trigger_at?: number; last_original_trigger_at?: number };
+type OrderHistory = { snapshots: CumulativeSnapshot[]; first_original_trigger_at?: number; last_original_trigger_at?: number;
+  last_original_open_at?: number };
 
 function list_testnet_order_history_by_oid(db: DatabaseSync, row: Row) {
   // Use the session, kind, and creation range index to read this attempt's accepted history.
   const histories = new Map<string, OrderHistory>();
   const records = db.prepare(`SELECT content_json->>'$.fact.exchange_order_id' oid,content_json->>'$.fact.client_order_id' cloid,
-    content_json->>'$.fact.exchange_updated_at' exchange_updated_at,content_json->>'$.fact.filled_quantity' quantity
+    content_json->>'$.fact.exchange_updated_at' exchange_updated_at,content_json->>'$.fact.filled_quantity' quantity,
+    content_json->>'$.details.is_trigger' is_trigger,content_json->>'$.fact.native_status' native_status,source
     FROM context_records WHERE session_id=? AND kind='observation' AND created_at>=? AND account_id=?
       AND scope_json->>'attempt_ref'=? AND scope_json->>'binding_ref'=?
       AND source IN ('hyperliquid:testnet:rest_order_status','hyperliquid:testnet:protection_original')
       AND ((source='hyperliquid:testnet:rest_order_status' AND content_json->>'$.fact.filled_quantity' IS NOT NULL)
-        OR (content_json->>'$.details.is_trigger'=1 AND content_json->>'$.fact.native_status'='triggered'))
+        OR (content_json->>'$.details.is_trigger'=1 AND content_json->>'$.fact.native_status' IN ('open','triggered')))
     ORDER BY exchange_updated_at`).all(row.session_ref, row.sent_at, row.account_ref, row.attempt_ref, row.binding_ref);
   for (const record of records) {
     const oid = z.string().parse(record.oid);
     const history = histories.get(oid) ?? { snapshots: [] };
-    if (record.quantity === null) {
+    if (record.is_trigger === 1 && record.native_status === "triggered") {
       const triggered_at = protection_trigger_snapshot.parse(record).exchange_updated_at;
       history.first_original_trigger_at ??= triggered_at;
       history.last_original_trigger_at = triggered_at;
-    } else {
-      history.snapshots.push(cumulative_snapshot.parse(record));
+    } else if (record.quantity !== null) {
+      const snapshot = cumulative_snapshot.parse(record);
+      if (record.is_trigger === 1 && record.native_status === "open") history.last_original_open_at = snapshot.exchange_updated_at;
+      if (record.source === "hyperliquid:testnet:rest_order_status") history.snapshots.push(snapshot);
     }
     histories.set(oid, history);
   }
@@ -361,6 +376,11 @@ function get_testnet_execution_quantity(fills: readonly Pick<Execution, "quantit
 
 function get_testnet_fill_evidence(db: DatabaseSync, row: Row, order: ObservedOrder, identity: TestnetOrderIdentity,
   evidence: readonly FillEvidence[], history: OrderHistory | undefined, parent_created_at?: number) {
+  if ((order.protection_trigger && (history?.last_original_open_at ?? 0) > order.created_at)
+    || (parent_created_at !== undefined && history?.snapshots.some(snapshot =>
+      snapshot.exchange_updated_at < parent_created_at && snapshot.quantity !== "0"))) {
+    throw new TestnetEvidenceConflict(order);
+  }
   const fills = new Map<string, FillFact>();
   const new_fills: FillEvidence[] = [];
   for (const entry of evidence) {
@@ -662,13 +682,18 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
     try { fills = parse_testnet_fill_page(request.scope, page, history); } catch { /* Retry the same range. */ }
   }
   const next_history = fills ? advance_testnet_history_range(history, fills.saturated) : history;
-  // Without a cursor inside a millisecond, this truncation cannot be recovered by time paging.
-  const saturated_millisecond = progress.saturated_millisecond === true
-    || (fills?.saturated === true && history.start_ms === history.end_ms);
-  // Only an unsaturated page extends the contiguous prefix past the millisecond before the cursor.
-  const prefix_through = fills && !fills.saturated ? history.end_ms : history.start_ms - 1;
-  const coverage = !saturated_millisecond && prefix_through >= fills_since
-    ? { through: prefix_through, complete: next_history === undefined } : undefined;
+  const saturated_page = fills?.saturated === true && history.start_ms === history.end_ms;
+  const saturated_millisecond = progress.saturated_millisecond === true || saturated_page;
+  let first_saturated_ms = progress.first_saturated_ms;
+  // A legacy saturation flag alone cannot locate the end of the contiguous prefix.
+  if (saturated_page && (!progress.saturated_millisecond || first_saturated_ms !== undefined)) {
+    first_saturated_ms = Math.min(first_saturated_ms ?? history.start_ms, history.start_ms);
+  }
+  // The cursor can advance across a saturated millisecond, but the continuous prefix stops before it.
+  const prefix_through = saturated_millisecond ? (first_saturated_ms ?? 0) - 1
+    : (fills && !fills.saturated ? history.end_ms : history.start_ms - 1);
+  const coverage = prefix_through >= fills_since
+    ? { through: prefix_through, complete: !saturated_millisecond && next_history === undefined } : undefined;
   const page_fills = fills?.observation.fills.map(fact => ({ fact, observed_at_ms: fills.observation.observed_at_ms })) ?? [];
   // Attributed children can outlive the bounded job buffer while awaiting parent executions.
   const retained_child_fills = new Map<string, FillEvidence>();
@@ -703,7 +728,7 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
   try {
     if (progress.reason === "conflict") throw new TestnetEvidenceConflict();
     result = apply_testnet_observations(db, row, request, observations, evidence, coverage,
-      legacy_fill_evidence_gap || fill_evidence_truncated, now, delivery, record_late_original);
+      legacy_fill_evidence_gap || fill_evidence_truncated || saturated_millisecond, now, delivery, record_late_original);
     fill_evidence_truncated ||= result.pending_fills_truncated;
     pending_fills = result.pending_fills;
     const deferred = result.deferred_child_fills.filter(({ fact }) => !retained_child_fills.has(JSON.stringify(fact)));
@@ -767,6 +792,7 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
     evidence_version: fill_evidence_version,
     history: conflict ? history : next_history,
     saturated_millisecond: saturated_millisecond || undefined,
+    first_saturated_ms,
     pending_fills: pending_fills.length > 0 || next_history || result.state === "unknown" ? pending_fills : undefined,
     fill_evidence_truncated: fill_evidence_truncated || undefined,
     legacy_fill_evidence_gap: legacy_fill_evidence_gap || undefined,
