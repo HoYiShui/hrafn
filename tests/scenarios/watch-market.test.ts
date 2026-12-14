@@ -41,7 +41,7 @@ async function create_topic_watch_fixture_for_tests(t: TestContext, setting: "hy
     assert.deepEqual(init.headers, { "content-type": "application/json" });
     const { req } = candle_request.parse(JSON.parse(z.string().parse(init.body)));
     requested.push(req);
-    const bar = { s: req.coin, i: req.interval, t: req.startTime, T: req.endTime,
+    const bar = { s: req.coin, i: req.interval, t: req.endTime + 1 - candle_interval_ms[req.interval], T: req.endTime,
       o: "100.0000000000000000001", h: "102", l: "99", c: "101.0000000000000000001", v: "2.3" };
     // Return the forming bar too, so the Watch must still evaluate only the closed one.
     return Response.json(req.interval === "15m"
@@ -131,7 +131,7 @@ async function run_watch_dialogue_for_tests(t: TestContext, setting: "hyperliqui
   }
   assert.deepEqual(requested.map(q => q.interval).sort(), ["1d", "1h", "4h"]);
   for (const query of requested) {
-    assert.equal(query.startTime, close - candle_interval_ms[query.interval]);
+    assert.equal(query.startTime, close - 3 * candle_interval_ms[query.interval]);
     assert.equal(query.endTime, close - 1);
   }
   merged.send([silence]);
@@ -167,7 +167,7 @@ async function run_watch_dialogue_for_tests(t: TestContext, setting: "hyperliqui
   await wait_for_for_tests(() => polls() > before_restart);
   t.mock.timers.setTime(close + hour + 11_000);
   const second = await llm.next(3);
-  assert.deepEqual(requested.slice(3), [{ coin: "BTC", interval: "1h", startTime: close, endTime: close + hour - 1 }]);
+  assert.deepEqual(requested.slice(3), [{ coin: "BTC", interval: "1h", startTime: close - 2 * hour, endTime: close + hour - 1 }]);
   assert.equal(messages()[1]?.principal_json, null);
   assert.deepEqual(get_clarification.get(), opened);
   const snapshot = z.string().parse(second.body.messages[0]?.content);
@@ -220,7 +220,7 @@ async function create_http_watch_fixture_for_tests(t: TestContext, account_ref?:
     if (url.protocol === "http:" && url.hostname === "127.0.0.1") return fetch(input, init);
     assert.equal(url.href, "https://api.hyperliquid.xyz/info");
     const { req } = candle_request.parse(JSON.parse(z.string().parse(init?.body)));
-    return Response.json([{ s: req.coin, i: req.interval, t: req.startTime, T: req.endTime,
+    return Response.json([{ s: req.coin, i: req.interval, t: req.endTime + 1 - candle_interval_ms[req.interval], T: req.endTime,
       o: "100", h: "102", l: "99", c: "101", v: "2.3" }]);
   });
   const core = start_core(config.value);
@@ -584,7 +584,7 @@ test("Topic 15m Watch merges at the hour, stays silent and resumes at the next f
     }
     const quarter_bar = checks.find(({ query }: { query: { interval: string } }) => query.interval === "15m").sample.candles[0];
     assert.equal(quarter_bar.open_time_ms, slot - quarter);
-    assert.ok(requested.some(req => req.interval === "15m" && req.startTime === slot - quarter && req.endTime === slot - 1));
+    assert.ok(requested.some(req => req.interval === "15m" && req.startTime === slot - 3 * quarter && req.endTime === slot - 1));
     review.send([silence]);
     const key = `${session}:${slot}`;
     await wait_for_for_tests(() => typeof events().find(event => event.source_event_id === key)?.processing_json === "string");
@@ -618,7 +618,7 @@ test("Topic 15m Watch merges at the hour, stays silent and resumes at the next f
   const next = missed + quarter;
   t.mock.timers.setTime(next + 11_000);
   await evaluate_silently_for_tests(2, next, ["15m"]);
-  assert.deepEqual(requested.slice(4), [{ coin: "BTC", interval: "15m", startTime: next - quarter, endTime: next - 1 }]);
+  assert.deepEqual(requested.slice(4), [{ coin: "BTC", interval: "15m", startTime: next - 3 * quarter, endTime: next - 1 }]);
   assert.deepEqual(events().map(event => event.source_event_id), [`${session}:${close}`, `${session}:${next}`]);
 });
 

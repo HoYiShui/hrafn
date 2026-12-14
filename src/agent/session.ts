@@ -47,6 +47,10 @@ const system = "You are Hrafn in one TradingSession. Answer the active input in 
   + "Wait for tool results before finishing. If a tool fails, retry with current information when appropriate or explain what failed and what remains unresolved. "
   + "Finish with text up to 4096 characters or record_input_processing. Do not disclose internal IDs.";
 
+const close_evidence = " For candle_close checks, sample.candles contains the bar ending at the slot. "
+  + "Use sample.previous_candles in order from oldest to newest before that bar only when the user's Watch condition needs earlier closes. "
+  + "Two consecutive close-to-close changes require three closes from the same check. If a required close is absent, that comparison is unknown.";
+
 const stale_registration = z.strictObject({ kind: z.literal("rejected"), reason: z.literal("item_not_applicable") });
 
 export function build_session_request(db: DatabaseSync, claim: RunClaim, model: string, active: string, visible: readonly string[]) {
@@ -118,6 +122,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const is_watch = active_input?.kind === "watch";
   const market_observation = is_watch && active_input.event.kind === "market_observation";
   const tools = market_observation ? session_tools.filter(({ name }) => is_market_watch_tool(name)) : session_tools;
-  const request: MessageCreateParamsNonStreaming = { model, system, messages, tools, max_tokens: is_watch ? 4096 : 2048, stream: false };
+  const request: MessageCreateParamsNonStreaming = { model, system: market_observation ? system + close_evidence : system,
+    messages, tools, max_tokens: is_watch ? 4096 : 2048, stream: false };
   return JSON.stringify(request);
 }

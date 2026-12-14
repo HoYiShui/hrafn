@@ -3,16 +3,20 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { Decimal } from "decimal.js";
 import { z } from "zod";
+import { create_hyperliquid_market } from "../../src/adapters/exchanges/hyperliquid/public-market.js";
 import { get_session_input } from "../../src/context/conversation.js";
 import { parse_session_reply, session_request } from "../../src/contracts/conversation.js";
+import { candle_interval, candle_interval_ms, market_candle } from "../../src/contracts/market.js";
+import { candle_query, parse_watch_candle } from "../../src/contracts/market-watch.js";
 import { market_watch_reply, market_watch_source } from "../../src/contracts/watch.js";
 import { run_transaction } from "../../src/store/db-connection.js";
 import { database_operations } from "../../src/store/db-operations.js";
 import { session_operations, type SessionRequest } from "../../src/tool_runtime/session.js";
 import { watch_operations } from "../../src/watch/events.js";
 import { registration_operations } from "../../src/watch/lifecycle.js";
-import { market_watch_operations } from "../../src/watch/market.js";
+import { market_watch_operations, read_market_watch_samples } from "../../src/watch/market.js";
 
 const ops = { ...database_operations, ...session_operations };
 const model = "synthetic-watch-siblings";
@@ -21,18 +25,24 @@ const user_id = "8";
 const chat_id = "-9";
 const hour = 3_600_000;
 const minute = 60_000;
-const btc = { purpose: "synthetic BTC close", trigger: { kind: "candle_close", instrument: "BTC", interval: "1h" } };
+const btc = { purpose: "synthetic BTC close", condition: "仅在最近两次收盘价变动反向时报告",
+  trigger: { kind: "candle_close", instrument: "BTC", interval: "1h" } };
 const eth = { purpose: "synthetic ETH threshold", trigger: { kind: "price_cross", instrument: "ETH",
   direction: "up", price: "100", cooldown_ms: 0 } };
 const event_row = z.object({ id: z.uuid(), scope_id: z.uuid(), payload_json: z.string(), semantic_status: z.string(),
   processing_json: z.string().nullable() });
 const sample_payload = z.object({ checks: z.array(z.object({ watch_ref: z.uuid(), disposition: z.string() })) });
+const close_check = z.object({ watch_ref: z.uuid(), query: candle_query, condition: z.string(), disposition: z.string(),
+  sample: z.object({ candles: z.tuple([market_candle]), previous_candles: z.array(market_candle).optional() }) });
+const close_request = z.object({ system: z.string(), tools: z.array(z.object({ name: z.string() })),
+  messages: z.tuple([z.object({ content: z.string() })]).rest(z.unknown()) });
+const close_input = z.object({ inputs: z.tuple([z.object({ active: z.literal(true),
+  event: z.object({ kind: z.literal("market_observation"), checks: z.array(close_check) }) })]) });
 
-function start_siblings_for_tests(t: TestContext) {
+function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000) {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
   db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
-  const slot = 1_800_000_000_000;
   t.mock.timers.enable({ apis: ["Date"], now: slot + 11_000 });
   function run<R>(op: { mode: "read" | "write"; run(db: DatabaseSync, args: unknown): R }, args: unknown) {
     return run_transaction(db, op.mode, 1, undefined, () => op.run(db, args));
@@ -133,6 +143,125 @@ function start_siblings_for_tests(t: TestContext) {
   return { db, run, slot, scope_ref, btc_ref, eth_ref, create_session_for_tests, register_for_tests, sample_for_tests,
     cancel_for_tests, events_for_tests, start_model_for_tests, replies_for_tests, claim_reply_for_tests, advance_for_tests, recover_for_tests };
 }
+
+test("the first close Watch request carries three closed OHLCV bars per due interval", async t => {
+  const f = start_siblings_for_tests(t, Date.UTC(2027, 0, 15));
+  const { slot } = f;
+  for (const interval of ["15m", "4h", "1d"]) f.register_for_tests({ ...btc, trigger: { ...btc.trigger, interval } });
+  const duplicate = f.register_for_tests({ ...btc, purpose: "another synthetic 1h close" });
+  f.cancel_for_tests(f.eth_ref);
+  const window = z.object({ coin: z.literal("BTC"), interval: candle_interval, startTime: z.int(), endTime: z.int() });
+  const windows = new Map<z.infer<typeof candle_interval>, z.infer<typeof window>>();
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    const { req } = z.object({ req: window }).parse(JSON.parse(z.string().parse(init.body)));
+    assert.equal(windows.has(req.interval), false);
+    windows.set(req.interval, req);
+    const duration = candle_interval_ms[req.interval];
+    const closes = ["100", req.interval === "1h" ? "115" : "105", "110", "120"];
+    const bars = closes.map((c, index) => ({ s: req.coin, i: req.interval, t: slot - (3 - index) * duration,
+      T: slot - (2 - index) * duration - 1, o: "100", h: "120", l: "99", c, v: "3" }));
+    // The venue can include the forming bar at the upper boundary.
+    return Response.json(bars.filter(bar => bar.t >= req.startTime));
+  });
+  const tickets = f.run(market_watch_operations.list_due_market_watches, { slot });
+  assert.equal(tickets.length, 5);
+  const market = create_hyperliquid_market(true);
+  const readings = await read_market_watch_samples({
+    get_candles: (args, signal) => market.read_market({ tool_name: "get_candles", args }, signal),
+    get_market_snapshot: (args, signal) => market.read_market({ tool_name: "get_market_snapshot", args }, signal),
+  }, tickets, slot, new AbortController().signal);
+  assert.ok(readings.every(({ sample }) => sample.status === "current"), JSON.stringify(readings));
+  f.run(market_watch_operations.record_market_watch_samples, { slot, checked_at_ms: Date.now(), tickets, readings });
+  assert.equal(f.events_for_tests().length, 1);
+  assert.deepEqual(f.replies_for_tests(), []);
+
+  const first = f.start_model_for_tests();
+  const request = close_request.parse(JSON.parse(first.step.model.request_json));
+  assert.deepEqual(request.tools.map(({ name }) => name), ["build_session_context", "get_proposal_view", "record_input_processing"]);
+  const { inputs: [{ event: { checks } }] } = close_input.parse(JSON.parse(request.messages[0].content));
+  assert.equal(checks.length, 5);
+  const reversals: string[] = [];
+  for (const check of checks) {
+    const { query: { interval }, sample } = check;
+    const duration = candle_interval_ms[interval];
+    assert.equal(check.condition, btc.condition);
+    assert.equal(check.disposition, "triggered");
+    const closes = ["100", interval === "1h" ? "115" : "105", "110"];
+    const expected = closes.map((close, index) => ({ open_time_ms: slot - (3 - index) * duration,
+      close_time_ms: slot - (2 - index) * duration, open: "100", high: "120", low: "99", close, volume: "3" }));
+    assert.deepEqual(sample.previous_candles, expected.slice(0, 2), `${interval} history in the model request`);
+    assert.deepEqual(sample.candles, expected.slice(2));
+    const [oldest, previous] = sample.previous_candles ?? [];
+    assert.ok(oldest && previous);
+    const previous_direction = new Decimal(previous.close).cmp(oldest.close);
+    const latest_direction = new Decimal(sample.candles[0].close).cmp(previous.close);
+    if (previous_direction * latest_direction < 0) reversals.push(interval);
+  }
+  assert.deepEqual(reversals, ["1h", "1h"]);
+  assert.match(request.system, /only when the user's Watch condition needs earlier closes/);
+  assert.match(request.system, /If a required close is absent, that comparison is unknown/);
+  assert.equal(windows.size, 4);
+  for (const interval of candle_interval.options) {
+    assert.deepEqual(windows.get(interval), { coin: "BTC", interval, startTime: slot - 3 * candle_interval_ms[interval], endTime: slot - 1 });
+  }
+
+  first.complete_for_tests("Synthetic 1h reversal");
+  f.cancel_for_tests(duplicate);
+  f.advance_for_tests();
+  f.recover_for_tests();
+  const recheck = close_request.parse(JSON.parse(f.start_model_for_tests().step.model.request_json));
+  assert.deepEqual(close_input.parse(JSON.parse(recheck.messages[0].content)).inputs[0].event.checks,
+    checks.filter(check => check.watch_ref !== duplicate));
+  assert.equal(windows.size, 4);
+});
+
+test("a missing history bar keeps the latest close and never bridges a gap", async t => {
+  const f = start_siblings_for_tests(t);
+  f.cancel_for_tests(f.eth_ref);
+  const { slot } = f;
+  const tickets = f.run(market_watch_operations.list_due_market_watches, { slot });
+  assert.equal(tickets.length, 1);
+  const query = candle_query.parse(tickets[0]?.query);
+  const bar = (offset: number) => ({ open_time_ms: slot + (offset - 1) * hour, close_time_ms: slot + offset * hour,
+    open: "100", high: "110", low: "99", close: "105", volume: "2" });
+  const [oldest, previous, latest] = [bar(-2), bar(-1), bar(0)];
+  const envelope = { kind: "candles", venue: "hyperliquid", network: "MAINNET", instrument_type: "perpetual",
+    basis: "perpetual_trade_ohlcv", instrument: "BTC", interval: "1h", as_of_ms: slot, observed_at_ms: Date.now(),
+    source_time_ms: slot, requested_count: 3, forming_excluded: false };
+  const read = (response: object) => read_market_watch_samples({
+    async get_candles({ limit }) { assert.equal(limit, 3); return response; },
+    async get_market_snapshot() { assert.fail("unexpected book request"); },
+  }, tickets, slot, new AbortController().signal);
+  const current = { ...envelope, status: "current", requested_count: 1, candles: [latest], missing_count: 0 };
+  assert.deepEqual(parse_watch_candle(query, current), current);
+
+  for (const [candles, previous_candles] of [[[previous, latest], [previous]], [[oldest, latest], []]]) {
+    const readings = await read({ ...envelope, status: "missing", candles, missing_count: 1 });
+    assert.deepEqual(readings, [{ query, sample: { ...current, ...(previous_candles?.length && { previous_candles }) } }]);
+    if (!previous_candles?.length) {
+      f.run(market_watch_operations.record_market_watch_samples, { slot, checked_at_ms: Date.now(), tickets, readings });
+      const request = close_request.parse(JSON.parse(f.start_model_for_tests().step.model.request_json));
+      const { inputs: [{ event: { checks } }] } = close_input.parse(JSON.parse(request.messages[0].content));
+      assert.deepEqual(checks.map(({ disposition, sample }) => ({ disposition, sample })),
+        [{ disposition: "triggered", sample: { candles: [latest] } }]);
+    }
+  }
+  assert.deepEqual(await read({ ...envelope, status: "missing", candles: [], missing_count: 3, source_time_ms: null }),
+    [{ query, sample: { status: "unknown", reason: "no_fresh_data" } }]);
+
+  const complete = { ...envelope, status: "current", candles: [oldest, previous, latest], missing_count: 0 };
+  for (const flaw of [
+    { candles: [previous, oldest, latest] }, { candles: [previous, previous, latest] },
+    { candles: [oldest, latest, bar(1)] }, { candles: [oldest, { ...previous, open_time_ms: previous.open_time_ms + 1 }, latest] },
+    { candles: [oldest, { ...previous, instrument: "ETH" }, latest] }, { forming_excluded: true },
+    { instrument: "ETH" }, { interval: "4h" }, { as_of_ms: slot + 1 }, { observed_at_ms: slot - 1 }, { missing_count: 1 },
+  ]) assert.deepEqual(await read({ ...complete, ...flaw }), [{ query, sample: { status: "unknown", reason: "invalid_sample" } }]);
+  for (const previous_candles of [[previous, oldest], [oldest], [previous, previous], [latest], [bar(1)],
+    [{ ...previous, open_time_ms: previous.open_time_ms - hour }], [{ ...previous, instrument: "ETH" }],
+    [{ ...previous, high: "101" }], [oldest, previous, latest]]) {
+    assert.deepEqual(parse_watch_candle(query, { ...current, previous_candles }), { status: "unknown", reason: "invalid_sample" });
+  }
+});
 
 for (const disposition of ["triggered", "baseline"]) {
   test(`cancelling the ETH ${disposition} check after sampling preserves the BTC 1h close`, t => {
