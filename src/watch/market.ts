@@ -3,8 +3,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { Decimal } from "decimal.js";
 import { candle_interval_ms } from "../contracts/market.js";
-import { market_watch_query, market_watch_sample, market_watch_slot_ms as slot_ms,
-  parse_watch_bid, parse_watch_candle, type MarketWatchSample, type MarketWatchSource } from "../contracts/market-watch.js";
+import { market_watch_candle_count, market_watch_query, market_watch_sample, market_watch_slot_ms as slot_ms,
+  parse_watch_bid, parse_watch_candle, parse_watch_candle_read, type MarketWatchSample, type MarketWatchSource } from "../contracts/market-watch.js";
 import { instant, market_watch_source, observation, positive_price, type price_cross_trigger } from "../contracts/watch.js";
 import { enqueue_market_watch_input } from "../runtime/market-watch.js";
 import { define_operation } from "../store/db-operation.js";
@@ -68,7 +68,8 @@ export async function read_market_watch_samples(source: MarketWatchSource | unde
       const request_signal = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
       try {
         sample = query.kind === "candle_close"
-          ? parse_watch_candle(query, await source.get_candles({ instrument, interval: query.interval, as_of_ms, limit: 1 }, request_signal))
+          ? parse_watch_candle_read(query, await source.get_candles({ instrument, interval: query.interval,
+            as_of_ms, limit: market_watch_candle_count }, request_signal))
           : parse_watch_bid(query, await source.get_market_snapshot({ instrument }, request_signal));
         request_signal.throwIfAborted();
       } catch {
