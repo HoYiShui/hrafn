@@ -6,7 +6,7 @@ import { get_episode_history_grants, is_readable_account_attribution } from "../
 import { session_receipt } from "../contracts/conversation.js";
 import { refuse_session_command, type SessionInput, type SessionResult } from "../contracts/session.js";
 import { is_session_read_tool } from "../contracts/session-search.js";
-import { note } from "../contracts/watch.js";
+import { get_clarification_effect_refs, same_sender } from "../context/session-clarifications.js";
 import { failed_session_input, failed_session_input_ref } from "./session-queue.js";
 
 export const model_pause_notice = "模型分析已暂停，本条输入尚未完成。";
@@ -16,69 +16,6 @@ export function get_pending_text_notice(channel: "http" | "telegram", input_ref:
     : `POST /v1/sessions/<session_ref>\n${JSON.stringify({ kind: "withdraw_text", input_ref })}`;
   const reason = stage === "receipt" ? "收件时普通文本尚未处理，会阻止确认。" : "前序文本尚未处理，本次确认被拒绝。";
   return `${reason}若是误发，请原发送者在本会话单独放弃该条输入，随后重新确认。\n${command}`;
-}
-
-const same_sender = `e.scope_id=current.scope_id AND e.seq<current.seq AND e.source=current.source
-  AND e.principal_json=current.principal_json AND (e.source='http' OR
-    (json_extract(e.payload_json,'$.target.topic.kind')='topic'
-      AND json_extract(e.payload_json,'$.target')=json_extract(current.payload_json,'$.target')))`;
-
-const clarification_resolution_args = z.strictObject({
-  clarification_refs: z.array(z.uuid()).min(1).max(16),
-  resolution: z.strictObject({ kind: z.enum(["clarified_without_change", "abandoned_request"]), explanation: note }),
-});
-
-const persisted_resolution_call = z.object({ id: z.uuid(), host_call_id: z.uuid(), args_json: z.string(), result: z.string() });
-const persisted_original_resolution = persisted_resolution_call.extend({ resolution_json: z.string() });
-const clarification_resolution_result = z.strictObject({
-  closures: z.array(z.strictObject({ clarification_ref: z.uuid(), resolved_by_input_ref: z.uuid() })).min(1).max(16),
-});
-
-function get_resolution_receipt({ args_json, result }: z.infer<typeof persisted_resolution_call>) {
-  const args = clarification_resolution_args.safeParse(JSON.parse(args_json));
-  const receipt = clarification_resolution_result.safeParse(JSON.parse(result));
-  if (!args.success || !receipt.success) return;
-  const { clarification_refs, resolution } = args.data;
-  const { closures } = receipt.data;
-  if (new Set(clarification_refs).size !== clarification_refs.length
-    || !isDeepStrictEqual(closures.map(closure => closure.clarification_ref), clarification_refs)) return;
-  return { resolution, closures };
-}
-
-function get_clarification_effect_refs(db: DatabaseSync, input_ref: string, row: unknown) {
-  const call = persisted_resolution_call.safeParse(row);
-  if (!call.success || call.data.host_call_id !== call.data.id) return;
-  const receipt = get_resolution_receipt(call.data);
-  if (!receipt) return;
-  const get_resolution = db.prepare(`SELECT e.resolution_json,t.id,t.host_call_id,t.args_json,t.result_json result
-    FROM inbox_events e JOIN inbox_events current ON ${same_sender}
-    JOIN inbox_events resolver ON resolver.id=e.resolved_by_event_id AND resolver.scope_id=e.scope_id
-      AND resolver.seq>e.seq AND resolver.kind='user_message'
-      AND resolver.source=e.source AND resolver.principal_json=e.principal_json
-      AND json_extract(e.payload_json,'$.target') IS json_extract(resolver.payload_json,'$.target')
-    JOIN tool_calls t ON t.id=json_extract(e.resolution_json,'$.tool_call_ref') AND t.input_id=resolver.id
-      AND t.tool_name='record_clarification_resolution' AND t.status='succeeded' AND t.canonical_call_id IS NULL
-    WHERE e.id=? AND current.id=? AND resolver.id=?
-      AND e.kind='user_message' AND e.semantic_status='resolved' AND e.needs_clarification=0
-      AND json_extract(e.clarification_json,'$.kind')='blocking_clarification'
-      AND json_extract(e.payload_json,'$.target') IS json_extract(current.payload_json,'$.target')`);
-  const effects = [];
-  for (const { clarification_ref, resolved_by_input_ref } of receipt.closures) {
-    const original = persisted_original_resolution.safeParse(get_resolution.get(clarification_ref, input_ref, resolved_by_input_ref));
-    if (!original.success || original.data.host_call_id !== original.data.id
-      || !isDeepStrictEqual(JSON.parse(original.data.resolution_json), { ...receipt.resolution, tool_call_ref: original.data.id })) return;
-    // Only the call named in the saved resolution produced a closure effect.
-    if (original.data.id === call.data.id) {
-      if (resolved_by_input_ref !== input_ref) return;
-      effects.push(clarification_ref);
-      continue;
-    }
-    const saved = get_resolution_receipt(original.data);
-    if (!saved || !isDeepStrictEqual(saved.resolution, receipt.resolution)
-      || !saved.closures.some(entry => entry.clarification_ref === clarification_ref
-        && entry.resolved_by_input_ref === resolved_by_input_ref)) return;
-  }
-  return effects;
 }
 
 function get_fact_attribution_effect_ref(db: DatabaseSync, session_ref: string, input_ref: string, call: Record<string, unknown>) {

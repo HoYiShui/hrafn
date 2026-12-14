@@ -1,6 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import type { blocking_clarification } from "../contracts/conversation.js";
 import { get_readable_record, is_session_context_result_current } from "./conversation.js";
 import { list_input_watch_registrations } from "./session-search.js";
 
@@ -20,22 +19,11 @@ export function list_input_watch_cancellations(db: DatabaseSync, session: string
     .all(session, input_ref);
 }
 
-export const memory_clarification_question = "请单独说明要如何处理待确认事项。";
-
-export function are_session_clarification_targets_current(db: DatabaseSync, session: string,
-  targets: z.infer<typeof blocking_clarification>["targets"]) {
-  return targets.every(ref => !!db.prepare(`SELECT 1 FROM proposal_items i WHERE i.session_id=?
-    AND i.${ref.kind === "item" ? "id" : "proposal_id"}=?
-    AND (i.status IN ('proposed','deferred') OR (i.kind='order' AND i.status='approved'
-      AND EXISTS (SELECT 1 FROM jobs j WHERE j.item_id=i.id AND j.kind='submit_order' AND j.status IN ('queued','running'))
-      AND NOT EXISTS (SELECT 1 FROM order_attempts a WHERE a.item_id=i.id AND a.status<>'prepared')))`)
-    .get(session, ref.kind === "item" ? ref.item_ref : ref.proposal_ref));
-}
-
-export function build_input_memory_failure_reply(db: DatabaseSync, session: string, input_ref: string, notice: string, finishing_model_call_ref: string) {
+export function build_input_memory_failure_reply(db: DatabaseSync, session: string, input_ref: string, notice: string, finishing_model_call_ref: string, closed_clarifications: number) {
   const cancellations = list_input_watch_cancellations(db, session, input_ref);
   const registrations = list_input_watch_registrations(db, session, input_ref, undefined, { finishing_model_call_ref });
   const results = [notice];
+  if (closed_clarifications) results.push(`已关闭 ${closed_clarifications} 项澄清。`);
   if (registrations.length) results.push(`已保存 ${registrations.length} 项观察登记。`);
   if (cancellations.length) results.push(`已取消 ${cancellations.length} 项观察。`);
 

@@ -49,10 +49,11 @@ function setup_for_tests(t: TestContext, path?: string, initialize = !path) {
   const scope_ref = z.uuid().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
   const post = (body: unknown, user?: string, request_id?: string) => command({ kind: "command", session_ref, command: body }, user, request_id);
   const approve = post({ kind: "account_bind", account_ref: "demo-empty" }).approve;
-  function send(id: string, text: string) {
+  function send(id: string, text: string, channel: "http" | "telegram" = "telegram") {
+    const payload = channel === "telegram" ? { target, text } : { text };
     const result = execute(operations.record_inbound_event, { received_at: Date.now(),
-      authorization: { scope_ref, source, principal: { kind: "user", id } },
-      event: { kind: "user_message", source_event_id: randomUUID(), payload_json: JSON.stringify({ target, text }) } });
+      authorization: { scope_ref, source: channel === "telegram" ? source : "http", principal: { kind: "user", id } },
+      event: { kind: "user_message", source_event_id: randomUUID(), payload_json: JSON.stringify(payload) } });
     assert.equal(result.kind, "accepted");
     return result.event_ref;
   }
@@ -816,8 +817,8 @@ for (const mode of ["continue", "restart", "correct", "revoke"] as const) {
   });
 }
 
-test("Memory #43 B replays the cancellation receipt without corrected reason or references", t => {
-  const app = setup_for_tests(t);
+for (const restart of [false, true]) test(`Memory #43 B replays the cancellation receipt without corrected reason or references (${restart ? "reclaim" : "continue"})`, t => {
+  const app = restart ? setup_disk_session_for_tests(t) : setup_for_tests(t);
   create_history_version(app);
   const obsolete = "synthetic-private-old-material";
   const evidence = history_record(app, "evidence", { content: { claim: obsolete } });
@@ -837,14 +838,15 @@ test("Memory #43 B replays the cancellation receipt without corrected reason or 
   const correction_origin = app.send(second, "单独提供更正");
   history_record(app, "correction", { content: { claim: "Synthetic replacement" }, input_ref: correction_origin },
     { predecessor: evidence.record_ref });
-  const next = app.reply(claim, [history_text("完成")]);
+  const resumed = restart ? restart_session_for_tests(app, claim) : undefined;
+  const next = app.reply(resumed?.claim ?? claim, [history_text("完成")], resumed?.core);
   const request_json = get_request_for_tests(app, next);
   const { messages } = JSON.parse(request_json);
   assert.deepEqual(messages[2].content, [{ type: "tool_result", tool_use_id: "saved-cancellation", content: JSON.stringify(cancel.value) }]);
   assert.deepEqual(JSON.parse(messages[0].content).context.watch_registrations, [registered.value]);
   assert.ok(!request_json.includes(obsolete), "old text reached model_calls.request_json");
   assert.ok(!request_json.includes(evidence.record_ref), "old ref reached model_calls.request_json");
-  app.complete_single_tool(claim, next);
+  app.complete_single_tool(resumed?.claim ?? claim, next, resumed?.core);
   assert.match(String(app.result(active)?.text), /已取消 1 项观察/);
 });
 
@@ -900,13 +902,30 @@ for (const mode of ["continue", "restart", "cancel", "later failure"] as const) 
   });
 }
 
-for (const mode of ["clarification", "corrected context", "invalid target", "ordinary reply"] as const) {
-  test(`Memory #43 D revalidates the queued legacy reply after upgrade (${mode})`, t => {
+function claim_session_reply_for_tests(app: HistoryFixture, message_ref: string, owner: string, now: number) {
+  const claim = () => database_operations.claim_outbox_message.run(app.db, { owner, now });
+  let delivery = claim();
+  while (delivery && delivery.id !== message_ref) {
+    database_operations.record_outbox_outcome.run(app.db, { id: delivery.id, owner, now,
+      claim_generation: delivery.claim_generation, outcome: { kind: "cancelled" } });
+    delivery = claim();
+  }
+  assert.equal(delivery?.id, message_ref);
+  return delivery;
+}
+
+for (const [format, mode] of [
+  ["feab858", "clarification"], ["feab858", "corrected context"], ["feab858", "invalid target"], ["feab858", "ordinary reply"],
+  ["92e44dd", "clarification"], ["92e44dd", "corrected context"], ["92e44dd", "invalid target"], ["92e44dd", "ordinary reply"],
+  ["92e44dd", "wrong body"], ["92e44dd", "wrong receipt"], ["92e44dd", "HTTP"],
+] as const) {
+  test(`Memory #43 D revalidates the queued legacy reply after upgrade (${format}, ${mode})`, t => {
     const app = setup_disk_session_for_tests(t);
     const evidence = history_record(app, "evidence", { content: { claim: "Synthetic clarification context" } });
     const item_ref = z.uuid().parse(app.db.prepare("SELECT id FROM proposal_items WHERE session_id=? AND kind='account_bind'")
       .get(app.session_ref)?.id);
-    const active = app.send(first, "记住偏好，待确认事项先问清楚");
+    const channel = mode === "HTTP" ? "http" : "telegram";
+    const active = app.send(channel === "http" ? "api-operator" : first, "记住偏好，待确认事项先问清楚", channel);
     const claim = app.claim();
     const failed = app.reply(claim, [failed_memory_for_tests(active)]);
     assert.equal(app.commit(app.register(claim, failed, 0)).outcome.kind, "rejected");
@@ -922,44 +941,56 @@ for (const mode of ["clarification", "corrected context", "invalid target", "ord
     const message_ref = randomUUID();
     const now = Date.now();
     const legacy_notice = "本条输入有记忆保存请求未成功。请使用当前可读、未被替换的上下文记录及其准确版本重试。若依据只有本条消息，请先将其记录为证据。";
-    const legacy_body = JSON.stringify({ text: `${legacy_notice}\n\n${draft}` });
-    // Before ca6c417, Core stored the draft alongside the legacy notice and omitted processing.memory_failure.
+    // Replay both persisted formats. Production 92e44dd saved the model's question verbatim.
+    const legacy_body = JSON.stringify({ text: mode === "wrong body" ? `${draft}\n已记住所有偏好。`
+      : format === "92e44dd" ? draft : `${legacy_notice}\n\n${draft}` });
+    const http = channel === "http";
     run_transaction(app.db, "write", 1, undefined, () => {
       app.db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,schema_version,
-        status,next_attempt_at,created_at) VALUES (?,?,?,?,?,1,'queued',?,?)`)
-        .run(message_ref, app.scope_ref, `telegram:reply:${active}`, JSON.stringify(target), legacy_body, now, now);
+        status,next_attempt_at,created_at,finished_at,delivery_result_json) VALUES (?,?,?,?,?,1,?,?,?,?,?)`)
+        .run(message_ref, app.scope_ref, `${channel}:reply:${active}`, JSON.stringify(http ? { channel } : target), legacy_body,
+          http ? "sent" : "queued", now, now, http ? now : null, http ? '{"kind":"api_available"}' : null);
       app.db.prepare(`UPDATE inbox_events SET semantic_status=?,needs_clarification=?,clarification_json=?,
         clarification_message_id=?,processed_at=?,processing_json=? WHERE id=?`)
         .run(blocking ? "needs_clarification" : "processed", Number(blocking), blocking ? JSON.stringify(args) : null,
           blocking ? message_ref : null, blocking ? null : now, JSON.stringify({ kind: "session", result: { session_ref: app.session_ref },
             message_ref, tool_call_ref: host.tool_call_ref, basis: blocking ? args.kind : args.basis, outcome: { kind: "reply" } }), active);
       app.db.prepare("UPDATE tool_calls SET status='succeeded',result_json=?,finished_at=? WHERE id=?")
-        .run(JSON.stringify(blocking ? { kind: "blocking_clarification", clarification_ref: active, question_message_ref: message_ref, targets }
+        .run(JSON.stringify(blocking ? { kind: "blocking_clarification", clarification_ref: active, question_message_ref: message_ref,
+          targets: mode === "wrong receipt" ? [{ kind: "item", item_ref: randomUUID() }] : targets }
           : { kind: "done", input_ref: active, message_refs: [message_ref] }), now, host.tool_call_ref);
     });
     assert.equal(app.complete(claim, finish), "completed");
+    const owner = randomUUID();
+    const dispatch = http ? undefined : claim_session_reply_for_tests(app, message_ref, owner, now);
+    const retry_at = now + 30_000;
+    if (dispatch) database_operations.record_outbox_outcome.run(app.db, { id: message_ref, owner, now,
+      claim_generation: dispatch.claim_generation, outcome: { kind: "rejected", reason: "remote_rejected", retry_at } });
     app.reopen_for_tests();
     if (mode === "corrected context") history_record(app, "correction", { content: { claim: "Synthetic correction" } }, { predecessor: evidence.record_ref });
     if (mode === "invalid target") app.db.prepare("UPDATE proposal_items SET status='rejected' WHERE id=?").run(item_ref);
 
-    const owner = randomUUID();
-    let dispatch = database_operations.claim_outbox_message.run(app.db, { owner, now: Date.now() });
-    while (dispatch && dispatch.id !== message_ref) {
-      database_operations.record_outbox_outcome.run(app.db, { id: dispatch.id, owner, now: Date.now(),
-        claim_generation: dispatch.claim_generation, outcome: { kind: "cancelled" } });
-      dispatch = database_operations.claim_outbox_message.run(app.db, { owner, now: Date.now() });
+    const text = z.string().parse(app.result(active)?.text);
+    assert.ok(!text.includes(draft));
+    if (http) {
+      assert.match(text, /记忆保存请求未成功/);
+      assert.match(text, /说明要如何处理待确认事项/);
+      return;
     }
-    assert.equal(dispatch?.id, message_ref);
-    const identity = { id: message_ref, owner, source, claim_generation: dispatch.claim_generation };
+    const retry = claim_session_reply_for_tests(app, message_ref, owner, retry_at);
+    assert.equal(retry.attempts, 2);
+    const identity = { id: message_ref, owner, source, claim_generation: retry.claim_generation };
     const is_current = database_operations.is_outbox_claim_current.run;
     assert.equal(is_current(app.db, { ...identity, users: [second] }), false);
     assert.equal(is_current(app.db, { ...identity, source: "telegram:999", users: [first] }), false);
     assert.equal(is_current(app.db, { ...identity, users: [first] }), mode === "clarification");
     if (mode !== "clarification") return;
-    assert.match(dispatch.content_json, /记忆保存请求未成功/);
-    assert.match(dispatch.content_json, /说明要如何处理待确认事项/);
-    assert.ok(!dispatch.content_json.includes(draft));
+    assert.equal(JSON.parse(retry.content_json).text, text);
+    assert.match(retry.content_json, /记忆保存请求未成功/);
+    assert.match(retry.content_json, /说明要如何处理待确认事项/);
+    assert.ok(!retry.content_json.includes(draft));
     assert.equal(app.db.prepare("SELECT content_json FROM outbox_messages WHERE id=?").get(message_ref)?.content_json, legacy_body);
+    database_operations.record_outbox_outcome.run(app.db, { ...identity, now: retry_at, outcome: { kind: "sent", remote_id: "1234" } });
     assert.equal(app.post(app.approve).reason, "pending_text");
 
     const response = app.send(first, "保持原安排，不做修改");
@@ -967,6 +998,80 @@ for (const mode of ["clarification", "corrected context", "invalid target", "ord
       resolution: { kind: "clarified_without_change", explanation: "保持原安排" } })]));
     assert.equal(app.db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(active)?.semantic_status, "resolved");
     assert.equal(app.db.prepare("SELECT resolved_by_event_id FROM inbox_events WHERE id=?").get(active)?.resolved_by_event_id, response);
+  });
+}
+
+for (const mode of ["retry", "corrected context", "wrong receipt", "prior closure", "revoked batch"] as const) {
+  test(`Memory #43 E summarizes only verified closures from this input (${mode})`, t => {
+    const app = setup_disk_session_for_tests(t);
+    const evidence = history_record(app, "evidence", { content: { claim: "Synthetic answer basis" } });
+    const item_ref = z.uuid().parse(app.db.prepare("SELECT id FROM proposal_items WHERE session_id=? AND kind='account_bind'")
+      .get(app.session_ref)?.id);
+    const question = app.send(first, "绑定安排要核对一下");
+    const claim = app.claim();
+    app.complete_single_tool(claim, app.reply(claim, [history_tool("record_input_processing", {
+      kind: "blocking_clarification", targets: [{ kind: "item", item_ref }], question: { content: "是否保持原绑定安排？" },
+    })]));
+    const explanation = "保持原安排的私有说明";
+    const resolve = (id: string) => history_tool("record_clarification_resolution", { clarification_refs: [question],
+      resolution: { kind: "clarified_without_change", explanation } }, id);
+    if (mode === "prior closure") {
+      app.send(first, "保持原绑定安排");
+      app.complete_single_tool(claim, app.reply(claim, [resolve("prior") ]));
+      app.complete_single_tool(claim, app.reply(claim, [history_text("已确认关闭。") ]));
+    }
+    const active = app.send(first, "保持原安排，另外查询观察并记住这个偏好");
+    const batch = app.reply(claim, [resolve("close"), resolve("repeat"), history_tool("list_watches", {}), failed_memory_for_tests(active)]);
+    const closure = app.register(claim, batch, 0);
+    assert.equal(app.commit(closure).outcome.kind, "accepted");
+    assert.equal(app.commit(app.register(claim, batch, 1)).outcome.kind, "duplicate");
+    assert.equal(app.commit(app.register(claim, batch, 2)).outcome.kind, "accepted");
+    assert.equal(app.commit(app.register(claim, batch, 3)).outcome.kind, "rejected");
+    if (mode === "revoked batch") {
+      assert.equal(app.access(claim, app.channels([second])).allowed, false);
+      assert.equal(app.prepare(claim, app.access(claim, app.channels([second]))).kind, "blocked");
+      const result = app.result(active);
+      assert.equal(result?.state, "failed");
+      assert.doesNotMatch(result.notice ?? "", /已关闭/u);
+      return;
+    }
+    assert.equal(app.complete(claim, batch), "completed");
+    assert.equal(app.db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(question)?.semantic_status, "resolved");
+    if (mode === "wrong receipt") {
+      app.db.exec("DROP TRIGGER tools_success_immutable");
+      app.db.prepare("UPDATE tool_calls SET result_json=? WHERE id=?")
+        .run(JSON.stringify({ closures: [{ clarification_ref: question, resolved_by_input_ref: question }] }), closure.host.tool_call_ref);
+    }
+    const resumed = restart_session_for_tests(app, claim);
+    app.complete_single_tool(resumed.claim, app.reply(resumed.claim, [history_text("已记住，" + explanation)], resumed.core), resumed.core);
+    const saved = app.result(active);
+    const text = z.string().parse(saved?.text);
+    assert.match(text, /记忆保存请求未成功/);
+    assert.match(text, /观察查询返回 0 条可读结果/);
+    assert.doesNotMatch(text, /私有说明|已记住/);
+    if (mode === "wrong receipt" || mode === "prior closure") {
+      assert.doesNotMatch(text, /已关闭/u);
+      return;
+    }
+    assert.deepEqual(text.match(/已关闭 1 项澄清/gu), ["已关闭 1 项澄清"]);
+    const message_ref = z.uuid().parse(app.db.prepare("SELECT id FROM outbox_messages WHERE dedupe_key=?").get(`telegram:reply:${active}`)?.id);
+    const owner = randomUUID();
+    const now = Date.now();
+    const first_claim = claim_session_reply_for_tests(app, message_ref, owner, now);
+    const retry_at = now + 30_000;
+    database_operations.record_outbox_outcome.run(app.db, { id: message_ref, owner, now,
+      claim_generation: first_claim.claim_generation, outcome: { kind: "rejected", reason: "remote_rejected", retry_at } });
+    app.reopen_for_tests();
+    if (mode === "corrected context") history_record(app, "correction", { content: { claim: "Synthetic correction" } }, { predecessor: evidence.record_ref });
+    const retry = claim_session_reply_for_tests(app, message_ref, owner, retry_at);
+    const current = database_operations.is_outbox_claim_current.run;
+    const identity = { id: message_ref, owner, source, claim_generation: retry.claim_generation };
+    assert.equal(current(app.db, { ...identity, users: [second] }), false);
+    assert.equal(current(app.db, { ...identity, users: [first] }), mode === "retry");
+    if (mode === "retry") {
+      assert.equal(JSON.parse(retry.content_json).text, text);
+      database_operations.record_outbox_outcome.run(app.db, { ...identity, now: retry_at, outcome: { kind: "sent", remote_id: "1234" } });
+    } else assert.doesNotMatch(z.string().parse(app.result(active)?.text), /已关闭/u);
   });
 }
 

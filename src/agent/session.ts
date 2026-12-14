@@ -118,7 +118,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
       messages.push({ role: "assistant", content }, { role: "user", content: results });
       continue;
     }
-    // Rebuild tool uses from current receipts because the original reasons may quote stale material.
+    // Use the batch's original Watch view to distinguish sibling cancellations from invalidated context.
     const cancellation_uses = [];
     const cancellation_results = [];
     for (const [index, result] of results.entries()) {
@@ -126,7 +126,9 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
       if (result.is_error || !ref) continue;
       const cancellation = cancellations.get(ref.tool_call_ref);
       if (!cancellation) continue;
-      cancellation_uses.push({ type: "tool_use" as const, name: "cancel_watch", id: result.tool_use_id,
+      const use = content.find(block => block.type === "tool_use" && block.id === result.tool_use_id);
+      if (watch_context_current && use?.type === "tool_use") cancellation_uses.push(use);
+      else cancellation_uses.push({ type: "tool_use" as const, name: "cancel_watch", id: result.tool_use_id,
         input: { kind: "observation", watch_ref: z.uuid().parse(cancellation.watch_ref),
           expected_revision: z.int().positive().parse(cancellation.revision) - 1, reason: "取消已记录" } });
       cancellation_results.push(result);

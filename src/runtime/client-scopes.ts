@@ -3,7 +3,7 @@ import { z } from "zod";
 import { telegram_chat_id, telegram_message_id, telegram_target, telegram_text, topic_reply } from "../adapters/telegram/protocol.js";
 import { enqueue_message, has_sent_topic_reminder, outbox_status } from "../delivery/outbox-store.js";
 import { get_recap_command_receipt, recap_receipt_unavailable } from "../context/active-recap.js";
-import { is_session_reply_current } from "../context/conversation.js";
+import { get_legacy_memory_clarification_reply, is_session_reply_current } from "../context/conversation.js";
 import { get_failed_text_notice, get_pending_text_notice, model_pause_notice } from "./session-text.js";
 import { failed_session_input } from "./session-queue.js";
 import { define_operation } from "../store/db-operation.js";
@@ -66,7 +66,7 @@ export const client_scope_operations = {
   }),
   get_client_result: define_operation("read", z.object({ event_ref: z.uuid(), scope_ref: z.string() }), (db, args) => {
     const row = db.prepare(`SELECT c.kind, e.semantic_status, r.status AS run_status, o.status, o.attempts, o.finished_at,
-      ${failed_session_input} AS input_failed, r.error_json->>'$.kind' AS run_error,
+      ${failed_session_input} AS input_failed, r.error_json->>'$.kind' AS run_error, o.id AS message_ref,
       json_extract(o.content_json,'$.text') AS text, json_extract(o.delivery_result_json,'$.kind') AS delivery,
       json_extract(e.processing_json,'$.outcome.kind') AS outcome
       FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND (c.kind='general'
@@ -82,7 +82,8 @@ export const client_scope_operations = {
       const delivery = reply_delivery.parse(row);
       const recap = get_recap_command_receipt(db, args.event_ref);
       const text = recap !== undefined ? recap?.result.text ?? recap_receipt_unavailable
-        : is_session_reply_current(db, args.event_ref) ? z.string().parse(row.text) : "当前无法查看这条回复。请重新查询。";
+        : is_session_reply_current(db, args.event_ref) ? z.string().parse(row.text)
+        : get_legacy_memory_clarification_reply(db, z.uuid().parse(row.message_ref), args.event_ref) ?? "当前无法查看这条回复。请重新查询。";
       return { state: "reply" as const, text,
         delivery: row.delivery === "api_available" ? { ...delivery, status: "available" as const } : delivery };
     }
