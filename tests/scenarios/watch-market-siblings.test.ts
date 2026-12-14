@@ -265,13 +265,13 @@ test("a missing history bar keeps the latest close and never bridges a gap", asy
 });
 
 test("native candle flaws truncate Watch history without losing an unambiguous close", async t => {
-  const f = start_siblings_for_tests(t);
+  const f = start_siblings_for_tests(t, 1728000000000);
   const { slot } = f;
   f.cancel_for_tests(f.eth_ref);
   const tickets = f.run(market_watch_operations.list_due_market_watches, { slot });
   const query = candle_query.parse(tickets[0]?.query);
-  const bar = (offset: number) => ({ s: "BTC", i: "1h", t: slot + (offset - 1) * hour, T: slot + offset * hour - 1,
-    o: "100", h: "110", l: "99", c: "105", v: "2" });
+  const bar = (offset: number, open_token?: string) => ({ s: "BTC", i: "1h", t: slot + (offset - 1) * hour, T: slot + offset * hour - 1,
+    o: "100", h: "110", l: "99", c: "105", v: "2", open_token });
   const [oldest, previous, latest, forming] = [bar(-2), bar(-1), bar(0), bar(1)];
   const normalized = ({ t, T, o, h, l, c, v }: ReturnType<typeof bar>) => ({
     open_time_ms: t, close_time_ms: T + 1, open: o, high: h, low: l, close: c, volume: v,
@@ -282,6 +282,9 @@ test("native candle flaws truncate Watch history without losing an unambiguous c
   const cases = [
     { name: "missing predecessor", bars: [oldest, latest], history: [] },
     { name: "duplicate oldest", bars: [latest, oldest, previous, oldest], history: [previous], strict_reject: true },
+    { name: "duplicate predecessor with a decimal open", bars: [previous, bar(-1, "1727992800000.0"), latest], history: [], strict_reject: true },
+    { name: "decimal predecessor blocks older history", bars: [oldest, bar(-1, "1727992800000.0"), latest], history: [], strict_reject: true },
+    { name: "oldest open in exact scientific notation", bars: [bar(-2, "1.7279892e12"), previous, latest], history: [previous], strict_reject: true },
     { name: "conflicting predecessor", bars: [oldest, { ...previous, c: "104" }, latest, previous], history: [], strict_reject: true },
     { name: "inverted historical prices", bars: [latest, previous, { ...oldest, h: "98" }], history: [previous], strict_reject: true },
     { name: "malformed historical decimal", bars: [oldest, { ...previous, v: "invalid" }, latest], history: [], strict_reject: true },
@@ -292,12 +295,22 @@ test("native candle flaws truncate Watch history without losing an unambiguous c
     { name: "bad latest prices beside a valid close", bars: [previous, latest, { ...latest, l: "109" }], strict_reject: true },
     { name: "bad latest prices alone", bars: [previous, { ...latest, c: "111" }], strict_reject: true },
     { name: "bad latest timestamp", bars: [previous, { ...latest, t: latest.t + 1 }], strict_reject: true },
+    { name: "duplicate latest with a decimal open", bars: [previous, latest, bar(0, "1727996400000.0")], strict_reject: true },
+    { name: "latest open in exact scientific notation", bars: [previous, bar(0, "1.7279964e12")], strict_reject: true },
+    { name: "fractional open that rounds into history", bars: [latest, bar(-1, "1727996399999.00001")], strict_reject: true },
+    { name: "quoted historical open", bars: [latest, bar(-1, '"1727992800000"')], strict_reject: true },
+    { name: "open below the decimal exponent range", bars: [latest, bar(-1, "1e-9000000000000001")], strict_reject: true },
+    { name: "unsafe integer open", bars: [latest, bar(-1, "9007199254740993")], strict_reject: true },
     { name: "forming bar cannot replace a missing close", bars: [oldest, previous] },
   ];
   for (const { name, bars, history, strict_reject } of cases) await t.test(name, async sub => {
     const fetch = sub.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
       const { req } = z.object({ req: z.object({ startTime: z.int() }) }).parse(JSON.parse(z.string().parse(init.body)));
-      return Response.json([...bars, forming].filter(bar => bar.t >= req.startTime));
+      const rows = [...bars, forming].filter(bar => bar.t >= req.startTime).map(({ open_token, ...bar }) => {
+        const row = JSON.stringify(bar);
+        return open_token === undefined ? row : row.replace(`"t":${bar.t},`, `"t":${open_token},`);
+      });
+      return new Response(`[${rows.join(",")}]`);
     });
     if (strict_reject) {
       const strict = await market.read_market({ tool_name: "get_candles", args: { ...args, limit: 3 } }, signal);

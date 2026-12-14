@@ -13,14 +13,15 @@ const transient_network_codes = new Set([
   "EAI_AGAIN", "ECONNABORTED", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH", "EPIPE", "ETIMEDOUT",
   "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET",
 ]);
-const native_time = z.custom<LosslessNumber>(isLosslessNumber).transform(value => value.value)
+const native_number = z.custom<LosslessNumber>(isLosslessNumber);
+const native_time = native_number.transform(value => value.value)
   .pipe(z.string().regex(/^\d{1,16}$/)).transform(Number).pipe(market_timestamp);
 const native_bar = z.object({ s: market_instrument, i: z.string(), t: native_time, T: native_time,
   o: positive_market_decimal, h: positive_market_decimal, l: positive_market_decimal, c: positive_market_decimal,
   v: nonnegative_market_decimal });
 const native_candle_rows = z.array(z.unknown()).max(200);
 const native_bars = native_candle_rows.pipe(z.array(native_bar));
-const native_candle_open = native_bar.pick({ t: true });
+const native_candle_open = z.object({ t: native_number });
 const native_context = z.tuple([z.object({ universe: z.array(z.object({ name: z.string() })).max(1024) }),
   z.array(z.unknown()).max(1024)]);
 const asset_fields = z.object({ markPx: positive_market_decimal.nullish(), oraclePx: positive_market_decimal.nullish(),
@@ -120,10 +121,16 @@ function decode_watch_candles(raw: unknown, args: MarketArgsByName["get_candles"
   const { start, end, duration } = window;
   const buckets = new Map<number, unknown[]>();
   for (const row of native_candle_rows.parse(raw)) {
-    // A row without a usable open time could belong to the current bucket.
+    // A row without an exact open time could belong to the current bucket.
     const { t } = native_candle_open.parse(row);
-    if (t < start || t >= end) continue;
-    const open = t - t % duration;
+    const time = new Finance(t.value);
+    // A nonzero significand can underflow to zero at extreme exponents.
+    if (!time.isInteger() || (time.isZero() && /^[^e]*[1-9]/i.test(t.value))) {
+      throw new Error("Unlocatable candle open time");
+    }
+    const open_time_ms = market_timestamp.parse(time.toNumber());
+    if (open_time_ms < start || open_time_ms >= end) continue;
+    const open = open_time_ms - open_time_ms % duration;
     const bucket = buckets.get(open);
     if (bucket) bucket.push(row);
     else buckets.set(open, [row]);
