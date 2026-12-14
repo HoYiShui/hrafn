@@ -359,6 +359,77 @@ test("Session sends the current 15m registration receipt to the model after a st
   assert.equal(app.db.prepare("SELECT count(*) n FROM watches WHERE session_id=?").get(session)?.n, 1);
 });
 
+for (const stop_reason of ["tool_use", "max_tokens"] as const) {
+  test(`Session fixed Watch has a larger budget through the second model call (${stop_reason})`, async t => {
+    const tg = await create_telegram_fixture_for_tests(t, 781);
+    const finish = tool("record_input_processing", { kind: "done", basis: "review complete",
+      outcome: { kind: "no_reply", reason: "already_addressed", explanation: "fixed reminder already sent" } }, "finish-watch");
+    const app = await setup_for_tests(t, (_body, res) => {
+      if (app.requests.length === 1) answer(res, [tool("list_watches", {}, "watch-read")]);
+      else if (app.requests.length === 2) answer(res, [finish], stop_reason);
+      else answer(res, [text("ordinary reply")]);
+    }, tg.env);
+    tg.updates.push(telegram_message_for_tests(1, "/session review budget", { thread: topic_id }));
+    await wait_for_for_tests(() => tg.messages.size === 1);
+    const session = z.uuid().parse(app.db.prepare("SELECT id FROM trading_sessions").get()?.id);
+    const system_version_ref = await confirm_system_for_tests(app, session);
+    const registered = await app.post(session, { kind: "register_watch", args: { kind: "create", draft: { kind: "observation",
+      scope: { kind: "session", session_ref: session }, system_version_ref, purpose: "固定复查", condition: "复查前低",
+      trigger: { kind: "review", due_at_ms: Date.now() + 500 } } } });
+    assert.equal(registered.state, "registered");
+    const reminder = app.db.prepare(`SELECT e.id input_ref,o.status,o.attempts,o.result_remote_message_id remote,
+      json_extract(o.content_json,'$.text') text FROM inbox_events e JOIN outbox_messages o ON o.dedupe_key='follow:'||e.id
+      WHERE e.kind='watch' AND e.source='core:follow'`);
+    await wait_for_for_tests(() => reminder.get()?.status === "sent");
+    const sent = z.object({ input_ref: z.uuid(), remote: z.string(), text: z.string() }).parse(reminder.get());
+    assert.partialDeepStrictEqual(tg.messages.get(Number(sent.remote)), { text: sent.text, message_thread_id: topic_id });
+    assert.equal(app.requests.length, 0);
+
+    await app.start_agent();
+    const run = app.db.prepare("SELECT r.status FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id WHERE e.id=?");
+    const truncated = stop_reason === "max_tokens";
+    await wait_for_for_tests(() => run.get(sent.input_ref)?.status === (truncated ? "failed" : "succeeded"));
+    assert.equal(app.requests.length, 2);
+    const watch_requests = app.requests.map(body => JSON.parse(body));
+    for (const request of watch_requests) {
+      const active = JSON.parse(request.messages[0].content).inputs.find((input: { active: boolean }) => input.active);
+      assert.equal(active.kind, "watch");
+      assert.equal(active.input_ref, sent.input_ref);
+    }
+    assert.equal(watch_requests[1].messages[2].content[0].tool_use_id, "watch-read");
+    const calls = app.db.prepare(`SELECT tool_name,status FROM tool_calls WHERE input_id=? ORDER BY rowid`).all(sent.input_ref);
+    assert.deepEqual(calls.map(row => ({ ...row })), truncated ? [{ tool_name: "list_watches", status: "succeeded" }] : [
+      { tool_name: "list_watches", status: "succeeded" }, { tool_name: "record_input_processing", status: "succeeded" },
+    ]);
+    const models = () => app.db.prepare(`SELECT m.status,m.error_json FROM model_calls m
+      JOIN checkpoints c ON c.id=m.input_checkpoint_id WHERE c.state_json->>'$.active_input_ref'=? ORDER BY c.sequence`)
+      .all(sent.input_ref).map(row => ({ ...row }));
+    assert.deepEqual(models(), [{ status: "succeeded", error_json: null }, truncated
+      ? { status: "failed", error_json: '{"kind":"max_tokens"}' } : { status: "succeeded", error_json: null }]);
+    if (!truncated) {
+      const input = app.db.prepare("SELECT processing_json FROM inbox_events WHERE id=?").get(sent.input_ref);
+      assert.equal(JSON.parse(String(input?.processing_json)).outcome.kind, "no_reply");
+    }
+    assert.partialDeepStrictEqual(reminder.get(), { status: "sent", attempts: 1, remote: sent.remote });
+    assert.equal(tg.messages.size, 2);
+    assert.equal(app.db.prepare(`SELECT count(*) n FROM outbox_messages WHERE dedupe_key LIKE ?`).get(`%:${sent.input_ref}`)?.n, 1);
+
+    await app.send(session, "ordinary-session-budget");
+    await wait_for_for_tests(() => app.state("ordinary-session-budget") === "processed");
+    await app.send("", "general-budget");
+    await wait_for_for_tests(() => app.state("general-budget") === "processed");
+    assert.equal(models().length, 2);
+    assert.deepEqual(app.requests.map(body => JSON.parse(body).max_tokens), [4096, 4096, 2048, 2048]);
+  });
+}
+
+test("Session model reply text keeps the 4096-character limit", () => {
+  const parse = (length: number) => parse_session_reply(JSON.stringify({ model, role: "assistant", type: "message",
+    id: "text-limit", usage, stop_reason: "end_turn", content: [text("观".repeat(length))] }));
+  assert.equal(parse(4096).tools[0]?.tool_name, "record_input_processing");
+  assert.throws(() => parse(4097), z.ZodError);
+});
+
 async function verify_telegram_reminder_reply_for_tests(t: TestContext, agent_start: "before_question" | "after_notice") {
   const tg = await create_telegram_fixture_for_tests(t, 781);
   const app = await setup_for_tests(t, (body, res) => answer(res, [text(body.includes("native-question") ? "native-answer" : "silent-watch")]), tg.env);
