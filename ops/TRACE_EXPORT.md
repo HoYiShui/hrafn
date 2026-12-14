@@ -1,13 +1,11 @@
 # 本机脱敏 Trace 导出
 
-`trace-export.ts` 从已有的独立 SQLite 备份导出单个 TradingSession 的 Trace 摘要，供本机授权评审。SQLite 恢复使用受保护的完整备份，操作见 [本机备份与恢复](README.md)。Trace 摘要不具备恢复或重放交易的能力。
-
-导出支持当前结构和[备份手册](README.md)列出的两种旧版结构。授权摘要必须对应原备份的确切字节。导出在私有副本上读取旧结构，不升级数据库。未知结构会被拒绝。
+`ops/trace-export.ts` 从独立 SQLite 备份导出单个 TradingSession 的业务记录摘要。用摘要检查时序、关联和状态。恢复和接管使用受保护的完整备份，操作见[本机备份与恢复](README.md)。
 
 ## 授权和运行
 
-1. 由有权读取备份的本机操作员确认本次导出的 Session。使用 `shasum -a 256 "$backup_db"` 计算已有备份的 SHA-256。使用 [`sqlite-recovery.ts backup`](README.md) 生成的独立备份，确保执行时原文件保持静止。
-2. 操作员在其独占的 `0700` 目录中保存 `0600` 的 UTF-8 JSON 授权清单。填入小写 SHA-256 和明确授权的 Session ID。清单只适用于该份备份的 Trace 导出。授权以本机文件所有者和受保护清单为信任边界，操作员负责核准范围并控制本机文件访问。每次调用仍须从清单中显式选择一个 Session。
+1. 由获准读取完整备份的本机操作员确认导出目的和 TradingSession。使用 `sqlite-recovery.ts backup` 生成独立备份。保持文件静止，并用 `shasum -a 256 "$backup_db"` 计算快照指纹。详见[备份手册](README.md)。
+2. 在当前用户独占的 `0700` 目录中，以 `0600` 保存 UTF-8 JSON 授权清单。填入小写 SHA-256，并在 `session_ids` 中填写唯一获准的 Session ID。`purpose` 固定为 `trace_export`。授权依据是本机文件所有者和操作员明确填写的清单。桌面、Telegram 和 API 身份的核验由各自入口负责。
 
    ```json
    {
@@ -18,21 +16,42 @@
    }
    ```
 
-3. 从仓库根目录运行以下命令。将 `trace_json` 指向已存在的私有目录中的新文件。备份、清单和输出使用支持 POSIX 权限和硬链接的受信任本机文件系统。确认 ACL 同样限制访问。
+3. 为 `trace_json` 和可选的 `receipt_json` 各选一个新文件名。使用支持 POSIX 权限和硬链接的受信任本机文件系统，确保直接父目录由当前用户所有且权限为 `0700`。确认目录的祖先和 ACL 同样限制访问。备份与清单须为当前用户所有、仅所有者可访问、只有一个硬链接的普通文件。
 
    ```sh
    MISE_OFFLINE=1 mise exec -- node --disable-warning=ExperimentalWarning --import tsx ops/trace-export.ts \
-     --backup "$backup_db" --authorization "$authorization_json" --session "$session_id" --output "$trace_json"
+     --backup "$backup_db" --authorization "$authorization_json" --session "$session_id" --output "$trace_json" \
+     --receipt "$receipt_json"
    ```
 
-清单缺失、不可访问、格式错误、指纹不匹配、Session 未授权或不存在时返回 `unauthorized`。命令在打开 SQLite 前核验清单范围和暂存文件指纹。原备份只读，带 WAL 或 SQLite sidecar 的库会被拒绝。命令在私有暂存副本上校验 schema、完整性及外键，然后以只读查询导出。正常结束会清理暂存文件。若进程被强制终止，输出目录内可能留下含完整备份内容的 `.hrafn-trace-*` 目录，按原备份的访问要求处理。
+去掉 `--receipt` 即使用原有四参数入口。它仍支持清单列明多个 Session，每次调用选其中一个。请求回执时清单必须只列出本次选中的 Session。两个入口的 Trace 格式版本均为 `1`。
 
-成功以 `0600` 原子发布 JSON。已有文件、符号链接或对应的 SQLite sidecar 会阻止发布。标准输出和错误输出只有固定完成状态和错误码。参数错误退出 `2`，授权、文件或校验失败退出 `1`。所有读写均在本机，命令没有传输入口。
+命令在打开 SQLite 前核验清单、范围和 SHA-256。指纹匹配后，命令把独立备份复制到输出目录下的私有暂存目录，再核验即将打开的副本。带 WAL 或 SQLite sidecar 的备份会被拒绝。全库结构、完整性及外键检查在暂存副本上执行，业务查询限定为选中的 Session。命令接受当前结构和[备份手册](README.md)列出的两种已知旧结构，按原结构读取并拒绝未知结构。
 
-## 摘要范围
+## 解读审计回执
 
-- `records` 按 `at` 的 UTC 毫秒时间排列。同一时刻的 Inbox、Run 事件、步骤和成员保留各自的 `ordinal`。`details` 保留结构化时点和状态，包括确认动作及受理结果、提交核对结果和投递状态。未知结果仍为未知。
-- `ref` 和 `links` 使用每次导出独立生成的匿名引用。可沿 Inbox、Run、输入边界、模型及工具步骤查到记录的关联，也可沿展示、决定与成员查到原提案项和相应执行状态。证据保留记录、观测和可知时点、核实状态及同范围修订、依赖引用。缺失或未知的证据时点省略。
-- 仅包括选中 Session 所有的记录、该 Session 批准的系统版本，以及归属该 Session 的 Order 和 Fill。跨 Session、General 和未归属记录不进入输出，指向它们的引用也省略。账户、操作者和系统仅以引用表示。正文、自由文本、URL、原始身份、原请求与回执、财务数值和配置均不写入摘要。时间与行为模式仍可能敏感，摘要继续按授权范围保管。
+回执记录固定的请求范围类型 `session`、目的 `trace_export` 和授权结果。`granted` 表示清单及源快照指纹已匹配。`denied` 表示清单、范围或指纹被拒绝。`unverified` 表示文件等本机故障阻止授权核验完成。回执仅记录枚举、计数和已发布 Trace 的摘要，省略原始快照指纹、清单内容、身份和路径。
 
-本地合成测试覆盖 AC-19 的离线拒绝路径和 Q-12 的脱敏时序与关联。测试入口见 [Trace 导出用例](../tests/recovery/trace-export.test.ts)。目标 Linux 文件系统、桌面／Telegram／API 鉴权、真实反馈及完整 Trace 回放仍需在对应环境验证。
+| `status` | 含义 |
+| --- | --- |
+| `denied` | 在打开 SQLite 前拒绝。`coverage` 和 `artifact` 为 `null`。 |
+| `not_delivered` | 本次未发布 Trace，例如备份结构未知、授权 Session 在备份中缺失或目标已占用。`coverage` 和 `artifact` 为 `null`。 |
+| `partial` | 已发布 Trace。`missing` 标明已知旧结构缺少 `market_watch_state`，或当前结构中有多少个行情 Watch 尚无持久采样状态。 |
+| `complete` | 已发布 Trace，`missing` 为空。完成范围限于下述脱敏投影。 |
+
+`coverage.records_by_type` 计数以实际发布记录为准。`artifact` 包含 Trace 的格式版本、记录数、字节数和 SHA-256。用 `shasum -a 256 "$trace_json"` 与 `artifact.sha256` 核对。本次失败时 `error` 记录固定原因。授权清单选中的 Session 在库中不存在时，回执为 `not_delivered`，原因是 `session_unavailable`，命令仍沿用 `unauthorized` 错误码。发布完整或部分 Trace 且回执成功时，退出码为 `0`。参数错误退出 `2`，授权、处理或发布错误退出 `1`。标准输出和标准错误仅输出固定状态和错误码。
+
+## 摘要覆盖
+
+- `records` 按 `at` 的 UTC 毫秒时间排列。Inbox、Run 事件、步骤和提案成员保留各自的 `ordinal`。可以沿匿名引用检查输入、Run、输入边界、模型和工具步骤，也可以沿展示、决定和成员检查提案项、执行尝试、订单、成交及投递状态。存储为未知的结果仍为未知。
+- 证据保留记录、观测和可知时点、核实状态及同范围修订和依赖引用。缺失或未知的证据时点省略。每次导出重新生成匿名 `ref` 和 `links`。账户、操作者和系统仅保留匿名引用。
+- Watch 保留状态、能力状态、到期时间、修订和触发代次。当前结构的行情 Watch 持久状态通过匿名 Watch 引用关联，包含最近检查时隙、已记录的最近触发来源时点，以及基准是否存储。行情采样凭据的同 Session Watch 引用也可用于关联。旧版注册字段中的采样基准和时点保持原样留在备份中。已存基准仅表明库中有值，行情新鲜度或完整采样历史须另行验证。
+- 仅投影选中 Session 所有的记录、该 Session 批准的系统版本，以及归属该 Session 的 Order 和 Fill。General、其他 Session、未归属记录及指向它们的引用均省略。输出只含白名单字段和枚举、匿名引用及结构化数值。正文、模型输入输出、自由文本、实际身份、账户明细、凭据、原始请求与回执、财务数值和配置均排除。重放和恢复能力须通过完整备份演练另行验证。
+
+## 发布、故障与留存
+
+Trace 和回执分别以 `0600` 原子发布。已有文件、符号链接或对应的 SQLite sidecar 路径会阻止发布。请求回执时，命令先检查回执目标。Trace 处理结束后才发布回执。两个文件各自使用无覆盖硬链接发布，进程中断或回执发布失败时，Trace 可能已生成。收到 `receipt_publication_failed` 时，检查两个目标及其摘要。重试使用新路径。文件发布前会同步文件内容，目录项的断电耐久性仍待目标环境验证。
+
+正常结束会清理暂存文件。强制停止或清理失败时，输出目录可能残留 `.hrafn-trace-*`，其中的 `snapshot.sqlite` 是完整备份副本。回执目录可能残留 `.hrafn-trace-receipt-*`，其中只暂存回执。确认进程已退出，再按对应数据的访问和留存要求处理。命令不自动轮换或删除已发布文件和授权清单。按批准的期限保管并清理它们。摘要的时间、状态和计数仍可能透露业务活动。
+
+本机离线合成验证覆盖 AC-19 和 Q-12 中的授权拒绝、投影、缺项和发布行为。目标 Linux 文件系统、在线身份鉴别、真实业务数据与断电恢复仍待对应环境验证。重跑入口见 [Trace 导出用例](../tests/recovery/trace-export.test.ts)。
