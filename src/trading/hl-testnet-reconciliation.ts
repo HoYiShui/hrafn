@@ -68,12 +68,14 @@ const stored_order = z.object({ id: z.uuid(), attempt_id: z.uuid().nullable(), o
   attribution_source: z.string(), revision: z.int(), exchange_order_id: z.string(), status: z.string(), parent_order_id: z.uuid().nullable(),
   filled_quantity: z.string().nullable(), price: z.string().nullable(), quantity: z.string().nullable(), exchange_updated_at: z.int().nullable(),
   role: z.string().nullable(), cloid: z.string().nullable() });
+const protection_trigger = z.object({ original_created_at_ms: history_time.nullable() });
 const observed_order = stored_order.extend({ quantity: z.string(), exchange_updated_at: z.int(), observed_at: z.int(),
-  created_at: z.int(), native_status: native_order_status, snapshot_filled_quantity: z.string().nullable() });
+  created_at: z.int(), native_status: native_order_status, snapshot_filled_quantity: z.string().nullable(),
+  protection_trigger: z.string().nullable().transform(value => value === null ? undefined : protection_trigger.parse(JSON.parse(value))) });
 const order_columns = `o.id,o.attempt_id,o.origin_session_id,o.attribution_source,o.revision,o.exchange_order_id,o.status,o.parent_order_id,
   o.filled_quantity,o.price,o.quantity,o.exchange_updated_at,o.native_relationship_json->>'role' role,o.native_relationship_json->>'cloid' cloid,
   r.observed_at,r.content_json->>'$.fact.created_at_ms' created_at,r.content_json->>'$.fact.native_status' native_status,
-  r.content_json->>'$.fact.filled_quantity' snapshot_filled_quantity`;
+  r.content_json->>'$.fact.filled_quantity' snapshot_filled_quantity,r.content_json->>'$.protection_trigger' protection_trigger`;
 const terminal_order = new Set(["filled", "cancelled", "rejected", "expired"]);
 type ObservedOrder = z.infer<typeof observed_order>;
 class TestnetEvidenceConflict extends Error {
@@ -127,11 +129,20 @@ function record_testnet_order(db: DatabaseSync, row: Row, request: TestnetReques
   observation: Extract<OrderObservation, { source: "rest_order_status" }>, observed_at: number, now: number, delivery: TestnetNoticeDelivery) {
   const { fact, details } = observation;
   const is_cancel = request.operation_key === "cancel";
+  const is_protection = !is_cancel && identity.role !== "parent";
+  const protection = is_protection ? details.protection_order : undefined;
+  const expected_type = identity.role === "take_profit" ? "Take Profit Limit" : "Stop Limit";
+  const triggered = protection?.kind === "triggered";
   const min_time = is_cancel ? 0 : row.sent_at - 2000;
   if (fact.created_at_ms < min_time || fact.client_order_id !== identity.cloid || fact.market !== request.market
     || fact.side !== identity.side || fact.quantity !== identity.quantity || fact.price !== identity.price || details.reduce_only !== identity.reduce_only
-    || details.is_trigger !== !!identity.trigger_price || (identity.trigger_price && details.trigger_price !== identity.trigger_price)
     || details.position_tpsl || (is_cancel && request.target.oid !== fact.exchange_order_id)) throw new TestnetEvidenceConflict();
+  if (is_protection && (!protection || protection.kind === "unsupported"
+    || (protection.order_type !== undefined && protection.order_type !== expected_type))) throw new TestnetEvidenceConflict();
+  if (triggered ? fact.native_status !== "triggered" && fact.native_status !== "filled"
+    : details.is_trigger !== !!identity.trigger_price || (identity.trigger_price && details.trigger_price !== identity.trigger_price)) {
+    throw new TestnetEvidenceConflict();
+  }
   const by_oid = db.prepare(`SELECT ${order_columns} FROM orders o JOIN context_records r ON r.id=o.last_observation_id
     WHERE o.account_id=? AND o.exchange_namespace='perp' AND o.exchange_order_id=?`).get(row.account_ref, fact.exchange_order_id);
   const by_identity = is_cancel ? [] : db.prepare(`SELECT id FROM orders
@@ -144,8 +155,18 @@ function record_testnet_order(db: DatabaseSync, row: Row, request: TestnetReques
     throw new TestnetEvidenceConflict();
   }
   const prior = by_oid ? observed_order.parse(by_oid) : undefined;
+  const prior_trigger = prior?.protection_trigger;
+  const activates = triggered && !prior_trigger;
+  if (activates && prior && (terminal_order.has(prior.status) || fact.created_at_ms < prior.exchange_updated_at
+    || (prior.filled_quantity !== null && prior.filled_quantity !== "0"))) throw new TestnetEvidenceConflict();
+  if (is_protection && prior && prior_trigger && !triggered) {
+    // A delayed original snapshot may describe the trigger millisecond itself.
+    if ((fact.status === "open" || fact.native_status === "triggered") && fact.exchange_updated_at <= prior.created_at
+      && (prior_trigger.original_created_at_ms === null || fact.created_at_ms === prior_trigger.original_created_at_ms)) return;
+    throw new TestnetEvidenceConflict();
+  }
   if (prior) {
-    if (prior.created_at !== fact.created_at_ms
+    if ((!activates && prior.created_at !== fact.created_at_ms)
       || (fact.status === "rejected" && prior.filled_quantity !== null && prior.filled_quantity !== "0")
       || (prior.status === "rejected" && fact.filled_quantity !== null && fact.filled_quantity !== "0")) {
       throw new TestnetEvidenceConflict();
@@ -167,11 +188,13 @@ function record_testnet_order(db: DatabaseSync, row: Row, request: TestnetReques
       if (same_time && !terminal_order.has(fact.status)) return;
       throw new TestnetEvidenceConflict();
     }
-    if (same_time && prior.native_status === fact.native_status && prior.status === fact.status
+    if (!activates && same_time && prior.native_status === fact.native_status && prior.status === fact.status
       && (fact.filled_quantity === null || fact.filled_quantity === prior.filled_quantity)) return;
   }
 
-  const ref = record_testnet_evidence(db, row, "observation", "rest_order_status", observation, now, observed_at);
+  const trigger = activates ? { original_created_at_ms: prior?.created_at ?? null } : prior_trigger;
+  const ref = record_testnet_evidence(db, row, "observation", "rest_order_status",
+    { ...observation, protection_trigger: trigger }, now, observed_at);
   if (prior) require_testnet_update(db.prepare(`UPDATE orders SET status=?,filled_quantity=coalesce(?,filled_quantity),last_observation_id=?,
     exchange_updated_at=?,revision=revision+1 WHERE id=? AND revision=?`)
     .run(fact.status, fact.filled_quantity, ref, fact.exchange_updated_at, prior.id, prior.revision));

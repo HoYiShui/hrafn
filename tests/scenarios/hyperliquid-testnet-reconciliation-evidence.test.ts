@@ -51,6 +51,8 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
   const scope = testnet_scope.parse({ account_id: account_ref, external_account_id: account_address, exchange: "hyperliquid", network: "testnet" });
   const market = "BTC";
   const parent = testnet_order_identity.parse({ role: "parent", cloid, quantity: "1", price: "100", side, reduce_only: false });
+  const take_profit = side === "buy" ? child : { ...child, side: "buy" as const, price: stop_loss.price, trigger_price: stop_loss.trigger_price };
+  const stop = side === "buy" ? stop_loss : { ...stop_loss, side: "buy" as const, price: child.price, trigger_price: child.trigger_price };
   const grant = testnet_grant.parse({ grant_ref: randomUUID(), account_ref, account_address, signer_address: `0x${"56".repeat(20)}`,
     read_revision: 1, starts_at_ms: now - 1000, expires_at_ms: now + 60_000, market,
     max_order_usdc: "200", max_total_usdc: "400", max_actions: 4, allow_cancel: false });
@@ -110,7 +112,7 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
         client_order_id: cancel ? `0x${"78".repeat(16)}` : cloid, signer_address: `0x${"56".repeat(20)}`,
         grant: { grant_ref: randomUUID(), fingerprint: "0".repeat(64) }, read_revision: 1, nonce: at, expires_at_ms: now,
         notional_usdc: "100", action_hash: "0".repeat(64), ...(cancel ? { target: { order_ref: operation.target_ref, oid: "42", identity: parent } }
-          : { orders: [parent, ...(grouped ? [child] : []), ...(grouped === "both" ? [stop_loss] : [])] }) });
+          : { orders: [parent, ...(grouped ? [take_profit] : []), ...(grouped === "both" ? [stop] : [])] }) });
       db.prepare(`INSERT INTO order_attempts (id,item_id,account_id,session_id,binding_id,client_order_id,operation_key,request_json,
         calculation_record_id,receipt_record_id,status,schema_version,created_at,sent_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?,?)`)
         .run(attempt_ref, item_ref, account_ref, session_ref, binding_ref, request.client_order_id, request.operation_key,
@@ -194,8 +196,12 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
           open_orders: 0, signer_address: grant.signer_address, signer_valid_until: grant.expires_at_ms } });
     });
   }
-  return { get db() { return db; }, place, parent, order, order_for_tests, fill_for_tests, cancel_for_tests, restart_for_tests,
+  return { get db() { return db; }, place, parent, take_profit, stop, order, order_for_tests, fill_for_tests, cancel_for_tests, restart_for_tests,
     approve_next_place_for_tests, register_place_for_tests, sent_at, cancel_at, access, scope, session_ref };
+}
+
+function triggered_limit_for_tests(at: number, order_type: "Take Profit Limit" | "Stop Limit" = "Take Profit Limit") {
+  return { timestamp: at, orderType: order_type, isTrigger: false, triggerPx: "0", triggerCondition: "Triggered", tif: "Gtc" };
 }
 
 test("Testnet reconciles a filled take profit and its sibling cancellation on the original OIDs", async t => {
@@ -210,9 +216,7 @@ test("Testnet reconciles a filled take profit and its sibling cancellation on th
     f.order_for_tests("open", "1", opened_at, { ...take_profit, native: { orderType: "Take Profit Limit" } }),
     f.order_for_tests("open", "1", opened_at, sibling)], [parent_fill]).state, "succeeded");
 
-  const filled = f.order_for_tests("filled", "0", triggered_at, { ...take_profit, native: {
-    timestamp: triggered_at, orderType: "Take Profit Limit", isTrigger: false, triggerPx: "0", triggerCondition: "Triggered", tif: "Gtc",
-  } });
+  const filled = f.order_for_tests("filled", "0", triggered_at, { ...take_profit, native: triggered_limit_for_tests(triggered_at) });
   const canceled = f.order_for_tests("siblingFilledCanceled", "0", triggered_at, sibling);
   const child_fill = { ...f.fill_for_tests(triggered_at, "1", "120", 2), oid: 43, side: "A" };
   for (let i = 0; i < 2; i++) {
@@ -223,9 +227,179 @@ test("Testnet reconciles a filled take profit and its sibling cancellation on th
     ] });
   }
   assert.deepEqual(f.db.prepare(`SELECT o.exchange_order_id oid,count(*) n FROM fills f JOIN orders o ON o.id=f.order_id
-    GROUP BY oid ORDER BY oid`).all().map(row => [row.oid, row.n]), [["42", 1], ["43", 1]]);
-  assert.equal(f.db.prepare("SELECT filled_quantity FROM orders WHERE exchange_order_id='44'").get()?.filled_quantity, "0");
+    GROUP BY o.exchange_order_id ORDER BY o.exchange_order_id`).all().map(row => [row.oid, row.n]), [["42", 1], ["43", 1]]);
+  assert.equal(f.db.prepare(`SELECT r.content_json->>'$.fact.filled_quantity' total FROM orders o
+    JOIN context_records r ON r.id=o.last_observation_id WHERE o.exchange_order_id='44'`).get()?.total, null);
   assert.deepEqual(f.place.notices_for_tests(), ["fill", "fill"]);
+});
+
+for (const { side, role, middle } of [
+  { side: "buy", role: "take_profit", middle: "triggered" },
+  { side: "buy", role: "stop_loss", middle: "original" },
+  { side: "sell", role: "take_profit", middle: "first filled" },
+  { side: "sell", role: "stop_loss", middle: "skipped" },
+] as const) {
+  test(`Testnet restores ${side} ${role} across ${middle} and late snapshots`, async t => {
+    const f = await create_fixture_for_tests(t, { side, grouped: "both" });
+    const at = f.sent_at + 20;
+    const is_tp = role === "take_profit";
+    const identity = is_tp ? f.take_profit : f.stop;
+    const oid = is_tp ? 43 : 44;
+    const order_type = is_tp ? "Take Profit Limit" : "Stop Limit";
+    const sibling = f.order_for_tests("siblingFilledCanceled", "0", at, { oid: is_tp ? 44 : 43,
+      identity: is_tp ? f.stop : f.take_profit, native: { orderType: is_tp ? "Stop Limit" : "Take Profit Limit" } });
+    const parent = f.order_for_tests("filled", "0", at - 10);
+    const parent_fill = f.fill_for_tests(at - 10, "1");
+    const original = f.order_for_tests("open", "1", at - 10, { identity, oid, native: { orderType: order_type } });
+    const late = f.order_for_tests("open", "1", at, { identity, oid, native: { orderType: order_type } });
+    const triggered = f.order_for_tests("triggered", "1", at, { identity, oid, native: triggered_limit_for_tests(at, order_type) });
+    const filled = f.order_for_tests("filled", "0", at, { identity, oid, native: triggered_limit_for_tests(at, order_type) });
+    const fill = { ...f.fill_for_tests(at, "1", identity.price, 2), oid, side: side === "buy" ? "A" : "B" };
+    if (middle !== "first filled") {
+      assert.equal(f.place.run([parent, original], [parent_fill]).state, "succeeded");
+      if (middle === "triggered" || middle === "original") {
+        const intermediate = middle === "triggered" ? triggered
+          : f.order_for_tests("triggered", "1", at, { identity, oid, native: { orderType: order_type } });
+        const round = f.place.run([intermediate, sibling], null);
+        assert.equal(round.orders[is_tp ? 1 : 2]?.status, "unknown");
+        assert.equal(round.history_complete, false);
+      }
+    } else {
+      // The fill page can arrive before the first status for this cloid.
+      assert.equal(f.place.run([parent], [parent_fill, fill]).state, "succeeded");
+      assert.deepEqual(f.place.notices_for_tests(), ["fill"]);
+    }
+    await f.restart_for_tests();
+    const summary = f.place.run([filled, sibling], [parent_fill, fill]);
+    assert.equal(summary.state, "succeeded");
+    assert.equal(summary.protection, "unknown");
+    assert.equal(summary.history_complete, false);
+    assert.deepEqual(summary.orders[is_tp ? 1 : 2], { status: "filled", verified_fill_quantity: "1" });
+    const saved_order = () => f.db.prepare("SELECT status,revision,last_observation_id FROM orders WHERE exchange_order_id=?").get(String(oid));
+    const saved = saved_order();
+    await f.restart_for_tests();
+    for (const snapshot of [original, late, triggered, filled]) {
+      assert.deepEqual(f.place.run([snapshot, sibling], [parent_fill, fill]), summary);
+      assert.deepEqual(saved_order(), saved);
+    }
+    assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 2);
+    assert.equal(f.place.state()?.manual_review_requested_at, null);
+    assert.deepEqual(f.place.notices_for_tests(), ["fill", "fill"]);
+  });
+}
+
+for (const [name, change] of Object.entries({
+  "wrong role type": { orderType: "Stop Limit" },
+  "market order type": { orderType: "Take Profit Market" },
+  "missing order type": { orderType: undefined },
+  "non-string order type": { orderType: 1 },
+  "missing trigger condition": { triggerCondition: undefined },
+  "wrong trigger condition": { triggerCondition: true },
+  "missing TIF": { tif: undefined },
+  "wrong TIF": { tif: "Ioc" },
+  "nested order": { children: [{ oid: 45 }] },
+  "nonzero trigger price": { triggerPx: "120" },
+  "position TP/SL": { isPositionTpsl: true },
+  "missing reduce-only behavior": { reduceOnly: false },
+  "changed limit": { limitPx: "121" },
+  "changed quantity": { origSz: "2" },
+  "changed side": { side: "B" },
+})) {
+  test(`Testnet rejects a triggered protection snapshot with ${name}`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: true });
+    const at = f.sent_at + 20;
+    const parent = f.order_for_tests("filled", "0", at - 10);
+    const original = f.order_for_tests("open", "1", at - 10, { identity: child, oid: 43 });
+    f.place.run([parent, original], [f.fill_for_tests(at - 10, "1")]);
+    const opts = { identity: child, oid: 43 };
+    const native = triggered_limit_for_tests(at);
+    const invalid = f.order_for_tests("filled", "0", at, { ...opts, native: { ...native, ...change } });
+    const fill = { ...f.fill_for_tests(at, "1", "120", 2), oid: 43, side: "A" };
+    assert.equal(f.place.run([invalid], [fill]).state, "conflict");
+    await f.restart_for_tests();
+    const valid = f.order_for_tests("filled", "0", at, { ...opts, native });
+    assert.equal(f.place.run([valid], [fill]).state, "conflict");
+    assert.equal(f.db.prepare("SELECT status FROM orders WHERE exchange_order_id='43'").get()?.status, "open");
+    assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 1);
+    assert.deepEqual(f.place.notices_for_tests(), ["fill", "manual_review"]);
+  });
+}
+
+for (const scenario of ["second timestamp", "newer original", "different original timestamp", "terminal original", "late pre-trigger fill"] as const) {
+  test(`Testnet rejects ${scenario} after restarting with a triggered protection`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: "both" });
+    const at = f.sent_at + 20;
+    const opts = { identity: child, oid: 43 };
+    const parent = f.order_for_tests("filled", "0", at - 10);
+    const original = f.order_for_tests("open", "1", at - 10, opts);
+    const activated = f.order_for_tests("triggered", "1", at, { ...opts, native: triggered_limit_for_tests(at) });
+    const parent_fill = f.fill_for_tests(at - 10, "1");
+    f.place.run([parent, original], [parent_fill]);
+    f.place.run([activated], null);
+    await f.restart_for_tests();
+
+    const child_fill = { ...f.fill_for_tests(at, "1", "120", 2), oid: 43, side: "A" };
+    const filled = f.order_for_tests("filled", "0", at, { ...opts, native: triggered_limit_for_tests(at) });
+    const invalid = {
+      "second timestamp": f.order_for_tests("filled", "0", at + 1, { ...opts, native: triggered_limit_for_tests(at + 1) }),
+      "newer original": f.order_for_tests("open", "1", at + 1, opts),
+      "different original timestamp": f.order_for_tests("open", "1", at - 1, { ...opts, native: { timestamp: f.sent_at + 1 } }),
+      "terminal original": f.order_for_tests("siblingFilledCanceled", "0", at - 1, opts),
+      "late pre-trigger fill": filled,
+    }[scenario];
+    const evidence = scenario === "late pre-trigger fill" ? [{ ...child_fill, time: at - 1 }] : [];
+    assert.equal(f.place.run([invalid], evidence).state, "conflict");
+    assert.equal(f.db.prepare("SELECT status FROM orders WHERE exchange_order_id='43'").get()?.status, "unknown");
+    assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 1);
+    assert.deepEqual(f.place.notices_for_tests(), ["fill", "manual_review"]);
+  });
+}
+
+for (const scenario of ["terminal before activation", "activation before original snapshot", "OID reassignment",
+  "unsupported triggered status", "previously recorded pre-trigger fill", "parent timestamp", "cancel timestamp"] as const) {
+  test(`Testnet rejects ${scenario} at the protection transition`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: "both" });
+    const at = f.sent_at + 20;
+    const opts = { identity: child, oid: 43 };
+    const original = f.order_for_tests(scenario === "terminal before activation" ? "siblingFilledCanceled" : "open", "1", at - 1, opts);
+    const parent = f.order_for_tests("open", "0.7", f.sent_at + 10);
+    const parent_fill = f.fill_for_tests(f.sent_at + 10, "0.3");
+    const prior_fills = scenario === "previously recorded pre-trigger fill"
+      ? [parent_fill, { ...f.fill_for_tests(at - 1, "0.25", "120", 2), oid: 43, side: "A" }] : [parent_fill];
+    assert.equal(f.place.run([parent, original], prior_fills).state, "succeeded");
+    const activated_at = scenario === "activation before original snapshot" ? at - 2 : at;
+    const native = triggered_limit_for_tests(activated_at);
+    const invalid = scenario === "unsupported triggered status"
+      ? f.order_for_tests("open", "1", at, { ...opts, native })
+      : f.order_for_tests("filled", "0", at, { ...opts, oid: scenario === "OID reassignment" ? 45 : 43, native });
+    if (scenario === "cancel timestamp") {
+      const cancel = f.cancel_for_tests();
+      assert.equal(cancel.run([f.order_for_tests("canceled", "0", f.cancel_at + 1, { native: { timestamp: at } })]).state, "conflict");
+    } else if (scenario === "parent timestamp") {
+      assert.equal(f.place.run([f.order_for_tests("filled", "0", at, { native: { timestamp: at } })]).state, "conflict");
+    } else {
+      assert.equal(f.place.run([invalid]).state, "conflict");
+    }
+    assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, prior_fills.length);
+  });
+}
+
+test("Testnet can record a late sibling fill without claiming a final canceled total", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: "both" });
+  const at = f.sent_at + 20;
+  const canceled = f.order_for_tests("siblingFilledCanceled", "0", at, { identity: stop_loss, oid: 44, native: { orderType: "Stop Limit" } });
+  const profit = f.order_for_tests("filled", "0", at, { identity: child, oid: 43, native: triggered_limit_for_tests(at) });
+  const parent_fill = f.fill_for_tests(at - 10, "1");
+  const profit_fill = { ...f.fill_for_tests(at, "1", "120", 2), oid: 43, side: "A" };
+  f.place.run([f.order_for_tests("filled", "0", at - 10), profit, canceled], [parent_fill, profit_fill]);
+  await f.restart_for_tests();
+  const sibling_fill = { ...f.fill_for_tests(at, "0.1", "80", 3), oid: 44, side: "A" };
+  const summary = f.place.run([canceled], [sibling_fill]);
+  assert.equal(summary.state, "succeeded");
+  assert.deepEqual(summary.orders[2], { status: "cancelled", verified_fill_quantity: "0.1" });
+  assert.equal(summary.history_complete, false);
+  assert.equal(summary.protection, "unknown");
+  assert.deepEqual(f.place.notices_for_tests(), ["fill", "fill", "fill"]);
 });
 
 test("Testnet checks a fill from an earlier page against a late rejection after restart", async t => {
