@@ -399,6 +399,138 @@ for (const offset of [-1, 0]) {
   });
 }
 
+for (const sequence of ["filled before trigger", "two trigger times"] as const) {
+  test(`Testnet keeps the latest original trigger bound after ${sequence} and restart`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: true });
+    const at = f.sent_at + 20;
+    const original = { identity: child, oid: 43, native: { orderType: "Take Profit Limit" } };
+    const parent_fill = f.fill_for_tests(at - 15, "1");
+    f.place.run([f.order_for_tests("filled", "0", at - 15)], [parent_fill]);
+    const filled_first = sequence === "filled before trigger";
+    f.place.run([filled_first ? f.order_for_tests("filled", "0", at + 10, original)
+      : f.order_for_tests("triggered", "1", at - 10, original)], null);
+    const saved_order = () => f.db.prepare("SELECT * FROM orders WHERE exchange_order_id='43'").get();
+    const before_trigger = saved_order();
+    const trigger = f.order_for_tests("triggered", "1", at, original);
+    f.place.run([trigger], null);
+    if (filled_first) assert.deepEqual(saved_order(), before_trigger);
+    const saved = saved_order();
+    await f.restart_for_tests();
+    const fill_at = filled_first ? at - 1 : at - 5;
+    const fill = { ...f.fill_for_tests(fill_at, "1", "120", 2), oid: 43, side: "A" };
+    const result = f.place.run([], [fill]);
+    assert.equal(result.state, "conflict");
+    assert.equal(result.history_complete, false);
+    assert.deepEqual(saved_order(), saved);
+    assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 1);
+    assert.deepEqual(f.place.notices_for_tests(), ["fill", "manual_review"]);
+  });
+}
+
+test("Testnet archives an early child fill when its open zero-fill parent is later rejected", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: true });
+  const at = f.sent_at + 20;
+  const filled = f.order_for_tests("filled", "0", at, { identity: child, oid: 43, native: triggered_limit_for_tests(at) });
+  const fill = { ...f.fill_for_tests(at, "1", "120", 2), oid: 43, side: "A" };
+  const initial = f.place.run([f.order_for_tests("open", "1", at - 10), filled], [fill]);
+  assert.deepEqual(initial.orders[1], { status: "filled", verified_fill_quantity: "0" });
+  assert.equal(initial.history_complete, false);
+  assert.deepEqual(f.place.notices_for_tests(), []);
+  await f.restart_for_tests();
+  const rejected = f.place.run([f.order_for_tests("rejected", "1", at + 10)], null);
+  assert.equal(rejected.state, "conflict");
+  assert.equal(rejected.history_complete, false);
+  assert.equal(f.order()?.status, "open");
+  assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+  assert.equal(f.db.prepare(`SELECT content_json->>'$.fills[0].fact.executed_at' at FROM context_records
+    WHERE source='hyperliquid:testnet:fill_conflict'`).get()?.at, at);
+  assert.deepEqual(f.place.notices_for_tests(), ["manual_review"]);
+});
+
+test("Testnet retains attributed child executions past the pending buffer limit", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: true, age_ms: day_ms + 5000 });
+  const at = f.sent_at + 20;
+  const child_fill = (time: number, tid: number) => ({ ...f.fill_for_tests(time, "0.0004", "120", tid), oid: 43, side: "A" });
+  const original = f.order_for_tests("open", "1", at, { identity: child, oid: 43 });
+  f.place.run([f.order_for_tests("open", "1", at), original], Array.from({ length: 1999 }, (_, tid) => child_fill(at, tid)));
+  f.place.run([], [child_fill(at + day_ms, 1999), child_fill(at + day_ms, 2000)]);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+  assert.deepEqual(f.place.notices_for_tests(), []);
+  await f.restart_for_tests();
+  const rejected = f.place.run([f.order_for_tests("rejected", "1", at + day_ms + 1)], null);
+  assert.equal(rejected.state, "conflict");
+  assert.equal(f.db.prepare(`SELECT json_array_length(content_json,'$.fills') n FROM context_records
+    WHERE source='hyperliquid:testnet:fill_conflict'`).get()?.n, 2001);
+  assert.deepEqual(f.place.notices_for_tests(), ["manual_review"]);
+});
+
+test("Testnet waits for enough parent executions by each child execution time across restart", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: true });
+  const at = f.sent_at + 20;
+  const parent = f.order_for_tests("filled", "0", at + 10);
+  const filled = f.order_for_tests("filled", "0", at + 1, { identity: child, oid: 43, native: triggered_limit_for_tests(at) });
+  const child_fills = ["0.25", "0.75"].map((quantity, index) => ({
+    ...f.fill_for_tests(at + index, quantity, "120", 3 + index), oid: 43, side: "A",
+  }));
+  const late_parent = f.fill_for_tests(at + 10, "0.5", "100", 2);
+  const early_parent = f.fill_for_tests(at, "0.25");
+  const initial = f.place.run([parent, filled], [late_parent, ...child_fills]);
+  assert.deepEqual(initial.orders.map(order => order.verified_fill_quantity), ["0.5", "0"]);
+  await f.restart_for_tests();
+  const partial = f.place.run([], [early_parent]);
+  assert.deepEqual(partial.orders.map(order => order.verified_fill_quantity), ["0.75", "0.25"]);
+  assert.equal(partial.history_complete, false);
+  await f.restart_for_tests();
+  const still_pending = f.place.run([], [f.fill_for_tests(at, "0.25", "100", 5)]);
+  assert.deepEqual(still_pending.orders.map(order => order.verified_fill_quantity), ["1", "0.25"]);
+  assert.equal(still_pending.history_complete, false);
+  assert.equal(f.place.job(), "queued");
+  assert.equal(f.db.prepare(`SELECT error_json->>'$.pending_fills[0].fact.quantity' quantity FROM jobs
+    WHERE kind='reconcile_order'`).get()?.quantity, "0.75");
+  assert.deepEqual(f.place.notices_for_tests(), ["fill", "fill", "fill", "fill"]);
+});
+
+test("Testnet detects an original trigger arriving in the same millisecond as a saved rejection with a rejected parent", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: true });
+  const at = f.sent_at + 20;
+  const original = { identity: child, oid: 43, native: { orderType: "Take Profit Limit" } };
+  const reject = f.place.run([f.order_for_tests("rejected", "1", at), f.order_for_tests("rejected", "1", at, original)], null);
+  assert.equal(reject.state, "failed");
+  const saved = f.db.prepare("SELECT * FROM orders").all();
+  await f.restart_for_tests();
+  const result = f.place.run([f.order_for_tests("triggered", "1", at, original)]);
+  assert.equal(result.state, "conflict");
+  assert.equal(result.history_complete, false);
+  assert.equal(f.place.job(), "queued");
+  assert.deepEqual(f.db.prepare("SELECT * FROM orders").all(), saved);
+  assert.deepEqual(f.place.notices_for_tests(), ["manual_review"]);
+  await f.restart_for_tests();
+  assert.equal(f.place.run([]).state, "conflict");
+  assert.equal(f.db.prepare(`SELECT content_json->>'$.fact.exchange_updated_at' at FROM context_records
+    WHERE source='hyperliquid:testnet:protection_original'`).get()?.at, at);
+});
+
+for (const evidence of ["activated shape", "original trigger", "execution"] as const) {
+  test(`Testnet freezes a child's ${evidence} before its parent's creation`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: true });
+    const at = f.sent_at + 20;
+    const original = { identity: child, oid: 43 };
+    const activated = evidence === "activated shape"
+      ? f.order_for_tests("filled", "0", at - 1, { ...original, native: triggered_limit_for_tests(at - 1) })
+      : evidence === "original trigger" ? f.order_for_tests("triggered", "1", at - 1, original)
+        : f.order_for_tests("filled", "0", at + 1, original);
+    assert.equal(f.place.run([activated], null).state, "unknown");
+    await f.restart_for_tests();
+    const parent = f.order_for_tests("filled", "0", at, { native: { timestamp: at } });
+    const early_fill = { ...f.fill_for_tests(at - 1, "1", "120", 2), oid: 43, side: "A" };
+    const result = f.place.run([parent], [f.fill_for_tests(at, "1"), ...(evidence === "execution" ? [early_fill] : [])]);
+    assert.equal(result.state, "conflict");
+    assert.equal(result.history_complete, false);
+    assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+    assert.deepEqual(f.place.notices_for_tests(), ["manual_review"]);
+  });
+}
+
 for (const [name, change] of Object.entries({
   "wrong role type": { orderType: "Stop Limit" },
   "market order type": { orderType: "Take Profit Market" },
@@ -1190,6 +1322,24 @@ for (const echoed of [false, true]) {
     assert.deepEqual(f.place.notices_for_tests().sort(), ["fill", "protection_failed"]);
   });
 }
+
+test("Testnet reports a verified child rejection after restart while the parent lookup keeps timing out", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: "both" });
+  const at = f.sent_at + 20;
+  const rejected = f.order_for_tests("rejected", "1", at, { identity: child, oid: 43 });
+  f.place.record_receipt_for_tests([build_report_for_tests(f.parent, "42"), build_report_for_tests(stop_loss, "44")]);
+  assert.equal(f.place.run([rejected], null).protection, "unknown");
+  assert.deepEqual(f.place.notices_for_tests(), []);
+  await f.restart_for_tests();
+  const covered = f.place.run([]);
+  assert.equal(covered.state, "unknown");
+  assert.equal(covered.protection, "insufficient");
+  assert.equal(covered.history_complete, false);
+  assert.equal(f.place.job(), "queued");
+  assert.deepEqual(f.place.notices_for_tests(), ["protection_failed"]);
+  assert.equal(f.place.run([]).protection, "insufficient");
+  assert.deepEqual(f.place.notices_for_tests(), ["protection_failed", "manual_review"]);
+});
 
 test("Testnet OID ownership reports a saved rejection once a distinct parent OID is verified", async t => {
   const { db, ...f } = await create_fixture_for_tests(t, { grouped: true });
