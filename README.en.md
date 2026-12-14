@@ -8,7 +8,7 @@ Hrafn is a personal AI assistant for discretionary trading. In a Telegram topic,
 
 **Order submission is off by default.** General and session topics can read public Hyperliquid mainnet data. [Testnet execution](docs/HL_TESTNET.md) requires explicit configuration and a time-limited grant. To approve individual items, use the buttons on the original proposal or an [authenticated HTTP request](docs/ORDER_PROPOSALS.md#在本机读取和选择). Text replies cannot approve Testnet orders.
 
-Testnet orders have only been tested with synthetic data. Mainnet order submission is disabled. The public order book recovered automatically in one disconnect drill. Long-term stability and clean shutdown remain unverified. Backpack orders are covered by offline replays. [See the acceptance results](docs/BACKEND_ACCEPTANCE.md#个人内测验收).
+On Hyperliquid Testnet, we placed and cancelled a resting order, opened a position and reduced it to zero. An earlier version missed a take-profit fill. In five runs after the fix, four positions closed on a stop-loss and one on a take-profit. Hrafn recorded all ten fills and delivered ten notifications to the original topic. We still need to verify protection sizing after partial fills and alerts when the exchange rejects a child order. Mainnet order submission is disabled. The public order book recovered automatically after disconnects. Long-term stability and clean shutdown remain unverified. Backpack orders are covered by offline replays. [See the acceptance results](docs/BACKEND_ACCEPTANCE.md#个人内测验收).
 
 ## What it does
 
@@ -47,6 +47,8 @@ flowchart TD
   Core <-->|ToolRuntime| Agent["agent · Conversations"]
   Core <--> DB[("SQLite · Sessions, reminders and fills")]
   Core -->|Approved simulation| Simulator["Local exchange simulator"]
+  Core -->|Time-limited grant and per-item approval| Testnet["Hyperliquid Testnet"]
+  Testnet -->|Read-only data| Reconciler
   Agent <-->|Messages| Model["Language model"]
   Agent <-->|Checkpoints| DB
   DB <-->|Checks and results| Reconciler["reconciler · Order checks"]
@@ -55,7 +57,7 @@ flowchart TD
   classDef edgeNode fill:#FFF1D6,stroke:#B97727,color:#432E17
   classDef role fill:#142E40,stroke:#528D9A,color:#FFFFFF
   classDef state fill:#D8F2EB,stroke:#358679,color:#133E3A
-  class Clients,Model,Simulator edgeNode
+  class Clients,Model,Simulator,Testnet edgeNode
   class Core,Agent,Reconciler role
   class DB state
 ```
