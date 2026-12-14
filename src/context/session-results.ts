@@ -2,8 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { order_confirmation, order_receipt } from "../contracts/order-proposals.js";
-import { build_memory_failure_notice, get_committed_order_context_status, get_input_memory_failure, get_readable_record,
-  is_session_context_result_current } from "./conversation.js";
+import { build_memory_failure_notice, get_committed_order_context, get_readable_record, is_session_context_result_current } from "./conversation.js";
 import { get_current_fact_attribution_receipt } from "../trading/fact-attribution.js";
 import { list_current_order_choices } from "../trading/order-proposals.js";
 import { list_input_watch_registrations } from "./session-search.js";
@@ -14,8 +13,21 @@ const legacy_order_reply = z.object({ session_ref: z.uuid(), view_ref: z.uuid().
 
 const legacy_choices = z.union([order_confirmation.shape.args,
   z.strictObject({ choices: z.array(order_confirmation.shape.args).min(1).max(24) })]);
-const legacy_decision_receipt = z.union([order_receipt.strip(), z.object({ choices: z.array(order_receipt).min(1).max(24) })]);
-const decision_member = z.object({ item_ref: z.uuid(), ordinal: z.int().positive() });
+const refusal_reasons = {
+  pending_text: "仍有待处理的文本或反馈",
+  stale_view: "原展示已替换",
+  invalid_selection: "所选项不符合确认要求",
+  binding_or_basis_changed: "执行模式或订单依据已变化",
+  needs_new_item: "原批准已取消，须生成替换项",
+  already_decided: "所选项已处理或已进入发送流程",
+} as const;
+const refused_receipt = z.strictObject({ state: z.literal("refused"),
+  reason: z.custom<keyof typeof refusal_reasons>(value => typeof value === "string" && Object.hasOwn(refusal_reasons, value)),
+  text: z.string(), decision_ref: z.uuid(), pending_input_ref: z.uuid().optional() });
+const decision_receipt = z.union([order_receipt, refused_receipt]);
+const legacy_decision_receipt = z.union([order_receipt.strip(), refused_receipt.strip(),
+  z.object({ choices: z.array(decision_receipt).min(1).max(24) })]);
+const decision_member = z.object({ item_ref: z.uuid(), ordinal: z.int().positive(), proposal_ref: z.uuid(), result_json: z.string() });
 const decision_state = { approve: "approved", reject: "rejected", defer: "deferred" } as const;
 const decision_text = { approve: "已批准", reject: "已拒绝", defer: "已暂缓" } as const;
 
@@ -29,32 +41,38 @@ function list_legacy_order_decision_results(db: DatabaseSync, session_ref: strin
   if (grouped !== ("choices" in receipt.data) || selections.length !== results.length
     || new Set(results.map(result => result.decision_ref)).size !== results.length) return [];
 
-  const members = db.prepare(`SELECT m.item_id item_ref,vi.ordinal+1 ordinal FROM proposal_decisions d
+  const refused = results.every(result => result.state === "refused");
+  if (!refused && results.some(result => result.state === "refused")) return [];
+  const members = db.prepare(`SELECT m.item_id item_ref,vi.ordinal+1 ordinal,d.proposal_id proposal_ref,d.result_json FROM proposal_decisions d
     JOIN inbox_events e ON e.id=d.input_id AND e.principal_json=d.principal_json
-    JOIN proposal_views v ON v.id=d.view_id AND v.sealed_at<=d.created_at
-    JOIN proposal_decision_items m ON m.decision_id=d.id
+    JOIN proposal_views v ON v.id=d.view_id AND v.session_id=d.session_id AND v.proposal_id=d.proposal_id AND v.sealed_at<=d.created_at
+    JOIN proposal_decision_items m ON m.decision_id=d.id AND m.view_id=d.view_id
     JOIN proposal_view_items vi ON vi.view_id=m.view_id AND vi.item_id=m.item_id
     JOIN proposal_items i ON i.id=m.item_id AND i.kind='order'
-    WHERE d.id=? AND d.session_id=? AND d.input_id=? AND d.view_id=? AND d.proposal_id=?
-      AND d.action=? AND d.outcome='accepted' AND d.request_id=? AND d.selection_count=?
+    WHERE d.id=? AND d.session_id=? AND d.input_id=? AND d.view_id=?
+      AND d.action=? AND d.outcome=? AND d.request_id=? AND d.selection_count=?
       AND d.created_at BETWEEN e.received_at AND e.processed_at
     ORDER BY vi.ordinal`);
   const lines: string[] = [];
   for (const [index, { view_ref, decision, item_refs }] of selections.entries()) {
     const result = results[index];
-    if (!result || result.state !== decision_state[decision] || result.view_ref !== view_ref) return [];
+    if (!result || (result.state !== "refused" && (result.state !== decision_state[decision] || result.view_ref !== view_ref))) return [];
     const request_id = JSON.stringify(grouped ? ["session_tool", input_ref, view_ref, decision, item_refs.toSorted()]
       : ["session_tool", input_ref, view_ref]);
-    const rows = z.array(decision_member).parse(members.all(result.decision_ref, session_ref, input_ref, view_ref, result.proposal_ref,
-      decision, request_id, item_refs.length));
+    const rows = z.array(decision_member).parse(members.all(result.decision_ref, session_ref, input_ref, view_ref,
+      decision, refused ? "rejected" : "accepted", request_id, item_refs.length));
     const persisted = rows.map(row => row.item_ref);
-    if (!isDeepStrictEqual(persisted.toSorted(), item_refs.toSorted()) || !isDeepStrictEqual(persisted, result.item_refs)) return [];
-    lines.push(`展示 ${view_ref} 第 ${rows.map(row => row.ordinal).join("、")} 项${decision_text[decision]}。`);
+    if (!isDeepStrictEqual(persisted.toSorted(), item_refs.toSorted())
+      || !rows.every(row => isDeepStrictEqual(JSON.parse(row.result_json), result))
+      || (result.state !== "refused" && (rows[0]?.proposal_ref !== result.proposal_ref || !isDeepStrictEqual(persisted, result.item_refs)))) return [];
+    const text = result.state === "refused" ? `的选择未受理（${refusal_reasons[result.reason]}，${result.reason}）`
+      : decision_text[decision];
+    lines.push(`展示 ${view_ref} 第 ${rows.map(row => row.ordinal).join("、")} 项${text}。`);
   }
-  return lines;
+  return refused && grouped ? ["本次整组选择均未生效。", ...lines] : lines;
 }
 
-export function get_legacy_memory_order_reply(db: DatabaseSync, message_ref: string, input_ref: string) {
+export function get_legacy_memory_order_reply(db: DatabaseSync, message_ref: string, input_ref: string, simulate?: boolean) {
   const row = legacy_order_reply.safeParse(db.prepare(`SELECT s.id session_ref,s.default_version_id version_ref,o.view_id view_ref,
       m.request_json,t.args_json,t.result_json,o.target_snapshot_json->>'$.channel' channel,t.tool_name
     FROM outbox_messages o JOIN inbox_events e ON e.scope_id=o.scope_id AND e.id=?
@@ -80,9 +98,8 @@ export function get_legacy_memory_order_reply(db: DatabaseSync, message_ref: str
           AND o.target_snapshot_json->>'$.topic.kind'='topic' AND o.dedupe_key='telegram:reply:'||e.id))`)
     .get(input_ref, message_ref));
   if (!row.success) return;
-  const memory = get_input_memory_failure(db, input_ref);
   const { session_ref, view_ref, version_ref, request_json, channel, tool_name, args_json, result_json } = row.data;
-  const context_status = get_committed_order_context_status(db, session_ref, input_ref, request_json);
+  const { status: context_status, memory } = get_committed_order_context(db, session_ref, input_ref, request_json);
   if (!memory && context_status !== "legacy_memory_failure") return;
   const notices = memory ? [build_memory_failure_notice(memory)] : [];
   if (tool_name === "record_order_confirmation") {
@@ -102,7 +119,8 @@ export function get_legacy_memory_order_reply(db: DatabaseSync, message_ref: str
           AND prior.proposal_id=json_extract($args_json,'$.proposal_ref') AND prior.proposal_id=v.proposal_id
           AND prior.session_id=v.session_id AND prior.revision=v.revision-1 AND prior.sealed_at<=v.sealed_at)))`)
     .get({ message_ref, view_ref, session_ref, input_ref, result_json, tool_name, args_json })) return;
-  const choices = context_status === "stale" ? [] : list_current_order_choices(db, { session_ref, version_ref, now: Date.now() }, view_ref);
+  const choices = context_status === "stale" || simulate === undefined ? []
+    : list_current_order_choices(db, { session_ref, version_ref, now: Date.now(), simulate }, view_ref);
   if (!choices.length) return [...notices, "原订单展示当前不可用。"].join("\n");
   return [...notices, `订单提案仍待确认。请先查阅原展示 GET /v1/sessions/${session_ref}/views/${view_ref}。`,
     `当前可选项 ${choices.join(",")}。可通过 HTTP 提交 record_order_confirmation 明确选择。`,

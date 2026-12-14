@@ -258,6 +258,7 @@ export async function start_session_runtime(database: string, sources: FactSourc
     },
     get_session_facts,
     record,
+    simulate_orders: !!simulation,
     run_submissions,
     get_proposal_view: (session_ref: string, view_ref: string, signal: AbortSignal) =>
       db.execute("get_proposal_view", { session_ref, view_ref }, signal),

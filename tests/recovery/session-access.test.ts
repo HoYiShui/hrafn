@@ -49,9 +49,9 @@ function setup_for_tests(t: TestContext, path?: string, initialize = !path, chan
   function execute<R>(operation: { mode: "read" | "write"; run(db: DatabaseSync, args: unknown): R }, args: unknown) {
     return run_transaction(db, operation.mode, 1, undefined, () => operation.run(db, args));
   }
-  function command(operation: object, user_id?: string, request_id: string = randomUUID()) {
+  function command(operation: object, user_id?: string, request_id: string = randomUUID(), simulate = false) {
     const origin = user_id ? { channel: "telegram", source, user_id, target, raw: "synthetic" } : { channel: "http" };
-    const receipt = execute(operations.record_session_command, { operation, origin, request_id, now: Date.now() });
+    const receipt = execute(operations.record_session_command, { operation, origin, request_id, now: Date.now(), simulate });
     assert.equal(receipt.kind, "receipt");
     return z.looseObject({ state: z.string(), session_ref: z.uuid() }).parse(JSON.parse(receipt.json).result);
   }
@@ -114,7 +114,8 @@ function setup_for_tests(t: TestContext, path?: string, initialize = !path, chan
   }
   const commit = (request: object, server = core) => execute(operations.commit_session_tool, { ...server, request });
   const complete = (claim: RunClaim, batch: ToolBatch) => execute(operations.record_step_completion, { claim, model_call_ref: batch.model_call_ref });
-  const result = (event_ref: string) => execute(operations.get_client_result, { event_ref, scope_ref });
+  const result = (event_ref: string, simulate: boolean | null = false) =>
+    execute(operations.get_client_result, { event_ref, scope_ref, simulate: simulate ?? undefined });
   const withdraw = (input_ref: string, user: string) => post({ kind: "withdraw_text", input_ref }, user);
   function assert_stopped() {
     assert.deepEqual(execute(operations.scan_ready_scopes, undefined), []);
@@ -913,8 +914,8 @@ for (const mode of ["continue", "restart", "cancel", "later failure"] as const) 
   });
 }
 
-function claim_session_reply_for_tests(app: HistoryFixture, message_ref: string, owner: string, now: number) {
-  const claim = () => database_operations.claim_outbox_message.run(app.db, { owner, now });
+function claim_session_reply_for_tests(app: HistoryFixture, message_ref: string, owner: string, now: number, simulate = false) {
+  const claim = () => database_operations.claim_outbox_message.run(app.db, { owner, now, simulate });
   let delivery = claim();
   while (delivery && delivery.id !== message_ref) {
     database_operations.record_outbox_outcome.run(app.db, { id: delivery.id, owner, now,
@@ -1086,8 +1087,11 @@ for (const mode of ["retry", "corrected context", "wrong receipt", "prior closur
   });
 }
 
-for (const mode of ["current", "ended", "revoked", "http"] as const) {
-  test(`Memory #43 recovers a legacy proposal after Telegram 429 (${mode})`, t => {
+for (const mode of ["current", "ended", "revoked", "http", "simulation enabled", "simulation disabled"] as const) {
+  test(`Memory #43 recovers a legacy proposal after Telegram 429 (${mode})`, async t => {
+    const sealed_simulation = mode === "simulation disabled";
+    const simulate = mode === "simulation enabled";
+    const mode_changed = simulate !== sealed_simulation;
     const app = setup_disk_session_for_tests(t);
     const version_ref = create_history_version(app);
     const binding = app.post(app.approve);
@@ -1108,7 +1112,8 @@ for (const mode of ["current", "ended", "revoked", "http"] as const) {
     const message_ref = run_transaction(app.db, "write", 1, undefined, () => {
       const system_ref = z.uuid().parse(app.db.prepare("SELECT system_id FROM trading_sessions WHERE id=?").get(app.session_ref)?.system_id);
       const seq = z.int().parse(app.db.prepare("SELECT seq FROM inbox_events WHERE id=?").get(active)?.seq);
-      const input: SessionInput = { session_ref: app.session_ref, scope_ref: app.scope_ref, system_ref, version_ref, input_ref: active, seq, now, channel };
+      const input: SessionInput = { session_ref: app.session_ref, scope_ref: app.scope_ref, system_ref, version_ref,
+        input_ref: active, seq, now, channel, simulate: sealed_simulation };
       const result = present_order_proposal(app.db, input, [intent]);
       assert.equal(result.state, "presented");
       const { actionable_item_refs: _, ...display } = result;
@@ -1125,29 +1130,31 @@ for (const mode of ["current", "ended", "revoked", "http"] as const) {
     const stored = z.string().parse(app.db.prepare("SELECT content_json FROM outbox_messages WHERE id=?").get(message_ref)?.content_json);
     assert.deepEqual(JSON.parse(stored).actionable_order_labels, ["1"]);
     const owner = randomUUID();
-    const initial = claim_session_reply_for_tests(app, message_ref, owner, now);
+    const initial = claim_session_reply_for_tests(app, message_ref, owner, now, sealed_simulation);
+    if (mode_changed) assert.match(JSON.parse(initial.content_json).text, /当前可选项 1/);
     const retry_at = now + 30_000;
     database_operations.record_outbox_outcome.run(app.db, { id: message_ref, owner, now, claim_generation: initial.claim_generation,
       outcome: { kind: "rejected", reason: "remote_rejected", retry_at } });
     app.reopen_for_tests();
     if (mode === "ended") app.db.prepare("UPDATE proposal_items SET status='rejected' WHERE kind='order' AND session_id=?").run(app.session_ref);
-    const retry = claim_session_reply_for_tests(app, message_ref, owner, retry_at);
+    const retry = claim_session_reply_for_tests(app, message_ref, owner, retry_at, simulate);
     assert.equal(retry.attempts, 2);
-    const identity = { id: message_ref, owner, source, claim_generation: retry.claim_generation, content_json: retry.content_json };
+    const identity = { id: message_ref, owner, source, claim_generation: retry.claim_generation, content_json: retry.content_json, simulate };
     const current = database_operations.is_outbox_claim_current.run;
     assert.equal(current(app.db, { ...identity, users: [second] }), false);
     assert.equal(current(app.db, { ...identity, source: "telegram:999", users: [first] }), false);
     if (mode === "revoked") return;
     const body = JSON.parse(retry.content_json);
-    const text = z.string().parse(app.result(active)?.text);
+    const text = z.string().parse(app.result(active, simulate)?.text);
     assert.equal(body.text, text);
     assert.match(text, /记忆保存请求未成功/);
     assert.doesNotMatch(text, /旧展示中的模型说明|已记住/);
     assert.equal(body.order_labels, undefined);
     assert.equal(body.actionable_order_labels, undefined);
     assert.equal(current(app.db, { ...identity, users: [first] }), true);
-    if (mode === "ended") {
+    if (mode === "ended" || mode_changed) {
       assert.doesNotMatch(text, new RegExp(view_ref));
+      assert.doesNotMatch(text, /record_order_confirmation|\/choose|当前可选项/);
       assert.match(text, /原订单展示当前不可用/);
     } else {
       assert.ok(text.includes(`/v1/sessions/${app.session_ref}/views/${view_ref}`));
@@ -1157,7 +1164,26 @@ for (const mode of ["current", "ended", "revoked", "http"] as const) {
     assert.equal(app.db.prepare("SELECT count(*) n FROM proposal_views WHERE id=?").get(view_ref)?.n, 1);
     assert.equal(app.db.prepare("SELECT count(*) n FROM proposal_decisions WHERE input_id=?").get(active)?.n, 0);
     assert.equal(app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+    if (mode_changed) {
+      assert.equal(current(app.db, { ...identity, users: [first], content_json: initial.content_json }), false);
+      assert.match(z.string().parse(app.result(active, null)?.text), /原订单展示当前不可用/);
+      const runtime = { simulate_orders: simulate, get_proposal_view: async (session_ref: string, view_ref: string) =>
+        session_operations.get_proposal_view.run(app.db, { session_ref, view_ref }) } as unknown as SessionRuntime;
+      const response = await route_api_request({} as Awaited<ReturnType<typeof open_database>>, {
+        method: "GET", pathname: `/v1/sessions/${app.session_ref}/views/${view_ref}`, has_query: false,
+        search_params: new URLSearchParams(), signal: new AbortController().signal, get_header: () => undefined,
+        read_json: async () => assert.fail("Unexpected request body"), read_json_text: async () => assert.fail("Unexpected request body"),
+      }, { last_poll_at: null, connected: false }, runtime, "");
+      assert.equal(response.status, 200);
+      const sealed = order_publication.strip().parse(response.body);
+      assert.match(sealed.text, /旧展示中的模型说明/);
+      const confirmation = app.command({ kind: "command", session_ref: app.session_ref, command: sealed.approve },
+        undefined, randomUUID(), simulate);
+      assert.partialDeepStrictEqual(confirmation, { state: "refused", reason: "binding_or_basis_changed" });
+      assert.equal(app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+    }
     if (mode === "current") {
+      assert.match(z.string().parse(app.result(active, null)?.text), /原订单展示当前不可用/);
       const remote_id = "1234";
       assert.match(text, /\/choose approve 1/);
       database_operations.record_outbox_outcome.run(app.db, { ...identity, now: retry_at, outcome: { kind: "sent", remote_id } });
@@ -1167,14 +1193,16 @@ for (const mode of ["current", "ended", "revoked", "http"] as const) {
   });
 }
 
-async function read_http_order_reply_for_tests(app: ReturnType<typeof setup_disk_session_for_tests>, input_ref: string) {
+async function read_http_order_reply_for_tests(app: ReturnType<typeof setup_disk_session_for_tests>, input_ref: string,
+  simulate = false) {
   const request_id = z.uuid().parse(app.db.prepare("SELECT source_event_id FROM inbox_events WHERE id=?").get(input_ref)?.source_event_id);
   const db = await open_database(app.path);
   try {
     const response = await route_api_request(db, { method: "GET", pathname: `/v1/results/${request_id}`, has_query: true,
       search_params: new URLSearchParams({ scope: `session:${app.session_ref}` }), signal: new AbortController().signal,
       get_header: () => undefined, read_json: async () => assert.fail("Unexpected request body"),
-      read_json_text: async () => assert.fail("Unexpected request body") }, { last_poll_at: null, connected: false }, {} as SessionRuntime, "");
+      read_json_text: async () => assert.fail("Unexpected request body") }, { last_poll_at: null, connected: false },
+    { simulate_orders: simulate } as SessionRuntime, "");
     assert.equal(response.status, 200);
     return z.object({ kind: z.literal("result"), event_ref: z.literal(input_ref), state: z.literal("reply"), text: z.string(),
       delivery: z.object({ status: z.literal("available") }) }).parse(response.body).text;
@@ -1333,7 +1361,7 @@ for (const [kind, mode] of [
       const identity = { id: message_ref, owner, source, claim_generation: retry.claim_generation };
       const content_json = retry.content_json;
       const current = (users: string[], body = content_json, bot = source) => database_operations.is_outbox_claim_current.run(app.db,
-        { ...identity, source: bot, users, content_json: body });
+        { ...identity, source: bot, users, content_json: body, simulate: false });
       assert.equal(current([first]), false);
       assert.equal(current([second]), false);
       assert.equal(current([first, second], content_json, "telegram:999"), false);
@@ -1353,12 +1381,16 @@ for (const [kind, mode] of [
 }
 
 for (const [kind, mode] of [
-  ["single", "http"], ["single", "retry"], ["grouped", "http"], ["grouped", "retry"], ["grouped", "delivered"],
+  ["single", "http"], ["single", "retry"], ["single", "no second Memory"],
+  ["grouped", "http"], ["grouped", "retry"], ["grouped", "delivered"],
   ["grouped", "sender revoked"], ["grouped", "history revoked"], ["grouped", "history corrected"],
+  ["single", "refused http"], ["grouped", "refused 429"], ["grouped", "refused delivered"],
   ["replacement", "http"], ["replacement", "retry"], ["replacement", "version changed"], ["replacement", "corrected after claim"],
 ] as const) {
   test(`Memory #43 recovers the second legacy order turn (${kind}, ${mode})`, async t => {
-    const channel = mode === "http" ? "http" : "telegram";
+    const channel = mode === "http" || mode === "refused http" ? "http" : "telegram";
+    const refused = mode.startsWith("refused");
+    const delivered = mode === "delivered" || mode === "refused delivered";
     const app = setup_disk_session_for_tests(t, channel);
     const version_ref = create_history_version(app);
     const binding = app.post(app.approve);
@@ -1385,10 +1417,11 @@ for (const [kind, mode] of [
       assert.deepEqual(app.commit(app.register(claim, batch, 0)).outcome, { kind: "rejected", reason: "invalid_reference" });
       assert.equal(app.complete(claim, batch), "completed");
     };
-    const finish_order = (claim: RunClaim, batch: ToolBatch) => {
+    const finish_order = (claim: RunClaim, batch: ToolBatch, later?: string) => {
       const { outcome } = app.commit(app.register(claim, batch, 0));
       assert.equal(outcome.kind, "accepted");
       assert.equal(app.complete(claim, batch), "completed");
+      if (later) assert.equal(app.post({ kind: "withdraw_text", input_ref: later }, channel === "telegram" ? first : undefined).state, "withdrawn");
       assert.equal(app.finalize(claim), "succeeded");
       return outcome.value;
     };
@@ -1404,21 +1437,27 @@ for (const [kind, mode] of [
       const now = Date.now();
       finish_delivery(claim_session_reply_for_tests(app, first_reply.message_ref, owner, now), { kind: "sent", remote_id: "1001" }, now);
     }
+    let memory_source = evidence;
     if (mode === "history corrected" || corrected_after_claim) {
-      // Keep this evidence out of the second turn's bounded records so only recursive validation can see it.
-      for (let n = 0; n < 5; n++) history_record(app, "evidence", { content: { claim: `Later evidence ${n}` } });
+      // Keep the first evidence outside the second turn's bounded records.
+      for (let n = 0; n < 5; n++) memory_source = history_record(app, "evidence", { content: { claim: `Later evidence ${n}` } });
     }
     const instruction = kind === "replacement" ? "替换第 4 项" : kind === "single" ? "批准第 1 项" : "批准第 1、3 项，拒绝第 2 项，暂缓第 4 项";
     const input_ref = app.send(sender, `展示 ${view_ref}：${instruction}`, channel);
     const claim = app.claim();
+    const save_memory = kind !== "replacement" && mode !== "no second Memory";
     if (kind === "replacement") fail_memory(input_ref, claim);
+    if (save_memory) app.complete_single_tool(claim, app.reply(claim, [history_tool("record_memory", {
+      target: { kind: "create" }, sources: [memory_source], content: "第二轮保存的偏好",
+    })]));
     const approval = { view_ref, decision: "approve", item_refs: kind === "single" ? [one] : [three, one] };
     const order_tool = kind === "replacement" ? history_tool("replace_proposal_items", { proposal_ref: first_reply.proposal_ref,
       expected_view_ref: view_ref, retained_item_refs: [one, two, three], replacements: [{ kind: "replace", old_item_refs: [four], new_items: [draft] }] })
       : history_tool("record_order_confirmation", kind === "single" ? approval : { choices: [approval,
         { view_ref, decision: "reject", item_refs: [two] }, { view_ref, decision: "defer", item_refs: [four] }] });
     const batch = app.reply(claim, [order_tool]);
-    const second_reply = z.object({ message_ref: z.uuid(), text: z.string() }).parse(finish_order(claim, batch));
+    const later = refused ? app.send(channel === "http" ? sender : first, "请先暂停，稍后补充", channel) : undefined;
+    const second_reply = z.object({ message_ref: z.uuid(), text: z.string() }).parse(finish_order(claim, batch, later));
     const request = JSON.parse(JSON.parse(get_request_for_tests(app, batch)).messages[0].content);
     assert.deepEqual(request.context.history.map(({ input_ref, reply }: { input_ref: string; reply: string }) => [input_ref, reply]), [[prior, first_reply.text]]);
     if (mode === "history corrected" || corrected_after_claim) {
@@ -1434,7 +1473,7 @@ for (const [kind, mode] of [
       assert.equal(database_operations.is_outbox_claim_current.run(app.db,
         { id: message_ref, owner, claim_generation: initial.claim_generation, source, users: [first, second], content_json: initial.content_json }), true);
       assert.equal(JSON.parse(initial.content_json).text, second_reply.text);
-      finish_delivery(initial, mode === "delivered" ? { kind: "sent", remote_id: "1002" }
+      finish_delivery(initial, delivered ? { kind: "sent", remote_id: "1002" }
         : { kind: "rejected", reason: "remote_rejected", retry_at }, now);
     }
     const stored = read_message();
@@ -1445,12 +1484,14 @@ for (const [kind, mode] of [
     assert.ok(receipts.every(row => !JSON.parse(z.string().parse(row.processing_json)).memory_failure));
     const failed = { saved: 0, failed: 1, unavailable: 0 };
     assert.deepEqual(get_input_memory_failure(app.db, prior), failed);
-    assert.deepEqual(get_input_memory_failure(app.db, input_ref), kind === "replacement" ? failed : undefined);
+    assert.deepEqual(get_input_memory_failure(app.db, input_ref), kind === "replacement" ? failed
+      : save_memory ? { saved: 0, failed: 0, unavailable: 1 } : undefined);
     assert.deepEqual(app.db.prepare("SELECT action,outcome FROM proposal_decisions WHERE input_id=? ORDER BY rowid").all(input_ref)
       .map(row => [row.action, row.outcome]), (kind === "replacement" ? [] : kind === "single" ? ["approve"] : ["approve", "reject", "defer"])
-      .map(action => [action, "accepted"]));
+      .map(action => [action, refused ? "rejected" : "accepted"]));
     assert.deepEqual(app.db.prepare("SELECT item_id,status FROM jobs WHERE kind='submit_order' ORDER BY rowid").all()
-      .map(row => [row.item_id, row.status]), (kind === "replacement" ? [] : kind === "single" ? [one] : [one, three]).map(item => [item, "queued"]));
+      .map(row => [row.item_id, row.status]), (kind === "replacement" || refused ? [] : kind === "single" ? [one] : [one, three])
+      .map(item => [item, "queued"]));
     if (mode === "history corrected") correct_history();
     if (mode === "history revoked") app.db.prepare("UPDATE agent_runs SET error_json=? WHERE id=?")
       .run(JSON.stringify({ kind: "access_denied", model_call_ref: first_batch.model_call_ref }), prior_claim.run_ref);
@@ -1474,9 +1515,14 @@ for (const [kind, mode] of [
       assert.match(text, /本条输入有 1 项记忆保存请求未成功/);
       if (mode === "version changed") assert.match(text, /原订单展示当前不可用/);
       else assert.ok(text.includes(`/v1/sessions/${app.session_ref}/views/${replacement_view}`));
+    } else if (refused) {
+      assert.match(text, /第 1[、3]* 项的选择未受理（仍有待处理的文本或反馈，pending_text）/);
+      assert.equal(text.includes("本次整组选择均未生效"), kind === "grouped");
+      assert.equal(text.match(/pending_text/gu)?.length, kind === "grouped" ? 3 : 1);
+      assert.doesNotMatch(text, /已批准|已拒绝|已暂缓|\/choose|record_order_confirmation/);
     } else assert.equal(text, expected);
-    assert.doesNotMatch(text, /旧模型订单声明|已记住|尚未发送订单|复议时间/);
-    if (kind === "grouped" && mode === "retry") {
+    assert.doesNotMatch(text, /旧模型订单声明|已记住|尚未发送订单|复议时间|曾写入/);
+    if (kind === "grouped" && (mode === "retry" || mode === "refused 429")) {
       assert.equal(stored.status, "queued");
       assert.equal(stored.next_attempt_at, retry_at);
       t.mock.timers.enable({ apis: ["Date"], now: retry_at });
@@ -1487,6 +1533,9 @@ for (const [kind, mode] of [
         async get_updates() { assert.fail("Outbox must not poll"); },
         async request(method, args) {
           assert.equal(method, "sendMessage");
+          if (later && "text" in args && z.string().parse(args.text).startsWith(`已放弃误发文本 ${later}。`)) {
+            return { kind: "ok", value: { chat: { id: chat_id }, message_thread_id: topic_id, message_id: 1003 } };
+          }
           sends.push(args);
           end.abort();
           return { kind: "ok", value: { chat: { id: chat_id }, message_thread_id: topic_id, message_id: 1002 } };
@@ -1494,18 +1543,18 @@ for (const [kind, mode] of [
       };
       try {
         await run_outbox(db, client, { source, chats: new Set([target.chat_id]), users: new Set([first, second]) },
-          AbortSignal.any([end.signal, AbortSignal.timeout(2_000)]));
+          AbortSignal.any([end.signal, AbortSignal.timeout(2_000)]), { simulate: false });
       } finally {
         await db.close();
         t.mock.timers.reset();
       }
       assert.deepEqual(sends, [{ chat_id: target.chat_id, message_thread_id: topic_id, text }]);
       assert.partialDeepStrictEqual(read_message(), { status: "sent", attempts: 2, content_json: stored.content_json });
-    } else if (channel === "telegram" && mode !== "delivered") {
+    } else if (channel === "telegram" && !delivered) {
       const retry = claim_session_reply_for_tests(app, message_ref, owner, retry_at);
       assert.equal(retry.attempts, 2);
       const current = (users: string[], content_json = retry.content_json, bot = source) => database_operations.is_outbox_claim_current.run(app.db,
-        { id: message_ref, owner, claim_generation: retry.claim_generation, source: bot, users, content_json });
+        { id: message_ref, owner, claim_generation: retry.claim_generation, source: bot, users, content_json, simulate: false });
       assert.equal(current([first]), false);
       assert.equal(current([second]), false);
       assert.equal(current([first, second], retry.content_json, "telegram:999"), false);

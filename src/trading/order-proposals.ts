@@ -311,13 +311,14 @@ function get_order_items(db: DatabaseSync, input: Pick<SessionInput, "session_re
   }) };
 }
 
-export function list_current_order_choices(db: DatabaseSync, input: Omit<OrderContext, "simulate">, view_ref: string) {
+export function list_current_order_choices(db: DatabaseSync, input: OrderContext & { simulate: boolean }, view_ref: string) {
   const view = get_order_items(db, input, view_ref);
-  if (!view?.current) return [];
+  if (!view?.current || view.simulation !== input.simulate || db.prepare(`SELECT 1 FROM inbox_events e
+    JOIN conversation_scopes c ON c.id=e.scope_id AND c.session_id=?
+    WHERE e.kind='user_message' AND e.semantic_status IN ('pending','needs_clarification') LIMIT 1`).get(input.session_ref)) return [];
   return view.items.flatMap((item, index) => item.approval_decision_id === null
-    && (item.status === "proposed" || item.status === "deferred")
-    && view.actionable_item_refs?.includes(item.item_ref) !== false
-    && has_current_order_basis(db, { ...input, simulate: view.simulation }, item)
+    && (item.status === "proposed" || item.status === "deferred") && !item.basis.testnet
+    && view.actionable_item_refs?.includes(item.item_ref) !== false && has_current_order_basis(db, input, item)
     ? [index + 1] : []);
 }
 

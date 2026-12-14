@@ -65,7 +65,7 @@ export const client_scope_operations = {
       WHERE dedupe_key=? AND scope_id=?`).get(`telegram:reply:${receipt.event_ref}`, authorization.scope_ref);
     return delivery ? { ...receipt, delivery: reply_delivery.parse(delivery) } : receipt;
   }),
-  get_client_result: define_operation("read", z.object({ event_ref: z.uuid(), scope_ref: z.string() }), (db, args) => {
+  get_client_result: define_operation("read", z.object({ event_ref: z.uuid(), scope_ref: z.string(), simulate: z.boolean().optional() }), (db, args) => {
     const row = db.prepare(`SELECT c.kind, e.semantic_status, r.status AS run_status, o.status, o.attempts, o.finished_at,
       ${failed_session_input} AS input_failed, r.error_json->>'$.kind' AS run_error, o.id AS message_ref,
       json_extract(o.content_json,'$.text') AS text, json_extract(o.delivery_result_json,'$.kind') AS delivery,
@@ -84,7 +84,7 @@ export const client_scope_operations = {
       const recap = get_recap_command_receipt(db, args.event_ref);
       const text = recap !== undefined ? recap?.result.text ?? recap_receipt_unavailable
         : is_session_reply_current(db, args.event_ref) ? z.string().parse(row.text)
-        : get_legacy_memory_order_reply(db, z.uuid().parse(row.message_ref), args.event_ref)
+        : get_legacy_memory_order_reply(db, z.uuid().parse(row.message_ref), args.event_ref, args.simulate)
           ?? get_legacy_memory_clarification_reply(db, z.uuid().parse(row.message_ref), args.event_ref) ?? "当前无法查看这条回复。请重新查询。";
       return { state: "reply" as const, text,
         delivery: row.delivery === "api_available" ? { ...delivery, status: "available" as const } : delivery };
