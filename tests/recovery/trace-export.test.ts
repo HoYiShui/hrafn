@@ -289,7 +289,9 @@ test("audited publication reports an authorized failure and never replaces eithe
   reject_export_for_tests("destination_exists", [...trace_args_for_tests(fresh), "--receipt", receipt]);
   reject_export_for_tests("unsafe_path", [...trace_args_for_tests(fresh), "--receipt", fresh.output]);
   const unsafe = join(root.path, "unsafe");
-  mkdirSync(unsafe, { mode: 0o755 });
+  mkdirSync(unsafe, { mode: 0o700 });
+  chmodSync(unsafe, 0o755);
+  assert.equal(statSync(unsafe).mode & 0o777, 0o755);
   reject_export_for_tests("unsafe_path", [...trace_args_for_tests(fresh), "--receipt", join(unsafe, "audit.json")]);
   assert.equal(readFileSync(receipt, "utf8"), published);
   assert.deepEqual(readdirSync(join(root.path, "output")).sort(), ["audit.json", "trace.json"]);
