@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { Decimal } from "decimal.js";
-import { candle_interval_ms, market_watch_query, market_watch_sample, market_watch_slot_ms as slot_ms,
+import { candle_interval_ms } from "../contracts/market.js";
+import { market_watch_query, market_watch_sample, market_watch_slot_ms as slot_ms,
   parse_watch_bid, parse_watch_candle, type MarketWatchSample, type MarketWatchSource } from "../contracts/market-watch.js";
 import { instant, market_watch_source, observation, positive_price, type price_cross_trigger } from "../contracts/watch.js";
 import { enqueue_market_watch_input } from "../runtime/market-watch.js";

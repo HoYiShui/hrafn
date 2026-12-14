@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { evidence } from "./evidence.js";
 import { assistant_blocks, completion, general_work, parse_complete_message, response } from "./general.js";
-import { is_market_tool, market_catalog, public_market_result } from "./market.js";
+import { candle_interval, is_market_tool, market_catalog, public_market_result } from "./market.js";
 import { instant, market_watch_trigger, note } from "./watch.js";
 import { order_confirmation, order_intent, order_publication, order_receipt, order_replacement } from "./order-proposals.js";
 import { parse_revision, parse_timestamp_ms } from "./parsers.js";
@@ -92,7 +92,8 @@ const catalog = {
     + "Use the authorized fact reference and revision. Attribution grants no order approval and changes no native exchange facts."],
   record_memory: [memory, "Save discussion background based on current records. Never store authorization or balances."],
   register_watch: [register_watch, "Register an ordinary observation under this Session's confirmed system version. "
-    + "Use candle_close for Hyperliquid Mainnet UTC 1h, 4h or 1d closed candles. Put the question to evaluate in condition. "
+    + `Use candle_close for Hyperliquid Mainnet UTC closed candles (${candle_interval.options.join(", ")}). `
+    + "Put the question to evaluate in condition. "
     + "Use price_cross for sampled Hyperliquid Mainnet perpetual best bid crossing a decimal price up or down, with per-Watch cooldown_ms. "
     + "Use review for an explicit one-time fixed reminder. Registration grants no trading authority."],
   cancel_watch: [cancel, "Cancel an ordinary observation at its expected revision. Cannot cancel a discussion timer."],

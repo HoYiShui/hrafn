@@ -69,6 +69,7 @@ Telegram 遇到限流后，core 在再次发送前核对原 Topic、发送权限
 | `trigger.kind` | 实际能力和限制 |
 | --- | --- |
 | `review` | `condition` 写在 `draft` 上。到 `due_at_ms` 提醒人工复核，不取新行情。可用 `interval_ms` 指定周期，最短 60 秒。下一期到点时上一期提醒失效。停机错过多期时合并为一次检查，说明缺失时段，沿原节奏继续。 |
+| `candle_close` | 观察 Hyperliquid 主网 BTC、ETH、SOL 永续的 UTC `15m`、`1h`、`4h`、`1d` 收盘。把要复核的问题写在 `condition`，例如 BTC 15m 收盘后 EMA 趋势判断是否仍成立。截止时间为收盘边界。停机错过的收盘记为未知，从下一次可取得的收盘继续。同一 Session 同刻收盘合并为一次评估，模型可静默。 |
 | `btc_bid_below` | 指定 `exchange`、`network` 和十进制字符串 `price`。仅使用与登记来源一致的 [08 盘口](READ_ONLY_FACTS.md)。陈旧报价不触发。有效 BTC 买一价严格低于阈值时完成一次观察。采样间隔内的行情未知。 |
 | `mark_replay` | `signal` 固定为 `btc_hour_reclaim_previous_utc_day_low`，省略 `condition`。仅对 `replay_mark` 提交的合成 Backpack BTC Mark 小时线核对下破并收回前一 UTC 日低点。没有实时订阅。 |
 | `unsupported` | 在 `trigger.source` 写明缺少的来源。core 显示能力限制，不生成条件成立的提醒。 |
