@@ -20,7 +20,7 @@ mise exec -- pnpm typecheck
 
 `POST /v1/sessions/:session_ref` 的 `replay_mark` 命令会把快照写入 Session context，符合条件时产生 Watch 提醒。同一 Session 可继续提交相同或更晚的截点。要从更早的截点重新评阅，请新建空白 Session，按截点顺序回放。Session context 反映会话当前状态。用原 `Idempotency-Key` 重发相同请求会返回原回执。回执中的快照是原请求的结果，查回执不会重建当时的 Session context。同一请求键提交不同内容仍会冲突。拒绝和回执复用都不会新增回放快照或 Watch 提醒。
 
-`/v1/sessions/:session_ref/mark-replay` 用于查询历史行情。已载入的行情可按更早的 `as_of_ms` 查询，该查询不写入 Session context，也不推进回放截点。
+仅查询历史行情时，用 `POST /v1/sessions/:session_ref/mark-replay?as_of_ms=…` 载入样本，再用 `GET /v1/sessions/:session_ref/mark-replay/:record_ref?as_of_ms=…` 查询。两个请求都需要 13 位毫秒时间戳。查询可指定更早的截点，不写入 Session context，也不推进回放截点。样本只保留在进程内，Core 重启后旧引用返回 `404`，需重新载入样本并使用新引用。
 
 历史价格采自仓库中的作者摘要。原始行情和成交附件不可用，因此回放只核对摘要中的值与应用的时间边界。测试用摘要所列 OHLC 表示已完成的小时线，假定在收盘时可取得。前一 UTC 日的逐小时覆盖、早期五分钟线未给出的字段、重建净量用的成交条目、延迟取得条目和对话输入均为合成。回放整体由应用标为 `synthetic`。市场截点依次推进，Session context 在该阶段的输入到达后立即读取。U10 至 U12 按场景顺序到达。回放覆盖缺账户数据的分支，U12 的自然语言理解和成功批准留给真实使用评阅及独立的订单场景。 [场景与证据附录](UsageScenario.md#evidence)
 
