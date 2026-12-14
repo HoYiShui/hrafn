@@ -189,6 +189,8 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
       return testnet_execution_operations.start_testnet_submission.run(db, { grant, item_ref,
         facts: { scope, asset: { network: "testnet", dex: "", coin: market, index: 0, szDecimals: 4 }, observed_at: at,
           account_at: at, book_at: at, available: "1000", position: "0", bid: "100", ask: "101", mark: "100",
+          collateral: { mode: "default", origin: "https://api.hyperliquid-testnet.xyz", user: scope.external_account_id,
+            coin: market, dex: "", observed_at: at, withdrawable: "1000" },
           open_orders: 0, signer_address: grant.signer_address, signer_valid_until: grant.expires_at_ms } });
     });
   }

@@ -24,7 +24,8 @@ export async function run_testnet_execution(db: Db, { grant, send, notify_telegr
       continue;
     }
     if (next.kind !== "inapplicable") {
-      const facts = await read_testnet_snapshot(next.scope, grant.market, grant.signer_address, signal).catch(() => undefined);
+      const facts = await read_testnet_snapshot(next.scope, grant.market, grant.signer_address, signal,
+        next.kind === "place" ? next.position_effect : "cancel").catch(() => undefined);
       const cancel = next.kind === "cancel" && facts
         ? await read_testnet_order(next.scope, grant.market, { kind: "oid", value: next.target.oid }, signal).catch(() => undefined)
         : undefined;

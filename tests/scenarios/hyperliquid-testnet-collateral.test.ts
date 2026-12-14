@@ -155,6 +155,59 @@ test("Testnet aborted preflight does not retry a reset", async t => {
   assert.equal(f.queries.length, 1);
 });
 
+for (const effect of ["reduce", "cancel"] as const) test(`Testnet ${effect} skips all added collateral reads`, async t => {
+  const f = create_reader_for_tests(t, { userAbstraction: "portfolioMargin", spotClearinghouseState: null, activeAssetData: null });
+  f.set_failure(type => { assert.ok(!["userAbstraction", "spotClearinghouseState", "activeAssetData"].includes(type)); });
+  const facts = await read_testnet_snapshot(scope, "BTC", signer, new AbortController().signal, effect);
+  assert.equal(facts.collateral, undefined);
+  assert.equal(facts.available, "0");
+  assert.equal(f.queries.length, 5);
+});
+
+test("Testnet unified collateral supports only a verified default DEX BTC", async t => {
+  const f = create_reader_for_tests(t, {
+    metaAndAssetCtxs: [{ universe: [{ name: "ETH", szDecimals: 4 }] }, [{ markPx: "50" }]],
+    l2Book: { time: now, coin: "ETH", levels: [[{ px: "50", sz: "1" }], [{ px: "51", sz: "1" }]] },
+  });
+  await assert.rejects(read_testnet_snapshot(scope, "ETH", signer, new AbortController().signal));
+  assert.equal(f.queries.some(q => q.type === "spotClearinghouseState"), false);
+});
+
+test("Testnet collateral permits absent source times and optional size limits without inventing them", async t => {
+  const { maxTradeSzs: _sizes, ...active } = active_for_tests();
+  const f = create_reader_for_tests(t, { activeAssetData: active });
+  assert.equal((await f.read()).available, "60");
+  f.bodies.spotClearinghouseState = { ...spot_for_tests(), user: signer };
+  await assert.rejects(f.read());
+});
+
+test("Testnet reset retry shares the original deadline and preserves the caller signal", async t => {
+  const f = create_reader_for_tests(t);
+  const deadlines: AbortController[] = [];
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    assert.equal(ms, 4000);
+    const controller = new AbortController();
+    deadlines.push(controller);
+    return controller.signal;
+  });
+  let original_signal: AbortSignal | undefined;
+  f.set_failure((_type, init) => {
+    assert.ok(init.signal);
+    if (!original_signal) {
+      original_signal = init.signal;
+      throw Object.assign(new Error("reset"), { code: "ECONNRESET" });
+    }
+    deadlines[0]?.abort(new DOMException("synthetic deadline", "TimeoutError"));
+    assert.equal(original_signal.aborted, true);
+    assert.equal(init.signal.aborted, true);
+    init.signal.throwIfAborted();
+  });
+  const caller = new AbortController();
+  await assert.rejects(read_testnet_snapshot(scope, "BTC", signer, caller.signal), { name: "TimeoutError" });
+  assert.equal(f.queries.length, 2);
+  assert.equal(caller.signal.aborted, false);
+});
+
 test("Testnet order and fill reconciliation reads keep single request behavior", async t => {
   const f = create_reader_for_tests(t);
   f.set_failure(() => { throw Object.assign(new Error("reset"), { code: "ECONNRESET" }); });

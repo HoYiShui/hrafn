@@ -11,6 +11,29 @@
 - `HRAFN_HL_TESTNET_SIGNING_KEY` 仅传给启用执行的 core，必须对应授权中的独立签名代理。core 从 Testnet 核实代理、账户抵押、持仓、默认 DEX 精度和盘口。开仓检查按订单限价与盘口卖一的较大者计算名义金额，保守使用未冻结资金。另行批准撤单消耗一次授权动作。启用 Testnet 执行的 core 不能同时启用模拟发送。
 - 使用 Session 的正式提案和确认请求逐项选择。发送前在同一事务重验原展示、批准所选项、读授权版本和绑定，登记 `running` Attempt、签名 nonce 与核对待办。同一数据库内，同一 Testnet 签名代理跨账户共用 nonce 序列。签名过期时间受执行授权、签名代理有效期和事实新鲜度限制。时钟回拨使下一个 nonce 超出签名时间窗时，发送待办继续等待。登记后只发起一次请求。`response_lost` 保留到查询足以证明结果。
 
+## 增仓的账户模式与可用保证金
+
+增仓每轮先查询 Testnet `/info` 的 `userAbstraction`，不根据余额或 `withdrawable=0` 推断模式。明确返回 `default` 或 `dexAbstraction` 时沿用 `clearinghouseState.withdrawable`。`portfolioMargin`、未知值、缺失值、解析失败和读取失败均禁止增仓；不会回退到余额。减仓与撤单跳过新增的模式、spot 和 active asset 读取，仍执行原有账户、持仓、订单、盘口、代理有效期及批准校验。
+
+`unifiedAccount` 只支持默认 perpetual DEX 中由本轮元数据核实的 BTC，以及唯一的 `USDC`、token `0` 余额行。读取 `spotClearinghouseState` 和 `activeAssetData`，保守额度为：
+
+```text
+min(
+  USDC.total - USDC.hold,
+  tokenToAvailableAfterMaintenance 中 token 0 对应的金额,
+  activeAssetData.availableToTrade[0],
+  activeAssetData.availableToTrade[1]
+)
+```
+
+`tokenToAvailableAfterMaintenance` 按 `[token, amount]` 元组中的 token 查找，不能把数组下标当 token。所有金额必须是非负十进制字符串，且 `hold <= total`；拒绝 token 重复、USDC 身份冲突、缺少 token 0、active asset 的 user/coin 不符，以及非 Testnet origin。减法和取最小值采用 Decimal 高精度运算，不经过 JavaScript `number`。额度仍与数量乘以订单限价和卖一较大者得到的名义额比较，不用杠杆放大。若响应提供 `maxTradeSzs`，批准数量还必须不超过双侧数量上限的较小者；缺少该可选字段时没有交易所数量上限证明，原有数量精度、名义额、批准和授权限额仍须通过。
+
+快照保存模式、请求归属、本轮本地观测时间、原始 spot/active 响应及最终保守额度。未返回交易所时间的响应只保留本地观测时间，不补造交易所时间。若返回 `time`，检查其新鲜度并约束签名有效期。登记 Attempt 时从已批准意图重新判定增仓，重新解析证据、计算额度、核数量并检查时效；快照额度与重算结果不一致、缺证、跨轮混用、未来时间或超过 10 秒均拒绝，发生在 nonce 与 Attempt 登记之前。原有 `account_at`、盘口时间、现价和签名到期限制继续生效。成功登记的依据保存在 `hyperliquid:testnet:preflight` calculation 中；失败预检保持原待办重查机制，不产生 Attempt。
+
+预检 `/info` 读取串行执行。仅对此路径的 `ECONNRESET` 或 `UND_ERR_SOCKET` 瞬态连接中断最多重读一次，两次共用原 4 秒超时信号；取消、超时、HTTP 错误及解析错误不重试。无跨轮缓存。独立查单、查成交和 `/exchange` 提交不使用这项重读逻辑，登记后仍只提交一次。
+
+这些限制基于本地 SDK 的查询/active asset 字段定义与合成响应验证。本机验证没有读取真实账户；无源时间的读取无法证明交易所内部快照的原子性，多个接口之间仍可能发生状态变化。可用保证金预检也不保证交易所接受订单或保护组实际生效。
+
 ## 核对与恢复
 
 core 退出后，单独启动 `mise exec -- pnpm start:reconciler`。核对需要数据库路径和 `HRAFN_HL_TESTNET_READ`。其 JSON 包含 `account_ref`、`account_address` 和当前 `read_revision`。Testnet reconciler 与 core 互斥，使用 `orderStatus` 和非聚合的 `userFillsByTime`，按原绑定、cloid、OID 和成交身份核对。某次查询暂时查不到订单时，已查实的订单仍可接收去重后的逐笔成交。证据冲突时保留既有事实，并记录人工核对原因。
@@ -73,5 +96,7 @@ mise exec -- node --import tsx --test --test-concurrency=1 \
   --test-name-pattern='MessagePack|per-leg reports' tests/scenarios/hyperliquid.test.ts
 mise exec -- pnpm typecheck
 ```
+
+2026-12-14 统一账户预检修复使用基线 `e82f7d7`、本机缓存 Python SDK 0.24.1 的查询和 active asset 类型定义，以及完全合成的 HTTP 响应。独立红测提交 `5a21fd6`：首次定向运行 51 项，13 通过、38 失败；另行确认缺少抵押依据仍可登记 `dispatch`。修复后同组 51/51 通过；扩充减仓、撤单和超时覆盖后，上述单并发 Testnet/nonce 命令 158/158 通过、无跳过。随后补充的源时间收紧签名到期断言单独重跑通过，`mise exec -- pnpm typecheck` 通过。本次按任务限定未运行 `pnpm check` 或通用签名测试命令，未读取 `.env`、未连接真实网络或账户。
 
 测试网鉴权、实际下单、撤单、成交和保护行为均需分别取得授权并记录证据。

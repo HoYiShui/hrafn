@@ -480,6 +480,31 @@ test("Testnet unified collateral exactly covers the approved notional and persis
   assert.deepEqual(JSON.parse(facts.collateral.active.text), unified_info_for_tests().activeAssetData);
 });
 
+test("Testnet cancel remains available when new collateral endpoints cannot prove an increase", { timeout: 15_000 }, async t => {
+  const info: Record<string, unknown> = {};
+  const f = await create_preflight_fixture_for_tests(t, { info });
+  info.userAbstraction = "portfolioMargin";
+  info.spotClearinghouseState = null;
+  info.activeAssetData = null;
+  assert.equal((await f.approve(await f.cancel())).state, "approved");
+  await wait_for_for_tests(() => f.writes.length === 2);
+  assert.deepEqual(f.attempts().map(row => row.operation_key), ["place", "cancel"]);
+});
+
+for (const problem of ["missing spot", "insufficient capacity"] as const) test(`Testnet ${problem} sends nothing`, { timeout: 15_000 }, async t => {
+  const info: Record<string, unknown> = unified_info_for_tests();
+  if (problem === "missing spot") info.spotClearinghouseState = null;
+  else info.activeAssetData = { ...unified_info_for_tests().activeAssetData, availableToTrade: ["51", "50.999999999999999999"] };
+  const f = await create_preflight_fixture_for_tests(t, { place_first: false, info });
+  const proposal = await f.place();
+  const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.did_delay(ref) || f.writes.length > 0);
+  assert.deepEqual(f.writes, []);
+  assert.deepEqual(f.attempts(), []);
+  assert.equal(f.nonce(), undefined);
+});
+
 test("Testnet registration rechecks collateral against the approved increase before allocating a nonce", { timeout: 15_000 }, async t => {
   const f = await create_preflight_fixture_for_tests(t, { place_first: false, info: { openOrders: [{ coin: "BTC" }] } });
   const proposal = await f.place();
@@ -501,6 +526,14 @@ test("Testnet registration rechecks collateral against the approved increase bef
     change(facts, evidence);
   });
   assert.equal(run(() => {})?.kind, "dispatch", "equal collateral and quantity are sufficient");
+  let source_deadline = 0;
+  const bounded = run((_facts, evidence) => {
+    const observed_at = z.int().parse(evidence.observed_at);
+    source_deadline = observed_at + 2000;
+    evidence.spot = { observed_at, text: JSON.stringify({ ...info.spotClearinghouseState, time: observed_at - 8000 }) };
+  });
+  assert.equal(bounded?.kind, "dispatch");
+  if (bounded?.kind === "dispatch") assert.equal(bounded.request.expires_at_ms, source_deadline);
   const invalid: [string, (facts: Record<string, unknown>, evidence: Record<string, unknown>) => void][] = [
     ["missing active", (_f, e) => { delete e.active; }],
     ["unknown mode", (_f, e) => { e.mode = "portfolioMargin"; }],
