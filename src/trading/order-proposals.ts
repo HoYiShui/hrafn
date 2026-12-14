@@ -11,7 +11,7 @@ import { decimal } from "../contracts/facts.js";
 import { parse_timestamp_ms } from "../contracts/parsers.js";
 import { get_text_barrier } from "../runtime/session-text.js";
 import { is_testnet_grant_active, is_testnet_intent_allowed, TestnetDecimal } from "./hl-testnet-grant.js";
-import { get_protected_cancel_target, get_protected_cancel_warning } from "./hl-testnet-protected-cancel.js";
+import { get_protected_cancel_target, get_protected_cancel_warning, protected_parent_cancel_warning } from "./hl-testnet-protected-cancel.js";
 import { protected_cancel_basis } from "./hl-testnet-records.js";
 import { has_demo_account } from "./bindings.js";
 import { get_actionable_order_item_refs, get_proposal_view, read_proposal_view, record_proposal_decision, seal_proposal_view } from "./proposal-views.js";
@@ -209,7 +209,8 @@ function render_order(item: DisplayItem, ordinal: number, telegram: boolean, gra
     : `触发 ${method.trigger_basis} ${method.trigger_price} → ${method.execution.kind === "market" ? "市价" : `限价 ${method.execution.price}`}`;
   const protection = intent.protections.map((p, i) => `${p.purpose === "take_profit" ? "止盈" : "止损"} ${p.trigger_basis} ${p.trigger_price}`
     + `${p.limit_price ? ` → 限价 ${p.limit_price}` : ""} ${quantities[i + 1]}`);
-  return `${ordinal}. ${intent.market} ${intent.side === "buy" ? "买入" : "卖出"}${intent.position_effect === "reduce" ? "减仓" : "增仓"} · ${execution}${status}\n${details}\n数量 ${quantities[0]}\n保护 ${protection.join("；") || "未要求"}\n预期影响 ${intent.account_impact}。实际成交、资金与保证金影响未知。`;
+  const warning = basis.testnet && protection.length > 0 ? `\n${protected_parent_cancel_warning}` : "";
+  return `${ordinal}. ${intent.market} ${intent.side === "buy" ? "买入" : "卖出"}${intent.position_effect === "reduce" ? "减仓" : "增仓"} · ${execution}${status}\n${details}\n数量 ${quantities[0]}\n保护 ${protection.join("；") || "未要求"}${warning}\n预期影响 ${intent.account_impact}。实际成交、资金与保证金影响未知。`;
 }
 
 function render_order_view_choices({ view_ref, ordinals, simulate, testnet, telegram }: {
@@ -363,8 +364,8 @@ export function list_current_order_choices(db: DatabaseSync, input: OrderContext
     WHERE e.kind='user_message' AND e.semantic_status IN ('pending','needs_clarification') LIMIT 1`).get(input.session_ref)) return [];
   return view.items.flatMap((item, index) => item.approval_decision_id === null
     && (item.status === "proposed" || item.status === "deferred")
-    && view.actionable_item_refs?.includes(item.item_ref) !== false && has_current_order_basis(db, input, item)
-    && !has_superseded_order_observation(db, input, view, item) ? [index + 1] : []);
+    && view.actionable_item_refs?.includes(item.item_ref) !== false && has_protected_cancel_warning(view, item.basis)
+    && has_current_order_basis(db, input, item) && !has_superseded_order_observation(db, input, view, item) ? [index + 1] : []);
 }
 
 export function read_http_proposal_view(db: DatabaseSync, args: {

@@ -39,6 +39,8 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
   let lose_cancel_reply = false;
   let parent_terminal = false;
   let include_children = false;
+  let observe_active_children = false;
+  let activated_cancel_oid: number | undefined;
   let preflights = 0;
   let read_delay_ms = 0;
   let in_flight = 0;
@@ -114,10 +116,14 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
           if (typeof query.oid === "number" && (query.oid === oid || [...children.values()].includes(query.oid))) {
             preflights++;
             await hold_cancel;
-            return respond(cancel_unknown ? { status: "unknownOid" } : status_response(cancel_remaining, cancel_update_offset, query.oid));
+            if (cancel_unknown) return respond({ status: "unknownOid" });
+            const result = status_response(cancel_remaining, cancel_update_offset, query.oid);
+            if (query.oid === activated_cancel_oid) Object.assign(result.order.order,
+              { isTrigger: false, triggerPx: "0", triggerCondition: "Triggered", tif: "Gtc" });
+            return respond(result);
           }
           const child = typeof query.oid === "string" ? children.get(query.oid) : undefined;
-          if (child) return respond(parent_terminal ? status_response("1", 0, child) : { status: "unknownOid" });
+          if (child) return respond(parent_terminal || observe_active_children ? status_response("1", 0, child) : { status: "unknownOid" });
           assert.equal(query.oid, cloid);
           return respond(status_response(reconciled_remaining, reconciled_offset));
         }
@@ -155,8 +161,9 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
   const system_version_ref = z.uuid().parse((await post(path, system.approve)).version_ref);
   const binding = approval_display.parse(await post(path, { kind: "account_bind", account_ref }));
   const binding_ref = z.uuid().parse((await post(path, binding.approve)).binding_ref);
-  const propose = async (...intents: object[]) => publication.parse(await post(path, { kind: "order",
-    items: intents.map(intent => ({ account_ref, binding_ref, ...intent })) }));
+  const post_order = (...intents: object[]) => post(path, { kind: "order",
+    items: intents.map(intent => ({ account_ref, binding_ref, ...intent })) });
+  const propose = async (...intents: object[]) => publication.parse(await post_order(...intents));
   const approve = (proposal: z.output<typeof order_publication>, id?: string) => post(path, proposal.approve, id);
   const read_view = async (proposal: z.output<typeof order_publication>) =>
     json_object.parse(await (await app.api(`${path}/views/${proposal.approve.args.view_ref}`)).json());
@@ -185,8 +192,10 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
     .get(z.uuid().parse(order()?.last_observation_id))?.created_at);
   const seal_time = (proposal: z.output<typeof order_publication>) => z.int().parse(db.prepare("SELECT sealed_at FROM proposal_views WHERE id=?")
     .get(proposal.approve.args.view_ref)?.sealed_at);
-  return { approve, cancel, cancel_intent, propose, revise, place, read_view, order, item, job, attempts, nonce, writes, did_delay,
+  return { approve, cancel, cancel_intent, propose, post_order, revise, place, read_view, order, item, job, attempts, nonce, writes, did_delay,
     end_parent_for_tests() { parent_terminal = true; parent_fill = true; },
+    observe_active_children_for_tests() { observe_active_children = true; },
+    activate_before_cancel_for_tests(target_oid: number) { activated_cancel_oid = target_oid; },
     verified_fills_for_tests() { return db.prepare("SELECT exchange_fill_id,quantity,order_id FROM fills ORDER BY exchange_fill_id").all(); },
     include_children_for_tests() { include_children = true; },
     lose_cancel_reply_for_tests() { lose_cancel_reply = true; },
@@ -224,16 +233,16 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
       try { return testnet_execution_operations.get_next_testnet_submission.run(db, grant); }
       finally { clock.mock.restore(); }
     },
-    restore_legacy_cancel_view_for_tests(proposal: z.output<typeof order_publication>, protected_group = false) {
+    restore_legacy_cancel_view_for_tests(proposal: z.output<typeof order_publication>, missing: "fill" | "protection" | "warning" = "fill") {
       using isolated = new DatabaseSync(app.db);
       const trigger = z.string().parse(isolated.prepare("SELECT sql FROM sqlite_schema WHERE name='proposal_views_no_update'").get()?.sql);
+      const { view_ref } = proposal.approve.args;
       isolated.exec("BEGIN IMMEDIATE; DROP TRIGGER proposal_views_no_update;");
-      const legacy_text = protected_group ? proposal.text.split("\n").filter(line => !line.includes("主动撤余")).join("\n")
-        : proposal.text.replace(" · 累计成交 0", "");
-      isolated.prepare(`UPDATE proposal_views SET calculation_basis_json=json_remove(calculation_basis_json,?),
-        display_json=json_set(display_json,'$.text',?) WHERE id=?`)
-        .run(protected_group ? '$.items[0].cancellation.protection' : '$.items[0].cancellation.filled_quantity', legacy_text,
-          proposal.approve.args.view_ref);
+      const legacy_text = missing === "fill" ? proposal.text.replace(" · 累计成交 0", "")
+        : proposal.text.split("\n").filter(line => !line.includes("主动撤余")).join("\n");
+      isolated.prepare("UPDATE proposal_views SET display_json=json_set(display_json,'$.text',?) WHERE id=?").run(legacy_text, view_ref);
+      if (missing !== "warning") isolated.prepare("UPDATE proposal_views SET calculation_basis_json=json_remove(calculation_basis_json,?) WHERE id=?")
+        .run(missing === "protection" ? '$.items[0].cancellation.protection' : '$.items[0].cancellation.filled_quantity', view_ref);
       isolated.exec(trigger);
       isolated.exec("COMMIT");
     },
@@ -658,6 +667,16 @@ const protection = (purpose: string, trigger_price: string, limit_price: string)
 });
 const group = [protection("take_profit", "61", "60"), protection("stop_loss", "40", "39")];
 
+test("Testnet warns on the initial protected order group approval display", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { place_first: false });
+  const proposal = await f.place(group);
+  assert.match(proposal.text, /父单部分成交.*主动撤余.*已成交部分.*失去附属保护.*保证金不足/u);
+  const view = await f.read_view(proposal);
+  assert.equal(view.text, proposal.text);
+  assert.deepEqual(view.approve, proposal.approve);
+  assert.deepEqual(f.writes, []);
+});
+
 test("Testnet separately approves and sends only the partial protected parent remainder", { timeout: 15_000 }, async t => {
   const f = await create_preflight_fixture_for_tests(t, { first_protections: group, initial_remaining: "0.6" });
   assert.equal(f.order()?.filled_quantity, "0.4");
@@ -681,9 +700,17 @@ test("Testnet separately approves and sends only the partial protected parent re
 
 test("Testnet protected cancellation rejects legacy approval and reapproves a changed remainder", { timeout: 15_000 }, async t => {
   const f = await create_preflight_fixture_for_tests(t, { first_protections: group, initial_remaining: "0.6" });
-  const legacy = await f.cancel();
-  f.restore_legacy_cancel_view_for_tests(legacy, true);
-  assert.equal((await f.approve(legacy)).state, "refused");
+  for (const missing of ["protection", "warning"] as const) {
+    const legacy = await f.cancel();
+    f.restore_legacy_cancel_view_for_tests(legacy, missing);
+    const view = await f.read_view(legacy);
+    assert.equal(view.current, true);
+    assert.equal(view.text, legacy.text.split("\n").filter(line => !line.includes("主动撤余")).join("\n"));
+    assert.deepEqual(view.actionable_item_refs, [], missing);
+    assert.equal(view.approve, undefined, missing);
+    assert.equal((await f.approve(legacy)).reason, "binding_or_basis_changed", missing);
+  }
+  assert.equal(f.writes.length, 1);
   const proposal = await f.cancel();
   const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
   f.set_cancel_remaining("0.5", 1);
@@ -698,6 +725,31 @@ test("Testnet protected cancellation rejects legacy approval and reapproves a ch
   assert.match(revised.text, /累计成交 0.5/u);
   assert.equal((await f.approve(revised)).state, "approved");
   await wait_for_for_tests(() => f.writes.length === 2);
+});
+
+test("Testnet refuses protected child cancellation before parent termination and after trigger conversion", { timeout: 20_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { first_protections: group, initial_remaining: "0.6" });
+  const child_oid = oid + 2;
+  f.observe_active_children_for_tests();
+  await wait_for_for_tests(() => f.order(child_oid)?.parent_order_id === f.order()?.id);
+  assert.equal(f.order()?.status, "partially_filled");
+  assert.equal(f.order(child_oid)?.status, "open");
+  assert.equal((await f.post_order(f.cancel_intent(child_oid))).reason, "invalid_order_basis");
+  assert.equal(f.writes.length, 1);
+
+  f.end_parent_for_tests();
+  await wait_for_for_tests(() => f.order()?.status === "cancelled");
+  const proposal = await f.propose(f.cancel_intent(child_oid));
+  const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
+  assert.match(proposal.text, /止损.*卖出/u);
+  f.activate_before_cancel_for_tests(child_oid);
+  const nonce = f.nonce();
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.did_delay(ref) || f.writes.length > 1);
+  assert.ok(f.preflights > 0);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.attempts().length, 1);
+  assert.equal(f.nonce(), nonce);
 });
 
 test("Testnet protected leg separately cancels after parent termination and only reconciles a lost reply across restart", { timeout: 20_000 }, async t => {
