@@ -8,7 +8,7 @@ Hrafn 是为个人主观交易设计的常驻 AI 助手。你可以在 Telegram 
 
 **默认不发单。** 在 General 或原话题里可以查询 Hyperliquid 主网公开行情。[测试网执行](docs/HL_TESTNET.md)需要单独启用和限时授权。逐项批准时，使用原提案上的确认按钮或[经认证的 HTTP 请求](docs/ORDER_PROPOSALS.md#在本机读取和选择)。文字回复无法批准测试网订单。
 
-测试网订单只做过合成验证，主网交易未开放。公开盘口在一次断流演练中自动恢复，长时间稳定性和正常关闭仍待验证。Backpack 仍处于离线订单回放阶段。[查看分项验收记录](docs/BACKEND_ACCEPTANCE.md#个人内测验收)
+Hyperliquid 测试网已实测挂单、撤单、开仓和减仓。一次止盈成交后，Hrafn 漏记了平仓成交，保护单仍在复验。主网交易未开放。公开盘口断流后能自动恢复，长期稳定性和正常关闭仍待验证。Backpack 仍处于离线订单回放阶段。[查看分项验收记录](docs/BACKEND_ACCEPTANCE.md#个人内测验收)
 
 ## 主要能力
 
@@ -49,6 +49,8 @@ flowchart TD
   Core <-->|ToolRuntime| Agent["agent · 处理对话"]
   Core <--> DB[("SQLite · 会话、提醒与成交")]
   Core -->|已批准且启用模拟| Simulator["本机模拟交易所"]
+  Core -->|限时授权并逐项批准| Testnet["Hyperliquid 测试网"]
+  Testnet -->|只读查询结果| Reconciler
   Agent <-->|Messages| Model["语言模型"]
   Agent <-->|输入与检查点| DB
   DB <-->|核对任务与结果| Reconciler["reconciler · 独立核对"]
@@ -57,7 +59,7 @@ flowchart TD
   classDef edgeNode fill:#FFF1D6,stroke:#B97727,color:#432E17
   classDef role fill:#142E40,stroke:#528D9A,color:#FFFFFF
   classDef state fill:#D8F2EB,stroke:#358679,color:#133E3A
-  class Clients,Model,Simulator edgeNode
+  class Clients,Model,Simulator,Testnet edgeNode
   class Core,Agent,Reconciler role
   class DB state
 ```
