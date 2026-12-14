@@ -6,7 +6,7 @@ import { nonnegative_decimal, positive_decimal } from "../adapters/exchanges/hyp
 import { allocate_testnet_nonce_if_available } from "../adapters/exchanges/hyperliquid/nonce.js";
 import { native_order_status, observation_envelope, parse_exchange_observation } from "../adapters/exchanges/hyperliquid/observations.js";
 import { encode_signing_input } from "../adapters/exchanges/hyperliquid/signing.js";
-import { testnet_freshness_ms, testnet_snapshot } from "../adapters/exchanges/hyperliquid/testnet-info.js";
+import { get_testnet_increase_capacity, testnet_freshness_ms, testnet_snapshot } from "../adapters/exchanges/hyperliquid/testnet-info.js";
 import { build_testnet_basis, testnet_grant, testnet_job, type TestnetGrant } from "../contracts/hl-testnet.js";
 import { define_operation } from "../store/db-operation.js";
 import { build_testnet_protections, TestnetDecimal, is_testnet_grant_active } from "./hl-testnet-grant.js";
@@ -149,7 +149,7 @@ function get_next_testnet_submission(db: DatabaseSync, grant: TestnetGrant) {
   const scope = testnet_scope.parse({ account_id: grant.account_ref, external_account_id: grant.account_address,
     exchange: "hyperliquid", network: "testnet" });
   const session_ref = approval.session_ref;
-  if (intent.action === "place") return { kind: "place", item_ref, scope, session_ref } as const;
+  if (intent.action === "place") return { kind: "place", item_ref, scope, session_ref, position_effect: intent.position_effect } as const;
   const target = get_testnet_cancel_target(db, grant, { ...intent, session_ref });
   return target ? { kind: "cancel", item_ref, scope, target, session_ref } as const : { kind: "inapplicable", item_ref } as const;
 }
@@ -180,8 +180,12 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
   const terminal_status = terminal_order_status.safeParse(observation?.order.fact.status);
   const approval = get_approved_testnet_item(db, item_ref, grant, now, { allow_terminal_cancel_target: terminal_status.success });
   if (!approval) return;
+  const { intent, basis } = approval.item;
+  const capacity = intent.action === "place" && intent.position_effect === "increase"
+    ? get_testnet_increase_capacity(facts, now) : undefined;
+  if (intent.action === "place" && intent.position_effect === "increase" && !capacity) return;
   const expiry = Math.min(grant.expires_at_ms, facts.signer_valid_until, now + 5000,
-    Math.min(facts.observed_at, facts.account_at, facts.book_at) + testnet_freshness_ms);
+    capacity?.valid_until ?? Infinity, Math.min(facts.observed_at, facts.account_at, facts.book_at) + testnet_freshness_ms);
   if (expiry <= now + 1000 || facts.observed_at > now || facts.account_at > now || facts.book_at > now
     || new TestnetDecimal(facts.bid).gte(facts.ask)) return;
   // Older attempts can have a saved reconciliation conflict without a corresponding review record.
@@ -191,7 +195,6 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
       AND r.content_json->>'reason'='conflict') OR EXISTS (SELECT 1 FROM jobs j WHERE j.attempt_id=a.id
       AND j.kind='reconcile_order' AND j.payload_json=? AND j.dedupe_key='reconcile_order:'||a.id
       AND j.error_json->>'reason'='conflict'))`).get(grant.account_ref, testnet_job)) return;
-  const { intent, basis } = approval.item;
   const identity = { item_ref, operation_key: intent.action };
   const asset = facts.asset;
   let prepared: PreparedAction;
@@ -232,7 +235,9 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
     const opposite = !position.isZero() && position.isNeg() === (intent.side === "buy");
     notional = size.times(TestnetDecimal.max(intent.method.price, facts.ask));
     if (notional.gt(grant.max_order_usdc)) return;
-    if (intent.position_effect === "increase" ? opposite || notional.gt(facts.available) : !opposite || size.gt(position.abs())) return;
+    if (intent.position_effect === "increase"
+      ? opposite || !capacity || notional.gt(capacity.available) || (capacity.max_quantity !== undefined && size.gt(capacity.max_quantity))
+      : !opposite || size.gt(position.abs())) return;
     try {
       prepared = prepare_place_action({ account, asset, identity, order: { market: intent.market, side: intent.side,
         position_effect: intent.position_effect, quantity: intent.quantity.quantity, limit_price: intent.method.price,

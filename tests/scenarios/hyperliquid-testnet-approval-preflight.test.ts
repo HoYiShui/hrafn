@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import { computeAddress } from "ethers";
 import { z } from "zod";
@@ -24,7 +25,7 @@ const cancel_basis = z.object({ items: z.array(z.object({ cancellation: z.object
 const oid = 71;
 
 async function create_preflight_fixture_for_tests(t: TestContext, { initial_remaining = "1", update_offset = 0,
-  max_total_usdc = "200", place_first = true } = {}) {
+  max_total_usdc = "200", place_first = true, info = {} as Record<string, unknown> } = {}) {
   const app = await create_core_fixture_for_tests(t);
   const account_ref = randomUUID();
   const grant: TestnetGrant = { grant_ref: randomUUID(), account_ref, account_address, signer_address, read_revision: 1,
@@ -34,6 +35,10 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
   const errors: unknown[] = [];
   const children = new Set<string>();
   let preflights = 0;
+  let read_delay_ms = 0;
+  let in_flight = 0;
+  let peak_reads = 0;
+  const delayed_reads: string[] = [];
   let cloid = "";
   let created_at = 0;
   let reconciled_remaining = initial_remaining;
@@ -51,7 +56,7 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const query = json_object.parse(JSON.parse(Buffer.concat(chunks).toString()));
-      const respond = (body: object) => res.end(JSON.stringify(body));
+      const respond = (body: unknown) => res.end(JSON.stringify(body));
       if (req.url === "/exchange") {
         const action = z.object({ type: z.enum(["order", "cancel"]) }).parse(query.action);
         writes.push(query.action);
@@ -68,8 +73,15 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
         return respond({ status: "ok", response: { type: "order", data: { statuses } } });
       }
       assert.equal(req.url, "/info");
+      if (read_delay_ms && query.type !== "userFillsByTime" && (query.type !== "orderStatus" || query.oid === oid)) {
+        delayed_reads.push(z.string().parse(query.type));
+        peak_reads = Math.max(peak_reads, ++in_flight);
+        try { await setTimeout(read_delay_ms); } finally { in_flight--; }
+      }
       if (query.type !== "metaAndAssetCtxs" && query.type !== "l2Book") assert.equal(query.user, account_address);
+      if (typeof query.type === "string" && Object.hasOwn(info, query.type)) return respond(info[query.type]);
       switch (query.type) {
+        case "userAbstraction": return respond("default");
         case "metaAndAssetCtxs": return respond([{ universe: [{ name: "BTC", szDecimals: 4 }] }, [{ markPx: "50" }]]);
         case "clearinghouseState": return respond({ time: Date.now(), withdrawable: "1000", assetPositions: [] });
         case "l2Book": return respond({ time: Date.now(), coin: "BTC", levels: [[{ px: "50", sz: "1" }], [{ px: "51", sz: "1" }]] });
@@ -151,7 +163,34 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
   const seal_time = (proposal: z.output<typeof order_publication>) => z.int().parse(db.prepare("SELECT sealed_at FROM proposal_views WHERE id=?")
     .get(proposal.approve.args.view_ref)?.sealed_at);
   return { approve, cancel, cancel_intent, revise, place, read_view, order, item, job, attempts, nonce, writes, did_delay,
+    reduce: () => propose({ action: "place", system_version_ref, market: "BTC", side: "sell", position_effect: "reduce",
+      account_impact: "synthetic", protections: [], quantity, method: { kind: "limit", price: "50", time_in_force: "GTC" } }),
+    delay_reads_for_tests(ms: number) { read_delay_ms = ms; },
+    delayed_reads, get peak_reads() { return peak_reads; },
     observation_time, seal_time, start, stop, get preflights() { return preflights; },
+    saved_facts_for_tests() {
+      const row = db.prepare("SELECT content_json FROM context_records WHERE source='hyperliquid:testnet:preflight' ORDER BY rowid DESC LIMIT 1").get();
+      return row && json_object.parse(JSON.parse(z.string().parse(row.content_json))).facts;
+    },
+    register_place_for_tests(item_ref: string, mutate: (facts: Record<string, unknown>) => void) {
+      using isolated = new DatabaseSync(app.db);
+      const now = Math.max(Date.now(), z.int().parse(job(item_ref)?.available_at));
+      const clock = t.mock.method(Date, "now", () => now);
+      isolated.exec("BEGIN IMMEDIATE");
+      try {
+        const facts: Record<string, unknown> = { scope: { account_id: account_ref, external_account_id: account_address,
+          exchange: "hyperliquid", network: "testnet" }, asset: { network: "testnet", dex: "", coin: "BTC", index: 0, szDecimals: 4 },
+          observed_at: now, account_at: now, book_at: now, available: "1000", position: "0", bid: "50", ask: "51", mark: "50",
+          open_orders: 0, signer_address, signer_valid_until: now + 60_000 };
+        mutate(facts);
+        const result = testnet_execution_operations.start_testnet_submission.run(isolated, { grant, item_ref, facts });
+        if (!result) {
+          assert.equal(isolated.prepare("SELECT count(*) n FROM signer_nonces").get()?.n, 0);
+          assert.equal(isolated.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+        }
+        return result;
+      } finally { isolated.exec("ROLLBACK"); clock.mock.restore(); }
+    },
     get_next_for_tests(now: number) {
       const clock = t.mock.method(Date, "now", () => now);
       try { return testnet_execution_operations.get_next_testnet_submission.run(db, grant); }
@@ -422,6 +461,165 @@ test("Testnet rejects rollback, expired cancel evidence, and a different account
   assert.equal(f.writes.length, 1);
   assert.equal(f.attempts().length, 1);
   assert.equal(f.nonce(), nonce);
+});
+
+function unified_info_for_tests() {
+  return { metaAndAssetCtxs: [{ collateralToken: 0, universe: [{ name: "BTC", szDecimals: 4 }] }, [{ markPx: "50" }]],
+    userAbstraction: "unifiedAccount", clearinghouseState: { time: Date.now(), withdrawable: "0", assetPositions: [] },
+    spotClearinghouseState: { balances: [{ coin: "USDC", token: 0, total: "70", hold: "10" }], tokenToAvailableAfterMaintenance: [[0, "55"]] },
+    activeAssetData: { user: account_address, coin: "BTC", availableToTrade: ["53", "51"], maxTradeSzs: ["1", "1"], markPx: "50" } };
+}
+
+for (const mode of [null, "portfolioMargin", "newMode"]) test(`Testnet mode ${mode} consumes zero nonce, Attempt and sends`, { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { place_first: false, info: { userAbstraction: mode } });
+  const proposal = await f.place();
+  const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.did_delay(ref) || f.writes.length > 0);
+  assert.deepEqual(f.writes, []);
+  assert.deepEqual(f.attempts(), []);
+  assert.equal(f.nonce(), undefined);
+});
+
+for (const token of [undefined, null, "0", false, 1]) test(`Testnet unified metadata ${JSON.stringify(token)} queues revalidation without sending`, { timeout: 15_000 }, async t => {
+  const info = { ...unified_info_for_tests(),
+    metaAndAssetCtxs: [{ collateralToken: token, universe: [{ name: "BTC", szDecimals: 4 }] }, [{ markPx: "50" }]] };
+  const f = await create_preflight_fixture_for_tests(t, { place_first: false, info });
+  const proposal = await f.place();
+  const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.did_delay(ref) || f.writes.length > 0);
+  assert.deepEqual(f.writes, []);
+  assert.deepEqual(f.attempts(), []);
+  assert.equal(f.nonce(), undefined);
+  assert.equal(f.job(ref)?.status, "queued");
+  assert.equal(f.did_delay(ref), true);
+  assert.equal(f.item(ref)?.status, "approved");
+});
+
+for (const scenario of [
+  { effect: "reduce", latency: 1900, reads: 5 },
+  { effect: "cancel", latency: 1550, reads: 6 },
+  { effect: "legacy", latency: 1550, reads: 6 },
+  { effect: "unified", latency: 1900, reads: 8 },
+] as const) test(`Testnet bounded preflight submits ${scenario.effect} with ${scenario.latency}ms per read`, { timeout: 25_000 }, async t => {
+  const info: Record<string, unknown> = scenario.effect === "unified" ? unified_info_for_tests() : {};
+  if (scenario.effect === "reduce") {
+    info.clearinghouseState = { time: Date.now(), withdrawable: "0", assetPositions: [{ position: { coin: "BTC", szi: "1" } }] };
+    info.userAbstraction = "portfolioMargin";
+    info.metaAndAssetCtxs = [{ collateralToken: 1, universe: [{ name: "BTC", szDecimals: 4 }] }, [{ markPx: "50" }]];
+  }
+  const f = await create_preflight_fixture_for_tests(t, { place_first: scenario.effect === "cancel", info });
+  const proposal = scenario.effect === "cancel" ? await f.cancel() : scenario.effect === "reduce" ? await f.reduce() : await f.place();
+  const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
+  const initial_writes = f.writes.length;
+  f.delay_reads_for_tests(scenario.latency);
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.did_delay(ref) || f.writes.length > initial_writes, 18_000);
+  assert.equal(f.did_delay(ref), false, "preflight must not postpone a valid approval for freshness");
+  assert.equal(f.writes.length, initial_writes + 1);
+  assert.equal(f.attempts().length, initial_writes + 1);
+  assert.equal(f.delayed_reads.length, scenario.reads, "one read per fact, including cancel target lookup");
+  assert.ok(f.peak_reads >= 2 && f.peak_reads <= 3, `peak reads: ${f.peak_reads}`);
+  const facts = z.object({ observed_at: z.number() }).parse(f.saved_facts_for_tests());
+  const request = testnet_request.parse(JSON.parse(z.string().parse(f.attempts().at(-1)?.request_json)));
+  assert.ok(request.expires_at_ms - request.nonce > 1000);
+  assert.ok(request.expires_at_ms <= facts.observed_at + 10_000);
+  assert.ok(request.nonce - facts.observed_at < 8000, "leave room for signing and the separate cancel read");
+});
+
+test("Testnet unified collateral exactly covers the approved notional and persists its basis", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { place_first: false, info: unified_info_for_tests() });
+  const proposal = await f.place();
+  const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.did_delay(ref) || f.writes.length > 0);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.attempts().length, 1);
+  assert.ok(f.nonce());
+  const facts = z.object({ available: z.literal("51"), collateral: z.object({ mode: z.literal("unifiedAccount"),
+    spot: z.object({ text: z.string() }), active: z.object({ text: z.string() }) }) }).parse(f.saved_facts_for_tests());
+  assert.deepEqual(JSON.parse(facts.collateral.active.text), unified_info_for_tests().activeAssetData);
+});
+
+test("Testnet cancel remains available when new collateral endpoints cannot prove an increase", { timeout: 15_000 }, async t => {
+  const info: Record<string, unknown> = {};
+  const f = await create_preflight_fixture_for_tests(t, { info });
+  info.userAbstraction = "portfolioMargin";
+  info.spotClearinghouseState = null;
+  info.activeAssetData = null;
+  assert.equal((await f.approve(await f.cancel())).state, "approved");
+  await wait_for_for_tests(() => f.writes.length === 2);
+  assert.deepEqual(f.attempts().map(row => row.operation_key), ["place", "cancel"]);
+});
+
+for (const problem of ["missing spot", "insufficient capacity"] as const) test(`Testnet ${problem} sends nothing`, { timeout: 15_000 }, async t => {
+  const info: Record<string, unknown> = unified_info_for_tests();
+  if (problem === "missing spot") info.spotClearinghouseState = null;
+  else info.activeAssetData = { ...unified_info_for_tests().activeAssetData, availableToTrade: ["51", "50.999999999999999999"] };
+  const f = await create_preflight_fixture_for_tests(t, { place_first: false, info });
+  const proposal = await f.place();
+  const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.did_delay(ref) || f.writes.length > 0);
+  assert.deepEqual(f.writes, []);
+  assert.deepEqual(f.attempts(), []);
+  assert.equal(f.nonce(), undefined);
+});
+
+test("Testnet registration rechecks collateral against the approved increase before allocating a nonce", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { place_first: false, info: { openOrders: [{ coin: "BTC" }] } });
+  const proposal = await f.place();
+  const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.did_delay(ref));
+  await f.stop();
+  const next = f.get_next_for_tests(z.int().parse(f.job(ref)?.available_at));
+  assert.equal(f.register_place_for_tests(ref, () => {}), undefined, "legacy facts without mode evidence cannot authorize an increase");
+  assert.equal(json_object.parse(next).position_effect, "increase");
+  const info = unified_info_for_tests();
+  const run = (change: (facts: Record<string, unknown>, evidence: Record<string, unknown>) => void) => f.register_place_for_tests(ref, facts => {
+    const at = z.int().parse(facts.observed_at);
+    const evidence: Record<string, unknown> = { origin: "https://api.hyperliquid-testnet.xyz", user: account_address, coin: "BTC", dex: "",
+      observed_at: at, mode: "unifiedAccount", withdrawable: "0",
+      meta: { observed_at: at, text: JSON.stringify(info.metaAndAssetCtxs) },
+      spot: { observed_at: at, text: JSON.stringify(info.spotClearinghouseState) },
+      active: { observed_at: at, text: JSON.stringify(info.activeAssetData) } };
+    facts.available = "51";
+    facts.collateral = evidence;
+    change(facts, evidence);
+  });
+  assert.equal(run(() => {})?.kind, "dispatch", "equal collateral and quantity are sufficient");
+  let source_deadline = 0;
+  const bounded = run((_facts, evidence) => {
+    const observed_at = z.int().parse(evidence.observed_at);
+    source_deadline = observed_at + 2000;
+    evidence.spot = { observed_at, text: JSON.stringify({ ...info.spotClearinghouseState, time: observed_at - 8000 }) };
+  });
+  assert.equal(bounded?.kind, "dispatch");
+  if (bounded?.kind === "dispatch") assert.equal(bounded.request.expires_at_ms, source_deadline);
+  const invalid: [string, (facts: Record<string, unknown>, evidence: Record<string, unknown>) => void][] = [
+    ["missing active", (_f, e) => { delete e.active; }],
+    ["missing metadata", (_f, e) => { delete e.meta; }],
+    ["conflicting metadata", (_f, e) => { e.meta = { observed_at: e.observed_at, text: JSON.stringify([
+      { collateralToken: 1, universe: [{ name: "BTC", szDecimals: 4 }] }, [{ markPx: "50" }]]) }; }],
+    ["older metadata round", (_f, e) => { e.meta = { observed_at: Number(e.observed_at) - 1, text: JSON.stringify(info.metaAndAssetCtxs) }; }],
+    ["unknown mode", (_f, e) => { e.mode = "portfolioMargin"; }],
+    ["wrong origin", (_f, e) => { e.origin = "https://api.hyperliquid.xyz"; }],
+    ["wrong user", (_f, e) => { e.user = signer_address; }],
+    ["different read round", (_f, e) => { e.observed_at = Number(e.observed_at) - 1; }],
+    ["stale facts", (f, e) => { f.observed_at = Number(f.observed_at) - 10_001; e.observed_at = f.observed_at; }],
+    ["future active read", (_f, e) => { e.active = { observed_at: Date.now() + 60_000, text: JSON.stringify(info.activeAssetData) }; }],
+    ["inflated summary", (f) => { f.available = "1000"; }],
+    ["too small quantity", (_f, e) => { e.active = { observed_at: e.observed_at,
+      text: JSON.stringify({ ...info.activeAssetData, maxTradeSzs: ["0.999999999999999999", "1"] }) }; }],
+    ["too small notional", (f, e) => { f.available = "50.999999999999999999"; e.active = { observed_at: e.observed_at,
+      text: JSON.stringify({ ...info.activeAssetData, availableToTrade: ["53", f.available] }) }; }],
+  ];
+  for (const [label, change] of invalid) assert.equal(run(change), undefined, label);
+  assert.deepEqual(f.writes, []);
+  assert.deepEqual(f.attempts(), []);
+  assert.equal(f.nonce(), undefined);
 });
 
 const protection = (purpose: string, trigger_price: string, limit_price: string) => ({

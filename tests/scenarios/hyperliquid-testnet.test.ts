@@ -156,7 +156,7 @@ for (const [scenario, title] of tests) test(title, { timeout: 45_000 }, async t 
       for await (const chunk of req) chunks.push(chunk);
       const text = Buffer.concat(chunks).toString("utf8");
       const query = z.looseObject({ type: z.string().optional() }).parse(JSON.parse(text));
-      function respond(body: object) { res.end(stringify(body)); }
+      function respond(body: unknown) { res.end(stringify(body)); }
       if (req.url === "/v1/messages") {
         assert.ok(mainnet);
         assert.equal(req.headers["x-api-key"], model_token);
@@ -249,6 +249,10 @@ for (const [scenario, title] of tests) test(title, { timeout: 45_000 }, async t 
       if (query.type !== "metaAndAssetCtxs" && query.type !== "l2Book") assert.equal(query.user, account_address);
       if (query.type === "metaAndAssetCtxs") respond([{ universe: [{ name: "BTC", szDecimals: 4 },
         { name: "DELISTED", szDecimals: 1, isDelisted: true }] }, [{ markPx: mark }, { markPx: "0" }]]);
+      else if (query.type === "userAbstraction") {
+        assert.equal(reducing, false, "reduce-only must not depend on the new collateral endpoints");
+        respond("default");
+      }
       else if (query.type === "clearinghouseState") respond({ time: Date.now(), withdrawable: reducing ? "0" : "1000",
         assetPositions: position !== "0" ? [{ position: { coin: "BTC", szi: position } }] : [] });
       else if (query.type === "l2Book") respond({ time: Date.now(), coin: "BTC", levels: [[{ px: "50000", sz: "1" }], [{ px: "50001", sz: "1" }]] });

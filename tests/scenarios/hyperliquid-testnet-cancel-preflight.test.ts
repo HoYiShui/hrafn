@@ -46,7 +46,7 @@ for (const scenario of cases) test(`Testnet cancel preflight: ${scenario}`, { ti
       for await (const chunk of req) chunks.push(chunk);
       const request = Buffer.concat(chunks).toString("utf8");
       const query = response_body.parse(parse(request));
-      const respond = (body: object) => res.end(stringify(body));
+      const respond = (body: unknown) => res.end(stringify(body));
       if (req.url === "/exchange") {
         const action = z.object({ type: z.string() }).parse(query.action);
         writes.push(action.type);
@@ -61,6 +61,7 @@ for (const scenario of cases) test(`Testnet cancel preflight: ${scenario}`, { ti
       assert.equal(req.url, "/info");
       if (query.type !== "metaAndAssetCtxs" && query.type !== "l2Book") assert.equal(query.user, account_address);
       if (query.type === "metaAndAssetCtxs") respond([{ universe: [{ name: "BTC", szDecimals: 4 }] }, [{ markPx: "50000" }]]);
+      else if (query.type === "userAbstraction") respond("default");
       else if (query.type === "clearinghouseState") respond({ time: Date.now(), withdrawable: "1000", assetPositions: [] });
       else if (query.type === "l2Book") respond({ time: Date.now(), coin: "BTC", levels: [[{ px: "50000", sz: "1" }], [{ px: "50001", sz: "1" }]] });
       else if (query.type === "openOrders") respond(created_at && !terminal_at ? [{ coin: "BTC" }] : []);

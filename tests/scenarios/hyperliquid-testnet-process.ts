@@ -20,7 +20,9 @@ globalThis.fetch = (async (input, init) => {
     process.stdout.write("testnet_before_request\n");
     return new Promise<Response>(() => {});
   }
-  return system_fetch(`${fixture}${url.pathname}`, init);
+  const response = await system_fetch(`${fixture}${url.pathname}`, init);
+  Object.defineProperty(response, "url", { value: url.href });
+  return response;
 }) satisfies typeof fetch;
 
 await import("../../src/bootstrap/role-process.js");

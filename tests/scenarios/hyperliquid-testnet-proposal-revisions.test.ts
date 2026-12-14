@@ -48,6 +48,7 @@ async function setup_proposals_for_tests(t: TestContext, telegram?: Awaited<Retu
       }
       assert.equal(req.url, "/info");
       switch (body.type) {
+        case "userAbstraction": return respond("default");
         case "metaAndAssetCtxs": return respond([{ universe: [{ name: "BTC", szDecimals: 4 }] }, [{ markPx: "50000" }]]);
         case "clearinghouseState": return respond({ time: Date.now(), withdrawable: "1000", assetPositions: [] });
         case "l2Book": return respond({ coin: "BTC", time: Date.now(), levels: [[{ px: "50000", sz: "1" }], [{ px: "50001", sz: "1" }]] });
