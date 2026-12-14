@@ -480,6 +480,75 @@ function create_history_version(app: HistoryFixture, session = app.session_ref) 
   return z.uuid().parse(post(z.looseObject({}).parse(draft.approve)).version_ref);
 }
 
+for (const mode of ["regenerate", "cancel before regeneration", "cancel after regeneration", "revoke after regeneration"] as const) {
+  test(`Session Watch registration receipts ${mode} with the active input`, t => {
+    const app = setup_for_tests(t);
+    const version_ref = create_history_version(app);
+    const active = app.send(first, "只观察 BTC 的 15m 收盘，不交易");
+    const claim = app.claim();
+    const draft = { kind: "observation", purpose: "观察 BTC 收盘", condition: "是否收回前低",
+      trigger: { kind: "candle_close", instrument: "BTC", interval: "15m" } };
+    const register_watch = (id: string, basis?: object[]) => history_tool("register_watch", {
+      kind: "create", draft: { ...draft, basis },
+    }, id);
+    const invalid = app.reply(claim, [history_tool("list_watches", {}, "old-list"),
+      register_watch("invalid-basis", [{ record_ref: version_ref, revision: 1 }])]);
+    assert.deepEqual(history_result(app.commit(app.register(claim, invalid, 0))).watches, []);
+    assert.deepEqual(app.commit(app.register(claim, invalid, 1)).outcome, { kind: "rejected", reason: "invalid_reference" });
+    assert.equal(app.complete(claim, invalid), "completed");
+
+    const corrected = app.reply(claim, [history_text("discard stale assistant text"),
+      history_tool("list_watches", {}, "sibling-list"), register_watch("valid-registration")]);
+    assert.deepEqual(history_result(app.commit(app.register(claim, corrected, 0))).watches, []);
+    const saved = app.commit(app.register(claim, corrected, 1)).outcome;
+    assert.equal(saved.kind, "accepted");
+    const receipt = z.object({ watch_ref: z.uuid(), revision: z.literal(1), registration: z.literal("pending") }).parse(saved.value);
+    assert.equal(app.complete(claim, corrected), "completed");
+    const observed = app.db.prepare(`SELECT id watch_ref,revision,intent_json,created_at FROM watches WHERE id=?`).get(receipt.watch_ref);
+    assert.ok(observed);
+    assert.equal(session_operations.record_registration.run(app.db, { ...observed, now: Date.now(), market_watch: true }), true);
+    const cancel = () => assert.equal(app.post({ kind: "cancel_watch", args: { kind: "observation", watch_ref: receipt.watch_ref,
+      expected_revision: 2, reason: "synthetic cancellation" } }).state, "cancelled");
+    if (mode === "cancel before regeneration") cancel();
+
+    const restarted_core = app.channels([first, second]);
+    const fresh = app.prepare(claim, app.access(claim, restarted_core));
+    assert.equal(fresh.kind, "model");
+    const request = JSON.parse(fresh.model.request_json);
+    assert.equal(request.messages.length, 1);
+    assert.doesNotMatch(fresh.model.request_json, /old-list|sibling-list|invalid-basis|valid-registration|discard stale assistant text/u);
+    const snapshot = JSON.parse(request.messages[0].content);
+    assert.equal(snapshot.inputs.find((input: { active: boolean }) => input.active).input_ref, active);
+    assert.deepEqual(snapshot.context.watch_registrations ?? [], mode === "cancel before regeneration" ? [] : [receipt]);
+    if (mode === "cancel after regeneration") cancel();
+    if (mode !== "regenerate" && mode !== "cancel before regeneration") {
+      const denied = app.access(claim, mode === "revoke after regeneration" ? app.channels([second]) : restarted_core);
+      assert.equal(denied.allowed, false);
+      assert.equal(app.prepare(claim, denied).kind, "blocked");
+      assert.equal(app.result(active)?.state, "failed");
+      assert.equal(app.db.prepare("SELECT count(*) n FROM tool_calls").get()?.n, 4);
+      return;
+    }
+
+    const resumed = app.prepare(claim, app.access(claim, restarted_core));
+    assert.equal(resumed.kind, "resume_model");
+    assert.equal(resumed.model.request_json, fresh.model.request_json);
+    const response_json = JSON.stringify({ model: "synthetic", role: "assistant", type: "message", id: randomUUID(),
+      usage: { input_tokens: 5, output_tokens: 8 }, stop_reason: "end_turn", content: [history_text("收到")] });
+    const batch = database_operations.record_model_reply.run(app.db, { claim, model_call_ref: resumed.model_call_ref,
+      reply: { response_json, tools: parse_session_reply(response_json).tools } });
+    assert.ok(batch);
+    app.complete_single_tool(claim, batch, restarted_core);
+    for (const sender of [first, second]) {
+      app.send(sender, "独立的新请求");
+      const reply = app.reply(claim, [history_text("已读")], restarted_core);
+      const later_request = z.string().parse(app.db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(reply.model_call_ref)?.request_json);
+      assert.doesNotMatch(later_request, /"watch_registrations":\[\{/u);
+      app.complete_single_tool(claim, reply, restarted_core);
+    }
+  });
+}
+
 function create_history_episode(app: HistoryFixture, version: string, time: number, scope: object = {}) {
   const episode_ref = randomUUID();
   const opening = history_record(app, "evidence", { content: { claim: "Synthetic participation" } }, { scope });
