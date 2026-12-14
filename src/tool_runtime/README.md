@@ -2,7 +2,7 @@
 
 core 的 [General 工具](general.ts) 仅提供 `get_health_status` 和 `record_general_input_processing`。前者返回健康摘要和数据接入状态。后者保存一条回复或有依据的静默决定。没有批准或交易发送入口。
 
-[Session 工具](../contracts/conversation.ts)用 `build_session_context` 查询本会话。`record_evidence` 只记录当前输入中的未核实陈述，`record_memory` 引用尚未被替代的可读记录。`register_watch` 只申请一次定时复查，`cancel_watch` 只取消普通观察。`record_input_processing` 保存完成依据或阻塞澄清。`record_clarification_resolution` 只支持无需变更的澄清和放弃请求。[恢复与执行边界](../../docs/SESSION_CONVERSATION.md#工具与执行边界)
+`build_session_context` 查询本 Session。`record_evidence` 保存当前输入中的未核实陈述，返回 `record_ref` 和 `revision`。`record_memory.sources` 引用尚未被替代的可读 ContextRecord。`register_watch` 申请普通观察，可选的 `basis` 只接受本 Session 未被替代的证据或更正记录。`cancel_watch` 取消普通观察。`record_input_processing` 保存完成依据或阻塞澄清。`record_clarification_resolution` 支持无需变更的澄清和放弃请求。[Session 工具](../contracts/conversation.ts) · [恢复与执行边界](../../docs/SESSION_CONVERSATION.md#工具与执行边界)
 
 Session 用 `get_proposal_view` 读取封存的展示。`create_proposal`、`replace_proposal_items` 和 `record_order_confirmation` 用于当前用户输入，并作为批次末位工具结束该输入。core 将选中项的批准、待办、输入处理与回执一并提交。订单发送不在工具注册表中。[提案与独立批准](../../docs/ORDER_PROPOSALS.md)
 

@@ -1,5 +1,6 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
+import { watch_registration_receipt } from "../contracts/conversation.js";
 import { episode_evidence_source } from "../contracts/session-history.js";
 import type { SessionHistoryQuery } from "../contracts/session-search.js";
 import { market_watch_source } from "../contracts/watch.js";
@@ -8,7 +9,7 @@ import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
 import { are_model_facts_current, build_episode_context, get_episode_evidence_content, get_episode_history_grants, get_recap_content,
   has_readable_recap_body, is_episode_evidence, is_session_recap } from "./episode-history.js";
 import { can_reference_position_review } from "./position-review.js";
-import { get_session_history_result, is_session_history_snapshot_current, type WatchCancellationBatch } from "./session-search.js";
+import { get_session_history_result, is_session_history_snapshot_current, list_input_watch_registrations, type WatchCancellationBatch } from "./session-search.js";
 
 const readable = `r.session_id=? AND r.account_id IS NULL AND (r.kind IN ('memory','summary','evidence','correction','attribution')
   OR (r.kind='receipt' AND r.source='discussion') OR r.kind='observation' OR ${is_session_recap} OR ${is_episode_evidence})`;
@@ -142,8 +143,11 @@ export function is_recap_context_current(db: DatabaseSync, session: string, snap
 
 const model_snapshot = z.object({ context: z.unknown() });
 const tool_context = z.object({ context_json: z.string() });
-const model_messages = z.object({ messages: z.array(z.object({ content: z.union([z.string(), z.array(z.unknown())]) })) });
-const tool_result = z.object({ type: z.literal("tool_result"), content: z.string() });
+const model_messages = z.object({ messages: z.array(z.object({ role: z.string().optional(),
+  content: z.union([z.string(), z.array(z.unknown())]) })) });
+const tool_result = z.object({ type: z.literal("tool_result"), content: z.string(), tool_use_id: z.string().optional(),
+  is_error: z.boolean().optional() });
+const register_watch_use = z.object({ type: z.literal("tool_use"), name: z.literal("register_watch"), id: z.string() });
 
 function get_tool_context(result: unknown): unknown[] {
   const value = tool_context.safeParse(result);
@@ -157,13 +161,27 @@ function get_model_contexts(request_json: string): unknown[] {
   if (typeof first !== "string" || !first.startsWith("{")) return [];
   const input = model_snapshot.safeParse(JSON.parse(first));
   const contexts = input.success ? [input.data.context] : [];
-  for (const message of request.data.messages) {
+  const registrations: unknown[] = [];
+  for (const [index, message] of request.data.messages.entries()) {
     if (typeof message.content === "string") continue;
+    const previous = request.data.messages[index - 1];
+    const registration_ids = new Set<string>();
+    if (message.role === "user" && previous?.role === "assistant" && Array.isArray(previous.content)) {
+      for (const block of previous.content) {
+        const use = register_watch_use.safeParse(block);
+        if (use.success) registration_ids.add(use.data.id);
+      }
+    }
     for (const block of message.content) {
       const result = tool_result.safeParse(block);
-      if (result.success) contexts.push(...get_tool_context(JSON.parse(result.data.content)));
+      if (!result.success) continue;
+      const { content, tool_use_id, is_error } = result.data;
+      const saved: unknown = JSON.parse(content);
+      contexts.push(...get_tool_context(saved));
+      if (!is_error && tool_use_id !== undefined && registration_ids.has(tool_use_id)) registrations.push(saved);
     }
   }
+  if (registrations.length) contexts.push({ watch_registrations: registrations });
   return contexts;
 }
 
@@ -190,6 +208,13 @@ function are_session_contexts_current(db: DatabaseSync, session: string, active:
     if (typeof snapshot === "object" && snapshot !== null && "history_query" in snapshot
       && (!("input_ref" in snapshot) || snapshot.input_ref !== active)) return false;
     if (!is_session_history_snapshot_current(db, session, snapshot, read_record, batch)) return false;
+    if (typeof snapshot === "object" && snapshot !== null && "watch_registrations" in snapshot) {
+      const saved = z.array(watch_registration_receipt).safeParse(snapshot.watch_registrations);
+      if (!saved.success) return false;
+      const current = new Map(list_input_watch_registrations(db, session, active, batch)
+        .map(({ watch_ref, revision }) => [watch_ref, revision]));
+      if (saved.data.some(({ watch_ref, revision }) => current.get(watch_ref) !== revision)) return false;
+    }
     const context = context_snapshot.safeParse(snapshot);
     const records = context.success && context.data.records ? context.data.records : [snapshot];
     for (const entry of records) {
