@@ -41,26 +41,36 @@ const record_fields = `r.id record_ref,r.kind,r.source,r.revision,r.created_at c
 
 type RecordSource = { record_ref: string; revision: number };
 type ContextStatus = "current" | "legacy_memory_failure" | "stale";
+type MemoryDependencies = { depth: number | undefined };
 type ContextValidation = {
-  memory_statuses: Map<string, ContextStatus>;
+  memory_statuses: Map<string, { status: ContextStatus; depth: number }>;
   order_recovery?: { missing_memory_failure: boolean } | undefined;
 };
 type SessionContextReader = {
   get_watch_closes: ReturnType<typeof create_delivered_watch_close_reader>;
   checking_memories: Set<string>;
+  memory_dependencies?: MemoryDependencies | undefined;
   validation: ContextValidation;
 };
 const max_memory_context_depth = 64;
 
 function is_model_memory_current(db: DatabaseSync, session: string, reader: SessionContextReader, input_ref: string, record_ref: string,
   batch: WatchCancellationBatch | undefined, validation: ContextValidation) {
-  const { checking_memories } = reader;
+  const { checking_memories, memory_dependencies } = reader;
   const { memory_statuses, order_recovery } = validation;
-  if (checking_memories.has(record_ref) || checking_memories.size >= max_memory_context_depth) return false;
+  const remaining_depth = max_memory_context_depth - checking_memories.size;
+  if (checking_memories.has(record_ref) || remaining_depth <= 0) {
+    if (memory_dependencies) memory_dependencies.depth = undefined;
+    return false;
+  }
   // Cancellation receipts apply only to their own input and model call.
   const key = batch ? `${record_ref}:${batch.input_ref}:${batch.model_call_ref}` : record_ref;
-  let status = memory_statuses.get(key);
-  if (status === undefined) {
+  const cached = memory_statuses.get(key);
+  let status: ContextStatus;
+  let depth: number | undefined;
+  if (cached && cached.depth <= remaining_depth) {
+    ({ status, depth } = cached);
+  } else {
     const call = db.prepare(`SELECT m.request_json,
         (r.error_json->>'$.kind' IS 'access_denied' AND r.error_json->>'$.model_call_ref' IS m.id) revoked
       FROM tool_calls t JOIN model_calls m ON m.id=t.model_call_id
@@ -68,15 +78,24 @@ function is_model_memory_current(db: DatabaseSync, session: string, reader: Sess
       WHERE t.input_id=? AND t.tool_name='record_memory' AND t.status='succeeded' AND t.canonical_call_id IS NULL
         AND t.result_json->>'$.record_ref'=?`).get(input_ref, record_ref);
     const nested = order_recovery && { missing_memory_failure: false };
+    const dependencies: MemoryDependencies = { depth: 0 };
+    reader.memory_dependencies = dependencies;
     checking_memories.add(record_ref);
     try {
       const current = !call || (call.revoked === 0 && are_session_contexts_current(db, session, reader, input_ref,
         get_model_contexts(z.string().parse(call.request_json)), batch, { ...validation, order_recovery: nested }));
       status = !current ? "stale" : nested?.missing_memory_failure ? "legacy_memory_failure" : "current";
-      memory_statuses.set(key, status);
+      // A blocked dependency leaves the result specific to this traversal.
+      depth = dependencies.depth === undefined ? undefined : dependencies.depth + 1;
+      if (depth !== undefined) memory_statuses.set(key, { status, depth });
     } finally {
       checking_memories.delete(record_ref);
+      reader.memory_dependencies = memory_dependencies;
     }
+  }
+  // Include the depth of cached dependencies in their caller's depth.
+  if (memory_dependencies?.depth !== undefined) {
+    memory_dependencies.depth = depth === undefined ? undefined : Math.max(memory_dependencies.depth, depth);
   }
   if (order_recovery && status === "legacy_memory_failure") order_recovery.missing_memory_failure = true;
   return status !== "stale";
