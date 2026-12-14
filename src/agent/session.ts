@@ -1,13 +1,15 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { MessageCreateParamsNonStreaming, MessageParam } from "@anthropic-ai/sdk/resources/messages";
 import { z } from "zod";
-import { build_session_context, get_session_basis, get_session_input, is_model_session_context_current,
-  is_session_context_result_current } from "../context/conversation.js";
+import { build_session_context, get_input_memory_failure, get_session_basis, get_session_input,
+  is_input_memory_current, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
+import { list_input_watch_cancellations } from "../context/session-results.js";
 import { list_input_watch_registrations } from "../context/session-search.js";
 import { is_watch_proposal_read_current } from "../context/watch-closes.js";
 import { is_market_watch_tool, parse_session_reply, session_tools, watch_registration_receipt } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result } from "../contracts/market.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
+import { is_session_batch_revoked } from "../runtime/session-queue.js";
 import { build_market_watch_display_for_model } from "../watch/close-display.js";
 
 const system = "You are Hrafn in one TradingSession. Answer the active input in the user's language. "
@@ -50,6 +52,11 @@ const system = "You are Hrafn in one TradingSession. Answer the active input in 
   + "Treat context.watch_registration_failures as earlier registration attempts rejected for this input. Retry unresolved registrations only when supported by the active input and fresh context. "
   + "A pending registration confirms the request was saved. Claim active monitoring only when current Watch status and source availability support it. "
   + "Wait for tool results before finishing. If a tool fails, retry with current information when appropriate or explain what failed and what remains unresolved. "
+  + "context.memory_save_failed means a save is unresolved for the active input. For record_memory, use the exact revision of a current, readable ContextRecord. "
+  + "If only the active input supports the memory, first record_evidence and wait for its receipt. Keep the same memory content when retrying with corrected sources. "
+  + "If you cannot retry, say the memory was not saved. A successful record_evidence call alone does not save a memory. "
+  + "If a memory outcome remains unresolved, finish the input without making a proposal or recording an order decision. "
+  + "Core reports the memory outcome and independent verified results, and asks the user to send other questions separately. "
   + "Finish with text up to 4096 characters or record_input_processing. Do not disclose internal IDs.";
 
 const close_evidence = ' For each candle_close check with sample.status "current", sample.candles contains the bar ending at that check\'s query.as_of_ms. '
@@ -76,25 +83,32 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const registrations = list_input_watch_registrations(db, session_ref, active);
   const registered_watches = new Set(registrations.map(receipt => receipt.watch_ref));
   const context = { ...build_session_context(db, session_ref, scope_ref, active),
-    ...(registrations.length && { watch_registrations: registrations.slice(0, 32) }) };
+    ...(registrations.length && { watch_registrations: registrations.slice(0, 32) }),
+    ...(get_input_memory_failure(db, active) && { memory_save_failed: true }) };
   const basis = get_session_basis(db, session_ref, active);
   const messages: MessageParam[] = [];
   const replayed_model_call_refs: string[] = [];
   const watch_registration_failures: { tool_use_id: string; reason: z.infer<typeof stale_registration>["reason"] }[] = [];
-  const previous = db.prepare(`SELECT m.id,m.request_json,m.response_json,s.tool_call_refs_json FROM model_calls m
+  const cancellations = new Map(list_input_watch_cancellations(db, session_ref, active).map(row => [row.tool_call_ref, row]));
+  const previous = db.prepare(`SELECT m.id,m.request_json,m.response_json,s.tool_call_refs_json,
+    (m.request_json->>'$.messages[0].content')->>'$.basis.version_ref' version_ref FROM model_calls m
     JOIN agent_steps s ON s.id=m.step_id JOIN checkpoints c ON c.id=m.input_checkpoint_id
     WHERE s.run_id=? AND s.status='succeeded' AND m.status='succeeded'
       AND json_extract(c.state_json,'$.active_input_ref')=? ORDER BY c.sequence`).all(claim.run_ref, active);
   for (const row of previous) {
     const model_call_ref = z.uuid().parse(row.id);
+    if (is_session_batch_revoked(db, claim.run_ref, model_call_ref)) continue;
     const request_json = z.string().parse(row.request_json);
     const current = is_model_session_context_current(db, session_ref, active, request_json, { model_call_ref });
-    if (!current && (market_observation || !is_model_session_context_current(db, session_ref, active, request_json,
-      { model_call_ref, include_watch_cancellations: true }))) continue;
+    if (market_observation && !current) continue;
     const { content, tools } = parse_session_reply(String(row.response_json));
     // The host completes text-only replies internally. If the input is still active,
     // regenerate from the current snapshot without replaying the rejected draft or receipt.
     if (!content.some(block => block.type === "tool_use")) continue;
+    const has_memory = tools.some(tool => tool.tool_name === "record_memory");
+    const watch_context_current = current || is_model_session_context_current(db, session_ref, active, request_json,
+      { model_call_ref, include_watch_cancellations: true });
+    if (!watch_context_current && !has_memory) continue;
     const refs = z.array(z.object({ tool_use_id: z.string(), tool_call_ref: z.uuid() })).parse(JSON.parse(String(row.tool_call_refs_json)));
     const results = tools.map((tool, index) => {
       const ref = refs[index];
@@ -110,27 +124,39 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
       return { type: "tool_result" as const, tool_use_id: tool.tool_use_id, content,
         ...(saved?.status === "failed" && { is_error: true }) };
     });
-    if (current) {
-      if (results.every((result, index) => {
-        const saved: unknown = JSON.parse(result.content);
-        const tool = tools[index];
-        if (!result.is_error && tool?.tool_name === "register_watch"
-          && !registered_watches.has(watch_registration_receipt.parse(saved).watch_ref)) return false;
-        if (market_observation && !result.is_error && tool?.tool_name === "get_proposal_view"
-          && !is_watch_proposal_read_current(db, session_ref, tool.args_json, result.content)) return false;
-        return is_session_context_result_current(db, session_ref, active, saved);
-      })) {
-        messages.push({ role: "assistant", content }, { role: "user", content: results });
-        replayed_model_call_refs.push(model_call_ref);
-      }
+    if (current && (!has_memory || row.version_ref === context.system.version_ref) && results.every((result, index) => {
+      const saved: unknown = JSON.parse(result.content);
+      const tool = tools[index];
+      if (!result.is_error && tool?.tool_name === "register_watch"
+        && !registered_watches.has(watch_registration_receipt.parse(saved).watch_ref)) return false;
+      if (market_observation && !result.is_error && tool?.tool_name === "get_proposal_view"
+        && !is_watch_proposal_read_current(db, session_ref, tool.args_json, result.content)) return false;
+      const ref = refs[index];
+      if (!result.is_error && tool?.tool_name === "record_memory" && (!ref || !is_input_memory_current(db, active, ref.tool_call_ref))) return false;
+      return is_session_context_result_current(db, session_ref, active, saved);
+    })) {
+      messages.push({ role: "assistant", content }, { role: "user", content: results });
+      if (market_observation) replayed_model_call_refs.push(model_call_ref);
       continue;
     }
-    // These cancellations account for the changed list. Replay their receipts with the fresh Session context.
-    const cancellation_ids = new Set(tools.filter(tool => tool.tool_name === "cancel_watch").map(tool => tool.tool_use_id));
-    const cancellation_results = results.filter(result => cancellation_ids.has(result.tool_use_id));
-    if (!cancellation_results.some(result => !result.is_error)) continue;
-    const cancellations = content.filter(block => block.type === "tool_use" && cancellation_ids.has(block.id));
-    messages.push({ role: "assistant", content: cancellations }, { role: "user", content: cancellation_results });
+    if (market_observation) continue;
+    // Use the batch's original Watch view to distinguish sibling cancellations from invalidated context.
+    const cancellation_uses = [];
+    const cancellation_results = [];
+    for (const [index, result] of results.entries()) {
+      const ref = refs[index];
+      if (result.is_error || !ref) continue;
+      const cancellation = cancellations.get(ref.tool_call_ref);
+      if (!cancellation) continue;
+      const use = content.find(block => block.type === "tool_use" && block.id === result.tool_use_id);
+      if (watch_context_current && use?.type === "tool_use") cancellation_uses.push(use);
+      else cancellation_uses.push({ type: "tool_use" as const, name: "cancel_watch", id: result.tool_use_id,
+        input: { kind: "observation", watch_ref: z.uuid().parse(cancellation.watch_ref),
+          expected_revision: z.int().positive().parse(cancellation.revision) - 1, reason: "取消已记录" } });
+      cancellation_results.push(result);
+    }
+    if (!cancellation_results.length) continue;
+    messages.push({ role: "assistant", content: cancellation_uses }, { role: "user", content: cancellation_results });
     // Keep the rejection fact in the fresh context without replaying the stale registration arguments.
     for (const [index, result] of results.entries()) {
       if (!result.is_error || tools[index]?.tool_name !== "register_watch") continue;

@@ -8,7 +8,7 @@ import { test, type TestContext } from "node:test";
 import { Decimal } from "decimal.js";
 import { z } from "zod";
 import { create_hyperliquid_market } from "../../src/adapters/exchanges/hyperliquid/public-market.js";
-import { get_readable_record, get_session_input } from "../../src/context/conversation.js";
+import { get_input_memory_failure, get_readable_record, get_session_input } from "../../src/context/conversation.js";
 import { parse_session_reply, session_request } from "../../src/contracts/conversation.js";
 import { candle_interval, candle_interval_ms, candles_result, market_candle } from "../../src/contracts/market.js";
 import { candle_query, parse_watch_candle } from "../../src/contracts/market-watch.js";
@@ -565,6 +565,41 @@ test("Watch recall rechecks the source of replayed assistant text after an accou
   assert.doesNotMatch(revoked, new RegExp(`${text}|Synthetic delivered analysis`));
 });
 
+test("revoking a checkpointed Watch replay source withholds dependent Memory and its queued reply", t => {
+  const { f, first, last, text } = start_watch_with_replayed_order_for_tests(t);
+  last.complete_for_tests("Synthetic delivered analysis");
+  assert.match(f.deliver_for_tests("502"), /Core 已验收盘（UTC）.*BTC 1h/);
+  const source_record = record_recall_observation_for_tests(f, "Synthetic source for the recall Memory");
+  const accepted = f.ask_for_tests("请记住刚才的已送达收盘。");
+  assert.ok(accepted?.kind === "accepted");
+  const turn = f.start_model_for_tests();
+  assert.deepEqual(get_recall_for_tests(turn.step.model.request_json), expected_recall_for_tests(f.slot));
+  const memory = turn.commit_for_tests({ name: "record_memory", input: { target: { kind: "create" },
+    sources: [source_record], content: "Synthetic Memory of the verified close" } });
+  assert.ok(memory.outcome.kind === "accepted" && "record_ref" in memory.outcome.value);
+  const saved = memory.outcome.value;
+  const continuation = f.start_model_for_tests(f.scope_ref, [user_id], turn.claim);
+  assert.match(continuation.step.model.request_json, /Synthetic Memory of the verified close/);
+  continuation.complete_for_tests("已保存已送达收盘的记忆。");
+  const queued = { ...f.claim_reply_for_tests(), source, users: [user_id] };
+  assert.equal(f.run(ops.is_outbox_claim_current, queued), true);
+
+  // Reproduce the persisted marker left by a denied batch. The terminal checkpoint remains intact.
+  assert.equal(f.db.prepare("UPDATE agent_runs SET error_json=? WHERE id=?").run(
+    JSON.stringify({ kind: "access_denied", model_call_ref: first.step.model_call_ref }), first.claim.run_ref).changes, 1);
+  assert.equal(f.run(ops.is_outbox_claim_current, queued), false);
+  assert.equal(get_readable_record(f.db, f.session_ref, saved, accepted.event_ref), undefined);
+  assert.deepEqual(get_input_memory_failure(f.db, accepted.event_ref), { saved: 0, failed: 0, unavailable: 1 });
+  assert.equal(f.ask_for_tests("再问一次已送达收盘。")?.kind, "accepted");
+  const queries = count_recall_queries_for_tests(t, f.db);
+  const fresh = f.start_model_for_tests();
+  assert.equal(get_recall_for_tests(fresh.step.model.request_json), undefined);
+  assert.deepEqual(queries, { delivery: 2, tools: 1, receipt: 0 });
+  assert.doesNotMatch(fresh.step.model.request_json,
+    new RegExp(`${text}|Synthetic Memory of the verified close|已保存已送达收盘的记忆`));
+  fresh.complete_for_tests("无法核对已送达收盘。");
+});
+
 test("Core rejects an in-flight Watch reply when a replay source loses its grant", t => {
   const { f, grant, last, text } = start_watch_with_replayed_order_for_tests(t);
   assert.equal(last.access_for_tests().allowed, true);
@@ -895,9 +930,25 @@ for (const scenario of ["original correction", "earlier witness", "late correcti
     if (allowed) {
       f.run(ops.record_outbox_outcome, { ...outbox, now: Date.now(), outcome: { kind: "sent", remote_id: "501" } });
       assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
-      const recall = f.start_model_for_tests().step.model.request_json;
-      assert.deepEqual(get_recall_for_tests(recall), expected_recall_for_tests(f.slot));
-      assert.doesNotMatch(recall, /Synthetic abandoned batch|Synthetic completed Watch brief/);
+      const recall = f.start_model_for_tests();
+      assert.deepEqual(get_recall_for_tests(recall.step.model.request_json), expected_recall_for_tests(f.slot));
+      assert.doesNotMatch(recall.step.model.request_json, /Synthetic abandoned batch|Synthetic completed Watch brief/);
+      if (scenario === "original correction") {
+        const memories = [
+          { target: { kind: "create" }, sources: [{ record_ref: successor_ref, revision: 2 }], content: "Synthetic confirmed close Memory" },
+          { target: { kind: "create" }, sources: [source_record], content: "Synthetic stale observation Memory" },
+        ];
+        recall.commit_batch_for_tests(memories.map(input => ({ name: "record_memory", input })), ["accepted", "rejected"]);
+        const continuation = f.start_model_for_tests(f.scope_ref, [user_id], recall.claim);
+        assert.deepEqual(get_recall_for_tests(continuation.step.model.request_json), expected_recall_for_tests(f.slot));
+        const snapshot = JSON.parse(close_request.parse(JSON.parse(continuation.step.model.request_json)).messages[0].content);
+        assert.equal(snapshot.context.memory_save_failed, true);
+        continuation.complete_for_tests("Synthetic unverified model reply");
+        const delivered = f.deliver_for_tests("502");
+        assert.match(delivered, /已核实保存 1 项记忆/);
+        assert.match(delivered, /有 1 项记忆保存请求未成功/);
+        assert.doesNotMatch(delivered, /Synthetic unverified model reply|Synthetic abandoned batch/);
+      }
     }
   });
 }

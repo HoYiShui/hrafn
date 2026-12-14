@@ -5,7 +5,7 @@ import { telegram_target } from "../adapters/telegram/protocol.js";
 import type { SessionTool } from "../contracts/conversation.js";
 import type { ModelCallRef } from "../contracts/protocols.js";
 import type { SessionInput } from "../contracts/session.js";
-import { get_session_input, prior_user_discussion } from "../context/conversation.js";
+import { get_input_memory_failure, get_session_input, prior_user_discussion } from "../context/conversation.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { present_order_proposal, record_order_confirmation, replace_order_proposal_items } from "../trading/order-proposals.js";
 import { enqueue_proposal_message, read_proposal_view } from "../trading/proposal-views.js";
@@ -82,7 +82,7 @@ export function apply_order_tool(db: DatabaseSync, origin: SessionOrigin, reques
     const view = read_proposal_view(db, input.session_ref, request.args.view_ref);
     return view ? { context_json: JSON.stringify(view) } : null;
   }
-  if (origin.kind !== "user" || !binding.finish) return null;
+  if (origin.kind !== "user" || !binding.finish || get_input_memory_failure(db, input.input_ref)) return null;
   const original = get_model_order_input(db, input, binding.snapshot);
   if (!original) return null;
   if (request.tool_name === "record_order_confirmation") {

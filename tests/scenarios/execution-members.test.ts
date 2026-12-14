@@ -227,6 +227,43 @@ test("a later arrival in the seal millisecond cannot replace the pinned account 
   assert.deepEqual(calculate_execution(f.db, item_ref, f.now), { kind: "blocked", reason: "original_account_observation_superseded" });
 });
 
+for (const legacy of [false, true]) {
+  test(`approval refuses a superseded sealed account observation (${legacy ? "legacy" : "pinned"})`, t => {
+    const f = setup_members_for_tests(t);
+    const basis = f.observe();
+    const draft = f.present([f.intent]);
+    const { view_ref, item_refs } = draft.approve.args;
+    const confirmation = legacy ? {
+      ...draft.approve, args: { ...draft.approve.args, view_ref: randomUUID() },
+    } : draft.approve;
+    if (legacy) {
+      const legacy_view = confirmation.args.view_ref;
+      f.write(() => {
+        f.db.prepare(`INSERT INTO proposal_views (id,proposal_id,session_id,revision,display_json,calculation_basis_json,
+          replacement_map_json,schema_version,created_at) SELECT ?,proposal_id,session_id,revision+1,
+          json_set(display_json,'$.approve.args.view_ref',?),json_remove(calculation_basis_json,'$.items[0].account_observation'),
+          replacement_map_json,schema_version,created_at FROM proposal_views WHERE id=?`).run(legacy_view, legacy_view, view_ref);
+        f.db.prepare(`INSERT INTO proposal_view_items (view_id,item_id,proposal_id,session_id,ordinal)
+          SELECT ?,item_id,proposal_id,session_id,ordinal FROM proposal_view_items WHERE view_id=?`).run(legacy_view, view_ref);
+        f.db.prepare("UPDATE proposal_views SET sealed_at=created_at WHERE id=?").run(legacy_view);
+      });
+    }
+    f.observe();
+    const read = () => session_operations.get_proposal_view.run(f.db,
+      { session_ref: f.scope.session_ref, view_ref: confirmation.args.view_ref, simulate: true });
+    assert.deepEqual(read()?.actionable_item_refs, item_refs);
+    f.observe(facts, { supersedes: basis, observed_at: f.now + 1 });
+    const refused = f.send(confirmation);
+    assert.equal(refused.state, "refused");
+    assert.equal(refused.reason, "binding_or_basis_changed");
+    assert.equal(read()?.text, draft.text);
+    assert.deepEqual(read()?.actionable_item_refs, []);
+    assert.equal(read()?.approve, undefined);
+    assert.equal(f.db.prepare("SELECT status FROM proposal_items WHERE id=?").get(item_refs[0]!)?.status, "proposed");
+    assert.equal(f.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+  });
+}
+
 test("an account snapshot arriving after a new seal cannot supply an absent original", t => {
   const f = setup_members_for_tests(t);
   const draft = f.present([f.intent]);

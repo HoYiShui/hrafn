@@ -83,7 +83,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
           if (client && telegram) {
             const proposal_sends = create_telegram_proposal_sends();
             tasks.push(poll_telegram(db, client, telegram, poll_status, sessions, shutdown.signal, proposal_sends),
-              run_outbox(db, client, telegram, shutdown.signal, { proposal_sends }));
+              run_outbox(db, client, telegram, shutdown.signal, { proposal_sends, ...sessions.order_mode }));
             if (notify_testnet && testnet_access) tasks.push(run_outbox(db, client, telegram, shutdown.signal, { testnet_access }));
           }
           process.stdout.write(`${JSON.stringify({ kind: "core_ready", api_enabled: !!stop_http })}\n`);

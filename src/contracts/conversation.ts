@@ -30,9 +30,13 @@ export const session_context_args = z.strictObject({ source: reference.optional(
 const target = z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("proposal"), proposal_ref: z.uuid() }),
   z.strictObject({ kind: z.literal("item"), item_ref: z.uuid() })]);
 const targets = z.array(target).min(1).max(16);
-const processing = z.discriminatedUnion("kind", [completion.extend({ kind: z.literal("done") }),
-  z.strictObject({ kind: z.literal("blocking_clarification"), targets,
-    question: z.strictObject({ content: completion.shape.basis }) })]);
+const done = completion.extend({ kind: z.literal("done") });
+export const blocking_clarification = z.strictObject({ kind: z.literal("blocking_clarification"), targets,
+  question: z.strictObject({ content: completion.shape.basis }) });
+const model_processing = z.discriminatedUnion("kind", [done, blocking_clarification]);
+// Persisted model batches must still parse with exactly their original arguments.
+const processing = z.discriminatedUnion("kind", [done.extend({ memory_failure_acknowledged: z.literal(true).optional() }),
+  blocking_clarification]);
 const resolution = z.strictObject({ clarification_refs: z.array(z.uuid()).min(1).max(16),
   resolution: z.strictObject({ kind: z.enum(["clarified_without_change", "abandoned_request"]), explanation: note }) });
 const statement = evidence.options[0].extend({ content: evidence.options[0].shape.content.extend({
@@ -106,7 +110,7 @@ const catalog = {
   record_input_processing: [processing, "Finish the active input once. Ask a blocking question only about an existing pending proposal or item."],
 } as const;
 export const session_tools = Object.entries(catalog).map(([name, [schema, description]]) => {
-  const { $schema, ...fields } = z.toJSONSchema(schema, {
+  const { $schema, ...fields } = z.toJSONSchema(name === "record_input_processing" ? model_processing : schema, {
     target: "draft-7",
     ...((name === "create_proposal" || name === "replace_proposal_items" || name === "record_fact_attribution"
       || name === "register_watch") && { io: "input" as const }),

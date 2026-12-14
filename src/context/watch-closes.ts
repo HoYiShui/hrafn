@@ -175,7 +175,8 @@ export function get_watch_request_contexts(db: DatabaseSync, session: string, in
       AND c.state_json->>'$.active_input_ref'=?1
     JOIN inbox_events e ON e.id=?1 AND e.run_id=r.id AND e.scope_id=r.scope_id
     JOIN conversation_scopes scope ON scope.id=e.scope_id AND scope.kind='session' AND scope.session_id=?2
-    WHERE m.id=?3 AND m.provider='anthropic'`);
+    WHERE m.id=?3 AND m.provider='anthropic'
+      AND NOT (r.error_json->>'$.kind' IS 'access_denied' AND r.error_json->>'$.model_call_ref' IS m.id)`);
   const pending = new Set([model_call_ref]);
   const contexts: unknown[] = [];
   let earlier_legacy_reads: Map<string, WatchReadReceipt[]> | undefined;

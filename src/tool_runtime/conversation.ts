@@ -6,7 +6,7 @@ import { z } from "zod";
 import { api_principal, user_message } from "../adapters/http/protocol.js";
 import { telegram_message_id, telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { get_pending_tool_batch, type ToolBatch } from "../agent/loop.js";
-import { get_session_basis, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
+import { get_session_basis, is_input_memory_current, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
 import { is_market_watch_tool, session_access, session_receipt, session_request, session_work, type SessionTool } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result, public_market_result } from "../contracts/market.js";
 import { is_session_read_tool } from "../contracts/session-search.js";
@@ -120,7 +120,7 @@ function lookup_call(db: DatabaseSync, request: SessionTool, step: string) {
     UNION ALL
     SELECT t.id,t.idempotency_key,t.status FROM attempts a JOIN tool_calls t ON t.tool_name=:tool AND t.input_id=:input
       AND t.idempotency_key=CASE WHEN a.idempotency_key=:key THEN :key||':retry' ELSE :key||':retry:'||a.id END
-    WHERE a.status='failed'
+    WHERE a.status='failed' OR (:tool='record_memory' AND a.status='succeeded')
   ) SELECT t.status,t.canonical_call_id,coalesce(c.result_json,t.result_json) result,t.error_json
     FROM tool_calls t LEFT JOIN tool_calls c ON c.id=t.canonical_call_id
     WHERE t.id=:call AND t.host_call_id=t.id AND t.step_id=:step AND t.model_call_id=:model AND t.input_id=:input AND t.tool_name=:tool
@@ -144,6 +144,14 @@ function lookup_call(db: DatabaseSync, request: SessionTool, step: string) {
   return receipt(request, row.canonical_call_id ? { kind: "duplicate", canonical_tool_call_ref: row.canonical_call_id, result } : result);
 }
 
+function get_current_memory_receipt(db: DatabaseSync, request: SessionTool, saved: Receipt) {
+  if (request.tool_name === "record_memory" && saved.outcome.kind !== "rejected"
+    && !is_input_memory_current(db, request.host.input_ref, request.host.tool_call_ref)) {
+    return receipt(request, { kind: "rejected", reason: "item_not_applicable" });
+  }
+  return saved;
+}
+
 function recover_receipts(db: DatabaseSync, work: Work, batch: ToolBatch, core_instance: string) {
   const receipts: Receipt[] = [];
   for (const call of batch.tools) {
@@ -153,7 +161,7 @@ function recover_receipts(db: DatabaseSync, work: Work, batch: ToolBatch, core_i
         model_call_ref: batch.model_call_ref } });
     const saved = lookup_call(db, request, batch.step_ref);
     if (!saved) throw new Error("Missing tool result");
-    receipts.push(saved);
+    receipts.push(get_current_memory_receipt(db, request, saved));
   }
   return receipts;
 }
@@ -254,8 +262,10 @@ function register_session_tool(db: DatabaseSync, args: Invocation) {
     WHERE tool_name=? AND idempotency_key=?`);
   let effect_key = key;
   let original = find_effect.get(tool_name, effect_key);
-  // Keep the legacy first retry key. Later keys depend on the preceding failed call.
-  while (key && original?.input_id === host.input_ref && original.status === "failed") {
+  // Keep the legacy first retry key. A stale canonical memory may need a new write under the same arguments.
+  while (key && original?.input_id === host.input_ref && (original.status === "failed"
+    || (tool_name === "record_memory" && original.status === "succeeded"
+      && !is_input_memory_current(db, host.input_ref, z.uuid().parse(original.id))))) {
     effect_key = effect_key === key ? `${key}:retry` : `${key}:retry:${z.uuid().parse(original.id)}`;
     original = find_effect.get(tool_name, effect_key);
   }
@@ -274,7 +284,9 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
   const { step, origin, now, claim, completion_blocked, finish_order_input, model_call_ref } = verify_invocation(db, args);
   const saved = lookup_call(db, request, step);
   if (saved && (saved.outcome.kind !== "duplicate"
-    || db.prepare("SELECT status FROM tool_calls WHERE id=?").get(host.tool_call_ref)?.status === "succeeded")) return saved;
+    || db.prepare("SELECT status FROM tool_calls WHERE id=?").get(host.tool_call_ref)?.status === "succeeded")) {
+    return get_current_memory_receipt(db, request, saved);
+  }
 
   let result = saved;
   if (!result) {
@@ -307,7 +319,7 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
   const changed = db.prepare(`UPDATE tool_calls SET status=?,result_json=?,error_json=?,claim_generation=?,finished_at=max(?,created_at)
     WHERE id=? AND status IN ('running','response_lost')`).run(status, value_json, error_json, host.claim_generation, now, host.tool_call_ref);
   if (changed.changes !== 1) throw new Error("Tool result conflict");
-  return result;
+  return get_current_memory_receipt(db, request, result);
 }
 
 export const conversation_operations = {
