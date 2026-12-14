@@ -43,8 +43,7 @@ function is_model_memory_current(db: DatabaseSync, session: string, input_ref: s
   return !call || are_session_contexts_current(db, session, input_ref, get_model_contexts(z.string().parse(call.request_json)), batch);
 }
 
-function is_model_record_readable(db: DatabaseSync, session: string, record_ref: string, active?: string,
-  batch?: WatchCancellationBatch) {
+function prepare_model_record_queries(db: DatabaseSync) {
   // Only the edge from an explicit correction to its own predecessor can cite a replaced revision.
   const sources = db.prepare(`WITH RECURSIVE sources(id, own_predecessor) AS (
     SELECT :ref,0 UNION
@@ -81,6 +80,11 @@ function is_model_record_readable(db: DatabaseSync, session: string, record_ref:
       AND (json_extract(?3,'$.generation') IS NULL OR json_extract(?3,'$.generation')=b.binding_generation)
       AND (json_extract(?3,'$.binding_generation') IS NULL OR json_extract(?3,'$.binding_generation')=b.binding_generation)
       AND (json_extract(?3,'$.read_grant_revision') IS NULL OR json_extract(?3,'$.read_grant_revision') IS g.value)`);
+  return { sources, matching_binding };
+}
+
+function is_model_record_readable(db: DatabaseSync, session: string, record_ref: string, active?: string,
+  batch?: WatchCancellationBatch, { sources, matching_binding } = prepare_model_record_queries(db)) {
   let grants: string | undefined;
   for (const row of sources.iterate({ ref: record_ref, active: active ?? null })) {
     if (row.session_id !== session || row.account_id !== null || row.matching_scope !== 1 || row.readable_origin !== 1
@@ -323,9 +327,11 @@ export function get_session_basis(db: DatabaseSync, session: string, active: str
       AND t.status='succeeded' AND json_extract(t.result_json,'$.record_ref')=r.id)
     ORDER BY r.rowid DESC`);
   const batch = call?.include_watch_cancellations ? { input_ref: active, model_call_ref: call.model_call_ref } : undefined;
+  let queries: ReturnType<typeof prepare_model_record_queries> | undefined;
   for (const row of candidates.iterate(session, call?.model_call_ref ?? null)) {
     const ref = z.uuid().parse(row.record_ref);
-    if (is_model_record_readable(db, session, ref, active, batch)) return { ...version, evidence_ref: ref };
+    queries ??= prepare_model_record_queries(db);
+    if (is_model_record_readable(db, session, ref, active, batch, queries)) return { ...version, evidence_ref: ref };
   }
   return { ...version, evidence_ref: null };
 }

@@ -153,10 +153,10 @@ function market_sampler_for_tests(writer: DatabaseSync) {
           book: price === null ? { status: "missing" } : { status: "current", observed_at_ms: slot + 100, source_time_ms: slot + source_offset_ms,
             best_bid: { price } } };
       },
-      async get_candles(query) {
+      async get_candles({ limit, ...query }) {
         return { ...query, kind: "candles", venue: "hyperliquid", network: "MAINNET", instrument_type: "perpetual",
           basis: "perpetual_trade_ohlcv", status: "current", observed_at_ms: checked_at_ms, source_time_ms: slot,
-          requested_count: 1, missing_count: 0, forming_excluded: false, candles: [{ open_time_ms: slot - hour, close_time_ms: slot,
+          requested_count: limit, missing_count: limit - 1, forming_excluded: false, candles: [{ open_time_ms: slot - hour, close_time_ms: slot,
             open: bid_below, high: bid_above, low: bid_below, close: bid_above, volume: "2" }] };
       },
     };
