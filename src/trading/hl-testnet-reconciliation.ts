@@ -82,8 +82,8 @@ class TestnetEvidenceConflict extends Error {
   constructor(readonly order?: ObservedOrder) { super(); }
 }
 class TestnetProtectionQuantityConflict extends TestnetEvidenceConflict {
-  constructor(order: ObservedOrder | undefined, readonly quantities: { child_quantity: string } &
-    ({ parent_limit: string } | { child_limit: string })) { super(order); }
+  constructor(order: ObservedOrder | undefined, readonly quantities: { parent_limit: string; parent_quantity: string }
+    | ({ child_quantity: string } & ({ parent_limit: string } | { child_limit: string }))) { super(order); }
 }
 
 function list_testnet_observed_orders(db: DatabaseSync, row: Row, request: TestnetRequest) {
@@ -192,10 +192,10 @@ function record_testnet_order(db: DatabaseSync, row: Row, request: TestnetReques
   if (activates && prior && (terminal_order.has(prior.status) || fact.created_at_ms < prior.exchange_updated_at
     || (prior.filled_quantity !== null && prior.filled_quantity !== "0"))) throw new TestnetEvidenceConflict();
   if (is_protection && prior && prior_trigger && !triggered) {
-    // A delayed original snapshot may describe the trigger millisecond itself.
-    if ((fact.status !== "open" && fact.native_status !== "triggered") || fact.exchange_updated_at > prior.created_at) {
-      throw new TestnetEvidenceConflict();
-    }
+    // The original trigger report can supply a later fill bound without replacing the saved state.
+    const latest = fact.native_status === "triggered" ? prior.exchange_updated_at : prior.created_at;
+    if ((fact.status !== "open" && fact.native_status !== "triggered") || fact.exchange_updated_at > latest
+      || fact.created_at_ms > prior.created_at) throw new TestnetEvidenceConflict();
     record_testnet_late_original_if_new(db, row, observation, observed_at, prior_trigger.original_created_at_ms, record_late_original);
     return;
   }
@@ -319,12 +319,13 @@ function get_testnet_fill_history_bounds(order: ObservedOrder, snapshots: readon
 
 function get_testnet_protection_fill_support(executions: Execution[], new_ids: ReadonlySet<string>, parent_fills: readonly Execution[]) {
   executions.sort((a, b) => a.executed_at - b.executed_at);
-  const supported_batches: { end: number; total: InstanceType<typeof TestnetDecimal> }[] = [];
+  const batches: { start: number; end: number; available: InstanceType<typeof TestnetDecimal>;
+    required: InstanceType<typeof TestnetDecimal> }[] = [];
   let parent_index = 0;
   let parent_quantity = new TestnetDecimal(0);
   let saved_quantity = new TestnetDecimal(0);
   let new_quantity = new TestnetDecimal(0);
-  let deferred = false;
+  let start = 0;
   const verified_new_ids = new Set<string>();
   for (const [index, execution] of executions.entries()) {
     if (new_ids.has(execution.exchange_fill_id)) new_quantity = new_quantity.plus(execution.quantity);
@@ -338,16 +339,18 @@ function get_testnet_protection_fill_support(executions: Execution[], new_ids: R
     }
     const available = parent_quantity.minus(saved_quantity);
     if (available.lt(0)) return { verified_new_ids, saved_gap_at: execution.executed_at };
-    if (!deferred) supported_batches.push({ end: index + 1, total: new_quantity });
-    // Reserve enough parent quantity for saved fills at every timestamp, including later ones.
-    while (supported_batches.at(-1)?.total.gt(available)) {
-      supported_batches.pop();
-      deferred = true;
-    }
+    batches.push({ start, end: index + 1, available, required: new_quantity });
+    start = index + 1;
   }
-  const supported_end = supported_batches.at(-1)?.end ?? 0;
-  for (const { exchange_fill_id } of executions.slice(0, supported_end)) {
-    if (new_ids.has(exchange_fill_id)) verified_new_ids.add(exchange_fill_id);
+  // The minimum remaining capacity from here onward reserves all later saved fills.
+  let remaining = new TestnetDecimal(Infinity);
+  for (const batch of batches.reverse()) {
+    remaining = TestnetDecimal.min(remaining, batch.available);
+    // Required includes earlier candidates even when their own batch stays pending.
+    if (batch.required.gt(remaining)) continue;
+    for (const { exchange_fill_id } of executions.slice(batch.start, batch.end)) {
+      if (new_ids.has(exchange_fill_id)) verified_new_ids.add(exchange_fill_id);
+    }
   }
   return { verified_new_ids };
 }
@@ -503,7 +506,8 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
       identity.role === "parent" ? undefined : parent?.created_at);
     return { ...entry, history, checked };
   });
-  const parent_fills = parent_unknown ? [] : checked_orders.find(({ identity }) => identity.role === "parent")?.checked?.executions ?? [];
+  const checked_parent = checked_orders.find(({ identity }) => identity.role === "parent")?.checked;
+  const parent_fills = parent_unknown ? [] : checked_parent?.executions ?? [];
   const child_oid_set = new Set(identities.filter(identity => identity.role !== "parent").flatMap(identity => {
     const oid = oids?.get(identity.cloid);
     return oid === undefined ? [] : [oid];
@@ -517,6 +521,10 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
     const submitted_quantity = request.orders[0]?.quantity ?? "0";
     const terminal_quantity = parent && terminal_order.has(parent.status) ? parent.snapshot_filled_quantity : null;
     const limit = TestnetDecimal.min(submitted_quantity, terminal_quantity ?? submitted_quantity);
+    if (checked_parent?.quantity_lower_bound.gt(limit)) {
+      throw new TestnetProtectionQuantityConflict(parent,
+        { parent_limit: limit.toFixed(), parent_quantity: checked_parent.quantity_lower_bound.toFixed() });
+    }
     const known_child_quantity = child_orders.reduce((total, { checked }) => total.plus(checked?.quantity_lower_bound ?? "0"),
       get_testnet_execution_quantity(unlinked_child_fills.map(({ fact }) => fact)));
     if (known_child_quantity.gt(limit)) {
@@ -557,8 +565,9 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
     const deferred_ids = new Set<string>();
     for (const entry of checked.new_fills) {
       const { fact } = entry;
-      // An OID mapping identifies the batch to hold. Each leg still needs a verified order.
-      if (role !== "parent" && (unverified_child_times.has(fact.executed_at) || !support.verified_new_ids.has(fact.exchange_fill_id))) {
+      // A verified order and contiguous coverage through this millisecond are both needed for the batch.
+      if (role !== "parent" && (fact.executed_at > (coverage?.through ?? -1)
+        || unverified_child_times.has(fact.executed_at) || !support.verified_new_ids.has(fact.exchange_fill_id))) {
         pending_fills.push(entry);
         deferred_ids.add(fact.exchange_fill_id);
         continue;
