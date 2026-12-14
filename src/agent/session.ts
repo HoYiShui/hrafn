@@ -1,8 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { MessageCreateParamsNonStreaming, MessageParam } from "@anthropic-ai/sdk/resources/messages";
 import { z } from "zod";
-import { build_session_context, get_memory_failure_notice, get_readable_record, get_session_basis, get_session_input,
-  is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
+import { build_session_context, get_input_memory_failure, get_session_basis, get_session_input,
+  is_input_memory_current, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
+import { list_input_watch_cancellations } from "../context/session-results.js";
 import { list_input_watch_registrations } from "../context/session-search.js";
 import { is_market_watch_tool, parse_session_reply, session_tools, watch_registration_receipt } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result } from "../contracts/market.js";
@@ -49,13 +50,11 @@ const system = "You are Hrafn in one TradingSession. Answer the active input in 
   + "context.memory_save_failed means a save is unresolved for the active input. For record_memory, use the exact revision of a current, readable ContextRecord. "
   + "If only the active input supports the memory, first record_evidence and wait for its receipt. Keep the same memory content when retrying with corrected sources. "
   + "If you cannot retry, say the memory was not saved. A successful record_evidence call alone does not save a memory. "
-  + "When a memory failure remains and you also have independent results to report, finish with record_input_processing, "
-  + "memory_failure_acknowledged: true, and only those independent results in the reply (up to 3900 characters). Core adds the memory outcome. "
-  + "Core rejects a mixed-result completion without this acknowledgement or when the combined reply exceeds 4096 characters; rewrite the independent results and finish again. "
+  + "If a memory outcome remains unresolved, finish the input without making a proposal or recording an order decision. "
+  + "Core reports the memory outcome and independent verified results, and asks the user to send other questions separately. "
   + "Finish with text up to 4096 characters or record_input_processing. Do not disclose internal IDs.";
 
 const stale_registration = z.strictObject({ kind: z.literal("rejected"), reason: z.literal("item_not_applicable") });
-const memory_ref = z.object({ record_ref: z.uuid(), revision: z.int().positive() });
 
 export function build_session_request(db: DatabaseSync, claim: RunClaim, model: string, active: string, visible: readonly string[]) {
   if (claim.scope.kind !== "session") throw new Error("Expected Session scope");
@@ -65,10 +64,11 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const registered_watches = new Set(registrations.map(receipt => receipt.watch_ref));
   const context = { ...build_session_context(db, session_ref, scope_ref, active),
     ...(registrations.length && { watch_registrations: registrations.slice(0, 32) }),
-    ...(get_memory_failure_notice(db, active) && { memory_save_failed: true }) };
+    ...(get_input_memory_failure(db, active) && { memory_save_failed: true }) };
   const basis = get_session_basis(db, session_ref, active);
   const messages: MessageParam[] = [];
   const watch_registration_failures: { tool_use_id: string; reason: z.infer<typeof stale_registration>["reason"] }[] = [];
+  const cancellations = new Set(list_input_watch_cancellations(db, session_ref, active).map(row => row.tool_call_ref));
   const previous = db.prepare(`SELECT m.id,m.request_json,m.response_json,s.tool_call_refs_json,
     (m.request_json->>'$.messages[0].content')->>'$.basis.version_ref' version_ref FROM model_calls m
     JOIN agent_steps s ON s.id=m.step_id JOIN checkpoints c ON c.id=m.input_checkpoint_id
@@ -78,13 +78,14 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     const model_call_ref = z.uuid().parse(row.id);
     const request_json = z.string().parse(row.request_json);
     const current = is_model_session_context_current(db, session_ref, active, request_json);
-    if (!current && !is_model_session_context_current(db, session_ref, active, request_json, model_call_ref)) continue;
+    if (is_session_batch_revoked(db, claim.run_ref, model_call_ref)) continue;
     const { content, tools } = parse_session_reply(String(row.response_json));
     // The host completes text-only replies internally. If the input is still active,
     // regenerate from the current snapshot without replaying the rejected draft or receipt.
     if (!content.some(block => block.type === "tool_use")) continue;
-    if (tools.some(tool => tool.tool_name === "record_memory")
-      && (row.version_ref !== context.system.version_ref || is_session_batch_revoked(db, claim.run_ref, model_call_ref))) continue;
+    const has_memory = tools.some(tool => tool.tool_name === "record_memory");
+    const watch_context_current = current || is_model_session_context_current(db, session_ref, active, request_json, model_call_ref);
+    if (!watch_context_current && !has_memory) continue;
     const refs = z.array(z.object({ tool_use_id: z.string(), tool_call_ref: z.uuid() })).parse(JSON.parse(String(row.tool_call_refs_json)));
     const results = tools.map((tool, index) => {
       const ref = refs[index];
@@ -100,26 +101,27 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
       return { type: "tool_result" as const, tool_use_id: tool.tool_use_id, content,
         ...(saved?.status === "failed" && { is_error: true }) };
     });
-    if (current) {
-      if (results.every((result, index) => {
-        const saved: unknown = JSON.parse(result.content);
-        const name = tools[index]?.tool_name;
-        if (!result.is_error && name === "register_watch"
-          && !registered_watches.has(watch_registration_receipt.parse(saved).watch_ref)) return false;
-        if (!result.is_error && name === "record_memory"
-          && get_readable_record(db, session_ref, memory_ref.parse(saved), active)?.successor_ref !== null) return false;
-        return is_session_context_result_current(db, session_ref, active, saved);
-      })) {
-        messages.push({ role: "assistant", content }, { role: "user", content: results });
-      }
+    if (current && (!has_memory || row.version_ref === context.system.version_ref) && results.every((result, index) => {
+      const saved: unknown = JSON.parse(result.content);
+      const name = tools[index]?.tool_name;
+      if (!result.is_error && name === "register_watch"
+        && !registered_watches.has(watch_registration_receipt.parse(saved).watch_ref)) return false;
+      const ref = refs[index];
+      if (!result.is_error && name === "record_memory" && (!ref || !is_input_memory_current(db, active, ref.tool_call_ref))) return false;
+      return is_session_context_result_current(db, session_ref, active, saved);
+    })) {
+      messages.push({ role: "assistant", content }, { role: "user", content: results });
       continue;
     }
-    // These cancellations account for the changed list. Replay their receipts with the fresh Session context.
-    const cancellation_ids = new Set(tools.filter(tool => tool.tool_name === "cancel_watch").map(tool => tool.tool_use_id));
-    const cancellation_results = results.filter(result => cancellation_ids.has(result.tool_use_id));
-    if (!cancellation_results.some(result => !result.is_error)) continue;
-    const cancellations = content.filter(block => block.type === "tool_use" && cancellation_ids.has(block.id));
-    messages.push({ role: "assistant", content: cancellations }, { role: "user", content: cancellation_results });
+    // A current cancellation receipt is independent of the stale context or memory sibling.
+    const cancellation_results = results.filter((result, index) => {
+      const ref = refs[index];
+      return !result.is_error && ref && cancellations.has(ref.tool_call_ref);
+    });
+    if (!cancellation_results.length) continue;
+    const cancellation_ids = new Set(cancellation_results.map(result => result.tool_use_id));
+    const cancellation_uses = content.filter(block => block.type === "tool_use" && cancellation_ids.has(block.id));
+    messages.push({ role: "assistant", content: cancellation_uses }, { role: "user", content: cancellation_results });
     // Keep the rejection fact in the fresh context without replaying the stale registration arguments.
     for (const [index, result] of results.entries()) {
       if (!result.is_error || tools[index]?.tool_name !== "register_watch") continue;

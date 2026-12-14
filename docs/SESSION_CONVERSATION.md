@@ -65,7 +65,9 @@ chat09b result --scope "session:$sid" --request-id demo-ask-09b
 
 模型可引用本 Session 的系统版本、观察、证据、历史讨论和 Memory。核对记录引用时，用 `chat09b session "$sid"` 查看 `context.records` 和 `context.links`，对照 `record_ref` 和 `revision`。Watch 的 `basis` 可省略，填写时须引用当前的证据或更正记录。Memory 的 `sources` 须引用可读且未被替代的 ContextRecord。若素材只在当前消息里，先用 `record_evidence` 保存为未核实证据，再用其成功回执中的 `record_ref` 和 `revision` 保存 Memory。[Session 工具](../src/tool_runtime/README.md)
 
-当前输入的记忆保存被拒且尚未用当前可读来源成功重试时，`context.memory_save_failed` 提醒模型重试或说明未保存。core 会在回复及失败输入的结束提示中明确说明记忆未保存。若查询、证据、观察注册或取消等其他工具已成功，普通完成回复不会被悄悄替换成只有失败提示；模型须用 `record_input_processing`、`memory_failure_acknowledged: true` 重新表达其他结果，core 再附加记忆结果。模型正文宜限 3900 字符；合并后超过 4096 字符会拒绝完成，留待模型缩短重写，不截断正文。依赖新证据或注册回执的操作须等下一轮工具结果。撤权检查仍然适用，后续独立输入不继承该失败标记。
+core 按当前输入中每段完全相同的 Memory 内容核对最后一次提交。重复回执须指向当前仍可用的原始写入。依据被更正、权限失效或版本变化时，曾写入的记录也可能无法核实。`context.memory_save_failed` 提醒模型用准确的当前来源重试。
+
+仍有未核实项时，core 输出保存失败、曾写入但当前无法核实、以及同批其他已核实保存的数量。回复也保留可核对的证据、普通观察登记和取消，以及仍适用的查询摘要。自由回答需要分开提问，待确认事项继续阻止确认。旧批次里的 `memory_failure_acknowledged` 仅用于恢复解析。该状态下模型不能用提案或订单决定直接结束输入。前序工具失败时，同批的完成调用仍会拒绝；后续输入可独立处理。
 
 新模型请求的 `context.watch_registrations` 最多列出当前输入最近 32 条成功提交的普通观察注册回执。即使旧查询结果失效，agent 也能从持久 ToolCall 和适用的 Watch 读取这条写入事实。已取消或已替换的 Watch 不进入新回执列表。续跑时 core 重新检查原输入的权限和回执适用性，也检查仅出现在 `register_watch` 工具结果中的回执。续跑同一取消批次时，历史回执仍须归属原注册输入。只有归属本轮取消输入和同一模型调用的成功取消回执可解释批次内的状态变化。外部取消仍会使依赖该注册回执的旧内容失效。回执中的 `pending` 表示注册申请已保存，实际监测状态取决于 Watch 状态和行情来源。有已确认的系统版本时可申请一次定时复查，取消普通观察须核对当前修订号。
 

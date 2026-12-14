@@ -5,8 +5,9 @@ import { source_version } from "../contracts/facts.js";
 import type { SessionInput } from "../contracts/session.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
 import { market_watch_reply } from "../contracts/watch.js";
-import { build_session_context, get_memory_failure_notice, get_readable_record, prior_user_discussion, read_session_history } from "../context/conversation.js";
+import { build_memory_failure_notice, build_session_context, get_input_memory_failure, get_readable_record, prior_user_discussion, read_session_history } from "../context/conversation.js";
 import { record_evidence } from "../context/evidence.js";
+import { build_input_memory_failure_reply } from "../context/session-results.js";
 import { record_fact_attribution } from "../trading/fact-attribution.js";
 import { apply_watch_command } from "../watch/lifecycle.js";
 
@@ -29,16 +30,13 @@ function record_input_processing(db: DatabaseSync, { input, target, kind }: Sess
     }
   }
   const blocking = args.kind === "blocking_clarification";
-  const memory_failure = kind === "user" ? get_memory_failure_notice(db, input_ref) : undefined;
-  // A mixed result needs a fresh reply: replacing it with only the memory notice would lose the other results.
-  if (memory_failure && !blocking && !args.memory_failure_acknowledged && db.prepare(`SELECT 1 FROM tool_calls
-    WHERE input_id=? AND status='succeeded' AND tool_name NOT IN ('record_memory','record_input_processing') LIMIT 1`).get(input_ref)) return null;
-  let outcome = kind === "fixed_watch" ? { kind: "no_reply" as const, reason: "already_addressed", explanation: "Fixed reminder recorded by core" }
-    : blocking ? { kind: "reply" as const, reply: args.question } : args.outcome;
-  if (memory_failure) {
-    const reply = outcome.kind === "reply" && (blocking || args.memory_failure_acknowledged) ? outcome.reply.content : "";
-    outcome = { kind: "reply", reply: { content: reply ? `${memory_failure}\n\n${reply}` : memory_failure } };
-  }
+  const memory_failure = kind === "user" ? get_input_memory_failure(db, input_ref) : undefined;
+  const question = blocking ? memory_failure ? { content: "请单独说明要如何处理待确认事项。" } : args.question : null;
+  const outcome = memory_failure ? { kind: "reply" as const, reply: { content: [
+    build_input_memory_failure_reply(db, session_ref, input_ref, build_memory_failure_notice(memory_failure)), question?.content,
+  ].filter(Boolean).join("\n") } }
+    : kind === "fixed_watch" ? { kind: "no_reply" as const, reason: "already_addressed", explanation: "Fixed reminder recorded by core" }
+    : args.kind === "blocking_clarification" ? { kind: "reply" as const, reply: args.question } : args.outcome;
   if (outcome.kind === "reply" && outcome.reply.content.length > 4096) return null;
   const message_ref = outcome.kind === "reply" ? randomUUID() : null;
   if (outcome.kind === "reply") {
@@ -50,11 +48,12 @@ function record_input_processing(db: DatabaseSync, { input, target, kind }: Sess
         http ? '{"kind":"api_available"}' : null);
   }
   const processing = JSON.stringify({ kind: "session", result: { session_ref }, message_ref, tool_call_ref: host.tool_call_ref,
-    basis: blocking ? "blocking_clarification" : args.basis, outcome: outcome.kind === "reply" ? { kind: "reply" } : outcome });
+    basis: blocking ? "blocking_clarification" : memory_failure ? "memory_result" : args.basis,
+    ...(memory_failure && { memory_failure }), outcome: outcome.kind === "reply" ? { kind: "reply" } : outcome });
   const changed = db.prepare(`UPDATE inbox_events SET semantic_status=?,needs_clarification=?,clarification_json=?,
       clarification_message_id=?,processed_at=CASE WHEN ?=0 THEN max(received_at,?) END,processing_json=?
     WHERE id=? AND scope_id=? AND run_id=? AND semantic_status='pending' AND processing_json IS NULL`)
-    .run(blocking ? "needs_clarification" : "processed", Number(blocking), blocking ? JSON.stringify(args) : null,
+    .run(blocking ? "needs_clarification" : "processed", Number(blocking), question ? JSON.stringify({ ...args, question }) : null,
       blocking ? message_ref : null, Number(blocking), now, processing, input_ref, scope_ref, host.run_ref);
   if (changed.changes !== 1) throw new Error("Input processing conflict");
   return blocking ? { kind: args.kind, clarification_ref: input_ref, question_message_ref: message_ref, targets: args.targets }

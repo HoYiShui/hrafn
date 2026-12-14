@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { get_memory_failure_notice } from "../context/conversation.js";
+import { build_memory_failure_notice, get_input_memory_failure } from "../context/conversation.js";
 import { get_episode_history_grants, is_readable_account_attribution } from "../context/episode-history.js";
 import { session_receipt } from "../contracts/conversation.js";
 import { refuse_session_command, type SessionInput, type SessionResult } from "../contracts/session.js";
@@ -167,19 +167,25 @@ function recovery(db: DatabaseSync, input_ref: string): {
   return { kind: "finish_text", channel, effects: [...effects] };
 }
 
-export function get_failed_text_notice(db: DatabaseSync, input_ref: string) {
+function get_memory_failure_notice(db: DatabaseSync, input_ref: string) {
+  const failure = get_input_memory_failure(db, input_ref);
+  return failure && build_memory_failure_notice(failure);
+}
+
+export function get_failed_text_notice(db: DatabaseSync, input_ref: string, format: "current" | "legacy" = "current") {
   const paused = db.prepare(`SELECT 1 FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id
     WHERE e.id=? AND (r.status='failed' AND r.error_json->>'$.kind'='model_unavailable'
       OR EXISTS (SELECT 1 FROM checkpoints f WHERE f.run_id=r.id AND ${failed_session_input_ref}=e.id
         AND f.state_json->>'$.reason'='model_unavailable'))`).get(input_ref);
-  const memory = get_memory_failure_notice(db, input_ref);
+  const memory = format === "current" ? get_memory_failure_notice(db, input_ref) : undefined;
   const notice = `${memory ? `\n${memory}\n` : ""}${paused ? model_pause_notice : ""}`;
   const action = recovery(db, input_ref);
   if (!action) return `处理失败。${notice}仍有待核对的调用、业务记录或关联澄清，不能放弃。确认仍被阻止。`;
   if (action.kind === "withdraw_text") return `处理失败。${notice}${get_pending_text_notice(action.channel, input_ref)}`;
   const command = action.channel === "telegram" ? `/finish ${input_ref}`
     : `POST /v1/sessions/<session_ref>\n${JSON.stringify({ kind: action.kind, input_ref })}`;
-  return `回复失败，已保存 ${action.effects.length} 条记录（${action.effects.slice(0, 4).join("、")}）。${notice}请核对已保存的记录，勿重复提交。` +
+  const instruction = format === "legacy" ? "请核对记录，勿重发。" : "请核对已保存的记录，勿重复提交。";
+  return `回复失败，已保存 ${action.effects.length} 条记录（${action.effects.slice(0, 4).join("、")}）。${notice}${instruction}` +
     `原发送者可明确结束本条讨论，保留已保存的效果。未批准任何操作，之后须重新确认。\n${command}`;
 }
 
