@@ -1,4 +1,5 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { watch_registration_receipt } from "../contracts/conversation.js";
 import { episode_evidence_source } from "../contracts/session-history.js";
@@ -10,6 +11,7 @@ import { are_model_facts_current, build_episode_context, get_episode_evidence_co
   has_readable_recap_body, is_episode_evidence, is_session_recap } from "./episode-history.js";
 import { can_reference_position_review } from "./position-review.js";
 import { get_session_history_result, is_session_history_snapshot_current, list_input_watch_registrations, type WatchCancellationBatch } from "./session-search.js";
+import { get_delivered_watch_closes } from "./watch-closes.js";
 
 const readable = `r.session_id=? AND r.account_id IS NULL AND (r.kind IN ('memory','summary','evidence','correction','attribution')
   OR (r.kind='receipt' AND r.source='discussion') OR r.kind='observation' OR ${is_session_recap} OR ${is_episode_evidence})`;
@@ -199,6 +201,20 @@ function get_reply_request(db: DatabaseSync, input_ref: string) {
   return row && reply_request.parse(row);
 }
 
+function get_readable_delivered_watch_closes(db: DatabaseSync, session: string, active: string) {
+  try {
+    return get_delivered_watch_closes(db, session, active, (input_ref, request_json) => {
+      const contexts = get_model_contexts(request_json);
+      return contexts.length > 0 && context_snapshot.safeParse(contexts[0]).success
+        && are_session_contexts_current(db, session, input_ref, contexts);
+    }, source => !!get_readable_record(db, session, source, active));
+  } catch (error) {
+    if (!(error instanceof SyntaxError || error instanceof z.ZodError)) throw error;
+    // Historical inputs with an unrecognized saved context cannot substantiate a close.
+    return undefined;
+  }
+}
+
 function are_session_contexts_current(db: DatabaseSync, session: string, active: string, contexts: unknown[], batch?: WatchCancellationBatch) {
   const read_record = (db: DatabaseSync, session: string, source: Parameters<typeof get_readable_record>[2], active: string) =>
     get_readable_record(db, session, source, active, batch);
@@ -212,6 +228,8 @@ function are_session_contexts_current(db: DatabaseSync, session: string, active:
     if (typeof snapshot === "object" && snapshot !== null && "history_query" in snapshot
       && (!("input_ref" in snapshot) || snapshot.input_ref !== active)) return false;
     if (!is_session_history_snapshot_current(db, session, snapshot, read_record, batch)) return false;
+    if (typeof snapshot === "object" && snapshot !== null && "delivered_watch_closes" in snapshot
+      && !isDeepStrictEqual(snapshot.delivered_watch_closes, get_readable_delivered_watch_closes(db, session, active))) return false;
     if (typeof snapshot === "object" && snapshot !== null && "watch_registrations" in snapshot) {
       const saved = z.array(watch_registration_receipt).safeParse(snapshot.watch_registrations);
       if (!saved.success) return false;
@@ -349,8 +367,9 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
     ORDER BY v.rowid DESC LIMIT 8`).all(session);
   const order_binding = db.prepare(`SELECT id binding_ref,account_id account_ref,binding_generation generation
     FROM account_bindings WHERE session_id=? AND status='active'`).get(session);
+  const delivered_watch_closes = get_readable_delivered_watch_closes(db, session, active);
   return { system, ongoing_episode_version, records, watches, pending_items, clarifications, history, order_views, order_binding,
-    ...build_episode_context(db, session, grants) };
+    ...(delivered_watch_closes && { delivered_watch_closes }), ...build_episode_context(db, session, grants) };
 }
 
 const input_row = z.object({ seq: z.int(), received_at_ms: z.int(), source: z.string(), payload_json: z.string() });

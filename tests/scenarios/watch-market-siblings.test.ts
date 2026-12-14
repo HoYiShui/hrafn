@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdtempDisposableSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { Decimal } from "decimal.js";
@@ -40,9 +42,14 @@ const close_request = z.object({ system: z.string(), tools: z.array(z.object({ n
 const close_input = z.object({ inputs: z.tuple([z.object({ active: z.literal(true),
   event: z.object({ kind: z.literal("market_observation"), checks: z.array(close_check) }) })]) });
 
-function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000) {
-  const db = new DatabaseSync(":memory:");
+function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000, db_path = ":memory:") {
+  let db = new DatabaseSync(db_path);
   t.after(() => db.close());
+  function reopen_for_tests() {
+    db.close();
+    db = new DatabaseSync(db_path);
+    db.exec("PRAGMA foreign_keys=ON");
+  }
   db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
   t.mock.timers.enable({ apis: ["Date"], now: slot + 11_000 });
   function run<R>(op: { mode: "read" | "write"; run(db: DatabaseSync, args: unknown): R }, args: unknown) {
@@ -77,7 +84,7 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000) {
   }
   const btc_ref = register_for_tests(btc);
   const eth_ref = register_for_tests(eth);
-  function sample_for_tests(at: number, bid: string) {
+  function sample_for_tests(at: number, bid: string, missing_interval?: string) {
     const checked_at_ms = at + 11_000;
     const tickets = market_watch_operations.list_due_market_watches.run(db, { slot: at });
     const readings = tickets.map(({ query }) => {
@@ -85,9 +92,11 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000) {
         instrument: query.instrument, observed_at_ms: checked_at_ms, source_time_ms: at };
       const sample = query.kind === "candle_close" ? { ...identity, kind: "candles", basis: "perpetual_trade_ohlcv",
         interval: query.interval, as_of_ms: at, requested_count: 1, missing_count: 0, forming_excluded: false,
-        candles: [{ open_time_ms: at - hour, close_time_ms: at, open: "100", high: "103", low: "99", close: "102", volume: "3" }] }
+        candles: [{ open_time_ms: at - candle_interval_ms[query.interval], close_time_ms: at, open: "100", high: "103",
+          low: "99", close: "102.0000000000000000001", volume: "3" }] }
         : { ...identity, kind: "best_bid", price: bid };
-      return { query, sample };
+      return { query, sample: query.kind === "candle_close" && query.interval === missing_interval
+        ? { status: "unknown", reason: "no_fresh_data" } : sample };
     });
     run(market_watch_operations.record_market_watch_samples, { slot: at, checked_at_ms, tickets, readings });
   }
@@ -101,8 +110,8 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000) {
   }
   const events_for_tests = () => db.prepare("SELECT * FROM inbox_events WHERE source=? ORDER BY seq")
     .all(market_watch_source).map(row => event_row.parse(row));
-  const auth = { core_instance: randomUUID(), api_enabled: true, telegram: { source, users: [user_id], chats: [chat_id] } };
-  function start_model_for_tests(scope = scope_ref) {
+  function start_model_for_tests(scope = scope_ref, users = [user_id]) {
+    const auth = { core_instance: randomUUID(), api_enabled: true, telegram: { source, users, chats: [chat_id] } };
     const claim = run(ops.claim_scope_work, { scope_ref: scope, lease_owner: randomUUID(), lease_ms: 60_000 });
     assert.ok(claim);
     const work = { scope: claim.scope, run_ref: claim.run_ref, claim_generation: claim.claim_generation };
@@ -121,7 +130,7 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000) {
       return { model_call_ref, request: session_request.parse({ kind: "session_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
         host: { ...work, core_instance: auth.core_instance, input_ref: input.active_input_ref, tool_call_ref: call.tool_call_ref, model_call_ref } }) };
     }
-    function complete_for_tests(text: string) {
+    function complete_for_tests(text: Parameters<typeof reply_for_tests>[0]) {
       const { model_call_ref, request } = reply_for_tests(text);
       run(ops.register_session_tool, { ...auth, request });
       const receipt = run(ops.commit_session_tool, { ...auth, request });
@@ -142,8 +151,9 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000) {
   const replies_for_tests = () => db.prepare("SELECT * FROM outbox_messages WHERE dedupe_key LIKE ? ORDER BY rowid").all(`${market_watch_reply}%`);
   const advance_for_tests = () => run(watch_operations.advance_watches, undefined);
   const recover_for_tests = () => run(watch_operations.recover_watch_work, undefined);
-  return { db, run, slot, scope_ref, btc_ref, eth_ref, create_session_for_tests, register_for_tests, sample_for_tests,
-    cancel_for_tests, events_for_tests, start_model_for_tests, replies_for_tests, claim_reply_for_tests, advance_for_tests, recover_for_tests };
+  return { get db() { return db; }, run, slot, scope_ref, btc_ref, eth_ref, create_session_for_tests, register_for_tests, sample_for_tests,
+    cancel_for_tests, events_for_tests, start_model_for_tests, replies_for_tests, claim_reply_for_tests, advance_for_tests, recover_for_tests,
+    reopen_for_tests };
 }
 
 test("the first close Watch request carries three closed OHLCV bars per due interval", async t => {
@@ -242,6 +252,105 @@ test("a full Telegram Watch reply preserves the notification at the delivery lim
   assert.equal(JSON.parse(reply.content_json).text, analysis);
   f.run(ops.record_outbox_outcome, { ...reply, now: Date.now(), outcome: { kind: "sent", remote_id: "501" } });
   assert.equal(f.replies_for_tests()[0]?.status, "sent");
+});
+
+test("Session recalls delivered UTC closes after cancellation and database reopen", t => {
+  const directory = mkdtempDisposableSync(join(tmpdir(), "hrafn-recall-"));
+  const f = start_siblings_for_tests(t, Date.UTC(2028, 2, 1), join(directory.path, "session.db"));
+  t.after(() => directory.remove());
+  const deliver_for_tests = (remote_id: string) => {
+    const reply = f.claim_reply_for_tests();
+    assert.equal(f.run(ops.is_outbox_claim_current, { ...reply, source, users: [user_id] }), true);
+    f.run(ops.record_outbox_outcome, { ...reply, now: Date.now(), outcome: { kind: "sent", remote_id } });
+  };
+  deliver_for_tests("500");
+  const account_ref = randomUUID();
+  const session_ref = z.uuid().parse(f.db.prepare("SELECT session_id FROM conversation_scopes WHERE id=?").get(f.scope_ref)?.session_id);
+  f.db.prepare(`INSERT INTO accounts (id,exchange,network,external_account_id,credential_config_ref,capabilities_json,
+    read_authorization_json,schema_version,created_at) VALUES (?,'backpack','replay','synthetic-recall','core:backpack:read',
+    '{"read_only":true}','{"account_facts":true,"revision":1}',1,0)`).run(account_ref);
+  const command_for_tests = (command: unknown) => {
+    const result = f.run(ops.record_session_command, { now: Date.now(), request_id: randomUUID(), origin: { channel: "http" },
+      operation: { kind: "command", session_ref, command } });
+    assert.equal(result.kind, "receipt");
+    return z.looseObject({}).parse(JSON.parse(result.json).result);
+  };
+  const approval = command_for_tests({ kind: "account_bind", account_ref }).approve;
+  const binding_ref = z.uuid().parse(command_for_tests(approval).binding_ref);
+  f.db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
+    VALUES (?,'observation',?,?,'synthetic',1,'{"observation":"Synthetic grant-bound observation"}',1,0)`)
+    .run(randomUUID(), session_ref, JSON.stringify({ binding_ref, generation: 1, read_grant_revision: 1 }));
+  f.cancel_for_tests(f.eth_ref);
+  const fifteen = f.register_for_tests({ ...btc, trigger: { ...btc.trigger, interval: "15m" } });
+  const four_hours = f.register_for_tests({ ...btc, trigger: { ...btc.trigger, interval: "4h" } });
+  f.sample_for_tests(f.slot, "101", "4h");
+  const original = f.start_model_for_tests();
+  assert.match(original.step.model.request_json, /Synthetic grant-bound observation/);
+  original.complete_for_tests("Synthetic historical model analysis, never replay this body");
+  deliver_for_tests("501");
+
+  const silence_at = f.slot + 15 * minute;
+  t.mock.timers.setTime(silence_at + 11_000);
+  f.sample_for_tests(silence_at, "101");
+  f.start_model_for_tests().complete_for_tests({ name: "record_input_processing", input: { kind: "done", basis: "Synthetic sample",
+    outcome: { kind: "no_reply", reason: "no_action_required", explanation: "Synthetic silence" } } });
+  const failure_at = f.slot + hour;
+  t.mock.timers.setTime(failure_at + 11_000);
+  f.sample_for_tests(failure_at, "101");
+  f.start_model_for_tests().complete_for_tests("Synthetic undelivered draft");
+  const failed = f.claim_reply_for_tests();
+  f.run(ops.record_outbox_outcome, { ...failed, now: Date.now(), outcome: { kind: "response_lost" } });
+  assert.deepEqual(f.replies_for_tests().map(row => row.status), ["sent", "response_lost"]);
+  for (const ref of [f.btc_ref, fifteen, four_hours]) f.cancel_for_tests(ref);
+  f.reopen_for_tests();
+
+  const ask_for_tests = (actor: string, topic_id = "10", scope_ref = f.scope_ref) => f.run(ops.record_topic_text, {
+    authorization: { scope_ref, source, principal: { kind: "user", id: actor } },
+    source_event_id: randomUUID(), received_at: Date.now(), text: "刚才最后一根已发简报的收盘时间和价格？",
+    target: { channel: "telegram", chat_id, topic: { kind: "topic", topic_id } },
+  });
+  const read_recall_for_tests = (step: ReturnType<typeof f.start_model_for_tests>["step"]) => {
+    const snapshot = close_request.parse(JSON.parse(step.model.request_json)).messages[0].content;
+    assert.doesNotMatch(snapshot, /Synthetic historical model analysis|Synthetic undelivered draft|Synthetic silence/);
+    return JSON.parse(snapshot).context.delivered_watch_closes;
+  };
+  assert.equal(ask_for_tests(user_id, "11"), null);
+  const other_topic = f.create_session_for_tests("11");
+  assert.equal(ask_for_tests(user_id, "11", other_topic.scope_ref)?.kind, "accepted");
+  const other_session = f.start_model_for_tests(other_topic.scope_ref);
+  assert.equal(read_recall_for_tests(other_session.step), undefined);
+  other_session.complete_for_tests("No verified brief here");
+
+  const other_user = "12";
+  assert.equal(ask_for_tests(other_user)?.kind, "accepted");
+  const non_owner = f.start_model_for_tests(f.scope_ref, [user_id, other_user]);
+  assert.equal(read_recall_for_tests(non_owner.step), undefined);
+  non_owner.complete_for_tests("No verified brief available");
+
+  const active = ask_for_tests(user_id);
+  assert.equal(active?.kind, "accepted");
+  const recall = f.start_model_for_tests();
+  assert.equal(recall.step.input.active_input_ref, active?.kind === "accepted" && active.event_ref);
+  const facts = read_recall_for_tests(recall.step);
+  const close_time_utc = new Date(f.slot).toISOString();
+  assert.deepEqual(facts, { partial: true, closes: ["15m", "1h"].map(interval => ({ instrument: "BTC", interval,
+    close_time_utc, close: "102.0000000000000000001" })) });
+  assert.match(close_request.parse(JSON.parse(recall.step.model.request_json)).system, /delivered_watch_closes/);
+  const revoked = { ...recall.auth, core_instance: randomUUID(), telegram: { source, users: [other_user], chats: [chat_id] } };
+  const { scope, run_ref, claim_generation } = recall.claim;
+  assert.equal(f.run(ops.get_session_access, { ...revoked, work: { scope, run_ref, claim_generation } }).allowed, false);
+  recall.complete_for_tests(`BTC 收盘 ${close_time_utc}，收盘价 102.0000000000000000001。`);
+  const changed = f.run(ops.confirm_read_authorization, { account_ref, now: Date.now(),
+    confirmation: { action: "revoke", confirmed: true, expected_revision: 1 } });
+  assert.ok("account_facts" in changed && !changed.account_facts);
+  assert.equal(ask_for_tests(user_id)?.kind, "accepted");
+  const downgraded = f.start_model_for_tests();
+  assert.equal(read_recall_for_tests(downgraded.step), undefined);
+  const snapshot = close_request.parse(JSON.parse(downgraded.step.model.request_json)).messages[0].content;
+  assert.doesNotMatch(snapshot, /Synthetic grant-bound observation|102.0000000000000000001/);
+  downgraded.complete_for_tests("无法核对已发送简报的收盘。");
+  assert.equal(f.db.prepare("SELECT count(*) n FROM watches WHERE status IN ('active','pending')").get()?.n, 0);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
 });
 
 test("a missing history bar keeps the latest close and never bridges a gap", async t => {
