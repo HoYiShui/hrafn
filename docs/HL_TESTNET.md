@@ -78,7 +78,11 @@ Telegram 投递默认关闭。需要投递时，在 Testnet reconciler 设置 `H
 
 Testnet 的限价保护子单触发后沿用原 OID 和 cloid。`orderStatus` 可直接返回 `filled`，也可先返回 `triggered`。只有核实原品种、方向、限价、数量和 `reduceOnly`，且 `orderType` 与已批准的止盈或止损角色一致时，系统才采信触发形态。该形态要求 `isTrigger=false`、`triggerPx="0"`、`triggerCondition="Triggered"`、`tif="Gtc"`、`isPositionTpsl=false`，且 `children` 为空。
 
-触发形态的 `timestamp` 是同一子单的触发时刻。系统随订单观测保存触发相位，重启后沿用该时刻。同毫秒的成交可以核实。更早的成交、再次变更触发时刻、状态逆转或相互矛盾的终态都会进入冲突核对。迟到且一致的旧挂单快照可以忽略。父单和撤单按各自原有时序核对。
+触发形态的 `timestamp` 是同一子单的触发时刻。若旧形态 `isTrigger=true` 已报告 `triggered`，其 `statusTimestamp` 也约束该子单的成交时间。核对时沿用重启前保存的触发证据。触发同毫秒的成交可以核实。更早的成交、再次变更触发时刻、状态逆转或相互矛盾的终态都会进入冲突核对。
+
+先查到触发形态时，系统保存随后首份一致的旧形态观测，当前订单状态仍以触发形态为准。后续旧形态的原始 `timestamp` 必须与已保存的观测一致。
+
+父单明确拒绝且零成交时，已核实的子单触发或成交与父单证据冲突。证据无论在哪轮到达，核对都会冻结，`history_complete` 保持为 `false`，并请求人工核对。本轮订单、成交和相关通知一起回滚。父单状态未知时，子单成交先作为待核对证据保存。父单状态补齐后，系统继续核对这些成交。
 
 `siblingFilledCanceled` 快照沿用兄弟单的原触发形态。该快照缺少最终累计成交量，`history_complete` 保持为 `false`，保护状态保持为 `unknown`。执行摘要只统计已核实的逐笔成交。单凭兄弟单取消状态不会发出保护失败或人工核对通知。
 

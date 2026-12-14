@@ -288,6 +288,117 @@ for (const { side, role, middle } of [
   });
 }
 
+for (const order of ["parent first", "child first", "together"] as const) {
+  test(`Testnet freezes rejection and protection activation seen ${order} before fills arrive`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: true });
+    const at = f.sent_at + 20;
+    const rejected = f.order_for_tests("rejected", "1", at - 10);
+    const filled = f.order_for_tests("filled", "0", at, { identity: child, oid: 43, native: triggered_limit_for_tests(at) });
+    const fill = { ...f.fill_for_tests(at, "1", "120", 2), oid: 43, side: "A" };
+    let conflicting = [rejected, filled];
+    if (order !== "together") {
+      const [first, second] = order === "parent first" ? [rejected, filled] : [filled, rejected];
+      assert.equal(f.place.run([first], null).state, order === "parent first" ? "failed" : "unknown");
+      conflicting = [second];
+      await f.restart_for_tests();
+    }
+    const saved = f.db.prepare("SELECT * FROM orders").all();
+    const before_page = f.place.run(conflicting, null);
+    await f.restart_for_tests();
+    const after_page = f.place.run([], [fill]);
+    assert.deepEqual({ before: [before_page.state, before_page.history_complete], after: [after_page.state, after_page.history_complete],
+      job: f.place.job(), fills: f.db.prepare("SELECT count(*) n FROM fills").get()?.n, notices: f.place.notices_for_tests() },
+    { before: ["conflict", false], after: ["conflict", false], job: "queued", fills: 0, notices: ["manual_review"] });
+    assert.deepEqual(f.db.prepare("SELECT * FROM orders").all(), saved);
+  });
+}
+
+for (const parent_status of ["filled", "rejected"] as const) {
+  test(`Testnet retains a child's same-millisecond fill until the parent is known ${parent_status}`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: true });
+    const at = f.sent_at + 20;
+    const activated = f.order_for_tests("filled", "0", at, { identity: child, oid: 43, native: triggered_limit_for_tests(at) });
+    const fill = { ...f.fill_for_tests(at, "1", "120", 2), oid: 43, side: "A" };
+    const pending = f.place.run([activated], [fill]);
+    assert.equal(pending.state, "unknown");
+    assert.equal(pending.history_complete, false);
+    assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+    assert.deepEqual(f.place.notices_for_tests(), []);
+    await f.restart_for_tests();
+    const rejected = parent_status === "rejected";
+    const parent = f.order_for_tests(parent_status, rejected ? "1" : "0", at);
+    const summary = f.place.run([parent], rejected ? [] : [f.fill_for_tests(at, "1")]);
+    assert.equal(summary.state, rejected ? "conflict" : "succeeded");
+    assert.equal(summary.history_complete, !rejected);
+    assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, rejected ? 0 : 2);
+    assert.deepEqual(f.place.notices_for_tests(), rejected ? ["manual_review"] : ["fill", "fill"]);
+  });
+}
+
+test("Testnet freezes a fill for a receipt-bound protection OID when its parent is rejected", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: true });
+  const at = f.sent_at + 20;
+  f.place.record_receipt_for_tests([build_report_for_tests(child, "43")]);
+  assert.equal(f.place.run([f.order_for_tests("rejected", "1", at)], null).state, "failed");
+  await f.restart_for_tests();
+  const fill = { ...f.fill_for_tests(at, "1", "120", 2), oid: 43, side: "A" };
+  const summary = f.place.run([], [fill]);
+  assert.equal(summary.state, "conflict");
+  assert.equal(summary.history_complete, false);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+  assert.deepEqual(f.place.notices_for_tests(), ["manual_review"]);
+});
+
+test("Testnet retains the first delayed original creation time without reverting a triggered protection", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: "both" });
+  const at = f.sent_at + 20;
+  const opts = { identity: child, oid: 43 };
+  const filled = f.order_for_tests("filled", "0", at, { ...opts, native: triggered_limit_for_tests(at) });
+  const parent = f.order_for_tests("filled", "0", at - 10);
+  const initial = f.place.run([parent, filled], [f.fill_for_tests(at - 10, "1")]);
+  const saved_order = () => f.db.prepare("SELECT * FROM orders WHERE exchange_order_id='43'").get();
+  const saved = saved_order();
+  const original_at = f.sent_at + 5;
+  const original = (timestamp: number) => f.order_for_tests("open", "1", at - 1, { ...opts,
+    native: { timestamp, orderType: "Take Profit Limit" } });
+  assert.deepEqual(f.place.run([original(original_at)], null), initial);
+  assert.deepEqual(saved_order(), saved);
+  await f.restart_for_tests();
+  assert.deepEqual(f.place.run([original(original_at)]), initial);
+  assert.deepEqual(saved_order(), saved);
+  const fill = { ...f.fill_for_tests(at, "1", "120", 2), oid: 43, side: "A" };
+  const summary = f.place.run([original(original_at + 1)], [fill]);
+  assert.equal(summary.state, "conflict");
+  assert.equal(summary.history_complete, false);
+  assert.deepEqual(saved_order(), saved);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 1);
+  assert.deepEqual(f.place.notices_for_tests(), ["fill", "manual_review"]);
+});
+
+for (const offset of [-1, 0]) {
+  test(`Testnet checks a protection fill at original trigger status time ${offset}ms after restart`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: true });
+    const at = f.sent_at + 20;
+    const opts = { identity: child, oid: 43, native: { orderType: "Take Profit Limit" } };
+    const parent = f.order_for_tests("filled", "0", at - 10);
+    assert.equal(f.place.run([parent, f.order_for_tests("open", "1", at - 10, opts)], [f.fill_for_tests(at - 10, "1")]).state, "succeeded");
+    assert.equal(f.place.run([f.order_for_tests("triggered", "1", at, opts)], null).orders[1]?.status, "unknown");
+    await f.restart_for_tests();
+    const fill = { ...f.fill_for_tests(at + offset, "1", "120", 2), oid: 43, side: "A" };
+    const summary = f.place.run([], [fill]);
+    assert.equal(summary.state, offset < 0 ? "conflict" : "succeeded");
+    assert.equal(summary.history_complete, false);
+    assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, offset < 0 ? 1 : 2);
+    assert.deepEqual(f.place.notices_for_tests(), offset < 0 ? ["fill", "manual_review"] : ["fill", "fill"]);
+    if (offset === 0) {
+      await f.restart_for_tests();
+      const filled = f.order_for_tests("filled", "0", at, { identity: child, oid: 43, native: triggered_limit_for_tests(at) });
+      assert.equal(f.place.run([filled]).history_complete, true);
+      assert.deepEqual(f.place.notices_for_tests(), ["fill", "fill"]);
+    }
+  });
+}
+
 for (const [name, change] of Object.entries({
   "wrong role type": { orderType: "Stop Limit" },
   "market order type": { orderType: "Take Profit Market" },

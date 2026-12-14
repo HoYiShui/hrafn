@@ -161,9 +161,20 @@ function record_testnet_order(db: DatabaseSync, row: Row, request: TestnetReques
     || (prior.filled_quantity !== null && prior.filled_quantity !== "0"))) throw new TestnetEvidenceConflict();
   if (is_protection && prior && prior_trigger && !triggered) {
     // A delayed original snapshot may describe the trigger millisecond itself.
-    if ((fact.status === "open" || fact.native_status === "triggered") && fact.exchange_updated_at <= prior.created_at
-      && (prior_trigger.original_created_at_ms === null || fact.created_at_ms === prior_trigger.original_created_at_ms)) return;
-    throw new TestnetEvidenceConflict();
+    if ((fact.status !== "open" && fact.native_status !== "triggered") || fact.exchange_updated_at > prior.created_at) {
+      throw new TestnetEvidenceConflict();
+    }
+    const original_created_at = prior_trigger.original_created_at_ms ?? db.prepare(`SELECT content_json->>'$.fact.created_at_ms' created_at
+      FROM context_records WHERE session_id=? AND account_id=? AND kind='observation' AND created_at>=?
+        AND scope_json->>'attempt_ref'=? AND scope_json->>'binding_ref'=? AND source='hyperliquid:testnet:protection_original'
+        AND content_json->>'$.fact.exchange_order_id'=? AND content_json->>'$.fact.client_order_id'=?`)
+      .get(row.session_ref, row.account_ref, row.sent_at, row.attempt_ref, row.binding_ref, fact.exchange_order_id, identity.cloid)?.created_at;
+    if (original_created_at === undefined) {
+      record_testnet_evidence(db, row, "observation", "protection_original", observation, now, observed_at);
+    } else if (fact.created_at_ms !== original_created_at) {
+      throw new TestnetEvidenceConflict();
+    }
+    return;
   }
   if (prior) {
     if ((!activates && prior.created_at !== fact.created_at_ms)
@@ -215,22 +226,30 @@ const cumulative_snapshot = z.object({ oid: z.string(), cloid: z.string(), excha
 type CumulativeSnapshot = z.output<typeof cumulative_snapshot>;
 const saved_fill = z.object({ exchange_fill_id: z.string(), price: z.string(), quantity: z.string(), executed_at: z.int() });
 
-function list_testnet_snapshots_by_oid(db: DatabaseSync, row: Row) {
+const protection_trigger_snapshot = cumulative_snapshot.omit({ quantity: true });
+type OrderHistory = { snapshots: CumulativeSnapshot[]; original_triggered_at?: number };
+
+function list_testnet_order_history_by_oid(db: DatabaseSync, row: Row) {
   // Use the session, kind, and creation range index to read this attempt's accepted history.
-  const snapshots = new Map<string, CumulativeSnapshot[]>();
+  const histories = new Map<string, OrderHistory>();
   const records = db.prepare(`SELECT content_json->>'$.fact.exchange_order_id' oid,content_json->>'$.fact.client_order_id' cloid,
     content_json->>'$.fact.exchange_updated_at' exchange_updated_at,content_json->>'$.fact.filled_quantity' quantity
     FROM context_records WHERE session_id=? AND kind='observation' AND created_at>=? AND account_id=?
       AND scope_json->>'attempt_ref'=? AND scope_json->>'binding_ref'=? AND source='hyperliquid:testnet:rest_order_status'
-      AND content_json->>'$.fact.filled_quantity' IS NOT NULL
+      AND (content_json->>'$.fact.filled_quantity' IS NOT NULL
+        OR (content_json->>'$.details.is_trigger'=1 AND content_json->>'$.fact.native_status'='triggered'))
     ORDER BY exchange_updated_at`).all(row.session_ref, row.sent_at, row.account_ref, row.attempt_ref, row.binding_ref);
   for (const record of records) {
-    const snapshot = cumulative_snapshot.parse(record);
-    const history = snapshots.get(snapshot.oid);
-    if (history) history.push(snapshot);
-    else snapshots.set(snapshot.oid, [snapshot]);
+    const oid = z.string().parse(record.oid);
+    const history = histories.get(oid) ?? { snapshots: [] };
+    if (record.quantity === null) {
+      history.original_triggered_at ??= protection_trigger_snapshot.parse(record).exchange_updated_at;
+    } else {
+      history.snapshots.push(cumulative_snapshot.parse(record));
+    }
+    histories.set(oid, history);
   }
-  return snapshots;
+  return histories;
 }
 
 function get_testnet_fill_gap_at(order: ObservedOrder, snapshots: readonly CumulativeSnapshot[],
@@ -262,10 +281,12 @@ function get_testnet_fill_gap_at(order: ObservedOrder, snapshots: readonly Cumul
   return first_gap_at;
 }
 
-function record_testnet_fills(db: DatabaseSync, row: Row, order: ObservedOrder, identity: TestnetOrderIdentity,
-  evidence: readonly FillEvidence[], snapshots: readonly CumulativeSnapshot[], now: number, delivery: TestnetNoticeDelivery) {
+function get_testnet_fill_evidence(db: DatabaseSync, row: Row, order: ObservedOrder, identity: TestnetOrderIdentity,
+  evidence: readonly FillEvidence[], history: OrderHistory | undefined) {
   const fills = new Map<string, FillFact>();
-  for (const { fact: fill, observed_at_ms } of evidence) {
+  const new_fills: FillEvidence[] = [];
+  for (const entry of evidence) {
+    const { fact: fill } = entry;
     const prior = fills.get(fill.exchange_fill_id);
     if (prior && JSON.stringify(prior) === JSON.stringify(fill)) continue;
     if (prior && (prior.exchange_order_id === order.exchange_order_id || fill.exchange_order_id === order.exchange_order_id)) {
@@ -274,19 +295,22 @@ function record_testnet_fills(db: DatabaseSync, row: Row, order: ObservedOrder, 
     fills.set(fill.exchange_fill_id, fill);
     if (fill.exchange_order_id !== order.exchange_order_id) continue;
     if (fill.side !== identity.side) throw new TestnetEvidenceConflict(order);
-    const fill_ref = record_testnet_fill(db, row, order, fill, observed_at_ms, now);
-    if (fill_ref && order.attempt_id) enqueue_testnet_notice_if_current(db, delivery, order.attempt_id, fill_ref,
-      { kind: "fill", role: identity.role, quantity: fill.quantity, price: fill.price }, now);
+    const existing = db.prepare(`SELECT f.order_id, r.content_json FROM fills f JOIN context_records r ON r.id=f.observation_id
+      WHERE f.account_id=? AND f.exchange_namespace='perp' AND f.exchange_fill_id=?`).get(row.account_ref, fill.exchange_fill_id);
+    if (!existing) new_fills.push(entry);
+    else if (existing.order_id !== order.id || existing.content_json !== JSON.stringify(fill)) throw new TestnetEvidenceConflict(order);
   }
   const saved = db.prepare("SELECT exchange_fill_id,price,quantity,executed_at FROM fills WHERE order_id=?")
     .all(order.id).map(fill => saved_fill.parse(fill));
+  const executions = [...saved, ...new_fills.map(({ fact }) => fact)];
+  const earliest_fill = Math.max(order.created_at, history?.original_triggered_at ?? order.created_at);
   const terminal = terminal_order.has(order.status);
   let total = new TestnetDecimal(0);
   let before_snapshot = new TestnetDecimal(0);
-  for (const { exchange_fill_id, executed_at, price, quantity } of saved) {
+  for (const { exchange_fill_id, executed_at, price, quantity } of executions) {
     const duplicate = fills.get(exchange_fill_id);
     const fill_price = new TestnetDecimal(price);
-    if ((duplicate && duplicate.exchange_order_id !== order.exchange_order_id) || executed_at < order.created_at
+    if ((duplicate && duplicate.exchange_order_id !== order.exchange_order_id) || executed_at < earliest_fill
       || (terminal && executed_at > order.exchange_updated_at)
       || (identity.side === "buy" ? fill_price.gt(identity.price) : fill_price.lt(identity.price))) {
       throw new TestnetEvidenceConflict(order);
@@ -300,18 +324,12 @@ function record_testnet_fills(db: DatabaseSync, row: Row, order: ObservedOrder, 
     || (order.snapshot_filled_quantity !== null && before_snapshot.gt(order.snapshot_filled_quantity))) {
     throw new TestnetEvidenceConflict(order);
   }
-  const first_gap_at = snapshots.length === 0 ? undefined
-    : get_testnet_fill_gap_at(order, snapshots, saved.sort((a, b) => a.executed_at - b.executed_at));
-  return { total, first_gap_at };
+  const first_gap_at = history?.snapshots.length
+    ? get_testnet_fill_gap_at(order, history.snapshots, executions.sort((a, b) => a.executed_at - b.executed_at)) : undefined;
+  return { total, first_gap_at, new_fills };
 }
 
 function record_testnet_fill(db: DatabaseSync, row: Row, order: ObservedOrder, fill: FillFact, observed_at: number, now: number) {
-  const existing = db.prepare(`SELECT f.order_id, r.content_json FROM fills f JOIN context_records r ON r.id=f.observation_id
-    WHERE f.account_id=? AND f.exchange_namespace='perp' AND f.exchange_fill_id=?`).get(row.account_ref, fill.exchange_fill_id);
-  if (existing) {
-    if (existing.order_id !== order.id || existing.content_json !== JSON.stringify(fill)) throw new TestnetEvidenceConflict(order);
-    return;
-  }
   const ref = record_testnet_evidence(db, row, "observation", "rest_fills", fill, now, observed_at);
   const fill_ref = randomUUID();
   db.prepare(`INSERT INTO fills (id,account_id,exchange_namespace,exchange_fill_id,order_id,origin_session_id,attribution_source,
@@ -384,16 +402,22 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
   const parent = saved.find(order => order.role === "parent");
   const matched = identities.map(identity => ({ identity,
     order: saved.find(candidate => candidate.role === identity.role && candidate.cloid === identity.cloid) }));
-  const unverified = matched.some(({ order }) => !order) ? list_unverified_testnet_fills(db, row, fills) : [];
-  const pending_fills_truncated = unverified.length > max_pending_fills;
   const has_protection = identities.length > 1;
-  const can_evaluate_rejections = coverage !== undefined && !has_prior_fill_evidence_gap && !pending_fills_truncated
-    && has_protection && oids?.size === identities.length;
-  const rejections = can_evaluate_rejections ? matched.flatMap(({ identity: { role }, order }) =>
-    role !== "parent" && order?.status === "rejected" && order.attempt_id && order.exchange_updated_at <= coverage.through
-      ? [{ role, order_ref: order.id, attempt_ref: order.attempt_id, rejected_at: order.exchange_updated_at }] : []) : [];
-  // Known fills can prove a conflict before the history is complete or any child is rejected.
-  const snapshots = has_protection ? list_testnet_snapshots_by_oid(db, row) : undefined;
+  const histories = has_protection ? list_testnet_order_history_by_oid(db, row) : undefined;
+  if (has_protection && parent?.status === "rejected") {
+    for (const { identity, order } of matched) {
+      if (identity.role === "parent") continue;
+      const oid = oids?.get(identity.cloid);
+      if ((oid !== undefined && fills.some(({ fact }) => fact.exchange_order_id === oid))
+        || (order && (order.protection_trigger || histories?.get(order.exchange_order_id)?.original_triggered_at !== undefined
+          || (order.filled_quantity !== null && order.filled_quantity !== "0")
+          || db.prepare("SELECT 1 FROM fills WHERE order_id=? LIMIT 1").get(order.id)))) {
+        throw new TestnetEvidenceConflict(order);
+      }
+    }
+  }
+  const pending_fills: FillEvidence[] = [];
+  const parent_unknown = !parent || parent.status === "unknown";
   const covered_through = coverage?.complete ? coverage.through : undefined;
   let complete = covered_through !== undefined;
   let first_gap_at = Infinity;
@@ -411,14 +435,32 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
           .run(parent_ref, order.id, order.revision));
       }
     }
-    const recorded = record_testnet_fills(db, row, order, identity, fills, snapshots?.get(order.exchange_order_id) ?? [], now, delivery);
-    const { total } = recorded;
-    if (recorded.first_gap_at !== undefined) first_gap_at = Math.min(first_gap_at, recorded.first_gap_at);
+    const checked = get_testnet_fill_evidence(db, row, order, identity, fills, histories?.get(order.exchange_order_id));
+    let total = checked.total;
+    if (role !== "parent" && parent_unknown) {
+      // Keep checked child fills pending across restarts until the parent can be reconciled.
+      pending_fills.push(...checked.new_fills);
+      for (const { fact } of checked.new_fills) total = total.minus(fact.quantity);
+    } else {
+      for (const { fact, observed_at_ms } of checked.new_fills) {
+        const fill_ref = record_testnet_fill(db, row, order, fact, observed_at_ms, now);
+        if (order.attempt_id) enqueue_testnet_notice_if_current(db, delivery, order.attempt_id, fill_ref,
+          { kind: "fill", role, quantity: fact.quantity, price: fact.price }, now);
+      }
+    }
+    if (checked.first_gap_at !== undefined) first_gap_at = Math.min(first_gap_at, checked.first_gap_at);
     const status_covered = order.exchange_updated_at <= (covered_through ?? -1);
     // Testnet cancelled snapshots lack an independently verified final cumulative quantity.
     complete &&= status_covered && (order.status === "rejected" || (order.status === "filled" && total.eq(order.quantity)));
     return { role, oid: order.exchange_order_id, status: order.status, verified_fill_quantity: total.toFixed() };
   });
+  if (matched.some(({ order }) => !order)) pending_fills.push(...list_unverified_testnet_fills(db, row, fills));
+  const pending_fills_truncated = pending_fills.length > max_pending_fills;
+  const can_evaluate_rejections = coverage !== undefined && !has_prior_fill_evidence_gap && !pending_fills_truncated
+    && !parent_unknown && has_protection && oids?.size === identities.length;
+  const rejections = can_evaluate_rejections ? matched.flatMap(({ identity: { role }, order }) =>
+    role !== "parent" && order?.status === "rejected" && order.attempt_id && order.exchange_updated_at <= coverage.through
+      ? [{ role, order_ref: order.id, attempt_ref: order.attempt_id, rejected_at: order.exchange_updated_at }] : []) : [];
   let has_rejected_protection = false;
   for (const { role, order_ref, attempt_ref, rejected_at } of rejections) {
     const has_gap = first_gap_at <= rejected_at;
@@ -429,11 +471,11 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
   }
   const protection = has_rejected_protection ? "insufficient" : has_protection ? "unknown" : "not_requested";
   const evidence = { orders, protection };
-  const state = !parent || parent.status === "unknown" ? "unknown"
+  const state = parent_unknown ? "unknown"
     : request.operation_key === "cancel" ? get_testnet_cancel_outcome(db, row, parent, target_verified)
     : parent.status === "rejected" ? "failed" : "succeeded";
   return { state, complete: state !== "unknown" && complete, evidence,
-    pending_fills: unverified.slice(0, max_pending_fills), pending_fills_truncated } as const;
+    pending_fills: pending_fills.slice(0, max_pending_fills), pending_fills_truncated } as const;
 }
 
 function advance_testnet_history_range(cursor: HistoryCursor, saturated: boolean): HistoryCursor | undefined {
