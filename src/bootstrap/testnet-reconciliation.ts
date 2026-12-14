@@ -14,9 +14,10 @@ export async function reconcile_due_testnet_attempt(db: ReconciliationDatabase, 
   if (!next) return false;
   const { request, row, history } = next;
   const identities = request.operation_key === "place" ? request.orders : [request.target.identity];
+  const protected_cancel = request.operation_key === "cancel" && request.target.protection !== undefined;
   const responses = await Promise.allSettled([
     ...identities.map(identity => read_testnet_order(request.scope, request.market, { kind: "cloid", value: identity.cloid }, signal)),
-    read_testnet_fills(request.scope, request.market, history, signal),
+    ...(protected_cancel ? [] : [read_testnet_fills(request.scope, request.market, history, signal)]),
   ]);
   const observations = responses.flatMap<ObservationEnvelope>(response => response.status === "fulfilled" ? [response.value] : []);
   await retry_database_while_busy(() => db.execute("apply_testnet_reconciliation", {

@@ -25,7 +25,7 @@ const cancel_basis = z.object({ items: z.array(z.object({ cancellation: z.object
 const oid = 71;
 
 async function create_preflight_fixture_for_tests(t: TestContext, { initial_remaining = "1", update_offset = 0,
-  max_total_usdc = "200", place_first = true, info = {} as Record<string, unknown> } = {}) {
+  max_total_usdc = "200", place_first = true, first_protections = [] as object[], info = {} as Record<string, unknown> } = {}) {
   const app = await create_core_fixture_for_tests(t);
   const account_ref = randomUUID();
   const grant: TestnetGrant = { grant_ref: randomUUID(), account_ref, account_address, signer_address, read_revision: 1,
@@ -33,7 +33,12 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
     max_order_usdc: "100", max_total_usdc, max_actions: 4, allow_cancel: true, allow_protection: true };
   const writes: unknown[] = [];
   const errors: unknown[] = [];
-  const children = new Set<string>();
+  const children = new Map<string, number>();
+  const cancelled = new Set<number>();
+  const cancelled_at = new Map<number, number>();
+  let lose_cancel_reply = false;
+  let parent_terminal = false;
+  let include_children = false;
   let preflights = 0;
   let read_delay_ms = 0;
   let in_flight = 0;
@@ -42,15 +47,25 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
   let cloid = "";
   let created_at = 0;
   let reconciled_remaining = initial_remaining;
+  let reconciled_offset = update_offset;
+  let parent_fill = false;
   let cancel_remaining = initial_remaining;
   let cancel_update_offset = update_offset;
   let cancel_unknown = false;
   let hold_cancel: Promise<void> | undefined;
   let release_cancel: (() => void) | undefined;
-  const status_response = (remaining: string, offset: number) => ({ status: "order", order: { status: "open",
-    statusTimestamp: created_at + offset, order: { coin: "BTC", side: "B", limitPx: "50", sz: remaining,
-      origSz: "1", oid, timestamp: created_at, cloid, isTrigger: false, triggerPx: "0", reduceOnly: false,
-      isPositionTpsl: false, children: [] } } });
+  const status_response = (remaining: string, offset: number, target_oid = oid) => {
+    const child = target_oid !== oid;
+    const tp = target_oid === oid + 1;
+    const target_cloid = child ? [...children].find(([, id]) => id === target_oid)?.[0] : cloid;
+    const terminal = !child && parent_terminal;
+    return { status: "order", order: { status: cancelled.has(target_oid) || terminal ? "canceled" : "open",
+      statusTimestamp: cancelled_at.get(target_oid) ?? (terminal ? created_at + 1 : created_at + (child ? 0 : offset)),
+      order: { coin: "BTC", side: child ? "A" : "B", limitPx: child ? (tp ? "60" : "39") : "50", sz: child ? "1" : remaining,
+        origSz: "1", oid: target_oid, timestamp: created_at, cloid: target_cloid, isTrigger: child, triggerPx: child ? (tp ? "61" : "40") : "0",
+        reduceOnly: child, ...(child && { orderType: tp ? "Take Profit Limit" : "Stop Limit" }), isPositionTpsl: false,
+        children: !child && include_children ? [...children].map(([cloid, oid]) => ({ cloid, oid })) : [] } } };
+  };
   const server = createServer(async (req, res) => {
     try {
       const chunks = [];
@@ -61,14 +76,20 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
         const action = z.object({ type: z.enum(["order", "cancel"]) }).parse(query.action);
         writes.push(query.action);
         if (action.type === "cancel") {
-          assert.deepEqual(query.action, { type: "cancel", cancels: [{ a: 0, o: oid }] });
+          const [target] = z.object({ cancels: z.tuple([z.object({ a: z.literal(0), o: z.int() })]) }).parse(query.action).cancels;
+          if (first_protections.length) {
+            cancelled.add(target.o);
+            await setTimeout(5);
+            cancelled_at.set(target.o, Date.now());
+            if (lose_cancel_reply) { res.destroy(); return; }
+          }
           return respond({ status: "ok", response: { type: "cancel", data: { statuses: ["success"] } } });
         }
         const { orders: [parent, ...protections] } = z.object({ orders: z.array(z.object({ c: z.string() })).min(1) }).parse(query.action);
         assert.ok(parent);
         cloid = parent.c;
         created_at = Date.now() - update_offset;
-        for (const child of protections) children.add(child.c);
+        for (const [index, child] of protections.entries()) children.set(child.c, oid + index + 1);
         const statuses = [parent, ...protections].map((_, index) => ({ resting: { oid: oid + index } }));
         return respond({ status: "ok", response: { type: "order", data: { statuses } } });
       }
@@ -87,16 +108,18 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
         case "l2Book": return respond({ time: Date.now(), coin: "BTC", levels: [[{ px: "50", sz: "1" }], [{ px: "51", sz: "1" }]] });
         case "openOrders": return respond([]);
         case "extraAgents": return respond([{ address: signer_address, validUntil: Date.now() + 60_000 }]);
-        case "userFillsByTime": return respond([]);
+        case "userFillsByTime": return respond(parent_fill && created_at >= Number(query.startTime) && created_at <= Number(query.endTime)
+          ? [{ coin: "BTC", side: "B", hash: `0x${"f".repeat(64)}`, tid: 1, oid, time: created_at, px: "50", sz: "0.4", fee: "0", feeToken: "USDC" }] : []);
         case "orderStatus": {
-          if (query.oid === oid) {
+          if (typeof query.oid === "number" && (query.oid === oid || [...children.values()].includes(query.oid))) {
             preflights++;
             await hold_cancel;
-            return respond(cancel_unknown ? { status: "unknownOid" } : status_response(cancel_remaining, cancel_update_offset));
+            return respond(cancel_unknown ? { status: "unknownOid" } : status_response(cancel_remaining, cancel_update_offset, query.oid));
           }
-          if (typeof query.oid === "string" && children.has(query.oid)) return respond({ status: "unknownOid" });
+          const child = typeof query.oid === "string" ? children.get(query.oid) : undefined;
+          if (child) return respond(parent_terminal ? status_response("1", 0, child) : { status: "unknownOid" });
           assert.equal(query.oid, cloid);
-          return respond(status_response(reconciled_remaining, update_offset));
+          return respond(status_response(reconciled_remaining, reconciled_offset));
         }
         default: assert.fail(`Unexpected query ${query.type}`);
       }
@@ -116,9 +139,9 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
     HRAFN_HL_READ_REF: account_ref, HYPERLIQUID_NETWORK: "TESTNET", HYPERLIQUID_ACCOUNT_ADDRESS: account_address },
   "tests/scenarios/hyperliquid-testnet-process.ts");
   const core = await start();
-  async function stop() {
-    core.child.kill("SIGTERM");
-    const result = await core.finished;
+  async function stop(process = core) {
+    process.child.kill("SIGTERM");
+    const result = await process.finished;
     assert.equal(result.status, 0, result.stderr);
   }
   const post = async (path: string, body: object, id: string = randomUUID()) => json_object.parse(await (await app.api(path,
@@ -143,12 +166,12 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
   const place = (protections: object[] = []) => propose({ action: "place", system_version_ref, market: "BTC", side: "buy",
     position_effect: "increase", account_impact: "synthetic", protections, quantity,
     method: { kind: "limit", price: "50", time_in_force: "GTC" } });
-  const order = () => db.prepare("SELECT id,status,filled_quantity,last_observation_id FROM orders").get();
+  const order = (target_oid = oid) => db.prepare("SELECT id,status,filled_quantity,last_observation_id,parent_order_id FROM orders WHERE exchange_order_id=?").get(String(target_oid));
   if (place_first) {
-    assert.equal((await approve(await place())).state, "approved");
+    assert.equal((await approve(await place(first_protections))).state, "approved");
     await wait_for_for_tests(() => !!order());
   }
-  const cancel_intent = () => ({ action: "cancel", account_ref, binding_ref, order_ref: order()?.id, reason: "synthetic cancellation" });
+  const cancel_intent = (target_oid = oid) => ({ action: "cancel", account_ref, binding_ref, order_ref: order(target_oid)?.id, reason: "synthetic cancellation" });
   const cancel = (...siblings: object[]) => propose(cancel_intent(), ...siblings);
   const revise = (proposal: z.output<typeof order_publication>, retained_item_refs: string[], replacements: object[]) =>
     post(path, { kind: "replace_proposal_items", args: { proposal_ref: proposal.proposal_ref,
@@ -162,7 +185,12 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
     .get(z.uuid().parse(order()?.last_observation_id))?.created_at);
   const seal_time = (proposal: z.output<typeof order_publication>) => z.int().parse(db.prepare("SELECT sealed_at FROM proposal_views WHERE id=?")
     .get(proposal.approve.args.view_ref)?.sealed_at);
-  return { approve, cancel, cancel_intent, revise, place, read_view, order, item, job, attempts, nonce, writes, did_delay,
+  return { approve, cancel, cancel_intent, propose, revise, place, read_view, order, item, job, attempts, nonce, writes, did_delay,
+    end_parent_for_tests() { parent_terminal = true; parent_fill = true; },
+    verified_fills_for_tests() { return db.prepare("SELECT exchange_fill_id,quantity,order_id FROM fills ORDER BY exchange_fill_id").all(); },
+    include_children_for_tests() { include_children = true; },
+    lose_cancel_reply_for_tests() { lose_cancel_reply = true; },
+    evidence_count_for_tests(source: string) { return db.prepare("SELECT count(*) n FROM context_records WHERE source=?").get(`hyperliquid:testnet:${source}`)?.n; },
     reduce: () => propose({ action: "place", system_version_ref, market: "BTC", side: "sell", position_effect: "reduce",
       account_impact: "synthetic", protections: [], quantity, method: { kind: "limit", price: "50", time_in_force: "GTC" } }),
     delay_reads_for_tests(ms: number) { read_delay_ms = ms; },
@@ -196,13 +224,16 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
       try { return testnet_execution_operations.get_next_testnet_submission.run(db, grant); }
       finally { clock.mock.restore(); }
     },
-    restore_legacy_cancel_view_for_tests(proposal: z.output<typeof order_publication>) {
+    restore_legacy_cancel_view_for_tests(proposal: z.output<typeof order_publication>, protected_group = false) {
       using isolated = new DatabaseSync(app.db);
       const trigger = z.string().parse(isolated.prepare("SELECT sql FROM sqlite_schema WHERE name='proposal_views_no_update'").get()?.sql);
       isolated.exec("BEGIN IMMEDIATE; DROP TRIGGER proposal_views_no_update;");
-      isolated.prepare(`UPDATE proposal_views SET calculation_basis_json=json_remove(calculation_basis_json,'$.items[0].cancellation.filled_quantity'),
-        display_json=json_set(display_json,'$.text',replace(display_json->>'$.text',' · 累计成交 0','')) WHERE id=?`)
-        .run(proposal.approve.args.view_ref);
+      const legacy_text = protected_group ? proposal.text.split("\n").filter(line => !line.includes("主动撤余")).join("\n")
+        : proposal.text.replace(" · 累计成交 0", "");
+      isolated.prepare(`UPDATE proposal_views SET calculation_basis_json=json_remove(calculation_basis_json,?),
+        display_json=json_set(display_json,'$.text',?) WHERE id=?`)
+        .run(protected_group ? '$.items[0].cancellation.protection' : '$.items[0].cancellation.filled_quantity', legacy_text,
+          proposal.approve.args.view_ref);
       isolated.exec(trigger);
       isolated.exec("COMMIT");
     },
@@ -233,7 +264,7 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
       cancel_remaining = remaining;
       cancel_update_offset = offset;
     },
-    set_reconciled_remaining(remaining: string) { reconciled_remaining = remaining; },
+    set_reconciled_remaining(remaining: string, offset = update_offset) { reconciled_remaining = remaining; reconciled_offset = offset; },
     set_cancel_unknown(value = true) { cancel_unknown = value; },
     hold_cancel_for_tests() {
       hold_cancel = new Promise<void>(resolve => { release_cancel = resolve; });
@@ -626,6 +657,72 @@ const protection = (purpose: string, trigger_price: string, limit_price: string)
   purpose, trigger_basis: "mark", trigger_price, limit_price, quantity: { kind: "absolute", quantity: "1", unit: "base" },
 });
 const group = [protection("take_profit", "61", "60"), protection("stop_loss", "40", "39")];
+
+test("Testnet separately approves and sends only the partial protected parent remainder", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { first_protections: group, initial_remaining: "0.6" });
+  assert.equal(f.order()?.filled_quantity, "0.4");
+  f.include_children_for_tests();
+  const proposal = await f.cancel();
+  const [ref] = proposal.approve.args.item_refs;
+  assert.ok(ref);
+  assert.equal(f.writes.length, 1);
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.writes.length > 1 || f.did_delay(ref));
+  assert.deepEqual(f.writes.slice(1), [{ type: "cancel", cancels: [{ a: 0, o: oid }] }]);
+  assert.match(proposal.text, /主动撤余.*已成交部分.*失去附属保护/u);
+  assert.match(proposal.text, /保证金不足/u);
+  await wait_for_for_tests(() => f.attempts()[1]?.status === "succeeded" && f.order()?.status === "cancelled");
+  assert.equal(f.evidence_count_for_tests("cancel_target_status"), 1);
+  assert.equal(f.order()?.filled_quantity, "0.4");
+  assert.equal(f.order(oid + 1), undefined);
+  assert.equal(f.order(oid + 2), undefined);
+  assert.match(z.string().parse(f.item(ref)?.execution_json), /"history_complete":false/u);
+});
+
+test("Testnet protected cancellation rejects legacy approval and reapproves a changed remainder", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { first_protections: group, initial_remaining: "0.6" });
+  const legacy = await f.cancel();
+  f.restore_legacy_cancel_view_for_tests(legacy, true);
+  assert.equal((await f.approve(legacy)).state, "refused");
+  const proposal = await f.cancel();
+  const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
+  f.set_cancel_remaining("0.5", 1);
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.item(ref)?.status === "failed");
+  assert.match(z.string().parse(f.item(ref)?.execution_json), /cancel_basis_changed/u);
+  assert.equal(f.writes.length, 1);
+  f.set_reconciled_remaining("0.5", 1);
+  await wait_for_for_tests(() => f.order()?.filled_quantity === "0.5");
+  const revised = await f.cancel();
+  assert.notEqual(revised.approve.args.view_ref, proposal.approve.args.view_ref);
+  assert.match(revised.text, /累计成交 0.5/u);
+  assert.equal((await f.approve(revised)).state, "approved");
+  await wait_for_for_tests(() => f.writes.length === 2);
+});
+
+test("Testnet protected leg separately cancels after parent termination and only reconciles a lost reply across restart", { timeout: 20_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { first_protections: group, initial_remaining: "0.6" });
+  f.end_parent_for_tests();
+  await wait_for_for_tests(() => f.order(oid + 1)?.parent_order_id === f.order()?.id && f.order(oid + 2)?.status === "open");
+  await assert.rejects(() => f.propose(f.cancel_intent(oid + 1), f.cancel_intent(oid + 2)), z.ZodError);
+  const proposal = await f.propose(f.cancel_intent(oid + 1));
+  assert.match(proposal.text, /撤销单个保护子单/u);
+  f.lose_cancel_reply_for_tests();
+  const input_id = randomUUID();
+  const decision = await f.approve(proposal, input_id);
+  assert.equal(decision.state, "approved");
+  await wait_for_for_tests(() => f.attempts()[1]?.status === "response_lost");
+  await f.stop();
+  const restarted = await f.start();
+  await wait_for_for_tests(() => f.evidence_count_for_tests("cancel_target_status") === 1 && f.order(oid + 1)?.status === "cancelled");
+  assert.deepEqual(await f.approve(proposal, input_id), decision);
+  assert.deepEqual(f.writes.slice(1), [{ type: "cancel", cancels: [{ a: 0, o: oid + 1 }] }]);
+  assert.equal(f.attempts()[1]?.status, "response_lost");
+  assert.equal(f.order(oid + 2)?.status, "open");
+  assert.equal(f.order()?.filled_quantity, "0.4");
+  assert.deepEqual(f.verified_fills_for_tests().map(row => [row.order_id, row.quantity]), [[f.order()?.id, "0.4"]]);
+  await f.stop(restarted);
+});
 
 for (const scenario of [{ cap: "149.99", protections: group },
   { cap: "300", protections: [protection("take_profit", "121", "120")] }]) {

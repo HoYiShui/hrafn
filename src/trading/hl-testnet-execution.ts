@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { prepare_cancel_action, prepare_place_action, type ExecutionAccount, type PreparedAction } from "../adapters/exchanges/hyperliquid/actions.js";
 import { nonnegative_decimal, positive_decimal } from "../adapters/exchanges/hyperliquid/native.js";
@@ -11,17 +12,19 @@ import { build_testnet_basis, testnet_grant, testnet_job, type TestnetGrant } fr
 import { define_operation } from "../store/db-operation.js";
 import { build_testnet_protections, TestnetDecimal, is_testnet_grant_active } from "./hl-testnet-grant.js";
 import { enqueue_testnet_notice_if_current } from "./hl-testnet-notices.js";
-import { record_testnet_evidence, require_testnet_update, testnet_cancel_target, testnet_order_identity, testnet_request, testnet_scope } from "./hl-testnet-records.js";
+import { get_protected_cancel_target, is_protected_cancel_order, testnet_target_status as order_status,
+  testnet_terminal_status as terminal_order_status } from "./hl-testnet-protected-cancel.js";
+import { protected_cancel_basis, record_testnet_evidence, require_testnet_update, testnet_cancel_target, testnet_order_identity,
+  testnet_request, testnet_scope } from "./hl-testnet-records.js";
 import { cancel_order_job, get_approved_testnet_item } from "./order-proposals.js";
 
-const terminal_order_status = z.enum(["filled", "cancelled", "rejected"]);
-const order_status = z.enum(["open", "partially_filled", ...terminal_order_status.options]);
 const dispatch = z.object({ grant: testnet_grant, item_ref: z.uuid(), facts: testnet_snapshot,
   cancel: observation_envelope.optional(), notify_telegram: z.boolean().optional() });
 
 type CancelScope = { order_ref: string; session_ref: string; binding_ref: string };
 
-function get_testnet_cancel_target(db: DatabaseSync, grant: TestnetGrant, { order_ref, session_ref, binding_ref }: CancelScope) {
+function get_testnet_cancel_target(db: DatabaseSync, grant: TestnetGrant, scope: CancelScope, now: number) {
+  const { order_ref, session_ref, binding_ref } = scope;
   const row = z.object({ request_json: z.string(), oid: z.string(), cloid: z.string(), status: order_status,
     price: positive_decimal, quantity: positive_decimal, filled_quantity: nonnegative_decimal.nullable(),
     attempt_ref: z.uuid(), revision: z.int(), observation_ref: z.uuid(), exchange_updated_at: z.int(),
@@ -43,8 +46,9 @@ function get_testnet_cancel_target(db: DatabaseSync, grant: TestnetGrant, { orde
   const request = testnet_request.parse(JSON.parse(request_json));
   if (request.operation_key !== "place" || request.scope.account_id !== grant.account_ref
     || request.scope.external_account_id !== grant.account_address || request.market !== grant.market) return;
+  if (request.orders.length !== 1) return get_protected_cancel_target(db, grant, scope, grant.market, now);
   const [identity] = request.orders;
-  if (request.orders.length !== 1 || !identity || identity.cloid !== cloid || identity.price !== price || identity.quantity !== quantity) return;
+  if (!identity || identity.cloid !== cloid || identity.price !== price || identity.quantity !== quantity) return;
   return { ...testnet_cancel_target.parse({ order_ref, oid, identity }), ...state };
 }
 
@@ -52,10 +56,12 @@ type CancelTarget = NonNullable<ReturnType<typeof get_testnet_cancel_target>>;
 
 function get_approved_testnet_cancel_basis(db: DatabaseSync, item_ref: string, grant: TestnetGrant) {
   const row = z.object({ order_ref: z.uuid(), session_ref: z.uuid(), binding_ref: z.uuid(),
-    oid: z.string(), price: positive_decimal, quantity: positive_decimal, filled_quantity: nonnegative_decimal.nullable() }).safeParse(db.prepare(`
+    oid: z.string(), price: positive_decimal, quantity: positive_decimal, filled_quantity: nonnegative_decimal.nullable(),
+    protection: z.string().nullable().transform(value => value === null ? undefined : protected_cancel_basis.parse(JSON.parse(value))) }).safeParse(db.prepare(`
     SELECT i.intent_json->>'order_ref' order_ref,i.session_id session_ref,b.id binding_ref,
       basis.value->>'$.cancellation.exchange_order_id' oid,basis.value->>'$.cancellation.price' price,
-      basis.value->>'$.cancellation.quantity' quantity,basis.value->>'$.cancellation.filled_quantity' filled_quantity
+      basis.value->>'$.cancellation.quantity' quantity,basis.value->>'$.cancellation.filled_quantity' filled_quantity,
+      basis.value->'$.cancellation.protection' protection
     FROM proposal_items i JOIN proposal_views v ON v.id=i.approved_view_id
     JOIN account_bindings b ON b.id=i.intent_json->>'binding_ref' AND b.account_id=i.account_id AND b.session_id=i.session_id
       AND b.status='active' AND b.closed_at IS NULL
@@ -84,11 +90,13 @@ type CancelObservation = NonNullable<ReturnType<typeof get_testnet_cancel_observ
 function is_current_testnet_cancel_observation(db: DatabaseSync, target: CancelTarget, { order, observed_at }: CancelObservation) {
   const { fact, details } = order;
   const expected = target.identity;
-  if (fact.exchange_order_id !== target.oid || fact.client_order_id !== expected.cloid || fact.price !== expected.price
-    || fact.quantity !== expected.quantity || fact.side !== expected.side || details.reduce_only !== expected.reduce_only
-    || details.is_trigger !== !!expected.trigger_price || (expected.trigger_price && details.trigger_price !== expected.trigger_price)
-    || details.position_tpsl || details.children.length !== 0 || fact.created_at_ms !== target.created_at
-    || observed_at < target.observed_at || fact.exchange_updated_at < target.exchange_updated_at
+  const matches = target.protection ? is_protected_cancel_order(order, expected, target.oid, target.created_at)
+    : fact.exchange_order_id === target.oid && fact.client_order_id === expected.cloid && fact.price === expected.price
+      && fact.quantity === expected.quantity && fact.side === expected.side && details.reduce_only === expected.reduce_only
+      && details.is_trigger === !!expected.trigger_price && (!expected.trigger_price || details.trigger_price === expected.trigger_price)
+      && !details.position_tpsl && details.children.length === 0 && fact.created_at_ms === target.created_at;
+  if (!matches || observed_at < target.observed_at || fact.exchange_updated_at < target.exchange_updated_at
+    || (target.protection?.parent && observed_at < target.protection.parent.updated_at)
     || (terminal_order_status.safeParse(target.status).success && (fact.status !== target.status || fact.native_status !== target.native_status))) return false;
 
   const fills = db.prepare("SELECT quantity,executed_at FROM fills WHERE order_id=?").all(target.order_ref);
@@ -102,7 +110,9 @@ function is_current_testnet_cancel_observation(db: DatabaseSync, target: CancelT
 
 function record_testnet_cancel_target_observation(db: DatabaseSync, scope: CancelScope & { account_ref: string }, target: CancelTarget,
   { order, observed_at }: CancelObservation, now: number) {
-  // No cancel was sent, so the observation belongs to the original placement.
+  // Group Orders and Fills are updated by the original placement reconciliation.
+  if (target.protection) return record_testnet_evidence(db, { ...scope, attempt_ref: target.attempt_ref },
+    "observation", "cancel_preflight_status", order, now, observed_at);
   const observation_ref = record_testnet_evidence(db, { ...scope, attempt_ref: target.attempt_ref },
     "observation", "rest_order_status", order, now, observed_at);
   const { fact } = order;
@@ -127,10 +137,16 @@ function settle_testnet_cancel_if_saved_basis_changed(db: DatabaseSync, item_ref
   // This path only closes an unsent job on persisted evidence. Dispatch always uses the regular check.
   if (!grant.allow_cancel || !is_testnet_grant_active(db, grant, now)) return;
   const basis = get_approved_testnet_cancel_basis(db, item_ref, grant);
-  const target = basis && get_testnet_cancel_target(db, grant, basis);
+  const target = basis && get_testnet_cancel_target(db, grant, basis, now);
   if (!target || !basis || target.filled_quantity === null || terminal_order_status.safeParse(target.status).success
     || basis.oid !== target.oid || basis.price !== target.identity.price || basis.quantity !== target.identity.quantity) return;
-  if (basis.filled_quantity === null || new TestnetDecimal(basis.filled_quantity).lt(target.filled_quantity)) {
+  const saved_protection = basis.protection;
+  const current_protection = target.protection;
+  if ((saved_protection || current_protection) && (!saved_protection || !current_protection
+    || current_protection.updated_at < saved_protection.updated_at
+    || !isDeepStrictEqual({ ...current_protection, updated_at: saved_protection.updated_at }, saved_protection))) return;
+  if (basis.filled_quantity === null || new TestnetDecimal(basis.filled_quantity).lt(target.filled_quantity)
+    || (saved_protection && current_protection && saved_protection.updated_at < current_protection.updated_at)) {
     return settle_unsent_testnet_cancel(db, item_ref, basis, target.status, target.observation_ref, "cancel_basis_changed", now);
   }
 }
@@ -150,7 +166,7 @@ function get_next_testnet_submission(db: DatabaseSync, grant: TestnetGrant) {
     exchange: "hyperliquid", network: "testnet" });
   const session_ref = approval.session_ref;
   if (intent.action === "place") return { kind: "place", item_ref, scope, session_ref, position_effect: intent.position_effect } as const;
-  const target = get_testnet_cancel_target(db, grant, { ...intent, session_ref });
+  const target = get_testnet_cancel_target(db, grant, { ...intent, session_ref }, now);
   return target ? { kind: "cancel", item_ref, scope, target, session_ref } as const : { kind: "inapplicable", item_ref } as const;
 }
 
@@ -185,7 +201,9 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
     ? get_testnet_increase_capacity(facts, now) : undefined;
   if (intent.action === "place" && intent.position_effect === "increase" && !capacity) return;
   const expiry = Math.min(grant.expires_at_ms, facts.signer_valid_until, now + 5000,
-    capacity?.valid_until ?? Infinity, Math.min(facts.observed_at, facts.account_at, facts.book_at) + testnet_freshness_ms);
+    capacity?.valid_until ?? Infinity, Math.min(facts.observed_at, facts.account_at, facts.book_at,
+      intent.action === "cancel" && typeof basis.cancellation === "object" && basis.cancellation?.protection
+        ? observation?.observed_at ?? Infinity : Infinity) + testnet_freshness_ms);
   if (expiry <= now + 1000 || facts.observed_at > now || facts.account_at > now || facts.book_at > now
     || new TestnetDecimal(facts.bid).gte(facts.ask)) return;
   // Older attempts can have a saved reconciliation conflict without a corresponding review record.
@@ -202,12 +220,12 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
   let target;
   if (intent.action === "cancel") {
     const scope = { ...intent, session_ref: approval.session_ref };
-    target = get_testnet_cancel_target(db, grant, scope);
+    target = get_testnet_cancel_target(db, grant, scope, now);
     if (!observation || !target || !is_current_testnet_cancel_observation(db, target, observation)) return;
     const { fact } = observation.order;
     if (terminal_status.success) {
       const observation_ref = record_testnet_cancel_target_observation(db, scope, target, observation, now);
-      if (fact.native_status === "marginCanceled") {
+      if (!target.protection && fact.native_status === "marginCanceled") {
         enqueue_testnet_notice_if_current(db, { read_revision: grant.read_revision, telegram: notify_telegram === true },
           target.attempt_ref, scope.order_ref, { kind: "account_anomaly", role: target.identity.role }, now);
       }
@@ -218,10 +236,16 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
     if (!approved_basis || typeof approved_basis === "string" || approved_basis.filled_quantity === undefined) return;
     const approved_fill = new TestnetDecimal(approved_basis.filled_quantity);
     if (approved_fill.gt(fact.filled_quantity)) return;
-    if (approved_basis.status !== fact.status || approved_fill.lt(fact.filled_quantity)) {
+    if (approved_basis.status !== fact.status || approved_fill.lt(fact.filled_quantity)
+      || (target.protection && approved_basis.protection?.updated_at !== fact.exchange_updated_at)) {
       const observation_ref = record_testnet_cancel_target_observation(db, scope, target, observation, now);
       return settle_unsent_testnet_cancel(db, item_ref, scope, fact.status, observation_ref, "cancel_basis_changed", now);
     }
+    if (target.protection && (!isDeepStrictEqual(approved_basis.protection, target.protection) || db.prepare(`
+      SELECT 1 FROM order_attempts a WHERE a.account_id=? AND a.operation_key='cancel'
+        AND a.request_json->>'mode'='hyperliquid_testnet' AND a.request_json->>'$.target.order_ref'=?
+        AND (a.status='succeeded' OR a.sent_at>=(SELECT sealed_at FROM proposal_views WHERE id=?))`)
+      .get(grant.account_ref, target.order_ref, approval.view_ref))) return;
     prepared = prepare_cancel_action({ account, asset, identity,
       order: { scope: account.scope, market: grant.market, target: { kind: "oid", value: target.oid } } });
   } else {
@@ -257,7 +281,8 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
     client_order_id: prepared.client_order_id, operation_key: prepared.kind, signer_address: grant.signer_address,
     grant: build_testnet_basis(grant), read_revision: grant.read_revision, nonce, expires_at_ms: expiry,
     notional_usdc: notional.toFixed(), action_hash: createHash("sha256").update(wire.action_json).digest("hex"),
-    ...(orders ? { orders } : { target }) });
+    ...(orders ? { orders } : { target: target && { order_ref: target.order_ref, oid: target.oid, identity: target.identity,
+      ...(target.protection && { protection: target.protection, filled_quantity: target.filled_quantity }) } }) });
   const attempt_ref = randomUUID();
   const scope = { attempt_ref, account_ref: grant.account_ref, session_ref: approval.session_ref, binding_ref: intent.binding_ref };
   const calculation_ref = record_testnet_evidence(db, scope, "calculation", "preflight", { facts, cancel, basis,
@@ -292,7 +317,8 @@ export const testnet_execution_operations = {
     (db, { attempt_ref, receipt }) => {
       const row = db.prepare(`SELECT revision,account_id account_ref,session_id session_ref,binding_id binding_ref
         FROM order_attempts WHERE id=? AND request_json->>'mode'='hyperliquid_testnet'
-          AND (status='running' OR (operation_key='place' AND status IN ('response_lost','succeeded','failed')
+          AND (status='running' OR ((operation_key='place' OR request_json->'$.target.protection' IS NOT NULL)
+            AND status IN ('response_lost','succeeded','failed')
             AND NOT EXISTS (SELECT 1 FROM context_records WHERE id=receipt_record_id AND source='hyperliquid:testnet:submission')))`)
         .get(attempt_ref);
       if (!row) return;

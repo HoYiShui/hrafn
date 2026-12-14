@@ -1,0 +1,135 @@
+import type { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
+import { nonnegative_decimal, positive_decimal } from "../adapters/exchanges/hyperliquid/native.js";
+import { native_order_status, type OrderObservation } from "../adapters/exchanges/hyperliquid/observations.js";
+import { native_id } from "../adapters/exchanges/hyperliquid/scope.js";
+import { testnet_job, type TestnetReadAccess } from "../contracts/hl-testnet.js";
+import { TestnetDecimal } from "./hl-testnet-grant.js";
+import { protected_cancel_basis, protected_parent_anchor, testnet_order_identity, testnet_request,
+  type ProtectedCancelBasis, type TestnetOrderIdentity } from "./hl-testnet-records.js";
+
+export const testnet_terminal_status = z.enum(["filled", "cancelled", "rejected"]);
+export const testnet_target_status = z.enum(["open", "partially_filled", ...testnet_terminal_status.options]);
+
+export const protected_parent_cancel_warning = "按 Hyperliquid 官方说明，父单部分成交时附属 TP/SL 尚未放置。主动撤余会使已成交部分失去附属保护，交易所会取消所有附属 TP/SL。保证金不足取消则按父单全成处理。各目标实际状态须独立查询。";
+export const protected_leg_cancel_warning = "仅撤销这一保护子单。该腿可能停止提供保护，其余订单状态、成交和覆盖量须独立核对。";
+
+export function get_protected_cancel_warning(basis: ProtectedCancelBasis) {
+  return basis.identity.role === "parent" ? protected_parent_cancel_warning : protected_leg_cancel_warning;
+}
+
+type RestOrder = Extract<OrderObservation, { source: "rest_order_status" }>;
+type CancelOrderFact = Pick<RestOrder["fact"], "exchange_order_id" | "client_order_id" | "price" | "quantity" | "side" | "filled_quantity" | "status">
+  & { created_at_ms: number };
+
+type CancelOrderDetails = Omit<RestOrder["details"], "protection_order"> & {
+  protection_order?: { kind: "original" | "triggered" | "unsupported"; order_type?: string | undefined } | undefined;
+};
+
+export function is_protected_cancel_order(order: { fact: CancelOrderFact; details: CancelOrderDetails },
+  expected: TestnetOrderIdentity, oid: string, created_at: number) {
+  const { fact, details } = order;
+  if (fact.exchange_order_id !== oid || fact.client_order_id !== expected.cloid || fact.price !== expected.price
+    || fact.quantity !== expected.quantity || fact.side !== expected.side || fact.created_at_ms !== created_at
+    || details.reduce_only !== expected.reduce_only || details.position_tpsl) return false;
+  if (expected.role === "parent") {
+    return !details.is_trigger && details.trigger_price === "0" && !details.protection_order;
+  }
+  // The still-armed trigger must have an explicit native type. Activated orders have a different lifecycle.
+  const type = expected.role === "take_profit" ? "Take Profit Limit" : "Stop Limit";
+  return details.is_trigger && details.trigger_price === expected.trigger_price && details.children.length === 0
+    && details.protection_order?.kind === "original" && details.protection_order.order_type === type
+    && (fact.filled_quantity === "0" || (fact.filled_quantity === null && testnet_terminal_status.safeParse(fact.status).success));
+}
+
+const saved_observation = z.object({ fact: z.object({ account_id: z.uuid(), market: z.string(), exchange_namespace: z.literal("perp"),
+  exchange_order_id: native_id, client_order_id: z.string(), price: positive_decimal, quantity: positive_decimal,
+  filled_quantity: nonnegative_decimal.nullable(), remaining_quantity: nonnegative_decimal, side: z.enum(["buy", "sell"]),
+  status: testnet_target_status, native_status: native_order_status, created_at_ms: z.int().nonnegative(),
+  exchange_updated_at: z.int().nonnegative() }), details: z.object({ reduce_only: z.boolean(), position_tpsl: z.boolean(),
+  is_trigger: z.boolean(), trigger_price: nonnegative_decimal, children: z.array(z.unknown()),
+  protection_order: z.discriminatedUnion("kind", [z.object({ kind: z.literal("unsupported") }),
+    z.object({ kind: z.literal("original"), order_type: z.enum(["Take Profit Limit", "Stop Limit"]).optional() }),
+    z.object({ kind: z.literal("triggered"), order_type: z.enum(["Take Profit Limit", "Stop Limit"]) })]).optional() }) });
+const saved_order = z.object({ order_ref: z.uuid(), oid: native_id, cloid: z.string(), role: testnet_order_identity.shape.role,
+  status: testnet_target_status, price: positive_decimal, quantity: positive_decimal, filled_quantity: nonnegative_decimal.nullable(),
+  revision: z.int().positive(), observation_ref: z.uuid(), observed_at: z.int().nonnegative(), exchange_updated_at: z.int().nonnegative(),
+  parent_order_id: z.uuid().nullable(), observation: z.string() });
+const select_protected_order = `SELECT o.id order_ref,o.exchange_order_id oid,o.native_relationship_json->>'cloid' cloid,
+  o.native_relationship_json->>'role' role,o.status,o.price,o.quantity,o.filled_quantity,o.revision,o.exchange_updated_at,
+  o.parent_order_id,r.id observation_ref,r.observed_at,r.content_json observation
+  FROM orders o JOIN context_records r ON r.id=o.last_observation_id AND r.session_id=o.origin_session_id
+    AND r.account_id=o.account_id AND r.kind='observation' AND r.source='hyperliquid:testnet:rest_order_status'
+    AND r.scope_json->>'attempt_ref'=o.attempt_id AND r.scope_json->>'binding_ref'=?
+  WHERE o.attempt_id=? AND o.account_id=? AND o.origin_session_id=? AND o.exchange_namespace='perp' AND o.attribution_source='submission'`;
+
+type ProtectedCancelScope = { order_ref: string; session_ref: string; binding_ref: string };
+function get_verified_protected_order(db: DatabaseSync, raw: unknown, identity: TestnetOrderIdentity, account_ref: string,
+  market: string, sent_at: number, now: number) {
+  const order = saved_order.safeParse(raw);
+  if (!order.success) return;
+  const { data } = order;
+  const observation = saved_observation.safeParse(JSON.parse(data.observation));
+  if (!observation.success) return;
+  const { fact } = observation.data;
+  if (!is_protected_cancel_order(observation.data, identity, data.oid, fact.created_at_ms) || fact.account_id !== account_ref
+    || fact.market !== market || data.role !== identity.role || data.cloid !== identity.cloid || data.status !== fact.status
+    || data.price !== fact.price || data.quantity !== fact.quantity || data.exchange_updated_at !== fact.exchange_updated_at
+    || fact.created_at_ms < sent_at - 2000 || fact.created_at_ms > fact.exchange_updated_at
+    || data.observed_at < sent_at || fact.exchange_updated_at > data.observed_at || data.observed_at > now
+    || (fact.filled_quantity !== null && fact.filled_quantity !== data.filled_quantity)
+    || (data.filled_quantity !== null && new TestnetDecimal(data.filled_quantity).gt(data.quantity))) return;
+  const known = db.prepare("SELECT quantity,executed_at FROM fills WHERE order_id=?").all(data.order_ref);
+  const total = known.reduce((sum, fill) => sum.plus(positive_decimal.parse(fill.quantity)), new TestnetDecimal(0));
+  if (total.gt(fact.filled_quantity ?? data.quantity) || known.some(fill =>
+    z.int().parse(fill.executed_at) > fact.exchange_updated_at)) return;
+  return { ...data, created_at: fact.created_at_ms, native_status: fact.native_status };
+}
+
+export function get_protected_cancel_target(db: DatabaseSync, access: TestnetReadAccess,
+  { order_ref, session_ref, binding_ref }: ProtectedCancelScope, market: string, now: number) {
+  const row = z.object({ id: z.uuid(), request_json: z.string(), sent_at: z.int().nonnegative(), client_order_id: z.string() }).safeParse(db.prepare(`
+    SELECT a.id,a.request_json,a.sent_at,a.client_order_id FROM orders o JOIN order_attempts a ON a.id=o.attempt_id
+    WHERE o.id=? AND a.session_id=? AND a.binding_id=? AND a.account_id=? AND a.operation_key='place' AND a.status='succeeded'
+      AND EXISTS (SELECT 1 FROM jobs j WHERE j.attempt_id=a.id AND j.kind='reconcile_order'
+        AND j.dedupe_key='reconcile_order:'||a.id AND j.payload_json=? AND j.error_json->>'reason' IS NOT 'conflict'
+        AND (j.status='queued' OR (j.status='succeeded' AND o.status IN ('filled','cancelled','rejected'))))`)
+    .get(order_ref, session_ref, binding_ref, access.account_ref, testnet_job));
+  if (!row.success) return;
+  const { id: attempt_ref, sent_at, client_order_id } = row.data;
+  const parsed = testnet_request.safeParse(JSON.parse(row.data.request_json));
+  if (!parsed.success) return;
+  const request = parsed.data;
+  if (request.operation_key !== "place" || request.orders.length < 2 || request.scope.account_id !== access.account_ref
+    || request.scope.external_account_id !== access.account_address || request.market !== market || request.read_revision !== access.read_revision) return;
+  const [parent_identity] = request.orders;
+  if (!parent_identity || parent_identity.cloid !== client_order_id || request.client_order_id !== client_order_id) return;
+  const args = [binding_ref, attempt_ref, access.account_ref, session_ref] as const;
+  const raw = db.prepare(`${select_protected_order} AND o.id=?`).get(...args, order_ref);
+  const identity = request.orders.find(order => order.cloid === raw?.cloid && order.role === raw?.role);
+  if (!identity) return;
+  const target = get_verified_protected_order(db, raw, identity, access.account_ref, market, sent_at, now);
+  if (!target || db.prepare(`SELECT 1 FROM orders WHERE attempt_id=? AND id<>?
+    AND (native_relationship_json->>'role'=? OR native_relationship_json->>'cloid'=?)`)
+    .get(attempt_ref, order_ref, identity.role, identity.cloid)) return;
+  if (!testnet_terminal_status.safeParse(target.status).success && db.prepare(`SELECT 1 FROM context_records WHERE account_id=? AND session_id=? AND scope_json->>'attempt_ref'=?
+      AND scope_json->>'binding_ref'=? AND source='hyperliquid:testnet:cancel_preflight_status'
+      AND content_json->>'$.fact.exchange_order_id'=?
+      AND (content_json->>'$.fact.exchange_updated_at'>? OR (content_json->>'$.fact.exchange_updated_at'=?
+        AND (content_json->>'$.fact.status'<>? OR content_json->>'$.fact.filled_quantity' IS NOT ?)))`)
+    .get(access.account_ref, session_ref, attempt_ref, binding_ref, target.oid, target.exchange_updated_at, target.exchange_updated_at,
+      target.status, target.filled_quantity)) return;
+  let parent: z.output<typeof protected_parent_anchor> | undefined;
+  if (identity.role === "parent") {
+    if (target.parent_order_id !== null || target.status === "open" || !target.filled_quantity || target.filled_quantity === "0") return;
+  } else {
+    const raw_parent = db.prepare(`${select_protected_order} AND o.id=?`).get(...args, target.parent_order_id);
+    const original = get_verified_protected_order(db, raw_parent, parent_identity, access.account_ref, market, sent_at, now);
+    if (!original || original.parent_order_id !== null || (original.status !== "filled" && original.status !== "cancelled")
+      || !original.filled_quantity || original.filled_quantity === "0" || target.observed_at < original.exchange_updated_at) return;
+    parent = { oid: original.oid, cloid: original.cloid, updated_at: original.exchange_updated_at, status: original.status };
+  }
+  const protection = protected_cancel_basis.parse({ version: 1, attempt_ref, action_hash: request.action_hash, identity,
+    read_revision: request.read_revision, created_at: target.created_at, updated_at: target.exchange_updated_at, ...(parent && { parent }) });
+  return { ...target, identity, attempt_ref, protection };
+}

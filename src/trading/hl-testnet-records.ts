@@ -10,7 +10,14 @@ export const testnet_order_identity = z.object({ role: z.enum(["parent", "take_p
   quantity: positive_decimal, price: positive_decimal, side: z.enum(["buy", "sell"]), reduce_only: z.boolean(),
   trigger_price: positive_decimal.optional() });
 export type TestnetOrderIdentity = z.output<typeof testnet_order_identity>;
-export const testnet_cancel_target = z.object({ order_ref: z.uuid(), oid: native_id, identity: testnet_order_identity });
+export const protected_parent_anchor = z.object({ oid: native_id, cloid, updated_at: z.int().nonnegative(),
+  status: z.enum(["filled", "cancelled"]) });
+export const protected_cancel_basis = z.object({ version: z.literal(1), attempt_ref: z.uuid(),
+  action_hash: z.string().regex(/^[0-9a-f]{64}$/u), read_revision: z.int().positive(), identity: testnet_order_identity,
+  created_at: z.int().nonnegative(), updated_at: z.int().nonnegative(), parent: protected_parent_anchor.optional() });
+export type ProtectedCancelBasis = z.output<typeof protected_cancel_basis>;
+export const testnet_cancel_target = z.object({ order_ref: z.uuid(), oid: native_id, identity: testnet_order_identity,
+  protection: protected_cancel_basis.optional(), filled_quantity: nonnegative_decimal.optional() });
 const request = z.object({ mode: z.literal("hyperliquid_testnet"), scope: testnet_scope, market, client_order_id: cloid,
   signer_address: address, grant: testnet_basis, read_revision: z.int().positive(), nonce: z.int().nonnegative(),
   expires_at_ms: z.int().positive(), notional_usdc: nonnegative_decimal, action_hash: z.string().regex(/^[0-9a-f]{64}$/u) });
