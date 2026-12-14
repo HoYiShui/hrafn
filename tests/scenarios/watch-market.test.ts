@@ -19,7 +19,7 @@ const candle_request = z.strictObject({ type: z.literal("candleSnapshot"), req: 
 }) });
 
 async function create_topic_watch_fixture_for_tests(t: TestContext, setting: "hyperliquid" | "hyperliquid-testnet" | undefined) {
-  const close = Math.floor(Date.now() / day) * day - day;
+  const close = Date.UTC(2026, 4, 1);
   t.mock.timers.enable({ apis: ["Date"], now: close - 20_000 });
   const tg = await create_telegram_fixture_for_tests(t);
   const env = await create_core_fixture_for_tests(t);
@@ -174,26 +174,36 @@ async function run_watch_dialogue_for_tests(t: TestContext, setting: "hyperliqui
   const snapshot = z.string().parse(second.body.messages[0]?.content);
   assert.deepEqual(JSON.parse(snapshot).context.clarifications, []);
   assert.ok(!snapshot.includes(original) && !snapshot.includes(question));
-  second.send([tool("read-context", "build_session_context", {})]);
+  const observed_close_ms = JSON.parse(snapshot).inputs[0].event.checks[0].sample.candles[0].close_time_ms;
+  assert.equal(observed_close_ms, Date.UTC(2026, 4, 1, 1));
+  second.send([tool("read-context", "build_session_context", {}), tool("read-context-again", "build_session_context", {})]);
   const continued = await llm.next(4);
-  const result = z.array(z.object({ type: z.literal("tool_result"), content: z.string() })).parse(continued.body.messages[2]?.content);
-  const context_json = z.object({ context_json: z.string() }).parse(JSON.parse(z.string().parse(result[0]?.content))).context_json;
-  assert.deepEqual(JSON.parse(context_json).clarifications, []);
-  assert.ok(!context_json.includes(original) && !context_json.includes(question));
-  t.diagnostic("After revocation and restart: BTC close principal is null; request and tool each contain 0 clarifications.");
+  const result = z.array(z.object({ type: z.literal("tool_result"), tool_use_id: z.string(), content: z.string() }))
+    .parse(continued.body.messages[2]?.content);
+  assert.deepEqual(result.map(row => row.tool_use_id), ["read-context", "read-context-again"]);
+  for (const { content } of result) {
+    const { context_json } = z.object({ context_json: z.string() }).parse(JSON.parse(content));
+    assert.deepEqual(JSON.parse(context_json).clarifications, []);
+    assert.ok(!context_json.includes(original) && !context_json.includes(question));
+  }
   // Resume the real delivery clock used by the database worker for Outbox scheduling.
   t.mock.timers.reset();
-  const notification = "BTC 一小时收盘已回到观察价位。";
+  const previous_day = new Date(observed_close_ms - day).toISOString();
+  const notification = `BTC 一小时收盘 ${previous_day} 已回到观察价位。合成历史对比 2026-04-29 与 2026-04-30。`;
   continued.send([{ type: "text", text: notification }], "end_turn");
-  await wait_for_for_tests(() => [...tg.messages.values()].some(message => message.text === notification)).catch(error => {
+  const deliveries = () => [...tg.messages.values()].filter(message => typeof message.text === "string" && message.text.endsWith(notification));
+  await wait_for_for_tests(() => deliveries().length > 0).catch(error => {
     const reply = db.prepare("SELECT status,attempts,delivery_result_json FROM outbox_messages WHERE dedupe_key LIKE 'watch-reply:%'").get();
     throw new Error(JSON.stringify(reply), { cause: error });
   });
   assert.deepEqual(messages().map(row => row.source_event_id), [`${session}:${close}`, `${session}:${close + hour}`]);
-  const deliveries = [...tg.messages.values()].filter(message => message.text === notification);
-  assert.equal(deliveries.length, 1);
-  assert.equal(deliveries[0]?.message_thread_id, topic_id);
-  assert.equal(deliveries[0]?.reply_markup, undefined);
+  const [delivered] = deliveries();
+  assert.equal(deliveries().length, 1);
+  assert.ok(delivered);
+  t.diagnostic(JSON.stringify({ observed_close_ms, model_text: notification, delivered_text: delivered.text }));
+  assert.equal(delivered.text, `Core 已验收盘（UTC）2026-05-01T01:00:00.000Z · BTC 1h\n\n模型分析\n${notification}`);
+  assert.equal(delivered.message_thread_id, topic_id);
+  assert.equal(delivered.reply_markup, undefined);
   await wait_for_for_tests(() => count(`SELECT count(*) n FROM outbox_messages WHERE dedupe_key LIKE '${market_watch_reply}%' AND status='sent'`) === 1);
   for (const query of ["", "?limit=100"]) {
     const response = await env.api(`/v1/sessions/${session}${query}`);
@@ -336,10 +346,13 @@ test("HTTP Session history shows completed market Watch replies", { timeout: 30_
 
   const delivery_for_tests = (text: string) => db.prepare(`SELECT id,status,delivery_result_json->>'kind' kind FROM outbox_messages
     WHERE scope_id=? AND dedupe_key GLOB ? AND content_json->>'text'=?`).get(scope_ref, `${market_watch_reply}*`, text);
-  async function publish_for_tests(step: Awaited<ReturnType<typeof llm.next>>, text: string) {
+  const close_reply_for_tests = (slot: number, text: string) =>
+    `Core 已验收盘（UTC）${new Date(slot).toISOString()} · BTC 1h\n\n模型分析\n${text}`;
+  async function publish_for_tests(step: Awaited<ReturnType<typeof llm.next>>, text: string, slot: number) {
     send_text(step, text);
-    await wait_for_for_tests(() => delivery_for_tests(text)?.status === "sent");
-    const delivery = delivery_for_tests(text);
+    const annotated = close_reply_for_tests(slot, text);
+    await wait_for_for_tests(() => delivery_for_tests(annotated)?.status === "sent");
+    const delivery = delivery_for_tests(annotated);
     assert.equal(delivery?.kind, "api_available");
     return z.uuid().parse(delivery?.id);
   }
@@ -347,10 +360,10 @@ test("HTTP Session history shows completed market Watch replies", { timeout: 30_
   t.mock.timers.setTime(close + hour + 11_000);
   const mixed = await llm.next(2);
   assert.match(z.string().parse(mixed.body.messages[0]?.content), new RegExp(sibling));
-  const mixed_ref = await publish_for_tests(mixed, mixed_text);
+  const mixed_ref = await publish_for_tests(mixed, mixed_text, close + hour);
   const visible = (await read_for_tests()).follow_up;
   assert.deepEqual(visible.map(row => [row.message_ref, row.text, row.delivery, row.event.kind]),
-    [[mixed_ref, mixed_text, "sent", "market_observation"]]);
+    [[mixed_ref, close_reply_for_tests(close + hour, mixed_text), "sent", "market_observation"]]);
   assert.deepEqual(await read_all_follow_up_for_tests(), visible);
   t.diagnostic(JSON.stringify({ outbox: { status: "sent", kind: "api_available" }, http_status: 200,
     follow_up: visible.map(row => row.text) }));
@@ -382,7 +395,7 @@ test("HTTP Session history shows completed market Watch replies", { timeout: 30_
   }
   assert.deepEqual((await read_for_tests()).follow_up, visible);
   await cancel_for_tests(sibling);
-  assert.equal(delivery_for_tests(mixed_text)?.status, "sent");
+  assert.equal(delivery_for_tests(close_reply_for_tests(close + hour, mixed_text))?.status, "sent");
   assert.deepEqual((await read_for_tests()).follow_up, []);
   assert.deepEqual((await read_for_tests(continue_for_tests(frozen, 100))).follow_up, []);
   assert.deepEqual((await read_cli_for_tests(frozen)).follow_up, []);
@@ -420,22 +433,23 @@ test("HTTP Session history shows completed market Watch replies", { timeout: 30_
     { slot_ms: recheck_at, checks: [{ watch_ref: primary }] });
   assert.equal(delivery_for_tests("Synthetic rejected mixed draft"), undefined);
   const private_text = "Synthetic alert from rechecked batch with account observation";
-  const rechecked_ref = await publish_for_tests(rechecked, private_text);
+  const rechecked_ref = await publish_for_tests(rechecked, private_text, recheck_at);
   assert.deepEqual((await read_all_follow_up_for_tests()).map(row => row.message_ref), [rechecked_ref]);
   const before_revoke = (await read_for_tests(`${path}?limit=1`)).next_cursor;
   assert.ok(before_revoke);
-  assert.deepEqual((await read_for_tests(continue_for_tests(before_revoke, 100))).follow_up.map(row => row.text), [private_text]);
+  assert.deepEqual((await read_for_tests(continue_for_tests(before_revoke, 100))).follow_up.map(row => row.text),
+    [close_reply_for_tests(recheck_at, private_text)]);
   const revoked = await post_for_tests(grant_path, { action: "revoke", expected_revision: 1, confirmed: true });
   assert.equal(revoked.account_facts, false);
   assert.equal(revoked.revision, 2);
-  assert.equal(delivery_for_tests(private_text)?.status, "sent");
+  assert.equal(delivery_for_tests(close_reply_for_tests(recheck_at, private_text))?.status, "sent");
   assert.deepEqual((await read_for_tests()).follow_up, []);
   assert.deepEqual((await read_for_tests(continue_for_tests(before_revoke, 100))).follow_up, []);
   assert.deepEqual((await read_cli_for_tests(before_revoke)).follow_up, []);
 
   t.mock.timers.setTime(close + 3 * hour + 11_000);
   const public_text = "Synthetic HTTP BTC close alert";
-  const public_ref = await publish_for_tests(await llm.next(5), public_text);
+  const public_ref = await publish_for_tests(await llm.next(5), public_text, close + 3 * hour);
   const fixed = await register_for_tests("Synthetic fixed review", { kind: "review", due_at_ms: Date.now() + 1000 }, "Review the close");
   await wait_for_for_tests(() => status_for_tests(fixed) === "active");
   t.mock.timers.setTime(Date.now() + 2000);
@@ -523,7 +537,8 @@ test("Session history keeps its first page's publication boundary", { timeout: 2
 
   const fresh = await read_for_tests(100);
   assert.deepEqual(fresh.follow_up.map(row => [row.seq, row.event.kind]), [[6, "market_observation"], [7, "observation"]]);
-  assert.equal(fresh.follow_up[0]?.text, "Synthetic delayed BTC close reply");
+  assert.equal(fresh.follow_up[0]?.text,
+    `Core 已验收盘（UTC）${new Date(close).toISOString()} · BTC 1h\n\n模型分析\nSynthetic delayed BTC close reply`);
   await assert_cli_page_for_tests(fresh);
   for (const old_cursor of [legacy_cursor, legacy_middle]) {
     const old_tail = await read_for_tests(100, old_cursor);
@@ -634,7 +649,7 @@ test("Topic 15m Watch merges at the hour, stays silent and resumes at the next f
   assert.equal(checks.length, 3);
   assert.partialDeepStrictEqual(checks.find(({ query }: { query: { interval: string } }) => query.interval === "15m"), {
     query: { as_of_ms: resumed }, disposition: "triggered", sample: { status: "current", source_time_ms: resumed,
-      candles: [{ close_time_ms: resumed }] },
+      candles: [{ close_time_ms: resumed, close_time_utc: "2026-05-01T04:15:00.000Z" }] },
   });
   for (const interval of ["1h", "4h"]) {
     const check = checks.find(({ query }: { query: { interval: string } }) => query.interval === interval);
