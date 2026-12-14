@@ -32,8 +32,9 @@ const eth = { purpose: "synthetic ETH threshold", trigger: { kind: "price_cross"
 const event_row = z.object({ id: z.uuid(), scope_id: z.uuid(), payload_json: z.string(), semantic_status: z.string(),
   processing_json: z.string().nullable() });
 const sample_payload = z.object({ checks: z.array(z.object({ watch_ref: z.uuid(), disposition: z.string() })) });
+const displayed_candle = market_candle.extend({ close_time_utc: z.string().optional() });
 const close_check = z.object({ watch_ref: z.uuid(), query: candle_query, condition: z.string(), disposition: z.string(),
-  sample: z.object({ candles: z.tuple([market_candle]), previous_candles: z.array(market_candle).optional() }) });
+  sample: z.object({ candles: z.tuple([displayed_candle]), previous_candles: z.array(displayed_candle).optional() }) });
 const close_request = z.object({ system: z.string(), tools: z.array(z.object({ name: z.string() })),
   messages: z.tuple([z.object({ content: z.string() })]).rest(z.unknown()) });
 const close_input = z.object({ inputs: z.tuple([z.object({ active: z.literal(true),
@@ -146,7 +147,7 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000) {
 }
 
 test("the first close Watch request carries three closed OHLCV bars per due interval", async t => {
-  const f = start_siblings_for_tests(t, Date.UTC(2027, 0, 15));
+  const f = start_siblings_for_tests(t, Date.UTC(2028, 2, 1));
   const { slot } = f;
   for (const interval of ["15m", "4h", "1d"]) f.register_for_tests({ ...btc, trigger: { ...btc.trigger, interval } });
   const duplicate = f.register_for_tests({ ...btc, purpose: "another synthetic 1h close" });
@@ -173,7 +174,12 @@ test("the first close Watch request carries three closed OHLCV bars per due inte
   }, tickets, slot, new AbortController().signal);
   assert.ok(readings.every(({ sample }) => sample.status === "current"), JSON.stringify(readings));
   f.run(market_watch_operations.record_market_watch_samples, { slot, checked_at_ms: Date.now(), tickets, readings });
-  assert.equal(f.events_for_tests().length, 1);
+  const [original] = f.events_for_tests();
+  assert.ok(original);
+  const raw_receipts = () => f.db.prepare("SELECT content_json FROM context_records WHERE source=? ORDER BY rowid").all(market_watch_source);
+  const receipts = raw_receipts();
+  assert.doesNotMatch(original.payload_json, /close_time_utc/);
+  assert.doesNotMatch(JSON.stringify(receipts), /close_time_utc/);
   assert.deepEqual(f.replies_for_tests(), []);
 
   const first = f.start_model_for_tests();
@@ -188,8 +194,12 @@ test("the first close Watch request carries three closed OHLCV bars per due inte
     assert.equal(check.condition, btc.condition);
     assert.equal(check.disposition, "triggered");
     const closes = ["100", interval === "1h" ? "115" : "105", "110"];
-    const expected = closes.map((close, index) => ({ open_time_ms: slot - (3 - index) * duration,
-      close_time_ms: slot - (2 - index) * duration, open: "100", high: "120", low: "99", close, volume: "3" }));
+    const expected = closes.map((close, index) => {
+      const close_time_ms = slot - (2 - index) * duration;
+      return { open_time_ms: close_time_ms - duration, close_time_ms, close_time_utc: new Date(close_time_ms).toISOString(),
+        open: "100", high: "120", low: "99", close, volume: "3" };
+    });
+    assert.equal(sample.candles[0].close_time_utc, "2028-03-01T00:00:00.000Z", `${interval} closes at UTC midnight`);
     assert.deepEqual(sample.previous_candles, expected.slice(0, 2), `${interval} history in the model request`);
     assert.deepEqual(sample.candles, expected.slice(2));
     const [oldest, previous] = sample.previous_candles ?? [];
@@ -207,6 +217,10 @@ test("the first close Watch request carries three closed OHLCV bars per due inte
   }
 
   first.complete_for_tests("Synthetic 1h reversal");
+  assert.equal(JSON.parse(String(f.replies_for_tests()[0]?.content_json)).text,
+    "Core 已验收盘（UTC）2028-03-01T00:00:00.000Z · BTC 15m、BTC 1d、BTC 1h、BTC 4h\n\n模型分析\nSynthetic 1h reversal");
+  assert.equal(f.events_for_tests()[0]?.payload_json, original.payload_json);
+  assert.deepEqual(raw_receipts(), receipts);
   f.cancel_for_tests(duplicate);
   f.advance_for_tests();
   f.recover_for_tests();
@@ -214,6 +228,20 @@ test("the first close Watch request carries three closed OHLCV bars per due inte
   assert.deepEqual(close_input.parse(JSON.parse(recheck.messages[0].content)).inputs[0].event.checks,
     checks.filter(check => check.watch_ref !== duplicate));
   assert.equal(windows.size, 4);
+});
+
+test("a full Telegram Watch reply preserves the notification at the delivery limit", t => {
+  const f = start_siblings_for_tests(t, Date.UTC(2027, 10, 1, 12));
+  const welcome = f.claim_reply_for_tests();
+  f.run(ops.record_outbox_outcome, { ...welcome, now: Date.now(), outcome: { kind: "sent", remote_id: "500" } });
+  f.sample_for_tests(f.slot, "101");
+  const analysis = "合成分析".repeat(1024);
+  f.start_model_for_tests().complete_for_tests(analysis);
+  const reply = f.claim_reply_for_tests();
+  assert.equal(f.run(ops.is_outbox_claim_current, { ...reply, source, users: [user_id] }), true);
+  assert.equal(JSON.parse(reply.content_json).text, analysis);
+  f.run(ops.record_outbox_outcome, { ...reply, now: Date.now(), outcome: { kind: "sent", remote_id: "501" } });
+  assert.equal(f.replies_for_tests()[0]?.status, "sent");
 });
 
 test("a missing history bar keeps the latest close and never bridges a gap", async t => {
@@ -244,7 +272,7 @@ test("a missing history bar keeps the latest close and never bridges a gap", asy
       const request = close_request.parse(JSON.parse(f.start_model_for_tests().step.model.request_json));
       const { inputs: [{ event: { checks } }] } = close_input.parse(JSON.parse(request.messages[0].content));
       assert.deepEqual(checks.map(({ disposition, sample }) => ({ disposition, sample })),
-        [{ disposition: "triggered", sample: { candles: [latest] } }]);
+        [{ disposition: "triggered", sample: { candles: [{ ...latest, close_time_utc: new Date(slot).toISOString() }] } }]);
     }
   }
   assert.deepEqual(await read({ ...envelope, status: "missing", candles: [], missing_count: 3, source_time_ms: null }),
@@ -466,7 +494,8 @@ for (const outcome of ["cancelled", "sent", "response_lost"] as const) {
       const reply = f.claim_reply_for_tests();
       assert.equal(f.run(ops.is_outbox_claim_current, { ...reply, source, users: [user_id] }), true);
       assert.equal(JSON.parse(reply.target_snapshot_json).topic.topic_id, "10");
-      assert.equal(JSON.parse(reply.content_json).text, "BTC synthetic close only");
+      assert.equal(JSON.parse(reply.content_json).text,
+        `Core 已验收盘（UTC）${new Date(f.slot).toISOString()} · BTC 1h\n\n模型分析\nBTC synthetic close only`);
       f.run(ops.record_outbox_outcome, { ...reply, now: Date.now(), outcome: { kind: "sent", remote_id: "502" } });
     }
     f.recover_for_tests();

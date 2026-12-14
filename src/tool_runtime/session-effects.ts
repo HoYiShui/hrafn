@@ -8,14 +8,16 @@ import { market_watch_reply } from "../contracts/watch.js";
 import { build_session_context, get_readable_record, prior_user_discussion, read_session_history } from "../context/conversation.js";
 import { record_evidence } from "../context/evidence.js";
 import { record_fact_attribution } from "../trading/fact-attribution.js";
+import { build_market_watch_close_label } from "../watch/close-display.js";
 import { apply_watch_command } from "../watch/lifecycle.js";
 
-export type SessionOrigin = { input: SessionInput; target: TelegramTarget | { channel: "http" };
-  kind: "user" | "fixed_watch" | "market_watch" };
+export type SessionOrigin = { input: SessionInput; target: TelegramTarget | { channel: "http" } }
+  & ({ kind: "user" | "fixed_watch" } | { kind: "market_watch"; event: unknown });
 type Processing = Extract<SessionTool, { tool_name: "record_input_processing" }>;
 type Resolution = Extract<SessionTool, { tool_name: "record_clarification_resolution" }>;
 
-function record_input_processing(db: DatabaseSync, { input, target, kind }: SessionOrigin, { args, host }: Processing) {
+function record_input_processing(db: DatabaseSync, origin: SessionOrigin, { args, host }: Processing) {
+  const { input, target, kind } = origin;
   const { scope_ref, input_ref, now, session_ref } = input;
   if (args.kind === "blocking_clarification") {
     if (kind !== "user") return null;
@@ -34,10 +36,15 @@ function record_input_processing(db: DatabaseSync, { input, target, kind }: Sess
   const message_ref = outcome.kind === "reply" ? randomUUID() : null;
   if (outcome.kind === "reply") {
     const http = target.channel === "http";
+    const label = origin.kind === "market_watch" ? build_market_watch_close_label(origin.event) : null;
+    const analysis = outcome.reply.content;
+    const annotated = label ? `${label}\n\n模型分析\n${analysis}` : analysis;
+    // Preserve the complete notification if Telegram cannot fit the annotation.
+    const text = http || annotated.length <= 4096 ? annotated : analysis;
     db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,schema_version,
       status,next_attempt_at,created_at,finished_at,delivery_result_json) VALUES (?,?,?,?,?,1,?,?,?,?,?)`)
       .run(message_ref, scope_ref, `${kind === "market_watch" ? market_watch_reply : `${target.channel}:reply:`}${input_ref}`, JSON.stringify(target),
-        JSON.stringify({ text: outcome.reply.content }), http ? "sent" : "queued", now, now, http ? now : null,
+        JSON.stringify({ text }), http ? "sent" : "queued", now, now, http ? now : null,
         http ? '{"kind":"api_available"}' : null);
   }
   const processing = JSON.stringify({ kind: "session", result: { session_ref }, message_ref, tool_call_ref: host.tool_call_ref,
