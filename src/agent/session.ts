@@ -73,7 +73,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const basis = get_session_basis(db, session_ref, active);
   const messages: MessageParam[] = [];
   const watch_registration_failures: { tool_use_id: string; reason: z.infer<typeof stale_registration>["reason"] }[] = [];
-  const cancellations = new Set(list_input_watch_cancellations(db, session_ref, active).map(row => row.tool_call_ref));
+  const cancellations = new Map(list_input_watch_cancellations(db, session_ref, active).map(row => [row.tool_call_ref, row]));
   const previous = db.prepare(`SELECT m.id,m.request_json,m.response_json,s.tool_call_refs_json,
     (m.request_json->>'$.messages[0].content')->>'$.basis.version_ref' version_ref FROM model_calls m
     JOIN agent_steps s ON s.id=m.step_id JOIN checkpoints c ON c.id=m.input_checkpoint_id
@@ -118,14 +118,20 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
       messages.push({ role: "assistant", content }, { role: "user", content: results });
       continue;
     }
-    // A current cancellation receipt is independent of the stale context or memory sibling.
-    const cancellation_results = results.filter((result, index) => {
+    // Rebuild tool uses from current receipts because the original reasons may quote stale material.
+    const cancellation_uses = [];
+    const cancellation_results = [];
+    for (const [index, result] of results.entries()) {
       const ref = refs[index];
-      return !result.is_error && ref && cancellations.has(ref.tool_call_ref);
-    });
+      if (result.is_error || !ref) continue;
+      const cancellation = cancellations.get(ref.tool_call_ref);
+      if (!cancellation) continue;
+      cancellation_uses.push({ type: "tool_use" as const, name: "cancel_watch", id: result.tool_use_id,
+        input: { kind: "observation", watch_ref: z.uuid().parse(cancellation.watch_ref),
+          expected_revision: z.int().positive().parse(cancellation.revision) - 1, reason: "取消已记录" } });
+      cancellation_results.push(result);
+    }
     if (!cancellation_results.length) continue;
-    const cancellation_ids = new Set(cancellation_results.map(result => result.tool_use_id));
-    const cancellation_uses = content.filter(block => block.type === "tool_use" && cancellation_ids.has(block.id));
     messages.push({ role: "assistant", content: cancellation_uses }, { role: "user", content: cancellation_results });
     // Keep the rejection fact in the fresh context without replaying the stale registration arguments.
     for (const [index, result] of results.entries()) {

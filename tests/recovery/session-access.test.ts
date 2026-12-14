@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
@@ -25,10 +26,15 @@ const read = { type: "tool_use", id: "read", name: "build_session_context", inpu
 const disposition = { type: "tool_use", id: "finish", name: "record_input_processing", input: {
   kind: "done", basis: "original answer", outcome: { kind: "reply", reply: { content: "obsolete answer" } } } };
 
-function setup_for_tests(t: TestContext, path?: string) {
-  const db = new DatabaseSync(path ?? ":memory:", { timeout: 1000 });
+function setup_for_tests(t: TestContext, path?: string, initialize = !path) {
+  let db = new DatabaseSync(path ?? ":memory:", { timeout: 1000 });
   t.after(() => db.close());
-  if (!path) db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
+  if (initialize) db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
+  function reopen_for_tests() {
+    assert.ok(path);
+    db.close();
+    db = new DatabaseSync(path, { timeout: 1000 });
+  }
   const operations = { ...database_operations, ...session_operations };
   function execute<R>(operation: { mode: "read" | "write"; run(db: DatabaseSync, args: unknown): R }, args: unknown) {
     return run_transaction(db, operation.mode, 1, undefined, () => operation.run(db, args));
@@ -113,8 +119,8 @@ function setup_for_tests(t: TestContext, path?: string) {
     assert.equal(complete(claim, batch), "completed");
   }
   const finalize = (claim: RunClaim) => execute(operations.finalize_run_if_idle, claim);
-  return { db, session_ref, scope_ref, command, claim, channels, access, interrupt_access, prepare, reply, register, commit,
-    complete, send, result, withdraw, post, approve, assert_stopped, complete_single_tool, finalize };
+  return { get db() { return db; }, reopen_for_tests, session_ref, scope_ref, command, claim, channels, access, interrupt_access,
+    prepare, reply, register, commit, complete, send, result, withdraw, post, approve, assert_stopped, complete_single_tool, finalize };
 }
 
 test("Session defers restored earlier text until the active sender finishes across claims", t => {
@@ -721,6 +727,248 @@ test("Session cannot publish independent results after memory failure when the s
   app.complete_single_tool(renewed, app.reply(renewed, [history_text("新输入已读。") ]));
   assert.equal(app.result(next)?.text, "新输入已读。");
 });
+
+function setup_disk_session_for_tests(t: TestContext) {
+  const directory = mkdtempSync(".session-memory-test-");
+  const app = setup_for_tests(t, join(directory, "session.sqlite"), true);
+  t.after(() => rmSync(directory, { recursive: true }));
+  return app;
+}
+
+function restart_session_for_tests(app: HistoryFixture, claim: RunClaim) {
+  app.db.prepare("UPDATE agent_runs SET lease_expires_at=? WHERE id=?").run(Date.now(), claim.run_ref);
+  app.reopen_for_tests();
+  const renewed = app.claim();
+  assert.equal(renewed.run_ref, claim.run_ref);
+  assert.equal(renewed.claim_generation, claim.claim_generation + 1);
+  return { claim: renewed, core: app.channels([first]) };
+}
+
+function register_observation_for_tests(purpose: string, basis?: { record_ref: string; revision: number }[]) {
+  return history_tool("register_watch", { kind: "create", draft: { kind: "observation", purpose, condition: "前低", basis,
+    trigger: { kind: "review", due_at_ms: Date.now() + 3_600_000 } } }, purpose);
+}
+
+function get_watch_receipt_for_tests(outcome: ReturnType<HistoryFixture["commit"]>["outcome"]) {
+  assert.equal(outcome.kind, "accepted");
+  return z.object({ watch_ref: z.uuid(), revision: z.int().positive() }).parse(outcome.value);
+}
+
+function cancel_observation_for_tests(watch: { watch_ref: string; revision: number }, id: string, reason = "用户要求取消") {
+  return history_tool("cancel_watch", { kind: "observation", watch_ref: watch.watch_ref, expected_revision: watch.revision, reason }, id);
+}
+
+function failed_memory_for_tests(input_ref: string) {
+  return history_tool("record_memory", { target: { kind: "create" }, sources: [{ record_ref: input_ref, revision: 1 }], content: "未保存的偏好" });
+}
+
+function get_request_for_tests(app: HistoryFixture, batch: ToolBatch) {
+  return z.string().parse(app.db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(batch.model_call_ref)?.request_json);
+}
+
+for (const mode of ["continue", "restart", "correct", "revoke"] as const) {
+  test(`Memory #43 A revalidates quoted replies during sibling cancellations (${mode})`, t => {
+    const app = setup_disk_session_for_tests(t);
+    create_history_version(app);
+    const evidence = history_record(app, "evidence", { content: { claim: "Synthetic basis for memory" } });
+    const previous = app.send(first, "登记两项观察并记住本次偏好");
+    const claim = app.claim();
+    const registration = app.reply(claim, [register_observation_for_tests("观察 A"), register_observation_for_tests("观察 B")]);
+    const a = get_watch_receipt_for_tests(app.commit(app.register(claim, registration, 0)).outcome);
+    const b = get_watch_receipt_for_tests(app.commit(app.register(claim, registration, 1)).outcome);
+    assert.equal(app.complete(claim, registration), "completed");
+    const memory = app.reply(claim, [history_tool("record_memory", { target: { kind: "create" }, sources: [evidence], content: "两项观察偏好" })]);
+    const memory_request = JSON.parse(get_request_for_tests(app, memory));
+    const memory_context = JSON.parse(memory_request.messages[0].content).context;
+    assert.deepEqual(new Set(memory_context.watch_registrations.map((row: { watch_ref: string }) => row.watch_ref)),
+      new Set([a.watch_ref, b.watch_ref]));
+    app.complete_single_tool(claim, memory);
+    const old_reply = "两项观察登记已保存，偏好已记下。";
+    app.complete_single_tool(claim, app.reply(claim, [history_text(old_reply)]));
+    assert.equal(app.result(previous)?.text, old_reply);
+
+    const active = app.send(first, "取消刚才两项观察");
+    const batch = app.reply(claim, [cancel_observation_for_tests(a, "cancel-a"), cancel_observation_for_tests(b, "cancel-b")]);
+    const request = JSON.parse(get_request_for_tests(app, batch));
+    assert.equal(JSON.parse(request.messages[0].content).context.history.at(-1).reply, old_reply);
+    assert.equal(app.commit(app.register(claim, batch, 0)).outcome.kind, "accepted");
+    if (mode === "correct") {
+      history_record(app, "correction", { content: { claim: "Synthetic correction" } }, { predecessor: evidence.record_ref });
+      assert.equal(app.access(claim).allowed, false);
+      assert.equal(app.db.prepare("SELECT status FROM watches WHERE id=?").get(b.watch_ref)?.status, "pending");
+      return;
+    }
+    if (mode === "revoke") {
+      assert.equal(app.access(claim, app.channels([second])).allowed, false);
+      assert.equal(app.access(claim).allowed, false);
+      assert.equal(app.db.prepare("SELECT status FROM watches WHERE id=?").get(b.watch_ref)?.status, "pending");
+      return;
+    }
+    const resumed = mode === "restart" ? restart_session_for_tests(app, claim) : null;
+    const second_claim = resumed?.claim ?? claim;
+    if (resumed) assert.equal(app.prepare(second_claim, app.access(second_claim, resumed.core)).kind, "tools");
+    assert.equal(app.commit(app.register(second_claim, batch, 1, resumed?.core), resumed?.core).outcome.kind, "accepted");
+    assert.equal(app.complete(second_claim, batch), "completed");
+    assert.equal(app.db.prepare("SELECT count(*) n FROM watches WHERE status='cancelled'").get()?.n, 2);
+    assert.equal(app.result(previous)?.text, "当前无法查看这条回复。请重新查询。");
+    app.complete_single_tool(second_claim, app.reply(second_claim, [history_text("两项观察已取消。")], resumed?.core), resumed?.core);
+    assert.equal(app.result(active)?.text, "两项观察已取消。");
+  });
+}
+
+test("Memory #43 B replays the cancellation receipt without corrected reason or references", t => {
+  const app = setup_for_tests(t);
+  create_history_version(app);
+  const obsolete = "synthetic-private-old-material";
+  const evidence = history_record(app, "evidence", { content: { claim: obsolete } });
+  const active = app.send(first, "登记再取消观察，另存合成偏好");
+  const claim = app.claim();
+  const registration = app.reply(claim, [register_observation_for_tests("待取消观察")]);
+  const watch = get_watch_receipt_for_tests(app.commit(app.register(claim, registration, 0)).outcome);
+  assert.equal(app.complete(claim, registration), "completed");
+  const batch = app.reply(claim, [history_tool("record_memory", { target: { kind: "create" }, sources: [evidence], content: "合成偏好" }),
+    register_observation_for_tests("独立登记"), cancel_observation_for_tests(watch, "saved-cancellation", `${obsolete} ${evidence.record_ref}`)]);
+  assert.equal(app.commit(app.register(claim, batch, 0)).outcome.kind, "accepted");
+  const registered = app.commit(app.register(claim, batch, 1)).outcome;
+  assert.equal(registered.kind, "accepted");
+  const cancel = app.commit(app.register(claim, batch, 2)).outcome;
+  assert.equal(cancel.kind, "accepted");
+  assert.equal(app.complete(claim, batch), "completed");
+  const correction_origin = app.send(second, "单独提供更正");
+  history_record(app, "correction", { content: { claim: "Synthetic replacement" }, input_ref: correction_origin },
+    { predecessor: evidence.record_ref });
+  const next = app.reply(claim, [history_text("完成")]);
+  const request_json = get_request_for_tests(app, next);
+  const { messages } = JSON.parse(request_json);
+  assert.deepEqual(messages[2].content, [{ type: "tool_result", tool_use_id: "saved-cancellation", content: JSON.stringify(cancel.value) }]);
+  assert.deepEqual(JSON.parse(messages[0].content).context.watch_registrations, [registered.value]);
+  assert.ok(!request_json.includes(obsolete), "old text reached model_calls.request_json");
+  assert.ok(!request_json.includes(evidence.record_ref), "old ref reached model_calls.request_json");
+  app.complete_single_tool(claim, next);
+  assert.match(String(app.result(active)?.text), /已取消 1 项观察/);
+});
+
+for (const mode of ["continue", "restart", "cancel", "later failure"] as const) {
+  test(`Memory #43 C summarizes committed registrations at completion (${mode})`, t => {
+    const app = setup_disk_session_for_tests(t);
+    const version = create_history_version(app);
+    const active = app.send(first, "记住偏好并登记观察");
+    const claim = app.claim();
+    const earlier = app.reply(claim, [failed_memory_for_tests(active)]);
+    assert.equal(app.commit(app.register(claim, earlier, 0)).outcome.kind, "rejected");
+    assert.equal(app.complete(claim, earlier), "completed");
+
+    const registration = register_observation_for_tests("合法登记");
+    const finish = history_tool("record_input_processing", { kind: "done", basis: "已检查", outcome: { kind: "no_reply",
+      reason: "no_action_required", explanation: "没有其他动作" } });
+    const bad_registration = register_observation_for_tests("无效登记", [{ record_ref: version, revision: 1 }]);
+    const batch = app.reply(claim, mode === "later failure" ? [registration, bad_registration, finish] : [registration, finish]);
+    const invocation = app.register(claim, batch, 0);
+    const outcome = app.commit(invocation).outcome;
+    const watch = get_watch_receipt_for_tests(outcome);
+    assert.deepEqual(app.commit(invocation).outcome, outcome);
+    assert.equal(app.db.prepare("SELECT status FROM agent_steps WHERE id=?").get(batch.step_ref)?.status, "running");
+
+    const resumed = mode === "restart" ? restart_session_for_tests(app, claim) : null;
+    const finishing_claim = resumed?.claim ?? claim;
+    if (resumed) {
+      const access = app.access(finishing_claim, resumed.core);
+      assert.equal(access.allowed, true);
+      assert.equal(access.receipts.length, 1);
+      assert.deepEqual(app.commit(app.register(finishing_claim, batch, 0, resumed.core), resumed.core).outcome, outcome);
+    }
+    if (mode === "cancel") assert.equal(app.post({ kind: "cancel_watch", args: cancel_observation_for_tests(watch, "cancel").input }).state, "cancelled");
+    if (mode === "later failure") {
+      assert.equal(app.commit(app.register(claim, batch, 1)).outcome.kind, "rejected");
+      assert.equal(app.commit(app.register(claim, batch, 2)).outcome.kind, "rejected");
+      assert.equal(app.db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(active)?.semantic_status, "pending");
+      assert.equal(app.complete(claim, batch), "completed");
+      app.complete_single_tool(claim, app.reply(claim, [finish]));
+    } else {
+      const completion = app.register(finishing_claim, batch, 1, resumed?.core);
+      const receipt = app.commit(completion, resumed?.core);
+      assert.equal(receipt.outcome.kind, "accepted");
+      assert.deepEqual(app.commit(completion, resumed?.core), receipt);
+      assert.equal(app.complete(finishing_claim, batch), "completed");
+    }
+    const text = z.string().parse(app.result(active)?.text);
+    assert.match(text, /记忆保存请求未成功/);
+    if (mode === "cancel") assert.doesNotMatch(text, /观察登记/);
+    else assert.match(text, /已保存 1 项观察登记/);
+    assert.equal(app.db.prepare("SELECT count(*) n FROM watches").get()?.n, 1);
+    assert.equal(app.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key=?").get(`telegram:reply:${active}`)?.n, 1);
+  });
+}
+
+for (const mode of ["clarification", "corrected context", "invalid target", "ordinary reply"] as const) {
+  test(`Memory #43 D revalidates the queued legacy reply after upgrade (${mode})`, t => {
+    const app = setup_disk_session_for_tests(t);
+    const evidence = history_record(app, "evidence", { content: { claim: "Synthetic clarification context" } });
+    const item_ref = z.uuid().parse(app.db.prepare("SELECT id FROM proposal_items WHERE session_id=? AND kind='account_bind'")
+      .get(app.session_ref)?.id);
+    const active = app.send(first, "记住偏好，待确认事项先问清楚");
+    const claim = app.claim();
+    const failed = app.reply(claim, [failed_memory_for_tests(active)]);
+    assert.equal(app.commit(app.register(claim, failed, 0)).outcome.kind, "rejected");
+    assert.equal(app.complete(claim, failed), "completed");
+
+    const draft = "旧版声称记忆保存成功。要修改待确认事项吗？";
+    const blocking = mode !== "ordinary reply";
+    const targets = [{ kind: "item", item_ref }];
+    const args = blocking ? { kind: "blocking_clarification", targets, question: { content: draft } }
+      : { kind: "done", basis: "旧版答复", memory_failure_acknowledged: true, outcome: { kind: "reply", reply: { content: draft } } };
+    const finish = app.reply(claim, [history_tool("record_input_processing", args)]);
+    const { host } = app.register(claim, finish, 0);
+    const message_ref = randomUUID();
+    const now = Date.now();
+    const legacy_notice = "本条输入有记忆保存请求未成功。请使用当前可读、未被替换的上下文记录及其准确版本重试。若依据只有本条消息，请先将其记录为证据。";
+    const legacy_body = JSON.stringify({ text: `${legacy_notice}\n\n${draft}` });
+    // Before ca6c417, Core stored the draft alongside the legacy notice and omitted processing.memory_failure.
+    run_transaction(app.db, "write", 1, undefined, () => {
+      app.db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,schema_version,
+        status,next_attempt_at,created_at) VALUES (?,?,?,?,?,1,'queued',?,?)`)
+        .run(message_ref, app.scope_ref, `telegram:reply:${active}`, JSON.stringify(target), legacy_body, now, now);
+      app.db.prepare(`UPDATE inbox_events SET semantic_status=?,needs_clarification=?,clarification_json=?,
+        clarification_message_id=?,processed_at=?,processing_json=? WHERE id=?`)
+        .run(blocking ? "needs_clarification" : "processed", Number(blocking), blocking ? JSON.stringify(args) : null,
+          blocking ? message_ref : null, blocking ? null : now, JSON.stringify({ kind: "session", result: { session_ref: app.session_ref },
+            message_ref, tool_call_ref: host.tool_call_ref, basis: blocking ? args.kind : args.basis, outcome: { kind: "reply" } }), active);
+      app.db.prepare("UPDATE tool_calls SET status='succeeded',result_json=?,finished_at=? WHERE id=?")
+        .run(JSON.stringify(blocking ? { kind: "blocking_clarification", clarification_ref: active, question_message_ref: message_ref, targets }
+          : { kind: "done", input_ref: active, message_refs: [message_ref] }), now, host.tool_call_ref);
+    });
+    assert.equal(app.complete(claim, finish), "completed");
+    app.reopen_for_tests();
+    if (mode === "corrected context") history_record(app, "correction", { content: { claim: "Synthetic correction" } }, { predecessor: evidence.record_ref });
+    if (mode === "invalid target") app.db.prepare("UPDATE proposal_items SET status='rejected' WHERE id=?").run(item_ref);
+
+    const owner = randomUUID();
+    let dispatch = database_operations.claim_outbox_message.run(app.db, { owner, now: Date.now() });
+    while (dispatch && dispatch.id !== message_ref) {
+      database_operations.record_outbox_outcome.run(app.db, { id: dispatch.id, owner, now: Date.now(),
+        claim_generation: dispatch.claim_generation, outcome: { kind: "cancelled" } });
+      dispatch = database_operations.claim_outbox_message.run(app.db, { owner, now: Date.now() });
+    }
+    assert.equal(dispatch?.id, message_ref);
+    const identity = { id: message_ref, owner, source, claim_generation: dispatch.claim_generation };
+    const is_current = database_operations.is_outbox_claim_current.run;
+    assert.equal(is_current(app.db, { ...identity, users: [second] }), false);
+    assert.equal(is_current(app.db, { ...identity, source: "telegram:999", users: [first] }), false);
+    assert.equal(is_current(app.db, { ...identity, users: [first] }), mode === "clarification");
+    if (mode !== "clarification") return;
+    assert.match(dispatch.content_json, /记忆保存请求未成功/);
+    assert.match(dispatch.content_json, /说明要如何处理待确认事项/);
+    assert.ok(!dispatch.content_json.includes(draft));
+    assert.equal(app.db.prepare("SELECT content_json FROM outbox_messages WHERE id=?").get(message_ref)?.content_json, legacy_body);
+    assert.equal(app.post(app.approve).reason, "pending_text");
+
+    const response = app.send(first, "保持原安排，不做修改");
+    app.complete_single_tool(claim, app.reply(claim, [history_tool("record_clarification_resolution", { clarification_refs: [active],
+      resolution: { kind: "clarified_without_change", explanation: "保持原安排" } })]));
+    assert.equal(app.db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(active)?.semantic_status, "resolved");
+    assert.equal(app.db.prepare("SELECT resolved_by_event_id FROM inbox_events WHERE id=?").get(active)?.resolved_by_event_id, response);
+  });
+}
 
 function create_history_episode(app: HistoryFixture, version: string, time: number, scope: object = {}) {
   const episode_ref = randomUUID();

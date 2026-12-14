@@ -124,7 +124,7 @@ export function get_readable_record(db: DatabaseSync, session: string, source: {
   return row && project_model_record(db, session, row, undefined, active, batch);
 }
 
-export function is_input_memory_current(db: DatabaseSync, input_ref: string, tool_call_ref: string) {
+export function is_input_memory_current(db: DatabaseSync, input_ref: string, tool_call_ref: string, batch?: WatchCancellationBatch) {
   const row = db.prepare(`SELECT r.session_id,r.id record_ref,r.revision
     FROM tool_calls t JOIN tool_calls saved ON saved.id=coalesce(t.canonical_call_id,t.id)
       AND saved.tool_name=t.tool_name AND saved.input_id=t.input_id AND saved.args_json=t.args_json
@@ -140,14 +140,14 @@ export function is_input_memory_current(db: DatabaseSync, input_ref: string, too
     .get(tool_call_ref, input_ref);
   if (!row) return false;
   const source = model_memory_ref.parse(row);
-  return get_readable_record(db, z.uuid().parse(row.session_id), source, input_ref)?.successor_ref === null;
+  return get_readable_record(db, z.uuid().parse(row.session_id), source, input_ref, batch)?.successor_ref === null;
 }
 
 const model_memory_ref = z.object({ record_ref: z.uuid(), revision: z.int().positive() });
 
 const memory_failure_state = z.object({ saved: z.int().nonnegative(), failed: z.int().nonnegative(), unavailable: z.int().nonnegative() });
 
-export function get_input_memory_failure(db: DatabaseSync, input_ref: string) {
+export function get_input_memory_failure(db: DatabaseSync, input_ref: string, batch?: WatchCancellationBatch) {
   const attempts = db.prepare(`SELECT t.id,t.status,t.args_json->>'$.content' content FROM tool_calls t
     WHERE t.input_id=? AND t.tool_name='record_memory' AND t.status IN ('succeeded','failed') ORDER BY t.rowid DESC`).all(input_ref);
   const seen = new Set<string>();
@@ -159,7 +159,7 @@ export function get_input_memory_failure(db: DatabaseSync, input_ref: string) {
     if (seen.has(content)) continue;
     seen.add(content);
     if (attempt.status === "failed") failed++;
-    else if (is_input_memory_current(db, input_ref, z.uuid().parse(attempt.id))) saved++;
+    else if (is_input_memory_current(db, input_ref, z.uuid().parse(attempt.id), batch)) saved++;
     else unavailable++;
   }
   if (failed || unavailable) return { saved, failed, unavailable };
@@ -294,7 +294,7 @@ function are_session_contexts_current(db: DatabaseSync, session: string, active:
       if (checked_replies.has(input_ref)) continue;
       checked_replies.add(input_ref);
       const previous = get_reply_request(db, input_ref);
-      if (previous?.session_id !== session || !isDeepStrictEqual(previous.memory_failure, get_input_memory_failure(db, input_ref))) return false;
+      if (previous?.session_id !== session || !isDeepStrictEqual(previous.memory_failure, get_input_memory_failure(db, input_ref, batch))) return false;
       pending.push(...get_model_contexts(previous.request_json).map(snapshot => ({ active: input_ref, snapshot })));
     }
   }

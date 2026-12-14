@@ -31,7 +31,7 @@ const target = z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("p
   z.strictObject({ kind: z.literal("item"), item_ref: z.uuid() })]);
 const targets = z.array(target).min(1).max(16);
 const done = completion.extend({ kind: z.literal("done") });
-const blocking_clarification = z.strictObject({ kind: z.literal("blocking_clarification"), targets,
+export const blocking_clarification = z.strictObject({ kind: z.literal("blocking_clarification"), targets,
   question: z.strictObject({ content: completion.shape.basis }) });
 const model_processing = z.discriminatedUnion("kind", [done, blocking_clarification]);
 // Persisted model batches must still parse with exactly their original arguments.

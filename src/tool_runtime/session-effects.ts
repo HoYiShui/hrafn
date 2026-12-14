@@ -7,7 +7,7 @@ import type { TelegramTarget } from "../contracts/protocols.js";
 import { market_watch_reply } from "../contracts/watch.js";
 import { build_memory_failure_notice, build_session_context, get_input_memory_failure, get_readable_record, prior_user_discussion, read_session_history } from "../context/conversation.js";
 import { record_evidence } from "../context/evidence.js";
-import { build_input_memory_failure_reply } from "../context/session-results.js";
+import { are_session_clarification_targets_current, build_input_memory_failure_reply, memory_clarification_question } from "../context/session-results.js";
 import { record_fact_attribution } from "../trading/fact-attribution.js";
 import { apply_watch_command } from "../watch/lifecycle.js";
 
@@ -18,22 +18,12 @@ type Resolution = Extract<SessionTool, { tool_name: "record_clarification_resolu
 
 function record_input_processing(db: DatabaseSync, { input, target, kind }: SessionOrigin, { args, host }: Processing) {
   const { scope_ref, input_ref, now, session_ref } = input;
-  if (args.kind === "blocking_clarification") {
-    if (kind !== "user") return null;
-    for (const ref of args.targets) {
-      if (!db.prepare(`SELECT 1 FROM proposal_items i WHERE i.session_id=?
-        AND i.${ref.kind === "item" ? "id" : "proposal_id"}=?
-        AND (i.status IN ('proposed','deferred') OR (i.kind='order' AND i.status='approved'
-          AND EXISTS (SELECT 1 FROM jobs j WHERE j.item_id=i.id AND j.kind='submit_order' AND j.status IN ('queued','running'))
-          AND NOT EXISTS (SELECT 1 FROM order_attempts a WHERE a.item_id=i.id AND a.status<>'prepared')))`)
-        .get(session_ref, ref.kind === "item" ? ref.item_ref : ref.proposal_ref)) return null;
-    }
-  }
   const blocking = args.kind === "blocking_clarification";
+  if (blocking && (kind !== "user" || !are_session_clarification_targets_current(db, session_ref, args.targets))) return null;
   const memory_failure = kind === "user" ? get_input_memory_failure(db, input_ref) : undefined;
-  const question = blocking ? memory_failure ? { content: "请单独说明要如何处理待确认事项。" } : args.question : null;
+  const question = blocking ? memory_failure ? { content: memory_clarification_question } : args.question : null;
   const outcome = memory_failure ? { kind: "reply" as const, reply: { content: [
-    build_input_memory_failure_reply(db, session_ref, input_ref, build_memory_failure_notice(memory_failure)), question?.content,
+    build_input_memory_failure_reply(db, session_ref, input_ref, build_memory_failure_notice(memory_failure), host.model_call_ref), question?.content,
   ].filter(Boolean).join("\n") } }
     : kind === "fixed_watch" ? { kind: "no_reply" as const, reason: "already_addressed", explanation: "Fixed reminder recorded by core" }
     : args.kind === "blocking_clarification" ? { kind: "reply" as const, reply: args.question } : args.outcome;

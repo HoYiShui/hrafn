@@ -3,7 +3,9 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { telegram_target } from "../adapters/telegram/protocol.js";
 import { get_recap_command_receipt, read_episode_recap } from "../context/active-recap.js";
-import { is_session_reply_current } from "../context/conversation.js";
+import { is_model_session_context_current, is_session_reply_current } from "../context/conversation.js";
+import { are_session_clarification_targets_current, memory_clarification_question } from "../context/session-results.js";
+import { blocking_clarification } from "../contracts/conversation.js";
 import { is_position_review_current, position_review_prefix } from "../context/position-review.js";
 import { testnet_read_access } from "../contracts/hl-testnet.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
@@ -310,6 +312,34 @@ function is_market_watch_reply_current(db: DatabaseSync, claim: z.infer<typeof c
     && has_committed_session_reply(db, claim.id, input_ref) && is_session_reply_current(db, input_ref);
 }
 
+const legacy_memory_notice = "本条输入有记忆保存请求未成功。请使用当前可读、未被替换的上下文记录及其准确版本重试。若依据只有本条消息，请先将其记录为证据。";
+const legacy_clarification = z.object({ session_ref: z.uuid(), request_json: z.string(), clarification_json: z.string(),
+  needs_clarification: z.literal([0, 1]), revoked: z.literal([0, 1]) });
+
+function get_legacy_memory_clarification(db: DatabaseSync, message_ref: string, input_ref: string) {
+  const row = db.prepare(`SELECT c.session_id session_ref,m.request_json,e.clarification_json,e.needs_clarification,
+      (r.error_json->>'$.kind' IS 'access_denied' AND r.error_json->>'$.model_call_ref' IS m.id) revoked
+    FROM outbox_messages o JOIN inbox_events e ON e.id=? AND e.scope_id=o.scope_id
+    JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
+    JOIN agent_runs r ON r.id=e.run_id AND r.scope_id=e.scope_id
+    JOIN tool_calls t ON t.id=e.processing_json->>'$.tool_call_ref' AND t.input_id=e.id AND t.host_call_id=t.id
+    JOIN model_calls m ON m.id=t.model_call_id AND m.status='succeeded'
+    JOIN agent_steps step ON step.id=m.step_id AND step.id=t.step_id AND step.run_id=r.id
+    WHERE o.id=? AND o.operation='send' AND o.view_id IS NULL
+      AND e.processing_json->>'$.kind'='session' AND e.processing_json->>'$.basis'='blocking_clarification'
+      AND e.processing_json->>'$.message_ref'=o.id AND e.clarification_message_id=o.id
+      AND json_type(e.processing_json,'$.memory_failure') IS NULL
+      AND t.tool_name='record_input_processing' AND t.status='succeeded' AND t.canonical_call_id IS NULL
+      AND t.args_json=e.clarification_json AND t.result_json->>'$.kind'='blocking_clarification'
+      AND t.result_json->>'$.clarification_ref'=e.id AND t.result_json->>'$.question_message_ref'=o.id
+      AND t.result_json->>'$.targets'=e.clarification_json->>'$.targets'
+      AND o.content_json->>'$.text'=?||char(10)||char(10)||(e.clarification_json->>'$.question.content')`)
+    .get(input_ref, message_ref, legacy_memory_notice);
+  if (!row) return;
+  const saved = legacy_clarification.parse(row);
+  return { ...saved, targets: blocking_clarification.parse(JSON.parse(saved.clarification_json)).targets };
+}
+
 function is_telegram_session_reply_current(db: DatabaseSync, claim: z.infer<typeof claim_authorization>, input_ref: string,
   prefix: (typeof telegram_session_prefixes)[number]): boolean {
   const row = db.prepare(`SELECT e.kind input_kind,json_extract(e.principal_json,'$.id') user_id,
@@ -341,8 +371,13 @@ function is_telegram_session_reply_current(db: DatabaseSync, claim: z.infer<type
   if (row.processing_kind === "telegram_command") return row.input_kind === "user_message";
   if (row.matches_receipt !== 1) return false;
   if (row.processing_kind === "session") {
-    if (row.input_kind !== "user_message" || !has_committed_session_reply(db, claim.id, input_ref)
-      || !is_session_reply_current(db, input_ref)) return false;
+    if (row.input_kind !== "user_message" || !has_committed_session_reply(db, claim.id, input_ref)) return false;
+    const legacy = get_legacy_memory_clarification(db, claim.id, input_ref);
+    if (legacy) {
+      if (legacy.needs_clarification !== 1 || legacy.revoked === 1
+        || !are_session_clarification_targets_current(db, legacy.session_ref, legacy.targets)
+        || !is_model_session_context_current(db, legacy.session_ref, input_ref, legacy.request_json)) return false;
+    } else if (!is_session_reply_current(db, input_ref)) return false;
     if (row.reply_to === null) return true;
     const scope_ref = id.parse(row.scope_id);
     const reply = { source: claim.source, target_json: z.string().parse(row.target_snapshot_json), remote_id: id.parse(row.reply_to) };
@@ -426,9 +461,15 @@ export const outbox_operations = {
     const candidate = outbox_candidate.parse(next);
     const row = db.prepare(`UPDATE outbox_messages SET status='sending', attempts=attempts+1, claim_generation=claim_generation+1,
       lease_owner=?, lease_expires_at=? WHERE id=?
-      RETURNING id, claim_generation, attempts, operation, scope_id, view_id, target_snapshot_json, content_json, remote_message_id`)
+      RETURNING id, claim_generation, attempts, operation, scope_id, view_id, target_snapshot_json, content_json, remote_message_id, dedupe_key`)
       .get(owner, now + 60_000, candidate.id);
-    return claim_row.parse({ ...row, mode: candidate.mode });
+    const claim = claim_row.parse({ ...row, mode: candidate.mode });
+    const key = z.string().parse(row?.dedupe_key);
+    if (key.startsWith(telegram_reply) && get_legacy_memory_clarification(db, claim.id, key.slice(telegram_reply.length))) {
+      // The stored body is immutable. Dispatch only the verified legacy notice and a Core-authored question.
+      return { ...claim, content_json: JSON.stringify({ text: `${legacy_memory_notice}\n${memory_clarification_question}` }) };
+    }
+    return claim;
   }),
   is_outbox_claim_current: define_operation("read", claim_authorization, (db, claim) => {
     const message = db.prepare(`SELECT m.dedupe_key,c.kind scope_kind,json_type(m.content_json,'$.order_labels')='array' order_view FROM outbox_messages m
