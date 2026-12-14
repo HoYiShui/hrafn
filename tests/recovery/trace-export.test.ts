@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempDisposableSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import {
+  chmodSync, existsSync, mkdirSync, mkdtempDisposableSync, readFileSync, readdirSync, realpathSync, statSync, symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { run_recovery } from "../../ops/sqlite-recovery.js";
+import { open_validated_snapshot, run_recovery } from "../../ops/sqlite-recovery.js";
 import { export_trace } from "../../ops/trace-export.js";
 import { record_proposal_decision, seal_proposal_view } from "../../src/trading/proposal-views.js";
 
@@ -117,6 +121,7 @@ function seed_trace_for_tests(db: DatabaseSync) {
     db.prepare("UPDATE proposal_items SET status='approved', approval_decision_id=?, approved_view_id=? WHERE id=?")
       .run(decision_ref, view, item);
   }
+  const watch_intent = JSON.stringify({ trigger: { kind: "price_cross" }, ...secret_content });
   db.exec(`INSERT INTO system_versions VALUES ('synthetic-version','${system}',1,1,'${body}','${body}','synthetic-system_version-item',133);
     UPDATE trading_sessions SET default_version_id='synthetic-version' WHERE id='${session}';
     INSERT INTO trading_episodes (id,session_id,system_id,pinned_version_id,status,attribution_record_id,started_at)
@@ -141,7 +146,7 @@ function seed_trace_for_tests(db: DatabaseSync) {
        '${secret_content.account_value}','3','0.72','synthetic-calculation',137,139);
     INSERT INTO watches (id,session_id,system_id,pinned_version_id,episode_id,kind,intent_json,scope_json,registration_json,
       capability_status,status,schema_version,created_at) VALUES
-      ('synthetic-watch','${session}','${system}','synthetic-version','synthetic-episode','observation','${body}','${body}',
+      ('synthetic-watch','${session}','${system}','synthetic-version','synthetic-episode','observation','${watch_intent}','${body}',
         '${body}','unverified','active',1,140);
     INSERT INTO outbox_messages (id,scope_id,view_id,dedupe_key,target_snapshot_json,content_json,schema_version,status,next_attempt_at,created_at) VALUES
       ('synthetic-delivery','${scope}','synthetic-order-view','synthetic-dedupe','${body}','${body}',1,'response_lost',140,140);
@@ -183,6 +188,382 @@ function reject_export_for_tests(code: string, args: string[]) {
   assert.equal(result.stdout, "");
   assert.equal(result.stderr, JSON.stringify({ ok: false, error: code }) + "\n");
 }
+
+test("audited Trace publishes matching coverage and only the requested Watch state", async () => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-trace-audit-"));
+  const paths = create_paths_for_tests(root.path);
+  await create_backup_for_tests(paths, true);
+  {
+    using db = new DatabaseSync(paths.backup);
+    db.prepare(`INSERT INTO watches (id,session_id,system_id,pinned_version_id,kind,intent_json,scope_json,
+      registration_json,capability_status,status,schema_version,created_at)
+      SELECT 'synthetic-other-watch',?,system_id,pinned_version_id,kind,intent_json,scope_json,registration_json,
+        capability_status,status,schema_version,9000 FROM watches WHERE id='synthetic-watch'`).run(other_session);
+    db.prepare("INSERT INTO market_watch_state VALUES ('synthetic-watch', 200, ?, 190), ('synthetic-other-watch', 9100, ?, 9090)")
+      .run(body, body);
+    db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,schema_version,observed_at,created_at)
+      VALUES ('synthetic-market-receipt','receipt',?,?,'core:market-watch',1,?,1,201,201)`).run(session,
+      JSON.stringify({ watch_ref: "synthetic-watch", extra: secret_content.text }), body);
+  }
+  authorize_trace_for_tests(paths, [session]);
+  const receipt = join(root.path, "backup", "audit.json");
+  const result = run_cli_for_tests([...trace_args_for_tests(paths), "--receipt", receipt]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '{"ok":true,"format_version":1}\n');
+  assert.equal(statSync(receipt).mode & 0o777, 0o600);
+  const json = readFileSync(paths.output, "utf8");
+  const receipt_json = readFileSync(receipt, "utf8");
+  const audit = JSON.parse(receipt_json);
+  assert.deepEqual(audit.request, { scope: "session", purpose: "trace_export" });
+  assert.equal(audit.authorization, "granted");
+  assert.equal(audit.status, "complete");
+  assert.equal(audit.error, null);
+  assert.deepEqual(audit.missing, []);
+  const { records } = trace.parse(JSON.parse(json));
+  assert.deepEqual(audit.artifact, { format_version: 1, records: records.length, bytes: Buffer.byteLength(json),
+    sha256: createHash("sha256").update(json).digest("hex") });
+  for (const [type, count] of Object.entries(audit.coverage.records_by_type)) {
+    assert.equal(count, records.filter(row => row.type === type).length, type);
+  }
+  for (const row of records) assert.ok(Object.hasOwn(audit.coverage.records_by_type, row.type));
+  assert.equal(audit.coverage.records_by_type.market_watch_state, 1);
+  assert.ok(records.every(row => row.at < 9000));
+  const watch = records.find(row => row.type === "watch");
+  const state = records.find(row => row.type === "market_watch_state");
+  const market_receipt = records.find(row => row.type === "context" && row.details.kind === "receipt");
+  assert.ok(watch && state && market_receipt);
+  assert.deepEqual(state.details, { checked_slot_ms: 200, last_trigger_source_time_ms: 190, baseline: "stored" });
+  assert.equal(state.at, 200);
+  assert.deepEqual(state.links, { watch_ref: watch.ref });
+  assert.equal(market_receipt.links.watch_ref, watch.ref);
+  for (const marker of [root.path, "synthetic-", "SYNTHETIC_", ...Object.values(secret_content)]) {
+    for (const output of [json, receipt_json, result.stdout, result.stderr]) assert.ok(!output.includes(marker), marker);
+  }
+  assert.ok(!receipt_json.includes(createHash("sha256").update(readFileSync(paths.backup)).digest("hex")));
+});
+
+test("audited denial leaves an invalid or unavailable snapshot unopened and records no delivered coverage", () => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-trace-audit-"));
+  const paths = create_paths_for_tests(root.path);
+  const args = trace_args_for_tests(paths);
+  const receipts: string[] = [];
+  for (const reason of ["missing_manifest", "multiple_sessions", "wrong_session", "changed_snapshot"]) {
+    if (reason !== "missing_manifest") writeFileSync(paths.backup, "SYNTHETIC_INVALID_SQLITE", { mode: 0o600 });
+    if (reason === "multiple_sessions") authorize_trace_for_tests(paths, [session, other_session]);
+    if (reason === "wrong_session") authorize_trace_for_tests(paths, [other_session]);
+    if (reason === "changed_snapshot") {
+      authorize_trace_for_tests(paths, [session]);
+      writeFileSync(paths.backup, "SYNTHETIC_MODIFIED");
+    }
+    const receipt = join(root.path, "output", `${reason}.json`);
+    reject_export_for_tests("unauthorized", [...args, "--receipt", receipt]);
+    assert.deepEqual(JSON.parse(readFileSync(receipt, "utf8")), {
+      format_version: 1, request: { scope: "session", purpose: "trace_export" }, authorization: "denied",
+      status: "denied", error: "unauthorized", coverage: null, artifact: null,
+      missing: [{ type: "trace", reason: "not_delivered" }],
+    });
+    receipts.push(`${reason}.json`);
+  }
+  assert.deepEqual(readdirSync(join(root.path, "output")).sort(), receipts.sort());
+});
+
+test("audited publication reports an authorized failure and never replaces either destination", async () => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-trace-audit-"));
+  const paths = create_paths_for_tests(root.path);
+  await create_backup_for_tests(paths, true);
+  authorize_trace_for_tests(paths, [session]);
+  writeFileSync(paths.output, "SYNTHETIC_KEEP_TRACE", { mode: 0o600 });
+  const receipt = join(root.path, "output", "audit.json");
+  const args = [...trace_args_for_tests(paths), "--receipt", receipt];
+  reject_export_for_tests("destination_exists", args);
+  const published = readFileSync(receipt, "utf8");
+  const audit = JSON.parse(published);
+  assert.equal(audit.authorization, "granted");
+  assert.equal(audit.status, "not_delivered");
+  assert.equal(audit.error, "destination_exists");
+  assert.equal(audit.artifact, null);
+  assert.equal(audit.coverage, null);
+  assert.deepEqual(audit.missing, [{ type: "trace", reason: "not_delivered" }]);
+  assert.equal(readFileSync(paths.output, "utf8"), "SYNTHETIC_KEEP_TRACE");
+  const fresh = { ...paths, output: join(root.path, "output", "fresh.json") };
+  reject_export_for_tests("destination_exists", [...trace_args_for_tests(fresh), "--receipt", receipt]);
+  reject_export_for_tests("unsafe_path", [...trace_args_for_tests(fresh), "--receipt", fresh.output]);
+  const unsafe = join(root.path, "unsafe");
+  mkdirSync(unsafe, { mode: 0o700 });
+  chmodSync(unsafe, 0o755);
+  assert.equal(statSync(unsafe).mode & 0o777, 0o755);
+  reject_export_for_tests("unsafe_path", [...trace_args_for_tests(fresh), "--receipt", join(unsafe, "audit.json")]);
+  assert.equal(readFileSync(receipt, "utf8"), published);
+  assert.deepEqual(readdirSync(join(root.path, "output")).sort(), ["audit.json", "trace.json"]);
+});
+
+test("an audited current snapshot distinguishes an unsampled Watch from an unavailable Session", async () => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-trace-audit-"));
+  const paths = create_paths_for_tests(root.path);
+  await create_backup_for_tests(paths, true);
+  authorize_trace_for_tests(paths, [session]);
+  const receipt = join(root.path, "output", "audit.json");
+  const result = run_cli_for_tests([...trace_args_for_tests(paths), "--receipt", receipt]);
+  assert.equal(result.status, 0, result.stderr);
+  const audit = JSON.parse(readFileSync(receipt, "utf8"));
+  assert.equal(audit.status, "partial");
+  assert.equal(audit.coverage.records_by_type.watch, 1);
+  assert.equal(audit.coverage.records_by_type.market_watch_state, 0);
+  assert.deepEqual(audit.missing, [{ type: "market_watch_state", reason: "no_persisted_state", watches: 1 }]);
+
+  const missing_session = "SYNTHETIC_ABSENT_SESSION";
+  const unavailable = { ...paths, output: join(root.path, "output", "unavailable.json") };
+  const unavailable_receipt = join(root.path, "output", "unavailable-audit.json");
+  authorize_trace_for_tests(paths, [missing_session]);
+  reject_export_for_tests("unauthorized", [...trace_args_for_tests(unavailable, missing_session), "--receipt", unavailable_receipt]);
+  const unavailable_audit = JSON.parse(readFileSync(unavailable_receipt, "utf8"));
+  assert.equal(unavailable_audit.authorization, "granted");
+  assert.equal(unavailable_audit.status, "not_delivered");
+  assert.equal(unavailable_audit.error, "session_unavailable");
+  assert.equal(unavailable_audit.coverage, null);
+  assert.equal(unavailable_audit.artifact, null);
+  assert.deepEqual(readdirSync(join(root.path, "output")).sort(), ["audit.json", "trace.json", "unavailable-audit.json"]);
+});
+
+test("an upgraded snapshot distinguishes unprojected legacy sampling from unsampled Watches", async () => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-trace-legacy-"));
+  const paths = create_paths_for_tests(root.path);
+  writeFileSync(paths.backup, "", { flag: "wx", mode: 0o600 });
+  const legacy_price = "3210987654.123456789";
+  {
+    using db = new DatabaseSync(paths.backup);
+    db.exec(schema);
+    db.exec("DROP TABLE market_watch_state; BEGIN IMMEDIATE");
+    seed_trace_for_tests(db);
+    db.prepare(`INSERT INTO watches (id,session_id,system_id,pinned_version_id,kind,intent_json,scope_json,
+      registration_json,capability_status,status,schema_version,created_at)
+      SELECT 'synthetic-unsampled-watch',session_id,system_id,pinned_version_id,kind,intent_json,scope_json,
+        registration_json,capability_status,status,schema_version,created_at+1 FROM watches WHERE id='synthetic-watch'`).run();
+    db.prepare(`UPDATE watches SET registration_json = ?, revision = revision+1 WHERE id='synthetic-watch'`).run(JSON.stringify({
+      market_registered_at_ms: 1, market_checked_slot_ms: 60_000,
+      market_bid_baseline: { price: legacy_price, source_time_ms: 59_000 }, detail: secret_content.text,
+    }));
+    db.exec("COMMIT");
+  }
+  {
+    using db = open_validated_snapshot(paths.backup, "upgrade");
+    assert.equal(db.prepare("SELECT count(*) AS count FROM market_watch_state").get()?.count, 0);
+  }
+  authorize_trace_for_tests(paths, [session]);
+  const original = readFileSync(paths.backup);
+  const receipt = join(root.path, "output", "audit.json");
+  const result = run_cli_for_tests([...trace_args_for_tests(paths), "--receipt", receipt]);
+  assert.equal(result.status, 0, result.stderr);
+  const receipt_json = readFileSync(receipt, "utf8");
+  const audit = JSON.parse(receipt_json);
+  assert.equal(audit.status, "partial");
+  assert.equal(audit.coverage.records_by_type.watch, 2);
+  assert.equal(audit.coverage.records_by_type.market_watch_state, 0);
+  assert.deepEqual(audit.missing, [
+    { type: "market_watch_state", reason: "legacy_state_not_projected", watches: 1 },
+    { type: "market_watch_state", reason: "no_persisted_state", watches: 1 },
+  ]);
+  const json = readFileSync(paths.output, "utf8");
+  for (const marker of [legacy_price, secret_content.text, "market_bid_baseline", "market_checked_slot_ms"]) {
+    assert.ok(!json.includes(marker));
+    assert.ok(!receipt_json.includes(marker));
+  }
+  assert.deepEqual(readFileSync(paths.backup), original);
+});
+
+test("concurrent audited exports report exactly one delivery for the same Trace path", async () => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-trace-audit-"));
+  const paths = create_paths_for_tests(root.path);
+  await create_backup_for_tests(paths, true);
+  authorize_trace_for_tests(paths, [session]);
+  const receipts = [join(root.path, "output", "first.json"), join(root.path, "output", "second.json")];
+  const results = await Promise.allSettled(receipts.map(receipt => export_trace([...trace_args_for_tests(paths), "--receipt", receipt])));
+  const digest = createHash("sha256").update(readFileSync(paths.output)).digest("hex");
+  assert.deepEqual(results.map(row => row.status).sort(), ["fulfilled", "rejected"]);
+  for (const [i, receipt] of receipts.entries()) {
+    const audit = JSON.parse(readFileSync(receipt, "utf8"));
+    assert.equal(audit.authorization, "granted");
+    if (results[i]?.status === "fulfilled") {
+      assert.equal(audit.status, "partial");
+      assert.equal(audit.artifact.sha256, digest);
+    } else {
+      assert.equal(audit.status, "not_delivered");
+      assert.match(audit.error, /^destination_(exists|reserved)$/u);
+      assert.equal(audit.artifact, null);
+    }
+  }
+  assert.deepEqual(readdirSync(join(root.path, "output")).sort(), ["first.json", "second.json", "trace.json"]);
+});
+
+for (const overlap of ["both", "receipt", "output", "denied", "interrupted"]) {
+  test(`separate exporters preserve publication with ${overlap} overlap`, { timeout: 20_000 }, async () => {
+    using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-trace-audit-"));
+    const paths = create_paths_for_tests(root.path);
+    await create_backup_for_tests(paths, true);
+    authorize_trace_for_tests(paths, [session]);
+    const receipt = join(root.path, "backup", "audit.json");
+    const args = [...trace_args_for_tests(paths), "--receipt", receipt];
+    const resume = join(root.path, "resume");
+    const pause_after_link = `
+      import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { pathToFileURL } from 'node:url';
+      const [cli, output, resume, ...args] = process.argv.slice(1);
+      const link = fs.linkSync;
+      fs.linkSync = (staged, dest) => {
+        link(staged, dest);
+        if (fs.realpathSync(dest) !== fs.realpathSync(output)) return;
+        fs.writeSync(1, 'trace-linked\\n');
+        const latch = new Int32Array(new SharedArrayBuffer(4));
+        const deadline = Date.now() + 15000;
+        while (!fs.existsSync(resume) && Date.now() < deadline) Atomics.wait(latch, 0, 0, 10);
+        if (!fs.existsSync(resume)) process.exit(70);
+      };
+      syncBuiltinESMExports();
+      const { export_trace } = await import(pathToFileURL(cli).href);
+      try { await export_trace(args); }
+      catch (error) { process.stderr.write(error.message); process.exitCode = 1; }
+    `;
+    const first = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", "--import", "tsx", "--input-type=module",
+      "--eval", pause_after_link, cli, paths.output, resume, ...args], {
+      env: { TMPDIR: process.env.TMPDIR, TSX_DISABLE_CACHE: "1" }, stdio: ["ignore", "pipe", "pipe"], timeout: 18_000,
+    });
+    let first_error = "";
+    first.stderr.setEncoding("utf8").on("data", data => { first_error += data; });
+    const closed = once(first, "close");
+    try {
+      const ready = await Promise.race([once(first.stdout, "data").then(([chunk]) => String(chunk)), closed]);
+      assert.equal(ready, "trace-linked\n", first_error);
+      const json = readFileSync(paths.output);
+      trace.parse(JSON.parse(json.toString()));
+      assert.equal(existsSync(receipt), false);
+      if (overlap === "interrupted") {
+        first.kill("SIGKILL");
+        assert.deepEqual(await closed, [null, "SIGKILL"]);
+      }
+      const competing = { ...paths, output: overlap === "receipt" ? join(root.path, "output", "second.json") : paths.output,
+        grant: overlap === "denied" ? join(root.path, "backup", "missing-grant.json") : paths.grant };
+      const competing_receipt = overlap === "output" ? join(root.path, "output", "second-audit.json") : receipt;
+      const second = run_cli_for_tests([...trace_args_for_tests(competing), "--receipt", competing_receipt]);
+      if (overlap === "output") {
+        assert.equal(second.status, 1, second.stderr);
+        assert.equal(second.stderr, '{"ok":false,"error":"destination_exists"}\n');
+        const audit = JSON.parse(readFileSync(competing_receipt, "utf8"));
+        assert.equal(audit.status, "not_delivered");
+        assert.equal(audit.artifact, null);
+      } else {
+        assert.equal(existsSync(receipt), false,
+          `competing export wrote ${existsSync(receipt) ? readFileSync(receipt, "utf8") : second.stderr}`);
+        assert.equal(second.status, 1, second.stderr);
+        assert.equal(second.stderr, '{"ok":false,"error":"destination_reserved"}\n');
+      }
+      if (overlap === "receipt") assert.equal(existsSync(competing.output), false);
+      assert.deepEqual(readFileSync(paths.output), json);
+      if (overlap === "interrupted") {
+        const fresh = { ...paths, output: join(root.path, "output", "fresh.json") };
+        const retry = run_cli_for_tests([...trace_args_for_tests(fresh), "--receipt", join(root.path, "backup", "fresh-audit.json")]);
+        assert.equal(retry.status, 0, retry.stderr);
+      } else {
+        writeFileSync(resume, "", { flag: "wx", mode: 0o600 });
+        assert.deepEqual(await closed, [0, null], first_error);
+        const audit = JSON.parse(readFileSync(receipt, "utf8"));
+        assert.equal(audit.status, "partial");
+        assert.equal(audit.artifact.sha256, createHash("sha256").update(json).digest("hex"));
+        const backup_files = ["audit.json", "authorization.json", "backup.sqlite"];
+        const trace_files = overlap === "output" ? ["second-audit.json", "trace.json"] : ["trace.json"];
+        assert.deepEqual(readdirSync(join(root.path, "backup")).sort(), backup_files);
+        assert.deepEqual(readdirSync(join(root.path, "output")).sort(), trace_files);
+      }
+    } finally {
+      if (first.exitCode === null && first.signalCode === null) first.kill("SIGKILL");
+      await closed;
+    }
+  });
+}
+
+for (const [output_name, receipt_name] of [["PathAlias.json", "pathalias.json"], ["café.json", "cafe\u0301.json"]]) {
+  test(`filesystem-equivalent artifact paths are refused before publication (${JSON.stringify(output_name)})`, async t => {
+    assert.ok(output_name && receipt_name);
+    using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-trace-alias-"));
+    const paths = create_paths_for_tests(root.path);
+    writeFileSync(join(root.path, output_name), "SYNTHETIC_PROBE", { mode: 0o600 });
+    if (!existsSync(join(root.path, receipt_name))) return t.skip("temporary filesystem distinguishes these names");
+    await create_backup_for_tests(paths, true);
+    authorize_trace_for_tests(paths, [session]);
+    const alias = join(root.path, "output-alias");
+    symlinkSync(join(root.path, "output"), alias, "dir");
+    const output = join(root.path, "output", output_name);
+    const receipt = join(alias, receipt_name);
+    const args = trace_args_for_tests({ ...paths, output });
+    const rejected = run_cli_for_tests([...args, "--receipt", receipt]);
+    assert.deepEqual(readdirSync(join(root.path, "output")), [], rejected.stderr);
+    assert.equal(rejected.status, 1, rejected.stderr);
+    assert.equal(rejected.stderr, '{"ok":false,"error":"unsafe_path"}\n');
+    const separate_receipt = join(root.path, "backup", receipt_name);
+    const separate = run_cli_for_tests([...args, "--receipt", separate_receipt]);
+    assert.equal(separate.status, 0, separate.stderr);
+    const trace_bytes = readFileSync(output);
+    const receipt_bytes = readFileSync(separate_receipt);
+    reject_export_for_tests("unsafe_path", [...args, "--receipt", receipt]);
+    assert.deepEqual(readFileSync(output), trace_bytes);
+    assert.deepEqual(readFileSync(separate_receipt), receipt_bytes);
+  });
+}
+
+for (const destination of ["receipt", "output"]) {
+  test(`SQLite sidecar spellings cannot publish through the ${destination} path`, async () => {
+    using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-trace-sidecar-"));
+    const paths = create_paths_for_tests(root.path);
+    await create_backup_for_tests(paths, true);
+    authorize_trace_for_tests(paths, [session]);
+    const backup = readFileSync(paths.backup);
+    for (const suffix of ["-WAL", "-sHm", "-Journal", "-wal"]) {
+      const sidecar = paths.backup + suffix;
+      const args = destination === "receipt" ? [...trace_args_for_tests(paths), "--receipt", sidecar]
+        : trace_args_for_tests({ ...paths, output: sidecar });
+      const result = run_cli_for_tests(args);
+      assert.equal(existsSync(sidecar), false, result.stderr);
+      assert.equal(result.status, 1, result.stderr);
+      assert.equal(result.stderr, '{"ok":false,"error":"unsafe_path"}\n');
+      assert.equal(existsSync(paths.output), false);
+    }
+    const sidecar = paths.backup + "-WAL";
+    writeFileSync(sidecar, "SYNTHETIC_KEEP_SIDECAR", { flag: "wx", mode: 0o600 });
+    if (destination === "receipt") {
+      reject_export_for_tests("unsafe_path", [...trace_args_for_tests(paths), "--receipt", sidecar]);
+    } else {
+      reject_export_for_tests("unsafe_path", trace_args_for_tests({ ...paths, output: sidecar }));
+    }
+    assert.equal(readFileSync(sidecar, "utf8"), "SYNTHETIC_KEEP_SIDECAR");
+    assert.deepEqual(readFileSync(paths.backup), backup);
+  });
+}
+
+test("a private receipt and both entry points redact projection errors", async () => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-trace-audit-"));
+  const paths = create_paths_for_tests(root.path);
+  await create_backup_for_tests(paths, true);
+  {
+    using db = new DatabaseSync(paths.backup);
+    db.prepare(`INSERT INTO checkpoints (id,run_id,step_id,sequence,schema_version,state_json,created_at)
+      VALUES ('synthetic-bad-checkpoint','synthetic-run','synthetic-boundary',3,1,?,150)`).run(JSON.stringify({
+      kind: "run_input", visible_input_refs: [{ content: secret_content }],
+    }));
+  }
+  authorize_trace_for_tests(paths, [session]);
+  const args = trace_args_for_tests(paths);
+  const receipt = join(root.path, "output", "audit.json");
+  await assert.rejects(export_trace(args), { message: "invalid_projection" });
+  reject_export_for_tests("invalid_projection", [...args, "--receipt", receipt]);
+  const json = readFileSync(receipt, "utf8");
+  const audit = JSON.parse(json);
+  assert.equal(audit.authorization, "granted");
+  assert.equal(audit.status, "not_delivered");
+  assert.equal(audit.error, "invalid_projection");
+  assert.equal(audit.artifact, null);
+  for (const marker of [root.path, "synthetic-", "SYNTHETIC_", ...Object.values(secret_content)]) assert.ok(!json.includes(marker));
+  assert.deepEqual(readdirSync(join(root.path, "output")), ["audit.json"]);
+});
 
 test("authorized Trace keeps sequence, evidence boundaries and decision-to-outcome links inside one Session", async () => {
   using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-trace-test-"));
@@ -326,14 +707,33 @@ for (const generation of ["pre-market", "pre-sampling", "unknown"]) {
     authorize_trace_for_tests(paths, [other_session]);
     reject_export_for_tests("unauthorized", args);
     authorize_trace_for_tests(paths, [session]);
+    const receipt = join(root.path, "output", "audit.json");
+    const audited_args = [...args, "--receipt", receipt];
     if (generation === "unknown") {
-      reject_export_for_tests("unsupported_database", args);
-      assert.deepEqual(readdirSync(join(root.path, "output")), []);
+      reject_export_for_tests("unsupported_database", audited_args);
+      const audit = JSON.parse(readFileSync(receipt, "utf8"));
+      assert.equal(audit.authorization, "granted");
+      assert.equal(audit.status, "not_delivered");
+      assert.equal(audit.error, "unsupported_database");
+      assert.equal(audit.artifact, null);
+      assert.equal(audit.coverage, null);
+      assert.deepEqual(readdirSync(join(root.path, "output")), ["audit.json"]);
     } else {
-      const result = run_cli_for_tests(args);
+      const legacy_result = run_cli_for_tests(args);
+      assert.equal(legacy_result.status, 0, legacy_result.stderr);
+      assert.equal(legacy_result.stdout, '{"ok":true,"format_version":1}\n');
+      const audited = { ...paths, output: join(root.path, "output", "audited.json") };
+      const result = run_cli_for_tests([...trace_args_for_tests(audited), "--receipt", receipt]);
       assert.equal(result.status, 0, result.stderr);
-      const json = readFileSync(paths.output, "utf8");
+      const json = readFileSync(audited.output, "utf8");
       const { records } = trace.parse(JSON.parse(json));
+      const audit = JSON.parse(readFileSync(receipt, "utf8"));
+      assert.equal(audit.authorization, "granted");
+      assert.equal(audit.status, "partial");
+      assert.equal(audit.error, null);
+      assert.equal(audit.coverage.records_by_type.market_watch_state, 0);
+      assert.deepEqual(audit.missing, [{ type: "market_watch_state", reason: "unsupported_snapshot" }]);
+      assert.equal(audit.artifact.records, records.length);
       assert.equal(records.filter(row => row.type === "session").length, 1);
       assert.deepEqual(records.filter(row => row.type === "input").map(row => row.ordinal), [1, 2, 3]);
       assert.ok(records.every(row => row.at < 9000));
@@ -376,7 +776,7 @@ test("existing destinations and concurrent publication preserve the first file",
   const results = await Promise.allSettled([export_trace(trace_args_for_tests({ ...paths, output: paths.output + ".new" })),
     export_trace(trace_args_for_tests({ ...paths, output: paths.output + ".new" }))]);
   assert.equal(results.filter(row => row.status === "fulfilled").length, 1);
-  for (const row of results) if (row.status === "rejected") assert.match(String(row.reason), /destination_exists/);
+  for (const row of results) if (row.status === "rejected") assert.match(String(row.reason), /destination_(exists|reserved)/u);
   const output = paths.output + ".new";
   const published = readFileSync(output);
   reject_export_for_tests("destination_exists", trace_args_for_tests({ ...paths, output }));
