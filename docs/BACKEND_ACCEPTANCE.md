@@ -97,7 +97,7 @@
 | W11-b 健康与置顶 | [置顶模拟](../tests/scenarios/core-telegram.test.ts)验证开关和迟到回执清理。[连续性记录](../ops/CONTINUITY.md)中置顶指向授权查询，`last_poll_at` 仅代表本次 core 最近成功轮询，重启后首次成功前为 `null`。[事实单测](../tests/contracts/facts.test.ts)按来源时刻判新旧。 | 分别展示最后上报、行情及账户观测时刻和依赖缺口。实测服务停止时旧置顶的可见时间、恢复后更新和不干扰其他置顶。 |
 | W11-c 分依赖故障 | 模型暂停见 AC-20。[固定提醒](../tests/scenarios/watch.test.ts)在 agent 离线时仍发出，[独立核对](../tests/recovery/deployment-execution.test.ts)在 core 停机时仍查原订单。[限流恢复](../tests/scenarios/watch-recovery.test.ts)只保留当前有效回复，送达未知不能报成功。 | 分别中断模型、行情、通知，核对暂停范围、积压重评和合并、重要执行事实的原对象与实际投递状态。 |
 | W11-d 持久化与接管 | [备份测试](../tests/recovery/backup.test.ts)含已提交 WAL，等量错 ID、完整性或外键异常均拒绝发布。[接管](../ops/TAKEOVER.md)用完整副本和原模拟器账本先核对部分成交与撤余，再恢复到期提醒。 | 旧快照加完整日志、日志缺口、磁盘或整机丢失分别演练。标出无法恢复的区间，外部成交不能补造批准。外部结果暂缺时继续查原对象。 |
-| W11-e 授权导出与备份 | [导出测试](../tests/recovery/trace-export.test.ts)在打开 SQLite 前拒绝越权范围。仅导出获准 Session 的匿名关联、时序与状态，排除正文、原始身份、财务数值和配置。[Trace 摘要](../ops/TRACE_EXPORT.md#摘要范围)无法恢复完整库。 | 实测请求授权、完成或部分失败反馈、留存和清理，复核敏感字段排除及恢复后权限。完整备份按受保护数据管理。 |
+| W11-e 授权导出与备份 | [导出测试](../tests/recovery/trace-export.test.ts)在打开 SQLite 前拒绝越权范围。仅导出获准 Session 的匿名关联、时序与状态，排除正文、原始身份、财务数值和配置。[Trace 摘要](../ops/TRACE_EXPORT.md#摘要覆盖)无法恢复完整库。 | 实测请求授权、完成或部分失败反馈、留存和清理，复核敏感字段排除及恢复后权限。完整备份按受保护数据管理。 |
 
 ### 恢复计时与耐久性
 
