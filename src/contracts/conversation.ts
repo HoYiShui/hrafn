@@ -87,15 +87,20 @@ const catalog = {
   create_proposal: [create_proposal, "Present specific orders for separate user confirmation. Core renders account, binding, terms, and risk from each intent. No order is sent."],
   replace_proposal_items: [replace_proposal_items, "When the active user explicitly requests a change to a specific display, supply its current ViewRef, all retained refs and disjoint remove or replace groups. No selection carries over to changed items."],
   record_order_confirmation: [order_choices, "Record all explicit decisions from this active user in one final call. Group by original display and decision. Include only explicitly selected items, each once, even for defer or reject. Clarify unclear scope or conditions. No order is sent."],
-  record_evidence: [statement, "Save an unverified claim from this active input. Use unknown times with reasons when unavailable."],
+  record_evidence: [statement, "Save an unverified claim from this active input with source {kind: 'current_input'}. "
+    + "Use unknown times with reasons when unavailable. A successful call returns a record_ref and revision usable as a record source."],
   record_fact_attribution: [fact_attribution_args, "Record the exact arguments in the active user's /attribute JSON command. "
     + "Use the authorized fact reference and revision. Attribution grants no order approval and changes no native exchange facts."],
-  record_memory: [memory, "Save discussion background based on current records. Never store authorization or balances."],
+  record_memory: [memory, "Save discussion background. Each source must be the exact {record_ref, revision} of a readable, unsuperseded ContextRecord. "
+    + "For a claim supported only by the active input, save it with record_evidence first and use its successful receipt as the source. "
+    + "Input, SystemVersion, Watch and Proposal IDs cannot be used as record_ref. Never store authorization or balances."],
   register_watch: [register_watch, "Register an ordinary observation under this Session's confirmed system version. "
     + `Use candle_close for Hyperliquid Mainnet UTC closed candles (${candle_interval.options.join(", ")}). `
     + "Put the question to evaluate in condition. "
     + "Use price_cross for sampled Hyperliquid Mainnet perpetual best bid crossing a decimal price up or down, with per-Watch cooldown_ms. "
-    + "Use review for an explicit one-time fixed reminder. Registration grants no trading authority."],
+    + "Use review for an explicit one-time fixed reminder. Leave basis out when no evidence record is needed. Each basis entry must "
+    + "be the exact {record_ref, revision} of a current, unsuperseded evidence or correction record in this Session. "
+    + "Input, SystemVersion, Watch and Proposal IDs cannot be used as record_ref. A pending receipt confirms the request was saved. Registration grants no trading authority."],
   cancel_watch: [cancel, "Cancel an ordinary observation at its expected revision. Cannot cancel a discussion timer."],
   record_clarification_resolution: [resolution, "Close only named open questions explicitly clarified or abandoned by the current user without business changes."],
   record_input_processing: [processing, "Finish the active input once. Ask a blocking question only about an existing pending proposal or item."],
@@ -138,13 +143,14 @@ export const session_request = z.discriminatedUnion("tool_name", [
   command("record_order_confirmation").extend({ args: z.union([order_choices, order_confirmation.shape.args]) }),
 ]);
 export type SessionTool = z.infer<typeof session_request>;
+export const watch_registration_receipt = z.strictObject({ watch_ref: z.uuid(), revision: z.int().positive(), registration: z.literal("pending") });
 const result = z.union([
   public_market_result,
   z.strictObject({ kind: z.literal("done"), input_ref: z.uuid(), message_refs: z.array(z.uuid()).max(1) }),
   z.strictObject({ kind: z.literal("blocking_clarification"), clarification_ref: z.uuid(), targets, question_message_ref: z.uuid() }),
   z.strictObject({ closures: z.array(z.strictObject({ clarification_ref: z.uuid(), resolved_by_input_ref: z.uuid() })).min(1) }),
   reference, reference.extend({ affected_sessions: z.tuple([]) }),
-  z.strictObject({ watch_ref: z.uuid(), revision: z.int().positive(), registration: z.literal("pending") }),
+  watch_registration_receipt,
   z.strictObject({ watch_ref: z.uuid(), revision: z.int().positive(), status: z.literal("cancelled") }),
   z.strictObject({ context_json: z.string() }),
   fact_attribution_receipt,

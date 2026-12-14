@@ -63,11 +63,17 @@ chat09b result --scope "session:$sid" --request-id demo-ask-09b
 
 ## 工具与执行边界
 
-模型可引用本 Session 的系统版本、观察、证据、历史讨论和 Memory。核对来源时，用 `chat09b session "$sid"` 查看 `context.records` 和 `context.links`，对照 `record_ref` 和 `revision`。[Session 工具](../src/tool_runtime/README.md)只把当前输入记为未核实证据，可根据可读记录新增 Memory。有已确认系统版本时可申请一次定时复查，取消普通观察须核对修订号。
+模型可引用本 Session 的系统版本、观察、证据、历史讨论和 Memory。核对记录引用时，用 `chat09b session "$sid"` 查看 `context.records` 和 `context.links`，对照 `record_ref` 和 `revision`。Watch 的 `basis` 可省略，填写时须引用当前的证据或更正记录。Memory 的 `sources` 须引用可读且未被替代的 ContextRecord。若素材只在当前消息里，先用 `record_evidence` 保存为未核实证据，再用其成功回执中的 `record_ref` 和 `revision` 保存 Memory。[Session 工具](../src/tool_runtime/README.md)
+
+新模型请求的 `context.watch_registrations` 最多列出当前输入最近 32 条成功提交的普通观察注册回执。即使旧查询结果失效，agent 也能从持久 ToolCall 和适用的 Watch 读取这条写入事实。已取消或已替换的 Watch 不进入新回执列表。续跑时 core 重新检查原输入的权限和回执适用性，也检查仅出现在 `register_watch` 工具结果中的回执。续跑同一取消批次时，历史回执仍须归属原注册输入。只有归属本轮取消输入和同一模型调用的成功取消回执可解释批次内的状态变化。外部取消仍会使依赖该注册回执的旧内容失效。回执中的 `pending` 表示注册申请已保存，实际监测状态取决于 Watch 状态和行情来源。有已确认的系统版本时可申请一次定时复查，取消普通观察须核对当前修订号。
+
+同一批次的取消使旧快照失效时，若该批次仍可核对，重建请求会带上取消回执。该批次的 `register_watch` 若因快照失效而被拒，`context.watch_registration_failures` 只记录调用 ID 和 `item_not_applicable`。模型可根据当前输入和新快照重试。若两次模型调用各取消一条 Watch，且两次调用都依赖已失效的旧确认，最终请求可能只带第二条取消回执。已提交的两次取消仍然生效。
 
 模型只读取同一发送者在原渠道和原 Session 更早留下的待澄清原文、追问和引用。Telegram 输入还须匹配原 Topic。固定提醒和行情观察的 Watch 输入没有用户身份，模型收到的澄清列表为空。续跑和读取已保存的工具结果时，core 按原活动输入重新核对澄清来源。待澄清输入仍按原规则阻止确认。
 
 core 重新检查 Watch 的适用性。Watch 保留触发来源，不重复发送固定提醒，不能冒充用户、关闭澄清或批准操作。系统和绑定仍走[结构化确认](SESSION_BINDINGS.md#分别确认系统和绑定)。阶段 10 允许对话工具呈现订单提案并记录当前用户的明确选择。批准止于登记待办。[提案与独立批准](ORDER_PROPOSALS.md)
+
+Session 处理 Watch 事件的模型请求使用 4096 tokens。普通 Session 和 General 请求使用 2048 tokens。恢复沿用已保存请求的预算。面向用户的回复正文上限仍是 4096 字符。收到 `max_tokens` 时，agent 结束该模型步骤，丢弃整批回复和工具调用。固定提醒由 core 投递，普通观察可用 `no_reply` 结束。
 
 ## 09b 验证记录
 
