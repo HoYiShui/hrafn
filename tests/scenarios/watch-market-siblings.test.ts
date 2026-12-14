@@ -13,6 +13,7 @@ import { parse_session_reply, session_request } from "../../src/contracts/conver
 import { candle_interval, candle_interval_ms, candles_result, market_candle } from "../../src/contracts/market.js";
 import { candle_query, parse_watch_candle } from "../../src/contracts/market-watch.js";
 import { market_watch_reply, market_watch_source } from "../../src/contracts/watch.js";
+import type { RunClaim } from "../../src/runtime/run_lifecycle.js";
 import { run_transaction } from "../../src/store/db-connection.js";
 import { database_operations } from "../../src/store/db-operations.js";
 import { session_operations, type SessionRequest } from "../../src/tool_runtime/session.js";
@@ -73,7 +74,8 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000, db_p
       scope: { kind: "session", session_ref } } };
   }
   const session = create_session_for_tests("10");
-  const { scope_ref, command_for_tests } = session;
+  const { scope_ref, command_for_tests, draft } = session;
+  const session_ref = z.uuid().parse(draft.scope.session_ref);
   function register_for_tests(fields: object, target = session) {
     const result = target.command_for_tests({ kind: "register_watch", args: { kind: "create", draft: { ...target.draft, ...fields } } });
     const watch_ref = z.uuid().parse(result.watch_ref);
@@ -110,9 +112,9 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000, db_p
   }
   const events_for_tests = () => db.prepare("SELECT * FROM inbox_events WHERE source=? ORDER BY seq")
     .all(market_watch_source).map(row => event_row.parse(row));
-  function start_model_for_tests(scope = scope_ref, users = [user_id]) {
+  function start_model_for_tests(scope = scope_ref, users = [user_id], resume?: RunClaim) {
     const auth = { core_instance: randomUUID(), api_enabled: true, telegram: { source, users, chats: [chat_id] } };
-    const claim = run(ops.claim_scope_work, { scope_ref: scope, lease_owner: randomUUID(), lease_ms: 60_000 });
+    const claim = resume ?? run(ops.claim_scope_work, { scope_ref: scope, lease_owner: randomUUID(), lease_ms: 60_000 });
     assert.ok(claim);
     const work = { scope: claim.scope, run_ref: claim.run_ref, claim_generation: claim.claim_generation };
     const access_for_tests = () => run(ops.get_session_access, { ...auth, work });
@@ -130,17 +132,21 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000, db_p
       return { model_call_ref, request: session_request.parse({ kind: "session_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
         host: { ...work, core_instance: auth.core_instance, input_ref: input.active_input_ref, tool_call_ref: call.tool_call_ref, model_call_ref } }) };
     }
-    function complete_for_tests(text: Parameters<typeof reply_for_tests>[0]) {
-      const { model_call_ref, request } = reply_for_tests(text);
+    function commit_for_tests(reply: Parameters<typeof reply_for_tests>[0]) {
+      const { model_call_ref, request } = reply_for_tests(reply);
       run(ops.register_session_tool, { ...auth, request });
       const receipt = run(ops.commit_session_tool, { ...auth, request });
       assert.equal(receipt.outcome.kind, "accepted");
       assert.deepEqual(run(ops.commit_session_tool, { ...auth, request }), receipt);
       assert.equal(run(ops.record_step_completion, { claim, model_call_ref }), "completed");
+      return receipt;
+    }
+    function complete_for_tests(reply: Parameters<typeof reply_for_tests>[0]) {
+      const receipt = commit_for_tests(reply);
       assert.equal(run(ops.finalize_run_if_idle, claim), "succeeded");
       return receipt;
     }
-    return { claim, step, auth, access_for_tests, reply_for_tests, complete_for_tests };
+    return { claim, step, auth, access_for_tests, reply_for_tests, commit_for_tests, complete_for_tests };
   }
   const owner = randomUUID();
   const claim_reply_for_tests = () => {
@@ -151,9 +157,20 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000, db_p
   const replies_for_tests = () => db.prepare("SELECT * FROM outbox_messages WHERE dedupe_key LIKE ? ORDER BY rowid").all(`${market_watch_reply}%`);
   const advance_for_tests = () => run(watch_operations.advance_watches, undefined);
   const recover_for_tests = () => run(watch_operations.recover_watch_work, undefined);
-  return { get db() { return db; }, run, slot, scope_ref, btc_ref, eth_ref, create_session_for_tests, register_for_tests, sample_for_tests,
-    cancel_for_tests, events_for_tests, start_model_for_tests, replies_for_tests, claim_reply_for_tests, advance_for_tests, recover_for_tests,
-    reopen_for_tests };
+  function deliver_for_tests(remote_id: string) {
+    const message = claim_reply_for_tests();
+    assert.equal(run(ops.is_outbox_claim_current, { ...message, source, users: [user_id] }), true);
+    run(ops.record_outbox_outcome, { ...message, now: Date.now(), outcome: { kind: "sent", remote_id } });
+    return JSON.parse(message.content_json).text as string;
+  }
+  function ask_for_tests(text: string, actor = user_id, topic_id = "10", scope = scope_ref) {
+    return run(ops.record_topic_text, { authorization: { scope_ref: scope, source, principal: { kind: "user", id: actor } },
+      source_event_id: randomUUID(), received_at: Date.now(), text,
+      target: { channel: "telegram", chat_id, topic: { kind: "topic", topic_id } } });
+  }
+  return { get db() { return db; }, run, slot, scope_ref, session_ref, draft, command_for_tests, btc_ref, eth_ref, create_session_for_tests,
+    register_for_tests, sample_for_tests, cancel_for_tests, events_for_tests, start_model_for_tests, replies_for_tests, claim_reply_for_tests,
+    advance_for_tests, recover_for_tests, reopen_for_tests, deliver_for_tests, ask_for_tests };
 }
 
 test("the first close Watch request carries three closed OHLCV bars per due interval", async t => {
@@ -258,23 +275,12 @@ test("Session recalls delivered UTC closes after cancellation and database reope
   const directory = mkdtempDisposableSync(join(tmpdir(), "hrafn-recall-"));
   const f = start_siblings_for_tests(t, Date.UTC(2028, 2, 1), join(directory.path, "session.db"));
   t.after(() => directory.remove());
-  const deliver_for_tests = (remote_id: string) => {
-    const reply = f.claim_reply_for_tests();
-    assert.equal(f.run(ops.is_outbox_claim_current, { ...reply, source, users: [user_id] }), true);
-    f.run(ops.record_outbox_outcome, { ...reply, now: Date.now(), outcome: { kind: "sent", remote_id } });
-  };
+  const { deliver_for_tests, session_ref, command_for_tests } = f;
   deliver_for_tests("500");
   const account_ref = randomUUID();
-  const session_ref = z.uuid().parse(f.db.prepare("SELECT session_id FROM conversation_scopes WHERE id=?").get(f.scope_ref)?.session_id);
   f.db.prepare(`INSERT INTO accounts (id,exchange,network,external_account_id,credential_config_ref,capabilities_json,
     read_authorization_json,schema_version,created_at) VALUES (?,'backpack','replay','synthetic-recall','core:backpack:read',
     '{"read_only":true}','{"account_facts":true,"revision":1}',1,0)`).run(account_ref);
-  const command_for_tests = (command: unknown) => {
-    const result = f.run(ops.record_session_command, { now: Date.now(), request_id: randomUUID(), origin: { channel: "http" },
-      operation: { kind: "command", session_ref, command } });
-    assert.equal(result.kind, "receipt");
-    return z.looseObject({}).parse(JSON.parse(result.json).result);
-  };
   const approval = command_for_tests({ kind: "account_bind", account_ref }).approve;
   const binding_ref = z.uuid().parse(command_for_tests(approval).binding_ref);
   f.db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
@@ -304,11 +310,8 @@ test("Session recalls delivered UTC closes after cancellation and database reope
   for (const ref of [f.btc_ref, fifteen, four_hours]) f.cancel_for_tests(ref);
   f.reopen_for_tests();
 
-  const ask_for_tests = (actor: string, topic_id = "10", scope_ref = f.scope_ref) => f.run(ops.record_topic_text, {
-    authorization: { scope_ref, source, principal: { kind: "user", id: actor } },
-    source_event_id: randomUUID(), received_at: Date.now(), text: "刚才最后一根已发简报的收盘时间和价格？",
-    target: { channel: "telegram", chat_id, topic: { kind: "topic", topic_id } },
-  });
+  const ask_for_tests = (actor: string, topic_id = "10", scope_ref = f.scope_ref) =>
+    f.ask_for_tests("刚才最后一根已发简报的收盘时间和价格？", actor, topic_id, scope_ref);
   const read_recall_for_tests = (step: ReturnType<typeof f.start_model_for_tests>["step"]) => {
     const snapshot = close_request.parse(JSON.parse(step.model.request_json)).messages[0].content;
     assert.doesNotMatch(snapshot, /Synthetic historical model analysis|Synthetic undelivered draft|Synthetic silence/);
@@ -349,8 +352,167 @@ test("Session recalls delivered UTC closes after cancellation and database reope
   const snapshot = close_request.parse(JSON.parse(downgraded.step.model.request_json)).messages[0].content;
   assert.doesNotMatch(snapshot, /Synthetic grant-bound observation|102.0000000000000000001/);
   downgraded.complete_for_tests("无法核对已发送简报的收盘。");
+
+  // Simulate persisted request damage after a valid send. The damaged snapshots hide the revoked dependency.
+  f.db.exec("DROP TRIGGER model_calls_identity_immutable; DROP TRIGGER model_calls_success_immutable");
+  const replace_context = f.db.prepare("UPDATE model_calls SET request_json=? WHERE id=?");
+  const request = close_request.parse(JSON.parse(original.step.model.request_json));
+  const input = JSON.parse(request.messages[0].content);
+  for (const context of [{}, { ...input.context, records: [{}] }]) {
+    request.messages[0].content = JSON.stringify({ ...input, context });
+    assert.equal(replace_context.run(JSON.stringify(request), original.step.model_call_ref).changes, 1);
+    assert.equal(ask_for_tests(user_id)?.kind, "accepted");
+    const damaged = f.start_model_for_tests();
+    assert.equal(read_recall_for_tests(damaged.step), undefined);
+    damaged.complete_for_tests("无法核对损坏的记录。");
+  }
+  assert.equal(replace_context.run(original.step.model.request_json, original.step.model_call_ref).changes, 1);
+  const regranted = f.run(ops.confirm_read_authorization, { account_ref, now: Date.now(),
+    configured: { account_ref, exchange: "backpack", network: "replay", external_account_id: "synthetic-recall" },
+    confirmation: { action: "grant", confirmed: true, expected_revision: 2 } });
+  assert.ok("account_facts" in regranted && regranted.account_facts);
+  assert.equal(ask_for_tests(user_id)?.kind, "accepted");
+  const new_grant = f.start_model_for_tests();
+  assert.equal(read_recall_for_tests(new_grant.step), undefined);
+  new_grant.complete_for_tests("仍无法核对。");
   assert.equal(f.db.prepare("SELECT count(*) n FROM watches WHERE status IN ('active','pending')").get()?.n, 0);
   assert.equal(f.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+});
+
+function get_recall_for_tests(request_json: string) {
+  return JSON.parse(close_request.parse(JSON.parse(request_json)).messages[0].content).context.delivered_watch_closes;
+}
+
+function expected_recall_for_tests(slot: number) {
+  return { partial: false, closes: [{ instrument: "BTC", interval: "1h", close_time_utc: new Date(slot).toISOString(),
+    close: "102.0000000000000000001" }] };
+}
+
+test("a delivered Watch brief can depend on a verified read of a sealed proposal", t => {
+  const f = start_siblings_for_tests(t);
+  f.deliver_for_tests("500");
+  f.cancel_for_tests(f.eth_ref);
+  const judgment = "Synthetic arrangement text only in the original proposal read";
+  const arrangement = f.command_for_tests({ kind: "arrangement", arrangement: { judgment, capital: "Synthetic", risk: "Synthetic" } });
+  const { args: { view_ref } } = z.object({ args: z.object({ view_ref: z.uuid() }) }).parse(arrangement.approve);
+  f.sample_for_tests(f.slot, "101");
+  const first = f.start_model_for_tests();
+  first.commit_for_tests({ name: "build_session_context", input: {} });
+  const proposal_read = f.start_model_for_tests(f.scope_ref, [user_id], first.claim);
+  const { outcome } = proposal_read.commit_for_tests({ name: "get_proposal_view", input: { view_ref } });
+  assert.ok(outcome.kind === "accepted" && "context_json" in outcome.value);
+  assert.match(outcome.value.context_json, new RegExp(judgment));
+  const original = f.start_model_for_tests(f.scope_ref, [user_id], first.claim);
+  assert.match(original.step.model.request_json, new RegExp(judgment));
+  original.complete_for_tests("Synthetic Watch analysis");
+  assert.match(f.deliver_for_tests("501"), /Core 已验收盘（UTC）.*BTC 1h/);
+
+  // Item status may change while the original sealed display remains readable.
+  assert.equal(f.command_for_tests(arrangement.approve).state, "confirmed");
+  assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+  const recall = f.start_model_for_tests();
+  assert.deepEqual(get_recall_for_tests(recall.step.model.request_json), expected_recall_for_tests(f.slot));
+  assert.doesNotMatch(recall.step.model.request_json, new RegExp(`${judgment}|Synthetic Watch analysis|record_system_confirmation`));
+  recall.complete_for_tests("已核对收盘。");
+  assert.equal(f.db.prepare("SELECT count(*) n FROM tool_calls WHERE tool_name='get_proposal_view'").get()?.n, 1);
+
+  f.db.exec("DROP TRIGGER model_calls_identity_immutable; DROP TRIGGER model_calls_success_immutable");
+  const corrupt_request = original.step.model.request_json.replaceAll(judgment, "Synthetic forged display");
+  assert.notEqual(corrupt_request, original.step.model.request_json);
+  const replace_request = f.db.prepare("UPDATE model_calls SET request_json=? WHERE id=?");
+  replace_request.run(corrupt_request, original.step.model_call_ref);
+  assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+  const forged = f.start_model_for_tests();
+  assert.equal(get_recall_for_tests(forged.step.model.request_json), undefined);
+  forged.complete_for_tests("无法核对收盘。");
+
+  replace_request.run(original.step.model.request_json, original.step.model_call_ref);
+  f.db.exec("DROP TRIGGER proposal_views_no_update");
+  f.db.prepare("UPDATE proposal_views SET sealed_at=NULL WHERE id=?").run(view_ref);
+  assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+  assert.equal(get_recall_for_tests(f.start_model_for_tests().step.model.request_json), undefined);
+});
+
+test("a delivered Episode Watch close follows the Episode scope and pinned version", t => {
+  const f = start_siblings_for_tests(t);
+  f.deliver_for_tests("500");
+  f.cancel_for_tests(f.btc_ref);
+  f.cancel_for_tests(f.eth_ref);
+  const episode = randomUUID();
+  const record = f.db.prepare(`INSERT INTO context_records
+    (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
+    VALUES (?, 'attribution', ?, '{}', 'synthetic', 1, '{}', 1, ?)`);
+  const opened = randomUUID();
+  record.run(opened, f.session_ref, f.slot - hour);
+  f.db.prepare(`INSERT INTO trading_episodes (id,session_id,system_id,pinned_version_id,status,attribution_record_id,started_at)
+    SELECT ?,id,system_id,default_version_id,'ongoing',?,? FROM trading_sessions WHERE id=?`)
+    .run(episode, opened, f.slot - hour, f.session_ref);
+  const watch = f.register_for_tests({ ...btc, scope: { kind: "episodes", episode_refs: [episode] } });
+  f.db.prepare("UPDATE trading_sessions SET default_version_id=NULL WHERE id=?").run(f.session_ref);
+  f.sample_for_tests(f.slot, "101");
+  f.start_model_for_tests().complete_for_tests("Synthetic Episode analysis");
+  assert.match(f.deliver_for_tests("501"), /Core 已验收盘（UTC）.*BTC 1h/);
+  for (const status of ["active", "cancelled"]) {
+    if (status === "cancelled") f.cancel_for_tests(watch);
+    assert.equal(f.db.prepare("SELECT status FROM watches WHERE id=?").get(watch)?.status, status);
+    assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+    const current = f.start_model_for_tests();
+    assert.deepEqual(get_recall_for_tests(current.step.model.request_json), expected_recall_for_tests(f.slot));
+    current.complete_for_tests("已核对收盘。");
+  }
+  const other = f.create_session_for_tests("11");
+  assert.equal(f.ask_for_tests("可以查另一话题的收盘吗？", user_id, "11", other.scope_ref)?.kind, "accepted");
+  const cross_topic = f.start_model_for_tests(other.scope_ref);
+  assert.equal(get_recall_for_tests(cross_topic.step.model.request_json), undefined);
+  cross_topic.complete_for_tests("本话题无已发简报。");
+
+  // A different Episode version must not authorize the Watch's older pinned receipt.
+  const other_version = randomUUID();
+  f.db.prepare(`INSERT INTO system_versions (id,system_id,revision,schema_version,definition_json,applicability_json,approval_item_id,created_at)
+    SELECT ?,system_id,revision+1,schema_version,definition_json,applicability_json,approval_item_id,created_at
+    FROM system_versions WHERE id=?`).run(other_version, f.draft.system_version_ref);
+  f.db.prepare("UPDATE trading_episodes SET pinned_version_id=? WHERE id=?").run(other_version, episode);
+  assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+  assert.equal(get_recall_for_tests(f.start_model_for_tests().step.model.request_json), undefined);
+});
+
+test("the 32nd Session dialogue reuses delivered close reads only within its own preparation", t => {
+  const f = start_siblings_for_tests(t);
+  f.deliver_for_tests("500");
+  f.cancel_for_tests(f.eth_ref);
+  f.sample_for_tests(f.slot, "101");
+  f.start_model_for_tests().complete_for_tests("Synthetic Watch analysis");
+  f.deliver_for_tests("501");
+  for (let round = 1; round < 32; round++) {
+    assert.equal(f.ask_for_tests(`普通对话 ${round}`)?.kind, "accepted");
+    f.start_model_for_tests().complete_for_tests(`普通回复 ${round}`);
+  }
+  const prepare = f.db.prepare.bind(f.db);
+  const queries = { delivery: 0, tools: 0, receipt: 0 };
+  t.mock.method(f.db, "prepare", (sql: string) => {
+    const statement = prepare(sql);
+    const count = (method: "get" | "all", kind: keyof typeof queries) => {
+      const original = statement[method];
+      t.mock.method(statement, method, (...args: unknown[]) => {
+        queries[kind]++;
+        return Reflect.apply(original, statement, args);
+      });
+    };
+    if (sql.includes("WITH latest AS (")) count("get", "delivery");
+    if (sql.includes("FROM tool_calls dep")) count("all", "tools");
+    if (sql.includes("r.scope_json->>'watch_ref'")) count("get", "receipt");
+    return statement;
+  });
+  assert.equal(f.ask_for_tests("普通对话 32")?.kind, "accepted");
+  const current = f.start_model_for_tests();
+  assert.deepEqual(get_recall_for_tests(current.step.model.request_json), expected_recall_for_tests(f.slot));
+  assert.deepEqual(queries, { delivery: 32, tools: 1, receipt: 1 });
+
+  const receipt = z.uuid().parse(f.db.prepare("SELECT id FROM context_records WHERE source=?").get(market_watch_source)?.id);
+  f.db.prepare(`INSERT INTO context_records (id,kind,session_id,supersedes_id,scope_json,source,revision,content_json,schema_version,created_at)
+    VALUES (?,'receipt',?,?,'{}',?,2,'{}',1,?)`).run(randomUUID(), f.session_ref, receipt, market_watch_source, Date.now());
+  assert.equal(current.access_for_tests().allowed, false);
+  assert.ok(queries.receipt > 1, JSON.stringify(queries));
 });
 
 test("a missing history bar keeps the latest close and never bridges a gap", async t => {
