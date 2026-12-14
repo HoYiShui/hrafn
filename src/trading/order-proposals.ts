@@ -311,6 +311,16 @@ function get_order_items(db: DatabaseSync, input: Pick<SessionInput, "session_re
   }) };
 }
 
+export function list_current_order_choices(db: DatabaseSync, input: Omit<OrderContext, "simulate">, view_ref: string) {
+  const view = get_order_items(db, input, view_ref);
+  if (!view?.current) return [];
+  return view.items.flatMap((item, index) => item.approval_decision_id === null
+    && (item.status === "proposed" || item.status === "deferred")
+    && view.actionable_item_refs?.includes(item.item_ref) !== false
+    && has_current_order_basis(db, { ...input, simulate: view.simulation }, item)
+    ? [index + 1] : []);
+}
+
 const invalidated_approval_status = "原批准已失效，须替换后重新批准";
 
 function get_retained_order_availability(db: DatabaseSync, input: SessionInput, view: NonNullable<ReturnType<typeof get_order_items>>,

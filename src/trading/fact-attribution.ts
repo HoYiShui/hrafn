@@ -70,7 +70,7 @@ function has_simulator_fact(fact: z.infer<typeof fact_row>, ref: FactRef) {
       && fill.quantity === fact.quantity && fill.price === fact.price);
 }
 
-function get_attribution_fact(db: DatabaseSync, input: SessionInput, binding: AttributionBinding, ref: FactRef) {
+function get_attribution_fact(db: DatabaseSync, input: Pick<SessionInput, "session_ref" | "now">, binding: AttributionBinding, ref: FactRef) {
   const order = ref.kind === "order";
   const id = order ? ref.order_ref : ref.fill_ref;
   const native = order ? `orders f JOIN context_records r ON r.id=f.last_observation_id
@@ -226,7 +226,40 @@ function has_attribution_intent(db: DatabaseSync, input: SessionInput, { args, h
   } catch { return false; }
 }
 
-// Core calls this only within the Session ToolRuntime commit, which records the successful receipt in the same transaction.
+const attribution_receipt_target = z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("unresolved") }),
+  z.strictObject({ kind: z.literal("episode"), episode_ref: z.uuid(), disposition: z.enum(["created", "existing"]) })]);
+const attribution_receipt = z.strictObject({ fact: fact_attribution_args.shape.fact, target: attribution_receipt_target,
+  input_ref: z.uuid(), attribution_record_ref: z.uuid(), revision: z.int().positive() });
+const attribution_record_content = attribution_receipt.omit({ attribution_record_ref: true }).strip();
+
+export function get_current_fact_attribution_receipt(db: DatabaseSync, session_ref: string, input_ref: string,
+  tool_call_ref: string, value: unknown) {
+  const parsed = attribution_receipt.safeParse(value);
+  const binding = get_attribution_binding(db, session_ref);
+  if (!parsed.success || parsed.data.input_ref !== input_ref || !binding) return;
+  const receipt = parsed.data;
+  const fact = get_attribution_fact(db, { session_ref, now: Date.now() }, binding, receipt.fact);
+  const episode_ref = receipt.target.kind === "episode" ? receipt.target.episode_ref : null;
+  if (!fact || fact.revision !== receipt.revision || fact.attribution_record_id !== receipt.attribution_record_ref
+    || fact.episode_id !== episode_ref) return;
+  const row = db.prepare(`SELECT r.content_json FROM context_records r WHERE r.id=? AND r.kind='attribution' AND r.source='user'
+    AND r.session_id=? AND r.account_id=? AND r.scope_json->>'$.binding_ref'=? AND r.scope_json->>'$.generation'=?
+    AND r.scope_json->>'$.read_grant_revision' IS ? AND r.content_json->>'$.tool_call_ref'=?
+    AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)
+    AND NOT EXISTS (SELECT 1 FROM context_links l JOIN context_records n ON n.supersedes_id=l.target_record_id
+      WHERE l.source_record_id=r.id AND l.relation='derived_from')`)
+    .get(receipt.attribution_record_ref, session_ref, binding.account_ref, binding.binding_ref, binding.generation,
+      binding.read_grant_revision ?? null, tool_call_ref);
+  if (typeof row?.content_json !== "string") return;
+  const saved = attribution_record_content.safeParse(JSON.parse(row.content_json));
+  if (!saved.success || !isDeepStrictEqual(saved.data, { fact: receipt.fact, target: receipt.target, input_ref, revision: receipt.revision })) return;
+  if (receipt.target.kind === "episode" && !db.prepare(`SELECT 1 FROM trading_episodes WHERE id=? AND session_id=?
+    AND (?='existing' OR attribution_record_id=?)`).get(receipt.target.episode_ref, session_ref,
+    receipt.target.disposition, receipt.attribution_record_ref)) return;
+  return receipt;
+}
+
+// Core records the attribution and its successful tool receipt in the same transaction.
 export function record_fact_attribution(db: DatabaseSync, input: SessionInput, request: AttributionTool) {
   if (!has_attribution_intent(db, input, request)) return null;
   const { session_ref, scope_ref, input_ref, system_ref, now } = input;

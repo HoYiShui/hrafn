@@ -79,6 +79,16 @@ export function are_session_clarification_targets_current(db: DatabaseSync, sess
     .get(session, ref.kind === "item" ? ref.item_ref : ref.proposal_ref));
 }
 
+export function is_session_clarification_reply_current(db: DatabaseSync, input_ref: string, session: string, message_ref: string) {
+  const row = db.prepare(`SELECT semantic_status,needs_clarification,clarification_json,clarification_message_id FROM inbox_events
+    WHERE id=? AND processing_json->>'$.basis'='blocking_clarification'`).get(input_ref);
+  if (!row) return true;
+  if (row.semantic_status !== "needs_clarification" || row.needs_clarification !== 1
+    || row.clarification_message_id !== message_ref || typeof row.clarification_json !== "string") return false;
+  const saved = blocking_clarification.safeParse(JSON.parse(row.clarification_json));
+  return saved.success && are_session_clarification_targets_current(db, session, saved.data.targets);
+}
+
 export const legacy_memory_notice = "本条输入有记忆保存请求未成功。请使用当前可读、未被替换的上下文记录及其准确版本重试。若依据只有本条消息，请先将其记录为证据。";
 const legacy_clarification = z.object({ session_ref: z.uuid(), request_json: z.string(), clarification_json: z.string(),
   revoked: z.literal([0, 1]) });

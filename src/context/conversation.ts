@@ -12,6 +12,7 @@ import { are_model_facts_current, build_episode_context, get_episode_evidence_co
 import { can_reference_position_review } from "./position-review.js";
 import { are_session_clarification_targets_current, get_clarification_effect_refs, get_legacy_memory_clarification,
   legacy_memory_notice, memory_clarification_question } from "./session-clarifications.js";
+import { get_input_attribution_summary } from "./session-results.js";
 import { get_session_history_result, is_session_history_snapshot_current, list_input_watch_registrations, type WatchCancellationBatch } from "./session-search.js";
 
 const readable = `r.session_id=? AND r.account_id IS NULL AND (r.kind IN ('memory','summary','evidence','correction','attribution')
@@ -240,19 +241,21 @@ function get_model_contexts(request_json: string): unknown[] {
   return contexts;
 }
 
+const input_attribution_summary = z.strictObject({ facts: z.int().positive(), new_episodes: z.int().nonnegative() });
 const reply_request = z.object({ session_id: z.uuid(), request_json: z.string(), memory_failure: memory_failure_state.optional(),
-  revoked: z.literal([0, 1]), closed_clarifications: z.int().positive().nullable() });
+  revoked: z.literal([0, 1]), closed_clarifications: z.int().positive().nullable(), attribution: input_attribution_summary.nullable() });
 
 function get_reply_request(db: DatabaseSync, input_ref: string) {
   const row = db.prepare(`SELECT c.session_id,m.request_json,e.processing_json->>'$.memory_failure' memory_failure,
-    e.processing_json->>'$.closed_clarifications' closed_clarifications,
+    e.processing_json->>'$.closed_clarifications' closed_clarifications,e.processing_json->>'$.attribution' attribution,
     (r.error_json->>'$.kind' IS 'access_denied' AND r.error_json->>'$.model_call_ref' IS m.id) revoked FROM inbox_events e
     JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
     JOIN agent_runs r ON r.id=e.run_id AND r.scope_id=e.scope_id
     JOIN tool_calls t ON t.id=e.processing_json->>'tool_call_ref' AND t.input_id=e.id
     JOIN model_calls m ON m.id=t.model_call_id WHERE e.id=? AND e.processing_json->>'kind'='session'`).get(input_ref);
   return row && reply_request.parse({ ...row,
-    memory_failure: typeof row.memory_failure === "string" ? JSON.parse(row.memory_failure) : undefined });
+    memory_failure: typeof row.memory_failure === "string" ? JSON.parse(row.memory_failure) : undefined,
+    attribution: typeof row.attribution === "string" ? JSON.parse(row.attribution) : null });
 }
 
 function are_session_contexts_current(db: DatabaseSync, session: string, active: string, contexts: unknown[], batch?: WatchCancellationBatch) {
@@ -301,7 +304,8 @@ function are_session_contexts_current(db: DatabaseSync, session: string, active:
       checked_replies.add(input_ref);
       const previous = get_reply_request(db, input_ref);
       if (previous?.session_id !== session || previous.revoked === 1
-        || !isDeepStrictEqual(previous.memory_failure, get_input_memory_failure(db, input_ref, batch))) return false;
+        || !isDeepStrictEqual(previous.memory_failure, get_input_memory_failure(db, input_ref, batch))
+        || (previous.attribution !== null && !isDeepStrictEqual(previous.attribution, get_input_attribution_summary(db, session, input_ref)))) return false;
       pending.push(...get_model_contexts(previous.request_json).map(snapshot => ({ active: input_ref, snapshot })));
     }
   }
@@ -329,7 +333,8 @@ export function count_input_clarification_closures(db: DatabaseSync, session: st
   const closed = new Set<string>();
   for (const call of calls) {
     const refs = get_clarification_effect_refs(db, input_ref, call);
-    if (!refs?.length || !is_model_session_context_current(db, session, input_ref, z.string().parse(call.request_json))) continue;
+    if (!refs?.length || !is_model_session_context_current(db, session, input_ref, z.string().parse(call.request_json),
+      z.uuid().parse(call.model_call_ref))) continue;
     for (const ref of refs) closed.add(ref);
   }
   return closed.size;
@@ -348,6 +353,7 @@ export function is_session_reply_current(db: DatabaseSync, input_ref: string) {
   const row = get_reply_request(db, input_ref);
   return !row || (row.revoked === 0 && isDeepStrictEqual(row.memory_failure, get_input_memory_failure(db, input_ref))
     && is_model_session_context_current(db, row.session_id, input_ref, row.request_json)
+    && (row.attribution === null || isDeepStrictEqual(row.attribution, get_input_attribution_summary(db, row.session_id, input_ref)))
     && (row.closed_clarifications === null || row.closed_clarifications === count_input_clarification_closures(db, row.session_id, input_ref)));
 }
 

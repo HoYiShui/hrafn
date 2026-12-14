@@ -153,7 +153,7 @@ export async function run_outbox(db: Pick<DatabaseClient<typeof outbox_operation
     let finish_proposal_send: (() => void) | undefined;
     try {
       const outcome = await ignore_shutdown_cancellation(() => deliver_message(claim, client, access, signal,
-        () => retry_database_while_busy(() => db.execute("is_outbox_claim_current", { ...identity, ...authorization }), signal),
+        () => retry_database_while_busy(() => db.execute("is_outbox_claim_current", { ...identity, ...authorization, content_json: claim.content_json }), signal),
         send => { finish_proposal_send = options?.proposal_sends?.start_proposal_send(send); }), signal);
       if (outcome === undefined) return;
       await retry_database_while_busy(() => db.execute("record_outbox_outcome", { ...identity, now: Date.now(), outcome }), signal);

@@ -8,7 +8,7 @@ import { market_watch_reply } from "../contracts/watch.js";
 import { build_memory_failure_notice, build_session_context, count_input_clarification_closures, get_input_memory_failure, get_readable_record, prior_user_discussion, read_session_history } from "../context/conversation.js";
 import { record_evidence } from "../context/evidence.js";
 import { are_session_clarification_targets_current, memory_clarification_question } from "../context/session-clarifications.js";
-import { build_input_memory_failure_reply } from "../context/session-results.js";
+import { build_input_memory_failure_reply, get_input_attribution_summary } from "../context/session-results.js";
 import { record_fact_attribution } from "../trading/fact-attribution.js";
 import { build_market_watch_close_label } from "../watch/close-display.js";
 import { apply_watch_command } from "../watch/lifecycle.js";
@@ -25,9 +25,11 @@ function record_input_processing(db: DatabaseSync, origin: SessionOrigin, { args
   if (blocking && (kind !== "user" || !are_session_clarification_targets_current(db, session_ref, args.targets))) return null;
   const memory_failure = kind === "user" ? get_input_memory_failure(db, input_ref) : undefined;
   const closed_clarifications = memory_failure ? count_input_clarification_closures(db, session_ref, input_ref) : 0;
+  const attribution = memory_failure ? get_input_attribution_summary(db, session_ref, input_ref) : undefined;
   const question = blocking ? memory_failure ? { content: memory_clarification_question } : args.question : null;
   const outcome = memory_failure ? { kind: "reply" as const, reply: { content: [
-    build_input_memory_failure_reply(db, session_ref, input_ref, build_memory_failure_notice(memory_failure), host.model_call_ref, closed_clarifications),
+    build_input_memory_failure_reply(db, session_ref, input_ref, build_memory_failure_notice(memory_failure), host.model_call_ref,
+      closed_clarifications, attribution),
     question?.content,
   ].filter(Boolean).join("\n") } }
     : kind === "fixed_watch" ? { kind: "no_reply" as const, reason: "already_addressed", explanation: "Fixed reminder recorded by core" }
@@ -49,7 +51,8 @@ function record_input_processing(db: DatabaseSync, origin: SessionOrigin, { args
   }
   const processing = JSON.stringify({ kind: "session", result: { session_ref }, message_ref, tool_call_ref: host.tool_call_ref,
     basis: blocking ? "blocking_clarification" : memory_failure ? "memory_result" : args.basis,
-    ...(memory_failure && { memory_failure }), ...(closed_clarifications && { closed_clarifications }), outcome: outcome.kind === "reply" ? { kind: "reply" } : outcome });
+    ...(memory_failure && { memory_failure }), ...(closed_clarifications && { closed_clarifications }), ...(attribution && { attribution }),
+    outcome: outcome.kind === "reply" ? { kind: "reply" } : outcome });
   const changed = db.prepare(`UPDATE inbox_events SET semantic_status=?,needs_clarification=?,clarification_json=?,
       clarification_message_id=?,processed_at=CASE WHEN ?=0 THEN max(received_at,?) END,processing_json=?
     WHERE id=? AND scope_id=? AND run_id=? AND semantic_status='pending' AND processing_json IS NULL`)

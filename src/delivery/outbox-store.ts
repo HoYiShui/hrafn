@@ -3,7 +3,9 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { telegram_target } from "../adapters/telegram/protocol.js";
 import { get_recap_command_receipt, read_episode_recap } from "../context/active-recap.js";
-import { get_legacy_memory_clarification_reply, is_session_reply_current } from "../context/conversation.js";
+import { get_input_memory_failure, get_legacy_memory_clarification_reply, is_session_reply_current } from "../context/conversation.js";
+import { is_session_clarification_reply_current } from "../context/session-clarifications.js";
+import { get_legacy_memory_proposal_reply } from "../context/session-results.js";
 import { is_position_review_current, position_review_prefix } from "../context/position-review.js";
 import { testnet_read_access } from "../contracts/hl-testnet.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
@@ -244,7 +246,7 @@ export function has_sent_topic_reminder(db: DatabaseSync, args: {
 }
 
 const claim_authorization = z.object({ id, owner: id, claim_generation: revision, source: id, users: z.array(id),
-  testnet_access: testnet_read_access.optional() });
+  testnet_access: testnet_read_access.optional(), content_json: z.string().optional() });
 const recap_prefix = "recap:";
 const topic_notice = z.object({ session_ref: z.uuid(), scope_ref: z.uuid(), system_ref: z.uuid(), version_ref: z.uuid().nullable(),
   user_id: id, content_json: z.string() });
@@ -341,7 +343,8 @@ function is_telegram_session_reply_current(db: DatabaseSync, claim: z.infer<type
   if (row.processing_kind === "telegram_command") return row.input_kind === "user_message";
   if (row.matches_receipt !== 1) return false;
   if (row.processing_kind === "session") {
-    if (row.input_kind !== "user_message" || !has_committed_session_reply(db, claim.id, input_ref)) return false;
+    if (row.input_kind !== "user_message" || !has_committed_session_reply(db, claim.id, input_ref)
+      || !is_session_clarification_reply_current(db, input_ref, id.parse(row.session_ref), claim.id)) return false;
     if (!is_session_reply_current(db, input_ref) && !get_legacy_memory_clarification_reply(db, claim.id, input_ref)) return false;
     if (row.reply_to === null) return true;
     const scope_ref = id.parse(row.scope_id);
@@ -374,7 +377,7 @@ function is_telegram_session_reply_current(db: DatabaseSync, claim: z.infer<type
 }
 
 function is_order_message_current(db: DatabaseSync, claim: z.infer<typeof claim_authorization>) {
-  const row = db.prepare(`SELECT json_extract(owner.principal_json,'$.id') owner_id,e.source,
+  const row = db.prepare(`SELECT json_extract(owner.principal_json,'$.id') owner_id,e.source,e.id input_ref,
     json_extract(e.principal_json,'$.id') user_id FROM outbox_messages m
     JOIN conversation_scopes c ON c.id=m.scope_id
     JOIN trading_sessions s ON s.id=c.session_id AND s.status='active' AND s.route_json=m.target_snapshot_json
@@ -396,8 +399,12 @@ function is_order_message_current(db: DatabaseSync, claim: z.infer<typeof claim_
         AND json_extract(v.display_json,'$.text')=json_extract(m.content_json,'$.text')
         AND NOT EXISTS (SELECT 1 FROM proposal_views newer WHERE newer.proposal_id=v.proposal_id
           AND newer.revision>v.revision AND newer.sealed_at IS NOT NULL)))`).get(claim.source, claim.id, claim.source);
-  return typeof row?.owner_id === "string" && claim.users.includes(row.owner_id)
-    && (row.source === "http" || (typeof row.user_id === "string" && claim.users.includes(row.user_id)));
+  if (typeof row?.owner_id !== "string" || !claim.users.includes(row.owner_id)
+    || (row.source !== "http" && (typeof row.user_id !== "string" || !claim.users.includes(row.user_id)))) return false;
+  const input_ref = id.parse(row.input_ref);
+  if (!get_input_memory_failure(db, input_ref)) return true;
+  const text = get_legacy_memory_proposal_reply(db, claim.id, input_ref);
+  return text !== undefined && claim.content_json === JSON.stringify({ text });
 }
 
 export const outbox_operations = {
@@ -433,7 +440,9 @@ export const outbox_operations = {
     // Use fixed text even if the target or model context temporarily changes between claim and dispatch.
     const text = key.startsWith(telegram_reply)
       && get_legacy_memory_clarification_reply(db, claim.id, key.slice(telegram_reply.length), { require_current: false });
-    return text ? { ...claim, content_json: JSON.stringify({ text }) } : claim;
+    const input_ref = /^(?:telegram|http):reply:(.+)$/u.exec(key)?.[1];
+    const reply = text || (claim.view_id && input_ref && get_legacy_memory_proposal_reply(db, claim.id, input_ref));
+    return reply ? { ...claim, content_json: JSON.stringify({ text: reply }) } : claim;
   }),
   is_outbox_claim_current: define_operation("read", claim_authorization, (db, claim) => {
     const message = db.prepare(`SELECT m.dedupe_key,c.kind scope_kind,json_type(m.content_json,'$.order_labels')='array' order_view FROM outbox_messages m
