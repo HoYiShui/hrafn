@@ -80,8 +80,12 @@ const order_columns = `o.id,o.attempt_id,o.origin_session_id,o.attribution_sourc
   r.content_json->>'$.fact.filled_quantity' snapshot_filled_quantity,r.content_json->>'$.protection_trigger' protection_trigger`;
 const terminal_order = new Set(["filled", "cancelled", "rejected", "expired"]);
 type ObservedOrder = z.infer<typeof observed_order>;
+type SnapshotCumulativeConflict = { kind: "snapshot_cumulative"; exchange_order_id: string; exchange_updated_at: number;
+  snapshot_quantity: string; quantity_before_snapshot: string };
+type TestnetConflictComparison = SnapshotCumulativeConflict | { kind: "rejected_parent_protection";
+  parent_exchange_order_id: string; child_exchange_order_id: string; child_snapshot_quantity: string | null };
 class TestnetEvidenceConflict extends Error {
-  constructor(readonly order?: ObservedOrder) { super(); }
+  constructor(readonly order?: ObservedOrder, readonly comparison?: TestnetConflictComparison) { super(); }
 }
 class TestnetProtectionQuantityConflict extends TestnetEvidenceConflict {
   constructor(order: ObservedOrder | undefined, readonly quantities: { parent_limit: string; parent_quantity: string }
@@ -96,8 +100,30 @@ function list_testnet_observed_orders(db: DatabaseSync, row: Row, request: Testn
     .map(record => observed_order.parse(record));
 }
 
-function get_testnet_order_oids_by_cloid(db: DatabaseSync, row: Row,
-  request: Extract<TestnetRequest, { operation_key: "place" }>, observations: Observation[]) {
+function list_testnet_order_oid_claims(db: DatabaseSync, row: Row, request: TestnetRequest) {
+  if (request.operation_key === "cancel") return [{ oid: request.target.oid, cloid: request.target.identity.cloid }];
+  const claims: { oid: string; cloid: string | undefined }[] = [];
+  for (const identity of request.orders) {
+    // An array slot in a group is insufficient to bind an OID to a particular cloid.
+    const reports = db.prepare(`SELECT report.value->>'exchange_order_id' oid FROM context_records r, json_each(r.content_json,'$.orders') report
+      WHERE r.id=? AND r.source='hyperliquid:testnet:submission' AND report.value->>'exchange_order_id' IS NOT NULL
+        AND (report.value->>'echoed_cloid'=? OR (?=1 AND report.value->>'echoed_cloid' IS NULL
+          AND report.value->>'role'=? AND report.value->>'cloid'=?))`)
+      .all(row.receipt_record_id, identity.cloid, Number(request.orders.length === 1), identity.role, identity.cloid);
+    for (const report of reports) claims.push({ cloid: identity.cloid, oid: z.string().parse(report.oid) });
+  }
+  // Check saved facts even when every current status query timed out or the receipt arrived late.
+  const saved = db.prepare(`SELECT exchange_order_id oid,native_relationship_json->>'cloid' cloid,
+    native_relationship_json->>'role' role FROM orders WHERE attempt_id=?`).all(row.attempt_ref);
+  for (const order of saved) {
+    const identity = request.orders.find(identity => identity.cloid === order.cloid && identity.role === order.role);
+    claims.push({ cloid: identity?.cloid, oid: z.string().parse(order.oid) });
+  }
+  return claims;
+}
+
+function get_testnet_order_oids_by_cloid(claims: ReturnType<typeof list_testnet_order_oid_claims>,
+  order_statuses: ReturnType<typeof list_testnet_order_status_matches>) {
   const cloids_by_oid = new Map<string, string>();
   const oids_by_cloid = new Map<string, string>();
   function record_oid_owner(cloid: string, oid: string) {
@@ -109,38 +135,21 @@ function get_testnet_order_oids_by_cloid(db: DatabaseSync, row: Row,
     cloids_by_oid.set(oid, cloid);
     oids_by_cloid.set(cloid, oid);
   }
-  for (const identity of request.orders) {
-    // An array slot in a group is insufficient to bind an OID to a particular cloid.
-    const reports = db.prepare(`SELECT report.value->>'exchange_order_id' oid FROM context_records r, json_each(r.content_json,'$.orders') report
-      WHERE r.id=? AND r.source='hyperliquid:testnet:submission' AND report.value->>'exchange_order_id' IS NOT NULL
-        AND (report.value->>'echoed_cloid'=? OR (?=1 AND report.value->>'echoed_cloid' IS NULL
-          AND report.value->>'role'=? AND report.value->>'cloid'=?))`)
-      .all(row.receipt_record_id, identity.cloid, Number(request.orders.length === 1), identity.role, identity.cloid);
-    for (const report of reports) record_oid_owner(identity.cloid, z.string().parse(report.oid));
+  for (const { cloid, oid } of claims) {
+    if (cloid === undefined) throw new TestnetEvidenceConflict();
+    record_oid_owner(cloid, oid);
   }
-  // Check saved facts even when every current status query timed out or the receipt arrived late.
-  const saved = db.prepare(`SELECT exchange_order_id oid,native_relationship_json->>'cloid' cloid,
-    native_relationship_json->>'role' role FROM orders WHERE attempt_id=?`).all(row.attempt_ref);
-  for (const order of saved) {
-    const identity = request.orders.find(identity => identity.cloid === order.cloid && identity.role === order.role);
-    if (!identity) throw new TestnetEvidenceConflict();
-    record_oid_owner(identity.cloid, z.string().parse(order.oid));
-  }
-  for (const observation of observations) {
-    if (observation.kind !== "orders" || observation.source !== "rest_order_status") continue;
-    for (const order of observation.orders) {
-      if (order.source !== "rest_order_status" || order.lookup.kind !== "cloid") continue;
-      const identity = request.orders.find(identity => identity.cloid === order.lookup.value);
-      if (!identity) continue;
-      if (order.fact.client_order_id !== identity.cloid) throw new TestnetEvidenceConflict();
-      record_oid_owner(identity.cloid, order.fact.exchange_order_id);
+  for (const { identity, matches } of order_statuses) {
+    for (const { observation: { fact } } of matches) {
+      if (fact.client_order_id !== identity.cloid) throw new TestnetEvidenceConflict();
+      record_oid_owner(identity.cloid, fact.exchange_order_id);
     }
   }
   return oids_by_cloid;
 }
 
 type RestOrderStatus = Extract<OrderObservation, { source: "rest_order_status" }>;
-type RecordHistoricalStatus = (observation: RestOrderStatus, observed_at: number, source: "protection_original" | "order_history") => void;
+type StatusEvidence = { observation: RestOrderStatus; observed_at_ms: number };
 
 const order_snapshot = z.object({ oid: z.string(), cloid: z.string(), created_at: history_time, exchange_updated_at: history_time,
   native_status: native_order_status, status: z.string(), quantity: z.string().nullable(),
@@ -215,25 +224,28 @@ function get_testnet_trigger_bounds(snapshots: readonly OrderSnapshot[], order?:
     first_fill_at: Math.max(activated_at ?? 0, last_original_trigger_at) };
 }
 
-function record_testnet_order(db: DatabaseSync, row: Row, request: TestnetRequest, identity: TestnetOrderIdentity,
-  observation: RestOrderStatus, observed_at: number, now: number, delivery: TestnetNoticeDelivery,
-  snapshots_by_oid: Map<string, OrderSnapshot[]> | undefined, record_historical_status: RecordHistoricalStatus) {
-  const { fact, details } = observation;
+function is_testnet_order_status_for_identity(row: Row, request: TestnetRequest, identity: TestnetOrderIdentity,
+  { fact, details }: RestOrderStatus) {
   const is_cancel = request.operation_key === "cancel";
   const is_protection = !is_cancel && identity.role !== "parent";
   const protection = is_protection ? details.protection_order : undefined;
   const expected_type = identity.role === "take_profit" ? "Take Profit Limit" : "Stop Limit";
-  const triggered = protection?.kind === "triggered";
   const min_time = is_cancel ? 0 : row.sent_at - 2000;
   if (fact.created_at_ms < min_time || fact.client_order_id !== identity.cloid || fact.market !== request.market
     || fact.side !== identity.side || fact.quantity !== identity.quantity || fact.price !== identity.price || details.reduce_only !== identity.reduce_only
-    || details.position_tpsl || (is_cancel && request.target.oid !== fact.exchange_order_id)) throw new TestnetEvidenceConflict();
+    || details.position_tpsl || (is_cancel && request.target.oid !== fact.exchange_order_id)) return false;
   if (is_protection && (!protection || protection.kind === "unsupported"
-    || (protection.order_type !== undefined && protection.order_type !== expected_type))) throw new TestnetEvidenceConflict();
-  if (triggered ? fact.native_status !== "triggered" && fact.native_status !== "filled"
-    : details.is_trigger !== !!identity.trigger_price || (identity.trigger_price && details.trigger_price !== identity.trigger_price)) {
-    throw new TestnetEvidenceConflict();
-  }
+    || (protection.order_type !== undefined && protection.order_type !== expected_type))) return false;
+  return protection?.kind === "triggered" ? fact.native_status === "triggered" || fact.native_status === "filled"
+    : details.is_trigger === !!identity.trigger_price && (!identity.trigger_price || details.trigger_price === identity.trigger_price);
+}
+
+function record_testnet_order(db: DatabaseSync, row: Row, request: TestnetRequest, identity: TestnetOrderIdentity,
+  { observation, observed_at_ms: observed_at }: StatusEvidence, now: number, delivery: TestnetNoticeDelivery,
+  snapshots_by_oid: Map<string, OrderSnapshot[]> | undefined) {
+  const { fact, details } = observation;
+  const is_cancel = request.operation_key === "cancel";
+  const triggered = !is_cancel && identity.role !== "parent" && details.protection_order?.kind === "triggered";
   const by_oid = db.prepare(`SELECT ${order_columns} FROM orders o JOIN context_records r ON r.id=o.last_observation_id
     WHERE o.account_id=? AND o.exchange_namespace='perp' AND o.exchange_order_id=?`).get(row.account_ref, fact.exchange_order_id);
   const by_identity = is_cancel ? [] : db.prepare(`SELECT id FROM orders
@@ -266,7 +278,8 @@ function record_testnet_order(db: DatabaseSync, row: Row, request: TestnetReques
     if (prior && !activates && ((prior_trigger && !triggered) || fact.exchange_updated_at < prior.exchange_updated_at
       || (same_time && (terminal_order.has(prior.status) || (prior.native_status === "triggered" && fact.native_status === "open")
         || (fact.native_status === "open" && quantity_change < 0))))) {
-      record_historical_status(observation, observed_at, snapshot.shape === "original" ? "protection_original" : "order_history");
+      const source = snapshot.shape === "original" ? "protection_original" : "order_history";
+      record_testnet_evidence(db, row, "observation", source, observation, now, observed_at);
       return;
     }
   } else if (prior) {
@@ -316,7 +329,7 @@ type Execution = z.output<typeof saved_fill>;
 function get_testnet_fill_history_bounds(order: ObservedOrder, snapshots: readonly OrderSnapshot[], fills: readonly Execution[],
   execution_quantity: InstanceType<typeof Finance>) {
   let first_gap_at: number | undefined;
-  let conflicts_with_snapshot = false;
+  let snapshot_conflict: SnapshotCumulativeConflict | undefined;
   let previous_snapshot_at: number | undefined;
   let through_snapshot = new Finance(0);
   let before_snapshot = through_snapshot;
@@ -341,12 +354,15 @@ function get_testnet_fill_history_bounds(order: ObservedOrder, snapshots: readon
     }
     // Same-millisecond snapshots and fills can overlap. Only the bound before the batch must fit every snapshot.
     const cumulative = new Finance(quantity);
-    conflicts_with_snapshot ||= before_snapshot.gt(cumulative);
+    if (!snapshot_conflict && before_snapshot.gt(cumulative)) {
+      snapshot_conflict = { kind: "snapshot_cumulative", exchange_order_id: order.exchange_order_id, exchange_updated_at,
+        snapshot_quantity: quantity, quantity_before_snapshot: before_snapshot.toFixed() };
+    }
     lower_bound = Finance.max(lower_bound, cumulative);
     if (through_snapshot.lt(cumulative)) first_gap_at ??= exchange_updated_at;
   }
   const quantity_lower_bound = Finance.max(lower_bound.plus(execution_quantity.minus(through_snapshot)), order.filled_quantity ?? "0");
-  return { first_gap_at, quantity_lower_bound, conflicts_with_snapshot };
+  return { first_gap_at, quantity_lower_bound, snapshot_conflict };
 }
 
 function get_testnet_protection_fill_support(executions: Execution[], new_ids: ReadonlySet<string>, parent_fills: readonly Execution[]) {
@@ -433,9 +449,12 @@ function get_testnet_fill_evidence(db: DatabaseSync, row: Row, order: ObservedOr
     // Independent reads can see executions in the same millisecond or after the status timestamp.
     if (executed_at < order.exchange_updated_at) before_snapshot = before_snapshot.plus(quantity);
   }
-  if (total.gt(order.quantity) || (order.snapshot_filled_quantity !== null && before_snapshot.gt(order.snapshot_filled_quantity))) {
-    throw new TestnetEvidenceConflict(order);
+  if (order.snapshot_filled_quantity !== null && before_snapshot.gt(order.snapshot_filled_quantity)) {
+    throw new TestnetEvidenceConflict(order, { kind: "snapshot_cumulative", exchange_order_id: order.exchange_order_id,
+      exchange_updated_at: order.exchange_updated_at, snapshot_quantity: order.snapshot_filled_quantity,
+      quantity_before_snapshot: before_snapshot.toFixed() });
   }
+  if (total.gt(order.quantity)) throw new TestnetEvidenceConflict(order);
   executions.sort((a, b) => a.executed_at - b.executed_at);
   const bounds = get_testnet_fill_history_bounds(order, snapshots, executions, total);
   if (order.status === "rejected" && !bounds.quantity_lower_bound.isZero()) throw new TestnetEvidenceConflict(order);
@@ -452,22 +471,55 @@ function record_testnet_fill(db: DatabaseSync, row: Row, order: ObservedOrder, f
   return fill_ref;
 }
 
-function record_testnet_fill_conflict(db: DatabaseSync, row: Row, evidence: readonly FillEvidence[], error: TestnetEvidenceConflict, now: number) {
-  const { order } = error;
-  if (evidence.length === 0 && !(error instanceof TestnetProtectionQuantityConflict)) return;
+function record_testnet_fill_conflict(db: DatabaseSync, row: Row, request: TestnetRequest,
+  evidence: readonly FillEvidence[], statuses: readonly StatusEvidence[], claims: ReturnType<typeof list_testnet_order_oid_claims>,
+  error: TestnetEvidenceConflict | undefined, now: number) {
+  if (!error && evidence.length === 0 && statuses.length === 0) return;
+  const scope = [row.session_ref, row.account_ref, row.attempt_ref, row.binding_ref];
+  const conflict_records = `r.session_id=? AND r.account_id=? AND r.scope_json->>'attempt_ref'=? AND r.scope_json->>'binding_ref'=?
+    AND r.kind='observation' AND r.source='hyperliquid:testnet:fill_conflict'`;
+  const archived = db.prepare(`SELECT entry.value->'$.observation' observation,
+    entry.value->>'$.observation.fact.exchange_order_id' oid FROM context_records r, json_each(r.content_json,'$.snapshots') entry
+    WHERE ${conflict_records}`).all(...scope);
+  const oids = new Set([...claims.flatMap(({ oid, cloid }) => cloid === undefined ? [] : [oid]),
+    ...statuses.map(({ observation }) => observation.fact.exchange_order_id), ...archived.map(entry => z.string().parse(entry.oid))]);
+  const orders = list_testnet_observed_orders(db, row, request);
+  const other_orders = db.prepare(`SELECT exchange_order_id oid FROM orders WHERE account_id=? AND exchange_namespace='perp'
+    AND exchange_order_id IN (SELECT value FROM json_each(?)) AND id NOT IN (SELECT value FROM json_each(?))`)
+    .all(row.account_ref, JSON.stringify([...oids]), JSON.stringify(orders.map(order => order.id)));
+  for (const { oid } of other_orders) oids.delete(z.string().parse(oid));
+  const candidates = evidence.filter(({ fact }) => oids.has(fact.exchange_order_id));
+  const saved_facts = db.prepare(`SELECT r.id,r.content_json fact FROM fills f JOIN context_records r ON r.id=f.observation_id
+    WHERE f.order_id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(orders.map(order => order.id)));
   // Compare full facts so a conflicting version of a saved fill stays available for review.
-  const fill_ids = [...new Set(evidence.map(({ fact }) => fact.exchange_fill_id))];
-  const recorded = new Set(db.prepare(`SELECT r.content_json fact FROM fills f JOIN context_records r ON r.id=f.observation_id
-    WHERE f.account_id=? AND f.exchange_namespace='perp' AND f.exchange_fill_id IN (SELECT value FROM json_each(?))
-    UNION ALL SELECT entry.value->'$.fact' FROM context_records r, json_each(r.content_json,'$.fills') entry
-    WHERE r.session_id=? AND r.kind='observation' AND r.source='hyperliquid:testnet:fill_conflict' AND r.scope_json->>'attempt_ref'=?`)
-    .all(row.account_ref, JSON.stringify(fill_ids), row.session_ref, row.attempt_ref).map(record => record.fact));
-  const fills = evidence.filter(({ fact }) => !recorded.has(JSON.stringify(fact)));
+  const recorded_fills = new Set([...saved_facts, ...db.prepare(`SELECT entry.value->'$.fact' fact
+    FROM context_records r, json_each(r.content_json,'$.fills') entry WHERE ${conflict_records}`).all(...scope)].map(entry => entry.fact));
+  const fills = candidates.filter(({ fact }) => !recorded_fills.has(JSON.stringify(fact)));
+  const saved_snapshots = db.prepare(`SELECT r.id,json_remove(r.content_json,'$.details.children','$.protection_trigger') observation
+    FROM context_records r WHERE r.kind='observation' AND r.session_id=? AND r.account_id=? AND (
+      (r.scope_json->>'attempt_ref'=? AND r.scope_json->>'binding_ref'=?
+        AND r.source IN ('hyperliquid:testnet:rest_order_status','hyperliquid:testnet:protection_original','hyperliquid:testnet:order_history'))
+      OR r.id IN (SELECT last_observation_id FROM orders WHERE id IN (SELECT value FROM json_each(?))))`)
+    .all(...scope, JSON.stringify(orders.map(order => order.id)));
+  const recorded_statuses = new Set([...saved_snapshots, ...archived].map(entry => entry.observation));
+  const snapshots = statuses.flatMap(({ observation, observed_at_ms }) => {
+    // Nested order data is outside the target cloid lookup. Keep the validated native fields and the observation time.
+    const { children: _, ...details } = observation.details;
+    const snapshot = { ...observation, details };
+    const key = JSON.stringify(snapshot);
+    if (recorded_statuses.has(key)) return [];
+    recorded_statuses.add(key);
+    return [{ observation: snapshot, observed_at_ms }];
+  });
+  if (!error && fills.length === 0 && snapshots.length === 0) return;
   const quantity_conflict = error instanceof TestnetProtectionQuantityConflict ? error.quantities : undefined;
-  if (fills.length === 0 && !quantity_conflict) return;
+  const order = error?.order;
   const order_evidence = order && { exchange_order_id: order.exchange_order_id, native_status: order.native_status,
     exchange_updated_at: order.exchange_updated_at, snapshot_filled_quantity: order.snapshot_filled_quantity };
-  record_testnet_evidence(db, row, "observation", "fill_conflict", { ...order_evidence, quantity_conflict, fills }, now);
+  const basis = error && { order_observations: saved_snapshots.map(entry => entry.id), fill_observations: saved_facts.map(entry => entry.id),
+    submission_receipt: row.receipt_record_id };
+  record_testnet_evidence(db, row, "observation", "fill_conflict", { ...order_evidence, quantity_conflict,
+    comparison: error?.comparison, basis, snapshots, fills }, now);
 }
 
 function list_unverified_testnet_fills(db: DatabaseSync, row: Row, evidence: readonly FillEvidence[]) {
@@ -492,24 +544,33 @@ function get_testnet_cancel_outcome(db: DatabaseSync, row: Row, order: ObservedO
   return "unknown";
 }
 
-function apply_testnet_observations(db: DatabaseSync, row: Row, request: TestnetRequest, observations: Observation[],
-  fills: readonly FillEvidence[], coverage: HistoryCoverage | undefined, has_prior_fill_evidence_gap: boolean,
-  now: number, delivery: TestnetNoticeDelivery, record_historical_status: RecordHistoricalStatus) {
+function list_testnet_order_status_matches(row: Row, request: TestnetRequest, observations: Observation[]) {
   const identities = request.operation_key === "place" ? request.orders : [request.target.identity];
+  return identities.map(identity => ({ identity, matches: observations.flatMap(entry => {
+    if (entry.kind !== "orders" || entry.source !== "rest_order_status") return [];
+    return entry.orders.flatMap(observation => {
+      if (observation.source !== "rest_order_status" || observation.lookup.kind !== "cloid" || observation.lookup.value !== identity.cloid) return [];
+      return [{ observation, observed_at_ms: entry.observed_at_ms,
+        verified: is_testnet_order_status_for_identity(row, request, identity, observation) }];
+    });
+  }) }));
+}
+
+function apply_testnet_observations(db: DatabaseSync, row: Row, request: TestnetRequest,
+  order_statuses: ReturnType<typeof list_testnet_order_status_matches>, claims: ReturnType<typeof list_testnet_order_oid_claims>,
+  fills: readonly FillEvidence[], coverage: HistoryCoverage | undefined, has_prior_fill_evidence_gap: boolean,
+  now: number, delivery: TestnetNoticeDelivery) {
+  const identities = order_statuses.map(({ identity }) => identity);
   const has_protection = identities.length > 1;
   const snapshots_by_oid = has_protection ? list_testnet_order_snapshots_by_oid(db, row) : undefined;
-  const oids = request.operation_key === "place" ? get_testnet_order_oids_by_cloid(db, row, request, observations) : undefined;
+  const oids = request.operation_key === "place" ? get_testnet_order_oids_by_cloid(claims, order_statuses) : undefined;
   let target_verified = false;
-  for (const identity of identities) {
-    const matches = observations.flatMap(entry => entry.kind === "orders" && entry.source === "rest_order_status"
-      ? entry.orders.filter(found => found.source === "rest_order_status" && found.lookup.kind === "cloid" && found.lookup.value === identity.cloid)
-        .map(found => ({ found, observed_at: entry.observed_at_ms })) : []);
+  for (const { identity, matches } of order_statuses) {
     const [match] = matches;
-    if (matches.length > 1) throw new TestnetEvidenceConflict();
-    if (match?.found.source === "rest_order_status") {
-      record_testnet_order(db, row, request, identity, match.found, match.observed_at, now, delivery, snapshots_by_oid, record_historical_status);
-      if (request.operation_key === "cancel") target_verified = true;
-    }
+    if (!match) continue;
+    if (matches.length > 1 || !match.verified) throw new TestnetEvidenceConflict();
+    record_testnet_order(db, row, request, identity, match, now, delivery, snapshots_by_oid);
+    if (request.operation_key === "cancel") target_verified = true;
   }
   const saved = list_testnet_observed_orders(db, row, request);
   const parent = saved.find(order => order.role === "parent");
@@ -532,7 +593,10 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
           || snapshots.some(snapshot => snapshot.quantity !== null && snapshot.quantity !== "0")
           || (order.filled_quantity !== null && order.filled_quantity !== "0")
           || db.prepare("SELECT 1 FROM fills WHERE order_id=? LIMIT 1").get(order.id)))) {
-        throw new TestnetEvidenceConflict(order);
+        throw new TestnetEvidenceConflict(order, parent_rejected && oid !== undefined ? {
+          kind: "rejected_parent_protection", parent_exchange_order_id: parent.exchange_order_id,
+          child_exchange_order_id: oid, child_snapshot_quantity: order?.snapshot_filled_quantity ?? null,
+        } : undefined);
       }
     }
     const checked = order && get_testnet_fill_evidence(db, row, order, identity, fills, snapshots, first_fill_at, parent_created_at);
@@ -570,7 +634,7 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
     }
   }
   for (const { order, checked } of checked_orders) {
-    if (checked?.conflicts_with_snapshot) throw new TestnetEvidenceConflict(order);
+    if (checked?.snapshot_conflict) throw new TestnetEvidenceConflict(order, checked.snapshot_conflict);
   }
   const unverified_child_times = new Set<number>();
   for (const { fact } of unlinked_child_fills) {
@@ -690,6 +754,8 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
     if (envelope.source !== "rest_order_status") return [];
     try { return [parse_exchange_observation(request.scope, envelope)]; } catch { return []; }
   });
+  const order_statuses = list_testnet_order_status_matches(row, request, observations);
+  const claims = list_testnet_order_oid_claims(db, row, request);
   const pages = envelopes.filter(envelope => envelope.source === "rest_fills" && envelope.observed_at_ms >= history.through_ms);
   const [page] = pages;
   let fills;
@@ -704,9 +770,9 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
   if (saturated_page && (!progress.saturated_millisecond || first_saturated_ms !== undefined)) {
     first_saturated_ms = Math.min(first_saturated_ms ?? history.start_ms, history.start_ms);
   }
-  // The cursor can advance across a saturated millisecond, but the continuous prefix stops before it.
-  const prefix_through = saturated_millisecond ? (first_saturated_ms ?? 0) - 1
-    : (fills && !fills.saturated ? history.end_ms : history.start_ms - 1);
+  // A restarted scan must establish its own prefix, even when a previous scan reached the saturation boundary.
+  const scanned_through = fills && !fills.saturated ? history.end_ms : history.start_ms - 1;
+  const prefix_through = saturated_millisecond ? Math.min(scanned_through, (first_saturated_ms ?? 0) - 1) : scanned_through;
   const coverage = prefix_through >= fills_since
     ? { through: prefix_through, complete: !saturated_millisecond && next_history === undefined } : undefined;
   const page_fills = fills?.observation.fills.map(fact => ({ fact, observed_at_ms: fills.observation.observed_at_ms })) ?? [];
@@ -733,17 +799,11 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
   let pending_fills: FillEvidence[] = [];
   let result;
   let conflict = false;
-  const historical_statuses: (() => void)[] = [];
-  const record_historical_status: RecordHistoricalStatus = (observation, observed_at, source) => {
-    const record = () => record_testnet_evidence(db, row, "observation", source, observation, now, observed_at);
-    record();
-    historical_statuses.push(record);
-  };
   db.exec("SAVEPOINT testnet_evidence");
   try {
     if (progress.reason === "conflict") throw new TestnetEvidenceConflict();
-    result = apply_testnet_observations(db, row, request, observations, evidence, coverage,
-      legacy_fill_evidence_gap || fill_evidence_truncated || saturated_millisecond, now, delivery, record_historical_status);
+    result = apply_testnet_observations(db, row, request, order_statuses, claims, evidence, coverage,
+      legacy_fill_evidence_gap || fill_evidence_truncated || saturated_millisecond, now, delivery);
     fill_evidence_truncated ||= result.pending_fills_truncated;
     pending_fills = result.pending_fills;
     const deferred = result.deferred_child_fills.filter(({ fact }) => !retained_child_fills.has(JSON.stringify(fact)));
@@ -753,8 +813,9 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
     db.exec("ROLLBACK TO testnet_evidence; RELEASE testnet_evidence");
     if (!(error instanceof TestnetEvidenceConflict)) throw error;
     conflict = true;
-    for (const record of historical_statuses) record();
-    record_testnet_fill_conflict(db, row, evidence, error, now);
+    const verified_statuses = order_statuses.flatMap(({ matches }) => matches.filter(match => match.verified));
+    record_testnet_fill_conflict(db, row, request, evidence, verified_statuses, claims,
+      progress.reason === "conflict" ? undefined : error, now);
     const saved = list_testnet_observed_orders(db, row, request);
     const identities = request.operation_key === "place" ? request.orders : [request.target.identity];
     const orders = saved.length === 0 ? [] : identities.map(({ role, cloid }) => {
