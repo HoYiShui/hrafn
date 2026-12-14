@@ -787,6 +787,86 @@ for (const scenario of ["original correction", "earlier witness", "late correcti
   });
 }
 
+for (const scenario of ["record_ref first", "revision first", "correction outside the latest five", "revoked grant",
+  "missing omitted model result", "changed omitted tool map", "missing omitted tool result", "missing omitted receipt",
+  "missing replay pair", "changed replay receipt"] as const) {
+  test(`legacy Watch replay follows transitive omission evidence: ${scenario}`, t => {
+    const f = start_siblings_for_tests(t);
+    f.deliver_for_tests("500");
+    f.cancel_for_tests(f.eth_ref);
+    const grant = scenario === "revoked grant" ? bind_recall_account_for_tests(f) : undefined;
+    const source_record = record_recall_observation_for_tests(f, "Synthetic replayed observation", grant?.scope);
+    for (let i = 0; i < 5; i++) record_recall_observation_for_tests(f, `Synthetic newer observation ${i}`);
+    f.sample_for_tests(f.slot, "101");
+    const first = f.start_model_for_tests();
+    const resume = () => f.start_model_for_tests(f.scope_ref, [user_id], first.claim);
+    const source_arg = scenario === "revision first" ? { revision: source_record.revision, record_ref: source_record.record_ref } : source_record;
+    first.commit_for_tests({ name: "build_session_context", input: { source: source_arg } });
+    const second = resume();
+    const request = JSON.parse(second.step.model.request_json);
+    assert.equal(request.messages.length, 3);
+    assert.deepEqual(Object.keys(request.messages[1].content[0].input.source), Object.keys(source_arg));
+    assert.doesNotMatch(request.messages[0].content, /Synthetic replayed observation/);
+    assert.match(JSON.stringify(request.messages[2]), /Synthetic replayed observation/);
+    const [proposal] = second.commit_batch_for_tests([{ name: "get_proposal_view", input: { view_ref: randomUUID() } }], ["rejected"]);
+    assert.deepEqual(proposal?.outcome, { kind: "rejected", reason: "invalid_reference" });
+    t.mock.timers.tick(1);
+    const successor_ref = randomUUID();
+    if (grant) grant.revoke();
+    else f.db.prepare(`INSERT INTO context_records
+      (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at,supersedes_id)
+      SELECT ?,kind,session_id,scope_json,source,revision+1,'{"observation":"Synthetic corrected observation"}',1,?,id
+      FROM context_records WHERE id=?`).run(successor_ref, Date.now(), source_record.record_ref);
+    if (scenario === "correction outside the latest five") {
+      t.mock.timers.tick(1);
+      for (let i = 0; i < 5; i++) record_recall_observation_for_tests(f, `Synthetic later observation ${i}`);
+    }
+    t.mock.timers.tick(1);
+    const last = resume();
+    const final_request = JSON.parse(last.step.model.request_json);
+    assert.equal(final_request.messages.length, 1);
+    const has_witness = !grant && scenario !== "correction outside the latest five";
+    assert.equal(final_request.messages[0].content.includes(successor_ref), has_witness);
+    last.complete_for_tests("Synthetic completed Watch brief");
+    const outbox = { ...f.claim_reply_for_tests(), source, users: [user_id] };
+    assert.equal(f.run(ops.is_outbox_claim_current, outbox), true);
+
+    // The legacy writer saved the same request and tool checkpoints without the v2 request proof.
+    f.db.exec("DROP TRIGGER checkpoints_no_delete; DROP TRIGGER model_calls_identity_immutable; DROP TRIGGER model_calls_success_immutable");
+    assert.equal(f.db.prepare("DELETE FROM checkpoints WHERE run_id=? AND state_json->>'$.kind'='watch_request'")
+      .run(first.claim.run_ref).changes, 3);
+    assert.equal(f.db.prepare("UPDATE model_calls SET schema_version=1 WHERE id IN (?,?,?)")
+      .run(first.step.model_call_ref, second.step.model_call_ref, last.step.model_call_ref).changes, 3);
+    if (scenario === "missing omitted model result" || scenario === "missing omitted tool result") {
+      assert.equal(f.db.prepare("DELETE FROM checkpoints WHERE step_id=? AND state_json->>'$.kind'=?")
+        .run(second.step.step_ref, scenario === "missing omitted model result" ? "model_result" : "tool_result").changes, 1);
+    }
+    if (scenario === "changed omitted tool map") {
+      // The step and raw tool receipt still pair. The original model_result mapping disagrees.
+      f.db.exec("DROP TRIGGER checkpoints_no_update");
+      assert.equal(f.db.prepare(`UPDATE checkpoints SET state_json=json_set(state_json,'$.tools[0].host_call_id',?)
+        WHERE step_id=? AND state_json->>'$.kind'='model_result'`).run(randomUUID(), second.step.step_ref).changes, 1);
+    }
+    if (scenario === "missing omitted receipt") {
+      assert.equal(f.db.prepare("UPDATE tool_calls SET error_json=NULL WHERE model_call_id=?")
+        .run(second.step.model_call_ref).changes, 1);
+    }
+    if (scenario === "missing replay pair" || scenario === "changed replay receipt") {
+      if (scenario === "missing replay pair") request.messages.splice(1);
+      else request.messages[2].content[0].is_error = true;
+      assert.equal(f.db.prepare("UPDATE model_calls SET request_json=? WHERE id=?")
+        .run(JSON.stringify(request), second.step.model_call_ref).changes, 1);
+    }
+    const allowed = scenario === "record_ref first" || scenario === "revision first";
+    assert.equal(f.run(ops.is_outbox_claim_current, outbox), allowed);
+    if (allowed) {
+      f.run(ops.record_outbox_outcome, { ...outbox, now: Date.now(), outcome: { kind: "sent", remote_id: "501" } });
+      assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+      assert.deepEqual(get_recall_for_tests(f.start_model_for_tests().step.model.request_json), expected_recall_for_tests(f.slot));
+    }
+  });
+}
+
 test("a delivered Watch brief can depend on a verified read of a sealed proposal", t => {
   const f = start_siblings_for_tests(t);
   f.deliver_for_tests("500");

@@ -13,7 +13,7 @@ const delivered_brief = z.object({ input_ref: z.uuid(), target_json: z.string(),
 const watch_request = z.object({ request_json: z.string(), run_ref: z.uuid(), boundary_sequence: z.int(), boundary_at: z.int(),
   claim_generation: z.int().positive(), schema_version: z.union([z.literal(1), z.literal(2)]), provenance_json: z.string() });
 const legacy_watch_batch = z.object({ model_call_ref: z.uuid(), request_json: z.string(), response_json: z.string(),
-  boundary_at: z.int(), tool_count: z.int().nonnegative() });
+  boundary_at: z.int(), boundary_sequence: z.int(), completed_sequence: z.int(), tool_count: z.int().nonnegative() });
 const watch_request_checkpoint = z.strictObject({ version: z.literal(1), kind: z.literal("watch_request"),
   model_call_ref: z.uuid(), replayed_model_call_refs: z.array(z.uuid()).max(11), request_digest: z.string() });
 const observation = market_observation.extend({ slot_ms: instant });
@@ -120,16 +120,25 @@ function list_watch_receipts(db: DatabaseSync, input: string, model_call_ref: st
 function list_legacy_watch_batches(db: DatabaseSync, input: string, request: z.infer<typeof watch_request>) {
   // Start at the saved model responses so even a batch with every tool row missing must be accounted for.
   return z.array(legacy_watch_batch).max(11).parse(db.prepare(`SELECT m.id model_call_ref,m.request_json,m.response_json,
-    c.created_at boundary_at,json_array_length(s.tool_call_refs_json) tool_count
+    min(c.created_at,m.created_at) boundary_at,c.sequence boundary_sequence,json_array_length(s.tool_call_refs_json) tool_count,
+    CASE WHEN count(*)=1 AND c.sequence<reply.sequence AND reply.sequence<done.sequence AND done.sequence<:boundary
+      AND reply.state_json->>'$.model_call_ref'=m.id AND reply.state_json->>'$.version'=1
+      AND reply.state_json->>'$.last'='model_result' AND reply.state_json->'$.tools'=json(s.tool_call_refs_json)
+      AND done.state_json->>'$.model_call_ref'=m.id AND done.state_json->>'$.version'=1 AND done.state_json->>'$.last'='tool_result'
+      THEN done.sequence END completed_sequence
     FROM agent_steps s JOIN model_calls m ON m.step_id=s.id AND m.provider='anthropic' AND m.status='succeeded'
     JOIN checkpoints c ON c.id=m.input_checkpoint_id AND c.run_id=s.run_id AND c.state_json->>'kind'='run_input'
-      AND c.state_json->>'$.active_input_ref'=? AND c.sequence<?
-    WHERE s.run_id=? AND s.kind='model' AND s.status='succeeded' ORDER BY c.sequence`).all(input, request.boundary_sequence, request.run_ref));
+      AND c.state_json->>'$.active_input_ref'=:input AND c.sequence<:boundary
+    LEFT JOIN checkpoints reply ON reply.run_id=s.run_id AND reply.step_id=s.id AND reply.state_json->>'$.kind'='model_result'
+    LEFT JOIN checkpoints done ON done.run_id=s.run_id AND done.step_id=s.id AND done.state_json->>'$.kind'='tool_result'
+    WHERE s.run_id=:run AND s.kind='model' AND s.status='succeeded' GROUP BY m.id ORDER BY c.sequence`)
+    .all({ input, boundary: request.boundary_sequence, run: request.run_ref }));
 }
 
 export function get_watch_request_contexts(db: DatabaseSync, session: string, input_ref: string, model_call_ref: string,
   get_contexts: (request_json: string, reads: WatchReadReceipt[]) => unknown[] | undefined,
-  select_legacy_reads: (request_json: string, reads: WatchReadReceipt[], batches: LegacyWatchBatch[], boundary_at: number) => WatchReadReceipt[] | undefined) {
+  select_legacy_reads: (request_json: string, reads: WatchReadReceipt[], batches: LegacyWatchBatch[],
+    boundary_at: number, boundary_sequence: number) => { reads: WatchReadReceipt[]; earlier_reads: Map<string, WatchReadReceipt[]> } | undefined) {
   const find_request = db.prepare(`SELECT m.request_json,m.schema_version,r.id run_ref,r.claim_generation,c.sequence boundary_sequence,
     min(c.created_at,m.created_at) boundary_at,
     (SELECT json_group_array(json(p.state_json)) FROM checkpoints p WHERE p.step_id=s.id AND p.run_id=r.id
@@ -142,9 +151,10 @@ export function get_watch_request_contexts(db: DatabaseSync, session: string, in
     WHERE m.id=?3 AND m.provider='anthropic'`);
   const pending = new Set([model_call_ref]);
   const contexts: unknown[] = [];
+  let earlier_legacy_reads: Map<string, WatchReadReceipt[]> | undefined;
   for (const ref of pending) {
     const request = watch_request.parse(find_request.get(input_ref, session, ref));
-    let reads: WatchReadReceipt[] | undefined;
+    let reads: WatchReadReceipt[];
     if (request.schema_version === 2) {
       const [proof] = z.tuple([watch_request_checkpoint]).parse(JSON.parse(request.provenance_json));
       if (proof.model_call_ref !== ref || proof.request_digest !== createHash("sha256").update(request.request_json).digest("hex")) return;
@@ -152,11 +162,17 @@ export function get_watch_request_contexts(db: DatabaseSync, session: string, in
       if (!isDeepStrictEqual(proof.replayed_model_call_refs, [...new Set(reads.map(read => read.model_call_ref))])) return;
     } else {
       if (request.provenance_json !== "[]") return;
-      const batches = list_legacy_watch_batches(db, input_ref, request);
-      const receipts = list_watch_receipts(db, input_ref, ref, request, batches.map(batch => batch.model_call_ref));
-      reads = select_legacy_reads(request.request_json, receipts, batches, request.boundary_at);
+      const saved = earlier_legacy_reads?.get(ref);
+      if (saved) reads = saved;
+      else {
+        const batches = list_legacy_watch_batches(db, input_ref, request);
+        const receipts = list_watch_receipts(db, input_ref, ref, request, batches.map(batch => batch.model_call_ref));
+        const selection = select_legacy_reads(request.request_json, receipts, batches, request.boundary_at, request.boundary_sequence);
+        if (!selection) return;
+        reads = selection.reads;
+        earlier_legacy_reads = selection.earlier_reads;
+      }
     }
-    if (!reads) return;
     const snapshots = get_contexts(request.request_json, reads);
     if (!snapshots || reads.some(read => read.status === "succeeded" && read.tool_name === "get_proposal_view"
       && !is_watch_proposal_read_current(db, session, read.args_json, read.content))) return;
