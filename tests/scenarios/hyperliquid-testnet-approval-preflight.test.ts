@@ -24,7 +24,7 @@ const cancel_basis = z.object({ items: z.array(z.object({ cancellation: z.object
 const oid = 71;
 
 async function create_preflight_fixture_for_tests(t: TestContext, { initial_remaining = "1", update_offset = 0,
-  max_total_usdc = "200", place_first = true } = {}) {
+  max_total_usdc = "200", place_first = true, info = {} as Record<string, unknown> } = {}) {
   const app = await create_core_fixture_for_tests(t);
   const account_ref = randomUUID();
   const grant: TestnetGrant = { grant_ref: randomUUID(), account_ref, account_address, signer_address, read_revision: 1,
@@ -51,7 +51,7 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const query = json_object.parse(JSON.parse(Buffer.concat(chunks).toString()));
-      const respond = (body: object) => res.end(JSON.stringify(body));
+      const respond = (body: unknown) => res.end(JSON.stringify(body));
       if (req.url === "/exchange") {
         const action = z.object({ type: z.enum(["order", "cancel"]) }).parse(query.action);
         writes.push(query.action);
@@ -69,7 +69,9 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
       }
       assert.equal(req.url, "/info");
       if (query.type !== "metaAndAssetCtxs" && query.type !== "l2Book") assert.equal(query.user, account_address);
+      if (typeof query.type === "string" && Object.hasOwn(info, query.type)) return respond(info[query.type]);
       switch (query.type) {
+        case "userAbstraction": return respond("default");
         case "metaAndAssetCtxs": return respond([{ universe: [{ name: "BTC", szDecimals: 4 }] }, [{ markPx: "50" }]]);
         case "clearinghouseState": return respond({ time: Date.now(), withdrawable: "1000", assetPositions: [] });
         case "l2Book": return respond({ time: Date.now(), coin: "BTC", levels: [[{ px: "50", sz: "1" }], [{ px: "51", sz: "1" }]] });
@@ -152,6 +154,29 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
     .get(proposal.approve.args.view_ref)?.sealed_at);
   return { approve, cancel, cancel_intent, revise, place, read_view, order, item, job, attempts, nonce, writes, did_delay,
     observation_time, seal_time, start, stop, get preflights() { return preflights; },
+    saved_facts_for_tests() {
+      const row = db.prepare("SELECT content_json FROM context_records WHERE source='hyperliquid:testnet:preflight' ORDER BY rowid DESC LIMIT 1").get();
+      return row && json_object.parse(JSON.parse(z.string().parse(row.content_json))).facts;
+    },
+    register_place_for_tests(item_ref: string, mutate: (facts: Record<string, unknown>) => void) {
+      using isolated = new DatabaseSync(app.db);
+      const now = Math.max(Date.now(), z.int().parse(job(item_ref)?.available_at));
+      const clock = t.mock.method(Date, "now", () => now);
+      isolated.exec("BEGIN IMMEDIATE");
+      try {
+        const facts: Record<string, unknown> = { scope: { account_id: account_ref, external_account_id: account_address,
+          exchange: "hyperliquid", network: "testnet" }, asset: { network: "testnet", dex: "", coin: "BTC", index: 0, szDecimals: 4 },
+          observed_at: now, account_at: now, book_at: now, available: "1000", position: "0", bid: "50", ask: "51", mark: "50",
+          open_orders: 0, signer_address, signer_valid_until: now + 60_000 };
+        mutate(facts);
+        const result = testnet_execution_operations.start_testnet_submission.run(isolated, { grant, item_ref, facts });
+        if (!result) {
+          assert.equal(isolated.prepare("SELECT count(*) n FROM signer_nonces").get()?.n, 0);
+          assert.equal(isolated.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+        }
+        return result;
+      } finally { isolated.exec("ROLLBACK"); clock.mock.restore(); }
+    },
     get_next_for_tests(now: number) {
       const clock = t.mock.method(Date, "now", () => now);
       try { return testnet_execution_operations.get_next_testnet_submission.run(db, grant); }
@@ -422,6 +447,78 @@ test("Testnet rejects rollback, expired cancel evidence, and a different account
   assert.equal(f.writes.length, 1);
   assert.equal(f.attempts().length, 1);
   assert.equal(f.nonce(), nonce);
+});
+
+function unified_info_for_tests() {
+  return { userAbstraction: "unifiedAccount", clearinghouseState: { time: Date.now(), withdrawable: "0", assetPositions: [] },
+    spotClearinghouseState: { balances: [{ coin: "USDC", token: 0, total: "70", hold: "10" }], tokenToAvailableAfterMaintenance: [[0, "55"]] },
+    activeAssetData: { user: account_address, coin: "BTC", availableToTrade: ["53", "51"], maxTradeSzs: ["1", "1"], markPx: "50" } };
+}
+
+for (const mode of [null, "portfolioMargin", "newMode"]) test(`Testnet mode ${mode} consumes zero nonce, Attempt and sends`, { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { place_first: false, info: { userAbstraction: mode } });
+  const proposal = await f.place();
+  const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.did_delay(ref) || f.writes.length > 0);
+  assert.deepEqual(f.writes, []);
+  assert.deepEqual(f.attempts(), []);
+  assert.equal(f.nonce(), undefined);
+});
+
+test("Testnet unified collateral exactly covers the approved notional and persists its basis", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { place_first: false, info: unified_info_for_tests() });
+  const proposal = await f.place();
+  const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.did_delay(ref) || f.writes.length > 0);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.attempts().length, 1);
+  assert.ok(f.nonce());
+  const facts = z.object({ available: z.literal("51"), collateral: z.object({ mode: z.literal("unifiedAccount"),
+    spot: z.object({ text: z.string() }), active: z.object({ text: z.string() }) }) }).parse(f.saved_facts_for_tests());
+  assert.deepEqual(JSON.parse(facts.collateral.active.text), unified_info_for_tests().activeAssetData);
+});
+
+test("Testnet registration rechecks collateral against the approved increase before allocating a nonce", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { place_first: false, info: { openOrders: [{ coin: "BTC" }] } });
+  const proposal = await f.place();
+  const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.did_delay(ref));
+  await f.stop();
+  const next = f.get_next_for_tests(z.int().parse(f.job(ref)?.available_at));
+  assert.equal(f.register_place_for_tests(ref, () => {}), undefined, "legacy facts without mode evidence cannot authorize an increase");
+  assert.equal(json_object.parse(next).position_effect, "increase");
+  const info = unified_info_for_tests();
+  const run = (change: (facts: Record<string, unknown>, evidence: Record<string, unknown>) => void) => f.register_place_for_tests(ref, facts => {
+    const at = z.int().parse(facts.observed_at);
+    const evidence: Record<string, unknown> = { origin: "https://api.hyperliquid-testnet.xyz", user: account_address, coin: "BTC", dex: "",
+      observed_at: at, mode: "unifiedAccount", withdrawable: "0", spot: { observed_at: at, text: JSON.stringify(info.spotClearinghouseState) },
+      active: { observed_at: at, text: JSON.stringify(info.activeAssetData) } };
+    facts.available = "51";
+    facts.collateral = evidence;
+    change(facts, evidence);
+  });
+  assert.equal(run(() => {})?.kind, "dispatch", "equal collateral and quantity are sufficient");
+  const invalid: [string, (facts: Record<string, unknown>, evidence: Record<string, unknown>) => void][] = [
+    ["missing active", (_f, e) => { delete e.active; }],
+    ["unknown mode", (_f, e) => { e.mode = "portfolioMargin"; }],
+    ["wrong origin", (_f, e) => { e.origin = "https://api.hyperliquid.xyz"; }],
+    ["wrong user", (_f, e) => { e.user = signer_address; }],
+    ["different read round", (_f, e) => { e.observed_at = Number(e.observed_at) - 1; }],
+    ["stale facts", (f, e) => { f.observed_at = Number(f.observed_at) - 10_001; e.observed_at = f.observed_at; }],
+    ["future active read", (_f, e) => { e.active = { observed_at: Date.now() + 60_000, text: JSON.stringify(info.activeAssetData) }; }],
+    ["inflated summary", (f) => { f.available = "1000"; }],
+    ["too small quantity", (_f, e) => { e.active = { observed_at: e.observed_at,
+      text: JSON.stringify({ ...info.activeAssetData, maxTradeSzs: ["0.999999999999999999", "1"] }) }; }],
+    ["too small notional", (f, e) => { f.available = "50.999999999999999999"; e.active = { observed_at: e.observed_at,
+      text: JSON.stringify({ ...info.activeAssetData, availableToTrade: ["53", f.available] }) }; }],
+  ];
+  for (const [label, change] of invalid) assert.equal(run(change), undefined, label);
+  assert.deepEqual(f.writes, []);
+  assert.deepEqual(f.attempts(), []);
+  assert.equal(f.nonce(), undefined);
 });
 
 const protection = (purpose: string, trigger_price: string, limit_price: string) => ({

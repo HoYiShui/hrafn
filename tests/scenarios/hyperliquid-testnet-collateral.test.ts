@@ -1,0 +1,164 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { test, type TestContext } from "node:test";
+import { z } from "zod";
+import { account_scope } from "../../src/adapters/exchanges/hyperliquid/scope.js";
+import { read_testnet_fills, read_testnet_order, read_testnet_snapshot, testnet_origin } from "../../src/adapters/exchanges/hyperliquid/testnet-info.js";
+
+const user = `0x${"a".repeat(40)}`;
+const signer = `0x${"b".repeat(40)}`;
+const scope = account_scope.parse({ account_id: randomUUID(), external_account_id: user, exchange: "hyperliquid", network: "testnet" });
+const now = 1_800_000_000_000;
+const spot_for_tests = () => ({ balances: [{ coin: "USDC", token: 0, total: "100", hold: "10" }],
+  tokenToAvailableAfterMaintenance: [[0, "80"]] });
+const active_for_tests = () => ({ user, coin: "BTC", leverage: { type: "cross", value: 1 },
+  availableToTrade: ["70", "60"], maxTradeSzs: ["1.4", "1.2"], markPx: "50" });
+
+function create_reader_for_tests(t: TestContext, overrides: Record<string, unknown> = {}) {
+  t.mock.method(Date, "now", () => now);
+  const queries: Record<string, unknown>[] = [];
+  const bodies: Record<string, unknown> = {
+    userAbstraction: "unifiedAccount",
+    metaAndAssetCtxs: [{ universe: [{ name: "BTC", szDecimals: 4 }] }, [{ markPx: "50" }]],
+    clearinghouseState: { time: now, withdrawable: "0", assetPositions: [] },
+    l2Book: { time: now, coin: "BTC", levels: [[{ px: "50", sz: "1" }], [{ px: "51", sz: "1" }]] },
+    openOrders: [], extraAgents: [{ address: signer, validUntil: now + 60_000 }],
+    spotClearinghouseState: spot_for_tests(), activeAssetData: active_for_tests(), ...overrides,
+  };
+  let origin = testnet_origin;
+  let fail: ((type: string, init: RequestInit) => void | Promise<void>) | undefined;
+  t.mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
+    assert.equal(input, `${testnet_origin}/info`);
+    assert.equal(init.redirect, "error");
+    const query = z.record(z.string(), z.unknown()).parse(JSON.parse(String(init.body)));
+    const type = z.string().parse(query.type);
+    queries.push(query);
+    if (!["metaAndAssetCtxs", "l2Book"].includes(type)) assert.equal(query.user, user);
+    if (type === "activeAssetData") assert.equal(query.coin, "BTC");
+    if (["metaAndAssetCtxs", "clearinghouseState", "openOrders"].includes(type)) assert.equal(query.dex, "");
+    await fail?.(type, init);
+    const response = new Response(JSON.stringify(bodies[type] ?? null), { status: 200 });
+    Object.defineProperty(response, "url", { value: `${origin}/info` });
+    return response;
+  });
+  return { bodies, queries, read: () => read_testnet_snapshot(scope, "BTC", signer, new AbortController().signal),
+    set_origin(value: string) { origin = value; },
+    set_failure(value: typeof fail) { fail = value; } };
+}
+
+test("Testnet unified collateral uses all four conservative bounds despite zero withdrawable", async t => {
+  const f = create_reader_for_tests(t);
+  const facts = await f.read();
+  assert.equal(facts.available, "60");
+  const evidence = z.object({ collateral: z.object({ mode: z.literal("unifiedAccount"), origin: z.literal(testnet_origin),
+    user: z.literal(user), coin: z.literal("BTC"), observed_at: z.literal(now),
+    spot: z.object({ text: z.string(), observed_at: z.literal(now) }),
+    active: z.object({ text: z.string(), observed_at: z.literal(now) }) }) }).parse(facts).collateral;
+  assert.deepEqual(JSON.parse(evidence.spot.text), spot_for_tests());
+  assert.deepEqual(JSON.parse(evidence.active.text), active_for_tests());
+  assert.equal("time" in JSON.parse(evidence.spot.text), false, "do not invent exchange timestamps");
+  assert.equal(f.queries.filter(q => q.type === "userAbstraction").length, 1);
+  f.bodies.userAbstraction = "portfolioMargin";
+  await assert.rejects(f.read(), "a later round must not reuse collateral or infer a mode from zero");
+});
+
+for (const [label, patch, expected] of [
+  ["free USDC", { spotClearinghouseState: { ...spot_for_tests(), balances: [{ coin: "USDC", token: 0, total: "100", hold: "99" }] } }, "1"],
+  ["maintenance tuple selected by token", { spotClearinghouseState: { ...spot_for_tests(), tokenToAvailableAfterMaintenance: [[9, "9000"], [0, "2"]] } }, "2"],
+  ["buy", { activeAssetData: { ...active_for_tests(), availableToTrade: ["3", "60"] } }, "3"],
+  ["sell", { activeAssetData: { ...active_for_tests(), availableToTrade: ["70", "4"] } }, "4"],
+  ["exact subtraction", { spotClearinghouseState: { ...spot_for_tests(), balances: [{ coin: "USDC", token: 0,
+    total: "9007199254740993.000000000000000001", hold: "9007199254740993" }] } }, "0.000000000000000001"],
+] as const) test(`Testnet collateral minimum: ${label}`, async t => {
+  const f = create_reader_for_tests(t, patch);
+  assert.equal((await f.read()).available, expected);
+});
+
+for (const mode of [null, "portfolioMargin", "unknown", {}, false]) {
+  test(`Testnet refuses unsupported or missing abstraction ${JSON.stringify(mode)}`, async t => {
+    const f = create_reader_for_tests(t, { userAbstraction: mode,
+      clearinghouseState: { time: now, withdrawable: "1000", assetPositions: [] } });
+    await assert.rejects(f.read());
+  });
+}
+
+for (const mode of ["default", "dexAbstraction"]) test(`Testnet explicitly traditional ${mode} uses withdrawable only`, async t => {
+  const f = create_reader_for_tests(t, { userAbstraction: mode,
+    clearinghouseState: { time: now, withdrawable: "17.5", assetPositions: [] } });
+  assert.equal((await f.read()).available, "17.5");
+  assert.equal(f.queries.some(q => ["spotClearinghouseState", "activeAssetData"].includes(String(q.type))), false);
+});
+
+const invalid: [string, Record<string, unknown>][] = [
+  ["missing spot", { spotClearinghouseState: null }],
+  ["missing maintenance", { spotClearinghouseState: { balances: spot_for_tests().balances } }],
+  ["duplicate token", { spotClearinghouseState: { ...spot_for_tests(), tokenToAvailableAfterMaintenance: [[0, "80"], [0, "90"]] } }],
+  ["missing token zero", { spotClearinghouseState: { ...spot_for_tests(), tokenToAvailableAfterMaintenance: [[1, "80"]] } }],
+  ["wrong token", { spotClearinghouseState: { ...spot_for_tests(), balances: [{ coin: "USDC", token: 1, total: "100", hold: "0" }] } }],
+  ["wrong coin", { spotClearinghouseState: { ...spot_for_tests(), balances: [{ coin: "OTHER", token: 0, total: "100", hold: "0" }] } }],
+  ["duplicate USDC", { spotClearinghouseState: { ...spot_for_tests(), balances: [...spot_for_tests().balances, ...spot_for_tests().balances] } }],
+  ["hold exceeds total", { spotClearinghouseState: { ...spot_for_tests(), balances: [{ coin: "USDC", token: 0, total: "10", hold: "11" }] } }],
+  ["negative maintenance", { spotClearinghouseState: { ...spot_for_tests(), tokenToAvailableAfterMaintenance: [[0, "-1"]] } }],
+  ["wrong user", { activeAssetData: { ...active_for_tests(), user: signer } }],
+  ["wrong active coin", { activeAssetData: { ...active_for_tests(), coin: "ETH" } }],
+  ["missing active data", { activeAssetData: null }],
+  ["one sided", { activeAssetData: { ...active_for_tests(), availableToTrade: ["70"] } }],
+  ["numeric money", { activeAssetData: { ...active_for_tests(), availableToTrade: [70, 60] } }],
+  ["negative capacity", { activeAssetData: { ...active_for_tests(), availableToTrade: ["-1", "60"] } }],
+  ["negative max size", { activeAssetData: { ...active_for_tests(), maxTradeSzs: ["-1", "1"] } }],
+  ["stale spot time", { spotClearinghouseState: { ...spot_for_tests(), time: now - 10_001 } }],
+  ["future active time", { activeAssetData: { ...active_for_tests(), time: now + 1 } }],
+];
+for (const [label, overrides] of invalid) test(`Testnet rejects ${label}`, async t => {
+  const f = create_reader_for_tests(t, overrides);
+  await assert.rejects(f.read());
+});
+
+test("Testnet preflight rejects a response from another origin", async t => {
+  const f = create_reader_for_tests(t);
+  f.set_origin("https://api.hyperliquid.xyz");
+  await assert.rejects(f.read());
+});
+
+test("Testnet preflight retries a reset once and serializes reads", async t => {
+  const f = create_reader_for_tests(t);
+  let reset = false;
+  let in_flight = 0;
+  f.set_failure(async type => {
+    assert.equal(in_flight++, 0, "preflight reads must not fan out");
+    await Promise.resolve();
+    in_flight--;
+    if (type === "activeAssetData" && !reset) {
+      reset = true;
+      throw new TypeError("fetch failed", { cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }) });
+    }
+  });
+  assert.equal((await f.read()).available, "60");
+  assert.equal(f.queries.filter(q => q.type === "activeAssetData").length, 2);
+});
+
+test("Testnet preflight bounds reset retries and never retries non-reset errors", async t => {
+  const f = create_reader_for_tests(t);
+  for (const code of ["ECONNRESET", "ENOTFOUND", "ETIMEDOUT"]) {
+    f.queries.length = 0;
+    f.set_failure(() => { throw Object.assign(new Error("synthetic transport"), { code }); });
+    await assert.rejects(f.read());
+    assert.equal(f.queries.length, code === "ECONNRESET" ? 2 : 1);
+  }
+});
+
+test("Testnet aborted preflight does not retry a reset", async t => {
+  const f = create_reader_for_tests(t);
+  const controller = new AbortController();
+  f.set_failure(() => { controller.abort(); throw Object.assign(new Error("reset"), { code: "ECONNRESET" }); });
+  await assert.rejects(read_testnet_snapshot(scope, "BTC", signer, controller.signal));
+  assert.equal(f.queries.length, 1);
+});
+
+test("Testnet order and fill reconciliation reads keep single request behavior", async t => {
+  const f = create_reader_for_tests(t);
+  f.set_failure(() => { throw Object.assign(new Error("reset"), { code: "ECONNRESET" }); });
+  await assert.rejects(read_testnet_order(scope, "BTC", { kind: "oid", value: "1" }, new AbortController().signal));
+  await assert.rejects(read_testnet_fills(scope, "BTC", { start_ms: now - 10, end_ms: now }, new AbortController().signal));
+  assert.equal(f.queries.length, 2);
+});
