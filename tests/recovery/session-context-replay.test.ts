@@ -4,8 +4,8 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
-import { build_session_context, get_readable_record, is_model_session_context_current, is_session_context_result_current,
-  read_session_history } from "../../src/context/conversation.js";
+import { build_session_context, get_readable_record, get_session_basis, is_model_session_context_current,
+  is_session_context_result_current, read_session_history } from "../../src/context/conversation.js";
 import { parse_session_reply } from "../../src/contracts/conversation.js";
 import { run_transaction } from "../../src/store/db-connection.js";
 import { database_operations } from "../../src/store/db-operations.js";
@@ -207,6 +207,22 @@ test("Session replay rejects a resumed legacy request and a queued reply with ne
   });
   assert.equal(current(later, later_context), true);
   assert.equal(current(later, nested), false, "the older reply must use its own input's cutoff");
+});
+
+test("Session basis finds the latest readable evidence after 1024 unreadable candidates", t => {
+  const app = setup_for_tests(t);
+  app.record(alice);
+  const latest = app.record(alice);
+  const own = app.send(alice);
+  const other = app.send(bob);
+  const later = app.send(bob);
+  const insert = app.db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
+    VALUES (?,'evidence',?,'{}','user',1,?,1,?)`);
+  const origin = JSON.stringify({ input_ref: later });
+  for (let i = 0; i < 1024; i++) insert.run(randomUUID(), app.session_ref, origin, 0);
+
+  assert.deepEqual({ ...get_session_basis(app.db, app.session_ref, own) }, { version_ref: null, evidence_ref: latest.record_ref });
+  assert.deepEqual({ ...get_session_basis(app.db, app.session_ref, other) }, { version_ref: null, evidence_ref: null });
 });
 
 test("Session keeps an explicit user's correction chain readable during regeneration and subsequent dialogue", t => {
