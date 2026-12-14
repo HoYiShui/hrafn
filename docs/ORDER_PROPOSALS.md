@@ -28,7 +28,7 @@ first=$(order10 session "$sid" --view "$view" | jq -ce '
   printf '%s\n' "$first" | order10 session "$sid" --request-id "demo-first-$view"
 ```
 
-读取对应 `GET /v1/sessions/<session_ref>/views/<view_ref>`。提交对应 `POST /v1/sessions/<session_ref>`，使用 `Idempotency-Key`。确认正文使用以下结构。`.approve.args.item_refs` 是原展示的全清单。`actionable_item_refs` 记录发布时可批准的成员，`items` 给出当前状态。提交前按原序号填写用户明确选择的子集。示例只批准原第 1 项，在其不可选时停止。若升级前的展示缺少 `actionable_item_refs`，先核对原文和当前状态。订单确认事务还会重新检查身份、绑定、版本、比例和撤单依据。
+读取对应 `GET /v1/sessions/<session_ref>/views/<view_ref>`。提交对应 `POST /v1/sessions/<session_ref>`，使用 `Idempotency-Key`。确认正文使用以下结构。HTTP 展示读回的 `actionable_item_refs` 和 `approve.args.item_refs` 反映当前能批准的成员，`items` 按封存顺序列出完整成员及当前状态，`text` 保留封存原文及序号。提交前按原序号填写用户明确选择的子集。示例只批准原第 1 项，在其不可选时停止。订单确认事务会重新检查身份、前序文本、展示版本、执行模式、账户绑定、比例与撤单依据，以及已被更正的封存模拟账户观测。模型上下文中的证据更正后，已授权用户仍可通过 HTTP 明确批准独立订单依据仍有效的当前展示。
 
 ```json
 {"kind":"record_order_confirmation","args":{"view_ref":"<view_ref>","item_refs":["<item_ref>"],"decision":"approve"}}

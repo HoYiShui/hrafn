@@ -298,6 +298,20 @@ export function get_approved_testnet_item(db: DatabaseSync, item_ref: string, gr
   return { session_ref, scope_ref, job_ref, view_ref, decision_ref, item };
 }
 
+function has_superseded_order_observation(db: DatabaseSync, input: OrderContext,
+  view: { simulation: boolean; sealed_at: number }, item: { intent: OrderIntentFields; basis: OrderBasis }) {
+  const { intent, basis } = item;
+  if (!view.simulation || intent.action !== "place" || basis.account_observation === null) return false;
+  let observation_ref = basis.account_observation?.record_ref;
+  if (observation_ref === undefined) {
+    const original = get_execution_observation(db, {
+      account_ref: intent.account_ref, session_ref: input.session_ref, binding_ref: intent.binding_ref, generation: basis.generation,
+    }, { kind: "legacy", at: view.sealed_at });
+    if (original.kind === "observation") observation_ref = original.source.record_ref;
+  }
+  return observation_ref !== undefined && !!db.prepare("SELECT 1 FROM context_records WHERE supersedes_id=?").get(observation_ref);
+}
+
 function get_order_items(db: DatabaseSync, input: Pick<SessionInput, "session_ref">, view_ref: string) {
   const view = get_proposal_view(db, input.session_ref, view_ref);
   if (!view || !view.items.every(item => item.kind === "order")) return null;
@@ -319,7 +333,7 @@ export function list_current_order_choices(db: DatabaseSync, input: OrderContext
   return view.items.flatMap((item, index) => item.approval_decision_id === null
     && (item.status === "proposed" || item.status === "deferred")
     && view.actionable_item_refs?.includes(item.item_ref) !== false && has_current_order_basis(db, input, item)
-    ? [index + 1] : []);
+    && !has_superseded_order_observation(db, input, view, item) ? [index + 1] : []);
 }
 
 export function read_http_proposal_view(db: DatabaseSync, args: {
@@ -358,9 +372,11 @@ function get_retained_order_availability(db: DatabaseSync, input: SessionInput, 
     case "failed": return { kind: "inactive", status: "执行失败" };
     case "deferred":
       if (item.approval_decision_id !== null) return { kind: "inactive", status: "已暂缓，原批准已取消，不可再次批准" };
-      if (!has_current_order_basis(db, input, item)) return { kind: "inactive", status: "已暂缓，原依据已变化" };
+      if (!has_current_order_basis(db, input, item) || has_superseded_order_observation(db, input, view, item)) {
+        return { kind: "inactive", status: "已暂缓，原依据已变化" };
+      }
       return { kind: "actionable", status: "已暂缓" };
-    case "proposed": return has_current_order_basis(db, input, item)
+    case "proposed": return has_current_order_basis(db, input, item) && !has_superseded_order_observation(db, input, view, item)
       ? { kind: "actionable" } : { kind: "inactive", status: "原依据已变化" };
     default: return { kind: "inactive", status: "当前不可确认" };
   }
@@ -449,7 +465,7 @@ export function record_order_confirmation(db: DatabaseSync, input: SessionInput,
       || (decision === "approve" ? item.approval_decision_id !== null : has_started_submission(db, item.item_ref)))
       ? refuse_session_command("already_decided", "所选项已处理或已进入发送流程，请重新选择。") : undefined)
     ?? (decision === "approve" && items.some(item => !has_current_order_basis(db, input, item)
-      || view.actionable_item_refs?.includes(item.item_ref) === false)
+      || view.actionable_item_refs?.includes(item.item_ref) === false || has_superseded_order_observation(db, input, view, item))
       ? refuse_session_command("binding_or_basis_changed", "账户授权、绑定代次、版本或计算依据已变化。") : undefined);
   const state = decision === "approve" ? "approved" : decision === "reject" ? "rejected" : "deferred";
   const approved = view.simulation ? "已批准所选项，等待账户核验和模拟提交。受理及成交以核对结果为准。"
