@@ -82,7 +82,8 @@ class TestnetEvidenceConflict extends Error {
   constructor(readonly order?: ObservedOrder) { super(); }
 }
 class TestnetProtectionQuantityConflict extends TestnetEvidenceConflict {
-  constructor(order: ObservedOrder | undefined, readonly parent_limit: string, readonly child_quantity: string) { super(order); }
+  constructor(order: ObservedOrder | undefined, readonly quantities: { child_quantity: string } &
+    ({ parent_limit: string } | { child_limit: string })) { super(order); }
 }
 
 function list_testnet_observed_orders(db: DatabaseSync, row: Row, request: TestnetRequest) {
@@ -283,11 +284,13 @@ function list_testnet_order_history_by_oid(db: DatabaseSync, row: Row) {
   return histories;
 }
 
-function get_testnet_fill_gap_at(order: ObservedOrder, snapshots: readonly CumulativeSnapshot[], fills: readonly Execution[]) {
+function get_testnet_fill_history_bounds(order: ObservedOrder, snapshots: readonly CumulativeSnapshot[], fills: readonly Execution[],
+  execution_quantity: InstanceType<typeof TestnetDecimal>) {
   let first_gap_at: number | undefined;
   let previous_snapshot_at: number | undefined;
-  let total = new TestnetDecimal(0);
-  let strictly_before = total;
+  let through_snapshot = new TestnetDecimal(0);
+  let strictly_before = through_snapshot;
+  let quantity_lower_bound = TestnetDecimal.max(execution_quantity, order.filled_quantity ?? "0");
   let index = 0;
   let fill = fills[index];
   for (const { cloid, exchange_updated_at, quantity } of snapshots) {
@@ -295,20 +298,23 @@ function get_testnet_fill_gap_at(order: ObservedOrder, snapshots: readonly Cumul
     // A fill at the snapshot timestamp can close a gap without creating an excess conflict.
     if (exchange_updated_at !== previous_snapshot_at) {
       while (fill && fill.executed_at < exchange_updated_at) {
-        total = total.plus(fill.quantity);
+        through_snapshot = through_snapshot.plus(fill.quantity);
         fill = fills[++index];
       }
-      strictly_before = total;
+      strictly_before = through_snapshot;
       while (fill && fill.executed_at === exchange_updated_at) {
-        total = total.plus(fill.quantity);
+        through_snapshot = through_snapshot.plus(fill.quantity);
         fill = fills[++index];
       }
       previous_snapshot_at = exchange_updated_at;
     }
     if (strictly_before.gt(quantity)) throw new TestnetEvidenceConflict(order);
-    if (total.lt(quantity)) first_gap_at ??= exchange_updated_at;
+    if (through_snapshot.lt(quantity)) first_gap_at ??= exchange_updated_at;
+    // The earlier snapshot and strictly later executions prove disjoint quantities.
+    const after_snapshot = execution_quantity.minus(through_snapshot);
+    quantity_lower_bound = TestnetDecimal.max(quantity_lower_bound, after_snapshot.plus(quantity));
   }
-  return first_gap_at;
+  return { first_gap_at, quantity_lower_bound };
 }
 
 function get_testnet_protection_fill_support(executions: Execution[], new_ids: ReadonlySet<string>, parent_fills: readonly Execution[]) {
@@ -394,8 +400,8 @@ function get_testnet_fill_evidence(db: DatabaseSync, row: Row, order: ObservedOr
     throw new TestnetEvidenceConflict(order);
   }
   executions.sort((a, b) => a.executed_at - b.executed_at);
-  const first_gap_at = history?.snapshots.length ? get_testnet_fill_gap_at(order, history.snapshots, executions) : undefined;
-  return { total, first_gap_at, new_fills, executions };
+  const bounds = get_testnet_fill_history_bounds(order, history?.snapshots ?? [], executions, total);
+  return { total, ...bounds, new_fills, executions };
 }
 
 function record_testnet_fill(db: DatabaseSync, row: Row, order: ObservedOrder, fill: FillFact, observed_at: number, now: number) {
@@ -419,8 +425,7 @@ function record_testnet_fill_conflict(db: DatabaseSync, row: Row, evidence: read
     WHERE r.session_id=? AND r.kind='observation' AND r.source='hyperliquid:testnet:fill_conflict' AND r.scope_json->>'attempt_ref'=?`)
     .all(row.account_ref, JSON.stringify(fill_ids), row.session_ref, row.attempt_ref).map(record => record.fact));
   const fills = evidence.filter(({ fact }) => !recorded.has(JSON.stringify(fact)));
-  const quantity_conflict = error instanceof TestnetProtectionQuantityConflict
-    ? { parent_limit: error.parent_limit, child_quantity: error.child_quantity } : undefined;
+  const quantity_conflict = error instanceof TestnetProtectionQuantityConflict ? error.quantities : undefined;
   if (fills.length === 0 && !quantity_conflict) return;
   const order_evidence = order && { exchange_order_id: order.exchange_order_id, native_status: order.native_status,
     exchange_updated_at: order.exchange_updated_at, snapshot_filled_quantity: order.snapshot_filled_quantity };
@@ -509,17 +514,26 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
   const matched_child_oids = new Set(child_orders.flatMap(({ order }) => order ? [order.exchange_order_id] : []));
   const unlinked_child_fills = fills.filter(({ fact }) => child_oid_set.has(fact.exchange_order_id) && !matched_child_oids.has(fact.exchange_order_id));
   if (request.operation_key === "place" && has_protection) {
+    const submitted_quantity = request.orders[0]?.quantity ?? "0";
     const terminal_quantity = parent && terminal_order.has(parent.status) ? parent.snapshot_filled_quantity : null;
-    // A confirmed cumulative snapshot sets a lower bound even while its executions are missing.
-    const known_child_quantity = child_orders.reduce((total, { order, checked }) =>
-      total.plus(TestnetDecimal.max(order?.filled_quantity ?? "0", checked?.total ?? "0")),
-    get_testnet_execution_quantity(unlinked_child_fills.map(({ fact }) => fact)));
-    const limit = terminal_quantity ?? request.orders[0]?.quantity ?? "0";
-    if (known_child_quantity.gt(limit)) throw new TestnetProtectionQuantityConflict(parent, limit, known_child_quantity.toFixed());
+    const limit = TestnetDecimal.min(submitted_quantity, terminal_quantity ?? submitted_quantity);
+    const known_child_quantity = child_orders.reduce((total, { checked }) => total.plus(checked?.quantity_lower_bound ?? "0"),
+      get_testnet_execution_quantity(unlinked_child_fills.map(({ fact }) => fact)));
+    if (known_child_quantity.gt(limit)) {
+      throw new TestnetProtectionQuantityConflict(parent, { parent_limit: limit.toFixed(), child_quantity: known_child_quantity.toFixed() });
+    }
+    for (const { identity, order, checked } of child_orders) {
+      if (checked?.quantity_lower_bound.gt(identity.quantity)) {
+        throw new TestnetProtectionQuantityConflict(order,
+          { child_limit: identity.quantity, child_quantity: checked.quantity_lower_bound.toFixed() });
+      }
+    }
   }
+  const unverified_child_times = new Set<number>();
   for (const { fact } of unlinked_child_fills) {
     child_fills.push(fact);
     new_child_ids.add(fact.exchange_fill_id);
+    unverified_child_times.add(fact.executed_at);
   }
   const support = get_testnet_protection_fill_support(child_fills, new_child_ids, parent_fills);
   const covered_through = coverage?.complete ? coverage.through : undefined;
@@ -543,7 +557,8 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
     const deferred_ids = new Set<string>();
     for (const entry of checked.new_fills) {
       const { fact } = entry;
-      if (role !== "parent" && !support.verified_new_ids.has(fact.exchange_fill_id)) {
+      // An OID mapping identifies the batch to hold. Each leg still needs a verified order.
+      if (role !== "parent" && (unverified_child_times.has(fact.executed_at) || !support.verified_new_ids.has(fact.exchange_fill_id))) {
         pending_fills.push(entry);
         deferred_ids.add(fact.exchange_fill_id);
         continue;
@@ -553,7 +568,8 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
     const deferred = deferred_ids.size > 0;
     const verified = deferred ? checked.executions.filter(fill => !deferred_ids.has(fill.exchange_fill_id)) : checked.executions;
     const total = deferred ? get_testnet_execution_quantity(verified) : checked.total;
-    const gap_at = deferred && history?.snapshots.length ? get_testnet_fill_gap_at(order, history.snapshots, verified) : checked.first_gap_at;
+    const gap_at = deferred && history?.snapshots.length
+      ? get_testnet_fill_history_bounds(order, history.snapshots, verified, total).first_gap_at : checked.first_gap_at;
     if (gap_at !== undefined) first_gap_at = Math.min(first_gap_at, gap_at);
     const status_covered = order.exchange_updated_at <= (covered_through ?? -1);
     // Testnet cancelled snapshots lack an independently verified final cumulative quantity.
@@ -573,6 +589,7 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
       (child_oid_set.has(entry.fact.exchange_order_id) ? pending_fills : unowned_fills).push(entry);
     }
   }
+  for (const { fact } of pending_fills) first_gap_at = Math.min(first_gap_at, fact.executed_at);
   const pending_fills_truncated = unowned_fills.length > max_pending_fills;
   const retained_unowned_fills = unowned_fills.slice(0, max_pending_fills);
   const available_pending_slots = max_pending_fills - retained_unowned_fills.length;
