@@ -9,12 +9,13 @@ import { format_close_time_utc, get_closed_candle_check, market_observation } fr
 
 const delivered_brief = z.object({ input_ref: z.uuid(), target_json: z.string(), remote_id: telegram_message_id,
   payload_json: z.string(), request_json: z.string(), run_ref: z.uuid(), boundary_sequence: z.int(), terminal_order: z.int(),
-  claim_generation: z.int().positive() });
+  terminal_model_call_ref: z.uuid(), claim_generation: z.int().positive() });
 const observation = market_observation.extend({ slot_ms: instant });
 const candle_entry = z.object({ query: z.object({ kind: z.literal("candle_close") }), disposition: z.string().optional() });
 const watch_basis = z.array(source_version).max(16);
-const read_receipt = z.object({ tool_name: z.enum(["build_session_context", "get_proposal_view"]), tool_use_id: z.string(),
-  args_json: z.string(), result_json: z.string() });
+const read_receipt = z.object({ tool_name: z.enum(["build_session_context", "get_proposal_view", "record_input_processing"]),
+  model_call_ref: z.uuid(), tool_use_id: z.string(), args_json: z.string(), status: z.enum(["succeeded", "failed"]),
+  content: z.string() });
 const proposal_read = z.looseObject({ view_ref: z.uuid(), current: z.boolean(),
   items: z.array(z.looseObject({ status: z.string(), execution: z.unknown().optional() })) });
 export type WatchReadReceipt = z.infer<typeof read_receipt>;
@@ -49,7 +50,7 @@ function prepare_delivered_watch_brief(db: DatabaseSync) {
       AND a.payload_json->'$.target'=ts.route_json
     ORDER BY m.finished_at DESC,m.rowid DESC LIMIT 1
   ) SELECT e.id input_ref,e.payload_json,e.target_json,e.remote_id,m.request_json,r.id run_ref,
-      r.claim_generation,c.sequence boundary_sequence,t.rowid terminal_order
+      r.claim_generation,c.sequence boundary_sequence,t.rowid terminal_order,m.id terminal_model_call_ref
     FROM latest e JOIN agent_runs r ON r.id=e.run_id AND r.scope_id=e.scope_id
     JOIN tool_calls t ON t.id=e.processing_json->>'tool_call_ref' AND t.input_id=e.id
       AND t.tool_name='record_input_processing' AND t.status='succeeded' AND t.canonical_call_id IS NULL
@@ -75,23 +76,30 @@ function get_sealed_proposal_content(value: unknown) {
 }
 
 function list_readable_watch_receipts(db: DatabaseSync, session: string, brief: z.infer<typeof delivered_brief>) {
-  const rows = db.prepare(`SELECT dep.tool_name,dep.args_json,dep.result_json,ref.value->>'tool_use_id' tool_use_id
+  // Only earlier tool batches can contribute results to the terminal model request.
+  // Core does not replay a synthetic completion generated from a text-only reply.
+  const rows = db.prepare(`SELECT dep.tool_name,dep.args_json,dep.status,m.id model_call_ref,
+      CASE dep.status WHEN 'succeeded' THEN dep.result_json WHEN 'failed' THEN dep.error_json END content,
+      ref.value->>'tool_use_id' tool_use_id
     FROM tool_calls dep
-    LEFT JOIN agent_steps s ON s.id=dep.step_id AND s.run_id=:run AND s.kind='model'
+    LEFT JOIN agent_steps s ON s.id=dep.step_id AND s.run_id=:run AND s.kind='model' AND s.status='succeeded'
     LEFT JOIN model_calls m ON m.id=dep.model_call_id AND m.step_id=s.id AND m.status='succeeded' AND m.provider='anthropic'
-    LEFT JOIN checkpoints c ON c.id=m.input_checkpoint_id AND c.run_id=s.run_id AND c.sequence<=:boundary
+    LEFT JOIN checkpoints c ON c.id=m.input_checkpoint_id AND c.run_id=s.run_id AND c.sequence<:boundary
       AND c.state_json->>'kind'='run_input' AND c.state_json->>'active_input_ref'=dep.input_id
     LEFT JOIN json_each(s.tool_call_refs_json) ref ON c.id IS NOT NULL AND ref.value->>'tool_call_ref'=dep.id
       AND ref.value->>'tool_name'=dep.tool_name AND ref.value->>'args_json'=dep.args_json
       AND dep.host_call_id=dep.id AND dep.canonical_call_id IS NULL AND dep.claim_generation<=:generation AND dep.rowid<:terminal
-    WHERE dep.input_id=:input AND dep.status='succeeded' AND dep.tool_name IN ('build_session_context','get_proposal_view')`)
-    .all({ run: brief.run_ref, boundary: brief.boundary_sequence, generation: brief.claim_generation,
-      input: brief.input_ref, terminal: brief.terminal_order });
+    WHERE dep.input_id=:input AND dep.model_call_id<>:terminal_model AND dep.status IN ('succeeded','failed')
+      AND (dep.tool_name IN ('build_session_context','get_proposal_view') OR (dep.tool_name='record_input_processing'
+        AND dep.status='failed' AND m.response_json->>'$.stop_reason' IS NOT 'end_turn'
+        AND m.response_json->>'$.stop_reason' IS NOT 'stop_sequence'))
+    ORDER BY c.sequence,ref.key`).all({ run: brief.run_ref, boundary: brief.boundary_sequence, generation: brief.claim_generation,
+      input: brief.input_ref, terminal: brief.terminal_order, terminal_model: brief.terminal_model_call_ref });
   const reads = z.array(read_receipt).parse(rows);
   for (const read of reads) {
-    if (read.tool_name !== "get_proposal_view") continue;
+    if (read.status !== "succeeded" || read.tool_name !== "get_proposal_view") continue;
     const { view_ref } = z.strictObject({ view_ref: z.uuid() }).parse(JSON.parse(read.args_json));
-    const { context_json } = z.strictObject({ context_json: z.string() }).parse(JSON.parse(read.result_json));
+    const { context_json } = z.strictObject({ context_json: z.string() }).parse(JSON.parse(read.content));
     const saved = get_sealed_proposal_content(JSON.parse(context_json));
     const current = read_proposal_view(db, session, view_ref);
     // The recorded read pins mutable item status and execution details to the original turn.
@@ -151,6 +159,8 @@ export function create_delivered_watch_close_reader(db: DatabaseSync, session: s
   const recall_by_input = new Map<string, Recall | undefined>();
   return function get_delivered_watch_closes(active: string) {
     if (recall_by_input.has(active)) return recall_by_input.get(active);
+    // A dependency encountered again while validating this input cannot establish recall.
+    recall_by_input.set(active, undefined);
     let recall: Recall | undefined;
     try {
       find_brief ??= prepare_delivered_watch_brief(db);
