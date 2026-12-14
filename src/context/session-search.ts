@@ -133,12 +133,12 @@ function get_episode(db: DatabaseSync, { session_ref, input_ref }: QueryScope, g
 }
 
 const watch_cancellation_join = `LEFT JOIN tool_calls t ON t.id=w.registration_json->>'$.cancellation.tool_call_ref'
-  AND t.model_call_id=:model AND t.input_id=:input AND t.input_id=w.registration_json->>'$.ended_by'
+  AND t.model_call_id=:model AND t.input_id=:cancellation_input AND t.input_id=w.registration_json->>'$.ended_by'
   AND t.tool_name='cancel_watch' AND t.status='succeeded' AND t.canonical_call_id IS NULL
   AND w.status='cancelled' AND t.result_json->>'$.status'=w.status
   AND t.result_json->>'$.watch_ref'=w.id AND t.result_json->>'$.revision'=w.revision`;
 
-export function list_input_watch_registrations(db: DatabaseSync, session: string, active: string, batch?: WatchCancellationBatch) {
+export function list_input_watch_registrations(db: DatabaseSync, session: string, registration_input: string, batch?: WatchCancellationBatch) {
   // Project the committed effect for this input without reading the model request or its sibling results.
   const rows = db.prepare(`SELECT w.id watch_ref,r.result_json->>'$.revision' revision,r.result_json->>'$.registration' registration
     FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
@@ -149,9 +149,10 @@ export function list_input_watch_registrations(db: DatabaseSync, session: string
     JOIN watches w ON w.id=r.result_json->>'$.watch_ref' AND w.session_id=c.session_id
       AND w.kind='observation' AND w.registration_json->>'$.input_ref'=e.id
     ${watch_cancellation_join}
-    WHERE e.id=:input AND e.kind='user_message' AND c.session_id=:session AND ${applicable}
+    WHERE e.id=:registration_input AND e.kind='user_message' AND c.session_id=:session AND ${applicable}
       AND (w.status NOT IN ('cancelled','superseded') OR t.id IS NOT NULL)
-    ORDER BY cp.sequence DESC, r.rowid DESC`).all({ session, input: active, model: batch?.input_ref === active ? batch.model_call_ref : null });
+    ORDER BY cp.sequence DESC, r.rowid DESC`).all({ session, registration_input,
+      model: batch?.model_call_ref ?? null, cancellation_input: batch?.input_ref ?? null });
   return z.array(watch_registration_receipt).parse(rows);
 }
 
@@ -171,7 +172,7 @@ function list_watches(db: DatabaseSync, session: string, { limit = default_limit
   ) SELECT * FROM watch_page_source WHERE :status IS NULL OR status=:status
     ORDER BY created_at_ms DESC,watch_ref DESC LIMIT :limit OFFSET :offset`)
     .all({ session, kind: kind ?? null, status: status ?? null, limit: limit + 1, offset,
-      model: batch?.model_call_ref ?? null, input: batch?.input_ref ?? null });
+      model: batch?.model_call_ref ?? null, cancellation_input: batch?.input_ref ?? null });
   return { watches: rows.slice(0, limit), truncated: rows.length > limit };
 }
 

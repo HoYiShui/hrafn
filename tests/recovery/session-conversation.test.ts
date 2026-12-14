@@ -5,6 +5,8 @@ import { createServer, type ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
+import { is_model_session_context_current } from "../../src/context/conversation.js";
+import { list_input_watch_registrations } from "../../src/context/session-search.js";
 import { parse_session_reply } from "../../src/contracts/conversation.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id, user_id } from "../scenarios/telegram-fixture.js";
@@ -358,6 +360,124 @@ test("Session sends the current 15m registration receipt to the model after a st
   assert.deepEqual(context.watch_registrations, [JSON.parse(String(receipts[1]?.result_json))]);
   assert.equal(app.db.prepare("SELECT count(*) n FROM watches WHERE session_id=?").get(session)?.n, 1);
 });
+
+for (const origin of ["reply", "memory"] as const) {
+  test(`Session cancels both Watches from prior registration ${origin}${origin === "memory" ? " after agent restart" : ""}`, async t => {
+    const restart = origin === "memory";
+    const confirmation = "Both registration requests were saved.";
+    const memory_text = "Both fixed reviews were requested.";
+    const cancelled_text = "Both observations were cancelled.";
+    const receipt = z.object({ watch_ref: z.uuid(), revision: z.int(), registration: z.literal("pending") });
+    const cancellation = z.object({ watch_ref: z.uuid(), revision: z.int() });
+    let source: { record_ref: string; revision: number };
+    let registrations: z.infer<typeof receipt>[] = [];
+    let watches: z.infer<typeof cancellation>[] = [];
+    const due_at_ms = Date.now() + 3_600_000;
+    const app = await setup_for_tests(t, (body, res) => {
+      const { messages } = JSON.parse(body);
+      const { inputs, context } = JSON.parse(messages[0].content);
+      const active = inputs.find((input: { active: boolean }) => input.active);
+      if (active.text === "register-pair") {
+        if (!context.watch_registrations) {
+          answer(res, ["A", "B"].map(label => tool("register_watch", { kind: "create", draft: { kind: "observation",
+            purpose: `Fixed review ${label}`, condition: `Review ${label}`, trigger: { kind: "review", due_at_ms },
+          } }, `register-${label}`)));
+          return;
+        }
+        registrations = z.array(receipt).length(2).parse(context.watch_registrations);
+        if (origin === "reply") answer(res, [text(confirmation)]);
+        else if (!body.includes('"name":"record_memory","input":')) {
+          answer(res, [tool("record_memory", { target: { kind: "create" }, sources: [source], content: memory_text }, "save-memory")]);
+        } else {
+          answer(res, [tool("record_input_processing", { kind: "done", basis: "Registration requests saved",
+            outcome: { kind: "no_reply", reason: "no_action_required", explanation: "Memory saved" } }, "save-processing")]);
+        }
+        return;
+      }
+      assert.equal(active.text, "cancel-pair");
+      if (messages.length === 1 && !app.db.prepare("SELECT 1 FROM watches WHERE status='cancelled'").get()) {
+        answer(res, watches.map(({ watch_ref, revision }, index) => tool("cancel_watch", { kind: "observation", watch_ref,
+          expected_revision: revision, reason: "User requested cancellation" }, `cancel-${index}`)));
+      } else answer(res, [text(cancelled_text)]);
+    });
+    const session = await app.create("Cross-input Watch cancellations");
+    await confirm_system_for_tests(app, session);
+    source = z.object({ record_ref: z.uuid(), revision: z.int() }).parse(await app.post(session, { kind: "record_evidence", args: evidence }));
+    const prior = await app.send(session, "register-pair");
+    const resumed_access: unknown[] = [];
+    let paused = false;
+    const proxy = restart ? await listen_for_tests(t, async (body, path, res) => {
+      const response = await fetch(`http://127.0.0.1:${app.tools.TOOL_RUNTIME_PORT}${path}`, { method: "POST",
+        headers: { authorization: `Bearer ${app.tools.TOOL_RUNTIME_TOKEN}`, "content-type": "application/json" }, body });
+      const result = await response.text();
+      if (!paused && path === "/v1/tools" && JSON.parse(body).tool_name === "cancel_watch") {
+        assert.equal(JSON.parse(result).outcome.kind, "accepted");
+        paused = true;
+        return;
+      }
+      if (paused && path === "/v1/session/access" && response.ok) resumed_access.push(JSON.parse(result));
+      res.writeHead(response.status, { "content-type": "application/json" });
+      res.end(result);
+    }) : undefined;
+    const agent = await app.start_agent(proxy ? { TOOL_RUNTIME_PORT: proxy } : {});
+    await wait_for_for_tests(() => app.state("register-pair") === "processed");
+    const requests_before_cancel = app.requests.length;
+    assert.equal((await app.result(session, "register-pair")).text, restart ? undefined : confirmation);
+    const watch = app.db.prepare("SELECT id watch_ref,revision,status FROM watches WHERE id=?");
+    await wait_for_for_tests(() => registrations.every(({ watch_ref }) => watch.get(watch_ref)?.status === "active"));
+    watches = registrations.map(({ watch_ref }) => cancellation.parse(watch.get(watch_ref)));
+    const { event_ref } = await app.send(session, "cancel-pair");
+    const calls = () => app.db.prepare(`SELECT status,result_json,error_json,claim_generation FROM tool_calls
+      WHERE input_id=? AND tool_name='cancel_watch' ORDER BY rowid`).all(event_ref);
+    if (restart) {
+      await wait_for_for_tests(() => paused);
+      agent.child.kill("SIGKILL");
+      await agent.finished;
+      assert.deepEqual(calls().map(call => call.status), ["succeeded"]);
+      app.db.prepare("UPDATE agent_runs SET lease_expires_at=? WHERE id=(SELECT run_id FROM inbox_events WHERE id=?)")
+        .run(Date.now(), event_ref);
+      await app.start_agent({ TOOL_RUNTIME_PORT: proxy });
+    }
+    const run = () => app.db.prepare(`SELECT r.status,r.error_json FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id WHERE e.id=?`).get(event_ref);
+    await wait_for_for_tests(() => app.state("cancel-pair") === "processed" || run()?.status === "failed");
+    const cancel_requests = app.requests.slice(requests_before_cancel).map(body => JSON.parse(body));
+    const first_context = JSON.parse(cancel_requests[0].messages[0].content).context;
+    assert.equal(first_context.history.length, 1);
+    assert.partialDeepStrictEqual(first_context.history[0], { input_ref: prior.event_ref, reply: restart ? null : confirmation });
+    if (restart) assert.ok(first_context.records.some((record: { content_json: string }) => record.content_json.includes(memory_text)));
+    t.diagnostic(JSON.stringify({ calls: calls().map(call => [call.status, call.error_json]), run: run(),
+      resumed_access: resumed_access.map(value => z.object({ allowed: z.boolean() }).parse(value).allowed) }));
+    assert.deepEqual(calls().map(call => [call.status, call.error_json]), [["succeeded", null], ["succeeded", null]]);
+    if (restart) {
+      const access = z.object({ allowed: z.literal(true), receipts: z.array(z.object({ tool_name: z.string(),
+        outcome: z.object({ kind: z.literal("accepted"), value: cancellation }) })) }).parse(resumed_access[0]);
+      assert.deepEqual(access.receipts, [{ tool_name: "cancel_watch", outcome: { kind: "accepted",
+        value: { watch_ref: watches[0]?.watch_ref, revision: (watches[0]?.revision ?? 0) + 1 } } }]);
+      assert.ok(Number(calls()[1]?.claim_generation) > Number(calls()[0]?.claim_generation));
+    }
+    assert.equal(cancel_requests.length, 2);
+    const final_request = cancel_requests[1];
+    const final_context = JSON.parse(final_request.messages[0].content).context;
+    assert.equal(final_context.history[0].reply, null);
+    assert.ok(!JSON.stringify(final_context.records).includes(memory_text));
+    assert.equal(final_request.messages.length, 3);
+    assert.deepEqual(final_request.messages[2].content.map((result: { tool_use_id: string; content: string }) =>
+      [result.tool_use_id, JSON.parse(result.content)]), calls().map((call, index) => [`cancel-${index}`, JSON.parse(String(call.result_json))]));
+    assert.deepEqual(watches.map(({ watch_ref, revision }) => ({ ...watch.get(watch_ref), expected: revision + 1 })),
+      watches.map(({ watch_ref, revision }) => ({ watch_ref, status: "cancelled", revision: revision + 1, expected: revision + 1 })));
+    const models = app.db.prepare(`SELECT m.id,m.request_json FROM model_calls m JOIN checkpoints c ON c.id=m.input_checkpoint_id
+      WHERE c.state_json->>'$.active_input_ref'=? ORDER BY c.sequence`).all(event_ref);
+    const original = z.object({ id: z.uuid(), request_json: z.string() }).parse(models[0]);
+    const final_model = z.object({ id: z.uuid() }).parse(models[1]);
+    const current = (model_call_ref?: string) => is_model_session_context_current(app.db, session, event_ref, original.request_json, model_call_ref);
+    assert.equal(current(original.id), true);
+    assert.equal(current(final_model.id), false);
+    assert.equal(current(), false);
+    assert.deepEqual(list_input_watch_registrations(app.db, session, prior.event_ref,
+      { input_ref: prior.event_ref, model_call_ref: original.id }), []);
+    assert.equal((await app.result(session, "cancel-pair")).text, cancelled_text);
+  });
+}
 
 for (const stop_reason of ["tool_use", "max_tokens"] as const) {
   test(`Session fixed Watch has a larger budget through the second model call (${stop_reason})`, async t => {

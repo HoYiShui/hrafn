@@ -6,7 +6,8 @@ import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { parse_topic_command } from "../../src/adapters/telegram/session.js";
 import { telegram_target } from "../../src/adapters/telegram/protocol.js";
-import { parse_session_reply } from "../../src/contracts/conversation.js";
+import { is_model_session_context_current } from "../../src/context/conversation.js";
+import { parse_session_reply, watch_registration_receipt } from "../../src/contracts/conversation.js";
 import { market_watch_sample } from "../../src/contracts/market-watch.js";
 import { market_watch_source } from "../../src/contracts/watch.js";
 import type { RunClaim } from "../../src/runtime/run_lifecycle.js";
@@ -376,6 +377,63 @@ for (const prior of [undefined, ...prior_reads]) {
     assert.ok(["idle", "blocked"].includes(app.prepare(owner).kind));
     assert.equal(count_calls(), before);
     assert.deepEqual(app.states(), [{ status: "cancelled", revision: 3 }, { status: "active", revision: 2 }]);
+  });
+}
+
+for (const mode of ["overflow", "legacy"] as const) {
+  test(`Session refuses a historical Watch receipt carried only by tool results (${mode}) after external cancellation`, t => {
+    const app = setup_sampling_for_tests(t);
+    const input_ref = app.send("Register observations for review");
+    const owner = app.claim();
+    const { scope: _scope, system_version_ref: _version, ...draft } = app.draft;
+    const registrations = Array.from({ length: mode === "overflow" ? 33 : 13 }, (_, index) => ({ type: "tool_use",
+      id: `register-${index}`, name: "register_watch", input: { kind: "create", draft: { ...draft, purpose: `Observation ${index}` } } }));
+    const receipts = [registrations.slice(0, 32), registrations.slice(32)].filter(calls => calls.length).flatMap(calls => {
+      const registration = app.batch(owner, calls);
+      const saved = calls.map((_, index) => {
+        registration.register(index);
+        const { outcome } = registration.commit(index);
+        assert.equal(outcome.kind, "accepted");
+        return watch_registration_receipt.parse(outcome.value);
+      });
+      assert.equal(registration.complete(), "completed");
+      return saved;
+    });
+    const confirmation = app.reply(owner, text("The observations were requested."));
+    const request = JSON.parse(confirmation.request_json);
+    const snapshot = JSON.parse(request.messages[0].content);
+    assert.deepEqual(snapshot.context.watch_registrations, receipts.toReversed().slice(0, 32));
+    if (mode === "legacy") {
+      // Before the bounded projection, the model saw the same ToolCall results without this field.
+      delete snapshot.context.watch_registrations;
+      request.messages[0].content = JSON.stringify(snapshot);
+    }
+    const [first, second] = receipts;
+    assert.ok(first && second);
+    assert.doesNotMatch(request.messages[0].content, new RegExp(first.watch_ref, "u"));
+    const block = request.messages[2].content[0];
+    assert.equal(block.tool_use_id, "register-0");
+    assert.deepEqual(JSON.parse(block.content), first);
+    const current = () => is_model_session_context_current(app.db, app.session_ref, input_ref, JSON.stringify(request));
+    assert.equal(current(), true);
+    assert.equal(confirmation.commit().outcome.kind, "accepted");
+    assert.equal(confirmation.complete(), "completed");
+    if (mode === "overflow") {
+      app.send("Cancel the second observation");
+      const batch = app.batch(owner, [{ type: "tool_use", id: "cancel-second", name: "cancel_watch", input: {
+        kind: "observation", watch_ref: second.watch_ref, expected_revision: second.revision, reason: "User request" } }]);
+      assert.match(batch.request_json, /The observations were requested/u);
+      batch.register(0);
+      assert.equal(app.post({ kind: "cancel_watch", args: { kind: "observation", watch_ref: first.watch_ref,
+        expected_revision: first.revision, reason: "External cancellation" } }).state, "cancelled");
+      assert.deepEqual(batch.commit(0).outcome, { kind: "rejected", reason: "item_not_applicable" });
+      assert.equal(batch.complete(), "completed");
+      assert.doesNotMatch(app.reply(owner, text("One observation remains.")).request_json, /The observations were requested/u);
+    } else {
+      assert.equal(app.post({ kind: "cancel_watch", args: { kind: "observation", watch_ref: first.watch_ref,
+        expected_revision: first.revision, reason: "External cancellation" } }).state, "cancelled");
+      assert.equal(current(), false);
+    }
   });
 }
 
