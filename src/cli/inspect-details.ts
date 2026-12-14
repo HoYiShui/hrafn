@@ -1,6 +1,7 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { z } from "zod";
-import { candle_interval_ms, market_watch_query, market_watch_sample, market_watch_slot_ms, parse_watch_candle } from "../contracts/market-watch.js";
+import { candle_interval_ms } from "../contracts/market.js";
+import { market_watch_query, market_watch_sample, market_watch_slot_ms, parse_watch_candle } from "../contracts/market-watch.js";
 import { instant, market_watch_reply, market_watch_source, market_watch_trigger, positive_price } from "../contracts/watch.js";
 import { market_watch_recheck_key } from "../runtime/market-watch.js";
 import { failed_session_input_match } from "../runtime/session-queue.js";

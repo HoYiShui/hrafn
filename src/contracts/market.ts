@@ -4,7 +4,7 @@ import { parse_timestamp_ms } from "./parsers.js";
 import type { TimestampMs } from "./protocols.js";
 
 export const market_instrument = z.enum(["BTC", "ETH", "SOL"]);
-const candle_interval = z.enum(["15m", "1h", "4h", "1d"]);
+export const candle_interval = z.enum(["15m", "1h", "4h", "1d"]);
 export const candle_interval_ms = { "15m": 900_000, "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000 };
 const max_candles = 100;
 export const default_candle_count = 20;

@@ -1,9 +1,9 @@
 import { z } from "zod";
 import { decimal } from "./facts.js";
+import { candle_interval_ms } from "./market.js";
 import { candle_close_trigger, instant, positive_price, watch_instrument } from "./watch.js";
 
 export const market_watch_slot_ms = 60_000;
-export const candle_interval_ms = { "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000 };
 export const candle_query = candle_close_trigger.extend({ as_of_ms: instant });
 type CandleQuery = z.infer<typeof candle_query>;
 const book_query = z.strictObject({ kind: z.literal("price_cross"), instrument: watch_instrument, as_of_ms: instant });

@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { decimal, source_version } from "./facts.js";
+import { candle_interval } from "./market.js";
 import type { SessionRef, WatchInvalidationCommand, WatchRef } from "./protocols.js";
 
 export const watch_invalidation = z.strictObject({
@@ -21,7 +22,6 @@ export const mark_signal = "btc_hour_reclaim_previous_utc_day_low";
 export const market_watch_source = "core:market-watch";
 export const market_watch_reply = "watch-reply:";
 export const watch_instrument = z.enum(["BTC", "ETH", "SOL"]);
-export const candle_interval = z.enum(["1h", "4h", "1d"]);
 export const positive_price = decimal.refine(price => !price.startsWith("-") && /[1-9]/.test(price));
 export const candle_close_trigger = z.strictObject({ kind: z.literal("candle_close"), instrument: watch_instrument, interval: candle_interval });
 export const price_cross_trigger = z.strictObject({ kind: z.literal("price_cross"), instrument: watch_instrument,

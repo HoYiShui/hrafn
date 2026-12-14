@@ -595,7 +595,7 @@ test("Topic 15m Watch merges at the hour, stays silent and resumes at the next f
   }
 
   assert.deepEqual(events(), []);
-  assert.deepEqual(requested, []);
+  assert.equal(requested.length, 0);
   t.mock.timers.setTime(close + 11_000);
   await evaluate_silently_for_tests(1, close, [...intervals].sort());
   assert.deepEqual(requested.map(req => req.interval).sort(), [...intervals].sort());

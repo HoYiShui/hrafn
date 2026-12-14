@@ -15,7 +15,7 @@ import type { outbox_operations } from "../../src/delivery/outbox-store.js";
 import { run_outbox } from "../../src/delivery/outbox-worker.js";
 import { enqueue_testnet_notice_if_current } from "../../src/trading/hl-testnet-notices.js";
 import { testnet_job } from "../../src/contracts/hl-testnet.js";
-import { candle_interval_ms } from "../../src/contracts/market-watch.js";
+import { candle_interval_ms } from "../../src/contracts/market.js";
 import { session_history_page } from "../../src/contracts/session-history.js";
 import { market_watch_reply, market_watch_source } from "../../src/contracts/watch.js";
 import { get_session_history } from "../../src/context/session.js";
