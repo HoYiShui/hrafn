@@ -16,7 +16,12 @@
 
 ## 进程边界
 
-运行 `mise exec -- pnpm dev --roles=core,agent` 启动两个子进程。也可分别运行 `pnpm start:core` 和 `pnpm start:agent`。`main.ts` 在创建进程前校验全部选定角色。运行 `pnpm start:reconciler` 可在 core 停止时按原账户和客户端标识独立查询订单。需要已有的 `HRAFN_DB_PATH`、`HRAFN_SIM_READ_PORT` 和 `HRAFN_SIM_READ_TOKEN`。如缺少配置，启动前会拒绝整个角色组合。core 仅在获得 `HRAFN_SIM_SEND_PORT` 和 `HRAFN_SIM_SEND_TOKEN` 后才接受新模拟执行。agent 不接收模拟器权限。运行方法见[本机模拟执行与独立核对](../../docs/SIMULATED_EXECUTION.md)。
+运行 `mise exec -- pnpm dev --roles=core,agent` 启动两个子进程。也可分别运行 `pnpm start:core` 和 `pnpm start:agent`。`main.ts` 在创建进程前校验全部选定角色。停止 core 后，可用原 `HRAFN_DB_PATH` 启动 `pnpm start:reconciler`，按原账户和客户端标识查询未决订单。先选择核对来源。
+
+- [本机模拟执行](../../docs/SIMULATED_EXECUTION.md)使用 `HRAFN_SIM_READ_PORT` 和 `HRAFN_SIM_READ_TOKEN` 核对。模拟发送另由 core 使用 `HRAFN_SIM_SEND_PORT` 和 `HRAFN_SIM_SEND_TOKEN`。
+- [Hyperliquid 测试网](../../docs/HL_TESTNET.md#核对与恢复)使用 `HRAFN_HL_TESTNET_READ` 核对。不能同时配置模拟器读取。独立核对进程不持有签名权限。测试网执行默认关闭，只有显式启用的 core 才能在原授权范围内处理逐项批准的订单。
+
+只观察公开行情时，给 core 设置 `HRAFN_MARKET=hyperliquid` 即可选择主网数据源。账户读取、绑定和测试网交易各有独立配置。不要将交易配置传给 agent。
 
 General 和 [Session 对话](../../docs/SESSION_CONVERSATION.md)都需要 core 和 agent。只启动 core 时仍能收件、发送固定提醒和保存 `/discuss`。普通文本等 agent 纳入 Run 后才能查到模型处理进度。恢复时让两个角色使用原库，按原请求 ID 查结果。
 
