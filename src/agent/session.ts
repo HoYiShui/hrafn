@@ -9,6 +9,7 @@ import { is_market_watch_tool, parse_session_reply, session_tools, watch_registr
 import { is_market_tool, market_tool, parse_market_result } from "../contracts/market.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { is_session_batch_revoked } from "../runtime/session-queue.js";
+import { build_market_watch_display_for_model } from "../watch/close-display.js";
 
 const system = "You are Hrafn in one TradingSession. Answer the active input in the user's language. "
   + "Read visible inputs in order. Each actor is a speaker alias in this Session. Keep actors and channels distinct. "
@@ -57,14 +58,21 @@ const system = "You are Hrafn in one TradingSession. Answer the active input in 
 const close_evidence = ' For each candle_close check with sample.status "current", sample.candles contains the bar ending at that check\'s query.as_of_ms. '
   + 'A sample with status "unknown", including missed_slot, provides no close evidence. Use each check\'s own cutoff within a mixed batch. '
   + "Use sample.previous_candles in order from oldest to newest before that bar only when the user's Watch condition needs earlier closes. "
-  + "Two consecutive close-to-close changes require three closes from the same check. If a required close is absent, that comparison is unknown.";
+  + "Two consecutive close-to-close changes require three closes from the same check. If a required close is absent, that comparison is unknown. "
+  + "Each bar's close_time_utc is its Core-verified UTC close. Use it for historical close dates. "
+  + "The host labels the current close in the delivered reply. Keep market Watch replies under 3500 characters to leave room for that label.";
 
 const stale_registration = z.strictObject({ kind: z.literal("rejected"), reason: z.literal("item_not_applicable") });
 
 export function build_session_request(db: DatabaseSync, claim: RunClaim, model: string, active: string, visible: readonly string[]) {
   if (claim.scope.kind !== "session") throw new Error("Expected Session scope");
   const { session_ref, scope_ref } = claim.scope;
-  const inputs = visible.map(ref => ({ ...get_session_input(db, scope_ref, ref), active: ref === active }));
+  const inputs = visible.map(ref => {
+    const input = get_session_input(db, scope_ref, ref);
+    const active_input = ref === active;
+    if (input.kind !== "watch") return { ...input, active: active_input };
+    return { ...input, active: active_input, event: build_market_watch_display_for_model(input.event) ?? input.event };
+  });
   const registrations = list_input_watch_registrations(db, session_ref, active);
   const registered_watches = new Set(registrations.map(receipt => receipt.watch_ref));
   const context = { ...build_session_context(db, session_ref, scope_ref, active),

@@ -65,17 +65,20 @@ function get_origin(db: DatabaseSync, { api_enabled, telegram }: z.infer<typeof 
     } else if (!db.prepare(`SELECT 1 FROM outbox_messages WHERE scope_id=? AND dedupe_key=? AND target_snapshot_json=?
       AND operation='send' AND status<>'cancelled'`).get(scope.scope_ref, `follow:${input_ref}`, route_json)) return null;
   } else if (kind !== "user_message" || !user.success) return null;
+  const input_origin = (origin === "market_watch" ? { kind: origin, event: payload } : { kind: origin }) satisfies {
+    kind: SessionOrigin["kind"]; event?: unknown;
+  };
   if (watch ? owner_source === "http" : source === "http") {
     if (!api_enabled || (watch ? owner_id !== api_principal.id || JSON.parse(route_json).channel !== "http"
       : user.data?.id !== api_principal.id || !user_message.safeParse(payload).success)) return null;
-    return { input: { ...common, channel: "http" }, target: { channel: "http" }, kind: origin };
+    return { ...input_origin, input: { ...common, channel: "http" }, target: { channel: "http" } };
   }
   const id = watch ? owner_id : user.data?.id;
   if (!telegram || (watch ? owner_source : source) !== telegram.source || !id || !telegram.users.includes(id)) return null;
   const target = telegram_target.safeParse(JSON.parse(route_json));
   if (!target.success || target.data.topic.kind !== "topic" || !telegram.chats.includes(target.data.chat_id)) return null;
   if (!watch && (!topic_message.safeParse(payload).success || !isDeepStrictEqual(payload.target, target.data))) return null;
-  return { input: { ...common, channel: "telegram" }, target: target.data, kind: origin };
+  return { ...input_origin, input: { ...common, channel: "telegram" }, target: target.data };
 }
 
 function get_identity(request: SessionTool) {
