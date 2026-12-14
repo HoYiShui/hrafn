@@ -71,6 +71,8 @@ chat09b result --scope "session:$sid" --request-id demo-ask-09b
 
 core 重新检查 Watch 的适用性。Watch 保留触发来源，不重复发送固定提醒，不能冒充用户、关闭澄清或批准操作。系统和绑定仍走[结构化确认](SESSION_BINDINGS.md#分别确认系统和绑定)。阶段 10 允许对话工具呈现订单提案并记录当前用户的明确选择。批准止于登记待办。[提案与独立批准](ORDER_PROPOSALS.md)
 
+Session 处理 Watch 事件的模型请求使用 4096 tokens。普通 Session 和 General 请求使用 2048 tokens。恢复沿用已保存请求的预算。面向用户的回复正文上限仍是 4096 字符。收到 `max_tokens` 时，agent 结束该模型步骤，丢弃整批回复和工具调用。固定提醒由 core 投递，普通观察可用 `no_reply` 结束。
+
 ## 09b 验证记录
 
 `e8a3819` 合入对话功能。`845cbc8` 增加[离线自测](../.cursor/skills/verify-hrafn/features/session-conversation.md)。在工作树根目录运行以下命令，使用回环服务与独立临时库。

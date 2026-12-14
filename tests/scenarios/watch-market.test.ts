@@ -569,6 +569,7 @@ test("Topic 15m Watch merges at the hour, stays silent and resumes at the next f
   const events = () => db.prepare("SELECT id,source_event_id,processing_json FROM inbox_events WHERE source=? ORDER BY seq").all(market_watch_source);
   async function evaluate_silently_for_tests(index: number, slot: number, expected: string[]) {
     const review = await llm.next(index);
+    assert.equal(review.body.max_tokens, 4096);
     const { inputs } = JSON.parse(z.string().parse(review.body.messages[0]?.content));
     assert.equal(inputs.length, 1);
     const checks = inputs[0].event.checks;

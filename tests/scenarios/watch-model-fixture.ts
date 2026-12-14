@@ -7,7 +7,7 @@ import { z } from "zod";
 import { wait_for_for_tests } from "./core-fixture.js";
 
 const model = "synthetic-market-watch";
-const request_schema = z.object({ messages: z.array(z.object({ content: z.unknown() })),
+const request_schema = z.object({ max_tokens: z.int().positive(), messages: z.array(z.object({ content: z.unknown() })),
   tools: z.array(z.object({ name: z.string() })) });
 
 export async function start_model_for_tests(t: TestContext) {

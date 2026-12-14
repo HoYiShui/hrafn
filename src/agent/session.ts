@@ -103,8 +103,10 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
       messages.push({ role: "assistant", content: cancellations }, { role: "user", content: cancellation_results });
     }
   }
-  const market_observation = inputs.some(input => input.active && input.kind === "watch" && input.event.kind === "market_observation");
+  const active_input = inputs.find(input => input.active);
+  const is_watch = active_input?.kind === "watch";
+  const market_observation = is_watch && active_input.event.kind === "market_observation";
   const tools = market_observation ? session_tools.filter(({ name }) => is_market_watch_tool(name)) : session_tools;
-  const request: MessageCreateParamsNonStreaming = { model, system, messages, tools, max_tokens: 2048, stream: false };
+  const request: MessageCreateParamsNonStreaming = { model, system, messages, tools, max_tokens: is_watch ? 4096 : 2048, stream: false };
   return JSON.stringify(request);
 }
