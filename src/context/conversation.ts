@@ -243,10 +243,12 @@ function get_model_contexts(request_json: string): unknown[] {
 
 const input_attribution_summary = z.strictObject({ facts: z.int().positive(), new_episodes: z.int().nonnegative() });
 const reply_request = z.object({ session_id: z.uuid(), request_json: z.string(), memory_failure: memory_failure_state.optional(),
-  revoked: z.literal([0, 1]), closed_clarifications: z.int().positive().nullable(), attribution: input_attribution_summary.nullable() });
+  memory_failure_absent: z.literal([0, 1]), revoked: z.literal([0, 1]), closed_clarifications: z.int().positive().nullable(),
+  attribution: input_attribution_summary.nullable() });
 
 function get_reply_request(db: DatabaseSync, input_ref: string) {
   const row = db.prepare(`SELECT c.session_id,m.request_json,e.processing_json->>'$.memory_failure' memory_failure,
+    json_type(e.processing_json,'$.memory_failure') IS NULL memory_failure_absent,
     e.processing_json->>'$.closed_clarifications' closed_clarifications,e.processing_json->>'$.attribution' attribution,
     (r.error_json->>'$.kind' IS 'access_denied' AND r.error_json->>'$.model_call_ref' IS m.id) revoked FROM inbox_events e
     JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
@@ -258,7 +260,8 @@ function get_reply_request(db: DatabaseSync, input_ref: string) {
     attribution: typeof row.attribution === "string" ? JSON.parse(row.attribution) : null });
 }
 
-function are_session_contexts_current(db: DatabaseSync, session: string, active: string, contexts: unknown[], batch?: WatchCancellationBatch) {
+function are_session_contexts_current(db: DatabaseSync, session: string, active: string, contexts: unknown[], batch?: WatchCancellationBatch,
+  order_recovery?: { missing_memory_failure: boolean }) {
   const read_record = (db: DatabaseSync, session: string, source: Parameters<typeof get_readable_record>[2], active: string) =>
     get_readable_record(db, session, source, active, batch);
   const readable_discussion = db.prepare(`SELECT 1 FROM inbox_events a
@@ -303,9 +306,14 @@ function are_session_contexts_current(db: DatabaseSync, session: string, active:
       if (checked_replies.has(input_ref)) continue;
       checked_replies.add(input_ref);
       const previous = get_reply_request(db, input_ref);
-      if (previous?.session_id !== session || previous.revoked === 1
-        || !isDeepStrictEqual(previous.memory_failure, get_input_memory_failure(db, input_ref, batch))
-        || (previous.attribution !== null && !isDeepStrictEqual(previous.attribution, get_input_attribution_summary(db, session, input_ref)))) return false;
+      if (previous?.session_id !== session || previous.revoked === 1) return false;
+      const memory_failure = get_input_memory_failure(db, input_ref, batch);
+      if (!isDeepStrictEqual(previous.memory_failure, memory_failure)) {
+        // Legacy replies could omit failed writes. A previously saved Memory that became unreadable still invalidates the dependency.
+        if (!order_recovery || previous.memory_failure_absent !== 1 || !memory_failure?.failed || memory_failure.unavailable) return false;
+        order_recovery.missing_memory_failure = true;
+      }
+      if (previous.attribution !== null && !isDeepStrictEqual(previous.attribution, get_input_attribution_summary(db, session, input_ref))) return false;
       pending.push(...get_model_contexts(previous.request_json).map(snapshot => ({ active: input_ref, snapshot })));
     }
   }
@@ -319,6 +327,12 @@ export function is_session_context_result_current(db: DatabaseSync, session: str
 export function is_model_session_context_current(db: DatabaseSync, session: string, active: string, request_json: string, model_call_ref?: string) {
   return are_session_contexts_current(db, session, active, get_model_contexts(request_json),
     model_call_ref === undefined ? undefined : { input_ref: active, model_call_ref });
+}
+
+export function get_committed_order_context_status(db: DatabaseSync, session: string, active: string, request_json: string) {
+  const recovery = { missing_memory_failure: false };
+  if (!are_session_contexts_current(db, session, active, get_model_contexts(request_json), undefined, recovery)) return "stale";
+  return recovery.missing_memory_failure ? "legacy_memory_failure" : "current";
 }
 
 export function count_input_clarification_closures(db: DatabaseSync, session: string, input_ref: string) {

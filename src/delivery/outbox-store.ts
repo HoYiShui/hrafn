@@ -346,7 +346,7 @@ function is_telegram_session_reply_current(db: DatabaseSync, claim: z.infer<type
     if (row.input_kind !== "user_message" || !has_committed_session_reply(db, claim.id, input_ref)
       || !is_session_clarification_reply_current(db, input_ref, id.parse(row.session_ref), claim.id)) return false;
     if (!is_session_reply_current(db, input_ref)
-      && !(get_input_memory_failure(db, input_ref) && is_order_message_current(db, claim))
+      && !is_order_message_current(db, claim, { require_recovery: true })
       && !get_legacy_memory_clarification_reply(db, claim.id, input_ref)) return false;
     if (row.reply_to === null) return true;
     const scope_ref = id.parse(row.scope_id);
@@ -378,7 +378,7 @@ function is_telegram_session_reply_current(db: DatabaseSync, claim: z.infer<type
   return true;
 }
 
-function is_order_message_current(db: DatabaseSync, claim: z.infer<typeof claim_authorization>) {
+function is_order_message_current(db: DatabaseSync, claim: z.infer<typeof claim_authorization>, { require_recovery = false } = {}) {
   const row = db.prepare(`SELECT json_extract(owner.principal_json,'$.id') owner_id,e.source,e.id input_ref,
     json_extract(e.principal_json,'$.id') user_id FROM outbox_messages m
     JOIN conversation_scopes c ON c.id=m.scope_id
@@ -404,7 +404,7 @@ function is_order_message_current(db: DatabaseSync, claim: z.infer<typeof claim_
   if (typeof row?.owner_id !== "string" || !claim.users.includes(row.owner_id)
     || (row.source !== "http" && (typeof row.user_id !== "string" || !claim.users.includes(row.user_id)))) return false;
   const input_ref = id.parse(row.input_ref);
-  if (!get_input_memory_failure(db, input_ref)) return true;
+  if (!require_recovery && is_session_reply_current(db, input_ref) && !get_input_memory_failure(db, input_ref)) return true;
   const text = get_legacy_memory_order_reply(db, claim.id, input_ref);
   return text !== undefined && claim.content_json === JSON.stringify({ text });
 }

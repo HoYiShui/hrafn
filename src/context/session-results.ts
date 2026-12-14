@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { order_confirmation, order_receipt } from "../contracts/order-proposals.js";
-import { build_memory_failure_notice, get_input_memory_failure, get_readable_record, is_model_session_context_current,
+import { build_memory_failure_notice, get_committed_order_context_status, get_input_memory_failure, get_readable_record,
   is_session_context_result_current } from "./conversation.js";
 import { get_current_fact_attribution_receipt } from "../trading/fact-attribution.js";
 import { list_current_order_choices } from "../trading/order-proposals.js";
@@ -81,14 +81,14 @@ export function get_legacy_memory_order_reply(db: DatabaseSync, message_ref: str
     .get(input_ref, message_ref));
   if (!row.success) return;
   const memory = get_input_memory_failure(db, input_ref);
-  if (!memory) return;
   const { session_ref, view_ref, version_ref, request_json, channel, tool_name, args_json, result_json } = row.data;
-  const notice = build_memory_failure_notice(memory);
-  const context_current = is_model_session_context_current(db, session_ref, input_ref, request_json);
+  const context_status = get_committed_order_context_status(db, session_ref, input_ref, request_json);
+  if (!memory && context_status !== "legacy_memory_failure") return;
+  const notices = memory ? [build_memory_failure_notice(memory)] : [];
   if (tool_name === "record_order_confirmation") {
-    if (view_ref !== null || !context_current) return;
+    if (view_ref !== null || context_status === "stale") return;
     const lines = list_legacy_order_decision_results(db, session_ref, input_ref, args_json, result_json);
-    if (lines.length) return [notice, ...lines].join("\n");
+    if (lines.length) return [...notices, ...lines].join("\n");
     return;
   }
   if (!view_ref || !db.prepare(`SELECT 1 FROM proposal_views v JOIN outbox_messages o ON o.view_id=v.id AND o.id=$message_ref
@@ -102,9 +102,9 @@ export function get_legacy_memory_order_reply(db: DatabaseSync, message_ref: str
           AND prior.proposal_id=json_extract($args_json,'$.proposal_ref') AND prior.proposal_id=v.proposal_id
           AND prior.session_id=v.session_id AND prior.revision=v.revision-1 AND prior.sealed_at<=v.sealed_at)))`)
     .get({ message_ref, view_ref, session_ref, input_ref, result_json, tool_name, args_json })) return;
-  const choices = context_current ? list_current_order_choices(db, { session_ref, version_ref, now: Date.now() }, view_ref) : [];
-  if (!choices.length) return notice + "\n原订单展示当前不可用。";
-  return [notice, `订单提案仍待确认。请先查阅原展示 GET /v1/sessions/${session_ref}/views/${view_ref}。`,
+  const choices = context_status === "stale" ? [] : list_current_order_choices(db, { session_ref, version_ref, now: Date.now() }, view_ref);
+  if (!choices.length) return [...notices, "原订单展示当前不可用。"].join("\n");
+  return [...notices, `订单提案仍待确认。请先查阅原展示 GET /v1/sessions/${session_ref}/views/${view_ref}。`,
     `当前可选项 ${choices.join(",")}。可通过 HTTP 提交 record_order_confirmation 明确选择。`,
     ...(channel === "telegram" ? [`也可回复本消息 /choose approve ${choices[0]}（按需填写项号）。`] : [])].join("\n");
 }
