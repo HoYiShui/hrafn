@@ -11,7 +11,7 @@ import { route_api_request } from "../../src/adapters/http/api.js";
 import type { TelegramClient } from "../../src/adapters/telegram/client.js";
 import type { ToolBatch } from "../../src/agent/loop.js";
 import type { SessionRuntime } from "../../src/bootstrap/session-runtime.js";
-import type { SessionInput } from "../../src/contracts/session.js";
+import { refuse_session_command, type SessionInput } from "../../src/contracts/session.js";
 import { build_session_context, get_input_memory_failure } from "../../src/context/conversation.js";
 import { parse_session_reply, session_batch_limit } from "../../src/contracts/conversation.js";
 import { run_outbox } from "../../src/delivery/outbox-worker.js";
@@ -1217,6 +1217,7 @@ for (const [kind, mode] of [
   ["single decision", "http"], ["single decision", "http on topic"], ["single decision", "retry"], ["single decision", "delivered"],
   ["grouped decisions", "http"], ["grouped decisions", "retry"], ["grouped decisions", "revoked"],
   ["grouped decisions", "superseded"], ["grouped decisions", "wrong receipt"], ["grouped decisions", "wrong items"],
+  ["grouped decisions", "wrong refusal reason"],
 ] as const) {
   test(`Memory #43 recovers committed legacy order results (${kind}, ${mode})`, async t => {
     const channel = mode === "http" || mode === "http on topic" ? "http" : "telegram";
@@ -1276,12 +1277,19 @@ for (const [kind, mode] of [
         });
         result = order_receipt.parse(decision);
       } else {
-        const decisions = record_order_choices(app.db, input, selections);
+        const barrier = mode === "wrong refusal reason" ? refuse_session_command("pending_text", "仍有待处理的文本。") : undefined;
+        const decisions = record_order_choices(app.db, input, selections, barrier);
         assert.ok(decisions);
-        const choices = z.tuple([order_receipt, order_receipt, order_receipt]).parse(decisions.choices);
-        if (prior_decision) choices[2] = prior_decision;
-        if (mode === "wrong items") choices[0] = { ...choices[0], item_refs: [first_item, second_item] };
-        result = { ...decisions, choices };
+        if (barrier) {
+          assert.ok(decisions.choices.every(choice => choice.state === "refused"));
+          const choices = decisions.choices.map((choice, index) => index === 1 ? { ...choice, reason: "stale_view" } : choice);
+          result = { ...decisions, choices };
+        } else {
+          const choices = z.tuple([order_receipt, order_receipt, order_receipt]).parse(decisions.choices);
+          if (prior_decision) choices[2] = prior_decision;
+          if (mode === "wrong items") choices[0] = { ...choices[0], item_refs: [first_item, second_item] };
+          result = { ...decisions, choices };
+        }
       }
       const message_ref = enqueue_proposal_message(app.db, input, channel === "http" ? { channel } : target,
         `${channel}:reply:${input_ref}`, result.text, view_ref, labels);
@@ -1295,9 +1303,10 @@ for (const [kind, mode] of [
     assert.equal(app.complete(claim, batch), "completed");
     app.finalize(claim);
     const recorded = app.db.prepare("SELECT action FROM proposal_decisions WHERE input_id=? AND outcome='accepted' ORDER BY rowid").all(input_ref);
-    assert.deepEqual(recorded.map(row => row.action), kind === "replacement" ? [] : kind === "single decision" ? ["approve"] : ["approve", "reject", "defer"]);
+    const no_approval = kind === "replacement" || mode === "wrong refusal reason";
+    assert.deepEqual(recorded.map(row => row.action), no_approval ? [] : kind === "single decision" ? ["approve"] : ["approve", "reject", "defer"]);
     const jobs = app.db.prepare("SELECT item_id FROM jobs WHERE kind='submit_order' ORDER BY rowid").all();
-    assert.deepEqual(jobs.map(row => row.item_id), kind === "replacement" ? [] : kind === "single decision" ? [first_item] : [first_item, third_item]);
+    assert.deepEqual(jobs.map(row => row.item_id), no_approval ? [] : kind === "single decision" ? [first_item] : [first_item, third_item]);
 
     const owner = randomUUID();
     const retry_at = now + 30_000;
@@ -1334,7 +1343,7 @@ for (const [kind, mode] of [
     const readback = app.result(input_ref);
     const text = channel === "http" ? await read_http_order_reply_for_tests(app, input_ref) : z.string().parse(readback?.text);
     assert.equal(text, readback?.text);
-    const invalid = mode === "wrong receipt" || mode === "wrong version" || mode === "wrong items";
+    const invalid = mode === "wrong receipt" || mode === "wrong version" || mode === "wrong items" || mode === "wrong refusal reason";
     if (invalid) assert.match(text, /当前无法查看这条回复/);
     else assert.match(text, /记忆保存请求未成功/);
     assert.doesNotMatch(text, /旧展示中的模型说明|已记住|尚未发送订单|复议时间/);
