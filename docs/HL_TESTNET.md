@@ -13,9 +13,9 @@
 
 ## 增仓的账户模式与可用保证金
 
-增仓每轮先查询 Testnet `/info` 的 `userAbstraction`，不根据余额或 `withdrawable=0` 推断模式。明确返回 `default` 或 `dexAbstraction` 时沿用 `clearinghouseState.withdrawable`。`portfolioMargin`、未知值、缺失值、解析失败和读取失败均禁止增仓；不会回退到余额。减仓与撤单跳过新增的模式、spot 和 active asset 读取，仍执行原有账户、持仓、订单、盘口、代理有效期及批准校验。
+增仓每轮查询 Testnet `/info` 的 `userAbstraction`，不根据余额或 `withdrawable=0` 推断模式。明确返回 `default` 或 `dexAbstraction` 时沿用 `clearinghouseState.withdrawable`，允许旧元数据省略 `collateralToken`；若该字段明确存在但不是数字 `0`，则阻断增仓并保留待办重验。`portfolioMargin`、未知值、缺失值、解析失败和读取失败均禁止增仓；不会回退到余额。减仓与撤单跳过新增的模式、spot 和 active asset 读取，仍执行原有账户、持仓、订单、盘口、代理有效期及批准校验。
 
-`unifiedAccount` 只支持默认 perpetual DEX 中由本轮元数据核实的 BTC，以及唯一的 `USDC`、token `0` 余额行。读取 `spotClearinghouseState` 和 `activeAssetData`，保守额度为：
+`unifiedAccount` 只支持默认 perpetual DEX 中由本轮元数据核实的 BTC，且元数据必须明确返回数字 `collateralToken: 0`，对应唯一的 `USDC`、token `0` 余额行。缺失、`null`、字符串 `"0"`、其他无效值及非零 token 都阻断增仓并保留待办重验，不分配 nonce 或登记 Attempt。减仓、撤单不依赖该新增抵押证明，元数据中的抵押字段冲突也不阻断退出。读取 `spotClearinghouseState` 和 `activeAssetData`，保守额度为：
 
 ```text
 min(
@@ -28,9 +28,11 @@ min(
 
 `tokenToAvailableAfterMaintenance` 按 `[token, amount]` 元组中的 token 查找，不能把数组下标当 token。所有金额必须是非负十进制字符串，且 `hold <= total`；拒绝 token 重复、USDC 身份冲突、缺少 token 0、active asset 的 user/coin 不符，以及非 Testnet origin。减法和取最小值采用 Decimal 高精度运算，不经过 JavaScript `number`。额度仍与数量乘以订单限价和卖一较大者得到的名义额比较，不用杠杆放大。若响应提供 `maxTradeSzs`，批准数量还必须不超过双侧数量上限的较小者；缺少该可选字段时没有交易所数量上限证明，原有数量精度、名义额、批准和授权限额仍须通过。
 
-快照保存模式、请求归属、本轮本地观测时间、原始 spot/active 响应及最终保守额度。未返回交易所时间的响应只保留本地观测时间，不补造交易所时间。若返回 `time`，检查其新鲜度并约束签名有效期。登记 Attempt 时从已批准意图重新判定增仓，重新解析证据、计算额度、核数量并检查时效；快照额度与重算结果不一致、缺证、跨轮混用、未来时间或超过 10 秒均拒绝，发生在 nonce 与 Attempt 登记之前。原有 `account_at`、盘口时间、现价和签名到期限制继续生效。成功登记的依据保存在 `hyperliquid:testnet:preflight` calculation 中；失败预检保持原待办重查机制，不产生 Attempt。
+快照保存模式、请求归属、本轮本地观测时间、原始元数据与 spot/active 响应及最终保守额度。登记前重读所保存的元数据，核实抵押 token、市场身份与本轮观测时间；统一账户缺少该证据不能登记增仓。未返回交易所时间的响应只保留本地观测时间，不补造交易所时间。若返回 `time`，检查其新鲜度并约束签名有效期。登记 Attempt 时从已批准意图重新判定增仓，重新解析证据、计算额度、核数量并检查时效；快照额度与重算结果不一致、缺证、跨轮混用、未来时间或超过 10 秒均拒绝，发生在 nonce 与 Attempt 登记之前。原有 `account_at`、盘口时间、现价和签名到期限制继续生效。成功登记的依据保存在 `hyperliquid:testnet:preflight` calculation 中；失败预检保持原待办重查机制，不产生 Attempt。
 
-预检 `/info` 读取串行执行。仅对此路径的 `ECONNRESET` 或 `UND_ERR_SOCKET` 瞬态连接中断最多重读一次，两次共用原 4 秒超时信号；取消、超时、HTTP 错误及解析错误不重试。无跨轮缓存。独立查单、查成交和 `/exchange` 提交不使用这项重读逻辑，登记后仍只提交一次。
+预检 `/info` 按每波最多 3 个并发读取执行。第一波查询模式（仅增仓）、元数据和账户；第二波查询盘口、挂单和代理；统一账户再用第三波查询 spot/active。撤单在两波基础预检后另查单笔 `orderStatus`，为这次独查留出时间。每轮失败时取消尚未完成的同波读取。保留 10 秒新鲜度与登记时严格大于 1 秒的签名余量，不以放宽期限消除延期。
+
+仅对快照读取路径的 `ECONNRESET` 或 `UND_ERR_SOCKET` 瞬态连接中断最多重读一次，两次共用原 4 秒超时信号；重试占用原读取槽位，不增加并发。取消、超时、HTTP 错误及解析错误不重试。无跨轮缓存。独立查单、查成交和 `/exchange` 提交不使用这项重读逻辑，登记后仍只提交一次。
 
 这些限制基于本地 SDK 的查询/active asset 字段定义与合成响应验证。本机验证没有读取真实账户；无源时间的读取无法证明交易所内部快照的原子性，多个接口之间仍可能发生状态变化。可用保证金预检也不保证交易所接受订单或保护组实际生效。
 
@@ -98,5 +100,16 @@ mise exec -- pnpm typecheck
 ```
 
 2026-12-14 统一账户预检修复使用基线 `e82f7d7`、本机缓存 Python SDK 0.24.1 的查询和 active asset 类型定义，以及完全合成的 HTTP 响应。独立红测提交 `5a21fd6`：首次定向运行 51 项，13 通过、38 失败；另行确认缺少抵押依据仍可登记 `dispatch`。修复后同组 51/51 通过；扩充减仓、撤单和超时覆盖后，上述单并发 Testnet/nonce 命令 158/158 通过、无跳过。随后补充的源时间收紧签名到期断言单独重跑通过，`mise exec -- pnpm typecheck` 通过。本次按任务限定未运行 `pnpm check` 或通用签名测试命令，未读取 `.env`、未连接真实网络或账户。
+
+2026-12-14 在基线 `53dc332` 上增量修复抵押元数据与串行预检延期。先添加合成回归、保持生产代码不变，以下命令得到 31 项中 6 通过、25 失败：缺失、无效或非零抵押 token 错误发送订单；减仓每读 1900ms、撤单及传统增仓每读 1550ms、统一增仓每读 1900ms 均延期。
+
+```sh
+mise exec -- node --import tsx --test --test-concurrency=1 \
+  --test-name-pattern='metadata|bounded preflight|bounded concurrency' \
+  tests/scenarios/hyperliquid-testnet-collateral.test.ts \
+  tests/scenarios/hyperliquid-testnet-approval-preflight.test.ts
+```
+
+修复后的四项慢读回归均只登记并发送一次，读取峰值为 2～3，原 10 秒时效与大于 1 秒余量断言均通过。无效统一抵押元数据保持 approved 项和 queued 待办、推进重验时间，nonce、Attempt 与发送均为零。传统模式缺字段继续使用 withdrawable，明确冲突被拒绝；减仓与撤单不依赖新增抵押。首次两文件运行 87/89 通过，另外两项是原串行重试测试的总请求计数和超时注入假设；改为逐请求断言并增加失败时取消同波读取的回归后，抵押专项 63/63 通过。最终上述单并发 Testnet/nonce 专项 189/189 通过，零失败、零跳过，typecheck 与 `git diff --check` 通过。按任务限定免全检，未运行 `pnpm check`；所有响应均来自合成替身，未调用真实交易接口。
 
 测试网鉴权、实际下单、撤单、成交和保护行为均需分别取得授权并记录证据。

@@ -43,7 +43,8 @@ async function read_preflight_info(query: object, signal: AbortSignal): Promise<
   }
 }
 
-const universe = z.object({ universe: z.array(z.object({ name: z.string(), szDecimals: wire_time, isDelisted: z.boolean().optional() })) });
+const universe = z.object({ collateralToken: z.unknown().optional(),
+  universe: z.array(z.object({ name: z.string(), szDecimals: wire_time, isDelisted: z.boolean().optional() })) });
 const market_contexts = z.tuple([universe, z.array(z.unknown())]);
 const asset_context = z.object({ markPx: positive_decimal });
 const clearinghouse = z.object({ time: wire_time, withdrawable: nonnegative_decimal,
@@ -67,7 +68,7 @@ const supported_abstraction = z.enum(["default", "dexAbstraction", "unifiedAccou
 const local_observation = z.object({ text: z.string(), observed_at: z.int().nonnegative() });
 const collateral_evidence = z.object({ origin: z.literal(testnet_origin), user: address, coin: z.string(), dex: z.literal(""),
   observed_at: z.int().nonnegative(), mode: supported_abstraction, withdrawable: nonnegative_decimal,
-  spot: local_observation.optional(), active: local_observation.optional() });
+  meta: local_observation.optional(), spot: local_observation.optional(), active: local_observation.optional() });
 const spot_state = z.object({ time: wire_time.optional(), user: address.optional(),
   balances: z.array(z.object({ coin: z.string(), token: wire_time, total: nonnegative_decimal, hold: nonnegative_decimal })),
   tokenToAvailableAfterMaintenance: z.array(z.tuple([wire_time, nonnegative_decimal])) });
@@ -80,6 +81,20 @@ function get_testnet_collateral_capacity(facts: z.output<typeof testnet_snapshot
   if (evidence.user !== facts.scope.external_account_id || evidence.coin !== facts.asset.coin
     || evidence.dex !== facts.asset.dex || evidence.observed_at !== facts.observed_at) throw new Error("Testnet collateral identity mismatch");
   const times = [evidence.observed_at];
+  if (evidence.mode === "unifiedAccount" && !evidence.meta) throw new Error("Missing Testnet collateral metadata");
+  if (evidence.meta) {
+    const [meta, contexts] = market_contexts.parse(parse_native_json(evidence.meta.text));
+    const asset = meta.universe[facts.asset.index];
+    if (!asset || asset.name !== facts.asset.coin || asset.szDecimals !== facts.asset.szDecimals || asset.isDelisted
+      || meta.universe.filter(entry => entry.name === facts.asset.coin).length !== 1 || meta.universe.length !== contexts.length
+      || evidence.meta.observed_at < evidence.observed_at) throw new Error("Testnet collateral metadata identity mismatch");
+    // Traditional metadata may omit collateralToken. Unified funds require explicit numeric token zero.
+    if (evidence.mode === "unifiedAccount" || meta.collateralToken !== undefined) {
+      const token = wire_time.safeParse(meta.collateralToken);
+      if (!token.success || token.data !== 0) throw new Error("Unsupported Testnet collateral token");
+    }
+    times.push(evidence.meta.observed_at);
+  }
   let available = evidence.withdrawable;
   let max_quantity;
   if (evidence.mode === "unifiedAccount") {
@@ -123,43 +138,58 @@ export async function read_testnet_snapshot(scope: AccountScope, coin: string, s
   if (scope.network !== "testnet") throw new Error("Expected Hyperliquid Testnet scope");
   const user = scope.external_account_id;
   const observed_at = Date.now();
-  // Resolve mode explicitly; zero withdrawable says nothing about account abstraction.
-  const mode = position_effect === "increase"
-    ? supported_abstraction.parse(parse_native_json(await read_preflight_info({ type: "userAbstraction", user }, signal))) : undefined;
-  // Serialize this preflight only: concurrent Testnet info reads can reset each other.
-  const meta = market_contexts.parse(parse_native_json(await read_preflight_info({ type: "metaAndAssetCtxs", dex: "" }, signal)));
-  const state = clearinghouse.parse(parse_native_json(await read_preflight_info({ type: "clearinghouseState", dex: "", user }, signal)));
-  const levels = book.parse(parse_native_json(await read_preflight_info({ type: "l2Book", coin }, signal)));
-  const open = native_open_orders.parse(parse_native_json(await read_preflight_info({ type: "openOrders", dex: "", user }, signal)));
-  const authorized = agents.parse(parse_native_json(await read_preflight_info({ type: "extraAgents", user }, signal)));
-  const positions = state.assetPositions.filter(entry => entry.position.coin === coin);
-  const assets = meta[0].universe.flatMap((asset, index) => asset.name === coin ? [{ asset, index }] : []);
-  const signers = authorized.filter(entry => entry.address === signer_address);
-  const [market] = assets;
-  const [signer] = signers;
-  if (levels.coin !== coin || meta[0].universe.length !== meta[1].length || positions.length > 1
-    || assets.length !== 1 || !market || market.asset.isDelisted || signers.length !== 1 || !signer) {
-    throw new Error("Hyperliquid Testnet snapshot identity mismatch");
-  }
-  const { markPx } = asset_context.parse(meta[1][market.index]);
-  const facts = testnet_snapshot.parse({ scope, asset: { network: "testnet", dex: "", coin, index: market.index, szDecimals: market.asset.szDecimals },
-    observed_at, account_at: state.time, book_at: levels.time, available: state.withdrawable, position: positions[0]?.position.szi ?? "0",
-    bid: levels.levels[0][0]?.px, ask: levels.levels[1][0]?.px, mark: markPx, open_orders: open.length,
-    signer_address, signer_valid_until: signer.validUntil });
-  if (mode) {
-    const evidence: z.output<typeof collateral_evidence> = { origin: testnet_origin, user, coin, dex: "",
-      observed_at, mode, withdrawable: state.withdrawable };
-    if (mode === "unifiedAccount") {
-      if (coin !== "BTC") throw new Error("Unsupported Testnet unified market");
-      const spot = await read_preflight_info({ type: "spotClearinghouseState", user }, signal);
-      evidence.spot = { text: spot, observed_at: Date.now() };
-      const active = await read_preflight_info({ type: "activeAssetData", user, coin }, signal);
-      evidence.active = { text: active, observed_at: Date.now() };
+  const round = new AbortController();
+  const bounded = AbortSignal.any([signal, round.signal]);
+  const read_observation = async (query: object) => ({ text: await read_preflight_info(query, bounded), observed_at: Date.now() });
+  try {
+    // At most three reads per wave: two base waves, then one unified-only wave.
+    // This leaves a separate orderStatus read within the original cancel freshness budget.
+    const [abstraction, metadata, account] = await Promise.all([
+      position_effect === "increase" ? read_observation({ type: "userAbstraction", user }) : undefined,
+      read_observation({ type: "metaAndAssetCtxs", dex: "" }),
+      read_observation({ type: "clearinghouseState", dex: "", user }),
+    ]);
+    // Resolve mode explicitly; zero withdrawable says nothing about account abstraction.
+    const mode = abstraction && supported_abstraction.parse(parse_native_json(abstraction.text));
+    const meta = market_contexts.parse(parse_native_json(metadata.text));
+    const state = clearinghouse.parse(parse_native_json(account.text));
+    const [depth, orders, agents_reply] = await Promise.all([
+      read_observation({ type: "l2Book", coin }), read_observation({ type: "openOrders", dex: "", user }), read_observation({ type: "extraAgents", user }),
+    ]);
+    const levels = book.parse(parse_native_json(depth.text));
+    const open = native_open_orders.parse(parse_native_json(orders.text));
+    const authorized = agents.parse(parse_native_json(agents_reply.text));
+    const positions = state.assetPositions.filter(entry => entry.position.coin === coin);
+    const assets = meta[0].universe.flatMap((asset, index) => asset.name === coin ? [{ asset, index }] : []);
+    const signers = authorized.filter(entry => entry.address === signer_address);
+    const [market] = assets;
+    const [signer] = signers;
+    if (levels.coin !== coin || meta[0].universe.length !== meta[1].length || positions.length > 1
+      || assets.length !== 1 || !market || market.asset.isDelisted || signers.length !== 1 || !signer) {
+      throw new Error("Hyperliquid Testnet snapshot identity mismatch");
     }
-    facts.collateral = z.json().parse(evidence);
-    facts.available = get_testnet_collateral_capacity(facts, Date.now()).available;
+    const { markPx } = asset_context.parse(meta[1][market.index]);
+    const facts = testnet_snapshot.parse({ scope, asset: { network: "testnet", dex: "", coin, index: market.index, szDecimals: market.asset.szDecimals },
+      observed_at, account_at: state.time, book_at: levels.time, available: state.withdrawable, position: positions[0]?.position.szi ?? "0",
+      bid: levels.levels[0][0]?.px, ask: levels.levels[1][0]?.px, mark: markPx, open_orders: open.length,
+      signer_address, signer_valid_until: signer.validUntil });
+    if (mode) {
+      const evidence: z.output<typeof collateral_evidence> = { origin: testnet_origin, user, coin, dex: "",
+        observed_at, mode, withdrawable: state.withdrawable, meta: metadata };
+      if (mode === "unifiedAccount") {
+        if (coin !== "BTC") throw new Error("Unsupported Testnet unified market");
+        [evidence.spot, evidence.active] = await Promise.all([
+          read_observation({ type: "spotClearinghouseState", user }), read_observation({ type: "activeAssetData", user, coin }),
+        ]);
+      }
+      facts.collateral = z.json().parse(evidence);
+      facts.available = get_testnet_collateral_capacity(facts, Date.now()).available;
+    }
+    return facts;
+  } finally {
+    // A failed wave must not leave sibling reads running into the next round.
+    round.abort();
   }
-  return facts;
 }
 
 export async function read_testnet_order(scope: AccountScope, market: string, lookup: OrderLookup, signal: AbortSignal): Promise<ObservationEnvelope> {

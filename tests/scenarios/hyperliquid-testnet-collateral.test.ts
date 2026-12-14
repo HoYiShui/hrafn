@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { account_scope } from "../../src/adapters/exchanges/hyperliquid/scope.js";
-import { read_testnet_fills, read_testnet_order, read_testnet_snapshot, testnet_origin } from "../../src/adapters/exchanges/hyperliquid/testnet-info.js";
+import { get_testnet_increase_capacity, read_testnet_fills, read_testnet_order, read_testnet_snapshot, testnet_origin } from "../../src/adapters/exchanges/hyperliquid/testnet-info.js";
 
 const user = `0x${"a".repeat(40)}`;
 const signer = `0x${"b".repeat(40)}`;
@@ -19,7 +19,7 @@ function create_reader_for_tests(t: TestContext, overrides: Record<string, unkno
   const queries: Record<string, unknown>[] = [];
   const bodies: Record<string, unknown> = {
     userAbstraction: "unifiedAccount",
-    metaAndAssetCtxs: [{ universe: [{ name: "BTC", szDecimals: 4 }] }, [{ markPx: "50" }]],
+    metaAndAssetCtxs: [{ collateralToken: 0, universe: [{ name: "BTC", szDecimals: 4 }] }, [{ markPx: "50" }]],
     clearinghouseState: { time: now, withdrawable: "0", assetPositions: [] },
     l2Book: { time: now, coin: "BTC", levels: [[{ px: "50", sz: "1" }], [{ px: "51", sz: "1" }]] },
     openOrders: [], extraAgents: [{ address: signer, validUntil: now + 60_000 }],
@@ -120,12 +120,56 @@ test("Testnet preflight rejects a response from another origin", async t => {
   await assert.rejects(f.read());
 });
 
-test("Testnet preflight retries a reset once and serializes reads", async t => {
+for (const token of [undefined, null, "0", false, {}, 1, -1, 0.5]) {
+  test(`Testnet unified metadata collateral ${JSON.stringify(token)} blocks token zero funds`, async t => {
+    const f = create_reader_for_tests(t, {
+      metaAndAssetCtxs: [{ collateralToken: token, universe: [{ name: "BTC", szDecimals: 4 }] }, [{ markPx: "50" }]],
+    });
+    await assert.rejects(f.read());
+  });
+}
+
+for (const mode of ["default", "dexAbstraction"]) {
+  for (const token of [undefined, 0, 1, "0", null]) test(`Testnet traditional ${mode} metadata collateral ${JSON.stringify(token)}`, async t => {
+    const f = create_reader_for_tests(t, { userAbstraction: mode,
+      clearinghouseState: { time: now, withdrawable: "17.5", assetPositions: [] },
+      metaAndAssetCtxs: [{ collateralToken: token, universe: [{ name: "BTC", szDecimals: 4 }] }, [{ markPx: "50" }]],
+    });
+    if (token === undefined || token === 0) assert.equal((await f.read()).available, "17.5");
+    else await assert.rejects(f.read());
+  });
+}
+
+for (const effect of ["reduce", "cancel"] as const) test(`Testnet ${effect} ignores conflicting collateral metadata`, async t => {
+  const f = create_reader_for_tests(t, {
+    metaAndAssetCtxs: [{ collateralToken: 1, universe: [{ name: "BTC", szDecimals: 4 }] }, [{ markPx: "50" }]],
+  });
+  const facts = await read_testnet_snapshot(scope, "BTC", signer, new AbortController().signal, effect);
+  assert.equal(facts.collateral, undefined);
+  assert.equal(f.queries.length, 5);
+});
+
+test("Testnet registration revalidates raw collateral metadata", async t => {
+  const f = create_reader_for_tests(t);
+  const facts = await f.read();
+  assert.ok(get_testnet_increase_capacity(facts, now));
+  const evidence = z.record(z.string(), z.json()).parse(facts.collateral);
+  for (const token of [undefined, null, "0", 1]) {
+    const meta = { text: JSON.stringify([{ collateralToken: token, universe: [{ name: "BTC", szDecimals: 4 }] }, [{ markPx: "50" }]]), observed_at: now };
+    assert.equal(get_testnet_increase_capacity({ ...facts, collateral: { ...evidence, meta } }, now), undefined);
+  }
+  delete evidence.meta;
+  assert.equal(get_testnet_increase_capacity({ ...facts, collateral: evidence }, now), undefined);
+});
+
+test("Testnet preflight retries a reset once within bounded concurrency", async t => {
   const f = create_reader_for_tests(t);
   let reset = false;
   let in_flight = 0;
+  let peak = 0;
   f.set_failure(async type => {
-    assert.equal(in_flight++, 0, "preflight reads must not fan out");
+    peak = Math.max(peak, ++in_flight);
+    assert.ok(in_flight <= 3, "preflight must cap concurrent reads at three");
     await Promise.resolve();
     in_flight--;
     if (type === "activeAssetData" && !reset) {
@@ -135,6 +179,7 @@ test("Testnet preflight retries a reset once and serializes reads", async t => {
   });
   assert.equal((await f.read()).available, "60");
   assert.equal(f.queries.filter(q => q.type === "activeAssetData").length, 2);
+  assert.ok(peak >= 2, "serial reads exhaust the freshness budget");
 });
 
 test("Testnet preflight bounds reset retries and never retries non-reset errors", async t => {
@@ -143,8 +188,28 @@ test("Testnet preflight bounds reset retries and never retries non-reset errors"
     f.queries.length = 0;
     f.set_failure(() => { throw Object.assign(new Error("synthetic transport"), { code }); });
     await assert.rejects(f.read());
-    assert.equal(f.queries.length, code === "ECONNRESET" ? 2 : 1);
+    const types = new Set(f.queries.map(query => query.type));
+    assert.equal(types.size, 3, "only the first bounded wave should start");
+    for (const type of types) assert.equal(f.queries.filter(query => query.type === type).length, code === "ECONNRESET" ? 2 : 1);
   }
+});
+
+test("Testnet failed preflight cancels sibling reads without aborting the caller", async t => {
+  const f = create_reader_for_tests(t);
+  let cancelled = 0;
+  f.set_failure(async (type, init) => {
+    if (type === "userAbstraction") throw Object.assign(new Error("unavailable"), { code: "ENOTFOUND" });
+    const signal = init.signal;
+    assert.ok(signal);
+    await new Promise<void>((_resolve, reject) => {
+      signal.addEventListener("abort", () => { cancelled++; reject(signal.reason); }, { once: true });
+    });
+  });
+  const caller = new AbortController();
+  await assert.rejects(read_testnet_snapshot(scope, "BTC", signer, caller.signal), /unavailable/);
+  assert.equal(cancelled, 2);
+  assert.equal(f.queries.length, 3);
+  assert.equal(caller.signal.aborted, false);
 });
 
 test("Testnet aborted preflight does not retry a reset", async t => {
@@ -191,7 +256,8 @@ test("Testnet reset retry shares the original deadline and preserves the caller 
     return controller.signal;
   });
   let original_signal: AbortSignal | undefined;
-  f.set_failure((_type, init) => {
+  f.set_failure((type, init) => {
+    if (type !== "userAbstraction") return;
     assert.ok(init.signal);
     if (!original_signal) {
       original_signal = init.signal;
@@ -204,7 +270,7 @@ test("Testnet reset retry shares the original deadline and preserves the caller 
   });
   const caller = new AbortController();
   await assert.rejects(read_testnet_snapshot(scope, "BTC", signer, caller.signal), { name: "TimeoutError" });
-  assert.equal(f.queries.length, 2);
+  assert.equal(f.queries.filter(query => query.type === "userAbstraction").length, 2);
   assert.equal(caller.signal.aborted, false);
 });
 
