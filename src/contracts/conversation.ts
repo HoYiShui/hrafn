@@ -30,7 +30,8 @@ const context = z.strictObject({ source: reference.optional() });
 const target = z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("proposal"), proposal_ref: z.uuid() }),
   z.strictObject({ kind: z.literal("item"), item_ref: z.uuid() })]);
 const targets = z.array(target).min(1).max(16);
-const processing = z.discriminatedUnion("kind", [completion.extend({ kind: z.literal("done") }),
+const processing = z.discriminatedUnion("kind", [completion.extend({ kind: z.literal("done"),
+  memory_failure_acknowledged: z.literal(true).optional() }),
   z.strictObject({ kind: z.literal("blocking_clarification"), targets,
     question: z.strictObject({ content: completion.shape.basis }) })]);
 const resolution = z.strictObject({ clarification_refs: z.array(z.uuid()).min(1).max(16),

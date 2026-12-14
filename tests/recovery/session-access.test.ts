@@ -549,6 +549,115 @@ for (const mode of ["regenerate", "cancel before regeneration", "cancel after re
   });
 }
 
+test("Session preserves query, registration and cancellation results after memory rejection and an oversized reply", t => {
+  const app = setup_for_tests(t);
+  create_history_version(app);
+  const active = app.send(first, "查询观察，登记一次复查再取消，并记住临时 EMA20 偏好");
+  const claim = app.claim();
+  const rejected = { kind: "rejected", reason: "invalid_reference" };
+  const batch = app.reply(claim, [history_tool("list_watches", {}, "old-list"),
+    history_tool("record_memory", { target: { kind: "create" }, sources: [{ record_ref: active, revision: 1 }],
+      content: "临时 EMA20 偏好" }, "failed-memory"),
+    history_tool("register_watch", { kind: "create", draft: { kind: "observation", purpose: "复查", condition: "前低",
+      trigger: { kind: "review", due_at_ms: Date.now() + 3_600_000 } } }, "saved-registration")]);
+  assert.deepEqual(history_result(app.commit(app.register(claim, batch, 0))).watches, []);
+  assert.deepEqual(app.commit(app.register(claim, batch, 1)).outcome, rejected);
+  const registered = app.commit(app.register(claim, batch, 2)).outcome;
+  assert.equal(registered.kind, "accepted");
+  const receipt = z.object({ watch_ref: z.uuid(), revision: z.int(), registration: z.literal("pending") }).parse(registered.value);
+  assert.equal(app.complete(claim, batch), "completed");
+
+  // The cancellation uses the actual receipt from the previous model turn.
+  const cancellation = app.reply(claim, [history_tool("list_watches", {}, "fresh-list"),
+    history_tool("cancel_watch", { kind: "observation", watch_ref: receipt.watch_ref, expected_revision: receipt.revision,
+      reason: "用户要求取消" }, "saved-cancellation")]);
+  const get_model_request_for_tests = (model_call_ref: string) => JSON.parse(z.string().parse(app.db.prepare("SELECT request_json FROM model_calls WHERE id=?")
+    .get(model_call_ref)?.request_json));
+  const regenerated = get_model_request_for_tests(cancellation.model_call_ref);
+  assert.equal(regenerated.messages.length, 1);
+  const context = JSON.parse(regenerated.messages[0].content).context;
+  assert.equal(context.memory_save_failed, true);
+  assert.deepEqual(context.watch_registrations, [registered.value]);
+  assert.equal(history_result(app.commit(app.register(claim, cancellation, 0))).watches.length, 1);
+  const cancelled = app.commit(app.register(claim, cancellation, 1)).outcome;
+  assert.equal(cancelled.kind, "accepted");
+  assert.deepEqual(cancelled.value, { status: "cancelled", watch_ref: receipt.watch_ref, revision: receipt.revision + 1 });
+  assert.equal(app.complete(claim, cancellation), "completed");
+
+  const independent = "查询到一个复查安排，登记后已取消。";
+  const build_completion_for_tests = (length: number) => history_tool("record_input_processing", { kind: "done", basis: "已核对独立结果",
+    memory_failure_acknowledged: true, outcome: { kind: "reply", reply: { content: independent.padEnd(length, "。") } } });
+  const unacknowledged = app.reply(claim, [history_text(`已记住临时偏好。${independent}`)]);
+  const fresh = get_model_request_for_tests(unacknowledged.model_call_ref);
+  assert.equal(JSON.parse(fresh.messages[0].content).context.memory_save_failed, true);
+  assert.deepEqual(fresh.messages[2].content, [{ type: "tool_result", tool_use_id: "saved-cancellation",
+    content: JSON.stringify(cancelled.value) }]);
+  assert.deepEqual(app.commit(app.register(claim, unacknowledged, 0)).outcome, rejected);
+  assert.equal(app.complete(claim, unacknowledged), "completed");
+  assert.equal(app.result(active)?.state, "pending");
+  const oversized = app.reply(claim, [build_completion_for_tests(4096)]);
+  assert.deepEqual(app.commit(app.register(claim, oversized, 0)).outcome, rejected);
+  assert.equal(app.complete(claim, oversized), "completed");
+  assert.equal(app.result(active)?.state, "pending");
+  assert.equal(app.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key=?").get(`telegram:reply:${active}`)?.n, 0);
+
+  const shorter = app.reply(claim, [build_completion_for_tests(3900)]);
+  app.complete_single_tool(claim, shorter);
+  const result = app.result(active);
+  assert.equal(result?.state, "reply");
+  const reply = z.string().parse(result?.text);
+  assert.match(reply, /记忆.*未成功/s);
+  assert.ok(reply.endsWith(independent.padEnd(3900, "。")));
+  assert.ok(reply.length <= 4096);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE kind='memory'").get()?.n, 0);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM watches WHERE status='cancelled'").get()?.n, 1);
+  assert.deepEqual(app.db.prepare("SELECT tool_name,status FROM tool_calls ORDER BY rowid").all().map(row => [row.tool_name, row.status]), [
+    ["list_watches", "succeeded"], ["record_memory", "failed"], ["register_watch", "succeeded"],
+    ["list_watches", "succeeded"], ["cancel_watch", "succeeded"], ["record_input_processing", "failed"],
+    ["record_input_processing", "failed"], ["record_input_processing", "succeeded"],
+  ]);
+  const next = app.send(first, "继续讨论其他内容");
+  const subsequent = app.reply(claim, [history_text("新输入已读。")]);
+  const next_request = get_model_request_for_tests(subsequent.model_call_ref);
+  assert.equal(next_request.messages.length, 1);
+  assert.equal(JSON.parse(next_request.messages[0].content).context.memory_save_failed, undefined);
+  app.complete_single_tool(claim, subsequent);
+  assert.equal(app.result(next)?.text, "新输入已读。");
+});
+
+test("Session cannot publish independent results after memory failure when the sender loses access", t => {
+  const app = setup_for_tests(t);
+  const active = app.send(first, "查询并保存临时偏好");
+  const claim = app.claim();
+  const batch = app.reply(claim, [read, history_tool("record_memory", { target: { kind: "create" },
+    sources: [{ record_ref: active, revision: 1 }], content: "临时偏好" })]);
+  assert.equal(app.commit(app.register(claim, batch, 0)).outcome.kind, "accepted");
+  assert.deepEqual(app.commit(app.register(claim, batch, 1)).outcome, { kind: "rejected", reason: "invalid_reference" });
+  assert.equal(app.complete(claim, batch), "completed");
+  const finish = app.reply(claim, [history_tool("record_input_processing", { kind: "done", basis: "查询完成",
+    memory_failure_acknowledged: true, outcome: { kind: "reply", reply: { content: "查询结果。" } } })]);
+  const invocation = app.register(claim, finish, 0);
+  const denied = app.access(claim, app.channels([second]));
+  assert.equal(denied.allowed, false);
+  assert.deepEqual(denied.receipts, []);
+  assert.throws(() => app.commit(invocation), /Revoked Session tool batch/);
+  assert.equal(app.access(claim).allowed, false);
+  assert.equal(app.prepare(claim, denied).kind, "blocked");
+  const failed = app.result(active);
+  assert.equal(failed?.state, "failed");
+  assert.match(z.string().parse(failed.notice), /记忆.*未成功/s);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key=?").get(`telegram:reply:${active}`)?.n, 0);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE kind='memory'").get()?.n, 0);
+  const closed = app.withdraw(active, first);
+  assert.equal(closed.state, "withdrawn");
+  assert.match(String(closed.text), /记忆.*未成功/s);
+  app.assert_stopped();
+  const next = app.send(first, "重新获得访问后讨论其他内容");
+  const renewed = app.claim();
+  app.complete_single_tool(renewed, app.reply(renewed, [history_text("新输入已读。") ]));
+  assert.equal(app.result(next)?.text, "新输入已读。");
+});
+
 function create_history_episode(app: HistoryFixture, version: string, time: number, scope: object = {}) {
   const episode_ref = randomUUID();
   const opening = history_record(app, "evidence", { content: { claim: "Synthetic participation" } }, { scope });

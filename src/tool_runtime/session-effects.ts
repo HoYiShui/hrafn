@@ -5,7 +5,7 @@ import { source_version } from "../contracts/facts.js";
 import type { SessionInput } from "../contracts/session.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
 import { market_watch_reply } from "../contracts/watch.js";
-import { build_session_context, get_readable_record, prior_user_discussion, read_session_history } from "../context/conversation.js";
+import { build_session_context, get_memory_failure_notice, get_readable_record, prior_user_discussion, read_session_history } from "../context/conversation.js";
 import { record_evidence } from "../context/evidence.js";
 import { record_fact_attribution } from "../trading/fact-attribution.js";
 import { apply_watch_command } from "../watch/lifecycle.js";
@@ -29,8 +29,17 @@ function record_input_processing(db: DatabaseSync, { input, target, kind }: Sess
     }
   }
   const blocking = args.kind === "blocking_clarification";
-  const outcome = kind === "fixed_watch" ? { kind: "no_reply" as const, reason: "already_addressed", explanation: "Fixed reminder recorded by core" }
+  const memory_failure = kind === "user" ? get_memory_failure_notice(db, input_ref) : undefined;
+  // A mixed result needs a fresh reply: replacing it with only the memory notice would lose the other results.
+  if (memory_failure && !blocking && !args.memory_failure_acknowledged && db.prepare(`SELECT 1 FROM tool_calls
+    WHERE input_id=? AND status='succeeded' AND tool_name NOT IN ('record_memory','record_input_processing') LIMIT 1`).get(input_ref)) return null;
+  let outcome = kind === "fixed_watch" ? { kind: "no_reply" as const, reason: "already_addressed", explanation: "Fixed reminder recorded by core" }
     : blocking ? { kind: "reply" as const, reply: args.question } : args.outcome;
+  if (memory_failure) {
+    const reply = outcome.kind === "reply" && (blocking || args.memory_failure_acknowledged) ? outcome.reply.content : "";
+    outcome = { kind: "reply", reply: { content: reply ? `${memory_failure}\n\n${reply}` : memory_failure } };
+  }
+  if (outcome.kind === "reply" && outcome.reply.content.length > 4096) return null;
   const message_ref = outcome.kind === "reply" ? randomUUID() : null;
   if (outcome.kind === "reply") {
     const http = target.channel === "http";

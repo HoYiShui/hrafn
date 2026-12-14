@@ -119,6 +119,30 @@ export function get_readable_record(db: DatabaseSync, session: string, source: {
   return row && project_model_record(db, session, row, undefined, active, batch);
 }
 
+export function get_memory_failure_notice(db: DatabaseSync, input_ref: string) {
+  const failed = db.prepare(`SELECT t.rowid,t.args_json->>'$.content' content,s.id session_ref,s.default_version_id
+    FROM tool_calls t JOIN inbox_events e ON e.id=t.input_id
+    JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
+    JOIN trading_sessions s ON s.id=c.session_id
+    WHERE t.input_id=? AND t.tool_name='record_memory' AND t.status='failed'`).all(input_ref);
+  if (!failed.length) return;
+  const retries = db.prepare(`SELECT r.id record_ref,r.revision FROM tool_calls t
+    JOIN context_records r ON r.id=t.result_json->>'$.record_ref' AND r.revision=t.result_json->>'$.revision'
+    WHERE t.input_id=? AND t.rowid>? AND t.tool_name='record_memory' AND t.status='succeeded' AND t.canonical_call_id IS NULL
+      AND r.kind='memory' AND r.session_id=? AND r.content_json->>'$.input_ref'=t.input_id
+      AND r.scope_json->>'$.system_version_ref' IS ? AND t.args_json->>'$.content'= ?`);
+  for (const { rowid, content, session_ref, default_version_id } of failed) {
+    const session = z.uuid().parse(session_ref);
+    const retried = retries.all(input_ref, rowid ?? null, session, default_version_id ?? null, content ?? null).some(row => {
+      const current = get_readable_record(db, session, model_memory_ref.parse(row), input_ref);
+      return current?.successor_ref === null;
+    });
+    if (!retried) return "本条输入有记忆保存请求未成功。请使用当前可读、未被替换的上下文记录及其准确版本重试。若依据只有本条消息，请先将其记录为证据。";
+  }
+}
+
+const model_memory_ref = z.object({ record_ref: z.uuid(), revision: z.int().positive() });
+
 export function read_session_history(db: DatabaseSync, session: string, active: string, query: SessionHistoryQuery) {
   return get_session_history_result(db, session, active, query, get_readable_record);
 }
