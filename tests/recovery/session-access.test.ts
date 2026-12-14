@@ -7,16 +7,20 @@ import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
+import { route_api_request } from "../../src/adapters/http/api.js";
 import type { ToolBatch } from "../../src/agent/loop.js";
+import type { SessionRuntime } from "../../src/bootstrap/session-runtime.js";
 import type { SessionInput } from "../../src/contracts/session.js";
 import { build_session_context } from "../../src/context/conversation.js";
 import { parse_session_reply, session_batch_limit } from "../../src/contracts/conversation.js";
-import { order_intent } from "../../src/contracts/order-proposals.js";
-import { present_order_proposal } from "../../src/trading/order-proposals.js";
+import { order_intent, order_publication, order_receipt, type OrderSelection } from "../../src/contracts/order-proposals.js";
+import { present_order_proposal, record_order_confirmation, replace_order_proposal_items } from "../../src/trading/order-proposals.js";
 import { enqueue_proposal_message, get_delivered_topic_proposal } from "../../src/trading/proposal-views.js";
 import { has_approval_barrier, type RunClaim } from "../../src/runtime/run_lifecycle.js";
 import { run_transaction } from "../../src/store/db-connection.js";
 import { database_operations } from "../../src/store/db-operations.js";
+import { open_database } from "../../src/store/db.js";
+import { record_order_choices } from "../../src/tool_runtime/order-choices.js";
 import { session_operations } from "../../src/tool_runtime/session.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, topic_id } from "../scenarios/telegram-fixture.js";
@@ -30,7 +34,7 @@ const read = { type: "tool_use", id: "read", name: "build_session_context", inpu
 const disposition = { type: "tool_use", id: "finish", name: "record_input_processing", input: {
   kind: "done", basis: "original answer", outcome: { kind: "reply", reply: { content: "obsolete answer" } } } };
 
-function setup_for_tests(t: TestContext, path?: string, initialize = !path) {
+function setup_for_tests(t: TestContext, path?: string, initialize = !path, channel: "http" | "telegram" = "telegram") {
   let db = new DatabaseSync(path ?? ":memory:", { timeout: 1000 });
   t.after(() => db.close());
   if (initialize) db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
@@ -49,7 +53,7 @@ function setup_for_tests(t: TestContext, path?: string, initialize = !path) {
     assert.equal(receipt.kind, "receipt");
     return z.looseObject({ state: z.string(), session_ref: z.uuid() }).parse(JSON.parse(receipt.json).result);
   }
-  const { session_ref } = command({ kind: "create", args: { name: "Recovery" } }, first);
+  const { session_ref } = command({ kind: "create", args: { name: "Recovery" } }, channel === "telegram" ? first : undefined);
   const scope_ref = z.uuid().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
   const post = (body: unknown, user?: string, request_id?: string) => command({ kind: "command", session_ref, command: body }, user, request_id);
   const approve = post({ kind: "account_bind", account_ref: "demo-empty" }).approve;
@@ -733,11 +737,12 @@ test("Session cannot publish independent results after memory failure when the s
   assert.equal(app.result(next)?.text, "新输入已读。");
 });
 
-function setup_disk_session_for_tests(t: TestContext) {
+function setup_disk_session_for_tests(t: TestContext, channel: "http" | "telegram" = "telegram") {
   const directory = mkdtempSync(".session-memory-test-");
-  const app = setup_for_tests(t, join(directory, "session.sqlite"), true);
+  const path = join(directory, "session.sqlite");
+  const app = setup_for_tests(t, path, true, channel);
   t.after(() => rmSync(directory, { recursive: true }));
-  return app;
+  return Object.assign(app, { path });
 }
 
 function restart_session_for_tests(app: HistoryFixture, claim: RunClaim) {
@@ -1157,6 +1162,191 @@ for (const mode of ["current", "ended", "revoked", "http"] as const) {
       assert.equal(get_delivered_topic_proposal(app.db,
         { scope_ref: app.scope_ref, source, target_json: JSON.stringify(target), remote_id })?.view_ref, view_ref);
     }
+  });
+}
+
+async function read_http_order_reply_for_tests(app: ReturnType<typeof setup_disk_session_for_tests>, input_ref: string) {
+  const request_id = z.uuid().parse(app.db.prepare("SELECT source_event_id FROM inbox_events WHERE id=?").get(input_ref)?.source_event_id);
+  const db = await open_database(app.path);
+  try {
+    const response = await route_api_request(db, { method: "GET", pathname: `/v1/results/${request_id}`, has_query: true,
+      search_params: new URLSearchParams({ scope: `session:${app.session_ref}` }), signal: new AbortController().signal,
+      get_header: () => undefined, read_json: async () => assert.fail("Unexpected request body"),
+      read_json_text: async () => assert.fail("Unexpected request body") }, { last_poll_at: null, connected: false }, {} as SessionRuntime, "");
+    assert.equal(response.status, 200);
+    return z.object({ kind: z.literal("result"), event_ref: z.literal(input_ref), state: z.literal("reply"), text: z.string(),
+      delivery: z.object({ status: z.literal("available") }) }).parse(response.body).text;
+  } finally {
+    await db.close();
+  }
+}
+
+for (const [kind, mode] of [
+  ["replacement", "http"], ["replacement", "retry"], ["replacement", "delivered"],
+  ["replacement", "superseded"], ["replacement", "version changed"], ["replacement", "wrong version"],
+  ["single decision", "http"], ["single decision", "http on topic"], ["single decision", "retry"], ["single decision", "delivered"],
+  ["grouped decisions", "http"], ["grouped decisions", "retry"], ["grouped decisions", "revoked"],
+  ["grouped decisions", "superseded"], ["grouped decisions", "wrong receipt"], ["grouped decisions", "wrong items"],
+] as const) {
+  test(`Memory #43 recovers committed legacy order results (${kind}, ${mode})`, async t => {
+    const channel = mode === "http" || mode === "http on topic" ? "http" : "telegram";
+    const app = setup_disk_session_for_tests(t, mode === "http" ? "http" : "telegram");
+    const version_ref = create_history_version(app);
+    const binding = app.post(app.approve);
+    assert.equal(binding.state, "active");
+    const intent = order_intent.parse({ action: "place", account_ref: "demo-empty", binding_ref: binding.binding_ref,
+      system_version_ref: version_ref, market: "BTC", side: "buy", position_effect: "increase", method: { kind: "market" },
+      protections: [], quantity: { kind: "absolute", quantity: "0.125", unit: "BTC" }, account_impact: "旧展示中的模型说明" });
+    const original = order_publication.strip().parse(app.post({ kind: "order", items: [intent, intent, intent, intent] }));
+    const { view_ref: original_view, item_refs: items } = original.approve.args;
+    const other = order_publication.strip().parse(app.post({ kind: "order", items: [intent] }));
+    const replacement = { proposal_ref: original.proposal_ref, expected_view_ref: original_view, retained_item_refs: items.slice(0, 3),
+      replacements: [{ kind: "replace" as const, old_item_refs: items.slice(3), new_items: [intent] }] };
+    const [first_item, second_item, third_item] = z.tuple([z.uuid(), z.uuid(), z.uuid(), z.uuid()]).parse(items);
+    const approval: OrderSelection = { view_ref: original_view, decision: "approve",
+      item_refs: kind === "single decision" ? [first_item] : [third_item, first_item] };
+    const deferral: OrderSelection = { ...other.approve.args, decision: "defer" };
+    const selections: OrderSelection[] = [approval, { view_ref: original_view, item_refs: [second_item], decision: "reject" }, deferral];
+    const prior_decision = mode === "wrong receipt"
+      ? order_receipt.strip().parse(app.post({ kind: "record_order_confirmation", args: deferral })) : undefined;
+    const instruction = kind === "replacement" ? `替换展示 ${original_view} 的第 4 项`
+      : kind === "single decision" ? `批准展示 ${original_view} 的第 1 项`
+      : `批准展示 ${original_view} 第 1、3 项，拒绝第 2 项，暂缓展示 ${other.approve.args.view_ref} 第 1 项`;
+    const input_ref = app.send(channel === "http" ? "api-operator" : second, `记住偏好并${instruction}`, channel);
+    const claim = app.claim();
+    const memory = app.reply(claim, [failed_memory_for_tests(input_ref)]);
+    assert.deepEqual(app.commit(app.register(claim, memory, 0)).outcome, { kind: "rejected", reason: "invalid_reference" });
+    assert.equal(app.complete(claim, memory), "completed");
+
+    const tool = kind === "replacement" ? history_tool("replace_proposal_items", { ...replacement,
+      expected_view_ref: mode === "wrong version" ? other.approve.args.view_ref : original_view,
+      replacements: replacement.replacements.map(group => ({ ...group, new_items: [{ kind: "order", intent }] })) })
+      : history_tool("record_order_confirmation", kind === "grouped decisions" ? { choices: selections } : approval);
+    const batch = app.reply(claim, [tool]);
+    const request = app.register(claim, batch, 0);
+    const now = Date.now();
+    // Reproduce 92e44dd's last tool transaction using its persisted result and outbox formats.
+    const { message_ref, view_ref, original_text } = run_transaction(app.db, "write", 1, undefined, () => {
+      const system_ref = z.uuid().parse(app.db.prepare("SELECT system_id FROM trading_sessions WHERE id=?").get(app.session_ref)?.system_id);
+      const seq = z.int().parse(app.db.prepare("SELECT seq FROM inbox_events WHERE id=?").get(input_ref)?.seq);
+      const input: SessionInput = { session_ref: app.session_ref, scope_ref: app.scope_ref, system_ref, version_ref, input_ref, seq, now, channel };
+      let view_ref: string | undefined;
+      let labels: string[] | undefined;
+      let result: { text: string } & Record<string, unknown>;
+      if (kind === "replacement") {
+        const display = replace_order_proposal_items(app.db, input, replacement);
+        assert.equal(display.state, "presented");
+        const { actionable_item_refs: _, ...publication } = display;
+        result = { ...publication, closures: [] };
+        view_ref = publication.approve.args.view_ref;
+        labels = publication.approve.args.item_refs.map((_, index) => String(index + 1));
+      } else if (kind === "single decision") {
+        const decision = record_order_confirmation(app.db, input, approval, {
+          request_id: JSON.stringify(["session_tool", input_ref, approval.view_ref]),
+        });
+        result = order_receipt.parse(decision);
+      } else {
+        const decisions = record_order_choices(app.db, input, selections);
+        assert.ok(decisions);
+        const choices = z.tuple([order_receipt, order_receipt, order_receipt]).parse(decisions.choices);
+        if (prior_decision) choices[2] = prior_decision;
+        if (mode === "wrong items") choices[0] = { ...choices[0], item_refs: [first_item, second_item] };
+        result = { ...decisions, choices };
+      }
+      const message_ref = enqueue_proposal_message(app.db, input, channel === "http" ? { channel } : target,
+        `${channel}:reply:${input_ref}`, result.text, view_ref, labels);
+      app.db.prepare(`UPDATE inbox_events SET semantic_status='processed',processed_at=?,processing_json=? WHERE id=?`)
+        .run(now, JSON.stringify({ kind: "session", result: { session_ref: app.session_ref }, message_ref,
+          tool_call_ref: request.host.tool_call_ref, outcome: { kind: "reply" } }), input_ref);
+      app.db.prepare("UPDATE tool_calls SET status='succeeded',result_json=?,finished_at=? WHERE id=?")
+        .run(JSON.stringify({ ...result, message_ref }), now, request.host.tool_call_ref);
+      return { message_ref, view_ref, original_text: result.text };
+    });
+    assert.equal(app.complete(claim, batch), "completed");
+    app.finalize(claim);
+    const recorded = app.db.prepare("SELECT action FROM proposal_decisions WHERE input_id=? AND outcome='accepted' ORDER BY rowid").all(input_ref);
+    assert.deepEqual(recorded.map(row => row.action), kind === "replacement" ? [] : kind === "single decision" ? ["approve"] : ["approve", "reject", "defer"]);
+    const jobs = app.db.prepare("SELECT item_id FROM jobs WHERE kind='submit_order' ORDER BY rowid").all();
+    assert.deepEqual(jobs.map(row => row.item_id), kind === "replacement" ? [] : kind === "single decision" ? [first_item] : [first_item, third_item]);
+
+    const owner = randomUUID();
+    const retry_at = now + 30_000;
+    const get_message = () => app.db.prepare("SELECT * FROM outbox_messages WHERE id=?").get(message_ref);
+    if (channel === "telegram") {
+      const initial = claim_session_reply_for_tests(app, message_ref, owner, now);
+      database_operations.record_outbox_outcome.run(app.db, { id: message_ref, owner, now, claim_generation: initial.claim_generation,
+        outcome: mode === "delivered" ? { kind: "sent", remote_id: "1001" } : { kind: "rejected", reason: "remote_rejected", retry_at } });
+    }
+    const stored = get_message();
+    assert.ok(stored);
+    assert.equal(JSON.parse(z.string().parse(stored.content_json)).text, original_text);
+    app.reopen_for_tests();
+    let later_view: string | undefined;
+    if (mode === "superseded") {
+      const expected_view_ref = view_ref ?? original_view;
+      const revised_items = app.db.prepare("SELECT item_id FROM proposal_view_items WHERE view_id=? ORDER BY ordinal")
+        .all(expected_view_ref).map(row => z.uuid().parse(row.item_id));
+      const newer = order_publication.strip().parse(app.post({ kind: "replace_proposal_items", args: { ...replacement, expected_view_ref,
+        retained_item_refs: revised_items.slice(0, 3), replacements: [{ kind: "replace", old_item_refs: revised_items.slice(3), new_items: [intent] }] } }));
+      later_view = newer.approve.args.view_ref;
+      const stale = app.post({ kind: "record_order_confirmation", args: { view_ref: expected_view_ref, decision: "approve", item_refs: revised_items.slice(3) } });
+      assert.equal(stale.reason, "stale_view");
+    }
+    if (mode === "version changed") {
+      const { episode_ref } = create_history_episode(app, version_ref, now);
+      const updated = confirm_history_command(app, { kind: "system_version", completed_episode_refs: [episode_ref],
+        content: { trading_logic: "Updated synthetic rules", entry_exit_conditions: "Synthetic entry", position_management: "Synthetic limits" } });
+      assert.notEqual(z.uuid().parse(updated.version_ref), version_ref);
+    }
+    const get_effects = () => ["proposals", "proposal_views", "proposal_items", "proposal_decisions", "proposal_decision_items", "jobs", "order_attempts", "orders"]
+      .map(table => app.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
+    const effects = get_effects();
+    const readback = app.result(input_ref);
+    const text = channel === "http" ? await read_http_order_reply_for_tests(app, input_ref) : z.string().parse(readback?.text);
+    assert.equal(text, readback?.text);
+    const invalid = mode === "wrong receipt" || mode === "wrong version" || mode === "wrong items";
+    if (invalid) assert.match(text, /当前无法查看这条回复/);
+    else assert.match(text, /记忆保存请求未成功/);
+    assert.doesNotMatch(text, /旧展示中的模型说明|已记住|尚未发送订单|复议时间/);
+    if (view_ref) {
+      if (mode === "superseded" || mode === "version changed") {
+        assert.match(text, /原订单展示当前不可用/);
+        assert.doesNotMatch(text, /record_order_confirmation|\/choose/);
+      } else if (!invalid) {
+        assert.ok(text.includes(`/v1/sessions/${app.session_ref}/views/${view_ref}`));
+        assert.match(text, /当前可选项 1,2,3,4/);
+      }
+      if (later_view) assert.ok(!text.includes(later_view));
+    } else if (!invalid) {
+      assert.ok(text.includes(`展示 ${original_view} 第 ${kind === "single decision" ? "1" : "1、3"} 项已批准。`));
+      if (kind === "grouped decisions") {
+        assert.ok(text.includes(`展示 ${original_view} 第 2 项已拒绝。`));
+        assert.ok(text.includes(`展示 ${other.approve.args.view_ref} 第 1 项已暂缓。`));
+      }
+      assert.doesNotMatch(text, /\/choose|record_order_confirmation/);
+    }
+    if (channel === "telegram" && mode !== "delivered") {
+      const retry = claim_session_reply_for_tests(app, message_ref, owner, retry_at);
+      assert.equal(retry.attempts, 2);
+      const identity = { id: message_ref, owner, source, claim_generation: retry.claim_generation };
+      const content_json = retry.content_json;
+      const current = (users: string[], body = content_json, bot = source) => database_operations.is_outbox_claim_current.run(app.db,
+        { ...identity, source: bot, users, content_json: body });
+      assert.equal(current([first]), false);
+      assert.equal(current([second]), false);
+      assert.equal(current([first, second], content_json, "telegram:999"), false);
+      assert.equal(current([first, second], z.string().parse(stored.content_json)), false);
+      const authorized = !invalid && !(view_ref && mode === "superseded");
+      assert.equal(current([first, second]), authorized);
+      if (authorized) assert.deepEqual(JSON.parse(content_json), { text });
+      const sent = authorized && mode !== "revoked";
+      database_operations.record_outbox_outcome.run(app.db, { ...identity, now: retry_at,
+        outcome: sent ? { kind: "sent", remote_id: "1002" } : { kind: "cancelled" } });
+      assert.equal(get_message()?.status, sent ? "sent" : "cancelled");
+      assert.equal(get_message()?.content_json, stored.content_json);
+    } else assert.deepEqual(get_message(), stored);
+    assert.deepEqual(get_effects(), effects);
+    assert.deepEqual(app.result(input_ref)?.text, text);
   });
 }
 

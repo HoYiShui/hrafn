@@ -5,7 +5,7 @@ import { telegram_target } from "../adapters/telegram/protocol.js";
 import { get_recap_command_receipt, read_episode_recap } from "../context/active-recap.js";
 import { get_input_memory_failure, get_legacy_memory_clarification_reply, is_session_reply_current } from "../context/conversation.js";
 import { is_session_clarification_reply_current } from "../context/session-clarifications.js";
-import { get_legacy_memory_proposal_reply } from "../context/session-results.js";
+import { get_legacy_memory_order_reply } from "../context/session-results.js";
 import { is_position_review_current, position_review_prefix } from "../context/position-review.js";
 import { testnet_read_access } from "../contracts/hl-testnet.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
@@ -345,7 +345,9 @@ function is_telegram_session_reply_current(db: DatabaseSync, claim: z.infer<type
   if (row.processing_kind === "session") {
     if (row.input_kind !== "user_message" || !has_committed_session_reply(db, claim.id, input_ref)
       || !is_session_clarification_reply_current(db, input_ref, id.parse(row.session_ref), claim.id)) return false;
-    if (!is_session_reply_current(db, input_ref) && !get_legacy_memory_clarification_reply(db, claim.id, input_ref)) return false;
+    if (!is_session_reply_current(db, input_ref)
+      && !(get_input_memory_failure(db, input_ref) && is_order_message_current(db, claim))
+      && !get_legacy_memory_clarification_reply(db, claim.id, input_ref)) return false;
     if (row.reply_to === null) return true;
     const scope_ref = id.parse(row.scope_id);
     const reply = { source: claim.source, target_json: z.string().parse(row.target_snapshot_json), remote_id: id.parse(row.reply_to) };
@@ -403,7 +405,7 @@ function is_order_message_current(db: DatabaseSync, claim: z.infer<typeof claim_
     || (row.source !== "http" && (typeof row.user_id !== "string" || !claim.users.includes(row.user_id)))) return false;
   const input_ref = id.parse(row.input_ref);
   if (!get_input_memory_failure(db, input_ref)) return true;
-  const text = get_legacy_memory_proposal_reply(db, claim.id, input_ref);
+  const text = get_legacy_memory_order_reply(db, claim.id, input_ref);
   return text !== undefined && claim.content_json === JSON.stringify({ text });
 }
 
@@ -441,7 +443,7 @@ export const outbox_operations = {
     const text = key.startsWith(telegram_reply)
       && get_legacy_memory_clarification_reply(db, claim.id, key.slice(telegram_reply.length), { require_current: false });
     const input_ref = /^(?:telegram|http):reply:(.+)$/u.exec(key)?.[1];
-    const reply = text || (claim.view_id && input_ref && get_legacy_memory_proposal_reply(db, claim.id, input_ref));
+    const reply = text || (input_ref && get_legacy_memory_order_reply(db, claim.id, input_ref));
     return reply ? { ...claim, content_json: JSON.stringify({ text: reply }) } : claim;
   }),
   is_outbox_claim_current: define_operation("read", claim_authorization, (db, claim) => {

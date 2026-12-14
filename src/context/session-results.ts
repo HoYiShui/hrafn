@@ -1,47 +1,108 @@
 import type { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { order_confirmation, order_receipt } from "../contracts/order-proposals.js";
 import { build_memory_failure_notice, get_input_memory_failure, get_readable_record, is_model_session_context_current,
   is_session_context_result_current } from "./conversation.js";
 import { get_current_fact_attribution_receipt } from "../trading/fact-attribution.js";
 import { list_current_order_choices } from "../trading/order-proposals.js";
 import { list_input_watch_registrations } from "./session-search.js";
 
-const legacy_proposal = z.object({ session_ref: z.uuid(), view_ref: z.uuid(), version_ref: z.uuid().nullable(), request_json: z.string(),
-  channel: z.enum(["http", "telegram"]) });
+const legacy_order_reply = z.object({ session_ref: z.uuid(), view_ref: z.uuid().nullable(), version_ref: z.uuid().nullable(),
+  request_json: z.string(), args_json: z.string(), result_json: z.string(), channel: z.enum(["http", "telegram"]),
+  tool_name: z.enum(["create_proposal", "replace_proposal_items", "record_order_confirmation"]) });
 
-export function get_legacy_memory_proposal_reply(db: DatabaseSync, message_ref: string, input_ref: string) {
-  const row = legacy_proposal.safeParse(db.prepare(`SELECT s.id session_ref,s.default_version_id version_ref,v.id view_ref,m.request_json,
-      o.target_snapshot_json->>'$.channel' channel
+const legacy_choices = z.union([order_confirmation.shape.args,
+  z.strictObject({ choices: z.array(order_confirmation.shape.args).min(1).max(24) })]);
+const legacy_decision_receipt = z.union([order_receipt.strip(), z.object({ choices: z.array(order_receipt).min(1).max(24) })]);
+const decision_member = z.object({ item_ref: z.uuid(), ordinal: z.int().positive() });
+const decision_state = { approve: "approved", reject: "rejected", defer: "deferred" } as const;
+const decision_text = { approve: "已批准", reject: "已拒绝", defer: "已暂缓" } as const;
+
+function list_legacy_order_decision_results(db: DatabaseSync, session_ref: string, input_ref: string, args_json: string, result_json: string) {
+  const args = legacy_choices.safeParse(JSON.parse(args_json));
+  const receipt = legacy_decision_receipt.safeParse(JSON.parse(result_json));
+  if (!args.success || !receipt.success) return [];
+  const grouped = "choices" in args.data;
+  const selections = "choices" in args.data ? args.data.choices : [args.data];
+  const results = "choices" in receipt.data ? receipt.data.choices : [receipt.data];
+  if (grouped !== ("choices" in receipt.data) || selections.length !== results.length
+    || new Set(results.map(result => result.decision_ref)).size !== results.length) return [];
+
+  const members = db.prepare(`SELECT m.item_id item_ref,vi.ordinal+1 ordinal FROM proposal_decisions d
+    JOIN inbox_events e ON e.id=d.input_id AND e.principal_json=d.principal_json
+    JOIN proposal_views v ON v.id=d.view_id AND v.sealed_at<=d.created_at
+    JOIN proposal_decision_items m ON m.decision_id=d.id
+    JOIN proposal_view_items vi ON vi.view_id=m.view_id AND vi.item_id=m.item_id
+    JOIN proposal_items i ON i.id=m.item_id AND i.kind='order'
+    WHERE d.id=? AND d.session_id=? AND d.input_id=? AND d.view_id=? AND d.proposal_id=?
+      AND d.action=? AND d.outcome='accepted' AND d.request_id=? AND d.selection_count=?
+      AND d.created_at BETWEEN e.received_at AND e.processed_at
+    ORDER BY vi.ordinal`);
+  const lines: string[] = [];
+  for (const [index, { view_ref, decision, item_refs }] of selections.entries()) {
+    const result = results[index];
+    if (!result || result.state !== decision_state[decision] || result.view_ref !== view_ref) return [];
+    const request_id = JSON.stringify(grouped ? ["session_tool", input_ref, view_ref, decision, item_refs.toSorted()]
+      : ["session_tool", input_ref, view_ref]);
+    const rows = z.array(decision_member).parse(members.all(result.decision_ref, session_ref, input_ref, view_ref, result.proposal_ref,
+      decision, request_id, item_refs.length));
+    const persisted = rows.map(row => row.item_ref);
+    if (!isDeepStrictEqual(persisted.toSorted(), item_refs.toSorted()) || !isDeepStrictEqual(persisted, result.item_refs)) return [];
+    lines.push(`展示 ${view_ref} 第 ${rows.map(row => row.ordinal).join("、")} 项${decision_text[decision]}。`);
+  }
+  return lines;
+}
+
+export function get_legacy_memory_order_reply(db: DatabaseSync, message_ref: string, input_ref: string) {
+  const row = legacy_order_reply.safeParse(db.prepare(`SELECT s.id session_ref,s.default_version_id version_ref,o.view_id view_ref,
+      m.request_json,t.args_json,t.result_json,o.target_snapshot_json->>'$.channel' channel,t.tool_name
     FROM outbox_messages o JOIN inbox_events e ON e.scope_id=o.scope_id AND e.id=?
     JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
-    JOIN trading_sessions s ON s.id=c.session_id AND s.status='active' AND s.route_json=o.target_snapshot_json
+    JOIN trading_sessions s ON s.id=c.session_id AND s.status='active'
     JOIN trading_systems sys ON sys.id=s.system_id AND sys.status<>'archived'
-    JOIN proposal_views v ON v.id=o.view_id AND v.session_id=s.id AND v.sealed_at IS NOT NULL
     JOIN agent_runs r ON r.id=e.run_id AND r.scope_id=e.scope_id
     JOIN tool_calls t ON t.id=e.processing_json->>'$.tool_call_ref' AND t.input_id=e.id AND t.host_call_id=t.id
     JOIN model_calls m ON m.id=t.model_call_id AND m.status='succeeded'
     JOIN agent_steps step ON step.id=m.step_id AND step.id=t.step_id AND step.run_id=r.id
     JOIN checkpoints cp ON cp.id=m.input_checkpoint_id AND cp.run_id=r.id AND cp.state_json->>'$.active_input_ref'=e.id
-    WHERE o.id=? AND o.operation='send' AND e.kind='user_message' AND e.semantic_status='processed'
+    WHERE o.id=? AND o.operation='send' AND o.health_revision IS NULL AND e.kind='user_message' AND e.semantic_status='processed'
       AND e.principal_json->>'$.kind'='user' AND e.processing_json->>'$.kind'='session'
       AND e.processing_json->>'$.result.session_ref'=s.id AND e.processing_json->>'$.message_ref'=o.id
       AND e.processing_json->>'$.outcome.kind'='reply' AND json_type(e.processing_json,'$.memory_failure') IS NULL
-      AND t.tool_name='create_proposal' AND t.status='succeeded' AND t.canonical_call_id IS NULL AND t.claim_generation<=r.claim_generation
+      AND t.tool_name IN ('create_proposal','replace_proposal_items','record_order_confirmation')
+      AND t.status='succeeded' AND t.canonical_call_id IS NULL AND t.claim_generation<=r.claim_generation
       AND NOT (r.error_json->>'$.kind' IS 'access_denied' AND r.error_json->>'$.model_call_ref' IS m.id)
-      AND v.calculation_basis_json->>'$.input_ref'=e.id AND v.id=o.content_json->>'$.session_view'
-      AND t.result_json->>'$.state'='presented' AND t.result_json->>'$.message_ref'=o.id
-      AND t.result_json->>'$.approve.args.view_ref'=v.id AND t.result_json->>'$.proposal_ref'=v.proposal_id
-      AND t.result_json->>'$.text'=v.display_json->>'$.text' AND o.content_json->>'$.text'=v.display_json->>'$.text'
-      AND ((e.source='http' AND e.principal_json->>'$.id'='api-operator' AND o.dedupe_key='http:reply:'||e.id)
-        OR (e.source LIKE 'telegram:%' AND e.payload_json->>'$.target'=o.target_snapshot_json AND o.dedupe_key='telegram:reply:'||e.id))`)
+      AND t.result_json->>'$.message_ref'=o.id AND t.result_json->>'$.text'=o.content_json->>'$.text'
+      AND ((e.source='http' AND e.principal_json->>'$.id'='api-operator' AND o.dedupe_key='http:reply:'||e.id
+          AND o.target_snapshot_json=CASE WHEN t.tool_name='record_order_confirmation' THEN '{"channel":"http"}' ELSE s.route_json END)
+        OR (e.source LIKE 'telegram:%' AND e.payload_json->>'$.target'=o.target_snapshot_json AND o.target_snapshot_json=s.route_json
+          AND o.target_snapshot_json->>'$.topic.kind'='topic' AND o.dedupe_key='telegram:reply:'||e.id))`)
     .get(input_ref, message_ref));
   if (!row.success) return;
   const memory = get_input_memory_failure(db, input_ref);
   if (!memory) return;
-  const { session_ref, view_ref, version_ref, request_json, channel } = row.data;
-  const choices = is_model_session_context_current(db, session_ref, input_ref, request_json)
-    ? list_current_order_choices(db, { session_ref, version_ref, now: Date.now() }, view_ref) : [];
+  const { session_ref, view_ref, version_ref, request_json, channel, tool_name, args_json, result_json } = row.data;
   const notice = build_memory_failure_notice(memory);
+  const context_current = is_model_session_context_current(db, session_ref, input_ref, request_json);
+  if (tool_name === "record_order_confirmation") {
+    if (view_ref !== null || !context_current) return;
+    const lines = list_legacy_order_decision_results(db, session_ref, input_ref, args_json, result_json);
+    if (lines.length) return [notice, ...lines].join("\n");
+    return;
+  }
+  if (!view_ref || !db.prepare(`SELECT 1 FROM proposal_views v JOIN outbox_messages o ON o.view_id=v.id AND o.id=$message_ref
+    WHERE v.id=$view_ref AND v.session_id=$session_ref AND v.sealed_at IS NOT NULL
+      AND v.calculation_basis_json->>'$.input_ref'=$input_ref AND v.id=o.content_json->>'$.session_view'
+      AND v.id=json_extract($result_json,'$.approve.args.view_ref') AND v.proposal_id=json_extract($result_json,'$.proposal_ref')
+      AND v.revision=json_extract($result_json,'$.revision') AND json_extract($result_json,'$.state')='presented'
+      AND json_extract($result_json,'$.approve')=v.display_json->'$.approve' AND o.content_json->>'$.text'=v.display_json->>'$.text'
+      AND (($tool_name='create_proposal' AND v.revision=1) OR ($tool_name='replace_proposal_items' AND EXISTS (
+        SELECT 1 FROM proposal_views prior WHERE prior.id=json_extract($args_json,'$.expected_view_ref')
+          AND prior.proposal_id=json_extract($args_json,'$.proposal_ref') AND prior.proposal_id=v.proposal_id
+          AND prior.session_id=v.session_id AND prior.revision=v.revision-1 AND prior.sealed_at<=v.sealed_at)))`)
+    .get({ message_ref, view_ref, session_ref, input_ref, result_json, tool_name, args_json })) return;
+  const choices = context_current ? list_current_order_choices(db, { session_ref, version_ref, now: Date.now() }, view_ref) : [];
   if (!choices.length) return notice + "\n原订单展示当前不可用。";
   return [notice, `订单提案仍待确认。请先查阅原展示 GET /v1/sessions/${session_ref}/views/${view_ref}。`,
     `当前可选项 ${choices.join(",")}。可通过 HTTP 提交 record_order_confirmation 明确选择。`,
