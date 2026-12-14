@@ -1,5 +1,6 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
+import { watch_registration_receipt } from "../contracts/conversation.js";
 import { episode_evidence_source } from "../contracts/session-history.js";
 import type { SessionHistoryQuery } from "../contracts/session-search.js";
 import { market_watch_source } from "../contracts/watch.js";
@@ -8,7 +9,7 @@ import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
 import { are_model_facts_current, build_episode_context, get_episode_evidence_content, get_episode_history_grants, get_recap_content,
   has_readable_recap_body, is_episode_evidence, is_session_recap } from "./episode-history.js";
 import { can_reference_position_review } from "./position-review.js";
-import { get_session_history_result, is_session_history_snapshot_current, type WatchCancellationBatch } from "./session-search.js";
+import { get_session_history_result, is_session_history_snapshot_current, list_input_watch_registrations, type WatchCancellationBatch } from "./session-search.js";
 
 const readable = `r.session_id=? AND r.account_id IS NULL AND (r.kind IN ('memory','summary','evidence','correction','attribution')
   OR (r.kind='receipt' AND r.source='discussion') OR r.kind='observation' OR ${is_session_recap} OR ${is_episode_evidence})`;
@@ -190,6 +191,13 @@ function are_session_contexts_current(db: DatabaseSync, session: string, active:
     if (typeof snapshot === "object" && snapshot !== null && "history_query" in snapshot
       && (!("input_ref" in snapshot) || snapshot.input_ref !== active)) return false;
     if (!is_session_history_snapshot_current(db, session, snapshot, read_record, batch)) return false;
+    if (typeof snapshot === "object" && snapshot !== null && "watch_registrations" in snapshot) {
+      const saved = z.array(watch_registration_receipt).safeParse(snapshot.watch_registrations);
+      if (!saved.success) return false;
+      const current = new Map(list_input_watch_registrations(db, session, active, batch)
+        .map(({ watch_ref, revision }) => [watch_ref, revision]));
+      if (saved.data.some(({ watch_ref, revision }) => current.get(watch_ref) !== revision)) return false;
+    }
     const context = context_snapshot.safeParse(snapshot);
     const records = context.success && context.data.records ? context.data.records : [snapshot];
     for (const entry of records) {

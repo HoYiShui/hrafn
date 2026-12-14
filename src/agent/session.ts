@@ -3,7 +3,8 @@ import type { MessageCreateParamsNonStreaming, MessageParam } from "@anthropic-a
 import { z } from "zod";
 import { build_session_context, get_session_basis, get_session_input, is_model_session_context_current,
   is_session_context_result_current } from "../context/conversation.js";
-import { is_market_watch_tool, parse_session_reply, session_tools } from "../contracts/conversation.js";
+import { list_input_watch_registrations } from "../context/session-search.js";
+import { is_market_watch_tool, parse_session_reply, session_tools, watch_registration_receipt } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result } from "../contracts/market.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
 
@@ -40,6 +41,8 @@ const system = "You are Hrafn in one TradingSession. Answer the active input in 
   + "If there is something worth reporting, send a single concise reply. Otherwise finish with a reasoned no_reply. "
   + "For other Watch events, the fixed reminder is already queued. Do not repeat it. "
   + "During normal Session dialogue, use register_watch when following a market condition across closes would help. "
+  + "Treat context.watch_registrations as successful registration requests saved for this active input. Acknowledge each new Watch briefly and avoid repeating a successful call. "
+  + "A pending registration confirms the request was saved. Claim active monitoring only when current Watch status and source availability support it. "
   + "Wait for tool results before finishing. If a tool fails, retry with current information when appropriate or explain what failed and what remains unresolved. "
   + "Finish with text up to 4096 characters or record_input_processing. Do not disclose internal IDs.";
 
@@ -47,7 +50,10 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   if (claim.scope.kind !== "session") throw new Error("Expected Session scope");
   const { session_ref, scope_ref } = claim.scope;
   const inputs = visible.map(ref => ({ ...get_session_input(db, scope_ref, ref), active: ref === active }));
-  const context = build_session_context(db, session_ref, scope_ref, active);
+  const registrations = list_input_watch_registrations(db, session_ref, active);
+  const registered_watches = new Set(registrations.map(receipt => receipt.watch_ref));
+  const context = { ...build_session_context(db, session_ref, scope_ref, active),
+    ...(registrations.length && { watch_registrations: registrations.slice(0, 32) }) };
   const basis = get_session_basis(db, session_ref, active);
   const messages: MessageParam[] = [{ role: "user", content: JSON.stringify({ inputs, context, basis }) }];
   const previous = db.prepare(`SELECT m.id,m.request_json,m.response_json,s.tool_call_refs_json FROM model_calls m
@@ -79,7 +85,12 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
         ...(saved?.status === "failed" && { is_error: true }) };
     });
     if (current) {
-      if (results.every(result => is_session_context_result_current(db, session_ref, active, JSON.parse(result.content)))) {
+      if (results.every((result, index) => {
+        const saved: unknown = JSON.parse(result.content);
+        if (!result.is_error && tools[index]?.tool_name === "register_watch"
+          && !registered_watches.has(watch_registration_receipt.parse(saved).watch_ref)) return false;
+        return is_session_context_result_current(db, session_ref, active, saved);
+      })) {
         messages.push({ role: "assistant", content }, { role: "user", content: results });
       }
       continue;

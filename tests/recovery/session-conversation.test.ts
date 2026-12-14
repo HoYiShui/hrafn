@@ -322,6 +322,43 @@ async function confirm_system_for_tests(app: Awaited<ReturnType<typeof setup_for
   return z.uuid().parse((await app.post(session, z.looseObject({}).parse(draft.approve))).version_ref);
 }
 
+test("Session sends the current 15m registration receipt to the model after a stale Watch list", async t => {
+  let version_ref: string;
+  const draft = { kind: "observation", purpose: "观察收盘", condition: "是否收回前低",
+    trigger: { kind: "candle_close", instrument: "BTC", interval: "15m" } };
+  const app = await setup_for_tests(t, (_body, res) => {
+    if (app.requests.length === 1) {
+      answer(res, [tool("list_watches", {}, "older-page"),
+        tool("register_watch", { kind: "create", draft: { ...draft, basis: [{ record_ref: version_ref, revision: 1 }] } }, "wrong-basis")]);
+    } else if (app.requests.length === 2) {
+      answer(res, [text("discard this draft"), tool("list_watches", {}, "sibling-page"),
+        tool("register_watch", { kind: "create", draft }, "saved-watch")]);
+    } else answer(res, [text("已收到。")]);
+  });
+  const session = await app.create("Synthetic 15m Watch");
+  version_ref = await confirm_system_for_tests(app, session);
+  const sent = await app.api(`/v1/messages?scope=session:${session}`, {
+    method: "POST", id: "observe-15m", body: { text: "只观察 BTC 15m 收盘" },
+  });
+  assert.equal(sent.status, 201);
+  const input = z.object({ event_ref: z.uuid() }).parse(await sent.json());
+  await app.start_agent();
+  await wait_for_for_tests(() => app.state("observe-15m") === "processed");
+  assert.equal(app.requests.length, 3);
+  const request = z.string().parse(app.requests[2]);
+  assert.doesNotMatch(request, /older-page|wrong-basis|sibling-page|saved-watch|discard this draft/u);
+  const { messages } = JSON.parse(request);
+  assert.equal(messages.length, 1);
+  const { inputs, context } = JSON.parse(messages[0].content);
+  assert.equal(inputs.find((row: { active: boolean }) => row.active).input_ref, input.event_ref);
+  const receipts = app.db.prepare(`SELECT status,result_json,error_json FROM tool_calls
+    WHERE input_id=? AND tool_name='register_watch' ORDER BY rowid`).all(input.event_ref);
+  assert.deepEqual(receipts.map(row => row.status), ["failed", "succeeded"]);
+  assert.deepEqual(JSON.parse(String(receipts[0]?.error_json)), { kind: "rejected", reason: "invalid_reference" });
+  assert.deepEqual(context.watch_registrations, [JSON.parse(String(receipts[1]?.result_json))]);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM watches WHERE session_id=?").get(session)?.n, 1);
+});
+
 async function verify_telegram_reminder_reply_for_tests(t: TestContext, agent_start: "before_question" | "after_notice") {
   const tg = await create_telegram_fixture_for_tests(t, 781);
   const app = await setup_for_tests(t, (body, res) => answer(res, [text(body.includes("native-question") ? "native-answer" : "silent-watch")]), tg.env);

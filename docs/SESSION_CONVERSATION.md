@@ -63,7 +63,9 @@ chat09b result --scope "session:$sid" --request-id demo-ask-09b
 
 ## 工具与执行边界
 
-模型可引用本 Session 的系统版本、观察、证据、历史讨论和 Memory。核对来源时，用 `chat09b session "$sid"` 查看 `context.records` 和 `context.links`，对照 `record_ref` 和 `revision`。[Session 工具](../src/tool_runtime/README.md)只把当前输入记为未核实证据，可根据可读记录新增 Memory。有已确认系统版本时可申请一次定时复查，取消普通观察须核对修订号。
+模型可引用本 Session 的系统版本、观察、证据、历史讨论和 Memory。核对记录引用时，用 `chat09b session "$sid"` 查看 `context.records` 和 `context.links`，对照 `record_ref` 和 `revision`。Watch 的 `basis` 可省略，填写时须引用当前的证据或更正记录。Memory 的 `sources` 须引用可读且未被替代的 ContextRecord。若素材只在当前消息里，先用 `record_evidence` 保存为未核实证据，再用其成功回执中的 `record_ref` 和 `revision` 保存 Memory。[Session 工具](../src/tool_runtime/README.md)
+
+新模型请求的 `context.watch_registrations` 最多列出当前输入最近 32 条成功提交的普通观察注册回执。即使旧查询结果失效，agent 也能从持久 ToolCall 和适用的 Watch 读取这条写入事实。已取消或已替换的 Watch 不进入新回执列表。续跑时 core 重新检查原输入的权限和回执适用性。回执中的 `pending` 表示注册申请已保存，实际监测状态取决于 Watch 状态和行情来源。有已确认的系统版本时可申请一次定时复查，取消普通观察须核对当前修订号。
 
 模型只读取同一发送者在原渠道和原 Session 更早留下的待澄清原文、追问和引用。Telegram 输入还须匹配原 Topic。固定提醒和行情观察的 Watch 输入没有用户身份，模型收到的澄清列表为空。续跑和读取已保存的工具结果时，core 按原活动输入重新核对澄清来源。待澄清输入仍按原规则阻止确认。
 

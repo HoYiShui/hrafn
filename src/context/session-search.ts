@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { watch_registration_receipt } from "../contracts/conversation.js";
 import { source_version } from "../contracts/facts.js";
 import { session_history_snapshot, type SessionHistoryQuery } from "../contracts/session-search.js";
+import { applicable } from "../watch/lifecycle.js";
 import { episode_history_query, get_episode_history_grants } from "./episode-history.js";
 
 const default_limit = 6;
@@ -130,6 +132,29 @@ function get_episode(db: DatabaseSync, { session_ref, input_ref }: QueryScope, g
     closure: get_evidence(row.closure_record_ref, row.closure_revision) } };
 }
 
+const watch_cancellation_join = `LEFT JOIN tool_calls t ON t.id=w.registration_json->>'$.cancellation.tool_call_ref'
+  AND t.model_call_id=:model AND t.input_id=:input AND t.input_id=w.registration_json->>'$.ended_by'
+  AND t.tool_name='cancel_watch' AND t.status='succeeded' AND t.canonical_call_id IS NULL
+  AND w.status='cancelled' AND t.result_json->>'$.status'=w.status
+  AND t.result_json->>'$.watch_ref'=w.id AND t.result_json->>'$.revision'=w.revision`;
+
+export function list_input_watch_registrations(db: DatabaseSync, session: string, active: string, batch?: WatchCancellationBatch) {
+  // Project the committed effect for this input without reading the model request or its sibling results.
+  const rows = db.prepare(`SELECT w.id watch_ref,r.result_json->>'$.revision' revision,r.result_json->>'$.registration' registration
+    FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
+    JOIN tool_calls r ON r.input_id=e.id AND r.tool_name='register_watch' AND r.status='succeeded' AND r.canonical_call_id IS NULL
+    JOIN model_calls m ON m.id=r.model_call_id AND m.status='succeeded' AND m.provider='anthropic'
+    JOIN agent_steps s ON s.id=m.step_id AND s.id=r.step_id AND s.run_id=e.run_id AND s.status='succeeded'
+    JOIN checkpoints cp ON cp.id=m.input_checkpoint_id AND cp.run_id=s.run_id AND cp.state_json->>'$.active_input_ref'=e.id
+    JOIN watches w ON w.id=r.result_json->>'$.watch_ref' AND w.session_id=c.session_id
+      AND w.kind='observation' AND w.registration_json->>'$.input_ref'=e.id
+    ${watch_cancellation_join}
+    WHERE e.id=:input AND e.kind='user_message' AND c.session_id=:session AND ${applicable}
+      AND (w.status NOT IN ('cancelled','superseded') OR t.id IS NOT NULL)
+    ORDER BY cp.sequence DESC, r.rowid DESC`).all({ session, input: active, model: batch?.input_ref === active ? batch.model_call_ref : null });
+  return z.array(watch_registration_receipt).parse(rows);
+}
+
 function list_watches(db: DatabaseSync, session: string, { limit = default_limit, offset = 0, kind, status }:
   Extract<SessionHistoryQuery, { tool_name: "list_watches" }>["args"], batch?: WatchCancellationBatch) {
   // Reconstruct this batch's input page before filtering and pagination. A later revision invalidates the receipt's match.
@@ -141,11 +166,7 @@ function list_watches(db: DatabaseSync, session: string, { limit = default_limit
       w.created_at created_at_ms,CASE WHEN t.id IS NULL THEN w.finished_at END finished_at_ms,
       w.pinned_version_id version_ref,v.revision version_revision,w.episode_id episode_ref,w.capability_status
     FROM watches w JOIN system_versions v ON v.id=w.pinned_version_id AND v.system_id=w.system_id
-    LEFT JOIN tool_calls t ON t.id=w.registration_json->>'$.cancellation.tool_call_ref'
-      AND t.model_call_id=:model AND t.input_id=:input AND t.input_id=w.registration_json->>'$.ended_by'
-      AND t.tool_name='cancel_watch' AND t.status='succeeded' AND t.canonical_call_id IS NULL
-      AND w.status='cancelled' AND t.result_json->>'$.status'=w.status
-      AND t.result_json->>'$.watch_ref'=w.id AND t.result_json->>'$.revision'=w.revision
+    ${watch_cancellation_join}
     WHERE w.session_id=:session AND (:kind IS NULL OR w.kind=:kind)
   ) SELECT * FROM watch_page_source WHERE :status IS NULL OR status=:status
     ORDER BY created_at_ms DESC,watch_ref DESC LIMIT :limit OFFSET :offset`)
