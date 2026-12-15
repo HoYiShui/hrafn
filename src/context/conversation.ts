@@ -54,13 +54,51 @@ type SessionContextReader = {
 };
 const max_memory_context_depth = 64;
 
+function include_memory_depth(dependencies: MemoryDependencies | undefined, depth: number | undefined) {
+  if (dependencies?.depth !== undefined) {
+    dependencies.depth = depth === undefined ? undefined : Math.max(dependencies.depth, depth);
+  }
+}
+
+function memoize_watch_read<Args extends [string, ...unknown[]], Value>(get_reader: () => SessionContextReader, read: (...args: Args) => Value) {
+  const reads = new Map<string, { value: Value; depth: number }>();
+  const checking = new Set<string>();
+  return (...args: Args) => {
+    const reader = get_reader();
+    const [key] = args;
+    const parent = reader.memory_dependencies;
+    if (checking.has(key)) {
+      include_memory_depth(parent, undefined);
+      return;
+    }
+    const saved = reads.get(key);
+    if (saved && saved.depth <= max_memory_context_depth - reader.checking_memories.size) {
+      include_memory_depth(parent, saved.depth);
+      return saved.value;
+    }
+    const dependencies: MemoryDependencies = { depth: 0 };
+    reader.memory_dependencies = dependencies;
+    checking.add(key);
+    try {
+      const value = read(...args);
+      // Depth exhaustion or re-entry can change the whole recall or just make it partial.
+      if (dependencies.depth !== undefined) reads.set(key, { value, depth: dependencies.depth });
+      return value;
+    } finally {
+      checking.delete(key);
+      reader.memory_dependencies = parent;
+      include_memory_depth(parent, dependencies.depth);
+    }
+  };
+}
+
 function is_model_memory_current(db: DatabaseSync, session: string, reader: SessionContextReader, input_ref: string, record_ref: string,
   batch: WatchCancellationBatch | undefined, validation: ContextValidation) {
   const { checking_memories, memory_dependencies } = reader;
   const { memory_statuses, order_recovery } = validation;
   const remaining_depth = max_memory_context_depth - checking_memories.size;
   if (checking_memories.has(record_ref) || remaining_depth <= 0) {
-    if (memory_dependencies) memory_dependencies.depth = undefined;
+    include_memory_depth(memory_dependencies, undefined);
     return false;
   }
   // Cancellation receipts apply only to their own input and model call.
@@ -94,9 +132,7 @@ function is_model_memory_current(db: DatabaseSync, session: string, reader: Sess
     }
   }
   // Include the depth of cached dependencies in their caller's depth.
-  if (memory_dependencies?.depth !== undefined) {
-    memory_dependencies.depth = depth === undefined ? undefined : Math.max(memory_dependencies.depth, depth);
-  }
+  include_memory_depth(memory_dependencies, depth);
   if (order_recovery && status === "legacy_memory_failure") order_recovery.missing_memory_failure = true;
   return status !== "stale";
 }
@@ -537,7 +573,7 @@ function create_session_context_reader(db: DatabaseSync, session: string): Sessi
   const reader: SessionContextReader = {
     checking_memories: new Set(),
     validation: { memory_statuses: new Map() },
-    get_watch_closes: create_delivered_watch_close_reader(db, session,
+    get_watch_closes: create_delivered_watch_close_reader(db, session, read => memoize_watch_read(() => reader, read),
       (input_ref, model_call_ref) => is_watch_request_current(db, session, reader, input_ref, model_call_ref),
       (active, source) => !!get_session_record(db, session, reader, source, active)),
   };

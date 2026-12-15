@@ -33,7 +33,9 @@ export type WatchReadReceipt = Omit<z.infer<typeof saved_receipt>, "tool_call_re
 const proposal_read = z.looseObject({ view_ref: z.uuid(), current: z.boolean(),
   items: z.array(z.looseObject({ status: z.string(), execution: z.unknown().optional() })) });
 export type LegacyWatchBatch = z.infer<typeof legacy_watch_batch>;
+type DeliveredBrief = z.infer<typeof delivered_brief>;
 type IsWatchRequestReadable = (input_ref: string, model_call_ref: string) => boolean;
+type MemoizeWatchRead = <Args extends [string, ...unknown[]], Value>(read: (...args: Args) => Value) => (...args: Args) => Value | undefined;
 type Source = z.infer<typeof source_version>;
 type Close = { instrument: string; interval: string; close_time_utc: string; close: string };
 type Recall = { closes: Close[]; partial: boolean };
@@ -212,7 +214,7 @@ export function get_watch_request_contexts(db: DatabaseSync, session: string, in
   return contexts;
 }
 
-function list_delivered_watch_checks(db: DatabaseSync, session: string, brief: z.infer<typeof delivered_brief>,
+function list_delivered_watch_checks(db: DatabaseSync, session: string, brief: DeliveredBrief,
   is_request_readable: IsWatchRequestReadable) {
   const { payload_json, target_json, input_ref, terminal_model_call_ref } = brief;
   const target = telegram_target.safeParse(JSON.parse(target_json));
@@ -255,35 +257,33 @@ function list_delivered_watch_checks(db: DatabaseSync, session: string, brief: z
   return checks;
 }
 
-export function create_delivered_watch_close_reader(db: DatabaseSync, session: string,
+function get_verified_watch_read<Value>(read: () => Value) {
+  try {
+    return read();
+  } catch (error) {
+    if (!(error instanceof SyntaxError || error instanceof z.ZodError)) throw error;
+    // A malformed historical request or receipt cannot substantiate a close.
+  }
+}
+
+export function create_delivered_watch_close_reader(db: DatabaseSync, session: string, memoize_read: MemoizeWatchRead,
   is_request_readable: IsWatchRequestReadable, is_basis_readable: (active: string, source: Source) => boolean) {
   let find_brief: ReturnType<typeof prepare_delivered_watch_brief> | undefined;
-  const checks_by_brief = new Map<string, ReturnType<typeof list_delivered_watch_checks>>();
-  const recall_by_input = new Map<string, Recall | undefined>();
-  return function get_delivered_watch_closes(active: string) {
-    if (recall_by_input.has(active)) return recall_by_input.get(active);
-    // A dependency encountered again while validating this input cannot establish recall.
-    recall_by_input.set(active, undefined);
-    let recall: Recall | undefined;
-    try {
+  // The delivery lookup depends only on the input, even when its validation needs another traversal.
+  const briefs = new Map<string, DeliveredBrief | undefined>();
+  const get_checks = memoize_read((_input_ref: string, brief: DeliveredBrief) =>
+    get_verified_watch_read(() => list_delivered_watch_checks(db, session, brief, is_request_readable)));
+  return memoize_read(function get_delivered_watch_closes(active: string) {
+    if (!briefs.has(active)) {
       find_brief ??= prepare_delivered_watch_brief(db);
       const brief = delivered_brief.safeParse(find_brief.get(session, active, session));
-      if (brief.success) {
-        const { input_ref } = brief.data;
-        if (!checks_by_brief.has(input_ref)) {
-          checks_by_brief.set(input_ref, undefined);
-          checks_by_brief.set(input_ref, list_delivered_watch_checks(db, session, brief.data, is_request_readable));
-        }
-        const checks = checks_by_brief.get(input_ref);
-        if (checks) recall = get_readable_watch_closes(checks, source => is_basis_readable(active, source));
-      }
-    } catch (error) {
-      if (!(error instanceof SyntaxError || error instanceof z.ZodError)) throw error;
-      // A malformed historical request or receipt cannot substantiate a close.
+      briefs.set(active, brief.success ? brief.data : undefined);
     }
-    recall_by_input.set(active, recall);
-    return recall;
-  };
+    const brief = briefs.get(active);
+    if (!brief) return;
+    const checks = get_checks(brief.input_ref, brief);
+    if (checks) return get_verified_watch_read(() => get_readable_watch_closes(checks, source => is_basis_readable(active, source)));
+  });
 }
 
 function get_readable_watch_closes(checks: NonNullable<ReturnType<typeof list_delivered_watch_checks>>,

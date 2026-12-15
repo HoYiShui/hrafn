@@ -8,7 +8,8 @@ import { test, type TestContext } from "node:test";
 import { Decimal } from "decimal.js";
 import { z } from "zod";
 import { create_hyperliquid_market } from "../../src/adapters/exchanges/hyperliquid/public-market.js";
-import { get_input_memory_failure, get_readable_record, get_session_input } from "../../src/context/conversation.js";
+import { build_session_context, get_input_memory_failure, get_readable_record, get_session_input,
+  is_session_context_result_current } from "../../src/context/conversation.js";
 import { parse_session_reply, session_request } from "../../src/contracts/conversation.js";
 import { candle_interval, candle_interval_ms, candles_result, market_candle } from "../../src/contracts/market.js";
 import { candle_query, parse_watch_candle } from "../../src/contracts/market-watch.js";
@@ -184,7 +185,7 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000, db_p
   }
   return { get db() { return db; }, run, slot, scope_ref, session_ref, draft, command_for_tests, btc_ref, eth_ref, create_session_for_tests,
     register_for_tests, sample_for_tests, cancel_for_tests, events_for_tests, start_model_for_tests, replies_for_tests, claim_reply_for_tests,
-    advance_for_tests, recover_for_tests, reopen_for_tests, deliver_for_tests, ask_for_tests };
+    advance_for_tests, recover_for_tests, reopen_for_tests, deliver_for_tests, ask_for_tests, post_for_tests };
 }
 
 test("the first close Watch request carries three closed OHLCV bars per due interval", async t => {
@@ -1171,6 +1172,124 @@ test("six Session dialogues with three model Memories share recall reads and rec
   grant.revoke();
   assert.equal(current.access_for_tests().allowed, false);
   assert.deepEqual(queries, { delivery: 8, tools: 2, receipt: 1 });
+});
+
+test("a Watch close backed by Memory respects the depth limit in either cache order", async t => {
+  const f = start_siblings_for_tests(t);
+  f.deliver_for_tests("500");
+  f.cancel_for_tests(f.btc_ref);
+  f.cancel_for_tests(f.eth_ref);
+  const finish = { name: "record_input_processing", input: { kind: "done", basis: "Synthetic fixture",
+    outcome: { kind: "no_reply", reason: "no_action_required", explanation: "Synthetic fixture" } } };
+  const ask = (text: string) => {
+    const accepted = f.ask_for_tests(text);
+    assert.ok(accepted?.kind === "accepted");
+    return accepted.event_ref;
+  };
+  const complete = (turn: ReturnType<typeof f.start_model_for_tests>) =>
+    f.start_model_for_tests(f.scope_ref, [user_id], turn.claim).complete_for_tests(finish);
+  const record_ref = z.object({ record_ref: z.uuid(), revision: z.literal(1) });
+  const post_command_for_tests = (command: object) => f.post_for_tests({ kind: "command", session_ref: f.session_ref, command },
+    { channel: "telegram", source, user_id, raw: "synthetic", target: { channel: "telegram", chat_id,
+      topic: { kind: "topic", topic_id: "10" } } });
+  const record_evidence_for_tests = (derived_from?: z.infer<typeof record_ref>) => {
+    const unknown = { kind: "unknown", reason: "Not supplied" };
+    const result = post_command_for_tests({ kind: "record_evidence", args: {
+      kind: "evidence", content: {
+        claim: "Synthetic evidence", sources: derived_from ? [{ kind: "record", source: derived_from }] : [{ kind: "current_input" }],
+        event_time: unknown, published_time: unknown, acquired_time: unknown, market: { kind: "not_applicable", reason: "No quote" },
+        verification: { kind: "unverified", limitations: "Synthetic fixture" }, assessments: [], dependents: [],
+      },
+    } });
+    assert.equal(result.state, "recorded");
+    return record_ref.parse(result);
+  };
+  const root = record_evidence_for_tests();
+  f.deliver_for_tests("501");
+  const write_memory = (round: number, previous?: z.infer<typeof record_ref>) => {
+    const active = ask(`保存合成记忆 ${round}`);
+    const turn = f.start_model_for_tests();
+    if (previous) assert.ok(turn.step.model.request_json.includes(previous.record_ref), `Memory ${round} cites its predecessor`);
+    const { request, model_call_ref } = turn.reply_for_tests({ name: "record_memory", input: { target: { kind: "create" },
+      sources: [root], content: `Synthetic Memory ${round}` } });
+    f.run(ops.register_session_tool, { ...turn.auth, request });
+    const { outcome } = f.run(ops.commit_session_tool, { ...turn.auth, request });
+    if (round < 65) {
+      assert.equal(outcome.kind, "accepted");
+      assert.equal(f.run(ops.record_step_completion, { claim: turn.claim, model_call_ref }), "completed");
+      complete(turn);
+      return { active, memory: record_ref.parse(outcome.value), request: turn.step.model.request_json };
+    }
+    assert.deepEqual(outcome, { kind: "rejected", reason: "item_not_applicable" });
+    const saved = f.db.prepare("SELECT status,result_json FROM tool_calls WHERE id=?").get(request.host.tool_call_ref);
+    assert.equal(saved?.status, "succeeded");
+    return { active, memory: record_ref.parse(JSON.parse(z.string().parse(saved.result_json))), request: turn.step.model.request_json };
+  };
+  let previous: z.infer<typeof record_ref> | undefined;
+  for (let round = 1; round <= 63; round++) previous = write_memory(round, previous).memory;
+  assert.ok(previous);
+  const evidence = record_evidence_for_tests(previous);
+  f.deliver_for_tests("502");
+  f.register_for_tests({ ...btc, basis: [evidence] });
+  f.sample_for_tests(f.slot, "101");
+  f.start_model_for_tests().complete_for_tests("Synthetic Watch analysis backed by Memory 63");
+  assert.match(f.deliver_for_tests("503"), /Core 已验收盘（UTC）.*BTC 1h/);
+  t.mock.timers.tick(1);
+
+  // Roll the older Memories and derived evidence out of the model snapshot. The close is Memory 64's only path to Memory 63.
+  for (let index = 0; index < 5; index++) {
+    record_evidence_for_tests();
+    assert.equal(post_command_for_tests({ kind: "discuss", text: `Synthetic discussion ${index}` }).state, "discussed");
+  }
+  const shallow = write_memory(64);
+  assert.ok(!shallow.request.includes(previous.record_ref) && !shallow.request.includes(evidence.record_ref));
+  const deep = write_memory(65, shallow.memory);
+  for (const { request } of [shallow, deep]) assert.deepEqual(get_recall_for_tests(request), expected_recall_for_tests(f.slot));
+  const read = (source: z.infer<typeof record_ref>) => get_readable_record(f.db, f.session_ref, source, deep.active);
+  const deep_row = f.db.prepare("SELECT content_json FROM context_records WHERE id=?").get(deep.memory.record_ref);
+  const deep_snapshot = { ...deep.memory, content_json: z.string().parse(deep_row?.content_json) };
+  const current = (records: unknown[]) => is_session_context_result_current(f.db, f.session_ref, deep.active,
+    { context_json: JSON.stringify({ records }) });
+
+  for (const order of ["deep first", "shallow first"]) {
+    const deep_first = order === "deep first";
+    await t.test(`independent readers, ${order}`, () => {
+      const reads = deep_first ? [deep.memory, shallow.memory] : [shallow.memory, deep.memory];
+      assert.deepEqual(reads.map(source => read(source)?.record_ref ?? null),
+        deep_first ? [null, shallow.memory.record_ref] : [shallow.memory.record_ref, null]);
+    });
+    await t.test(`shared reader, ${order}`, sub => {
+      const shallow_snapshot = read(shallow.memory);
+      assert.ok(shallow_snapshot);
+      const queries = count_recall_queries_for_tests(sub, f.db);
+      // Projection skips unreadable records and continues with the same reader, newest first.
+      if (deep_first) {
+        const records = build_session_context(f.db, f.session_ref, f.scope_ref, deep.active).records;
+        assert.equal(records.find(row => row.kind === "memory")?.record_ref, shallow.memory.record_ref);
+      } else {
+        assert.equal(current([shallow_snapshot, deep_snapshot]), false);
+      }
+      assert.deepEqual(queries, { delivery: 2, tools: 1, receipt: 1 });
+    });
+  }
+
+  await t.test("a cyclic Memory cannot substantiate a Watch close", () => {
+    const self = read(previous);
+    assert.ok(self);
+    const original = z.object({ id: z.uuid(), request_json: z.string() }).parse(f.db.prepare(`SELECT m.id,m.request_json
+      FROM tool_calls t JOIN model_calls m ON m.id=t.model_call_id
+      WHERE t.tool_name='record_memory' AND t.canonical_call_id IS NULL AND t.result_json->>'$.record_ref'=?`).get(previous.record_ref));
+    const request = close_request.parse(JSON.parse(original.request_json));
+    const snapshot = JSON.parse(request.messages[0].content);
+    snapshot.context.records.unshift(self);
+    request.messages[0].content = JSON.stringify(snapshot);
+    f.db.exec("DROP TRIGGER model_calls_identity_immutable; DROP TRIGGER model_calls_success_immutable");
+    const replace = f.db.prepare("UPDATE model_calls SET request_json=? WHERE id=?");
+    replace.run(JSON.stringify(request), original.id);
+    assert.equal(read(shallow.memory), undefined);
+    replace.run(original.request_json, original.id);
+    assert.equal(read(shallow.memory)?.record_ref, shallow.memory.record_ref);
+  });
 });
 
 test("a Memory whose saved model context refers to itself is unreadable", t => {
