@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { nonnegative_decimal, positive_decimal } from "../adapters/exchanges/hyperliquid/native.js";
 import { native_order_status, type OrderObservation } from "../adapters/exchanges/hyperliquid/observations.js";
@@ -8,7 +9,7 @@ import { TestnetDecimal } from "./hl-testnet-grant.js";
 import { get_testnet_saved_fill_bounds, has_unresolved_testnet_protection_type, list_testnet_order_snapshots_by_oid,
   type OrderSnapshot } from "./hl-testnet-order-evidence.js";
 import { protected_cancel_basis, protected_parent_anchor, testnet_order_identity, testnet_request,
-  type ProtectedCancelBasis, type TestnetOrderIdentity } from "./hl-testnet-records.js";
+  type ProtectedCancelBasis, type TestnetAttemptScope, type TestnetOrderIdentity, type TestnetRequest } from "./hl-testnet-records.js";
 
 export const testnet_terminal_status = z.enum(["filled", "cancelled", "rejected"]);
 export const testnet_target_status = z.enum(["open", "partially_filled", ...testnet_terminal_status.options]);
@@ -29,6 +30,39 @@ export function get_previous_testnet_cancel(db: DatabaseSync, account_ref: strin
     ORDER BY (a.status IN ('running','response_lost','succeeded')) DESC,a.rowid DESC LIMIT 1`).get(account_ref, order_ref);
   // A submission receipt can arrive late. Only the persisted reconciliation outcome establishes failure.
   return row && z.object({ attempt_ref: z.uuid(), failed_attempt_ref: z.uuid().nullable() }).parse(row);
+}
+
+export function has_testnet_protected_cancel_receipt(db: DatabaseSync, placement: TestnetAttemptScope & { sent_at: number },
+  request: Extract<TestnetRequest, { operation_key: "place" }>, identity: TestnetOrderIdentity,
+  { oid, cloid, created_at }: Pick<OrderSnapshot, "oid" | "cloid" | "created_at">, cancel_ref?: string) {
+  if (identity.role === "parent" || request.orders.length < 2 || cloid !== identity.cloid) return false;
+  // Registration sets sent_at before dispatch. Only a recognized exchange reply proves this cancel reached the exchange.
+  const received = db.prepare(`SELECT a.request_json FROM orders o
+    JOIN order_attempts a ON a.request_json->>'$.target.order_ref'=o.id
+    JOIN context_records r ON r.id=a.receipt_record_id AND r.account_id=a.account_id AND r.session_id=a.session_id
+      AND r.scope_json->>'attempt_ref'=a.id AND r.scope_json->>'binding_ref'=a.binding_id
+    WHERE o.attempt_id=? AND o.account_id=? AND o.origin_session_id=? AND o.exchange_namespace='perp'
+      AND o.attribution_source='submission' AND o.exchange_order_id=?
+      AND o.native_relationship_json->>'cloid'=? AND o.native_relationship_json->>'role'=?
+      AND a.account_id=o.account_id AND a.session_id=o.origin_session_id AND a.binding_id=? AND a.operation_key='cancel'
+      AND a.request_json->>'$.target.protection.attempt_ref'=o.attempt_id AND (? IS NULL OR a.id=?)
+      AND a.sent_at>=? AND a.sent_at<=? AND (a.finished_at IS NULL OR a.finished_at>=?)
+      AND r.kind='receipt' AND r.source='hyperliquid:testnet:submission' AND r.observed_at>=a.sent_at
+      AND r.content_json->>'kind'='cancel_report' AND r.content_json->>'state' IN ('acknowledged','rejected')`)
+    .all(placement.attempt_ref, placement.account_ref, placement.session_ref, oid, identity.cloid, identity.role,
+      placement.binding_ref, cancel_ref ?? null, cancel_ref ?? null, placement.sent_at, created_at, created_at);
+  return received.some(row => {
+    const parsed = testnet_request.safeParse(JSON.parse(z.string().parse(row.request_json)));
+    if (!parsed.success || parsed.data.operation_key !== "cancel") return false;
+    const cancel = parsed.data;
+    const { target } = cancel;
+    const basis = target.protection;
+    return basis !== undefined && target.filled_quantity !== undefined && target.oid === oid
+      && cancel.market === request.market && isDeepStrictEqual(cancel.scope, request.scope)
+      && basis.action_hash === request.action_hash && basis.read_revision === request.read_revision
+      && cancel.read_revision === request.read_revision && created_at >= basis.updated_at
+      && isDeepStrictEqual(target.identity, identity) && isDeepStrictEqual(basis.identity, identity);
+  });
 }
 
 type RestOrder = Extract<OrderObservation, { source: "rest_order_status" }>;

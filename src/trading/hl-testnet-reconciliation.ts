@@ -12,8 +12,8 @@ import { enqueue_testnet_notice_if_current, type TestnetNoticeDelivery } from ".
 import { build_testnet_order_snapshot, get_testnet_fill_history_bounds, get_testnet_saved_fill_bounds,
   has_unresolved_testnet_protection_type, list_testnet_order_snapshots_by_oid,
   type OrderSnapshot, type RestOrderStatus, type SnapshotCumulativeConflict } from "./hl-testnet-order-evidence.js";
-import { is_compatible_testnet_protection_type, is_protected_cancel_conversion, is_protected_cancel_order,
-  is_untyped_testnet_protection_conversion } from "./hl-testnet-protected-cancel.js";
+import { has_testnet_protected_cancel_receipt, is_compatible_testnet_protection_type, is_protected_cancel_conversion,
+  is_protected_cancel_order, is_untyped_testnet_protection_conversion } from "./hl-testnet-protected-cancel.js";
 import { record_testnet_evidence, require_testnet_update, testnet_request, type TestnetAttemptScope,
   type TestnetOrderIdentity, type TestnetRequest } from "./hl-testnet-records.js";
 
@@ -552,8 +552,13 @@ function apply_protected_cancel_observations(db: DatabaseSync, row: Row,
       throw new TestnetEvidenceConflict();
     }
     const candidate = build_testnet_order_snapshot(order, identity.cloid);
-    if (untyped) record_testnet_protection_type_if_pending(db, placement_scope,
-      { observation: order, observed_at_ms: observed_at }, snapshots, candidate, now);
+    if (untyped) {
+      if (!has_testnet_protected_cancel_receipt(db, placement_scope, placement, identity, candidate, row.attempt_ref)) {
+        throw new TestnetEvidenceConflict();
+      }
+      record_testnet_protection_type_if_pending(db, placement_scope,
+        { observation: order, observed_at_ms: observed_at }, snapshots, candidate, now);
+    }
     snapshots = [...snapshots, candidate].sort((a, b) => a.exchange_updated_at - b.exchange_updated_at);
     const { terminal } = get_testnet_trigger_bounds(snapshots);
     const bounds = get_testnet_saved_fill_bounds(db, target.order_ref, oid, snapshots, target.filled_quantity);
@@ -629,6 +634,9 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
     const { identity, order } = entry;
     const oid = oids?.get(identity.cloid);
     const all_snapshots = oid === undefined ? [] : snapshots_by_oid?.get(oid) ?? [];
+    // Recheck the stored snapshots, including those written before receipt matching was required.
+    if (request.operation_key === "place" && all_snapshots.some(snapshot => snapshot.pending_type
+      && !has_testnet_protected_cancel_receipt(db, row, request, identity, snapshot))) throw new TestnetEvidenceConflict();
     const pending_type = has_unresolved_testnet_protection_type(all_snapshots);
     const snapshots = all_snapshots.filter(snapshot => !snapshot.pending_type);
     if (pending_type) get_testnet_trigger_bounds(all_snapshots, order);

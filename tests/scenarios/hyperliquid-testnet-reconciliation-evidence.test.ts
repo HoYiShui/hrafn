@@ -16,7 +16,7 @@ import { session_operations } from "../../src/tool_runtime/session.js";
 import { account_read_operations } from "../../src/trading/account-read.js";
 import { testnet_reconciliation_operations } from "../../src/trading/hl-testnet-reconciliation.js";
 import { testnet_execution_operations } from "../../src/trading/hl-testnet-execution.js";
-import { record_testnet_evidence, testnet_order_identity, testnet_request, testnet_scope,
+import { record_testnet_evidence, testnet_cancel_target, testnet_order_identity, testnet_request, testnet_scope,
   type TestnetOrderIdentity } from "../../src/trading/hl-testnet-records.js";
 import { record_proposal_decision, seal_proposal_view } from "../../src/trading/proposal-views.js";
 
@@ -79,8 +79,9 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
     return { session_ref, system_ref, binding_ref, scope_ref };
   });
 
-  function start_attempt_for_tests(operation: { operation_key: "place" } | { operation_key: "cancel"; target_ref: string;
-    preflight: ObservationEnvelope; reply: "acknowledged" | "rejected" }, at: number) {
+  function start_attempt_for_tests(operation: { operation_key: "place" } | { operation_key: "cancel";
+    target: z.input<typeof testnet_cancel_target>; preflight: ObservationEnvelope;
+    reply: "acknowledged" | "rejected" | "unresolved" | undefined }, at: number) {
     return run_transaction(db, "write", 1, undefined, () => {
       const proposal_ref = randomUUID();
       const view_ref = randomUUID();
@@ -109,12 +110,12 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
       const evidence_scope = { attempt_ref, account_ref, session_ref, binding_ref };
       const cancel = operation.operation_key === "cancel";
       const calculation_ref = record_testnet_evidence(db, evidence_scope, "calculation", "preflight", cancel ? { cancel: operation.preflight } : {}, at);
-      const receipt_ref = cancel ? record_testnet_evidence(db, evidence_scope, "receipt", "submission",
-        { kind: "cancel_report", state: operation.reply }, at + 20) : null;
+      const receipt_ref = cancel && operation.reply ? record_testnet_evidence(db, evidence_scope, "receipt", "submission",
+        operation.reply === "unresolved" ? { kind: "unresolved" } : { kind: "cancel_report", state: operation.reply }, at + 20) : null;
       const request = testnet_request.parse({ mode: "hyperliquid_testnet", market, scope, operation_key: operation.operation_key,
         client_order_id: cancel ? `0x${"78".repeat(16)}` : cloid, signer_address: `0x${"56".repeat(20)}`,
         grant: { grant_ref: randomUUID(), fingerprint: "0".repeat(64) }, read_revision: 1, nonce: at, expires_at_ms: now,
-        notional_usdc: "100", action_hash: "0".repeat(64), ...(cancel ? { target: { order_ref: operation.target_ref, oid: "42", identity: parent } }
+        notional_usdc: "100", action_hash: "0".repeat(64), ...(cancel ? { target: operation.target }
           : { orders: [parent, ...(grouped ? [take_profit] : []), ...(grouped === "both" ? [stop] : [])] }) });
       db.prepare(`INSERT INTO order_attempts (id,item_id,account_id,session_id,binding_id,client_order_id,operation_key,request_json,
         calculation_record_id,receipt_record_id,status,schema_version,created_at,sent_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?,?)`)
@@ -123,6 +124,7 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
       db.prepare(`INSERT INTO jobs (id,kind,scope_id,attempt_id,dedupe_key,payload_json,schema_version,status,available_at,max_attempts,created_at)
         VALUES (?,'reconcile_order',?,?,?,?,1,'queued',0,3,?)`).run(randomUUID(), scope_ref, attempt_ref, `reconcile_order:${attempt_ref}`, testnet_job, at);
       return {
+        attempt_ref,
         run(observations: ObservationEnvelope[], rows: object[] | null = [], page_scope = scope) {
           return run_transaction(db, "write", 1, undefined, () => {
             db.prepare(`UPDATE jobs SET available_at=CASE WHEN attempt_id=? THEN 0 ELSE ? END
@@ -169,8 +171,17 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
   const cancel_at = sent_at + 2500;
   function cancel_for_tests(reply: "acknowledged" | "rejected" = "acknowledged") {
     const target_ref = z.uuid().parse(order()?.id);
-    return start_attempt_for_tests({ operation_key: "cancel", target_ref, reply,
+    return start_attempt_for_tests({ operation_key: "cancel", target: { order_ref: target_ref, oid: "42", identity: parent }, reply,
       preflight: order_for_tests("open", "0.7", sent_at + 10, { by_oid: true, observed_at: cancel_at - 70 }) }, cancel_at);
+  }
+  function cancel_protection_for_tests(identity: TestnetOrderIdentity, oid: number, updated_at: number,
+    reply?: "acknowledged" | "rejected" | "unresolved", original_ref = place.attempt_ref) {
+    const order_ref = z.uuid().parse(db.prepare("SELECT id FROM orders WHERE exchange_order_id=?").get(String(oid))?.id);
+    return start_attempt_for_tests({ operation_key: "cancel", reply,
+      target: testnet_cancel_target.parse({ order_ref, oid: String(oid), identity, filled_quantity: "0",
+        protection: { version: 1, attempt_ref: original_ref, action_hash: "0".repeat(64), read_revision: 1, identity,
+          created_at: sent_at, updated_at, parent: { oid: "42", cloid: parent.cloid, updated_at, status: "filled" } } }),
+      preflight: order_for_tests("open", "1", updated_at, { identity, oid, by_oid: true, observed_at: cancel_at - 70 }) }, cancel_at);
   }
   function approve_next_place_for_tests() {
     return run_transaction(db, "write", 1, undefined, () => {
@@ -199,8 +210,9 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
           open_orders: 0, signer_address: grant.signer_address, signer_valid_until: grant.expires_at_ms } });
     });
   }
-  return { get db() { return db; }, place, parent, take_profit, stop, order, order_for_tests, fill_for_tests, cancel_for_tests, restart_for_tests,
-    approve_next_place_for_tests, register_place_for_tests, sent_at, cancel_at, access, scope, session_ref };
+  return { get db() { return db; }, place, parent, take_profit, stop, order, order_for_tests, fill_for_tests, cancel_for_tests,
+    cancel_protection_for_tests, restart_for_tests, approve_next_place_for_tests, register_place_for_tests,
+    sent_at, cancel_at, access, scope, session_ref };
 }
 
 function triggered_limit_for_tests(at: number, order_type: "Take Profit Limit" | "Stop Limit" = "Take Profit Limit") {
@@ -1396,6 +1408,59 @@ for (const [name, change] of Object.entries({
     assert.equal(f.db.prepare("SELECT status FROM orders WHERE exchange_order_id='43'").get()?.status, "open");
     assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 1);
     assert.deepEqual(f.place.notices_for_tests(), ["fill", "manual_review"]);
+  });
+}
+
+for (const scenario of ["matching receipt", "sibling receipt", "parent receipt", "different group", "different account receipt",
+  "registration only", "unresolved receipt", "activation before dispatch"] as const) {
+  test(`Testnet gates an untyped converted protection on the sent cancel: ${scenario}`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: "both" });
+    const original_at = f.sent_at + 10;
+    const at = f.cancel_at + (scenario === "activation before dispatch" ? -1 : 30);
+    const target = { identity: f.take_profit, oid: 43 };
+    const sibling = { identity: f.stop, oid: 44 };
+    const parent = f.order_for_tests("filled", "0", original_at);
+    const original = f.order_for_tests("open", "1", original_at, target);
+    f.place.run([parent, original, f.order_for_tests("open", "1", original_at, sibling)], [f.fill_for_tests(original_at, "1")]);
+    const cancel_target = scenario === "sibling receipt" ? sibling
+      : scenario === "parent receipt" ? { identity: f.parent, oid: 42 } : target;
+    const reply = scenario === "registration only" ? undefined : scenario === "unresolved receipt" ? "unresolved" : "acknowledged";
+    const cancel = f.cancel_protection_for_tests(cancel_target.identity, cancel_target.oid, original_at, reply,
+      scenario === "different group" ? randomUUID() : f.place.attempt_ref);
+    if (scenario === "different account receipt") {
+      const other_account = randomUUID();
+      f.db.prepare(`INSERT INTO accounts (id,exchange,network,external_account_id,credential_config_ref,
+        capabilities_json,read_authorization_json,schema_version,created_at)
+        SELECT ?,exchange,network,?,credential_config_ref,capabilities_json,read_authorization_json,schema_version,created_at
+        FROM accounts WHERE id=?`).run(other_account, `0x${"ab".repeat(20)}`, f.access.account_ref);
+      const receipt_ref = randomUUID();
+      f.db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,revision,content_json,
+        observed_at,schema_version,created_at)
+        SELECT ?,kind,session_id,?,scope_json,source,revision,content_json,observed_at,schema_version,created_at
+        FROM context_records WHERE id=(SELECT receipt_record_id FROM order_attempts WHERE id=?)`)
+        .run(receipt_ref, other_account, cancel.attempt_ref);
+      f.db.prepare("UPDATE order_attempts SET receipt_record_id=?,revision=revision+1 WHERE id=?").run(receipt_ref, cancel.attempt_ref);
+    }
+    const native = triggered_limit_for_tests(at);
+    const untyped = f.order_for_tests("filled", "0", at, { ...target, native: { ...native, orderType: undefined } });
+    const typed = f.order_for_tests("filled", "0", at, { ...target, native });
+    const fill = { ...f.fill_for_tests(at, "1", "120", 2), oid: target.oid, side: "A" };
+    const matching = scenario === "matching receipt";
+    const pending = () => f.db.prepare("SELECT count(*) n FROM context_records WHERE source='hyperliquid:testnet:protection_type_pending'").get()?.n;
+    if (matching) assert.equal(cancel.run([untyped]).state, "unknown");
+    if (scenario === "registration only" || scenario === "unresolved receipt") assert.equal(cancel.run([untyped]).state, "conflict");
+    const result = f.place.run([untyped], [fill]);
+    assert.equal(result.state, matching ? "succeeded" : "conflict");
+    assert.equal(result.history_complete, false);
+    assert.equal(pending(), matching ? 1 : 0);
+    assert.equal(f.db.prepare("SELECT status FROM orders WHERE exchange_order_id='43'").get()?.status, "open");
+    assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 1);
+    await f.restart_for_tests();
+    assert.equal(f.place.run([typed], [fill]).state, matching ? "succeeded" : "conflict");
+    assert.equal(f.db.prepare("SELECT status FROM orders WHERE exchange_order_id='43'").get()?.status, matching ? "filled" : "open");
+    assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, matching ? 2 : 1);
+    assert.deepEqual(f.place.notices_for_tests(), matching ? ["fill", "fill"] : ["fill", "manual_review"]);
+    if (matching) assert.equal(cancel.run([typed]).state, "failed");
   });
 }
 
