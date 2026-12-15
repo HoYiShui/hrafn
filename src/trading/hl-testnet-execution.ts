@@ -14,8 +14,8 @@ import { build_testnet_protections, TestnetDecimal, is_testnet_grant_active } fr
 import { enqueue_testnet_notice_if_current } from "./hl-testnet-notices.js";
 import { get_previous_testnet_cancel, get_protected_cancel_target, is_protected_cancel_conversion, is_protected_cancel_order,
   testnet_target_status as order_status, testnet_terminal_status as terminal_order_status } from "./hl-testnet-protected-cancel.js";
-import { protected_cancel_basis, record_testnet_evidence, require_testnet_update, testnet_cancel_target, testnet_order_identity,
-  testnet_request, testnet_scope, type ProtectedCancelBasis } from "./hl-testnet-records.js";
+import { protected_cancel_basis, record_testnet_evidence, require_testnet_update, testnet_cancel_target, testnet_fill_evidence_version,
+  testnet_order_identity, testnet_request, testnet_scope, type ProtectedCancelBasis } from "./hl-testnet-records.js";
 import { cancel_order_job, get_approved_testnet_item, settle_testnet_approval_if_legacy } from "./order-proposals.js";
 
 const dispatch = z.object({ grant: testnet_grant, item_ref: z.uuid(), facts: testnet_snapshot,
@@ -95,7 +95,8 @@ function is_current_testnet_cancel_observation(db: DatabaseSync, target: CancelT
   const expected = target.identity;
   const matches = target.protection ? is_protected_cancel_order(order, expected, target.oid, target.created_at,
     { allow_missing_type: terminal_basis !== undefined })
-    || (fact.status === "filled" && terminal_basis && is_protected_cancel_conversion(order, target.oid, terminal_basis))
+    || (details.protection_order?.kind === "triggered"
+      && is_protected_cancel_conversion(order, target.oid, terminal_basis ?? target.protection))
     : fact.exchange_order_id === target.oid && fact.client_order_id === expected.cloid && fact.price === expected.price
       && fact.quantity === expected.quantity && fact.side === expected.side && details.reduce_only === expected.reduce_only
       && details.is_trigger === !!expected.trigger_price && (!expected.trigger_price || details.trigger_price === expected.trigger_price)
@@ -128,7 +129,8 @@ function record_testnet_cancel_target_observation(db: DatabaseSync, scope: Cance
 }
 
 function settle_unsent_testnet_cancel(db: DatabaseSync, item_ref: string, { order_ref }: CancelScope,
-  target_status: z.output<typeof order_status>, observation_ref: string, reason: "target_already_terminal" | "cancel_basis_changed", now: number) {
+  target_status: CancelObservation["order"]["fact"]["status"], observation_ref: string,
+  reason: "target_already_terminal" | "target_already_triggered" | "cancel_basis_changed", now: number) {
   const execution = { network: "TESTNET", state: "failed", reason, order_ref, target_status, observation_ref,
     ...(reason === "cancel_basis_changed" && { requires_confirmation: true }) };
   require_testnet_update(db.prepare("UPDATE proposal_items SET status='failed',execution_json=? WHERE id=? AND status='approved'")
@@ -269,6 +271,10 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
       }
       return settle_unsent_testnet_cancel(db, item_ref, scope, terminal_status.data, observation_ref, "target_already_terminal", now);
     }
+    if (target.protection && observation.order.details.protection_order?.kind === "triggered") {
+      const observation_ref = record_testnet_cancel_target_observation(db, scope, target, observation, now);
+      return settle_unsent_testnet_cancel(db, item_ref, scope, fact.status, observation_ref, "target_already_triggered", now);
+    }
     if ((fact.status !== "open" && fact.status !== "partially_filled") || fact.filled_quantity === null) return;
     if (!approved_basis || typeof approved_basis === "string" || approved_basis.filled_quantity === undefined) return;
     const approved_fill = new TestnetDecimal(approved_basis.filled_quantity);
@@ -363,9 +369,11 @@ export const testnet_execution_operations = {
       require_testnet_update(db.prepare(`UPDATE order_attempts SET receipt_record_id=?,
         status=CASE WHEN status='running' THEN 'response_lost' ELSE status END,
         revision=revision+1 WHERE id=? AND revision=?`).run(record, attempt_ref, scope.revision));
-      db.prepare(`UPDATE jobs SET status='queued',available_at=?,finished_at=NULL
+      // A completed job starts fresh on a late receipt. A queued job retains its cursor and any evidence gap.
+      db.prepare(`UPDATE jobs SET status='queued',available_at=?,finished_at=NULL,
+        error_json=CASE WHEN status='succeeded' THEN json_object('evidence_version',?) ELSE error_json END
         WHERE attempt_id=? AND kind='reconcile_order' AND payload_json=? AND status IN ('queued','succeeded')`)
-        .run(now, attempt_ref, testnet_job);
+        .run(now, testnet_fill_evidence_version, attempt_ref, testnet_job);
       return undefined;
     }),
 };

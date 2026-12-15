@@ -50,9 +50,10 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
   let wrong_activated_price = false;
   let omit_triggered_type = false;
   let child_filled_at: number | undefined;
+  let child_status_offset = 0;
   let include_children = false;
   let observe_active_children = false;
-  let activated_cancel_oid: number | undefined;
+  let cancel_conversion: { oid: number; price?: string; time_offset: number } | undefined;
   let preflights = 0;
   let read_delay_ms = 0;
   let in_flight = 0;
@@ -77,7 +78,8 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
     const tp = target_oid === oid + 1;
     const target_cloid = child ? [...children].find(([, id]) => id === target_oid)?.[0] : cloid;
     const terminal = child ? undefined : parent_terminal;
-    const triggered = child_filled_at !== undefined && target_oid === fill_on_cancel;
+    const activation_at = target_oid === fill_on_cancel ? child_filled_at : undefined;
+    const triggered = activation_at !== undefined;
     const activated = triggered && !omit_triggered_type;
     const status = triggered ? (activated ? "filled" : "triggered") : cancelled.has(target_oid)
       ? child && child_filled_at !== undefined ? "siblingFilledCanceled" : "canceled"
@@ -86,11 +88,11 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
     const order_type = child_types.has(type_key) ? child_types.get(type_key)
       : child && (!triggered || !omit_triggered_type) ? (tp ? "Take Profit Limit" : "Stop Limit") : undefined;
     return { status: "order", order: { status,
-      statusTimestamp: (triggered ? child_filled_at : cancelled_at.get(target_oid))
+      statusTimestamp: (triggered ? activation_at + child_status_offset : cancelled_at.get(target_oid))
         ?? (terminal ? parent_terminal_at ?? created_at + 1 : created_at + (child ? 0 : offset)),
       order: { coin: "BTC", side: child ? "A" : "B", limitPx: activated && wrong_activated_price ? "59" : child ? (tp ? "60" : "39") : "50",
         sz: status === "filled" ? "0" : child ? "1" : remaining,
-        origSz: "1", oid: target_oid, timestamp: activated ? child_filled_at : created_at, cloid: target_cloid,
+        origSz: "1", oid: target_oid, timestamp: activated ? activation_at : created_at, cloid: target_cloid,
         isTrigger: child && !activated, triggerPx: child && !activated ? (tp ? "61" : "40") : "0",
         ...(activated && { triggerCondition: "Triggered", tif: "Gtc" }),
         reduceOnly: child, orderType: order_type ?? undefined,
@@ -170,8 +172,12 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
             await hold_cancel;
             if (cancel_unknown) return respond({ status: "unknownOid" });
             const result = status_response(cancel_remaining, cancel_update_offset, query.oid);
-            if (query.oid === activated_cancel_oid) Object.assign(result.order.order,
-              { isTrigger: false, triggerPx: "0", triggerCondition: "Triggered", tif: "Gtc" });
+            if (cancel_conversion && query.oid === cancel_conversion.oid) {
+              const at = created_at + cancel_conversion.time_offset;
+              Object.assign(result.order, { status: "triggered", statusTimestamp: at });
+              Object.assign(result.order.order, { timestamp: at, limitPx: cancel_conversion.price ?? result.order.order.limitPx,
+                isTrigger: false, triggerPx: "0", triggerCondition: "Triggered", tif: "Gtc" });
+            }
             return respond(result);
           }
           const child = typeof query.oid === "string" ? children.get(query.oid) : undefined;
@@ -284,7 +290,10 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
       wrong_activated_price = wrong_price;
     },
     observe_active_children_for_tests() { observe_active_children = true; },
-    activate_before_cancel_for_tests(target_oid: number) { activated_cancel_oid = target_oid; },
+    activate_before_cancel_for_tests(target_oid: number, { price, time_offset = 0 }: { price?: string; time_offset?: number } = {}) {
+      cancel_conversion = { oid: target_oid, ...(price !== undefined && { price }), time_offset };
+    },
+    return_armed_cancel_status_for_tests() { cancel_conversion = undefined; },
     fill_child_for_tests(target_oid: number, options: { omit_type?: boolean; wrong_price?: boolean } = {}) {
       fill_on_cancel = target_oid;
       omit_triggered_type = options.omit_type ?? false;
@@ -297,8 +306,9 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
       }
     },
     omit_triggered_type_for_tests(value: boolean) { omit_triggered_type = value; },
-    set_child_type_for_tests(target_oid: number, status: string, order_type: string | null) {
+    set_child_type_for_tests(target_oid: number, status: string, order_type: string | null, status_offset = 0) {
       child_types.set(`${target_oid}:${status}`, order_type);
+      child_status_offset = status_offset;
     },
     cancel_child_for_tests(target_oid: number) {
       cancelled.add(target_oid);
@@ -1148,12 +1158,16 @@ test("Testnet waits for the explicit type of a converted filled child after send
   assert.equal(state(1), "unknown");
   assert.equal(f.order(child_oid)?.status, "open");
   assert.deepEqual(f.verified_fills_for_tests().map(row => row.quantity), ["1"]);
-  f.set_child_type_for_tests(child_oid, "filled", "Take Profit Limit");
+  assert.equal(f.evidence_count_for_tests("protection_type_pending"), 1);
+  await f.stop();
+  f.set_child_type_for_tests(child_oid, "filled", "Take Profit Limit", 1);
+  const restarted = await f.start();
   await wait_for_for_tests(() => state(1) === "failed" && f.order(child_oid)?.status === "filled");
   assert.deepEqual(f.verified_fills_for_tests().map(row => row.quantity), ["1", "1"]);
   const next = await f.place();
   assert.equal((await f.approve(next)).state, "approved");
   await wait_for_for_tests(() => f.writes.length === 3);
+  await f.stop(restarted);
 });
 
 test("Testnet settles a second sealed cancel approval after a rejected send leaves the target active", { timeout: 15_000 }, async t => {
@@ -1242,10 +1256,14 @@ test("Testnet preserves a reconciled protected cancel failure across a late rece
   assert.equal(f.attempts()[1]?.reconciliation_outcome, "failed");
   assert.equal(f.attempts()[1]?.receipt_source, "hyperliquid:testnet:reconciled");
 
+  const revision = z.int().parse(f.attempts()[1]?.revision);
   f.release_cancel_reply_for_tests();
-  await wait_for_for_tests(() => f.attempts()[1]?.receipt_state === "rejected" && f.order()?.status === "filled");
+  await wait_for_for_tests(() => f.attempts()[1]?.receipt_state === "rejected" && f.order()?.status === "filled"
+    && Number(f.attempts()[1]?.revision) >= revision + 2);
   assert.equal(f.attempts()[1]?.status, "failed");
   assert.equal(f.attempts()[1]?.reconciliation_outcome, "failed");
+  assert.equal(f.evidence_count_for_tests("manual_review"), 0);
+  assert.equal(f.notices().filter(notice => notice.kind === "manual_review").length, 0);
   assert.deepEqual((await f.read_view(stale)).actionable_item_refs, []);
   assert.equal((await f.post_order(f.cancel_intent())).reason, "invalid_order_basis");
   assert.equal(f.writes.length, 2);
@@ -1394,15 +1412,51 @@ test("Testnet refuses protected child cancellation before parent termination and
   const proposal = await f.propose(f.cancel_intent(child_oid));
   const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
   assert.match(proposal.text, /止损.*卖出/u);
+  const stale = await f.propose(f.cancel_intent(child_oid));
   f.activate_before_cancel_for_tests(child_oid);
   const nonce = f.nonce();
-  assert.equal((await f.approve(proposal)).state, "approved");
-  await wait_for_for_tests(() => f.did_delay(ref) || f.writes.length > 1);
+  const input_id = randomUUID();
+  const decision = await f.approve(proposal, input_id);
+  assert.equal(decision.state, "approved");
+  await wait_for_for_tests(() => f.did_delay(ref) || f.job(ref)?.status === "cancelled" || f.writes.length > 1);
   assert.ok(f.preflights > 0);
+  assert.equal(f.writes.length, 1);
+  const exchange_time = f.order(child_oid)?.exchange_updated_at;
+  await f.stop();
+  f.return_armed_cancel_status_for_tests();
+  const restarted = await f.start();
+  await wait_for_for_tests(() => f.job(ref)?.status === "cancelled" || f.writes.length > 1);
   assert.equal(f.writes.length, 1);
   assert.equal(f.attempts().length, 1);
   assert.equal(f.nonce(), nonce);
+  assert.equal(f.order(child_oid)?.status, "open");
+  assert.equal(f.order(child_oid)?.exchange_updated_at, exchange_time);
+  assert.equal(f.evidence_count_for_tests("cancel_preflight_status"), 1);
+  assert.match(String(f.item(ref)?.execution_json), /target_already_triggered/u);
+  assert.deepEqual(await f.approve(proposal, input_id), decision);
+  assert.equal((await f.approve(stale)).reason, "binding_or_basis_changed");
+  assert.equal((await f.post_order(f.cancel_intent(child_oid))).reason, "invalid_order_basis");
+  await f.stop(restarted);
 });
+
+for (const update of [{ price: "38" }, { time_offset: -1 }]) {
+  test(`Testnet rejects invalid preflight conversion evidence ${JSON.stringify(update)}`, { timeout: 15_000 }, async t => {
+    const f = await create_preflight_fixture_for_tests(t, { first_protections: group });
+    const child_oid = oid + 2;
+    f.end_parent_for_tests("filled");
+    await wait_for_for_tests(() => f.order(child_oid)?.status === "open");
+    const proposal = await f.propose(f.cancel_intent(child_oid));
+    const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
+    f.activate_before_cancel_for_tests(child_oid, update);
+    assert.equal((await f.approve(proposal)).state, "approved");
+    await wait_for_for_tests(() => f.did_delay(ref) || f.job(ref)?.status === "cancelled" || f.writes.length > 1);
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.evidence_count_for_tests("cancel_preflight_status"), 0);
+    f.return_armed_cancel_status_for_tests();
+    await wait_for_for_tests(() => f.writes.length === 2);
+    assert.deepEqual(f.writes[1], { type: "cancel", cancels: [{ a: 0, o: child_oid }] });
+  });
+}
 
 test("Testnet protected leg separately cancels after parent termination and only reconciles a lost reply across restart", { timeout: 20_000 }, async t => {
   const f = await create_preflight_fixture_for_tests(t, { first_protections: group, initial_remaining: "0.6" });

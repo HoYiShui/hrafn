@@ -58,10 +58,14 @@ export function list_testnet_order_snapshots_by_oid(db: DatabaseSync, row: Testn
   return by_oid;
 }
 
+export function is_testnet_protection_type_supplement(pending: OrderSnapshot, typed: OrderSnapshot) {
+  return pending.pending_type === 1 && typed.shape === "activated" && typed.order_type !== null
+    && typed.oid === pending.oid && typed.cloid === pending.cloid && typed.created_at === pending.created_at
+    && typed.exchange_updated_at >= pending.exchange_updated_at && (pending.status !== "filled" || typed.status === "filled");
+}
+
 export function has_unresolved_testnet_protection_type(snapshots: readonly OrderSnapshot[]) {
-  return snapshots.some(pending => pending.pending_type && !snapshots.some(typed =>
-    typed.shape === "activated" && typed.order_type !== null && typed.cloid === pending.cloid && typed.created_at === pending.created_at
-    && typed.exchange_updated_at >= pending.exchange_updated_at && (pending.status !== "filled" || typed.status === "filled")));
+  return snapshots.some(pending => pending.pending_type && !snapshots.some(typed => is_testnet_protection_type_supplement(pending, typed)));
 }
 
 export type SnapshotCumulativeConflict = { kind: "snapshot_cumulative"; exchange_order_id: string; exchange_updated_at: number;

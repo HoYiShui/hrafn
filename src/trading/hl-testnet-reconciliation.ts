@@ -10,11 +10,11 @@ import { define_operation } from "../store/db-operation.js";
 import { get_testnet_read_revision } from "./hl-testnet-grant.js";
 import { enqueue_testnet_notice_if_current, type TestnetNoticeDelivery } from "./hl-testnet-notices.js";
 import { build_testnet_order_snapshot, get_testnet_fill_history_bounds, get_testnet_saved_fill_bounds,
-  has_unresolved_testnet_protection_type, list_testnet_order_snapshots_by_oid,
+  has_unresolved_testnet_protection_type, is_testnet_protection_type_supplement, list_testnet_order_snapshots_by_oid,
   type OrderSnapshot, type RestOrderStatus, type SnapshotCumulativeConflict } from "./hl-testnet-order-evidence.js";
 import { has_testnet_protected_cancel_receipt, is_compatible_testnet_protection_type, is_protected_cancel_conversion,
   is_protected_cancel_order, is_untyped_testnet_protection_conversion } from "./hl-testnet-protected-cancel.js";
-import { record_testnet_evidence, require_testnet_update, testnet_request, type TestnetAttemptScope,
+import { record_testnet_evidence, require_testnet_update, testnet_fill_evidence_version, testnet_request, type TestnetAttemptScope,
   type TestnetOrderIdentity, type TestnetRequest } from "./hl-testnet-records.js";
 
 const row_schema = z.object({ attempt_ref: z.uuid(), account_ref: z.uuid(), session_ref: z.uuid(), binding_ref: z.uuid(),
@@ -24,7 +24,6 @@ const row_schema = z.object({ attempt_ref: z.uuid(), account_ref: z.uuid(), sess
 type Row = z.infer<typeof row_schema>;
 const max_fill_range_ms = 24 * 60 * 60 * 1000;
 const max_pending_fills = 2000;
-const fill_evidence_version = 1;
 const history_time = z.int().nonnegative();
 const history_cursor = z.object({ start_ms: history_time, end_ms: history_time, through_ms: history_time })
   .refine(({ start_ms, end_ms, through_ms }) => start_ms <= end_ms && end_ms <= through_ms && end_ms - start_ms < max_fill_range_ms);
@@ -34,7 +33,7 @@ const reconciliation_progress = z.object({ history: history_cursor.optional(),
   reason: z.enum(["conflict", "unknown", "missing_fill_page", "saturated_fill_millisecond", "unretained_fill_evidence"]).optional(),
   saturated_millisecond: z.boolean().optional(), first_saturated_ms: history_time.optional(),
   pending_fills: z.array(fill_evidence).max(max_pending_fills).optional(),
-  fill_evidence_truncated: z.boolean().optional(), evidence_version: z.literal(fill_evidence_version).optional(),
+  fill_evidence_truncated: z.boolean().optional(), evidence_version: z.literal(testnet_fill_evidence_version).optional(),
   legacy_fill_evidence_gap: z.boolean().optional() });
 type HistoryCursor = z.infer<typeof history_cursor>;
 type HistoryCoverage = { through: number; complete: boolean };
@@ -166,16 +165,20 @@ function get_testnet_trigger_bounds(snapshots: readonly OrderSnapshot[], order?:
   let last_original_open_at = -Infinity;
   let incompatible_original = false;
   let terminal: OrderSnapshot | undefined;
-  let last_status_at = -Infinity;
+  let pending_terminal: OrderSnapshot | undefined;
+  let last_nonterminal_at = -Infinity;
   for (const snapshot of snapshots) {
     const { shape, created_at, exchange_updated_at, status, native_status, quantity } = snapshot;
     if (order && snapshot.cloid !== order.cloid) throw new TestnetEvidenceConflict(order);
-    last_status_at = Math.max(last_status_at, exchange_updated_at);
     if (terminal_order.has(status)) {
-      if (terminal && (terminal.exchange_updated_at !== exchange_updated_at || terminal.native_status !== native_status)) {
+      const prior = snapshot.pending_type ? pending_terminal : terminal;
+      if (prior && (prior.exchange_updated_at !== exchange_updated_at || prior.native_status !== native_status)) {
         throw new TestnetEvidenceConflict(order);
       }
-      terminal = snapshot;
+      if (snapshot.pending_type) pending_terminal = snapshot;
+      else terminal = snapshot;
+    } else {
+      last_nonterminal_at = Math.max(last_nonterminal_at, exchange_updated_at);
     }
     if (shape === "activated") {
       activated_at ??= created_at;
@@ -194,13 +197,18 @@ function get_testnet_trigger_bounds(snapshots: readonly OrderSnapshot[], order?:
       incompatible_original = true;
     }
   }
-  // Every activation snapshot bounds the original trigger, including a superseded triggered status.
-  if ((terminal && last_status_at > terminal.exchange_updated_at)
+  if (pending_terminal && terminal && !is_testnet_protection_type_supplement(pending_terminal, terminal)) {
+    throw new TestnetEvidenceConflict(order);
+  }
+  // Even after type supplementation, the earlier snapshot still bounds the chronology.
+  const terminal_at = pending_terminal?.exchange_updated_at ?? terminal?.exchange_updated_at;
+  if (last_nonterminal_at > (terminal_at ?? Infinity)
     || (activated_at !== undefined && (incompatible_original || (original_created_at ?? 0) > activated_at
       || last_original_open_at > activated_at || last_original_trigger_at > first_activated_status_at))) {
     throw new TestnetEvidenceConflict(order);
   }
-  return { terminal, first_trigger_at: Math.min(activated_at ?? Infinity, first_original_trigger_at),
+  return { terminal: terminal ?? pending_terminal, terminal_at,
+    first_trigger_at: Math.min(activated_at ?? Infinity, first_original_trigger_at),
     first_fill_at: Math.max(activated_at ?? 0, last_original_trigger_at) };
 }
 
@@ -367,8 +375,10 @@ function get_testnet_execution_quantity(fills: readonly Pick<Execution, "quantit
 }
 
 function get_testnet_fill_evidence(db: DatabaseSync, row: Row, order: ObservedOrder, identity: TestnetOrderIdentity,
-  evidence: readonly FillEvidence[], snapshots: readonly OrderSnapshot[], first_fill_at: number, parent_created_at?: number) {
+  evidence: readonly FillEvidence[], snapshots: readonly OrderSnapshot[],
+  { first_fill_at, terminal_at }: ReturnType<typeof get_testnet_trigger_bounds>, parent_created_at?: number) {
   const earliest_fill = Math.max(order.created_at, first_fill_at, parent_created_at ?? 0);
+  const latest_fill = terminal_at ?? (terminal_order.has(order.status) ? order.exchange_updated_at : Infinity);
   if (parent_created_at !== undefined && snapshots.some(snapshot =>
     snapshot.exchange_updated_at < parent_created_at && snapshot.quantity !== null && snapshot.quantity !== "0")) {
     throw new TestnetEvidenceConflict(order);
@@ -393,15 +403,13 @@ function get_testnet_fill_evidence(db: DatabaseSync, row: Row, order: ObservedOr
   const saved = db.prepare("SELECT exchange_fill_id,price,quantity,executed_at FROM fills WHERE order_id=?")
     .all(order.id).map(fill => saved_fill.parse(fill));
   const executions = [...saved, ...new_fills.map(({ fact }) => fact)];
-  const terminal_at = snapshots.find(snapshot => terminal_order.has(snapshot.status))?.exchange_updated_at
-    ?? (terminal_order.has(order.status) ? order.exchange_updated_at : Infinity);
   let total = new Finance(0);
   let before_snapshot = new Finance(0);
   for (const { exchange_fill_id, executed_at, price, quantity } of executions) {
     const duplicate = fills.get(exchange_fill_id);
     const fill_price = new Finance(price);
     if ((duplicate && duplicate.exchange_order_id !== order.exchange_order_id) || executed_at < earliest_fill
-      || executed_at > terminal_at
+      || executed_at > latest_fill
       || (identity.side === "buy" ? fill_price.gt(identity.price) : fill_price.lt(identity.price))) {
       throw new TestnetEvidenceConflict(order);
     }
@@ -560,10 +568,10 @@ function apply_protected_cancel_observations(db: DatabaseSync, row: Row,
         { observation: order, observed_at_ms: observed_at }, snapshots, candidate, now);
     }
     snapshots = [...snapshots, candidate].sort((a, b) => a.exchange_updated_at - b.exchange_updated_at);
-    const { terminal } = get_testnet_trigger_bounds(snapshots);
+    const { terminal, terminal_at } = get_testnet_trigger_bounds(snapshots);
     const bounds = get_testnet_saved_fill_bounds(db, target.order_ref, oid, snapshots, target.filled_quantity);
     if (bounds.snapshot_conflict) throw new TestnetEvidenceConflict(undefined, bounds.snapshot_conflict);
-    if ((terminal && bounds.last_fill_at > terminal.exchange_updated_at) || bounds.quantity_lower_bound.gt(identity.quantity)
+    if (bounds.last_fill_at > (terminal_at ?? Infinity) || bounds.quantity_lower_bound.gt(identity.quantity)
       || (terminal?.status === "rejected" && bounds.quantity_lower_bound.gt(0))) throw new TestnetEvidenceConflict();
     if (!untyped) {
       const duplicate = db.prepare(`SELECT 1 FROM context_records WHERE account_id=? AND session_id=?
@@ -639,8 +647,9 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
       && !has_testnet_protected_cancel_receipt(db, row, request, identity, snapshot))) throw new TestnetEvidenceConflict();
     const pending_type = has_unresolved_testnet_protection_type(all_snapshots);
     const snapshots = all_snapshots.filter(snapshot => !snapshot.pending_type);
-    if (pending_type) get_testnet_trigger_bounds(all_snapshots, order);
-    const { terminal, first_trigger_at, first_fill_at } = get_testnet_trigger_bounds(snapshots, order);
+    const all_bounds = get_testnet_trigger_bounds(all_snapshots, order);
+    const trigger_bounds = pending_type ? get_testnet_trigger_bounds(snapshots, order) : all_bounds;
+    const { terminal, first_trigger_at } = trigger_bounds;
     const parent_created_at = identity.role === "parent" ? undefined : parent?.created_at;
     if (parent_created_at !== undefined && parent) {
       const parent_rejected = parent.status === "rejected";
@@ -657,7 +666,7 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
         } : undefined);
       }
     }
-    const checked = order && get_testnet_fill_evidence(db, row, order, identity, fills, snapshots, first_fill_at, parent_created_at);
+    const checked = order && get_testnet_fill_evidence(db, row, order, identity, fills, snapshots, trigger_bounds, parent_created_at);
     return { ...entry, snapshots, checked, terminal, pending_type };
   });
   const parent_evidence = checked_orders.find(({ identity }) => identity.role === "parent");
@@ -944,7 +953,7 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
   const delay = result.state === "unknown" ? Math.min(30_000, 500 * 2 ** Math.min(row.attempts, 6)) : 1000;
   // Commit the cursor and its pending evidence together so a retry sees both or neither.
   const next_progress: z.infer<typeof reconciliation_progress> = {
-    evidence_version: fill_evidence_version,
+    evidence_version: testnet_fill_evidence_version,
     history: conflict ? history : next_history,
     saturated_millisecond: saturated_millisecond || undefined,
     first_saturated_ms,

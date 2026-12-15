@@ -1411,7 +1411,8 @@ for (const [name, change] of Object.entries({
   });
 }
 
-for (const scenario of ["matching receipt", "sibling receipt", "parent receipt", "different group", "different account receipt",
+for (const scenario of ["matching receipt", "later typed status", "different typed creation time", "earlier typed status",
+  "wrong typed price", "fill after untyped terminal", "sibling receipt", "parent receipt", "different group", "different account receipt",
   "registration only", "unresolved receipt", "activation before dispatch"] as const) {
   test(`Testnet gates an untyped converted protection on the sent cancel: ${scenario}`, async t => {
     const f = await create_fixture_for_tests(t, { grouped: "both" });
@@ -1442,10 +1443,19 @@ for (const scenario of ["matching receipt", "sibling receipt", "parent receipt",
       f.db.prepare("UPDATE order_attempts SET receipt_record_id=?,revision=revision+1 WHERE id=?").run(receipt_ref, cancel.attempt_ref);
     }
     const native = triggered_limit_for_tests(at);
-    const untyped = f.order_for_tests("filled", "0", at, { ...target, native: { ...native, orderType: undefined } });
-    const typed = f.order_for_tests("filled", "0", at, { ...target, native });
-    const fill = { ...f.fill_for_tests(at, "1", "120", 2), oid: target.oid, side: "A" };
-    const matching = scenario === "matching receipt";
+    const untyped_at = scenario === "earlier typed status" ? at + 1 : at;
+    const untyped = f.order_for_tests("filled", "0", untyped_at, { ...target, native: { ...native, orderType: undefined } });
+    const typed_at = scenario === "earlier typed status" || scenario === "matching receipt" ? at : at + 1;
+    const typed = f.order_for_tests("filled", "0", typed_at, { ...target, native: {
+      ...native, ...(scenario === "different typed creation time" && { timestamp: at + 1 }),
+      ...(scenario === "wrong typed price" && { limitPx: "119" }),
+    } });
+    const late_fill = scenario === "fill after untyped terminal";
+    const fill = { ...f.fill_for_tests(at + Number(late_fill), "1", "120", 2), oid: target.oid, side: "A" };
+    const can_supplement = scenario === "matching receipt" || scenario === "later typed status" || late_fill;
+    const matching = can_supplement || scenario === "different typed creation time" || scenario === "earlier typed status"
+      || scenario === "wrong typed price";
+    const can_record_fill = can_supplement && !late_fill;
     const pending = () => f.db.prepare("SELECT count(*) n FROM context_records WHERE source='hyperliquid:testnet:protection_type_pending'").get()?.n;
     if (matching) assert.equal(cancel.run([untyped]).state, "unknown");
     if (scenario === "registration only" || scenario === "unresolved receipt") assert.equal(cancel.run([untyped]).state, "conflict");
@@ -1456,11 +1466,15 @@ for (const scenario of ["matching receipt", "sibling receipt", "parent receipt",
     assert.equal(f.db.prepare("SELECT status FROM orders WHERE exchange_order_id='43'").get()?.status, "open");
     assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 1);
     await f.restart_for_tests();
-    assert.equal(f.place.run([typed], [fill]).state, matching ? "succeeded" : "conflict");
-    assert.equal(f.db.prepare("SELECT status FROM orders WHERE exchange_order_id='43'").get()?.status, matching ? "filled" : "open");
-    assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, matching ? 2 : 1);
-    assert.deepEqual(f.place.notices_for_tests(), matching ? ["fill", "fill"] : ["fill", "manual_review"]);
-    if (matching) assert.equal(cancel.run([typed]).state, "failed");
+    if (matching) assert.equal(cancel.run([typed]).state, can_supplement ? "failed" : "conflict");
+    assert.equal(f.place.run([typed], [fill]).state, can_record_fill ? "succeeded" : "conflict");
+    assert.equal(f.db.prepare("SELECT status FROM orders WHERE exchange_order_id='43'").get()?.status, can_record_fill ? "filled" : "open");
+    assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, can_record_fill ? 2 : 1);
+    assert.deepEqual(f.place.notices_for_tests(), can_record_fill ? ["fill", "fill"] : ["fill", "manual_review"]);
+    if (can_record_fill) {
+      assert.equal(f.place.run([untyped], [fill]).state, "succeeded");
+      assert.deepEqual(f.place.notices_for_tests(), ["fill", "fill"]);
+    }
   });
 }
 
@@ -1701,6 +1715,9 @@ for (const legacy of ["missing_fill_page", "bisected_page", "empty_progress"] as
       }
       f.db.prepare("UPDATE jobs SET error_json=? WHERE kind='reconcile_order'").run(JSON.stringify({ history, reason }));
     }
+    const legacy_progress = job();
+    f.place.record_receipt_for_tests([build_report_for_tests(f.parent, "42")]);
+    assert.deepEqual(job(), legacy_progress);
     await f.restart_for_tests();
     const rejection = f.order_for_tests("rejected", "1", at, grouped ? { identity: child, oid: 43 } : {});
     const result = f.place.run([rejection]);

@@ -5,6 +5,7 @@ import { nonnegative_decimal, positive_decimal } from "../adapters/exchanges/hyp
 import { account_scope, address, cloid, market, native_id } from "../adapters/exchanges/hyperliquid/scope.js";
 import { testnet_basis } from "../contracts/hl-testnet.js";
 
+export const testnet_fill_evidence_version = 1;
 export const testnet_scope = account_scope.unwrap().extend({ network: z.literal("testnet") });
 export const testnet_order_identity = z.object({ role: z.enum(["parent", "take_profit", "stop_loss"]), cloid,
   quantity: positive_decimal, price: positive_decimal, side: z.enum(["buy", "sell"]), reduce_only: z.boolean(),
