@@ -5,15 +5,15 @@ import { z } from "zod";
 import { nonnegative_decimal } from "../adapters/exchanges/hyperliquid/native.js";
 import { order_confirmation, order_intent, order_publication, order_receipt, type OrderIntentFields, type OrderReplacement,
   type OrderSelection } from "../contracts/order-proposals.js";
-import { build_testnet_basis, testnet_basis, testnet_job, type TestnetGrant } from "../contracts/hl-testnet.js";
+import { build_testnet_basis, testnet_basis, testnet_job, type TestnetGrant, type TestnetReadAccess } from "../contracts/hl-testnet.js";
 import { refuse_session_command, type SessionInput } from "../contracts/session.js";
 import { decimal } from "../contracts/facts.js";
 import { parse_timestamp_ms } from "../contracts/parsers.js";
 import { get_text_barrier } from "../runtime/session-text.js";
 import { is_testnet_grant_active, is_testnet_intent_allowed, TestnetDecimal } from "./hl-testnet-grant.js";
-import { get_previous_testnet_cancel, get_protected_cancel_target, get_protected_cancel_warning,
-  protected_parent_cancel_warning } from "./hl-testnet-protected-cancel.js";
-import { protected_cancel_basis, require_testnet_update } from "./hl-testnet-records.js";
+import { get_previous_testnet_cancel, get_protected_cancel_target, get_protected_cancel_warning, get_saved_protected_cancel_trigger,
+  protected_parent_cancel_warning, testnet_target_status } from "./hl-testnet-protected-cancel.js";
+import { protected_cancel_basis, require_testnet_update, type ProtectedCancelBasis, type TestnetAttemptScope } from "./hl-testnet-records.js";
 import { has_demo_account } from "./bindings.js";
 import { get_actionable_order_item_refs, get_proposal_view, read_proposal_view, record_proposal_decision, seal_proposal_view } from "./proposal-views.js";
 import { execution_observation_ref, get_execution_observation } from "./synthetic-execution-facts.js";
@@ -449,6 +449,60 @@ export function cancel_order_job(db: DatabaseSync, item_ref: string, now: number
     WHERE item_id=? AND status='prepared'`).run(now, item_ref);
   db.prepare(`UPDATE jobs SET status='cancelled',finished_at=max(created_at,?),lease_owner=NULL,lease_expires_at=NULL
     WHERE item_id=? AND kind='submit_order' AND status IN ('queued','running')`).run(now, item_ref);
+}
+
+export function settle_unsent_testnet_cancel(db: DatabaseSync, item_ref: string, { order_ref }: { order_ref: string },
+  target_status: z.output<typeof testnet_target_status> | "unknown", observation_ref: string,
+  reason: "target_already_terminal" | "target_already_triggered" | "cancel_basis_changed", now: number) {
+  const execution = { network: "TESTNET", state: "failed", reason, order_ref, target_status, observation_ref,
+    ...(reason === "cancel_basis_changed" && { requires_confirmation: true }) };
+  require_testnet_update(db.prepare("UPDATE proposal_items SET status='failed',execution_json=? WHERE id=? AND status='approved'")
+    .run(JSON.stringify(execution), item_ref));
+  cancel_order_job(db, item_ref, now);
+  return { kind: "settled" } as const;
+}
+
+type ApprovedProtectedCancel = Pick<TestnetAttemptScope, "session_ref" | "binding_ref"> & { order_ref: string; oid: string;
+  protection: ProtectedCancelBasis };
+
+function settle_testnet_cancel_if_saved_trigger(db: DatabaseSync, item_ref: string, access: TestnetReadAccess, market: string,
+  basis: ApprovedProtectedCancel, now: number) {
+  const trigger = get_saved_protected_cancel_trigger(db, access, basis, market, basis.protection);
+  if (trigger) return settle_unsent_testnet_cancel(db, item_ref, basis, trigger.status, trigger.observation_ref,
+    trigger.status === "filled" ? "target_already_terminal" : "target_already_triggered", now);
+}
+
+export function settle_testnet_cancels_if_saved_trigger(db: DatabaseSync, access: TestnetReadAccess, market: string,
+  { attempt_ref, session_ref, binding_ref }: Pick<TestnetAttemptScope, "attempt_ref" | "session_ref" | "binding_ref">, now: number) {
+  const pending = db.prepare(`SELECT i.id item_ref,o.id order_ref,o.exchange_order_id oid,
+    basis.value->'$.cancellation.protection' protection
+    FROM orders o JOIN proposal_items i ON i.intent_json->>'order_ref'=o.id
+    JOIN proposal_views v ON v.id=i.approved_view_id AND v.proposal_id=i.proposal_id
+    JOIN json_each(v.calculation_basis_json,'$.items') basis ON basis.value->>'item_ref'=i.id
+    WHERE o.attempt_id=? AND o.account_id=? AND o.origin_session_id=? AND o.native_relationship_json->>'role' IN ('take_profit','stop_loss')
+      AND i.account_id=o.account_id AND i.session_id=o.origin_session_id AND i.intent_json->>'binding_ref'=?
+      AND i.kind='order' AND i.status='approved' AND i.superseded_by_view_id IS NULL AND i.intent_json->>'action'='cancel'
+      AND basis.value->>'$.cancellation.exchange_namespace'='perp'
+      AND basis.value->>'$.cancellation.exchange_order_id'=o.exchange_order_id
+      AND NOT EXISTS (SELECT 1 FROM order_attempts a WHERE a.item_id=i.id)`)
+    .all(attempt_ref, access.account_ref, session_ref, binding_ref);
+  for (const row of pending) {
+    if (typeof row.protection !== "string") continue;
+    const protection = protected_cancel_basis.safeParse(JSON.parse(row.protection));
+    if (!protection.success) continue;
+    settle_testnet_cancel_if_saved_trigger(db, z.uuid().parse(row.item_ref), access, market, {
+      order_ref: z.uuid().parse(row.order_ref), session_ref, binding_ref, oid: z.string().parse(row.oid), protection: protection.data,
+    }, now);
+  }
+}
+
+export function settle_testnet_cancel_approval_if_saved_trigger(db: DatabaseSync, item_ref: string, access: TestnetReadAccess, market: string,
+  basis: Omit<ApprovedProtectedCancel, "protection"> & { protection?: ProtectedCancelBasis | undefined }, now: number) {
+  const { protection } = basis;
+  if (!protection) return;
+  const settled = settle_testnet_cancel_if_saved_trigger(db, item_ref, access, market, { ...basis, protection }, now);
+  if (settled) settle_testnet_cancels_if_saved_trigger(db, access, market, { ...basis, attempt_ref: protection.attempt_ref }, now);
+  return settled;
 }
 
 export function settle_testnet_approval_if_legacy(db: DatabaseSync, item_ref: string, account_ref: string, now: number) {

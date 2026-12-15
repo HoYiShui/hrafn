@@ -16,6 +16,7 @@ import { has_testnet_protected_cancel_receipt, is_compatible_testnet_protection_
   is_protected_cancel_order, is_untyped_testnet_protection_conversion } from "./hl-testnet-protected-cancel.js";
 import { record_testnet_evidence, require_testnet_update, testnet_fill_evidence_version, testnet_request, type TestnetAttemptScope,
   type TestnetOrderIdentity, type TestnetRequest } from "./hl-testnet-records.js";
+import { settle_testnet_cancels_if_saved_trigger } from "./order-proposals.js";
 
 const row_schema = z.object({ attempt_ref: z.uuid(), account_ref: z.uuid(), session_ref: z.uuid(), binding_ref: z.uuid(),
   item_ref: z.uuid(), job_ref: z.uuid(), request_json: z.string(), sent_at: z.int(), revision: z.int(), attempts: z.int(),
@@ -282,7 +283,8 @@ function record_testnet_order(db: DatabaseSync, row: Row, request: TestnetReques
       && prior.snapshot_filled_quantity === snapshot.quantity;
     // Keep historical observations that cannot replace or supplement the current status.
     if (prior && !activates && ((prior_trigger && !triggered) || fact.exchange_updated_at < prior.exchange_updated_at
-      || (same_time && ((terminal_order.has(prior.status) && !supplements_type) || (prior.native_status === "triggered" && fact.native_status === "open")
+      || (identity.role !== "parent" && prior.native_status === "triggered" && fact.native_status === "open")
+      || (same_time && ((terminal_order.has(prior.status) && !supplements_type)
         || (fact.native_status === "open" && quantity_change < 0))))) {
       const source = snapshot.shape === "original" ? "protection_original" : "order_history";
       record_testnet_evidence(db, row, "observation", source, observation, now, observed_at);
@@ -943,6 +945,9 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
     // A settled attempt may still have queued fill history. Version every cursor update.
     require_testnet_update(db.prepare(`UPDATE order_attempts SET manual_review_requested_at=coalesce(manual_review_requested_at,?),
       revision=revision+1 WHERE id=? AND revision=?`).run(review ? now : null, row.attempt_ref, row.revision));
+  }
+  if (!conflict && request.operation_key === "place" && request.orders.length > 1) {
+    settle_testnet_cancels_if_saved_trigger(db, args.access, request.market, row, now);
   }
   const done = result.complete && !has_fill_evidence_gap;
   const summary = JSON.stringify({ attempt_ref: row.attempt_ref, network: "TESTNET", state: conflict ? "conflict" : result.state,

@@ -12,12 +12,12 @@ import { build_testnet_basis, testnet_grant, testnet_job, type TestnetGrant } fr
 import { define_operation } from "../store/db-operation.js";
 import { build_testnet_protections, TestnetDecimal, is_testnet_grant_active } from "./hl-testnet-grant.js";
 import { enqueue_testnet_notice_if_current } from "./hl-testnet-notices.js";
-import { get_previous_testnet_cancel, get_protected_cancel_target, get_reconciled_protected_cancel_trigger,
-  is_protected_cancel_conversion, is_protected_cancel_order,
+import { get_previous_testnet_cancel, get_protected_cancel_target, is_protected_cancel_conversion, is_protected_cancel_order,
   testnet_target_status as order_status, testnet_terminal_status as terminal_order_status } from "./hl-testnet-protected-cancel.js";
 import { protected_cancel_basis, record_testnet_evidence, require_testnet_update, testnet_cancel_target, testnet_fill_evidence_version,
   testnet_order_identity, testnet_request, testnet_scope, type ProtectedCancelBasis } from "./hl-testnet-records.js";
-import { cancel_order_job, get_approved_testnet_item, settle_testnet_approval_if_legacy } from "./order-proposals.js";
+import { cancel_order_job, get_approved_testnet_item, settle_testnet_approval_if_legacy, settle_testnet_cancel_approval_if_saved_trigger,
+  settle_testnet_cancels_if_saved_trigger, settle_unsent_testnet_cancel } from "./order-proposals.js";
 
 const dispatch = z.object({ grant: testnet_grant, item_ref: z.uuid(), facts: testnet_snapshot,
   cancel: observation_envelope.optional(), notify_telegram: z.boolean().optional() });
@@ -130,17 +130,6 @@ function record_testnet_cancel_target_observation(db: DatabaseSync, scope: Cance
   return observation_ref;
 }
 
-function settle_unsent_testnet_cancel(db: DatabaseSync, item_ref: string, { order_ref }: CancelScope,
-  target_status: CancelObservation["order"]["fact"]["status"], observation_ref: string,
-  reason: "target_already_terminal" | "target_already_triggered" | "cancel_basis_changed", now: number) {
-  const execution = { network: "TESTNET", state: "failed", reason, order_ref, target_status, observation_ref,
-    ...(reason === "cancel_basis_changed" && { requires_confirmation: true }) };
-  require_testnet_update(db.prepare("UPDATE proposal_items SET status='failed',execution_json=? WHERE id=? AND status='approved'")
-    .run(JSON.stringify(execution), item_ref));
-  cancel_order_job(db, item_ref, now);
-  return { kind: "settled" } as const;
-}
-
 function settle_testnet_cancel_if_already_sent(db: DatabaseSync, item_ref: string, account_ref: string,
   { order_ref, failed_attempt_ref }: { order_ref: string; failed_attempt_ref: string | null }, now: number) {
   const previous = get_previous_testnet_cancel(db, account_ref, order_ref);
@@ -171,10 +160,10 @@ function settle_testnet_cancel_if_saved_target_changed(db: DatabaseSync, item_re
   }
   const basis = get_approved_testnet_cancel_basis(db, item_ref, grant);
   if (basis?.protection) {
+    const triggered = settle_testnet_cancel_approval_if_saved_trigger(db, item_ref, grant, grant.market, basis, now);
+    if (triggered) return triggered;
     const duplicate = settle_testnet_cancel_if_already_sent(db, item_ref, grant.account_ref, basis, now);
     if (duplicate) return duplicate;
-    const trigger_ref = get_reconciled_protected_cancel_trigger(db, grant, basis, grant.market, now, basis.protection);
-    if (trigger_ref) return settle_unsent_testnet_cancel(db, item_ref, basis, "unknown", trigger_ref, "target_already_triggered", now);
   }
   const target = basis && get_testnet_cancel_target(db, grant, basis, now);
   if (!target || !basis || target.filled_quantity === null || terminal_order_status.safeParse(target.status).success
@@ -236,6 +225,11 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
   const account = { kind: "direct", scope: testnet_scope.parse(facts.scope), signer_address: grant.signer_address } satisfies ExecutionAccount;
   const observation = get_testnet_cancel_observation(account.scope, grant.market, cancel, now);
   const terminal_status = terminal_order_status.safeParse(observation?.order.fact.status);
+  if (grant.allow_cancel && is_testnet_grant_active(db, grant, now)) {
+    const approved_cancel = get_approved_testnet_cancel_basis(db, item_ref, grant);
+    const settled = approved_cancel && settle_testnet_cancel_approval_if_saved_trigger(db, item_ref, grant, grant.market, approved_cancel, now);
+    if (settled) return settled;
+  }
   const approval = get_approved_testnet_item(db, item_ref, grant, now, { allow_terminal_cancel_target: terminal_status.success });
   if (!approval) return;
   const { intent, basis } = approval.item;
@@ -273,8 +267,12 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
         enqueue_testnet_notice_if_current(db, { read_revision: grant.read_revision, telegram: notify_telegram === true },
           target.attempt_ref, scope.order_ref, { kind: "account_anomaly", role: target.identity.role }, now);
       }
-      return settle_unsent_testnet_cancel(db, item_ref, scope, fact.status, observation_ref,
+      const settled = settle_unsent_testnet_cancel(db, item_ref, scope, fact.status, observation_ref,
         terminal_status.success ? "target_already_terminal" : "target_already_triggered", now);
+      if (target.protection && (fact.native_status === "triggered" || observation.order.details.protection_order?.kind === "triggered")) {
+        settle_testnet_cancels_if_saved_trigger(db, grant, grant.market, { ...scope, attempt_ref: target.attempt_ref }, now);
+      }
+      return settled;
     }
     if ((fact.status !== "open" && fact.status !== "partially_filled") || fact.filled_quantity === null) return;
     if (!approved_basis || typeof approved_basis === "string" || approved_basis.filled_quantity === undefined) return;
