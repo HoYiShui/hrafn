@@ -12,8 +12,8 @@ import { build_testnet_basis, testnet_grant, testnet_job, type TestnetGrant } fr
 import { define_operation } from "../store/db-operation.js";
 import { build_testnet_protections, TestnetDecimal, is_testnet_grant_active } from "./hl-testnet-grant.js";
 import { enqueue_testnet_notice_if_current } from "./hl-testnet-notices.js";
-import { get_protected_cancel_target, is_protected_cancel_conversion, is_protected_cancel_order, testnet_target_status as order_status,
-  testnet_terminal_status as terminal_order_status } from "./hl-testnet-protected-cancel.js";
+import { get_previous_testnet_cancel, get_protected_cancel_target, is_protected_cancel_conversion, is_protected_cancel_order,
+  testnet_target_status as order_status, testnet_terminal_status as terminal_order_status } from "./hl-testnet-protected-cancel.js";
 import { protected_cancel_basis, record_testnet_evidence, require_testnet_update, testnet_cancel_target, testnet_order_identity,
   testnet_request, testnet_scope, type ProtectedCancelBasis } from "./hl-testnet-records.js";
 import { cancel_order_job, get_approved_testnet_item, settle_testnet_approval_if_legacy } from "./order-proposals.js";
@@ -56,13 +56,14 @@ function get_testnet_cancel_target(db: DatabaseSync, grant: TestnetGrant, scope:
 type CancelTarget = NonNullable<ReturnType<typeof get_testnet_cancel_target>>;
 
 function get_approved_testnet_cancel_basis(db: DatabaseSync, item_ref: string, grant: TestnetGrant) {
-  const row = z.object({ order_ref: z.uuid(), session_ref: z.uuid(), binding_ref: z.uuid(), view_ref: z.uuid(),
+  const row = z.object({ order_ref: z.uuid(), session_ref: z.uuid(), binding_ref: z.uuid(),
     oid: z.string(), price: positive_decimal, quantity: positive_decimal, filled_quantity: nonnegative_decimal.nullable(),
+    failed_attempt_ref: z.uuid().nullable(),
     protection: z.string().nullable().transform(value => value === null ? undefined : protected_cancel_basis.parse(JSON.parse(value))) }).safeParse(db.prepare(`
-    SELECT i.intent_json->>'order_ref' order_ref,i.session_id session_ref,b.id binding_ref,v.id view_ref,
+    SELECT i.intent_json->>'order_ref' order_ref,i.session_id session_ref,b.id binding_ref,
       basis.value->>'$.cancellation.exchange_order_id' oid,basis.value->>'$.cancellation.price' price,
       basis.value->>'$.cancellation.quantity' quantity,basis.value->>'$.cancellation.filled_quantity' filled_quantity,
-      basis.value->'$.cancellation.protection' protection
+      basis.value->>'$.cancellation.failed_attempt_ref' failed_attempt_ref,basis.value->'$.cancellation.protection' protection
     FROM proposal_items i JOIN proposal_views v ON v.id=i.approved_view_id
     JOIN account_bindings b ON b.id=i.intent_json->>'binding_ref' AND b.account_id=i.account_id AND b.session_id=i.session_id
       AND b.status='active' AND b.closed_at IS NULL
@@ -137,14 +138,11 @@ function settle_unsent_testnet_cancel(db: DatabaseSync, item_ref: string, { orde
 }
 
 function settle_testnet_cancel_if_already_sent(db: DatabaseSync, item_ref: string, account_ref: string,
-  order_ref: string, view_ref: string, now: number) {
-  const previous = db.prepare(`SELECT a.id FROM order_attempts a WHERE a.account_id=? AND a.operation_key='cancel'
-    AND a.request_json->>'mode'='hyperliquid_testnet' AND a.request_json->>'$.target.order_ref'=?
-    AND (a.status='succeeded' OR (a.status='failed' AND a.sent_at>=(SELECT sealed_at FROM proposal_views WHERE id=?)))
-    ORDER BY a.sent_at DESC LIMIT 1`).get(account_ref, order_ref, view_ref);
-  if (!previous) return;
+  { order_ref, failed_attempt_ref }: { order_ref: string; failed_attempt_ref: string | null }, now: number) {
+  const previous = get_previous_testnet_cancel(db, account_ref, order_ref);
+  if (!previous || (previous.failed_attempt_ref !== null && previous.failed_attempt_ref === failed_attempt_ref)) return;
   const execution = { network: "TESTNET", state: "failed", reason: "cancel_already_sent", order_ref,
-    previous_attempt_ref: previous.id, requires_confirmation: true };
+    previous_attempt_ref: previous.attempt_ref, requires_confirmation: true };
   require_testnet_update(db.prepare("UPDATE proposal_items SET status='failed',execution_json=? WHERE id=? AND status='approved'")
     .run(JSON.stringify(execution), item_ref));
   cancel_order_job(db, item_ref, now);
@@ -169,7 +167,7 @@ function settle_testnet_cancel_if_saved_target_changed(db: DatabaseSync, item_re
   }
   const basis = get_approved_testnet_cancel_basis(db, item_ref, grant);
   if (basis?.protection) {
-    const duplicate = settle_testnet_cancel_if_already_sent(db, item_ref, grant.account_ref, basis.order_ref, basis.view_ref, now);
+    const duplicate = settle_testnet_cancel_if_already_sent(db, item_ref, grant.account_ref, basis, now);
     if (duplicate) return duplicate;
   }
   const target = basis && get_testnet_cancel_target(db, grant, basis, now);
@@ -280,11 +278,7 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
       const observation_ref = record_testnet_cancel_target_observation(db, scope, target, observation, now);
       return settle_unsent_testnet_cancel(db, item_ref, scope, fact.status, observation_ref, "cancel_basis_changed", now);
     }
-    if (target.protection) {
-      if (!isDeepStrictEqual(approved_basis.protection, target.protection)) return;
-      const duplicate = settle_testnet_cancel_if_already_sent(db, item_ref, grant.account_ref, target.order_ref, approval.view_ref, now);
-      if (duplicate) return duplicate;
-    }
+    if (target.protection && !isDeepStrictEqual(approved_basis.protection, target.protection)) return;
     prepared = prepare_cancel_action({ account, asset, identity,
       order: { scope: account.scope, market: grant.market, target: { kind: "oid", value: target.oid } } });
   } else {

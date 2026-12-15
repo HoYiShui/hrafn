@@ -9,10 +9,11 @@ import { computeAddress } from "ethers";
 import { z } from "zod";
 import { testnet_freshness_ms } from "../../src/adapters/exchanges/hyperliquid/testnet-info.js";
 import type { TestnetGrant } from "../../src/contracts/hl-testnet.js";
-import { order_publication } from "../../src/contracts/order-proposals.js";
+import { order_intent, order_publication } from "../../src/contracts/order-proposals.js";
 import { testnet_execution_operations } from "../../src/trading/hl-testnet-execution.js";
 import { testnet_reconciliation_operations } from "../../src/trading/hl-testnet-reconciliation.js";
 import { testnet_request } from "../../src/trading/hl-testnet-records.js";
+import { present_order_proposal } from "../../src/trading/order-proposals.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
 
 const account_address = `0x${"a".repeat(40)}`;
@@ -67,6 +68,10 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
   let cancel_unknown = false;
   let hold_cancel: Promise<void> | undefined;
   let release_cancel: (() => void) | undefined;
+  let hold_cancel_reply: Promise<void> | undefined;
+  let release_cancel_reply: (() => void) | undefined;
+  let hold_status: Promise<void> | undefined;
+  let release_status: (() => void) | undefined;
   const status_response = (remaining: string, offset: number, target_oid = oid) => {
     const child = target_oid !== oid;
     const tp = target_oid === oid + 1;
@@ -104,6 +109,7 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
         if (action.type === "cancel") {
           const [target] = z.object({ cancels: z.tuple([z.object({ a: z.literal(0), o: z.int() })]) }).parse(query.action).cancels;
           if (reject_cancel) {
+            await hold_cancel_reply;
             return respond({ status: "ok", response: { type: "cancel", data: { statuses: [{ error: "Cancel rejected" }] } } });
           }
           if (first_protections.length) {
@@ -172,6 +178,7 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
           if (child) return respond((child !== oid + 2 || !hide_stop) && (parent_terminal || observe_active_children || cancelled.has(child))
             ? status_response("1", 0, child) : { status: "unknownOid" });
           assert.equal(query.oid, cloid);
+          await hold_status;
           return respond(status_response(reconciled_remaining, reconciled_offset));
         }
         default: assert.fail(`Unexpected query ${query.type}`);
@@ -184,7 +191,14 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  t.after(() => { release_cancel?.(); server.closeAllConnections(); server.close(); assert.deepEqual(errors, []); });
+  t.after(() => {
+    release_cancel?.();
+    release_cancel_reply?.();
+    release_status?.();
+    server.closeAllConnections();
+    server.close();
+    assert.deepEqual(errors, []);
+  });
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   const start = () => app.start({ HRAFN_HL_TESTNET_EXECUTE: "true", HRAFN_HL_TESTNET_GRANT: JSON.stringify(grant),
@@ -235,8 +249,9 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
       expected_view_ref: proposal.approve.args.view_ref, retained_item_refs, replacements } });
   const item = (ref: string) => db.prepare("SELECT status,execution_json FROM proposal_items WHERE id=?").get(ref);
   const job = (ref: string) => db.prepare("SELECT status,available_at,created_at FROM jobs WHERE kind='submit_order' AND item_id=?").get(ref);
-  const attempts = () => db.prepare(`SELECT a.id,a.operation_key,a.request_json,a.status,a.revision,p.execution_json,
-    r.content_json->>'state' receipt_state FROM order_attempts a JOIN proposal_items p ON p.id=a.item_id
+  const attempts = () => db.prepare(`SELECT a.id,a.operation_key,a.request_json,a.status,a.revision,a.sent_at,a.finished_at,
+    a.reconciliation_outcome,p.execution_json,r.content_json->>'state' receipt_state,r.source receipt_source
+    FROM order_attempts a JOIN proposal_items p ON p.id=a.item_id
     LEFT JOIN context_records r ON r.id=a.receipt_record_id ORDER BY a.rowid`).all();
   const notices = () => db.prepare(`SELECT m.content_json->>'kind' kind,m.content_json->>'text' text,m.target_snapshot_json target
     FROM outbox_messages m WHERE m.dedupe_key GLOB 'testnet:notice:*' ORDER BY m.rowid`).all();
@@ -254,7 +269,15 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
     },
     cancel_group_for_tests() { cancel_children = true; parent_fill = true; hide_stop = true; },
     reveal_stop_for_tests() { hide_stop = false; },
-    reject_cancel_for_tests() { reject_cancel = true; },
+    reject_cancel_for_tests(value = true) { reject_cancel = value; },
+    hold_cancel_reply_for_tests() {
+      hold_cancel_reply = new Promise<void>(resolve => { release_cancel_reply = resolve; });
+    },
+    release_cancel_reply_for_tests() { release_cancel_reply?.(); },
+    hold_status_for_tests() {
+      hold_status = new Promise<void>(resolve => { release_status = resolve; });
+    },
+    release_status_for_tests() { release_status?.(); },
     reveal_parent_fill_for_tests(quantity: string) { late_parent_fill = quantity; },
     fill_child_on_cancel_for_tests(target_oid: number, wrong_price = false) {
       fill_on_cancel = target_oid;
@@ -291,6 +314,25 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
     delay_reads_for_tests(ms: number) { read_delay_ms = ms; },
     delayed_reads, get peak_reads() { return peak_reads; },
     observation_time, seal_time, start, stop, get preflights() { return preflights; },
+    count_decisions_for_tests() { return db.prepare("SELECT count(*) n FROM proposal_decisions").get()?.n; },
+    present_cancel_at_for_tests(draft: z.output<typeof order_publication>, now: number) {
+      using isolated = new DatabaseSync(app.db);
+      const input = z.object({ scope_ref: z.uuid(), system_ref: z.uuid(), input_ref: z.uuid(), seq: z.int() }).parse(db.prepare(`
+        SELECT e.scope_id scope_ref,s.system_id system_ref,e.id input_ref,e.seq FROM proposal_views v
+        JOIN inbox_events e ON e.id=v.calculation_basis_json->>'input_ref' JOIN trading_sessions s ON s.id=v.session_id
+        WHERE v.id=?`).get(draft.approve.args.view_ref));
+      isolated.exec("BEGIN IMMEDIATE");
+      try {
+        const result = publication.parse(present_order_proposal(isolated,
+          { ...input, session_ref, version_ref: system_version_ref, now, channel: "http", testnet: grant },
+          [order_intent.parse(cancel_intent())]));
+        isolated.exec("COMMIT");
+        return result;
+      } catch (error) {
+        isolated.exec("ROLLBACK");
+        throw error;
+      }
+    },
     saved_facts_for_tests() {
       const row = db.prepare("SELECT content_json FROM context_records WHERE source='hyperliquid:testnet:preflight' ORDER BY rowid DESC LIMIT 1").get();
       return row && json_object.parse(JSON.parse(z.string().parse(row.content_json))).facts;
@@ -332,12 +374,13 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
       isolated.exec(trigger);
       isolated.exec("COMMIT");
     },
-    reconcile_at_for_tests(now: number, remaining: string) {
+    reconcile_at_for_tests(now: number, remaining: string, attempt_ref?: string) {
       using isolated = new DatabaseSync(app.db);
       const clock = t.mock.method(Date, "now", () => now);
       isolated.exec("BEGIN IMMEDIATE");
       try {
-        isolated.prepare("UPDATE jobs SET available_at=? WHERE kind='reconcile_order' AND status='queued'").run(now);
+        isolated.prepare(`UPDATE jobs SET available_at=CASE WHEN ? IS NULL OR attempt_id=? THEN ? ELSE max(available_at,?) END
+          WHERE kind='reconcile_order' AND status='queued'`).run(attempt_ref ?? null, attempt_ref ?? null, now, now + 1);
         const access = { account_ref, account_address, read_revision: grant.read_revision };
         const { get_testnet_reconciliation, apply_testnet_reconciliation } = testnet_reconciliation_operations;
         const next = get_testnet_reconciliation.run(isolated, access);
@@ -1132,6 +1175,81 @@ test("Testnet settles a second sealed cancel approval after a rejected send leav
   assert.equal(f.job(ref)?.status, "cancelled");
   assert.deepEqual(f.writes.slice(1), [{ type: "cancel", cancels: [{ a: 0, o: oid }] }]);
   assert.deepEqual(f.attempts().map(row => row.operation_key), ["place", "cancel"]);
+});
+
+test("Testnet requires a reconciled failure before a new protected cancel approval", { timeout: 20_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { first_protections: group, initial_remaining: "0.6" });
+  f.hold_cancel_reply_for_tests();
+  f.reject_cancel_for_tests();
+  const first = await f.cancel();
+  const stale = await f.cancel();
+  const approval_id = randomUUID();
+  const decision = await f.approve(first, approval_id);
+  assert.equal(decision.state, "approved");
+  await wait_for_for_tests(() => f.writes.length === 2);
+  assert.equal(f.attempts()[1]?.status, "running");
+  const nonce = f.nonce();
+  assert.equal((await f.post_order(f.cancel_intent())).reason, "invalid_order_basis");
+  assert.deepEqual((await f.read_view(stale)).actionable_item_refs, []);
+
+  f.hold_status_for_tests();
+  f.release_cancel_reply_for_tests();
+  await wait_for_for_tests(() => f.attempts()[1]?.receipt_state === "rejected");
+  assert.equal(f.attempts()[1]?.status, "response_lost");
+  assert.equal((await f.post_order(f.cancel_intent())).reason, "invalid_order_basis");
+  f.release_status_for_tests();
+  await wait_for_for_tests(() => f.attempts()[1]?.reconciliation_outcome === "failed");
+  await f.stop();
+  const restarted = await f.start();
+
+  const decisions = f.count_decisions_for_tests();
+  assert.deepEqual(await f.approve(first, approval_id), decision);
+  assert.equal(f.count_decisions_for_tests(), decisions);
+  assert.deepEqual((await f.read_view(stale)).actionable_item_refs, []);
+  assert.equal((await f.approve(stale)).reason, "binding_or_basis_changed");
+  assert.equal(f.writes.length, 2);
+  assert.equal(f.attempts().length, 2);
+  assert.equal(f.nonce(), nonce);
+
+  for (const [index, skew] of [0, -1].entries()) {
+    const failed = f.attempts()[index + 1];
+    const sealed_at = z.int().parse(failed?.sent_at) + skew;
+    const retry = f.present_cancel_at_for_tests(stale, sealed_at);
+    assert.equal(f.seal_time(retry), sealed_at);
+    assert.ok(sealed_at <= z.int().parse(failed?.finished_at));
+    assert.ok(retry.text.includes(`先前撤单已核对为失败（提交记录 ${failed?.id}）`));
+    assert.equal(f.writes.length, index + 2);
+    f.reject_cancel_for_tests(skew === 0);
+    assert.equal((await f.approve(retry)).state, "approved");
+    await wait_for_for_tests(() => f.attempts()[index + 2]?.reconciliation_outcome === (skew === 0 ? "failed" : "succeeded"));
+  }
+  assert.deepEqual(f.writes.slice(1), Array.from({ length: 3 }, () => ({ type: "cancel", cancels: [{ a: 0, o: oid }] })));
+  await f.stop(restarted);
+});
+
+test("Testnet preserves a reconciled protected cancel failure across a late receipt", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { first_protections: group, initial_remaining: "0.6" });
+  f.hold_cancel_reply_for_tests();
+  f.reject_cancel_for_tests();
+  const first = await f.cancel();
+  const stale = await f.cancel();
+  assert.equal((await f.approve(first)).state, "approved");
+  await wait_for_for_tests(() => f.writes.length === 2);
+  const attempt_ref = z.uuid().parse(f.attempts()[1]?.id);
+  const now = Date.now();
+  f.end_parent_for_tests("filled", now);
+  f.reconcile_at_for_tests(now, "0", attempt_ref);
+  assert.equal(f.attempts()[1]?.reconciliation_outcome, "failed");
+  assert.equal(f.attempts()[1]?.receipt_source, "hyperliquid:testnet:reconciled");
+
+  f.release_cancel_reply_for_tests();
+  await wait_for_for_tests(() => f.attempts()[1]?.receipt_state === "rejected" && f.order()?.status === "filled");
+  assert.equal(f.attempts()[1]?.status, "failed");
+  assert.equal(f.attempts()[1]?.reconciliation_outcome, "failed");
+  assert.deepEqual((await f.read_view(stale)).actionable_item_refs, []);
+  assert.equal((await f.post_order(f.cancel_intent())).reason, "invalid_order_basis");
+  assert.equal(f.writes.length, 2);
+  assert.equal(f.attempts().length, 2);
 });
 
 test("Testnet reports a confirmed shortfall after cancelling a partial parent and all attached protection", { timeout: 20_000 }, async t => {

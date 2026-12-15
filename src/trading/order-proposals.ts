@@ -11,7 +11,8 @@ import { decimal } from "../contracts/facts.js";
 import { parse_timestamp_ms } from "../contracts/parsers.js";
 import { get_text_barrier } from "../runtime/session-text.js";
 import { is_testnet_grant_active, is_testnet_intent_allowed, TestnetDecimal } from "./hl-testnet-grant.js";
-import { get_protected_cancel_target, get_protected_cancel_warning, protected_parent_cancel_warning } from "./hl-testnet-protected-cancel.js";
+import { get_previous_testnet_cancel, get_protected_cancel_target, get_protected_cancel_warning,
+  protected_parent_cancel_warning } from "./hl-testnet-protected-cancel.js";
 import { protected_cancel_basis, require_testnet_update } from "./hl-testnet-records.js";
 import { has_demo_account } from "./bindings.js";
 import { get_actionable_order_item_refs, get_proposal_view, read_proposal_view, record_proposal_decision, seal_proposal_view } from "./proposal-views.js";
@@ -24,7 +25,8 @@ type Place = Extract<OrderIntentFields, { action: "place" }>;
 type Quantity = Place["quantity"];
 const cancellation_basis = z.object({ exchange_namespace: z.string(), exchange_order_id: z.string(),
   quantity: z.string().nullable(), price: z.string().nullable(), status: z.enum(["open", "partially_filled"]),
-  filled_quantity: nonnegative_decimal.optional(), protection: protected_cancel_basis.optional() });
+  filled_quantity: nonnegative_decimal.optional(), protection: protected_cancel_basis.optional(),
+  failed_attempt_ref: z.uuid().optional() });
 type CancellationBasis = z.output<typeof cancellation_basis>;
 const cancellable_status = cancellation_basis.shape.status;
 const order_basis = z.object({ item_ref: z.uuid(), generation: z.int().positive(), version_ref: z.uuid(),
@@ -125,6 +127,10 @@ function build_order_basis(db: DatabaseSync, input: OrderContext, intent: OrderI
     if (protection) {
       cancellation.protection = settled && settled.protection && protection.updated_at >= settled.protection.updated_at
         ? { ...protection, updated_at: settled.protection.updated_at } : protection;
+      const previous = settled ? undefined : get_previous_testnet_cancel(db, intent.account_ref, intent.order_ref);
+      if (previous?.failed_attempt_ref === null) return null;
+      const failed_attempt_ref = settled ? settled.failed_attempt_ref : previous?.failed_attempt_ref;
+      if (failed_attempt_ref) cancellation.failed_attempt_ref = failed_attempt_ref;
     }
     if (testnet && !settled) {
       const fill = nonnegative_decimal.safeParse(filled_quantity);
@@ -207,7 +213,9 @@ function render_order(item: DisplayItem, ordinal: number, telegram: boolean, gra
     const label = protection?.identity.role === "parent" ? "撤销部分成交父单余量" : protection ? "撤销单个保护子单" : "撤销";
     const target = cancellation && typeof cancellation === "object" && protection
       ? `\n${protection.identity.role === "parent" ? "父单" : protection.identity.role === "take_profit" ? "止盈" : "止损"} · ${protection.identity.side === "buy" ? "买入" : "卖出"} · cloid ${protection.identity.cloid} · 余量 ${new TestnetDecimal(protection.identity.quantity).minus(cancellation.filled_quantity ?? "0").toFixed()} · 状态时间 ${new Date(protection.updated_at).toISOString()}\n${get_protected_cancel_warning(protection)}` : "";
-    return `${ordinal}. ${label} ${order} ${intent.order_ref}${status}\n${details}${target}\n理由 ${intent.reason}。剩余数量、资金与风险影响须核实。`;
+    const failed_attempt_ref = typeof cancellation === "object" ? cancellation?.failed_attempt_ref : undefined;
+    const failure = failed_attempt_ref ? `\n先前撤单已核对为失败（提交记录 ${failed_attempt_ref}）。` : "";
+    return `${ordinal}. ${label} ${order} ${intent.order_ref}${status}\n${details}${target}${failure}\n理由 ${intent.reason}。剩余数量、资金与风险影响须核实。`;
   }
   const { method } = intent;
   const execution = method.kind === "market" ? "市价" : method.kind === "limit" ? `限价 ${method.price} ${method.time_in_force}`

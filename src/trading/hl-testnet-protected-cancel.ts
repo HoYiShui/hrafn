@@ -20,6 +20,17 @@ export function get_protected_cancel_warning(basis: ProtectedCancelBasis) {
   return basis.identity.role === "parent" ? protected_parent_cancel_warning : protected_leg_cancel_warning;
 }
 
+export function get_previous_testnet_cancel(db: DatabaseSync, account_ref: string, order_ref: string) {
+  const row = db.prepare(`SELECT a.id attempt_ref,
+    CASE WHEN a.status='failed' AND a.reconciliation_outcome='failed' THEN a.id END failed_attempt_ref
+    FROM order_attempts a WHERE a.account_id=? AND a.operation_key='cancel'
+      AND a.request_json->>'mode'='hyperliquid_testnet' AND a.request_json->>'$.target.order_ref'=?
+      AND (a.sent_at IS NOT NULL OR a.status IN ('running','response_lost','succeeded'))
+    ORDER BY (a.status IN ('running','response_lost','succeeded')) DESC,a.rowid DESC LIMIT 1`).get(account_ref, order_ref);
+  // A submission receipt can arrive late. Only the persisted reconciliation outcome establishes failure.
+  return row && z.object({ attempt_ref: z.uuid(), failed_attempt_ref: z.uuid().nullable() }).parse(row);
+}
+
 type RestOrder = Extract<OrderObservation, { source: "rest_order_status" }>;
 type CancelOrderFact = Pick<RestOrder["fact"], "exchange_order_id" | "client_order_id" | "price" | "quantity" | "side"
   | "filled_quantity" | "status" | "native_status"> & { created_at_ms: number; exchange_updated_at: number };
