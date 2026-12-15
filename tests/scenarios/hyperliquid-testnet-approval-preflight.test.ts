@@ -53,7 +53,10 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
   let child_status_offset = 0;
   let include_children = false;
   let observe_active_children = false;
-  let cancel_conversion: { oid: number; price?: string; time_offset: number } | undefined;
+  let cancel_trigger: { oid: number; original?: boolean; price?: string; time_offset?: number; order_type?: string | null;
+    remaining?: string; cloid?: string } | undefined;
+  let timed_out_child: number | undefined;
+  let group_timeouts = 0;
   let preflights = 0;
   let read_delay_ms = 0;
   let in_flight = 0;
@@ -172,15 +175,25 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
             await hold_cancel;
             if (cancel_unknown) return respond({ status: "unknownOid" });
             const result = status_response(cancel_remaining, cancel_update_offset, query.oid);
-            if (cancel_conversion && query.oid === cancel_conversion.oid) {
-              const at = created_at + cancel_conversion.time_offset;
+            if (cancel_trigger && query.oid === cancel_trigger.oid) {
+              const { original, price, time_offset, order_type, remaining, cloid: reported_cloid } = cancel_trigger;
+              const at = created_at + (time_offset ?? 0);
               Object.assign(result.order, { status: "triggered", statusTimestamp: at });
-              Object.assign(result.order.order, { timestamp: at, limitPx: cancel_conversion.price ?? result.order.order.limitPx,
-                isTrigger: false, triggerPx: "0", triggerCondition: "Triggered", tif: "Gtc" });
+              Object.assign(result.order.order, {
+                ...(!original && { timestamp: at, isTrigger: false, triggerPx: "0", triggerCondition: "Triggered", tif: "Gtc" }),
+                ...(price !== undefined && { limitPx: price }), ...(order_type !== undefined && { orderType: order_type ?? undefined }),
+                ...(remaining !== undefined && { sz: remaining }), ...(reported_cloid !== undefined && { cloid: reported_cloid }),
+              });
             }
             return respond(result);
           }
           const child = typeof query.oid === "string" ? children.get(query.oid) : undefined;
+          if (child !== undefined && child === timed_out_child) {
+            timed_out_child = undefined;
+            await once(res, "close");
+            group_timeouts++;
+            return;
+          }
           if (child) return respond((child !== oid + 2 || !hide_stop) && (parent_terminal || observe_active_children || cancelled.has(child))
             ? status_response("1", 0, child) : { status: "unknownOid" });
           assert.equal(query.oid, cloid);
@@ -290,10 +303,12 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
       wrong_activated_price = wrong_price;
     },
     observe_active_children_for_tests() { observe_active_children = true; },
-    activate_before_cancel_for_tests(target_oid: number, { price, time_offset = 0 }: { price?: string; time_offset?: number } = {}) {
-      cancel_conversion = { oid: target_oid, ...(price !== undefined && { price }), time_offset };
+    activate_before_cancel_for_tests(target_oid: number, options: Omit<NonNullable<typeof cancel_trigger>, "oid"> = {}) {
+      cancel_trigger = { oid: target_oid, ...options };
     },
-    return_armed_cancel_status_for_tests() { cancel_conversion = undefined; },
+    return_armed_cancel_status_for_tests() { cancel_trigger = undefined; },
+    time_out_child_status_for_tests(target_oid: number) { timed_out_child = target_oid; },
+    get group_timeouts() { return group_timeouts; },
     fill_child_for_tests(target_oid: number, options: { omit_type?: boolean; wrong_price?: boolean } = {}) {
       fill_on_cancel = target_oid;
       omit_triggered_type = options.omit_type ?? false;
@@ -319,6 +334,14 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
     include_children_for_tests() { include_children = true; },
     lose_cancel_reply_for_tests() { lose_cancel_reply = true; },
     evidence_count_for_tests(source: string) { return db.prepare("SELECT count(*) n FROM context_records WHERE source=?").get(`hyperliquid:testnet:${source}`)?.n; },
+    cancel_preflight_evidence_for_tests(ref: string) {
+      return db.prepare(`SELECT r.content_json->>'$.fact.exchange_order_id' oid,
+        r.content_json->>'$.fact.native_status' native_status,r.content_json->>'$.fact.filled_quantity' filled_quantity,
+        r.content_json->>'$.fact.remaining_quantity' remaining_quantity,r.content_json->>'$.details.is_trigger' is_trigger,
+        r.content_json->>'$.details.protection_order.order_type' order_type
+        FROM proposal_items p JOIN context_records r ON r.id=p.execution_json->>'$.observation_ref'
+        WHERE p.id=? AND r.source='hyperliquid:testnet:cancel_preflight_status'`).get(ref);
+    },
     reduce: () => propose({ action: "place", system_version_ref, market: "BTC", side: "sell", position_effect: "reduce",
       account_impact: "synthetic", protections: [], quantity, method: { kind: "limit", price: "50", time_in_force: "GTC" } }),
     delay_reads_for_tests(ms: number) { read_delay_ms = ms; },
@@ -1439,7 +1462,53 @@ test("Testnet refuses protected child cancellation before parent termination and
   await f.stop(restarted);
 });
 
-for (const update of [{ price: "38" }, { time_offset: -1 }]) {
+for (const order_type of ["Stop Limit", null]) {
+  test(`Testnet keeps an original trigger with ${order_type ?? "missing type"} across a group timeout and restart`, { timeout: 20_000 }, async t => {
+    const f = await create_preflight_fixture_for_tests(t, { first_protections: group });
+    const child_oid = oid + 2;
+    f.end_parent_for_tests("filled");
+    await wait_for_for_tests(() => f.order(child_oid)?.status === "open");
+    const proposal = await f.propose(f.cancel_intent(child_oid));
+    const stale = await f.propose(f.cancel_intent(child_oid));
+    const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
+    const nonce = f.nonce();
+    const input_id = randomUUID();
+    const remaining = order_type === null ? "0" : "1";
+    f.activate_before_cancel_for_tests(child_oid, { original: true, order_type, time_offset: 1, remaining });
+    const decision = await f.approve(proposal, input_id);
+    assert.equal(decision.state, "approved");
+    await wait_for_for_tests(() => f.did_delay(ref) || f.job(ref)?.status === "cancelled");
+    assert.equal(f.writes.length, 1);
+    const preflights = f.preflights;
+    await f.stop();
+
+    f.return_armed_cancel_status_for_tests();
+    f.time_out_child_status_for_tests(child_oid);
+    const restarted = await f.start();
+    await wait_for_for_tests(() => f.group_timeouts === 1, 9000);
+    await wait_for_for_tests(() => f.job(ref)?.status === "cancelled" || f.writes.length > 1);
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.preflights, preflights);
+    assert.deepEqual({ ...f.cancel_preflight_evidence_for_tests(ref) }, { oid: String(child_oid), native_status: "triggered",
+      is_trigger: 1, order_type, filled_quantity: null, remaining_quantity: remaining });
+    assert.match(String(f.item(ref)?.execution_json), /target_already_triggered/u);
+    assert.equal(f.order(child_oid)?.status, "open");
+    assert.equal(f.order(child_oid)?.filled_quantity, "0");
+    assert.equal(f.attempts().length, 1);
+    assert.equal(f.nonce(), nonce);
+    const decisions = f.count_decisions_for_tests();
+    assert.deepEqual(await f.approve(proposal, input_id), decision);
+    assert.equal(f.count_decisions_for_tests(), decisions);
+    assert.equal((await f.approve(stale)).reason, "binding_or_basis_changed");
+    assert.equal((await f.post_order(f.cancel_intent(child_oid))).reason, "invalid_order_basis");
+    assert.equal(f.evidence_count_for_tests("cancel_preflight_status"), 1);
+    await f.stop(restarted);
+  });
+}
+
+for (const update of [{ price: "38" }, { time_offset: -1 }, { order_type: null },
+  { original: true, order_type: "Take Profit Limit" }, { original: true, order_type: "Limit" },
+  { original: true, cloid: `0x${"0".repeat(32)}` }, { original: true, remaining: "2" }]) {
   test(`Testnet rejects invalid preflight conversion evidence ${JSON.stringify(update)}`, { timeout: 15_000 }, async t => {
     const f = await create_preflight_fixture_for_tests(t, { first_protections: group });
     const child_oid = oid + 2;

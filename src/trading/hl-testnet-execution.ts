@@ -93,10 +93,11 @@ function is_current_testnet_cancel_observation(db: DatabaseSync, target: CancelT
   terminal_basis: ProtectedCancelBasis | undefined) {
   const { fact, details } = order;
   const expected = target.identity;
-  const matches = target.protection ? is_protected_cancel_order(order, expected, target.oid, target.created_at,
-    { allow_missing_type: terminal_basis !== undefined })
-    || (details.protection_order?.kind === "triggered"
-      && is_protected_cancel_conversion(order, target.oid, terminal_basis ?? target.protection))
+  const triggered = fact.native_status === "triggered" || details.protection_order?.kind === "triggered";
+  const matches = target.protection
+    ? triggered
+      ? is_protected_cancel_conversion(order, target.oid, terminal_basis ?? target.protection)
+      : is_protected_cancel_order(order, expected, target.oid, target.created_at, { allow_missing_type: terminal_basis !== undefined })
     : fact.exchange_order_id === target.oid && fact.client_order_id === expected.cloid && fact.price === expected.price
       && fact.quantity === expected.quantity && fact.side === expected.side && details.reduce_only === expected.reduce_only
       && details.is_trigger === !!expected.trigger_price && (!expected.trigger_price || details.trigger_price === expected.trigger_price)
@@ -263,17 +264,14 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
     target = get_testnet_cancel_target(db, grant, scope, now, terminal_basis);
     if (!observation || !target || !is_current_testnet_cancel_observation(db, target, observation, terminal_basis)) return;
     const { fact } = observation.order;
-    if (terminal_status.success) {
+    if (terminal_status.success || (target.protection && fact.native_status === "triggered")) {
       const observation_ref = record_testnet_cancel_target_observation(db, scope, target, observation, now);
       if (!target.protection && fact.native_status === "marginCanceled") {
         enqueue_testnet_notice_if_current(db, { read_revision: grant.read_revision, telegram: notify_telegram === true },
           target.attempt_ref, scope.order_ref, { kind: "account_anomaly", role: target.identity.role }, now);
       }
-      return settle_unsent_testnet_cancel(db, item_ref, scope, terminal_status.data, observation_ref, "target_already_terminal", now);
-    }
-    if (target.protection && observation.order.details.protection_order?.kind === "triggered") {
-      const observation_ref = record_testnet_cancel_target_observation(db, scope, target, observation, now);
-      return settle_unsent_testnet_cancel(db, item_ref, scope, fact.status, observation_ref, "target_already_triggered", now);
+      return settle_unsent_testnet_cancel(db, item_ref, scope, fact.status, observation_ref,
+        terminal_status.success ? "target_already_terminal" : "target_already_triggered", now);
     }
     if ((fact.status !== "open" && fact.status !== "partially_filled") || fact.filled_quantity === null) return;
     if (!approved_basis || typeof approved_basis === "string" || approved_basis.filled_quantity === undefined) return;
