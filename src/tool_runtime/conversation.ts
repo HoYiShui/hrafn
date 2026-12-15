@@ -193,7 +193,8 @@ function get_session_access(db: DatabaseSync, args: z.infer<typeof access_reques
     const revoked = prior.status === "succeeded" && is_session_batch_revoked(db, work.run_ref, z.uuid().parse(prior.id));
     const batch = prior.status === "succeeded" && !revoked ? get_pending_tool_batch(db, claim) : null;
     const allowed = !revoked && input_ref !== null && visible_input_refs.every(ref => get_origin(db, args, work, ref, work.run_ref, now))
-      && is_model_session_context_current(db, work.scope.session_ref, input_ref, z.string().parse(prior.request_json), batch?.model_call_ref);
+      && is_model_session_context_current(db, work.scope.session_ref, input_ref, z.string().parse(prior.request_json),
+        { model_call_ref: z.uuid().parse(prior.id), include_watch_cancellations: !!batch });
     if (!allowed && batch && batch.tools.some(call => call.status === "running" || call.status === "unregistered")) {
       // Persist the refusal with the local registrations so losing the access response cannot revive the remaining calls.
       const error = JSON.stringify({ kind: "access_denied", model_call_ref: batch.model_call_ref });
@@ -297,7 +298,7 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
     const current = get_session_basis(db, host.scope.session_ref, host.input_ref, { model_call_ref, include_watch_cancellations });
     const stale = !isDeepStrictEqual(current, snapshot.basis)
       || !is_model_session_context_current(db, host.scope.session_ref, host.input_ref, z.string().parse(row?.request_json),
-        include_watch_cancellations ? model_call_ref : undefined);
+        { model_call_ref, include_watch_cancellations });
     const approval_blocked = tool_name === "record_order_confirmation" && is_fact_attribution_input(row?.text);
     const value = !completion_blocked && !stale && !approval_blocked && row?.semantic_status === "pending"
       ? tool_name === "get_proposal_view" || tool_name === "create_proposal" || tool_name === "replace_proposal_items"

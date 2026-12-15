@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -201,7 +201,7 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
       const active = bound.input.active_input_ref;
       const current = claim.scope.kind !== "session" || (active !== null
         && is_model_session_context_current(db, claim.scope.session_ref, active, prior.request_json,
-          prior.status === "succeeded" ? prior.model_call_ref : undefined));
+          { model_call_ref: prior.model_call_ref, include_watch_cancellations: prior.status === "succeeded" }));
       if (prior.status === "succeeded") {
         if (allowed && current && !(claim.scope.kind === "session" && is_session_batch_revoked(db, run, prior.model_call_ref))) {
           const batch = get_tool_batch(db, claim, prior);
@@ -279,14 +279,23 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
     fail_run(db, claim, "access_denied");
     return { kind: "blocked" };
   }
-  const model = "request_json" in plan ? plan : { provider: plan.provider, model: plan.model, request_json:
-    claim.scope.kind === "session" ? build_session_request(db, claim, plan.model, identifier.parse(input.active_input_ref), input.visible_input_refs)
-      : build_general_request(db, claim, plan.model, input.active_input_ref, prior && get_tool_batch(db, claim, prior)) };
+  const session_request = !("request_json" in plan) && claim.scope.kind === "session"
+    ? build_session_request(db, claim, plan.model, identifier.parse(input.active_input_ref), input.visible_input_refs)
+    : undefined;
+  const model = "request_json" in plan ? plan : { provider: plan.provider, model: plan.model,
+    request_json: session_request?.request_json ?? build_general_request(db, claim, plan.model, input.active_input_ref,
+      prior && get_tool_batch(db, claim, prior)) };
   const step = start_step(db, run, "model", now);
   const call = model_call_ref.parse(randomUUID());
+  const replayed_model_call_refs = session_request?.watch_replay_refs;
+  if (replayed_model_call_refs) {
+    append_checkpoint(db, run, step, { version: 1, kind: "watch_request", model_call_ref: call, replayed_model_call_refs,
+      request_digest: createHash("sha256").update(model.request_json).digest("hex") }, now);
+  }
   db.prepare(`INSERT INTO model_calls
     (id,step_id,input_checkpoint_id,provider,model,request_json,status,schema_version,created_at)
-    VALUES (?,?,?,?,?,?,'running',1,?)`).run(call, step, checkpoint, model.provider, model.model, model.request_json, now);
+    VALUES (?,?,?,?,?,?,'running',?,?)`).run(call, step, checkpoint, model.provider, model.model, model.request_json,
+      replayed_model_call_refs ? 2 : 1, now);
   return { kind: "model", model_call_ref: call, input_checkpoint_ref: checkpoint, step_ref: step, input, model };
 }
 
