@@ -9,7 +9,7 @@ import { testnet_read_access, testnet_job, type TestnetReadAccess } from "../con
 import { define_operation } from "../store/db-operation.js";
 import { get_testnet_read_revision } from "./hl-testnet-grant.js";
 import { enqueue_testnet_notice_if_current, type TestnetNoticeDelivery } from "./hl-testnet-notices.js";
-import { is_protected_cancel_conversion, is_protected_cancel_order } from "./hl-testnet-protected-cancel.js";
+import { is_compatible_testnet_protection_type, is_protected_cancel_conversion, is_protected_cancel_order } from "./hl-testnet-protected-cancel.js";
 import { record_testnet_evidence, require_testnet_update, testnet_request, type TestnetAttemptScope,
   type TestnetOrderIdentity, type TestnetRequest } from "./hl-testnet-records.js";
 
@@ -76,11 +76,13 @@ const stored_order = z.object({ id: z.uuid(), attempt_id: z.uuid().nullable(), o
 const protection_trigger = z.object({ original_created_at_ms: history_time.nullable() });
 const observed_order = stored_order.extend({ quantity: z.string(), exchange_updated_at: z.int(), observed_at: z.int(),
   created_at: z.int(), native_status: native_order_status, snapshot_filled_quantity: z.string().nullable(),
+  order_type: z.string().nullable(),
   protection_trigger: z.string().nullable().transform(value => value === null ? undefined : protection_trigger.parse(JSON.parse(value))) });
 const order_columns = `o.id,o.attempt_id,o.origin_session_id,o.attribution_source,o.revision,o.exchange_order_id,o.status,o.parent_order_id,
   o.filled_quantity,o.price,o.quantity,o.exchange_updated_at,o.native_relationship_json->>'role' role,o.native_relationship_json->>'cloid' cloid,
   r.observed_at,r.content_json->>'$.fact.created_at_ms' created_at,r.content_json->>'$.fact.native_status' native_status,
-  r.content_json->>'$.fact.filled_quantity' snapshot_filled_quantity,r.content_json->>'$.protection_trigger' protection_trigger`;
+  r.content_json->>'$.fact.filled_quantity' snapshot_filled_quantity,r.content_json->>'$.protection_trigger' protection_trigger,
+  r.content_json->>'$.details.protection_order.order_type' order_type`;
 const terminal_order = new Set(["filled", "cancelled", "rejected", "expired"]);
 type ObservedOrder = z.infer<typeof observed_order>;
 type SnapshotCumulativeConflict = { kind: "snapshot_cumulative"; exchange_order_id: string; exchange_updated_at: number;
@@ -156,13 +158,14 @@ type StatusEvidence = { observation: RestOrderStatus; observed_at_ms: number };
 
 const order_snapshot = z.object({ oid: z.string(), cloid: z.string(), created_at: history_time, exchange_updated_at: history_time,
   native_status: native_order_status, status: z.string(), quantity: z.string().nullable(),
-  shape: z.enum(["limit", "original", "activated"]) });
+  shape: z.enum(["limit", "original", "activated"]), order_type: z.string().nullable() });
 type OrderSnapshot = z.output<typeof order_snapshot>;
 
 function build_testnet_order_snapshot({ fact, details }: RestOrderStatus, identity: TestnetOrderIdentity): OrderSnapshot {
   return { oid: fact.exchange_order_id, cloid: identity.cloid, created_at: fact.created_at_ms,
     exchange_updated_at: fact.exchange_updated_at, native_status: fact.native_status, status: fact.status,
-    quantity: fact.filled_quantity, shape: details.protection_order?.kind === "triggered" ? "activated" : details.is_trigger ? "original" : "limit" };
+    quantity: fact.filled_quantity, shape: details.protection_order?.kind === "triggered" ? "activated" : details.is_trigger ? "original" : "limit",
+    order_type: details.protection_order?.kind === "unsupported" ? null : details.protection_order?.order_type ?? null };
 }
 
 function list_testnet_order_snapshots_by_oid(db: DatabaseSync, row: TestnetAttemptScope & { sent_at: number }) {
@@ -170,7 +173,8 @@ function list_testnet_order_snapshots_by_oid(db: DatabaseSync, row: TestnetAttem
   const records = db.prepare(`SELECT content_json->>'$.fact.exchange_order_id' oid,content_json->>'$.fact.client_order_id' cloid,
     content_json->>'$.fact.created_at_ms' created_at,content_json->>'$.fact.exchange_updated_at' exchange_updated_at,
     content_json->>'$.fact.filled_quantity' quantity,content_json->>'$.fact.native_status' native_status,
-    content_json->>'$.fact.status' status,CASE WHEN content_json->>'$.details.is_trigger'=1 THEN 'original'
+    content_json->>'$.fact.status' status,content_json->>'$.details.protection_order.order_type' order_type,
+    CASE WHEN content_json->>'$.details.is_trigger'=1 THEN 'original'
       WHEN content_json->>'$.details.protection_order.kind'='triggered' OR content_json->'$.protection_trigger' IS NOT NULL THEN 'activated'
       ELSE 'limit' END shape
     FROM context_records WHERE session_id=? AND kind='observation' AND created_at>=? AND account_id=?
@@ -237,15 +241,14 @@ function get_testnet_trigger_bounds(snapshots: readonly OrderSnapshot[], order?:
 function is_testnet_order_status_for_identity(row: Row, request: TestnetRequest, identity: TestnetOrderIdentity,
   { fact, details }: RestOrderStatus) {
   const is_cancel = request.operation_key === "cancel";
-  const is_protection = !is_cancel && identity.role !== "parent";
+  const { role } = identity;
+  const is_protection = !is_cancel && role !== "parent";
   const protection = is_protection ? details.protection_order : undefined;
-  const expected_type = identity.role === "take_profit" ? "Take Profit Limit" : "Stop Limit";
   const min_time = is_cancel ? 0 : row.sent_at - 2000;
   if (fact.created_at_ms < min_time || fact.client_order_id !== identity.cloid || fact.market !== request.market
     || fact.side !== identity.side || fact.quantity !== identity.quantity || fact.price !== identity.price || details.reduce_only !== identity.reduce_only
     || details.position_tpsl || (is_cancel && request.target.oid !== fact.exchange_order_id)) return false;
-  if (is_protection && (!protection || protection.kind === "unsupported"
-    || (protection.order_type !== undefined && protection.order_type !== expected_type))) return false;
+  if (is_protection && !is_compatible_testnet_protection_type(protection, role, { allow_missing_type: true })) return false;
   return protection?.kind === "triggered" ? fact.native_status === "triggered" || fact.native_status === "filled"
     : details.is_trigger === !!identity.trigger_price && (!identity.trigger_price || details.trigger_price === identity.trigger_price);
 }
@@ -278,7 +281,7 @@ function record_testnet_order(db: DatabaseSync, row: Row, request: TestnetReques
     const saved = snapshots_by_oid.get(snapshot.oid) ?? [];
     const duplicate = saved.some(entry => entry.shape === snapshot.shape && entry.cloid === snapshot.cloid && entry.created_at === snapshot.created_at
       && entry.exchange_updated_at === snapshot.exchange_updated_at && entry.native_status === snapshot.native_status
-      && entry.quantity === snapshot.quantity);
+      && entry.quantity === snapshot.quantity && (snapshot.order_type === null || entry.order_type === snapshot.order_type));
     if (duplicate) {
       // An unchanged armed child still needs one read after its parent reaches a terminal status.
       if (!prior || identity.role === "parent" || fact.status !== "open" || !same_time || prior.native_status !== fact.native_status
@@ -292,9 +295,12 @@ function record_testnet_order(db: DatabaseSync, row: Row, request: TestnetReques
       get_testnet_trigger_bounds(snapshots, prior);
       snapshots_by_oid.set(snapshot.oid, snapshots);
     }
-    // Keep historical observations even when they cannot replace the order's current status.
+    const supplements_type = same_time && prior?.order_type === null && snapshot.order_type !== null
+      && prior.native_status === snapshot.native_status && prior.created_at === snapshot.created_at
+      && prior.snapshot_filled_quantity === snapshot.quantity;
+    // Keep historical observations that cannot replace or supplement the current status.
     if (prior && !activates && ((prior_trigger && !triggered) || fact.exchange_updated_at < prior.exchange_updated_at
-      || (same_time && (terminal_order.has(prior.status) || (prior.native_status === "triggered" && fact.native_status === "open")
+      || (same_time && ((terminal_order.has(prior.status) && !supplements_type) || (prior.native_status === "triggered" && fact.native_status === "open")
         || (fact.native_status === "open" && quantity_change < 0))))) {
       const source = snapshot.shape === "original" ? "protection_original" : "order_history";
       record_testnet_evidence(db, row, "observation", source, observation, now, observed_at);
@@ -602,7 +608,9 @@ function apply_protected_cancel_observations(db: DatabaseSync, row: Row,
     const original_sent_at = z.int().parse(original.sent_at);
     const child = identity.role !== "parent";
     const conversion = is_protected_cancel_conversion(order, oid, basis);
-    if (!conversion && !is_protected_cancel_order(order, identity, oid, basis.created_at)) throw new TestnetEvidenceConflict();
+    if (!conversion && !is_protected_cancel_order(order, identity, oid, basis.created_at, { allow_missing_type: true })) {
+      throw new TestnetEvidenceConflict();
+    }
     if (child) {
       const placement_snapshots = list_testnet_order_snapshots_by_oid(db, { ...row, attempt_ref: basis.attempt_ref, sent_at: original_sent_at });
       const cancel_snapshots = list_testnet_order_snapshots_by_oid(db, row);

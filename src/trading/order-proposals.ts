@@ -12,7 +12,7 @@ import { parse_timestamp_ms } from "../contracts/parsers.js";
 import { get_text_barrier } from "../runtime/session-text.js";
 import { is_testnet_grant_active, is_testnet_intent_allowed, TestnetDecimal } from "./hl-testnet-grant.js";
 import { get_protected_cancel_target, get_protected_cancel_warning, protected_parent_cancel_warning } from "./hl-testnet-protected-cancel.js";
-import { protected_cancel_basis } from "./hl-testnet-records.js";
+import { protected_cancel_basis, require_testnet_update } from "./hl-testnet-records.js";
 import { has_demo_account } from "./bindings.js";
 import { get_actionable_order_item_refs, get_proposal_view, read_proposal_view, record_proposal_decision, seal_proposal_view } from "./proposal-views.js";
 import { execution_observation_ref, get_execution_observation } from "./synthetic-execution-facts.js";
@@ -83,6 +83,14 @@ function get_quantity_basis(db: DatabaseSync, input: OrderContext, intent: Place
   return `比例 ${quantity.ratio} × ${entry.side === "short" ? "空仓" : "多仓"} ${entry.quantity}（${record_ref} v${revision}，${date.toISOString()}）；${quantity.basis_description}；${quantity.rounding_policy}`;
 }
 
+function get_testnet_order_placement(db: DatabaseSync, intent: Extract<OrderIntentFields, { action: "cancel" }>, session_ref: string) {
+  return db.prepare(`SELECT a.request_json->>'market' market,json_array_length(a.request_json,'$.orders') order_count
+    FROM orders o JOIN order_attempts a ON a.id=o.attempt_id
+    WHERE o.id=? AND o.account_id=? AND o.origin_session_id=? AND a.binding_id=? AND a.operation_key='place'
+      AND a.request_json->>'mode'='hyperliquid_testnet' AND o.attribution_source='submission' AND o.exchange_namespace='perp'`)
+    .get(intent.order_ref, intent.account_ref, session_ref, intent.binding_ref);
+}
+
 function build_order_basis(db: DatabaseSync, input: OrderContext, intent: OrderIntentFields,
   terminal_target_basis?: CancellationBasis): CurrentBasis | null {
   const binding = get_order_binding(db, input, intent);
@@ -99,12 +107,8 @@ function build_order_basis(db: DatabaseSync, input: OrderContext, intent: OrderI
     const grant = input.testnet;
     let protection;
     if (testnet && grant) {
-      const placement = db.prepare(`SELECT json_array_length(a.request_json,'$.orders') order_count
-        FROM orders o JOIN order_attempts a ON a.id=o.attempt_id
-        WHERE o.id=? AND a.binding_id=? AND a.request_json->>'mode'='hyperliquid_testnet'
-          AND a.request_json->>'market'=? AND o.attribution_source='submission' AND o.exchange_namespace='perp'`)
-        .get(intent.order_ref, intent.binding_ref, grant.market);
-      if (placement?.order_count !== 1) {
+      const placement = get_testnet_order_placement(db, intent, input.session_ref);
+      if (placement?.market !== grant.market || placement.order_count !== 1) {
         if (grant.allow_protection !== true) return null;
         protection = get_protected_cancel_target(db, grant, { ...intent, session_ref: input.session_ref }, grant.market, input.now,
           terminal_target_basis?.protection)?.protection;
@@ -437,6 +441,31 @@ export function cancel_order_job(db: DatabaseSync, item_ref: string, now: number
     WHERE item_id=? AND status='prepared'`).run(now, item_ref);
   db.prepare(`UPDATE jobs SET status='cancelled',finished_at=max(created_at,?),lease_owner=NULL,lease_expires_at=NULL
     WHERE item_id=? AND kind='submit_order' AND status IN ('queued','running')`).run(now, item_ref);
+}
+
+export function settle_testnet_approval_if_legacy(db: DatabaseSync, item_ref: string, account_ref: string, now: number) {
+  const row = db.prepare(`SELECT i.session_id session_ref,i.approved_view_id view_ref FROM proposal_items i
+    JOIN jobs j ON j.item_id=i.id AND j.kind='submit_order' AND j.dedupe_key='submit_order:'||i.id
+      AND j.status='queued' AND j.payload_json=? AND j.attempts=0 AND j.available_at<=?
+    WHERE i.id=? AND i.account_id=? AND i.kind='order' AND i.status='approved' AND i.superseded_by_view_id IS NULL
+      AND NOT EXISTS (SELECT 1 FROM order_attempts a WHERE a.item_id=i.id)`)
+    .get(testnet_job, now, item_ref, account_ref);
+  if (!row) return false;
+  const session_ref = z.uuid().parse(row.session_ref);
+  const view = get_order_items(db, { session_ref }, z.uuid().parse(row.view_ref));
+  const item = view?.items.find(entry => entry.item_ref === item_ref);
+  if (!view || view.simulation || !item?.basis.testnet) return false;
+  const { intent, basis: { cancellation } } = item;
+  const protection = typeof cancellation === "object" ? cancellation?.protection : undefined;
+  const placement = intent.action === "cancel" && !protection ? get_testnet_order_placement(db, intent, session_ref) : undefined;
+  const missing_protection = typeof placement?.order_count === "number" && placement.order_count > 1;
+  if (!missing_protection && has_testnet_order_warning(view, item)) return false;
+
+  const execution = { network: "TESTNET", state: "failed", reason: "binding_or_basis_changed", requires_confirmation: true };
+  require_testnet_update(db.prepare("UPDATE proposal_items SET status='failed',execution_json=? WHERE id=? AND status='approved'")
+    .run(JSON.stringify(execution), item_ref));
+  cancel_order_job(db, item_ref, now);
+  return true;
 }
 
 function update_order_proposal_status(db: DatabaseSync, proposal_ref: string, view_ref: string) {

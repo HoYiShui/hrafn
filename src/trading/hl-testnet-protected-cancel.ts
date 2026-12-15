@@ -34,16 +34,23 @@ function is_protected_order_identity({ fact, details }: ProtectedOrder, expected
     && !details.position_tpsl;
 }
 
-export function is_protected_cancel_order(order: ProtectedOrder, expected: TestnetOrderIdentity, oid: string, created_at: number) {
+export function is_compatible_testnet_protection_type(shape: CancelOrderDetails["protection_order"],
+  role: Exclude<TestnetOrderIdentity["role"], "parent">, { allow_missing_type = false } = {}) {
+  if (!shape || shape.kind === "unsupported") return false;
+  const expected = role === "take_profit" ? "Take Profit Limit" : "Stop Limit";
+  return shape.order_type === expected || (allow_missing_type && shape.kind === "original" && shape.order_type === undefined);
+}
+
+export function is_protected_cancel_order(order: ProtectedOrder, expected: TestnetOrderIdentity, oid: string, created_at: number,
+  options: { allow_missing_type?: boolean } = {}) {
   const { fact, details } = order;
   if (!is_protected_order_identity(order, expected, oid) || fact.created_at_ms !== created_at) return false;
   if (expected.role === "parent") {
     return !details.is_trigger && details.trigger_price === "0" && !details.protection_order;
   }
-  // A new cancel requires the original trigger and its explicit native type.
-  const type = expected.role === "take_profit" ? "Take Profit Limit" : "Stop Limit";
+  const shape = details.protection_order;
   return details.is_trigger && details.trigger_price === expected.trigger_price && details.children.length === 0
-    && details.protection_order?.kind === "original" && details.protection_order.order_type === type
+    && shape?.kind === "original" && is_compatible_testnet_protection_type(shape, expected.role, options)
     && (fact.filled_quantity === "0" || (fact.filled_quantity === null && testnet_terminal_status.safeParse(fact.status).success));
 }
 
@@ -52,14 +59,13 @@ export function is_protected_cancel_conversion(order: ProtectedOrder, oid: strin
   const { fact, details } = order;
   if (identity.role === "parent" || !is_protected_order_identity(order, identity, oid) || details.children.length !== 0
     || fact.exchange_updated_at < updated_at) return false;
-  const type = identity.role === "take_profit" ? "Take Profit Limit" : "Stop Limit";
   const shape = details.protection_order;
+  if (!is_compatible_testnet_protection_type(shape, identity.role, { allow_missing_type: true })) return false;
   if (shape?.kind === "triggered") {
-    return shape.order_type === type && !details.is_trigger && details.trigger_price === "0" && fact.created_at_ms >= updated_at
+    return !details.is_trigger && details.trigger_price === "0" && fact.created_at_ms >= updated_at
       && (fact.native_status === "triggered" || fact.native_status === "filled");
   }
-  return shape?.kind === "original" && (shape.order_type === undefined || shape.order_type === type)
-    && fact.native_status === "triggered" && fact.created_at_ms === created_at
+  return shape?.kind === "original" && fact.native_status === "triggered" && fact.created_at_ms === created_at
     && details.is_trigger && details.trigger_price === identity.trigger_price;
 }
 
@@ -94,10 +100,12 @@ function get_verified_protected_order(db: DatabaseSync, raw: unknown, identity: 
   const observation = saved_observation.safeParse(JSON.parse(data.observation));
   if (!observation.success) return;
   const { fact } = observation.data;
-  const terminal_conversion = approved && fact.status === "filled"
-    && observation.data.protection_trigger?.original_created_at_ms === approved.created_at
-    && is_protected_cancel_conversion(observation.data, data.oid, approved);
-  if ((!terminal_conversion && !is_protected_cancel_order(observation.data, identity, data.oid, fact.created_at_ms))
+  const terminal_basis = approved && testnet_terminal_status.safeParse(fact.status).success ? approved : undefined;
+  const terminal_conversion = terminal_basis && fact.status === "filled"
+    && observation.data.protection_trigger?.original_created_at_ms === terminal_basis.created_at
+    && is_protected_cancel_conversion(observation.data, data.oid, terminal_basis);
+  if ((!terminal_conversion && !is_protected_cancel_order(observation.data, identity, data.oid,
+    terminal_basis?.created_at ?? fact.created_at_ms, { allow_missing_type: terminal_basis !== undefined }))
     || fact.account_id !== account_ref || fact.market !== market || data.role !== identity.role || data.cloid !== identity.cloid || data.status !== fact.status
     || data.price !== fact.price || data.quantity !== fact.quantity || data.exchange_updated_at !== fact.exchange_updated_at
     || fact.created_at_ms < sent_at - 2000 || fact.created_at_ms > fact.exchange_updated_at
@@ -108,7 +116,7 @@ function get_verified_protected_order(db: DatabaseSync, raw: unknown, identity: 
   const total = known.reduce((sum, fill) => sum.plus(positive_decimal.parse(fill.quantity)), new TestnetDecimal(0));
   if (total.gt(fact.filled_quantity ?? data.quantity) || known.some(fill =>
     z.int().parse(fill.executed_at) > fact.exchange_updated_at)) return;
-  return { ...data, created_at: terminal_conversion ? approved.created_at : fact.created_at_ms,
+  return { ...data, created_at: terminal_conversion ? terminal_basis.created_at : fact.created_at_ms,
     native_status: fact.native_status, has_verified_fills: total.gt(0) };
 }
 

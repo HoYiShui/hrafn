@@ -16,7 +16,7 @@ import { get_protected_cancel_target, is_protected_cancel_conversion, is_protect
   testnet_terminal_status as terminal_order_status } from "./hl-testnet-protected-cancel.js";
 import { protected_cancel_basis, record_testnet_evidence, require_testnet_update, testnet_cancel_target, testnet_order_identity,
   testnet_request, testnet_scope, type ProtectedCancelBasis } from "./hl-testnet-records.js";
-import { cancel_order_job, get_approved_testnet_item } from "./order-proposals.js";
+import { cancel_order_job, get_approved_testnet_item, settle_testnet_approval_if_legacy } from "./order-proposals.js";
 
 const dispatch = z.object({ grant: testnet_grant, item_ref: z.uuid(), facts: testnet_snapshot,
   cancel: observation_envelope.optional(), notify_telegram: z.boolean().optional() });
@@ -92,7 +92,8 @@ function is_current_testnet_cancel_observation(db: DatabaseSync, target: CancelT
   terminal_basis: ProtectedCancelBasis | undefined) {
   const { fact, details } = order;
   const expected = target.identity;
-  const matches = target.protection ? is_protected_cancel_order(order, expected, target.oid, target.created_at)
+  const matches = target.protection ? is_protected_cancel_order(order, expected, target.oid, target.created_at,
+    { allow_missing_type: terminal_basis !== undefined })
     || (fact.status === "filled" && terminal_basis && is_protected_cancel_conversion(order, target.oid, terminal_basis))
     : fact.exchange_order_id === target.oid && fact.client_order_id === expected.cloid && fact.price === expected.price
       && fact.quantity === expected.quantity && fact.side === expected.side && details.reduce_only === expected.reduce_only
@@ -324,7 +325,8 @@ export const testnet_execution_operations = {
   start_testnet_submission: define_operation("write", dispatch, start_testnet_submission),
   delay_testnet_submission: define_operation("write", z.object({ item_ref: z.uuid(), grant: testnet_grant }), (db, { item_ref, grant }) => {
     const now = Date.now();
-    if (settle_testnet_cancel_if_saved_target_changed(db, item_ref, grant, now)) return;
+    if (settle_testnet_approval_if_legacy(db, item_ref, grant.account_ref, now)
+      || settle_testnet_cancel_if_saved_target_changed(db, item_ref, grant, now)) return;
     db.prepare(`UPDATE jobs SET available_at=? WHERE item_id=? AND kind='submit_order' AND status='queued' AND payload_json=?
       AND EXISTS (SELECT 1 FROM proposal_items i WHERE i.id=item_id AND i.account_id=?)`)
       .run(now + 2000, item_ref, testnet_job, grant.account_ref);
