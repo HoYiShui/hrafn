@@ -18,8 +18,10 @@ const protection_limit_type = z.enum(["Take Profit Limit", "Stop Limit"]);
 const triggered_protection = z.object({ orderType: protection_limit_type, isTrigger: z.literal(false), triggerPx: z.literal("0"),
   triggerCondition: z.literal("Triggered"), tif: z.literal("Gtc"), reduceOnly: z.literal(true),
   isPositionTpsl: z.literal(false), children: z.tuple([]) });
+const untyped_triggered_protection = triggered_protection.extend({ orderType: z.undefined().optional() });
 type ProtectionOrder = { kind: "original"; order_type: z.output<typeof protection_limit_type> | undefined }
-  | { kind: "triggered"; order_type: z.output<typeof protection_limit_type> } | { kind: "unsupported" };
+  | { kind: "triggered"; order_type: z.output<typeof protection_limit_type> }
+  | { kind: "triggered_missing_type" } | { kind: "unsupported" };
 
 function parse_testnet_protection_order(order: z.output<typeof detailed_order>): ProtectionOrder {
   if (order.isTrigger) {
@@ -30,6 +32,7 @@ function parse_testnet_protection_order(order: z.output<typeof detailed_order>):
   } else {
     const triggered = triggered_protection.safeParse(order);
     if (triggered.success) return { kind: "triggered", order_type: triggered.data.orderType };
+    if (untyped_triggered_protection.safeParse(order).success) return { kind: "triggered_missing_type" };
   }
   return { kind: "unsupported" };
 }

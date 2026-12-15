@@ -5,6 +5,8 @@ import { native_order_status, type OrderObservation } from "../adapters/exchange
 import { native_id } from "../adapters/exchanges/hyperliquid/scope.js";
 import { testnet_job, type TestnetReadAccess } from "../contracts/hl-testnet.js";
 import { TestnetDecimal } from "./hl-testnet-grant.js";
+import { get_testnet_saved_fill_bounds, has_unresolved_testnet_protection_type, list_testnet_order_snapshots_by_oid,
+  type OrderSnapshot } from "./hl-testnet-order-evidence.js";
 import { protected_cancel_basis, protected_parent_anchor, testnet_order_identity, testnet_request,
   type ProtectedCancelBasis, type TestnetOrderIdentity } from "./hl-testnet-records.js";
 
@@ -23,7 +25,7 @@ type CancelOrderFact = Pick<RestOrder["fact"], "exchange_order_id" | "client_ord
   | "filled_quantity" | "status" | "native_status"> & { created_at_ms: number; exchange_updated_at: number };
 
 type CancelOrderDetails = Omit<RestOrder["details"], "protection_order"> & {
-  protection_order?: { kind: "original" | "triggered" | "unsupported"; order_type?: string | undefined } | undefined;
+  protection_order?: { kind: "original" | "triggered" | "triggered_missing_type" | "unsupported"; order_type?: string | undefined } | undefined;
 };
 
 type ProtectedOrder = { fact: CancelOrderFact; details: CancelOrderDetails };
@@ -52,6 +54,14 @@ export function is_protected_cancel_order(order: ProtectedOrder, expected: Testn
   return details.is_trigger && details.trigger_price === expected.trigger_price && details.children.length === 0
     && shape?.kind === "original" && is_compatible_testnet_protection_type(shape, expected.role, options)
     && (fact.filled_quantity === "0" || (fact.filled_quantity === null && testnet_terminal_status.safeParse(fact.status).success));
+}
+
+export function is_untyped_testnet_protection_conversion(order: ProtectedOrder, identity: TestnetOrderIdentity, oid: string,
+  earliest_activation: number) {
+  const { fact, details } = order;
+  return identity.role !== "parent" && details.protection_order?.kind === "triggered_missing_type"
+    && is_protected_order_identity(order, identity, oid) && fact.created_at_ms >= earliest_activation
+    && (fact.native_status === "triggered" || fact.native_status === "filled");
 }
 
 export function is_protected_cancel_conversion(order: ProtectedOrder, oid: string,
@@ -90,6 +100,16 @@ const select_protected_order = `SELECT o.id order_ref,o.exchange_order_id oid,o.
     AND r.account_id=o.account_id AND r.kind='observation' AND r.source='hyperliquid:testnet:rest_order_status'
     AND r.scope_json->>'attempt_ref'=o.attempt_id AND r.scope_json->>'binding_ref'=?
   WHERE o.attempt_id=? AND o.account_id=? AND o.origin_session_id=? AND o.exchange_namespace='perp' AND o.attribution_source='submission'`;
+
+function is_current_protected_cancel_target(db: DatabaseSync, target: z.output<typeof saved_order>, snapshots: readonly OrderSnapshot[]) {
+  const terminal = testnet_terminal_status.safeParse(target.status).success;
+  const bounds = get_testnet_saved_fill_bounds(db, target.order_ref, target.oid, snapshots, target.filled_quantity);
+  return !bounds.snapshot_conflict && !has_unresolved_testnet_protection_type(snapshots)
+    && bounds.quantity_lower_bound.lte(terminal ? target.quantity : target.filled_quantity ?? "0")
+    && !snapshots.some(snapshot => snapshot.cloid !== target.cloid || snapshot.exchange_updated_at > target.exchange_updated_at
+      || (!terminal && (snapshot.shape === "activated" || snapshot.native_status === "triggered"
+        || testnet_terminal_status.safeParse(snapshot.status).success)));
+}
 
 type ProtectedCancelScope = { order_ref: string; session_ref: string; binding_ref: string };
 function get_verified_protected_order(db: DatabaseSync, raw: unknown, identity: TestnetOrderIdentity, account_ref: string,
@@ -146,20 +166,16 @@ export function get_protected_cancel_target(db: DatabaseSync, access: TestnetRea
   if (!target || db.prepare(`SELECT 1 FROM orders WHERE attempt_id=? AND id<>?
     AND (native_relationship_json->>'role'=? OR native_relationship_json->>'cloid'=?)`)
     .get(attempt_ref, order_ref, identity.role, identity.cloid)) return;
-  if (!testnet_terminal_status.safeParse(target.status).success && db.prepare(`SELECT 1 FROM context_records WHERE account_id=? AND session_id=? AND scope_json->>'attempt_ref'=?
-      AND scope_json->>'binding_ref'=? AND source='hyperliquid:testnet:cancel_preflight_status'
-      AND content_json->>'$.fact.exchange_order_id'=?
-      AND (content_json->>'$.fact.exchange_updated_at'>? OR (content_json->>'$.fact.exchange_updated_at'=?
-        AND (content_json->>'$.fact.status'<>? OR content_json->>'$.fact.filled_quantity' IS NOT ?)))`)
-    .get(access.account_ref, session_ref, attempt_ref, binding_ref, target.oid, target.exchange_updated_at, target.exchange_updated_at,
-      target.status, target.filled_quantity)) return;
+  const snapshots = list_testnet_order_snapshots_by_oid(db, { account_ref: access.account_ref, session_ref, binding_ref, attempt_ref, sent_at });
+  if (!is_current_protected_cancel_target(db, target, snapshots.get(target.oid) ?? [])) return;
   let parent: z.output<typeof protected_parent_anchor> | undefined;
   if (identity.role === "parent") {
     if (target.parent_order_id !== null || target.status === "open" || !target.filled_quantity || target.filled_quantity === "0") return;
   } else {
     const raw_parent = db.prepare(`${select_protected_order} AND o.id=?`).get(...args, target.parent_order_id);
     const original = get_verified_protected_order(db, raw_parent, parent_identity, access.account_ref, market, sent_at, now);
-    if (!original || original.parent_order_id !== null || (original.status !== "filled" && original.status !== "cancelled")
+    if (!original || !is_current_protected_cancel_target(db, original, snapshots.get(original.oid) ?? [])
+      || original.parent_order_id !== null || (original.status !== "filled" && original.status !== "cancelled")
       || (!(original.filled_quantity && original.filled_quantity !== "0") && !original.has_verified_fills)
       || target.observed_at < original.exchange_updated_at) return;
     parent = { oid: original.oid, cloid: original.cloid, updated_at: original.exchange_updated_at, status: original.status };
