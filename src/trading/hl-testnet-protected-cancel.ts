@@ -19,27 +19,48 @@ export function get_protected_cancel_warning(basis: ProtectedCancelBasis) {
 }
 
 type RestOrder = Extract<OrderObservation, { source: "rest_order_status" }>;
-type CancelOrderFact = Pick<RestOrder["fact"], "exchange_order_id" | "client_order_id" | "price" | "quantity" | "side" | "filled_quantity" | "status">
-  & { created_at_ms: number };
+type CancelOrderFact = Pick<RestOrder["fact"], "exchange_order_id" | "client_order_id" | "price" | "quantity" | "side"
+  | "filled_quantity" | "status" | "native_status"> & { created_at_ms: number; exchange_updated_at: number };
 
 type CancelOrderDetails = Omit<RestOrder["details"], "protection_order"> & {
   protection_order?: { kind: "original" | "triggered" | "unsupported"; order_type?: string | undefined } | undefined;
 };
 
-export function is_protected_cancel_order(order: { fact: CancelOrderFact; details: CancelOrderDetails },
-  expected: TestnetOrderIdentity, oid: string, created_at: number) {
+type ProtectedOrder = { fact: CancelOrderFact; details: CancelOrderDetails };
+
+function is_protected_order_identity({ fact, details }: ProtectedOrder, expected: TestnetOrderIdentity, oid: string) {
+  return fact.exchange_order_id === oid && fact.client_order_id === expected.cloid && fact.price === expected.price
+    && fact.quantity === expected.quantity && fact.side === expected.side && details.reduce_only === expected.reduce_only
+    && !details.position_tpsl;
+}
+
+export function is_protected_cancel_order(order: ProtectedOrder, expected: TestnetOrderIdentity, oid: string, created_at: number) {
   const { fact, details } = order;
-  if (fact.exchange_order_id !== oid || fact.client_order_id !== expected.cloid || fact.price !== expected.price
-    || fact.quantity !== expected.quantity || fact.side !== expected.side || fact.created_at_ms !== created_at
-    || details.reduce_only !== expected.reduce_only || details.position_tpsl) return false;
+  if (!is_protected_order_identity(order, expected, oid) || fact.created_at_ms !== created_at) return false;
   if (expected.role === "parent") {
     return !details.is_trigger && details.trigger_price === "0" && !details.protection_order;
   }
-  // The still-armed trigger must have an explicit native type. Activated orders have a different lifecycle.
+  // A new cancel requires the original trigger and its explicit native type.
   const type = expected.role === "take_profit" ? "Take Profit Limit" : "Stop Limit";
   return details.is_trigger && details.trigger_price === expected.trigger_price && details.children.length === 0
     && details.protection_order?.kind === "original" && details.protection_order.order_type === type
     && (fact.filled_quantity === "0" || (fact.filled_quantity === null && testnet_terminal_status.safeParse(fact.status).success));
+}
+
+export function is_protected_cancel_conversion(order: ProtectedOrder, oid: string,
+  { identity, created_at, updated_at }: Pick<ProtectedCancelBasis, "identity" | "created_at" | "updated_at">) {
+  const { fact, details } = order;
+  if (identity.role === "parent" || !is_protected_order_identity(order, identity, oid) || details.children.length !== 0
+    || fact.exchange_updated_at < updated_at) return false;
+  const type = identity.role === "take_profit" ? "Take Profit Limit" : "Stop Limit";
+  const shape = details.protection_order;
+  if (shape?.kind === "triggered") {
+    return shape.order_type === type && !details.is_trigger && details.trigger_price === "0" && fact.created_at_ms >= updated_at
+      && (fact.native_status === "triggered" || fact.native_status === "filled");
+  }
+  return shape?.kind === "original" && (shape.order_type === undefined || shape.order_type === type)
+    && fact.native_status === "triggered" && fact.created_at_ms === created_at
+    && details.is_trigger && details.trigger_price === identity.trigger_price;
 }
 
 const saved_observation = z.object({ fact: z.object({ account_id: z.uuid(), market: z.string(), exchange_namespace: z.literal("perp"),
@@ -50,7 +71,8 @@ const saved_observation = z.object({ fact: z.object({ account_id: z.uuid(), mark
   is_trigger: z.boolean(), trigger_price: nonnegative_decimal, children: z.array(z.unknown()),
   protection_order: z.discriminatedUnion("kind", [z.object({ kind: z.literal("unsupported") }),
     z.object({ kind: z.literal("original"), order_type: z.enum(["Take Profit Limit", "Stop Limit"]).optional() }),
-    z.object({ kind: z.literal("triggered"), order_type: z.enum(["Take Profit Limit", "Stop Limit"]) })]).optional() }) });
+    z.object({ kind: z.literal("triggered"), order_type: z.enum(["Take Profit Limit", "Stop Limit"]) })]).optional() }),
+  protection_trigger: z.object({ original_created_at_ms: z.int().nonnegative().nullable() }).optional() });
 const saved_order = z.object({ order_ref: z.uuid(), oid: native_id, cloid: z.string(), role: testnet_order_identity.shape.role,
   status: testnet_target_status, price: positive_decimal, quantity: positive_decimal, filled_quantity: nonnegative_decimal.nullable(),
   revision: z.int().positive(), observation_ref: z.uuid(), observed_at: z.int().nonnegative(), exchange_updated_at: z.int().nonnegative(),
@@ -65,15 +87,18 @@ const select_protected_order = `SELECT o.id order_ref,o.exchange_order_id oid,o.
 
 type ProtectedCancelScope = { order_ref: string; session_ref: string; binding_ref: string };
 function get_verified_protected_order(db: DatabaseSync, raw: unknown, identity: TestnetOrderIdentity, account_ref: string,
-  market: string, sent_at: number, now: number) {
+  market: string, sent_at: number, now: number, approved?: ProtectedCancelBasis) {
   const order = saved_order.safeParse(raw);
   if (!order.success) return;
   const { data } = order;
   const observation = saved_observation.safeParse(JSON.parse(data.observation));
   if (!observation.success) return;
   const { fact } = observation.data;
-  if (!is_protected_cancel_order(observation.data, identity, data.oid, fact.created_at_ms) || fact.account_id !== account_ref
-    || fact.market !== market || data.role !== identity.role || data.cloid !== identity.cloid || data.status !== fact.status
+  const terminal_conversion = approved && fact.status === "filled"
+    && observation.data.protection_trigger?.original_created_at_ms === approved.created_at
+    && is_protected_cancel_conversion(observation.data, data.oid, approved);
+  if ((!terminal_conversion && !is_protected_cancel_order(observation.data, identity, data.oid, fact.created_at_ms))
+    || fact.account_id !== account_ref || fact.market !== market || data.role !== identity.role || data.cloid !== identity.cloid || data.status !== fact.status
     || data.price !== fact.price || data.quantity !== fact.quantity || data.exchange_updated_at !== fact.exchange_updated_at
     || fact.created_at_ms < sent_at - 2000 || fact.created_at_ms > fact.exchange_updated_at
     || data.observed_at < sent_at || fact.exchange_updated_at > data.observed_at || data.observed_at > now
@@ -83,11 +108,12 @@ function get_verified_protected_order(db: DatabaseSync, raw: unknown, identity: 
   const total = known.reduce((sum, fill) => sum.plus(positive_decimal.parse(fill.quantity)), new TestnetDecimal(0));
   if (total.gt(fact.filled_quantity ?? data.quantity) || known.some(fill =>
     z.int().parse(fill.executed_at) > fact.exchange_updated_at)) return;
-  return { ...data, created_at: fact.created_at_ms, native_status: fact.native_status };
+  return { ...data, created_at: terminal_conversion ? approved.created_at : fact.created_at_ms,
+    native_status: fact.native_status, has_verified_fills: total.gt(0) };
 }
 
 export function get_protected_cancel_target(db: DatabaseSync, access: TestnetReadAccess,
-  { order_ref, session_ref, binding_ref }: ProtectedCancelScope, market: string, now: number) {
+  { order_ref, session_ref, binding_ref }: ProtectedCancelScope, market: string, now: number, terminal_basis?: ProtectedCancelBasis) {
   const row = z.object({ id: z.uuid(), request_json: z.string(), sent_at: z.int().nonnegative(), client_order_id: z.string() }).safeParse(db.prepare(`
     SELECT a.id,a.request_json,a.sent_at,a.client_order_id FROM orders o JOIN order_attempts a ON a.id=o.attempt_id
     WHERE o.id=? AND a.session_id=? AND a.binding_id=? AND a.account_id=? AND a.operation_key='place' AND a.status='succeeded'
@@ -108,7 +134,7 @@ export function get_protected_cancel_target(db: DatabaseSync, access: TestnetRea
   const raw = db.prepare(`${select_protected_order} AND o.id=?`).get(...args, order_ref);
   const identity = request.orders.find(order => order.cloid === raw?.cloid && order.role === raw?.role);
   if (!identity) return;
-  const target = get_verified_protected_order(db, raw, identity, access.account_ref, market, sent_at, now);
+  const target = get_verified_protected_order(db, raw, identity, access.account_ref, market, sent_at, now, terminal_basis);
   if (!target || db.prepare(`SELECT 1 FROM orders WHERE attempt_id=? AND id<>?
     AND (native_relationship_json->>'role'=? OR native_relationship_json->>'cloid'=?)`)
     .get(attempt_ref, order_ref, identity.role, identity.cloid)) return;
@@ -126,7 +152,8 @@ export function get_protected_cancel_target(db: DatabaseSync, access: TestnetRea
     const raw_parent = db.prepare(`${select_protected_order} AND o.id=?`).get(...args, target.parent_order_id);
     const original = get_verified_protected_order(db, raw_parent, parent_identity, access.account_ref, market, sent_at, now);
     if (!original || original.parent_order_id !== null || (original.status !== "filled" && original.status !== "cancelled")
-      || !original.filled_quantity || original.filled_quantity === "0" || target.observed_at < original.exchange_updated_at) return;
+      || (!(original.filled_quantity && original.filled_quantity !== "0") && !original.has_verified_fills)
+      || target.observed_at < original.exchange_updated_at) return;
     parent = { oid: original.oid, cloid: original.cloid, updated_at: original.exchange_updated_at, status: original.status };
   }
   const protection = protected_cancel_basis.parse({ version: 1, attempt_ref, action_hash: request.action_hash, identity,

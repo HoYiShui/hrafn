@@ -9,7 +9,7 @@ import { testnet_read_access, testnet_job, type TestnetReadAccess } from "../con
 import { define_operation } from "../store/db-operation.js";
 import { get_testnet_read_revision } from "./hl-testnet-grant.js";
 import { enqueue_testnet_notice_if_current, type TestnetNoticeDelivery } from "./hl-testnet-notices.js";
-import { is_protected_cancel_order } from "./hl-testnet-protected-cancel.js";
+import { is_protected_cancel_conversion, is_protected_cancel_order } from "./hl-testnet-protected-cancel.js";
 import { record_testnet_evidence, require_testnet_update, testnet_request, type TestnetAttemptScope,
   type TestnetOrderIdentity, type TestnetRequest } from "./hl-testnet-records.js";
 
@@ -276,12 +276,22 @@ function record_testnet_order(db: DatabaseSync, row: Row, request: TestnetReques
   if (snapshots_by_oid) {
     const snapshot = build_testnet_order_snapshot(observation, identity);
     const saved = snapshots_by_oid.get(snapshot.oid) ?? [];
-    if (saved.some(entry => entry.shape === snapshot.shape && entry.cloid === snapshot.cloid && entry.created_at === snapshot.created_at
+    const duplicate = saved.some(entry => entry.shape === snapshot.shape && entry.cloid === snapshot.cloid && entry.created_at === snapshot.created_at
       && entry.exchange_updated_at === snapshot.exchange_updated_at && entry.native_status === snapshot.native_status
-      && entry.quantity === snapshot.quantity)) return;
-    const snapshots = [...saved, snapshot].sort((a, b) => a.exchange_updated_at - b.exchange_updated_at);
-    get_testnet_trigger_bounds(snapshots, prior);
-    snapshots_by_oid.set(snapshot.oid, snapshots);
+      && entry.quantity === snapshot.quantity);
+    if (duplicate) {
+      // An unchanged armed child still needs one read after its parent reaches a terminal status.
+      if (!prior || identity.role === "parent" || fact.status !== "open" || !same_time || prior.native_status !== fact.native_status
+        || prior.snapshot_filled_quantity !== fact.filled_quantity || prior_trigger || prior.created_at !== fact.created_at_ms
+        || !is_protected_cancel_order(observation, identity, snapshot.oid, prior.created_at)
+        || !db.prepare(`SELECT 1 FROM orders WHERE attempt_id=? AND native_relationship_json->>'role'='parent'
+          AND status IN ('filled','cancelled') AND exchange_updated_at>? AND exchange_updated_at<=?`)
+          .get(row.attempt_ref, prior.observed_at, observed_at)) return;
+    } else {
+      const snapshots = [...saved, snapshot].sort((a, b) => a.exchange_updated_at - b.exchange_updated_at);
+      get_testnet_trigger_bounds(snapshots, prior);
+      snapshots_by_oid.set(snapshot.oid, snapshots);
+    }
     // Keep historical observations even when they cannot replace the order's current status.
     if (prior && !activates && ((prior_trigger && !triggered) || fact.exchange_updated_at < prior.exchange_updated_at
       || (same_time && (terminal_order.has(prior.status) || (prior.native_status === "triggered" && fact.native_status === "open")
@@ -587,15 +597,11 @@ function apply_protected_cancel_observations(db: DatabaseSync, row: Row,
   let verified = saved && observed_order.pick({ status: true, native_status: true, exchange_updated_at: true, observed_at: true }).parse(saved);
   if (match) {
     const { order, observed_at } = match;
-    const { fact, details } = order;
+    const { fact } = order;
     const { identity, oid } = target;
     const original_sent_at = z.int().parse(original.sent_at);
     const child = identity.role !== "parent";
-    const conversion = child && fact.exchange_order_id === oid && (details.protection_order?.kind === "triggered"
-      ? fact.created_at_ms >= basis.updated_at
-      : details.protection_order?.kind === "original" && details.protection_order.order_type !== undefined
-        && fact.native_status === "triggered" && fact.created_at_ms === basis.created_at)
-      && is_testnet_order_status_for_identity({ ...row, sent_at: original_sent_at }, placement, identity, order);
+    const conversion = is_protected_cancel_conversion(order, oid, basis);
     if (!conversion && !is_protected_cancel_order(order, identity, oid, basis.created_at)) throw new TestnetEvidenceConflict();
     if (child) {
       const placement_snapshots = list_testnet_order_snapshots_by_oid(db, { ...row, attempt_ref: basis.attempt_ref, sent_at: original_sent_at });

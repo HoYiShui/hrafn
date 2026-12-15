@@ -106,7 +106,8 @@ function build_order_basis(db: DatabaseSync, input: OrderContext, intent: OrderI
         .get(intent.order_ref, intent.binding_ref, grant.market);
       if (placement?.order_count !== 1) {
         if (grant.allow_protection !== true) return null;
-        protection = get_protected_cancel_target(db, grant, { ...intent, session_ref: input.session_ref }, grant.market, input.now)?.protection;
+        protection = get_protected_cancel_target(db, grant, { ...intent, session_ref: input.session_ref }, grant.market, input.now,
+          terminal_target_basis?.protection)?.protection;
         if (!protection) return null;
       }
     }
