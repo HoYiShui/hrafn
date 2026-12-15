@@ -1,18 +1,18 @@
 import { z } from "zod";
 import { candle_query, parse_watch_candle, type MarketWatchSample } from "../contracts/market-watch.js";
 
-const market_observation = z.looseObject({ kind: z.literal("market_observation"), checks: z.array(z.unknown()) });
+export const market_observation = z.looseObject({ kind: z.literal("market_observation"), checks: z.array(z.unknown()) });
 const candle_check = z.looseObject({ query: candle_query, sample: z.unknown() });
 type ClosedCandle = Extract<MarketWatchSample, { kind: "candles" }>["candles"][number];
 
-function get_closed_candle_check(check: unknown) {
+export function get_closed_candle_check(check: unknown) {
   const parsed = candle_check.safeParse(check);
   if (!parsed.success) return null;
   const sample = parse_watch_candle(parsed.data.query, parsed.data.sample);
   return sample.status === "current" && sample.kind === "candles" ? { ...parsed.data, sample } : null;
 }
 
-function format_close_time_utc(close_time_ms: ClosedCandle["close_time_ms"]) {
+export function format_close_time_utc(close_time_ms: ClosedCandle["close_time_ms"]) {
   return new Date(close_time_ms).toISOString();
 }
 

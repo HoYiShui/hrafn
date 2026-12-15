@@ -1,16 +1,20 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdtempDisposableSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { Decimal } from "decimal.js";
 import { z } from "zod";
 import { create_hyperliquid_market } from "../../src/adapters/exchanges/hyperliquid/public-market.js";
-import { get_session_input } from "../../src/context/conversation.js";
+import { build_session_context, get_input_memory_failure, get_readable_record, get_session_input,
+  is_session_context_result_current } from "../../src/context/conversation.js";
 import { parse_session_reply, session_request } from "../../src/contracts/conversation.js";
 import { candle_interval, candle_interval_ms, candles_result, market_candle } from "../../src/contracts/market.js";
 import { candle_query, parse_watch_candle } from "../../src/contracts/market-watch.js";
 import { market_watch_reply, market_watch_source } from "../../src/contracts/watch.js";
+import type { RunClaim } from "../../src/runtime/run_lifecycle.js";
 import { run_transaction } from "../../src/store/db-connection.js";
 import { database_operations } from "../../src/store/db-operations.js";
 import { session_operations, type SessionRequest } from "../../src/tool_runtime/session.js";
@@ -40,9 +44,14 @@ const close_request = z.object({ system: z.string(), tools: z.array(z.object({ n
 const close_input = z.object({ inputs: z.tuple([z.object({ active: z.literal(true),
   event: z.object({ kind: z.literal("market_observation"), checks: z.array(close_check) }) })]) });
 
-function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000) {
-  const db = new DatabaseSync(":memory:");
+function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000, db_path = ":memory:") {
+  let db = new DatabaseSync(db_path);
   t.after(() => db.close());
+  function reopen_for_tests() {
+    db.close();
+    db = new DatabaseSync(db_path);
+    db.exec("PRAGMA foreign_keys=ON");
+  }
   db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
   t.mock.timers.enable({ apis: ["Date"], now: slot + 11_000 });
   function run<R>(op: { mode: "read" | "write"; run(db: DatabaseSync, args: unknown): R }, args: unknown) {
@@ -66,7 +75,8 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000) {
       scope: { kind: "session", session_ref } } };
   }
   const session = create_session_for_tests("10");
-  const { scope_ref, command_for_tests } = session;
+  const { scope_ref, command_for_tests, draft } = session;
+  const session_ref = z.uuid().parse(draft.scope.session_ref);
   function register_for_tests(fields: object, target = session) {
     const result = target.command_for_tests({ kind: "register_watch", args: { kind: "create", draft: { ...target.draft, ...fields } } });
     const watch_ref = z.uuid().parse(result.watch_ref);
@@ -77,7 +87,7 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000) {
   }
   const btc_ref = register_for_tests(btc);
   const eth_ref = register_for_tests(eth);
-  function sample_for_tests(at: number, bid: string) {
+  function sample_for_tests(at: number, bid: string, missing_interval?: string) {
     const checked_at_ms = at + 11_000;
     const tickets = market_watch_operations.list_due_market_watches.run(db, { slot: at });
     const readings = tickets.map(({ query }) => {
@@ -85,9 +95,11 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000) {
         instrument: query.instrument, observed_at_ms: checked_at_ms, source_time_ms: at };
       const sample = query.kind === "candle_close" ? { ...identity, kind: "candles", basis: "perpetual_trade_ohlcv",
         interval: query.interval, as_of_ms: at, requested_count: 1, missing_count: 0, forming_excluded: false,
-        candles: [{ open_time_ms: at - hour, close_time_ms: at, open: "100", high: "103", low: "99", close: "102", volume: "3" }] }
+        candles: [{ open_time_ms: at - candle_interval_ms[query.interval], close_time_ms: at, open: "100", high: "103",
+          low: "99", close: "102.0000000000000000001", volume: "3" }] }
         : { ...identity, kind: "best_bid", price: bid };
-      return { query, sample };
+      return { query, sample: query.kind === "candle_close" && query.interval === missing_interval
+        ? { status: "unknown", reason: "no_fresh_data" } : sample };
     });
     run(market_watch_operations.record_market_watch_samples, { slot: at, checked_at_ms, tickets, readings });
   }
@@ -101,37 +113,55 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000) {
   }
   const events_for_tests = () => db.prepare("SELECT * FROM inbox_events WHERE source=? ORDER BY seq")
     .all(market_watch_source).map(row => event_row.parse(row));
-  const auth = { core_instance: randomUUID(), api_enabled: true, telegram: { source, users: [user_id], chats: [chat_id] } };
-  function start_model_for_tests(scope = scope_ref) {
-    const claim = run(ops.claim_scope_work, { scope_ref: scope, lease_owner: randomUUID(), lease_ms: 60_000 });
+  function start_model_for_tests(scope = scope_ref, users = [user_id], resume?: RunClaim) {
+    const auth = { core_instance: randomUUID(), api_enabled: true, telegram: { source, users, chats: [chat_id] } };
+    const claim = resume ?? run(ops.claim_scope_work, { scope_ref: scope, lease_owner: randomUUID(), lease_ms: 60_000 });
     assert.ok(claim);
     const work = { scope: claim.scope, run_ref: claim.run_ref, claim_generation: claim.claim_generation };
     const access_for_tests = () => run(ops.get_session_access, { ...auth, work });
     const step = run(ops.prepare_run_step, { claim, model: { provider: "anthropic", model, access: access_for_tests() } });
     assert.equal(step.kind, "model");
     const { model_call_ref, input } = step;
-    function reply_for_tests(reply: string | { name: string; input: object }) {
-      const content = typeof reply === "string" ? [{ type: "text", text: reply }] : [{ type: "tool_use", id: "tool", ...reply }];
+    type Tool = { name: string; input: object };
+    function reply_batch_for_tests(reply: string | Tool[], text?: string) {
+      const content = typeof reply === "string" ? [{ type: "text", text: reply }]
+        : [...(text ? [{ type: "text", text }] : []), ...reply.map((tool, index) => ({ type: "tool_use", id: `tool-${index}`, ...tool }))];
       const response_json = JSON.stringify({ id: randomUUID(), type: "message", role: "assistant", model,
         stop_reason: typeof reply === "string" ? "end_turn" : "tool_use", usage: { input_tokens: 10, output_tokens: 10 }, content });
       const batch = run(ops.record_model_reply, { claim, model_call_ref, reply: { response_json, tools: parse_session_reply(response_json).tools } });
       assert.ok(batch);
-      const [call] = batch.tools;
-      assert.ok(call);
-      return { model_call_ref, request: session_request.parse({ kind: "session_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
-        host: { ...work, core_instance: auth.core_instance, input_ref: input.active_input_ref, tool_call_ref: call.tool_call_ref, model_call_ref } }) };
+      return batch.tools.map(call => session_request.parse({ kind: "session_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
+        host: { ...work, core_instance: auth.core_instance, input_ref: input.active_input_ref, tool_call_ref: call.tool_call_ref, model_call_ref } }));
     }
-    function complete_for_tests(text: string) {
-      const { model_call_ref, request } = reply_for_tests(text);
-      run(ops.register_session_tool, { ...auth, request });
-      const receipt = run(ops.commit_session_tool, { ...auth, request });
-      assert.equal(receipt.outcome.kind, "accepted");
-      assert.deepEqual(run(ops.commit_session_tool, { ...auth, request }), receipt);
+    function reply_for_tests(reply: string | Tool) {
+      const [request] = reply_batch_for_tests(typeof reply === "string" ? reply : [reply]);
+      assert.ok(request);
+      return { model_call_ref, request };
+    }
+    function commit_batch_for_tests(reply: string | Tool[], outcomes: ("accepted" | "rejected")[], text?: string) {
+      const requests = reply_batch_for_tests(reply, text);
+      assert.equal(requests.length, outcomes.length);
+      const receipts = requests.map((request, index) => {
+        run(ops.register_session_tool, { ...auth, request });
+        const receipt = run(ops.commit_session_tool, { ...auth, request });
+        assert.equal(receipt.outcome.kind, outcomes[index]);
+        assert.deepEqual(run(ops.commit_session_tool, { ...auth, request }), receipt);
+        return receipt;
+      });
       assert.equal(run(ops.record_step_completion, { claim, model_call_ref }), "completed");
+      return receipts;
+    }
+    function commit_for_tests(reply: Parameters<typeof reply_for_tests>[0]) {
+      const [receipt] = commit_batch_for_tests(typeof reply === "string" ? reply : [reply], ["accepted"]);
+      assert.ok(receipt);
+      return receipt;
+    }
+    function complete_for_tests(reply: Parameters<typeof reply_for_tests>[0]) {
+      const receipt = commit_for_tests(reply);
       assert.equal(run(ops.finalize_run_if_idle, claim), "succeeded");
       return receipt;
     }
-    return { claim, step, auth, access_for_tests, reply_for_tests, complete_for_tests };
+    return { claim, step, auth, access_for_tests, reply_for_tests, commit_batch_for_tests, commit_for_tests, complete_for_tests };
   }
   const owner = randomUUID();
   const claim_reply_for_tests = () => {
@@ -142,8 +172,20 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000) {
   const replies_for_tests = () => db.prepare("SELECT * FROM outbox_messages WHERE dedupe_key LIKE ? ORDER BY rowid").all(`${market_watch_reply}%`);
   const advance_for_tests = () => run(watch_operations.advance_watches, undefined);
   const recover_for_tests = () => run(watch_operations.recover_watch_work, undefined);
-  return { db, run, slot, scope_ref, btc_ref, eth_ref, create_session_for_tests, register_for_tests, sample_for_tests,
-    cancel_for_tests, events_for_tests, start_model_for_tests, replies_for_tests, claim_reply_for_tests, advance_for_tests, recover_for_tests };
+  function deliver_for_tests(remote_id: string) {
+    const message = claim_reply_for_tests();
+    assert.equal(run(ops.is_outbox_claim_current, { ...message, source, users: [user_id] }), true);
+    run(ops.record_outbox_outcome, { ...message, now: Date.now(), outcome: { kind: "sent", remote_id } });
+    return JSON.parse(message.content_json).text as string;
+  }
+  function ask_for_tests(text: string, actor = user_id, topic_id = "10", scope = scope_ref) {
+    return run(ops.record_topic_text, { authorization: { scope_ref: scope, source, principal: { kind: "user", id: actor } },
+      source_event_id: randomUUID(), received_at: Date.now(), text,
+      target: { channel: "telegram", chat_id, topic: { kind: "topic", topic_id } } });
+  }
+  return { get db() { return db; }, run, slot, scope_ref, session_ref, draft, command_for_tests, btc_ref, eth_ref, create_session_for_tests,
+    register_for_tests, sample_for_tests, cancel_for_tests, events_for_tests, start_model_for_tests, replies_for_tests, claim_reply_for_tests,
+    advance_for_tests, recover_for_tests, reopen_for_tests, deliver_for_tests, ask_for_tests, post_for_tests };
 }
 
 test("the first close Watch request carries three closed OHLCV bars per due interval", async t => {
@@ -242,6 +284,1063 @@ test("a full Telegram Watch reply preserves the notification at the delivery lim
   assert.equal(JSON.parse(reply.content_json).text, analysis);
   f.run(ops.record_outbox_outcome, { ...reply, now: Date.now(), outcome: { kind: "sent", remote_id: "501" } });
   assert.equal(f.replies_for_tests()[0]?.status, "sent");
+});
+
+test("Session recalls delivered UTC closes after cancellation and database reopen", t => {
+  const directory = mkdtempDisposableSync(join(tmpdir(), "hrafn-recall-"));
+  const f = start_siblings_for_tests(t, Date.UTC(2028, 2, 1), join(directory.path, "session.db"));
+  t.after(() => directory.remove());
+  const { deliver_for_tests, session_ref, command_for_tests } = f;
+  deliver_for_tests("500");
+  const account_ref = randomUUID();
+  f.db.prepare(`INSERT INTO accounts (id,exchange,network,external_account_id,credential_config_ref,capabilities_json,
+    read_authorization_json,schema_version,created_at) VALUES (?,'backpack','replay','synthetic-recall','core:backpack:read',
+    '{"read_only":true}','{"account_facts":true,"revision":1}',1,0)`).run(account_ref);
+  const approval = command_for_tests({ kind: "account_bind", account_ref }).approve;
+  const binding_ref = z.uuid().parse(command_for_tests(approval).binding_ref);
+  f.db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
+    VALUES (?,'observation',?,?,'synthetic',1,'{"observation":"Synthetic grant-bound observation"}',1,0)`)
+    .run(randomUUID(), session_ref, JSON.stringify({ binding_ref, generation: 1, read_grant_revision: 1 }));
+  f.cancel_for_tests(f.eth_ref);
+  const fifteen = f.register_for_tests({ ...btc, trigger: { ...btc.trigger, interval: "15m" } });
+  const four_hours = f.register_for_tests({ ...btc, trigger: { ...btc.trigger, interval: "4h" } });
+  f.sample_for_tests(f.slot, "101", "4h");
+  const original = f.start_model_for_tests();
+  assert.match(original.step.model.request_json, /Synthetic grant-bound observation/);
+  original.complete_for_tests("Synthetic historical model analysis, never replay this body");
+  deliver_for_tests("501");
+
+  const silence_at = f.slot + 15 * minute;
+  t.mock.timers.setTime(silence_at + 11_000);
+  f.sample_for_tests(silence_at, "101");
+  f.start_model_for_tests().complete_for_tests({ name: "record_input_processing", input: { kind: "done", basis: "Synthetic sample",
+    outcome: { kind: "no_reply", reason: "no_action_required", explanation: "Synthetic silence" } } });
+  const failure_at = f.slot + hour;
+  t.mock.timers.setTime(failure_at + 11_000);
+  f.sample_for_tests(failure_at, "101");
+  f.start_model_for_tests().complete_for_tests("Synthetic undelivered draft");
+  const failed = f.claim_reply_for_tests();
+  f.run(ops.record_outbox_outcome, { ...failed, now: Date.now(), outcome: { kind: "response_lost" } });
+  assert.deepEqual(f.replies_for_tests().map(row => row.status), ["sent", "response_lost"]);
+  for (const ref of [f.btc_ref, fifteen, four_hours]) f.cancel_for_tests(ref);
+  f.reopen_for_tests();
+
+  const ask_for_tests = (actor: string, topic_id = "10", scope_ref = f.scope_ref) =>
+    f.ask_for_tests("刚才最后一根已发简报的收盘时间和价格？", actor, topic_id, scope_ref);
+  const read_recall_for_tests = (step: ReturnType<typeof f.start_model_for_tests>["step"]) => {
+    const snapshot = close_request.parse(JSON.parse(step.model.request_json)).messages[0].content;
+    assert.doesNotMatch(snapshot, /Synthetic historical model analysis|Synthetic undelivered draft|Synthetic silence/);
+    return JSON.parse(snapshot).context.delivered_watch_closes;
+  };
+  assert.equal(ask_for_tests(user_id, "11"), null);
+  const other_topic = f.create_session_for_tests("11");
+  assert.equal(ask_for_tests(user_id, "11", other_topic.scope_ref)?.kind, "accepted");
+  const other_session = f.start_model_for_tests(other_topic.scope_ref);
+  assert.equal(read_recall_for_tests(other_session.step), undefined);
+  other_session.complete_for_tests("No verified brief here");
+
+  const other_user = "12";
+  assert.equal(ask_for_tests(other_user)?.kind, "accepted");
+  const non_owner = f.start_model_for_tests(f.scope_ref, [user_id, other_user]);
+  assert.equal(read_recall_for_tests(non_owner.step), undefined);
+  non_owner.complete_for_tests("No verified brief available");
+
+  const active = ask_for_tests(user_id);
+  assert.equal(active?.kind, "accepted");
+  const recall = f.start_model_for_tests();
+  assert.equal(recall.step.input.active_input_ref, active?.kind === "accepted" && active.event_ref);
+  const facts = read_recall_for_tests(recall.step);
+  const close_time_utc = new Date(f.slot).toISOString();
+  assert.deepEqual(facts, { partial: true, closes: ["15m", "1h"].map(interval => ({ instrument: "BTC", interval,
+    close_time_utc, close: "102.0000000000000000001" })) });
+  assert.match(close_request.parse(JSON.parse(recall.step.model.request_json)).system, /delivered_watch_closes/);
+  const revoked = { ...recall.auth, core_instance: randomUUID(), telegram: { source, users: [other_user], chats: [chat_id] } };
+  const { scope, run_ref, claim_generation } = recall.claim;
+  assert.equal(f.run(ops.get_session_access, { ...revoked, work: { scope, run_ref, claim_generation } }).allowed, false);
+  recall.complete_for_tests(`BTC 收盘 ${close_time_utc}，收盘价 102.0000000000000000001。`);
+  const changed = f.run(ops.confirm_read_authorization, { account_ref, now: Date.now(),
+    confirmation: { action: "revoke", confirmed: true, expected_revision: 1 } });
+  assert.ok("account_facts" in changed && !changed.account_facts);
+  assert.equal(ask_for_tests(user_id)?.kind, "accepted");
+  const downgraded = f.start_model_for_tests();
+  assert.equal(read_recall_for_tests(downgraded.step), undefined);
+  const snapshot = close_request.parse(JSON.parse(downgraded.step.model.request_json)).messages[0].content;
+  assert.doesNotMatch(snapshot, /Synthetic grant-bound observation|102.0000000000000000001/);
+  downgraded.complete_for_tests("无法核对已发送简报的收盘。");
+
+  // Simulate persisted request damage after a valid send. The damaged snapshots hide the revoked dependency.
+  f.db.exec("DROP TRIGGER model_calls_identity_immutable; DROP TRIGGER model_calls_success_immutable");
+  const replace_context = f.db.prepare("UPDATE model_calls SET request_json=? WHERE id=?");
+  const request = close_request.parse(JSON.parse(original.step.model.request_json));
+  const input = JSON.parse(request.messages[0].content);
+  for (const context of [{}, { ...input.context, records: [{}] }]) {
+    request.messages[0].content = JSON.stringify({ ...input, context });
+    assert.equal(replace_context.run(JSON.stringify(request), original.step.model_call_ref).changes, 1);
+    assert.equal(ask_for_tests(user_id)?.kind, "accepted");
+    const damaged = f.start_model_for_tests();
+    assert.equal(read_recall_for_tests(damaged.step), undefined);
+    damaged.complete_for_tests("无法核对损坏的记录。");
+  }
+  assert.equal(replace_context.run(original.step.model.request_json, original.step.model_call_ref).changes, 1);
+  const regranted = f.run(ops.confirm_read_authorization, { account_ref, now: Date.now(),
+    configured: { account_ref, exchange: "backpack", network: "replay", external_account_id: "synthetic-recall" },
+    confirmation: { action: "grant", confirmed: true, expected_revision: 2 } });
+  assert.ok("account_facts" in regranted && regranted.account_facts);
+  assert.equal(ask_for_tests(user_id)?.kind, "accepted");
+  const new_grant = f.start_model_for_tests();
+  assert.equal(read_recall_for_tests(new_grant.step), undefined);
+  new_grant.complete_for_tests("仍无法核对。");
+  assert.equal(f.db.prepare("SELECT count(*) n FROM watches WHERE status IN ('active','pending')").get()?.n, 0);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+});
+
+function get_recall_for_tests(request_json: string) {
+  return JSON.parse(close_request.parse(JSON.parse(request_json)).messages[0].content).context.delivered_watch_closes;
+}
+
+function expected_recall_for_tests(slot: number) {
+  return { partial: false, closes: [{ instrument: "BTC", interval: "1h", close_time_utc: new Date(slot).toISOString(),
+    close: "102.0000000000000000001" }] };
+}
+
+function bind_recall_account_for_tests(f: ReturnType<typeof start_siblings_for_tests>) {
+  const account_ref = randomUUID();
+  f.db.prepare(`INSERT INTO accounts (id,exchange,network,external_account_id,credential_config_ref,capabilities_json,
+    read_authorization_json,schema_version,created_at) VALUES (?,'backpack','replay',?,'core:backpack:read',
+    '{"read_only":true}','{"account_facts":true,"revision":1}',1,0)`).run(account_ref, `synthetic-recall-${account_ref}`);
+  const binding_ref = z.uuid().parse(f.command_for_tests(f.command_for_tests({ kind: "account_bind", account_ref }).approve).binding_ref);
+  const revoke = () => {
+    const changed = f.run(ops.confirm_read_authorization, { account_ref, now: Date.now(),
+      confirmation: { action: "revoke", confirmed: true, expected_revision: 1 } });
+    assert.ok("account_facts" in changed && !changed.account_facts);
+  };
+  return { account_ref, scope: { binding_ref, generation: 1, read_grant_revision: 1 }, revoke };
+}
+
+function record_recall_observation_for_tests(f: ReturnType<typeof start_siblings_for_tests>, content: string, scope = {}) {
+  const record_ref = randomUUID();
+  f.db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
+    VALUES (?,'observation',?,?,'synthetic',1,?,1,?)`)
+    .run(record_ref, f.session_ref, JSON.stringify(scope), JSON.stringify({ observation: content }), Date.now());
+  return { record_ref, revision: 1 };
+}
+
+for (const revision_first of [true, false]) {
+  test(`a delivered Watch brief recalls a partial context record with ${revision_first ? "revision" : "record_ref"} first`, t => {
+    const f = start_siblings_for_tests(t);
+    f.deliver_for_tests("500");
+    f.cancel_for_tests(f.eth_ref);
+    const grant = bind_recall_account_for_tests(f);
+    const record = record_recall_observation_for_tests(f, "synthetic long observation ".repeat(200), grant.scope);
+    for (let i = 0; i < 5; i++) record_recall_observation_for_tests(f, `synthetic unscoped observation ${i}`);
+    f.sample_for_tests(f.slot, "101");
+    const first = f.start_model_for_tests();
+    assert.ok(!first.step.model.request_json.includes(record.record_ref));
+    const source = revision_first ? { revision: record.revision, record_ref: record.record_ref } : record;
+    const { outcome } = first.commit_for_tests({ name: "build_session_context", input: { source } });
+    assert.ok(outcome.kind === "accepted" && "context_json" in outcome.value);
+    const result = JSON.parse(outcome.value.context_json);
+    assert.equal(result.record_ref, record.record_ref);
+    assert.equal(JSON.parse(result.content_json).partial, 1);
+    f.start_model_for_tests(f.scope_ref, [user_id], first.claim).complete_for_tests("Synthetic observation analysis");
+    assert.match(f.deliver_for_tests("501"), /Core 已验收盘（UTC）.*BTC 1h/);
+    assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+    const current = f.start_model_for_tests();
+    assert.deepEqual(get_recall_for_tests(current.step.model.request_json), expected_recall_for_tests(f.slot));
+    grant.revoke();
+    assert.equal(current.access_for_tests().allowed, false);
+  });
+}
+
+for (const invalidation of ["revoked grant", "superseded observation"]) {
+  test(`Watch recall accepts Core's omitted tool batch after a ${invalidation}`, t => {
+    const f = start_siblings_for_tests(t);
+    f.deliver_for_tests("500");
+    f.cancel_for_tests(f.eth_ref);
+    const grant = bind_recall_account_for_tests(f);
+    const sensitive = "Synthetic observation from the abandoned request";
+    const record = record_recall_observation_for_tests(f, sensitive, grant.scope);
+    if (invalidation === "superseded observation") {
+      for (let i = 0; i < 5; i++) record_recall_observation_for_tests(f, `Unscoped observation ${i}`);
+    }
+    f.sample_for_tests(f.slot, "101");
+    const first = f.start_model_for_tests();
+    const abandoned = "Synthetic abandoned assistant text";
+    if (invalidation === "revoked grant") {
+      assert.match(first.step.model.request_json, new RegExp(sensitive));
+      const [read] = first.commit_batch_for_tests([{ name: "get_proposal_view", input: { view_ref: randomUUID() } }], ["rejected"], abandoned);
+      assert.deepEqual(read?.outcome, { kind: "rejected", reason: "invalid_reference" });
+      grant.revoke();
+    } else {
+      assert.doesNotMatch(first.step.model.request_json, new RegExp(sensitive));
+      const [read] = first.commit_batch_for_tests([{ name: "build_session_context", input: { source: record } }], ["accepted"], abandoned);
+      assert.ok(read?.outcome.kind === "accepted" && "context_json" in read.outcome.value);
+      assert.match(read.outcome.value.context_json, new RegExp(sensitive));
+      f.db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at,supersedes_id)
+        SELECT ?,kind,session_id,scope_json,source,revision+1,'{"observation":"Synthetic replacement"}',1,?,id FROM context_records WHERE id=?`)
+        .run(randomUUID(), Date.now(), record.record_ref);
+    }
+    const resume = () => f.start_model_for_tests(f.scope_ref, [user_id], first.claim);
+    const fresh = resume();
+    assert.equal(JSON.parse(fresh.step.model.request_json).messages.length, 1);
+    assert.doesNotMatch(fresh.step.model.request_json, new RegExp(`${sensitive}|${abandoned}`));
+    fresh.commit_for_tests({ name: "build_session_context", input: {} });
+    const last = resume();
+    assert.equal(JSON.parse(last.step.model.request_json).messages.length, 3);
+    last.complete_for_tests("Synthetic regenerated analysis");
+    // This batch is absent from the replay, even though it belongs to the same Watch input.
+    f.db.exec("DROP TRIGGER checkpoints_no_delete");
+    assert.equal(f.db.prepare("DELETE FROM checkpoints WHERE step_id=? AND state_json->>'$.kind'='model_result'")
+      .run(first.step.step_ref).changes, 1);
+    assert.match(f.deliver_for_tests("501"), /Core 已验收盘（UTC）.*BTC 1h/);
+    assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+    const recall = f.start_model_for_tests().step.model.request_json;
+    assert.deepEqual(get_recall_for_tests(recall), expected_recall_for_tests(f.slot));
+    assert.doesNotMatch(recall, new RegExp(`${sensitive}|${abandoned}|Synthetic regenerated analysis`));
+  });
+}
+
+function start_watch_with_replayed_order_for_tests(t: TestContext) {
+  const f = start_siblings_for_tests(t);
+  f.deliver_for_tests("500");
+  f.cancel_for_tests(f.eth_ref);
+  const grant = bind_recall_account_for_tests(f);
+  const add_order = ({ account_ref, scope }: ReturnType<typeof bind_recall_account_for_tests>) => {
+    const order_ref = randomUUID();
+    const observation_ref = randomUUID();
+    f.db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,scope_json,source,revision,content_json,
+      schema_version,observed_at,created_at) VALUES (?,'observation',?,?,?,'synthetic',1,'{}',1,?,?)`)
+      .run(observation_ref, f.session_ref, account_ref, JSON.stringify(scope), Date.now(), Date.now());
+    f.db.prepare(`INSERT INTO orders (id,revision,account_id,exchange_namespace,exchange_order_id,origin_session_id,
+      attribution_source,status,quantity,filled_quantity,last_observation_id,schema_version,recorded_at)
+      VALUES (?,1,?,'test',?,?,'user','filled','1','1',?,1,?)`)
+      .run(order_ref, account_ref, order_ref, f.session_ref, observation_ref, Date.now());
+    return order_ref;
+  };
+  const order_ref = add_order(grant);
+  const { binding_ref, generation } = grant.scope;
+  const unbind = f.command_for_tests({ kind: "account_unbind", binding_ref });
+  assert.equal(f.command_for_tests(unbind.approve).state, "closing");
+  assert.ok(f.run(ops.release_binding, { binding: { binding_ref, generation, session_ref: f.session_ref, account_ref: grant.account_ref },
+    exited: 0, instance: randomUUID(), now: Date.now() }));
+  const replacement = bind_recall_account_for_tests(f);
+  f.sample_for_tests(f.slot, "101");
+  const first = f.start_model_for_tests();
+  assert.match(first.step.model.request_json, new RegExp(order_ref));
+  const text = "Synthetic assistant text derived from the earlier account order";
+  // A real invalid-reference receipt carries none of the account fact it was generated alongside.
+  first.commit_batch_for_tests([{ name: "get_proposal_view", input: { view_ref: randomUUID() } }], ["rejected"], text);
+  for (let i = 0; i < 8; i++) add_order(replacement);
+  const last = f.start_model_for_tests(f.scope_ref, [user_id], first.claim);
+  assert.match(last.step.model.request_json, new RegExp(text));
+  assert.doesNotMatch(last.step.model.request_json, new RegExp(order_ref));
+  const orders = JSON.parse(JSON.parse(last.step.model.request_json).messages[0].content).context.orders;
+  assert.deepEqual(orders.map((order: { account_ref: string }) => order.account_ref), Array(8).fill(replacement.account_ref));
+  return { f, grant, first, last, text };
+}
+
+test("Watch recall rechecks the source of replayed assistant text after an account order rolls out", t => {
+  const { f, grant, first, last, text } = start_watch_with_replayed_order_for_tests(t);
+  last.complete_for_tests("Synthetic delivered analysis");
+  assert.match(f.deliver_for_tests("502"), /Core 已验收盘（UTC）.*BTC 1h/);
+  assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+  const readable = f.start_model_for_tests();
+  assert.deepEqual(get_recall_for_tests(readable.step.model.request_json), expected_recall_for_tests(f.slot));
+  readable.complete_for_tests("已核对收盘。");
+
+  // Damage only the source response. The delivered request and its digest still match.
+  const original = z.string().parse(f.db.prepare("SELECT response_json FROM model_calls WHERE id=?").get(first.step.model_call_ref)?.response_json);
+  f.db.exec("DROP TRIGGER model_calls_success_immutable");
+  const replace = f.db.prepare("UPDATE model_calls SET response_json=? WHERE id=?");
+  assert.equal(replace.run(original.replace(text, "Synthetic damaged source text"), first.step.model_call_ref).changes, 1);
+  assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+  const damaged = f.start_model_for_tests();
+  assert.equal(get_recall_for_tests(damaged.step.model.request_json), undefined);
+  damaged.complete_for_tests("无法核对收盘。");
+  assert.equal(replace.run(original, first.step.model_call_ref).changes, 1);
+
+  grant.revoke();
+  assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+  const revoked = f.start_model_for_tests().step.model.request_json;
+  assert.equal(get_recall_for_tests(revoked), undefined);
+  assert.doesNotMatch(revoked, new RegExp(`${text}|Synthetic delivered analysis`));
+});
+
+test("revoking a checkpointed Watch replay source withholds dependent Memory and its queued reply", t => {
+  const { f, first, last, text } = start_watch_with_replayed_order_for_tests(t);
+  last.complete_for_tests("Synthetic delivered analysis");
+  assert.match(f.deliver_for_tests("502"), /Core 已验收盘（UTC）.*BTC 1h/);
+  const source_record = record_recall_observation_for_tests(f, "Synthetic source for the recall Memory");
+  const accepted = f.ask_for_tests("请记住刚才的已送达收盘。");
+  assert.ok(accepted?.kind === "accepted");
+  const turn = f.start_model_for_tests();
+  assert.deepEqual(get_recall_for_tests(turn.step.model.request_json), expected_recall_for_tests(f.slot));
+  const memory = turn.commit_for_tests({ name: "record_memory", input: { target: { kind: "create" },
+    sources: [source_record], content: "Synthetic Memory of the verified close" } });
+  assert.ok(memory.outcome.kind === "accepted" && "record_ref" in memory.outcome.value);
+  const saved = memory.outcome.value;
+  const continuation = f.start_model_for_tests(f.scope_ref, [user_id], turn.claim);
+  assert.match(continuation.step.model.request_json, /Synthetic Memory of the verified close/);
+  continuation.complete_for_tests("已保存已送达收盘的记忆。");
+  const queued = { ...f.claim_reply_for_tests(), source, users: [user_id] };
+  assert.equal(f.run(ops.is_outbox_claim_current, queued), true);
+
+  // Reproduce the persisted marker left by a denied batch. The terminal checkpoint remains intact.
+  assert.equal(f.db.prepare("UPDATE agent_runs SET error_json=? WHERE id=?").run(
+    JSON.stringify({ kind: "access_denied", model_call_ref: first.step.model_call_ref }), first.claim.run_ref).changes, 1);
+  assert.equal(f.run(ops.is_outbox_claim_current, queued), false);
+  assert.equal(get_readable_record(f.db, f.session_ref, saved, accepted.event_ref), undefined);
+  assert.deepEqual(get_input_memory_failure(f.db, accepted.event_ref), { saved: 0, failed: 0, unavailable: 1 });
+  assert.equal(f.ask_for_tests("再问一次已送达收盘。")?.kind, "accepted");
+  const queries = count_recall_queries_for_tests(t, f.db);
+  const fresh = f.start_model_for_tests();
+  assert.equal(get_recall_for_tests(fresh.step.model.request_json), undefined);
+  assert.deepEqual(queries, { delivery: 2, tools: 1, receipt: 0 });
+  assert.doesNotMatch(fresh.step.model.request_json,
+    new RegExp(`${text}|Synthetic Memory of the verified close|已保存已送达收盘的记忆`));
+  fresh.complete_for_tests("无法核对已送达收盘。");
+});
+
+test("Core rejects an in-flight Watch reply when a replay source loses its grant", t => {
+  const { f, grant, last, text } = start_watch_with_replayed_order_for_tests(t);
+  assert.equal(last.access_for_tests().allowed, true);
+  grant.revoke();
+  assert.equal(last.access_for_tests().allowed, false);
+  const rejected_text = "Synthetic stale Watch draft";
+  const [rejected] = last.commit_batch_for_tests(rejected_text, ["rejected"]);
+  assert.deepEqual(rejected?.outcome, { kind: "rejected", reason: "item_not_applicable" });
+  assert.deepEqual(f.replies_for_tests(), []);
+  const fresh = f.start_model_for_tests(f.scope_ref, [user_id], last.claim);
+  assert.equal(JSON.parse(fresh.step.model.request_json).messages.length, 1);
+  assert.doesNotMatch(fresh.step.model.request_json, new RegExp(`${text}|${rejected_text}`));
+  fresh.complete_for_tests("Synthetic regenerated Watch analysis");
+  assert.match(f.deliver_for_tests("501"), /Core 已验收盘（UTC）.*BTC 1h/);
+  assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+  const recall = f.start_model_for_tests().step.model.request_json;
+  assert.deepEqual(get_recall_for_tests(recall), expected_recall_for_tests(f.slot));
+  assert.doesNotMatch(recall, new RegExp(`${text}|${rejected_text}`));
+});
+
+test("Core withholds a queued Watch reply when a replay source loses its grant", t => {
+  const { f, grant, last } = start_watch_with_replayed_order_for_tests(t);
+  last.complete_for_tests("Synthetic queued Watch analysis");
+  const claim = { ...f.claim_reply_for_tests(), source, users: [user_id] };
+  assert.equal(f.run(ops.is_outbox_claim_current, claim), true);
+  grant.revoke();
+  assert.equal(f.run(ops.is_outbox_claim_current, claim), false);
+});
+
+test("Watch recall requires replayed tool calls and results in their persisted batches and order", t => {
+  const f = start_siblings_for_tests(t);
+  f.deliver_for_tests("500");
+  f.cancel_for_tests(f.eth_ref);
+  const grant = bind_recall_account_for_tests(f);
+  const source = record_recall_observation_for_tests(f, "Synthetic authorization only used by the source read", grant.scope);
+  for (let i = 0; i < 5; i++) record_recall_observation_for_tests(f, `synthetic unscoped observation ${i}`);
+  f.sample_for_tests(f.slot, "101");
+  const first = f.start_model_for_tests();
+  const finish = { name: "record_input_processing", input: { kind: "done", basis: "Synthetic analysis",
+    outcome: { kind: "reply", reply: { content: "Synthetic Watch analysis" } } } };
+  first.commit_batch_for_tests([
+    { name: "build_session_context", input: {} },
+    { name: "get_proposal_view", input: { view_ref: randomUUID() } },
+    finish,
+  ], ["accepted", "rejected", "rejected"]);
+  const second = f.start_model_for_tests(f.scope_ref, [user_id], first.claim);
+  second.commit_for_tests({ name: "build_session_context", input: { source } });
+  const original = f.start_model_for_tests(f.scope_ref, [user_id], first.claim);
+  const block = z.looseObject({ type: z.string(), tool_use_id: z.string().optional(), is_error: z.boolean().optional() });
+  const continuation = z.object({ role: z.enum(["assistant", "user"]), content: z.array(block) });
+  const request = z.looseObject({ messages: z.tuple([z.object({ role: z.literal("user"), content: z.string() }),
+    continuation, continuation, continuation, continuation]) }).parse(JSON.parse(original.step.model.request_json));
+  const [initial, first_call, first_result, source_call, source_result] = request.messages;
+  assert.ok(!initial.content.includes(source.record_ref));
+  assert.ok(!JSON.stringify(first_result).includes(source.record_ref));
+  assert.match(JSON.stringify(source_result), new RegExp(source.record_ref));
+  const [success, failure, failed_finish] = first_result.content;
+  const [protected_result] = source_result.content;
+  assert.ok(success && failure?.is_error && failed_finish?.is_error && protected_result && !protected_result.is_error);
+  original.commit_batch_for_tests([{ name: "build_session_context", input: {} }, finish], ["accepted", "accepted"]);
+  assert.equal(f.run(ops.finalize_run_if_idle, original.claim), "succeeded");
+  assert.match(f.deliver_for_tests("501"), /Core 已验收盘（UTC）.*BTC 1h/);
+
+  function recall_for_tests() {
+    assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+    const current = f.start_model_for_tests();
+    const recall = get_recall_for_tests(current.step.model.request_json);
+    current.complete_for_tests("已检查简报。");
+    return recall;
+  }
+  assert.deepEqual(recall_for_tests(), expected_recall_for_tests(f.slot));
+
+  f.db.exec("DROP TRIGGER model_calls_identity_immutable; DROP TRIGGER model_calls_success_immutable");
+  const replace = f.db.prepare("UPDATE model_calls SET request_json=? WHERE id=?");
+  const prefix = [initial, first_call, first_result, source_call];
+  const damage = [
+    { label: "empty result arrays", messages: [initial, first_call, { ...first_result, content: [] }, source_call, { ...source_result, content: [] }] },
+    { label: "omitted last result", messages: prefix },
+    { label: "omitted last pair", messages: prefix.slice(0, -1) },
+    { label: "success changed to failure", messages: [...prefix, { ...source_result, content: [{ ...protected_result, is_error: true }] }] },
+    { label: "wrong result id", messages: [...prefix, { ...source_result, content: [{ ...protected_result, tool_use_id: "other" }] }] },
+    { label: "duplicate result", messages: [...prefix, { ...source_result, content: [protected_result, protected_result] }] },
+    { label: "swapped results", messages: [initial, first_call, { ...first_result, content: [failure, success, failed_finish] },
+      source_call, source_result] },
+    { label: "wrong failure content", messages: [initial, first_call, { ...first_result, content: [success,
+      { ...failure, content: '{"kind":"rejected","reason":"item_not_applicable"}' }, failed_finish] }, source_call, source_result] },
+    { label: "failure changed to success", messages: [initial, first_call, { ...first_result, content: [success,
+      { ...failure, is_error: false }, failed_finish] }, source_call, source_result] },
+  ];
+  for (const revoked of [false, true]) {
+    if (revoked) grant.revoke();
+    for (const { label, messages } of damage) {
+      assert.equal(replace.run(JSON.stringify({ ...request, messages }), original.step.model_call_ref).changes, 1);
+      assert.equal(recall_for_tests(), undefined, `${label}, revoked=${revoked}`);
+    }
+    replace.run(original.step.model.request_json, original.step.model_call_ref);
+    assert.deepEqual(recall_for_tests(), revoked ? undefined : expected_recall_for_tests(f.slot));
+  }
+});
+
+for (const version of [1, 2]) {
+  test(`Watch v${version} replay requires the original ordered checkpoints and receipts`, t => {
+    const f = start_siblings_for_tests(t);
+    f.deliver_for_tests("500");
+    f.cancel_for_tests(f.eth_ref);
+    const exact = "102.0000000000000000001";
+    const { record_ref, revision } = record_recall_observation_for_tests(f, exact);
+    f.sample_for_tests(f.slot, "101");
+    const first = f.start_model_for_tests();
+    const resume = () => f.start_model_for_tests(f.scope_ref, [user_id], first.claim);
+    const source_arg = { revision, record_ref };
+    first.commit_batch_for_tests([
+      { name: "build_session_context", input: { source: source_arg } },
+      { name: "get_proposal_view", input: { view_ref: randomUUID() } },
+    ], ["accepted", "rejected"]);
+    t.mock.timers.tick(1);
+    const second = resume();
+    second.commit_for_tests({ name: "build_session_context", input: {} });
+    t.mock.timers.tick(1);
+    const last = resume();
+    const { messages } = JSON.parse(last.step.model.request_json);
+    assert.equal(messages.length, 5);
+    assert.deepEqual(Object.keys(messages[1].content[0].input.source), Object.keys(source_arg));
+    assert.ok(messages[2].content[0].content.includes(exact));
+    assert.equal(messages[2].content[1].is_error, true);
+    assert.equal(messages[4].content[0].is_error, undefined);
+    last.complete_for_tests("Synthetic delivered Watch brief");
+    const outbox = { ...f.claim_reply_for_tests(), source, users: [user_id] };
+    const is_current = () => f.run(ops.is_outbox_claim_current, outbox);
+
+    f.db.exec("DROP TRIGGER checkpoints_no_update; DROP TRIGGER checkpoints_no_delete");
+    if (version === 1) {
+      f.db.exec("DROP TRIGGER model_calls_identity_immutable; DROP TRIGGER model_calls_success_immutable");
+      assert.equal(f.db.prepare("DELETE FROM checkpoints WHERE run_id=? AND state_json->>'$.kind'='watch_request'")
+        .run(first.claim.run_ref).changes, 3);
+      assert.equal(f.db.prepare("UPDATE model_calls SET schema_version=1 WHERE id IN (?,?,?)")
+        .run(first.step.model_call_ref, second.step.model_call_ref, last.step.model_call_ref).changes, 3);
+    }
+    const queries = count_recall_queries_for_tests(t, f.db);
+    assert.equal(is_current(), true);
+    assert.equal(queries.tools, version === 1 ? 1 : 3);
+
+    const read_checkpoint = (kind: string) => z.object({ id: z.uuid(), sequence: z.int(), state_json: z.string() }).parse(
+      f.db.prepare("SELECT id,sequence,state_json FROM checkpoints WHERE step_id=? AND state_json->>'$.kind'=?")
+        .get(first.step.step_ref, kind));
+    const reply = read_checkpoint("model_result");
+    const done = read_checkpoint("tool_result");
+    const replace = f.db.prepare("UPDATE checkpoints SET state_json=? WHERE id=?");
+    const reply_state = JSON.parse(reply.state_json);
+    const done_state = JSON.parse(done.state_json);
+    for (const [label, checkpoint, state] of [
+      ["missing model result", reply, { ...reply_state, kind: "missing" }],
+      ["wrong model round", reply, { ...reply_state, model_call_ref: second.step.model_call_ref }],
+      ["wrong saved host call", reply, { ...reply_state,
+        tools: [{ ...reply_state.tools[0], host_call_id: randomUUID() }, reply_state.tools[1]] }],
+      ["changed saved arguments", reply, { ...reply_state,
+        tools: [{ ...reply_state.tools[0], args_json: '{"source":{}}' }, reply_state.tools[1]] }],
+      ["reordered saved mapping", reply, { ...reply_state, tools: reply_state.tools.toReversed() }],
+      ["missing completion", done, { ...done_state, kind: "missing" }],
+      ["wrong completion round", done, { ...done_state, model_call_ref: second.step.model_call_ref }],
+      ["wrong completion phase", done, { ...done_state, last: "model_result" }],
+      ["wrong completion status", done, { ...done_state,
+        completed_tool_result: [{ ...done_state.completed_tool_result[0], status: "failed" }, done_state.completed_tool_result[1]] }],
+      ["reordered completions", done, { ...done_state, completed_tool_result: done_state.completed_tool_result.toReversed() }],
+    ] as const) {
+      assert.equal(replace.run(JSON.stringify(state), checkpoint.id).changes, 1);
+      assert.equal(is_current(), false, label);
+      assert.equal(replace.run(checkpoint.state_json, checkpoint.id).changes, 1);
+    }
+
+    const next_sequence = z.int().parse(f.db.prepare("SELECT max(sequence)+1 AS next FROM checkpoints WHERE run_id=?")
+      .get(first.claim.run_ref)?.next);
+    const move = f.db.prepare("UPDATE checkpoints SET sequence=? WHERE id=?");
+    move.run(next_sequence, done.id);
+    assert.equal(is_current(), false, "completion after the replay boundary");
+    move.run(done.sequence, reply.id);
+    move.run(reply.sequence, done.id);
+    assert.equal(is_current(), false, "completion before the model result");
+    move.run(next_sequence, reply.id);
+    move.run(done.sequence, done.id);
+    move.run(reply.sequence, reply.id);
+
+    const duplicate = randomUUID();
+    f.db.prepare(`INSERT INTO checkpoints (id,run_id,step_id,sequence,schema_version,state_json,created_at)
+      SELECT ?,run_id,step_id,?,schema_version,state_json,created_at FROM checkpoints WHERE id=?`).run(duplicate, next_sequence, reply.id);
+    assert.equal(is_current(), false, "duplicate model result");
+    f.db.prepare("DELETE FROM checkpoints WHERE id=?").run(duplicate);
+
+    const failed = z.object({ id: z.uuid(), error_json: z.string() }).parse(f.db.prepare(`SELECT id,error_json FROM tool_calls
+      WHERE model_call_id=? AND status='failed'`).get(first.step.model_call_ref));
+    const replace_error = f.db.prepare("UPDATE tool_calls SET error_json=? WHERE id=?");
+    replace_error.run(null, failed.id);
+    assert.equal(is_current(), false, "missing failed receipt");
+    replace_error.run(failed.error_json, failed.id);
+
+    const reorder_keys = (value: Record<string, unknown>) => Object.fromEntries(Object.entries(value).reverse());
+    replace.run(JSON.stringify({ ...reply_state, tools: reply_state.tools.map(reorder_keys) }), reply.id);
+    replace.run(JSON.stringify({ ...done_state, completed_tool_result: done_state.completed_tool_result.map(reorder_keys) }), done.id);
+    assert.equal(is_current(), true, "JSON object key order");
+    f.run(ops.record_outbox_outcome, { ...outbox, now: Date.now(), outcome: { kind: "sent", remote_id: "501" } });
+    assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+    const recall = f.start_model_for_tests();
+    assert.deepEqual(get_recall_for_tests(recall.step.model.request_json), expected_recall_for_tests(f.slot));
+    recall.complete_for_tests("已核对收盘。");
+
+    replace.run(JSON.stringify({ ...reply_state, kind: "missing" }), reply.id);
+    assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+    assert.equal(get_recall_for_tests(f.start_model_for_tests().step.model.request_json), undefined);
+  });
+}
+
+test("Watch recall requires new request checkpoints and still reads complete legacy requests", t => {
+  const f = start_siblings_for_tests(t);
+  f.deliver_for_tests("500");
+  f.cancel_for_tests(f.eth_ref);
+  f.sample_for_tests(f.slot, "101");
+  const first = f.start_model_for_tests();
+  first.commit_for_tests({ name: "build_session_context", input: {} });
+  const last = f.start_model_for_tests(f.scope_ref, [user_id], first.claim);
+  last.complete_for_tests("Synthetic delivered analysis");
+  f.deliver_for_tests("501");
+  const recall = () => {
+    assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+    const current = f.start_model_for_tests();
+    const result = get_recall_for_tests(current.step.model.request_json);
+    current.complete_for_tests("已检查简报。");
+    return result;
+  };
+  assert.deepEqual(recall(), expected_recall_for_tests(f.slot));
+  f.db.exec("DROP TRIGGER checkpoints_no_delete; DROP TRIGGER model_calls_identity_immutable; DROP TRIGGER model_calls_success_immutable");
+  assert.equal(f.db.prepare("DELETE FROM checkpoints WHERE run_id=? AND state_json->>'$.kind'='watch_request'")
+    .run(first.claim.run_ref).changes, 2);
+  assert.equal(recall(), undefined);
+  assert.equal(f.db.prepare("UPDATE model_calls SET schema_version=1 WHERE id IN (?,?)")
+    .run(first.step.model_call_ref, last.step.model_call_ref).changes, 2);
+  assert.deepEqual(recall(), expected_recall_for_tests(f.slot));
+  const last_request = JSON.parse(last.step.model.request_json);
+  last_request.messages.splice(1);
+  f.db.prepare("UPDATE model_calls SET request_json=? WHERE id=?").run(JSON.stringify(last_request), last.step.model_call_ref);
+  assert.equal(recall(), undefined);
+});
+
+for (const scenario of ["original correction", "earlier witness", "late correction", "backdated correction", "no correction",
+  "different source", "replacement pair", "missing tools", "missing receipt", "missing completion"] as const) {
+  test(`legacy Watch replay omission requires original proof: ${scenario}`, t => {
+    const f = start_siblings_for_tests(t);
+    f.deliver_for_tests("500");
+    f.cancel_for_tests(f.eth_ref);
+    const source_record = record_recall_observation_for_tests(f, "Synthetic superseded observation");
+    for (let i = 0; i < 5; i++) record_recall_observation_for_tests(f, `Synthetic observation ${i}`);
+    f.sample_for_tests(f.slot, "101");
+    const first = f.start_model_for_tests();
+    const [read] = first.commit_batch_for_tests([
+      { name: "build_session_context", input: { source: source_record } },
+      { name: "get_proposal_view", input: { view_ref: randomUUID() } },
+    ], ["accepted", "rejected"], "Synthetic abandoned batch");
+    assert.ok(read?.outcome.kind === "accepted" && "context_json" in read.outcome.value);
+    assert.ok(!first.step.model.request_json.includes(source_record.record_ref));
+    const observation_read = JSON.parse(read.outcome.value.context_json);
+    assert.equal(observation_read.successor_ref, null);
+    const successor_ref = randomUUID();
+    const replace_observation = (created_at: number) => f.db.prepare(`INSERT INTO context_records
+      (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at,supersedes_id)
+      SELECT ?,kind,session_id,scope_json,coalesce(?,source),revision+1,'{"observation":"Synthetic corrected observation"}',1,?,id
+      FROM context_records WHERE id=?`).run(successor_ref, scenario === "different source" ? "unrelated" : null,
+      created_at, source_record.record_ref);
+    t.mock.timers.tick(1);
+    const correction_time = Date.now();
+    const corrected_before_request = !["late correction", "backdated correction", "no correction"].includes(scenario);
+    if (corrected_before_request) replace_observation(correction_time);
+    t.mock.timers.tick(1);
+    const next = f.start_model_for_tests(f.scope_ref, [user_id], first.claim);
+    let last = next;
+    if (scenario === "earlier witness") {
+      next.commit_batch_for_tests([{ name: "get_proposal_view", input: { view_ref: randomUUID() } }], ["rejected"]);
+      for (let i = 0; i < 5; i++) record_recall_observation_for_tests(f, `Synthetic newer observation ${i}`);
+      t.mock.timers.tick(1);
+      last = f.start_model_for_tests(f.scope_ref, [user_id], first.claim);
+      assert.doesNotMatch(last.step.model.request_json, new RegExp(`${successor_ref}|Synthetic abandoned batch`));
+    }
+    const request = JSON.parse(last.step.model.request_json);
+    const witness_request = JSON.parse(next.step.model.request_json);
+    assert.equal(witness_request.messages.length, corrected_before_request ? 1 : 3);
+    if (corrected_before_request) {
+      const { context } = JSON.parse(witness_request.messages[0].content);
+      assert.ok(context.records.some((record: { record_ref: string; supersedes_id: string; revision: number }) =>
+        record.record_ref === successor_ref && record.supersedes_id === source_record.record_ref && record.revision === 2));
+    }
+    last.complete_for_tests("Synthetic completed Watch brief");
+    const outbox = { ...f.claim_reply_for_tests(), source, users: [user_id] };
+    assert.equal(f.run(ops.is_outbox_claim_current, outbox), true);
+
+    t.mock.timers.tick(1);
+    if (scenario === "late correction" || scenario === "backdated correction") {
+      replace_observation(scenario === "backdated correction" ? correction_time : Date.now());
+    }
+    f.db.exec("DROP TRIGGER checkpoints_no_delete; DROP TRIGGER model_calls_identity_immutable; DROP TRIGGER model_calls_success_immutable");
+    f.db.prepare("DELETE FROM checkpoints WHERE run_id=? AND state_json->>'$.kind'='watch_request'").run(first.claim.run_ref);
+    f.db.prepare("UPDATE model_calls SET schema_version=1 WHERE id IN (?,?,?)")
+      .run(first.step.model_call_ref, next.step.model_call_ref, last.step.model_call_ref);
+    if (!corrected_before_request || scenario === "replacement pair") {
+      request.messages.splice(1);
+      if (scenario === "late correction") {
+        const initial = JSON.parse(request.messages[0].content);
+        initial.context.records.push({ ...observation_read, record_ref: successor_ref, revision: 2,
+          supersedes_id: source_record.record_ref, created_at_ms: Date.now(), content_json: '{"observation":"Synthetic corrected observation"}' });
+        request.messages[0].content = JSON.stringify(initial);
+      }
+      if (scenario === "replacement pair") request.messages.push(
+        { role: "assistant", content: [{ type: "tool_use", id: "tool-0", name: "build_session_context", input: {} }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "tool-0", content: read.outcome.value.context_json }] });
+      f.db.prepare("UPDATE model_calls SET request_json=? WHERE id=?").run(JSON.stringify(request), last.step.model_call_ref);
+    }
+    if (scenario === "missing tools") {
+      f.db.exec("DROP TRIGGER tool_calls_no_delete");
+      assert.equal(f.db.prepare("DELETE FROM tool_calls WHERE model_call_id=?").run(first.step.model_call_ref).changes, 2);
+    }
+    if (scenario === "missing receipt") {
+      f.db.prepare("UPDATE tool_calls SET error_json=NULL WHERE model_call_id=? AND tool_name='get_proposal_view'")
+        .run(first.step.model_call_ref);
+    }
+    if (scenario === "missing completion") {
+      assert.equal(f.db.prepare("DELETE FROM checkpoints WHERE step_id=? AND state_json->>'$.kind'='tool_result'")
+        .run(first.step.step_ref).changes, 1);
+    }
+    const allowed = scenario === "original correction" || scenario === "earlier witness";
+    assert.equal(f.run(ops.is_outbox_claim_current, outbox), allowed);
+    if (allowed) {
+      f.run(ops.record_outbox_outcome, { ...outbox, now: Date.now(), outcome: { kind: "sent", remote_id: "501" } });
+      assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+      const recall = f.start_model_for_tests();
+      assert.deepEqual(get_recall_for_tests(recall.step.model.request_json), expected_recall_for_tests(f.slot));
+      assert.doesNotMatch(recall.step.model.request_json, /Synthetic abandoned batch|Synthetic completed Watch brief/);
+      if (scenario === "original correction") {
+        const memories = [
+          { target: { kind: "create" }, sources: [{ record_ref: successor_ref, revision: 2 }], content: "Synthetic confirmed close Memory" },
+          { target: { kind: "create" }, sources: [source_record], content: "Synthetic stale observation Memory" },
+        ];
+        recall.commit_batch_for_tests(memories.map(input => ({ name: "record_memory", input })), ["accepted", "rejected"]);
+        const continuation = f.start_model_for_tests(f.scope_ref, [user_id], recall.claim);
+        assert.deepEqual(get_recall_for_tests(continuation.step.model.request_json), expected_recall_for_tests(f.slot));
+        const snapshot = JSON.parse(close_request.parse(JSON.parse(continuation.step.model.request_json)).messages[0].content);
+        assert.equal(snapshot.context.memory_save_failed, true);
+        continuation.complete_for_tests("Synthetic unverified model reply");
+        const delivered = f.deliver_for_tests("502");
+        assert.match(delivered, /已核实保存 1 项记忆/);
+        assert.match(delivered, /有 1 项记忆保存请求未成功/);
+        assert.doesNotMatch(delivered, /Synthetic unverified model reply|Synthetic abandoned batch/);
+      }
+    }
+  });
+}
+
+for (const scenario of ["record_ref first", "revision first", "correction outside the latest five", "revoked grant",
+  "missing omitted model result", "changed omitted tool map", "missing omitted tool result", "missing omitted receipt",
+  "missing replay pair", "changed replay receipt"] as const) {
+  test(`legacy Watch replay follows transitive omission evidence: ${scenario}`, t => {
+    const f = start_siblings_for_tests(t);
+    f.deliver_for_tests("500");
+    f.cancel_for_tests(f.eth_ref);
+    const grant = scenario === "revoked grant" ? bind_recall_account_for_tests(f) : undefined;
+    const source_record = record_recall_observation_for_tests(f, "Synthetic replayed observation", grant?.scope);
+    for (let i = 0; i < 5; i++) record_recall_observation_for_tests(f, `Synthetic newer observation ${i}`);
+    f.sample_for_tests(f.slot, "101");
+    const first = f.start_model_for_tests();
+    const resume = () => f.start_model_for_tests(f.scope_ref, [user_id], first.claim);
+    const source_arg = scenario === "revision first" ? { revision: source_record.revision, record_ref: source_record.record_ref } : source_record;
+    first.commit_for_tests({ name: "build_session_context", input: { source: source_arg } });
+    const second = resume();
+    const request = JSON.parse(second.step.model.request_json);
+    assert.equal(request.messages.length, 3);
+    assert.deepEqual(Object.keys(request.messages[1].content[0].input.source), Object.keys(source_arg));
+    assert.doesNotMatch(request.messages[0].content, /Synthetic replayed observation/);
+    assert.match(JSON.stringify(request.messages[2]), /Synthetic replayed observation/);
+    const [proposal] = second.commit_batch_for_tests([{ name: "get_proposal_view", input: { view_ref: randomUUID() } }], ["rejected"]);
+    assert.deepEqual(proposal?.outcome, { kind: "rejected", reason: "invalid_reference" });
+    t.mock.timers.tick(1);
+    const successor_ref = randomUUID();
+    if (grant) grant.revoke();
+    else f.db.prepare(`INSERT INTO context_records
+      (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at,supersedes_id)
+      SELECT ?,kind,session_id,scope_json,source,revision+1,'{"observation":"Synthetic corrected observation"}',1,?,id
+      FROM context_records WHERE id=?`).run(successor_ref, Date.now(), source_record.record_ref);
+    if (scenario === "correction outside the latest five") {
+      t.mock.timers.tick(1);
+      for (let i = 0; i < 5; i++) record_recall_observation_for_tests(f, `Synthetic later observation ${i}`);
+    }
+    t.mock.timers.tick(1);
+    const last = resume();
+    const final_request = JSON.parse(last.step.model.request_json);
+    assert.equal(final_request.messages.length, 1);
+    const has_witness = !grant && scenario !== "correction outside the latest five";
+    assert.equal(final_request.messages[0].content.includes(successor_ref), has_witness);
+    last.complete_for_tests("Synthetic completed Watch brief");
+    const outbox = { ...f.claim_reply_for_tests(), source, users: [user_id] };
+    assert.equal(f.run(ops.is_outbox_claim_current, outbox), true);
+
+    // The legacy writer saved the same request and tool checkpoints without the v2 request proof.
+    f.db.exec("DROP TRIGGER checkpoints_no_delete; DROP TRIGGER model_calls_identity_immutable; DROP TRIGGER model_calls_success_immutable");
+    assert.equal(f.db.prepare("DELETE FROM checkpoints WHERE run_id=? AND state_json->>'$.kind'='watch_request'")
+      .run(first.claim.run_ref).changes, 3);
+    assert.equal(f.db.prepare("UPDATE model_calls SET schema_version=1 WHERE id IN (?,?,?)")
+      .run(first.step.model_call_ref, second.step.model_call_ref, last.step.model_call_ref).changes, 3);
+    if (scenario === "missing omitted model result" || scenario === "missing omitted tool result") {
+      assert.equal(f.db.prepare("DELETE FROM checkpoints WHERE step_id=? AND state_json->>'$.kind'=?")
+        .run(second.step.step_ref, scenario === "missing omitted model result" ? "model_result" : "tool_result").changes, 1);
+    }
+    if (scenario === "changed omitted tool map") {
+      // The step and raw tool receipt still pair. The original model_result mapping disagrees.
+      f.db.exec("DROP TRIGGER checkpoints_no_update");
+      assert.equal(f.db.prepare(`UPDATE checkpoints SET state_json=json_set(state_json,'$.tools[0].host_call_id',?)
+        WHERE step_id=? AND state_json->>'$.kind'='model_result'`).run(randomUUID(), second.step.step_ref).changes, 1);
+    }
+    if (scenario === "missing omitted receipt") {
+      assert.equal(f.db.prepare("UPDATE tool_calls SET error_json=NULL WHERE model_call_id=?")
+        .run(second.step.model_call_ref).changes, 1);
+    }
+    if (scenario === "missing replay pair" || scenario === "changed replay receipt") {
+      if (scenario === "missing replay pair") request.messages.splice(1);
+      else request.messages[2].content[0].is_error = true;
+      assert.equal(f.db.prepare("UPDATE model_calls SET request_json=? WHERE id=?")
+        .run(JSON.stringify(request), second.step.model_call_ref).changes, 1);
+    }
+    const allowed = scenario === "record_ref first" || scenario === "revision first";
+    assert.equal(f.run(ops.is_outbox_claim_current, outbox), allowed);
+    if (allowed) {
+      f.run(ops.record_outbox_outcome, { ...outbox, now: Date.now(), outcome: { kind: "sent", remote_id: "501" } });
+      assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+      assert.deepEqual(get_recall_for_tests(f.start_model_for_tests().step.model.request_json), expected_recall_for_tests(f.slot));
+    }
+  });
+}
+
+test("a delivered Watch brief can depend on a verified read of a sealed proposal", t => {
+  const f = start_siblings_for_tests(t);
+  f.deliver_for_tests("500");
+  f.cancel_for_tests(f.eth_ref);
+  const judgment = "Synthetic arrangement text only in the original proposal read";
+  const arrangement = f.command_for_tests({ kind: "arrangement", arrangement: { judgment, capital: "Synthetic", risk: "Synthetic" } });
+  const { args: { view_ref } } = z.object({ args: z.object({ view_ref: z.uuid() }) }).parse(arrangement.approve);
+  f.sample_for_tests(f.slot, "101");
+  const first = f.start_model_for_tests();
+  first.commit_for_tests({ name: "build_session_context", input: {} });
+  const proposal_read = f.start_model_for_tests(f.scope_ref, [user_id], first.claim);
+  const { outcome } = proposal_read.commit_for_tests({ name: "get_proposal_view", input: { view_ref } });
+  assert.ok(outcome.kind === "accepted" && "context_json" in outcome.value);
+  assert.match(outcome.value.context_json, new RegExp(judgment));
+  const original = f.start_model_for_tests(f.scope_ref, [user_id], first.claim);
+  assert.match(original.step.model.request_json, new RegExp(judgment));
+  original.complete_for_tests("Synthetic Watch analysis");
+  assert.match(f.deliver_for_tests("501"), /Core 已验收盘（UTC）.*BTC 1h/);
+
+  // Item status may change while the original sealed display remains readable.
+  assert.equal(f.command_for_tests(arrangement.approve).state, "confirmed");
+  assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+  const recall = f.start_model_for_tests();
+  assert.deepEqual(get_recall_for_tests(recall.step.model.request_json), expected_recall_for_tests(f.slot));
+  assert.doesNotMatch(recall.step.model.request_json, new RegExp(`${judgment}|Synthetic Watch analysis|record_system_confirmation`));
+  recall.complete_for_tests("已核对收盘。");
+  assert.equal(f.db.prepare("SELECT count(*) n FROM tool_calls WHERE tool_name='get_proposal_view'").get()?.n, 1);
+
+  f.db.exec("DROP TRIGGER model_calls_identity_immutable; DROP TRIGGER model_calls_success_immutable");
+  const corrupt_request = original.step.model.request_json.replaceAll(judgment, "Synthetic forged display");
+  assert.notEqual(corrupt_request, original.step.model.request_json);
+  const replace_request = f.db.prepare("UPDATE model_calls SET request_json=? WHERE id=?");
+  replace_request.run(corrupt_request, original.step.model_call_ref);
+  assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+  const forged = f.start_model_for_tests();
+  assert.equal(get_recall_for_tests(forged.step.model.request_json), undefined);
+  forged.complete_for_tests("无法核对收盘。");
+
+  replace_request.run(original.step.model.request_json, original.step.model_call_ref);
+  f.db.exec("DROP TRIGGER proposal_views_no_update");
+  f.db.prepare("UPDATE proposal_views SET sealed_at=NULL WHERE id=?").run(view_ref);
+  assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+  assert.equal(get_recall_for_tests(f.start_model_for_tests().step.model.request_json), undefined);
+});
+
+test("a delivered Episode Watch close follows the Episode scope and pinned version", t => {
+  const f = start_siblings_for_tests(t);
+  f.deliver_for_tests("500");
+  f.cancel_for_tests(f.btc_ref);
+  f.cancel_for_tests(f.eth_ref);
+  const episode = randomUUID();
+  const record = f.db.prepare(`INSERT INTO context_records
+    (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
+    VALUES (?, 'attribution', ?, '{}', 'synthetic', 1, '{}', 1, ?)`);
+  const opened = randomUUID();
+  record.run(opened, f.session_ref, f.slot - hour);
+  f.db.prepare(`INSERT INTO trading_episodes (id,session_id,system_id,pinned_version_id,status,attribution_record_id,started_at)
+    SELECT ?,id,system_id,default_version_id,'ongoing',?,? FROM trading_sessions WHERE id=?`)
+    .run(episode, opened, f.slot - hour, f.session_ref);
+  const watch = f.register_for_tests({ ...btc, scope: { kind: "episodes", episode_refs: [episode] } });
+  f.db.prepare("UPDATE trading_sessions SET default_version_id=NULL WHERE id=?").run(f.session_ref);
+  f.sample_for_tests(f.slot, "101");
+  f.start_model_for_tests().complete_for_tests("Synthetic Episode analysis");
+  assert.match(f.deliver_for_tests("501"), /Core 已验收盘（UTC）.*BTC 1h/);
+  for (const status of ["active", "cancelled"]) {
+    if (status === "cancelled") f.cancel_for_tests(watch);
+    assert.equal(f.db.prepare("SELECT status FROM watches WHERE id=?").get(watch)?.status, status);
+    assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+    const current = f.start_model_for_tests();
+    assert.deepEqual(get_recall_for_tests(current.step.model.request_json), expected_recall_for_tests(f.slot));
+    current.complete_for_tests("已核对收盘。");
+  }
+  const other = f.create_session_for_tests("11");
+  assert.equal(f.ask_for_tests("可以查另一话题的收盘吗？", user_id, "11", other.scope_ref)?.kind, "accepted");
+  const cross_topic = f.start_model_for_tests(other.scope_ref);
+  assert.equal(get_recall_for_tests(cross_topic.step.model.request_json), undefined);
+  cross_topic.complete_for_tests("本话题无已发简报。");
+
+  // A different Episode version must not authorize the Watch's older pinned receipt.
+  const other_version = randomUUID();
+  f.db.prepare(`INSERT INTO system_versions (id,system_id,revision,schema_version,definition_json,applicability_json,approval_item_id,created_at)
+    SELECT ?,system_id,revision+1,schema_version,definition_json,applicability_json,approval_item_id,created_at
+    FROM system_versions WHERE id=?`).run(other_version, f.draft.system_version_ref);
+  f.db.prepare("UPDATE trading_episodes SET pinned_version_id=? WHERE id=?").run(other_version, episode);
+  assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+  assert.equal(get_recall_for_tests(f.start_model_for_tests().step.model.request_json), undefined);
+});
+
+function count_recall_queries_for_tests(t: TestContext, db: DatabaseSync) {
+  const prepare = db.prepare.bind(db);
+  const queries = { delivery: 0, tools: 0, receipt: 0 };
+  t.mock.method(db, "prepare", (sql: string) => {
+    const statement = prepare(sql);
+    const count = (method: "get" | "all", kind: keyof typeof queries) => {
+      const original = statement[method];
+      t.mock.method(statement, method, (...args: unknown[]) => {
+        queries[kind]++;
+        return Reflect.apply(original, statement, args);
+      });
+    };
+    if (sql.includes("WITH latest AS (")) count("get", "delivery");
+    if (sql.includes("FROM tool_calls dep")) count("all", "tools");
+    if (sql.includes("r.scope_json->>'watch_ref'")) count("get", "receipt");
+    return statement;
+  });
+  return queries;
+}
+
+test("six Session dialogues with three model Memories share recall reads and recheck revoked access", t => {
+  const f = start_siblings_for_tests(t);
+  f.deliver_for_tests("500");
+  f.cancel_for_tests(f.eth_ref);
+  const grant = bind_recall_account_for_tests(f);
+  record_recall_observation_for_tests(f, "Synthetic grant-bound observation", grant.scope);
+  const source = record_recall_observation_for_tests(f, "Synthetic unscoped source for Memory");
+  f.sample_for_tests(f.slot, "101");
+  f.start_model_for_tests().complete_for_tests("Synthetic Watch analysis");
+  f.deliver_for_tests("501");
+  for (let round = 1; round <= 6; round++) {
+    assert.equal(f.ask_for_tests(`普通对话 ${round}`)?.kind, "accepted");
+    const turn = f.start_model_for_tests();
+    if (round % 2 === 0) {
+      turn.commit_for_tests({ name: "record_memory", input: { target: { kind: "create" }, sources: [source],
+        content: `Synthetic model Memory ${round}` } });
+      f.start_model_for_tests(f.scope_ref, [user_id], turn.claim).complete_for_tests(`普通回复 ${round}`);
+    } else turn.complete_for_tests(`普通回复 ${round}`);
+  }
+  const queries = count_recall_queries_for_tests(t, f.db);
+  assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
+  const current = f.start_model_for_tests();
+  const request = current.step.model.request_json;
+  for (const round of [2, 4, 6]) assert.match(request, new RegExp(`Synthetic model Memory ${round}`));
+  assert.deepEqual(get_recall_for_tests(request), expected_recall_for_tests(f.slot));
+  assert.deepEqual(queries, { delivery: 7, tools: 1, receipt: 1 });
+
+  grant.revoke();
+  assert.equal(current.access_for_tests().allowed, false);
+  assert.deepEqual(queries, { delivery: 8, tools: 2, receipt: 1 });
+});
+
+test("a Watch close backed by Memory respects the depth limit in either cache order", async t => {
+  const f = start_siblings_for_tests(t);
+  f.deliver_for_tests("500");
+  f.cancel_for_tests(f.btc_ref);
+  f.cancel_for_tests(f.eth_ref);
+  const finish = { name: "record_input_processing", input: { kind: "done", basis: "Synthetic fixture",
+    outcome: { kind: "no_reply", reason: "no_action_required", explanation: "Synthetic fixture" } } };
+  const ask = (text: string) => {
+    const accepted = f.ask_for_tests(text);
+    assert.ok(accepted?.kind === "accepted");
+    return accepted.event_ref;
+  };
+  const complete = (turn: ReturnType<typeof f.start_model_for_tests>) =>
+    f.start_model_for_tests(f.scope_ref, [user_id], turn.claim).complete_for_tests(finish);
+  const record_ref = z.object({ record_ref: z.uuid(), revision: z.literal(1) });
+  const post_command_for_tests = (command: object) => f.post_for_tests({ kind: "command", session_ref: f.session_ref, command },
+    { channel: "telegram", source, user_id, raw: "synthetic", target: { channel: "telegram", chat_id,
+      topic: { kind: "topic", topic_id: "10" } } });
+  const record_evidence_for_tests = (derived_from?: z.infer<typeof record_ref>) => {
+    const unknown = { kind: "unknown", reason: "Not supplied" };
+    const result = post_command_for_tests({ kind: "record_evidence", args: {
+      kind: "evidence", content: {
+        claim: "Synthetic evidence", sources: derived_from ? [{ kind: "record", source: derived_from }] : [{ kind: "current_input" }],
+        event_time: unknown, published_time: unknown, acquired_time: unknown, market: { kind: "not_applicable", reason: "No quote" },
+        verification: { kind: "unverified", limitations: "Synthetic fixture" }, assessments: [], dependents: [],
+      },
+    } });
+    assert.equal(result.state, "recorded");
+    return record_ref.parse(result);
+  };
+  const root = record_evidence_for_tests();
+  f.deliver_for_tests("501");
+  const write_memory = (round: number, previous?: z.infer<typeof record_ref>) => {
+    const active = ask(`保存合成记忆 ${round}`);
+    const turn = f.start_model_for_tests();
+    if (previous) assert.ok(turn.step.model.request_json.includes(previous.record_ref), `Memory ${round} cites its predecessor`);
+    const { request, model_call_ref } = turn.reply_for_tests({ name: "record_memory", input: { target: { kind: "create" },
+      sources: [root], content: `Synthetic Memory ${round}` } });
+    f.run(ops.register_session_tool, { ...turn.auth, request });
+    const { outcome } = f.run(ops.commit_session_tool, { ...turn.auth, request });
+    if (round < 65) {
+      assert.equal(outcome.kind, "accepted");
+      assert.equal(f.run(ops.record_step_completion, { claim: turn.claim, model_call_ref }), "completed");
+      complete(turn);
+      return { active, memory: record_ref.parse(outcome.value), request: turn.step.model.request_json };
+    }
+    assert.deepEqual(outcome, { kind: "rejected", reason: "item_not_applicable" });
+    const saved = f.db.prepare("SELECT status,result_json FROM tool_calls WHERE id=?").get(request.host.tool_call_ref);
+    assert.equal(saved?.status, "succeeded");
+    return { active, memory: record_ref.parse(JSON.parse(z.string().parse(saved.result_json))), request: turn.step.model.request_json };
+  };
+  let previous: z.infer<typeof record_ref> | undefined;
+  for (let round = 1; round <= 63; round++) previous = write_memory(round, previous).memory;
+  assert.ok(previous);
+  const evidence = record_evidence_for_tests(previous);
+  f.deliver_for_tests("502");
+  f.register_for_tests({ ...btc, basis: [evidence] });
+  f.sample_for_tests(f.slot, "101");
+  f.start_model_for_tests().complete_for_tests("Synthetic Watch analysis backed by Memory 63");
+  assert.match(f.deliver_for_tests("503"), /Core 已验收盘（UTC）.*BTC 1h/);
+  t.mock.timers.tick(1);
+
+  // Roll the older Memories and derived evidence out of the model snapshot. The close is Memory 64's only path to Memory 63.
+  for (let index = 0; index < 5; index++) {
+    record_evidence_for_tests();
+    assert.equal(post_command_for_tests({ kind: "discuss", text: `Synthetic discussion ${index}` }).state, "discussed");
+  }
+  const shallow = write_memory(64);
+  assert.ok(!shallow.request.includes(previous.record_ref) && !shallow.request.includes(evidence.record_ref));
+  const deep = write_memory(65, shallow.memory);
+  for (const { request } of [shallow, deep]) assert.deepEqual(get_recall_for_tests(request), expected_recall_for_tests(f.slot));
+  const read = (source: z.infer<typeof record_ref>) => get_readable_record(f.db, f.session_ref, source, deep.active);
+  const deep_row = f.db.prepare("SELECT content_json FROM context_records WHERE id=?").get(deep.memory.record_ref);
+  const deep_snapshot = { ...deep.memory, content_json: z.string().parse(deep_row?.content_json) };
+  const current = (records: unknown[]) => is_session_context_result_current(f.db, f.session_ref, deep.active,
+    { context_json: JSON.stringify({ records }) });
+
+  for (const order of ["deep first", "shallow first"]) {
+    const deep_first = order === "deep first";
+    await t.test(`independent readers, ${order}`, () => {
+      const reads = deep_first ? [deep.memory, shallow.memory] : [shallow.memory, deep.memory];
+      assert.deepEqual(reads.map(source => read(source)?.record_ref ?? null),
+        deep_first ? [null, shallow.memory.record_ref] : [shallow.memory.record_ref, null]);
+    });
+    await t.test(`shared reader, ${order}`, sub => {
+      const shallow_snapshot = read(shallow.memory);
+      assert.ok(shallow_snapshot);
+      const queries = count_recall_queries_for_tests(sub, f.db);
+      // Projection skips unreadable records and continues with the same reader, newest first.
+      if (deep_first) {
+        const records = build_session_context(f.db, f.session_ref, f.scope_ref, deep.active).records;
+        assert.equal(records.find(row => row.kind === "memory")?.record_ref, shallow.memory.record_ref);
+      } else {
+        assert.equal(current([shallow_snapshot, deep_snapshot]), false);
+      }
+      assert.deepEqual(queries, { delivery: 2, tools: 1, receipt: 1 });
+    });
+  }
+
+  await t.test("a cyclic Memory cannot substantiate a Watch close", () => {
+    const self = read(previous);
+    assert.ok(self);
+    const original = z.object({ id: z.uuid(), request_json: z.string() }).parse(f.db.prepare(`SELECT m.id,m.request_json
+      FROM tool_calls t JOIN model_calls m ON m.id=t.model_call_id
+      WHERE t.tool_name='record_memory' AND t.canonical_call_id IS NULL AND t.result_json->>'$.record_ref'=?`).get(previous.record_ref));
+    const request = close_request.parse(JSON.parse(original.request_json));
+    const snapshot = JSON.parse(request.messages[0].content);
+    snapshot.context.records.unshift(self);
+    request.messages[0].content = JSON.stringify(snapshot);
+    f.db.exec("DROP TRIGGER model_calls_identity_immutable; DROP TRIGGER model_calls_success_immutable");
+    const replace = f.db.prepare("UPDATE model_calls SET request_json=? WHERE id=?");
+    replace.run(JSON.stringify(request), original.id);
+    assert.equal(read(shallow.memory), undefined);
+    replace.run(original.request_json, original.id);
+    assert.equal(read(shallow.memory)?.record_ref, shallow.memory.record_ref);
+  });
+});
+
+test("a Memory whose saved model context refers to itself is unreadable", t => {
+  const f = start_siblings_for_tests(t);
+  f.deliver_for_tests("500");
+  const source = record_recall_observation_for_tests(f, "Synthetic unscoped source for Memory");
+  assert.equal(f.ask_for_tests("保存讨论背景")?.kind, "accepted");
+  const first = f.start_model_for_tests();
+  const { outcome } = first.commit_for_tests({ name: "record_memory", input: { target: { kind: "create" }, sources: [source],
+    content: "Synthetic Memory" } });
+  assert.ok(outcome.kind === "accepted" && "record_ref" in outcome.value);
+  const memory = outcome.value;
+  const active = z.uuid().parse(first.step.input.active_input_ref);
+  const read_memory = () => get_readable_record(f.db, f.session_ref, memory, active);
+  const record = read_memory();
+  assert.equal(record?.record_ref, memory.record_ref);
+  const original = first.step.model.request_json;
+  const request = close_request.parse(JSON.parse(original));
+  const snapshot = JSON.parse(request.messages[0].content);
+  snapshot.context.records.push(record);
+  request.messages[0].content = JSON.stringify(snapshot);
+  f.db.exec("DROP TRIGGER model_calls_identity_immutable; DROP TRIGGER model_calls_success_immutable");
+  const replace = f.db.prepare("UPDATE model_calls SET request_json=? WHERE id=?");
+  replace.run(JSON.stringify(request), first.step.model_call_ref);
+  assert.equal(read_memory(), undefined);
+  replace.run(original, first.step.model_call_ref);
+  assert.deepEqual(read_memory(), record);
+});
+
+test("the 32nd Session dialogue reuses delivered close reads only within its own preparation", t => {
+  const f = start_siblings_for_tests(t);
+  f.deliver_for_tests("500");
+  f.cancel_for_tests(f.eth_ref);
+  f.sample_for_tests(f.slot, "101");
+  f.start_model_for_tests().complete_for_tests("Synthetic Watch analysis");
+  f.deliver_for_tests("501");
+  for (let round = 1; round < 32; round++) {
+    assert.equal(f.ask_for_tests(`普通对话 ${round}`)?.kind, "accepted");
+    f.start_model_for_tests().complete_for_tests(`普通回复 ${round}`);
+  }
+  const queries = count_recall_queries_for_tests(t, f.db);
+  assert.equal(f.ask_for_tests("普通对话 32")?.kind, "accepted");
+  const current = f.start_model_for_tests();
+  assert.deepEqual(get_recall_for_tests(current.step.model.request_json), expected_recall_for_tests(f.slot));
+  assert.deepEqual(queries, { delivery: 32, tools: 1, receipt: 1 });
+
+  const receipt = z.uuid().parse(f.db.prepare("SELECT id FROM context_records WHERE source=?").get(market_watch_source)?.id);
+  f.db.prepare(`INSERT INTO context_records (id,kind,session_id,supersedes_id,scope_json,source,revision,content_json,schema_version,created_at)
+    VALUES (?,'receipt',?,?,'{}',?,2,'{}',1,?)`).run(randomUUID(), f.session_ref, receipt, market_watch_source, Date.now());
+  assert.equal(current.access_for_tests().allowed, false);
+  assert.ok(queries.receipt > 1, JSON.stringify(queries));
 });
 
 test("a missing history bar keeps the latest close and never bridges a gap", async t => {

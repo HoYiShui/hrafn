@@ -14,7 +14,7 @@ import type { ToolBatch } from "../../src/agent/loop.js";
 import { start_session_runtime, type SessionRuntime } from "../../src/bootstrap/session-runtime.js";
 import { refuse_session_command, type SessionInput } from "../../src/contracts/session.js";
 import { testnet_job, type TestnetGrant } from "../../src/contracts/hl-testnet.js";
-import { build_session_context, get_input_memory_failure } from "../../src/context/conversation.js";
+import { build_session_context, get_input_memory_failure, get_readable_record, is_session_context_result_current } from "../../src/context/conversation.js";
 import { parse_session_reply, session_batch_limit } from "../../src/contracts/conversation.js";
 import { run_outbox } from "../../src/delivery/outbox-worker.js";
 import { order_intent, order_publication, order_receipt, type OrderSelection } from "../../src/contracts/order-proposals.js";
@@ -782,6 +782,68 @@ function failed_memory_for_tests(input_ref: string) {
 function get_request_for_tests(app: HistoryFixture, batch: ToolBatch) {
   return z.string().parse(app.db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(batch.model_call_ref)?.request_json);
 }
+
+test("Session Memory reads respect the depth limit in either cache order", async t => {
+  const app = setup_for_tests(t);
+  create_history_version(app);
+  const unknown = { kind: "unknown", reason: "not supplied" };
+  const evidence = app.post({ kind: "record_evidence", args: { kind: "evidence", content: {
+    claim: "Synthetic preference history", sources: [{ kind: "current_input" }],
+    event_time: unknown, published_time: unknown, acquired_time: unknown,
+    market: { kind: "not_applicable", reason: "no quote" },
+    verification: { kind: "unverified", limitations: "single report" }, assessments: [], dependents: [],
+  } } }, first);
+  assert.equal(evidence.state, "recorded");
+  const source = { record_ref: z.uuid().parse(evidence.record_ref), revision: 1 };
+  const finish = history_tool("record_input_processing", { kind: "done", basis: "已检查", outcome: { kind: "no_reply",
+    reason: "no_action_required", explanation: "没有其他动作" } });
+  const memories = [];
+  let active = "";
+  for (let round = 1; round <= 65; round++) {
+    active = app.send(first, `合成记忆 ${round}`);
+    const claim = app.claim();
+    const batch = app.reply(claim, [history_tool("record_memory", { target: { kind: "create" }, sources: [source],
+      content: `Synthetic Memory ${round}` })]);
+    const request = app.register(claim, batch, 0);
+    const { outcome } = app.commit(request);
+    const memory_ref = z.object({ record_ref: z.uuid(), revision: z.literal(1) });
+    if (round === 65) {
+      // The write succeeds before the receipt revalidates the new Memory at depth 65.
+      assert.deepEqual(outcome, { kind: "rejected", reason: "item_not_applicable" });
+      const saved = app.db.prepare("SELECT status,result_json FROM tool_calls WHERE id=?").get(request.host.tool_call_ref);
+      assert.equal(saved?.status, "succeeded");
+      memories.push(memory_ref.parse(JSON.parse(z.string().parse(saved.result_json))));
+      break;
+    }
+    assert.equal(outcome.kind, "accepted", `Memory ${round}`);
+    memories.push(memory_ref.parse(outcome.value));
+    assert.equal(app.complete(claim, batch), "completed");
+    app.complete_single_tool(claim, app.reply(claim, [finish]));
+    assert.equal(app.finalize(claim), "succeeded");
+  }
+  const read = (memory: typeof source) => get_readable_record(app.db, app.session_ref, memory, active);
+  const newest = memories.pop();
+  assert.ok(newest);
+  assert.equal(read(newest), undefined, "Memory 65 exceeds the depth limit on its own");
+  const expected = memories.slice(-5).reverse().map(memory => {
+    const record = read(memory);
+    assert.ok(record, `Memory ${memory.record_ref} is readable on its own`);
+    return record;
+  });
+  await t.test("a deeper failed read leaves shallower Memories readable in the batch", () => {
+    const records = build_session_context(app.db, app.session_ref, app.scope_ref, active).records;
+    assert.deepEqual(records.filter(record => record.kind === "memory").map(record => record.record_ref),
+      expected.map(record => record.record_ref));
+  });
+  await t.test("an earlier successful read cannot extend the depth limit", () => {
+    const row = app.db.prepare("SELECT content_json FROM context_records WHERE id=?").get(newest.record_ref);
+    const snapshot = { ...newest, content_json: z.string().parse(row?.content_json) };
+    const current = (records: unknown[]) => is_session_context_result_current(app.db, app.session_ref, active,
+      { context_json: JSON.stringify({ records }) });
+    assert.equal(current(expected), true);
+    assert.equal(current([expected[0], snapshot]), false);
+  });
+});
 
 for (const mode of ["continue", "restart", "correct", "revoke"] as const) {
   test(`Memory #43 A revalidates quoted replies during sibling cancellations (${mode})`, t => {

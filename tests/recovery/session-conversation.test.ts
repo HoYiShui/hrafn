@@ -579,7 +579,8 @@ for (const origin of ["reply", "memory"] as const) {
       WHERE c.state_json->>'$.active_input_ref'=? ORDER BY c.sequence`).all(event_ref);
     const original = z.object({ id: z.uuid(), request_json: z.string() }).parse(models[0]);
     const final_model = z.object({ id: z.uuid() }).parse(models[1]);
-    const current = (model_call_ref?: string) => is_model_session_context_current(app.db, session, event_ref, original.request_json, model_call_ref);
+    const current = (model_call_ref?: string) => is_model_session_context_current(app.db, session, event_ref, original.request_json,
+      model_call_ref ? { model_call_ref, include_watch_cancellations: true } : undefined);
     assert.equal(current(original.id), true);
     assert.equal(current(final_model.id), false);
     assert.equal(current(), false);
