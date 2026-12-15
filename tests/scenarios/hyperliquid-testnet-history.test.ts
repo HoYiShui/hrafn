@@ -192,7 +192,8 @@ async function start_info_for_tests(t: TestContext, response: (query: FillQuery)
   const url = `http://127.0.0.1:${address.port}`;
   const fetch_local = globalThis.fetch;
   t.mock.method(globalThis, "fetch", (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-    if (typeof input === "string" && input.startsWith("http://127.0.0.1:")) return fetch_local(input, init);
+    const target = input instanceof URL ? input.href : input;
+    if (typeof target === "string" && target.startsWith("http://127.0.0.1:")) return fetch_local(input, init);
     assert.equal(input, "https://api.hyperliquid-testnet.xyz/info");
     return fetch_local(`${url}/info`, init);
   });
@@ -302,6 +303,61 @@ test("Testnet makes reconciled fills and margin cancellations available in Sessi
   await fixture.reconcile();
   assert.equal(notifications()?.length, 2);
 });
+
+for (const parent_status of ["canceled", "marginCanceled"] as const) {
+  test(`Testnet reports the original Topic outcome for ${parent_status} with cancelled attached protection`, async t => {
+    const app = await create_core_fixture_for_tests(t);
+    const fixture = await create_history_fixture_for_tests(t, 4000, { path: app.db, telegram: true });
+    const { db, sent_at: at, access } = fixture;
+    let confirmed = false;
+    await start_info_for_tests(t, () => [native_fill({ time: at, sz: "0.25" })], lookup => {
+      if (lookup === stop_loss_cloid) {
+        return confirmed ? { status: "order", order: { status: "canceled", statusTimestamp: at + 20,
+          order: native_order({ timestamp: at, oid: 42, cloid: lookup, side: "A", limitPx: "1700", sz: "1",
+            triggerPx: "1750", isTrigger: true, reduceOnly: true, orderType: "Stop Limit" }) } } : { status: "unknownOid" };
+      }
+      return { status: "order", order: { status: confirmed ? parent_status : "open", statusTimestamp: at + 10,
+        order: native_order({ timestamp: at, sz: "0.75", cloid }) } };
+    });
+    const notices = () => get_session_history.run(db, fixture.session_ref)?.execution_notifications ?? [];
+    assert.equal(await fixture.reconcile(true), true);
+    assert.deepEqual(notices().map(notice => notice.kind), ["fill"]);
+    confirmed = true;
+    assert.equal(await fixture.reconcile(true), true);
+    const expected_kind = parent_status === "canceled" ? "protection_failed" : "account_anomaly";
+    assert.deepEqual(notices().map(notice => notice.kind), ["fill", expected_kind]);
+    assert.match(notices()[1]?.text ?? "", parent_status === "canceled" ? /保护不足.*0\.25.*组内保护覆盖为 0/u : /保证金原因取消.*累计成交量未知/u);
+
+    const deliveries: string[] = [];
+    const telegram = createServer(async (req, res) => {
+      try {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const { text } = z.strictObject({ chat_id: z.literal(topic.chat_id), message_thread_id: z.literal(71), text: z.string() })
+          .parse(JSON.parse(Buffer.concat(chunks).toString()));
+        deliveries.push(text);
+        res.end(JSON.stringify({ ok: true, result: { message_id: deliveries.length, chat: { id: Number(topic.chat_id) }, message_thread_id: 71 } }));
+      } catch (error) { t.diagnostic(String(error)); res.writeHead(500).end(); }
+    });
+    telegram.listen(0, "127.0.0.1");
+    await once(telegram, "listening");
+    t.after(() => { telegram.closeAllConnections(); telegram.close(); });
+    const address = telegram.address();
+    assert.ok(address && typeof address === "object");
+    const client = create_telegram_client(`123:${"s".repeat(35)}`, `http://127.0.0.1:${address.port}`);
+    const worker = await connect_database<typeof outbox_operations>(new URL("../../src/bootstrap/reconcile-worker.ts", import.meta.url), app.db, {});
+    const shutdown = new AbortController();
+    const delivery = run_outbox(worker, client, { source: telegram_origin.source, users: new Set([telegram_origin.user_id]),
+      chats: new Set([topic.chat_id]) }, shutdown.signal, { testnet_access: access });
+    try {
+      await wait_for_for_tests(() => notices().at(-1)?.delivery === "sent");
+      await fixture.restart();
+      await fixture.reconcile(true);
+      assert.deepEqual(notices().map(notice => notice.kind), ["fill", expected_kind]);
+      assert.equal(deliveries.filter(text => text === notices()[1]?.text).length, 1);
+    } finally { shutdown.abort(); await delivery; await worker.close(); }
+  });
+}
 
 test("Testnet preserves prior facts when late fills contradict a snapshot before protection rejection", async t => {
   const fixture = await create_history_fixture_for_tests(t, 4000, { telegram: true });

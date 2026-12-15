@@ -14,6 +14,7 @@ type Role = TestnetOrderIdentity["role"];
 type Notice = { kind: "fill"; role: Role; quantity: string; price: string }
   | { kind: "account_anomaly"; role: Role }
   | { kind: "order_update" | "protection_failed"; role: Exclude<Role, "parent"> }
+  | { kind: "protection_failed"; parent_filled: string; uncovered: string }
   | { kind: "manual_review"; reason: "conflict" | "insufficient_evidence" };
 export type TestnetNoticeDelivery = { read_revision: number; telegram: boolean };
 
@@ -24,7 +25,9 @@ function build_notice_text(notice: Notice): string {
     case "fill": return `Hyperliquid Testnet：${role_label[notice.role]}已核实一笔成交。数量 ${notice.quantity}，成交价 ${notice.price}。`;
     case "account_anomaly": return `Hyperliquid Testnet：交易所报告${role_label[notice.role]}因保证金原因取消。最终累计成交量未知。`;
     case "order_update": return `Hyperliquid Testnet：交易所报告拒绝${role_label[notice.role]}。成交明细未核齐，保护覆盖量未知，仍有保护不足的风险。`;
-    case "protection_failed": return `Hyperliquid Testnet：交易所已确认拒绝${role_label[notice.role]}。保护覆盖量未知。`;
+    case "protection_failed": return "uncovered" in notice
+      ? `Hyperliquid Testnet：保护不足。父单累计核实成交 ${notice.parent_filled}，余单已取消。附属保护均已确认取消，组内保护覆盖为 0。按本组逐笔成交计算，仍有 ${notice.uncovered} 未由组内保护成交平掉。`
+      : `Hyperliquid Testnet：交易所已确认拒绝${role_label[notice.role]}。保护覆盖量未知。`;
     case "manual_review": return notice.reason === "conflict"
       ? "Hyperliquid Testnet：核对证据冲突，执行结果未知，需要人工核对。"
       : "Hyperliquid Testnet：核对证据不足，需要人工核对。";

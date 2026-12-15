@@ -312,7 +312,7 @@ export function get_approved_testnet_item(db: DatabaseSync, item_ref: string, gr
   const view = get_order_items(db, input, view_ref);
   const item = view?.items.find(entry => entry.item_ref === item_ref);
   if (!view || view.simulation || !view.actionable_item_refs?.includes(item_ref) || !item?.basis.testnet
-    || item.pinned_version_id !== item.basis.version_ref || !has_protected_cancel_warning(view, item.basis)
+    || item.pinned_version_id !== item.basis.version_ref || !has_testnet_order_warning(view, item)
     || !has_current_order_basis(db, input, item, options.allow_terminal_cancel_target)) return;
   if (latest_view_ref !== view_ref) {
     const latest = get_order_items(db, input, latest_view_ref);
@@ -321,6 +321,18 @@ export function get_approved_testnet_item(db: DatabaseSync, item_ref: string, gr
       || !isDeepStrictEqual(retained.basis, item.basis)) return;
   }
   return { session_ref, scope_ref, job_ref, view_ref, decision_ref, item };
+}
+
+function has_testnet_order_warning(view: { display: unknown; items: readonly unknown[] }, item: { basis: OrderBasis; intent: OrderIntentFields }) {
+  const { basis, intent } = item;
+  if (intent.action === "cancel") return has_protected_cancel_warning(view, basis);
+  if (!basis.testnet || intent.protections.length === 0) return true;
+  const display = z.object({ text: z.string() }).safeParse(view.display);
+  if (!display.success) return false;
+  const lines = display.data.text.split("\n");
+  const details = lines.indexOf(`系统版本 ${basis.version_ref} · 项 ${basis.item_ref}`);
+  // Match the warning on this item's protection line, including in multi-item views.
+  return details >= 0 && lines[details + 2]?.startsWith("保护 ") === true && lines[details + 3] === protected_parent_cancel_warning;
 }
 
 function has_protected_cancel_warning(view: { display: unknown; items: readonly unknown[] }, basis: OrderBasis) {
@@ -364,7 +376,7 @@ export function list_current_order_choices(db: DatabaseSync, input: OrderContext
     WHERE e.kind='user_message' AND e.semantic_status IN ('pending','needs_clarification') LIMIT 1`).get(input.session_ref)) return [];
   return view.items.flatMap((item, index) => item.approval_decision_id === null
     && (item.status === "proposed" || item.status === "deferred")
-    && view.actionable_item_refs?.includes(item.item_ref) !== false && has_protected_cancel_warning(view, item.basis)
+    && view.actionable_item_refs?.includes(item.item_ref) !== false && has_testnet_order_warning(view, item)
     && has_current_order_basis(db, input, item) && !has_superseded_order_observation(db, input, view, item) ? [index + 1] : []);
 }
 
@@ -496,7 +508,7 @@ export function record_order_confirmation(db: DatabaseSync, input: SessionInput,
     ?? (items.some(item => !["proposed", "deferred", "approved"].includes(item.status)
       || (decision === "approve" ? item.approval_decision_id !== null : has_started_submission(db, item.item_ref)))
       ? refuse_session_command("already_decided", "所选项已处理或已进入发送流程，请重新选择。") : undefined)
-    ?? (decision === "approve" && items.some(item => !has_protected_cancel_warning(view, item.basis)
+    ?? (decision === "approve" && items.some(item => !has_testnet_order_warning(view, item)
       || !has_current_order_basis(db, input, item) || view.actionable_item_refs?.includes(item.item_ref) === false
       || has_superseded_order_observation(db, input, view, item))
       ? refuse_session_command("binding_or_basis_changed", "账户授权、绑定代次、版本或计算依据已变化。") : undefined);
