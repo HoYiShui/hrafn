@@ -12,7 +12,8 @@ import { build_testnet_basis, testnet_grant, testnet_job, type TestnetGrant } fr
 import { define_operation } from "../store/db-operation.js";
 import { build_testnet_protections, TestnetDecimal, is_testnet_grant_active } from "./hl-testnet-grant.js";
 import { enqueue_testnet_notice_if_current } from "./hl-testnet-notices.js";
-import { get_previous_testnet_cancel, get_protected_cancel_target, is_protected_cancel_conversion, is_protected_cancel_order,
+import { get_previous_testnet_cancel, get_protected_cancel_target, get_reconciled_protected_cancel_trigger,
+  is_protected_cancel_conversion, is_protected_cancel_order,
   testnet_target_status as order_status, testnet_terminal_status as terminal_order_status } from "./hl-testnet-protected-cancel.js";
 import { protected_cancel_basis, record_testnet_evidence, require_testnet_update, testnet_cancel_target, testnet_fill_evidence_version,
   testnet_order_identity, testnet_request, testnet_scope, type ProtectedCancelBasis } from "./hl-testnet-records.js";
@@ -172,6 +173,8 @@ function settle_testnet_cancel_if_saved_target_changed(db: DatabaseSync, item_re
   if (basis?.protection) {
     const duplicate = settle_testnet_cancel_if_already_sent(db, item_ref, grant.account_ref, basis, now);
     if (duplicate) return duplicate;
+    const trigger_ref = get_reconciled_protected_cancel_trigger(db, grant, basis, grant.market, now, basis.protection);
+    if (trigger_ref) return settle_unsent_testnet_cancel(db, item_ref, basis, "unknown", trigger_ref, "target_already_triggered", now);
   }
   const target = basis && get_testnet_cancel_target(db, grant, basis, now);
   if (!target || !basis || target.filled_quantity === null || terminal_order_status.safeParse(target.status).success

@@ -124,10 +124,11 @@ export function is_protected_cancel_conversion(order: ProtectedOrder, oid: strin
     && details.is_trigger && details.trigger_price === identity.trigger_price;
 }
 
+const observed_target_status = testnet_target_status.or(z.literal("unknown"));
 const saved_observation = z.object({ fact: z.object({ account_id: z.uuid(), market: z.string(), exchange_namespace: z.literal("perp"),
   exchange_order_id: native_id, client_order_id: z.string(), price: positive_decimal, quantity: positive_decimal,
   filled_quantity: nonnegative_decimal.nullable(), remaining_quantity: nonnegative_decimal, side: z.enum(["buy", "sell"]),
-  status: testnet_target_status, native_status: native_order_status, created_at_ms: z.int().nonnegative(),
+  status: observed_target_status, native_status: native_order_status, created_at_ms: z.int().nonnegative(),
   exchange_updated_at: z.int().nonnegative() }), details: z.object({ reduce_only: z.boolean(), position_tpsl: z.boolean(),
   is_trigger: z.boolean(), trigger_price: nonnegative_decimal, children: z.array(z.unknown()),
   protection_order: z.discriminatedUnion("kind", [z.object({ kind: z.literal("unsupported") }),
@@ -135,7 +136,7 @@ const saved_observation = z.object({ fact: z.object({ account_id: z.uuid(), mark
     z.object({ kind: z.literal("triggered"), order_type: z.enum(["Take Profit Limit", "Stop Limit"]) })]).optional() }),
   protection_trigger: z.object({ original_created_at_ms: z.int().nonnegative().nullable() }).optional() });
 const saved_order = z.object({ order_ref: z.uuid(), oid: native_id, cloid: z.string(), role: testnet_order_identity.shape.role,
-  status: testnet_target_status, price: positive_decimal, quantity: positive_decimal, filled_quantity: nonnegative_decimal.nullable(),
+  status: observed_target_status, price: positive_decimal, quantity: positive_decimal, filled_quantity: nonnegative_decimal.nullable(),
   revision: z.int().positive(), observation_ref: z.uuid(), observed_at: z.int().nonnegative(), exchange_updated_at: z.int().nonnegative(),
   parent_order_id: z.uuid().nullable(), observation: z.string() });
 const select_protected_order = `SELECT o.id order_ref,o.exchange_order_id oid,o.native_relationship_json->>'cloid' cloid,
@@ -148,29 +149,37 @@ const select_protected_order = `SELECT o.id order_ref,o.exchange_order_id oid,o.
 
 function is_current_protected_cancel_target(db: DatabaseSync, target: z.output<typeof saved_order>, snapshots: readonly OrderSnapshot[]) {
   const terminal = testnet_terminal_status.safeParse(target.status).success;
+  const triggered = target.status === "unknown"; // Only an explicitly verified trigger can reach this check as unknown.
   const bounds = get_testnet_saved_fill_bounds(db, target.order_ref, target.oid, snapshots, target.filled_quantity);
   return !bounds.snapshot_conflict && !has_unresolved_testnet_protection_type(snapshots)
-    && bounds.quantity_lower_bound.lte(terminal ? target.quantity : target.filled_quantity ?? "0")
+    && bounds.quantity_lower_bound.lte(terminal || triggered ? target.quantity : target.filled_quantity ?? "0")
     && !snapshots.some(snapshot => snapshot.cloid !== target.cloid || snapshot.exchange_updated_at > target.exchange_updated_at
-      || (!terminal && (snapshot.shape === "activated" || snapshot.native_status === "triggered"
-        || testnet_terminal_status.safeParse(snapshot.status).success)));
+      || (!terminal && testnet_terminal_status.safeParse(snapshot.status).success)
+      || (!terminal && !triggered && (snapshot.shape === "activated" || snapshot.native_status === "triggered")));
 }
 
 type ProtectedCancelScope = { order_ref: string; session_ref: string; binding_ref: string };
+type ProtectedCancelResolution = { kind: "terminal" | "triggered"; basis: ProtectedCancelBasis };
 function get_verified_protected_order(db: DatabaseSync, raw: unknown, identity: TestnetOrderIdentity, account_ref: string,
-  market: string, sent_at: number, now: number, approved?: ProtectedCancelBasis) {
+  market: string, sent_at: number, now: number, resolution?: ProtectedCancelResolution) {
   const order = saved_order.safeParse(raw);
   if (!order.success) return;
   const { data } = order;
   const observation = saved_observation.safeParse(JSON.parse(data.observation));
   if (!observation.success) return;
   const { fact } = observation.data;
-  const terminal_basis = approved && testnet_terminal_status.safeParse(fact.status).success ? approved : undefined;
-  const terminal_conversion = terminal_basis && fact.status === "filled"
-    && observation.data.protection_trigger?.original_created_at_ms === terminal_basis.created_at
+  const approved = resolution?.basis;
+  const terminal_basis = resolution?.kind === "terminal" && testnet_terminal_status.safeParse(fact.status).success ? approved : undefined;
+  const trigger_basis = resolution?.kind === "triggered" && fact.status === "unknown" && fact.native_status === "triggered"
+    ? approved : undefined;
+  const original_created_at = observation.data.protection_trigger?.original_created_at_ms;
+  const terminal_conversion = terminal_basis && fact.status === "filled" && original_created_at === terminal_basis.created_at
     && is_protected_cancel_conversion(observation.data, data.oid, terminal_basis);
-  if ((!terminal_conversion && !is_protected_cancel_order(observation.data, identity, data.oid,
-    terminal_basis?.created_at ?? fact.created_at_ms, { allow_missing_type: terminal_basis !== undefined }))
+  const verified_trigger = trigger_basis && is_protected_cancel_conversion(observation.data, data.oid, trigger_basis)
+    && (observation.data.details.protection_order?.kind === "original" || original_created_at === trigger_basis.created_at);
+  if ((fact.status === "unknown" && !verified_trigger)
+    || (!verified_trigger && !terminal_conversion && !is_protected_cancel_order(observation.data, identity, data.oid,
+      terminal_basis?.created_at ?? fact.created_at_ms, { allow_missing_type: terminal_basis !== undefined }))
     || fact.account_id !== account_ref || fact.market !== market || data.role !== identity.role || data.cloid !== identity.cloid || data.status !== fact.status
     || data.price !== fact.price || data.quantity !== fact.quantity || data.exchange_updated_at !== fact.exchange_updated_at
     || fact.created_at_ms < sent_at - 2000 || fact.created_at_ms > fact.exchange_updated_at
@@ -179,14 +188,14 @@ function get_verified_protected_order(db: DatabaseSync, raw: unknown, identity: 
     || (data.filled_quantity !== null && new TestnetDecimal(data.filled_quantity).gt(data.quantity))) return;
   const known = db.prepare("SELECT quantity,executed_at FROM fills WHERE order_id=?").all(data.order_ref);
   const total = known.reduce((sum, fill) => sum.plus(positive_decimal.parse(fill.quantity)), new TestnetDecimal(0));
-  if (total.gt(fact.filled_quantity ?? data.quantity) || known.some(fill =>
-    z.int().parse(fill.executed_at) > fact.exchange_updated_at)) return;
-  return { ...data, created_at: terminal_conversion ? terminal_basis.created_at : fact.created_at_ms,
-    native_status: fact.native_status, has_verified_fills: total.gt(0) };
+  if (total.gt(fact.filled_quantity ?? data.quantity) || (!verified_trigger && known.some(fill =>
+    z.int().parse(fill.executed_at) > fact.exchange_updated_at))) return;
+  const created_at = (verified_trigger || terminal_conversion) && approved ? approved.created_at : fact.created_at_ms;
+  return { ...data, created_at, native_status: fact.native_status, has_verified_fills: total.gt(0) };
 }
 
-export function get_protected_cancel_target(db: DatabaseSync, access: TestnetReadAccess,
-  { order_ref, session_ref, binding_ref }: ProtectedCancelScope, market: string, now: number, terminal_basis?: ProtectedCancelBasis) {
+function get_verified_protected_cancel_target(db: DatabaseSync, access: TestnetReadAccess,
+  { order_ref, session_ref, binding_ref }: ProtectedCancelScope, market: string, now: number, resolution?: ProtectedCancelResolution) {
   const row = z.object({ id: z.uuid(), request_json: z.string(), sent_at: z.int().nonnegative(), client_order_id: z.string() }).safeParse(db.prepare(`
     SELECT a.id,a.request_json,a.sent_at,a.client_order_id FROM orders o JOIN order_attempts a ON a.id=o.attempt_id
     WHERE o.id=? AND a.session_id=? AND a.binding_id=? AND a.account_id=? AND a.operation_key='place' AND a.status='succeeded'
@@ -207,7 +216,7 @@ export function get_protected_cancel_target(db: DatabaseSync, access: TestnetRea
   const raw = db.prepare(`${select_protected_order} AND o.id=?`).get(...args, order_ref);
   const identity = request.orders.find(order => order.cloid === raw?.cloid && order.role === raw?.role);
   if (!identity) return;
-  const target = get_verified_protected_order(db, raw, identity, access.account_ref, market, sent_at, now, terminal_basis);
+  const target = get_verified_protected_order(db, raw, identity, access.account_ref, market, sent_at, now, resolution);
   if (!target || db.prepare(`SELECT 1 FROM orders WHERE attempt_id=? AND id<>?
     AND (native_relationship_json->>'role'=? OR native_relationship_json->>'cloid'=?)`)
     .get(attempt_ref, order_ref, identity.role, identity.cloid)) return;
@@ -228,4 +237,17 @@ export function get_protected_cancel_target(db: DatabaseSync, access: TestnetRea
   const protection = protected_cancel_basis.parse({ version: 1, attempt_ref, action_hash: request.action_hash, identity,
     read_revision: request.read_revision, created_at: target.created_at, updated_at: target.exchange_updated_at, ...(parent && { parent }) });
   return { ...target, identity, attempt_ref, protection };
+}
+
+export function get_protected_cancel_target(db: DatabaseSync, access: TestnetReadAccess,
+  scope: ProtectedCancelScope, market: string, now: number, terminal_basis?: ProtectedCancelBasis) {
+  return get_verified_protected_cancel_target(db, access, scope, market, now,
+    terminal_basis && { kind: "terminal", basis: terminal_basis });
+}
+
+export function get_reconciled_protected_cancel_trigger(db: DatabaseSync, access: TestnetReadAccess,
+  scope: ProtectedCancelScope & { oid: string }, market: string, now: number, basis: ProtectedCancelBasis) {
+  const target = get_verified_protected_cancel_target(db, access, scope, market, now, { kind: "triggered", basis });
+  if (target?.status === "unknown" && target.oid === scope.oid && target.protection.updated_at >= basis.updated_at
+    && isDeepStrictEqual({ ...target.protection, updated_at: basis.updated_at }, basis)) return target.observation_ref;
 }
