@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -11,8 +13,13 @@ import { testnet_grant, testnet_job } from "../../src/contracts/hl-testnet.js";
 import type { ItemRef } from "../../src/contracts/protocols.js";
 import { order_confirmation, order_publication, order_receipt } from "../../src/contracts/order-proposals.js";
 import { get_session_history } from "../../src/context/session.js";
+import { session_history_page } from "../../src/contracts/session-history.js";
+import { create_telegram_client } from "../../src/adapters/telegram/client.js";
+import type { outbox_operations } from "../../src/delivery/outbox-store.js";
+import { run_outbox } from "../../src/delivery/outbox-worker.js";
+import { connect_database } from "../../src/store/db-client.js";
 import { initialize_connection, run_transaction } from "../../src/store/db-connection.js";
-import { session_operations } from "../../src/tool_runtime/session.js";
+import { session_operations, type SessionRequest } from "../../src/tool_runtime/session.js";
 import { account_read_operations } from "../../src/trading/account-read.js";
 import { testnet_reconciliation_operations } from "../../src/trading/hl-testnet-reconciliation.js";
 import { testnet_execution_operations } from "../../src/trading/hl-testnet-execution.js";
@@ -20,7 +27,10 @@ import { record_protected_cancel_preflight_blocker_if_verified } from "../../src
 import { record_testnet_evidence, testnet_cancel_target, testnet_order_identity, testnet_request, testnet_scope,
   type TestnetOrderIdentity } from "../../src/trading/hl-testnet-records.js";
 import { record_proposal_decision, seal_proposal_view } from "../../src/trading/proposal-views.js";
+import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
 
+const notice_topic = { channel: "telegram", chat_id: "-100456", topic: { kind: "topic", topic_id: "71" } } as const;
+const notice_origin = { channel: "telegram", source: "telegram:123", user_id: "456", target: notice_topic, raw: "/start" } as const;
 const { get_testnet_reconciliation, apply_testnet_reconciliation } = testnet_reconciliation_operations;
 const account_address = `0x${"12".repeat(20)}`;
 const cloid = `0x${"34".repeat(16)}`;
@@ -33,9 +43,9 @@ const stop_loss = testnet_order_identity.parse({ role: "stop_loss", cloid: `0x${
 const day_ms = 24 * 60 * 60 * 1000;
 
 async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped = false, age_ms = 5000, quantity = "1",
-  take_profit_quantity = quantity, db_path, address = account_address }: {
+  take_profit_quantity = quantity, db_path, address = account_address, telegram = false }: {
   side?: "buy" | "sell"; grouped?: boolean | "both"; age_ms?: number; quantity?: string; take_profit_quantity?: string;
-  db_path?: string; address?: string;
+  db_path?: string; address?: string; telegram?: boolean;
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "hrafn-tn-evidence-"));
   const path = db_path ?? join(dir, "synthetic.sqlite");
@@ -61,9 +71,9 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
   const grant = testnet_grant.parse({ grant_ref: randomUUID(), account_ref, account_address: address, signer_address: `0x${"56".repeat(20)}`,
     read_revision: 1, starts_at_ms: now - 1000, expires_at_ms: now + 60_000, market,
     max_order_usdc: "200", max_total_usdc: "400", max_actions: 4, allow_cancel: false });
-  function record_for_tests(operation: object, at = now): unknown {
+  function record_for_tests(operation: object, at = now, origin: SessionRequest["origin"] = { channel: "http" }): unknown {
     const receipt = session_operations.record_session_command.run(db,
-      { origin: { channel: "http" }, request_id: randomUUID(), now: at, operation, testnet: grant });
+      { origin, request_id: randomUUID(), now: at, operation, testnet: grant });
     assert.equal(receipt.kind, "receipt");
     return JSON.parse(receipt.json).result;
   }
@@ -72,7 +82,8 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
       configured: { account_ref, exchange: "hyperliquid", network: "TESTNET", external_account_id: address },
       confirmation: { action: "grant", confirmed: true, expected_revision: 0 } });
     const { session_ref, system_ref } = z.object({ session_ref: z.uuid(), system_ref: z.uuid() })
-      .parse(record_for_tests({ kind: "create", args: { name: "Synthetic reconciliation evidence" } }));
+      .parse(record_for_tests({ kind: "create", args: { name: "Synthetic reconciliation evidence" } }, now,
+        telegram ? notice_origin : undefined));
     const command = (value: object) => record_for_tests({ kind: "command", session_ref, command: value });
     const pending = z.object({ approve: z.object({ kind: z.string(), args: z.unknown() }) })
       .parse(command({ kind: "account_bind", account_ref }));
@@ -135,7 +146,7 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
             const next = get_testnet_reconciliation.run(db, access);
             assert.equal(next?.row.attempt_ref, attempt_ref);
             apply_testnet_reconciliation.run(db, { access, attempt_ref, revision: next.row.revision, fills_through: next.history.through_ms,
-              observations: rows === null ? observations : [...observations, { scope: page_scope, market,
+              notify_telegram: telegram, observations: rows === null ? observations : [...observations, { scope: page_scope, market,
                 observed_at_ms: next.history.through_ms, source: "rest_fills", aggregate_by_time: false,
                 text: JSON.stringify(typeof rows === "function" ? rows(next.history) : rows) }] });
             return z.object({ state: z.string(), protection: z.string(), history_complete: z.boolean(), orders: z.array(z.object({
@@ -207,7 +218,7 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
     assert.equal(order?.source, "rest_order_status");
     return run_transaction(db, "write", 1, undefined, () => record_protected_cancel_preflight_blocker_if_verified(db, access,
       { ...target, session_ref, binding_ref }, market, target.protection, { order, observed_at: parsed.observed_at_ms },
-      Date.now(), { read_revision: 1, telegram: false }));
+      Date.now(), { read_revision: 1, telegram }));
   }
   function approve_next_place_for_tests() {
     return run_transaction(db, "write", 1, undefined, () => {
@@ -3293,6 +3304,7 @@ for (const { offset, group_first } of [{ offset: -1, group_first: false }, { off
 }
 
 for (const mode of ["bound first", "outside first", "bound previous page", "outside previous page", "saved outside fill",
+  "known outside order on previous scan", "known outside order without replay collision",
   "saved parent fill", "identical facts", "unbound receipt", "unrelated facts"] as const) {
   test(`Testnet v20 checks a fill ID before its echoed child is linked (${mode})`, async t => {
     const f = await create_fixture_for_tests(t, { grouped: "both" });
@@ -3305,10 +3317,12 @@ for (const mode of ["bound first", "outside first", "bound previous page", "outs
     const cancel = f.cancel_protection_for_tests(sibling.identity, sibling.oid, opened, "acknowledged");
     const fill = { ...f.fill_for_tests(opened, "0.25", "120", mode === "saved parent fill" ? 1 : 2), oid: hidden.oid, side: "A" };
     const outside = { ...fill, oid: 99, hash: `0x${"b".repeat(64)}` };
-    if (mode === "saved outside fill") {
+    const known_outside = mode === "known outside order on previous scan" || mode === "known outside order without replay collision";
+    if (mode === "saved outside fill" || known_outside) {
       const identity = testnet_order_identity.parse({ ...f.parent, cloid: `0x${"af".repeat(16)}`, price: "120", side: "sell" });
       const other = f.place_group_for_tests([identity]);
-      assert.equal(other.run([f.order_for_tests("open", "0.75", opened, { identity, oid: outside.oid })], [outside]).state, "succeeded");
+      assert.equal(other.run([f.order_for_tests("open", "0.75", opened, { identity, oid: outside.oid })],
+        known_outside ? [] : [outside]).state, "succeeded");
     }
     const before = f.db.prepare("SELECT * FROM orders ORDER BY exchange_order_id").all();
     assert.equal(before.some(row => row.exchange_order_id === String(hidden.oid)), false);
@@ -3323,7 +3337,17 @@ for (const mode of ["bound first", "outside first", "bound previous page", "outs
     if (mode === "identical facts") page = [fill, fill];
     if (mode === "saved outside fill" || mode === "saved parent fill") page = [fill];
     if (mode === "unrelated facts") page = [outside, { ...outside, oid: 98 }];
-    const conflict = mode !== "identical facts" && mode !== "unbound receipt" && mode !== "unrelated facts";
+    if (known_outside) {
+      assert.equal(f.place.run([], [outside]).state, "succeeded");
+      assert.deepEqual(f.db.prepare("SELECT * FROM fills ORDER BY exchange_fill_id").all(), saved_fills);
+      const progress = f.db.prepare("SELECT error_json FROM jobs WHERE attempt_id=?").get(f.place.attempt_ref)?.error_json;
+      assert.equal(typeof progress, "string");
+      assert.doesNotMatch(String(progress), /"exchange_order_id":"99"|bbbbbbbb/u);
+      await f.restart_for_tests();
+      page = mode === "known outside order on previous scan" ? [fill] : [{ ...fill, tid: 3 }];
+    }
+    const conflict = mode !== "identical facts" && mode !== "unbound receipt" && mode !== "unrelated facts"
+      && mode !== "known outside order without replay collision";
     const summary = f.place.run([], page);
     await f.restart_for_tests();
     const checked = cancel.run([f.order_for_tests("canceled", "1", f.cancel_at + 20, sibling)], null);
@@ -3339,6 +3363,42 @@ for (const mode of ["bound first", "outside first", "bound previous page", "outs
     }
   });
 }
+
+test("Testnet v21 bounds replay evidence and keeps it with the original group", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: true });
+  const other_account = await create_fixture_for_tests(t, { grouped: true, db_path: f.path, address: `0x${"ac".repeat(20)}` });
+  const at = Math.max(f.sent_at, other_account.sent_at) + 500;
+  const other_order = { identity: { ...f.parent, cloid: `0x${"ab".repeat(16)}` }, oid: 99 };
+  const other_attempt = f.place_group_for_tests([other_order.identity]);
+  other_attempt.run([f.order_for_tests("open", "1", at - 1, other_order)]);
+  const outside = Array.from({ length: 2001 }, (_, index) => ({ ...f.fill_for_tests(at, "0.25", "100", index + 1), oid: other_order.oid }));
+  f.place.run([f.order_for_tests("open", "1", at - 1)], outside.slice(0, 1001));
+  const overflow = f.place.run([], outside.slice(1001));
+  assert.deepEqual([overflow.state, overflow.history_complete, overflow.protection], ["succeeded", false, "unknown"]);
+  const progress = z.object({ outside_fill_ids: z.string().array().length(2000), reason: z.literal("unretained_fill_evidence") })
+    .parse(JSON.parse(String(f.db.prepare("SELECT error_json FROM jobs WHERE attempt_id=?").get(f.place.attempt_ref)?.error_json)));
+  assert.equal(new Set(progress.outside_fill_ids).size, 2000);
+  assert.equal(progress.outside_fill_ids.at(-1), `BTC:${at}:2000`);
+  assert.deepEqual(f.place.notices_for_tests(), ["manual_review"]);
+  await f.restart_for_tests();
+  const dropped = f.fill_for_tests(at, "0.25", "100", 2001);
+  assert.equal(f.place.run([], [dropped]).state, "succeeded");
+  const retained = f.fill_for_tests(at, "0.25");
+  assert.equal(f.place.run([], [retained]).state, "conflict");
+  assert.deepEqual(f.place.notices_for_tests(), ["manual_review", "fill"]);
+
+  const other_parent = { identity: { ...f.parent, cloid: `0x${"ad".repeat(16)}` }, oid: 52 };
+  const other_child = { ...f.take_profit, cloid: `0x${"ae".repeat(16)}` };
+  const group = f.place_group_for_tests([other_parent.identity, other_child]);
+  assert.equal(group.run([f.order_for_tests("open", "0.75", at, other_parent)], [{ ...retained, oid: other_parent.oid }]).state, "succeeded");
+  assert.equal(other_account.place.run([other_account.order_for_tests("open", "0.75", at)], [retained]).state, "succeeded");
+  assert.deepEqual(group.notices_for_tests(), ["fill"]);
+  assert.deepEqual(other_account.place.notices_for_tests(), ["fill"]);
+  const comparison = f.db.prepare(`SELECT content_json->>'$.comparison.kind' kind, content_json->>'$.comparison.exchange_fill_id' id,
+    content_json->>'$.fills[0].fact.exchange_order_id' oid, json_array_length(content_json,'$.fills') versions
+    FROM context_records WHERE source='hyperliquid:testnet:fill_conflict' AND scope_json->>'attempt_ref'=?`).get(f.place.attempt_ref);
+  assert.deepEqual({ ...comparison }, { kind: "fill_id_ownership", id: `BTC:${at}:1`, oid: "42", versions: 1 });
+});
 
 test("Testnet v20 checks a fill ID before its echoed parent is linked", async t => {
   const f = await create_fixture_for_tests(t, { grouped: true });
@@ -3376,6 +3436,154 @@ for (const mode of ["alternate OID", "unrelated shape", "missing receipt", "matc
       ? [1, "conflict", "conflict", ["fill", "manual_review"]] : [null, "succeeded", "failed", ["fill", "account_anomaly"]]);
     assert.equal(f.db.prepare("SELECT count(*) n FROM orders WHERE exchange_order_id='99'").get()?.n, 0);
     assert.equal(f.db.prepare(`SELECT count(*) n FROM context_records WHERE kind='observation' AND content_json LIKE '%"exchange_order_id":"99"%'`).get()?.n, 0);
+  });
+}
+
+async function start_notice_outbox_for_tests(t: TestContext, fixture: Awaited<ReturnType<typeof create_fixture_for_tests>>,
+  reject_once: ReadonlySet<string>) {
+  const deliveries: string[] = [];
+  const errors: unknown[] = [];
+  const bot = `123:${"s".repeat(35)}`;
+  const server = createServer(async (req, res) => {
+    try {
+      assert.equal(req.method, "POST");
+      assert.equal(req.url, `/bot${bot}/sendMessage`);
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const { text } = z.strictObject({ chat_id: z.literal(notice_topic.chat_id), message_thread_id: z.literal(71), text: z.string() })
+        .parse(JSON.parse(Buffer.concat(chunks).toString()));
+      const first = !deliveries.includes(text);
+      deliveries.push(text);
+      if (first && reject_once.has(text)) {
+        res.writeHead(429).end(JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 3 } }));
+      } else {
+        res.end(JSON.stringify({ ok: true, result: { message_id: deliveries.length, chat: { id: Number(notice_topic.chat_id) },
+          message_thread_id: 71 } }));
+      }
+    } catch (error) {
+      errors.push(error);
+      res.writeHead(500).end();
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); assert.deepEqual(errors, []); });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const client = create_telegram_client(bot, `http://127.0.0.1:${address.port}`);
+  async function deliver_until_for_tests(condition: () => boolean) {
+    const worker = await connect_database<typeof outbox_operations>(
+      new URL("../../src/bootstrap/reconcile-worker.ts", import.meta.url), fixture.path, {});
+    const shutdown = new AbortController();
+    try {
+      await worker.execute("recover_outbox", { account_ref: fixture.access.account_ref, now: Date.now() });
+      const delivery = run_outbox(worker, client, { source: notice_origin.source, users: new Set([notice_origin.user_id]),
+        chats: new Set([notice_topic.chat_id]) }, shutdown.signal, { testnet_access: fixture.access });
+      try { await Promise.race([delivery, wait_for_for_tests(condition)]); }
+      finally { shutdown.abort(); await delivery; }
+    } finally { await worker.close(); }
+  }
+  return { deliveries, deliver_until_for_tests };
+}
+
+for (const mode of ["preflight before delivery", "preflight before retry", "independent before delivery", "independent before retry",
+  "independent then original before delivery", "already sent", "HTTP history", "no conflict"] as const) {
+  test(`Testnet v21 checks protected notices against their original group (${mode})`, async t => {
+    const http = mode === "HTTP history";
+    const app = http ? await create_core_fixture_for_tests(t) : undefined;
+    const f = await create_fixture_for_tests(t, { grouped: "both", telegram: !http, ...(app && { db_path: app.db }) });
+    const at = f.sent_at;
+    const opened = at + 3;
+    const target = { identity: f.take_profit, oid: 43, native: { orderType: "Take Profit Limit" } };
+    const sibling = { identity: f.stop, oid: 44, native: { orderType: "Stop Limit" } };
+    const parent_fill = f.fill_for_tests(at, "0.25");
+    const first = f.place.run([f.order_for_tests("open", "0.625", at + 10), f.order_for_tests("open", "1", opened, target),
+      f.order_for_tests("open", "1", opened, sibling)], [parent_fill]);
+    assert.equal(first.state, "succeeded");
+    const independent = mode.startsWith("independent");
+    const cancel = independent ? f.cancel_protection_for_tests(target.identity, target.oid, opened, "acknowledged") : undefined;
+    const second = f.place.run([f.order_for_tests("marginCanceled", "0.625", at + 50),
+      f.order_for_tests("reduceOnlyRejected", "1", at + 20, target), f.order_for_tests("reduceOnlyRejected", "1", at + 5, sibling)],
+      [parent_fill]);
+    assert.equal(second.state, "succeeded");
+    const history = () => get_session_history.run(f.db, f.session_ref)?.execution_notifications ?? [];
+    const original = () => history().filter(notice => notice.attempt_ref === f.place.attempt_ref);
+    const protection = original().filter(notice => notice.kind !== "fill");
+    assert.deepEqual(protection.map(notice => notice.kind).sort(), ["account_anomaly", "order_update", "protection_failed"]);
+    assert.ok(protection.every(notice => notice.delivery === (http ? "available" : "queued")));
+    const protected_texts = new Set(protection.map(notice => notice.text));
+    const risk_sends = (deliveries: string[]) => deliveries.filter(text => protected_texts.has(text)).sort();
+    const retry = mode.endsWith("before retry");
+    const deliver = http ? undefined : await start_notice_outbox_for_tests(t, f, retry ? protected_texts : new Set());
+    const stored = () => f.db.prepare(`SELECT * FROM outbox_messages WHERE content_json->>'attempt_ref'=?
+      AND content_json->>'kind'<>'fill' AND content_json->>'kind'<>'manual_review' ORDER BY rowid`).all(f.place.attempt_ref);
+    const settled = () => !history().some(({ delivery }) => delivery === "queued" || delivery === "sending");
+    if (mode === "already sent") await deliver?.deliver_until_for_tests(settled);
+    if (retry) {
+      await deliver?.deliver_until_for_tests(() => stored().every(row => row.status === "queued" && row.attempts === 1));
+      assert.deepEqual(risk_sends(deliver?.deliveries ?? []), [...protected_texts].sort());
+      assert.ok(stored().every(row => JSON.parse(String(row.delivery_result_json)).reason === "remote_rejected"));
+    }
+    const saved = stored();
+    const prior_history = original();
+    if (mode === "preflight before delivery") {
+      const add_control = (grouped: boolean, parent_oid: number) => {
+        const identity = { ...f.parent, cloid: `0x${String(parent_oid).repeat(16)}` };
+        const child = { ...f.stop, cloid: `0x${String(parent_oid + 1).repeat(16)}` };
+        const group = f.place_group_for_tests(grouped ? [identity, child] : [identity]);
+        group.run([f.order_for_tests("marginCanceled", "0.75", at + 50, { identity, oid: parent_oid }),
+          ...(grouped ? [f.order_for_tests("open", "1", opened, { identity: child, oid: parent_oid + 1 })] : [])],
+          [{ ...parent_fill, oid: parent_oid, tid: parent_oid }]);
+        assert.deepEqual(group.notices_for_tests().sort(), ["account_anomaly", "fill"]);
+      };
+      add_control(true, 52);
+      add_control(false, 62);
+    }
+    if (cancel) {
+      assert.equal(cancel.run([f.order_for_tests("canceled", "1", f.cancel_at + 20, { ...target, oid: 99 })], null).state, "conflict");
+      assert.equal(f.db.prepare("SELECT error_json->>'order_evidence_conflict' marker FROM jobs WHERE attempt_id=?")
+        .get(cancel.attempt_ref)?.marker, 1);
+    } else if (mode !== "no conflict") {
+      assert.ok(f.record_cancel_preflight_for_tests(target.identity, target.oid, opened,
+        f.order_for_tests("canceled", "1", at + 40, { ...target, by_oid: true })));
+      assert.equal(original().at(-1)?.kind, "manual_review");
+    }
+    const original_reason = () => f.db.prepare("SELECT error_json->>'reason' reason FROM jobs WHERE attempt_id=?").get(f.place.attempt_ref)?.reason;
+    assert.equal(original_reason(), null);
+    if (mode === "independent then original before delivery") assert.equal(f.place.run([], null).state, "conflict");
+    await f.restart_for_tests();
+    if (app) {
+      await app.start();
+      const api = await app.api(`/v1/sessions/${f.session_ref}?limit=100`);
+      assert.equal(api.status, 200);
+      const { execution_notifications } = session_history_page.parse(await api.json());
+      assert.ok(execution_notifications);
+      assert.deepEqual(execution_notifications.slice(0, -1), prior_history);
+      assert.equal(execution_notifications.at(-1)?.kind, "manual_review");
+      assert.equal(execution_notifications.at(-1)?.delivery, "available");
+      assert.deepEqual(stored(), saved);
+      return;
+    }
+    assert.ok(deliver);
+    await deliver.deliver_until_for_tests(settled);
+    const was_delivered = retry || mode === "already sent" || mode === "no conflict";
+    const control_anomaly = protection.find(notice => notice.kind === "account_anomaly")?.text;
+    const expected_sends = mode === "preflight before delivery" ? [control_anomaly, control_anomaly]
+      : was_delivered ? [...protected_texts].sort() : [];
+    assert.deepEqual(risk_sends(deliver.deliveries), expected_sends);
+    const expected = mode === "already sent" || mode === "no conflict" ? "sent" : "cancelled";
+    assert.deepEqual(stored().map(row => row.status), [expected, expected, expected]);
+    if (mode === "already sent") assert.deepEqual(stored(), saved);
+    assert.equal(deliver.deliveries.filter(text => /已核实一笔成交/u.test(text)).length, mode === "preflight before delivery" ? 3 : 1);
+    assert.equal(deliver.deliveries.filter(text => /核对证据冲突/u.test(text)).length,
+      mode === "no conflict" ? 0 : mode === "independent then original before delivery" ? 2 : 1);
+    if (mode === "preflight before delivery") {
+      assert.deepEqual(history().filter(notice => notice.attempt_ref !== f.place.attempt_ref).map(({ delivery }) => delivery),
+        ["sent", "sent", "sent", "sent"]);
+      assert.equal(deliver.deliveries.filter(text => /保证金原因取消/u.test(text)).length, 2);
+    }
+    assert.deepEqual(original().filter(notice => protected_texts.has(notice.text)),
+      protection.map(notice => ({ ...notice, delivery: expected })));
   });
 }
 

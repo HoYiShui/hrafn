@@ -80,7 +80,8 @@ const order_columns = `o.id,o.attempt_id,o.origin_session_id,o.attribution_sourc
   r.content_json->>'$.details.protection_order.order_type' order_type`;
 type ObservedOrder = z.infer<typeof observed_order>;
 type TestnetConflictComparison = SnapshotCumulativeConflict | { kind: "rejected_parent_protection";
-  parent_exchange_order_id: string; child_exchange_order_id: string; child_snapshot_quantity: string | null };
+  parent_exchange_order_id: string; child_exchange_order_id: string; child_snapshot_quantity: string | null }
+  | { kind: "fill_id_ownership"; exchange_fill_id: string };
 class TestnetEvidenceConflict extends Error {
   constructor(readonly order?: ObservedOrder, readonly comparison?: TestnetConflictComparison) { super(); }
 }
@@ -390,13 +391,44 @@ function record_testnet_fill_conflict(db: DatabaseSync, row: Row, request: Testn
     comparison: error?.comparison, basis, snapshots, fills }, now);
 }
 
-function list_unverified_testnet_fills(db: DatabaseSync, row: Row, evidence: readonly FillEvidence[]) {
-  if (evidence.length === 0) return [];
+function list_testnet_fill_order_owners(db: DatabaseSync, row: Row, evidence: readonly FillEvidence[]) {
+  const owners = new Map<string, string | null>();
+  if (evidence.length === 0) return owners;
   const oids = [...new Set(evidence.map(({ fact }) => fact.exchange_order_id))];
-  const known = new Set(db.prepare(`SELECT exchange_order_id FROM orders WHERE account_id=? AND exchange_namespace='perp'
-    AND exchange_order_id IN (SELECT value FROM json_each(?))`).all(row.account_ref, JSON.stringify(oids))
-    .map(order => order.exchange_order_id));
-  return evidence.filter(({ fact }) => !known.has(fact.exchange_order_id));
+  const orders = db.prepare(`SELECT exchange_order_id,attempt_id FROM orders WHERE account_id=? AND exchange_namespace='perp'
+    AND exchange_order_id IN (SELECT value FROM json_each(?))`).all(row.account_ref, JSON.stringify(oids));
+  for (const order of orders) owners.set(z.string().parse(order.exchange_order_id), z.uuid().nullable().parse(order.attempt_id));
+  return owners;
+}
+
+function get_testnet_outside_fill_ids_bounded(db: DatabaseSync, row: Row, fills: readonly FillEvidence[],
+  owners: ReturnType<typeof list_testnet_fill_order_owners>, group_oids: ReadonlySet<string>, prior_ids: readonly string[]) {
+  const outside_ids = new Set(prior_ids);
+  const new_ids = new Set<string>();
+  for (const { fact: { exchange_order_id, exchange_fill_id } } of fills) {
+    const owner = owners.get(exchange_order_id);
+    if (owner && owner !== row.attempt_ref) {
+      if (!outside_ids.has(exchange_fill_id)) new_ids.add(exchange_fill_id);
+    } else if (group_oids.has(exchange_order_id) && outside_ids.has(exchange_fill_id)) {
+      throw new TestnetEvidenceConflict(undefined, { kind: "fill_id_ownership", exchange_fill_id });
+    }
+  }
+  let truncated = false;
+  if (new_ids.size > 0) {
+    const booked = new Set(db.prepare(`SELECT exchange_fill_id FROM fills WHERE account_id=? AND exchange_namespace='perp'
+      AND exchange_fill_id IN (SELECT value FROM json_each(?))`).all(row.account_ref, JSON.stringify([...new_ids]))
+      .map(fill => fill.exchange_fill_id));
+    for (const id of new_ids) {
+      if (booked.has(id)) continue;
+      if (outside_ids.size === max_pending_fills) {
+        truncated = true;
+        break;
+      }
+      // A known order's Attempt cannot change. Its fill ID alone suffices to compare with a local leg on replay.
+      outside_ids.add(id);
+    }
+  }
+  return { outside_fill_ids: [...outside_ids], truncated };
 }
 
 function get_testnet_cancel_outcome(db: DatabaseSync, row: Row,
@@ -535,7 +567,7 @@ function list_testnet_order_status_matches(row: Row, request: TestnetRequest, ob
 function apply_testnet_observations(db: DatabaseSync, row: Row, request: TestnetRequest,
   order_statuses: ReturnType<typeof list_testnet_order_status_matches>, claims: ReturnType<typeof list_testnet_order_oid_claims>,
   fills: readonly FillEvidence[], coverage: HistoryCoverage | undefined, has_prior_fill_evidence_gap: boolean,
-  now: number, delivery: TestnetNoticeDelivery) {
+  prior_outside_fill_ids: readonly string[], now: number, delivery: TestnetNoticeDelivery) {
   const identities = order_statuses.map(({ identity }) => identity);
   const has_protection = identities.length > 1;
   const snapshots_by_oid = has_protection ? list_testnet_order_snapshots_by_oid(db, row) : undefined;
@@ -560,6 +592,10 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
   const parent = saved.find(order => order.role === "parent");
   const matched = identities.map(identity => ({ identity,
     order: saved.find(candidate => candidate.role === identity.role && candidate.cloid === identity.cloid) }));
+  const has_unmatched_order = matched.some(({ order }) => !order);
+  const fill_owners = has_protection || has_unmatched_order ? list_testnet_fill_order_owners(db, row, fills) : undefined;
+  const outside = oids && fill_owners && has_protection
+    ? get_testnet_outside_fill_ids_bounded(db, row, fills, fill_owners, new Set(oids.values()), prior_outside_fill_ids) : undefined;
   const pending_fills: FillEvidence[] = [];
   const parent_unknown = !parent || parent.status === "unknown";
   const checked_orders = matched.map(entry => {
@@ -694,13 +730,14 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
       { kind: "fill", role, quantity: fact.quantity, price: fact.price }, now);
   }
   const unowned_fills: FillEvidence[] = [];
-  if (matched.some(({ order }) => !order)) {
-    for (const entry of list_unverified_testnet_fills(db, row, fills)) {
+  if (has_unmatched_order) {
+    for (const entry of fills) {
+      if (fill_owners?.has(entry.fact.exchange_order_id)) continue;
       (child_oid_set.has(entry.fact.exchange_order_id) ? pending_fills : unowned_fills).push(entry);
     }
   }
   for (const { fact } of pending_fills) first_gap_at = Math.min(first_gap_at, fact.executed_at);
-  const pending_fills_truncated = unowned_fills.length > max_pending_fills;
+  const pending_fills_truncated = unowned_fills.length > max_pending_fills || outside?.truncated === true;
   const retained_unowned_fills = unowned_fills.slice(0, max_pending_fills);
   const available_pending_slots = max_pending_fills - retained_unowned_fills.length;
   const can_evaluate_protection = coverage !== undefined && !has_prior_fill_evidence_gap && !pending_fills_truncated
@@ -736,7 +773,7 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
     : parent.status === "rejected" ? "failed" : "succeeded";
   return { state, complete: state !== "unknown" && complete, evidence, pending_fills_truncated,
     pending_fills: pending_fills.slice(0, available_pending_slots).concat(retained_unowned_fills),
-    deferred_child_fills: pending_fills.slice(available_pending_slots) } as const;
+    deferred_child_fills: pending_fills.slice(available_pending_slots), outside_fill_ids: outside?.outside_fill_ids } as const;
 }
 
 function advance_testnet_history_range(cursor: HistoryCursor, saturated: boolean): HistoryCursor | undefined {
@@ -800,6 +837,7 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
   let fill_evidence_truncated = progress.fill_evidence_truncated === true
     || (history.start_ms > fills_since && progress.pending_fills === undefined);
   let pending_fills: readonly FillEvidence[] = [];
+  let outside_fill_ids: readonly string[] | undefined;
   let result;
   let conflict = false;
   let placement_conflict = false;
@@ -818,8 +856,10 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
     } else {
       if (progress.reason === "conflict" || (request.operation_key === "place" && request.orders.length > 1
         && has_testnet_protection_conflict(db, row))) throw new TestnetEvidenceConflict();
-      result = apply_testnet_observations(db, row, request, order_statuses, claims, evidence, coverage,
-        legacy_fill_evidence_gap || fill_evidence_truncated || saturated_millisecond, now, delivery);
+      const observed = apply_testnet_observations(db, row, request, order_statuses, claims, evidence, coverage,
+        legacy_fill_evidence_gap || fill_evidence_truncated || saturated_millisecond, progress.outside_fill_ids ?? [], now, delivery);
+      outside_fill_ids = observed.outside_fill_ids;
+      result = observed;
     }
     fill_evidence_truncated ||= result.pending_fills_truncated;
     pending_fills = result.pending_fills;
@@ -895,6 +935,7 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
     saturated_millisecond: saturated_millisecond || undefined,
     first_saturated_ms,
     pending_fills: pending_fills.length > 0 || next_history || result.state === "unknown" ? [...pending_fills] : undefined,
+    outside_fill_ids: outside_fill_ids?.length ? [...outside_fill_ids] : undefined,
     fill_evidence_truncated: fill_evidence_truncated || undefined,
     legacy_fill_evidence_gap: legacy_fill_evidence_gap || undefined,
     reason: conflict ? "conflict" : !fills && !cancel_protection ? "missing_fill_page" : saturated_millisecond ? "saturated_fill_millisecond" :

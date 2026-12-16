@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { telegram_target } from "../adapters/telegram/protocol.js";
-import { testnet_job, type TestnetReadAccess } from "../contracts/hl-testnet.js";
+import type { TestnetReadAccess } from "../contracts/hl-testnet.js";
 import { get_testnet_read_revision } from "./hl-testnet-grant.js";
+import { has_testnet_protection_conflict } from "./hl-testnet-order-evidence.js";
 import { record_testnet_evidence, type TestnetAttemptScope, type TestnetOrderIdentity } from "./hl-testnet-records.js";
 
 export const testnet_notice_prefix = "testnet:notice:";
@@ -87,7 +88,10 @@ export function is_testnet_notice_current(db: DatabaseSync, claim: {
 }): boolean {
   const access = claim.testnet_access;
   if (!access || get_testnet_read_revision(db, access.account_ref, access.account_address) !== access.read_revision) return false;
-  const origin = db.prepare(`SELECT owner.principal_json->>'id' user_id FROM outbox_messages m
+  const origin = db.prepare(`SELECT owner.principal_json->>'id' user_id, a.id attempt_ref, a.session_id session_ref,
+    a.binding_id binding_ref, a.operation_key='place' AND json_array_length(a.request_json,'$.orders')>1
+      AND m.content_json->>'kind' IN ('account_anomaly','order_update','protection_failed') protection_notice
+    FROM outbox_messages m
     JOIN conversation_scopes c ON c.id=m.scope_id AND c.kind='session'
     JOIN trading_sessions s ON s.id=c.session_id AND s.status='active' AND s.route_json=m.target_snapshot_json
     JOIN trading_systems t ON t.id=s.system_id AND t.status<>'archived'
@@ -100,10 +104,10 @@ export function is_testnet_notice_current(db: DatabaseSync, claim: {
       AND CASE WHEN m.content_json->>'kind'='order_update' THEN
         NOT EXISTS (SELECT 1 FROM outbox_messages confirmed WHERE confirmed.dedupe_key=
           (${notice_key_prefix}||'protection_failed:'||substr(m.dedupe_key,length(${notice_key_prefix}||'order_update:')+1)))
-        AND NOT EXISTS (SELECT 1 FROM context_records r WHERE r.account_id=a.account_id AND r.session_id=a.session_id
-          AND r.source='hyperliquid:testnet:manual_review' AND r.scope_json->>'attempt_ref'=a.id AND r.content_json->>'reason'='conflict')
-        AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.attempt_id=a.id AND j.kind='reconcile_order' AND j.payload_json=?
-          AND j.dedupe_key='reconcile_order:'||a.id AND j.error_json->>'reason'='conflict')
-      ELSE 1 END`).get(claim.source, claim.id, access.account_ref, access.read_revision, testnet_job);
-  return typeof origin?.user_id === "string" && claim.users.includes(origin.user_id);
+      ELSE 1 END`).get(claim.source, claim.id, access.account_ref, access.read_revision);
+  if (typeof origin?.user_id !== "string" || !claim.users.includes(origin.user_id)) return false;
+  return origin.protection_notice !== 1 || !has_testnet_protection_conflict(db, {
+    account_ref: access.account_ref, attempt_ref: z.uuid().parse(origin.attempt_ref),
+    session_ref: z.uuid().parse(origin.session_ref), binding_ref: z.uuid().parse(origin.binding_ref),
+  });
 }
