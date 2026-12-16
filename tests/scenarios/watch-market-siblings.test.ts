@@ -272,6 +272,64 @@ test("the first close Watch request carries three closed OHLCV bars per due inte
   assert.equal(windows.size, 4);
 });
 
+test("a 15m close Watch carries the reversal and same-direction inputs through reply or silence", async t => {
+  const duration = candle_interval_ms["15m"];
+  const cases = [
+    { slot: Date.UTC(2026, 11, 14, 2, 15), closes: ["47511", "47130", "47363"], expected: "reply" },
+    { slot: Date.UTC(2026, 11, 14, 3, 15), closes: ["47796", "47664", "47561"], expected: "no_reply" },
+    { slot: Date.UTC(2026, 11, 14, 6), closes: ["47305", "47355", "47448"], expected: "no_reply" },
+  ];
+  for (const { slot, closes, expected } of cases) await t.test(`${new Date(slot).toISOString()} ${expected}`, async sub => {
+    const f = start_siblings_for_tests(sub, slot);
+    f.cancel_for_tests(f.btc_ref);
+    f.cancel_for_tests(f.eth_ref);
+    f.register_for_tests({ ...btc, trigger: { ...btc.trigger, interval: "15m" } });
+    f.deliver_for_tests("500");
+
+    const expected_closes = closes.map((close, index) => ({ close, close_time_ms: slot - (2 - index) * duration }));
+    sub.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+      const { req } = z.object({ req: z.object({ startTime: z.int(), endTime: z.int() }) })
+        .parse(JSON.parse(z.string().parse(init.body)));
+      return Response.json(expected_closes.map(({ close, close_time_ms }) => ({ s: "BTC", i: "15m", t: close_time_ms - duration,
+        T: close_time_ms - 1, o: close, h: close, l: close, c: close, v: "1" }))
+        .filter(bar => bar.t >= req.startTime && bar.T <= req.endTime));
+    });
+    const market = create_hyperliquid_market(true);
+    const tickets = f.run(market_watch_operations.list_due_market_watches, { slot });
+    const readings = await read_market_watch_samples({ get_candles: market.get_watch_candles,
+      async get_market_snapshot() { assert.fail("unexpected book request"); },
+    }, tickets, slot, new AbortController().signal);
+    f.run(market_watch_operations.record_market_watch_samples, { slot, checked_at_ms: Date.now(), tickets, readings });
+
+    const model = f.start_model_for_tests();
+    const raw_request = JSON.parse(model.step.model.request_json);
+    assert.equal(Object.hasOwn(raw_request, "max_tokens"), false);
+    const request = close_request.parse(raw_request);
+    const { inputs: [{ event: { checks } }] } = close_input.parse(JSON.parse(request.messages[0].content));
+    assert.equal(checks.length, 1);
+    const [check] = checks;
+    assert.ok(check);
+    assert.equal(check.condition, btc.condition);
+    const bars = [...(check.sample.previous_candles ?? []), ...check.sample.candles];
+    assert.deepEqual(bars.map(({ close, close_time_ms, close_time_utc }) => ({ close, close_time_ms, close_time_utc })),
+      expected_closes.map(bar => ({ ...bar, close_time_utc: new Date(bar.close_time_ms).toISOString() })));
+
+    // Simulate the model outcome from the same three closes it receives in the Watch request.
+    const [oldest, previous, latest] = bars.map(bar => new Decimal(bar.close));
+    assert.ok(oldest && previous && latest);
+    const reversal = previous.cmp(oldest) * latest.cmp(previous) < 0;
+    const analysis = `收盘方向反转，最新收盘 ${latest}。`;
+    model.complete_for_tests(reversal ? analysis : { name: "record_input_processing", input: { kind: "done",
+      basis: "收盘方向相同", outcome: { kind: "no_reply", reason: "no_action_required", explanation: "两段收盘方向一致" } } });
+    const [event] = f.events_for_tests();
+    assert.equal(f.events_for_tests().length, 1);
+    assert.equal(JSON.parse(z.string().parse(event?.processing_json)).outcome.kind, expected);
+    assert.equal(f.replies_for_tests().length, expected === "reply" ? 1 : 0);
+    if (expected === "reply") assert.equal(f.deliver_for_tests("501"),
+      `Core 已验收盘（UTC）${new Date(slot).toISOString()} · BTC 15m\n\n模型分析\n${analysis}`);
+  });
+});
+
 test("a full Telegram Watch reply preserves the notification at the delivery limit", t => {
   const f = start_siblings_for_tests(t, Date.UTC(2027, 10, 1, 12));
   const welcome = f.claim_reply_for_tests();
