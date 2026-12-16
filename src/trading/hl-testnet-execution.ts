@@ -121,9 +121,6 @@ function is_current_testnet_cancel_observation(db: DatabaseSync, target: CancelT
 
 function record_testnet_cancel_target_observation(db: DatabaseSync, scope: CancelScope & { account_ref: string }, target: CancelTarget,
   { order, observed_at }: CancelObservation, now: number) {
-  // Group Orders and Fills are updated by the original placement reconciliation.
-  if (target.protection) return record_testnet_evidence(db, { ...scope, attempt_ref: target.attempt_ref },
-    "observation", "cancel_preflight_status", order, now, observed_at);
   const observation_ref = record_testnet_evidence(db, { ...scope, attempt_ref: target.attempt_ref },
     "observation", "rest_order_status", order, now, observed_at);
   const { fact } = order;
@@ -163,8 +160,8 @@ function settle_testnet_cancel_if_saved_target_changed(db: DatabaseSync, item_re
   }
   const basis = get_testnet_cancel_approval_basis(db, item_ref, grant);
   if (basis?.protection) {
-    const triggered = settle_testnet_cancel_approval_if_saved_blocker(db, item_ref, grant, grant.market, basis, now);
-    if (triggered) return triggered;
+    const blocked = settle_testnet_cancel_approval_if_saved_blocker(db, item_ref, grant, grant.market, basis, now);
+    if (blocked) return blocked;
     const duplicate = settle_testnet_cancel_if_already_sent(db, item_ref, grant.account_ref, basis, now);
     if (duplicate) return duplicate;
   }
@@ -289,6 +286,7 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
     if (approved_fill.gt(fact.filled_quantity)) return;
     if (approved_basis.status !== fact.status || approved_fill.lt(fact.filled_quantity)
       || (target.protection && approved_basis.protection?.updated_at !== fact.exchange_updated_at)) {
+      if (target.protection) return;
       const observation_ref = record_testnet_cancel_target_observation(db, scope, target, observation, now);
       return settle_unsent_testnet_cancel(db, item_ref, scope, fact.status, observation_ref, "cancel_basis_changed", now);
     }

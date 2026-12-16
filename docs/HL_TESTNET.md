@@ -56,7 +56,9 @@ core 退出后，单独启动 `mise exec -- pnpm start:reconciler`。核对需�
 
 如果核实到目标仍可撤销，但已出现或继续部分成交，原撤单项以 `cancel_basis_changed` 结束。原展示的 `items[].execution.requires_confirmation` 为 `true`。重新展示该订单并取得新的逐项确认后，才能撤销当前余量。旧确认回执仍可查回。如果独立查询确认目标已终结，系统以 `target_already_terminal` 结束该撤单项，保留订单和成交证据，发送次数同样为零。
 
-保护组预检核实目标已触发、转换或终结时，把这条 OID 观测写入原下单 Attempt，并结束同目标仍未发送的批准。已触发或转换后仍挂单的子单使用 `target_already_triggered`，预检核实终态时使用 `target_already_terminal`。其他撤单回执未决、原组暂时查不到目标和重启都不会使这些批准重新可发送。同一子单若还有更晚的原触发形态 `open` 快照，保留冲突并冻结同账户的新 Attempt 登记。撤回单项批准后，在途预检回执仍可在当前绑定和读取授权版本下保留为订单证据。撤回项保持原状态，读取授权被撤销后丢弃该版本的在途回执。原组的订单、逐笔成交和保护覆盖仍由核对流程确认。
+保护组预检核实触发、转换、终态或挂单依据向前变化时，把 OID 观测写入原下单 Attempt。已触发或转换后仍挂单的子单使用 `target_already_triggered`，已核实终态使用 `target_already_terminal`。累计增加或同一累计量的状态时间向前时，仍引用旧依据的批准以 `cancel_basis_changed` 结束。已保存的累计量为核对提供下界，保护不足通知须等逐笔成交补齐。原组核对更新后可以重新展示和批准仍符合条件的余量。
+
+原组暂时查不到目标、同账户另笔提交未决或进程重启时，已保存的证据仍可结束同目标的旧批准。同一子单若还有更晚的原触发形态 `open` 快照，保留冲突并冻结同账户的新 Attempt 登记。撤回单项批准后，在途预检回执仍可在当前绑定和读取授权版本下保存，撤回项保持原状态。读取授权被撤销后丢弃该版本的在途回执。原组核对负责确认订单、逐笔成交和保护覆盖。
 
 已经发送的撤单须同时有本次提交的成功回执和独立查询中对应的 `canceled` 状态才能确认为成功。成交抢先、保证金取消等已查实的其他终态使本次撤单失败。丢失回执后查到 `canceled` 时，订单可标为已取消，本次撤单仍待复核。Testnet 的已取消快照缺少可确认的最终累计成交量，核对继续追踪逐笔成交。
 
@@ -78,7 +80,7 @@ core 退出后，单独启动 `mise exec -- pnpm start:reconciler`。核对需�
 
 Telegram 投递默认关闭。需要投递时，在 Testnet reconciler 设置 `HRAFN_HL_TESTNET_NOTIFY=true`，并提供原 Session 使用的 `TELEGRAM_BOT_TOKEN`、`TELEGRAM_ALLOWED_CHAT_IDS` 和 `TELEGRAM_ALLOWED_USER_IDS`。已启用 Testnet 执行的 core 也可使用同一开关。reconciler 可在 core 和 agent 离线、没有行情更新时投递。通知只发往原 Session 的 Telegram Topic。每次发送前检查原绑定、当前读取授权版本、原机器人、用户和聊天许可。
 
-通知涵盖新核实的逐笔成交、交易所报告的保证金取消、已核实的止盈或止损子单拒绝，以及需要人工核对的未知结果。撤单预检和独立核对都可以先发现保证金取消。两条路径按原下单尝试和订单去重，只产生一条异常通知。保护覆盖量和最终累计成交量在证据不足时仍为未知。重复核对和重启按同一事实去重。发送结果未知显示为 `response_lost`，系统不会自动补发。关闭投递期间新增的 Telegram 通知显示为 `cancelled`。启用投递后从新核实的事实开始。
+通知涵盖新核实的逐笔成交、交易所报告的保证金取消、已核实的止盈或止损子单拒绝，以及需要人工核对的未知结果。撤单预检、已发送撤单的独立核对和原组核对共用原下单 Attempt 与订单的异常通知键。独立核对确认保证金取消时，即使原组暂时查不到该腿，也会记录同一条异常通知。保护覆盖量和最终累计成交量在证据不足时仍为未知。重复核对和重启按同一事实去重。发送结果未知显示为 `response_lost`，系统不会自动补发。关闭投递期间新增的 Telegram 通知显示为 `cancelled`。启用投递后从新核实的事实开始。
 
 使用 `mise exec -- pnpm --silent hrafn session <session_ref>` 或 `GET /v1/sessions/<session_ref>` 查看 `execution_notifications`。`delivery` 为 `available` 表示 HTTP Session 的通知可在历史中读取。Telegram Session 显示 Outbox 投递状态。账户读取授权版本变更后，该版本的通知从 Session 历史中隐藏。
 
@@ -90,7 +92,7 @@ Telegram 投递默认关闭。需要投递时，在 Testnet reconciler 设置 `H
 
 父单、止盈和止损各有独立 cloid。系统用交易所明确回传的 cloid 或独立查询核实 OID 的归属。数组位置只能说明报告的排列顺序。组内同一个 OID 被两笔订单认领时，系统回滚本轮订单、成交和通知，转交人工核对。子单可先入库，之后即使当轮未再次查到子单，父单入库也会补上关联。
 
-Testnet 的限价保护子单触发后沿用原 OID 和 cloid。`orderStatus` 可返回 `triggered`、直接返回 `filled`，也可在转换后的限价单仍挂单时返回 `open`。只有核实原品种、方向、限价、数量和 `reduceOnly`，且 `orderType` 与已批准的止盈或止损角色一致时，系统才采信转换形态。该形态要求 `isTrigger=false`、`triggerPx="0"`、`triggerCondition="Triggered"`、`tif="Gtc"`、`isPositionTpsl=false`，且 `children` 为空。已核实的转换后 `open` 可用于 OID 预检阻断。原组核对若收到这种 CLOID 快照，仍按冲突处理，保留现有订单状态和成交事实。
+Testnet 的限价保护子单触发后沿用原 OID 和 cloid。`orderStatus` 可返回 `triggered`、转换后仍挂单的 `open`，或适配器识别的成交、取消和拒绝终态。只有核实原品种、方向、限价、数量和 `reduceOnly`，且 `orderType` 与已批准的止盈或止损角色一致时，系统才采信转换形态。该形态要求 `isTrigger=false`、`triggerPx="0"`、`triggerCondition="Triggered"`、`tif="Gtc"`、`isPositionTpsl=false`，且 `children` 为空。OID 预检用这些转换证据阻断原批准，取消或拒绝快照中的余量只作为原始证据保存。原组核对若收到转换后的 CLOID `open` 快照，仍按冲突处理，保留现有订单状态和成交事实。
 
 同一子单的触发形态必须有相同的 `timestamp`。旧形态 `isTrigger=true` 报告 `triggered` 时，其 `statusTimestamp` 不得晚于任何一条已采信的触发形态的状态时间。核对用触发形态的 `timestamp` 和全部旧形态 `triggered` 的状态时间中的最晚值作为成交时间下限，允许同毫秒成交。旧形态 `open` 的状态时间以触发形态的创建时间为上限。累计量大于零的旧形态 `open` 与触发形态冲突，即使两者时间相同。旧形态的原始 `timestamp` 必须不晚于触发形态的创建时间，并与已保存的原始创建时间一致。系统保留通过形态和时序检查的迟到快照，继续用最新的可采信快照显示订单状态。
 

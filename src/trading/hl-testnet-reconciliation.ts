@@ -520,7 +520,7 @@ function get_testnet_cancel_outcome(db: DatabaseSync, row: Row,
 }
 
 function apply_protected_cancel_observations(db: DatabaseSync, row: Row,
-  request: Extract<TestnetRequest, { operation_key: "cancel" }>, observations: Observation[], now: number) {
+  request: Extract<TestnetRequest, { operation_key: "cancel" }>, observations: Observation[], now: number, delivery: TestnetNoticeDelivery) {
   const { target } = request;
   const basis = target.protection;
   if (!basis || target.filled_quantity === undefined) throw new TestnetEvidenceConflict();
@@ -588,7 +588,11 @@ function apply_protected_cancel_observations(db: DatabaseSync, row: Row,
   if (latest_verified && (latest_verified.exchange_updated_at < basis.updated_at || has_unresolved_testnet_protection_type(snapshots)
     || snapshots.some(snapshot => snapshot.exchange_updated_at > latest_verified.exchange_updated_at
       || (terminal_order.has(snapshot.status) && snapshot.native_status !== latest_verified.native_status)))) verified = undefined;
-  // The placement's own reconciliation is the only writer of group Orders, Fills and trade notices.
+  // Independent confirmation shares the placement's notice key even if the group read misses this leg.
+  if (verified?.native_status === "marginCanceled") {
+    enqueue_testnet_notice_if_current(db, delivery, basis.attempt_ref, target.order_ref,
+      { kind: "account_anomaly", role: target.identity.role }, now);
+  }
   const state = verified ? get_testnet_cancel_outcome(db, row, verified, true) : "unknown";
   const status = verified?.status ?? "unknown";
   return { state, complete: state !== "unknown", evidence: { orders: [{ role: target.identity.role, oid: target.oid, status }] },
@@ -890,7 +894,7 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
   db.exec("SAVEPOINT testnet_evidence");
   try {
     if (progress.reason === "conflict") throw new TestnetEvidenceConflict();
-    result = protected_cancel ? apply_protected_cancel_observations(db, row, request, observations, now)
+    result = protected_cancel ? apply_protected_cancel_observations(db, row, request, observations, now, delivery)
       : apply_testnet_observations(db, row, request, order_statuses, claims, evidence, coverage,
         legacy_fill_evidence_gap || fill_evidence_truncated || saturated_millisecond, now, delivery);
     fill_evidence_truncated ||= result.pending_fills_truncated;

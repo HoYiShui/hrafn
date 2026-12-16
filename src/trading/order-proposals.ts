@@ -463,19 +463,18 @@ export function settle_unsent_testnet_cancel(db: DatabaseSync, item_ref: string,
 }
 
 type ApprovedProtectedCancel = Pick<TestnetAttemptScope, "session_ref" | "binding_ref"> & { order_ref: string; oid: string;
-  protection: ProtectedCancelBasis };
+  filled_quantity: string | null; protection: ProtectedCancelBasis };
 
 function settle_testnet_cancel_if_saved_blocker(db: DatabaseSync, item_ref: string, access: TestnetReadAccess, market: string,
   basis: ApprovedProtectedCancel, now: number) {
   const evidence = get_saved_protected_cancel_blocker(db, access, basis, market, basis.protection);
-  if (evidence) return settle_unsent_testnet_cancel(db, item_ref, basis, evidence.status, evidence.observation_ref,
-    evidence.status === "unknown" ? "target_already_triggered" : "target_already_terminal", now);
+  if (evidence) return settle_unsent_testnet_cancel(db, item_ref, basis, evidence.status, evidence.observation_ref, evidence.reason, now);
 }
 
 export function settle_testnet_cancels_if_saved_blocker(db: DatabaseSync, access: TestnetReadAccess, market: string,
   { attempt_ref, session_ref, binding_ref }: Pick<TestnetAttemptScope, "attempt_ref" | "session_ref" | "binding_ref">, now: number) {
   const pending = db.prepare(`SELECT i.id item_ref,o.id order_ref,o.exchange_order_id oid,
-    basis.value->'$.cancellation.protection' protection
+    basis.value->'$.cancellation.protection' protection,basis.value->>'$.cancellation.filled_quantity' filled_quantity
     FROM orders o JOIN proposal_items i ON i.intent_json->>'order_ref'=o.id
     JOIN proposal_views v ON v.id=i.approved_view_id AND v.proposal_id=i.proposal_id
     JOIN json_each(v.calculation_basis_json,'$.items') basis ON basis.value->>'item_ref'=i.id
@@ -489,9 +488,11 @@ export function settle_testnet_cancels_if_saved_blocker(db: DatabaseSync, access
   for (const row of pending) {
     if (typeof row.protection !== "string") continue;
     const protection = protected_cancel_basis.safeParse(JSON.parse(row.protection));
-    if (!protection.success) continue;
+    const filled_quantity = nonnegative_decimal.nullable().safeParse(row.filled_quantity);
+    if (!protection.success || !filled_quantity.success) continue;
     settle_testnet_cancel_if_saved_blocker(db, z.uuid().parse(row.item_ref), access, market, {
-      order_ref: z.uuid().parse(row.order_ref), session_ref, binding_ref, oid: z.string().parse(row.oid), protection: protection.data,
+      order_ref: z.uuid().parse(row.order_ref), session_ref, binding_ref, oid: z.string().parse(row.oid),
+      protection: protection.data, filled_quantity: filled_quantity.data,
     }, now);
   }
 }

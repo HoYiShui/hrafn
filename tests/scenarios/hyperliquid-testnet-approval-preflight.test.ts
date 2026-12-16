@@ -46,6 +46,9 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
   const margin_cancelled = new Set<number>();
   const child_types = new Map<string, string | null>();
   let lose_cancel_reply: "before_apply" | "after_apply" | undefined;
+  let lose_next_place_reply = false;
+  let lost_place: { cloid: string; at: number } | undefined;
+  let reject_lost_place = false;
   let reject_cancel = false;
   let late_parent_fill: string | undefined;
   let parent_terminal: "canceled" | "filled" | "marginCanceled" | undefined = initial_parent_terminal;
@@ -159,6 +162,12 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
         }
         const { orders: [parent, ...protections] } = z.object({ orders: z.array(z.object({ c: z.string() })).min(1) }).parse(query.action);
         assert.ok(parent);
+        if (lose_next_place_reply) {
+          lose_next_place_reply = false;
+          lost_place = { cloid: parent.c, at: Date.now() };
+          res.destroy();
+          return;
+        }
         cloid = parent.c;
         created_at = Date.now() - update_offset;
         for (const [index, child] of protections.entries()) children.set(child.c, oid + index + 1);
@@ -211,6 +220,11 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
           }
           if (child) return respond((child !== oid + 2 || !hide_stop) && (parent_terminal || observe_active_children || cancelled.has(child))
             ? status_response("1", 0, child, reconciled_triggers.get(child)) : { status: "unknownOid" });
+          if (lost_place && query.oid === lost_place.cloid) {
+            return respond(reject_lost_place ? { status: "order", order: { status: "rejected", statusTimestamp: lost_place.at,
+              order: { ...status_response("1", 0).order.order, oid: oid + 3, timestamp: lost_place.at, cloid: lost_place.cloid } } }
+              : { status: "unknownOid" });
+          }
           assert.equal(query.oid, cloid);
           await hold_status;
           return respond(hide_parent ? { status: "unknownOid" } : status_response(reconciled_remaining, reconciled_offset));
@@ -383,6 +397,8 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
     verified_fills_for_tests() { return db.prepare("SELECT exchange_fill_id,quantity,order_id FROM fills ORDER BY exchange_fill_id").all(); },
     include_children_for_tests() { include_children = true; },
     lose_cancel_reply_for_tests(when: typeof lose_cancel_reply = "after_apply") { lose_cancel_reply = when; },
+    lose_place_reply_for_tests() { lose_next_place_reply = true; },
+    reject_lost_place_for_tests() { reject_lost_place = true; },
     evidence_count_for_tests(source: string) { return db.prepare("SELECT count(*) n FROM context_records WHERE source=?").get(`hyperliquid:testnet:${source}`)?.n; },
     cancel_evidence_for_tests(ref: string, source = "cancel_preflight_status") {
       return db.prepare(`SELECT r.content_json->>'$.fact.exchange_order_id' oid,
@@ -1953,10 +1969,18 @@ for (const { status, withdraw } of [
     });
 }
 
-for (const shortfall of [false, true]) {
-  test(`Testnet v14 keeps the withdrawn parent quantity for ${shortfall ? "group shortfall" : "restart and reapproval"}`,
+for (const scenario of ["restart and reapproval", "group shortfall", "another order pending"]) {
+  test(`Testnet v14 keeps the withdrawn parent quantity for ${scenario}`,
     { timeout: 20_000 }, async t => {
-      const f = await create_preflight_fixture_for_tests(t, { first_protections: group, initial_remaining: "0.6" });
+      const f = await create_preflight_fixture_for_tests(t, { first_protections: group, initial_remaining: "0.6", max_total_usdc: "300" });
+      const shortfall = scenario === "group shortfall";
+      const other_pending = scenario === "another order pending";
+      if (other_pending) {
+        f.lose_place_reply_for_tests();
+        assert.equal((await f.approve(await f.place())).state, "approved");
+        await wait_for_for_tests(() => f.attempts()[1]?.status === "response_lost");
+      }
+      const writes_before = f.writes.length;
       const first = await f.cancel();
       const second = await f.cancel();
       const [first_ref] = z.tuple([z.uuid()]).parse(first.approve.args.item_refs);
@@ -1974,6 +1998,7 @@ for (const shortfall of [false, true]) {
       f.release_cancel_for_tests();
       await wait_for_for_tests(() => f.did_delay(second_ref) || f.job(second_ref)?.status === "cancelled");
       const saved = f.evidence_count_for_tests("cancel_preflight_status");
+      if (other_pending) assert.equal(f.attempts()[1]?.status, "response_lost");
       await f.stop();
       f.return_armed_cancel_status_for_tests();
       const shortfalls = () => f.notices().filter(notice => notice.kind === "protection_failed");
@@ -1991,8 +2016,13 @@ for (const shortfall of [false, true]) {
         await wait_for_for_tests(() => shortfalls().length === 1);
         assert.match(String(shortfalls()[0]?.text), /保护不足.*0\.5/u);
       } else {
-        await wait_for_for_tests(() => f.writes.length > 1 || f.job(second_ref)?.status === "cancelled");
-        assert.deepEqual({ saved, writes: f.writes.slice(1), job: f.job(second_ref)?.status }, { saved: 1, writes: [], job: "cancelled" });
+        if (other_pending) {
+          f.reject_lost_place_for_tests();
+          await wait_for_for_tests(() => f.attempts()[1]?.reconciliation_outcome === "failed");
+        }
+        await wait_for_for_tests(() => f.writes.length > writes_before || f.job(second_ref)?.status === "cancelled");
+        assert.deepEqual({ saved, writes: f.writes.slice(writes_before), job: f.job(second_ref)?.status },
+          { saved: 1, writes: [], job: "cancelled" });
         assert.match(String(f.item(second_ref)?.execution_json), /cancel_basis_changed/u);
         assert.equal(f.cancel_evidence_for_tests(second_ref)?.filled_quantity, "0.5");
         assert.equal(f.order()?.filled_quantity, "0.4");
@@ -2000,8 +2030,8 @@ for (const shortfall of [false, true]) {
       }
       assert.deepEqual(f.item(first_ref), withdrawn);
       assert.equal(f.nonce(), nonce);
-      assert.equal(f.attempts().length, 1);
-      assert.equal(f.writes.length, 1);
+      assert.equal(f.attempts().length, writes_before);
+      assert.equal(f.writes.length, writes_before);
       if (!shortfall) {
         f.set_reconciled_remaining("0.5", 1);
         f.hide_parent_for_tests(false);
@@ -2010,9 +2040,86 @@ for (const shortfall of [false, true]) {
         assert.match(fresh.text, /累计成交 0\.5/u);
         f.set_cancel_remaining("0.5", 1);
         assert.equal((await f.approve(fresh)).state, "approved");
-        await wait_for_for_tests(() => f.writes.length === 2);
-        assert.deepEqual(f.writes.slice(1), [{ type: "cancel", cancels: [{ a: 0, o: oid }] }]);
+        await wait_for_for_tests(() => f.writes.length === writes_before + 1);
+        assert.deepEqual(f.writes.slice(writes_before), [{ type: "cancel", cancels: [{ a: 0, o: oid }] }]);
       }
+      await f.stop(restarted);
+    });
+}
+
+test("Testnet v14 verifies every adapter terminal in a converted leg against newer original open", { timeout: 20_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { first_protections: group });
+  const child_oid = oid + 2;
+  f.end_parent_for_tests("filled");
+  await wait_for_for_tests(() => f.order(child_oid)?.status === "open");
+  const at = Number(f.order(child_oid)?.exchange_updated_at);
+  f.reconcile_open_child_for_tests(child_oid, 2);
+  await wait_for_for_tests(() => f.order(child_oid)?.exchange_updated_at === at + 2);
+  const original = f.order(child_oid);
+  const proposal = await f.propose(f.cancel_intent(child_oid));
+  const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
+  const nonce = f.nonce();
+  f.hold_cancel_for_tests();
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.preflights === 1);
+  for (const status of native_order_status.options) {
+    if (status === "open" || status === "triggered") continue;
+    const evidence = { status, time_offset: 1, remaining: status === "filled" ? "0" : "0.75" };
+    f.activate_before_cancel_for_tests(child_oid, { ...evidence, cloid: `0x${"0".repeat(32)}` });
+    assert.equal(f.run_cancel_preflight_for_tests(ref, { target_oid: child_oid, observed_at: Date.now() }), undefined, status);
+    f.activate_before_cancel_for_tests(child_oid, evidence);
+    assert.deepEqual(f.run_cancel_preflight_for_tests(ref, { target_oid: child_oid, observed_at: Date.now() }), { kind: "settled" }, status);
+  }
+  f.activate_before_cancel_for_tests(child_oid, { status: "scheduledCancel", time_offset: 1, remaining: "0.75" });
+  f.release_cancel_for_tests();
+  await wait_for_for_tests(() => f.job(ref)?.status === "cancelled");
+  assert.deepEqual(f.review_reasons_for_tests(), ["conflict"]);
+  assert.equal(f.cancel_evidence_for_tests(ref)?.native_status, "scheduledCancel");
+  assert.equal(f.cancel_evidence_for_tests(ref)?.filled_quantity, null);
+  assert.equal(f.cancel_evidence_for_tests(ref)?.remaining_quantity, "0.75");
+  assert.match(String(f.item(ref)?.execution_json), /target_already_terminal/u);
+  assert.equal((await f.post_order(f.cancel_intent(child_oid))).reason, "invalid_order_basis");
+  assert.deepEqual(f.order(child_oid), original);
+  assert.deepEqual(f.verified_fills_for_tests().map(row => row.order_id), [f.order()?.id]);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.nonce(), nonce);
+});
+
+for (const target_oid of [oid, oid + 2]) {
+  test(`Testnet v14 discards in-flight ${target_oid === oid ? "parent progress" : "converted terminal"} after read revocation`,
+    { timeout: 20_000 }, async t => {
+      const f = await create_preflight_fixture_for_tests(t, { first_protections: group, initial_remaining: "0.6" });
+      if (target_oid !== oid) {
+        f.end_parent_for_tests("filled");
+        await wait_for_for_tests(() => f.order(target_oid)?.status === "open");
+      }
+      const first = await f.propose(f.cancel_intent(target_oid));
+      const second = await f.propose(f.cancel_intent(target_oid));
+      const [first_ref] = z.tuple([z.uuid()]).parse(first.approve.args.item_refs);
+      const [second_ref] = z.tuple([z.uuid()]).parse(second.approve.args.item_refs);
+      const nonce = f.nonce();
+      f.hold_cancel_for_tests();
+      assert.equal((await f.approve(first)).state, "approved");
+      await wait_for_for_tests(() => f.preflights === 1);
+      assert.equal((await f.approve(second)).state, "approved");
+      assert.equal((await f.reject_for_tests(first)).state, "rejected");
+      const withdrawn = f.item(first_ref);
+      assert.equal((await f.revoke_read_for_tests()).revision, 2);
+      f.activate_before_cancel_for_tests(target_oid, target_oid === oid ? { original: true, status: "open", time_offset: 1, remaining: "0.5" }
+        : { status: "marginCanceled", time_offset: 1, remaining: "0.75" });
+      assert.equal(f.run_cancel_preflight_for_tests(first_ref, { target_oid, observed_at: Date.now() }), undefined);
+      f.release_cancel_for_tests();
+      await wait_for_for_tests(() => f.preflight_replies === 1);
+      await f.stop();
+      const restarted = await f.start();
+      assert.equal(f.evidence_count_for_tests("cancel_preflight_status"), 0);
+      assert.deepEqual(f.anomaly_keys_for_tests(), []);
+      assert.deepEqual(f.item(first_ref), withdrawn);
+      assert.equal(f.job(second_ref)?.status, "queued");
+      assert.equal(f.get_next_for_tests(Date.now() + 3000), undefined);
+      assert.equal(f.writes.length, 1);
+      assert.equal(f.attempts().length, 1);
+      assert.equal(f.nonce(), nonce);
       await f.stop(restarted);
     });
 }
