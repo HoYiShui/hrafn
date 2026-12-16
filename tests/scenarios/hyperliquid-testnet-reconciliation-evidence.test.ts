@@ -1966,8 +1966,13 @@ for (const recovery of ["saturated page", "missing page", "legacy progress"] as 
 for (const { old_gap, new_gap } of [{ old_gap: true, new_gap: 20 }, { old_gap: true, new_gap: 26 },
   { old_gap: true, new_gap: null }, { old_gap: false, new_gap: null }]) {
   test(`Testnet rescan intersects current coverage with the first saturation (${old_gap}, ${new_gap})`, async t => {
-    const f = await create_fixture_for_tests(t, { grouped: "both" });
+    t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+    // The fixture backdates its clock by 100 ms. This horizon takes 101 pages after the first full page at a +20 ms gap.
+    const through_offset_ms = 6783;
+    const f = await create_fixture_for_tests(t, { grouped: "both", age_ms: through_offset_ms - 100 });
     const at = f.sent_at;
+    const through = at + through_offset_ms;
+    const initial_range = { start: at - 2000, end: through };
     const parent_fill = f.fill_for_tests(at + 10, "1");
     const child_fill = (offset: number) => ({ ...f.fill_for_tests(at + offset, "0.1", "120", offset), oid: 43, side: "A" });
     const booked = child_fill(15);
@@ -1978,16 +1983,43 @@ for (const { old_gap, new_gap } of [{ old_gap: true, new_gap: 20 }, { old_gap: t
     const old_statuses = [f.order_for_tests("filled", "0", at + 10),
       f.order_for_tests("open", "1", at + 14, { identity: f.take_profit, oid: 43 }),
       f.order_for_tests("open", "1", at + 14, { identity: f.stop, oid: 44 })];
-    const progress = () => f.db.prepare(`SELECT error_json->>'$.history.start_ms' start, error_json->>'$.history.end_ms' end,
-      error_json->>'$.first_saturated_ms' first FROM jobs WHERE kind='reconcile_order'`).get();
+    const progress_shape = z.union([
+      z.object({ start: z.int(), end: z.int(), through: z.int(), first: z.int().nullable() }),
+      z.object({ start: z.null(), end: z.null(), through: z.null(), first: z.int().nullable() }),
+    ]);
+    const progress = () => progress_shape.parse(f.db.prepare(`SELECT error_json->>'$.history.start_ms' start,
+      error_json->>'$.history.end_ms' end, error_json->>'$.history.through_ms' through,
+      error_json->>'$.first_saturated_ms' first FROM jobs WHERE kind='reconcile_order'`).get());
     const ledger = () => f.db.prepare("SELECT executed_at FROM fills ORDER BY executed_at").all().map(row => row.executed_at);
     const in_range = (start: number, end: number, time: number) => start <= time && time <= end;
-    f.place.run(old_statuses, old_gap ? old_page : [parent_fill, booked]);
-    for (let i = 0; i < 90 && progress()?.start !== null; i++) {
-      const { start, end } = z.object({ start: z.number(), end: z.number() }).parse(progress());
-      f.place.run([], in_range(start, end, at + 30) ? old_page : [parent_fill, booked].filter(fill => in_range(start, end, fill.time)));
+
+    function get_advanced_cursor_for_tests({ start, end }: typeof initial_range, saturated: boolean) {
+      const next = progress();
+      if (saturated && start < end) {
+        assert.ok(next.start !== null, "a full range must be narrowed");
+        assert.equal(next.start, start);
+        assert.ok(next.end < end, "a full range must shrink");
+      } else if (end < through) {
+        assert.equal(next.start, end + 1);
+      } else {
+        assert.equal(next.start, null);
+      }
+      if (next.start !== null) {
+        assert.equal(next.through, through);
+        assert.ok(initial_range.start <= next.start && next.start <= next.end && next.end <= through);
+      }
+      return next;
     }
-    assert.deepEqual({ ...progress() }, { start: null, end: null, first: old_gap ? at + 30 : null });
+
+    f.place.run(old_statuses, old_gap ? old_page : [parent_fill, booked]);
+    let cursor = get_advanced_cursor_for_tests(initial_range, old_gap);
+    while (cursor.start !== null) {
+      const { start, end } = cursor;
+      const saturated = in_range(start, end, at + 30);
+      f.place.run([], saturated ? old_page : [parent_fill, booked].filter(fill => in_range(start, end, fill.time)));
+      cursor = get_advanced_cursor_for_tests(cursor, saturated);
+    }
+    assert.deepEqual(cursor, { start: null, end: null, through: null, first: old_gap ? at + 30 : null });
     assert.deepEqual(ledger(), [parent_fill.time, booked.time]);
     assert.equal(f.place.job(), "queued");
     await f.restart_for_tests();
@@ -1997,14 +2029,15 @@ for (const { old_gap, new_gap } of [{ old_gap: true, new_gap: 20 }, { old_gap: t
     const first = f.place.run([], full_page);
     assert.deepEqual({ ledger: ledger(), notices: f.place.notices_for_tests(), complete: first.history_complete },
       { ledger: [parent_fill.time, booked.time], notices: ["fill", "fill"], complete: false });
-    const bisected = progress();
+    const bisected = get_advanced_cursor_for_tests(initial_range, true);
     await f.restart_for_tests();
     assert.deepEqual(f.place.run([], null), first);
     assert.deepEqual(progress(), bisected);
     assert.deepEqual(ledger(), [parent_fill.time, booked.time]);
 
-    for (let i = 0; i < 90 && progress()?.start !== null; i++) {
-      const { start, end } = z.object({ start: z.number(), end: z.number() }).parse(progress());
+    cursor = bisected;
+    while (cursor.start !== null) {
+      const { start, end } = cursor;
       const saturated = new_gap !== null && in_range(start, end, at + new_gap);
       const summary = f.place.run([], saturated ? crowd(new_gap) : later.filter(fill => in_range(start, end, fill.time)));
       // An empty narrow page can establish coverage for the candidate seen in the previous full page.
@@ -2014,9 +2047,9 @@ for (const { old_gap, new_gap } of [{ old_gap: true, new_gap: 20 }, { old_gap: t
       assert.deepEqual(ledger(), expected);
       assert.deepEqual(f.place.notices_for_tests(), expected.map(() => "fill"));
       assert.equal(summary.history_complete, false);
+      cursor = get_advanced_cursor_for_tests(cursor, saturated);
     }
-    assert.equal(progress()?.start, null);
-    assert.equal(progress()?.first, new_gap !== null ? at + new_gap : old_gap ? at + 30 : null);
+    assert.deepEqual(cursor, { start: null, end: null, through: null, first: new_gap !== null ? at + new_gap : old_gap ? at + 30 : null });
     const saved = ledger();
     await f.restart_for_tests();
     assert.equal(f.place.run([], [parent_fill, booked, early, ...later]).history_complete, false);
