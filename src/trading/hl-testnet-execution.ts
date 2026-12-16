@@ -12,13 +12,13 @@ import { build_testnet_basis, testnet_grant, testnet_job, type TestnetGrant } fr
 import { define_operation } from "../store/db-operation.js";
 import { build_testnet_protections, TestnetDecimal, get_testnet_read_revision, is_testnet_grant_active } from "./hl-testnet-grant.js";
 import { enqueue_testnet_notice_if_current } from "./hl-testnet-notices.js";
-import { get_previous_testnet_cancel, get_protected_cancel_target, is_protected_cancel_conversion, is_protected_cancel_order,
-  record_protected_cancel_preflight_trigger_if_verified, testnet_target_status as order_status,
+import { get_previous_testnet_cancel, get_protected_cancel_target, is_protected_cancel_order,
+  record_protected_cancel_preflight_blocker_if_verified, testnet_target_status as order_status,
   testnet_terminal_status as terminal_order_status } from "./hl-testnet-protected-cancel.js";
 import { protected_cancel_basis, record_testnet_evidence, require_testnet_update, testnet_cancel_target, testnet_fill_evidence_version,
   testnet_order_identity, testnet_request, testnet_scope, type ProtectedCancelBasis } from "./hl-testnet-records.js";
-import { cancel_order_job, get_approved_testnet_item, settle_testnet_approval_if_legacy, settle_testnet_cancel_approval_if_saved_trigger,
-  settle_testnet_cancels_if_saved_trigger, settle_unsent_testnet_cancel } from "./order-proposals.js";
+import { cancel_order_job, get_approved_testnet_item, settle_testnet_approval_if_legacy, settle_testnet_cancel_approval_if_saved_blocker,
+  settle_testnet_cancels_if_saved_blocker, settle_unsent_testnet_cancel } from "./order-proposals.js";
 
 const dispatch = z.object({ grant: testnet_grant, item_ref: z.uuid(), facts: testnet_snapshot,
   cancel: observation_envelope.optional(), notify_telegram: z.boolean().optional() });
@@ -57,7 +57,8 @@ function get_testnet_cancel_target(db: DatabaseSync, grant: TestnetGrant, scope:
 
 type CancelTarget = NonNullable<ReturnType<typeof get_testnet_cancel_target>>;
 
-function get_approved_testnet_cancel_basis(db: DatabaseSync, item_ref: string, grant: TestnetGrant) {
+function get_testnet_cancel_approval_basis(db: DatabaseSync, item_ref: string, grant: TestnetGrant, observed_at?: number) {
+  // An in-flight read can outlive the approval that selected its target. Its sealed basis still identifies that read.
   const row = z.object({ order_ref: z.uuid(), session_ref: z.uuid(), binding_ref: z.uuid(),
     oid: z.string(), price: positive_decimal, quantity: positive_decimal, filled_quantity: nonnegative_decimal.nullable(),
     failed_attempt_ref: z.uuid().nullable(),
@@ -66,14 +67,19 @@ function get_approved_testnet_cancel_basis(db: DatabaseSync, item_ref: string, g
       basis.value->>'$.cancellation.exchange_order_id' oid,basis.value->>'$.cancellation.price' price,
       basis.value->>'$.cancellation.quantity' quantity,basis.value->>'$.cancellation.filled_quantity' filled_quantity,
       basis.value->>'$.cancellation.failed_attempt_ref' failed_attempt_ref,basis.value->'$.cancellation.protection' protection
-    FROM proposal_items i JOIN proposal_views v ON v.id=i.approved_view_id
+    FROM proposal_items i JOIN proposal_views v ON v.id=i.approved_view_id AND v.proposal_id=i.proposal_id
     JOIN account_bindings b ON b.id=i.intent_json->>'binding_ref' AND b.account_id=i.account_id AND b.session_id=i.session_id
       AND b.status='active' AND b.closed_at IS NULL
     JOIN json_each(v.calculation_basis_json,'$.items') basis ON basis.value->>'item_ref'=i.id
-    WHERE i.id=? AND i.account_id=? AND i.kind='order' AND i.status='approved' AND i.superseded_by_view_id IS NULL
+    WHERE i.id=? AND i.account_id=? AND i.kind='order' AND (
+      (? IS NULL AND i.status='approved' AND i.superseded_by_view_id IS NULL) OR EXISTS (
+        SELECT 1 FROM jobs j WHERE j.item_id=i.id AND j.kind='submit_order' AND j.dedupe_key='submit_order:'||i.id
+          AND j.payload_json=? AND j.attempts=0 AND j.created_at<=? AND (
+            (j.status='queued' AND i.status='approved' AND i.superseded_by_view_id IS NULL) OR
+            (j.status='cancelled' AND i.status IN ('rejected','deferred','superseded','failed')))))
       AND i.intent_json->>'action'='cancel' AND basis.value->>'$.cancellation.exchange_namespace'='perp'
       AND basis.value->>'$.testnet.fingerprint'=? AND NOT EXISTS (SELECT 1 FROM order_attempts a WHERE a.item_id=i.id)`)
-    .get(item_ref, grant.account_ref, build_testnet_basis(grant).fingerprint));
+    .get(item_ref, grant.account_ref, observed_at ?? null, testnet_job, observed_at ?? null, build_testnet_basis(grant).fingerprint));
   return row.success ? row.data : undefined;
 }
 
@@ -91,15 +97,11 @@ function get_testnet_cancel_observation(scope: z.output<typeof testnet_scope>, m
 
 type CancelObservation = NonNullable<ReturnType<typeof get_testnet_cancel_observation>>;
 
-function is_current_testnet_cancel_observation(db: DatabaseSync, target: CancelTarget, { order, observed_at }: CancelObservation,
-  terminal_basis: ProtectedCancelBasis | undefined) {
+function is_current_testnet_cancel_observation(db: DatabaseSync, target: CancelTarget, { order, observed_at }: CancelObservation) {
   const { fact, details } = order;
   const expected = target.identity;
-  const triggered = fact.native_status === "triggered" || details.protection_order?.kind === "triggered";
   const matches = target.protection
-    ? triggered
-      ? is_protected_cancel_conversion(order, target.oid, terminal_basis ?? target.protection)
-      : is_protected_cancel_order(order, expected, target.oid, target.created_at, { allow_missing_type: terminal_basis !== undefined })
+    ? is_protected_cancel_order(order, expected, target.oid, target.created_at)
     : fact.exchange_order_id === target.oid && fact.client_order_id === expected.cloid && fact.price === expected.price
       && fact.quantity === expected.quantity && fact.side === expected.side && details.reduce_only === expected.reduce_only
       && details.is_trigger === !!expected.trigger_price && (!expected.trigger_price || details.trigger_price === expected.trigger_price)
@@ -159,9 +161,9 @@ function settle_testnet_cancel_if_saved_target_changed(db: DatabaseSync, item_re
       }
     }
   }
-  const basis = get_approved_testnet_cancel_basis(db, item_ref, grant);
+  const basis = get_testnet_cancel_approval_basis(db, item_ref, grant);
   if (basis?.protection) {
-    const triggered = settle_testnet_cancel_approval_if_saved_trigger(db, item_ref, grant, grant.market, basis, now);
+    const triggered = settle_testnet_cancel_approval_if_saved_blocker(db, item_ref, grant, grant.market, basis, now);
     if (triggered) return triggered;
     const duplicate = settle_testnet_cancel_if_already_sent(db, item_ref, grant.account_ref, basis, now);
     if (duplicate) return duplicate;
@@ -224,18 +226,13 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
   const exchange_scope = testnet_scope.parse({ account_id: grant.account_ref, external_account_id: grant.account_address,
     exchange: "hyperliquid", network: "testnet" });
   const observation = get_testnet_cancel_observation(exchange_scope, grant.market, cancel, now);
-  // Preserve a verified trigger before any dispatch checks can defer the approved cancel.
-  if (observation?.order.fact.native_status === "triggered"
-    && get_testnet_read_revision(db, grant.account_ref, grant.account_address) === grant.read_revision) {
-    const basis = get_approved_testnet_cancel_basis(db, item_ref, grant);
-    if (basis?.protection) {
-      const observation_ref = record_protected_cancel_preflight_trigger_if_verified(db, grant, basis, grant.market,
-        basis.protection, observation, now, { read_revision: grant.read_revision, telegram: notify_telegram === true });
-      if (observation_ref) {
-        const settled = settle_unsent_testnet_cancel(db, item_ref, basis, "unknown", observation_ref, "target_already_triggered", now);
-        settle_testnet_cancels_if_saved_trigger(db, grant, grant.market, { ...basis, attempt_ref: basis.protection.attempt_ref }, now);
-        return settled;
-      }
+  // Persist read evidence independently of dispatch eligibility. Only still-approved items can be settled.
+  if (observation && get_testnet_read_revision(db, grant.account_ref, grant.account_address) === grant.read_revision) {
+    const basis = get_testnet_cancel_approval_basis(db, item_ref, grant, observation.observed_at);
+    if (basis?.protection && record_protected_cancel_preflight_blocker_if_verified(db, grant, basis, grant.market,
+      basis.protection, observation, now, { read_revision: grant.read_revision, telegram: notify_telegram === true })) {
+      settle_testnet_cancels_if_saved_blocker(db, grant, grant.market, { ...basis, attempt_ref: basis.protection.attempt_ref }, now);
+      return { kind: "settled" } as const;
     }
   }
   if (facts.scope.account_id !== grant.account_ref || facts.scope.external_account_id !== grant.account_address
@@ -243,8 +240,8 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
   const account = { kind: "direct", scope: testnet_scope.parse(facts.scope), signer_address: grant.signer_address } satisfies ExecutionAccount;
   const terminal_status = terminal_order_status.safeParse(observation?.order.fact.status);
   if (grant.allow_cancel && is_testnet_grant_active(db, grant, now)) {
-    const approved_cancel = get_approved_testnet_cancel_basis(db, item_ref, grant);
-    const settled = approved_cancel && settle_testnet_cancel_approval_if_saved_trigger(db, item_ref, grant, grant.market, approved_cancel, now);
+    const approved_cancel = get_testnet_cancel_approval_basis(db, item_ref, grant);
+    const settled = approved_cancel && settle_testnet_cancel_approval_if_saved_blocker(db, item_ref, grant, grant.market, approved_cancel, now);
     if (settled) return settled;
   }
   const approval = get_approved_testnet_item(db, item_ref, grant, now, { allow_terminal_cancel_target: terminal_status.success });
@@ -274,21 +271,17 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
   if (intent.action === "cancel") {
     const scope = { ...intent, session_ref: approval.session_ref };
     const approved_basis = basis.cancellation;
-    const terminal_basis = terminal_status.success && typeof approved_basis === "object" ? approved_basis?.protection : undefined;
-    target = get_testnet_cancel_target(db, grant, scope, now, terminal_basis);
-    if (!observation || !target || !is_current_testnet_cancel_observation(db, target, observation, terminal_basis)) return;
+    target = get_testnet_cancel_target(db, grant, scope, now);
+    if (!observation || !target || !is_current_testnet_cancel_observation(db, target, observation)) return;
     const { fact } = observation.order;
     if (terminal_status.success) {
+      if (target.protection) return;
       const observation_ref = record_testnet_cancel_target_observation(db, scope, target, observation, now);
-      if (!target.protection && fact.native_status === "marginCanceled") {
+      if (fact.native_status === "marginCanceled") {
         enqueue_testnet_notice_if_current(db, { read_revision: grant.read_revision, telegram: notify_telegram === true },
           target.attempt_ref, scope.order_ref, { kind: "account_anomaly", role: target.identity.role }, now);
       }
-      const settled = settle_unsent_testnet_cancel(db, item_ref, scope, terminal_status.data, observation_ref, "target_already_terminal", now);
-      if (target.protection && observation.order.details.protection_order?.kind === "triggered") {
-        settle_testnet_cancels_if_saved_trigger(db, grant, grant.market, { ...scope, attempt_ref: target.attempt_ref }, now);
-      }
-      return settled;
+      return settle_unsent_testnet_cancel(db, item_ref, scope, terminal_status.data, observation_ref, "target_already_terminal", now);
     }
     if ((fact.status !== "open" && fact.status !== "partially_filled") || fact.filled_quantity === null) return;
     if (!approved_basis || typeof approved_basis === "string" || approved_basis.filled_quantity === undefined) return;

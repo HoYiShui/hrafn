@@ -11,7 +11,7 @@ import { decimal } from "../contracts/facts.js";
 import { parse_timestamp_ms } from "../contracts/parsers.js";
 import { get_text_barrier } from "../runtime/session-text.js";
 import { is_testnet_grant_active, is_testnet_intent_allowed, TestnetDecimal } from "./hl-testnet-grant.js";
-import { get_previous_testnet_cancel, get_protected_cancel_target, get_protected_cancel_warning, get_saved_protected_cancel_trigger,
+import { get_previous_testnet_cancel, get_protected_cancel_target, get_protected_cancel_warning, get_saved_protected_cancel_blocker,
   protected_parent_cancel_warning, testnet_target_status } from "./hl-testnet-protected-cancel.js";
 import { protected_cancel_basis, require_testnet_update, type ProtectedCancelBasis, type TestnetAttemptScope } from "./hl-testnet-records.js";
 import { has_demo_account } from "./bindings.js";
@@ -465,21 +465,21 @@ export function settle_unsent_testnet_cancel(db: DatabaseSync, item_ref: string,
 type ApprovedProtectedCancel = Pick<TestnetAttemptScope, "session_ref" | "binding_ref"> & { order_ref: string; oid: string;
   protection: ProtectedCancelBasis };
 
-function settle_testnet_cancel_if_saved_trigger(db: DatabaseSync, item_ref: string, access: TestnetReadAccess, market: string,
+function settle_testnet_cancel_if_saved_blocker(db: DatabaseSync, item_ref: string, access: TestnetReadAccess, market: string,
   basis: ApprovedProtectedCancel, now: number) {
-  const trigger = get_saved_protected_cancel_trigger(db, access, basis, market, basis.protection);
-  if (trigger) return settle_unsent_testnet_cancel(db, item_ref, basis, trigger.status, trigger.observation_ref,
-    trigger.status === "filled" ? "target_already_terminal" : "target_already_triggered", now);
+  const evidence = get_saved_protected_cancel_blocker(db, access, basis, market, basis.protection);
+  if (evidence) return settle_unsent_testnet_cancel(db, item_ref, basis, evidence.status, evidence.observation_ref,
+    evidence.status === "unknown" ? "target_already_triggered" : "target_already_terminal", now);
 }
 
-export function settle_testnet_cancels_if_saved_trigger(db: DatabaseSync, access: TestnetReadAccess, market: string,
+export function settle_testnet_cancels_if_saved_blocker(db: DatabaseSync, access: TestnetReadAccess, market: string,
   { attempt_ref, session_ref, binding_ref }: Pick<TestnetAttemptScope, "attempt_ref" | "session_ref" | "binding_ref">, now: number) {
   const pending = db.prepare(`SELECT i.id item_ref,o.id order_ref,o.exchange_order_id oid,
     basis.value->'$.cancellation.protection' protection
     FROM orders o JOIN proposal_items i ON i.intent_json->>'order_ref'=o.id
     JOIN proposal_views v ON v.id=i.approved_view_id AND v.proposal_id=i.proposal_id
     JOIN json_each(v.calculation_basis_json,'$.items') basis ON basis.value->>'item_ref'=i.id
-    WHERE o.attempt_id=? AND o.account_id=? AND o.origin_session_id=? AND o.native_relationship_json->>'role' IN ('take_profit','stop_loss')
+    WHERE o.attempt_id=? AND o.account_id=? AND o.origin_session_id=?
       AND i.account_id=o.account_id AND i.session_id=o.origin_session_id AND i.intent_json->>'binding_ref'=?
       AND i.kind='order' AND i.status='approved' AND i.superseded_by_view_id IS NULL AND i.intent_json->>'action'='cancel'
       AND basis.value->>'$.cancellation.exchange_namespace'='perp'
@@ -490,18 +490,18 @@ export function settle_testnet_cancels_if_saved_trigger(db: DatabaseSync, access
     if (typeof row.protection !== "string") continue;
     const protection = protected_cancel_basis.safeParse(JSON.parse(row.protection));
     if (!protection.success) continue;
-    settle_testnet_cancel_if_saved_trigger(db, z.uuid().parse(row.item_ref), access, market, {
+    settle_testnet_cancel_if_saved_blocker(db, z.uuid().parse(row.item_ref), access, market, {
       order_ref: z.uuid().parse(row.order_ref), session_ref, binding_ref, oid: z.string().parse(row.oid), protection: protection.data,
     }, now);
   }
 }
 
-export function settle_testnet_cancel_approval_if_saved_trigger(db: DatabaseSync, item_ref: string, access: TestnetReadAccess, market: string,
+export function settle_testnet_cancel_approval_if_saved_blocker(db: DatabaseSync, item_ref: string, access: TestnetReadAccess, market: string,
   basis: Omit<ApprovedProtectedCancel, "protection"> & { protection?: ProtectedCancelBasis | undefined }, now: number) {
   const { protection } = basis;
   if (!protection) return;
-  const settled = settle_testnet_cancel_if_saved_trigger(db, item_ref, access, market, { ...basis, protection }, now);
-  if (settled) settle_testnet_cancels_if_saved_trigger(db, access, market, { ...basis, attempt_ref: protection.attempt_ref }, now);
+  const settled = settle_testnet_cancel_if_saved_blocker(db, item_ref, access, market, { ...basis, protection }, now);
+  if (settled) settle_testnet_cancels_if_saved_blocker(db, access, market, { ...basis, attempt_ref: protection.attempt_ref }, now);
   return settled;
 }
 

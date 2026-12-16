@@ -8,7 +8,7 @@ import { Finance } from "../adapters/exchanges/wire.js";
 import { testnet_read_access, testnet_job, type TestnetReadAccess } from "../contracts/hl-testnet.js";
 import { define_operation } from "../store/db-operation.js";
 import { get_testnet_read_revision } from "./hl-testnet-grant.js";
-import { enqueue_testnet_notice_if_current, type TestnetNoticeDelivery } from "./hl-testnet-notices.js";
+import { enqueue_testnet_notice_if_current, record_testnet_manual_review_if_new, type TestnetNoticeDelivery } from "./hl-testnet-notices.js";
 import { build_testnet_order_snapshot, get_testnet_fill_history_bounds, get_testnet_saved_fill_bounds,
   has_unresolved_testnet_protection_type, is_testnet_protection_type_supplement, list_testnet_order_snapshots_by_oid,
   type OrderSnapshot, type RestOrderStatus, type SnapshotCumulativeConflict } from "./hl-testnet-order-evidence.js";
@@ -16,7 +16,7 @@ import { has_testnet_protected_cancel_receipt, is_compatible_testnet_protection_
   is_protected_cancel_order, is_untyped_testnet_protection_conversion } from "./hl-testnet-protected-cancel.js";
 import { record_testnet_evidence, require_testnet_update, testnet_fill_evidence_version, testnet_request, type TestnetAttemptScope,
   type TestnetOrderIdentity, type TestnetRequest } from "./hl-testnet-records.js";
-import { settle_testnet_cancels_if_saved_trigger } from "./order-proposals.js";
+import { settle_testnet_cancels_if_saved_blocker } from "./order-proposals.js";
 
 const row_schema = z.object({ attempt_ref: z.uuid(), account_ref: z.uuid(), session_ref: z.uuid(), binding_ref: z.uuid(),
   item_ref: z.uuid(), job_ref: z.uuid(), request_json: z.string(), sent_at: z.int(), revision: z.int(), attempts: z.int(),
@@ -921,13 +921,7 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
   const review = conflict || has_fill_evidence_gap || (result.state === "unknown" && row.attempts >= 2);
   if (review) {
     const reason = conflict ? "conflict" : "insufficient_evidence";
-    const recorded_review = db.prepare(`SELECT 1 FROM context_records WHERE account_id=? AND session_id=?
-      AND source='hyperliquid:testnet:manual_review' AND scope_json->>'attempt_ref'=? AND content_json->>'reason'=?`)
-      .get(row.account_ref, row.session_ref, row.attempt_ref, reason);
-    if (!recorded_review) record_testnet_evidence(db, row, "observation", "manual_review", { reason }, now);
-    if (row.manual_review_requested_at === null) {
-      enqueue_testnet_notice_if_current(db, delivery, row.attempt_ref, reason, { kind: "manual_review", reason }, now);
-    }
+    record_testnet_manual_review_if_new(db, row, delivery, { reason }, now);
   }
   if (result.state === "unknown") {
     require_testnet_update(db.prepare(`UPDATE order_attempts SET status=CASE WHEN status='running' THEN 'response_lost' ELSE status END,
@@ -947,7 +941,7 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
       revision=revision+1 WHERE id=? AND revision=?`).run(review ? now : null, row.attempt_ref, row.revision));
   }
   if (!conflict && request.operation_key === "place" && request.orders.length > 1) {
-    settle_testnet_cancels_if_saved_trigger(db, args.access, request.market, row, now);
+    settle_testnet_cancels_if_saved_blocker(db, args.access, request.market, row, now);
   }
   const done = result.complete && !has_fill_evidence_gap;
   const summary = JSON.stringify({ attempt_ref: row.attempt_ref, network: "TESTNET", state: conflict ? "conflict" : result.state,

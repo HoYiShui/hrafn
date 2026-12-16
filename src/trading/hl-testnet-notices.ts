@@ -4,7 +4,7 @@ import { z } from "zod";
 import { telegram_target } from "../adapters/telegram/protocol.js";
 import { testnet_job, type TestnetReadAccess } from "../contracts/hl-testnet.js";
 import { get_testnet_read_revision } from "./hl-testnet-grant.js";
-import type { TestnetOrderIdentity } from "./hl-testnet-records.js";
+import { record_testnet_evidence, type TestnetAttemptScope, type TestnetOrderIdentity } from "./hl-testnet-records.js";
 
 export const testnet_notice_prefix = "testnet:notice:";
 export const testnet_notice_content = z.object({ text: z.string().min(1).max(512), attempt_ref: z.uuid(),
@@ -68,6 +68,18 @@ export function enqueue_testnet_notice_if_current(db: DatabaseSync, delivery: Te
     ON CONFLICT(dedupe_key) DO NOTHING`).run(randomUUID(), z.uuid().parse(route.scope_ref),
       `${key_prefix}${notice.kind}:${evidence_key}`, route.route_json,
       JSON.stringify(content), status, now, now, status === "queued" ? null : now, http ? '{"kind":"api_available"}' : null);
+}
+
+export function record_testnet_manual_review_if_new(db: DatabaseSync, scope: TestnetAttemptScope, delivery: TestnetNoticeDelivery,
+  evidence: { reason: Extract<Notice, { kind: "manual_review" }>["reason"]; observation_ref?: string }, now: number) {
+  const { account_ref, session_ref, attempt_ref } = scope;
+  const reasons = db.prepare(`SELECT content_json->>'reason' reason FROM context_records WHERE account_id=? AND session_id=?
+    AND source='hyperliquid:testnet:manual_review' AND scope_json->>'attempt_ref'=?`).all(account_ref, session_ref, attempt_ref);
+  if (reasons.some(row => row.reason === evidence.reason)) return;
+  record_testnet_evidence(db, scope, "observation", "manual_review", evidence, now);
+  if (reasons.length === 0 && db.prepare(`SELECT 1 FROM order_attempts WHERE id=? AND manual_review_requested_at IS NULL`).get(attempt_ref)) {
+    enqueue_testnet_notice_if_current(db, delivery, attempt_ref, evidence.reason, { kind: "manual_review", reason: evidence.reason }, now);
+  }
 }
 
 export function is_testnet_notice_current(db: DatabaseSync, claim: {
