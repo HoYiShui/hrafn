@@ -2,13 +2,14 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { nonnegative_decimal, positive_decimal } from "../adapters/exchanges/hyperliquid/native.js";
-import { native_order_status, type OrderObservation } from "../adapters/exchanges/hyperliquid/observations.js";
+import { native_order_status } from "../adapters/exchanges/hyperliquid/observations.js";
 import { native_id, order_lookup } from "../adapters/exchanges/hyperliquid/scope.js";
 import { testnet_job, type TestnetReadAccess } from "../contracts/hl-testnet.js";
 import { TestnetDecimal } from "./hl-testnet-grant.js";
 import { enqueue_testnet_notice_if_current, record_testnet_manual_review_if_new, type TestnetNoticeDelivery } from "./hl-testnet-notices.js";
-import { get_testnet_saved_fill_bounds, has_unresolved_testnet_protection_type, list_testnet_order_snapshots_by_oid,
-  type OrderSnapshot } from "./hl-testnet-order-evidence.js";
+import { build_testnet_order_snapshot, get_testnet_order_timeline, get_testnet_protection_order_shape, get_testnet_saved_fill_bounds,
+  has_unresolved_testnet_protection_type, is_testnet_order_identity, list_testnet_order_snapshots_by_oid,
+  type OrderSnapshot, type RestOrderStatus, type TestnetOrderEvidence } from "./hl-testnet-order-evidence.js";
 import { protected_cancel_basis, protected_parent_anchor, record_testnet_evidence, testnet_order_identity, testnet_request,
   type ProtectedCancelBasis, type TestnetAttemptScope, type TestnetOrderIdentity, type TestnetRequest } from "./hl-testnet-records.js";
 
@@ -66,65 +67,16 @@ export function has_testnet_protected_cancel_receipt(db: DatabaseSync, placement
   });
 }
 
-type RestOrder = Extract<OrderObservation, { source: "rest_order_status" }>;
-type CancelOrderFact = Pick<RestOrder["fact"], "exchange_order_id" | "client_order_id" | "price" | "quantity" | "side"
-  | "filled_quantity" | "status" | "native_status"> & { created_at_ms: number; exchange_updated_at: number };
-
-type CancelOrderDetails = Omit<RestOrder["details"], "protection_order"> & {
-  protection_order?: { kind: "original" | "triggered" | "triggered_missing_type" | "unsupported"; order_type?: string | undefined } | undefined;
-};
-
-type ProtectedOrder = { fact: CancelOrderFact; details: CancelOrderDetails };
-
-function is_protected_order_identity({ fact, details }: ProtectedOrder, expected: TestnetOrderIdentity, oid: string) {
-  return fact.exchange_order_id === oid && fact.client_order_id === expected.cloid && fact.price === expected.price
-    && fact.quantity === expected.quantity && fact.side === expected.side && details.reduce_only === expected.reduce_only
-    && !details.position_tpsl;
-}
-
-export function is_compatible_testnet_protection_type(shape: CancelOrderDetails["protection_order"],
-  role: Exclude<TestnetOrderIdentity["role"], "parent">, { allow_missing_type = false } = {}) {
-  if (!shape || shape.kind === "unsupported") return false;
-  const expected = role === "take_profit" ? "Take Profit Limit" : "Stop Limit";
-  return shape.order_type === expected || (allow_missing_type && shape.kind === "original" && shape.order_type === undefined);
-}
-
-export function is_protected_cancel_order(order: ProtectedOrder, expected: TestnetOrderIdentity, oid: string, created_at: number,
-  options: { allow_missing_type?: boolean } = {}) {
+export function is_protected_cancel_order(order: TestnetOrderEvidence, expected: TestnetOrderIdentity, oid: string, created_at: number,
+  { allow_missing_type = false } = {}) {
   const { fact, details } = order;
-  if (!is_protected_order_identity(order, expected, oid) || fact.created_at_ms !== created_at) return false;
+  if (fact.created_at_ms !== created_at) return false;
   if (expected.role === "parent") {
-    return !details.is_trigger && details.trigger_price === "0" && !details.protection_order;
+    return is_testnet_order_identity(order, expected, oid) && !details.is_trigger && details.trigger_price === "0" && !details.protection_order;
   }
-  const shape = details.protection_order;
-  return details.is_trigger && details.trigger_price === expected.trigger_price && details.children.length === 0
-    && shape?.kind === "original" && is_compatible_testnet_protection_type(shape, expected.role, options)
+  return get_testnet_protection_order_shape(order, expected, oid) === "original"
+    && (details.protection_order?.order_type !== undefined || allow_missing_type)
     && (fact.filled_quantity === "0" || (fact.filled_quantity === null && testnet_terminal_status.safeParse(fact.status).success));
-}
-
-export function is_untyped_testnet_protection_conversion(order: ProtectedOrder, identity: TestnetOrderIdentity, oid: string,
-  earliest_activation: number) {
-  const { fact, details } = order;
-  return identity.role !== "parent" && details.protection_order?.kind === "triggered_missing_type"
-    && is_protected_order_identity(order, identity, oid) && fact.created_at_ms >= earliest_activation
-    && (fact.native_status === "triggered" || fact.native_status === "filled");
-}
-
-export function is_protected_cancel_conversion(order: ProtectedOrder, oid: string,
-  { identity, created_at, updated_at }: Pick<ProtectedCancelBasis, "identity" | "created_at" | "updated_at">,
-  { allow_resting_limit = false } = {}) {
-  const { fact, details } = order;
-  if (identity.role === "parent" || !is_protected_order_identity(order, identity, oid) || details.children.length !== 0
-    || fact.exchange_updated_at < updated_at) return false;
-  const shape = details.protection_order;
-  if (!is_compatible_testnet_protection_type(shape, identity.role, { allow_missing_type: true })) return false;
-  if (shape?.kind === "triggered") {
-    return !details.is_trigger && details.trigger_price === "0" && fact.created_at_ms >= updated_at
-      && (fact.native_status === "triggered" || testnet_terminal_status.safeParse(fact.status).success
-        || (allow_resting_limit && fact.native_status === "open"));
-  }
-  return shape?.kind === "original" && fact.native_status === "triggered" && fact.created_at_ms === created_at
-    && details.is_trigger && details.trigger_price === identity.trigger_price;
 }
 
 const observed_target_status = testnet_target_status.or(z.literal("unknown"));
@@ -172,7 +124,8 @@ function get_verified_protected_order(db: DatabaseSync, raw: unknown, identity: 
   const terminal_basis = testnet_terminal_status.safeParse(fact.status).success ? approved : undefined;
   const original_created_at = observation.data.protection_trigger?.original_created_at_ms;
   const terminal_conversion = terminal_basis && fact.status === "filled" && original_created_at === terminal_basis.created_at
-    && is_protected_cancel_conversion(observation.data, data.oid, terminal_basis);
+    && fact.created_at_ms >= terminal_basis.updated_at
+    && get_testnet_protection_order_shape(observation.data, identity, data.oid) === "activated";
   if (fact.status === "unknown"
     || (!terminal_conversion && !is_protected_cancel_order(observation.data, identity, data.oid,
       terminal_basis?.created_at ?? fact.created_at_ms, { allow_missing_type: terminal_basis !== undefined }))
@@ -242,29 +195,31 @@ function get_protected_cancel_evidence_placement(db: DatabaseSync, access: Testn
   if (parent) return placement;
 }
 
-function get_protected_cancel_invalidation(order: ProtectedOrder & { fact: { account_id: string; market: string } }, observed_at: number,
+function get_protected_cancel_invalidation(order: TestnetOrderEvidence & { fact: { account_id: string; market: string } }, observed_at: number,
   placement: NonNullable<ReturnType<typeof get_protected_cancel_evidence_placement>>, basis: ProtectedCancelBasis, approved_fill: string | null) {
-  const { fact } = order;
+  const { fact, details } = order;
   if (fact.account_id !== placement.scope.account_ref || fact.market !== placement.request.market
     || observed_at < Math.max(placement.scope.sent_at, basis.parent?.updated_at ?? 0)
     || fact.created_at_ms < placement.scope.sent_at - 2000 || fact.created_at_ms > fact.exchange_updated_at
     || fact.exchange_updated_at > observed_at) return;
+  const shape = get_testnet_protection_order_shape(order, basis.identity, placement.oid);
   // An older exchange event can contradict the approved open snapshot and still rule out using it to send.
-  const conversion = is_protected_cancel_conversion(order, placement.oid, { ...basis, updated_at: basis.created_at },
-    { allow_resting_limit: true });
+  const converted = shape === "activated" && fact.created_at_ms >= basis.created_at;
+  const original = shape === "original" && fact.created_at_ms === basis.created_at;
   const terminal = testnet_terminal_status.safeParse(fact.status);
-  if (terminal.success && (conversion || is_protected_cancel_order(order, basis.identity, placement.oid, basis.created_at,
+  if (terminal.success && (converted || is_protected_cancel_order(order, basis.identity, placement.oid, basis.created_at,
     { allow_missing_type: true }))
     && (terminal.data !== "filled" || (fact.native_status === "filled" && fact.filled_quantity === basis.identity.quantity))) {
     return { status: terminal.data, reason: "target_already_terminal" } as const;
   }
-  if (conversion && (fact.native_status === "open"
-    || (fact.native_status === "triggered" && fact.status === "unknown" && fact.filled_quantity === null))) {
+  if ((converted && fact.native_status === "open") || ((converted || original) && fact.native_status === "triggered"
+    && fact.status === "unknown" && fact.filled_quantity === null)) {
     return { status: "unknown", reason: "target_already_triggered" } as const;
   }
+  const typed_original = original && details.protection_order?.order_type !== undefined;
   if (fact.native_status !== "open" || (fact.status !== "open" && fact.status !== "partially_filled")
     || fact.filled_quantity === null || approved_fill === null
-    || !is_protected_cancel_order(order, basis.identity, placement.oid, basis.created_at)) return;
+    || (!typed_original && !is_protected_cancel_order(order, basis.identity, placement.oid, basis.created_at))) return;
   const fill_change = new TestnetDecimal(fact.filled_quantity).cmp(approved_fill);
   if (fill_change > 0 || (fill_change === 0 && fact.exchange_updated_at > basis.updated_at)) {
     return { status: fact.status, reason: "cancel_basis_changed" } as const;
@@ -274,7 +229,7 @@ function get_protected_cancel_invalidation(order: ProtectedOrder & { fact: { acc
 type ProtectedCancelInvalidation = NonNullable<ReturnType<typeof get_protected_cancel_invalidation>>;
 
 export function record_protected_cancel_preflight_blocker_if_verified(db: DatabaseSync, access: TestnetReadAccess,
-  scope: ProtectedCancelApproval, market: string, basis: ProtectedCancelBasis, { order, observed_at }: { order: RestOrder; observed_at: number },
+  scope: ProtectedCancelApproval, market: string, basis: ProtectedCancelBasis, { order, observed_at }: { order: RestOrderStatus; observed_at: number },
   now: number, delivery: TestnetNoticeDelivery) {
   const { fact, details, lookup } = order;
   if (lookup.kind !== "oid" || lookup.value !== scope.oid) return;
@@ -282,17 +237,16 @@ export function record_protected_cancel_preflight_blocker_if_verified(db: Databa
   if (!placement) return;
   const invalidation = get_protected_cancel_invalidation(order, observed_at, placement, basis, scope.filled_quantity);
   if (!invalidation) return;
+  const saved = list_testnet_order_snapshots_by_oid(db, placement.scope).get(scope.oid) ?? [];
+  const snapshots = [...saved, build_testnet_order_snapshot(order, basis.identity.cloid)];
+  const timeline = get_testnet_order_timeline(snapshots, { cloid: basis.identity.cloid, original_created_at_ms: basis.created_at });
+  const event_at = details.protection_order?.kind === "triggered" ? fact.created_at_ms : fact.exchange_updated_at;
+  const newer_original_open = invalidation.reason !== "cancel_basis_changed" && (event_at < basis.updated_at
+    || saved.some(snapshot => snapshot.shape !== "activated" && snapshot.native_status === "open" && snapshot.exchange_updated_at > event_at));
   const observation_ref = record_testnet_evidence(db, placement.scope, "observation", "cancel_preflight_status", order, now, observed_at);
-  if (invalidation.reason !== "cancel_basis_changed") {
-    const event_at = details.protection_order?.kind === "triggered" ? fact.created_at_ms : fact.exchange_updated_at;
-    const newer_open = event_at < basis.updated_at
-      || list_testnet_order_snapshots_by_oid(db, placement.scope).get(scope.oid)?.some(snapshot =>
-        snapshot.shape === (basis.identity.role === "parent" ? "limit" : "original")
-        && snapshot.cloid === placement.identity.cloid && snapshot.created_at === basis.created_at
-        && snapshot.native_status === "open" && snapshot.exchange_updated_at > event_at);
-    if (newer_open) record_testnet_manual_review_if_new(db, placement.scope, delivery, { reason: "conflict", observation_ref }, now);
-  }
-  if (fact.native_status === "marginCanceled") {
+  if (!timeline || newer_original_open) {
+    record_testnet_manual_review_if_new(db, placement.scope, delivery, { reason: "conflict", observation_ref }, now);
+  } else if (fact.native_status === "marginCanceled") {
     enqueue_testnet_notice_if_current(db, delivery, placement.scope.attempt_ref, scope.order_ref,
       { kind: "account_anomaly", role: placement.identity.role }, now);
   }

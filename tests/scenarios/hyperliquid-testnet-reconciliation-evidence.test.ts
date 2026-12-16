@@ -1509,7 +1509,7 @@ for (const scenario of ["second timestamp", "newer original", "different origina
 }
 
 for (const scenario of ["terminal before activation", "activation before original snapshot", "OID reassignment",
-  "unsupported triggered status", "previously recorded pre-trigger fill", "parent timestamp", "cancel timestamp"] as const) {
+  "converted open with unsupported TIF", "previously recorded pre-trigger fill", "parent timestamp", "cancel timestamp"] as const) {
   test(`Testnet rejects ${scenario} at the protection transition`, async t => {
     const f = await create_fixture_for_tests(t, { grouped: "both" });
     const at = f.sent_at + 20;
@@ -1522,8 +1522,8 @@ for (const scenario of ["terminal before activation", "activation before origina
     assert.equal(f.place.run([parent, original], prior_fills).state, "succeeded");
     const activated_at = scenario === "activation before original snapshot" ? at - 2 : at;
     const native = triggered_limit_for_tests(activated_at);
-    const invalid = scenario === "unsupported triggered status"
-      ? f.order_for_tests("open", "1", at, { ...opts, native })
+    const invalid = scenario === "converted open with unsupported TIF"
+      ? f.order_for_tests("open", "1", at, { ...opts, native: { ...native, tif: "Ioc" } })
       : f.order_for_tests("filled", "0", at, { ...opts, oid: scenario === "OID reassignment" ? 45 : 43, native });
     if (scenario === "cancel timestamp") {
       const cancel = f.cancel_for_tests();
@@ -2598,6 +2598,93 @@ for (const conflict of [false, true]) {
     assert.equal(f.place.job(), next_job);
   });
 }
+
+test("Testnet v15 reconciles a sent cancel through a converted open, partial and filled child across restart", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: true });
+  const at = f.sent_at + 10;
+  const child = { identity: f.take_profit, oid: 43 };
+  f.place.run([f.order_for_tests("filled", "0", at),
+    f.order_for_tests("open", "1", at, { ...child, native: { orderType: "Take Profit Limit" } })], [f.fill_for_tests(at, "1")]);
+  const cancel = f.cancel_protection_for_tests(child.identity, child.oid, at, "acknowledged");
+  const activated_at = f.cancel_at + 10;
+  const converted = { ...child, native: triggered_limit_for_tests(activated_at) };
+  const opened = f.order_for_tests("open", "1", activated_at, converted);
+  const partial = f.order_for_tests("open", "0.75", activated_at, converted);
+  const count = () => f.db.prepare(`SELECT count(*) n FROM context_records WHERE source='hyperliquid:testnet:cancel_target_status'`).get()?.n;
+  assert.equal(cancel.run([opened]).state, "unknown");
+  assert.equal(count(), 1);
+  assert.equal(f.place.run([opened]).orders[1]?.status, "open");
+  assert.equal(cancel.run([partial]).orders[0]?.status, "partially_filled");
+  const partial_group = f.place.run([partial]);
+  assert.equal(partial_group.state, "succeeded");
+  assert.deepEqual(partial_group.orders[1], { status: "partially_filled", verified_fill_quantity: "0" });
+  await f.restart_for_tests();
+  const delayed_trigger = f.order_for_tests("triggered", "1", activated_at, converted);
+  assert.deepEqual(f.place.run([delayed_trigger]), partial_group);
+  assert.deepEqual(f.place.run([opened]), partial_group);
+  assert.deepEqual(f.place.run([partial]), partial_group);
+  assert.equal(cancel.run([delayed_trigger]).orders[0]?.status, "partially_filled");
+  assert.equal(cancel.run([opened]).orders[0]?.status, "partially_filled");
+  assert.equal(cancel.run([partial]).orders[0]?.status, "partially_filled");
+  assert.equal(count(), 3);
+  const filled = f.order_for_tests("filled", "0", activated_at + 20, converted);
+  assert.equal(cancel.run([filled]).state, "failed");
+  assert.equal(cancel.job(), "succeeded");
+  assert.equal(count(), 4);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 1);
+  const first_fill = { ...f.fill_for_tests(activated_at, "0.25", "120", 2), oid: child.oid, side: "A" };
+  const last_fill = { ...first_fill, time: activated_at + 20, sz: "0.75", tid: 3 };
+  const group = f.place.run([filled], [last_fill, first_fill, last_fill]);
+  assert.equal(group.state, "succeeded");
+  assert.equal(group.history_complete, true);
+  assert.deepEqual(group.orders[1], { status: "filled", verified_fill_quantity: "1" });
+  assert.deepEqual(f.place.notices_for_tests(), ["fill", "fill", "fill"]);
+  assert.equal(f.register_place_for_tests(f.approve_next_place_for_tests())?.kind, "dispatch");
+});
+
+test("Testnet v15 archives only verified cancel conflict snapshots with their observation time and old evidence", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: true });
+  const at = f.sent_at + 10;
+  const child = { identity: f.take_profit, oid: 43 };
+  f.place.run([f.order_for_tests("filled", "0", at),
+    f.order_for_tests("open", "1", at, { ...child, native: { orderType: "Take Profit Limit" } })], [f.fill_for_tests(at, "1")]);
+  const cancel = f.cancel_protection_for_tests(child.identity, child.oid, at, "acknowledged");
+  const activated_at = f.cancel_at + 10;
+  assert.equal(cancel.run([f.order_for_tests("triggered", "1", activated_at, {
+    ...child, native: triggered_limit_for_tests(activated_at),
+  })]).state, "unknown");
+  const old_ref = f.db.prepare(`SELECT id FROM context_records WHERE source='hyperliquid:testnet:cancel_target_status'`).get()?.id;
+  assert.ok(old_ref);
+  const original = f.db.prepare("SELECT * FROM orders WHERE exchange_order_id='43'").get();
+  const observations = () => f.db.prepare(`SELECT s.value->>'$.observation.fact.native_status' status,
+    s.value->>'$.observation.fact.remaining_quantity' remaining, s.value->>'$.observed_at_ms' observed_at
+    FROM context_records r, json_each(r.content_json,'$.snapshots') s WHERE r.scope_json->>'attempt_ref'=?
+      AND r.source='hyperliquid:testnet:fill_conflict' ORDER BY r.rowid`).all(cancel.attempt_ref).map(row => ({ ...row }));
+  const observed_at = activated_at + 50;
+  const incompatible = { ...child, observed_at, native: triggered_limit_for_tests(activated_at + 1) };
+  const wrong_oid = f.order_for_tests("marginCanceled", "0.75", activated_at + 20, { ...incompatible, oid: 44 });
+  const wrong_type = f.order_for_tests("marginCanceled", "0.75", activated_at + 20,
+    { ...incompatible, native: triggered_limit_for_tests(activated_at + 1, "Stop Limit") });
+  const canceled = f.order_for_tests("canceled", "0.75", activated_at + 20, incompatible);
+  assert.equal(cancel.run([canceled]).state, "conflict");
+  assert.deepEqual(observations(), [{ status: "canceled", remaining: "0.75", observed_at }]);
+  const basis_refs = () => f.db.prepare(`SELECT content_json->'$.basis.order_observations' refs FROM context_records
+    WHERE scope_json->>'attempt_ref'=? AND source='hyperliquid:testnet:fill_conflict' ORDER BY rowid`)
+    .all(cancel.attempt_ref).map(row => JSON.parse(z.string().parse(row.refs)));
+  assert.deepEqual(basis_refs(), [[original?.last_observation_id, old_ref]]);
+  await f.restart_for_tests();
+  for (const status of [wrong_oid, wrong_type, canceled]) assert.equal(cancel.run([status]).state, "conflict");
+  const next = f.order_for_tests("marginCanceled", "0.75", activated_at + 21, { ...incompatible, observed_at: observed_at + 1 });
+  assert.equal(cancel.run([next]).state, "conflict");
+  assert.deepEqual(observations(), [{ status: "canceled", remaining: "0.75", observed_at },
+    { status: "marginCanceled", remaining: "0.75", observed_at: observed_at + 1 }]);
+  assert.deepEqual(basis_refs(), [[original?.last_observation_id, old_ref], [original?.last_observation_id, old_ref]]);
+  assert.deepEqual(f.db.prepare("SELECT * FROM orders WHERE exchange_order_id='43'").get(), original);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM orders WHERE exchange_order_id='44'").get()?.n, 0);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM context_records WHERE source='hyperliquid:testnet:cancel_target_status'").get()?.n, 1);
+  assert.deepEqual(f.place.notices_for_tests(), ["fill"]);
+  assert.deepEqual(cancel.notices_for_tests(), ["manual_review"]);
+});
 
 const cancel_cases = [
   { name: "clock skew", native: "canceled", offset: -40, reply: "acknowledged", expected: "unknown" },

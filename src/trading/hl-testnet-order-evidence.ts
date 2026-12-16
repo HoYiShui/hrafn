@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { native_order_status, type OrderObservation } from "../adapters/exchanges/hyperliquid/observations.js";
 import { Finance } from "../adapters/exchanges/wire.js";
-import type { TestnetAttemptScope } from "./hl-testnet-records.js";
+import type { TestnetAttemptScope, TestnetOrderIdentity } from "./hl-testnet-records.js";
 
 const exchange_time = z.int().nonnegative();
 const order_snapshot = z.object({ oid: z.string(), cloid: z.string(), created_at: exchange_time, exchange_updated_at: exchange_time,
@@ -11,6 +11,36 @@ const order_snapshot = z.object({ oid: z.string(), cloid: z.string(), created_at
   observation_ref: z.uuid().optional() });
 export type OrderSnapshot = z.output<typeof order_snapshot>;
 export type RestOrderStatus = Extract<OrderObservation, { source: "rest_order_status" }>;
+type ProtectionOrderDetails = Omit<RestOrderStatus["details"], "protection_order"> & {
+  protection_order?: { kind: "original" | "triggered" | "triggered_missing_type" | "unsupported"; order_type?: string | undefined } | undefined;
+};
+export type TestnetOrderEvidence = { fact: Pick<RestOrderStatus["fact"], "exchange_order_id" | "client_order_id" | "price" | "quantity" | "side"
+  | "filled_quantity" | "status" | "native_status"> & { created_at_ms: number; exchange_updated_at: number }; details: ProtectionOrderDetails };
+export const testnet_terminal_order = new Set(["filled", "cancelled", "rejected", "expired"]);
+
+export function is_testnet_order_identity({ fact, details }: TestnetOrderEvidence, identity: TestnetOrderIdentity, oid: string) {
+  return fact.exchange_order_id === oid && fact.client_order_id === identity.cloid && fact.price === identity.price
+    && fact.quantity === identity.quantity && fact.side === identity.side && details.reduce_only === identity.reduce_only
+    && !details.position_tpsl;
+}
+
+export function get_testnet_protection_order_shape(order: TestnetOrderEvidence, identity: TestnetOrderIdentity, oid: string) {
+  const { fact, details } = order;
+  if (identity.role === "parent" || !is_testnet_order_identity(order, identity, oid) || details.children.length !== 0) return;
+  const shape = details.protection_order;
+  const expected_type = identity.role === "take_profit" ? "Take Profit Limit" : "Stop Limit";
+  if (shape?.kind === "original" && details.is_trigger && details.trigger_price === identity.trigger_price
+    && (shape.order_type === expected_type || shape.order_type === undefined)) return "original";
+  if (details.is_trigger || details.trigger_price !== "0") return;
+  if (shape?.kind === "triggered" && shape.order_type === expected_type) return "activated";
+  if (shape?.kind === "triggered_missing_type" && (fact.native_status === "triggered" || fact.native_status === "filled")) return "untyped";
+}
+
+export function compare_testnet_order_statuses(a: Pick<OrderSnapshot, "exchange_updated_at" | "status">,
+  b: Pick<OrderSnapshot, "exchange_updated_at" | "status">) {
+  const precedence = (status: string) => testnet_terminal_order.has(status) ? 3 : status === "partially_filled" ? 2 : status === "open" ? 1 : 0;
+  return a.exchange_updated_at - b.exchange_updated_at || precedence(a.status) - precedence(b.status);
+}
 
 export function build_testnet_order_snapshot({ fact, details }: RestOrderStatus, cloid: string): OrderSnapshot {
   const shape = details.protection_order;
@@ -66,6 +96,63 @@ export function is_testnet_protection_type_supplement(pending: OrderSnapshot, ty
 
 export function has_unresolved_testnet_protection_type(snapshots: readonly OrderSnapshot[]) {
   return snapshots.some(pending => pending.pending_type && !snapshots.some(typed => is_testnet_protection_type_supplement(pending, typed)));
+}
+
+export function get_testnet_order_timeline(snapshots: readonly OrderSnapshot[],
+  identity?: { cloid: string | null; original_created_at_ms: number | null | undefined }) {
+  let original_created_at = identity?.original_created_at_ms ?? undefined;
+  let activated_at: number | undefined;
+  let first_activated_status_at = Infinity;
+  let last_activated_trigger_at = -Infinity;
+  let first_activated_open_at = Infinity;
+  let first_original_trigger_at = Infinity;
+  let last_original_trigger_at = -Infinity;
+  let last_original_open_at = -Infinity;
+  let incompatible_original = false;
+  let terminal: OrderSnapshot | undefined;
+  let pending_terminal: OrderSnapshot | undefined;
+  let last_nonterminal_at = -Infinity;
+  for (const snapshot of snapshots) {
+    const { shape, created_at, exchange_updated_at, status, native_status, quantity } = snapshot;
+    if (identity && snapshot.cloid !== identity.cloid) return;
+    if (testnet_terminal_order.has(status)) {
+      const prior = snapshot.pending_type ? pending_terminal : terminal;
+      if (prior && (prior.exchange_updated_at !== exchange_updated_at || prior.native_status !== native_status)) return;
+      if (snapshot.pending_type) pending_terminal = snapshot;
+      else terminal = snapshot;
+    } else {
+      last_nonterminal_at = Math.max(last_nonterminal_at, exchange_updated_at);
+    }
+    if (shape === "activated") {
+      activated_at ??= created_at;
+      if (activated_at !== created_at) return;
+      first_activated_status_at = Math.min(first_activated_status_at, exchange_updated_at);
+      if (!snapshot.pending_type && native_status === "triggered") {
+        last_activated_trigger_at = Math.max(last_activated_trigger_at, exchange_updated_at);
+      }
+      if (native_status === "open") first_activated_open_at = Math.min(first_activated_open_at, exchange_updated_at);
+      continue;
+    }
+    original_created_at ??= created_at;
+    if (original_created_at !== created_at) return;
+    if (shape === "original" && native_status === "triggered") {
+      first_original_trigger_at = Math.min(first_original_trigger_at, exchange_updated_at);
+      last_original_trigger_at = Math.max(last_original_trigger_at, exchange_updated_at);
+    } else if (shape === "original" && native_status === "open" && quantity === "0") {
+      last_original_open_at = Math.max(last_original_open_at, exchange_updated_at);
+    } else {
+      incompatible_original = true;
+    }
+  }
+  if (pending_terminal && terminal && !is_testnet_protection_type_supplement(pending_terminal, terminal)) return;
+  // Even after type supplementation, the earlier snapshot still bounds the chronology.
+  const terminal_at = pending_terminal?.exchange_updated_at ?? terminal?.exchange_updated_at;
+  if (last_nonterminal_at > (terminal_at ?? Infinity) || last_activated_trigger_at > first_activated_open_at
+    || (activated_at !== undefined && (incompatible_original || (original_created_at ?? 0) > activated_at
+      || last_original_open_at > activated_at || last_original_trigger_at > first_activated_status_at))) return;
+  return { terminal: terminal ?? pending_terminal, terminal_at,
+    first_trigger_at: Math.min(activated_at ?? Infinity, first_original_trigger_at),
+    first_fill_at: Math.max(activated_at ?? 0, last_original_trigger_at) };
 }
 
 export type SnapshotCumulativeConflict = { kind: "snapshot_cumulative"; exchange_order_id: string; exchange_updated_at: number;

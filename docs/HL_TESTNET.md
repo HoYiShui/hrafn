@@ -92,7 +92,7 @@ Telegram 投递默认关闭。需要投递时，在 Testnet reconciler 设置 `H
 
 父单、止盈和止损各有独立 cloid。系统用交易所明确回传的 cloid 或独立查询核实 OID 的归属。数组位置只能说明报告的排列顺序。组内同一个 OID 被两笔订单认领时，系统回滚本轮订单、成交和通知，转交人工核对。子单可先入库，之后即使当轮未再次查到子单，父单入库也会补上关联。
 
-Testnet 的限价保护子单触发后沿用原 OID 和 cloid。`orderStatus` 可返回 `triggered`、转换后仍挂单的 `open`，或适配器识别的成交、取消和拒绝终态。只有核实原品种、方向、限价、数量和 `reduceOnly`，且 `orderType` 与已批准的止盈或止损角色一致时，系统才采信转换形态。该形态要求 `isTrigger=false`、`triggerPx="0"`、`triggerCondition="Triggered"`、`tif="Gtc"`、`isPositionTpsl=false`，且 `children` 为空。OID 预检用这些转换证据阻断原批准，取消或拒绝快照中的余量只作为原始证据保存。原组核对若收到转换后的 CLOID `open` 快照，仍按冲突处理，保留现有订单状态和成交事实。
+Testnet 的限价保护子单触发后沿用原 OID 和 cloid。`orderStatus` 可返回 `triggered`、转换后仍挂单的 `open`，或适配器识别的成交、取消和拒绝终态。只有核实原品种、方向、限价、数量和 `reduceOnly`，且 `orderType` 与已批准的止盈或止损角色一致时，系统才采信转换形态。该形态要求 `isTrigger=false`、`triggerPx="0"`、`triggerCondition="Triggered"`、`tif="Gtc"`、`isPositionTpsl=false`，且 `children` 为空。OID 预检、原组 CLOID 核对和已发送撤单的独立核对共用转换形态与时序规则。身份和时序均匹配时，原组继续核对转换后的挂单、部分成交和终态，独立撤单核对继续等待可确定撤单结果的状态。转换后的限价单无发送或撤单资格。OID 预检发现原触发形态子单的累计量增加时，也会使旧批准失效。取消或拒绝快照中的余量只作为原始证据保存，执行摘要仍以核实的逐笔成交为准。与原挂单时序矛盾的保证金取消快照可作为冲突证据提交审核，系统不发布保证金异常通知。
 
 同一子单的触发形态必须有相同的 `timestamp`。旧形态 `isTrigger=true` 报告 `triggered` 时，其 `statusTimestamp` 不得晚于任何一条已采信的触发形态的状态时间。核对用触发形态的 `timestamp` 和全部旧形态 `triggered` 的状态时间中的最晚值作为成交时间下限，允许同毫秒成交。旧形态 `open` 的状态时间以触发形态的创建时间为上限。累计量大于零的旧形态 `open` 与触发形态冲突，即使两者时间相同。旧形态的原始 `timestamp` 必须不晚于触发形态的创建时间，并与已保存的原始创建时间一致。系统保留通过形态和时序检查的迟到快照，继续用最新的可采信快照显示订单状态。
 
