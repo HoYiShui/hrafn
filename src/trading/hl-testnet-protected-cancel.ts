@@ -9,7 +9,7 @@ import { TestnetDecimal } from "./hl-testnet-grant.js";
 import { enqueue_testnet_notice_if_current, record_testnet_manual_review_if_new, type TestnetNoticeDelivery } from "./hl-testnet-notices.js";
 import { build_testnet_order_snapshot, get_testnet_order_timeline, get_testnet_protection_order_shape, get_testnet_saved_fill_bounds,
   has_testnet_fill_conflict, has_unresolved_testnet_protection_type, is_testnet_order_identity, list_testnet_order_snapshots_by_oid,
-  type OrderSnapshot, type RestOrderStatus, type TestnetOrderEvidence } from "./hl-testnet-order-evidence.js";
+  list_testnet_placement_fill_candidates, type FillEvidence, type OrderSnapshot, type RestOrderStatus, type TestnetOrderEvidence } from "./hl-testnet-order-evidence.js";
 import { protected_cancel_basis, protected_parent_anchor, record_testnet_evidence, testnet_order_identity, testnet_request,
   type ProtectedCancelBasis, type TestnetAttemptScope, type TestnetOrderIdentity, type TestnetRequest } from "./hl-testnet-records.js";
 
@@ -67,6 +67,29 @@ export function has_testnet_protected_cancel_receipt(db: DatabaseSync, placement
   });
 }
 
+export function get_testnet_sent_cancel_open_at(db: DatabaseSync, placement: TestnetAttemptScope & { sent_at: number },
+  request: Extract<TestnetRequest, { operation_key: "place" }>, identity: TestnetOrderIdentity, order_ref: string, oid: string) {
+  const attempts = db.prepare(`SELECT request_json,sent_at FROM order_attempts WHERE account_id=? AND session_id=? AND binding_id=?
+    AND operation_key='cancel' AND request_json->>'mode'='hyperliquid_testnet' AND sent_at>=?
+    AND request_json->>'$.target.protection.attempt_ref'=? AND request_json->>'$.target.order_ref'=? AND request_json->>'$.target.oid'=?`)
+    .all(placement.account_ref, placement.session_ref, placement.binding_ref, placement.sent_at, placement.attempt_ref, order_ref, oid);
+  let approved_open_at: number | undefined;
+  for (const attempt of attempts) {
+    const parsed = testnet_request.safeParse(JSON.parse(z.string().parse(attempt.request_json)));
+    if (!parsed.success || parsed.data.operation_key !== "cancel") continue;
+    const cancel = parsed.data;
+    const basis = cancel.target.protection;
+    if (!basis || cancel.target.filled_quantity === undefined || basis.created_at < placement.sent_at - 2000
+      || basis.created_at > basis.updated_at || basis.updated_at > z.int().parse(attempt.sent_at)
+      || cancel.market !== request.market || !isDeepStrictEqual(cancel.scope, request.scope)
+      || basis.action_hash !== request.action_hash || basis.read_revision !== request.read_revision || cancel.read_revision !== request.read_revision
+      || !isDeepStrictEqual(cancel.target.identity, identity) || !isDeepStrictEqual(basis.identity, identity)
+      || (identity.role === "parent" ? basis.parent !== undefined : basis.parent?.cloid !== request.orders[0]?.cloid)) continue;
+    approved_open_at = Math.max(approved_open_at ?? -Infinity, basis.updated_at);
+  }
+  return approved_open_at;
+}
+
 export function is_protected_cancel_order(order: TestnetOrderEvidence, expected: TestnetOrderIdentity, oid: string, created_at: number,
   { allow_missing_type = false } = {}) {
   const { fact, details } = order;
@@ -102,10 +125,14 @@ const select_protected_order = `SELECT o.id order_ref,o.exchange_order_id oid,o.
     AND r.scope_json->>'attempt_ref'=o.attempt_id AND r.scope_json->>'binding_ref'=?
   WHERE o.attempt_id=? AND o.account_id=? AND o.origin_session_id=? AND o.exchange_namespace='perp' AND o.attribution_source='submission'`;
 
-function is_current_protected_cancel_target(db: DatabaseSync, target: z.output<typeof saved_order>, snapshots: readonly OrderSnapshot[]) {
+function is_current_protected_cancel_target(db: DatabaseSync, account_ref: string,
+  target: z.output<typeof saved_order> & { identity: TestnetOrderIdentity; created_at: number }, snapshots: readonly OrderSnapshot[],
+  pending: readonly FillEvidence[], parent_created_at?: number) {
   const terminal = testnet_terminal_status.safeParse(target.status).success;
-  const bounds = get_testnet_saved_fill_bounds(db, target.order_ref, target.oid, snapshots, target.filled_quantity);
-  return !bounds.snapshot_conflict && !has_unresolved_testnet_protection_type(snapshots)
+  const timeline = get_testnet_order_timeline(snapshots, { cloid: target.cloid, original_created_at_ms: target.created_at });
+  const bounds = get_testnet_saved_fill_bounds(db, account_ref, target, snapshots, target.filled_quantity, pending);
+  return timeline !== undefined && bounds !== undefined && !has_testnet_fill_conflict(timeline, bounds, parent_created_at)
+    && !bounds.snapshot_conflict && !has_unresolved_testnet_protection_type(snapshots)
     && bounds.quantity_lower_bound.lte(terminal ? target.quantity : target.filled_quantity ?? "0")
     && !snapshots.some(snapshot => snapshot.cloid !== target.cloid || snapshot.exchange_updated_at > target.exchange_updated_at
       || (!terminal && (testnet_terminal_status.safeParse(snapshot.status).success
@@ -225,7 +252,7 @@ function get_protected_cancel_invalidation(order: TestnetOrderEvidence & { fact:
   const fill_change = new TestnetDecimal(fact.filled_quantity).cmp(approved_fill);
   const can_compare_open = basis.identity.role === "parent"
     ? is_protected_cancel_order(order, basis.identity, placement.oid, basis.created_at)
-    : original && (order.details.protection_order?.order_type !== undefined || fill_change > 0);
+    : original;
   if (can_compare_open && (fill_change > 0 || (fill_change === 0 && fact.exchange_updated_at > basis.updated_at))) {
     return { status: fact.status, reason: "cancel_basis_changed" } as const;
   }
@@ -246,9 +273,11 @@ export function record_protected_cancel_preflight_blocker_if_verified(db: Databa
   const snapshots = [...saved, build_testnet_order_snapshot(order, basis.identity.cloid)];
   const timeline = get_testnet_order_timeline(snapshots, { cloid: basis.identity.cloid,
     original_created_at_ms: basis.created_at, approved_open_at: basis.updated_at });
-  const bounds = get_testnet_saved_fill_bounds(db, scope.order_ref, scope.oid, snapshots, scope.filled_quantity);
+  const pending = list_testnet_placement_fill_candidates(db, placement.scope, market);
+  const bounds = get_testnet_saved_fill_bounds(db, placement.scope.account_ref, { ...scope, identity: placement.identity },
+    snapshots, scope.filled_quantity, pending);
   const observation_ref = record_testnet_evidence(db, placement.scope, "observation", "cancel_preflight_status", order, now, observed_at);
-  if (!timeline || has_testnet_fill_conflict(timeline, bounds, placement.parent_created_at)
+  if (!timeline || !bounds || has_testnet_fill_conflict(timeline, bounds, placement.parent_created_at)
     || bounds.snapshot_conflict || bounds.quantity_lower_bound.gt(basis.identity.quantity)) {
     record_testnet_manual_review_if_new(db, placement.scope, delivery, { reason: "conflict", observation_ref }, now);
   } else if (fact.native_status === "marginCanceled") {
@@ -303,19 +332,23 @@ export function get_protected_cancel_target(db: DatabaseSync, access: TestnetRea
   const target = get_verified_protected_order(db, raw, identity, account_ref, market, sent_at, now, terminal_basis);
   if (!target) return;
   const snapshots = list_testnet_order_snapshots_by_oid(db, placement.scope);
-  if (!is_current_protected_cancel_target(db, target, snapshots.get(target.oid) ?? [])) return;
+  const pending = list_testnet_placement_fill_candidates(db, placement.scope, market);
   let parent: z.output<typeof protected_parent_anchor> | undefined;
+  let parent_created_at: number | undefined;
   if (identity.role === "parent") {
     if (target.parent_order_id !== null || target.status === "open" || !target.filled_quantity || target.filled_quantity === "0") return;
   } else {
     const raw_parent = db.prepare(`${select_protected_order} AND o.id=?`).get(...args, target.parent_order_id);
     const original = get_verified_protected_order(db, raw_parent, parent_identity, access.account_ref, market, sent_at, now);
-    if (!original || !is_current_protected_cancel_target(db, original, snapshots.get(original.oid) ?? [])
+    if (!original || !is_current_protected_cancel_target(db, account_ref, { ...original, identity: parent_identity },
+      snapshots.get(original.oid) ?? [], pending)
       || original.parent_order_id !== null || (original.status !== "filled" && original.status !== "cancelled")
       || (!(original.filled_quantity && original.filled_quantity !== "0") && !original.has_verified_fills)
       || target.observed_at < original.exchange_updated_at) return;
     parent = { oid: original.oid, cloid: original.cloid, updated_at: original.exchange_updated_at, status: original.status };
+    parent_created_at = original.created_at;
   }
+  if (!is_current_protected_cancel_target(db, account_ref, { ...target, identity }, snapshots.get(target.oid) ?? [], pending, parent_created_at)) return;
   const protection = protected_cancel_basis.parse({ version: 1, attempt_ref, action_hash: request.action_hash, identity,
     read_revision: request.read_revision, created_at: target.created_at, updated_at: target.exchange_updated_at, ...(parent && { parent }) });
   return { ...target, identity, attempt_ref, protection };

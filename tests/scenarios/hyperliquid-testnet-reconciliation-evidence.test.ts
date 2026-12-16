@@ -126,7 +126,8 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
         VALUES (?,'reconcile_order',?,?,?,?,1,'queued',0,3,?)`).run(randomUUID(), scope_ref, attempt_ref, `reconcile_order:${attempt_ref}`, testnet_job, at);
       return {
         attempt_ref,
-        run(observations: ObservationEnvelope[], rows: object[] | null = [], page_scope = scope) {
+        run(observations: ObservationEnvelope[], rows: object[] | null | ((range: { start_ms: number; end_ms: number }) => object[]) = [],
+          page_scope = scope) {
           return run_transaction(db, "write", 1, undefined, () => {
             db.prepare(`UPDATE jobs SET available_at=CASE WHEN attempt_id=? THEN 0 ELSE ? END
               WHERE kind='reconcile_order' AND status='queued'`)
@@ -135,7 +136,8 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
             assert.equal(next?.row.attempt_ref, attempt_ref);
             apply_testnet_reconciliation.run(db, { access, attempt_ref, revision: next.row.revision, fills_through: next.history.through_ms,
               observations: rows === null ? observations : [...observations, { scope: page_scope, market,
-                observed_at_ms: next.history.through_ms, source: "rest_fills", aggregate_by_time: false, text: JSON.stringify(rows) }] });
+                observed_at_ms: next.history.through_ms, source: "rest_fills", aggregate_by_time: false,
+                text: JSON.stringify(typeof rows === "function" ? rows(next.history) : rows) }] });
             return z.object({ state: z.string(), protection: z.string(), history_complete: z.boolean(), orders: z.array(z.object({
               status: z.string(), verified_fill_quantity: z.string().optional(),
             })) }).parse(JSON.parse(z.string().parse(db.prepare("SELECT execution_json FROM proposal_items WHERE id=?").get(item_ref)?.execution_json)));
@@ -195,7 +197,7 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
     assert.equal(order?.source, "rest_order_status");
     return run_transaction(db, "write", 1, undefined, () => record_protected_cancel_preflight_blocker_if_verified(db, access,
       { ...target, session_ref, binding_ref }, market, target.protection, { order, observed_at: parsed.observed_at_ms },
-      now, { read_revision: 1, telegram: false }));
+      Date.now(), { read_revision: 1, telegram: false }));
   }
   function approve_next_place_for_tests() {
     return run_transaction(db, "write", 1, undefined, () => {
@@ -1480,7 +1482,7 @@ for (const scenario of ["matching receipt", "later typed status", "different typ
     assert.equal(f.db.prepare("SELECT status FROM orders WHERE exchange_order_id='43'").get()?.status, "open");
     assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 1);
     await f.restart_for_tests();
-    if (matching) assert.equal(cancel.run([typed]).state, can_supplement ? "failed" : "conflict");
+    if (matching) assert.equal(cancel.run([typed]).state, can_record_fill ? "failed" : "conflict");
     assert.equal(f.place.run([typed], [fill]).state, can_record_fill ? "succeeded" : "conflict");
     assert.equal(f.db.prepare("SELECT status FROM orders WHERE exchange_order_id='43'").get()?.status, can_record_fill ? "filled" : "open");
     assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, can_record_fill ? 2 : 1);
@@ -2843,6 +2845,7 @@ for (const source of ["OID preflight", "CLOID group", "CLOID cancel"] as const) 
 for (const { trigger_offset, terminal_first } of [
   { trigger_offset: -10, terminal_first: false }, { trigger_offset: 0, terminal_first: false },
   { trigger_offset: 10, terminal_first: false }, { trigger_offset: -10, terminal_first: true },
+  { trigger_offset: 0, terminal_first: true }, { trigger_offset: 10, terminal_first: true },
 ] as const) {
   test(`Testnet v16 reconciles acknowledged cancel with native trigger ${trigger_offset}ms from approval (terminal first: ${terminal_first})`, async t => {
     const f = await create_fixture_for_tests(t, { grouped: true });
@@ -2856,7 +2859,18 @@ for (const { trigger_offset, terminal_first } of [
       assert.equal(cancel.run([terminal]).state, "succeeded");
       const settled = cancel.state();
       await f.restart_for_tests();
-      f.place.run([triggered]);
+      const before = f.db.prepare("SELECT * FROM orders ORDER BY exchange_order_id").all();
+      const older_open = f.order_for_tests("open", "1", opened - 15, child);
+      assert.equal(f.place.run([older_open]).state, "succeeded");
+      const conflict = trigger_offset < 0;
+      assert.equal(f.place.run([triggered]).state, conflict ? "conflict" : "succeeded");
+      assert.deepEqual(f.place.notices_for_tests(), conflict ? ["fill", "manual_review"] : ["fill"]);
+      if (conflict) {
+        assert.deepEqual(f.db.prepare("SELECT * FROM orders ORDER BY exchange_order_id").all(), before);
+        await f.restart_for_tests();
+        assert.equal(f.place.run([]).state, "conflict");
+        assert.equal(f.register_place_for_tests(f.approve_next_place_for_tests()), undefined);
+      }
       assert.equal(cancel.job(), "succeeded");
       assert.deepEqual(cancel.state(), settled);
       return;
@@ -2868,6 +2882,145 @@ for (const { trigger_offset, terminal_first } of [
     assert.deepEqual([first.state, final.state, cancel.job(), cancel.state()?.reconciliation_outcome, cancel.notices_for_tests()],
       conflict ? ["conflict", "conflict", "queued", "unknown", ["manual_review"]] : ["unknown", "succeeded", "succeeded", "succeeded", []]);
     if (conflict) assert.equal(f.register_place_for_tests(f.approve_next_place_for_tests()), undefined);
+  });
+}
+
+for (const { source, native_status, fill_offset, conflict } of [
+  { source: "independent", native_status: "perpMarginRejected", fill_offset: 0, conflict: true },
+  { source: "independent", native_status: "canceled", fill_offset: 11, conflict: true },
+  { source: "independent", native_status: "marginCanceled", fill_offset: -1, conflict: true },
+  { source: "independent", native_status: "canceled", fill_offset: 10, conflict: false },
+  { source: "preflight", native_status: "marginCanceled", fill_offset: 11, conflict: true },
+  { source: "preflight", native_status: "marginCanceled", fill_offset: 10, conflict: false },
+  { source: "group", native_status: "canceled", fill_offset: 11, conflict: true },
+  { source: "group", native_status: "marginCanceled", fill_offset: 0, conflict: false },
+] as const) {
+  test(`Testnet compares a pending child fill at ${fill_offset}ms with ${source} ${native_status}`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: true });
+    const opened = f.sent_at + 20;
+    const target = { identity: f.take_profit, oid: 43 };
+    f.place.run([f.order_for_tests("filled", "0", opened), f.order_for_tests("open", "1", opened, target)]);
+    const cancel = source === "independent" ? f.cancel_protection_for_tests(target.identity, target.oid, opened, "acknowledged") : undefined;
+    const converted = f.cancel_at + 20;
+    const terminal = f.order_for_tests(native_status, "0.75", converted + 10, { ...target, by_oid: source === "preflight",
+      native: triggered_limit_for_tests(converted) });
+    const fill = { ...f.fill_for_tests(converted + fill_offset, "0.25", "120", 2), oid: target.oid, side: "A" };
+    assert.equal(f.place.run([], [fill, fill]).orders[1]?.verified_fill_quantity, "0");
+    assert.equal(f.db.prepare("SELECT json_array_length(error_json,'$.pending_fills') n FROM jobs WHERE attempt_id=?")
+      .get(f.place.attempt_ref)?.n, 1);
+    const count_fills = () => f.db.prepare("SELECT count(*) n FROM fills").get()?.n;
+    assert.equal(count_fills(), 0);
+    await f.restart_for_tests();
+    if (cancel) {
+      assert.equal(cancel.run([terminal], null).state, conflict ? "conflict" : "succeeded");
+      assert.equal(cancel.job(), conflict ? "queued" : "succeeded");
+      assert.equal(cancel.notices_for_tests().includes("manual_review"), conflict);
+      if (conflict) {
+        assert.equal(cancel.state()?.reconciliation_outcome, "unknown");
+        assert.equal(f.db.prepare("SELECT count(*) n FROM context_records WHERE source='hyperliquid:testnet:cancel_target_status'").get()?.n, 0);
+        assert.equal(f.db.prepare(`SELECT json_array_length(content_json,'$.fills') n FROM context_records
+          WHERE source='hyperliquid:testnet:fill_conflict' AND scope_json->>'attempt_ref'=?`).get(cancel.attempt_ref)?.n, 1);
+      }
+    } else if (source === "preflight") {
+      assert.ok(f.record_cancel_preflight_for_tests(target.identity, target.oid, opened, terminal));
+      assert.equal(f.place.notices_for_tests().includes("manual_review"), conflict);
+      await f.restart_for_tests();
+      assert.equal(f.place.run([], null).state, conflict ? "conflict" : "succeeded");
+    } else {
+      assert.equal(f.place.run([terminal], null).state, conflict ? "conflict" : "succeeded");
+    }
+    assert.equal(count_fills(), 0);
+    assert.equal(f.place.notices_for_tests().includes("account_anomaly"), !conflict && native_status === "marginCanceled");
+    assert.equal(f.place.notices_for_tests().includes("protection_failed"), false);
+    if (conflict) {
+      await f.restart_for_tests();
+      assert.equal(f.register_place_for_tests(f.approve_next_place_for_tests()), undefined);
+      if (cancel) assert.equal(cancel.run([], null).state, "conflict");
+    }
+  });
+}
+
+for (const target_fill of [false, true]) {
+  test(`Testnet checks a saturated millisecond without attributing a ${target_fill ? "target" : "sibling"} fill to the cancel`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: "both" });
+    const opened = f.sent_at + 20;
+    const target = { identity: f.take_profit, oid: 43 };
+    const sibling = { identity: f.stop, oid: 44 };
+    f.place.run([f.order_for_tests("filled", "0", opened), f.order_for_tests("open", "1", opened, target),
+      f.order_for_tests("open", "1", opened, sibling)]);
+    const cancel = f.cancel_protection_for_tests(target.identity, target.oid, opened, "acknowledged");
+    const at = f.cancel_at + 40;
+    const fill = { ...f.fill_for_tests(at, "0.25", target_fill ? "120" : "80", 2000), oid: target_fill ? target.oid : sibling.oid, side: "A" };
+    const page = [fill, ...Array.from({ length: 1999 }, (_, tid) => ({ ...fill, coin: "ETH", tid }))];
+    const progress = () => f.db.prepare(`SELECT error_json->>'$.first_saturated_ms' gap,
+      json_array_length(error_json,'$.pending_fills') n FROM jobs WHERE attempt_id=?`).get(f.place.attempt_ref);
+    for (let i = 0; i < 128 && progress()?.gap === null; i++) {
+      assert.equal(f.place.run([], ({ start_ms, end_ms }) => start_ms <= at && at <= end_ms ? page : []).history_complete, false);
+    }
+    assert.deepEqual({ ...progress() }, { gap: at, n: 1 });
+    await f.restart_for_tests();
+    const terminal = f.order_for_tests("canceled", "1", at - 1, target);
+    assert.equal(cancel.run([terminal], null).state, target_fill ? "conflict" : "succeeded");
+    assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+    assert.deepEqual(cancel.notices_for_tests(), target_fill ? ["manual_review"] : []);
+    assert.deepEqual(f.place.notices_for_tests(), []);
+  });
+}
+
+test("Testnet compares a deferred child fill beyond the placement job buffer with the independent terminal", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: "both", age_ms: day_ms + 5000 });
+  const opened = f.sent_at + 20;
+  const target = { identity: f.stop, oid: 44 };
+  const sibling = { identity: f.take_profit, oid: 43 };
+  const at = opened + day_ms;
+  const phase_one = Array.from({ length: 1999 }, (_, tid) => ({ ...f.fill_for_tests(opened, "0.0004", "120", tid), oid: sibling.oid, side: "A" }));
+  const phase_two = [at, at + 2].map((time, index) => ({ ...f.fill_for_tests(time, "0.1", "80", 2000 + index), oid: target.oid, side: "A" }));
+  f.place.run([f.order_for_tests("filled", "0", opened), f.order_for_tests("open", "1", opened, target),
+    f.order_for_tests("open", "1", opened, sibling)], phase_one);
+  const cancel = f.cancel_protection_for_tests(target.identity, target.oid, opened, "acknowledged");
+  assert.equal(f.place.run([], phase_two).orders[2]?.verified_fill_quantity, "0");
+  assert.equal(f.db.prepare(`SELECT json_array_length(error_json,'$.pending_fills') n FROM jobs WHERE attempt_id=?`)
+    .get(f.place.attempt_ref)?.n, 2000);
+  assert.equal(f.db.prepare(`SELECT content_json->>'$.fills[0].fact.executed_at' at FROM context_records
+    WHERE source='hyperliquid:testnet:deferred_child_fills'`).get()?.at, at + 2);
+  await f.restart_for_tests();
+  const summary = cancel.run([f.order_for_tests("marginCanceled", "0.9", at + 1, target)], null);
+  assert.equal(summary.state, "conflict");
+  assert.equal(cancel.job(), "queued");
+  assert.equal(cancel.state()?.reconciliation_outcome, "unknown");
+  assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+  assert.deepEqual(f.place.notices_for_tests(), []);
+  assert.deepEqual(cancel.notices_for_tests(), ["manual_review"]);
+  assert.deepEqual(f.db.prepare(`SELECT entry.value->>'$.fact.executed_at' at FROM context_records r, json_each(r.content_json,'$.fills') entry
+    WHERE r.source='hyperliquid:testnet:fill_conflict' ORDER BY at`).all().map(row => row.at), [at, at + 2]);
+});
+
+for (const observed_cancel_first of [false, true]) {
+  test(`Testnet preserves a confirmed cancel when later evidence conflicts with the group (independent terminal first: ${observed_cancel_first})`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: true });
+    const opened = f.sent_at + 20;
+    const target = { identity: f.take_profit, oid: 43 };
+    f.place.run([f.order_for_tests("filled", "0", opened), f.order_for_tests("open", "1", opened, target)]);
+    const cancel = f.cancel_protection_for_tests(target.identity, target.oid, opened, "acknowledged");
+    const at = f.cancel_at + 20;
+    const terminal = f.order_for_tests("canceled", "1", at, target);
+    if (observed_cancel_first) assert.equal(cancel.run([terminal], null).state, "succeeded");
+    else assert.equal(f.place.run([terminal], null).state, "succeeded");
+    await f.restart_for_tests();
+    const late = { ...f.fill_for_tests(at + 1, "0.25", "120", 2), oid: target.oid, side: "A" };
+    const queued = f.place.run([], [late]);
+    assert.equal(queued.state, "conflict");
+    assert.equal(queued.history_complete, false);
+    assert.deepEqual(f.place.notices_for_tests(), ["manual_review"]);
+    assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+    if (observed_cancel_first) {
+      assert.equal(cancel.job(), "succeeded");
+      assert.equal(cancel.state()?.reconciliation_outcome, "succeeded");
+    } else {
+      assert.equal(cancel.run([terminal], null).state, "conflict");
+      assert.equal(cancel.job(), "queued");
+      assert.equal(cancel.state()?.reconciliation_outcome, "unknown");
+    }
   });
 }
 

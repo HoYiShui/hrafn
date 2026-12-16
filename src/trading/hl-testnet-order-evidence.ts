@@ -1,8 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { native_order_status, type OrderObservation } from "../adapters/exchanges/hyperliquid/observations.js";
+import { fill_fact, native_order_status, type FillFact, type OrderObservation } from "../adapters/exchanges/hyperliquid/observations.js";
 import { Finance } from "../adapters/exchanges/wire.js";
-import type { TestnetAttemptScope, TestnetOrderIdentity } from "./hl-testnet-records.js";
+import { testnet_job } from "../contracts/hl-testnet.js";
+import { testnet_fill_evidence_version, type TestnetAttemptScope, type TestnetOrderIdentity } from "./hl-testnet-records.js";
 
 const exchange_time = z.int().nonnegative();
 const order_snapshot = z.object({ oid: z.string(), cloid: z.string(), created_at: exchange_time, exchange_updated_at: exchange_time,
@@ -171,18 +172,105 @@ export function has_testnet_fill_conflict(timeline: Pick<NonNullable<ReturnType<
 
 export type SnapshotCumulativeConflict = { kind: "snapshot_cumulative"; exchange_order_id: string; exchange_updated_at: number;
   snapshot_quantity: string; quantity_before_snapshot: string };
-const execution_quantity = z.object({ executed_at: exchange_time, quantity: z.string() });
-type ExecutionQuantity = z.output<typeof execution_quantity>;
+export const max_fill_range_ms = 24 * 60 * 60 * 1000;
+export const max_pending_fills = 2000;
+export const history_cursor = z.object({ start_ms: exchange_time, end_ms: exchange_time, through_ms: exchange_time })
+  .refine(({ start_ms, end_ms, through_ms }) => start_ms <= end_ms && end_ms <= through_ms && end_ms - start_ms < max_fill_range_ms);
+const fill_evidence = z.object({ fact: fill_fact, observed_at_ms: exchange_time });
+export type FillEvidence = z.output<typeof fill_evidence>;
+export const reconciliation_progress = z.object({ history: history_cursor.optional(),
+  reason: z.enum(["conflict", "unknown", "missing_fill_page", "saturated_fill_millisecond", "unretained_fill_evidence"]).optional(),
+  saturated_millisecond: z.boolean().optional(), first_saturated_ms: exchange_time.optional(),
+  pending_fills: z.array(fill_evidence).max(max_pending_fills).optional(),
+  fill_evidence_truncated: z.boolean().optional(), evidence_version: z.literal(testnet_fill_evidence_version).optional(),
+  legacy_fill_evidence_gap: z.boolean().optional() });
 
-export function get_testnet_saved_fill_bounds(db: DatabaseSync, order_ref: string, oid: string,
-  snapshots: readonly OrderSnapshot[], persisted_quantity: string | null) {
-  const fills = db.prepare("SELECT quantity,executed_at FROM fills WHERE order_id=? ORDER BY executed_at").all(order_ref)
-    .map(fill => execution_quantity.parse(fill));
-  const total = fills.reduce((sum, fill) => sum.plus(fill.quantity), new Finance(0));
-  return get_testnet_fill_history_bounds(oid, snapshots, fills, total, persisted_quantity);
+type SentPlacement = TestnetAttemptScope & { sent_at: number };
+
+export function list_testnet_deferred_child_fills(db: DatabaseSync, row: SentPlacement) {
+  const records = db.prepare(`SELECT content_json->'$.fills' fills FROM context_records WHERE session_id=? AND kind='observation'
+    AND created_at>=? AND account_id=? AND scope_json->>'attempt_ref'=? AND scope_json->>'binding_ref'=?
+    AND source='hyperliquid:testnet:deferred_child_fills'`).all(row.session_ref, row.sent_at, row.account_ref, row.attempt_ref, row.binding_ref);
+  return records.flatMap(record => fill_evidence.array().parse(JSON.parse(z.string().parse(record.fills))));
 }
 
-export function get_testnet_fill_history_bounds(oid: string, snapshots: readonly OrderSnapshot[], fills: readonly ExecutionQuantity[],
+export function list_testnet_scoped_fill_evidence({ account_ref, sent_at }: SentPlacement, market: string,
+  fills_since: number, evidence: readonly FillEvidence[]) {
+  const distinct = new Map<string, FillEvidence>();
+  for (const entry of evidence) {
+    const { fact, observed_at_ms } = entry;
+    if (fact.account_id !== account_ref || fact.market !== market || fact.exchange_namespace !== "perp"
+      || observed_at_ms < sent_at || fact.executed_at < fills_since || fact.executed_at > observed_at_ms) continue;
+    const key = JSON.stringify(fact);
+    if (!distinct.has(key)) distinct.set(key, entry);
+  }
+  return [...distinct.values()];
+}
+
+export function list_testnet_placement_fill_candidates(db: DatabaseSync, placement: SentPlacement, market: string) {
+  const job = db.prepare(`SELECT j.error_json FROM jobs j JOIN order_attempts a ON a.id=j.attempt_id
+    WHERE a.id=? AND a.account_id=? AND a.session_id=? AND a.binding_id=? AND a.operation_key='place' AND a.sent_at=?
+      AND a.request_json->>'mode'='hyperliquid_testnet' AND a.request_json->>'market'=?
+      AND j.kind='reconcile_order' AND j.dedupe_key='reconcile_order:'||a.id AND j.payload_json=?`)
+    .get(placement.attempt_ref, placement.account_ref, placement.session_ref, placement.binding_ref, placement.sent_at, market, testnet_job);
+  if (!job) return [];
+  const progress = reconciliation_progress.parse(JSON.parse(z.string().parse(job.error_json ?? "{}")));
+  // A conflicting placement round moves its pending candidates to the archive. They still bound independent reads.
+  const archived = progress.reason === "conflict" ? db.prepare(`SELECT content_json->'$.fills' fills FROM context_records
+    WHERE kind='observation' AND source='hyperliquid:testnet:fill_conflict' AND session_id=? AND account_id=? AND created_at>=?
+      AND scope_json->>'attempt_ref'=? AND scope_json->>'binding_ref'=?`)
+    .all(placement.session_ref, placement.account_ref, placement.sent_at, placement.attempt_ref, placement.binding_ref)
+    .flatMap(record => fill_evidence.array().parse(JSON.parse(z.string().parse(record.fills)))) : [];
+  return list_testnet_scoped_fill_evidence(placement, market, Math.max(0, placement.sent_at - 2000),
+    [...progress.pending_fills ?? [], ...list_testnet_deferred_child_fills(db, placement), ...archived]);
+}
+
+export const testnet_execution = z.object({ exchange_fill_id: z.string(), price: z.string(), quantity: z.string(), executed_at: exchange_time });
+export type TestnetExecution = z.output<typeof testnet_execution>;
+
+export function get_testnet_execution_quantity(fills: readonly Pick<TestnetExecution, "quantity">[]) {
+  return fills.reduce((quantity, fill) => quantity.plus(fill.quantity), new Finance(0));
+}
+
+type FillTarget = { order_ref: string; oid: string; identity: TestnetOrderIdentity };
+
+export function get_testnet_order_executions(db: DatabaseSync, account_ref: string, { order_ref, oid, identity }: FillTarget,
+  evidence: readonly FillEvidence[]) {
+  const by_id = new Map<string, FillFact>();
+  const new_fills: FillEvidence[] = [];
+  for (const entry of evidence) {
+    const { fact } = entry;
+    const prior = by_id.get(fact.exchange_fill_id);
+    if (prior && JSON.stringify(prior) === JSON.stringify(fact)) continue;
+    if (prior && (prior.exchange_order_id === oid || fact.exchange_order_id === oid)) return;
+    by_id.set(fact.exchange_fill_id, fact);
+    if (fact.exchange_order_id !== oid) continue;
+    if (fact.side !== identity.side) return;
+    const existing = db.prepare(`SELECT f.order_id,r.content_json FROM fills f JOIN context_records r ON r.id=f.observation_id
+      WHERE f.account_id=? AND f.exchange_namespace='perp' AND f.exchange_fill_id=?`).get(account_ref, fact.exchange_fill_id);
+    if (!existing) new_fills.push(entry);
+    else if (existing.order_id !== order_ref || existing.content_json !== JSON.stringify(fact)) return;
+  }
+  const saved = db.prepare("SELECT exchange_fill_id,price,quantity,executed_at FROM fills WHERE account_id=? AND exchange_namespace='perp' AND order_id=?")
+    .all(account_ref, order_ref).map(fill => testnet_execution.parse(fill));
+  const executions = [...saved, ...new_fills.map(({ fact }) => fact)].sort((a, b) => a.executed_at - b.executed_at);
+  for (const { exchange_fill_id, price } of executions) {
+    const candidate = by_id.get(exchange_fill_id);
+    const fill_price = new Finance(price);
+    if ((candidate && candidate.exchange_order_id !== oid)
+      || (identity.side === "buy" ? fill_price.gt(identity.price) : fill_price.lt(identity.price))) return;
+  }
+  return { executions, new_fills, total: get_testnet_execution_quantity(executions) };
+}
+
+export function get_testnet_saved_fill_bounds(db: DatabaseSync, account_ref: string, target: FillTarget,
+  snapshots: readonly OrderSnapshot[], persisted_quantity: string | null, pending: readonly FillEvidence[]) {
+  const checked = get_testnet_order_executions(db, account_ref, target, pending);
+  if (checked) return get_testnet_fill_history_bounds(target.oid, snapshots, checked.executions, checked.total, persisted_quantity);
+}
+
+export function get_testnet_fill_history_bounds(oid: string, snapshots: readonly OrderSnapshot[],
+  fills: readonly Pick<TestnetExecution, "quantity" | "executed_at">[],
   execution_quantity: InstanceType<typeof Finance>, persisted_quantity: string | null) {
   let first_gap_at: number | undefined;
   let first_positive_snapshot_at = Infinity;
