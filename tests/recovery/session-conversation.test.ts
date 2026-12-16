@@ -100,7 +100,7 @@ async function setup_for_tests(t: TestContext, respond: (body: string, res: Serv
 
 const memory_request = z.object({ messages: z.array(z.object({ role: z.string(), content: z.unknown() })) });
 const ema_preference = "这次临时看 EMA20，帮我记住这个偏好。";
-const memory_notice = /记忆.*未成功.*上下文记录.*重试/s;
+const memory_notice = /这条记忆未保存/;
 
 for (const ending of ["text", "done", "no_reply", "retry", "mixed", "withdraw_text", "finish_text"] as const) {
   test(`Session makes a rejected EMA20 memory visible through ${ending}`, async t => {
@@ -173,12 +173,14 @@ for (const ending of ["text", "done", "no_reply", "retry", "mixed", "withdraw_te
       if (ending === "retry") assert.equal(result.text, claim);
       else {
         assert.match(String(result.text), memory_notice);
+        if (ending === "text") assert.equal(result.text, "这条记忆未保存。请单独重发要记住的内容。");
         assert.ok(!String(result.text).includes(claim));
         if (ending === "mixed") {
           assert.deepEqual(calls.filter(call => call.status !== "succeeded").map(call => call.tool_name), ["record_memory"]);
           assert.ok(calls.some(call => call.tool_name === "register_watch" && call.status === "succeeded"), JSON.stringify(calls));
           assert.match(String(result.text), /已保存 1 项观察登记/);
-          assert.match(String(result.text), /单独.*提问/);
+          assert.match(String(result.text), /请单独重发要记住的内容/);
+          assert.doesNotMatch(String(result.text), /其他请求|上下文记录|invalid_reference/);
           assert.ok(!String(result.text).includes(independent_reply));
           assert.ok(String(result.text).length <= 4096);
           assert.equal(app.db.prepare("SELECT count(*) n FROM watches").get()?.n, 1);
@@ -1127,8 +1129,8 @@ for (const truncated of [true, false]) {
       for (const call of results) assert.equal(JSON.parse(call.content).record_ref, record?.id);
       assert.equal(withdrawn.reason, "not_withdrawable");
       assert.equal(app.state("reported"), "pending");
-      assert.match(String(failure.notice), /finish_text/);
-      assert.ok(String(failure.notice).includes(String(record?.id)));
+      assert.match(String(failure.notice), /已保存 1 条记录/);
+      assert.ok(String(failure.notice).endsWith(`POST /v1/sessions/<session_ref>\n${JSON.stringify({ kind: "finish_text", input_ref })}`));
       assert.equal((await app.post(session, finish, "premature")).reason, "not_finishable");
       assert.equal((await app.post(await app.create("Other"), finish)).reason, "not_finishable");
       assert.equal(app.state("reported"), "pending");

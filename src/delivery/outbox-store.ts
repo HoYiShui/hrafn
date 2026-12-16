@@ -10,7 +10,7 @@ import { is_position_review_current, position_review_prefix } from "../context/p
 import { testnet_grant, testnet_read_access } from "../contracts/hl-testnet.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
 import { failed_session_input, failed_session_input_ref } from "../runtime/session-queue.js";
-import { get_failed_text_notice, model_pause_notice } from "../runtime/session-text.js";
+import { get_failed_text_notice, is_failed_text_notice_current, legacy_model_pause_notice, model_pause_notice } from "../runtime/session-text.js";
 import { define_operation } from "../store/db-operation.js";
 import { market_watch_reply } from "../contracts/watch.js";
 import { applicable, build_watch_list, current_follow_up, current_market_watch } from "../watch/lifecycle.js";
@@ -225,9 +225,10 @@ function is_general_model_pause_current(db: DatabaseSync, claim: z.infer<typeof 
     JOIN agent_runs r ON r.id=e.run_id AND r.scope_id=e.scope_id
     WHERE m.id=? AND m.operation='send' AND e.source=?
       AND json_extract(e.payload_json,'$.target')=m.target_snapshot_json
-      AND ${pending_telegram_input} AND ${general_model_pause} AND json_extract(m.content_json,'$.text')=?
+      AND ${pending_telegram_input} AND ${general_model_pause}
+      AND m.content_json->>'$.text' IN (?,?)
       AND NOT EXISTS (SELECT 1 FROM outbox_messages reply WHERE reply.dedupe_key='${telegram_reply}'||e.id)`)
-    .get(input_ref, claim.id, claim.source, model_pause_notice);
+    .get(input_ref, claim.id, claim.source, model_pause_notice, legacy_model_pause_notice);
   return typeof row?.user_id === "string" && claim.users.includes(row.user_id);
 }
 
@@ -340,8 +341,7 @@ function is_telegram_session_reply_current(db: DatabaseSync, claim: z.infer<type
   if (!row || typeof row.user_id !== "string" || !claim.users.includes(row.user_id)) return false;
   if (prefix === telegram_pending) return row.input_kind === "user_message" && row.semantic_status === "pending" && row.run_id === null;
   if (prefix === telegram_failed) return row.input_kind === "user_message" && row.semantic_status === "pending"
-    && row.input_failed === 1 && (row.text === get_failed_text_notice(db, input_ref)
-      || row.text === get_failed_text_notice(db, input_ref, "legacy"));
+    && row.input_failed === 1 && is_failed_text_notice_current(db, input_ref, row.text);
   if (row.processing_kind === "telegram_command") return row.input_kind === "user_message";
   if (row.matches_receipt !== 1) return false;
   if (row.processing_kind === "session") {

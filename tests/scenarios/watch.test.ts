@@ -372,10 +372,13 @@ test("core recovers an overdue timer and a review once without opening an order"
   assert.equal(trace.follow_up.length, 2);
   assert.deepEqual(new Set(events.all().map(row => row.id)), new Set([retained, timer.watch_ref]));
   for (const event of events.all()) {
-    assert.match(String(event.text), /分析暂停/);
+    assert.match(String(event.text), /\/discuss [\da-f-]+ <回复>/u);
     if (event.id === timer.watch_ref) {
       assert.ok(String(event.text).includes(utc));
       assert.ok(String(event.text).includes(`${time_zone} 当地时间 ${local}`));
+      assert.match(String(event.text), /提案项仍暂缓，交易须另行确认/u);
+    } else {
+      assert.match(String(event.text), /当前缺少新行情，请核对「前低」/u);
     }
     assert.equal(watch(String(event.id))?.trigger_generation, 1);
   }

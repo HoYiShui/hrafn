@@ -458,7 +458,7 @@ test("HTTP Session history shows completed market Watch replies", { timeout: 30_
   assert.equal(last.length, 2);
   assert.deepEqual(last.map(row => row.event.kind), ["market_observation", "observation"]);
   assert.equal(last[0]?.message_ref, public_ref);
-  assert.match(last[1]?.text ?? "", /固定提醒.*模型分析暂停/);
+  assert.match(last[1]?.text ?? "", /计划复查.*当前缺少新行情/);
   assert.deepEqual(await read_all_follow_up_for_tests(), last);
   assert.deepEqual((await read_cli_for_tests()).follow_up, last);
   assert.deepEqual((await read_for_tests(continue_for_tests(before_revoke, 100))).follow_up, []);
@@ -510,7 +510,7 @@ test("Session history keeps its first page's publication boundary", { timeout: 2
   const cursor = z.string().parse((await read_for_tests(1)).next_cursor);
   const before = await read_for_tests(100, cursor);
   assert.deepEqual(before.follow_up.map(row => [row.seq, row.event.kind]), [[7, "observation"]]);
-  assert.match(before.follow_up[0]?.text ?? "", /固定提醒/);
+  assert.match(before.follow_up[0]?.text ?? "", /计划复查/);
   const middle_cursor = z.string().parse((await read_for_tests(1, cursor)).next_cursor);
 
   const raw_cursor = JSON.parse(Buffer.from(cursor.split(".")[0] ?? "", "base64url").toString("utf8"));

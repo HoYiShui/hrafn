@@ -74,7 +74,7 @@ test("one Topic retains both as-of views, reopens A9 without a client and accept
   await wait_for_for_tests(() => received().length === 1);
   assert.equal(received()[0]?.message_thread_id, topic_id);
   const notice = String(received()[0]?.text);
-  for (const fact of ["回放", "63358.3", "62321.4", "5.74%", "日线", "未知", "复核止盈", "分析暂停"]) assert.ok(notice.includes(fact));
+  for (const fact of ["回放", "63358.3", "62321.4", "5.74%", "日线", "未知", "复核止盈", "是否继续讨论？"]) assert.ok(notice.includes(fact), fact);
   assert.doesNotMatch(notice, /Binance|大单|减半|99999/);
   const input = z.uuid().parse(db.prepare("SELECT id FROM inbox_events WHERE kind='watch'").get()?.id);
   core.child.kill("SIGKILL");

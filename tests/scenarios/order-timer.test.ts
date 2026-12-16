@@ -81,7 +81,9 @@ test("a partial order deferral independently schedules a discussion and survives
   const follow_ups = f.follow_ups();
   assert.equal(follow_ups.length, 1);
   assert.equal(JSON.parse(String(follow_ups[0]?.payload_json)).watch_ref, watch_ref);
-  assert.match(String(follow_ups[0]?.text), /复议合成 BTC[\s\S]*仅重开讨论，未批准交易/u);
+  t.diagnostic(String(follow_ups[0]?.text));
+  assert.equal(follow_ups[0]?.text, `复议时间已到（UTC ${new Date(due_at_ms).toISOString()}）。复议合成 BTC。\n`
+    + `预约涉及的提案项仍暂缓，交易须另行确认。\n/discuss ${follow_ups[0]?.id} <回复>`);
   assert.equal(f.watch(watch_ref)?.trigger_generation, 1);
   assert.equal(f.status(f.btc), "deferred");
   assert.equal(f.status(eth), "proposed");

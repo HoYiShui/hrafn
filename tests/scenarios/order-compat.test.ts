@@ -378,7 +378,7 @@ test("a pre-item discussion timer follows the deferred proposal and resolves by 
   assert.equal(duplicate, undefined);
   assert.equal(follow_up.source_event_id, `${watch_ref}:1`);
   assert.equal(follow_up.semantic_status, "pending");
-  assert.match(z.string().parse(follow_up.text), /旧复议提醒[\s\S]*仅重开讨论，未批准交易/u);
+  assert.match(z.string().parse(follow_up.text), /旧复议提醒[\s\S]*仍暂缓，交易须另行确认/u);
   assert.equal(JSON.parse(z.string().parse(follow_up.payload_json)).proposal_ref, order.proposal_ref);
   const follow_up_ref = z.uuid().parse(follow_up.id);
   assert.equal((await post({ kind: "discuss", follow_up_ref: watch_ref, text: "复核旧安排" })).reason, "invalid_follow_up");

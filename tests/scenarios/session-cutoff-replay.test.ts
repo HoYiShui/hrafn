@@ -234,9 +234,11 @@ test("Session replays cutoff evidence, the A9–U11 discussion and U12 approval 
   const [notice] = notices();
   assert.equal(notices().length, 1);
   const { input_ref, text } = z.object({ input_ref: z.uuid(), text: z.string() }).parse(notice);
-  for (const detail of ["历史合成回放", "59917.3", "63358.3", "62321.4", "5.74%", "仅为部分迹象", "复核原止盈条件",
-    "是否继续讨论？", "日线尚未确认", "成交量、主动买入、盘口、清算及 ADL 未知", "未批准交易"])
-    assert.ok(text.includes(detail), detail);
+  for (const detail of ["历史合成回放", "59917.3", "63358.3", "62321.4", "5.74%", "收回前一 UTC 日低点", "复核原止盈条件",
+    "日线与流动性尚未确认", "成交量、主动买入、盘口、清算及 ADL 未知", "是否继续讨论？",
+    `/discuss ${input_ref} <回复>`]) assert.ok(text.includes(detail), detail);
+  const jobs = db.prepare("SELECT item_id,status FROM jobs WHERE scope_id=? AND kind='submit_order' ORDER BY rowid");
+  assert.deepEqual(jobs.all(scope_ref), []);
   const watch_input = get_session_input(db, scope_ref, input_ref);
   assert.equal(watch_input.kind, "watch");
   const watch_event = object.parse(watch_input.event);
@@ -355,7 +357,6 @@ test("Session replays cutoff evidence, the A9–U11 discussion and U12 approval 
     assert.ok(item.includes(`比例 0.5 × 空仓 ${position}（${basis.record_ref} v1`), item);
     assert.ok(item.includes("；按展示空仓数量减半；floor\n保护 未要求"), item);
   }
-  const jobs = db.prepare("SELECT item_id,status FROM jobs WHERE scope_id=? AND kind='submit_order' ORDER BY rowid");
   assert.deepEqual(jobs.all(scope_ref), []);
 
   // U12 has structured button semantics. Select in reverse display order so each new approval can

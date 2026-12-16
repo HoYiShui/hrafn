@@ -78,7 +78,7 @@ async function round_for_tests(t: TestContext) {
   for (const row of rows) {
     assert.ok(trace.follow_up.some(entry => entry.input_ref === row.id));
     assert.equal(received.filter(msg => msg.message_thread_id === topic_id && msg.text === row.text).length, 1);
-    assert.match(String(row.text), /模型分析暂停/);
+    assert.match(String(row.text), /\/discuss .* <\u56DE\u590D>/);
     assert.doesNotMatch(String(row.text), /已取消/);
     if (row.watch_ref === matching) continue;
     assert.equal(row.due, due_at_ms);

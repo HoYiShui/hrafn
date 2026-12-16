@@ -1004,8 +1004,8 @@ for (const scenario of ["original correction", "earlier witness", "late correcti
         assert.equal(snapshot.context.memory_save_failed, true);
         continuation.complete_for_tests("Synthetic unverified model reply");
         const delivered = f.deliver_for_tests("502");
-        assert.match(delivered, /已核实保存 1 项记忆/);
-        assert.match(delivered, /有 1 项记忆保存请求未成功/);
+        assert.match(delivered, /已保存 1 项记忆/);
+        assert.match(delivered, /1 项记忆未保存/);
         assert.doesNotMatch(delivered, /Synthetic unverified model reply|Synthetic abandoned batch/);
       }
     }

@@ -11,7 +11,7 @@ import { are_model_facts_current, build_episode_context, get_episode_evidence_co
   has_readable_recap_body, is_episode_evidence, is_session_recap } from "./episode-history.js";
 import { can_reference_position_review } from "./position-review.js";
 import { are_session_clarification_targets_current, get_clarification_effect_refs, get_legacy_memory_clarification,
-  legacy_memory_notice, memory_clarification_question } from "./session-clarifications.js";
+  memory_clarification_question } from "./session-clarifications.js";
 import { get_input_attribution_summary } from "./session-results.js";
 import { get_session_history_result, is_session_history_snapshot_current, list_input_watch_registrations, type WatchCancellationBatch } from "./session-search.js";
 import { create_delivered_watch_close_reader, get_watch_request_contexts, type LegacyWatchBatch, type WatchReadReceipt } from "./watch-closes.js";
@@ -273,11 +273,15 @@ export function get_input_memory_failure(db: DatabaseSync, input_ref: string, ba
   if (failed || unavailable) return { saved, failed, unavailable };
 }
 
-export function build_memory_failure_notice({ saved, failed, unavailable }: z.infer<typeof memory_failure_state>) {
-  return [saved ? `本条输入已核实保存 ${saved} 项记忆。` : "",
-    failed ? `本条输入有 ${failed} 项记忆保存请求未成功。` : "",
-    unavailable ? `本条输入有 ${unavailable} 项记忆曾写入，当前无法核实有效保存。` : "",
-    "请使用当前可读、未被替换的上下文记录及其准确版本重试。若依据只有本条消息，请先将其记录为证据。"].join("");
+export function build_memory_failure_summary({ saved, failed, unavailable }: z.infer<typeof memory_failure_state>) {
+  if (failed === 1 && !saved && !unavailable) return "这条记忆未保存。";
+  return [saved ? `已保存 ${saved} 项记忆。` : "", failed ? `${failed} 项记忆未保存。` : "",
+    unavailable ? `${unavailable} 项记忆暂无法核实。` : ""].filter(Boolean).join(" ");
+}
+
+export function build_memory_failure_notice(failure: z.infer<typeof memory_failure_state>) {
+  const next_step = failure.saved || failure.unavailable ? "请先核对已保存的记忆，再单独发来缺失的内容。" : "请单独重发要记住的内容。";
+  return `${build_memory_failure_summary(failure)}${next_step}`;
 }
 
 export function read_session_history(db: DatabaseSync, session: string, active: string, query: SessionHistoryQuery) {
@@ -714,10 +718,12 @@ export function count_input_clarification_closures(db: DatabaseSync, session: st
 export function get_legacy_memory_clarification_reply(db: DatabaseSync, message_ref: string, input_ref: string,
   { require_current = true }: { require_current?: boolean } = {}) {
   const legacy = get_legacy_memory_clarification(db, message_ref, input_ref);
-  if (!legacy || !get_input_memory_failure(db, input_ref)) return;
+  if (!legacy) return;
+  const memory = get_input_memory_failure(db, input_ref);
+  if (!memory) return;
   if (require_current && (!are_session_clarification_targets_current(db, legacy.session_ref, legacy.targets)
     || !is_model_session_context_current(db, legacy.session_ref, input_ref, legacy.request_json))) return;
-  return `${legacy_memory_notice}\n${memory_clarification_question}`;
+  return `${build_memory_failure_summary(memory)}\n${memory_clarification_question}`;
 }
 
 export function is_session_reply_current(db: DatabaseSync, input_ref: string) {
