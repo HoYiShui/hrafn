@@ -3400,6 +3400,110 @@ test("Testnet v21 bounds replay evidence and keeps it with the original group", 
   assert.deepEqual({ ...comparison }, { kind: "fill_id_ownership", id: `BTC:${at}:1`, oid: "42", versions: 1 });
 });
 
+for (const mode of ["all booked", "one booked", "another account", "previously truncated"] as const) {
+  test(`Testnet v22 reclaims booked outside fill IDs (${mode})`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: true });
+    const ledger = mode === "another account"
+      ? await create_fixture_for_tests(t, { db_path: f.path, address: `0x${"ac".repeat(20)}` }) : f;
+    const at = Math.max(f.sent_at, ledger.sent_at) + 500;
+    const other = { identity: { ...f.parent, cloid: `0x${"ab".repeat(16)}` }, oid: 99 };
+    const observed_other = f.place_group_for_tests([other.identity]);
+    observed_other.run([f.order_for_tests("open", "1", at - 1, other)]);
+    const outside = Array.from({ length: 2000 }, (_, index) => ({
+      ...f.fill_for_tests(at, "0.0004", "100", index + 1), oid: other.oid,
+    }));
+    const id = (tid: number) => `BTC:${at}:${tid}`;
+    const progress = () => z.object({ outside_fill_ids: z.string().array().optional(), reason: z.string().optional(),
+      fill_evidence_truncated: z.boolean().optional() }).parse(JSON.parse(String(
+      f.db.prepare("SELECT error_json FROM jobs WHERE attempt_id=?").get(f.place.attempt_ref)?.error_json)));
+    const parent_fill = f.fill_for_tests(at, "0.25", "100", 3000);
+    f.place.run([f.order_for_tests("open", "0.75", at)], [parent_fill, ...outside.slice(0, 1000)]);
+    f.place.run([], outside.slice(1000));
+    const original_ids = outside.map(fill => id(fill.tid));
+    assert.deepEqual(progress(), { outside_fill_ids: original_ids });
+    assert.deepEqual(f.place.notices_for_tests(), ["fill"]);
+    const old_gap = mode === "previously truncated";
+    if (old_gap) {
+      f.place.run([], [{ ...outside[0], tid: 2001 }]);
+      assert.deepEqual(progress(), { outside_fill_ids: original_ids, reason: "unretained_fill_evidence", fill_evidence_truncated: true });
+    }
+    const other_attempt = ledger === f ? observed_other : ledger.place_group_for_tests([other.identity]);
+    const booked = mode === "one booked" ? outside.slice(0, 1) : outside;
+    assert.equal(other_attempt.run([ledger.order_for_tests("open", "1", at - 1, other)], booked.slice(0, 1000)).state, "succeeded");
+    if (booked.length > 1000) assert.equal(other_attempt.run([], booked.slice(1000)).state, "succeeded");
+    assert.deepEqual(f.db.prepare(`SELECT f.exchange_fill_id FROM fills f JOIN orders o ON o.id=f.order_id
+      WHERE f.account_id=? AND f.exchange_namespace='perp' AND o.attempt_id=? ORDER BY f.rowid`)
+      .all(ledger.access.account_ref, other_attempt.attempt_ref).map(row => row.exchange_fill_id), booked.map(fill => id(fill.tid)));
+
+    await f.restart_for_tests();
+    const fresh = { ...outside[0], tid: old_gap ? 2002 : 2001 };
+    const target = { identity: f.take_profit, oid: 43 };
+    const overflow = old_gap || mode === "another account";
+    const summary = f.place.run([f.order_for_tests("canceled", "0.75", at + 1), f.order_for_tests("canceled", "1", at + 1, target)],
+      [parent_fill, ...outside.slice(0, 1), ...outside.slice(-1), fresh, fresh]);
+    assert.deepEqual(f.place.notices_for_tests(), ["fill", overflow ? "manual_review" : "protection_failed"]);
+    assert.deepEqual([summary.state, summary.history_complete, summary.protection],
+      ["succeeded", false, overflow ? "unknown" : "insufficient"]);
+    const expected_ids = mode === "another account" ? original_ids
+      : [...(mode === "one booked" ? original_ids.slice(1) : []), id(fresh.tid)];
+    const remaining = progress();
+    assert.equal(remaining.outside_fill_ids?.length, expected_ids.length);
+    assert.deepEqual(remaining, { outside_fill_ids: expected_ids,
+      ...(overflow ? { reason: "unretained_fill_evidence", fill_evidence_truncated: true } : {}) });
+    if (!overflow) {
+      const notice = f.db.prepare(`SELECT content_json->>'$.text' text FROM outbox_messages
+        WHERE content_json->>'attempt_ref'=? AND content_json->>'kind'='protection_failed'`).get(f.place.attempt_ref);
+      assert.match(String(notice?.text), /仍有 0\.25 未由组内保护成交平掉/u);
+      assert.equal(f.place.state()?.manual_review_requested_at, null);
+    }
+    await f.restart_for_tests();
+    assert.deepEqual(f.place.run([], [parent_fill, fresh]), summary);
+    assert.deepEqual(f.place.notices_for_tests(), ["fill", overflow ? "manual_review" : "protection_failed"]);
+    if (mode === "all booked") {
+      assert.equal(f.place.run([], [{ ...outside[0], oid: parent_fill.oid }]).state, "conflict");
+      assert.deepEqual(f.place.notices_for_tests(), ["fill", "protection_failed", "manual_review"]);
+    }
+  });
+}
+
+test("Testnet v22 keeps the outside claim of a fill booked by the group", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: true });
+  const at = f.sent_at + 20;
+  const other = { identity: { ...f.parent, cloid: `0x${"ab".repeat(16)}` }, oid: 99 };
+  f.place_group_for_tests([other.identity]).run([f.order_for_tests("open", "1", at - 1, other)]);
+  const local = f.fill_for_tests(at, "0.25");
+  const parent = f.order_for_tests("open", "1", at - 1);
+  assert.equal(f.place.run([parent], [{ ...local, oid: other.oid }]).state, "succeeded");
+
+  // Model a group fill already booked by an older reconciliation path.
+  const observation = parse_exchange_observation(f.scope, { scope: f.scope, market: "BTC", source: "rest_fills",
+    aggregate_by_time: false, observed_at_ms: at, text: JSON.stringify([local]) });
+  assert.equal(observation.kind, "fills");
+  const [fact] = observation.fills;
+  assert.ok(fact);
+  const { order_ref, binding_ref } = z.object({ order_ref: z.uuid(), binding_ref: z.uuid() }).parse(f.db.prepare(`SELECT o.id order_ref,
+    a.binding_id binding_ref FROM orders o JOIN order_attempts a ON a.id=o.attempt_id WHERE a.id=?`).get(f.place.attempt_ref));
+  run_transaction(f.db, "write", 1, undefined, () => {
+    const scope = { attempt_ref: f.place.attempt_ref, account_ref: f.access.account_ref, session_ref: f.session_ref, binding_ref };
+    const ref = record_testnet_evidence(f.db, scope, "observation", "rest_fills", fact, at);
+    f.db.prepare(`INSERT INTO fills (id,account_id,exchange_namespace,exchange_fill_id,order_id,origin_session_id,attribution_source,
+      price,quantity,fee,fee_asset,observation_id,executed_at,recorded_at) VALUES (?,?,'perp',?,?,?,'submission',?,?,?,?,?,?,?)`)
+      .run(randomUUID(), scope.account_ref, fact.exchange_fill_id, order_ref, scope.session_ref,
+        fact.price, fact.quantity, fact.fee, fact.fee_asset, ref, fact.executed_at, at);
+  });
+
+  await f.restart_for_tests();
+  assert.equal(f.place.run([], [{ ...local, oid: other.oid, tid: 2 }]).state, "succeeded");
+  const stored = f.db.prepare(`SELECT error_json->'$.outside_fill_ids' ids FROM jobs WHERE attempt_id=?`).get(f.place.attempt_ref);
+  assert.equal(stored?.ids, JSON.stringify([fact.exchange_fill_id, `BTC:${at}:2`]));
+  await f.restart_for_tests();
+  assert.equal(f.place.run([], [local, local]).state, "conflict");
+  const comparison = f.db.prepare(`SELECT content_json->>'$.comparison.kind' kind, content_json->>'$.comparison.exchange_fill_id' id
+    FROM context_records WHERE source='hyperliquid:testnet:fill_conflict' AND scope_json->>'attempt_ref'=?`).get(f.place.attempt_ref);
+  assert.deepEqual({ ...comparison }, { kind: "fill_id_ownership", id: fact.exchange_fill_id });
+  assert.deepEqual(f.place.notices_for_tests(), ["manual_review"]);
+});
+
 test("Testnet v20 checks a fill ID before its echoed parent is linked", async t => {
   const f = await create_fixture_for_tests(t, { grouped: true });
   f.place.record_receipt_for_tests([build_report_for_tests(f.parent, "42")]);

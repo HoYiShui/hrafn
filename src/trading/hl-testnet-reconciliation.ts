@@ -403,32 +403,26 @@ function list_testnet_fill_order_owners(db: DatabaseSync, row: Row, evidence: re
 
 function get_testnet_outside_fill_ids_bounded(db: DatabaseSync, row: Row, fills: readonly FillEvidence[],
   owners: ReturnType<typeof list_testnet_fill_order_owners>, group_oids: ReadonlySet<string>, prior_ids: readonly string[]) {
-  const outside_ids = new Set(prior_ids);
-  const new_ids = new Set<string>();
+  const prior_outside_ids = new Set(prior_ids);
+  const outside_ids = new Set(prior_outside_ids);
   for (const { fact: { exchange_order_id, exchange_fill_id } } of fills) {
     const owner = owners.get(exchange_order_id);
     if (owner && owner !== row.attempt_ref) {
-      if (!outside_ids.has(exchange_fill_id)) new_ids.add(exchange_fill_id);
-    } else if (group_oids.has(exchange_order_id) && outside_ids.has(exchange_fill_id)) {
+      outside_ids.add(exchange_fill_id);
+    } else if (group_oids.has(exchange_order_id) && prior_outside_ids.has(exchange_fill_id)) {
       throw new TestnetEvidenceConflict(undefined, { kind: "fill_id_ownership", exchange_fill_id });
     }
   }
-  let truncated = false;
-  if (new_ids.size > 0) {
-    const booked = new Set(db.prepare(`SELECT exchange_fill_id FROM fills WHERE account_id=? AND exchange_namespace='perp'
-      AND exchange_fill_id IN (SELECT value FROM json_each(?))`).all(row.account_ref, JSON.stringify([...new_ids]))
-      .map(fill => fill.exchange_fill_id));
-    for (const id of new_ids) {
-      if (booked.has(id)) continue;
-      if (outside_ids.size === max_pending_fills) {
-        truncated = true;
-        break;
-      }
-      // A known order's Attempt cannot change. Its fill ID alone suffices to compare with a local leg on replay.
-      outside_ids.add(id);
-    }
+  if (outside_ids.size > 0) {
+    // Another Attempt's booking preserves outside ownership. A booking by this group leaves the outside claim relevant.
+    const booked_outside = db.prepare(`SELECT f.exchange_fill_id FROM fills f JOIN orders o
+      ON o.id=f.order_id AND o.account_id=f.account_id AND o.exchange_namespace=f.exchange_namespace
+      WHERE f.account_id=? AND f.exchange_namespace='perp' AND o.attempt_id<>?
+        AND f.exchange_fill_id IN (SELECT value FROM json_each(?))`)
+      .all(row.account_ref, row.attempt_ref, JSON.stringify([...outside_ids]));
+    for (const { exchange_fill_id } of booked_outside) outside_ids.delete(z.string().parse(exchange_fill_id));
   }
-  return { outside_fill_ids: [...outside_ids], truncated };
+  return { outside_fill_ids: [...outside_ids].slice(0, max_pending_fills), truncated: outside_ids.size > max_pending_fills };
 }
 
 function get_testnet_cancel_outcome(db: DatabaseSync, row: Row,
