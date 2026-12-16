@@ -33,11 +33,12 @@ const stop_loss = testnet_order_identity.parse({ role: "stop_loss", cloid: `0x${
 const day_ms = 24 * 60 * 60 * 1000;
 
 async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped = false, age_ms = 5000, quantity = "1",
-  take_profit_quantity = quantity }: {
+  take_profit_quantity = quantity, db_path, address = account_address }: {
   side?: "buy" | "sell"; grouped?: boolean | "both"; age_ms?: number; quantity?: string; take_profit_quantity?: string;
+  db_path?: string; address?: string;
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "hrafn-tn-evidence-"));
-  const path = join(dir, "synthetic.sqlite");
+  const path = db_path ?? join(dir, "synthetic.sqlite");
   let db = new DatabaseSync(path);
   t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
   await initialize_connection(db, 500);
@@ -49,15 +50,15 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
     await initialize_connection(db, 500);
   }
   const account_ref = randomUUID();
-  const access = { account_ref, account_address, read_revision: 1 };
-  const scope = testnet_scope.parse({ account_id: account_ref, external_account_id: account_address, exchange: "hyperliquid", network: "testnet" });
+  const access = { account_ref, account_address: address, read_revision: 1 };
+  const scope = testnet_scope.parse({ account_id: account_ref, external_account_id: address, exchange: "hyperliquid", network: "testnet" });
   const market = "BTC";
   const parent = testnet_order_identity.parse({ role: "parent", cloid, quantity, price: "100", side, reduce_only: false });
   const take_profit = testnet_order_identity.parse({ ...child, quantity: take_profit_quantity,
     ...(side === "sell" && { side: "buy", price: stop_loss.price, trigger_price: stop_loss.trigger_price }) });
   const stop = side === "buy" ? { ...stop_loss, quantity: parent.quantity }
     : { ...stop_loss, quantity: parent.quantity, side: "buy" as const, price: child.price, trigger_price: child.trigger_price };
-  const grant = testnet_grant.parse({ grant_ref: randomUUID(), account_ref, account_address, signer_address: `0x${"56".repeat(20)}`,
+  const grant = testnet_grant.parse({ grant_ref: randomUUID(), account_ref, account_address: address, signer_address: `0x${"56".repeat(20)}`,
     read_revision: 1, starts_at_ms: now - 1000, expires_at_ms: now + 60_000, market,
     max_order_usdc: "200", max_total_usdc: "400", max_actions: 4, allow_cancel: false });
   function record_for_tests(operation: object, at = now): unknown {
@@ -68,7 +69,7 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
   }
   const { session_ref, system_ref, binding_ref, scope_ref } = run_transaction(db, "write", 1, undefined, () => {
     account_read_operations.confirm_read_authorization.run(db, { account_ref, now,
-      configured: { account_ref, exchange: "hyperliquid", network: "TESTNET", external_account_id: account_address },
+      configured: { account_ref, exchange: "hyperliquid", network: "TESTNET", external_account_id: address },
       confirmation: { action: "grant", confirmed: true, expected_revision: 0 } });
     const { session_ref, system_ref } = z.object({ session_ref: z.uuid(), system_ref: z.uuid() })
       .parse(record_for_tests({ kind: "create", args: { name: "Synthetic reconciliation evidence" } }));
@@ -80,7 +81,7 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
     return { session_ref, system_ref, binding_ref, scope_ref };
   });
 
-  function start_attempt_for_tests(operation: { operation_key: "place" } | { operation_key: "cancel";
+  function start_attempt_for_tests(operation: { operation_key: "place"; orders: TestnetOrderIdentity[] } | { operation_key: "cancel";
     target: z.input<typeof testnet_cancel_target>; preflight: ObservationEnvelope;
     reply: "acknowledged" | "rejected" | "unresolved" | undefined }, at: number) {
     return run_transaction(db, "write", 1, undefined, () => {
@@ -114,10 +115,9 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
       const receipt_ref = cancel && operation.reply ? record_testnet_evidence(db, evidence_scope, "receipt", "submission",
         operation.reply === "unresolved" ? { kind: "unresolved" } : { kind: "cancel_report", state: operation.reply }, at + 20) : null;
       const request = testnet_request.parse({ mode: "hyperliquid_testnet", market, scope, operation_key: operation.operation_key,
-        client_order_id: cancel ? `0x${"78".repeat(16)}` : cloid, signer_address: `0x${"56".repeat(20)}`,
+        client_order_id: cancel ? `0x${attempt_ref.replaceAll("-", "")}` : operation.orders[0]?.cloid, signer_address: `0x${"56".repeat(20)}`,
         grant: { grant_ref: randomUUID(), fingerprint: "0".repeat(64) }, read_revision: 1, nonce: at, expires_at_ms: now,
-        notional_usdc: "100", action_hash: "0".repeat(64), ...(cancel ? { target: operation.target }
-          : { orders: [parent, ...(grouped ? [take_profit] : []), ...(grouped === "both" ? [stop] : [])] }) });
+        notional_usdc: "100", action_hash: "0".repeat(64), ...(cancel ? { target: operation.target } : { orders: operation.orders }) });
       db.prepare(`INSERT INTO order_attempts (id,item_id,account_id,session_id,binding_id,client_order_id,operation_key,request_json,
         calculation_record_id,receipt_record_id,status,schema_version,created_at,sent_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?,?)`)
         .run(attempt_ref, item_ref, account_ref, session_ref, binding_ref, request.client_order_id, request.operation_key,
@@ -147,6 +147,10 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
           run_transaction(db, "write", 1, undefined, () => testnet_execution_operations.record_testnet_submission.run(db,
             { attempt_ref, receipt: { kind: "order_reports", orders } }));
         },
+        record_cancel_receipt_for_tests() {
+          run_transaction(db, "write", 1, undefined, () => testnet_execution_operations.record_testnet_submission.run(db,
+            { attempt_ref, receipt: { kind: "cancel_report", state: "acknowledged" } }));
+        },
         notices_for_tests: () => db.prepare(`SELECT content_json->>'kind' kind FROM outbox_messages
           WHERE content_json->>'attempt_ref'=? ORDER BY rowid`).all(attempt_ref).map(row => row.kind),
         state: () => db.prepare("SELECT status,reconciliation_outcome,manual_review_requested_at FROM order_attempts WHERE id=?").get(attempt_ref),
@@ -169,7 +173,10 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
   function fill_for_tests(time: number, sz: string, px = "100", tid = 1) {
     return { coin: market, side: side === "buy" ? "B" : "A", oid: 42, time, sz, px, tid, hash: `0x${"a".repeat(64)}`, fee: "0", feeToken: "USDC" };
   }
-  const place = start_attempt_for_tests({ operation_key: "place" }, sent_at);
+  function place_group_for_tests(orders: TestnetOrderIdentity[]) {
+    return start_attempt_for_tests({ operation_key: "place", orders }, sent_at);
+  }
+  const place = place_group_for_tests([parent, ...(grouped ? [take_profit] : []), ...(grouped === "both" ? [stop] : [])]);
   const order = () => db.prepare("SELECT id,status,filled_quantity,parent_order_id FROM orders WHERE exchange_order_id='42'").get();
   const cancel_at = sent_at + 2500;
   function cancel_for_tests(reply: "acknowledged" | "rejected" = "acknowledged") {
@@ -178,10 +185,13 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
       preflight: order_for_tests("open", "0.7", sent_at + 10, { by_oid: true, observed_at: cancel_at - 70 }) }, cancel_at);
   }
   function get_protected_target_for_tests(identity: TestnetOrderIdentity, oid: number, updated_at: number, original_ref = place.attempt_ref) {
-    const order_ref = z.uuid().parse(db.prepare("SELECT id FROM orders WHERE exchange_order_id=?").get(String(oid))?.id);
+    const row = db.prepare(`SELECT o.id,p.exchange_order_id parent_oid,p.native_relationship_json->>'cloid' parent_cloid
+      FROM orders o LEFT JOIN orders p ON p.id=o.parent_order_id WHERE o.account_id=? AND o.exchange_order_id=?`).get(account_ref, String(oid));
+    const order_ref = z.uuid().parse(row?.id);
     return { order_ref, oid: String(oid), identity, filled_quantity: "0",
       protection: { version: 1 as const, attempt_ref: original_ref, action_hash: "0".repeat(64), read_revision: 1, identity,
-        created_at: sent_at, updated_at, parent: { oid: "42", cloid: parent.cloid, updated_at, status: "filled" as const } } };
+        created_at: sent_at, updated_at, parent: { oid: z.string().parse(row?.parent_oid ?? "42"),
+          cloid: z.string().parse(row?.parent_cloid ?? parent.cloid), updated_at, status: "filled" as const } } };
   }
   function cancel_protection_for_tests(identity: TestnetOrderIdentity, oid: number, updated_at: number,
     reply?: "acknowledged" | "rejected" | "unresolved", original_ref = place.attempt_ref) {
@@ -228,7 +238,7 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
   }
   return { get db() { return db; }, place, parent, take_profit, stop, order, order_for_tests, fill_for_tests, cancel_for_tests,
     cancel_protection_for_tests, record_cancel_preflight_for_tests, restart_for_tests, approve_next_place_for_tests, register_place_for_tests,
-    sent_at, cancel_at, access, scope, session_ref };
+    place_group_for_tests, path, sent_at, cancel_at, access, scope, session_ref };
 }
 
 function triggered_limit_for_tests(at: number, order_type: "Take Profit Limit" | "Stop Limit" = "Take Profit Limit") {
@@ -3023,6 +3033,141 @@ for (const observed_cancel_first of [false, true]) {
     }
   });
 }
+
+for (const cause of ["early trigger", "fill after terminal", "fill ID shared with an unrelated OID"] as const) {
+  test(`Testnet holds an independent protected cancel after a group conflict from ${cause}`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: "both" });
+    const opened = f.cancel_at - 100;
+    const target = { identity: f.take_profit, oid: 43 };
+    const sibling = { identity: f.stop, oid: 44 };
+    f.place.run([f.order_for_tests("filled", "0", opened), f.order_for_tests("open", "1", opened, target),
+      f.order_for_tests("open", "1", opened, sibling)], [f.fill_for_tests(opened, "1")]);
+    const cancel = f.cancel_protection_for_tests(target.identity, target.oid, opened, "acknowledged");
+    const sibling_cancel = f.cancel_protection_for_tests(sibling.identity, sibling.oid, opened, "acknowledged");
+    const at = f.cancel_at + 20;
+    const fill = { ...f.fill_for_tests(at + 1, "0.25", "120", 2), oid: target.oid, side: "A" };
+    const before = f.db.prepare("SELECT * FROM orders ORDER BY exchange_order_id").all();
+    const conflict = cause === "early trigger"
+      ? f.place.run([f.order_for_tests("triggered", "1", opened - 10, target)], null)
+      : cause === "fill after terminal" ? f.place.run([f.order_for_tests("filled", "0", at, target)], [fill])
+        : f.place.run([], [fill, { ...fill, oid: 999, hash: `0x${"b".repeat(64)}` }]);
+    assert.deepEqual([conflict.state, conflict.history_complete], ["conflict", false]);
+    await f.restart_for_tests();
+    const terminal = f.order_for_tests(cause === "fill after terminal" ? "marginCanceled" : "canceled", "0.75", at + 2, target);
+    const sibling_terminal = f.order_for_tests("canceled", "1", at + 2, sibling);
+    assert.equal(cancel.run([terminal], null).state, "conflict");
+    assert.equal(sibling_cancel.run([sibling_terminal], null).state, "conflict");
+    await f.restart_for_tests();
+    assert.equal(cancel.run([terminal], null).state, "conflict");
+    assert.equal(cancel.job(), "queued");
+    assert.equal(sibling_cancel.job(), "queued");
+    assert.equal(cancel.state()?.reconciliation_outcome, "unknown");
+    assert.deepEqual(cancel.notices_for_tests(), ["manual_review"]);
+    assert.deepEqual(f.place.notices_for_tests(), ["fill", "manual_review"]);
+    assert.deepEqual(f.db.prepare("SELECT * FROM orders ORDER BY exchange_order_id").all(), before);
+    assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 1);
+    const records = f.db.prepare(`SELECT content_json FROM context_records WHERE source='hyperliquid:testnet:fill_conflict'`).all();
+    assert.ok(records.length > 0);
+    assert.ok(records.every(row => !String(row.content_json).includes('"exchange_order_id":"999"')));
+    assert.equal(f.db.prepare(`SELECT count(*) n FROM context_records WHERE source='hyperliquid:testnet:cancel_target_status'`).get()?.n, 0);
+    assert.equal(f.register_place_for_tests(f.approve_next_place_for_tests()), undefined);
+  });
+}
+
+for (const opened_offset of [-1, 0, 1]) {
+  for (const preflight_first of [false, true]) {
+    test(`Testnet compares an OID preflight open ${opened_offset}ms from a native trigger (preflight first: ${preflight_first})`, async t => {
+      const f = await create_fixture_for_tests(t, { grouped: true });
+      const opened = f.sent_at + 20;
+      const at = opened + 10;
+      const target = { identity: f.take_profit, oid: 43 };
+      f.place.run([f.order_for_tests("filled", "0", opened), f.order_for_tests("open", "1", opened, target)], [f.fill_for_tests(opened, "1")]);
+      const order_type = { orderType: "Take Profit Limit" };
+      const triggered = f.order_for_tests("triggered", "1", at, { ...target, native: order_type });
+      const newer_open = f.order_for_tests("open", "1", at + opened_offset, { ...target, by_oid: true, native: order_type });
+      const preflight = () => f.record_cancel_preflight_for_tests(target.identity, target.oid, opened, newer_open);
+      if (preflight_first) assert.ok(preflight());
+      else assert.equal(f.place.run([triggered], null).state, "succeeded");
+      await f.restart_for_tests();
+      if (!preflight_first) assert.ok(preflight());
+      const conflict = opened_offset > 0;
+      assert.equal(f.place.run(preflight_first ? [triggered] : [], null).state, conflict ? "conflict" : "succeeded");
+      assert.deepEqual(f.place.notices_for_tests(), conflict ? ["fill", "manual_review"] : ["fill"]);
+      assert.equal(f.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 1);
+    });
+  }
+}
+
+for (const order_conflict of [false, true]) {
+  test(`Testnet checks a later group margin cancellation after an independent ${order_conflict ? "order fact" : "receipt"} conflict`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: true });
+    const opened = f.cancel_at - 100;
+    const target = { identity: f.take_profit, oid: 43 };
+    f.place.run([f.order_for_tests("filled", "0", opened), f.order_for_tests("open", "1", opened, target)], [f.fill_for_tests(opened, "1")]);
+    const cancel = f.cancel_protection_for_tests(target.identity, target.oid, opened, order_conflict ? "acknowledged" : "unresolved");
+    const at = f.cancel_at + 20;
+    const native = triggered_limit_for_tests(at);
+    const contradictory = order_conflict ? f.order_for_tests("triggered", "1", opened - 10, target)
+      : f.order_for_tests("triggered", "1", at, { ...target, native: { ...native, orderType: undefined } });
+    assert.equal(cancel.run([contradictory], null).state, "conflict");
+    assert.deepEqual(cancel.notices_for_tests(), ["manual_review"]);
+    await f.restart_for_tests();
+    const terminal = f.order_for_tests("marginCanceled", "1", at + 1, order_conflict ? target : { ...target, native });
+    assert.equal(f.place.run([terminal], null).state, order_conflict ? "conflict" : "succeeded");
+    assert.deepEqual(f.place.notices_for_tests(), ["fill", order_conflict ? "manual_review" : "account_anomaly"]);
+  });
+}
+
+test("Testnet preserves a settled cancel when a late receipt reopens its job after a placement conflict", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: true });
+  const opened = f.cancel_at - 100;
+  const target = { identity: f.take_profit, oid: 43 };
+  f.place.run([f.order_for_tests("filled", "0", opened), f.order_for_tests("open", "1", opened, target)], [f.fill_for_tests(opened, "1")]);
+  const cancel = f.cancel_protection_for_tests(target.identity, target.oid, opened);
+  const terminal = f.order_for_tests("marginCanceled", "1", f.cancel_at + 10, target);
+  const settled = cancel.run([terminal], null);
+  assert.equal(settled.state, "failed");
+  assert.equal(f.place.run([f.order_for_tests("triggered", "1", opened - 10, target)], null).state, "conflict");
+  cancel.record_cancel_receipt_for_tests();
+  assert.equal(cancel.job(), "queued");
+  const state = cancel.state();
+  await f.restart_for_tests();
+  assert.deepEqual(cancel.run([terminal], null), settled);
+  assert.deepEqual(cancel.state(), state);
+  assert.equal(cancel.job(), "succeeded");
+  assert.deepEqual(cancel.notices_for_tests(), []);
+  assert.deepEqual(f.place.notices_for_tests(), ["fill", "account_anomaly", "manual_review"]);
+});
+
+test("Testnet confines a placement conflict to the original group and account", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: true });
+  const other = await create_fixture_for_tests(t, { grouped: true, db_path: f.path, address: `0x${"ac".repeat(20)}` });
+  const opened = f.cancel_at - 100;
+  const target = { identity: f.take_profit, oid: 43 };
+  f.place.run([f.order_for_tests("filled", "0", opened), f.order_for_tests("open", "1", opened, target)], [f.fill_for_tests(opened, "1")]);
+  const blocked = f.cancel_protection_for_tests(target.identity, target.oid, opened, "acknowledged");
+
+  const parent = { identity: { ...f.parent, cloid: `0x${"ad".repeat(16)}` }, oid: 52 };
+  const sibling_group_target = { identity: { ...f.take_profit, cloid: `0x${"ae".repeat(16)}` }, oid: 53 };
+  const group = f.place_group_for_tests([parent.identity, sibling_group_target.identity]);
+  group.run([f.order_for_tests("filled", "0", opened, parent), f.order_for_tests("open", "1", opened, sibling_group_target)],
+    [{ ...f.fill_for_tests(opened, "1", "100", 3), oid: parent.oid }]);
+  const other_group_cancel = f.cancel_protection_for_tests(sibling_group_target.identity, sibling_group_target.oid, opened, "acknowledged", group.attempt_ref);
+
+  const other_opened = other.cancel_at - 100;
+  const other_target = { identity: other.take_profit, oid: target.oid };
+  other.place.run([other.order_for_tests("filled", "0", other_opened), other.order_for_tests("open", "1", other_opened, other_target)],
+    [other.fill_for_tests(other_opened, "1")]);
+  const other_account_cancel = other.cancel_protection_for_tests(other_target.identity, other_target.oid, other_opened, "acknowledged");
+
+  assert.equal(f.place.run([f.order_for_tests("triggered", "1", opened - 10, target)], null).state, "conflict");
+  await f.restart_for_tests();
+  const at = f.cancel_at + 20;
+  assert.equal(blocked.run([f.order_for_tests("canceled", "1", at, target)], null).state, "conflict");
+  assert.equal(other_group_cancel.run([f.order_for_tests("canceled", "1", at, sibling_group_target)], null).state, "succeeded");
+  assert.equal(other_account_cancel.run([other.order_for_tests("marginCanceled", "1", other.cancel_at + 20, other_target)], null).state, "failed");
+  assert.deepEqual(other.place.notices_for_tests(), ["fill", "account_anomaly"]);
+});
 
 const cancel_cases = [
   { name: "clock skew", native: "canceled", offset: -40, reply: "acknowledged", expected: "unknown" },

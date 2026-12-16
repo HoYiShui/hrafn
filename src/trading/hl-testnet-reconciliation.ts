@@ -11,7 +11,7 @@ import { get_testnet_read_revision } from "./hl-testnet-grant.js";
 import { enqueue_testnet_notice_if_current, record_testnet_manual_review_if_new, type TestnetNoticeDelivery } from "./hl-testnet-notices.js";
 import { build_testnet_order_snapshot, compare_testnet_order_statuses, get_testnet_execution_quantity, get_testnet_fill_history_bounds,
   get_testnet_order_executions, get_testnet_order_timeline, get_testnet_protection_order_shape, get_testnet_saved_fill_bounds,
-  has_testnet_fill_conflict, has_unresolved_testnet_protection_type, history_cursor, is_testnet_order_identity,
+  has_testnet_fill_conflict, has_testnet_protection_conflict, has_unresolved_testnet_protection_type, history_cursor, is_testnet_order_identity,
   list_testnet_deferred_child_fills, list_testnet_order_snapshots_by_oid, list_testnet_placement_fill_candidates, list_testnet_scoped_fill_evidence,
   max_fill_range_ms, max_pending_fills, reconciliation_progress, testnet_execution, testnet_terminal_order as terminal_order,
   type FillEvidence, type OrderSnapshot, type RestOrderStatus, type SnapshotCumulativeConflict, type TestnetExecution } from "./hl-testnet-order-evidence.js";
@@ -84,6 +84,7 @@ type TestnetConflictComparison = SnapshotCumulativeConflict | { kind: "rejected_
 class TestnetEvidenceConflict extends Error {
   constructor(readonly order?: ObservedOrder, readonly comparison?: TestnetConflictComparison) { super(); }
 }
+class TestnetOrderFactConflict extends TestnetEvidenceConflict {}
 class TestnetProtectionQuantityConflict extends TestnetEvidenceConflict {
   constructor(order: ObservedOrder | undefined, readonly quantities: { parent_limit: string; parent_quantity: string }
     | ({ child_quantity: string } & ({ parent_limit: string } | { child_limit: string }))) { super(order); }
@@ -361,6 +362,7 @@ function record_testnet_fill_conflict(db: DatabaseSync, row: Row, request: Testn
     .all(...scope, JSON.stringify(orders.map(order => order.id)));
   const recorded_statuses = new Set([...saved_snapshots, ...archived].map(entry => entry.observation));
   const snapshots = statuses.flatMap(({ observation, observed_at_ms }) => {
+    if (!oids.has(observation.fact.exchange_order_id)) return [];
     // Nested order data is outside the target cloid lookup. Keep the validated native fields and the observation time.
     const { children: _, ...details } = observation.details;
     const snapshot = { ...observation, details };
@@ -464,7 +466,7 @@ const cancel_target_status = observed_order.pick({ status: true, native_status: 
 
 function apply_protected_cancel_observation(db: DatabaseSync, row: Row, target: Extract<TestnetRequest, { operation_key: "cancel" }>["target"],
   { basis, placement_scope, parent_created_at, approved_fill, match }: ReturnType<typeof get_protected_cancel_observation>,
-  pending: readonly FillEvidence[], now: number, delivery: TestnetNoticeDelivery) {
+  pending: readonly FillEvidence[], conflicted: boolean, now: number, delivery: TestnetNoticeDelivery) {
   const { identity, oid } = target;
   let snapshots = list_testnet_order_snapshots_by_oid(db, placement_scope).get(oid) ?? [];
   if (match) {
@@ -473,13 +475,14 @@ function apply_protected_cancel_observation(db: DatabaseSync, row: Row, target: 
   }
   const timeline = get_testnet_order_timeline(snapshots, { cloid: identity.cloid,
     original_created_at_ms: basis.created_at, approved_open_at: basis.updated_at });
-  if (!timeline) throw new TestnetEvidenceConflict();
+  if (!timeline) throw new TestnetOrderFactConflict();
   const bounds = get_testnet_saved_fill_bounds(db, placement_scope.account_ref, target, snapshots, approved_fill, pending);
-  if (!bounds) throw new TestnetEvidenceConflict();
-  if (bounds.snapshot_conflict) throw new TestnetEvidenceConflict(undefined, bounds.snapshot_conflict);
+  if (!bounds) throw new TestnetOrderFactConflict();
+  if (bounds.snapshot_conflict) throw new TestnetOrderFactConflict(undefined, bounds.snapshot_conflict);
   if (has_testnet_fill_conflict(timeline, bounds, parent_created_at) || bounds.quantity_lower_bound.gt(identity.quantity)) {
-    throw new TestnetEvidenceConflict();
+    throw new TestnetOrderFactConflict();
   }
+  if (conflicted) throw new TestnetEvidenceConflict();
   if (match && !match.candidate.pending_type) {
     const duplicate = db.prepare(`SELECT 1 FROM context_records WHERE account_id=? AND session_id=?
       AND source='hyperliquid:testnet:cancel_target_status' AND scope_json->>'attempt_ref'=? AND scope_json->>'binding_ref'=? AND content_json=?`)
@@ -792,17 +795,21 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
   let pending_fills: readonly FillEvidence[] = [];
   let result;
   let conflict = false;
+  let placement_conflict = false;
+  let order_evidence_conflict = progress.order_evidence_conflict;
   let cancel_status: StatusEvidence | undefined;
   db.exec("SAVEPOINT testnet_evidence");
   try {
     if (protected_cancel) {
       const checked = get_protected_cancel_observation(db, row, request, observations);
       cancel_status = checked.match;
+      placement_conflict = has_testnet_protection_conflict(db, checked.placement_scope);
+      if (placement_conflict) throw new TestnetEvidenceConflict();
       evidence = list_testnet_placement_fill_candidates(db, checked.placement_scope, request.market);
-      if (progress.reason === "conflict") throw new TestnetEvidenceConflict();
-      result = apply_protected_cancel_observation(db, row, request.target, checked, evidence, now, delivery);
+      result = apply_protected_cancel_observation(db, row, request.target, checked, evidence, progress.reason === "conflict", now, delivery);
     } else {
-      if (progress.reason === "conflict") throw new TestnetEvidenceConflict();
+      if (progress.reason === "conflict" || (request.operation_key === "place" && request.orders.length > 1
+        && has_testnet_protection_conflict(db, row))) throw new TestnetEvidenceConflict();
       result = apply_testnet_observations(db, row, request, order_statuses, claims, evidence, coverage,
         legacy_fill_evidence_gap || fill_evidence_truncated || saturated_millisecond, now, delivery);
     }
@@ -815,7 +822,14 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
   } catch (error) {
     db.exec("ROLLBACK TO testnet_evidence; RELEASE testnet_evidence");
     if (!(error instanceof TestnetEvidenceConflict)) throw error;
+    // A late submission receipt can reopen a completed job for another read.
+    if (placement_conflict && progress.reason !== "conflict" && (row.status === "succeeded" || row.status === "failed")) {
+      require_testnet_update(db.prepare(`UPDATE jobs SET status='succeeded',finished_at=?,attempts=0,error_json=NULL
+        WHERE id=? AND status='queued'`).run(now, row.job_ref));
+      return;
+    }
     conflict = true;
+    if (error instanceof TestnetOrderFactConflict) order_evidence_conflict = true;
     const verified_statuses = cancel_status ? [cancel_status]
       : order_statuses.flatMap(({ matches }) => matches.filter(match => match.verified));
     record_testnet_fill_conflict(db, row, request, evidence, verified_statuses, claims,
@@ -868,6 +882,7 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
   // Commit the cursor and its pending evidence together so a retry sees both or neither.
   const next_progress: z.infer<typeof reconciliation_progress> = {
     evidence_version: testnet_fill_evidence_version,
+    order_evidence_conflict,
     history: conflict ? history : next_history,
     saturated_millisecond: saturated_millisecond || undefined,
     first_saturated_ms,

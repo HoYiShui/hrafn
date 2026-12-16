@@ -1861,6 +1861,39 @@ test("Testnet freezes a group after a confirmed cancel and a late native trigger
   await f.stop(restarted);
 });
 
+test("Testnet holds an unsent protected cancel after its original group conflicts", { timeout: 20_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { first_protections: group });
+  const child_oid = oid + 2;
+  const sibling_oid = oid + 1;
+  f.end_parent_for_tests("filled");
+  await wait_for_for_tests(() => f.order(child_oid)?.status === "open" && f.order(sibling_oid)?.status === "open");
+  const proposal = await f.propose(f.cancel_intent(child_oid));
+  const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
+  f.hold_cancel_for_tests();
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.preflights === 1);
+  const nonce = f.nonce();
+  const earlier = z.int().parse(f.order(sibling_oid)?.exchange_updated_at) - 1;
+  f.reconcile_trigger_for_tests(sibling_oid, { time_offset: 1, shape: { timestamp: earlier } });
+  await wait_for_for_tests(() => String(f.attempts()[0]?.execution_json).includes('"state":"conflict"'));
+  f.activate_before_cancel_for_tests(child_oid, { original: true, status: "marginCanceled", time_offset: 2 });
+  assert.deepEqual(f.get_next_for_tests(Date.now() + 3000), { kind: "inapplicable", item_ref: ref });
+  assert.equal(f.run_cancel_preflight_for_tests(ref, { target_oid: child_oid, observed_at: Date.now(), persist: true }), undefined);
+  f.release_cancel_for_tests();
+  await wait_for_for_tests(() => f.did_delay(ref) || f.job(ref)?.status === "cancelled");
+  await f.stop();
+  const restarted = await f.start();
+  assert.equal(f.item(ref)?.status, "approved");
+  assert.equal(f.job(ref)?.status, "queued");
+  assert.equal(f.evidence_count_for_tests("cancel_preflight_status"), 0);
+  assert.deepEqual(f.anomaly_keys_for_tests(), []);
+  assert.deepEqual(f.review_reasons_for_tests(), ["conflict"]);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.attempts().length, 1);
+  assert.equal(f.nonce(), nonce);
+  await f.stop(restarted);
+});
+
 test("Testnet blocks a contradictory OID terminal using a pending child fill from loopback history", { timeout: 20_000 }, async t => {
   const f = await create_preflight_fixture_for_tests(t, { first_protections: group, parent_fill_quantity: "0" });
   const child_oid = oid + 2;

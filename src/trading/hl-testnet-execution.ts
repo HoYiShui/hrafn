@@ -12,6 +12,7 @@ import { build_testnet_basis, testnet_grant, testnet_job, type TestnetGrant } fr
 import { define_operation } from "../store/db-operation.js";
 import { build_testnet_protections, TestnetDecimal, get_testnet_read_revision, is_testnet_grant_active } from "./hl-testnet-grant.js";
 import { enqueue_testnet_notice_if_current } from "./hl-testnet-notices.js";
+import { has_testnet_protection_conflict } from "./hl-testnet-order-evidence.js";
 import { get_previous_testnet_cancel, get_protected_cancel_target, is_protected_cancel_order,
   record_protected_cancel_preflight_blocker_if_verified, testnet_target_status as order_status,
   testnet_terminal_status as terminal_order_status } from "./hl-testnet-protected-cancel.js";
@@ -160,6 +161,7 @@ function settle_testnet_cancel_if_saved_target_changed(db: DatabaseSync, item_re
   }
   const basis = get_testnet_cancel_approval_basis(db, item_ref, grant);
   if (basis?.protection) {
+    if (has_testnet_protection_conflict(db, { ...basis, account_ref: grant.account_ref, attempt_ref: basis.protection.attempt_ref })) return;
     const blocked = settle_testnet_cancel_approval_if_saved_blocker(db, item_ref, grant, grant.market, basis, now);
     if (blocked) return blocked;
     const duplicate = settle_testnet_cancel_if_already_sent(db, item_ref, grant.account_ref, basis, now);

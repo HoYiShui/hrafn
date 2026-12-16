@@ -8,7 +8,7 @@ import { testnet_job, type TestnetReadAccess } from "../contracts/hl-testnet.js"
 import { TestnetDecimal } from "./hl-testnet-grant.js";
 import { enqueue_testnet_notice_if_current, record_testnet_manual_review_if_new, type TestnetNoticeDelivery } from "./hl-testnet-notices.js";
 import { build_testnet_order_snapshot, get_testnet_order_timeline, get_testnet_protection_order_shape, get_testnet_saved_fill_bounds,
-  has_testnet_fill_conflict, has_unresolved_testnet_protection_type, is_testnet_order_identity, list_testnet_order_snapshots_by_oid,
+  has_testnet_fill_conflict, has_testnet_protection_conflict, has_unresolved_testnet_protection_type, is_testnet_order_identity, list_testnet_order_snapshots_by_oid,
   list_testnet_placement_fill_candidates, type FillEvidence, type OrderSnapshot, type RestOrderStatus, type TestnetOrderEvidence } from "./hl-testnet-order-evidence.js";
 import { protected_cancel_basis, protected_parent_anchor, record_testnet_evidence, testnet_order_identity, testnet_request,
   type ProtectedCancelBasis, type TestnetAttemptScope, type TestnetOrderIdentity, type TestnetRequest } from "./hl-testnet-records.js";
@@ -266,11 +266,11 @@ export function record_protected_cancel_preflight_blocker_if_verified(db: Databa
   const { fact, lookup } = order;
   if (lookup.kind !== "oid" || lookup.value !== scope.oid) return;
   const placement = get_protected_cancel_evidence_placement(db, access, scope, market, basis);
-  if (!placement) return;
+  if (!placement || has_testnet_protection_conflict(db, placement.scope)) return;
   const invalidation = get_protected_cancel_invalidation(order, observed_at, placement, basis, scope.filled_quantity);
   if (!invalidation) return;
   const saved = list_testnet_order_snapshots_by_oid(db, placement.scope).get(scope.oid) ?? [];
-  const snapshots = [...saved, build_testnet_order_snapshot(order, basis.identity.cloid)];
+  const snapshots = [...saved, { ...build_testnet_order_snapshot(order, basis.identity.cloid), oid_preflight: 1 as const }];
   const timeline = get_testnet_order_timeline(snapshots, { cloid: basis.identity.cloid,
     original_created_at_ms: basis.created_at, approved_open_at: basis.updated_at });
   const pending = list_testnet_placement_fill_candidates(db, placement.scope, market);
@@ -292,7 +292,7 @@ const saved_status_observation = saved_observation.extend({ source: z.literal("r
 export function get_saved_protected_cancel_blocker(db: DatabaseSync, access: TestnetReadAccess,
   scope: ProtectedCancelApproval, market: string, basis: ProtectedCancelBasis) {
   const placement = get_protected_cancel_evidence_placement(db, access, scope, market, basis);
-  if (!placement) return;
+  if (!placement || has_testnet_protection_conflict(db, placement.scope)) return;
   const { identity, oid, scope: { account_ref, session_ref, binding_ref, attempt_ref, sent_at } } = placement;
   // These sources committed an independent status check. Pending types and cancel-attempt evidence remain for reconciliation.
   const records = db.prepare(`SELECT id,source,observed_at,content_json FROM context_records
@@ -322,12 +322,11 @@ export function get_saved_protected_cancel_blocker(db: DatabaseSync, access: Tes
 export function get_protected_cancel_target(db: DatabaseSync, access: TestnetReadAccess,
   scope: ProtectedCancelScope, market: string, now: number, terminal_basis?: ProtectedCancelBasis) {
   const placement = get_protected_cancel_placement(db, access, scope, market);
-  if (!placement) return;
+  if (!placement || has_testnet_protection_conflict(db, placement.scope)) return;
   const { identity, parent_identity, request, scope: { account_ref, binding_ref, session_ref, attempt_ref, sent_at } } = placement;
   const args = [binding_ref, attempt_ref, account_ref, session_ref] as const;
   const raw = db.prepare(`${select_protected_order} AND o.id=? AND EXISTS (SELECT 1 FROM jobs j WHERE j.attempt_id=o.attempt_id
     AND j.kind='reconcile_order' AND j.dedupe_key='reconcile_order:'||o.attempt_id AND j.payload_json=?
-    AND j.error_json->>'reason' IS NOT 'conflict'
     AND (j.status='queued' OR (j.status='succeeded' AND o.status IN ('filled','cancelled','rejected'))))`).get(...args, scope.order_ref, testnet_job);
   const target = get_verified_protected_order(db, raw, identity, account_ref, market, sent_at, now, terminal_basis);
   if (!target) return;

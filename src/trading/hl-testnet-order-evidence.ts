@@ -9,7 +9,7 @@ const exchange_time = z.int().nonnegative();
 const order_snapshot = z.object({ oid: z.string(), cloid: z.string(), created_at: exchange_time, exchange_updated_at: exchange_time,
   native_status: native_order_status, status: z.string(), quantity: z.string().nullable(), shape: z.enum(["limit", "original", "activated"]),
   order_type: z.string().nullable(), auxiliary: z.literal(0).or(z.literal(1)), pending_type: z.literal(0).or(z.literal(1)),
-  observation_ref: z.uuid().optional() });
+  oid_preflight: z.literal(0).or(z.literal(1)).optional(), observation_ref: z.uuid().optional() });
 export type OrderSnapshot = z.output<typeof order_snapshot>;
 export type RestOrderStatus = Extract<OrderObservation, { source: "rest_order_status" }>;
 type ProtectionOrderDetails = Omit<RestOrderStatus["details"], "protection_order"> & {
@@ -67,7 +67,9 @@ export function list_testnet_order_snapshots_by_oid(db: DatabaseSync, row: Testn
       ELSE 'limit' END shape,
     r.source IN ('hyperliquid:testnet:cancel_preflight_status','hyperliquid:testnet:cancel_target_status',
       'hyperliquid:testnet:protection_type_pending') auxiliary,
-    r.source='hyperliquid:testnet:protection_type_pending' pending_type
+    r.source='hyperliquid:testnet:protection_type_pending' pending_type,
+    CASE WHEN r.source='hyperliquid:testnet:cancel_preflight_status' AND r.content_json->>'$.lookup.kind'='oid'
+      AND r.content_json->>'$.lookup.value'=r.content_json->>'$.fact.exchange_order_id' THEN 1 ELSE 0 END oid_preflight
     FROM context_records r WHERE r.session_id=? AND r.kind='observation' AND r.created_at>=? AND r.account_id=?
       AND r.scope_json->>'binding_ref'=? AND (
         (r.scope_json->>'attempt_ref'=? AND r.source IN ('hyperliquid:testnet:rest_order_status',
@@ -109,6 +111,7 @@ export function get_testnet_order_timeline(snapshots: readonly OrderSnapshot[],
   let first_original_trigger_at = Infinity;
   let last_original_trigger_at = -Infinity;
   let last_original_open_at = -Infinity;
+  let last_preflight_original_open_at = -Infinity;
   let last_unconverted_open_at = basis?.approved_open_at ?? -Infinity;
   let incompatible_original = false;
   let terminal: OrderSnapshot | undefined;
@@ -143,6 +146,7 @@ export function get_testnet_order_timeline(snapshots: readonly OrderSnapshot[],
       last_original_trigger_at = Math.max(last_original_trigger_at, exchange_updated_at);
     } else if (shape === "original" && native_status === "open" && quantity === "0") {
       last_original_open_at = Math.max(last_original_open_at, exchange_updated_at);
+      if (snapshot.oid_preflight) last_preflight_original_open_at = Math.max(last_preflight_original_open_at, exchange_updated_at);
     } else {
       incompatible_original = true;
     }
@@ -154,8 +158,9 @@ export function get_testnet_order_timeline(snapshots: readonly OrderSnapshot[],
     || (activated_at !== undefined && (incompatible_original || (original_created_at ?? 0) > activated_at
       || last_original_open_at > activated_at || last_original_trigger_at > first_activated_status_at))) return;
   const first_trigger_at = Math.min(activated_at ?? Infinity, first_original_trigger_at);
-  // The sealed approval attests that the target was still open at this exchange time.
-  if (basis?.approved_open_at !== undefined && Math.min(first_trigger_at, terminal_at ?? Infinity) < last_unconverted_open_at) return;
+  // A verified OID preflight can establish a later native open even before dispatch.
+  if (first_original_trigger_at < last_preflight_original_open_at
+    || (basis?.approved_open_at !== undefined && Math.min(first_trigger_at, terminal_at ?? Infinity) < last_unconverted_open_at)) return;
   return { terminal: terminal ?? pending_terminal, terminal_at, first_trigger_at,
     terminal_status: (terminal ?? pending_terminal)?.status,
     first_fill_at: Math.max(original_created_at ?? 0, activated_at ?? 0, last_original_trigger_at) };
@@ -180,12 +185,21 @@ const fill_evidence = z.object({ fact: fill_fact, observed_at_ms: exchange_time 
 export type FillEvidence = z.output<typeof fill_evidence>;
 export const reconciliation_progress = z.object({ history: history_cursor.optional(),
   reason: z.enum(["conflict", "unknown", "missing_fill_page", "saturated_fill_millisecond", "unretained_fill_evidence"]).optional(),
-  saturated_millisecond: z.boolean().optional(), first_saturated_ms: exchange_time.optional(),
+  order_evidence_conflict: z.literal(true).optional(), saturated_millisecond: z.boolean().optional(), first_saturated_ms: exchange_time.optional(),
   pending_fills: z.array(fill_evidence).max(max_pending_fills).optional(),
   fill_evidence_truncated: z.boolean().optional(), evidence_version: z.literal(testnet_fill_evidence_version).optional(),
   legacy_fill_evidence_gap: z.boolean().optional() });
 
 type SentPlacement = TestnetAttemptScope & { sent_at: number };
+
+export function has_testnet_protection_conflict(db: DatabaseSync, placement: TestnetAttemptScope) {
+  return db.prepare(`SELECT 1 FROM order_attempts a JOIN jobs j ON j.attempt_id=a.id
+    WHERE a.account_id=? AND a.session_id=? AND a.binding_id=? AND a.request_json->>'mode'='hyperliquid_testnet'
+      AND j.kind='reconcile_order' AND j.dedupe_key='reconcile_order:'||a.id AND j.payload_json=? AND j.error_json->>'reason'='conflict'
+      AND ((a.operation_key='place' AND a.id=?) OR (a.operation_key='cancel' AND j.error_json->>'order_evidence_conflict'=1
+        AND a.request_json->>'$.target.protection.attempt_ref'=?)) LIMIT 1`)
+    .get(placement.account_ref, placement.session_ref, placement.binding_ref, testnet_job, placement.attempt_ref, placement.attempt_ref) !== undefined;
+}
 
 export function list_testnet_deferred_child_fills(db: DatabaseSync, row: SentPlacement) {
   const records = db.prepare(`SELECT content_json->'$.fills' fills FROM context_records WHERE session_id=? AND kind='observation'
@@ -215,14 +229,8 @@ export function list_testnet_placement_fill_candidates(db: DatabaseSync, placeme
     .get(placement.attempt_ref, placement.account_ref, placement.session_ref, placement.binding_ref, placement.sent_at, market, testnet_job);
   if (!job) return [];
   const progress = reconciliation_progress.parse(JSON.parse(z.string().parse(job.error_json ?? "{}")));
-  // A conflicting placement round moves its pending candidates to the archive. They still bound independent reads.
-  const archived = progress.reason === "conflict" ? db.prepare(`SELECT content_json->'$.fills' fills FROM context_records
-    WHERE kind='observation' AND source='hyperliquid:testnet:fill_conflict' AND session_id=? AND account_id=? AND created_at>=?
-      AND scope_json->>'attempt_ref'=? AND scope_json->>'binding_ref'=?`)
-    .all(placement.session_ref, placement.account_ref, placement.sent_at, placement.attempt_ref, placement.binding_ref)
-    .flatMap(record => fill_evidence.array().parse(JSON.parse(z.string().parse(record.fills)))) : [];
   return list_testnet_scoped_fill_evidence(placement, market, Math.max(0, placement.sent_at - 2000),
-    [...progress.pending_fills ?? [], ...list_testnet_deferred_child_fills(db, placement), ...archived]);
+    [...progress.pending_fills ?? [], ...list_testnet_deferred_child_fills(db, placement)]);
 }
 
 export const testnet_execution = z.object({ exchange_fill_id: z.string(), price: z.string(), quantity: z.string(), executed_at: exchange_time });
