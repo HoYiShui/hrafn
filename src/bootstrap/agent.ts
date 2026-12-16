@@ -64,7 +64,8 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
     if (!can_dispatch()) throw new CoreAccessUnavailable("Model access expired");
     const dispatch = request_model.bind(null, can_dispatch);
     return {
-      ...(scope.kind === "general" && { batch_size: 1 }), model: { provider: "anthropic", model: config.LLM_MODEL, access },
+      ...(scope.kind === "general" && { batch_size: 1 }),
+      model: { provider: "anthropic", model: config.LLM_MODEL, access, max_tokens: config.ANTHROPIC_MAX_TOKENS },
       request_model: dispatch, resume_model: dispatch,
       async resume_tools(claim, batch) {
         for (const call of batch.tools) {

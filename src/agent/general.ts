@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { MessageParam, MessageCreateParamsNonStreaming } from "@anthropic-ai/sdk/resources/messages";
+import type { MessageParam } from "@anthropic-ai/sdk/resources/messages";
 import { z } from "zod";
+import type { MessagesRequest } from "../adapters/llm/messages.js";
 import { general_tools, parse_general_reply, parse_general_tool_result } from "../contracts/general.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
 import type { ToolBatch } from "./loop.js";
@@ -13,7 +14,7 @@ const system = "You are Hrafn in General. Answer only the active input in the us
   + "or record_general_input_processing. Never send a second reply. Do not disclose internal IDs.";
 
 export function build_general_request(db: DatabaseSync, claim: RunClaim, model: string, active: string | null,
-  prior: ToolBatch | null): string {
+  prior: ToolBatch | null, max_tokens?: number): string {
   if (claim.scope.kind !== "general" || !active) throw new Error("Expected General input");
   const input = db.prepare(`SELECT payload_json FROM inbox_events WHERE id=? AND scope_id=? AND run_id=?
     AND semantic_status='pending' AND kind IN ('user_message','user_callback') AND json_extract(principal_json,'$.kind')='user'`)
@@ -51,6 +52,7 @@ export function build_general_request(db: DatabaseSync, claim: RunClaim, model: 
       }) });
     }
   }
-  const request: MessageCreateParamsNonStreaming = { model, max_tokens: 2048, stream: false, system, messages, tools: general_tools };
+  const request: MessagesRequest = { model, stream: false, system, messages, tools: general_tools,
+    ...(max_tokens === undefined ? {} : { max_tokens }) };
   return JSON.stringify(request);
 }

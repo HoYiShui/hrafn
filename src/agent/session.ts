@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { MessageCreateParamsNonStreaming, MessageParam } from "@anthropic-ai/sdk/resources/messages";
+import type { MessageParam } from "@anthropic-ai/sdk/resources/messages";
 import { z } from "zod";
+import type { MessagesRequest } from "../adapters/llm/messages.js";
 import { build_session_context, get_input_memory_failure, get_session_basis, get_session_input,
   is_input_memory_current, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
 import { list_input_watch_cancellations } from "../context/session-results.js";
@@ -68,7 +69,8 @@ const close_evidence = ' For each candle_close check with sample.status "current
 
 const stale_registration = z.strictObject({ kind: z.literal("rejected"), reason: z.literal("item_not_applicable") });
 
-export function build_session_request(db: DatabaseSync, claim: RunClaim, model: string, active: string, visible: readonly string[]) {
+export function build_session_request(db: DatabaseSync, claim: RunClaim, model: string, active: string, visible: readonly string[],
+  max_tokens?: number) {
   if (claim.scope.kind !== "session") throw new Error("Expected Session scope");
   const { session_ref, scope_ref } = claim.scope;
   const inputs = visible.map(ref => {
@@ -78,8 +80,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     return { ...input, active: active_input, event: build_market_watch_display_for_model(input.event) ?? input.event };
   });
   const active_input = inputs.find(input => input.active);
-  const is_watch = active_input?.kind === "watch";
-  const market_observation = is_watch && active_input.event.kind === "market_observation";
+  const market_observation = active_input?.kind === "watch" && active_input.event.kind === "market_observation";
   const registrations = list_input_watch_registrations(db, session_ref, active);
   const registered_watches = new Set(registrations.map(receipt => receipt.watch_ref));
   const context = { ...build_session_context(db, session_ref, scope_ref, active),
@@ -167,7 +168,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   messages.unshift({ role: "user", content: JSON.stringify({ inputs, context: { ...context,
     ...(watch_registration_failures.length && { watch_registration_failures }) }, basis }) });
   const tools = market_observation ? session_tools.filter(({ name }) => is_market_watch_tool(name)) : session_tools;
-  const request: MessageCreateParamsNonStreaming = { model, system: market_observation ? system + close_evidence : system,
-    messages, tools, max_tokens: is_watch ? 4096 : 2048, stream: false };
+  const request: MessagesRequest = { model, system: market_observation ? system + close_evidence : system,
+    messages, tools, stream: false, ...(max_tokens === undefined ? {} : { max_tokens }) };
   return { request_json: JSON.stringify(request), watch_replay_refs: market_observation ? replayed_model_call_refs : undefined };
 }

@@ -29,7 +29,7 @@ General 和 [Session 对话](../../docs/SESSION_CONVERSATION.md)都需要 core �
 
 两个角色共享 `HRAFN_DB_PATH`、`TOOL_RUNTIME_PORT` 和 `TOOL_RUNTIME_TOKEN`。core 单独运行时可同时省略后两项以禁用工具服务。工具端口与令牌须和外部 API 分开。只有 core 接收 API 与 Telegram 配置。
 
-只有 agent 接收 `ANTHROPIC_API_KEY` 和 `LLM_MODEL`，两项都必填。`LLM_TIMEOUT_MS` 默认 30000，范围为 1 至 300000 毫秒。`ANTHROPIC_BASE_URL` 可选。离线测试必须指向本机回放服务，见 [General 联调](../../README.md#联调-general-对话)。
+只有 agent 接收 `ANTHROPIC_API_KEY` 和 `LLM_MODEL`，两项都必填。可用 `ANTHROPIC_BASE_URL` 和 `LLM_MODEL` 指定兼容 Anthropic Messages 的服务和模型。接入 Magpie 时，`ANTHROPIC_API_KEY` 填非敏感客户端标识。直连需要 `max_tokens` 的服务时，由操作者设置 `ANTHROPIC_MAX_TOKENS` 为正整数。该项可省略，无默认值。`LLM_TIMEOUT_MS` 默认 30000，范围为 1 至 300000 毫秒。离线测试必须指向本机回放服务，见 [General 联调](../../README.md#联调-general-对话)。
 
 `build_role_env` 按角色筛选环境变量。core 接收已选择的只读交易所配置。agent 接收自身运行和模型配置。角色进程还接收显式设置的 `TMPDIR` 和 `TSX_DISABLE_CACHE`。角色启动时省略 `NODE_OPTIONS` 和 `NODE_V8_COVERAGE`，凭据经环境传入。[只读账户和行情配置](../../docs/READ_ONLY_FACTS.md#在本机授权和撤销)
 

@@ -1,6 +1,6 @@
 # src/adapters/llm
 
-[Messages 客户端](messages.ts) 使用 `@anthropic-ai/sdk` 发送已持久化的非流式请求。它关闭 SDK 自动重试与日志，拒绝重定向，在关闭或超时时取消请求。
+[Messages 客户端](messages.ts) 使用 `@anthropic-ai/sdk` 发送已持久化的非流式 `POST /v1/messages` 请求。General、Session 和 Watch 的新请求仅在显式配置 `ANTHROPIC_MAX_TOKENS` 时写入 `max_tokens`，恢复时沿用已保存的字段和值。客户端关闭 SDK 自动重试与日志，拒绝重定向，在关闭或超时时取消请求。
 
 SDK 完成异步准备后，当前请求的 `fetch` 回调同步核对授权实例。检查未通过时返回 `not_dispatched`，由 [agent](../../agent/README.md) 重新获取授权。交给原生 `fetch` 后断连或超时返回 `response_lost`，明确错误返回 `failed`。agent 沿用原请求和输入 checkpoint 恢复。上游可能已处理丢失回包的请求。
 
