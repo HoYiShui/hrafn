@@ -787,6 +787,58 @@ function get_request_for_tests(app: HistoryFixture, batch: ToolBatch) {
   return z.string().parse(app.db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(batch.model_call_ref)?.request_json);
 }
 
+test("Session Memory reads require exact records and links for declared sources", t => {
+  const app = setup_for_tests(t);
+  const version_ref = create_history_version(app);
+  const input_ref = app.send(first, "记录合成讨论");
+  const claim = app.claim();
+  app.complete_single_tool(claim, app.reply(claim, [history_text("已阅读讨论")]));
+
+  const source = history_record(app, "evidence", { content: { claim: "Synthetic Memory basis" } });
+  const other = history_record(app, "evidence", { content: { claim: "Second synthetic basis" } });
+  const phrase = "synthetic-memory-source";
+  const options = { source: "agent", scope: { system_version_ref: version_ref } };
+  const link = app.db.prepare(`INSERT INTO context_links (id,source_record_id,relation,target_record_id,created_at)
+    VALUES (?,?,'derived_from',?,?)`);
+  const memories = [
+    { label: "valid", sources: [source, other], links: [source, other], visible: true },
+    { label: "no-source-field", sources: undefined, links: [], visible: true },
+    { label: "missing-record", sources: [source, { record_ref: randomUUID(), revision: 1 }], links: [source], visible: false },
+    { label: "wrong-revision", sources: [{ ...source, revision: 2 }], links: [source], visible: false },
+    { label: "missing-link", sources: [source, other], links: [source], visible: false },
+  ].map(({ label, sources, links, visible }) => {
+    const content = `${phrase} ${label}`;
+    const body = { target: { kind: "create" }, input_ref, sources, content };
+    const ref = history_record(app, "memory", body, options);
+    for (const basis of links) link.run(randomUUID(), ref.record_ref, basis.record_ref, Date.now());
+    return { ref, content, body, visible };
+  });
+
+  const active = app.send(first, "重新查阅讨论及依据");
+  const reads = app.reply(claim, [history_tool("search_context", { query: phrase }), ...memories.map(({ ref }, index) =>
+    history_tool("build_session_context", { source: ref }, `direct-${index}`))]);
+  const initial = get_request_for_tests(app, reads);
+  const search = z.object({ matches: z.array(z.object({ source: z.object({ record_ref: z.uuid() }) })) })
+    .parse(history_result(app.commit(app.register(claim, reads, 0))));
+  const direct = memories.map((_, index) => app.commit(app.register(claim, reads, index + 1)).outcome);
+  assert.equal(app.complete(claim, reads), "completed");
+  const answer = app.reply(claim, [history_text("核对完成")]);
+  const follow_up = get_request_for_tests(app, answer);
+  app.complete_single_tool(claim, answer);
+
+  assert.deepEqual(memories.map(({ ref, content, body }, index) => ({
+    content,
+    initial: initial.includes(content),
+    search: search.matches.some(match => match.source.record_ref === ref.record_ref),
+    direct: direct[index]?.kind,
+    follow_up: follow_up.includes(content),
+    snapshot_current: is_session_context_result_current(app.db, app.session_ref, active,
+      { context_json: JSON.stringify({ ...ref, content_json: JSON.stringify(body) }) }),
+  })), memories.map(({ content, visible }) => ({
+    content, initial: visible, search: visible, direct: visible ? "accepted" : "rejected", follow_up: visible, snapshot_current: visible,
+  })));
+});
+
 test("Session Memory reads respect the depth limit in either cache order", async t => {
   const app = setup_for_tests(t);
   create_history_version(app);

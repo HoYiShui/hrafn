@@ -155,6 +155,16 @@ function prepare_model_record_queries(db: DatabaseSync) {
     JOIN context_records p ON p.id=l.target_record_id WHERE l.relation='derived_from'
   ) SELECT r.id record_ref,r.kind,r.source,r.session_id,r.account_id,r.scope_json,sources.own_predecessor,
       CASE WHEN r.kind='recap' THEN r.content_json END recap_json,r.content_json->>'$.input_ref' input_ref,
+      -- The agent writer persists exact versions in the body and a derived_from link per source record.
+      CASE WHEN r.kind='memory' AND r.source='agent' AND json_type(r.content_json,'$.sources') IS NOT NULL THEN
+        json_type(r.content_json,'$.sources')='array' AND json_array_length(r.content_json,'$.sources')>0
+        AND NOT EXISTS (SELECT 1 FROM json_each(r.content_json,'$.sources') declared
+          WHERE CASE WHEN declared.type<>'object' THEN 1 ELSE NOT EXISTS (
+            SELECT 1 FROM context_links l JOIN context_records p ON p.id=l.target_record_id
+            WHERE l.source_record_id=r.id AND l.relation='derived_from' AND l.target_record_id=declared.value->>'$.record_ref'
+              AND p.revision=declared.value->>'$.revision' AND json_type(declared.value,'$.revision')='integer'
+          ) END)
+      ELSE 1 END verified_sources,
       (r.scope_json->>'$.binding_ref' IS NOT NULL OR r.scope_json->>'$.generation' IS NOT NULL
         OR r.scope_json->>'$.binding_generation' IS NOT NULL OR r.scope_json->>'$.read_grant_revision' IS NOT NULL) binding_scoped,
       (r.scope_json->>'$.scope_ref' IS NULL OR EXISTS (SELECT 1 FROM conversation_scopes c
@@ -182,6 +192,7 @@ function is_model_record_readable(db: DatabaseSync, session: string, reader: Ses
   let grants: string | undefined;
   for (const row of sources.iterate({ ref: record_ref, active: active ?? null })) {
     if (row.session_id !== session || row.account_id !== null || row.matching_scope !== 1 || row.readable_origin !== 1
+      || row.verified_sources !== 1
       || (row.successor && (row.binding_scoped === 1 || (row.record_ref !== record_ref && row.own_predecessor !== 1)))) return false;
     const ref = z.uuid().parse(row.record_ref);
     if (row.source === "position_review" && !can_reference_position_review(db, session, ref)) return false;
