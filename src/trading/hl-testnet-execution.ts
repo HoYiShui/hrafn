@@ -10,10 +10,11 @@ import { encode_signing_input } from "../adapters/exchanges/hyperliquid/signing.
 import { get_testnet_increase_capacity, testnet_freshness_ms, testnet_snapshot } from "../adapters/exchanges/hyperliquid/testnet-info.js";
 import { build_testnet_basis, testnet_grant, testnet_job, type TestnetGrant } from "../contracts/hl-testnet.js";
 import { define_operation } from "../store/db-operation.js";
-import { build_testnet_protections, TestnetDecimal, is_testnet_grant_active } from "./hl-testnet-grant.js";
+import { build_testnet_protections, TestnetDecimal, get_testnet_read_revision, is_testnet_grant_active } from "./hl-testnet-grant.js";
 import { enqueue_testnet_notice_if_current } from "./hl-testnet-notices.js";
 import { get_previous_testnet_cancel, get_protected_cancel_target, is_protected_cancel_conversion, is_protected_cancel_order,
-  testnet_target_status as order_status, testnet_terminal_status as terminal_order_status } from "./hl-testnet-protected-cancel.js";
+  record_protected_cancel_preflight_trigger_if_verified, testnet_target_status as order_status,
+  testnet_terminal_status as terminal_order_status } from "./hl-testnet-protected-cancel.js";
 import { protected_cancel_basis, record_testnet_evidence, require_testnet_update, testnet_cancel_target, testnet_fill_evidence_version,
   testnet_order_identity, testnet_request, testnet_scope, type ProtectedCancelBasis } from "./hl-testnet-records.js";
 import { cancel_order_job, get_approved_testnet_item, settle_testnet_approval_if_legacy, settle_testnet_cancel_approval_if_saved_trigger,
@@ -220,10 +221,26 @@ function can_spend_testnet_grant(db: DatabaseSync, grant: TestnetGrant, notional
 
 function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, cancel, notify_telegram }: z.output<typeof dispatch>) {
   const now = Date.now();
+  const exchange_scope = testnet_scope.parse({ account_id: grant.account_ref, external_account_id: grant.account_address,
+    exchange: "hyperliquid", network: "testnet" });
+  const observation = get_testnet_cancel_observation(exchange_scope, grant.market, cancel, now);
+  // Preserve a verified trigger before any dispatch checks can defer the approved cancel.
+  if (observation?.order.fact.native_status === "triggered"
+    && get_testnet_read_revision(db, grant.account_ref, grant.account_address) === grant.read_revision) {
+    const basis = get_approved_testnet_cancel_basis(db, item_ref, grant);
+    if (basis?.protection) {
+      const observation_ref = record_protected_cancel_preflight_trigger_if_verified(db, grant, basis, grant.market,
+        basis.protection, observation, now, { read_revision: grant.read_revision, telegram: notify_telegram === true });
+      if (observation_ref) {
+        const settled = settle_unsent_testnet_cancel(db, item_ref, basis, "unknown", observation_ref, "target_already_triggered", now);
+        settle_testnet_cancels_if_saved_trigger(db, grant, grant.market, { ...basis, attempt_ref: basis.protection.attempt_ref }, now);
+        return settled;
+      }
+    }
+  }
   if (facts.scope.account_id !== grant.account_ref || facts.scope.external_account_id !== grant.account_address
     || facts.asset.coin !== grant.market || facts.signer_address !== grant.signer_address) return;
   const account = { kind: "direct", scope: testnet_scope.parse(facts.scope), signer_address: grant.signer_address } satisfies ExecutionAccount;
-  const observation = get_testnet_cancel_observation(account.scope, grant.market, cancel, now);
   const terminal_status = terminal_order_status.safeParse(observation?.order.fact.status);
   if (grant.allow_cancel && is_testnet_grant_active(db, grant, now)) {
     const approved_cancel = get_approved_testnet_cancel_basis(db, item_ref, grant);
@@ -261,15 +278,14 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
     target = get_testnet_cancel_target(db, grant, scope, now, terminal_basis);
     if (!observation || !target || !is_current_testnet_cancel_observation(db, target, observation, terminal_basis)) return;
     const { fact } = observation.order;
-    if (terminal_status.success || (target.protection && fact.native_status === "triggered")) {
+    if (terminal_status.success) {
       const observation_ref = record_testnet_cancel_target_observation(db, scope, target, observation, now);
       if (!target.protection && fact.native_status === "marginCanceled") {
         enqueue_testnet_notice_if_current(db, { read_revision: grant.read_revision, telegram: notify_telegram === true },
           target.attempt_ref, scope.order_ref, { kind: "account_anomaly", role: target.identity.role }, now);
       }
-      const settled = settle_unsent_testnet_cancel(db, item_ref, scope, fact.status, observation_ref,
-        terminal_status.success ? "target_already_terminal" : "target_already_triggered", now);
-      if (target.protection && (fact.native_status === "triggered" || observation.order.details.protection_order?.kind === "triggered")) {
+      const settled = settle_unsent_testnet_cancel(db, item_ref, scope, terminal_status.data, observation_ref, "target_already_terminal", now);
+      if (target.protection && observation.order.details.protection_order?.kind === "triggered") {
         settle_testnet_cancels_if_saved_trigger(db, grant, grant.market, { ...scope, attempt_ref: target.attempt_ref }, now);
       }
       return settled;

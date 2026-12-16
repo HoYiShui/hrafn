@@ -6,9 +6,10 @@ import { native_order_status, type OrderObservation } from "../adapters/exchange
 import { native_id, order_lookup } from "../adapters/exchanges/hyperliquid/scope.js";
 import { testnet_job, type TestnetReadAccess } from "../contracts/hl-testnet.js";
 import { TestnetDecimal } from "./hl-testnet-grant.js";
+import { enqueue_testnet_notice_if_current, type TestnetNoticeDelivery } from "./hl-testnet-notices.js";
 import { get_testnet_saved_fill_bounds, has_unresolved_testnet_protection_type, list_testnet_order_snapshots_by_oid,
   type OrderSnapshot } from "./hl-testnet-order-evidence.js";
-import { protected_cancel_basis, protected_parent_anchor, testnet_order_identity, testnet_request,
+import { protected_cancel_basis, protected_parent_anchor, record_testnet_evidence, testnet_order_identity, testnet_request,
   type ProtectedCancelBasis, type TestnetAttemptScope, type TestnetOrderIdentity, type TestnetRequest } from "./hl-testnet-records.js";
 
 export const testnet_terminal_status = z.enum(["filled", "cancelled", "rejected"]);
@@ -215,22 +216,66 @@ function get_protected_cancel_placement(db: DatabaseSync, access: TestnetReadAcc
   return { scope, request, identity, parent_identity, oid };
 }
 
-const saved_trigger_observation = saved_observation.extend({ source: z.literal("rest_order_status"), lookup: order_lookup });
+type ProtectedTriggerScope = ProtectedCancelScope & { oid: string };
 
-export function get_saved_protected_cancel_trigger(db: DatabaseSync, access: TestnetReadAccess,
-  scope: ProtectedCancelScope & { oid: string }, market: string, basis: ProtectedCancelBasis) {
+function get_protected_cancel_trigger_placement(db: DatabaseSync, access: TestnetReadAccess,
+  scope: ProtectedTriggerScope, market: string, basis: ProtectedCancelBasis) {
   const placement = get_protected_cancel_placement(db, access, scope, market);
   if (!placement || placement.identity.role === "parent" || scope.oid !== placement.oid
     || basis.attempt_ref !== placement.scope.attempt_ref || basis.action_hash !== placement.request.action_hash
     || basis.read_revision !== placement.request.read_revision || !isDeepStrictEqual(basis.identity, placement.identity)
     || basis.parent?.cloid !== placement.parent_identity.cloid) return;
-  const { identity, oid, scope: { account_ref, session_ref, binding_ref, attempt_ref, sent_at } } = placement;
   const parent = db.prepare(`SELECT 1 FROM orders o JOIN orders p ON p.id=o.parent_order_id
     AND p.attempt_id=o.attempt_id AND p.account_id=o.account_id AND p.origin_session_id=o.origin_session_id
     WHERE o.id=? AND p.exchange_namespace='perp' AND p.attribution_source='submission' AND p.exchange_order_id=?
       AND p.native_relationship_json->>'role'='parent' AND p.native_relationship_json->>'cloid'=?`)
     .get(scope.order_ref, basis.parent.oid, basis.parent.cloid);
-  if (!parent) return;
+  if (parent) return placement;
+}
+
+function is_verified_protected_cancel_trigger(order: ProtectedOrder & { fact: { account_id: string; market: string } }, observed_at: number,
+  placement: NonNullable<ReturnType<typeof get_protected_cancel_trigger_placement>>, basis: ProtectedCancelBasis) {
+  const { fact } = order;
+  return fact.account_id === placement.scope.account_ref && fact.market === placement.request.market
+    && observed_at >= placement.scope.sent_at && fact.created_at_ms >= placement.scope.sent_at - 2000
+    && fact.created_at_ms <= fact.exchange_updated_at && fact.exchange_updated_at <= observed_at
+    && is_protected_cancel_conversion(order, placement.oid, { ...basis, updated_at: basis.created_at });
+}
+
+export function record_protected_cancel_preflight_trigger_if_verified(db: DatabaseSync, access: TestnetReadAccess,
+  scope: ProtectedTriggerScope, market: string, basis: ProtectedCancelBasis, { order, observed_at }: { order: RestOrder; observed_at: number },
+  now: number, delivery: TestnetNoticeDelivery) {
+  const { fact, lookup } = order;
+  if (fact.native_status !== "triggered" || lookup.kind !== "oid" || lookup.value !== scope.oid) return;
+  const placement = get_protected_cancel_trigger_placement(db, access, scope, market, basis);
+  if (!placement || !is_verified_protected_cancel_trigger(order, observed_at, placement, basis)) return;
+  const observation_ref = record_testnet_evidence(db, placement.scope, "observation", "cancel_preflight_status", order, now, observed_at);
+  // A later open snapshot is a chronology conflict, even when it supplied the approved basis.
+  const triggered_at = order.details.protection_order?.kind === "triggered" ? fact.created_at_ms : fact.exchange_updated_at;
+  const newer_open = triggered_at < basis.updated_at
+    || list_testnet_order_snapshots_by_oid(db, placement.scope).get(scope.oid)?.some(snapshot =>
+      snapshot.shape === "original" && snapshot.cloid === placement.identity.cloid && snapshot.created_at === basis.created_at
+      && snapshot.native_status === "open" && snapshot.exchange_updated_at > triggered_at);
+  if (newer_open) {
+    const { account_ref, session_ref, binding_ref, attempt_ref } = placement.scope;
+    const review = db.prepare(`SELECT 1 FROM context_records WHERE account_id=? AND session_id=? AND source='hyperliquid:testnet:manual_review'
+      AND scope_json->>'binding_ref'=? AND scope_json->>'attempt_ref'=? AND content_json->>'reason'='conflict'`)
+      .get(account_ref, session_ref, binding_ref, attempt_ref);
+    if (!review) {
+      record_testnet_evidence(db, placement.scope, "observation", "manual_review", { reason: "conflict", observation_ref }, now);
+      enqueue_testnet_notice_if_current(db, delivery, attempt_ref, "conflict", { kind: "manual_review", reason: "conflict" }, now);
+    }
+  }
+  return observation_ref;
+}
+
+const saved_trigger_observation = saved_observation.extend({ source: z.literal("rest_order_status"), lookup: order_lookup });
+
+export function get_saved_protected_cancel_trigger(db: DatabaseSync, access: TestnetReadAccess,
+  scope: ProtectedTriggerScope, market: string, basis: ProtectedCancelBasis) {
+  const placement = get_protected_cancel_trigger_placement(db, access, scope, market, basis);
+  if (!placement) return;
+  const { identity, oid, scope: { account_ref, session_ref, binding_ref, attempt_ref, sent_at } } = placement;
   // These sources committed an independent status check. Pending types and cancel-attempt evidence remain for reconciliation.
   const records = db.prepare(`SELECT id,source,observed_at,content_json FROM context_records
     WHERE kind='observation' AND account_id=? AND session_id=? AND scope_json->>'binding_ref'=? AND scope_json->>'attempt_ref'=?
@@ -248,10 +293,8 @@ export function get_saved_protected_cancel_trigger(db: DatabaseSync, access: Tes
     const original_created_at = protection_trigger?.original_created_at_ms;
     // The approved open snapshot may be newer than a trigger already recorded for this same original order.
     if (lookup.kind !== (preflight ? "oid" : "cloid") || lookup.value !== (preflight ? oid : identity.cloid)
-      || fact.account_id !== account_ref || fact.market !== market || fact.created_at_ms < sent_at - 2000
-      || fact.created_at_ms > fact.exchange_updated_at || fact.exchange_updated_at > z.int().parse(row.observed_at)
       || (original_created_at != null && original_created_at !== basis.created_at)
-      || !is_protected_cancel_conversion(parsed.data, oid, { identity, created_at: basis.created_at, updated_at: basis.created_at })) continue;
+      || !is_verified_protected_cancel_trigger(parsed.data, z.int().parse(row.observed_at), placement, basis)) continue;
     if (fact.native_status === "triggered" && fact.status === "unknown" && fact.filled_quantity === null) {
       return { observation_ref: z.uuid().parse(row.id), status: "unknown" } as const;
     }
