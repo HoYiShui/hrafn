@@ -272,6 +272,64 @@ test("the first close Watch request carries three closed OHLCV bars per due inte
   assert.equal(windows.size, 4);
 });
 
+test("a 15m close Watch carries the reversal and same-direction inputs through reply or silence", async t => {
+  const duration = candle_interval_ms["15m"];
+  const cases = [
+    { slot: Date.UTC(2026, 11, 14, 2, 15), closes: ["47511", "47130", "47363"], expected: "reply" },
+    { slot: Date.UTC(2026, 11, 14, 3, 15), closes: ["47796", "47664", "47561"], expected: "no_reply" },
+    { slot: Date.UTC(2026, 11, 14, 6), closes: ["47305", "47355", "47448"], expected: "no_reply" },
+  ];
+  for (const { slot, closes, expected } of cases) await t.test(`${new Date(slot).toISOString()} ${expected}`, async sub => {
+    const f = start_siblings_for_tests(sub, slot);
+    f.cancel_for_tests(f.btc_ref);
+    f.cancel_for_tests(f.eth_ref);
+    f.register_for_tests({ ...btc, trigger: { ...btc.trigger, interval: "15m" } });
+    f.deliver_for_tests("500");
+
+    const expected_closes = closes.map((close, index) => ({ close, close_time_ms: slot - (2 - index) * duration }));
+    sub.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+      const { req } = z.object({ req: z.object({ startTime: z.int(), endTime: z.int() }) })
+        .parse(JSON.parse(z.string().parse(init.body)));
+      return Response.json(expected_closes.map(({ close, close_time_ms }) => ({ s: "BTC", i: "15m", t: close_time_ms - duration,
+        T: close_time_ms - 1, o: close, h: close, l: close, c: close, v: "1" }))
+        .filter(bar => bar.t >= req.startTime && bar.T <= req.endTime));
+    });
+    const market = create_hyperliquid_market(true);
+    const tickets = f.run(market_watch_operations.list_due_market_watches, { slot });
+    const readings = await read_market_watch_samples({ get_candles: market.get_watch_candles,
+      async get_market_snapshot() { assert.fail("unexpected book request"); },
+    }, tickets, slot, new AbortController().signal);
+    f.run(market_watch_operations.record_market_watch_samples, { slot, checked_at_ms: Date.now(), tickets, readings });
+
+    const model = f.start_model_for_tests();
+    const raw_request = JSON.parse(model.step.model.request_json);
+    assert.equal(Object.hasOwn(raw_request, "max_tokens"), false);
+    const request = close_request.parse(raw_request);
+    const { inputs: [{ event: { checks } }] } = close_input.parse(JSON.parse(request.messages[0].content));
+    assert.equal(checks.length, 1);
+    const [check] = checks;
+    assert.ok(check);
+    assert.equal(check.condition, btc.condition);
+    const bars = [...(check.sample.previous_candles ?? []), ...check.sample.candles];
+    assert.deepEqual(bars.map(({ close, close_time_ms, close_time_utc }) => ({ close, close_time_ms, close_time_utc })),
+      expected_closes.map(bar => ({ ...bar, close_time_utc: new Date(bar.close_time_ms).toISOString() })));
+
+    // Simulate the model outcome from the same three closes it receives in the Watch request.
+    const [oldest, previous, latest] = bars.map(bar => new Decimal(bar.close));
+    assert.ok(oldest && previous && latest);
+    const reversal = previous.cmp(oldest) * latest.cmp(previous) < 0;
+    const analysis = `收盘方向反转，最新收盘 ${latest}。`;
+    model.complete_for_tests(reversal ? analysis : { name: "record_input_processing", input: { kind: "done",
+      basis: "收盘方向相同", outcome: { kind: "no_reply", reason: "no_action_required", explanation: "两段收盘方向一致" } } });
+    const [event] = f.events_for_tests();
+    assert.equal(f.events_for_tests().length, 1);
+    assert.equal(JSON.parse(z.string().parse(event?.processing_json)).outcome.kind, expected);
+    assert.equal(f.replies_for_tests().length, expected === "reply" ? 1 : 0);
+    if (expected === "reply") assert.equal(f.deliver_for_tests("501"),
+      `Core 已验收盘（UTC）${new Date(slot).toISOString()} · BTC 15m\n\n模型分析\n${analysis}`);
+  });
+});
+
 test("a full Telegram Watch reply preserves the notification at the delivery limit", t => {
   const f = start_siblings_for_tests(t, Date.UTC(2027, 10, 1, 12));
   const welcome = f.claim_reply_for_tests();
@@ -946,8 +1004,8 @@ for (const scenario of ["original correction", "earlier witness", "late correcti
         assert.equal(snapshot.context.memory_save_failed, true);
         continuation.complete_for_tests("Synthetic unverified model reply");
         const delivered = f.deliver_for_tests("502");
-        assert.match(delivered, /已核实保存 1 项记忆/);
-        assert.match(delivered, /有 1 项记忆保存请求未成功/);
+        assert.match(delivered, /已保存 1 项记忆/);
+        assert.match(delivered, /1 项记忆本次保存未成功/);
         assert.doesNotMatch(delivered, /Synthetic unverified model reply|Synthetic abandoned batch/);
       }
     }
@@ -1206,24 +1264,20 @@ test("a Watch close backed by Memory respects the depth limit in either cache or
   };
   const root = record_evidence_for_tests();
   f.deliver_for_tests("501");
+  const memory_tool = (round: number) => ({ name: "record_memory", input: { target: { kind: "create" },
+    sources: [root], content: `Synthetic Memory ${round}` } });
   const write_memory = (round: number, previous?: z.infer<typeof record_ref>) => {
-    const active = ask(`保存合成记忆 ${round}`);
+    ask(`保存合成记忆 ${round}`);
     const turn = f.start_model_for_tests();
-    if (previous) assert.ok(turn.step.model.request_json.includes(previous.record_ref), `Memory ${round} cites its predecessor`);
-    const { request, model_call_ref } = turn.reply_for_tests({ name: "record_memory", input: { target: { kind: "create" },
-      sources: [root], content: `Synthetic Memory ${round}` } });
+    const request_json = turn.step.model.request_json;
+    if (previous) assert.ok(request_json.includes(previous.record_ref), `Memory ${round} cites its predecessor`);
+    const { request, model_call_ref } = turn.reply_for_tests(memory_tool(round));
     f.run(ops.register_session_tool, { ...turn.auth, request });
     const { outcome } = f.run(ops.commit_session_tool, { ...turn.auth, request });
-    if (round < 65) {
-      assert.equal(outcome.kind, "accepted");
-      assert.equal(f.run(ops.record_step_completion, { claim: turn.claim, model_call_ref }), "completed");
-      complete(turn);
-      return { active, memory: record_ref.parse(outcome.value), request: turn.step.model.request_json };
-    }
-    assert.deepEqual(outcome, { kind: "rejected", reason: "item_not_applicable" });
-    const saved = f.db.prepare("SELECT status,result_json FROM tool_calls WHERE id=?").get(request.host.tool_call_ref);
-    assert.equal(saved?.status, "succeeded");
-    return { active, memory: record_ref.parse(JSON.parse(z.string().parse(saved.result_json))), request: turn.step.model.request_json };
+    assert.equal(outcome.kind, "accepted");
+    assert.equal(f.run(ops.record_step_completion, { claim: turn.claim, model_call_ref }), "completed");
+    complete(turn);
+    return { memory: record_ref.parse(outcome.value), request: request_json };
   };
   let previous: z.infer<typeof record_ref> | undefined;
   for (let round = 1; round <= 63; round++) previous = write_memory(round, previous).memory;
@@ -1243,18 +1297,62 @@ test("a Watch close backed by Memory respects the depth limit in either cache or
   }
   const shallow = write_memory(64);
   assert.ok(!shallow.request.includes(previous.record_ref) && !shallow.request.includes(evidence.record_ref));
-  const deep = write_memory(65, shallow.memory);
-  for (const { request } of [shallow, deep]) assert.deepEqual(get_recall_for_tests(request), expected_recall_for_tests(f.slot));
-  const read = (source: z.infer<typeof record_ref>) => get_readable_record(f.db, f.session_ref, source, deep.active);
-  const deep_row = f.db.prepare("SELECT content_json FROM context_records WHERE id=?").get(deep.memory.record_ref);
-  const deep_snapshot = { ...deep.memory, content_json: z.string().parse(deep_row?.content_json) };
-  const current = (records: unknown[]) => is_session_context_result_current(f.db, f.session_ref, deep.active,
+  const active = ask("保存合成记忆 65");
+  const turn = f.start_model_for_tests();
+  assert.ok(turn.step.model.request_json.includes(shallow.memory.record_ref));
+  for (const request of [shallow.request, turn.step.model.request_json]) {
+    assert.deepEqual(get_recall_for_tests(request), expected_recall_for_tests(f.slot));
+  }
+  const tool = memory_tool(65);
+  const rejected = { kind: "rejected", reason: "item_not_applicable" };
+  const counts = f.db.prepare(`SELECT count(*) records,
+    (SELECT count(*) FROM context_links l JOIN context_records m ON m.id=l.source_record_id
+      WHERE m.kind='memory' AND l.relation='derived_from') links FROM context_records WHERE kind='memory'`);
+  const before = counts.get();
+  const [first] = turn.commit_batch_for_tests([tool], ["rejected"]);
+  const after_first = counts.get();
+  const retry = f.start_model_for_tests(f.scope_ref, [user_id], turn.claim);
+  assert.equal(retry.step.input.active_input_ref, active);
+  const [retried] = retry.commit_batch_for_tests([tool], ["rejected"]);
+  const expected_counts = { records: 64, links: 64 };
+  assert.deepEqual([before, after_first, counts.get()].map(row => ({ ...row })),
+    [expected_counts, expected_counts, expected_counts], "Memory rows and links before, after failure, and after retry");
+  const tool_result = f.db.prepare("SELECT status,result_json,error_json FROM tool_calls WHERE id=?");
+  for (const receipt of [first, retried]) {
+    assert.deepEqual(receipt?.outcome, rejected);
+    assert.deepEqual({ ...tool_result.get(receipt.tool_call_ref) },
+      { status: "failed", result_json: null, error_json: JSON.stringify(rejected) });
+  }
+  assert.deepEqual(get_input_memory_failure(f.db, active), { saved: 0, failed: 1, unavailable: 0 });
+
+  // Seed an unreadable Memory with the successful receipt an older core could have persisted.
+  const legacy = f.start_model_for_tests(f.scope_ref, [user_id], turn.claim);
+  const { request } = legacy.reply_for_tests(tool);
+  f.run(ops.register_session_tool, { ...legacy.auth, request });
+  const deep: z.infer<typeof record_ref> = { record_ref: randomUUID(), revision: 1 };
+  const content_json = JSON.stringify({ ...request.args, input_ref: active });
+  run_transaction(f.db, "write", 1, undefined, () => {
+    f.db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
+      VALUES (?,'memory',?,?,'agent',1,?,1,?)`).run(deep.record_ref, f.session_ref,
+        JSON.stringify({ system_version_ref: f.draft.system_version_ref }), content_json, Date.now());
+    f.db.prepare(`INSERT INTO context_links (id,source_record_id,relation,target_record_id,created_at)
+      VALUES (?,?,'derived_from',?,?)`).run(randomUUID(), deep.record_ref, root.record_ref, Date.now());
+    f.db.prepare(`UPDATE tool_calls SET status='succeeded',result_json=?,finished_at=? WHERE id=?`)
+      .run(JSON.stringify(deep), Date.now(), request.host.tool_call_ref);
+  });
+  assert.deepEqual(f.run(ops.commit_session_tool, { ...legacy.auth, request }).outcome, rejected);
+  assert.deepEqual({ ...tool_result.get(request.host.tool_call_ref) },
+    { status: "succeeded", result_json: JSON.stringify(deep), error_json: null });
+  assert.deepEqual({ ...counts.get() }, { records: 65, links: 65 });
+  const read = (source: z.infer<typeof record_ref>) => get_readable_record(f.db, f.session_ref, source, active);
+  const deep_snapshot = { ...deep, content_json };
+  const current = (records: unknown[]) => is_session_context_result_current(f.db, f.session_ref, active,
     { context_json: JSON.stringify({ records }) });
 
   for (const order of ["deep first", "shallow first"]) {
     const deep_first = order === "deep first";
     await t.test(`independent readers, ${order}`, () => {
-      const reads = deep_first ? [deep.memory, shallow.memory] : [shallow.memory, deep.memory];
+      const reads = deep_first ? [deep, shallow.memory] : [shallow.memory, deep];
       assert.deepEqual(reads.map(source => read(source)?.record_ref ?? null),
         deep_first ? [null, shallow.memory.record_ref] : [shallow.memory.record_ref, null]);
     });
@@ -1264,7 +1362,7 @@ test("a Watch close backed by Memory respects the depth limit in either cache or
       const queries = count_recall_queries_for_tests(sub, f.db);
       // Projection skips unreadable records and continues with the same reader, newest first.
       if (deep_first) {
-        const records = build_session_context(f.db, f.session_ref, f.scope_ref, deep.active).records;
+        const records = build_session_context(f.db, f.session_ref, f.scope_ref, active).records;
         assert.equal(records.find(row => row.kind === "memory")?.record_ref, shallow.memory.record_ref);
       } else {
         assert.equal(current([shallow_snapshot, deep_snapshot]), false);

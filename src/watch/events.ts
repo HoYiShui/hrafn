@@ -23,7 +23,7 @@ export function enqueue_follow_up(db: DatabaseSync, session_ref: string, key: st
   db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,schema_version,
     status,next_attempt_at,created_at,finished_at,delivery_result_json) VALUES (?,?,?,?,?,1,?,?,?,?,?)`)
     .run(message_ref, scope.scope_id, `follow:${input_ref}`, scope.route_json,
-      JSON.stringify({ text: `${text}\n固定提醒，模型分析暂停。仅重开讨论，未批准交易。\n/discuss ${input_ref} <回复>` }),
+      JSON.stringify({ text: `${text}\n固定提醒，未含模型分析。\n/discuss ${input_ref} <回复>` }),
       http ? "sent" : "queued", now, now, http ? now : null, http ? '{"kind":"api_available"}' : null);
   return { session_ref, input_ref, message_ref };
 }
@@ -59,8 +59,8 @@ function trigger_due_watches(db: DatabaseSync, now: number) {
     const time = new Date(due_at_ms).toISOString();
     if (watch.kind === "discussion_timer") {
       const { proposal_ref, purpose, time_zone } = JSON.parse(watch.intent_json);
-      const due = discussion_time({ due_at_ms, time_zone });
-      trigger_watch(db, watch, now, `复议到期 ${due}\n${purpose}\n原提案 ${proposal_ref} 仍暂缓。`,
+      const due = time_zone === "UTC" ? `UTC ${time}` : discussion_time({ due_at_ms, time_zone });
+      trigger_watch(db, watch, now, `复议时间已到（${due}）。${purpose}。\n预约涉及的提案项仍暂缓，交易须另行确认。`,
         { proposal_ref, due_at_ms, time_zone }, { kind: "complete" });
     } else {
       const { trigger, purpose, condition } = observation.parse(JSON.parse(watch.intent_json));
@@ -69,11 +69,10 @@ function trigger_due_watches(db: DatabaseSync, now: number) {
       const count = interval ? Math.floor((now - due_at_ms) / interval) + 1 : 1;
       const last = interval ? due_at_ms + (count - 1) * interval : due_at_ms;
       const next = interval && instant.safeParse(last + interval).success ? last + interval : null;
-      const schedule = count === 1 ? `计划复查 ${time}`
-        : `${count} 次计划复查合并为一次当前检查，最后一次原定于 ${new Date(last).toISOString()}。\n`
-          + `缺失时段 ${time} 至 ${new Date(now).toISOString()}，未逐次检查，期间变化未知。`
-          + (next === null ? "" : `\n下次复查 ${new Date(next).toISOString()}。`);
-      trigger_watch(db, watch, now, `${schedule}\n${purpose}，请核对「${condition}」。没有取得新行情，条件是否成立未知。`,
+      const schedule = count === 1 ? `计划复查（${time}）`
+        : `计划复查（本次检查 ${new Date(now).toISOString()}，合并 ${count} 次到期复查，${time} 至本次检查期间变化未知，末次原定 ${new Date(last).toISOString()}）`;
+      const next_review = count > 1 && next !== null ? `\n下次复查 ${new Date(next).toISOString()}。` : "";
+      trigger_watch(db, watch, now, `${schedule} · ${purpose}。当前缺少新行情，请核对「${condition}」。${next_review}`,
         { due_at_ms, ...(count > 1 && { due_count: count, last_due_at_ms: last, checked_at_ms: now, next_due_at_ms: next }) },
         next === null ? { kind: "complete" } : { kind: "continue", due: next });
     }
@@ -145,8 +144,9 @@ export const watch_operations = {
         continue;
       }
       const label = book.network === "replay" ? "合成回放" : book.network;
-      trigger_watch(db, watch, Date.now(), `${label} ${book.exchange} ${book.market} 买一价 ${book.quote.bid.price} 低于 ${trigger.price}。\n`
-        + `来源 UTC 微秒 ${book.source_time_us}。仅代表采样盘口，成交与后续走势未知。观察用途「${purpose}」。`,
+      const source_time = book.source_time_us === null ? "时间未知" : new Date(Number(BigInt(book.source_time_us) / 1000n)).toISOString();
+      trigger_watch(db, watch, Date.now(), `${book.exchange} ${label} ${book.market} 买一价 ${book.quote.bid.price}，已低于 ${trigger.price}（${source_time}）。\n`
+        + `「${purpose}」。该报价未证实成交。`,
         { source: book.source, source_time_us: book.source_time_us, observed_at_ms: book.observed_at_ms }, { kind: "complete" });
     }
     return null;

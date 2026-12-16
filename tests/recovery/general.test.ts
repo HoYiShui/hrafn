@@ -973,7 +973,7 @@ for (const kind of ["user_message", "user_callback"]) {
       const result = await app.api("/v1/results/-111:91?telegram_user_id=42");
       assert.equal(result.status, 200);
       const paused = z.object({ state: z.literal("failed"), event_ref: z.literal(id), notice: z.string() }).parse(await result.json());
-      assert.match(paused.notice, /模型分析已暂停/u);
+      assert.match(paused.notice, /模型分析已暂停.*重新发送问题/u);
       assert.equal((await app.api("/v1/results/-111:91?telegram_user_id=43")).status, 404);
       assert.equal(app.requests.length, 3);
       const outbox = db.prepare(`SELECT id,status,attempts,json_extract(content_json,'$.text') AS text,
@@ -1034,13 +1034,39 @@ test("a lost third model attempt exhausts the saved budget before dispatch on re
   const paused = await app.api("/v1/results/third-attempt");
   assert.equal(paused.status, 200);
   const reply = z.object({ state: z.literal("failed"), event_ref: z.literal(original), notice: z.string() });
-  assert.match(reply.parse(await paused.json()).notice, /模型分析已暂停/u);
+  assert.match(reply.parse(await paused.json()).notice, /模型分析已暂停.*重新发送问题/u);
   assert.equal(app.requests.length, 4);
   assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 1);
   const failed = db.prepare(`SELECT e.semantic_status,r.status AS run,s.status AS step,m.status AS model,j.status AS job
     FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id JOIN jobs j ON j.run_id=r.id
     JOIN agent_steps s ON s.run_id=r.id JOIN model_calls m ON m.step_id=s.id WHERE e.id=?`).get(original);
   assert.deepEqual({ ...failed }, { semantic_status: "pending", run: "failed", step: "failed", model: "response_lost", job: "dead_letter" });
+});
+
+test("a queued General model pause from the previous version still reaches Telegram", async t => {
+  const tg = await create_telegram_fixture_for_tests(t, 781);
+  const app = await create_general_for_tests(t, (_, res) => { res.writeHead(503).end("{}"); });
+  await app.start("core", tg.env);
+  tg.updates.push(telegram_message_for_tests(91, "status"));
+  const db = app.sql();
+  const input = db.prepare(`SELECT id,scope_id,payload_json->'$.target' target FROM inbox_events
+    WHERE source='telegram:781' AND source_event_id='91'`);
+  await wait_for_for_tests(() => !!input.get());
+  const { id, scope_id, target } = z.object({ id: z.uuid(), scope_id: z.uuid(), target: z.string() }).parse(input.get());
+  const text = "模型分析已暂停，本条输入尚未完成。";
+  const key = `telegram:failed:${id}`;
+  const now = Date.now();
+  db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,schema_version,
+      status,next_attempt_at,created_at) VALUES (?,?,?,?,?,1,'queued',?,?)`)
+    .run(randomUUID(), scope_id, key, target, JSON.stringify({ text }), now + 60_000, now);
+  await app.start("agent");
+  const run = db.prepare(`SELECT r.error_json->>'$.kind' kind FROM agent_runs r JOIN inbox_events e ON e.run_id=r.id
+    WHERE e.id=? AND r.status='failed'`);
+  await wait_for_for_tests(() => run.get(id)?.kind === "model_unavailable", 8000);
+  db.prepare("UPDATE outbox_messages SET next_attempt_at=created_at WHERE dedupe_key=?").run(key);
+  await wait_for_for_tests(() => tg.messages.size === 1);
+  assert.deepEqual([...tg.messages.values()].map(message => [message.chat_id, message.message_thread_id, message.text]),
+    [["-111", undefined, text]]);
 });
 
 for (const mode of ["step limit", "repeated failures"]) {
@@ -1051,15 +1077,20 @@ for (const mode of ["step limit", "repeated failures"]) {
       if (mode === "step limit") return reads;
       res.writeHead(400).end("{}");
     });
-    await app.start("core,agent");
-    const original = await app.send("blocked");
-    const later = await app.send("next");
+    const tg = await create_telegram_fixture_for_tests(t, 781);
+    await app.start("core,agent", tg.env);
     const db = app.sql();
+    const blocked = db.prepare("SELECT id,semantic_status FROM inbox_events WHERE source='telegram:781' AND source_event_id='91'");
+    tg.updates.push(telegram_message_for_tests(91, "blocked"));
+    await wait_for_for_tests(() => !!blocked.get());
+    const original = z.uuid().parse(blocked.get()?.id);
+    const later = await app.send("next");
     await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM inbox_events WHERE id=? AND semantic_status='processed'").get(later), 8000);
-    assert.equal(db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(original)?.semantic_status, "pending");
+    assert.equal(blocked.get()?.semantic_status, "pending");
     assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 1);
     assert.equal(db.prepare("SELECT count(*) AS n FROM agent_runs WHERE status='failed'").get()?.n, 1);
-    const failed = await app.api("/v1/results/blocked");
+    const failed = await app.api("/v1/results/-111:91?telegram_user_id=42");
+    assert.equal(failed.status, 200);
     assert.deepEqual(await failed.json(), { schema_version: 1, kind: "result", state: "failed", event_ref: original });
     assert.equal(app.requests.length, limit + 1);
   });

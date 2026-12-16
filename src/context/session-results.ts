@@ -66,8 +66,7 @@ function list_legacy_order_decision_results(db: DatabaseSync, session_ref: strin
     if (!isDeepStrictEqual(persisted.toSorted(), item_refs.toSorted())
       || !rows.every(row => isDeepStrictEqual(JSON.parse(row.result_json), result))
       || (result.state !== "refused" && (rows[0]?.proposal_ref !== result.proposal_ref || !isDeepStrictEqual(persisted, result.item_refs)))) return [];
-    const text = result.state === "refused" ? `的选择未受理（${refusal_reasons[result.reason]}，${result.reason}）`
-      : decision_text[decision];
+    const text = result.state === "refused" ? `的选择未受理（${refusal_reasons[result.reason]}）` : decision_text[decision];
     lines.push(`展示 ${view_ref} 第 ${rows.map(row => row.ordinal).join("、")} 项${text}。`);
   }
   return refused && grouped ? ["本次整组选择均未生效。", ...lines] : lines;
@@ -169,7 +168,7 @@ export function build_input_memory_failure_reply(db: DatabaseSync, session: stri
   finishing_model_call_ref: string, closed_clarifications: number, attribution: ReturnType<typeof get_input_attribution_summary>) {
   const cancellations = list_input_watch_cancellations(db, session, input_ref);
   const registrations = list_input_watch_registrations(db, session, input_ref, undefined, { finishing_model_call_ref });
-  const results = [notice];
+  const results: string[] = [];
   if (closed_clarifications) results.push(`已关闭 ${closed_clarifications} 项澄清。`);
   if (registrations.length) results.push(`已保存 ${registrations.length} 项观察登记。`);
   if (cancellations.length) results.push(`已取消 ${cancellations.length} 项观察。`);
@@ -201,6 +200,6 @@ export function build_input_memory_failure_reply(db: DatabaseSync, session: stri
     if (queries.size < 8) queries.set(summary, summary);
   }
   if (evidence) results.push(`已记录 ${evidence} 项证据。`);
-  results.push(...queries.values(), "如需本条消息中其他请求的答复，请单独提问。");
+  results.push(...queries.values(), notice);
   return results.join("\n");
 }

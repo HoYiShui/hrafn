@@ -146,11 +146,11 @@ test("Telegram only accepts the displayed button in its authorized Topic and rep
   assert.equal(db.prepare("SELECT count(*) n FROM system_versions").get()?.n, 1);
   assert.equal(db.prepare("SELECT count(*) n FROM account_bindings").get()?.n, 1);
   message(13, "我选 demo-empty");
-  const notice = await delivered(/普通文本尚未处理/);
-  assert.match(String(notice.args.text), /\/withdraw /);
-  button(14, empty);
-  const blocked = await delivered(/前序文本/);
+  const notice = await delivered(/消息待处理，确认暂缓。/u);
   const pending = z.uuid().parse(db.prepare("SELECT id FROM inbox_events WHERE source_event_id='13'").get()?.id);
+  assert.ok(String(notice.args.text).includes(`/withdraw ${pending}`));
+  button(14, empty);
+  const blocked = await delivered(/前一条消息待处理，本次确认未生效。/u);
   assert.ok(String(blocked.args.text).includes(`/withdraw ${pending}`));
   const attempt = `/withdraw ${pending}`;
   tg.updates.push(telegram_message_for_tests(15, attempt, { thread: topic_id, user: 43 }));
@@ -305,7 +305,7 @@ for (const revoked of [true, false]) {
       { id: 6, text: "/session accidental", thread: topic_id, reply: /已存在.*original/u },
       { id: 7, text: "/bind demo-open", thread: topic_id, reply: /持仓和挂单，会影响/u },
       { id: 8, text: "/withdraw bad", thread: topic_id, reply: /格式有误/u },
-      { id: 9, text: "误发测试", thread: topic_id, reply: /普通文本尚未处理/u },
+      { id: 9, text: "误发测试", thread: topic_id, reply: /消息待处理，确认暂缓。/u },
       { id: 10, text: "/session other", thread: topic_id + 1, reply: /已建立 other.*Session/u },
     ];
     const release_notice = /已释放 demo-open 第 1 代/u;

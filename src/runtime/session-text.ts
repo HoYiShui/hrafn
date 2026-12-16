@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { build_memory_failure_notice, get_input_memory_failure } from "../context/conversation.js";
+import { build_memory_failure_notice, build_memory_failure_summary, get_input_memory_failure } from "../context/conversation.js";
 import { get_episode_history_grants, is_readable_account_attribution } from "../context/episode-history.js";
 import { session_receipt } from "../contracts/conversation.js";
 import { refuse_session_command, type SessionInput, type SessionResult } from "../contracts/session.js";
@@ -9,13 +9,17 @@ import { is_session_read_tool } from "../contracts/session-search.js";
 import { get_clarification_effect_refs, same_sender } from "../context/session-clarifications.js";
 import { failed_session_input, failed_session_input_ref } from "./session-queue.js";
 
-export const model_pause_notice = "模型分析已暂停，本条输入尚未完成。";
+export const model_pause_notice = "模型分析已暂停，请稍后重新发送问题。";
+export const legacy_model_pause_notice = "模型分析已暂停，本条输入尚未完成。";
+
+function build_text_recovery_command(channel: "http" | "telegram", input_ref: string, kind: "withdraw_text" | "finish_text") {
+  if (channel === "http") return `POST /v1/sessions/<session_ref>\n${JSON.stringify({ kind, input_ref })}`;
+  return `/${kind === "finish_text" ? "finish" : "withdraw"} ${input_ref}`;
+}
 
 export function get_pending_text_notice(channel: "http" | "telegram", input_ref: string, stage: "receipt" | "barrier" = "receipt") {
-  const command = channel === "telegram" ? `/withdraw ${input_ref}`
-    : `POST /v1/sessions/<session_ref>\n${JSON.stringify({ kind: "withdraw_text", input_ref })}`;
-  const reason = stage === "receipt" ? "收件时普通文本尚未处理，会阻止确认。" : "前序文本尚未处理，本次确认被拒绝。";
-  return `${reason}若是误发，请原发送者在本会话单独放弃该条输入，随后重新确认。\n${command}`;
+  const reason = stage === "receipt" ? "消息待处理，确认暂缓。" : "前一条消息待处理，本次确认未生效。";
+  return `${reason}若是误发，原发送者可在本会话放弃该条消息，再重新确认。\n${build_text_recovery_command(channel, input_ref, "withdraw_text")}`;
 }
 
 function get_fact_attribution_effect_ref(db: DatabaseSync, session_ref: string, input_ref: string, call: Record<string, unknown>) {
@@ -109,21 +113,55 @@ function get_memory_failure_notice(db: DatabaseSync, input_ref: string) {
   return failure && build_memory_failure_notice(failure);
 }
 
-export function get_failed_text_notice(db: DatabaseSync, input_ref: string, format: "current" | "legacy" = "current") {
+function build_failed_text_notice(input_ref: string, action: ReturnType<typeof recovery>, failure: ReturnType<typeof get_input_memory_failure>) {
+  const memory = failure ? `\n${build_memory_failure_summary(failure)}` : "";
+  if (!action) return `处理失败，确认仍暂缓。请先核对相关订单、提案和待澄清事项。${memory}`;
+  const command = build_text_recovery_command(action.channel, input_ref, action.kind);
+  if (action.kind === "withdraw_text") {
+    return `处理失败，确认暂缓。原发送者可先放弃这条消息，再重发或重新确认。${memory}\n${command}`;
+  }
+  return `回复失败，已保存 ${action.effects.length} 条记录（${action.effects.slice(0, 4).join("、")}）。请先核对，勿重复提交。原发送者可结束讨论并保留记录。后续操作须重新确认。${memory}\n${command}`;
+}
+
+function is_analysis_paused(db: DatabaseSync, input_ref: string) {
   const paused = db.prepare(`SELECT 1 FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id
     WHERE e.id=? AND (r.status='failed' AND r.error_json->>'$.kind'='model_unavailable'
       OR EXISTS (SELECT 1 FROM checkpoints f WHERE f.run_id=r.id AND ${failed_session_input_ref}=e.id
         AND f.state_json->>'$.reason'='model_unavailable'))`).get(input_ref);
-  const memory = format === "current" ? get_memory_failure_notice(db, input_ref) : undefined;
-  const notice = `${memory ? `\n${memory}\n` : ""}${paused ? model_pause_notice : ""}`;
+  return !!paused;
+}
+
+export function get_failed_text_notice(db: DatabaseSync, input_ref: string) {
+  const prefix = is_analysis_paused(db, input_ref) ? "模型分析已暂停。" : "";
+  return prefix + build_failed_text_notice(input_ref, recovery(db, input_ref), get_input_memory_failure(db, input_ref));
+}
+
+export function is_failed_text_notice_current(db: DatabaseSync, input_ref: string, text: unknown) {
   const action = recovery(db, input_ref);
-  if (!action) return `处理失败。${notice}仍有待核对的调用、业务记录或关联澄清，不能放弃。确认仍被阻止。`;
-  if (action.kind === "withdraw_text") return `处理失败。${notice}${get_pending_text_notice(action.channel, input_ref)}`;
-  const command = action.channel === "telegram" ? `/finish ${input_ref}`
-    : `POST /v1/sessions/<session_ref>\n${JSON.stringify({ kind: action.kind, input_ref })}`;
-  const instruction = format === "legacy" ? "请核对记录，勿重发。" : "请核对已保存的记录，勿重复提交。";
-  return `回复失败，已保存 ${action.effects.length} 条记录（${action.effects.slice(0, 4).join("、")}）。${notice}${instruction}` +
-    `原发送者可明确结束本条讨论，保留已保存的效果。未批准任何操作，之后须重新确认。\n${command}`;
+  const failure = get_input_memory_failure(db, input_ref);
+  const paused = is_analysis_paused(db, input_ref);
+  const prefix_text = paused ? "模型分析已暂停。" : "";
+  if (text === prefix_text + build_failed_text_notice(input_ref, action, failure)) return true;
+
+  // Previously queued text must still describe the current recovery state.
+  const pause = paused ? legacy_model_pause_notice : "";
+  const memory = failure ? [failure.saved ? `本条输入已核实保存 ${failure.saved} 项记忆。` : "",
+    failure.failed ? `本条输入有 ${failure.failed} 项记忆保存请求未成功。` : "",
+    failure.unavailable ? `本条输入有 ${failure.unavailable} 项记忆曾写入，当前无法核实有效保存。` : "",
+    "请使用当前可读、未被替换的上下文记录及其准确版本重试。若依据只有本条消息，请先将其记录为证据。"].join("") : "";
+  const notice = memory ? `\n${memory}\n${pause}` : pause;
+  if (!action) {
+    const tail = "仍有待核对的调用、业务记录或关联澄清，不能放弃。确认仍被阻止。";
+    return text === `处理失败。${notice}${tail}` || text === `处理失败。${pause}${tail}`;
+  }
+  const command = build_text_recovery_command(action.channel, input_ref, action.kind);
+  if (action.kind === "withdraw_text") {
+    const tail = `收件时普通文本尚未处理，会阻止确认。若是误发，请原发送者在本会话单独放弃该条输入，随后重新确认。\n${command}`;
+    return text === `处理失败。${notice}${tail}` || text === `处理失败。${pause}${tail}`;
+  }
+  const prefix = `回复失败，已保存 ${action.effects.length} 条记录（${action.effects.slice(0, 4).join("、")}）。`;
+  const tail = `原发送者可明确结束本条讨论，保留已保存的效果。未批准任何操作，之后须重新确认。\n${command}`;
+  return text === `${prefix}${notice}请核对已保存的记录，勿重复提交。${tail}` || text === `${prefix}${pause}请核对记录，勿重发。${tail}`;
 }
 
 export function get_text_barrier(db: DatabaseSync, input: SessionInput) {
@@ -137,7 +175,8 @@ export function get_text_barrier(db: DatabaseSync, input: SessionInput) {
   if (!action) return refuse_session_command("pending_text", row.needs_clarification
     ? "请原发送者在原会话明确回答先前问题，或说明放弃原请求。澄清完成后须重新确认。"
     : "前序文本须由原发送者处理或完成相关澄清，随后请重新确认。");
-  const memory = action.kind === "withdraw_text" ? get_memory_failure_notice(db, pending_input_ref) : undefined;
+  const failure = action.kind === "withdraw_text" ? get_input_memory_failure(db, pending_input_ref) : undefined;
+  const memory = failure && build_memory_failure_summary(failure);
   const notice = action.kind === "finish_text" ? get_failed_text_notice(db, pending_input_ref)
     : `${memory ? `${memory}\n` : ""}${get_pending_text_notice(action.channel, pending_input_ref, "barrier")}`;
   return { ...refuse_session_command("pending_text", notice), pending_input_ref };

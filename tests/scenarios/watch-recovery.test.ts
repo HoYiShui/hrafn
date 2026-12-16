@@ -152,7 +152,7 @@ test("the first fresh bid can complete a degraded Watch and retain its recovery 
   record(bid, batch);
   record(bid, batch);
   await f.start(tg.env);
-  await wait_for_for_tests(() => [...tg.messages.values()].some(row => String(row.text).includes("买一价 90 低于 100")));
+  await wait_for_for_tests(() => [...tg.messages.values()].some(row => String(row.text).includes("买一价 90，已低于 100")));
   const completed = state.get();
   assert.equal(completed?.status, "completed");
   assert.equal(completed.capability_status, "available");
@@ -210,11 +210,11 @@ test("overdue reviews report the gap once and resume on the original cadence", a
   const [notice] = events.all();
   assert.equal(events.all().length, 1);
   assert.ok(notice && typeof notice.text === "string");
-  assert.match(notice.text, /3 次.*合并为一次当前检查/u);
-  assert.ok(notice.text.includes(`缺失时段 ${iso(due_at_ms)} 至 ${iso(resumed)}`));
-  assert.ok(notice.text.includes(iso(last)));
+  assert.ok(notice.text.includes(`本次检查 ${iso(resumed)}`));
+  assert.ok(notice.text.includes(`合并 3 次到期复查，${iso(due_at_ms)} 至本次检查期间变化未知`));
+  assert.ok(notice.text.includes(`末次原定 ${iso(last)}`));
   assert.ok(notice.text.includes(`下次复查 ${iso(next)}`));
-  assert.match(notice.text, /未逐次检查.*未知/u);
+  assert.match(notice.text, /当前缺少新行情，请核对「前低」/u);
   const payload = JSON.parse(String(notice.payload_json));
   assert.equal(payload.due_at_ms, due_at_ms);
   assert.equal(payload.due_count, 3);
@@ -230,7 +230,7 @@ test("overdue reviews report the gap once and resume on the original cadence", a
   assert.equal(events.all().length, 2);
   const second = events.all()[1];
   assert.equal(JSON.parse(String(second?.payload_json)).due_at_ms, next);
-  assert.doesNotMatch(String(second?.text), /合并|缺失时段/u);
+  assert.doesNotMatch(String(second?.text), /本次检查|合并|期间变化未知/u);
   assert.equal(db.prepare("SELECT next_due_at FROM watches").get()?.next_due_at, next + interval_ms);
   assert.equal(db.prepare("SELECT trigger_generation FROM watches").get()?.trigger_generation, 2);
 });

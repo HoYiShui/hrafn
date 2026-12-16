@@ -90,7 +90,7 @@ test("the loopback model pauses once, health stays fresh across client reconnect
   const paused = await read_result_for_tests(1);
   assert.equal(paused.state, "failed");
   assert.equal(paused.event_ref, input.get("1")?.id);
-  assert.match(paused.notice ?? "", /模型分析已暂停/u);
+  assert.match(paused.notice ?? "", /模型分析已暂停.*重新发送问题/u);
   assert.doesNotMatch(paused.notice ?? "", /未触发|无事件/u);
   assert.equal(paused.text, undefined);
   assert.equal((await f.api(`/v1/results/${chat_id}:1?telegram_user_id=43`)).status, 404);

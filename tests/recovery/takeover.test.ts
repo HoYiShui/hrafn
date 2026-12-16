@@ -361,7 +361,7 @@ test("one restored backup preserves and controls the original attempt, Watch and
   assert.equal(follow[0]?.semantic_status, "pending");
   const delivered = tg.messages.get(Number(follow[0]?.result_remote_message_id));
   assert.equal(delivered?.message_thread_id, topic_id);
-  assert.match(String(delivered?.text), /synthetic due review[\s\S]*仅重开讨论，未批准交易/u);
+  assert.match(String(delivered?.text), /synthetic due review[\s\S]*仍暂缓，交易须另行确认/u);
   const retained_watch = read_watch(watch_ref);
   assert.deepEqual(retained_watch, watch);
   const retained_items = items.all(pending.proposal_ref);
