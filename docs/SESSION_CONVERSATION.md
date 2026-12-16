@@ -79,7 +79,7 @@ core 按当前输入中每段完全相同的 Memory 内容核对最后一次提�
 
 core 重新检查 Watch 的适用性。Watch 保留触发来源，不重复发送固定提醒，不能冒充用户、关闭澄清或批准操作。系统和绑定仍走[结构化确认](SESSION_BINDINGS.md#分别确认系统和绑定)。阶段 10 允许对话工具呈现订单提案并记录当前用户的明确选择。批准止于登记待办。[提案与独立批准](ORDER_PROPOSALS.md)
 
-Session 处理 Watch 事件的模型请求使用 4096 tokens。普通 Session 和 General 请求使用 2048 tokens。恢复沿用已保存请求的预算。面向用户的回复正文上限仍是 4096 字符。收到 `max_tokens` 时，agent 结束该模型步骤，丢弃整批回复和工具调用。固定提醒由 core 投递，普通观察可用 `no_reply` 结束。
+General、Session 和 Watch 的新请求默认省略 `max_tokens`，由网关或模型服务决定输出长度。直连服务要求该字段时，在 agent 启动前显式设置 `ANTHROPIC_MAX_TOKENS`。重试已保存的请求时保留原字段和值。面向用户的回复正文上限仍是 4096 字符。上游返回 `stop_reason=max_tokens` 表示回复已截断，agent 结束该模型步骤，丢弃整批回复和工具调用。固定提醒由 core 投递，普通观察可用 `no_reply` 结束。
 
 ## 09b 验证记录
 

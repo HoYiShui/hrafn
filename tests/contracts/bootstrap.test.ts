@@ -242,6 +242,23 @@ test("simulator config enables paired capabilities only in their assigned roles"
   }
 });
 
+test("only agent receives the explicitly configured Anthropic max_tokens", () => {
+  const source = { ...agent_env, ANTHROPIC_MAX_TOKENS: "7351" };
+  assert.equal(build_role_env("agent", source).ANTHROPIC_MAX_TOKENS, "7351");
+  for (const role of ["core", "reconciler"] as const) {
+    assert.equal(Object.hasOwn(build_role_env(role, source), "ANTHROPIC_MAX_TOKENS"), false);
+  }
+  const config = parse_role_config("agent", source);
+  assert.equal(config.kind, "ok");
+  assert.equal(config.value.kind, "agent");
+  assert.equal(config.value.ANTHROPIC_MAX_TOKENS, 7351);
+  for (const invalid of ["0", "-1", "1.5", "1e4", "9007199254740992"]) {
+    assert.deepEqual(parse_role_config("agent", { ...source, ANTHROPIC_MAX_TOKENS: invalid }), {
+      kind: "error", error: { path: ["ANTHROPIC_MAX_TOKENS"], reason: "invalid configuration" },
+    });
+  }
+});
+
 test("role config rejects missing partners and malformed settings with field-only diagnostics", () => {
   const cases: readonly [Role, NodeJS.ProcessEnv, string, string][] = [
     ["agent", { ANTHROPIC_API_KEY: "" }, "ANTHROPIC_API_KEY", "missing"],

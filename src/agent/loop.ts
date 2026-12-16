@@ -32,7 +32,8 @@ const mapping = tool.extend({ tool_call_ref, host_call_id: identifier });
 const reply = z.strictObject({ response_json: z.string(), tools: z.array(tool) })
   .refine(({ tools }) => new Set(tools.map(call => call.tool_use_id)).size === tools.length);
 const model_plan = z.union([model.refine(value => value.provider !== "anthropic"),
-  z.strictObject({ provider: z.literal("anthropic"), model: identifier, access: z.union([general_access, session_access]) })]);
+  z.strictObject({ provider: z.literal("anthropic"), model: identifier, access: z.union([general_access, session_access]),
+    max_tokens: z.int().positive().optional() })]);
 const request = z.strictObject({ claim: run_claim, model: model_plan, batch_size: z.int().positive().max(128).optional() });
 const binding = z.strictObject({ claim: run_claim, model_call_ref });
 const model_row = model.extend({
@@ -280,11 +281,11 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
     return { kind: "blocked" };
   }
   const session_request = !("request_json" in plan) && claim.scope.kind === "session"
-    ? build_session_request(db, claim, plan.model, identifier.parse(input.active_input_ref), input.visible_input_refs)
+    ? build_session_request(db, claim, plan.model, identifier.parse(input.active_input_ref), input.visible_input_refs, plan.max_tokens)
     : undefined;
   const model = "request_json" in plan ? plan : { provider: plan.provider, model: plan.model,
     request_json: session_request?.request_json ?? build_general_request(db, claim, plan.model, input.active_input_ref,
-      prior && get_tool_batch(db, claim, prior)) };
+      prior && get_tool_batch(db, claim, prior), plan.max_tokens) };
   const step = start_step(db, run, "model", now);
   const call = model_call_ref.parse(randomUUID());
   const replayed_model_call_refs = session_request?.watch_replay_refs;

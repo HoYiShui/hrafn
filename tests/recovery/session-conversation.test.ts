@@ -674,8 +674,8 @@ test("Session retries a rejected Watch registration after the agent restarts and
   assert.equal((await app.result(session, "cancel-pair-register-c")).text, finish);
 });
 
-for (const stop_reason of ["tool_use", "max_tokens"] as const) {
-  test(`Session fixed Watch has a larger budget through the second model call (${stop_reason})`, async t => {
+for (const [stop_reason, max_tokens] of [["tool_use"], ["max_tokens"], ["tool_use", 7351]] as const) {
+  test(`General, Session and fixed Watch send the configured max_tokens shape (${stop_reason}, ${max_tokens})`, async t => {
     const tg = await create_telegram_fixture_for_tests(t, 781);
     const finish = tool("record_input_processing", { kind: "done", basis: "review complete",
       outcome: { kind: "no_reply", reason: "already_addressed", explanation: "fixed reminder already sent" } }, "finish-watch");
@@ -684,7 +684,7 @@ for (const stop_reason of ["tool_use", "max_tokens"] as const) {
       else if (app.requests.length === 2) answer(res, [finish], stop_reason);
       else answer(res, [text("ordinary reply")]);
     }, tg.env);
-    tg.updates.push(telegram_message_for_tests(1, "/session review budget", { thread: topic_id }));
+    tg.updates.push(telegram_message_for_tests(1, "/session fixed review", { thread: topic_id }));
     await wait_for_for_tests(() => tg.messages.size === 1);
     const session = z.uuid().parse(app.db.prepare("SELECT id FROM trading_sessions").get()?.id);
     const system_version_ref = await confirm_system_for_tests(app, session);
@@ -700,7 +700,7 @@ for (const stop_reason of ["tool_use", "max_tokens"] as const) {
     assert.partialDeepStrictEqual(tg.messages.get(Number(sent.remote)), { text: sent.text, message_thread_id: topic_id });
     assert.equal(app.requests.length, 0);
 
-    await app.start_agent();
+    await app.start_agent({ ANTHROPIC_MAX_TOKENS: max_tokens?.toString() });
     const run = app.db.prepare("SELECT r.status FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id WHERE e.id=?");
     const truncated = stop_reason === "max_tokens";
     await wait_for_for_tests(() => run.get(sent.input_ref)?.status === (truncated ? "failed" : "succeeded"));
@@ -729,12 +729,19 @@ for (const stop_reason of ["tool_use", "max_tokens"] as const) {
     assert.equal(tg.messages.size, 2);
     assert.equal(app.db.prepare(`SELECT count(*) n FROM outbox_messages WHERE dedupe_key LIKE ?`).get(`%:${sent.input_ref}`)?.n, 1);
 
-    await app.send(session, "ordinary-session-budget");
-    await wait_for_for_tests(() => app.state("ordinary-session-budget") === "processed");
-    await app.send("", "general-budget");
-    await wait_for_for_tests(() => app.state("general-budget") === "processed");
+    await app.send(session, "ordinary-session");
+    await wait_for_for_tests(() => app.state("ordinary-session") === "processed");
+    await app.send("", "ordinary-general");
+    await wait_for_for_tests(() => app.state("ordinary-general") === "processed");
     assert.equal(models().length, 2);
-    assert.deepEqual(app.requests.map(body => JSON.parse(body).max_tokens), [4096, 4096, 2048, 2048]);
+    const sent_requests = app.requests.map(body => JSON.parse(body));
+    assert.equal(sent_requests.length, 4);
+    for (const request of sent_requests) {
+      assert.equal(Object.hasOwn(request, "max_tokens"), max_tokens !== undefined);
+      assert.equal(request.max_tokens, max_tokens);
+    }
+    const saved_requests = app.db.prepare("SELECT request_json FROM model_calls ORDER BY rowid").all();
+    assert.deepEqual(saved_requests.map(row => JSON.parse(String(row.request_json))), sent_requests);
   });
 }
 

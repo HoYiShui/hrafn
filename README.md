@@ -39,7 +39,9 @@ mise exec -- .cursor/skills/verify-hrafn/verify episodes
 
 <a name="入口骨架"></a>
 
-要自己发消息，先按[启动配置](src/bootstrap/README.md)设置数据库、工具通道和 Anthropic Messages 模型。选择 [Telegram](src/adapters/telegram/README.md) 或 [CLI](docs/SESSION_CONVERSATION.md#在本机发送一条合成消息) 并配置对应入口，再运行 `mise exec -- pnpm dev --roles=core,agent`。在已授权的 Telegram 话题发送 `/session 回撤观察` 即可创建会话。
+推荐通过 [Magpie](https://github.com/yetone/magpie) 接入模型。将 agent 的 `ANTHROPIC_BASE_URL` 设为本机网关地址（默认 `http://127.0.0.1:3425`），`LLM_MODEL` 填完整模型 ID。使用 Magpie Remote 时保留远端前缀，转发主机需保持在线。也可以直连兼容 Anthropic Messages 的服务。升级时，若直连服务要求 `max_tokens`，请在启动前设置 `ANTHROPIC_MAX_TOKENS`。
+
+要自己发消息，先按[启动配置](src/bootstrap/README.md)设置数据库、工具通道和模型认证。选择 [Telegram](src/adapters/telegram/README.md) 或 [CLI](docs/SESSION_CONVERSATION.md#在本机发送一条合成消息) 并配置对应入口，再运行 `mise exec -- pnpm dev --roles=core,agent`。在已授权的 Telegram 话题发送 `/session 回撤观察` 即可创建会话。
 
 ## 架构
 

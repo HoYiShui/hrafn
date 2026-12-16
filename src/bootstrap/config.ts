@@ -137,6 +137,7 @@ const schemas = {
     kind: z.literal("agent"),
     ANTHROPIC_API_KEY: nonblank,
     ANTHROPIC_BASE_URL: http_url.optional(),
+    ANTHROPIC_MAX_TOKENS: z.string().regex(/^[0-9]+$/).transform(Number).pipe(z.int().positive()).optional(),
     LLM_MODEL: nonblank,
     LLM_TIMEOUT_MS: z.string().regex(/^[0-9]+$/).transform(Number).pipe(z.int().positive().max(300000)).optional(),
     ...shared_config,

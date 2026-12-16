@@ -37,7 +37,9 @@ Look for `episodes replay_pass=3 skipped=0 cancelled=0 cleanup=ok` and `scratch 
 
 To investigate a missing reminder, run `mise exec -- .cursor/skills/verify-hrafn/verify inspect`. This [offline walkthrough](.cursor/skills/verify-hrafn/features/inspect.md) distinguishes a condition that never triggered, a deliberate decision to stay silent, and a delivery failure.
 
-To send your own messages, [configure the database, tool service, and Anthropic Messages model](src/bootstrap/README.md). Set up [Telegram](src/adapters/telegram/README.md) or the [CLI](docs/SESSION_CONVERSATION.md#在本机发送一条合成消息), then run `mise exec -- pnpm dev --roles=core,agent`. On Telegram, send `/session Pullback` in an authorized topic to start a session.
+We recommend [Magpie](https://github.com/yetone/magpie) for model access. Set the agent’s `ANTHROPIC_BASE_URL` to the local gateway (default `http://127.0.0.1:3425`) and `LLM_MODEL` to the full model ID. With Magpie Remote, keep the remote prefix and leave the forwarding host online. You can also connect directly to an Anthropic Messages provider. When upgrading, set `ANTHROPIC_MAX_TOKENS` before startup if your provider requires `max_tokens`.
+
+To send your own messages, [configure the database, tool service, and model authentication](src/bootstrap/README.md). Set up [Telegram](src/adapters/telegram/README.md) or the [CLI](docs/SESSION_CONVERSATION.md#在本机发送一条合成消息), then run `mise exec -- pnpm dev --roles=core,agent`. On Telegram, send `/session Pullback` in an authorized topic to start a session.
 
 ## Architecture
 

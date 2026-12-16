@@ -23,8 +23,8 @@ const text = { type: "text", text: answer };
 const private_marker = "synthetic-private-";
 const thinking = { type: "thinking", thinking: `${private_marker}block`, signature: ` ${private_marker}signature+/==\n` };
 const redacted = { type: "redacted_thinking", data: `${private_marker}data+/==` };
-const request = z.object({ model: z.literal(model), messages: z.array(z.object({ role: z.string(), content: z.unknown() })),
-  tools: z.array(z.object({ name: z.string() })) });
+const request = z.object({ model: z.literal(model), max_tokens: z.int().positive().exactOptional(),
+  messages: z.array(z.object({ role: z.string(), content: z.unknown() })), tools: z.array(z.object({ name: z.string() })) });
 const tool_request = z.object({ host: z.object({ tool_call_ref: z.string(), input_ref: z.string(), claim_generation: z.int() }).passthrough(),
   tool_name: z.string(), args: z.object({}).passthrough() }).passthrough();
 
@@ -587,15 +587,15 @@ test("a reasoned no_reply has no delivery and an invalid tool never registers", 
   });
 });
 
-for (const mode of ["failed", "timeout", "disconnect", "redirect"]) {
-  test(`model ${mode} leaves input pending and resumes the saved request`, async t => {
+for (const [mode, saved_max_tokens] of [["failed"], ["timeout"], ["disconnect", 2048], ["redirect"]] as const) {
+  test(`model ${mode} resumes the saved request across a max_tokens configuration change`, async t => {
     const app = await create_general_for_tests(t, (index, response) => {
       if (index > 1) return [text];
       if (mode === "disconnect") response.destroy();
       if (mode === "failed") response.writeHead(429).end("{}");
       if (mode === "redirect") response.writeHead(307, { location: "/forbidden" }).end();
     });
-    const child = await app.start("core,agent", { LLM_TIMEOUT_MS: "300" });
+    const child = await app.start("core,agent", { LLM_TIMEOUT_MS: "300", ANTHROPIC_MAX_TOKENS: saved_max_tokens?.toString() });
     await app.send("failure");
     const db = app.sql();
     const status = mode === "failed" ? "failed" : "response_lost";
@@ -605,10 +605,12 @@ for (const mode of ["failed", "timeout", "disconnect", "redirect"]) {
     assert.equal(app.requests.length, 1);
     await stop_for_tests(child);
     db.exec("UPDATE agent_runs SET lease_expires_at=started_at+1 WHERE status='running'");
-    await app.start("core,agent");
+    await app.start("core,agent", { ANTHROPIC_MAX_TOKENS: saved_max_tokens === undefined ? "7351" : undefined });
     await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM agent_runs WHERE status='succeeded'").get());
     assert.equal(app.requests.length, 2);
     assert.deepEqual(app.requests[1], app.requests[0]);
+    assert.equal(Object.hasOwn(app.requests[1]!, "max_tokens"), saved_max_tokens !== undefined);
+    assert.equal(app.requests[1]?.max_tokens, saved_max_tokens);
     assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 1);
   });
 }
