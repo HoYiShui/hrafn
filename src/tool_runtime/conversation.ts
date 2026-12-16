@@ -288,6 +288,8 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
     return get_current_memory_receipt(db, request, saved);
   }
 
+  const new_memory_call = !saved && tool_name === "record_memory";
+  if (new_memory_call) db.exec("SAVEPOINT memory_result");
   let result = saved;
   if (!result) {
     const row = db.prepare(`SELECT m.request_json,json_extract(m.request_json,'$.messages[0].content') snapshot,e.semantic_status,
@@ -311,15 +313,28 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
     result = receipt(request, value ? { kind: "accepted", value } : { kind: "rejected",
       reason: stale && !approval_blocked ? "item_not_applicable" : "invalid_reference" });
   }
-  const { outcome } = result;
-  const status = outcome.kind === "rejected" ? "failed" : "succeeded";
-  const value_json = outcome.kind === "accepted" ? JSON.stringify(outcome.value) : null;
-  const error_json = outcome.kind === "rejected" ? JSON.stringify(outcome) : null;
+
+  function record_tool_result({ outcome }: Receipt) {
+    const status = outcome.kind === "rejected" ? "failed" : "succeeded";
+    const value_json = outcome.kind === "accepted" ? JSON.stringify(outcome.value) : null;
+    const error_json = outcome.kind === "rejected" ? JSON.stringify(outcome) : null;
+    const changed = db.prepare(`UPDATE tool_calls SET status=?,result_json=?,error_json=?,claim_generation=?,finished_at=max(?,created_at)
+      WHERE id=? AND status IN ('running','response_lost')`).run(status, value_json, error_json, host.claim_generation, now, host.tool_call_ref);
+    if (changed.changes !== 1) throw new Error("Tool result conflict");
+  }
+
   verify_run_claim(db, claim);
-  const changed = db.prepare(`UPDATE tool_calls SET status=?,result_json=?,error_json=?,claim_generation=?,finished_at=max(?,created_at)
-    WHERE id=? AND status IN ('running','response_lost')`).run(status, value_json, error_json, host.claim_generation, now, host.tool_call_ref);
-  if (changed.changes !== 1) throw new Error("Tool result conflict");
-  return get_current_memory_receipt(db, request, result);
+  record_tool_result(result);
+  const current = get_current_memory_receipt(db, request, result);
+  if (new_memory_call) {
+    // The reader needs the successful receipt to follow the new Memory's model provenance.
+    if (result.outcome.kind === "accepted" && current.outcome.kind === "rejected") {
+      db.exec("ROLLBACK TO memory_result");
+      record_tool_result(current);
+    }
+    db.exec("RELEASE memory_result");
+  }
+  return current;
 }
 
 export const conversation_operations = {
