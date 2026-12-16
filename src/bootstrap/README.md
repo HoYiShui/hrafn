@@ -23,6 +23,8 @@
 
 只观察公开行情时，给 core 设置 `HRAFN_MARKET=hyperliquid` 即可选择主网数据源。账户读取、绑定和测试网交易各有独立配置。不要将交易配置传给 agent。
 
+要停止测试网发送，关闭启用了执行的 core，确认它已退出。从启动环境移除测试网签名和执行授权配置，将 `HRAFN_HL_TESTNET_EXECUTE` 设为 `false`。保留原库及独立的读取配置，按[核对与恢复](../../docs/HL_TESTNET.md#核对与恢复)运行核对进程。用 [CLI](../cli/README.md#inspect-a-database) 查看未决尝试，再逐单核对交易所记录。停发不会撤销交易所已有挂单。提交结果未知时，保留原尝试并继续查询，避免重新提交。
+
 General 和 [Session 对话](../../docs/SESSION_CONVERSATION.md)都需要 core 和 agent。只启动 core 时仍能收件、发送固定提醒和保存 `/discuss`。普通文本等 agent 纳入 Run 后才能查到模型处理进度。恢复时让两个角色使用原库，按原请求 ID 查结果。
 
 两个角色共享 `HRAFN_DB_PATH`、`TOOL_RUNTIME_PORT` 和 `TOOL_RUNTIME_TOKEN`。core 单独运行时可同时省略后两项以禁用工具服务。工具端口与令牌须和外部 API 分开。只有 core 接收 API 与 Telegram 配置。

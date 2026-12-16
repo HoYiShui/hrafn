@@ -85,6 +85,17 @@ With `--scope`, jobs match the exact ConversationScope ID. Attempts match the Se
 
 `--execution` reads aggregate counts from the private snapshot and reuses the same exit codes. It runs with the trading services offline. A Hyperliquid replay attempt can count toward both `succeeded` and `manual_review_requested` when its submission report conflicts with the independently verified order. The queued reconciliation job and the verified order and fills are counted separately.
 
+Use the detailed views to trace one request from the Inbox to its Run and delivery. Supply the stored identifiers locally.
+
+```sh
+mise exec -- pnpm --silent hrafn inspect scope "$SCOPE_ID" --db "$DB" --request "$REQUEST_ID"
+mise exec -- pnpm --silent hrafn inspect scope "$SCOPE_ID" --db "$DB" --event "$EVENT_ID"
+mise exec -- pnpm --silent hrafn inspect run "$RUN_ID" --db "$DB"
+mise exec -- pnpm --silent hrafn inspect watch "$WATCH_ID" --db "$DB"
+```
+
+For a scope timeline, `--since-ms` and `--until-ms` are inclusive UTC millisecond bounds. Choose either `--event` (Inbox or Run event ID) or `--request` (optionally qualified with `--source`). Check the input outcome and channel delivery separately. A missing Run alone cannot establish intentional silence. Keep detailed output private.
+
 `inspect watch <watch_ref> --db <path> [--limit <n>]` reports Market Watch receipts, triggers, and deliveries. If the sampling clock moves back before the selected slot, a `missed_slot` receipt can appear as `recorded` when its query and skipped-slot count agree with the sampling interval and registration time. Its `input` is `null`, and the batch contributes no deliveries. A missing check in a regular batch with a trigger can share that batch’s input and delivery. Each output group has its own `--limit`.
 
 `inspect` copies the main file and any WAL from read-only file descriptors. SQLite recovers the WAL and runs the read transaction in a private temporary directory. The command needs temporary disk space for the copy and SQLite's sidecars. It removes the directory on success and handled errors. Abrupt termination can leave a private `hrafn-inspect-*` directory in the system temporary directory.
