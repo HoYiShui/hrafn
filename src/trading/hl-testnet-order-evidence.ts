@@ -99,8 +99,8 @@ export function has_unresolved_testnet_protection_type(snapshots: readonly Order
 }
 
 export function get_testnet_order_timeline(snapshots: readonly OrderSnapshot[],
-  identity?: { cloid: string | null; original_created_at_ms: number | null | undefined }) {
-  let original_created_at = identity?.original_created_at_ms ?? undefined;
+  basis?: { cloid: string | null; original_created_at_ms: number | null | undefined; approved_open_at?: number }) {
+  let original_created_at = basis?.original_created_at_ms ?? undefined;
   let activated_at: number | undefined;
   let first_activated_status_at = Infinity;
   let last_activated_trigger_at = -Infinity;
@@ -108,13 +108,14 @@ export function get_testnet_order_timeline(snapshots: readonly OrderSnapshot[],
   let first_original_trigger_at = Infinity;
   let last_original_trigger_at = -Infinity;
   let last_original_open_at = -Infinity;
+  let last_unconverted_open_at = basis?.approved_open_at ?? -Infinity;
   let incompatible_original = false;
   let terminal: OrderSnapshot | undefined;
   let pending_terminal: OrderSnapshot | undefined;
   let last_nonterminal_at = -Infinity;
   for (const snapshot of snapshots) {
     const { shape, created_at, exchange_updated_at, status, native_status, quantity } = snapshot;
-    if (identity && snapshot.cloid !== identity.cloid) return;
+    if (basis && snapshot.cloid !== basis.cloid) return;
     if (testnet_terminal_order.has(status)) {
       const prior = snapshot.pending_type ? pending_terminal : terminal;
       if (prior && (prior.exchange_updated_at !== exchange_updated_at || prior.native_status !== native_status)) return;
@@ -135,6 +136,7 @@ export function get_testnet_order_timeline(snapshots: readonly OrderSnapshot[],
     }
     original_created_at ??= created_at;
     if (original_created_at !== created_at) return;
+    if (native_status === "open") last_unconverted_open_at = Math.max(last_unconverted_open_at, exchange_updated_at);
     if (shape === "original" && native_status === "triggered") {
       first_original_trigger_at = Math.min(first_original_trigger_at, exchange_updated_at);
       last_original_trigger_at = Math.max(last_original_trigger_at, exchange_updated_at);
@@ -150,9 +152,21 @@ export function get_testnet_order_timeline(snapshots: readonly OrderSnapshot[],
   if (last_nonterminal_at > (terminal_at ?? Infinity) || last_activated_trigger_at > first_activated_open_at
     || (activated_at !== undefined && (incompatible_original || (original_created_at ?? 0) > activated_at
       || last_original_open_at > activated_at || last_original_trigger_at > first_activated_status_at))) return;
-  return { terminal: terminal ?? pending_terminal, terminal_at,
-    first_trigger_at: Math.min(activated_at ?? Infinity, first_original_trigger_at),
-    first_fill_at: Math.max(activated_at ?? 0, last_original_trigger_at) };
+  const first_trigger_at = Math.min(activated_at ?? Infinity, first_original_trigger_at);
+  // The sealed approval attests that the target was still open at this exchange time.
+  if (basis?.approved_open_at !== undefined && Math.min(first_trigger_at, terminal_at ?? Infinity) < last_unconverted_open_at) return;
+  return { terminal: terminal ?? pending_terminal, terminal_at, first_trigger_at,
+    terminal_status: (terminal ?? pending_terminal)?.status,
+    first_fill_at: Math.max(original_created_at ?? 0, activated_at ?? 0, last_original_trigger_at) };
+}
+
+export function has_testnet_fill_conflict(timeline: Pick<NonNullable<ReturnType<typeof get_testnet_order_timeline>>,
+  "first_trigger_at" | "first_fill_at" | "terminal_at" | "terminal_status">,
+  bounds: ReturnType<typeof get_testnet_fill_history_bounds>, parent_created_at = 0) {
+  return timeline.first_trigger_at < parent_created_at || bounds.first_positive_snapshot_at < parent_created_at
+    || bounds.first_execution_at < Math.max(timeline.first_fill_at, parent_created_at)
+    || bounds.last_execution_at > (timeline.terminal_at ?? Infinity)
+    || (timeline.terminal_status === "rejected" && bounds.quantity_lower_bound.gt(0));
 }
 
 export type SnapshotCumulativeConflict = { kind: "snapshot_cumulative"; exchange_order_id: string; exchange_updated_at: number;
@@ -165,12 +179,13 @@ export function get_testnet_saved_fill_bounds(db: DatabaseSync, order_ref: strin
   const fills = db.prepare("SELECT quantity,executed_at FROM fills WHERE order_id=? ORDER BY executed_at").all(order_ref)
     .map(fill => execution_quantity.parse(fill));
   const total = fills.reduce((sum, fill) => sum.plus(fill.quantity), new Finance(0));
-  return { ...get_testnet_fill_history_bounds(oid, snapshots, fills, total, persisted_quantity), last_fill_at: fills.at(-1)?.executed_at ?? 0 };
+  return get_testnet_fill_history_bounds(oid, snapshots, fills, total, persisted_quantity);
 }
 
 export function get_testnet_fill_history_bounds(oid: string, snapshots: readonly OrderSnapshot[], fills: readonly ExecutionQuantity[],
   execution_quantity: InstanceType<typeof Finance>, persisted_quantity: string | null) {
   let first_gap_at: number | undefined;
+  let first_positive_snapshot_at = Infinity;
   let snapshot_conflict: SnapshotCumulativeConflict | undefined;
   let previous_snapshot_at: number | undefined;
   let through_snapshot = new Finance(0);
@@ -178,7 +193,7 @@ export function get_testnet_fill_history_bounds(oid: string, snapshots: readonly
   let lower_bound = through_snapshot;
   let index = 0;
   let fill = fills[index];
-  for (const { exchange_updated_at, quantity } of snapshots) {
+  for (const { exchange_updated_at, quantity } of [...snapshots].sort((a, b) => a.exchange_updated_at - b.exchange_updated_at)) {
     if (quantity === null) continue;
     if (exchange_updated_at !== previous_snapshot_at) {
       while (fill && fill.executed_at < exchange_updated_at) {
@@ -196,6 +211,7 @@ export function get_testnet_fill_history_bounds(oid: string, snapshots: readonly
     }
     // A cumulative snapshot can overlap any of the fills in its millisecond.
     const cumulative = new Finance(quantity);
+    if (cumulative.gt(0)) first_positive_snapshot_at = Math.min(first_positive_snapshot_at, exchange_updated_at);
     if (!snapshot_conflict && before_snapshot.gt(cumulative)) {
       snapshot_conflict = { kind: "snapshot_cumulative", exchange_order_id: oid, exchange_updated_at,
         snapshot_quantity: quantity, quantity_before_snapshot: before_snapshot.toFixed() };
@@ -204,5 +220,6 @@ export function get_testnet_fill_history_bounds(oid: string, snapshots: readonly
     if (through_snapshot.lt(cumulative)) first_gap_at ??= exchange_updated_at;
   }
   const quantity_lower_bound = Finance.max(lower_bound.plus(execution_quantity.minus(through_snapshot)), persisted_quantity ?? "0");
-  return { first_gap_at, quantity_lower_bound, snapshot_conflict };
+  return { first_gap_at, first_positive_snapshot_at, quantity_lower_bound, snapshot_conflict,
+    first_execution_at: fills[0]?.executed_at ?? Infinity, last_execution_at: fills.at(-1)?.executed_at ?? -Infinity };
 }
