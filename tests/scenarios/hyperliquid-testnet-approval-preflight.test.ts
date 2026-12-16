@@ -2013,6 +2013,47 @@ test("Testnet keeps an older OID trigger for two approvals sealed against a newe
   await f.stop(restarted);
 });
 
+test("Testnet holds an acknowledged sibling cancel after an older OID trigger puts the placement in review", { timeout: 20_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { first_protections: group });
+  const sent_oid = oid + 1;
+  const unsent_oid = oid + 2;
+  f.end_parent_for_tests("filled");
+  await wait_for_for_tests(() => f.order(sent_oid)?.status === "open" && f.order(unsent_oid)?.status === "open");
+  const opened = z.int().parse(f.order(unsent_oid)?.exchange_updated_at);
+  f.reconcile_trigger_for_tests(sent_oid, { original: true, status: "open" });
+  assert.equal((await f.approve(await f.propose(f.cancel_intent(sent_oid)))).state, "approved");
+  await wait_for_for_tests(() => f.attempts()[1]?.receipt_state === "acknowledged");
+  const sent = z.uuid().parse(f.attempts()[1]?.id);
+  assert.equal(f.attempts()[1]?.status, "response_lost");
+  f.reconcile_open_child_for_tests(unsent_oid, 2);
+  await wait_for_for_tests(() => f.order(unsent_oid)?.exchange_updated_at === opened + 2);
+  const unsent = await f.propose(f.cancel_intent(unsent_oid));
+  const ref = z.uuid().parse(unsent.approve.args.item_refs[0]);
+  f.hold_cancel_for_tests();
+  assert.equal((await f.approve(unsent)).state, "approved");
+  await wait_for_for_tests(() => f.preflights === 2);
+  const nonce = f.nonce();
+  f.activate_before_cancel_for_tests(unsent_oid, { original: true, time_offset: 1 });
+  f.release_cancel_for_tests();
+  await wait_for_for_tests(() => f.evidence_count_for_tests("cancel_preflight_status") === 1);
+  assert.deepEqual(f.review_reasons_for_tests(), ["conflict"]);
+  assert.equal(f.job(ref)?.status, "cancelled");
+  assert.match(String(f.item(ref)?.execution_json), /target_already_triggered/u);
+  assert.equal(f.attempts()[1]?.status, "response_lost");
+  await f.stop();
+
+  f.reconcile_at_for_tests(Date.now(), "1", sent);
+  assert.equal(f.attempts()[1]?.reconciliation_outcome, "unknown");
+  assert.match(String(f.attempts()[1]?.execution_json), /"state":"conflict"/u);
+  const restarted = await f.start();
+  assert.equal(f.attempts()[1]?.status, "response_lost");
+  assert.equal(f.order(unsent_oid)?.exchange_updated_at, opened + 2);
+  assert.equal(f.nonce(), nonce);
+  assert.deepEqual(f.writes.slice(1), [{ type: "cancel", cancels: [{ a: 0, o: sent_oid }] }]);
+  assert.deepEqual(f.anomaly_keys_for_tests(), []);
+  await f.stop(restarted);
+});
+
 for (const scenario of ["another lost cancel", "newer CLOID open", "normal chronology"] as const) {
   for (const status of ["filled", "open"] as const) {
     test(`Testnet v13 fences OID conversion ${status} with ${scenario}`, { timeout: 20_000 }, async t => {

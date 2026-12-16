@@ -462,6 +462,13 @@ function get_protected_cancel_observation(db: DatabaseSync, row: Row,
   return { ...context, match: { ...match, candidate } };
 }
 
+function has_testnet_placement_review_conflict(db: DatabaseSync, placement: TestnetAttemptScope) {
+  return db.prepare(`SELECT 1 FROM context_records WHERE kind='observation' AND source='hyperliquid:testnet:manual_review'
+    AND account_id=? AND session_id=? AND scope_json->>'binding_ref'=? AND scope_json->>'attempt_ref'=?
+    AND content_json->>'reason'='conflict' LIMIT 1`)
+    .get(placement.account_ref, placement.session_ref, placement.binding_ref, placement.attempt_ref) !== undefined;
+}
+
 const cancel_target_status = observed_order.pick({ status: true, native_status: true, exchange_updated_at: true, observed_at: true });
 
 function apply_protected_cancel_observation(db: DatabaseSync, row: Row, target: Extract<TestnetRequest, { operation_key: "cancel" }>["target"],
@@ -762,16 +769,16 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
     if (envelope.source !== "rest_order_status") return [];
     try { return [parse_exchange_observation(request.scope, envelope)]; } catch { return []; }
   });
-  const protected_cancel = request.operation_key === "cancel" && request.target.protection !== undefined;
-  const order_statuses = protected_cancel ? [] : list_testnet_order_status_matches(row, request, observations);
+  const cancel_protection = request.operation_key === "cancel" && request.target.protection;
+  const order_statuses = cancel_protection ? [] : list_testnet_order_status_matches(row, request, observations);
   const claims = list_testnet_order_oid_claims(db, row, request);
-  const pages = protected_cancel ? [] : envelopes.filter(envelope => envelope.source === "rest_fills" && envelope.observed_at_ms >= history.through_ms);
+  const pages = cancel_protection ? [] : envelopes.filter(envelope => envelope.source === "rest_fills" && envelope.observed_at_ms >= history.through_ms);
   const [page] = pages;
   let fills;
   if (page && pages.length === 1) {
     try { fills = parse_testnet_fill_page(request.scope, page, history); } catch { /* Retry the same range. */ }
   }
-  const next_history = protected_cancel ? undefined : fills ? advance_testnet_history_range(history, fills.saturated) : history;
+  const next_history = cancel_protection ? undefined : fills ? advance_testnet_history_range(history, fills.saturated) : history;
   const saturated_page = fills?.saturated === true && history.start_ms === history.end_ms;
   const saturated_millisecond = progress.saturated_millisecond === true || saturated_page;
   let first_saturated_ms = progress.first_saturated_ms;
@@ -800,10 +807,12 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
   let cancel_status: StatusEvidence | undefined;
   db.exec("SAVEPOINT testnet_evidence");
   try {
-    if (protected_cancel) {
+    if (cancel_protection) {
+      const placement = { ...row, attempt_ref: cancel_protection.attempt_ref };
+      // OID preflight can record a placement conflict before its reconciliation job sees it.
+      placement_conflict = has_testnet_protection_conflict(db, placement) || has_testnet_placement_review_conflict(db, placement);
       const checked = get_protected_cancel_observation(db, row, request, observations);
       cancel_status = checked.match;
-      placement_conflict = has_testnet_protection_conflict(db, checked.placement_scope);
       if (placement_conflict) throw new TestnetEvidenceConflict();
       evidence = list_testnet_placement_fill_candidates(db, checked.placement_scope, request.market);
       result = apply_protected_cancel_observation(db, row, request.target, checked, evidence, progress.reason === "conflict", now, delivery);
@@ -874,8 +883,8 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
   }
   const done = result.complete && !has_fill_evidence_gap;
   const summary = JSON.stringify({ attempt_ref: row.attempt_ref, network: "TESTNET", state: conflict ? "conflict" : result.state,
-    ...result.evidence, history_complete: !protected_cancel && done,
-    ...(protected_cancel && { protection: "unknown", original_attempt_ref: request.target.protection?.attempt_ref }) });
+    ...result.evidence, history_complete: !cancel_protection && done,
+    ...(cancel_protection && { protection: "unknown", original_attempt_ref: cancel_protection.attempt_ref }) });
   db.prepare("UPDATE proposal_items SET execution_json=? WHERE id=? AND execution_json IS NOT ?")
     .run(summary, row.item_ref, summary);
   const delay = result.state === "unknown" ? Math.min(30_000, 500 * 2 ** Math.min(row.attempts, 6)) : 1000;
@@ -889,7 +898,7 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
     pending_fills: pending_fills.length > 0 || next_history || result.state === "unknown" ? [...pending_fills] : undefined,
     fill_evidence_truncated: fill_evidence_truncated || undefined,
     legacy_fill_evidence_gap: legacy_fill_evidence_gap || undefined,
-    reason: conflict ? "conflict" : !fills && !protected_cancel ? "missing_fill_page" : saturated_millisecond ? "saturated_fill_millisecond" :
+    reason: conflict ? "conflict" : !fills && !cancel_protection ? "missing_fill_page" : saturated_millisecond ? "saturated_fill_millisecond" :
       has_fill_evidence_gap ? "unretained_fill_evidence" : result.state === "unknown" ? "unknown" : undefined,
   };
   require_testnet_update(db.prepare(`UPDATE jobs SET status=?,available_at=?,finished_at=?,attempts=?,error_json=? WHERE id=? AND status='queued'`)

@@ -3074,6 +3074,59 @@ for (const cause of ["early trigger", "fill after terminal", "fill ID shared wit
   });
 }
 
+for (const { trigger_offset, cancel_first, insufficient, native_status } of [
+  { trigger_offset: -1, cancel_first: false, insufficient: false, native_status: "canceled" },
+  { trigger_offset: -1, cancel_first: false, insufficient: true, native_status: "marginCanceled" },
+  { trigger_offset: -1, cancel_first: true, insufficient: false, native_status: "canceled" },
+  { trigger_offset: 0, cancel_first: false, insufficient: true, native_status: "canceled" },
+] as const) {
+  test(`Testnet reconciles a sibling cancel after an OID trigger at ${trigger_offset}ms (${native_status}, cancel first: ${cancel_first})`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: "both" });
+    const opened = f.cancel_at - 100;
+    const newer_open = opened + 10;
+    const target = { identity: f.take_profit, oid: 43 };
+    const sibling = { identity: f.stop, oid: 44 };
+    if (insufficient) {
+      for (let i = 0; i < 3; i++) assert.equal(f.place.run([], null).state, "unknown");
+    }
+    f.place.run([f.order_for_tests("filled", "0", opened), f.order_for_tests("open", "1", opened, target),
+      f.order_for_tests("open", "1", opened, sibling)], [f.fill_for_tests(opened, "1")]);
+    const cancel = f.cancel_protection_for_tests(target.identity, target.oid, opened);
+    cancel.record_cancel_receipt_for_tests();
+    assert.equal(cancel.run([f.order_for_tests("open", "1", opened, target)], null).state, "unknown");
+    assert.equal(f.place.run([f.order_for_tests("open", "1", newer_open, sibling)], null).state, "succeeded");
+    const terminal = f.order_for_tests(native_status, "1", f.cancel_at + 20, target);
+    const settled = cancel_first ? cancel.run([terminal], null) : undefined;
+    if (settled) assert.equal(settled.state, "succeeded");
+    const before = cancel.state();
+    const trigger = f.order_for_tests("triggered", "1", newer_open + trigger_offset, {
+      ...sibling, by_oid: true, native: { orderType: "Stop Limit" },
+    });
+    assert.ok(f.record_cancel_preflight_for_tests(sibling.identity, sibling.oid, newer_open, trigger));
+    const conflict = trigger_offset < 0;
+    assert.deepEqual(f.db.prepare(`SELECT content_json->>'reason' reason FROM context_records
+      WHERE source='hyperliquid:testnet:manual_review' AND scope_json->>'attempt_ref'=? ORDER BY rowid`)
+      .all(f.place.attempt_ref).map(row => row.reason), [...(insufficient ? ["insufficient_evidence"] : []), ...(conflict ? ["conflict"] : [])]);
+    assert.equal(f.db.prepare("SELECT error_json->>'reason' reason FROM jobs WHERE attempt_id=?").get(f.place.attempt_ref)?.reason,
+      "missing_fill_page");
+    await f.restart_for_tests();
+    if (cancel_first) {
+      assert.equal(cancel.job(), "succeeded");
+      assert.deepEqual(cancel.state(), before);
+    } else {
+      const expected = conflict ? "conflict" : "succeeded";
+      assert.equal(cancel.run([terminal], null).state, expected);
+      assert.equal(cancel.job(), conflict ? "queued" : "succeeded");
+      assert.equal(cancel.state()?.reconciliation_outcome, conflict ? "unknown" : "succeeded");
+      assert.deepEqual(cancel.notices_for_tests(), conflict ? ["manual_review"] : []);
+      assert.equal(f.db.prepare(`SELECT count(*) n FROM context_records WHERE source='hyperliquid:testnet:cancel_target_status'
+        AND scope_json->>'attempt_ref'=? AND content_json->>'$.fact.native_status'=?`).get(cancel.attempt_ref, native_status)?.n, conflict ? 0 : 1);
+    }
+    assert.equal(f.place.notices_for_tests().includes("account_anomaly"), false);
+    if (conflict) assert.equal(f.register_place_for_tests(f.approve_next_place_for_tests()), undefined);
+  });
+}
+
 for (const opened_offset of [-1, 0, 1]) {
   for (const preflight_first of [false, true]) {
     test(`Testnet compares an OID preflight open ${opened_offset}ms from a native trigger (preflight first: ${preflight_first})`, async t => {
@@ -3100,11 +3153,14 @@ for (const opened_offset of [-1, 0, 1]) {
 
 for (const order_conflict of [false, true]) {
   test(`Testnet checks a later group margin cancellation after an independent ${order_conflict ? "order fact" : "receipt"} conflict`, async t => {
-    const f = await create_fixture_for_tests(t, { grouped: true });
+    const f = await create_fixture_for_tests(t, { grouped: "both" });
     const opened = f.cancel_at - 100;
     const target = { identity: f.take_profit, oid: 43 };
-    f.place.run([f.order_for_tests("filled", "0", opened), f.order_for_tests("open", "1", opened, target)], [f.fill_for_tests(opened, "1")]);
+    const sibling = { identity: f.stop, oid: 44 };
+    f.place.run([f.order_for_tests("filled", "0", opened), f.order_for_tests("open", "1", opened, target),
+      f.order_for_tests("open", "1", opened, sibling)], [f.fill_for_tests(opened, "1")]);
     const cancel = f.cancel_protection_for_tests(target.identity, target.oid, opened, order_conflict ? "acknowledged" : "unresolved");
+    const sibling_cancel = f.cancel_protection_for_tests(sibling.identity, sibling.oid, opened, "acknowledged");
     const at = f.cancel_at + 20;
     const native = triggered_limit_for_tests(at);
     const contradictory = order_conflict ? f.order_for_tests("triggered", "1", opened - 10, target)
@@ -3115,31 +3171,41 @@ for (const order_conflict of [false, true]) {
     const terminal = f.order_for_tests("marginCanceled", "1", at + 1, order_conflict ? target : { ...target, native });
     assert.equal(f.place.run([terminal], null).state, order_conflict ? "conflict" : "succeeded");
     assert.deepEqual(f.place.notices_for_tests(), ["fill", order_conflict ? "manual_review" : "account_anomaly"]);
+    assert.equal(sibling_cancel.run([f.order_for_tests("canceled", "1", at + 2, sibling)], null).state,
+      order_conflict ? "conflict" : "succeeded");
   });
 }
 
-test("Testnet preserves a settled cancel when a late receipt reopens its job after a placement conflict", async t => {
-  const f = await create_fixture_for_tests(t, { grouped: true });
-  const opened = f.cancel_at - 100;
-  const target = { identity: f.take_profit, oid: 43 };
-  f.place.run([f.order_for_tests("filled", "0", opened), f.order_for_tests("open", "1", opened, target)], [f.fill_for_tests(opened, "1")]);
-  const cancel = f.cancel_protection_for_tests(target.identity, target.oid, opened);
-  const terminal = f.order_for_tests("marginCanceled", "1", f.cancel_at + 10, target);
-  const settled = cancel.run([terminal], null);
-  assert.equal(settled.state, "failed");
-  assert.equal(f.place.run([f.order_for_tests("triggered", "1", opened - 10, target)], null).state, "conflict");
-  cancel.record_cancel_receipt_for_tests();
-  assert.equal(cancel.job(), "queued");
-  const state = cancel.state();
-  await f.restart_for_tests();
-  assert.deepEqual(cancel.run([terminal], null), settled);
-  assert.deepEqual(cancel.state(), state);
-  assert.equal(cancel.job(), "succeeded");
-  assert.deepEqual(cancel.notices_for_tests(), []);
-  assert.deepEqual(f.place.notices_for_tests(), ["fill", "account_anomaly", "manual_review"]);
-});
+for (const source of ["placement reconciliation", "OID preflight"] as const) {
+  test(`Testnet preserves a settled cancel when a late receipt reopens its job after a conflict from ${source}`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: true });
+    const opened = f.cancel_at - 100;
+    const target = { identity: f.take_profit, oid: 43 };
+    f.place.run([f.order_for_tests("filled", "0", opened), f.order_for_tests("open", "1", opened, target)], [f.fill_for_tests(opened, "1")]);
+    const cancel = f.cancel_protection_for_tests(target.identity, target.oid, opened);
+    const terminal = f.order_for_tests("marginCanceled", "1", f.cancel_at + 10, target);
+    const settled = cancel.run([terminal], null);
+    assert.equal(settled.state, "failed");
+    if (source === "OID preflight") {
+      assert.ok(f.record_cancel_preflight_for_tests(target.identity, target.oid, opened, f.order_for_tests("triggered", "1", opened - 10,
+        { ...target, by_oid: true, native: { orderType: "Take Profit Limit" } })));
+    } else {
+      assert.equal(f.place.run([f.order_for_tests("triggered", "1", opened - 10, target)], null).state, "conflict");
+    }
+    cancel.record_cancel_receipt_for_tests();
+    assert.equal(cancel.job(), "queued");
+    const state = cancel.state();
+    await f.restart_for_tests();
+    const replay = source === "OID preflight" ? f.order_for_tests("canceled", "1", f.cancel_at + 20, target) : terminal;
+    assert.deepEqual(cancel.run([replay], null), settled);
+    assert.deepEqual(cancel.state(), state);
+    assert.equal(cancel.job(), "succeeded");
+    assert.deepEqual(cancel.notices_for_tests(), []);
+    assert.deepEqual(f.place.notices_for_tests(), ["fill", "account_anomaly", "manual_review"]);
+  });
+}
 
-test("Testnet confines a placement conflict to the original group and account", async t => {
+for (const source of ["placement reconciliation", "OID preflight"] as const) test(`Testnet confines a conflict from ${source} to the original group and account`, async t => {
   const f = await create_fixture_for_tests(t, { grouped: true });
   const other = await create_fixture_for_tests(t, { grouped: true, db_path: f.path, address: `0x${"ac".repeat(20)}` });
   const opened = f.cancel_at - 100;
@@ -3160,7 +3226,12 @@ test("Testnet confines a placement conflict to the original group and account", 
     [other.fill_for_tests(other_opened, "1")]);
   const other_account_cancel = other.cancel_protection_for_tests(other_target.identity, other_target.oid, other_opened, "acknowledged");
 
-  assert.equal(f.place.run([f.order_for_tests("triggered", "1", opened - 10, target)], null).state, "conflict");
+  if (source === "OID preflight") {
+    assert.ok(f.record_cancel_preflight_for_tests(target.identity, target.oid, opened, f.order_for_tests("triggered", "1", opened - 10,
+      { ...target, by_oid: true, native: { orderType: "Take Profit Limit" } })));
+  } else {
+    assert.equal(f.place.run([f.order_for_tests("triggered", "1", opened - 10, target)], null).state, "conflict");
+  }
   await f.restart_for_tests();
   const at = f.cancel_at + 20;
   assert.equal(blocked.run([f.order_for_tests("canceled", "1", at, target)], null).state, "conflict");
