@@ -1581,6 +1581,13 @@ for (const original of [true, false]) {
       const sibling_oid = oid + 1;
       f.end_parent_for_tests("filled");
       await wait_for_for_tests(() => f.order(child_oid)?.status === "open" && f.order(sibling_oid)?.status === "open");
+      if (original && first === "placement reconciliation") {
+        // Seal against the newer open so the historical trigger is the first blocker after approval.
+        const opened_at = z.int().parse(f.order(child_oid)?.exchange_updated_at);
+        f.reconcile_open_child_for_tests(child_oid, 2);
+        await wait_for_for_tests(() => f.order(child_oid)?.exchange_updated_at === opened_at + 2);
+      }
+      const approved_open = f.order(child_oid);
       const proposal = await f.propose(f.cancel_intent(child_oid));
       const second = await f.propose(f.cancel_intent(child_oid));
       const stale = await f.propose(f.cancel_intent(child_oid));
@@ -1604,12 +1611,8 @@ for (const original of [true, false]) {
         await wait_for_for_tests(() => f.order(sibling_oid)?.status === "unknown");
         await wait_for_for_tests(() => f.job(ref)?.status === "cancelled" || Number(f.job(ref)?.available_at) > first_retry);
         assert.equal(f.item(ref)?.status, "approved");
-        assert.equal(f.order(child_oid)?.status, "open");
-        if (original) {
-          const prior = Number(f.order(child_oid)?.exchange_updated_at);
-          f.reconcile_open_child_for_tests(child_oid, 2);
-          await wait_for_for_tests(() => Number(f.order(child_oid)?.exchange_updated_at) > prior);
-        }
+        assert.equal(f.item(second_ref)?.status, "approved");
+        assert.deepEqual(f.order(child_oid), approved_open);
         f.reconcile_trigger_for_tests(child_oid, trigger);
       } else {
         f.hide_stop_for_tests();
@@ -1632,11 +1635,14 @@ for (const original of [true, false]) {
       if (source === "rest_order_status") {
         assert.equal(execution.observation_ref, f.order(child_oid)?.last_observation_id);
       } else {
-        assert.equal(f.order(child_oid)?.status, "open");
+        assert.deepEqual(f.order(child_oid), approved_open);
         assert.notEqual(execution.observation_ref, f.order(child_oid)?.last_observation_id);
       }
+      const settled = f.item(ref);
       f.return_armed_cancel_status_for_tests();
       await f.stop();
+      f.set_cancel_unknown(false);
+      const preflights = f.preflights;
       const restarted = await f.start();
       const decisions = f.count_decisions_for_tests();
       assert.deepEqual(await f.approve(proposal, input_id), decision);
@@ -1645,6 +1651,10 @@ for (const original of [true, false]) {
       assert.equal((await f.post_order(f.cancel_intent(child_oid))).reason, "invalid_order_basis");
       assert.equal(f.get_next_for_tests(Date.now() + 3000), undefined);
       assert.equal(f.job(ref)?.status, "cancelled");
+      assert.equal(f.job(second_ref)?.status, "cancelled");
+      assert.deepEqual(f.item(ref), settled);
+      assert.deepEqual(f.item(second_ref), settled);
+      assert.equal(f.preflights, preflights);
       assert.deepEqual(f.attempts().map(attempt => attempt.operation_key), ["place"]);
       assert.equal(f.writes.length, 1);
       assert.equal(f.nonce(), nonce);
@@ -1663,6 +1673,103 @@ for (const original of [true, false]) {
     });
   }
 }
+
+test("Testnet keeps approvals settled by a newer open when a native trigger arrives late", { timeout: 20_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { first_protections: group });
+  const child_oid = oid + 2;
+  f.end_parent_for_tests("filled");
+  await wait_for_for_tests(() => f.order(child_oid)?.status === "open");
+  const opened_at = z.int().parse(f.order(child_oid)?.exchange_updated_at);
+  const first = await f.propose(f.cancel_intent(child_oid));
+  const second = await f.propose(f.cancel_intent(child_oid));
+  const stale = await f.propose(f.cancel_intent(child_oid));
+  const [first_ref] = z.tuple([z.uuid()]).parse(first.approve.args.item_refs);
+  const [second_ref] = z.tuple([z.uuid()]).parse(second.approve.args.item_refs);
+  const input_id = randomUUID();
+  const nonce = f.nonce();
+  f.hold_cancel_for_tests();
+  const decision = await f.approve(first, input_id);
+  assert.equal(decision.state, "approved");
+  await wait_for_for_tests(() => f.preflights === 1);
+  assert.equal((await f.approve(second)).state, "approved");
+  f.set_cancel_unknown();
+  f.release_cancel_for_tests();
+  await wait_for_for_tests(() => f.did_delay(first_ref));
+  assert.equal(f.item(first_ref)?.status, "approved");
+  assert.equal(f.item(second_ref)?.status, "approved");
+
+  f.reconcile_open_child_for_tests(child_oid, 2);
+  await wait_for_for_tests(() => f.job(first_ref)?.status === "cancelled" && f.job(second_ref)?.status === "cancelled");
+  const updated_open = f.order(child_oid);
+  assert.equal(updated_open?.status, "open");
+  assert.equal(updated_open?.exchange_updated_at, opened_at + 2);
+  const settled = f.item(first_ref);
+  const expected_execution = { network: "TESTNET", state: "failed", reason: "cancel_basis_changed", order_ref: updated_open?.id,
+    target_status: "open", observation_ref: updated_open?.last_observation_id, requires_confirmation: true };
+  assert.equal(settled?.status, "failed");
+  assert.deepEqual(JSON.parse(z.string().parse(settled?.execution_json)), expected_execution);
+  assert.deepEqual(f.item(second_ref), settled);
+  assert.deepEqual({ ...f.cancel_evidence_for_tests(first_ref, "rest_order_status") }, { oid: String(child_oid), native_status: "open",
+    is_trigger: 1, order_type: "Stop Limit", filled_quantity: "0", remaining_quantity: "1" });
+  assert.equal((await f.approve(stale)).reason, "binding_or_basis_changed");
+
+  const renewed = await f.propose(f.cancel_intent(child_oid));
+  const renewed_stale = await f.propose(f.cancel_intent(child_oid));
+  const [renewed_ref] = z.tuple([z.uuid()]).parse(renewed.approve.args.item_refs);
+  assert.deepEqual((await f.read_view(renewed_stale)).actionable_item_refs, renewed_stale.approve.args.item_refs);
+  assert.equal((await f.approve(renewed)).state, "approved");
+  await wait_for_for_tests(() => f.did_delay(renewed_ref));
+  assert.equal(f.item(renewed_ref)?.status, "approved");
+  assert.equal(f.evidence_count_for_tests("protection_original"), 0);
+  f.reconcile_trigger_for_tests(child_oid, { original: true, time_offset: 0 });
+  await wait_for_for_tests(() => f.job(renewed_ref)?.status === "cancelled");
+  const triggered = f.item(renewed_ref);
+  const execution = json_object.parse(JSON.parse(z.string().parse(triggered?.execution_json)));
+  const trigger_ref = z.uuid().parse(execution.observation_ref);
+  assert.equal(triggered?.status, "failed");
+  assert.deepEqual(execution, { network: "TESTNET", state: "failed", reason: "target_already_triggered", order_ref: updated_open?.id,
+    target_status: "unknown", observation_ref: trigger_ref });
+  assert.notEqual(trigger_ref, updated_open?.last_observation_id);
+  const trigger_evidence = { oid: String(child_oid), native_status: "triggered", is_trigger: 1, order_type: "Stop Limit",
+    filled_quantity: null, remaining_quantity: "1" };
+  assert.deepEqual({ ...f.cancel_evidence_for_tests(renewed_ref, "protection_original") }, trigger_evidence);
+  assert.equal(f.evidence_count_for_tests("protection_original"), 1);
+  assert.equal(f.evidence_count_for_tests("cancel_preflight_status"), 0);
+  assert.deepEqual(f.order(child_oid), updated_open);
+  assert.deepEqual(f.item(first_ref), settled);
+  assert.deepEqual(f.item(second_ref), settled);
+  assert.deepEqual((await f.read_view(renewed_stale)).actionable_item_refs, []);
+  assert.equal((await f.approve(renewed_stale)).reason, "binding_or_basis_changed");
+  assert.equal((await f.post_order(f.cancel_intent(child_oid))).reason, "invalid_order_basis");
+  assert.equal(f.writes.length, 1);
+
+  await f.stop();
+  const preflights = f.preflights;
+  const revision = Number(f.attempts()[0]?.revision);
+  f.reconcile_open_child_for_tests(child_oid, 2);
+  f.set_cancel_unknown(false);
+  const restarted = await f.start();
+  await wait_for_for_tests(() => Number(f.attempts()[0]?.revision) > revision);
+  const decisions = f.count_decisions_for_tests();
+  assert.deepEqual(await f.approve(first, input_id), decision);
+  assert.equal(f.count_decisions_for_tests(), decisions);
+  assert.equal((await f.approve(stale)).reason, "binding_or_basis_changed");
+  assert.deepEqual((await f.read_view(renewed_stale)).actionable_item_refs, []);
+  assert.equal((await f.approve(renewed_stale)).reason, "binding_or_basis_changed");
+  assert.equal((await f.post_order(f.cancel_intent(child_oid))).reason, "invalid_order_basis");
+  assert.equal(f.get_next_for_tests(Date.now() + 3000), undefined);
+  assert.deepEqual([f.item(first_ref), f.item(second_ref), f.item(renewed_ref)], [settled, settled, triggered]);
+  for (const ref of [first_ref, second_ref, renewed_ref]) assert.equal(f.job(ref)?.status, "cancelled");
+  assert.deepEqual({ ...f.cancel_evidence_for_tests(renewed_ref, "protection_original") }, trigger_evidence);
+  assert.equal(f.evidence_count_for_tests("protection_original"), 1);
+  assert.deepEqual(f.order(child_oid), updated_open);
+  assert.equal(f.preflights, preflights);
+  assert.deepEqual(f.attempts().map(attempt => attempt.operation_key), ["place"]);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.nonce(), nonce);
+  assert.deepEqual(f.verified_fills_for_tests().map(row => row.order_id), [f.order()?.id]);
+  await f.stop(restarted);
+});
 
 test("Testnet keeps a preflight trigger while another cancel response is lost", { timeout: 20_000 }, async t => {
   const f = await create_preflight_fixture_for_tests(t, { first_protections: group });
