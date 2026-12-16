@@ -100,7 +100,7 @@ async function setup_for_tests(t: TestContext, respond: (body: string, res: Serv
 
 const memory_request = z.object({ messages: z.array(z.object({ role: z.string(), content: z.unknown() })) });
 const ema_preference = "这次临时看 EMA20，帮我记住这个偏好。";
-const memory_notice = /这条记忆未保存/;
+const memory_notice = /这次保存记忆未成功/;
 
 for (const ending of ["text", "done", "no_reply", "retry", "mixed", "withdraw_text", "finish_text"] as const) {
   test(`Session makes a rejected EMA20 memory visible through ${ending}`, async t => {
@@ -173,13 +173,13 @@ for (const ending of ["text", "done", "no_reply", "retry", "mixed", "withdraw_te
       if (ending === "retry") assert.equal(result.text, claim);
       else {
         assert.match(String(result.text), memory_notice);
-        if (ending === "text") assert.equal(result.text, "这条记忆未保存。请单独重发要记住的内容。");
+        if (ending === "text") assert.equal(result.text, "这次保存记忆未成功。请先核对已有记忆，只补充缺失的内容。");
         assert.ok(!String(result.text).includes(claim));
         if (ending === "mixed") {
           assert.deepEqual(calls.filter(call => call.status !== "succeeded").map(call => call.tool_name), ["record_memory"]);
           assert.ok(calls.some(call => call.tool_name === "register_watch" && call.status === "succeeded"), JSON.stringify(calls));
           assert.match(String(result.text), /已保存 1 项观察登记/);
-          assert.match(String(result.text), /请单独重发要记住的内容/);
+          assert.match(String(result.text), /请先核对已有记忆，只补充缺失的内容/);
           assert.doesNotMatch(String(result.text), /其他请求|上下文记录|invalid_reference/);
           assert.ok(!String(result.text).includes(independent_reply));
           assert.ok(String(result.text).length <= 4096);

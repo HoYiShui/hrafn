@@ -274,14 +274,13 @@ export function get_input_memory_failure(db: DatabaseSync, input_ref: string, ba
 }
 
 export function build_memory_failure_summary({ saved, failed, unavailable }: z.infer<typeof memory_failure_state>) {
-  if (failed === 1 && !saved && !unavailable) return "这条记忆未保存。";
-  return [saved ? `已保存 ${saved} 项记忆。` : "", failed ? `${failed} 项记忆未保存。` : "",
+  if (failed === 1 && !saved && !unavailable) return "这次保存记忆未成功。";
+  return [saved ? `已保存 ${saved} 项记忆。` : "", failed ? `${failed} 项记忆本次保存未成功。` : "",
     unavailable ? `${unavailable} 项记忆暂无法核实。` : ""].filter(Boolean).join(" ");
 }
 
 export function build_memory_failure_notice(failure: z.infer<typeof memory_failure_state>) {
-  const next_step = failure.saved || failure.unavailable ? "请先核对已保存的记忆，再单独发来缺失的内容。" : "请单独重发要记住的内容。";
-  return `${build_memory_failure_summary(failure)}${next_step}`;
+  return `${build_memory_failure_summary(failure)}请先核对已有记忆，只补充缺失的内容。`;
 }
 
 export function read_session_history(db: DatabaseSync, session: string, active: string, query: SessionHistoryQuery) {

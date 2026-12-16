@@ -1005,7 +1005,7 @@ for (const scenario of ["original correction", "earlier witness", "late correcti
         continuation.complete_for_tests("Synthetic unverified model reply");
         const delivered = f.deliver_for_tests("502");
         assert.match(delivered, /已保存 1 项记忆/);
-        assert.match(delivered, /1 项记忆未保存/);
+        assert.match(delivered, /1 项记忆本次保存未成功/);
         assert.doesNotMatch(delivered, /Synthetic unverified model reply|Synthetic abandoned batch/);
       }
     }

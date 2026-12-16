@@ -973,7 +973,7 @@ for (const kind of ["user_message", "user_callback"]) {
       const result = await app.api("/v1/results/-111:91?telegram_user_id=42");
       assert.equal(result.status, 200);
       const paused = z.object({ state: z.literal("failed"), event_ref: z.literal(id), notice: z.string() }).parse(await result.json());
-      assert.match(paused.notice, /请重新发送问题/u);
+      assert.match(paused.notice, /模型分析已暂停.*重新发送问题/u);
       assert.equal((await app.api("/v1/results/-111:91?telegram_user_id=43")).status, 404);
       assert.equal(app.requests.length, 3);
       const outbox = db.prepare(`SELECT id,status,attempts,json_extract(content_json,'$.text') AS text,
@@ -1034,7 +1034,7 @@ test("a lost third model attempt exhausts the saved budget before dispatch on re
   const paused = await app.api("/v1/results/third-attempt");
   assert.equal(paused.status, 200);
   const reply = z.object({ state: z.literal("failed"), event_ref: z.literal(original), notice: z.string() });
-  assert.match(reply.parse(await paused.json()).notice, /请重新发送问题/u);
+  assert.match(reply.parse(await paused.json()).notice, /模型分析已暂停.*重新发送问题/u);
   assert.equal(app.requests.length, 4);
   assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 1);
   const failed = db.prepare(`SELECT e.semantic_status,r.status AS run,s.status AS step,m.status AS model,j.status AS job

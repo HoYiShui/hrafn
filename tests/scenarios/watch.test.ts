@@ -373,6 +373,7 @@ test("core recovers an overdue timer and a review once without opening an order"
   assert.deepEqual(new Set(events.all().map(row => row.id)), new Set([retained, timer.watch_ref]));
   for (const event of events.all()) {
     assert.match(String(event.text), /\/discuss [\da-f-]+ <回复>/u);
+    assert.match(String(event.text), /固定提醒，未含模型分析/u);
     if (event.id === timer.watch_ref) {
       assert.ok(String(event.text).includes(utc));
       assert.ok(String(event.text).includes(`${time_zone} 当地时间 ${local}`));

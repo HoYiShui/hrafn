@@ -23,7 +23,7 @@ export function enqueue_follow_up(db: DatabaseSync, session_ref: string, key: st
   db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,schema_version,
     status,next_attempt_at,created_at,finished_at,delivery_result_json) VALUES (?,?,?,?,?,1,?,?,?,?,?)`)
     .run(message_ref, scope.scope_id, `follow:${input_ref}`, scope.route_json,
-      JSON.stringify({ text: `${text}\n/discuss ${input_ref} <回复>` }),
+      JSON.stringify({ text: `${text}\n固定提醒，未含模型分析。\n/discuss ${input_ref} <回复>` }),
       http ? "sent" : "queued", now, now, http ? now : null, http ? '{"kind":"api_available"}' : null);
   return { session_ref, input_ref, message_ref };
 }

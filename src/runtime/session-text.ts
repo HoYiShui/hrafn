@@ -9,7 +9,7 @@ import { is_session_read_tool } from "../contracts/session-search.js";
 import { get_clarification_effect_refs, same_sender } from "../context/session-clarifications.js";
 import { failed_session_input, failed_session_input_ref } from "./session-queue.js";
 
-export const model_pause_notice = "这次未能完成回复。请重新发送问题。";
+export const model_pause_notice = "模型分析已暂停，请稍后重新发送问题。";
 export const legacy_model_pause_notice = "模型分析已暂停，本条输入尚未完成。";
 
 function build_text_recovery_command(channel: "http" | "telegram", input_ref: string, kind: "withdraw_text" | "finish_text") {
@@ -120,23 +120,30 @@ function build_failed_text_notice(input_ref: string, action: ReturnType<typeof r
   if (action.kind === "withdraw_text") {
     return `处理失败，确认暂缓。原发送者可先放弃这条消息，再重发或重新确认。${memory}\n${command}`;
   }
-  return `回复失败，已保存 ${action.effects.length} 条记录。请先核对，勿重复提交。原发送者可结束讨论并保留记录。后续操作须重新确认。${memory}\n${command}`;
+  return `回复失败，已保存 ${action.effects.length} 条记录（${action.effects.slice(0, 4).join("、")}）。请先核对，勿重复提交。原发送者可结束讨论并保留记录。后续操作须重新确认。${memory}\n${command}`;
+}
+
+function is_analysis_paused(db: DatabaseSync, input_ref: string) {
+  const paused = db.prepare(`SELECT 1 FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id
+    WHERE e.id=? AND (r.status='failed' AND r.error_json->>'$.kind'='model_unavailable'
+      OR EXISTS (SELECT 1 FROM checkpoints f WHERE f.run_id=r.id AND ${failed_session_input_ref}=e.id
+        AND f.state_json->>'$.reason'='model_unavailable'))`).get(input_ref);
+  return !!paused;
 }
 
 export function get_failed_text_notice(db: DatabaseSync, input_ref: string) {
-  return build_failed_text_notice(input_ref, recovery(db, input_ref), get_input_memory_failure(db, input_ref));
+  const prefix = is_analysis_paused(db, input_ref) ? "模型分析已暂停。" : "";
+  return prefix + build_failed_text_notice(input_ref, recovery(db, input_ref), get_input_memory_failure(db, input_ref));
 }
 
 export function is_failed_text_notice_current(db: DatabaseSync, input_ref: string, text: unknown) {
   const action = recovery(db, input_ref);
   const failure = get_input_memory_failure(db, input_ref);
-  if (text === build_failed_text_notice(input_ref, action, failure)) return true;
+  const paused = is_analysis_paused(db, input_ref);
+  const prefix_text = paused ? "模型分析已暂停。" : "";
+  if (text === prefix_text + build_failed_text_notice(input_ref, action, failure)) return true;
 
   // Previously queued text must still describe the current recovery state.
-  const paused = db.prepare(`SELECT 1 FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id
-    WHERE e.id=? AND (r.status='failed' AND r.error_json->>'$.kind'='model_unavailable'
-      OR EXISTS (SELECT 1 FROM checkpoints f WHERE f.run_id=r.id AND ${failed_session_input_ref}=e.id
-        AND f.state_json->>'$.reason'='model_unavailable'))`).get(input_ref);
   const pause = paused ? legacy_model_pause_notice : "";
   const memory = failure ? [failure.saved ? `本条输入已核实保存 ${failure.saved} 项记忆。` : "",
     failure.failed ? `本条输入有 ${failure.failed} 项记忆保存请求未成功。` : "",

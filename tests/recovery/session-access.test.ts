@@ -592,7 +592,7 @@ for (const mode of ["regenerate", "cancel before regeneration", "cancel after re
   });
 }
 
-for (const mode of ["boolean", "text", "no_reply", "oversized", "corrected", "duplicate", "partial"] as const) {
+for (const mode of ["boolean", "text", "no_reply", "oversized", "corrected", "duplicate", "failed_repeat", "partial"] as const) {
   test(`Session finishes from current memory results (${mode})`, t => {
     const app = setup_for_tests(t);
     create_history_version(app);
@@ -602,7 +602,7 @@ for (const mode of ["boolean", "text", "no_reply", "oversized", "corrected", "du
     const args = { target: { kind: "create" }, sources: [source], content: "临时 EMA20 偏好" };
     const invalid = history_tool("record_memory", { ...args, sources: [{ record_ref: active, revision: 1 }] });
     const valid = history_tool("record_memory", args);
-    if (mode === "corrected" || mode === "duplicate") {
+    if (mode === "corrected" || mode === "duplicate" || mode === "failed_repeat") {
       app.complete_single_tool(claim, app.reply(claim, [valid]));
       assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE kind='memory'").get()?.n, 1);
     }
@@ -630,11 +630,15 @@ for (const mode of ["boolean", "text", "no_reply", "oversized", "corrected", "du
     const result = z.string().parse(app.result(active)?.text);
     if (mode === "duplicate") assert.equal(result, draft);
     else {
-      assert.match(result, /记忆.*(未保存|无法核实)/s);
+      assert.match(result, /记忆.*(未成功|无法核实)/s);
       assert.doesNotMatch(result, /已记住EMA20/);
-      assert.match(result, /请.*单独.*内容/);
+      assert.match(result, /请先核对.*内容/);
       if (mode !== "corrected") assert.match(result, /观察查询.*0 条/);
-      if (mode === "partial") assert.match(result, /已保存 1 项记忆.*1 项记忆未保存/);
+      if (mode === "failed_repeat") {
+        assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE kind='memory'").get()?.n, 1);
+        assert.doesNotMatch(result, /记忆未保存|重发/);
+      }
+      if (mode === "partial") assert.match(result, /已保存 1 项记忆.*1 项记忆本次保存未成功/);
       assert.ok(result.length <= 4096);
     }
   });
@@ -690,10 +694,10 @@ test("Session preserves registration and cancellation after memory rejection", t
   const result = app.result(active);
   assert.equal(result?.state, "reply");
   const reply = z.string().parse(result?.text);
-  assert.match(reply, /记忆.*未保存/s);
+  assert.match(reply, /记忆.*未成功/s);
   assert.match(reply, /已取消 1 项观察/);
   assert.match(reply, /记忆暂无法核实/);
-  assert.match(reply, /请.*单独.*内容/);
+  assert.match(reply, /请先核对.*内容/);
   assert.ok(!reply.includes(draft));
   assert.ok(reply.length <= 4096);
   assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE kind='memory'").get()?.n, 1);
@@ -731,12 +735,12 @@ test("Session cannot publish independent results after memory failure when the s
   assert.equal(app.prepare(claim, denied).kind, "blocked");
   const failed = app.result(active);
   assert.equal(failed?.state, "failed");
-  assert.match(z.string().parse(failed.notice), /记忆.*未保存/s);
+  assert.match(z.string().parse(failed.notice), /记忆.*未成功/s);
   assert.equal(app.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key=?").get(`telegram:reply:${active}`)?.n, 0);
   assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE kind='memory'").get()?.n, 0);
   const closed = app.withdraw(active, first);
   assert.equal(closed.state, "withdrawn");
-  assert.match(String(closed.text), /记忆.*未保存/s);
+  assert.match(String(closed.text), /记忆.*未成功/s);
   app.assert_stopped();
   const next = app.send(first, "重新获得访问后讨论其他内容");
   const renewed = app.claim();
@@ -808,11 +812,23 @@ test("Session Memory reads respect the depth limit in either cache order", async
     const { outcome } = app.commit(request);
     const memory_ref = z.object({ record_ref: z.uuid(), revision: z.literal(1) });
     if (round === 65) {
-      // The write succeeds before the receipt revalidates the new Memory at depth 65.
       assert.deepEqual(outcome, { kind: "rejected", reason: "item_not_applicable" });
       const saved = app.db.prepare("SELECT status,result_json FROM tool_calls WHERE id=?").get(request.host.tool_call_ref);
-      assert.equal(saved?.status, "succeeded");
-      memories.push(memory_ref.parse(JSON.parse(z.string().parse(saved.result_json))));
+      assert.deepEqual({ ...saved }, { status: "failed", result_json: null });
+      assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE kind='memory'").get()?.n, 64);
+
+      // Reconstruct the unreadable row and successful receipt left by older releases.
+      const deep = { record_ref: randomUUID(), revision: 1 } as const;
+      run_transaction(app.db, "write", 1, undefined, () => {
+        app.db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
+          SELECT ?,'memory',session_id,scope_json,'agent',1,?,1,? FROM context_records WHERE id=?`)
+          .run(deep.record_ref, JSON.stringify({ ...request.args, input_ref: active }), Date.now(), source.record_ref);
+        app.db.prepare(`INSERT INTO context_links (id,source_record_id,relation,target_record_id,created_at)
+          VALUES (?,?,'derived_from',?,?)`).run(randomUUID(), deep.record_ref, source.record_ref, Date.now());
+        app.db.prepare("UPDATE tool_calls SET status='succeeded',result_json=?,error_json=NULL WHERE id=?")
+          .run(JSON.stringify(deep), request.host.tool_call_ref);
+      });
+      memories.push(deep);
       break;
     }
     assert.equal(outcome.kind, "accepted", `Memory ${round}`);
@@ -972,7 +988,7 @@ for (const mode of ["continue", "restart", "cancel", "later failure"] as const) 
       assert.equal(app.complete(finishing_claim, batch), "completed");
     }
     const text = z.string().parse(app.result(active)?.text);
-    assert.match(text, /记忆未保存/);
+    assert.match(text, /记忆.*未成功/);
     if (mode === "cancel") assert.doesNotMatch(text, /观察登记/);
     else assert.match(text, /已保存 1 项观察登记/);
     assert.equal(app.db.prepare("SELECT count(*) n FROM watches").get()?.n, 1);
@@ -1051,7 +1067,7 @@ for (const [format, mode] of [
     const text = z.string().parse(app.result(active)?.text);
     assert.ok(!text.includes(draft));
     if (http) {
-      assert.match(text, /记忆未保存/);
+      assert.match(text, /记忆.*未成功/);
       assert.match(text, /说明要如何处理待确认事项/);
       return;
     }
@@ -1064,7 +1080,7 @@ for (const [format, mode] of [
     assert.equal(is_current(app.db, { ...identity, users: [first] }), mode === "clarification");
     if (mode !== "clarification") return;
     assert.equal(JSON.parse(retry.content_json).text, text);
-    assert.match(retry.content_json, /记忆未保存/);
+    assert.match(retry.content_json, /记忆.*未成功/);
     assert.match(retry.content_json, /说明要如何处理待确认事项/);
     assert.ok(!retry.content_json.includes(draft));
     assert.equal(app.db.prepare("SELECT content_json FROM outbox_messages WHERE id=?").get(message_ref)?.content_json, legacy_body);
@@ -1124,7 +1140,7 @@ for (const mode of ["retry", "corrected context", "wrong receipt", "prior closur
     app.complete_single_tool(resumed.claim, app.reply(resumed.claim, [history_text("已记住，" + explanation)], resumed.core), resumed.core);
     const saved = app.result(active);
     const text = z.string().parse(saved?.text);
-    assert.match(text, /记忆未保存/);
+    assert.match(text, /记忆.*未成功/);
     assert.match(text, /观察查询返回 0 条可读结果/);
     assert.doesNotMatch(text, /私有说明|已记住/);
     if (mode === "wrong receipt" || mode === "prior closure") {
@@ -1213,7 +1229,7 @@ for (const mode of ["current", "corrected model", "ended", "revoked", "http", "s
     const body = JSON.parse(retry.content_json);
     const text = z.string().parse(app.result(active, simulate)?.text);
     assert.equal(body.text, text);
-    assert.match(text, /记忆未保存/);
+    assert.match(text, /记忆.*未成功/);
     assert.doesNotMatch(text, /旧展示中的模型说明|已记住/);
     assert.equal(body.order_labels, undefined);
     assert.equal(body.actionable_order_labels, undefined);
@@ -1525,7 +1541,7 @@ for (const [channel, mode] of [
       assert.equal(history.history.find(row => row.input_ref === input_ref)?.reply, null);
       assert.doesNotMatch(JSON.stringify(history), /旧展示中的模型说明/);
       assert.ok(!JSON.stringify(history).includes(grant.signer_address));
-      assert.match(text, /记忆未保存/);
+      assert.match(text, /记忆.*未成功/);
       if (mode === "active") {
         assert.ok(text.includes(view_path), `HTTP view and confirmation were available, but the recovered reply was ${text}`);
         assert.match(text, /当前可选项 1。/);
@@ -1691,7 +1707,7 @@ for (const [kind, mode] of [
     assert.equal(text, readback?.text);
     const invalid = mode === "wrong receipt" || mode === "wrong version" || mode === "wrong items" || mode === "wrong refusal reason";
     if (invalid) assert.match(text, /当前无法查看这条回复/);
-    else assert.match(text, /记忆未保存/);
+    else assert.match(text, /记忆.*未成功/);
     assert.doesNotMatch(text, /旧展示中的模型说明|已记住|尚未发送订单|复议时间/);
     if (view_ref) {
       if (mode === "superseded" || mode === "version changed") {
@@ -1867,7 +1883,7 @@ for (const [kind, mode] of [
     const text = channel === "http" ? await read_http_order_reply_for_tests(app, input_ref) : z.string().parse(app.result(input_ref)?.text);
     if (unavailable) assert.match(text, /当前无法查看这条回复/);
     else if (replacement_view) {
-      assert.match(text, /这条记忆未保存/);
+      assert.match(text, /这次保存记忆未成功/);
       if (mode === "version changed") assert.match(text, /原订单展示当前不可用/);
       else assert.ok(text.includes(`/v1/sessions/${app.session_ref}/views/${replacement_view}`));
     } else if (refused) {
@@ -1974,7 +1990,7 @@ test("Memory #43 reports one current attribution and its new Episode after memor
   const resumed = restart_session_for_tests(app, claim);
   app.complete_single_tool(resumed.claim, app.reply(resumed.claim, [history_text("已记住。")], resumed.core), resumed.core);
   const text = z.string().parse(app.result(active)?.text);
-  assert.match(text, /记忆未保存/);
+  assert.match(text, /记忆.*未成功/);
   assert.deepEqual(text.match(/已记录 1 项事实归因/gu), ["已记录 1 项事实归因"]);
   assert.deepEqual(text.match(/已新建 1 个交易轮次/gu), ["已新建 1 个交易轮次"]);
   assert.doesNotMatch(text, /已记住|用户提供的归因说明/);
@@ -2013,7 +2029,7 @@ for (const channel of ["telegram", "http"] as const) {
     const resumed = channel === "http" ? restart_session_for_tests(app, claim) : { claim, core: app.channels([first]) };
     app.complete_single_tool(resumed.claim, app.reply(resumed.claim, [history_text("已记住。")], resumed.core), resumed.core);
     const text = z.string().parse(app.result(active)?.text);
-    assert.match(text, /记忆未保存/);
+    assert.match(text, /记忆.*未成功/);
     assert.match(text, /已取消 1 项观察/);
     assert.doesNotMatch(text, /已记住/);
     assert.deepEqual(text.match(/已关闭 1 项澄清/gu), ["已关闭 1 项澄清"]);
