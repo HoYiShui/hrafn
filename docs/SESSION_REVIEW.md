@@ -1,11 +1,10 @@
 # Session 截断回放与评阅
 
-在仓库根目录运行定向场景。测试启动隔离的本机 Core，通过现有 Session HTTP 命令写入回放，再读取 Agent 使用的 Session context 和实际产生的提醒。
+依赖已安装时，在仓库根目录运行定向场景。测试使用隔离的 SQLite、本机 Core、本机 Agent 和回环地址上的脚本模型。
 
 ```sh
-mise exec -- pnpm install --offline --frozen-lockfile
-mise exec -- pnpm exec node --import tsx --test tests/scenarios/session-cutoff-replay.test.ts
-mise exec -- pnpm typecheck
+MISE_OFFLINE=1 mise exec -- pnpm exec node --import tsx --test tests/scenarios/session-cutoff-replay.test.ts
+MISE_OFFLINE=1 mise exec -- pnpm typecheck
 ```
 
 ## 核对回放
@@ -14,15 +13,19 @@ mise exec -- pnpm typecheck
 | --- | --- |
 | 1 月 29 日 09:25，北京时间 | 仅有当时已完成的 Mark 小时线和模拟重建净量。合成现货库存不进入账户事实。 |
 | 2 月 6 日 08:25，北京时间 | 当前小时内的下探与回收仍是早期迹象。完整小时线尚不可见，生产 Watch 保持静默。 |
-| 2 月 6 日 09:00，北京时间 | 已完成且已取得的小时行情进入 context。缺少前一日完整覆盖时，比较仍为未知。覆盖齐全时只提醒一次，提醒明示日线未确认、成交量及其他来源未知。 |
+| 2 月 6 日 09:00，北京时间（A9） | 已完成且已取得的小时行情进入 context。OHLC 可供判断下影与实体。缺少前一日完整覆盖时，比较仍为未知。覆盖齐全时只提醒一次，邀请继续讨论，并明示日线未确认及成交量等未知。 |
 | 09:00 后重新提交 08:25 截点 | Session 拒绝新请求，返回 `replay_cutoff_regressed`。原 08:25 请求仍可查回执。 |
-| A9 后的 U10 至 U12 | U10 外部说法保留为未核实的用户陈述。U11 才出现减半意图和后续分支。缺少合格的账户观测时，应用拒绝比例提案。U12 文本可进入 Session。缺少原展示的结构化确认被拒绝，提交待办和提交记录均为零。 |
+| U10 至 A10 | 将参考场景的 U10 原话送入 Session。核对现货承接、社交与链上说法、市场动机推断分别保留来源与未知时间，并读回脚本写入的自然追问。 |
+| U11 | 续接 A9 提醒，引用 Mark 与 U10 证据。走强和再下破的分支写入当前 Session 和 Memory，保留放量来源和 EMA 参数缺口。 |
+| A11 至 U12 | Mark 回放净量作为账户依据会被拒绝。单独加入同量的合成账户观测后，原展示列出三项市价买入减仓、各按展示空仓的 50% 换算。逐项批准都绑定同一 Session 的原展示。批准后产生三个待办，提交尝试为零。 |
 
 `POST /v1/sessions/:session_ref` 的 `replay_mark` 命令会把快照写入 Session context，符合条件时产生 Watch 提醒。同一 Session 可继续提交相同或更晚的截点。要从更早的截点重新评阅，请新建空白 Session，按截点顺序回放。Session context 反映会话当前状态。用原 `Idempotency-Key` 重发相同请求会返回原回执。回执中的快照是原请求的结果，查回执不会重建当时的 Session context。同一请求键提交不同内容仍会冲突。拒绝和回执复用都不会新增回放快照或 Watch 提醒。
 
 仅查询历史行情时，用 `POST /v1/sessions/:session_ref/mark-replay?as_of_ms=…` 载入样本，再用 `GET /v1/sessions/:session_ref/mark-replay/:record_ref?as_of_ms=…` 查询。两个请求都需要 13 位毫秒时间戳。查询可指定更早的截点，不写入 Session context，也不推进回放截点。样本只保留在进程内，Core 重启后旧引用返回 `404`，需重新载入样本并使用新引用。
 
-历史价格采自仓库中的作者摘要。原始行情和成交附件不可用，因此回放只核对摘要中的值与应用的时间边界。测试用摘要所列 OHLC 表示已完成的小时线，假定在收盘时可取得。前一 UTC 日的逐小时覆盖、早期五分钟线未给出的字段、重建净量用的成交条目、延迟取得条目和对话输入均为合成。回放整体由应用标为 `synthetic`。市场截点依次推进，Session context 在该阶段的输入到达后立即读取。U10 至 U12 按场景顺序到达。回放覆盖缺账户数据的分支，U12 的自然语言理解和成功批准留给真实使用评阅及独立的订单场景。 [场景与证据附录](UsageScenario.md#evidence)
+历史价格采自仓库中的作者摘要。原始行情和成交附件不可用，因此回放只核对摘要中的值与应用的时间边界。测试用摘要所列 OHLC 表示已完成的小时线，假定在收盘时可取得。前一 UTC 日的逐小时覆盖、早期五分钟线未给出的字段、重建净量用的成交条目、延迟取得条目和对话输入均为合成。回放整体由应用标为 `synthetic`。市场截点依次推进，U10 至 U12 按场景顺序进入同一 Session。 [场景与证据附录](UsageScenario.md#evidence)
+
+U12 用原展示的结构化选择模拟按钮。测试按 SOL、ETH、BTC 的顺序逐项批准，使每项可在其展示前序项获批前独立验算。全部获批后，后续项仍等待前序项完成。BTC、ETH、SOL 的理论半仓为 `0.00723`、`0.46895`、`21.51`。本机合成数量规则向下换算为 `0.007`、`0.46`、`21.5`。真实交易所规则、模型对自然语言的自主理解、分支的实时行情跟进、真实渠道送达、订单提交、成交与余仓留待独立验收。
 
 ## 匿名收集 15 至 20 条真实样本
 

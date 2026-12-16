@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { z } from "zod";
 import { build_session_context, get_session_input } from "../../src/context/conversation.js";
-import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { order_publication } from "../../src/contracts/order-proposals.js";
+import { calculate_execution } from "../../src/trading/execution-sizing.js";
+import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { demo_empty_btc_execution_facts, record_execution_observation_for_tests } from "./execution-sizing-fixture.js";
+import { silence, start_model_for_tests, tool } from "./watch-model-fixture.js";
 
 const first_cutoff = Date.parse("2026-01-29T09:25:00+08:00");
 const early_cutoff = Date.parse("2026-02-06T08:25:00+08:00");
@@ -53,7 +58,8 @@ function create_replay_for_tests(as_of_ms: number, outside: string, coverage = s
 const object = z.looseObject({});
 const saved_record = z.object({ source: z.string(), kind: z.string(), observed_at_ms: z.int().nullable(), content_json: z.string() });
 const replay_result = z.object({ state: z.literal("replayed"), record_ref: z.uuid(), input_ref: z.uuid(), triggered: z.int(), snapshot: object });
-const known_hour = z.object({ kind: z.literal("known"), value: z.object({ low: z.string(), close: z.string(), close_at_ms: z.int() }) });
+const known_hour = z.object({ kind: z.literal("known"), value: z.object({ open: z.string(), high: z.string(),
+  low: z.string(), close: z.string(), close_at_ms: z.int(), rebound_percent: z.string() }) });
 const mark_snapshot = z.object({ hour: known_hour, previous_utc_day_low: object, reclaimed_previous_low: object });
 
 test("a new cutoff replay cannot rewind a Session past a committed Mark observation", async t => {
@@ -130,9 +136,24 @@ test("a new cutoff replay cannot rewind a Session past a committed Mark observat
   assert.deepEqual(restarted_replay.snapshot, early.snapshot);
 });
 
-test("Session context replays only material visible at each cutoff and keeps A9 separate from U10–U12", async t => {
+function read_scenario_turn_for_tests(turn: "U10" | "U11") {
+  const scenario = readFileSync(new URL("../../docs/UsageScenario.md", import.meta.url), "utf8");
+  const label = `**${turn}**`;
+  const lines = scenario.split(/\r?\n/u);
+  const index = lines.indexOf(label);
+  assert.notEqual(index, -1, `Missing scenario turn ${turn}`);
+  const quoted = lines[index + 2];
+  assert.ok(quoted && quoted.startsWith("> "), `Missing quote after ${label}`);
+  return quoted.slice(2);
+}
+
+const model_input = z.object({ inputs: z.array(z.object({ input_ref: z.uuid(), text: z.string().optional(), active: z.boolean() })),
+  context: object });
+
+test("Session replays cutoff evidence, the A9–U11 discussion and U12 approval of the original three reductions", async t => {
   const app = await create_core_fixture_for_tests(t);
-  await app.start();
+  const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  await app.start(tools);
   async function post_for_tests(path: string, body: object) {
     const response = await app.api(path, { method: "POST", id: randomUUID(), body });
     const result = object.parse(await response.json());
@@ -204,15 +225,18 @@ test("Session context replays only material visible at each cutoff and keeps A9 
   assert.equal(retry.triggered, 0);
   assert.deepEqual(retry.snapshot, a9.snapshot);
   const a9_btc = mark_snapshot.parse(a9.snapshot.BTC);
-  assert.equal(a9_btc.hour.value.close_at_ms, a9_cutoff);
+  assert.deepEqual(a9_btc.hour.value, { open: "62783.6", high: "63655.4", low: "59917.3", close: "63358.3",
+    close_at_ms: a9_cutoff, rebound_percent: "5.74" });
   assert.deepEqual(a9_btc.reclaimed_previous_low, { kind: "known", value: true });
-  assert.deepEqual(a9.snapshot.net, { BTC: "-0.01446", ETH: "-0.9379", SOL: "-43.02" });
+  const replayed_net = z.record(z.string(), z.string()).parse(a9.snapshot.net);
+  assert.deepEqual(replayed_net, { BTC: "-0.01446", ETH: "-0.9379", SOL: "-43.02" });
   assert.equal(a9.snapshot.fill_count, 4);
   const [notice] = notices();
   assert.equal(notices().length, 1);
   const { input_ref, text } = z.object({ input_ref: z.uuid(), text: z.string() }).parse(notice);
-  for (const detail of ["历史合成回放", "59917.3", "63358.3", "62321.4", "仅为部分迹象", "复核原止盈条件",
-    "日线尚未确认", "成交量、主动买入、盘口、清算及 ADL 未知", "未批准交易"]) assert.ok(text.includes(detail), detail);
+  for (const detail of ["历史合成回放", "59917.3", "63358.3", "62321.4", "5.74%", "仅为部分迹象", "复核原止盈条件",
+    "是否继续讨论？", "日线尚未确认", "成交量、主动买入、盘口、清算及 ADL 未知", "未批准交易"])
+    assert.ok(text.includes(detail), detail);
   const watch_input = get_session_input(db, scope_ref, input_ref);
   assert.equal(watch_input.kind, "watch");
   const watch_event = object.parse(watch_input.event);
@@ -226,65 +250,143 @@ test("Session context replays only material visible at each cutoff and keeps A9 
   assert.deepEqual(JSON.parse(record(input_ref, a9.record_ref).content_json), a9.snapshot);
   assert.doesNotMatch(JSON.stringify({ watch_input, a9_context, text }), /Binance|各减半|EMA|0\.02137|77777\.7|88888\.8/u);
 
-  const unknown_time = { kind: "unknown", reason: "无原始记录" };
-  const claim = "合成 U10：Binance 现货整数位可能有大单承接。";
-  const content = { claim, sources: [{ kind: "current_input" }], event_time: unknown_time, published_time: unknown_time,
-    acquired_time: unknown_time, market: { kind: "market", venue: "Binance", instrument: "BTC spot", basis: "other", description: "用户转述" },
-    verification: { kind: "unverified", limitations: "缺少原始盘口，不能核实挂单" }, assessments: [], dependents: [] };
-  const denied = await post({ kind: "record_evidence", args: { kind: "evidence", content: { ...content,
-    sources: [{ kind: "record", source: { record_ref: randomUUID(), revision: 1 } }],
-    verification: { kind: "checked", method: "盘口查询", checked_claim: claim, limitations: "无" } } } });
-  assert.equal(denied.state, "refused");
-  assert.equal(denied.reason, "invalid_evidence");
-  const u10 = await post({ kind: "record_evidence", args: { kind: "evidence", content } });
-  assert.equal(u10.state, "recorded");
-  const u10_ref = z.uuid().parse(u10.input_ref);
-  const u10_context = context(u10_ref);
-  assert.equal(u10_context.records.filter(row => row.kind === "evidence").length, 1);
-  const evidence = record(u10_ref, z.uuid().parse(u10.record_ref));
-  assert.equal(evidence.source, "user");
-  assert.equal(evidence.observed_at_ms, null);
-  const saved = object.parse(JSON.parse(evidence.content_json));
-  assert.equal(saved.original, claim);
-  assert.deepEqual(saved.content, content);
-  assert.doesNotMatch(JSON.stringify(u10_context), /各减半|EMA/u);
+  const llm = await start_model_for_tests(t);
+  const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, ...llm.env, HRAFN_DB_PATH: app.db });
+  t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
+  const reminder = await llm.next(0);
+  const reminder_input = model_input.parse(JSON.parse(z.string().parse(reminder.body.messages[0]?.content)));
+  assert.equal(reminder_input.inputs.find(input => input.active)?.input_ref, input_ref);
+  reminder.send([silence]);
 
-  const branches = ["走强后复核区间，当前缺成交量来源", "再破 59917.3 后讨论续持，EMA 周期待澄清"];
-  const discussion = "合成 U11：考虑 BTC、ETH、SOL 空仓各减半。";
+  const u10_text = read_scenario_turn_for_tests("U10");
+  const u10_id = randomUUID();
+  const u10 = await app.api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id: u10_id, body: { text: u10_text } });
+  assert.equal(u10.status, 201);
+  const u10_ref = z.uuid().parse(object.parse(await u10.json()).event_ref);
+  const a10 = await llm.next(1);
+  const a10_input = model_input.parse(JSON.parse(z.string().parse(a10.body.messages[0]?.content)));
+  assert.deepEqual(a10_input.inputs.find(input => input.active), { input_ref: u10_ref, text: u10_text, active: true });
+  assert.match(JSON.stringify(a10_input.context), /63358\.3/u);
+  assert.doesNotMatch(JSON.stringify(a10_input), /各减半|EMA|0\.02137|77777\.7|88888\.8/u);
+
+  const unknown_time = { kind: "unknown", reason: "无原始记录" };
+  const statements = [
+    { claim: "用户称 Binance 现货在六万美元附近收盘，有大单承接且未击穿。",
+      market: { kind: "market", venue: "Binance", instrument: "BTC spot", basis: "other", description: "用户转述现货与挂单" },
+      limitations: "缺少原始现货行情和盘口" },
+    { claim: "用户转述社交媒体上的 ETH 多头减仓与链上强平价变化。",
+      market: { kind: "not_applicable", reason: "社交与链上仓位陈述" }, limitations: "缺少原帖和链上记录" },
+    { claim: "用户推断后续清算流动性较少，空头可能收兵，反弹风险上升。",
+      market: { kind: "not_applicable", reason: "用户对市场动机及概率的判断" }, limitations: "无法从价格收回或单个大户推断全市场" },
+  ].map(({ claim, market, limitations }) => ({ claim, market, sources: [{ kind: "current_input" }],
+    event_time: unknown_time, published_time: unknown_time, acquired_time: unknown_time,
+    verification: { kind: "unverified", limitations }, assessments: [], dependents: [] }));
+  a10.send(statements.map((content, i) => tool(`u10-evidence-${i}`, "record_evidence", { kind: "evidence", content })));
+  const follow_up = await llm.next(2);
+  const question = "Backpack BTC Mark 小时线已明显收回，日线尚未确认。Binance 现货承接、社交与链上说法暂未核实，空头收兵是你的推断。你想减 BTC、ETH、SOL 中的哪些仓位，各减多少？";
+  follow_up.send([{ type: "text", text: question }], "end_turn");
+  await wait_for_for_tests(() => db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(u10_ref)?.semantic_status === "processed");
+  const answer = await app.api(`/v1/results/${u10_id}?scope=session:${session_ref}`);
+  assert.equal(answer.status, 200);
+  assert.partialDeepStrictEqual(await answer.json(), { state: "reply", text: question, event_ref: u10_ref });
+  const evidence_rows = db.prepare("SELECT id FROM context_records WHERE session_id=? AND kind='evidence' ORDER BY rowid").all(session_ref);
+  assert.equal(evidence_rows.length, statements.length);
+  const evidence_sources = evidence_rows.map((row, i) => {
+    const record_ref = z.uuid().parse(row.id);
+    const saved = record(u10_ref, record_ref);
+    assert.equal(saved.observed_at_ms, null);
+    assert.equal(saved.source, "user");
+    assert.partialDeepStrictEqual(JSON.parse(saved.content_json), { input_ref: u10_ref, original: u10_text, content: statements[i] });
+    return { record_ref, revision: 1 };
+  });
+  assert.deepEqual(context(u10_ref).order_views, []);
+
+  const branches = ["日线放量突破 lower high 且强收，观察新区间低点再议剩余仓位退出。Mark 成交量未知。",
+    "再破 59917.3 后复议续持或沿 EMA 加仓。EMA 周期和参数待澄清。"];
+  const discussion = read_scenario_turn_for_tests("U11");
+  const source = { record_ref: a9.record_ref, revision: 1 };
   const u11 = await post({ kind: "discuss", follow_up_ref: input_ref, text: discussion, branches,
-    sources: [{ record_ref: a9.record_ref, revision: 1 }, { record_ref: u10.record_ref, revision: 1 }] });
+    sources: [source, ...evidence_sources] });
   assert.equal(u11.state, "discussed");
+  const discussion_ref = z.uuid().parse(u11.record_ref);
+  const memory = db.prepare("SELECT content_json FROM context_records WHERE session_id=? AND kind='memory' AND source='discussion'");
+  await wait_for_for_tests(() => !!memory.get(session_ref));
+  assert.partialDeepStrictEqual(JSON.parse(z.string().parse(memory.get(session_ref)?.content_json)), {
+    content: [discussion, ...branches].join("\n"), sources: [{ record_ref: discussion_ref, revision: 1 }],
+  });
 
   const account_ref = "demo-open";
   const binding = await post({ kind: "account_bind", account_ref });
-  const binding_ref = z.uuid().parse((await post(object.parse(binding.approve))).binding_ref);
-  const order = await post({ kind: "order", items: ["BTC", "ETH", "SOL"].map(market => ({
-    action: "place", account_ref, binding_ref, system_version_ref: version_ref, market: `${market}_USDC_PERP`,
-    side: "buy", position_effect: "reduce", quantity: { kind: "proportion", ratio: "0.5",
-      basis: { record_ref: a9.record_ref, revision: 1 }, basis_description: "回放净量", rounding_policy: "按交易所步长" },
+  const { binding_ref, generation } = z.object({ binding_ref: z.uuid(), generation: z.int() })
+    .parse(await post(object.parse(binding.approve)));
+  const reductions = ([
+    { market: "BTC", target: "0.00723", converted: "0.007" },
+    { market: "ETH", target: "0.46895", converted: "0.46" },
+    { market: "SOL", target: "21.51", converted: "21.5" },
+  ] as const).map(reduction => ({ ...reduction, position: replayed_net[reduction.market].slice(1) }));
+  const orders = (basis: typeof source) => ({ kind: "order", items: reductions.map(({ market }) => ({
+    action: "place", account_ref, binding_ref, system_version_ref: version_ref, market, side: "buy", position_effect: "reduce",
+    quantity: { kind: "proportion", ratio: "0.5", basis, basis_description: "按展示空仓数量减半", rounding_policy: "floor" },
     method: { kind: "market" }, protections: [], account_impact: "降低空头敞口",
   })) });
-  assert.equal(order.state, "refused");
-  assert.equal(order.reason, "invalid_order_basis");
+  assert.partialDeepStrictEqual(await post(orders(source)), { state: "refused", reason: "invalid_order_basis" });
+  const positions = reductions.map(({ market, position }) => ({ market, side: "short", quantity: position }));
+  const observed_at = Date.now();
+  // This new synthetic observation is used for sizing; the historical Mark record remains account-free.
+  using writer = new DatabaseSync(app.db, { timeout: 1000 });
+  const basis = record_execution_observation_for_tests(writer, { account_ref, session_ref, binding_ref, generation, observed_at,
+    content: { ...demo_empty_btc_execution_facts, positions,
+      execution: { ...demo_empty_btc_execution_facts.execution, reducible: positions } },
+  });
+  const a11 = order_publication.strip().extend({ input_ref: z.uuid() }).parse(await post(orders(basis)));
+  const a11_context = context(a11.input_ref);
+  assert.equal(a11_context.system.version_ref, version_ref);
+  const receipt = JSON.parse(record(a11.input_ref, discussion_ref).content_json);
+  assert.partialDeepStrictEqual(receipt, { follow_up_ref: input_ref, text: discussion, branches, sources: [source, ...evidence_sources] });
+  assert.deepEqual(db.prepare("SELECT id FROM watches WHERE session_id=?").all(session_ref).map(row => row.id), [watch_ref]);
+  const { view_ref, item_refs } = a11.approve.args;
+  assert.equal(item_refs.length, reductions.length);
+  const displayed_items = a11.text.split("\n\n").filter(block => /^\d+\. /u.test(block));
+  assert.equal(displayed_items.length, reductions.length);
+  for (const [index, { market, position }] of reductions.entries()) {
+    const item = z.string().parse(displayed_items[index]);
+    assert.ok(item.startsWith(`${index + 1}. ${market} 买入减仓 · 市价\n`), item);
+    assert.ok(item.includes(`项 ${item_refs[index]}\n`), item);
+    assert.ok(item.includes(`比例 0.5 × 空仓 ${position}（${basis.record_ref} v1`), item);
+    assert.ok(item.includes("；按展示空仓数量减半；floor\n保护 未要求"), item);
+  }
+  const jobs = db.prepare("SELECT item_id,status FROM jobs WHERE scope_id=? AND kind='submit_order' ORDER BY rowid");
+  assert.deepEqual(jobs.all(scope_ref), []);
 
-  const confirmation = "合成 U12：确认三币各减半，按市价退出。";
-  const u12 = await app.api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id: randomUUID(), body: { text: confirmation } });
-  assert.equal(u12.status, 201);
-  const u12_ref = z.uuid().parse(object.parse(await u12.json()).event_ref);
-  const user_input = get_session_input(db, scope_ref, u12_ref);
-  assert.equal(user_input.kind, "user_message");
-  assert.equal(user_input.text, confirmation);
-  const u12_context = context(u12_ref);
-  const receipt = object.parse(JSON.parse(record(u12_ref, z.uuid().parse(u11.record_ref)).content_json));
-  assert.equal(receipt.text, discussion);
-  assert.deepEqual(receipt.branches, branches);
-  assert.deepEqual(u12_context.order_views, []);
-  const approval = await app.api(path, { method: "POST", id: randomUUID(), body: { kind: "record_order_confirmation",
-    args: { view_ref: a9.record_ref, item_refs: [u11.record_ref], decision: "approve" } } });
-  assert.equal(approval.status, 400);
-  assert.equal(object.parse(await approval.json()).reason, "invalid_selection");
-  assert.equal(db.prepare("SELECT count(*) AS n FROM proposal_items WHERE kind='order'").get()?.n, 0);
-  assert.equal(db.prepare("SELECT count(*) AS n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+  // U12 has structured button semantics. Select in reverse display order so each new approval can
+  // be sized before any preceding member is approved. Core can then enforce its normal group order.
+  const decision = db.prepare(`SELECT d.session_id,d.view_id,d.input_id,d.action,d.outcome,d.selection_count,m.item_id
+    FROM proposal_decisions d JOIN proposal_decision_items m ON m.decision_id=d.id WHERE d.id=?`);
+  for (const [index, { market, position, target, converted }] of [...reductions.entries()].reverse()) {
+    const item_ref = z.uuid().parse(item_refs[index]);
+    const u12 = await post({ ...a11.approve, args: { ...a11.approve.args, item_refs: [item_ref] } });
+    assert.partialDeepStrictEqual(u12, { state: "approved", view_ref, item_refs: [item_ref] });
+    const decision_ref = z.uuid().parse(u12.decision_ref);
+    const accepted = decision.get(decision_ref);
+    assert.partialDeepStrictEqual(accepted, { session_id: session_ref, view_id: view_ref, action: "approve", outcome: "accepted",
+      selection_count: 1, item_id: item_ref });
+    const u12_ref = z.uuid().parse(accepted?.input_id);
+    assert.equal(context(u12_ref).system.version_ref, version_ref);
+    const size = calculate_execution(db, item_ref, Date.now());
+    assert.equal(size.kind, "ready", JSON.stringify(size));
+    assert.deepEqual(size.trade, { market, side: "buy", position_effect: "reduce" });
+    assert.equal(size.quantity, converted);
+    assert.partialDeepStrictEqual(size.calculation, { item_ref, view_ref, decision_ref, observed_position: position, target_quantity: target,
+      ratio_basis: { ...basis, ratio: "0.5", rounding_policy: "floor" } });
+  }
+  const approved_view = await app.api(`${path}/views/${view_ref}`);
+  assert.equal(approved_view.status, 200);
+  assert.partialDeepStrictEqual(await approved_view.json(), { text: a11.text, current: true, actionable_item_refs: [],
+    items: item_refs.map(item_ref => ({ item_ref, status: "approved" })) });
+  assert.deepEqual(jobs.all(scope_ref).map(row => ({ ...row })), [...item_refs].reverse().map(item_id => ({ item_id, status: "queued" })));
+  assert.deepEqual(calculate_execution(db, z.uuid().parse(item_refs[1]), Date.now()), {
+    kind: "blocked", reason: "awaiting_combination_predecessor",
+  });
   assert.equal(db.prepare("SELECT count(*) AS n FROM order_attempts").get()?.n, 0);
   assert.deepEqual(notices(), [notice]);
 });
