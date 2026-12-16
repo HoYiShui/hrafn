@@ -192,13 +192,18 @@ export const reconciliation_progress = z.object({ history: history_cursor.option
 
 type SentPlacement = TestnetAttemptScope & { sent_at: number };
 
-export function has_testnet_protection_conflict(db: DatabaseSync, placement: TestnetAttemptScope) {
-  return db.prepare(`SELECT 1 FROM order_attempts a JOIN jobs j ON j.attempt_id=a.id
+export function has_testnet_protection_conflict(db: DatabaseSync,
+  { account_ref, session_ref, binding_ref, attempt_ref }: TestnetAttemptScope) {
+  return db.prepare(`SELECT 1 FROM context_records WHERE kind='observation' AND source='hyperliquid:testnet:manual_review'
+    AND account_id=? AND session_id=? AND scope_json->>'binding_ref'=? AND scope_json->>'attempt_ref'=?
+    AND content_json->>'reason'='conflict'
+    UNION ALL
+    SELECT 1 FROM order_attempts a JOIN jobs j ON j.attempt_id=a.id
     WHERE a.account_id=? AND a.session_id=? AND a.binding_id=? AND a.request_json->>'mode'='hyperliquid_testnet'
       AND j.kind='reconcile_order' AND j.dedupe_key='reconcile_order:'||a.id AND j.payload_json=? AND j.error_json->>'reason'='conflict'
       AND ((a.operation_key='place' AND a.id=?) OR (a.operation_key='cancel' AND j.error_json->>'order_evidence_conflict'=1
         AND a.request_json->>'$.target.protection.attempt_ref'=?)) LIMIT 1`)
-    .get(placement.account_ref, placement.session_ref, placement.binding_ref, testnet_job, placement.attempt_ref, placement.attempt_ref) !== undefined;
+    .get(account_ref, session_ref, binding_ref, attempt_ref, account_ref, session_ref, binding_ref, testnet_job, attempt_ref, attempt_ref) !== undefined;
 }
 
 export function list_testnet_deferred_child_fills(db: DatabaseSync, row: SentPlacement) {
@@ -242,8 +247,8 @@ export function get_testnet_execution_quantity(fills: readonly Pick<TestnetExecu
 
 type FillTarget = { order_ref: string; oid: string; identity: TestnetOrderIdentity };
 
-export function get_testnet_order_executions(db: DatabaseSync, account_ref: string, { order_ref, oid, identity }: FillTarget,
-  evidence: readonly FillEvidence[]) {
+export function get_testnet_order_executions(db: DatabaseSync, account_ref: string,
+  { order_ref, oid, identity }: { order_ref?: string; oid: string; identity: TestnetOrderIdentity }, evidence: readonly FillEvidence[]) {
   const by_id = new Map<string, FillFact>();
   const new_fills: FillEvidence[] = [];
   for (const entry of evidence) {
@@ -259,8 +264,8 @@ export function get_testnet_order_executions(db: DatabaseSync, account_ref: stri
     if (!existing) new_fills.push(entry);
     else if (existing.order_id !== order_ref || existing.content_json !== JSON.stringify(fact)) return;
   }
-  const saved = db.prepare("SELECT exchange_fill_id,price,quantity,executed_at FROM fills WHERE account_id=? AND exchange_namespace='perp' AND order_id=?")
-    .all(account_ref, order_ref).map(fill => testnet_execution.parse(fill));
+  const saved = order_ref === undefined ? [] : db.prepare(`SELECT exchange_fill_id,price,quantity,executed_at FROM fills
+    WHERE account_id=? AND exchange_namespace='perp' AND order_id=?`).all(account_ref, order_ref).map(fill => testnet_execution.parse(fill));
   const executions = [...saved, ...new_fills.map(({ fact }) => fact)].sort((a, b) => a.executed_at - b.executed_at);
   for (const { exchange_fill_id, price } of executions) {
     const candidate = by_id.get(exchange_fill_id);

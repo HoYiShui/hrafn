@@ -3176,12 +3176,15 @@ for (const order_conflict of [false, true]) {
   });
 }
 
-for (const source of ["placement reconciliation", "OID preflight"] as const) {
+for (const source of ["placement reconciliation", "OID preflight", "independent CLOID"] as const) {
   test(`Testnet preserves a settled cancel when a late receipt reopens its job after a conflict from ${source}`, async t => {
-    const f = await create_fixture_for_tests(t, { grouped: true });
+    const independent = source === "independent CLOID";
+    const f = await create_fixture_for_tests(t, { grouped: independent ? "both" : true });
     const opened = f.cancel_at - 100;
     const target = { identity: f.take_profit, oid: 43 };
-    f.place.run([f.order_for_tests("filled", "0", opened), f.order_for_tests("open", "1", opened, target)], [f.fill_for_tests(opened, "1")]);
+    const sibling = { identity: f.stop, oid: 44 };
+    f.place.run([f.order_for_tests("filled", "0", opened), f.order_for_tests("open", "1", opened, target),
+      ...(independent ? [f.order_for_tests("open", "1", opened, sibling)] : [])], [f.fill_for_tests(opened, "1")]);
     const cancel = f.cancel_protection_for_tests(target.identity, target.oid, opened);
     const terminal = f.order_for_tests("marginCanceled", "1", f.cancel_at + 10, target);
     const settled = cancel.run([terminal], null);
@@ -3189,6 +3192,11 @@ for (const source of ["placement reconciliation", "OID preflight"] as const) {
     if (source === "OID preflight") {
       assert.ok(f.record_cancel_preflight_for_tests(target.identity, target.oid, opened, f.order_for_tests("triggered", "1", opened - 10,
         { ...target, by_oid: true, native: { orderType: "Take Profit Limit" } })));
+    } else if (source === "independent CLOID") {
+      const other_cancel = f.cancel_protection_for_tests(sibling.identity, sibling.oid, opened, "acknowledged");
+      assert.equal(other_cancel.run([f.order_for_tests("triggered", "1", f.cancel_at + 20,
+        { ...sibling, oid: 99, native: { orderType: "Stop Limit" } })], null).state, "conflict");
+      assert.equal(f.place.run([terminal], null).state, "conflict");
     } else {
       assert.equal(f.place.run([f.order_for_tests("triggered", "1", opened - 10, target)], null).state, "conflict");
     }
@@ -3205,12 +3213,15 @@ for (const source of ["placement reconciliation", "OID preflight"] as const) {
   });
 }
 
-for (const source of ["placement reconciliation", "OID preflight"] as const) test(`Testnet confines a conflict from ${source} to the original group and account`, async t => {
-  const f = await create_fixture_for_tests(t, { grouped: true });
+for (const source of ["placement reconciliation", "OID preflight", "independent CLOID"] as const) test(`Testnet confines a conflict from ${source} to the original group and account`, async t => {
+  const independent = source === "independent CLOID";
+  const f = await create_fixture_for_tests(t, { grouped: independent ? "both" : true });
   const other = await create_fixture_for_tests(t, { grouped: true, db_path: f.path, address: `0x${"ac".repeat(20)}` });
   const opened = f.cancel_at - 100;
   const target = { identity: f.take_profit, oid: 43 };
-  f.place.run([f.order_for_tests("filled", "0", opened), f.order_for_tests("open", "1", opened, target)], [f.fill_for_tests(opened, "1")]);
+  const sibling = { identity: f.stop, oid: 44 };
+  f.place.run([f.order_for_tests("filled", "0", opened), f.order_for_tests("open", "1", opened, target),
+    ...(independent ? [f.order_for_tests("open", "1", opened, sibling)] : [])], [f.fill_for_tests(opened, "1")]);
   const blocked = f.cancel_protection_for_tests(target.identity, target.oid, opened, "acknowledged");
 
   const parent = { identity: { ...f.parent, cloid: `0x${"ad".repeat(16)}` }, oid: 52 };
@@ -3226,19 +3237,147 @@ for (const source of ["placement reconciliation", "OID preflight"] as const) tes
     [other.fill_for_tests(other_opened, "1")]);
   const other_account_cancel = other.cancel_protection_for_tests(other_target.identity, other_target.oid, other_opened, "acknowledged");
 
+  const at = f.cancel_at + 20;
   if (source === "OID preflight") {
     assert.ok(f.record_cancel_preflight_for_tests(target.identity, target.oid, opened, f.order_for_tests("triggered", "1", opened - 10,
       { ...target, by_oid: true, native: { orderType: "Take Profit Limit" } })));
+  } else if (independent) {
+    const contradictory = f.cancel_protection_for_tests(sibling.identity, sibling.oid, opened, "acknowledged");
+    assert.equal(contradictory.run([f.order_for_tests("triggered", "1", at,
+      { ...sibling, oid: sibling_group_target.oid, native: { orderType: "Stop Limit" } })], null).state, "conflict");
   } else {
     assert.equal(f.place.run([f.order_for_tests("triggered", "1", opened - 10, target)], null).state, "conflict");
   }
   await f.restart_for_tests();
-  const at = f.cancel_at + 20;
   assert.equal(blocked.run([f.order_for_tests("canceled", "1", at, target)], null).state, "conflict");
   assert.equal(other_group_cancel.run([f.order_for_tests("canceled", "1", at, sibling_group_target)], null).state, "succeeded");
   assert.equal(other_account_cancel.run([other.order_for_tests("marginCanceled", "1", other.cancel_at + 20, other_target)], null).state, "failed");
   assert.deepEqual(other.place.notices_for_tests(), ["fill", "account_anomaly"]);
 });
+
+for (const { offset, group_first } of [{ offset: -1, group_first: false }, { offset: -1, group_first: true },
+  { offset: 0, group_first: true }]) {
+  test(`Testnet v20 shares an OID preflight review at ${offset}ms (group first: ${group_first})`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: "both" });
+    const opened = f.cancel_at - 100;
+    const target = { identity: f.take_profit, oid: 43 };
+    const sibling = { identity: f.stop, oid: 44 };
+    f.place.run([f.order_for_tests("filled", "0", opened), f.order_for_tests("open", "1", opened, target),
+      f.order_for_tests("open", "1", opened, sibling)], [f.fill_for_tests(opened, "1")]);
+    const cancel = f.cancel_protection_for_tests(sibling.identity, sibling.oid, opened, "acknowledged");
+    const trigger = f.order_for_tests("triggered", "1", opened + offset,
+      { ...target, by_oid: true, native: { orderType: "Take Profit Limit" } });
+    assert.ok(f.record_cancel_preflight_for_tests(target.identity, target.oid, opened, trigger));
+    const conflict = offset < 0;
+    assert.deepEqual(f.place.notices_for_tests(), conflict ? ["fill", "manual_review"] : ["fill"]);
+    const before = f.db.prepare("SELECT * FROM orders ORDER BY exchange_order_id").all();
+    await f.restart_for_tests();
+    const at = f.cancel_at + 20;
+    const terminal = f.order_for_tests("marginCanceled", "1", at, sibling);
+    const canceled = f.order_for_tests("canceled", "1", at + 1, sibling);
+    if (conflict) {
+      assert.equal(f.record_cancel_preflight_for_tests(sibling.identity, sibling.oid, opened,
+        f.order_for_tests("marginCanceled", "1", at, { ...sibling, by_oid: true, native: { orderType: "Stop Limit" } })), undefined);
+      assert.deepEqual(f.place.notices_for_tests(), ["fill", "manual_review"]);
+    }
+    if (!group_first) assert.equal(cancel.run([canceled], null).state, "conflict");
+    const group_state = f.place.run([terminal], null).state;
+    assert.deepEqual([group_state, f.place.notices_for_tests()], conflict
+      ? ["conflict", ["fill", "manual_review"]] : ["succeeded", ["fill", "account_anomaly"]]);
+    if (group_first) assert.equal(cancel.run([conflict ? canceled : terminal], null).state, conflict ? "conflict" : "failed");
+    if (conflict) {
+      assert.equal(cancel.job(), "queued");
+      assert.deepEqual(f.db.prepare("SELECT * FROM orders ORDER BY exchange_order_id").all(), before);
+    }
+  });
+}
+
+for (const mode of ["bound first", "outside first", "bound previous page", "outside previous page", "saved outside fill",
+  "saved parent fill", "identical facts", "unbound receipt", "unrelated facts"] as const) {
+  test(`Testnet v20 checks a fill ID before its echoed child is linked (${mode})`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: "both" });
+    const opened = f.cancel_at - 100;
+    const hidden = { identity: f.take_profit, oid: 43 };
+    const sibling = { identity: f.stop, oid: 44 };
+    const parent_fill = f.fill_for_tests(opened, "1");
+    f.place.run([f.order_for_tests("filled", "0", opened), f.order_for_tests("open", "1", opened, sibling)], [parent_fill]);
+    f.place.record_receipt_for_tests([build_report_for_tests(hidden.identity, String(hidden.oid), mode !== "unbound receipt")]);
+    const cancel = f.cancel_protection_for_tests(sibling.identity, sibling.oid, opened, "acknowledged");
+    const fill = { ...f.fill_for_tests(opened, "0.25", "120", mode === "saved parent fill" ? 1 : 2), oid: hidden.oid, side: "A" };
+    const outside = { ...fill, oid: 99, hash: `0x${"b".repeat(64)}` };
+    if (mode === "saved outside fill") {
+      const identity = testnet_order_identity.parse({ ...f.parent, cloid: `0x${"af".repeat(16)}`, price: "120", side: "sell" });
+      const other = f.place_group_for_tests([identity]);
+      assert.equal(other.run([f.order_for_tests("open", "0.75", opened, { identity, oid: outside.oid })], [outside]).state, "succeeded");
+    }
+    const before = f.db.prepare("SELECT * FROM orders ORDER BY exchange_order_id").all();
+    assert.equal(before.some(row => row.exchange_order_id === String(hidden.oid)), false);
+    const saved_fills = f.db.prepare("SELECT * FROM fills ORDER BY exchange_fill_id").all();
+    let page = [fill, outside];
+    if (mode === "outside first") page.reverse();
+    if (mode === "bound previous page" || mode === "outside previous page") {
+      if (mode === "outside previous page") page.reverse();
+      assert.equal(f.place.run([], page.splice(0, 1)).state, "succeeded");
+      await f.restart_for_tests();
+    }
+    if (mode === "identical facts") page = [fill, fill];
+    if (mode === "saved outside fill" || mode === "saved parent fill") page = [fill];
+    if (mode === "unrelated facts") page = [outside, { ...outside, oid: 98 }];
+    const conflict = mode !== "identical facts" && mode !== "unbound receipt" && mode !== "unrelated facts";
+    const summary = f.place.run([], page);
+    await f.restart_for_tests();
+    const checked = cancel.run([f.order_for_tests("canceled", "1", f.cancel_at + 20, sibling)], null);
+    assert.deepEqual([summary.state, summary.history_complete, checked.state, cancel.job()],
+      conflict ? ["conflict", false, "conflict", "queued"] : ["succeeded", false, "succeeded", "succeeded"]);
+    assert.deepEqual(f.db.prepare("SELECT * FROM orders ORDER BY exchange_order_id").all(), before);
+    assert.deepEqual(f.db.prepare("SELECT * FROM fills ORDER BY exchange_fill_id").all(), saved_fills);
+    assert.deepEqual(f.place.notices_for_tests(), conflict ? ["fill", "manual_review"] : ["fill"]);
+    if (conflict) {
+      assert.deepEqual(f.db.prepare(`SELECT entry.value->>'$.fact.exchange_order_id' oid FROM context_records r,
+        json_each(r.content_json,'$.fills') entry WHERE r.source='hyperliquid:testnet:fill_conflict'
+        AND r.scope_json->>'attempt_ref'=?`).all(f.place.attempt_ref).map(row => row.oid), ["43"]);
+    }
+  });
+}
+
+test("Testnet v20 checks a fill ID before its echoed parent is linked", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: true });
+  f.place.record_receipt_for_tests([build_report_for_tests(f.parent, "42")]);
+  const fill = f.fill_for_tests(f.sent_at + 20, "0.25");
+  assert.equal(f.place.run([], [fill]).state, "unknown");
+  await f.restart_for_tests();
+  assert.equal(f.place.run([], [{ ...fill, oid: 99 }]).state, "conflict");
+  assert.equal(f.db.prepare("SELECT count(*) n FROM orders").get()?.n, 0);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+  assert.deepEqual(f.place.notices_for_tests(), ["manual_review"]);
+});
+
+for (const mode of ["alternate OID", "unrelated shape", "missing receipt", "matching OID"] as const) {
+  test(`Testnet v20 distinguishes an independent ${mode} before a group margin cancellation`, async t => {
+    const f = await create_fixture_for_tests(t, { grouped: "both" });
+    const opened = f.cancel_at - 100;
+    const target = { identity: f.take_profit, oid: 43 };
+    const sibling = { identity: f.stop, oid: 44 };
+    f.place.run([f.order_for_tests("filled", "0", opened), f.order_for_tests("open", "1", opened, target),
+      f.order_for_tests("open", "1", opened, sibling)], [f.fill_for_tests(opened, "1")]);
+    const cancel = f.cancel_protection_for_tests(target.identity, target.oid, opened, mode === "missing receipt" ? undefined : "acknowledged");
+    const sibling_cancel = f.cancel_protection_for_tests(sibling.identity, sibling.oid, opened, "acknowledged");
+    const at = f.cancel_at + 20;
+    const native = mode === "missing receipt" ? { ...triggered_limit_for_tests(at), orderType: undefined }
+      : { orderType: "Take Profit Limit", ...(mode === "unrelated shape" && { limitPx: "121" }) };
+    const response = f.order_for_tests(mode === "matching OID" ? "canceled" : "triggered", "1", at,
+      { ...target, oid: mode === "matching OID" || mode === "missing receipt" ? target.oid : 99, native });
+    assert.equal(cancel.run([response], null).state, mode === "matching OID" ? "succeeded" : "conflict");
+    const marker = f.db.prepare("SELECT error_json->>'order_evidence_conflict' marker FROM jobs WHERE attempt_id=?").get(cancel.attempt_ref)?.marker;
+    await f.restart_for_tests();
+    const group_state = f.place.run([f.order_for_tests("marginCanceled", "1", at + 1, sibling)], null).state;
+    const sibling_state = sibling_cancel.run([f.order_for_tests("marginCanceled", "1", at + 1, sibling)], null).state;
+    assert.deepEqual([marker, group_state, sibling_state, f.place.notices_for_tests()], mode === "alternate OID"
+      ? [1, "conflict", "conflict", ["fill", "manual_review"]] : [null, "succeeded", "failed", ["fill", "account_anomaly"]]);
+    assert.equal(f.db.prepare("SELECT count(*) n FROM orders WHERE exchange_order_id='99'").get()?.n, 0);
+    assert.equal(f.db.prepare(`SELECT count(*) n FROM context_records WHERE kind='observation' AND content_json LIKE '%"exchange_order_id":"99"%'`).get()?.n, 0);
+  });
+}
 
 const cancel_cases = [
   { name: "clock skew", native: "canceled", offset: -40, reply: "acknowledged", expected: "unknown" },

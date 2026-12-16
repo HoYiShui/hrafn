@@ -466,13 +466,14 @@ type ApprovedProtectedCancel = Pick<TestnetAttemptScope, "session_ref" | "bindin
   filled_quantity: string | null; protection: ProtectedCancelBasis };
 
 function settle_testnet_cancel_if_saved_blocker(db: DatabaseSync, item_ref: string, access: TestnetReadAccess, market: string,
-  basis: ApprovedProtectedCancel, now: number) {
-  const evidence = get_saved_protected_cancel_blocker(db, access, basis, market, basis.protection);
+  basis: ApprovedProtectedCancel, now: number, preflight_ref?: string) {
+  const evidence = get_saved_protected_cancel_blocker(db, access, basis, market, basis.protection, preflight_ref);
   if (evidence) return settle_unsent_testnet_cancel(db, item_ref, basis, evidence.status, evidence.observation_ref, evidence.reason, now);
 }
 
 export function settle_testnet_cancels_if_saved_blocker(db: DatabaseSync, access: TestnetReadAccess, market: string,
-  { attempt_ref, session_ref, binding_ref }: Pick<TestnetAttemptScope, "attempt_ref" | "session_ref" | "binding_ref">, now: number) {
+  { attempt_ref, session_ref, binding_ref }: Pick<TestnetAttemptScope, "attempt_ref" | "session_ref" | "binding_ref">, now: number,
+  preflight_ref?: string) {
   const pending = db.prepare(`SELECT i.id item_ref,o.id order_ref,o.exchange_order_id oid,
     basis.value->'$.cancellation.protection' protection,basis.value->>'$.cancellation.filled_quantity' filled_quantity
     FROM orders o JOIN proposal_items i ON i.intent_json->>'order_ref'=o.id
@@ -493,7 +494,7 @@ export function settle_testnet_cancels_if_saved_blocker(db: DatabaseSync, access
     settle_testnet_cancel_if_saved_blocker(db, z.uuid().parse(row.item_ref), access, market, {
       order_ref: z.uuid().parse(row.order_ref), session_ref, binding_ref, oid: z.string().parse(row.oid),
       protection: protection.data, filled_quantity: filled_quantity.data,
-    }, now);
+    }, now, preflight_ref);
   }
 }
 

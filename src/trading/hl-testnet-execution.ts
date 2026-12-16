@@ -228,9 +228,11 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
   // Persist read evidence independently of dispatch eligibility. Only still-approved items can be settled.
   if (observation && get_testnet_read_revision(db, grant.account_ref, grant.account_address) === grant.read_revision) {
     const basis = get_testnet_cancel_approval_basis(db, item_ref, grant, observation.observed_at);
-    if (basis?.protection && record_protected_cancel_preflight_blocker_if_verified(db, grant, basis, grant.market,
-      basis.protection, observation, now, { read_revision: grant.read_revision, telegram: notify_telegram === true })) {
-      settle_testnet_cancels_if_saved_blocker(db, grant, grant.market, { ...basis, attempt_ref: basis.protection.attempt_ref }, now);
+    const protection = basis?.protection;
+    const preflight_ref = basis && protection && record_protected_cancel_preflight_blocker_if_verified(db, grant, basis, grant.market,
+      protection, observation, now, { read_revision: grant.read_revision, telegram: notify_telegram === true });
+    if (preflight_ref) {
+      settle_testnet_cancels_if_saved_blocker(db, grant, grant.market, { ...basis, attempt_ref: protection.attempt_ref }, now, preflight_ref);
       return { kind: "settled" } as const;
     }
   }

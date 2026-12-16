@@ -290,9 +290,12 @@ export function record_protected_cancel_preflight_blocker_if_verified(db: Databa
 const saved_status_observation = saved_observation.extend({ source: z.literal("rest_order_status"), lookup: order_lookup });
 
 export function get_saved_protected_cancel_blocker(db: DatabaseSync, access: TestnetReadAccess,
-  scope: ProtectedCancelApproval, market: string, basis: ProtectedCancelBasis) {
+  scope: ProtectedCancelApproval, market: string, basis: ProtectedCancelBasis, preflight_ref?: string) {
   const placement = get_protected_cancel_evidence_placement(db, access, scope, market, basis);
-  if (!placement || has_testnet_protection_conflict(db, placement.scope)) return;
+  if (!placement) return;
+  const conflict = has_testnet_protection_conflict(db, placement.scope);
+  // During preflight, the observation just recorded can retire approvals for its own target.
+  if (conflict && !preflight_ref) return;
   const { identity, oid, scope: { account_ref, session_ref, binding_ref, attempt_ref, sent_at } } = placement;
   // These sources committed an independent status check. Pending types and cancel-attempt evidence remain for reconciliation.
   const records = db.prepare(`SELECT id,source,observed_at,content_json FROM context_records
@@ -300,7 +303,9 @@ export function get_saved_protected_cancel_blocker(db: DatabaseSync, access: Tes
       AND observed_at>=? AND source IN ('hyperliquid:testnet:cancel_preflight_status','hyperliquid:testnet:rest_order_status',
         'hyperliquid:testnet:protection_original','hyperliquid:testnet:order_history')
       AND content_json->>'$.fact.exchange_order_id'=? AND content_json->>'$.fact.client_order_id'=?
-    ORDER BY rowid`).iterate(account_ref, session_ref, binding_ref, attempt_ref, sent_at, oid, identity.cloid);
+      AND (?=0 OR (id=? AND source='hyperliquid:testnet:cancel_preflight_status'))
+    ORDER BY rowid`).iterate(account_ref, session_ref, binding_ref, attempt_ref, sent_at, oid, identity.cloid,
+      Number(conflict), preflight_ref ?? null);
   let changed: (ProtectedCancelInvalidation & { observation_ref: string }) | undefined;
   for (const row of records) {
     const parsed = saved_status_observation.safeParse(JSON.parse(z.string().parse(row.content_json)));

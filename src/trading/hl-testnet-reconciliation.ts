@@ -445,7 +445,8 @@ function get_protected_cancel_observation(db: DatabaseSync, row: Row,
   if (!match) return { ...context, match: undefined };
   const { observation } = match;
   const { fact } = observation;
-  const shape = get_testnet_protection_order_shape(observation, identity, oid);
+  const observed_oid = fact.exchange_order_id;
+  const shape = get_testnet_protection_order_shape(observation, identity, observed_oid);
   const candidate = build_testnet_order_snapshot(observation, identity.cloid);
   if (fact.created_at_ms < placement_scope.sent_at - 2000) throw new TestnetEvidenceConflict();
   if (shape === "untyped") {
@@ -456,17 +457,12 @@ function get_protected_cancel_observation(db: DatabaseSync, row: Row,
   } else if (shape !== "activated" && !(shape === "original" && (candidate.order_type !== null
     || ((fact.native_status === "triggered" || fact.status === "partially_filled" || fact.status === "filled")
       && fact.created_at_ms === basis.created_at)))
-    && !is_protected_cancel_order(observation, identity, oid, basis.created_at, { allow_missing_type: true })) {
+    && !is_protected_cancel_order(observation, identity, observed_oid, basis.created_at, { allow_missing_type: true })) {
     throw new TestnetEvidenceConflict();
   }
+  // Only an otherwise verified CLOID response can contradict the group's OID binding.
+  if (observed_oid !== oid) throw new TestnetOrderFactConflict();
   return { ...context, match: { ...match, candidate } };
-}
-
-function has_testnet_placement_review_conflict(db: DatabaseSync, placement: TestnetAttemptScope) {
-  return db.prepare(`SELECT 1 FROM context_records WHERE kind='observation' AND source='hyperliquid:testnet:manual_review'
-    AND account_id=? AND session_id=? AND scope_json->>'binding_ref'=? AND scope_json->>'attempt_ref'=?
-    AND content_json->>'reason'='conflict' LIMIT 1`)
-    .get(placement.account_ref, placement.session_ref, placement.binding_ref, placement.attempt_ref) !== undefined;
 }
 
 const cancel_target_status = observed_order.pick({ status: true, native_status: true, exchange_updated_at: true, observed_at: true });
@@ -595,6 +591,10 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
           child_exchange_order_id: oid, child_snapshot_quantity: order?.snapshot_filled_quantity ?? null,
         } : undefined);
       }
+    }
+    // An echoed CLOID can bind a fill candidate before a status read creates its order row.
+    if (!order && oid !== undefined && !get_testnet_order_executions(db, row.account_ref, { oid, identity }, fills)) {
+      throw new TestnetEvidenceConflict();
     }
     const checked = order && get_testnet_fill_evidence(db, row, order, identity, fills, snapshots, trigger_bounds, parent_created_at);
     return { ...entry, snapshots, checked, terminal, pending_type };
@@ -809,8 +809,7 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
   try {
     if (cancel_protection) {
       const placement = { ...row, attempt_ref: cancel_protection.attempt_ref };
-      // OID preflight can record a placement conflict before its reconciliation job sees it.
-      placement_conflict = has_testnet_protection_conflict(db, placement) || has_testnet_placement_review_conflict(db, placement);
+      placement_conflict = has_testnet_protection_conflict(db, placement);
       const checked = get_protected_cancel_observation(db, row, request, observations);
       cancel_status = checked.match;
       if (placement_conflict) throw new TestnetEvidenceConflict();
