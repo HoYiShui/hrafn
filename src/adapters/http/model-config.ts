@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { model_config_status, model_disable_change, model_disable_path, model_import_change, model_import_path,
-  model_import_preview, model_status_path, type ModelSelection, type run_model_binding } from "../../contracts/model-config.js";
+  model_import_preview, model_status_path, wait_for_model_runs_hint, type ModelSelection, type run_model_binding } from "../../contracts/model-config.js";
 import type { Database } from "../../store/db.js";
 import type { model_config_operations } from "../../store/model-config.js";
 import { get_request_id } from "./api.js";
@@ -69,6 +69,8 @@ function reply_model_change(result: Result) {
     case "revision_conflict": reject_http(409, "REVISION_CONFLICT");
     case "idempotency_conflict": reject_http(409, "IDEMPOTENCY_CONFLICT");
     case "preview_conflict": reject_http(409, "PREVIEW_CONFLICT");
+    case "active_model_runs_without_reference": return { status: 409,
+      body: { error: { code: "ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE", hint: wait_for_model_runs_hint } } };
     case "model_config_applied": return { status: 200, body: result };
   }
 }
@@ -105,11 +107,17 @@ export function create_model_config_route(db: Database, path: string, port: numb
     if (method === "GET" && pathname === model_import_path) {
       const config = await db.execute("get_model_config", undefined, signal);
       if (config.kind !== "startup") return { status: 200, body: await build_model_import_preview(db, config, signal) };
+      let preview: Preview;
       try {
-        return { status: 200, body: await get_agent_probe(pathname, model_import_preview.extend({ schema_version: z.literal(1) }), signal) };
+        preview = await get_agent_probe(pathname, model_import_preview.extend({ schema_version: z.literal(1) }), signal);
       } catch {
-        return { status: 200, body: await build_model_import_preview(db, config, signal, undefined, "AGENT_UNAVAILABLE") };
+        preview = await build_model_import_preview(db, config, signal, undefined, "AGENT_UNAVAILABLE");
       }
+      if (preview.source !== "managed" && await db.execute("has_active_model_runs_without_reference", undefined, signal)) {
+        preview = { ...preview, conflicts: [...preview.conflicts, "ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE"],
+          preview_id: null, pending_confirmation: [], hint: wait_for_model_runs_hint };
+      }
+      return { status: 200, body: preview };
     }
     if (method !== "POST" || (pathname !== model_import_path && pathname !== model_disable_path)) reject_http(404, "NOT_FOUND");
     const request_id = get_request_id(request);

@@ -27,12 +27,15 @@ export const model_disable_change = model_import_change.omit({ preview_id: true 
 export const model_config_receipt = z.strictObject({ kind: z.literal("model_config_applied"), version: version.positive(),
   action: z.enum(["import", "disable"]) });
 
+export const wait_for_model_runs_hint = "Wait for active model Runs without a trusted credential reference to finish, then rerun config import --dry-run.";
+
 export const model_import_preview = z.strictObject({
   kind: z.literal("model_import_preview"), resource: z.literal("global_messages_model"), owner_role: z.literal("agent"),
   source: z.enum(["agent_startup_reference", "agent_startup_plaintext", "managed", "unavailable"]),
   expected_version: version, preview_id: digest.nullable(), selection: model_selection.nullable(),
   conflicts: z.array(z.enum(["MODEL_ALREADY_MANAGED", "CONVERT_PLAINTEXT_ON_AGENT", "AGENT_UNAVAILABLE",
-    "AGENT_CREDENTIAL_UNAVAILABLE", "NO_STARTUP_MODEL"])),
+    "AGENT_CREDENTIAL_UNAVAILABLE", "NO_STARTUP_MODEL", "ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE"])),
+  hint: z.string().optional(),
   pending_confirmation: z.array(z.literal("GLOBAL_MODEL_FOR_NEW_RUNS_WITH_AUTHORIZED_CONVERSATION_CONTEXT")),
   excluded_resources: z.tuple([z.literal("trading"), z.literal("channels")]),
 });

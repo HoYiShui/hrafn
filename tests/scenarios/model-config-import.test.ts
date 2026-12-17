@@ -47,6 +47,7 @@ async function serve_messages_for_tests(t: TestContext, name: string, hold_first
 
 test("imports registered Agent startup configuration and keeps recovered Runs on their recorded Messages target", { timeout: 60000 }, async t => {
   const core = await create_core_fixture_for_tests(t);
+  const legacy_target = await serve_messages_for_tests(t, "legacy-model", true);
   const a = await serve_messages_for_tests(t, "model-a", true);
   const b = await serve_messages_for_tests(t, "model-b");
   const directory = mkdtempSync(join(realpathSync(tmpdir()), "hrafn-model-import-"));
@@ -110,11 +111,21 @@ test("imports registered Agent startup configuration and keeps recovered Runs on
   assert.equal((await core.api("/v1/config/import")).status, 401);
   assert.equal((await manage("status/model")).body.failure_reason, "AGENT_UNAVAILABLE");
 
-  const stop_legacy = await start_agent({ LLM_MODEL: a.name, ANTHROPIC_BASE_URL: a.base_url, ANTHROPIC_API_KEY: a.key });
+  const stop_legacy = await start_agent({ LLM_MODEL: legacy_target.name, ANTHROPIC_BASE_URL: legacy_target.base_url,
+    ANTHROPIC_API_KEY: legacy_target.key });
   const legacy = await cli(["import", "--dry-run"]);
   assert.deepEqual([legacy.source, legacy.conflicts, legacy.preview_id, legacy.selection],
     ["agent_startup_plaintext", ["CONVERT_PLAINTEXT_ON_AGENT"], null, null]);
   assert.deepEqual(legacy.excluded_resources, ["trading", "channels"]);
+  const legacy_event = await send("legacy-run-before-import");
+  await wait_for_for_tests(() => legacy_target.calls.length === 1);
+  assert.equal(JSON.parse(String(run.get(legacy_event)?.binding_json)).kind, "legacy");
+  const blocked = await cli(["import", "--dry-run"]);
+  assert.deepEqual(blocked.conflicts, ["CONVERT_PLAINTEXT_ON_AGENT", "ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE"]);
+  assert.match(blocked.hint, /Wait for active model Runs/);
+  assert.equal(blocked.preview_id, null);
+  legacy_target.reply_first();
+  await wait_for_for_tests(() => run.get(legacy_event)?.status === "succeeded");
   await stop_legacy();
 
   const ref_a = (await credential(["register"], JSON.stringify({ purpose: "messages", base_url: a.base_url, api_key: a.key }))).credential_ref;
@@ -128,7 +139,7 @@ test("imports registered Agent startup configuration and keeps recovered Runs on
   assert.equal(preview_a.selection.credential_ref, ref_a);
   assert.equal(changes.get()?.count, 0);
   assert.equal(a.calls.length + b.calls.length, 0);
-  assert.equal(db.prepare("SELECT count(*) AS n FROM run_model_bindings").get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM run_model_bindings").get()?.n, 1);
 
   const old_event = await send("old-run");
   await wait_for_for_tests(() => a.calls.length === 1);
@@ -249,7 +260,7 @@ test("a restored pre-import database preserves pending work and rejects rebindin
   assert.equal(sql.prepare("SELECT count(*) AS count FROM model_config_changes").get()?.count, 0);
 });
 
-test("import checks the current database and returns a concurrent confirmation receipt after a failed probe", { timeout: 20000 }, async t => {
+test("import rechecks Run safety during confirmation and preserves preview and receipt checks", { timeout: 25000 }, async t => {
   const core = await create_core_fixture_for_tests(t);
   const management = randomUUID();
   const probe_port = await reserve_port_for_tests();
@@ -295,6 +306,51 @@ test("import checks the current database and returns a concurrent confirmation r
   const foreign = await confirm({ ...change, preview_id: foreign_preview_id }, "foreign-preview");
   assert.deepEqual([foreign.status, foreign.body.error?.code], [409, "PREVIEW_CONFLICT"]);
 
+  const incoming = await core.api("/v1/messages", { method: "POST", id: "pre-import-input", body: { text: "Queued input" } });
+  assert.equal(incoming.status, 201);
+  const { event_ref } = await incoming.json() as { event_ref: string };
+  const [scope_ref] = await db.execute("scan_ready_scopes", undefined);
+  assert.ok(scope_ref);
+  using sql = new DatabaseSync(core.db, { timeout: 1000 });
+  const now = Date.now();
+  sql.prepare(`INSERT INTO jobs (id, kind, scope_id, dedupe_key, payload_json, schema_version, status, available_at, max_attempts, created_at)
+    VALUES ('background', 'context_compaction', ?, 'background', '{"product_kind":"summary"}', 1, 'queued', ?, 1, ?)`).run(scope_ref, now, now);
+  assert.deepEqual((await confirm()).body, preview);
+
+  next_probe = async request => {
+    const result = await probe(request);
+    // Commit an old-style claim after the confirmation precheck and Agent preview.
+    assert.ok(await db.execute("claim_scope_work", { scope_ref, lease_owner: "pre-import-agent", lease_ms: 30000 }));
+    return result;
+  };
+  const conflict = "ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE";
+  const raced = await confirm(change);
+  assert.deepEqual([raced.status, raced.body.error?.code], [409, conflict]);
+  const hint = raced.body.error.hint;
+  assert.match(hint, /Wait for active model Runs.*finish/);
+  const unbound = sql.prepare("SELECT id, status FROM agent_runs WHERE scope_id=?").get(scope_ref);
+  assert.equal(unbound?.status, "running");
+  const changes = sql.prepare("SELECT count(*) AS count FROM model_config_changes");
+  assert.equal(changes.get()?.count, 0);
+
+  const cli_env = { CONFIG_AUTH_TOKEN: management };
+  const blocked = await core.cli(["config", "import", "--dry-run"], "", cli_env);
+  assert.equal(blocked.status, 0, blocked.stderr);
+  assert.deepEqual(JSON.parse(blocked.stdout), { ...preview, preview_id: null, conflicts: [conflict], pending_confirmation: [], hint });
+  const rejected = await core.cli(["config", "import", "--confirm", "--expected-version", "0", "--preview-id", preview.preview_id,
+    "--request-id", "same-confirmation"], "", cli_env);
+  assert.equal(rejected.status, 10, rejected.stderr);
+  assert.deepEqual(JSON.parse(rejected.stderr).error, { code: conflict, hint });
+  assert.equal(changes.get()?.count, 0);
+
+  const run_ref = String(unbound?.id);
+  sql.prepare("INSERT INTO run_model_bindings VALUES (?,?)").run(run_ref, JSON.stringify({ kind: "unavailable" }));
+  sql.prepare("UPDATE agent_runs SET status='queued', lease_owner=NULL, lease_expires_at=NULL WHERE id=?").run(run_ref);
+  assert.deepEqual((await confirm()).body.conflicts, [conflict]);
+  assert.deepEqual(await confirm(change), raced);
+  sql.prepare("UPDATE agent_runs SET status='cancelled', finished_at=max(?, created_at) WHERE id=?").run(Date.now(), run_ref);
+  assert.deepEqual((await confirm()).body, preview);
+
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   next_probe = async request => {
@@ -312,8 +368,10 @@ test("import checks the current database and returns a concurrent confirmation r
   }
   assert.deepEqual([applied.status, applied.body.version], [200, 1]);
   assert.deepEqual(await retry, applied);
-  using sql = new DatabaseSync(core.db, { readOnly: true });
-  assert.equal(sql.prepare("SELECT count(*) AS count FROM model_config_changes").get()?.count, 1);
+  assert.equal(changes.get()?.count, 1);
+  assert.equal(sql.prepare("SELECT status FROM jobs WHERE id='background'").get()?.status, "queued");
+  assert.deepEqual({ ...sql.prepare("SELECT semantic_status, run_id FROM inbox_events WHERE id=?").get(event_ref) },
+    { semantic_status: "pending", run_id: null });
 });
 
 async function start_model_dispatch_for_tests(t: TestContext, mode: "fetch" | "begin" | "legacy") {

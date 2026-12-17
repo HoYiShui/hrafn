@@ -5,7 +5,7 @@ import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol
 import { read_grant_confirmation, read_grant_view } from "../contracts/account-read.js";
 import { session_facts } from "../contracts/facts.js";
 import { model_config_receipt, model_config_status, model_disable_change, model_disable_path,
-  model_import_change, model_import_path, model_import_preview, model_status_path } from "../contracts/model-config.js";
+  model_import_change, model_import_path, model_import_preview, model_status_path, wait_for_model_runs_hint } from "../contracts/model-config.js";
 import { config_status, config_status_path, preference_change, preference_path, preference_receipt,
   preference_scope, preference_state } from "../contracts/preferences.js";
 import { execution_notifications, max_api_response_bytes, session_history_cursor, session_history_limit,
@@ -61,6 +61,7 @@ export const api_errors = {
   conflict: { code: "IDEMPOTENCY_CONFLICT", exit: 10 },
   revision_conflict: { code: "REVISION_CONFLICT", exit: 10 },
   preview_conflict: { code: "PREVIEW_CONFLICT", exit: 10 },
+  active_model_runs_without_reference: { code: "ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE", exit: 10, hint: wait_for_model_runs_hint },
   session_archived: { code: "SESSION_ARCHIVED", exit: 10 },
   account_identity_conflict: { code: "ACCOUNT_IDENTITY_CONFLICT", exit: 10 },
   api_unavailable: { code: "API_UNAVAILABLE", exit: 11 },
@@ -298,12 +299,14 @@ export async function run_api_command(command: ApiCommand, args: string[], write
       signal: AbortSignal.timeout(4500), redirect: "error",
     });
     if (response.status === 409) {
-      const schema = z.object({ error: z.object({ code: z.enum(["REVISION_CONFLICT", "PREVIEW_CONFLICT", "ACCOUNT_IDENTITY_CONFLICT", "SESSION_ARCHIVED"]) }) });
+      const schema = z.object({ error: z.object({ code: z.enum(["REVISION_CONFLICT", "PREVIEW_CONFLICT",
+        "ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE", "ACCOUNT_IDENTITY_CONFLICT", "SESSION_ARCHIVED"]) }) });
       const parsed = schema.safeParse(await read_response(response));
       if (!parsed.success) return write_error("conflict");
       switch (parsed.data.error.code) {
         case "REVISION_CONFLICT": return write_error("revision_conflict");
         case "PREVIEW_CONFLICT": return write_error("preview_conflict");
+        case "ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE": return write_error("active_model_runs_without_reference");
         case "ACCOUNT_IDENTITY_CONFLICT": return write_error("account_identity_conflict");
         case "SESSION_ARCHIVED": return write_error("session_archived");
       }

@@ -25,6 +25,17 @@ export function bind_run_model(db: DatabaseSync, run_ref: string, has_started: b
   return binding;
 }
 
+function has_active_model_runs_without_reference(db: DatabaseSync): boolean {
+  const active = db.prepare(`SELECT b.binding_json FROM agent_runs r
+    LEFT JOIN run_model_bindings b ON b.run_id=r.id WHERE r.status IN ('queued','running')`);
+  for (const { binding_json } of active.iterate()) {
+    if (typeof binding_json !== "string") return true;
+    const binding = run_model_binding.safeParse(JSON.parse(binding_json));
+    if (!binding.success || (binding.data.kind !== "reference" && binding.data.kind !== "managed")) return true;
+  }
+  return false;
+}
+
 const import_request = z.strictObject({ request_id, change: model_import_change });
 const config_request = z.discriminatedUnion("action", [
   import_request.extend({ action: z.literal("import") }),
@@ -55,6 +66,9 @@ function get_model_config_confirmation(db: DatabaseSync, request: ConfigRequest)
   if (version !== change.expected_version || version !== (action === "import" ? 0 : 1)) {
     return { kind: "revision_conflict" } as const;
   }
+  if (action === "import" && has_active_model_runs_without_reference(db)) {
+    return { kind: "active_model_runs_without_reference" } as const;
+  }
   return null;
 }
 
@@ -74,6 +88,7 @@ export function dispatch_run_model(db: DatabaseSync, legacy: boolean, handoff: (
 export const model_config_operations = {
   get_model_config: define_operation("read", z.undefined(), get_model_config),
   get_model_import_preview_id: define_operation("read", model_selection, get_model_import_preview_id),
+  has_active_model_runs_without_reference: define_operation("read", z.undefined(), has_active_model_runs_without_reference),
   get_model_config_confirmation: define_operation("read", config_request, get_model_config_confirmation),
   apply_model_config: define_operation("write", z.strictObject({ request: config_request, selection: model_selection.nullable() }),
     (db, { request, selection }) => {

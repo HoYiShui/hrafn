@@ -55,7 +55,7 @@ Secret Store 在本机文件系统中以文件权限保护明文。将该目录�
 ## 首次导入 Messages 模型
 
 1. 为 core 和 agent 设置相同的 `HRAFN_AGENT_CONFIG_PORT`，选择独立于 API 和 ToolRuntime 的本机端口。两角色继续共用数据库路径和 ToolRuntime 令牌。该端口由 agent 监听，只提供凭据元数据和就绪状态查询。管理命令使用 core 的 `CONFIG_AUTH_TOKEN`。
-2. 运行 `mise exec -- pnpm --silent hrafn config import --dry-run`。预览显示全局 Messages 模型的来源、模型、地址、超时、凭据引用和待确认范围。Token 预算由 `max_tokens` 显示。预览不提交配置或调用模型。看到 `CONVERT_PLAINTEXT_ON_AGENT` 时，先在部署端完成上一节的凭据转换。
+2. 运行 `mise exec -- pnpm --silent hrafn config import --dry-run`。预览显示全局 Messages 模型的来源、模型、地址、超时、凭据引用和待确认范围。Token 预算由 `max_tokens` 显示。预览不提交配置或调用模型。看到 `ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE` 时，保留当前 agent 配置，等待使用旧明文凭据或缺少可信引用的在途模型 Run 结束，然后重新预览。看到 `CONVERT_PLAINTEXT_ON_AGENT` 时，在部署端完成上一节的凭据转换。若两项冲突同时出现，先等 Run 结束。
 3. 使用同一次预览返回的 `expected_version` 和 `preview_id` 确认。预览绑定到当前库。确认后，新 Run 可向该目标发送自身已获授权的对话上下文。命令输出提交版本。断线重试使用同一个请求 ID 和参数。配置或预览已过期时重新查询。
 
 ```sh
