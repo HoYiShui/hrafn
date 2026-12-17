@@ -13,8 +13,8 @@ import { define_operation } from "../store/db-operation.js";
 import { build_testnet_protections, TestnetDecimal, get_testnet_limit_tif, get_testnet_read_revision, is_testnet_grant_active } from "./hl-testnet-grant.js";
 import { enqueue_testnet_notice_if_current } from "./hl-testnet-notices.js";
 import { has_testnet_protection_conflict } from "./hl-testnet-order-evidence.js";
-import { get_previous_testnet_cancel, get_protected_cancel_target, is_protected_cancel_order,
-  record_protected_cancel_preflight_blocker_if_verified, testnet_target_status as order_status,
+import { get_previous_testnet_cancel, get_protected_cancel_target, is_activated_cancel_order, is_protected_cancel_group_quantity_consistent,
+  is_protected_cancel_order, record_protected_cancel_preflight_blocker_if_verified, testnet_target_status as order_status,
   testnet_terminal_status as terminal_order_status } from "./hl-testnet-protected-cancel.js";
 import { protected_cancel_basis, record_testnet_evidence, require_testnet_update, testnet_cancel_target, testnet_fill_evidence_version,
   testnet_order_identity, testnet_request, testnet_scope, type ProtectedCancelBasis } from "./hl-testnet-records.js";
@@ -101,8 +101,10 @@ type CancelObservation = NonNullable<ReturnType<typeof get_testnet_cancel_observ
 function is_current_testnet_cancel_observation(db: DatabaseSync, target: CancelTarget, { order, observed_at }: CancelObservation) {
   const { fact, details } = order;
   const expected = target.identity;
-  const matches = target.protection
-    ? is_protected_cancel_order(order, expected, target.oid, target.created_at)
+  if (order.lookup.kind !== "oid" || order.lookup.value !== target.oid) return false;
+  const matches = target.protection?.version === 2
+    ? fact.created_at_ms === target.created_at && is_activated_cancel_order(order, expected, target.oid)
+    : target.protection ? is_protected_cancel_order(order, expected, target.oid, target.created_at)
     : fact.exchange_order_id === target.oid && fact.client_order_id === expected.cloid && fact.price === expected.price
       && fact.quantity === expected.quantity && fact.side === expected.side && details.reduce_only === expected.reduce_only
       && details.is_trigger === !!expected.trigger_price && (!expected.trigger_price || details.trigger_price === expected.trigger_price)
@@ -295,6 +297,8 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
       return settle_unsent_testnet_cancel(db, item_ref, scope, fact.status, observation_ref, "cancel_basis_changed", now);
     }
     if (target.protection && !isDeepStrictEqual(approved_basis.protection, target.protection)) return;
+    if (target.protection?.version === 2
+      && !is_protected_cancel_group_quantity_consistent(db, grant, { ...scope, oid: target.oid }, grant.market, target.protection)) return;
     prepared = prepare_cancel_action({ account, asset, identity,
       order: { scope: account.scope, market: grant.market, target: { kind: "oid", value: target.oid } } });
   } else {

@@ -212,7 +212,8 @@ function render_order(item: DisplayItem, ordinal: number, telegram: boolean, gra
     const protection = typeof cancellation === "object" ? cancellation?.protection : undefined;
     let label = "撤销";
     if (cancellation && typeof cancellation === "object" && protection) {
-      if (protection.identity.role !== "parent") label = "撤销单个保护子单";
+      if (protection.version === 2) label = "撤销已触发的仅减仓 GTC 限价子单余量";
+      else if (protection.identity.role !== "parent") label = "撤销单个保护子单";
       else label = cancellation.filled_quantity === "0" ? "撤销零成交父单" : "撤销部分成交父单余量";
     }
     const target = cancellation && typeof cancellation === "object" && protection
