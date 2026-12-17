@@ -18,7 +18,7 @@ const cli = fileURLToPath(new URL("../../ops/sqlite-recovery.ts", import.meta.ur
 const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
 const market_tools = /,\n      'get_candles','get_market_snapshot'/;
 const pre_market_schema = `${schema.replace(market_tools, "")}
-DROP TABLE run_model_bindings; DROP TABLE model_config_changes; DROP TABLE preference_changes; DROP TABLE preferences; DROP TABLE preference_requests; DROP TABLE market_watch_state;`;
+DROP VIEW model_config_history; DROP TABLE model_config_updates; DROP TABLE run_model_bindings; DROP TABLE model_config_changes; DROP TABLE preference_changes; DROP TABLE preferences; DROP TABLE preference_requests; DROP TABLE market_watch_state;`;
 const payload = JSON.stringify({ message: "synthetic-private-message", token: "synthetic-private-token", text: "x".repeat(512) });
 const target = { channel: "telegram", chat_id: "synthetic-private-chat", topic: { kind: "general" } };
 const grant = {
@@ -416,7 +416,7 @@ for (const generation of ["pre-market", "pre-sampling"]) {
     {
       const legacy_schema = generation === "pre-market" ? schema.replace(market_tools, "") : schema;
       using db = open_source_for_tests(paths.backup, legacy_schema);
-      db.exec("DROP TABLE run_model_bindings; DROP TABLE model_config_changes; DROP TABLE preference_changes; DROP TABLE preferences; DROP TABLE preference_requests; DROP TABLE market_watch_state");
+      db.exec("DROP VIEW model_config_history; DROP TABLE model_config_updates; DROP TABLE run_model_bindings; DROP TABLE model_config_changes; DROP TABLE preference_changes; DROP TABLE preferences; DROP TABLE preference_requests; DROP TABLE market_watch_state");
       db.exec("BEGIN IMMEDIATE");
       receipt = record_input_for_tests(db, 1);
       seed_unfinished_work_for_tests(db, receipt);
