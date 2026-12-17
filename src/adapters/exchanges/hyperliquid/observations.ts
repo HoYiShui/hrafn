@@ -23,6 +23,10 @@ type ProtectionOrder = { kind: "original"; order_type: z.output<typeof protectio
   | { kind: "triggered"; order_type: z.output<typeof protection_limit_type> }
   | { kind: "triggered_missing_type" } | { kind: "unsupported" };
 
+function parse_optional_native_order_text(value: unknown) {
+  return value === undefined || typeof value === "string" ? value : null;
+}
+
 function parse_testnet_protection_order(order: z.output<typeof detailed_order>): ProtectionOrder {
   if (order.isTrigger) {
     const order_type = protection_limit_type.safeParse(order.orderType).data;
@@ -78,6 +82,7 @@ type OrderFact = Readonly<FactIdentity & {
 export type OrderObservation = Readonly<{ fact: OrderFact } & (
   { source: "rest_order_status"; lookup: OrderLookup; details: Readonly<{ is_trigger: boolean;
       trigger_price: z.output<typeof nonnegative_decimal>; reduce_only: boolean; position_tpsl: boolean; children: readonly unknown[];
+      time_in_force?: string | null | undefined; order_type?: string | null | undefined; trigger_condition?: string | null | undefined;
       protection_order?: ProtectionOrder }> } |
   { source: "ws_order_updates" }
 )>;
@@ -174,8 +179,11 @@ export function parse_exchange_observation(expected_scope: AccountScope, input: 
       }
       const details = { is_trigger: order.isTrigger, trigger_price: order.triggerPx, reduce_only: order.reduceOnly,
         position_tpsl: order.isPositionTpsl, children: order.children,
-        ...(scope.network === "testnet" && (order.isTrigger || order.triggerCondition === "Triggered")
-          ? { protection_order: parse_testnet_protection_order(order) } : {}) };
+        ...(scope.network === "testnet" && {
+          time_in_force: parse_optional_native_order_text(order.tif), order_type: parse_optional_native_order_text(order.orderType),
+          trigger_condition: parse_optional_native_order_text(order.triggerCondition),
+          ...((order.isTrigger || order.triggerCondition === "Triggered") && { protection_order: parse_testnet_protection_order(order) }),
+        }) };
       return { ...metadata, kind: "orders", source, orders: [{ source, lookup, details,
         fact: parse_order_fact(scope, result.order, observed_at_ms) }] };
     }

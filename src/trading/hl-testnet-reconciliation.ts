@@ -539,6 +539,15 @@ function apply_protected_cancel_observation(db: DatabaseSync, row: Row, target: 
     pending_fills_truncated: false, pending_fills: [], deferred_child_fills: [] } as const;
 }
 
+function get_testnet_ioc_order_shape({ fact, details }: RestOrderStatus) {
+  const { time_in_force, order_type, trigger_condition } = details;
+  if (!terminal_order.has(fact.status) || details.is_trigger || details.trigger_price !== "0" || details.children.length !== 0
+    || (time_in_force !== undefined && time_in_force !== "Ioc") || (order_type !== undefined && order_type !== "Limit")
+    || (trigger_condition !== undefined && trigger_condition !== "N/A")) return "conflict";
+  if (time_in_force === undefined || order_type === undefined || trigger_condition === undefined) return "missing";
+  return "terminal";
+}
+
 function list_testnet_order_status_matches(row: Row, request: TestnetRequest, observations: Observation[]) {
   const identities = request.operation_key === "place" ? request.orders : [request.target.identity];
   return identities.map(identity => ({ identity, matches: observations.flatMap(entry => {
@@ -549,6 +558,11 @@ function list_testnet_order_status_matches(row: Row, request: TestnetRequest, ob
       const oid = request.operation_key === "cancel" ? request.target.oid : fact.exchange_order_id;
       const matches_identity = fact.market === request.market && fact.created_at_ms >= (request.operation_key === "cancel" ? 0 : row.sent_at - 2000)
         && is_testnet_order_identity(observation, identity, oid);
+      if (identity.time_in_force === "Ioc") {
+        const shape = get_testnet_ioc_order_shape(observation);
+        if (matches_identity && shape === "missing") return [];
+        return [{ observation, observed_at_ms: entry.observed_at_ms, verified: matches_identity && shape === "terminal", pending_type: false }];
+      }
       const protection = request.operation_key === "place" && identity.role !== "parent";
       const shape = protection && matches_identity ? get_testnet_protection_order_shape(observation, identity, oid) : undefined;
       const verified = matches_identity && (protection ? shape === "original" || shape === "activated"
