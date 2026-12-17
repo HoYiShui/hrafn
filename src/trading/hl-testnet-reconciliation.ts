@@ -10,7 +10,7 @@ import { define_operation } from "../store/db-operation.js";
 import { get_testnet_read_revision } from "./hl-testnet-grant.js";
 import { enqueue_testnet_notice_if_current, record_testnet_manual_review_if_new, type TestnetNoticeDelivery } from "./hl-testnet-notices.js";
 import { build_testnet_order_snapshot, compare_testnet_order_statuses, get_testnet_execution_quantity, get_testnet_fill_history_bounds,
-  get_testnet_order_executions, get_testnet_order_timeline, get_testnet_protection_order_shape, get_testnet_saved_fill_bounds,
+  get_testnet_order_executions, get_testnet_order_timeline, get_testnet_protection_order_shape, get_testnet_protection_quantity_conflict, get_testnet_saved_fill_bounds,
   has_testnet_fill_conflict, has_testnet_protection_conflict, has_unresolved_testnet_protection_type, history_cursor, is_testnet_order_identity,
   list_testnet_deferred_child_fills, list_testnet_order_snapshots_by_oid, list_testnet_placement_fill_candidates,
   list_testnet_placement_oid_claims, list_testnet_scoped_fill_evidence,
@@ -88,8 +88,8 @@ class TestnetEvidenceConflict extends Error {
 }
 class TestnetOrderFactConflict extends TestnetEvidenceConflict {}
 class TestnetProtectionQuantityConflict extends TestnetEvidenceConflict {
-  constructor(order: ObservedOrder | undefined, readonly quantities: { parent_limit: string; parent_quantity: string }
-    | ({ child_quantity: string } & ({ parent_limit: string } | { child_limit: string }))) { super(order); }
+  constructor(order: ObservedOrder | undefined,
+    readonly quantities: NonNullable<ReturnType<typeof get_testnet_protection_quantity_conflict>>["quantities"]) { super(order); }
 }
 
 function list_testnet_observed_orders(db: DatabaseSync, row: Row, request: TestnetRequest) {
@@ -667,21 +667,11 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
   if (request.operation_key === "place" && has_protection) {
     const submitted_quantity = request.orders[0]?.quantity ?? "0";
     const terminal_quantity = parent_evidence?.terminal?.quantity ?? (parent && terminal_order.has(parent.status) ? parent.snapshot_filled_quantity : null);
-    const limit = Finance.min(submitted_quantity, terminal_quantity ?? submitted_quantity);
-    if (checked_parent?.quantity_lower_bound.gt(limit)) {
-      throw new TestnetProtectionQuantityConflict(parent,
-        { parent_limit: limit.toFixed(), parent_quantity: checked_parent.quantity_lower_bound.toFixed() });
-    }
-    const known_child_quantity = child_orders.reduce((total, { checked }) => total.plus(checked?.quantity_lower_bound ?? "0"),
+    const conflict = get_testnet_protection_quantity_conflict(submitted_quantity, terminal_quantity, checked_parent, child_orders,
       get_testnet_execution_quantity(unlinked_child_fills.map(({ fact }) => fact)));
-    if (known_child_quantity.gt(limit)) {
-      throw new TestnetProtectionQuantityConflict(parent, { parent_limit: limit.toFixed(), child_quantity: known_child_quantity.toFixed() });
-    }
-    for (const { identity, order, checked } of child_orders) {
-      if (checked?.quantity_lower_bound.gt(identity.quantity)) {
-        throw new TestnetProtectionQuantityConflict(order,
-          { child_limit: identity.quantity, child_quantity: checked.quantity_lower_bound.toFixed() });
-      }
+    if (conflict) {
+      const order = checked_orders.find(({ identity }) => identity.role === conflict.role)?.order;
+      throw new TestnetProtectionQuantityConflict(order, conflict.quantities);
     }
   }
   for (const { order, checked } of checked_orders) {

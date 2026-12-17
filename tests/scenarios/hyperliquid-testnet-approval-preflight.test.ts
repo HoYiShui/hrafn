@@ -371,6 +371,12 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
       return db.prepare(`SELECT json_array_length(error_json,'$.pending_fills') n FROM jobs WHERE attempt_id=?`)
         .get(z.uuid().parse(attempts()[0]?.id))?.n;
     },
+    delay_placement_reconciliation_for_tests() {
+      using isolated = new DatabaseSync(app.db);
+      const result = isolated.prepare(`UPDATE jobs SET available_at=? WHERE attempt_id=? AND kind='reconcile_order' AND status='queued'`)
+        .run(grant.expires_at_ms, z.uuid().parse(attempts()[0]?.id));
+      assert.equal(result.changes, 1);
+    },
     async reconcile_placement_for_tests() {
       const worker = await connect_database<typeof testnet_reconciliation_operations>(
         new URL("../../src/bootstrap/reconcile-worker.ts", import.meta.url), app.db, {});
@@ -3205,13 +3211,14 @@ for (const remaining of ["1", "0.75"]) {
   });
 }
 
-async function create_activated_cancel_for_tests(t: TestContext, parent_fill_quantity?: string) {
+async function create_activated_cancel_for_tests(t: TestContext, { parent_fill_quantity, remaining = "1" }:
+  { parent_fill_quantity?: string; remaining?: string } = {}) {
   const f = await create_preflight_fixture_for_tests(t, { first_protections: group, parent_fill_quantity });
   const child_oid = oid + 2;
   f.end_parent_for_tests("filled");
   await wait_for_for_tests(() => f.order(child_oid)?.parent_order_id === f.order()?.id && f.order(child_oid)?.status === "open");
   const armed_at = z.int().parse(f.order(child_oid)?.exchange_updated_at);
-  const activation = { status: "open", time_offset: 2, activation_offset: 1 } as const;
+  const activation = { status: "open", time_offset: 2, activation_offset: 1, remaining } as const;
   f.reconcile_trigger_for_tests(child_oid, activation);
   f.activate_before_cancel_for_tests(child_oid, activation);
   await wait_for_for_tests(() => f.order(child_oid)?.exchange_updated_at === armed_at + 2);
@@ -3304,8 +3311,62 @@ test("Testnet keeps expired, rolled back and unsupported activated preflight rea
   assert.equal(f.writes.length, 1);
 });
 
+test("Testnet retains an untyped original fill against activated cancel approval on retry", { timeout: 20_000 }, async t => {
+  const { f, proposal, ref, child_oid, activation } = await create_activated_cancel_for_tests(t);
+  const nonce = f.nonce();
+  assert.match(proposal.text, /已触发.*余量/u);
+  assert.equal(f.order(child_oid)?.filled_quantity, "0");
+  f.delay_placement_reconciliation_for_tests();
+  f.hold_cancel_for_tests();
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.preflights === 1);
+  f.activate_before_cancel_for_tests(child_oid, { original: true, status: "open", remaining: "0.75", time_offset: 3, order_type: null });
+  const conflicting = f.run_cancel_preflight_for_tests(ref, { observed_at: Date.now(), target_oid: child_oid, persist: true });
+  f.activate_before_cancel_for_tests(child_oid, activation);
+  f.release_cancel_for_tests();
+  await wait_for_for_tests(() => f.did_delay(ref) || f.writes.length > 1);
+  assert.deepEqual({ outcome: conflicting?.kind, evidence: f.evidence_count_for_tests("cancel_preflight_status"),
+    reviews: f.review_reasons_for_tests(), status: f.item(ref)?.status, attempts: f.attempts().length, writes: f.writes.length, nonce: f.nonce() },
+  { outcome: "settled", evidence: 1, reviews: ["conflict"], status: "approved", attempts: 1, writes: 1, nonce });
+});
+
+for (const { title, tp_remaining, tp_filled, blocked } of [
+  { title: "holds activated SL registration on a sibling preflight quantity conflict", tp_remaining: "0.2", tp_filled: "0.8", blocked: true },
+  { title: "registers activated SL at the group quantity limit without double-counting cumulative fills", tp_remaining: "0.25", tp_filled: "0.75", blocked: false },
+]) {
+  test(`Testnet ${title}`, { timeout: 20_000 }, async t => {
+    const { f, proposal, ref, child_oid, activation } = await create_activated_cancel_for_tests(t, { remaining: "0.75" });
+    const tp_oid = oid + 1;
+    assert.equal(f.order()?.filled_quantity, "1");
+    assert.equal(f.order(child_oid)?.filled_quantity, "0.25");
+    f.delay_placement_reconciliation_for_tests();
+    const tp = await f.propose(f.cancel_intent(tp_oid));
+    const [tp_ref] = z.tuple([z.uuid()]).parse(tp.approve.args.item_refs);
+    const nonce = f.nonce();
+    f.hold_cancel_for_tests();
+    assert.equal((await f.approve(proposal)).state, "approved");
+    await wait_for_for_tests(() => f.preflights === 1);
+    assert.equal((await f.approve(tp)).state, "approved");
+    f.activate_before_cancel_for_tests(tp_oid, { ...activation, time_offset: 3, remaining: tp_remaining });
+    assert.equal(f.run_cancel_preflight_for_tests(tp_ref, { observed_at: Date.now(), target_oid: tp_oid, persist: true })?.kind, "settled");
+    assert.equal(f.cancel_evidence_for_tests(tp_ref)?.filled_quantity, tp_filled);
+    assert.equal(f.order(tp_oid)?.filled_quantity, "0");
+    assert.deepEqual(f.review_reasons_for_tests(), []);
+    f.activate_before_cancel_for_tests(child_oid, activation);
+    f.release_cancel_for_tests();
+    await wait_for_for_tests(() => f.did_delay(ref) || f.writes.length > 1);
+    if (blocked) {
+      assert.deepEqual({ status: f.item(ref)?.status, attempts: f.attempts().length, writes: f.writes.length, nonce: f.nonce() },
+        { status: "approved", attempts: 1, writes: 1, nonce });
+    } else {
+      assert.deepEqual(f.writes.slice(1), [{ type: "cancel", cancels: [{ a: 0, o: child_oid }] }]);
+      assert.deepEqual(f.attempts().map(row => row.operation_key), ["place", "cancel"]);
+    }
+  });
+}
+
 test("Testnet holds activated cancel when an unresolved fill contradicts the approved remainder", { timeout: 20_000 }, async t => {
-  const { f, proposal, ref, child_oid } = await create_activated_cancel_for_tests(t, "0");
+  const { f, proposal, ref, child_oid } = await create_activated_cancel_for_tests(t, { parent_fill_quantity: "0" });
   const nonce = f.nonce();
   f.hold_cancel_for_tests();
   assert.equal((await f.approve(proposal)).state, "approved");

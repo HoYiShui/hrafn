@@ -270,10 +270,10 @@ export function get_testnet_execution_quantity(fills: readonly Pick<TestnetExecu
   return fills.reduce((quantity, fill) => quantity.plus(fill.quantity), new Finance(0));
 }
 
-type FillTarget = { order_ref: string; oid: string; identity: TestnetOrderIdentity };
+type FillTarget = { order_ref?: string | undefined; oid: string; identity: TestnetOrderIdentity };
 
 export function get_testnet_order_executions(db: DatabaseSync, account_ref: string,
-  { order_ref, oid, identity }: { order_ref?: string; oid: string; identity: TestnetOrderIdentity }, evidence: readonly FillEvidence[]) {
+  { order_ref, oid, identity }: FillTarget, evidence: readonly FillEvidence[]) {
   const by_id = new Map<string, FillFact>();
   const new_fills: FillEvidence[] = [];
   for (const entry of evidence) {
@@ -348,4 +348,24 @@ export function get_testnet_fill_history_bounds(oid: string, snapshots: readonly
   const quantity_lower_bound = Finance.max(lower_bound.plus(execution_quantity.minus(through_snapshot)), persisted_quantity ?? "0");
   return { first_gap_at, first_positive_snapshot_at, quantity_lower_bound, snapshot_conflict,
     first_execution_at: fills[0]?.executed_at ?? Infinity, last_execution_at: fills.at(-1)?.executed_at ?? -Infinity };
+}
+
+type QuantityBound = Pick<ReturnType<typeof get_testnet_fill_history_bounds>, "quantity_lower_bound">;
+
+export function get_testnet_protection_quantity_conflict(submitted_quantity: string, terminal_quantity: string | null,
+  parent: QuantityBound | undefined, children: readonly { identity: TestnetOrderIdentity; checked: QuantityBound | undefined }[],
+  unlinked_child_quantity = new Finance(0)) {
+  const limit = Finance.min(submitted_quantity, terminal_quantity ?? submitted_quantity);
+  if (parent?.quantity_lower_bound.gt(limit)) {
+    return { role: "parent" as const, quantities: { parent_limit: limit.toFixed(), parent_quantity: parent.quantity_lower_bound.toFixed() } };
+  }
+  const child_quantity = children.reduce((total, { checked }) => total.plus(checked?.quantity_lower_bound ?? "0"), unlinked_child_quantity);
+  if (child_quantity.gt(limit)) {
+    return { role: "parent" as const, quantities: { parent_limit: limit.toFixed(), child_quantity: child_quantity.toFixed() } };
+  }
+  for (const { identity, checked } of children) {
+    if (checked?.quantity_lower_bound.gt(identity.quantity)) {
+      return { role: identity.role, quantities: { child_limit: identity.quantity, child_quantity: checked.quantity_lower_bound.toFixed() } };
+    }
+  }
 }
