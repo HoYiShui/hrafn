@@ -29,7 +29,7 @@ General 和 [Session 对话](../../docs/SESSION_CONVERSATION.md)都需要 core �
 
 两个角色共享 `HRAFN_DB_PATH`、`TOOL_RUNTIME_PORT` 和 `TOOL_RUNTIME_TOKEN`。core 单独运行时可同时省略后两项以禁用工具服务。工具端口与令牌须和外部 API 分开。只有 core 接收 API 与 Telegram 配置。
 
-agent 始终需要 `LLM_MODEL`。默认沿用 `ANTHROPIC_API_KEY`，可用 `ANTHROPIC_BASE_URL` 指定兼容 Anthropic Messages 的服务，省略时沿用 SDK 默认地址。接入 Magpie 时，`ANTHROPIC_API_KEY` 填非敏感客户端标识。直连需要 `max_tokens` 的服务时，将 `ANTHROPIC_MAX_TOKENS` 设为正整数。该项可省略，无默认值。`LLM_TIMEOUT_MS` 默认 30000，范围为 1 至 300000 毫秒。离线测试须指向本机回放服务，见 [General 联调](../../README.md#联调-general-对话)。
+从启动环境选择模型时，agent 需要 `LLM_MODEL`。旧配置使用 `ANTHROPIC_API_KEY`，可用 `ANTHROPIC_BASE_URL` 指定兼容 Anthropic Messages 的服务，省略时沿用 SDK 默认地址。接入 Magpie 时，`ANTHROPIC_API_KEY` 填非敏感客户端标识。直连需要 `max_tokens` 的服务时，将 `ANTHROPIC_MAX_TOKENS` 设为正整数。该项可省略，无默认值。`LLM_TIMEOUT_MS` 默认 30000，范围为 1 至 300000 毫秒。离线测试须指向本机回放服务，见 [General 联调](../../README.md#联调-general-对话)。
 
 `build_role_env` 按角色筛选环境变量。core 接收已选择的只读交易所配置。agent 接收自身运行和模型配置。角色进程还接收显式设置的 `TMPDIR` 和 `TSX_DISABLE_CACHE`。角色启动时省略 `NODE_OPTIONS` 和 `NODE_V8_COVERAGE`。选用凭据引用时，父进程校验配置形状，agent 子进程在打开业务库和报告 `agent_ready` 前检查登记记录。[只读账户和行情配置](../../docs/READ_ONLY_FACTS.md#在本机授权和撤销)
 
@@ -48,6 +48,22 @@ agent 始终需要 `LLM_MODEL`。默认沿用 `ANTHROPIC_API_KEY`，可用 `ANTH
 3. 为 agent 设置 `HRAFN_MODEL_CREDENTIAL_REF` 及 `HRAFN_AGENT_SECRET_DIR`，移除 `ANTHROPIC_API_KEY`、`ANTHROPIC_BASE_URL` 和 `ANTHROPIC_AUTH_TOKEN`。使用原启动命令。引用模式使用登记的服务地址，混合来源会在启动时被拒绝。
 4. 运行 `mise exec -- pnpm --silent agent:credential get <credential_ref>` 查询元数据，或用 `revoke <credential_ref>` 撤销。撤销移除本地记录，可重复执行。撤销后的查询失败。已交给网络的请求和已产生的回复仍可能完成，下一次派发会重查。没有旧环境回退，模型步骤按既有不可用路径结束。
 
-Secret Store 在本机文件系统中以文件权限保护明文。将该目录和输入管道的访问限制在 agent 服务与受权运维账号，排除在普通数据库备份之外。默认 systemd 示例使用同一 UID；如需 OS 层角色隔离，部署时用独立的文件系统视图或服务身份，使 core、reconciler 和普通 CLI 无法访问该目录。root 和能读取 agent 内存或文件的同 UID 进程处于同一信任边界。普通 CLI、HTTP、ToolRuntime 和 Telegram 没有凭据管理入口。业务 SQLite、AgentRun 和请求正文不携带密钥或引用。
+Secret Store 在本机文件系统中以文件权限保护明文。将该目录和输入管道的访问限制在 agent 服务与受权运维账号，排除在普通数据库备份之外。默认 systemd 示例使用同一 UID；如需 OS 层角色隔离，部署时用独立的文件系统视图或服务身份，使 core、reconciler 和普通 CLI 无法访问该目录。root 和能读取 agent 内存或文件的同 UID 进程处于同一信任边界。普通 CLI、HTTP、ToolRuntime 和 Telegram 没有凭据登记或撤销入口。模型请求正文和 Trace 不携带凭据引用。SQLite 中的模型配置与 Run 绑定只记录非敏感元数据和已登记引用。
 
-从旧环境迁移时，先登记原服务的密钥，再替换 agent 启动配置并重启 agent。轮换时登记新引用、撤销旧引用并在部署中替换引用。撤销只影响本地使用，供应商密钥的销毁或禁用需在供应商处完成。恢复业务库时保持当前凭据授权，勿恢复已撤销的凭据文件。当前选择对整个 agent 部署生效，旧 Run 恢复也使用该部署的连接。更换服务地址前先处理在途和待恢复的 Run。C1 后续配置迁移可持久化非敏感引用，按 Run 固定服务和配置版本由 C4 接续。
+从旧明文环境迁移时，先按上述步骤在部署端登记原服务凭据，再替换 agent 启动配置并重启 agent。撤销只影响本地使用，供应商密钥的销毁或禁用需在供应商处完成。恢复业务库时保持当前凭据授权，勿恢复已撤销的凭据文件。
+
+## 首次导入 Messages 模型
+
+1. 为 core 和 agent 设置相同的 `HRAFN_AGENT_CONFIG_PORT`，选择独立于 API 和 ToolRuntime 的本机端口。两角色继续共用数据库路径和 ToolRuntime 令牌。该端口由 agent 监听，只提供凭据元数据和就绪状态查询。管理命令使用 core 的 `CONFIG_AUTH_TOKEN`。
+2. 运行 `mise exec -- pnpm --silent hrafn config import --dry-run`。预览显示全局 Messages 模型的来源、模型、地址、超时、凭据引用和待确认范围。Token 预算由 `max_tokens` 显示。预览不提交配置或调用模型。看到 `CONVERT_PLAINTEXT_ON_AGENT` 时，先在部署端完成上一节的凭据转换。
+3. 使用同一次预览返回的 `expected_version` 和 `preview_id` 确认。确认后，新 Run 可向该目标发送自身已获授权的对话上下文。命令输出提交版本。断线重试使用同一个请求 ID 和参数。配置或预览已过期时重新查询。
+
+```sh
+mise exec -- pnpm --silent hrafn config import --confirm --expected-version <version> --preview-id <preview-id> --request-id <id>
+mise exec -- pnpm --silent hrafn config status model
+mise exec -- pnpm --silent hrafn config disable model --confirm --expected-version <version> --request-id <id>
+```
+
+导入后，agent 可保留秘密目录和运行配置，移除启动模型、地址、引用和调用参数后重启。新 Run 从 SQLite 使用导入版本。已经固定登记引用的 Run 继续使用自身记录的地址、模型和调用参数，重启恢复时仍使用这份绑定。切换后，尚无可信引用绑定的旧 Run 无法继续模型派发。停用与原生 `fetch` 的交接由同一把 SQLite 写锁排序。停用提交后，后续派发均被阻断，包括旧 Run。agent 在模型调用时限内重试锁竞争，交接后立即释放锁。已交给网络的请求仍可能完成。凭据撤销会阻断使用该引用的后续派发。
+
+这一步覆盖单个全局模型的首次导入和停用。供应商新增与轮换、Session 模型覆盖、交易和频道配置属于后续工作。

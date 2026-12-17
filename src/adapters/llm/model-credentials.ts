@@ -127,8 +127,9 @@ export function open_agent_secret_store(directory: string) {
       } finally { closeSync(fd); }
       return { credential_ref, ...metadata };
     },
-    get_credential_metadata(ref: string) {
-      const { credential_ref, purpose, base_url } = read_credential(ref);
+    get_credential_metadata(ref: string, model?: string) {
+      const { credential_ref, purpose, base_url, api_key } = read_credential(ref);
+      if (model?.includes(api_key)) throw new Error("Invalid model identifier");
       return { credential_ref, purpose, base_url };
     },
     revoke_credential(ref: string) {

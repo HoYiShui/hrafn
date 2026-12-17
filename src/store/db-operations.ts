@@ -7,6 +7,7 @@ import { ingress_operations } from "../runtime/ingress.js";
 import { run_operations } from "../runtime/run_lifecycle.js";
 import { general_operations } from "../tool_runtime/general.js";
 import { get_database_info } from "./db-connection.js";
+import { model_config_operations } from "./model-config.js";
 import { define_operation, type DbOperations } from "./db-operation.js";
 
 export { define_operation, type DbOperation, type DbOperations } from "./db-operation.js";
@@ -15,6 +16,7 @@ export const database_operations = {
   get_database_info: define_operation("read", z.undefined(), get_database_info),
   ...ingress_operations,
   ...run_operations,
+  ...model_config_operations,
   ...step_operations,
   ...general_operations,
   ...client_scope_operations,

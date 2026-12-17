@@ -30,6 +30,7 @@ const shared_config = {
   TOOL_RUNTIME_PORT: api_port.optional(),
   TOOL_RUNTIME_TOKEN: api_token.optional(),
 };
+const agent_config_port = { HRAFN_AGENT_CONFIG_PORT: api_port.optional() };
 const telegram_replay_url = z.string().regex(/^http:\/\/127\.0\.0\.1:[0-9]+$/)
   .refine((url) => api_port.safeParse(url.slice(url.lastIndexOf(":") + 1)).success);
 const id_list = z.string().transform((value) => value.split(",").map((id) => id.trim()));
@@ -71,6 +72,7 @@ const schemas = {
   core: z.object({
     kind: z.literal("core"),
     ...shared_config,
+    ...agent_config_port,
     ...simulator_send_fields,
     ...testnet_execution_fields,
     API_HOST: z.literal(loopback).default(loopback),
@@ -92,6 +94,12 @@ const schemas = {
     BACKPACK_API_SECRET: nonblank.optional(),
   }).superRefine((config, ctx) => {
     require_config_group(config, ["TOOL_RUNTIME_PORT", "TOOL_RUNTIME_TOKEN"], ctx);
+    if (config.HRAFN_AGENT_CONFIG_PORT !== undefined) {
+      require_config_group(config, ["HRAFN_AGENT_CONFIG_PORT", "TOOL_RUNTIME_PORT", "TOOL_RUNTIME_TOKEN"], ctx);
+      if (config.HRAFN_AGENT_CONFIG_PORT === config.TOOL_RUNTIME_PORT || config.HRAFN_AGENT_CONFIG_PORT === config.API_PORT) {
+        ctx.addIssue({ code: "custom", path: ["HRAFN_AGENT_CONFIG_PORT"], message: "separate listener required" });
+      }
+    }
     require_config_group(config, ["HRAFN_SIM_SEND_PORT", "HRAFN_SIM_SEND_TOKEN"], ctx);
     if (config.HRAFN_HL_TESTNET_EXECUTE === "true") {
       require_config_group(config, ["HRAFN_HL_TESTNET_EXECUTE", "HRAFN_HL_TESTNET_SIGNING_KEY", "HRAFN_HL_TESTNET_GRANT"], ctx);
@@ -144,11 +152,21 @@ const schemas = {
     HRAFN_MODEL_CREDENTIAL_REF: model_credential_ref.optional(),
     HRAFN_AGENT_SECRET_DIR: agent_secret_directory.optional(),
     ANTHROPIC_MAX_TOKENS: z.string().regex(/^[0-9]+$/).transform(Number).pipe(z.int().positive()).optional(),
-    LLM_MODEL: nonblank,
+    LLM_MODEL: nonblank.optional(),
     LLM_TIMEOUT_MS: z.string().regex(/^[0-9]+$/).transform(Number).pipe(z.int().positive().max(300000)).optional(),
     ...shared_config,
+    ...agent_config_port,
   }).superRefine((config, ctx) => {
-    require_config_group(config, ["HRAFN_MODEL_CREDENTIAL_REF", "HRAFN_AGENT_SECRET_DIR"], ctx);
+    const { HRAFN_AGENT_SECRET_DIR, HRAFN_MODEL_CREDENTIAL_REF, LLM_MODEL, HRAFN_AGENT_CONFIG_PORT } = config;
+    if (HRAFN_AGENT_CONFIG_PORT === config.TOOL_RUNTIME_PORT && HRAFN_AGENT_CONFIG_PORT !== undefined) {
+      ctx.addIssue({ code: "custom", path: ["HRAFN_AGENT_CONFIG_PORT"], message: "separate listener required" });
+    }
+    if (HRAFN_MODEL_CREDENTIAL_REF || LLM_MODEL || !HRAFN_AGENT_SECRET_DIR) {
+      require_config_group(config, ["HRAFN_MODEL_CREDENTIAL_REF", "HRAFN_AGENT_SECRET_DIR"], ctx);
+      if (!LLM_MODEL) ctx.addIssue({ code: "custom", path: ["LLM_MODEL"], message: "missing configuration" });
+    } else if (config.ANTHROPIC_API_KEY || config.ANTHROPIC_BASE_URL || config.LLM_TIMEOUT_MS || config.ANTHROPIC_MAX_TOKENS) {
+      ctx.addIssue({ code: "custom", path: ["LLM_MODEL"], message: "mixed model sources" });
+    }
     if (config.HRAFN_MODEL_CREDENTIAL_REF && (config.ANTHROPIC_API_KEY || config.ANTHROPIC_BASE_URL)) {
       ctx.addIssue({ code: "custom", path: ["HRAFN_MODEL_CREDENTIAL_REF"], message: "mixed model credential sources" });
     }
@@ -192,7 +210,7 @@ export type RoleConfig = Readonly<ReturnType<typeof build_core_config>
   | z.output<typeof schemas.agent> | z.output<typeof schemas.reconciler>>;
 
 const core_process = z.object(schemas.core.shape).pick({
-  HRAFN_DB_PATH: true, TOOL_RUNTIME_PORT: true, TOOL_RUNTIME_TOKEN: true,
+  HRAFN_DB_PATH: true, TOOL_RUNTIME_PORT: true, TOOL_RUNTIME_TOKEN: true, HRAFN_AGENT_CONFIG_PORT: true,
   API_HOST: true, API_PORT: true, API_AUTH_TOKEN: true, CONFIG_AUTH_TOKEN: true, DISPLAY_TZ: true,
   TELEGRAM_BOT_TOKEN: true, TELEGRAM_API_BASE_URL: true, TELEGRAM_ALLOWED_USER_IDS: true, TELEGRAM_ALLOWED_CHAT_IDS: true,
   TELEGRAM_HEALTH_CHAT_ID: true, TELEGRAM_HEALTH_TOPIC_ID: true, TELEGRAM_PINNED_STATUS: true });
@@ -225,7 +243,7 @@ export function build_role_env(role: Role, source: Readonly<NodeJS.ProcessEnv>):
 export function parse_role_config(role: Role, source: Readonly<NodeJS.ProcessEnv>): Result<RoleConfig, ParseError> {
   const env = role === "reconciler" ? build_role_env(role, source) : select_config(source, schemas[role].shape);
   if (role === "agent") {
-    if (env.HRAFN_MODEL_CREDENTIAL_REF === undefined && env.ANTHROPIC_API_KEY === undefined) {
+    if (env.HRAFN_MODEL_CREDENTIAL_REF === undefined && env.HRAFN_AGENT_SECRET_DIR === undefined && env.ANTHROPIC_API_KEY === undefined) {
       return { kind: "error", error: { path: ["ANTHROPIC_API_KEY"], reason: "missing configuration" } };
     }
     if (env.HRAFN_MODEL_CREDENTIAL_REF !== undefined && source.ANTHROPIC_AUTH_TOKEN) {

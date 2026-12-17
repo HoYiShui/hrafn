@@ -1,9 +1,12 @@
+import { setTimeout } from "node:timers/promises";
 import Anthropic from "@anthropic-ai/sdk";
 import type { Message, MessageCreateParamsNonStreaming } from "@anthropic-ai/sdk/resources/messages";
 import { z } from "zod";
 import { general_assistant_content, parse_general_reply, TruncatedMessageError } from "../../contracts/general.js";
 import { parse_session_reply, session_assistant_content } from "../../contracts/conversation.js";
 import type { RoleConfig } from "../../bootstrap/config.js";
+import type { ModelSelection } from "../../contracts/model-config.js";
+import { is_database_busy } from "../../store/db-protocol.js";
 import { open_agent_secret_store } from "./model-credentials.js";
 
 const user_content = z.union([z.string(), z.array(z.discriminatedUnion("type", [
@@ -24,12 +27,12 @@ const request = z.strictObject({ model: z.string(), max_tokens: z.int().positive
 type AgentConfig = Extract<RoleConfig, { kind: "agent" }>;
 const messages_path = "/v1/messages";
 
-function get_messages_credential(config: AgentConfig) {
-  const ref = config.HRAFN_MODEL_CREDENTIAL_REF;
+function get_messages_credential(config: AgentConfig, selection?: ModelSelection) {
+  const ref = selection?.credential_ref ?? config.HRAFN_MODEL_CREDENTIAL_REF;
   if (ref === undefined) return undefined;
   if (config.HRAFN_AGENT_SECRET_DIR === undefined) throw new Error("Missing Agent Secret Store directory");
   const store = open_agent_secret_store(config.HRAFN_AGENT_SECRET_DIR);
-  const { base_url } = store.get_credential_metadata(ref);
+  const base_url = selection?.base_url ?? store.get_credential_metadata(ref).base_url;
   const target = base_url.replace(/\/$/, "") + messages_path;
   return { base_url, target, dispatch: (send: (key: string) => Promise<Response>) => store.dispatch_messages(ref, base_url, send) };
 }
@@ -44,41 +47,65 @@ function reject_credential_echo(response_json: string, key: string): void {
   }
 }
 
-export function create_messages_client(config: AgentConfig) {
-  const timeout = config.LLM_TIMEOUT_MS ?? 30000;
-  const credential = get_messages_credential(config);
+export type ModelDispatch = (handoff: () => Promise<Response>) => Promise<Response> | undefined;
+
+export function create_messages_client(config: AgentConfig, selection?: ModelSelection) {
+  const timeout = selection?.timeout_ms ?? config.LLM_TIMEOUT_MS ?? 30000;
+  const credential = get_messages_credential(config, selection);
   const auth = credential
     ? { apiKey: null, authToken: null, baseURL: credential.base_url, defaultHeaders: { "x-api-key": null } }
     : { apiKey: config.ANTHROPIC_API_KEY, baseURL: config.ANTHROPIC_BASE_URL };
   const client = new Anthropic({ ...auth, maxRetries: 0, timeout, logLevel: "off", fetchOptions: { redirect: "error" } });
-  return async function request_model(request_json: string, shutdown: AbortSignal, can_dispatch: () => boolean, scope: "general" | "session") {
+  return async function request_model(request_json: string, shutdown: AbortSignal, can_dispatch: () => boolean,
+    scope: "general" | "session", dispatch_model?: ModelDispatch) {
+    const deadline = performance.now() + timeout;
     const signal = AbortSignal.any([shutdown, AbortSignal.timeout(timeout)]);
     let dispatched = false;
     let credential_unavailable = false;
     let sent_key: string | undefined;
-    const authorized = client.withOptions({ fetch(url, options) {
-      function dispatch(request_options = options) {
-        if (!can_dispatch()) throw new Error("Model access expired");
-        dispatched = true;
-        return fetch(url, request_options);
-      }
-      if (!credential) return dispatch();
-
-      let credential_resolved = false;
-      try {
-        if (String(url) !== credential.target) throw new Error("Model request target mismatch");
-        return credential.dispatch(key => {
-          credential_resolved = true;
-          const headers = new Headers(options?.headers);
-          headers.set("x-api-key", key);
+    const authorized = client.withOptions({ async fetch(url, options) {
+      function dispatch(request_options = options, key = config.ANTHROPIC_API_KEY) {
+        function handoff() {
+          if (!can_dispatch()) throw new Error("Model access expired");
           signal.throwIfAborted();
+          // A synchronous credential lock wait can outlast the timer callback.
+          if (performance.now() >= deadline) throw new Error("Model dispatch timed out");
           sent_key = key;
-          return dispatch({ ...options, headers });
-        });
-      } catch (error) {
-        if (credential_resolved) throw error;
+          dispatched = true;
+          return fetch(url, request_options);
+        }
+        const response = dispatch_model ? dispatch_model(handoff) : handoff();
+        if (response) return response;
         credential_unavailable = true;
-        throw new Error("Model credential unavailable");
+        throw new Error("Model config unavailable");
+      }
+
+      function dispatch_with_credential() {
+        if (!credential) return dispatch();
+        let credential_resolved = false;
+        try {
+          if (String(url) !== credential.target) throw new Error("Model request target mismatch");
+          return credential.dispatch(key => {
+            credential_resolved = true;
+            const headers = new Headers(options?.headers);
+            headers.set("x-api-key", key);
+            return dispatch({ ...options, headers }, key);
+          });
+        } catch (error) {
+          if (credential_resolved || is_database_busy(error)) throw error;
+          credential_unavailable = true;
+          throw new Error("Model credential unavailable");
+        }
+      }
+
+      for (let delay_ms = 10; ; delay_ms = Math.min(delay_ms * 2, 100)) {
+        signal.throwIfAborted();
+        try {
+          return dispatch_with_credential();
+        } catch (error) {
+          if (dispatched || !is_database_busy(error)) throw error;
+        }
+        await setTimeout(delay_ms, undefined, { signal });
       }
     } });
     try {

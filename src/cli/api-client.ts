@@ -4,6 +4,8 @@ import { api_port, api_token, loopback, max_body_bytes, request_id, scope_select
 import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { read_grant_confirmation, read_grant_view } from "../contracts/account-read.js";
 import { session_facts } from "../contracts/facts.js";
+import { model_config_receipt, model_config_status, model_disable_change, model_disable_path,
+  model_import_change, model_import_path, model_import_preview, model_status_path } from "../contracts/model-config.js";
 import { config_status, config_status_path, preference_change, preference_path, preference_receipt,
   preference_scope, preference_state } from "../contracts/preferences.js";
 import { execution_notifications, max_api_response_bytes, session_history_cursor, session_history_limit,
@@ -22,10 +24,10 @@ export const api_usage = {
   "account-read": "account-read <account_ref> [(grant|revoke) --revision <n> --confirm]",
   "health-pin": "health-pin --request-id <id> --revision <n> --enabled <true|false> [--chat-id=<id> [--topic-id <id>]]",
   preferences: "preferences <global|session:id> [(set <language|timezone> <value> | clear <language|timezone>)\n      --expected-version <n> --request-id <id> --confirm]",
-  config: "config status <global|session:id>",
+  config: "config status <global|session:id|model>\n  pnpm --silent hrafn config import --dry-run\n  pnpm --silent hrafn config import --confirm --expected-version <n> --preview-id <id> --request-id <id>\n  pnpm --silent hrafn config disable model --confirm --expected-version <n> --request-id <id>",
 } satisfies Record<ApiCommand, string>;
 
-export const api_help = `The client uses API_AUTH_TOKEN for ordinary commands and CONFIG_AUTH_TOKEN for preferences and config status.
+export const api_help = `The client uses API_AUTH_TOKEN for ordinary commands and CONFIG_AUTH_TOKEN for preferences and config management.
 It connects to 127.0.0.1 using API_PORT (default 8000). Reuse --request-id after disconnect or timeout.
 Success prints JSON on stdout. Errors print a JSON code on stderr.
 Exit codes: 2 invalid arguments, 7 missing or invalid client config, 8 unauthorized,
@@ -58,6 +60,7 @@ export const api_errors = {
   not_found: { code: "NOT_FOUND", exit: 9 },
   conflict: { code: "IDEMPOTENCY_CONFLICT", exit: 10 },
   revision_conflict: { code: "REVISION_CONFLICT", exit: 10 },
+  preview_conflict: { code: "PREVIEW_CONFLICT", exit: 10 },
   session_archived: { code: "SESSION_ARCHIVED", exit: 10 },
   account_identity_conflict: { code: "ACCOUNT_IDENTITY_CONFLICT", exit: 10 },
   api_unavailable: { code: "API_UNAVAILABLE", exit: 11 },
@@ -102,14 +105,38 @@ function parse_preference_options(args: string[]) {
   if (change.success) return { ...options, mutation: { id: id.data, body: JSON.stringify(change.data) } };
 }
 
-function parse_client_options(command: ApiCommand, args: string[]) {
-  if (command === "preferences") return parse_preference_options(args);
-  if (command === "config") {
-    if (args.length !== 2 || args[0] !== "status") return;
-    const target = parse_preference_target(args[1], config_status_path);
-    if (target) return { kind: command, ...target };
+function parse_config_options(args: string[]) {
+  const [action, target] = args;
+  if (action === "status" && args.length === 2) {
+    if (target === "model") return { kind: "model-config" as const, path: model_status_path, schema: model_config_status };
+    const scope = parse_preference_target(target, config_status_path);
+    if (scope) return { kind: "config" as const, ...scope };
     return;
   }
+  if (action === "import" && target === "--dry-run" && args.length === 2) {
+    return { kind: "model-config" as const, path: model_import_path, schema: model_import_preview };
+  }
+  if (action !== "import" && (action !== "disable" || target !== "model")) return;
+  const { values } = parseArgs({ args: args.slice(action === "import" ? 1 : 2), options: {
+    "request-id": { type: "string", multiple: true },
+    "expected-version": { type: "string", multiple: true },
+    "preview-id": { type: "string", multiple: true },
+    confirm: { type: "boolean", multiple: true },
+  } });
+  if (Object.values(values).some(entries => entries.length !== 1)) return;
+  const id = request_id.safeParse(values["request-id"]?.[0]);
+  const version = revision_arg.safeParse(values["expected-version"]?.[0]);
+  if (!id.success || !version.success || (action === "disable" && values["preview-id"])) return;
+  const change = { expected_version: version.data, confirmed: values.confirm?.[0] };
+  const parsed = action === "import" ? model_import_change.safeParse({ ...change, preview_id: values["preview-id"]?.[0] })
+    : model_disable_change.safeParse(change);
+  if (parsed.success) return { kind: "model-config" as const, path: action === "import" ? model_import_path : model_disable_path,
+    schema: model_config_receipt.extend({ action: z.literal(action) }), body: JSON.stringify(parsed.data), id: id.data };
+}
+
+function parse_client_options(command: ApiCommand, args: string[]) {
+  if (command === "preferences") return parse_preference_options(args);
+  if (command === "config") return parse_config_options(args);
   if (command === "session") {
     const [ref, flag, value, cursor_flag, cursor] = args;
     if (ref !== "new" && !z.uuid().safeParse(ref).success) return;
@@ -215,7 +242,7 @@ export async function run_api_command(command: ApiCommand, args: string[], write
     return write_error("invalid_arguments");
   }
   if (!options) return write_error("invalid_arguments");
-  const management = options.kind === "preferences" || options.kind === "config";
+  const management = options.kind === "preferences" || options.kind === "config" || options.kind === "model-config";
   const token = api_token.safeParse(management ? process.env.CONFIG_AUTH_TOKEN : process.env.API_AUTH_TOKEN);
   const port = api_port.safeParse(process.env.API_PORT ?? "8000");
   if (!token.success || !port.success) return write_error("api_config");
@@ -244,8 +271,9 @@ export async function run_api_command(command: ApiCommand, args: string[], write
   } else if (options.kind === "health-pin") {
     url.pathname = "/v1/health/pin";
     body = options.body;
-  } else if (options.kind === "config") {
+  } else if (options.kind === "config" || options.kind === "model-config") {
     url.pathname = options.path;
+    if ("body" in options) body = options.body;
   } else if (options.kind === "preferences") {
     url.pathname = options.path;
     body = options.mutation?.body;
@@ -270,11 +298,12 @@ export async function run_api_command(command: ApiCommand, args: string[], write
       signal: AbortSignal.timeout(4500), redirect: "error",
     });
     if (response.status === 409) {
-      const schema = z.object({ error: z.object({ code: z.enum(["REVISION_CONFLICT", "ACCOUNT_IDENTITY_CONFLICT", "SESSION_ARCHIVED"]) }) });
+      const schema = z.object({ error: z.object({ code: z.enum(["REVISION_CONFLICT", "PREVIEW_CONFLICT", "ACCOUNT_IDENTITY_CONFLICT", "SESSION_ARCHIVED"]) }) });
       const parsed = schema.safeParse(await read_response(response));
       if (!parsed.success) return write_error("conflict");
       switch (parsed.data.error.code) {
         case "REVISION_CONFLICT": return write_error("revision_conflict");
+        case "PREVIEW_CONFLICT": return write_error("preview_conflict");
         case "ACCOUNT_IDENTITY_CONFLICT": return write_error("account_identity_conflict");
         case "SESSION_ARCHIVED": return write_error("session_archived");
       }
@@ -303,6 +332,7 @@ export async function run_api_command(command: ApiCommand, args: string[], write
         : session_history_page.extend({ session_ref: z.literal(options.ref) }))
       : options.kind === "facts" ? session_facts.extend({ schema_version: z.literal(1), session_ref: z.literal(options.id) })
       : options.kind === "account-read" ? read_grant_view.extend({ schema_version: z.literal(1), account_ref: z.literal(options.id) })
+      : options.kind === "model-config" ? options.schema.extend({ schema_version: z.literal(1) })
       : options.kind === "preferences" || options.kind === "config" ? z.discriminatedUnion("kind", [
         preference_receipt.extend({ schema_version: z.literal(1) }), preference_state.extend({ schema_version: z.literal(1) }),
         config_status.extend({ schema_version: z.literal(1) }),
