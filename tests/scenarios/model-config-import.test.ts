@@ -4,14 +4,16 @@ import { once } from "node:events";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { dirname, join } from "node:path";
+import { backup, DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { create_agent_model_probe } from "../../src/adapters/http/model-config.js";
+import { reject_http, start_http, type ApiRequest, type ApiResponse } from "../../src/adapters/http/server.js";
 import { open_agent_secret_store } from "../../src/adapters/llm/model-credentials.js";
+import { open_database } from "../../src/store/db.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 
-async function serve_messages_for_tests(t: TestContext, name: string, hold_first = false) {
-  const key = randomUUID();
+async function serve_messages_for_tests(t: TestContext, name: string, hold_first = false, key: string = randomUUID()) {
   const calls: { path: string | undefined; auth: string | string[] | undefined; body: string }[] = [];
   let held_response: ServerResponse | undefined;
   function reply(response: ServerResponse) {
@@ -199,9 +201,124 @@ test("imports registered Agent startup configuration and keeps recovered Runs on
   }
 });
 
+test("a restored pre-import database preserves pending work and rejects rebinding a started Run", { timeout: 25000 }, async t => {
+  const core = await create_core_fixture_for_tests(t);
+  const target = await serve_messages_for_tests(t, "restored-model");
+  const directory = mkdtempSync(join(realpathSync(tmpdir()), "hrafn-model-restore-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const { credential_ref } = open_agent_secret_store(directory).register_credential({
+    purpose: "messages", base_url: target.base_url, api_key: target.key,
+  });
+  const original = await core.start();
+  const response = await core.api("/v1/messages", { method: "POST", id: "before-import", body: { text: "Pending work" } });
+  assert.equal(response.status, 201);
+  const { event_ref } = await response.json() as { event_ref: string };
+  const restored_path = join(dirname(core.db), "restored.sqlite");
+  {
+    using source = new DatabaseSync(core.db, { readOnly: true });
+    await backup(source, restored_path);
+  }
+  original.child.kill("SIGTERM");
+  assert.equal((await original.finished).status, 0);
+
+  const shared = { HRAFN_DB_PATH: restored_path, TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()),
+    TOOL_RUNTIME_TOKEN: randomUUID(), HRAFN_AGENT_SECRET_DIR: directory };
+  await core.start(shared);
+  const db = await open_database(restored_path);
+  t.after(() => db.close());
+  using sql = new DatabaseSync(restored_path, { readOnly: true, timeout: 1000 });
+  const ready = await db.execute("scan_ready_scopes", undefined);
+  assert.equal(ready.length, 1);
+  const request = { scope_ref: ready[0]!, lease_owner: randomUUID(), lease_ms: 1000 };
+  const pending = sql.prepare(`SELECT e.semantic_status, e.run_id, j.status AS job_status
+    FROM inbox_events e JOIN jobs j ON j.scope_id=e.scope_id AND j.kind='session_driver' WHERE e.id=?`);
+  assert.equal(await db.execute("claim_model_scope_work", { ...request, startup: { kind: "unavailable" } }), null);
+  assert.deepEqual({ ...pending.get(event_ref) }, { semantic_status: "pending", run_id: null, job_status: "queued" });
+  assert.equal(sql.prepare("SELECT count(*) AS count FROM agent_runs").get()?.count, 0);
+
+  const legacy_claim = await db.execute("claim_scope_work", request);
+  assert.ok(legacy_claim);
+  assert.equal(sql.prepare("SELECT count(*) AS count FROM run_model_bindings").get()?.count, 0);
+  const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...shared,
+    HRAFN_MODEL_CREDENTIAL_REF: credential_ref, LLM_MODEL: target.name, LLM_TIMEOUT_MS: "1500" });
+  t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
+  await wait_for_for_tests(() => sql.prepare("SELECT status FROM agent_runs WHERE id=?").get(legacy_claim.run_ref)?.status === "failed");
+  const binding = sql.prepare("SELECT binding_json FROM run_model_bindings WHERE run_id=?").get(legacy_claim.run_ref);
+  assert.deepEqual(JSON.parse(String(binding?.binding_json)), { kind: "unavailable" });
+  assert.equal(target.calls.length, 0);
+  assert.equal(sql.prepare("SELECT count(*) AS count FROM model_config_changes").get()?.count, 0);
+});
+
+test("import checks the current database and returns a concurrent confirmation receipt after a failed probe", { timeout: 20000 }, async t => {
+  const core = await create_core_fixture_for_tests(t);
+  const management = randomUUID();
+  const probe_port = await reserve_port_for_tests();
+  const tool_token = randomUUID();
+  await core.start({ CONFIG_AUTH_TOKEN: management, HRAFN_AGENT_CONFIG_PORT: String(probe_port),
+    TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: tool_token });
+  const db = await open_database(core.db);
+  t.after(() => db.close());
+  const copy_path = join(dirname(core.db), "copy.sqlite");
+  {
+    using source = new DatabaseSync(core.db, { readOnly: true });
+    await backup(source, copy_path);
+  }
+  const copy = await open_database(copy_path);
+  t.after(() => copy.close());
+  const selection = { protocol: "messages", model: "synthetic", base_url: "http://127.0.0.1:1/",
+    credential_ref: randomUUID(), timeout_ms: 1000, max_tokens: null } as const;
+  const foreign_preview_id = await copy.execute("get_model_import_preview_id", selection);
+  const probe = create_agent_model_probe(db, core.db, () => ({ kind: "reference", selection }), () => true);
+  let next_probe: ((request: ApiRequest) => Promise<ApiResponse>) | undefined;
+  const stop = await start_http({ kind: "enabled", host: "127.0.0.1", port: probe_port, config_auth_token: tool_token },
+    request => {
+      const reply = next_probe ?? probe;
+      next_probe = undefined;
+      return reply(request);
+    }, new AbortController().signal);
+  t.after(stop);
+  async function confirm(change?: object, id = "same-confirmation") {
+    const response = await fetch(`http://127.0.0.1:${core.port}/v1/config/import`, {
+      headers: { authorization: `Bearer ${management}`, "content-type": "application/json", "idempotency-key": id },
+      ...(change && { method: "POST", body: JSON.stringify(change) }), signal: AbortSignal.timeout(4000),
+    });
+    return { status: response.status, body: JSON.parse(await response.text()) };
+  }
+  const { body: preview } = await confirm();
+  assert.deepEqual(preview.selection, selection);
+  assert.notEqual(preview.preview_id, foreign_preview_id);
+  const change = { confirmed: true, expected_version: 0, preview_id: preview.preview_id };
+  next_probe = async request => {
+    const result = await probe(request);
+    return { ...result, body: { ...result.body, preview_id: foreign_preview_id } };
+  };
+  const foreign = await confirm({ ...change, preview_id: foreign_preview_id }, "foreign-preview");
+  assert.deepEqual([foreign.status, foreign.body.error?.code], [409, "PREVIEW_CONFLICT"]);
+
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  next_probe = async request => {
+    entered.resolve();
+    await Promise.race([release.promise, once(request.signal, "abort")]);
+    reject_http(503, "AGENT_UNAVAILABLE");
+  };
+  const retry = confirm(change);
+  let applied;
+  try {
+    await Promise.race([entered.promise, retry.then(() => assert.fail("confirmation did not call the Agent probe"))]);
+    applied = await confirm(change);
+  } finally {
+    release.resolve();
+  }
+  assert.deepEqual([applied.status, applied.body.version], [200, 1]);
+  assert.deepEqual(await retry, applied);
+  using sql = new DatabaseSync(core.db, { readOnly: true });
+  assert.equal(sql.prepare("SELECT count(*) AS count FROM model_config_changes").get()?.count, 1);
+});
+
 async function start_model_dispatch_for_tests(t: TestContext, mode: "fetch" | "begin" | "legacy") {
   const core = await create_core_fixture_for_tests(t);
-  const target = await serve_messages_for_tests(t, "race-model", mode === "fetch");
+  const target = await serve_messages_for_tests(t, "race-model", mode === "fetch", mode === "legacy" ? "model" : undefined);
   const directory = mkdtempSync(join(realpathSync(tmpdir()), "hrafn-model-race-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const resume_path = join(directory, "resume");
@@ -285,7 +402,7 @@ test("Core disable committed before the final handoff blocks a prepared request 
   assert.equal(race.target.calls.length, 0);
 });
 
-test("legacy model dispatch survives transient write contention without a management listener", { timeout: 25000 }, async t => {
+test("legacy Magpie accepts the model field after transient write contention without a management listener", { timeout: 25000 }, async t => {
   const race = await start_model_dispatch_for_tests(t, "legacy");
   using db = new DatabaseSync(race.core.db, { timeout: 500 });
   const event = await race.send("legacy-busy");

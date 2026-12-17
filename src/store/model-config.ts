@@ -16,13 +16,11 @@ export function get_model_config(db: DatabaseSync) {
 }
 
 export function bind_run_model(db: DatabaseSync, run_ref: string, has_started: boolean,
-  startup: z.infer<typeof startup_model_binding>): RunModelBinding {
+  startup: z.infer<typeof startup_model_binding>, config: ReturnType<typeof get_model_config>): RunModelBinding {
   const prior = db.prepare("SELECT binding_json FROM run_model_bindings WHERE run_id=?").get(run_ref);
   if (prior) return run_model_binding.parse(JSON.parse(String(prior.binding_json)));
-  const config = get_model_config(db);
-  // Pre-migration Runs without a snapshot cannot establish a destination after handover.
-  const binding = config.kind === "startup" ? startup : config.kind === "managed" && !has_started
-    ? config : unavailable;
+  // A Run that already started needs its original destination snapshot.
+  const binding = has_started || config.kind === "disabled" ? unavailable : config.kind === "managed" ? config : startup;
   db.prepare("INSERT INTO run_model_bindings (run_id, binding_json) VALUES (?,?)").run(run_ref, JSON.stringify(binding));
   return binding;
 }
@@ -34,8 +32,11 @@ const config_request = z.discriminatedUnion("action", [
 ]);
 type ConfigRequest = z.infer<typeof config_request>;
 
-export function get_model_import_preview_id(selection: z.infer<typeof model_selection>) {
-  return createHash("sha256").update(JSON.stringify(["agent_startup_reference", 0, model_selection.parse(selection)])).digest("hex");
+function get_model_import_preview_id(db: DatabaseSync, selection: z.infer<typeof model_selection>) {
+  // Core creates a stable General scope for each database before serving management requests.
+  const general_scope = z.string().parse(db.prepare("SELECT id FROM conversation_scopes WHERE kind='general'").get()?.id);
+  return createHash("sha256").update(JSON.stringify(["agent_startup_reference", db.location(), general_scope,
+    0, model_selection.parse(selection)])).digest("hex");
 }
 
 function get_request_fingerprint({ action, change }: ConfigRequest) {
@@ -43,11 +44,18 @@ function get_request_fingerprint({ action, change }: ConfigRequest) {
     "preview_id" in change ? change.preview_id : null])).digest("hex");
 }
 
-function get_model_config_receipt(db: DatabaseSync, request: ConfigRequest) {
+function get_model_config_confirmation(db: DatabaseSync, request: ConfigRequest) {
   const prior = db.prepare("SELECT version, fingerprint FROM model_config_changes WHERE request_id=?").get(request.request_id);
-  if (!prior) return null;
-  if (prior.fingerprint !== get_request_fingerprint(request)) return { kind: "idempotency_conflict" } as const;
-  return { kind: "model_config_applied", version: Number(prior.version), action: request.action } as const;
+  if (prior) {
+    if (prior.fingerprint !== get_request_fingerprint(request)) return { kind: "idempotency_conflict" } as const;
+    return { kind: "model_config_applied", version: Number(prior.version), action: request.action } as const;
+  }
+  const { action, change } = request;
+  const { version } = get_model_config(db);
+  if (version !== change.expected_version || version !== (action === "import" ? 0 : 1)) {
+    return { kind: "revision_conflict" } as const;
+  }
+  return null;
 }
 
 export function dispatch_run_model(db: DatabaseSync, legacy: boolean, handoff: () => Promise<Response>): Promise<Response> | undefined {
@@ -65,20 +73,17 @@ export function dispatch_run_model(db: DatabaseSync, legacy: boolean, handoff: (
 
 export const model_config_operations = {
   get_model_config: define_operation("read", z.undefined(), get_model_config),
-  get_model_config_receipt: define_operation("read", config_request, get_model_config_receipt),
+  get_model_import_preview_id: define_operation("read", model_selection, get_model_import_preview_id),
+  get_model_config_confirmation: define_operation("read", config_request, get_model_config_confirmation),
   apply_model_config: define_operation("write", z.strictObject({ request: config_request, selection: model_selection.nullable() }),
     (db, { request, selection }) => {
-      const prior = get_model_config_receipt(db, request);
+      const prior = get_model_config_confirmation(db, request);
       if (prior) return prior;
       const { action, change, request_id } = request;
-      const current = get_model_config(db);
-      if (current.version !== change.expected_version || (action === "import" ? current.version !== 0 : current.version !== 1)) {
-        return { kind: "revision_conflict" } as const;
-      }
-      if (request.action === "import" && (!selection || get_model_import_preview_id(selection) !== request.change.preview_id)) {
+      if (request.action === "import" && (!selection || get_model_import_preview_id(db, selection) !== request.change.preview_id)) {
         return { kind: "preview_conflict" } as const;
       }
-      const version = current.version + 1;
+      const version = change.expected_version + 1;
       db.prepare(`INSERT INTO model_config_changes
         (version, expected_version, request_id, fingerprint, action, selection_json, changed_at) VALUES (?,?,?,?,?,?,?)`)
         .run(version, change.expected_version, request_id, get_request_fingerprint(request), action,

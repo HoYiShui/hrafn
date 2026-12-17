@@ -3,7 +3,7 @@ import { z } from "zod";
 import { model_config_status, model_disable_change, model_disable_path, model_import_change, model_import_path,
   model_import_preview, model_status_path, type ModelSelection, type run_model_binding } from "../../contracts/model-config.js";
 import type { Database } from "../../store/db.js";
-import { get_model_import_preview_id, type model_config_operations } from "../../store/model-config.js";
+import type { model_config_operations } from "../../store/model-config.js";
 import { get_request_id } from "./api.js";
 import { loopback } from "./protocol.js";
 import { reject_http, type ApiRequest } from "./server.js";
@@ -20,8 +20,8 @@ function get_database_fingerprint(path: string) {
   return createHash("sha256").update(path).digest("hex");
 }
 
-function build_model_import_preview(config: StoredConfig, startup?: StartupModel,
-  unavailable_reason: "AGENT_UNAVAILABLE" | "AGENT_CREDENTIAL_UNAVAILABLE" = "AGENT_CREDENTIAL_UNAVAILABLE"): Preview {
+async function build_model_import_preview(db: Database, config: StoredConfig, signal: AbortSignal, startup?: StartupModel,
+  unavailable_reason: "AGENT_UNAVAILABLE" | "AGENT_CREDENTIAL_UNAVAILABLE" = "AGENT_CREDENTIAL_UNAVAILABLE"): Promise<Preview> {
   const base: Omit<Preview, "source" | "conflicts"> = { kind: "model_import_preview", ...resource, expected_version: config.version,
     preview_id: null, selection: null, pending_confirmation: [], excluded_resources: ["trading", "channels"] };
   if (config.kind !== "startup") return { ...base, source: "managed", conflicts: ["MODEL_ALREADY_MANAGED"],
@@ -30,7 +30,7 @@ function build_model_import_preview(config: StoredConfig, startup?: StartupModel
   if (startup.kind === "legacy") return { ...base, source: "agent_startup_plaintext", conflicts: ["CONVERT_PLAINTEXT_ON_AGENT"] };
   if (startup.kind === "unavailable") return { ...base, source: "unavailable", conflicts: ["NO_STARTUP_MODEL"] };
   return { ...base, source: "agent_startup_reference", conflicts: [], selection: startup.selection,
-    preview_id: get_model_import_preview_id(startup.selection),
+    preview_id: await db.execute("get_model_import_preview_id", startup.selection, signal),
     pending_confirmation: ["GLOBAL_MODEL_FOR_NEW_RUNS_WITH_AUTHORIZED_CONVERSATION_CONTEXT"] };
 }
 
@@ -53,7 +53,9 @@ export function create_agent_model_probe(db: Database, path: string, get_startup
     if (config.kind === "startup") {
       try { startup = get_startup(); } catch { /* Report only the unavailable state. */ }
     }
-    if (request.pathname === model_import_path) return { status: 200, body: build_model_import_preview(config, startup) };
+    if (request.pathname === model_import_path) {
+      return { status: 200, body: await build_model_import_preview(db, config, request.signal, startup) };
+    }
     if (config.kind === "disabled") return { status: 200, body: build_model_status(config, "disabled", null) };
     const ready = config.kind === "managed" ? has_credential(config.selection) : startup && startup.kind !== "unavailable";
     const reason = startup?.kind === "unavailable" ? "NO_STARTUP_MODEL" : "AGENT_CREDENTIAL_UNAVAILABLE";
@@ -102,11 +104,11 @@ export function create_model_config_route(db: Database, path: string, port: numb
     }
     if (method === "GET" && pathname === model_import_path) {
       const config = await db.execute("get_model_config", undefined, signal);
-      if (config.kind !== "startup") return { status: 200, body: build_model_import_preview(config) };
+      if (config.kind !== "startup") return { status: 200, body: await build_model_import_preview(db, config, signal) };
       try {
         return { status: 200, body: await get_agent_probe(pathname, model_import_preview.extend({ schema_version: z.literal(1) }), signal) };
       } catch {
-        return { status: 200, body: build_model_import_preview(config, undefined, "AGENT_UNAVAILABLE") };
+        return { status: 200, body: await build_model_import_preview(db, config, signal, undefined, "AGENT_UNAVAILABLE") };
       }
     }
     if (method !== "POST" || (pathname !== model_import_path && pathname !== model_disable_path)) reject_http(404, "NOT_FOUND");
@@ -122,11 +124,18 @@ export function create_model_config_route(db: Database, path: string, port: numb
     const change = model_import_change.safeParse(body);
     if (!change.success) reject_http(400, "INVALID_MODEL_CHANGE");
     const input = { action: "import", change: change.data, request_id } as const;
-    const prior = await db.execute("get_model_config_receipt", input, signal);
+    const prior = await db.execute("get_model_config_confirmation", input, signal);
     if (prior) return reply_model_change(prior);
-    const config = await db.execute("get_model_config", undefined, signal);
-    if (config.version !== change.data.expected_version || config.kind !== "startup") reject_http(409, "REVISION_CONFLICT");
-    const preview = await get_agent_probe(pathname, model_import_preview.extend({ schema_version: z.literal(1) }), signal);
-    return reply_model_change(await db.execute("apply_model_config", { request: input, selection: preview.selection }, signal));
+    let preview;
+    try {
+      preview = await get_agent_probe(pathname, model_import_preview.extend({ schema_version: z.literal(1) }), signal);
+    } catch (error) {
+      // An identical confirmation may have committed while this Agent probe was in flight.
+      const settled = await db.execute("get_model_config_confirmation", input, signal);
+      if (settled) return reply_model_change(settled);
+      throw error;
+    }
+    const selection = preview.preview_id === input.change.preview_id ? preview.selection : null;
+    return reply_model_change(await db.execute("apply_model_config", { request: input, selection }, signal));
   };
 }

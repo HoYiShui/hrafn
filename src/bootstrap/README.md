@@ -56,7 +56,7 @@ Secret Store 在本机文件系统中以文件权限保护明文。将该目录�
 
 1. 为 core 和 agent 设置相同的 `HRAFN_AGENT_CONFIG_PORT`，选择独立于 API 和 ToolRuntime 的本机端口。两角色继续共用数据库路径和 ToolRuntime 令牌。该端口由 agent 监听，只提供凭据元数据和就绪状态查询。管理命令使用 core 的 `CONFIG_AUTH_TOKEN`。
 2. 运行 `mise exec -- pnpm --silent hrafn config import --dry-run`。预览显示全局 Messages 模型的来源、模型、地址、超时、凭据引用和待确认范围。Token 预算由 `max_tokens` 显示。预览不提交配置或调用模型。看到 `CONVERT_PLAINTEXT_ON_AGENT` 时，先在部署端完成上一节的凭据转换。
-3. 使用同一次预览返回的 `expected_version` 和 `preview_id` 确认。确认后，新 Run 可向该目标发送自身已获授权的对话上下文。命令输出提交版本。断线重试使用同一个请求 ID 和参数。配置或预览已过期时重新查询。
+3. 使用同一次预览返回的 `expected_version` 和 `preview_id` 确认。预览绑定到当前库。确认后，新 Run 可向该目标发送自身已获授权的对话上下文。命令输出提交版本。断线重试使用同一个请求 ID 和参数。配置或预览已过期时重新查询。
 
 ```sh
 mise exec -- pnpm --silent hrafn config import --confirm --expected-version <version> --preview-id <preview-id> --request-id <id>
@@ -64,6 +64,6 @@ mise exec -- pnpm --silent hrafn config status model
 mise exec -- pnpm --silent hrafn config disable model --confirm --expected-version <version> --request-id <id>
 ```
 
-导入后，agent 可保留秘密目录和运行配置，移除启动模型、地址、引用和调用参数后重启。新 Run 从 SQLite 使用导入版本。已经固定登记引用的 Run 继续使用自身记录的地址、模型和调用参数，重启恢复时仍使用这份绑定。切换后，尚无可信引用绑定的旧 Run 无法继续模型派发。停用与原生 `fetch` 的交接由同一把 SQLite 写锁排序。停用提交后，后续派发均被阻断，包括旧 Run。agent 在模型调用时限内重试锁竞争，交接后立即释放锁。已交给网络的请求仍可能完成。凭据撤销会阻断使用该引用的后续派发。
+导入后，agent 可保留秘密目录和运行配置，移除启动模型、地址、引用和调用参数后重启。新 Run 从 SQLite 使用导入版本。若恢复到没有已导入模型的数据库，且 agent 只配置了秘密目录，待处理工作会保留在库中，直到启动模型或导入配置可用。已经固定登记引用的 Run 继续使用自身记录的地址、模型和调用参数，重启恢复时仍使用这份绑定。已经开始且没有历史绑定的 Run 无法继续模型派发。停用与原生 `fetch` 的交接由同一把 SQLite 写锁排序。停用提交后，后续派发均被阻断，包括旧 Run。agent 在模型调用时限内重试锁竞争，交接后立即释放锁。已交给网络的请求仍可能完成。凭据撤销会阻断使用该引用的后续派发。
 
 这一步覆盖单个全局模型的首次导入和停用。供应商新增与轮换、Session 模型覆盖、交易和频道配置属于后续工作。

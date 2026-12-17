@@ -7,7 +7,7 @@ import type {
 } from "../contracts/protocols.js";
 import { startup_model_binding } from "../contracts/model-config.js";
 import { define_operation } from "../store/db-operation.js";
-import { bind_run_model } from "../store/model-config.js";
+import { bind_run_model, get_model_config } from "../store/model-config.js";
 import { failed_session_input } from "./session-queue.js";
 
 const identifier = z.string().min(1).refine(value => value.isWellFormed() && !value.includes("\0"));
@@ -176,11 +176,13 @@ export const run_operations = {
   claim_scope_work: define_operation("write", lease.extend({ scope_ref: identifier }), claim_scope_work),
   claim_model_scope_work: define_operation("write", lease.extend({ scope_ref: identifier, startup: startup_model_binding }),
     (db, { startup, ...request }) => {
+      const config = get_model_config(db);
+      if (config.kind === "startup" && startup.kind === "unavailable") return null;
       const existing = db.prepare(`SELECT id FROM agent_runs WHERE scope_id=? AND status IN ('queued','running')
         AND started_at IS NOT NULL`).get(request.scope_ref);
       const claim = claim_scope_work(db, request);
       if (!claim) return null;
-      return { claim, binding: bind_run_model(db, claim.run_ref, claim.run_ref === existing?.id, startup) };
+      return { claim, binding: bind_run_model(db, claim.run_ref, claim.run_ref === existing?.id, startup, config) };
     }),
   renew_run_claim: define_operation("write", z.strictObject({ claim: run_claim, lease_ms: z.int().positive() }),
     (db, { claim, lease_ms }): RunClaim => {

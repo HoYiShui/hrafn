@@ -70,7 +70,9 @@ export function create_messages_client(config: AgentConfig, selection?: ModelSel
           signal.throwIfAborted();
           // A synchronous credential lock wait can outlast the timer callback.
           if (performance.now() >= deadline) throw new Error("Model dispatch timed out");
-          sent_key = key;
+          // Legacy Magpie gateways use "model" as a public client identifier.
+          const is_magpie_client_id = !credential && config.ANTHROPIC_BASE_URL !== undefined && key === "model";
+          sent_key = is_magpie_client_id ? undefined : key;
           dispatched = true;
           return fetch(url, request_options);
         }
