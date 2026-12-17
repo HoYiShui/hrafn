@@ -12,6 +12,7 @@ import { is_market_tool, market_tool, parse_market_result } from "../contracts/m
 import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { is_session_batch_revoked } from "../runtime/session-queue.js";
 import { build_market_watch_display_for_model } from "../watch/close-display.js";
+import { build_candle_display_for_model, ema20_instructions } from "./market-display.js";
 
 const system = "You are Hrafn in one TradingSession. Answer the active input in the user's language. "
   + "Read visible inputs in order. Each actor is a speaker alias in this Session. Keep actors and channels distinct. "
@@ -124,9 +125,13 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
         LEFT JOIN tool_calls c ON c.id=t.canonical_call_id AND c.status='succeeded' AND c.input_id=t.input_id
         WHERE t.id=? AND t.model_call_id=? AND t.tool_name=? AND t.args_json=? AND t.input_id=? AND t.status IN ('succeeded','failed')`)
         .get(ref.tool_call_ref, model_call_ref, tool.tool_name, tool.args_json, active);
-      const content = z.string().parse(saved?.result);
+      let content = z.string().parse(saved?.result);
       if (saved?.status === "succeeded" && is_market_tool(tool.tool_name)) {
-        parse_market_result(market_tool.parse({ tool_name: tool.tool_name, args: JSON.parse(tool.args_json) }), JSON.parse(content));
+        const result = parse_market_result(market_tool.parse({ tool_name: tool.tool_name, args: JSON.parse(tool.args_json) }), JSON.parse(content));
+        if (result.kind === "candles") {
+          const display = build_candle_display_for_model(result);
+          if (display !== result) content = JSON.stringify(display);
+        }
       }
       return { type: "tool_result" as const, tool_use_id: tool.tool_use_id, content,
         ...(saved?.status === "failed" && { is_error: true }) };
@@ -174,7 +179,9 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   messages.unshift({ role: "user", content: JSON.stringify({ inputs, context: { ...context,
     ...(watch_registration_failures.length && { watch_registration_failures }) }, basis }) });
   const tools = market_observation ? session_tools.filter(({ name }) => is_market_watch_tool(name)) : session_tools;
-  const request: MessagesRequest = { model, system: market_observation ? system + close_evidence : system,
-    messages, tools, stream: false, ...(max_tokens === undefined ? {} : { max_tokens }) };
+  const instructions = system + (active_input?.kind === "watch" ? "" : ema20_instructions)
+    + (market_observation ? close_evidence : "");
+  const request: MessagesRequest = { model, system: instructions, messages, tools, stream: false,
+    ...(max_tokens === undefined ? {} : { max_tokens }) };
   return { request_json: JSON.stringify(request), watch_replay_refs: market_observation ? replayed_model_call_refs : undefined };
 }
