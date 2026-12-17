@@ -1,14 +1,20 @@
 import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
+import { create_agent_model_probe } from "../adapters/http/model-config.js";
 import { loopback } from "../adapters/http/protocol.js";
-import { create_messages_client } from "../adapters/llm/messages.js";
+import { start_http } from "../adapters/http/server.js";
+import type { ModelDispatch } from "../adapters/llm/messages.js";
 import { advance_run, type ModelStep, type RunStepper } from "../agent/loop.js";
 import { session_access_response, session_receipt, session_request } from "../contracts/conversation.js";
 import { general_access_response, general_request, tool_receipt } from "../contracts/general.js";
 import { is_market_tool, market_tool, parse_market_result } from "../contracts/market.js";
+import type { RunModelBinding } from "../contracts/model-config.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { open_database, retry_database_while_busy, type Database } from "../store/db.js";
+import { dispatch_run_model, get_model_config } from "../store/model-config.js";
+import { create_run_model, get_startup_model, has_model_credential } from "./agent-model.js";
 import type { RoleConfig } from "./config.js";
 import { is_core_instance_live, resolve_core_database } from "./core-lock.js";
 
@@ -18,7 +24,8 @@ const busy_timeout_ms = 1000;
 
 class CoreAccessUnavailable extends Error {}
 
-function create_stepper(db: Database, config: AgentConfig, path: string, signal: AbortSignal, send: ReturnType<typeof create_messages_client>) {
+function create_stepper(db: Database, config: AgentConfig, path: string, signal: AbortSignal,
+  model: ReturnType<typeof create_run_model>, dispatch_model: ModelDispatch) {
   function post_to_core(path: "/v1/tools" | "/v1/general/access" | "/v1/session/access", request: object, timeout_ms = tool_timeout_ms) {
     return fetch(`http://${loopback}:${config.TOOL_RUNTIME_PORT}${path}`, {
       method: "POST", headers: { authorization: `Bearer ${config.TOOL_RUNTIME_TOKEN}`, "content-type": "application/json" },
@@ -33,14 +40,16 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
         throw new CoreAccessUnavailable("Session model input changed before dispatch");
       }
     }
-    const outcome = await send(step.model.request_json, signal, can_dispatch, claim.scope.kind);
+    const outcome = model.send && (model.legacy || step.model.model === model.model)
+      ? await model.send(step.model.request_json, signal, can_dispatch, claim.scope.kind, dispatch_model)
+      : { kind: "unavailable" as const };
     if (outcome.kind === "reply") return outcome.reply;
     const retry = await db.execute("record_model_failure", { claim, model_call_ref: step.model_call_ref, status: outcome.kind });
     if (retry) throw new Error("Model request interrupted");
     return null;
   }
-  async function get_core_access({ scope, run_ref, claim_generation }: RunClaim, timeout_ms = tool_timeout_ms) {
-    const response = await post_to_core(`/v1/${scope.kind}/access`, { scope, run_ref, claim_generation }, timeout_ms).catch((error: unknown) => {
+  async function get_core_access({ scope, run_ref, claim_generation, bound_inputs_only }: RunClaim, timeout_ms = tool_timeout_ms) {
+    const response = await post_to_core(`/v1/${scope.kind}/access`, { scope, run_ref, claim_generation, bound_inputs_only }, timeout_ms).catch((error: unknown) => {
       if (error instanceof TypeError) throw new CoreAccessUnavailable("Model access fetch failed", { cause: error });
       throw error;
     });
@@ -64,7 +73,7 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
     const dispatch = request_model.bind(null, can_dispatch);
     return {
       ...(scope.kind === "general" && { batch_size: 1 }),
-      model: { provider: "anthropic", model: config.LLM_MODEL, access, max_tokens: config.ANTHROPIC_MAX_TOKENS },
+      model: { provider: "anthropic", model: model.model, access, max_tokens: model.max_tokens },
       request_model: dispatch, resume_model: dispatch,
       async resume_tools(claim, batch) {
         for (const call of batch.tools) {
@@ -110,12 +119,15 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
   };
 }
 
-async function run_conversations(db: Database, config: AgentConfig, path: string, signal: AbortSignal, send: ReturnType<typeof create_messages_client>) {
-  const authorize_step = create_stepper(db, config, path, signal, send);
+async function run_conversations(db: Database, config: AgentConfig, path: string, signal: AbortSignal,
+  startup: ReturnType<typeof get_startup_model>, model_access: DatabaseSync) {
   const access_lease_ms = tool_timeout_ms + busy_timeout_ms;
-  const lease_ms = (config.LLM_TIMEOUT_MS ?? 30000) + access_lease_ms + busy_timeout_ms;
   const lease_owner = randomUUID();
-  async function consume(claim: RunClaim) {
+  async function consume(claim: RunClaim, binding: RunModelBinding) {
+    const model = create_run_model(config, startup, binding);
+    const authorize_step = create_stepper(db, config, path, signal, model,
+      handoff => dispatch_run_model(model_access, model.legacy, handoff));
+    const lease_ms = model.timeout_ms + access_lease_ms + busy_timeout_ms;
     let delay = 500;
     let retried_access = false;
     let general_access_granted = false;
@@ -162,10 +174,10 @@ async function run_conversations(db: Database, config: AgentConfig, path: string
       const ordered = next > 0 ? [...ready.slice(next), ...ready.slice(0, next)] : ready;
       for (const scope_ref of ordered) {
         if (active.has(scope_ref)) continue;
-        const claim = await db.execute("claim_scope_work", { scope_ref, lease_owner, lease_ms: access_lease_ms }, signal);
-        if (!claim) continue;
+        const work = await db.execute("claim_model_scope_work", { scope_ref, lease_owner, lease_ms: access_lease_ms, startup }, signal);
+        if (!work) continue;
         last_claimed = scope_ref;
-        const task = consume(claim).finally(() => active.delete(scope_ref));
+        const task = consume(work.claim, work.binding).finally(() => active.delete(scope_ref));
         active.set(scope_ref, task);
         if (active.size >= 4) break;
       }
@@ -173,6 +185,20 @@ async function run_conversations(db: Database, config: AgentConfig, path: string
     }
   } finally {
     await Promise.allSettled(active.values());
+  }
+}
+
+function get_agent_startup_model(config: AgentConfig, path: string): ReturnType<typeof get_startup_model> {
+  try {
+    return get_startup_model(config);
+  } catch (error) {
+    // A revoked startup reference cannot prevent recovery of a managed database.
+    // Read-only open preserves the startup failure for a new or unmigrated database.
+    try {
+      using db = new DatabaseSync(path, { readOnly: true, timeout: busy_timeout_ms });
+      if (get_model_config(db).kind !== "startup") return { kind: "unavailable" };
+    } catch { /* Preserve the credential startup error. */ }
+    throw error;
   }
 }
 
@@ -186,14 +212,21 @@ export async function start_agent(config: AgentConfig): Promise<void> {
   try {
     if (process.send && !process.connected) return;
     process.umask(0o077);
-    const send = create_messages_client(config);
     const path = resolve_core_database(config.HRAFN_DB_PATH);
+    const startup = get_agent_startup_model(config, path);
     const db = await open_database(path, { busy_timeout_ms });
+    let stop_probe;
     try {
+      using model_access = new DatabaseSync(path, { timeout: 0 });
+      if (config.HRAFN_AGENT_CONFIG_PORT) {
+        const probe = create_agent_model_probe(db, path, () => get_startup_model(config), selection => has_model_credential(config, selection));
+        stop_probe = await start_http({ kind: "enabled", host: loopback, port: config.HRAFN_AGENT_CONFIG_PORT,
+          config_auth_token: config.TOOL_RUNTIME_TOKEN }, probe, shutdown.signal);
+      }
       process.stdout.write(`${JSON.stringify({ kind: "agent_ready" })}\n`);
-      await retry_database_while_busy(() => run_conversations(db, config, path, shutdown.signal, send), shutdown.signal);
+      await retry_database_while_busy(() => run_conversations(db, config, path, shutdown.signal, startup, model_access), shutdown.signal);
     } finally {
-      await db.close();
+      try { await stop_probe?.(); } finally { await db.close(); }
     }
   } catch (error) {
     if (!shutdown.signal.aborted) throw error;

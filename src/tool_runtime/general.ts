@@ -4,8 +4,8 @@ import { z } from "zod";
 import { api_principal, user_message } from "../adapters/http/protocol.js";
 import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { get_pending_tool_batch } from "../agent/loop.js";
-import { completion_result, general_access, general_request, general_work, health_result, parse_general_tool_result, tool_receipt,
-  type GeneralRequest } from "../contracts/general.js";
+import { completion_result, general_access, general_access_request, general_request, general_work, health_result,
+  parse_general_tool_result, tool_receipt, type GeneralRequest } from "../contracts/general.js";
 import { is_market_tool, public_market_result } from "../contracts/market.js";
 import { health_operations } from "../delivery/health.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
@@ -16,7 +16,7 @@ const channels = z.strictObject({ api_enabled: z.boolean(),
   telegram: z.strictObject({ source: z.string(), users: z.array(telegram_user_id), chats: z.array(z.string()) }).nullable() });
 const invocation = channels.extend({ request: general_request });
 const commit_request = invocation.extend({ market_result: public_market_result.optional(), market_enabled: z.boolean().optional() });
-const access_request = channels.extend({ work: general_work });
+const access_request = channels.extend({ work: general_access_request });
 type Invocation = z.infer<typeof invocation>;
 type Target = TelegramTarget | { channel: "http"; input_ref: string };
 const principal = z.strictObject({ kind: z.literal("user"), id: z.string() });
@@ -50,13 +50,14 @@ function verify_general_work(db: DatabaseSync, host: z.infer<typeof general_work
 }
 
 function get_general_access(db: DatabaseSync, args: z.infer<typeof access_request>) {
-  const { work } = args;
+  const { bound_inputs_only, ...work } = args.work;
   const { claim } = verify_general_work(db, work);
   const current = db.prepare(`SELECT json_extract(c.state_json,'$.active_input_ref') AS id,s.run_id,m.status
     FROM agent_steps s JOIN model_calls m ON m.step_id=s.id JOIN checkpoints c ON c.id=m.input_checkpoint_id
     WHERE s.run_id=? AND s.status='running' AND m.provider='anthropic' ORDER BY c.sequence DESC LIMIT 1`)
     .get(work.run_ref) ?? db.prepare(`SELECT id,run_id FROM inbox_events WHERE scope_id=? AND semantic_status='pending'
-      AND (run_id=? OR run_id IS NULL) ORDER BY seq LIMIT 1`).get(work.scope.scope_ref, work.run_ref);
+      AND (run_id=? OR (?=0 AND run_id IS NULL)) ORDER BY seq LIMIT 1`)
+    .get(work.scope.scope_ref, work.run_ref, Number(bound_inputs_only ?? false));
   const input_ref = general_access.shape.input_ref.parse(current?.id ?? null);
   const allowed = input_ref !== null && !!get_authorized_target(db, args, work, input_ref, current?.run_id === null ? null : work.run_ref);
   const receipts = [];

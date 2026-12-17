@@ -234,7 +234,7 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
   let pending: z.infer<typeof pending_input>[];
   let active: z.infer<typeof pending_input> | undefined;
   if ("access" in plan && plan.access.kind === "session_access") {
-    const candidates = list_session_candidates(db, claim.scope.scope_ref, run, previous);
+    const candidates = list_session_candidates(db, claim.scope.scope_ref, run, previous, claim.bound_inputs_only);
     const readable = new Set(plan.access.visible_input_refs);
     active = get_session_active(candidates, previous, readable);
     if (plan.access.input_ref !== (active?.id ?? null)
@@ -247,9 +247,10 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
     }
   } else {
     pending = db.prepare(`SELECT id,kind,run_id FROM inbox_events WHERE scope_id=? AND semantic_status='pending'
-      AND (run_id=? OR run_id IS NULL) ORDER BY seq LIMIT max(?,(SELECT count(*) FROM inbox_events
+      AND (run_id=? OR (?=0 AND run_id IS NULL)) ORDER BY seq LIMIT max(?,(SELECT count(*) FROM inbox_events
         WHERE scope_id=? AND run_id=? AND semantic_status='pending'))`)
-      .all(claim.scope.scope_ref, run, batch_size, claim.scope.scope_ref, run).map(row => pending_input.parse(row));
+      .all(claim.scope.scope_ref, run, Number(claim.bound_inputs_only ?? false), batch_size, claim.scope.scope_ref, run)
+      .map(row => pending_input.parse(row));
     if (!pending.length) return { kind: "idle" };
     active = pending.find(row => row.id === previous)
       ?? pending.find(row => row.kind === "user_message" || row.kind === "user_callback") ?? pending[0];

@@ -42,6 +42,11 @@ export function describe_failure(error: unknown): DbFailure {
   return { kind: "operation", message };
 }
 
+export function is_database_busy(error: unknown): boolean {
+  const failure = describe_failure(error);
+  return failure.kind === "sqlite" && failure.primary_code === 5; // SQLITE_BUSY
+}
+
 export function cancelled(): DatabaseError {
   return new DatabaseError({ kind: "cancelled", message: "Database operation cancelled before commit" });
 }

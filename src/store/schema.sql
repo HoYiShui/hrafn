@@ -1282,5 +1282,26 @@ CREATE UNIQUE INDEX context_links_unique_watch ON context_links(source_record_id
 -- * Watch/Outbox scan their own indexed deadlines; no mirroring into jobs.
 -- * Use max(seq)+1 under BEGIN IMMEDIATE for Inbox; no Session heartbeat write.
 -- * Raw receipts are redacted context records, not another execution authority.
+CREATE TABLE model_config_changes (
+    version INTEGER PRIMARY KEY CHECK (version IN (1, 2)),
+    expected_version INTEGER NOT NULL CHECK (expected_version = version - 1),
+    request_id TEXT NOT NULL UNIQUE CHECK (length(request_id) BETWEEN 1 AND 128),
+    fingerprint TEXT NOT NULL CHECK (length(fingerprint) = 64),
+    action TEXT NOT NULL,
+    selection_json TEXT,
+    changed_at INTEGER NOT NULL CHECK (changed_at >= 0),
+    CHECK ((version = 1 AND action = 'import' AND selection_json IS NOT NULL AND json_valid(selection_json))
+        OR (version = 2 AND action = 'disable' AND selection_json IS NULL))
+) STRICT;
+CREATE TRIGGER model_config_changes_no_update BEFORE UPDATE ON model_config_changes BEGIN SELECT RAISE(ABORT,'immutable model change'); END;
+CREATE TRIGGER model_config_changes_no_delete BEFORE DELETE ON model_config_changes BEGIN SELECT RAISE(ABORT,'preserve model change'); END;
+
+CREATE TABLE run_model_bindings (
+    run_id TEXT PRIMARY KEY REFERENCES agent_runs(id),
+    binding_json TEXT NOT NULL CHECK (json_valid(binding_json))
+) STRICT;
+CREATE TRIGGER run_model_bindings_no_update BEFORE UPDATE ON run_model_bindings BEGIN SELECT RAISE(ABORT,'immutable Run model binding'); END;
+CREATE TRIGGER run_model_bindings_no_delete BEFORE DELETE ON run_model_bindings BEGIN SELECT RAISE(ABORT,'preserve Run model binding'); END;
+
 PRAGMA user_version = 1;
 COMMIT;

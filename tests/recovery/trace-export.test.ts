@@ -333,7 +333,7 @@ test("an upgraded snapshot distinguishes unprojected legacy sampling from unsamp
   {
     using db = new DatabaseSync(paths.backup);
     db.exec(schema);
-    db.exec("DROP TABLE preference_changes; DROP TABLE preferences; DROP TABLE preference_requests; DROP TABLE market_watch_state; BEGIN IMMEDIATE");
+    db.exec("DROP TABLE run_model_bindings; DROP TABLE model_config_changes; DROP TABLE preference_changes; DROP TABLE preferences; DROP TABLE preference_requests; DROP TABLE market_watch_state; BEGIN IMMEDIATE");
     seed_trace_for_tests(db);
     db.prepare(`INSERT INTO watches (id,session_id,system_id,pinned_version_id,kind,intent_json,scope_json,
       registration_json,capability_status,status,schema_version,created_at)
@@ -694,7 +694,7 @@ for (const generation of ["pre-market", "pre-sampling", "unknown"]) {
       const legacy = schema.replace(/,\n\s*'get_candles','get_market_snapshot'/, "");
       assert.notEqual(legacy, schema);
       db.exec(generation === "pre-market" ? legacy : schema);
-      db.exec("DROP TABLE preference_changes; DROP TABLE preferences; DROP TABLE preference_requests; DROP TABLE market_watch_state");
+      db.exec("DROP TABLE run_model_bindings; DROP TABLE model_config_changes; DROP TABLE preference_changes; DROP TABLE preferences; DROP TABLE preference_requests; DROP TABLE market_watch_state");
       db.exec("BEGIN IMMEDIATE");
       seed_trace_for_tests(db);
       db.exec("COMMIT");

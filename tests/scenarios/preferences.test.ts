@@ -259,7 +259,7 @@ test("legacy receipts survive upgrade and an audit failure rolls back the entire
   const fingerprint = createHash("sha256").update(JSON.stringify(["global", 0, "set", "language", "fr-FR"])).digest("hex");
   using db = new DatabaseSync(f.db, { timeout: 2000 });
   db.exec(`${schema}
-    DROP TABLE preference_changes;
+    DROP TABLE run_model_bindings; DROP TABLE model_config_changes; DROP TABLE preference_changes;
     INSERT INTO preferences (scope_key,version,language) VALUES ('global',1,'fr-FR');`);
   db.prepare("INSERT INTO preference_requests VALUES ('legacy',?,1)").run(fingerprint);
   const core = await f.start(env);

@@ -92,6 +92,8 @@ test("unknown versions and unknown catalogs are rejected without changing the ex
     ["foreign-v1", "CREATE TABLE unrelated (id INTEGER); PRAGMA user_version = 1"],
     ["partial-preferences", `${schema}\nDROP TABLE preference_requests;`],
     ["partial-preference-changes", `${schema}\nDROP TRIGGER preference_changes_no_delete;`],
+    ["partial-model-config", `${schema}\nDROP TABLE run_model_bindings;`],
+    ["partial-run-model-bindings", `${schema}\nDROP TRIGGER run_model_bindings_no_delete;`],
   ] as const) {
     const path = join(dir, `${name}.sqlite`);
     {
@@ -125,17 +127,18 @@ test("independent processes converge on one initialized file and enforce connect
     assert.deepEqual(await proc.exit, [0, null]);
   }
   using db = new DatabaseSync(path);
-  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 34);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 36);
 });
 
-for (const before_market of [false, true]) {
-  test(`upgrades the recognized catalog ${before_market ? "before market sampling" : "before preferences"} and preserves Sessions`, async () => {
+for (const preceding_release of ["model config", "preferences", "market sampling"]) {
+  test(`upgrades the recognized catalog before ${preceding_release} and preserves Sessions`, async () => {
     const path = join(create_directory_for_tests(), "previous.sqlite");
     {
       using db = new DatabaseSync(path);
       db.exec(schema);
-      db.exec("DROP TABLE preference_changes; DROP TABLE preference_requests; DROP TABLE preferences;");
-      if (before_market) db.exec("DROP TABLE market_watch_state;");
+      db.exec("DROP TABLE run_model_bindings; DROP TABLE model_config_changes;");
+      if (preceding_release !== "model config") db.exec("DROP TABLE preference_changes; DROP TABLE preference_requests; DROP TABLE preferences;");
+      if (preceding_release === "market sampling") db.exec("DROP TABLE market_watch_state;");
       db.exec(`INSERT INTO trading_systems VALUES ('system', 'Synthetic', 'draft', 0, 0);
         INSERT INTO trading_sessions (id, system_id, status, route_json, schema_version, created_at)
           VALUES ('session', 'system', 'active', '{}', 1, 0);`);
@@ -145,7 +148,7 @@ for (const before_market of [false, true]) {
       await db.close();
     }
     using read = new DatabaseSync(path, { readOnly: true });
-    for (const table of ["preferences", "preference_requests", "preference_changes", "market_watch_state"]) {
+    for (const table of ["preferences", "preference_requests", "preference_changes", "market_watch_state", "model_config_changes", "run_model_bindings"]) {
       assert.equal(read.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n, 0);
     }
     assert.equal(read.prepare("SELECT status FROM trading_sessions WHERE id = 'session'").get()?.status, "active");

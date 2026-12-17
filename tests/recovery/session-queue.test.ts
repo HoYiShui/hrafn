@@ -5,6 +5,7 @@ import { createServer, type ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
+import { model_config_operations } from "../../src/store/model-config.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 
 const model = "synthetic-session-queue";
@@ -125,6 +126,10 @@ test("Session resumes incorporated follow-ups after explicit recovery of the fai
   await wait_for_for_tests(() => !!app.db.prepare("SELECT 1 FROM agent_steps WHERE status='failed'").get());
   const original = app.db.prepare(`SELECT id,request_json,input_checkpoint_id,error_json FROM model_calls WHERE status='failed'`).get();
   assert.ok(original);
+  const blocks_import = model_config_operations.has_active_model_runs_without_reference;
+  const run = app.db.prepare("SELECT status FROM agent_runs WHERE scope_id=?");
+  assert.equal(run.get(app.scope_ref)?.status, "queued");
+  assert.equal(blocks_import.run(app.db, undefined), true);
   const failure = await app.result("failed-active");
   assert.equal(failure.state, "failed");
   assert.match(String(failure.notice), /withdraw_text/);
@@ -134,7 +139,8 @@ test("Session resumes incorporated follow-ups after explicit recovery of the fai
   assert.equal((await app.result("waiting-follow-up")).state, "pending");
   assert.equal((await app.post(approve)).reason, "pending_text");
   assert.equal((await app.post({ kind: "withdraw_text", input_ref: first })).state, "withdrawn");
-  await wait_for_for_tests(() => app.state(second) === "processed");
+  await wait_for_for_tests(() => app.state(second) === "processed" && run.get(app.scope_ref)?.status === "succeeded");
+  assert.equal(blocks_import.run(app.db, undefined), false);
   assert.equal((await app.result("waiting-follow-up")).text, "follow-up reply");
   assert.deepEqual(follower.get(second), association);
   assert.deepEqual(app.db.prepare(`SELECT id,request_json,input_checkpoint_id,error_json FROM model_calls WHERE id=?`).get(original.id ?? null), original);
