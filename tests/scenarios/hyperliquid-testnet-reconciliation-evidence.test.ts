@@ -2534,6 +2534,49 @@ function build_report_for_tests(identity: TestnetOrderIdentity, oid: string, ech
     ...(echoed && { echoed_cloid: identity.cloid }) };
 }
 
+test("Testnet retains an uncovered sibling fill until it can prove a terminal parent quantity conflict", async t => {
+  const f = await create_fixture_for_tests(t, { grouped: "both" });
+  const at = f.sent_at + 20;
+  const parent_status = f.order_for_tests("marginCanceled", "0.45", at);
+  const stop_status = f.order_for_tests("open", "0.63", at + 2, { identity: stop_loss, oid: 44, native: {
+    timestamp: at + 1, isTrigger: false, triggerPx: "0", orderType: "Stop Limit", triggerCondition: "Triggered", tif: "Gtc",
+  } });
+  const parent_fill = f.fill_for_tests(at - 1, "0.55");
+  const stop_fill = { ...f.fill_for_tests(at + 2, "0.37", "80", 2), side: "A", oid: 44 };
+  const sibling_fill = { ...f.fill_for_tests(at + 3, "0.20", "120", 3), side: "A", oid: 43 };
+  f.place.record_receipt_for_tests([build_report_for_tests(child, "43")]);
+  assert.equal(f.place.run([parent_status, stop_status], [parent_fill, stop_fill]).state, "succeeded");
+  const saved = () => f.db.prepare("SELECT quantity FROM fills ORDER BY executed_at").all().map(row => row.quantity);
+  assert.deepEqual(saved(), ["0.55", "0.37"]);
+
+  const full_page = [sibling_fill, ...Array.from({ length: 1999 }, (_, tid) => ({ ...sibling_fill, coin: "ETH", tid }))];
+  const pending = f.place.run([], full_page);
+  assert.equal(pending.state, "succeeded");
+  assert.equal(pending.history_complete, false);
+  const progress = () => f.db.prepare(`SELECT error_json->>'$.history' history,
+    json_array_length(error_json,'$.pending_fills') pending FROM jobs WHERE attempt_id=?`).get(f.place.attempt_ref);
+  assert.equal(progress()?.pending, 1);
+  await f.restart_for_tests();
+  assert.deepEqual(f.place.run([], null), pending);
+  assert.equal(progress()?.pending, 1);
+  assert.deepEqual(saved(), ["0.55", "0.37"]);
+
+  for (let page = 0; page < 2 && progress()?.history; page++) {
+    const result = f.place.run([], ({ start_ms, end_ms }) =>
+      [parent_fill, stop_fill, sibling_fill].filter(fill => fill.time >= start_ms && fill.time <= end_ms));
+    if (result.state === "conflict") break;
+  }
+  const archive = f.db.prepare(`SELECT content_json->>'$.quantity_conflict.parent_limit' parent_limit,
+    content_json->>'$.quantity_conflict.child_quantity' child_quantity,content_json->>'$.fills[0].fact.quantity' pending_quantity
+    FROM context_records WHERE source='hyperliquid:testnet:fill_conflict'`).get();
+  assert.deepEqual({ ...archive }, { parent_limit: "0.55", child_quantity: "0.57", pending_quantity: "0.2" });
+  await f.restart_for_tests();
+  assert.equal(f.place.run([], null).state, "conflict");
+  assert.deepEqual(saved(), ["0.55", "0.37"]);
+  assert.equal(f.db.prepare("SELECT 1 FROM orders WHERE exchange_order_id='43'").get(), undefined);
+  assert.equal(f.place.notices_for_tests().filter(kind => kind === "manual_review").length, 1);
+});
+
 const ioc_parent = testnet_order_identity.parse({ role: "parent", cloid: `0x${"83".repeat(16)}`, quantity: "1", price: "100",
   side: "buy", reduce_only: true, time_in_force: "Ioc" });
 const ioc_limit = { orderType: "Limit", triggerCondition: "N/A", tif: "Ioc" };

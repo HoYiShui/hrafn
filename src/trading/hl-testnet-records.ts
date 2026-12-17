@@ -13,9 +13,15 @@ export const testnet_order_identity = z.object({ role: z.enum(["parent", "take_p
 export type TestnetOrderIdentity = z.output<typeof testnet_order_identity>;
 export const protected_parent_anchor = z.object({ oid: native_id, cloid, updated_at: z.int().nonnegative(),
   status: z.enum(["filled", "cancelled"]) });
-export const protected_cancel_basis = z.object({ version: z.literal(1), attempt_ref: z.uuid(),
+const protected_cancel_identity = z.object({ attempt_ref: z.uuid(),
   action_hash: z.string().regex(/^[0-9a-f]{64}$/u), read_revision: z.int().positive(), identity: testnet_order_identity,
-  created_at: z.int().nonnegative(), updated_at: z.int().nonnegative(), parent: protected_parent_anchor.optional() });
+  created_at: z.int().nonnegative(), updated_at: z.int().nonnegative() });
+const protected_cancel_observation = z.object({ observation_ref: z.uuid(), revision: z.int().positive(), observed_at: z.int().nonnegative() });
+export const protected_cancel_basis = z.discriminatedUnion("version", [
+  protected_cancel_identity.extend({ version: z.literal(1), parent: protected_parent_anchor.optional() }),
+  protected_cancel_identity.extend({ version: z.literal(2), original_created_at: z.int().nonnegative().nullable(),
+    evidence: protected_cancel_observation, parent: protected_parent_anchor.extend(protected_cancel_observation.shape) }),
+]);
 export type ProtectedCancelBasis = z.output<typeof protected_cancel_basis>;
 export const testnet_cancel_target = z.object({ order_ref: z.uuid(), oid: native_id, identity: testnet_order_identity,
   protection: protected_cancel_basis.optional(), filled_quantity: nonnegative_decimal.optional() });
