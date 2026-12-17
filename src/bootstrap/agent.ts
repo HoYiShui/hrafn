@@ -18,8 +18,7 @@ const busy_timeout_ms = 1000;
 
 class CoreAccessUnavailable extends Error {}
 
-function create_stepper(db: Database, config: AgentConfig, path: string, signal: AbortSignal) {
-  const send = create_messages_client(config);
+function create_stepper(db: Database, config: AgentConfig, path: string, signal: AbortSignal, send: ReturnType<typeof create_messages_client>) {
   function post_to_core(path: "/v1/tools" | "/v1/general/access" | "/v1/session/access", request: object, timeout_ms = tool_timeout_ms) {
     return fetch(`http://${loopback}:${config.TOOL_RUNTIME_PORT}${path}`, {
       method: "POST", headers: { authorization: `Bearer ${config.TOOL_RUNTIME_TOKEN}`, "content-type": "application/json" },
@@ -111,8 +110,8 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
   };
 }
 
-async function run_conversations(db: Database, config: AgentConfig, path: string, signal: AbortSignal) {
-  const authorize_step = create_stepper(db, config, path, signal);
+async function run_conversations(db: Database, config: AgentConfig, path: string, signal: AbortSignal, send: ReturnType<typeof create_messages_client>) {
+  const authorize_step = create_stepper(db, config, path, signal, send);
   const access_lease_ms = tool_timeout_ms + busy_timeout_ms;
   const lease_ms = (config.LLM_TIMEOUT_MS ?? 30000) + access_lease_ms + busy_timeout_ms;
   const lease_owner = randomUUID();
@@ -187,11 +186,12 @@ export async function start_agent(config: AgentConfig): Promise<void> {
   try {
     if (process.send && !process.connected) return;
     process.umask(0o077);
+    const send = create_messages_client(config);
     const path = resolve_core_database(config.HRAFN_DB_PATH);
     const db = await open_database(path, { busy_timeout_ms });
     try {
       process.stdout.write(`${JSON.stringify({ kind: "agent_ready" })}\n`);
-      await retry_database_while_busy(() => run_conversations(db, config, path, shutdown.signal), shutdown.signal);
+      await retry_database_while_busy(() => run_conversations(db, config, path, shutdown.signal, send), shutdown.signal);
     } finally {
       await db.close();
     }
