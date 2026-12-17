@@ -1,5 +1,6 @@
 import { max_model_credential_bytes, open_agent_secret_store } from "../adapters/llm/model-credentials.js";
 import { parse_json_with_unique_keys } from "../contracts/strict-json.js";
+import { read_credential_from_terminal } from "./agent-credential-terminal.js";
 
 async function read_credential_input() {
   if (process.stdin.isTTY) throw new Error("Credential registration requires a private input pipe");
@@ -19,6 +20,9 @@ async function run_credential_admin(args: string[], directory: string | undefine
   if (directory === undefined) throw new Error("Missing Agent Secret Store directory");
   const store = open_agent_secret_store(directory);
   if (command === "register" && args.length === 1) return store.register_credential(await read_credential_input());
+  if (command === "register" && ref === "--interactive" && args.length === 2) {
+    return store.register_credential(await read_credential_from_terminal());
+  }
   if (ref !== undefined && args.length === 2) {
     if (command === "get") return store.get_credential_metadata(ref);
     if (command === "revoke") {
