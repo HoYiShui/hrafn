@@ -19,8 +19,12 @@ export const testnet_target_status = z.enum(["open", "partially_filled", ...test
 export const protected_parent_cancel_warning = "按 Hyperliquid 官方说明，父单部分成交时附属 TP/SL 尚未放置。主动撤余会使已成交部分失去附属保护，交易所会取消所有附属 TP/SL。保证金不足取消则按父单全成处理。各目标实际状态须独立查询。";
 export const protected_leg_cancel_warning = "仅撤销这一保护子单。该腿可能停止提供保护，其余订单状态、成交和覆盖量须独立核对。";
 
-export function get_protected_cancel_warning(basis: ProtectedCancelBasis) {
-  return basis.identity.role === "parent" ? protected_parent_cancel_warning : protected_leg_cancel_warning;
+export function get_protected_cancel_warning(basis: ProtectedCancelBasis, filled_quantity?: string) {
+  if (basis.identity.role !== "parent") return protected_leg_cancel_warning;
+  if (filled_quantity === "0") {
+    return "仅撤销这一零成交父单。附属 TP/SL 的状态须独立查询。若预检核实父单已部分成交，须更新展示并重新批准。";
+  }
+  return protected_parent_cancel_warning;
 }
 
 export function get_previous_testnet_cancel(db: DatabaseSync, account_ref: string, order_ref: string) {
@@ -289,6 +293,13 @@ export function record_protected_cancel_preflight_blocker_if_verified(db: Databa
 
 const saved_status_observation = saved_observation.extend({ source: z.literal("rest_order_status"), lookup: order_lookup });
 
+function get_protected_child_activation(snapshots: ReadonlyMap<string, readonly OrderSnapshot[]>, orders: readonly TestnetOrderIdentity[]) {
+  const child_cloids = new Set(orders.filter(order => order.role !== "parent").map(order => order.cloid));
+  return [...snapshots.values()].flat().find(snapshot => child_cloids.has(snapshot.cloid)
+    && (snapshot.shape === "activated" || snapshot.native_status === "triggered"
+      || (snapshot.quantity !== null && snapshot.quantity !== "0")));
+}
+
 export function get_saved_protected_cancel_blocker(db: DatabaseSync, access: TestnetReadAccess,
   scope: ProtectedCancelApproval, market: string, basis: ProtectedCancelBasis, preflight_ref?: string) {
   const placement = get_protected_cancel_evidence_placement(db, access, scope, market, basis);
@@ -321,7 +332,11 @@ export function get_saved_protected_cancel_blocker(db: DatabaseSync, access: Tes
     if (evidence.reason !== "cancel_basis_changed") return evidence;
     changed ??= evidence;
   }
-  return changed;
+  if (changed || conflict || identity.role !== "parent" || scope.filled_quantity !== "0") return changed;
+  const activation = get_protected_child_activation(list_testnet_order_snapshots_by_oid(db, placement.scope), placement.request.orders);
+  if (activation?.observation_ref) {
+    return { status: "open", reason: "cancel_basis_changed", observation_ref: activation.observation_ref } as const;
+  }
 }
 
 export function get_protected_cancel_target(db: DatabaseSync, access: TestnetReadAccess,
@@ -340,7 +355,10 @@ export function get_protected_cancel_target(db: DatabaseSync, access: TestnetRea
   let parent: z.output<typeof protected_parent_anchor> | undefined;
   let parent_created_at: number | undefined;
   if (identity.role === "parent") {
-    if (target.parent_order_id !== null || target.status === "open" || !target.filled_quantity || target.filled_quantity === "0") return;
+    if (target.parent_order_id !== null || target.filled_quantity === null) return;
+    if (target.status === "open") {
+      if (target.filled_quantity !== "0" || get_protected_child_activation(snapshots, request.orders)) return;
+    } else if (target.filled_quantity === "0") return;
   } else {
     const raw_parent = db.prepare(`${select_protected_order} AND o.id=?`).get(...args, target.parent_order_id);
     const original = get_verified_protected_order(db, raw_parent, parent_identity, access.account_ref, market, sent_at, now);
