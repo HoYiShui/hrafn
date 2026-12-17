@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { z } from "zod";
-import { preference_change, preference_receipt, preference_state } from "../../src/contracts/preferences.js";
+import { config_status, preference_change, preference_receipt, preference_state } from "../../src/contracts/preferences.js";
 import { database_operations } from "../../src/store/db-operations.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 
 const global_path = "/v1/preferences/global";
+const global_status_path = "/v1/config/status/global";
 const state_response = preference_state.extend({ schema_version: z.literal(1) });
+const status_response = config_status.extend({ schema_version: z.literal(1) });
 const receipt_response = preference_receipt.extend({ schema_version: z.literal(1) });
 const change = { action: "set", key: "language", value: "fr-FR", expected_version: 0, confirmed: true } as const;
 
@@ -22,6 +25,15 @@ function request(port: number, path: string, token?: string, body?: unknown, id?
     ...(body !== undefined && { body: typeof body === "string" ? body : JSON.stringify(body) }),
     signal: AbortSignal.timeout(6000),
   });
+}
+
+async function get_config_status_for_tests(port: number, token: string, session_ref?: string) {
+  const path = session_ref ? `/v1/config/status/session/${session_ref}` : global_status_path;
+  const response = await request(port, path, token);
+  assert.equal(response.status, 200);
+  const text = await response.text();
+  assert.equal(text.includes(token), false);
+  return status_response.parse(JSON.parse(text));
 }
 
 async function assert_http_error(response: Response, status: number, code: string) {
@@ -50,7 +62,20 @@ test("the real CLI resolves defaults, overrides and inheritance and recovers a w
     assert.equal(result.stderr, "");
     return JSON.parse(result.stdout);
   };
+  async function read_status(selector: string, ref?: string) {
+    const result = await f.cli(["config", "status", selector], "", env);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, "");
+    const status = await get_config_status_for_tests(f.port, token, ref);
+    assert.deepEqual(JSON.parse(result.stdout), status);
+    return status;
+  }
   const initial = await cli([session]);
+  const initial_status = await read_status(session, session_ref);
+  assert.deepEqual(initial_status, { schema_version: 1, kind: "config_status", resource: "preferences",
+    scope: initial.scope, owner_role: "agent", desired_version: { scope_version: 0, global_version: 0 }, latest_change: null,
+    active_run: { state: "no_active_run" }, resolution: { state: "ready_for_new_run", effective_version: initial_status.desired_version,
+      failure_reason: null, explicit: initial.explicit, effective: initial.effective } });
   assert.deepEqual(initial, { schema_version: 1, kind: "preferences", scope: { kind: "session", session_ref }, version: 0, global_version: 0,
     explicit: { language: null, timezone: null }, effective: {
       language: { source: "default", value: "auto", source_version: 0 },
@@ -81,6 +106,12 @@ test("the real CLI resolves defaults, overrides and inheritance and recovers a w
   assert.equal(following.version, 0);
   assert.equal(following.global_version, 2);
   assert.deepEqual(following.effective.language, { source: "global", value: "de", source_version: 2 });
+  const inheriting_status = await read_status(`session:${second_ref}`, second_ref);
+  assert.deepEqual(inheriting_status.desired_version, { scope_version: 0, global_version: 2 });
+  assert.deepEqual(inheriting_status.resolution, { state: "ready_for_new_run", effective_version: inheriting_status.desired_version,
+    failure_reason: null, explicit: following.explicit, effective: following.effective });
+  assert.deepEqual(inheriting_status.active_run, { state: "no_active_run" });
+  assert.equal(inheriting_status.latest_change, null);
   const still_overridden = await cli([session]);
   assert.equal(still_overridden.version, 1);
   assert.equal(still_overridden.global_version, 2);
@@ -105,6 +136,22 @@ test("the real CLI resolves defaults, overrides and inheritance and recovers a w
   assert.equal(sql.prepare("SELECT count(*) AS n FROM preference_requests").get()?.n, 5);
   assert.deepEqual({ ...sql.prepare("SELECT version, language FROM preferences WHERE session_id = ?").get(session_ref) },
     { version: 2, language: null });
+  const global_status = await read_status("global");
+  assert.deepEqual(global_status.desired_version, { scope_version: 3, global_version: 3 });
+  assert.deepEqual(global_status.latest_change, { request_id: "clear-global", version: 3, expected_version: 2,
+    action: "clear", key: "language", changed_at_ms: global_status.latest_change?.changed_at_ms });
+  const cleared_status = await read_status(session, session_ref);
+  assert.equal(cleared_status.latest_change?.request_id, "clear");
+  assert.equal(cleared_status.resolution.state, "ready_for_new_run");
+  assert.deepEqual(cleared_status.resolution.effective.language, initial.effective.language);
+  assert.deepEqual(sql.prepare(`SELECT scope_key,version,expected_version,request_id,action,key,previous_value,language,timezone
+    FROM preference_changes ORDER BY scope_key,version`).all().map(row => Object.values(row)), [
+    [session_ref, 1, 0, "local-language", "set", "language", null, "ja", null],
+    [session_ref, 2, 1, "clear", "clear", "language", "ja", null, null],
+    ["global", 1, 0, "global-language", "set", "language", null, "fr-FR", null],
+    ["global", 2, 1, "global-next", "set", "language", "fr-FR", "de", null],
+    ["global", 3, 2, "clear-global", "clear", "language", "de", null, null],
+  ]);
 });
 
 test("management authorization is opt-in and isolated from both ordinary and tool credentials", { timeout: 30_000 }, async t => {
@@ -114,26 +161,35 @@ test("management authorization is opt-in and isolated from both ordinary and too
   const tool_port = await reserve_port_for_tests();
   const disabled = await f.start();
   await assert_http_error(await request(f.port, global_path, management), 401, "UNAUTHORIZED");
+  await assert_http_error(await request(f.port, global_status_path, management), 401, "UNAUTHORIZED");
   await assert_http_error(await request(f.port, global_path, f.token, change, "denied"), 401, "UNAUTHORIZED");
-  const missing_config = await f.cli(["preferences", "global"]);
-  assert.equal(missing_config.status, 7);
-  assert.deepEqual(JSON.parse(missing_config.stderr), { schema_version: 1, error: { code: "API_CONFIG" } });
+  for (const args of [["preferences", "global"], ["config", "status", "global"]]) {
+    const missing_config = await f.cli(args);
+    assert.equal(missing_config.status, 7);
+    assert.deepEqual(JSON.parse(missing_config.stderr), { schema_version: 1, error: { code: "API_CONFIG" } });
+  }
   disabled.child.kill("SIGTERM");
   assert.equal((await disabled.finished).status, 0);
   await f.start({ API_AUTH_TOKEN: undefined, CONFIG_AUTH_TOKEN: management, TOOL_RUNTIME_PORT: String(tool_port), TOOL_RUNTIME_TOKEN: tools });
   for (const token of [undefined, f.token, tools]) {
     await assert_http_error(await request(f.port, global_path, token), 401, "UNAUTHORIZED");
+    await assert_http_error(await request(f.port, global_status_path, token), 401, "UNAUTHORIZED");
     await assert_http_error(await request(f.port, global_path, token, change, "denied"), 401, "UNAUTHORIZED");
   }
   await assert_http_error(await request(f.port, "/v1/health", management), 401, "UNAUTHORIZED");
   await assert_http_error(await request(tool_port, global_path, tools, change, "denied"), 401, "UNAUTHORIZED");
+  await assert_http_error(await request(tool_port, global_status_path, tools), 401, "UNAUTHORIZED");
+  await assert_http_error(await request(f.port, global_status_path, management, change), 404, "NOT_FOUND");
+  assert.deepEqual((await get_config_status_for_tests(f.port, management)).desired_version, { scope_version: 0, global_version: 0 });
   await assert_http_error(await request(tool_port, "/v1/tools", management, {}), 401, "UNAUTHORIZED");
   const allowed = await request(f.port, global_path, management);
   assert.equal(allowed.status, 200);
   const text = await allowed.text();
   assert.equal(JSON.parse(text).version, 0);
   for (const token of [management, tools, f.token]) assert.equal(text.includes(token), false);
-  for (const name of ["get_preferences", "update_preference"]) assert.equal(Object.hasOwn(database_operations, name), false);
+  for (const name of ["get_preferences", "get_config_status", "update_preference"]) {
+    assert.equal(Object.hasOwn(database_operations, name), false);
+  }
 });
 
 test("HTTP validates the write contract and admits one writer per scope version", { timeout: 25_000 }, async t => {
@@ -182,8 +238,68 @@ test("HTTP validates the write contract and admits one writer per scope version"
   await assert_http_error(await read(session_path), 409, "SESSION_ARCHIVED");
   await assert_http_error(await write({ ...valid_change, value: "UTC" }, "session-timezone", session_path), 409, "SESSION_ARCHIVED");
   await assert_http_error(await write({ ...valid_change, expected_version: 1 }, "archived", session_path), 409, "SESSION_ARCHIVED");
+  const status_path = `/v1/config/status/session/${session_ref}`;
+  await assert_http_error(await read(status_path), 409, "SESSION_ARCHIVED");
+  await assert_http_error(await read("/v1/config/status/session/invalid"), 400, "INVALID_SCOPE");
+  await assert_http_error(await read(`/v1/config/status/session/${randomUUID()}`), 404, "NOT_FOUND");
+  await assert_http_error(await read(`${global_status_path}?scope=session`), 400, "INVALID_QUERY");
+  const archived = await f.cli(["config", "status", `session:${session_ref}`], "", { CONFIG_AUTH_TOKEN: management });
+  assert.equal(archived.status, 10);
+  assert.deepEqual(JSON.parse(archived.stderr), { schema_version: 1, error: { code: "SESSION_ARCHIVED" } });
   assert.equal(sql.prepare("SELECT count(*) AS n FROM preference_requests").get()?.n, 2);
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM preference_changes").get()?.n, 2);
   assert.deepEqual(activity.get(), before);
+});
+
+test("legacy receipts survive upgrade and an audit failure rolls back the entire write", { timeout: 30_000 }, async t => {
+  const f = await create_core_fixture_for_tests(t);
+  const management = randomUUID();
+  const env = { CONFIG_AUTH_TOKEN: management };
+  const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
+  const fingerprint = createHash("sha256").update(JSON.stringify(["global", 0, "set", "language", "fr-FR"])).digest("hex");
+  using db = new DatabaseSync(f.db, { timeout: 2000 });
+  db.exec(`${schema}
+    DROP TABLE preference_changes;
+    INSERT INTO preferences (scope_key,version,language) VALUES ('global',1,'fr-FR');`);
+  db.prepare("INSERT INTO preference_requests VALUES ('legacy',?,1)").run(fingerprint);
+  const core = await f.start(env);
+  const read = () => get_config_status_for_tests(f.port, management);
+  assert.equal((await read()).latest_change, null);
+  assert.deepEqual((await read()).desired_version, { scope_version: 1, global_version: 1 });
+  const retry = await request(f.port, global_path, management, change, "legacy");
+  assert.equal(retry.status, 200);
+  assert.equal(receipt_response.parse(await retry.json()).version, 1);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM preference_changes").get()?.n, 0);
+
+  db.exec(`CREATE TRIGGER test_audit_failure BEFORE INSERT ON preference_changes
+    BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;`);
+  const update = { ...change, value: "ja", expected_version: 1 };
+  await assert_http_error(await request(f.port, global_path, management, update, "next"), 503, "CORE_UNAVAILABLE");
+  assert.equal(db.prepare("SELECT language FROM preferences WHERE scope_key='global'").get()?.language, "fr-FR");
+  assert.equal(db.prepare("SELECT count(*) AS n FROM preference_requests").get()?.n, 1);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM preference_changes").get()?.n, 0);
+  db.exec("DROP TRIGGER test_audit_failure");
+  assert.equal((await request(f.port, global_path, management, update, "next")).status, 200);
+  assert.deepEqual({ ...db.prepare("SELECT expected_version,version,previous_value,language,timezone FROM preference_changes").get() },
+    { expected_version: 1, version: 2, previous_value: "fr-FR", language: "ja", timezone: null });
+  const before = await read();
+  core.child.kill("SIGTERM");
+  assert.equal((await core.finished).status, 0);
+  await f.start(env);
+  assert.deepEqual(await read(), before);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM preference_requests").get()?.n, 2);
+  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+
+  // Simulate an invalid value left by an out-of-band writer of a legacy DB.
+  const raw = "invalid synthetic value";
+  db.prepare("UPDATE preferences SET timezone=? WHERE scope_key='global'").run(raw);
+  const failed = await read();
+  assert.deepEqual(failed.desired_version, { scope_version: 2, global_version: 2 });
+  assert.deepEqual(failed.resolution, { state: "failed", effective_version: null, failure_reason: "INVALID_STORED_PREFERENCES" });
+  const status = await f.cli(["config", "status", "global"], "", env);
+  assert.equal(status.status, 0, status.stderr);
+  assert.equal(status.stdout.includes(raw), false);
+  assert.deepEqual(JSON.parse(status.stdout), failed);
 });
 
 test("model requests use scoped preferences from the first persisted request of each Run", { timeout: 90_000 }, async t => {
@@ -296,14 +412,24 @@ test("model requests use scoped preferences from the first persisted request of 
     await finish(ref, response);
     return body;
   }
+  const status = (session?: string) => get_config_status_for_tests(app.port, config_token, session);
+  const queued = await send_message(a, "默认偏好");
+  assert.deepEqual((await status(a)).active_run, { state: "no_active_run" });
+  assert.deepEqual((await status()).active_run, { state: "no_active_run" });
   const agent = await start_agent();
-  await round(a, "默认偏好", "auto", null);
+  await finish(queued, (await capture("auto", null, a)).response);
   const legacy = await send_message(null, "默认 General 请求");
   const first = await capture("auto", null, null);
   const legacy_request = requests.get(legacy)?.request_json;
   assert.equal(typeof legacy_request, "string");
   await cli(["global", "set", "language", "fr-FR"], 0);
   await write(global_path, { ...change, key: "timezone", value: "Europe/Paris", expected_version: 1 });
+  const during_first = await status();
+  assert.deepEqual(during_first.desired_version, { scope_version: 2, global_version: 2 });
+  assert.equal(during_first.resolution.state, "ready_for_new_run");
+  assert.deepEqual(during_first.resolution.effective_version, during_first.desired_version);
+  assert.deepEqual(during_first.active_run, { state: "adopted", run_ref: run.get(legacy)?.id, run_status: "running",
+    applied_version: { scope_version: 0, global_version: 0 } });
   first.response.writeHead(503).end("{}");
   const legacy_retry = await capture("auto", null, null);
   assert.deepEqual(legacy_retry.body, first.body);
@@ -333,9 +459,17 @@ test("model requests use scoped preferences from the first persisted request of 
   core.child.kill("SIGTERM");
   assert.equal((await core.finished).status, 0);
   await app.start(core_env);
+  const offline = await status(a);
+  assert.deepEqual(offline.desired_version, { scope_version: 0, global_version: 4 });
+  assert.equal(offline.active_run.state, "adopted");
+  assert.deepEqual(offline.active_run.applied_version, { scope_version: 0, global_version: 2 });
+  assert.equal(offline.active_run.run_ref, a_run);
+  assert.deepEqual((await status(b)).active_run, { state: "no_active_run" });
   await start_agent();
   const a_retry = await capture("fr-FR", "Europe/Paris", a);
   assert.deepEqual(a_retry.body, a_first.body);
+  const recovered = (await status(a)).active_run;
+  assert.deepEqual(recovered, { ...offline.active_run, run_status: "running" });
   reply(a_retry.response, "build_session_context");
   const a_followup = await capture("fr-FR", "Europe/Paris", a);
   assert.equal(a_followup.body.system, a_first.body.system);
@@ -350,7 +484,12 @@ test("model requests use scoped preferences from the first persisted request of 
   assert.equal(requests.all(a_ref).length, 2);
   assert.equal(requests.get(a_ref)?.request_json, a_request);
 
-  await round(a, "下一轮继承更新", "de-DE", "America/New_York");
+  const next = await send_message(a, "下一轮继承更新");
+  const next_request = await capture("de-DE", "America/New_York", a);
+  const next_status = await status(a);
+  assert.deepEqual(next_status.active_run, { state: "adopted", run_ref: run.get(next)?.id, run_status: "running",
+    applied_version: { scope_version: 0, global_version: 4 } });
+  await finish(next, next_request.response);
   await round(null, "重启后的 General", "de-DE", "America/New_York");
   await round(b, "覆盖继续生效", "ja", "Asia/Tokyo");
   await cli([`session:${b}`, "clear", "language"], 2);

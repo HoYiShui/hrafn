@@ -91,6 +91,7 @@ test("unknown versions and unknown catalogs are rejected without changing the ex
     ["empty-v1", "PRAGMA user_version = 1"],
     ["foreign-v1", "CREATE TABLE unrelated (id INTEGER); PRAGMA user_version = 1"],
     ["partial-preferences", `${schema}\nDROP TABLE preference_requests;`],
+    ["partial-preference-changes", `${schema}\nDROP TRIGGER preference_changes_no_delete;`],
   ] as const) {
     const path = join(dir, `${name}.sqlite`);
     {
@@ -124,7 +125,7 @@ test("independent processes converge on one initialized file and enforce connect
     assert.deepEqual(await proc.exit, [0, null]);
   }
   using db = new DatabaseSync(path);
-  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 33);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 34);
 });
 
 for (const before_market of [false, true]) {
@@ -133,7 +134,7 @@ for (const before_market of [false, true]) {
     {
       using db = new DatabaseSync(path);
       db.exec(schema);
-      db.exec("DROP TABLE preference_requests; DROP TABLE preferences;");
+      db.exec("DROP TABLE preference_changes; DROP TABLE preference_requests; DROP TABLE preferences;");
       if (before_market) db.exec("DROP TABLE market_watch_state;");
       db.exec(`INSERT INTO trading_systems VALUES ('system', 'Synthetic', 'draft', 0, 0);
         INSERT INTO trading_sessions (id, system_id, status, route_json, schema_version, created_at)
@@ -144,7 +145,7 @@ for (const before_market of [false, true]) {
       await db.close();
     }
     using read = new DatabaseSync(path, { readOnly: true });
-    for (const table of ["preferences", "preference_requests", "market_watch_state"]) {
+    for (const table of ["preferences", "preference_requests", "preference_changes", "market_watch_state"]) {
       assert.equal(read.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n, 0);
     }
     assert.equal(read.prepare("SELECT status FROM trading_sessions WHERE id = 'session'").get()?.status, "active");

@@ -383,10 +383,13 @@ for (const restart of ["core", "agent"]) {
     assert.equal(db.prepare("SELECT count(*) AS n FROM outbox_messages").get()?.n, 2);
     const states = db.prepare("SELECT state_json FROM checkpoints ORDER BY sequence").all()
       .map(row => JSON.parse(String(row.state_json)));
-    assert.deepEqual(states.map(row => row.kind), ["run_input", "model_result", "tool_result", "run_input", "model_result", "tool_result"]);
+    assert.deepEqual(states.map(row => row.kind), [
+      "run_input", "preference_adoption", "model_result", "tool_result", "run_input", "model_result", "tool_result",
+    ]);
     assert.equal(states[0].active_input_ref, ref);
-    assert.equal(states[3].active_input_ref, later);
-    assert.deepEqual(states[2].completed_tool_result, [
+    assert.deepEqual(states[1], { version: 1, kind: "preference_adoption", applied_version: { scope_version: 0, global_version: 0 } });
+    assert.equal(states[4].active_input_ref, later);
+    assert.deepEqual(states[3].completed_tool_result, [
       { tool_call_ref: first.host.tool_call_ref, tool_use_id: "done", status: "succeeded" },
       { tool_call_ref: rows[1]?.id, tool_use_id: "second", status: "succeeded" },
     ]);

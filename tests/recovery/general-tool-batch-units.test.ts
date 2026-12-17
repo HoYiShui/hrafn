@@ -64,7 +64,10 @@ test("two same-name calls retain separate ToolCallRefs and one business effect t
   assert.notEqual(two.tool_call_ref, "use-two");
   const checkpoints = sql.prepare("SELECT * FROM checkpoints ORDER BY sequence");
   const before_tools = checkpoints.all();
-  assert.deepEqual(before_tools.map(row => JSON.parse(String(row.state_json)).kind), ["run_input", "model_result"]);
+  assert.deepEqual(before_tools.map(row => JSON.parse(String(row.state_json)).kind), ["run_input", "preference_adoption", "model_result"]);
+  assert.deepEqual(JSON.parse(String(before_tools[1]?.state_json)), {
+    version: 1, kind: "preference_adoption", applied_version: { scope_version: 0, global_version: 0 },
+  });
 
   const next = await record_inbound_event(db, authorization, {
     source_event_id: "next", kind: "user_message", payload_json: '{"text":"Later synthetic question"}',

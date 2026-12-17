@@ -73,6 +73,15 @@ General uses global values. A TradingSession uses its override for each setting 
 
 `auto` follows the active user's language. An explicit language tag sets the language of model-generated replies. The built-in timezone has no effect on model requests until a timezone is explicitly set at global or Session scope. A configured timezone adds local display times alongside source timestamps in model-generated prose. Required UTC times, fixed notifications, sampling, candle close boundaries, trading semantics, and permissions retain their existing rules.
 
+## Check preference status
+
+Run `hrafn config status global` or `hrafn config status "session:$sid"`. The read-only management API returns the same JSON with `GET /v1/config/status/global` or `GET /v1/config/status/session/<session_ref>` and the same `CONFIG_AUTH_TOKEN` Bearer credential.
+
+- `desired_version` reports the committed scope version and the global version read in the same SQLite snapshot. A Session can inherit a new global value without its own version changing.
+- `resolution.state: ready_for_new_run` includes the resolved version, explicit values and per-field source and source version. The `agent` role takes this snapshot when it first persists an Anthropic request. `failure_reason` is `null` on success. `INVALID_STORED_PREFERENCES` reports a validation failure with a null effective version and omits those values.
+- `active_run.state: adopted` identifies the version recorded by a queued or running AgentRun when it persisted its first model request. It can differ from the version ready for a new Run. The other states are `no_active_run`, `awaiting_model_request`, `unsupported_model`, and `version_unknown` for a saved request without version evidence. These states describe durable records. They do not report Agent liveness or model delivery.
+- `latest_change` identifies the request that wrote the current version of the selected scope, when that write has a change record. The value is `null` for built-in version `0` and pre-existing versions without a change record. SQLite retains the full record of each new write, including the previous value of the changed field and the resulting explicit values.
+
 ## Read Session facts
 
 Use `account-read <account_ref>` to see the current read authorization. To change it, supply `grant` or `revoke`, `--revision` with the reported revision, and `--confirm`. Use `facts <session_ref> --refresh` after confirming the separate account binding. [Account setup and replay commands](../../docs/READ_ONLY_FACTS.md)

@@ -13,7 +13,8 @@ const usage = `Usage: pnpm dev --help
        pnpm start:reconciler
 
 Starts core, agent and reconciler in isolated processes. Set API_AUTH_TOKEN to enable the loopback API.
-Agent needs HRAFN_DB_PATH, TOOL_RUNTIME_PORT, TOOL_RUNTIME_TOKEN, ANTHROPIC_API_KEY and LLM_MODEL.
+Agent needs HRAFN_DB_PATH, TOOL_RUNTIME_PORT, TOOL_RUNTIME_TOKEN and LLM_MODEL.
+Use ANTHROPIC_API_KEY or HRAFN_AGENT_SECRET_DIR with HRAFN_MODEL_CREDENTIAL_REF.
 Set ANTHROPIC_MAX_TOKENS only when the selected Messages endpoint requires max_tokens.
 Reconciler needs HRAFN_DB_PATH and either HRAFN_HL_TESTNET_READ or the simulator read settings.
 Every selected role must pass preflight before any role starts.

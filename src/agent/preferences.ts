@@ -1,15 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
-import { model_preferences, type ModelPreferences } from "../contracts/preferences.js";
+import { build_model_preferences, get_preference_versions, model_preferences, type ModelPreferences } from "../contracts/preferences.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { get_preferences } from "../store/preferences.js";
 
-export function get_model_preferences(db: DatabaseSync, scope: RunClaim["scope"]): ModelPreferences | undefined {
+export function get_model_preferences(db: DatabaseSync, scope: RunClaim["scope"]) {
   const state = get_preferences(db, scope.kind === "general" ? { kind: "global" } : { kind: "session", session_ref: scope.session_ref });
   if (state.kind !== "preferences") return;
-  const language = state.effective.language.value;
-  const timezone = state.effective.timezone.source === "default" ? null : state.effective.timezone.value;
-  if (language === "auto" && timezone === null) return;
-  return model_preferences.parse({ version: 1, kind: "model_preferences", language, timezone });
+  return { preferences: build_model_preferences(state), applied_version: get_preference_versions(state) };
 }
 
 export function get_model_preferences_from_run(db: DatabaseSync, run: RunClaim["run_ref"]): ModelPreferences | undefined {

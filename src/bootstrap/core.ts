@@ -7,7 +7,7 @@ import { route_preference_request } from "../adapters/http/preferences.js";
 import { route_tool_request } from "../adapters/http/tools.js";
 import { loopback } from "../adapters/http/protocol.js";
 import { reject_http, start_http } from "../adapters/http/server.js";
-import { is_preference_path } from "../contracts/preferences.js";
+import { is_preference_management_path } from "../contracts/preferences.js";
 import { create_telegram_client } from "../adapters/telegram/client.js";
 import { poll_telegram, type TelegramPollStatus } from "../adapters/telegram/poll.js";
 import { create_telegram_proposal_sends } from "../adapters/telegram/proposal-send.js";
@@ -66,7 +66,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
       const api = config.api;
       const api_auth = api.kind === "enabled" ? api.auth_token : undefined;
       const stop_http = api.kind === "enabled" ? await start_http(api, async request => {
-        if (is_preference_path(request.pathname)) return route_preference_request(sessions, request);
+        if (is_preference_management_path(request.pathname)) return route_preference_request(sessions, request);
         if (!api_auth) reject_http(401, "UNAUTHORIZED");
         return route_api_request(db, request, poll_status, sessions, api_auth, telegram);
       }, shutdown.signal) : undefined;
