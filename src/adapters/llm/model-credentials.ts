@@ -4,6 +4,7 @@ import {
   type Stats,
 } from "node:fs";
 import { isAbsolute, join, resolve, sep } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { loopback } from "../http/protocol.js";
 
@@ -70,6 +71,26 @@ export function open_agent_secret_store(directory: string) {
     }
   }
 
+  function with_credential_lock<T>(operation: () => T): T {
+    check_directory();
+    const path = join(directory, ".messages-lock.sqlite");
+    let stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) {
+      try { writeFileSync(path, "", { flag: "wx", mode: 0o600 }); }
+      catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+      }
+      stat = lstatSync(path);
+    }
+    check_file(stat);
+    if (stat.size !== 0) throw new Error("Invalid model credential lock file");
+    // Keep this inode for all processes. The transaction performs no writes and
+    // closing the connection (or exiting the process) releases its OS lock.
+    using lock = new DatabaseSync(path, { timeout: 1000 });
+    lock.exec("BEGIN IMMEDIATE");
+    return operation();
+  }
+
   function sync_directory(): void {
     const fd = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     try { fsyncSync(fd); }
@@ -112,19 +133,24 @@ export function open_agent_secret_store(directory: string) {
     },
     revoke_credential(ref: string) {
       const path = get_path(ref);
-      try {
-        check_file(lstatSync(path));
-        unlinkSync(path);
-      } catch (error) {
-        if (!is_missing(error)) throw error;
-      }
-      sync_directory();
+      with_credential_lock(() => {
+        try {
+          check_file(lstatSync(path));
+          unlinkSync(path);
+        } catch (error) {
+          if (!is_missing(error)) throw error;
+        }
+        sync_directory();
+      });
     },
-    get_messages_key(ref: string, base_url: string) {
-      // The record schema checks the Messages purpose on every read.
-      const record = read_credential(ref);
-      if (record.base_url !== base_url) throw new Error("Model credential target changed");
-      return record.api_key;
+    dispatch_messages(ref: string, base_url: string, send: (key: string) => Promise<Response>) {
+      return with_credential_lock(() => {
+        // The record schema checks the Messages purpose on every read.
+        const record = read_credential(ref);
+        if (record.base_url !== base_url) throw new Error("Model credential target changed");
+        // send calls native fetch synchronously. Release the lock before awaiting its response.
+        return send(record.api_key);
+      });
     },
   };
 }

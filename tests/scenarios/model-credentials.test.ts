@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
-  chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
+  chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -106,6 +106,128 @@ test("local credential administration returns metadata and rejects unsafe paths,
     assert.deepEqual(JSON.parse(result.stdout), { credential_ref, status: "revoked" });
   }
   assert.equal((await admin(["get", credential_ref])).status, 1);
+});
+
+async function start_credential_dispatch_for_tests(t: TestContext, pause_at: "fetch" | "request") {
+  const directory = create_credential_directory_for_tests(t);
+  const key = randomUUID();
+  const requests: { has_key: boolean; response: ServerResponse }[] = [];
+  const server = createServer((req, response) => {
+    req.resume();
+    req.on("end", () => requests.push({ has_key: req.headers["x-api-key"] === key, response }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    const closed = new Promise<void>(resolve => server.close(() => resolve()));
+    server.closeAllConnections();
+    return closed;
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const base_url = `http://127.0.0.1:${address.port}`;
+  const registered = await run_credential_admin_for_tests(directory, ["register"], JSON.stringify({
+    purpose: "messages", base_url, api_key: key,
+  }));
+  assert.equal(registered.status, 0, registered.stderr);
+  const { credential_ref: ref } = JSON.parse(registered.stdout) as { credential_ref: string };
+  const resume_path = join(dirname(directory), "resume");
+  const proc = run_entry_for_tests("tests/scenarios/model-credential-dispatch.ts", [directory, ref, base_url, pause_at, resume_path], {});
+  t.after(async () => { proc.child.kill("SIGKILL"); await proc.finished; });
+  await wait_for_for_tests(() => proc.stdout === "paused\n");
+  return { directory, ref, key, proc, requests, resume: () => writeFileSync(resume_path, ""),
+    revoke: () => run_credential_admin_for_tests(directory, ["revoke", ref]) };
+}
+
+test("credential revocation and native fetch handoff are serialized across processes", { timeout: 20_000 }, async t => {
+  const fixture = await start_credential_dispatch_for_tests(t, "fetch");
+  const { directory, ref, key, proc, requests } = fixture;
+  const attempted = await fixture.revoke();
+  fixture.resume();
+  await wait_for_for_tests(() => requests.length > 0 || proc.stdout.includes("first:"));
+  if (attempted.status === 0) {
+    assert.equal(requests.filter(request => request.has_key).length, 0,
+      "loopback received the old key after the independent revocation reported success");
+  }
+  assert.equal(attempted.status, 1);
+  assert.equal(attempted.stdout, "");
+  assert.equal(attempted.stderr, "Agent model credential operation failed\n");
+  const lock_name = ".messages-lock.sqlite";
+  assert.deepEqual(readdirSync(directory).sort(), [lock_name, ref]);
+  const lock = statSync(join(directory, lock_name));
+  assert.equal(lock.size, 0);
+  assert.equal(lock.mode & 0o7777, 0o600);
+  assert.equal(requests.length, 1);
+  assert.ok(requests[0]!.has_key);
+
+  const revoked = await fixture.revoke();
+  assert.equal(revoked.status, 0, revoked.stderr);
+  assert.deepEqual(JSON.parse(revoked.stdout), { credential_ref: ref, status: "revoked" });
+  assert.equal(proc.stdout, "paused\nnative_fetch\n");
+  requests[0]!.response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+    id: "msg_synthetic", type: "message", role: "assistant", model: "synthetic-model",
+    content: [{ type: "text", text: "Synthetic answer" }], stop_reason: "end_turn", stop_sequence: null,
+    usage: { input_tokens: 10, output_tokens: 5 },
+  }));
+  const finished = await proc.finished;
+  assert.equal(finished.status, 0, finished.stderr);
+  assert.equal(finished.stdout, "paused\nnative_fetch\nfirst:reply\nsecond:unavailable\n");
+  assert.ok(!(finished.stdout + finished.stderr + revoked.stdout + revoked.stderr).includes(key));
+  assert.deepEqual(readdirSync(directory), [lock_name]);
+  assert.equal(requests.length, 1);
+});
+
+test("successful revocation before handoff blocks an already initialized Messages client", { timeout: 15_000 }, async t => {
+  const fixture = await start_credential_dispatch_for_tests(t, "request");
+  const revoked = await fixture.revoke();
+  assert.equal(revoked.status, 0, revoked.stderr);
+  fixture.resume();
+  const finished = await fixture.proc.finished;
+  assert.equal(finished.status, 0, finished.stderr);
+  assert.equal(finished.stdout, "paused\nfirst:unavailable\n");
+  assert.equal(fixture.requests.length, 0);
+});
+
+test("credential revocation recovers after the process at handoff is killed", { timeout: 15_000 }, async t => {
+  const fixture = await start_credential_dispatch_for_tests(t, "fetch");
+  using probe = new DatabaseSync(join(fixture.directory, ".messages-lock.sqlite"), { timeout: 0 });
+  assert.throws(() => probe.exec("BEGIN IMMEDIATE"), { errcode: 5 });
+  fixture.proc.child.kill("SIGKILL");
+  assert.equal((await fixture.proc.finished).signal, "SIGKILL");
+  const revoked = await fixture.revoke();
+  assert.equal(revoked.status, 0, revoked.stderr);
+  assert.deepEqual(JSON.parse(revoked.stdout), { credential_ref: fixture.ref, status: "revoked" });
+  assert.ok(!existsSync(join(fixture.directory, fixture.ref)));
+  assert.equal(fixture.requests.length, 0);
+});
+
+test("revocation reports failure if the credential deletion cannot be synchronized", { timeout: 15_000 }, async t => {
+  const directory = create_credential_directory_for_tests(t);
+  const registered = await run_credential_admin_for_tests(directory, ["register"], JSON.stringify({
+    purpose: "messages", base_url: "http://127.0.0.1:1", api_key: randomUUID(),
+  }));
+  assert.equal(registered.status, 0, registered.stderr);
+  const { credential_ref: ref } = JSON.parse(registered.stdout) as { credential_ref: string };
+  const fail_directory_sync = `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const fsync = fs.fsyncSync;
+    fs.fsyncSync = fd => {
+      if (fs.fstatSync(fd).isDirectory()) throw Object.assign(new Error("Synthetic fsync failure"), { code: "EIO" });
+      fsync(fd);
+    };
+    syncBuiltinESMExports();
+  `;
+  const failed = await run_entry_for_tests("src/bootstrap/agent-credentials.ts", ["revoke", ref], {
+    HRAFN_AGENT_SECRET_DIR: directory, NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(fail_directory_sync)}`,
+  }).finished;
+  assert.equal(failed.status, 1);
+  assert.equal(failed.stdout, "");
+  assert.equal(failed.stderr, "Agent model credential operation failed\n");
+  assert.ok(!existsSync(join(directory, ref)));
+  const retried = await run_credential_admin_for_tests(directory, ["revoke", ref]);
+  assert.equal(retried.status, 0, retried.stderr);
+  assert.deepEqual(JSON.parse(retried.stdout), { credential_ref: ref, status: "revoked" });
 });
 
 test("Messages checks an Agent credential up to dispatch and fails closed on target changes and revocation", { timeout: 40_000 }, async t => {

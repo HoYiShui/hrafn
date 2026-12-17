@@ -31,7 +31,7 @@ function get_messages_credential(config: AgentConfig) {
   const store = open_agent_secret_store(config.HRAFN_AGENT_SECRET_DIR);
   const { base_url } = store.get_credential_metadata(ref);
   const target = base_url.replace(/\/$/, "") + messages_path;
-  return { base_url, target, get_key: () => store.get_messages_key(ref, base_url) };
+  return { base_url, target, dispatch: (send: (key: string) => Promise<Response>) => store.dispatch_messages(ref, base_url, send) };
 }
 
 function reject_credential_echo(response_json: string, key: string): void {
@@ -57,22 +57,29 @@ export function create_messages_client(config: AgentConfig) {
     let credential_unavailable = false;
     let sent_key: string | undefined;
     const authorized = client.withOptions({ fetch(url, options) {
-      if (!can_dispatch()) throw new Error("Model access expired");
-      if (credential) {
-        try {
-          if (String(url) !== credential.target) throw new Error("Model request target mismatch");
-          sent_key = credential.get_key();
-        } catch {
-          credential_unavailable = true;
-          throw new Error("Model credential unavailable");
-        }
-        const headers = new Headers(options?.headers);
-        headers.set("x-api-key", sent_key);
-        options = { ...options, headers };
-        signal.throwIfAborted();
+      function dispatch(request_options = options) {
+        if (!can_dispatch()) throw new Error("Model access expired");
+        dispatched = true;
+        return fetch(url, request_options);
       }
-      dispatched = true;
-      return fetch(url, options);
+      if (!credential) return dispatch();
+
+      let credential_resolved = false;
+      try {
+        if (String(url) !== credential.target) throw new Error("Model request target mismatch");
+        return credential.dispatch(key => {
+          credential_resolved = true;
+          const headers = new Headers(options?.headers);
+          headers.set("x-api-key", key);
+          signal.throwIfAborted();
+          sent_key = key;
+          return dispatch({ ...options, headers });
+        });
+      } catch (error) {
+        if (credential_resolved) throw error;
+        credential_unavailable = true;
+        throw new Error("Model credential unavailable");
+      }
     } });
     try {
       const body: MessagesRequest = request.parse(JSON.parse(request_json));
