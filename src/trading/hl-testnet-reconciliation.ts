@@ -16,8 +16,8 @@ import { build_testnet_order_snapshot, compare_testnet_order_statuses, get_testn
   list_testnet_placement_oid_claims, list_testnet_scoped_fill_evidence,
   max_fill_range_ms, max_pending_fills, reconciliation_progress, testnet_execution, testnet_terminal_order as terminal_order,
   type FillEvidence, type OrderSnapshot, type RestOrderStatus, type SnapshotCumulativeConflict, type TestnetExecution } from "./hl-testnet-order-evidence.js";
-import { get_protected_cancel_parent_created_at, get_testnet_sent_cancel_open_at, has_testnet_protected_cancel_receipt,
-  is_protected_cancel_order } from "./hl-testnet-protected-cancel.js";
+import { get_protected_cancel_parent_created_at, get_protected_cancel_timeline, get_testnet_sent_cancel_open_at,
+  has_testnet_protected_cancel_receipt, is_activated_cancel_order, is_protected_cancel_order } from "./hl-testnet-protected-cancel.js";
 import { record_testnet_evidence, require_testnet_update, testnet_fill_evidence_version, testnet_request, type TestnetAttemptScope,
   type TestnetOrderIdentity, type TestnetRequest } from "./hl-testnet-records.js";
 import { settle_testnet_cancels_if_saved_blocker } from "./order-proposals.js";
@@ -191,11 +191,12 @@ function record_testnet_order(db: DatabaseSync, row: Row, request: TestnetReques
       && entry.exchange_updated_at === snapshot.exchange_updated_at && entry.native_status === snapshot.native_status
       && entry.quantity === snapshot.quantity && (snapshot.order_type === null || entry.order_type === snapshot.order_type));
     if (duplicate) {
-      // An unchanged armed child still needs one read after its parent reaches a terminal status.
-      if (!prior || identity.role === "parent" || fact.status !== "open" || !same_time || prior.native_status !== fact.native_status
-        || prior.snapshot_filled_quantity !== fact.filled_quantity || prior_trigger || prior.created_at !== fact.created_at_ms
-        || !is_protected_cancel_order(observation, identity, snapshot.oid, prior.created_at)
-        || !db.prepare(`SELECT 1 FROM orders WHERE attempt_id=? AND native_relationship_json->>'role'='parent'
+      // A cancellable child still needs a read at or after the parent's terminal time.
+      if (!prior || identity.role === "parent" || !same_time || prior.native_status !== fact.native_status
+        || prior.snapshot_filled_quantity !== fact.filled_quantity || prior.created_at !== fact.created_at_ms) return;
+      const cancellable = prior_trigger ? is_activated_cancel_order(observation, identity, snapshot.oid)
+        : fact.status === "open" && is_protected_cancel_order(observation, identity, snapshot.oid, prior.created_at);
+      if (!cancellable || !db.prepare(`SELECT 1 FROM orders WHERE attempt_id=? AND native_relationship_json->>'role'='parent'
           AND status IN ('filled','cancelled') AND exchange_updated_at>? AND exchange_updated_at<=?`)
           .get(row.attempt_ref, prior.observed_at, observed_at)) return;
     } else {
@@ -470,15 +471,17 @@ function get_protected_cancel_observation(db: DatabaseSync, row: Row,
   const shape = get_testnet_protection_order_shape(observation, identity, observed_oid);
   const candidate = build_testnet_order_snapshot(observation, identity.cloid);
   if (fact.created_at_ms < placement_scope.sent_at - 2000) throw new TestnetEvidenceConflict();
+  const original_created_at = basis.version === 2 ? basis.original_created_at : basis.created_at;
   if (shape === "untyped") {
-    if (fact.created_at_ms < basis.updated_at
+    if (basis.version !== 1 || fact.created_at_ms < basis.updated_at
       || !has_testnet_protected_cancel_receipt(db, placement_scope, placement, identity, candidate, row.attempt_ref)) {
       throw new TestnetEvidenceConflict();
     }
   } else if (shape !== "activated" && !(shape === "original" && (candidate.order_type !== null
     || ((fact.native_status === "triggered" || fact.status === "partially_filled" || fact.status === "filled")
-      && fact.created_at_ms === basis.created_at)))
-    && !is_protected_cancel_order(observation, identity, observed_oid, basis.created_at, { allow_missing_type: true })) {
+      && fact.created_at_ms === original_created_at)))
+    && (original_created_at === null
+      || !is_protected_cancel_order(observation, identity, observed_oid, original_created_at, { allow_missing_type: true }))) {
     throw new TestnetEvidenceConflict();
   }
   // Only an otherwise verified CLOID response can contradict the group's OID binding.
@@ -497,8 +500,7 @@ function apply_protected_cancel_observation(db: DatabaseSync, row: Row, target: 
     if (match.candidate.pending_type) record_testnet_protection_type_if_pending(db, placement_scope, match, snapshots, match.candidate, now);
     snapshots = [...snapshots, match.candidate].sort((a, b) => a.exchange_updated_at - b.exchange_updated_at);
   }
-  const timeline = get_testnet_order_timeline(snapshots, { cloid: identity.cloid,
-    original_created_at_ms: basis.created_at, approved_open_at: basis.updated_at });
+  const timeline = get_protected_cancel_timeline(snapshots, basis);
   if (!timeline) throw new TestnetOrderFactConflict();
   const bounds = get_testnet_saved_fill_bounds(db, placement_scope.account_ref, target, snapshots, approved_fill, pending);
   if (!bounds) throw new TestnetOrderFactConflict();
@@ -517,8 +519,9 @@ function apply_protected_cancel_observation(db: DatabaseSync, row: Row, target: 
     content_json->>'$.fact.exchange_updated_at' exchange_updated_at,observed_at
     FROM context_records WHERE account_id=? AND session_id=? AND kind='observation' AND created_at>=?
       AND source='hyperliquid:testnet:cancel_target_status' AND scope_json->>'attempt_ref'=? AND scope_json->>'binding_ref'=?
-      AND content_json->>'$.fact.exchange_order_id'=? AND content_json->>'$.fact.client_order_id'=? ORDER BY rowid`)
-    .all(row.account_ref, row.session_ref, row.sent_at, row.attempt_ref, row.binding_ref, oid, identity.cloid)
+      AND content_json->>'$.fact.exchange_order_id'=? AND content_json->>'$.fact.client_order_id'=?
+      AND (?=1 OR content_json->>'$.details.protection_order.kind'='triggered') ORDER BY rowid`)
+    .all(row.account_ref, row.session_ref, row.sent_at, row.attempt_ref, row.binding_ref, oid, identity.cloid, basis.version)
     .map(record => cancel_target_status.parse(record)).sort(compare_testnet_order_statuses).at(-1);
   const verified = latest_verified && latest_verified.exchange_updated_at >= basis.updated_at && !has_unresolved_testnet_protection_type(snapshots)
     && !snapshots.some(snapshot => snapshot.exchange_updated_at > latest_verified.exchange_updated_at

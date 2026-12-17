@@ -102,12 +102,13 @@ export function has_unresolved_testnet_protection_type(snapshots: readonly Order
 }
 
 export function get_testnet_order_timeline(snapshots: readonly OrderSnapshot[],
-  basis?: { cloid: string | null; original_created_at_ms: number | null | undefined; approved_open_at?: number }) {
+  basis?: { cloid: string | null; original_created_at_ms: number | null | undefined; approved_open_at?: number;
+    approved_activation?: { created_at: number; open_at: number } }) {
   let original_created_at = basis?.original_created_at_ms ?? undefined;
-  let activated_at: number | undefined;
-  let first_activated_status_at = Infinity;
+  let activated_at = basis?.approved_activation?.created_at;
+  let first_activated_status_at = basis?.approved_activation?.open_at ?? Infinity;
   let last_activated_trigger_at = -Infinity;
-  let first_activated_open_at = Infinity;
+  let first_activated_open_at = basis?.approved_activation?.open_at ?? Infinity;
   let first_original_trigger_at = Infinity;
   let last_original_trigger_at = -Infinity;
   let last_original_open_at = -Infinity;
@@ -116,7 +117,7 @@ export function get_testnet_order_timeline(snapshots: readonly OrderSnapshot[],
   let incompatible_original = false;
   let terminal: OrderSnapshot | undefined;
   let pending_terminal: OrderSnapshot | undefined;
-  let last_nonterminal_at = -Infinity;
+  let last_nonterminal_at = basis?.approved_activation?.open_at ?? -Infinity;
   for (const snapshot of snapshots) {
     const { shape, created_at, exchange_updated_at, status, native_status, quantity } = snapshot;
     if (basis && snapshot.cloid !== basis.cloid) return;
