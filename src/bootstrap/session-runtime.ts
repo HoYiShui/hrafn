@@ -9,6 +9,7 @@ import { SimulatorCapacityError, type create_simulator_sender } from "../adapter
 import type { Submission } from "../adapters/exchanges/simulator/protocol.js";
 import type { SessionOperations } from "./session-worker.js";
 import type { HistoryPageRequest } from "../contracts/session-history.js";
+import type { PreferenceScope } from "../contracts/preferences.js";
 import { create_mark_replay_reader } from "../context/mark.js";
 import { build_recap_result } from "../context/recap.js";
 import type { read_grant_confirmation } from "../contracts/account-read.js";
@@ -236,6 +237,9 @@ export async function start_session_runtime(database: string, sources: FactSourc
   const invalidate_watch_if_inapplicable: CoreWatchCommands["invalidate_watch_if_inapplicable"] =
     command => db.execute("invalidate_watch_if_inapplicable", command);
   return {
+    get_preferences: (scope: PreferenceScope, signal: AbortSignal) => db.execute("get_preferences", scope, signal),
+    update_preference: (input: z.input<SessionOperations["update_preference"]["input"]>, signal: AbortSignal) =>
+      db.execute("update_preference", input, signal),
     get_session_access: (args: z.input<typeof session_operations.get_session_access.input>, signal: AbortSignal) =>
       db.execute("get_session_access", args, signal),
     async invoke_tool(args: z.input<typeof session_operations.register_session_tool.input>, signal: AbortSignal) {

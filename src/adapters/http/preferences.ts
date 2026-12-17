@@ -1,0 +1,31 @@
+import type { SessionRuntime } from "../../bootstrap/session-runtime.js";
+import { preference_change, preference_path, preference_scope } from "../../contracts/preferences.js";
+import { get_request_id } from "./api.js";
+import { reject_http, type ApiRequest, type ApiResponse } from "./server.js";
+
+export async function route_preference_request(sessions: SessionRuntime, request: ApiRequest): Promise<ApiResponse> {
+  const { method, pathname, has_query, signal } = request;
+  if (method !== "GET" && method !== "POST") reject_http(404, "NOT_FOUND");
+  if (has_query) reject_http(400, "INVALID_QUERY");
+  const selector = pathname.slice(preference_path.length);
+  const scope = preference_scope.safeParse(selector === "/global" ? { kind: "global" }
+    : { kind: "session", session_ref: /^\/session\/([^/]+)$/.exec(selector)?.[1] });
+  if (!scope.success) reject_http(400, "INVALID_SCOPE");
+  if (method === "GET") {
+    const result = await sessions.get_preferences(scope.data, signal);
+    if (result.kind === "not_found") reject_http(404, "NOT_FOUND");
+    if (result.kind === "session_archived") reject_http(409, "SESSION_ARCHIVED");
+    return { status: 200, body: result };
+  }
+  const request_id = get_request_id(request);
+  const change = preference_change.safeParse(await request.read_json());
+  if (!change.success) reject_http(400, "INVALID_PREFERENCE_CHANGE");
+  const result = await sessions.update_preference({ scope: scope.data, change: change.data, request_id }, signal);
+  switch (result.kind) {
+    case "not_found": reject_http(404, "NOT_FOUND");
+    case "session_archived": reject_http(409, "SESSION_ARCHIVED");
+    case "revision_conflict": reject_http(409, "REVISION_CONFLICT");
+    case "idempotency_conflict": reject_http(409, "IDEMPOTENCY_CONFLICT");
+    case "applied": return { status: 200, body: result };
+  }
+}

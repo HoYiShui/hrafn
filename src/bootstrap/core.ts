@@ -3,9 +3,11 @@ import { create_hyperliquid_market } from "../adapters/exchanges/hyperliquid/pub
 import { create_simulator_sender } from "../adapters/exchanges/simulator/client.js";
 import { simulator_fill_quantities } from "../adapters/exchanges/simulator/protocol.js";
 import { route_api_request } from "../adapters/http/api.js";
+import { route_preference_request } from "../adapters/http/preferences.js";
 import { route_tool_request } from "../adapters/http/tools.js";
 import { loopback } from "../adapters/http/protocol.js";
-import { start_http } from "../adapters/http/server.js";
+import { reject_http, start_http } from "../adapters/http/server.js";
+import { is_preference_path } from "../contracts/preferences.js";
 import { create_telegram_client } from "../adapters/telegram/client.js";
 import { poll_telegram, type TelegramPollStatus } from "../adapters/telegram/poll.js";
 import { create_telegram_proposal_sends } from "../adapters/telegram/proposal-send.js";
@@ -62,9 +64,12 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
       if (testnet_access) await db.execute("recover_outbox", { now: Date.now(), account_ref: testnet_access.account_ref }, shutdown.signal);
       const poll_status: TelegramPollStatus = { connected: false, last_poll_at: null };
       const api = config.api;
-      const stop_http = api.kind === "enabled"
-        ? await start_http(api, request => route_api_request(db, request, poll_status, sessions, api.auth_token, telegram), shutdown.signal)
-        : undefined;
+      const api_auth = api.kind === "enabled" ? api.auth_token : undefined;
+      const stop_http = api.kind === "enabled" ? await start_http(api, async request => {
+        if (is_preference_path(request.pathname)) return route_preference_request(sessions, request);
+        if (!api_auth) reject_http(401, "UNAUTHORIZED");
+        return route_api_request(db, request, poll_status, sessions, api_auth, telegram);
+      }, shutdown.signal) : undefined;
       const tasks: Promise<void>[] = [];
       let stop_tools;
       try {
@@ -72,7 +77,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
           const instance = start_core_instance(path, shutdown.signal);
           stop_tools = await start_http({ kind: "enabled", host: loopback,
             port: config.TOOL_RUNTIME_PORT, auth_token: config.TOOL_RUNTIME_TOKEN },
-            request => route_tool_request(db, sessions, request, instance, !!stop_http, market, telegram), shutdown.signal);
+            request => route_tool_request(db, sessions, request, instance, !!api_auth, market, telegram), shutdown.signal);
         }
         if (!shutdown.signal.aborted) {
           tasks.push(sessions.run_unbindings(shutdown.signal), sessions.run_watches(shutdown.signal),
@@ -86,7 +91,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
               run_outbox(db, client, telegram, shutdown.signal, { proposal_sends, ...sessions.order_mode }));
             if (notify_testnet && testnet_access) tasks.push(run_outbox(db, client, telegram, shutdown.signal, { testnet_access }));
           }
-          process.stdout.write(`${JSON.stringify({ kind: "core_ready", api_enabled: !!stop_http })}\n`);
+          process.stdout.write(`${JSON.stringify({ kind: "core_ready", api_enabled: !!api_auth })}\n`);
           await Promise.race([once(shutdown.signal, "abort"), ...tasks]);
         }
       } finally {

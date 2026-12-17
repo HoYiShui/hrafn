@@ -59,7 +59,7 @@ const hyperliquid_query_fields = {
 };
 
 export type ApiConfig = Readonly<{ kind: "disabled" }>
-  | Readonly<{ kind: "enabled"; host: string; port: number; auth_token: string }>;
+  | Readonly<{ kind: "enabled"; host: string; port: number; auth_token?: string; config_auth_token?: string }>;
 
 function require_config_group(
   config: Readonly<Record<string, unknown>>,
@@ -80,6 +80,7 @@ const schemas = {
     API_HOST: z.literal(loopback).default(loopback),
     API_PORT: api_port.default(8000),
     API_AUTH_TOKEN: api_token.optional(),
+    CONFIG_AUTH_TOKEN: api_token.optional(),
     DISPLAY_TZ: z.string().refine(is_display_time_zone).default("Asia/Shanghai"),
     ...telegram_delivery_fields,
     TELEGRAM_HEALTH_CHAT_ID: telegram_chat_id.optional(),
@@ -115,6 +116,13 @@ const schemas = {
     if (config.API_AUTH_TOKEN && config.TOOL_RUNTIME_TOKEN &&
         (config.API_AUTH_TOKEN === config.TOOL_RUNTIME_TOKEN || config.API_PORT === config.TOOL_RUNTIME_PORT)) {
       ctx.addIssue({ code: "custom", path: ["TOOL_RUNTIME_TOKEN"], message: "separate listeners required" });
+    }
+    if (config.CONFIG_AUTH_TOKEN && (config.CONFIG_AUTH_TOKEN === config.API_AUTH_TOKEN
+        || config.CONFIG_AUTH_TOKEN === config.TOOL_RUNTIME_TOKEN)) {
+      ctx.addIssue({ code: "custom", path: ["CONFIG_AUTH_TOKEN"], message: "separate management credential required" });
+    }
+    if (config.CONFIG_AUTH_TOKEN && config.API_PORT === config.TOOL_RUNTIME_PORT) {
+      ctx.addIssue({ code: "custom", path: ["TOOL_RUNTIME_PORT"], message: "separate listeners required" });
     }
     require_config_group(config, ["BACKPACK_API_KEY", "BACKPACK_API_SECRET"], ctx);
     require_config_group(config, [
@@ -167,9 +175,10 @@ const schemas = {
 };
 
 function build_core_config({
-  API_AUTH_TOKEN: auth_token, API_HOST: host, API_PORT: port, ...config
+  API_AUTH_TOKEN: auth_token, CONFIG_AUTH_TOKEN: config_auth_token, API_HOST: host, API_PORT: port, ...config
 }: z.output<typeof schemas.core>) {
-  const api: ApiConfig = auth_token === undefined ? { kind: "disabled" } : { kind: "enabled", host, port, auth_token };
+  const api: ApiConfig = auth_token === undefined && config_auth_token === undefined ? { kind: "disabled" }
+    : { kind: "enabled", host, port, ...(auth_token && { auth_token }), ...(config_auth_token && { config_auth_token }) };
   return {
     ...config, api,
     ...(config.HRAFN_SIM_SEND_PORT !== undefined && { HRAFN_SIM_FAULT: config.HRAFN_SIM_FAULT ?? "normal" }),
@@ -181,7 +190,7 @@ export type RoleConfig = Readonly<ReturnType<typeof build_core_config>
 
 const core_process = z.object(schemas.core.shape).pick({
   HRAFN_DB_PATH: true, TOOL_RUNTIME_PORT: true, TOOL_RUNTIME_TOKEN: true,
-  API_HOST: true, API_PORT: true, API_AUTH_TOKEN: true, DISPLAY_TZ: true,
+  API_HOST: true, API_PORT: true, API_AUTH_TOKEN: true, CONFIG_AUTH_TOKEN: true, DISPLAY_TZ: true,
   TELEGRAM_BOT_TOKEN: true, TELEGRAM_API_BASE_URL: true, TELEGRAM_ALLOWED_USER_IDS: true, TELEGRAM_ALLOWED_CHAT_IDS: true,
   TELEGRAM_HEALTH_CHAT_ID: true, TELEGRAM_HEALTH_TOPIC_ID: true, TELEGRAM_PINNED_STATUS: true });
 

@@ -4,10 +4,11 @@ import { api_port, api_token, loopback, max_body_bytes, request_id, scope_select
 import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { read_grant_confirmation, read_grant_view } from "../contracts/account-read.js";
 import { session_facts } from "../contracts/facts.js";
+import { preference_change, preference_path, preference_receipt, preference_scope, preference_state } from "../contracts/preferences.js";
 import { execution_notifications, max_api_response_bytes, session_history_cursor, session_history_limit,
   session_episode_history, session_history_page } from "../contracts/session-history.js";
 
-export const api_commands = z.enum(["session", "send", "receipt", "result", "health", "health-pin", "facts", "account-read"]);
+export const api_commands = z.enum(["session", "send", "receipt", "result", "health", "health-pin", "facts", "account-read", "preferences"]);
 type ApiCommand = z.infer<typeof api_commands>;
 
 export const api_usage = {
@@ -19,10 +20,11 @@ export const api_usage = {
   facts: "facts <session_ref> [--refresh]",
   "account-read": "account-read <account_ref> [(grant|revoke) --revision <n> --confirm]",
   "health-pin": "health-pin --request-id <id> --revision <n> --enabled <true|false> [--chat-id=<id> [--topic-id <id>]]",
+  preferences: "preferences <global|session:id> [(set <language|timezone> <value> | clear <language|timezone>)\n      --expected-version <n> --request-id <id> --confirm]",
 } satisfies Record<ApiCommand, string>;
 
-export const api_help = `The client uses API_AUTH_TOKEN and API_PORT (default 8000) from the environment.
-It connects to 127.0.0.1. Reuse --request-id after disconnect or timeout.
+export const api_help = `The client uses API_AUTH_TOKEN for ordinary commands and CONFIG_AUTH_TOKEN for preferences.
+It connects to 127.0.0.1 using API_PORT (default 8000). Reuse --request-id after disconnect or timeout.
 Success prints JSON on stdout. Errors print a JSON code on stderr.
 Exit codes: 2 invalid arguments, 7 missing or invalid client config, 8 unauthorized,
 9 not found, 10 conflict, 11 unavailable or outcome unknown, 12 response exceeds CLI limit.`;
@@ -54,6 +56,7 @@ export const api_errors = {
   not_found: { code: "NOT_FOUND", exit: 9 },
   conflict: { code: "IDEMPOTENCY_CONFLICT", exit: 10 },
   revision_conflict: { code: "REVISION_CONFLICT", exit: 10 },
+  session_archived: { code: "SESSION_ARCHIVED", exit: 10 },
   account_identity_conflict: { code: "ACCOUNT_IDENTITY_CONFLICT", exit: 10 },
   api_unavailable: { code: "API_UNAVAILABLE", exit: 11 },
   invalid_query: { code: "INVALID_QUERY", exit: 2 },
@@ -68,7 +71,31 @@ export const api_errors = {
 type ApiError = keyof typeof api_errors | "invalid_arguments";
 const revision_arg = z.string().regex(/^(0|[1-9][0-9]*)$/).transform(Number).pipe(z.int().nonnegative());
 
+function parse_preference_options(args: string[]) {
+  const [selector, action, key, ...rest] = args;
+  const scope = preference_scope.safeParse(selector === "global" ? { kind: "global" }
+    : { kind: "session", session_ref: /^session:([^:]+)$/.exec(selector ?? "")?.[1] });
+  if (!scope.success) return;
+  const path = `${preference_path}/${scope.data.kind === "session" ? `session/${scope.data.session_ref}` : "global"}`;
+  const options = { kind: "preferences" as const, path, scope: scope.data };
+  if (args.length === 1) return { ...options, mutation: undefined };
+  if (action !== "set" && action !== "clear") return;
+  const { values } = parseArgs({ args: action === "set" ? rest.slice(1) : rest, options: {
+    "request-id": { type: "string", multiple: true },
+    "expected-version": { type: "string", multiple: true },
+    confirm: { type: "boolean", multiple: true },
+  } });
+  if (Object.values(values).some(entries => entries.length !== 1)) return;
+  const id = request_id.safeParse(values["request-id"]?.[0]);
+  const version = revision_arg.safeParse(values["expected-version"]?.[0]);
+  if (!id.success || !version.success) return;
+  const change = preference_change.safeParse({ action, key, expected_version: version.data, confirmed: values.confirm?.[0],
+    ...(action === "set" && { value: rest[0] }) });
+  if (change.success) return { ...options, mutation: { id: id.data, body: JSON.stringify(change.data) } };
+}
+
 function parse_client_options(command: ApiCommand, args: string[]) {
+  if (command === "preferences") return parse_preference_options(args);
   if (command === "session") {
     const [ref, flag, value, cursor_flag, cursor] = args;
     if (ref !== "new" && !z.uuid().safeParse(ref).success) return;
@@ -174,7 +201,7 @@ export async function run_api_command(command: ApiCommand, args: string[], write
     return write_error("invalid_arguments");
   }
   if (!options) return write_error("invalid_arguments");
-  const token = api_token.safeParse(process.env.API_AUTH_TOKEN);
+  const token = api_token.safeParse(options.kind === "preferences" ? process.env.CONFIG_AUTH_TOKEN : process.env.API_AUTH_TOKEN);
   const port = api_port.safeParse(process.env.API_PORT ?? "8000");
   if (!token.success || !port.success) return write_error("api_config");
   const url = new URL(`http://${loopback}:${port.data}/v1/health`);
@@ -202,6 +229,10 @@ export async function run_api_command(command: ApiCommand, args: string[], write
   } else if (options.kind === "health-pin") {
     url.pathname = "/v1/health/pin";
     body = options.body;
+  } else if (options.kind === "preferences") {
+    url.pathname = options.path;
+    body = options.mutation?.body;
+    if (options.mutation) headers.set("Idempotency-Key", options.mutation.id);
   } else if (options.kind !== "health") {
     url.searchParams.set("scope", options.scope);
     if (options.telegram_user) url.searchParams.set("telegram_user_id", options.telegram_user);
@@ -222,10 +253,14 @@ export async function run_api_command(command: ApiCommand, args: string[], write
       signal: AbortSignal.timeout(4500), redirect: "error",
     });
     if (response.status === 409) {
-      const schema = z.object({ error: z.object({ code: z.enum(["REVISION_CONFLICT", "ACCOUNT_IDENTITY_CONFLICT"]) }) });
+      const schema = z.object({ error: z.object({ code: z.enum(["REVISION_CONFLICT", "ACCOUNT_IDENTITY_CONFLICT", "SESSION_ARCHIVED"]) }) });
       const parsed = schema.safeParse(await read_response(response));
       if (!parsed.success) return write_error("conflict");
-      return write_error(parsed.data.error.code === "REVISION_CONFLICT" ? "revision_conflict" : "account_identity_conflict");
+      switch (parsed.data.error.code) {
+        case "REVISION_CONFLICT": return write_error("revision_conflict");
+        case "ACCOUNT_IDENTITY_CONFLICT": return write_error("account_identity_conflict");
+        case "SESSION_ARCHIVED": return write_error("session_archived");
+      }
     }
     if (!response.ok) {
       if (options.kind === "session-history" && options.limit !== undefined && [400, 413].includes(response.status)) {
@@ -251,6 +286,10 @@ export async function run_api_command(command: ApiCommand, args: string[], write
         : session_history_page.extend({ session_ref: z.literal(options.ref) }))
       : options.kind === "facts" ? session_facts.extend({ schema_version: z.literal(1), session_ref: z.literal(options.id) })
       : options.kind === "account-read" ? read_grant_view.extend({ schema_version: z.literal(1), account_ref: z.literal(options.id) })
+      : options.kind === "preferences" ? z.discriminatedUnion("kind", [
+        preference_receipt.extend({ schema_version: z.literal(1) }), preference_state.extend({ schema_version: z.literal(1) }),
+      ]).refine(({ kind, scope }) => kind === (options.mutation ? "applied" : "preferences") && scope.kind === options.scope.kind
+        && (options.scope.kind === "global" || (scope.kind === "session" && scope.session_ref === options.scope.session_ref)))
       : options.kind === "health" ? health : options.kind === "health-pin" ? applied_pin
       : options.kind === "result" ? general_result : receipt;
     const parsed = schema.safeParse(await read_response(response));

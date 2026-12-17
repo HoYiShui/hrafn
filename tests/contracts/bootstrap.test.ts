@@ -196,6 +196,26 @@ test("core can run without optional integrations and only enables authenticated 
   });
 });
 
+test("the preferences credential is core-only and distinct from other loopback credentials", () => {
+  const preferences = randomUUID();
+  const source = { ...full_env, CONFIG_AUTH_TOKEN: preferences };
+  const { API_AUTH_TOKEN, TOOL_RUNTIME_TOKEN } = source;
+  assert.equal(build_role_env("core", source).CONFIG_AUTH_TOKEN, preferences);
+  for (const role of ["agent", "reconciler"] as const) {
+    assert.equal(Object.hasOwn(build_role_env(role, source), "CONFIG_AUTH_TOKEN"), false);
+    assert.deepEqual(parse_role_config(role, source), parse_role_config(role, full_env));
+  }
+  for (const reused of [API_AUTH_TOKEN, TOOL_RUNTIME_TOKEN]) {
+    assert.ok(reused);
+    assert.deepEqual(parse_role_config("core", { ...source, CONFIG_AUTH_TOKEN: reused }), {
+      kind: "error", error: { path: ["CONFIG_AUTH_TOKEN"], reason: "invalid configuration" },
+    });
+  }
+  assert.deepEqual(parse_role_config("core", { ...source, API_AUTH_TOKEN: undefined, API_PORT: source.TOOL_RUNTIME_PORT }), {
+    kind: "error", error: { path: ["TOOL_RUNTIME_PORT"], reason: "invalid configuration" },
+  });
+});
+
 test("simulator config enables paired capabilities only in their assigned roles", () => {
   const send = { HRAFN_SIM_SEND_PORT: "8767", HRAFN_SIM_SEND_TOKEN: randomUUID() };
   const read = { HRAFN_SIM_READ_PORT: "8767", HRAFN_SIM_READ_TOKEN: randomUUID() };
