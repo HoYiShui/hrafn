@@ -4,6 +4,8 @@ import { config_status_path } from "./preferences.js";
 
 export const model_import_path = "/v1/config/import";
 export const model_status_path = `${config_status_path}/model`;
+export const model_status_header = "x-hrafn-model-status";
+export const candidate_model_status = "candidate";
 export const model_disable_path = "/v1/config/model/disable";
 export const model_apply_path = "/v1/config/model/apply";
 export const model_apply_preview_path = `${model_apply_path}/preview`;
@@ -60,6 +62,12 @@ export const model_config_status = z.strictObject({
   state: z.enum(["ready_for_new_runs", "disabled", "unavailable"]),
   failure_reason: z.enum(["AGENT_UNAVAILABLE", "AGENT_CREDENTIAL_UNAVAILABLE", "NO_STARTUP_MODEL"]).nullable(),
 });
+
+const candidate_model_status_response = model_config_status.extend({ schema_version: z.literal(1) });
+const legacy_model_status_response = candidate_model_status_response.omit({
+  effective_selection: true, apply_state: true, apply_failure_reason: true,
+});
+export const model_status_response = candidate_model_status_response.or(legacy_model_status_response);
 
 export const startup_model_binding = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("reference"), selection: model_selection }),

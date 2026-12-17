@@ -90,6 +90,26 @@ Run `hrafn config import --dry-run` with the management credential. Use the retu
 
 The management API uses `GET /v1/config/import` for preview, `POST /v1/config/import` for confirmation, `GET /v1/config/status/model` for status, and `POST /v1/config/model/disable` for disabling. Both writes require `Idempotency-Key` and JSON containing `confirmed: true` and `expected_version`. Import additionally requires `preview_id`. Retry a timed-out write with the original key and body. `PREVIEW_CONFLICT` calls for a fresh preview.
 
+`GET /v1/config/status/model` returns the #66 status shape by default, including for the #66 CLI. Send `X-Hrafn-Model-Status: candidate` to also receive `effective_selection`, `apply_state`, and `apply_failure_reason` from a Core that supports candidate status. Both shapes use `schema_version: 1`. During a pending or failed application, the #66 shape reports the desired and effective versions separately and its `selection` describes the effective model when known. An unknown effective version is `null`.
+
+The current CLI sends that header and prints the complete shape returned by Core. The #66 Core ignores the header and the current CLI prints its #66 status, including any `null` values.
+
+To verify all four CLI and Core combinations with local dependencies already installed, run this from the current checkout. The tests use loopback HTTP, temporary databases, and synthetic credentials.
+
+```sh
+(
+  set -eu
+  dependencies=$(realpath node_modules)
+  old_tree=$(mktemp -d)
+  trap 'rm -rf "$old_tree"' EXIT
+  git archive 4d4a944 | tar -x -C "$old_tree"
+  ln -s "$dependencies" "$old_tree/node_modules"
+  HRAFN_TEST_MODEL_STATUS_OLD_TREE="$old_tree" mise exec -- node --import tsx --test --test-concurrency=1 \
+    --test-name-pattern='model status|imports registered Agent startup configuration|applies only the current confirmed Messages candidate' \
+    tests/scenarios/model-status-compat.test.ts tests/scenarios/model-config-import.test.ts
+)
+```
+
 ## Apply a candidate to the global Messages model
 
 Pipe the JSON selection directly to stdin. Replace the example model, address, and credential reference with your values. Set `max_tokens` to `null` for the default.

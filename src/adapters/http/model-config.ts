@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { model_apply_change, model_apply_input, model_apply_path, model_apply_preview_path, model_config_status, model_disable_change,
-  model_disable_path, model_import_change, model_import_path, model_import_preview, model_status_path, wait_for_model_runs_hint,
-  type ModelSelection, type run_model_binding } from "../../contracts/model-config.js";
+import { candidate_model_status, model_apply_change, model_apply_input, model_apply_path, model_apply_preview_path, model_config_status,
+  model_disable_change, model_disable_path, model_import_change, model_import_path, model_import_preview, model_status_header,
+  model_status_path, model_status_response, wait_for_model_runs_hint, type ModelSelection, type run_model_binding } from "../../contracts/model-config.js";
 import type { Database } from "../../store/db.js";
 import type { model_config_operations } from "../../store/model-config.js";
 import { get_request_id } from "./api.js";
@@ -16,11 +16,6 @@ type Preview = z.infer<typeof model_import_preview>;
 type Status = z.infer<typeof model_config_status>;
 const resource = { resource: "global_messages_model", owner_role: "agent" } as const;
 const database_header = "x-hrafn-config-database";
-const status_header = "x-hrafn-model-status";
-const candidate_status = "candidate";
-const legacy_status_fields = { effective_selection: true, apply_state: true, apply_failure_reason: true } as const;
-const agent_status = model_config_status.extend({ schema_version: z.literal(1) });
-const legacy_agent_status = agent_status.omit(legacy_status_fields);
 const messages_confirmation = "GLOBAL_MODEL_FOR_NEW_RUNS_WITH_AUTHORIZED_CONVERSATION_CONTEXT";
 
 function get_database_fingerprint(path: string) {
@@ -52,6 +47,14 @@ function build_model_status(config: StoredConfig, state: Status["state"], failur
     apply_state, apply_failure_reason: apply_state === "failed" ? "AGENT_CREDENTIAL_UNAVAILABLE" : null };
 }
 
+function build_legacy_model_status(status: Status) {
+  const { effective_selection, apply_state, apply_failure_reason: _reason, ...legacy_status } = status;
+  // Preserve #66 metadata when an established selection is unavailable.
+  const has_established_selection = apply_state === "applied" || apply_state === "startup";
+  return { ...legacy_status, selection: status.effective_version === null && has_established_selection
+    ? status.selection : effective_selection };
+}
+
 export function create_agent_model_probe(db: Database, path: string, get_startup: () => StartupModel,
   has_credential: (selection: ModelSelection) => boolean) {
   const identity = get_database_fingerprint(path);
@@ -60,7 +63,7 @@ export function create_agent_model_probe(db: Database, path: string, get_startup
         (request.pathname !== model_import_path && request.pathname !== model_status_path)) reject_http(404, "NOT_FOUND");
     if (request.has_query) reject_http(400, "INVALID_QUERY");
     // #66 Core parses the exact status shape and uses its desired version to stop the model.
-    const legacy_status = request.pathname === model_status_path && request.get_header(status_header) !== candidate_status;
+    const legacy_status = request.pathname === model_status_path && request.get_header(model_status_header) !== candidate_model_status;
     const config = await db.execute(legacy_status ? "get_legacy_model_config" : "get_model_config", undefined, request.signal);
     let startup: StartupModel | undefined;
     if (config.kind === "startup") {
@@ -97,7 +100,8 @@ export function create_model_config_route(db: Database, path: string, port: numb
     if (port && token) {
       try {
         const response = await fetch(`http://${loopback}:${port}${pathname}`, {
-          headers: { authorization: `Bearer ${token}`, [database_header]: identity, [status_header]: candidate_status }, redirect: "error",
+          headers: { authorization: `Bearer ${token}`, [database_header]: identity, [model_status_header]: candidate_model_status },
+          redirect: "error",
           signal: AbortSignal.any([signal, AbortSignal.timeout(1200)]),
         });
         if (response.ok) return schema.parse(await response.json());
@@ -107,26 +111,32 @@ export function create_model_config_route(db: Database, path: string, port: numb
     reject_http(503, "AGENT_UNAVAILABLE");
   }
 
+  async function get_model_status(signal: AbortSignal): Promise<Status> {
+    const config = await db.execute("get_model_config", undefined, signal);
+    if (config.kind === "disabled") return build_model_status(config, "disabled", null);
+    try {
+      const status = await get_agent_probe(model_status_path, model_status_response, signal);
+      if ("apply_state" in status) return status;
+      const latest = await db.execute("get_model_config", undefined, signal);
+      if (latest.kind === "disabled") return build_model_status(latest, "disabled", null);
+      const body = build_model_status(latest, status.state, status.failure_reason,
+        status.source === "agent_startup" ? status.selection : null);
+      return { ...body, effective_version: status.effective_version,
+        effective_selection: status.effective_version === null ? null : status.selection };
+    } catch {
+      const latest = await db.execute("get_model_config", undefined, signal);
+      return latest.kind === "disabled" ? build_model_status(latest, "disabled", null)
+        : build_model_status(latest, "unavailable", "AGENT_UNAVAILABLE");
+    }
+  }
+
   return async function route_model_config(request: ApiRequest) {
     const { pathname, method, has_query, signal } = request;
     if (has_query) reject_http(400, "INVALID_QUERY");
     if (method === "GET" && pathname === model_status_path) {
-      const config = await db.execute("get_model_config", undefined, signal);
-      if (config.kind === "disabled") return { status: 200, body: build_model_status(config, "disabled", null) };
-      try {
-        const status = await get_agent_probe(pathname, agent_status.or(legacy_agent_status), signal);
-        if ("apply_state" in status) return { status: 200, body: status };
-        const latest = await db.execute("get_model_config", undefined, signal);
-        if (latest.kind === "disabled") return { status: 200, body: build_model_status(latest, "disabled", null) };
-        const body = build_model_status(latest, status.state, status.failure_reason,
-          status.source === "agent_startup" ? status.selection : null);
-        return { status: 200, body: { ...body, effective_version: status.effective_version,
-          effective_selection: status.effective_version === null ? null : status.selection } };
-      } catch {
-        const latest = await db.execute("get_model_config", undefined, signal);
-        return { status: 200, body: latest.kind === "disabled" ? build_model_status(latest, "disabled", null)
-          : build_model_status(latest, "unavailable", "AGENT_UNAVAILABLE") };
-      }
+      const status = await get_model_status(signal);
+      const body = request.get_header(model_status_header) === candidate_model_status ? status : build_legacy_model_status(status);
+      return { status: 200, body };
     }
     if (method === "GET" && pathname === model_import_path) {
       const config = await db.execute("get_model_config", undefined, signal);

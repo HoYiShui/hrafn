@@ -4,9 +4,9 @@ import { api_port, api_token, loopback, max_body_bytes, request_id, scope_select
 import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { read_grant_confirmation, read_grant_view } from "../contracts/account-read.js";
 import { session_facts } from "../contracts/facts.js";
-import { model_apply_change, model_apply_input, model_apply_path, model_apply_preview, model_apply_preview_path, model_config_receipt,
-  model_config_status, model_disable_change, model_disable_path, model_import_change, model_import_path, model_import_preview,
-  model_selection, model_status_path, wait_for_model_runs_hint } from "../contracts/model-config.js";
+import { candidate_model_status, model_apply_change, model_apply_input, model_apply_path, model_apply_preview, model_apply_preview_path,
+  model_config_receipt, model_disable_change, model_disable_path, model_import_change, model_import_path, model_import_preview,
+  model_selection, model_status_header, model_status_path, model_status_response, wait_for_model_runs_hint } from "../contracts/model-config.js";
 import { config_status, config_status_path, preference_change, preference_path, preference_receipt,
   preference_scope, preference_state } from "../contracts/preferences.js";
 import { execution_notifications, max_api_response_bytes, session_history_cursor, session_history_limit,
@@ -110,7 +110,7 @@ function parse_preference_options(args: string[]) {
 function parse_config_options(args: string[]) {
   const [action, target] = args;
   if (action === "status" && args.length === 2) {
-    if (target === "model") return { kind: "model-config" as const, path: model_status_path, schema: model_config_status };
+    if (target === "model") return { kind: "model-status" as const };
     const scope = parse_preference_target(target, config_status_path);
     if (scope) return { kind: "config" as const, ...scope };
     return;
@@ -251,7 +251,8 @@ export async function run_api_command(command: ApiCommand, args: string[], write
     return write_error("invalid_arguments");
   }
   if (!options) return write_error("invalid_arguments");
-  const management = options.kind === "preferences" || options.kind === "config" || options.kind === "model-config";
+  const management = options.kind === "preferences" || options.kind === "config" ||
+    options.kind === "model-config" || options.kind === "model-status";
   const token = api_token.safeParse(management ? process.env.CONFIG_AUTH_TOKEN : process.env.API_AUTH_TOKEN);
   const port = api_port.safeParse(process.env.API_PORT ?? "8000");
   if (!token.success || !port.success) return write_error("api_config");
@@ -280,6 +281,9 @@ export async function run_api_command(command: ApiCommand, args: string[], write
   } else if (options.kind === "health-pin") {
     url.pathname = "/v1/health/pin";
     body = options.body;
+  } else if (options.kind === "model-status") {
+    url.pathname = model_status_path;
+    headers.set(model_status_header, candidate_model_status);
   } else if (options.kind === "config" || options.kind === "model-config") {
     url.pathname = options.path;
     if ("selection_from_stdin" in options) {
@@ -351,6 +355,7 @@ export async function run_api_command(command: ApiCommand, args: string[], write
         : session_history_page.extend({ session_ref: z.literal(options.ref) }))
       : options.kind === "facts" ? session_facts.extend({ schema_version: z.literal(1), session_ref: z.literal(options.id) })
       : options.kind === "account-read" ? read_grant_view.extend({ schema_version: z.literal(1), account_ref: z.literal(options.id) })
+      : options.kind === "model-status" ? model_status_response
       : options.kind === "model-config" ? options.schema.extend({ schema_version: z.literal(1) })
       : options.kind === "preferences" || options.kind === "config" ? z.discriminatedUnion("kind", [
         preference_receipt.extend({ schema_version: z.literal(1) }), preference_state.extend({ schema_version: z.literal(1) }),
