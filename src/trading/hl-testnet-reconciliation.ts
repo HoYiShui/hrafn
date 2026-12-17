@@ -12,7 +12,8 @@ import { enqueue_testnet_notice_if_current, record_testnet_manual_review_if_new,
 import { build_testnet_order_snapshot, compare_testnet_order_statuses, get_testnet_execution_quantity, get_testnet_fill_history_bounds,
   get_testnet_order_executions, get_testnet_order_timeline, get_testnet_protection_order_shape, get_testnet_saved_fill_bounds,
   has_testnet_fill_conflict, has_testnet_protection_conflict, has_unresolved_testnet_protection_type, history_cursor, is_testnet_order_identity,
-  list_testnet_deferred_child_fills, list_testnet_order_snapshots_by_oid, list_testnet_placement_fill_candidates, list_testnet_scoped_fill_evidence,
+  list_testnet_deferred_child_fills, list_testnet_order_snapshots_by_oid, list_testnet_placement_fill_candidates,
+  list_testnet_placement_oid_claims, list_testnet_scoped_fill_evidence,
   max_fill_range_ms, max_pending_fills, reconciliation_progress, testnet_execution, testnet_terminal_order as terminal_order,
   type FillEvidence, type OrderSnapshot, type RestOrderStatus, type SnapshotCumulativeConflict, type TestnetExecution } from "./hl-testnet-order-evidence.js";
 import { get_protected_cancel_parent_created_at, get_testnet_sent_cancel_open_at, has_testnet_protected_cancel_receipt,
@@ -101,24 +102,7 @@ function list_testnet_observed_orders(db: DatabaseSync, row: Row, request: Testn
 
 function list_testnet_order_oid_claims(db: DatabaseSync, row: Row, request: TestnetRequest) {
   if (request.operation_key === "cancel") return [{ oid: request.target.oid, cloid: request.target.identity.cloid }];
-  const claims: { oid: string; cloid: string | undefined }[] = [];
-  for (const identity of request.orders) {
-    // An array slot in a group is insufficient to bind an OID to a particular cloid.
-    const reports = db.prepare(`SELECT report.value->>'exchange_order_id' oid FROM context_records r, json_each(r.content_json,'$.orders') report
-      WHERE r.id=? AND r.source='hyperliquid:testnet:submission' AND report.value->>'exchange_order_id' IS NOT NULL
-        AND (report.value->>'echoed_cloid'=? OR (?=1 AND report.value->>'echoed_cloid' IS NULL
-          AND report.value->>'role'=? AND report.value->>'cloid'=?))`)
-      .all(row.receipt_record_id, identity.cloid, Number(request.orders.length === 1), identity.role, identity.cloid);
-    for (const report of reports) claims.push({ cloid: identity.cloid, oid: z.string().parse(report.oid) });
-  }
-  // Check saved facts even when every current status query timed out or the receipt arrived late.
-  const saved = db.prepare(`SELECT exchange_order_id oid,native_relationship_json->>'cloid' cloid,
-    native_relationship_json->>'role' role FROM orders WHERE attempt_id=?`).all(row.attempt_ref);
-  for (const order of saved) {
-    const identity = request.orders.find(identity => identity.cloid === order.cloid && identity.role === order.role);
-    claims.push({ cloid: identity?.cloid, oid: z.string().parse(order.oid) });
-  }
-  return claims;
+  return list_testnet_placement_oid_claims(db, row.attempt_ref, row.receipt_record_id, request.orders);
 }
 
 function get_testnet_order_oids_by_cloid(claims: ReturnType<typeof list_testnet_order_oid_claims>,

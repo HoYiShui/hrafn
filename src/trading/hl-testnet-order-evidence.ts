@@ -194,6 +194,28 @@ export const reconciliation_progress = z.object({ history: history_cursor.option
 
 type SentPlacement = TestnetAttemptScope & { sent_at: number };
 
+export function list_testnet_placement_oid_claims(db: DatabaseSync, attempt_ref: string, receipt_record_id: string | null,
+  orders: readonly TestnetOrderIdentity[]) {
+  const claims: { oid: string; cloid: string | undefined }[] = [];
+  for (const identity of orders) {
+    // An array slot in a group is insufficient to bind an OID to a particular CLOID.
+    const reports = db.prepare(`SELECT report.value->>'exchange_order_id' oid FROM context_records r, json_each(r.content_json,'$.orders') report
+      WHERE r.id=? AND r.source='hyperliquid:testnet:submission' AND report.value->>'exchange_order_id' IS NOT NULL
+        AND (report.value->>'echoed_cloid'=? OR (?=1 AND report.value->>'echoed_cloid' IS NULL
+          AND report.value->>'role'=? AND report.value->>'cloid'=?))`)
+      .all(receipt_record_id, identity.cloid, Number(orders.length === 1), identity.role, identity.cloid);
+    for (const report of reports) claims.push({ cloid: identity.cloid, oid: z.string().parse(report.oid) });
+  }
+  // Check saved facts even when every current status query timed out or the receipt arrived late.
+  const saved = db.prepare(`SELECT exchange_order_id oid,native_relationship_json->>'cloid' cloid,
+    native_relationship_json->>'role' role FROM orders WHERE attempt_id=?`).all(attempt_ref);
+  for (const order of saved) {
+    const identity = orders.find(identity => identity.cloid === order.cloid && identity.role === order.role);
+    claims.push({ cloid: identity?.cloid, oid: z.string().parse(order.oid) });
+  }
+  return claims;
+}
+
 export function has_testnet_protection_conflict(db: DatabaseSync,
   { account_ref, session_ref, binding_ref, attempt_ref }: TestnetAttemptScope) {
   return db.prepare(`SELECT 1 FROM context_records WHERE kind='observation' AND source='hyperliquid:testnet:manual_review'

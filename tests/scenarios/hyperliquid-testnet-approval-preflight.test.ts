@@ -8,9 +8,11 @@ import { test, type TestContext } from "node:test";
 import { computeAddress } from "ethers";
 import { z } from "zod";
 import { native_order_status, parse_exchange_observation } from "../../src/adapters/exchanges/hyperliquid/observations.js";
-import { testnet_freshness_ms } from "../../src/adapters/exchanges/hyperliquid/testnet-info.js";
+import { testnet_freshness_ms, testnet_origin } from "../../src/adapters/exchanges/hyperliquid/testnet-info.js";
+import { reconcile_due_testnet_attempt } from "../../src/bootstrap/testnet-reconciliation.js";
 import type { TestnetGrant } from "../../src/contracts/hl-testnet.js";
 import { order_intent, order_publication } from "../../src/contracts/order-proposals.js";
+import { connect_database } from "../../src/store/db-client.js";
 import { testnet_execution_operations } from "../../src/trading/hl-testnet-execution.js";
 import { enqueue_testnet_notice_if_current } from "../../src/trading/hl-testnet-notices.js";
 import { testnet_reconciliation_operations } from "../../src/trading/hl-testnet-reconciliation.js";
@@ -365,6 +367,25 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
     pending_fill_count_for_tests() {
       return db.prepare(`SELECT json_array_length(error_json,'$.pending_fills') n FROM jobs WHERE attempt_id=?`)
         .get(z.uuid().parse(attempts()[0]?.id))?.n;
+    },
+    async reconcile_placement_for_tests() {
+      const worker = await connect_database<typeof testnet_reconciliation_operations>(
+        new URL("../../src/bootstrap/reconcile-worker.ts", import.meta.url), app.db, {});
+      const local_fetch = globalThis.fetch;
+      const mock = t.mock.method(globalThis, "fetch", (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        assert.equal(input, `${testnet_origin}/info`);
+        return local_fetch(`http://127.0.0.1:${address.port}/info`, init);
+      });
+      try {
+        using isolated = new DatabaseSync(app.db);
+        isolated.prepare(`UPDATE jobs SET available_at=? WHERE attempt_id=? AND kind='reconcile_order' AND status='queued'`)
+          .run(Date.now(), z.uuid().parse(attempts()[0]?.id));
+        const access = { account_ref, account_address, read_revision: grant.read_revision };
+        assert.equal(await reconcile_due_testnet_attempt(worker, access, AbortSignal.timeout(2000)), true);
+      } finally {
+        mock.mock.restore();
+        await worker.close();
+      }
     },
     fill_child_on_cancel_for_tests(target_oid: number, wrong_price = false) {
       fill_on_cancel = target_oid;
@@ -1726,6 +1747,61 @@ for (const event of ["partial", "filled", "child_trigger"] as const) {
     }
   });
 }
+
+test("Testnet blocks a zero-fill protected parent cancel while a child fill is pending", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { first_protections: group });
+  const child_oid = oid + 2;
+  f.observe_active_children_for_tests();
+  await wait_for_for_tests(() => f.order(child_oid)?.status === "open");
+  const child = f.order(child_oid);
+  assert.equal(child?.filled_quantity, "0");
+  assert.equal(child?.parent_order_id, f.order()?.id);
+  assert.equal(f.order()?.status, "open");
+  assert.equal(f.order()?.filled_quantity, "0");
+
+  const proposal = await f.cancel();
+  const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
+  const nonce = f.nonce();
+  f.hold_cancel_for_tests();
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.preflights === 1);
+  f.reveal_pending_child_fill_for_tests(child_oid);
+  await f.reconcile_placement_for_tests();
+  await wait_for_for_tests(() => f.pending_fill_count_for_tests() === 1);
+  assert.deepEqual(f.order(child_oid), child);
+  assert.deepEqual(f.verified_fills_for_tests(), []);
+  assert.equal(f.preflight_replies, 0);
+
+  const publication = await f.post_order(f.cancel_intent());
+  f.release_cancel_for_tests();
+  await wait_for_for_tests(() => f.preflight_replies === 1
+    && (f.did_delay(ref) || f.job(ref)?.status === "cancelled" || f.writes.length > 1));
+  assert.deepEqual({ display_reason: publication.reason, writes: f.writes.slice(1), attempts: f.attempts().length, nonce: f.nonce() },
+    { display_reason: "invalid_order_basis", writes: [], attempts: 1, nonce });
+  assert.equal(f.pending_fill_count_for_tests(), 1);
+  assert.deepEqual(f.verified_fills_for_tests(), []);
+  assert.deepEqual(f.order(child_oid), child);
+  assert.equal(f.order()?.status, "open");
+  assert.equal(f.order()?.filled_quantity, "0");
+  assert.deepEqual(f.review_reasons_for_tests(), []);
+  assert.doesNotMatch(String(f.item(ref)?.execution_json), /target_already_triggered/u);
+});
+
+test("Testnet allows a zero-fill protected parent cancel with a pending fill outside its group", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { first_protections: group });
+  const proposal = await f.cancel();
+  f.hold_cancel_for_tests();
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.preflights === 1);
+  f.reveal_pending_child_fill_for_tests(oid + 99);
+  await f.reconcile_placement_for_tests();
+  assert.equal(f.pending_fill_count_for_tests(), 1);
+  assert.equal((await f.cancel()).actionable_item_refs.length, 1);
+  f.release_cancel_for_tests();
+  await wait_for_for_tests(() => f.writes.length === 2);
+  assert.deepEqual(f.writes.slice(1), [{ type: "cancel", cancels: [{ a: 0, o: oid }] }]);
+  assert.deepEqual(f.verified_fills_for_tests(), []);
+});
 
 test("Testnet only reads after losing a zero-fill protected parent cancel reply across restart", { timeout: 15_000 }, async t => {
   const f = await create_preflight_fixture_for_tests(t, { first_protections: group });
