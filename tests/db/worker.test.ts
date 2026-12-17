@@ -12,6 +12,7 @@ import { Worker } from "node:worker_threads";
 import { get_database_info, initialize_connection, run_transaction } from "../../src/store/db-connection.js";
 import { describe_failure } from "../../src/store/db-protocol.js";
 import { DatabaseError, open_database } from "../../src/store/db.js";
+import { dispatch_run_model, record_model_config_result_if_current } from "../../src/store/model-config.js";
 import { open_fixture_database_for_tests } from "./worker-fixture.js";
 
 const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
@@ -94,6 +95,7 @@ test("unknown versions and unknown catalogs are rejected without changing the ex
     ["partial-preferences", `${schema}\nDROP TABLE preference_requests;`],
     ["partial-preference-changes", `${schema}\nDROP TRIGGER preference_changes_no_delete;`],
     ["partial-model-config", `${schema}\nDROP TABLE run_model_bindings;`],
+    ["partial-model-updates", `${schema}\nDROP TRIGGER model_config_updates_publish_import;`],
     ["partial-run-model-bindings", `${schema}\nDROP TRIGGER run_model_bindings_no_delete;`],
   ] as const) {
     const path = join(dir, `${name}.sqlite`);
@@ -128,7 +130,7 @@ test("independent processes converge on one initialized file and enforce connect
     assert.deepEqual(await proc.exit, [0, null]);
   }
   using db = new DatabaseSync(path);
-  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 36);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 37);
 });
 
 for (const preceding_release of ["model config", "preferences", "market sampling"]) {
@@ -137,7 +139,7 @@ for (const preceding_release of ["model config", "preferences", "market sampling
     {
       using db = new DatabaseSync(path);
       db.exec(schema);
-      db.exec("DROP TABLE run_model_bindings; DROP TABLE model_config_changes;");
+      db.exec("DROP VIEW model_config_history; DROP TABLE model_config_updates; DROP TABLE run_model_bindings; DROP TABLE model_config_changes;");
       if (preceding_release !== "model config") db.exec("DROP TABLE preference_changes; DROP TABLE preference_requests; DROP TABLE preferences;");
       if (preceding_release === "market sampling") db.exec("DROP TABLE market_watch_state;");
       db.exec(`INSERT INTO trading_systems VALUES ('system', 'Synthetic', 'draft', 0, 0);
@@ -149,7 +151,7 @@ for (const preceding_release of ["model config", "preferences", "market sampling
       await db.close();
     }
     using read = new DatabaseSync(path, { readOnly: true });
-    for (const table of ["preferences", "preference_requests", "preference_changes", "market_watch_state", "model_config_changes", "run_model_bindings"]) {
+    for (const table of ["preferences", "preference_requests", "preference_changes", "market_watch_state", "model_config_changes", "model_config_updates", "run_model_bindings"]) {
       assert.equal(read.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n, 0);
     }
     assert.equal(read.prepare("SELECT status FROM trading_sessions WHERE id = 'session'").get()?.status, "active");
@@ -157,8 +159,8 @@ for (const preceding_release of ["model config", "preferences", "market sampling
   });
 }
 
-test("upgrades #66 import and disable receipts as already applied", async () => {
-  const previous = schema.replace(/CREATE TABLE model_config_changes \([\s\S]+?(?=CREATE TABLE run_model_bindings)/, `CREATE TABLE model_config_changes (
+// The #66 catalog and SQL used by roles whose connections survive the upgrade.
+const legacy_model_schema = schema.replace(/CREATE TABLE model_config_changes \([\s\S]+?(?=CREATE TABLE run_model_bindings)/, `CREATE TABLE model_config_changes (
     version INTEGER PRIMARY KEY CHECK (version IN (1, 2)),
     expected_version INTEGER NOT NULL CHECK (expected_version = version - 1),
     request_id TEXT NOT NULL UNIQUE CHECK (length(request_id) BETWEEN 1 AND 128),
@@ -173,24 +175,36 @@ CREATE TRIGGER model_config_changes_no_update BEFORE UPDATE ON model_config_chan
 CREATE TRIGGER model_config_changes_no_delete BEFORE DELETE ON model_config_changes BEGIN SELECT RAISE(ABORT,'preserve model change'); END;
 
 `);
-  assert.notEqual(previous, schema);
-  const selection = { protocol: "messages", base_url: "http://127.0.0.1:1/", model: "synthetic",
-    credential_ref: randomUUID(), timeout_ms: 1000, max_tokens: null } as const;
-  const preview_id = "a".repeat(64);
-  const import_request = { action: "import", request_id: "original-import",
-    change: { confirmed: true, expected_version: 0, preview_id } } as const;
-  const disable_request = { action: "disable", request_id: "original-disable",
-    change: { confirmed: true, expected_version: 1 } } as const;
+const legacy_model_read = "SELECT version, action, selection_json FROM model_config_changes ORDER BY version DESC LIMIT 1";
+const legacy_model_write = `INSERT INTO model_config_changes
+  (version, expected_version, request_id, fingerprint, action, selection_json, changed_at) VALUES (?,?,?,?,?,?,?)`;
+const selection = { protocol: "messages", base_url: "http://127.0.0.1:1/", model: "synthetic",
+  credential_ref: randomUUID(), timeout_ms: 1000, max_tokens: null } as const;
+const preview_id = "a".repeat(64);
+const import_request = { action: "import", request_id: "original-import",
+  change: { confirmed: true, expected_version: 0, preview_id } } as const;
+const disable_request = { action: "disable", request_id: "original-disable",
+  change: { confirmed: true, expected_version: 1 } } as const;
+const fingerprint = (change: unknown[]) => createHash("sha256").update(JSON.stringify(change)).digest("hex");
+
+function seed_legacy_model_for_tests(db: DatabaseSync) {
+  db.exec(legacy_model_schema);
+  db.exec("INSERT INTO conversation_scopes (id, kind, created_at) VALUES ('general', 'general', 0)");
+  db.prepare(legacy_model_write).run(1, 0, import_request.request_id, fingerprint(["import", 0, preview_id]), "import", JSON.stringify(selection), 1);
+}
+
+function disable_legacy_model_for_tests(write: ReturnType<DatabaseSync["prepare"]>) {
+  write.run(2, 1, disable_request.request_id, fingerprint(["disable", 1, null]), "disable", null, 2);
+}
+
+test("upgrades #66 import and disable receipts as already applied", async () => {
+  assert.notEqual(legacy_model_schema, schema);
   for (const disabled of [false, true]) {
     const path = join(create_directory_for_tests(), "model.sqlite");
     {
       using sql = new DatabaseSync(path);
-      sql.exec(previous);
-      const insert = sql.prepare(`INSERT INTO model_config_changes
-        (version, expected_version, request_id, fingerprint, action, selection_json, changed_at) VALUES (?,?,?,?,?,?,?)`);
-      const fingerprint = (change: unknown[]) => createHash("sha256").update(JSON.stringify(change)).digest("hex");
-      insert.run(1, 0, import_request.request_id, fingerprint(["import", 0, preview_id]), "import", JSON.stringify(selection), 1);
-      if (disabled) insert.run(2, 1, disable_request.request_id, fingerprint(["disable", 1, null]), "disable", null, 2);
+      seed_legacy_model_for_tests(sql);
+      if (disabled) disable_legacy_model_for_tests(sql.prepare(legacy_model_write));
     }
     const db = await open_database(path);
     try {
@@ -206,6 +220,111 @@ CREATE TRIGGER model_config_changes_no_delete BEFORE DELETE ON model_config_chan
     } finally {
       await db.close();
     }
+  }
+});
+
+test("Core-first upgrade keeps unadopted selections off an already-open #66 Agent connection", async () => {
+  const path = join(create_directory_for_tests(), "core-first.sqlite");
+  using old_agent = new DatabaseSync(path, { timeout: 1000 });
+  seed_legacy_model_for_tests(old_agent);
+  const read = old_agent.prepare(legacy_model_read);
+  const original = read.get();
+  assert.equal(original?.version, 1);
+  const candidate = { ...selection, model: "candidate" };
+  const core = await open_database(path);
+  try {
+    const preview = await core.execute("get_model_apply_preview", candidate);
+    assert.ok(preview.preview_id);
+    const request = { action: "apply", request_id: "new-candidate",
+      change: { confirmed: true, expected_version: 1, preview_id: preview.preview_id, selection: candidate } } as const;
+    assert.equal((await core.execute("get_model_config", undefined)).version, 1);
+    assert.equal((await core.execute("apply_model_config", { request, selection: null })).kind, "model_config_applied");
+    const pending = await core.execute("get_model_config", undefined);
+    assert.deepEqual([pending.version, pending.apply_state, pending.effective.selection], [2, "pending", selection]);
+    assert.deepEqual(read.get(), original);
+    using agent = new DatabaseSync(path, { timeout: 1000 });
+    assert.equal(record_model_config_result_if_current(agent, 2, "failed"), true);
+    const failed = await core.execute("get_model_config", undefined);
+    assert.deepEqual([failed.apply_state, failed.effective.selection], ["failed", selection]);
+    assert.deepEqual(read.get(), original);
+    const next_preview = await core.execute("get_model_apply_preview", candidate);
+    assert.ok(next_preview.preview_id);
+    const next_request = { ...request, request_id: "valid-candidate",
+      change: { ...request.change, expected_version: 2, preview_id: next_preview.preview_id } };
+    assert.equal((await core.execute("apply_model_config", { request: next_request, selection: null })).kind, "model_config_applied");
+    assert.equal(record_model_config_result_if_current(agent, 3, "applied"), true);
+    assert.deepEqual((await core.execute("get_model_config", undefined)).effective.selection, candidate);
+    assert.deepEqual(read.get(), original);
+
+    const last_preview = await core.execute("get_model_apply_preview", candidate);
+    assert.ok(last_preview.preview_id);
+    const last_request = { ...request, request_id: "pending-at-stop",
+      change: { ...request.change, expected_version: 3, preview_id: last_preview.preview_id } };
+    assert.equal((await core.execute("apply_model_config", { request: last_request, selection: null })).kind, "model_config_applied");
+    disable_legacy_model_for_tests(old_agent.prepare(legacy_model_write));
+    assert.equal(read.get()?.action, "disable");
+    assert.equal(record_model_config_result_if_current(agent, 4, "applied"), false);
+    assert.deepEqual((await core.execute("get_model_config", undefined)).effective, { kind: "disabled", version: 5, selection: null });
+    assert.deepEqual(await core.execute("get_model_config_confirmation", request),
+      { kind: "model_config_applied", action: "apply", version: 2 });
+    assert.deepEqual(await core.execute("get_model_config_confirmation", disable_request),
+      { kind: "model_config_applied", action: "disable", version: 2 });
+  } finally {
+    await core.close();
+  }
+});
+
+test("the #66 table publishes a first import only upon adoption", async () => {
+  for (const result of ["failed", "applied"] as const) {
+    const path = join(create_directory_for_tests(), "first-import.sqlite");
+    using old_agent = new DatabaseSync(path, { timeout: 1000 });
+    old_agent.exec(legacy_model_schema);
+    old_agent.exec("INSERT INTO conversation_scopes (id, kind, created_at) VALUES ('general', 'general', 0)");
+    const read = old_agent.prepare(legacy_model_read);
+    const core = await open_database(path);
+    try {
+      const preview_id = await core.execute("get_model_import_preview_id", selection);
+      const request = { ...import_request, change: { ...import_request.change, preview_id } };
+      const receipt = await core.execute("apply_model_config", { request, selection });
+      assert.deepEqual(receipt, { kind: "model_config_applied", version: 1, action: "import" });
+      assert.equal(read.get(), undefined);
+      using agent = new DatabaseSync(path, { timeout: 1000 });
+      assert.equal(record_model_config_result_if_current(agent, 1, result), true);
+      assert.equal(read.get()?.action, result === "applied" ? "import" : undefined);
+      assert.deepEqual(await core.execute("get_model_config_confirmation", request), receipt);
+    } finally {
+      await core.close();
+    }
+  }
+});
+
+test("Agent-first upgrade accepts immediate disable from an already-open #66 Core connection", async () => {
+  const path = join(create_directory_for_tests(), "agent-first.sqlite");
+  using old_core = new DatabaseSync(path, { timeout: 1000 });
+  seed_legacy_model_for_tests(old_core);
+  const write = old_core.prepare(legacy_model_write);
+  const agent = await open_database(path);
+  using dispatch = new DatabaseSync(path, { timeout: 1000 });
+  try {
+    assert.equal((await agent.execute("get_model_config", undefined)).effective.kind, "managed");
+    const handoff = () => Promise.resolve(new Response());
+    assert.ok(await dispatch_run_model(dispatch, false, handoff));
+    disable_legacy_model_for_tests(write);
+    assert.equal(dispatch_run_model(dispatch, false, handoff), undefined);
+    const stopped = await agent.execute("get_model_config", undefined);
+    assert.deepEqual([stopped.kind, stopped.version, stopped.effective.version], ["disabled", 2, 2]);
+    assert.equal((await agent.execute("get_model_apply_preview", selection)).conflict, "MODEL_DISABLED");
+  } finally {
+    await agent.close();
+  }
+  const core = await open_database(path);
+  try {
+    assert.deepEqual(await core.execute("get_model_config_confirmation", disable_request),
+      { kind: "model_config_applied", action: "disable", version: 2 });
+    assert.deepEqual(await core.execute("get_model_config_confirmation", import_request),
+      { kind: "model_config_applied", action: "import", version: 1 });
+  } finally {
+    await core.close();
   }
 });
 

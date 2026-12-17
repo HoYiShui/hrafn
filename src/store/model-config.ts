@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
 import { request_id } from "../adapters/http/protocol.js";
 import { model_apply_change, model_disable_change, model_import_change, model_selection, run_model_binding,
@@ -14,20 +14,32 @@ function get_model_selection(value: unknown): ModelSelection {
   return model_selection.parse(JSON.parse(String(value)));
 }
 
-function get_model_config(db: DatabaseSync) {
-  const row = db.prepare("SELECT * FROM model_config_changes ORDER BY version DESC LIMIT 1").get();
+function parse_model_config(row: Record<string, SQLOutputValue> | undefined) {
   if (!row) return startup_config;
   const version = Number(row.version);
   if (row.action === "disable") return { version, kind: "disabled", apply_state: "applied" } as const;
   return { version, kind: "managed", selection: get_model_selection(row.selection_json), apply_state: apply_state.parse(row.apply_state) } as const;
 }
 
+function get_model_config(db: DatabaseSync) {
+  return parse_model_config(db.prepare(`SELECT version, action, selection_json, apply_state
+    FROM model_config_history ORDER BY version DESC LIMIT 1`).get());
+}
+
+function get_legacy_model_config(db: DatabaseSync) {
+  const config = parse_model_config(db.prepare(`SELECT version, action, selection_json, 'applied' AS apply_state
+    FROM model_config_changes ORDER BY version DESC LIMIT 1`).get());
+  return { ...config, effective: { version: config.version, kind: config.kind,
+    selection: config.kind === "managed" ? config.selection : null } };
+}
+
 export function has_model_config(db: DatabaseSync): boolean {
-  return db.prepare("SELECT 1 FROM model_config_changes LIMIT 1").get() !== undefined;
+  return db.prepare("SELECT 1 FROM model_config_changes LIMIT 1").get() !== undefined ||
+    db.prepare("SELECT 1 FROM model_config_updates LIMIT 1").get() !== undefined;
 }
 
 export function get_effective_model_config(db: DatabaseSync) {
-  const row = db.prepare(`SELECT version, action, selection_json, apply_state FROM model_config_changes
+  const row = db.prepare(`SELECT version, action, selection_json, apply_state FROM model_config_history
     WHERE apply_state='applied' OR version=1 ORDER BY version DESC LIMIT 1`).get();
   if (!row) return { version: 0, kind: "startup", selection: null } as const;
   if (row.action === "disable") return { version: Number(row.version), kind: "disabled", selection: null } as const;
@@ -80,10 +92,10 @@ function get_request_fingerprint({ action, change }: ConfigRequest) {
 }
 
 function get_model_config_confirmation(db: DatabaseSync, request: ConfigRequest) {
-  const prior = db.prepare("SELECT version, fingerprint FROM model_config_changes WHERE request_id=?").get(request.request_id);
+  const prior = db.prepare("SELECT receipt_version, fingerprint FROM model_config_history WHERE request_id=?").get(request.request_id);
   if (prior) {
     if (prior.fingerprint !== get_request_fingerprint(request)) return { kind: "idempotency_conflict" } as const;
-    return { kind: "model_config_applied", version: Number(prior.version), action: request.action } as const;
+    return { kind: "model_config_applied", version: Number(prior.receipt_version), action: request.action } as const;
   }
   const { action, change } = request;
   const { version, kind } = get_model_config(db);
@@ -97,14 +109,14 @@ function get_model_config_confirmation(db: DatabaseSync, request: ConfigRequest)
 }
 
 export function get_pending_model_config(db: DatabaseSync) {
-  const row = db.prepare(`SELECT version, selection_json FROM model_config_changes
-    WHERE version=(SELECT max(version) FROM model_config_changes) AND apply_state='pending'`).get();
+  const row = db.prepare(`SELECT version, selection_json FROM model_config_updates
+    WHERE version=(SELECT max(version) FROM model_config_history) AND apply_state='pending'`).get();
   return row ? { version: Number(row.version), selection: get_model_selection(row.selection_json) } : null;
 }
 
 export function record_model_config_result_if_current(db: DatabaseSync, version: number, result: "applied" | "failed"): boolean {
-  return db.prepare(`UPDATE model_config_changes SET apply_state=?
-    WHERE version=? AND apply_state='pending' AND version=(SELECT max(version) FROM model_config_changes)`)
+  return db.prepare(`UPDATE model_config_updates SET apply_state=?
+    WHERE version=? AND apply_state='pending' AND version=(SELECT max(version) FROM model_config_history)`)
     .run(result, version).changes === 1;
 }
 
@@ -113,8 +125,7 @@ export function dispatch_run_model(db: DatabaseSync, legacy: boolean, handoff: (
   // This dedicated connection has no busy timeout and the transaction performs no writes.
   db.exec("BEGIN IMMEDIATE");
   try {
-    const latest = db.prepare("SELECT action FROM model_config_changes ORDER BY version DESC LIMIT 1").get();
-    if (latest?.action === "disable" || (legacy && latest)) return undefined;
+    if (db.prepare("SELECT 1 FROM model_config_changes WHERE version=2").get() || (legacy && has_model_config(db))) return undefined;
     return handoff();
   } finally {
     db.exec("ROLLBACK");
@@ -123,6 +134,7 @@ export function dispatch_run_model(db: DatabaseSync, legacy: boolean, handoff: (
 
 export const model_config_operations = {
   get_model_config: define_operation("read", z.undefined(), db => ({ ...get_model_config(db), effective: get_effective_model_config(db) })),
+  get_legacy_model_config: define_operation("read", z.undefined(), get_legacy_model_config),
   get_model_import_preview_id: define_operation("read", model_selection,
     (db, selection) => get_model_preview_id(db, "agent_startup_reference", 0, selection)),
   get_model_apply_preview: define_operation("read", model_selection, (db, selection) => {
@@ -145,7 +157,7 @@ export const model_config_operations = {
         }
       }
       const version = change.expected_version + 1;
-      db.prepare(`INSERT INTO model_config_changes
+      db.prepare(`INSERT INTO model_config_updates
         (version, expected_version, request_id, fingerprint, action, selection_json, changed_at, apply_state) VALUES (?,?,?,?,?,?,?,?)`)
         .run(version, change.expected_version, request_id, get_request_fingerprint(request), action,
           selection && JSON.stringify(selection), Date.now(), action === "disable" ? "applied" : "pending");

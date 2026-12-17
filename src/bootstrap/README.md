@@ -71,3 +71,5 @@ mise exec -- pnpm --silent hrafn config disable model --confirm --expected-versi
 导入后，agent 可保留秘密目录和运行配置，移除启动模型、地址、引用和调用参数后重启。新 Run 从 SQLite 使用导入版本。若恢复到没有已导入模型的数据库，且 agent 只配置了秘密目录，待处理工作会保留在库中，直到启动模型或导入配置可用。已经固定登记引用的 Run 继续使用自身记录的地址、模型和调用参数，重启恢复时仍使用这份绑定。已经开始且没有历史绑定的 Run 无法继续模型派发。停用与原生 `fetch` 的交接由同一把 SQLite 写锁排序。停用提交后，后续派发均被阻断，包括旧 Run。agent 在模型调用时限内重试锁竞争，交接后立即释放锁。已交给网络的请求仍可能完成。凭据撤销会阻断使用该引用的后续派发。
 
 全局 Messages 资源还支持确认并应用候选。预览和确认可以在 agent 离线时提交，agent 恢复后从 SQLite 核对最新期望版本。停用与凭据撤销继续阻断后续派发。供应商目录、Session 模型覆盖、交易和频道配置属于后续工作。[候选命令与管理 API](../cli/README.md#apply-a-candidate-to-the-global-messages-model)
+
+从 #66 分步升级时，先升级 Core 可保留正在运行的旧 Agent。旧 Agent 的新 Run 继续使用已采用的首版，升级后的 Agent 核验并采用最新候选。先升级 Agent 时，正在运行的旧 Core 仍可停用模型。两种顺序下，停用提交都会阻断两版 Agent 的后续派发，原有 Run 绑定保留。分步兼容适用于旧角色已打开的连接。迁移后，如需重启仍在运行的旧角色，须先升级该角色。

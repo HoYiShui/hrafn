@@ -7,8 +7,9 @@ const catalog_query = "SELECT type, name, tbl_name, sql FROM main.sqlite_schema 
 // SHA-256 of the ordered catalog produced by ce3f05d:src/store/schema.sql.
 const pre_market_v1_catalog = "99f39a165e53d5a3211e12e51834d2e28917e3c148e1978e4c86e83a27d023a8";
 const general_trigger = "tools_general_capabilities";
-// Ordered catalog produced by 9e06b0a before candidate application.
-const pre_candidate_v1_catalog = "0dc1be873da8c8fc160205d353cbdfa7b58a7fa38a5f0e9f5a246e8a3c2cb830";
+// Ordered catalog produced by ce376f0, which put candidates in the #66 table.
+const combined_model_v1_catalog = "398cb293814f558172740fe34475c01bac0b1e624ce5530937f80cb7d5d7dfe9";
+const model_update_objects = ["model_config_updates", "model_config_history", "model_config_changes_insert_compatible"];
 
 export function read_schema_sql(): string {
   return readFileSync(new URL("./schema.sql", import.meta.url), "utf8");
@@ -35,28 +36,27 @@ export function identify_schema(db: DatabaseSync, schema_sql?: string) {
   const current_catalog = JSON.stringify(expected);
   if (catalog === current_catalog) return { kind: "current" } as const;
   const fingerprint = createHash("sha256").update(catalog).digest("hex");
-  if (fingerprint === pre_candidate_v1_catalog) {
-    const model_objects = expected.filter(row => row.tbl_name === "model_config_changes");
-    const table = model_objects.find(row => row.type === "table")?.sql;
-    if (typeof table === "string") return { kind: "upgradeable", sql: [
-      "DROP TRIGGER model_config_changes_no_update",
-      "DROP TRIGGER model_config_changes_no_delete",
+  if (fingerprint === combined_model_v1_catalog) {
+    const model_objects = expected.filter(({ tbl_name }) =>
+      tbl_name === "model_config_changes" || model_update_objects.some(name => name === tbl_name));
+    return { kind: "upgradeable", sql: [
+      ...objects.filter(row => row.tbl_name === "model_config_changes" && row.type === "trigger")
+        .map(row => `DROP TRIGGER ${row.name}`),
       "ALTER TABLE model_config_changes RENAME TO previous_model_config_changes",
-      table,
-      `INSERT INTO model_config_changes (version, expected_version, request_id, fingerprint, action, selection_json, changed_at, apply_state)
-        SELECT version, expected_version, request_id, fingerprint, action, selection_json, changed_at, 'applied'
+      ...model_objects.flatMap(({ sql }) => typeof sql === "string" ? [sql] : []),
+      `INSERT INTO model_config_updates (version, expected_version, request_id, fingerprint, action, selection_json, changed_at, apply_state)
+        SELECT version, expected_version, request_id, fingerprint, action, selection_json, changed_at, apply_state
         FROM previous_model_config_changes ORDER BY version`,
       "DROP TABLE previous_model_config_changes",
-      ...model_objects.filter(row => row.type === "trigger").map(row => String(row.sql)),
     ].join(";\n") } as const;
   }
   // Recognize only the exact catalog from each earlier release. An older
   // preference receipt cannot identify its scope or field, so add no rows.
   let preceding = expected;
   const upgrade_sql: string[] = [];
-  for (const tables of [["model_config_changes", "run_model_bindings"], ["preference_changes"],
+  for (const names of [model_update_objects, ["model_config_changes", "run_model_bindings"], ["preference_changes"],
     ["preferences", "preference_requests"], ["market_watch_state"]]) {
-    const added = preceding.filter(({ tbl_name }) => tables.some(table => table === tbl_name));
+    const added = preceding.filter(({ tbl_name, name }) => names.some(entry => entry === tbl_name || entry === name));
     if (!added.length) continue;
     preceding = preceding.filter(row => !added.includes(row));
     upgrade_sql.unshift(...added.flatMap(({ sql }) => typeof sql === "string" ? [sql] : []));

@@ -108,7 +108,7 @@ test("imports registered Agent startup configuration and keeps recovered Runs on
   using db = new DatabaseSync(core.db, { readOnly: true, timeout: 1000 });
   const run = db.prepare(`SELECT r.status, b.binding_json FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id
     JOIN run_model_bindings b ON b.run_id=r.id WHERE e.id=?`);
-  const changes = db.prepare("SELECT count(*) AS count FROM model_config_changes");
+  const changes = db.prepare("SELECT count(*) AS count FROM model_config_history");
   assert.equal((await core.api("/v1/config/import")).status, 401);
   assert.equal((await manage("status/model")).body.failure_reason, "AGENT_UNAVAILABLE");
 
@@ -161,7 +161,7 @@ test("imports registered Agent startup configuration and keeps recovered Runs on
   assert.equal((await manage("import")).body.conflicts[0], "MODEL_ALREADY_MANAGED");
   assert.equal(changes.get()?.count, 1);
   assert.equal(b.calls.length, 0);
-  const applied_version = db.prepare("SELECT apply_state FROM model_config_changes WHERE version=1");
+  const applied_version = db.prepare("SELECT apply_state FROM model_config_history WHERE version=1");
   await wait_for_for_tests(() => applied_version.get()?.apply_state === "applied");
   assert.deepEqual(await cli(["status", "model"]), (await manage("status/model")).body);
   assert.equal((await manage("status/model")).body.effective_version, 1);
@@ -273,7 +273,7 @@ async function assert_bound_run_recovery_for_tests(t: TestContext, scope: "gener
   if (follower) assert.deepEqual({ ...input.get(follower) }, { run_id: run_ref, semantic_status: "processed" });
   assert.deepEqual({ ...input.get(queued) }, { run_id: null, semantic_status: "pending" });
   assert.equal(sql.prepare("SELECT count(*) AS count FROM agent_runs").get()?.count, 1);
-  assert.equal(sql.prepare("SELECT count(*) AS count FROM model_config_changes").get()?.count, 0);
+  assert.equal(sql.prepare("SELECT count(*) AS count FROM model_config_history").get()?.count, 0);
   assert.equal(target.calls.length, follower ? 3 : 2);
   assert.deepEqual(target.calls[1], target.calls[0]);
   assert.ok(target.calls.every(call => call.auth === target.key && !call.body.includes("new-input")));
@@ -329,7 +329,7 @@ test("a restored pre-import database preserves pending work and rejects rebindin
   const binding = sql.prepare("SELECT binding_json FROM run_model_bindings WHERE run_id=?").get(legacy_claim.run_ref);
   assert.deepEqual(JSON.parse(String(binding?.binding_json)), { kind: "unavailable" });
   assert.equal(target.calls.length, 0);
-  assert.equal(sql.prepare("SELECT count(*) AS count FROM model_config_changes").get()?.count, 0);
+  assert.equal(sql.prepare("SELECT count(*) AS count FROM model_config_history").get()?.count, 0);
 });
 
 test("import rechecks Run safety during confirmation and preserves preview and receipt checks", { timeout: 25000 }, async t => {
@@ -402,7 +402,7 @@ test("import rechecks Run safety during confirmation and preserves preview and r
   assert.match(hint, /Resolve the cause of any paused model Run.*finished, rerun config import --dry-run/);
   const unbound = sql.prepare("SELECT id, status FROM agent_runs WHERE scope_id=?").get(scope_ref);
   assert.equal(unbound?.status, "running");
-  const changes = sql.prepare("SELECT count(*) AS count FROM model_config_changes");
+  const changes = sql.prepare("SELECT count(*) AS count FROM model_config_history");
   assert.equal(changes.get()?.count, 0);
 
   const cli_env = { CONFIG_AUTH_TOKEN: management };
@@ -508,7 +508,7 @@ test("applies only the current confirmed Messages candidate and preserves author
   }
   const first_core = await core.start({ ...shared, ...management });
   using sql = new DatabaseSync(core.db, { timeout: 1000 });
-  const changes = sql.prepare("SELECT apply_state FROM model_config_changes WHERE version=?");
+  const changes = sql.prepare("SELECT apply_state FROM model_config_history WHERE version=?");
   const wait_for_application = (version: number, state: string) => wait_for_for_tests(() => changes.get(version)?.apply_state === state);
   async function assert_run_for_tests(id: string, state: "succeeded" | "failed") {
     const response = await core.api("/v1/messages", { method: "POST", id, body: { text: id } });
@@ -585,7 +585,12 @@ test("applies only the current confirmed Messages candidate and preserves author
 
   await stop_agent_for_tests();
   assert.equal((await manage(apply_path, await get_change_for_tests({ ...candidate, timeout_ms: 3000 }), "before-disable")).body.version, 5);
-  assert.equal((await manage("model/disable", { confirmed: true, expected_version: 5 }, "disable-pending")).body.version, 6);
+  const disable_change = { confirmed: true, expected_version: 5 };
+  const disable = await manage("model/disable", disable_change, "disable-pending");
+  assert.equal(disable.body.version, 6);
+  assert.deepEqual(await manage("model/disable", disable_change, "disable-pending"), disable);
+  const legacy = sql.prepare("SELECT version, action, selection_json FROM model_config_changes ORDER BY version DESC LIMIT 1").get();
+  assert.deepEqual({ ...legacy }, { version: 2, action: "disable", selection_json: null });
   assert.equal(record_model_config_result_if_current(sql, 5, "applied"), false);
   assert.deepEqual((await manage(preview_path, { selection: candidate })).body.conflicts, ["MODEL_DISABLED"]);
   assert.equal((await manage(apply_path, { ...change, expected_version: 6 }, "after-disable")).body.error.code, "REVISION_CONFLICT");
@@ -654,7 +659,7 @@ test("Core cannot commit disable before a handoff holding the write lock, and ca
   await wait_for_for_tests(() => race.agent.stdout.includes("paused\n"));
   const blocked = await race.disable();
   assert.deepEqual([blocked.status, blocked.body.error?.code], [503, "CORE_UNAVAILABLE"]);
-  assert.equal(db.prepare("SELECT max(version) AS version FROM model_config_changes").get()?.version, 1);
+  assert.equal(db.prepare("SELECT max(version) AS version FROM model_config_history").get()?.version, 1);
   assert.equal(race.target.calls.length, 0);
 
   race.resume();

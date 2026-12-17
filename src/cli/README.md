@@ -92,11 +92,17 @@ The management API uses `GET /v1/config/import` for preview, `POST /v1/config/im
 
 ## Apply a candidate to the global Messages model
 
-Pass a JSON selection on stdin with `protocol: "messages"`, `model`, `base_url`, `credential_ref`, `timeout_ms`, and `max_tokens`. Use an existing Agent credential reference and set `max_tokens` to `null` for the default.
+Pipe the JSON selection directly to stdin. Replace the example model, address, and credential reference with your values. Set `max_tokens` to `null` for the default.
 
 ```sh
-hrafn config apply model --dry-run < selection.json
-hrafn config apply model --confirm --expected-version <n> --preview-id <id> --request-id <id> < selection.json
+selection='{"protocol":"messages","model":"example-model","base_url":"http://127.0.0.1:8787/","credential_ref":"00000000-0000-4000-8000-000000000001","timeout_ms":30000,"max_tokens":null}'
+printf '%s\n' "$selection" | hrafn config apply model --dry-run
+```
+
+Set `version` and `preview_id` to the `expected_version` and `preview_id` returned by the dry run. Confirm with the same selection and a new request ID.
+
+```sh
+printf '%s\n' "$selection" | hrafn config apply model --confirm --expected-version "$version" --preview-id "$preview_id" --request-id apply-model-1
 hrafn config status model
 ```
 
