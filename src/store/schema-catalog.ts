@@ -36,7 +36,8 @@ export function identify_schema(db: DatabaseSync, schema_sql?: string) {
   // preference receipt cannot identify its scope or field, so add no rows.
   let preceding = expected;
   const upgrade_sql: string[] = [];
-  for (const tables of [["preference_changes"], ["preferences", "preference_requests"], ["market_watch_state"]]) {
+  for (const tables of [["model_config_changes", "run_model_bindings"], ["preference_changes"],
+    ["preferences", "preference_requests"], ["market_watch_state"]]) {
     const added = preceding.filter(({ tbl_name }) => tables.some(table => table === tbl_name));
     if (!added.length) continue;
     preceding = preceding.filter(row => !added.includes(row));

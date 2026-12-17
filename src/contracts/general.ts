@@ -24,6 +24,7 @@ const host = z.strictObject({
   tool_call_ref, model_call_ref: z.custom<ModelCallRef>(value => z.uuid().safeParse(value).success), input_ref,
 });
 export const general_work = host.pick({ scope: true, run_ref: true, claim_generation: true });
+export const general_access_request = general_work.extend({ bound_inputs_only: z.literal(true).optional() });
 const envelope = z.strictObject({ kind: z.literal("general_tool"), host });
 export const general_request = z.discriminatedUnion("tool_name", [
   envelope.extend({ tool_name: z.literal("get_health_status"), args: health }),

@@ -1,16 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import { setTimeout } from "node:timers/promises";
-import { cancelled, DatabaseError, describe_failure } from "./db-protocol.js";
+import { cancelled, DatabaseError, is_database_busy } from "./db-protocol.js";
 import { identify_schema, read_schema_sql, schema_version } from "./schema-catalog.js";
 
 export type TransactionMode = "read" | "write";
-
-const SQLITE_BUSY = 5;
-
-function is_busy(error: unknown): boolean {
-  const failure = describe_failure(error);
-  return failure.kind === "sqlite" && failure.primary_code === SQLITE_BUSY;
-}
 
 function throw_if_cancelled(cancel: Int32Array | undefined): void {
   if (cancel && Atomics.load(cancel, 0) !== 0) throw cancelled();
@@ -35,7 +28,7 @@ export function run_transaction<Result>(
     } catch (error) {
       if (db.isTransaction) rollback(db);
       throw_if_cancelled(cancel);
-      if (attempt === max_attempts || !is_busy(error)) throw error;
+      if (attempt === max_attempts || !is_database_busy(error)) throw error;
     }
   }
 }
@@ -117,7 +110,7 @@ async function enable_wal(db: DatabaseSync): Promise<void> {
       }
       return;
     } catch (error) {
-      if (attempt === 3 || !is_busy(error)) throw error;
+      if (attempt === 3 || !is_database_busy(error)) throw error;
       await setTimeout(10 * attempt);
     }
   }

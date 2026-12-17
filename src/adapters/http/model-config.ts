@@ -1,0 +1,149 @@
+import { createHash } from "node:crypto";
+import { z } from "zod";
+import { model_config_status, model_disable_change, model_disable_path, model_import_change, model_import_path,
+  model_import_preview, model_status_path, wait_for_model_runs_hint, type ModelSelection, type run_model_binding } from "../../contracts/model-config.js";
+import type { Database } from "../../store/db.js";
+import type { model_config_operations } from "../../store/model-config.js";
+import { get_request_id } from "./api.js";
+import { loopback } from "./protocol.js";
+import { reject_http, type ApiRequest } from "./server.js";
+
+type StoredConfig = ReturnType<typeof model_config_operations.get_model_config.run>;
+type Result = ReturnType<typeof model_config_operations.apply_model_config.run>;
+type StartupModel = Exclude<z.infer<typeof run_model_binding>, { kind: "managed" }>;
+type Preview = z.infer<typeof model_import_preview>;
+type Status = z.infer<typeof model_config_status>;
+const resource = { resource: "global_messages_model", owner_role: "agent" } as const;
+const database_header = "x-hrafn-config-database";
+
+function get_database_fingerprint(path: string) {
+  return createHash("sha256").update(path).digest("hex");
+}
+
+async function build_model_import_preview(db: Database, config: StoredConfig, signal: AbortSignal, startup?: StartupModel,
+  unavailable_reason: "AGENT_UNAVAILABLE" | "AGENT_CREDENTIAL_UNAVAILABLE" = "AGENT_CREDENTIAL_UNAVAILABLE"): Promise<Preview> {
+  const base: Omit<Preview, "source" | "conflicts"> = { kind: "model_import_preview", ...resource, expected_version: config.version,
+    preview_id: null, selection: null, pending_confirmation: [], excluded_resources: ["trading", "channels"] };
+  if (config.kind !== "startup") return { ...base, source: "managed", conflicts: ["MODEL_ALREADY_MANAGED"],
+    selection: config.kind === "managed" ? config.selection : null };
+  if (!startup) return { ...base, source: "unavailable", conflicts: [unavailable_reason] };
+  if (startup.kind === "legacy") return { ...base, source: "agent_startup_plaintext", conflicts: ["CONVERT_PLAINTEXT_ON_AGENT"] };
+  if (startup.kind === "unavailable") return { ...base, source: "unavailable", conflicts: ["NO_STARTUP_MODEL"] };
+  return { ...base, source: "agent_startup_reference", conflicts: [], selection: startup.selection,
+    preview_id: await db.execute("get_model_import_preview_id", startup.selection, signal),
+    pending_confirmation: ["GLOBAL_MODEL_FOR_NEW_RUNS_WITH_AUTHORIZED_CONVERSATION_CONTEXT"] };
+}
+
+function build_model_status(config: StoredConfig, state: Status["state"], failure_reason: Status["failure_reason"],
+  startup_selection: ModelSelection | null = null): Status {
+  return { ...resource, kind: "model_config_status", source: config.kind === "startup" ? "agent_startup" : "managed",
+    desired_version: config.version, effective_version: state === "unavailable" ? null : config.version, state, failure_reason,
+    selection: config.kind === "managed" ? config.selection : startup_selection };
+}
+
+export function create_agent_model_probe(db: Database, path: string, get_startup: () => StartupModel,
+  has_credential: (selection: ModelSelection) => boolean) {
+  const identity = get_database_fingerprint(path);
+  return async function probe_model_config(request: ApiRequest) {
+    if (request.method !== "GET" || request.get_header(database_header) !== identity ||
+        (request.pathname !== model_import_path && request.pathname !== model_status_path)) reject_http(404, "NOT_FOUND");
+    if (request.has_query) reject_http(400, "INVALID_QUERY");
+    const config = await db.execute("get_model_config", undefined, request.signal);
+    let startup: StartupModel | undefined;
+    if (config.kind === "startup") {
+      try { startup = get_startup(); } catch { /* Report only the unavailable state. */ }
+    }
+    if (request.pathname === model_import_path) {
+      return { status: 200, body: await build_model_import_preview(db, config, request.signal, startup) };
+    }
+    if (config.kind === "disabled") return { status: 200, body: build_model_status(config, "disabled", null) };
+    const ready = config.kind === "managed" ? has_credential(config.selection) : startup && startup.kind !== "unavailable";
+    const reason = startup?.kind === "unavailable" ? "NO_STARTUP_MODEL" : "AGENT_CREDENTIAL_UNAVAILABLE";
+    return { status: 200, body: ready ? build_model_status(config, "ready_for_new_runs", null,
+      startup?.kind === "reference" ? startup.selection : null) : build_model_status(config, "unavailable", reason) };
+  };
+}
+
+function reply_model_change(result: Result) {
+  switch (result.kind) {
+    case "revision_conflict": reject_http(409, "REVISION_CONFLICT");
+    case "idempotency_conflict": reject_http(409, "IDEMPOTENCY_CONFLICT");
+    case "preview_conflict": reject_http(409, "PREVIEW_CONFLICT");
+    case "active_model_runs_without_reference": return { status: 409,
+      body: { error: { code: "ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE", hint: wait_for_model_runs_hint } } };
+    case "model_config_applied": return { status: 200, body: result };
+  }
+}
+
+export function create_model_config_route(db: Database, path: string, port: number | undefined, token: string | undefined) {
+  const identity = get_database_fingerprint(path);
+  async function get_agent_probe<T>(pathname: string, schema: z.ZodType<T>, signal: AbortSignal): Promise<T> {
+    if (port && token) {
+      try {
+        const response = await fetch(`http://${loopback}:${port}${pathname}`, {
+          headers: { authorization: `Bearer ${token}`, [database_header]: identity }, redirect: "error",
+          signal: AbortSignal.any([signal, AbortSignal.timeout(1200)]),
+        });
+        if (response.ok) return schema.parse(await response.json());
+        await response.body?.cancel();
+      } catch { /* Keep role and transport details out of the response. */ }
+    }
+    reject_http(503, "AGENT_UNAVAILABLE");
+  }
+
+  return async function route_model_config(request: ApiRequest) {
+    const { pathname, method, has_query, signal } = request;
+    if (has_query) reject_http(400, "INVALID_QUERY");
+    if (method === "GET" && pathname === model_status_path) {
+      const config = await db.execute("get_model_config", undefined, signal);
+      if (config.kind === "disabled") return { status: 200, body: build_model_status(config, "disabled", null) };
+      try {
+        const status = await get_agent_probe(pathname, model_config_status.extend({ schema_version: z.literal(1) }), signal);
+        return { status: 200, body: status };
+      } catch {
+        return { status: 200, body: build_model_status(config, "unavailable", "AGENT_UNAVAILABLE") };
+      }
+    }
+    if (method === "GET" && pathname === model_import_path) {
+      const config = await db.execute("get_model_config", undefined, signal);
+      if (config.kind !== "startup") return { status: 200, body: await build_model_import_preview(db, config, signal) };
+      let preview: Preview;
+      try {
+        preview = await get_agent_probe(pathname, model_import_preview.extend({ schema_version: z.literal(1) }), signal);
+      } catch {
+        preview = await build_model_import_preview(db, config, signal, undefined, "AGENT_UNAVAILABLE");
+      }
+      if (preview.source !== "managed" && await db.execute("has_active_model_runs_without_reference", undefined, signal)) {
+        preview = { ...preview, conflicts: [...preview.conflicts, "ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE"],
+          preview_id: null, pending_confirmation: [], hint: wait_for_model_runs_hint };
+      }
+      return { status: 200, body: preview };
+    }
+    if (method !== "POST" || (pathname !== model_import_path && pathname !== model_disable_path)) reject_http(404, "NOT_FOUND");
+    const request_id = get_request_id(request);
+    const body = await request.read_json();
+    if (pathname === model_disable_path) {
+      const change = model_disable_change.safeParse(body);
+      if (!change.success) reject_http(400, "INVALID_MODEL_CHANGE");
+      return reply_model_change(await db.execute("apply_model_config", {
+        request: { action: "disable", change: change.data, request_id }, selection: null,
+      }, signal));
+    }
+    const change = model_import_change.safeParse(body);
+    if (!change.success) reject_http(400, "INVALID_MODEL_CHANGE");
+    const input = { action: "import", change: change.data, request_id } as const;
+    const prior = await db.execute("get_model_config_confirmation", input, signal);
+    if (prior) return reply_model_change(prior);
+    let preview;
+    try {
+      preview = await get_agent_probe(pathname, model_import_preview.extend({ schema_version: z.literal(1) }), signal);
+    } catch (error) {
+      // An identical confirmation may have committed while this Agent probe was in flight.
+      const settled = await db.execute("get_model_config_confirmation", input, signal);
+      if (settled) return reply_model_change(settled);
+      throw error;
+    }
+    const selection = preview.preview_id === input.change.preview_id ? preview.selection : null;
+    return reply_model_change(await db.execute("apply_model_config", { request: input, selection }, signal));
+  };
+}

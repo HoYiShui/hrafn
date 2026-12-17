@@ -328,9 +328,14 @@ test("Messages checks an Agent credential up to dispatch and fails closed on tar
     const contents = JSON.stringify(sql.prepare(`SELECT * FROM ${table}`).all());
     assert.ok(!contents.includes(key) && !contents.includes(ref));
   }
+  const bindings = sql.prepare("SELECT binding_json FROM run_model_bindings").all();
+  assert.ok(bindings.length > 0);
+  for (const binding of bindings) {
+    assert.equal(JSON.parse(String(binding.binding_json)).selection.credential_ref, ref);
+  }
   for (const suffix of ["", "-wal"]) {
     const bytes = readFileSync(app.db + suffix);
-    assert.ok(!bytes.includes(key) && !bytes.includes(ref));
+    assert.ok(!bytes.includes(key));
   }
 
   const unused_db = join(dirname(directory), "no-db.sqlite");

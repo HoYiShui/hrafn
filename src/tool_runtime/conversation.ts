@@ -7,7 +7,8 @@ import { api_principal, user_message } from "../adapters/http/protocol.js";
 import { telegram_message_id, telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { get_pending_tool_batch, type ToolBatch } from "../agent/loop.js";
 import { get_session_basis, is_input_memory_current, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
-import { is_market_watch_tool, session_access, session_receipt, session_request, session_work, type SessionTool } from "../contracts/conversation.js";
+import { is_market_watch_tool, session_access, session_access_request, session_receipt, session_request, session_work,
+  type SessionTool } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result, public_market_result } from "../contracts/market.js";
 import { is_session_read_tool } from "../contracts/session-search.js";
 import { run_claim, verify_run_claim } from "../runtime/run_lifecycle.js";
@@ -21,7 +22,7 @@ import { apply_order_tool } from "./order-proposals.js";
 
 const channels = z.strictObject({ api_enabled: z.boolean(), core_instance: z.uuid(),
   telegram: z.strictObject({ source: z.string(), users: z.array(telegram_user_id), chats: z.array(z.string()) }).nullable() });
-const access_request = channels.extend({ work: session_work });
+const access_request = channels.extend({ work: session_access_request });
 const invocation = channels.extend({ request: session_request });
 const commit_request = invocation.extend({ simulate: z.boolean().optional(), market_result: public_market_result.optional(),
   testnet: testnet_grant.optional() });
@@ -178,7 +179,7 @@ function dismiss_fixed_watch_input_if_stale(db: DatabaseSync, work: Work, input_
 }
 
 function get_session_access(db: DatabaseSync, args: z.infer<typeof access_request>) {
-  const { work } = args;
+  const { bound_inputs_only, ...work } = args.work;
   const { claim, now } = verify_work(db, work);
   const prior = db.prepare(`SELECT c.state_json,m.id,m.status,m.request_json,s.status step_status,e.kind input_kind
     FROM agent_steps s JOIN model_calls m ON m.step_id=s.id JOIN checkpoints c ON c.id=m.input_checkpoint_id AND c.run_id=s.run_id
@@ -219,7 +220,7 @@ function get_session_access(db: DatabaseSync, args: z.infer<typeof access_reques
       visible_input_refs: allowed ? visible_input_refs : [], receipts });
   }
   const previous = snapshot?.active_input_ref ?? null;
-  const candidates = list_session_candidates(db, work.scope.scope_ref, work.run_ref, previous);
+  const candidates = list_session_candidates(db, work.scope.scope_ref, work.run_ref, previous, bound_inputs_only);
   const readable = new Set(candidates.filter(row => get_origin(db, args, work, row.id, row.run_id, now)).map(row => row.id));
   const active = get_session_active(candidates, previous, readable);
   return session_access.parse({ ...access, input_ref: active?.id ?? null, allowed: !!active && readable.has(active.id),

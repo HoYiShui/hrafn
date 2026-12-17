@@ -82,6 +82,14 @@ Run `hrafn config status global` or `hrafn config status "session:$sid"`. The re
 - `active_run.state: adopted` identifies the version recorded by a queued or running AgentRun when it persisted its first model request. It can differ from the version ready for a new Run. The other states are `no_active_run`, `awaiting_model_request`, `unsupported_model`, and `version_unknown` for a saved request without version evidence. These states describe durable records. They do not report Agent liveness or model delivery.
 - `latest_change` identifies the request that wrote the current version of the selected scope, when that write has a change record. The value is `null` for built-in version `0` and pre-existing versions without a change record. SQLite retains the full record of each new write, including the previous value of the changed field and the resulting explicit values.
 
+## Import the startup Messages model
+
+Run `hrafn config import --dry-run` with the management credential. Use the returned `expected_version` and `preview_id` with `config import --confirm`, and supply `--request-id`. `config status model` reports the desired version and whether the Agent can use it for new Runs. The setup and limits are documented in the Agent bootstrap guide. [First model import](../bootstrap/README.md#首次导入-messages-模型)
+
+`ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE` covers queued and running model Runs that lack a trusted credential reference, including legacy bindings and paused Runs. For a paused Run, check the original input's `result` and `notice`, then follow the recovery instructions for that input. Once the blocking Runs finish, rerun `config import --dry-run`. The preview withholds `preview_id` while the conflict persists. Confirmation checks again in the write transaction and returns the same conflict with CLI exit code `10` or HTTP `409`. Background Jobs and Inbox events awaiting their first Run do not block import. Runs with a recorded credential reference keep their existing model binding. [Session input recovery](../../docs/SESSION_CONVERSATION.md#处理被拒绝的确认)
+
+The management API uses `GET /v1/config/import` for preview, `POST /v1/config/import` for confirmation, `GET /v1/config/status/model` for status, and `POST /v1/config/model/disable` for disabling. Both writes require `Idempotency-Key` and JSON containing `confirmed: true` and `expected_version`. Import additionally requires `preview_id`. Retry a timed-out write with the original key and body. `PREVIEW_CONFLICT` calls for a fresh preview.
+
 ## Read Session facts
 
 Use `account-read <account_ref>` to see the current read authorization. To change it, supply `grant` or `revoke`, `--revision` with the reported revision, and `--confirm`. Use `facts <session_ref> --refresh` after confirming the separate account binding. [Account setup and replay commands](../../docs/READ_ONLY_FACTS.md)
