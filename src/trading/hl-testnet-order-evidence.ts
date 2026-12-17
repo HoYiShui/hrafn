@@ -188,6 +188,7 @@ export const reconciliation_progress = z.object({ history: history_cursor.option
   reason: z.enum(["conflict", "unknown", "missing_fill_page", "saturated_fill_millisecond", "unretained_fill_evidence"]).optional(),
   order_evidence_conflict: z.literal(true).optional(), saturated_millisecond: z.boolean().optional(), first_saturated_ms: exchange_time.optional(),
   pending_ioc_type: z.literal(true).optional(),
+  fills_covered_through: exchange_time.optional(),
   pending_fills: z.array(fill_evidence).max(max_pending_fills).optional(),
   outside_fill_ids: z.array(fill_fact.unwrap().shape.exchange_fill_id).max(max_pending_fills).optional(),
   fill_evidence_truncated: z.boolean().optional(), evidence_version: z.literal(testnet_fill_evidence_version).optional(),
@@ -251,16 +252,21 @@ export function list_testnet_scoped_fill_evidence({ account_ref, sent_at }: Sent
   return [...distinct.values()];
 }
 
-export function list_testnet_placement_fill_candidates(db: DatabaseSync, placement: SentPlacement, market: string) {
+export function get_testnet_placement_fill_evidence(db: DatabaseSync, placement: SentPlacement, market: string) {
   const job = db.prepare(`SELECT j.error_json FROM jobs j JOIN order_attempts a ON a.id=j.attempt_id
     WHERE a.id=? AND a.account_id=? AND a.session_id=? AND a.binding_id=? AND a.operation_key='place' AND a.sent_at=?
       AND a.request_json->>'mode'='hyperliquid_testnet' AND a.request_json->>'market'=?
       AND j.kind='reconcile_order' AND j.dedupe_key='reconcile_order:'||a.id AND j.payload_json=?`)
     .get(placement.attempt_ref, placement.account_ref, placement.session_ref, placement.binding_ref, placement.sent_at, market, testnet_job);
-  if (!job) return [];
+  if (!job) return { pending: [], covered_through: undefined };
   const progress = reconciliation_progress.parse(JSON.parse(z.string().parse(job.error_json ?? "{}")));
-  return list_testnet_scoped_fill_evidence(placement, market, Math.max(0, placement.sent_at - 2000),
+  const pending = list_testnet_scoped_fill_evidence(placement, market, Math.max(0, placement.sent_at - 2000),
     [...progress.pending_fills ?? [], ...list_testnet_deferred_child_fills(db, placement)]);
+  return { pending, covered_through: progress.fills_covered_through };
+}
+
+export function list_testnet_placement_fill_candidates(db: DatabaseSync, placement: SentPlacement, market: string) {
+  return get_testnet_placement_fill_evidence(db, placement, market).pending;
 }
 
 export const testnet_execution = z.object({ exchange_fill_id: z.string(), price: z.string(), quantity: z.string(), executed_at: exchange_time });
@@ -304,7 +310,7 @@ export function get_testnet_order_executions(db: DatabaseSync, account_ref: stri
 export function get_testnet_saved_fill_bounds(db: DatabaseSync, account_ref: string, target: FillTarget,
   snapshots: readonly OrderSnapshot[], persisted_quantity: string | null, pending: readonly FillEvidence[]) {
   const checked = get_testnet_order_executions(db, account_ref, target, pending);
-  if (checked) return get_testnet_fill_history_bounds(target.oid, snapshots, checked.executions, checked.total, persisted_quantity);
+  if (checked) return { ...checked, ...get_testnet_fill_history_bounds(target.oid, snapshots, checked.executions, checked.total, persisted_quantity) };
 }
 
 export function get_testnet_fill_history_bounds(oid: string, snapshots: readonly OrderSnapshot[],
@@ -350,22 +356,46 @@ export function get_testnet_fill_history_bounds(oid: string, snapshots: readonly
     first_execution_at: fills[0]?.executed_at ?? Infinity, last_execution_at: fills.at(-1)?.executed_at ?? -Infinity };
 }
 
-type QuantityBound = Pick<ReturnType<typeof get_testnet_fill_history_bounds>, "quantity_lower_bound">;
+type CheckedFillBounds = NonNullable<ReturnType<typeof get_testnet_saved_fill_bounds>>;
 
-export function get_testnet_protection_quantity_conflict(submitted_quantity: string, terminal_quantity: string | null,
-  parent: QuantityBound | undefined, children: readonly { identity: TestnetOrderIdentity; checked: QuantityBound | undefined }[],
-  unlinked_child_quantity = new Finance(0)) {
-  const limit = Finance.min(submitted_quantity, terminal_quantity ?? submitted_quantity);
+export function get_testnet_protection_quantity_issue(submitted_quantity: string,
+  terminal: { at: number; quantity: string | null } | undefined, parent: CheckedFillBounds | undefined,
+  children: readonly { identity: TestnetOrderIdentity; oid: string | undefined;
+    snapshots: readonly OrderSnapshot[]; checked: CheckedFillBounds | undefined }[],
+  covered_through: number | undefined) {
+  const limit = Finance.min(submitted_quantity, terminal?.quantity ?? submitted_quantity);
   if (parent?.quantity_lower_bound.gt(limit)) {
-    return { role: "parent" as const, quantities: { parent_limit: limit.toFixed(), parent_quantity: parent.quantity_lower_bound.toFixed() } };
+    return { kind: "conflict" as const, role: "parent" as const,
+      quantities: { parent_limit: limit.toFixed(), parent_quantity: parent.quantity_lower_bound.toFixed() } };
   }
-  const child_quantity = children.reduce((total, { checked }) => total.plus(checked?.quantity_lower_bound ?? "0"), unlinked_child_quantity);
+  const child_quantity = children.reduce((total, { checked }) => total.plus(checked?.quantity_lower_bound ?? "0"), new Finance(0));
   if (child_quantity.gt(limit)) {
-    return { role: "parent" as const, quantities: { parent_limit: limit.toFixed(), child_quantity: child_quantity.toFixed() } };
+    return { kind: "conflict" as const, role: "parent" as const,
+      quantities: { parent_limit: limit.toFixed(), child_quantity: child_quantity.toFixed() } };
   }
   for (const { identity, checked } of children) {
     if (checked?.quantity_lower_bound.gt(identity.quantity)) {
-      return { role: identity.role, quantities: { child_limit: identity.quantity, child_quantity: checked.quantity_lower_bound.toFixed() } };
+      return { kind: "conflict" as const, role: identity.role,
+        quantities: { child_limit: identity.quantity, child_quantity: checked.quantity_lower_bound.toFixed() } };
     }
   }
+  if (terminal?.quantity !== null || !parent || child_quantity.lte(parent.total)) return;
+
+  // A terminal snapshot without a cumulative quantity needs contiguous fill history to establish the parent's final total.
+  if (covered_through !== undefined && covered_through >= terminal.at && parent.last_execution_at <= terminal.at
+    && !parent.snapshot_conflict && parent.first_gap_at === undefined && parent.total.eq(parent.quantity_lower_bound)) {
+    let covered_child_quantity = new Finance(0);
+    for (const { checked, oid, snapshots } of children) {
+      if (!checked || oid === undefined) continue;
+      const fills = checked.executions.filter(fill => fill.executed_at <= covered_through);
+      const covered_snapshots = snapshots.filter(snapshot => snapshot.exchange_updated_at <= covered_through);
+      const bounds = get_testnet_fill_history_bounds(oid, covered_snapshots, fills, get_testnet_execution_quantity(fills), null);
+      covered_child_quantity = covered_child_quantity.plus(bounds.quantity_lower_bound);
+    }
+    if (covered_child_quantity.gt(parent.total)) {
+      return { kind: "conflict" as const, role: "parent" as const,
+        quantities: { parent_limit: parent.total.toFixed(), child_quantity: covered_child_quantity.toFixed() } };
+    }
+  }
+  return { kind: "pending" as const };
 }

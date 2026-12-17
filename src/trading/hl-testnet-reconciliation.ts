@@ -10,7 +10,7 @@ import { define_operation } from "../store/db-operation.js";
 import { get_testnet_read_revision } from "./hl-testnet-grant.js";
 import { enqueue_testnet_notice_if_current, record_testnet_manual_review_if_new, type TestnetNoticeDelivery } from "./hl-testnet-notices.js";
 import { build_testnet_order_snapshot, compare_testnet_order_statuses, get_testnet_execution_quantity, get_testnet_fill_history_bounds,
-  get_testnet_order_executions, get_testnet_order_timeline, get_testnet_protection_order_shape, get_testnet_protection_quantity_conflict, get_testnet_saved_fill_bounds,
+  get_testnet_order_executions, get_testnet_order_timeline, get_testnet_protection_order_shape, get_testnet_protection_quantity_issue, get_testnet_saved_fill_bounds,
   has_testnet_fill_conflict, has_testnet_protection_conflict, has_unresolved_testnet_protection_type, history_cursor, is_testnet_order_identity,
   list_testnet_deferred_child_fills, list_testnet_order_snapshots_by_oid, list_testnet_placement_fill_candidates,
   list_testnet_placement_oid_claims, list_testnet_scoped_fill_evidence,
@@ -29,7 +29,7 @@ const row_schema = z.object({ attempt_ref: z.uuid(), account_ref: z.uuid(), sess
 type Row = z.infer<typeof row_schema>;
 const history_time = z.int().nonnegative();
 type HistoryCursor = z.infer<typeof history_cursor>;
-type HistoryCoverage = { through: number; complete: boolean };
+type HistoryCoverage = { through: number; complete: boolean; has_prior_gap: boolean };
 
 function build_testnet_history_range(start_ms: number, through_ms: number): HistoryCursor {
   return { start_ms, end_ms: Math.min(through_ms, start_ms + max_fill_range_ms - 1), through_ms };
@@ -89,7 +89,7 @@ class TestnetEvidenceConflict extends Error {
 class TestnetOrderFactConflict extends TestnetEvidenceConflict {}
 class TestnetProtectionQuantityConflict extends TestnetEvidenceConflict {
   constructor(order: ObservedOrder | undefined,
-    readonly quantities: NonNullable<ReturnType<typeof get_testnet_protection_quantity_conflict>>["quantities"]) { super(order); }
+    readonly quantities: Extract<ReturnType<typeof get_testnet_protection_quantity_issue>, { kind: "conflict" }>["quantities"]) { super(order); }
 }
 
 function list_testnet_observed_orders(db: DatabaseSync, row: Row, request: TestnetRequest) {
@@ -646,11 +646,10 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
       }
     }
     // An echoed CLOID can bind a fill candidate before a status read creates its order row.
-    if (!order && oid !== undefined && !get_testnet_order_executions(db, row.account_ref, { oid, identity }, fills)) {
-      throw new TestnetEvidenceConflict();
-    }
-    const checked = order && get_testnet_fill_evidence(db, row, order, identity, fills, snapshots, trigger_bounds, parent_created_at);
-    return { ...entry, snapshots, checked, terminal, pending_type };
+    const checked = order ? get_testnet_fill_evidence(db, row, order, identity, fills, snapshots, trigger_bounds, parent_created_at)
+      : oid === undefined ? undefined : get_testnet_saved_fill_bounds(db, row.account_ref, { oid, identity }, snapshots, null, fills);
+    if (oid !== undefined && !checked) throw new TestnetEvidenceConflict();
+    return { ...entry, oid, snapshots, checked: order || identity.role !== "parent" ? checked : undefined, terminal, pending_type };
   });
   const parent_evidence = checked_orders.find(({ identity }) => identity.role === "parent");
   const checked_parent = parent_evidence?.checked;
@@ -662,14 +661,14 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
   const child_orders = checked_orders.filter(({ identity }) => identity.role !== "parent");
   const child_fills = child_orders.flatMap(({ checked }) => checked?.executions ?? []);
   const new_child_ids = new Set(child_orders.flatMap(({ checked }) => checked?.new_fills.map(({ fact }) => fact.exchange_fill_id) ?? []));
-  const matched_child_oids = new Set(child_orders.flatMap(({ order }) => order ? [order.exchange_order_id] : []));
-  const unlinked_child_fills = fills.filter(({ fact }) => child_oid_set.has(fact.exchange_order_id) && !matched_child_oids.has(fact.exchange_order_id));
   if (request.operation_key === "place" && has_protection) {
     const submitted_quantity = request.orders[0]?.quantity ?? "0";
-    const terminal_quantity = parent_evidence?.terminal?.quantity ?? (parent && terminal_order.has(parent.status) ? parent.snapshot_filled_quantity : null);
-    const conflict = get_testnet_protection_quantity_conflict(submitted_quantity, terminal_quantity, checked_parent, child_orders,
-      get_testnet_execution_quantity(unlinked_child_fills.map(({ fact }) => fact)));
-    if (conflict) {
+    const terminal_snapshot = parent_evidence?.terminal;
+    const terminal = terminal_snapshot ? { at: terminal_snapshot.exchange_updated_at, quantity: terminal_snapshot.quantity }
+      : parent && terminal_order.has(parent.status) ? { at: parent.exchange_updated_at, quantity: parent.snapshot_filled_quantity } : undefined;
+    const conflict = get_testnet_protection_quantity_issue(submitted_quantity, terminal, checked_parent, child_orders,
+      coverage?.has_prior_gap === false ? coverage.through : undefined);
+    if (conflict?.kind === "conflict") {
       const order = checked_orders.find(({ identity }) => identity.role === conflict.role)?.order;
       throw new TestnetProtectionQuantityConflict(order, conflict.quantities);
     }
@@ -678,14 +677,9 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
     if (checked?.snapshot_conflict) throw new TestnetEvidenceConflict(order, checked.snapshot_conflict);
   }
   const unverified_child_times = new Set<number>();
-  for (const { pending_type, checked } of child_orders) {
-    if (!pending_type) continue;
+  for (const { order, pending_type, checked } of child_orders) {
+    if (order && !pending_type) continue;
     for (const { fact } of checked?.new_fills ?? []) unverified_child_times.add(fact.executed_at);
-  }
-  for (const { fact } of unlinked_child_fills) {
-    child_fills.push(fact);
-    new_child_ids.add(fact.exchange_fill_id);
-    unverified_child_times.add(fact.executed_at);
   }
   const support = get_testnet_protection_fill_support(child_fills, new_child_ids, parent_fills);
   const covered_through = coverage?.complete ? coverage.through : undefined;
@@ -834,16 +828,17 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
   // A restarted scan must establish its own prefix, even when a previous scan reached the saturation boundary.
   const scanned_through = fills && !fills.saturated ? history.end_ms : history.start_ms - 1;
   const prefix_through = saturated_millisecond ? Math.min(scanned_through, (first_saturated_ms ?? 0) - 1) : scanned_through;
+  let fill_evidence_truncated = progress.fill_evidence_truncated === true
+    || (history.start_ms > fills_since && progress.pending_fills === undefined);
   const coverage = prefix_through >= fills_since
-    ? { through: prefix_through, complete: !saturated_millisecond && next_history === undefined } : undefined;
+    ? { through: prefix_through, complete: !saturated_millisecond && next_history === undefined,
+      has_prior_gap: legacy_fill_evidence_gap || fill_evidence_truncated } : undefined;
   const page_fills = fills?.observation.fills.map(fact => ({ fact, observed_at_ms: fills.observation.observed_at_ms })) ?? [];
   // Attributed children can outlive the bounded job buffer while awaiting parent executions.
   const retained_child_fills = request.operation_key === "place" && request.orders.length > 1 && progress.reason !== "conflict"
     ? list_testnet_deferred_child_fills(db, row) : [];
   let evidence = list_testnet_scoped_fill_evidence(row, request.market, fills_since,
     [...progress.pending_fills ?? [], ...retained_child_fills, ...page_fills]);
-  let fill_evidence_truncated = progress.fill_evidence_truncated === true
-    || (history.start_ms > fills_since && progress.pending_fills === undefined);
   let pending_fills: readonly FillEvidence[] = [];
   let outside_fill_ids: readonly string[] | undefined;
   let result;
@@ -948,6 +943,8 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
     saturated_millisecond: saturated_millisecond || undefined,
     first_saturated_ms,
     pending_ioc_type: pending_ioc_type || undefined,
+    fills_covered_through: !conflict && !has_fill_evidence_gap && request.operation_key === "place" && request.orders.length > 1
+      ? coverage?.through : undefined,
     pending_fills: pending_fills.length > 0 || next_history || result.state === "unknown" ? [...pending_fills] : undefined,
     outside_fill_ids: outside_fill_ids?.length ? [...outside_fill_ids] : undefined,
     fill_evidence_truncated: fill_evidence_truncated || undefined,

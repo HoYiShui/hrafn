@@ -7,8 +7,8 @@ import { native_id, order_lookup } from "../adapters/exchanges/hyperliquid/scope
 import { testnet_job, type TestnetReadAccess } from "../contracts/hl-testnet.js";
 import { TestnetDecimal } from "./hl-testnet-grant.js";
 import { enqueue_testnet_notice_if_current, record_testnet_manual_review_if_new, type TestnetNoticeDelivery } from "./hl-testnet-notices.js";
-import { build_testnet_order_snapshot, get_testnet_order_timeline, get_testnet_protection_order_shape, get_testnet_protection_quantity_conflict,
-  get_testnet_saved_fill_bounds,
+import { build_testnet_order_snapshot, get_testnet_order_timeline, get_testnet_placement_fill_evidence, get_testnet_protection_order_shape,
+  get_testnet_protection_quantity_issue, get_testnet_saved_fill_bounds,
   has_testnet_fill_conflict, has_testnet_protection_conflict, has_unresolved_testnet_protection_type, is_testnet_order_identity, list_testnet_order_snapshots_by_oid,
   list_testnet_placement_fill_candidates, list_testnet_placement_oid_claims,
   type FillEvidence, type OrderSnapshot, type RestOrderStatus, type TestnetOrderEvidence } from "./hl-testnet-order-evidence.js";
@@ -261,14 +261,18 @@ export function is_protected_cancel_group_quantity_consistent(db: DatabaseSync, 
   if (!placement) return false;
   const { scope, request, parent_identity, receipt_record_id } = placement;
   const snapshots_by_oid = list_testnet_order_snapshots_by_oid(db, scope);
-  const pending = list_testnet_placement_fill_candidates(db, scope, market);
+  const { pending, covered_through } = get_testnet_placement_fill_evidence(db, scope, market);
   const claims = list_testnet_placement_oid_claims(db, scope.attempt_ref, receipt_record_id, request.orders);
   const orders = db.prepare(select_protected_order).all(scope.binding_ref, scope.attempt_ref, scope.account_ref, scope.session_ref)
     .map(row => saved_order.parse(row));
   const parent = orders.find(order => order.observation_ref === basis.parent.observation_ref);
   if (!parent) return false;
   const parent_timeline = get_testnet_order_timeline(snapshots_by_oid.get(parent.oid) ?? []);
-  const terminal_quantity = parent_timeline?.terminal?.quantity ?? saved_observation.parse(JSON.parse(parent.observation)).fact.filled_quantity;
+  if (!parent_timeline) return false;
+  const { terminal } = parent_timeline;
+  const parent_fact = saved_observation.parse(JSON.parse(parent.observation)).fact;
+  const terminal_evidence = terminal ? { at: terminal.exchange_updated_at, quantity: terminal.quantity }
+    : { at: parent.exchange_updated_at, quantity: parent_fact.filled_quantity };
   const checked_orders = [];
   for (const identity of request.orders) {
     // A receipt and a saved order can claim the same OID. Check that order's quantity only once.
@@ -280,12 +284,12 @@ export function is_protected_cancel_group_quantity_consistent(db: DatabaseSync, 
     if (snapshots.some(snapshot => snapshot.cloid !== identity.cloid)) return false;
     const checked = get_testnet_saved_fill_bounds(db, scope.account_ref, { order_ref: order?.order_ref, oid, identity },
       snapshots, order?.filled_quantity ?? null, pending);
-    if (!checked) return false;
-    checked_orders.push({ identity, checked });
+    if (!checked || checked.snapshot_conflict) return false;
+    checked_orders.push({ identity, oid, snapshots, checked });
   }
   const parent_bound = checked_orders.find(({ identity }) => identity.role === "parent")?.checked;
   const children = checked_orders.filter(({ identity }) => identity.role !== "parent");
-  return !get_testnet_protection_quantity_conflict(parent_identity.quantity, terminal_quantity, parent_bound, children);
+  return !get_testnet_protection_quantity_issue(parent_identity.quantity, terminal_evidence, parent_bound, children, covered_through);
 }
 
 type ProtectedCancelPlacement = NonNullable<ReturnType<typeof get_protected_cancel_evidence_placement>>;

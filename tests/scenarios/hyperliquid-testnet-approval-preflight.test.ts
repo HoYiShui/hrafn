@@ -34,7 +34,8 @@ type TriggerStatus = { oid: number; original?: boolean; price?: string; time_off
 
 async function create_preflight_fixture_for_tests(t: TestContext, { initial_remaining = "1", update_offset = 0,
   max_total_usdc = "200", place_first = true, first_protections = [] as object[], info = {} as Record<string, unknown>,
-  initial_parent_terminal = undefined as "marginCanceled" | undefined, parent_fill_quantity = "0.4" } = {}) {
+  initial_parent_terminal = undefined as "marginCanceled" | undefined, parent_fill_quantity = "0.4",
+  hide_take_profit = false } = {}) {
   const app = await create_core_fixture_for_tests(t);
   const account_ref = randomUUID();
   const grant: TestnetGrant = { grant_ref: randomUUID(), account_ref, account_address, signer_address, read_revision: 1,
@@ -62,7 +63,7 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
   let wrong_activated_price = false;
   let omit_triggered_type = false;
   let child_filled_at: number | undefined;
-  let pending_child_fill: { oid: number; time: number } | undefined;
+  const pending_child_fills = new Map<number, { time: number; sz: string }>();
   let child_status_offset = 0;
   let include_children = false;
   let observe_active_children = false;
@@ -182,7 +183,8 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
           return;
         }
         for (const [index, child] of protections.entries()) children.set(child.c, oid + index + 1);
-        const statuses = [parent, ...protections].map((_, index) => ({ resting: { oid: oid + index } }));
+        const statuses = [parent, ...protections].map(({ c }, index) => ({ resting: { oid: oid + index,
+          ...(hide_take_profit && index === 1 && { cloid: c }) } }));
         return respond({ status: "ok", response: { type: "order", data: { statuses } } });
       }
       assert.equal(req.url, "/info");
@@ -208,8 +210,8 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
             ...(child_filled_at === undefined || omit_triggered_type ? [] : [{ side: "A", tid: 2, oid: fill_on_cancel, time: child_filled_at,
               px: fill_on_cancel === oid + 1 ? "60" : "39", sz: "1" }]),
             ...(late_parent_fill === undefined ? [] : [{ side: "B", tid: 3, oid, time: created_at, px: "50", sz: late_parent_fill }]),
-            ...(pending_child_fill ? [{ ...pending_child_fill, side: "A", tid: 4,
-              px: pending_child_fill.oid === oid + 1 ? "60" : "39", sz: "0.25" }] : []),
+            ...[...pending_child_fills].map(([target_oid, fill]) => ({ ...fill, oid: target_oid, side: "A",
+              tid: target_oid === oid + 1 ? 5 : 4, px: target_oid === oid + 1 ? "60" : "39" })),
           ];
           return respond(fills.filter(fill => fill.time >= Number(query.startTime) && fill.time <= Number(query.endTime))
             .map(fill => ({ ...fill, coin: "BTC", hash: `0x${"f".repeat(64)}`, fee: "0", feeToken: "USDC" })));
@@ -231,7 +233,8 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
             group_timeouts++;
             return;
           }
-          if (child) return respond((child !== oid + 2 || !hide_stop) && (parent_terminal || observe_active_children || cancelled.has(child))
+          if (child) return respond((child !== oid + 2 || !hide_stop) && (child !== oid + 1 || !hide_take_profit)
+            && (parent_terminal || observe_active_children || cancelled.has(child))
             ? status_response("1", 0, child, reconciled_triggers.get(child)) : { status: "unknownOid" });
           if (lost_place && query.oid === lost_place.cloid) {
             return respond(reject_lost_place ? { status: "order", order: { status: "rejected", statusTimestamp: lost_place.at,
@@ -366,7 +369,29 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
     },
     release_status_for_tests() { release_status?.(); },
     reveal_parent_fill_for_tests(quantity: string) { late_parent_fill = quantity; },
-    reveal_pending_child_fill_for_tests(target_oid: number) { pending_child_fill = { oid: target_oid, time: Date.now() }; },
+    reveal_pending_child_fill_for_tests(target_oid: number, sz = "0.25", time = Date.now()) {
+      pending_child_fills.set(target_oid, { time, sz });
+    },
+    restore_pending_child_fill_for_tests(target_oid: number, quantity: string, executed_at: number, restore_legacy_progress: boolean) {
+      const scope = testnet_scope.parse({ account_id: account_ref, external_account_id: account_address,
+        exchange: "hyperliquid", network: "testnet" });
+      const observed_at_ms = Date.now();
+      const observation = parse_exchange_observation(scope, { scope, source: "rest_fills", market: "BTC", observed_at_ms,
+        aggregate_by_time: false, text: JSON.stringify([{ oid: target_oid, side: "A", tid: 5, time: executed_at,
+          coin: "BTC", px: "60", sz: quantity, hash: `0x${"f".repeat(64)}`, fee: "0", feeToken: "USDC" }]) });
+      assert.equal(observation.kind, "fills");
+      using isolated = new DatabaseSync(app.db);
+      const result = isolated.prepare(`UPDATE jobs SET error_json=json_set(error_json,'$.pending_fills',json(?))
+        WHERE kind='reconcile_order' AND attempt_id=? AND status='queued'`)
+        .run(JSON.stringify(observation.fills.map(fact => ({ fact, observed_at_ms }))), z.uuid().parse(attempts()[0]?.id));
+      assert.equal(result.changes, 1);
+      if (restore_legacy_progress) isolated.prepare(`UPDATE jobs SET error_json=json_remove(error_json,'$.fills_covered_through')
+        WHERE kind='reconcile_order' AND attempt_id=?`).run(z.uuid().parse(attempts()[0]?.id));
+    },
+    placement_fill_coverage_for_tests() {
+      return db.prepare(`SELECT error_json->>'$.fills_covered_through' through FROM jobs WHERE kind='reconcile_order' AND attempt_id=?`)
+        .get(z.uuid().parse(attempts()[0]?.id))?.through;
+    },
     pending_fill_count_for_tests() {
       return db.prepare(`SELECT json_array_length(error_json,'$.pending_fills') n FROM jobs WHERE attempt_id=?`)
         .get(z.uuid().parse(attempts()[0]?.id))?.n;
@@ -3363,6 +3388,63 @@ for (const { title, tp_remaining, tp_filled, blocked } of [
       assert.deepEqual(f.attempts().map(row => row.operation_key), ["place", "cancel"]);
     }
   });
+}
+
+for (const path of ["reconciliation", "registration", "registration with legacy progress"] as const) {
+  for (const sibling_quantity of ["0.20", "0.18"]) {
+    test(`Testnet checks receipt-linked sibling quantity ${sibling_quantity} during ${path}`, { timeout: 20_000 }, async t => {
+      const f = await create_preflight_fixture_for_tests(t, { first_protections: group, update_offset: 100,
+        initial_parent_terminal: "marginCanceled", parent_fill_quantity: "0.55", hide_take_profit: true });
+      const tp_oid = oid + 1;
+      const sl_oid = oid + 2;
+      await wait_for_for_tests(() => f.order()?.status === "cancelled" && f.verified_fills_for_tests()[0]?.quantity === "0.55");
+      assert.equal(f.order()?.filled_quantity, null);
+      const parent_terminal_at = z.int().parse(f.order()?.exchange_updated_at);
+      const activation = { status: "open", time_offset: 4, activation_offset: 2, remaining: "0.63" } as const;
+      f.reconcile_trigger_for_tests(sl_oid, activation);
+      f.activate_before_cancel_for_tests(sl_oid, activation);
+      f.reveal_pending_child_fill_for_tests(sl_oid, "0.37", parent_terminal_at + 2);
+      await wait_for_for_tests(() => f.order(sl_oid)?.filled_quantity === "0.37");
+      assert.equal(f.order(tp_oid), undefined);
+      assert.deepEqual(f.verified_fills_for_tests().map(row => row.quantity), ["0.55", "0.37"]);
+      const nonce = f.nonce();
+      const blocked = sibling_quantity === "0.20";
+      if (path === "reconciliation") {
+        f.reveal_pending_child_fill_for_tests(tp_oid, sibling_quantity, parent_terminal_at + 4);
+        await wait_for_for_tests(() => f.pending_fill_count_for_tests() === 1 || f.review_reasons_for_tests().includes("conflict"));
+        assert.deepEqual(f.review_reasons_for_tests(), blocked ? ["conflict"] : []);
+        assert.equal(f.evidence_count_for_tests("fill_conflict"), blocked ? 1 : 0);
+        assert.equal(f.order(tp_oid), undefined);
+        assert.deepEqual(f.verified_fills_for_tests().map(row => row.quantity), ["0.55", "0.37"]);
+        return;
+      }
+
+      const proposal = await f.propose(f.cancel_intent(sl_oid));
+      const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
+      f.delay_placement_reconciliation_for_tests();
+      f.hold_cancel_for_tests();
+      assert.equal((await f.approve(proposal)).state, "approved");
+      await wait_for_for_tests(() => f.preflights === 1);
+      const sibling_fill_at = parent_terminal_at + 4;
+      const legacy = path === "registration with legacy progress";
+      f.restore_pending_child_fill_for_tests(tp_oid, sibling_quantity, sibling_fill_at, legacy);
+      const coverage = f.placement_fill_coverage_for_tests();
+      if (legacy) assert.equal(coverage, null);
+      else assert.ok(z.int().parse(coverage) >= sibling_fill_at);
+      assert.equal(f.pending_fill_count_for_tests(), 1);
+      f.release_cancel_for_tests();
+      await wait_for_for_tests(() => f.did_delay(ref) || f.writes.length > 1);
+      if (blocked) {
+        assert.deepEqual({ status: f.item(ref)?.status, attempts: f.attempts().length, writes: f.writes.length, nonce: f.nonce() },
+          { status: "approved", attempts: 1, writes: 1, nonce });
+        assert.equal(f.pending_fill_count_for_tests(), 1);
+        assert.deepEqual(f.review_reasons_for_tests(), []);
+      } else {
+        assert.deepEqual(f.writes.slice(1), [{ type: "cancel", cancels: [{ a: 0, o: sl_oid }] }]);
+        assert.deepEqual(f.attempts().map(row => row.operation_key), ["place", "cancel"]);
+      }
+    });
+  }
 }
 
 test("Testnet holds activated cancel when an unresolved fill contradicts the approved remainder", { timeout: 20_000 }, async t => {
