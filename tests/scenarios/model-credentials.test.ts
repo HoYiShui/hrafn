@@ -60,6 +60,11 @@ test("local credential administration returns metadata and rejects unsafe paths,
   const path = join(directory, credential_ref);
   assert.equal(statSync(path).mode & 0o777, 0o600);
   assert.equal((await admin(["get", credential_ref])).stdout, registered.stdout);
+  const interactive_without_terminal = await admin(["register", "--interactive"], JSON.stringify(registration));
+  assert.equal(interactive_without_terminal.status, 1);
+  assert.equal(interactive_without_terminal.stdout, "");
+  assert.equal(interactive_without_terminal.stderr, "Agent model credential operation failed\n");
+  assert.deepEqual(readdirSync(directory), [credential_ref]);
 
   const sibling = join(dirname(directory), "sibling");
   linkSync(path, sibling);
