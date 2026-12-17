@@ -121,7 +121,7 @@ Outbox 的 response_lost 表示未知送达，清除领取但不当作完成，�
 | --- | --- | --- | --- | --- |
 | conversation_scopes | 唯一 General 或唯一关联真实 Session；运行归属不可变 | RW | R | R |
 | health_settings | 单例健康期望选择、revision、用户依据与受管 send 引用；实际投递在 Outbox | RW | R | — |
-| preferences | 全局或 Session 的显式偏好及写入版本；NULL 表示继承 | RW | — | — |
+| preferences | 全局或 Session 的显式偏好及写入版本；NULL 表示继承 | RW | R（首个模型请求） | — |
 | preference_requests | 全库唯一请求 ID、操作摘要与原回执版本；和显式值同事务提交 | RW | — | — |
 | trading_systems | 系统稳定身份；版本不代替系统身份 | RW | R | R |
 | system_versions | 不可变系统版本；系统内版本序号唯一 | RW | R | R |
@@ -152,6 +152,8 @@ Outbox 的 response_lost 表示未知送达，清除领取但不当作完成，�
 | run_events | 每 Run 递增 sequence 唯一；只写粗粒度执行事件 | R | W/R | — |
 | outbox_messages | 业务消息身份唯一；自身投递领取、重试和未知回执 | RW | R | W（固定事实通知） |
 | signer_nonces | 网络及共享签名者身份唯一；原子分配进度 | RW | — | — |
+
+AgentRun 首次保存模型请求时，在同一写事务中读取该 Run 作用域的生效偏好。如有需要，将回复语言和显示时区写入该模型步骤的 `model_preferences` Checkpoint。后续组装请求只读取首个模型步骤的偏好 Checkpoint。没有该 Checkpoint 的 Run 沿用原提示词规则，旧请求按已保存的 `request_json` 恢复。偏好 Checkpoint 只记录模型所需的值，管理凭据和配置回执留在管理端。
 
 reconciler 是“核心业务效果统一由 core 写”的必要例外：它在 core 离线时仍须直接记录观测、查明 attempt、归并 Order/Fill、写入必要 Inbox/Outbox/后续任务。它不能借此批准、发单、修改提案、换绑定或关闭澄清。共享事实使用同一归并契约，只更新所属字段并核验 revision；不能把旧整行快照覆盖回数据库。
 

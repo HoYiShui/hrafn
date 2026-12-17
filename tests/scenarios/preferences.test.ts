@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createServer, type ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { z } from "zod";
-import { preference_receipt, preference_state } from "../../src/contracts/preferences.js";
+import { preference_change, preference_receipt, preference_state } from "../../src/contracts/preferences.js";
 import { database_operations } from "../../src/store/db-operations.js";
-import { create_core_fixture_for_tests, reserve_port_for_tests } from "./core-fixture.js";
+import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 
 const global_path = "/v1/preferences/global";
 const state_response = preference_state.extend({ schema_version: z.literal(1) });
@@ -182,4 +184,185 @@ test("HTTP validates the write contract and admits one writer per scope version"
   await assert_http_error(await write({ ...valid_change, expected_version: 1 }, "archived", session_path), 409, "SESSION_ARCHIVED");
   assert.equal(sql.prepare("SELECT count(*) AS n FROM preference_requests").get()?.n, 2);
   assert.deepEqual(activity.get(), before);
+});
+
+test("model requests use scoped preferences from the first persisted request of each Run", { timeout: 90_000 }, async t => {
+  const app = await create_core_fixture_for_tests(t);
+  const config_token = randomUUID();
+  const model_key = randomUUID();
+  const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  const core_env = { ...tools, CONFIG_AUTH_TOKEN: config_token };
+  const pending: { path: string | undefined; raw: string; response: ServerResponse }[] = [];
+  const server = createServer((req, response) => {
+    let raw = "";
+    req.setEncoding("utf8").on("data", chunk => { raw += chunk; });
+    req.on("end", () => pending.push({ path: req.url, raw, response }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const { port: model_port } = address;
+  t.after(() => {
+    const closed = new Promise<void>(resolve => server.close(() => resolve()));
+    server.closeAllConnections();
+    return closed;
+  });
+  const model = "synthetic-preferences";
+  async function start_agent() {
+    const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], {
+      ...tools, HRAFN_DB_PATH: app.db, ANTHROPIC_API_KEY: model_key, LLM_MODEL: model,
+      ANTHROPIC_BASE_URL: `http://127.0.0.1:${model_port}`, ANTHROPIC_MAX_TOKENS: "512", LLM_TIMEOUT_MS: "8000",
+    });
+    t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
+    await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
+    return agent;
+  }
+  const core = await app.start(core_env);
+  using sql = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
+  const requests = sql.prepare(`SELECT m.request_json FROM model_calls m JOIN checkpoints c ON c.id=m.input_checkpoint_id
+    WHERE c.state_json->>'$.active_input_ref'=? ORDER BY c.sequence`);
+  const run = sql.prepare(`SELECT r.id,r.status FROM agent_runs r JOIN inbox_events e ON e.run_id=r.id WHERE e.id=?`);
+  const model_body = z.looseObject({ system: z.string(), messages: z.array(z.object({ content: z.unknown() })),
+    tools: z.array(z.unknown()), model: z.literal(model), max_tokens: z.literal(512), stream: z.literal(false) });
+  type ModelBody = z.infer<typeof model_body>;
+  const private_b = "Synthetic private Session B input";
+  const create_session = async (name: string) => {
+    const response = await app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name } });
+    assert.equal(response.status, 200);
+    return z.object({ session_ref: z.uuid() }).parse(await response.json()).session_ref;
+  };
+  const a = await create_session("Synthetic Session A");
+  const b = await create_session("Synthetic Session B");
+  const b_path = `/v1/preferences/session/${b}`;
+  const write = async (path: string, body: z.input<typeof preference_change>) => {
+    const response = await request(app.port, path, config_token, body, randomUUID());
+    assert.equal(response.status, 200, await response.text());
+  };
+  const cli = async (args: string[], version: number) => {
+    const result = await app.cli(["preferences", ...args, "--expected-version", String(version),
+      "--request-id", randomUUID(), "--confirm"], "", { CONFIG_AUTH_TOKEN: config_token });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(receipt_response.parse(JSON.parse(result.stdout)).version, version + 1);
+  };
+  async function send_message(session: string | null, text: string) {
+    const response = await app.api(`/v1/messages${session ? `?scope=session:${session}` : ""}`,
+      { method: "POST", id: randomUUID(), body: { text } });
+    assert.equal(response.status, 201);
+    return z.object({ event_ref: z.uuid() }).parse(await response.json()).event_ref;
+  }
+  let index = 0;
+  async function capture(language: string, timezone: string | null, session: string | null) {
+    await wait_for_for_tests(() => pending.length > index, 20_000);
+    const { path, raw, response } = pending[index++]!;
+    assert.equal(path, "/v1/messages");
+    for (const value of [config_token, model_key, tools.TOOL_RUNTIME_TOKEN, app.token]) assert.ok(!raw.includes(value));
+    if (session !== b) {
+      assert.ok(!raw.includes(b));
+      assert.ok(!raw.includes(private_b));
+    }
+    const body = model_body.parse(JSON.parse(raw));
+    assert.deepEqual(Object.keys(body).sort(), ["max_tokens", "messages", "model", "stream", "system", "tools"]);
+    assert.match(body.system, session ? /in one TradingSession/ : /in General/);
+    assert.match(body.system, /report its window_end_ms as the UTC close/);
+    if (session) assert.match(body.system, /Give the UTC time, instrument, interval, and exact close/);
+    if (language === "auto") {
+      assert.match(body.system, /in the user's language/);
+      assert.doesNotMatch(body.system, /configured reply language/);
+    } else {
+      assert.ok(body.system.includes(`configured reply language (${language})`));
+      assert.doesNotMatch(body.system, /in the user's language|中文示例/);
+    }
+    if (timezone) {
+      assert.ok(body.system.includes(`add local times in ${timezone} alongside source times`));
+      assert.match(body.system, /Keep required UTC times/);
+    } else assert.doesNotMatch(body.system, /For display only|Asia\/Shanghai/);
+    return { body, response };
+  }
+  function reply(response: ServerResponse, tool_name?: string) {
+    const content = tool_name ? [{ type: "tool_use", name: tool_name, input: {}, id: "preferences-read" }]
+      : [{ type: "text", text: "Synthetic model reply" }];
+    response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ model, role: "assistant",
+      type: "message", id: randomUUID(), usage: { input_tokens: 42, output_tokens: 12 }, content,
+      stop_reason: tool_name ? "tool_use" : "end_turn" }));
+  }
+  async function finish(ref: string, response: ServerResponse) {
+    reply(response);
+    await wait_for_for_tests(() => run.get(ref)?.status === "succeeded", 8000);
+  }
+  async function round(session: string | null, text: string, language: string, timezone: string | null): Promise<ModelBody> {
+    const ref = await send_message(session, text);
+    const { body, response } = await capture(language, timezone, session);
+    await finish(ref, response);
+    return body;
+  }
+  const agent = await start_agent();
+  await round(a, "默认偏好", "auto", null);
+  const legacy = await send_message(null, "默认 General 请求");
+  const first = await capture("auto", null, null);
+  const legacy_request = requests.get(legacy)?.request_json;
+  assert.equal(typeof legacy_request, "string");
+  await cli(["global", "set", "language", "fr-FR"], 0);
+  await write(global_path, { ...change, key: "timezone", value: "Europe/Paris", expected_version: 1 });
+  first.response.writeHead(503).end("{}");
+  const legacy_retry = await capture("auto", null, null);
+  assert.deepEqual(legacy_retry.body, first.body);
+  reply(legacy_retry.response, "get_health_status");
+  const legacy_followup = await capture("auto", null, null);
+  assert.equal(legacy_followup.body.system, first.body.system);
+  assert.equal(legacy_followup.body.messages.length, first.body.messages.length + 2);
+  await finish(legacy, legacy_followup.response);
+  assert.equal(requests.all(legacy).length, 2);
+  assert.equal(requests.get(legacy)?.request_json, legacy_request);
+  const general = await round(null, "新 General 请求", "fr-FR", "Europe/Paris");
+  assert.deepEqual(general.tools, first.body.tools);
+
+  await cli([`session:${b}`, "set", "language", "ja"], 0);
+  await write(b_path, { ...change, key: "timezone", value: "Asia/Tokyo", expected_version: 1 });
+  await round(b, private_b, "ja", "Asia/Tokyo");
+  const a_ref = await send_message(a, "继承全局偏好的请求");
+  const a_first = await capture("fr-FR", "Europe/Paris", a);
+  const a_request = requests.get(a_ref)?.request_json;
+  const a_run = run.get(a_ref)?.id;
+  assert.equal(typeof a_request, "string");
+  assert.equal(typeof a_run, "string");
+  await write(global_path, { ...change, value: "de-DE", expected_version: 2 });
+  await write(global_path, { ...change, key: "timezone", value: "America/New_York", expected_version: 3 });
+  agent.child.kill("SIGTERM");
+  assert.equal((await agent.finished).status, 0);
+  core.child.kill("SIGTERM");
+  assert.equal((await core.finished).status, 0);
+  await app.start(core_env);
+  await start_agent();
+  const a_retry = await capture("fr-FR", "Europe/Paris", a);
+  assert.deepEqual(a_retry.body, a_first.body);
+  reply(a_retry.response, "build_session_context");
+  const a_followup = await capture("fr-FR", "Europe/Paris", a);
+  assert.equal(a_followup.body.system, a_first.body.system);
+  assert.equal(a_followup.body.messages.length, a_first.body.messages.length + 2);
+  const a_follower = await send_message(a, "同一 Run 的下一条输入");
+  reply(a_followup.response);
+  const a_next_input = await capture("fr-FR", "Europe/Paris", a);
+  assert.equal(a_next_input.body.system, a_first.body.system);
+  assert.equal(run.get(a_follower)?.id, a_run);
+  await finish(a_follower, a_next_input.response);
+  assert.equal(run.get(a_ref)?.id, a_run);
+  assert.equal(requests.all(a_ref).length, 2);
+  assert.equal(requests.get(a_ref)?.request_json, a_request);
+
+  await round(a, "下一轮继承更新", "de-DE", "America/New_York");
+  await round(null, "重启后的 General", "de-DE", "America/New_York");
+  await round(b, "覆盖继续生效", "ja", "Asia/Tokyo");
+  await cli([`session:${b}`, "clear", "language"], 2);
+  await round(b, "清除语言后继续覆盖时区", "de-DE", "Asia/Tokyo");
+  await write(b_path, { action: "clear", key: "timezone", expected_version: 3, confirmed: true });
+  await round(b, "清除时区后继续继承", "de-DE", "America/New_York");
+  await cli([`session:${a}`, "set", "language", "auto"], 0);
+  await round(a, "Language follows this active input", "auto", "America/New_York");
+  await cli(["global", "clear", "language"], 4);
+  await write(global_path, { action: "clear", key: "timezone", expected_version: 5, confirmed: true });
+  const cleared = await round(null, "恢复默认 General 请求", "auto", null);
+  assert.equal(cleared.system, first.body.system);
+  assert.deepEqual(cleared.tools, first.body.tools);
+  assert.equal(pending.length, index);
 });

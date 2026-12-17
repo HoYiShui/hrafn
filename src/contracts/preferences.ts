@@ -27,6 +27,11 @@ function is_named_timezone(value: string): boolean {
 
 const language = z.union([z.literal("auto"), z.string().max(64).regex(/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/).refine(is_language_tag)]);
 const timezone = z.string().max(64).regex(/^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)*$/).refine(is_named_timezone);
+export const model_preferences = z.strictObject({
+  version: z.literal(1), kind: z.literal("model_preferences"), language, timezone: timezone.nullable(),
+});
+export type ModelPreferences = z.infer<typeof model_preferences>;
+
 const authorization = { expected_version: preference_version, confirmed: z.literal(true) };
 
 export const preference_change = z.union([

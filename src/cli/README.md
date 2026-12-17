@@ -52,7 +52,7 @@ Use `health-pin --request-id change-1 --revision 1 --enabled false` to disable t
 
 Set `CONFIG_AUTH_TOKEN` in the core and CLI environments. The preferences command uses that credential on the existing `127.0.0.1` listener at `API_PORT` (default `8000`). The management credential must differ from `API_AUTH_TOKEN` and `TOOL_RUNTIME_TOKEN`. Leaving it unset disables management. Core can serve preferences with only the management credential configured.
 
-Run `preferences global` or `preferences "session:$sid"`, where `sid` is the `session_ref` of an active Session. The JSON includes the scope's write `version`, the `global_version`, and its `explicit` values (`null` means inherit). Each `effective` value includes its `source` (`session`, `global`, or `default`) and `source_version`. Built-in defaults use source version `0`. The default language `auto` follows the user's original language. Set `auto` or a language tag for language and use a named IANA time zone such as `Europe/Paris` for timezone. The default timezone is `Asia/Shanghai`.
+Run `preferences global` or `preferences "session:$sid"`, where `sid` is the `session_ref` of an active Session. The JSON includes the scope's write `version`, the `global_version`, and its `explicit` values (`null` means inherit). Each `effective` value includes its `source` (`session`, `global`, or `default`) and `source_version`. Built-in defaults use source version `0`. Set `auto` or a language tag for language and use a named IANA time zone such as `Europe/Paris` for timezone. The management read reports `auto` and `Asia/Shanghai` as built-in defaults.
 
 The examples assume version `0` for each scope before its first write.
 
@@ -67,7 +67,11 @@ mise exec -- pnpm --silent hrafn preferences "session:$sid" clear timezone --exp
 
 Use a new request ID for each new write across both scopes. Following an unknown outcome, repeat the same scope, action, value, expected version, and request ID to recover the original receipt. Reusing an applied ID for a different write yields `IDEMPOTENCY_CONFLICT`. On `REVISION_CONFLICT`, read the current version before confirming a new write. A missing Session yields `NOT_FOUND`, and an archived Session yields `SESSION_ARCHIVED` on reads and writes.
 
-HTTP clients can use `GET` or `POST` on `/v1/preferences/global` or `/v1/preferences/session/<session_ref>`. Send the management credential as a Bearer token. For `POST`, provide `Idempotency-Key`, `Content-Type: application/json`, and a body such as `{"action":"set","key":"language","value":"fr-FR","expected_version":0,"confirmed":true}`. For `clear`, omit `value`. These preferences are available through this management interface. Runtime consumers still use their existing settings.
+HTTP clients can use `GET` or `POST` on `/v1/preferences/global` or `/v1/preferences/session/<session_ref>`. Send the management credential as a Bearer token. For `POST`, provide `Idempotency-Key`, `Content-Type: application/json`, and a body such as `{"action":"set","key":"language","value":"fr-FR","expected_version":0,"confirmed":true}`. For `clear`, omit `value`.
+
+General uses global values. A TradingSession uses its override for each setting with global fallback. The agent reads these settings when it first persists a model request for an AgentRun. CLI and HTTP writes can take effect on that boundary without a process restart. Retries resend the saved request. Later model requests in the same Run use the same language and timezone choices, including after a restart or a change of Active Input. A Run with a saved request from before this feature continues with its original behavior.
+
+`auto` follows the active user's language. An explicit language tag sets the language of model-generated replies. The built-in timezone has no effect on model requests until a timezone is explicitly set at global or Session scope. A configured timezone adds local display times alongside source timestamps in model-generated prose. Required UTC times, fixed notifications, sampling, candle close boundaries, trading semantics, and permissions retain their existing rules.
 
 ## Read Session facts
 

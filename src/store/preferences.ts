@@ -35,18 +35,20 @@ function get_effective_preference(key: keyof typeof preference_defaults, scope: 
   return { value: preference_defaults[key], source: "default", source_version: 0 } as const;
 }
 
+export function get_preferences(db: DatabaseSync, scope: PreferenceScope) {
+  const error = get_preference_session_error(db, scope);
+  if (error) return error;
+  const scoped = get_explicit_preferences(db, scope);
+  const global = scope.kind === "global" ? scoped : get_explicit_preferences(db, global_scope);
+  const { version, ...explicit } = scoped;
+  return { kind: "preferences" as const, scope, version, global_version: global.version, explicit, effective: {
+    language: get_effective_preference("language", scope, scoped, global),
+    timezone: get_effective_preference("timezone", scope, scoped, global),
+  } };
+}
+
 export const preference_operations = {
-  get_preferences: define_operation("read", preference_scope, (db, scope) => {
-    const error = get_preference_session_error(db, scope);
-    if (error) return error;
-    const scoped = get_explicit_preferences(db, scope);
-    const global = scope.kind === "global" ? scoped : get_explicit_preferences(db, global_scope);
-    const { version, ...explicit } = scoped;
-    return { kind: "preferences" as const, scope, version, global_version: global.version, explicit, effective: {
-      language: get_effective_preference("language", scope, scoped, global),
-      timezone: get_effective_preference("timezone", scope, scoped, global),
-    } };
-  }),
+  get_preferences: define_operation("read", preference_scope, get_preferences),
   update_preference: define_operation("write", z.strictObject({ scope: preference_scope, change: preference_change, request_id }),
     (db, { scope, change, request_id }) => {
       const error = get_preference_session_error(db, scope);
