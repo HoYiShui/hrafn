@@ -23,6 +23,7 @@ import type { ItemRef } from "../../src/contracts/protocols.js";
 import { order_confirmation, order_receipt } from "../../src/contracts/order-proposals.js";
 import { connect_database } from "../../src/store/db-client.js";
 import { initialize_connection, run_transaction } from "../../src/store/db-connection.js";
+import { preference_operations } from "../../src/store/preferences.js";
 import { session_operations, type SessionRequest } from "../../src/tool_runtime/session.js";
 import { account_read_operations } from "../../src/trading/account-read.js";
 import type { testnet_reconciliation_operations } from "../../src/trading/hl-testnet-reconciliation.js";
@@ -32,7 +33,7 @@ import { registration_operations } from "../../src/watch/lifecycle.js";
 import { market_watch_operations } from "../../src/watch/market.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { market, native_fill, native_order, shared_oid, wire_json } from "./hyperliquid-replay.js";
-import { silence, start_model_for_tests } from "./watch-model-fixture.js";
+import { start_model_for_tests, tool } from "./watch-model-fixture.js";
 
 const account_address = `0x${"12".repeat(20)}`;
 const cloid = `0x${"34".repeat(16)}`;
@@ -398,7 +399,7 @@ test("Testnet preserves prior facts when late fills contradict a snapshot before
   assert.deepEqual(archived, [["0.125", at + 1]]);
 });
 
-test("A silent market Watch preserves Testnet notifications to the original Topic across restarts", { timeout: 25_000 }, async t => {
+test("A muted market Watch preserves Testnet notifications to the original Topic across restarts", { timeout: 40_000 }, async t => {
   const app = await create_core_fixture_for_tests(t);
   const hour = candle_interval_ms["1h"];
   const close = Math.floor((Date.now() - 11_000) / hour) * hour;
@@ -477,6 +478,10 @@ test("A silent market Watch preserves Testnet notifications to the original Topi
   assert.equal(await fixture.reconcile(true), true);
   assert.deepEqual(notices().slice(1).sort(), [["account_anomaly", "queued"], ["fill", "queued"], ["protection_failed", "queued"]]);
   const queued = history();
+  const scope = { kind: "session", session_ref: fixture.session_ref } as const;
+  const mute = run_transaction(fixture.db, "write", 1, undefined, () => preference_operations.update_preference.run(fixture.db,
+    { scope, request_id: "mute-ordinary", change: { action: "set", key: "ordinary_reminders", value: false, expected_version: 0, confirmed: true } }));
+  assert.equal(mute.kind, "applied");
 
   fixture.record_market_close_for_tests(close);
   const { db, scope_ref } = fixture;
@@ -496,18 +501,27 @@ test("A silent market Watch preserves Testnet notifications to the original Topi
     event: z.object({ kind: z.string() }) })) });
   const request = model_input.parse(JSON.parse(z.string().parse(step.body.messages[0]?.content)));
   assert.deepEqual(request.inputs.filter(input => input.active), [{ kind: "watch", active: true, event: { kind: "market_observation" } }]);
-  step.send([silence]);
+  const change_mute = (action: "clear" | "set", expected_version: number) => run_transaction(db, "write", 1, undefined, () =>
+    preference_operations.update_preference.run(db, { scope, request_id: `${action}-mute`, change: action === "clear"
+      ? { action, expected_version, key: "ordinary_reminders", confirmed: true }
+      : { action, expected_version, key: "ordinary_reminders", value: false, confirmed: true } }));
+  assert.equal(change_mute("clear", 1).kind, "applied");
+  step.send([tool("ordinary-watch", "record_input_processing", { kind: "done", basis: "Synthetic close",
+    outcome: { kind: "reply", reply: { content: "Synthetic muted analysis" } } })]);
   const disposition = () => db.prepare(`SELECT e.semantic_status, e.processing_json->>'$.outcome.kind' outcome,
-    e.processing_json->>'$.outcome.reason' reason, e.processing_json->>'$.message_ref' message_ref,
-    c.tool_name, c.status FROM inbox_events e JOIN tool_calls c ON c.input_id=e.id AND c.id=e.processing_json->>'$.tool_call_ref'
-    WHERE e.id=?`).get(watch_input);
+    e.processing_json->>'$.message_ref' message_ref, c.tool_name, c.status FROM inbox_events e
+    JOIN tool_calls c ON c.input_id=e.id AND c.id=e.processing_json->>'$.tool_call_ref' WHERE e.id=?`).get(watch_input);
   await wait_for_for_tests(() => disposition()?.status === "succeeded");
-  const saved_disposition = { semantic_status: "processed", outcome: "no_reply", reason: "no_action_required", message_ref: null,
+  const muted_ref = z.uuid().parse(disposition()?.message_ref);
+  const saved_disposition = { semantic_status: "processed", outcome: "reply", message_ref: muted_ref,
     tool_name: "record_input_processing", status: "succeeded" };
   assert.deepEqual({ ...disposition() }, saved_disposition);
-  const watch_replies = () => db.prepare("SELECT id FROM outbox_messages WHERE scope_id=? AND dedupe_key GLOB ?")
-    .all(scope_ref, `${market_watch_reply}*`);
-  assert.deepEqual(watch_replies(), []);
+  const watch_replies = () => db.prepare(`SELECT id,status,result_remote_message_id,delivery_result_json FROM outbox_messages
+    WHERE scope_id=? AND dedupe_key GLOB ?`).all(scope_ref, `${market_watch_reply}*`).map(row => ({ ...row }));
+  const muted_receipts = [{ id: muted_ref, status: "cancelled", result_remote_message_id: null,
+    delivery_result_json: '{"kind":"cancelled","reason":"ordinary_reminders_muted"}' }];
+  assert.deepEqual(watch_replies(), muted_receipts);
+  assert.equal(change_mute("set", 2).kind, "applied");
   assert.deepEqual(get_session_history.run(db, fixture.session_ref)?.follow_up, []);
   assert.deepEqual(history(), queued);
   assert.deepEqual(deliveries, []);
@@ -538,7 +552,7 @@ test("A silent market Watch preserves Testnet notifications to the original Topi
   assert.equal(deliveries.length, 3);
   assert.deepEqual(history(), delivered);
   assert.deepEqual({ ...disposition() }, saved_disposition);
-  assert.deepEqual(watch_replies(), []);
+  assert.deepEqual(watch_replies(), muted_receipts);
 
   const signing_key = `0x${"0".repeat(63)}1`;
   core_online = true;
@@ -614,6 +628,11 @@ test("Testnet rechecks a rate-limited protection risk notice after restart", { t
       const app = await create_core_fixture_for_tests(t);
       const fixture = await create_history_fixture_for_tests(t, 4000, { path: app.db, telegram: true });
       const { db, access } = fixture;
+      const mute = run_transaction(db, "write", 1, undefined, () => preference_operations.update_preference.run(db,
+        { scope: { kind: "session", session_ref: fixture.session_ref }, request_id: "mute-ordinary", change: {
+          action: "set", key: "ordinary_reminders", value: false, expected_version: 0, confirmed: true,
+        } }));
+      assert.equal(mute.kind, "applied");
       const at = fixture.sent_at;
       const rows: object[] = [];
       await start_info_for_tests(t, () => rows, lookup => ({ status: "order", order: lookup === stop_loss_cloid

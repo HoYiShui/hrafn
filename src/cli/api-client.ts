@@ -24,7 +24,7 @@ export const api_usage = {
   facts: "facts <session_ref> [--refresh]",
   "account-read": "account-read <account_ref> [(grant|revoke) --revision <n> --confirm]",
   "health-pin": "health-pin --request-id <id> --revision <n> --enabled <true|false> [--chat-id=<id> [--topic-id <id>]]",
-  preferences: "preferences <global|session:id> [(set <language|timezone> <value> | clear <language|timezone>)\n      --expected-version <n> --request-id <id> --confirm]",
+  preferences: "preferences <global|session:id> [(set <language|timezone|ordinary_reminders> <value> | clear <language|timezone|ordinary_reminders>)\n      --expected-version <n> --request-id <id> --confirm]\n      ordinary_reminders accepts true or false",
   config: "config status <global|session:id|model>\n  pnpm --silent hrafn config import --dry-run\n  pnpm --silent hrafn config import --confirm --expected-version <n> --preview-id <id> --request-id <id>\n  pnpm --silent hrafn config apply model --dry-run < selection.json\n  pnpm --silent hrafn config apply model --confirm --expected-version <n> --preview-id <id> --request-id <id> < selection.json\n  pnpm --silent hrafn config disable model --confirm --expected-version <n> --request-id <id>",
 } satisfies Record<ApiCommand, string>;
 
@@ -102,8 +102,10 @@ function parse_preference_options(args: string[]) {
   const id = request_id.safeParse(values["request-id"]?.[0]);
   const version = revision_arg.safeParse(values["expected-version"]?.[0]);
   if (!id.success || !version.success) return;
+  let value: string | boolean | undefined = rest[0];
+  if (key === "ordinary_reminders" && (value === "true" || value === "false")) value = value === "true";
   const change = preference_change.safeParse({ action, key, expected_version: version.data, confirmed: values.confirm?.[0],
-    ...(action === "set" && { value: rest[0] }) });
+    ...(action === "set" && { value }) });
   if (change.success) return { ...options, mutation: { id: id.data, body: JSON.stringify(change.data) } };
 }
 

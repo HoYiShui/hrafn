@@ -4,11 +4,12 @@ import { z } from "zod";
 import { request_id } from "../adapters/http/protocol.js";
 import { config_status, get_preference_versions, preference_adoption, preference_change, preference_change_summary,
   preference_defaults, preference_scope, preference_state, type PreferenceScope } from "../contracts/preferences.js";
+import { cancel_muted_ordinary_reminders } from "../delivery/ordinary-reminders.js";
 import { define_operation } from "./db-operation.js";
 
 const global_scope = { kind: "global" } as const;
 
-type ExplicitPreferences = { version: number; language: string | null; timezone: string | null };
+type ExplicitPreferences = z.infer<typeof preference_state>["explicit"] & { version: number };
 
 function get_preference_scope_key(scope: PreferenceScope): string {
   return scope.kind === "global" ? "global" : scope.session_ref;
@@ -22,12 +23,13 @@ function get_preference_session_error(db: DatabaseSync, scope: PreferenceScope) 
 }
 
 function get_explicit_preferences(db: DatabaseSync, scope: PreferenceScope): ExplicitPreferences {
-  const row = db.prepare("SELECT version, language, timezone FROM preferences WHERE scope_key = ?")
-    .get(get_preference_scope_key(scope)) as ExplicitPreferences | undefined;
-  return row ?? { version: 0, language: null, timezone: null };
+  const row = db.prepare("SELECT version, language, timezone, ordinary_reminders FROM preferences WHERE scope_key = ?")
+    .get(get_preference_scope_key(scope)) as (Omit<ExplicitPreferences, "ordinary_reminders"> & { ordinary_reminders: 0 | 1 | null }) | undefined;
+  return row ? { ...row, ordinary_reminders: row.ordinary_reminders === null ? null : row.ordinary_reminders === 1 }
+    : { version: 0, language: null, timezone: null, ordinary_reminders: null };
 }
 
-function get_effective_preference(key: keyof typeof preference_defaults, scope: PreferenceScope,
+function get_effective_preference<K extends keyof typeof preference_defaults>(key: K, scope: PreferenceScope,
   explicit: ExplicitPreferences, global: ExplicitPreferences) {
   const value = explicit[key];
   if (value !== null) return { value, source: scope.kind, source_version: explicit.version };
@@ -45,6 +47,7 @@ export function get_preferences(db: DatabaseSync, scope: PreferenceScope) {
   return { kind: "preferences" as const, scope, version, global_version: global.version, explicit, effective: {
     language: get_effective_preference("language", scope, scoped, global),
     timezone: get_effective_preference("timezone", scope, scoped, global),
+    ordinary_reminders: get_effective_preference("ordinary_reminders", scope, scoped, global),
   } };
 }
 
@@ -102,19 +105,23 @@ export const preference_operations = {
       const current = get_explicit_preferences(db, scope);
       if (current.version !== change.expected_version) return { kind: "revision_conflict" } as const;
       const previous_value = current[change.key];
-      current[change.key] = value;
+      const updated = { ...current, [change.key]: value };
       const version = current.version + 1;
-      // The worker commits the scoped value, receipt and history in one write transaction.
-      db.prepare(`INSERT INTO preferences (scope_key, session_id, version, language, timezone) VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT (scope_key) DO UPDATE SET version=excluded.version, language=excluded.language, timezone=excluded.timezone`)
-        .run(key, scope.kind === "session" ? scope.session_ref : null, version, current.language, current.timezone);
+      const reminders = updated.ordinary_reminders === null ? null : Number(updated.ordinary_reminders);
+      const now = Date.now();
+      // The worker commits the scoped value, receipt, history and suppression in one write transaction.
+      db.prepare(`INSERT INTO preferences (scope_key, session_id, version, language, timezone, ordinary_reminders) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT (scope_key) DO UPDATE SET version=excluded.version, language=excluded.language,
+          timezone=excluded.timezone, ordinary_reminders=excluded.ordinary_reminders`)
+        .run(key, scope.kind === "session" ? scope.session_ref : null, version, updated.language, updated.timezone, reminders);
       db.prepare("INSERT INTO preference_requests (request_id, fingerprint, version) VALUES (?, ?, ?)")
         .run(request_id, fingerprint, version);
       db.prepare(`INSERT INTO preference_changes
-        (scope_key, version, expected_version, request_id, action, key, previous_value, language, timezone, changed_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(key, version, change.expected_version, request_id, change.action, change.key, previous_value,
-          current.language, current.timezone, Date.now());
+        (scope_key, version, expected_version, request_id, action, key, previous_value, language, timezone, ordinary_reminders, changed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(key, version, change.expected_version, request_id, change.action, change.key,
+          previous_value === null ? null : String(previous_value), updated.language, updated.timezone, reminders, now);
+      if (change.key === "ordinary_reminders") cancel_muted_ordinary_reminders(db, scope, now);
       return { kind: "applied", scope, version } as const;
     }),
 };

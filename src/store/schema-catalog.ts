@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 
 export const schema_version = 1;
 const catalog_query = "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name";
@@ -10,6 +10,30 @@ const general_trigger = "tools_general_capabilities";
 // Ordered catalog produced by ce376f0, which put candidates in the #66 table.
 const combined_model_v1_catalog = "398cb293814f558172740fe34475c01bac0b1e624ce5530937f80cb7d5d7dfe9";
 const model_update_objects = ["model_config_updates", "model_config_history", "model_config_changes_insert_compatible"];
+// Exact catalogs with the language/timezone preference tables, newest first.
+const pre_reminder_catalogs = [
+  "158d0c1b302a4dad958c9d1884b7cdc99161ecd4eef2f7e9ecd94e1e32b0e7d8", // a1503e6
+  "0dc1be873da8c8fc160205d353cbdfa7b58a7fa38a5f0e9f5a246e8a3c2cb830", // before model updates
+  "adbfcf473a3a8f8974cfbd8c4159995df17c2266cdc8c2adae7ab510581779de", // before model config
+  "fbc0c0edd91bc50ed86722bec7b2b7a77d01adde404576f415c2e12a8c7f2eab", // before preference history
+];
+const add_ordinary_reminders = "ALTER TABLE preferences ADD COLUMN ordinary_reminders INTEGER CHECK (ordinary_reminders IN (0,1))";
+
+type CatalogObject = Record<string, SQLOutputValue>;
+
+function build_reminder_preference_upgrade(expected: CatalogObject[], previous: CatalogObject[]): string[] {
+  const history = expected.find(row => row.type === "table" && row.name === "preference_changes");
+  if (typeof history?.sql !== "string") throw new Error("Missing preference history schema");
+  const columns = "scope_key, version, expected_version, request_id, action, key, previous_value, language, timezone, changed_at";
+  return [add_ordinary_reminders,
+    ...previous.filter(row => row.tbl_name === "preference_changes" && row.type === "trigger").map(row => `DROP TRIGGER ${row.name}`),
+    "ALTER TABLE preference_changes RENAME TO previous_preference_changes",
+    history.sql,
+    `INSERT INTO preference_changes (${columns}) SELECT ${columns} FROM previous_preference_changes`,
+    "DROP TABLE previous_preference_changes",
+    ...expected.flatMap(row => row.tbl_name === "preference_changes" && row.type === "trigger" && typeof row.sql === "string" ? [row.sql] : []),
+  ];
+}
 
 export function read_schema_sql(): string {
   return readFileSync(new URL("./schema.sql", import.meta.url), "utf8");
@@ -48,14 +72,20 @@ export function identify_schema(db: DatabaseSync, schema_sql?: string) {
         SELECT version, expected_version, request_id, fingerprint, action, selection_json, changed_at, apply_state
         FROM previous_model_config_changes ORDER BY version`,
       "DROP TABLE previous_model_config_changes",
+      ...build_reminder_preference_upgrade(expected, objects),
     ].join(";\n") } as const;
   }
   // Recognize only the exact catalog from each earlier release. An older
   // preference receipt cannot identify its scope or field, so add no rows.
   let preceding = expected;
   const upgrade_sql: string[] = [];
-  for (const names of [model_update_objects, ["model_config_changes", "run_model_bindings"], ["preference_changes"],
-    ["preferences", "preference_requests"], ["market_watch_state"]]) {
+  const additions = [model_update_objects, ["model_config_changes", "run_model_bindings"], ["preference_changes"],
+    ["preferences", "preference_requests"], ["market_watch_state"]];
+  for (const [index, names] of additions.entries()) {
+    if (fingerprint === pre_reminder_catalogs[index]) {
+      const reminder_sql = index === 3 ? [add_ordinary_reminders] : build_reminder_preference_upgrade(expected, objects);
+      return { kind: "upgradeable", sql: [...reminder_sql, ...upgrade_sql].join(";\n") } as const;
+    }
     const added = preceding.filter(({ tbl_name, name }) => names.some(entry => entry === tbl_name || entry === name));
     if (!added.length) continue;
     preceding = preceding.filter(row => !added.includes(row));

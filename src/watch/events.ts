@@ -6,12 +6,14 @@ import { record_market } from "../context/facts.js";
 import { market_facts } from "../contracts/facts.js";
 import type { CoreWatchCommands, WatchInvalidationCommand } from "../contracts/protocols.js";
 import { instant, observation, watch_invalidation } from "../contracts/watch.js";
+import { are_ordinary_reminders_enabled, build_reminder_delivery } from "../delivery/ordinary-reminders.js";
 import { ensure_live_session_driver, event_ref, finish_idle_session_driver } from "../runtime/ingress.js";
 import { define_operation } from "../store/db-operation.js";
 import { applicable, dismiss_stale_events, invalidation_reason, stale_follow_up } from "./lifecycle.js";
 import { discussion_time } from "./timer.js";
 
-export function enqueue_follow_up(db: DatabaseSync, session_ref: string, key: string, payload: object, text: string, now: number) {
+export function enqueue_follow_up(db: DatabaseSync, session_ref: string, key: string,
+  payload: { kind: "observation" | "discussion_timer" | "evidence" } & Record<string, unknown>, text: string, now: number) {
   const scope = z.object({ scope_id: z.uuid(), route_json: z.string() }).parse(db.prepare(`SELECT c.id scope_id,s.route_json
     FROM trading_sessions s JOIN conversation_scopes c ON c.session_id=s.id WHERE s.id=? AND s.status='active'`).get(session_ref));
   const input_ref = event_ref.parse(randomUUID()), message_ref = randomUUID();
@@ -20,11 +22,13 @@ export function enqueue_follow_up(db: DatabaseSync, session_ref: string, key: st
     .run(input_ref, scope.scope_id, key, scope.scope_id, JSON.stringify(payload), now);
   ensure_live_session_driver(db, scope.scope_id, input_ref, now);
   const http = JSON.parse(scope.route_json).channel === "http";
+  const muted = payload.kind === "observation" && !are_ordinary_reminders_enabled(db, scope.scope_id);
+  const delivery = build_reminder_delivery(muted, http, now);
   db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,schema_version,
     status,next_attempt_at,created_at,finished_at,delivery_result_json) VALUES (?,?,?,?,?,1,?,?,?,?,?)`)
     .run(message_ref, scope.scope_id, `follow:${input_ref}`, scope.route_json,
       JSON.stringify({ text: `${text}\n固定提醒，未含模型分析。\n/discuss ${input_ref} <回复>` }),
-      http ? "sent" : "queued", now, now, http ? now : null, http ? '{"kind":"api_available"}' : null);
+      delivery.status, now, now, delivery.finished_at, delivery.result);
   return { session_ref, input_ref, message_ref };
 }
 

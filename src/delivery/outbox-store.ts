@@ -16,6 +16,7 @@ import { market_watch_reply } from "../contracts/watch.js";
 import { applicable, build_watch_list, current_follow_up, current_market_watch } from "../watch/lifecycle.js";
 import { is_testnet_notice_current, testnet_notice_prefix } from "../trading/hl-testnet-notices.js";
 import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
+import { effective_ordinary_reminders, muted_reminder_receipt, ordinary_reminder_message } from "./ordinary-reminders.js";
 
 export const outbox_operation = z.enum(["send", "pin", "edit", "unpin"]);
 export const outbox_status = z.enum(["queued", "sending", "response_lost", "sent", "dead_letter", "cancelled"]);
@@ -453,7 +454,10 @@ export const outbox_operations = {
       JOIN conversation_scopes c ON c.id=m.scope_id WHERE m.id=? AND m.status='sending' AND m.lease_owner=?
       AND m.claim_generation=? AND (m.health_revision IS NULL OR m.operation='unpin' OR EXISTS (
         SELECT 1 FROM health_settings h WHERE h.desired_enabled=1 AND h.revision=m.health_revision
-          AND h.target_snapshot_json=m.target_snapshot_json))`).get(claim.id, claim.owner, claim.claim_generation);
+          AND h.target_snapshot_json=m.target_snapshot_json))
+      AND m.delivery_result_json IS NOT ?
+      AND NOT (c.kind='session' AND (${ordinary_reminder_message}) AND ${effective_ordinary_reminders}=0)`)
+      .get(claim.id, claim.owner, claim.claim_generation, muted_reminder_receipt);
     if (!message) return false;
     const key = z.string().parse(message.dedupe_key);
     if (key.startsWith(testnet_notice_prefix)) return is_testnet_notice_current(db, claim);
@@ -492,17 +496,23 @@ export const outbox_operations = {
     const { now } = args;
     const outcome = args.outcome.kind === "pin_conflict"
       ? resolve_pin_conflict(db, args.id, args.outcome.bot_message_id, now) : args.outcome;
-    const status = outcome.kind === "deferred" ? "queued"
+    let status = outcome.kind === "deferred" ? "queued"
       : outcome.kind === "rejected" ? (outcome.retry_at === null ? "dead_letter" : "queued")
       : outcome.kind === "pin_unverified" ? "response_lost"
       : outcome.kind === "observed_pinned" || outcome.kind === "observed_unpinned" ? "sent" : outcome.kind;
+    let receipt = JSON.stringify(outcome);
+    if ((status === "queued" || status === "cancelled") && db.prepare(`SELECT 1 FROM outbox_messages
+      WHERE id=? AND delivery_result_json=?`).get(args.id, muted_reminder_receipt)) {
+      status = "cancelled";
+      receipt = muted_reminder_receipt;
+    }
     const retry_at = "retry_at" in outcome ? outcome.retry_at : null;
     const terminal = status === "sent" || status === "dead_letter" || status === "cancelled";
     const write = db.prepare(`UPDATE outbox_messages SET status=?,delivery_result_json=?,result_remote_message_id=?,
       lease_owner=NULL,lease_expires_at=NULL,finished_at=CASE WHEN ? THEN max(created_at,?) END,
       next_attempt_at=CASE WHEN operation IN ('pin','unpin') AND ? THEN ? ELSE coalesce(?,next_attempt_at) END,
       attempts=attempts-? WHERE id=? AND status='sending' AND lease_owner=? AND claim_generation=?`).run(
-      status, JSON.stringify(outcome), outcome.kind === "sent" ? outcome.remote_id : null,
+      status, receipt, outcome.kind === "sent" ? outcome.remote_id : null,
       Number(terminal), now, Number(outcome.kind === "response_lost"), now + 1000, retry_at,
       Number(outcome.kind === "deferred"), args.id, args.owner, args.claim_generation,
     );

@@ -71,12 +71,13 @@ test("bootstrap creates exactly 37 STRICT tables without REAL columns and enable
 test("preferences preserve scope, versions and immutable request receipts", (t) => {
   const db = create_database_for_tests(t);
   create_session_for_tests(db);
-  const insert = db.prepare("INSERT INTO preferences VALUES (?, ?, ?, ?, ?)");
+  const insert = db.prepare("INSERT INTO preferences (scope_key,session_id,version,language,timezone) VALUES (?, ?, ?, ?, ?)");
   insert.run("global", null, 1, "fr-FR", null);
   insert.run("session", "session", 1, null, "Europe/Paris");
   assert.throws(() => insert.run("other", "session", 1, null, null), /CHECK constraint failed/);
   assert.throws(() => insert.run("unknown", "unknown", 1, null, null), /FOREIGN KEY constraint failed/);
   assert.throws(() => db.exec("UPDATE preferences SET version=0"), /CHECK constraint failed/);
+  assert.throws(() => db.exec("UPDATE preferences SET ordinary_reminders=2"), /CHECK constraint failed/);
   assert.throws(() => db.exec("DELETE FROM preferences"), /preserve preference version/);
 
   const receipt = db.prepare("INSERT INTO preference_requests VALUES (?, ?, ?)");
@@ -86,7 +87,9 @@ test("preferences preserve scope, versions and immutable request receipts", (t) 
   assert.throws(() => db.exec("UPDATE preference_requests SET version=2"), /immutable preference request/);
   assert.throws(() => db.exec("DELETE FROM preference_requests"), /preserve preference request/);
 
-  const history = db.prepare("INSERT INTO preference_changes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  const history = db.prepare(`INSERT INTO preference_changes
+    (scope_key,version,expected_version,request_id,action,key,previous_value,language,timezone,changed_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   assert.throws(() => history.run("global", 1, 0, "missing", "set", "language", null, "fr-FR", null, 0), /does not match write/);
   assert.throws(() => history.run("global", 1, 0, "request", "set", "language", null, "de", null, 0), /does not match write/);
   assert.throws(() => history.run("global", 1, 0, "request", "clear", "language", null, "fr-FR", null, 0), /CHECK constraint failed/);

@@ -13,6 +13,7 @@ import { get_database_info, initialize_connection, run_transaction } from "../..
 import { describe_failure } from "../../src/store/db-protocol.js";
 import { DatabaseError, open_database } from "../../src/store/db.js";
 import { dispatch_run_model, record_model_config_result_if_current } from "../../src/store/model-config.js";
+import { build_pre_reminder_schema_for_tests } from "./preference-schema-fixture.js";
 import { open_fixture_database_for_tests } from "./worker-fixture.js";
 
 const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
@@ -138,7 +139,7 @@ for (const preceding_release of ["model config", "preferences", "market sampling
     const path = join(create_directory_for_tests(), "previous.sqlite");
     {
       using db = new DatabaseSync(path);
-      db.exec(schema);
+      db.exec(build_pre_reminder_schema_for_tests(schema));
       db.exec("DROP VIEW model_config_history; DROP TABLE model_config_updates; DROP TABLE run_model_bindings; DROP TABLE model_config_changes;");
       if (preceding_release !== "model config") db.exec("DROP TABLE preference_changes; DROP TABLE preference_requests; DROP TABLE preferences;");
       if (preceding_release === "market sampling") db.exec("DROP TABLE market_watch_state;");
@@ -160,7 +161,7 @@ for (const preceding_release of ["model config", "preferences", "market sampling
 }
 
 // The #66 catalog and SQL used by roles whose connections survive the upgrade.
-const legacy_model_schema = schema.replace(/CREATE TABLE model_config_changes \([\s\S]+?(?=CREATE TABLE run_model_bindings)/, `CREATE TABLE model_config_changes (
+const legacy_model_schema = build_pre_reminder_schema_for_tests(schema).replace(/CREATE TABLE model_config_changes \([\s\S]+?(?=CREATE TABLE run_model_bindings)/, `CREATE TABLE model_config_changes (
     version INTEGER PRIMARY KEY CHECK (version IN (1, 2)),
     expected_version INTEGER NOT NULL CHECK (expected_version = version - 1),
     request_id TEXT NOT NULL UNIQUE CHECK (length(request_id) BETWEEN 1 AND 128),

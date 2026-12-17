@@ -2,15 +2,20 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { market_watch_source } from "../contracts/watch.js";
+import { are_ordinary_reminders_enabled } from "../delivery/ordinary-reminders.js";
 import { ensure_live_session_driver, event_ref } from "./ingress.js";
 
 export const market_watch_recheck_key = "recheck:";
 
 function enqueue_market_watch_event(db: DatabaseSync, scope_ref: string, key: string, payload_json: string, now: number) {
   const input_ref = event_ref.parse(randomUUID());
+  const muted = !are_ordinary_reminders_enabled(db, scope_ref);
+  // Keep the suppression on rechecks of the same observation after unmuting.
   const inserted = db.prepare(`INSERT INTO inbox_events (id,scope_id,source,source_event_id,kind,seq,payload_json,schema_version,received_at,semantic_status)
-    VALUES (?,?,?,?,'watch',(SELECT coalesce(max(seq),0)+1 FROM inbox_events WHERE scope_id=?),?,1,?,'pending')
-    ON CONFLICT(source,source_event_id) DO NOTHING`).run(input_ref, scope_ref, market_watch_source, key, scope_ref, payload_json, now);
+    VALUES (?,?,?,?,'watch',(SELECT coalesce(max(seq),0)+1 FROM inbox_events WHERE scope_id=?),
+      CASE WHEN ? THEN json_set(?,'$.ordinary_reminders_muted',json('true')) ELSE ? END,1,?,'pending')
+    ON CONFLICT(source,source_event_id) DO NOTHING`).run(input_ref, scope_ref, market_watch_source, key, scope_ref,
+    Number(muted), payload_json, payload_json, now);
   if (inserted.changes === 0) return;
   ensure_live_session_driver(db, scope_ref, input_ref, now);
 }

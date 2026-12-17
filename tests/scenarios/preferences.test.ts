@@ -7,6 +7,11 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { z } from "zod";
 import { config_status, preference_change, preference_receipt, preference_state } from "../../src/contracts/preferences.js";
+import { build_pre_reminder_schema_for_tests } from "../db/preference-schema-fixture.js";
+import { outbox_operations } from "../../src/delivery/outbox-store.js";
+import { run_transaction } from "../../src/store/db-connection.js";
+import { trigger_watch, watch_row } from "../../src/watch/events.js";
+import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id } from "./telegram-fixture.js";
 import { database_operations } from "../../src/store/db-operations.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 
@@ -77,9 +82,10 @@ test("the real CLI resolves defaults, overrides and inheritance and recovers a w
     active_run: { state: "no_active_run" }, resolution: { state: "ready_for_new_run", effective_version: initial_status.desired_version,
       failure_reason: null, explicit: initial.explicit, effective: initial.effective } });
   assert.deepEqual(initial, { schema_version: 1, kind: "preferences", scope: { kind: "session", session_ref }, version: 0, global_version: 0,
-    explicit: { language: null, timezone: null }, effective: {
+    explicit: { language: null, timezone: null, ordinary_reminders: null }, effective: {
       language: { source: "default", value: "auto", source_version: 0 },
       timezone: { source: "default", value: "Asia/Shanghai", source_version: 0 },
+      ordinary_reminders: { source: "default", value: true, source_version: 0 },
     } });
   const set = ["global", "set", "language", "fr-FR", "--expected-version", "0", "--request-id", "global-language", "--confirm"];
   await cli(set.slice(0, -1), 2, "INVALID_ARGUMENTS");
@@ -152,6 +158,190 @@ test("the real CLI resolves defaults, overrides and inheritance and recovers a w
     ["global", 2, 1, "global-next", "set", "language", "fr-FR", "de", null],
     ["global", 3, 2, "clear-global", "clear", "language", "de", null, null],
   ]);
+});
+
+test("ordinary reminders inherit per Topic and stay cancelled after clearing or restarting", { timeout: 90_000 }, async t => {
+  const f = await create_core_fixture_for_tests(t);
+  const tg = await create_telegram_fixture_for_tests(t);
+  const token = randomUUID();
+  const env = { ...tg.env, CONFIG_AUTH_TOKEN: token };
+  using db = new DatabaseSync(f.db, { timeout: 3000 });
+  const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
+  db.exec(build_pre_reminder_schema_for_tests(schema));
+  const catalog = db.prepare("SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name").all();
+  assert.equal(createHash("sha256").update(JSON.stringify(catalog)).digest("hex"),
+    "158d0c1b302a4dad958c9d1884b7cdc99161ecd4eef2f7e9ecd94e1e32b0e7d8");
+  db.exec("INSERT INTO preferences (scope_key,version,language) VALUES ('global',1,'fr-FR')");
+  const fingerprint = createHash("sha256").update(JSON.stringify(["global", 0, "set", "language", "fr-FR"])).digest("hex");
+  db.prepare("INSERT INTO preference_requests VALUES ('legacy-language',?,1)").run(fingerprint);
+  db.exec(`INSERT INTO preference_changes (scope_key,version,expected_version,request_id,action,key,language,changed_at)
+    VALUES ('global',1,0,'legacy-language','set','language','fr-FR',1)`);
+
+  const core = await f.start(env);
+  const cli = async (args: string[], status = 0) => {
+    const result = await f.cli(["preferences", ...args], "", env);
+    assert.equal(result.status, status, result.stderr);
+    return status === 0 ? JSON.parse(result.stdout) : JSON.parse(result.stderr);
+  };
+  const read = async (path: string) => {
+    const response = await request(f.port, path, token);
+    assert.equal(response.status, 200);
+    return state_response.parse(await response.json());
+  };
+  const set = (value: unknown, expected_version: number) => ({ ...change, key: "ordinary_reminders", value, expected_version });
+  const write = (path: string, body: unknown, id: string, credential = token) => request(f.port, path, credential, body, id);
+  const apply = async (path: string, body: unknown, id: string, version: number) => {
+    const response = await write(path, body, id);
+    assert.equal(response.status, 200);
+    assert.equal(receipt_response.parse(await response.json()).version, version);
+  };
+  await apply(global_path, change, "legacy-language", 1);
+  const initial = await read(global_path);
+  assert.equal(initial.explicit.ordinary_reminders, null);
+  assert.deepEqual(initial.effective.ordinary_reminders, { source: "default", value: true, source_version: 0 });
+  assert.equal((await get_config_status_for_tests(f.port, token)).latest_change?.request_id, "legacy-language");
+  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+
+  async function create_topic(thread: number, name: string, update: number) {
+    tg.updates.push(telegram_message_for_tests(update, `/session ${name}`, { thread }));
+    const lookup = db.prepare(`SELECT id, route_json FROM trading_sessions WHERE route_json->>'$.topic.topic_id'=?`);
+    await wait_for_for_tests(() => !!lookup.get(String(thread)), 8000);
+    const session = z.object({ id: z.uuid(), route_json: z.string() }).parse(lookup.get(String(thread)));
+    return { ...session, path: `/v1/preferences/session/${session.id}`, selector: `session:${session.id}`, thread };
+  }
+  const a = await create_topic(topic_id, "Synthetic A", 1);
+  const b = await create_topic(topic_id + 1, "Synthetic B", 2);
+  const local = [b.selector, "set", "ordinary_reminders", "false", "--expected-version", "0", "--request-id", "mute-b", "--confirm"];
+  assert.deepEqual(await cli(local.slice(0, -1), 2), { schema_version: 1, error: { code: "INVALID_ARGUMENTS" } });
+  await assert_http_error(await write(b.path, set("false", 0), "mute-b"), 400, "INVALID_PREFERENCE_CHANGE");
+  await assert_http_error(await write(b.path, set(false, 0), "mute-b", f.token), 401, "UNAUTHORIZED");
+  const mute_b = await cli(local);
+  assert.equal(mute_b.version, 1);
+  await apply(b.path, set(false, 0), "mute-b", 1);
+  await assert_http_error(await write(b.path, set(true, 0), "mute-b"), 409, "IDEMPOTENCY_CONFLICT");
+  await assert_http_error(await write(b.path, set(true, 0), "stale-b"), 409, "REVISION_CONFLICT");
+  await apply(global_path, set(false, 1), "global-off", 2);
+  assert.deepEqual((await read(a.path)).effective.ordinary_reminders, { source: "global", value: false, source_version: 2 });
+  const expected_b = { source: "session", value: false, source_version: 1 };
+  assert.deepEqual((await read(b.path)).effective.ordinary_reminders, expected_b);
+
+  async function register(session: typeof a) {
+    async function post(body: object) {
+      const response = await f.api(`/v1/sessions/${session.id}`, { method: "POST", body, id: randomUUID() });
+      assert.equal(response.status, 200);
+      return z.looseObject({}).parse(await response.json());
+    }
+    const draft = await post({ kind: "system_version", content: { trading_logic: "Synthetic", entry_exit_conditions: "Observe",
+      position_management: "Review" } });
+    const version = await post(z.looseObject({}).parse(draft.approve));
+    const registration = await post({ kind: "register_watch", args: { kind: "create", draft: { kind: "observation",
+      system_version_ref: version.version_ref, scope: { kind: "session", session_ref: session.id }, purpose: "Synthetic review",
+      condition: "Check the next result", trigger: { kind: "review", due_at_ms: Date.now() + 120_000 } } } });
+    const ref = z.uuid().parse(registration.watch_ref);
+    await wait_for_for_tests(() => db.prepare("SELECT status FROM watches WHERE id=?").get(ref)?.status === "active", 8000);
+    return ref;
+  }
+  const watch_a = await register(a);
+  const watch_b = await register(b);
+  await wait_for_for_tests(() => db.prepare("SELECT 1 FROM outbox_messages WHERE status IN ('queued','sending')").get() === undefined, 8000);
+  const row = (ref: string) => db.prepare("SELECT status, result_remote_message_id, delivery_result_json, attempts FROM outbox_messages WHERE id=?").get(ref);
+  const emit = (watch_ref: string, text: string, now = Date.now()) => trigger_watch(db,
+    watch_row.parse(db.prepare("SELECT * FROM watches WHERE id=?").get(watch_ref)), now, text, { due_at_ms: now },
+    { kind: "continue", due: now + 120_000 });
+  const trigger = (watch_ref: string, text: string) => run_transaction(db, "write", 1, undefined, () => emit(watch_ref, text).message_ref);
+  const assert_muted = (ref: string, attempts: number) => assert.deepEqual({ ...row(ref) }, {
+    status: "cancelled", result_remote_message_id: null, delivery_result_json: '{"kind":"cancelled","reason":"ordinary_reminders_muted"}', attempts,
+  });
+  const global_muted = trigger(watch_a, "A global muted");
+  assert_muted(global_muted, 0);
+  await apply(global_path, set(true, 2), "global-on", 3);
+  const inherited = { source: "global", value: true, source_version: 3 };
+  assert.deepEqual((await read(a.path)).effective.ordinary_reminders, inherited);
+  assert.deepEqual((await read(b.path)).effective.ordinary_reminders, expected_b);
+  const a_live = trigger(watch_a, "A ordinary live");
+  const b_muted = trigger(watch_b, "B ordinary muted");
+  assert_muted(b_muted, 0);
+  await wait_for_for_tests(() => row(a_live)?.status === "sent", 8000);
+  const b_command = async (body: object) => {
+    const response = await f.api(`/v1/sessions/${b.id}`, { method: "POST", body, id: randomUUID() });
+    assert.equal(response.status, 200);
+    return z.looseObject({}).parse(await response.json());
+  };
+  const suggested = await b_command({ kind: "arrangement", arrangement: { judgment: "观察", capital: "本次", risk: "待议" } });
+  const decision = z.object({ kind: z.string(), args: z.looseObject({}) }).parse(suggested.approve);
+  const { proposal_ref } = await b_command({ ...decision, args: { ...decision.args, decision: "defer" } });
+  const timer = { kind: "discussion_timer", proposal_ref, purpose: "复议", due_at_ms: Date.now() + 120_000, time_zone: "UTC" };
+  tg.updates.push(telegram_message_for_tests(3, "/watches", { thread: b.thread }),
+    telegram_message_for_tests(4, `/watch ${JSON.stringify(timer)}`, { thread: b.thread }));
+  const reply = db.prepare(`SELECT m.status,m.view_id,m.result_remote_message_id FROM outbox_messages m
+    JOIN inbox_events e ON m.dedupe_key='telegram:reply:'||e.id WHERE e.source_event_id=?`);
+  await wait_for_for_tests(() => reply.get("3")?.status === "sent" && reply.get("4")?.status === "sent", 8000);
+  const approval = reply.get("4");
+  assert.ok(approval?.view_id);
+  assert.ok(tg.messages.get(Number(approval.result_remote_message_id))?.reply_markup);
+
+  const owner = randomUUID();
+  const claimed = run_transaction(db, "write", 1, undefined, () => {
+    const now = Date.now();
+    const reminder = emit(watch_a, "A claimed before mute", now);
+    const claim = outbox_operations.claim_outbox_message.run(db, { owner, now });
+    assert.ok(claim && claim.id === reminder.message_ref);
+    return claim;
+  });
+  const current = () => outbox_operations.is_outbox_claim_current.run(db, {
+    ...claimed, owner, source: `telegram:${tg.token.split(":")[0]}`, users: ["42"],
+  });
+  assert.equal(current(), true);
+  await apply(global_path, set(false, 3), "mute-claimed", 4);
+  assert.equal(current(), false);
+  await apply(global_path, set(true, 4), "unmute-claimed", 5);
+  assert.equal(current(), false);
+  run_transaction(db, "write", 1, undefined, () => outbox_operations.record_outbox_outcome.run(db,
+    { ...claimed, owner, now: Date.now(), outcome: { kind: "rejected", reason: "remote_rejected", retry_at: Date.now() + 1000 } }));
+  assert_muted(claimed.id, 1);
+
+  tg.hooks.set("sendMessage", ({ args }, res) => {
+    if (!String(args.text).startsWith("A backed-off reminder")) return false;
+    res.writeHead(429).end(JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 60 } }));
+    return true;
+  });
+  const retry = trigger(watch_a, "A backed-off reminder");
+  await wait_for_for_tests(() => row(retry)?.status === "queued" && row(retry)?.attempts === 1, 8000);
+  await apply(global_path, set(false, 5), "mute-retry", 6);
+  assert_muted(retry, 1);
+  await apply(global_path, set(true, 6), "unmute-retry", 7);
+  tg.hooks.delete("sendMessage");
+
+  core.child.kill("SIGTERM");
+  assert.equal((await core.finished).status, 0);
+  const restarted = await f.start(env);
+  assert.deepEqual(await cli(local), mute_b);
+  const before_clear = await read(b.path);
+  assert.equal(before_clear.explicit.ordinary_reminders, false);
+  assert.deepEqual(before_clear.effective.ordinary_reminders, expected_b);
+  const clear = [b.selector, "clear", "ordinary_reminders", "--expected-version", "1", "--request-id", "clear-b", "--confirm"];
+  assert.equal((await cli(clear)).version, 2);
+  const after_clear = await read(b.path);
+  assert.deepEqual(await cli([b.selector]), after_clear);
+  assert.equal(after_clear.explicit.ordinary_reminders, null);
+  assert.deepEqual(after_clear.effective.ordinary_reminders, { source: "global", value: true, source_version: 7 });
+  assert.deepEqual((await read(a.path)).effective.ordinary_reminders, after_clear.effective.ordinary_reminders);
+  assert.deepEqual(after_clear.effective.language, { ...initial.effective.language, source_version: 7 });
+  const b_live = trigger(watch_b, "B ordinary after clearing");
+  await wait_for_for_tests(() => row(b_live)?.status === "sent", 8000);
+  restarted.child.kill("SIGTERM");
+  assert.equal((await restarted.finished).status, 0);
+  await f.start(env);
+  assert.deepEqual(await read(b.path), after_clear);
+  assert.deepEqual((await read(a.path)).effective.ordinary_reminders, after_clear.effective.ordinary_reminders);
+  assert_muted(global_muted, 0);
+  assert_muted(b_muted, 0);
+  assert_muted(retry, 1);
+  assert.deepEqual(tg.calls.filter(call => call.method === "sendMessage" && /ordinary|global muted|claimed before|backed-off/u.test(String(call.args.text)))
+    .map(call => [call.args.message_thread_id, String(call.args.text).split("\n")[0]]),
+    [[a.thread, "A ordinary live"], [a.thread, "A backed-off reminder"], [b.thread, "B ordinary after clearing"]]);
+  assert.deepEqual(db.prepare("SELECT id,route_json FROM trading_sessions ORDER BY route_json").all().map(r => ({ ...r })),
+    [a, b].map(({ id, route_json }) => ({ id, route_json })));
 });
 
 test("management authorization is opt-in and isolated from both ordinary and tool credentials", { timeout: 30_000 }, async t => {
@@ -258,7 +448,7 @@ test("legacy receipts survive upgrade and an audit failure rolls back the entire
   const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
   const fingerprint = createHash("sha256").update(JSON.stringify(["global", 0, "set", "language", "fr-FR"])).digest("hex");
   using db = new DatabaseSync(f.db, { timeout: 2000 });
-  db.exec(`${schema}
+  db.exec(`${build_pre_reminder_schema_for_tests(schema)}
     DROP VIEW model_config_history; DROP TABLE model_config_updates;
     DROP TABLE run_model_bindings; DROP TABLE model_config_changes; DROP TABLE preference_changes;
     INSERT INTO preferences (scope_key,version,language) VALUES ('global',1,'fr-FR');`);

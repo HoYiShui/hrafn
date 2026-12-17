@@ -69,9 +69,23 @@ Use a new request ID for each new write across both scopes. Following an unknown
 
 HTTP clients can use `GET` or `POST` on `/v1/preferences/global` or `/v1/preferences/session/<session_ref>`. Send the management credential as a Bearer token. For `POST`, provide `Idempotency-Key`, `Content-Type: application/json`, and a body such as `{"action":"set","key":"language","value":"fr-FR","expected_version":0,"confirmed":true}`. For `clear`, omit `value`.
 
-General uses global values. A TradingSession uses its override for each setting with global fallback. The agent reads these settings when it first persists a model request for an AgentRun. CLI and HTTP writes can take effect on that boundary without a process restart. Retries resend the saved request. Later model requests in the same Run use the same language and timezone choices, including after a restart or a change of Active Input. A Run with a saved request from before this feature continues with its original behavior.
+General uses global values. A TradingSession uses its override for each setting with global fallback. The agent reads language and timezone when it first persists a model request for an AgentRun. CLI and HTTP writes can take effect on that boundary without a process restart. Retries resend the saved request. Later model requests in the same Run use the same language and timezone choices, including after a restart or a change of Active Input. A Run with a saved request from before this feature continues with its original behavior.
 
 `auto` follows the active user's language. An explicit language tag sets the language of model-generated replies. The built-in timezone has no effect on model requests until a timezone is explicitly set at global or Session scope. A configured timezone adds local display times alongside source timestamps in model-generated prose. Required UTC times, fixed notifications, sampling, candle close boundaries, trading semantics, and permissions retain their existing rules.
+
+### Ordinary reminders
+
+`ordinary_reminders` defaults to `true`. Set it globally or override it for an active TradingSession. A Session's explicit `false` mutes its ordinary reminders. `null` inherits the current global value. Read the target's `version` before each confirmed write. These commands assume both scopes start at version `0`.
+
+```sh
+mise exec -- pnpm --silent hrafn preferences global set ordinary_reminders true --expected-version 0 --request-id reminders-global --confirm
+mise exec -- pnpm --silent hrafn preferences "session:$sid" set ordinary_reminders false --expected-version 0 --request-id reminders-mute --confirm
+mise exec -- pnpm --silent hrafn preferences "session:$sid" clear ordinary_reminders --expected-version 1 --request-id reminders-inherit --confirm
+```
+
+The management API accepts the same key with a JSON boolean. For example, POST `{"action":"set","key":"ordinary_reminders","value":false,"expected_version":0,"confirmed":true}` to `/v1/preferences/session/<session_ref>`. The response to a read includes the explicit value and the effective value, source and source version.
+
+The setting takes effect without a restart and applies to outbound market Watch and scheduled observation reminders. Watch processing and retained observations continue. Muted reminders are recorded as cancelled and stay cancelled after unmuting. The Outbox checks the current preference before dispatch. A request that has already started retains its actual delivery outcome. Interactive replies, approval cards, scheduled discussion timers, evidence corrections, account and safety alerts, fills, protection failures and manual review notices retain their existing delivery and authorization rules.
 
 ## Check preference status
 

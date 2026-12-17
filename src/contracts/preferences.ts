@@ -18,9 +18,9 @@ export function is_preference_management_path(pathname: string): boolean {
   return pathname === preference_path || pathname.startsWith(`${preference_path}/`) || is_config_status_path(pathname);
 }
 
-export const preference_key = z.enum(["language", "timezone"]);
+export const preference_key = z.enum(["language", "timezone", "ordinary_reminders"]);
 export const preference_version = z.int().nonnegative();
-export const preference_defaults = { language: "auto", timezone: "Asia/Shanghai" } as const;
+export const preference_defaults = { language: "auto", timezone: "Asia/Shanghai", ordinary_reminders: true } as const;
 
 function is_language_tag(value: string): boolean {
   try { return Intl.getCanonicalLocales(value).length === 1; } catch { return false; }
@@ -42,16 +42,18 @@ const authorization = { expected_version: preference_version, confirmed: z.liter
 export const preference_change = z.union([
   z.strictObject({ ...authorization, action: z.literal("set"), key: z.literal("language"), value: language }),
   z.strictObject({ ...authorization, action: z.literal("set"), key: z.literal("timezone"), value: timezone }),
+  z.strictObject({ ...authorization, action: z.literal("set"), key: z.literal("ordinary_reminders"), value: z.boolean() }),
   z.strictObject({ ...authorization, action: z.literal("clear"), key: preference_key }),
 ]);
 
 const source = z.enum(["default", "global", "session"]);
 export const preference_state = z.strictObject({
   kind: z.literal("preferences"), scope: preference_scope, version: preference_version, global_version: preference_version,
-  explicit: z.strictObject({ language: language.nullable(), timezone: timezone.nullable() }),
+  explicit: z.strictObject({ language: language.nullable(), timezone: timezone.nullable(), ordinary_reminders: z.boolean().nullable() }),
   effective: z.strictObject({
     language: z.strictObject({ value: language, source, source_version: preference_version }),
     timezone: z.strictObject({ value: timezone, source, source_version: preference_version }),
+    ordinary_reminders: z.strictObject({ value: z.boolean(), source, source_version: preference_version }),
   }),
 });
 
