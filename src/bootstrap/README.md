@@ -43,10 +43,13 @@ General 和 [Session 对话](../../docs/SESSION_CONVERSATION.md)都需要 core �
 
 在运行 agent 的主机上，以 agent 服务账号执行本机管理命令。先在业务库目录之外建立私有目录，将绝对路径设为 `HRAFN_AGENT_SECRET_DIR`。目录须由该账号拥有、权限为 `0700`，其上级须由该账号或 root 拥有。上级若允许其他用户写入，须有 sticky bit。路径各层须为真实目录。凭据文件使用 `0600`，读取时拒绝符号链接、硬链接和权限不符的文件。
 
-1. 准备受控输入管道，传入一个 UTF-8 JSON 对象，字段为 `purpose`（固定为 `messages`）、`base_url` 和 `api_key`。地址须为 HTTPS，合成回环可用 `http://127.0.0.1:<port>`。使用服务的基础地址和可选路径前缀，客户端会追加 `/v1/messages`。地址不得含认证信息、查询串或片段。原始地址、归一化地址及其百分号解码结果均不得包含该密钥。
-2. 在文件描述符 3 已接到受控输入的情况下，运行 `mise exec -- pnpm --silent agent:credential register <&3`。输入只从非终端标准输入读取。密钥不得放入 shell 历史、参数、环境或部署日志。命令返回随机 `credential_ref`、用途和服务地址。
-3. 为 agent 设置 `HRAFN_MODEL_CREDENTIAL_REF` 及 `HRAFN_AGENT_SECRET_DIR`，移除 `ANTHROPIC_API_KEY`、`ANTHROPIC_BASE_URL` 和 `ANTHROPIC_AUTH_TOKEN`。使用原启动命令。引用模式使用登记的服务地址，混合来源会在启动时被拒绝。
-4. 运行 `mise exec -- pnpm --silent agent:credential get <credential_ref>` 查询元数据，或用 `revoke <credential_ref>` 撤销。撤销移除本地记录，可重复执行。撤销后的查询失败。已交给网络的请求和已产生的回复仍可能完成，下一次派发会重查。没有旧环境回退，模型步骤按既有不可用路径结束。
+1. 在后端主机的受信任终端中，运行 `mise exec -- pnpm --silent agent:credential register --interactive`。依次输入 Messages 服务基础地址和密钥，每项按 Enter 提交。两项均隐藏输入。按 Ctrl-C 或 Ctrl-D 可取消，提交密钥前取消会退出且不写记录。命令要求标准输入和标准错误连接到 TTY。请等待对应提示再输入，且只使用不会记录键盘输入的终端。
+2. 自动部署可继续运行 `mise exec -- pnpm --silent agent:credential register <&3`，其中 FD 3 已接到受控输入。此模式从非终端标准输入读取一个 UTF-8 JSON 对象，字段为 `purpose`（固定为 `messages`）、`base_url` 和 `api_key`。密钥不得放入 shell 历史、参数、环境或部署日志。
+3. 两种方式均在本机登记，无需联系模型服务，并返回随机 `credential_ref`、用途和服务地址。地址须为 HTTPS，合成回环可用 `http://127.0.0.1:<port>`。使用服务的基础地址和可选路径前缀，客户端会追加 `/v1/messages`。地址不得含认证信息、查询串或片段。原始地址、归一化地址及其百分号解码结果均不得包含该密钥。
+4. 为 agent 设置 `HRAFN_MODEL_CREDENTIAL_REF` 及 `HRAFN_AGENT_SECRET_DIR`，移除 `ANTHROPIC_API_KEY`、`ANTHROPIC_BASE_URL` 和 `ANTHROPIC_AUTH_TOKEN`。使用原启动命令。引用模式使用登记的服务地址，混合来源会在启动时被拒绝。
+5. 运行 `mise exec -- pnpm --silent agent:credential get <credential_ref>` 查询元数据，或用 `revoke <credential_ref>` 撤销。撤销移除本地记录，可重复执行。撤销后的查询失败。已交给网络的请求和已产生的回复仍可能完成，下一次派发会重查。没有旧环境回退，模型步骤按既有不可用路径结束。
+
+交互输入使用单行地址和单行密钥，支持退格。超长输入或包含非法控制字符的粘贴会保持隐藏，并在按 Enter 后失败。强杀进程或终端断开时，进程可能无法恢复终端模式。如果终端仍打开且输入不可见，可运行 `stty sane`。
 
 Secret Store 在本机文件系统中以文件权限保护明文。将该目录和输入管道的访问限制在 agent 服务与受权运维账号，排除在普通数据库备份之外。默认 systemd 示例使用同一 UID；如需 OS 层角色隔离，部署时用独立的文件系统视图或服务身份，使 core、reconciler 和普通 CLI 无法访问该目录。root 和能读取 agent 内存或文件的同 UID 进程处于同一信任边界。普通 CLI、HTTP、ToolRuntime 和 Telegram 没有凭据登记或撤销入口。模型请求正文和 Trace 不携带凭据引用。SQLite 中的模型配置与 Run 绑定只记录非敏感元数据和已登记引用。
 
