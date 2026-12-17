@@ -83,6 +83,32 @@ CREATE TABLE preference_requests (
 CREATE TRIGGER preference_requests_no_update BEFORE UPDATE ON preference_requests BEGIN SELECT RAISE(ABORT,'immutable preference request'); END;
 CREATE TRIGGER preference_requests_no_delete BEFORE DELETE ON preference_requests BEGIN SELECT RAISE(ABORT,'preserve preference request'); END;
 
+-- Each accepted write captures the new scoped snapshot and the previous value
+-- of the one edited key. Inherited values are resolved from the source scope.
+CREATE TABLE preference_changes (
+    scope_key TEXT NOT NULL REFERENCES preferences(scope_key),
+    version INTEGER NOT NULL CHECK (version BETWEEN 1 AND 9007199254740991),
+    expected_version INTEGER NOT NULL CHECK (expected_version=version-1),
+    request_id TEXT NOT NULL UNIQUE REFERENCES preference_requests(request_id),
+    action TEXT NOT NULL CHECK (action IN ('set','clear')),
+    key TEXT NOT NULL CHECK (key IN ('language','timezone')),
+    previous_value TEXT CHECK (length(previous_value) BETWEEN 1 AND 64),
+    language TEXT CHECK (length(language) BETWEEN 1 AND 64),
+    timezone TEXT CHECK (length(timezone) BETWEEN 1 AND 64),
+    changed_at INTEGER NOT NULL CHECK (changed_at BETWEEN 0 AND 9007199254740991),
+    PRIMARY KEY (scope_key,version),
+    CHECK ((action='set')=(CASE key WHEN 'language' THEN language ELSE timezone END IS NOT NULL)),
+    CHECK (expected_version>0 OR previous_value IS NULL)
+) STRICT;
+CREATE TRIGGER preference_changes_match_write BEFORE INSERT ON preference_changes BEGIN
+  SELECT RAISE(ABORT,'preference change does not match write')
+  WHERE NOT EXISTS (SELECT 1 FROM preferences p JOIN preference_requests r ON r.request_id=NEW.request_id
+    WHERE p.scope_key=NEW.scope_key AND p.version=NEW.version AND r.version=NEW.version
+      AND p.language IS NEW.language AND p.timezone IS NEW.timezone);
+END;
+CREATE TRIGGER preference_changes_no_update BEFORE UPDATE ON preference_changes BEGIN SELECT RAISE(ABORT,'immutable preference change'); END;
+CREATE TRIGGER preference_changes_no_delete BEFORE DELETE ON preference_changes BEGIN SELECT RAISE(ABORT,'preserve preference change'); END;
+
 -- Runtime ownership is independent of trading identity. No synthetic Session.
 CREATE TABLE conversation_scopes (
     id TEXT PRIMARY KEY,

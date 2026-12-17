@@ -281,7 +281,7 @@ test("an existing v1 database upgrades its General capability trigger without re
     using db = new DatabaseSync(fixture.db);
     await initialize_connection(db, 1000, schema.replace(match, ""));
     // This generation predates both public market tools and separate sampling state.
-    db.exec("DROP TABLE preferences; DROP TABLE preference_requests; DROP TABLE market_watch_state");
+    db.exec("DROP TABLE preference_changes; DROP TABLE preferences; DROP TABLE preference_requests; DROP TABLE market_watch_state");
     db.prepare("INSERT INTO conversation_scopes(id,kind,created_at) VALUES(?,'general',?)").run("legacy", cut);
     db.exec(`INSERT INTO agent_runs (id,scope_id,status,claim_generation,lease_owner,lease_expires_at,created_at,started_at)
       VALUES ('legacy-run','legacy','running',1,'synthetic-worker',100,0,0);
