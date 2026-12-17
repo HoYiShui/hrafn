@@ -186,6 +186,7 @@ export type FillEvidence = z.output<typeof fill_evidence>;
 export const reconciliation_progress = z.object({ history: history_cursor.optional(),
   reason: z.enum(["conflict", "unknown", "missing_fill_page", "saturated_fill_millisecond", "unretained_fill_evidence"]).optional(),
   order_evidence_conflict: z.literal(true).optional(), saturated_millisecond: z.boolean().optional(), first_saturated_ms: exchange_time.optional(),
+  pending_ioc_type: z.literal(true).optional(),
   pending_fills: z.array(fill_evidence).max(max_pending_fills).optional(),
   outside_fill_ids: z.array(fill_fact.unwrap().shape.exchange_fill_id).max(max_pending_fills).optional(),
   fill_evidence_truncated: z.boolean().optional(), evidence_version: z.literal(testnet_fill_evidence_version).optional(),

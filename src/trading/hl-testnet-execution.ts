@@ -10,7 +10,7 @@ import { encode_signing_input } from "../adapters/exchanges/hyperliquid/signing.
 import { get_testnet_increase_capacity, testnet_freshness_ms, testnet_snapshot } from "../adapters/exchanges/hyperliquid/testnet-info.js";
 import { build_testnet_basis, testnet_grant, testnet_job, type TestnetGrant } from "../contracts/hl-testnet.js";
 import { define_operation } from "../store/db-operation.js";
-import { build_testnet_protections, TestnetDecimal, get_testnet_read_revision, is_testnet_grant_active } from "./hl-testnet-grant.js";
+import { build_testnet_protections, TestnetDecimal, get_testnet_limit_tif, get_testnet_read_revision, is_testnet_grant_active } from "./hl-testnet-grant.js";
 import { enqueue_testnet_notice_if_current } from "./hl-testnet-notices.js";
 import { has_testnet_protection_conflict } from "./hl-testnet-order-evidence.js";
 import { get_previous_testnet_cancel, get_protected_cancel_target, is_protected_cancel_order,
@@ -298,8 +298,9 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
     prepared = prepare_cancel_action({ account, asset, identity,
       order: { scope: account.scope, market: grant.market, target: { kind: "oid", value: target.oid } } });
   } else {
-    if (intent.quantity.kind !== "absolute" || intent.method.kind !== "limit" || intent.method.time_in_force !== "GTC"
-      || facts.open_orders !== 0) return;
+    const time_in_force = get_testnet_limit_tif(intent);
+    if (intent.quantity.kind !== "absolute" || intent.quantity.unit !== "base" || intent.method.kind !== "limit"
+      || time_in_force === undefined || facts.open_orders !== 0) return;
     const size = new TestnetDecimal(intent.quantity.quantity);
     const position = new TestnetDecimal(facts.position);
     const protections = build_testnet_protections(intent, intent.quantity.quantity, facts.mark);
@@ -314,12 +315,13 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
     try {
       prepared = prepare_place_action({ account, asset, identity, order: { market: intent.market, side: intent.side,
         position_effect: intent.position_effect, quantity: intent.quantity.quantity, limit_price: intent.method.price,
-        time_in_force: "GTC", protections } });
+        time_in_force, protections } });
     } catch { return; }
   }
   const orders = prepared.kind === "place" ? prepared.orders.map(({ role, wire }) => testnet_order_identity.parse({
     role, cloid: wire.c, quantity: wire.s, price: wire.p, side: wire.b ? "buy" : "sell", reduce_only: wire.r,
     ...("trigger" in wire.t && { trigger_price: wire.t.trigger.triggerPx }),
+    ...("limit" in wire.t && wire.t.limit.tif === "Ioc" && { time_in_force: wire.t.limit.tif }),
   })) : undefined;
   const total = orders ? notional.plus(get_testnet_protection_notional(orders)) : notional;
   if (!can_spend_testnet_grant(db, grant, total)) return;

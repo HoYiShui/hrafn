@@ -2534,6 +2534,146 @@ function build_report_for_tests(identity: TestnetOrderIdentity, oid: string, ech
     ...(echoed && { echoed_cloid: identity.cloid }) };
 }
 
+const ioc_parent = testnet_order_identity.parse({ role: "parent", cloid: `0x${"83".repeat(16)}`, quantity: "1", price: "100",
+  side: "buy", reduce_only: true, time_in_force: "Ioc" });
+const ioc_limit = { orderType: "Limit", triggerCondition: "N/A", tif: "Ioc" };
+
+for (const owner of ["submission receipt", "saved order", "another attempt"] as const) {
+  test(`Testnet IOC preserves an untyped OID conflict across restart (${owner})`, async t => {
+    const f = await create_fixture_for_tests(t);
+    const place = f.place_group_for_tests([ioc_parent]);
+    const at = f.sent_at + 20;
+    const typed = f.order_for_tests("filled", "0", at, { identity: ioc_parent, oid: 10, native: ioc_limit });
+    if (owner === "submission receipt") place.record_receipt_for_tests([build_report_for_tests(ioc_parent, "10", false)]);
+    if (owner === "saved order") assert.equal(place.run([typed], null).state, "succeeded");
+    if (owner === "another attempt") assert.equal(f.place.run([f.order_for_tests("open", "1", at, { oid: 11 })], null).state, "succeeded");
+    const saved = f.db.prepare("SELECT * FROM orders").all();
+    const untyped = f.order_for_tests("filled", "0", at, { identity: ioc_parent, oid: 11, native: { ...ioc_limit, tif: undefined } });
+    const fill = { ...f.fill_for_tests(at, "1"), oid: 10 };
+    const conflict = place.run([untyped], [fill]);
+    assert.equal(conflict.state, "conflict");
+    assert.equal(conflict.history_complete, false);
+    assert.equal(place.job(), "queued");
+    assert.deepEqual(place.notices_for_tests(), ["manual_review"]);
+    if (owner !== "another attempt") {
+      assert.equal(f.db.prepare(`SELECT entry.value->>'$.observation.fact.exchange_order_id' oid
+        FROM context_records r, json_each(r.content_json,'$.snapshots') entry
+        WHERE r.source='hyperliquid:testnet:fill_conflict' AND r.scope_json->>'attempt_ref'=?`).get(place.attempt_ref)?.oid, "11");
+    }
+
+    await f.restart_for_tests();
+    assert.equal(place.run([typed], [fill]).state, "conflict");
+    assert.deepEqual(f.db.prepare("SELECT * FROM orders").all(), saved);
+    assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+    assert.deepEqual(place.notices_for_tests(), ["manual_review"]);
+  });
+}
+
+for (const owner of ["submission receipt", "saved order", "unconfirmed OID"] as const) {
+  test(`Testnet IOC waits for type evidence and books only the verified OID (${owner})`, async t => {
+    const f = await create_fixture_for_tests(t);
+    const place = f.place_group_for_tests([ioc_parent]);
+    const at = f.sent_at + 20;
+    const typed = f.order_for_tests("filled", "0", at, { identity: ioc_parent, oid: 10, native: ioc_limit });
+    if (owner === "submission receipt") place.record_receipt_for_tests([build_report_for_tests(ioc_parent, "10", false)]);
+    if (owner === "saved order") assert.equal(place.run([typed], null).state, "succeeded");
+    const saved = f.db.prepare("SELECT * FROM orders").all();
+    const untyped = f.order_for_tests("filled", "0", at, { identity: ioc_parent, oid: owner === "unconfirmed OID" ? 11 : 10,
+      native: { ...ioc_limit, tif: undefined } });
+    const fill = { ...f.fill_for_tests(at, "1"), oid: 10 };
+    const unrelated_fill = { ...f.fill_for_tests(at, "1", "100", 2), oid: 11 };
+    const unknown = place.run([untyped], [fill, unrelated_fill]);
+    assert.equal(unknown.state, "unknown");
+    assert.equal(unknown.history_complete, false);
+    assert.deepEqual(f.db.prepare("SELECT * FROM orders").all(), saved);
+    assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+    assert.deepEqual(place.notices_for_tests(), []);
+
+    await f.restart_for_tests();
+    const resolved = place.run([typed]);
+    assert.equal(resolved.state, "succeeded");
+    assert.equal(resolved.history_complete, true);
+    assert.deepEqual(f.db.prepare(`SELECT o.exchange_order_id oid,f.quantity FROM fills f JOIN orders o ON o.id=f.order_id`).all()
+      .map(row => ({ ...row })), [{ oid: "10", quantity: "1" }]);
+    assert.deepEqual(place.notices_for_tests(), ["fill"]);
+  });
+}
+
+for (const resume of ["without restart", "after restart", "after upgrade"] as const) {
+  test(`Testnet IOC retains missing type evidence through query timeouts ${resume}`, async t => {
+    const f = await create_fixture_for_tests(t, { telegram: true });
+    const place = f.place_group_for_tests([ioc_parent]);
+    const at = f.sent_at + 20;
+    const typed = f.order_for_tests("filled", "0", at, { identity: ioc_parent, oid: 10, native: ioc_limit });
+    const untyped = f.order_for_tests("filled", "0", at, { identity: ioc_parent, oid: 10, native: { ...ioc_limit, tif: undefined } });
+    const fill = { ...f.fill_for_tests(at, "1"), oid: 10 };
+    assert.equal(place.run([typed], null).state, "succeeded");
+    const saved = f.db.prepare("SELECT * FROM orders").all();
+
+    function assert_pending_for_tests(summary: ReturnType<typeof place.run>, notices: string[] = []) {
+      assert.deepEqual(summary, { state: "unknown", history_complete: false, protection: "not_requested", orders: [{ status: "unknown" }] });
+      assert.equal(place.job(), "queued");
+      assert.deepEqual(f.db.prepare("SELECT * FROM orders").all(), saved);
+      assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+      assert.deepEqual(place.notices_for_tests(), notices);
+    }
+
+    assert_pending_for_tests(place.run([untyped], [fill]));
+    if (resume === "after upgrade") {
+      f.db.prepare("UPDATE jobs SET error_json=json_remove(error_json,'$.pending_ioc_type') WHERE attempt_id=?").run(place.attempt_ref);
+    }
+    if (resume !== "without restart") await f.restart_for_tests();
+    assert_pending_for_tests(place.run([]));
+    assert_pending_for_tests(place.run([untyped]), ["manual_review"]);
+    assert_pending_for_tests(place.run([], null), ["manual_review"]);
+    const foreign = { ...typed, scope: { ...f.scope, external_account_id: `0x${"98".repeat(20)}` } };
+    assert_pending_for_tests(place.run([foreign]), ["manual_review"]);
+
+    const verified = place.run([typed], null);
+    assert.equal(verified.state, "succeeded");
+    assert.equal(verified.history_complete, false);
+    assert.deepEqual(place.notices_for_tests(), ["manual_review", "fill"]);
+    const resolved = place.run([], [fill, fill]);
+    assert.equal(resolved.state, "succeeded");
+    assert.equal(resolved.history_complete, true);
+    assert.equal(place.job(), "succeeded");
+    assert.deepEqual(f.db.prepare(`SELECT o.exchange_order_id oid,f.quantity FROM fills f JOIN orders o ON o.id=f.order_id`).all()
+      .map(row => ({ ...row })), [{ oid: "10", quantity: "1" }]);
+    assert.deepEqual(place.notices_for_tests(), ["manual_review", "fill"]);
+  });
+}
+
+test("Testnet GTC can book a fill from a saved order when the status query times out", async t => {
+  const f = await create_fixture_for_tests(t);
+  const at = f.sent_at + 20;
+  const typed = f.order_for_tests("filled", "0", at, { native: { ...ioc_limit, tif: "Gtc" } });
+  const untyped = f.order_for_tests("filled", "0", at, { native: { ...ioc_limit, tif: undefined } });
+  assert.equal(f.place.run([typed], null).state, "succeeded");
+  assert.equal(f.place.run([untyped], null).state, "succeeded");
+  const resolved = f.place.run([], [f.fill_for_tests(at, "1")]);
+  assert.equal(resolved.state, "succeeded");
+  assert.equal(resolved.history_complete, true);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 1);
+  assert.deepEqual(f.place.notices_for_tests(), ["fill"]);
+});
+
+for (const tif of ["Ioc", undefined]) {
+  test(`Testnet IOC rejects siblingFilledCanceled with ${tif ?? "missing TIF"} for a single order`, async t => {
+    const f = await create_fixture_for_tests(t);
+    const place = f.place_group_for_tests([ioc_parent]);
+    const at = f.sent_at + 20;
+    place.record_receipt_for_tests([build_report_for_tests(ioc_parent, "10", false)]);
+    const impossible = f.order_for_tests("siblingFilledCanceled", "1", at, { identity: ioc_parent, oid: 10, native: { ...ioc_limit, tif } });
+    assert.equal(place.run([impossible]).state, "conflict");
+    await f.restart_for_tests();
+    const valid = f.order_for_tests("filled", "0", at, { identity: ioc_parent, oid: 10, native: ioc_limit });
+    assert.equal(place.run([valid], [{ ...f.fill_for_tests(at, "1"), oid: 10 }]).state, "conflict");
+    assert.equal(f.db.prepare("SELECT count(*) n FROM orders").get()?.n, 0);
+    assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+    assert.deepEqual(place.notices_for_tests(), ["manual_review"]);
+  });
+}
+
 for (const reverse of [false, true]) {
   test(`Testnet OID ownership rejects ${reverse ? "parent" : "child"} evidence when the echoed owner query times out`, async t => {
     const { db, ...f } = await create_fixture_for_tests(t, { grouped: true });

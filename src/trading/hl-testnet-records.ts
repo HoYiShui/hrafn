@@ -9,7 +9,7 @@ export const testnet_fill_evidence_version = 1;
 export const testnet_scope = account_scope.unwrap().extend({ network: z.literal("testnet") });
 export const testnet_order_identity = z.object({ role: z.enum(["parent", "take_profit", "stop_loss"]), cloid,
   quantity: positive_decimal, price: positive_decimal, side: z.enum(["buy", "sell"]), reduce_only: z.boolean(),
-  trigger_price: positive_decimal.optional() });
+  trigger_price: positive_decimal.optional(), time_in_force: z.literal("Ioc").optional() });
 export type TestnetOrderIdentity = z.output<typeof testnet_order_identity>;
 export const protected_parent_anchor = z.object({ oid: native_id, cloid, updated_at: z.int().nonnegative(),
   status: z.enum(["filled", "cancelled"]) });
@@ -24,7 +24,8 @@ const request = z.object({ mode: z.literal("hyperliquid_testnet"), scope: testne
   expires_at_ms: z.int().positive(), notional_usdc: nonnegative_decimal, action_hash: z.string().regex(/^[0-9a-f]{64}$/u) });
 export const testnet_request = z.discriminatedUnion("operation_key", [
   request.extend({ operation_key: z.literal("place"), orders: z.array(testnet_order_identity).min(1).max(3)
-    .refine(orders => orders[0]?.role === "parent" && orders.every(order => (order.role === "parent") === !order.trigger_price)
+    .refine(orders => orders[0]?.role === "parent" && orders.every(order => (order.role === "parent") === !order.trigger_price
+      && (order.time_in_force === undefined || (orders.length === 1 && order.reduce_only)))
       && new Set(orders.map(order => order.role)).size === orders.length && new Set(orders.map(order => order.cloid)).size === orders.length) }),
   request.extend({ operation_key: z.literal("cancel"), target: testnet_cancel_target }),
 ]);

@@ -46,7 +46,7 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
   const margin_cancelled = new Set<number>();
   const child_types = new Map<string, string | null>();
   let lose_cancel_reply: "before_apply" | "after_apply" | undefined;
-  let lose_next_place_reply = false;
+  let lose_next_place_reply: "before_apply" | "after_apply" | undefined;
   let lost_place: { cloid: string; at: number } | undefined;
   let reject_lost_place = false;
   let reject_cancel = false;
@@ -163,14 +163,19 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
         }
         const { orders: [parent, ...protections] } = z.object({ orders: z.array(z.object({ c: z.string() })).min(1) }).parse(query.action);
         assert.ok(parent);
-        if (lose_next_place_reply) {
-          lose_next_place_reply = false;
+        if (lose_next_place_reply === "before_apply") {
+          lose_next_place_reply = undefined;
           lost_place = { cloid: parent.c, at: Date.now() };
           res.destroy();
           return;
         }
         cloid = parent.c;
         created_at = Date.now() - update_offset;
+        if (lose_next_place_reply === "after_apply") {
+          lose_next_place_reply = undefined;
+          res.destroy();
+          return;
+        }
         for (const [index, child] of protections.entries()) children.set(child.c, oid + index + 1);
         const statuses = [parent, ...protections].map((_, index) => ({ resting: { oid: oid + index } }));
         return respond({ status: "ok", response: { type: "order", data: { statuses } } });
@@ -230,7 +235,8 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
           }
           assert.equal(query.oid, cloid);
           await hold_status;
-          return respond(hide_parent ? { status: "unknownOid" } : status_response(reconciled_remaining, reconciled_offset));
+          return respond(hide_parent ? { status: "unknownOid" }
+            : status_response(reconciled_remaining, reconciled_offset, oid, reconciled_triggers.get(oid)));
         }
         default: assert.fail(`Unexpected query ${query.type}`);
       }
@@ -276,12 +282,16 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
   const post_order = (...intents: object[]) => post(path, { kind: "order",
     items: intents.map(intent => ({ account_ref, binding_ref, ...intent })) });
   const propose = async (...intents: object[]) => publication.parse(await post_order(...intents));
-  const approve = (proposal: z.output<typeof order_publication>, id?: string) => post(path, proposal.approve, id);
+  const approve = (proposal: z.output<typeof order_publication>, id?: string, item_refs = proposal.approve.args.item_refs) =>
+    post(path, { ...proposal.approve, args: { ...proposal.approve.args, item_refs } }, id);
   const read_view = async (proposal: z.output<typeof order_publication>) =>
     json_object.parse(await (await app.api(`${path}/views/${proposal.approve.args.view_ref}`)).json());
   const db = new DatabaseSync(app.db, { readOnly: true });
   t.after(() => db.close());
   const quantity = { kind: "absolute", quantity: "1", unit: "base" };
+  const reduce_intent_for_tests = (overrides: object = {}) => ({ action: "place", account_ref, binding_ref, system_version_ref, market: "BTC", side: "sell",
+    position_effect: "reduce", account_impact: "synthetic", protections: [], quantity,
+    method: { kind: "limit", price: "50", time_in_force: "GTC" }, ...overrides });
   const place = (protections: object[] = []) => propose({ action: "place", system_version_ref, market: "BTC", side: "buy",
     position_effect: "increase", account_impact: "synthetic", protections, quantity,
     method: { kind: "limit", price: "50", time_in_force: "GTC" } });
@@ -405,7 +415,7 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
     verified_fills_for_tests() { return db.prepare("SELECT exchange_fill_id,quantity,order_id FROM fills ORDER BY exchange_fill_id").all(); },
     include_children_for_tests() { include_children = true; },
     lose_cancel_reply_for_tests(when: typeof lose_cancel_reply = "after_apply") { lose_cancel_reply = when; },
-    lose_place_reply_for_tests() { lose_next_place_reply = true; },
+    lose_place_reply_for_tests(when: typeof lose_next_place_reply = "before_apply") { lose_next_place_reply = when; },
     reject_lost_place_for_tests() { reject_lost_place = true; },
     evidence_count_for_tests(source: string) { return db.prepare("SELECT count(*) n FROM context_records WHERE source=?").get(`hyperliquid:testnet:${source}`)?.n; },
     cancel_evidence_for_tests(ref: string, source = "cancel_preflight_status") {
@@ -416,8 +426,7 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
         FROM proposal_items p JOIN context_records r ON r.id=p.execution_json->>'$.observation_ref'
         WHERE p.id=? AND r.source=?`).get(ref, `hyperliquid:testnet:${source}`);
     },
-    reduce: () => propose({ action: "place", system_version_ref, market: "BTC", side: "sell", position_effect: "reduce",
-      account_impact: "synthetic", protections: [], quantity, method: { kind: "limit", price: "50", time_in_force: "GTC" } }),
+    reduce: () => propose(reduce_intent_for_tests()), reduce_intent_for_tests,
     delay_reads_for_tests(ms: number) { read_delay_ms = ms; },
     delayed_reads, get peak_reads() { return peak_reads; },
     observation_time, seal_time, start, stop, get preflights() { return preflights; },
@@ -646,6 +655,150 @@ test("Testnet settles a cancel when reconciliation advances a still-partial orde
   assert.equal(f.writes.length, 1);
   assert.equal(f.attempts().length, 1);
   assert.equal(f.nonce(), nonce);
+});
+
+const ioc_method = { kind: "limit", price: "50", time_in_force: "IOC" };
+const ioc_native = { orderType: "Limit", triggerCondition: "N/A", tif: "Ioc", reduceOnly: true };
+function short_position_for_tests() {
+  return { time: Date.now(), withdrawable: "0", assetPositions: [{ position: { coin: "BTC", szi: "-1.5" } }] };
+}
+
+const ioc_summary = z.object({ state: z.string(), history_complete: z.boolean(), orders: z.array(z.object({
+  status: z.string(), verified_fill_quantity: z.string().optional(),
+})) });
+
+function get_ioc_summary_for_tests(f: Awaited<ReturnType<typeof create_preflight_fixture_for_tests>>) {
+  const text = f.attempts()[0]?.execution_json;
+  return typeof text === "string" ? ioc_summary.parse(JSON.parse(text)) : undefined;
+}
+
+test("Testnet IOC recovers a lost reply by CLOID, dedupes fills and preserves per-item approval across restart", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { place_first: false, info: { clearinghouseState: short_position_for_tests() } });
+  const intent = f.reduce_intent_for_tests({ side: "buy", method: ioc_method });
+  const proposal = await f.propose(intent, intent);
+  const [ref, sibling] = proposal.approve.args.item_refs;
+  assert.ok(ref && sibling);
+  assert.match(proposal.text, /限价 50 IOC/u);
+  assert.deepEqual(f.writes, []);
+  f.lose_place_reply_for_tests("after_apply");
+  f.reveal_parent_fill_for_tests("1");
+  f.reconcile_trigger_for_tests(oid, { original: true, status: "filled", shape: { ...ioc_native, tif: undefined } });
+  const input_id = randomUUID();
+  const decision = await f.approve(proposal, input_id, [ref]);
+  assert.equal(decision.state, "approved");
+  await wait_for_for_tests(() => get_ioc_summary_for_tests(f)?.state === "unknown");
+  const request = JSON.parse(z.string().parse(f.attempts()[0]?.request_json));
+  assert.deepEqual(f.writes, [{ type: "order", grouping: "na", orders: [
+    { a: 0, b: true, p: "50", s: "1", r: true, t: { limit: { tif: "Ioc" } }, c: request.client_order_id },
+  ] }]);
+  assert.equal(request.orders[0].time_in_force, "Ioc");
+  assert.equal(request.notional_usdc, "51");
+  assert.equal(f.attempts()[0]?.status, "response_lost");
+  assert.equal(f.order(), undefined);
+  assert.deepEqual(f.verified_fills_for_tests(), []);
+  assert.equal(f.item(sibling)?.status, "proposed");
+  assert.equal(f.job(sibling), undefined);
+  const nonce = f.nonce();
+  await f.stop();
+  f.reconcile_trigger_for_tests(oid, { original: true, status: "filled", shape: ioc_native });
+  const restarted = await f.start();
+  await wait_for_for_tests(() => get_ioc_summary_for_tests(f)?.history_complete === true);
+  assert.deepEqual(get_ioc_summary_for_tests(f)?.orders, [{ status: "filled", verified_fill_quantity: "1" }]);
+  assert.equal(f.verified_fills_for_tests().length, 1);
+  assert.deepEqual(await f.approve(proposal, input_id, [ref]), decision);
+  assert.equal(f.attempts().length, 1);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.nonce(), nonce);
+  await f.stop(restarted);
+});
+
+for (const { variant, status, remaining, shape, fills, expected } of [
+  { variant: "partial execution", status: "canceled", remaining: "0.6", shape: {}, fills: "0.4", expected: "succeeded" },
+  { variant: "filled status without executions", status: "filled", remaining: "0", shape: {}, fills: undefined, expected: "succeeded" },
+  { variant: "zero execution", status: "iocCancelRejected", remaining: "1", shape: {}, fills: undefined, expected: "failed" },
+  { variant: "resting order", status: "open", remaining: "1", shape: {}, fills: undefined, expected: "conflict" },
+  { variant: "wrong TIF", status: "filled", remaining: "0", shape: { tif: "Gtc" }, fills: "1", expected: "conflict" },
+  { variant: "trigger shape", status: "filled", remaining: "0", shape: { triggerCondition: "Triggered" }, fills: "1", expected: "conflict" },
+  { variant: "wrong order type", status: "filled", remaining: "0", shape: { orderType: "Stop Limit" }, fills: "1", expected: "conflict" },
+  { variant: "attached child", status: "filled", remaining: "0", shape: { children: [{ oid: oid + 1 }] }, fills: "1", expected: "conflict" },
+  { variant: "wrong quantity", status: "filled", remaining: "0", shape: { origSz: "2" }, fills: "1", expected: "conflict" },
+  { variant: "wrong reduce-only", status: "filled", remaining: "0", shape: { reduceOnly: false }, fills: "1", expected: "conflict" },
+  { variant: "wrong CLOID", status: "filled", remaining: "0", shape: { cloid: `0x${"18".repeat(16)}` }, fills: "1", expected: "unknown" },
+  { variant: "conflicting OID", status: "filled", remaining: "0", shape: { oid: oid + 3 }, fills: "1", expected: "conflict" },
+] as const) {
+  test(`Testnet IOC independently reconciles ${variant}`, { timeout: 15_000 }, async t => {
+    const f = await create_preflight_fixture_for_tests(t, { place_first: false, info: { clearinghouseState: short_position_for_tests() } });
+    const proposal = await f.propose(f.reduce_intent_for_tests({ side: "buy", method: ioc_method }));
+    if (fills) f.reveal_parent_fill_for_tests(fills);
+    f.reconcile_trigger_for_tests(oid, { original: true, status, remaining, shape: { ...ioc_native, ...shape } });
+    if (variant === "conflicting OID") f.hold_status_for_tests();
+    assert.equal((await f.approve(proposal)).state, "approved");
+    if (variant === "conflicting OID") {
+      await wait_for_for_tests(() => f.attempts()[0]?.receipt_source === "hyperliquid:testnet:submission");
+      f.release_status_for_tests();
+    }
+    await wait_for_for_tests(() => get_ioc_summary_for_tests(f)?.state === expected);
+    const summary = get_ioc_summary_for_tests(f);
+    assert.equal(summary?.history_complete, expected === "failed");
+    if (expected === "succeeded" || expected === "failed") {
+      const order_status = status === "canceled" ? "cancelled" : status === "filled" ? "filled" : "rejected";
+      assert.deepEqual(summary?.orders, [{ status: order_status, verified_fill_quantity: fills ?? "0" }]);
+    } else {
+      assert.equal(f.order(), undefined);
+      assert.equal(f.attempts()[0]?.status, "response_lost");
+    }
+    assert.deepEqual(f.verified_fills_for_tests().map(fill => fill.quantity), expected === "succeeded" && fills ? [fills] : []);
+    assert.equal(f.writes.length, 1);
+  });
+}
+
+test("Testnet IOC keeps the grant and reduction risk checks before allocating a nonce", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { place_first: false, max_total_usdc: "50",
+    info: { clearinghouseState: short_position_for_tests(), openOrders: [{ coin: "BTC" }] } });
+  const intent = f.reduce_intent_for_tests({ side: "buy", method: ioc_method });
+  for (const unsupported of [{ ...intent, position_effect: "increase" }, { ...intent, protections: group },
+    { ...intent, method: { ...ioc_method, time_in_force: "FOK" } }]) {
+    assert.equal((await f.post_order(unsupported)).reason, "invalid_order_basis");
+  }
+  const proposal = await f.propose(intent);
+  const [ref] = proposal.approve.args.item_refs;
+  assert.ok(ref);
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.did_delay(ref));
+  const valid = { position: "-1.5", open_orders: 0, ask: "50" };
+  for (const overrides of [{ position: "1.5" }, { position: "-0.5" }, { open_orders: 1 }, { ask: "51" }, { account_at: 0 }]) {
+    assert.equal(f.register_place_for_tests(ref, facts => Object.assign(facts, valid, { bid: "49" }, overrides)), undefined);
+  }
+  assert.equal(f.register_place_for_tests(ref, facts => Object.assign(facts, valid, { bid: "49" }))?.kind, "dispatch");
+  assert.equal(f.get_next_for_tests(Date.now() + 120_000), undefined);
+  assert.deepEqual(f.attempts(), []);
+  assert.deepEqual(f.writes, []);
+  assert.equal(f.nonce(), undefined);
+});
+
+test("Testnet IOC replacement needs its own approval and the superseded GTC approval cannot send", { timeout: 15_000 }, async t => {
+  const info = { clearinghouseState: short_position_for_tests(), openOrders: [{ coin: "BTC" }] };
+  const f = await create_preflight_fixture_for_tests(t, { place_first: false, info });
+  const original = await f.propose(f.reduce_intent_for_tests({ side: "buy" }));
+  const [old_ref] = original.approve.args.item_refs;
+  assert.ok(old_ref);
+  const input_id = randomUUID();
+  const decision = await f.approve(original, input_id);
+  assert.equal(decision.state, "approved");
+  await wait_for_for_tests(() => f.did_delay(old_ref));
+  const replacement = publication.parse(await f.revise(original, [], [{ old_item_refs: [old_ref],
+    new_items: [f.reduce_intent_for_tests({ side: "buy", method: ioc_method })], kind: "replace" }]));
+  const [new_ref] = replacement.approve.args.item_refs;
+  assert.ok(new_ref && new_ref !== old_ref);
+  info.openOrders = [];
+  assert.deepEqual(await f.approve(original, input_id), decision);
+  assert.equal(f.job(old_ref)?.status, "cancelled");
+  assert.equal(f.job(new_ref), undefined);
+  assert.deepEqual(f.writes, []);
+  f.reconcile_trigger_for_tests(oid, { original: true, status: "iocCancelRejected", remaining: "1", shape: ioc_native });
+  assert.equal((await f.approve(replacement)).state, "approved");
+  await wait_for_for_tests(() => f.writes.length === 1);
+  assert.equal(f.attempts().length, 1);
 });
 
 test("Testnet keeps an approved 0.1 cancel from sending after reconciliation records 0.3 on a rolled-back clock", { timeout: 15_000 }, async t => {

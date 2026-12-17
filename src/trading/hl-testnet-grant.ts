@@ -43,12 +43,17 @@ export function build_testnet_protections(intent: Place, quantity: string, refer
   return result;
 }
 
+export function get_testnet_limit_tif({ method, position_effect, protections }: Place) {
+  if (method.kind === "limit" && (method.time_in_force === "GTC"
+    || (method.time_in_force === "IOC" && position_effect === "reduce" && protections.length === 0))) return method.time_in_force;
+}
+
 export function is_testnet_intent_allowed(intent: OrderIntentFields, grant: TestnetGrant) {
   if (intent.account_ref !== grant.account_ref) return false;
   if (intent.action === "cancel") return grant.allow_cancel;
   const { quantity, method } = intent;
   return intent.market === grant.market && quantity.kind === "absolute" && quantity.unit === "base"
-    && method.kind === "limit" && method.time_in_force === "GTC"
+    && method.kind === "limit" && get_testnet_limit_tif(intent) !== undefined
     && positive_decimal.safeParse(quantity.quantity).success && positive_decimal.safeParse(method.price).success
     && new TestnetDecimal(quantity.quantity).times(method.price).lte(grant.max_order_usdc)
     && (!intent.protections.length || (grant.allow_protection === true && !!build_testnet_protections(intent, quantity.quantity, method.price)));
