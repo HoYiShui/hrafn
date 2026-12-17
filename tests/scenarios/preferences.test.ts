@@ -259,8 +259,13 @@ test("legacy receipts survive upgrade and an audit failure rolls back the entire
   const fingerprint = createHash("sha256").update(JSON.stringify(["global", 0, "set", "language", "fr-FR"])).digest("hex");
   using db = new DatabaseSync(f.db, { timeout: 2000 });
   db.exec(`${schema}
+    DROP VIEW model_config_history; DROP TABLE model_config_updates;
     DROP TABLE run_model_bindings; DROP TABLE model_config_changes; DROP TABLE preference_changes;
     INSERT INTO preferences (scope_key,version,language) VALUES ('global',1,'fr-FR');`);
+  // Match the #62 catalog before starting Core so fixture drift fails here.
+  const catalog = db.prepare("SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name").all();
+  assert.equal(createHash("sha256").update(JSON.stringify(catalog)).digest("hex"),
+    "fbc0c0edd91bc50ed86722bec7b2b7a77d01adde404576f415c2e12a8c7f2eab");
   db.prepare("INSERT INTO preference_requests VALUES ('legacy',?,1)").run(fingerprint);
   const core = await f.start(env);
   const read = () => get_config_status_for_tests(f.port, management);
