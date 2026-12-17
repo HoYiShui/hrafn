@@ -379,9 +379,9 @@ function create_assembled_project_for_tests(
 ): string {
   const project = create_bootstrap_directory_for_tests(t);
   const bootstrap = join(project, "src/bootstrap");
-  for (const adapter of ["exchanges/simulator", "http", "telegram"]) {
-    cpSync(fileURLToPath(new URL(`../../src/adapters/${adapter}/protocol.ts`, import.meta.url)),
-      join(project, `src/adapters/${adapter}/protocol.ts`));
+  for (const adapter of ["exchanges/simulator/protocol", "http/protocol", "telegram/protocol", "llm/model-credentials"]) {
+    const file = `src/adapters/${adapter}.ts`;
+    cpSync(fileURLToPath(new URL(`../../${file}`, import.meta.url)), join(project, file));
   }
   for (const contract of ["ingress-authority", "hl-testnet", "strict-json"]) {
     cpSync(fileURLToPath(new URL(`../../src/contracts/${contract}.ts`, import.meta.url)),

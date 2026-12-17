@@ -32,26 +32,25 @@ export function identify_schema(db: DatabaseSync, schema_sql?: string) {
   const expected = reference.prepare(catalog_query).all();
   const current_catalog = JSON.stringify(expected);
   if (catalog === current_catalog) return { kind: "current" } as const;
-  const without_preferences = expected.filter(({ tbl_name }) => tbl_name !== "preferences" && tbl_name !== "preference_requests");
-  const preferences_sql = expected.filter(row => !without_preferences.includes(row))
-    .flatMap(({ sql }) => typeof sql === "string" ? [sql] : []).join(";\n");
-  if (preferences_sql && catalog === JSON.stringify(without_preferences)) {
-    return { kind: "upgradeable", sql: preferences_sql } as const;
+  // Recognize only the exact catalog from each earlier release. An older
+  // preference receipt cannot identify its scope or field, so add no rows.
+  let preceding = expected;
+  const upgrade_sql: string[] = [];
+  for (const tables of [["preference_changes"], ["preferences", "preference_requests"], ["market_watch_state"]]) {
+    const added = preceding.filter(({ tbl_name }) => tables.some(table => table === tbl_name));
+    if (!added.length) continue;
+    preceding = preceding.filter(row => !added.includes(row));
+    upgrade_sql.unshift(...added.flatMap(({ sql }) => typeof sql === "string" ? [sql] : []));
+    if (catalog === JSON.stringify(preceding)) {
+      return { kind: "upgradeable", sql: upgrade_sql.join(";\n") } as const;
+    }
   }
-  const without_sampling = without_preferences.filter(({ tbl_name }) => tbl_name !== "market_watch_state");
-  const sampling_sql = without_preferences.filter(({ tbl_name }) => tbl_name === "market_watch_state")
-    .flatMap(({ sql }) => typeof sql === "string" ? [sql] : []).join(";\n");
-  if (sampling_sql) {
-    const preceding_catalog = JSON.stringify(without_sampling);
-    const upgrade_sql = [sampling_sql, preferences_sql].filter(Boolean).join(";\n");
-    if (catalog === preceding_catalog) return { kind: "upgradeable", sql: upgrade_sql } as const;
-    if (createHash("sha256").update(catalog).digest("hex") === pre_market_v1_catalog) {
-      const trigger = without_sampling.find(({ type, name }) => type === "trigger" && name === general_trigger);
-      if (typeof trigger?.sql === "string") {
-        const upgraded = objects.map(row => row.type === "trigger" && row.name === general_trigger ? trigger : row);
-        if (JSON.stringify(upgraded) === preceding_catalog) {
-          return { kind: "upgradeable", sql: `DROP TRIGGER ${general_trigger};\n${trigger.sql};\n${upgrade_sql}` } as const;
-        }
+  if (upgrade_sql.length && createHash("sha256").update(catalog).digest("hex") === pre_market_v1_catalog) {
+    const trigger = preceding.find(({ type, name }) => type === "trigger" && name === general_trigger);
+    if (typeof trigger?.sql === "string") {
+      const upgraded = objects.map(row => row.type === "trigger" && row.name === general_trigger ? trigger : row);
+      if (JSON.stringify(upgraded) === JSON.stringify(preceding)) {
+        return { kind: "upgradeable", sql: [`DROP TRIGGER ${general_trigger}`, trigger.sql, ...upgrade_sql].join(";\n") } as const;
       }
     }
   }

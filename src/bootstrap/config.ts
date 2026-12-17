@@ -4,17 +4,13 @@ import {
   simulator_fault, simulator_fill_quantities, simulator_port, simulator_token,
 } from "../adapters/exchanges/simulator/protocol.js";
 import { api_port, api_token, loopback } from "../adapters/http/protocol.js";
+import { agent_secret_directory, messages_base_url, model_credential_ref } from "../adapters/llm/model-credentials.js";
 import { telegram_bot_token, telegram_chat_id, telegram_topic_id, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { testnet_grant_config, testnet_read_config } from "../contracts/hl-testnet.js";
 import type { ParseError, Result } from "../contracts/protocols.js";
 import type { Role } from "./options.js";
 
 const nonblank = z.string().refine((value) => value.trim().length > 0);
-const http_url = z.url({ protocol: /^https?$/ }).refine(value => {
-  const url = new URL(value);
-  return !url.username && !url.password && !url.search && !url.hash
-    && (url.protocol === "https:" || url.hostname === loopback);
-});
 const database_path = nonblank.refine(path => isAbsolute(path) && !path.includes("\0")).optional();
 const simulator_env_port = z.string().regex(/^\d+$/).transform(Number).pipe(simulator_port);
 const simulator_send_fields = {
@@ -143,12 +139,19 @@ const schemas = {
   }),
   agent: z.object({
     kind: z.literal("agent"),
-    ANTHROPIC_API_KEY: nonblank,
-    ANTHROPIC_BASE_URL: http_url.optional(),
+    ANTHROPIC_API_KEY: nonblank.optional(),
+    ANTHROPIC_BASE_URL: messages_base_url.optional(),
+    HRAFN_MODEL_CREDENTIAL_REF: model_credential_ref.optional(),
+    HRAFN_AGENT_SECRET_DIR: agent_secret_directory.optional(),
     ANTHROPIC_MAX_TOKENS: z.string().regex(/^[0-9]+$/).transform(Number).pipe(z.int().positive()).optional(),
     LLM_MODEL: nonblank,
     LLM_TIMEOUT_MS: z.string().regex(/^[0-9]+$/).transform(Number).pipe(z.int().positive().max(300000)).optional(),
     ...shared_config,
+  }).superRefine((config, ctx) => {
+    require_config_group(config, ["HRAFN_MODEL_CREDENTIAL_REF", "HRAFN_AGENT_SECRET_DIR"], ctx);
+    if (config.HRAFN_MODEL_CREDENTIAL_REF && (config.ANTHROPIC_API_KEY || config.ANTHROPIC_BASE_URL)) {
+      ctx.addIssue({ code: "custom", path: ["HRAFN_MODEL_CREDENTIAL_REF"], message: "mixed model credential sources" });
+    }
   }),
   reconciler: z.object({
     kind: z.literal("reconciler"),
@@ -221,6 +224,14 @@ export function build_role_env(role: Role, source: Readonly<NodeJS.ProcessEnv>):
 
 export function parse_role_config(role: Role, source: Readonly<NodeJS.ProcessEnv>): Result<RoleConfig, ParseError> {
   const env = role === "reconciler" ? build_role_env(role, source) : select_config(source, schemas[role].shape);
+  if (role === "agent") {
+    if (env.HRAFN_MODEL_CREDENTIAL_REF === undefined && env.ANTHROPIC_API_KEY === undefined) {
+      return { kind: "error", error: { path: ["ANTHROPIC_API_KEY"], reason: "missing configuration" } };
+    }
+    if (env.HRAFN_MODEL_CREDENTIAL_REF !== undefined && source.ANTHROPIC_AUTH_TOKEN) {
+      return { kind: "error", error: { path: ["HRAFN_MODEL_CREDENTIAL_REF"], reason: "invalid configuration" } };
+    }
+  }
   const parsed = schemas[role].safeParse({ ...env, kind: role });
   if (parsed.success) {
     const config = parsed.data;

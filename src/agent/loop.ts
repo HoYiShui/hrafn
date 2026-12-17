@@ -281,8 +281,8 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
     fail_run(db, claim, "access_denied");
     return { kind: "blocked" };
   }
-  const preferences = plan.provider === "anthropic"
-    ? (prior ? get_model_preferences_from_run(db, run) : get_model_preferences(db, claim.scope)) : undefined;
+  const first_preferences = plan.provider === "anthropic" && !prior ? get_model_preferences(db, claim.scope) : undefined;
+  const preferences = plan.provider === "anthropic" && prior ? get_model_preferences_from_run(db, run) : first_preferences?.preferences;
   const session_request = !("request_json" in plan) && claim.scope.kind === "session"
     ? build_session_request(db, claim, plan.model, identifier.parse(input.active_input_ref), input.visible_input_refs,
       plan.max_tokens, preferences)
@@ -292,7 +292,11 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
       prior && get_tool_batch(db, claim, prior), plan.max_tokens, preferences) };
   const step = start_step(db, run, "model", now);
   const call = model_call_ref.parse(randomUUID());
-  if (!prior && preferences) append_checkpoint(db, run, step, preferences, now);
+  if (first_preferences) {
+    const { preferences, applied_version } = first_preferences;
+    if (preferences.language !== "auto" || preferences.timezone !== null) append_checkpoint(db, run, step, preferences, now);
+    append_checkpoint(db, run, step, { version: 1, kind: "preference_adoption", applied_version }, now);
+  }
   const replayed_model_call_refs = session_request?.watch_replay_refs;
   if (replayed_model_call_refs) {
     append_checkpoint(db, run, step, { version: 1, kind: "watch_request", model_call_ref: call, replayed_model_call_refs,

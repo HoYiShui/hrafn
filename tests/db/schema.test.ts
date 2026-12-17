@@ -40,11 +40,11 @@ function create_background_step_for_tests(db: DatabaseSync, job: string): void {
     VALUES (?, ?, 0, 'context', 'running', '{}', 1, 0)`).run(`step-${job}`, job);
 }
 
-test("bootstrap creates exactly 33 STRICT tables without REAL columns and enables connection guards", (t) => {
+test("bootstrap creates exactly 34 STRICT tables without REAL columns and enables connection guards", (t) => {
   const db = create_database_for_tests(t);
   const tables = db.prepare(`SELECT name, strict FROM pragma_table_list
     WHERE schema = 'main' AND type = 'table' AND name NOT LIKE 'sqlite_%'`).all();
-  assert.equal(tables.length, 33);
+  assert.equal(tables.length, 34);
   const persistence = readFileSync(new URL("../../docs/PERSISTENCE.md", import.meta.url), "utf8");
   const documentedTables = [...persistence.matchAll(/^\| ([a-z_]+) \|/gm)].map((match) => match[1]);
   assert.deepEqual(tables.map((table) => table.name).sort(), documentedTables.sort());
@@ -66,6 +66,36 @@ test("bootstrap creates exactly 33 STRICT tables without REAL columns and enable
   assert.equal(db.prepare("PRAGMA foreign_keys").get()?.foreign_keys, 1);
   assert.equal(db.prepare("PRAGMA recursive_triggers").get()?.recursive_triggers, 1);
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+});
+
+test("preferences preserve scope, versions and immutable request receipts", (t) => {
+  const db = create_database_for_tests(t);
+  create_session_for_tests(db);
+  const insert = db.prepare("INSERT INTO preferences VALUES (?, ?, ?, ?, ?)");
+  insert.run("global", null, 1, "fr-FR", null);
+  insert.run("session", "session", 1, null, "Europe/Paris");
+  assert.throws(() => insert.run("other", "session", 1, null, null), /CHECK constraint failed/);
+  assert.throws(() => insert.run("unknown", "unknown", 1, null, null), /FOREIGN KEY constraint failed/);
+  assert.throws(() => db.exec("UPDATE preferences SET version=0"), /CHECK constraint failed/);
+  assert.throws(() => db.exec("DELETE FROM preferences"), /preserve preference version/);
+
+  const receipt = db.prepare("INSERT INTO preference_requests VALUES (?, ?, ?)");
+  receipt.run("request", "a".repeat(64), 1);
+  assert.throws(() => receipt.run("request", "b".repeat(64), 1), /UNIQUE constraint failed/);
+  assert.throws(() => receipt.run("invalid", "short", 1), /CHECK constraint failed/);
+  assert.throws(() => db.exec("UPDATE preference_requests SET version=2"), /immutable preference request/);
+  assert.throws(() => db.exec("DELETE FROM preference_requests"), /preserve preference request/);
+
+  const history = db.prepare("INSERT INTO preference_changes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  assert.throws(() => history.run("global", 1, 0, "missing", "set", "language", null, "fr-FR", null, 0), /does not match write/);
+  assert.throws(() => history.run("global", 1, 0, "request", "set", "language", null, "de", null, 0), /does not match write/);
+  assert.throws(() => history.run("global", 1, 0, "request", "clear", "language", null, "fr-FR", null, 0), /CHECK constraint failed/);
+  assert.throws(() => history.run("global", 1, 0, "request", "set", "model", null, "fr-FR", null, 0), /CHECK constraint failed/);
+  history.run("global", 1, 0, "request", "set", "language", null, "fr-FR", null, 0);
+  assert.throws(() => history.run("session", 1, 0, "request", "set", "timezone", null, null, "Europe/Paris", 0), /UNIQUE constraint failed/);
+  assert.throws(() => db.exec("UPDATE preference_changes SET changed_at=1"), /immutable preference change/);
+  assert.throws(() => db.exec("DELETE FROM preference_changes"), /preserve preference change/);
+  assert.throws(() => db.exec("INSERT OR REPLACE INTO preference_changes SELECT * FROM preference_changes"), /preserve preference change/);
 });
 
 test("all six proposal item kinds persist, while legacy account_binding is rejected", (t) => {
