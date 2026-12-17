@@ -8,9 +8,11 @@ import { test, type TestContext } from "node:test";
 import { computeAddress } from "ethers";
 import { z } from "zod";
 import { native_order_status, parse_exchange_observation } from "../../src/adapters/exchanges/hyperliquid/observations.js";
-import { testnet_freshness_ms } from "../../src/adapters/exchanges/hyperliquid/testnet-info.js";
+import { testnet_freshness_ms, testnet_origin } from "../../src/adapters/exchanges/hyperliquid/testnet-info.js";
+import { reconcile_due_testnet_attempt } from "../../src/bootstrap/testnet-reconciliation.js";
 import type { TestnetGrant } from "../../src/contracts/hl-testnet.js";
 import { order_intent, order_publication } from "../../src/contracts/order-proposals.js";
+import { connect_database } from "../../src/store/db-client.js";
 import { testnet_execution_operations } from "../../src/trading/hl-testnet-execution.js";
 import { enqueue_testnet_notice_if_current } from "../../src/trading/hl-testnet-notices.js";
 import { testnet_reconciliation_operations } from "../../src/trading/hl-testnet-reconciliation.js";
@@ -365,6 +367,25 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
     pending_fill_count_for_tests() {
       return db.prepare(`SELECT json_array_length(error_json,'$.pending_fills') n FROM jobs WHERE attempt_id=?`)
         .get(z.uuid().parse(attempts()[0]?.id))?.n;
+    },
+    async reconcile_placement_for_tests() {
+      const worker = await connect_database<typeof testnet_reconciliation_operations>(
+        new URL("../../src/bootstrap/reconcile-worker.ts", import.meta.url), app.db, {});
+      const local_fetch = globalThis.fetch;
+      const mock = t.mock.method(globalThis, "fetch", (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        assert.equal(input, `${testnet_origin}/info`);
+        return local_fetch(`http://127.0.0.1:${address.port}/info`, init);
+      });
+      try {
+        using isolated = new DatabaseSync(app.db);
+        isolated.prepare(`UPDATE jobs SET available_at=? WHERE attempt_id=? AND kind='reconcile_order' AND status='queued'`)
+          .run(Date.now(), z.uuid().parse(attempts()[0]?.id));
+        const access = { account_ref, account_address, read_revision: grant.read_revision };
+        assert.equal(await reconcile_due_testnet_attempt(worker, access, AbortSignal.timeout(2000)), true);
+      } finally {
+        mock.mock.restore();
+        await worker.close();
+      }
     },
     fill_child_on_cancel_for_tests(target_oid: number, wrong_price = false) {
       fill_on_cancel = target_oid;
@@ -1642,6 +1663,198 @@ test("Testnet preserves a genuine protected cancel conflict on a converted child
   assert.deepEqual(f.writes.slice(1), [{ type: "cancel", cancels: [{ a: 0, o: child_oid }] }]);
   await f.stop(restarted);
 });
+
+test("Testnet approves only the zero-fill protected parent and reconciles its children independently", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { first_protections: group });
+  assert.equal(f.order()?.status, "open");
+  assert.equal(f.order()?.filled_quantity, "0");
+  assert.equal((await f.propose_with_other_binding()).reason, "invalid_order_basis");
+  const proposal = await f.cancel();
+  const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
+  assert.match(proposal.text, /撤销零成交父单.*外部订单 71/u);
+  assert.match(proposal.text, /累计成交 0/u);
+  assert.match(proposal.text, /余量 1/u);
+  assert.match(proposal.text, /附属 TP\/SL 的状态须独立查询/u);
+  const nonce = f.nonce();
+  f.restore_legacy_view_for_tests(proposal, "fill");
+  assert.equal((await f.approve(proposal)).reason, "binding_or_basis_changed");
+  const fresh = await f.cancel();
+  assert.notEqual((await f.approve(fresh, undefined, [ref])).state, "approved");
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.nonce(), nonce);
+
+  assert.equal((await f.approve(fresh)).state, "approved");
+  await wait_for_for_tests(() => f.attempts()[1]?.status === "succeeded" && f.order()?.status === "cancelled");
+  const request = testnet_request.parse(JSON.parse(z.string().parse(f.attempts()[1]?.request_json)));
+  assert.equal(request.operation_key, "cancel");
+  if (request.operation_key !== "cancel") assert.fail();
+  assert.equal(request.target.oid, String(oid));
+  assert.equal(request.target.filled_quantity, "0");
+  assert.equal(request.target.protection?.attempt_ref, f.attempts()[0]?.id);
+  assert.deepEqual(f.writes.slice(1), [{ type: "cancel", cancels: [{ a: 0, o: oid }] }]);
+  assert.equal(f.order(oid + 1), undefined);
+  assert.equal(f.order(oid + 2), undefined);
+  assert.match(String(f.attempts()[0]?.execution_json), /"history_complete":false/u);
+
+  f.observe_active_children_for_tests();
+  f.cancel_child_for_tests(oid + 1);
+  await wait_for_for_tests(() => f.order(oid + 1)?.status === "cancelled" && f.order(oid + 2)?.status === "open");
+  assert.deepEqual(f.verified_fills_for_tests(), []);
+  assert.deepEqual(f.notices(), []);
+  assert.equal((await f.post_order(f.cancel_intent(oid + 2))).reason, "invalid_order_basis");
+  assert.equal(f.writes.length, 2);
+});
+
+for (const event of ["partial", "filled", "child_trigger"] as const) {
+  test(`Testnet invalidates a zero-fill protected parent approval on ${event} before dispatch`, { timeout: 15_000 }, async t => {
+    const f = await create_preflight_fixture_for_tests(t, { first_protections: group });
+    const proposal = await f.cancel();
+    const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
+    const nonce = f.nonce();
+    const id = randomUUID();
+    if (event === "child_trigger") f.set_cancel_unknown();
+    else f.hold_cancel_for_tests();
+    const decision = await f.approve(proposal, id);
+    assert.equal(decision.state, "approved");
+    await wait_for_for_tests(() => f.preflights > 0);
+    if (event === "partial") f.set_cancel_remaining("0.6", 1);
+    if (event === "filled") f.end_parent_for_tests("filled");
+    if (event === "child_trigger") {
+      await wait_for_for_tests(() => f.did_delay(ref));
+      f.observe_active_children_for_tests();
+      f.reconcile_trigger_for_tests(oid + 1, { original: true, time_offset: 1 });
+      await wait_for_for_tests(() => f.order(oid + 1)?.status === "unknown");
+      f.set_cancel_unknown(false);
+    }
+    f.release_cancel_for_tests();
+    await wait_for_for_tests(() => f.item(ref)?.status === "failed");
+    const execution = json_object.parse(JSON.parse(z.string().parse(f.item(ref)?.execution_json)));
+    assert.equal(execution.reason, event === "filled" ? "target_already_terminal" : "cancel_basis_changed");
+    assert.equal(execution.requires_confirmation, event === "filled" ? undefined : true);
+    assert.equal(f.job(ref)?.status, "cancelled");
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.attempts().length, 1);
+    assert.equal(f.nonce(), nonce);
+    assert.deepEqual(await f.approve(proposal, id), decision);
+    if (event === "partial") {
+      f.set_reconciled_remaining("0.6", 1);
+      await wait_for_for_tests(() => f.order()?.filled_quantity === "0.4");
+      const fresh = await f.cancel();
+      assert.match(fresh.text, /撤销部分成交父单余量.*累计成交 0\.4/u);
+      assert.equal(f.writes.length, 1);
+    } else {
+      assert.equal((await f.post_order(f.cancel_intent())).reason, "invalid_order_basis");
+    }
+  });
+}
+
+test("Testnet blocks a zero-fill protected parent cancel while a child fill is pending", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { first_protections: group });
+  const child_oid = oid + 2;
+  f.observe_active_children_for_tests();
+  await wait_for_for_tests(() => f.order(child_oid)?.status === "open");
+  const child = f.order(child_oid);
+  assert.equal(child?.filled_quantity, "0");
+  assert.equal(child?.parent_order_id, f.order()?.id);
+  assert.equal(f.order()?.status, "open");
+  assert.equal(f.order()?.filled_quantity, "0");
+
+  const proposal = await f.cancel();
+  const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
+  const nonce = f.nonce();
+  f.hold_cancel_for_tests();
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.preflights === 1);
+  f.reveal_pending_child_fill_for_tests(child_oid);
+  await f.reconcile_placement_for_tests();
+  await wait_for_for_tests(() => f.pending_fill_count_for_tests() === 1);
+  assert.deepEqual(f.order(child_oid), child);
+  assert.deepEqual(f.verified_fills_for_tests(), []);
+  assert.equal(f.preflight_replies, 0);
+
+  const publication = await f.post_order(f.cancel_intent());
+  f.release_cancel_for_tests();
+  await wait_for_for_tests(() => f.preflight_replies === 1
+    && (f.did_delay(ref) || f.job(ref)?.status === "cancelled" || f.writes.length > 1));
+  assert.deepEqual({ display_reason: publication.reason, writes: f.writes.slice(1), attempts: f.attempts().length, nonce: f.nonce() },
+    { display_reason: "invalid_order_basis", writes: [], attempts: 1, nonce });
+  assert.equal(f.pending_fill_count_for_tests(), 1);
+  assert.deepEqual(f.verified_fills_for_tests(), []);
+  assert.deepEqual(f.order(child_oid), child);
+  assert.equal(f.order()?.status, "open");
+  assert.equal(f.order()?.filled_quantity, "0");
+  assert.deepEqual(f.review_reasons_for_tests(), []);
+  assert.doesNotMatch(String(f.item(ref)?.execution_json), /target_already_triggered/u);
+});
+
+test("Testnet allows a zero-fill protected parent cancel with a pending fill outside its group", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { first_protections: group });
+  const proposal = await f.cancel();
+  f.hold_cancel_for_tests();
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.preflights === 1);
+  f.reveal_pending_child_fill_for_tests(oid + 99);
+  await f.reconcile_placement_for_tests();
+  assert.equal(f.pending_fill_count_for_tests(), 1);
+  assert.equal((await f.cancel()).actionable_item_refs.length, 1);
+  f.release_cancel_for_tests();
+  await wait_for_for_tests(() => f.writes.length === 2);
+  assert.deepEqual(f.writes.slice(1), [{ type: "cancel", cancels: [{ a: 0, o: oid }] }]);
+  assert.deepEqual(f.verified_fills_for_tests(), []);
+});
+
+test("Testnet only reads after losing a zero-fill protected parent cancel reply across restart", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { first_protections: group });
+  const proposal = await f.cancel();
+  const id = randomUUID();
+  f.lose_cancel_reply_for_tests();
+  const decision = await f.approve(proposal, id);
+  assert.equal(decision.state, "approved");
+  await wait_for_for_tests(() => f.attempts()[1]?.status === "response_lost" && f.order()?.status === "cancelled");
+  const nonce = f.nonce();
+  const attempt = f.attempts()[1];
+  assert.ok(attempt);
+  await f.stop();
+  const restarted = await f.start();
+  await wait_for_for_tests(() => Number(f.attempts()[1]?.revision) > Number(attempt.revision));
+  assert.deepEqual(await f.approve(proposal, id), decision);
+  assert.equal((await f.post_order(f.cancel_intent())).reason, "invalid_order_basis");
+  assert.equal(f.attempts()[1]?.id, attempt.id);
+  assert.equal(f.attempts()[1]?.status, "response_lost");
+  assert.equal(f.attempts().length, 2);
+  assert.equal(f.nonce(), nonce);
+  assert.deepEqual(f.writes.slice(1), [{ type: "cancel", cancels: [{ a: 0, o: oid }] }]);
+  await f.stop(restarted);
+});
+
+for (const revoke of ["approval", "read"] as const) {
+  test(`Testnet does not dispatch a zero-fill protected parent cancel after ${revoke} revocation`, { timeout: 15_000 }, async t => {
+    const f = await create_preflight_fixture_for_tests(t, { first_protections: group });
+    const proposal = await f.cancel();
+    const [ref] = z.tuple([z.uuid()]).parse(proposal.approve.args.item_refs);
+    const nonce = f.nonce();
+    f.hold_cancel_for_tests();
+    assert.equal((await f.approve(proposal)).state, "approved");
+    await wait_for_for_tests(() => f.preflights > 0);
+    if (revoke === "approval") assert.equal((await f.reject_for_tests(proposal)).state, "rejected");
+    else assert.equal((await f.revoke_read_for_tests()).revision, 2);
+    f.set_cancel_remaining("0.6", 1);
+    f.release_cancel_for_tests();
+    if (revoke === "approval") {
+      await wait_for_for_tests(() => f.evidence_count_for_tests("cancel_preflight_status") === 1);
+      assert.equal(f.item(ref)?.status, "rejected");
+      assert.equal(f.job(ref)?.status, "cancelled");
+    } else {
+      await wait_for_for_tests(() => f.did_delay(ref));
+      assert.equal(f.evidence_count_for_tests("cancel_preflight_status"), 0);
+      assert.equal(f.get_next_for_tests(Date.now() + 3000), undefined);
+    }
+    await f.stop();
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.attempts().length, 1);
+    assert.equal(f.nonce(), nonce);
+  });
+}
 
 test("Testnet separately approves and sends only the partial protected parent remainder", { timeout: 15_000 }, async t => {
   const f = await create_preflight_fixture_for_tests(t, { first_protections: group, initial_remaining: "0.6" });

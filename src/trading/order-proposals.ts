@@ -210,9 +210,13 @@ function render_order(item: DisplayItem, ordinal: number, telegram: boolean, gra
     const order = typeof cancellation === "object" && cancellation
       ? `${render_cancellation_basis(cancellation)} · 外部订单 ${cancellation.exchange_order_id}` : cancellation;
     const protection = typeof cancellation === "object" ? cancellation?.protection : undefined;
-    const label = protection?.identity.role === "parent" ? "撤销部分成交父单余量" : protection ? "撤销单个保护子单" : "撤销";
+    let label = "撤销";
+    if (cancellation && typeof cancellation === "object" && protection) {
+      if (protection.identity.role !== "parent") label = "撤销单个保护子单";
+      else label = cancellation.filled_quantity === "0" ? "撤销零成交父单" : "撤销部分成交父单余量";
+    }
     const target = cancellation && typeof cancellation === "object" && protection
-      ? `\n${protection.identity.role === "parent" ? "父单" : protection.identity.role === "take_profit" ? "止盈" : "止损"} · ${protection.identity.side === "buy" ? "买入" : "卖出"} · cloid ${protection.identity.cloid} · 余量 ${new TestnetDecimal(protection.identity.quantity).minus(cancellation.filled_quantity ?? "0").toFixed()} · 状态时间 ${new Date(protection.updated_at).toISOString()}\n${get_protected_cancel_warning(protection)}` : "";
+      ? `\n${protection.identity.role === "parent" ? "父单" : protection.identity.role === "take_profit" ? "止盈" : "止损"} · ${protection.identity.side === "buy" ? "买入" : "卖出"} · cloid ${protection.identity.cloid} · 余量 ${new TestnetDecimal(protection.identity.quantity).minus(cancellation.filled_quantity ?? "0").toFixed()} · 状态时间 ${new Date(protection.updated_at).toISOString()}\n${get_protected_cancel_warning(protection, cancellation.filled_quantity)}` : "";
     const failed_attempt_ref = typeof cancellation === "object" ? cancellation?.failed_attempt_ref : undefined;
     const failure = failed_attempt_ref ? `\n先前撤单已核对为失败（提交记录 ${failed_attempt_ref}）。` : "";
     return `${ordinal}. ${label} ${order} ${intent.order_ref}${status}\n${details}${target}${failure}\n理由 ${intent.reason}。剩余数量、资金与风险影响须核实。`;
@@ -349,10 +353,11 @@ function has_testnet_order_warning(view: { display: unknown; items: readonly unk
 }
 
 function has_protected_cancel_warning(view: { display: unknown; items: readonly unknown[] }, basis: OrderBasis) {
-  const protection = typeof basis.cancellation === "object" ? basis.cancellation?.protection : undefined;
-  if (!protection) return true;
+  const cancellation = typeof basis.cancellation === "object" ? basis.cancellation : undefined;
+  if (!cancellation?.protection) return true;
   const display = z.object({ text: z.string() }).safeParse(view.display);
-  return view.items.length === 1 && display.success && display.data.text.split("\n").includes(get_protected_cancel_warning(protection));
+  return view.items.length === 1 && display.success
+    && display.data.text.split("\n").includes(get_protected_cancel_warning(cancellation.protection, cancellation.filled_quantity));
 }
 
 function has_superseded_order_observation(db: DatabaseSync, input: OrderContext,
