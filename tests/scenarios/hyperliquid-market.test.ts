@@ -10,8 +10,16 @@ import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_te
 import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id } from "./telegram-fixture.js";
 
 const cutoff = Date.UTC(2025, 5, 1);
+const interval_ms = 900_000;
+const ema_windows = [
+  { name: "complete", cutoff },
+  { name: "gap", cutoff: cutoff - interval_ms },
+  { name: "stale", cutoff: cutoff - 2 * interval_ms },
+] as const;
+const ema_closes = [...Array.from({ length: 20 }, (_, index) => `100.${String(index + 1).padStart(2, "0")}`), "101.34"];
+const candle_display = z.looseObject({ ema20: z.unknown().optional() });
 const model = "synthetic-market-model";
-const prompt = { general: "General 市场查询", session: "Session 市场查询" };
+const prompt = { general: "General 市场查询与 EMA20", session: "Session 市场查询与 EMA20" };
 const price = "123456789.1234567890123456789";
 const amount = "0.000000000123456789";
 const model_request = z.object({ model: z.literal(model), system: z.string(), tools: z.array(z.object({ name: z.string(),
@@ -67,7 +75,17 @@ for (const setting of ["hyperliquid", "hyperliquid-testnet", undefined] as const
           } else {
             const request = z.object({ type: z.literal("candleSnapshot"), req: z.object({ coin: z.enum(["BTC", "SOL"]),
               interval: z.literal("15m"), startTime: z.number(), endTime: z.number() }) }).parse(body);
-            const { coin, interval } = request.req;
+            const { coin, interval, startTime, endTime } = request.req;
+            if (endTime + 1 - startTime === 21 * interval_ms) {
+              const window = ema_windows.find(window => window.cutoff === endTime + 1);
+              assert.ok(window);
+              const bars = ema_closes.map((close, index) => ({ s: coin, i: interval, t: startTime + index * interval_ms,
+                T: startTime + (index + 1) * interval_ms - 1, o: close, c: close, h: close, l: close, v: amount }));
+              if (window.name === "gap") bars.splice(10, 1);
+              if (window.name === "stale") bars.pop();
+              res.end(JSON.stringify(bars));
+              return;
+            }
             assert.deepEqual(request.req, { coin, interval, startTime: cutoff - 900_000, endTime: cutoff - 1 });
             if (coin === "BTC" && !interrupted_candle) {
               interrupted_candle = body;
@@ -99,6 +117,8 @@ for (const setting of ["hyperliquid", "hyperliquid-testnet", undefined] as const
         const calls = [
           { type: "tool_use", id: `${scope}-bars`, name: "get_candles", input: { instrument, interval: "15m", limit: 1, as_of_ms: cutoff + 45 } },
           ...(scope === "session" ? [{ type: "tool_use", id: "session-history", name: "search_context", input: { query: prompt.general } }] : []),
+          ...ema_windows.map(window => ({ type: "tool_use", id: `${scope}-ema-${window.name}`, name: "get_candles",
+            input: { instrument, interval: "15m", limit: 21, as_of_ms: window.cutoff + 45 } })),
           { type: "tool_use", id: `${scope}-snapshot`, name: "get_market_snapshot", input: { instrument: "BTC" } },
         ];
         const response = (content: object[], stop_reason: string) => res.end(JSON.stringify({ role: "assistant", type: "message", model,
@@ -113,6 +133,27 @@ for (const setting of ["hyperliquid", "hyperliquid-testnet", undefined] as const
           assert.ok(results.every(r => !r.is_error));
           const candles = candles_result.parse(JSON.parse(results[0]?.content ?? "null"));
           const snapshot = market_snapshot_result.parse(JSON.parse(results.at(-1)?.content ?? "null"));
+          for (const window of ema_windows) {
+            const block = results.find(result => result.tool_use_id === `${scope}-ema-${window.name}`);
+            const { ema20, ...raw } = candle_display.parse(JSON.parse(block?.content ?? "null"));
+            const bars = candles_result.parse(raw);
+            assert.equal(bars.instrument, instrument);
+            assert.equal(bars.as_of_ms, window.cutoff + 45);
+            if (!enabled || window.name !== "complete") {
+              assert.equal(ema20, undefined, `${scope} ${window.name} should have no EMA20`);
+              assert.equal(bars.status, !enabled ? "unavailable" : window.name === "gap" ? "current" : "stale");
+              if (bars.status !== "unavailable") assert.equal(bars.missing_count, 1);
+              continue;
+            }
+            assert.equal(bars.status, "current");
+            assert.equal(bars.missing_count, 0);
+            assert.deepEqual(bars.candles.map(bar => bar.close), ema_closes);
+            assert.deepEqual(ema20, { method: "sma20_then_ema_2_over_21", seed_sma20: "100.105", value: "100.22",
+              window_start_ms: window.cutoff - 21 * interval_ms, window_end_ms: window.cutoff }, `${scope} complete EMA20`);
+            assert.match(request.system, /get_candles with limit 21/);
+            assert.match(request.system, /Quote the matching tool result's ema20\.value/);
+            assert.match(request.system, /Never calculate it yourself/);
+          }
           if (scope === "session") {
             const history = z.object({ context_json: z.string() }).parse(JSON.parse(results[1]?.content ?? "null"));
             assert.deepEqual(JSON.parse(history.context_json).matches, []);
@@ -178,12 +219,15 @@ for (const setting of ["hyperliquid", "hyperliquid-testnet", undefined] as const
     assert.equal(replies.find(message => message.text === answers.get("general"))?.message_thread_id, undefined);
     assert.ok(replies.some(message => message.text === answers.get("general")));
     assert.equal(replies.find(message => message.text === answers.get("session"))?.message_thread_id, topic_id);
-    assert.equal(market_queries.length, enabled ? 7 : 0);
+    assert.equal(market_queries.length, enabled ? 13 : 0);
     using sql = new DatabaseSync(fixture.db, { readOnly: true });
-    const calls = sql.prepare(`SELECT tool_name, status, idempotency_key FROM tool_calls
+    const calls = sql.prepare(`SELECT tool_name, status, idempotency_key, result_json FROM tool_calls
       WHERE tool_name IN ('get_candles','get_market_snapshot')`).all();
-    assert.equal(calls.length, 4);
+    assert.equal(calls.length, 10);
     assert.ok(calls.every(call => call.status === "succeeded" && call.idempotency_key === null));
+    for (const call of calls.filter(call => call.tool_name === "get_candles")) {
+      candles_result.parse(JSON.parse(String(call.result_json)));
+    }
     assert.equal(sql.prepare("SELECT count(*) AS n FROM order_attempts").get()?.n, 0);
     assert.equal(sql.prepare("SELECT count(*) AS n FROM account_bindings").get()?.n, 0);
   });
