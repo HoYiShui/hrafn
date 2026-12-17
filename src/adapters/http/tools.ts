@@ -1,8 +1,8 @@
 import type { PublicMarketReader } from "../exchanges/hyperliquid/public-market.js";
 import { is_market_tool, market_tool } from "../../contracts/market.js";
 import type { SessionRuntime } from "../../bootstrap/session-runtime.js";
-import { session_request, session_work } from "../../contracts/conversation.js";
-import { general_request, general_work, tool_receipt } from "../../contracts/general.js";
+import { session_access_request, session_request } from "../../contracts/conversation.js";
+import { general_access_request, general_request, tool_receipt } from "../../contracts/general.js";
 import { DatabaseError, type Database } from "../../store/db.js";
 import type { TelegramAccess } from "../telegram/protocol.js";
 import { reject_http, type ApiRequest, type ApiResponse } from "./server.js";
@@ -14,13 +14,13 @@ export async function route_tool_request(db: Database, sessions: SessionRuntime,
     ? { source: telegram.source, users: [...telegram.users], chats: [...telegram.chats] } : null };
   try {
     if (http.pathname === "/v1/session/access") {
-      const work = session_work.safeParse(await http.read_json());
+      const work = session_access_request.safeParse(await http.read_json());
       if (!work.success) reject_http(400, "INVALID_WORK");
       const body = await sessions.get_session_access({ work: work.data, ...channels, core_instance }, http.signal);
       return { status: 200, body: { ...body, core_instance } };
     }
     if (http.pathname === "/v1/general/access") {
-      const work = general_work.safeParse(await http.read_json());
+      const work = general_access_request.safeParse(await http.read_json());
       if (!work.success) reject_http(400, "INVALID_WORK");
       const body = await db.execute("get_general_access", { work: work.data, ...channels }, http.signal);
       return { status: 200, body: { ...body, core_instance } };

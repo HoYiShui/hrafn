@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { evidence } from "./evidence.js";
-import { assistant_blocks, completion, general_work, parse_complete_message, response } from "./general.js";
+import { assistant_blocks, completion, general_access_request, general_work, parse_complete_message, response } from "./general.js";
 import { candle_interval, is_market_tool, market_catalog, public_market_result } from "./market.js";
 import { instant, market_watch_trigger, note } from "./watch.js";
 import { order_confirmation, order_intent, order_publication, order_receipt, order_replacement } from "./order-proposals.js";
@@ -132,6 +132,7 @@ export function is_market_watch_tool(name: string) {
 
 export const session_work = general_work.extend({ scope: z.strictObject({ kind: z.literal("session"),
   scope_ref: z.uuid(), session_ref: z.uuid() }) });
+export const session_access_request = session_work.extend({ bound_inputs_only: general_access_request.shape.bound_inputs_only });
 const host = session_work.extend({ tool_call_ref: z.uuid(), model_call_ref: z.uuid(), input_ref: z.uuid(), core_instance: z.uuid() });
 const envelope = z.strictObject({ kind: z.literal("session_tool"), host });
 function command<N extends keyof typeof catalog>(name: N) {

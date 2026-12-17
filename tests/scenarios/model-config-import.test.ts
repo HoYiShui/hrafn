@@ -122,7 +122,7 @@ test("imports registered Agent startup configuration and keeps recovered Runs on
   assert.equal(JSON.parse(String(run.get(legacy_event)?.binding_json)).kind, "legacy");
   const blocked = await cli(["import", "--dry-run"]);
   assert.deepEqual(blocked.conflicts, ["CONVERT_PLAINTEXT_ON_AGENT", "ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE"]);
-  assert.match(blocked.hint, /Wait for active model Runs/);
+  assert.match(blocked.hint, /Resolve the cause of any paused model Run.*rerun config import --dry-run/);
   assert.equal(blocked.preview_id, null);
   legacy_target.reply_first();
   await wait_for_for_tests(() => run.get(legacy_event)?.status === "succeeded");
@@ -211,6 +211,75 @@ test("imports registered Agent startup configuration and keeps recovered Runs on
     assert.ok(!stored.includes(a.key) && !stored.includes(b.key));
   }
 });
+
+async function assert_bound_run_recovery_for_tests(t: TestContext, scope: "general" | "session") {
+  const core = await create_core_fixture_for_tests(t);
+  const target = await serve_messages_for_tests(t, "recorded-model", true);
+  const directory = mkdtempSync(join(realpathSync(tmpdir()), "hrafn-model-recover-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const { credential_ref } = open_agent_secret_store(directory).register_credential({
+    purpose: "messages", base_url: target.base_url, api_key: target.key,
+  });
+  const shared = { HRAFN_DB_PATH: core.db, TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()),
+    TOOL_RUNTIME_TOKEN: randomUUID(), HRAFN_AGENT_SECRET_DIR: directory };
+  await core.start(shared);
+  let messages_path = "/v1/messages";
+  if (scope === "session") {
+    const session = await core.api("/v1/sessions", { method: "POST", id: "session", body: { name: "Recovery" } });
+    assert.equal(session.status, 200);
+    const { session_ref } = await session.json() as { session_ref: string };
+    messages_path += `?scope=session:${session_ref}`;
+  }
+  async function send(id: string) {
+    const response = await core.api(messages_path, { method: "POST", id, body: { text: id } });
+    assert.equal(response.status, 201);
+    return (await response.json() as { event_ref: string }).event_ref;
+  }
+  function start_agent(overrides: NodeJS.ProcessEnv = {}) {
+    const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...shared, ...overrides });
+    t.after(async () => { agent.child.kill("SIGKILL"); await agent.finished; });
+    return agent;
+  }
+
+  const old_event = await send("recorded-input");
+  const follower = scope === "session" ? await send("bound-follower") : undefined;
+  const original = start_agent({ HRAFN_MODEL_CREDENTIAL_REF: credential_ref, LLM_MODEL: target.name,
+    ANTHROPIC_MAX_TOKENS: "123", LLM_TIMEOUT_MS: "5000" });
+  await wait_for_for_tests(() => target.calls.length === 1);
+  original.child.kill("SIGKILL");
+  await original.finished;
+
+  using sql = new DatabaseSync(core.db, { timeout: 1000 });
+  const input = sql.prepare("SELECT run_id, semantic_status FROM inbox_events WHERE id=?");
+  const run = sql.prepare(`SELECT r.status, r.claim_generation, b.binding_json FROM agent_runs r
+    JOIN run_model_bindings b ON b.run_id=r.id WHERE r.id=?`);
+  const run_ref = String(input.get(old_event)?.run_id);
+  const before = run.get(run_ref);
+  assert.equal(before?.status, "running");
+  assert.equal(JSON.parse(String(before?.binding_json)).selection.credential_ref, credential_ref);
+  if (follower) assert.deepEqual({ ...input.get(follower) }, { run_id: run_ref, semantic_status: "pending" });
+  const queued = await send("new-input");
+  // Make the lost claim immediately recoverable without waiting for its lease deadline.
+  sql.prepare("UPDATE agent_runs SET lease_expires_at=started_at+1 WHERE id=?").run(run_ref);
+
+  start_agent();
+  await wait_for_for_tests(() => target.calls.length > 1);
+  await wait_for_for_tests(() => run.get(run_ref)?.status === "succeeded");
+  assert.deepEqual({ ...run.get(run_ref) }, { ...before, status: "succeeded", claim_generation: 2 });
+  assert.deepEqual({ ...input.get(old_event) }, { run_id: run_ref, semantic_status: "processed" });
+  if (follower) assert.deepEqual({ ...input.get(follower) }, { run_id: run_ref, semantic_status: "processed" });
+  assert.deepEqual({ ...input.get(queued) }, { run_id: null, semantic_status: "pending" });
+  assert.equal(sql.prepare("SELECT count(*) AS count FROM agent_runs").get()?.count, 1);
+  assert.equal(sql.prepare("SELECT count(*) AS count FROM model_config_changes").get()?.count, 0);
+  assert.equal(target.calls.length, follower ? 3 : 2);
+  assert.deepEqual(target.calls[1], target.calls[0]);
+  assert.ok(target.calls.every(call => call.auth === target.key && !call.body.includes("new-input")));
+}
+
+for (const scope of ["general", "session"] as const) {
+  test(`a credential-only Agent recovers a recorded ${scope} Run before import and leaves new input queued`,
+    { timeout: 25000 }, t => assert_bound_run_recovery_for_tests(t, scope));
+}
 
 test("a restored pre-import database preserves pending work and rejects rebinding a started Run", { timeout: 25000 }, async t => {
   const core = await create_core_fixture_for_tests(t);
@@ -327,7 +396,7 @@ test("import rechecks Run safety during confirmation and preserves preview and r
   const raced = await confirm(change);
   assert.deepEqual([raced.status, raced.body.error?.code], [409, conflict]);
   const hint = raced.body.error.hint;
-  assert.match(hint, /Wait for active model Runs.*finish/);
+  assert.match(hint, /Resolve the cause of any paused model Run.*finished, rerun config import --dry-run/);
   const unbound = sql.prepare("SELECT id, status FROM agent_runs WHERE scope_id=?").get(scope_ref);
   assert.equal(unbound?.status, "running");
   const changes = sql.prepare("SELECT count(*) AS count FROM model_config_changes");

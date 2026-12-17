@@ -27,7 +27,7 @@ export const model_disable_change = model_import_change.omit({ preview_id: true 
 export const model_config_receipt = z.strictObject({ kind: z.literal("model_config_applied"), version: version.positive(),
   action: z.enum(["import", "disable"]) });
 
-export const wait_for_model_runs_hint = "Wait for active model Runs without a trusted credential reference to finish, then rerun config import --dry-run.";
+export const wait_for_model_runs_hint = "Resolve the cause of any paused model Run without a trusted credential reference. Once those Runs and any other active model Runs without a trusted reference have finished, rerun config import --dry-run.";
 
 export const model_import_preview = z.strictObject({
   kind: z.literal("model_import_preview"), resource: z.literal("global_messages_model"), owner_role: z.literal("agent"),

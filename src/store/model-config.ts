@@ -26,6 +26,7 @@ export function bind_run_model(db: DatabaseSync, run_ref: string, has_started: b
 }
 
 function has_active_model_runs_without_reference(db: DatabaseSync): boolean {
+  // Conversation drivers create Runs before the first model step. Background Jobs have no run_id.
   const active = db.prepare(`SELECT b.binding_json FROM agent_runs r
     LEFT JOIN run_model_bindings b ON b.run_id=r.id WHERE r.status IN ('queued','running')`);
   for (const { binding_json } of active.iterate()) {

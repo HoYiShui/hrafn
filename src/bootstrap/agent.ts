@@ -48,8 +48,8 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
     if (retry) throw new Error("Model request interrupted");
     return null;
   }
-  async function get_core_access({ scope, run_ref, claim_generation }: RunClaim, timeout_ms = tool_timeout_ms) {
-    const response = await post_to_core(`/v1/${scope.kind}/access`, { scope, run_ref, claim_generation }, timeout_ms).catch((error: unknown) => {
+  async function get_core_access({ scope, run_ref, claim_generation, bound_inputs_only }: RunClaim, timeout_ms = tool_timeout_ms) {
+    const response = await post_to_core(`/v1/${scope.kind}/access`, { scope, run_ref, claim_generation, bound_inputs_only }, timeout_ms).catch((error: unknown) => {
       if (error instanceof TypeError) throw new CoreAccessUnavailable("Model access fetch failed", { cause: error });
       throw error;
     });

@@ -5,7 +5,7 @@ import { parse_claim_generation, parse_timestamp_ms } from "../contracts/parsers
 import type {
   CheckpointRef, ClaimGeneration, ConversationScopeRef, ModelCallRef, RunRef, SessionRef, TimestampMs,
 } from "../contracts/protocols.js";
-import { startup_model_binding } from "../contracts/model-config.js";
+import { run_model_binding, startup_model_binding } from "../contracts/model-config.js";
 import { define_operation } from "../store/db-operation.js";
 import { bind_run_model, get_model_config } from "../store/model-config.js";
 import { failed_session_input } from "./session-queue.js";
@@ -24,6 +24,7 @@ export const run_claim = z.strictObject({
   lease_owner: identifier,
   claim_generation: z.custom<ClaimGeneration>(value => parse_claim_generation(value).kind === "ok"),
   lease_expires_at_ms: z.custom<TimestampMs>(value => parse_timestamp_ms(value).kind === "ok"),
+  bound_inputs_only: z.literal(true).optional(),
 });
 export type RunClaim = Readonly<z.infer<typeof run_claim>>;
 export type RunWorker = Readonly<z.infer<typeof lease>>;
@@ -62,9 +63,9 @@ export function append_run_event(db: DatabaseSync, claim: RunClaim, { kind, ...p
     .run(randomUUID(), claim.run_ref, claim.run_ref, kind, JSON.stringify(payload), now);
 }
 
-function has_pending_input(db: DatabaseSync, id: string, run: string | null): boolean {
+function has_pending_input(db: DatabaseSync, id: string, run: string | null, bound_inputs_only = false): boolean {
   return !!db.prepare(`SELECT 1 FROM inbox_events WHERE scope_id=? AND semantic_status='pending'
-    AND (run_id IS NULL OR run_id=?) LIMIT 1`).get(id, run);
+    AND (run_id=? OR (?=0 AND run_id IS NULL)) LIMIT 1`).get(id, run, Number(bound_inputs_only));
 }
 
 const awaits_input_recovery = `EXISTS (SELECT 1 FROM inbox_events e WHERE e.scope_id=r.scope_id AND e.run_id=r.id
@@ -149,7 +150,7 @@ export function has_unfinished_steps(db: DatabaseSync, run: RunRef): boolean {
 function finalize_run_if_idle(db: DatabaseSync, claim: RunClaim): FinalizeOutcome {
   const now = verify_run_claim(db, claim);
   if (has_unfinished_steps(db, claim.run_ref)) return "unfinished";
-  if (has_pending_input(db, claim.scope.scope_ref, claim.run_ref)) return "continue";
+  if (has_pending_input(db, claim.scope.scope_ref, claim.run_ref, claim.bound_inputs_only)) return "continue";
   append_run_event(db, claim, { kind: "run_finished" });
   const run = db.prepare(`UPDATE agent_runs SET status='succeeded', finished_at=max(?,created_at,started_at),
     lease_owner=NULL, lease_expires_at=NULL WHERE id=? AND status='running'`).run(now, claim.run_ref);
@@ -177,12 +178,20 @@ export const run_operations = {
   claim_model_scope_work: define_operation("write", lease.extend({ scope_ref: identifier, startup: startup_model_binding }),
     (db, { startup, ...request }) => {
       const config = get_model_config(db);
-      if (config.kind === "startup" && startup.kind === "unavailable") return null;
-      const existing = db.prepare(`SELECT id FROM agent_runs WHERE scope_id=? AND status IN ('queued','running')
-        AND started_at IS NOT NULL`).get(request.scope_ref);
+      const existing = db.prepare(`SELECT r.id,r.started_at,b.binding_json FROM agent_runs r
+        LEFT JOIN run_model_bindings b ON b.run_id=r.id WHERE r.scope_id=? AND r.status IN ('queued','running')`)
+        .get(request.scope_ref);
+      if (config.kind === "startup" && startup.kind === "unavailable") {
+        if (typeof existing?.binding_json !== "string") return null;
+        const binding = run_model_binding.safeParse(JSON.parse(existing.binding_json));
+        if (!binding.success || binding.data.kind !== "reference") return null;
+        const claim = claim_scope_work(db, request);
+        return claim && { claim: { ...claim, bound_inputs_only: true as const }, binding: binding.data };
+      }
       const claim = claim_scope_work(db, request);
       if (!claim) return null;
-      return { claim, binding: bind_run_model(db, claim.run_ref, claim.run_ref === existing?.id, startup, config) };
+      const has_started = claim.run_ref === existing?.id && existing.started_at !== null;
+      return { claim, binding: bind_run_model(db, claim.run_ref, has_started, startup, config) };
     }),
   renew_run_claim: define_operation("write", z.strictObject({ claim: run_claim, lease_ms: z.int().positive() }),
     (db, { claim, lease_ms }): RunClaim => {
