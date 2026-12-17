@@ -349,12 +349,11 @@ export function record_protected_cancel_preflight_blocker_if_verified(db: Databa
       && fact.exchange_updated_at === basis.updated_at && fact.filled_quantity === scope.filled_quantity) return;
     if (shape !== "activated") {
       if (shape !== "original") return;
-      // An identity-matched original can contradict the approved cumulative fill without supplying a type.
-      const increased_original_fill = fact.native_status === "open" && fact.filled_quantity !== null && scope.filled_quantity !== null
-        && (basis.original_created_at === null || fact.created_at_ms === basis.original_created_at)
-        && new TestnetDecimal(fact.filled_quantity).gt(scope.filled_quantity);
+      // A fill reported on the original trigger contradicts conversion even at the approved cumulative quantity.
+      const original_with_fill = (basis.original_created_at === null || fact.created_at_ms === basis.original_created_at)
+        && (fact.status === "filled" || fact.status === "partially_filled");
       const protection_order = order.details.protection_order;
-      if ((protection_order?.kind !== "original" || protection_order.order_type === undefined) && !increased_original_fill) return;
+      if ((protection_order?.kind !== "original" || protection_order.order_type === undefined) && !original_with_fill) return;
     }
   }
   const saved = list_testnet_order_snapshots_by_oid(db, placement.scope).get(scope.oid) ?? [];
