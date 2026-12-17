@@ -90,6 +90,20 @@ Run `hrafn config import --dry-run` with the management credential. Use the retu
 
 The management API uses `GET /v1/config/import` for preview, `POST /v1/config/import` for confirmation, `GET /v1/config/status/model` for status, and `POST /v1/config/model/disable` for disabling. Both writes require `Idempotency-Key` and JSON containing `confirmed: true` and `expected_version`. Import additionally requires `preview_id`. Retry a timed-out write with the original key and body. `PREVIEW_CONFLICT` calls for a fresh preview.
 
+## Apply a candidate to the global Messages model
+
+Pass a JSON selection on stdin with `protocol: "messages"`, `model`, `base_url`, `credential_ref`, `timeout_ms`, and `max_tokens`. Use an existing Agent credential reference and set `max_tokens` to `null` for the default.
+
+```sh
+hrafn config apply model --dry-run < selection.json
+hrafn config apply model --confirm --expected-version <n> --preview-id <id> --request-id <id> < selection.json
+hrafn config status model
+```
+
+The equivalent management calls are `POST /v1/config/model/apply/preview` with `{ "selection": ... }` and `POST /v1/config/model/apply` with the same `selection`, `confirmed: true`, `expected_version`, and `preview_id`. The confirmation requires `Idempotency-Key`. The `model_config_applied` receipt acknowledges the durable change. Status reports `desired_version`, `effective_version`, `apply_state`, and `apply_failure_reason`. While Agent is offline, `failure_reason` is `AGENT_UNAVAILABLE` and `effective_version` shows the last applied managed version, if any. An online Agent reports a null effective version when the effective credential is unavailable.
+
+Preview and confirmation make no supplier requests. Agent applies the latest confirmed candidate after checking the credential and destination locally. A failed candidate leaves the last authorized configuration available. Submit a new preview and confirmation to try a corrected candidate. Disable takes effect at commit, including when Agent is offline.
+
 ## Read Session facts
 
 Use `account-read <account_ref>` to see the current read authorization. To change it, supply `grant` or `revoke`, `--revision` with the reported revision, and `--confirm`. Use `facts <session_ref> --refresh` after confirming the separate account binding. [Account setup and replay commands](../../docs/READ_ONLY_FACTS.md)

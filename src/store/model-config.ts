@@ -2,21 +2,44 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { request_id } from "../adapters/http/protocol.js";
-import { model_disable_change, model_import_change, model_selection, run_model_binding,
-  startup_model_binding, type RunModelBinding } from "../contracts/model-config.js";
+import { model_apply_change, model_disable_change, model_import_change, model_selection, run_model_binding,
+  startup_model_binding, type ModelSelection, type RunModelBinding } from "../contracts/model-config.js";
 import { define_operation } from "./db-operation.js";
 
 const unavailable = { kind: "unavailable" } as const;
+const startup_config = { version: 0, kind: "startup", apply_state: "startup" } as const;
+const apply_state = z.enum(["pending", "applied", "failed"]);
 
-export function get_model_config(db: DatabaseSync) {
-  const row = db.prepare("SELECT version, action, selection_json FROM model_config_changes ORDER BY version DESC LIMIT 1").get();
-  if (!row) return { version: 0 as const, kind: "startup" } as const;
-  if (row.action === "disable") return { version: 2 as const, kind: "disabled" } as const;
-  return { version: 1 as const, kind: "managed", selection: model_selection.parse(JSON.parse(String(row.selection_json))) } as const;
+function get_model_selection(value: unknown): ModelSelection {
+  return model_selection.parse(JSON.parse(String(value)));
+}
+
+function get_model_config(db: DatabaseSync) {
+  const row = db.prepare("SELECT * FROM model_config_changes ORDER BY version DESC LIMIT 1").get();
+  if (!row) return startup_config;
+  const version = Number(row.version);
+  if (row.action === "disable") return { version, kind: "disabled", apply_state: "applied" } as const;
+  return { version, kind: "managed", selection: get_model_selection(row.selection_json), apply_state: apply_state.parse(row.apply_state) } as const;
+}
+
+export function has_model_config(db: DatabaseSync): boolean {
+  return db.prepare("SELECT 1 FROM model_config_changes LIMIT 1").get() !== undefined;
+}
+
+export function get_effective_model_config(db: DatabaseSync) {
+  const row = db.prepare(`SELECT version, action, selection_json, apply_state FROM model_config_changes
+    WHERE apply_state='applied' OR version=1 ORDER BY version DESC LIMIT 1`).get();
+  if (!row) return { version: 0, kind: "startup", selection: null } as const;
+  if (row.action === "disable") return { version: Number(row.version), kind: "disabled", selection: null } as const;
+  const selection = get_model_selection(row.selection_json);
+  // The pending import was already in use at startup. Pin its reference while
+  // applying it, so a restart cannot substitute a different startup target.
+  if (row.apply_state !== "applied") return { version: 0, kind: "startup", selection } as const;
+  return { version: Number(row.version), kind: "managed", selection } as const;
 }
 
 export function bind_run_model(db: DatabaseSync, run_ref: string, has_started: boolean,
-  startup: z.infer<typeof startup_model_binding>, config: ReturnType<typeof get_model_config>): RunModelBinding {
+  startup: z.infer<typeof startup_model_binding>, config: ReturnType<typeof get_effective_model_config>): RunModelBinding {
   const prior = db.prepare("SELECT binding_json FROM run_model_bindings WHERE run_id=?").get(run_ref);
   if (prior) return run_model_binding.parse(JSON.parse(String(prior.binding_json)));
   // A Run that already started needs its original destination snapshot.
@@ -37,23 +60,23 @@ function has_active_model_runs_without_reference(db: DatabaseSync): boolean {
   return false;
 }
 
-const import_request = z.strictObject({ request_id, change: model_import_change });
 const config_request = z.discriminatedUnion("action", [
-  import_request.extend({ action: z.literal("import") }),
+  z.strictObject({ request_id, change: model_import_change, action: z.literal("import") }),
   z.strictObject({ request_id, change: model_disable_change, action: z.literal("disable") }),
+  z.strictObject({ request_id, change: model_apply_change, action: z.literal("apply") }),
 ]);
 type ConfigRequest = z.infer<typeof config_request>;
 
-function get_model_import_preview_id(db: DatabaseSync, selection: z.infer<typeof model_selection>) {
+function get_model_preview_id(db: DatabaseSync, source: "agent_startup_reference" | "managed_candidate", version: number,
+  selection: ModelSelection): string {
   // Core creates a stable General scope for each database before serving management requests.
   const general_scope = z.string().parse(db.prepare("SELECT id FROM conversation_scopes WHERE kind='general'").get()?.id);
-  return createHash("sha256").update(JSON.stringify(["agent_startup_reference", db.location(), general_scope,
-    0, model_selection.parse(selection)])).digest("hex");
+  return createHash("sha256").update(JSON.stringify([source, db.location(), general_scope, version, model_selection.parse(selection)])).digest("hex");
 }
 
 function get_request_fingerprint({ action, change }: ConfigRequest) {
-  return createHash("sha256").update(JSON.stringify([action, change.expected_version,
-    "preview_id" in change ? change.preview_id : null])).digest("hex");
+  const identity = [action, change.expected_version, "preview_id" in change ? change.preview_id : null];
+  return createHash("sha256").update(JSON.stringify(action === "apply" ? [...identity, change.selection] : identity)).digest("hex");
 }
 
 function get_model_config_confirmation(db: DatabaseSync, request: ConfigRequest) {
@@ -63,14 +86,26 @@ function get_model_config_confirmation(db: DatabaseSync, request: ConfigRequest)
     return { kind: "model_config_applied", version: Number(prior.version), action: request.action } as const;
   }
   const { action, change } = request;
-  const { version } = get_model_config(db);
-  if (version !== change.expected_version || version !== (action === "import" ? 0 : 1)) {
+  const { version, kind } = get_model_config(db);
+  if (version !== change.expected_version || kind !== (action === "import" ? "startup" : "managed")) {
     return { kind: "revision_conflict" } as const;
   }
   if (action === "import" && has_active_model_runs_without_reference(db)) {
     return { kind: "active_model_runs_without_reference" } as const;
   }
   return null;
+}
+
+export function get_pending_model_config(db: DatabaseSync) {
+  const row = db.prepare(`SELECT version, selection_json FROM model_config_changes
+    WHERE version=(SELECT max(version) FROM model_config_changes) AND apply_state='pending'`).get();
+  return row ? { version: Number(row.version), selection: get_model_selection(row.selection_json) } : null;
+}
+
+export function record_model_config_result_if_current(db: DatabaseSync, version: number, result: "applied" | "failed"): boolean {
+  return db.prepare(`UPDATE model_config_changes SET apply_state=?
+    WHERE version=? AND apply_state='pending' AND version=(SELECT max(version) FROM model_config_changes)`)
+    .run(result, version).changes === 1;
 }
 
 export function dispatch_run_model(db: DatabaseSync, legacy: boolean, handoff: () => Promise<Response>): Promise<Response> | undefined {
@@ -87,23 +122,34 @@ export function dispatch_run_model(db: DatabaseSync, legacy: boolean, handoff: (
 }
 
 export const model_config_operations = {
-  get_model_config: define_operation("read", z.undefined(), get_model_config),
-  get_model_import_preview_id: define_operation("read", model_selection, get_model_import_preview_id),
+  get_model_config: define_operation("read", z.undefined(), db => ({ ...get_model_config(db), effective: get_effective_model_config(db) })),
+  get_model_import_preview_id: define_operation("read", model_selection,
+    (db, selection) => get_model_preview_id(db, "agent_startup_reference", 0, selection)),
+  get_model_apply_preview: define_operation("read", model_selection, (db, selection) => {
+    const { kind, version } = get_model_config(db);
+    const conflict = kind === "disabled" ? "MODEL_DISABLED" : kind === "startup" ? "MODEL_NOT_MANAGED" : null;
+    return { expected_version: version, preview_id: conflict ? null : get_model_preview_id(db, "managed_candidate", version, selection), conflict } as const;
+  }),
   has_active_model_runs_without_reference: define_operation("read", z.undefined(), has_active_model_runs_without_reference),
   get_model_config_confirmation: define_operation("read", config_request, get_model_config_confirmation),
   apply_model_config: define_operation("write", z.strictObject({ request: config_request, selection: model_selection.nullable() }),
-    (db, { request, selection }) => {
+    (db, { request, selection: startup_selection }) => {
       const prior = get_model_config_confirmation(db, request);
       if (prior) return prior;
       const { action, change, request_id } = request;
-      if (request.action === "import" && (!selection || get_model_import_preview_id(db, selection) !== request.change.preview_id)) {
-        return { kind: "preview_conflict" } as const;
+      const selection = action === "apply" ? request.change.selection : action === "import" ? startup_selection : null;
+      if (action !== "disable") {
+        const source = action === "import" ? "agent_startup_reference" : "managed_candidate";
+        if (!selection || get_model_preview_id(db, source, change.expected_version, selection) !== request.change.preview_id) {
+          return { kind: "preview_conflict" } as const;
+        }
       }
       const version = change.expected_version + 1;
       db.prepare(`INSERT INTO model_config_changes
-        (version, expected_version, request_id, fingerprint, action, selection_json, changed_at) VALUES (?,?,?,?,?,?,?)`)
+        (version, expected_version, request_id, fingerprint, action, selection_json, changed_at, apply_state) VALUES (?,?,?,?,?,?,?,?)`)
         .run(version, change.expected_version, request_id, get_request_fingerprint(request), action,
-          action === "import" ? JSON.stringify(selection) : null, Date.now());
+          selection && JSON.stringify(selection), Date.now(), action === "disable" ? "applied" : "pending");
+      // Keep the #66 acknowledgement format. Agent application is reported by status.
       return { kind: "model_config_applied", version, action } as const;
     }),
 };

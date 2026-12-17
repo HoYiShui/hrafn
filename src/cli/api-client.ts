@@ -4,8 +4,9 @@ import { api_port, api_token, loopback, max_body_bytes, request_id, scope_select
 import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { read_grant_confirmation, read_grant_view } from "../contracts/account-read.js";
 import { session_facts } from "../contracts/facts.js";
-import { model_config_receipt, model_config_status, model_disable_change, model_disable_path,
-  model_import_change, model_import_path, model_import_preview, model_status_path, wait_for_model_runs_hint } from "../contracts/model-config.js";
+import { model_apply_change, model_apply_input, model_apply_path, model_apply_preview, model_apply_preview_path, model_config_receipt,
+  model_config_status, model_disable_change, model_disable_path, model_import_change, model_import_path, model_import_preview,
+  model_selection, model_status_path, wait_for_model_runs_hint } from "../contracts/model-config.js";
 import { config_status, config_status_path, preference_change, preference_path, preference_receipt,
   preference_scope, preference_state } from "../contracts/preferences.js";
 import { execution_notifications, max_api_response_bytes, session_history_cursor, session_history_limit,
@@ -24,7 +25,7 @@ export const api_usage = {
   "account-read": "account-read <account_ref> [(grant|revoke) --revision <n> --confirm]",
   "health-pin": "health-pin --request-id <id> --revision <n> --enabled <true|false> [--chat-id=<id> [--topic-id <id>]]",
   preferences: "preferences <global|session:id> [(set <language|timezone> <value> | clear <language|timezone>)\n      --expected-version <n> --request-id <id> --confirm]",
-  config: "config status <global|session:id|model>\n  pnpm --silent hrafn config import --dry-run\n  pnpm --silent hrafn config import --confirm --expected-version <n> --preview-id <id> --request-id <id>\n  pnpm --silent hrafn config disable model --confirm --expected-version <n> --request-id <id>",
+  config: "config status <global|session:id|model>\n  pnpm --silent hrafn config import --dry-run\n  pnpm --silent hrafn config import --confirm --expected-version <n> --preview-id <id> --request-id <id>\n  pnpm --silent hrafn config apply model --dry-run < selection.json\n  pnpm --silent hrafn config apply model --confirm --expected-version <n> --preview-id <id> --request-id <id> < selection.json\n  pnpm --silent hrafn config disable model --confirm --expected-version <n> --request-id <id>",
 } satisfies Record<ApiCommand, string>;
 
 export const api_help = `The client uses API_AUTH_TOKEN for ordinary commands and CONFIG_AUTH_TOKEN for preferences and config management.
@@ -117,7 +118,10 @@ function parse_config_options(args: string[]) {
   if (action === "import" && target === "--dry-run" && args.length === 2) {
     return { kind: "model-config" as const, path: model_import_path, schema: model_import_preview };
   }
-  if (action !== "import" && (action !== "disable" || target !== "model")) return;
+  if (action === "apply" && target === "model" && args[2] === "--dry-run" && args.length === 3) {
+    return { kind: "model-config" as const, path: model_apply_preview_path, schema: model_apply_preview, selection_from_stdin: true };
+  }
+  if (action !== "import" && ((action !== "disable" && action !== "apply") || target !== "model")) return;
   const { values } = parseArgs({ args: args.slice(action === "import" ? 1 : 2), options: {
     "request-id": { type: "string", multiple: true },
     "expected-version": { type: "string", multiple: true },
@@ -129,10 +133,14 @@ function parse_config_options(args: string[]) {
   const version = revision_arg.safeParse(values["expected-version"]?.[0]);
   if (!id.success || !version.success || (action === "disable" && values["preview-id"])) return;
   const change = { expected_version: version.data, confirmed: values.confirm?.[0] };
-  const parsed = action === "import" ? model_import_change.safeParse({ ...change, preview_id: values["preview-id"]?.[0] })
-    : model_disable_change.safeParse(change);
-  if (parsed.success) return { kind: "model-config" as const, path: action === "import" ? model_import_path : model_disable_path,
-    schema: model_config_receipt.extend({ action: z.literal(action) }), body: JSON.stringify(parsed.data), id: id.data };
+  const parsed = action === "disable" ? model_disable_change.safeParse(change)
+    : model_import_change.safeParse({ ...change, preview_id: values["preview-id"]?.[0] });
+  if (!parsed.success) return;
+  const schema = model_config_receipt.extend({ action: z.literal(action) });
+  if (action === "apply") return { kind: "model-config" as const, path: model_apply_path,
+    selection_from_stdin: true, change: parsed.data, schema, id: id.data };
+  return { kind: "model-config" as const, path: action === "import" ? model_import_path : model_disable_path,
+    schema, body: JSON.stringify(parsed.data), id: id.data };
 }
 
 function parse_client_options(command: ApiCommand, args: string[]) {
@@ -274,7 +282,15 @@ export async function run_api_command(command: ApiCommand, args: string[], write
     body = options.body;
   } else if (options.kind === "config" || options.kind === "model-config") {
     url.pathname = options.path;
-    if ("body" in options) body = options.body;
+    if ("selection_from_stdin" in options) {
+      try {
+        const input = await read_message(true);
+        if (!input) return write_error("invalid_arguments");
+        const selection = model_selection.parse(JSON.parse(input));
+        body = JSON.stringify(options.change ? model_apply_change.parse({ ...options.change, selection })
+          : model_apply_input.parse({ selection }));
+      } catch { return write_error("invalid_arguments"); }
+    } else if ("body" in options) body = options.body;
   } else if (options.kind === "preferences") {
     url.pathname = options.path;
     body = options.mutation?.body;

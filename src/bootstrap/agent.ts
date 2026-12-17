@@ -13,8 +13,9 @@ import { is_market_tool, market_tool, parse_market_result } from "../contracts/m
 import type { RunModelBinding } from "../contracts/model-config.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { open_database, retry_database_while_busy, type Database } from "../store/db.js";
-import { dispatch_run_model, get_model_config } from "../store/model-config.js";
-import { create_run_model, get_startup_model, has_model_credential } from "./agent-model.js";
+import { is_database_busy } from "../store/db-protocol.js";
+import { dispatch_run_model, has_model_config } from "../store/model-config.js";
+import { apply_model_candidate_if_pending, create_run_model, get_startup_model, has_model_credential } from "./agent-model.js";
 import type { RoleConfig } from "./config.js";
 import { is_core_instance_live, resolve_core_database } from "./core-lock.js";
 
@@ -166,9 +167,19 @@ async function run_conversations(db: Database, config: AgentConfig, path: string
   type ScopeRef = RunClaim["scope"]["scope_ref"];
   const active = new Map<ScopeRef, Promise<void>>();
   let last_claimed: ScopeRef | undefined;
+  const config_poll_ms = 250;
+  let next_config_poll = 0;
   try {
     while (!signal.aborted) {
-      if (active.size >= 4) { await Promise.race(active.values()); continue; }
+      if (performance.now() >= next_config_poll) {
+        next_config_poll = performance.now() + config_poll_ms;
+        try { apply_model_candidate_if_pending(model_access, config); }
+        catch (error) { if (!is_database_busy(error)) throw error; }
+      }
+      if (active.size >= 4) {
+        await Promise.race([...active.values(), setTimeout(config_poll_ms, undefined, { signal })]);
+        continue;
+      }
       const ready = await db.execute("scan_ready_scopes", undefined, signal);
       const next = ready.findIndex(scope_ref => last_claimed !== undefined && scope_ref > last_claimed);
       const ordered = next > 0 ? [...ready.slice(next), ...ready.slice(0, next)] : ready;
@@ -196,7 +207,7 @@ function get_agent_startup_model(config: AgentConfig, path: string): ReturnType<
     // Read-only open preserves the startup failure for a new or unmigrated database.
     try {
       using db = new DatabaseSync(path, { readOnly: true, timeout: busy_timeout_ms });
-      if (get_model_config(db).kind !== "startup") return { kind: "unavailable" };
+      if (has_model_config(db)) return { kind: "unavailable" };
     } catch { /* Preserve the credential startup error. */ }
     throw error;
   }

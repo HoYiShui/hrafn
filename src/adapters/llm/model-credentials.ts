@@ -71,7 +71,7 @@ export function open_agent_secret_store(directory: string) {
     }
   }
 
-  function with_credential_lock<T>(operation: () => T): T {
+  function with_credential_lock<T>(operation: () => T, timeout_ms = 1000): T {
     check_directory();
     const path = join(directory, ".messages-lock.sqlite");
     let stat = lstatSync(path, { throwIfNoEntry: false });
@@ -86,7 +86,7 @@ export function open_agent_secret_store(directory: string) {
     if (stat.size !== 0) throw new Error("Invalid model credential lock file");
     // Keep this inode for all processes. The transaction performs no writes and
     // closing the connection (or exiting the process) releases its OS lock.
-    using lock = new DatabaseSync(path, { timeout: 1000 });
+    using lock = new DatabaseSync(path, { timeout: timeout_ms });
     lock.exec("BEGIN IMMEDIATE");
     return operation();
   }
@@ -109,6 +109,12 @@ export function open_agent_secret_store(directory: string) {
     } finally { closeSync(fd); }
   }
 
+  function get_credential_metadata(ref: string, model?: string) {
+    const { credential_ref, purpose, base_url, api_key } = read_credential(ref);
+    if (model?.includes(api_key)) throw new Error("Invalid model identifier");
+    return { credential_ref, purpose, base_url };
+  }
+
   return {
     register_credential(input: unknown) {
       const { api_key, base_url, purpose } = model_credential_input.parse(input);
@@ -127,10 +133,10 @@ export function open_agent_secret_store(directory: string) {
       } finally { closeSync(fd); }
       return { credential_ref, ...metadata };
     },
-    get_credential_metadata(ref: string, model?: string) {
-      const { credential_ref, purpose, base_url, api_key } = read_credential(ref);
-      if (model?.includes(api_key)) throw new Error("Invalid model identifier");
-      return { credential_ref, purpose, base_url };
+    get_credential_metadata,
+    with_credential_metadata(ref: string, model: string, operation: (metadata: ReturnType<typeof get_credential_metadata>) => void) {
+      // Candidate validation retries contention on the next Agent poll.
+      with_credential_lock(() => operation(get_credential_metadata(ref, model)), 0);
     },
     revoke_credential(ref: string) {
       const path = get_path(ref);

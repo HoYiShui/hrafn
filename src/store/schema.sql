@@ -1283,17 +1283,29 @@ CREATE UNIQUE INDEX context_links_unique_watch ON context_links(source_record_id
 -- * Use max(seq)+1 under BEGIN IMMEDIATE for Inbox; no Session heartbeat write.
 -- * Raw receipts are redacted context records, not another execution authority.
 CREATE TABLE model_config_changes (
-    version INTEGER PRIMARY KEY CHECK (version IN (1, 2)),
+    version INTEGER PRIMARY KEY CHECK (version >= 1),
     expected_version INTEGER NOT NULL CHECK (expected_version = version - 1),
     request_id TEXT NOT NULL UNIQUE CHECK (length(request_id) BETWEEN 1 AND 128),
     fingerprint TEXT NOT NULL CHECK (length(fingerprint) = 64),
     action TEXT NOT NULL,
     selection_json TEXT,
     changed_at INTEGER NOT NULL CHECK (changed_at >= 0),
+    apply_state TEXT NOT NULL CHECK (apply_state IN ('pending', 'applied', 'failed')),
     CHECK ((version = 1 AND action = 'import' AND selection_json IS NOT NULL AND json_valid(selection_json))
-        OR (version = 2 AND action = 'disable' AND selection_json IS NULL))
+        OR (version > 1 AND action = 'apply' AND selection_json IS NOT NULL AND json_valid(selection_json))
+        OR (version > 1 AND action = 'disable' AND selection_json IS NULL AND apply_state = 'applied'))
 ) STRICT;
-CREATE TRIGGER model_config_changes_no_update BEFORE UPDATE ON model_config_changes BEGIN SELECT RAISE(ABORT,'immutable model change'); END;
+CREATE TRIGGER model_config_changes_insert_in_order BEFORE INSERT ON model_config_changes
+WHEN NEW.expected_version != coalesce((SELECT max(version) FROM model_config_changes), 0)
+  OR (SELECT action FROM model_config_changes ORDER BY version DESC LIMIT 1) = 'disable'
+BEGIN SELECT RAISE(ABORT,'outdated or disabled model change'); END;
+CREATE TRIGGER model_config_changes_update_pending BEFORE UPDATE ON model_config_changes
+WHEN NEW.version IS NOT OLD.version OR NEW.expected_version IS NOT OLD.expected_version
+  OR NEW.request_id IS NOT OLD.request_id OR NEW.fingerprint IS NOT OLD.fingerprint
+  OR NEW.action IS NOT OLD.action OR NEW.selection_json IS NOT OLD.selection_json OR NEW.changed_at IS NOT OLD.changed_at
+  OR OLD.apply_state != 'pending' OR NEW.apply_state NOT IN ('applied', 'failed')
+  OR OLD.version != (SELECT max(version) FROM model_config_changes)
+BEGIN SELECT RAISE(ABORT,'immutable or outdated model change'); END;
 CREATE TRIGGER model_config_changes_no_delete BEFORE DELETE ON model_config_changes BEGIN SELECT RAISE(ABORT,'preserve model change'); END;
 
 CREATE TABLE run_model_bindings (

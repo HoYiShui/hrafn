@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -155,6 +156,58 @@ for (const preceding_release of ["model config", "preferences", "market sampling
     assert.deepEqual(read.prepare("PRAGMA foreign_key_check").all(), []);
   });
 }
+
+test("upgrades #66 import and disable receipts as already applied", async () => {
+  const previous = schema.replace(/CREATE TABLE model_config_changes \([\s\S]+?(?=CREATE TABLE run_model_bindings)/, `CREATE TABLE model_config_changes (
+    version INTEGER PRIMARY KEY CHECK (version IN (1, 2)),
+    expected_version INTEGER NOT NULL CHECK (expected_version = version - 1),
+    request_id TEXT NOT NULL UNIQUE CHECK (length(request_id) BETWEEN 1 AND 128),
+    fingerprint TEXT NOT NULL CHECK (length(fingerprint) = 64),
+    action TEXT NOT NULL,
+    selection_json TEXT,
+    changed_at INTEGER NOT NULL CHECK (changed_at >= 0),
+    CHECK ((version = 1 AND action = 'import' AND selection_json IS NOT NULL AND json_valid(selection_json))
+        OR (version = 2 AND action = 'disable' AND selection_json IS NULL))
+) STRICT;
+CREATE TRIGGER model_config_changes_no_update BEFORE UPDATE ON model_config_changes BEGIN SELECT RAISE(ABORT,'immutable model change'); END;
+CREATE TRIGGER model_config_changes_no_delete BEFORE DELETE ON model_config_changes BEGIN SELECT RAISE(ABORT,'preserve model change'); END;
+
+`);
+  assert.notEqual(previous, schema);
+  const selection = { protocol: "messages", base_url: "http://127.0.0.1:1/", model: "synthetic",
+    credential_ref: randomUUID(), timeout_ms: 1000, max_tokens: null } as const;
+  const preview_id = "a".repeat(64);
+  const import_request = { action: "import", request_id: "original-import",
+    change: { confirmed: true, expected_version: 0, preview_id } } as const;
+  const disable_request = { action: "disable", request_id: "original-disable",
+    change: { confirmed: true, expected_version: 1 } } as const;
+  for (const disabled of [false, true]) {
+    const path = join(create_directory_for_tests(), "model.sqlite");
+    {
+      using sql = new DatabaseSync(path);
+      sql.exec(previous);
+      const insert = sql.prepare(`INSERT INTO model_config_changes
+        (version, expected_version, request_id, fingerprint, action, selection_json, changed_at) VALUES (?,?,?,?,?,?,?)`);
+      const fingerprint = (change: unknown[]) => createHash("sha256").update(JSON.stringify(change)).digest("hex");
+      insert.run(1, 0, import_request.request_id, fingerprint(["import", 0, preview_id]), "import", JSON.stringify(selection), 1);
+      if (disabled) insert.run(2, 1, disable_request.request_id, fingerprint(["disable", 1, null]), "disable", null, 2);
+    }
+    const db = await open_database(path);
+    try {
+      const version = disabled ? 2 : 1;
+      const config = await db.execute("get_model_config", undefined);
+      assert.equal(config.version, version);
+      assert.equal(config.apply_state, "applied");
+      assert.deepEqual(config.effective, { version, kind: disabled ? "disabled" : "managed", selection: disabled ? null : selection });
+      assert.deepEqual(await db.execute("get_model_config_confirmation", import_request),
+        { kind: "model_config_applied", action: "import", version: 1 });
+      if (disabled) assert.deepEqual(await db.execute("get_model_config_confirmation", disable_request),
+        { kind: "model_config_applied", action: "disable", version: 2 });
+    } finally {
+      await db.close();
+    }
+  }
+});
 
 test("opens a database built with standalone schema.sql and preserves committed data", async (t) => {
   const path = join(create_directory_for_tests(), "standalone.sqlite");

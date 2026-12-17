@@ -7,7 +7,7 @@ import type {
 } from "../contracts/protocols.js";
 import { run_model_binding, startup_model_binding } from "../contracts/model-config.js";
 import { define_operation } from "../store/db-operation.js";
-import { bind_run_model, get_model_config } from "../store/model-config.js";
+import { bind_run_model, get_effective_model_config } from "../store/model-config.js";
 import { failed_session_input } from "./session-queue.js";
 
 const identifier = z.string().min(1).refine(value => value.isWellFormed() && !value.includes("\0"));
@@ -176,8 +176,10 @@ export const run_operations = {
   }),
   claim_scope_work: define_operation("write", lease.extend({ scope_ref: identifier }), claim_scope_work),
   claim_model_scope_work: define_operation("write", lease.extend({ scope_ref: identifier, startup: startup_model_binding }),
-    (db, { startup, ...request }) => {
-      const config = get_model_config(db);
+    (db, { startup: startup_config, ...request }) => {
+      const config = get_effective_model_config(db);
+      const startup = config.kind === "startup" && config.selection
+        ? { kind: "reference" as const, selection: config.selection } : startup_config;
       const existing = db.prepare(`SELECT r.id,r.started_at,b.binding_json FROM agent_runs r
         LEFT JOIN run_model_bindings b ON b.run_id=r.id WHERE r.scope_id=? AND r.status IN ('queued','running')`)
         .get(request.scope_ref);
