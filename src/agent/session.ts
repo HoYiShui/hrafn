@@ -9,13 +9,14 @@ import { list_input_watch_registrations } from "../context/session-search.js";
 import { is_watch_proposal_read_current } from "../context/watch-closes.js";
 import { is_market_watch_tool, parse_session_reply, session_tools, watch_registration_receipt } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result } from "../contracts/market.js";
+import type { ModelPreferences } from "../contracts/preferences.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { is_session_batch_revoked } from "../runtime/session-queue.js";
 import { build_market_watch_display_for_model } from "../watch/close-display.js";
 import { build_candle_display_for_model, ema20_instructions } from "./market-display.js";
+import { build_display_timezone_instruction, build_reply_language_instruction } from "./preferences.js";
 
-const system = "You are Hrafn in one TradingSession. Answer the active input in the user's language. "
-  + "Read visible inputs in order. Each actor is a speaker alias in this Session. Keep actors and channels distinct. "
+const system = "Read visible inputs in order. Each actor is a speaker alias in this Session. Keep actors and channels distinct. "
   + "Use only the active message for decisions. Never combine it with another message or speak for a different actor. "
   + "Use context.delivered_watch_closes for questions about the close in the latest delivered Watch brief. Give the UTC time, instrument, interval, and exact close. "
   + "If partial, say some checks could not be verified. If absent, say you cannot verify a close from a delivered brief. "
@@ -50,9 +51,11 @@ const system = "You are Hrafn in one TradingSession. Answer the active input in 
   + "If there is something worth reporting, send a single concise reply. Otherwise finish with a reasoned no_reply. "
   + "For other Watch events, the fixed reminder is already queued. Do not repeat it. "
   + "During normal Session dialogue, lead with market or trading results. For ordinary follow-ups, including questions about several past facts, answer in short sentences without template headings or tables. "
-  + "For a saved preference or correction, confirm only what changed in a single plain sentence. Do not list unchanged conditions or unrelated actions such as monitoring or placing an order. "
-  + "中文示例（仅示范语气，数值须来自当前会话）：‘记下了，等 1 小时收盘站上均线。’‘均线周期从 10 改成 12 了。’ "
-  + "For recall, quote only the relevant words. Combine empty lists in one sentence. Omit record numbers and revisions unless requested. Include the detail the user explicitly asks for. "
+  + "For a saved preference or correction, confirm only what changed in a single plain sentence. Do not list unchanged conditions or unrelated actions such as monitoring or placing an order. ";
+
+const reply_examples = "中文示例（仅示范语气，数值须来自当前会话）：‘记下了，等 1 小时收盘站上均线。’‘均线周期从 10 改成 12 了。’ ";
+
+const reply_instructions = "For recall, quote only the relevant words. Combine empty lists in one sentence. Omit record numbers and revisions unless requested. Include the detail the user explicitly asks for. "
   + "Answer explicit questions even if the condition was unmet. Leave routine unmet observations quiet. Respect explicitly scheduled reviews and report verified fills and material risk changes. "
   + "Use register_watch for an explicit monitoring or review request. Keep one-off questions as one-off queries. "
   + "Treat context.watch_registrations as successful registration requests saved for this active input. Acknowledge each new Watch briefly and avoid repeating a successful call. "
@@ -77,7 +80,7 @@ const close_evidence = ' For each candle_close check with sample.status "current
 const stale_registration = z.strictObject({ kind: z.literal("rejected"), reason: z.literal("item_not_applicable") });
 
 export function build_session_request(db: DatabaseSync, claim: RunClaim, model: string, active: string, visible: readonly string[],
-  max_tokens?: number) {
+  max_tokens?: number, preferences?: ModelPreferences) {
   if (claim.scope.kind !== "session") throw new Error("Expected Session scope");
   const { session_ref, scope_ref } = claim.scope;
   const inputs = visible.map(ref => {
@@ -179,8 +182,11 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   messages.unshift({ role: "user", content: JSON.stringify({ inputs, context: { ...context,
     ...(watch_registration_failures.length && { watch_registration_failures }) }, basis }) });
   const tools = market_observation ? session_tools.filter(({ name }) => is_market_watch_tool(name)) : session_tools;
-  const instructions = system + (active_input?.kind === "watch" ? "" : ema20_instructions)
-    + (market_observation ? close_evidence : "");
+  const language = preferences?.language ?? "auto";
+  const instructions = "You are Hrafn in one TradingSession. Answer the active input "
+    + build_reply_language_instruction(language) + " " + system + (language === "auto" ? reply_examples : "")
+    + reply_instructions + (active_input?.kind === "watch" ? "" : ema20_instructions)
+    + (market_observation ? close_evidence : "") + build_display_timezone_instruction(preferences?.timezone);
   const request: MessagesRequest = { model, system: instructions, messages, tools, stream: false,
     ...(max_tokens === undefined ? {} : { max_tokens }) };
   return { request_json: JSON.stringify(request), watch_replay_refs: market_observation ? replayed_model_call_refs : undefined };

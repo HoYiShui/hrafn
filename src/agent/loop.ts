@@ -7,6 +7,7 @@ import { parse_session_reply, session_access } from "../contracts/conversation.j
 import { is_model_session_context_current } from "../context/conversation.js";
 import { build_session_request } from "./session.js";
 import { build_general_request } from "./general.js";
+import { get_model_preferences, get_model_preferences_from_run } from "./preferences.js";
 import type {
   CheckpointRef, GeneralInputCheckpoint, GeneralInputRef, InputRef, ModelCallRef,
   ModelInputBinding, RunRef, SessionInputCheckpoint, StepRef, ToolCallRef,
@@ -280,14 +281,18 @@ function prepare_run_step(db: DatabaseSync, { claim, model: plan, batch_size = 3
     fail_run(db, claim, "access_denied");
     return { kind: "blocked" };
   }
+  const preferences = plan.provider === "anthropic"
+    ? (prior ? get_model_preferences_from_run(db, run) : get_model_preferences(db, claim.scope)) : undefined;
   const session_request = !("request_json" in plan) && claim.scope.kind === "session"
-    ? build_session_request(db, claim, plan.model, identifier.parse(input.active_input_ref), input.visible_input_refs, plan.max_tokens)
+    ? build_session_request(db, claim, plan.model, identifier.parse(input.active_input_ref), input.visible_input_refs,
+      plan.max_tokens, preferences)
     : undefined;
   const model = "request_json" in plan ? plan : { provider: plan.provider, model: plan.model,
     request_json: session_request?.request_json ?? build_general_request(db, claim, plan.model, input.active_input_ref,
-      prior && get_tool_batch(db, claim, prior), plan.max_tokens) };
+      prior && get_tool_batch(db, claim, prior), plan.max_tokens, preferences) };
   const step = start_step(db, run, "model", now);
   const call = model_call_ref.parse(randomUUID());
+  if (!prior && preferences) append_checkpoint(db, run, step, preferences, now);
   const replayed_model_call_refs = session_request?.watch_replay_refs;
   if (replayed_model_call_refs) {
     append_checkpoint(db, run, step, { version: 1, kind: "watch_request", model_call_ref: call, replayed_model_call_refs,
