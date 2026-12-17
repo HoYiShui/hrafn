@@ -588,13 +588,13 @@ function list_testnet_order_status_matches(row: Row, request: TestnetRequest, ob
 function apply_testnet_observations(db: DatabaseSync, row: Row, request: TestnetRequest,
   order_statuses: ReturnType<typeof list_testnet_order_status_matches>, claims: ReturnType<typeof list_testnet_order_oid_claims>,
   fills: readonly FillEvidence[], coverage: HistoryCoverage | undefined, has_prior_fill_evidence_gap: boolean,
-  prior_outside_fill_ids: readonly string[], now: number, delivery: TestnetNoticeDelivery) {
+  prior_outside_fill_ids: readonly string[], prior_pending_ioc_type: boolean, now: number, delivery: TestnetNoticeDelivery) {
   const identities = order_statuses.map(({ identity }) => identity);
   const has_protection = identities.length > 1;
   const snapshots_by_oid = has_protection ? list_testnet_order_snapshots_by_oid(db, row) : undefined;
   const oids = request.operation_key === "place" ? get_testnet_order_oids_by_cloid(claims, order_statuses) : undefined;
   let target_verified = false;
-  let pending_ioc_type = false;
+  let pending_ioc_type = prior_pending_ioc_type;
   for (const { identity, matches } of order_statuses) {
     for (const match of matches) {
       if (match.pending_ioc_type) get_testnet_order_owner(db, row, request, identity, match.observation.fact.exchange_order_id);
@@ -614,6 +614,8 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
     }
     if (!match.verified) throw new TestnetEvidenceConflict();
     record_testnet_order(db, row, request, identity, match, now, delivery, snapshots_by_oid);
+    // Only a new, fully typed terminal status that passes ownership checks can clear this hold.
+    if (identity.time_in_force === "Ioc") pending_ioc_type = false;
     if (request.operation_key === "cancel") target_verified = true;
   }
   const saved = list_testnet_observed_orders(db, row, request);
@@ -799,7 +801,7 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
   const state = parent_unknown ? "unknown"
     : request.operation_key === "cancel" ? get_testnet_cancel_outcome(db, row, parent, target_verified)
     : parent.status === "rejected" ? "failed" : "succeeded";
-  return { state, complete: state !== "unknown" && complete, evidence, pending_fills_truncated,
+  return { state, complete: state !== "unknown" && complete, evidence, pending_ioc_type, pending_fills_truncated,
     pending_fills: pending_fills.slice(0, available_pending_slots).concat(retained_unbooked_fills),
     deferred_child_fills: pending_fills.slice(available_pending_slots), outside_fill_ids: outside?.outside_fill_ids } as const;
 }
@@ -820,7 +822,8 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
   if (!selected || args.revision !== selected.row.revision) return;
   const { request, row, history, fills_since } = selected;
   const stored = db.prepare(`SELECT coalesce(j.error_json,'{}') progress,
-    p.execution_json->>'attempt_ref'=j.attempt_id AND p.execution_json->>'history_complete'=0 incomplete_history
+    p.execution_json->>'attempt_ref'=j.attempt_id AND p.execution_json->>'history_complete'=0 incomplete_history,
+    p.execution_json->>'attempt_ref'=j.attempt_id AND p.execution_json->>'state'='unknown' unknown_outcome
     FROM jobs j JOIN proposal_items p ON p.id=? WHERE j.id=?`).get(row.item_ref, row.job_ref);
   const progress = reconciliation_progress.parse(JSON.parse(z.string().parse(stored?.progress)));
   // Legacy attempts reset the retry count on a known outcome, even when a child was still missing.
@@ -870,6 +873,9 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
   let conflict = false;
   let placement_conflict = false;
   let order_evidence_conflict = progress.order_evidence_conflict;
+  // Older IOC jobs retained an unknown summary after an untyped read.
+  let pending_ioc_type = progress.pending_ioc_type === true || (stored?.unknown_outcome === 1
+    && request.operation_key === "place" && request.orders[0]?.time_in_force === "Ioc");
   let cancel_status: StatusEvidence | undefined;
   db.exec("SAVEPOINT testnet_evidence");
   try {
@@ -885,7 +891,9 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
       if (progress.reason === "conflict" || (request.operation_key === "place" && request.orders.length > 1
         && has_testnet_protection_conflict(db, row))) throw new TestnetEvidenceConflict();
       const observed = apply_testnet_observations(db, row, request, order_statuses, claims, evidence, coverage,
-        legacy_fill_evidence_gap || fill_evidence_truncated || saturated_millisecond, progress.outside_fill_ids ?? [], now, delivery);
+        legacy_fill_evidence_gap || fill_evidence_truncated || saturated_millisecond,
+        progress.outside_fill_ids ?? [], pending_ioc_type, now, delivery);
+      pending_ioc_type = observed.pending_ioc_type;
       outside_fill_ids = observed.outside_fill_ids;
       result = observed;
     }
@@ -962,6 +970,7 @@ function apply_testnet_reconciliation(db: DatabaseSync, args: z.output<typeof ap
     history: conflict ? history : next_history,
     saturated_millisecond: saturated_millisecond || undefined,
     first_saturated_ms,
+    pending_ioc_type: pending_ioc_type || undefined,
     pending_fills: pending_fills.length > 0 || next_history || result.state === "unknown" ? [...pending_fills] : undefined,
     outside_fill_ids: outside_fill_ids?.length ? [...outside_fill_ids] : undefined,
     fill_evidence_truncated: fill_evidence_truncated || undefined,
