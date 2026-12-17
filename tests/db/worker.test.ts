@@ -90,6 +90,7 @@ test("unknown versions and unknown catalogs are rejected without changing the ex
     ["future", "PRAGMA user_version = 2"],
     ["empty-v1", "PRAGMA user_version = 1"],
     ["foreign-v1", "CREATE TABLE unrelated (id INTEGER); PRAGMA user_version = 1"],
+    ["partial-preferences", `${schema}\nDROP TABLE preference_requests;`],
   ] as const) {
     const path = join(dir, `${name}.sqlite`);
     {
@@ -123,8 +124,33 @@ test("independent processes converge on one initialized file and enforce connect
     assert.deepEqual(await proc.exit, [0, null]);
   }
   using db = new DatabaseSync(path);
-  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 31);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 33);
 });
+
+for (const before_market of [false, true]) {
+  test(`upgrades the recognized catalog ${before_market ? "before market sampling" : "before preferences"} and preserves Sessions`, async () => {
+    const path = join(create_directory_for_tests(), "previous.sqlite");
+    {
+      using db = new DatabaseSync(path);
+      db.exec(schema);
+      db.exec("DROP TABLE preference_requests; DROP TABLE preferences;");
+      if (before_market) db.exec("DROP TABLE market_watch_state;");
+      db.exec(`INSERT INTO trading_systems VALUES ('system', 'Synthetic', 'draft', 0, 0);
+        INSERT INTO trading_sessions (id, system_id, status, route_json, schema_version, created_at)
+          VALUES ('session', 'system', 'active', '{}', 1, 0);`);
+    }
+    for (let i = 0; i < 2; i++) {
+      const db = await open_database(path);
+      await db.close();
+    }
+    using read = new DatabaseSync(path, { readOnly: true });
+    for (const table of ["preferences", "preference_requests", "market_watch_state"]) {
+      assert.equal(read.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n, 0);
+    }
+    assert.equal(read.prepare("SELECT status FROM trading_sessions WHERE id = 'session'").get()?.status, "active");
+    assert.deepEqual(read.prepare("PRAGMA foreign_key_check").all(), []);
+  });
+}
 
 test("opens a database built with standalone schema.sql and preserves committed data", async (t) => {
   const path = join(create_directory_for_tests(), "standalone.sqlite");

@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { on } from "node:events";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { ApiConfig } from "../../bootstrap/config.js";
+import { is_preference_path } from "../../contracts/preferences.js";
 import { parse_json_with_unique_keys } from "../../contracts/strict-json.js";
 import { max_body_bytes } from "./protocol.js";
 
@@ -77,12 +78,17 @@ export async function start_http(
   route: (request: ApiRequest) => Promise<ApiResponse>,
   shutdown: AbortSignal,
 ) {
-  const expected = hash_header(`Bearer ${config.auth_token}`);
+  const api_auth = config.auth_token && hash_header(`Bearer ${config.auth_token}`);
+  const preference_auth = config.config_auth_token && hash_header(`Bearer ${config.config_auth_token}`);
   const active = new Set<Promise<void>>();
 
   async function respond(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const target = req.url;
+    const query_start = target?.indexOf("?") ?? -1;
+    const pathname = query_start === -1 ? target : target?.slice(0, query_start);
+    const expected = pathname && is_preference_path(pathname) ? preference_auth : api_auth;
     const auth = req.headersDistinct.authorization;
-    if (auth?.length !== 1 || auth[0] === undefined || !timingSafeEqual(hash_header(auth[0]), expected)) {
+    if (!expected || auth?.length !== 1 || auth[0] === undefined || !timingSafeEqual(hash_header(auth[0]), expected)) {
       write_response(res, 401, { error: { code: "UNAUTHORIZED" } }, true);
       return;
     }
@@ -97,13 +103,10 @@ export async function start_http(
       if (req.headers.expect && req.headers.expect.toLowerCase() !== "100-continue") {
         reject_http(417, "EXPECTATION_FAILED");
       }
-      const target = req.url;
-      if (!target?.startsWith("/") || target.startsWith("//") || target.includes("\\") || target.includes("#")) {
+      if (!pathname || !target?.startsWith("/") || target.startsWith("//") || target.includes("\\") || target.includes("#")) {
         reject_http(400, "INVALID_REQUEST");
       }
       signal.throwIfAborted();
-      const query_start = target.indexOf("?");
-      const pathname = query_start === -1 ? target : target.slice(0, query_start);
       const search = query_start === -1 ? "" : target.slice(query_start);
       try {
         decodeURIComponent(search);

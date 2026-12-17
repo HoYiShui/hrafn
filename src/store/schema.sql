@@ -64,6 +64,25 @@ CREATE TABLE trading_sessions (
 ) STRICT;
 CREATE UNIQUE INDEX one_active_session_per_system ON trading_sessions(system_id) WHERE status='active';
 
+CREATE TABLE preferences (
+    scope_key TEXT PRIMARY KEY,
+    session_id TEXT REFERENCES trading_sessions(id),
+    version INTEGER NOT NULL CHECK (version BETWEEN 1 AND 9007199254740991),
+    language TEXT CHECK (length(language) BETWEEN 1 AND 64),
+    timezone TEXT CHECK (length(timezone) BETWEEN 1 AND 64),
+    CHECK ((scope_key='global' AND session_id IS NULL) OR
+           (scope_key<>'global' AND session_id IS NOT NULL AND scope_key=session_id))
+) STRICT;
+CREATE TRIGGER preferences_no_delete BEFORE DELETE ON preferences BEGIN SELECT RAISE(ABORT,'preserve preference version'); END;
+
+CREATE TABLE preference_requests (
+    request_id TEXT PRIMARY KEY CHECK (length(request_id) BETWEEN 1 AND 128),
+    fingerprint TEXT NOT NULL CHECK (length(fingerprint)=64),
+    version INTEGER NOT NULL CHECK (version BETWEEN 1 AND 9007199254740991)
+) STRICT;
+CREATE TRIGGER preference_requests_no_update BEFORE UPDATE ON preference_requests BEGIN SELECT RAISE(ABORT,'immutable preference request'); END;
+CREATE TRIGGER preference_requests_no_delete BEFORE DELETE ON preference_requests BEGIN SELECT RAISE(ABORT,'preserve preference request'); END;
+
 -- Runtime ownership is independent of trading identity. No synthetic Session.
 CREATE TABLE conversation_scopes (
     id TEXT PRIMARY KEY,
