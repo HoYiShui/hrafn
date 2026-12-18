@@ -291,3 +291,70 @@ test("named Messages targets share C1 selection, retain Run bindings, and stop o
   assert.equal(stopped.status, 0, stopped.stderr);
   assert_redacted(stopped.stdout + stopped.stderr);
 });
+
+test("global model status keeps the startup reference effective after the first named candidate fails", { timeout: 60_000 }, async t => {
+  const core = await create_core_fixture_for_tests(t);
+  const startup = await start_target_for_tests(t, "startup");
+  const candidate = await start_target_for_tests(t, "candidate");
+  const directory = mkdtempSync(join(realpathSync(tmpdir()), "hrafn-provider-fallback-"));
+  const store = open_agent_secret_store(directory);
+  const startup_ref = store.register_credential({ purpose: "messages", base_url: startup.base_url, api_key: startup.key }).credential_ref;
+  const candidate_ref = store.register_credential({ purpose: "messages", base_url: candidate.base_url, api_key: candidate.key }).credential_ref;
+  const management = { CONFIG_AUTH_TOKEN: randomUUID() };
+  const shared = { HRAFN_DB_PATH: core.db, TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID(),
+    HRAFN_AGENT_CONFIG_PORT: String(await reserve_port_for_tests()) };
+  const agent_env = { ...shared, HRAFN_AGENT_SECRET_DIR: directory, HRAFN_MODEL_CREDENTIAL_REF: startup_ref, LLM_MODEL: "shared" };
+  let agent: ReturnType<typeof run_entry_for_tests> | undefined;
+  t.after(async () => {
+    agent?.child.kill("SIGKILL");
+    await agent?.finished;
+    rmSync(directory, { recursive: true, force: true });
+  });
+  async function start_agent_for_tests() {
+    const proc = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], agent_env);
+    agent = proc;
+    await wait_for_for_tests(() => proc.stdout.includes('"kind":"agent_ready"') || proc.child.exitCode !== null, 15_000);
+    if (proc.child.exitCode !== null) assert.fail((await proc.finished).stderr);
+    return proc;
+  }
+  async function cli(args: string[], input?: object) {
+    const result = await core.cli(args, input && JSON.stringify(input), management);
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  }
+  function confirmation_flags(preview: { expected_version: number; preview_id: string }) {
+    return ["--confirm", "--expected-version", String(preview.expected_version), "--preview-id", preview.preview_id, "--request-id", randomUUID()];
+  }
+  await core.start({ ...shared, ...management });
+  const first_agent = await start_agent_for_tests();
+  const provider = { name: candidate.name, protocol: "messages", base_url: candidate.base_url, credential_ref: candidate_ref,
+    timeout_ms: 8000, models: [{ model: "shared", max_tokens: 100 }] };
+  const add = ["provider", "add"];
+  await cli([...add, ...confirmation_flags(await cli([...add, "--dry-run"], provider))], provider);
+  const use = ["model", "use", candidate.name, "shared"];
+  const preview = await cli([...use, "--dry-run"]);
+  first_agent.child.kill("SIGTERM");
+  assert.equal((await first_agent.finished).status, 0);
+  await cli([...use, ...confirmation_flags(preview)]);
+  store.revoke_credential(candidate_ref);
+  await start_agent_for_tests();
+
+  using sql = new DatabaseSync(core.db, { readOnly: true, timeout: 1000 });
+  const applied = sql.prepare("SELECT apply_state FROM model_config_history WHERE version=1");
+  await wait_for_for_tests(() => applied.get()?.apply_state === "failed");
+  assert.equal((await core.api("/v1/messages", { method: "POST", id: randomUUID(), body: { text: "startup still serving" } })).status, 201);
+  await wait_for_for_tests(() => startup.calls.length === 1);
+  assert.equal(candidate.calls.length, 0);
+
+  const status = await cli(["config", "status", "model"]);
+  const response = await fetch(`http://127.0.0.1:${core.port}/v1/config/status/model`, {
+    headers: { authorization: `Bearer ${management.CONFIG_AUTH_TOKEN}`, "x-hrafn-model-status": "candidate" },
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), status);
+  assert.deepEqual([status.desired_version, status.effective_version, status.apply_state, status.apply_failure_reason, status.state, status.failure_reason],
+    [1, 0, "failed", "AGENT_CREDENTIAL_UNAVAILABLE", "ready_for_new_runs", null]);
+  assert.equal(status.selection.credential_ref, candidate_ref);
+  assert.equal(status.effective_selection.credential_ref, startup_ref);
+});
