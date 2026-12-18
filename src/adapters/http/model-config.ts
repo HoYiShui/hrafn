@@ -131,7 +131,7 @@ export function create_agent_model_probe(db: Database, path: string, get_startup
     const legacy_status = request.pathname === model_status_path && request.get_header(model_status_header) !== candidate_model_status;
     const config = await db.execute(legacy_status ? "get_legacy_model_config" : "get_model_config", undefined, request.signal);
     let startup: StartupModel | undefined;
-    if (config.kind === "startup") {
+    if (config.effective.kind === "startup" && !config.effective.selection) {
       try { startup = get_startup(); } catch { /* Report only the unavailable state. */ }
     }
     if (request.pathname === model_import_path) {
