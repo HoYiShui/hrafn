@@ -13,10 +13,13 @@ import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { z } from "zod";
 import { build_role_env } from "../../src/bootstrap/config.js";
+import { exchange_change, exchange_import_path, exchange_path, exchange_preview, exchange_receipt } from "../../src/contracts/exchange-connections.js";
 import { testnet_job, type TestnetGrant } from "../../src/contracts/hl-testnet.js";
 import { market_snapshot_result } from "../../src/contracts/market.js";
 import { order_publication } from "../../src/contracts/order-proposals.js";
 import { session_history_page } from "../../src/contracts/session-history.js";
+import { testnet_execution_operations } from "../../src/trading/hl-testnet-execution.js";
+import { get_testnet_execution_target } from "../../src/trading/hl-testnet-grant.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 
 const display = z.object({ approve: z.looseObject({}) });
@@ -79,6 +82,67 @@ test("official HTTP entry requires a separate Testnet grant and approves only th
   assert.equal((await post(authorization, { action: "revoke", expected_revision: 1, confirmed: true })).revision, 2);
   assert.equal((await post(path, stale.approve)).state, "refused");
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+
+  assert.equal((await post(authorization, { action: "grant", expected_revision: 2, confirmed: true })).revision, 3);
+  core.child.kill("SIGTERM");
+  assert.equal((await core.finished).status, 0);
+  const active_grant = { ...grant, grant_ref: randomUUID(), read_revision: 3, starts_at_ms: Date.now() - 1000,
+    expires_at_ms: Date.now() + 60_000 };
+  let submissions = 0;
+  const exchange = createServer(async (request, response) => {
+    if (request.url === "/exchange") submissions++;
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const query = z.object({ type: z.string(), user: z.string() }).safeParse(JSON.parse(Buffer.concat(chunks).toString()));
+    if (request.url === "/info" && query.success && query.data.user === account_address) {
+      if (query.data.type === "userRole") return response.end(JSON.stringify({ role: "user" }));
+      if (query.data.type === "subAccounts") return response.end("[]");
+    }
+    return response.writeHead(503).end();
+  });
+  exchange.listen(0, "127.0.0.1");
+  await once(exchange, "listening");
+  t.after(() => { exchange.closeAllConnections(); exchange.close(); });
+  const address = exchange.address();
+  assert.ok(address && typeof address !== "string");
+  const management_token = randomUUID();
+  const start = () => app.start({ ...env, CONFIG_AUTH_TOKEN: management_token, HL_C3_FIXTURE_CORE: "true",
+    HL_TESTNET_FIXTURE_URL: `http://127.0.0.1:${address.port}`, HRAFN_HL_TESTNET_EXECUTE: "true",
+    HRAFN_HL_TESTNET_SIGNING_KEY: synthetic_key, HRAFN_HL_TESTNET_GRANT: JSON.stringify(active_grant) }, entry);
+  core = await start();
+  const queued = publication.parse(await post(path, { kind: "order", items: [intent] }));
+  assert.equal((await post(path, queued.approve)).state, "approved");
+  const old_item = queued.approve.args.item_refs[0]!;
+  assert.equal(get_testnet_execution_target(db, active_grant, Date.now())?.account.kind, "direct");
+
+  async function change_connection(edit: z.infer<typeof exchange_change>["edit"]) {
+    async function manage(route: string, body: object) {
+      const response = await fetch(`http://127.0.0.1:${app.port}${route}`, { method: "POST", body: JSON.stringify(body),
+        headers: { authorization: `Bearer ${management_token}`, "content-type": "application/json", "idempotency-key": randomUUID() },
+        signal: AbortSignal.timeout(6000) });
+      assert.equal(response.status, 200, await response.clone().text());
+      return response.json();
+    }
+    const route = edit.action === "import" ? exchange_import_path : exchange_path;
+    const versioned = { schema_version: z.literal(1) };
+    const { expected_version, preview_id } = exchange_preview.extend(versioned).parse(await manage(`${route}/preview`, edit));
+    const change = exchange_change.parse({ edit, expected_version, preview_id, confirmed: true });
+    const receipt = exchange_receipt.extend(versioned).parse(await manage(route, change));
+    assert.equal(receipt.apply_state, "applied");
+    return receipt.connection_ref;
+  }
+  const connection_ref = await change_connection({ action: "import" });
+  assert.equal(get_testnet_execution_target(db, active_grant, Date.now()), undefined);
+  await change_connection({ action: "disable", connection_ref });
+  core.child.kill("SIGTERM");
+  assert.equal((await core.finished).status, 0);
+  await start();
+  assert.equal((await post(path, { kind: "order", items: [intent] })).state, "refused");
+  assert.equal(db.prepare("SELECT status FROM jobs WHERE kind='submit_order' AND item_id=?").get(old_item)?.status, "queued");
+  assert.equal(testnet_execution_operations.get_next_testnet_submission.run(db, active_grant), undefined);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM signer_nonces").get()?.n, 0);
+  assert.equal(submissions, 0);
 });
 
 const tests = [

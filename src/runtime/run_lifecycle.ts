@@ -8,6 +8,7 @@ import type {
 import { run_model_binding, startup_model_binding } from "../contracts/model-config.js";
 import { define_operation } from "../store/db-operation.js";
 import { bind_run_model, get_effective_model_config } from "../store/model-config.js";
+import { bind_model_parameters, get_effective_session_model } from "../store/session-model-config.js";
 import { failed_session_input } from "./session-queue.js";
 
 const identifier = z.string().min(1).refine(value => value.isWellFormed() && !value.includes("\0"));
@@ -178,22 +179,35 @@ export const run_operations = {
   claim_model_scope_work: define_operation("write", lease.extend({ scope_ref: identifier, startup: startup_model_binding }),
     (db, { startup: startup_config, ...request }) => {
       const config = get_effective_model_config(db);
+      const scope = db.prepare("SELECT session_id FROM conversation_scopes WHERE id=?").get(request.scope_ref);
+      const preference_scope = typeof scope?.session_id === "string"
+        ? { kind: "session" as const, session_ref: scope.session_id } : { kind: "global" as const };
+      const session = preference_scope.kind === "session" && config.kind !== "disabled"
+        ? get_effective_session_model(db, preference_scope) : null;
       const startup = config.kind === "startup" && config.selection
         ? { kind: "reference" as const, selection: config.selection } : startup_config;
       const existing = db.prepare(`SELECT r.id,r.started_at,b.binding_json FROM agent_runs r
         LEFT JOIN run_model_bindings b ON b.run_id=r.id WHERE r.scope_id=? AND r.status IN ('queued','running')`)
         .get(request.scope_ref);
-      if (config.kind === "startup" && startup.kind === "unavailable") {
+      if (!session?.selection && config.kind === "startup" && startup.kind === "unavailable") {
         if (typeof existing?.binding_json !== "string") return null;
         const binding = run_model_binding.safeParse(JSON.parse(existing.binding_json));
-        if (!binding.success || binding.data.kind !== "reference") return null;
+        if (!binding.success || (binding.data.kind !== "reference" && binding.data.kind !== "managed")) return null;
         const claim = claim_scope_work(db, request);
         return claim && { claim: { ...claim, bound_inputs_only: true as const }, binding: binding.data };
       }
       const claim = claim_scope_work(db, request);
       if (!claim) return null;
       const has_started = claim.run_ref === existing?.id && existing.started_at !== null;
-      return { claim, binding: bind_run_model(db, claim.run_ref, has_started, startup, config) };
+      const binding = bind_run_model(db, claim.run_ref, has_started, () => {
+        if (config.kind === "disabled") return { kind: "unavailable" };
+        if (session?.selection && preference_scope.kind === "session") {
+          return bind_model_parameters(db, preference_scope, { kind: "managed", version: session.version,
+            scope: preference_scope, selection: session.selection });
+        }
+        return bind_model_parameters(db, preference_scope, config.kind === "managed" ? config : startup);
+      });
+      return { claim, binding };
     }),
   renew_run_claim: define_operation("write", z.strictObject({ claim: run_claim, lease_ms: z.int().positive() }),
     (db, { claim, lease_ms }): RunClaim => {

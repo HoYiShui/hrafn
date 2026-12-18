@@ -17,6 +17,7 @@ import { market_watch_reply, market_watch_source } from "../../src/contracts/wat
 import type { RunClaim } from "../../src/runtime/run_lifecycle.js";
 import { run_transaction } from "../../src/store/db-connection.js";
 import { database_operations } from "../../src/store/db-operations.js";
+import { preference_operations } from "../../src/store/preferences.js";
 import { session_operations, type SessionRequest } from "../../src/tool_runtime/session.js";
 import { watch_operations } from "../../src/watch/events.js";
 import { registration_operations } from "../../src/watch/lifecycle.js";
@@ -1639,6 +1640,105 @@ test("cancelling ETH retires a queued mixed reply and evaluates only the BTC clo
   assert.equal(receipt.outcome.kind, "accepted");
   assert.equal(f.db.prepare("SELECT result_json FROM tool_calls WHERE id=?").get(receipt.tool_call_ref)?.result_json,
     JSON.stringify(receipt.outcome.value));
+});
+
+for (const mute_at of ["before observation", "during model processing", "after reply enqueue"]) {
+  test(`a same-slot Watch recheck preserves ordinary reminder mute applied ${mute_at}`, t => {
+    const f = start_siblings_for_tests(t, Date.UTC(2028, 2, 1));
+    const muted_receipt = { kind: "cancelled", reason: "ordinary_reminders_muted" };
+    const change_reminders = (action: "set" | "clear", expected_version: number) => {
+      assert.equal(f.run(preference_operations.update_preference, { scope: { kind: "session", session_ref: f.session_ref },
+        request_id: `synthetic-reminders-${action}`, change: { action, key: "ordinary_reminders", expected_version,
+          confirmed: true, ...(action === "set" ? { value: false } : {}) } }).kind, "applied");
+    };
+    f.deliver_for_tests("500");
+    f.cancel_for_tests(f.eth_ref);
+    const sibling = f.register_for_tests({ ...btc, purpose: "synthetic same-slot sibling" });
+    if (mute_at === "before observation") change_reminders("set", 0);
+    f.sample_for_tests(f.slot, "100");
+    const [original] = f.events_for_tests();
+    assert.ok(original);
+    const checks = sample_payload.parse(JSON.parse(original.payload_json)).checks;
+    assert.deepEqual(checks.map(check => check.watch_ref).sort(), [f.btc_ref, sibling].sort());
+    assert.ok(checks.every(check => check.disposition === "triggered"));
+    const observations = () => f.db.prepare("SELECT * FROM context_records WHERE source=? ORDER BY rowid").all(market_watch_source);
+    const retained = observations();
+    assert.ok(retained.length > 0);
+    if (mute_at !== "before observation") {
+      const model = f.start_model_for_tests();
+      assert.equal(model.step.input.active_input_ref, original.id);
+      if (mute_at === "during model processing") change_reminders("set", 0);
+      model.complete_for_tests("Synthetic mixed Watch reply");
+      assert.equal(f.replies_for_tests()[0]?.status, mute_at === "during model processing" ? "cancelled" : "queued");
+    }
+    if (mute_at === "after reply enqueue") change_reminders("set", 0);
+    const assert_muted = (reply: ReturnType<typeof f.replies_for_tests>[number] | undefined) => {
+      assert.equal(reply?.status, "cancelled");
+      assert.deepEqual(JSON.parse(z.string().parse(reply?.delivery_result_json)), muted_receipt);
+      assert.equal(reply?.attempts, 0);
+    };
+    const [original_reply] = f.replies_for_tests();
+    if (mute_at === "before observation") assert.equal(original_reply, undefined);
+    else assert_muted(original_reply);
+    const original_processing = f.events_for_tests()[0]?.processing_json;
+
+    change_reminders("clear", 1);
+    f.cancel_for_tests(sibling);
+    f.advance_for_tests();
+    f.recover_for_tests();
+    const events = f.events_for_tests();
+    assert.equal(events.length, 2);
+    const [retired, recheck] = events;
+    assert.ok(retired && recheck);
+    assert.equal(retired.payload_json, original.payload_json);
+    if (original_reply) assert.equal(retired.processing_json, original_processing);
+    assert.equal(JSON.parse(recheck.payload_json).slot_ms, f.slot);
+    assert.deepEqual(sample_payload.parse(JSON.parse(recheck.payload_json)).checks, [{ watch_ref: f.btc_ref, disposition: "triggered" }]);
+    assert.deepEqual(observations(), retained);
+
+    const next = f.start_model_for_tests();
+    assert.equal(next.step.input.active_input_ref, recheck.id);
+    next.complete_for_tests("Synthetic same-slot Watch reply");
+    const replies = f.replies_for_tests();
+    assert.equal(replies.length, original_reply ? 2 : 1);
+    if (original_reply) assert.deepEqual(replies[0], original_reply);
+    assert.equal(f.run(ops.claim_outbox_message, { owner: randomUUID(), now: Date.now() }), null);
+    assert_muted(replies.at(-1));
+
+    const next_slot = f.slot + hour;
+    t.mock.timers.setTime(next_slot + 11_000);
+    f.sample_for_tests(next_slot, "100");
+    const new_observation = f.events_for_tests().at(-1);
+    assert.ok(new_observation);
+    assert.equal(JSON.parse(new_observation.payload_json).slot_ms, next_slot);
+    const fresh = f.start_model_for_tests();
+    assert.equal(fresh.step.input.active_input_ref, new_observation.id);
+    fresh.complete_for_tests("Synthetic next-slot Watch reply");
+    const claim = f.claim_reply_for_tests();
+    assert.equal(claim.id, f.replies_for_tests().at(-1)?.id);
+    assert.equal(f.run(ops.is_outbox_claim_current, { ...claim, source, users: [user_id] }), true);
+  });
+}
+
+test("a scheduled discussion timer still has an authorized dispatch claim while ordinary reminders are muted", t => {
+  const f = start_siblings_for_tests(t);
+  f.deliver_for_tests("500");
+  assert.equal(f.run(preference_operations.update_preference, { scope: { kind: "session", session_ref: f.session_ref }, request_id: "mute-ordinary",
+    change: { action: "set", key: "ordinary_reminders", value: false, expected_version: 0, confirmed: true } }).kind, "applied");
+  const proposal = f.command_for_tests({ kind: "arrangement", arrangement: { judgment: "Observe", capital: "Synthetic", risk: "Review" } });
+  const decision = z.object({ kind: z.string(), args: z.looseObject({}) }).parse(proposal.approve);
+  const { proposal_ref } = f.command_for_tests({ ...decision, args: { ...decision.args, decision: "defer" } });
+  const due_at_ms = Date.now() + minute;
+  const timer = f.command_for_tests({ kind: "discussion_timer", proposal_ref, due_at_ms, purpose: "Synthetic review", time_zone: "UTC" });
+  f.command_for_tests(timer.approve);
+  t.mock.timers.setTime(due_at_ms);
+  f.advance_for_tests();
+  const reminder = f.db.prepare(`SELECT m.id,m.status FROM outbox_messages m JOIN inbox_events e ON m.scope_id=e.scope_id
+    AND m.dedupe_key='follow:'||e.id WHERE e.source='core:follow' AND e.payload_json->>'$.kind'='discussion_timer'`).get();
+  assert.equal(reminder?.status, "queued");
+  const claim = f.claim_reply_for_tests();
+  assert.equal(claim.id, reminder?.id);
+  assert.equal(f.run(ops.is_outbox_claim_current, { ...claim, source, users: [user_id] }), true);
 });
 
 test("a model already evaluating the mixed batch cannot commit its reply after ETH cancellation", t => {

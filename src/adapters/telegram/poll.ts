@@ -8,17 +8,19 @@ import type { TelegramProposalSends } from "./proposal-send.js";
 import { can_access_telegram, parse_telegram_input, parse_telegram_message_id, type TelegramAccess } from "./protocol.js";
 
 export type TelegramPollStatus = { last_poll_at: number | null; connected: boolean };
+export type TelegramPollCursor = { offset?: number; updated_at: number };
 
 export async function poll_telegram(
   db: Database, client: TelegramClient, access: TelegramAccess, status: TelegramPollStatus, sessions: SessionRuntime, signal: AbortSignal,
-  proposal_sends?: TelegramProposalSends,
+  proposal_sends?: TelegramProposalSends, handoff?: { cursor: TelegramPollCursor; connection_signal: AbortSignal },
 ): Promise<void> {
-  let offset: number | undefined;
-  let updated_at = 0;
+  const cursor: TelegramPollCursor = handoff?.cursor ?? { updated_at: 0 };
   try {
     while (!signal.aborted) {
-      if (Date.now() - updated_at > 86_400_000) offset = undefined;
-      const updates = await client.get_updates(offset, signal);
+      if (Date.now() - cursor.updated_at > 86_400_000) delete cursor.offset;
+      // On handoff, drain the old HTTP poll before issuing another one for this Bot.
+      const updates = await client.get_updates(cursor.offset, handoff?.connection_signal ?? signal);
+      signal.throwIfAborted();
       if (!updates) {
         status.connected = false;
         continue;
@@ -27,7 +29,7 @@ export async function poll_telegram(
       status.last_poll_at = Date.now();
       for (const update of updates.sort((a, b) => a.update_id - b.update_id)) {
         signal.throwIfAborted();
-        if (offset !== undefined && update.update_id < offset) continue;
+        if (cursor.offset !== undefined && update.update_id < cursor.offset) continue;
         const input = parse_telegram_input(update, access.source);
         if (input && can_access_telegram(access, input.target.chat_id, input.user_id)) {
           let proposal_send_wait: Promise<void> | undefined;
@@ -69,8 +71,8 @@ export async function poll_telegram(
           }, signal);
         }
         // Telegram acknowledges this offset on the next poll. Before that, a restart can redeliver.
-        offset = update.update_id + 1;
-        updated_at = Date.now();
+        cursor.offset = update.update_id + 1;
+        cursor.updated_at = Date.now();
       }
       if (updates.length === 0) await setTimeout(100, undefined, { signal });
     }

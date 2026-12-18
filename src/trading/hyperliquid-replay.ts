@@ -23,7 +23,7 @@ export const replay_job = JSON.stringify({ mode: "hyperliquid_replay" });
 
 export function get_replay_grant(db: DatabaseSync, account: ReplayAccount) {
   const view = account_read_operations.get_read_authorization.run(db, { account_ref: account.account_ref, configured: account });
-  return view?.account_facts && view.can_grant ? view.revision : undefined;
+  return view?.network === account.network && view.account_facts && view.can_grant ? view.revision : undefined;
 }
 
 export function prepare_replay_action(db: DatabaseSync, route: ReplayRoute, item_ref: string, intent: OrderIntentFields) {

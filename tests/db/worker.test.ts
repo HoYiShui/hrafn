@@ -13,9 +13,13 @@ import { get_database_info, initialize_connection, run_transaction } from "../..
 import { describe_failure } from "../../src/store/db-protocol.js";
 import { DatabaseError, open_database } from "../../src/store/db.js";
 import { dispatch_run_model, record_model_config_result_if_current } from "../../src/store/model-config.js";
+import { build_pre_exchange_schema_for_tests, build_pre_provider_schema_for_tests, build_pre_reminder_schema_for_tests,
+  build_pre_session_config_schema_for_tests, build_pre_telegram_config_schema_for_tests } from "./preference-schema-fixture.js";
 import { open_fixture_database_for_tests } from "./worker-fixture.js";
 
 const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
+const pre_provider_schema = build_pre_provider_schema_for_tests(schema);
+const fingerprint = (change: unknown[]) => createHash("sha256").update(JSON.stringify(change)).digest("hex");
 const worker_process = fileURLToPath(new URL("./worker-process.ts", import.meta.url));
 const busy_timeout_ms = 200;
 
@@ -97,6 +101,9 @@ test("unknown versions and unknown catalogs are rejected without changing the ex
     ["partial-model-config", `${schema}\nDROP TABLE run_model_bindings;`],
     ["partial-model-updates", `${schema}\nDROP TRIGGER model_config_updates_publish_import;`],
     ["partial-run-model-bindings", `${schema}\nDROP TRIGGER run_model_bindings_no_delete;`],
+    ["partial-telegram-config", `${schema}\nDROP TRIGGER telegram_config_changes_no_delete;`],
+    ["partial-exchange-config", `${schema}\nDROP TRIGGER exchange_connection_changes_no_delete;`],
+    ["partial-provider-config", `${schema}\nDROP TRIGGER model_provider_requests_update_test;`],
   ] as const) {
     const path = join(dir, `${name}.sqlite`);
     {
@@ -130,18 +137,29 @@ test("independent processes converge on one initialized file and enforce connect
     assert.deepEqual(await proc.exit, [0, null]);
   }
   using db = new DatabaseSync(path);
-  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 37);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 44);
 });
 
-for (const preceding_release of ["model config", "preferences", "market sampling"]) {
-  test(`upgrades the recognized catalog before ${preceding_release} and preserves Sessions`, async () => {
+const pre_config_schema = build_pre_exchange_schema_for_tests(build_pre_telegram_config_schema_for_tests(pre_provider_schema));
+const standalone_provider_schema = build_pre_exchange_schema_for_tests(build_pre_telegram_config_schema_for_tests(schema));
+for (const catalog of ["C2", "C4", "C5", "pre-exchange and Telegram config", "pre-model config", "pre-preferences", "pre-market sampling"]) {
+  test(`upgrades the ${catalog} catalog and preserves Sessions`, async () => {
     const path = join(create_directory_for_tests(), "previous.sqlite");
     {
       using db = new DatabaseSync(path);
-      db.exec(schema);
-      db.exec("DROP VIEW model_config_history; DROP TABLE model_config_updates; DROP TABLE run_model_bindings; DROP TABLE model_config_changes;");
-      if (preceding_release !== "model config") db.exec("DROP TABLE preference_changes; DROP TABLE preference_requests; DROP TABLE preferences;");
-      if (preceding_release === "market sampling") db.exec("DROP TABLE market_watch_state;");
+      if (catalog === "C2") db.exec(build_pre_telegram_config_schema_for_tests(pre_provider_schema));
+      else if (catalog === "C4") {
+        db.exec(standalone_provider_schema);
+        const objects = db.prepare("SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name").all();
+        assert.equal(fingerprint(objects), "8a941b6cbd4d69191a120e698fede8b3ea7dbc92b83c95dbb76883ad0bc61992");
+      } else if (catalog === "C5") db.exec(build_pre_exchange_schema_for_tests(pre_provider_schema));
+      else if (catalog === "pre-exchange and Telegram config") db.exec(pre_config_schema);
+      else {
+        db.exec(build_pre_reminder_schema_for_tests(pre_config_schema));
+        db.exec("DROP VIEW model_config_history; DROP TABLE model_config_updates; DROP TABLE run_model_bindings; DROP TABLE model_config_changes;");
+        if (catalog !== "pre-model config") db.exec("DROP TABLE preference_changes; DROP TABLE preference_requests; DROP TABLE preferences;");
+        if (catalog === "pre-market sampling") db.exec("DROP TABLE market_watch_state;");
+      }
       db.exec(`INSERT INTO trading_systems VALUES ('system', 'Synthetic', 'draft', 0, 0);
         INSERT INTO trading_sessions (id, system_id, status, route_json, schema_version, created_at)
           VALUES ('session', 'system', 'active', '{}', 1, 0);`);
@@ -151,7 +169,9 @@ for (const preceding_release of ["model config", "preferences", "market sampling
       await db.close();
     }
     using read = new DatabaseSync(path, { readOnly: true });
-    for (const table of ["preferences", "preference_requests", "preference_changes", "market_watch_state", "model_config_changes", "model_config_updates", "run_model_bindings"]) {
+    for (const table of ["preferences", "preference_requests", "preference_changes", "market_watch_state", "model_config_changes",
+      "model_config_updates", "run_model_bindings", "exchange_connections", "exchange_connection_accounts", "exchange_connection_changes",
+      "telegram_config_changes", "model_providers", "model_provider_requests"]) {
       assert.equal(read.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n, 0);
     }
     assert.equal(read.prepare("SELECT status FROM trading_sessions WHERE id = 'session'").get()?.status, "active");
@@ -160,7 +180,7 @@ for (const preceding_release of ["model config", "preferences", "market sampling
 }
 
 // The #66 catalog and SQL used by roles whose connections survive the upgrade.
-const legacy_model_schema = schema.replace(/CREATE TABLE model_config_changes \([\s\S]+?(?=CREATE TABLE run_model_bindings)/, `CREATE TABLE model_config_changes (
+const legacy_model_schema = build_pre_reminder_schema_for_tests(pre_provider_schema).replace(/CREATE TABLE model_config_changes \([\s\S]+?(?=CREATE TABLE run_model_bindings)/, `CREATE TABLE model_config_changes (
     version INTEGER PRIMARY KEY CHECK (version IN (1, 2)),
     expected_version INTEGER NOT NULL CHECK (expected_version = version - 1),
     request_id TEXT NOT NULL UNIQUE CHECK (length(request_id) BETWEEN 1 AND 128),
@@ -185,7 +205,6 @@ const import_request = { action: "import", request_id: "original-import",
   change: { confirmed: true, expected_version: 0, preview_id } } as const;
 const disable_request = { action: "disable", request_id: "original-disable",
   change: { confirmed: true, expected_version: 1 } } as const;
-const fingerprint = (change: unknown[]) => createHash("sha256").update(JSON.stringify(change)).digest("hex");
 
 function seed_legacy_model_for_tests(db: DatabaseSync) {
   db.exec(legacy_model_schema);
@@ -223,6 +242,82 @@ test("upgrades #66 import and disable receipts as already applied", async () => 
   }
 });
 
+test("upgrades 9a707ce and preserves exchange and Telegram receipts", async () => {
+  const path = join(create_directory_for_tests(), "9a707ce.sqlite");
+  const catalog_query = "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name";
+  const base_fingerprint = "42050f6da0ebf06127136fb9e57765556e3e2972c4dd5c7591cd8ac8b7ee5259";
+  const digest = "a".repeat(64);
+  {
+    using sql = new DatabaseSync(path);
+    sql.exec(pre_provider_schema);
+    assert.equal(fingerprint(sql.prepare(catalog_query).all()), base_fingerprint);
+    sql.prepare(`INSERT INTO exchange_connections (id, exchange, network, master_address, state, desired_version, effective_version)
+      VALUES ('connection', 'hyperliquid', 'TESTNET', ?, 'active', 1, 1)`).run(`0x${"1".repeat(40)}`);
+    sql.prepare(`INSERT INTO exchange_connection_changes
+      VALUES ('connection', 1, 'exchange-receipt', ?, 'connect', 'applied', NULL, 1, 1)`).run(digest);
+    sql.prepare(`INSERT INTO telegram_config_changes
+      VALUES (1, 0, 'telegram-receipt', ?, '{"action":"disable"}', '{"enabled":false}', NULL, 1, 'applied', NULL)`).run(digest);
+  }
+  for (let i = 0; i < 2; i++) {
+    const db = await open_database(path);
+    await db.close();
+  }
+  using sql = new DatabaseSync(path);
+  const objects = sql.prepare(catalog_query).all();
+  assert.equal(fingerprint(objects.filter(({ tbl_name }) => tbl_name !== "model_providers" && tbl_name !== "model_provider_requests")),
+    base_fingerprint);
+  assert.equal(sql.prepare("SELECT request_id FROM exchange_connection_changes WHERE apply_state='applied'").get()?.request_id, "exchange-receipt");
+  assert.equal(sql.prepare("SELECT request_id FROM telegram_config_changes WHERE apply_state='applied'").get()?.request_id, "telegram-receipt");
+  assert.equal(sql.prepare("SELECT count(*) AS count FROM model_providers").get()?.count, 0);
+  assert.equal(sql.prepare("SELECT count(*) AS count FROM model_provider_requests").get()?.count, 0);
+  assert.deepEqual(sql.prepare("PRAGMA foreign_key_check").all(), []);
+});
+
+test("opens the C1 database and preserves the current Messages selection and receipt", async () => {
+  const path = join(create_directory_for_tests(), "c1.sqlite");
+  {
+    using sql = new DatabaseSync(path);
+    sql.exec(pre_config_schema);
+    const catalog = sql.prepare("SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name").all();
+    assert.equal(fingerprint(catalog), "7297953d0159a2bfc543484d1252956002acdbd5f45e9b02f0c05a39dcf8e432");
+    sql.exec("INSERT INTO conversation_scopes (id, kind, created_at) VALUES ('general', 'general', 0)");
+    sql.prepare(legacy_model_write).run(1, 0, import_request.request_id, fingerprint(["import", 0, preview_id]), "import", JSON.stringify(selection), 1);
+  }
+  const db = await open_database(path);
+  try {
+    assert.deepEqual((await db.execute("get_model_config", undefined)).effective, { version: 1, kind: "managed", selection });
+    assert.deepEqual(await db.execute("get_model_config_confirmation", import_request),
+      { kind: "model_config_applied", action: "import", version: 1 });
+  } finally {
+    await db.close();
+  }
+});
+
+test("opens the integrated reminder and model catalog with its original receipts", async () => {
+  const path = join(create_directory_for_tests(), "integrated.sqlite");
+  {
+    using sql = new DatabaseSync(path);
+    sql.exec(build_pre_session_config_schema_for_tests(pre_provider_schema));
+    const catalog = sql.prepare("SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name").all();
+    assert.equal(fingerprint(catalog), "5b5c065caff7a30f16ec2229d4ff39c54e3dee90e9572bb613b3941c9d5530b5");
+    sql.exec(`INSERT INTO preferences (scope_key, version, ordinary_reminders) VALUES ('global', 1, 0);
+      INSERT INTO preference_requests VALUES ('mute', '${"a".repeat(64)}', 1);
+      INSERT INTO preference_changes (scope_key, version, expected_version, request_id, action, key, ordinary_reminders, changed_at)
+        VALUES ('global', 1, 0, 'mute', 'set', 'ordinary_reminders', 0, 1);`);
+    sql.prepare(legacy_model_write).run(1, 0, import_request.request_id, fingerprint(["import", 0, preview_id]), "import", JSON.stringify(selection), 1);
+  }
+  const db = await open_database(path);
+  try {
+    using sql = new DatabaseSync(path);
+    assert.equal(sql.prepare("SELECT request_id FROM preference_changes WHERE scope_key='global' AND version=1").get()?.request_id, "mute");
+    assert.equal(sql.prepare("SELECT ordinary_reminders FROM preferences WHERE scope_key='global'").get()?.ordinary_reminders, 0);
+    assert.deepEqual(await db.execute("get_model_config_confirmation", import_request),
+      { kind: "model_config_applied", action: "import", version: 1 });
+  } finally {
+    await db.close();
+  }
+});
+
 test("Core-first upgrade keeps unadopted selections off an already-open #66 Agent connection", async () => {
   const path = join(create_directory_for_tests(), "core-first.sqlite");
   using old_agent = new DatabaseSync(path, { timeout: 1000 });
@@ -234,7 +329,7 @@ test("Core-first upgrade keeps unadopted selections off an already-open #66 Agen
   const core = await open_database(path);
   try {
     const preview = await core.execute("get_model_apply_preview", candidate);
-    assert.ok(preview.preview_id);
+    assert.ok(preview.kind === "model_apply_preview" && preview.preview_id);
     const request = { action: "apply", request_id: "new-candidate",
       change: { confirmed: true, expected_version: 1, preview_id: preview.preview_id, selection: candidate } } as const;
     assert.equal((await core.execute("get_model_config", undefined)).version, 1);
@@ -248,7 +343,7 @@ test("Core-first upgrade keeps unadopted selections off an already-open #66 Agen
     assert.deepEqual([failed.apply_state, failed.effective.selection], ["failed", selection]);
     assert.deepEqual(read.get(), original);
     const next_preview = await core.execute("get_model_apply_preview", candidate);
-    assert.ok(next_preview.preview_id);
+    assert.ok(next_preview.kind === "model_apply_preview" && next_preview.preview_id);
     const next_request = { ...request, request_id: "valid-candidate",
       change: { ...request.change, expected_version: 2, preview_id: next_preview.preview_id } };
     assert.equal((await core.execute("apply_model_config", { request: next_request, selection: null })).kind, "model_config_applied");
@@ -257,7 +352,7 @@ test("Core-first upgrade keeps unadopted selections off an already-open #66 Agen
     assert.deepEqual(read.get(), original);
 
     const last_preview = await core.execute("get_model_apply_preview", candidate);
-    assert.ok(last_preview.preview_id);
+    assert.ok(last_preview.kind === "model_apply_preview" && last_preview.preview_id);
     const last_request = { ...request, request_id: "pending-at-stop",
       change: { ...request.change, expected_version: 3, preview_id: last_preview.preview_id } };
     assert.equal((await core.execute("apply_model_config", { request: last_request, selection: null })).kind, "model_config_applied");
@@ -313,7 +408,9 @@ test("Agent-first upgrade accepts immediate disable from an already-open #66 Cor
     assert.equal(dispatch_run_model(dispatch, false, handoff), undefined);
     const stopped = await agent.execute("get_model_config", undefined);
     assert.deepEqual([stopped.kind, stopped.version, stopped.effective.version], ["disabled", 2, 2]);
-    assert.equal((await agent.execute("get_model_apply_preview", selection)).conflict, "MODEL_DISABLED");
+    const preview = await agent.execute("get_model_apply_preview", selection);
+    assert.equal(preview.kind, "model_apply_preview");
+    assert.equal(preview.conflict, "MODEL_DISABLED");
   } finally {
     await agent.close();
   }

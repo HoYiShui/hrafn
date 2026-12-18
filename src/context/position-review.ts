@@ -4,7 +4,7 @@ import { z } from "zod";
 import { Finance } from "../adapters/exchanges/wire.js";
 import { telegram_target } from "../adapters/telegram/protocol.js";
 import type { Observation } from "../contracts/facts.js";
-import { get_read_grant_revision } from "../trading/account-read.js";
+import { get_available_read_grant_revision } from "../trading/account-read.js";
 import { has_demo_account, type BindingIdentity } from "../trading/bindings.js";
 
 type ObservedPosition = Extract<Observation["positions"], { kind: "known" }>["value"][number];
@@ -111,5 +111,5 @@ function is_review_basis_current(db: DatabaseSync, session_ref: string, ref: { k
   if (!account.success) return false;
   const basis = account.data;
   if (basis.source === "synthetic") return basis.grant_revision === null && has_demo_account(db, basis.account_ref);
-  return basis.grant_revision !== null && get_read_grant_revision(basis) === basis.grant_revision;
+  return basis.grant_revision !== null && get_available_read_grant_revision(db, basis) === basis.grant_revision;
 }

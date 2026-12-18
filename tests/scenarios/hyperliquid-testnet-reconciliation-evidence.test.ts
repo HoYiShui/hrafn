@@ -1091,8 +1091,12 @@ for (const over_quantity of [false, true]) {
     assert.deepEqual(f.place.run([], [later_parent, saved, legacy]), expected);
     assert.deepEqual(ledger(), saved_rows);
     assert.deepEqual(f.place.notices_for_tests(), notices);
-    if (over_quantity) assert.deepEqual(f.db.prepare(`SELECT content_json->>'$.quantity_conflict.child_quantity' quantity
-      FROM context_records WHERE source='hyperliquid:testnet:fill_conflict' AND quantity IS NOT NULL`).all().map(row => row.quantity), ["1.1"]);
+    if (over_quantity) {
+      assert.deepEqual(f.db.prepare(`SELECT content_json->>'$.quantity_conflict.child_quantity' quantity
+        FROM context_records WHERE source='hyperliquid:testnet:fill_conflict' AND quantity IS NOT NULL`).all().map(row => row.quantity), ["1.1"]);
+      assert.equal(f.db.prepare(`SELECT json_type(p.execution_json, '$.protection_coverage') coverage
+        FROM proposal_items p JOIN order_attempts a ON a.item_id=p.id WHERE a.id=?`).get(f.place.attempt_ref)?.coverage, null);
+    }
   });
 }
 

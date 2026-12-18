@@ -69,9 +69,23 @@ Use a new request ID for each new write across both scopes. Following an unknown
 
 HTTP clients can use `GET` or `POST` on `/v1/preferences/global` or `/v1/preferences/session/<session_ref>`. Send the management credential as a Bearer token. For `POST`, provide `Idempotency-Key`, `Content-Type: application/json`, and a body such as `{"action":"set","key":"language","value":"fr-FR","expected_version":0,"confirmed":true}`. For `clear`, omit `value`.
 
-General uses global values. A TradingSession uses its override for each setting with global fallback. The agent reads these settings when it first persists a model request for an AgentRun. CLI and HTTP writes can take effect on that boundary without a process restart. Retries resend the saved request. Later model requests in the same Run use the same language and timezone choices, including after a restart or a change of Active Input. A Run with a saved request from before this feature continues with its original behavior.
+General uses global values. A TradingSession uses its override for each setting with global fallback. The agent reads language and timezone when it first persists a model request for an AgentRun. CLI and HTTP writes can take effect on that boundary without a process restart. Retries resend the saved request. Later model requests in the same Run use the same language and timezone choices, including after a restart or a change of Active Input. A Run with a saved request from before this feature continues with its original behavior.
 
 `auto` follows the active user's language. An explicit language tag sets the language of model-generated replies. The built-in timezone has no effect on model requests until a timezone is explicitly set at global or Session scope. A configured timezone adds local display times alongside source timestamps in model-generated prose. Required UTC times, fixed notifications, sampling, candle close boundaries, trading semantics, and permissions retain their existing rules.
+
+### Ordinary reminders
+
+`ordinary_reminders` defaults to `true`. Set it globally or override it for an active TradingSession. A Session's explicit `false` mutes its ordinary reminders. `null` inherits the current global value. Read the target's `version` before each confirmed write. These commands assume both scopes start at version `0`.
+
+```sh
+mise exec -- pnpm --silent hrafn preferences global set ordinary_reminders true --expected-version 0 --request-id reminders-global --confirm
+mise exec -- pnpm --silent hrafn preferences "session:$sid" set ordinary_reminders false --expected-version 0 --request-id reminders-mute --confirm
+mise exec -- pnpm --silent hrafn preferences "session:$sid" clear ordinary_reminders --expected-version 1 --request-id reminders-inherit --confirm
+```
+
+The management API accepts the same key with a JSON boolean. For example, POST `{"action":"set","key":"ordinary_reminders","value":false,"expected_version":0,"confirmed":true}` to `/v1/preferences/session/<session_ref>`. The response to a read includes the explicit value and the effective value, source and source version.
+
+The setting takes effect without a restart and applies to outbound market Watch and scheduled observation reminders. Watch processing and retained observations continue. Muted reminders are recorded as cancelled and stay cancelled after unmuting. The Outbox checks the current preference before dispatch. A request that has already started retains its actual delivery outcome. Interactive replies, approval cards, scheduled discussion timers, evidence corrections, account and safety alerts, fills, protection failures and manual review notices retain their existing delivery and authorization rules.
 
 ## Check preference status
 
@@ -128,7 +142,109 @@ hrafn config status model
 
 The equivalent management calls are `POST /v1/config/model/apply/preview` with `{ "selection": ... }` and `POST /v1/config/model/apply` with the same `selection`, `confirmed: true`, `expected_version`, and `preview_id`. The confirmation requires `Idempotency-Key`. The `model_config_applied` receipt acknowledges the durable change. Status reports `desired_version`, `effective_version`, `apply_state`, and `apply_failure_reason`. While Agent is offline, `failure_reason` is `AGENT_UNAVAILABLE` and `effective_version` shows the last applied managed version, if any. An online Agent reports a null effective version when the effective credential is unavailable.
 
-Preview and confirmation make no supplier requests. Agent applies the latest confirmed candidate after checking the credential and destination locally. A failed candidate leaves the last authorized configuration available. Submit a new preview and confirmation to try a corrected candidate. Disable takes effect at commit, including when Agent is offline.
+Preview and confirmation make no supplier requests. Agent applies the latest confirmed candidate after checking the credential and destination locally. A failed candidate leaves the last authorized configuration available. Submit a new preview and confirmation to try a corrected candidate. `config disable model --dry-run` previews the stop across all scopes. Its API is `GET /v1/config/model/disable/preview`. Use its `preview_id` in the disable confirmation. Disable takes effect at commit, including when Agent is offline.
+
+## Preview call parameters or a connection preselection
+
+```sh
+hrafn preferences "session:$sid" set max_tokens 800 --dry-run
+hrafn preferences "session:$sid" set max_tokens 800 --confirm --expected-version "$version" --preview-id "$preview_id" --request-id tokens-1
+hrafn preferences "session:$sid" clear max_tokens --dry-run
+hrafn preferences global set default_connection example-connection --dry-run
+```
+
+For API previews, POST the `action`, `key` and, for `set`, the `value` to `/v1/preferences/global/preview` or `/v1/preferences/session/<session_ref>/preview`. Confirm against the original preferences route with the returned `expected_version` and `preview_id`, the same edit, `confirmed: true`, and `Idempotency-Key`. `default_connection`, `timeout_ms` and `max_tokens` require a preview. The original confirmation syntax for language, timezone and reminders remains supported.
+
+`timeout_ms` and `max_tokens` resolve independently. A Session value overrides the global value for that field. A null effective preference uses the selected Messages model's configured default. A Run records the resolved parameters with its model selection at claim time. `default_connection` is the connection reference to preselect in a future connection picker. The existing AccountBinding and approval flow continues to authorize Account access independently.
+
+## Select a Messages model for one Session
+
+```sh
+printf '%s\n' "$selection" | hrafn config apply "model:session:$sid" --dry-run
+printf '%s\n' "$selection" | hrafn config apply "model:session:$sid" --confirm --expected-version "$version" --preview-id "$preview_id" --request-id session-model-1
+hrafn config status "model:session:$sid"
+hrafn config clear "model:session:$sid" --dry-run
+hrafn config clear "model:session:$sid" --confirm --expected-version "$version" --preview-id "$preview_id" --request-id session-model-2
+```
+
+Use the version and ID from each command's own preview. The API uses `POST /v1/config/model/session/<session_ref>/preview` with `{ "selection": ... }`, and `POST /v1/config/model/session/<session_ref>` with the same selection and the usual confirmation fields and request ID. A null selection clears the override and resumes inheritance for new Runs. The preview identifies the target and whether authorized Session conversation context can go there.
+
+When clearing to startup configuration, review the model, base URL and resolved call parameters in the preview. Legacy startup configuration shows `credential_ref: null`. If the startup target changes before confirmation, `PREVIEW_CONFLICT` requires a fresh preview. If the target cannot be verified or safely shown, the preview returns `STARTUP_TARGET_UNAVAILABLE` and a null `preview_id`. A confirmation in that state returns HTTP 409 and CLI exit code `10`. An effective managed default can be previewed and confirmed while Agent is offline.
+
+`GET /v1/config/status/model/session/<session_ref>` reports the Session's desired and applied versions, explicit selection, effective source and source version, resolved parameters, and current Agent availability. A revoked explicit selection remains visible with state `unavailable` until it is replaced or cleared.
+
+The exchange directory reads `effective.default_connection` as a preselection. Telegram delivery uses `effective.ordinary_reminders`. `config import --dry-run` covers the current Messages startup source.
+
+## Manage named Messages providers
+
+Use `CONFIG_AUTH_TOKEN` for `provider` and `model` commands. Register the credential with Agent and use its reference in `provider.json` with the same base URL. [Agent credential registration](../bootstrap/README.md#agent-模型凭据引用)
+
+```json
+{
+  "name": "local",
+  "protocol": "messages",
+  "base_url": "http://127.0.0.1:8787/",
+  "credential_ref": "00000000-0000-4000-8000-000000000001",
+  "timeout_ms": 30000,
+  "models": [{ "model": "example-model", "max_tokens": 1024, "default_max_tokens": 512 }]
+}
+```
+
+```sh
+hrafn provider add --dry-run < provider.json
+hrafn provider add --confirm --expected-version "$version" --preview-id "$preview_id" --request-id provider-add-1 < provider.json
+hrafn provider list
+hrafn model list
+hrafn provider test local example-model --dry-run
+hrafn provider test local example-model --confirm --expected-version "$version" --preview-id "$preview_id" --request-id provider-test-1
+hrafn provider disable local --dry-run
+```
+
+For each confirmation, use its own preview's `expected_version` and `preview_id` and a new request ID. Retry a disconnected confirmation with the same request ID and inputs. Only a confirmed `provider test` sends a probe. It sends one synthetic `Ping` with a one-token output limit. `provider disable` uses the same confirmation flags and prevents future dispatch to that provider, including for Runs with a saved binding.
+
+```sh
+hrafn model use local example-model --scope "session:$sid" --max-tokens 512 --dry-run
+hrafn model use local example-model --scope "session:$sid" --max-tokens 512 --confirm --expected-version "$version" --preview-id "$preview_id" --request-id model-use-1
+hrafn config status "model:session:$sid"
+hrafn model clear --scope "session:$sid" --dry-run
+```
+
+`model use` defaults to global scope and accepts `--timeout-ms` and `--max-tokens`. Review the preview's target and context notice before confirming. `model clear` uses the same confirmation flags and restores inheritance for new Runs in that Session. Existing Runs keep their saved selection.
+
+## Manage exchange connections
+
+Set `CONFIG_AUTH_TOKEN` for the management commands. Register a Hyperliquid main wallet by its public address and network, then sync the connection's sub-accounts.
+
+```sh
+hrafn exchange connect hyperliquid --network TESTNET --master "$master" --dry-run
+hrafn exchange connect hyperliquid --network TESTNET --master "$master" --confirm --expected-version "$version" --preview-id "$preview_id" --request-id exchange-connect-1
+hrafn exchange sync "$connection_ref" --dry-run
+hrafn exchange sync "$connection_ref" --confirm --expected-version "$version" --preview-id "$preview_id" --request-id exchange-sync-1
+hrafn exchange list
+hrafn account list --scope "session:$sid"
+hrafn config status exchange
+```
+
+Use each preview's `expected_version` and `preview_id` for its own confirmation. The account directory shows the account reference, alias, network, read authorization and current binding. Use the separate `account-read` and Session commands to grant reads and confirm a binding. The directory's preselection leaves the existing binding in effect.
+
+Use `exchange disable "$connection_ref" --dry-run` and the same confirmation flags to stop current reads through a connection. `config status exchange` shows the desired version, effective version and the latest apply result. A failed sync keeps the previous effective directory available. Retry a disconnected confirmation with the same request ID and payload to retrieve its receipt.
+
+Use `config import exchange --dry-run` to preview adoption of the startup Hyperliquid account. If that address is a sub-account, include `--master "$master"` in both preview and confirmation. A successful import preserves the account reference, read authorization and existing bindings, and Core switches to the managed source. Connect, sync and import use public Hyperliquid reads.
+
+The management API exposes `GET /v1/config/exchanges`, `GET /v1/config/accounts`, and `GET /v1/config/status/exchange`. Preview with `POST /v1/config/exchanges/preview` or `POST /v1/config/import/exchange/preview`. Confirm at the corresponding path without `/preview` with the preview's `edit`, `expected_version`, `preview_id`, `confirmed: true` and the `Idempotency-Key` header. [Exchange connection contract](../contracts/exchange-connections.ts)
+
+## Manage the Telegram channel
+
+Use `CONFIG_AUTH_TOKEN` with `hrafn config status telegram` or `hrafn channel status` to read the desired and effective versions, poll status, and application failures. `hrafn channel import` adopts the startup settings. To configure a new Bot, register its token with `hrafn channel credential` using the hidden terminal prompt, then rotate to the returned reference, set the allowlists, and enable the channel.
+
+```sh
+hrafn channel rotate --credential-ref "$ref" --dry-run
+hrafn channel allow --chats="$chat_id" --users "$user_id" --dry-run
+hrafn channel route --session "$sid" --chat-id="$chat_id" --topic-id "$topic_id" --dry-run
+hrafn channel route --session "$sid" --chat-id="$chat_id" --topic-id "$topic_id" --confirm --expected-version "$version" --preview-id "$preview_id" --request-id telegram-route-1
+```
+
+Use each operation's own `expected_version` and `preview_id` for confirmation. `channel unroute --session "$sid"` removes the Topic route, `channel disable` stops Telegram, and `channel revoke` also removes access to the active credential. General always uses the global scope. Each mapped Topic uses its assigned Session, and an unmapped Topic receives no reply. Credential rotation verifies the same Bot identity before transferring polling. The Outbox retains each original destination and checks current permissions before sending.
 
 ## Read Session facts
 

@@ -24,7 +24,7 @@ const model_credential_input = z.strictObject({ purpose, base_url, api_key });
 const credential_record = model_credential_input.extend({ credential_ref: model_credential_ref });
 export const max_model_credential_bytes = 16 * 1024;
 
-function normalize_credential_base_url(value: string, key: string): string {
+export function normalize_credential_base_url(value: string, key: string): string {
   const canonical = new URL(value).href;
   // Decode ASCII escapes independently so an unrelated malformed escape cannot hide a key.
   const decode_escapes = (url: string) => url.replace(/%([0-9a-f]{2})/gi, (_, byte: string) => String.fromCharCode(parseInt(byte, 16)));

@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { read_account, type ReadAccess } from "../adapters/exchanges/account.js";
 import { MarketFeed } from "../adapters/exchanges/feed.js";
 import type { Target } from "../adapters/exchanges/transport.js";
+import type { ConnectionTarget } from "../contracts/exchange-connections.js";
 import type { RoleConfig } from "../bootstrap/config.js";
 import type { AccountScope, FactRequest } from "../context/facts.js";
 import { get_read_grant_revision } from "../trading/account-read.js";
@@ -14,7 +15,12 @@ type Core = Extract<RoleConfig, { kind: "core" }>;
 export type FactSources = {
   market?: { feed: MarketFeed; network: string };
   accounts: readonly { ref: string; external_id: string; target: Target; access: ReadAccess }[];
+  hyperliquid_target?: (network: ConnectionTarget["network"]) => Target;
 };
+
+export function get_hyperliquid_target(sources: FactSources, network: ConnectionTarget["network"]): Target {
+  return sources.hyperliquid_target?.(network) ?? { kind: "exchange", network };
+}
 
 export function create_fact_sources(config: Core): FactSources {
   const accounts: FactSources["accounts"][number][] = [];
@@ -51,9 +57,12 @@ export function create_fact_reader(db: DatabaseClient<typeof session_operations>
     const { binding_ref, session_ref, generation, account_ref } = scope;
     const binding = { binding_ref, session_ref, generation, account_ref };
     const simulator = scope.demo ? refresh_simulated_account : undefined;
-    const source = get_read_grant_revision(scope) === undefined ? undefined : sources.accounts.find(s =>
-      s.ref === account_ref && s.access.exchange === scope.exchange && s.external_id === scope.external_account_id
-      && (s.target.kind === "replay" ? "replay" : s.target.network) === scope.network);
+    const { read_source } = scope;
+    const source = get_read_grant_revision(scope) === undefined || read_source?.kind === "disabled" ? undefined
+      : read_source?.kind === "connection"
+        ? { target: get_hyperliquid_target(sources, read_source.network), access: { exchange: "hyperliquid" as const, address: read_source.address } }
+        : sources.accounts.find(s => s.ref === account_ref && s.access.exchange === scope.exchange && s.external_id === scope.external_account_id
+          && (s.target.kind === "replay" ? "replay" : s.target.network) === scope.network);
     if (!simulator && !source) return denied;
     if (!refresh) return simulator ? { kind: "simulated" } : { kind: "stored" };
     let result: FactRequest["account"] = { kind: "unavailable", reason: "request_failed" };

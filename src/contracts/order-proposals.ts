@@ -40,6 +40,10 @@ export const order_intent = z.discriminatedUnion("action", [
     account_impact: field }),
   z.strictObject({ action: z.literal("cancel"), ...account, order_ref: uuid_ref<OrderRef>(), reason: field }),
 ]) satisfies z.ZodType<OrderIntent>;
+export const model_order_intent = z.discriminatedUnion("action", [
+  order_intent.options[0].omit({ account_ref: true, binding_ref: true }),
+  order_intent.options[1].omit({ account_ref: true, binding_ref: true }),
+]);
 const item_refs = z.array(z.uuid()).min(1).max(8).refine(ids => new Set(ids).size === ids.length);
 const orders = z.array(order_intent).min(1).max(8);
 export const order_proposal = z.strictObject({ kind: z.literal("order"), items: orders });

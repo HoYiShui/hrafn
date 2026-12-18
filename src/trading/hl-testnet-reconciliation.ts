@@ -767,8 +767,32 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
         { kind: "protection_failed", parent_filled: checked_parent.total.toFixed(), uncovered: uncovered_quantity }, now);
     }
   }
+  let protection_coverage;
+  if (can_evaluate_protection && covered_through !== undefined && !has_unmatched_order && first_gap_at === Infinity
+    && parent && checked_parent && terminal_order.has(parent.status) && parent.exchange_updated_at <= covered_through
+    && child_orders.every(({ order }) => order && order.exchange_updated_at <= covered_through)
+    && checked_parent.executions.every(fill => fill.executed_at <= covered_through)
+    && child_fills.every(fill => fill.executed_at <= covered_through)) {
+    const remaining = checked_parent.total.minus(get_testnet_execution_quantity(child_fills));
+    const legs = child_orders.map(({ identity, order, checked }) => {
+      const { role } = identity;
+      if (order && terminal_order.has(order.status)) return { role, covered_quantity: "0" };
+      const current = order_statuses.find(status => status.identity.cloid === identity.cloid)?.matches.find(match =>
+        match.verified && !match.pending_type && match.observation.fact.exchange_updated_at === order?.exchange_updated_at
+        && match.observation.fact.status === order?.status && match.observed_at_ms >= parent.exchange_updated_at)?.observation;
+      const active = current && order && current.fact.native_status === "open"
+        && (is_activated_cancel_order(current, identity, order.exchange_order_id)
+          || is_protected_cancel_order(current, identity, order.exchange_order_id, order.created_at));
+      // A re-read of an open snapshot must still account for every verified fill on that leg, including same-ms fills.
+      if (!active || (parent.status !== "filled" && parent.native_status !== "marginCanceled")
+        || current.fact.filled_quantity === null || !checked?.total.eq(current.fact.filled_quantity)) return { role, covered_quantity: null };
+      return { role, covered_quantity: Finance.min(remaining, current.fact.remaining_quantity).toFixed() };
+    });
+    protection_coverage = { fills_covered_through_ms: covered_through, remaining_group_quantity: remaining.toFixed(), legs };
+  }
   const protection = has_rejected_protection || uncovered_quantity !== undefined ? "insufficient" : has_protection ? "unknown" : "not_requested";
-  const evidence = { orders, protection, ...(uncovered_quantity !== undefined && { uncovered_quantity }) };
+  const evidence = { orders, protection, ...(protection_coverage && { protection_coverage }),
+    ...(uncovered_quantity !== undefined && { uncovered_quantity }) };
   const state = parent_unknown ? "unknown"
     : request.operation_key === "cancel" ? get_testnet_cancel_outcome(db, row, parent, target_verified)
     : parent.status === "rejected" ? "failed" : "succeeded";

@@ -13,6 +13,7 @@ import { candles_result, market_snapshot_result, parse_market_result } from "../
 import { initialize_connection } from "../../src/store/db-connection.js";
 import { create_fact_sources } from "../../src/tool_runtime/facts.js";
 import { create_model_for_tests } from "../db/model-fixtures.js";
+import { build_pre_session_config_schema_for_tests } from "../db/preference-schema-fixture.js";
 import { create_core_fixture_for_tests } from "../scenarios/core-fixture.js";
 
 const signal = new AbortController().signal;
@@ -279,7 +280,7 @@ test("an existing v1 database upgrades its General capability trigger without re
     VALUES (?,'step-legacy-run',?,?,?,?,'synthetic-digest','{}','running',1,1,0)`;
   {
     using db = new DatabaseSync(fixture.db);
-    await initialize_connection(db, 1000, schema.replace(match, ""));
+    await initialize_connection(db, 1000, build_pre_session_config_schema_for_tests(schema).replace(match, ""));
     // This generation predates both public market tools and separate sampling state.
     db.exec(`DROP VIEW model_config_history; DROP TABLE model_config_updates; DROP TABLE run_model_bindings;
       DROP TABLE model_config_changes; DROP TABLE preference_changes; DROP TABLE preferences;

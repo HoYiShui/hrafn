@@ -7,7 +7,11 @@ import { ingress_operations } from "../runtime/ingress.js";
 import { run_operations } from "../runtime/run_lifecycle.js";
 import { general_operations } from "../tool_runtime/general.js";
 import { get_database_info } from "./db-connection.js";
+import { exchange_connection_operations } from "./exchange-connections.js";
+import { session_model_config_operations } from "./session-model-config.js";
 import { model_config_operations } from "./model-config.js";
+import { model_provider_operations } from "./model-provider.js";
+import { telegram_config_operations } from "./telegram-config.js";
 import { define_operation, type DbOperations } from "./db-operation.js";
 
 export { define_operation, type DbOperation, type DbOperations } from "./db-operation.js";
@@ -17,6 +21,10 @@ export const database_operations = {
   ...ingress_operations,
   ...run_operations,
   ...model_config_operations,
+  ...exchange_connection_operations,
+  ...session_model_config_operations,
+  ...model_provider_operations,
+  ...telegram_config_operations,
   ...step_operations,
   ...general_operations,
   ...client_scope_operations,

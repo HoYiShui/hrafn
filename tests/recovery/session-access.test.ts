@@ -1502,7 +1502,7 @@ for (const [channel, mode] of [
     const unexpected_exchange_call = async () => assert.fail("Recovery and confirmation must stay offline");
     const simulate = mode === "simulation";
     const simulation = simulate ? { fault: "normal" as const, sender: { get_account: unexpected_exchange_call, submit_order: unexpected_exchange_call } } : undefined;
-    const testnet = mode === "no grant" || simulate ? undefined : { grant, send: unexpected_exchange_call };
+    const testnet = mode === "no grant" || simulate ? undefined : { grants: [grant], send: unexpected_exchange_call, notify_telegram: false };
     const db = await open_database(app.path);
     try {
       await using core = new AsyncDisposableStack();
@@ -2245,13 +2245,24 @@ test("Session history gives separate bounded Episode and Watch projections with 
   app.complete_single_tool(claim, app.reply(claim, [history_text("已找到早期轮次和观察安排") ]));
 });
 
-for (const change of ["revision", "read grant", "binding"] as const) {
+for (const change of ["revision", "read grant", "binding", "connection"] as const) {
   test(`Session history discards a cached result and suppresses a prior reply after a ${change} change`, t => {
     const app = setup_for_tests(t);
     const account_ref = randomUUID();
+    const connection_ref = randomUUID();
+    const managed = change === "connection";
+    const exchange = managed ? "hyperliquid" : "backpack";
+    const network = managed ? "TESTNET" : "replay";
+    const address = managed ? `0x${"ab".repeat(20)}` : "synthetic-history";
     app.db.prepare(`INSERT INTO accounts (id,exchange,network,external_account_id,credential_config_ref,capabilities_json,
-      read_authorization_json,schema_version,created_at) VALUES (?,'backpack','replay','synthetic-history','core:backpack:read',
-      '{"read_only":true}','{"account_facts":true,"revision":1}',1,0)`).run(account_ref);
+      read_authorization_json,schema_version,created_at) VALUES (?,?,?,?,?,
+      '{"read_only":true}','{"account_facts":true,"revision":1}',1,0)`).run(account_ref, exchange, network, address, `core:${exchange}:read`);
+    if (managed) {
+      app.db.prepare(`INSERT INTO exchange_connections (id,exchange,network,master_address,state,desired_version,effective_version)
+        VALUES (?,'hyperliquid','TESTNET',?,'active',1,1)`).run(connection_ref, address);
+      app.db.prepare(`INSERT INTO exchange_connection_accounts (account_id,connection_id,role,present)
+        VALUES (?,?,'main',1)`).run(account_ref, connection_ref);
+    }
     const binding_ref = z.uuid().parse(confirm_history_command(app, { kind: "account_bind", account_ref }).binding_ref);
     const secret = `历史追溯词 ${change} 受保护正文`;
     const record = history_record(app, "evidence", { content: { claim: secret } }, {
@@ -2282,6 +2293,8 @@ for (const change of ["revision", "read grant", "binding"] as const) {
     } else if (change === "read grant") {
       app.db.prepare("UPDATE accounts SET read_authorization_json=? WHERE id=?")
         .run('{"account_facts":false,"revision":2}', account_ref);
+    } else if (managed) {
+      app.db.prepare(`UPDATE exchange_connections SET state='disabled', desired_version=2, effective_version=2 WHERE id=?`).run(connection_ref);
     } else {
       assert.equal(confirm_history_command(app, { kind: "account_unbind", binding_ref }).state, "closing");
     }

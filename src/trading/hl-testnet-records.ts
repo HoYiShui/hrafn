@@ -27,14 +27,15 @@ export const testnet_cancel_target = z.object({ order_ref: z.uuid(), oid: native
   protection: protected_cancel_basis.optional(), filled_quantity: nonnegative_decimal.optional() });
 const request = z.object({ mode: z.literal("hyperliquid_testnet"), scope: testnet_scope, market, client_order_id: cloid,
   signer_address: address, grant: testnet_basis, read_revision: z.int().positive(), nonce: z.int().nonnegative(),
-  expires_at_ms: z.int().positive(), notional_usdc: nonnegative_decimal, action_hash: z.string().regex(/^[0-9a-f]{64}$/u) });
+  expires_at_ms: z.int().positive(), notional_usdc: nonnegative_decimal, action_hash: z.string().regex(/^[0-9a-f]{64}$/u),
+  vault_address: address.optional() });
 export const testnet_request = z.discriminatedUnion("operation_key", [
   request.extend({ operation_key: z.literal("place"), orders: z.array(testnet_order_identity).min(1).max(3)
     .refine(orders => orders[0]?.role === "parent" && orders.every(order => (order.role === "parent") === !order.trigger_price
       && (order.time_in_force === undefined || (orders.length === 1 && order.reduce_only)))
       && new Set(orders.map(order => order.role)).size === orders.length && new Set(orders.map(order => order.cloid)).size === orders.length) }),
   request.extend({ operation_key: z.literal("cancel"), target: testnet_cancel_target }),
-]);
+]).refine(request => request.vault_address === undefined || request.vault_address === request.scope.external_account_id);
 export type TestnetRequest = z.output<typeof testnet_request>;
 
 export type TestnetAttemptScope = { attempt_ref: string; account_ref: string; session_ref: string; binding_ref: string };

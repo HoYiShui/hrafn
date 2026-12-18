@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 
 export const schema_version = 1;
 const catalog_query = "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name";
@@ -10,6 +10,53 @@ const general_trigger = "tools_general_capabilities";
 // Ordered catalog produced by ce376f0, which put candidates in the #66 table.
 const combined_model_v1_catalog = "398cb293814f558172740fe34475c01bac0b1e624ce5530937f80cb7d5d7dfe9";
 const model_update_objects = ["model_config_updates", "model_config_history", "model_config_changes_insert_compatible"];
+// Exact catalogs with the language/timezone preference tables, newest first.
+const pre_reminder_catalogs = [
+  "158d0c1b302a4dad958c9d1884b7cdc99161ecd4eef2f7e9ecd94e1e32b0e7d8", // a1503e6
+  "0dc1be873da8c8fc160205d353cbdfa7b58a7fa38a5f0e9f5a246e8a3c2cb830", // before model updates
+  "adbfcf473a3a8f8974cfbd8c4159995df17c2266cdc8c2adae7ab510581779de", // before model config
+  "fbc0c0edd91bc50ed86722bec7b2b7a77d01adde404576f415c2e12a8c7f2eab", // before preference history
+];
+// Catalogs with reminders and the original preference fields, newest first.
+const pre_session_config_catalogs = [
+  "5b5c065caff7a30f16ec2229d4ff39c54e3dee90e9572bb613b3941c9d5530b5", // fb4fbc9
+  "b91aa522e4733cdddbc0c8b85bfa745868880607f54f92402fbd8bd000efe0be",
+  "83cd1a9585b9c44c8aaac02d7b0688ffaa03a9586a8d36644c09c2efcad70035",
+  "e96af7efbe759f92995fc4ecf3deaf6a629cbc9ff1b93881411a5d8be8c5c471",
+];
+const add_ordinary_reminders = "ALTER TABLE preferences ADD COLUMN ordinary_reminders INTEGER CHECK (ordinary_reminders IN (0,1))";
+
+type CatalogObject = Record<string, SQLOutputValue>;
+
+function build_additive_schema_sql(objects: CatalogObject[]): string[] {
+  return ["table", "index", "trigger"].flatMap(type => objects.flatMap(row =>
+    row.type === type && typeof row.sql === "string" ? [row.sql] : []));
+}
+
+function get_session_config_schema(expected: CatalogObject[]) {
+  return expected.flatMap(row => row.tbl_name === "session_model_config_changes" && typeof row.sql === "string" ? [row.sql] : []);
+}
+
+function build_preference_upgrade(expected: CatalogObject[], previous: CatalogObject[], has_reminders: boolean): string[] {
+  const add_columns = [
+    ...has_reminders ? [] : [add_ordinary_reminders],
+    "ALTER TABLE preferences ADD COLUMN default_connection TEXT CHECK (length(default_connection) BETWEEN 1 AND 128)",
+    "ALTER TABLE preferences ADD COLUMN timeout_ms INTEGER CHECK (timeout_ms BETWEEN 1 AND 300000)",
+    "ALTER TABLE preferences ADD COLUMN max_tokens INTEGER CHECK (max_tokens BETWEEN 1 AND 9007199254740991)",
+  ];
+  if (!previous.some(row => row.name === "preference_changes")) return add_columns;
+  const history = expected.find(row => row.type === "table" && row.name === "preference_changes");
+  if (typeof history?.sql !== "string") throw new Error("Missing preference history schema");
+  const columns = `scope_key, version, expected_version, request_id, action, key, previous_value, language, timezone, changed_at${has_reminders ? ", ordinary_reminders" : ""}`;
+  return [...add_columns,
+    ...previous.filter(row => row.tbl_name === "preference_changes" && row.type === "trigger").map(row => `DROP TRIGGER ${row.name}`),
+    "ALTER TABLE preference_changes RENAME TO previous_preference_changes",
+    history.sql,
+    `INSERT INTO preference_changes (${columns}) SELECT ${columns} FROM previous_preference_changes`,
+    "DROP TABLE previous_preference_changes",
+    ...expected.flatMap(row => row.tbl_name === "preference_changes" && row.type === "trigger" && typeof row.sql === "string" ? [row.sql] : []),
+  ];
+}
 
 export function read_schema_sql(): string {
   return readFileSync(new URL("./schema.sql", import.meta.url), "utf8");
@@ -35,6 +82,20 @@ export function identify_schema(db: DatabaseSync, schema_sql?: string) {
   const expected = reference.prepare(catalog_query).all();
   const current_catalog = JSON.stringify(expected);
   if (catalog === current_catalog) return { kind: "current" } as const;
+  const exchange_objects = expected.filter(row => row.tbl_name === "exchange_connections"
+    || row.tbl_name === "exchange_connection_accounts" || row.tbl_name === "exchange_connection_changes");
+  const telegram_objects = expected.filter(row => row.tbl_name === "telegram_config_changes");
+  const provider_objects = expected.filter(row => row.tbl_name === "model_providers" || row.tbl_name === "model_provider_requests");
+  const exchange_and_telegram_objects = [...exchange_objects, ...telegram_objects];
+  const config_objects = [...exchange_and_telegram_objects, ...provider_objects];
+  // The integrated base and the separate exchange, Telegram, and provider catalogs differ by these groups.
+  for (const added of [provider_objects, [...telegram_objects, ...provider_objects],
+    [...exchange_objects, ...provider_objects], exchange_and_telegram_objects, config_objects]) {
+    if (added.length && catalog === JSON.stringify(expected.filter(row => !added.includes(row)))) {
+      return { kind: "upgradeable", sql: build_additive_schema_sql(added).join(";\n") } as const;
+    }
+  }
+  const config_sql = build_additive_schema_sql(config_objects);
   const fingerprint = createHash("sha256").update(catalog).digest("hex");
   if (fingerprint === combined_model_v1_catalog) {
     const model_objects = expected.filter(({ tbl_name }) =>
@@ -48,14 +109,23 @@ export function identify_schema(db: DatabaseSync, schema_sql?: string) {
         SELECT version, expected_version, request_id, fingerprint, action, selection_json, changed_at, apply_state
         FROM previous_model_config_changes ORDER BY version`,
       "DROP TABLE previous_model_config_changes",
+      ...build_preference_upgrade(expected, objects, false),
+      ...get_session_config_schema(expected),
+      ...config_sql,
     ].join(";\n") } as const;
   }
   // Recognize only the exact catalog from each earlier release. An older
   // preference receipt cannot identify its scope or field, so add no rows.
-  let preceding = expected;
-  const upgrade_sql: string[] = [];
-  for (const names of [model_update_objects, ["model_config_changes", "run_model_bindings"], ["preference_changes"],
-    ["preferences", "preference_requests"], ["market_watch_state"]]) {
+  let preceding = expected.filter(row => !config_objects.includes(row) && row.tbl_name !== "session_model_config_changes");
+  const upgrade_sql = [...get_session_config_schema(expected), ...config_sql];
+  const additions = [model_update_objects, ["model_config_changes", "run_model_bindings"], ["preference_changes"],
+    ["preferences", "preference_requests"], ["market_watch_state"]];
+  for (const [index, names] of additions.entries()) {
+    const has_reminders = fingerprint === pre_session_config_catalogs[index];
+    if (has_reminders || fingerprint === pre_reminder_catalogs[index]) {
+      const preference_sql = build_preference_upgrade(expected, objects, has_reminders);
+      return { kind: "upgradeable", sql: [...preference_sql, ...upgrade_sql].join(";\n") } as const;
+    }
     const added = preceding.filter(({ tbl_name, name }) => names.some(entry => entry === tbl_name || entry === name));
     if (!added.length) continue;
     preceding = preceding.filter(row => !added.includes(row));

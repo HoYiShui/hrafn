@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { advance_run } from "../../src/agent/loop.js";
+import { preference_preview, preference_state } from "../../src/contracts/preferences.js";
 import { session_confirmation } from "../../src/contracts/session.js";
 import { open_database } from "../../src/store/db.js";
 import { create_stepper_for_tests, reply } from "../recovery/run-fixtures.js";
@@ -15,9 +16,9 @@ const unbind = (binding_ref: string) => ({ kind: "account_unbind", binding_ref }
 const system = { kind: "system_version", content };
 const root = "/v1/sessions";
 
-async function setup_for_tests(t: TestContext) {
+async function setup_for_tests(t: TestContext, env?: NodeJS.ProcessEnv) {
   const f = await create_core_fixture_for_tests(t);
-  const core = await f.start();
+  const core = await f.start(env);
   const post = async (session: string, body: object, id: string = randomUUID(), status = 200) => {
     const reply = await f.api(session ? `${root}/${session}` : root, { method: "POST", id, body });
     assert.equal(reply.status, status, JSON.stringify(await reply.clone().json()));
@@ -89,6 +90,57 @@ test("core preserves separate confirmations and invalidates both sides of a dela
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
   assert.deepEqual(observation.all(), before);
   assert.equal(db.prepare(`SELECT count(*) n FROM jobs WHERE kind='submit_order'`).get()?.n, 0);
+});
+
+test("default connection preselection follows inheritance without changing AccountBinding or authorization", { timeout: 45_000 }, async t => {
+  const env = { CONFIG_AUTH_TOKEN: randomUUID() };
+  const f = await setup_for_tests(t, env);
+  const a = await f.create("A");
+  const b = await f.create("B");
+  const active = await f.approve(a, await f.post(a, bind()), "bind-original");
+  assert.equal(active.state, "active");
+  using sql = new DatabaseSync(f.db, { readOnly: true });
+  function protected_rows() {
+    return ["accounts", "account_bindings", "proposal_decisions", "proposal_decision_items", "order_attempts"]
+      .map(table => sql.prepare(`SELECT * FROM ${table}`).all());
+  }
+  const before = protected_rows();
+  async function manage(path: string, body?: object) {
+    const response = await fetch(`http://127.0.0.1:${f.port}/v1/preferences/${path}`, {
+      headers: { authorization: `Bearer ${env.CONFIG_AUTH_TOKEN}`, "content-type": "application/json", "idempotency-key": randomUUID() },
+      ...(body && { method: "POST", body: JSON.stringify(body) }), signal: AbortSignal.timeout(6000),
+    });
+    return { status: response.status, body: await response.json() };
+  }
+  const preview_response = preference_preview.extend({ schema_version: z.literal(1) });
+  const state_response = preference_state.extend({ schema_version: z.literal(1) });
+  const preselect = (value: string) => ({ action: "set", key: "default_connection", value });
+  async function confirm(path: string, edit: object, preview?: { expected_version: number; preview_id: string }) {
+    const { expected_version, preview_id } = preview ?? preview_response.parse((await manage(`${path}/preview`, edit)).body);
+    return manage(path, { ...edit, expected_version, preview_id, confirmed: true });
+  }
+  assert.equal((await confirm("global", preselect("connection-1"))).status, 200);
+  assert.equal((await confirm(`session/${b}`, preselect("connection-2"))).status, 200);
+  const clear = { action: "clear", key: "default_connection" };
+  const stale = preview_response.parse((await manage(`session/${b}/preview`, clear)).body);
+  assert.equal(stale.impact, "CONNECTION_PRESELECTION_ONLY");
+  assert.equal(stale.proposed.effective.default_connection.value, "connection-1");
+  assert.equal((await confirm("global", preselect("connection-3"))).status, 200);
+  assert.deepEqual((await confirm(`session/${b}`, clear, stale)).body, { schema_version: 1, error: { code: "PREVIEW_CONFLICT" } });
+  const read = async (id: string) => state_response.parse((await manage(`session/${id}`)).body);
+  assert.deepEqual((await read(a)).effective.default_connection, { value: "connection-3", source: "global", source_version: 2 });
+  assert.deepEqual((await read(b)).effective.default_connection, { value: "connection-2", source: "session", source_version: 1 });
+  assert.equal((await confirm(`session/${b}`, clear)).status, 200);
+  f.core.child.kill("SIGTERM");
+  assert.equal((await f.core.finished).status, 0);
+  await f.start(env);
+  const direct = await read(b);
+  assert.equal(direct.explicit.default_connection, null);
+  assert.deepEqual(direct.effective.default_connection, (await read(a)).effective.default_connection);
+  const cli = await f.cli(["preferences", `session:${b}`], "", env);
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.deepEqual(JSON.parse(cli.stdout), direct);
+  assert.deepEqual(protected_rows(), before);
 });
 
 test("HTTP verifies authority, complete selection, stable rejection and the Session text barrier", async t => {

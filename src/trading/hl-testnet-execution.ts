@@ -2,15 +2,17 @@ import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { prepare_cancel_action, prepare_place_action, type ExecutionAccount, type PreparedAction } from "../adapters/exchanges/hyperliquid/actions.js";
+import { prepare_cancel_action, prepare_place_action, type PreparedAction } from "../adapters/exchanges/hyperliquid/actions.js";
 import { nonnegative_decimal, positive_decimal } from "../adapters/exchanges/hyperliquid/native.js";
 import { allocate_testnet_nonce_if_available } from "../adapters/exchanges/hyperliquid/nonce.js";
-import { native_order_status, observation_envelope, parse_exchange_observation } from "../adapters/exchanges/hyperliquid/observations.js";
+import { native_order_status, observation_envelope, parse_exchange_observation, parse_testnet_fill_page } from "../adapters/exchanges/hyperliquid/observations.js";
 import { encode_signing_input } from "../adapters/exchanges/hyperliquid/signing.js";
-import { get_testnet_increase_capacity, testnet_freshness_ms, testnet_snapshot } from "../adapters/exchanges/hyperliquid/testnet-info.js";
+import { get_testnet_increase_capacity, get_testnet_subaccount_signer_expiry, testnet_freshness_ms,
+  testnet_snapshot } from "../adapters/exchanges/hyperliquid/testnet-info.js";
 import { build_testnet_basis, testnet_grant, testnet_job, type TestnetGrant } from "../contracts/hl-testnet.js";
 import { define_operation } from "../store/db-operation.js";
-import { build_testnet_protections, TestnetDecimal, get_testnet_limit_tif, get_testnet_read_revision, is_testnet_grant_active } from "./hl-testnet-grant.js";
+import { build_testnet_protections, TestnetDecimal, get_testnet_execution_target, get_testnet_limit_tif, get_testnet_read_revision,
+  is_testnet_grant_active } from "./hl-testnet-grant.js";
 import { enqueue_testnet_notice_if_current } from "./hl-testnet-notices.js";
 import { has_testnet_protection_conflict } from "./hl-testnet-order-evidence.js";
 import { get_previous_testnet_cancel, get_protected_cancel_target, is_activated_cancel_order, is_protected_cancel_group_quantity_consistent,
@@ -185,7 +187,8 @@ function settle_testnet_cancel_if_saved_target_changed(db: DatabaseSync, item_re
 
 function get_next_testnet_submission(db: DatabaseSync, grant: TestnetGrant) {
   const now = Date.now();
-  if (!is_testnet_grant_active(db, grant, now)) return;
+  const execution_target = get_testnet_execution_target(db, grant, now);
+  if (!execution_target) return;
   const earliest = db.prepare(`SELECT j.item_id FROM jobs j JOIN proposal_items i ON i.id=j.item_id
     WHERE j.kind='submit_order' AND j.status='queued' AND j.payload_json=? AND j.available_at<=? AND i.account_id=?
     ORDER BY j.available_at,j.rowid LIMIT 1`).get(testnet_job, now, grant.account_ref);
@@ -194,15 +197,13 @@ function get_next_testnet_submission(db: DatabaseSync, grant: TestnetGrant) {
   const approval = get_approved_testnet_item(db, item_ref, grant, now, { allow_terminal_cancel_target: true });
   if (!approval) return { kind: "inapplicable", item_ref } as const;
   const { intent } = approval.item;
-  const scope = testnet_scope.parse({ account_id: grant.account_ref, external_account_id: grant.account_address,
-    exchange: "hyperliquid", network: "testnet" });
   const session_ref = approval.session_ref;
-  if (intent.action === "place") return { kind: "place", item_ref, scope, session_ref, position_effect: intent.position_effect } as const;
+  if (intent.action === "place") return { kind: "place", item_ref, execution_target, session_ref, position_effect: intent.position_effect } as const;
   const { cancellation } = approval.item.basis;
   const protection = typeof cancellation === "object" ? cancellation?.protection : undefined;
   const target = get_testnet_cancel_target(db, grant, { ...intent, session_ref }, now, protection);
   if (!target || (protection && terminal_order_status.safeParse(target.status).success)) return { kind: "inapplicable", item_ref } as const;
-  return { kind: "cancel", item_ref, scope, target, session_ref } as const;
+  return { kind: "cancel", item_ref, execution_target, target, session_ref } as const;
 }
 
 function get_testnet_protection_notional(orders: readonly z.output<typeof testnet_order_identity>[]) {
@@ -220,6 +221,23 @@ function can_spend_testnet_grant(db: DatabaseSync, grant: TestnetGrant, notional
     return request.operation_key === "place" ? with_parent.plus(get_testnet_protection_notional(request.orders)) : with_parent;
   }, notional);
   return used.lte(grant.max_total_usdc);
+}
+
+function has_current_testnet_reduction_fills(db: DatabaseSync, facts: z.output<typeof testnet_snapshot>, now: number) {
+  const evidence = facts.reduction_fills;
+  if (!evidence) return false;
+  const { through, orders_observed_at, page } = evidence;
+  if (orders_observed_at < facts.observed_at || through < Math.max(orders_observed_at, facts.account_at)
+    || page.observed_at_ms < through || page.observed_at_ms > now || page.market !== facts.asset.coin) return false;
+  try {
+    const { observation, saturated } = parse_testnet_fill_page(testnet_scope.parse(facts.scope), page,
+      { start_ms: facts.account_at, end_ms: through });
+    if (saturated || observation.fills.length !== 0) return false;
+  } catch { return false; }
+  // A fresh page can still lag an execution already verified by the independent reconciler.
+  return !db.prepare(`SELECT 1 FROM fills WHERE account_id=? AND exchange_namespace='perp'
+    AND exchange_fill_id GLOB ? AND executed_at>=? LIMIT 1`)
+    .get(facts.scope.account_id, `${facts.asset.coin}:*`, facts.account_at);
 }
 
 function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, cancel, notify_telegram }: z.output<typeof dispatch>) {
@@ -240,7 +258,6 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
   }
   if (facts.scope.account_id !== grant.account_ref || facts.scope.external_account_id !== grant.account_address
     || facts.asset.coin !== grant.market || facts.signer_address !== grant.signer_address) return;
-  const account = { kind: "direct", scope: testnet_scope.parse(facts.scope), signer_address: grant.signer_address } satisfies ExecutionAccount;
   const terminal_status = terminal_order_status.safeParse(observation?.order.fact.status);
   if (grant.allow_cancel && is_testnet_grant_active(db, grant, now)) {
     const approved_cancel = get_testnet_cancel_approval_basis(db, item_ref, grant);
@@ -250,10 +267,17 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
   const approval = get_approved_testnet_item(db, item_ref, grant, now, { allow_terminal_cancel_target: terminal_status.success });
   if (!approval) return;
   const { intent, basis } = approval.item;
+  const execution_target = get_testnet_execution_target(db, grant, now);
+  if (!execution_target) return;
+  const { account } = execution_target;
+  const signer_expiry = "master_address" in execution_target
+    ? get_testnet_subaccount_signer_expiry(facts, execution_target.master_address, intent.action === "place" ? "order" : "cancel", now)
+    : facts.subaccount_authorization === undefined ? facts.signer_valid_until : undefined;
+  if (signer_expiry === undefined) return;
   const capacity = intent.action === "place" && intent.position_effect === "increase"
     ? get_testnet_increase_capacity(facts, now) : undefined;
   if (intent.action === "place" && intent.position_effect === "increase" && !capacity) return;
-  const expiry = Math.min(grant.expires_at_ms, facts.signer_valid_until, now + 5000,
+  const expiry = Math.min(grant.expires_at_ms, signer_expiry, now + 5000,
     capacity?.valid_until ?? Infinity, Math.min(facts.observed_at, facts.account_at, facts.book_at,
       intent.action === "cancel" && typeof basis.cancellation === "object" && basis.cancellation?.protection
         ? observation?.observed_at ?? Infinity : Infinity) + testnet_freshness_ms);
@@ -315,7 +339,7 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
     if (notional.gt(grant.max_order_usdc)) return;
     if (intent.position_effect === "increase"
       ? opposite || !capacity || notional.gt(capacity.available) || (capacity.max_quantity !== undefined && size.gt(capacity.max_quantity))
-      : !opposite || size.gt(position.abs())) return;
+      : !opposite || size.gt(position.abs()) || !has_current_testnet_reduction_fills(db, facts, now)) return;
     try {
       prepared = prepare_place_action({ account, asset, identity, order: { market: intent.market, side: intent.side,
         position_effect: intent.position_effect, quantity: intent.quantity.quantity, limit_price: intent.method.price,
@@ -335,12 +359,17 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
   const request = testnet_request.parse({ mode: "hyperliquid_testnet", scope: account.scope, market: grant.market,
     client_order_id: prepared.client_order_id, operation_key: prepared.kind, signer_address: grant.signer_address,
     grant: build_testnet_basis(grant), read_revision: grant.read_revision, nonce, expires_at_ms: expiry,
+    ...(wire.vaultAddress !== null && { vault_address: wire.vaultAddress }),
     notional_usdc: notional.toFixed(), action_hash: createHash("sha256").update(wire.action_json).digest("hex"),
     ...(orders ? { orders } : { target: target && { order_ref: target.order_ref, oid: target.oid, identity: target.identity,
       ...(target.protection && { protection: target.protection, filled_quantity: target.filled_quantity }) } }) });
   const attempt_ref = randomUUID();
   const scope = { attempt_ref, account_ref: grant.account_ref, session_ref: approval.session_ref, binding_ref: intent.binding_ref };
-  const calculation_ref = record_testnet_evidence(db, scope, "calculation", "preflight", { facts, cancel, basis,
+  const { reduction_fills, ...snapshot } = facts;
+  const calculation_facts = intent.action === "place" && intent.position_effect === "reduce" && reduction_fills
+    ? { ...snapshot, reduction_fills: { orders_observed_at: reduction_fills.orders_observed_at, through: reduction_fills.through,
+      observed_at_ms: reduction_fills.page.observed_at_ms, market_fill_count: 0 } } : snapshot;
+  const calculation_ref = record_testnet_evidence(db, scope, "calculation", "preflight", { facts: calculation_facts, cancel, basis,
     view_ref: approval.view_ref, decision_ref: approval.decision_ref, action_json: wire.action_json }, now);
   db.prepare(`INSERT INTO order_attempts (id,item_id,account_id,session_id,binding_id,client_order_id,operation_key,
     request_json,calculation_record_id,status,schema_version,created_at,sent_at) VALUES (?,?,?,?,?,?,?,?,?,'running',1,?,?)`)

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmodSync, closeSync, existsSync, mkdirSync, mkdtempDisposableSync, openSync, readFileSync, readdirSync,
   statSync, symlinkSync, writeFileSync,
@@ -13,12 +14,16 @@ import { run_recovery } from "../../ops/sqlite-recovery.js";
 import { ingress_operations, type InboundReceipt, type IngressAuthorization } from "../../src/runtime/ingress.js";
 import { initialize_connection } from "../../src/store/db-connection.js";
 import { record_proposal_decision, seal_proposal_view } from "../../src/trading/proposal-views.js";
+import { build_pre_provider_schema_for_tests, build_pre_reminder_schema_for_tests,
+  build_pre_session_config_schema_for_tests, build_pre_telegram_config_schema_for_tests } from "../db/preference-schema-fixture.js";
 
 const cli = fileURLToPath(new URL("../../ops/sqlite-recovery.ts", import.meta.url));
 const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
+const pre_session_config_schema = build_pre_session_config_schema_for_tests(schema);
 const market_tools = /,\n      'get_candles','get_market_snapshot'/;
-const pre_market_schema = `${schema.replace(market_tools, "")}
+const pre_sampling_schema = `${build_pre_reminder_schema_for_tests(schema)}
 DROP VIEW model_config_history; DROP TABLE model_config_updates; DROP TABLE run_model_bindings; DROP TABLE model_config_changes; DROP TABLE preference_changes; DROP TABLE preferences; DROP TABLE preference_requests; DROP TABLE market_watch_state;`;
+const pre_market_schema = pre_sampling_schema.replace(market_tools, "");
 const payload = JSON.stringify({ message: "synthetic-private-message", token: "synthetic-private-token", text: "x".repeat(512) });
 const target = { channel: "telegram", chat_id: "synthetic-private-chat", topic: { kind: "general" } };
 const grant = {
@@ -405,7 +410,9 @@ test("exact pre-market v1 backups and exports preserve the old schema while rest
   assert.deepEqual(get_unfinished_work_for_tests(db), original_work);
 });
 
-for (const generation of ["pre-market", "pre-sampling"]) {
+for (const [generation, legacy_schema] of [
+  ["pre-market", pre_market_schema], ["pre-sampling", pre_sampling_schema], ["pre-Session config", pre_session_config_schema],
+] as const) {
   test(`restore and startup upgrade ${generation} v1 without losing confirmed inputs or approvals`, async () => {
     using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-legacy-restore-"));
     const paths = create_paths_for_tests(root.path);
@@ -414,15 +421,13 @@ for (const generation of ["pre-market", "pre-sampling"]) {
     let receipt;
     let original_work;
     {
-      const legacy_schema = generation === "pre-market" ? schema.replace(market_tools, "") : schema;
       using db = open_source_for_tests(paths.backup, legacy_schema);
-      db.exec("DROP VIEW model_config_history; DROP TABLE model_config_updates; DROP TABLE run_model_bindings; DROP TABLE model_config_changes; DROP TABLE preference_changes; DROP TABLE preferences; DROP TABLE preference_requests; DROP TABLE market_watch_state");
       db.exec("BEGIN IMMEDIATE");
       receipt = record_input_for_tests(db, 1);
       seed_unfinished_work_for_tests(db, receipt);
       db.exec("COMMIT");
       original_work = get_unfinished_work_for_tests(db);
-      assert.equal(market_tools.test(String(db.prepare(trigger).get()?.sql)), generation === "pre-sampling");
+      assert.equal(market_tools.test(String(db.prepare(trigger).get()?.sql)), generation !== "pre-market");
       db.exec("ANALYZE");
       assert.equal(db.prepare("PRAGMA journal_mode = DELETE").get()?.journal_mode, "delete");
     }
@@ -462,6 +467,73 @@ for (const generation of ["pre-market", "pre-sampling"]) {
     }
   });
 }
+
+test("C2 backup, restore and startup upgrade preserve exchange connections and their receipts", async () => {
+  using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-c2-recovery-"));
+  const paths = create_paths_for_tests(root.path);
+  const catalog_query = "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name";
+  const tables = ["accounts", "exchange_connections", "exchange_connection_accounts", "exchange_connection_changes",
+    "preferences", "preference_requests", "preference_changes", "inbox_events"];
+  const read_rows = (db: DatabaseSync) => tables.map(table => db.prepare(`SELECT * FROM ${table}`).all());
+  let original_catalog;
+  let original_rows;
+  {
+    const c2_schema = build_pre_telegram_config_schema_for_tests(build_pre_provider_schema_for_tests(schema));
+    using db = open_source_for_tests(paths.source, c2_schema);
+    original_catalog = db.prepare(catalog_query).all();
+    // Catalog fingerprint from 40fdcc7:src/store/schema.sql.
+    assert.equal(createHash("sha256").update(JSON.stringify(original_catalog)).digest("hex"),
+      "b50196a386d877750dfb4fd15510cc7602f6b709557592563a9fed79ae214400");
+    db.exec(`BEGIN IMMEDIATE;
+      INSERT INTO accounts VALUES ('synthetic-master','hyperliquid','TESTNET','0x${"a1".repeat(20)}',
+        'synthetic-reference','{}','{}',1,1000);
+      INSERT INTO exchange_connections VALUES ('synthetic-connection','hyperliquid','TESTNET','0x${"a1".repeat(20)}',
+        NULL,'active',1,1,NULL);
+      INSERT INTO exchange_connection_accounts VALUES ('synthetic-master','synthetic-connection','main',NULL,1);
+      INSERT INTO exchange_connection_changes VALUES ('synthetic-connection',1,'synthetic-connect','${"b".repeat(64)}',
+        'connect','applied',NULL,1000,1000);
+      INSERT INTO preferences (scope_key, version, default_connection) VALUES ('global',1,'synthetic-connection');
+      INSERT INTO preference_requests VALUES ('synthetic-preference','${"c".repeat(64)}',1);
+      INSERT INTO preference_changes (scope_key, version, expected_version, request_id, action, key, default_connection, changed_at)
+        VALUES ('global',1,0,'synthetic-preference','set','default_connection','synthetic-connection',1000);`);
+    const receipt = record_input_for_tests(db, 1);
+    writeFileSync(paths.manifest, JSON.stringify([receipt.event_ref]), { mode: 0o600 });
+    db.exec("COMMIT");
+    original_rows = read_rows(db);
+  }
+  const original_source = readFileSync(paths.source);
+  const saved = run_cli_for_tests("backup", "--db", paths.source, "--output", paths.backup);
+  assert.equal(saved.status, 0, saved.stderr);
+  assert.deepEqual(readFileSync(paths.source), original_source);
+  {
+    using backup = new DatabaseSync(paths.backup, { readOnly: true });
+    assert.equal(backup.prepare("PRAGMA journal_mode").get()?.journal_mode, "delete");
+    assert.deepEqual(backup.prepare(catalog_query).all(), original_catalog);
+    assert.deepEqual(read_rows(backup), original_rows);
+  }
+  chmodSync(paths.backup, 0o400);
+  const original_backup = readFileSync(paths.backup);
+  const restored = run_cli_for_tests("restore", "--backup", paths.backup, "--output", paths.restored,
+    "--confirmed-ids", paths.manifest);
+  assert.equal(restored.status, 0, restored.stderr);
+  assert.equal(JSON.parse(restored.stdout).confirmed_ids_checked, 1);
+  assert.deepEqual(readFileSync(paths.backup), original_backup);
+
+  using startup = new DatabaseSync(paths.source);
+  await initialize_connection(startup, 1000);
+  using restored_db = new DatabaseSync(paths.restored);
+  assert.equal(restored_db.prepare("PRAGMA journal_mode").get()?.journal_mode, "delete");
+  using fresh = new DatabaseSync(":memory:");
+  fresh.exec(schema);
+  for (const db of [startup, restored_db]) {
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 1);
+    assert.deepEqual(db.prepare(catalog_query).all(), fresh.prepare(catalog_query).all());
+    assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+    assert.deepEqual(read_rows(db), original_rows);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM telegram_config_changes").get()?.n, 0);
+    assert.throws(() => db.exec("DELETE FROM exchange_connection_changes"), /preserve connection change/u);
+  }
+});
 
 test("backup captures a closed pre-market WAL database as a standalone legacy copy", () => {
   using root = mkdtempDisposableSync(join(tmpdir(), "hrafn-legacy-wal-"));

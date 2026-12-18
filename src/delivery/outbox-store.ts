@@ -7,15 +7,17 @@ import { get_input_memory_failure, get_legacy_memory_clarification_reply, is_ses
 import { is_session_clarification_reply_current } from "../context/session-clarifications.js";
 import { get_legacy_memory_order_reply } from "../context/session-results.js";
 import { is_position_review_current, position_review_prefix } from "../context/position-review.js";
-import { testnet_grant, testnet_read_access } from "../contracts/hl-testnet.js";
+import { testnet_grants, testnet_read_access } from "../contracts/hl-testnet.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
 import { failed_session_input, failed_session_input_ref } from "../runtime/session-queue.js";
 import { get_failed_text_notice, is_failed_text_notice_current, legacy_model_pause_notice, model_pause_notice } from "../runtime/session-text.js";
 import { define_operation } from "../store/db-operation.js";
+import { get_telegram_permission } from "../store/telegram-config.js";
 import { market_watch_reply } from "../contracts/watch.js";
 import { applicable, build_watch_list, current_follow_up, current_market_watch } from "../watch/lifecycle.js";
 import { is_testnet_notice_current, testnet_notice_prefix } from "../trading/hl-testnet-notices.js";
 import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
+import { effective_ordinary_reminders, muted_reminder_receipt, ordinary_reminder_message } from "./ordinary-reminders.js";
 
 export const outbox_operation = z.enum(["send", "pin", "edit", "unpin"]);
 export const outbox_status = z.enum(["queued", "sending", "response_lost", "sent", "dead_letter", "cancelled"]);
@@ -161,7 +163,7 @@ const deliverable_cleanup = `(cleanup.status='queued' OR (cleanup.status='respon
 const outbox_scan = z.union([instant, z.object({ now: instant, account_ref: z.uuid() })])
   .transform(args => typeof args === "number" ? { now: args, account_ref: undefined } : args);
 const outbox_claim_args = z.object({ owner: id, now: instant, account_ref: z.uuid().optional(),
-  simulate: z.boolean().optional(), testnet: testnet_grant.optional() });
+  simulate: z.boolean().optional(), testnet: testnet_grants.optional() });
 const outbox_partition = `CASE WHEN $account_pattern IS NULL THEN dedupe_key NOT GLOB '${testnet_notice_prefix}*'
   ELSE dedupe_key GLOB $account_pattern END`;
 
@@ -249,7 +251,7 @@ export function has_sent_topic_reminder(db: DatabaseSync, args: {
 
 const claim_authorization = z.object({ id, owner: id, claim_generation: revision, source: id, users: z.array(id),
   testnet_access: testnet_read_access.optional(), content_json: z.string().optional(),
-  simulate: z.boolean().optional(), testnet: testnet_grant.optional() });
+  simulate: z.boolean().optional(), testnet: testnet_grants.optional() });
 const recap_prefix = "recap:";
 const topic_notice = z.object({ session_ref: z.uuid(), scope_ref: z.uuid(), system_ref: z.uuid(), version_ref: z.uuid().nullable(),
   user_id: id, content_json: z.string() });
@@ -449,12 +451,25 @@ export const outbox_operations = {
     return reply ? { ...claim, content_json: JSON.stringify({ text: reply }), replacement_text: reply } : claim;
   }),
   is_outbox_claim_current: define_operation("read", claim_authorization, (db, claim) => {
-    const message = db.prepare(`SELECT m.dedupe_key,c.kind scope_kind,json_type(m.content_json,'$.order_labels')='array' order_view FROM outbox_messages m
+    const message = db.prepare(`SELECT m.dedupe_key,c.kind scope_kind,m.target_snapshot_json->>'$.chat_id' chat_id,
+      json_type(m.content_json,'$.order_labels')='array' order_view FROM outbox_messages m
       JOIN conversation_scopes c ON c.id=m.scope_id WHERE m.id=? AND m.status='sending' AND m.lease_owner=?
       AND m.claim_generation=? AND (m.health_revision IS NULL OR m.operation='unpin' OR EXISTS (
         SELECT 1 FROM health_settings h WHERE h.desired_enabled=1 AND h.revision=m.health_revision
-          AND h.target_snapshot_json=m.target_snapshot_json))`).get(claim.id, claim.owner, claim.claim_generation);
+          AND h.target_snapshot_json=m.target_snapshot_json))
+      AND m.delivery_result_json IS NOT ?
+      AND NOT (c.kind='session' AND (${ordinary_reminder_message}) AND ${effective_ordinary_reminders}=0)`)
+      .get(claim.id, claim.owner, claim.claim_generation, muted_reminder_receipt);
     if (!message) return false;
+    const settings = get_telegram_permission(db);
+    if (settings) {
+      if (!settings.enabled || claim.source !== `telegram:${settings.bot_id}`
+          || typeof message.chat_id !== "string" || !settings.chats.includes(message.chat_id)) return false;
+      claim.users = claim.users.filter(user => settings.users.includes(user));
+      if (message.scope_kind === "session" && !db.prepare(`SELECT 1 FROM outbox_messages m
+        JOIN conversation_scopes c ON c.id=m.scope_id JOIN trading_sessions s ON s.id=c.session_id
+        WHERE m.id=? AND s.status='active' AND s.route_json=m.target_snapshot_json`).get(claim.id)) return false;
+    }
     const key = z.string().parse(message.dedupe_key);
     if (key.startsWith(testnet_notice_prefix)) return is_testnet_notice_current(db, claim);
     if (claim.testnet_access) return false;
@@ -492,17 +507,23 @@ export const outbox_operations = {
     const { now } = args;
     const outcome = args.outcome.kind === "pin_conflict"
       ? resolve_pin_conflict(db, args.id, args.outcome.bot_message_id, now) : args.outcome;
-    const status = outcome.kind === "deferred" ? "queued"
+    let status = outcome.kind === "deferred" ? "queued"
       : outcome.kind === "rejected" ? (outcome.retry_at === null ? "dead_letter" : "queued")
       : outcome.kind === "pin_unverified" ? "response_lost"
       : outcome.kind === "observed_pinned" || outcome.kind === "observed_unpinned" ? "sent" : outcome.kind;
+    let receipt = JSON.stringify(outcome);
+    if ((status === "queued" || status === "cancelled") && db.prepare(`SELECT 1 FROM outbox_messages
+      WHERE id=? AND delivery_result_json=?`).get(args.id, muted_reminder_receipt)) {
+      status = "cancelled";
+      receipt = muted_reminder_receipt;
+    }
     const retry_at = "retry_at" in outcome ? outcome.retry_at : null;
     const terminal = status === "sent" || status === "dead_letter" || status === "cancelled";
     const write = db.prepare(`UPDATE outbox_messages SET status=?,delivery_result_json=?,result_remote_message_id=?,
       lease_owner=NULL,lease_expires_at=NULL,finished_at=CASE WHEN ? THEN max(created_at,?) END,
       next_attempt_at=CASE WHEN operation IN ('pin','unpin') AND ? THEN ? ELSE coalesce(?,next_attempt_at) END,
       attempts=attempts-? WHERE id=? AND status='sending' AND lease_owner=? AND claim_generation=?`).run(
-      status, JSON.stringify(outcome), outcome.kind === "sent" ? outcome.remote_id : null,
+      status, receipt, outcome.kind === "sent" ? outcome.remote_id : null,
       Number(terminal), now, Number(outcome.kind === "response_lost"), now + 1000, retry_at,
       Number(outcome.kind === "deferred"), args.id, args.owner, args.claim_generation,
     );

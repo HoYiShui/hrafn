@@ -7,7 +7,7 @@ import { binding_account, demo_account, refuse_session_command, session_confirma
 import { build_discussion_intent, can_schedule_discussion, discussion_time, schedule_discussion, stored_timer_intent } from "../watch/timer.js";
 import { get_text_barrier } from "../runtime/session-text.js";
 import { get_proposal_view, record_proposal_decision, seal_proposal_view } from "./proposal-views.js";
-import { apply_binding_decision, binding_intent, get_binding_refusal, get_binding_snapshot, has_binding_account } from "./bindings.js";
+import { apply_binding_decision, binding_intent, can_bind_account, get_binding_refusal, get_binding_snapshot, has_binding_account } from "./bindings.js";
 
 const version_intent = z.object({ system_ref: z.uuid(), content: system_content,
   change: z.discriminatedUnion("kind", [z.object({ kind: z.literal("initial") }),
@@ -58,7 +58,8 @@ export function present_session_proposal(db: DatabaseSync, input: SessionInput, 
   } else {
     const account = draft.kind === "account_bind" ? draft.account_ref : db.prepare(`SELECT account_id FROM account_bindings
       WHERE session_id=? AND id=? AND status='active'`).get(session_ref, draft.binding_ref)?.account_id;
-    if (typeof account !== "string" || !has_binding_account(db, account)) {
+    const can_use_account = draft.kind === "account_bind" ? can_bind_account : has_binding_account;
+    if (typeof account !== "string" || !can_use_account(db, account)) {
       return refuse_session_command("invalid_binding", "未找到本会话的有效账户或绑定。");
     }
     const snapshot = get_binding_snapshot(db, account, session_ref);

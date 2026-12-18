@@ -34,7 +34,9 @@ type Simulation = { sender: ReturnType<typeof create_simulator_sender>; fault: S
 
 export async function start_session_runtime(database: string, sources: FactSources = { accounts: [] }, simulation?: Simulation,
   public_market: PublicMarketReader = create_hyperliquid_market(false), testnet_execution?: TestnetExecution) {
-  const order_mode = { simulate: !!simulation, testnet: testnet_execution?.grant };
+  const grants = testnet_execution?.send
+    ? testnet_execution.grants.filter(grant => !grant.connection_ref || testnet_execution.read_signer_permissions) : [];
+  const order_mode = { simulate: !!simulation, testnet: grants.length ? grants : undefined };
   const path = resolve_core_database(database);
   const lock = acquire_core_lock(path);
   const instance = randomUUID();
@@ -239,6 +241,8 @@ export async function start_session_runtime(database: string, sources: FactSourc
   return {
     get_preferences: (scope: PreferenceScope, signal: AbortSignal) => db.execute("get_preferences", scope, signal),
     get_config_status: (scope: PreferenceScope, signal: AbortSignal) => db.execute("get_config_status", scope, signal),
+    get_preference_preview: (input: z.input<SessionOperations["get_preference_preview"]["input"]>, signal: AbortSignal) =>
+      db.execute("get_preference_preview", input, signal),
     update_preference: (input: z.input<SessionOperations["update_preference"]["input"]>, signal: AbortSignal) =>
       db.execute("update_preference", input, signal),
     get_session_access: (args: z.input<typeof session_operations.get_session_access.input>, signal: AbortSignal) =>

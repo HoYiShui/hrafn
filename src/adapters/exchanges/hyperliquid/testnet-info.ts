@@ -3,7 +3,7 @@ import { LosslessNumber, stringify } from "lossless-json";
 import { z } from "zod";
 import { asset_meta } from "./actions.js";
 import { canonical_decimal, nonnegative_decimal, parse_native_json, positive_decimal, wire_time } from "./native.js";
-import type { ObservationEnvelope, TestnetFillRange } from "./observations.js";
+import { observation_envelope, type ObservationEnvelope, type TestnetFillRange } from "./observations.js";
 import { address, type AccountScope, type OrderLookup } from "./scope.js";
 
 export const testnet_origin = "https://api.hyperliquid-testnet.xyz";
@@ -47,19 +47,64 @@ const universe = z.object({ collateralToken: z.unknown().optional(),
   universe: z.array(z.object({ name: z.string(), szDecimals: wire_time, isDelisted: z.boolean().optional() })) });
 const market_contexts = z.tuple([universe, z.array(z.unknown())]);
 const asset_context = z.object({ markPx: positive_decimal });
-const clearinghouse = z.object({ time: wire_time, withdrawable: nonnegative_decimal,
+const clearinghouse = z.object({ time: wire_time, user: address.optional(), withdrawable: nonnegative_decimal,
   assetPositions: z.array(z.object({ position: z.object({ coin: z.string(), szi: canonical_decimal }) })) });
 const book_level = z.object({ px: positive_decimal, sz: positive_decimal });
 const book = z.object({ coin: z.string(), time: wire_time, levels: z.tuple([z.array(book_level).min(1), z.array(book_level).min(1)]) });
 const agents = z.array(z.object({ address, validUntil: wire_time }));
+const subaccounts = z.array(z.object({ master: address, subAccountUser: address })).max(1000);
+const master_role = z.object({ role: z.literal("user") });
+const agent_role = z.object({ role: z.literal("agent"), data: z.object({ user: address }) });
+
+const signer_permissions = z.strictObject({ network: z.literal("testnet"), master_address: address,
+  account_address: address, signer_address: address, expires_at_ms: z.int().positive(),
+  actions: z.array(z.enum(["order", "cancel"])).min(1).max(2), can_withdraw: z.literal(false), can_transfer: z.literal(false) });
+type SignerScope = Pick<z.output<typeof signer_permissions>, "network" | "master_address" | "account_address" | "signer_address">;
+// Core supplies a trusted venue capability reader. extraAgents alone only establishes identity and lifetime.
+export type TestnetSignerPermissionsReader = (scope: SignerScope, signal: AbortSignal) => Promise<unknown>;
+type SubaccountPreflight = { master_address: string; read_permissions: TestnetSignerPermissionsReader };
+const subaccount_authorization = z.object({ permissions: signer_permissions, observed_at_ms: z.int().nonnegative() });
+
+type ReadObservation = (query: object) => Promise<{ text: string; observed_at: number }>;
+
+async function read_testnet_subaccount_authorization(scope: SignerScope, read_permissions: TestnetSignerPermissionsReader,
+  read: ReadObservation, signal: AbortSignal) {
+  const { master_address: master, account_address: subaccount, signer_address } = scope;
+  const [master_reply, agent_reply, members] = await Promise.all([
+    read({ type: "userRole", user: master }), read({ type: "userRole", user: signer_address }),
+    read({ type: "subAccounts", user: master }),
+  ]);
+  master_role.parse(parse_native_json(master_reply.text));
+  const agent = agent_role.parse(parse_native_json(agent_reply.text));
+  const roster = subaccounts.parse(parse_native_json(members.text));
+  if (agent.data.user !== master || roster.some(row => row.master !== master || row.subAccountUser === master)
+    || roster.filter(row => row.subAccountUser === subaccount).length !== 1) throw new Error("Testnet sub-account ownership mismatch");
+  const permissions = signer_permissions.parse(await read_permissions(scope, AbortSignal.any([signal, AbortSignal.timeout(timeout_ms)])));
+  return { permissions, observed_at_ms: Math.min(master_reply.observed_at, agent_reply.observed_at, members.observed_at) };
+}
+
+export function get_testnet_subaccount_signer_expiry(facts: z.output<typeof testnet_snapshot>, master_address: string,
+  action: "order" | "cancel", now: number) {
+  const evidence = facts.subaccount_authorization;
+  if (!evidence) return;
+  const { permissions, observed_at_ms } = evidence;
+  if (observed_at_ms < facts.observed_at || observed_at_ms > now || now - observed_at_ms > testnet_freshness_ms
+    || permissions.master_address !== master_address || permissions.account_address !== facts.scope.external_account_id
+    || permissions.signer_address !== facts.signer_address || !permissions.actions.includes(action)) return;
+  return Math.min(permissions.expires_at_ms, facts.signer_valid_until, observed_at_ms + testnet_freshness_ms);
+}
+
 const native_open_orders = z.array(z.object({ coin: z.string() }));
 export const testnet_snapshot = z.object({ scope: z.object({ account_id: z.uuid(), external_account_id: address,
   exchange: z.literal("hyperliquid"), network: z.literal("testnet") }), asset: asset_meta.extend({ network: z.literal("testnet") }),
   observed_at: z.int().nonnegative(), account_at: z.int().nonnegative(), book_at: z.int().nonnegative(),
   available: nonnegative_decimal, position: canonical_decimal, bid: positive_decimal, ask: positive_decimal, mark: positive_decimal,
   open_orders: z.int().nonnegative(), signer_address: address, signer_valid_until: z.int().positive(),
+  subaccount_authorization: subaccount_authorization.optional(),
   // Optional for historical snapshots and risk-reducing actions. An increase must validate it below.
   collateral: z.json().optional(),
+  reduction_fills: z.object({ orders_observed_at: z.int().nonnegative(), through: z.int().nonnegative(),
+    page: observation_envelope }).optional(),
 });
 
 // The decimal contract allows 64 integer and 64 fractional digits; keep subtraction exact.
@@ -134,7 +179,7 @@ export function get_testnet_increase_capacity(facts: z.output<typeof testnet_sna
 }
 
 export async function read_testnet_snapshot(scope: AccountScope, coin: string, signer_address: string, signal: AbortSignal,
-  position_effect: "increase" | "reduce" | "cancel" = "increase") {
+  position_effect: "increase" | "reduce" | "cancel" = "increase", subaccount?: SubaccountPreflight) {
   if (scope.network !== "testnet") throw new Error("Expected Hyperliquid Testnet scope");
   const user = scope.external_account_id;
   const observed_at = Date.now();
@@ -154,7 +199,8 @@ export async function read_testnet_snapshot(scope: AccountScope, coin: string, s
     const meta = market_contexts.parse(parse_native_json(metadata.text));
     const state = clearinghouse.parse(parse_native_json(account.text));
     const [depth, orders, agents_reply] = await Promise.all([
-      read_observation({ type: "l2Book", coin }), read_observation({ type: "openOrders", dex: "", user }), read_observation({ type: "extraAgents", user }),
+      read_observation({ type: "l2Book", coin }), read_observation({ type: "openOrders", dex: "", user }),
+      read_observation({ type: "extraAgents", user: subaccount?.master_address ?? user }),
     ]);
     const levels = book.parse(parse_native_json(depth.text));
     const open = native_open_orders.parse(parse_native_json(orders.text));
@@ -164,7 +210,8 @@ export async function read_testnet_snapshot(scope: AccountScope, coin: string, s
     const signers = authorized.filter(entry => entry.address === signer_address);
     const [market] = assets;
     const [signer] = signers;
-    if (levels.coin !== coin || meta[0].universe.length !== meta[1].length || positions.length > 1
+    if ((state.user !== undefined && state.user !== user) || levels.coin !== coin
+      || meta[0].universe.length !== meta[1].length || positions.length > 1
       || assets.length !== 1 || !market || market.asset.isDelisted || signers.length !== 1 || !signer) {
       throw new Error("Hyperliquid Testnet snapshot identity mismatch");
     }
@@ -173,6 +220,10 @@ export async function read_testnet_snapshot(scope: AccountScope, coin: string, s
       observed_at, account_at: state.time, book_at: levels.time, available: state.withdrawable, position: positions[0]?.position.szi ?? "0",
       bid: levels.levels[0][0]?.px, ask: levels.levels[1][0]?.px, mark: markPx, open_orders: open.length,
       signer_address, signer_valid_until: signer.validUntil });
+    if (subaccount) {
+      facts.subaccount_authorization = await read_testnet_subaccount_authorization({ network: "testnet", account_address: user,
+        master_address: subaccount.master_address, signer_address }, subaccount.read_permissions, read_observation, bounded);
+    }
     if (mode) {
       const evidence: z.output<typeof collateral_evidence> = { origin: testnet_origin, user, coin, dex: "",
         observed_at, mode, withdrawable: state.withdrawable, meta: metadata };
@@ -184,6 +235,13 @@ export async function read_testnet_snapshot(scope: AccountScope, coin: string, s
       }
       facts.collateral = z.json().parse(evidence);
       facts.available = get_testnet_collateral_capacity(facts, Date.now()).available;
+    }
+    if (position_effect === "reduce" && open.length === 0) {
+      const through = Date.now();
+      if (state.time > through || state.time <= through - testnet_freshness_ms) throw new Error("Testnet reduction position is stale");
+      // Include the account snapshot millisecond. Same-time fills cannot be ordered against that snapshot.
+      const page = await read_testnet_fills(scope, coin, { start_ms: state.time, end_ms: through }, bounded);
+      facts.reduction_fills = { orders_observed_at: orders.observed_at, through, page: observation_envelope.parse(page) };
     }
     return facts;
   } finally {

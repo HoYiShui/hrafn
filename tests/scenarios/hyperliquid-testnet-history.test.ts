@@ -7,14 +7,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { setTimeout } from "node:timers/promises";
 import { computeAddress } from "ethers";
 import { z } from "zod";
 import { create_telegram_client } from "../../src/adapters/telegram/client.js";
 import { reconcile_due_testnet_attempt } from "../../src/bootstrap/testnet-reconciliation.js";
-import type { outbox_operations } from "../../src/delivery/outbox-store.js";
+import { outbox_operations } from "../../src/delivery/outbox-store.js";
 import { run_outbox } from "../../src/delivery/outbox-worker.js";
 import { enqueue_testnet_notice_if_current } from "../../src/trading/hl-testnet-notices.js";
 import { testnet_job } from "../../src/contracts/hl-testnet.js";
+import { telegram_config_path, telegram_config_preview, telegram_config_receipt, telegram_config_status,
+  telegram_credential_receipt, type TelegramChange } from "../../src/contracts/telegram-config.js";
 import { candle_interval_ms } from "../../src/contracts/market.js";
 import { session_history_page } from "../../src/contracts/session-history.js";
 import { market_watch_reply, market_watch_source } from "../../src/contracts/watch.js";
@@ -23,6 +26,7 @@ import type { ItemRef } from "../../src/contracts/protocols.js";
 import { order_confirmation, order_receipt } from "../../src/contracts/order-proposals.js";
 import { connect_database } from "../../src/store/db-client.js";
 import { initialize_connection, run_transaction } from "../../src/store/db-connection.js";
+import { preference_operations } from "../../src/store/preferences.js";
 import { session_operations, type SessionRequest } from "../../src/tool_runtime/session.js";
 import { account_read_operations } from "../../src/trading/account-read.js";
 import type { testnet_reconciliation_operations } from "../../src/trading/hl-testnet-reconciliation.js";
@@ -32,7 +36,8 @@ import { registration_operations } from "../../src/watch/lifecycle.js";
 import { market_watch_operations } from "../../src/watch/market.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { market, native_fill, native_order, shared_oid, wire_json } from "./hyperliquid-replay.js";
-import { silence, start_model_for_tests } from "./watch-model-fixture.js";
+import { telegram_message_for_tests } from "./telegram-fixture.js";
+import { start_model_for_tests, tool } from "./watch-model-fixture.js";
 
 const account_address = `0x${"12".repeat(20)}`;
 const cloid = `0x${"34".repeat(16)}`;
@@ -42,7 +47,8 @@ const topic = { channel: "telegram", chat_id: "-100456", topic: { kind: "topic",
 const telegram_origin = { channel: "telegram", source: "telegram:123", user_id: "456", target: topic, raw: "/start" } as const;
 
 async function create_history_fixture_for_tests(t: TestContext, age_ms = 4000,
-  setup?: { path?: string; telegram: boolean; session_created_at?: number }) {
+  setup?: { path?: string; telegram: boolean; session_created_at?: number; wallet?: string;
+    target?: Extract<SessionRequest["origin"], { channel: "telegram" }>["target"] }) {
   const dir = mkdtempSync(join(tmpdir(), "hrafn-tn-history-"));
   const path = setup?.path ?? join(dir, "synthetic.sqlite");
   const db = new DatabaseSync(path);
@@ -52,8 +58,9 @@ async function create_history_fixture_for_tests(t: TestContext, age_ms = 4000,
   let worker = await open();
   t.after(async () => { await worker.close(); db.close(); rmSync(dir, { recursive: true, force: true }); });
   const account_ref = randomUUID();
-  const access = { account_ref, account_address, read_revision: 1 };
-  const configured = { account_ref, exchange: "hyperliquid", network: "TESTNET", external_account_id: account_address };
+  const wallet = setup?.wallet ?? account_address;
+  const access = { account_ref, account_address: wallet, read_revision: 1 };
+  const configured = { account_ref, exchange: "hyperliquid", network: "TESTNET", external_account_id: wallet };
   const now = Date.now();
   const sent_at = now - age_ms;
   const attempt_ref = randomUUID();
@@ -68,8 +75,8 @@ async function create_history_fixture_for_tests(t: TestContext, age_ms = 4000,
   const { session_ref, item_ref, scope_ref } = run_transaction(db, "write", 1, undefined, () => {
     account_read_operations.confirm_read_authorization.run(db, { account_ref, configured, now,
       confirmation: { action: "grant", confirmed: true, expected_revision: 0 } });
-    const { session_ref, system_ref } = record_for_tests({ kind: "create", args: { name: "Synthetic fill history" } },
-      setup?.telegram ? telegram_origin : undefined, setup?.session_created_at);
+    const origin = setup?.telegram ? { ...telegram_origin, target: setup.target ?? topic } : undefined;
+    const { session_ref, system_ref } = record_for_tests({ kind: "create", args: { name: "Synthetic fill history" } }, origin, setup?.session_created_at);
     const command = (value: object) => record_for_tests({ kind: "command", session_ref, command: value });
     const pending = command({ kind: "account_bind", account_ref });
     assert.ok(pending.approve);
@@ -398,7 +405,7 @@ test("Testnet preserves prior facts when late fills contradict a snapshot before
   assert.deepEqual(archived, [["0.125", at + 1]]);
 });
 
-test("A silent market Watch preserves Testnet notifications to the original Topic across restarts", { timeout: 25_000 }, async t => {
+test("A muted market Watch preserves Testnet notifications to the original Topic across restarts", { timeout: 40_000 }, async t => {
   const app = await create_core_fixture_for_tests(t);
   const hour = candle_interval_ms["1h"];
   const close = Math.floor((Date.now() - 11_000) / hour) * hour;
@@ -477,6 +484,10 @@ test("A silent market Watch preserves Testnet notifications to the original Topi
   assert.equal(await fixture.reconcile(true), true);
   assert.deepEqual(notices().slice(1).sort(), [["account_anomaly", "queued"], ["fill", "queued"], ["protection_failed", "queued"]]);
   const queued = history();
+  const scope = { kind: "session", session_ref: fixture.session_ref } as const;
+  const mute = run_transaction(fixture.db, "write", 1, undefined, () => preference_operations.update_preference.run(fixture.db,
+    { scope, request_id: "mute-ordinary", change: { action: "set", key: "ordinary_reminders", value: false, expected_version: 0, confirmed: true } }));
+  assert.equal(mute.kind, "applied");
 
   fixture.record_market_close_for_tests(close);
   const { db, scope_ref } = fixture;
@@ -496,18 +507,27 @@ test("A silent market Watch preserves Testnet notifications to the original Topi
     event: z.object({ kind: z.string() }) })) });
   const request = model_input.parse(JSON.parse(z.string().parse(step.body.messages[0]?.content)));
   assert.deepEqual(request.inputs.filter(input => input.active), [{ kind: "watch", active: true, event: { kind: "market_observation" } }]);
-  step.send([silence]);
+  const change_mute = (action: "clear" | "set", expected_version: number) => run_transaction(db, "write", 1, undefined, () =>
+    preference_operations.update_preference.run(db, { scope, request_id: `${action}-mute`, change: action === "clear"
+      ? { action, expected_version, key: "ordinary_reminders", confirmed: true }
+      : { action, expected_version, key: "ordinary_reminders", value: false, confirmed: true } }));
+  assert.equal(change_mute("clear", 1).kind, "applied");
+  step.send([tool("ordinary-watch", "record_input_processing", { kind: "done", basis: "Synthetic close",
+    outcome: { kind: "reply", reply: { content: "Synthetic muted analysis" } } })]);
   const disposition = () => db.prepare(`SELECT e.semantic_status, e.processing_json->>'$.outcome.kind' outcome,
-    e.processing_json->>'$.outcome.reason' reason, e.processing_json->>'$.message_ref' message_ref,
-    c.tool_name, c.status FROM inbox_events e JOIN tool_calls c ON c.input_id=e.id AND c.id=e.processing_json->>'$.tool_call_ref'
-    WHERE e.id=?`).get(watch_input);
+    e.processing_json->>'$.message_ref' message_ref, c.tool_name, c.status FROM inbox_events e
+    JOIN tool_calls c ON c.input_id=e.id AND c.id=e.processing_json->>'$.tool_call_ref' WHERE e.id=?`).get(watch_input);
   await wait_for_for_tests(() => disposition()?.status === "succeeded");
-  const saved_disposition = { semantic_status: "processed", outcome: "no_reply", reason: "no_action_required", message_ref: null,
+  const muted_ref = z.uuid().parse(disposition()?.message_ref);
+  const saved_disposition = { semantic_status: "processed", outcome: "reply", message_ref: muted_ref,
     tool_name: "record_input_processing", status: "succeeded" };
   assert.deepEqual({ ...disposition() }, saved_disposition);
-  const watch_replies = () => db.prepare("SELECT id FROM outbox_messages WHERE scope_id=? AND dedupe_key GLOB ?")
-    .all(scope_ref, `${market_watch_reply}*`);
-  assert.deepEqual(watch_replies(), []);
+  const watch_replies = () => db.prepare(`SELECT id,status,result_remote_message_id,delivery_result_json FROM outbox_messages
+    WHERE scope_id=? AND dedupe_key GLOB ?`).all(scope_ref, `${market_watch_reply}*`).map(row => ({ ...row }));
+  const muted_receipts = [{ id: muted_ref, status: "cancelled", result_remote_message_id: null,
+    delivery_result_json: '{"kind":"cancelled","reason":"ordinary_reminders_muted"}' }];
+  assert.deepEqual(watch_replies(), muted_receipts);
+  assert.equal(change_mute("set", 2).kind, "applied");
   assert.deepEqual(get_session_history.run(db, fixture.session_ref)?.follow_up, []);
   assert.deepEqual(history(), queued);
   assert.deepEqual(deliveries, []);
@@ -525,7 +545,7 @@ test("A silent market Watch preserves Testnet notifications to the original Topi
   assert.deepEqual(deliveries.slice().sort(), history().slice(1).map(notice => notice.text).sort());
   assert.ok(deliveries.some(text => /已核实一笔成交。数量 0\.125/u.test(text)));
   assert.ok(deliveries.some(text => /保证金原因取消。最终累计成交量未知/u.test(text)));
-  assert.ok(deliveries.some(text => /已确认拒绝止损子单。保护覆盖量未知/u.test(text)));
+  assert.ok(deliveries.some(text => /已确认拒绝止损子单。该腿有效保护量为 0/u.test(text)));
   await stop();
 
   const delivered = history();
@@ -538,7 +558,7 @@ test("A silent market Watch preserves Testnet notifications to the original Topi
   assert.equal(deliveries.length, 3);
   assert.deepEqual(history(), delivered);
   assert.deepEqual({ ...disposition() }, saved_disposition);
-  assert.deepEqual(watch_replies(), []);
+  assert.deepEqual(watch_replies(), muted_receipts);
 
   const signing_key = `0x${"0".repeat(63)}1`;
   core_online = true;
@@ -614,6 +634,11 @@ test("Testnet rechecks a rate-limited protection risk notice after restart", { t
       const app = await create_core_fixture_for_tests(t);
       const fixture = await create_history_fixture_for_tests(t, 4000, { path: app.db, telegram: true });
       const { db, access } = fixture;
+      const mute = run_transaction(db, "write", 1, undefined, () => preference_operations.update_preference.run(db,
+        { scope: { kind: "session", session_ref: fixture.session_ref }, request_id: "mute-ordinary", change: {
+          action: "set", key: "ordinary_reminders", value: false, expected_version: 0, confirmed: true,
+        } }));
+      assert.equal(mute.kind, "applied");
       const at = fixture.sent_at;
       const rows: object[] = [];
       await start_info_for_tests(t, () => rows, lookup => ({ status: "order", order: lookup === stop_loss_cloid
@@ -725,4 +750,185 @@ test("Testnet rechecks a rate-limited protection risk notice after restart", { t
       assert.deepEqual(get_notice_for_tests(newer.dedupe_key), sent);
     });
   }
+});
+
+test("managed Telegram recovers two Testnet Outboxes and keeps both original Topics through Bot rotation", { timeout: 45_000 }, async t => {
+  const app = await create_core_fixture_for_tests(t);
+  const a = await create_history_fixture_for_tests(t, 4000, { path: app.db, telegram: true });
+  const b = await create_history_fixture_for_tests(t, 4000, { path: app.db, telegram: true, wallet: `0x${"23".repeat(20)}`,
+    target: { ...topic, topic: { kind: "topic", topic_id: "72" } } });
+  const fixtures = [a, b];
+  const read_notice_status = (f: typeof a, key: string) => f.db.prepare(`SELECT status,attempts FROM outbox_messages
+    WHERE scope_id=? AND dedupe_key GLOB ?`).get(f.scope_ref, `testnet:notice:*:${key}`);
+  function enqueue(f: typeof a, key: string, notice: Parameters<typeof enqueue_testnet_notice_if_current>[4]) {
+    run_transaction(f.db, "write", 1, undefined, () => {
+      const attempt = z.uuid().parse(f.db.prepare("SELECT id FROM order_attempts WHERE item_id=?").get(f.item_ref)?.id);
+      enqueue_testnet_notice_if_current(f.db, { read_revision: f.access.read_revision, telegram: true }, attempt, key, notice, Date.now());
+    });
+  }
+  for (const f of fixtures) {
+    f.db.prepare("UPDATE jobs SET available_at=? WHERE kind='reconcile_order' AND item_id=?").run(Date.now() + 60_000, f.item_ref);
+    enqueue(f, "interrupted", { kind: "fill", role: "parent", quantity: "1", price: "1900" });
+  }
+  const mute = run_transaction(b.db, "write", 1, undefined, () => preference_operations.update_preference.run(b.db, {
+    scope: { kind: "session", session_ref: b.session_ref }, request_id: randomUUID(),
+    change: { action: "set", key: "ordinary_reminders", value: false, expected_version: 0, confirmed: true },
+  }));
+  assert.equal(mute.kind, "applied");
+
+  const admin = randomUUID();
+  const bot_id = 123;
+  const old_token = [bot_id, randomUUID()].join(":");
+  const new_token = [bot_id, randomUUID()].join(":");
+  const poll_started = Promise.withResolvers<void>();
+  const release_poll = Promise.withResolvers<void>();
+  const send_started = Promise.withResolvers<void>();
+  const release_send = Promise.withResolvers<void>();
+  const updates = [71, 72].map((thread, i) => telegram_message_for_tests(i + 1, "/hrafn_receipt", {
+    thread, chat: Number(topic.chat_id), user: Number(telegram_origin.user_id),
+  }));
+  const deliveries: { bot: "old" | "new"; thread: number; text: string }[] = [];
+  const errors: unknown[] = [];
+  let block_poll = false;
+  let active_polls = 0;
+  let max_polls = 0;
+  let new_polls = 0;
+  let message_id = 100;
+  const telegram = createServer(async (req, res) => {
+    try {
+      assert.equal(req.method, "POST");
+      const token = req.url?.split("/")[1];
+      const bot = token === `bot${old_token}` ? "old" : token === `bot${new_token}` ? "new" : null;
+      assert.ok(bot, "unexpected Telegram or exchange request");
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const args = JSON.parse(Buffer.concat(chunks).toString());
+      let result: unknown;
+      switch (req.url?.split("/")[2]) {
+        case "getMe": result = { id: 123, is_bot: true }; break;
+        case "getUpdates": {
+          max_polls = Math.max(max_polls, ++active_polls);
+          try {
+            if (bot === "new") new_polls++;
+            if (block_poll && bot === "old") {
+              poll_started.resolve();
+              await release_poll.promise;
+            }
+            result = updates.filter(update => update.update_id >= Number(args.offset ?? 0));
+          } finally { active_polls--; }
+          break;
+        }
+        case "sendMessage": {
+          const text = z.string().parse(args.text);
+          const thread = z.union([z.literal(71), z.literal(72)]).parse(args.message_thread_id);
+          assert.equal(args.chat_id, topic.chat_id);
+          deliveries.push({ bot, thread, text });
+          if (text.includes("需要人工核对")) {
+            send_started.resolve();
+            await release_send.promise;
+          }
+          result = { message_id: ++message_id, chat: { id: Number(topic.chat_id) }, message_thread_id: thread };
+          break;
+        }
+        default: assert.fail("unexpected loopback request method");
+      }
+      if (!res.destroyed) res.end(JSON.stringify({ ok: true, result }));
+    } catch (error) {
+      errors.push(error);
+      res.writeHead(500).end();
+    }
+  });
+  telegram.listen(0, "127.0.0.1");
+  await once(telegram, "listening");
+  const address = telegram.address();
+  assert.ok(address && typeof address !== "string");
+  t.after(() => {
+    release_poll.resolve(); release_send.resolve();
+    telegram.closeAllConnections(); telegram.close();
+    assert.deepEqual(errors, []);
+  });
+  const base = `http://127.0.0.1:${address.port}`;
+  const secret = `0x${"47".repeat(32)}`;
+  const connection_ref = randomUUID();
+  const grants = fixtures.map(({ access }) => ({ ...access, connection_ref, grant_ref: randomUUID(),
+    signer_address: computeAddress(secret).toLowerCase(), starts_at_ms: Date.now(), expires_at_ms: Date.now() + 60_000,
+    market, max_order_usdc: "2000", max_total_usdc: "2000", max_actions: 1, allow_cancel: false }));
+  const start = (notify: "true" | "false") => app.start({ CONFIG_AUTH_TOKEN: admin, HL_TESTNET_FIXTURE_URL: base,
+    HRAFN_HL_TESTNET_EXECUTE: "true", HRAFN_HL_TESTNET_NOTIFY: notify, HRAFN_HL_TESTNET_GRANT: JSON.stringify(grants),
+    HRAFN_HL_TESTNET_SIGNING_KEY: secret, TELEGRAM_API_BASE_URL: base,
+    TELEGRAM_BOT_TOKEN:
+      old_token,
+    TELEGRAM_ALLOWED_CHAT_IDS: topic.chat_id, TELEGRAM_ALLOWED_USER_IDS: telegram_origin.user_id,
+  }, "tests/scenarios/hyperliquid-testnet-process.ts");
+  const critical = () => deliveries.filter(({ text }) => text.startsWith("Hyperliquid Testnet："));
+  const disabled = await start("false");
+  await wait_for_for_tests(() => deliveries.filter(({ text }) => text.startsWith("Received.")).length === 2);
+  assert.deepEqual(critical(), []);
+  for (const f of fixtures) assert.equal(read_notice_status(f, "interrupted")?.attempts, 0);
+  disabled.child.kill("SIGTERM");
+  assert.equal((await disabled.finished).status, 0);
+
+  function interrupt_notice(f: typeof a, key: string) {
+    const claim = outbox_operations.claim_outbox_message.run(f.db, { owner: randomUUID(), now: Date.now(), account_ref: f.account_ref });
+    assert.ok(claim);
+    assert.equal(read_notice_status(f, key)?.status, "sending");
+  }
+  for (const f of fixtures) {
+    interrupt_notice(f, "interrupted");
+    enqueue(f, "before-rotation", { kind: "fill", role: "parent", quantity: "2", price: "1900" });
+  }
+  await start("true");
+  const versioned = { schema_version: z.literal(1) };
+  async function manage(path: string, body?: object, expected = 200) {
+    const response = await fetch(`http://127.0.0.1:${app.port}${telegram_config_path}${path}`, {
+      method: body ? "POST" : "GET", headers: { authorization: `Bearer ${admin}`, "content-type": "application/json", "idempotency-key": randomUUID() },
+      ...(body && { body: JSON.stringify(body) }), signal: AbortSignal.timeout(4000),
+    });
+    assert.equal(response.status, expected);
+    return response.json();
+  }
+  async function change(operation: TelegramChange) {
+    const { expected_version, preview_id, conflicts } = telegram_config_preview.extend(versioned).parse(await manage("/preview", operation));
+    assert.deepEqual(conflicts, []);
+    return telegram_config_receipt.extend(versioned).parse(await manage("", { operation, expected_version, preview_id }));
+  }
+  const config_status = async () => telegram_config_status.extend(versioned).parse(await manage(""));
+  const imported = await change({ action: "import" });
+  const import_deadline = AbortSignal.timeout(5000);
+  while ((await config_status()).effective_version !== imported.desired_version) {
+    await setTimeout(20, undefined, { signal: import_deadline });
+  }
+  await wait_for_for_tests(() => fixtures.every(f => read_notice_status(f, "before-rotation")?.status === "sent"));
+  for (const f of fixtures) assert.equal(read_notice_status(f, "interrupted")?.status, "response_lost");
+  const { credential_ref } = telegram_credential_receipt.extend(versioned).parse(await manage("/credential", { token: new_token }, 201));
+  block_poll = true;
+  await poll_started.promise;
+  assert.equal((await config_status()).effective_version, imported.desired_version);
+  enqueue(a, "during-rotation", { kind: "manual_review", reason: "insufficient_evidence" });
+  await send_started.promise;
+  const rotated = await change({ action: "rotate", credential_ref });
+  assert.equal(rotated.state, "pending");
+  await wait_for_for_tests(() => read_notice_status(a, "during-rotation")?.status === "response_lost", 2500);
+  assert.equal((await config_status()).state, "pending");
+  assert.equal(new_polls, 0);
+  for (const f of fixtures) {
+    enqueue(f, "interrupted-during-rotation", { kind: "fill", role: "parent", quantity: "4", price: "1900" });
+    interrupt_notice(f, "interrupted-during-rotation");
+  }
+  release_send.resolve();
+  release_poll.resolve();
+  await wait_for_for_tests(() => new_polls > 0);
+  assert.equal((await config_status()).effective_version, rotated.desired_version);
+  for (const f of fixtures) assert.equal(read_notice_status(f, "interrupted-during-rotation")?.status, "response_lost");
+  for (const f of fixtures) enqueue(f, "after-rotation", { kind: "protection_failed", parent_filled: "2", uncovered: "2" });
+  await wait_for_for_tests(() => fixtures.every(f => read_notice_status(f, "after-rotation")?.status === "sent"));
+  b.revoke();
+  enqueue(b, "revoked", { kind: "fill", role: "parent", quantity: "3", price: "1900" });
+  await wait_for_for_tests(() => read_notice_status(b, "revoked")?.status === "cancelled");
+  assert.equal(max_polls, 1);
+  assert.deepEqual(critical().filter(({ bot }) => bot === "old").map(({ thread, text }) =>
+    [thread, text.includes("需要人工核对") ? "review" : text.includes("数量 2，") ? "fill" : text]).sort(),
+  [[71, "fill"], [71, "review"], [72, "fill"]]);
+  assert.deepEqual(critical().filter(({ bot }) => bot === "new").map(({ thread, text }) => [thread, /保护不足.*保护覆盖为 0/u.test(text)]).sort(),
+    [[71, true], [72, true]]);
 });
