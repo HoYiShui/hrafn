@@ -42,17 +42,17 @@ const position = z.object({ market: z.string(), side: z.enum(["long", "short"]),
 const positions = z.union([z.array(position), z.object({ value: z.array(position), kind: z.literal("known") })]);
 
 function get_order_binding(db: DatabaseSync, input: OrderContext, intent: OrderIntentFields) {
-  const grant = get_testnet_grant(input.testnet, intent.account_ref);
-  const testnet = !input.simulate && grant && is_testnet_intent_allowed(intent, grant)
-    && is_testnet_grant_active(db, grant, input.now) ? build_testnet_basis(grant) : undefined;
-  if (!testnet && (!has_demo_account(db, intent.account_ref)
-    || (intent.action === "place" && intent.protections.some(order => order.limit_price !== undefined)))) return;
-  const binding = db.prepare(`SELECT b.binding_generation generation FROM account_bindings b
+  const binding = db.prepare(`SELECT b.account_id account_ref,b.id binding_ref,b.binding_generation generation FROM account_bindings b
     JOIN proposal_items i ON i.id=b.approval_item_id AND i.kind='account_bind' AND i.status='completed'
     JOIN proposal_decisions d ON d.id=i.approval_decision_id AND d.action='approve' AND d.outcome='accepted'
-    WHERE b.session_id=? AND b.account_id=? AND b.id=? AND b.status='active' AND b.closed_at IS NULL`)
-    .get(input.session_ref, intent.account_ref, intent.binding_ref);
-  return binding && { generation: z.int().positive().parse(binding.generation), testnet };
+    WHERE b.session_id=? AND b.status='active' AND b.closed_at IS NULL`).get(input.session_ref);
+  if (!binding || binding.account_ref !== intent.account_ref || binding.binding_ref !== intent.binding_ref) return;
+  const grant = get_testnet_grant(input.testnet, binding.account_ref);
+  const testnet = !input.simulate && grant && is_testnet_intent_allowed(intent, grant)
+    && is_testnet_grant_active(db, grant, input.now) ? build_testnet_basis(grant) : undefined;
+  if (!testnet && (!has_demo_account(db, binding.account_ref)
+    || (intent.action === "place" && intent.protections.some(order => order.limit_price !== undefined)))) return;
+  return { generation: z.int().positive().parse(binding.generation), testnet };
 }
 
 function get_order_version(db: DatabaseSync, input: OrderContext) {

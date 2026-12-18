@@ -9,12 +9,14 @@ import { z } from "zod";
 import { prepare_cancel_action, prepare_place_action } from "../../src/adapters/exchanges/hyperliquid/actions.js";
 import { positive_decimal } from "../../src/adapters/exchanges/hyperliquid/native.js";
 import { build_agent_typed_data, encode_signing_input } from "../../src/adapters/exchanges/hyperliquid/signing.js";
+import { create_testnet_sender } from "../../src/adapters/exchanges/hyperliquid/testnet-sender.js";
 import { session_tools } from "../../src/contracts/conversation.js";
 import { account_directory, account_directory_path, exchange_change, exchange_path, exchange_preview, exchange_receipt } from "../../src/contracts/exchange-connections.js";
-import { type TestnetGrant } from "../../src/contracts/hl-testnet.js";
+import { testnet_grant_config, type TestnetGrant } from "../../src/contracts/hl-testnet.js";
 import { order_publication } from "../../src/contracts/order-proposals.js";
 import { session_confirmation } from "../../src/contracts/session.js";
-import { testnet_request } from "../../src/trading/hl-testnet-records.js";
+import { session_history_page } from "../../src/contracts/session-history.js";
+import { testnet_request, testnet_scope } from "../../src/trading/hl-testnet-records.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 
 const master = `0x${"a1".repeat(20)}`;
@@ -39,6 +41,41 @@ type NativeOrder = { leg: Leg; oid: number; status: "open" | "filled" | "cancele
 for (const name of ["create_proposal", "replace_proposal_items"]) test(`C3 ${name} schema takes order terms without a target`, () => {
   const schema = JSON.stringify(session_tools.find(tool => tool.name === name)?.input_schema);
   for (const field of ["account_ref", "binding_ref", "signer_address", "vaultAddress"]) assert.ok(!schema.includes(`"${field}"`));
+});
+
+test("C3 grant arrays require one managed connection and one shared signer", () => {
+  const legacy = { grant_ref: randomUUID(), account_ref: randomUUID(), account_address: child_a, signer_address: signer,
+    read_revision: 1, starts_at_ms: 1, expires_at_ms: 10_000, market: "BTC", max_order_usdc: "100", max_total_usdc: "200",
+    max_actions: 2, allow_cancel: true };
+  const a = { ...legacy, connection_ref: randomUUID() };
+  const b = { ...a, account_ref: randomUUID(), account_address: child_b, grant_ref: randomUUID() };
+  const parses = (value: unknown) => testnet_grant_config.safeParse(JSON.stringify(value)).success;
+  assert.equal(parses(legacy), true);
+  assert.equal(parses([a, b]), true);
+  for (const grants of [[legacy], [legacy, b], [a, { ...b, connection_ref: randomUUID() }],
+    [a, { ...b, signer_address: master }], [a, { ...b, account_ref: a.account_ref }], [a, { ...b, account_address: a.account_address }]]) {
+    assert.equal(parses(grants), false);
+  }
+});
+
+test("C3 sender makes zero requests with a missing or changed registered target", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("unexpected exchange request"); });
+  const scope = testnet_scope.parse({ exchange: "hyperliquid", network: "testnet", account_id: randomUUID(), external_account_id: child_a });
+  const account = { kind: "vault_or_subaccount", scope, signer_address: signer } as const;
+  const prepared = prepare_cancel_action({ account, asset, identity: { item_ref: randomUUID(), operation_key: "cancel" },
+    order: { scope, market: "BTC", target: { kind: "oid", value: "70" } } });
+  const now = Date.now();
+  const input = encode_signing_input({ prepared, nonce: now, now_ms: now, expires_after: now + 5000 });
+  const request = { scope, signer_address: signer, vault_address: child_a, nonce: now, expires_at_ms: input.expiresAfter,
+    action_hash: createHash("sha256").update(input.action_json).digest("hex") };
+  const send = create_testnet_sender(key, signer);
+  const signal = new AbortController().signal;
+  await assert.rejects(send(prepared, { ...request, vault_address: undefined }, signal), /signing input changed/u);
+  await assert.rejects(send(prepared, { ...request, vault_address: child_b }, signal), /signing input changed/u);
+  await assert.rejects(send(prepared, { ...request, scope: { ...scope, external_account_id: child_b } }, signal), /signing scope/u);
+  await assert.rejects(send(prepared, { ...request, signer_address: master }, signal), /signing scope/u);
+  await assert.rejects(send({ ...prepared, account: { ...account, kind: "direct" } }, request, signal), /signing input changed/u);
+  assert.equal(fetch.mock.callCount(), 0);
 });
 
 test("C3 isolates two sub-accounts sharing a signer across dispatch, revocation, exit and recovery", { timeout: 100_000 }, async t => {
@@ -377,6 +414,10 @@ test("C3 isolates two sub-accounts sharing a signer across dispatch, revocation,
   reconciler.child.kill("SIGTERM");
   assert.equal((await reconciler.finished).status, 0);
   core = await start(signing_env());
+  const notifications = async (path: string) => session_history_page.pick({ execution_notifications: true })
+    .parse(await (await app.api(path)).json()).execution_notifications;
+  assert.deepEqual((await notifications(b.path))?.filter(notice => notice.kind === "fill").map(notice => notice.delivery), ["available"]);
+  assert.deepEqual((await notifications(a.path))?.filter(notice => notice.kind === "fill") ?? [], []);
   assert.equal((await post(b.path, reduction.view.approve, reduction.id)).state, "approved");
   const clear = choice.parse(await post(b.path, { kind: "account_unbind", binding_ref: b.target.binding_ref }));
   assert.equal((await post(b.path, clear.approve)).state, "closing");

@@ -15,10 +15,13 @@ export const testnet_grant = z.strictObject({
   && grant.expires_at_ms - grant.starts_at_ms <= 3_600_000);
 export type TestnetGrant = z.infer<typeof testnet_grant>;
 
-export const testnet_grants = z.union([testnet_grant, z.array(testnet_grant).min(1).refine(grants =>
-  new Set(grants.map(grant => grant.account_ref)).size === grants.length
-  && new Set(grants.map(grant => grant.account_address)).size === grants.length
-  && grants.every(grant => grant.signer_address === grants[0]?.signer_address))]);
+const testnet_shared_grants = z.array(testnet_grant).min(1).refine(grants => {
+  const [first] = grants;
+  return first !== undefined && new Set(grants.map(grant => grant.account_ref)).size === grants.length
+    && new Set(grants.map(grant => grant.account_address)).size === grants.length
+    && grants.every(grant => grant.signer_address === first.signer_address && grant.connection_ref === first.connection_ref);
+});
+export const testnet_grants = z.union([testnet_grant, testnet_shared_grants]);
 export type TestnetGrants = z.infer<typeof testnet_grants>;
 
 export function get_testnet_grant(grants: TestnetGrants | undefined, account_ref: string): TestnetGrant | undefined {
@@ -27,11 +30,12 @@ export function get_testnet_grant(grants: TestnetGrants | undefined, account_ref
 }
 
 export const testnet_grant_config = z.string().transform((text, ctx) => {
-  try { return testnet_grants.parse(parse_json_with_unique_keys(text)); }
-  catch {
-    ctx.issues.push({ code: "custom", input: undefined, message: "invalid Testnet grant" });
-    return z.NEVER;
-  }
+  try {
+    const grants = testnet_grants.parse(parse_json_with_unique_keys(text));
+    if (!Array.isArray(grants) || grants[0]?.connection_ref !== undefined) return grants;
+  } catch { /* Return only the generic configuration issue below. */ }
+  ctx.issues.push({ code: "custom", input: undefined, message: "invalid Testnet grant" });
+  return z.NEVER;
 });
 
 export const testnet_read_access = z.strictObject({ account_ref: z.uuid(), account_address: testnet_address, read_revision: z.int().positive() });
