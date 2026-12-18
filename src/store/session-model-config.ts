@@ -104,7 +104,11 @@ export function list_pending_session_models(db: DatabaseSync) {
 
 export function record_session_model_result_if_current(db: DatabaseSync, session_ref: string, version: number,
   result: "applied" | "failed"): void {
-  db.prepare(`UPDATE session_model_config_changes SET apply_state=? WHERE session_id=? AND version=? AND apply_state='pending'
+  db.prepare(`UPDATE session_model_config_changes SET apply_state=CASE
+    WHEN json_type(selection_json, '$.provider')='object' AND NOT EXISTS (
+      SELECT 1 FROM model_providers WHERE version=1 AND name=json_extract(session_model_config_changes.selection_json, '$.provider.name')
+    ) THEN 'failed' ELSE ? END
+    WHERE session_id=? AND version=? AND apply_state='pending'
     AND version=(SELECT max(version) FROM session_model_config_changes WHERE session_id=?)
     AND EXISTS (SELECT 1 FROM trading_sessions WHERE id=? AND status='active')
     AND NOT EXISTS (SELECT 1 FROM model_config_changes WHERE version=2)`).run(result, session_ref, version, session_ref, session_ref);

@@ -118,7 +118,11 @@ export function get_pending_model_config(db: DatabaseSync) {
 }
 
 export function record_model_config_result_if_current(db: DatabaseSync, version: number, result: "applied" | "failed"): boolean {
-  return db.prepare(`UPDATE model_config_updates SET apply_state=?
+  // Recheck the saved candidate's provider in the same write that settles it.
+  return db.prepare(`UPDATE model_config_updates SET apply_state=CASE
+    WHEN json_type(selection_json, '$.provider')='object' AND NOT EXISTS (
+      SELECT 1 FROM model_providers WHERE version=1 AND name=json_extract(model_config_updates.selection_json, '$.provider.name')
+    ) THEN 'failed' ELSE ? END
     WHERE version=? AND apply_state='pending' AND version=(SELECT max(version) FROM model_config_history)`)
     .run(result, version).changes === 1;
 }

@@ -8,7 +8,10 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { setTimeout } from "node:timers/promises";
+import { z } from "zod";
 import { open_agent_secret_store } from "../../src/adapters/llm/model-credentials.js";
+import { model_config_receipt, model_config_status, session_model_receipt, session_model_status } from "../../src/contracts/model-config.js";
+import { provider_receipt } from "../../src/contracts/model-provider.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 
 async function start_target_for_tests(t: TestContext, name: string) {
@@ -290,6 +293,107 @@ test("named Messages targets share C1 selection, retain Run bindings, and stop o
   const stopped = await restarted_agent.finished;
   assert.equal(stopped.status, 0, stopped.stderr);
   assert_redacted(stopped.stdout + stopped.stderr);
+});
+
+test("Agent recovery preserves global and Session selections when the pending provider is disabled", { timeout: 30_000 }, async t => {
+  const core = await create_core_fixture_for_tests(t);
+  const alpha = await start_target_for_tests(t, "alpha");
+  const beta = await start_target_for_tests(t, "beta");
+  const directory = mkdtempSync(join(realpathSync(tmpdir()), "hrafn-provider-recovery-"));
+  const store = open_agent_secret_store(directory);
+  const token = randomUUID();
+  const shared = { HRAFN_DB_PATH: core.db, TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID(),
+    HRAFN_AGENT_CONFIG_PORT: String(await reserve_port_for_tests()) };
+  let agent: ReturnType<typeof run_entry_for_tests> | undefined;
+  t.after(async () => {
+    agent?.child.kill("SIGKILL");
+    await agent?.finished;
+    rmSync(directory, { recursive: true, force: true });
+  });
+  async function start_agent_for_tests() {
+    agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...shared, HRAFN_AGENT_SECRET_DIR: directory });
+    await wait_for_for_tests(() => agent!.stdout.includes('"kind":"agent_ready"') || agent!.child.exitCode !== null);
+    if (agent.child.exitCode !== null) assert.fail((await agent.finished).stderr);
+    return agent;
+  }
+  const versioned = { schema_version: z.literal(1) };
+  async function config<T>(schema: z.ZodType<T>, path: string, input?: object) {
+    const response = await fetch(`http://127.0.0.1:${core.port}/v1/config/${path}`, {
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "idempotency-key": randomUUID(),
+        "x-hrafn-model-status": "candidate" },
+      ...(input && { method: "POST", body: JSON.stringify(input) }), signal: AbortSignal.timeout(6000),
+    });
+    const body = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(body));
+    return schema.parse(body);
+  }
+  const preview = z.object({ expected_version: z.int(), preview_id: z.string().regex(/^[0-9a-f]{64}$/) });
+  async function change<T>(receipt: z.ZodType<T>, path: string, input: object) {
+    const { expected_version, preview_id } = await config(preview, `${path}/preview`, input);
+    return config(receipt, path, { ...input, expected_version, preview_id, confirmed: true });
+  }
+  await core.start({ ...shared, CONFIG_AUTH_TOKEN: token });
+  const first_agent = await start_agent_for_tests();
+  for (const { name, base_url, key } of [alpha, beta]) {
+    const { credential_ref } = store.register_credential({ purpose: "messages", base_url, api_key: key });
+    await change(provider_receipt.extend(versioned), "providers/add", { name, protocol: "messages", base_url, credential_ref, timeout_ms: 8000,
+      models: [{ model: "shared", max_tokens: 100 }] });
+  }
+  async function create_session(name: string) {
+    const response = await core.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name } });
+    assert.equal(response.status, 200);
+    return (await response.json() as { session_ref: string }).session_ref;
+  }
+  const inherited = await create_session("Inherited model");
+  const explicit = await create_session("Explicit model");
+  const use_receipt = model_config_receipt.extend(versioned).or(session_model_receipt.extend(versioned));
+  const use = (name: string, session_ref?: string) => change(use_receipt, "models/use", { choice: { name, model: "shared" },
+    scope: session_ref ? { kind: "session", session_ref } : { kind: "global" } });
+  async function send(session: string, text: string) {
+    const response = await core.api(`/v1/messages?scope=session:${session}`, { method: "POST", id: randomUUID(), body: { text } });
+    assert.equal(response.status, 201);
+    return (await response.json() as { event_ref: string }).event_ref;
+  }
+  using sql = new DatabaseSync(core.db, { readOnly: true, timeout: 1000 });
+  const global = sql.prepare("SELECT apply_state FROM model_config_history WHERE version=?");
+  const session = sql.prepare("SELECT apply_state FROM session_model_config_changes WHERE session_id=? AND version=?");
+  const runs = sql.prepare(`SELECT r.status FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id WHERE e.id=?`);
+  async function finish(event: string) {
+    await wait_for_for_tests(() => ["succeeded", "failed"].includes(String(runs.get(event)?.status)));
+    assert.equal(runs.get(event)?.status, "succeeded");
+  }
+  assert.equal((await use(alpha.name)).version, 1);
+  assert.equal((await use(alpha.name, explicit)).version, 1);
+  await wait_for_for_tests(() => global.get(1)?.apply_state === "applied" && session.get(explicit, 1)?.apply_state === "applied");
+  await finish(await send(inherited, "alpha before the switch"));
+  assert.equal(alpha.calls.length, 1);
+
+  first_agent.child.kill("SIGTERM");
+  assert.equal((await first_agent.finished).status, 0);
+  assert.equal((await use(beta.name)).version, 2);
+  assert.equal((await use(beta.name, explicit)).version, 2);
+  await change(provider_receipt.extend(versioned), "providers/disable", { name: beta.name });
+  const candidate_states = () => [global.get(2)?.apply_state, session.get(explicit, 2)?.apply_state];
+  assert.deepEqual(candidate_states(), ["pending", "pending"]);
+  await start_agent_for_tests();
+  await wait_for_for_tests(() => candidate_states().every(state => state !== "pending"));
+  assert.deepEqual(candidate_states(), ["failed", "failed"]);
+
+  const global_status = await config(model_config_status.extend(versioned), "status/model");
+  const session_status = session_model_status.extend(versioned);
+  const inherited_status = await config(session_status, `status/model/session/${inherited}`);
+  const explicit_status = await config(session_status, `status/model/session/${explicit}`);
+  assert.deepEqual([global_status.desired_version, global_status.effective_version, global_status.apply_state,
+    global_status.effective_selection?.provider?.name, global_status.state], [2, 1, "failed", alpha.name, "ready_for_new_runs"]);
+  assert.deepEqual([inherited_status.effective.source, inherited_status.effective.source_version, inherited_status.state],
+    ["global", 1, "ready_for_new_runs"]);
+  assert.deepEqual([explicit_status.desired_version, explicit_status.effective_version, explicit_status.apply_state,
+    explicit_status.effective.source, explicit_status.effective.value?.provider?.name, explicit_status.state],
+    [2, 1, "failed", "session", alpha.name, "ready_for_new_runs"]);
+  await finish(await send(inherited, "inherited alpha after recovery"));
+  await finish(await send(explicit, "explicit alpha after recovery"));
+  assert.equal(alpha.calls.length, 3);
+  assert.equal(beta.calls.length, 0);
 });
 
 test("global model status keeps the startup reference effective after the first named candidate fails", { timeout: 60_000 }, async t => {
