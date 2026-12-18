@@ -94,7 +94,7 @@ test("C3 isolates two sub-accounts sharing a signer across dispatch, revocation,
   let permission_expiry = 0;
   let unified_funds = "0";
   let hide_ioc = true;
-  let ioc_fill: { order: NativeOrder; time: number } | undefined;
+  const fills = new Map<string, { order: NativeOrder; time: number }>();
   let model_intent: object | undefined;
   const mock = createServer(async (req, res) => {
     try {
@@ -175,12 +175,14 @@ test("C3 isolates two sub-accounts sharing a signer across dispatch, revocation,
         const reports = saved.orders.map((leg, index) => {
           const oid = leg.time_in_force === "Ioc" ? 90 : 70 + index;
           assert.ok(!scoped.has(oid));
-          const order: NativeOrder = { leg, oid, status: leg.time_in_force === "Ioc" ? "filled" : "open", created: now, updated: now };
+          const filled = leg.time_in_force === "Ioc" || (wire.vaultAddress === child_a && leg.role === "parent");
+          const order: NativeOrder = { leg, oid, status: filled ? "filled" : "open", created: now, updated: now };
           scoped.set(oid, order);
-          if (leg.time_in_force === "Ioc") {
-            assert.equal(leg.reduce_only, true);
-            positions.set(wire.vaultAddress, "0");
-            ioc_fill = { order, time: now };
+          if (filled) {
+            if (leg.time_in_force === "Ioc") assert.equal(leg.reduce_only, true);
+            positions.set(wire.vaultAddress, leg.reduce_only ? "0" : leg.quantity);
+            fills.set(wire.vaultAddress, { order, time: now });
+            return { filled: { oid, cloid: leg.cloid, totalSz: leg.quantity, avgPx: leg.price } };
           }
           return { resting: { oid, cloid: leg.cloid } };
         });
@@ -231,9 +233,11 @@ test("C3 isolates two sub-accounts sharing a signer across dispatch, revocation,
       }
       assert.equal(type, "userFillsByTime");
       assert.equal(body.aggregateByTime, false);
-      if (user !== child_b || hide_ioc || !ioc_fill || ioc_fill.time < body.startTime || ioc_fill.time > body.endTime) return reply([]);
-      return reply([{ coin: "BTC", side: "A", px: "50000", sz: "0.001", oid: ioc_fill.order.oid, time: ioc_fill.time,
-        tid: 9, hash: `0x${"f1".repeat(32)}`, fee: "0.01", feeToken: "USDC" }]);
+      const fill = fills.get(user);
+      if ((user === child_b && hide_ioc) || !fill || fill.time < body.startTime || fill.time > body.endTime) return reply([]);
+      return reply([{ coin: "BTC", side: fill.order.leg.side === "buy" ? "B" : "A", px: fill.order.leg.price,
+        sz: fill.order.leg.quantity, oid: fill.order.oid, time: fill.time, tid: 9,
+        hash: `0x${(user === child_a ? "f1" : "f2").repeat(32)}`, fee: "0.01", feeToken: "USDC" }]);
     } catch (error) {
       failures.push(error);
       res.statusCode = 500;
@@ -408,16 +412,24 @@ test("C3 isolates two sub-accounts sharing a signer across dispatch, revocation,
   t.after(async () => { reconciler.child.kill("SIGTERM"); await reconciler.finished; });
   await wait_for_for_tests(() => reconciler.stdout.includes("reconciler_ready") && status(reduction.item) === "succeeded", 8000);
   assert.equal(request_count(), 4);
-  assert.equal(db.prepare("SELECT count(*) n FROM fills WHERE account_id=?").get(b.target.account_ref)?.n, 1);
-  assert.equal(db.prepare("SELECT count(*) n FROM fills WHERE account_id=?").get(a.target.account_ref)?.n, 0);
+  const fill_ids = db.prepare(`SELECT f.exchange_fill_id,o.exchange_order_id FROM fills f JOIN orders o ON o.id=f.order_id
+    WHERE f.account_id=? AND o.account_id=f.account_id`);
+  for (const [account_ref, wallet] of [[a.target.account_ref, child_a], [b.target.account_ref, child_b]] as const) {
+    const observed = fills.get(wallet);
+    assert.ok(observed);
+    assert.deepEqual(fill_ids.all(account_ref).map(row => [row.exchange_fill_id, row.exchange_order_id]),
+      [[`BTC:${observed.time}:9`, String(observed.order.oid)]]);
+  }
   assert.equal(db.prepare("SELECT count(*) n FROM orders WHERE account_id=?").get(main.target.account_ref)?.n, 0);
   reconciler.child.kill("SIGTERM");
   assert.equal((await reconciler.finished).status, 0);
   core = await start(signing_env());
   const notifications = async (path: string) => session_history_page.pick({ execution_notifications: true })
     .parse(await (await app.api(path)).json()).execution_notifications;
-  assert.deepEqual((await notifications(b.path))?.filter(notice => notice.kind === "fill").map(notice => notice.delivery), ["available"]);
-  assert.deepEqual((await notifications(a.path))?.filter(notice => notice.kind === "fill") ?? [], []);
+  for (const [path, item_ref] of [[a.path, grouped.approve.args.item_refs[0]], [b.path, reduction.item]] as const) {
+    const notices = (await notifications(path))?.filter(notice => notice.kind === "fill");
+    assert.deepEqual(notices?.map(notice => [notice.item_ref, notice.delivery]), [[item_ref, "available"]]);
+  }
   assert.equal((await post(b.path, reduction.view.approve, reduction.id)).state, "approved");
   const clear = choice.parse(await post(b.path, { kind: "account_unbind", binding_ref: b.target.binding_ref }));
   assert.equal((await post(b.path, clear.approve)).state, "closing");
