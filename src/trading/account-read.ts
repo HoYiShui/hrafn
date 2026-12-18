@@ -3,6 +3,7 @@ import { z } from "zod";
 import { read_account_identity, read_grant_confirmation, read_grant_revision, read_grant_view } from "../contracts/account-read.js";
 import { parse_json_with_unique_keys } from "../contracts/strict-json.js";
 import { define_operation } from "../store/db-operation.js";
+import { get_exchange_account_ownership, has_imported_hyperliquid, is_exchange_account_available } from "../store/exchange-ownership.js";
 
 const authorization = z.strictObject({ account_facts: z.boolean(), revision: read_grant_revision.min(1) });
 const legacy_grant = z.strictObject({ account_facts: z.literal(true) });
@@ -22,7 +23,7 @@ function parse_read_authorization(json: string) {
   } catch { return undefined; }
 }
 
-function is_read_account(row: Pick<ReadAccount, "account_ref" | "exchange" | "credential_config_ref" | "capabilities_json">) {
+export function is_read_account(row: Pick<ReadAccount, "account_ref" | "exchange" | "credential_config_ref" | "capabilities_json">) {
   if (!z.uuid().safeParse(row.account_ref).success || row.credential_config_ref !== `core:${row.exchange}:read`) return false;
   try { return read_only.safeParse(parse_json_with_unique_keys(row.capabilities_json)).success; }
   catch { return false; }
@@ -35,16 +36,24 @@ export function get_read_grant_revision(row: Pick<ReadAccount, "account_ref" | "
   return grant?.account_facts ? grant.revision : undefined;
 }
 
+export function get_available_read_grant_revision(db: DatabaseSync, row: Parameters<typeof get_read_grant_revision>[0]) {
+  const revision = get_read_grant_revision(row);
+  return revision !== undefined && is_exchange_account_available(db, row.account_ref) ? revision : undefined;
+}
+
 const lookup = z.strictObject({ account_ref: z.uuid(), configured: read_account_identity.optional() });
 type Lookup = z.infer<typeof lookup>;
 
 function get_read_account(db: DatabaseSync, args: Lookup) {
-  const { account_ref, configured } = args;
+  const { account_ref } = args;
   const raw = db.prepare(`SELECT id account_ref,exchange,network,external_account_id,credential_config_ref,
     capabilities_json,read_authorization_json FROM accounts WHERE id=?`).get(account_ref);
   const parsed = account.safeParse(raw);
   const stored = parsed.success && is_read_account(parsed.data) ? parsed.data : undefined;
   if (raw && !stored) return;
+  const ownership = get_exchange_account_ownership(db, account_ref);
+  const configured = ownership ? (ownership.available ? stored : undefined)
+    : args.configured?.exchange === "hyperliquid" && has_imported_hyperliquid(db) ? undefined : args.configured;
   const identity = stored ?? configured;
   if (!identity || identity.account_ref !== account_ref) return;
   const grant = stored ? parse_read_authorization(stored.read_authorization_json) : { account_facts: false, revision: 0 };

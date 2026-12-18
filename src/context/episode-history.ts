@@ -6,7 +6,7 @@ import { source_version } from "../contracts/facts.js";
 import { recap_basis, stored_recap_authorization } from "../contracts/recap.js";
 import { episode_evidence_source, history_episode, history_episode_closure, history_episode_participation,
   history_fill, history_order, max_episode_participation_refs } from "../contracts/session-history.js";
-import { get_read_grant_revision } from "../trading/account-read.js";
+import { get_available_read_grant_revision } from "../trading/account-read.js";
 import { has_demo_account } from "../trading/bindings.js";
 import { get_current_recap_evidence } from "./recap-evidence.js";
 
@@ -21,7 +21,7 @@ export function get_episode_history_grants(db: DatabaseSync, session: string) {
   const grants: Record<string, number | null> = {};
   for (const row of accounts) {
     const account = read_account.parse(row);
-    const revision = get_read_grant_revision(account);
+    const revision = get_available_read_grant_revision(db, account);
     if (revision !== undefined) grants[account.account_ref] = revision;
     else if (has_demo_account(db, account.account_ref)) grants[account.account_ref] = null;
   }

@@ -11,7 +11,7 @@ import type { FactAttributionArgs } from "../contracts/protocols.js";
 import type { SessionInput } from "../contracts/session.js";
 import { parse_json_with_unique_keys } from "../contracts/strict-json.js";
 import { instant } from "../contracts/watch.js";
-import { get_read_grant_revision } from "./account-read.js";
+import { get_available_read_grant_revision } from "./account-read.js";
 import { has_demo_account } from "./bindings.js";
 import { parse_fact_json } from "./episode-facts.js";
 import { is_fresh_execution_observation, parse_market_positions } from "./synthetic-execution-facts.js";
@@ -33,7 +33,7 @@ function get_attribution_binding(db: DatabaseSync, session_ref: string) {
   if (!parsed.success) return;
   const binding = parsed.data;
   const demo = has_demo_account(db, binding.account_ref);
-  const read_grant_revision = get_read_grant_revision(binding);
+  const read_grant_revision = get_available_read_grant_revision(db, binding);
   if (demo || read_grant_revision !== undefined) return { ...binding, demo, read_grant_revision };
 }
 

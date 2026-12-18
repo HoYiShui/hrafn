@@ -173,7 +173,29 @@ When clearing to startup configuration, review the model, base URL and resolved 
 
 `GET /v1/config/status/model/session/<session_ref>` reports the Session's desired and applied versions, explicit selection, effective source and source version, resolved parameters, and current Agent availability. A revoked explicit selection remains visible with state `unavailable` until it is replaced or cleared.
 
-C2 can consume `effective.default_connection`. C4 can resolve a provider and model from its own directory to the Messages selection accepted here. C5 can consume `effective.ordinary_reminders` through the existing delivery path. `config import --dry-run` covers the current Messages startup source. Exchange connections and Telegram routing keep their resource-specific import work in C2 and C5.
+The exchange directory reads `effective.default_connection` as a preselection. C4 can resolve a provider and model from its own directory to the Messages selection accepted here. C5 can consume `effective.ordinary_reminders` through the existing delivery path. `config import --dry-run` covers the current Messages startup source.
+
+## Manage exchange connections
+
+Set `CONFIG_AUTH_TOKEN` for the management commands. Register a Hyperliquid main wallet by its public address and network, then sync the connection's sub-accounts.
+
+```sh
+hrafn exchange connect hyperliquid --network TESTNET --master "$master" --dry-run
+hrafn exchange connect hyperliquid --network TESTNET --master "$master" --confirm --expected-version "$version" --preview-id "$preview_id" --request-id exchange-connect-1
+hrafn exchange sync "$connection_ref" --dry-run
+hrafn exchange sync "$connection_ref" --confirm --expected-version "$version" --preview-id "$preview_id" --request-id exchange-sync-1
+hrafn exchange list
+hrafn account list --scope "session:$sid"
+hrafn config status exchange
+```
+
+Use each preview's `expected_version` and `preview_id` for its own confirmation. The account directory shows the account reference, alias, network, read authorization and current binding. Use the separate `account-read` and Session commands to grant reads and confirm a binding. The directory's preselection leaves the existing binding in effect.
+
+Use `exchange disable "$connection_ref" --dry-run` and the same confirmation flags to stop current reads through a connection. `config status exchange` shows the desired version, effective version and the latest apply result. A failed sync keeps the previous effective directory available. Retry a disconnected confirmation with the same request ID and payload to retrieve its receipt.
+
+Use `config import exchange --dry-run` to preview adoption of the startup Hyperliquid account. If that address is a sub-account, include `--master "$master"` in both preview and confirmation. A successful import preserves the account reference, read authorization and existing bindings, and Core switches to the managed source. Connect, sync and import use public Hyperliquid reads.
+
+The management API exposes `GET /v1/config/exchanges`, `GET /v1/config/accounts`, and `GET /v1/config/status/exchange`. Preview with `POST /v1/config/exchanges/preview` or `POST /v1/config/import/exchange/preview`. Confirm at the corresponding path without `/preview` with the preview's `edit`, `expected_version`, `preview_id`, `confirmed: true` and the `Idempotency-Key` header. [Exchange connection contract](../contracts/exchange-connections.ts)
 
 ## Read Session facts
 

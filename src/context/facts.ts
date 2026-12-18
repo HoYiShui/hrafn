@@ -7,13 +7,18 @@ import { account_facts, account_observation, get_freshness, market_facts, missin
   source_version, type Observation } from "../contracts/facts.js";
 import { read_grant_revision } from "../contracts/account-read.js";
 import { define_operation } from "../store/db-operation.js";
+import { exchange_network, wallet_address } from "../contracts/exchange-connections.js";
+import { get_exchange_account_ownership, has_imported_hyperliquid } from "../store/exchange-ownership.js";
 import { get_read_grant_revision } from "../trading/account-read.js";
 import { binding_identity, has_demo_account, type BindingIdentity } from "../trading/bindings.js";
 import { record_position_review } from "./position-review.js";
 
 const account_scope = binding_identity.extend({ exchange: z.enum(["backpack", "hyperliquid"]), network: z.string(),
   external_account_id: z.string(), credential_config_ref: z.string(), read_authorization_json: z.string(),
-  capabilities_json: z.string(), demo: z.boolean() });
+  capabilities_json: z.string(), demo: z.boolean(), read_source: z.discriminatedUnion("kind", [
+    z.strictObject({ kind: z.literal("disabled") }),
+    z.strictObject({ kind: z.literal("connection"), connection_ref: z.uuid(), address: wallet_address, network: exchange_network }),
+  ]).optional() });
 export type AccountScope = z.infer<typeof account_scope>;
 const scope = z.strictObject({ session_ref: z.uuid(), account: account_scope.nullable() });
 
@@ -25,7 +30,13 @@ function get_scope(db: DatabaseSync, session_ref: string) {
     JOIN proposal_items i ON i.id=b.approval_item_id AND i.kind='account_bind' AND i.status='completed'
     JOIN proposal_decisions d ON d.id=i.approval_decision_id AND d.outcome='accepted' AND d.action='approve'
     WHERE b.session_id=? AND b.status='active' AND b.closed_at IS NULL`).get(session_ref);
-  return { session_ref, account: row ? account_scope.parse({ ...row, demo: has_demo_account(db, z.string().parse(row.account_ref)) }) : null };
+  if (!row) return { session_ref, account: null };
+  const account_ref = z.string().parse(row.account_ref);
+  const owner = row.exchange === "hyperliquid" ? get_exchange_account_ownership(db, account_ref) : null;
+  const read_source = owner?.available
+    ? { kind: "connection", connection_ref: owner.connection_ref, address: owner.address, network: owner.network }
+    : owner || (row.exchange === "hyperliquid" && has_imported_hyperliquid(db)) ? { kind: "disabled" } : undefined;
+  return { session_ref, account: account_scope.parse({ ...row, demo: has_demo_account(db, account_ref), ...(read_source && { read_source }) }) };
 }
 
 const input = z.strictObject({ scope, market: market_facts.extend({ network: z.string() }).nullable(),
@@ -101,7 +112,7 @@ function get_account_facts(db: DatabaseSync, account: AccountScope, request: Fac
   if (request.kind === "simulated") return account.demo ? get_simulated_account_facts(db, account) : unavailable("no_read_authorization");
   if (account.demo && request.kind === "unavailable") return unavailable(request.reason);
   const grant_revision = get_read_grant_revision(account);
-  if (grant_revision === undefined) return unavailable("no_read_authorization");
+  if (grant_revision === undefined || account.read_source?.kind === "disabled") return unavailable("no_read_authorization");
   if (request.kind === "unavailable") return unavailable(request.reason);
   const { account_ref, session_ref, exchange, network, binding_ref, generation } = account;
   const now = Date.now();

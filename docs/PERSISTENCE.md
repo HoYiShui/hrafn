@@ -153,6 +153,9 @@ Outbox 的 response_lost 表示未知送达，清除领取但不当作完成，�
 | model_config_updates | 全局 Messages 模型期望版本、去重回执、非敏感连接元数据和采用结果 | RW（确认和停用） | RW（最新候选结果） | — |
 | session_model_config_changes | Session 的 Messages 模型覆盖、清除、去重回执和采用结果 | RW（确认和清除） | RW（最新候选结果） | — |
 | run_model_bindings | Run 首次认领时固定的模型配置和凭据引用 | — | RW | — |
+| exchange_connections | 交易所、网络与主钱包唯一，保存期望版本与实际采用版本 | RW | R（归属权限核验） | — |
+| exchange_connection_accounts | 账户的连接、主/子角色、别名和已核实成员状态 | RW | R（归属权限核验） | — |
+| exchange_connection_changes | 连接确认、幂等请求和采用结果 | RW | — | — |
 | tool_calls | 稳定调用 ID 与可空业务幂等键；跨调用复用同一结果 | RW | R | — |
 | run_events | 每 Run 递增 sequence 唯一；只写粗粒度执行事件 | R | W/R | — |
 | outbox_messages | 业务消息身份唯一；自身投递领取、重试和未知回执 | RW | R | W（固定事实通知） |

@@ -1394,5 +1394,70 @@ CREATE TABLE run_model_bindings (
 CREATE TRIGGER run_model_bindings_no_update BEFORE UPDATE ON run_model_bindings BEGIN SELECT RAISE(ABORT,'immutable Run model binding'); END;
 CREATE TRIGGER run_model_bindings_no_delete BEFORE DELETE ON run_model_bindings BEGIN SELECT RAISE(ABORT,'preserve Run model binding'); END;
 
+CREATE TABLE exchange_connections (
+    id TEXT PRIMARY KEY,
+    exchange TEXT NOT NULL CHECK (exchange IN ('hyperliquid','backpack')),
+    network TEXT NOT NULL CHECK (network IN ('MAINNET','TESTNET')),
+    master_address TEXT NOT NULL,
+    credential_ref TEXT,
+    state TEXT NOT NULL CHECK (state IN ('unavailable','active','disabled')),
+    desired_version INTEGER NOT NULL CHECK (desired_version >= 1),
+    effective_version INTEGER CHECK (effective_version BETWEEN 1 AND desired_version),
+    legacy_account_id TEXT REFERENCES accounts(id),
+    UNIQUE (exchange,network,master_address),
+    CHECK (exchange != 'hyperliquid' OR credential_ref IS NULL),
+    CHECK ((state = 'unavailable') = (effective_version IS NULL))
+) STRICT;
+CREATE UNIQUE INDEX one_import_per_exchange ON exchange_connections(exchange) WHERE legacy_account_id IS NOT NULL;
+CREATE TRIGGER exchange_connections_identity_immutable BEFORE UPDATE ON exchange_connections
+WHEN NEW.id IS NOT OLD.id OR NEW.exchange IS NOT OLD.exchange OR NEW.network IS NOT OLD.network
+  OR NEW.master_address IS NOT OLD.master_address OR (OLD.legacy_account_id IS NOT NULL AND NEW.legacy_account_id IS NOT OLD.legacy_account_id)
+  OR OLD.state = 'disabled'
+BEGIN SELECT RAISE(ABORT,'immutable or disabled connection'); END;
+CREATE TRIGGER exchange_connections_no_delete BEFORE DELETE ON exchange_connections
+BEGIN SELECT RAISE(ABORT,'preserve connection'); END;
+
+CREATE TABLE exchange_connection_accounts (
+    account_id TEXT PRIMARY KEY REFERENCES accounts(id),
+    connection_id TEXT NOT NULL REFERENCES exchange_connections(id),
+    role TEXT NOT NULL CHECK (role IN ('main','sub')),
+    alias TEXT CHECK (length(alias) BETWEEN 1 AND 128),
+    present INTEGER NOT NULL CHECK (present IN (0,1)),
+    CHECK (role = 'sub' OR (alias IS NULL AND present = 1))
+) STRICT;
+CREATE INDEX exchange_connection_accounts_by_connection ON exchange_connection_accounts(connection_id);
+CREATE TRIGGER exchange_connection_accounts_validate BEFORE INSERT ON exchange_connection_accounts
+WHEN NOT EXISTS (SELECT 1 FROM accounts a JOIN exchange_connections c ON c.id=NEW.connection_id
+  WHERE a.id=NEW.account_id AND a.exchange=c.exchange AND a.network=c.network
+    AND (NEW.role='main')=(lower(a.external_account_id)=c.master_address))
+BEGIN SELECT RAISE(ABORT,'account does not match connection'); END;
+CREATE TRIGGER exchange_connection_accounts_identity_immutable BEFORE UPDATE ON exchange_connection_accounts
+WHEN NEW.account_id IS NOT OLD.account_id OR NEW.connection_id IS NOT OLD.connection_id OR NEW.role IS NOT OLD.role
+BEGIN SELECT RAISE(ABORT,'immutable account ownership'); END;
+CREATE TRIGGER exchange_connection_accounts_no_delete BEFORE DELETE ON exchange_connection_accounts
+BEGIN SELECT RAISE(ABORT,'preserve account ownership'); END;
+
+CREATE TABLE exchange_connection_changes (
+    connection_id TEXT NOT NULL REFERENCES exchange_connections(id),
+    version INTEGER NOT NULL CHECK (version >= 1),
+    request_id TEXT NOT NULL UNIQUE CHECK (length(request_id) BETWEEN 1 AND 128),
+    fingerprint TEXT NOT NULL CHECK (length(fingerprint) = 64),
+    action TEXT NOT NULL CHECK (action IN ('connect','import','sync','disable')),
+    apply_state TEXT NOT NULL CHECK (apply_state IN ('pending','applied','failed')),
+    failure_reason TEXT,
+    requested_at INTEGER NOT NULL CHECK (requested_at >= 0),
+    finished_at INTEGER CHECK (finished_at >= requested_at),
+    PRIMARY KEY (connection_id,version),
+    CHECK ((apply_state = 'pending') = (finished_at IS NULL)),
+    CHECK ((apply_state = 'failed') = (failure_reason IS NOT NULL))
+) STRICT;
+CREATE TRIGGER exchange_connection_changes_update_pending BEFORE UPDATE ON exchange_connection_changes
+WHEN NEW.connection_id IS NOT OLD.connection_id OR NEW.version IS NOT OLD.version OR NEW.request_id IS NOT OLD.request_id
+  OR NEW.fingerprint IS NOT OLD.fingerprint OR NEW.action IS NOT OLD.action OR NEW.requested_at IS NOT OLD.requested_at
+  OR OLD.apply_state!='pending' OR NEW.apply_state='pending'
+BEGIN SELECT RAISE(ABORT,'immutable connection change'); END;
+CREATE TRIGGER exchange_connection_changes_no_delete BEFORE DELETE ON exchange_connection_changes
+BEGIN SELECT RAISE(ABORT,'preserve connection change'); END;
+
 PRAGMA user_version = 1;
 COMMIT;

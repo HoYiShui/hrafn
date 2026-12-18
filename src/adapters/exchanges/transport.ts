@@ -5,7 +5,7 @@ import type { Exchange } from "./market.js";
 
 export type Target = { kind: "exchange"; network: "MAINNET" | "TESTNET" } | { kind: "replay"; port: number };
 type Query = { kind: "market"; exchange: Exchange }
-  | { kind: "clearinghouseState" | "openOrders"; exchange: "hyperliquid"; address: string }
+  | { kind: "clearinghouseState" | "openOrders" | "subAccounts" | "userRole"; exchange: "hyperliquid"; address: string }
   | { kind: "balanceQuery" | "positionQuery"; exchange: "backpack"; key: string; secret: string };
 
 function get_hyperliquid_host(network: "MAINNET" | "TESTNET") {

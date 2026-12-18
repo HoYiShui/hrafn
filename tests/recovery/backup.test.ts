@@ -13,11 +13,13 @@ import { run_recovery } from "../../ops/sqlite-recovery.js";
 import { ingress_operations, type InboundReceipt, type IngressAuthorization } from "../../src/runtime/ingress.js";
 import { initialize_connection } from "../../src/store/db-connection.js";
 import { record_proposal_decision, seal_proposal_view } from "../../src/trading/proposal-views.js";
+import { build_pre_session_config_schema_for_tests } from "../db/preference-schema-fixture.js";
 
 const cli = fileURLToPath(new URL("../../ops/sqlite-recovery.ts", import.meta.url));
 const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
+const pre_session_config_schema = build_pre_session_config_schema_for_tests(schema);
 const market_tools = /,\n      'get_candles','get_market_snapshot'/;
-const pre_market_schema = `${schema.replace(market_tools, "")}
+const pre_market_schema = `${pre_session_config_schema.replace(market_tools, "")}
 DROP VIEW model_config_history; DROP TABLE model_config_updates; DROP TABLE run_model_bindings; DROP TABLE model_config_changes; DROP TABLE preference_changes; DROP TABLE preferences; DROP TABLE preference_requests; DROP TABLE market_watch_state;`;
 const payload = JSON.stringify({ message: "synthetic-private-message", token: "synthetic-private-token", text: "x".repeat(512) });
 const target = { channel: "telegram", chat_id: "synthetic-private-chat", topic: { kind: "general" } };
@@ -414,7 +416,7 @@ for (const generation of ["pre-market", "pre-sampling"]) {
     let receipt;
     let original_work;
     {
-      const legacy_schema = generation === "pre-market" ? schema.replace(market_tools, "") : schema;
+      const legacy_schema = generation === "pre-market" ? pre_session_config_schema.replace(market_tools, "") : pre_session_config_schema;
       using db = open_source_for_tests(paths.backup, legacy_schema);
       db.exec("DROP VIEW model_config_history; DROP TABLE model_config_updates; DROP TABLE run_model_bindings; DROP TABLE model_config_changes; DROP TABLE preference_changes; DROP TABLE preferences; DROP TABLE preference_requests; DROP TABLE market_watch_state");
       db.exec("BEGIN IMMEDIATE");

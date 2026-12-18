@@ -3,6 +3,8 @@ import { create_hyperliquid_market } from "../adapters/exchanges/hyperliquid/pub
 import { create_simulator_sender } from "../adapters/exchanges/simulator/client.js";
 import { simulator_fill_quantities } from "../adapters/exchanges/simulator/protocol.js";
 import { route_api_request } from "../adapters/http/api.js";
+import { create_exchange_route } from "../adapters/http/exchange-connections.js";
+import { is_exchange_management_path, legacy_exchange_account } from "../contracts/exchange-connections.js";
 import { create_model_config_route } from "../adapters/http/model-config.js";
 import { is_model_management_path } from "../contracts/model-config.js";
 import { route_preference_request } from "../adapters/http/preferences.js";
@@ -16,7 +18,7 @@ import { create_telegram_proposal_sends } from "../adapters/telegram/proposal-se
 import type { TelegramAccess } from "../adapters/telegram/protocol.js";
 import { run_outbox } from "../delivery/outbox-worker.js";
 import { open_database } from "../store/db.js";
-import { create_fact_sources, type FactSources } from "../tool_runtime/facts.js";
+import { create_fact_sources, get_hyperliquid_target, type FactSources } from "../tool_runtime/facts.js";
 import type { RoleConfig } from "./config.js";
 import { start_session_runtime, type RecapBuilder } from "./session-runtime.js";
 import { resolve_core_database, start_core_instance } from "./core-lock.js";
@@ -67,8 +69,13 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
       const poll_status: TelegramPollStatus = { connected: false, last_poll_at: null };
       const api = config.api;
       const api_auth = api.kind === "enabled" ? api.auth_token : undefined;
+      await db.execute("recover_exchange_changes", Date.now(), shutdown.signal);
+      const legacy = legacy_exchange_account.safeParse({ account_ref: config.HRAFN_HL_READ_REF, network: config.HYPERLIQUID_NETWORK,
+        address: config.HYPERLIQUID_ACCOUNT_ADDRESS });
+      const route_exchanges = create_exchange_route(db, legacy.success ? legacy.data : null, network => get_hyperliquid_target(sources, network));
       const route_model_config = create_model_config_route(db, path, config.HRAFN_AGENT_CONFIG_PORT, config.TOOL_RUNTIME_TOKEN);
       const stop_http = api.kind === "enabled" ? await start_http(api, async request => {
+        if (is_exchange_management_path(request.pathname)) return route_exchanges(request);
         if (is_model_management_path(request.pathname)) return route_model_config(request);
         if (is_preference_management_path(request.pathname)) return route_preference_request(sessions, request);
         if (!api_auth) reject_http(401, "UNAUTHORIZED");

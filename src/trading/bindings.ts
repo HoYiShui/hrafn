@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { binding_account, demo_account, refuse_session_command, type SessionInput, type SessionResult } from "../contracts/session.js";
+import { get_exchange_account_ownership } from "../store/exchange-ownership.js";
+import { account_read_operations } from "./account-read.js";
 
 const open_binding = z.object({ binding_ref: z.string(), account_ref: z.string(), session_ref: z.string(),
   status: z.enum(["active", "closing"]), generation: z.int().positive() });
@@ -53,8 +55,17 @@ export function has_binding_account(db: DatabaseSync, account: string) {
     AND credential_config_ref='core:'||exchange||':read' AND json_extract(capabilities_json,'$.read_only')=1`).get(account);
 }
 
+export function can_bind_account(db: DatabaseSync, account_ref: string): boolean {
+  if (!has_binding_account(db, account_ref)) return false;
+  const owner = get_exchange_account_ownership(db, account_ref);
+  if (!owner) return true;
+  return owner.available && account_read_operations.get_read_authorization.run(db, { account_ref })?.account_facts === true;
+}
+
 export function get_binding_refusal(db: DatabaseSync, session: string, account: string, intent: BindingIntent) {
-  if (!has_binding_account(db, account)) return refuse_session_command("invalid_account", "账户不可用。");
+  if (!(intent.action === "bind" ? can_bind_account(db, account) : has_binding_account(db, account))) {
+    return refuse_session_command("invalid_account", "账户不可用。");
+  }
   const before = intent.snapshot;
   const current = get_binding_snapshot(db, account, session);
   if (intent.action === "bind") {

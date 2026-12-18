@@ -15,9 +15,11 @@ import { z } from "zod";
 import { open_validated_snapshot, run_recovery } from "../../ops/sqlite-recovery.js";
 import { export_trace } from "../../ops/trace-export.js";
 import { record_proposal_decision, seal_proposal_view } from "../../src/trading/proposal-views.js";
+import { build_pre_session_config_schema_for_tests } from "../db/preference-schema-fixture.js";
 
 const cli = fileURLToPath(new URL("../../ops/trace-export.ts", import.meta.url));
 const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
+const pre_session_config_schema = build_pre_session_config_schema_for_tests(schema);
 const session = "synthetic-selected-session";
 const other_session = "synthetic-other-session";
 const scope = "synthetic-selected-scope";
@@ -332,7 +334,7 @@ test("an upgraded snapshot distinguishes unprojected legacy sampling from unsamp
   const legacy_price = "3210987654.123456789";
   {
     using db = new DatabaseSync(paths.backup);
-    db.exec(schema);
+    db.exec(pre_session_config_schema);
     db.exec("DROP VIEW model_config_history; DROP TABLE model_config_updates; DROP TABLE run_model_bindings; DROP TABLE model_config_changes; DROP TABLE preference_changes; DROP TABLE preferences; DROP TABLE preference_requests; DROP TABLE market_watch_state; BEGIN IMMEDIATE");
     seed_trace_for_tests(db);
     db.prepare(`INSERT INTO watches (id,session_id,system_id,pinned_version_id,kind,intent_json,scope_json,
@@ -691,9 +693,9 @@ for (const generation of ["pre-market", "pre-sampling", "unknown"]) {
     writeFileSync(paths.backup, "", { flag: "wx", mode: 0o600 });
     {
       using db = new DatabaseSync(paths.backup);
-      const legacy = schema.replace(/,\n\s*'get_candles','get_market_snapshot'/, "");
-      assert.notEqual(legacy, schema);
-      db.exec(generation === "pre-market" ? legacy : schema);
+      const legacy = pre_session_config_schema.replace(/,\n\s*'get_candles','get_market_snapshot'/, "");
+      assert.notEqual(legacy, pre_session_config_schema);
+      db.exec(generation === "pre-market" ? legacy : pre_session_config_schema);
       db.exec("DROP VIEW model_config_history; DROP TABLE model_config_updates; DROP TABLE run_model_bindings; DROP TABLE model_config_changes; DROP TABLE preference_changes; DROP TABLE preferences; DROP TABLE preference_requests; DROP TABLE market_watch_state");
       db.exec("BEGIN IMMEDIATE");
       seed_trace_for_tests(db);
