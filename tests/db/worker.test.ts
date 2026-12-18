@@ -13,7 +13,8 @@ import { get_database_info, initialize_connection, run_transaction } from "../..
 import { describe_failure } from "../../src/store/db-protocol.js";
 import { DatabaseError, open_database } from "../../src/store/db.js";
 import { dispatch_run_model, record_model_config_result_if_current } from "../../src/store/model-config.js";
-import { build_pre_reminder_schema_for_tests, build_pre_session_config_schema_for_tests } from "./preference-schema-fixture.js";
+import { build_pre_reminder_schema_for_tests, build_pre_session_config_schema_for_tests,
+  build_pre_telegram_config_schema_for_tests } from "./preference-schema-fixture.js";
 import { open_fixture_database_for_tests } from "./worker-fixture.js";
 
 const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
@@ -98,6 +99,7 @@ test("unknown versions and unknown catalogs are rejected without changing the ex
     ["partial-model-config", `${schema}\nDROP TABLE run_model_bindings;`],
     ["partial-model-updates", `${schema}\nDROP TRIGGER model_config_updates_publish_import;`],
     ["partial-run-model-bindings", `${schema}\nDROP TRIGGER run_model_bindings_no_delete;`],
+    ["partial-telegram-config", `${schema}\nDROP TRIGGER telegram_config_changes_no_delete;`],
   ] as const) {
     const path = join(dir, `${name}.sqlite`);
     {
@@ -131,18 +133,22 @@ test("independent processes converge on one initialized file and enforce connect
     assert.deepEqual(await proc.exit, [0, null]);
   }
   using db = new DatabaseSync(path);
-  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 38);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 39);
 });
 
-for (const preceding_release of ["model config", "preferences", "market sampling"]) {
+for (const preceding_release of ["Telegram config", "model config", "preferences", "market sampling"]) {
   test(`upgrades the recognized catalog before ${preceding_release} and preserves Sessions`, async () => {
     const path = join(create_directory_for_tests(), "previous.sqlite");
     {
       using db = new DatabaseSync(path);
-      db.exec(build_pre_reminder_schema_for_tests(schema));
-      db.exec("DROP VIEW model_config_history; DROP TABLE model_config_updates; DROP TABLE run_model_bindings; DROP TABLE model_config_changes;");
-      if (preceding_release !== "model config") db.exec("DROP TABLE preference_changes; DROP TABLE preference_requests; DROP TABLE preferences;");
-      if (preceding_release === "market sampling") db.exec("DROP TABLE market_watch_state;");
+      if (preceding_release === "Telegram config") {
+        db.exec(build_pre_telegram_config_schema_for_tests(schema));
+      } else {
+        db.exec(build_pre_reminder_schema_for_tests(schema));
+        db.exec("DROP VIEW model_config_history; DROP TABLE model_config_updates; DROP TABLE run_model_bindings; DROP TABLE model_config_changes;");
+        if (preceding_release !== "model config") db.exec("DROP TABLE preference_changes; DROP TABLE preference_requests; DROP TABLE preferences;");
+        if (preceding_release === "market sampling") db.exec("DROP TABLE market_watch_state;");
+      }
       db.exec(`INSERT INTO trading_systems VALUES ('system', 'Synthetic', 'draft', 0, 0);
         INSERT INTO trading_sessions (id, system_id, status, route_json, schema_version, created_at)
           VALUES ('session', 'system', 'active', '{}', 1, 0);`);
@@ -152,7 +158,8 @@ for (const preceding_release of ["model config", "preferences", "market sampling
       await db.close();
     }
     using read = new DatabaseSync(path, { readOnly: true });
-    for (const table of ["preferences", "preference_requests", "preference_changes", "market_watch_state", "model_config_changes", "model_config_updates", "run_model_bindings"]) {
+    for (const table of ["preferences", "preference_requests", "preference_changes", "market_watch_state", "model_config_changes",
+      "model_config_updates", "run_model_bindings", "telegram_config_changes"]) {
       assert.equal(read.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n, 0);
     }
     assert.equal(read.prepare("SELECT status FROM trading_sessions WHERE id = 'session'").get()?.status, "active");

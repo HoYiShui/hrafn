@@ -175,6 +175,19 @@ When clearing to startup configuration, review the model, base URL and resolved 
 
 C2 can consume `effective.default_connection`. C4 can resolve a provider and model from its own directory to the Messages selection accepted here. C5 can consume `effective.ordinary_reminders` through the existing delivery path. `config import --dry-run` covers the current Messages startup source. Exchange connections and Telegram routing keep their resource-specific import work in C2 and C5.
 
+## Manage the Telegram channel
+
+Use `CONFIG_AUTH_TOKEN` with `hrafn config status telegram` or `hrafn channel status` to read the desired and effective versions, poll status, and application failures. `hrafn channel import` adopts the startup settings. To configure a new Bot, register its token with `hrafn channel credential` using the hidden terminal prompt, then rotate to the returned reference, set the allowlists, and enable the channel.
+
+```sh
+hrafn channel rotate --credential-ref "$ref" --dry-run
+hrafn channel allow --chats="$chat_id" --users "$user_id" --dry-run
+hrafn channel route --session "$sid" --chat-id="$chat_id" --topic-id "$topic_id" --dry-run
+hrafn channel route --session "$sid" --chat-id="$chat_id" --topic-id "$topic_id" --confirm --expected-version "$version" --preview-id "$preview_id" --request-id telegram-route-1
+```
+
+Use each operation's own `expected_version` and `preview_id` for confirmation. `channel unroute --session "$sid"` removes the Topic route, `channel disable` stops Telegram, and `channel revoke` also removes access to the active credential. General always uses the global scope. Each mapped Topic uses its assigned Session, and an unmapped Topic receives no reply. Credential rotation verifies the same Bot identity before transferring polling. The Outbox retains each original destination and checks current permissions before sending.
+
 ## Read Session facts
 
 Use `account-read <account_ref>` to see the current read authorization. To change it, supply `grant` or `revoke`, `--revision` with the reported revision, and `--confirm`. Use `facts <session_ref> --refresh` after confirming the separate account binding. [Account setup and replay commands](../../docs/READ_ONLY_FACTS.md)

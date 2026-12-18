@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { ApiConfig } from "../../bootstrap/config.js";
 import { is_model_management_path } from "../../contracts/model-config.js";
 import { is_preference_management_path } from "../../contracts/preferences.js";
+import { is_telegram_management_path } from "../../contracts/telegram-config.js";
 import { parse_json_with_unique_keys } from "../../contracts/strict-json.js";
 import { max_body_bytes } from "./protocol.js";
 
@@ -87,7 +88,7 @@ export async function start_http(
     const target = req.url;
     const query_start = target?.indexOf("?") ?? -1;
     const pathname = query_start === -1 ? target : target?.slice(0, query_start);
-    const is_management = pathname && (is_preference_management_path(pathname) || is_model_management_path(pathname));
+    const is_management = pathname && (is_preference_management_path(pathname) || is_model_management_path(pathname) || is_telegram_management_path(pathname));
     const expected = is_management ? preference_auth : api_auth;
     const auth = req.headersDistinct.authorization;
     if (!expected || auth?.length !== 1 || auth[0] === undefined || !timingSafeEqual(hash_header(auth[0]), expected)) {

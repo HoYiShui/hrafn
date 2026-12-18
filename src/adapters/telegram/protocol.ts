@@ -1,7 +1,10 @@
 import { z } from "zod";
 import { has_self_reported_authority } from "../../contracts/ingress-authority.js";
 import type { TelegramTarget } from "../../contracts/protocols.js";
+import { api_port } from "../http/protocol.js";
 
+export const telegram_replay_url = z.string().regex(/^http:\/\/127\.0\.0\.1:[0-9]+$/u)
+  .refine(url => api_port.safeParse(url.slice(url.lastIndexOf(":") + 1)).success);
 export const telegram_user_id = z.string().regex(/^[1-9][0-9]*$/);
 export const telegram_chat_id = z.string().regex(/^-?[1-9][0-9]*$/);
 export const telegram_topic_id = telegram_user_id.refine((value) => value !== "1");

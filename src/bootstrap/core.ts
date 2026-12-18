@@ -10,11 +10,9 @@ import { route_tool_request } from "../adapters/http/tools.js";
 import { loopback } from "../adapters/http/protocol.js";
 import { reject_http, start_http } from "../adapters/http/server.js";
 import { is_preference_management_path } from "../contracts/preferences.js";
-import { create_telegram_client } from "../adapters/telegram/client.js";
-import { poll_telegram, type TelegramPollStatus } from "../adapters/telegram/poll.js";
-import { create_telegram_proposal_sends } from "../adapters/telegram/proposal-send.js";
-import type { TelegramAccess } from "../adapters/telegram/protocol.js";
-import { run_outbox } from "../delivery/outbox-worker.js";
+import { route_telegram_config } from "../adapters/http/telegram-config.js";
+import { is_telegram_management_path } from "../contracts/telegram-config.js";
+import { create_telegram_runtime } from "./telegram-runtime.js";
 import { open_database } from "../store/db.js";
 import { create_fact_sources, type FactSources } from "../tool_runtime/facts.js";
 import type { RoleConfig } from "./config.js";
@@ -49,30 +47,26 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
     try {
       if (shutdown.signal.aborted) return;
       await db.execute("ensure_general_scope", Date.now(), shutdown.signal);
-      const { TELEGRAM_BOT_TOKEN: token, TELEGRAM_ALLOWED_CHAT_IDS: chats, TELEGRAM_ALLOWED_USER_IDS: users } = config;
-      const telegram: TelegramAccess | undefined = token && chats && users ? {
-        source: `telegram:${token.slice(0, token.indexOf(":"))}`, chats: new Set(chats), users: new Set(users),
-      } : undefined;
-      const client = token && telegram ? create_telegram_client(token, config.TELEGRAM_API_BASE_URL) : undefined;
+      const testnet_access = testnet && { account_ref: testnet.grant.account_ref, account_address: testnet.grant.account_address,
+        read_revision: testnet.grant.read_revision };
+      const telegram = create_telegram_runtime(db, path, config, sessions, shutdown.signal, notify_testnet ? testnet_access : undefined);
       const { TELEGRAM_HEALTH_CHAT_ID: health_chat, TELEGRAM_HEALTH_TOPIC_ID: health_topic } = config;
-      if (telegram && health_chat) {
+      if (telegram.startup.settings.enabled && health_chat && !(await db.execute("get_telegram_config", undefined, shutdown.signal)).desired) {
         await db.execute("initialize_health_setting", { enabled: config.TELEGRAM_PINNED_STATUS, now: Date.now(), target: {
           channel: "telegram", chat_id: health_chat, topic: health_topic ? { kind: "topic", topic_id: health_topic } : { kind: "general" },
         } }, shutdown.signal);
       }
       await db.execute("recover_outbox", Date.now(), shutdown.signal);
-      const testnet_access = testnet && { account_ref: testnet.grant.account_ref, account_address: testnet.grant.account_address,
-        read_revision: testnet.grant.read_revision };
       if (testnet_access) await db.execute("recover_outbox", { now: Date.now(), account_ref: testnet_access.account_ref }, shutdown.signal);
-      const poll_status: TelegramPollStatus = { connected: false, last_poll_at: null };
       const api = config.api;
       const api_auth = api.kind === "enabled" ? api.auth_token : undefined;
       const route_model_config = create_model_config_route(db, path, config.HRAFN_AGENT_CONFIG_PORT, config.TOOL_RUNTIME_TOKEN);
       const stop_http = api.kind === "enabled" ? await start_http(api, async request => {
         if (is_model_management_path(request.pathname)) return route_model_config(request);
+        if (is_telegram_management_path(request.pathname)) return route_telegram_config(db, telegram, request);
         if (is_preference_management_path(request.pathname)) return route_preference_request(sessions, request);
         if (!api_auth) reject_http(401, "UNAUTHORIZED");
-        return route_api_request(db, request, poll_status, sessions, api_auth, telegram);
+        return route_api_request(db, request, telegram.poll_status, sessions, api_auth, telegram.access);
       }, shutdown.signal) : undefined;
       const tasks: Promise<void>[] = [];
       let stop_tools;
@@ -81,7 +75,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
           const instance = start_core_instance(path, shutdown.signal);
           stop_tools = await start_http({ kind: "enabled", host: loopback,
             port: config.TOOL_RUNTIME_PORT, auth_token: config.TOOL_RUNTIME_TOKEN },
-            request => route_tool_request(db, sessions, request, instance, !!api_auth, market, telegram), shutdown.signal);
+            request => route_tool_request(db, sessions, request, instance, !!api_auth, market, telegram.access), shutdown.signal);
         }
         if (!shutdown.signal.aborted) {
           tasks.push(sessions.run_unbindings(shutdown.signal), sessions.run_watches(shutdown.signal),
@@ -89,14 +83,13 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
             sessions.run_recaps(shutdown.signal, build_recap));
           if (simulation) tasks.push(sessions.run_submissions(shutdown.signal));
           if (testnet) tasks.push(sessions.run_testnet(shutdown.signal));
-          if (client && telegram) {
-            const proposal_sends = create_telegram_proposal_sends();
-            tasks.push(poll_telegram(db, client, telegram, poll_status, sessions, shutdown.signal, proposal_sends),
-              run_outbox(db, client, telegram, shutdown.signal, { proposal_sends, ...sessions.order_mode }));
-            if (notify_testnet && testnet_access) tasks.push(run_outbox(db, client, telegram, shutdown.signal, { testnet_access }));
+          tasks.push(telegram.run_telegram_runtime());
+          const stopped = Promise.race([once(shutdown.signal, "abort"), ...tasks]);
+          await Promise.race([telegram.ready, stopped]);
+          if (!shutdown.signal.aborted) {
+            process.stdout.write(`${JSON.stringify({ kind: "core_ready", api_enabled: !!api_auth })}\n`);
+            await stopped;
           }
-          process.stdout.write(`${JSON.stringify({ kind: "core_ready", api_enabled: !!api_auth })}\n`);
-          await Promise.race([once(shutdown.signal, "abort"), ...tasks]);
         }
       } finally {
         shutdown.abort();

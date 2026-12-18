@@ -77,6 +77,13 @@ export function identify_schema(db: DatabaseSync, schema_sql?: string) {
   const expected = reference.prepare(catalog_query).all();
   const current_catalog = JSON.stringify(expected);
   if (catalog === current_catalog) return { kind: "current" } as const;
+  const telegram_objects = expected.filter(row => row.tbl_name === "telegram_config_changes");
+  const telegram_schema = [
+    ...telegram_objects.filter(row => row.type === "table"),
+    ...telegram_objects.filter(row => row.type !== "table"),
+  ].flatMap(row => typeof row.sql === "string" ? [row.sql] : []);
+  const previous = expected.filter(row => row.tbl_name !== "telegram_config_changes");
+  if (catalog === JSON.stringify(previous)) return { kind: "upgradeable", sql: telegram_schema.join(";\n") } as const;
   const fingerprint = createHash("sha256").update(catalog).digest("hex");
   if (fingerprint === combined_model_v1_catalog) {
     const model_objects = expected.filter(({ tbl_name }) =>
@@ -91,13 +98,14 @@ export function identify_schema(db: DatabaseSync, schema_sql?: string) {
         FROM previous_model_config_changes ORDER BY version`,
       "DROP TABLE previous_model_config_changes",
       ...build_preference_upgrade(expected, objects, false),
-      ...get_session_config_schema(expected),
+      ...get_session_config_schema(previous),
+      ...telegram_schema,
     ].join(";\n") } as const;
   }
   // Recognize only the exact catalog from each earlier release. An older
   // preference receipt cannot identify its scope or field, so add no rows.
-  let preceding = expected.filter(row => row.tbl_name !== "session_model_config_changes");
-  const upgrade_sql = get_session_config_schema(expected);
+  let preceding = previous.filter(row => row.tbl_name !== "session_model_config_changes");
+  const upgrade_sql = [...get_session_config_schema(previous), ...telegram_schema];
   const additions = [model_update_objects, ["model_config_changes", "run_model_bindings"], ["preference_changes"],
     ["preferences", "preference_requests"], ["market_watch_state"]];
   for (const [index, names] of additions.entries()) {

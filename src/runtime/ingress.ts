@@ -4,6 +4,8 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { has_self_reported_authority } from "../contracts/ingress-authority.js";
 import { define_operation } from "../store/db-operation.js";
+import { get_telegram_permission } from "../store/telegram-config.js";
+import { telegram_target } from "../adapters/telegram/protocol.js";
 import type { Database } from "../store/db.js";
 
 const identifier = z.string().min(1).refine((value) => value.isWellFormed() && !value.includes("\0"));
@@ -97,6 +99,23 @@ export const ingress_operations = {
     const payload = parse_payload_json(db, event.payload_json);
     if (payload === undefined || has_self_reported_authority(payload)) {
       return { kind: "rejected", reason: "invalid_payload" };
+    }
+
+    if (grant.source.startsWith("telegram:")) {
+      const settings = get_telegram_permission(db);
+      if (settings) {
+        const target = z.object({ target: telegram_target }).safeParse(payload);
+        if (!target.success || !settings.enabled || grant.source !== `telegram:${settings.bot_id}`
+          || !settings.users.includes(grant.principal.id) || !settings.chats.includes(target.data.target.chat_id)) {
+          return { kind: "rejected", reason: "unauthorized" };
+        }
+        const route = target.data.target;
+        const scope = route.topic.kind === "general"
+          ? db.prepare("SELECT 1 FROM conversation_scopes WHERE id=? AND kind='general'").get(grant.scope_ref)
+          : db.prepare(`SELECT 1 FROM conversation_scopes c JOIN trading_sessions s ON s.id=c.session_id
+              WHERE c.id=? AND c.kind='session' AND s.status='active' AND s.route_json=?`).get(grant.scope_ref, JSON.stringify(route));
+        if (!scope) return { kind: "rejected", reason: "unauthorized" };
+      }
     }
 
     const existing = db.prepare(`SELECT id AS event_ref, seq, scope_id, principal_json, kind, payload_json

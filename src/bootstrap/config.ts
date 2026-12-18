@@ -5,7 +5,7 @@ import {
 } from "../adapters/exchanges/simulator/protocol.js";
 import { api_port, api_token, loopback } from "../adapters/http/protocol.js";
 import { agent_secret_directory, messages_base_url, model_credential_ref } from "../adapters/llm/model-credentials.js";
-import { telegram_bot_token, telegram_chat_id, telegram_topic_id, telegram_user_id } from "../adapters/telegram/protocol.js";
+import { telegram_bot_token, telegram_chat_id, telegram_replay_url, telegram_topic_id, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { testnet_grant_config, testnet_read_config } from "../contracts/hl-testnet.js";
 import type { ParseError, Result } from "../contracts/protocols.js";
 import type { Role } from "./options.js";
@@ -31,8 +31,6 @@ const shared_config = {
   TOOL_RUNTIME_TOKEN: api_token.optional(),
 };
 const agent_config_port = { HRAFN_AGENT_CONFIG_PORT: api_port.optional() };
-const telegram_replay_url = z.string().regex(/^http:\/\/127\.0\.0\.1:[0-9]+$/)
-  .refine((url) => api_port.safeParse(url.slice(url.lastIndexOf(":") + 1)).success);
 const id_list = z.string().transform((value) => value.split(",").map((id) => id.trim()));
 const telegram_delivery_fields = {
   TELEGRAM_BOT_TOKEN: telegram_bot_token.optional(),
@@ -103,8 +101,6 @@ const schemas = {
     require_config_group(config, ["HRAFN_SIM_SEND_PORT", "HRAFN_SIM_SEND_TOKEN"], ctx);
     if (config.HRAFN_HL_TESTNET_EXECUTE === "true") {
       require_config_group(config, ["HRAFN_HL_TESTNET_EXECUTE", "HRAFN_HL_TESTNET_SIGNING_KEY", "HRAFN_HL_TESTNET_GRANT"], ctx);
-      if (config.HRAFN_HL_TESTNET_NOTIFY === "true") require_config_group(config, ["HRAFN_HL_TESTNET_NOTIFY",
-        "TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_USER_IDS", "TELEGRAM_ALLOWED_CHAT_IDS"], ctx);
     }
     if (config.HRAFN_HL_TESTNET_EXECUTE === "true" && config.HRAFN_SIM_SEND_PORT) {
       ctx.addIssue({ code: "custom", path: ["HRAFN_HL_TESTNET_GRANT"], message: "Testnet grant and isolated execution required" });
@@ -129,13 +125,13 @@ const schemas = {
       ctx.addIssue({ code: "custom", path: ["TOOL_RUNTIME_PORT"], message: "separate listeners required" });
     }
     require_config_group(config, ["BACKPACK_API_KEY", "BACKPACK_API_SECRET"], ctx);
-    require_config_group(config, [
-      "TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_USER_IDS", "TELEGRAM_ALLOWED_CHAT_IDS",
-    ], ctx);
-    if (config.TELEGRAM_API_BASE_URL && !config.TELEGRAM_BOT_TOKEN) {
-      ctx.addIssue({ code: "custom", path: ["TELEGRAM_BOT_TOKEN"], message: "missing configuration" });
+    if (!config.CONFIG_AUTH_TOKEN) {
+      require_config_group(config, ["TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_USER_IDS", "TELEGRAM_ALLOWED_CHAT_IDS"], ctx);
+      if (config.TELEGRAM_API_BASE_URL && !config.TELEGRAM_BOT_TOKEN) {
+        ctx.addIssue({ code: "custom", path: ["TELEGRAM_BOT_TOKEN"], message: "missing configuration" });
+      }
     }
-    if (config.TELEGRAM_HEALTH_CHAT_ID && !config.TELEGRAM_ALLOWED_CHAT_IDS?.includes(config.TELEGRAM_HEALTH_CHAT_ID)) {
+    if (config.TELEGRAM_HEALTH_CHAT_ID && config.TELEGRAM_ALLOWED_CHAT_IDS && !config.TELEGRAM_ALLOWED_CHAT_IDS.includes(config.TELEGRAM_HEALTH_CHAT_ID)) {
       ctx.addIssue({ code: "custom", path: ["TELEGRAM_HEALTH_CHAT_ID"], message: "invalid configuration" });
     }
     if (config.TELEGRAM_HEALTH_TOPIC_ID && !config.TELEGRAM_HEALTH_CHAT_ID) {
@@ -185,8 +181,7 @@ const schemas = {
   }).superRefine((config, ctx) => {
     require_config_group(config, ["HRAFN_SIM_READ_PORT", "HRAFN_SIM_READ_TOKEN"], ctx);
     if (config.HRAFN_HL_TESTNET_NOTIFY === "true") {
-      require_config_group(config, ["HRAFN_HL_TESTNET_NOTIFY", "HRAFN_HL_TESTNET_READ", "TELEGRAM_BOT_TOKEN",
-        "TELEGRAM_ALLOWED_USER_IDS", "TELEGRAM_ALLOWED_CHAT_IDS"], ctx);
+      require_config_group(config, ["HRAFN_HL_TESTNET_NOTIFY", "HRAFN_HL_TESTNET_READ"], ctx);
     }
     if (config.HRAFN_HL_TESTNET_READ && config.HRAFN_SIM_READ_PORT) {
       ctx.addIssue({ code: "custom", path: ["HRAFN_HL_TESTNET_READ"], message: "Testnet reconciler requires a separate process" });

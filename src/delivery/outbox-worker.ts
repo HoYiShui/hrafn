@@ -133,7 +133,7 @@ function read_delivery_receipt(claim: OutboxClaim, remote: TelegramResult, chat_
 export async function run_outbox(db: Pick<DatabaseClient<typeof outbox_operations>, "execute">,
   client: TelegramClient, access: TelegramAccess, signal: AbortSignal,
   options?: { proposal_sends?: TelegramProposalSends; testnet_access?: TestnetReadAccess;
-    simulate?: boolean; testnet?: TestnetGrant | undefined },
+    simulate?: boolean; testnet?: TestnetGrant | undefined; settle_signal?: AbortSignal },
 ): Promise<void> {
   const owner = randomUUID();
   const { testnet_access, simulate, testnet } = options ?? {};
@@ -158,7 +158,8 @@ export async function run_outbox(db: Pick<DatabaseClient<typeof outbox_operation
         () => retry_database_while_busy(() => db.execute("is_outbox_claim_current", { ...identity, ...authorization, content_json: claim.content_json }), signal),
         send => { finish_proposal_send = options?.proposal_sends?.start_proposal_send(send); }), signal);
       if (outcome === undefined) return;
-      await retry_database_while_busy(() => db.execute("record_outbox_outcome", { ...identity, now: Date.now(), outcome }), signal);
+      await retry_database_while_busy(() => db.execute("record_outbox_outcome", { ...identity, now: Date.now(), outcome }),
+        options?.settle_signal ?? signal);
     } finally {
       finish_proposal_send?.();
     }
