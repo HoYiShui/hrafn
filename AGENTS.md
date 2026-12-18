@@ -1,5 +1,37 @@
 # Repository Instructions
 
+## Model-Specific Engineering Guidelines
+
+### Astra
+
+If you are an Astra model (e.g. `gpt-6.3-astra`), or your
+assignment explicitly requires the Astra guidelines, read
+and follow [AGENTS_DEV_ASTRA.md](AGENTS_DEV_ASTRA.md)
+before planning, designing, delegating, implementing,
+reviewing, or testing code.
+
+- Apply KISS, YAGNI, and risk-proportional engineering.
+- Preserve the original requirements across delegation.
+- Revalidate assumptions before expanding implementation scope.
+- After context compaction or task resumption, reload the
+  guidelines if they are no longer available in context.
+
+When delegating to a known Astra subagent, explicitly instruct
+it to read and follow `AGENTS_DEV_ASTRA.md`.
+
+Use explicit runtime model information when available.
+Do not infer your identity from a parent agent.
+
+In a primary Alma session, if your model identity is unknown
+and `ALMA_THREAD_ID` is available, check the configured thread
+model once using `alma thread info "$ALMA_THREAD_ID" --json`.
+If the `model` field contains `gpt-6.3-astra`, read and follow
+`AGENTS_DEV_ASTRA.md` as directed above.
+
+Subagents must not use the parent thread's model to identify
+themselves. If identity remains unknown, continue without
+interrupting the user.
+
 ## Development Standards
 
 - Before you first design, add, rename, or review a function that expresses a
