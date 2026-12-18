@@ -1512,6 +1512,44 @@ test("Testnet caps both active protection legs by the independently verified par
   assert.equal(f.writes.length, 1);
 });
 
+for (const [timing, fill_offset] of [["before", 2], ["in the same millisecond as", 0]] as const) {
+  test(`Testnet leaves stop coverage unknown when the open snapshot is ${timing} its partial fill`, { timeout: 15_000 }, async t => {
+    const f = await create_preflight_fixture_for_tests(t, { first_protections: group, initial_remaining: "0.75",
+      initial_parent_terminal: "marginCanceled", parent_fill_quantity: "0.25" });
+    const stop_oid = oid + 2;
+    const summary = () => protection_summary.parse(JSON.parse(String(f.attempts()[0]?.execution_json))).protection_coverage;
+    await wait_for_for_tests(() => summary()?.legs[1]?.covered_quantity === "0.25");
+
+    const created_at = z.int().parse(f.order()?.exchange_updated_at) - 1;
+    const activation_offset = 8;
+    const fill_at = created_at + activation_offset + fill_offset;
+    f.reconcile_trigger_for_tests(stop_oid, { status: "open", activation_offset, time_offset: activation_offset });
+    f.reconcile_trigger_for_tests(oid + 1, { original: true, status: "badTriggerPxRejected", time_offset: 5 });
+    f.reveal_pending_child_fill_for_tests(stop_oid, "0.1", fill_at);
+    await wait_for_for_tests(() => f.verified_fills_for_tests().length === 2 && f.order(oid + 1)?.status === "rejected");
+    assert.deepEqual(f.verified_fills_for_tests().map(fill => [fill.order_id, fill.quantity]), [[f.order()?.id, "0.25"], [f.order(stop_oid)?.id, "0.1"]]);
+    const coverages = [summary()];
+    const first_through = z.int().parse(f.placement_fill_coverage_for_tests());
+    await wait_for_for_tests(() => Number(f.placement_fill_coverage_for_tests()) > first_through);
+    coverages.push(summary());
+    const second_through = z.int().parse(f.placement_fill_coverage_for_tests());
+    assert.equal(f.order(stop_oid)?.exchange_updated_at, created_at + activation_offset);
+    assert.equal(f.order(stop_oid)?.filled_quantity, "0");
+
+    f.reconcile_trigger_for_tests(stop_oid, { status: "canceled", remaining: "0.9", activation_offset, time_offset: 12 });
+    await wait_for_for_tests(() => f.order(stop_oid)?.status === "cancelled");
+    coverages.push(summary());
+    const terminal_through = z.int().parse(f.placement_fill_coverage_for_tests());
+    assert.deepEqual(coverages, [first_through, second_through, terminal_through].map((fills_covered_through_ms, index) => ({
+      fills_covered_through_ms, remaining_group_quantity: "0.15", legs: [
+        { role: "take_profit", covered_quantity: "0" }, { role: "stop_loss", covered_quantity: index < 2 ? null : "0" },
+      ],
+    })));
+    assert.deepEqual(f.review_reasons_for_tests(), []);
+    assert.equal(f.writes.length, 1);
+  });
+}
+
 for (const evidence of ["preflight", "saved reconciliation"] as const) {
   test(`Testnet settles an unsent protected cancel when ${evidence} verifies the child filled`, { timeout: 20_000 }, async t => {
     const f = await create_preflight_fixture_for_tests(t, { first_protections: group, initial_remaining: "0.6" });

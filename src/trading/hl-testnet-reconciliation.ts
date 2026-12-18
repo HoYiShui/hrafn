@@ -774,7 +774,7 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
     && checked_parent.executions.every(fill => fill.executed_at <= covered_through)
     && child_fills.every(fill => fill.executed_at <= covered_through)) {
     const remaining = checked_parent.total.minus(get_testnet_execution_quantity(child_fills));
-    const legs = child_orders.map(({ identity, order }) => {
+    const legs = child_orders.map(({ identity, order, checked }) => {
       const { role } = identity;
       if (order && terminal_order.has(order.status)) return { role, covered_quantity: "0" };
       const current = order_statuses.find(status => status.identity.cloid === identity.cloid)?.matches.find(match =>
@@ -783,7 +783,9 @@ function apply_testnet_observations(db: DatabaseSync, row: Row, request: Testnet
       const active = current && order && current.fact.native_status === "open"
         && (is_activated_cancel_order(current, identity, order.exchange_order_id)
           || is_protected_cancel_order(current, identity, order.exchange_order_id, order.created_at));
-      if (!active || (parent.status !== "filled" && parent.native_status !== "marginCanceled")) return { role, covered_quantity: null };
+      // A re-read of an open snapshot must still account for every verified fill on that leg, including same-ms fills.
+      if (!active || (parent.status !== "filled" && parent.native_status !== "marginCanceled")
+        || current.fact.filled_quantity === null || !checked?.total.eq(current.fact.filled_quantity)) return { role, covered_quantity: null };
       return { role, covered_quantity: Finance.min(remaining, current.fact.remaining_quantity).toFixed() };
     });
     protection_coverage = { fills_covered_through_ms: covered_through, remaining_group_quantity: remaining.toFixed(), legs };
