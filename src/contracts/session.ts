@@ -1,4 +1,4 @@
-import type { TestnetGrant } from "./hl-testnet.js";
+import type { TestnetGrants } from "./hl-testnet.js";
 import { z } from "zod";
 import { decimal } from "./facts.js";
 import { binding_account, order_confirmation, order_decision, order_proposal, order_publication, order_receipt, order_replacement } from "./order-proposals.js";
@@ -53,7 +53,7 @@ export type SessionDraft = z.infer<typeof session_draft>;
 export type SessionConfirmation = z.infer<typeof session_confirmation>;
 export type SessionCommand = z.infer<typeof session_command>;
 export type Session = { session_ref: string; scope_ref: string; system_ref: string; version_ref: string | null };
-export type SessionInput = Session & { input_ref: string; seq: number; now: number; channel: "http" | "telegram"; simulate?: boolean; testnet?: TestnetGrant | undefined };
+export type SessionInput = Session & { input_ref: string; seq: number; now: number; channel: "http" | "telegram"; simulate?: boolean; testnet?: TestnetGrants | undefined };
 export type SessionResult =
   | WatchResult
   | ContextResult

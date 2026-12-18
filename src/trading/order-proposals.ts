@@ -5,7 +5,8 @@ import { z } from "zod";
 import { nonnegative_decimal } from "../adapters/exchanges/hyperliquid/native.js";
 import { order_confirmation, order_intent, order_publication, order_receipt, type OrderIntentFields, type OrderReplacement,
   type OrderSelection } from "../contracts/order-proposals.js";
-import { build_testnet_basis, testnet_basis, testnet_job, type TestnetGrant, type TestnetReadAccess } from "../contracts/hl-testnet.js";
+import { build_testnet_basis, get_testnet_grant, testnet_basis, testnet_job, type TestnetGrant, type TestnetGrants,
+  type TestnetReadAccess } from "../contracts/hl-testnet.js";
 import { refuse_session_command, type SessionInput } from "../contracts/session.js";
 import { decimal } from "../contracts/facts.js";
 import { parse_timestamp_ms } from "../contracts/parsers.js";
@@ -41,7 +42,7 @@ const position = z.object({ market: z.string(), side: z.enum(["long", "short"]),
 const positions = z.union([z.array(position), z.object({ value: z.array(position), kind: z.literal("known") })]);
 
 function get_order_binding(db: DatabaseSync, input: OrderContext, intent: OrderIntentFields) {
-  const grant = input.testnet;
+  const grant = get_testnet_grant(input.testnet, intent.account_ref);
   const testnet = !input.simulate && grant && is_testnet_intent_allowed(intent, grant)
     && is_testnet_grant_active(db, grant, input.now) ? build_testnet_basis(grant) : undefined;
   if (!testnet && (!has_demo_account(db, intent.account_ref)
@@ -106,7 +107,7 @@ function build_order_basis(db: DatabaseSync, input: OrderContext, intent: OrderI
         OR (? AND status IN ('filled','cancelled','rejected')))`)
       .get(intent.order_ref, intent.account_ref, input.session_ref, terminal_target_basis ? 1 : 0);
     if (!row) return null;
-    const grant = input.testnet;
+    const grant = get_testnet_grant(input.testnet, intent.account_ref);
     let protection;
     if (testnet && grant) {
       const placement = get_testnet_order_placement(db, intent, input.session_ref);
@@ -254,7 +255,8 @@ function publish_order_view(db: DatabaseSync, input: SessionInput, proposal_ref:
   const actionable_item_refs = items.filter(item => item.availability.kind === "actionable").map(item => item.basis.item_ref);
   const telegram = items.some(item => !!item.basis.testnet) && has_telegram_order_route(db, input.session_ref);
   const testnet = items.some(item => item.availability.kind === "actionable" && !!item.basis.testnet);
-  const text = [`订单提案 ${proposal_ref} · 第 ${revision} 版`, ...items.map((item, i) => render_order(item, i + 1, telegram, input.testnet)),
+  const text = [`订单提案 ${proposal_ref} · 第 ${revision} 版`, ...items.map((item, i) =>
+    render_order(item, i + 1, telegram, get_testnet_grant(input.testnet, item.intent.account_ref))),
     render_order_view_choices({ view_ref, ordinals: actionable, simulate: input.simulate === true, testnet, telegram })].join("\n\n");
   if (text.length > 4096) return refuse_session_command("display_too_large", "展示超过渠道限制，请分成较小的提案。");
   if (revision === 1) db.prepare("INSERT INTO proposals (id,session_id,status,created_at) VALUES (?,?,'presented',?)")
@@ -400,7 +402,7 @@ export function list_current_order_choices(db: DatabaseSync, input: OrderContext
 }
 
 export function read_http_proposal_view(db: DatabaseSync, args: {
-  session_ref: string; view_ref: string; simulate?: boolean | undefined; testnet?: TestnetGrant | undefined;
+  session_ref: string; view_ref: string; simulate?: boolean | undefined; testnet?: TestnetGrants | undefined;
 }) {
   const { session_ref, view_ref } = args;
   const view = read_proposal_view(db, session_ref, view_ref);

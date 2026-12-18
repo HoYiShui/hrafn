@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { testnet_grant } from "../contracts/hl-testnet.js";
+import { testnet_grants } from "../contracts/hl-testnet.js";
 import { telegram_chat_id, telegram_message_id, telegram_target, telegram_text, topic_reply } from "../adapters/telegram/protocol.js";
 import { enqueue_message, has_sent_topic_reminder, outbox_status } from "../delivery/outbox-store.js";
 import { get_recap_command_receipt, recap_receipt_unavailable } from "../context/active-recap.js";
@@ -68,7 +68,7 @@ export const client_scope_operations = {
     return delivery ? { ...receipt, delivery: reply_delivery.parse(delivery) } : receipt;
   }),
   get_client_result: define_operation("read", z.object({ event_ref: z.uuid(), scope_ref: z.string(),
-    simulate: z.boolean().optional(), testnet: testnet_grant.optional() }), (db, args) => {
+    simulate: z.boolean().optional(), testnet: testnet_grants.optional() }), (db, args) => {
     const row = db.prepare(`SELECT c.kind, e.semantic_status, r.status AS run_status, o.status, o.attempts, o.finished_at,
       ${failed_session_input} AS input_failed, r.error_json->>'$.kind' AS run_error, o.id AS message_ref,
       json_extract(o.content_json,'$.text') AS text, json_extract(o.delivery_result_json,'$.kind') AS delivery,
