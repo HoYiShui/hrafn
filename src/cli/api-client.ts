@@ -16,7 +16,7 @@ import { execution_notifications, max_api_response_bytes, session_history_cursor
 import { exchange_config_usage, exchange_usage, parse_exchange_options } from "./exchange-connections.js";
 
 export const api_commands = z.enum(["session", "send", "receipt", "result", "health", "health-pin", "facts", "account-read", "preferences", "config",
-  "exchange", "account"]);
+  "exchange", "account", "channel"]);
 type ApiCommand = z.infer<typeof api_commands>;
 
 export const api_usage = {
@@ -29,7 +29,8 @@ export const api_usage = {
   "account-read": "account-read <account_ref> [(grant|revoke) --revision <n> --confirm]",
   "health-pin": "health-pin --request-id <id> --revision <n> --enabled <true|false> [--chat-id=<id> [--topic-id <id>]]",
   preferences: "preferences <global|session:id> [(set <language|timezone|ordinary_reminders|default_connection|timeout_ms|max_tokens> <value> | clear <language|timezone|ordinary_reminders|default_connection|timeout_ms|max_tokens>)\n      (--dry-run | --expected-version <n> --request-id <id> --confirm [--preview-id <id>])]\n      ordinary_reminders accepts true or false",
-  config: "config status <global|session:id|model|model:session:id>\n  pnpm --silent hrafn config import --dry-run\n  pnpm --silent hrafn config import --confirm --expected-version <n> --preview-id <id> --request-id <id>\n  pnpm --silent hrafn config apply <model|model:session:id> --dry-run < selection.json\n  pnpm --silent hrafn config apply <model|model:session:id> --confirm --expected-version <n> --preview-id <id> --request-id <id> < selection.json\n  pnpm --silent hrafn config clear model:session:id (--dry-run | --confirm --expected-version <n> --preview-id <id> --request-id <id>)\n  pnpm --silent hrafn config disable model (--dry-run | --confirm --expected-version <n> --request-id <id> [--preview-id <id>])"
+  channel: "channel status | credential [--stdin]\n  pnpm --silent hrafn channel <import|enable|disable|revoke|allow|rotate|route|unroute> [fields]\n      (--dry-run | --confirm --expected-version <n> --preview-id <id> --request-id <id>)",
+  config: "config status <global|session:id|model|model:session:id|telegram>\n  pnpm --silent hrafn config import --dry-run\n  pnpm --silent hrafn config import --confirm --expected-version <n> --preview-id <id> --request-id <id>\n  pnpm --silent hrafn config apply <model|model:session:id> --dry-run < selection.json\n  pnpm --silent hrafn config apply <model|model:session:id> --confirm --expected-version <n> --preview-id <id> --request-id <id> < selection.json\n  pnpm --silent hrafn config clear model:session:id (--dry-run | --confirm --expected-version <n> --preview-id <id> --request-id <id>)\n  pnpm --silent hrafn config disable model (--dry-run | --confirm --expected-version <n> --request-id <id> [--preview-id <id>])"
     + `\n  pnpm --silent hrafn ${exchange_config_usage}`,
   exchange: exchange_usage,
   account: "account list [--scope <global|session:id>]",
@@ -283,14 +284,17 @@ async function read_response(response: Response): Promise<unknown> {
 
 export async function run_api_command(command: ApiCommand, args: string[], write_error: (kind: ApiError) => number): Promise<number> {
   let options;
+  const telegram_command = command === "channel" || (command === "config" && args[1] === "telegram"
+    && (args[0] === "status" || args[0] === "import"));
   try {
-    options = parse_client_options(command, args);
+    options = telegram_command ? (await import("./telegram-config.js")).parse_telegram_config_options(
+      command === "channel" ? args : [args[0]!, ...args.slice(2)]) : parse_client_options(command, args);
   } catch {
     return write_error("invalid_arguments");
   }
   if (!options) return write_error("invalid_arguments");
   const management = options.kind === "preferences" || options.kind === "config" ||
-    options.kind === "model-config" || options.kind === "model-status" || options.kind === "exchange-config";
+    options.kind === "model-config" || options.kind === "model-status" || options.kind === "exchange-config" || options.kind === "telegram-config";
   const token = api_token.safeParse(management ? process.env.CONFIG_AUTH_TOKEN : process.env.API_AUTH_TOKEN);
   const port = api_port.safeParse(process.env.API_PORT ?? "8000");
   if (!token.success || !port.success) return write_error("api_config");
@@ -337,6 +341,12 @@ export async function run_api_command(command: ApiCommand, args: string[], write
     url.pathname = options.path;
     if ("scope" in options && options.scope) url.searchParams.set("scope", options.scope);
     body = "body" in options ? options.body : undefined;
+  } else if (options.kind === "telegram-config") {
+    url.pathname = options.path;
+    if ("credential_input" in options) {
+      try { body = await (await import("./telegram-config.js")).read_telegram_credential(options.credential_input); }
+      catch { return write_error("invalid_arguments"); }
+    } else if ("body" in options) body = options.body;
   } else if (options.kind === "preferences") {
     url.pathname = options.path;
     body = options.body;
@@ -359,6 +369,15 @@ export async function run_api_command(command: ApiCommand, args: string[], write
       headers, method: body === undefined ? "GET" : "POST", ...(body !== undefined && { body }),
       signal: AbortSignal.timeout(4500), redirect: "error",
     });
+    if (options.kind === "telegram-config" && !response.ok && [404, 409, 503].includes(response.status)) {
+      const known = z.object({ error: z.object({ code: z.enum(["REVISION_CONFLICT", "PREVIEW_CONFLICT", "IDEMPOTENCY_CONFLICT",
+        "SESSION_ARCHIVED", "SESSION_NOT_FOUND", "TOPIC_ALREADY_ROUTED", "CHAT_NOT_ALLOWED", "ALLOWLIST_REQUIRED",
+        "ALREADY_MANAGED", "CHANGE_PENDING", "IMPORT_STARTUP_FIRST", "CREDENTIAL_UNAVAILABLE", "CREDENTIAL_REVOKED",
+        "BOT_IDENTITY_MISMATCH"]) }) }).safeParse(await read_response(response));
+      if (!known.success) return write_error(response.status === 409 ? "conflict" : response.status === 404 ? "not_found" : "api_unavailable");
+      process.stderr.write(`${JSON.stringify({ schema_version: 1, error: known.data.error })}\n`);
+      return response.status === 409 ? 10 : response.status === 404 ? 9 : 11;
+    }
     if (response.status === 409) {
       const schema = z.object({ error: z.object({ code: z.enum(["REVISION_CONFLICT", "PREVIEW_CONFLICT",
         "STARTUP_TARGET_UNAVAILABLE", "ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE", "ACCOUNT_IDENTITY_CONFLICT", "SESSION_ARCHIVED"]) }) });
@@ -398,7 +417,8 @@ export async function run_api_command(command: ApiCommand, args: string[], write
       : options.kind === "facts" ? session_facts.extend({ schema_version: z.literal(1), session_ref: z.literal(options.id) })
       : options.kind === "account-read" ? read_grant_view.extend({ schema_version: z.literal(1), account_ref: z.literal(options.id) })
       : options.kind === "model-status" ? model_status_response
-      : options.kind === "model-config" || options.kind === "exchange-config" ? options.schema.extend({ schema_version: z.literal(1) })
+      : options.kind === "model-config" || options.kind === "exchange-config" || options.kind === "telegram-config"
+        ? options.schema.extend({ schema_version: z.literal(1) })
       : options.kind === "preferences" || options.kind === "config" ? z.discriminatedUnion("kind", [
         preference_receipt.extend({ schema_version: z.literal(1) }), preference_state.extend({ schema_version: z.literal(1) }),
         preference_preview.extend({ schema_version: z.literal(1) }),

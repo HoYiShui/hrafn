@@ -12,6 +12,7 @@ import type { TelegramTarget } from "../contracts/protocols.js";
 import { failed_session_input, failed_session_input_ref } from "../runtime/session-queue.js";
 import { get_failed_text_notice, is_failed_text_notice_current, legacy_model_pause_notice, model_pause_notice } from "../runtime/session-text.js";
 import { define_operation } from "../store/db-operation.js";
+import { get_telegram_permission } from "../store/telegram-config.js";
 import { market_watch_reply } from "../contracts/watch.js";
 import { applicable, build_watch_list, current_follow_up, current_market_watch } from "../watch/lifecycle.js";
 import { is_testnet_notice_current, testnet_notice_prefix } from "../trading/hl-testnet-notices.js";
@@ -450,7 +451,8 @@ export const outbox_operations = {
     return reply ? { ...claim, content_json: JSON.stringify({ text: reply }), replacement_text: reply } : claim;
   }),
   is_outbox_claim_current: define_operation("read", claim_authorization, (db, claim) => {
-    const message = db.prepare(`SELECT m.dedupe_key,c.kind scope_kind,json_type(m.content_json,'$.order_labels')='array' order_view FROM outbox_messages m
+    const message = db.prepare(`SELECT m.dedupe_key,c.kind scope_kind,m.target_snapshot_json->>'$.chat_id' chat_id,
+      json_type(m.content_json,'$.order_labels')='array' order_view FROM outbox_messages m
       JOIN conversation_scopes c ON c.id=m.scope_id WHERE m.id=? AND m.status='sending' AND m.lease_owner=?
       AND m.claim_generation=? AND (m.health_revision IS NULL OR m.operation='unpin' OR EXISTS (
         SELECT 1 FROM health_settings h WHERE h.desired_enabled=1 AND h.revision=m.health_revision
@@ -459,6 +461,15 @@ export const outbox_operations = {
       AND NOT (c.kind='session' AND (${ordinary_reminder_message}) AND ${effective_ordinary_reminders}=0)`)
       .get(claim.id, claim.owner, claim.claim_generation, muted_reminder_receipt);
     if (!message) return false;
+    const settings = get_telegram_permission(db);
+    if (settings) {
+      if (!settings.enabled || claim.source !== `telegram:${settings.bot_id}`
+          || typeof message.chat_id !== "string" || !settings.chats.includes(message.chat_id)) return false;
+      claim.users = claim.users.filter(user => settings.users.includes(user));
+      if (message.scope_kind === "session" && !db.prepare(`SELECT 1 FROM outbox_messages m
+        JOIN conversation_scopes c ON c.id=m.scope_id JOIN trading_sessions s ON s.id=c.session_id
+        WHERE m.id=? AND s.status='active' AND s.route_json=m.target_snapshot_json`).get(claim.id)) return false;
+    }
     const key = z.string().parse(message.dedupe_key);
     if (key.startsWith(testnet_notice_prefix)) return is_testnet_notice_current(db, claim);
     if (claim.testnet_access) return false;

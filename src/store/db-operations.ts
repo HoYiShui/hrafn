@@ -10,6 +10,7 @@ import { get_database_info } from "./db-connection.js";
 import { exchange_connection_operations } from "./exchange-connections.js";
 import { session_model_config_operations } from "./session-model-config.js";
 import { model_config_operations } from "./model-config.js";
+import { telegram_config_operations } from "./telegram-config.js";
 import { define_operation, type DbOperations } from "./db-operation.js";
 
 export { define_operation, type DbOperation, type DbOperations } from "./db-operation.js";
@@ -21,6 +22,7 @@ export const database_operations = {
   ...model_config_operations,
   ...exchange_connection_operations,
   ...session_model_config_operations,
+  ...telegram_config_operations,
   ...step_operations,
   ...general_operations,
   ...client_scope_operations,

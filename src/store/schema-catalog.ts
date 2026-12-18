@@ -28,6 +28,11 @@ const add_ordinary_reminders = "ALTER TABLE preferences ADD COLUMN ordinary_remi
 
 type CatalogObject = Record<string, SQLOutputValue>;
 
+function build_additive_schema_sql(objects: CatalogObject[]): string[] {
+  return ["table", "index", "trigger"].flatMap(type => objects.flatMap(row =>
+    row.type === type && typeof row.sql === "string" ? [row.sql] : []));
+}
+
 function get_session_config_schema(expected: CatalogObject[]) {
   return expected.flatMap(row => row.tbl_name === "session_model_config_changes" && typeof row.sql === "string" ? [row.sql] : []);
 }
@@ -79,12 +84,14 @@ export function identify_schema(db: DatabaseSync, schema_sql?: string) {
   if (catalog === current_catalog) return { kind: "current" } as const;
   const exchange_objects = expected.filter(row => row.tbl_name === "exchange_connections"
     || row.tbl_name === "exchange_connection_accounts" || row.tbl_name === "exchange_connection_changes");
-  const exchange_sql = ["table", "index", "trigger"].flatMap(type => exchange_objects.flatMap(row =>
-    row.type === type && typeof row.sql === "string" ? [row.sql] : []));
-  const pre_exchange = expected.filter(row => !exchange_objects.includes(row));
-  if (exchange_sql.length && catalog === JSON.stringify(pre_exchange)) {
-    return { kind: "upgradeable", sql: exchange_sql.join(";\n") } as const;
+  const telegram_objects = expected.filter(row => row.tbl_name === "telegram_config_changes");
+  const config_objects = [...exchange_objects, ...telegram_objects];
+  for (const added of [exchange_objects, telegram_objects, config_objects]) {
+    if (added.length && catalog === JSON.stringify(expected.filter(row => !added.includes(row)))) {
+      return { kind: "upgradeable", sql: build_additive_schema_sql(added).join(";\n") } as const;
+    }
   }
+  const config_sql = build_additive_schema_sql(config_objects);
   const fingerprint = createHash("sha256").update(catalog).digest("hex");
   if (fingerprint === combined_model_v1_catalog) {
     const model_objects = expected.filter(({ tbl_name }) =>
@@ -100,13 +107,13 @@ export function identify_schema(db: DatabaseSync, schema_sql?: string) {
       "DROP TABLE previous_model_config_changes",
       ...build_preference_upgrade(expected, objects, false),
       ...get_session_config_schema(expected),
-      ...exchange_sql,
+      ...config_sql,
     ].join(";\n") } as const;
   }
   // Recognize only the exact catalog from each earlier release. An older
   // preference receipt cannot identify its scope or field, so add no rows.
-  let preceding = pre_exchange.filter(row => row.tbl_name !== "session_model_config_changes");
-  const upgrade_sql = [...get_session_config_schema(expected), ...exchange_sql];
+  let preceding = expected.filter(row => !config_objects.includes(row) && row.tbl_name !== "session_model_config_changes");
+  const upgrade_sql = [...get_session_config_schema(expected), ...config_sql];
   const additions = [model_update_objects, ["model_config_changes", "run_model_bindings"], ["preference_changes"],
     ["preferences", "preference_requests"], ["market_watch_state"]];
   for (const [index, names] of additions.entries()) {

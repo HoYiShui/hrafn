@@ -1459,5 +1459,33 @@ BEGIN SELECT RAISE(ABORT,'immutable connection change'); END;
 CREATE TRIGGER exchange_connection_changes_no_delete BEFORE DELETE ON exchange_connection_changes
 BEGIN SELECT RAISE(ABORT,'preserve connection change'); END;
 
+CREATE TABLE telegram_config_changes (
+    version INTEGER PRIMARY KEY CHECK (version BETWEEN 1 AND 9007199254740991),
+    expected_version INTEGER NOT NULL CHECK (expected_version=version-1),
+    request_id TEXT NOT NULL UNIQUE CHECK (length(request_id) BETWEEN 1 AND 128),
+    fingerprint TEXT NOT NULL CHECK (length(fingerprint)=64),
+    operation_json TEXT NOT NULL CHECK (json_valid(operation_json)),
+    settings_json TEXT NOT NULL CHECK (json_valid(settings_json) AND json_type(settings_json)='object'),
+    revoked_credential_ref TEXT CHECK (revoked_credential_ref IS NULL OR length(revoked_credential_ref)=36),
+    changed_at INTEGER NOT NULL CHECK (changed_at>=0),
+    apply_state TEXT NOT NULL CHECK (apply_state IN ('pending','applied','failed')),
+    failure_reason TEXT CHECK (failure_reason IN ('CREDENTIAL_UNAVAILABLE','BOT_IDENTITY_MISMATCH','BOT_VERIFICATION_FAILED')),
+    CHECK ((apply_state='failed')=(failure_reason IS NOT NULL))
+) STRICT;
+CREATE INDEX telegram_config_applied_version ON telegram_config_changes(version) WHERE apply_state='applied';
+CREATE TRIGGER telegram_config_changes_insert_in_order BEFORE INSERT ON telegram_config_changes
+WHEN NEW.expected_version!=coalesce((SELECT max(version) FROM telegram_config_changes),0)
+BEGIN SELECT RAISE(ABORT,'outdated Telegram configuration'); END;
+CREATE TRIGGER telegram_config_changes_settle_latest BEFORE UPDATE ON telegram_config_changes
+WHEN OLD.apply_state!='pending' OR NEW.apply_state NOT IN ('applied','failed')
+  OR OLD.version!=(SELECT max(version) FROM telegram_config_changes)
+  OR NEW.version IS NOT OLD.version OR NEW.expected_version IS NOT OLD.expected_version
+  OR NEW.request_id IS NOT OLD.request_id OR NEW.fingerprint IS NOT OLD.fingerprint
+  OR NEW.operation_json IS NOT OLD.operation_json OR NEW.settings_json IS NOT OLD.settings_json
+  OR NEW.changed_at IS NOT OLD.changed_at OR NEW.revoked_credential_ref IS NOT OLD.revoked_credential_ref
+BEGIN SELECT RAISE(ABORT,'immutable or outdated Telegram configuration'); END;
+CREATE TRIGGER telegram_config_changes_no_delete BEFORE DELETE ON telegram_config_changes
+BEGIN SELECT RAISE(ABORT,'preserve Telegram configuration change'); END;
+
 PRAGMA user_version = 1;
 COMMIT;

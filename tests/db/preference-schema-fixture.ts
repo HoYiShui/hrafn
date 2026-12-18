@@ -1,9 +1,13 @@
 export function build_pre_exchange_schema_for_tests(schema: string): string {
-  return schema.replace(/CREATE TABLE exchange_connections \([\s\S]+?(?=PRAGMA user_version = 1;)/, "");
+  return schema.replace(/CREATE TABLE exchange_connections \([\s\S]+?(?=CREATE TABLE telegram_config_changes|PRAGMA user_version = 1;)/, "");
+}
+
+export function build_pre_telegram_config_schema_for_tests(schema: string): string {
+  return schema.replace(/CREATE TABLE telegram_config_changes \([\s\S]+?(?=PRAGMA user_version = 1;)/, "");
 }
 
 export function build_pre_session_config_schema_for_tests(schema: string): string {
-  return build_pre_exchange_schema_for_tests(schema)
+  return build_pre_exchange_schema_for_tests(build_pre_telegram_config_schema_for_tests(schema))
     .replace(/CREATE TABLE session_model_config_changes \([\s\S]+?(?=CREATE TABLE run_model_bindings)/, "")
     .replace(/, default_connection TEXT CHECK [^\n]+/, ",")
     .replace(/    default_connection TEXT CHECK [^\n]+\n    timeout_ms INTEGER CHECK [^\n]+\n    max_tokens INTEGER CHECK [^\n]+\n/, "")
