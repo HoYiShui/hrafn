@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { open_agent_secret_store } from "../adapters/llm/model-credentials.js";
-import { create_messages_client } from "../adapters/llm/messages.js";
-import { model_selection, type ModelSelection, type RunModelBinding } from "../contracts/model-config.js";
+import { normalize_credential_base_url, open_agent_secret_store } from "../adapters/llm/model-credentials.js";
+import { create_messages_client, default_messages_base_url } from "../adapters/llm/messages.js";
+import { model_selection, type ModelSelection, type ModelTarget, type RunModelBinding } from "../contracts/model-config.js";
 import { is_database_busy } from "../store/db-protocol.js";
 import { get_pending_model_config, record_model_config_result_if_current } from "../store/model-config.js";
 import { list_pending_session_models, record_session_model_result_if_current } from "../store/session-model-config.js";
@@ -60,7 +60,7 @@ export function get_startup_model(config: AgentConfig) {
   }
   if (model && config.ANTHROPIC_API_KEY) {
     // Legacy mode remains local to Agent. Pin the destination fingerprint and call parameters.
-    const base = config.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com";
+    const base = config.ANTHROPIC_BASE_URL ?? default_messages_base_url;
     return { kind: "legacy", fingerprint: createHash("sha256").update(base).digest("hex"), model,
       parameters: { timeout_ms: config.LLM_TIMEOUT_MS ?? default_timeout_ms, max_tokens: config.ANTHROPIC_MAX_TOKENS ?? null } } as const;
   }
@@ -68,6 +68,19 @@ export function get_startup_model(config: AgentConfig) {
 }
 
 type StartupModel = ReturnType<typeof get_startup_model>;
+
+export function get_startup_model_target(config: AgentConfig, startup: StartupModel): ModelTarget | null {
+  if (startup.kind === "unavailable") return null;
+  if (startup.kind === "reference") return has_model_credential(config, startup.selection) ? startup.selection : null;
+  const key = config.ANTHROPIC_API_KEY;
+  if (!key || startup.model.includes(key)) return null;
+  try {
+    const base_url = normalize_credential_base_url(config.ANTHROPIC_BASE_URL ?? default_messages_base_url, key);
+    return { protocol: "messages", model: startup.model, base_url, credential_ref: null, ...startup.parameters };
+  } catch {
+    return null;
+  }
+}
 
 export function create_run_model(config: AgentConfig, startup: StartupModel, binding: RunModelBinding) {
   if (binding.kind === "managed" || binding.kind === "reference") {

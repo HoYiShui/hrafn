@@ -15,7 +15,7 @@ import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { open_database, retry_database_while_busy, type Database } from "../store/db.js";
 import { is_database_busy } from "../store/db-protocol.js";
 import { dispatch_run_model, has_model_config } from "../store/model-config.js";
-import { apply_model_candidates_if_pending, create_run_model, get_startup_model, has_model_credential } from "./agent-model.js";
+import { apply_model_candidates_if_pending, create_run_model, get_startup_model, get_startup_model_target, has_model_credential } from "./agent-model.js";
 import type { RoleConfig } from "./config.js";
 import { is_core_instance_live, resolve_core_database } from "./core-lock.js";
 
@@ -230,7 +230,8 @@ export async function start_agent(config: AgentConfig): Promise<void> {
     try {
       using model_access = new DatabaseSync(path, { timeout: 0 });
       if (config.HRAFN_AGENT_CONFIG_PORT) {
-        const probe = create_agent_model_probe(db, path, () => get_startup_model(config), selection => has_model_credential(config, selection));
+        const probe = create_agent_model_probe(db, path, () => get_startup_model(config),
+          selection => has_model_credential(config, selection), () => get_startup_model_target(config, startup));
         stop_probe = await start_http({ kind: "enabled", host: loopback, port: config.HRAFN_AGENT_CONFIG_PORT,
           config_auth_token: config.TOOL_RUNTIME_TOKEN }, probe, shutdown.signal);
       }

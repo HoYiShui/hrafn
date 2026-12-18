@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -354,7 +354,7 @@ test("import rechecks Run safety during confirmation and preserves preview and r
   const selection = { protocol: "messages", model: "synthetic", base_url: "http://127.0.0.1:1/",
     credential_ref: randomUUID(), timeout_ms: 1000, max_tokens: null } as const;
   const foreign_preview_id = await copy.execute("get_model_import_preview_id", selection);
-  const probe = create_agent_model_probe(db, core.db, () => ({ kind: "reference", selection }), () => true);
+  const probe = create_agent_model_probe(db, core.db, () => ({ kind: "reference", selection }), () => true, () => selection);
   let next_probe: ((request: ApiRequest) => Promise<ApiResponse>) | undefined;
   const stop = await start_http({ kind: "enabled", host: "127.0.0.1", port: probe_port, config_auth_token: tool_token },
     request => {
@@ -847,10 +847,14 @@ test("Session Messages selection and field overrides survive an offline candidat
   assert.deepEqual([global.calls.length, alternate.calls.length], [3, 1]);
 
   await update_pref(pref, { action: "clear", key: "max_tokens" });
+  agent!.child.kill("SIGTERM");
+  assert.equal((await agent!.finished).status, 0);
   const clear = await cli(["config", "clear", target, "--dry-run"]);
   assert.deepEqual(clear, (await manage(`${path}/preview`, { selection: null })).body);
+  assert.deepEqual(clear.target, { value: next_global, source: "global", source_version: 2 });
   await cli(["config", "clear", target, "--confirm", "--expected-version", String(selected), "--preview-id", clear.preview_id,
     "--request-id", "clear-session-model"]);
+  await start_agent();
   current = await status();
   assert.equal(current.explicit, null);
   assert.equal(current.effective.source, "global");
@@ -859,6 +863,124 @@ test("Session Messages selection and field overrides survive an offline candidat
   assert.equal(current.parameters.timeout_ms.value, 5100);
   assert.equal((await send(b, "succeeded")).selection.model, original.model);
   assert.deepEqual([global.calls.length, alternate.calls.length], [4, 1]);
+});
+
+test("Session model clear binds the visible legacy startup target and blocks an unknown target", { timeout: 35_000 }, async t => {
+  const core = await create_core_fixture_for_tests(t);
+  const startup_a = await serve_messages_for_tests(t, "legacy-a");
+  const startup_b = await serve_messages_for_tests(t, "legacy-b");
+  const directory = mkdtempSync(join(realpathSync(tmpdir()), "hrafn-session-clear-"));
+  const credential_ref = open_agent_secret_store(directory).register_credential({ purpose: "messages",
+    base_url: startup_a.base_url, api_key: startup_a.key }).credential_ref;
+  const management = { CONFIG_AUTH_TOKEN: randomUUID() };
+  const shared = { HRAFN_DB_PATH: core.db, TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID(),
+    HRAFN_AGENT_CONFIG_PORT: String(await reserve_port_for_tests()), TSX_DISABLE_CACHE: "1" };
+  const model = "legacy-model";
+  let agent: ReturnType<typeof run_entry_for_tests> | undefined;
+  t.after(async () => {
+    agent?.child.kill("SIGKILL");
+    await agent?.finished;
+    rmSync(directory, { recursive: true, force: true });
+  });
+  function get_legacy_startup_for_tests(target: typeof startup_a, base_url = target.base_url) {
+    return { ANTHROPIC_BASE_URL: base_url, ANTHROPIC_API_KEY: target.key };
+  }
+  async function start_agent_for_tests(startup: NodeJS.ProcessEnv) {
+    agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...shared, ...startup,
+      LLM_MODEL: model, ANTHROPIC_MAX_TOKENS: "100", LLM_TIMEOUT_MS: "4000" });
+    await wait_for_for_tests(() => agent!.stdout.includes('"kind":"agent_ready"') || agent!.child.exitCode !== null, 7000);
+    if (agent.child.exitCode !== null) assert.fail((await agent.finished).stderr);
+  }
+  async function stop_agent_for_tests() {
+    agent!.child.kill("SIGTERM");
+    assert.equal((await agent!.finished).status, 0);
+    agent = undefined;
+  }
+  function assert_redacted(output: string) {
+    for (const { key } of [startup_a, startup_b]) {
+      assert.ok(!output.includes(key));
+      assert.ok(!output.includes(createHash("sha256").update(key).digest("hex")));
+    }
+  }
+  await core.start({ ...shared, ...management });
+  const created = await core.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name: "Startup target review" } });
+  assert.equal(created.status, 200);
+  const { session_ref } = z.object({ session_ref: z.uuid() }).parse(await created.json());
+  const target = `model:session:${session_ref}`;
+  const path = `/v1/config/model/session/${session_ref}`;
+  async function manage(body: object, preview = false, id: string = randomUUID()) {
+    const response = await fetch(`http://127.0.0.1:${core.port}${path}${preview ? "/preview" : ""}`, {
+      method: "POST", headers: { authorization: `Bearer ${management.CONFIG_AUTH_TOKEN}`, "content-type": "application/json",
+        "idempotency-key": id }, body: JSON.stringify(body), signal: AbortSignal.timeout(5000),
+    });
+    const output = await response.text();
+    assert_redacted(output);
+    return { status: response.status, body: JSON.parse(output) };
+  }
+  async function preview_clear_for_tests() {
+    const response = await manage({ selection: null }, true);
+    const cli = await core.cli(["config", "clear", target, "--dry-run"], "", management);
+    assert_redacted(cli.stdout + cli.stderr);
+    assert.equal(cli.status, 0, cli.stderr);
+    assert.equal(response.status, 200);
+    assert.deepEqual(JSON.parse(cli.stdout), response.body);
+    return response.body;
+  }
+  const selection = { protocol: "messages", model, base_url: startup_a.base_url, credential_ref, timeout_ms: 6000, max_tokens: 120 };
+  const override = (await manage({ selection }, true)).body;
+  assert.equal((await manage({ selection, confirmed: true, preview_id: override.preview_id, expected_version: 0 })).status, 200);
+  using sql = new DatabaseSync(core.db, { readOnly: true, timeout: 1000 });
+  const changes = sql.prepare("SELECT version, apply_state FROM session_model_config_changes WHERE session_id=? ORDER BY version");
+  const versions = () => changes.all(session_ref).map(row => [row.version, row.apply_state]);
+  const confirm = (preview: { expected_version: number; preview_id: string }) => ({ selection: null, confirmed: true,
+    expected_version: preview.expected_version, preview_id: preview.preview_id });
+
+  await start_agent_for_tests({ HRAFN_AGENT_SECRET_DIR: directory, HRAFN_MODEL_CREDENTIAL_REF: credential_ref });
+  await wait_for_for_tests(() => changes.get(session_ref)?.apply_state === "applied");
+  await stop_agent_for_tests();
+  await start_agent_for_tests(get_legacy_startup_for_tests(startup_a));
+  const preview_a = await preview_clear_for_tests();
+  await stop_agent_for_tests();
+  await start_agent_for_tests(get_legacy_startup_for_tests(startup_b));
+  const preview_b = await preview_clear_for_tests();
+  const stale = await manage(confirm(preview_a));
+  assert.deepEqual(
+    { a: preview_a.target.value?.base_url ?? null, b: preview_b.target.value?.base_url ?? null,
+      same_id: preview_a.preview_id === preview_b.preview_id, status: stale.status },
+    { a: startup_a.base_url, b: startup_b.base_url, same_id: false, status: 409 });
+  assert.equal(stale.body.error.code, "PREVIEW_CONFLICT");
+  assert.deepEqual(versions(), [[1, "applied"]]);
+  assert.deepEqual(preview_b.target, { value: { protocol: "messages", model, base_url: startup_b.base_url,
+    credential_ref: null, timeout_ms: 4000, max_tokens: 100 }, source: "default", source_version: 0 });
+  assert.deepEqual(preview_b.parameters, { timeout_ms: { value: 4000, source: "default", source_version: 0 },
+    max_tokens: { value: 100, source: "default", source_version: 0 } });
+  assert.deepEqual(preview_b.pending_confirmation, ["SESSION_MODEL_FOR_NEW_RUNS_WITH_AUTHORIZED_CONVERSATION_CONTEXT"]);
+  await stop_agent_for_tests();
+
+  const encoded_key = startup_b.key.replace(/^./, first => `%${first.charCodeAt(0).toString(16)}`);
+  for (const unsafe of [false, true]) {
+    if (unsafe) await start_agent_for_tests(get_legacy_startup_for_tests(startup_b, `${startup_b.base_url}${encoded_key}/`));
+    const blocked = await preview_clear_for_tests();
+    assert.deepEqual([blocked.target.value, blocked.preview_id, blocked.conflicts, blocked.pending_confirmation],
+      [null, null, ["STARTUP_TARGET_UNAVAILABLE"], []]);
+    const refused = await manage(confirm(preview_b));
+    assert.deepEqual([refused.status, refused.body.error.code], [409, "STARTUP_TARGET_UNAVAILABLE"]);
+    assert.deepEqual(versions(), [[1, "applied"]]);
+    if (unsafe) await stop_agent_for_tests();
+  }
+  const refused_cli = await core.cli(["config", "clear", target, "--confirm", "--expected-version", "1", "--preview-id",
+    preview_b.preview_id, "--request-id", "unverified-legacy-target"], "", management);
+  assert_redacted(refused_cli.stdout + refused_cli.stderr);
+  assert.equal(refused_cli.status, 10);
+  assert.equal(JSON.parse(refused_cli.stderr).error.code, "STARTUP_TARGET_UNAVAILABLE");
+
+  await start_agent_for_tests(get_legacy_startup_for_tests(startup_b));
+  const receipt = await manage(confirm(preview_b), false, "clear-visible-legacy-target");
+  assert.equal(receipt.status, 200);
+  assert.deepEqual(versions(), [[1, "applied"], [2, "applied"]]);
+  await stop_agent_for_tests();
+  assert.deepEqual(await manage(confirm(preview_b), false, "clear-visible-legacy-target"), receipt);
+  assert.deepEqual([startup_a.calls.length, startup_b.calls.length], [0, 0]);
 });
 
 function get_run_status_for_tests(db: DatabaseSync, event_ref: string) {

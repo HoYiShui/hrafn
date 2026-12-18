@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { request_id } from "../adapters/http/protocol.js";
-import { model_selection, session_model_change, session_model_input, session_model_preview,
-  type ModelParameters, type ModelSelection, type RunModelBinding } from "../contracts/model-config.js";
+import { model_selection, model_target, session_model_change, session_model_input, session_model_preview,
+  type ModelParameters, type ModelSelection, type ModelTarget, type RunModelBinding } from "../contracts/model-config.js";
 import { session_preference_scope, type PreferenceScope } from "../contracts/preferences.js";
 import { define_operation } from "./db-operation.js";
 import { get_effective_model_config } from "./model-config.js";
@@ -53,22 +53,23 @@ function get_session_model_config(db: DatabaseSync, scope: SessionScope) {
 }
 
 function get_session_model_preview(db: DatabaseSync, scope: SessionScope, selection: ModelSelection | null,
-  startup_selection: ModelSelection | null) {
+  startup_target: ModelTarget | null) {
   const config = get_session_model_config(db, scope);
   if (config.kind !== "session_model_config") return config;
   const global = get_effective_model_config(db);
-  const blocked = config.globally_disabled && selection !== null;
   const target = selection ? { value: selection, source: "session" as const, source_version: config.desired_version + 1 }
-    : { value: global.kind === "startup" ? global.selection ?? startup_selection : global.selection,
+    : { value: global.kind === "startup" ? global.selection ?? startup_target : global.selection,
       source: global.kind === "startup" ? "default" as const : "global" as const, source_version: global.version };
+  const conflict = config.globally_disabled && selection !== null ? "MODEL_DISABLED"
+    : target.source === "default" && !target.value ? "STARTUP_TARGET_UNAVAILABLE" : null;
   const parameters = target.value && resolve_model_parameters(config.parameter_preferences, target.value, target.source, target.source_version);
   const instance = db.prepare("SELECT id FROM conversation_scopes WHERE kind='general'").get()?.id;
-  const preview_id = blocked ? null : createHash("sha256")
+  const preview_id = conflict ? null : createHash("sha256")
     .update(JSON.stringify([db.location(), instance, scope, config.desired_version, target, parameters])).digest("hex");
   return session_model_preview.parse({ kind: "session_model_preview", ...resource, scope,
     expected_version: config.desired_version, preview_id, selection, target, parameters,
-    conflicts: blocked ? ["MODEL_DISABLED"] : [],
-    pending_confirmation: blocked ? [] : ["SESSION_MODEL_FOR_NEW_RUNS_WITH_AUTHORIZED_CONVERSATION_CONTEXT"],
+    conflicts: conflict ? [conflict] : [],
+    pending_confirmation: conflict ? [] : ["SESSION_MODEL_FOR_NEW_RUNS_WITH_AUTHORIZED_CONVERSATION_CONTEXT"],
   });
 }
 
@@ -101,23 +102,24 @@ export function record_session_model_result_if_current(db: DatabaseSync, session
     AND NOT EXISTS (SELECT 1 FROM model_config_changes WHERE version=2)`).run(result, session_ref, version, session_ref, session_ref);
 }
 
-const session_model_scope = { scope: session_preference_scope, startup_selection: model_selection.nullable() };
+const session_model_scope = { scope: session_preference_scope, startup_target: model_target.nullable() };
 
 export const session_model_config_operations = {
   get_session_model_config: define_operation("read", session_preference_scope, get_session_model_config),
   get_session_model_preview: define_operation("read", session_model_input.extend(session_model_scope),
-    (db, { scope, selection, startup_selection }) => get_session_model_preview(db, scope, selection, startup_selection)),
+    (db, { scope, selection, startup_target }) => get_session_model_preview(db, scope, selection, startup_target)),
   apply_session_model_config: define_operation("write", z.strictObject({ ...session_model_scope, change: session_model_change, request_id }),
-    (db, { scope, change, request_id, startup_selection }) => {
+    (db, { scope, change, request_id, startup_target }) => {
       const fingerprint = createHash("sha256").update(JSON.stringify([scope, change])).digest("hex");
       const prior = db.prepare("SELECT version, fingerprint FROM session_model_config_changes WHERE request_id=?").get(request_id);
       if (prior) {
         if (prior.fingerprint !== fingerprint) return { kind: "idempotency_conflict" } as const;
         return { kind: "session_model_config_applied", scope, version: Number(prior.version) } as const;
       }
-      const preview = get_session_model_preview(db, scope, change.selection, startup_selection);
+      const preview = get_session_model_preview(db, scope, change.selection, startup_target);
       if (preview.kind !== "session_model_preview") return preview;
       if (preview.expected_version !== change.expected_version) return { kind: "revision_conflict" } as const;
+      if (preview.conflicts.includes("STARTUP_TARGET_UNAVAILABLE")) return { kind: "startup_target_unavailable" } as const;
       if (preview.preview_id !== change.preview_id) return { kind: "preview_conflict" } as const;
       const version = change.expected_version + 1;
       db.prepare(`INSERT INTO session_model_config_changes

@@ -26,6 +26,7 @@ const request = z.strictObject({ model: z.string(), max_tokens: z.int().positive
 
 type AgentConfig = Extract<RoleConfig, { kind: "agent" }>;
 const messages_path = "/v1/messages";
+export const default_messages_base_url = "https://api.anthropic.com";
 
 function get_messages_credential(config: AgentConfig, selection?: ModelSelection) {
   const ref = selection?.credential_ref ?? config.HRAFN_MODEL_CREDENTIAL_REF;
@@ -54,7 +55,7 @@ export function create_messages_client(config: AgentConfig, selection?: ModelSel
   const credential = get_messages_credential(config, selection);
   const auth = credential
     ? { apiKey: null, authToken: null, baseURL: credential.base_url, defaultHeaders: { "x-api-key": null } }
-    : { apiKey: config.ANTHROPIC_API_KEY, baseURL: config.ANTHROPIC_BASE_URL };
+    : { apiKey: config.ANTHROPIC_API_KEY, baseURL: config.ANTHROPIC_BASE_URL ?? default_messages_base_url };
   const client = new Anthropic({ ...auth, maxRetries: 0, timeout, logLevel: "off", fetchOptions: { redirect: "error" } });
   return async function request_model(request_json: string, shutdown: AbortSignal, can_dispatch: () => boolean,
     scope: "general" | "session", dispatch_model?: ModelDispatch) {

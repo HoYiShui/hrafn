@@ -12,9 +12,10 @@ export const model_apply_path = "/v1/config/model/apply";
 export const model_apply_preview_path = `${model_apply_path}/preview`;
 export const session_model_path = "/v1/config/model/session";
 export const session_model_status_path = `${model_status_path}/session`;
+export const startup_model_target_path = "/v1/config/model/startup-target";
 
 export function is_model_management_path(pathname: string): boolean {
-  return pathname === model_import_path || pathname === model_status_path || pathname === model_disable_path ||
+  return pathname === model_import_path || pathname === model_status_path || pathname === model_disable_path || pathname === startup_model_target_path ||
     pathname === model_apply_path || pathname === model_apply_preview_path || pathname === model_disable_preview_path ||
     pathname.startsWith(`${session_model_path}/`) || pathname.startsWith(`${session_model_status_path}/`);
 }
@@ -28,6 +29,10 @@ export const model_selection = z.strictObject({
   max_tokens: model_parameter_fields.max_tokens.nullable(),
 });
 export type ModelSelection = z.infer<typeof model_selection>;
+
+export const model_target = model_selection.extend({ credential_ref: model_credential_ref.nullable() });
+export type ModelTarget = z.infer<typeof model_target>;
+export const startup_model_target_response = z.strictObject({ schema_version: z.literal(1), target: model_target.nullable() });
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const version = z.int().nonnegative();
@@ -101,8 +106,8 @@ export const session_model_status = z.strictObject({
 export const session_model_preview = z.strictObject({
   kind: z.literal("session_model_preview"), resource: z.literal("session_messages_model"), owner_role: z.literal("agent"),
   scope: session_preference_scope, expected_version: version, preview_id: digest.nullable(),
-  selection: model_selection.nullable(), target: effective_value(model_selection.nullable()),
-  parameters: effective_model_parameters.nullable(), conflicts: z.array(z.literal("MODEL_DISABLED")),
+  selection: model_selection.nullable(), target: effective_value(model_target.nullable()),
+  parameters: effective_model_parameters.nullable(), conflicts: z.array(z.enum(["MODEL_DISABLED", "STARTUP_TARGET_UNAVAILABLE"])),
   pending_confirmation: z.array(z.literal("SESSION_MODEL_FOR_NEW_RUNS_WITH_AUTHORIZED_CONVERSATION_CONTEXT")),
 });
 

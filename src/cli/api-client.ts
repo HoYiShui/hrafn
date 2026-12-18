@@ -63,6 +63,7 @@ export const api_errors = {
   conflict: { code: "IDEMPOTENCY_CONFLICT", exit: 10 },
   revision_conflict: { code: "REVISION_CONFLICT", exit: 10 },
   preview_conflict: { code: "PREVIEW_CONFLICT", exit: 10 },
+  startup_target_unavailable: { code: "STARTUP_TARGET_UNAVAILABLE", exit: 10 },
   active_model_runs_without_reference: { code: "ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE", exit: 10, hint: wait_for_model_runs_hint },
   session_archived: { code: "SESSION_ARCHIVED", exit: 10 },
   account_identity_conflict: { code: "ACCOUNT_IDENTITY_CONFLICT", exit: 10 },
@@ -347,12 +348,13 @@ export async function run_api_command(command: ApiCommand, args: string[], write
     });
     if (response.status === 409) {
       const schema = z.object({ error: z.object({ code: z.enum(["REVISION_CONFLICT", "PREVIEW_CONFLICT",
-        "ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE", "ACCOUNT_IDENTITY_CONFLICT", "SESSION_ARCHIVED"]) }) });
+        "STARTUP_TARGET_UNAVAILABLE", "ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE", "ACCOUNT_IDENTITY_CONFLICT", "SESSION_ARCHIVED"]) }) });
       const parsed = schema.safeParse(await read_response(response));
       if (!parsed.success) return write_error("conflict");
       switch (parsed.data.error.code) {
         case "REVISION_CONFLICT": return write_error("revision_conflict");
         case "PREVIEW_CONFLICT": return write_error("preview_conflict");
+        case "STARTUP_TARGET_UNAVAILABLE": return write_error("startup_target_unavailable");
         case "ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE": return write_error("active_model_runs_without_reference");
         case "ACCOUNT_IDENTITY_CONFLICT": return write_error("account_identity_conflict");
         case "SESSION_ARCHIVED": return write_error("session_archived");
