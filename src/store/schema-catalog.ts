@@ -85,8 +85,12 @@ export function identify_schema(db: DatabaseSync, schema_sql?: string) {
   const exchange_objects = expected.filter(row => row.tbl_name === "exchange_connections"
     || row.tbl_name === "exchange_connection_accounts" || row.tbl_name === "exchange_connection_changes");
   const telegram_objects = expected.filter(row => row.tbl_name === "telegram_config_changes");
-  const config_objects = [...exchange_objects, ...telegram_objects];
-  for (const added of [exchange_objects, telegram_objects, config_objects]) {
+  const provider_objects = expected.filter(row => row.tbl_name === "model_providers" || row.tbl_name === "model_provider_requests");
+  const exchange_and_telegram_objects = [...exchange_objects, ...telegram_objects];
+  const config_objects = [...exchange_and_telegram_objects, ...provider_objects];
+  // The integrated base and the separate exchange, Telegram, and provider catalogs differ by these groups.
+  for (const added of [provider_objects, [...telegram_objects, ...provider_objects],
+    [...exchange_objects, ...provider_objects], exchange_and_telegram_objects, config_objects]) {
     if (added.length && catalog === JSON.stringify(expected.filter(row => !added.includes(row)))) {
       return { kind: "upgradeable", sql: build_additive_schema_sql(added).join(";\n") } as const;
     }

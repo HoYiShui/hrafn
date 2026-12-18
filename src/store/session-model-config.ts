@@ -2,11 +2,12 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { request_id } from "../adapters/http/protocol.js";
-import { model_selection, model_target, session_model_change, session_model_input, session_model_preview,
+import { are_model_parameters_supported, model_selection, model_target, session_model_change, session_model_input, session_model_preview,
   type ModelParameters, type ModelSelection, type ModelTarget, type RunModelBinding } from "../contracts/model-config.js";
 import { session_preference_scope, type PreferenceScope } from "../contracts/preferences.js";
 import { define_operation } from "./db-operation.js";
 import { get_effective_model_config } from "./model-config.js";
+import { get_provider_selection_error } from "./model-provider.js";
 import { get_preference_session_error, get_preferences } from "./preferences.js";
 
 type SessionScope = z.infer<typeof session_preference_scope>;
@@ -63,6 +64,13 @@ function get_session_model_preview(db: DatabaseSync, scope: SessionScope, select
   const conflict = config.globally_disabled && selection !== null ? "MODEL_DISABLED"
     : target.source === "default" && !target.value ? "STARTUP_TARGET_UNAVAILABLE" : null;
   const parameters = target.value && resolve_model_parameters(config.parameter_preferences, target.value, target.source, target.source_version);
+  if (selection?.provider && !conflict) {
+    const error = get_provider_selection_error(db, selection);
+    if (error) return error;
+    if (parameters && !are_model_parameters_supported(selection, { timeout_ms: parameters.timeout_ms.value, max_tokens: parameters.max_tokens.value })) {
+      return { kind: "unsupported_model_parameters" } as const;
+    }
+  }
   const instance = db.prepare("SELECT id FROM conversation_scopes WHERE kind='general'").get()?.id;
   const preview_id = conflict ? null : createHash("sha256")
     .update(JSON.stringify([db.location(), instance, scope, config.desired_version, target, parameters])).digest("hex");

@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
+import type { z } from "zod";
 import type { DatabaseSync } from "node:sqlite";
 import { normalize_credential_base_url, open_agent_secret_store } from "../adapters/llm/model-credentials.js";
-import { create_messages_client, default_messages_base_url } from "../adapters/llm/messages.js";
-import { model_selection, type ModelSelection, type ModelTarget, type RunModelBinding } from "../contracts/model-config.js";
+import { create_messages_client, default_messages_base_url, type ModelDispatch } from "../adapters/llm/messages.js";
+import { are_model_parameters_supported, model_selection, type ModelSelection, type ModelTarget, type RunModelBinding } from "../contracts/model-config.js";
+import { provider_test_timeout_ms, type provider_definition } from "../contracts/model-provider.js";
 import { is_database_busy } from "../store/db-protocol.js";
 import { get_pending_model_config, record_model_config_result_if_current } from "../store/model-config.js";
 import { list_pending_session_models, record_session_model_result_if_current } from "../store/session-model-config.js";
@@ -19,6 +21,31 @@ export function has_model_credential(config: AgentConfig, selection: ModelSelect
   } catch {
     return false;
   }
+}
+
+export function has_provider_credential(config: AgentConfig, provider: z.infer<typeof provider_definition>): boolean {
+  if (!config.HRAFN_AGENT_SECRET_DIR) return false;
+  try {
+    const store = open_agent_secret_store(config.HRAFN_AGENT_SECRET_DIR);
+    const identifiers = [provider.name, ...provider.models.map(({ model }) => model)].join("\0");
+    return store.get_credential_metadata(provider.credential_ref, identifiers).base_url === provider.base_url;
+  } catch {
+    return false;
+  }
+}
+
+export async function test_provider_model(config: AgentConfig, selection: ModelSelection, signal: AbortSignal, dispatch: ModelDispatch) {
+  if (!config.HRAFN_AGENT_SECRET_DIR) return "unavailable" as const;
+  const timeout = Math.min(selection.timeout_ms, provider_test_timeout_ms);
+  const deadline = performance.now() + timeout;
+  const request_model = create_messages_client(config, selection, timeout);
+  const body = JSON.stringify({ model: selection.model, max_tokens: 1, messages: [{ role: "user", content: "Ping" }] });
+  const result = await request_model(body, signal, () => !signal.aborted, "probe", dispatch);
+  if (result.kind === "reply") return "passed" as const;
+  if (result.kind === "unavailable") return "unavailable" as const;
+  if (signal.aborted) return "unknown" as const;
+  if (performance.now() >= deadline - 1) return "timeout" as const;
+  return result.kind === "response_lost" ? "unknown" as const : "failed" as const;
 }
 
 function validate_model_candidate(config: AgentConfig, selection: ModelSelection, record: (result: "applied" | "failed") => void): void {
@@ -85,8 +112,10 @@ export function get_startup_model_target(config: AgentConfig, startup: StartupMo
 export function create_run_model(config: AgentConfig, startup: StartupModel, binding: RunModelBinding) {
   if (binding.kind === "managed" || binding.kind === "reference") {
     const { selection } = binding;
+    const permitted_parameters = are_model_parameters_supported(selection, selection);
     return { model: selection.model, max_tokens: selection.max_tokens ?? undefined, timeout_ms: selection.timeout_ms,
-      send: config.HRAFN_AGENT_SECRET_DIR ? create_messages_client(config, selection) : undefined, legacy: false };
+      send: config.HRAFN_AGENT_SECRET_DIR && permitted_parameters ? create_messages_client(config, selection) : undefined,
+      legacy: false, provider: selection.provider?.name };
   }
   if (binding.kind === "legacy" && startup.kind === "legacy" && startup.fingerprint === binding.fingerprint && config.LLM_MODEL) {
     const timeout_ms = binding.parameters?.timeout_ms ?? config.LLM_TIMEOUT_MS ?? default_timeout_ms;

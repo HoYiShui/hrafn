@@ -2,9 +2,11 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
 import { request_id } from "../adapters/http/protocol.js";
-import { model_apply_change, model_disable_change, model_import_change, model_selection, run_model_binding,
+import { are_model_parameters_supported, model_apply_change, model_disable_change, model_import_change, model_selection, run_model_binding,
   type ModelSelection, type RunModelBinding } from "../contracts/model-config.js";
 import { define_operation } from "./db-operation.js";
+import { get_provider_selection_error, is_provider_enabled } from "./model-provider.js";
+import { get_preferences } from "./preferences.js";
 
 const unavailable = { kind: "unavailable" } as const;
 const startup_config = { version: 0, kind: "startup", apply_state: "startup" } as const;
@@ -46,7 +48,7 @@ export function get_effective_model_config(db: DatabaseSync) {
   const selection = get_model_selection(row.selection_json);
   // The pending import was already in use at startup. Pin its reference while
   // applying it, so a restart cannot substitute a different startup target.
-  if (row.apply_state !== "applied") return { version: 0, kind: "startup", selection } as const;
+  if (row.apply_state !== "applied") return { version: 0, kind: "startup", selection: selection.provider ? null : selection } as const;
   return { version: Number(row.version), kind: "managed", selection } as const;
 }
 
@@ -99,7 +101,8 @@ function get_model_config_confirmation(db: DatabaseSync, request: ConfigRequest)
   }
   const { action, change } = request;
   const { version, kind } = get_model_config(db);
-  if (version !== change.expected_version || kind !== (action === "import" ? "startup" : "managed")) {
+  const first_named_selection = action === "apply" && request.change.selection.provider !== undefined && kind === "startup";
+  if (version !== change.expected_version || (!first_named_selection && kind !== (action === "import" ? "startup" : "managed"))) {
     return { kind: "revision_conflict" } as const;
   }
   if (action === "import" && has_active_model_runs_without_reference(db)) {
@@ -120,12 +123,15 @@ export function record_model_config_result_if_current(db: DatabaseSync, version:
     .run(result, version).changes === 1;
 }
 
-export function dispatch_run_model(db: DatabaseSync, legacy: boolean, handoff: () => Promise<Response>): Promise<Response> | undefined {
+export function dispatch_run_model(db: DatabaseSync, legacy: boolean, handoff: () => Promise<Response>, provider?: string): Promise<Response> | undefined {
   // The same write lock orders import/disable and the synchronous call to native fetch.
   // This dedicated connection has no busy timeout and the transaction performs no writes.
   db.exec("BEGIN IMMEDIATE");
   try {
-    if (db.prepare("SELECT 1 FROM model_config_changes WHERE version=2").get() || (legacy && has_model_config(db))) return undefined;
+    if (db.prepare("SELECT 1 FROM model_config_changes WHERE version=2").get()) return undefined;
+    if (provider !== undefined && !is_provider_enabled(db, provider)) return undefined;
+    if (legacy && has_model_config(db) && !db.prepare(`SELECT 1 FROM model_config_updates
+      WHERE version=1 AND json_type(selection_json,'$.provider')='object'`).get()) return undefined;
     return handoff();
   } finally {
     db.exec("ROLLBACK");
@@ -140,17 +146,39 @@ function get_model_disable_preview(db: DatabaseSync) {
     conflict } as const;
 }
 
+function get_global_model_parameters(db: DatabaseSync, selection: ModelSelection) {
+  const preferences = get_preferences(db, { kind: "global" });
+  if (preferences.kind !== "preferences") return selection;
+  return { timeout_ms: preferences.effective.timeout_ms.value ?? selection.timeout_ms,
+    max_tokens: preferences.effective.max_tokens.value ?? selection.max_tokens };
+}
+
+function get_model_apply_preview(db: DatabaseSync, selection: ModelSelection) {
+  const { kind, version } = get_model_config(db);
+  const conflict = kind === "disabled" ? "MODEL_DISABLED" : kind === "startup" && !selection.provider ? "MODEL_NOT_MANAGED" : null;
+  if (selection.provider) {
+    const error = get_provider_selection_error(db, selection);
+    if (error) return error;
+    const parameters = get_global_model_parameters(db, selection);
+    if (!are_model_parameters_supported(selection, parameters)) return { kind: "unsupported_model_parameters" } as const;
+    // Confirmation covers the parameters shown by the preview as well as the target.
+    const preview_id = conflict ? null : createHash("sha256").update(JSON.stringify([
+      get_model_preview_id(db, "managed_candidate", version, selection), parameters,
+    ])).digest("hex");
+    return { kind: "model_apply_preview" as const, expected_version: version, preview_id, conflict, parameters };
+  }
+  return { kind: "model_apply_preview" as const, expected_version: version,
+    preview_id: conflict ? null : get_model_preview_id(db, "managed_candidate", version, selection), conflict };
+}
+
 export const model_config_operations = {
+  get_global_model_parameters: define_operation("read", model_selection, get_global_model_parameters),
   get_model_disable_preview: define_operation("read", z.undefined(), get_model_disable_preview),
   get_model_config: define_operation("read", z.undefined(), db => ({ ...get_model_config(db), effective: get_effective_model_config(db) })),
   get_legacy_model_config: define_operation("read", z.undefined(), get_legacy_model_config),
   get_model_import_preview_id: define_operation("read", model_selection,
     (db, selection) => get_model_preview_id(db, "agent_startup_reference", 0, selection)),
-  get_model_apply_preview: define_operation("read", model_selection, (db, selection) => {
-    const { kind, version } = get_model_config(db);
-    const conflict = kind === "disabled" ? "MODEL_DISABLED" : kind === "startup" ? "MODEL_NOT_MANAGED" : null;
-    return { expected_version: version, preview_id: conflict ? null : get_model_preview_id(db, "managed_candidate", version, selection), conflict } as const;
-  }),
+  get_model_apply_preview: define_operation("read", model_selection, get_model_apply_preview),
   has_active_model_runs_without_reference: define_operation("read", z.undefined(), has_active_model_runs_without_reference),
   get_model_config_confirmation: define_operation("read", config_request, get_model_config_confirmation),
   apply_model_config: define_operation("write", z.strictObject({ request: config_request, selection: model_selection.nullable() }),
@@ -159,19 +187,25 @@ export const model_config_operations = {
       if (prior) return prior;
       const { action, change, request_id } = request;
       const selection = action === "apply" ? request.change.selection : action === "import" ? startup_selection : null;
-      if (action !== "disable") {
-        const source = action === "import" ? "agent_startup_reference" : "managed_candidate";
-        if (!selection || get_model_preview_id(db, source, change.expected_version, selection) !== request.change.preview_id) {
-          return { kind: "preview_conflict" } as const;
-        }
+      if (action === "apply") {
+        const preview = get_model_apply_preview(db, request.change.selection);
+        if (preview.kind !== "model_apply_preview") return preview;
+        if (preview.preview_id !== request.change.preview_id) return { kind: "preview_conflict" } as const;
+      }
+      if (action === "import" && (!selection ||
+          get_model_preview_id(db, "agent_startup_reference", change.expected_version, selection) !== change.preview_id)) {
+        return { kind: "preview_conflict" } as const;
       }
       if (action === "disable" && request.change.preview_id && get_model_disable_preview(db).preview_id !== request.change.preview_id) {
         return { kind: "preview_conflict" } as const;
       }
       const version = change.expected_version + 1;
+      // The existing version-one row uses the import storage format. A named
+      // selection still requires Agent adoption before it can serve any Run.
+      const stored_action = action === "apply" && version === 1 ? "import" : action;
       db.prepare(`INSERT INTO model_config_updates
         (version, expected_version, request_id, fingerprint, action, selection_json, changed_at, apply_state) VALUES (?,?,?,?,?,?,?,?)`)
-        .run(version, change.expected_version, request_id, get_request_fingerprint(request), action,
+        .run(version, change.expected_version, request_id, get_request_fingerprint(request), stored_action,
           selection && JSON.stringify(selection), Date.now(), action === "disable" ? "applied" : "pending");
       // Keep the #66 acknowledgement format. Agent application is reported by status.
       return { kind: "model_config_applied", version, action } as const;

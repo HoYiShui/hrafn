@@ -6,6 +6,8 @@ import { route_api_request } from "../adapters/http/api.js";
 import { create_exchange_route } from "../adapters/http/exchange-connections.js";
 import { is_exchange_management_path, legacy_exchange_account } from "../contracts/exchange-connections.js";
 import { create_model_config_route } from "../adapters/http/model-config.js";
+import { create_model_provider_route } from "../adapters/http/model-provider.js";
+import { is_provider_management_path } from "../contracts/model-provider.js";
 import { is_model_management_path } from "../contracts/model-config.js";
 import { route_preference_request } from "../adapters/http/preferences.js";
 import { route_tool_request } from "../adapters/http/tools.js";
@@ -67,8 +69,10 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
         address: config.HYPERLIQUID_ACCOUNT_ADDRESS });
       const route_exchanges = create_exchange_route(db, legacy.success ? legacy.data : null, network => get_hyperliquid_target(sources, network));
       const route_model_config = create_model_config_route(db, path, config.HRAFN_AGENT_CONFIG_PORT, config.TOOL_RUNTIME_TOKEN);
+      const route_model_provider = create_model_provider_route(db, path, config.HRAFN_AGENT_CONFIG_PORT, config.TOOL_RUNTIME_TOKEN, route_model_config);
       const stop_http = api.kind === "enabled" ? await start_http(api, async request => {
         if (is_exchange_management_path(request.pathname)) return route_exchanges(request);
+        if (is_provider_management_path(request.pathname)) return route_model_provider(request);
         if (is_model_management_path(request.pathname)) return route_model_config(request);
         if (is_telegram_management_path(request.pathname)) return route_telegram_config(db, telegram, request);
         if (is_preference_management_path(request.pathname)) return route_preference_request(sessions, request);

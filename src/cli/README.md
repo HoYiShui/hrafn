@@ -173,7 +173,43 @@ When clearing to startup configuration, review the model, base URL and resolved 
 
 `GET /v1/config/status/model/session/<session_ref>` reports the Session's desired and applied versions, explicit selection, effective source and source version, resolved parameters, and current Agent availability. A revoked explicit selection remains visible with state `unavailable` until it is replaced or cleared.
 
-The exchange directory reads `effective.default_connection` as a preselection. C4 can resolve a provider and model from its own directory to the Messages selection accepted here. C5 can consume `effective.ordinary_reminders` through the existing delivery path. `config import --dry-run` covers the current Messages startup source.
+The exchange directory reads `effective.default_connection` as a preselection. Telegram delivery uses `effective.ordinary_reminders`. `config import --dry-run` covers the current Messages startup source.
+
+## Manage named Messages providers
+
+Use `CONFIG_AUTH_TOKEN` for `provider` and `model` commands. Register the credential with Agent and use its reference in `provider.json` with the same base URL. [Agent credential registration](../bootstrap/README.md#agent-模型凭据引用)
+
+```json
+{
+  "name": "local",
+  "protocol": "messages",
+  "base_url": "http://127.0.0.1:8787/",
+  "credential_ref": "00000000-0000-4000-8000-000000000001",
+  "timeout_ms": 30000,
+  "models": [{ "model": "example-model", "max_tokens": 1024, "default_max_tokens": 512 }]
+}
+```
+
+```sh
+hrafn provider add --dry-run < provider.json
+hrafn provider add --confirm --expected-version "$version" --preview-id "$preview_id" --request-id provider-add-1 < provider.json
+hrafn provider list
+hrafn model list
+hrafn provider test local example-model --dry-run
+hrafn provider test local example-model --confirm --expected-version "$version" --preview-id "$preview_id" --request-id provider-test-1
+hrafn provider disable local --dry-run
+```
+
+For each confirmation, use its own preview's `expected_version` and `preview_id` and a new request ID. Retry a disconnected confirmation with the same request ID and inputs. Only a confirmed `provider test` sends a probe. It sends one synthetic `Ping` with a one-token output limit. `provider disable` uses the same confirmation flags and prevents future dispatch to that provider, including for Runs with a saved binding.
+
+```sh
+hrafn model use local example-model --scope "session:$sid" --max-tokens 512 --dry-run
+hrafn model use local example-model --scope "session:$sid" --max-tokens 512 --confirm --expected-version "$version" --preview-id "$preview_id" --request-id model-use-1
+hrafn config status "model:session:$sid"
+hrafn model clear --scope "session:$sid" --dry-run
+```
+
+`model use` defaults to global scope and accepts `--timeout-ms` and `--max-tokens`. Review the preview's target and context notice before confirming. `model clear` uses the same confirmation flags and restores inheritance for new Runs in that Session. Existing Runs keep their saved selection.
 
 ## Manage exchange connections
 

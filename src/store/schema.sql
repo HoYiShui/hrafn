@@ -1487,5 +1487,32 @@ BEGIN SELECT RAISE(ABORT,'immutable or outdated Telegram configuration'); END;
 CREATE TRIGGER telegram_config_changes_no_delete BEFORE DELETE ON telegram_config_changes
 BEGIN SELECT RAISE(ABORT,'preserve Telegram configuration change'); END;
 
+-- Model provider resources.
+CREATE TABLE model_providers (
+    name TEXT PRIMARY KEY CHECK (length(name) BETWEEN 1 AND 64),
+    definition_json TEXT NOT NULL CHECK (json_valid(definition_json)),
+    version INTEGER NOT NULL CHECK (version IN (1,2))
+) STRICT;
+CREATE TABLE model_provider_requests (
+    request_id TEXT PRIMARY KEY CHECK (length(request_id) BETWEEN 1 AND 128),
+    provider_name TEXT NOT NULL REFERENCES model_providers(name),
+    fingerprint TEXT NOT NULL CHECK (length(fingerprint)=64),
+    action TEXT NOT NULL CHECK (action IN ('add','disable','test')),
+    receipt_json TEXT NOT NULL CHECK (json_valid(receipt_json))
+) STRICT;
+CREATE TRIGGER model_providers_disable_only BEFORE UPDATE ON model_providers
+WHEN NEW.name IS NOT OLD.name OR NEW.definition_json IS NOT OLD.definition_json OR OLD.version != 1 OR NEW.version != 2
+BEGIN SELECT RAISE(ABORT,'immutable model provider'); END;
+CREATE TRIGGER model_providers_no_delete BEFORE DELETE ON model_providers
+BEGIN SELECT RAISE(ABORT,'preserve model provider identity'); END;
+CREATE TRIGGER model_provider_requests_no_delete BEFORE DELETE ON model_provider_requests
+BEGIN SELECT RAISE(ABORT,'preserve model provider receipt'); END;
+CREATE TRIGGER model_provider_requests_update_test BEFORE UPDATE ON model_provider_requests
+WHEN NEW.request_id IS NOT OLD.request_id OR NEW.provider_name IS NOT OLD.provider_name OR NEW.fingerprint IS NOT OLD.fingerprint
+  OR NEW.action IS NOT OLD.action OR OLD.action != 'test' OR json_extract(OLD.receipt_json,'$.outcome') != 'unknown'
+  OR json_extract(NEW.receipt_json,'$.outcome') NOT IN ('passed','unavailable','failed','timeout')
+  OR json_remove(NEW.receipt_json,'$.outcome') IS NOT json_remove(OLD.receipt_json,'$.outcome')
+BEGIN SELECT RAISE(ABORT,'immutable model provider receipt'); END;
+
 PRAGMA user_version = 1;
 COMMIT;

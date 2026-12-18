@@ -3,6 +3,8 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { create_agent_model_probe } from "../adapters/http/model-config.js";
+import { create_agent_provider_route } from "../adapters/http/model-provider.js";
+import { is_provider_management_path } from "../contracts/model-provider.js";
 import { loopback } from "../adapters/http/protocol.js";
 import { start_http } from "../adapters/http/server.js";
 import type { ModelDispatch } from "../adapters/llm/messages.js";
@@ -15,7 +17,8 @@ import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { open_database, retry_database_while_busy, type Database } from "../store/db.js";
 import { is_database_busy } from "../store/db-protocol.js";
 import { dispatch_run_model, has_model_config } from "../store/model-config.js";
-import { apply_model_candidates_if_pending, create_run_model, get_startup_model, get_startup_model_target, has_model_credential } from "./agent-model.js";
+import { apply_model_candidates_if_pending, create_run_model, get_startup_model, get_startup_model_target,
+  has_model_credential, has_provider_credential, test_provider_model } from "./agent-model.js";
 import type { RoleConfig } from "./config.js";
 import { is_core_instance_live, resolve_core_database } from "./core-lock.js";
 
@@ -127,7 +130,7 @@ async function run_conversations(db: Database, config: AgentConfig, path: string
   async function consume(claim: RunClaim, binding: RunModelBinding) {
     const model = create_run_model(config, startup, binding);
     const authorize_step = create_stepper(db, config, path, signal, model,
-      handoff => dispatch_run_model(model_access, model.legacy, handoff));
+      handoff => dispatch_run_model(model_access, model.legacy, handoff, "provider" in model ? model.provider : undefined));
     const lease_ms = model.timeout_ms + access_lease_ms + busy_timeout_ms;
     let delay = 500;
     let retried_access = false;
@@ -232,8 +235,12 @@ export async function start_agent(config: AgentConfig): Promise<void> {
       if (config.HRAFN_AGENT_CONFIG_PORT) {
         const probe = create_agent_model_probe(db, path, () => get_startup_model(config),
           selection => has_model_credential(config, selection), () => get_startup_model_target(config, startup));
+        const route_provider = create_agent_provider_route(db, path, provider => has_provider_credential(config, provider),
+          (selection, signal) => test_provider_model(config, selection, signal,
+            handoff => dispatch_run_model(model_access, false, handoff, selection.provider?.name)));
         stop_probe = await start_http({ kind: "enabled", host: loopback, port: config.HRAFN_AGENT_CONFIG_PORT,
-          config_auth_token: config.TOOL_RUNTIME_TOKEN }, probe, shutdown.signal);
+          config_auth_token: config.TOOL_RUNTIME_TOKEN }, request => is_provider_management_path(request.pathname)
+            ? route_provider(request) : probe(request), shutdown.signal);
       }
       process.stdout.write(`${JSON.stringify({ kind: "agent_ready" })}\n`);
       await retry_database_while_busy(() => run_conversations(db, config, path, shutdown.signal, startup, model_access), shutdown.signal);

@@ -10,16 +10,19 @@ import { candidate_model_status, model_apply_change, model_apply_input, model_ap
   session_model_receipt, session_model_status, session_model_status_path, wait_for_model_runs_hint } from "../contracts/model-config.js";
 import { config_status, config_status_path, preference_change, preference_edit, preference_path, preference_preview, preference_receipt,
   preference_scope, preference_state, requires_preference_preview } from "../contracts/preferences.js";
+import { provider_add_change, provider_definition } from "../contracts/model-provider.js";
+import { parse_provider_options, provider_usage } from "./model-provider.js";
 import { execution_notifications, max_api_response_bytes, session_history_cursor, session_history_limit,
   session_episode_history, session_history_page } from "../contracts/session-history.js";
 
 import { exchange_config_usage, exchange_usage, parse_exchange_options } from "./exchange-connections.js";
 
 export const api_commands = z.enum(["session", "send", "receipt", "result", "health", "health-pin", "facts", "account-read", "preferences", "config",
-  "exchange", "account", "channel"]);
+  "exchange", "account", "channel", "provider", "model"]);
 type ApiCommand = z.infer<typeof api_commands>;
 
 export const api_usage = {
+  ...provider_usage,
   session: "session <session_ref> [--limit <1-100> [--cursor <cursor>] | --view <view_ref>]\n  pnpm --silent hrafn session <new|session_ref> --request-id <id> < command.json",
   send: "send --request-id <id> [--scope <general|session:id>] < message.txt",
   receipt: "receipt --request-id <id> [--scope <general|session:id>] [--telegram-user <id>]",
@@ -36,7 +39,7 @@ export const api_usage = {
   account: "account list [--scope <global|session:id>]",
 } satisfies Record<ApiCommand, string>;
 
-export const api_help = `The client uses API_AUTH_TOKEN for ordinary commands and CONFIG_AUTH_TOKEN for preferences and config management.
+export const api_help = `The client uses API_AUTH_TOKEN for ordinary commands and CONFIG_AUTH_TOKEN for configuration, preferences, exchanges, account listing, channels, providers, and model selection.
 It connects to 127.0.0.1 using API_PORT (default 8000). Reuse --request-id after disconnect or timeout.
 Success prints JSON on stdout. Errors print a JSON code on stderr.
 Exit codes: 2 invalid arguments, 7 missing or invalid client config, 8 unauthorized,
@@ -75,6 +78,9 @@ export const api_errors = {
   session_archived: { code: "SESSION_ARCHIVED", exit: 10 },
   account_identity_conflict: { code: "ACCOUNT_IDENTITY_CONFLICT", exit: 10 },
   api_unavailable: { code: "API_UNAVAILABLE", exit: 11 },
+  provider_disabled: { code: "PROVIDER_DISABLED", exit: 10 },
+  unsupported_model_parameters: { code: "UNSUPPORTED_MODEL_PARAMETERS", exit: 2 },
+  agent_credential_unavailable: { code: "AGENT_CREDENTIAL_UNAVAILABLE", exit: 11 },
   invalid_query: { code: "INVALID_QUERY", exit: 2 },
   invalid_cursor: { code: "INVALID_CURSOR", exit: 2, hint: "Use the cursor with its original Session reference or restart without --cursor." },
   response_too_large: { code: "RESPONSE_TOO_LARGE", exit: 12 },
@@ -180,6 +186,7 @@ function parse_config_options(args: string[]) {
 }
 
 function parse_client_options(command: ApiCommand, args: string[]) {
+  if (command === "provider" || command === "model") return parse_provider_options(command, args);
   if (command === "preferences") return parse_preference_options(args);
   if (command === "exchange" || command === "account" || (command === "config" && args[1] === "exchange")) {
     return parse_exchange_options(command, args);
@@ -328,7 +335,15 @@ export async function run_api_command(command: ApiCommand, args: string[], write
     headers.set(model_status_header, candidate_model_status);
   } else if (options.kind === "config" || options.kind === "model-config") {
     url.pathname = options.path;
-    if ("selection_from_stdin" in options) {
+    if ("provider_from_stdin" in options && options.provider_from_stdin) {
+      try {
+        const input = await read_message(true);
+        if (!input) return write_error("invalid_arguments");
+        const provider = provider_definition.parse(JSON.parse(input));
+        const { confirmation } = options.provider_from_stdin;
+        body = JSON.stringify(confirmation ? provider_add_change.parse({ ...provider, ...confirmation }) : provider);
+      } catch { return write_error("invalid_arguments"); }
+    } else if ("selection_from_stdin" in options) {
       try {
         const input = await read_message(true);
         if (!input) return write_error("invalid_arguments");
@@ -362,7 +377,7 @@ export async function run_api_command(command: ApiCommand, args: string[], write
   }
   if (body !== undefined && options.kind !== "health") {
     headers.set("Content-Type", "application/json");
-    if ("id" in options && options.kind !== "account-read") headers.set("Idempotency-Key", options.id);
+    if ("id" in options && options.id !== undefined && options.kind !== "account-read") headers.set("Idempotency-Key", options.id);
   }
   try {
     const response = await fetch(url, {
@@ -380,7 +395,7 @@ export async function run_api_command(command: ApiCommand, args: string[], write
     }
     if (response.status === 409) {
       const schema = z.object({ error: z.object({ code: z.enum(["REVISION_CONFLICT", "PREVIEW_CONFLICT",
-        "STARTUP_TARGET_UNAVAILABLE", "ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE", "ACCOUNT_IDENTITY_CONFLICT", "SESSION_ARCHIVED"]) }) });
+        "STARTUP_TARGET_UNAVAILABLE", "ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE", "ACCOUNT_IDENTITY_CONFLICT", "SESSION_ARCHIVED", "PROVIDER_DISABLED"]) }) });
       const parsed = schema.safeParse(await read_response(response));
       if (!parsed.success) return write_error("conflict");
       switch (parsed.data.error.code) {
@@ -390,6 +405,7 @@ export async function run_api_command(command: ApiCommand, args: string[], write
         case "ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE": return write_error("active_model_runs_without_reference");
         case "ACCOUNT_IDENTITY_CONFLICT": return write_error("account_identity_conflict");
         case "SESSION_ARCHIVED": return write_error("session_archived");
+        case "PROVIDER_DISABLED": return write_error("provider_disabled");
       }
     }
     if (!response.ok) {
@@ -401,6 +417,12 @@ export async function run_api_command(command: ApiCommand, args: string[], write
           if (error.data.error.code === "INVALID_QUERY") return write_error("invalid_query");
         }
         return write_error("invalid_arguments");
+      }
+      if (options.kind === "model-config" && (response.status === 400 || response.status === 503)) {
+        const error = z.object({ error: z.object({ code: z.string() }) }).safeParse(await read_response(response));
+        if (error.success && error.data.error.code === "UNSUPPORTED_MODEL_PARAMETERS") return write_error("unsupported_model_parameters");
+        if (error.success && error.data.error.code === "AGENT_CREDENTIAL_UNAVAILABLE") return write_error("agent_credential_unavailable");
+        return write_error(response.status === 400 ? "invalid_arguments" : "api_unavailable");
       }
       await response.body?.cancel();
       if (response.status === 401 || response.status === 403) return write_error("unauthorized");
