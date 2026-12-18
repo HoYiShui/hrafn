@@ -7,7 +7,7 @@ import { z } from "zod";
 import type { SimulatorAccount } from "../../src/adapters/exchanges/simulator/protocol.js";
 import { Finance } from "../../src/adapters/exchanges/wire.js";
 import { fact_operations } from "../../src/context/facts.js";
-import { is_position_review_current } from "../../src/context/position-review.js";
+import { can_reference_position_review, is_position_review_current } from "../../src/context/position-review.js";
 import { account_observation, missing } from "../../src/contracts/facts.js";
 import { run_transaction } from "../../src/store/db-connection.js";
 import { session_operations } from "../../src/tool_runtime/session.js";
@@ -60,7 +60,8 @@ test("read-only review uses each observation's freshness at save time across a 3
   const f = start_review_for_tests(t, false);
   const { db, write, tick, session_ref } = f;
   const account_ref = randomUUID();
-  const configured = { account_ref, exchange: "hyperliquid", network: "replay", external_account_id: "synthetic-readonly" };
+  const address = `0x${"cd".repeat(20)}`;
+  const configured = { account_ref, exchange: "hyperliquid", network: "TESTNET", external_account_id: address };
   function grant(action: "grant" | "revoke", expected_revision: number) {
     const result = write(() => account_read_operations.confirm_read_authorization.run(db, {
       account_ref, configured, confirmation: { action, confirmed: true, expected_revision }, now: tick(),
@@ -130,6 +131,21 @@ test("read-only review uses each observation's freshness at save time across a 3
   assert.equal(observe("6").status, "current");
   assert.equal(f.reviews().length, 2);
   assert.equal(f.outbox().length, 2);
+
+  const connection = randomUUID();
+  db.prepare(`INSERT INTO exchange_connections (id,exchange,network,master_address,state,desired_version,effective_version)
+    VALUES (?,'hyperliquid','TESTNET',?,'active',1,1)`).run(connection, address);
+  db.prepare(`INSERT INTO exchange_connection_accounts (account_id,connection_id,role,present)
+    VALUES (?,?,'main',1)`).run(account_ref, connection);
+  const managed = observe("7");
+  assert.ok(managed.status === "current");
+  const review_ref = z.uuid().parse(db.prepare(`SELECT id FROM context_records WHERE source='position_review' AND parent_id=?`)
+    .get(managed.source.record_ref)?.id);
+  assert.equal(is_current(managed.source.record_ref), true);
+  assert.equal(can_reference_position_review(db, session_ref, review_ref), true);
+  db.prepare(`UPDATE exchange_connections SET state='disabled', desired_version=2, effective_version=2 WHERE id=?`).run(connection);
+  assert.equal(is_current(managed.source.record_ref), false);
+  assert.equal(can_reference_position_review(db, session_ref, review_ref), false);
 });
 
 for (const reports_impacts of [true, false]) {
