@@ -15,7 +15,7 @@ import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { open_database, retry_database_while_busy, type Database } from "../store/db.js";
 import { is_database_busy } from "../store/db-protocol.js";
 import { dispatch_run_model, has_model_config } from "../store/model-config.js";
-import { apply_model_candidate_if_pending, create_run_model, get_startup_model, has_model_credential } from "./agent-model.js";
+import { apply_model_candidates_if_pending, create_run_model, get_startup_model, has_model_credential } from "./agent-model.js";
 import type { RoleConfig } from "./config.js";
 import { is_core_instance_live, resolve_core_database } from "./core-lock.js";
 
@@ -173,7 +173,7 @@ async function run_conversations(db: Database, config: AgentConfig, path: string
     while (!signal.aborted) {
       if (performance.now() >= next_config_poll) {
         next_config_poll = performance.now() + config_poll_ms;
-        try { apply_model_candidate_if_pending(model_access, config); }
+        try { apply_model_candidates_if_pending(model_access, config); }
         catch (error) { if (!is_database_busy(error)) throw error; }
       }
       if (active.size >= 4) {
@@ -207,7 +207,7 @@ function get_agent_startup_model(config: AgentConfig, path: string): ReturnType<
     // Read-only open preserves the startup failure for a new or unmigrated database.
     try {
       using db = new DatabaseSync(path, { readOnly: true, timeout: busy_timeout_ms });
-      if (has_model_config(db)) return { kind: "unavailable" };
+      if (has_model_config(db) || db.prepare("SELECT 1 FROM session_model_config_changes LIMIT 1").get()) return { kind: "unavailable" };
     } catch { /* Preserve the credential startup error. */ }
     throw error;
   }

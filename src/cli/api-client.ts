@@ -5,10 +5,11 @@ import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol
 import { read_grant_confirmation, read_grant_view } from "../contracts/account-read.js";
 import { session_facts } from "../contracts/facts.js";
 import { candidate_model_status, model_apply_change, model_apply_input, model_apply_path, model_apply_preview, model_apply_preview_path,
-  model_config_receipt, model_disable_change, model_disable_path, model_import_change, model_import_path, model_import_preview,
-  model_selection, model_status_header, model_status_path, model_status_response, wait_for_model_runs_hint } from "../contracts/model-config.js";
-import { config_status, config_status_path, preference_change, preference_path, preference_receipt,
-  preference_scope, preference_state } from "../contracts/preferences.js";
+  model_config_receipt, model_disable_change, model_disable_path, model_disable_preview, model_disable_preview_path, model_import_change, model_import_path, model_import_preview,
+  model_selection, model_status_header, model_status_path, model_status_response, session_model_path, session_model_preview,
+  session_model_receipt, session_model_status, session_model_status_path, wait_for_model_runs_hint } from "../contracts/model-config.js";
+import { config_status, config_status_path, preference_change, preference_edit, preference_path, preference_preview, preference_receipt,
+  preference_scope, preference_state, requires_preference_preview } from "../contracts/preferences.js";
 import { execution_notifications, max_api_response_bytes, session_history_cursor, session_history_limit,
   session_episode_history, session_history_page } from "../contracts/session-history.js";
 
@@ -24,8 +25,8 @@ export const api_usage = {
   facts: "facts <session_ref> [--refresh]",
   "account-read": "account-read <account_ref> [(grant|revoke) --revision <n> --confirm]",
   "health-pin": "health-pin --request-id <id> --revision <n> --enabled <true|false> [--chat-id=<id> [--topic-id <id>]]",
-  preferences: "preferences <global|session:id> [(set <language|timezone|ordinary_reminders> <value> | clear <language|timezone|ordinary_reminders>)\n      --expected-version <n> --request-id <id> --confirm]\n      ordinary_reminders accepts true or false",
-  config: "config status <global|session:id|model>\n  pnpm --silent hrafn config import --dry-run\n  pnpm --silent hrafn config import --confirm --expected-version <n> --preview-id <id> --request-id <id>\n  pnpm --silent hrafn config apply model --dry-run < selection.json\n  pnpm --silent hrafn config apply model --confirm --expected-version <n> --preview-id <id> --request-id <id> < selection.json\n  pnpm --silent hrafn config disable model --confirm --expected-version <n> --request-id <id>",
+  preferences: "preferences <global|session:id> [(set <language|timezone|ordinary_reminders|default_connection|timeout_ms|max_tokens> <value> | clear <language|timezone|ordinary_reminders|default_connection|timeout_ms|max_tokens>)\n      (--dry-run | --expected-version <n> --request-id <id> --confirm [--preview-id <id>])]\n      ordinary_reminders accepts true or false",
+  config: "config status <global|session:id|model|model:session:id>\n  pnpm --silent hrafn config import --dry-run\n  pnpm --silent hrafn config import --confirm --expected-version <n> --preview-id <id> --request-id <id>\n  pnpm --silent hrafn config apply <model|model:session:id> --dry-run < selection.json\n  pnpm --silent hrafn config apply <model|model:session:id> --confirm --expected-version <n> --preview-id <id> --request-id <id> < selection.json\n  pnpm --silent hrafn config clear model:session:id (--dry-run | --confirm --expected-version <n> --preview-id <id> --request-id <id>)\n  pnpm --silent hrafn config disable model (--dry-run | --confirm --expected-version <n> --request-id <id> [--preview-id <id>])",
 } satisfies Record<ApiCommand, string>;
 
 export const api_help = `The client uses API_AUTH_TOKEN for ordinary commands and CONFIG_AUTH_TOKEN for preferences and config management.
@@ -91,28 +92,41 @@ function parse_preference_options(args: string[]) {
   const target = parse_preference_target(selector, preference_path);
   if (!target) return;
   const options = { kind: "preferences" as const, ...target };
-  if (args.length === 1) return { ...options, mutation: undefined };
+  if (args.length === 1) return { ...options, body: undefined, preview: false };
   if (action !== "set" && action !== "clear") return;
-  const { values } = parseArgs({ args: action === "set" ? rest.slice(1) : rest, options: {
+  let value: string | number | boolean | undefined = rest[0];
+  if (key === "ordinary_reminders" && (value === "true" || value === "false")) value = value === "true";
+  if ((key === "timeout_ms" || key === "max_tokens") && typeof value === "string" && /^[1-9][0-9]*$/.test(value)) value = Number(value);
+  const edit = preference_edit.safeParse({ action, key, ...(action === "set" && { value }) });
+  if (!edit.success) return;
+  const flags = action === "set" ? rest.slice(1) : rest;
+  if (flags.length === 1 && flags[0] === "--dry-run") {
+    return { ...options, path: `${options.path}/preview`, body: JSON.stringify(edit.data), preview: true };
+  }
+  const { values } = parseArgs({ args: flags, options: {
     "request-id": { type: "string", multiple: true },
     "expected-version": { type: "string", multiple: true },
+    "preview-id": { type: "string", multiple: true },
     confirm: { type: "boolean", multiple: true },
   } });
   if (Object.values(values).some(entries => entries.length !== 1)) return;
   const id = request_id.safeParse(values["request-id"]?.[0]);
   const version = revision_arg.safeParse(values["expected-version"]?.[0]);
   if (!id.success || !version.success) return;
-  let value: string | boolean | undefined = rest[0];
-  if (key === "ordinary_reminders" && (value === "true" || value === "false")) value = value === "true";
-  const change = preference_change.safeParse({ action, key, expected_version: version.data, confirmed: values.confirm?.[0],
-    ...(action === "set" && { value }) });
-  if (change.success) return { ...options, mutation: { id: id.data, body: JSON.stringify(change.data) } };
+  const preview_id = values["preview-id"]?.[0];
+  if (!preview_id && requires_preference_preview(edit.data.key)) return;
+  const change = preference_change.safeParse({ ...edit.data, expected_version: version.data, confirmed: values.confirm?.[0], preview_id });
+  if (change.success) return { ...options, id: id.data, body: JSON.stringify(change.data), preview: false };
 }
 
 function parse_config_options(args: string[]) {
   const [action, target] = args;
+  const session = /^model:session:([^:]+)$/.exec(target ?? "")?.[1];
+  const session_ref = z.uuid().safeParse(session);
+  const session_path = session_ref.success ? `${session_model_path}/${session_ref.data}` : null;
   if (action === "status" && args.length === 2) {
     if (target === "model") return { kind: "model-status" as const };
+    if (session_ref.success) return { kind: "model-config" as const, path: `${session_model_status_path}/${session_ref.data}`, schema: session_model_status };
     const scope = parse_preference_target(target, config_status_path);
     if (scope) return { kind: "config" as const, ...scope };
     return;
@@ -120,10 +134,18 @@ function parse_config_options(args: string[]) {
   if (action === "import" && target === "--dry-run" && args.length === 2) {
     return { kind: "model-config" as const, path: model_import_path, schema: model_import_preview };
   }
-  if (action === "apply" && target === "model" && args[2] === "--dry-run" && args.length === 3) {
-    return { kind: "model-config" as const, path: model_apply_preview_path, schema: model_apply_preview, selection_from_stdin: true };
+  if (args[2] === "--dry-run" && args.length === 3) {
+    if (action === "disable" && target === "model") return { kind: "model-config" as const,
+      path: model_disable_preview_path, schema: model_disable_preview };
+    if (action === "apply" && target === "model") return { kind: "model-config" as const, path: model_apply_preview_path,
+      schema: model_apply_preview, selection_from_stdin: true };
+    if (session_path && (action === "apply" || action === "clear")) {
+      const options = { kind: "model-config" as const, path: `${session_path}/preview`, schema: session_model_preview };
+      return action === "apply" ? { ...options, selection_from_stdin: true } : { ...options, body: JSON.stringify({ selection: null }) };
+    }
   }
-  if (action !== "import" && ((action !== "disable" && action !== "apply") || target !== "model")) return;
+  if (action !== "import" && !(target === "model" && (action === "disable" || action === "apply"))
+      && !(session_path && (action === "apply" || action === "clear"))) return;
   const { values } = parseArgs({ args: args.slice(action === "import" ? 1 : 2), options: {
     "request-id": { type: "string", multiple: true },
     "expected-version": { type: "string", multiple: true },
@@ -133,11 +155,15 @@ function parse_config_options(args: string[]) {
   if (Object.values(values).some(entries => entries.length !== 1)) return;
   const id = request_id.safeParse(values["request-id"]?.[0]);
   const version = revision_arg.safeParse(values["expected-version"]?.[0]);
-  if (!id.success || !version.success || (action === "disable" && values["preview-id"])) return;
-  const change = { expected_version: version.data, confirmed: values.confirm?.[0] };
-  const parsed = action === "disable" ? model_disable_change.safeParse(change)
-    : model_import_change.safeParse({ ...change, preview_id: values["preview-id"]?.[0] });
+  if (!id.success || !version.success) return;
+  const change = { expected_version: version.data, confirmed: values.confirm?.[0], preview_id: values["preview-id"]?.[0] };
+  const parsed = action === "disable" ? model_disable_change.safeParse(change) : model_import_change.safeParse(change);
   if (!parsed.success) return;
+  if (session_path) {
+    const options = { kind: "model-config" as const, path: session_path, schema: session_model_receipt, id: id.data };
+    return action === "apply" ? { ...options, selection_from_stdin: true, change: parsed.data }
+      : { ...options, body: JSON.stringify({ ...parsed.data, selection: null }) };
+  }
   const schema = model_config_receipt.extend({ action: z.literal(action) });
   if (action === "apply") return { kind: "model-config" as const, path: model_apply_path,
     selection_from_stdin: true, change: parsed.data, schema, id: id.data };
@@ -299,8 +325,7 @@ export async function run_api_command(command: ApiCommand, args: string[], write
     } else if ("body" in options) body = options.body;
   } else if (options.kind === "preferences") {
     url.pathname = options.path;
-    body = options.mutation?.body;
-    if (options.mutation) headers.set("Idempotency-Key", options.mutation.id);
+    body = options.body;
   } else if (options.kind !== "health") {
     url.searchParams.set("scope", options.scope);
     if (options.telegram_user) url.searchParams.set("telegram_user_id", options.telegram_user);
@@ -361,8 +386,9 @@ export async function run_api_command(command: ApiCommand, args: string[], write
       : options.kind === "model-config" ? options.schema.extend({ schema_version: z.literal(1) })
       : options.kind === "preferences" || options.kind === "config" ? z.discriminatedUnion("kind", [
         preference_receipt.extend({ schema_version: z.literal(1) }), preference_state.extend({ schema_version: z.literal(1) }),
+        preference_preview.extend({ schema_version: z.literal(1) }),
         config_status.extend({ schema_version: z.literal(1) }),
-      ]).refine(({ kind, scope }) => kind === (options.kind === "config" ? "config_status" : options.mutation ? "applied" : "preferences")
+      ]).refine(({ kind, scope }) => kind === (options.kind === "config" ? "config_status" : options.preview ? "preference_preview" : options.body ? "applied" : "preferences")
         && scope.kind === options.scope.kind
         && (options.scope.kind === "global" || (scope.kind === "session" && scope.session_ref === options.scope.session_ref)))
       : options.kind === "health" ? health : options.kind === "health-pin" ? applied_pin

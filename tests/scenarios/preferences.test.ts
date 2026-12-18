@@ -82,10 +82,13 @@ test("the real CLI resolves defaults, overrides and inheritance and recovers a w
     active_run: { state: "no_active_run" }, resolution: { state: "ready_for_new_run", effective_version: initial_status.desired_version,
       failure_reason: null, explicit: initial.explicit, effective: initial.effective } });
   assert.deepEqual(initial, { schema_version: 1, kind: "preferences", scope: { kind: "session", session_ref }, version: 0, global_version: 0,
-    explicit: { language: null, timezone: null, ordinary_reminders: null }, effective: {
+    explicit: { language: null, timezone: null, ordinary_reminders: null, default_connection: null, timeout_ms: null, max_tokens: null }, effective: {
       language: { source: "default", value: "auto", source_version: 0 },
       timezone: { source: "default", value: "Asia/Shanghai", source_version: 0 },
       ordinary_reminders: { source: "default", value: true, source_version: 0 },
+      default_connection: { source: "default", value: null, source_version: 0 },
+      timeout_ms: { source: "default", value: null, source_version: 0 },
+      max_tokens: { source: "default", value: null, source_version: 0 },
     } });
   const set = ["global", "set", "language", "fr-FR", "--expected-version", "0", "--request-id", "global-language", "--confirm"];
   await cli(set.slice(0, -1), 2, "INVALID_ARGUMENTS");

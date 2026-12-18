@@ -5,6 +5,7 @@ import { create_messages_client } from "../adapters/llm/messages.js";
 import { model_selection, type ModelSelection, type RunModelBinding } from "../contracts/model-config.js";
 import { is_database_busy } from "../store/db-protocol.js";
 import { get_pending_model_config, record_model_config_result_if_current } from "../store/model-config.js";
+import { list_pending_session_models, record_session_model_result_if_current } from "../store/session-model-config.js";
 import type { RoleConfig } from "./config.js";
 
 type AgentConfig = Extract<RoleConfig, { kind: "agent" }>;
@@ -20,10 +21,7 @@ export function has_model_credential(config: AgentConfig, selection: ModelSelect
   }
 }
 
-export function apply_model_candidate_if_pending(db: DatabaseSync, config: AgentConfig): void {
-  const pending = get_pending_model_config(db);
-  if (!pending) return;
-  const { version, selection } = pending;
+function validate_model_candidate(config: AgentConfig, selection: ModelSelection, record: (result: "applied" | "failed") => void): void {
   const directory = config.HRAFN_AGENT_SECRET_DIR;
   if (directory) {
     let validated = false;
@@ -33,14 +31,23 @@ export function apply_model_candidate_if_pending(db: DatabaseSync, config: Agent
         validated = true;
         // Revocation and dispatch use the same credential lock. This write
         // compares the desired version again while the credential is authorized.
-        record_model_config_result_if_current(db, version, metadata.base_url === selection.base_url ? "applied" : "failed");
+        record(metadata.base_url === selection.base_url ? "applied" : "failed");
       });
       return;
     } catch (error) {
       if (validated || is_database_busy(error)) throw error;
     }
   }
-  record_model_config_result_if_current(db, version, "failed");
+  record("failed");
+}
+
+export function apply_model_candidates_if_pending(db: DatabaseSync, config: AgentConfig): void {
+  const global = get_pending_model_config(db);
+  if (global) validate_model_candidate(config, global.selection, result => record_model_config_result_if_current(db, global.version, result));
+  for (const candidate of list_pending_session_models(db)) {
+    validate_model_candidate(config, candidate.selection,
+      result => record_session_model_result_if_current(db, candidate.session_ref, candidate.version, result));
+  }
 }
 
 export function get_startup_model(config: AgentConfig) {
@@ -52,9 +59,10 @@ export function get_startup_model(config: AgentConfig) {
     return { kind: "reference", selection } as const;
   }
   if (model && config.ANTHROPIC_API_KEY) {
-    // Legacy mode remains local to Agent. Only a destination fingerprint is pinned.
+    // Legacy mode remains local to Agent. Pin the destination fingerprint and call parameters.
     const base = config.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com";
-    return { kind: "legacy", fingerprint: createHash("sha256").update(base).digest("hex") } as const;
+    return { kind: "legacy", fingerprint: createHash("sha256").update(base).digest("hex"), model,
+      parameters: { timeout_ms: config.LLM_TIMEOUT_MS ?? default_timeout_ms, max_tokens: config.ANTHROPIC_MAX_TOKENS ?? null } } as const;
   }
   return { kind: "unavailable" } as const;
 }
@@ -68,8 +76,10 @@ export function create_run_model(config: AgentConfig, startup: StartupModel, bin
       send: config.HRAFN_AGENT_SECRET_DIR ? create_messages_client(config, selection) : undefined, legacy: false };
   }
   if (binding.kind === "legacy" && startup.kind === "legacy" && startup.fingerprint === binding.fingerprint && config.LLM_MODEL) {
-    return { model: config.LLM_MODEL, max_tokens: config.ANTHROPIC_MAX_TOKENS, timeout_ms: config.LLM_TIMEOUT_MS ?? default_timeout_ms,
-      send: create_messages_client(config), legacy: true };
+    const timeout_ms = binding.parameters?.timeout_ms ?? config.LLM_TIMEOUT_MS ?? default_timeout_ms;
+    const max_tokens = binding.parameters ? binding.parameters.max_tokens ?? undefined : config.ANTHROPIC_MAX_TOKENS;
+    return { model: binding.model ?? config.LLM_MODEL, max_tokens, timeout_ms,
+      send: create_messages_client(config, undefined, timeout_ms), legacy: true };
   }
   return { model: "unavailable", max_tokens: undefined, timeout_ms: default_timeout_ms, send: undefined, legacy: false };
 }

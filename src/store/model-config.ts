@@ -3,7 +3,7 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
 import { request_id } from "../adapters/http/protocol.js";
 import { model_apply_change, model_disable_change, model_import_change, model_selection, run_model_binding,
-  startup_model_binding, type ModelSelection, type RunModelBinding } from "../contracts/model-config.js";
+  type ModelSelection, type RunModelBinding } from "../contracts/model-config.js";
 import { define_operation } from "./db-operation.js";
 
 const unavailable = { kind: "unavailable" } as const;
@@ -51,11 +51,11 @@ export function get_effective_model_config(db: DatabaseSync) {
 }
 
 export function bind_run_model(db: DatabaseSync, run_ref: string, has_started: boolean,
-  startup: z.infer<typeof startup_model_binding>, config: ReturnType<typeof get_effective_model_config>): RunModelBinding {
+  candidate: () => RunModelBinding): RunModelBinding {
   const prior = db.prepare("SELECT binding_json FROM run_model_bindings WHERE run_id=?").get(run_ref);
   if (prior) return run_model_binding.parse(JSON.parse(String(prior.binding_json)));
   // A Run that already started needs its original destination snapshot.
-  const binding = has_started || config.kind === "disabled" ? unavailable : config.kind === "managed" ? config : startup;
+  const binding = has_started ? unavailable : candidate();
   db.prepare("INSERT INTO run_model_bindings (run_id, binding_json) VALUES (?,?)").run(run_ref, JSON.stringify(binding));
   return binding;
 }
@@ -79,11 +79,11 @@ const config_request = z.discriminatedUnion("action", [
 ]);
 type ConfigRequest = z.infer<typeof config_request>;
 
-function get_model_preview_id(db: DatabaseSync, source: "agent_startup_reference" | "managed_candidate", version: number,
-  selection: ModelSelection): string {
+function get_model_preview_id(db: DatabaseSync, source: "agent_startup_reference" | "managed_candidate" | "disable", version: number,
+  selection: ModelSelection | null): string {
   // Core creates a stable General scope for each database before serving management requests.
   const general_scope = z.string().parse(db.prepare("SELECT id FROM conversation_scopes WHERE kind='general'").get()?.id);
-  return createHash("sha256").update(JSON.stringify([source, db.location(), general_scope, version, model_selection.parse(selection)])).digest("hex");
+  return createHash("sha256").update(JSON.stringify([source, db.location(), general_scope, version, selection && model_selection.parse(selection)])).digest("hex");
 }
 
 function get_request_fingerprint({ action, change }: ConfigRequest) {
@@ -132,7 +132,16 @@ export function dispatch_run_model(db: DatabaseSync, legacy: boolean, handoff: (
   }
 }
 
+function get_model_disable_preview(db: DatabaseSync) {
+  const config = get_model_config(db);
+  const conflict = config.kind === "disabled" ? "MODEL_DISABLED" : config.kind === "startup" ? "MODEL_NOT_MANAGED" : null;
+  return { expected_version: config.version, preview_id: conflict ? null : get_model_preview_id(db, "disable", config.version, null),
+    selection: config.kind === "managed" ? config.selection : null, effective_selection: get_effective_model_config(db).selection,
+    conflict } as const;
+}
+
 export const model_config_operations = {
+  get_model_disable_preview: define_operation("read", z.undefined(), get_model_disable_preview),
   get_model_config: define_operation("read", z.undefined(), db => ({ ...get_model_config(db), effective: get_effective_model_config(db) })),
   get_legacy_model_config: define_operation("read", z.undefined(), get_legacy_model_config),
   get_model_import_preview_id: define_operation("read", model_selection,
@@ -155,6 +164,9 @@ export const model_config_operations = {
         if (!selection || get_model_preview_id(db, source, change.expected_version, selection) !== request.change.preview_id) {
           return { kind: "preview_conflict" } as const;
         }
+      }
+      if (action === "disable" && request.change.preview_id && get_model_disable_preview(db).preview_id !== request.change.preview_id) {
+        return { kind: "preview_conflict" } as const;
       }
       const version = change.expected_version + 1;
       db.prepare(`INSERT INTO model_config_updates

@@ -63,6 +63,10 @@ C1 至 C5 均纳入本轮开发。先交付 CLI，后续 GUI 复用同一套后�
 - [ ] `hrafn config status` 分开显示期望版本、生效版本、负责角色及失败原因。各角色只重建变化的连接。候选验证失败保留仍获授权的旧版本。停用或撤权先阻断新的使用，禁止回滚恢复权限。进程中断后按持久记录核对，外部结果未知时不重发。
 - [ ] 用 CLI 和直接 API 请求核对同一份状态。重复提交同一请求只生效一次，过期版本返回冲突。模拟角色离线、候选失败与重启，验证未生效的修改可见，原服务仍可用，输出无密钥。
 
+C1 的 CLI 和 API 用法见[配置管理](../src/cli/README.md#manage-preferences)。C2 的连接选择器读取 `effective.default_connection`，已有 AccountBinding 和授权继续由原接口核验。C4 将供应商目录中的目标解析为 Messages `model_selection`，沿用全局和 Session 的预览、确认、Agent 校验与 Run 固定配置。C5 的普通提醒沿用 `ordinary_reminders` 偏好。`config import --dry-run` 预览 Messages 启动配置，交易所连接与 Telegram 路由由对应资源迁移。
+
+本机回环基线以 `fb4fbc9` 为对照。各预热 4 次后顺序采样 20 次，Session 偏好 CLI 的端到端 p95 为 511 → 328 ms，HTTP 消息进入至 AgentRun 终止的 p95 为 179 → 148 ms。两轮使用相同的合成 Messages 服务和独立 SQLite 库。
+
 #### C2 多连接和多主钱包，普通 Session 只用一个账户
 
 - [ ] 按交易所、网络和主钱包管理独立连接。首版实现 Hyperliquid，其他交易所沿用同一接口扩展。可添加、列出、同步、停用多个主钱包的连接。按连接隔离同步结果、错误和凭据引用。使用两个钱包的同名子账户验证身份不混淆，停用其中一个后另一个仍能刷新。

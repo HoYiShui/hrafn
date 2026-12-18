@@ -13,7 +13,7 @@ import { get_database_info, initialize_connection, run_transaction } from "../..
 import { describe_failure } from "../../src/store/db-protocol.js";
 import { DatabaseError, open_database } from "../../src/store/db.js";
 import { dispatch_run_model, record_model_config_result_if_current } from "../../src/store/model-config.js";
-import { build_pre_reminder_schema_for_tests } from "./preference-schema-fixture.js";
+import { build_pre_reminder_schema_for_tests, build_pre_session_config_schema_for_tests } from "./preference-schema-fixture.js";
 import { open_fixture_database_for_tests } from "./worker-fixture.js";
 
 const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
@@ -131,7 +131,7 @@ test("independent processes converge on one initialized file and enforce connect
     assert.deepEqual(await proc.exit, [0, null]);
   }
   using db = new DatabaseSync(path);
-  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 37);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 38);
 });
 
 for (const preceding_release of ["model config", "preferences", "market sampling"]) {
@@ -221,6 +221,31 @@ test("upgrades #66 import and disable receipts as already applied", async () => 
     } finally {
       await db.close();
     }
+  }
+});
+
+test("opens the integrated reminder and model catalog with its original receipts", async () => {
+  const path = join(create_directory_for_tests(), "integrated.sqlite");
+  {
+    using sql = new DatabaseSync(path);
+    sql.exec(build_pre_session_config_schema_for_tests(schema));
+    const catalog = sql.prepare("SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name").all();
+    assert.equal(fingerprint(catalog), "5b5c065caff7a30f16ec2229d4ff39c54e3dee90e9572bb613b3941c9d5530b5");
+    sql.exec(`INSERT INTO preferences (scope_key, version, ordinary_reminders) VALUES ('global', 1, 0);
+      INSERT INTO preference_requests VALUES ('mute', '${"a".repeat(64)}', 1);
+      INSERT INTO preference_changes (scope_key, version, expected_version, request_id, action, key, ordinary_reminders, changed_at)
+        VALUES ('global', 1, 0, 'mute', 'set', 'ordinary_reminders', 0, 1);`);
+    sql.prepare(legacy_model_write).run(1, 0, import_request.request_id, fingerprint(["import", 0, preview_id]), "import", JSON.stringify(selection), 1);
+  }
+  const db = await open_database(path);
+  try {
+    using sql = new DatabaseSync(path);
+    assert.equal(sql.prepare("SELECT request_id FROM preference_changes WHERE scope_key='global' AND version=1").get()?.request_id, "mute");
+    assert.equal(sql.prepare("SELECT ordinary_reminders FROM preferences WHERE scope_key='global'").get()?.ordinary_reminders, 0);
+    assert.deepEqual(await db.execute("get_model_config_confirmation", import_request),
+      { kind: "model_config_applied", action: "import", version: 1 });
+  } finally {
+    await db.close();
   }
 });
 

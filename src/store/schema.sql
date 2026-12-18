@@ -69,7 +69,7 @@ CREATE TABLE preferences (
     session_id TEXT REFERENCES trading_sessions(id),
     version INTEGER NOT NULL CHECK (version BETWEEN 1 AND 9007199254740991),
     language TEXT CHECK (length(language) BETWEEN 1 AND 64),
-    timezone TEXT CHECK (length(timezone) BETWEEN 1 AND 64), ordinary_reminders INTEGER CHECK (ordinary_reminders IN (0,1)),
+    timezone TEXT CHECK (length(timezone) BETWEEN 1 AND 64), ordinary_reminders INTEGER CHECK (ordinary_reminders IN (0,1)), default_connection TEXT CHECK (length(default_connection) BETWEEN 1 AND 128), timeout_ms INTEGER CHECK (timeout_ms BETWEEN 1 AND 300000), max_tokens INTEGER CHECK (max_tokens BETWEEN 1 AND 9007199254740991),
     CHECK ((scope_key='global' AND session_id IS NULL) OR
            (scope_key<>'global' AND session_id IS NOT NULL AND scope_key=session_id))
 ) STRICT;
@@ -91,14 +91,19 @@ CREATE TABLE preference_changes (
     expected_version INTEGER NOT NULL CHECK (expected_version=version-1),
     request_id TEXT NOT NULL UNIQUE REFERENCES preference_requests(request_id),
     action TEXT NOT NULL CHECK (action IN ('set','clear')),
-    key TEXT NOT NULL CHECK (key IN ('language','timezone','ordinary_reminders')),
-    previous_value TEXT CHECK (length(previous_value) BETWEEN 1 AND 64),
+    key TEXT NOT NULL CHECK (key IN ('language','timezone','ordinary_reminders','default_connection','timeout_ms','max_tokens')),
+    previous_value TEXT CHECK (length(previous_value) BETWEEN 1 AND 128),
     language TEXT CHECK (length(language) BETWEEN 1 AND 64),
     timezone TEXT CHECK (length(timezone) BETWEEN 1 AND 64),
     ordinary_reminders INTEGER CHECK (ordinary_reminders IN (0,1)),
+    default_connection TEXT CHECK (length(default_connection) BETWEEN 1 AND 128),
+    timeout_ms INTEGER CHECK (timeout_ms BETWEEN 1 AND 300000),
+    max_tokens INTEGER CHECK (max_tokens BETWEEN 1 AND 9007199254740991),
     changed_at INTEGER NOT NULL CHECK (changed_at BETWEEN 0 AND 9007199254740991),
     PRIMARY KEY (scope_key,version),
-    CHECK ((action='set')=(CASE key WHEN 'language' THEN language WHEN 'timezone' THEN timezone ELSE ordinary_reminders END IS NOT NULL)),
+    CHECK ((action='set')=(CASE key WHEN 'language' THEN language WHEN 'timezone' THEN timezone
+        WHEN 'ordinary_reminders' THEN ordinary_reminders WHEN 'default_connection' THEN default_connection
+        WHEN 'timeout_ms' THEN timeout_ms ELSE max_tokens END IS NOT NULL)),
     CHECK (key<>'ordinary_reminders' OR previous_value IN ('true','false')),
     CHECK (expected_version>0 OR previous_value IS NULL)
 ) STRICT;
@@ -106,7 +111,8 @@ CREATE TRIGGER preference_changes_match_write BEFORE INSERT ON preference_change
   SELECT RAISE(ABORT,'preference change does not match write')
   WHERE NOT EXISTS (SELECT 1 FROM preferences p JOIN preference_requests r ON r.request_id=NEW.request_id
     WHERE p.scope_key=NEW.scope_key AND p.version=NEW.version AND r.version=NEW.version
-      AND p.language IS NEW.language AND p.timezone IS NEW.timezone AND p.ordinary_reminders IS NEW.ordinary_reminders);
+      AND p.language IS NEW.language AND p.timezone IS NEW.timezone AND p.ordinary_reminders IS NEW.ordinary_reminders
+      AND p.default_connection IS NEW.default_connection AND p.timeout_ms IS NEW.timeout_ms AND p.max_tokens IS NEW.max_tokens);
 END;
 CREATE TRIGGER preference_changes_no_update BEFORE UPDATE ON preference_changes BEGIN SELECT RAISE(ABORT,'immutable preference change'); END;
 CREATE TRIGGER preference_changes_no_delete BEFORE DELETE ON preference_changes BEGIN SELECT RAISE(ABORT,'preserve preference change'); END;
@@ -1354,6 +1360,32 @@ BEGIN
     INSERT INTO model_config_changes (version, expected_version, request_id, fingerprint, action, selection_json, changed_at)
     VALUES (1, 0, NEW.request_id, NEW.fingerprint, NEW.action, NEW.selection_json, NEW.changed_at);
 END;
+
+CREATE TABLE session_model_config_changes (
+    session_id TEXT NOT NULL REFERENCES trading_sessions(id),
+    version INTEGER NOT NULL CHECK (version BETWEEN 1 AND 9007199254740991),
+    expected_version INTEGER NOT NULL CHECK (expected_version=version-1),
+    request_id TEXT NOT NULL UNIQUE CHECK (length(request_id) BETWEEN 1 AND 128),
+    fingerprint TEXT NOT NULL CHECK (length(fingerprint)=64),
+    selection_json TEXT,
+    changed_at INTEGER NOT NULL CHECK (changed_at>=0),
+    apply_state TEXT NOT NULL CHECK (apply_state IN ('pending','applied','failed')),
+    PRIMARY KEY (session_id,version),
+    CHECK ((selection_json IS NULL AND apply_state='applied') OR
+           (selection_json IS NOT NULL AND json_valid(selection_json)))
+) STRICT;
+CREATE TRIGGER session_model_config_changes_insert_in_order BEFORE INSERT ON session_model_config_changes
+WHEN NEW.expected_version != coalesce((SELECT max(version) FROM session_model_config_changes WHERE session_id=NEW.session_id),0)
+BEGIN SELECT RAISE(ABORT,'outdated session model change'); END;
+CREATE TRIGGER session_model_config_changes_update_pending BEFORE UPDATE ON session_model_config_changes
+WHEN NEW.session_id IS NOT OLD.session_id OR NEW.version IS NOT OLD.version OR NEW.expected_version IS NOT OLD.expected_version
+  OR NEW.request_id IS NOT OLD.request_id OR NEW.fingerprint IS NOT OLD.fingerprint
+  OR NEW.selection_json IS NOT OLD.selection_json OR NEW.changed_at IS NOT OLD.changed_at
+  OR OLD.apply_state!='pending' OR NEW.apply_state NOT IN ('applied','failed')
+  OR OLD.version!=(SELECT max(version) FROM session_model_config_changes WHERE session_id=OLD.session_id)
+BEGIN SELECT RAISE(ABORT,'immutable or outdated session model change'); END;
+CREATE TRIGGER session_model_config_changes_no_delete BEFORE DELETE ON session_model_config_changes
+BEGIN SELECT RAISE(ABORT,'preserve session model change'); END;
 
 CREATE TABLE run_model_bindings (
     run_id TEXT PRIMARY KEY REFERENCES agent_runs(id),

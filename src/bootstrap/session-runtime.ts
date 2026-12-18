@@ -239,6 +239,8 @@ export async function start_session_runtime(database: string, sources: FactSourc
   return {
     get_preferences: (scope: PreferenceScope, signal: AbortSignal) => db.execute("get_preferences", scope, signal),
     get_config_status: (scope: PreferenceScope, signal: AbortSignal) => db.execute("get_config_status", scope, signal),
+    get_preference_preview: (input: z.input<SessionOperations["get_preference_preview"]["input"]>, signal: AbortSignal) =>
+      db.execute("get_preference_preview", input, signal),
     update_preference: (input: z.input<SessionOperations["update_preference"]["input"]>, signal: AbortSignal) =>
       db.execute("update_preference", input, signal),
     get_session_access: (args: z.input<typeof session_operations.get_session_access.input>, signal: AbortSignal) =>

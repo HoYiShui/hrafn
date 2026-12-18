@@ -49,8 +49,8 @@ function reject_credential_echo(response_json: string, key: string): void {
 
 export type ModelDispatch = (handoff: () => Promise<Response>) => Promise<Response> | undefined;
 
-export function create_messages_client(config: AgentConfig, selection?: ModelSelection) {
-  const timeout = selection?.timeout_ms ?? config.LLM_TIMEOUT_MS ?? 30000;
+export function create_messages_client(config: AgentConfig, selection?: ModelSelection,
+  timeout = selection?.timeout_ms ?? config.LLM_TIMEOUT_MS ?? 30000) {
   const credential = get_messages_credential(config, selection);
   const auth = credential
     ? { apiKey: null, authToken: null, baseURL: credential.base_url, defaultHeaders: { "x-api-key": null } }

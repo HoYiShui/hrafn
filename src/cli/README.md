@@ -142,7 +142,34 @@ hrafn config status model
 
 The equivalent management calls are `POST /v1/config/model/apply/preview` with `{ "selection": ... }` and `POST /v1/config/model/apply` with the same `selection`, `confirmed: true`, `expected_version`, and `preview_id`. The confirmation requires `Idempotency-Key`. The `model_config_applied` receipt acknowledges the durable change. Status reports `desired_version`, `effective_version`, `apply_state`, and `apply_failure_reason`. While Agent is offline, `failure_reason` is `AGENT_UNAVAILABLE` and `effective_version` shows the last applied managed version, if any. An online Agent reports a null effective version when the effective credential is unavailable.
 
-Preview and confirmation make no supplier requests. Agent applies the latest confirmed candidate after checking the credential and destination locally. A failed candidate leaves the last authorized configuration available. Submit a new preview and confirmation to try a corrected candidate. Disable takes effect at commit, including when Agent is offline.
+Preview and confirmation make no supplier requests. Agent applies the latest confirmed candidate after checking the credential and destination locally. A failed candidate leaves the last authorized configuration available. Submit a new preview and confirmation to try a corrected candidate. `config disable model --dry-run` previews the stop across all scopes. Its API is `GET /v1/config/model/disable/preview`. Use its `preview_id` in the disable confirmation. Disable takes effect at commit, including when Agent is offline.
+
+## Preview call parameters or a connection preselection
+
+```sh
+hrafn preferences "session:$sid" set max_tokens 800 --dry-run
+hrafn preferences "session:$sid" set max_tokens 800 --confirm --expected-version "$version" --preview-id "$preview_id" --request-id tokens-1
+hrafn preferences "session:$sid" clear max_tokens --dry-run
+hrafn preferences global set default_connection example-connection --dry-run
+```
+
+For API previews, POST the `action`, `key` and, for `set`, the `value` to `/v1/preferences/global/preview` or `/v1/preferences/session/<session_ref>/preview`. Confirm against the original preferences route with the returned `expected_version` and `preview_id`, the same edit, `confirmed: true`, and `Idempotency-Key`. `default_connection`, `timeout_ms` and `max_tokens` require a preview. The original confirmation syntax for language, timezone and reminders remains supported.
+
+`timeout_ms` and `max_tokens` resolve independently. A Session value overrides the global value for that field. A null effective preference uses the selected Messages model's configured default. A Run records the resolved parameters with its model selection at claim time. `default_connection` is the connection reference to preselect in a future connection picker. The existing AccountBinding and approval flow continues to authorize Account access independently.
+
+## Select a Messages model for one Session
+
+```sh
+printf '%s\n' "$selection" | hrafn config apply "model:session:$sid" --dry-run
+printf '%s\n' "$selection" | hrafn config apply "model:session:$sid" --confirm --expected-version "$version" --preview-id "$preview_id" --request-id session-model-1
+hrafn config status "model:session:$sid"
+hrafn config clear "model:session:$sid" --dry-run
+hrafn config clear "model:session:$sid" --confirm --expected-version "$version" --preview-id "$preview_id" --request-id session-model-2
+```
+
+Use the version and ID from each command's own preview. The API uses `POST /v1/config/model/session/<session_ref>/preview` with `{ "selection": ... }`, and `POST /v1/config/model/session/<session_ref>` with the same selection and the usual confirmation fields and request ID. A null selection clears the override and resumes inheritance for new Runs. The preview identifies the target and whether authorized Session conversation context can go there. When inheritance resolves to startup configuration before import, the preview identifies the startup source. `GET /v1/config/status/model/session/<session_ref>` reports the Session's desired and applied versions, explicit selection, effective source and source version, resolved parameters, and current Agent availability. A revoked explicit selection remains visible with state `unavailable` until it is replaced or cleared.
+
+C2 can consume `effective.default_connection`. C4 can resolve a provider and model from its own directory to the Messages selection accepted here. C5 can consume `effective.ordinary_reminders` through the existing delivery path. `config import --dry-run` covers the current Messages startup source. Exchange connections and Telegram routing keep their resource-specific import work in C2 and C5.
 
 ## Read Session facts
 
