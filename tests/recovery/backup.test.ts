@@ -14,8 +14,8 @@ import { run_recovery } from "../../ops/sqlite-recovery.js";
 import { ingress_operations, type InboundReceipt, type IngressAuthorization } from "../../src/runtime/ingress.js";
 import { initialize_connection } from "../../src/store/db-connection.js";
 import { record_proposal_decision, seal_proposal_view } from "../../src/trading/proposal-views.js";
-import { build_pre_reminder_schema_for_tests, build_pre_session_config_schema_for_tests,
-  build_pre_telegram_config_schema_for_tests } from "../db/preference-schema-fixture.js";
+import { build_pre_provider_schema_for_tests, build_pre_reminder_schema_for_tests,
+  build_pre_session_config_schema_for_tests, build_pre_telegram_config_schema_for_tests } from "../db/preference-schema-fixture.js";
 
 const cli = fileURLToPath(new URL("../../ops/sqlite-recovery.ts", import.meta.url));
 const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
@@ -478,7 +478,8 @@ test("C2 backup, restore and startup upgrade preserve exchange connections and t
   let original_catalog;
   let original_rows;
   {
-    using db = open_source_for_tests(paths.source, build_pre_telegram_config_schema_for_tests(schema));
+    const c2_schema = build_pre_telegram_config_schema_for_tests(build_pre_provider_schema_for_tests(schema));
+    using db = open_source_for_tests(paths.source, c2_schema);
     original_catalog = db.prepare(catalog_query).all();
     // Catalog fingerprint from 40fdcc7:src/store/schema.sql.
     assert.equal(createHash("sha256").update(JSON.stringify(original_catalog)).digest("hex"),
