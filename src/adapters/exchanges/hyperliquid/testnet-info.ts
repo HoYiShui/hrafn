@@ -3,7 +3,7 @@ import { LosslessNumber, stringify } from "lossless-json";
 import { z } from "zod";
 import { asset_meta } from "./actions.js";
 import { canonical_decimal, nonnegative_decimal, parse_native_json, positive_decimal, wire_time } from "./native.js";
-import type { ObservationEnvelope, TestnetFillRange } from "./observations.js";
+import { observation_envelope, type ObservationEnvelope, type TestnetFillRange } from "./observations.js";
 import { address, type AccountScope, type OrderLookup } from "./scope.js";
 
 export const testnet_origin = "https://api.hyperliquid-testnet.xyz";
@@ -60,6 +60,8 @@ export const testnet_snapshot = z.object({ scope: z.object({ account_id: z.uuid(
   open_orders: z.int().nonnegative(), signer_address: address, signer_valid_until: z.int().positive(),
   // Optional for historical snapshots and risk-reducing actions. An increase must validate it below.
   collateral: z.json().optional(),
+  reduction_fills: z.object({ orders_observed_at: z.int().nonnegative(), through: z.int().nonnegative(),
+    page: observation_envelope }).optional(),
 });
 
 // The decimal contract allows 64 integer and 64 fractional digits; keep subtraction exact.
@@ -184,6 +186,13 @@ export async function read_testnet_snapshot(scope: AccountScope, coin: string, s
       }
       facts.collateral = z.json().parse(evidence);
       facts.available = get_testnet_collateral_capacity(facts, Date.now()).available;
+    }
+    if (position_effect === "reduce" && open.length === 0) {
+      const through = Date.now();
+      if (state.time > through || state.time <= through - testnet_freshness_ms) throw new Error("Testnet reduction position is stale");
+      // Include the account snapshot millisecond. Same-time fills cannot be ordered against that snapshot.
+      const page = await read_testnet_fills(scope, coin, { start_ms: state.time, end_ms: through }, bounded);
+      facts.reduction_fills = { orders_observed_at: orders.observed_at, through, page: observation_envelope.parse(page) };
     }
     return facts;
   } finally {

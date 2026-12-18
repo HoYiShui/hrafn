@@ -525,7 +525,7 @@ test("A silent market Watch preserves Testnet notifications to the original Topi
   assert.deepEqual(deliveries.slice().sort(), history().slice(1).map(notice => notice.text).sort());
   assert.ok(deliveries.some(text => /已核实一笔成交。数量 0\.125/u.test(text)));
   assert.ok(deliveries.some(text => /保证金原因取消。最终累计成交量未知/u.test(text)));
-  assert.ok(deliveries.some(text => /已确认拒绝止损子单。保护覆盖量未知/u.test(text)));
+  assert.ok(deliveries.some(text => /已确认拒绝止损子单。该腿有效保护量为 0/u.test(text)));
   await stop();
 
   const delivered = history();

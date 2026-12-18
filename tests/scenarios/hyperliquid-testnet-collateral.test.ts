@@ -22,7 +22,7 @@ function create_reader_for_tests(t: TestContext, overrides: Record<string, unkno
     metaAndAssetCtxs: [{ collateralToken: 0, universe: [{ name: "BTC", szDecimals: 4 }] }, [{ markPx: "50" }]],
     clearinghouseState: { time: now, withdrawable: "0", assetPositions: [] },
     l2Book: { time: now, coin: "BTC", levels: [[{ px: "50", sz: "1" }], [{ px: "51", sz: "1" }]] },
-    openOrders: [], extraAgents: [{ address: signer, validUntil: now + 60_000 }],
+    openOrders: [], extraAgents: [{ address: signer, validUntil: now + 60_000 }], userFillsByTime: [],
     spotClearinghouseState: spot_for_tests(), activeAssetData: active_for_tests(), ...overrides,
   };
   let origin = testnet_origin;
@@ -146,7 +146,9 @@ for (const effect of ["reduce", "cancel"] as const) test(`Testnet ${effect} igno
   });
   const facts = await read_testnet_snapshot(scope, "BTC", signer, new AbortController().signal, effect);
   assert.equal(facts.collateral, undefined);
-  assert.equal(f.queries.length, 5);
+  assert.equal(f.queries.length, effect === "reduce" ? 6 : 5);
+  assert.deepEqual(f.queries.filter(query => query.type === "userFillsByTime"), effect === "reduce"
+    ? [{ type: "userFillsByTime", user, startTime: now, endTime: now, aggregateByTime: false }] : []);
 });
 
 test("Testnet registration revalidates raw collateral metadata", async t => {
@@ -226,7 +228,8 @@ for (const effect of ["reduce", "cancel"] as const) test(`Testnet ${effect} skip
   const facts = await read_testnet_snapshot(scope, "BTC", signer, new AbortController().signal, effect);
   assert.equal(facts.collateral, undefined);
   assert.equal(facts.available, "0");
-  assert.equal(f.queries.length, 5);
+  assert.equal(f.queries.length, effect === "reduce" ? 6 : 5);
+  assert.equal(f.queries.filter(query => query.type === "userFillsByTime").length, effect === "reduce" ? 1 : 0);
 });
 
 test("Testnet unified collateral supports only a verified default DEX BTC", async t => {

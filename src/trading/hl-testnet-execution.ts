@@ -5,7 +5,7 @@ import { z } from "zod";
 import { prepare_cancel_action, prepare_place_action, type ExecutionAccount, type PreparedAction } from "../adapters/exchanges/hyperliquid/actions.js";
 import { nonnegative_decimal, positive_decimal } from "../adapters/exchanges/hyperliquid/native.js";
 import { allocate_testnet_nonce_if_available } from "../adapters/exchanges/hyperliquid/nonce.js";
-import { native_order_status, observation_envelope, parse_exchange_observation } from "../adapters/exchanges/hyperliquid/observations.js";
+import { native_order_status, observation_envelope, parse_exchange_observation, parse_testnet_fill_page } from "../adapters/exchanges/hyperliquid/observations.js";
 import { encode_signing_input } from "../adapters/exchanges/hyperliquid/signing.js";
 import { get_testnet_increase_capacity, testnet_freshness_ms, testnet_snapshot } from "../adapters/exchanges/hyperliquid/testnet-info.js";
 import { build_testnet_basis, testnet_grant, testnet_job, type TestnetGrant } from "../contracts/hl-testnet.js";
@@ -222,6 +222,23 @@ function can_spend_testnet_grant(db: DatabaseSync, grant: TestnetGrant, notional
   return used.lte(grant.max_total_usdc);
 }
 
+function has_current_testnet_reduction_fills(db: DatabaseSync, facts: z.output<typeof testnet_snapshot>, now: number) {
+  const evidence = facts.reduction_fills;
+  if (!evidence) return false;
+  const { through, orders_observed_at, page } = evidence;
+  if (orders_observed_at < facts.observed_at || through < Math.max(orders_observed_at, facts.account_at)
+    || page.observed_at_ms < through || page.observed_at_ms > now || page.market !== facts.asset.coin) return false;
+  try {
+    const { observation, saturated } = parse_testnet_fill_page(testnet_scope.parse(facts.scope), page,
+      { start_ms: facts.account_at, end_ms: through });
+    if (saturated || observation.fills.length !== 0) return false;
+  } catch { return false; }
+  // A fresh page can still lag an execution already verified by the independent reconciler.
+  return !db.prepare(`SELECT 1 FROM fills WHERE account_id=? AND exchange_namespace='perp'
+    AND exchange_fill_id GLOB ? AND executed_at>=? LIMIT 1`)
+    .get(facts.scope.account_id, `${facts.asset.coin}:*`, facts.account_at);
+}
+
 function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, cancel, notify_telegram }: z.output<typeof dispatch>) {
   const now = Date.now();
   const exchange_scope = testnet_scope.parse({ account_id: grant.account_ref, external_account_id: grant.account_address,
@@ -315,7 +332,7 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
     if (notional.gt(grant.max_order_usdc)) return;
     if (intent.position_effect === "increase"
       ? opposite || !capacity || notional.gt(capacity.available) || (capacity.max_quantity !== undefined && size.gt(capacity.max_quantity))
-      : !opposite || size.gt(position.abs())) return;
+      : !opposite || size.gt(position.abs()) || !has_current_testnet_reduction_fills(db, facts, now)) return;
     try {
       prepared = prepare_place_action({ account, asset, identity, order: { market: intent.market, side: intent.side,
         position_effect: intent.position_effect, quantity: intent.quantity.quantity, limit_price: intent.method.price,
@@ -340,7 +357,11 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
       ...(target.protection && { protection: target.protection, filled_quantity: target.filled_quantity }) } }) });
   const attempt_ref = randomUUID();
   const scope = { attempt_ref, account_ref: grant.account_ref, session_ref: approval.session_ref, binding_ref: intent.binding_ref };
-  const calculation_ref = record_testnet_evidence(db, scope, "calculation", "preflight", { facts, cancel, basis,
+  const { reduction_fills, ...snapshot } = facts;
+  const calculation_facts = intent.action === "place" && intent.position_effect === "reduce" && reduction_fills
+    ? { ...snapshot, reduction_fills: { orders_observed_at: reduction_fills.orders_observed_at, through: reduction_fills.through,
+      observed_at_ms: reduction_fills.page.observed_at_ms, market_fill_count: 0 } } : snapshot;
+  const calculation_ref = record_testnet_evidence(db, scope, "calculation", "preflight", { facts: calculation_facts, cancel, basis,
     view_ref: approval.view_ref, decision_ref: approval.decision_ref, action_json: wire.action_json }, now);
   db.prepare(`INSERT INTO order_attempts (id,item_id,account_id,session_id,binding_id,client_order_id,operation_key,
     request_json,calculation_record_id,status,schema_version,created_at,sent_at) VALUES (?,?,?,?,?,?,?,?,?,'running',1,?,?)`)
