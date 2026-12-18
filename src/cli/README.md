@@ -90,6 +90,46 @@ Run `hrafn config import --dry-run` with the management credential. Use the retu
 
 The management API uses `GET /v1/config/import` for preview, `POST /v1/config/import` for confirmation, `GET /v1/config/status/model` for status, and `POST /v1/config/model/disable` for disabling. Both writes require `Idempotency-Key` and JSON containing `confirmed: true` and `expected_version`. Import additionally requires `preview_id`. Retry a timed-out write with the original key and body. `PREVIEW_CONFLICT` calls for a fresh preview.
 
+`GET /v1/config/status/model` returns the #66 status shape by default, including for the #66 CLI. Send `X-Hrafn-Model-Status: candidate` to also receive `effective_selection`, `apply_state`, and `apply_failure_reason` from a Core that supports candidate status. Both shapes use `schema_version: 1`. During a pending or failed application, the #66 shape reports the desired and effective versions separately and its `selection` describes the effective model when known. An unknown effective version is `null`.
+
+The current CLI sends that header and prints the complete shape returned by Core. The #66 Core ignores the header and the current CLI prints its #66 status, including any `null` values.
+
+To verify all four CLI and Core combinations with local dependencies already installed, run this from the current checkout. The tests use loopback HTTP, temporary databases, and synthetic credentials.
+
+```sh
+(
+  set -eu
+  dependencies=$(realpath node_modules)
+  old_tree=$(mktemp -d)
+  trap 'rm -rf "$old_tree"' EXIT
+  git archive 4d4a944 | tar -x -C "$old_tree"
+  ln -s "$dependencies" "$old_tree/node_modules"
+  HRAFN_TEST_MODEL_STATUS_OLD_TREE="$old_tree" mise exec -- node --import tsx --test --test-concurrency=1 \
+    --test-name-pattern='model status|imports registered Agent startup configuration|applies only the current confirmed Messages candidate' \
+    tests/scenarios/model-status-compat.test.ts tests/scenarios/model-config-import.test.ts
+)
+```
+
+## Apply a candidate to the global Messages model
+
+Pipe the JSON selection directly to stdin. Replace the example model, address, and credential reference with your values. Set `max_tokens` to `null` for the default.
+
+```sh
+selection='{"protocol":"messages","model":"example-model","base_url":"http://127.0.0.1:8787/","credential_ref":"00000000-0000-4000-8000-000000000001","timeout_ms":30000,"max_tokens":null}'
+printf '%s\n' "$selection" | hrafn config apply model --dry-run
+```
+
+Set `version` and `preview_id` to the `expected_version` and `preview_id` returned by the dry run. Confirm with the same selection and a new request ID.
+
+```sh
+printf '%s\n' "$selection" | hrafn config apply model --confirm --expected-version "$version" --preview-id "$preview_id" --request-id apply-model-1
+hrafn config status model
+```
+
+The equivalent management calls are `POST /v1/config/model/apply/preview` with `{ "selection": ... }` and `POST /v1/config/model/apply` with the same `selection`, `confirmed: true`, `expected_version`, and `preview_id`. The confirmation requires `Idempotency-Key`. The `model_config_applied` receipt acknowledges the durable change. Status reports `desired_version`, `effective_version`, `apply_state`, and `apply_failure_reason`. While Agent is offline, `failure_reason` is `AGENT_UNAVAILABLE` and `effective_version` shows the last applied managed version, if any. An online Agent reports a null effective version when the effective credential is unavailable.
+
+Preview and confirmation make no supplier requests. Agent applies the latest confirmed candidate after checking the credential and destination locally. A failed candidate leaves the last authorized configuration available. Submit a new preview and confirmation to try a corrected candidate. Disable takes effect at commit, including when Agent is offline.
+
 ## Read Session facts
 
 Use `account-read <account_ref>` to see the current read authorization. To change it, supply `grant` or `revoke`, `--revision` with the reported revision, and `--confirm`. Use `facts <session_ref> --refresh` after confirming the separate account binding. [Account setup and replay commands](../../docs/READ_ONLY_FACTS.md)

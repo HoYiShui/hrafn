@@ -1282,6 +1282,7 @@ CREATE UNIQUE INDEX context_links_unique_watch ON context_links(source_record_id
 -- * Watch/Outbox scan their own indexed deadlines; no mirroring into jobs.
 -- * Use max(seq)+1 under BEGIN IMMEDIATE for Inbox; no Session heartbeat write.
 -- * Raw receipts are redacted context records, not another execution authority.
+-- #66 roles keep reading and writing this table on already-open connections.
 CREATE TABLE model_config_changes (
     version INTEGER PRIMARY KEY CHECK (version IN (1, 2)),
     expected_version INTEGER NOT NULL CHECK (expected_version = version - 1),
@@ -1295,6 +1296,62 @@ CREATE TABLE model_config_changes (
 ) STRICT;
 CREATE TRIGGER model_config_changes_no_update BEFORE UPDATE ON model_config_changes BEGIN SELECT RAISE(ABORT,'immutable model change'); END;
 CREATE TRIGGER model_config_changes_no_delete BEFORE DELETE ON model_config_changes BEGIN SELECT RAISE(ABORT,'preserve model change'); END;
+
+CREATE TABLE model_config_updates (
+    version INTEGER PRIMARY KEY CHECK (version >= 1),
+    expected_version INTEGER NOT NULL CHECK (expected_version = version - 1),
+    request_id TEXT NOT NULL UNIQUE CHECK (length(request_id) BETWEEN 1 AND 128),
+    fingerprint TEXT NOT NULL CHECK (length(fingerprint) = 64),
+    action TEXT NOT NULL,
+    selection_json TEXT,
+    changed_at INTEGER NOT NULL CHECK (changed_at >= 0),
+    apply_state TEXT NOT NULL CHECK (apply_state IN ('pending', 'applied', 'failed')),
+    CHECK ((version = 1 AND action = 'import' AND selection_json IS NOT NULL AND json_valid(selection_json))
+        OR (version > 1 AND action = 'apply' AND selection_json IS NOT NULL AND json_valid(selection_json))
+        OR (version > 1 AND action = 'disable' AND selection_json IS NULL AND apply_state = 'applied'))
+) STRICT;
+-- A #66 stop has receipt version 2. Its logical version follows all candidates,
+-- and is stable because the compatibility row prevents further writes.
+CREATE VIEW model_config_history AS
+    SELECT version, action, selection_json, apply_state, request_id, fingerprint, version AS receipt_version
+      FROM model_config_updates
+    UNION ALL
+    SELECT CASE WHEN c.action = 'disable' THEN max(c.version, coalesce((SELECT max(version) + 1 FROM model_config_updates), 2))
+                ELSE c.version END,
+           c.action, c.selection_json, 'applied', c.request_id, c.fingerprint, c.version
+      FROM model_config_changes c WHERE NOT EXISTS (SELECT 1 FROM model_config_updates u WHERE u.request_id = c.request_id);
+
+CREATE TRIGGER model_config_updates_insert_in_order BEFORE INSERT ON model_config_updates
+WHEN NEW.expected_version != coalesce((SELECT max(version) FROM model_config_history), 0)
+  OR EXISTS (SELECT 1 FROM model_config_changes WHERE version = 2 OR request_id = NEW.request_id)
+BEGIN SELECT RAISE(ABORT,'outdated or disabled model change'); END;
+CREATE TRIGGER model_config_updates_update_pending BEFORE UPDATE ON model_config_updates
+WHEN NEW.version IS NOT OLD.version OR NEW.expected_version IS NOT OLD.expected_version
+  OR NEW.request_id IS NOT OLD.request_id OR NEW.fingerprint IS NOT OLD.fingerprint
+  OR NEW.action IS NOT OLD.action OR NEW.selection_json IS NOT OLD.selection_json OR NEW.changed_at IS NOT OLD.changed_at
+  OR OLD.apply_state != 'pending' OR NEW.apply_state NOT IN ('applied', 'failed')
+  OR OLD.version != (SELECT max(version) FROM model_config_history)
+BEGIN SELECT RAISE(ABORT,'immutable or outdated model change'); END;
+CREATE TRIGGER model_config_updates_no_delete BEFORE DELETE ON model_config_updates BEGIN SELECT RAISE(ABORT,'preserve model change'); END;
+
+CREATE TRIGGER model_config_changes_insert_compatible BEFORE INSERT ON model_config_changes
+WHEN EXISTS (SELECT 1 FROM model_config_updates u
+    WHERE (NEW.request_id = u.request_id OR (NEW.version = 1 AND u.version = 1))
+      AND (u.apply_state != 'applied' OR u.action != NEW.action OR u.request_id != NEW.request_id OR u.fingerprint != NEW.fingerprint))
+BEGIN SELECT RAISE(ABORT,'conflicting model change'); END;
+CREATE TRIGGER model_config_updates_publish_on_insert AFTER INSERT ON model_config_updates
+WHEN NEW.apply_state = 'applied' AND NEW.action IN ('import', 'disable')
+BEGIN
+    INSERT INTO model_config_changes (version, expected_version, request_id, fingerprint, action, selection_json, changed_at)
+    VALUES (CASE NEW.action WHEN 'import' THEN 1 ELSE 2 END, CASE NEW.action WHEN 'import' THEN 0 ELSE 1 END,
+        NEW.request_id, NEW.fingerprint, NEW.action, NEW.selection_json, NEW.changed_at);
+END;
+CREATE TRIGGER model_config_updates_publish_import AFTER UPDATE ON model_config_updates
+WHEN NEW.action = 'import' AND NEW.apply_state = 'applied'
+BEGIN
+    INSERT INTO model_config_changes (version, expected_version, request_id, fingerprint, action, selection_json, changed_at)
+    VALUES (1, 0, NEW.request_id, NEW.fingerprint, NEW.action, NEW.selection_json, NEW.changed_at);
+END;
 
 CREATE TABLE run_model_bindings (
     run_id TEXT PRIMARY KEY REFERENCES agent_runs(id),

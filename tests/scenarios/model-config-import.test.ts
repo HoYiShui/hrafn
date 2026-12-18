@@ -11,6 +11,7 @@ import { create_agent_model_probe } from "../../src/adapters/http/model-config.j
 import { reject_http, start_http, type ApiRequest, type ApiResponse } from "../../src/adapters/http/server.js";
 import { open_agent_secret_store } from "../../src/adapters/llm/model-credentials.js";
 import { open_database } from "../../src/store/db.js";
+import { record_model_config_result_if_current } from "../../src/store/model-config.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 
 async function serve_messages_for_tests(t: TestContext, name: string, hold_first = false, key: string = randomUUID()) {
@@ -85,7 +86,8 @@ test("imports registered Agent startup configuration and keeps recovered Runs on
   async function manage(path: string, change?: object, id?: string) {
     const response = await fetch(`http://127.0.0.1:${core.port}/v1/config/${path}`, { method: change ? "POST" : "GET",
       headers: { authorization: `Bearer ${management}`, ...(change && { "content-type": "application/json" }),
-        ...(id && { "idempotency-key": id }) }, ...(change && { body: JSON.stringify(change) }),
+        ...(id && { "idempotency-key": id }), ...(path === "status/model" && { "x-hrafn-model-status": "candidate" }) },
+      ...(change && { body: JSON.stringify(change) }),
       signal: AbortSignal.timeout(4500) });
     const output = await response.text();
     assert.ok(!output.includes(a.key) && !output.includes(b.key));
@@ -107,7 +109,7 @@ test("imports registered Agent startup configuration and keeps recovered Runs on
   using db = new DatabaseSync(core.db, { readOnly: true, timeout: 1000 });
   const run = db.prepare(`SELECT r.status, b.binding_json FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id
     JOIN run_model_bindings b ON b.run_id=r.id WHERE e.id=?`);
-  const changes = db.prepare("SELECT count(*) AS count FROM model_config_changes");
+  const changes = db.prepare("SELECT count(*) AS count FROM model_config_history");
   assert.equal((await core.api("/v1/config/import")).status, 401);
   assert.equal((await manage("status/model")).body.failure_reason, "AGENT_UNAVAILABLE");
 
@@ -160,6 +162,8 @@ test("imports registered Agent startup configuration and keeps recovered Runs on
   assert.equal((await manage("import")).body.conflicts[0], "MODEL_ALREADY_MANAGED");
   assert.equal(changes.get()?.count, 1);
   assert.equal(b.calls.length, 0);
+  const applied_version = db.prepare("SELECT apply_state FROM model_config_history WHERE version=1");
+  await wait_for_for_tests(() => applied_version.get()?.apply_state === "applied");
   assert.deepEqual(await cli(["status", "model"]), (await manage("status/model")).body);
   assert.equal((await manage("status/model")).body.effective_version, 1);
 
@@ -270,7 +274,7 @@ async function assert_bound_run_recovery_for_tests(t: TestContext, scope: "gener
   if (follower) assert.deepEqual({ ...input.get(follower) }, { run_id: run_ref, semantic_status: "processed" });
   assert.deepEqual({ ...input.get(queued) }, { run_id: null, semantic_status: "pending" });
   assert.equal(sql.prepare("SELECT count(*) AS count FROM agent_runs").get()?.count, 1);
-  assert.equal(sql.prepare("SELECT count(*) AS count FROM model_config_changes").get()?.count, 0);
+  assert.equal(sql.prepare("SELECT count(*) AS count FROM model_config_history").get()?.count, 0);
   assert.equal(target.calls.length, follower ? 3 : 2);
   assert.deepEqual(target.calls[1], target.calls[0]);
   assert.ok(target.calls.every(call => call.auth === target.key && !call.body.includes("new-input")));
@@ -326,7 +330,7 @@ test("a restored pre-import database preserves pending work and rejects rebindin
   const binding = sql.prepare("SELECT binding_json FROM run_model_bindings WHERE run_id=?").get(legacy_claim.run_ref);
   assert.deepEqual(JSON.parse(String(binding?.binding_json)), { kind: "unavailable" });
   assert.equal(target.calls.length, 0);
-  assert.equal(sql.prepare("SELECT count(*) AS count FROM model_config_changes").get()?.count, 0);
+  assert.equal(sql.prepare("SELECT count(*) AS count FROM model_config_history").get()?.count, 0);
 });
 
 test("import rechecks Run safety during confirmation and preserves preview and receipt checks", { timeout: 25000 }, async t => {
@@ -399,7 +403,7 @@ test("import rechecks Run safety during confirmation and preserves preview and r
   assert.match(hint, /Resolve the cause of any paused model Run.*finished, rerun config import --dry-run/);
   const unbound = sql.prepare("SELECT id, status FROM agent_runs WHERE scope_id=?").get(scope_ref);
   assert.equal(unbound?.status, "running");
-  const changes = sql.prepare("SELECT count(*) AS count FROM model_config_changes");
+  const changes = sql.prepare("SELECT count(*) AS count FROM model_config_history");
   assert.equal(changes.get()?.count, 0);
 
   const cli_env = { CONFIG_AUTH_TOKEN: management };
@@ -441,6 +445,190 @@ test("import rechecks Run safety during confirmation and preserves preview and r
   assert.equal(sql.prepare("SELECT status FROM jobs WHERE id='background'").get()?.status, "queued");
   assert.deepEqual({ ...sql.prepare("SELECT semantic_status, run_id FROM inbox_events WHERE id=?").get(event_ref) },
     { semantic_status: "pending", run_id: null });
+});
+
+test("applies only the current confirmed Messages candidate and preserves authorized service on failure", { timeout: 45000 }, async t => {
+  const core = await create_core_fixture_for_tests(t);
+  const a = await serve_messages_for_tests(t, "current-model");
+  const b = await serve_messages_for_tests(t, "candidate-model");
+  const directory = mkdtempSync(join(realpathSync(tmpdir()), "hrafn-model-candidate-"));
+  const store = open_agent_secret_store(directory);
+  const selection_for_tests = ({ name, base_url, key }: typeof a) => ({ protocol: "messages", model: name, base_url,
+    credential_ref: store.register_credential({ purpose: "messages", base_url, api_key: key }).credential_ref,
+    timeout_ms: 2000, max_tokens: 100 });
+  const current = selection_for_tests(a);
+  const candidate = selection_for_tests(b);
+  const management = { CONFIG_AUTH_TOKEN: randomUUID() };
+  const shared = { HRAFN_DB_PATH: core.db, HRAFN_AGENT_CONFIG_PORT: String(await reserve_port_for_tests()),
+    TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID(), TSX_DISABLE_CACHE: "1" };
+  let agent: ReturnType<typeof run_entry_for_tests> | undefined;
+  t.after(async () => {
+    agent?.child.kill("SIGKILL");
+    await agent?.finished;
+    rmSync(directory, { recursive: true, force: true });
+  });
+  async function start_agent_for_tests(startup: NodeJS.ProcessEnv = {}) {
+    agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...shared, ...startup, HRAFN_AGENT_SECRET_DIR: directory });
+    await wait_for_for_tests(() => agent!.stdout.includes('"kind":"agent_ready"') || agent!.child.exitCode !== null, 12000);
+    if (agent.child.exitCode !== null) assert.fail((await agent.finished).stderr);
+  }
+  async function stop_agent_for_tests() {
+    assert.ok(agent);
+    agent.child.kill("SIGTERM");
+    const result = await agent.finished;
+    assert.equal(result.status, 0, result.stderr);
+    agent = undefined;
+  }
+  function assert_redacted_for_tests(output: string) {
+    assert.ok(![a.key, b.key, management.CONFIG_AUTH_TOKEN].some(key => output.includes(key)));
+  }
+  async function manage(path: string, body?: object, id?: string, headers?: Record<string, string>) {
+    const response = await fetch(`http://127.0.0.1:${core.port}/v1/config/${path}`, {
+      headers: { authorization: `Bearer ${management.CONFIG_AUTH_TOKEN}`, "content-type": "application/json",
+        ...(id && { "idempotency-key": id }), ...headers },
+      ...(body && { method: "POST", body: JSON.stringify(body) }), signal: AbortSignal.timeout(4500),
+    });
+    const output = await response.text();
+    assert_redacted_for_tests(output);
+    return { status: response.status, body: JSON.parse(output) };
+  }
+  async function read_status_for_tests() {
+    const result = await manage("status/model", undefined, undefined, { "x-hrafn-model-status": "candidate" });
+    assert.equal(result.status, 200);
+    return result.body;
+  }
+  async function read_legacy_status_for_tests() {
+    const result = await manage("status/model");
+    assert.equal(result.status, 200);
+    for (const field of ["apply_state", "apply_failure_reason", "effective_selection"]) assert.ok(!(field in result.body));
+    return result.body;
+  }
+  async function cli(args: string[], input?: object) {
+    const result = await core.cli(["config", ...args], input && JSON.stringify(input), management);
+    assert.equal(result.status, 0, result.stderr);
+    assert_redacted_for_tests(result.stdout);
+    return JSON.parse(result.stdout);
+  }
+  const preview_path = "model/apply/preview";
+  const apply_path = "model/apply";
+  async function get_change_for_tests(selection: typeof candidate) {
+    const preview = await manage(preview_path, { selection });
+    assert.equal(preview.status, 200);
+    const { expected_version, preview_id } = preview.body;
+    assert.ok(preview_id);
+    return { confirmed: true, expected_version, preview_id, selection };
+  }
+  const first_core = await core.start({ ...shared, ...management });
+  using sql = new DatabaseSync(core.db, { timeout: 1000 });
+  const changes = sql.prepare("SELECT apply_state FROM model_config_history WHERE version=?");
+  const wait_for_application = (version: number, state: string) => wait_for_for_tests(() => changes.get(version)?.apply_state === state);
+  async function assert_run_for_tests(id: string, state: "succeeded" | "failed") {
+    const response = await core.api("/v1/messages", { method: "POST", id, body: { text: id } });
+    assert.equal(response.status, 201);
+    const { event_ref } = await response.json() as { event_ref: string };
+    await wait_for_for_tests(() => get_run_status_for_tests(sql, event_ref) === state);
+  }
+
+  assert.equal((await core.api(`/v1/config/${preview_path}`, { method: "POST", body: { selection: current } })).status, 401);
+  assert.deepEqual((await manage(preview_path, { selection: current })).body.conflicts, ["MODEL_NOT_MANAGED"]);
+  await start_agent_for_tests({ LLM_MODEL: a.name, HRAFN_MODEL_CREDENTIAL_REF: current.credential_ref,
+    LLM_TIMEOUT_MS: String(current.timeout_ms), ANTHROPIC_MAX_TOKENS: String(current.max_tokens) });
+  const imported = (await manage("import")).body;
+  assert.equal((await manage("import", { confirmed: true, expected_version: 0, preview_id: imported.preview_id }, "import-current")).status, 200);
+  await wait_for_application(1, "applied");
+  await stop_agent_for_tests();
+
+  const mismatch = { ...candidate, base_url: current.base_url };
+  const preview = await cli(["apply", "model", "--dry-run"], mismatch);
+  assert.deepEqual(preview, (await manage(preview_path, { selection: mismatch })).body);
+  assert.deepEqual([preview.resource, preview.owner_role, preview.expected_version], ["global_messages_model", "agent", 1]);
+  assert.equal(changes.get(2), undefined);
+  assert.deepEqual([a.calls.length, b.calls.length], [0, 0]);
+  const change = { confirmed: true, expected_version: 1, preview_id: preview.preview_id, selection: mismatch };
+  assert.equal((await manage(apply_path, { ...change, confirmed: false }, "unconfirmed")).status, 400);
+  assert.equal((await manage(apply_path, { ...change, selection: { ...mismatch, api_key: b.key } }, "with-secret")).status, 400);
+  assert.equal((await manage(apply_path, { ...change, selection: candidate }, "edited-after-preview")).body.error.code, "PREVIEW_CONFLICT");
+  const receipt = await cli(["apply", "model", "--confirm", "--expected-version", "1", "--preview-id", preview.preview_id,
+    "--request-id", "mismatch"], mismatch);
+  assert.deepEqual(receipt, { schema_version: 1, kind: "model_config_applied", action: "apply", version: 2 });
+  assert.equal((await manage(apply_path, change, "stale-version")).body.error.code, "REVISION_CONFLICT");
+  assert.equal((await manage(apply_path, { ...change, selection: candidate }, "mismatch")).body.error.code, "IDEMPOTENCY_CONFLICT");
+
+  first_core.child.kill("SIGTERM");
+  assert.equal((await first_core.finished).status, 0);
+  await core.start({ ...shared, ...management });
+  assert.deepEqual((await manage(apply_path, change, "mismatch")).body, receipt);
+  const offline = await read_status_for_tests();
+  assert.deepEqual(offline, await cli(["status", "model"]));
+  assert.deepEqual([offline.desired_version, offline.effective_version, offline.apply_state, offline.failure_reason],
+    [2, 1, "pending", "AGENT_UNAVAILABLE"]);
+  assert.deepEqual([offline.selection, offline.effective_selection], [mismatch, current]);
+  const legacy_pending = await read_legacy_status_for_tests();
+  assert.deepEqual([legacy_pending.desired_version, legacy_pending.effective_version, legacy_pending.state,
+    legacy_pending.failure_reason, legacy_pending.selection], [2, 1, "unavailable", "AGENT_UNAVAILABLE", current]);
+  await start_agent_for_tests();
+  await wait_for_application(2, "failed");
+  const failed = await read_status_for_tests();
+  assert.deepEqual([failed.desired_version, failed.effective_version, failed.apply_state, failed.apply_failure_reason, failed.state],
+    [2, 1, "failed", "AGENT_CREDENTIAL_UNAVAILABLE", "ready_for_new_runs"]);
+  const legacy_failed = await read_legacy_status_for_tests();
+  assert.deepEqual([legacy_failed.desired_version, legacy_failed.effective_version, legacy_failed.state,
+    legacy_failed.failure_reason, legacy_failed.selection], [2, 1, "ready_for_new_runs", null, current]);
+  assert.deepEqual([a.calls.length, b.calls.length], [0, 0]);
+  await assert_run_for_tests("still-authorized", "succeeded");
+  assert.equal(a.calls.length, 1);
+  assert.equal(b.calls.length, 0);
+  store.revoke_credential(current.credential_ref);
+  assert.equal((await read_status_for_tests()).effective_version, null);
+  const legacy_revoked = await read_legacy_status_for_tests();
+  assert.deepEqual([legacy_revoked.effective_version, legacy_revoked.selection, legacy_revoked.failure_reason],
+    [null, null, "AGENT_CREDENTIAL_UNAVAILABLE"]);
+  await assert_run_for_tests("revoked-current", "failed");
+  assert.equal(a.calls.length, 1);
+  await stop_agent_for_tests();
+  const offline_failure = await read_status_for_tests();
+  assert.deepEqual([offline_failure.failure_reason, offline_failure.apply_failure_reason], ["AGENT_UNAVAILABLE", "AGENT_CREDENTIAL_UNAVAILABLE"]);
+
+  assert.equal((await manage(apply_path, await get_change_for_tests({ ...candidate, max_tokens: 90 }), "superseded")).body.version, 3);
+  assert.equal((await manage(apply_path, await get_change_for_tests(candidate), "newest")).body.version, 4);
+  assert.equal(record_model_config_result_if_current(sql, 3, "applied"), false);
+  assert.equal(record_model_config_result_if_current(sql, 3, "failed"), false);
+  assert.equal(changes.get(3)?.apply_state, "pending");
+  await start_agent_for_tests();
+  await wait_for_application(4, "applied");
+  assert.equal(record_model_config_result_if_current(sql, 4, "failed"), false);
+  const applied = await read_status_for_tests();
+  assert.deepEqual([applied.desired_version, applied.effective_version, applied.apply_state, applied.effective_selection], [4, 4, "applied", candidate]);
+  const legacy_applied = await read_legacy_status_for_tests();
+  assert.deepEqual([legacy_applied.desired_version, legacy_applied.effective_version, legacy_applied.state, legacy_applied.selection],
+    [4, 4, "ready_for_new_runs", candidate]);
+  assert.equal(b.calls.length, 0);
+  await assert_run_for_tests("newly-applied", "succeeded");
+  assert.equal(b.calls.length, 1);
+  assert.equal(JSON.parse(b.calls[0]!.body).max_tokens, candidate.max_tokens);
+
+  await stop_agent_for_tests();
+  assert.equal((await manage(apply_path, await get_change_for_tests({ ...candidate, timeout_ms: 3000 }), "before-disable")).body.version, 5);
+  const disable_change = { confirmed: true, expected_version: 5 };
+  const disable = await manage("model/disable", disable_change, "disable-pending");
+  assert.equal(disable.body.version, 6);
+  assert.deepEqual(await manage("model/disable", disable_change, "disable-pending"), disable);
+  const legacy = sql.prepare("SELECT version, action, selection_json FROM model_config_changes ORDER BY version DESC LIMIT 1").get();
+  assert.deepEqual({ ...legacy }, { version: 2, action: "disable", selection_json: null });
+  assert.equal(record_model_config_result_if_current(sql, 5, "applied"), false);
+  assert.deepEqual((await manage(preview_path, { selection: candidate })).body.conflicts, ["MODEL_DISABLED"]);
+  assert.equal((await manage(apply_path, { ...change, expected_version: 6 }, "after-disable")).body.error.code, "REVISION_CONFLICT");
+  await start_agent_for_tests({ LLM_MODEL: b.name, HRAFN_MODEL_CREDENTIAL_REF: candidate.credential_ref });
+  const disabled = await read_status_for_tests();
+  assert.deepEqual([disabled.state, disabled.desired_version, disabled.effective_version, disabled.effective_selection], ["disabled", 6, 6, null]);
+  const legacy_disabled = await read_legacy_status_for_tests();
+  assert.deepEqual([legacy_disabled.state, legacy_disabled.desired_version, legacy_disabled.effective_version, legacy_disabled.selection],
+    ["disabled", 6, 6, null]);
+  await assert_run_for_tests("disabled-candidate", "failed");
+  assert.deepEqual([a.calls.length, b.calls.length], [1, 1]);
+  assert_redacted_for_tests(readFileSync(core.db).toString());
+  assert_redacted_for_tests(readFileSync(`${core.db}-wal`).toString());
+  await stop_agent_for_tests();
 });
 
 async function start_model_dispatch_for_tests(t: TestContext, mode: "fetch" | "begin" | "legacy") {
@@ -498,7 +686,7 @@ test("Core cannot commit disable before a handoff holding the write lock, and ca
   await wait_for_for_tests(() => race.agent.stdout.includes("paused\n"));
   const blocked = await race.disable();
   assert.deepEqual([blocked.status, blocked.body.error?.code], [503, "CORE_UNAVAILABLE"]);
-  assert.equal(db.prepare("SELECT max(version) AS version FROM model_config_changes").get()?.version, 1);
+  assert.equal(db.prepare("SELECT max(version) AS version FROM model_config_history").get()?.version, 1);
   assert.equal(race.target.calls.length, 0);
 
   race.resume();

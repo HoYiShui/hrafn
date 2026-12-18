@@ -1,7 +1,10 @@
 import { createHash } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
 import { open_agent_secret_store } from "../adapters/llm/model-credentials.js";
 import { create_messages_client } from "../adapters/llm/messages.js";
 import { model_selection, type ModelSelection, type RunModelBinding } from "../contracts/model-config.js";
+import { is_database_busy } from "../store/db-protocol.js";
+import { get_pending_model_config, record_model_config_result_if_current } from "../store/model-config.js";
 import type { RoleConfig } from "./config.js";
 
 type AgentConfig = Extract<RoleConfig, { kind: "agent" }>;
@@ -15,6 +18,29 @@ export function has_model_credential(config: AgentConfig, selection: ModelSelect
   } catch {
     return false;
   }
+}
+
+export function apply_model_candidate_if_pending(db: DatabaseSync, config: AgentConfig): void {
+  const pending = get_pending_model_config(db);
+  if (!pending) return;
+  const { version, selection } = pending;
+  const directory = config.HRAFN_AGENT_SECRET_DIR;
+  if (directory) {
+    let validated = false;
+    try {
+      const store = open_agent_secret_store(directory);
+      store.with_credential_metadata(selection.credential_ref, selection.model, metadata => {
+        validated = true;
+        // Revocation and dispatch use the same credential lock. This write
+        // compares the desired version again while the credential is authorized.
+        record_model_config_result_if_current(db, version, metadata.base_url === selection.base_url ? "applied" : "failed");
+      });
+      return;
+    } catch (error) {
+      if (validated || is_database_busy(error)) throw error;
+    }
+  }
+  record_model_config_result_if_current(db, version, "failed");
 }
 
 export function get_startup_model(config: AgentConfig) {
