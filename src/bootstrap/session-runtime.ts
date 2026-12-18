@@ -34,7 +34,9 @@ type Simulation = { sender: ReturnType<typeof create_simulator_sender>; fault: S
 
 export async function start_session_runtime(database: string, sources: FactSources = { accounts: [] }, simulation?: Simulation,
   public_market: PublicMarketReader = create_hyperliquid_market(false), testnet_execution?: TestnetExecution) {
-  const order_mode = { simulate: !!simulation, testnet: testnet_execution?.grant };
+  const grants = testnet_execution?.send
+    ? testnet_execution.grants.filter(grant => !grant.connection_ref || testnet_execution.read_signer_permissions) : [];
+  const order_mode = { simulate: !!simulation, testnet: grants.length ? grants : undefined };
   const path = resolve_core_database(database);
   const lock = acquire_core_lock(path);
   const instance = randomUUID();

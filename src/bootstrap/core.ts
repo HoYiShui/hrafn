@@ -1,5 +1,6 @@
 import { once } from "node:events";
 import { create_hyperliquid_market } from "../adapters/exchanges/hyperliquid/public-market.js";
+import type { TestnetSignerPermissionsReader } from "../adapters/exchanges/hyperliquid/testnet-info.js";
 import { create_simulator_sender } from "../adapters/exchanges/simulator/client.js";
 import { simulator_fill_quantities } from "../adapters/exchanges/simulator/protocol.js";
 import { route_api_request } from "../adapters/http/api.js";
@@ -24,7 +25,7 @@ import { start_session_runtime, type RecapBuilder } from "./session-runtime.js";
 import { resolve_core_database, start_core_instance } from "./core-lock.js";
 
 export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, sources: FactSources = create_fact_sources(config),
-  build_recap?: RecapBuilder): Promise<void> {
+  build_recap?: RecapBuilder, read_signer_permissions?: TestnetSignerPermissionsReader): Promise<void> {
   if (!config.HRAFN_DB_PATH) throw new Error("HRAFN_DB_PATH required");
   const shutdown = new AbortController();
   let externally_stopped = false;
@@ -40,20 +41,22 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
     const simulation = port && send_token ? { sender: create_simulator_sender({ port, token: send_token }),
       fault: config.HRAFN_SIM_FAULT ?? "normal", ...(fills && { fill_quantities: simulator_fill_quantities.parse(fills.split(",")) }) } : undefined;
     const market = create_hyperliquid_market(config.HRAFN_MARKET === "hyperliquid");
-    const grant = config.HRAFN_HL_TESTNET_GRANT;
+    const configured_grants = config.HRAFN_HL_TESTNET_GRANT;
+    const grants = config.HRAFN_HL_TESTNET_EXECUTE === "true" && configured_grants ? [configured_grants].flat() : [];
     const signing_key = config.HRAFN_HL_TESTNET_SIGNING_KEY;
     const notify_testnet = config.HRAFN_HL_TESTNET_NOTIFY === "true";
-    const testnet = config.HRAFN_HL_TESTNET_EXECUTE === "true" && grant && signing_key
-      ? { grant, notify_telegram: notify_testnet, send: (await import("../adapters/exchanges/hyperliquid/testnet-sender.js"))
-        .create_testnet_sender(signing_key, grant.signer_address) } : undefined;
+    const signing_grant = grants.find(grant => !grant.connection_ref || read_signer_permissions);
+    const send = signing_grant && signing_key ? (await import("../adapters/exchanges/hyperliquid/testnet-sender.js"))
+      .create_testnet_sender(signing_key, signing_grant.signer_address) : undefined;
+    const testnet = grants.length ? { grants, notify_telegram: notify_testnet, ...(send && { send }),
+      ...(read_signer_permissions && { read_signer_permissions }) } : undefined;
     await using sessions = await start_session_runtime(path, sources, simulation, market, testnet);
     const db = await open_database(path, { busy_timeout_ms: 1000, max_attempts: 1 });
     try {
       if (shutdown.signal.aborted) return;
       await db.execute("ensure_general_scope", Date.now(), shutdown.signal);
-      const testnet_access = testnet && { account_ref: testnet.grant.account_ref, account_address: testnet.grant.account_address,
-        read_revision: testnet.grant.read_revision };
-      const telegram = create_telegram_runtime(db, path, config, sessions, shutdown.signal, notify_testnet ? testnet_access : undefined);
+      const testnet_accesses = grants.map(({ account_ref, account_address, read_revision }) => ({ account_ref, account_address, read_revision }));
+      const telegram = create_telegram_runtime(db, path, config, sessions, shutdown.signal, notify_testnet ? testnet_accesses : []);
       const { TELEGRAM_HEALTH_CHAT_ID: health_chat, TELEGRAM_HEALTH_TOPIC_ID: health_topic } = config;
       if (telegram.startup.settings.enabled && health_chat && !(await db.execute("get_telegram_config", undefined, shutdown.signal)).desired) {
         await db.execute("initialize_health_setting", { enabled: config.TELEGRAM_PINNED_STATUS, now: Date.now(), target: {
@@ -61,7 +64,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
         } }, shutdown.signal);
       }
       await db.execute("recover_outbox", Date.now(), shutdown.signal);
-      if (testnet_access) await db.execute("recover_outbox", { now: Date.now(), account_ref: testnet_access.account_ref }, shutdown.signal);
+      for (const { account_ref } of testnet_accesses) await db.execute("recover_outbox", { now: Date.now(), account_ref }, shutdown.signal);
       const api = config.api;
       const api_auth = api.kind === "enabled" ? api.auth_token : undefined;
       await db.execute("recover_exchange_changes", Date.now(), shutdown.signal);

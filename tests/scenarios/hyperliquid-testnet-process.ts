@@ -25,4 +25,18 @@ globalThis.fetch = (async (input, init) => {
   return response;
 }) satisfies typeof fetch;
 
-await import("../../src/bootstrap/role-process.js");
+if (process.env.HL_C3_FIXTURE_CORE === "true") {
+  const { parse_role_config_for_startup } = await import("../../src/bootstrap/config.js");
+  const { start_core } = await import("../../src/bootstrap/core.js");
+  const config = parse_role_config_for_startup("core", process.env);
+  if (config.kind !== "ok" || config.value.kind !== "core") throw new Error("Invalid C3 fixture config");
+  const port = Number(new URL(fixture!).port);
+  await start_core(config.value, { accounts: [], hyperliquid_target: network => {
+    assert.equal(network, "TESTNET");
+    return { kind: "replay", port };
+  } }, undefined, process.env.HL_C3_FIXTURE_PERMISSIONS === "true" ? async (scope, signal) => {
+    const response = await globalThis.fetch(`${fixture}/permissions`, { method: "POST", body: JSON.stringify(scope), signal });
+    assert.equal(response.status, 200);
+    return response.json();
+  } : undefined);
+} else await import("../../src/bootstrap/role-process.js");

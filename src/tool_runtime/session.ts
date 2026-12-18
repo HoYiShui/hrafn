@@ -1,4 +1,4 @@
-import { testnet_grant } from "../contracts/hl-testnet.js";
+import { testnet_grants } from "../contracts/hl-testnet.js";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
@@ -173,9 +173,9 @@ export const session_operations = {
   ...memory_operations,
   get_session_history,
   get_session_history_page,
-  get_proposal_view: define_operation("read", order_view_request.extend({ simulate: z.boolean().optional(), testnet: testnet_grant.optional() }),
+  get_proposal_view: define_operation("read", order_view_request.extend({ simulate: z.boolean().optional(), testnet: testnet_grants.optional() }),
     read_http_proposal_view),
-  record_session_command: define_operation("write", request.extend({ simulate: z.boolean().optional(), testnet: testnet_grant.optional() }), (db, args) => {
+  record_session_command: define_operation("write", request.extend({ simulate: z.boolean().optional(), testnet: testnet_grants.optional() }), (db, args) => {
     const { origin, operation, request_id, now } = args;
     if (origin.channel === "telegram" && (!can_accept_telegram(db, origin.source, origin.target.chat_id, origin.user_id)
         || (operation.kind === "create" && get_telegram_permission(db)))) return { kind: "not_found" } as const;

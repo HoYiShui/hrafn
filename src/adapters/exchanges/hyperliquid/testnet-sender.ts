@@ -6,6 +6,7 @@ import { build_agent_typed_data, encode_signing_input } from "./signing.js";
 import type { PreparedAction } from "./actions.js";
 import { parse_submission_receipt } from "./receipts.js";
 import { testnet_origin } from "./testnet-info.js";
+import { is_same_account, type AccountScope } from "./scope.js";
 
 export function create_testnet_sender(secret: string, signer_address: string) {
   let key: SigningKey;
@@ -14,20 +15,24 @@ export function create_testnet_sender(secret: string, signer_address: string) {
     if (computeAddress(key).toLowerCase() !== signer_address) throw new Error();
   } catch { throw new Error("Hyperliquid Testnet signer does not match the execution grant"); }
 
-  return async (prepared: PreparedAction, request: { nonce: number; expires_at_ms: number; action_hash: string }, signal: AbortSignal) => {
+  return async (prepared: PreparedAction, request: { scope: AccountScope; signer_address: string; vault_address?: string | undefined;
+    nonce: number; expires_at_ms: number; action_hash: string }, signal: AbortSignal) => {
     const origin = prepared.account.scope;
-    if (origin.network !== "testnet" || prepared.account.kind !== "direct" || prepared.account.signer_address !== signer_address) {
+    if (origin.network !== "testnet" || !is_same_account(origin, request.scope)
+      || prepared.account.signer_address !== signer_address || request.signer_address !== signer_address) {
       throw new Error("Invalid Hyperliquid Testnet signing scope");
     }
     signal.throwIfAborted();
     const input = encode_signing_input({ prepared, nonce: request.nonce, now_ms: Date.now(), expires_after: request.expires_at_ms });
-    if (input.source !== "b" || createHash("sha256").update(input.action_json).digest("hex") !== request.action_hash) {
+    if (input.source !== "b" || input.vaultAddress !== (request.vault_address ?? null)
+      || (request.vault_address !== undefined && request.vault_address !== origin.external_account_id)
+      || createHash("sha256").update(input.action_json).digest("hex") !== request.action_hash) {
       throw new Error("Testnet signing input changed after registration");
     }
     const typed = build_agent_typed_data(input, bytes => getBytes(keccak256(bytes)));
     const { r, s, v } = key.sign(TypedDataEncoder.hash(typed.domain, { Agent: [...typed.types.Agent] }, typed.message));
     const body = stringify({ action: parse_native_json(input.action_json), nonce: input.nonce,
-      signature: { r, s, v }, vaultAddress: null, expiresAfter: input.expiresAfter });
+      signature: { r, s, v }, vaultAddress: input.vaultAddress, expiresAfter: input.expiresAfter });
     if (!body || Date.now() >= input.expiresAfter) throw new Error("Hyperliquid Testnet request is missing or expired");
     signal.throwIfAborted();
     try {

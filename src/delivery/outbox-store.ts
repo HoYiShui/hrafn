@@ -7,7 +7,7 @@ import { get_input_memory_failure, get_legacy_memory_clarification_reply, is_ses
 import { is_session_clarification_reply_current } from "../context/session-clarifications.js";
 import { get_legacy_memory_order_reply } from "../context/session-results.js";
 import { is_position_review_current, position_review_prefix } from "../context/position-review.js";
-import { testnet_grant, testnet_read_access } from "../contracts/hl-testnet.js";
+import { testnet_grants, testnet_read_access } from "../contracts/hl-testnet.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
 import { failed_session_input, failed_session_input_ref } from "../runtime/session-queue.js";
 import { get_failed_text_notice, is_failed_text_notice_current, legacy_model_pause_notice, model_pause_notice } from "../runtime/session-text.js";
@@ -163,7 +163,7 @@ const deliverable_cleanup = `(cleanup.status='queued' OR (cleanup.status='respon
 const outbox_scan = z.union([instant, z.object({ now: instant, account_ref: z.uuid() })])
   .transform(args => typeof args === "number" ? { now: args, account_ref: undefined } : args);
 const outbox_claim_args = z.object({ owner: id, now: instant, account_ref: z.uuid().optional(),
-  simulate: z.boolean().optional(), testnet: testnet_grant.optional() });
+  simulate: z.boolean().optional(), testnet: testnet_grants.optional() });
 const outbox_partition = `CASE WHEN $account_pattern IS NULL THEN dedupe_key NOT GLOB '${testnet_notice_prefix}*'
   ELSE dedupe_key GLOB $account_pattern END`;
 
@@ -251,7 +251,7 @@ export function has_sent_topic_reminder(db: DatabaseSync, args: {
 
 const claim_authorization = z.object({ id, owner: id, claim_generation: revision, source: id, users: z.array(id),
   testnet_access: testnet_read_access.optional(), content_json: z.string().optional(),
-  simulate: z.boolean().optional(), testnet: testnet_grant.optional() });
+  simulate: z.boolean().optional(), testnet: testnet_grants.optional() });
 const recap_prefix = "recap:";
 const topic_notice = z.object({ session_ref: z.uuid(), scope_ref: z.uuid(), system_ref: z.uuid(), version_ref: z.uuid().nullable(),
   user_id: id, content_json: z.string() });

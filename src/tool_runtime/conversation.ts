@@ -1,4 +1,4 @@
-import { testnet_grant } from "../contracts/hl-testnet.js";
+import { testnet_grants } from "../contracts/hl-testnet.js";
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
@@ -25,7 +25,7 @@ const channels = z.strictObject({ api_enabled: z.boolean(), core_instance: z.uui
 const access_request = channels.extend({ work: session_access_request });
 const invocation = channels.extend({ request: session_request });
 const commit_request = invocation.extend({ simulate: z.boolean().optional(), market_result: public_market_result.optional(),
-  testnet: testnet_grant.optional() });
+  testnet: testnet_grants.optional() });
 type Work = z.infer<typeof session_work>;
 type Receipt = z.infer<typeof session_receipt>;
 type Invocation = z.infer<typeof invocation>;

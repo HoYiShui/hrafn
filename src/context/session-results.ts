@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import type { TestnetGrant } from "../contracts/hl-testnet.js";
+import type { TestnetGrants } from "../contracts/hl-testnet.js";
 import { order_confirmation, order_receipt } from "../contracts/order-proposals.js";
 import { build_memory_failure_notice, get_committed_order_context, get_readable_record, is_session_context_result_current } from "./conversation.js";
 import { get_current_fact_attribution_receipt } from "../trading/fact-attribution.js";
@@ -73,7 +73,7 @@ function list_legacy_order_decision_results(db: DatabaseSync, session_ref: strin
 }
 
 export function get_legacy_memory_order_reply(db: DatabaseSync, message_ref: string, input_ref: string,
-  { simulate, testnet }: { simulate?: boolean | undefined; testnet?: TestnetGrant | undefined }) {
+  { simulate, testnet }: { simulate?: boolean | undefined; testnet?: TestnetGrants | undefined }) {
   const row = legacy_order_reply.safeParse(db.prepare(`SELECT s.id session_ref,s.default_version_id version_ref,o.view_id view_ref,
       m.request_json,t.args_json,t.result_json,t.tool_name
     FROM outbox_messages o JOIN inbox_events e ON e.scope_id=o.scope_id AND e.id=?

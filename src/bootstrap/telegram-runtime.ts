@@ -19,7 +19,7 @@ export function build_telegram_access(settings: TelegramSettings) {
 }
 
 export function create_telegram_runtime(db: Database, database: string, config: Extract<RoleConfig, { kind: "core" }>,
-  sessions: SessionRuntime, shutdown: AbortSignal, testnet_access?: TestnetReadAccess) {
+  sessions: SessionRuntime, shutdown: AbortSignal, testnet_accesses: readonly TestnetReadAccess[]) {
   const token = config.TELEGRAM_BOT_TOKEN;
   const secrets = open_telegram_secret_store(database);
   const startup_settings: TelegramSettings = {
@@ -52,7 +52,9 @@ export function create_telegram_runtime(db: Database, database: string, config: 
     const access = build_telegram_access(settings);
     const tasks = [poll_telegram(db, client, access, poll_status, sessions, signal, proposal_sends, { cursor, connection_signal: shutdown }),
       run_outbox(db, client, access, signal, { proposal_sends, ...sessions.order_mode, settle_signal: shutdown })];
-    if (testnet_access) tasks.push(run_outbox(db, client, access, signal, { testnet_access, settle_signal: shutdown }));
+    for (const testnet_access of testnet_accesses) {
+      tasks.push(run_outbox(db, client, access, signal, { testnet_access, settle_signal: shutdown }));
+    }
     const done = Promise.allSettled(tasks);
     for (const task of tasks) void task.catch(() => {
       if (!signal.aborted) {
@@ -92,7 +94,9 @@ export function create_telegram_runtime(db: Database, database: string, config: 
   async function recover_telegram_outbox() {
     await retry_database_while_busy(async () => {
       await db.execute("recover_outbox", Date.now(), shutdown);
-      if (testnet_access) await db.execute("recover_outbox", { now: Date.now(), account_ref: testnet_access.account_ref }, shutdown);
+      for (const { account_ref } of testnet_accesses) {
+        await db.execute("recover_outbox", { now: Date.now(), account_ref }, shutdown);
+      }
     }, shutdown);
   }
 

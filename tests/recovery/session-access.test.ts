@@ -1502,7 +1502,7 @@ for (const [channel, mode] of [
     const unexpected_exchange_call = async () => assert.fail("Recovery and confirmation must stay offline");
     const simulate = mode === "simulation";
     const simulation = simulate ? { fault: "normal" as const, sender: { get_account: unexpected_exchange_call, submit_order: unexpected_exchange_call } } : undefined;
-    const testnet = mode === "no grant" || simulate ? undefined : { grant, send: unexpected_exchange_call };
+    const testnet = mode === "no grant" || simulate ? undefined : { grants: [grant], send: unexpected_exchange_call, notify_telegram: false };
     const db = await open_database(app.path);
     try {
       await using core = new AsyncDisposableStack();

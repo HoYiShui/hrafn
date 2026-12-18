@@ -5,7 +5,9 @@ import { positive_decimal } from "../adapters/exchanges/hyperliquid/native.js";
 import { read_account_identity } from "../contracts/account-read.js";
 import type { TestnetGrant } from "../contracts/hl-testnet.js";
 import type { OrderIntentFields } from "../contracts/order-proposals.js";
-import { get_read_grant_revision } from "./account-read.js";
+import { get_exchange_account_ownership } from "../store/exchange-ownership.js";
+import { get_available_read_grant_revision } from "./account-read.js";
+import { testnet_scope } from "./hl-testnet-records.js";
 
 // Native wire decimals may have 36 digits. Keep multiplication and grant sums exact.
 export const TestnetDecimal = Decimal.clone({ precision: 100 });
@@ -16,13 +18,27 @@ export function get_testnet_read_revision(db: DatabaseSync, ref: string, address
   const row = account.safeParse(db.prepare(`SELECT id account_ref, exchange, network, external_account_id,
     credential_config_ref, capabilities_json, read_authorization_json FROM accounts WHERE id=?`).get(ref));
   if (row.success && row.data.exchange === "hyperliquid" && row.data.network === "TESTNET" && row.data.external_account_id === address) {
-    return get_read_grant_revision(row.data);
+    return get_available_read_grant_revision(db, row.data);
+  }
+}
+
+export function get_testnet_execution_target(db: DatabaseSync, grant: TestnetGrant, now: number) {
+  if (now < grant.starts_at_ms || now >= grant.expires_at_ms
+    || get_testnet_read_revision(db, grant.account_ref, grant.account_address) !== grant.read_revision) return;
+  const owner = get_exchange_account_ownership(db, grant.account_ref);
+  const scope = testnet_scope.parse({ account_id: grant.account_ref, external_account_id: owner?.address ?? grant.account_address,
+    exchange: "hyperliquid", network: "testnet" });
+  const signer_address = grant.signer_address;
+  if (!owner && grant.connection_ref === undefined) return { account: { kind: "direct", scope, signer_address } } as const;
+  if (owner?.available && owner.role === "sub" && owner.network === "TESTNET"
+    && owner.connection_ref === grant.connection_ref && owner.address === grant.account_address
+    && owner.master_address !== owner.address && owner.master_address !== signer_address) {
+    return { account: { kind: "vault_or_subaccount", scope, signer_address }, master_address: owner.master_address } as const;
   }
 }
 
 export function is_testnet_grant_active(db: DatabaseSync, grant: TestnetGrant, now: number) {
-  return now >= grant.starts_at_ms && now < grant.expires_at_ms
-    && get_testnet_read_revision(db, grant.account_ref, grant.account_address) === grant.read_revision;
+  return get_testnet_execution_target(db, grant, now) !== undefined;
 }
 
 type Place = Extract<OrderIntentFields, { action: "place" }>;

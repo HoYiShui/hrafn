@@ -3,10 +3,12 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { telegram_target } from "../adapters/telegram/protocol.js";
 import type { SessionTool } from "../contracts/conversation.js";
+import { order_intent, type model_order_intent, type OrderIntentFields, type OrderReplacement } from "../contracts/order-proposals.js";
 import type { ModelCallRef } from "../contracts/protocols.js";
 import type { SessionInput } from "../contracts/session.js";
 import { get_input_memory_failure, get_session_input, prior_user_discussion } from "../context/conversation.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
+import { get_exchange_account_ownership } from "../store/exchange-ownership.js";
 import { present_order_proposal, record_order_confirmation, replace_order_proposal_items } from "../trading/order-proposals.js";
 import { enqueue_proposal_message, read_proposal_view } from "../trading/proposal-views.js";
 import { record_order_choices } from "./order-choices.js";
@@ -76,6 +78,21 @@ function record_order_tool_message(db: DatabaseSync, origin: SessionOrigin, requ
   return message_ref;
 }
 
+const order_target = order_intent.options[0].pick({ account_ref: true, binding_ref: true });
+type OrderTarget = z.output<typeof order_target>;
+
+function bind_order_items(db: DatabaseSync, target: OrderTarget | undefined,
+  items: readonly { intent: z.output<typeof model_order_intent> | OrderIntentFields }[]) {
+  if (!target) return null;
+  const intents = items.map(({ intent }) => {
+    // Saved legacy calls can repeat their original binding on standalone accounts. Core still supplies the target.
+    if ("account_ref" in intent && (intent.account_ref !== target.account_ref || intent.binding_ref !== target.binding_ref
+      || get_exchange_account_ownership(db, target.account_ref))) return null;
+    return order_intent.parse({ ...intent, ...target });
+  });
+  return intents.every(intent => intent !== null) ? intents : null;
+}
+
 export function apply_order_tool(db: DatabaseSync, origin: SessionOrigin, request: OrderTool, binding: OrderToolBinding) {
   const { input } = origin;
   if (request.tool_name === "get_proposal_view") {
@@ -98,8 +115,12 @@ export function apply_order_tool(db: DatabaseSync, origin: SessionOrigin, reques
     return { ...result, message_ref: record_order_tool_message(db, origin, request, result.text) };
   }
   if (has_later_user_text(db, input)) return null;
+  const target = order_target.optional().parse(db.prepare(`SELECT account_id account_ref,id binding_ref FROM account_bindings
+    WHERE session_id=? AND status='active' AND closed_at IS NULL`).get(input.session_ref));
   if (request.tool_name === "create_proposal") {
-    const result = present_order_proposal(db, input, request.args.items.map(item => item.intent));
+    const intents = bind_order_items(db, target, request.args.items);
+    if (!intents) return null;
+    const result = present_order_proposal(db, input, intents);
     if (result.state !== "presented") return null;
     const { actionable_item_refs: _actionable_item_refs, ...display } = result;
     return { ...display, closures: [], message_ref: record_order_tool_message(db, origin, request, display.text,
@@ -110,8 +131,15 @@ export function apply_order_tool(db: DatabaseSync, origin: SessionOrigin, reques
   const affected_item_refs = args.replacements.flatMap(group => group.old_item_refs);
   const refs = get_clarifications_for_replacement(db, input, args.proposal_ref, affected_item_refs, args.resolves_clarification_refs ?? []);
   if (!refs) return null;
-  const replacements = args.replacements.map(group => group.kind === "remove" ? group
-    : { ...group, new_items: group.new_items.map(item => item.intent) });
+  const replacements: OrderReplacement["replacements"] = [];
+  for (const group of args.replacements) {
+    if (group.kind === "remove") replacements.push(group);
+    else {
+      const intents = bind_order_items(db, target, group.new_items);
+      if (!intents) return null;
+      replacements.push({ ...group, new_items: intents });
+    }
+  }
   const result = replace_order_proposal_items(db, input, { ...args, replacements });
   if (result.state !== "presented") return null;
   const { actionable_item_refs: _actionable_item_refs, ...display } = result;

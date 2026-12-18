@@ -3,19 +3,26 @@ import { evidence } from "./evidence.js";
 import { assistant_blocks, completion, general_access_request, general_work, parse_complete_message, response } from "./general.js";
 import { candle_interval, is_market_tool, market_catalog, public_market_result } from "./market.js";
 import { instant, market_watch_trigger, note } from "./watch.js";
-import { order_confirmation, order_intent, order_publication, order_receipt, order_replacement } from "./order-proposals.js";
+import { model_order_intent, order_confirmation, order_intent, order_publication, order_receipt, order_replacement } from "./order-proposals.js";
 import { parse_revision, parse_timestamp_ms } from "./parsers.js";
 import { get_episode_args, list_episodes_args, list_watches_args, search_context_args } from "./session-search.js";
 import type { ContextRecordRef, EpisodeRef, FactAttributionArgs, FactAttributionReceipt, FillRef, OrderRef,
   Revision, SystemVersionRef, TimestampMs, UserInputRef } from "./protocols.js";
 
-const order_item = z.strictObject({ kind: z.literal("order"), intent: order_intent });
+const order_item = z.strictObject({ kind: z.literal("order"), intent: model_order_intent });
 const create_proposal = z.strictObject({ items: z.array(order_item).min(1).max(8) });
-const replace_proposal_items = order_replacement.shape.args.extend({
-  replacements: z.array(z.discriminatedUnion("kind", [order_replacement.shape.args.shape.replacements.element.options[0]
-    .extend({ new_items: create_proposal.shape.items }), order_replacement.shape.args.shape.replacements.element.options[1]])).min(1).max(8),
-  resolves_clarification_refs: z.array(z.uuid()).min(1).max(16).optional(),
-});
+const legacy_order_item = order_item.extend({ intent: z.union([model_order_intent, order_intent]) });
+const compatible_proposal = create_proposal.extend({ items: z.array(legacy_order_item).min(1).max(8) });
+
+function build_order_replacement<Item extends z.ZodType>(item: Item) {
+  const [replace, remove] = order_replacement.shape.args.shape.replacements.element.options;
+  return order_replacement.shape.args.extend({
+    replacements: z.array(z.discriminatedUnion("kind", [replace.extend({ new_items: z.array(item).min(1).max(8) }), remove])).min(1).max(8),
+    resolves_clarification_refs: z.array(z.uuid()).min(1).max(16).optional(),
+  });
+}
+const replace_proposal_items = build_order_replacement(order_item);
+const compatible_replacement = build_order_replacement(legacy_order_item);
 const order_choices = z.strictObject({ choices: z.array(order_confirmation.shape.args).min(1).max(24).refine(choices => {
   const items = choices.flatMap(choice => choice.item_refs);
   return new Set(items).size === items.length;
@@ -88,7 +95,7 @@ const catalog = {
   get_episode: [get_episode_args, "Read one TradingEpisode from this Session with its pinned SystemVersion and readable evidence references."],
   list_watches: [list_watches_args, "List Watch statuses, revisions, due times, and pinned SystemVersions in this Session. Pass an offset for older Watches. These rows confer no approval."],
   get_proposal_view: [z.strictObject({ view_ref: z.uuid() }), "Read an original sealed Session display and its exact items. Reading or quoting never grants confirmation."],
-  create_proposal: [create_proposal, "Present specific orders for separate user confirmation. Core renders account, binding, terms, and risk from each intent. No order is sent."],
+  create_proposal: [create_proposal, "Present specific orders for separate user confirmation. Core selects the target from this Session's current AccountBinding and renders it with the terms and risk."],
   replace_proposal_items: [replace_proposal_items, "When the active user explicitly requests a change to a specific display, supply its current ViewRef, all retained refs and disjoint remove or replace groups. No selection carries over to changed items."],
   record_order_confirmation: [order_choices, "Record all explicit decisions from this active user in one final call. Group by original display and decision. Include only explicitly selected items, each once, even for defer or reject. Clarify unclear scope or conditions. No order is sent."],
   record_evidence: [statement, "Save an unverified claim from this active input with source {kind: 'current_input'}. "
@@ -144,7 +151,8 @@ export const session_request = z.discriminatedUnion("tool_name", [
   command("build_session_context"), command("search_context"), command("list_episodes"), command("get_episode"), command("list_watches"),
   command("record_evidence"), command("record_memory"), command("register_watch"),
   command("cancel_watch"), command("record_clarification_resolution"), command("record_fact_attribution"), command("record_input_processing"),
-  command("get_proposal_view"), command("create_proposal"), command("replace_proposal_items"),
+  command("get_proposal_view"), command("create_proposal").extend({ args: compatible_proposal }),
+  command("replace_proposal_items").extend({ args: compatible_replacement }),
   command("record_order_confirmation").extend({ args: z.union([order_choices, order_confirmation.shape.args]) }),
 ]);
 export type SessionTool = z.infer<typeof session_request>;
