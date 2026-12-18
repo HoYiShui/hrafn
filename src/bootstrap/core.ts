@@ -4,6 +4,8 @@ import { create_simulator_sender } from "../adapters/exchanges/simulator/client.
 import { simulator_fill_quantities } from "../adapters/exchanges/simulator/protocol.js";
 import { route_api_request } from "../adapters/http/api.js";
 import { create_model_config_route } from "../adapters/http/model-config.js";
+import { create_model_provider_route } from "../adapters/http/model-provider.js";
+import { is_provider_management_path } from "../contracts/model-provider.js";
 import { is_model_management_path } from "../contracts/model-config.js";
 import { route_preference_request } from "../adapters/http/preferences.js";
 import { route_tool_request } from "../adapters/http/tools.js";
@@ -68,7 +70,9 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
       const api = config.api;
       const api_auth = api.kind === "enabled" ? api.auth_token : undefined;
       const route_model_config = create_model_config_route(db, path, config.HRAFN_AGENT_CONFIG_PORT, config.TOOL_RUNTIME_TOKEN);
+      const route_model_provider = create_model_provider_route(db, path, config.HRAFN_AGENT_CONFIG_PORT, config.TOOL_RUNTIME_TOKEN, route_model_config);
       const stop_http = api.kind === "enabled" ? await start_http(api, async request => {
+        if (is_provider_management_path(request.pathname)) return route_model_provider(request);
         if (is_model_management_path(request.pathname)) return route_model_config(request);
         if (is_preference_management_path(request.pathname)) return route_preference_request(sessions, request);
         if (!api_auth) reject_http(401, "UNAUTHORIZED");

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { candidate_model_status, model_apply_change, model_apply_input, model_apply_path, model_apply_preview_path, model_config_status,
+import { are_model_parameters_supported, candidate_model_status, model_apply_change, model_apply_input, model_apply_path, model_apply_preview_path, model_config_status,
   model_disable_change, model_disable_path, model_disable_preview_path, model_import_change, model_import_path, model_import_preview, model_status_header,
   model_status_path, model_status_response, session_model_change, session_model_input, session_model_path, session_model_status,
   session_model_status_path, startup_model_target_path, startup_model_target_response, wait_for_model_runs_hint,
@@ -21,10 +21,10 @@ type Status = z.infer<typeof model_config_status>;
 const resource = { resource: "global_messages_model", owner_role: "agent" } as const;
 type StoredSessionConfig = Extract<ReturnType<typeof session_model_config_operations.get_session_model_config.run>, { kind: "session_model_config" }>;
 const session_status_response = session_model_status.extend({ schema_version: z.literal(1) });
-const database_header = "x-hrafn-config-database";
+export const database_header = "x-hrafn-config-database";
 const messages_confirmation = "GLOBAL_MODEL_FOR_NEW_RUNS_WITH_AUTHORIZED_CONVERSATION_CONTEXT";
 
-function get_database_fingerprint(path: string) {
+export function get_database_fingerprint(path: string) {
   return createHash("sha256").update(path).digest("hex");
 }
 
@@ -68,23 +68,42 @@ function get_session_model_scope(pathname: string, prefix: string) {
 }
 
 function build_session_model_status(config: StoredSessionConfig, has_credential?: (selection: ModelSelection) => boolean,
-  startup?: StartupModel): z.infer<typeof session_model_status> {
+  startup?: StartupModel, provider_failure?: Status["failure_reason"]): z.infer<typeof session_model_status> {
   const { scope, desired_version, effective_version, explicit, apply_state, globally_disabled, parameter_preferences } = config;
   const effective = { ...config.effective, value: config.effective.value ?? (startup?.kind === "reference" ? startup.selection : null) };
   const defaults = effective.value ?? (startup?.kind === "legacy" ? startup.parameters : undefined);
   const parameters = defaults ? resolve_model_parameters(parameter_preferences, defaults, effective.source, effective.source_version) : null;
-  const ready = has_credential && (effective.value ? has_credential(effective.value) : startup?.kind === "legacy");
+  const ready = !provider_failure && has_credential && (effective.value ? has_credential(effective.value) : startup?.kind === "legacy");
   return { kind: "session_model_status", resource: "session_messages_model", owner_role: "agent", scope,
     desired_version, effective_version, explicit, effective, parameters, apply_state,
     apply_failure_reason: apply_state === "failed" ? "AGENT_CREDENTIAL_UNAVAILABLE" : null,
     state: globally_disabled ? "disabled" : ready ? "ready_for_new_runs" : "unavailable",
-    failure_reason: globally_disabled || ready ? null : !has_credential ? "AGENT_UNAVAILABLE"
-      : startup?.kind === "unavailable" ? "NO_STARTUP_MODEL" : "AGENT_CREDENTIAL_UNAVAILABLE" };
+    failure_reason: globally_disabled || ready ? null : provider_failure ?? (!has_credential ? "AGENT_UNAVAILABLE"
+      : startup?.kind === "unavailable" ? "NO_STARTUP_MODEL" : "AGENT_CREDENTIAL_UNAVAILABLE") };
 }
 
-function reject_session_model_error(error: { kind: "not_found" | "session_archived" }): never {
-  if (error.kind === "not_found") reject_http(404, "NOT_FOUND");
-  reject_http(409, "SESSION_ARCHIVED");
+export function reject_model_selection_error(error: { kind: "not_found" | "session_archived" | "provider_disabled" | "unsupported_model_parameters" }): never {
+  switch (error.kind) {
+    case "not_found": reject_http(404, "NOT_FOUND");
+    case "session_archived": reject_http(409, "SESSION_ARCHIVED");
+    case "provider_disabled": reject_http(409, "PROVIDER_DISABLED");
+    case "unsupported_model_parameters": reject_http(400, "UNSUPPORTED_MODEL_PARAMETERS");
+  }
+}
+
+async function get_provider_failure(db: Database, signal: AbortSignal, selection: ModelSelection | null,
+  parameters?: { timeout_ms: number; max_tokens: number | null }): Promise<Status["failure_reason"]> {
+  if (!selection?.provider) return null;
+  if (!await db.execute("is_model_provider_enabled", selection.provider.name, signal)) return "PROVIDER_DISABLED";
+  const effective = parameters ?? await db.execute("get_global_model_parameters", selection, signal);
+  return are_model_parameters_supported(selection, effective) ? null : "UNSUPPORTED_MODEL_PARAMETERS";
+}
+
+async function get_session_provider_failure(db: Database, config: StoredSessionConfig, signal: AbortSignal) {
+  const { value, source, source_version } = config.effective;
+  if (!value?.provider) return null;
+  const parameters = resolve_model_parameters(config.parameter_preferences, value, source, source_version);
+  return get_provider_failure(db, signal, value, { timeout_ms: parameters.timeout_ms.value, max_tokens: parameters.max_tokens.value });
 }
 
 export function create_agent_model_probe(db: Database, path: string, get_startup: () => StartupModel,
@@ -99,12 +118,13 @@ export function create_agent_model_probe(db: Database, path: string, get_startup
     if (request.pathname.startsWith(`${session_model_status_path}/`)) {
       const scope = get_session_model_scope(request.pathname, session_model_status_path);
       const config = await db.execute("get_session_model_config", scope, request.signal);
-      if (config.kind !== "session_model_config") reject_session_model_error(config);
+      if (config.kind !== "session_model_config") reject_model_selection_error(config);
       let startup;
       if (config.effective.source === "default" && !config.effective.value) {
         try { startup = get_startup(); } catch { /* Report an unavailable startup credential. */ }
       }
-      return { status: 200, body: build_session_model_status(config, has_credential, startup) };
+      const failure = await get_session_provider_failure(db, config, request.signal);
+      return { status: 200, body: build_session_model_status(config, has_credential, startup, failure) };
     }
     if (request.pathname !== model_import_path && request.pathname !== model_status_path) reject_http(404, "NOT_FOUND");
     // #66 Core parses the exact status shape and uses its desired version to stop the model.
@@ -118,8 +138,9 @@ export function create_agent_model_probe(db: Database, path: string, get_startup
       return { status: 200, body: await build_model_import_preview(db, config, request.signal, startup) };
     }
     const effective_selection = config.effective.selection;
-    const ready = effective_selection ? has_credential(effective_selection) : startup && startup.kind !== "unavailable";
-    const reason = startup?.kind === "unavailable" ? "NO_STARTUP_MODEL" : "AGENT_CREDENTIAL_UNAVAILABLE";
+    const provider_failure = await get_provider_failure(db, request.signal, effective_selection);
+    const ready = !provider_failure && (effective_selection ? has_credential(effective_selection) : startup && startup.kind !== "unavailable");
+    const reason = provider_failure ?? (startup?.kind === "unavailable" ? "NO_STARTUP_MODEL" : "AGENT_CREDENTIAL_UNAVAILABLE");
     const status = config.kind === "disabled" ? build_model_status(config, "disabled", null) : ready
       ? build_model_status(config, "ready_for_new_runs", null, startup?.kind === "reference" ? startup.selection : null)
       : build_model_status(config, "unavailable", reason);
@@ -130,6 +151,7 @@ export function create_agent_model_probe(db: Database, path: string, get_startup
 
 function reply_model_change(result: Result) {
   switch (result.kind) {
+    case "provider_disabled": case "unsupported_model_parameters": case "not_found": reject_model_selection_error(result);
     case "revision_conflict": reject_http(409, "REVISION_CONFLICT");
     case "idempotency_conflict": reject_http(409, "IDEMPOTENCY_CONFLICT");
     case "preview_conflict": reject_http(409, "PREVIEW_CONFLICT");
@@ -170,8 +192,9 @@ export function create_model_config_route(db: Database, path: string, port: numb
         effective_selection: status.effective_version === null ? null : status.selection };
     } catch {
       const latest = await db.execute("get_model_config", undefined, signal);
+      const failure = await get_provider_failure(db, signal, latest.effective.selection);
       return latest.kind === "disabled" ? build_model_status(latest, "disabled", null)
-        : build_model_status(latest, "unavailable", "AGENT_UNAVAILABLE");
+        : build_model_status(latest, "unavailable", failure ?? "AGENT_UNAVAILABLE");
     }
   }
 
@@ -191,14 +214,15 @@ export function create_model_config_route(db: Database, path: string, port: numb
     if (method === "GET" && pathname.startsWith(`${session_model_status_path}/`)) {
       const scope = get_session_model_scope(pathname, session_model_status_path);
       const config = await db.execute("get_session_model_config", scope, signal);
-      if (config.kind !== "session_model_config") reject_session_model_error(config);
+      if (config.kind !== "session_model_config") reject_model_selection_error(config);
       if (config.globally_disabled) return { status: 200, body: build_session_model_status(config) };
       try {
         return { status: 200, body: await get_agent_probe(pathname, session_status_response, signal) };
       } catch {
         const latest = await db.execute("get_session_model_config", scope, signal);
-        if (latest.kind !== "session_model_config") reject_session_model_error(latest);
-        return { status: 200, body: build_session_model_status(latest) };
+        if (latest.kind !== "session_model_config") reject_model_selection_error(latest);
+        const failure = await get_session_provider_failure(db, latest, signal);
+        return { status: 200, body: build_session_model_status(latest, undefined, undefined, failure) };
       }
     }
     if (method === "POST" && pathname.startsWith(`${session_model_path}/`)) {
@@ -210,7 +234,7 @@ export function create_model_config_route(db: Database, path: string, port: numb
         const { selection } = input.data;
         const startup_target = selection ? null : await get_startup_target_for_clear(signal);
         const result = await db.execute("get_session_model_preview", { scope, selection, startup_target }, signal);
-        if (result.kind !== "session_model_preview") reject_session_model_error(result);
+        if (result.kind !== "session_model_preview") reject_model_selection_error(result);
         return { status: 200, body: result };
       }
       const request_id = get_request_id(request);
@@ -219,7 +243,7 @@ export function create_model_config_route(db: Database, path: string, port: numb
       const startup_target = change.data.selection ? null : await get_startup_target_for_clear(signal);
       const result = await db.execute("apply_session_model_config", { scope, change: change.data, request_id, startup_target }, signal);
       switch (result.kind) {
-        case "not_found": case "session_archived": reject_session_model_error(result);
+        case "not_found": case "session_archived": case "provider_disabled": case "unsupported_model_parameters": reject_model_selection_error(result);
         case "revision_conflict": reject_http(409, "REVISION_CONFLICT");
         case "idempotency_conflict": reject_http(409, "IDEMPOTENCY_CONFLICT");
         case "startup_target_unavailable": reject_http(409, "STARTUP_TARGET_UNAVAILABLE");
@@ -256,8 +280,10 @@ export function create_model_config_route(db: Database, path: string, port: numb
       const input = model_apply_input.safeParse(await request.read_json());
       if (!input.success) reject_http(400, "INVALID_MODEL_CHANGE");
       const { selection } = input.data;
-      const { conflict, ...preview } = await db.execute("get_model_apply_preview", selection, signal);
-      return { status: 200, body: { ...resource, kind: "model_apply_preview", ...preview, selection,
+      const result = await db.execute("get_model_apply_preview", selection, signal);
+      if (result.kind !== "model_apply_preview") reject_model_selection_error(result);
+      const { conflict, ...preview } = result;
+      return { status: 200, body: { ...resource, ...preview, selection,
         conflicts: conflict ? [conflict] : [], pending_confirmation: conflict ? [] : [messages_confirmation] } };
     }
     if (method !== "POST" || (pathname !== model_import_path && pathname !== model_disable_path && pathname !== model_apply_path)) {

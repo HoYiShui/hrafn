@@ -17,6 +17,7 @@ import { build_pre_reminder_schema_for_tests, build_pre_session_config_schema_fo
 import { open_fixture_database_for_tests } from "./worker-fixture.js";
 
 const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
+const pre_provider_schema = schema.replace(/-- Model provider resources\.[\s\S]+?(?=PRAGMA user_version)/, "");
 const worker_process = fileURLToPath(new URL("./worker-process.ts", import.meta.url));
 const busy_timeout_ms = 200;
 
@@ -131,7 +132,7 @@ test("independent processes converge on one initialized file and enforce connect
     assert.deepEqual(await proc.exit, [0, null]);
   }
   using db = new DatabaseSync(path);
-  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 38);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 40);
 });
 
 for (const preceding_release of ["model config", "preferences", "market sampling"]) {
@@ -139,7 +140,7 @@ for (const preceding_release of ["model config", "preferences", "market sampling
     const path = join(create_directory_for_tests(), "previous.sqlite");
     {
       using db = new DatabaseSync(path);
-      db.exec(build_pre_reminder_schema_for_tests(schema));
+      db.exec(build_pre_reminder_schema_for_tests(pre_provider_schema));
       db.exec("DROP VIEW model_config_history; DROP TABLE model_config_updates; DROP TABLE run_model_bindings; DROP TABLE model_config_changes;");
       if (preceding_release !== "model config") db.exec("DROP TABLE preference_changes; DROP TABLE preference_requests; DROP TABLE preferences;");
       if (preceding_release === "market sampling") db.exec("DROP TABLE market_watch_state;");
@@ -161,7 +162,7 @@ for (const preceding_release of ["model config", "preferences", "market sampling
 }
 
 // The #66 catalog and SQL used by roles whose connections survive the upgrade.
-const legacy_model_schema = build_pre_reminder_schema_for_tests(schema).replace(/CREATE TABLE model_config_changes \([\s\S]+?(?=CREATE TABLE run_model_bindings)/, `CREATE TABLE model_config_changes (
+const legacy_model_schema = build_pre_reminder_schema_for_tests(pre_provider_schema).replace(/CREATE TABLE model_config_changes \([\s\S]+?(?=CREATE TABLE run_model_bindings)/, `CREATE TABLE model_config_changes (
     version INTEGER PRIMARY KEY CHECK (version IN (1, 2)),
     expected_version INTEGER NOT NULL CHECK (expected_version = version - 1),
     request_id TEXT NOT NULL UNIQUE CHECK (length(request_id) BETWEEN 1 AND 128),
@@ -224,11 +225,31 @@ test("upgrades #66 import and disable receipts as already applied", async () => 
   }
 });
 
+test("opens the C1 database and preserves the current Messages selection and receipt", async () => {
+  const path = join(create_directory_for_tests(), "c1.sqlite");
+  {
+    using sql = new DatabaseSync(path);
+    sql.exec(pre_provider_schema);
+    const catalog = sql.prepare("SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name").all();
+    assert.equal(fingerprint(catalog), "7297953d0159a2bfc543484d1252956002acdbd5f45e9b02f0c05a39dcf8e432");
+    sql.exec("INSERT INTO conversation_scopes (id, kind, created_at) VALUES ('general', 'general', 0)");
+    sql.prepare(legacy_model_write).run(1, 0, import_request.request_id, fingerprint(["import", 0, preview_id]), "import", JSON.stringify(selection), 1);
+  }
+  const db = await open_database(path);
+  try {
+    assert.deepEqual((await db.execute("get_model_config", undefined)).effective, { version: 1, kind: "managed", selection });
+    assert.deepEqual(await db.execute("get_model_config_confirmation", import_request),
+      { kind: "model_config_applied", action: "import", version: 1 });
+  } finally {
+    await db.close();
+  }
+});
+
 test("opens the integrated reminder and model catalog with its original receipts", async () => {
   const path = join(create_directory_for_tests(), "integrated.sqlite");
   {
     using sql = new DatabaseSync(path);
-    sql.exec(build_pre_session_config_schema_for_tests(schema));
+    sql.exec(build_pre_session_config_schema_for_tests(pre_provider_schema));
     const catalog = sql.prepare("SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name").all();
     assert.equal(fingerprint(catalog), "5b5c065caff7a30f16ec2229d4ff39c54e3dee90e9572bb613b3941c9d5530b5");
     sql.exec(`INSERT INTO preferences (scope_key, version, ordinary_reminders) VALUES ('global', 1, 0);
@@ -260,7 +281,7 @@ test("Core-first upgrade keeps unadopted selections off an already-open #66 Agen
   const core = await open_database(path);
   try {
     const preview = await core.execute("get_model_apply_preview", candidate);
-    assert.ok(preview.preview_id);
+    assert.ok(preview.kind === "model_apply_preview" && preview.preview_id);
     const request = { action: "apply", request_id: "new-candidate",
       change: { confirmed: true, expected_version: 1, preview_id: preview.preview_id, selection: candidate } } as const;
     assert.equal((await core.execute("get_model_config", undefined)).version, 1);
@@ -274,7 +295,7 @@ test("Core-first upgrade keeps unadopted selections off an already-open #66 Agen
     assert.deepEqual([failed.apply_state, failed.effective.selection], ["failed", selection]);
     assert.deepEqual(read.get(), original);
     const next_preview = await core.execute("get_model_apply_preview", candidate);
-    assert.ok(next_preview.preview_id);
+    assert.ok(next_preview.kind === "model_apply_preview" && next_preview.preview_id);
     const next_request = { ...request, request_id: "valid-candidate",
       change: { ...request.change, expected_version: 2, preview_id: next_preview.preview_id } };
     assert.equal((await core.execute("apply_model_config", { request: next_request, selection: null })).kind, "model_config_applied");
@@ -283,7 +304,7 @@ test("Core-first upgrade keeps unadopted selections off an already-open #66 Agen
     assert.deepEqual(read.get(), original);
 
     const last_preview = await core.execute("get_model_apply_preview", candidate);
-    assert.ok(last_preview.preview_id);
+    assert.ok(last_preview.kind === "model_apply_preview" && last_preview.preview_id);
     const last_request = { ...request, request_id: "pending-at-stop",
       change: { ...request.change, expected_version: 3, preview_id: last_preview.preview_id } };
     assert.equal((await core.execute("apply_model_config", { request: last_request, selection: null })).kind, "model_config_applied");
@@ -339,7 +360,9 @@ test("Agent-first upgrade accepts immediate disable from an already-open #66 Cor
     assert.equal(dispatch_run_model(dispatch, false, handoff), undefined);
     const stopped = await agent.execute("get_model_config", undefined);
     assert.deepEqual([stopped.kind, stopped.version, stopped.effective.version], ["disabled", 2, 2]);
-    assert.equal((await agent.execute("get_model_apply_preview", selection)).conflict, "MODEL_DISABLED");
+    const preview = await agent.execute("get_model_apply_preview", selection);
+    assert.equal(preview.kind, "model_apply_preview");
+    assert.equal(preview.conflict, "MODEL_DISABLED");
   } finally {
     await agent.close();
   }

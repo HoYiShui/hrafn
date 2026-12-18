@@ -77,6 +77,12 @@ export function identify_schema(db: DatabaseSync, schema_sql?: string) {
   const expected = reference.prepare(catalog_query).all();
   const current_catalog = JSON.stringify(expected);
   if (catalog === current_catalog) return { kind: "current" } as const;
+  const provider_objects = expected.filter(({ tbl_name }) => tbl_name === "model_providers" || tbl_name === "model_provider_requests");
+  const provider_sql = provider_objects.flatMap(({ sql }) => typeof sql === "string" ? [sql] : []);
+  const pre_provider = expected.filter(row => !provider_objects.includes(row));
+  if (provider_sql.length && catalog === JSON.stringify(pre_provider)) {
+    return { kind: "upgradeable", sql: provider_sql.join(";\n") } as const;
+  }
   const fingerprint = createHash("sha256").update(catalog).digest("hex");
   if (fingerprint === combined_model_v1_catalog) {
     const model_objects = expected.filter(({ tbl_name }) =>
@@ -92,12 +98,13 @@ export function identify_schema(db: DatabaseSync, schema_sql?: string) {
       "DROP TABLE previous_model_config_changes",
       ...build_preference_upgrade(expected, objects, false),
       ...get_session_config_schema(expected),
+      ...provider_sql,
     ].join(";\n") } as const;
   }
   // Recognize only the exact catalog from each earlier release. An older
   // preference receipt cannot identify its scope or field, so add no rows.
-  let preceding = expected.filter(row => row.tbl_name !== "session_model_config_changes");
-  const upgrade_sql = get_session_config_schema(expected);
+  let preceding = pre_provider.filter(row => row.tbl_name !== "session_model_config_changes");
+  const upgrade_sql = [...get_session_config_schema(expected), ...provider_sql];
   const additions = [model_update_objects, ["model_config_changes", "run_model_bindings"], ["preference_changes"],
     ["preferences", "preference_requests"], ["market_watch_state"]];
   for (const [index, names] of additions.entries()) {

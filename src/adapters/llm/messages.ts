@@ -24,6 +24,11 @@ const request = z.strictObject({ model: z.string(), max_tokens: z.int().positive
   tools: z.array(z.strictObject({ name: z.string(), description: z.string(), input_schema: z.looseObject({ type: z.literal("object") }) })),
 });
 
+const probe_request = z.strictObject({ model: z.string(), max_tokens: z.literal(1),
+  messages: z.tuple([z.strictObject({ role: z.literal("user"), content: z.literal("Ping") })]) });
+const probe_reply = z.object({ type: z.literal("message"), role: z.literal("assistant"), id: z.string().min(1),
+  content: z.array(z.object({ type: z.string() })), stop_reason: z.enum(["end_turn", "max_tokens", "stop_sequence"]) });
+
 type AgentConfig = Extract<RoleConfig, { kind: "agent" }>;
 const messages_path = "/v1/messages";
 export const default_messages_base_url = "https://api.anthropic.com";
@@ -58,7 +63,7 @@ export function create_messages_client(config: AgentConfig, selection?: ModelSel
     : { apiKey: config.ANTHROPIC_API_KEY, baseURL: config.ANTHROPIC_BASE_URL ?? default_messages_base_url };
   const client = new Anthropic({ ...auth, maxRetries: 0, timeout, logLevel: "off", fetchOptions: { redirect: "error" } });
   return async function request_model(request_json: string, shutdown: AbortSignal, can_dispatch: () => boolean,
-    scope: "general" | "session", dispatch_model?: ModelDispatch) {
+    scope: "general" | "session" | "probe", dispatch_model?: ModelDispatch) {
     const deadline = performance.now() + timeout;
     const signal = AbortSignal.any([shutdown, AbortSignal.timeout(timeout)]);
     let dispatched = false;
@@ -112,10 +117,14 @@ export function create_messages_client(config: AgentConfig, selection?: ModelSel
       }
     } });
     try {
-      const body: MessagesRequest = request.parse(JSON.parse(request_json));
+      const body: MessagesRequest = (scope === "probe" ? probe_request : request).parse(JSON.parse(request_json));
       const response = await authorized.post<Message>(messages_path, { body, signal }).asResponse();
       const response_json = await response.text();
       if (sent_key !== undefined) reject_credential_echo(response_json, sent_key);
+      if (scope === "probe") {
+        probe_reply.parse(JSON.parse(response_json));
+        return { kind: "reply" as const, reply: { response_json: "", tools: [] } };
+      }
       const { tools } = scope === "session" ? parse_session_reply(response_json) : parse_general_reply(response_json);
       return { kind: "reply" as const, reply: { response_json, tools } };
     } catch (error) {
