@@ -5,12 +5,21 @@
 双击 **Hrafn.app**。也可以打开 **Hrafn.dmg**，直接从镜像启动。默认显示两条离线示例会话。K 线由程序生成，发送只写入本次窗口的聊天记录，不访问网络，也没有 Agent 回复。
 
 1. 选 **Long Position** 或 **Short Position**。在图上按下确定入场点，拖到另一端后松开。横向距离决定时间范围，纵向距离决定止盈幅度。单击可使用默认范围。初始止损距离是止盈距离的一半。
-2. 拖动三条线分别调整止盈、入场、止损。拖动入场线两端调整时间。拖动填色区移动整个标注。拖空白处平移，滚轮或双指捏合缩放，双击空白处或点 **复位** 返回最近的 K 线。
+2. 拖动三条线分别调整止盈、入场、止损。拖动入场线两端调整时间。拖动填色区移动整个标注。
 3. 输入框自动附上新标注。点附件的 **×** 仅移除附件。点图形后选 **Add to Chat** 可再次附加。垃圾桶会移除图形和它的草稿附件。
 4. 输入问题，按 Enter 发送，Shift+Enter 换行。每条消息最多附加 8 个标注。也可以只发标注。发送前的改动会同步到附件。
 5. 在 **Chat** 点历史附件，查看发送时的只读快照。点 **返回当前图表** 恢复之前的视口。切换会话不会串用草稿、附件或图形。
 
 桌面只显示本次打开窗口后发送的消息。退出会清空窗口内的草稿、图形和本地记录。已交给 Core 的消息不会因此撤回。
+
+## 读图与缩放
+
+- 将光标移到 K 线上。上方显示该根的开、高、低、收和相对开盘的涨跌。底轴显示开盘时间（UTC），右轴默认吸附收盘价。彩色虚线代表本次加载的最后一根已收盘 K 线，不是实时成交价。
+- 拖动空白处或在触控板上横向滚动平移。用滚轮或双指捏合，以光标所在时间为中心缩放。左右拖动底轴可单独缩放时间。
+- 价格轴默认适配可见 K 线和标注。上下拖动右轴切换为手动范围，此时可以上下平移图表。双击右轴恢复自动范围。双击绘图区或点 **回到最新** 恢复初始视口，不重新请求行情。
+- 点右上角齿轮，切换网格、最新价线、开高低收、收盘吸附、空心阳线和自动价格范围。**恢复默认** 只重置显示设置，不删除标注。设置随当前会话保留到退出。
+
+样式和操作参考 TradingView [Lightweight Charts v5.4.0](https://github.com/tradingview/lightweight-charts/tree/v5.4.0) 的[默认选项](https://github.com/tradingview/lightweight-charts/tree/v5.4.0/src/api/options)、[蜡烛图示例](https://github.com/tradingview/lightweight-charts/blob/v5.4.0/website/examples/series-types/candlestick.js)和[时间轴教程](https://github.com/tradingview/lightweight-charts/blob/v5.4.0/website/tutorials/customization/time-scale.mdx)。采用同色实体和影线，初始间距约 10 个逻辑像素，右侧留白便于画图。渲染仍用原生 Ely/GPUI，不加载 JavaScript 或 WebView。
 
 ## 连接已授权的开发 Session
 
@@ -40,6 +49,11 @@ cargo build --locked
 
 ```sh
 cargo run --locked --example window -- target/shots \
+  move,700,100 shot,default move,756,338 shot,hover \
+  wheel,756,338,3 pinch,756,338,0.6 shot,zoom hscroll,756,338,160 shot,pan \
+  down,1100,309 drag,1100,200 up,1100,200 shot,manual double,1100,245 \
+  click,836,94 click,1128,92 shot,settings click,1010,137 shot,no-grid \
+  click,1060,338 click,602,100 shot,reset \
   click,929,92 down,404,336 drag,580,198 up,580,198 \
   click,1040,92 down,758,272 drag,940,420 up,940,420 \
   click,382,675 mark,zhisun shot,composition commit,止损放在哪里？ shot,draft \
@@ -48,4 +62,4 @@ cargo run --locked --example window -- target/shots \
 
 验收入口按 1184 × 784 窗口的逻辑像素派发事件。`mark` 和 `commit` 调用 AppKit 文本输入接口，不选择系统输入法或操作候选窗。它不编入交付的 App。仓库检查在工作树根目录执行 `mise exec -- pnpm check`。
 
-Geist 字体按 [OFL](assets/OFL.txt) 使用。Reicon 的四个 Outline 图标按 [MIT](assets/REICON-LICENSE) 使用。
+Geist 字体按 [OFL](assets/OFL.txt) 使用。Reicon 的 Outline 图标按 [MIT](assets/REICON-LICENSE) 使用。

@@ -1,7 +1,12 @@
 use super::*;
 use crate::annotation::Direction;
 use ely_chat::SendButton;
-use ely_core::{forms::Enter, primitives::FocusScope};
+use ely_core::{
+    buttons::{Button, ButtonVariant},
+    forms::{Enter, Switch},
+    overlays::Popover,
+    primitives::{FocusRing, FocusScope, Tooltip},
+};
 use gpui::prelude::FluentBuilder;
 
 const INK: u32 = 0x181818;
@@ -51,6 +56,102 @@ fn title(text: String) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
         .truncate()
         .child(text)
+}
+
+fn chart_settings(chart: &Entity<Chart>, cx: &App) -> Popover {
+    let trigger = button("chart-settings-trigger", false)
+        .w(px(44.))
+        .border_1()
+        .border_color(transparent_black())
+        .role(Role::Button)
+        .aria_label("图表设置")
+        .tab_index(0)
+        .focus_ring(cx)
+        .tooltip(Tooltip::text("图表设置"))
+        .child(icon(include_bytes!("../../assets/gear.svg")));
+    let chart = chart.clone();
+    let trigger_chart = chart.clone();
+    Popover::with_opener(
+        ("chart-settings", chart.entity_id()),
+        |toggle| {
+            trigger.on_click(move |_, window, cx| {
+                trigger_chart.update(cx, |chart, cx| {
+                    chart.cancel();
+                    cx.notify();
+                });
+                toggle(window, cx);
+            })
+        },
+        move |_, _, cx| {
+            let settings = chart.read(cx).settings;
+            let switch = |id: &'static str, label: &'static str, on, set: fn(&mut _, bool)| {
+                let chart = chart.clone();
+                Switch::new(id, on)
+                    .label(label)
+                    .on_change(move |on, _, cx| {
+                        chart.update(cx, |c, cx| {
+                            let mut settings = c.settings;
+                            set(&mut settings, on);
+                            c.apply_settings(settings);
+                            cx.notify();
+                        });
+                    })
+            };
+            div()
+                .w(px(176.))
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(switch("grid", "网格线", settings.grid, |s, on| {
+                    s.grid = on
+                }))
+                .child(switch(
+                    "last-price",
+                    "最新价线",
+                    settings.last_price,
+                    |s, on| {
+                        s.last_price = on;
+                    },
+                ))
+                .child(switch("ohlc", "开高低收", settings.ohlc, |s, on| {
+                    s.ohlc = on
+                }))
+                .child(switch(
+                    "magnet",
+                    "十字光标吸附",
+                    settings.magnet,
+                    |s, on| {
+                        s.magnet = on;
+                    },
+                ))
+                .child(switch(
+                    "hollow-up",
+                    "空心阳线",
+                    settings.hollow_up,
+                    |s, on| {
+                        s.hollow_up = on;
+                    },
+                ))
+                .child(switch(
+                    "auto-scale",
+                    "价格轴自动缩放",
+                    settings.auto_scale,
+                    |s, on| {
+                        s.auto_scale = on;
+                    },
+                ))
+                .child(
+                    Button::new("reset-chart-settings", "恢复默认")
+                        .variant(ButtonVariant::Ghost)
+                        .on_click(move |_, _, cx| {
+                            chart.update(cx, |c, cx| {
+                                c.apply_settings(Default::default());
+                                cx.notify();
+                            });
+                        }),
+                )
+        },
+    )
 }
 
 impl Desktop {
@@ -185,6 +286,17 @@ impl Desktop {
                     }),
             );
         } else {
+            let e = entity.clone();
+            tools = tools.child(
+                button("return-to-latest", false)
+                    .child("回到最新")
+                    .on_click(move |_, _, cx| {
+                        e.update(cx, |c, cx| {
+                            c.reset();
+                            cx.notify();
+                        })
+                    }),
+            );
             for (label, direction) in [
                 ("Long Position", Direction::Long),
                 ("Short Position", Direction::Short),
@@ -203,17 +315,7 @@ impl Desktop {
                         }),
                 );
             }
-            let e = entity.clone();
-            tools = tools.child(
-                button("reset", false)
-                    .child("复位")
-                    .on_click(move |_, _, cx| {
-                        e.update(cx, |c, cx| {
-                            c.reset();
-                            cx.notify();
-                        })
-                    }),
-            );
+            tools = tools.child(chart_settings(entity, cx));
         }
         let mut detail = row().h(px(40.)).flex_shrink_0().gap(px(8.));
         let d = &c.drawings;
