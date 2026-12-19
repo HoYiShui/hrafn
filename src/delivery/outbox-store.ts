@@ -44,7 +44,7 @@ const receipt_outcome = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("pin_conflict"), bot_message_id: id.nullable() }),
   z.object({ kind: z.literal("pin_unverified"), retry_at: instant, reason: pin_verification_reason }),
   z.object({ kind: z.literal("rejected"), retry_at: instant.nullable(),
-    reason: z.enum(["remote_rejected", "pin_conflict", ...pin_verification_reason.options]) }),
+    reason: z.enum(["remote_rejected", "credential_unavailable", "pin_conflict", ...pin_verification_reason.options]) }),
 ]);
 
 // Older absence receipts could be saved while the original pin was still in flight.

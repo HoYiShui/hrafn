@@ -37,7 +37,7 @@ Look for `episodes replay_pass=3 skipped=0 cancelled=0 cleanup=ok` and `scratch 
 
 To investigate a missing reminder, run `mise exec -- .cursor/skills/verify-hrafn/verify inspect`. This [offline walkthrough](.cursor/skills/verify-hrafn/features/inspect.md) distinguishes a condition that never triggered, a deliberate decision to stay silent, and a delivery failure.
 
-We recommend [Magpie](https://github.com/yetone/magpie) for model access. Set the agent’s `ANTHROPIC_BASE_URL` to the local gateway (default `http://127.0.0.1:3425`) and `LLM_MODEL` to the full model ID. With Magpie Remote, keep the remote prefix and leave the forwarding host online. You can also connect directly to an Anthropic Messages provider. When upgrading, set `ANTHROPIC_MAX_TOKENS` before startup if your provider requires `max_tokens`.
+Use the [credential CLI](src/cli/README.md#manage-business-credentials) to add a Messages Provider in Core and select a model. For [Magpie](https://github.com/yetone/magpie) on Omarchy, use the local base URL (typically `http://127.0.0.1:3425`) and the complete model ID including the Remote prefix. Magpie can forward over Tailscale to the Mac. Direct HTTPS Providers use the same Adapter.
 
 To send your own messages, [configure the database, tool service, and model authentication](src/bootstrap/README.md). Set up [Telegram](src/adapters/telegram/README.md) or the [CLI](docs/SESSION_CONVERSATION.md#在本机发送一条合成消息), then run `mise exec -- pnpm dev --roles=core,agent`. On Telegram, send `/session Pullback` in an authorized topic to start a session.
 
@@ -46,12 +46,12 @@ To send your own messages, [configure the database, tool service, and model auth
 ```mermaid
 flowchart TD
   Clients["Telegram · CLI / HTTP"] <--> Core["core · Intake, permissions and delivery"]
-  Core <-->|ToolRuntime| Agent["agent · Conversations"]
+  Core <-->|ToolRuntime + Model Invoker| Agent["agent · Conversations"]
   Core <--> DB[("SQLite · Sessions, reminders and fills")]
   Core -->|Approved simulation| Simulator["Local exchange simulator"]
   Core -->|Time-limited grant and per-item approval| Testnet["Hyperliquid Testnet"]
   Testnet -->|Read-only data| Reconciler
-  Agent <-->|Messages| Model["Language model"]
+  Core <-->|Messages| Model["Language model"]
   Agent <-->|Checkpoints| DB
   DB <-->|Checks and results| Reconciler["reconciler · Order checks"]
   Simulator -->|Read-only data| Reconciler
@@ -64,7 +64,7 @@ flowchart TD
   class DB state
 ```
 
-`core` saves each message in the Inbox before returning a receipt. `agent` resumes from a checkpoint and submits results through restricted tools in `core`. It holds no exchange credentials. `core` sends Telegram replies through the Outbox. CLI clients can retrieve results by request ID.
+`core` saves each message in the Inbox before returning a receipt. `agent` resumes from a checkpoint and submits results through restricted tools in `core`. It receives no business credentials. `core` sends Telegram replies through the Outbox. CLI clients can retrieve results by request ID.
 
 If a simulated order submission times out, `reconciler` can look it up by its original identifier even while `core` is offline. It can record what it finds but cannot resubmit the order.
 
@@ -93,22 +93,21 @@ mise exec -- pnpm check
 <details>
 <summary>Test a General conversation</summary>
 
-Run `mise exec -- pnpm test:general` to start separate `core` and `agent` processes with a temporary database and local stand-ins for Messages and Telegram. The [General replay](tests/recovery/README.md#06-general-回放) covers message delivery, retries, and restarts.
+Run `mise exec -- pnpm test:general` to start separate `core` and `agent` processes with a temporary database and local stand-ins for Messages and Telegram. The [General replay](tests/recovery/README.md#06-general-回放) covers message delivery, downstream failures, and restart recovery.
 
 For a manual test, start a local Messages replay service in a clean environment. Set `REPLAY_PORT` to its listening port. This example generates disposable test credentials.
 
 ```bash
-export HRAFN_DB_PATH="$(mktemp -d)/general.sqlite"
+export HRAFN_DB_PATH="$(cd "$(mktemp -d)" && pwd -P)/general.sqlite"
 export API_PORT=8000 TOOL_RUNTIME_PORT=8001
 export API_AUTH_TOKEN="$(openssl rand -hex 32)"
 export TOOL_RUNTIME_TOKEN="$(openssl rand -hex 32)"
-export ANTHROPIC_API_KEY="$(openssl rand -hex 32)"
-export ANTHROPIC_BASE_URL="http://127.0.0.1:${REPLAY_PORT:?set local replay port}"
-export LLM_MODEL=synthetic-messages LLM_TIMEOUT_MS=30000
+export CONFIG_AUTH_TOKEN="$(openssl rand -hex 32)"
+export HRAFN_CONFIG_DIR="${HRAFN_DB_PATH}.config"
 mise exec -- pnpm dev --roles=core,agent
 ```
 
-In another terminal with the same `API_PORT` and `API_AUTH_TOKEN`, send a message and look up the receipt. Reuse the request ID to check the result later.
+In another terminal sharing the same port and both API tokens, [add and select a Provider](src/cli/README.md#select-a-messages-model). Use the loopback URL `http://127.0.0.1:<REPLAY_PORT>`, a disposable key and the model ID `synthetic-messages`. Send a message and reuse the request ID to check the result.
 
 ```bash
 printf '%s' 'How is the service running?' | mise exec -- pnpm --silent hrafn send --request-id demo-1

@@ -12,4 +12,4 @@
 
 如果请求已保存，最后一次检查拦截了派发，`model_calls` 将状态设为 `failed`，`error_json.kind` 记为 `not_dispatched`。该次不追加失败 checkpoint，不占用模型尝试次数。重新获准后沿用原请求。已交给 `fetch` 的在途请求无法撤回。
 
-同一输入最多执行 12 个模型步骤。每步最多尝试三次。重启发现仍为 `running` 的模型请求时，agent 先记录 `response_lost`，用同一步骤的持久 checkpoint 核对剩余次数。次数用尽或回复截断时，Run 失败，原输入保留为 `pending`。详见[恢复测试](../../tests/recovery/README.md#06-general-回放)。
+同一输入最多执行 12 个模型步骤。下游返回错误、超时或断连后，用户可修正配置、重试或换模型。只有进程中断等未记录最终结果的情况沿用原步至多三次的恢复预算。重启发现仍为 `running` 的模型请求时，agent 先记录 `response_lost`，用同一步骤的持久 checkpoint 核对剩余次数。次数用尽或回复截断时，Run 失败，原输入保留为 `pending`。详见[恢复测试](../../tests/recovery/README.md#06-general-回放)。

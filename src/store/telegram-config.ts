@@ -3,12 +3,13 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { request_id } from "../adapters/http/protocol.js";
 import { telegram_target } from "../adapters/telegram/protocol.js";
-import { telegram_change, telegram_confirmation_args, telegram_credential_ref, telegram_failure, telegram_settings,
+import { telegram_change, telegram_confirmation_args, telegram_failure, telegram_settings,
   telegram_version, type TelegramChange, type TelegramSettings } from "../contracts/telegram-config.js";
 import { define_operation } from "./db-operation.js";
 
 const resource = { resource: "telegram", owner_role: "core" } as const;
-const startup_input = z.object({ settings: telegram_settings, fingerprint: z.string().nullable() });
+const startup_input = z.object({ settings: telegram_settings });
+const credential_identity = telegram_settings.pick({ bot_id: true, api_base: true }).nullable();
 type Startup = z.infer<typeof startup_input>;
 const stored_change = z.object({ version: telegram_version, expected_version: telegram_version, request_id,
   fingerprint: z.string(), settings_json: z.string(), apply_state: z.enum(["pending", "applied", "failed"]),
@@ -65,7 +66,8 @@ function get_route_preview(db: DatabaseSync, operation: Extract<TelegramChange, 
   return { previous_target, conflict: allocated ? "TOPIC_ALREADY_ROUTED" : null };
 }
 
-function get_telegram_preview(db: DatabaseSync, startup: Startup, operation: TelegramChange) {
+function get_telegram_preview(db: DatabaseSync, startup: Startup, operation: TelegramChange,
+  candidate: z.infer<typeof credential_identity>) {
   const { desired, effective } = get_telegram_config(db);
   const source = desired ? "managed" as const : "startup" as const;
   // Once an instance has managed state, its startup authorization cannot be reapplied.
@@ -91,7 +93,9 @@ function get_telegram_preview(db: DatabaseSync, startup: Startup, operation: Tel
     case "rotate":
       if (!desired && startup.settings.enabled) conflict = "IMPORT_STARTUP_FIRST";
       else if (is_credential_revoked(db, operation.credential_ref)) conflict = "CREDENTIAL_REVOKED";
-      target = { ...current, credential_ref: operation.credential_ref };
+      else if (!candidate || !candidate.bot_id || (current.bot_id && current.api_base !== candidate.api_base)) conflict = "CREDENTIAL_UNAVAILABLE";
+      else if (current.bot_id && current.bot_id !== candidate.bot_id) conflict = "BOT_IDENTITY_MISMATCH";
+      else target = { ...current, ...candidate, credential_ref: operation.credential_ref };
       break;
     case "allow":
       if (!desired && startup.settings.enabled) conflict = "IMPORT_STARTUP_FIRST";
@@ -108,15 +112,14 @@ function get_telegram_preview(db: DatabaseSync, startup: Startup, operation: Tel
     conflict ??= "CHANGE_PENDING";
   }
   const expected_version = desired?.version ?? 0;
-  const preview_id = digest({ operation, expected_version, target, previous_target, conflict,
-    startup_fingerprint: source === "startup" ? startup.fingerprint : null });
+  const preview_id = digest({ operation, expected_version, target, previous_target, conflict });
   return { ...resource, kind: "telegram_preview" as const, source, operation, expected_version, target, previous_target, preview_id,
     conflicts: conflict ? [conflict] : [], pending_confirmation: conflict ? [] : ["UPDATE_INSTANCE_TELEGRAM"] };
 }
 
-function build_confirmation(version: number, id: string, pending: boolean, imported_credential = false) {
+function build_confirmation(version: number, id: string, pending: boolean) {
   return { ...resource, kind: "telegram_confirmation" as const, request_id: id, desired_version: version,
-    state: pending ? "pending" as const : "applied" as const, imported_credential };
+    state: pending ? "pending" as const : "applied" as const };
 }
 
 function needs_verification(action: TelegramChange["action"], target: TelegramSettings) {
@@ -125,31 +128,22 @@ function needs_verification(action: TelegramChange["action"], target: TelegramSe
 
 export const telegram_config_operations = {
   get_telegram_config: define_operation("read", z.undefined(), get_telegram_config),
-  get_telegram_preview: define_operation("read", z.object({ startup: startup_input, operation: telegram_change }),
-    (db, { startup, operation }) => get_telegram_preview(db, startup, operation)),
+  get_telegram_preview: define_operation("read", z.object({ startup: startup_input, operation: telegram_change, candidate: credential_identity }),
+    (db, { startup, operation, candidate }) => get_telegram_preview(db, startup, operation, candidate)),
   apply_telegram_config: define_operation("write", z.object({ startup: startup_input, change: telegram_confirmation_args,
-    candidate_ref: telegram_credential_ref.nullable(), candidate_bot_id: telegram_settings.shape.bot_id, now: z.int().nonnegative() }),
-  (db, { startup, change, candidate_ref, candidate_bot_id, now }) => {
+    candidate: credential_identity, now: z.int().nonnegative() }),
+  (db, { startup, change, candidate, now }) => {
     const { request_id: id, operation, expected_version, preview_id } = change;
     const fingerprint = digest({ operation, expected_version, preview_id });
     const prior = read_change(db.prepare("SELECT * FROM telegram_config_changes WHERE request_id=?").get(id));
     if (prior) return prior.fingerprint === fingerprint
       ? build_confirmation(prior.version, id, needs_verification(prior.operation.action, prior.settings))
       : { kind: "idempotency_conflict" as const };
-    const preview = get_telegram_preview(db, startup, operation);
+    const preview = get_telegram_preview(db, startup, operation, candidate);
     if (expected_version !== preview.expected_version) return { kind: "revision_conflict" as const };
     if (preview_id !== preview.preview_id) return { kind: "preview_conflict" as const };
     if (preview.conflicts.length) return { kind: "config_conflict" as const, code: preview.conflicts[0]! };
-    const settings = { ...preview.target };
-    if (operation.action === "import" && settings.enabled) {
-      if (!candidate_ref) return { kind: "config_conflict" as const, code: "CREDENTIAL_UNAVAILABLE" };
-      settings.credential_ref = candidate_ref;
-    }
-    if (operation.action === "rotate") {
-      if (!candidate_bot_id) return { kind: "config_conflict" as const, code: "CREDENTIAL_UNAVAILABLE" };
-      if (settings.bot_id && settings.bot_id !== candidate_bot_id) return { kind: "config_conflict" as const, code: "BOT_IDENTITY_MISMATCH" };
-      settings.bot_id = candidate_bot_id;
-    }
+    const settings = preview.target;
     if (operation.action === "route" || operation.action === "unroute") {
       const target = operation.action === "unroute" ? { channel: "http" }
         : telegram_target.parse({ channel: "telegram", chat_id: operation.chat_id, topic: { kind: "topic", topic_id: operation.topic_id } });
@@ -157,11 +151,15 @@ export const telegram_config_operations = {
     }
     const version = expected_version + 1;
     const pending = needs_verification(operation.action, settings);
-    const revoked = operation.action === "revoke" ? get_telegram_config(db).effective?.settings.credential_ref ?? null : null;
+    let revoked = null;
+    if (operation.action === "revoke") {
+      const { effective } = get_telegram_config(db);
+      revoked = (effective?.settings ?? startup.settings).credential_ref;
+    }
     db.prepare(`INSERT INTO telegram_config_changes (version,expected_version,request_id,fingerprint,operation_json,settings_json,
       revoked_credential_ref,changed_at,apply_state) VALUES (?,?,?,?,?,?,?,?,?)`).run(
       version, expected_version, id, fingerprint, JSON.stringify(operation), JSON.stringify(settings), revoked, now, pending ? "pending" : "applied");
-    return build_confirmation(version, id, pending, operation.action === "import" && settings.enabled);
+    return build_confirmation(version, id, pending);
   }),
   settle_telegram_config_if_latest: define_operation("write", z.object({ version: telegram_version, reason: telegram_failure.nullable() }),
     (db, { version, reason }) => db.prepare(`UPDATE telegram_config_changes SET apply_state=?,failure_reason=?

@@ -15,7 +15,7 @@ const telegram_integer_fields = new Set(["id", "update_id", "message_id", "messa
 
 type TelegramMethod = "sendMessage" | "getChat" | "pinChatMessage" | "unpinChatMessage" | "editMessageText" | "getMe";
 export type TelegramResult = { kind: "ok"; value: unknown }
-  | { kind: "rejected"; retry_after_ms: number | null } | { kind: "unknown" };
+  | { kind: "rejected"; retry_after_ms: number | null } | { kind: "unknown" } | { kind: "credential_unavailable" };
 
 async function read_telegram_json(body: AsyncIterable<Uint8Array> | null): Promise<unknown> {
   if (!body) return;
@@ -35,7 +35,7 @@ async function read_telegram_json(body: AsyncIterable<Uint8Array> | null): Promi
 }
 
 export function create_telegram_client(
-  token: string, base_url = "https://api.telegram.org", tls?: { ca: Parameters<typeof create_telegram_https_transport>[0] },
+  credential: string | (() => string | undefined), base_url = "https://api.telegram.org", tls?: { ca: Parameters<typeof create_telegram_https_transport>[0] },
 ) {
   const post_https = create_telegram_https_transport(tls?.ca);
   async function post(url: URL, body: string, signal: AbortSignal, timeout_ms: number) {
@@ -57,12 +57,24 @@ export function create_telegram_client(
     method: TelegramMethod | "getUpdates", args: object, signal: AbortSignal, timeout_ms: number,
   ): Promise<TelegramResult> {
     try {
+      const token = typeof credential === "string" ? credential : credential();
+      if (!token) return { kind: "credential_unavailable" };
       const response = await post(new URL(`${base_url}/bot${token}/${method}`), JSON.stringify(args), signal, timeout_ms);
       if (!response) return { kind: "unknown" };
       const { status, body } = response;
       const parsed = telegram_envelope.safeParse(await read_telegram_json(body));
       if (!parsed.success) return { kind: "unknown" };
-      if (status >= 200 && status < 300 && parsed.data.ok) return { kind: "ok", value: parsed.data.result };
+      if (status >= 200 && status < 300 && parsed.data.ok) {
+        const result = parsed.data.result;
+        if (method === "getUpdates" && Array.isArray(result)) {
+          const updates = telegram_updates.safeParse(result);
+          if (!updates.success) return { kind: "unknown" };
+          return { kind: "ok", value: updates.data.map(update => JSON.stringify(update).includes(token)
+            ? { update_id: update.update_id } : update) };
+        }
+        if (JSON.stringify(result)?.includes(token)) return { kind: "unknown" };
+        return { kind: "ok", value: result };
+      }
       if (!parsed.data.ok && status === parsed.data.error_code && status >= 400 && status < 500) {
         const retry_after_ms = status === 429 ? Math.max(1000, (parsed.data.parameters?.retry_after ?? 1) * 1000) : null;
         return { kind: "rejected", retry_after_ms };

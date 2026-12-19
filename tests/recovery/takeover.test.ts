@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -113,7 +113,7 @@ async function run_recovery_for_tests(args: string[]) {
 test("one restored backup preserves and controls the original attempt, Watch and pending proposal", { timeout: 90_000 }, async t => {
   const evidence_dir = process.env.HRAFN_TAKEOVER_EVIDENCE_DIR;
   const summary_path = evidence_dir === undefined ? undefined : get_private_path(join(evidence_dir, "summary.json"));
-  const work = mkdtempSync(join(tmpdir(), "hrafn-takeover-"));
+  const work = mkdtempSync(join(realpathSync(tmpdir()), "hrafn-takeover-"));
   const roles: ReturnType<typeof run_entry_for_tests>[] = [];
   t.after(async () => {
     try {
@@ -136,7 +136,7 @@ test("one restored backup preserves and controls the original attempt, Watch and
   t.after(() => simulator.dispose());
   const { read_access, send_access } = await simulator.start();
   const send_env = { HRAFN_SIM_SEND_PORT: String(send_access.port), HRAFN_SIM_SEND_TOKEN: send_access.token };
-  const source_core = source.launch({ ...subprocess_env, ...tg.env, ...send_env, HRAFN_SIM_FAULT: "drop_reply" });
+  const source_core = source.launch({ ...subprocess_env, ...tg.env_for_database(source.db), ...send_env, HRAFN_SIM_FAULT: "drop_reply" });
   await wait_for_role_ready_for_tests(source_core, "core_ready");
   using original_db = new DatabaseSync(source.db, { readOnly: true, timeout: 1000 });
   tg.updates.push(telegram_message_for_tests(1, "/session synthetic takeover", { thread: topic_id }));
@@ -346,7 +346,7 @@ test("one restored backup preserves and controls the original attempt, Watch and
     AND json_extract(e.payload_json,'$.watch_ref')=?`);
   assert.deepEqual(timer_follow.all(timer_ref), []);
   const core_started = performance.now();
-  const restored_core = target.launch({ ...subprocess_env, ...tg.env });
+  const restored_core = target.launch({ ...subprocess_env, ...tg.env_for_database(target.db) });
   const first_query = get_first_receipt_for_tests(() => target.api(approval_receipt_path), core_started);
   const scanned = wait_for_for_tests(() => read_watch(timer_ref).status === "completed"
     && timer_follow.get(timer_ref)?.status === "sent", startup_deadline_ms)
@@ -410,7 +410,7 @@ test("one restored backup preserves and controls the original attempt, Watch and
   assert.equal(original_jobs[0]?.item_id, item_ref);
   assert.equal(original_jobs[0]?.status, "succeeded");
   await stop_role_for_tests(restored_core);
-  const replay_core = target.launch({ ...tg.env, ...(!summary_path && send_env) });
+  const replay_core = target.launch({ ...tg.env_for_database(target.db), ...(!summary_path && send_env) });
   await wait_for_role_ready_for_tests(replay_core, "core_ready");
   const restarted_receipts = await verify_receipts();
   function callback(update: number, user = user_id, thread = topic_id) {

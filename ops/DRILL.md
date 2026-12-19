@@ -26,7 +26,7 @@
      --confirmed-ids "$drill_root/bundle/confirmed-ids.json" --output "$drill_root/restored/drill.sqlite"
    ```
 
-演练使用正式 core、agent 和 reconciler 启动入口。模型回复固定，所有 HTTP 限于回环地址，reconciler 没有待核对任务。Telegram 和交易发送均未配置。源库与恢复角色使用独立的临时认证，备份只含合成消息和相应运行记录。bootstrap 和各角色使用演练创建的私有临时目录，并禁用 `tsx` 磁盘缓存。运行结束后会清理该目录和临时库。强制终止时，父目录可能留有 `.hrafn-drill-*` 临时目录。
+演练使用正式 core、agent 和 reconciler 启动入口。模型回复固定，所有 HTTP 限于回环地址，reconciler 没有待核对任务。Telegram 和交易发送均未配置。源库与恢复角色使用不同的临时通道令牌，共用演练私有目录里通过管理接口写入的合成 Provider，备份只含合成消息和相应运行记录。bootstrap 和各角色使用演练创建的私有临时目录，并禁用 `tsx` 磁盘缓存。运行结束后会清理该目录和临时库。强制终止时，父目录可能留有 `.hrafn-drill-*` 临时目录。
 
 命令仅接受输出目录。生产备份脱敏、保留原交易含义、恢复原权限、订单或 Watch 接续、真实多端鉴权、目标 Linux 和断电都超出演练范围。完整备份和授权 Trace 摘要各自遵守原有流程。详见 [授权 Trace 导出](TRACE_EXPORT.md)。
 

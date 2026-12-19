@@ -36,7 +36,7 @@ chat09b result --scope "session:$sid" --request-id demo-ask-09b
 | `failed` | 读 `notice`，按下文核对原输入和已保存的记录。失败不解除确认限制。 |
 | `no_reply` | 这条输入已处理，无回复正文。主动放弃或结束讨论后，原请求也返回此状态。 |
 
-升级时请先更新 core，再更新 agent。旧版 core 不支持 Session 对话。若你试用过 09b 的早期版本，生成回答期间新增证据可能让旧版本保存一份无法被模型服务接受的续接请求。升级会保留原请求，重试耗尽后用 `result` 查失败提示，按下表核对已保存的效果。
+升级须停止所有旧角色，按[凭据迁移说明](../src/bootstrap/README.md#从旧配置迁移)恢复模型配置。恢复保留原请求，失败后用 `result` 查提示，按下表核对已保存的效果。
 
 ## 处理被拒绝的确认
 
@@ -79,7 +79,7 @@ core 按当前输入中每段完全相同的 Memory 内容核对最后一次提�
 
 core 重新检查 Watch 的适用性。Watch 保留触发来源，不重复发送固定提醒，不能冒充用户、关闭澄清或批准操作。系统和绑定仍走[结构化确认](SESSION_BINDINGS.md#分别确认系统和绑定)。阶段 10 允许对话工具呈现订单提案并记录当前用户的明确选择。批准止于登记待办。[提案与独立批准](ORDER_PROPOSALS.md)
 
-General、Session 和 Watch 的新请求默认省略 `max_tokens`，由网关或模型服务决定输出长度。直连服务要求该字段时，在 agent 启动前显式设置 `ANTHROPIC_MAX_TOKENS`。重试已保存的请求时保留原字段和值。面向用户的回复正文上限仍是 4096 字符。上游返回 `stop_reason=max_tokens` 表示回复已截断，agent 结束该模型步骤，丢弃整批回复和工具调用。固定提醒由 core 投递，普通观察可用 `no_reply` 结束。
+General、Session 和 Watch 的新 Run 在领取时固定[模型选择和参数](../src/cli/README.md#select-a-messages-model)。恢复已保存的请求时保留原字段和值。下游失败后由用户决定是否重试。面向用户的回复正文上限仍是 4096 字符。上游返回 `stop_reason=max_tokens` 表示回复已截断，agent 结束该模型步骤，丢弃整批回复和工具调用。固定提醒由 core 投递，普通观察可用 `no_reply` 结束。
 
 ## 09b 验证记录
 

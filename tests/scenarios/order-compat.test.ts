@@ -234,7 +234,7 @@ test("shutdown cancels a waiting button and replay refuses an unknown send outco
   assert.equal(f.delivery()?.status, "response_lost");
   assert.equal(f.delivery()?.result_remote_message_id, null);
   f.release();
-  const restarted = await f.f.start(f.tg.env);
+  const restarted = await f.f.start(f.tg.env_for_database(f.f.db));
   await wait_for_for_tests(() => f.acknowledged(2));
   assert.equal(f.result(2).reason, "invalid_display");
   const stored = f.update(2);
@@ -242,7 +242,7 @@ test("shutdown cancels a waiting button and replay refuses an unknown send outco
   assert.ok(restarted.child.kill("SIGTERM"));
   assert.equal((await restarted.finished).status, 0);
   const calls_before_replay = f.tg.calls.length;
-  await f.f.start(f.tg.env);
+  await f.f.start(f.tg.env_for_database(f.f.db));
   await wait_for_for_tests(() => f.tg.calls.slice(calls_before_replay).some(call => call.method === "getUpdates" && call.args.offset === 3));
   assert.deepEqual(f.update(2), stored);
   assert.deepEqual(f.decisions(), []);
@@ -285,7 +285,7 @@ test("legacy Topic text keeps its Inbox identity when Telegram redelivers it wit
   const reply = { ...self_reply, message: { ...self_reply.message, reply_to_message: current_message } };
   tg.updates.splice(0, tg.updates.length, replay, reply);
   message(4, "/binding");
-  await f.start(tg.env);
+  await f.start(tg.env_for_database(f.db));
   await wait_for_for_tests(() => inbox(4)?.semantic_status === "processed");
   assert.deepEqual(inbox(2), stored);
   assert.equal(inbox(3), undefined, "redelivery must not turn an unrecorded message_id into valid self-reply evidence");

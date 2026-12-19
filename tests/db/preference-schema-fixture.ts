@@ -1,3 +1,7 @@
+export function build_pre_provider_test_schema_for_tests(schema: string): string {
+  return schema.replace(/CREATE TABLE provider_test_requests[\s\S]+?(?=PRAGMA user_version = 1;)/, "");
+}
+
 export function build_pre_exchange_schema_for_tests(schema: string): string {
   return schema.replace(/CREATE TABLE exchange_connections \([\s\S]+?(?=CREATE TABLE telegram_config_changes|-- Model provider resources\.|PRAGMA user_version = 1;)/, "");
 }

@@ -16,7 +16,7 @@ const markup = z.object({ inline_keyboard: z.array(z.array(z.object({ text: z.st
 test("a second /session in the same Topic records a reply without creating another Session", async t => {
   const tg = await create_telegram_fixture_for_tests(t);
   const f = await create_core_fixture_for_tests(t);
-  const core = await f.start(tg.env);
+  const core = await f.start(tg.env_for_database(f.db));
   using db = new DatabaseSync(f.db, { readOnly: true });
   const sessions = db.prepare(`SELECT s.id,s.route_json,t.name,c.id scope_ref FROM trading_sessions s
     JOIN trading_systems t ON t.id=s.system_id JOIN conversation_scopes c ON c.session_id=s.id ORDER BY t.name`);
@@ -50,7 +50,7 @@ test("a second /session in the same Topic records a reply without creating anoth
   assert.equal(core.child.kill("SIGTERM"), true);
   assert.equal((await core.finished).status, 0);
   const after_restart = tg.calls.length;
-  await f.start(tg.env);
+  await f.start(tg.env_for_database(f.db));
   await wait_for_for_tests(() => tg.calls.slice(after_restart).some(call => call.method === "getUpdates" && call.args.offset === 3));
   assert.deepEqual(inbox.get("2"), second);
   assert.equal(db.prepare("SELECT count(*) n FROM inbox_events").get()?.n, 2);
@@ -106,7 +106,7 @@ function topic_for_tests(tg: Awaited<ReturnType<typeof create_telegram_fixture_f
 test("Telegram only accepts the displayed button in its authorized Topic and replays it once", async (t) => {
   const tg = await create_telegram_fixture_for_tests(t);
   const f = await create_core_fixture_for_tests(t);
-  const core = await f.start(tg.env);
+  const core = await f.start(tg.env_for_database(f.db));
   using db = new DatabaseSync(f.db, { readOnly: true });
   const { message, delivered, button } = topic_for_tests(tg, db);
   tg.updates.push(telegram_message_for_tests(1, "/session forbidden", { thread: topic_id, user: 999 }));
@@ -139,7 +139,7 @@ test("Telegram only accepts the displayed button in its authorized Topic and rep
   await core.finished;
   const count = tg.messages.size;
   message(12, "/bind demo-empty");
-  const restarted = await f.start(tg.env);
+  const restarted = await f.start(tg.env_for_database(f.db));
   const empty = await delivered(/合成快照为空/);
   assert.equal(tg.messages.size, count + 1);
   assert.equal(db.prepare("SELECT count(*) n FROM proposal_decisions").get()?.n, 3);
@@ -166,7 +166,7 @@ test("Telegram only accepts the displayed button in its authorized Topic and rep
   restarted.child.kill("SIGTERM");
   assert.equal((await restarted.finished).status, 0);
   message(17, "/withdraw all");
-  await f.start(tg.env);
+  await f.start(tg.env_for_database(f.db));
   await delivered(/格式有误/);
   assert.equal(tg.messages.size, before_replay + 1);
   const original = await f.cli(["result", `--request-id=${chat_id}:14`, "--scope", `session:${session}`, "--telegram-user", String(user_id)]);
@@ -180,7 +180,7 @@ test("Telegram only accepts the displayed button in its authorized Topic and rep
 test("Topic recovers a lost binding reply after SIGKILL and requires separate unbind approval", async t => {
   const tg = await create_telegram_fixture_for_tests(t);
   const f = await create_core_fixture_for_tests(t);
-  const core = f.launch(tg.env, "src/bootstrap/role-process.ts");
+  const core = f.launch(tg.env_for_database(f.db), "src/bootstrap/role-process.ts");
   await wait_for_for_tests(() => core.stdout.includes('"kind":"core_ready"'));
   using db = new DatabaseSync(f.db, { readOnly: true });
   const { message, delivered, button } = topic_for_tests(tg, db);
@@ -200,7 +200,7 @@ test("Topic recovers a lost binding reply after SIGKILL and requires separate un
   assert.ok(core.child.kill("SIGKILL"));
   assert.equal((await core.finished).signal, "SIGKILL");
   assert.equal(tg.messages.size, 2);
-  await f.start(tg.env);
+  await f.start(tg.env_for_database(f.db));
   button(4, display);
   const repeated = await delivered(/已处理/);
   message(5, "/unbind");
@@ -257,7 +257,7 @@ test("Topic recovers a lost binding reply after SIGKILL and requires separate un
 test("Topic drops a queued binding lookup when the requesting user loses access", async t => {
   const tg = await create_telegram_fixture_for_tests(t);
   const f = await create_core_fixture_for_tests(t);
-  const core = await f.start(tg.env);
+  const core = await f.start(tg.env_for_database(f.db));
   using db = new DatabaseSync(f.db, { readOnly: true });
   const { message, delivered, button } = topic_for_tests(tg, db);
   message(1, "/session access");
@@ -275,7 +275,7 @@ test("Topic drops a queued binding lookup when the requesting user loses access"
   await wait_for_for_tests(() => lookup.get()?.attempts === 1 && lookup.get()?.status === "queued");
   core.child.kill("SIGTERM");
   assert.equal((await core.finished).status, 0);
-  await f.start({ ...tg.env, TELEGRAM_ALLOWED_USER_IDS: "43" });
+  await f.start({ ...tg.env_for_database(f.db), TELEGRAM_ALLOWED_USER_IDS: "43" });
   tg.updates.push(telegram_message_for_tests(5, "/session", { thread: topic_id, user: 43 }));
   await delivered(/当前绑定.*demo-open/, active.id);
   await wait_for_for_tests(() => ["sent", "cancelled"].includes(String(lookup.get()?.status)));
@@ -287,7 +287,7 @@ for (const revoked of [true, false]) {
   test(`Topic rechecks rate-limited Session replies after restart (sender ${revoked ? "revoked" : "allowed"})`, async t => {
     const tg = await create_telegram_fixture_for_tests(t);
     const f = await create_core_fixture_for_tests(t);
-    const core = f.launch(tg.env, "src/bootstrap/role-process.ts");
+    const core = f.launch(tg.env_for_database(f.db), "src/bootstrap/role-process.ts");
     await wait_for_for_tests(() => core.stdout.includes('"kind":"core_ready"'));
     using db = new DatabaseSync(f.db, { readOnly: true });
     const { message, delivered, button } = topic_for_tests(tg, db);
@@ -343,7 +343,7 @@ for (const revoked of [true, false]) {
     tg.updates.length = 0;
     tg.hooks.delete("sendMessage");
 
-    const restarted = await f.start(revoked ? { ...tg.env, TELEGRAM_ALLOWED_USER_IDS: "43" } : tg.env);
+    const restarted = await f.start(revoked ? { ...tg.env_for_database(f.db), TELEGRAM_ALLOWED_USER_IDS: "43" } : tg.env_for_database(f.db));
     tg.updates.push(telegram_message_for_tests(11, "/binding", { thread: topic_id, user: 43 }));
     await delivered(/本话题当前未绑定/u);
     const terminal = (row: ReturnType<typeof reply_status.get>) => row?.status === "sent" || row?.status === "cancelled";
@@ -373,7 +373,7 @@ for (const revoked of [true, false]) {
     assert.equal((await restarted.finished).status, 0);
     const before_replay = tg.calls.length;
     tg.updates.splice(0, tg.updates.length, ...updates);
-    await f.start(tg.env);
+    await f.start(tg.env_for_database(f.db));
     await wait_for_for_tests(() => tg.calls.slice(before_replay).some(c => c.method === "getUpdates" && c.args.offset === 11));
     tg.updates.push(telegram_message_for_tests(12, "/session fresh", { thread: topic_id, user: 43 }));
     const fresh = await delivered(/已存在.*original/u, Math.max(...tg.messages.keys()));
@@ -390,7 +390,7 @@ test("Topic cancels queued Session replies when their bot or Topic route changes
   const tg = await create_telegram_fixture_for_tests(t);
   const next_bot = await create_telegram_fixture_for_tests(t, 782);
   const f = await create_core_fixture_for_tests(t);
-  const core = await f.start(tg.env);
+  const core = await f.start(tg.env_for_database(f.db));
   using db = new DatabaseSync(f.db, { readOnly: true });
   const { message, delivered } = topic_for_tests(tg, db);
   message(1, "/session original");
@@ -417,7 +417,7 @@ test("Topic cancels queued Session replies when their bot or Topic route changes
   await wait_for_retry("2");
   assert.equal(core.child.kill("SIGTERM"), true);
   assert.equal((await core.finished).status, 0);
-  const rotated = await f.start(next_bot.env);
+  const rotated = await f.start(next_bot.env_for_database(f.db));
   await wait_for_terminal("2");
   assert.equal(next_bot.calls.filter(c => c.method === "sendMessage").length, 0);
   assert.equal(next_bot.messages.size, 0);
@@ -432,7 +432,7 @@ test("Topic cancels queued Session replies when their bot or Topic route changes
   assert.equal(writer.prepare("UPDATE trading_sessions SET route_json=json_set(route_json,'$.topic.topic_id',?)")
     .run(String(moved)).changes, 1);
   const before_restart = next_bot.calls.length;
-  await f.start(next_bot.env);
+  await f.start(next_bot.env_for_database(f.db));
   await wait_for_terminal("3");
   assert.equal(next_bot.calls.slice(before_restart).filter(c => c.method === "sendMessage").length, 0);
   assert.equal(next_bot.messages.size, 0);
@@ -450,7 +450,7 @@ for (const state of ["closing", "active"] as const) {
     await using sessions = await start_session_runtime(f.db);
     const store = await open_database(f.db);
     using db = new DatabaseSync(f.db, { readOnly: true });
-    const client = create_telegram_client(tg.token, tg.env.TELEGRAM_API_BASE_URL);
+    const client = create_telegram_client(tg.token, tg.api_base);
     const access = { source: `telegram:${tg.token.split(":")[0]}`, chats: new Set([String(chat_id)]), users: new Set([String(user_id)]) };
     const shutdown = new AbortController();
     const loops = [poll_telegram(store, client, access, { connected: false, last_poll_at: null }, sessions, shutdown.signal),

@@ -69,7 +69,7 @@ async function setup_scheduling_for_tests(t: TestContext, session_access_fault: 
         return;
       }
     }
-    assert.ok(req.url === "/v1/session/access" || req.url === "/v1/general/access" || req.url === "/v1/tools");
+    assert.ok(req.url === "/v1/session/access" || req.url === "/v1/general/access" || req.url === "/v1/tools" || req.url === "/v1/model/invoke");
     const response = await fetch(`http://127.0.0.1:${tools.TOOL_RUNTIME_PORT}${req.url}`, {
       method: "POST", headers: { authorization: `Bearer ${tools.TOOL_RUNTIME_TOKEN}`, "content-type": "application/json" },
       body, signal: AbortSignal.timeout(4000),
@@ -80,8 +80,8 @@ async function setup_scheduling_for_tests(t: TestContext, session_access_fault: 
   });
   async function start_agent() {
     const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: core.db,
-      TOOL_RUNTIME_PORT: String(tool_port), ANTHROPIC_API_KEY: randomUUID(), LLM_MODEL: model,
-      ANTHROPIC_BASE_URL: `http://127.0.0.1:${model_port}`, LLM_TIMEOUT_MS: "2000" });
+      TOOL_RUNTIME_PORT: String(tool_port), TEST_MODEL_KEY: randomUUID(), TEST_MODEL: model,
+      TEST_MODEL_URL: `http://127.0.0.1:${model_port}`, TEST_MODEL_TIMEOUT: "2000" });
     t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
     await wait_for_for_tests(() => agent.stdout.includes("agent_ready"));
   }

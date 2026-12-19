@@ -33,9 +33,9 @@ test("offline units use the dispatcher and keep role configuration and activatio
     assert.doesNotMatch(unit, /^(?:Wants=|Requires=|\[Install\])/m);
   }
 
-  const api = randomUUID(), tools = randomUUID(), model = randomUUID(), query = randomUUID();
-  const core: NodeJS.ProcessEnv = { ...parseEnv(read_sample_for_tests("core.env.example")), API_AUTH_TOKEN: api, TOOL_RUNTIME_TOKEN: tools };
-  const agent: NodeJS.ProcessEnv = { ...parseEnv(read_sample_for_tests("agent.env.example")), TOOL_RUNTIME_TOKEN: tools, ANTHROPIC_API_KEY: model };
+  const api = randomUUID(), tools = randomUUID(), query = randomUUID();
+  const core: NodeJS.ProcessEnv = { ...parseEnv(read_sample_for_tests("core.env.example")), API_AUTH_TOKEN: api, CONFIG_AUTH_TOKEN: randomUUID(), TOOL_RUNTIME_TOKEN: tools };
+  const agent: NodeJS.ProcessEnv = { ...parseEnv(read_sample_for_tests("agent.env.example")), TOOL_RUNTIME_TOKEN: tools };
   const reconciler = parseEnv(read_sample_for_tests("reconciler.env.example"));
   assert.equal(core.HRAFN_DB_PATH, "/var/lib/hrafn/hrafn.sqlite");
   assert.equal(agent.HRAFN_DB_PATH, core.HRAFN_DB_PATH);
@@ -43,7 +43,8 @@ test("offline units use the dispatcher and keep role configuration and activatio
   assert.equal(agent.TOOL_RUNTIME_PORT, core.TOOL_RUNTIME_PORT);
   assert.notEqual(core.API_PORT, core.TOOL_RUNTIME_PORT);
   assert.equal(core.API_HOST, "127.0.0.1");
-  assert.equal(new URL(z.string().parse(agent.ANTHROPIC_BASE_URL)).hostname, "127.0.0.1");
+  assert.equal(core.HRAFN_CONFIG_DIR, "/var/lib/hrafn/config");
+  assert.equal(agent.HRAFN_CONFIG_DIR, undefined);
   assert.equal(parse_role_config_for_startup("reconciler", reconciler).kind, "error");
   const configured = { core, agent, reconciler: { ...reconciler, HRAFN_SIM_READ_PORT: "8003", HRAFN_SIM_READ_TOKEN: query } };
   for (const role of roles) {
@@ -106,7 +107,7 @@ test("a stalled poll retains its last success until restart while the Telegram p
     response.writeHead(503).end();
     return true;
   });
-  const env = { ...subprocess_env, ...tg.env, TELEGRAM_HEALTH_CHAT_ID: String(chat_id) };
+  const env = { ...subprocess_env, ...tg.env_for_database(f.db), TELEGRAM_HEALTH_CHAT_ID: String(chat_id) };
   const core = await f.start(env);
   const health_schema = z.object({ telegram: z.object({ connected: z.boolean(), last_poll_at: z.int().nullable() }),
     pin: z.object({ enabled: z.literal(true), actual: z.array(z.object({ state: z.string() })) }) });

@@ -19,7 +19,7 @@ const confirm = (view_ref: string, item_refs: string[], decision = "approve") =>
 async function setup_orders_for_tests(t: TestContext, topic = false) {
   const app = await create_core_fixture_for_tests(t);
   const tg = topic ? await create_telegram_fixture_for_tests(t) : undefined;
-  await app.start(tg?.env);
+  await app.start(tg?.env_for_database(app.db));
   const db = new DatabaseSync(app.db, { timeout: 500 });
   db.exec("PRAGMA foreign_keys=ON");
   t.after(() => db.close());

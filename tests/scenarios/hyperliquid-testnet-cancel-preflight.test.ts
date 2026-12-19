@@ -11,6 +11,7 @@ import { z } from "zod";
 import type { TestnetGrant } from "../../src/contracts/hl-testnet.js";
 import { order_publication } from "../../src/contracts/order-proposals.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { create_testnet_credential_for_tests } from "./hyperliquid-testnet-credentials.js";
 
 const account_address = `0x${"a".repeat(40)}`;
 const synthetic_key = `0x${createHash("sha256").update("offline cancel preflight fixture").digest("hex")}`;
@@ -105,8 +106,9 @@ for (const scenario of cases) test(`Testnet cancel preflight: ${scenario}`, { ti
   t.after(() => { release_status(); server.closeAllConnections(); server.close(); assert.deepEqual(failures, []); });
   const address = server.address();
   assert.ok(address && typeof address !== "string");
-  const env = { HRAFN_HL_TESTNET_EXECUTE: "true", HRAFN_HL_TESTNET_GRANT: JSON.stringify(grant),
-    HRAFN_HL_TESTNET_SIGNING_KEY: synthetic_key, HL_TESTNET_FIXTURE_URL: `http://127.0.0.1:${address.port}`,
+  const credential = create_testnet_credential_for_tests(app.db, synthetic_key);
+  const env = { ...credential, HRAFN_HL_TESTNET_EXECUTE: "true", HRAFN_HL_TESTNET_GRANT: JSON.stringify(grant),
+    HL_TESTNET_FIXTURE_URL: `http://127.0.0.1:${address.port}`,
     HRAFN_HL_READ_REF: account_ref, HYPERLIQUID_NETWORK: "TESTNET", HYPERLIQUID_ACCOUNT_ADDRESS: account_address };
   const core = await app.start(env, entry);
   const post = async (path: string, body: object) => response_body.parse(await (await app.api(path,

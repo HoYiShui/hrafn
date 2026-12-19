@@ -2,15 +2,15 @@
 
 ## 在本机授权和撤销
 
-1. 为每个要接入的账户选择一个固定的 UUID。将对应配置加入 core 的启动环境，再按 Session 手册启动 core 并启用本机 `API_AUTH_TOKEN`。[启动独立服务](SESSION_BINDINGS.md#启动独立服务)
+1. 为每个要接入的账户选择一个固定的 UUID。按 Session 手册启动 core，按下表配置来源，管理命令使用 `CONFIG_AUTH_TOKEN`，读取授权用普通 `API_AUTH_TOKEN`。[启动独立服务](SESSION_BINDINGS.md#启动独立服务)
 
    | 来源 | core 配置 |
    | --- | --- |
    | Hyperliquid | `HRAFN_HL_READ_REF` 为选定的 UUID。`HYPERLIQUID_ACCOUNT_ADDRESS` 为账户地址。`HYPERLIQUID_NETWORK` 默认为 `TESTNET`，可设为 `MAINNET`。 |
-   | Backpack | `HRAFN_BP_READ_REF` 为选定的 UUID。`BACKPACK_ACCOUNT_ID` 为账户标识。`BACKPACK_API_KEY` 和 `BACKPACK_API_SECRET` 使用交易所签发的只读凭据。当前 adapter 使用 `MAINNET`。 |
+   | Backpack | 用[管理 CLI](../src/cli/README.md#manage-business-credentials) 的 `credential exchange add` 注册 `backpack_read`。ID 是选定的 UUID。输入账号标识与交易所签发的只读密钥。当前 adapter 使用 `MAINNET`。 |
    | 公开 BTC 盘口 | `HRAFN_MARKET` 取 `hyperliquid`、`hyperliquid-testnet` 或 `backpack`。可独立于账户配置启用。 |
 
-2. 将 `account_ref` 设为对应的 `HRAFN_HL_READ_REF` 或 `HRAFN_BP_READ_REF`。在客户端环境中设置同一个 `API_AUTH_TOKEN` 和 `API_PORT`。查看授权状态，核对 `account_ref`、`exchange`、`network` 和 `can_grant`。
+2. 将 `account_ref` 设为对应的 `HRAFN_HL_READ_REF` 或 Backpack 凭据 ID。在客户端环境中设置同一个 `API_AUTH_TOKEN` 和 `API_PORT`。查看授权状态，核对 `account_ref`、`exchange`、`network` 和 `can_grant`。
 
    ```sh
    mise exec -- pnpm --silent hrafn account-read "$account_ref"

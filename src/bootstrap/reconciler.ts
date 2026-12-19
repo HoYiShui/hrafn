@@ -1,9 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
 import { create_simulator_reader } from "../adapters/exchanges/simulator/client.js";
-import { create_telegram_client } from "../adapters/telegram/client.js";
-import type { outbox_operations } from "../delivery/outbox-store.js";
-import { run_outbox } from "../delivery/outbox-worker.js";
 import { connect_database, type DatabaseClient } from "../store/db-client.js";
 import { retry_database_while_busy } from "../store/db.js";
 import { reconcile_submission, type reconciliation_operations } from "../trading/reconciliation.js";
@@ -49,25 +46,18 @@ export async function start_reconciler(config: Extract<RoleConfig, { kind: "reco
     process.umask(0o077);
     const path = resolve_core_database(database);
     using lock = accesses.length ? acquire_core_lock(path) : undefined;
-    const db = await connect_database<typeof reconciliation_operations & typeof testnet_reconciliation_operations & typeof outbox_operations>(
+    const db = await connect_database<typeof reconciliation_operations & typeof testnet_reconciliation_operations>(
       new URL("./reconcile-worker.ts", import.meta.url), path,
       { busy_timeout_ms: 1000, max_attempts: 1 },
     );
     try {
       if (shutdown.signal.aborted) return;
-      for (const { account_ref } of accesses) await db.execute("recover_outbox", { now: Date.now(), account_ref }, shutdown.signal);
       process.stdout.write(`${JSON.stringify({ kind: "reconciler_ready" })}\n`);
       if (accesses.length) {
-        const { TELEGRAM_BOT_TOKEN: bot, TELEGRAM_ALLOWED_CHAT_IDS: chats, TELEGRAM_ALLOWED_USER_IDS: users } = config;
-        const notify = config.HRAFN_HL_TESTNET_NOTIFY === "true" && bot && chats && users
-          ? { source: `telegram:${bot.slice(0, bot.indexOf(":"))}`, chats: new Set(chats), users: new Set(users) } : undefined;
         const stop_tasks = new AbortController();
         const signal = AbortSignal.any([shutdown.signal, stop_tasks.signal]);
-        const tasks = accesses.map(access => run_testnet_reconciliation(db, access, signal, !!notify));
-        if (notify && bot) {
-          const client = create_telegram_client(bot, config.TELEGRAM_API_BASE_URL);
-          for (const testnet_access of accesses) tasks.push(run_outbox(db, client, notify, signal, { testnet_access }));
-        }
+        const notify = config.HRAFN_HL_TESTNET_NOTIFY === "true";
+        const tasks = accesses.map(access => run_testnet_reconciliation(db, access, signal, notify));
         try {
           await Promise.all(tasks);
         } finally {

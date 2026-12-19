@@ -151,7 +151,7 @@ test("the first fresh bid can complete a degraded Watch and retain its recovery 
   const bid = sample(50, "90");
   record(bid, batch);
   record(bid, batch);
-  await f.start(tg.env);
+  await f.start(tg.env_for_database(f.db));
   await wait_for_for_tests(() => [...tg.messages.values()].some(row => String(row.text).includes("买一价 90，已低于 100")));
   const completed = state.get();
   assert.equal(completed?.status, "completed");
@@ -304,7 +304,7 @@ test("late delivery cannot use a previous review generation or send it after rec
   outbox_operations.record_outbox_outcome.run(writer, { ...claim, now: Date.now(), outcome: { kind: "deferred" } });
   t.mock.timers.reset();
   writer.prepare("UPDATE outbox_messages SET next_attempt_at=? WHERE status='queued'").run(Date.now());
-  await f.start(tg.env);
+  await f.start(tg.env_for_database(f.db));
   await wait_for_for_tests(() => db.prepare("SELECT count(*) n FROM outbox_messages WHERE status='sent' AND dedupe_key LIKE 'follow:%'").get()?.n === 1);
   await wait_for_for_tests(() => db.prepare("SELECT status FROM outbox_messages WHERE id=?").get(previous.id)?.status === "cancelled");
   const sent = [...tg.messages.values()].filter(row => String(row.text).includes("计划复查"));
@@ -341,7 +341,7 @@ test("recovery retires pre-upgrade wake-ups left behind by a cancelled observati
     SELECT ?,'session_driver',scope_id,?,'{}',1,'queued',received_at,1,received_at FROM inbox_events WHERE kind='watch'
     AND json_extract(processing_json,'$.kind')='inapplicable'`).run(randomUUID(), `session_driver:${randomUUID()}`);
   assert.equal(db.prepare(live).get()?.n, 1);
-  await f.start(tg.env);
+  await f.start(tg.env_for_database(f.db));
   await wait_for_for_tests(() => db.prepare(live).get()?.n === 0, 1300);
 });
 
@@ -362,7 +362,7 @@ test("pending and active legacy text conditions expire without stopping valid re
       SELECT ?,session_id,system_id,pinned_version_id,kind,?,scope_json,registration_json,capability_status,?,1,created_at
       FROM watches WHERE id=?`).run(randomUUID(), JSON.stringify(old), status, ref);
   }
-  await f.start(tg.env);
+  await f.start(tg.env_for_database(f.db));
   await wait_for_for_tests(() => db.prepare("SELECT count(*) n FROM watches WHERE status='cancelled'").get()?.n === 2);
   const fresh = await register({ purpose: "注册仍可用", trigger: mark });
   await wait_for_for_tests(() => db.prepare("SELECT status FROM watches WHERE id=?").get(fresh)?.status === "active");

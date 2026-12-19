@@ -38,3 +38,7 @@
 Session 用 `POST /v1/session/access` 核验当前工作，经 `POST /v1/tools` 提交 `kind: session_tool`。两个接口都使用独立的回环工具端口和工具令牌。
 
 `POST /v1/general/access` 和 `POST /v1/tools` 仅在独立的回环端口上接受 `TOOL_RUNTIME_TOKEN`。外部 API 令牌不能调用[内部工具](../../tool_runtime/README.md)。前者只接受 `scope`、`run_ref` 和 `claim_generation`。core 查出当前输入，按实时渠道权限返回 `input_ref`、`allowed` 和本次启动的随机 `core_instance`。该 UUID 只标识授权来源。回包不含渠道白名单或凭据。缺失或无法核实实例时，agent 暂停派发并重新申请授权。授权后，`receipts` 包含尚未收尾批次中已成功的原工具回执。无权时该数组为空。后者按模型已保存的调用映射登记和提交工具。
+
+`POST /v1/model/invoke` 共用内部端口，仅接受 `claim`、`model_call_ref`、`core_instance`。Core 重新核对当前租约、输入授权、未完成的步骤和 Run 绑定。地址、认证和请求内容都来自 Core 核准的记录。
+
+[凭据管理](../../cli/README.md#manage-business-credentials)使用外部回环端口的 `POST /v1/config/credentials` 和独立 `CONFIG_AUTH_TOKEN`。CLI 与其他管理客户端共用同一个[命令与回执契约](../../contracts/credentials.ts)。普通 API 令牌和工具令牌均无管理权。

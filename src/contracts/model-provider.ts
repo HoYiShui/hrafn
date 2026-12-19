@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { messages_base_url, model_credential_ref } from "../adapters/llm/model-credentials.js";
-import { model_parameter_fields, preference_scope } from "./preferences.js";
+import { config_preview_id, model_parameter_fields, preference_scope } from "./preferences.js";
 
 export const provider_path = "/v1/config/providers";
 export const model_catalog_path = "/v1/config/models";
@@ -37,17 +37,14 @@ export const model_choice = z.strictObject({ name: provider_name, model: model_n
 export const model_use_input = z.strictObject({ scope: preference_scope, choice: model_choice.nullable() }).refine(({ scope, choice }) =>
   choice !== null || scope.kind === "session");
 export const provider_confirmation = z.strictObject({ confirmed: z.literal(true), expected_version: version,
-  preview_id: z.string().regex(/^[a-f0-9]{64}$/) });
-export const provider_add_change = provider_input.extend(provider_confirmation.shape);
-export const provider_disable_change = provider_selector.extend(provider_confirmation.shape);
+  preview_id: config_preview_id });
 export const provider_test_change = provider_test_input.extend(provider_confirmation.shape);
 export const model_use_change = z.strictObject({ ...model_use_input.shape, ...provider_confirmation.shape })
   .refine(({ scope, choice }) => choice !== null || scope.kind === "session");
-export const provider_preview = z.strictObject({ kind: z.literal("provider_preview"), action: z.enum(["add", "disable", "test"]),
+export const provider_preview = z.strictObject({ kind: z.literal("provider_preview"), action: z.literal("test"),
   expected_version: version, preview_id: provider_confirmation.shape.preview_id, name: provider_name, protocol: z.literal("messages"),
-  base_url: provider_input.shape.base_url, model: model_name.optional(), models: z.array(catalog_model).optional(),
-  credential_ref: model_credential_ref.optional(), timeout_ms: model_parameter_fields.timeout_ms.optional(), notice: z.string() });
-export const provider_receipt = z.strictObject({ kind: z.literal("provider_changed"), action: z.enum(["add", "disable"]), provider: provider_view });
+  base_url: provider_input.shape.base_url, model: model_name,
+  timeout_ms: model_parameter_fields.timeout_ms, notice: z.string() });
 export const provider_test_outcome = z.enum(["passed", "unavailable", "failed", "timeout", "unknown"]);
 export const provider_test_receipt = z.strictObject({ kind: z.literal("provider_test"), name: provider_name, model: model_name,
   version: version.positive(), outcome: provider_test_outcome });

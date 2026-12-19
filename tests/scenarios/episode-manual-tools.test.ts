@@ -113,7 +113,7 @@ test("real Session tools start an episode and correct order and fill attribution
   assert.ok(address && typeof address !== "string");
   t.after(() => { model.close(); model.closeAllConnections(); });
   const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: app.db,
-    LLM_MODEL: "synthetic-attribution", ANTHROPIC_API_KEY: randomUUID(), ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}` });
+    TEST_MODEL: "synthetic-attribution", TEST_MODEL_KEY: randomUUID(), TEST_MODEL_URL: `http://127.0.0.1:${address.port}` });
   t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
 
   async function attribute(args: z.input<typeof fact_attribution_args>) {

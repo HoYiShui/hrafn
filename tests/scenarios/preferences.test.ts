@@ -167,7 +167,7 @@ test("ordinary reminders inherit per Topic and stay cancelled after clearing or 
   const f = await create_core_fixture_for_tests(t);
   const tg = await create_telegram_fixture_for_tests(t);
   const token = randomUUID();
-  const env = { ...tg.env, CONFIG_AUTH_TOKEN: token };
+  const env = { ...tg.env_for_database(f.db), CONFIG_AUTH_TOKEN: token };
   using db = new DatabaseSync(f.db, { timeout: 3000 });
   const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
   db.exec(build_pre_reminder_schema_for_tests(schema));
@@ -525,8 +525,8 @@ test("model requests use scoped preferences from the first persisted request of 
   const model = "synthetic-preferences";
   async function start_agent() {
     const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], {
-      ...tools, HRAFN_DB_PATH: app.db, ANTHROPIC_API_KEY: model_key, LLM_MODEL: model,
-      ANTHROPIC_BASE_URL: `http://127.0.0.1:${model_port}`, ANTHROPIC_MAX_TOKENS: "512", LLM_TIMEOUT_MS: "8000",
+      ...tools, HRAFN_DB_PATH: app.db, TEST_MODEL_KEY: model_key, TEST_MODEL: model,
+      TEST_MODEL_URL: `http://127.0.0.1:${model_port}`, TEST_MODEL_MAX: "512", TEST_MODEL_TIMEOUT: "8000",
     });
     t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
     await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
@@ -628,10 +628,7 @@ test("model requests use scoped preferences from the first persisted request of 
   assert.deepEqual(during_first.resolution.effective_version, during_first.desired_version);
   assert.deepEqual(during_first.active_run, { state: "adopted", run_ref: run.get(legacy)?.id, run_status: "running",
     applied_version: { scope_version: 0, global_version: 0 } });
-  first.response.writeHead(503).end("{}");
-  const legacy_retry = await capture("auto", null, null);
-  assert.deepEqual(legacy_retry.body, first.body);
-  reply(legacy_retry.response, "get_health_status");
+  reply(first.response, "get_health_status");
   const legacy_followup = await capture("auto", null, null);
   assert.equal(legacy_followup.body.system, first.body.system);
   assert.equal(legacy_followup.body.messages.length, first.body.messages.length + 2);

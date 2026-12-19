@@ -81,11 +81,16 @@ export async function read_account(target: Target, access: ReadAccess, caller: A
   if (capital.status === "rejected" && positions.status === "rejected") throw new Error("Account state unavailable");
   const assets = capital.status === "fulfilled"
     ? z.record(symbol, z.unknown()).parse(parse_exchange_json(capital.value.text)) : undefined;
-  return account_observation.parse({ source_time_us: null,
+  const data = account_observation.parse({ source_time_us: null,
     observed_at_ms: capital.status === "fulfilled" ? capital.value.observed_at_ms : Date.now(),
     balances: assets ? parse_rows(Object.entries(assets), balance, b => b.asset) : missing("request_failed"),
     positions: positions.status === "fulfilled"
       ? parse_rows(parse_exchange_json(positions.value.text), bp_position, p => p.market) : missing("request_failed"),
     ...(positions.status === "fulfilled" && { additional: { kind: "positionQuery", source_time_us: null,
       observed_at_ms: positions.value.observed_at_ms } }), open_orders: missing("not_observed"), margin: missing("not_reported") });
+  const observation = JSON.stringify(data);
+  if ([access.key, access.secret].some(value => observation.includes(value.replace(/=$/u, "")))) {
+    throw new Error("Account state unavailable");
+  }
+  return data;
 }

@@ -1,14 +1,6 @@
 import { writeSync } from "node:fs";
-import { max_model_credential_bytes } from "../adapters/llm/model-credentials.js";
 
 const input_signals = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGTSTP"] as const;
-
-export async function read_credential_from_terminal() {
-  const [base_url, api_key] = await read_hidden_lines_from_terminal([
-    "Messages base URL (hidden, Ctrl-C to cancel): ", "Model API key (hidden): ",
-  ], max_model_credential_bytes);
-  return { purpose: "messages" as const, base_url: base_url!, api_key: api_key! };
-}
 
 export async function read_hidden_lines_from_terminal(prompts: readonly [string, ...string[]], max_bytes: number): Promise<string[]> {
   const { stdin, stderr } = process;

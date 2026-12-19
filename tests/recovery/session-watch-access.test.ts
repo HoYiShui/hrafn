@@ -1,3 +1,6 @@
+import { seed_model_for_tests } from "../scenarios/model-fixture.js";
+import { realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtempDisposableSync } from "node:fs";
@@ -22,7 +25,7 @@ const reply = (content: object[], stop_reason = "tool_use") => ({ model, role: "
 const operations = { ...database_operations, ...session_operations };
 
 async function setup_watch_for_tests(t: TestContext, channel: "http" | "telegram" = "http") {
-  const directory = mkdtempDisposableSync(join(import.meta.dirname, ".watch-access-"));
+  const directory = mkdtempDisposableSync(join(realpathSync(tmpdir()), "watch-access-"));
   const path = join(directory.path, "isolated.sqlite");
   let db = new DatabaseSync(path);
   let shutdown = new AbortController();
@@ -122,10 +125,12 @@ test("Session agent closes a periodic Watch cancelled between tool registration 
     switch (new URL(url).pathname) {
       case "/v1/session/access": return Response.json({ ...execute(operations.get_session_access, { ...core, work: body }),
         core_instance: core.core_instance });
-      case "/v1/messages": {
-        const { inputs } = JSON.parse(body.messages[0].content);
+      case "/v1/model/invoke": {
+        const call = db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(body.model_call_ref);
+        const { inputs } = JSON.parse(JSON.parse(String(call?.request_json)).messages[0].content);
         visible.push(inputs.map((input: { input_ref: string }) => input.input_ref));
-        return Response.json(visible.length === 1 ? reply([read]) : reply([{ type: "text", text: "Fresh answer" }], "end_turn"));
+        const response_json = JSON.stringify(visible.length === 1 ? reply([read]) : reply([{ type: "text", text: "Fresh answer" }], "end_turn"));
+        return Response.json({ kind: "reply", reply: { response_json, tools: parse_session_reply(response_json).tools } });
       }
       case "/v1/tools": {
         const request = session_request.parse(body);
@@ -145,8 +150,8 @@ test("Session agent closes a periodic Watch cancelled between tool registration 
     }
   });
   const mask = process.umask();
-  const agent = start_agent({ kind: "agent", HRAFN_DB_PATH: path, TOOL_RUNTIME_PORT: 8111, TOOL_RUNTIME_TOKEN: randomUUID(),
-    LLM_MODEL: model, ANTHROPIC_BASE_URL: "http://127.0.0.1:8112", ANTHROPIC_API_KEY: randomUUID() });
+  seed_model_for_tests(path, { TEST_MODEL: model, TEST_MODEL_URL: "http://127.0.0.1:8112", TEST_MODEL_KEY: randomUUID() });
+  const agent = start_agent({ kind: "agent", HRAFN_DB_PATH: path, TOOL_RUNTIME_PORT: 8111, TOOL_RUNTIME_TOKEN: randomUUID() });
   try {
     await wait_for_for_tests(() => !!fresh && !db.prepare("SELECT 1 FROM inbox_events WHERE semantic_status='pending' AND id=?").get(fresh)
       && !db.prepare("SELECT 1 FROM agent_runs WHERE status='running'").get());

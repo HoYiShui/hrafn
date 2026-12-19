@@ -17,7 +17,7 @@ import { run_outbox } from "../../src/delivery/outbox-worker.js";
 import { enqueue_testnet_notice_if_current } from "../../src/trading/hl-testnet-notices.js";
 import { testnet_job } from "../../src/contracts/hl-testnet.js";
 import { telegram_config_path, telegram_config_preview, telegram_config_receipt, telegram_config_status,
-  telegram_credential_receipt, type TelegramChange } from "../../src/contracts/telegram-config.js";
+  type TelegramChange } from "../../src/contracts/telegram-config.js";
 import { candle_interval_ms } from "../../src/contracts/market.js";
 import { session_history_page } from "../../src/contracts/session-history.js";
 import { market_watch_reply, market_watch_source } from "../../src/contracts/watch.js";
@@ -25,6 +25,7 @@ import { get_session_history } from "../../src/context/session.js";
 import type { ItemRef } from "../../src/contracts/protocols.js";
 import { order_confirmation, order_receipt } from "../../src/contracts/order-proposals.js";
 import { connect_database } from "../../src/store/db-client.js";
+import { open_database } from "../../src/store/db.js";
 import { initialize_connection, run_transaction } from "../../src/store/db-connection.js";
 import { preference_operations } from "../../src/store/preferences.js";
 import { session_operations, type SessionRequest } from "../../src/tool_runtime/session.js";
@@ -35,8 +36,9 @@ import { record_proposal_decision, seal_proposal_view } from "../../src/trading/
 import { registration_operations } from "../../src/watch/lifecycle.js";
 import { market_watch_operations } from "../../src/watch/market.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { create_testnet_credential_for_tests } from "./hyperliquid-testnet-credentials.js";
 import { market, native_fill, native_order, shared_oid, wire_json } from "./hyperliquid-replay.js";
-import { telegram_message_for_tests } from "./telegram-fixture.js";
+import { seed_telegram_credential_for_tests, telegram_message_for_tests } from "./telegram-fixture.js";
 import { start_model_for_tests, tool } from "./watch-model-fixture.js";
 
 const account_address = `0x${"12".repeat(20)}`;
@@ -352,17 +354,17 @@ for (const parent_status of ["canceled", "marginCanceled"] as const) {
     const address = telegram.address();
     assert.ok(address && typeof address === "object");
     const client = create_telegram_client(`123:${"s".repeat(35)}`, `http://127.0.0.1:${address.port}`);
-    const worker = await connect_database<typeof outbox_operations>(new URL("../../src/bootstrap/reconcile-worker.ts", import.meta.url), app.db, {});
+    const worker = await open_database(app.db);
     const shutdown = new AbortController();
     const delivery = run_outbox(worker, client, { source: telegram_origin.source, users: new Set([telegram_origin.user_id]),
       chats: new Set([topic.chat_id]) }, shutdown.signal, { testnet_access: access });
     try {
-      await wait_for_for_tests(() => notices().at(-1)?.delivery === "sent");
+      await Promise.race([delivery, wait_for_for_tests(() => notices().at(-1)?.delivery === "sent")]);
       await fixture.restart();
       await fixture.reconcile(true);
       assert.deepEqual(notices().map(notice => notice.kind), ["fill", expected_kind]);
       assert.equal(deliveries.filter(text => text === notices()[1]?.text).length, 1);
-    } finally { shutdown.abort(); await delivery; await worker.close(); }
+    } finally { shutdown.abort(); await delivery.finally(() => worker.close()); }
   });
 }
 
@@ -456,19 +458,28 @@ test("A muted market Watch preserves Testnet notifications to the original Topic
   assert.ok(address && typeof address === "object");
   t.after(() => { telegram.closeAllConnections(); telegram.close(); assert.deepEqual(errors, []); });
   const entry = "tests/scenarios/hyperliquid-testnet-process.ts";
-  const env = { HRAFN_DB_PATH: app.db, HL_TESTNET_FIXTURE_URL: url, TSX_DISABLE_CACHE: "1",
-    HRAFN_HL_TESTNET_READ: JSON.stringify(fixture.access), TELEGRAM_BOT_TOKEN: bot,
-    TELEGRAM_ALLOWED_USER_IDS: telegram_origin.user_id, TELEGRAM_ALLOWED_CHAT_IDS: topic.chat_id,
-    TELEGRAM_API_BASE_URL: `http://127.0.0.1:${address.port}` };
-  async function start_for_tests(notify?: "true", user: string = telegram_origin.user_id) {
-    const process = run_entry_for_tests(entry, ["--roles=reconciler"],
-      { ...env, HRAFN_HL_TESTNET_NOTIFY: notify, TELEGRAM_ALLOWED_USER_IDS: user });
+  const reconcile_env = { HRAFN_DB_PATH: app.db, HL_TESTNET_FIXTURE_URL: url, TSX_DISABLE_CACHE: "1",
+    HRAFN_HL_TESTNET_READ: JSON.stringify(fixture.access) };
+  const env = { ...reconcile_env, ...seed_telegram_credential_for_tests(app.db, bot, `http://127.0.0.1:${address.port}`),
+    TELEGRAM_ALLOWED_USER_IDS: telegram_origin.user_id, TELEGRAM_ALLOWED_CHAT_IDS: topic.chat_id };
+  async function start_for_tests(notify?: "true") {
+    const process = run_entry_for_tests(entry, ["--roles=reconciler"], { ...reconcile_env, HRAFN_HL_TESTNET_NOTIFY: notify });
     t.after(async () => { process.child.kill("SIGTERM"); await process.finished; });
     await wait_for_for_tests(() => process.stdout.includes('"kind":"reconciler_ready"'));
     return async () => {
       process.child.kill("SIGTERM");
       const stopped = await process.finished;
       assert.equal(stopped.status, 0, stopped.stderr);
+    };
+  }
+  async function start_delivery_for_tests(user: string = telegram_origin.user_id) {
+    core_online = true;
+    const delivery = await app.start({ ...env, HRAFN_HL_TESTNET_NOTIFY: "true", TELEGRAM_ALLOWED_USER_IDS: user }, entry);
+    return async () => {
+      delivery.child.kill("SIGTERM");
+      const stopped = await delivery.finished;
+      assert.equal(stopped.status, 0, stopped.stderr);
+      core_online = false;
     };
   }
   const history = () => get_session_history.run(fixture.db, fixture.session_ref)?.execution_notifications ?? [];
@@ -481,8 +492,12 @@ test("A muted market Watch preserves Testnet notifications to the original Topic
 
   confirmed = true;
   rows.push(native_fill({ time: at + 1, tid: 2, sz: "0.125" }));
-  assert.equal(await fixture.reconcile(true), true);
+  fixture.db.prepare("UPDATE jobs SET available_at=0 WHERE kind='reconcile_order' AND status='queued'").run();
+  stop = await start_for_tests("true");
+  await wait_for_for_tests(() => notices().length === 4);
   assert.deepEqual(notices().slice(1).sort(), [["account_anomaly", "queued"], ["fill", "queued"], ["protection_failed", "queued"]]);
+  assert.deepEqual(deliveries, []);
+  await stop();
   const queued = history();
   const scope = { kind: "session", session_ref: fixture.session_ref } as const;
   const mute = run_transaction(fixture.db, "write", 1, undefined, () => preference_operations.update_preference.run(fixture.db,
@@ -539,7 +554,7 @@ test("A muted market Watch preserves Testnet notifications to the original Topic
   assert.equal(stopped_watch_core.status, 0, stopped_watch_core.stderr);
   core_online = false;
 
-  stop = await start_for_tests("true");
+  stop = await start_delivery_for_tests();
   await wait_for_for_tests(() => notices().length === 4 && notices().every(([, status]) => status !== "queued" && status !== "sending"));
   assert.deepEqual(notices().slice(1).sort(), [["account_anomaly", "sent"], ["fill", "response_lost"], ["protection_failed", "sent"]]);
   assert.deepEqual(deliveries.slice().sort(), history().slice(1).map(notice => notice.text).sort());
@@ -561,10 +576,11 @@ test("A muted market Watch preserves Testnet notifications to the original Topic
   assert.deepEqual(watch_replies(), muted_receipts);
 
   const signing_key = `0x${"0".repeat(63)}1`;
+  const credential = create_testnet_credential_for_tests(app.db, signing_key);
   core_online = true;
   rows.push(native_fill({ time: at + 2, tid: 3, sz: "0.05" }));
-  const core = await app.start({ ...env, HRAFN_HL_TESTNET_EXECUTE: "true", HRAFN_HL_TESTNET_NOTIFY: "true",
-    HRAFN_HL_TESTNET_SIGNING_KEY: signing_key, HRAFN_HL_TESTNET_GRANT: JSON.stringify({ ...fixture.access,
+  const core = await app.start({ ...env, ...credential, HRAFN_HL_TESTNET_EXECUTE: "true", HRAFN_HL_TESTNET_NOTIFY: "true",
+    HRAFN_HL_TESTNET_GRANT: JSON.stringify({ ...fixture.access,
       grant_ref: randomUUID(), signer_address: computeAddress(signing_key).toLowerCase(), starts_at_ms: at,
       expires_at_ms: at + 60_000, market, max_order_usdc: "100", max_total_usdc: "100", max_actions: 1, allow_cancel: false }) }, entry);
   await wait_for_for_tests(() => notices().length === 5 && notices().at(-1)?.[1] === "sent");
@@ -582,7 +598,7 @@ test("A muted market Watch preserves Testnet notifications to the original Topic
   rows.push(native_fill({ time: at + 3, tid: 4, sz: "0.01" }));
   await fixture.reconcile(true);
   assert.deepEqual(notices().at(-1), ["fill", "queued"]);
-  stop = await start_for_tests("true", "457");
+  stop = await start_delivery_for_tests("457");
   await wait_for_for_tests(() => notices().at(-1)?.[1] === "cancelled");
   await stop();
   assert.equal(deliveries.length, 4);
@@ -591,7 +607,7 @@ test("A muted market Watch preserves Testnet notifications to the original Topic
   await fixture.reconcile(true);
   assert.deepEqual(notices().at(-1), ["fill", "queued"]);
   fixture.revoke();
-  stop = await start_for_tests("true");
+  stop = await start_delivery_for_tests();
   await wait_for_for_tests(() => fixture.db.prepare(`SELECT status FROM outbox_messages WHERE dedupe_key GLOB 'testnet:notice:*'
     ORDER BY rowid DESC LIMIT 1`).get()?.status === "cancelled");
   await stop();
@@ -688,8 +704,7 @@ test("Testnet rechecks a rate-limited protection risk notice after restart", { t
       t.after(() => { telegram.closeAllConnections(); telegram.close(); assert.deepEqual(errors, []); });
       const client = create_telegram_client(bot, `http://127.0.0.1:${address.port}`);
       async function deliver_until_for_tests(condition: () => boolean) {
-        const worker = await connect_database<typeof outbox_operations>(
-          new URL("../../src/bootstrap/reconcile-worker.ts", import.meta.url), app.db, {});
+        const worker = await open_database(app.db);
         const shutdown = new AbortController();
         try {
           await worker.execute("recover_outbox", { account_ref: access.account_ref, now: Date.now() });
@@ -853,11 +868,10 @@ test("managed Telegram recovers two Testnet Outboxes and keeps both original Top
   const grants = fixtures.map(({ access }) => ({ ...access, connection_ref, grant_ref: randomUUID(),
     signer_address: computeAddress(secret).toLowerCase(), starts_at_ms: Date.now(), expires_at_ms: Date.now() + 60_000,
     market, max_order_usdc: "2000", max_total_usdc: "2000", max_actions: 1, allow_cancel: false }));
-  const start = (notify: "true" | "false") => app.start({ CONFIG_AUTH_TOKEN: admin, HL_TESTNET_FIXTURE_URL: base,
+  const credential = create_testnet_credential_for_tests(app.db, secret);
+  const telegram_env = seed_telegram_credential_for_tests(app.db, old_token, base);
+  const start = (notify: "true" | "false") => app.start({ ...telegram_env, ...credential, CONFIG_AUTH_TOKEN: admin, HL_TESTNET_FIXTURE_URL: base,
     HRAFN_HL_TESTNET_EXECUTE: "true", HRAFN_HL_TESTNET_NOTIFY: notify, HRAFN_HL_TESTNET_GRANT: JSON.stringify(grants),
-    HRAFN_HL_TESTNET_SIGNING_KEY: secret, TELEGRAM_API_BASE_URL: base,
-    TELEGRAM_BOT_TOKEN:
-      old_token,
     TELEGRAM_ALLOWED_CHAT_IDS: topic.chat_id, TELEGRAM_ALLOWED_USER_IDS: telegram_origin.user_id,
   }, "tests/scenarios/hyperliquid-testnet-process.ts");
   const critical = () => deliveries.filter(({ text }) => text.startsWith("Hyperliquid Testnet："));
@@ -900,7 +914,7 @@ test("managed Telegram recovers two Testnet Outboxes and keeps both original Top
   }
   await wait_for_for_tests(() => fixtures.every(f => read_notice_status(f, "before-rotation")?.status === "sent"));
   for (const f of fixtures) assert.equal(read_notice_status(f, "interrupted")?.status, "response_lost");
-  const { credential_ref } = telegram_credential_receipt.extend(versioned).parse(await manage("/credential", { token: new_token }, 201));
+  const { HRAFN_TELEGRAM_CREDENTIAL_REF: credential_ref } = seed_telegram_credential_for_tests(app.db, new_token, base);
   block_poll = true;
   await poll_started.promise;
   assert.equal((await config_status()).effective_version, imported.desired_version);

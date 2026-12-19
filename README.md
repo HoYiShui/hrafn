@@ -39,7 +39,7 @@ mise exec -- .cursor/skills/verify-hrafn/verify episodes
 
 <a name="入口骨架"></a>
 
-推荐通过 [Magpie](https://github.com/yetone/magpie) 接入模型。将 agent 的 `ANTHROPIC_BASE_URL` 设为本机网关地址（默认 `http://127.0.0.1:3425`），`LLM_MODEL` 填完整模型 ID。使用 Magpie Remote 时保留远端前缀，转发主机需保持在线。也可以直连兼容 Anthropic Messages 的服务。升级时，若直连服务要求 `max_tokens`，请在启动前设置 `ANTHROPIC_MAX_TOKENS`。
+启动 Core 后，用[凭据 CLI](src/cli/README.md#manage-business-credentials) 添加 Messages Provider 并选模。Omarchy 上使用[本机 Magpie](https://github.com/yetone/magpie) 地址（通常为 `http://127.0.0.1:3425`），保留完整模型 ID 和 Remote 前缀。由 Magpie 沿原 Tailscale 路径转发到 Mac。直连 HTTPS 服务也使用同一个 Adapter。
 
 要自己发消息，先按[启动配置](src/bootstrap/README.md)设置数据库、工具通道和模型认证。选择 [Telegram](src/adapters/telegram/README.md) 或 [CLI](docs/SESSION_CONVERSATION.md#在本机发送一条合成消息) 并配置对应入口，再运行 `mise exec -- pnpm dev --roles=core,agent`。在已授权的 Telegram 话题发送 `/session 回撤观察` 即可创建会话。
 
@@ -48,12 +48,12 @@ mise exec -- .cursor/skills/verify-hrafn/verify episodes
 ```mermaid
 flowchart TD
   Clients["Telegram · CLI / HTTP"] <--> Core["core · 收件、授权与投递"]
-  Core <-->|ToolRuntime| Agent["agent · 处理对话"]
+  Core <-->|ToolRuntime + Model Invoker| Agent["agent · 处理对话"]
   Core <--> DB[("SQLite · 会话、提醒与成交")]
   Core -->|已批准且启用模拟| Simulator["本机模拟交易所"]
   Core -->|限时授权并逐项批准| Testnet["Hyperliquid 测试网"]
   Testnet -->|只读查询结果| Reconciler
-  Agent <-->|Messages| Model["语言模型"]
+  Core <-->|Messages| Model["语言模型"]
   Agent <-->|输入与检查点| DB
   DB <-->|核对任务与结果| Reconciler["reconciler · 独立核对"]
   Simulator -->|只读查询结果| Reconciler
@@ -66,7 +66,7 @@ flowchart TD
   class DB state
 ```
 
-`core` 先把消息写入 Inbox，再返回收件回执。`agent` 从检查点接续对话，通过 `core` 的受限工具提交结果，不持有交易所凭据。`core` 通过 Outbox 向 Telegram 投递回复，CLI 可凭原请求 ID 查询结果。
+`core` 先把消息写入 Inbox，再返回收件回执。`agent` 从检查点接续对话，通过 `core` 的受限工具提交结果，不持有业务凭据。`core` 通过 Outbox 向 Telegram 投递回复，CLI 可凭原请求 ID 查询结果。
 
 模拟提交后如果回执丢失，`reconciler` 可以在 `core` 停机时按原订单标识查证。它只能查询和记录结果，不能补发订单。
 
@@ -99,22 +99,21 @@ mise exec -- pnpm check
 <details>
 <summary>联调 General 对话</summary>
 
-运行 `mise exec -- pnpm test:general`。测试启动独立的 `core` 和 `agent` 进程，使用临时库和本机 Messages、Telegram 替身，检查消息收发、断线重试和进程重启。详见 [General 回放](tests/recovery/README.md#06-general-回放)。
+运行 `mise exec -- pnpm test:general`。测试启动独立的 `core` 和 `agent` 进程，使用临时库和本机 Messages、Telegram 替身，检查消息收发、下游失败和进程中断恢复。详见 [General 回放](tests/recovery/README.md#06-general-回放)。
 
 手动联调时，先在干净的终端启动本机 Messages 回放服务，把 `REPLAY_PORT` 设为它的监听端口。以下配置只使用一次性测试值。
 
 ```bash
-export HRAFN_DB_PATH="$(mktemp -d)/general.sqlite"
+export HRAFN_DB_PATH="$(cd "$(mktemp -d)" && pwd -P)/general.sqlite"
 export API_PORT=8000 TOOL_RUNTIME_PORT=8001
 export API_AUTH_TOKEN="$(openssl rand -hex 32)"
 export TOOL_RUNTIME_TOKEN="$(openssl rand -hex 32)"
-export ANTHROPIC_API_KEY="$(openssl rand -hex 32)"
-export ANTHROPIC_BASE_URL="http://127.0.0.1:${REPLAY_PORT:?set local replay port}"
-export LLM_MODEL=synthetic-messages LLM_TIMEOUT_MS=30000
+export CONFIG_AUTH_TOKEN="$(openssl rand -hex 32)"
+export HRAFN_CONFIG_DIR="${HRAFN_DB_PATH}.config"
 mise exec -- pnpm dev --roles=core,agent
 ```
 
-在共享相同 `API_PORT` 和 `API_AUTH_TOKEN` 的另一个终端执行以下命令。稍后可用同一请求 ID 再查结果。
+另开一个共享相同端口和两份 API 令牌的终端，按[选模步骤](src/cli/README.md#select-a-messages-model)添加并选择 Provider。基址填 `http://127.0.0.1:<REPLAY_PORT>`，填入一次性合成密钥，模型 ID 用 `synthetic-messages`。发送消息后可用原请求 ID 再查结果。
 
 ```bash
 printf '%s' '服务状态怎么样？' | mise exec -- pnpm --silent hrafn send --request-id demo-1

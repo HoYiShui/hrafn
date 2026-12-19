@@ -14,4 +14,4 @@
 
 [run_lifecycle.ts](run_lifecycle.ts) 提供持久扫描、认领、续租和收尾。`claim_scope_work` 接管过期 Run 时保留 `run_ref` 并递增领取代次。`finalize_run_if_idle` 在同一写事务中复验领取、工具结果和 checkpoint，重查 Inbox，再决定继续或同时结束 Run 与 Job。
 
-[模型步骤](../agent/loop.ts) 通过数据库 Worker 保存输入绑定并恢复原调用。General 和 [Session](../../docs/SESSION_CONVERSATION.md) 均使用 [Messages 客户端](../adapters/llm/README.md) 和 core 的 [ToolRuntime](../tool_runtime/README.md)。各自的验收范围见[后端实施计划](../../docs/BACKEND_PLAN.md)。调用顺序与双进程重放命令见[恢复验收](../../tests/recovery/README.md)。
+[模型步骤](../agent/loop.ts) 通过数据库 Worker 保存输入绑定并恢复原调用。General 和 [Session](../../docs/SESSION_CONVERSATION.md) 均通过 Core 调用 [Messages 客户端](../adapters/llm/README.md) 和 core 的 [ToolRuntime](../tool_runtime/README.md)。各自的验收范围见[后端实施计划](../../docs/BACKEND_PLAN.md)。调用顺序与双进程重放命令见[恢复验收](../../tests/recovery/README.md)。

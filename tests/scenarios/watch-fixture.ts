@@ -9,7 +9,7 @@ import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id
 export async function watch_topic_for_tests(t: TestContext) {
   const tg = await create_telegram_fixture_for_tests(t);
   const f = await create_core_fixture_for_tests(t);
-  const core = await f.start(tg.env);
+  const core = await f.start(tg.env_for_database(f.db));
   const db = new DatabaseSync(f.db, { readOnly: true });
   t.after(() => db.close());
   const message = (id: number, text: string) => tg.updates.push(telegram_message_for_tests(id, text, { thread: topic_id }));

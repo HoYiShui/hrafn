@@ -36,7 +36,6 @@
     "dev": "node --import tsx src/bootstrap/main.ts",
     "start:core": "node --import tsx src/bootstrap/main.ts --roles=core",
     "start:agent": "node --import tsx src/bootstrap/main.ts --roles=agent",
-    "agent:credential": "node --import tsx src/bootstrap/agent-credentials.ts",
     "start:reconciler": "node --import tsx src/bootstrap/main.ts --roles=reconciler",
     "check": "pnpm run typecheck && pnpm run test"
   },

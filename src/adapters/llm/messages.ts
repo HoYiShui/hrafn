@@ -1,13 +1,10 @@
-import { setTimeout } from "node:timers/promises";
-import Anthropic from "@anthropic-ai/sdk";
-import type { Message, MessageCreateParamsNonStreaming } from "@anthropic-ai/sdk/resources/messages";
+import type { MessageCreateParamsNonStreaming } from "@anthropic-ai/sdk/resources/messages";
 import { z } from "zod";
 import { general_assistant_content, parse_general_reply, TruncatedMessageError } from "../../contracts/general.js";
 import { parse_session_reply, session_assistant_content } from "../../contracts/conversation.js";
-import type { RoleConfig } from "../../bootstrap/config.js";
+import { is_local_messages_client_id } from "./model-credentials.js";
+import { parse_json_with_unique_keys } from "../../contracts/strict-json.js";
 import type { ModelSelection } from "../../contracts/model-config.js";
-import { is_database_busy } from "../../store/db-protocol.js";
-import { open_agent_secret_store } from "./model-credentials.js";
 
 const user_content = z.union([z.string(), z.array(z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("text"), text: z.string() }),
@@ -29,114 +26,47 @@ const probe_request = z.strictObject({ model: z.string(), max_tokens: z.literal(
 const probe_reply = z.object({ type: z.literal("message"), role: z.literal("assistant"), id: z.string().min(1),
   content: z.array(z.object({ type: z.string() })), stop_reason: z.enum(["end_turn", "max_tokens", "stop_sequence"]) });
 
-type AgentConfig = Extract<RoleConfig, { kind: "agent" }>;
-const messages_path = "/v1/messages";
-export const default_messages_base_url = "https://api.anthropic.com";
-
-function get_messages_credential(config: AgentConfig, selection?: ModelSelection) {
-  const ref = selection?.credential_ref ?? config.HRAFN_MODEL_CREDENTIAL_REF;
-  if (ref === undefined) return undefined;
-  if (config.HRAFN_AGENT_SECRET_DIR === undefined) throw new Error("Missing Agent Secret Store directory");
-  const store = open_agent_secret_store(config.HRAFN_AGENT_SECRET_DIR);
-  const base_url = selection?.base_url ?? store.get_credential_metadata(ref).base_url;
-  const target = base_url.replace(/\/$/, "") + messages_path;
-  return { base_url, target, dispatch: (send: (key: string) => Promise<Response>) => store.dispatch_messages(ref, base_url, send) };
-}
-
-function reject_credential_echo(response_json: string, key: string): void {
-  if (response_json.includes(key)) throw new Error("Credential in model reply");
-  if (response_json.includes("\\")) {
-    JSON.parse(response_json, (name, value: unknown) => {
-      if (name.includes(key) || (typeof value === "string" && value.includes(key))) throw new Error("Credential in model reply");
+function reject_credential_echo(response_json: string, base_url: string, key: string): void {
+  const client_id = is_local_messages_client_id(base_url, key);
+  if (!client_id && response_json.includes(key)) throw new Error("Credential in model reply");
+  if (client_id || response_json.includes("\\")) {
+    parse_json_with_unique_keys(response_json, (name, value) => {
+      const echo = client_id ? value === key : name.includes(key) || (typeof value === "string" && value.includes(key));
+      if (echo) throw new Error("Credential in model reply");
       return value;
     });
   }
 }
 
-export type ModelDispatch = (handoff: () => Promise<Response>) => Promise<Response> | undefined;
-
-export function create_messages_client(config: AgentConfig, selection?: ModelSelection,
-  timeout = selection?.timeout_ms ?? config.LLM_TIMEOUT_MS ?? 30000) {
-  const credential = get_messages_credential(config, selection);
-  const auth = credential
-    ? { apiKey: null, authToken: null, baseURL: credential.base_url, defaultHeaders: { "x-api-key": null } }
-    : { apiKey: config.ANTHROPIC_API_KEY, baseURL: config.ANTHROPIC_BASE_URL ?? default_messages_base_url };
-  const client = new Anthropic({ ...auth, maxRetries: 0, timeout, logLevel: "off", fetchOptions: { redirect: "error" } });
-  return async function request_model(request_json: string, shutdown: AbortSignal, can_dispatch: () => boolean,
-    scope: "general" | "session" | "probe", dispatch_model?: ModelDispatch) {
-    const deadline = performance.now() + timeout;
-    const signal = AbortSignal.any([shutdown, AbortSignal.timeout(timeout)]);
-    let dispatched = false;
-    let credential_unavailable = false;
-    let sent_key: string | undefined;
-    const authorized = client.withOptions({ async fetch(url, options) {
-      function dispatch(request_options = options, key = config.ANTHROPIC_API_KEY) {
-        function handoff() {
-          if (!can_dispatch()) throw new Error("Model access expired");
-          signal.throwIfAborted();
-          // A synchronous credential lock wait can outlast the timer callback.
-          if (performance.now() >= deadline) throw new Error("Model dispatch timed out");
-          // Legacy Magpie gateways use "model" as a public client identifier.
-          const is_magpie_client_id = !credential && config.ANTHROPIC_BASE_URL !== undefined && key === "model";
-          sent_key = is_magpie_client_id ? undefined : key;
-          dispatched = true;
-          return fetch(url, request_options);
-        }
-        const response = dispatch_model ? dispatch_model(handoff) : handoff();
-        if (response) return response;
-        credential_unavailable = true;
-        throw new Error("Model config unavailable");
-      }
-
-      function dispatch_with_credential() {
-        if (!credential) return dispatch();
-        let credential_resolved = false;
-        try {
-          if (String(url) !== credential.target) throw new Error("Model request target mismatch");
-          return credential.dispatch(key => {
-            credential_resolved = true;
-            const headers = new Headers(options?.headers);
-            headers.set("x-api-key", key);
-            return dispatch({ ...options, headers }, key);
-          });
-        } catch (error) {
-          if (credential_resolved || is_database_busy(error)) throw error;
-          credential_unavailable = true;
-          throw new Error("Model credential unavailable");
-        }
-      }
-
-      for (let delay_ms = 10; ; delay_ms = Math.min(delay_ms * 2, 100)) {
-        signal.throwIfAborted();
-        try {
-          return dispatch_with_credential();
-        } catch (error) {
-          if (dispatched || !is_database_busy(error)) throw error;
-        }
-        await setTimeout(delay_ms, undefined, { signal });
-      }
-    } });
-    try {
-      const body: MessagesRequest = (scope === "probe" ? probe_request : request).parse(JSON.parse(request_json));
-      const response = await authorized.post<Message>(messages_path, { body, signal }).asResponse();
-      const response_json = await response.text();
-      if (sent_key !== undefined) reject_credential_echo(response_json, sent_key);
-      if (scope === "probe") {
-        probe_reply.parse(JSON.parse(response_json));
-        return { kind: "reply" as const, reply: { response_json: "", tools: [] } };
-      }
-      const { tools } = scope === "session" ? parse_session_reply(response_json) : parse_general_reply(response_json);
-      return { kind: "reply" as const, reply: { response_json, tools } };
-    } catch (error) {
-      if (credential_unavailable) return { kind: "unavailable" as const };
-      if (error instanceof TruncatedMessageError) return { kind: "max_tokens" as const };
-      if (error instanceof Anthropic.APIError && error.status !== undefined && (error.status === 429 || error.status >= 500)) {
-        return { kind: "unavailable" as const };
-      }
-      if (error instanceof Anthropic.APIConnectionError || signal.aborted || error instanceof TypeError) {
-        return dispatched ? { kind: "response_lost" as const } : { kind: "not_dispatched" as const };
-      }
-      return { kind: "failed" as const };
+export async function send_messages(target: { base_url: string; api_key: string }, selection: ModelSelection,
+  request_json: string, scope: "general" | "session" | "probe", shutdown: AbortSignal) {
+  const signal = AbortSignal.any([shutdown, AbortSignal.timeout(selection.timeout_ms)]);
+  const { base_url, api_key } = target;
+  let dispatched = false;
+  try {
+    const body = (scope === "probe" ? probe_request : request).parse(JSON.parse(request_json));
+    if (body.model !== selection.model || (body.max_tokens ?? null) !== selection.max_tokens) return { kind: "unavailable" as const };
+    signal.throwIfAborted();
+    dispatched = true;
+    const response = await fetch(base_url.replace(/\/$/, "") + "/v1/messages", {
+      method: "POST", redirect: "error", signal, body: request_json,
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": api_key },
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return { kind: response.status === 429 || response.status >= 500 ? "unavailable" as const : "failed" as const };
     }
-  };
+    const response_json = await response.text();
+    reject_credential_echo(response_json, base_url, api_key);
+    if (scope === "probe") {
+      probe_reply.parse(JSON.parse(response_json));
+      return { kind: "reply" as const, reply: { response_json: "", tools: [] } };
+    }
+    const { tools } = scope === "session" ? parse_session_reply(response_json) : parse_general_reply(response_json);
+    return { kind: "reply" as const, reply: { response_json, tools } };
+  } catch (error) {
+    if (error instanceof TruncatedMessageError) return { kind: "max_tokens" as const };
+    if (dispatched && (signal.aborted || error instanceof TypeError)) return { kind: "response_lost" as const };
+    return { kind: "failed" as const };
+  }
 }

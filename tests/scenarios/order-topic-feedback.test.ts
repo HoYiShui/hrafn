@@ -37,7 +37,7 @@ test("a late self-reply reaches core before an old Topic approval can commit", {
   const app = await create_core_fixture_for_tests(t);
   const tg = await create_telegram_fixture_for_tests(t, bot_id);
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
-  const core_env = { ...tg.env, ...tools };
+  const core_env = { ...tg.env_for_database(app.db), ...tools };
   const core = await app.start(core_env);
   using db = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
   const native_event = db.prepare(`SELECT id,scope_id,seq,run_id,semantic_status,payload_json,principal_json
@@ -102,8 +102,8 @@ test("a late self-reply reaches core before an old Topic approval can commit", {
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], {
-    ...tools, HRAFN_DB_PATH: app.db, LLM_MODEL: model, ANTHROPIC_API_KEY: randomUUID(),
-    ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}`, LLM_TIMEOUT_MS: "10000",
+    ...tools, HRAFN_DB_PATH: app.db, TEST_MODEL: model, TEST_MODEL_KEY: randomUUID(),
+    TEST_MODEL_URL: `http://127.0.0.1:${address.port}`, TEST_MODEL_TIMEOUT: "10000",
   });
   t.after(async () => {
     release.resolve();

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import type { ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { z } from "zod";
@@ -15,7 +18,7 @@ test("managed Telegram applies confirmed Topic routes and revokes ingress while 
     response.end(JSON.stringify({ ok: true, result: { id: 781, is_bot: true } }));
     return true;
   });
-  await core.start({ ...telegram.env, CONFIG_AUTH_TOKEN: admin });
+  await core.start({ ...telegram.env_for_database(core.db), CONFIG_AUTH_TOKEN: admin });
   using db = new DatabaseSync(core.db, { timeout: 2000 });
   db.exec(`INSERT INTO trading_systems (id,name,status,created_at,updated_at) VALUES ('system-one','Topic One','draft',1,1);
     INSERT INTO trading_sessions (id,system_id,status,route_json,schema_version,created_at)
@@ -100,4 +103,91 @@ test("managed Telegram applies confirmed Topic routes and revokes ingress while 
   assert.equal(telegram.calls.length, call_count);
   assert.equal(telegram.messages.size, 2);
   assert.equal(db.prepare("SELECT COUNT(*) n FROM telegram_config_changes").get()?.n, 3);
+});
+
+test("in-place Telegram rotation takes effect on the next poll and delivery", { timeout: 20_000 }, async t => {
+  const core = await create_core_fixture_for_tests(t);
+  const telegram = await create_telegram_fixture_for_tests(t);
+  const env = telegram.env_for_database(core.db);
+  const admin = randomUUID();
+  const rejected_token = `781:${randomUUID()}`;
+  const corrected_token = `781:${randomUUID()}`;
+  telegram.tokens.add(rejected_token);
+  telegram.tokens.add(corrected_token);
+
+  let rejected_poll = false;
+  let rejected_send = false;
+  let corrected_poll = false;
+  let corrected_send = false;
+  let first_poll = false;
+  function reject_credential(response: ServerResponse, token: string) {
+    response.writeHead(401).end(JSON.stringify({ ok: false, error_code: 401, description: `Rejected ${token}` }));
+    return true;
+  }
+  telegram.hooks.set("getUpdates", (_, response, token) => {
+    if (token === rejected_token && !rejected_poll) {
+      rejected_poll = true;
+      return reject_credential(response, token);
+    }
+    if (token === telegram.token) first_poll = true;
+    if (token === corrected_token) corrected_poll = true;
+    return false;
+  });
+  telegram.hooks.set("sendMessage", (_, response, token) => {
+    if (token === rejected_token) {
+      rejected_send = true;
+      return reject_credential(response, token);
+    }
+    if (token === corrected_token) corrected_send = true;
+    return false;
+  });
+
+  const running = await core.start({ ...env, CONFIG_AUTH_TOKEN: admin });
+  using db = new DatabaseSync(core.db, { timeout: 2000, readOnly: true });
+  const receipt = () => db.prepare("SELECT status,delivery_result_json FROM outbox_messages ORDER BY rowid DESC LIMIT 1").get();
+  const secrets = [telegram.token, rejected_token, corrected_token];
+  const rotate = async (token: string) => {
+    const result = await core.cli(["credential", "telegram", "rotate", env.HRAFN_TELEGRAM_CREDENTIAL_REF, "--stdin"],
+      JSON.stringify({ token }), { CONFIG_AUTH_TOKEN: admin });
+    assert.ok(secrets.every(secret => !(result.stdout + result.stderr).includes(secret)));
+    assert.equal(result.status, 0, result.stderr);
+  };
+
+  await wait_for_for_tests(() => first_poll);
+  await rotate(rejected_token);
+  await wait_for_for_tests(() => rejected_poll);
+  telegram.updates.push(telegram_message_for_tests(10, "/hrafn_receipt"));
+  await wait_for_for_tests(() => rejected_send && receipt()?.status === "dead_letter");
+  assert.equal(JSON.parse(String(receipt()?.delivery_result_json)).reason, "remote_rejected");
+
+  await rotate(corrected_token);
+  telegram.updates.push(
+    telegram_message_for_tests(11, `Echoed credential: ${corrected_token}`),
+    telegram_message_for_tests(12, "/hrafn_receipt"),
+  );
+  await wait_for_for_tests(() => corrected_poll && corrected_send && receipt()?.status === "sent");
+  assert.deepEqual(db.prepare("SELECT source_event_id FROM inbox_events ORDER BY seq").all().map(row => row.source_event_id), ["10", "12"]);
+  assert.deepEqual([...telegram.messages.values()].map(message => message.text), [`Received. Request ID: ${chat_id}:12`]);
+  for (const path of [core.db, `${core.db}-wal`]) {
+    const persisted = readFileSync(path);
+    assert.ok(secrets.every(secret => !persisted.includes(secret)));
+  }
+  function configure(path: string, body: object) {
+    return fetch(`http://127.0.0.1:${core.port}${telegram_config_path}${path}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${admin}`, "content-type": "application/json", "idempotency-key": randomUUID() },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(5000),
+    });
+  }
+  const revoke = { action: "revoke" };
+  const preview = await configure("/preview", revoke);
+  const { expected_version, preview_id } = telegram_config_preview.extend({ schema_version: z.literal(1) }).parse(await preview.json());
+  assert.equal((await configure("", { operation: revoke, expected_version, preview_id })).status, 200);
+  const revoked = await configure("/preview", { action: "rotate", credential_ref: env.HRAFN_TELEGRAM_CREDENTIAL_REF });
+  assert.deepEqual(telegram_config_preview.extend({ schema_version: z.literal(1) }).parse(await revoked.json()).conflicts, ["CREDENTIAL_REVOKED"]);
+
+  running.child.kill("SIGTERM");
+  const stopped = await running.finished;
+  assert.equal(stopped.status, 0, stopped.stderr);
+  assert.ok(secrets.every(secret => !(stopped.stdout + stopped.stderr).includes(secret)));
 });

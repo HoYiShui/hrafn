@@ -12,13 +12,13 @@ import { Worker } from "node:worker_threads";
 import { get_database_info, initialize_connection, run_transaction } from "../../src/store/db-connection.js";
 import { describe_failure } from "../../src/store/db-protocol.js";
 import { DatabaseError, open_database } from "../../src/store/db.js";
-import { dispatch_run_model, record_model_config_result_if_current } from "../../src/store/model-config.js";
-import { build_pre_exchange_schema_for_tests, build_pre_provider_schema_for_tests, build_pre_reminder_schema_for_tests,
+import { build_pre_exchange_schema_for_tests, build_pre_provider_schema_for_tests, build_pre_provider_test_schema_for_tests, build_pre_reminder_schema_for_tests,
   build_pre_session_config_schema_for_tests, build_pre_telegram_config_schema_for_tests } from "./preference-schema-fixture.js";
 import { open_fixture_database_for_tests } from "./worker-fixture.js";
 
 const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
-const pre_provider_schema = build_pre_provider_schema_for_tests(schema);
+const pre_provider_test_schema = build_pre_provider_test_schema_for_tests(schema);
+const pre_provider_schema = build_pre_provider_schema_for_tests(pre_provider_test_schema);
 const fingerprint = (change: unknown[]) => createHash("sha256").update(JSON.stringify(change)).digest("hex");
 const worker_process = fileURLToPath(new URL("./worker-process.ts", import.meta.url));
 const busy_timeout_ms = 200;
@@ -104,6 +104,7 @@ test("unknown versions and unknown catalogs are rejected without changing the ex
     ["partial-telegram-config", `${schema}\nDROP TRIGGER telegram_config_changes_no_delete;`],
     ["partial-exchange-config", `${schema}\nDROP TRIGGER exchange_connection_changes_no_delete;`],
     ["partial-provider-config", `${schema}\nDROP TRIGGER model_provider_requests_update_test;`],
+    ["partial-provider-test", `${schema}\nDROP TRIGGER provider_test_requests_finish_once;`],
   ] as const) {
     const path = join(dir, `${name}.sqlite`);
     {
@@ -137,17 +138,18 @@ test("independent processes converge on one initialized file and enforce connect
     assert.deepEqual(await proc.exit, [0, null]);
   }
   using db = new DatabaseSync(path);
-  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 44);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE type = 'table'").get()?.n, 45);
 });
 
 const pre_config_schema = build_pre_exchange_schema_for_tests(build_pre_telegram_config_schema_for_tests(pre_provider_schema));
-const standalone_provider_schema = build_pre_exchange_schema_for_tests(build_pre_telegram_config_schema_for_tests(schema));
-for (const catalog of ["C2", "C4", "C5", "pre-exchange and Telegram config", "pre-model config", "pre-preferences", "pre-market sampling"]) {
+const standalone_provider_schema = build_pre_exchange_schema_for_tests(build_pre_telegram_config_schema_for_tests(pre_provider_test_schema));
+for (const catalog of ["pre-provider-test", "C2", "C4", "C5", "pre-exchange and Telegram config", "pre-model config", "pre-preferences", "pre-market sampling"]) {
   test(`upgrades the ${catalog} catalog and preserves Sessions`, async () => {
     const path = join(create_directory_for_tests(), "previous.sqlite");
     {
       using db = new DatabaseSync(path);
-      if (catalog === "C2") db.exec(build_pre_telegram_config_schema_for_tests(pre_provider_schema));
+      if (catalog === "pre-provider-test") db.exec(pre_provider_test_schema);
+      else if (catalog === "C2") db.exec(build_pre_telegram_config_schema_for_tests(pre_provider_schema));
       else if (catalog === "C4") {
         db.exec(standalone_provider_schema);
         const objects = db.prepare("SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name").all();
@@ -171,7 +173,7 @@ for (const catalog of ["C2", "C4", "C5", "pre-exchange and Telegram config", "pr
     using read = new DatabaseSync(path, { readOnly: true });
     for (const table of ["preferences", "preference_requests", "preference_changes", "market_watch_state", "model_config_changes",
       "model_config_updates", "run_model_bindings", "exchange_connections", "exchange_connection_accounts", "exchange_connection_changes",
-      "telegram_config_changes", "model_providers", "model_provider_requests"]) {
+      "telegram_config_changes", "model_providers", "model_provider_requests", "provider_test_requests"]) {
       assert.equal(read.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n, 0);
     }
     assert.equal(read.prepare("SELECT status FROM trading_sessions WHERE id = 'session'").get()?.status, "active");
@@ -195,7 +197,6 @@ CREATE TRIGGER model_config_changes_no_update BEFORE UPDATE ON model_config_chan
 CREATE TRIGGER model_config_changes_no_delete BEFORE DELETE ON model_config_changes BEGIN SELECT RAISE(ABORT,'preserve model change'); END;
 
 `);
-const legacy_model_read = "SELECT version, action, selection_json FROM model_config_changes ORDER BY version DESC LIMIT 1";
 const legacy_model_write = `INSERT INTO model_config_changes
   (version, expected_version, request_id, fingerprint, action, selection_json, changed_at) VALUES (?,?,?,?,?,?,?)`;
 const selection = { protocol: "messages", base_url: "http://127.0.0.1:1/", model: "synthetic",
@@ -228,14 +229,15 @@ test("upgrades #66 import and disable receipts as already applied", async () => 
     const db = await open_database(path);
     try {
       const version = disabled ? 2 : 1;
-      const config = await db.execute("get_model_config", undefined);
+      const config = await db.execute("get_model_status", undefined);
       assert.equal(config.version, version);
-      assert.equal(config.apply_state, "applied");
-      assert.deepEqual(config.effective, { version, kind: disabled ? "disabled" : "managed", selection: disabled ? null : selection });
-      assert.deepEqual(await db.execute("get_model_config_confirmation", import_request),
-        { kind: "model_config_applied", action: "import", version: 1 });
-      if (disabled) assert.deepEqual(await db.execute("get_model_config_confirmation", disable_request),
-        { kind: "model_config_applied", action: "disable", version: 2 });
+      assert.equal(config.effective_version, version);
+      assert.equal(config.disabled, disabled);
+      assert.deepEqual(config.selection, disabled ? null : selection);
+      using sql = new DatabaseSync(path);
+      const receipts = sql.prepare("SELECT request_id FROM model_config_history WHERE apply_state='applied' ORDER BY version").all();
+      assert.deepEqual(receipts.map(row => row.request_id), disabled ? [import_request.request_id, disable_request.request_id]
+        : [import_request.request_id]);
     } finally {
       await db.close();
     }
@@ -264,7 +266,7 @@ test("upgrades 9a707ce and preserves exchange and Telegram receipts", async () =
   }
   using sql = new DatabaseSync(path);
   const objects = sql.prepare(catalog_query).all();
-  assert.equal(fingerprint(objects.filter(({ tbl_name }) => tbl_name !== "model_providers" && tbl_name !== "model_provider_requests")),
+  assert.equal(fingerprint(objects.filter(({ tbl_name }) => !["model_providers", "model_provider_requests", "provider_test_requests"].includes(String(tbl_name)))),
     base_fingerprint);
   assert.equal(sql.prepare("SELECT request_id FROM exchange_connection_changes WHERE apply_state='applied'").get()?.request_id, "exchange-receipt");
   assert.equal(sql.prepare("SELECT request_id FROM telegram_config_changes WHERE apply_state='applied'").get()?.request_id, "telegram-receipt");
@@ -285,9 +287,11 @@ test("opens the C1 database and preserves the current Messages selection and rec
   }
   const db = await open_database(path);
   try {
-    assert.deepEqual((await db.execute("get_model_config", undefined)).effective, { version: 1, kind: "managed", selection });
-    assert.deepEqual(await db.execute("get_model_config_confirmation", import_request),
-      { kind: "model_config_applied", action: "import", version: 1 });
+    const status = await db.execute("get_model_status", undefined);
+    assert.equal(status.effective_version, 1);
+    assert.deepEqual(status.selection, selection);
+    using sql = new DatabaseSync(path);
+    assert.equal(sql.prepare("SELECT request_id FROM model_config_history WHERE version=1").get()?.request_id, import_request.request_id);
   } finally {
     await db.close();
   }
@@ -311,117 +315,42 @@ test("opens the integrated reminder and model catalog with its original receipts
     using sql = new DatabaseSync(path);
     assert.equal(sql.prepare("SELECT request_id FROM preference_changes WHERE scope_key='global' AND version=1").get()?.request_id, "mute");
     assert.equal(sql.prepare("SELECT ordinary_reminders FROM preferences WHERE scope_key='global'").get()?.ordinary_reminders, 0);
-    assert.deepEqual(await db.execute("get_model_config_confirmation", import_request),
-      { kind: "model_config_applied", action: "import", version: 1 });
+    assert.equal(sql.prepare("SELECT request_id FROM model_config_history WHERE version=1").get()?.request_id, import_request.request_id);
   } finally {
     await db.close();
   }
 });
 
-test("Core-first upgrade keeps unadopted selections off an already-open #66 Agent connection", async () => {
-  const path = join(create_directory_for_tests(), "core-first.sqlite");
-  using old_agent = new DatabaseSync(path, { timeout: 1000 });
-  seed_legacy_model_for_tests(old_agent);
-  const read = old_agent.prepare(legacy_model_read);
-  const original = read.get();
-  assert.equal(original?.version, 1);
-  const candidate = { ...selection, model: "candidate" };
-  const core = await open_database(path);
+test("a pre-upgrade pending or failed candidate never replaces the last applied selection", async () => {
+  const path = join(create_directory_for_tests(), "candidate.sqlite");
+  const pending = { ...selection, model: "pending" };
+  const next = { ...selection, model: "next", max_tokens: 512, provider: { name: "local", max_tokens: 1024, max_timeout_ms: 2000 } };
+  {
+    using sql = new DatabaseSync(path);
+    sql.exec(pre_provider_test_schema);
+    sql.exec("INSERT INTO conversation_scopes (id, kind, created_at) VALUES ('general', 'general', 0)");
+    const insert = sql.prepare(`INSERT INTO model_config_updates
+      (version,expected_version,request_id,fingerprint,action,selection_json,changed_at,apply_state)
+      VALUES (?,?,?,?,?,?,0,?)`);
+    insert.run(1, 0, "prior-selection", preview_id, "import", JSON.stringify(selection), "applied");
+    insert.run(2, 1, "prior-failed-selection", preview_id, "apply", JSON.stringify(pending), "failed");
+    insert.run(3, 2, "prior-pending-selection", preview_id, "apply", JSON.stringify(pending), "pending");
+  }
+  const db = await open_database(path);
   try {
-    const preview = await core.execute("get_model_apply_preview", candidate);
+    const status = await db.execute("get_model_status", undefined);
+    assert.deepEqual([status.version, status.effective_version, status.selection], [3, 1, selection]);
+    const preview = await db.execute("get_model_apply_preview", next);
     assert.ok(preview.kind === "model_apply_preview" && preview.preview_id);
-    const request = { action: "apply", request_id: "new-candidate",
-      change: { confirmed: true, expected_version: 1, preview_id: preview.preview_id, selection: candidate } } as const;
-    assert.equal((await core.execute("get_model_config", undefined)).version, 1);
-    assert.equal((await core.execute("apply_model_config", { request, selection: null })).kind, "model_config_applied");
-    const pending = await core.execute("get_model_config", undefined);
-    assert.deepEqual([pending.version, pending.apply_state, pending.effective.selection], [2, "pending", selection]);
-    assert.deepEqual(read.get(), original);
-    using agent = new DatabaseSync(path, { timeout: 1000 });
-    assert.equal(record_model_config_result_if_current(agent, 2, "failed"), true);
-    const failed = await core.execute("get_model_config", undefined);
-    assert.deepEqual([failed.apply_state, failed.effective.selection], ["failed", selection]);
-    assert.deepEqual(read.get(), original);
-    const next_preview = await core.execute("get_model_apply_preview", candidate);
-    assert.ok(next_preview.kind === "model_apply_preview" && next_preview.preview_id);
-    const next_request = { ...request, request_id: "valid-candidate",
-      change: { ...request.change, expected_version: 2, preview_id: next_preview.preview_id } };
-    assert.equal((await core.execute("apply_model_config", { request: next_request, selection: null })).kind, "model_config_applied");
-    assert.equal(record_model_config_result_if_current(agent, 3, "applied"), true);
-    assert.deepEqual((await core.execute("get_model_config", undefined)).effective.selection, candidate);
-    assert.deepEqual(read.get(), original);
-
-    const last_preview = await core.execute("get_model_apply_preview", candidate);
-    assert.ok(last_preview.kind === "model_apply_preview" && last_preview.preview_id);
-    const last_request = { ...request, request_id: "pending-at-stop",
-      change: { ...request.change, expected_version: 3, preview_id: last_preview.preview_id } };
-    assert.equal((await core.execute("apply_model_config", { request: last_request, selection: null })).kind, "model_config_applied");
-    disable_legacy_model_for_tests(old_agent.prepare(legacy_model_write));
-    assert.equal(read.get()?.action, "disable");
-    assert.equal(record_model_config_result_if_current(agent, 4, "applied"), false);
-    assert.deepEqual((await core.execute("get_model_config", undefined)).effective, { kind: "disabled", version: 5, selection: null });
-    assert.deepEqual(await core.execute("get_model_config_confirmation", request),
-      { kind: "model_config_applied", action: "apply", version: 2 });
-    assert.deepEqual(await core.execute("get_model_config_confirmation", disable_request),
-      { kind: "model_config_applied", action: "disable", version: 2 });
+    const edit = { action: "apply", request_id: "next-selection", change: {
+      confirmed: true, expected_version: preview.expected_version, preview_id: preview.preview_id,
+      choice: { name: "local", model: next.model },
+    }, target: next } as const;
+    assert.deepEqual(await db.execute("apply_model_config", edit), { kind: "model_config_applied", version: 4, action: "apply" });
+    const applied = await db.execute("get_model_status", undefined);
+    assert.deepEqual([applied.version, applied.effective_version, applied.selection], [4, 4, next]);
   } finally {
-    await core.close();
-  }
-});
-
-test("the #66 table publishes a first import only upon adoption", async () => {
-  for (const result of ["failed", "applied"] as const) {
-    const path = join(create_directory_for_tests(), "first-import.sqlite");
-    using old_agent = new DatabaseSync(path, { timeout: 1000 });
-    old_agent.exec(legacy_model_schema);
-    old_agent.exec("INSERT INTO conversation_scopes (id, kind, created_at) VALUES ('general', 'general', 0)");
-    const read = old_agent.prepare(legacy_model_read);
-    const core = await open_database(path);
-    try {
-      const preview_id = await core.execute("get_model_import_preview_id", selection);
-      const request = { ...import_request, change: { ...import_request.change, preview_id } };
-      const receipt = await core.execute("apply_model_config", { request, selection });
-      assert.deepEqual(receipt, { kind: "model_config_applied", version: 1, action: "import" });
-      assert.equal(read.get(), undefined);
-      using agent = new DatabaseSync(path, { timeout: 1000 });
-      assert.equal(record_model_config_result_if_current(agent, 1, result), true);
-      assert.equal(read.get()?.action, result === "applied" ? "import" : undefined);
-      assert.deepEqual(await core.execute("get_model_config_confirmation", request), receipt);
-    } finally {
-      await core.close();
-    }
-  }
-});
-
-test("Agent-first upgrade accepts immediate disable from an already-open #66 Core connection", async () => {
-  const path = join(create_directory_for_tests(), "agent-first.sqlite");
-  using old_core = new DatabaseSync(path, { timeout: 1000 });
-  seed_legacy_model_for_tests(old_core);
-  const write = old_core.prepare(legacy_model_write);
-  const agent = await open_database(path);
-  using dispatch = new DatabaseSync(path, { timeout: 1000 });
-  try {
-    assert.equal((await agent.execute("get_model_config", undefined)).effective.kind, "managed");
-    const handoff = () => Promise.resolve(new Response());
-    assert.ok(await dispatch_run_model(dispatch, false, handoff));
-    disable_legacy_model_for_tests(write);
-    assert.equal(dispatch_run_model(dispatch, false, handoff), undefined);
-    const stopped = await agent.execute("get_model_config", undefined);
-    assert.deepEqual([stopped.kind, stopped.version, stopped.effective.version], ["disabled", 2, 2]);
-    const preview = await agent.execute("get_model_apply_preview", selection);
-    assert.equal(preview.kind, "model_apply_preview");
-    assert.equal(preview.conflict, "MODEL_DISABLED");
-  } finally {
-    await agent.close();
-  }
-  const core = await open_database(path);
-  try {
-    assert.deepEqual(await core.execute("get_model_config_confirmation", disable_request),
-      { kind: "model_config_applied", action: "disable", version: 2 });
-    assert.deepEqual(await core.execute("get_model_config_confirmation", import_request),
-      { kind: "model_config_applied", action: "import", version: 1 });
-  } finally {
-    await core.close();
+    await db.close();
   }
 });
 

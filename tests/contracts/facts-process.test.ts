@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { WebSocketServer, type WebSocket } from "ws";
 import { z } from "zod";
+import { exchange_credential_purpose } from "../../src/config/exchange.js";
+import { open_private_json } from "../../src/config/private-json.js";
 import { read_grant_view } from "../../src/contracts/account-read.js";
 import { session_confirmation } from "../../src/contracts/session.js";
 import { session_facts } from "../../src/contracts/facts.js";
@@ -250,4 +252,86 @@ test("core isolates accounts, revocation and repeated bindings while a public fe
   time = Date.now() + 1000;
   assert.equal((await query(a, true)).account.reason, "invalid_time");
   assert.equal((await query(a)).account.status, "unknown");
+});
+
+
+test("Backpack account facts use the next private credential and keep the read grant bound to its Account", async t => {
+  const initial = { kind: "backpack_read", external_account_id: "synthetic-backpack-account",
+    api_key: randomBytes(32).toString("base64url"), api_secret: randomBytes(32).toString("base64url") } as const;
+  const replacement = { ...initial, api_key: randomBytes(32).toString("base64url"),
+    api_secret: randomBytes(32).toString("base64url") };
+  const requests: string[] = [];
+  let reply: "ok" | "rejected" | "echoed" = "ok";
+  const server = createServer((req, res) => {
+    assert.equal(req.method, "GET");
+    const key = req.headers["x-api-key"];
+    requests.push(key === initial.api_key ? "initial" : key === replacement.api_key ? "replacement" : "unexpected");
+    if (reply === "rejected") return res.writeHead(401).end(JSON.stringify({ error: key }));
+    if (req.url === "/api/v1/position") return res.end("[]");
+    assert.equal(req.url, "/api/v1/capital");
+    const asset = reply === "echoed" ? replacement.api_key : "USDC";
+    return res.end(JSON.stringify({ [asset]: { available: "1", locked: "0", staked: "0" } }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const f = await create_core_fixture_for_tests(t);
+  const directory = `${f.db}.config`;
+  const credentials = open_private_json(directory, exchange_credential_purpose);
+  const management = { CONFIG_AUTH_TOKEN: randomUUID() };
+  const core = await f.start({ ...management, HRAFN_CONFIG_DIR: directory, REPLAY_PORT: String(address.port),
+    REPLAY_MARKET: "none", FIRST_REF: randomUUID(), SECOND_REF: randomUUID() }, "tests/contracts/facts-core.ts");
+  const account_ref = randomUUID();
+  const authorization = `/v1/accounts/${account_ref}/read-authorization`;
+  assert.equal((await f.api(authorization)).status, 404);
+  credentials.create(account_ref, initial);
+  const granted = await f.api(authorization, { method: "POST", body: { action: "grant", expected_revision: 0, confirmed: true } });
+  assert.equal(granted.status, 200);
+  const post = async (path: string, body: object) => {
+    const response = await f.api(path, { method: "POST", id: randomUUID(), body });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const { session_ref } = z.object({ session_ref: z.uuid() }).parse(await post("/v1/sessions", { name: "Backpack facts" }));
+  const path = `/v1/sessions/${session_ref}`;
+  const binding = z.object({ approve: session_confirmation }).parse(await post(path, { kind: "account_bind", account_ref }));
+  await post(path, binding.approve);
+  async function refresh(expected_reason: string, expected_requests: string[]) {
+    const response = await f.api(`${path}/facts?refresh=1`);
+    assert.equal(response.status, 200);
+    assert.equal(session_facts.extend({ schema_version: z.literal(1) }).parse(await response.json()).account.reason, expected_reason);
+    assert.deepEqual(requests.splice(0), expected_requests);
+  }
+  await refresh("missing_source_time", ["initial", "initial"]);
+  credentials.update(account_ref, { ...replacement, external_account_id: "other-account" });
+  await refresh("no_read_authorization", []);
+  credentials.update(account_ref, initial);
+  async function rotate({ api_key, api_secret }: typeof replacement) {
+    const result = await f.cli(["credential", "exchange", "rotate", account_ref, "--stdin"],
+      JSON.stringify({ api_key, api_secret }), management);
+    assert.equal(result.status, 0);
+    assert.ok(![api_key, api_secret].some(key => (result.stdout + result.stderr).includes(key)));
+  }
+  await rotate(replacement);
+  reply = "rejected";
+  await refresh("request_failed", ["replacement", "replacement"]);
+  reply = "echoed";
+  await refresh("request_failed", ["replacement", "replacement"]);
+  await rotate(initial);
+  reply = "ok";
+  await refresh("missing_source_time", ["initial", "initial"]);
+  credentials.delete(account_ref);
+  await refresh("no_read_authorization", []);
+  assert.equal(grant_view.parse(await (await f.api(authorization)).json()).revision, 1);
+  using db = new DatabaseSync(f.db, { readOnly: true, timeout: 1000 });
+  const facts = db.prepare("SELECT content_json FROM context_records WHERE account_id=? AND source='backpack:replay:account'").all(account_ref);
+  assert.equal(facts.length, 2);
+  core.child.kill("SIGTERM");
+  const { status, stdout, stderr } = await core.finished;
+  assert.equal(status, 0);
+  for (const value of [initial.api_key, initial.api_secret, replacement.api_key, replacement.api_secret]) {
+    assert.equal((stdout + stderr + JSON.stringify(facts)).includes(value), false);
+  }
 });

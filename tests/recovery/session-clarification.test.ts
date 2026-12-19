@@ -22,8 +22,9 @@ function reply_for_tests(res: ServerResponse, stop_reason: string, content: obje
     usage: { input_tokens: 42, output_tokens: 12 } }));
 }
 
-async function start_clarification_fixture_for_tests(t: TestContext, core_env: NodeJS.ProcessEnv = {}) {
+async function start_clarification_fixture_for_tests(t: TestContext, telegram?: Awaited<ReturnType<typeof create_telegram_fixture_for_tests>>) {
   const fixture = await create_core_fixture_for_tests(t);
+  const core_env = telegram?.env_for_database(fixture.db);
   const delivered: { active: string; visible: string[]; messages: unknown[]; response: ServerResponse }[] = [];
   const errors: unknown[] = [];
   const server = createServer(async (req, res) => {
@@ -61,7 +62,7 @@ async function start_clarification_fixture_for_tests(t: TestContext, core_env: N
   t.after(() => db.close());
   async function start_agent() {
     const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: fixture.db,
-      ANTHROPIC_BASE_URL: model_url, ANTHROPIC_API_KEY: randomUUID(), LLM_MODEL: model, LLM_TIMEOUT_MS: "6000" });
+      TEST_MODEL_URL: model_url, TEST_MODEL_KEY: randomUUID(), TEST_MODEL: model, TEST_MODEL_TIMEOUT: "6000" });
     t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
     await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
     return agent;
@@ -327,7 +328,7 @@ test("Session replays saved clarification closures across Runs and recovers only
 
 test("Session refuses replay to another sender in the Topic and to the same sender in another Topic", async t => {
   const telegram = await create_telegram_fixture_for_tests(t);
-  const app = await start_clarification_fixture_for_tests(t, telegram.env);
+  const app = await start_clarification_fixture_for_tests(t, telegram);
   const send = (id: number, input: string, user = user_id, thread = topic_id) =>
     telegram.updates.push(telegram_message_for_tests(id, input, { user, thread }));
   const get_topic_session = app.db.prepare("SELECT id FROM trading_sessions WHERE json_extract(route_json,'$.topic.topic_id')=?");

@@ -26,7 +26,7 @@ test("the drill publishes a restorable synthetic backup and rejects damaged or i
   const inherited = {
     HRAFN_DB_PATH: join(temp.path, "ignored.sqlite"),
     ANTHROPIC_API_KEY: randomUUID(), API_AUTH_TOKEN: randomUUID(), TOOL_RUNTIME_TOKEN: randomUUID(),
-    HRAFN_SIM_SEND_TOKEN: randomUUID(), TELEGRAM_BOT_TOKEN: `1000:${randomUUID()}`,
+    HRAFN_SIM_SEND_TOKEN: randomUUID(), HRAFN_TELEGRAM_CREDENTIAL_REF: randomUUID(),
   };
   const generated = await run_entry_for_tests(drill, ["--output", output], { ...subprocess_env, ...inherited, HRAFN_SIM_SEND_PORT: "1" }).finished;
   assert.equal(generated.status, 0, generated.stderr);
