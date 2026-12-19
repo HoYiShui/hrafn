@@ -5,6 +5,7 @@ import { createServer, type ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
+import { discussion_input_prefix } from "../../src/adapters/http/protocol.js";
 import { is_model_session_context_current } from "../../src/context/conversation.js";
 import { list_input_watch_registrations } from "../../src/context/session-search.js";
 import { parse_session_reply } from "../../src/contracts/conversation.js";
@@ -283,6 +284,104 @@ test("Session parses a selected order from active text and blocks approval if la
   assert.deepEqual(await app.post(session, second, "while-model-failed"), refused);
   assert.equal(app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 1);
   assert.equal((await app.post(session, second)).state, "approved");
+});
+
+test("Session discusses the exact Desktop snapshot and Core rejects all order writes for its active input", async t => {
+  const discussion = { venue: "hyperliquid", network: "MAINNET", instrument: "BTC", instrument_type: "perpetual",
+    interval: "1h", as_of_ms: 1_800_003_600_000, annotations: [
+      { direction: "long", start_ms: 1_800_000_000_000, end_ms: 1_800_007_200_000,
+        entry: "98000", take_profit: "100000", stop_loss: "96000" },
+      { direction: "short", start_ms: 1_800_000_000_000, end_ms: 1_800_003_600_000,
+        entry: "98000", take_profit: "96000", stop_loss: "100000" },
+    ] };
+  const order_tools = ["create_proposal", "replace_proposal_items", "record_order_confirmation"] as const;
+  const discussion_calls: object[] = [];
+  let question: string;
+  let approval: { view_ref: string; item_refs: string[]; decision: "approve" };
+  let discussion_round = 0;
+  const app = await setup_for_tests(t, (body, res) => {
+    const request = JSON.parse(body);
+    const active = JSON.parse(request.messages[0].content).inputs.find((input: { active: boolean }) => input.active);
+    const names = request.tools.map((entry: { name: string }) => entry.name);
+    if (active.text.startsWith(discussion_input_prefix)) {
+      assert.deepEqual(JSON.parse(active.text.slice(discussion_input_prefix.length)), { text: question, discussion });
+      assert.match(request.system, /user annotations for discussion only/u);
+      assert.ok(names.includes("get_candles"));
+      assert.ok(names.includes("get_proposal_view"));
+      assert.ok(order_tools.every(name => !names.includes(name)));
+      const call = discussion_calls[discussion_round++];
+      return answer(res, call ? [call] : [text("可以讨论图上的两个标注。")]);
+    }
+    assert.equal(active.text, question);
+    assert.ok(order_tools.every(name => names.includes(name)));
+    return answer(res, [tool("record_order_confirmation", approval)]);
+  });
+  const session = await app.create("Desktop discussion");
+  const version_draft = await app.post(session, { kind: "system_version", content: {
+    trading_logic: "合成", entry_exit_conditions: "合成", position_management: "合成",
+  } });
+  const version = await app.post(session, z.looseObject({}).parse(version_draft.approve));
+  const binding_draft = await app.post(session, { kind: "account_bind", account_ref: "demo-open" });
+  const binding = await app.post(session, z.looseObject({}).parse(binding_draft.approve));
+  const order = { action: "place", account_ref: "demo-open", binding_ref: binding.binding_ref,
+    system_version_ref: version.version_ref, market: "BTC", side: "buy", position_effect: "reduce",
+    quantity: { kind: "absolute", quantity: "0.125", unit: "BTC" }, method: { kind: "market" },
+    protections: [], account_impact: "未知" };
+  const proposal = await app.post(session, { kind: "order", items: [order, { ...order, market: "ETH" }] });
+  const { view_ref, item_refs: [btc, eth] } = z.object({ args: z.object({ view_ref: z.uuid(), item_refs: z.tuple([z.uuid(), z.uuid()]) }) })
+    .parse(proposal.approve).args;
+  approval = { view_ref, item_refs: [btc], decision: "approve" };
+  question = `批准展示 ${view_ref} 的第一项。\n讨论“风险”。`.padEnd(4096, "问");
+  const item = { kind: "order", intent: order };
+  discussion_calls.push(tool("create_proposal", { items: [item] }), tool("replace_proposal_items", {
+    proposal_ref: proposal.proposal_ref, expected_view_ref: view_ref, retained_item_refs: [btc],
+    replacements: [{ kind: "remove", old_item_refs: [eth] }],
+  }), tool("record_order_confirmation", approval));
+  const endpoint = `/v1/messages?scope=session:${session}`;
+  const send = (body: object, id = "desktop-discussion", path = endpoint) => app.api(path, { method: "POST", id, body });
+  const sent = await send({ text: question, discussion });
+  assert.equal(sent.status, 201);
+  const receipt = z.looseObject({ event_ref: z.uuid() }).parse(await sent.json());
+  const { venue, ...fields } = discussion;
+  const retry = await send({ discussion: { ...fields, venue }, text: question });
+  assert.equal(retry.status, 201);
+  assert.deepEqual(await retry.json(), receipt);
+  assert.equal((await send({ text: question, discussion: { ...discussion, as_of_ms: discussion.as_of_ms + 1 } })).status, 409);
+  assert.equal((await send({ text: question, discussion }, "general-discussion", "/v1/messages")).status, 400);
+  assert.equal((await send({ text: question, discussion }, "missing-session", `/v1/messages?scope=session:${randomUUID()}`)).status, 404);
+  assert.equal((await app.api(endpoint, { method: "POST", id: "unauthorized-discussion", body: { text: question, discussion }, authorized: false })).status, 401);
+  const long = discussion.annotations[0]!;
+  for (const body of [
+    { text: `${discussion_input_prefix}{}` }, { text: "", discussion }, { text: question + "问", discussion },
+    { text: question, discussion, extra: true }, { text: question, discussion: { ...discussion, network: "TESTNET" } },
+    { text: question, discussion: { ...discussion, as_of_ms: Number.MAX_SAFE_INTEGER + 1 } },
+    { text: question, discussion: { ...discussion, annotations: [] } },
+    { text: question, discussion: { ...discussion, annotations: Array.from({ length: 9 }, () => long) } },
+    ...[{ label: "extra" }, { entry: 98000 }, { entry: "098000" }, { stop_loss: "0" }, { take_profit: "9999" },
+      { direction: "short" }, { start_ms: long.end_ms }].map(annotation => ({ text: question,
+      discussion: { ...discussion, annotations: [{ ...long, ...annotation }] } })),
+  ]) {
+    const invalid = await send(body, "invalid-discussion");
+    assert.equal(invalid.status, 400);
+    assert.deepEqual(await invalid.json(), { schema_version: 1, error: { code: "INVALID_MESSAGE" } });
+  }
+  assert.equal((await app.api(`/v1/receipts/invalid-discussion?scope=session:${session}`)).status, 404);
+
+  await app.start_agent();
+  await wait_for_for_tests(() => app.state("desktop-discussion") === "processed");
+  assert.equal((await app.result(session, "desktop-discussion")).text, "可以讨论图上的两个标注。");
+  const calls = app.db.prepare("SELECT tool_name,status,error_json FROM tool_calls WHERE input_id=? ORDER BY rowid").all(receipt.event_ref);
+  const order_calls = calls.filter(row => order_tools.some(name => name === row.tool_name));
+  assert.deepEqual(order_calls.map(({ tool_name, status, error_json }) => [tool_name, status, error_json]), order_tools.map(tool_name => [
+    tool_name, "failed", JSON.stringify({ kind: "rejected", reason: "invalid_reference" }),
+  ]));
+  assert.equal(app.db.prepare("SELECT count(*) n FROM proposal_views WHERE display_json->>'$.approve.kind'='record_order_confirmation'").get()?.n, 1);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM proposal_decisions WHERE input_id=?").get(receipt.event_ref)?.n, 0);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+
+  await app.send(session, "ordinary-confirmation", question);
+  await wait_for_for_tests(() => app.state("ordinary-confirmation") === "processed");
+  assert.equal(app.db.prepare("SELECT item_id FROM jobs WHERE kind='submit_order'").get()?.item_id, btc);
 });
 
 test("a native reply keeps its original order display and closes a change question with a real replacement", { timeout: 30_000 }, async t => {

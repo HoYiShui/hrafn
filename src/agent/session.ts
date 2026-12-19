@@ -1,13 +1,14 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages";
 import { z } from "zod";
+import { discussion_input_prefix, is_discussion_input } from "../adapters/http/protocol.js";
 import type { MessagesRequest } from "../adapters/llm/messages.js";
 import { build_session_context, get_input_memory_failure, get_session_basis, get_session_input,
   is_input_memory_current, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
 import { list_input_watch_cancellations } from "../context/session-results.js";
 import { list_input_watch_registrations } from "../context/session-search.js";
 import { is_watch_proposal_read_current } from "../context/watch-closes.js";
-import { is_market_watch_tool, parse_session_reply, session_tools, watch_registration_receipt } from "../contracts/conversation.js";
+import { is_market_watch_tool, is_order_write_tool, parse_session_reply, session_tools, watch_registration_receipt } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result } from "../contracts/market.js";
 import type { ModelPreferences } from "../contracts/preferences.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
@@ -90,6 +91,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     return { ...input, active: active_input, event: build_market_watch_display_for_model(input.event) ?? input.event };
   });
   const active_input = inputs.find(input => input.active);
+  const discussion = active_input?.kind === "user_message" && active_input.channel === "http" && is_discussion_input(active_input.text);
   const market_observation = active_input?.kind === "watch" && active_input.event.kind === "market_observation";
   const registrations = list_input_watch_registrations(db, session_ref, active);
   const registered_watches = new Set(registrations.map(receipt => receipt.watch_ref));
@@ -181,12 +183,16 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   }
   messages.unshift({ role: "user", content: JSON.stringify({ inputs, context: { ...context,
     ...(watch_registration_failures.length && { watch_registration_failures }) }, basis }) });
-  const tools = market_observation ? session_tools.filter(({ name }) => is_market_watch_tool(name)) : session_tools;
+  const tools = market_observation ? session_tools.filter(({ name }) => is_market_watch_tool(name))
+    : discussion ? session_tools.filter(({ name }) => !is_order_write_tool(name)) : session_tools;
   const language = preferences?.language ?? "auto";
   const instructions = "You are Hrafn in one TradingSession. Answer the active input "
     + build_reply_language_instruction(language) + " " + system + (language === "auto" ? reply_examples : "")
     + reply_instructions + (active_input?.kind === "watch" ? "" : ema20_instructions)
-    + (market_observation ? close_evidence : "") + build_display_timezone_instruction(preferences?.timezone);
+    + (market_observation ? close_evidence : "") + build_display_timezone_instruction(preferences?.timezone)
+    + (discussion ? ` The active text starts with ${discussion_input_prefix.trimEnd()} followed by a JSON object. `
+      + "Answer its text using the attached discussion snapshot. Times are UTC epoch milliseconds and as_of_ms is the chart data cutoff. "
+      + "The entries, targets, and stops are user annotations for discussion only. Do not create, replace, or confirm any order proposal from this input." : "");
   const request: MessagesRequest = { model, system: instructions, messages, tools, stream: false,
     ...(max_tokens === undefined ? {} : { max_tokens }) };
   return { request_json: JSON.stringify(request), watch_replay_refs: market_observation ? replayed_model_call_refs : undefined };

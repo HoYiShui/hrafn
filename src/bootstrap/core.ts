@@ -9,6 +9,7 @@ import { create_simulator_sender } from "../adapters/exchanges/simulator/client.
 import { simulator_fill_quantities } from "../adapters/exchanges/simulator/protocol.js";
 import { route_api_request } from "../adapters/http/api.js";
 import { create_exchange_route } from "../adapters/http/exchange-connections.js";
+import { market_candles_path, route_market_candles } from "../adapters/http/market.js";
 import { is_exchange_management_path, legacy_exchange_account } from "../contracts/exchange-connections.js";
 import { create_model_config_route } from "../adapters/http/model-config.js";
 import { create_model_provider_route } from "../adapters/http/model-provider.js";
@@ -87,6 +88,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
         if (is_telegram_management_path(request.pathname)) return route_telegram_config(db, telegram, request);
         if (is_preference_management_path(request.pathname)) return route_preference_request(sessions, request);
         if (!api_auth) reject_http(401, "UNAUTHORIZED");
+        if (request.pathname === market_candles_path) return route_market_candles(market, request);
         return route_api_request(db, request, telegram.poll_status, sessions, api_auth, telegram.access);
       }, shutdown.signal) : undefined;
       const tasks: Promise<void>[] = [];

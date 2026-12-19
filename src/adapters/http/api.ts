@@ -10,7 +10,7 @@ import { health_choice } from "../../delivery/health.js";
 import type { Database } from "../../store/db.js";
 import { get_inbound_receipt, record_inbound_event, type IngressAuthorization } from "../../runtime/ingress.js";
 import { get_pending_text_notice } from "../../runtime/session-text.js";
-import { api_principal, request_id, scope_selector, user_message } from "./protocol.js";
+import { api_principal, is_discussion_input, post_user_message, request_id, scope_selector } from "./protocol.js";
 import { reject_http, type ApiRequest, type ApiResponse } from "./server.js";
 
 export function get_request_id(request: ApiRequest): string {
@@ -175,8 +175,10 @@ export async function route_api_request(
     ? { source: telegram.source, scope_ref: scope.id, principal: { kind: "user", id: telegram_user } }
     : { source: "http", scope_ref: scope.id, principal: api_principal };
   if (is_send) {
-    const payload = user_message.safeParse(await request.read_json());
+    const payload = post_user_message.safeParse(await request.read_json());
     if (!payload.success) reject_http(400, "INVALID_MESSAGE");
+    if (is_discussion_input(payload.data.text) && (scope.kind !== "session"
+      || !z.uuid().safeParse(selector.data.slice("session:".length)).success)) reject_http(400, "INVALID_SCOPE");
     const outcome = await record_inbound_event(db, grant, {
       source_event_id: id, kind: "user_message", payload_json: JSON.stringify(payload.data),
     }, { signal });

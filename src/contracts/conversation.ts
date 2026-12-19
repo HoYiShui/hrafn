@@ -137,6 +137,10 @@ export function is_market_watch_tool(name: string) {
   return name === "build_session_context" || name === "get_proposal_view" || name === "record_input_processing";
 }
 
+export function is_order_write_tool(name: string) {
+  return name === "create_proposal" || name === "replace_proposal_items" || name === "record_order_confirmation";
+}
+
 export const session_work = general_work.extend({ scope: z.strictObject({ kind: z.literal("session"),
   scope_ref: z.uuid(), session_ref: z.uuid() }) });
 export const session_access_request = session_work.extend({ bound_inputs_only: general_access_request.shape.bound_inputs_only });
