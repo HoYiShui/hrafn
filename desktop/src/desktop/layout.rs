@@ -1,0 +1,481 @@
+use super::*;
+use crate::annotation::Direction;
+use ely_chat::SendButton;
+use ely_core::{forms::Enter, primitives::FocusScope};
+use gpui::prelude::FluentBuilder;
+
+const INK: u32 = 0x181818;
+const MUTED: u32 = 0x6a6a6a;
+const ACCENT: u32 = 0x177fa9;
+const LIGHT: u32 = 0xf5f5f5;
+const WHITE: u32 = 0xffffff;
+
+fn row() -> Div {
+    div().flex().items_center()
+}
+fn icon(data: &'static [u8]) -> Div {
+    row()
+        .justify_center()
+        .size(px(24.))
+        .child(svg().data(data).size(px(18.)).text_color(rgb(MUTED)))
+}
+fn button(id: impl Into<ElementId>, chosen: bool) -> Stateful<Div> {
+    row()
+        .id(id)
+        .cursor_pointer()
+        .justify_center()
+        .flex_shrink_0()
+        .h(px(32.))
+        .px(px(8.))
+        .gap(px(4.))
+        .rounded(px(8.))
+        .text_size(px(14.))
+        .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
+        .text_color(rgb(if chosen { INK } else { MUTED }))
+        .bg(rgb(if chosen { 0xeaeaea } else { WHITE }))
+        .hover(|s| s.bg(rgb(0xececec)).text_color(rgb(INK)))
+}
+fn summary(m: Annotation) -> String {
+    format!(
+        "{}  {}    TP {}    SL {}",
+        m.direction.label(),
+        m.entry,
+        m.take_profit,
+        m.stop_loss
+    )
+}
+fn title(text: String) -> Div {
+    div()
+        .text_size(px(18.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .truncate()
+        .child(text)
+}
+
+impl Desktop {
+    fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let mut list = div()
+            .id("sessions")
+            .overflow_y_scroll()
+            .flex_1()
+            .px(px(12.));
+        for (i, s) in self.sessions.iter().enumerate() {
+            if i == 0 || self.sessions[i - 1].remote.is_some() != s.remote.is_some() {
+                list = list.child(div().mx(px(12.)).my(px(12.)).text_color(rgb(MUTED)).child(
+                    if s.remote.is_none() {
+                        "离线示例"
+                    } else {
+                        "Sessions"
+                    },
+                ));
+            }
+            list = list.child(
+                row()
+                    .id(("session", i))
+                    .h(px(44.))
+                    .gap(px(8.))
+                    .mb(px(4.))
+                    .px(px(12.))
+                    .cursor_pointer()
+                    .rounded(px(12.))
+                    .when(self.current == i, |r| {
+                        r.bg(rgb(0xe8e8e8)).font_weight(FontWeight::MEDIUM)
+                    })
+                    .hover(|s| s.bg(rgb(0xececec)))
+                    .child(icon(include_bytes!("../../assets/chat.svg")))
+                    .child(div().flex_1().truncate().child(s.name.clone()))
+                    .on_click(
+                        cx.listener(move |app, _, _, cx| app.select(i, app.sessions[i].tab, cx)),
+                    ),
+            );
+        }
+        div()
+            .w(px(216.))
+            .flex_shrink_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(LIGHT))
+            .child(
+                row()
+                    .h(px(64.))
+                    .pl(px(104.))
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(title("Hrafn".into())),
+            )
+            .child(list)
+    }
+    fn header(&self, cx: &Context<Self>) -> Div {
+        let s = &self.sessions[self.current];
+        let mut tabs = row().gap(px(4.));
+        for (id, tab) in [("Chat", Tab::Chat), ("Chart", Tab::Chart)] {
+            tabs = tabs.child(
+                button(id, s.tab == tab)
+                    .px(px(16.))
+                    .child(id)
+                    .on_click(cx.listener(move |app, _, _, cx| app.select(app.current, tab, cx))),
+            );
+        }
+        row()
+            .flex_shrink_0()
+            .h(px(64.))
+            .gap(px(16.))
+            .child(
+                div()
+                    .flex_1()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(title(s.name.clone())),
+            )
+            .child(tabs)
+    }
+    fn chart(&self, cx: &Context<Self>) -> AnyElement {
+        let s = &self.sessions[self.current];
+        let Some(entity) = &s.chart else {
+            return row()
+                .flex_1()
+                .justify_center()
+                .gap(px(16.))
+                .text_color(rgb(MUTED))
+                .child(if s.loading {
+                    "正在读取行情".into()
+                } else {
+                    s.market_error
+                        .clone()
+                        .unwrap_or_else(|| "无法读取 Session".into())
+                })
+                .when(!s.loading, |r| {
+                    r.child(
+                        button("retry", true)
+                            .child("重试")
+                            .on_click(cx.listener(|app, _, _, cx| app.load(app.current, cx))),
+                    )
+                })
+                .into_any_element();
+        };
+        let c = entity.read(cx);
+        let last = c.bars.last().unwrap();
+        let close_ms = last.time.as_millisecond() + crate::annotation::HOUR;
+        let source = if s.remote.is_none() {
+            "模拟行情"
+        } else if close_ms < c.as_of_ms - c.as_of_ms % crate::annotation::HOUR {
+            "Hyperliquid 永续 · 已滞后"
+        } else if c.bars.len() < 100 {
+            "Hyperliquid 永续 · 有缺口"
+        } else {
+            "Hyperliquid 永续 · 快照"
+        };
+        let mut tools = row()
+            .gap(px(8.))
+            .flex_shrink_0()
+            .h(px(44.))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("BTC · 1h"))
+            .child(div().text_color(rgb(MUTED)).child(source))
+            .child(div().flex_1());
+        if c.history.is_some() {
+            let e = entity.clone();
+            tools = tools.child(div().child("历史快照")).child(
+                button("restore", true)
+                    .child("返回当前图表")
+                    .on_click(move |_, _, cx| {
+                        e.update(cx, |c, cx| {
+                            c.restore();
+                            cx.notify();
+                        })
+                    }),
+            );
+        } else {
+            for (label, direction) in [
+                ("Long Position", Direction::Long),
+                ("Short Position", Direction::Short),
+            ] {
+                let e = entity.clone();
+                let active = c.tool == Some(direction);
+                tools = tools.child(
+                    button(label, active)
+                        .when(active, |b| b.bg(rgb(0xe2f1f6)).text_color(rgb(ACCENT)))
+                        .child(label)
+                        .on_click(move |_, _, cx| {
+                            e.update(cx, |c, cx| {
+                                c.tool = (!active).then_some(direction);
+                                cx.notify();
+                            })
+                        }),
+                );
+            }
+            let e = entity.clone();
+            tools = tools.child(
+                button("reset", false)
+                    .child("复位")
+                    .on_click(move |_, _, cx| {
+                        e.update(cx, |c, cx| {
+                            c.reset();
+                            cx.notify();
+                        })
+                    }),
+            );
+        }
+        let mut detail = row().h(px(40.)).flex_shrink_0().gap(px(8.));
+        let d = &c.drawings;
+        if let Some(mark) = c.history.or_else(|| d.selected.map(|i| d.marks[i])) {
+            detail = detail
+                .child(div().font_weight(FontWeight::MEDIUM).child(summary(mark)))
+                .child(div().flex_1());
+            if let Some(i) = d.selected.filter(|_| c.history.is_none()) {
+                if !d.attached.contains(&i) {
+                    let e = entity.clone();
+                    detail = detail.child(
+                        button("attach", false)
+                            .text_color(rgb(ACCENT))
+                            .child("Add to Chat")
+                            .on_click(move |_, _, cx| {
+                                e.update(cx, |c, cx| {
+                                    c.drawings.attach(i);
+                                    cx.notify();
+                                })
+                            }),
+                    );
+                }
+                let e = entity.clone();
+                detail = detail.child(
+                    button("remove", false)
+                        .child(icon(include_bytes!("../../assets/trash.svg")))
+                        .on_click(move |_, _, cx| {
+                            e.update(cx, |c, cx| {
+                                c.drawings.remove(i);
+                                cx.notify();
+                            })
+                        }),
+                );
+            }
+        } else {
+            let close = jiff::Timestamp::from_millisecond(close_ms).unwrap();
+            detail = detail.child(div().text_color(rgb(MUTED)).child(format!(
+                "UTC   {}   ·   收盘 {:.0}",
+                close.strftime("%Y-%m-%d %H:%M"),
+                last.close
+            )));
+        }
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(tools)
+            .child(div().flex_1().min_h_0().child(entity.clone()))
+            .child(detail)
+            .into_any_element()
+    }
+    fn chat(&self, cx: &Context<Self>) -> AnyElement {
+        let s = &self.sessions[self.current];
+        let mut list = div()
+            .id(("history", self.current))
+            .track_scroll(&s.scroll)
+            .overflow_y_scroll()
+            .flex_1()
+            .min_h_0()
+            .px(px(16.));
+        if s.messages.is_empty() {
+            list = list.child(
+                row()
+                    .size_full()
+                    .justify_center()
+                    .text_color(rgb(MUTED))
+                    .child("暂无消息"),
+            );
+        }
+        for (n, m) in s.messages.iter().enumerate() {
+            let mut message = div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .items_start()
+                .mb(px(32.))
+                .text_size(px(16.))
+                .line_height(px(24.))
+                .child(div().text_size(px(14.)).text_color(rgb(MUTED)).child(
+                    if matches!(m.status, Status::Local) {
+                        "你 · 仅本地"
+                    } else {
+                        "你"
+                    },
+                ))
+                .child(div().w_full().child(m.text.clone()));
+            for (k, &mark) in m.marks.iter().enumerate() {
+                message = message.child(
+                    button(("snapshot", n * 8 + k), false)
+                        .bg(rgb(LIGHT))
+                        .h(px(36.))
+                        .text_color(rgb(INK))
+                        .child(icon(include_bytes!("../../assets/chart.svg")))
+                        .child(format!("BTC  1h    {}", summary(mark)))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            let s = &mut app.sessions[app.current];
+                            if let Some(chart) = &s.chart {
+                                chart.update(cx, |c, _| c.locate(mark));
+                                s.tab = Tab::Chart;
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            match &m.status {
+                Status::Waiting => {
+                    message = message.child(div().text_color(rgb(MUTED)).child("等待回复"))
+                }
+                Status::Error(request, e) => {
+                    let request = *request;
+                    let index = self.current;
+                    message = message
+                        .child(div().w_full().text_color(rgb(MUTED)).child(e.clone()))
+                        .child(
+                            button(("query-reply", n), false)
+                                .text_color(rgb(ACCENT))
+                                .child("重新查询回复")
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    app.poll_reply(index, n, request, cx)
+                                })),
+                        );
+                }
+                Status::Reply(text) => {
+                    message = message
+                        .child(
+                            div()
+                                .mt(px(16.))
+                                .text_color(rgb(MUTED))
+                                .text_size(px(14.))
+                                .child("Hrafn"),
+                        )
+                        .child(div().w_full().child(text.clone()))
+                }
+                Status::Local => (),
+            }
+            list = list.child(message);
+        }
+        list.into_any_element()
+    }
+    fn composer(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let s = &self.sessions[self.current];
+        let field = s.field.read(cx);
+        let mut composer = div()
+            .flex_shrink_0()
+            .w_full()
+            .border_1()
+            .rounded(px(20.))
+            .p(px(16.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .border_color(rgb(if field.focus().is_focused(window) {
+                0x9bbac8
+            } else {
+                0xdddddd
+            }));
+        let mut attached = false;
+        if let Some(chart) = &s.chart {
+            let d = &chart.read(cx).drawings;
+            if !d.attached.is_empty() {
+                attached = true;
+                let mut strip = row()
+                    .id(("attachments", self.current))
+                    .gap(px(8.))
+                    .overflow_x_scroll()
+                    .w_full();
+                for &i in &d.attached {
+                    let e = chart.clone();
+                    strip = strip.child(
+                        row()
+                            .gap(px(8.))
+                            .flex_shrink_0()
+                            .pl(px(12.))
+                            .rounded(px(8.))
+                            .bg(rgb(LIGHT))
+                            .whitespace_nowrap()
+                            .child(icon(include_bytes!("../../assets/chart.svg")))
+                            .child(summary(d.marks[i]))
+                            .child(
+                                button(("detach", i), false)
+                                    .bg(rgb(LIGHT))
+                                    .px(px(4.))
+                                    .child(icon(include_bytes!("../../assets/x.svg")))
+                                    .on_click(move |_, _, cx| {
+                                        e.update(cx, |c, cx| {
+                                            c.drawings.detach(i);
+                                            cx.notify();
+                                        })
+                                    }),
+                            ),
+                    );
+                }
+                composer = composer.child(strip);
+            }
+        }
+        let ready = s.ready
+            && !s.sending
+            && !field.edits().1
+            && (attached || !field.text().trim().is_empty());
+        let view = cx.entity().downgrade();
+        let button = SendButton::new("send", ready, move |_, cx| {
+            let _ = view.update(cx, |app, cx| app.send(cx));
+        });
+        let status = if s.sending {
+            "发送中"
+        } else if s.remote.is_none() {
+            "仅本地"
+        } else if attached {
+            "仅讨论"
+        } else {
+            ""
+        };
+        composer
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .capture_action(cx.listener(|app, _: &Enter, _, cx| {
+                        cx.stop_propagation();
+                        app.send(cx);
+                    }))
+                    .child(s.field.clone()),
+            )
+            .child(
+                row()
+                    .gap(px(12.))
+                    .text_color(rgb(MUTED))
+                    .child(div().flex_1().child(s.error.clone().unwrap_or_default()))
+                    .child(status)
+                    .child(button),
+            )
+    }
+}
+
+impl Render for Desktop {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = match self.sessions[self.current].tab {
+            Tab::Chat => self.chat(cx),
+            Tab::Chart => self.chart(cx),
+        };
+        FocusScope::new(&self.focus).root().size_full().child(
+            row()
+                .size_full()
+                .bg(rgb(WHITE))
+                .font_family("Geist")
+                .text_size(px(14.))
+                .text_color(rgb(INK))
+                .child(self.sidebar(cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .px(px(32.))
+                        .pb(px(24.))
+                        .child(self.header(cx))
+                        .child(content)
+                        .child(self.composer(window, cx)),
+                ),
+        )
+    }
+}

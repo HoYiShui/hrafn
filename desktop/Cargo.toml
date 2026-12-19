@@ -1,0 +1,36 @@
+[package]
+name = "hrafn-desktop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.15", default-features = false }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["runtime_shaders"] }
+ely-core = { git = "https://github.com/ELY-Open-Source/Ely-GPUI-Components.git", rev = "fa389be224ac769db763c24557c936ddc38cb555", features = ["runtime_shaders"] }
+ely-finance = { git = "https://github.com/ELY-Open-Source/Ely-GPUI-Components.git", rev = "fa389be224ac769db763c24557c936ddc38cb555" }
+ely-chat = { git = "https://github.com/ELY-Open-Source/Ely-GPUI-Components.git", rev = "fa389be224ac769db763c24557c936ddc38cb555" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+ureq = { version = "3", default-features = false }
+jiff = "0.2"
+ely-charts = { git = "https://github.com/ELY-Open-Source/Ely-GPUI-Components.git", rev = "fa389be224ac769db763c24557c936ddc38cb555" }
+
+[[example]]
+name = "window"
+path = "src/window.rs"
+
+[dev-dependencies]
+core-graphics = "0.24"
+image = { version = "0.25", default-features = false, features = ["png"] }
+objc2 = "0.6"
+objc2-foundation = "0.3"
+raw-window-handle = "0.6"
+
+[profile.dev]
+debug = 0
+
+[patch.crates-io]
+gpui-pre = { git = "https://github.com/ELY-Open-Source/Ely-GPUI-Components.git", rev = "fa389be224ac769db763c24557c936ddc38cb555" }
+pulldown-cmark = { git = "https://github.com/ELY-Open-Source/Ely-GPUI-Components.git", rev = "fa389be224ac769db763c24557c936ddc38cb555" }
