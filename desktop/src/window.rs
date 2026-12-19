@@ -63,18 +63,35 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) {
         ));
         return;
     }
-    let mut value = || px(args.next().unwrap().parse().unwrap());
-    let position = point(value(), value());
+    let mut value = || args.next().unwrap().parse::<f32>().unwrap();
+    let position = point(px(value()), px(value()));
     let button = MouseButton::Left;
     if action == "resize" {
         window.resize(size(position.x, position.y));
         return;
     }
-    if action == "scroll" {
+    if matches!(action, "scroll" | "hscroll" | "wheel") {
+        let delta = value();
+        let delta = match action {
+            "hscroll" => ScrollDelta::Pixels(point(px(delta), px(0.))),
+            "wheel" => ScrollDelta::Lines(point(0., delta)),
+            _ => ScrollDelta::Pixels(point(px(0.), px(delta))),
+        };
         window.dispatch_event(
             PlatformInput::Scroll(ScrollEvent {
                 position,
-                delta: ScrollDelta::Pixels(point(px(0.), value())),
+                delta,
+                ..Default::default()
+            }),
+            cx,
+        );
+        return;
+    }
+    if action == "pinch" {
+        window.dispatch_event(
+            PlatformInput::Pinch(PinchEvent {
+                position,
+                delta: value(),
                 ..Default::default()
             }),
             cx,
@@ -89,23 +106,24 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) {
         }),
         cx,
     );
-    if matches!(action, "down" | "click") {
+    let click_count = if action == "double" { 2 } else { 1 };
+    if matches!(action, "down" | "click" | "double") {
         window.dispatch_event(
             PlatformInput::MouseDown(MouseDownEvent {
                 button,
                 position,
-                click_count: 1,
+                click_count,
                 ..Default::default()
             }),
             cx,
         );
     }
-    if matches!(action, "up" | "click") {
+    if matches!(action, "up" | "click" | "double") {
         window.dispatch_event(
             PlatformInput::MouseUp(MouseUpEvent {
                 button,
                 position,
-                click_count: 1,
+                click_count,
                 ..Default::default()
             }),
             cx,

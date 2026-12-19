@@ -5,48 +5,9 @@ use gpui::*;
 use jiff::Timestamp;
 
 mod plot;
-
-#[derive(Clone, Copy)]
-struct View {
-    center: f64,
-    hours: f64,
-    mid: f64,
-    span: f64,
-}
-
-#[derive(Clone, Copy)]
-struct Axes {
-    time: Linear,
-    price: Linear,
-}
-
-impl View {
-    fn latest(bars: &[Candle]) -> Self {
-        let end = bars.last().unwrap().time.as_millisecond();
-        let recent = bars.iter().rev().take(64);
-        let top = recent.clone().map(|b| b.high).fold(0., f64::max);
-        let bottom = recent.map(|b| b.low).fold(top, f64::min);
-        Self {
-            center: (end - 26 * HOUR) as f64,
-            hours: 72.,
-            mid: (top + bottom) / 2.,
-            span: ((top - bottom) * 1.4).max(100.),
-        }
-    }
-    fn axes(self, b: Bounds<Pixels>) -> Axes {
-        let half = self.hours * HOUR as f64 / 2.;
-        Axes {
-            time: Linear::new(
-                (self.center - half, self.center + half),
-                (12., (f32::from(b.size.width) - 80.).max(16.)),
-            ),
-            price: Linear::new(
-                (self.mid - self.span / 2., self.mid + self.span / 2.),
-                ((f32::from(b.size.height) - 32.).max(20.), 16.),
-            ),
-        }
-    }
-}
+mod viewport;
+pub use viewport::Settings;
+use viewport::{Axes, View};
 
 impl Axes {
     fn hit(self, mark: Annotation, (x, y): (f32, f32)) -> Option<Grip> {
@@ -77,7 +38,9 @@ impl Axes {
 
 #[derive(Clone, Copy)]
 enum Drag {
-    Pan(View),
+    Pan,
+    Price,
+    Time,
     Draw(Direction),
     Edit(usize, Annotation, Grip),
 }
@@ -88,17 +51,19 @@ pub struct Chart {
     pub drawings: Drawings,
     pub tool: Option<Direction>,
     pub history: Option<Annotation>,
+    pub settings: Settings,
     view: View,
     original: Option<View>,
     bounds: Bounds<Pixels>,
     hover: Option<(f32, f32)>,
-    drag: Option<(Drag, (f32, f32))>,
+    drag: Option<(Drag, (f32, f32), Axes)>,
 }
 
 impl Chart {
     pub fn new(bars: Vec<Candle>, as_of_ms: i64) -> Self {
         Self {
-            view: View::latest(&bars),
+            settings: Settings::default(),
+            view: View::default(),
             bars,
             as_of_ms,
             drawings: Drawings::default(),
@@ -141,11 +106,13 @@ impl Chart {
         self.original.get_or_insert(self.view);
         self.history = Some(mark);
         self.cancel();
+        let center = (mark.start_ms + mark.end_ms) as f64 / 2.;
+        let half = ((mark.end_ms - mark.start_ms) as f64 * 1.125).max(12. * HOUR as f64);
+        let mid = (mark.take_profit + mark.stop_loss) as f64 / 2.;
+        let pad = ((mark.take_profit - mark.stop_loss).abs() as f64 * 0.9).max(12.);
         self.view = View {
-            center: (mark.start_ms + mark.end_ms) as f64 / 2.,
-            hours: ((mark.end_ms - mark.start_ms) as f64 / HOUR as f64 * 2.25).max(24.),
-            mid: (mark.take_profit + mark.stop_loss) as f64 / 2.,
-            span: ((mark.take_profit - mark.stop_loss).abs() as f64 * 1.8).max(24.),
+            time: Some((center - half, center + half)),
+            price: Some((mid - pad, mid + pad)),
         };
     }
     pub fn restore(&mut self) {
@@ -165,7 +132,8 @@ impl Chart {
         if let Some(mark) = self.history {
             self.locate(mark);
         } else {
-            self.view = View::latest(&self.bars);
+            self.view = View::default();
+            self.settings.auto_scale = true;
         }
     }
     fn local(&self, p: Point<Pixels>) -> (f32, f32) {
@@ -174,46 +142,49 @@ impl Chart {
             (p.y - self.bounds.origin.y).into(),
         )
     }
-    fn begin(&mut self, pos: (f32, f32)) {
-        let axes = self.view.axes(self.bounds);
-        if pos.0 > axes.time.range.1 || pos.1 > axes.price.range.0 {
-            return;
-        }
-        if self.history.is_some() {
-            self.drag = Some((Drag::Pan(self.view), pos));
-            return;
-        }
-        if let Some(direction) = self.tool {
-            self.drag = Some((Drag::Draw(direction), pos));
-            return;
-        }
-        let d = &mut self.drawings;
-        let hit = d
-            .selected
+    fn hit_drawing(&self, axes: Axes, pos: (f32, f32)) -> Option<(usize, Grip)> {
+        let d = &self.drawings;
+        d.selected
             .into_iter()
             .chain((0..d.marks.len()).rev())
-            .find_map(|i| axes.hit(d.marks[i], pos).map(|grip| (i, grip)));
-        d.selected = hit.map(|(i, _)| i);
-        let action = match hit {
-            Some((i, g)) => Drag::Edit(i, d.marks[i], g),
-            None => Drag::Pan(self.view),
+            .find_map(|i| axes.hit(d.marks[i], pos).map(|grip| (i, grip)))
+    }
+    fn begin(&mut self, pos: (f32, f32)) {
+        let axes = self.axes();
+        let drag = if pos.0 > axes.time.range.1 {
+            Drag::Price
+        } else if pos.1 > axes.price.range.0 {
+            Drag::Time
+        } else if !axes.contains(pos) {
+            return;
+        } else if self.history.is_some() {
+            Drag::Pan
+        } else if let Some(direction) = self.tool {
+            Drag::Draw(direction)
+        } else {
+            let hit = self.hit_drawing(axes, pos);
+            let d = &mut self.drawings;
+            d.selected = hit.map(|(i, _)| i);
+            match hit {
+                Some((i, g)) => Drag::Edit(i, d.marks[i], g),
+                None => Drag::Pan,
+            }
         };
-        self.drag = Some((action, pos));
+        self.drag = Some((drag, pos, axes));
     }
     fn preview(&self, pos: (f32, f32)) -> Option<Annotation> {
-        let (Drag::Draw(direction), (x, y)) = self.drag? else {
+        let (Drag::Draw(direction), (x, y), a) = self.drag? else {
             return None;
         };
-        let a = self.view.axes(self.bounds);
         let entry = a.price.value(y).round() as i64;
         let start = a.time.value(x).round() as i64;
         let end = if (x - pos.0).abs() < 12. {
-            start + (self.view.hours * HOUR as f64 * 0.28) as i64
+            start + ((a.time.domain.1 - a.time.domain.0) * 0.28) as i64
         } else {
             a.time.value(pos.0).round() as i64
         };
         let gain = if (y - pos.1).abs() < 12. {
-            self.view.span * 0.20
+            (a.price.domain.1 - a.price.domain.0) * 0.20
         } else {
             (a.price.value(pos.1) - entry as f64).abs()
         };
@@ -230,19 +201,34 @@ impl Chart {
         mark.is_valid().then_some(mark)
     }
     fn update_drag(&mut self, (x, y): (f32, f32)) {
-        let Some((drag, (x0, y0))) = self.drag else {
+        let Some((drag, (x0, y0), axes)) = self.drag else {
             return;
         };
-        let axes = self.view.axes(self.bounds);
-        let dt = (axes.time.value(x) - axes.time.value(x0)).round() as i64;
-        let dp = (axes.price.value(y) - axes.price.value(y0)).round() as i64;
+        let dt = axes.time.value(x) - axes.time.value(x0);
+        let dp = axes.price.value(y) - axes.price.value(y0);
         match drag {
-            Drag::Pan(view) => {
-                self.view.center = view.center - dt as f64;
-                self.view.mid = view.mid - dp as f64;
+            Drag::Pan => {
+                if dt != 0. || self.view.time.is_some() {
+                    let (start, end) = axes.time.domain;
+                    self.shift_time((start - dt, end - dt));
+                }
+                if self.view.price.is_some() {
+                    let (low, high) = axes.price.domain;
+                    self.view.price = Some((low - dp, high - dp));
+                }
+            }
+            Drag::Price if y == y0 && self.view.price.is_none() => (),
+            Drag::Time if x == x0 && self.view.time.is_none() => (),
+            Drag::Price => self.scale_price(
+                axes,
+                (axes.price.range.0 + axes.price.range.1) / 2.,
+                (f64::from(y - y0) * 0.006).exp(),
+            ),
+            Drag::Time => {
+                self.scale_time(axes, axes.time.range.1, (f64::from(x - x0) * 0.005).exp())
             }
             Drag::Edit(i, base, g) => {
-                if let Some(mark) = base.shifted(g, dt, dp) {
+                if let Some(mark) = base.shifted(g, dt.round() as i64, dp.round() as i64) {
                     self.drawings.marks[i] = mark;
                 }
             }
@@ -257,16 +243,41 @@ impl Chart {
         }
         self.drag = None;
     }
-    fn zoom(&mut self, (x, y): (f32, f32), factor: f64) {
-        if self.drag.is_some() {
-            return;
+    fn cursor(&self) -> CursorStyle {
+        let Some(pos) = self.hover else {
+            return CursorStyle::Crosshair;
+        };
+        let axes = self.axes();
+        if let Some((drag, _, _)) = self.drag {
+            return match drag {
+                Drag::Pan | Drag::Edit(_, _, Grip::Body) => CursorStyle::ClosedHand,
+                Drag::Price | Drag::Edit(_, _, Grip::Profit | Grip::Stop | Grip::Entry) => {
+                    CursorStyle::ResizeUpDown
+                }
+                Drag::Time | Drag::Edit(_, _, Grip::Start | Grip::End) => {
+                    CursorStyle::ResizeLeftRight
+                }
+                Drag::Draw(_) => CursorStyle::Crosshair,
+            };
         }
-        let before = self.view.axes(self.bounds);
-        self.view.hours = (self.view.hours * factor).clamp(8., 240.);
-        self.view.span = (self.view.span * factor).clamp(12., 100_000.);
-        let after = self.view.axes(self.bounds);
-        self.view.center += before.time.value(x) - after.time.value(x);
-        self.view.mid += before.price.value(y) - after.price.value(y);
+        if pos.0 > axes.time.range.1 {
+            return CursorStyle::ResizeUpDown;
+        }
+        if pos.1 > axes.price.range.0 {
+            return CursorStyle::ResizeLeftRight;
+        }
+        if self.history.is_none()
+            && self.tool.is_none()
+            && axes.contains(pos)
+            && let Some((_, grip)) = self.hit_drawing(axes, pos)
+        {
+            return match grip {
+                Grip::Start | Grip::End => CursorStyle::ResizeLeftRight,
+                Grip::Body => CursorStyle::OpenHand,
+                _ => CursorStyle::ResizeUpDown,
+            };
+        }
+        CursorStyle::Crosshair
     }
 }
 
@@ -275,13 +286,20 @@ impl Render for Chart {
         let left = MouseButton::Left;
         self.plot()
             .id("candles")
-            .cursor_crosshair()
+            .cursor(self.cursor())
             .child(ely_charts::measure(cx.entity(), |chart| &mut chart.bounds))
             .on_mouse_down(
                 left,
                 cx.listener(|chart, e: &MouseDownEvent, _, cx| {
                     if e.click_count == 2 {
-                        chart.reset();
+                        let pos = chart.local(e.position);
+                        let axes = chart.axes();
+                        if chart.history.is_none() && pos.0 > axes.time.range.1 {
+                            chart.view.price = None;
+                            chart.settings.auto_scale = true;
+                        } else {
+                            chart.reset();
+                        }
                     } else {
                         chart.begin(chart.local(e.position));
                     }
@@ -319,8 +337,9 @@ impl Render for Chart {
             .on_scroll(cx.listener(|chart, event: &ScrollEvent, _, cx| {
                 let d = event.delta.pixel_delta(px(24.));
                 if d.x.abs() > d.y.abs() && chart.drag.is_none() {
-                    let axis = chart.view.axes(chart.bounds).time;
-                    chart.view.center += axis.value(0.) - axis.value(d.x.into());
+                    let axis = chart.axes().time;
+                    let delta = axis.value(0.) - axis.value(d.x.into());
+                    chart.shift_time((axis.domain.0 + delta, axis.domain.1 + delta));
                 } else {
                     chart.zoom(
                         chart.local(event.position),
@@ -340,6 +359,114 @@ impl Render for Chart {
 mod tests {
     use super::{Chart, Direction};
     use gpui::{Bounds, point, px, size};
+    fn chart_for_tests() -> Chart {
+        let mut chart = Chart::example();
+        chart.bounds = Bounds::new(point(px(0.), px(0.)), size(px(904.), px(480.)));
+        chart
+    }
+
+    #[test]
+    fn latest_fits_visible_candles_and_leaves_space_after_the_last_bar() {
+        let mut c = chart_for_tests();
+        c.bars[0].high = 140000.;
+        let a = c.axes();
+        let end = c.bars.last().unwrap().time.as_millisecond() as f64;
+        assert!((a.spacing() - 10.).abs() < 0.01);
+        assert!((a.time.range.1 - a.time.at(end)) > 48.);
+        assert!(a.price.domain.1 < 140000.);
+        c.begin((75., 220.));
+        c.finish((620., 220.));
+        assert!(c.axes().price.domain.1 > 140000.);
+        c.reset();
+        assert_eq!(a.time, c.axes().time);
+        assert_eq!(a.price, c.axes().price);
+    }
+
+    #[test]
+    fn zoom_stays_on_a_drawing_in_the_right_margin() {
+        let mut c = chart_for_tests();
+        c.begin((510., 240.));
+        c.finish((210., 240.));
+        c.tool = Some(Direction::Long);
+        c.begin((600., 200.));
+        c.finish((700., 125.));
+        let mark = c.drawings.snapshot()[0];
+        assert!(mark.start_ms > c.as_of_ms);
+        let t = c.axes().time.value(650.);
+        c.zoom((650., 180.), 0.2);
+        assert!((c.axes().time.value(650.) - t).abs() < 1.);
+        // At 5x the right handle is outside the plot, but it remains reachable by panning.
+        assert!((c.axes().time.at(mark.start_ms as f64) - 400.).abs() < 0.01);
+        assert!((c.axes().time.at(mark.end_ms as f64) - 900.).abs() < 0.01);
+        c.begin((320., 320.));
+        c.finish((170., 320.));
+        assert!((c.axes().time.at(mark.end_ms as f64) - 750.).abs() < 0.01);
+    }
+
+    #[test]
+    fn horizontal_motion_on_the_price_axis_keeps_auto_scale() {
+        let mut c = chart_for_tests();
+        c.begin((860., 220.));
+        c.finish((870., 220.));
+        assert!(c.settings.auto_scale);
+        assert!(c.view.price.is_none());
+    }
+
+    #[test]
+    fn axis_drags_are_not_drawings_and_manual_zoom_keeps_both_anchors() {
+        let mut c = chart_for_tests();
+        c.tool = Some(Direction::Short);
+        let a = c.axes();
+        c.begin((860., 220.));
+        c.finish((860., 130.));
+        assert!(!c.settings.auto_scale);
+        assert_eq!(c.axes().time, a.time);
+        assert!(c.axes().price.domain.1 < a.price.domain.1);
+        let fixed = c.axes().price;
+        c.begin((550., 460.));
+        c.finish((360., 460.));
+        assert_eq!(c.axes().price, fixed);
+        assert!(c.axes().spacing() > a.spacing());
+        assert!(c.drawings.marks.is_empty());
+        let before = c.axes();
+        c.zoom((385., 155.), 0.65);
+        let after = c.axes();
+        assert!((after.time.value(385.) - before.time.value(385.)).abs() < 1.);
+        assert!((after.price.value(155.) - before.price.value(155.)).abs() < 0.01);
+        c.apply_settings(Default::default());
+        assert_eq!(c.axes().time, after.time);
+        assert!(c.view.price.is_none());
+        assert!(c.settings.auto_scale);
+    }
+
+    #[test]
+    fn editing_freezes_the_scale_then_fits_the_mark_and_history_restores_the_view() {
+        let mut c = chart_for_tests();
+        c.tool = Some(Direction::Long);
+        c.begin((250., 230.));
+        c.finish((530., 110.));
+        let sent = c.drawings.snapshot()[0];
+        let a = c.axes();
+        c.begin((390., a.price.at(sent.take_profit as f64)));
+        c.update_drag((390., 29.));
+        assert_eq!(a.price, c.axes().price);
+        c.finish((390., 29.));
+        let edited = c.drawings.snapshot()[0];
+        assert!(edited.take_profit > sent.take_profit);
+        assert!(c.axes().price.domain.1 > edited.take_profit as f64);
+        let live = c.axes();
+        c.locate(sent);
+        c.begin((420., 220.));
+        c.finish((480., 180.));
+        c.zoom((470., 210.), 0.75);
+        c.reset();
+        assert_eq!(c.history, Some(sent));
+        c.restore();
+        assert_eq!(c.axes().time, live.time);
+        assert_eq!(c.axes().price, live.price);
+        assert_eq!(c.drawings.snapshot(), vec![edited]);
+    }
+
     #[test]
     fn wide_draw_and_invalid_drag_keep_the_last_valid_price() {
         let mut c = Chart::example();
@@ -366,18 +493,18 @@ mod tests {
             chart.begin((200., 200.));
             chart.finish((490., 120.));
             let mark = chart.drawings.snapshot()[0];
-            let axes = chart.view.axes(chart.bounds);
+            let axes = chart.axes();
             let y = axes.price.at(mark.take_profit as f64);
             chart.begin((360., y));
             chart.finish((360., y - 24.));
             assert!(chart.drawings.snapshot()[0].take_profit > mark.take_profit);
             chart.zoom((260., 140.), 0.5);
-            let after = chart.view.axes(chart.bounds);
+            let after = chart.axes();
             assert!((axes.time.value(260.) - after.time.value(260.)).abs() < 1.);
             chart.locate(mark);
             assert_eq!(chart.history, Some(mark));
             chart.restore();
-            assert_eq!(chart.view.axes(chart.bounds).time, after.time);
+            assert_eq!(chart.axes().time, after.time);
             assert_ne!(chart.drawings.snapshot()[0], mark);
         }
     }
