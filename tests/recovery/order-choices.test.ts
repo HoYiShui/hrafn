@@ -213,7 +213,7 @@ test("an HTTP edit returns to the original Topic and a native reply can also nam
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
   const owner = 73501891;
   const other = 73501892;
-  await app.start({ ...tg.env, ...tools, TELEGRAM_ALLOWED_USER_IDS: `${owner},${other}` });
+  await app.start({ ...tg.env_for_database(app.db), ...tools, TELEGRAM_ALLOWED_USER_IDS: `${owner},${other}` });
   const db = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
   t.after(() => db.close());
   const topic = (id: number, text: string, user = owner) => telegram_message_for_tests(id, text, { user, thread: topic_id });
@@ -254,7 +254,7 @@ test("an HTTP edit returns to the original Topic and a native reply can also nam
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: app.db,
-    ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}`, ANTHROPIC_API_KEY: randomUUID(), LLM_MODEL: model });
+    TEST_MODEL_URL: `http://127.0.0.1:${address.port}`, TEST_MODEL_KEY: randomUUID(), TEST_MODEL: model });
   t.after(async () => {
     agent.child.kill("SIGTERM");
     server.close();

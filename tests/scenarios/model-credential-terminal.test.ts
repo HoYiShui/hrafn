@@ -1,17 +1,16 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { max_model_credential_bytes } from "../../src/adapters/llm/model-credentials.js";
-import { wait_for_for_tests } from "./core-fixture.js";
+import { max_body_bytes } from "../../src/adapters/http/protocol.js";
+import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
 
-const url_prompt = "Messages base URL (hidden, Ctrl-C to cancel): ";
-const key_prompt = "Model API key (hidden): ";
-const failure = "Agent model credential operation failed";
+const prompt = "Credential JSON (hidden, Ctrl-C to cancel): ";
+const failure = JSON.stringify({ schema_version: 1, error: { code: "INVALID_ARGUMENTS" } });
 const base_url = "https://model.example.invalid/gateway";
 // The standard-library PTY driver keeps the slave open to compare its actual modes after exit.
 const terminal_driver = `
@@ -49,19 +48,17 @@ with open(sys.argv[1], 'wb') as output, subprocess.Popen(
             child.kill()
 `;
 
-function start_credential_terminal_for_tests(t: TestContext, options: { interactive?: boolean; preload?: string } = {}) {
+function start_credential_terminal_for_tests(t: TestContext, options: { interactive?: boolean; env?: NodeJS.ProcessEnv; preload?: string } = {}) {
   const parent = mkdtempSync(join(realpathSync(tmpdir()), "hrafn-credential-terminal-"));
-  const directory = join(parent, "secrets");
   const stdout_path = join(parent, "stdout");
-  mkdirSync(directory, { mode: 0o700 });
   const preload = `data:text/javascript,${encodeURIComponent(options.preload ?? "")}`;
   const args = ["-c", terminal_driver, stdout_path, process.execPath,
     "--disable-warning=ExperimentalWarning", "--import", "tsx", "--import", preload,
-    "src/bootstrap/agent-credentials.ts", "register"];
-  if (options.interactive !== false) args.push("--interactive");
+    "src/cli/main.ts", "provider", "add", "sample"];
+  if (options.interactive === false) args.push("--stdin");
   const child = spawn("python3", args, {
     cwd: resolve(import.meta.dirname, "../.."),
-    env: { PATH: process.env.PATH, HOME: parent, HRAFN_AGENT_SECRET_DIR: directory },
+    env: { PATH: process.env.PATH, HOME: parent, API_PORT: "1", CONFIG_AUTH_TOKEN: randomUUID(), ...options.env },
     stdio: ["pipe", "pipe", "pipe"],
   });
   child.stdin.on("error", () => {});
@@ -85,7 +82,6 @@ function start_credential_terminal_for_tests(t: TestContext, options: { interact
   });
 
   return {
-    directory,
     async wait_for_prompt(prompt: string) {
       await Promise.race([
         wait_for_for_tests(() => terminal.includes(prompt)),
@@ -112,40 +108,38 @@ const has_pty_driver = ["darwin", "linux"].includes(process.platform)
   && spawnSync("python3", ["-c", "import pty, termios"], { stdio: "ignore", timeout: 3_000 }).status === 0;
 const pty_test_options = { timeout: 15_000, skip: has_pty_driver ? false : "requires a local Python 3 PTY" };
 
-test("the Agent credential terminal hides both inputs and returns only Secret Store metadata", pty_test_options, async t => {
-  const fixture = start_credential_terminal_for_tests(t);
-  const key = randomUUID();
-  await fixture.wait_for_prompt(url_prompt);
-  fixture.write(`${base_url}é\x7f\r\n`);
-  await fixture.wait_for_prompt(key_prompt);
-  fixture.write(`${key}x\b\r`);
+test("the credential terminal hides the entire record and returns only metadata", pty_test_options, async t => {
+  const core = await create_core_fixture_for_tests(t);
+  const env = { CONFIG_AUTH_TOKEN: randomUUID(), API_PORT: String(core.port) };
+  await core.start(env);
+  const fixture = start_credential_terminal_for_tests(t, { env });
+  const api_key = randomUUID();
+  await fixture.wait_for_prompt(prompt);
+  const input = JSON.stringify({ base_url, api_key, protocol: "messages", timeout_ms: 5000, models: [{model: "small", max_tokens: 512}] });
+  fixture.write(`${input}é\x7fx\b\r\n`);
   const result = await fixture.read_result();
   assert.equal(result.status, 0);
-  assert.equal(result.terminal, `${url_prompt}\n${key_prompt}\n`);
-  assert.ok(!result.stdout.includes(key));
-  const { credential_ref } = JSON.parse(result.stdout);
-  assert.match(credential_ref, /^[0-9a-f-]{36}$/);
-  assert.deepEqual(JSON.parse(result.stdout), { credential_ref, purpose: "messages", base_url });
-  assert.deepEqual(readdirSync(fixture.directory), [credential_ref]);
-  const path = join(fixture.directory, credential_ref);
+  assert.equal(result.terminal, `${prompt}\n`);
+  assert.ok(!result.stdout.includes(api_key));
+  assert.equal(JSON.parse(result.stdout).records[0].id, "sample");
+  const path = join(core.db + ".config", "provider", "sample.json");
   assert.equal(statSync(path).mode & 0o777, 0o600);
-  assert.equal(JSON.parse(readFileSync(path, "utf8")).api_key, key);
+  assert.ok(JSON.parse(readFileSync(path, "utf8")).api_key === api_key);
 });
 
 const terminal_failures = [
-  { name: "Ctrl-C at the URL prompt", at_key: false, send: (value: string) => `${value}\x03` },
-  { name: "Ctrl-D after a partial key", at_key: true, send: (value: string) => `${value}\x04` },
-  { name: "overlong URL", at_key: false, send: (value: string) => `${value}${"x".repeat(max_model_credential_bytes)}${value}\n` },
-  { name: "overlong key", at_key: true, send: (value: string) => `${value}${"x".repeat(max_model_credential_bytes)}${value}\n` },
-  { name: "invalid UTF-8", at_key: true, send: (value: string) => Buffer.concat([Buffer.from(value), Buffer.of(0xff, 0x0a)]) },
-  { name: "invalid credential", at_key: true, send: (value: string) => `${value} with spaces\r` },
-  { name: "stream EOF", at_key: true, interrupt: 'process.stdin.push(null)' },
-  { name: "stream error", at_key: true, interrupt: 'process.stdin.destroy(new Error("synthetic read failure"))' },
-  { name: "SIGTERM", at_key: true, interrupt: 'process.kill(process.pid, "SIGTERM")' },
+  { name: "Ctrl-C at the prompt", send: (value: string) => `${value}\x03` },
+  { name: "Ctrl-D after a partial key", send: (value: string) => `${value}\x04` },
+  { name: "overlong key", send: (value: string) => `${value}${"x".repeat(max_body_bytes)}${value}\n` },
+  { name: "invalid UTF-8", send: (value: string) => Buffer.concat([Buffer.from(value), Buffer.of(0xff, 0x0a)]) },
+  { name: "invalid credential", send: (value: string) => `${value} with spaces\r` },
+  { name: "stream EOF", interrupt: 'process.stdin.push(null)' },
+  { name: "stream error", interrupt: 'process.stdin.destroy(new Error("synthetic read failure"))' },
+  { name: "SIGTERM", interrupt: 'process.kill(process.pid, "SIGTERM")' },
 ] as const;
 
 for (const scenario of terminal_failures) {
-  test(`the Agent credential terminal restores its mode and writes nothing on ${scenario.name}`, pty_test_options, async t => {
+  test(`the credential terminal restores its mode and writes nothing on ${scenario.name}`, pty_test_options, async t => {
     const value = randomUUID();
     const preload = "interrupt" in scenario
       ? `process.stdin.on("data", function interrupt(chunk) {
@@ -155,49 +149,38 @@ for (const scenario of terminal_failures) {
         });`
       : "";
     const fixture = start_credential_terminal_for_tests(t, { preload });
-    await fixture.wait_for_prompt(url_prompt);
-    if (scenario.at_key) {
-      fixture.write(`${base_url}\r`);
-      await fixture.wait_for_prompt(key_prompt);
-    }
+    await fixture.wait_for_prompt(prompt);
     fixture.write("send" in scenario ? scenario.send(value) : `${value}~`);
     const result = await fixture.read_result();
-    assert.equal(result.status, 1);
+    assert.equal(result.status, 2);
     assert.equal(result.stdout, "");
-    const prompts = scenario.at_key ? `${url_prompt}\n${key_prompt}` : url_prompt;
-    assert.equal(result.terminal, `${prompts}\n${failure}\n`);
-    assert.deepEqual(readdirSync(fixture.directory), []);
+    assert.equal(result.terminal, `${prompt}\n${failure}\n`);
   });
 }
 
-test("the Agent credential terminal keeps a split invalid paste hidden until Enter", pty_test_options, async t => {
+test("the credential terminal keeps a split invalid paste hidden until Enter", pty_test_options, async t => {
   const fixture = start_credential_terminal_for_tests(t);
-  await fixture.wait_for_prompt(url_prompt);
-  fixture.write(`${base_url}\r`);
-  await fixture.wait_for_prompt(key_prompt);
+  await fixture.wait_for_prompt(prompt);
   fixture.write("\x1b[200~");
   await fixture.assert_waiting();
   fixture.write(`${randomUUID()}\x1b[201~\r`);
   const result = await fixture.read_result();
-  assert.deepEqual(result, { status: 1, terminal: `${url_prompt}\n${key_prompt}\n${failure}\n`, stdout: "" });
-  assert.deepEqual(readdirSync(fixture.directory), []);
+  assert.deepEqual(result, { status: 2, terminal: `${prompt}\n${failure}\n`, stdout: "" });
 });
 
-test("the Agent credential terminal stops before prompting when raw mode setup fails", pty_test_options, async t => {
+test("the credential terminal stops before prompting when raw mode setup fails", pty_test_options, async t => {
   const fixture = start_credential_terminal_for_tests(t, {
     preload: `process.stdin.setRawMode = () => process.stdin.emit("error", new Error("synthetic setup failure"));`,
   });
   const result = await fixture.read_result();
-  assert.deepEqual(result, { status: 1, terminal: `\n${failure}\n`, stdout: "" });
-  assert.deepEqual(readdirSync(fixture.directory), []);
+  assert.deepEqual(result, { status: 2, terminal: `\n${failure}\n`, stdout: "" });
 });
 
-test("plain Agent credential registration rejects a terminal without the interactive flag", pty_test_options, async t => {
+test("--stdin rejects terminal input", pty_test_options, async t => {
   const fixture = start_credential_terminal_for_tests(t, { interactive: false });
   const result = await fixture.read_result();
-  assert.equal(result.status, 1);
+  assert.equal(result.status, 2);
   assert.equal(result.stdout, "");
   assert.ok(result.terminal.includes(failure));
-  assert.ok(!result.terminal.includes(url_prompt));
-  assert.deepEqual(readdirSync(fixture.directory), []);
+  assert.ok(!result.terminal.includes(prompt));
 });

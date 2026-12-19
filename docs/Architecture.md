@@ -34,13 +34,13 @@
 | 模块 | 负责什么 | 权威写入与依赖 |
 | --- | --- | --- |
 | `runtime` | 持久接收、Session 待办调度、Run 状态、任务领取、Sweeper、到期扫描和健康 | core 写 Inbox、创建或合并 Session 待办并持久扫描兜底；agent 认领时创建或恢复 Run，在模型边界保存输入归属与 checkpoint，不设输入预分派阶段 |
-| `agent` | 组装 context、调用模型、维护 Run、步骤与 checkpoint，发出 tool_use | 可纯读上下文并保存运行记录与输入纳入进度；所有模型驱动业务写入经 core ToolRuntime，不直接调用交易所 adapter 或写核心业务表 |
+| `agent` | 组装 context、请求 Core 调用模型、维护 Run、步骤与 checkpoint，发出 tool_use | 可纯读上下文并保存运行记录与输入纳入进度；所有模型驱动业务写入经 core ToolRuntime，不直接调用交易所 adapter 或写核心业务表 |
 | `tool_runtime` | core 内的 ToolRuntime，托管白名单读取与受限业务工具 | 校验调用身份、schema、权限及代次，持久保存调用意图、业务效果与结果；不注册交易发送工具 |
 | `trading` | 系统版本、提案及确认、账户绑定、执行进度、订单归并、轮次归属 | 唯一维护交易业务约束的入口；调用存储与交易所端口。内部按 systems、proposals、accounts、orders、episodes、execution 拆文件即可 |
 | `watch` | 普通观察与复议 timer 的有效范围、注册、取消、能力和触发判断 | 写 Watch 业务记录，登记技术 timer 或订阅；调用行情和账户读取端口；产生有明确归属的事件 |
 | `context` | Session 读取视图、证据引用、历史检索、摘要、Memory 与 recap | 写整理结果与来源关系；读取有权业务事实；不能修改系统版本、订单或批准 |
 | `delivery` | 待发消息、目标路由、合并呈现及发送进度 | 写 Outbox 和渠道回执；调用消息渠道端口，不调用交易提交 |
-| `adapters` | Telegram、HTTP、模型 SDK、两家交易所、WS 订阅生命周期及凭据接入 | 验证或转换外部协议；统一维护连接、重连与订阅恢复，通过应用接口交付输入，不自行改业务对象 |
+| `adapters` | Telegram、HTTP、Messages、两家交易所、WS 订阅生命周期及凭据接入 | 验证或转换外部协议；统一维护连接、重连与订阅恢复，通过应用接口交付输入，不自行改业务对象 |
 | `store` | SQLite 事务、查询与模块所需的存储实现 | 实现上述模块的持久化接口；不根据一行状态自行判断用户是否批准 |
 
 依赖按进程角色由 `src/bootstrap/` 组装，core.ts、agent.ts、reconciler.ts 是角色入口，不是业务模块。runtime 只负责编排，不吸收 trading、delivery 或领域规则，也不另拆微服务。模块之间调用有含义的接口，不把整个 Store、所有 adapter 或全局 Runtime 作为工具参数传遍系统。同一进程内可直接调用；agent 工具请求通过 §3.3 的本机内部通道交给 core ToolRuntime，确定性后台工作通过持久任务传递引用。两者均区分已接收与实际完成。业务和工具协议使用 TypeScript 类型，外部输入与持久记录仍须运行时校验。协议不依赖具体 HTTP 框架、存储驱动或模型 SDK 的类型；存储实现集中维护记录与事务，不要求每个函数都有接口类。
@@ -59,12 +59,12 @@ core 执行 worker 与 reconciler 都调用 `trading.reconcile_submission`。rec
 
 ### 1.4 运行角色与接入边界
 
-模型上下文和工具参数只持有 AccountRef、连接能力及允许操作范围。agent 可以使用 LLM 配置，真实交易凭据不进入 agent 进程，由受限配置或系统凭据设施交给 core 的交易所 adapter；reconciler 独立取得核对所需凭据及读取授权，日志脱敏；未开放任意代码执行的首版不必额外部署通用凭据代理。该隔离不代替真实 API key 权限，仍须核实不能提现或划转的既定要求。
+模型上下文和工具参数只持有 AccountRef、连接能力及允许操作范围。Core 从[私有配置目录](../src/bootstrap/README.md#业务凭据与升级)按次读取业务密钥。Agent 不接收这些密钥。reconciler 只取得核对所需的读取授权，在 Core 离线时仍能记录核对事实和通知，投递由 Core 接手。同一 UID 下能任意运行代码的进程仍可读取私有文件，交易所权限和独立授权继续生效。
 
 | 运行角色 | 职责与独立性 |
 | --- | --- |
-| core | Telegram 与 HTTP 入口认证、Session 路由、去重及持久接收；交易所与行情 WS 管理；ToolRuntime 的受限工具执行；确定性交易执行、绑定与解绑执行；调度、Sweeper 和 Outbox 投递。组装唯一交易发送能力，确认收到不等于交易完成 |
-| agent | 模型 Worker 领取 Session 当前执行权，创建或恢复 Run，在模型边界纳入有限输入批次；组装 context、调用 LLM、发出 tool_use，保存步骤与 checkpoint；通过本机通道请求 ToolRuntime，不持交易所凭据、不直接写核心业务表 |
+| core | Telegram 与 HTTP 入口认证、Session 路由、去重及持久接收；交易所与行情 WS 管理；Model Invoker 的单次模型调用、ToolRuntime 的受限工具执行；确定性交易执行、绑定与解绑执行；调度、Sweeper 和 Outbox 投递。组装唯一交易发送能力，确认收到不等于交易完成 |
+| agent | 模型 Worker 领取 Session 当前执行权，创建或恢复 Run，在模型边界纳入有限输入批次；组装 context、请求单次模型调用、编排 tool_use，保存步骤与 checkpoint；通过本机通道请求 Core，不持业务凭据、不直接写核心业务表 |
 | reconciler | 独立查询未决外部请求、归并事实、条件回填和记录人工复核；不依赖原 Run 存活，不拥有交易发送或自动补单入口 |
 
 `src/bootstrap/` 按上述角色组装依赖，生产推荐三进程，开发可合并。ToolRuntime 是 core 内正式模块，不增加第四个进程或通用远程服务框架。开发合并启动仍执行相同的身份、代次、schema 与权限校验契约。共享数据库不证明操作系统安全沙箱已经成立。跨进程交接引用持久业务事实：批准与 ItemRef 执行待办同事务保存，core 读取现行批准、绑定与事实，内存通知仅唤醒。agent 解析自然语言或请求业务命令时仍遵守宿主身份和原输入接受契约，不提供模型直接下单工具。
@@ -231,7 +231,7 @@ Telegram 与未来客户端通过应用接口访问，不直接打开数据库�
 | `trading.reconcile_submission(attempt_ref)` | 查询原请求、订单历史和成交；返回已查明结果或待补查状态，不因无当前挂单而重新下单 |
 | `watch.register_watch(scope, args)` | 接受带 system_version_ref、明确范围与条件的 observation 草案，core 分配并保存 WatchRef 后注册；也接受既有 ref。讨论 timer 只能注册原已批准意图；返回 ref、注册成功、失败或未支持状态 |
 | `delivery.enqueue_message(scope, call_identity, draft)` | call_identity 由可信宿主提供，模型只传消息草稿；core 按稳定调用或业务身份分配 MessageRef 并返回 queued。原调用重试复用，异参冲突，不覆盖既有消息，不表示已读 |
-| `context.create_episode_recap(episode_ref, source_revision)` | 登记固定来源的 recap 整理任务；需要模型生成的内容由 agent 计算，core 受限工具按来源版本校验并保存结果，不在 core 运行 LLM，不修改原交易或系统 |
+| `context.create_episode_recap(episode_ref, source_revision)` | 登记固定来源的 recap 整理任务；需要模型生成的内容由 agent 编排，core 受限工具按来源版本校验并保存结果，不修改原交易或系统 |
 | `context.record_input_processing(scope, input_ref, outcome)` | 保存 reply、持久业务效果或有依据 no_reply；效果可为提案、证据、Memory、Watch、归属，core 核验成功、生效、当前输入和范围；普通回复或普通澄清的 Outbox 与处理事实在 core 同事务落库。阻塞性澄清保存原输入、相关操作及问题引用，保留原输入未完成；已存在的阻塞性澄清不能被普通处理结果覆盖，只能经下述关闭工具解除 |
 | `context.record_clarification_resolution(scope, clarification_ref, input_ref, resolution)` | 显式关闭原阻塞性澄清；核验当前 Session、原事项、领取代次及合格新用户输入，原子保存关闭事实、解决依据、原输入语义进度和工具成功结果，详见 §4.2.2 |
 
@@ -279,9 +279,11 @@ new_episode 是归属命令的受限分支，模型不能自由 create_episode �
 
 ToolRuntime 位于 core 的 `tool_runtime` 模块。本机通道采用监听 `127.0.0.1` 的内部 HTTP 与共享鉴权 token，agent 使用 Node.js 原生 `fetch`。该监听与对外入口分离，认证也分开；token 来自受限配置，不进入模型输入、业务日志或错误内容。这是三进程内部通道，不是独立通用远程服务框架。内部鉴权不等于交易批准。
 
-General 首发、重试和同一输入的后续模型请求都通过 `POST /v1/general/access` 核对工作身份。core 从持久化状态选取当前输入，再验证来源、用户与目标。对仍在执行的工具批次，core 在授权后按原映射查回成功回执。agent 只接续未完成的调用，并在整批结束后单独提交结果 checkpoint。
+`POST /v1/model/invoke` 只接收领取信息、Model Call 引用及 Core 实例标识。Core 在短事务内验证领取、渠道访问、Active Input、可见批次和 Run 对应的请求与绑定，从 Provider Registry 取当次凭据，交给 Messages Adapter。网络等待在提交后进行。选模与 Session 清除继承同步写入，既有 Run 恢复原目标和参数。
 
-`claim_generation` 标识 Run 领取代次，`core_instance` 标识作出授权决定的工具服务实例。core 重启时前者可以保持不变，后者每次重新生成。agent 收到决定后和 SDK 派发前都同步检查[实例锁](../src/bootstrap/README.md#进程边界)。失效时重新申请授权。最后一次检查与调用原生 `fetch` 之间没有异步等待。已交给网络层的请求无法靠撤权收回，core 仍会核验随后的工具调用。见 [General 恢复验收](../tests/recovery/README.md#06-general-回放)。
+General 首发、恢复和同一输入的后续模型请求都通过 `POST /v1/general/access` 核对工作身份。core 从持久化状态选取当前输入，再验证来源、用户与目标。对仍在执行的工具批次，core 在授权后按原映射查回成功回执。agent 只接续未完成的调用，并在整批结束后单独提交结果 checkpoint。
+
+`claim_generation` 标识 Run 领取代次，`core_instance` 标识作出授权决定的工具服务实例。core 重启时前者可以保持不变，后者每次重新生成。agent 收到决定后和 Core 派发前都同步检查[实例锁](../src/bootstrap/README.md#进程边界)。失效时重新申请授权。最后一次检查与调用原生 `fetch` 之间没有异步等待。已交给网络层的请求无法靠撤权收回，core 仍会核验随后的工具调用。见 [General 恢复验收](../tests/recovery/README.md#06-general-回放)。
 
 Session 工具请求将模型参数与宿主上下文 `{scope, run_ref, claim_generation, tool_call_ref, model_call_ref, input_ref}` 分开。宿主先持久保存模型请求的 input checkpoint 关联、原回复及整批 ToolCallRef 映射，再发工具请求。core 从 model_call → checkpoint 读取 active input，对照 input_ref、步骤和 scope；同 Run 已纳入不足以证明当前资格，不相信 agent 自由填写的 host。core 查询 SQLite，反验活跃 Run、当前有效领取代次、所属 Session，以及调用身份与宿主持久步骤的关联；Principal 与 SessionScope 从可信持久记录解析，不信任模型自报。需要用户依据的自然语言确认、修改或澄清关闭命令，其 input_ref 由宿主强制注入，须属于当前 Session、是真实用户消息且是当前 Run 正在处理的合格输入。Watch 或任意历史消息不能充当新批准。读取工具可由 Watch 唤醒，不要求所有工具都有用户消息。
 

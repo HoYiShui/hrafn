@@ -1,3 +1,4 @@
+import { credential_path } from "../../contracts/credentials.js";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { on } from "node:events";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -90,7 +91,7 @@ export async function start_http(
     const target = req.url;
     const query_start = target?.indexOf("?") ?? -1;
     const pathname = query_start === -1 ? target : target?.slice(0, query_start);
-    const is_management = pathname && (is_preference_management_path(pathname) || is_model_management_path(pathname)
+    const is_management = pathname && (pathname === credential_path || is_preference_management_path(pathname) || is_model_management_path(pathname)
       || is_exchange_management_path(pathname) || is_telegram_management_path(pathname) || is_provider_management_path(pathname));
     const expected = is_management ? preference_auth : api_auth;
     const auth = req.headersDistinct.authorization;
@@ -100,10 +101,12 @@ export async function start_http(
     }
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, shutdown]);
+    const model_call = pathname === "/v1/model/invoke";
+    if (model_call) res.setTimeout(305000);
     const deadline = setTimeout(() => {
       controller.abort();
       write_response(res, 408, { error: { code: "REQUEST_TIMEOUT" } }, true);
-    }, request_deadline_ms);
+    }, model_call ? 304000 : request_deadline_ms);
     res.once("close", () => controller.abort());
     try {
       if (req.headers.expect && req.headers.expect.toLowerCase() !== "100-continue") {

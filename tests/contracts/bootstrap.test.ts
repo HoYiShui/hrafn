@@ -43,6 +43,7 @@ const core_env = {
   API_PORT: "8765",
   API_AUTH_TOKEN: "synthetic-api-token",
   DISPLAY_TZ: "UTC",
+  HRAFN_CONFIG_DIR: "/synthetic/private", HRAFN_TELEGRAM_CREDENTIAL_REF: randomUUID(),
   TELEGRAM_BOT_TOKEN: ["42", "synthetic-bot"].join(":"),
   TELEGRAM_ALLOWED_USER_IDS: "9007199254740993, 42",
   TELEGRAM_ALLOWED_CHAT_IDS: "-9007199254740993, 42",
@@ -65,10 +66,10 @@ const reconciler_env = {
 };
 const env_by_role = { core: {
   ...runtime_env, ...simulator_send_env, API_HOST: core_env.API_HOST, API_PORT: core_env.API_PORT, API_AUTH_TOKEN: core_env.API_AUTH_TOKEN,
-  DISPLAY_TZ: core_env.DISPLAY_TZ, TELEGRAM_BOT_TOKEN: core_env.TELEGRAM_BOT_TOKEN,
+  HRAFN_CONFIG_DIR: core_env.HRAFN_CONFIG_DIR, DISPLAY_TZ: core_env.DISPLAY_TZ, HRAFN_TELEGRAM_CREDENTIAL_REF: core_env.HRAFN_TELEGRAM_CREDENTIAL_REF,
   TELEGRAM_ALLOWED_USER_IDS: core_env.TELEGRAM_ALLOWED_USER_IDS, TELEGRAM_ALLOWED_CHAT_IDS: core_env.TELEGRAM_ALLOWED_CHAT_IDS,
   TELEGRAM_PINNED_STATUS: core_env.TELEGRAM_PINNED_STATUS,
-}, agent: agent_env, reconciler: reconciler_env };
+}, agent: runtime_env, reconciler: { HRAFN_DB_PATH: runtime_env.HRAFN_DB_PATH, ...simulator_read_env } };
 const full_env = { ...core_env, ...agent_env, ...reconciler_env, ...simulator_send_env };
 
 const deny_startup_io = `import sqlite from 'node:sqlite';
@@ -183,9 +184,9 @@ test("core parses opt-in API and Telegram settings with exact Telegram IDs", () 
 });
 
 test("core can run without optional integrations and only enables authenticated API config", () => {
-  const disabled = parse_role_config("core", { API_AUTH_TOKEN: "" });
+  const disabled = parse_role_config("core", { API_AUTH_TOKEN: "", HRAFN_CONFIG_DIR: core_env.HRAFN_CONFIG_DIR });
   assert.deepEqual(disabled, { kind: "ok", value: {
-    kind: "core", api: { kind: "disabled" }, DISPLAY_TZ: "Asia/Shanghai",
+    kind: "core", HRAFN_CONFIG_DIR: core_env.HRAFN_CONFIG_DIR, api: { kind: "disabled" }, DISPLAY_TZ: "Asia/Shanghai",
     TELEGRAM_PINNED_STATUS: true, HYPERLIQUID_NETWORK: "TESTNET",
   } });
   const enabled = parse_role_config("core", { API_AUTH_TOKEN: core_env.API_AUTH_TOKEN });
@@ -262,61 +263,47 @@ test("simulator config enables paired capabilities only in their assigned roles"
   }
 });
 
-test("only agent receives the explicitly configured Anthropic max_tokens", () => {
-  const source = { ...agent_env, ANTHROPIC_MAX_TOKENS: "7351" };
-  assert.equal(build_role_env("agent", source).ANTHROPIC_MAX_TOKENS, "7351");
-  for (const role of ["core", "reconciler"] as const) {
-    assert.equal(Object.hasOwn(build_role_env(role, source), "ANTHROPIC_MAX_TOKENS"), false);
-  }
-  const config = parse_role_config("agent", source);
-  assert.equal(config.kind, "ok");
-  assert.equal(config.value.kind, "agent");
-  assert.equal(config.value.ANTHROPIC_MAX_TOKENS, 7351);
-  for (const invalid of ["0", "-1", "1.5", "1e4", "9007199254740992"]) {
-    assert.deepEqual(parse_role_config("agent", { ...source, ANTHROPIC_MAX_TOKENS: invalid }), {
-      kind: "error", error: { path: ["ANTHROPIC_MAX_TOKENS"], reason: "invalid configuration" },
-    });
+test("business keys and obsolete Agent settings are not passed to any role", () => {
+  const source = { ...full_env, HRAFN_AGENT_SECRET_DIR: "/synthetic/old", HRAFN_AGENT_CONFIG_PORT: "8111",
+    HRAFN_MODEL_CREDENTIAL_REF: randomUUID(), ANTHROPIC_MAX_TOKENS: "7351", HRAFN_HL_TESTNET_SIGNING_KEY: randomUUID() };
+  for (const role of ["agent", "core", "reconciler"] as const) {
+    assert.deepEqual(build_role_env(role, source), env_by_role[role]);
+    const parsed = parse_role_config(role, source);
+    assert.equal(parsed.kind, "ok");
+    assert.ok(!JSON.stringify(parsed).includes(agent_env.ANTHROPIC_API_KEY));
   }
 });
 
 test("role config rejects missing partners and malformed settings with field-only diagnostics", () => {
   const cases: readonly [Role, NodeJS.ProcessEnv, string, string][] = [
-    ["agent", { ANTHROPIC_API_KEY: "" }, "ANTHROPIC_API_KEY", "missing"],
-    ["agent", { ANTHROPIC_API_KEY: agent_env.ANTHROPIC_API_KEY }, "LLM_MODEL", "missing"],
-    ["agent", { ...agent_env, ANTHROPIC_BASE_URL: "file:///synthetic-secret" }, "ANTHROPIC_BASE_URL", "invalid"],
+    ["core", { HRAFN_CONFIG_DIR: "relative" }, "HRAFN_CONFIG_DIR", "invalid"],
     ["core", { ...full_env, TOOL_RUNTIME_TOKEN: core_env.API_AUTH_TOKEN }, "TOOL_RUNTIME_TOKEN", "invalid"],
     ["core", { ...full_env, TOOL_RUNTIME_PORT: core_env.API_PORT }, "TOOL_RUNTIME_TOKEN", "invalid"],
     ["core", { TOOL_RUNTIME_PORT: "9000" }, "TOOL_RUNTIME_TOKEN", "missing"],
-    ["agent", { ...agent_env, ANTHROPIC_BASE_URL: "http://example.invalid" }, "ANTHROPIC_BASE_URL", "invalid"],
-    ["agent", { ...agent_env, LLM_TIMEOUT_MS: "0" }, "LLM_TIMEOUT_MS", "invalid"],
     ["core", { API_PORT: "65536" }, "API_PORT", "invalid"],
     ["core", { API_PORT: "1e3" }, "API_PORT", "invalid"],
     ["core", { API_AUTH_TOKEN: " " }, "API_AUTH_TOKEN", "invalid"],
     ["core", { DISPLAY_TZ: "synthetic-invalid-zone" }, "DISPLAY_TZ", "invalid"],
-    ["core", { TELEGRAM_BOT_TOKEN: core_env.TELEGRAM_BOT_TOKEN }, "TELEGRAM_ALLOWED_USER_IDS", "missing"],
+    ["core", { HRAFN_TELEGRAM_CREDENTIAL_REF: core_env.HRAFN_TELEGRAM_CREDENTIAL_REF }, "TELEGRAM_ALLOWED_USER_IDS", "missing"],
     ["core", { ...core_env, TELEGRAM_ALLOWED_CHAT_IDS: "-1,,2" }, "TELEGRAM_ALLOWED_CHAT_IDS", "invalid"],
     ["core", { ...core_env, TELEGRAM_ALLOWED_USER_IDS: "-1" }, "TELEGRAM_ALLOWED_USER_IDS", "invalid"],
     ["core", { TELEGRAM_PINNED_STATUS: "synthetic-invalid" }, "TELEGRAM_PINNED_STATUS", "invalid"],
-    ["core", { HYPERLIQUID_NETWORK: "synthetic-invalid" }, "HYPERLIQUID_NETWORK", "invalid"],
-    ["core", { HYPERLIQUID_AGENT_PRIVATE_KEY: core_env.HYPERLIQUID_AGENT_PRIVATE_KEY }, "HYPERLIQUID_ACCOUNT_ADDRESS", "missing"],
-    ["core", { BACKPACK_API_SECRET: core_env.BACKPACK_API_SECRET }, "BACKPACK_API_KEY", "missing"],
-    ["reconciler", { ...core_env, RECONCILER_BACKPACK_API_KEY: reconciler_env.RECONCILER_BACKPACK_API_KEY },
-      "RECONCILER_BACKPACK_API_SECRET", "missing"],
+    ["core", { HRAFN_HL_READ_REF: randomUUID(), HYPERLIQUID_NETWORK: "synthetic-invalid" }, "HYPERLIQUID_NETWORK", "invalid"],
   ];
   for (const [role, env, field, reason] of cases) {
     assert.deepEqual(parse_role_config(role, env), {
       kind: "error", error: { path: [field], reason: `${reason} configuration` },
     });
   }
-  assert.deepEqual(parse_role_config("agent", { ANTHROPIC_API_KEY: agent_env.ANTHROPIC_API_KEY, LLM_MODEL: agent_env.LLM_MODEL }), {
-    kind: "ok", value: { kind: "agent", ANTHROPIC_API_KEY: agent_env.ANTHROPIC_API_KEY, LLM_MODEL: agent_env.LLM_MODEL },
+  assert.deepEqual(parse_role_config("agent", core_env), {
+    kind: "ok", value: { kind: "agent", ...runtime_env, TOOL_RUNTIME_PORT: 8766 },
   });
   assert.deepEqual(parse_role_config("reconciler", core_env), {
-    kind: "ok", value: { kind: "reconciler", HRAFN_DB_PATH: runtime_env.HRAFN_DB_PATH, ...shared_exchange_env },
+    kind: "ok", value: { kind: "reconciler", HRAFN_DB_PATH: runtime_env.HRAFN_DB_PATH },
   });
 });
 
-test("reconciler ignores Telegram configuration unless Testnet notifications are enabled", () => {
+test("reconciler ignores Telegram credentials even when queuing Testnet notifications", () => {
   const unrelated = { ...core_env, TELEGRAM_ALLOWED_USER_IDS: "invalid", TELEGRAM_API_BASE_URL: "invalid" };
   for (const flag of [undefined, "false"]) {
     const source = { ...unrelated, HRAFN_HL_TESTNET_NOTIFY: flag };
@@ -379,7 +366,8 @@ function create_assembled_project_for_tests(
 ): string {
   const project = create_bootstrap_directory_for_tests(t);
   const bootstrap = join(project, "src/bootstrap");
-  for (const adapter of ["exchanges/simulator/protocol", "http/protocol", "telegram/protocol", "llm/model-credentials"]) {
+  cpSync(fileURLToPath(new URL("../../src/config/private-json.ts", import.meta.url)), join(project, "src/config/private-json.ts"));
+  for (const adapter of ["exchanges/simulator/protocol", "http/protocol", "telegram/protocol"]) {
     const file = `src/adapters/${adapter}.ts`;
     cpSync(fileURLToPath(new URL(`../../${file}`, import.meta.url)), join(project, file));
   }
@@ -483,8 +471,8 @@ test("pnpm dev rejects the whole selection before spawning roles if a later role
   const project = create_assembled_project_for_tests(t);
   const cases: readonly [string, NodeJS.ProcessEnv, string][] = [
     ["agent,core", launcher_env, "bootstrap not implemented: agent,core"],
-    ["agent,reconciler", { ...launcher_env, RECONCILER_BACKPACK_API_SECRET: "" },
-      "reconciler: RECONCILER_BACKPACK_API_SECRET: missing configuration"],
+    ["agent,reconciler", { ...launcher_env, HRAFN_SIM_READ_TOKEN: "" },
+      "reconciler: HRAFN_SIM_READ_TOKEN: missing configuration"],
   ];
   for (const [selection, env, error] of cases) {
     const result = run_assembled_project_for_tests(project, "pnpm", ["dev", `--roles=${selection}`], env);
@@ -500,15 +488,11 @@ test("CLI redacts invalid arguments and rejects missing config before opening SQ
   const cases: readonly [string, NodeJS.ProcessEnv, string][] = [
     ["--roles=core", {}, "core: HRAFN_DB_PATH: missing configuration"],
     ["--roles=agent,synthetic-private-argument", full_env, "roles: expected a list of known roles"],
-    ["--roles=agent,core", { API_AUTH_TOKEN: core_env.API_AUTH_TOKEN }, "agent: ANTHROPIC_API_KEY: missing configuration"],
-    ["--roles=core,agent", { ...agent_env, TELEGRAM_BOT_TOKEN: core_env.TELEGRAM_BOT_TOKEN },
+    ["--roles=agent,core", { API_AUTH_TOKEN: core_env.API_AUTH_TOKEN }, "agent: HRAFN_DB_PATH: missing configuration"],
+    ["--roles=core,agent", { ...agent_env, HRAFN_TELEGRAM_CREDENTIAL_REF: core_env.HRAFN_TELEGRAM_CREDENTIAL_REF },
       "core: TELEGRAM_ALLOWED_USER_IDS: missing configuration"],
-    ["--roles=core,agent", { ...core_env, ANTHROPIC_BASE_URL: "file:///synthetic-private-url" },
-      "agent: ANTHROPIC_API_KEY: missing configuration"],
-    ["--roles=agent", { ...agent_env, ANTHROPIC_BASE_URL: "file:///synthetic-private-url" },
-      "agent: ANTHROPIC_BASE_URL: invalid configuration"],
-    ["--roles=reconciler", { ...core_env, RECONCILER_BACKPACK_API_SECRET: reconciler_env.RECONCILER_BACKPACK_API_SECRET },
-      "reconciler: RECONCILER_BACKPACK_API_KEY: missing configuration"],
+    ["--roles=agent", { ...agent_env, TOOL_RUNTIME_PORT: "99999" }, "agent: TOOL_RUNTIME_PORT: invalid configuration"],
+    ["--roles=reconciler", core_env, "reconciler: HRAFN_SIM_READ_PORT: missing configuration"],
   ];
   for (const [arg, env, error] of cases) {
     const child = run_bootstrap_for_tests([arg], directory, env);

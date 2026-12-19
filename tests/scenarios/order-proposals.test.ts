@@ -93,7 +93,7 @@ const observer = `--import=${new URL("./order-transaction-observer.mjs", import.
 async function setup_orders_for_tests(t: TestContext, topic = false, extra: NodeJS.ProcessEnv = {}) {
   const app = await create_core_fixture_for_tests(t);
   const tg = topic ? await create_telegram_fixture_for_tests(t) : null;
-  const env = { ...tg?.env, ...extra };
+  const env = { ...tg?.env_for_database(app.db), ...extra };
   const core = await app.start(env, extra.NODE_OPTIONS ? "src/bootstrap/role-process.ts" : undefined);
   const db = new DatabaseSync(app.db, { timeout: 500 });
   t.after(() => db.close());

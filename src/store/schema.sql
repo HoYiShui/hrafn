@@ -1514,5 +1514,19 @@ WHEN NEW.request_id IS NOT OLD.request_id OR NEW.provider_name IS NOT OLD.provid
   OR json_remove(NEW.receipt_json,'$.outcome') IS NOT json_remove(OLD.receipt_json,'$.outcome')
 BEGIN SELECT RAISE(ABORT,'immutable model provider receipt'); END;
 
+CREATE TABLE provider_test_requests (
+    request_id TEXT PRIMARY KEY CHECK (length(request_id) BETWEEN 1 AND 128),
+    fingerprint TEXT NOT NULL CHECK (length(fingerprint)=64),
+    receipt_json TEXT NOT NULL CHECK (json_valid(receipt_json))
+) STRICT;
+CREATE TRIGGER provider_test_requests_no_delete BEFORE DELETE ON provider_test_requests
+BEGIN SELECT RAISE(ABORT,'preserve provider test receipt'); END;
+CREATE TRIGGER provider_test_requests_finish_once BEFORE UPDATE ON provider_test_requests
+WHEN NEW.request_id IS NOT OLD.request_id OR NEW.fingerprint IS NOT OLD.fingerprint
+  OR json_extract(OLD.receipt_json,'$.outcome') IS NOT 'unknown'
+  OR coalesce(json_extract(NEW.receipt_json,'$.outcome'),'') NOT IN ('passed','unavailable','failed','timeout')
+  OR json_remove(NEW.receipt_json,'$.outcome') IS NOT json_remove(OLD.receipt_json,'$.outcome')
+BEGIN SELECT RAISE(ABORT,'immutable provider test receipt'); END;
+
 PRAGMA user_version = 1;
 COMMIT;

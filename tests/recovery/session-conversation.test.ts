@@ -57,19 +57,19 @@ async function listen_for_tests(t: TestContext, callback: (body: string, path: s
   return String(address.port);
 }
 
-async function setup_for_tests(t: TestContext, respond: (body: string, res: ServerResponse) => void, extra: NodeJS.ProcessEnv = {}) {
+async function setup_for_tests(t: TestContext, respond: (body: string, res: ServerResponse) => void, telegram?: Awaited<ReturnType<typeof create_telegram_fixture_for_tests>>) {
   const app = await create_core_fixture_for_tests(t);
   const requests: string[] = [];
   const port = await listen_for_tests(t, async (body, path, res) => {
     assert.equal(path, "/v1/messages");
-    for (const value of [app.token, env.TOOL_RUNTIME_TOKEN, env.ANTHROPIC_API_KEY]) assert.ok(!body.includes(value));
+    for (const value of [app.token, env.TOOL_RUNTIME_TOKEN, env.TEST_MODEL_KEY]) assert.ok(!body.includes(value));
     requests.push(body);
     respond(body, res);
   });
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
-  const env = { ...tools, HRAFN_DB_PATH: app.db, ANTHROPIC_API_KEY: randomUUID(), LLM_MODEL: model,
-    ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`, LLM_TIMEOUT_MS: "2000" };
-  const core = await app.start({ ...tools, ...extra });
+  const env = { ...tools, HRAFN_DB_PATH: app.db, TEST_MODEL_KEY: randomUUID(), TEST_MODEL: model,
+    TEST_MODEL_URL: `http://127.0.0.1:${port}`, TEST_MODEL_TIMEOUT: "2000" };
+  const core = await app.start({ ...tools, ...telegram?.env_for_database(app.db) });
   const db = new DatabaseSync(app.db, { timeout: 1000 });
   t.after(() => db.close());
   async function start_agent(options: NodeJS.ProcessEnv = {}) {
@@ -95,7 +95,7 @@ async function setup_for_tests(t: TestContext, respond: (body: string, res: Serv
     return z.looseObject({ state: z.string(), event_ref: z.uuid() }).parse(await response.json());
   }
   const state = (id: string) => db.prepare("SELECT semantic_status FROM inbox_events WHERE source_event_id=?").get(id)?.semantic_status;
-  return { ...app, db, core, tools, requests, start_agent, create, post, send, result, state };
+  return { ...app, database: app.db, db, core, tools, requests, start_agent, create, post, send, result, state };
 }
 
 const memory_request = z.object({ messages: z.array(z.object({ role: z.string(), content: z.unknown() })) });
@@ -118,14 +118,14 @@ for (const ending of ["text", "done", "no_reply", "retry", "mixed", "withdraw_te
       if (ending === "mixed" && app.requests.length === 2) return answer(res, [tool("register_watch", { kind: "create",
         draft: { kind: "observation", purpose: "复查", condition: "前低",
           trigger: { kind: "review", due_at_ms: Date.now() + 60_000 } } }, "watch")]);
-      if (terminal_failure && app.requests.length < 5) return answer(res, [], "end_turn");
+      if (terminal_failure && app.requests.length === 2) return answer(res, [], "end_turn");
       if (ending === "retry" && app.requests.length === 2) {
         const { messages } = memory_request.parse(JSON.parse(z.string().parse(app.requests[1])));
         const results = z.array(z.object({ tool_use_id: z.string(), content: z.string() })).parse(messages[2]?.content);
         const source = z.object({ record_ref: z.uuid(), revision: z.int() }).parse(JSON.parse(results[1]!.content));
         return answer(res, [tool("record_memory", { ...memory_args(), sources: [source] }, "retry-ema")]);
       }
-      if (app.requests.length > (terminal_failure ? 4 : ending === "retry" || ending === "mixed" ? 3 : 2)) return answer(res, [text("新输入已读。")]);
+      if (app.requests.length > (terminal_failure ? 2 : ending === "retry" || ending === "mixed" ? 3 : 2)) return answer(res, [text("新输入已读。")]);
       if (ending === "text" || ending === "retry") return answer(res, [text(claim)]);
       const outcome = ending === "no_reply" ? { kind: "no_reply", reason: "already_addressed", explanation: "已处理" }
         : { kind: "reply", reply: { content: ending === "mixed" ? independent_reply : claim } };
@@ -329,7 +329,7 @@ test("a native reply keeps its original order display and closes a change questi
     assert.equal(active.text, approve);
     assert.equal(active.proposal_reply.view_ref, view);
     return answer(res, [tool("record_order_confirmation", { view_ref: view, item_refs: [btc], decision: "approve" })]);
-  }, tg.env);
+  }, tg);
   tg.updates.push(telegram_message_for_tests(1, "/session original display", { thread: topic_id }));
   await wait_for_for_tests(() => !!app.db.prepare("SELECT 1 FROM trading_sessions").get());
   const session = z.uuid().parse(app.db.prepare("SELECT id FROM trading_sessions").get()?.id);
@@ -685,7 +685,7 @@ for (const [stop_reason, max_tokens] of [["tool_use"], ["max_tokens"], ["tool_us
       if (app.requests.length === 1) answer(res, [tool("list_watches", {}, "watch-read")]);
       else if (app.requests.length === 2) answer(res, [finish], stop_reason);
       else answer(res, [text("ordinary reply")]);
-    }, tg.env);
+    }, tg);
     tg.updates.push(telegram_message_for_tests(1, "/session fixed review", { thread: topic_id }));
     await wait_for_for_tests(() => tg.messages.size === 1);
     const session = z.uuid().parse(app.db.prepare("SELECT id FROM trading_sessions").get()?.id);
@@ -702,7 +702,7 @@ for (const [stop_reason, max_tokens] of [["tool_use"], ["max_tokens"], ["tool_us
     assert.partialDeepStrictEqual(tg.messages.get(Number(sent.remote)), { text: sent.text, message_thread_id: topic_id });
     assert.equal(app.requests.length, 0);
 
-    await app.start_agent({ ANTHROPIC_MAX_TOKENS: max_tokens?.toString() });
+    await app.start_agent({ TEST_MODEL_MAX: max_tokens?.toString() });
     const run = app.db.prepare("SELECT r.status FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id WHERE e.id=?");
     const truncated = stop_reason === "max_tokens";
     await wait_for_for_tests(() => run.get(sent.input_ref)?.status === (truncated ? "failed" : "succeeded"));
@@ -756,7 +756,7 @@ test("Session model reply text keeps the 4096-character limit", () => {
 
 async function verify_telegram_reminder_reply_for_tests(t: TestContext, agent_start: "before_question" | "after_notice") {
   const tg = await create_telegram_fixture_for_tests(t, 781);
-  const app = await setup_for_tests(t, (body, res) => answer(res, [text(body.includes("native-question") ? "native-answer" : "silent-watch")]), tg.env);
+  const app = await setup_for_tests(t, (body, res) => answer(res, [text(body.includes("native-question") ? "native-answer" : "silent-watch")]), tg);
   const topic = (id: number, text: string) => telegram_message_for_tests(id, text, { thread: topic_id });
   tg.updates.push(topic(1, "/session native"));
   await wait_for_for_tests(() => tg.messages.size === 1);
@@ -846,7 +846,7 @@ async function verify_telegram_reminder_reply_for_tests(t: TestContext, agent_st
   const next_bot = await create_telegram_fixture_for_tests(t, 782);
   app.core.child.kill("SIGTERM");
   assert.equal((await app.core.finished).status, 0);
-  await app.start({ ...app.tools, ...next_bot.env });
+  await app.start({ ...app.tools, ...next_bot.env_for_database(app.database) });
   next_bot.updates.push(reply(31, { from: { id: 782, is_bot: true } }));
   await wait_for_for_tests(() => next_bot.calls.some(call => call.args.offset === 32));
   assert.equal(app.state("31"), undefined);
@@ -871,7 +871,7 @@ test("Telegram Session reports model and delivery failures and rechecks a retry 
     const active = cases.find(item => body.includes(`request-${item.name}`));
     assert.ok(active);
     answer(res, [text(`answer-${active.name}`)], active.name === "truncated" ? "max_tokens" : "end_turn");
-  }, tg.env);
+  }, tg);
   tg.updates.push(...cases.map(({ name, thread }, index) => telegram_message_for_tests(index + 1, `/session ${name}`, { thread })));
   await wait_for_for_tests(() => tg.messages.size === cases.length);
   await app.start_agent();
@@ -920,7 +920,7 @@ test("Telegram Session reports model and delivery failures and rechecks a retry 
   app.core.child.kill("SIGTERM");
   assert.equal((await app.core.finished).status, 0);
   const calls_before_restart = tg.calls.length;
-  await app.start({ ...app.tools, ...tg.env, TELEGRAM_ALLOWED_USER_IDS: String(user_id) });
+  await app.start({ ...app.tools, ...tg.env_for_database(app.database), TELEGRAM_ALLOWED_USER_IDS: String(user_id) });
   await wait_for_for_tests(() => result.get("13")?.status === "cancelled");
   assert.equal(result.get("12")?.status, "response_lost");
   assert.equal(result.get("12")?.attempts, 1);
@@ -943,7 +943,7 @@ test("Telegram Topic reports only the failed input of a paused Session Run acros
       return;
     }
     answer(res, [text("follow-up reply")]);
-  }, tg.env);
+  }, tg);
   const publish = (id: number, text: string) => tg.updates.push(telegram_message_for_tests(id, text, { thread: topic_id }));
   publish(1, "/session queue");
   await wait_for_for_tests(() => tg.messages.size === 1);
@@ -966,14 +966,14 @@ test("Telegram Topic reports only the failed input of a paused Session Run acros
   assert.equal(failure.state, "failed");
   assert.ok(String(failure.notice).includes(command));
   assert.equal((await read_result(3)).state, "pending");
-  assert.deepEqual(batches, Array.from({ length: 3 }, () => ["first Topic text", "second Topic text"]));
+  assert.deepEqual(batches, [["first Topic text", "second Topic text"]]);
   const notices = () => tg.calls.filter(call => call.method === "sendMessage" && /处理失败|回复失败/.test(String(call.args.text)));
   await wait_for_for_tests(() => notices().length > 0);
   assert.deepEqual(notices().map(call => [call.args.text, call.args.message_thread_id]), [[failure.notice, topic_id]]);
 
   app.core.child.kill("SIGTERM");
   assert.equal((await app.core.finished).status, 0);
-  await app.start({ ...app.tools, ...tg.env });
+  await app.start({ ...app.tools, ...tg.env_for_database(app.database) });
   assert.equal((await read_result(3)).state, "pending");
   publish(4, command);
   const replies = () => tg.calls.filter(call => call.method === "sendMessage" && call.args.text === "follow-up reply");
@@ -982,7 +982,7 @@ test("Telegram Topic reports only the failed input of a paused Session Run acros
   assert.equal((await read_result(3)).state, "reply");
   assert.deepEqual(replies().map(call => call.args.message_thread_id), [topic_id]);
   assert.equal(notices().length, 1);
-  assert.deepEqual(batches.slice(3), [["second Topic text"]]);
+  assert.deepEqual(batches.slice(1), [["second Topic text"]]);
 });
 
 test("Session regenerates a rejected text reply with current evidence and paired tool results", async t => {
@@ -1105,7 +1105,7 @@ for (const truncated of [true, false]) {
     assert.equal((await app.post(session, finish, "premature")).reason, "not_finishable");
     await app.start_agent();
     await wait_for_for_tests(() => !!app.db.prepare("SELECT 1 FROM agent_runs WHERE status='failed'").get(), 7000);
-    assert.equal(app.requests.length, truncated ? 1 : 4);
+    assert.equal(app.requests.length, truncated ? 1 : 2);
     assert.equal(app.db.prepare("SELECT count(*) n FROM tool_calls").get()?.n, truncated ? 0 : 2);
     assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE kind='evidence'").get()?.n, truncated ? 0 : 1);
     const failure = await app.result(session, "reported");

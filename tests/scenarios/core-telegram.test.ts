@@ -28,7 +28,7 @@ function seed_topic(path: string, session_id = "test-session"): void {
 test("Telegram reconnects and keeps whitelisted General and mapped Topic events and replies in their scopes", { timeout: 18_000 }, async (t) => {
   const f = await create_core_fixture_for_tests(t);
   const tg = await create_telegram_fixture_for_tests(t);
-  const core = await f.start(tg.env);
+  const core = await f.start(tg.env_for_database(f.db));
   seed_topic(f.db);
   tg.updates.push(telegram_message_for_tests(13, "/health", { thread: 1 }),
     telegram_message_for_tests(10, "/health", { user: 99 }), telegram_message_for_tests(11, "/health", { chat: -333 }),
@@ -79,7 +79,7 @@ test("Telegram reconnects and keeps whitelisted General and mapped Topic events 
   assert.equal((await core.finished).status, 0);
   checked_offset = false;
   tg.updates.unshift(telegram_message_for_tests(13, "/health", { chat: -222 }));
-  await f.start(tg.env);
+  await f.start(tg.env_for_database(f.db));
   await wait_for_for_tests(() => checked_offset);
   assert.deepEqual(await (await f.api(query)).json(), receipt);
   assert.equal(tg.calls.filter((call) => call.method === "sendMessage").length, 2);
@@ -104,7 +104,7 @@ test("Telegram parses Topic root text using the outer message and preserves call
 test("Telegram uses the forum marker to distinguish General replies from Topic messages", { timeout: 10_000 }, async (t) => {
   const f = await create_core_fixture_for_tests(t);
   const tg = await create_telegram_fixture_for_tests(t);
-  await f.start(tg.env);
+  await f.start(tg.env_for_database(f.db));
   seed_topic(f.db);
   const reply = telegram_message_for_tests(41, "/hrafn_receipt");
   const forum = { id: chat_id, type: "supergroup", is_forum: true };
@@ -142,7 +142,7 @@ test("Telegram uses the forum marker to distinguish General replies from Topic m
 test("HTTP and CLI recover a Telegram Topic receipt using an exact Unicode session ID", { timeout: 12_000 }, async (t) => {
   const f = await create_core_fixture_for_tests(t);
   const tg = await create_telegram_fixture_for_tests(t);
-  await f.start(tg.env);
+  await f.start(tg.env_for_database(f.db));
   const session_id = "策略会话：研究 + A&B";
   seed_topic(f.db, session_id);
   tg.updates.push(telegram_message_for_tests(44, "/hrafn_receipt", { thread: topic_id }));
@@ -170,7 +170,7 @@ test("HTTP and CLI recover a Telegram Topic receipt using an exact Unicode sessi
 test("an empty Telegram Outbox keeps serving reads during a SQLite writer lock", { timeout: 12_000 }, async (t) => {
   const f = await create_core_fixture_for_tests(t);
   const tg = await create_telegram_fixture_for_tests(t);
-  const core = await f.start(tg.env);
+  const core = await f.start(tg.env_for_database(f.db));
   using writer = new DatabaseSync(f.db, { timeout: 1000 });
   writer.exec("BEGIN IMMEDIATE");
   const initial_polls = tg.calls.length;
@@ -185,7 +185,7 @@ test("an empty Telegram Outbox keeps serving reads during a SQLite writer lock",
 test("SQLite writer contention keeps Telegram offsets and send receipts recoverable", { timeout: 15_000 }, async (t) => {
   const f = await create_core_fixture_for_tests(t);
   const tg = await create_telegram_fixture_for_tests(t);
-  await f.start(tg.env);
+  await f.start(tg.env_for_database(f.db));
   using writer = new DatabaseSync(f.db, { timeout: 1000 });
   writer.exec("BEGIN IMMEDIATE");
   tg.updates.push(telegram_message_for_tests(31, "/hrafn_receipt"));
@@ -226,7 +226,7 @@ test("Telegram rejects ambiguous JSON and unexpected identities before recording
     return true;
   });
   tg.updates.push(telegram_message_for_tests(35, "/hrafn_receipt"));
-  await f.start(tg.env);
+  await f.start(tg.env_for_database(f.db));
   using sql = new DatabaseSync(f.db, { readOnly: true });
   await wait_for_for_tests(() => tg.calls.some((call) => call.method === "getUpdates" && call.args.offset === 36));
   const rows = sql.prepare("SELECT source_event_id FROM inbox_events ORDER BY seq").all();
@@ -238,7 +238,7 @@ test("Telegram rejects ambiguous JSON and unexpected identities before recording
 test("health pin rejects duplicate JSON fields, self-reported identities and dot IDs", { timeout: 10_000 }, async (t) => {
   const f = await create_core_fixture_for_tests(t);
   const tg = await create_telegram_fixture_for_tests(t);
-  await f.start(tg.env);
+  await f.start(tg.env_for_database(f.db));
   const choice = { enabled: false, expected_revision: 0, target };
   const valid = JSON.stringify(choice);
   const cases: readonly [string, string, string][] = [
@@ -266,7 +266,7 @@ test("health pin uses durable choices, late receipts and targeted cleanup withou
   const pin = Promise.withResolvers<void>();
   t.after(() => pin.resolve());
   tg.hooks.set("pinChatMessage", async () => { await pin.promise; return false; });
-  const core = await f.start({ ...tg.env, TELEGRAM_HEALTH_CHAT_ID: String(chat_id) });
+  const core = await f.start({ ...tg.env_for_database(f.db), TELEGRAM_HEALTH_CHAT_ID: String(chat_id) });
   await wait_for_for_tests(() => tg.calls.some((call) => call.method === "pinChatMessage"));
   assert.equal((await f.api("/v1/health", { authorized: false })).status, 401);
   assert.equal((await f.api("/v1/health/pin", { authorized: false, method: "POST", body: { enabled: false, expected_revision: 1 }, id: "denied" })).status, 401);
@@ -293,7 +293,7 @@ test("health pin uses durable choices, late receipts and targeted cleanup withou
   assert.equal(JSON.parse(applied.stdout).event_ref, JSON.parse(off.stdout).event_ref);
   core.child.kill("SIGTERM");
   assert.equal((await core.finished).status, 0);
-  await f.start({ ...tg.env, TELEGRAM_HEALTH_CHAT_ID: String(chat_id), TELEGRAM_PINNED_STATUS: "true" });
+  await f.start({ ...tg.env_for_database(f.db), TELEGRAM_HEALTH_CHAT_ID: String(chat_id), TELEGRAM_PINNED_STATUS: "true" });
   const restarted = pin_health.parse(await (await f.api("/v1/health")).json());
   assert.equal(restarted.pin.revision, 2);
   assert.equal(restarted.pin.enabled, false);
@@ -314,7 +314,7 @@ for (const scenario of ["lost pin and unpin receipts", "lost pin receipt with an
   test(`restart reconciles ${scenario}`, { timeout: 12_000 }, async (t) => {
     const f = await create_core_fixture_for_tests(t);
     const tg = await create_telegram_fixture_for_tests(t);
-    const env = { ...tg.env, TELEGRAM_HEALTH_CHAT_ID: String(chat_id) };
+    const env = { ...tg.env_for_database(f.db), TELEGRAM_HEALTH_CHAT_ID: String(chat_id) };
     const pin_confirmed = scenario === "confirmed pin and lost unpin receipt";
     const pin_owned = scenario !== "lost pin receipt with an unrelated pin";
     if (!pin_confirmed) {
@@ -376,7 +376,7 @@ for (const restart of [false, true]) {
     { timeout: 15_000 }, async (t) => {
       const f = await create_core_fixture_for_tests(t);
       const tg = await create_telegram_fixture_for_tests(t);
-      const env = { ...tg.env, TELEGRAM_HEALTH_CHAT_ID: String(chat_id) };
+      const env = { ...tg.env_for_database(f.db), TELEGRAM_HEALTH_CHAT_ID: String(chat_id) };
       const lost_pin = Promise.withResolvers<number>();
       tg.hooks.set("pinChatMessage", (call, res) => {
         lost_pin.resolve(Number(call.args.message_id));
@@ -453,7 +453,7 @@ for (const restart of [false, true]) {
 test("a replacement pin waits for rate-limited cleanup and pins after the old message is unpinned", { timeout: 12_000 }, async (t) => {
   const f = await create_core_fixture_for_tests(t);
   const tg = await create_telegram_fixture_for_tests(t);
-  const env = { ...tg.env, TELEGRAM_HEALTH_CHAT_ID: String(chat_id) };
+  const env = { ...tg.env_for_database(f.db), TELEGRAM_HEALTH_CHAT_ID: String(chat_id) };
   await f.start(env);
   await wait_for_for_tests(() => tg.pins.has(String(chat_id)));
   const old_id = tg.pins.get(String(chat_id));
@@ -491,7 +491,7 @@ for (const scenario of ["topic switch", "disable and re-enable", "third-party pi
     const old_topic = String(topic_id);
     const new_topic = scenario === "disable and re-enable" ? old_topic : String(topic_id + 1);
     const foreign_id = 999;
-    const env = { ...tg.env, TELEGRAM_HEALTH_CHAT_ID: chat, TELEGRAM_HEALTH_TOPIC_ID: old_topic };
+    const env = { ...tg.env_for_database(f.db), TELEGRAM_HEALTH_CHAT_ID: chat, TELEGRAM_HEALTH_TOPIC_ID: old_topic };
     const applied = Promise.withResolvers<number>();
     const drop_receipt = Promise.withResolvers<void>();
     t.after(() => drop_receipt.resolve());
@@ -603,13 +603,13 @@ test("an applied send with a lost response remains unknown across restart and is
     return true;
   });
   tg.updates.push(telegram_message_for_tests(21, "/hrafn_receipt"));
-  const core = await f.start(tg.env);
+  const core = await f.start(tg.env_for_database(f.db));
   using sql = new DatabaseSync(f.db, { readOnly: true });
   await wait_for_for_tests(() => sql.prepare("SELECT 1 FROM outbox_messages WHERE status='response_lost'").get() !== undefined);
   assert.equal(tg.messages.size, 1);
   core.child.kill("SIGKILL");
   assert.equal((await core.finished).signal, "SIGKILL");
-  await f.start(tg.env);
+  await f.start(tg.env_for_database(f.db));
   await wait_for_for_tests(() => tg.calls.filter((call) => call.method === "getUpdates").length >= 4);
   const health = outbox_health.parse(await (await f.api("/v1/health")).json());
   assert.deepEqual(health.outbox, [{ status: "response_lost", count: 1 }]);
@@ -630,7 +630,7 @@ for (const failure of ["core crash", "channel deadline"] as const) {
       return true;
     });
     tg.updates.push(telegram_message_for_tests(22, "/hrafn_receipt"));
-    const core = f.launch(tg.env, "src/bootstrap/role-process.ts");
+    const core = f.launch(tg.env_for_database(f.db), "src/bootstrap/role-process.ts");
     await wait_for_for_tests(() => tg.messages.size === 1);
     using sql = new DatabaseSync(f.db, { readOnly: true });
     assert.equal(sql.prepare("SELECT status FROM outbox_messages").get()?.status, "sending");
@@ -638,7 +638,7 @@ for (const failure of ["core crash", "channel deadline"] as const) {
       core.child.kill("SIGKILL");
       assert.equal((await core.finished).signal, "SIGKILL");
       assert.equal(sql.prepare("SELECT status FROM outbox_messages").get()?.status, "sending");
-      await f.start(tg.env);
+      await f.start(tg.env_for_database(f.db));
     }
     await wait_for_for_tests(() => socket_closed && sql.prepare("SELECT status FROM outbox_messages").get()?.status === "response_lost", 6500);
     assert.equal(sql.prepare("SELECT attempts FROM outbox_messages").get()?.attempts, 1);
@@ -656,7 +656,7 @@ test("a superseded health send that returns a rate limit leaves no queued retry"
     res.writeHead(429).end(JSON.stringify({ ok: false, error_code: 429, parameters: { retry_after: 1 } }));
     return true;
   });
-  await f.start({ ...tg.env, TELEGRAM_HEALTH_CHAT_ID: String(chat_id) });
+  await f.start({ ...tg.env_for_database(f.db), TELEGRAM_HEALTH_CHAT_ID: String(chat_id) });
   await wait_for_for_tests(() => tg.calls.some((call) => call.method === "sendMessage"));
   const off = await f.api("/v1/health/pin", { method: "POST", id: "off", body: { enabled: false, expected_revision: 1 } });
   assert.equal(off.status, 200);

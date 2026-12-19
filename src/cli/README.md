@@ -96,53 +96,59 @@ Run `hrafn config status global` or `hrafn config status "session:$sid"`. The re
 - `active_run.state: adopted` identifies the version recorded by a queued or running AgentRun when it persisted its first model request. It can differ from the version ready for a new Run. The other states are `no_active_run`, `awaiting_model_request`, `unsupported_model`, and `version_unknown` for a saved request without version evidence. These states describe durable records. They do not report Agent liveness or model delivery.
 - `latest_change` identifies the request that wrote the current version of the selected scope, when that write has a change record. The value is `null` for built-in version `0` and pre-existing versions without a change record. SQLite retains the full record of each new write, including the previous value of the changed field and the resulting explicit values.
 
-## Import the startup Messages model
+## Manage business credentials
 
-Run `hrafn config import --dry-run` with the management credential. Use the returned `expected_version` and `preview_id` with `config import --confirm`, and supply `--request-id`. `config status model` reports the desired version and whether the Agent can use it for new Runs. The setup and limits are documented in the Agent bootstrap guide. [First model import](../bootstrap/README.md#首次导入-messages-模型)
-
-`ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE` covers queued and running model Runs that lack a trusted credential reference, including legacy bindings and paused Runs. For a paused Run, check the original input's `result` and `notice`, then follow the recovery instructions for that input. Once the blocking Runs finish, rerun `config import --dry-run`. The preview withholds `preview_id` while the conflict persists. Confirmation checks again in the write transaction and returns the same conflict with CLI exit code `10` or HTTP `409`. Background Jobs and Inbox events awaiting their first Run do not block import. Runs with a recorded credential reference keep their existing model binding. [Session input recovery](../../docs/SESSION_CONVERSATION.md#处理被拒绝的确认)
-
-The management API uses `GET /v1/config/import` for preview, `POST /v1/config/import` for confirmation, `GET /v1/config/status/model` for status, and `POST /v1/config/model/disable` for disabling. Both writes require `Idempotency-Key` and JSON containing `confirmed: true` and `expected_version`. Import additionally requires `preview_id`. Retry a timed-out write with the original key and body. `PREVIEW_CONFLICT` calls for a fresh preview.
-
-`GET /v1/config/status/model` returns the #66 status shape by default, including for the #66 CLI. Send `X-Hrafn-Model-Status: candidate` to also receive `effective_selection`, `apply_state`, and `apply_failure_reason` from a Core that supports candidate status. Both shapes use `schema_version: 1`. During a pending or failed application, the #66 shape reports the desired and effective versions separately and its `selection` describes the effective model when known. An unknown effective version is `null`.
-
-The current CLI sends that header and prints the complete shape returned by Core. The #66 Core ignores the header and the current CLI prints its #66 status, including any `null` values.
-
-To verify all four CLI and Core combinations with local dependencies already installed, run this from the current checkout. The tests use loopback HTTP, temporary databases, and synthetic credentials.
+Give authorized clients the loopback API port and a separate `CONFIG_AUTH_TOKEN`. Core owns the [private JSON directory](../bootstrap/README.md#业务凭据与升级) on its host. Use a private terminal for human input. Enter one compact JSON object at the hidden prompt. Ctrl-C cancels. For automation, pass UTF-8 JSON from a protected pipe or file to `--stdin`. Never put credentials in arguments, shell history, debug traces, conversation messages or model prompts. Keep identifiers, model names and endpoint paths public. URLs cannot contain credentials, a query or a fragment.
 
 ```sh
-(
-  set -eu
-  dependencies=$(realpath node_modules)
-  old_tree=$(mktemp -d)
-  trap 'rm -rf "$old_tree"' EXIT
-  git archive 4d4a944 | tar -x -C "$old_tree"
-  ln -s "$dependencies" "$old_tree/node_modules"
-  HRAFN_TEST_MODEL_STATUS_OLD_TREE="$old_tree" mise exec -- node --import tsx --test --test-concurrency=1 \
-    --test-name-pattern='model status|imports registered Agent startup configuration|applies only the current confirmed Messages candidate' \
-    tests/scenarios/model-status-compat.test.ts tests/scenarios/model-config-import.test.ts
-)
+hrafn provider add local
+hrafn provider update local --stdin < "$private_patch"
+hrafn provider rotate local --stdin < "$private_rotation"
+hrafn credential provider get local
+hrafn credential exchange add "$account_ref" --stdin < "$private_account"
+hrafn credential telegram add
+hrafn credential telegram list
+hrafn credential telegram rotate "$ref"
+hrafn credential exchange delete "$account_ref" --confirm
 ```
 
-## Apply a candidate to the global Messages model
+All three purposes accept `list`, `get ID`, `add ID`, `update ID`, `rotate ID` and `delete ID --confirm`. Telegram can generate a UUID on add. `provider` is shorthand for `credential provider`. Add supplies the complete private value. Update merges named fields and replaces whole arrays. Rotate accepts only the specified key fields. Deletion requires the flag and never prompts. Deleting a record stops future use of that record. It cannot cancel an in-flight request or an existing exchange order.
 
-Pipe the JSON selection directly to stdin. Replace the example model, address, and credential reference with your values. Set `max_tokens` to `null` for the default.
+| Purpose and ID | Private JSON fields on add | Fields on rotate |
+| --- | --- | --- |
+| Provider, lowercase name | `protocol` set to `messages`, `base_url`, `timeout_ms`, `models`, `api_key`, optional `enabled` | `api_key` |
+| Exchange, lowercase AccountRef UUID | `kind` set to `backpack_read`, `external_account_id`, `api_key` and `api_secret` (32 bytes each, base64) | `api_key` and `api_secret` |
+| Exchange, lowercase Testnet signer address | `kind` set to `hyperliquid_testnet_signing`, `signing_key` for the authorized signer | `signing_key` matching the same address |
+| Telegram, lowercase UUIDv4 | `token`, optional `api_base` for local replay, defaults to the Bot API | `token` for the same Bot |
 
-```sh
-selection='{"protocol":"messages","model":"example-model","base_url":"http://127.0.0.1:8787/","credential_ref":"00000000-0000-4000-8000-000000000001","timeout_ms":30000,"max_tokens":null}'
-printf '%s\n' "$selection" | hrafn config apply model --dry-run
+A new signer requires a new record and grant. Changing a Backpack account or a Bot requires a separate identity. Adding credentials grants no account access, Session binding or execution permission. A Provider address change must include its key. Select the new destination explicitly. Rotation preserves the reference, so the next call uses the new key even on an existing Run.
+
+The [shared management contract](../contracts/credentials.ts) accepts `POST /v1/config/credentials` with `purpose`, `action`, `id` (except list), `value` for writes or `confirmed: true` for delete. JSON results contain `schema_version`, `kind`, `purpose` and `records`. Records contain only ID, kind, configured/disabled/deleted status, Provider version or Bot ID. Status describes local configuration. The CLI writes success to stdout (0) and JSON errors to stderr (2 invalid input, 7 client configuration, 8 unauthorized, 9 missing, 10 conflict, 11 unavailable or unknown outcome, 12 oversized response). After a lost management reply, inspect status before deciding what to do next.
+
+## Select a Messages model
+
+A Provider input looks like this before the client supplies the key. Replace the placeholder only in the hidden prompt or private input stream.
+
+```json
+{"protocol":"messages","base_url":"http://127.0.0.1:3425","timeout_ms":30000,"models":[{"model":"remote/vendor/model-id","max_tokens":8192,"default_max_tokens":2048}],"api_key":"<private-input>"}
 ```
 
-Set `version` and `preview_id` to the `expected_version` and `preview_id` returned by the dry run. Confirm with the same selection and a new request ID.
+Use an HTTPS Messages base URL for direct access or the local Magpie base URL for forwarding. Core appends `/v1/messages`. Keep every prefix in the model ID. Each entry sets a token ceiling and can set `default_max_tokens` and `max_timeout_ms`. The default output limit is the lesser of 1024 and the ceiling. The maximum timeout is 300000 ms. Choose a Provider after adding it.
 
 ```sh
-printf '%s\n' "$selection" | hrafn config apply model --confirm --expected-version "$version" --preview-id "$preview_id" --request-id apply-model-1
+hrafn model list
+hrafn model use local "$model" --dry-run
+hrafn model use local "$model" --confirm --expected-version "$version" --preview-id "$preview_id" --request-id global-1
 hrafn config status model
+hrafn model use local "$other_model" --scope "session:$sid" --dry-run
+hrafn config status "model:session:$sid"
+hrafn model clear --scope "session:$sid" --dry-run
+hrafn provider test local "$model" --dry-run
 ```
 
-The equivalent management calls are `POST /v1/config/model/apply/preview` with `{ "selection": ... }` and `POST /v1/config/model/apply` with the same `selection`, `confirmed: true`, `expected_version`, and `preview_id`. The confirmation requires `Idempotency-Key`. The `model_config_applied` receipt acknowledges the durable change. Status reports `desired_version`, `effective_version`, `apply_state`, and `apply_failure_reason`. While Agent is offline, `failure_reason` is `AGENT_UNAVAILABLE` and `effective_version` shows the last applied managed version, if any. An online Agent reports a null effective version when the effective credential is unavailable.
+Review each preview. Repeat the same command, replacing `--dry-run` with the confirmation flags shown above. Use that preview's `expected_version` and `preview_id` and a fresh request ID per operation. Keep the same ID and payload when retrieving a lost receipt. `model use` accepts `--max-tokens` and `--timeout-ms`. Confirmation saves the selection synchronously in Core, even with Agent offline. Clearing a Session restores inheritance. Existing Runs keep the original destination, model and resolved parameters through recovery. Changing defaults in a Provider record affects future selections. Select again to change the saved defaults.
 
-Preview and confirmation make no supplier requests. Agent applies the latest confirmed candidate after checking the credential and destination locally. A failed candidate leaves the last authorized configuration available. Submit a new preview and confirmation to try a corrected candidate. `config disable model --dry-run` previews the stop across all scopes. Its API is `GET /v1/config/model/disable/preview`. Use its `preview_id` in the disable confirmation. Disable takes effect at commit, including when Agent is offline.
+Only a confirmed `provider test` sends a synthetic Ping. It sends no conversation history. Check the receipt's `outcome`. A failed Model Call returns a safe failure to the user. Correct the credential, retry explicitly or choose another model. No background probe or automatic switch runs. `config disable model` is the existing one-way stop for all scopes, including bound Runs. For a reversible pause of one Provider, update its `enabled` field.
 
 ## Preview call parameters or a connection preselection
 
@@ -156,60 +162,6 @@ hrafn preferences global set default_connection example-connection --dry-run
 For API previews, POST the `action`, `key` and, for `set`, the `value` to `/v1/preferences/global/preview` or `/v1/preferences/session/<session_ref>/preview`. Confirm against the original preferences route with the returned `expected_version` and `preview_id`, the same edit, `confirmed: true`, and `Idempotency-Key`. `default_connection`, `timeout_ms` and `max_tokens` require a preview. The original confirmation syntax for language, timezone and reminders remains supported.
 
 `timeout_ms` and `max_tokens` resolve independently. A Session value overrides the global value for that field. A null effective preference uses the selected Messages model's configured default. A Run records the resolved parameters with its model selection at claim time. `default_connection` is the connection reference to preselect in a future connection picker. The existing AccountBinding and approval flow continues to authorize Account access independently.
-
-## Select a Messages model for one Session
-
-```sh
-printf '%s\n' "$selection" | hrafn config apply "model:session:$sid" --dry-run
-printf '%s\n' "$selection" | hrafn config apply "model:session:$sid" --confirm --expected-version "$version" --preview-id "$preview_id" --request-id session-model-1
-hrafn config status "model:session:$sid"
-hrafn config clear "model:session:$sid" --dry-run
-hrafn config clear "model:session:$sid" --confirm --expected-version "$version" --preview-id "$preview_id" --request-id session-model-2
-```
-
-Use the version and ID from each command's own preview. The API uses `POST /v1/config/model/session/<session_ref>/preview` with `{ "selection": ... }`, and `POST /v1/config/model/session/<session_ref>` with the same selection and the usual confirmation fields and request ID. A null selection clears the override and resumes inheritance for new Runs. The preview identifies the target and whether authorized Session conversation context can go there.
-
-When clearing to startup configuration, review the model, base URL and resolved call parameters in the preview. Legacy startup configuration shows `credential_ref: null`. If the startup target changes before confirmation, `PREVIEW_CONFLICT` requires a fresh preview. If the target cannot be verified or safely shown, the preview returns `STARTUP_TARGET_UNAVAILABLE` and a null `preview_id`. A confirmation in that state returns HTTP 409 and CLI exit code `10`. An effective managed default can be previewed and confirmed while Agent is offline.
-
-`GET /v1/config/status/model/session/<session_ref>` reports the Session's desired and applied versions, explicit selection, effective source and source version, resolved parameters, and current Agent availability. A revoked explicit selection remains visible with state `unavailable` until it is replaced or cleared.
-
-The exchange directory reads `effective.default_connection` as a preselection. Telegram delivery uses `effective.ordinary_reminders`. `config import --dry-run` covers the current Messages startup source.
-
-## Manage named Messages providers
-
-Use `CONFIG_AUTH_TOKEN` for `provider` and `model` commands. Register the credential with Agent and use its reference in `provider.json` with the same base URL. [Agent credential registration](../bootstrap/README.md#agent-模型凭据引用)
-
-```json
-{
-  "name": "local",
-  "protocol": "messages",
-  "base_url": "http://127.0.0.1:8787/",
-  "credential_ref": "00000000-0000-4000-8000-000000000001",
-  "timeout_ms": 30000,
-  "models": [{ "model": "example-model", "max_tokens": 1024, "default_max_tokens": 512 }]
-}
-```
-
-```sh
-hrafn provider add --dry-run < provider.json
-hrafn provider add --confirm --expected-version "$version" --preview-id "$preview_id" --request-id provider-add-1 < provider.json
-hrafn provider list
-hrafn model list
-hrafn provider test local example-model --dry-run
-hrafn provider test local example-model --confirm --expected-version "$version" --preview-id "$preview_id" --request-id provider-test-1
-hrafn provider disable local --dry-run
-```
-
-For each confirmation, use its own preview's `expected_version` and `preview_id` and a new request ID. Retry a disconnected confirmation with the same request ID and inputs. Only a confirmed `provider test` sends a probe. It sends one synthetic `Ping` with a one-token output limit. `provider disable` uses the same confirmation flags and prevents future dispatch to that provider, including for Runs with a saved binding.
-
-```sh
-hrafn model use local example-model --scope "session:$sid" --max-tokens 512 --dry-run
-hrafn model use local example-model --scope "session:$sid" --max-tokens 512 --confirm --expected-version "$version" --preview-id "$preview_id" --request-id model-use-1
-hrafn config status "model:session:$sid"
-hrafn model clear --scope "session:$sid" --dry-run
-```
-
-`model use` defaults to global scope and accepts `--timeout-ms` and `--max-tokens`. Review the preview's target and context notice before confirming. `model clear` uses the same confirmation flags and restores inheritance for new Runs in that Session. Existing Runs keep their saved selection.
 
 ## Manage exchange connections
 
@@ -235,7 +187,7 @@ The management API exposes `GET /v1/config/exchanges`, `GET /v1/config/accounts`
 
 ## Manage the Telegram channel
 
-Use `CONFIG_AUTH_TOKEN` with `hrafn config status telegram` or `hrafn channel status` to read the desired and effective versions, poll status, and application failures. `hrafn channel import` adopts the startup settings. To configure a new Bot, register its token with `hrafn channel credential` using the hidden terminal prompt, then rotate to the returned reference, set the allowlists, and enable the channel.
+Use `CONFIG_AUTH_TOKEN` with `hrafn config status telegram` or `hrafn channel status` to read the desired and effective versions, poll status, and application failures. `hrafn channel import` adopts the startup settings. To configure a new Bot, use `hrafn credential telegram add` at the hidden prompt, then rotate to the returned reference, set the allowlists, and enable the channel.
 
 ```sh
 hrafn channel rotate --credential-ref "$ref" --dry-run

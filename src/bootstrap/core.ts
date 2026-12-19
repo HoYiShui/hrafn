@@ -1,3 +1,7 @@
+import { DatabaseSync } from "node:sqlite";
+import { route_model_invocation } from "./model-invoker.js";
+import { route_credentials } from "../adapters/http/credentials.js";
+import { credential_path } from "../contracts/credentials.js";
 import { once } from "node:events";
 import { create_hyperliquid_market } from "../adapters/exchanges/hyperliquid/public-market.js";
 import type { TestnetSignerPermissionsReader } from "../adapters/exchanges/hyperliquid/testnet-info.js";
@@ -43,12 +47,11 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
     const market = create_hyperliquid_market(config.HRAFN_MARKET === "hyperliquid");
     const configured_grants = config.HRAFN_HL_TESTNET_GRANT;
     const grants = config.HRAFN_HL_TESTNET_EXECUTE === "true" && configured_grants ? [configured_grants].flat() : [];
-    const signing_key = config.HRAFN_HL_TESTNET_SIGNING_KEY;
     const notify_testnet = config.HRAFN_HL_TESTNET_NOTIFY === "true";
     const signing_grant = grants.find(grant => !grant.connection_ref || read_signer_permissions);
-    const send = signing_grant && signing_key ? (await import("../adapters/exchanges/hyperliquid/testnet-sender.js"))
-      .create_testnet_sender(signing_key, signing_grant.signer_address) : undefined;
-    const testnet = grants.length ? { grants, notify_telegram: notify_testnet, ...(send && { send }),
+    const get_send = signing_grant ? (await import("../adapters/exchanges/hyperliquid/testnet-sender.js"))
+      .create_testnet_sender_from_config(config.HRAFN_CONFIG_DIR, signing_grant.signer_address) : undefined;
+    const testnet = grants.length ? { grants, notify_telegram: notify_testnet, ...(get_send && { get_send }),
       ...(read_signer_permissions && { read_signer_permissions }) } : undefined;
     await using sessions = await start_session_runtime(path, sources, simulation, market, testnet);
     const db = await open_database(path, { busy_timeout_ms: 1000, max_attempts: 1 });
@@ -56,7 +59,10 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
       if (shutdown.signal.aborted) return;
       await db.execute("ensure_general_scope", Date.now(), shutdown.signal);
       const testnet_accesses = grants.map(({ account_ref, account_address, read_revision }) => ({ account_ref, account_address, read_revision }));
-      const telegram = create_telegram_runtime(db, path, config, sessions, shutdown.signal, notify_testnet ? testnet_accesses : []);
+      for (const access of [config.HRAFN_HL_TESTNET_READ ?? []].flat()) {
+        if (!testnet_accesses.some(item => item.account_ref === access.account_ref)) testnet_accesses.push(access);
+      }
+      const telegram = create_telegram_runtime(db, config, sessions, shutdown.signal, notify_testnet ? testnet_accesses : []);
       const { TELEGRAM_HEALTH_CHAT_ID: health_chat, TELEGRAM_HEALTH_TOPIC_ID: health_topic } = config;
       if (telegram.startup.settings.enabled && health_chat && !(await db.execute("get_telegram_config", undefined, shutdown.signal)).desired) {
         await db.execute("initialize_health_setting", { enabled: config.TELEGRAM_PINNED_STATUS, now: Date.now(), target: {
@@ -71,9 +77,10 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
       const legacy = legacy_exchange_account.safeParse({ account_ref: config.HRAFN_HL_READ_REF, network: config.HYPERLIQUID_NETWORK,
         address: config.HYPERLIQUID_ACCOUNT_ADDRESS });
       const route_exchanges = create_exchange_route(db, legacy.success ? legacy.data : null, network => get_hyperliquid_target(sources, network));
-      const route_model_config = create_model_config_route(db, path, config.HRAFN_AGENT_CONFIG_PORT, config.TOOL_RUNTIME_TOKEN);
-      const route_model_provider = create_model_provider_route(db, path, config.HRAFN_AGENT_CONFIG_PORT, config.TOOL_RUNTIME_TOKEN, route_model_config);
+      const route_model_config = create_model_config_route(db, config.HRAFN_CONFIG_DIR);
+      const route_model_provider = create_model_provider_route(db, config.HRAFN_CONFIG_DIR, route_model_config);
       const stop_http = api.kind === "enabled" ? await start_http(api, async request => {
+        if (request.pathname === credential_path) return route_credentials(config.HRAFN_CONFIG_DIR, request);
         if (is_exchange_management_path(request.pathname)) return route_exchanges(request);
         if (is_provider_management_path(request.pathname)) return route_model_provider(request);
         if (is_model_management_path(request.pathname)) return route_model_config(request);
@@ -83,13 +90,17 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
         return route_api_request(db, request, telegram.poll_status, sessions, api_auth, telegram.access);
       }, shutdown.signal) : undefined;
       const tasks: Promise<void>[] = [];
+      using model_db = config.TOOL_RUNTIME_PORT ? new DatabaseSync(path, { timeout: 100 }) : undefined;
+      model_db?.exec("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;");
       let stop_tools;
       try {
-        if (config.TOOL_RUNTIME_PORT && config.TOOL_RUNTIME_TOKEN) {
+        if (model_db && config.TOOL_RUNTIME_PORT && config.TOOL_RUNTIME_TOKEN) {
           const instance = start_core_instance(path, shutdown.signal);
           stop_tools = await start_http({ kind: "enabled", host: loopback,
             port: config.TOOL_RUNTIME_PORT, auth_token: config.TOOL_RUNTIME_TOKEN },
-            request => route_tool_request(db, sessions, request, instance, !!api_auth, market, telegram.access), shutdown.signal);
+            request => request.pathname === "/v1/model/invoke"
+              ? route_model_invocation(model_db, config.HRAFN_CONFIG_DIR, request, instance, !!api_auth, telegram.access)
+              : route_tool_request(db, sessions, request, instance, !!api_auth, market, telegram.access), shutdown.signal);
         }
         if (!shutdown.signal.aborted) {
           tasks.push(sessions.run_unbindings(shutdown.signal), sessions.run_watches(shutdown.signal),

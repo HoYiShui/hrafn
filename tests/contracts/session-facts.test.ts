@@ -7,17 +7,17 @@ import { build_role_env } from "../../src/bootstrap/config.js";
 import { session_confirmation } from "../../src/contracts/session.js";
 import { create_core_fixture_for_tests } from "../scenarios/core-fixture.js";
 
-test("only explicitly selected read credentials enter the core child environment", () => {
-  const source = { HRAFN_HL_READ_REF: randomUUID(), HRAFN_BP_READ_REF: randomUUID(),
-    HYPERLIQUID_ACCOUNT_ADDRESS: randomUUID(), HYPERLIQUID_NETWORK: "TESTNET", BACKPACK_ACCOUNT_ID: randomUUID(),
-    BACKPACK_API_KEY: randomUUID(), BACKPACK_API_SECRET: randomUUID(), HRAFN_MARKET: "backpack" };
-  const env = { ...source, HYPERLIQUID_AGENT_PRIVATE_KEY: randomUUID() };
-  assert.deepEqual(build_role_env("core", env), source);
+test("legacy exchange keys are omitted from each role's environment", () => {
+  const source = { HRAFN_CONFIG_DIR: "/synthetic/private", HRAFN_HL_READ_REF: randomUUID(), HYPERLIQUID_ACCOUNT_ADDRESS: randomUUID(),
+    HYPERLIQUID_NETWORK: "TESTNET", HRAFN_MARKET: "backpack" };
+  const legacy = { HRAFN_BP_READ_REF: randomUUID(), BACKPACK_ACCOUNT_ID: randomUUID(),
+    BACKPACK_API_KEY: randomUUID(), BACKPACK_API_SECRET: randomUUID(), HYPERLIQUID_AGENT_PRIVATE_KEY: randomUUID(),
+    RECONCILER_BACKPACK_API_KEY: randomUUID(), RECONCILER_BACKPACK_API_SECRET: randomUUID(), HRAFN_HL_TESTNET_SIGNING_KEY: randomUUID() };
+  const env = { ...source, ...legacy, HRAFN_HL_TESTNET_EXECUTE: "true" };
+  assert.deepEqual(build_role_env("core", env), { ...source, HRAFN_HL_TESTNET_EXECUTE: "true" });
   assert.deepEqual(build_role_env("agent", env), {});
   const reconciler = build_role_env("reconciler", env);
-  assert.ok(!Object.values(reconciler).includes(env.BACKPACK_API_SECRET));
-  assert.ok(!Object.values(reconciler).includes(env.BACKPACK_API_KEY));
-  assert.ok(!Object.values(reconciler).includes(env.HYPERLIQUID_AGENT_PRIVATE_KEY));
+  assert.ok(Object.keys(legacy).every(key => !Object.hasOwn(reconciler, key)));
 });
 
 test("an authenticated Session can read gaps without creating account facts, granting access or accepting a URL", async t => {

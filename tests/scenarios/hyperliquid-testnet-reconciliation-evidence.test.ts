@@ -15,9 +15,8 @@ import { order_confirmation, order_publication, order_receipt } from "../../src/
 import { get_session_history } from "../../src/context/session.js";
 import { session_history_page } from "../../src/contracts/session-history.js";
 import { create_telegram_client } from "../../src/adapters/telegram/client.js";
-import type { outbox_operations } from "../../src/delivery/outbox-store.js";
 import { run_outbox } from "../../src/delivery/outbox-worker.js";
-import { connect_database } from "../../src/store/db-client.js";
+import { open_database } from "../../src/store/db.js";
 import { initialize_connection, run_transaction } from "../../src/store/db-connection.js";
 import { session_operations, type SessionRequest } from "../../src/tool_runtime/session.js";
 import { account_read_operations } from "../../src/trading/account-read.js";
@@ -3763,8 +3762,7 @@ async function start_notice_outbox_for_tests(t: TestContext, fixture: Awaited<Re
   assert.ok(address && typeof address === "object");
   const client = create_telegram_client(bot, `http://127.0.0.1:${address.port}`);
   async function deliver_until_for_tests(condition: () => boolean) {
-    const worker = await connect_database<typeof outbox_operations>(
-      new URL("../../src/bootstrap/reconcile-worker.ts", import.meta.url), fixture.path, {});
+    const worker = await open_database(fixture.path);
     const shutdown = new AbortController();
     try {
       await worker.execute("recover_outbox", { account_ref: fixture.access.account_ref, now: Date.now() });

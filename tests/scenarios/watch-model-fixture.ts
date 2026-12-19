@@ -34,8 +34,8 @@ export async function start_model_for_tests(t: TestContext) {
     await closed;
     assert.deepEqual(errors, []);
   });
-  return { requests, env: { ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}`, ANTHROPIC_API_KEY: randomUUID(), LLM_MODEL: model,
-    LLM_TIMEOUT_MS: "12000" }, async next(index: number) {
+  return { requests, env: { TEST_MODEL_URL: `http://127.0.0.1:${address.port}`, TEST_MODEL_KEY: randomUUID(), TEST_MODEL: model,
+    TEST_MODEL_TIMEOUT: "12000" }, async next(index: number) {
     await wait_for_for_tests(() => requests.length > index, 7000);
     const request = requests[index];
     assert.ok(request);

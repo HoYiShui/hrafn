@@ -115,6 +115,7 @@ async function deliver_message(
 }
 
 function read_delivery_receipt(claim: OutboxClaim, remote: TelegramResult, chat_id: string, thread: number | undefined): OutboxOutcome {
+  if (remote.kind === "credential_unavailable") return reject_delivery(claim, "credential_unavailable");
   if (remote.kind === "rejected") return reject_delivery(claim, "remote_rejected", remote.retry_after_ms);
   if (remote.kind === "ok") {
     if ((claim.operation === "pin" || claim.operation === "unpin") && remote.value === true) return { kind: "sent", remote_id: null };

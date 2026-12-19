@@ -9,6 +9,7 @@ import { z } from "zod";
 import type { TestnetGrant } from "../../src/contracts/hl-testnet.js";
 import { order_publication, type OrderSelection } from "../../src/contracts/order-proposals.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { create_testnet_credential_for_tests } from "./hyperliquid-testnet-credentials.js";
 import { create_telegram_fixture_for_tests, telegram_callback_for_tests, telegram_message_for_tests,
   topic_id, user_id } from "./telegram-fixture.js";
 
@@ -77,8 +78,9 @@ async function setup_proposals_for_tests(t: TestContext, telegram?: Awaited<Retu
   t.after(() => { mock.closeAllConnections(); mock.close(); assert.deepEqual(failures, []); });
   const address = mock.address();
   assert.ok(address && typeof address !== "string");
-  const start = (current_grant = grant) => app.start({ ...telegram?.env, HRAFN_HL_TESTNET_EXECUTE: "true",
-    HRAFN_HL_TESTNET_GRANT: JSON.stringify(current_grant), HRAFN_HL_TESTNET_SIGNING_KEY: fixture_key,
+  const credential = create_testnet_credential_for_tests(app.db, fixture_key);
+  const start = (current_grant = grant) => app.start({ ...telegram?.env_for_database(app.db), ...credential, HRAFN_HL_TESTNET_EXECUTE: "true",
+    HRAFN_HL_TESTNET_GRANT: JSON.stringify(current_grant),
     HL_TESTNET_FIXTURE_URL: `http://127.0.0.1:${address.port}`, HRAFN_HL_READ_REF: account_ref,
     HYPERLIQUID_NETWORK: "TESTNET", HYPERLIQUID_ACCOUNT_ADDRESS: account_address }, entry);
   let core = await start();

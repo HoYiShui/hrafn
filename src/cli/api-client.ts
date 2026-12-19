@@ -4,13 +4,11 @@ import { api_port, api_token, loopback, max_body_bytes, request_id, scope_select
 import { telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { read_grant_confirmation, read_grant_view } from "../contracts/account-read.js";
 import { session_facts } from "../contracts/facts.js";
-import { candidate_model_status, model_apply_change, model_apply_input, model_apply_path, model_apply_preview, model_apply_preview_path,
-  model_config_receipt, model_disable_change, model_disable_path, model_disable_preview, model_disable_preview_path, model_import_change, model_import_path, model_import_preview,
-  model_selection, model_status_header, model_status_path, model_status_response, session_model_path, session_model_preview,
-  session_model_receipt, session_model_status, session_model_status_path, wait_for_model_runs_hint } from "../contracts/model-config.js";
+import { model_config_receipt, model_disable_change, model_disable_path, model_disable_preview, model_disable_preview_path,
+  model_status_path, model_status_response, session_model_status, session_model_status_path } from "../contracts/model-config.js";
 import { config_status, config_status_path, preference_change, preference_edit, preference_path, preference_preview, preference_receipt,
   preference_scope, preference_state, requires_preference_preview } from "../contracts/preferences.js";
-import { provider_add_change, provider_definition } from "../contracts/model-provider.js";
+import { credential_usage, parse_credential_options } from "./credentials.js";
 import { parse_provider_options, provider_usage } from "./model-provider.js";
 import { execution_notifications, max_api_response_bytes, session_history_cursor, session_history_limit,
   session_episode_history, session_history_page } from "../contracts/session-history.js";
@@ -18,11 +16,13 @@ import { execution_notifications, max_api_response_bytes, session_history_cursor
 import { exchange_config_usage, exchange_usage, parse_exchange_options } from "./exchange-connections.js";
 
 export const api_commands = z.enum(["session", "send", "receipt", "result", "health", "health-pin", "facts", "account-read", "preferences", "config",
-  "exchange", "account", "channel", "provider", "model"]);
+  "exchange", "account", "channel", "credential", "provider", "model"]);
 type ApiCommand = z.infer<typeof api_commands>;
 
 export const api_usage = {
   ...provider_usage,
+  provider: provider_usage.provider + "\n  pnpm --silent hrafn provider <list|get|add|update|rotate|delete> [name] [--stdin|--confirm]",
+  credential: credential_usage,
   session: "session <session_ref> [--limit <1-100> [--cursor <cursor>] | --view <view_ref>]\n  pnpm --silent hrafn session <new|session_ref> --request-id <id> < command.json",
   send: "send --request-id <id> [--scope <general|session:id>] < message.txt",
   receipt: "receipt --request-id <id> [--scope <general|session:id>] [--telegram-user <id>]",
@@ -32,8 +32,8 @@ export const api_usage = {
   "account-read": "account-read <account_ref> [(grant|revoke) --revision <n> --confirm]",
   "health-pin": "health-pin --request-id <id> --revision <n> --enabled <true|false> [--chat-id=<id> [--topic-id <id>]]",
   preferences: "preferences <global|session:id> [(set <language|timezone|ordinary_reminders|default_connection|timeout_ms|max_tokens> <value> | clear <language|timezone|ordinary_reminders|default_connection|timeout_ms|max_tokens>)\n      (--dry-run | --expected-version <n> --request-id <id> --confirm [--preview-id <id>])]\n      ordinary_reminders accepts true or false",
-  channel: "channel status | credential [--stdin]\n  pnpm --silent hrafn channel <import|enable|disable|revoke|allow|rotate|route|unroute> [fields]\n      (--dry-run | --confirm --expected-version <n> --preview-id <id> --request-id <id>)",
-  config: "config status <global|session:id|model|model:session:id|telegram>\n  pnpm --silent hrafn config import --dry-run\n  pnpm --silent hrafn config import --confirm --expected-version <n> --preview-id <id> --request-id <id>\n  pnpm --silent hrafn config apply <model|model:session:id> --dry-run < selection.json\n  pnpm --silent hrafn config apply <model|model:session:id> --confirm --expected-version <n> --preview-id <id> --request-id <id> < selection.json\n  pnpm --silent hrafn config clear model:session:id (--dry-run | --confirm --expected-version <n> --preview-id <id> --request-id <id>)\n  pnpm --silent hrafn config disable model (--dry-run | --confirm --expected-version <n> --request-id <id> [--preview-id <id>])"
+  channel: "channel status\n  pnpm --silent hrafn channel <import|enable|disable|revoke|allow|rotate|route|unroute> [fields]\n      (--dry-run | --confirm --expected-version <n> --preview-id <id> --request-id <id>)",
+  config: "config status <global|session:id|model|model:session:id|telegram>\n  pnpm --silent hrafn config disable model (--dry-run | --confirm --expected-version <n> --preview-id <id> --request-id <id>)"
     + `\n  pnpm --silent hrafn ${exchange_config_usage}`,
   exchange: exchange_usage,
   account: "account list [--scope <global|session:id>]",
@@ -73,14 +73,12 @@ export const api_errors = {
   conflict: { code: "IDEMPOTENCY_CONFLICT", exit: 10 },
   revision_conflict: { code: "REVISION_CONFLICT", exit: 10 },
   preview_conflict: { code: "PREVIEW_CONFLICT", exit: 10 },
-  startup_target_unavailable: { code: "STARTUP_TARGET_UNAVAILABLE", exit: 10 },
-  active_model_runs_without_reference: { code: "ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE", exit: 10, hint: wait_for_model_runs_hint },
+  credential_exists: { code: "CREDENTIAL_EXISTS", exit: 10 },
   session_archived: { code: "SESSION_ARCHIVED", exit: 10 },
   account_identity_conflict: { code: "ACCOUNT_IDENTITY_CONFLICT", exit: 10 },
   api_unavailable: { code: "API_UNAVAILABLE", exit: 11 },
   provider_disabled: { code: "PROVIDER_DISABLED", exit: 10 },
   unsupported_model_parameters: { code: "UNSUPPORTED_MODEL_PARAMETERS", exit: 2 },
-  agent_credential_unavailable: { code: "AGENT_CREDENTIAL_UNAVAILABLE", exit: 11 },
   invalid_query: { code: "INVALID_QUERY", exit: 2 },
   invalid_cursor: { code: "INVALID_CURSOR", exit: 2, hint: "Use the cursor with its original Session reference or restart without --cursor." },
   response_too_large: { code: "RESPONSE_TOO_LARGE", exit: 12 },
@@ -137,7 +135,6 @@ function parse_config_options(args: string[]) {
   const [action, target] = args;
   const session = /^model:session:([^:]+)$/.exec(target ?? "")?.[1];
   const session_ref = z.uuid().safeParse(session);
-  const session_path = session_ref.success ? `${session_model_path}/${session_ref.data}` : null;
   if (action === "status" && args.length === 2) {
     if (target === "model") return { kind: "model-status" as const };
     if (session_ref.success) return { kind: "model-config" as const, path: `${session_model_status_path}/${session_ref.data}`, schema: session_model_status };
@@ -145,22 +142,11 @@ function parse_config_options(args: string[]) {
     if (scope) return { kind: "config" as const, ...scope };
     return;
   }
-  if (action === "import" && target === "--dry-run" && args.length === 2) {
-    return { kind: "model-config" as const, path: model_import_path, schema: model_import_preview };
-  }
+  if (action !== "disable" || target !== "model") return;
   if (args[2] === "--dry-run" && args.length === 3) {
-    if (action === "disable" && target === "model") return { kind: "model-config" as const,
-      path: model_disable_preview_path, schema: model_disable_preview };
-    if (action === "apply" && target === "model") return { kind: "model-config" as const, path: model_apply_preview_path,
-      schema: model_apply_preview, selection_from_stdin: true };
-    if (session_path && (action === "apply" || action === "clear")) {
-      const options = { kind: "model-config" as const, path: `${session_path}/preview`, schema: session_model_preview };
-      return action === "apply" ? { ...options, selection_from_stdin: true } : { ...options, body: JSON.stringify({ selection: null }) };
-    }
+    return { kind: "model-config" as const, path: model_disable_preview_path, schema: model_disable_preview };
   }
-  if (action !== "import" && !(target === "model" && (action === "disable" || action === "apply"))
-      && !(session_path && (action === "apply" || action === "clear"))) return;
-  const { values } = parseArgs({ args: args.slice(action === "import" ? 1 : 2), options: {
+  const { values } = parseArgs({ args: args.slice(2), options: {
     "request-id": { type: "string", multiple: true },
     "expected-version": { type: "string", multiple: true },
     "preview-id": { type: "string", multiple: true },
@@ -171,21 +157,16 @@ function parse_config_options(args: string[]) {
   const version = revision_arg.safeParse(values["expected-version"]?.[0]);
   if (!id.success || !version.success) return;
   const change = { expected_version: version.data, confirmed: values.confirm?.[0], preview_id: values["preview-id"]?.[0] };
-  const parsed = action === "disable" ? model_disable_change.safeParse(change) : model_import_change.safeParse(change);
+  const parsed = model_disable_change.safeParse(change);
   if (!parsed.success) return;
-  if (session_path) {
-    const options = { kind: "model-config" as const, path: session_path, schema: session_model_receipt, id: id.data };
-    return action === "apply" ? { ...options, selection_from_stdin: true, change: parsed.data }
-      : { ...options, body: JSON.stringify({ ...parsed.data, selection: null }) };
-  }
   const schema = model_config_receipt.extend({ action: z.literal(action) });
-  if (action === "apply") return { kind: "model-config" as const, path: model_apply_path,
-    selection_from_stdin: true, change: parsed.data, schema, id: id.data };
-  return { kind: "model-config" as const, path: action === "import" ? model_import_path : model_disable_path,
+  return { kind: "model-config" as const, path: model_disable_path,
     schema, body: JSON.stringify(parsed.data), id: id.data };
 }
 
 function parse_client_options(command: ApiCommand, args: string[]) {
+  if (command === "credential") return parse_credential_options(args);
+  if (command === "provider" && args[0] !== "test") return parse_credential_options(["provider", ...args]);
   if (command === "provider" || command === "model") return parse_provider_options(command, args);
   if (command === "preferences") return parse_preference_options(args);
   if (command === "exchange" || command === "account" || (command === "config" && args[1] === "exchange")) {
@@ -300,7 +281,7 @@ export async function run_api_command(command: ApiCommand, args: string[], write
     return write_error("invalid_arguments");
   }
   if (!options) return write_error("invalid_arguments");
-  const management = options.kind === "preferences" || options.kind === "config" ||
+  const management = options.kind === "credential" || options.kind === "preferences" || options.kind === "config" ||
     options.kind === "model-config" || options.kind === "model-status" || options.kind === "exchange-config" || options.kind === "telegram-config";
   const token = api_token.safeParse(management ? process.env.CONFIG_AUTH_TOKEN : process.env.API_AUTH_TOKEN);
   const port = api_port.safeParse(process.env.API_PORT ?? "8000");
@@ -332,36 +313,20 @@ export async function run_api_command(command: ApiCommand, args: string[], write
     body = options.body;
   } else if (options.kind === "model-status") {
     url.pathname = model_status_path;
-    headers.set(model_status_header, candidate_model_status);
+  } else if (options.kind === "credential") {
+    url.pathname = options.path;
+    try { body = "read_input" in options ? await options.read_input(() => read_message(true)) : options.body; }
+    catch { return write_error("invalid_arguments"); }
   } else if (options.kind === "config" || options.kind === "model-config") {
     url.pathname = options.path;
-    if ("provider_from_stdin" in options && options.provider_from_stdin) {
-      try {
-        const input = await read_message(true);
-        if (!input) return write_error("invalid_arguments");
-        const provider = provider_definition.parse(JSON.parse(input));
-        const { confirmation } = options.provider_from_stdin;
-        body = JSON.stringify(confirmation ? provider_add_change.parse({ ...provider, ...confirmation }) : provider);
-      } catch { return write_error("invalid_arguments"); }
-    } else if ("selection_from_stdin" in options) {
-      try {
-        const input = await read_message(true);
-        if (!input) return write_error("invalid_arguments");
-        const selection = model_selection.parse(JSON.parse(input));
-        body = JSON.stringify(options.change ? model_apply_change.parse({ ...options.change, selection })
-          : model_apply_input.parse({ selection }));
-      } catch { return write_error("invalid_arguments"); }
-    } else if ("body" in options) body = options.body;
+    if ("body" in options) body = options.body;
   } else if (options.kind === "exchange-config") {
     url.pathname = options.path;
     if ("scope" in options && options.scope) url.searchParams.set("scope", options.scope);
     body = "body" in options ? options.body : undefined;
   } else if (options.kind === "telegram-config") {
     url.pathname = options.path;
-    if ("credential_input" in options) {
-      try { body = await (await import("./telegram-config.js")).read_telegram_credential(options.credential_input); }
-      catch { return write_error("invalid_arguments"); }
-    } else if ("body" in options) body = options.body;
+    if ("body" in options) body = options.body;
   } else if (options.kind === "preferences") {
     url.pathname = options.path;
     body = options.body;
@@ -395,14 +360,13 @@ export async function run_api_command(command: ApiCommand, args: string[], write
     }
     if (response.status === 409) {
       const schema = z.object({ error: z.object({ code: z.enum(["REVISION_CONFLICT", "PREVIEW_CONFLICT",
-        "STARTUP_TARGET_UNAVAILABLE", "ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE", "ACCOUNT_IDENTITY_CONFLICT", "SESSION_ARCHIVED", "PROVIDER_DISABLED"]) }) });
+        "CREDENTIAL_EXISTS", "ACCOUNT_IDENTITY_CONFLICT", "SESSION_ARCHIVED", "PROVIDER_DISABLED"]) }) });
       const parsed = schema.safeParse(await read_response(response));
       if (!parsed.success) return write_error("conflict");
       switch (parsed.data.error.code) {
         case "REVISION_CONFLICT": return write_error("revision_conflict");
         case "PREVIEW_CONFLICT": return write_error("preview_conflict");
-        case "STARTUP_TARGET_UNAVAILABLE": return write_error("startup_target_unavailable");
-        case "ACTIVE_MODEL_RUNS_WITHOUT_REFERENCE": return write_error("active_model_runs_without_reference");
+        case "CREDENTIAL_EXISTS": return write_error("credential_exists");
         case "ACCOUNT_IDENTITY_CONFLICT": return write_error("account_identity_conflict");
         case "SESSION_ARCHIVED": return write_error("session_archived");
         case "PROVIDER_DISABLED": return write_error("provider_disabled");
@@ -421,7 +385,6 @@ export async function run_api_command(command: ApiCommand, args: string[], write
       if (options.kind === "model-config" && (response.status === 400 || response.status === 503)) {
         const error = z.object({ error: z.object({ code: z.string() }) }).safeParse(await read_response(response));
         if (error.success && error.data.error.code === "UNSUPPORTED_MODEL_PARAMETERS") return write_error("unsupported_model_parameters");
-        if (error.success && error.data.error.code === "AGENT_CREDENTIAL_UNAVAILABLE") return write_error("agent_credential_unavailable");
         return write_error(response.status === 400 ? "invalid_arguments" : "api_unavailable");
       }
       await response.body?.cancel();
@@ -439,7 +402,7 @@ export async function run_api_command(command: ApiCommand, args: string[], write
       : options.kind === "facts" ? session_facts.extend({ schema_version: z.literal(1), session_ref: z.literal(options.id) })
       : options.kind === "account-read" ? read_grant_view.extend({ schema_version: z.literal(1), account_ref: z.literal(options.id) })
       : options.kind === "model-status" ? model_status_response
-      : options.kind === "model-config" || options.kind === "exchange-config" || options.kind === "telegram-config"
+      : options.kind === "credential" || options.kind === "model-config" || options.kind === "exchange-config" || options.kind === "telegram-config"
         ? options.schema.extend({ schema_version: z.literal(1) })
       : options.kind === "preferences" || options.kind === "config" ? z.discriminatedUnion("kind", [
         preference_receipt.extend({ schema_version: z.literal(1) }), preference_state.extend({ schema_version: z.literal(1) }),

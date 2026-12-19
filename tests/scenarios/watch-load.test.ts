@@ -64,7 +64,7 @@ async function round_for_tests(t: TestContext) {
   await wait_for_for_tests(() => outbox.all().every(row => row.status === "sent"), 10000);
   core.child.kill("SIGKILL");
   await core.finished;
-  await f.start(tg.env);
+  await f.start(tg.env_for_database(f.db));
   const trace = z.object({ follow_up: z.array(z.object({ input_ref: z.uuid(), delivery: z.literal("sent") })) })
     .parse(await (await f.api(path)).json());
   const rows = outbox.all();

@@ -87,7 +87,7 @@ async function create_role_config(db: string, mock_port: number) {
     HRAFN_DB_PATH: db,
     API_PORT: String(await listen(api_reservation)), API_AUTH_TOKEN: randomUUID(),
     TOOL_RUNTIME_PORT: String(await listen(tools_reservation)), TOOL_RUNTIME_TOKEN: randomUUID(),
-    ANTHROPIC_BASE_URL: `http://${loopback}:${mock_port}`, ANTHROPIC_API_KEY: randomUUID(), LLM_MODEL: model,
+    HRAFN_CONFIG_DIR: join(dirname(db), "config"), CONFIG_AUTH_TOKEN: randomUUID(),
     HRAFN_SIM_READ_PORT: String(mock_port), HRAFN_SIM_READ_TOKEN: randomUUID(),
   };
 }
@@ -138,9 +138,23 @@ function inspect_drill_database(path: string, processed: number) {
   assert.equal(count_active_jobs(db), processed === input_count ? 0 : 1);
 }
 
-async function record_drill_inputs(config: DrillConfig) {
+async function record_drill_inputs(config: DrillConfig, api_key: string) {
   await using core = await start_roles(["core"], config);
   const client = create_drill_client(config);
+  async function configure(path: string, body: object) {
+    const response = await client.request(path, { method: "POST", body: JSON.stringify(body),
+      headers: { "content-type": "application/json", "idempotency-key": randomUUID() } }, config.CONFIG_AUTH_TOKEN);
+    assert.equal(response.status, 200, path);
+    return response.json();
+  }
+  await configure("/v1/config/credentials", { purpose: "provider", action: "add", id: "drill", value: {
+    protocol: "messages", base_url: `http://${loopback}:${config.HRAFN_SIM_READ_PORT}`, timeout_ms: 10000,
+    api_key, models: [{ model, max_tokens: 1024 }],
+  } });
+  const selection = { scope: { kind: "global" }, choice: { name: "drill", model } };
+  const preview = z.object({ preview_id: z.string(), expected_version: z.int() }).parse(
+    await configure("/v1/config/models/use/preview", selection));
+  await configure("/v1/config/models/use", { ...selection, ...preview, confirmed: true });
   const confirmed = new Map<string, Receipt>();
   {
     await using workers = await start_roles(["agent", "reconciler"], config);
@@ -208,7 +222,8 @@ export async function run_drill(args: readonly string[]) {
   });
   const mock_port = await listen(mock);
   const source = await create_role_config(join(scratch.path, "source.sqlite"), mock_port);
-  const confirmed = await record_drill_inputs(source);
+  const api_key = randomUUID();
+  const confirmed = await record_drill_inputs(source, api_key);
   assert.equal(model_requests, 1);
   const ids = join(bundle, "confirmed-ids.json");
   const backup = join(bundle, "backup.sqlite");
@@ -223,7 +238,7 @@ export async function run_drill(args: readonly string[]) {
   assert.equal(other_requests, 0);
   const bytes = readFileSync(backup);
   for (const config of [source, target]) {
-    for (const token of [config.API_AUTH_TOKEN, config.TOOL_RUNTIME_TOKEN, config.ANTHROPIC_API_KEY, config.HRAFN_SIM_READ_TOKEN]) {
+    for (const token of [config.API_AUTH_TOKEN, config.TOOL_RUNTIME_TOKEN, api_key, config.CONFIG_AUTH_TOKEN, config.HRAFN_SIM_READ_TOKEN]) {
       assert.ok(!bytes.includes(token));
     }
   }

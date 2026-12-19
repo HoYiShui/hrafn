@@ -26,7 +26,7 @@
 | TS-01 | 后端语言与运行时 | TypeScript + Node.js 24；全面异步 I/O | 开发版本由 mise 与 package.json 固定；生产接入兼容性待验 |
 | TS-02 | 项目与依赖管理 | mise 管理 Node.js 与 pnpm；package.json 与 pnpm-lock.yaml 管理依赖 | 已定 |
 | TS-03 | Agent harness | 自行实现范围有限的 harness，不引入通用 agent 框架 | 已定 |
-| TS-04 | 模型接入 | 首个模型供应商的官方 TypeScript 异步 SDK | 方式已定；供应商与模型待定 |
+| TS-04 | 模型接入 | Core 中的 Anthropic Messages Adapter，Node.js fetch 和 SDK 类型 | 直连或本机 Magpie |
 | TS-05 | 数据定义与校验 | TypeScript 纯协议类型；Zod 4.6.7 边界校验 | init 已定，仅启动参数 parser 已实现；业务 parser 待实现 |
 | TS-06 | 持久化 | SQLite；推荐 WAL + synchronous=FULL；异步访问不得阻塞事件循环 | 数据库已定；驱动待定 |
 | TS-07 | 工具接入 | harness 内类型化工具优先；需要跨客户端复用时再引入 MCP | 已定 |
@@ -85,7 +85,7 @@ harness 在后端保留对模型调用、工具请求、session 上下文和 tra
 
 ### 4.2 供应商 SDK
 
-首版先实现一个供应商的官方 TypeScript 异步 SDK 接入。具体供应商、模型、API 服务可用性、预算和延迟目标尚未确定；采用 Anthropic 的架构文章作为参考，不意味着必须采用其模型。
+Core 使用 Anthropic Messages 协议。Provider Registry 解析已绑定的模型和当次凭据，Adapter 用原生 `fetch` 提交一次请求，保留 SDK 的请求类型。模型、服务地址和调用参数由用户选择。
 
 兼容 API 是备选接入方式，工具调用、结构化输出、流式响应和错误行为需逐项验证，不能仅凭“兼容”标签承诺相同能力。
 
@@ -297,7 +297,7 @@ Docker Compose 保留为后续打包与迁移方案，首版不将容器平台�
 
 | 内容 | 当前结论 | 后续决策依据 |
 | --- | --- | --- |
-| 模型供应商、模型与具体 SDK | 接入方式已定，具体服务待定 | 实际账号、工具调用表现、预算与延迟 |
+| 模型供应商和模型 | 通过 Messages 接入，由用户选定 | 实际账号、工具调用表现、预算与延迟 |
 | 生产接入依赖与运行时兼容性 | 开发工具版本已固定；业务依赖随接入验证选定 | 两家交易所、模型及 Telegram 依赖兼容性 |
 | 指标库 | 暂缓 | 第一套真实交易系统的指标范围 |
 | 系统数据结构与实际计算工具 | 系统三项定义及版本保留，模型结合 context 理解与整理，运行时校验数据，init 已采用 Zod，业务 parser 待实现 | 首套真实系统和实际失败案例；只实现所需指标与工具，不引入语义状态机、约束等级或 DSL |

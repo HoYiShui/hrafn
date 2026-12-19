@@ -84,7 +84,7 @@ async function setup_for_tests(t: TestContext) {
   assert.equal(message.status, 201);
   const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await message.json());
   const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: app.db,
-    ANTHROPIC_API_KEY: randomUUID(), LLM_MODEL: model, ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}`, LLM_TIMEOUT_MS: "4000" });
+    TEST_MODEL_KEY: randomUUID(), TEST_MODEL: model, TEST_MODEL_URL: `http://127.0.0.1:${address.port}`, TEST_MODEL_TIMEOUT: "4000" });
   t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
   const get_request = async (index: number) => {
     await wait_for_for_tests(() => requests.length > index);

@@ -21,6 +21,7 @@ import { session_history_page } from "../../src/contracts/session-history.js";
 import { testnet_execution_operations } from "../../src/trading/hl-testnet-execution.js";
 import { get_testnet_execution_target } from "../../src/trading/hl-testnet-grant.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { create_testnet_credential_for_tests } from "./hyperliquid-testnet-credentials.js";
 
 const display = z.object({ approve: z.looseObject({}) });
 const publication = z.object(order_publication.shape);
@@ -41,7 +42,8 @@ test("official HTTP entry requires a separate Testnet grant and approves only th
   const grant: TestnetGrant = { grant_ref: randomUUID(), account_ref, account_address, signer_address,
     read_revision: 1, starts_at_ms: Date.now() - 1000, expires_at_ms: Date.now() + 60_000, market: "BTC",
     max_order_usdc: "100", max_total_usdc: "150", max_actions: 4, allow_cancel: true };
-  const env = { HRAFN_HL_TESTNET_GRANT: JSON.stringify(grant), HRAFN_HL_READ_REF: account_ref,
+  const credential = create_testnet_credential_for_tests(app.db, synthetic_key);
+  const env = { ...credential, HRAFN_HL_TESTNET_GRANT: JSON.stringify(grant), HRAFN_HL_READ_REF: account_ref,
     HYPERLIQUID_NETWORK: "TESTNET", HYPERLIQUID_ACCOUNT_ADDRESS: account_address };
   assert.equal(build_role_env("agent", env).HRAFN_HL_TESTNET_GRANT, undefined);
   assert.equal(build_role_env("reconciler", env).HRAFN_HL_TESTNET_GRANT, undefined);
@@ -63,7 +65,7 @@ test("official HTTP entry requires a separate Testnet grant and approves only th
   assert.equal((await post(path, { kind: "order", items: [intent] })).state, "refused");
   core.child.kill("SIGTERM");
   assert.equal((await core.finished).status, 0);
-  core = await app.start({ ...env, HRAFN_HL_TESTNET_EXECUTE: "true", HRAFN_HL_TESTNET_SIGNING_KEY: synthetic_key,
+  core = await app.start({ ...env, HRAFN_HL_TESTNET_EXECUTE: "true",
     HL_TESTNET_FIXTURE_URL: "http://127.0.0.1:1" }, entry);
   assert.equal((await post(path, { kind: "order", items: [{ ...intent, market: "ETH" }] })).state, "refused");
   assert.equal((await post(path, { kind: "order", items: [{ ...intent, method: { ...intent.method, price: "200000" } }] })).state, "refused");
@@ -108,7 +110,7 @@ test("official HTTP entry requires a separate Testnet grant and approves only th
   const management_token = randomUUID();
   const start = () => app.start({ ...env, CONFIG_AUTH_TOKEN: management_token, HL_C3_FIXTURE_CORE: "true",
     HL_TESTNET_FIXTURE_URL: `http://127.0.0.1:${address.port}`, HRAFN_HL_TESTNET_EXECUTE: "true",
-    HRAFN_HL_TESTNET_SIGNING_KEY: synthetic_key, HRAFN_HL_TESTNET_GRANT: JSON.stringify(active_grant) }, entry);
+    HRAFN_HL_TESTNET_GRANT: JSON.stringify(active_grant) }, entry);
   core = await start();
   const queued = publication.parse(await post(path, { kind: "order", items: [intent] }));
   assert.equal((await post(path, queued.approve)).state, "approved");
@@ -178,11 +180,8 @@ for (const [scenario, title] of tests) test(title, { timeout: 45_000 }, async t 
   const grant: TestnetGrant = { grant_ref: randomUUID(), account_ref, account_address, signer_address, read_revision: 1,
     starts_at_ms: Date.now() - 1000, expires_at_ms: Date.now() + (scenario === "expiry" ? 10_000 : 60_000),
     market: "BTC", max_order_usdc: "100", max_total_usdc: grouped ? "153" : "100", max_actions: 2, allow_cancel: true, allow_protection: grouped };
-  const key_env = { HRAFN_HL_TESTNET_EXECUTE: "true", HRAFN_HL_TESTNET_GRANT: JSON.stringify(grant),
-    HRAFN_HL_TESTNET_SIGNING_KEY: synthetic_key };
-  assert.equal(build_role_env("agent", key_env).HRAFN_HL_TESTNET_SIGNING_KEY, undefined);
-  assert.equal(build_role_env("reconciler", key_env).HRAFN_HL_TESTNET_SIGNING_KEY, undefined);
-  assert.equal(build_role_env("core", { ...key_env, HRAFN_HL_TESTNET_EXECUTE: "false" }).HRAFN_HL_TESTNET_SIGNING_KEY, undefined);
+  const credential = create_testnet_credential_for_tests(app.db, synthetic_key);
+  const key_env = { HRAFN_HL_TESTNET_EXECUTE: "true", HRAFN_HL_TESTNET_GRANT: JSON.stringify(grant) };
   const writes: string[] = [];
   let exchange_requests = 0;
   const reads: string[] = [];
@@ -369,7 +368,7 @@ for (const [scenario, title] of tests) test(title, { timeout: 45_000 }, async t 
   assert.ok(addr && typeof addr !== "string");
   const fixture = { HL_TESTNET_FIXTURE_URL: `http://127.0.0.1:${addr.port}` };
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
-  const env = { ...key_env, ...fixture, HRAFN_HL_READ_REF: account_ref, HYPERLIQUID_NETWORK: "TESTNET", HYPERLIQUID_ACCOUNT_ADDRESS: account_address,
+  const env = { ...credential, ...key_env, ...fixture, HRAFN_HL_READ_REF: account_ref, HYPERLIQUID_NETWORK: "TESTNET", HYPERLIQUID_ACCOUNT_ADDRESS: account_address,
     ...(mainnet && { ...tools, HRAFN_MARKET: "hyperliquid" }) };
   let core = await app.start({ ...env, ...(before_request && { HL_TESTNET_FIXTURE_PAUSE_BEFORE_REQUEST: "true" }) }, entry);
   const post = async (path: string, body: object, id = randomUUID()) => z.looseObject({}).parse(await (await app.api(path,
@@ -414,8 +413,8 @@ for (const [scenario, title] of tests) test(title, { timeout: 45_000 }, async t 
   let proposal: z.infer<typeof publication>;
   if (mainnet) {
     const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, ...key_env,
-      HRAFN_DB_PATH: app.db, ANTHROPIC_BASE_URL: `http://127.0.0.1:${addr.port}`, ANTHROPIC_API_KEY: model_token,
-      LLM_MODEL: model, LLM_TIMEOUT_MS: "12000" });
+      HRAFN_DB_PATH: app.db, TEST_MODEL_URL: `http://127.0.0.1:${addr.port}`, TEST_MODEL_KEY: model_token,
+      TEST_MODEL: model, TEST_MODEL_TIMEOUT: "12000" });
     t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
     const message_path = `/v1/messages?scope=session:${session_ref}`;
     async function send_input_for_tests(text: string) {

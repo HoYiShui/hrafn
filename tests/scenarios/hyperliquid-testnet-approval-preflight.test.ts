@@ -12,6 +12,8 @@ import { Finance } from "../../src/adapters/exchanges/wire.js";
 import { native_order_status, parse_exchange_observation } from "../../src/adapters/exchanges/hyperliquid/observations.js";
 import { testnet_freshness_ms, testnet_origin } from "../../src/adapters/exchanges/hyperliquid/testnet-info.js";
 import { reconcile_due_testnet_attempt } from "../../src/bootstrap/testnet-reconciliation.js";
+import { exchange_credential_purpose } from "../../src/config/exchange.js";
+import { open_private_json } from "../../src/config/private-json.js";
 import type { TestnetGrant } from "../../src/contracts/hl-testnet.js";
 import { order_intent, order_publication } from "../../src/contracts/order-proposals.js";
 import { connect_database } from "../../src/store/db-client.js";
@@ -21,6 +23,7 @@ import { testnet_reconciliation_operations } from "../../src/trading/hl-testnet-
 import { record_testnet_evidence, testnet_request, testnet_scope } from "../../src/trading/hl-testnet-records.js";
 import { present_order_proposal } from "../../src/trading/order-proposals.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { create_testnet_credential_for_tests } from "./hyperliquid-testnet-credentials.js";
 
 const account_address = `0x${"a".repeat(40)}`;
 const synthetic_key = `0x${createHash("sha256").update("offline Testnet approval preflight").digest("hex")}`;
@@ -297,8 +300,9 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
   });
   const address = server.address();
   assert.ok(address && typeof address !== "string");
-  const start = () => app.start({ HRAFN_HL_TESTNET_EXECUTE: "true", HRAFN_HL_TESTNET_GRANT: JSON.stringify(grant),
-    HRAFN_HL_TESTNET_SIGNING_KEY: synthetic_key, HL_TESTNET_FIXTURE_URL: `http://127.0.0.1:${address.port}`,
+  const credential = create_testnet_credential_for_tests(app.db, synthetic_key);
+  const start = () => app.start({ ...credential, HRAFN_HL_TESTNET_EXECUTE: "true", HRAFN_HL_TESTNET_GRANT: JSON.stringify(grant),
+    HL_TESTNET_FIXTURE_URL: `http://127.0.0.1:${address.port}`,
     HRAFN_HL_READ_REF: account_ref, HYPERLIQUID_NETWORK: "TESTNET", HYPERLIQUID_ACCOUNT_ADDRESS: account_address },
   "tests/scenarios/hyperliquid-testnet-process.ts");
   const core = await start();
@@ -362,6 +366,10 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
   const seal_time = (proposal: z.output<typeof order_publication>) => z.int().parse(db.prepare("SELECT sealed_at FROM proposal_views WHERE id=?")
     .get(proposal.approve.args.view_ref)?.sealed_at);
   return { account_ref, approve, cancel, cancel_intent, propose, post_order, revise, place, read_view, order, item, job, attempts, nonce, writes, did_delay, notices,
+    update_signing_key_for_tests(signing_key: string) {
+      open_private_json(credential.HRAFN_CONFIG_DIR, exchange_credential_purpose).update(signer_address,
+        { kind: "hyperliquid_testnet_signing", signing_key });
+    },
     read_account_for_tests: () => read_account({ kind: "replay", port: address.port },
       { exchange: "hyperliquid", address: account_address }, new AbortController().signal),
     reject_for_tests: (proposal: z.output<typeof order_publication>) =>
@@ -679,6 +687,24 @@ async function create_preflight_fixture_for_tests(t: TestContext, { initial_rema
       } finally { if (isolated.isTransaction) isolated.exec("ROLLBACK"); }
     } };
 }
+
+test("Testnet checks the current signing credential before registering the approved attempt", { timeout: 15_000 }, async t => {
+  const f = await create_preflight_fixture_for_tests(t, { place_first: false });
+  const different_key = `0x${createHash("sha256").update("different offline Testnet signer").digest("hex")}`;
+  f.update_signing_key_for_tests(different_key);
+  const proposal = await f.place();
+  const [item_ref] = proposal.approve.args.item_refs;
+  assert.ok(item_ref);
+  assert.equal((await f.approve(proposal)).state, "approved");
+  await wait_for_for_tests(() => f.did_delay(item_ref));
+  assert.equal(f.writes.length, 0);
+  assert.equal(f.attempts().length, 0);
+  assert.equal(f.nonce(), undefined);
+  f.update_signing_key_for_tests(synthetic_key);
+  await wait_for_for_tests(() => !!f.order());
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.attempts().length, 1);
+});
 
 test("Testnet settles an approved cancel when the open order becomes partially filled", { timeout: 15_000 }, async t => {
   const f = await create_preflight_fixture_for_tests(t);

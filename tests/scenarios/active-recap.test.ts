@@ -431,7 +431,7 @@ test("HTTP combines requested recaps in order and retains the original receipt",
 test("Telegram Topic replies use the current authorized user and replay the original receipt", async t => {
   const tg = await create_telegram_fixture_for_tests(t);
   const f = await create_core_fixture_for_tests(t);
-  const core = await f.start(tg.env);
+  const core = await f.start(tg.env_for_database(f.db));
   using audit = new DatabaseSync(f.db, { readOnly: true });
   function send(id: number, text: string, user = user_id, thread = topic_id) {
     tg.updates.push(telegram_message_for_tests(id, text, { thread, user }));
@@ -474,7 +474,7 @@ test("Telegram Topic replies use the current authorized user and replay the orig
   core.child.kill("SIGTERM");
   assert.equal((await core.finished).status, 0);
   const call_count = tg.calls.length;
-  await f.start({ ...tg.env, TELEGRAM_ALLOWED_USER_IDS: String(user_id) });
+  await f.start({ ...tg.env_for_database(f.db), TELEGRAM_ALLOWED_USER_IDS: String(user_id) });
   await wait_for_for_tests(() => tg.calls.slice(call_count).some(c => c.method === "getUpdates" && c.args.offset === 8));
   assert.deepEqual([prior.get("6"), prior.get("7")], original);
   assert.equal(tg.messages.size, 6);
@@ -491,7 +491,7 @@ test("Telegram Topic replies use the current authorized user and replay the orig
 test("Telegram delivers combined recaps up to its text limit and offers single lookups above it", async t => {
   const tg = await create_telegram_fixture_for_tests(t);
   const f = await create_core_fixture_for_tests(t);
-  await f.start(tg.env);
+  await f.start(tg.env_for_database(f.db));
   using audit = new DatabaseSync(f.db, { readOnly: true });
   let id = 0;
   async function send(text: string) {

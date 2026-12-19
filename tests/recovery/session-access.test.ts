@@ -352,7 +352,7 @@ test("Restarted core rejects a saved disposition and agent sends only fresh text
   const tg = await create_telegram_fixture_for_tests(t, 123);
   const fixture = await create_core_fixture_for_tests(t);
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
-  const first_core = await fixture.start({ ...tools, ...tg.env });
+  const first_core = await fixture.start({ ...tools, ...tg.env_for_database(fixture.db) });
   const app = setup_for_tests(t, fixture.db);
   const a = app.send(first, "original request");
   const b = app.send(second, private_text);
@@ -368,7 +368,7 @@ test("Restarted core rejects a saved disposition and agent sends only fresh text
   const request = app.register(claim, batch, 0, app.channels([first, second], core_instance));
   first_core.child.kill("SIGKILL");
   assert.equal((await first_core.finished).signal, "SIGKILL");
-  await fixture.start({ ...tools, ...tg.env, TELEGRAM_ALLOWED_USER_IDS: first });
+  await fixture.start({ ...tools, ...tg.env_for_database(fixture.db), TELEGRAM_ALLOWED_USER_IDS: first });
   const denied = await post("tools", request);
   assert.equal(denied.status, 403);
   await denied.body?.cancel();
@@ -388,7 +388,7 @@ test("Restarted core rejects a saved disposition and agent sends only fresh text
   const address = model.address();
   assert.ok(address && typeof address !== "string");
   const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: fixture.db,
-    ANTHROPIC_API_KEY: randomUUID(), LLM_MODEL: "synthetic", ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}` });
+    TEST_MODEL_KEY: randomUUID(), TEST_MODEL: "synthetic", TEST_MODEL_URL: `http://127.0.0.1:${address.port}` });
   try {
     await wait_for_for_tests(() => [...tg.messages.values()].some(message => message.text === "fresh answer"), 8000);
     assert.equal(app.result(a)?.state, "failed");
@@ -1502,7 +1502,7 @@ for (const [channel, mode] of [
     const unexpected_exchange_call = async () => assert.fail("Recovery and confirmation must stay offline");
     const simulate = mode === "simulation";
     const simulation = simulate ? { fault: "normal" as const, sender: { get_account: unexpected_exchange_call, submit_order: unexpected_exchange_call } } : undefined;
-    const testnet = mode === "no grant" || simulate ? undefined : { grants: [grant], send: unexpected_exchange_call, notify_telegram: false };
+    const testnet = mode === "no grant" || simulate ? undefined : { grants: [grant], get_send: () => unexpected_exchange_call, notify_telegram: false };
     const db = await open_database(app.path);
     try {
       await using core = new AsyncDisposableStack();

@@ -79,7 +79,7 @@ test("one Topic retains both as-of views, reopens A9 without a client and accept
   const input = z.uuid().parse(db.prepare("SELECT id FROM inbox_events WHERE kind='watch'").get()?.id);
   core.child.kill("SIGKILL");
   await core.finished;
-  await f.start(tg.env);
+  await f.start(tg.env_for_database(f.db));
   message(3, `/discuss ${input} Binance 现货整数位与大单来自用户补充，发生和发布时间未知，不能证明市场动机。`);
   await wait_for_for_tests(() => db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(input)?.semantic_status === "processed");
   const discussion = await post({ kind: "discuss", text: "三币考虑减半，仅讨论", branches: [

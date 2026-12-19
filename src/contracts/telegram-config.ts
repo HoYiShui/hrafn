@@ -47,8 +47,6 @@ export const telegram_config_status = z.strictObject({ ...resource, kind: z.lite
 export const telegram_config_receipt = z.strictObject({ ...resource, kind: z.literal("telegram_confirmation"),
   request_id, desired_version: telegram_version, state: z.enum(["pending", "applied"]),
 });
-export const telegram_credential_receipt = z.strictObject({ kind: z.literal("telegram_credential"),
-  credential_ref: telegram_credential_ref });
 
 export function is_telegram_management_path(pathname: string): boolean {
   return pathname === telegram_config_path || pathname.startsWith(`${telegram_config_path}/`);

@@ -25,7 +25,7 @@ async function create_market_session_for_tests(t: TestContext, options: { entry?
   const { send_access, read_access } = await simulator.start();
   const app = await create_core_fixture_for_tests(t);
   const send = { HRAFN_SIM_SEND_PORT: String(send_access.port), HRAFN_SIM_SEND_TOKEN: send_access.token };
-  const core = await app.start({ ...send, ...options.telegram?.env, ...options.core_env }, options.entry);
+  const core = await app.start({ ...send, ...options.telegram?.env_for_database(app.db), ...options.core_env }, options.entry);
   const db = new DatabaseSync(app.db, { readOnly: true, timeout: 1500 });
   t.after(() => db.close());
   const reader = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=reconciler"], {
@@ -251,7 +251,7 @@ test("an ordinary reply about a closed Episode stops exposing fills after accoun
   assert.ok(address && typeof address !== "string");
   t.after(() => { model.close(); model.closeAllConnections(); });
   const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: f.app.db,
-    LLM_MODEL: "synthetic-fills", ANTHROPIC_API_KEY: randomUUID(), ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}` });
+    TEST_MODEL: "synthetic-fills", TEST_MODEL_KEY: randomUUID(), TEST_MODEL_URL: `http://127.0.0.1:${address.port}` });
   t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
 
   const scope = `?scope=session:${f.session_ref}`;

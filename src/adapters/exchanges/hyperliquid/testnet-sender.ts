@@ -1,4 +1,5 @@
 import { computeAddress, getBytes, keccak256, SigningKey, TypedDataEncoder } from "ethers";
+import { get_exchange_credential } from "../../../config/exchange.js";
 import { stringify } from "lossless-json";
 import { parse_native_json } from "./native.js";
 import { createHash } from "node:crypto";
@@ -43,5 +44,13 @@ export function create_testnet_sender(secret: string, signer_address: string) {
     } catch {
       return parse_submission_receipt({ prepared, origin, reply: { kind: "connection_lost" } });
     }
+  };
+}
+export function create_testnet_sender_from_config(directory: string, signer_address: string) {
+  return () => {
+    const credential = get_exchange_credential(directory, signer_address);
+    if (credential?.kind !== "hyperliquid_testnet_signing") return undefined;
+    try { return create_testnet_sender(credential.signing_key, signer_address); }
+    catch { return undefined; }
   };
 }

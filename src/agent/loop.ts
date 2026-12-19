@@ -30,7 +30,7 @@ const tool = z.strictObject({ tool_use_id: identifier, tool_name: identifier, ar
 const pending_input = z.object({ id: identifier, kind: identifier, run_id: identifier.nullable() });
 const tool_status = z.enum(["unregistered", "running", "response_lost", "succeeded", "failed"]);
 const mapping = tool.extend({ tool_call_ref, host_call_id: identifier });
-const reply = z.strictObject({ response_json: z.string(), tools: z.array(tool) })
+export const model_reply = z.strictObject({ response_json: z.string(), tools: z.array(tool) })
   .refine(({ tools }) => new Set(tools.map(call => call.tool_use_id)).size === tools.length);
 const model_plan = z.union([model.refine(value => value.provider !== "anthropic"),
   z.strictObject({ provider: z.literal("anthropic"), model: identifier, access: z.union([general_access, session_access]),
@@ -47,7 +47,7 @@ type ModelRow = z.infer<typeof model_row>;
 type RunInput = GeneralInputCheckpoint | SessionInputCheckpoint;
 type BoundStep = ModelInputBinding & { step_ref: StepRef; input: RunInput };
 export type ModelStep = BoundStep & { kind: "model" | "resume_model"; model: z.infer<typeof model> };
-export type ModelReply = z.infer<typeof reply>;
+export type ModelReply = z.infer<typeof model_reply>;
 export type ToolBatch = BoundStep & {
   kind: "tools";
   tools: (z.infer<typeof mapping> & { status: z.infer<typeof tool_status> })[];
@@ -159,7 +159,7 @@ function fail_run(db: DatabaseSync, claim: RunClaim, reason: "step_limit" | "mod
   if (job.changes !== 1 || run.changes !== 1) throw new Error("Run and driver must fail together");
 }
 
-const model_failure = z.enum(["failed", "response_lost", "max_tokens", "not_dispatched", "unavailable"]);
+export const model_failure = z.enum(["failed", "response_lost", "max_tokens", "not_dispatched", "unavailable"]);
 
 function record_model_failure(db: DatabaseSync, claim: RunClaim, row: ModelRow, reason: z.infer<typeof model_failure>, now: number) {
   const status = reason === "response_lost" ? "response_lost" : "failed";
@@ -374,6 +374,15 @@ function record_step_completion(db: DatabaseSync, { claim, model_call_ref: call,
   return "completed";
 }
 
+export function get_pending_model_call(db: DatabaseSync, claim: RunClaim, call: string) {
+  verify_run_claim(db, claim);
+  const row = get_latest_model(db, claim.run_ref);
+  if (!row || row.model_call_ref !== call || row.provider !== "anthropic" ||
+      row.status !== "running" || row.step_status !== "running") throw new Error("Unbound model request");
+  const { input } = get_binding(claim, row);
+  return { input, model: row.model, request_json: row.request_json };
+}
+
 export function get_pending_tool_batch(db: DatabaseSync, claim: RunClaim) {
   const row = get_latest_model(db, claim.run_ref);
   if (row?.provider !== "anthropic" || row.status !== "succeeded" || row.step_status !== "running") {
@@ -392,10 +401,12 @@ export const step_operations = {
       const row = get_latest_model(db, claim.run_ref);
       if (row?.model_call_ref !== call || row.status !== "running") throw new Error("Model request is not open");
       record_model_failure(db, claim, row, status, now);
-      return !fail_model_step_if_terminal(db, claim, row.step_ref, status);
+      if (status === "not_dispatched") return true;
+      fail_run(db, claim, status === "unavailable" || status === "response_lost" ? "model_unavailable" : "model_failure", row.step_ref);
+      return false;
     }),
   prepare_run_step: define_operation("write", request, prepare_run_step),
-  record_model_reply: define_operation("write", binding.extend({ reply }),
+  record_model_reply: define_operation("write", binding.extend({ reply: model_reply }),
     (db, args) => record_model_reply(db, args.claim, args.model_call_ref, args.reply)),
   record_step_completion: define_operation("write", completion, record_step_completion),
 };

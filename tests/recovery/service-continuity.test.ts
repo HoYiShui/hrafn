@@ -22,14 +22,9 @@ test("the loopback model pauses once, health stays fresh across client reconnect
     for await (const chunk of req) chunks.push(chunk);
     requests.push(Buffer.concat(chunks).toString());
     if (req.method !== "POST" || req.url !== "/v1/messages") return void res.writeHead(404).end();
-    if (requests.length === 1) return res.destroy();
     res.setHeader("content-type", "application/json");
     if (offline) {
       res.writeHead(503).end(JSON.stringify({ type: "error", error: { type: "overloaded_error", message: "synthetic outage" } }));
-      return;
-    }
-    if (requests.length === 4) {
-      res.writeHead(429).end(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "synthetic rate limit" } }));
       return;
     }
     res.end(JSON.stringify({ id: "synthetic-reply", type: "message", role: "assistant", model: model_name,
@@ -48,10 +43,10 @@ test("the loopback model pauses once, health stays fresh across client reconnect
   const tg = await create_telegram_fixture_for_tests(t);
   const f = await create_core_fixture_for_tests(t);
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
-  await f.start({ ...subprocess_env, ...tg.env, ...tools });
+  await f.start({ ...subprocess_env, ...tg.env_for_database(f.db), ...tools });
   const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], {
-    ...subprocess_env, ...tools, HRAFN_DB_PATH: f.db, LLM_MODEL: model_name, LLM_TIMEOUT_MS: "2000",
-    ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}`, ANTHROPIC_API_KEY: randomUUID(),
+    ...subprocess_env, ...tools, HRAFN_DB_PATH: f.db, TEST_MODEL: model_name, TEST_MODEL_TIMEOUT: "2000",
+    TEST_MODEL_URL: `http://127.0.0.1:${address.port}`, TEST_MODEL_KEY: randomUUID(),
   });
   t.after(async () => {
     if (agent.child.exitCode !== null || agent.child.signalCode !== null) return;
@@ -81,8 +76,7 @@ test("the loopback model pauses once, health stays fresh across client reconnect
     JOIN agent_runs r ON r.id=e.run_id WHERE e.source_event_id=? AND e.source LIKE 'telegram:%'`);
   await wait_for_for_tests(() => input.get("1")?.status === "failed");
   assert.equal(input.get("1")?.semantic_status, "pending");
-  assert.equal(requests.length, 3);
-  assert.deepEqual(requests, [requests[0], requests[0], requests[0]]);
+  assert.equal(requests.length, 1);
 
   const reconnected = await read_health_for_tests();
   assert.ok(reconnected.telegram.last_poll_at > before.telegram.last_poll_at);
@@ -103,9 +97,8 @@ test("the loopback model pauses once, health stays fresh across client reconnect
   tg.updates.push(telegram_message_for_tests(2, "重新检查合成观察"));
   await wait_for_for_tests(() => input.get("2")?.status === "succeeded" && sent.get()?.n === 2, 8000);
   assert.notEqual(input.get("2")?.run_ref, input.get("1")?.run_ref);
-  assert.equal(requests.length, 5);
-  assert.equal(requests[3], requests[4]);
-  assert.match(requests[4] ?? "", /重新检查合成观察/u);
+  assert.equal(requests.length, 2);
+  assert.match(requests[1] ?? "", /重新检查合成观察/u);
   assert.deepEqual(await read_result_for_tests(1), paused);
   const recovered = await read_result_for_tests(2);
   assert.equal(recovered.state, "reply");

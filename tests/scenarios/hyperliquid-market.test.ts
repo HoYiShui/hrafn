@@ -200,12 +200,12 @@ for (const setting of ["hyperliquid", "hyperliquid-testnet", undefined] as const
       assert.deepEqual(errors, []);
     });
     const runtime = { TOOL_RUNTIME_PORT: tool_port, TOOL_RUNTIME_TOKEN: tool_token };
-    await fixture.start({ ...tg.env, ...runtime, HL_MARKET_FIXTURE_PORT: String(address.port),
+    await fixture.start({ ...tg.env_for_database(fixture.db), ...runtime, HL_MARKET_FIXTURE_PORT: String(address.port),
       ...(setting !== undefined && { HRAFN_MARKET: setting }), HRAFN_HL_READ_REF: randomUUID(), HYPERLIQUID_NETWORK: "TESTNET",
       HYPERLIQUID_ACCOUNT_ADDRESS: `0x${"ab".repeat(20)}` },
       "tests/scenarios/hl-market-core.ts");
     const started = run_entry_for_tests("src/bootstrap/role-process.ts", ["--roles=agent"], { ...runtime, HRAFN_DB_PATH: fixture.db,
-      LLM_MODEL: model, ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}`, ANTHROPIC_API_KEY: model_token, LLM_TIMEOUT_MS: "2000" });
+      TEST_MODEL: model, TEST_MODEL_URL: `http://127.0.0.1:${address.port}`, TEST_MODEL_KEY: model_token, TEST_MODEL_TIMEOUT: "2000" });
     agent = started;
     await wait_for_for_tests(() => started.stdout.includes("agent_ready") || started.child.exitCode !== null);
     if (started.child.exitCode !== null) assert.fail((await started.finished).stderr);

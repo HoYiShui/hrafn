@@ -1,3 +1,6 @@
+import { tmpdir } from "node:os";
+import { realpathSync } from "node:fs";
+import { seed_model_for_tests } from "./model-fixture.js";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -21,8 +24,14 @@ export async function reserve_port_for_tests(): Promise<number> {
 }
 
 export function run_entry_for_tests(entry: string, args: string[], env: NodeJS.ProcessEnv, input = "") {
+  const child_env = { ...env };
+  if (env.HRAFN_DB_PATH && args.some(arg => arg.startsWith("--roles="))) {
+    child_env.HRAFN_CONFIG_DIR ??= env.HRAFN_DB_PATH + ".config";
+    if (env.TEST_MODEL && args.some(arg => arg.includes("agent"))) seed_model_for_tests(env.HRAFN_DB_PATH, env);
+    for (const key of Object.keys(child_env)) if (key.startsWith("TEST_MODEL")) delete child_env[key];
+  }
   const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", "--import", "tsx", entry, ...args], {
-    cwd: root, env: { ...env, NODE_V8_COVERAGE: undefined }, stdio: ["pipe", "pipe", "pipe"],
+    cwd: root, env: { ...child_env, NODE_V8_COVERAGE: undefined }, stdio: ["pipe", "pipe", "pipe"],
   });
   let stdout = "";
   let stderr = "";
@@ -40,7 +49,7 @@ export function run_entry_for_tests(entry: string, args: string[], env: NodeJS.P
 }
 
 export async function create_core_fixture_for_tests(t: TestContext) {
-  const dir = mkdtempSync(join(import.meta.dirname, ".core-"));
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), "hrafn-core-"));
   const token = randomUUID();
   const db = join(dir, "isolated.sqlite");
   const port = await reserve_port_for_tests();

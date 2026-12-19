@@ -148,7 +148,7 @@ test("manual attribution of a reconciled order preserves its original submission
   assert.equal(response.status, 201);
   const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await response.json());
   const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: app.db,
-    LLM_MODEL: "synthetic-attribution", ANTHROPIC_API_KEY: randomUUID(), ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}` });
+    TEST_MODEL: "synthetic-attribution", TEST_MODEL_KEY: randomUUID(), TEST_MODEL_URL: `http://127.0.0.1:${address.port}` });
   t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
   const get_receipt = () => db.prepare(`SELECT status,result_json,error_json FROM tool_calls
     WHERE tool_name='record_fact_attribution' AND input_id=?`).get(event_ref);

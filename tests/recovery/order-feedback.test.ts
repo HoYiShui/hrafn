@@ -44,7 +44,7 @@ async function create_feedback_fixture_for_tests(t: TestContext) {
     await closed;
     assert.deepEqual(errors, []);
   });
-  await app.start({ ...tg.env, ...tools });
+  await app.start({ ...tg.env_for_database(app.db), ...tools });
   const db = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
   t.after(() => {
     assert.equal(db.prepare("SELECT count(*) count FROM orders").get()?.count, 0);
@@ -82,8 +82,8 @@ async function create_feedback_fixture_for_tests(t: TestContext) {
 
   async function start_agent() {
     const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: app.db,
-      ANTHROPIC_BASE_URL: model_url, ANTHROPIC_API_KEY: randomUUID(),
-      LLM_MODEL: model, LLM_TIMEOUT_MS: "12000" });
+      TEST_MODEL_URL: model_url, TEST_MODEL_KEY: randomUUID(),
+      TEST_MODEL: model, TEST_MODEL_TIMEOUT: "12000" });
     t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
     await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
   }

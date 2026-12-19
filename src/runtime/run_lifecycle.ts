@@ -5,7 +5,7 @@ import { parse_claim_generation, parse_timestamp_ms } from "../contracts/parsers
 import type {
   CheckpointRef, ClaimGeneration, ConversationScopeRef, ModelCallRef, RunRef, SessionRef, TimestampMs,
 } from "../contracts/protocols.js";
-import { run_model_binding, startup_model_binding } from "../contracts/model-config.js";
+import { run_model_binding } from "../contracts/model-config.js";
 import { define_operation } from "../store/db-operation.js";
 import { bind_run_model, get_effective_model_config } from "../store/model-config.js";
 import { bind_model_parameters, get_effective_session_model } from "../store/session-model-config.js";
@@ -176,20 +176,18 @@ export const run_operations = {
       .map(row => scope_ref.parse(row.scope_id));
   }),
   claim_scope_work: define_operation("write", lease.extend({ scope_ref: identifier }), claim_scope_work),
-  claim_model_scope_work: define_operation("write", lease.extend({ scope_ref: identifier, startup: startup_model_binding }),
-    (db, { startup: startup_config, ...request }) => {
+  claim_model_scope_work: define_operation("write", lease.extend({ scope_ref: identifier }),
+    (db, request) => {
       const config = get_effective_model_config(db);
       const scope = db.prepare("SELECT session_id FROM conversation_scopes WHERE id=?").get(request.scope_ref);
       const preference_scope = typeof scope?.session_id === "string"
         ? { kind: "session" as const, session_ref: scope.session_id } : { kind: "global" as const };
       const session = preference_scope.kind === "session" && config.kind !== "disabled"
         ? get_effective_session_model(db, preference_scope) : null;
-      const startup = config.kind === "startup" && config.selection
-        ? { kind: "reference" as const, selection: config.selection } : startup_config;
       const existing = db.prepare(`SELECT r.id,r.started_at,b.binding_json FROM agent_runs r
         LEFT JOIN run_model_bindings b ON b.run_id=r.id WHERE r.scope_id=? AND r.status IN ('queued','running')`)
         .get(request.scope_ref);
-      if (!session?.selection && config.kind === "startup" && startup.kind === "unavailable") {
+      if (!session?.selection && config.kind === "startup") {
         if (typeof existing?.binding_json !== "string") return null;
         const binding = run_model_binding.safeParse(JSON.parse(existing.binding_json));
         if (!binding.success || (binding.data.kind !== "reference" && binding.data.kind !== "managed")) return null;
@@ -205,7 +203,7 @@ export const run_operations = {
           return bind_model_parameters(db, preference_scope, { kind: "managed", version: session.version,
             scope: preference_scope, selection: session.selection });
         }
-        return bind_model_parameters(db, preference_scope, config.kind === "managed" ? config : startup);
+        return bind_model_parameters(db, preference_scope, config.kind === "managed" ? config : { kind: "unavailable" });
       });
       return { claim, binding };
     }),

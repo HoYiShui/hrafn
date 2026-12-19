@@ -25,7 +25,7 @@ async function create_topic_watch_fixture_for_tests(t: TestContext, setting: "hy
   const env = await create_core_fixture_for_tests(t);
   const llm = await start_model_for_tests(t);
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
-  const config = parse_role_config("core", { ...tools, ...tg.env, HRAFN_DB_PATH: env.db,
+  const config = parse_role_config("core", { ...tools, ...tg.env_for_database(env.db), HRAFN_DB_PATH: env.db,
     API_PORT: String(env.port), API_AUTH_TOKEN: env.token, ...(setting && { HRAFN_MARKET: setting }) });
   assert.equal(config.kind, "ok");
   assert.equal(config.value.kind, "core");
@@ -156,7 +156,7 @@ async function run_watch_dialogue_for_tests(t: TestContext, setting: "hyperliqui
   assert.equal(JSON.parse(z.string().parse(opened?.principal_json)).id, String(user_id + 1));
   assert.equal(JSON.parse(z.string().parse(opened?.clarification_json)).question.content, question);
 
-  const restarted = parse_role_config("core", { ...tools, ...tg.env, HRAFN_DB_PATH: env.db, HRAFN_MARKET: "hyperliquid",
+  const restarted = parse_role_config("core", { ...tools, ...tg.env_for_database(env.db), HRAFN_DB_PATH: env.db, HRAFN_MARKET: "hyperliquid",
     API_PORT: String(env.port), API_AUTH_TOKEN: env.token, TELEGRAM_ALLOWED_USER_IDS: String(user_id) });
   assert.equal(restarted.kind, "ok");
   assert.equal(restarted.value.kind, "core");
@@ -220,7 +220,8 @@ async function create_http_watch_fixture_for_tests(t: TestContext, account_ref?:
   const f = await create_core_fixture_for_tests(t);
   const llm = await start_model_for_tests(t);
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
-  const config = parse_role_config("core", { ...tools, HRAFN_DB_PATH: f.db, HRAFN_MARKET: "hyperliquid",
+  const config = parse_role_config("core", { ...tools, HRAFN_DB_PATH: f.db, HRAFN_CONFIG_DIR: f.db + ".config",
+    HRAFN_MARKET: "hyperliquid",
     ...(account_ref && { HRAFN_HL_READ_REF: account_ref, HYPERLIQUID_ACCOUNT_ADDRESS: `0x${"ab".repeat(20)}` }),
     API_PORT: String(f.port), API_AUTH_TOKEN: f.token });
   assert.equal(config.kind, "ok");

@@ -19,7 +19,7 @@
 
 ### 1.2 表数是软目标，关系不能假装成正文
 
-持久化目录包含 44 张表。`market_watch_state` 保存行情 Watch 的内部采样状态。配置管理使用 `preferences` 保存作用域显式值及版本，`preference_requests` 保存写入去重回执，`preference_changes` 保存实际提交的偏好变更。`model_config_changes` 保留旧角色读取的已采用首版和停用标记，`model_config_updates` 保存全局确认与采用结果，`session_model_config_changes` 保存 Session 选择的确认、清除和采用结果，`run_model_bindings` 保存 Run 的固定配置及调用参数。已登记引用和非敏感连接元数据进入 SQLite，密钥留在 Agent 凭据库。新增 conversation_scopes 与专用 health_settings，分别承载 General 运行归属和持久健康选择。没有为达到 24 张而合并 `proposal_view_items`、`proposal_decisions`、`proposal_decision_items` 和 `context_links`。它们分别保护展示成员、独立确认事实、具体选择范围与可查询来源依赖。JSON 触发器也可校验选择集合，但要同时证明类型、成员、重复、修改与删除的行为；保留关系表及复合外键更直接。
+持久化目录包含 45 张表。`market_watch_state` 保存行情 Watch 的内部采样状态。配置管理使用 `preferences` 保存作用域显式值及版本，`preference_requests` 保存写入去重回执，`preference_changes` 保存实际提交的偏好变更。`model_config_changes` 保留历史记录，Core 同步提交 `model_config_updates` 中的全局选择和 `session_model_config_changes` 中的 Session 覆盖或清除，`run_model_bindings` 保存 Run 的固定配置及调用参数。已登记引用和非敏感连接元数据进入 SQLite，密钥留在 Core 私有 JSON 文件。新增 conversation_scopes 与专用 health_settings，分别承载 General 运行归属和持久健康选择。没有为达到 24 张而合并 `proposal_view_items`、`proposal_decisions`、`proposal_decision_items` 和 `context_links`。它们分别保护展示成员、独立确认事实、具体选择范围与可查询来源依赖。JSON 触发器也可校验选择集合，但要同时证明类型、成员、重复、修改与删除的行为；保留关系表及复合外键更直接。
 
 比较过两种完整候选：紧凑候选合并步骤、checkpoint、模型调用，并合并提案与展示；关系优先候选另拆授权、版本适用、归属、投递尝试和工具效果。前者丢掉本轮明确希望保留的运行边界，后者超过首版必要规模。本稿保留运行骨架，采用紧凑候选的低频内容合并和工具结果自引用，保留关系候选的展示成员及确认事实。独立复核推荐增加确认选择关系表，已采纳；还据此补明稳定提交子步骤键、禁止工具结果别名链，以及成交可以独立于原订单归入后续轮次。
 
@@ -149,16 +149,17 @@ Outbox 的 response_lost 表示未知送达，清除领取但不当作完成，�
 | agent_steps | Run 或后台 Job 内步骤序号唯一 | R | RW | — |
 | checkpoints | owner 内序号唯一，只追加；与步骤 owner 一致 | R | W/R | — |
 | model_calls | 实际模型请求、响应、用量与耗时 | R | RW | — |
-| model_config_changes | 供旧角色读取的已采用首版和终止派发的停用标记 | RW（停用兼容） | RW（采用首版） | — |
-| model_config_updates | 全局 Messages 模型期望版本、去重回执、非敏感连接元数据和采用结果 | RW（确认和停用） | RW（最新候选结果） | — |
-| session_model_config_changes | Session 的 Messages 模型覆盖、清除、去重回执和采用结果 | RW（确认和清除） | RW（最新候选结果） | — |
+| model_config_changes | 历史首版和停用标记 | R | R | — |
+| model_config_updates | 全局 Messages 模型选择、去重回执和非敏感连接元数据 | RW | R | — |
+| session_model_config_changes | Session 的 Messages 模型覆盖、清除和去重回执 | RW | R | — |
 | telegram_config_changes | 实例的 Bot 配置版本、白名单、Topic 路由变更与采用结果。凭据只保存引用 | RW（确认与采用） | — | — |
-| run_model_bindings | Run 首次认领时固定的模型配置和凭据引用 | — | RW | — |
+| run_model_bindings | Run 首次认领时固定的模型配置和凭据引用 | R | RW | — |
 | exchange_connections | 交易所、网络与主钱包唯一，保存期望版本与实际采用版本 | RW | R（归属权限核验） | — |
 | exchange_connection_accounts | 账户的连接、主/子角色、别名和已核实成员状态 | RW | R（归属权限核验） | — |
 | exchange_connection_changes | 连接确认、幂等请求和采用结果 | RW | — | — |
-| model_providers | 命名 Messages 目录、目标地址和凭据引用，停用后保留身份 | RW（停用） | RW（登记） | — |
-| model_provider_requests | 登记、停用和合成探测的去重回执 | RW（停用） | RW（登记和探测） | — |
+| model_providers | 升级前的 Provider 目录，仅保留历史 | — | — | — |
+| model_provider_requests | 旧版 Provider 变更与测试回执 | R | — | — |
+| provider_test_requests | 用户主动测试 Provider 的去重回执 | RW | — | — |
 | tool_calls | 稳定调用 ID 与可空业务幂等键；跨调用复用同一结果 | RW | R | — |
 | run_events | 每 Run 递增 sequence 唯一；只写粗粒度执行事件 | R | W/R | — |
 | outbox_messages | 业务消息身份唯一；自身投递领取、重试和未知回执 | RW | R | W（固定事实通知） |

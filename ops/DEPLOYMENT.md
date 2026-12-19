@@ -11,10 +11,10 @@
 | 角色 | 样例和启用条件 |
 | --- | --- |
 | core | [core.env.example](systemd/core.env.example)。用 `API_AUTH_TOKEN` 启用 `127.0.0.1:8000` 的应用认证 API。与 agent 使用同一 `TOOL_RUNTIME_PORT` 和 `TOOL_RUNTIME_TOKEN`，工具通道端口和令牌分别与 API 区分。只运行 core 时可同时省略工具通道两项。默认不配置模拟发送、Telegram、交易所读取或行情。 |
-| agent | [agent.env.example](systemd/agent.env.example)。先在回环启动模型回放，再配置 `ANTHROPIC_BASE_URL`、合成 `ANTHROPIC_API_KEY` 与 `LLM_MODEL`。启动 agent 前核实 core 的工具通道已配置。agent 环境只包含库、工具及模型配置。 |
-| reconciler | [reconciler.env.example](systemd/reconciler.env.example)。仅在演练有模拟订单待核对时启动。保留原模拟器账本，使用会话发放的 `HRAFN_SIM_READ_PORT` 与 `HRAFN_SIM_READ_TOKEN`。它能在 core 停止时查询并回填，无发送权限。当前入口只组装模拟核对器。 |
+| agent | [agent.env.example](systemd/agent.env.example)。只配置库和工具通道。确保 Core 已启用工具通道和独立管理令牌 `CONFIG_AUTH_TOKEN`，用[管理 CLI](../src/cli/README.md#manage-business-credentials)在 Core 的 `HRAFN_CONFIG_DIR` 登记回环模型并选模。 |
+| reconciler | [reconciler.env.example](systemd/reconciler.env.example)。仅在演练有模拟订单待核对时启动。保留原模拟器账本，使用会话发放的 `HRAFN_SIM_READ_PORT` 与 `HRAFN_SIM_READ_TOKEN`。它能在 core 停止时查询并回填，无发送权限。此离线演练只使用模拟核对器。 |
 
-需要制造模拟未知结果时，单独在 core 环境加入夹具给出的 `HRAFN_SIM_SEND_PORT` 和 `HRAFN_SIM_SEND_TOKEN`，可指定 `HRAFN_SIM_FAULT=drop_reply`。核对时取同一模拟器账本的读取授权。只在 Telegram 回放演练中向 core 配置 `TELEGRAM_BOT_TOKEN`、`TELEGRAM_ALLOWED_CHAT_IDS`、`TELEGRAM_ALLOWED_USER_IDS` 和回环 `TELEGRAM_API_BASE_URL`。保留显式的回环 `TELEGRAM_API_BASE_URL` 和 `ANTHROPIC_BASE_URL`。启用依赖时省略其地址会使用默认外部服务。配置白名单内的 `TELEGRAM_HEALTH_CHAT_ID` 及可选 `TELEGRAM_HEALTH_TOPIC_ID` 可初始化置顶。持久化选择优先于重启时的初始配置。两个回放入口见 [模拟执行](../docs/SIMULATED_EXECUTION.md) 和 [Telegram 接入约束](../src/adapters/telegram/README.md)。
+需要制造模拟未知结果时，单独在 core 环境加入夹具给出的 `HRAFN_SIM_SEND_PORT` 和 `HRAFN_SIM_SEND_TOKEN`，可指定 `HRAFN_SIM_FAULT=drop_reply`。核对时取同一模拟器账本的读取授权。只在 Telegram 回放演练中登记合成 Bot 并配置测试白名单。显式填写回环 `api_base` 和模型 `base_url`。升级前请阅读[旧配置迁移](../src/bootstrap/README.md#从旧配置迁移)。恢复时要单独恢复私有配置目录及引用，数据库备份不含业务密钥。配置白名单内的 `TELEGRAM_HEALTH_CHAT_ID` 及可选 `TELEGRAM_HEALTH_TOPIC_ID` 可初始化置顶。持久化选择优先于重启时的初始配置。两个回放入口见 [模拟执行](../docs/SIMULATED_EXECUTION.md) 和 [Telegram 接入约束](../src/adapters/telegram/README.md)。
 
 三个 unit 都按需启动，互不拉起，也不自动重启。core 异常退出后先走接管流程。回环网络限制依赖目标 systemd 与内核的 cgroup BPF 支持。目标演练须独立验证出站隔离。API 和 ToolRuntime 固定绑定回环。异机操作者继续使用目标主机上的本机 CLI 和应用认证。网络连通或转发本身不提供应用授权。
 

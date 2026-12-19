@@ -21,7 +21,7 @@
 
 | 范围 | 本机操作与合成结果 | 回归入口 |
 | --- | --- | --- |
-| C1 | 两个 Session 分别继承和覆盖。清除后继承最新默认值。预选连接保留原绑定与批准。启动目标变化时拒绝旧确认，无法核实目标时保留覆盖。 | [偏好](../tests/scenarios/preferences.test.ts)、[模型导入与清除](../tests/scenarios/model-config-import.test.ts) |
+| C1 | 两个 Session 分别继承和覆盖。清除后继承最新默认值。预选连接保留原绑定与批准。启动目标变化时拒绝旧确认，无法核实目标时保留覆盖。 | [偏好](../tests/scenarios/preferences.test.ts)、[当前选模与清除](../tests/scenarios/model-provider.test.ts) |
 | C2 | 两个主钱包的同名子账户保持独立。重命名保留身份和绑定。停用、撤权和恢复后检查当前事实与历史引用。旧库备份保留原目录，启动升级保留连接回执。 | [多连接](../tests/scenarios/exchange-connections.test.ts)、[备份恢复](../tests/recovery/backup.test.ts) |
 | 17B | 未核实减仓前的成交页时不登记 Attempt。保护腿快照与逐笔成交不符时显示未知，确认拒绝后该腿为零。中间出现挂单会使前一次清场读回失效。 | [预检与保护量](../tests/scenarios/hyperliquid-testnet-approval-preflight.test.ts) |
 | C3 | 双子账户共用签名者时，合成传输捕获 4 次预期发送。串户、缺权限证据、撤权和重启重放均未多发。核对实际账户、签名和请求目标。 | [子账户](../tests/scenarios/hyperliquid-testnet-subaccounts.test.ts)、[授权限制](HL_TESTNET.md#c3-子账户目标) |

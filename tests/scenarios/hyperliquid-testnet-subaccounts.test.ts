@@ -18,6 +18,7 @@ import { session_confirmation } from "../../src/contracts/session.js";
 import { session_history_page } from "../../src/contracts/session-history.js";
 import { testnet_request, testnet_scope } from "../../src/trading/hl-testnet-records.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { create_testnet_credential_for_tests } from "./hyperliquid-testnet-credentials.js";
 
 const master = `0x${"a1".repeat(20)}`;
 const child_a = `0x${"b1".repeat(20)}`;
@@ -301,7 +302,8 @@ test("C3 isolates two sub-accounts sharing a signer across dispatch, revocation,
   const grants: TestnetGrant[] = accesses.map(access => ({ ...access, grant_ref: randomUUID(), signer_address: signer,
     connection_ref: connection, starts_at_ms: Date.now() - 1000, expires_at_ms: Date.now() + 90_000,
     market: "BTC", max_order_usdc: "100", max_total_usdc: "350", max_actions: 6, allow_cancel: true, allow_protection: true }));
-  const write_env = () => ({ HRAFN_HL_TESTNET_EXECUTE: "true", HRAFN_HL_TESTNET_SIGNING_KEY: key, HRAFN_HL_TESTNET_GRANT: JSON.stringify(grants) });
+  const credential = create_testnet_credential_for_tests(app.db, key);
+  const write_env = () => ({ ...credential, HRAFN_HL_TESTNET_EXECUTE: "true", HRAFN_HL_TESTNET_GRANT: JSON.stringify(grants) });
   const propose = (path: string, intent: object) => post(path, { kind: "order", items: [intent] });
   const approve = async (path: string, intent: object, id = randomUUID()) => {
     const view = z.object(order_publication.shape).parse(await propose(path, intent));
@@ -348,7 +350,7 @@ test("C3 isolates two sub-accounts sharing a signer across dispatch, revocation,
   const { account_ref: _account, binding_ref: _binding, ...terms } = group;
   model_intent = terms;
   const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: app.db,
-    ANTHROPIC_BASE_URL: fixture.HL_TESTNET_FIXTURE_URL, ANTHROPIC_API_KEY: randomUUID(), LLM_MODEL: model });
+    TEST_MODEL_URL: fixture.HL_TESTNET_FIXTURE_URL, TEST_MODEL_KEY: randomUUID(), TEST_MODEL: model });
   t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
   await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
   const session_a = a.path.split("/").at(-1);

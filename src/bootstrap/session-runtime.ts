@@ -17,7 +17,7 @@ import { demo_account } from "../contracts/session.js";
 import type { z } from "zod";
 import { connect_database } from "../store/db-client.js";
 import { DatabaseError, ignore_shutdown_cancellation, retry_database_while_busy } from "../store/db.js";
-import { create_fact_reader, type FactSources } from "../tool_runtime/facts.js";
+import { create_fact_reader, list_fact_accounts, type FactSources } from "../tool_runtime/facts.js";
 import type { session_operations, SessionRequest } from "../tool_runtime/session.js";
 import type { BindingIdentity } from "../trading/bindings.js";
 import type { MarketWatchSource } from "../contracts/market-watch.js";
@@ -34,7 +34,7 @@ type Simulation = { sender: ReturnType<typeof create_simulator_sender>; fault: S
 
 export async function start_session_runtime(database: string, sources: FactSources = { accounts: [] }, simulation?: Simulation,
   public_market: PublicMarketReader = create_hyperliquid_market(false), testnet_execution?: TestnetExecution) {
-  const grants = testnet_execution?.send
+  const grants = testnet_execution?.get_send
     ? testnet_execution.grants.filter(grant => !grant.connection_ref || testnet_execution.read_signer_permissions) : [];
   const order_mode = { simulate: !!simulation, testnet: grants.length ? grants : undefined };
   const path = resolve_core_database(database);
@@ -209,7 +209,7 @@ export async function start_session_runtime(database: string, sources: FactSourc
   }
 
   function get_read_account_lookup(account_ref: string) {
-    const matches = sources.accounts.filter(source => source.ref === account_ref);
+    const matches = list_fact_accounts(sources, account_ref);
     const source = matches.length === 1 ? matches[0] : undefined;
     const configured = source && { account_ref, exchange: source.access.exchange, external_account_id: source.external_id,
       network: source.target.kind === "replay" ? "replay" as const : source.target.network };

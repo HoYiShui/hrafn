@@ -8,7 +8,7 @@
 
 - 通过既有 `/v1/accounts/<account_ref>/read-authorization` 授予测试网账户读取权限，再在 Session 明确批准绑定。账户读取配置使用 `HRAFN_HL_READ_REF`、`HYPERLIQUID_ACCOUNT_ADDRESS` 和 `HYPERLIQUID_NETWORK=TESTNET`。
 - core 显式设置 `HRAFN_HL_TESTNET_EXECUTE=true` 和独立 `HRAFN_HL_TESTNET_GRANT`。授权 JSON 指定 `grant_ref`、`account_ref`、`account_address`、`signer_address`、`read_revision`、`starts_at_ms`、`expires_at_ms`、`market`、`max_order_usdc`、`max_total_usdc`、`max_actions` 和 `allow_cancel`。有效期上限为一小时。同账户同授权的总限额和次数按已登记的 Attempt 计算。金额是十进制字符串。
-- `HRAFN_HL_TESTNET_SIGNING_KEY` 仅传给启用执行的 core，必须对应授权中的独立签名代理。core 从 Testnet 核实代理、账户抵押、持仓、默认 DEX 精度和盘口。开仓检查按订单限价与盘口卖一的较大者计算名义金额，保守使用未冻结资金。另行批准撤单消耗一次授权动作。启用 Testnet 执行的 core 不能同时启用模拟发送。
+- 用[私有凭据命令](../src/cli/README.md#manage-business-credentials)为独立签名代理登记 `hyperliquid_testnet_signing`。签名密钥必须与授权中的代理地址匹配。每次发送前 Core 重新取钥，替换代理需要新的独立授权。core 从 Testnet 核实代理、账户抵押、持仓、默认 DEX 精度和盘口。开仓检查按订单限价与盘口卖一的较大者计算名义金额，保守使用未冻结资金。另行批准撤单消耗一次授权动作。启用 Testnet 执行的 core 不能同时启用模拟发送。
 - 使用 Session 的正式提案和确认请求逐项选择。发送前在同一事务重验原展示、批准所选项、读授权版本和绑定，登记 `running` Attempt、签名 nonce 与核对待办。同一数据库内，同一 Testnet 签名代理跨账户共用 nonce 序列。签名过期时间受执行授权、签名代理有效期和事实新鲜度限制。时钟回拨使下一个 nonce 超出签名时间窗时，发送待办继续等待。登记后只发起一次请求。`response_lost` 保留到查询足以证明结果。
 
 ## C3 子账户目标
@@ -102,7 +102,7 @@ core 退出后，单独启动 `mise exec -- pnpm start:reconciler`。核对需�
 
 ### 核对通知
 
-Telegram 投递默认关闭。需要投递时，在 Testnet reconciler 设置 `HRAFN_HL_TESTNET_NOTIFY=true`，并提供原 Session 使用的 `TELEGRAM_BOT_TOKEN`、`TELEGRAM_ALLOWED_CHAT_IDS` 和 `TELEGRAM_ALLOWED_USER_IDS`。已启用 Testnet 执行的 core 也可使用同一开关。reconciler 可在 core 和 agent 离线、没有行情更新时投递。通知只发往原 Session 的 Telegram Topic。每次发送前检查原绑定、当前读取授权版本、原机器人、用户和聊天许可。
+Telegram 投递默认关闭。要启用核对通知，在 Testnet reconciler 设置 `HRAFN_HL_TESTNET_NOTIFY=true` 和独立的 `HRAFN_HL_TESTNET_READ`。Core 离线时 reconciler 仍可核对和排队。它不持有 Bot Token。Core 在 Telegram 已启用且 `HRAFN_HL_TESTNET_NOTIFY=true` 时投递，使用对应的测试网执行授权或 `HRAFN_HL_TESTNET_READ` 验证账户。通知只发往原 Session 的 Telegram Topic。每次发送前检查原绑定、当前读取授权版本、原机器人、用户和聊天许可。
 
 通知涵盖新核实的逐笔成交、交易所报告的保证金取消、已核实的止盈或止损子单拒绝，以及需要人工核对的未知结果。撤单预检、已发送撤单的独立核对和原组核对共用原下单 Attempt 与订单的异常通知键。独立核对确认保证金取消时，即使原组暂时查不到该腿，也会记录同一条异常通知。保护覆盖量和最终累计成交量在证据不足时仍为未知。重复核对和重启按同一事实去重。发送结果未知显示为 `response_lost`，系统不会自动补发。关闭投递期间新增的 Telegram 通知显示为 `cancelled`。启用投递后从新核实的事实开始。
 
