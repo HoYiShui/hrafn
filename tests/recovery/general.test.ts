@@ -2,15 +2,22 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { readFileSync, readlinkSync, renameSync, symlinkSync } from "node:fs";
+import { mkdtempDisposableSync, readFileSync, readlinkSync, renameSync, symlinkSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { test, type TestContext } from "node:test";
+import { after, test, type TestContext } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { z } from "zod";
+import { build_role_env } from "../../src/bootstrap/config.js";
 import { parse_general_reply } from "../../src/contracts/general.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 import { create_telegram_fixture_for_tests, telegram_message_for_tests } from "../scenarios/telegram-fixture.js";
+
+// Keep the transform cache private to this suite and available to replacement Core processes.
+const role_tmp = mkdtempDisposableSync(join(tmpdir(), "hrafn-general-roles-"));
+after(() => role_tmp.remove());
 
 const model = "synthetic-messages";
 const usage = { input_tokens: 23, output_tokens: 17, cache_creation_input_tokens: 5, cache_read_input_tokens: 7 };
@@ -33,6 +40,12 @@ async function stop_for_tests(child: Child) {
   child.child.kill("SIGTERM");
   const exit = await child.finished;
   assert.equal(exit.status, 0, exit.stderr);
+}
+
+async function wait_for_child_ready_for_tests(proc: Child, ...markers: string[]) {
+  const exited = () => proc.child.exitCode !== null || proc.child.signalCode !== null;
+  await wait_for_for_tests(() => exited() || markers.every(marker => proc.stdout.includes(`"kind":"${marker}"`)), 9000);
+  if (exited()) assert.fail((await proc.finished).stderr);
 }
 
 async function kill_worker_for_tests(agent: Child) {
@@ -101,12 +114,22 @@ async function create_general_for_tests(t: TestContext, replay: (index: number, 
   });
   async function start(selection: string, extra: NodeJS.ProcessEnv = {}) {
     const proc = run_entry_for_tests("src/bootstrap/main.ts", [`--roles=${selection}`], {
-      TMPDIR: process.env.TMPDIR, TSX_DISABLE_CACHE: "1", ...env, ...extra,
+      TMPDIR: role_tmp.path, ...env, ...extra,
     });
     children.add(proc);
-    await wait_for_for_tests(() => proc.child.exitCode !== null || selection.split(",").every(role => proc.stdout.includes(`${role}_ready`)), 9000);
-    if (proc.child.exitCode !== null) assert.fail((await proc.finished).stderr);
+    await wait_for_child_ready_for_tests(proc, ...selection.split(",").map(role => `${role}_ready`));
     return proc;
+  }
+  async function preload_core_restart_for_tests(extra: NodeJS.ProcessEnv) {
+    const proc = run_entry_for_tests("tests/recovery/general-core-restart.ts", ["--roles=core"], {
+      ...build_role_env("core", { ...env, ...extra }), TMPDIR: role_tmp.path,
+    });
+    children.add(proc);
+    await wait_for_child_ready_for_tests(proc, "core_preloaded");
+    return async () => {
+      assert.ok(proc.child.kill("SIGUSR2"), "could not start the preloaded Core");
+      await wait_for_child_ready_for_tests(proc, "core_ready");
+    };
   }
   async function send(id: string) {
     const response = await core.api("/v1/messages", { method: "POST", id, body: { text: `question ${id}` } });
@@ -152,7 +175,8 @@ async function create_general_for_tests(t: TestContext, replay: (index: number, 
       res.writeHead(response.status).end(data);
     });
   }
-  return { ...core, requests, sql, start, send, invoke, proxy_tools, recovered, env, interrupt_model_replies_for_tests };
+  return { ...core, requests, sql, start, preload_core_restart_for_tests, send, invoke, proxy_tools, recovered, env,
+    interrupt_model_replies_for_tests };
 }
 
 test("the running core and agent children have independent allowlisted environments", async t => {
@@ -758,16 +782,23 @@ test("a rate-limited General reply is cancelled if its original user is removed 
 test("General history follows the authenticated user and chat across runs", async t => {
   const telegram = await create_telegram_fixture_for_tests(t);
   const app = await create_general_for_tests(t, n => [{ type: "text", text: `answer ${n}` }]);
+  await app.start("core", telegram.env_for_database(app.db));
+  await app.start("agent");
   telegram.updates.push(telegram_message_for_tests(20, "original question"),
     telegram_message_for_tests(21, "other user", { user: 43 }),
     telegram_message_for_tests(22, "other chat", { chat: -222 }));
-  await app.start("core,agent", telegram.env_for_database(app.db));
   await wait_for_for_tests(() => telegram.messages.size === 3);
-  await app.send("http");
-  await wait_for_for_tests(() => app.requests.length === 4
-    && !app.sql().prepare("SELECT 1 FROM agent_runs WHERE status!='succeeded'").get());
+  const http_ref = await app.send("http");
+  const db = app.sql();
+  const http_run = db.prepare(`SELECT r.status FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id
+    WHERE e.id=? AND e.semantic_status='processed'`);
+  await wait_for_for_tests(() => http_run.get(http_ref)?.status === "succeeded");
+  assert.equal(app.requests.length, 4);
+  assert.equal(db.prepare("SELECT 1 FROM agent_runs WHERE status!='succeeded'").get(), undefined);
   telegram.updates.push(telegram_message_for_tests(23, "follow-up"));
   await wait_for_for_tests(() => telegram.messages.size === 4);
+  const telegram_run = db.prepare("SELECT run_id FROM inbox_events WHERE source_event_id=?");
+  assert.notEqual(z.uuid().parse(telegram_run.get("20")?.run_id), z.uuid().parse(telegram_run.get("23")?.run_id));
   assert.deepEqual(app.requests.map(request => request.messages.length), [1, 1, 1, 1, 3]);
   assert.deepEqual(app.requests[4]?.messages.slice(0, 2), [
     { role: "user", content: "original question" }, { role: "assistant", content: "answer 1" },
@@ -844,7 +875,10 @@ for (const phase of ["first", "retry", "continuation", "authorized restart"]) {
     symlinkSync(app.db, alias);
     const db = app.sql();
     let held = false;
-    let released = false;
+    let replacement_instance: string | undefined;
+    let restart_error: Error | undefined;
+    const start_replacement_core = await app.preload_core_restart_for_tests({ ...telegram.env_for_database(app.db),
+      TELEGRAM_ALLOWED_USER_IDS: authorized ? "42" : "43" });
     const proxy = await serve_for_tests(t, async (body, path, res) => {
       const work = JSON.parse(body);
       const invoke = () => app.invoke(work, app.env.TOOL_RUNTIME_TOKEN, path);
@@ -856,24 +890,34 @@ for (const phase of ["first", "retry", "continuation", "authorized restart"]) {
         return void res.destroy();
       }
       if (path === "/v1/general/access" && app.requests.length === before && !refreshed) {
-        const access = z.object({ allowed: z.boolean(), input_ref: z.uuid() });
+        const access = z.object({ allowed: z.boolean(), input_ref: z.uuid(), core_instance: z.uuidv4() });
         const current = access.parse(JSON.parse(original));
         assert.equal(current.input_ref, db.prepare("SELECT id FROM inbox_events WHERE source_event_id='91'").get()?.id);
         if (!held) {
           held = true;
-          assert.equal(current.allowed, true);
-          const delay = setTimeout(3450);
-          await stop_for_tests(core);
-          await app.start("core", { ...telegram.env_for_database(app.db), TELEGRAM_ALLOWED_USER_IDS: authorized ? "42" : "43" });
-          const replacement = await invoke();
-          assert.equal(replacement.status, 200);
-          const decision = access.parse(await replacement.json());
-          assert.equal(decision.input_ref, current.input_ref);
-          assert.equal(decision.allowed, authorized);
-          await delay;
-          assert.ok(!res.destroyed, "the original access request timed out");
-          released = true;
-        } else if (released) refreshed = true;
+          try {
+            assert.equal(current.allowed, true);
+            const delay = setTimeout(3450);
+            await stop_for_tests(core);
+            await start_replacement_core();
+            const replacement = await invoke();
+            assert.equal(replacement.status, 200);
+            const decision = access.parse(await replacement.json());
+            assert.notEqual(decision.core_instance, current.core_instance);
+            assert.equal(decision.input_ref, current.input_ref);
+            assert.equal(decision.allowed, authorized);
+            await delay;
+            assert.ok(!res.destroyed, "the original access request timed out");
+            replacement_instance = decision.core_instance;
+          } catch (error) {
+            restart_error = new Error("Could not release the delayed General access decision", { cause: error });
+            return void res.destroy();
+          }
+        } else if (replacement_instance) {
+          assert.equal(current.core_instance, replacement_instance);
+          assert.equal(current.allowed, authorized);
+          refreshed = true;
+        }
       }
       res.writeHead(response.status).end(original);
     });
@@ -881,7 +925,8 @@ for (const phase of ["first", "retry", "continuation", "authorized restart"]) {
     telegram.updates.push(telegram_message_for_tests(90, "private history"));
     await wait_for_for_tests(() => telegram.messages.size === 1 && !!db.prepare("SELECT 1 FROM agent_runs WHERE status='succeeded'").get());
     telegram.updates.push(telegram_message_for_tests(91, "private follow-up"));
-    await wait_for_for_tests(() => released, 9000);
+    await wait_for_for_tests(() => replacement_instance !== undefined || restart_error !== undefined, 9000);
+    if (restart_error) throw restart_error;
     const next = await app.send("public");
     await wait_for_for_tests(() => !!db.prepare(`SELECT 1 FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id
       WHERE e.id=? AND e.semantic_status='processed' AND r.status='succeeded'`).get(next), 9000);
