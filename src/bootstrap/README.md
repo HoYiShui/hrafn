@@ -21,7 +21,9 @@
 - [本机模拟执行](../../docs/SIMULATED_EXECUTION.md)使用 `HRAFN_SIM_READ_PORT` 和 `HRAFN_SIM_READ_TOKEN` 核对。模拟发送另由 core 使用 `HRAFN_SIM_SEND_PORT` 和 `HRAFN_SIM_SEND_TOKEN`。
 - [Hyperliquid 测试网](../../docs/HL_TESTNET.md#核对与恢复)使用 `HRAFN_HL_TESTNET_READ` 核对。不能同时配置模拟器读取。独立核对进程不持有签名权限。测试网执行默认关闭，只有显式启用的 core 才能在原授权范围内处理逐项批准的订单。
 
-只观察公开行情时，给 core 设置 `HRAFN_MARKET=hyperliquid` 即可选择主网数据源。账户读取、绑定和测试网交易各有独立配置。不要将交易配置传给 agent。
+- [Hyperliquid 主网子账户](../../docs/HL_MAINNET.md)使用 `HRAFN_HL_MAINNET_READ` 开启账户订阅与核对。发单另需 `HRAFN_HL_MAINNET_EXECUTE=true` 和限时 `HRAFN_HL_MAINNET_GRANT`。成交回报用 `HRAFN_HL_MAINNET_NOTIFY=true` 送回原话题。
+
+只观察公开行情时，给 core 设置 `HRAFN_MARKET=hyperliquid` 即可选择主网数据源。账户读取、绑定和交易各有独立配置。不要将交易配置传给 agent。
 
 要停止测试网发送，关闭启用了执行的 core，确认它已退出。从启动环境移除测试网执行授权配置，将 `HRAFN_HL_TESTNET_EXECUTE` 设为 `false`。保留原库及独立的读取配置，按[核对与恢复](../../docs/HL_TESTNET.md#核对与恢复)运行核对进程。用 [CLI](../cli/README.md#inspect-a-database) 的 `inspect --execution --db <path>` 查看汇总计数。`order_attempts.unknown` 包含失联或核对结果未知的尝试。该命令不列出订单标识，逐单核对时请使用原订单记录中的标识查询交易所。停发不会撤销交易所已有挂单。提交结果未知时，保留原尝试并继续查询，避免重新提交。
 

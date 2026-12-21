@@ -118,6 +118,7 @@ All three purposes accept `list`, `get ID`, `add ID`, `update ID`, `rotate ID` a
 | --- | --- | --- |
 | Provider, lowercase name | `protocol` set to `messages`, `base_url`, `timeout_ms`, `models`, `api_key`, optional `enabled` | `api_key` |
 | Exchange, lowercase AccountRef UUID | `kind` set to `backpack_read`, `external_account_id`, `api_key` and `api_secret` (32 bytes each, base64) | `api_key` and `api_secret` |
+| Exchange, lowercase [Mainnet signer address](../../docs/HL_MAINNET.md) | `kind` set to `hyperliquid_mainnet_signing`, `signing_key` for the authorized API Wallet | `signing_key` matching the same address |
 | Exchange, lowercase Testnet signer address | `kind` set to `hyperliquid_testnet_signing`, `signing_key` for the authorized signer | `signing_key` matching the same address |
 | Telegram, lowercase UUIDv4 | `token`, optional `api_base` for local replay, defaults to the Bot API | `token` for the same Bot |
 
