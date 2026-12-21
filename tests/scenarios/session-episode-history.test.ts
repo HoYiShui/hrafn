@@ -449,6 +449,68 @@ test("manual evidence from a revoked grant stays hidden after a new grant", { ti
     .filter(record => record.kind === "attribution").map(record => record.record_ref), [current]);
 });
 
+test("Session history projects verified Hyperliquid fees under the existing account read grant", { timeout: 30_000 }, async t => {
+  const f = await setup_for_tests(t);
+  const { session, path } = f.other;
+  const account = randomUUID();
+  const grant = f.db.prepare("UPDATE accounts SET read_authorization_json=? WHERE id=?");
+  f.db.prepare(`INSERT INTO accounts (id,exchange,network,external_account_id,credential_config_ref,
+    capabilities_json,read_authorization_json,schema_version,created_at)
+    VALUES (?,'hyperliquid','MAINNET','synthetic-fees','core:hyperliquid:read','{"read_only":true}','{"account_facts":true,"revision":1}',1,?)`)
+    .run(account, f.now);
+  const binding_ref = await f.bind(path, account);
+  const scope = z.uuid().parse(f.db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session)?.id);
+  const observation_scope = { binding_ref, binding_generation: 1, read_grant_revision: 1 };
+  const legacy = f.facts({ origin: session, account, observation_scope });
+  function fill_for_tests(source: string, fee: string | null, fee_asset: string | null) {
+    const record_ref = f.record("observation", session, { snapshot: private_value }, account, observation_scope, source);
+    const fill_ref = randomUUID();
+    f.db.prepare(`INSERT INTO fills (id,account_id,exchange_namespace,exchange_fill_id,order_id,origin_session_id,
+      attribution_source,price,quantity,fee,fee_asset,observation_id,executed_at,recorded_at)
+      VALUES (?,?,'perp',?,?,?,'submission','123.456','0.125',?,?,?,?,?)`)
+      .run(fill_ref, account, fill_ref, legacy.order_ref, session, fee, fee_asset, record_ref, f.now, f.now);
+    return { fill_ref, record_ref };
+  }
+  const rebate_fee = "-0.00000012345678901234567890123456789012";
+  const rebate = fill_for_tests("hyperliquid:mainnet:rest_fills", rebate_fee, "USDC");
+  const zero = fill_for_tests("hyperliquid:mainnet:ws_fills", "0", "USDC");
+  const missing = fill_for_tests("hyperliquid:mainnet:rest_fills", null, "USDC");
+  const candidate = fill_for_tests("hyperliquid:mainnet:ws_fill_candidate", "0.25", "USDC");
+  const active = randomUUID();
+  const context = () => build_session_context(f.db, session, scope, active);
+  const saved = context();
+  const saved_result = { context_json: JSON.stringify(saved) };
+  assert.equal(is_session_context_result_current(f.db, session, active, saved_result), true);
+  assert.ok(!saved_result.context_json.includes(private_value));
+  for (const fills of [saved.fills, (await f.read(path)).fills]) {
+    const view = (ref: string) => fills.find(fill => fill.fill_ref === ref);
+    for (const [fill_ref, fee] of [[rebate.fill_ref, rebate_fee], [zero.fill_ref, "0"]] as const) {
+      const row = view(fill_ref);
+      assert.ok(row);
+      assert.deepEqual({ price: row.price, quantity: row.quantity, fee: row.fee, fee_asset: row.fee_asset },
+        { price: "123.456", quantity: "0.125", fee, fee_asset: "USDC" });
+    }
+    for (const { fill_ref } of [legacy, missing, candidate]) {
+      const row = view(fill_ref);
+      assert.ok(row);
+      assert.ok(!Object.hasOwn(row, "fee") && !Object.hasOwn(row, "fee_asset"));
+    }
+  }
+  for (const record_ref of [rebate.record_ref, zero.record_ref, legacy.source]) {
+    assert.equal(get_readable_record(f.db, session, { record_ref, revision: 1 }), undefined);
+  }
+  assert.deepEqual((await f.read(f.own.path)).fills, []);
+  const first = await f.read(path, "?limit=1");
+  assert.ok(first.next_cursor);
+
+  grant.run('{"account_facts":false,"revision":2}', account);
+  assert.deepEqual(context().fills, []);
+  assert.deepEqual((await f.read(path, page_query(first.next_cursor, 100))).fills, []);
+  assert.equal(is_session_context_result_current(f.db, session, active, saved_result), false);
+  grant.run('{"account_facts":true,"revision":3}', account);
+  assert.deepEqual(context().fills, []);
+});
+
 test("saved order and fill context checks the individual source, binding and read grant revisions", { timeout: 30_000 }, async t => {
   const f = await setup_for_tests(t);
   const account = randomUUID();

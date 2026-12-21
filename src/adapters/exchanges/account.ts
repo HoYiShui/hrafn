@@ -1,6 +1,8 @@
 import { z } from "zod";
-import { account_observation, decimal, missing, type Observation } from "../../contracts/facts.js";
-import type { DecimalString } from "../../contracts/protocols.js";
+import { wallet_address } from "../../contracts/exchange-connections.js";
+import { account_observation, decimal, missing, order_market, type Observation } from "../../contracts/facts.js";
+import type { DecimalString, TimestampMs } from "../../contracts/protocols.js";
+import { nonnegative_decimal, parse_native_json, wire_time } from "./hyperliquid/native.js";
 import { read_exchange, type Target } from "./transport.js";
 import { Finance, milliseconds, parse_exchange_json, positive } from "./wire.js";
 
@@ -26,7 +28,8 @@ function parse_rows<T>(raw: unknown, schema: z.ZodType<T>, identity: (row: T) =>
   const [first, ...rest] = invalid;
   if (!first) return known(value);
   if (!value.length) return missing("invalid_rows");
-  return { kind: "partial" as const, value, missing: [first, ...rest] };
+  const invalid_rows: [string, ...string[]] = [first, ...rest];
+  return { kind: "partial" as const, value, missing: invalid_rows };
 }
 
 function build_position(market: string, size: DecimalString, price?: DecimalString | null, pnl?: DecimalString | null) {
@@ -36,20 +39,58 @@ function build_position(market: string, size: DecimalString, price?: DecimalStri
 const nonzero = decimal.refine(v => !new Finance(v).isZero());
 const hl_position = z.object({ position: z.object({ coin: symbol, szi: nonzero, entryPx: positive.nullish(),
   unrealizedPnl: decimal.nullish() }) }).transform(({ position: p }) => build_position(p.coin, p.szi, p.entryPx, p.unrealizedPnl));
-const hl_order = z.object({ oid: z.string().regex(/^\d+$/), coin: symbol, side: z.enum(["B", "A"]), sz: positive,
+const hl_order = z.object({ oid: z.string().regex(/^\d{1,80}$/), coin: order_market, side: z.enum(["B", "A"]), sz: positive,
   limitPx: positive.nullish() }).transform(row => ({ exchange_order_id: row.oid, market: row.coin,
-  side: row.side === "B" ? "buy" : "sell", remaining_quantity: row.sz, price: optional_amount(row.limitPx) }));
-const clearinghouse = z.object({ time: milliseconds.nullish(), assetPositions: z.unknown().optional(), withdrawable: decimal.optional(),
-  marginSummary: z.object({ accountValue: decimal.optional(), totalMarginUsed: decimal.optional() }).optional(),
+  side: row.side === "B" ? "buy" as const : "sell" as const, remaining_quantity: row.sz, price: optional_amount(row.limitPx) }));
+const clearinghouse = z.object({ time: milliseconds.nullish(), user: z.unknown().optional(), assetPositions: z.unknown().optional(),
+  withdrawable: decimal.optional(), marginSummary: z.object({ accountValue: decimal.optional(), totalMarginUsed: decimal.optional() }).optional(),
   crossMaintenanceMarginUsed: decimal.optional() });
 
-export function parse_clearinghouse(text: string, observed_at_ms = Date.now()): Observation {
+export function parse_clearinghouse(text: string, observed_at_ms = Date.now(), address?: string): Observation {
   const data = clearinghouse.parse(parse_exchange_json(text));
+  if (address !== undefined && data.user !== undefined && wallet_address.parse(data.user) !== address.toLowerCase()) {
+    throw new Error("Hyperliquid account state identity mismatch");
+  }
   return account_observation.parse({ observed_at_ms, source_time_us: data.time ?? null,
     positions: parse_rows(data.assetPositions, hl_position, p => p.market),
     open_orders: missing("not_observed"), balances: missing("not_reported"), margin: missing("incomplete_margin"),
     reported: { account_value: data.marginSummary?.accountValue, total_margin_used: data.marginSummary?.totalMarginUsed,
       cross_maintenance_margin_used: data.crossMaintenanceMarginUsed, withdrawable: data.withdrawable } });
+}
+
+const account_mode = z.enum(["default", "dexAbstraction", "unifiedAccount"]);
+const spot_state = z.object({ time: wire_time.optional(), user: wallet_address.optional(),
+  balances: z.array(z.object({ coin: z.string(), token: wire_time, total: nonnegative_decimal, hold: nonnegative_decimal })),
+  tokenToAvailableAfterMaintenance: z.array(z.tuple([wire_time, nonnegative_decimal])) });
+
+type HyperliquidMainnet = NonNullable<Observation["hyperliquid_mainnet"]>;
+type SpotBalances = { balances: Observation["balances"]; spot?: HyperliquidMainnet["spot"] };
+type ReadSpotInfo = (kind: "userAbstraction" | "spotClearinghouseState") => Promise<{ text: string; observed_at_ms: TimestampMs }>;
+
+function parse_unified_balances(text: string, address: string, observed_at_ms: TimestampMs): SpotBalances {
+  const { time, user, balances, tokenToAvailableAfterMaintenance } = spot_state.parse(parse_native_json(text));
+  const usdc = balances.filter(row => row.token === 0 || row.coin === "USDC");
+  const maintenance = tokenToAvailableAfterMaintenance.filter(([token]) => token === 0);
+  const [balance] = usdc;
+  const [available] = maintenance;
+  if ((user !== undefined && user !== address.toLowerCase()) || usdc.length !== 1 || balance?.coin !== "USDC"
+    || balance.token !== 0 || new Finance(balance.hold).gt(balance.total) || maintenance.length !== 1 || !available
+    || new Set(balances.map(row => row.token)).size !== balances.length
+    || new Set(tokenToAvailableAfterMaintenance.map(([token]) => token)).size !== tokenToAvailableAfterMaintenance.length) {
+    return { balances: missing("invalid_spot_state") };
+  }
+  return { balances: known([{ asset: "USDC", total: balance.total, available: available[1] }]),
+    spot: { observed_at_ms, source_time_us: time === undefined ? null : milliseconds.parse(String(time)) } };
+}
+
+async function read_mainnet_balances(read: ReadSpotInfo, address: string): Promise<SpotBalances> {
+  const mode = await read("userAbstraction").then(reply => account_mode.parse(parse_native_json(reply.text))).catch(() => undefined);
+  if (mode === undefined) return { balances: missing("account_mode_unavailable") };
+  if (mode !== "unifiedAccount") return { balances: missing("not_reported") };
+  const spot = await read("spotClearinghouseState").catch(() => undefined);
+  if (!spot) return { balances: missing("request_failed") };
+  try { return parse_unified_balances(spot.text, address, spot.observed_at_ms); }
+  catch { return { balances: missing("invalid_spot_state") }; }
 }
 
 const bp_position = z.object({ symbol, netQuantity: nonzero, entryPrice: positive.nullish(), unrealizedPnlMark: decimal.nullish() })
@@ -59,21 +100,43 @@ const balance = z.tuple([symbol, z.object({ available: decimal, locked: decimal,
     total: new Finance(available).plus(locked).plus(staked).toFixed() }));
 
 export async function read_account(target: Target, access: ReadAccess, caller: AbortSignal): Promise<Observation> {
-  const signal = AbortSignal.any([caller, AbortSignal.timeout(2000)]);
+  const live_mainnet = target.kind === "exchange" && target.network === "MAINNET" && access.exchange === "hyperliquid";
+  const signal = AbortSignal.any([caller, AbortSignal.timeout(live_mainnet ? 8000 : 2000)]);
+  const timestamp = account_observation.shape.observed_at_ms;
   const read = async (query: Parameters<typeof read_exchange>[1]) => {
-    const text = await read_exchange(target, query, signal);
-    return { text, observed_at_ms: Date.now() };
+    const text = await read_exchange(target, query, signal).catch(error => {
+      if (!live_mainnet || signal.aborted) throw error;
+      return read_exchange(target, query, signal);
+    });
+    return { text, observed_at_ms: timestamp.parse(Date.now()) };
   };
   if (access.exchange === "hyperliquid") {
-    const [state, orders] = await Promise.allSettled([read({ ...access, kind: "clearinghouseState" }),
-      read({ ...access, kind: "openOrders" })]);
+    const mainnet = target.network === "MAINNET";
+    const requested_at_ms = timestamp.parse(Date.now());
+    const [[state, orders], unified] = await Promise.all([
+      Promise.allSettled([read({ ...access, kind: "clearinghouseState" }), read({ ...access, kind: "openOrders" })]),
+      mainnet ? read_mainnet_balances(kind => read({ ...access, kind }), access.address) : undefined,
+    ]);
     signal.throwIfAborted();
     if (state.status === "rejected") throw new Error("Account state unavailable");
-    const data = parse_clearinghouse(state.value.text, state.value.observed_at_ms);
-    if (orders.status === "rejected") return data;
-    return account_observation.parse({ ...data, open_orders: parse_rows(parse_exchange_json(orders.value.text), hl_order,
-      order => order.exchange_order_id), additional: { kind: "openOrders", source_time_us: null,
-      observed_at_ms: orders.value.observed_at_ms } });
+    const data = parse_clearinghouse(state.value.text, state.value.observed_at_ms, mainnet ? access.address : undefined);
+    if (unified) {
+      data.balances = unified.balances;
+      data.hyperliquid_mainnet = { requested_at_ms, ...(unified.spot && { spot: unified.spot }) };
+    }
+    if (orders.status === "rejected") {
+      if (mainnet) data.open_orders = missing("request_failed");
+    } else {
+      try {
+        data.open_orders = account_observation.shape.open_orders.parse(
+          parse_rows(parse_exchange_json(orders.value.text), hl_order, order => order.exchange_order_id));
+        data.additional = { kind: "openOrders", source_time_us: null, observed_at_ms: orders.value.observed_at_ms };
+      } catch (error) {
+        if (!mainnet) throw error;
+        data.open_orders = missing("invalid_open_orders");
+      }
+    }
+    return account_observation.parse(data);
   }
   const [capital, positions] = await Promise.allSettled([read({ ...access, kind: "balanceQuery" }),
     read({ ...access, kind: "positionQuery" })]);

@@ -16,10 +16,10 @@ type EnterSession = <T>(session_ref: string, enter: () => Promise<T>) => Promise
 
 async function run_testnet_account(db: Db, grant: TestnetGrant, { get_send, notify_telegram, read_signer_permissions }: TestnetExecution,
   enter_session: EnterSession, signal: AbortSignal) {
-  const access = { account_ref: grant.account_ref, account_address: grant.account_address, read_revision: grant.read_revision };
+  const access = { network: grant.network, account_ref: grant.account_ref, account_address: grant.account_address, read_revision: grant.read_revision };
   while (!signal.aborted) {
     await reconcile_due_testnet_attempt(db, access, signal, notify_telegram);
-    const next = get_send && (!grant.connection_ref || read_signer_permissions)
+    const next = get_send && (grant.network === "MAINNET" || !grant.connection_ref || read_signer_permissions)
       ? await retry_database_while_busy(() => db.execute("get_next_testnet_submission", grant, signal), signal) : undefined;
     if (!next) {
       await setTimeout(250, undefined, { signal });
@@ -27,7 +27,7 @@ async function run_testnet_account(db: Db, grant: TestnetGrant, { get_send, noti
     }
     if (next.kind !== "inapplicable") {
       const { scope } = next.execution_target.account;
-      const subaccount = "master_address" in next.execution_target && read_signer_permissions
+      const subaccount = "master_address" in next.execution_target
         ? { master_address: next.execution_target.master_address, read_permissions: read_signer_permissions } : undefined;
       const facts = await read_testnet_snapshot(scope, grant.market, grant.signer_address, signal,
         next.kind === "place" ? next.position_effect : "cancel", subaccount).catch(() => undefined);

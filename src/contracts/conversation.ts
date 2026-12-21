@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { evidence } from "./evidence.js";
+import { session_facts } from "./facts.js";
 import { assistant_blocks, completion, general_access_request, general_work, parse_complete_message, response } from "./general.js";
 import { candle_interval, is_market_tool, market_catalog, public_market_result } from "./market.js";
 import { instant, market_watch_trigger, note } from "./watch.js";
@@ -87,6 +88,9 @@ const fact_attribution_receipt = z.strictObject({ fact, input_ref: attribution_r
 
 const catalog = {
   ...market_catalog,
+  get_account_facts: [z.strictObject({}), "Refresh and read account facts for this Session's active AccountBinding. "
+    + "Use for current positions, open orders, balances, and margin. Report the source time and any unknown, partial, or stale fields. "
+    + "The read grants no trading authority."],
   build_session_context: [session_context_args, "Read current Session context, including the ongoing Episode's pinned SystemVersion and the "
     + "confirmed default for future Episodes, or read one accessible record at the given revision."],
   search_context: [search_context_args, "Find past Session opinions, evidence, and original discussions by literal phrase, including outside recent context. "
@@ -95,7 +99,10 @@ const catalog = {
   get_episode: [get_episode_args, "Read one TradingEpisode from this Session with its pinned SystemVersion and readable evidence references."],
   list_watches: [list_watches_args, "List Watch statuses, revisions, due times, and pinned SystemVersions in this Session. Pass an offset for older Watches. These rows confer no approval."],
   get_proposal_view: [z.strictObject({ view_ref: z.uuid() }), "Read an original sealed Session display and its exact items. Reading or quoting never grants confirmation."],
-  create_proposal: [create_proposal, "Present specific orders for separate user confirmation. Core selects the target from this Session's current AccountBinding and renders it with the terms and risk."],
+  create_proposal: [create_proposal, "Present specific orders for separate user confirmation. Core uses the active binding. "
+    + "For Hyperliquid use the bare coin symbol (e.g. BTC), quantity.kind=absolute, quantity.unit=base for the order and any protections. "
+    + "Use limit GTC for entry. A reduction can also use limit IOC without protection. For cancel use the Session order_ref. "
+    + "Mainnet approval requires the original Telegram button for each item."],
   replace_proposal_items: [replace_proposal_items, "When the active user explicitly requests a change to a specific display, supply its current ViewRef, all retained refs and disjoint remove or replace groups. No selection carries over to changed items."],
   record_order_confirmation: [order_choices, "Record all explicit decisions from this active user in one final call. Group by original display and decision. Include only explicitly selected items, each once, even for defer or reject. Clarify unclear scope or conditions. No order is sent."],
   record_evidence: [statement, "Save an unverified claim from this active input with source {kind: 'current_input'}. "
@@ -151,7 +158,7 @@ function command<N extends keyof typeof catalog>(name: N) {
   return envelope.extend({ tool_name: z.literal(name), args });
 }
 export const session_request = z.discriminatedUnion("tool_name", [
-  command("get_candles"), command("get_market_snapshot"),
+  command("get_candles"), command("get_market_snapshot"), command("get_account_facts"),
   command("build_session_context"), command("search_context"), command("list_episodes"), command("get_episode"), command("list_watches"),
   command("record_evidence"), command("record_memory"), command("register_watch"),
   command("cancel_watch"), command("record_clarification_resolution"), command("record_fact_attribution"), command("record_input_processing"),
@@ -161,8 +168,9 @@ export const session_request = z.discriminatedUnion("tool_name", [
 ]);
 export type SessionTool = z.infer<typeof session_request>;
 export const watch_registration_receipt = z.strictObject({ watch_ref: z.uuid(), revision: z.int().positive(), registration: z.literal("pending") });
+export const session_account_facts_result = z.strictObject({ kind: z.literal("account_facts"), account: session_facts.shape.account });
 const result = z.union([
-  public_market_result,
+  public_market_result, session_account_facts_result,
   z.strictObject({ kind: z.literal("done"), input_ref: z.uuid(), message_refs: z.array(z.uuid()).max(1) }),
   z.strictObject({ kind: z.literal("blocking_clarification"), clarification_ref: z.uuid(), targets, question_message_ref: z.uuid() }),
   z.strictObject({ closures: z.array(z.strictObject({ clarification_ref: z.uuid(), resolved_by_input_ref: z.uuid() })).min(1) }),
@@ -186,6 +194,8 @@ export const session_receipt = z.strictObject({ schema_version: z.literal(1), ki
     const { value } = outcome.kind === "duplicate" ? outcome.result : outcome;
     if ("venue" in value) return tool_name === (value.kind === "candles" ? "get_candles" : "get_market_snapshot");
     if (is_market_tool(tool_name)) return false;
+    if ("kind" in value && value.kind === "account_facts") return tool_name === "get_account_facts";
+    if (tool_name === "get_account_facts") return false;
     return "attribution_record_ref" in value
       ? tool_name === "record_fact_attribution" && value.input_ref === input_ref
       : tool_name !== "record_fact_attribution";

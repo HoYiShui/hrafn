@@ -15,9 +15,9 @@ const chat_info = z.object({ id: z.int(), pinned_message: z.object({ message_id:
   from: z.object({ id: z.int().positive(), is_bot: z.boolean() }).optional() }).optional() });
 const order_labels = z.array(z.string().regex(/^[1-8]$/u)).max(8);
 const content_schema = z.object({ text: z.string().min(1).max(4096), session_view: z.uuid().optional(),
-  order_labels: order_labels.min(1).optional(), actionable_order_labels: order_labels.optional() });
+  order_labels: order_labels.min(1).optional(), actionable_order_labels: order_labels.optional(), individual_only: z.boolean().optional() });
 
-function get_proposal_keyboard(view: string, members?: string[], actionable = members) {
+function get_proposal_keyboard(view: string, members?: string[], actionable = members, individual_only = false) {
   const row = (label: string, suffix = "") => [
     { text: `确认${label}`, callback_data: `session:approve:${view}${suffix}` },
     { text: `拒绝${label}`, callback_data: `session:reject:${view}${suffix}` },
@@ -26,7 +26,7 @@ function get_proposal_keyboard(view: string, members?: string[], actionable = me
   if (!members) return { inline_keyboard: [row("")] };
   const ordinals = members.filter(ordinal => actionable?.includes(ordinal));
   if (!ordinals.length) return undefined;
-  const all = ordinals.length === members.length;
+  const all = !individual_only && ordinals.length === members.length;
   const individual = !all || ordinals.length > 1 ? ordinals.map(item => row(`第 ${item} 项`, `:${item}`)) : [];
   return { inline_keyboard: all ? [row("全部"), ...individual] : individual };
 }
@@ -98,7 +98,7 @@ async function deliver_message(
   if (!await is_current()) return { kind: "cancelled" };
   if (signal.aborted) return { kind: "deferred" };
   const keyboard = claim.operation === "send" && content.success && content.data.session_view
-    ? get_proposal_keyboard(content.data.session_view, content.data.order_labels, content.data.actionable_order_labels) : undefined;
+    ? get_proposal_keyboard(content.data.session_view, content.data.order_labels, content.data.actionable_order_labels, content.data.individual_only) : undefined;
   const params = { chat_id,
     ...(claim.operation !== "send" && { message_id }),
     ...(claim.operation === "send" && thread !== undefined && { message_thread_id: thread }),

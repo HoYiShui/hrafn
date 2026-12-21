@@ -16,7 +16,7 @@ Starts core, agent and reconciler in isolated processes. Set API_AUTH_TOKEN to e
 Agent needs HRAFN_DB_PATH, TOOL_RUNTIME_PORT and TOOL_RUNTIME_TOKEN.
 Core reads private JSON under HRAFN_CONFIG_DIR or the user configuration directory.
 Set CONFIG_AUTH_TOKEN on Core to manage credentials and select models with the CLI.
-Reconciler needs HRAFN_DB_PATH and either HRAFN_HL_TESTNET_READ or the simulator read settings.
+Reconciler needs HRAFN_DB_PATH and HRAFN_HL_MAINNET_READ, HRAFN_HL_TESTNET_READ or the simulator read settings.
 Every selected role must pass preflight before any role starts.
 `;
 

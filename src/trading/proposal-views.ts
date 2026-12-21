@@ -19,7 +19,7 @@ export function get_proposal_view(db: DatabaseSync, session_ref: string, view_re
   if (!row.success) return null;
   const { display_json, calculation_basis_json, replacement_map_json, current, ...identity } = row.data;
   const items = db.prepare(`SELECT i.id item_ref,i.kind,i.status,i.account_id,i.pinned_version_id,i.intent_json,i.approval_decision_id,
-    CASE WHEN i.execution_json->>'network'='TESTNET' THEN i.execution_json END testnet_execution_json
+    CASE WHEN i.execution_json->>'network' IN ('MAINNET','TESTNET') THEN i.execution_json END testnet_execution_json
     FROM proposal_view_items m JOIN proposal_items i ON i.id=m.item_id WHERE m.view_id=? ORDER BY m.ordinal`)
     .all(view_ref).map(row => member.parse(row));
   return { ...identity, current: current === 1, display: JSON.parse(display_json), calculation_basis: JSON.parse(calculation_basis_json),
@@ -108,7 +108,10 @@ export function enqueue_proposal_message(db: DatabaseSync, input: SessionInput, 
   const id = randomUUID();
   const { scope_ref, now } = input;
   const actionable_order_labels = view_ref && order_labels ? get_actionable_order_labels(db, input.session_ref, view_ref) : undefined;
-  const content = { text, session_view: view_ref, order_labels, actionable_order_labels };
+  const individual_only = view_ref && order_labels && order_labels.length > 1 && db.prepare(`SELECT 1 FROM proposal_views v,
+    json_each(v.calculation_basis_json,'$.items') b WHERE v.id=? AND v.session_id=? AND b.value->>'$.testnet.network'='MAINNET'`)
+    .get(view_ref, input.session_ref) ? true : undefined;
+  const content = { text, session_view: view_ref, order_labels, actionable_order_labels, individual_only };
   db.prepare(`INSERT INTO outbox_messages (id,scope_id,view_id,dedupe_key,target_snapshot_json,content_json,
     schema_version,status,next_attempt_at,created_at,finished_at,delivery_result_json) VALUES (?,?,?,?,?,?,1,?,?,?,?,?)`)
     .run(id, scope_ref, view_ref ?? null, key, JSON.stringify(destination), JSON.stringify(content),

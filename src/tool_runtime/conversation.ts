@@ -7,8 +7,8 @@ import { api_principal, is_discussion_input, session_user_message } from "../ada
 import { telegram_message_id, telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { get_pending_tool_batch, type ToolBatch } from "../agent/loop.js";
 import { get_session_basis, is_input_memory_current, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
-import { is_market_watch_tool, is_order_write_tool, session_access, session_access_request, session_receipt, session_request, session_work,
-  type SessionTool } from "../contracts/conversation.js";
+import { is_market_watch_tool, is_order_write_tool, session_access, session_access_request, session_account_facts_result, session_receipt,
+  session_request, session_work, type SessionTool } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result, public_market_result } from "../contracts/market.js";
 import { is_session_read_tool } from "../contracts/session-search.js";
 import { run_claim, verify_run_claim } from "../runtime/run_lifecycle.js";
@@ -25,7 +25,7 @@ const channels = z.strictObject({ api_enabled: z.boolean(), core_instance: z.uui
 const access_request = channels.extend({ work: session_access_request });
 const invocation = channels.extend({ request: session_request });
 const commit_request = invocation.extend({ simulate: z.boolean().optional(), market_result: public_market_result.optional(),
-  testnet: testnet_grants.optional() });
+  account_result: session_account_facts_result.optional(), testnet: testnet_grants.optional() });
 type Work = z.infer<typeof session_work>;
 type Receipt = z.infer<typeof session_receipt>;
 type Invocation = z.infer<typeof invocation>;
@@ -242,7 +242,7 @@ function verify_invocation(db: DatabaseSync, args: Invocation) {
     || batch.tools.slice(index + 1).some(t => t.tool_name !== "record_input_processing"));
   const origin = get_origin(db, args, host, host.input_ref, host.run_ref, now);
   if (!origin || (origin.kind === "market_watch" && !is_market_watch_tool(tool_name))
-    || (origin.kind !== "user" && (tool_name === "record_clarification_resolution" || tool_name === "record_fact_attribution" ||
+    || (origin.kind !== "user" && (tool_name === "get_account_facts" || tool_name === "record_clarification_resolution" || tool_name === "record_fact_attribution" ||
       (args.request.tool_name === "record_input_processing" && args.request.args.kind === "blocking_clarification")))) {
     throw new Error("Ineligible Session input");
   }
@@ -256,7 +256,7 @@ function register_session_tool(db: DatabaseSync, args: Invocation) {
   const { step, now } = verify_invocation(db, args);
   if (db.prepare("SELECT 1 FROM tool_calls WHERE id=?").get(host.tool_call_ref)) {
     const saved = lookup_call(db, request, step);
-    return is_market_tool(tool_name) ? saved : null;
+    return tool_name === "get_account_facts" || is_market_tool(tool_name) ? saved : null;
   }
   const { key, json, digest } = get_identity(request);
   const find_effect = db.prepare(`SELECT id,input_id,args_json,args_digest,status FROM tool_calls
@@ -304,16 +304,19 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
         { model_call_ref, include_watch_cancellations });
     const order_write_blocked = (tool_name === "record_order_confirmation" && is_fact_attribution_input(row?.text))
       || (is_order_write_tool(tool_name) && origin.input.channel === "http" && typeof row?.text === "string" && is_discussion_input(row.text));
-    const value = !completion_blocked && !stale && !order_write_blocked && row?.semantic_status === "pending"
+    const account_stale = tool_name === "get_account_facts" && args.account_result !== undefined
+      && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, args.account_result);
+    const value = !completion_blocked && !stale && !account_stale && !order_write_blocked && row?.semantic_status === "pending"
       ? tool_name === "get_proposal_view" || tool_name === "create_proposal" || tool_name === "replace_proposal_items"
         || tool_name === "record_order_confirmation"
         ? apply_order_tool(db, { ...origin, input: { ...origin.input, simulate: args.simulate === true, testnet: args.testnet } }, request,
           { claim, model_call_ref, snapshot, finish: finish_order_input })
-        : is_market_tool(tool_name) ? parse_market_result(market_tool.parse(request), args.market_result)
-          : apply_session_tool(db, origin, request)
+        : tool_name === "get_account_facts" ? args.account_result
+          : is_market_tool(tool_name) ? parse_market_result(market_tool.parse(request), args.market_result)
+            : apply_session_tool(db, origin, request)
       : null;
     result = receipt(request, value ? { kind: "accepted", value } : { kind: "rejected",
-      reason: stale && !order_write_blocked ? "item_not_applicable" : "invalid_reference" });
+      reason: (stale || account_stale) && !order_write_blocked ? "item_not_applicable" : "invalid_reference" });
   }
 
   function record_tool_result({ outcome }: Receipt) {

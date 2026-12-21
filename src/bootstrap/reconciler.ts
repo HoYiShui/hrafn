@@ -32,7 +32,7 @@ async function run_reconciliation(db: ReconcileDatabase, reader: ReturnType<type
 
 export async function start_reconciler(config: Extract<RoleConfig, { kind: "reconciler" }>): Promise<void> {
   const { HRAFN_DB_PATH: database, HRAFN_SIM_READ_PORT: port, HRAFN_SIM_READ_TOKEN: token } = config;
-  const configured_access = config.HRAFN_HL_TESTNET_READ;
+  const configured_access = config.HRAFN_HL_MAINNET_READ ?? config.HRAFN_HL_TESTNET_READ;
   const accesses = configured_access ? [configured_access].flat() : [];
   const reader = port && token ? create_simulator_reader({ port, token }) : undefined;
   if (!database || (!reader && !accesses.length)) throw new Error("Missing reconciler configuration");
@@ -56,7 +56,7 @@ export async function start_reconciler(config: Extract<RoleConfig, { kind: "reco
       if (accesses.length) {
         const stop_tasks = new AbortController();
         const signal = AbortSignal.any([shutdown.signal, stop_tasks.signal]);
-        const notify = config.HRAFN_HL_TESTNET_NOTIFY === "true";
+        const notify = (config.HRAFN_HL_MAINNET_READ ? config.HRAFN_HL_MAINNET_NOTIFY : config.HRAFN_HL_TESTNET_NOTIFY) === "true";
         const tasks = accesses.map(access => run_testnet_reconciliation(db, access, signal, notify));
         try {
           await Promise.all(tasks);

@@ -28,6 +28,7 @@ import { create_fact_sources, get_hyperliquid_target, type FactSources } from ".
 import type { RoleConfig } from "./config.js";
 import { start_session_runtime, type RecapBuilder } from "./session-runtime.js";
 import { resolve_core_database, start_core_instance } from "./core-lock.js";
+import { start_mainnet_account_streams } from "./mainnet-account-stream.js";
 
 export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, sources: FactSources = create_fact_sources(config),
   build_recap?: RecapBuilder, read_signer_permissions?: TestnetSignerPermissionsReader): Promise<void> {
@@ -46,24 +47,31 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
     const simulation = port && send_token ? { sender: create_simulator_sender({ port, token: send_token }),
       fault: config.HRAFN_SIM_FAULT ?? "normal", ...(fills && { fill_quantities: simulator_fill_quantities.parse(fills.split(",")) }) } : undefined;
     const market = create_hyperliquid_market(config.HRAFN_MARKET === "hyperliquid");
-    const configured_grants = config.HRAFN_HL_TESTNET_GRANT;
-    const grants = config.HRAFN_HL_TESTNET_EXECUTE === "true" && configured_grants ? [configured_grants].flat() : [];
-    const notify_testnet = config.HRAFN_HL_TESTNET_NOTIFY === "true";
-    const signing_grant = grants.find(grant => !grant.connection_ref || read_signer_permissions);
+    const mainnet = config.HRAFN_HL_MAINNET_EXECUTE === "true";
+    const configured_grants = mainnet ? config.HRAFN_HL_MAINNET_GRANT
+      : config.HRAFN_HL_TESTNET_EXECUTE === "true" ? config.HRAFN_HL_TESTNET_GRANT : undefined;
+    const grants = configured_grants ? [configured_grants].flat() : [];
+    if (grants.some(grant => (grant.network === "MAINNET") !== mainnet)) throw new Error("Hyperliquid network mismatch");
+    const notify = (mainnet ? config.HRAFN_HL_MAINNET_NOTIFY : config.HRAFN_HL_TESTNET_NOTIFY) === "true";
+    const signing_grant = grants.find(grant => mainnet || !grant.connection_ref || read_signer_permissions);
     const get_send = signing_grant ? (await import("../adapters/exchanges/hyperliquid/testnet-sender.js"))
-      .create_testnet_sender_from_config(config.HRAFN_CONFIG_DIR, signing_grant.signer_address) : undefined;
-    const testnet = grants.length ? { grants, notify_telegram: notify_testnet, ...(get_send && { get_send }),
+      .create_testnet_sender_from_config(config.HRAFN_CONFIG_DIR, signing_grant.signer_address, mainnet ? grants : undefined) : undefined;
+    const testnet = grants.length ? { grants, notify_telegram: notify, ...(get_send && { get_send }),
       ...(read_signer_permissions && { read_signer_permissions }) } : undefined;
     await using sessions = await start_session_runtime(path, sources, simulation, market, testnet);
     const db = await open_database(path, { busy_timeout_ms: 1000, max_attempts: 1 });
     try {
       if (shutdown.signal.aborted) return;
       await db.execute("ensure_general_scope", Date.now(), shutdown.signal);
-      const testnet_accesses = grants.map(({ account_ref, account_address, read_revision }) => ({ account_ref, account_address, read_revision }));
-      for (const access of [config.HRAFN_HL_TESTNET_READ ?? []].flat()) {
-        if (!testnet_accesses.some(item => item.account_ref === access.account_ref)) testnet_accesses.push(access);
+      const testnet_accesses = grants.map(({ account_ref, account_address, read_revision, network = "TESTNET" }) =>
+        ({ account_ref, account_address, read_revision, network }));
+      for (const access of [config.HRAFN_HL_TESTNET_READ ?? [], config.HRAFN_HL_MAINNET_READ ?? []].flat()) {
+        if (!testnet_accesses.some(item => item.account_ref === access.account_ref)) {
+          testnet_accesses.push({ ...access, network: access.network ?? "TESTNET" });
+        }
       }
-      const telegram = create_telegram_runtime(db, config, sessions, shutdown.signal, notify_testnet ? testnet_accesses : []);
+      const telegram = create_telegram_runtime(db, config, sessions, shutdown.signal, testnet_accesses.filter(access =>
+        (access.network === "MAINNET" ? config.HRAFN_HL_MAINNET_NOTIFY : config.HRAFN_HL_TESTNET_NOTIFY) === "true"));
       const { TELEGRAM_HEALTH_CHAT_ID: health_chat, TELEGRAM_HEALTH_TOPIC_ID: health_topic } = config;
       if (telegram.startup.settings.enabled && health_chat && !(await db.execute("get_telegram_config", undefined, shutdown.signal)).desired) {
         await db.execute("initialize_health_setting", { enabled: config.TELEGRAM_PINNED_STATUS, now: Date.now(), target: {
@@ -110,6 +118,10 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
             sessions.run_recaps(shutdown.signal, build_recap));
           if (simulation) tasks.push(sessions.run_submissions(shutdown.signal));
           if (testnet) tasks.push(sessions.run_testnet(shutdown.signal));
+          if (testnet_accesses.some(access => access.network === "MAINNET")) {
+            tasks.push(start_mainnet_account_streams(path, testnet_accesses, new Set(grants.map(grant => grant.account_ref)),
+              config.HRAFN_HL_MAINNET_NOTIFY === "true", shutdown.signal));
+          }
           tasks.push(telegram.run_telegram_runtime());
           const stopped = Promise.race([once(shutdown.signal, "abort"), ...tasks]);
           await Promise.race([telegram.ready, stopped]);

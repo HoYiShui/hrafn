@@ -3,7 +3,7 @@ import { read_testnet_fills, read_testnet_order } from "../adapters/exchanges/hy
 import type { ObservationEnvelope } from "../adapters/exchanges/hyperliquid/observations.js";
 import type { DatabaseClient } from "../store/db-client.js";
 import { retry_database_while_busy } from "../store/db.js";
-import type { TestnetReadAccess } from "../contracts/hl-testnet.js";
+import { get_hl_network, type TestnetReadAccess } from "../contracts/hl-testnet.js";
 import type { testnet_reconciliation_operations } from "../trading/hl-testnet-reconciliation.js";
 
 type ReconciliationDatabase = Pick<DatabaseClient<typeof testnet_reconciliation_operations>, "execute">;
@@ -13,6 +13,7 @@ export async function reconcile_due_testnet_attempt(db: ReconciliationDatabase, 
   const next = await retry_database_while_busy(() => db.execute("get_testnet_reconciliation", access, signal), signal);
   if (!next) return false;
   const { request, row, history } = next;
+  if (request.scope.network !== get_hl_network(access.network)) return false;
   const identities = request.operation_key === "place" ? request.orders : [request.target.identity];
   const protected_cancel = request.operation_key === "cancel" && request.target.protection !== undefined;
   const responses = await Promise.allSettled([

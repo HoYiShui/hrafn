@@ -7,9 +7,9 @@ import { nonnegative_decimal, positive_decimal } from "../adapters/exchanges/hyp
 import { allocate_testnet_nonce_if_available } from "../adapters/exchanges/hyperliquid/nonce.js";
 import { native_order_status, observation_envelope, parse_exchange_observation, parse_testnet_fill_page } from "../adapters/exchanges/hyperliquid/observations.js";
 import { encode_signing_input } from "../adapters/exchanges/hyperliquid/signing.js";
-import { get_testnet_increase_capacity, get_testnet_subaccount_signer_expiry, testnet_freshness_ms,
+import { get_mainnet_subaccount_signer_expiry, get_testnet_increase_capacity, get_testnet_subaccount_signer_expiry, testnet_freshness_ms,
   testnet_snapshot } from "../adapters/exchanges/hyperliquid/testnet-info.js";
-import { build_testnet_basis, testnet_grant, testnet_job, type TestnetGrant } from "../contracts/hl-testnet.js";
+import { build_testnet_basis, get_hl_job, get_hl_mode, get_hl_network, testnet_grant, type TestnetGrant } from "../contracts/hl-testnet.js";
 import { define_operation } from "../store/db-operation.js";
 import { build_testnet_protections, TestnetDecimal, get_testnet_execution_target, get_testnet_limit_tif, get_testnet_read_revision,
   is_testnet_grant_active } from "./hl-testnet-grant.js";
@@ -18,7 +18,7 @@ import { has_testnet_protection_conflict } from "./hl-testnet-order-evidence.js"
 import { get_previous_testnet_cancel, get_protected_cancel_target, is_activated_cancel_order, is_protected_cancel_group_quantity_consistent,
   is_protected_cancel_order, record_protected_cancel_preflight_blocker_if_verified, testnet_target_status as order_status,
   testnet_terminal_status as terminal_order_status } from "./hl-testnet-protected-cancel.js";
-import { protected_cancel_basis, record_testnet_evidence, require_testnet_update, testnet_cancel_target, testnet_fill_evidence_version,
+import { get_hl_account_network, protected_cancel_basis, record_testnet_evidence, require_testnet_update, testnet_cancel_target, testnet_fill_evidence_version,
   testnet_order_identity, testnet_request, testnet_scope, type ProtectedCancelBasis } from "./hl-testnet-records.js";
 import { cancel_order_job, get_approved_testnet_item, settle_testnet_approval_if_legacy, settle_testnet_cancel_approval_if_saved_blocker,
   settle_testnet_cancels_if_saved_blocker, settle_unsent_testnet_cancel } from "./order-proposals.js";
@@ -39,19 +39,20 @@ function get_testnet_cancel_target(db: DatabaseSync, grant: TestnetGrant, scope:
       o.filled_quantity,o.attempt_id attempt_ref,o.revision,o.last_observation_id observation_ref,o.exchange_updated_at,
       r.observed_at,r.content_json->>'$.fact.created_at_ms' created_at,r.content_json->>'$.fact.native_status' native_status
     FROM orders o JOIN order_attempts a ON a.id=o.attempt_id
-    JOIN context_records r ON r.id=o.last_observation_id AND r.kind='observation' AND r.source='hyperliquid:testnet:rest_order_status'
+    JOIN context_records r ON r.id=o.last_observation_id AND r.kind='observation' AND r.source=?
       AND r.account_id=o.account_id AND r.session_id=o.origin_session_id AND r.scope_json->>'binding_ref'=a.binding_id
       AND r.content_json->>'$.fact.exchange_order_id'=o.exchange_order_id
       AND r.content_json->>'$.fact.client_order_id'=o.native_relationship_json->>'cloid'
       AND r.content_json->>'$.fact.status'=o.status AND r.content_json->>'$.fact.exchange_updated_at'=o.exchange_updated_at
     WHERE o.id=? AND o.account_id=? AND o.origin_session_id=? AND a.binding_id=? AND a.operation_key='place'
-      AND a.request_json->>'mode'='hyperliquid_testnet' AND o.exchange_namespace='perp' AND o.attribution_source='submission'`)
-    .get(order_ref, grant.account_ref, session_ref, binding_ref));
+      AND a.request_json->>'mode'=? AND o.exchange_namespace='perp' AND o.attribution_source='submission'`)
+    .get(`hyperliquid:${get_hl_network(grant.network)}:rest_order_status`, order_ref, grant.account_ref, session_ref, binding_ref, get_hl_mode(grant.network)));
   if (!row.success) return;
   const { request_json, oid, cloid, price, quantity, ...state } = row.data;
   const request = testnet_request.parse(JSON.parse(request_json));
   if (request.operation_key !== "place" || request.scope.account_id !== grant.account_ref
-    || request.scope.external_account_id !== grant.account_address || request.market !== grant.market) return;
+    || request.scope.external_account_id !== grant.account_address || request.scope.network !== get_hl_network(grant.network)
+    || request.market !== grant.market) return;
   if (request.orders.length !== 1) return get_protected_cancel_target(db, grant, scope, grant.market, now, terminal_basis);
   const [identity] = request.orders;
   if (!identity || identity.cloid !== cloid || identity.price !== price || identity.quantity !== quantity) return;
@@ -82,7 +83,7 @@ function get_testnet_cancel_approval_basis(db: DatabaseSync, item_ref: string, g
             (j.status='cancelled' AND i.status IN ('rejected','deferred','superseded','failed')))))
       AND i.intent_json->>'action'='cancel' AND basis.value->>'$.cancellation.exchange_namespace'='perp'
       AND basis.value->>'$.testnet.fingerprint'=? AND NOT EXISTS (SELECT 1 FROM order_attempts a WHERE a.item_id=i.id)`)
-    .get(item_ref, grant.account_ref, observed_at ?? null, testnet_job, observed_at ?? null, build_testnet_basis(grant).fingerprint));
+    .get(item_ref, grant.account_ref, observed_at ?? null, get_hl_job(grant.network), observed_at ?? null, build_testnet_basis(grant).fingerprint));
   return row.success ? row.data : undefined;
 }
 
@@ -139,7 +140,7 @@ function settle_testnet_cancel_if_already_sent(db: DatabaseSync, item_ref: strin
   { order_ref, failed_attempt_ref }: { order_ref: string; failed_attempt_ref: string | null }, now: number) {
   const previous = get_previous_testnet_cancel(db, account_ref, order_ref);
   if (!previous || (previous.failed_attempt_ref !== null && previous.failed_attempt_ref === failed_attempt_ref)) return;
-  const execution = { network: "TESTNET", state: "failed", reason: "cancel_already_sent", order_ref,
+  const execution = { network: get_hl_account_network(db, account_ref), state: "failed", reason: "cancel_already_sent", order_ref,
     previous_attempt_ref: previous.attempt_ref, requires_confirmation: true };
   require_testnet_update(db.prepare("UPDATE proposal_items SET status='failed',execution_json=? WHERE id=? AND status='approved'")
     .run(JSON.stringify(execution), item_ref));
@@ -191,7 +192,7 @@ function get_next_testnet_submission(db: DatabaseSync, grant: TestnetGrant) {
   if (!execution_target) return;
   const earliest = db.prepare(`SELECT j.item_id FROM jobs j JOIN proposal_items i ON i.id=j.item_id
     WHERE j.kind='submit_order' AND j.status='queued' AND j.payload_json=? AND j.available_at<=? AND i.account_id=?
-    ORDER BY j.available_at,j.rowid LIMIT 1`).get(testnet_job, now, grant.account_ref);
+    ORDER BY j.available_at,j.rowid LIMIT 1`).get(get_hl_job(grant.network), now, grant.account_ref);
   if (!earliest) return;
   const item_ref = z.uuid().parse(earliest.item_id);
   const approval = get_approved_testnet_item(db, item_ref, grant, now, { allow_terminal_cancel_target: true });
@@ -213,7 +214,7 @@ function get_testnet_protection_notional(orders: readonly z.output<typeof testne
 
 function can_spend_testnet_grant(db: DatabaseSync, grant: TestnetGrant, notional: InstanceType<typeof TestnetDecimal>) {
   const previous = db.prepare(`SELECT request_json FROM order_attempts WHERE account_id=?
-    AND request_json->>'mode'='hyperliquid_testnet' AND request_json->>'$.grant.grant_ref'=?`).all(grant.account_ref, grant.grant_ref);
+    AND request_json->>'mode'=? AND request_json->>'$.grant.grant_ref'=?`).all(grant.account_ref, get_hl_mode(grant.network), grant.grant_ref);
   if (previous.length >= grant.max_actions) return false;
   const used = previous.reduce((sum, row) => {
     const request = testnet_request.parse(JSON.parse(z.string().parse(row.request_json)));
@@ -243,10 +244,10 @@ function has_current_testnet_reduction_fills(db: DatabaseSync, facts: z.output<t
 function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, cancel, notify_telegram }: z.output<typeof dispatch>) {
   const now = Date.now();
   const exchange_scope = testnet_scope.parse({ account_id: grant.account_ref, external_account_id: grant.account_address,
-    exchange: "hyperliquid", network: "testnet" });
+    exchange: "hyperliquid", network: get_hl_network(grant.network) });
   const observation = get_testnet_cancel_observation(exchange_scope, grant.market, cancel, now);
   // Persist read evidence independently of dispatch eligibility. Only still-approved items can be settled.
-  if (observation && get_testnet_read_revision(db, grant.account_ref, grant.account_address) === grant.read_revision) {
+  if (observation && get_testnet_read_revision(db, grant.account_ref, grant.account_address, grant.network) === grant.read_revision) {
     const basis = get_testnet_cancel_approval_basis(db, item_ref, grant, observation.observed_at);
     const protection = basis?.protection;
     const preflight_ref = basis && protection && record_protected_cancel_preflight_blocker_if_verified(db, grant, basis, grant.market,
@@ -257,6 +258,7 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
     }
   }
   if (facts.scope.account_id !== grant.account_ref || facts.scope.external_account_id !== grant.account_address
+    || facts.scope.network !== exchange_scope.network || facts.asset.network !== exchange_scope.network
     || facts.asset.coin !== grant.market || facts.signer_address !== grant.signer_address) return;
   const terminal_status = terminal_order_status.safeParse(observation?.order.fact.status);
   if (grant.allow_cancel && is_testnet_grant_active(db, grant, now)) {
@@ -271,7 +273,9 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
   if (!execution_target) return;
   const { account } = execution_target;
   const signer_expiry = "master_address" in execution_target
-    ? get_testnet_subaccount_signer_expiry(facts, execution_target.master_address, intent.action === "place" ? "order" : "cancel", now)
+    ? grant.network === "MAINNET"
+      ? get_mainnet_subaccount_signer_expiry(facts, execution_target.master_address, now)
+      : get_testnet_subaccount_signer_expiry(facts, execution_target.master_address, intent.action === "place" ? "order" : "cancel", now)
     : facts.subaccount_authorization === undefined ? facts.signer_valid_until : undefined;
   if (signer_expiry === undefined) return;
   const capacity = intent.action === "place" && intent.position_effect === "increase"
@@ -284,12 +288,12 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
   if (expiry <= now + 1000 || facts.observed_at > now || facts.account_at > now || facts.book_at > now
     || new TestnetDecimal(facts.bid).gte(facts.ask)) return;
   // Older attempts can have a saved reconciliation conflict without a corresponding review record.
-  if (db.prepare(`SELECT 1 FROM order_attempts a WHERE a.account_id=? AND a.request_json->>'mode'='hyperliquid_testnet'
+  if (db.prepare(`SELECT 1 FROM order_attempts a WHERE a.account_id=? AND a.request_json->>'mode'=?
     AND (a.status IN ('running','response_lost') OR EXISTS (SELECT 1 FROM context_records r WHERE r.account_id=a.account_id
-      AND r.session_id=a.session_id AND r.source='hyperliquid:testnet:manual_review' AND r.scope_json->>'attempt_ref'=a.id
+      AND r.session_id=a.session_id AND r.source=? AND r.scope_json->>'attempt_ref'=a.id
       AND r.content_json->>'reason'='conflict') OR EXISTS (SELECT 1 FROM jobs j WHERE j.attempt_id=a.id
       AND j.kind='reconcile_order' AND j.payload_json=? AND j.dedupe_key='reconcile_order:'||a.id
-      AND j.error_json->>'reason'='conflict'))`).get(grant.account_ref, testnet_job)) return;
+      AND j.error_json->>'reason'='conflict'))`).get(grant.account_ref, get_hl_mode(grant.network), `hyperliquid:${exchange_scope.network}:manual_review`, get_hl_job(grant.network))) return;
   const identity = { item_ref, operation_key: intent.action };
   const asset = facts.asset;
   let prepared: PreparedAction;
@@ -353,10 +357,10 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
   })) : undefined;
   const total = orders ? notional.plus(get_testnet_protection_notional(orders)) : notional;
   if (!can_spend_testnet_grant(db, grant, total)) return;
-  const nonce = allocate_testnet_nonce_if_available(db, grant.signer_address, now, expiry);
+  const nonce = allocate_testnet_nonce_if_available(db, grant.signer_address, now, expiry, exchange_scope.network);
   if (nonce === undefined) return;
   const wire = encode_signing_input({ prepared, nonce, expires_after: expiry, now_ms: now });
-  const request = testnet_request.parse({ mode: "hyperliquid_testnet", scope: account.scope, market: grant.market,
+  const request = testnet_request.parse({ mode: get_hl_mode(grant.network), scope: account.scope, market: grant.market,
     client_order_id: prepared.client_order_id, operation_key: prepared.kind, signer_address: grant.signer_address,
     grant: build_testnet_basis(grant), read_revision: grant.read_revision, nonce, expires_at_ms: expiry,
     ...(wire.vaultAddress !== null && { vault_address: wire.vaultAddress }),
@@ -380,7 +384,7 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
     WHERE id=? AND status='queued'`).run(now, approval.job_ref));
   db.prepare(`INSERT INTO jobs (id,kind,scope_id,attempt_id,dedupe_key,payload_json,schema_version,status,available_at,max_attempts,created_at)
     VALUES (?,'reconcile_order',?,?,?,?,1,'queued',?,3,?)`).run(randomUUID(), approval.scope_ref, attempt_ref,
-      `reconcile_order:${attempt_ref}`, testnet_job, now, now);
+      `reconcile_order:${attempt_ref}`, get_hl_job(grant.network), now, now);
   return { kind: "dispatch", scope, prepared, request } as const;
 }
 
@@ -393,22 +397,23 @@ export const testnet_execution_operations = {
       || settle_testnet_cancel_if_saved_target_changed(db, item_ref, grant, now)) return;
     db.prepare(`UPDATE jobs SET available_at=? WHERE item_id=? AND kind='submit_order' AND status='queued' AND payload_json=?
       AND EXISTS (SELECT 1 FROM proposal_items i WHERE i.id=item_id AND i.account_id=?)`)
-      .run(now + 2000, item_ref, testnet_job, grant.account_ref);
+      .run(now + 2000, item_ref, get_hl_job(grant.network), grant.account_ref);
     return undefined;
   }),
   record_testnet_submission: define_operation("write", z.object({ attempt_ref: z.uuid(), receipt: z.object({ kind: z.enum(["order_reports", "cancel_report", "unresolved"]), state: z.string().optional(),
     orders: z.array(z.object({ role: z.string(), cloid: z.string(), state: z.string(), exchange_order_id: z.string().optional(),
       echoed_cloid: z.string().optional() })).optional() }) }),
     (db, { attempt_ref, receipt }) => {
-      const row = db.prepare(`SELECT revision,account_id account_ref,session_id session_ref,binding_id binding_ref
-        FROM order_attempts WHERE id=? AND request_json->>'mode'='hyperliquid_testnet'
+      const row = db.prepare(`SELECT a.revision,a.account_id account_ref,a.session_id session_ref,a.binding_id binding_ref,ac.network
+        FROM order_attempts a JOIN accounts ac ON ac.id=a.account_id AND ac.exchange='hyperliquid'
+        WHERE a.id=? AND ac.network IN ('MAINNET','TESTNET') AND a.request_json->>'mode'='hyperliquid_'||lower(ac.network)
           AND (status='running' OR ((operation_key='place' OR request_json->'$.target.protection' IS NOT NULL)
             AND status IN ('response_lost','succeeded','failed')
-            AND NOT EXISTS (SELECT 1 FROM context_records WHERE id=receipt_record_id AND source='hyperliquid:testnet:submission')))`)
+            AND NOT EXISTS (SELECT 1 FROM context_records WHERE id=receipt_record_id AND source='hyperliquid:'||lower(ac.network)||':submission')))`)
         .get(attempt_ref);
       if (!row) return;
       const now = Date.now();
-      const scope = z.object({ account_ref: z.uuid(), session_ref: z.uuid(), binding_ref: z.uuid(), revision: z.int() }).parse(row);
+      const scope = z.object({ account_ref: z.uuid(), session_ref: z.uuid(), binding_ref: z.uuid(), revision: z.int(), network: z.enum(["MAINNET", "TESTNET"]) }).parse(row);
       const record = record_testnet_evidence(db, { ...scope, attempt_ref }, "receipt", "submission", receipt, now);
       // A concurrent reconciler may have advanced the attempt before the sender received its reply.
       require_testnet_update(db.prepare(`UPDATE order_attempts SET receipt_record_id=?,
@@ -418,7 +423,7 @@ export const testnet_execution_operations = {
       db.prepare(`UPDATE jobs SET status='queued',available_at=?,finished_at=NULL,
         error_json=CASE WHEN status='succeeded' THEN json_object('evidence_version',?) ELSE error_json END
         WHERE attempt_id=? AND kind='reconcile_order' AND payload_json=? AND status IN ('queued','succeeded')`)
-        .run(now, testnet_fill_evidence_version, attempt_ref, testnet_job);
+        .run(now, testnet_fill_evidence_version, attempt_ref, get_hl_job(scope.network));
       return undefined;
     }),
 };

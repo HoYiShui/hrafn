@@ -7,16 +7,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { LosslessNumber, stringify } from "lossless-json";
+import { WebSocketServer, type WebSocket } from "ws";
 import { z } from "zod";
 import { native_order_status, parse_exchange_observation, type ObservationEnvelope } from "../../src/adapters/exchanges/hyperliquid/observations.js";
-import { testnet_grant, testnet_job } from "../../src/contracts/hl-testnet.js";
+import { get_hl_job, get_hl_network, testnet_grant } from "../../src/contracts/hl-testnet.js";
+import { run_mainnet_account_stream } from "../../src/bootstrap/mainnet-account-stream.js";
+import { reconcile_due_testnet_attempt } from "../../src/bootstrap/testnet-reconciliation.js";
+import { start_account_stream } from "../../src/adapters/exchanges/hyperliquid/account-stream.js";
+import { connect_database } from "../../src/store/db-client.js";
 import type { ItemRef } from "../../src/contracts/protocols.js";
 import { order_confirmation, order_publication, order_receipt } from "../../src/contracts/order-proposals.js";
 import { get_session_history } from "../../src/context/session.js";
 import { session_history_page } from "../../src/contracts/session-history.js";
 import { create_telegram_client } from "../../src/adapters/telegram/client.js";
 import { run_outbox } from "../../src/delivery/outbox-worker.js";
-import { open_database } from "../../src/store/db.js";
+import { ignore_shutdown_cancellation, open_database } from "../../src/store/db.js";
 import { initialize_connection, run_transaction } from "../../src/store/db-connection.js";
 import { session_operations, type SessionRequest } from "../../src/tool_runtime/session.js";
 import { account_read_operations } from "../../src/trading/account-read.js";
@@ -42,9 +48,9 @@ const stop_loss = testnet_order_identity.parse({ role: "stop_loss", cloid: `0x${
 const day_ms = 24 * 60 * 60 * 1000;
 
 async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped = false, age_ms = 5000, quantity = "1",
-  take_profit_quantity = quantity, db_path, address = account_address, telegram = false }: {
+  take_profit_quantity = quantity, db_path, address = account_address, telegram = false, network = "TESTNET" }: {
   side?: "buy" | "sell"; grouped?: boolean | "both"; age_ms?: number; quantity?: string; take_profit_quantity?: string;
-  db_path?: string; address?: string; telegram?: boolean;
+  db_path?: string; address?: string; telegram?: boolean; network?: "MAINNET" | "TESTNET";
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "hrafn-tn-evidence-"));
   const path = db_path ?? join(dir, "synthetic.sqlite");
@@ -59,8 +65,11 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
     await initialize_connection(db, 500);
   }
   const account_ref = randomUUID();
-  const access = { account_ref, account_address: address, read_revision: 1 };
-  const scope = testnet_scope.parse({ account_id: account_ref, external_account_id: address, exchange: "hyperliquid", network: "testnet" });
+  const network_fields = network === "MAINNET" ? { network } : {};
+  const mode = `hyperliquid_${get_hl_network(network)}`;
+  const access = { account_ref, account_address: address, read_revision: 1, ...network_fields };
+  const scope = testnet_scope.parse({ account_id: account_ref, external_account_id: address, exchange: "hyperliquid",
+    network: get_hl_network(network) });
   const market = "BTC";
   const parent = testnet_order_identity.parse({ role: "parent", cloid, quantity, price: "100", side, reduce_only: false });
   const take_profit = testnet_order_identity.parse({ ...child, quantity: take_profit_quantity,
@@ -78,12 +87,13 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
   }
   const { session_ref, system_ref, binding_ref, scope_ref } = run_transaction(db, "write", 1, undefined, () => {
     account_read_operations.confirm_read_authorization.run(db, { account_ref, now,
-      configured: { account_ref, exchange: "hyperliquid", network: "TESTNET", external_account_id: address },
+      configured: { account_ref, exchange: "hyperliquid", network, external_account_id: address },
       confirmation: { action: "grant", confirmed: true, expected_revision: 0 } });
+    const binding_at = network === "MAINNET" ? sent_at - 100 : now;
     const { session_ref, system_ref } = z.object({ session_ref: z.uuid(), system_ref: z.uuid() })
-      .parse(record_for_tests({ kind: "create", args: { name: "Synthetic reconciliation evidence" } }, now,
+      .parse(record_for_tests({ kind: "create", args: { name: "Synthetic reconciliation evidence" } }, binding_at,
         telegram ? notice_origin : undefined));
-    const command = (value: object) => record_for_tests({ kind: "command", session_ref, command: value });
+    const command = (value: object) => record_for_tests({ kind: "command", session_ref, command: value }, binding_at);
     const pending = z.object({ approve: z.object({ kind: z.string(), args: z.unknown() }) })
       .parse(command({ kind: "account_bind", account_ref }));
     const { binding_ref } = z.object({ binding_ref: z.uuid() }).parse(command(pending.approve));
@@ -124,16 +134,17 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
       const calculation_ref = record_testnet_evidence(db, evidence_scope, "calculation", "preflight", cancel ? { cancel: operation.preflight } : {}, at);
       const receipt_ref = cancel && operation.reply ? record_testnet_evidence(db, evidence_scope, "receipt", "submission",
         operation.reply === "unresolved" ? { kind: "unresolved" } : { kind: "cancel_report", state: operation.reply }, at + 20) : null;
-      const request = testnet_request.parse({ mode: "hyperliquid_testnet", market, scope, operation_key: operation.operation_key,
+      const request = testnet_request.parse({ mode, market, scope, operation_key: operation.operation_key,
         client_order_id: cancel ? `0x${attempt_ref.replaceAll("-", "")}` : operation.orders[0]?.cloid, signer_address: `0x${"56".repeat(20)}`,
-        grant: { grant_ref: randomUUID(), fingerprint: "0".repeat(64) }, read_revision: 1, nonce: at, expires_at_ms: now,
+        grant: { grant_ref: randomUUID(), fingerprint: "0".repeat(64), ...network_fields },
+        ...(network === "MAINNET" && { vault_address: address }), read_revision: 1, nonce: at, expires_at_ms: now,
         notional_usdc: "100", action_hash: "0".repeat(64), ...(cancel ? { target: operation.target } : { orders: operation.orders }) });
       db.prepare(`INSERT INTO order_attempts (id,item_id,account_id,session_id,binding_id,client_order_id,operation_key,request_json,
         calculation_record_id,receipt_record_id,status,schema_version,created_at,sent_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?,?)`)
         .run(attempt_ref, item_ref, account_ref, session_ref, binding_ref, request.client_order_id, request.operation_key,
           JSON.stringify(request), calculation_ref, receipt_ref, cancel ? "response_lost" : "running", at, at);
       db.prepare(`INSERT INTO jobs (id,kind,scope_id,attempt_id,dedupe_key,payload_json,schema_version,status,available_at,max_attempts,created_at)
-        VALUES (?,'reconcile_order',?,?,?,?,1,'queued',0,3,?)`).run(randomUUID(), scope_ref, attempt_ref, `reconcile_order:${attempt_ref}`, testnet_job, at);
+        VALUES (?,'reconcile_order',?,?,?,?,1,'queued',0,3,?)`).run(randomUUID(), scope_ref, attempt_ref, `reconcile_order:${attempt_ref}`, get_hl_job(network), at);
       return {
         attempt_ref,
         run(observations: ObservationEnvelope[], rows: object[] | null | ((range: { start_ms: number; end_ms: number }) => object[]) = [],
@@ -248,8 +259,244 @@ async function create_fixture_for_tests(t: TestContext, { side = "buy", grouped 
   }
   return { get db() { return db; }, place, parent, take_profit, stop, order, order_for_tests, fill_for_tests, cancel_for_tests,
     cancel_protection_for_tests, record_cancel_preflight_for_tests, restart_for_tests, approve_next_place_for_tests, register_place_for_tests,
-    place_group_for_tests, path, sent_at, cancel_at, access, scope, session_ref };
+    place_group_for_tests, path, sent_at, cancel_at, access, scope, session_ref, binding_ref };
 }
+
+test("Mainnet WS persists order and fill evidence across restart and catches up after a dropped connection", { timeout: 12_000 }, async t => {
+  const f = await create_fixture_for_tests(t, { network: "MAINNET" });
+  const access = { ...f.access, network: "MAINNET" } as const;
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  t.after(async () => {
+    for (const peer of server.clients) peer.terminate();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  });
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const url = `ws://127.0.0.1:${address.port}/ws`;
+  const oid = "9007199254740993";
+  const fill = (at: number, quantity: string, tid: string) => ({ ...f.fill_for_tests(at, quantity),
+    oid: new LosslessNumber(oid), tid: new LosslessNumber(tid), closedPnl: "0.0", startPosition: "0.0", dir: "Open Long", crossed: false });
+  const first = fill(f.sent_at + 30, "0.2", "9007199254740995");
+  const second = { ...fill(f.sent_at + 60, "0.3", "9007199254740997"), fee: "0.0135" };
+  const missed = { ...fill(f.sent_at + 80, "0.5", "9007199254740999"), fee: "0.0225" };
+  const fill_frame = (fills: object[], isSnapshot?: true, user = access.account_address) =>
+    z.string().parse(stringify({ channel: "userFills", data: { user, isSnapshot, fills } }));
+  const order_update = (sz: string, statusTimestamp: number, cloid: string | null = f.parent.cloid) => ({
+    order: { coin: "BTC", side: "B", limitPx: "100.0", sz, oid: new LosslessNumber(oid), timestamp: f.sent_at, origSz: "1.0", cloid },
+    status: "open", statusTimestamp,
+  });
+  const order_frame = (...updates: ReturnType<typeof order_update>[]) => z.string().parse(stringify({ channel: "orderUpdates", data: updates }));
+  const order = () => f.db.prepare(`SELECT o.status,o.filled_quantity,r.source FROM orders o
+    JOIN context_records r ON r.id=o.last_observation_id WHERE o.attempt_id=? AND o.exchange_order_id=?`).get(f.place.attempt_ref, oid);
+  const fill_rows = () => f.db.prepare(`SELECT f.exchange_fill_id,f.quantity,r.source,c.source_revision AS frame FROM fills f
+    JOIN context_records r ON r.id=f.observation_id LEFT JOIN context_records c ON c.id=r.parent_id ORDER BY f.executed_at`).all()
+    .map(row => [row.exchange_fill_id, row.quantity, row.source, row.frame]);
+  const candidates = () => f.db.prepare(`SELECT count(*) n FROM context_records WHERE source='hyperliquid:mainnet:ws_fill_candidate'`).get()?.n;
+  const postpone = () => f.db.prepare("UPDATE jobs SET available_at=? WHERE attempt_id=?").run(Date.now() + 60_000, f.place.attempt_ref);
+  const is_due = () => z.int().parse(f.db.prepare("SELECT available_at FROM jobs WHERE attempt_id=?").get(f.place.attempt_ref)?.available_at) <= Date.now();
+
+  function next_peer_for_tests() {
+    return new Promise<{ peer: WebSocket; requests: unknown[] }>(resolve => server.once("connection", peer => {
+      const requests: unknown[] = [];
+      peer.on("message", data => {
+        requests.push(JSON.parse(data.toString()));
+        if (requests.length === 2) resolve({ peer, requests });
+      });
+    }));
+  }
+  function acknowledge_for_tests({ peer, requests }: Awaited<ReturnType<typeof next_peer_for_tests>>) {
+    assert.deepEqual(requests, [
+      { method: "subscribe", subscription: { type: "userFills", user: access.account_address, aggregateByTime: false } },
+      { method: "subscribe", subscription: { type: "orderUpdates", user: access.account_address } },
+    ]);
+    for (const data of requests) peer.send(JSON.stringify({ channel: "subscriptionResponse", data }));
+  }
+  async function start_stream_for_tests() {
+    const db = await connect_database<typeof testnet_reconciliation_operations>(new URL("../../src/bootstrap/reconcile-worker.ts", import.meta.url), f.path, {});
+    const stop = new AbortController();
+    const stream = ignore_shutdown_cancellation(() => run_mainnet_account_stream(db, access, stop.signal, false, options => {
+      assert.equal(options.url, "wss://api.hyperliquid.xyz/ws");
+      return start_account_stream({ ...options, url });
+    }), stop.signal);
+    void stream.catch(() => {});
+    return { db, signal: stop.signal, async close() {
+      stop.abort();
+      try { await stream; } finally { await db.close(); }
+    } };
+  }
+
+  postpone();
+  const initial_peer = next_peer_for_tests();
+  const initial_stream = await start_stream_for_tests();
+  try {
+    const connection = await initial_peer;
+    connection.peer.send(fill_frame([second], true, `0x${"13".repeat(20)}`));
+    connection.peer.send(fill_frame([first], true));
+    acknowledge_for_tests(connection);
+    await wait_for_for_tests(is_due);
+    assert.equal(candidates(), 1);
+    assert.equal(order(), undefined);
+    assert.deepEqual(fill_rows(), []);
+  } finally {
+    await initial_stream.close();
+  }
+  await f.restart_for_tests();
+
+  postpone();
+  const next_peer = next_peer_for_tests();
+  const runtime = await start_stream_for_tests();
+  try {
+    const connection = await next_peer;
+    const { peer } = connection;
+    peer.send(order_frame(order_update("0.8", first.time)));
+    acknowledge_for_tests(connection);
+    await wait_for_for_tests(is_due);
+    assert.equal(order()?.status, "partially_filled");
+    assert.equal(order()?.source, "hyperliquid:mainnet:ws_order_updates");
+    const snapshot = [`BTC:${first.time}:9007199254740995`, "0.2", "hyperliquid:mainnet:ws_fills", "snapshot"];
+    assert.deepEqual(fill_rows(), [snapshot]);
+
+    peer.send(fill_frame([second, first]));
+    peer.send(order_frame(order_update("0.5", second.time, null)));
+    await wait_for_for_tests(() => order()?.filled_quantity === "0.5");
+    const incremental = [`BTC:${second.time}:9007199254740997`, "0.3", "hyperliquid:mainnet:ws_fills", "incremental"];
+    assert.deepEqual(fill_rows(), [snapshot, incremental]);
+    assert.deepEqual(f.place.notices_for_tests(), ["fill", "fill"]);
+    assert.deepEqual(get_session_history.run(f.db, f.session_ref)?.execution_notifications?.map(n => n.network), ["MAINNET", "MAINNET"]);
+
+    postpone();
+    const reconnected_peer = next_peer_for_tests();
+    peer.terminate();
+    const reconnected = await reconnected_peer;
+    assert.equal(is_due(), false);
+    reconnected.peer.send(fill_frame([first, second], true));
+    reconnected.peer.send(order_frame(order_update("1", f.sent_at + 10)));
+    acknowledge_for_tests(reconnected);
+    await wait_for_for_tests(is_due);
+    assert.equal(order()?.filled_quantity, "0.5");
+    assert.equal(candidates(), 2);
+    assert.deepEqual(fill_rows(), [snapshot, incremental]);
+
+    const requests: { type: string; [key: string]: unknown }[] = [];
+    t.mock.method(globalThis, "fetch", async (request_url: string, options: RequestInit) => {
+      assert.equal(request_url, "https://api.hyperliquid.xyz/info");
+      const query = JSON.parse(String(options.body));
+      requests.push(query);
+      assert.equal(query.user, access.account_address);
+      const terminal = order_update("0", missed.time);
+      const body = query.type === "orderStatus" ? { status: "order", order: { ...terminal, status: "filled", order: {
+        ...terminal.order, isTrigger: false, triggerPx: "0", reduceOnly: false, isPositionTpsl: false, children: [], orderType: "Limit", tif: "Gtc",
+      } } } : [first, second, missed];
+      const response = new Response(z.string().parse(stringify(body)));
+      Object.defineProperty(response, "url", { value: request_url });
+      return response;
+    });
+    assert.equal(await reconcile_due_testnet_attempt(runtime.db, access, runtime.signal), true);
+    assert.deepEqual(requests.map(query => query.type).sort(), ["orderStatus", "userFillsByTime"]);
+    assert.equal(requests.find(query => query.type === "orderStatus")?.oid, f.parent.cloid);
+    const history = requests.find(query => query.type === "userFillsByTime");
+    assert.equal(history?.aggregateByTime, false);
+    assert.ok(z.int().parse(history?.startTime) <= missed.time && missed.time <= z.int().parse(history?.endTime));
+    assert.equal(order()?.status, "filled");
+    assert.deepEqual(fill_rows(), [snapshot, incremental, [`BTC:${missed.time}:9007199254740999`, "0.5", "hyperliquid:mainnet:rest_fills", null]]);
+    assert.deepEqual(f.place.notices_for_tests(), ["fill", "fill", "fill"]);
+    assert.equal(f.place.job(), "succeeded");
+
+    const session_fees = () => get_session_history.run(f.db, f.session_ref)?.fills?.map(row => [row.quantity, row.fee, row.fee_asset]);
+    assert.deepEqual(session_fees(), [["0.2", "0", "USDC"], ["0.3", "0.0135", "USDC"], ["0.5", "0.0225", "USDC"]]);
+    const closed = once(reconnected.peer, "close");
+    run_transaction(f.db, "write", 1, undefined, () => account_read_operations.confirm_read_authorization.run(f.db,
+      { account_ref: access.account_ref, now: Date.now(), confirmation: { action: "revoke", expected_revision: 1, confirmed: true } }));
+    await closed;
+    assert.deepEqual(session_fees() ?? [], []);
+  } finally {
+    await runtime.close();
+  }
+});
+
+function apply_mainnet_order_update_for_tests(f: Awaited<ReturnType<typeof create_fixture_for_tests>>, envelope: ObservationEnvelope,
+  reduce_only?: boolean) {
+  const { order: { order: { coin, side, limitPx, sz, oid, timestamp, origSz, cloid }, status, statusTimestamp } } = JSON.parse(envelope.text);
+  const raw = JSON.stringify({ channel: "orderUpdates", data: [{ order: { coin, side, limitPx, sz, oid, timestamp, origSz, cloid,
+    ...(reduce_only !== undefined && { reduceOnly: reduce_only }) }, status, statusTimestamp }] });
+  const access = { ...f.access, network: "MAINNET" } as const;
+  run_transaction(f.db, "write", 1, undefined, () => testnet_reconciliation_operations.apply_mainnet_account_event.run(f.db, {
+    access, binding_ref: f.binding_ref, channel: "orderUpdates", raw, observed_at_ms: Date.now(), notify_telegram: false,
+  }));
+}
+
+test("Mainnet WS rejects an explicit reduce-only mismatch and accepts a matching update", async t => {
+  const f = await create_fixture_for_tests(t, { network: "MAINNET" });
+  const opened = f.order_for_tests("open", "1", f.sent_at + 10);
+  apply_mainnet_order_update_for_tests(f, opened, true);
+  assert.equal(f.order(), undefined);
+  apply_mainnet_order_update_for_tests(f, opened, false);
+  assert.equal(f.order()?.status, "open");
+});
+
+test("Mainnet WS cannot book a fill after a REST identity conflict survives restart", async t => {
+  const f = await create_fixture_for_tests(t, { network: "MAINNET" });
+  const at = f.sent_at + 20;
+  const mismatch = f.order_for_tests("open", "1", at, { native: { reduceOnly: true } });
+  assert.equal(f.place.run([mismatch]).state, "conflict");
+  await f.restart_for_tests();
+  apply_mainnet_order_update_for_tests(f, f.order_for_tests("open", "0.8", at + 10), false);
+  const access = { ...f.access, network: "MAINNET" } as const;
+  const raw = JSON.stringify({ channel: "userFills", data: { user: access.account_address, fills: [f.fill_for_tests(at + 10, "0.2")] } });
+  run_transaction(f.db, "write", 1, undefined, () => testnet_reconciliation_operations.apply_mainnet_account_event.run(f.db, {
+    access, binding_ref: f.binding_ref, channel: "userFills", raw, observed_at_ms: Date.now(), notify_telegram: false,
+  }));
+  assert.equal(f.db.prepare("SELECT count(*) n FROM context_records WHERE source='hyperliquid:mainnet:ws_fill_candidate'").get()?.n, 1);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
+  assert.deepEqual(f.place.notices_for_tests(), ["manual_review"]);
+});
+
+test("Mainnet REST supplements a same-timestamp WS placement with the evidence needed for cancel", async t => {
+  const f = await create_fixture_for_tests(t, { network: "MAINNET" });
+  const opened = f.order_for_tests("open", "0.7", f.sent_at + 10);
+  function cancel_evidence_for_tests() {
+    return f.db.prepare(`SELECT r.source,r.content_json->>'$.fact.client_order_id' cloid,r.content_json->>'$.details.reduce_only' reduce_only
+      FROM orders o JOIN context_records r ON r.id=o.last_observation_id AND r.account_id=o.account_id AND r.session_id=o.origin_session_id
+      WHERE o.attempt_id=? AND r.content_json->>'$.fact.exchange_order_id'=o.exchange_order_id
+        AND r.content_json->>'$.fact.status'=o.status AND r.content_json->>'$.fact.exchange_updated_at'=o.exchange_updated_at`).get(f.place.attempt_ref);
+  }
+  apply_mainnet_order_update_for_tests(f, opened);
+  assert.equal(cancel_evidence_for_tests()?.source, "hyperliquid:mainnet:ws_order_updates");
+  assert.equal(f.place.run([opened]).state, "succeeded");
+  apply_mainnet_order_update_for_tests(f, opened);
+  assert.deepEqual({ ...cancel_evidence_for_tests() }, { source: "hyperliquid:mainnet:rest_order_status", cloid: f.parent.cloid, reduce_only: 0 });
+});
+
+test("Mainnet reconnect wakes sent cancel jobs and a protected cancel deduplicates evidence before settling from its receipt", async t => {
+  const f = await create_fixture_for_tests(t, { network: "MAINNET", grouped: true });
+  const opened = f.cancel_at - 100;
+  const child = { identity: f.take_profit, oid: 43 };
+  const child_open = f.order_for_tests("open", "1", opened, child);
+  f.place.run([f.order_for_tests("filled", "0", opened), child_open], [f.fill_for_tests(opened, "1")]);
+  const cancel = f.cancel_protection_for_tests(child.identity, child.oid, opened, "acknowledged");
+  const postpone_until = Date.now() + 60_000;
+  f.db.prepare("UPDATE jobs SET available_at=? WHERE attempt_id=?").run(postpone_until, cancel.attempt_ref);
+  const available_at = () => f.db.prepare("SELECT available_at FROM jobs WHERE attempt_id=?").get(cancel.attempt_ref)?.available_at;
+  const access = { ...f.access, network: "MAINNET" } as const;
+  const wake = (binding_ref: string) => run_transaction(f.db, "write", 1, undefined, () =>
+    testnet_reconciliation_operations.wake_mainnet_reconciliation_if_current.run(f.db, { access, binding_ref }));
+  wake(randomUUID());
+  assert.equal(available_at(), postpone_until);
+  wake(f.binding_ref);
+  assert.ok(z.int().parse(available_at()) <= Date.now());
+
+  assert.equal(cancel.run([child_open], null).state, "unknown");
+  assert.equal(cancel.run([child_open], null).state, "unknown");
+  const evidence_count = () => f.db.prepare(`SELECT count(*) n FROM context_records WHERE source='hyperliquid:mainnet:cancel_target_status'
+    AND scope_json->>'attempt_ref'=?`).get(cancel.attempt_ref)?.n;
+  assert.equal(evidence_count(), 1);
+  await f.restart_for_tests();
+  const canceled = f.order_for_tests("canceled", "1", f.cancel_at + 20, child);
+  assert.equal(cancel.run([canceled], null).state, "succeeded");
+  assert.equal(cancel.job(), "succeeded");
+  assert.equal(evidence_count(), 2);
+});
 
 function triggered_limit_for_tests(at: number, order_type: "Take Profit Limit" | "Stop Limit" = "Take Profit Limit") {
   return { timestamp: at, orderType: order_type, isTrigger: false, triggerPx: "0", triggerCondition: "Triggered", tif: "Gtc" };
