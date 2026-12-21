@@ -8,7 +8,8 @@ import { z } from "zod";
 import { discussion_input_prefix } from "../../src/adapters/http/protocol.js";
 import { is_model_session_context_current } from "../../src/context/conversation.js";
 import { list_input_watch_registrations } from "../../src/context/session-search.js";
-import { parse_session_reply } from "../../src/contracts/conversation.js";
+import { parse_session_reply, session_account_facts_result } from "../../src/contracts/conversation.js";
+import { account_directory, account_directory_path, exchange_path, exchange_preview, exchange_receipt } from "../../src/contracts/exchange-connections.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id, user_id } from "../scenarios/telegram-fixture.js";
 
@@ -58,7 +59,8 @@ async function listen_for_tests(t: TestContext, callback: (body: string, path: s
   return String(address.port);
 }
 
-async function setup_for_tests(t: TestContext, respond: (body: string, res: ServerResponse) => void, telegram?: Awaited<ReturnType<typeof create_telegram_fixture_for_tests>>) {
+async function setup_for_tests(t: TestContext, respond: (body: string, res: ServerResponse) => void,
+  telegram?: Awaited<ReturnType<typeof create_telegram_fixture_for_tests>>, fixture?: { core_entry: string; env: NodeJS.ProcessEnv }) {
   const app = await create_core_fixture_for_tests(t);
   const requests: string[] = [];
   const port = await listen_for_tests(t, async (body, path, res) => {
@@ -70,7 +72,7 @@ async function setup_for_tests(t: TestContext, respond: (body: string, res: Serv
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
   const env = { ...tools, HRAFN_DB_PATH: app.db, TEST_MODEL_KEY: randomUUID(), TEST_MODEL: model,
     TEST_MODEL_URL: `http://127.0.0.1:${port}`, TEST_MODEL_TIMEOUT: "2000" };
-  const core = await app.start({ ...tools, ...telegram?.env_for_database(app.db) });
+  const core = await app.start({ ...tools, ...telegram?.env_for_database(app.db), ...fixture?.env }, fixture?.core_entry);
   const db = new DatabaseSync(app.db, { timeout: 1000 });
   t.after(() => db.close());
   async function start_agent(options: NodeJS.ProcessEnv = {}) {
@@ -98,6 +100,144 @@ async function setup_for_tests(t: TestContext, respond: (body: string, res: Serv
   const state = (id: string) => db.prepare("SELECT semantic_status FROM inbox_events WHERE source_event_id=?").get(id)?.semantic_status;
   return { ...app, database: app.db, db, core, tools, requests, start_agent, create, post, send, result, state };
 }
+
+test("Telegram Session refreshes only the bound account through the model and persists read receipts", async t => {
+  const telegram = await create_telegram_fixture_for_tests(t);
+  const master = `0x${"31".repeat(20)}`;
+  const subaccount = `0x${"32".repeat(20)}`;
+  const management_token = randomUUID();
+  const calls: string[] = [];
+  let quantity = "-0.125";
+  const port = await listen_for_tests(t, async (body, path, res) => {
+    assert.equal(path, "/info");
+    const { type, user } = JSON.parse(body);
+    const send = (value: unknown) => res.end(JSON.stringify(value));
+    if (type === "userRole" || type === "subAccounts") {
+      assert.equal(user, master);
+      return void send(type === "userRole" ? { role: "user" }
+        : [{ master, subAccountUser: subaccount, name: "Synthetic subaccount" }]);
+    }
+    assert.equal(user, subaccount);
+    calls.push(type);
+    switch (type) {
+      case "clearinghouseState": return void send({ user, time: Date.now(), assetPositions: [{ position: { coin: "BTC", szi: quantity } }],
+        marginSummary: { accountValue: "12.5", totalMarginUsed: "1.2" } });
+      case "openOrders": return void send([{ oid: 71, coin: "BTC", side: "A", sz: "0.1", limitPx: "99000" }]);
+      case "userAbstraction": return void send("unifiedAccount");
+      case "spotClearinghouseState": return void send({ time: Date.now(), user, balances: [{ coin: "USDC", token: 0, total: "12.5", hold: "1.2" }],
+        tokenToAvailableAfterMaintenance: [[0, "11.3"]] });
+      default: assert.fail(`Unexpected query ${type}`);
+    }
+  });
+  const name = "get_account_facts";
+  const returned: (z.infer<typeof session_account_facts_result> & { request: string })[] = [];
+  const app = await setup_for_tests(t, (body, res) => {
+    const { tools, messages, system } = JSON.parse(body);
+    assert.deepEqual(tools.find((entry: { name: string }) => entry.name === name)?.input_schema,
+      { type: "object", properties: {}, additionalProperties: false });
+    assert.match(system, /call get_account_facts with \{\}/u);
+    if (messages.length === 1) return answer(res, [tool(name, {}, "account-read")]);
+    assert.deepEqual(messages[1].content, [tool(name, {}, "account-read")]);
+    const [result] = messages[2].content;
+    assert.equal(result.tool_use_id, "account-read");
+    assert.equal(result.is_error, undefined);
+    assert.doesNotMatch(body, /credential_config_ref|external_account_id|read_authorization_json|account_value/u);
+    for (const private_value of [telegram.token, management_token, master, subaccount]) assert.ok(!body.includes(private_value));
+    returned.push({ ...session_account_facts_result.parse(JSON.parse(result.content)), request: body });
+    return answer(res, [tool("record_input_processing", { kind: "done", basis: "Read collected by the test",
+      outcome: { kind: "no_reply", reason: "already_addressed", explanation: "Synthetic query" } })]);
+  }, telegram, { core_entry: "tests/scenarios/exchange-connection-core.ts", env: { C2_MAINNET_PORT: port,
+    C2_TESTNET_PORT: String(await reserve_port_for_tests()), CONFIG_AUTH_TOKEN: management_token } });
+  async function configure_for_tests(path: string, body?: object) {
+    const response = await fetch(`http://127.0.0.1:${app.port}${path}`, {
+      headers: { authorization: `Bearer ${management_token}`, ...(path === exchange_path && { "Idempotency-Key": randomUUID() }),
+        ...(body && { "content-type": "application/json" }) },
+      ...(body && { method: "POST", body: JSON.stringify(body) }), signal: AbortSignal.timeout(6000),
+    });
+    assert.equal(response.status, 200, await response.clone().text());
+    return response.json();
+  }
+  const versioned = { schema_version: z.literal(1) };
+  async function apply_exchange_change_for_tests(edit: object) {
+    const preview = await configure_for_tests(`${exchange_path}/preview`, edit);
+    const { expected_version, preview_id } = exchange_preview.extend(versioned).parse(preview);
+    const connected = exchange_receipt.extend(versioned).parse(await configure_for_tests(exchange_path,
+      { edit, expected_version, preview_id, confirmed: true }));
+    assert.equal(connected.apply_state, "applied");
+    return connected.connection_ref;
+  }
+  const connection_ref = await apply_exchange_change_for_tests({ action: "connect", target: {
+    exchange: "hyperliquid", network: "MAINNET", master_address: master,
+  } });
+  await apply_exchange_change_for_tests({ action: "sync", connection_ref });
+  const { accounts } = account_directory.extend(versioned).parse(await configure_for_tests(account_directory_path));
+  const selected = accounts.find(account => account.address === subaccount);
+  assert.ok(selected);
+  assert.equal(selected.role, "sub");
+  const { account_ref } = selected;
+  telegram.updates.push(telegram_message_for_tests(1, "/session account read", { thread: topic_id }));
+  await wait_for_for_tests(() => !!app.db.prepare("SELECT 1 FROM trading_sessions").get());
+  const session = z.uuid().parse(app.db.prepare("SELECT id FROM trading_sessions").get()?.id);
+  await app.start_agent();
+  async function query_for_tests(id: number) {
+    telegram.updates.push(telegram_message_for_tests(id, "查询本会话持仓、挂单和保证金", { thread: topic_id }));
+    await wait_for_for_tests(() => app.state(String(id)) === "processed");
+    const row = app.db.prepare(`SELECT t.result_json,t.idempotency_key,t.canonical_call_id,e.id input_ref FROM tool_calls t
+      JOIN inbox_events e ON e.id=t.input_id WHERE e.source_event_id=? AND t.tool_name=? AND t.status='succeeded'`).get(String(id), name);
+    assert.ok(row);
+    assert.equal(row.idempotency_key, null);
+    assert.equal(row.canonical_call_id, null);
+    assert.equal(app.db.prepare("SELECT 1 FROM outbox_messages WHERE dedupe_key=?").get(`telegram:reply:${row.input_ref}`), undefined);
+    const last = returned.at(-1);
+    assert.ok(last);
+    const { request, ...value } = last;
+    assert.deepEqual(JSON.parse(String(row.result_json)), value);
+    return { account: value.account, request, input_ref: String(row.input_ref) };
+  }
+  async function change_grant_for_tests(action: "grant" | "revoke", expected_revision: number) {
+    const response = await app.api(`/v1/accounts/${account_ref}/read-authorization`, { method: "POST",
+      body: { action, expected_revision, confirmed: true } });
+    assert.equal(response.status, 200);
+    assert.equal(z.object({ account_facts: z.boolean() }).parse(await response.json()).account_facts, action === "grant");
+  }
+  assert.deepEqual((await query_for_tests(2)).account, { status: "unknown", reason: "no_active_binding" });
+  assert.deepEqual(calls, []);
+  await change_grant_for_tests("grant", 0);
+  const draft = await app.post(session, { kind: "account_bind", account_ref });
+  const binding = await app.post(session, z.looseObject({}).parse(draft.approve));
+  assert.equal(binding.state, "active");
+  const first = await query_for_tests(3);
+  assert.partialDeepStrictEqual(first.account, { account_ref, binding_ref: binding.binding_ref, status: "current", network: "MAINNET",
+    positions: { kind: "known", value: [{ market: "BTC", side: "short", quantity: "0.125" }] },
+    open_orders: { kind: "known", value: [{ exchange_order_id: "71", market: "BTC", side: "sell", remaining_quantity: "0.1" }] },
+    balances: { kind: "known", value: [{ asset: "USDC", total: "12.5", available: "11.3" }] } });
+  quantity = "-0.250";
+  const second = await query_for_tests(4);
+  assert.partialDeepStrictEqual(second.account, { status: "current", positions: { kind: "known", value: [{ quantity: "0.250" }] } });
+  assert.deepEqual(calls.sort(), ["clearinghouseState", "clearinghouseState", "openOrders", "openOrders",
+    "spotClearinghouseState", "spotClearinghouseState", "userAbstraction", "userAbstraction"]);
+  for (const observation of [first.account, second.account]) {
+    assert.ok("source" in observation);
+    assert.partialDeepStrictEqual({ ...app.db.prepare("SELECT session_id,account_id,source FROM context_records WHERE id=?")
+      .get(observation.source.record_ref) }, { session_id: session, account_id: account_ref, source: "hyperliquid:MAINNET:account" });
+  }
+  assert.ok("margin" in second.account);
+  const cached = await app.api(`/v1/sessions/${session}/facts`);
+  assert.equal(cached.status, 200);
+  const cached_account = session_account_facts_result.shape.account.parse(z.object({ account: z.unknown() }).parse(await cached.json()).account);
+  assert.ok("margin" in cached_account);
+  assert.deepEqual(second.account.margin, cached_account.margin);
+  const current = () => is_model_session_context_current(app.db, session, second.input_ref, second.request);
+  assert.equal(current(), true);
+  assert.equal(is_model_session_context_current(app.db, randomUUID(), second.input_ref, second.request), false);
+  await change_grant_for_tests("revoke", 1);
+  assert.equal(current(), false);
+  assert.deepEqual((await query_for_tests(5)).account, { status: "unknown", reason: "no_read_authorization" });
+  assert.equal(calls.length, 8);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key LIKE 'position-review:%'").get()?.n, 0);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM proposal_items WHERE kind='order'").get()?.n, 0);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+});
 
 const memory_request = z.object({ messages: z.array(z.object({ role: z.string(), content: z.unknown() })) });
 const ema_preference = "这次临时看 EMA20，帮我记住这个偏好。";
@@ -837,6 +977,8 @@ for (const [stop_reason, max_tokens] of [["tool_use"], ["max_tokens"], ["tool_us
     assert.equal(models().length, 2);
     const sent_requests = app.requests.map(body => JSON.parse(body));
     assert.equal(sent_requests.length, 4);
+    assert.deepEqual(sent_requests.map(request => request.tools.some((entry: { name: string }) => entry.name === "get_account_facts")),
+      [false, false, true, false]);
     for (const request of sent_requests) {
       assert.equal(Object.hasOwn(request, "max_tokens"), max_tokens !== undefined);
       assert.equal(request.max_tokens, max_tokens);

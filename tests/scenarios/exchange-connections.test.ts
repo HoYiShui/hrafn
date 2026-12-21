@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
+import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { WebSocketServer } from "ws";
 import { z } from "zod";
@@ -33,6 +34,7 @@ async function start_exchange_fixture_for_tests(t: TestContext, network: z.infer
   const calls: { type: string; user: string }[] = [];
   const sync_gates = new Map<string, Promise<void>>();
   const quantities = new Map([[sub_a, "11.001"], [sub_b, "22.002"], [sub_c, "33.003"]]);
+  const unified = new Map<string, { perp_time: number; spot: unknown; orders: unknown }>();
   const server = createServer(async (request, response) => {
     assert.equal(request.method, "POST");
     assert.equal(request.url, "/info");
@@ -47,16 +49,25 @@ async function start_exchange_fixture_for_tests(t: TestContext, network: z.infer
     }
     assert.ok(user);
     calls.push({ type, user });
+    const snapshot = unified.get(user);
     if (type === "userRole") send({ role: rosters.has(user) ? "user" : "subAccount" });
     else if (type === "subAccounts") {
       await sync_gates.get(user);
       send(rosters.get(user) ?? null);
-    } else if (type === "openOrders") send([]);
+    } else if (type === "userAbstraction") send(snapshot ? "unifiedAccount" : "default");
+    else if (type === "spotClearinghouseState") {
+      assert.ok(snapshot);
+      send(snapshot.spot);
+    } else if (type === "openOrders") send(snapshot?.orders ?? []);
     else {
       assert.equal(type, "clearinghouseState");
-      const quantity = quantities.get(user);
-      assert.ok(quantity, `unexpected account read for ${user}`);
-      send({ time: Date.now(), assetPositions: [{ position: { coin: "SOL", szi: quantity } }] });
+      if (snapshot) {
+        send({ time: snapshot.perp_time, withdrawable: "0", assetPositions: [] });
+      } else {
+        const quantity = quantities.get(user);
+        assert.ok(quantity, `unexpected account read for ${user}`);
+        send({ time: Date.now(), assetPositions: [{ position: { coin: "SOL", szi: quantity } }] });
+      }
     }
   });
   const sockets = new WebSocketServer({ server });
@@ -83,7 +94,7 @@ async function start_exchange_fixture_for_tests(t: TestContext, network: z.infer
     if (!process.stdout.includes('"kind":"core_ready"')) assert.fail((await process.finished).stderr);
     return process;
   }
-  return { core, start, rosters, calls, sync_gates, management_token };
+  return { core, start, rosters, calls, sync_gates, management_token, unified };
 }
 
 const versioned = { schema_version: z.literal(1) };
@@ -231,6 +242,61 @@ test("CLI and Core isolate Hyperliquid wallets, Session reads and discovery fail
   await check_quantity(session_b, "22.002");
   assert.equal(core_process.child.exitCode, null);
   assert.ok(calls.every(call => call.user !== sub_c));
+});
+
+test("authorized mainnet unified account facts persist balances and orders independently of the perp clock", { timeout: 30_000 }, async t => {
+  const { core, start, calls, management_token, unified } = await start_exchange_fixture_for_tests(t);
+  await start();
+  const { change, list_accounts, post_session, bind, grant, facts } = get_exchange_test_client(core, management_token);
+  const { receipt: { connection_ref } } = await change(["exchange", "connect", "hyperliquid", "--network", "MAINNET", "--master", master_a]);
+  await change(["exchange", "sync", connection_ref]);
+  const account_ref = (await list_accounts()).find(row => row.address === sub_a)?.account_ref;
+  assert.ok(account_ref);
+  const { session_ref } = await post_session("/v1/sessions", { name: "Unified wallet" });
+  assert.equal((await grant(account_ref, "grant", 0)).revision, 1);
+  await bind(session_ref, account_ref);
+  assert.equal((await facts(session_ref)).account.reason, "not_observed");
+
+  const spot = { balances: [{ coin: "USDC", token: 0, total: "40", hold: "4" }],
+    tokenToAvailableAfterMaintenance: [[0, "30"]] };
+  const perp_time = Date.now();
+  unified.set(sub_a, { perp_time, spot, orders: [{ oid: 5, coin: "BTC", side: "A", sz: "0.01", limitPx: "70000" }] });
+  const first = (await facts(session_ref, true)).account;
+  assert.equal(first.status, "current");
+  assert.deepEqual(first.balances, { kind: "known", value: [{ asset: "USDC", total: "40", available: "30" }] });
+  assert.deepEqual(first.positions, { kind: "known", value: [] });
+  assert.deepEqual(first.open_orders, { kind: "known", value: [{ exchange_order_id: "5", market: "BTC", side: "sell",
+    remaining_quantity: "0.01", price: { kind: "known", value: "70000" } }] });
+  assert.deepEqual((await facts(session_ref)).account, first);
+  using db = new DatabaseSync(core.db, { readOnly: true, timeout: 1000 });
+  const row = db.prepare(`SELECT source,source_revision,content_json FROM context_records WHERE id=?`).get(first.source.record_ref);
+  assert.equal(row?.source, "hyperliquid:MAINNET:account");
+  assert.equal(row?.source_revision, `${perp_time}000`);
+  const saved = JSON.parse(z.string().parse(row?.content_json)).data;
+  assert.equal(saved.reported.withdrawable, "0");
+  assert.equal(saved.hyperliquid_mainnet.spot.source_time_us, null);
+  assert.equal(saved.additional.source_time_us, null);
+
+  const new_spot = { ...spot, tokenToAvailableAfterMaintenance: [[0, "28"]] };
+  unified.set(sub_a, { perp_time, spot: new_spot, orders: [] });
+  const updated = (await facts(session_ref, true)).account;
+  assert.equal(updated.status, "current");
+  assert.notEqual(updated.source.record_ref, first.source.record_ref);
+  assert.equal(updated.source_time_us, first.source_time_us);
+  assert.deepEqual(updated.balances, { kind: "known", value: [{ asset: "USDC", total: "40", available: "28" }] });
+  assert.deepEqual(updated.open_orders, { kind: "known", value: [] });
+  assert.deepEqual((await facts(session_ref)).account, updated);
+
+  unified.set(sub_a, { perp_time, spot: { ...new_spot, time: perp_time - 31_000 }, orders: [] });
+  const stale = (await facts(session_ref, true)).account;
+  assert.equal(stale.status, "current");
+  assert.deepEqual(stale.balances, { kind: "unknown", reason: "stale" });
+  assert.deepEqual(stale.open_orders, { kind: "known", value: [] });
+  assert.deepEqual((await facts(session_ref)).account, stale);
+  const count = calls.length;
+  await grant(account_ref, "revoke", 1);
+  for (const refresh of [false, true]) assert.equal((await facts(session_ref, refresh)).account.reason, "no_read_authorization");
+  assert.equal(calls.length, count);
 });
 
 test("startup import preserves a Testnet binding and interrupted sync cannot restore access", { timeout: 120_000 }, async t => {

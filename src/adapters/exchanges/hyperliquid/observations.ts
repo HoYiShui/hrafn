@@ -43,14 +43,15 @@ function parse_testnet_protection_order(order: z.output<typeof detailed_order>):
 
 export const native_order_status = z.enum(["open", "filled", "canceled", "triggered", "rejected", "marginCanceled",
   "vaultWithdrawalCanceled", "openInterestCapCanceled", "selfTradeCanceled", "reduceOnlyCanceled", "siblingFilledCanceled",
-  "delistedCanceled", "liquidatedCanceled", "scheduledCancel", "tickRejected", "minTradeNtlRejected", "perpMarginRejected",
+  "delistedCanceled", "liquidatedCanceled", "outcomeSettledCanceled", "scheduledCancel", "internalCancel",
+  "tickRejected", "minTradeNtlRejected", "perpMarginRejected",
   "reduceOnlyRejected", "badAloPxRejected", "iocCancelRejected", "badTriggerPxRejected", "marketOrderNoLiquidityRejected",
   "positionIncreaseAtOpenInterestCapRejected", "positionFlipAtOpenInterestCapRejected", "tooAggressiveAtOpenInterestCapRejected",
-  "openInterestIncreaseRejected", "insufficientSpotBalanceRejected", "oracleRejected", "perpMaxPositionRejected"]);
+  "openInterestIncreaseRejected", "insufficientSpotBalanceRejected", "oracleRejected", "perpMaxPositionRejected", "tooManyOpenOrdersRejected"]);
 const status_fields = { status: native_order_status, statusTimestamp: wire_time };
 const rest_order = z.discriminatedUnion("status", [z.object({ status: z.literal("unknownOid") }),
   z.object({ status: z.literal("order"), order: z.object({ order: detailed_order, ...status_fields }) })]);
-const ws_order = z.object({ order: basic_order, ...status_fields });
+const ws_order = z.object({ order: basic_order.extend({ reduceOnly: z.boolean().optional() }), ...status_fields });
 const ws_orders = z.object({ channel: z.literal("orderUpdates"), data: z.array(z.looseObject({ order: z.looseObject({ coin }) })) });
 const ws_fills = z.object({ channel: z.literal("userFills"), data: z.object({ user: address,
   isSnapshot: z.boolean().optional(), fills: z.array(z.object({ coin }).passthrough()) }) });
@@ -84,7 +85,7 @@ export type OrderObservation = Readonly<{ fact: OrderFact } & (
       trigger_price: z.output<typeof nonnegative_decimal>; reduce_only: boolean; position_tpsl: boolean; children: readonly unknown[];
       time_in_force?: string | null | undefined; order_type?: string | null | undefined; trigger_condition?: string | null | undefined;
       protection_order?: ProtectionOrder }> } |
-  { source: "ws_order_updates" }
+  { source: "ws_order_updates"; reduce_only?: boolean }
 )>;
 export type Observation = Readonly<{ scope: AccountScope; observed_at_ms: z.output<typeof timestamp_ms>;
   market: string; raw_json: string } & (
@@ -118,7 +119,7 @@ function parse_order_fact(scope: AccountScope, row: z.output<typeof ws_order>, o
     if (order.sz !== "0") throw new Error("Hyperliquid filled order has a remainder");
     fact_status = "filled";
     filled_quantity = order.origSz;
-  } else if (status === "canceled" || status.endsWith("Canceled") || status === "scheduledCancel") {
+  } else if (status === "canceled" || status.endsWith("Canceled") || status === "scheduledCancel" || status === "internalCancel") {
     fact_status = "cancelled";
     if (scope.network === "replay" && order.sz !== "0") {
       filled_quantity = nonnegative_decimal.parse(new Finance(order.origSz).minus(order.sz).toFixed());
@@ -138,14 +139,14 @@ export type TestnetFillRange = { start_ms: number; end_ms: number };
 
 export function parse_testnet_fill_page(expected_scope: AccountScope, input: ObservationEnvelope, range: TestnetFillRange) {
   const { scope, market, observed_at_ms, source, text } = observation_envelope.parse(input);
-  if (source !== "rest_fills" || scope.network !== "testnet" || !is_same_account(expected_scope, scope)) {
-    throw new Error("Hyperliquid Testnet fill page identity mismatch");
+  if (source !== "rest_fills" || scope.network === "replay" || !is_same_account(expected_scope, scope)) {
+    throw new Error("Hyperliquid fill page identity mismatch");
   }
   const rows = testnet_fill_rows.parse(parse_native_json(text));
   for (const row of rows) {
     const time = wire_time.parse(row.time);
     if (time < range.start_ms || time > range.end_ms || time > observed_at_ms) {
-      throw new Error("Hyperliquid Testnet fill is outside its query range");
+      throw new Error("Hyperliquid fill is outside its query range");
     }
   }
   const fills = rows.filter(row => row.coin === market).map(row => parse_fill_fact(scope, row, observed_at_ms));
@@ -179,7 +180,7 @@ export function parse_exchange_observation(expected_scope: AccountScope, input: 
       }
       const details = { is_trigger: order.isTrigger, trigger_price: order.triggerPx, reduce_only: order.reduceOnly,
         position_tpsl: order.isPositionTpsl, children: order.children,
-        ...(scope.network === "testnet" && {
+        ...(scope.network !== "replay" && {
           time_in_force: parse_optional_native_order_text(order.tif), order_type: parse_optional_native_order_text(order.orderType),
           trigger_condition: parse_optional_native_order_text(order.triggerCondition),
           ...((order.isTrigger || order.triggerCondition === "Triggered") && { protection_order: parse_testnet_protection_order(order) }),
@@ -188,8 +189,11 @@ export function parse_exchange_observation(expected_scope: AccountScope, input: 
         fact: parse_order_fact(scope, result.order, observed_at_ms) }] };
     }
     case "ws_order_updates": {
-      const orders = ws_orders.parse(raw).data.filter(row => row.order.coin === requested_market)
-        .map(row => ({ source, fact: parse_order_fact(scope, ws_order.parse(row), observed_at_ms) }));
+      const orders = ws_orders.parse(raw).data.filter(row => row.order.coin === requested_market).map(row => {
+        const update = ws_order.parse(row);
+        const reduce_only = update.order.reduceOnly;
+        return { source, fact: parse_order_fact(scope, update, observed_at_ms), ...(reduce_only !== undefined && { reduce_only }) };
+      });
       return { ...metadata, kind: "orders", source, orders };
     }
   }

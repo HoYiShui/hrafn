@@ -6,7 +6,7 @@ import {
 import { api_port, api_token, loopback } from "../adapters/http/protocol.js";
 import { get_config_directory } from "../config/private-json.js";
 import { telegram_chat_id, telegram_topic_id, telegram_user_id } from "../adapters/telegram/protocol.js";
-import { testnet_grant_config, testnet_read_config } from "../contracts/hl-testnet.js";
+import { mainnet_grant_config, mainnet_read_config, testnet_grant_config, testnet_read_config } from "../contracts/hl-testnet.js";
 import type { ParseError, Result } from "../contracts/protocols.js";
 import type { Role } from "./options.js";
 
@@ -19,7 +19,14 @@ const simulator_send_fields = {
   HRAFN_SIM_FAULT: simulator_fault.optional(),
   HRAFN_SIM_FILL_QUANTITIES: z.string().refine(value => simulator_fill_quantities.safeParse(value.split(",")).success).optional(),
 };
-const testnet_execution_fields = {
+const mainnet_read_fields = {
+  HRAFN_HL_MAINNET_READ: mainnet_read_config.optional(),
+  HRAFN_HL_MAINNET_NOTIFY: z.enum(["true", "false"]).optional(),
+};
+const hl_execution_fields = {
+  ...mainnet_read_fields,
+  HRAFN_HL_MAINNET_EXECUTE: z.enum(["true", "false"]).optional(),
+  HRAFN_HL_MAINNET_GRANT: mainnet_grant_config.optional(),
   HRAFN_HL_TESTNET_EXECUTE: z.enum(["true", "false"]).optional(),
   HRAFN_HL_TESTNET_NOTIFY: z.enum(["true", "false"]).optional(),
   HRAFN_HL_TESTNET_GRANT: testnet_grant_config.optional(),
@@ -70,7 +77,7 @@ const schemas = {
     ...shared_config,
     HRAFN_CONFIG_DIR: nonblank.refine(path => isAbsolute(path) && path !== "/" && !path.includes("\0")),
     ...simulator_send_fields,
-    ...testnet_execution_fields,
+    ...hl_execution_fields,
     API_HOST: z.literal(loopback).default(loopback),
     API_PORT: api_port.default(8000),
     API_AUTH_TOKEN: api_token.optional(),
@@ -86,6 +93,13 @@ const schemas = {
   }).superRefine((config, ctx) => {
     require_config_group(config, ["TOOL_RUNTIME_PORT", "TOOL_RUNTIME_TOKEN"], ctx);
     require_config_group(config, ["HRAFN_SIM_SEND_PORT", "HRAFN_SIM_SEND_TOKEN"], ctx);
+    if (config.HRAFN_HL_MAINNET_EXECUTE === "true") {
+      require_config_group(config, ["HRAFN_HL_MAINNET_EXECUTE", "HRAFN_HL_MAINNET_GRANT"], ctx);
+      if (config.HRAFN_SIM_SEND_PORT || config.HRAFN_HL_TESTNET_EXECUTE === "true"
+        || (config.HRAFN_MARKET && config.HRAFN_MARKET !== "hyperliquid")) {
+        ctx.addIssue({ code: "custom", path: ["HRAFN_HL_MAINNET_EXECUTE"], message: "isolated Mainnet execution required" });
+      }
+    }
     if (config.HRAFN_HL_TESTNET_EXECUTE === "true") {
       require_config_group(config, ["HRAFN_HL_TESTNET_EXECUTE", "HRAFN_HL_TESTNET_GRANT"], ctx);
     }
@@ -125,12 +139,19 @@ const schemas = {
   reconciler: z.object({
     kind: z.literal("reconciler"),
     HRAFN_DB_PATH: database_path,
+    ...mainnet_read_fields,
     HRAFN_HL_TESTNET_READ: testnet_read_config.optional(),
     HRAFN_HL_TESTNET_NOTIFY: z.enum(["true", "false"]).optional(),
     HRAFN_SIM_READ_PORT: simulator_env_port.optional(),
     HRAFN_SIM_READ_TOKEN: simulator_token.optional(),
   }).superRefine((config, ctx) => {
     require_config_group(config, ["HRAFN_SIM_READ_PORT", "HRAFN_SIM_READ_TOKEN"], ctx);
+    if (config.HRAFN_HL_MAINNET_NOTIFY === "true") {
+      require_config_group(config, ["HRAFN_HL_MAINNET_NOTIFY", "HRAFN_HL_MAINNET_READ"], ctx);
+    }
+    if (config.HRAFN_HL_MAINNET_READ && (config.HRAFN_SIM_READ_PORT || config.HRAFN_HL_TESTNET_READ)) {
+      ctx.addIssue({ code: "custom", path: ["HRAFN_HL_MAINNET_READ"], message: "isolated Mainnet reconciliation required" });
+    }
     if (config.HRAFN_HL_TESTNET_NOTIFY === "true") {
       require_config_group(config, ["HRAFN_HL_TESTNET_NOTIFY", "HRAFN_HL_TESTNET_READ"], ctx);
     }
@@ -172,6 +193,8 @@ export function build_role_env(role: Role, source: Readonly<NodeJS.ProcessEnv>):
     delete env.HYPERLIQUID_ACCOUNT_ADDRESS;
     delete env.HYPERLIQUID_NETWORK;
   }
+  if (env.HRAFN_HL_MAINNET_EXECUTE === "true") env.HRAFN_MARKET ??= "hyperliquid";
+  else delete env.HRAFN_HL_MAINNET_GRANT;
   if (env.HRAFN_HL_TESTNET_EXECUTE !== "true") delete env.HRAFN_HL_TESTNET_GRANT;
   if (env.HRAFN_HL_TESTNET_NOTIFY !== "true") delete env.HRAFN_HL_TESTNET_READ;
   return env;
@@ -200,7 +223,7 @@ const required_startup_fields = {
 export function parse_role_config_for_startup(role: Role, source: Readonly<NodeJS.ProcessEnv>): Result<RoleConfig, ParseError> {
   const parsed = parse_role_config(role, source);
   if (parsed.kind === "error") return parsed;
-  const required = parsed.value.kind === "reconciler" && parsed.value.HRAFN_HL_TESTNET_READ
+  const required = parsed.value.kind === "reconciler" && (parsed.value.HRAFN_HL_TESTNET_READ || parsed.value.HRAFN_HL_MAINNET_READ)
     ? ["HRAFN_DB_PATH"] : required_startup_fields[role];
   const missing = required.find(field => !Object.hasOwn(parsed.value, field));
   return missing === undefined ? parsed : { kind: "error", error: { path: [missing], reason: "missing configuration" } };

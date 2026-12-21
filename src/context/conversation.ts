@@ -1,7 +1,9 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { parse_session_reply, session_assistant_content, session_context_args, watch_registration_receipt } from "../contracts/conversation.js";
+import { parse_session_reply, session_account_facts_result, session_assistant_content, session_context_args,
+  watch_registration_receipt } from "../contracts/conversation.js";
+import { is_session_account_facts_readable } from "./facts.js";
 import { episode_evidence_source } from "../contracts/session-history.js";
 import type { SessionHistoryQuery } from "../contracts/session-search.js";
 import { market_watch_source } from "../contracts/watch.js";
@@ -331,7 +333,12 @@ const tool_result = z.object({ type: z.literal("tool_result"), content: z.string
   is_error: z.boolean().optional() });
 const register_watch_use = z.object({ type: z.literal("tool_use"), name: z.literal("register_watch"), id: z.string() });
 
+function is_account_facts_context(value: unknown) {
+  return typeof value === "object" && value !== null && "kind" in value && value.kind === "account_facts";
+}
+
 function get_tool_context(result: unknown): unknown[] {
+  if (is_account_facts_context(result)) return [result];
   const value = tool_context.safeParse(result);
   return value.success ? [JSON.parse(value.data.context_json)] : [];
 }
@@ -606,6 +613,13 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
   const pending = contexts.map(snapshot => ({ active, snapshot }));
   const checked_replies = new Set<string>();
   for (const { active, snapshot } of pending) {
+    if (is_account_facts_context(snapshot)) {
+      const result = session_account_facts_result.safeParse(snapshot);
+      if (!result.success) return false;
+      const { account } = result.data;
+      if ("source" in account && !is_session_account_facts_readable(db, session, account)) return false;
+      continue;
+    }
     if (typeof snapshot === "object" && snapshot !== null && "history_query" in snapshot
       && (!("input_ref" in snapshot) || snapshot.input_ref !== active)) return false;
     if (!is_session_history_snapshot_current(db, session, snapshot, read_record, batch)) return false;

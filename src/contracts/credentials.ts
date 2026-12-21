@@ -14,6 +14,6 @@ export type CredentialCommand = z.infer<typeof credential_command>;
 export const credential_result = z.strictObject({
   kind: z.literal("credentials"), purpose: credential_purpose,
   records: z.array(z.strictObject({ id: provider_name, status: z.enum(["configured", "disabled", "deleted"]),
-    kind: z.enum(["messages", "backpack_read", "hyperliquid_testnet_signing", "telegram"]),
+    kind: z.enum(["messages", "backpack_read", "hyperliquid_testnet_signing", "hyperliquid_mainnet_signing", "telegram"]),
     version: z.int().positive().optional(), bot_id: z.string().regex(/^\d+$/).optional() })),
 });

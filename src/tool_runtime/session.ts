@@ -111,8 +111,8 @@ function apply_session_command(db: DatabaseSync, input: SessionInput, action: z.
   route: Target, source: string): SessionResult | ReturnType<typeof get_topic_binding_status> | ReturnType<typeof replay_session_mark> {
   if (action.kind === "binding_status") return get_topic_binding_status(db, input.session_ref);
   if (action.kind === "create") {
-    const hint = route.channel === "telegram" ? "\n发送 /bind demo-open 或 /bind demo-empty。发送 /binding 查看当前绑定和解绑方式。" : "";
-    return { state: "created", text: `已建立 ${action.args.name}，Session ${input.session_ref}。\n请选择哪个合成账户用于此会话？demo-empty 为空，demo-open 已有持仓和挂单。可先确认系统，绑定另行确认。${hint}` };
+    const hint = route.channel === "telegram" ? "\n发送 /bind 账户编号 绑定已接入的账户，或发送 /bind demo-open 或 /bind demo-empty 体验模拟账户。发送 /binding 查看当前绑定和解绑方式。" : "";
+    return { state: "created", text: `已建立 ${action.args.name}，Session ${input.session_ref}。\n可先确认系统。请选择要绑定的账户并单独确认。绑定本身不授权交易。${hint}` };
   }
   if (action.kind === "invalid") return refuse_session_command("invalid_command", "格式有误，请检查 /system、/bind、/unbind 或 /withdraw 的参数。用 /binding 查询本话题，无需参数。放弃误发文本须指定一个输入编号。");
   if (action.kind === "invalid_recap") return refuse_session_command("invalid_command",

@@ -3,8 +3,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { simulator_account } from "../adapters/exchanges/simulator/protocol.js";
-import { account_facts, account_observation, get_freshness, market_facts, missing, session_facts,
-  source_version, type Observation } from "../contracts/facts.js";
+import { account_facts, account_observation, get_freshness, get_receipt_freshness, market_facts, missing,
+  session_facts, source_version, type Observation } from "../contracts/facts.js";
 import { read_grant_revision } from "../contracts/account-read.js";
 import { define_operation } from "../store/db-operation.js";
 import { exchange_network, wallet_address } from "../contracts/exchange-connections.js";
@@ -39,7 +39,22 @@ function get_scope(db: DatabaseSync, session_ref: string) {
   return { session_ref, account: account_scope.parse({ ...row, demo: has_demo_account(db, account_ref), ...(read_source && { read_source }) }) };
 }
 
-const input = z.strictObject({ scope, market: market_facts.extend({ network: z.string() }).nullable(),
+export function is_session_account_facts_readable(db: DatabaseSync, session_ref: string, facts: z.output<typeof account_facts>) {
+  const account = get_scope(db, session_ref)?.account;
+  if (!account || account.account_ref !== facts.account_ref || account.binding_ref !== facts.binding_ref
+    || account.generation !== facts.generation || account.exchange !== facts.exchange || account.network !== facts.network) return false;
+  const grant = get_read_grant_revision(account);
+  if (!account.demo && (grant === undefined || account.read_source?.kind === "disabled")) return false;
+  return !!db.prepare(`SELECT 1 FROM context_records r WHERE id=? AND revision=? AND kind='observation'
+    AND session_id=? AND account_id=? AND source=? AND observed_at=?
+    AND scope_json->>'$.binding_ref'=? AND scope_json->>'$.generation'=? AND scope_json->>'$.read_grant_revision' IS ?
+    AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)`)
+    .get(facts.source.record_ref, facts.source.revision, session_ref, account.account_ref,
+      account.demo ? "synthetic" : `${account.exchange}:${account.network}:account`, facts.observed_at_ms,
+      account.binding_ref, account.generation, account.demo ? null : grant ?? null);
+}
+
+const input = z.strictObject({ scope, market: market_facts.extend({ network: z.string() }).nullable(), account_only: z.literal(true).optional(),
   account: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("unavailable"), reason: z.string() }),
     z.strictObject({ kind: z.literal("stored") }), z.strictObject({ kind: z.literal("simulated") }),
     z.strictObject({ kind: z.literal("observed"), data: account_observation })]) });
@@ -70,8 +85,17 @@ function get_review_snapshot(record_ref: string, clock: string | null, { data, c
   return { record_ref, time_us: BigInt(clock), positions: positions.value };
 }
 
-function primary(data: Observation) {
-  return JSON.stringify([data.balances, data.positions, data.margin, data.reported]);
+function get_primary_account_fields(data: Observation, mainnet: boolean) {
+  // Mainnet spot balances have their own observation time.
+  return JSON.stringify([mainnet ? null : data.balances, data.positions, data.margin, data.reported]);
+}
+
+type MainnetRead = NonNullable<Observation["hyperliquid_mainnet"]>;
+function get_mainnet_account_field<T>(field: T, time: NonNullable<MainnetRead["spot"]>, requested_at_ms: number, now: number) {
+  const { observed_at_ms, source_time_us } = time;
+  const status = observed_at_ms < requested_at_ms ? "unknown" : source_time_us === null
+    ? get_receipt_freshness(observed_at_ms, now) : get_freshness(source_time_us, observed_at_ms, now);
+  return status === "current" ? field : missing(status === "unknown" ? "invalid_time" : status);
 }
 
 const simulated_content = z.object({ positions: simulator_account.shape.positions, open_orders: simulator_account.shape.open_orders,
@@ -108,7 +132,7 @@ function get_simulated_account_facts(db: DatabaseSync, account: AccountScope) {
   return facts.data;
 }
 
-function get_account_facts(db: DatabaseSync, account: AccountScope, request: FactRequest["account"]) {
+function get_account_facts(db: DatabaseSync, account: AccountScope, request: FactRequest["account"], account_only: boolean) {
   if (request.kind === "simulated") return account.demo ? get_simulated_account_facts(db, account) : unavailable("no_read_authorization");
   if (account.demo && request.kind === "unavailable") return unavailable(request.reason);
   const grant_revision = get_read_grant_revision(account);
@@ -116,6 +140,7 @@ function get_account_facts(db: DatabaseSync, account: AccountScope, request: Fac
   if (request.kind === "unavailable") return unavailable(request.reason);
   const { account_ref, session_ref, exchange, network, binding_ref, generation } = account;
   const now = Date.now();
+  const mainnet = exchange === "hyperliquid" && network === "MAINNET";
   const name = `${exchange}:${network}:account`;
   const latest = db.prepare(`SELECT r.id record_ref,r.revision,r.content_json,r.source_revision,r.session_id session_ref,
     json_extract(r.scope_json,'$.binding_ref') binding_ref,json_extract(r.scope_json,'$.generation') generation,
@@ -136,29 +161,54 @@ function get_account_facts(db: DatabaseSync, account: AccountScope, request: Fac
       if (watermark.binding_ref !== binding_ref) return unavailable("old_binding_observation");
       if (watermark.read_grant_revision !== grant_revision) return unavailable("old_authorization_observation");
       const prior = content.parse(JSON.parse(watermark.content_json));
-      conflict = clock === watermark.source_revision && !prior.conflict && primary(prior.data) !== primary(data);
-      append = conflict;
+      const same_clock = clock === watermark.source_revision;
+      conflict = same_clock && !prior.conflict && get_primary_account_fields(prior.data, mainnet) !== get_primary_account_fields(data, mainnet);
+      // Perp state can keep the same exchange timestamp while spot balances or orders change.
+      append = same_clock && !prior.conflict && (conflict || (mainnet && !!data.hyperliquid_mainnet));
     }
+    const incoming = mainnet ? data.hyperliquid_mainnet : undefined;
+    const saved = sample?.data.hyperliquid_mainnet;
+    if (!conflict && incoming && saved && incoming.requested_at_ms < saved.requested_at_ms) append = false;
     if (append) {
       const before = sample && previous?.session_ref === session_ref && previous.generation === generation
         && previous.superseded === 0 && previous.created_at_ms <= now
         ? get_review_snapshot(previous.record_ref, previous.source_revision, sample, previous.created_at_ms) : undefined;
       sample = { data, conflict };
       source = record(db, session_ref, { ...account, read_grant_revision: grant_revision }, name, clock, data.observed_at_ms, sample, now);
-      const after = get_review_snapshot(source.record_ref, clock, sample, now);
-      if (before && after) record_position_review(db, { scope: account, previous: before, current: after, now });
+      // An interactive account tool persists its observation without a separate position-review notification.
+      if (!account_only && before) {
+        const after = get_review_snapshot(source.record_ref, clock, sample, now);
+        if (after) record_position_review(db, { scope: account, previous: before, current: after, now });
+      }
     }
   }
   if (!sample || !source) return unavailable("not_observed");
   const { data, conflict } = sample;
-  const { observed_at_ms, source_time_us } = data;
+  const { observed_at_ms, source_time_us, additional } = data;
   const status = conflict ? "unknown" : get_freshness(source_time_us, observed_at_ms, now);
   const reason = conflict ? "source_conflict" : !source_time_us ? "missing_source_time" : status === "unknown" ? "invalid_time" : status;
   const current = status === "current";
+  const read = mainnet ? data.hyperliquid_mainnet : undefined;
+  let balances = current ? data.balances : missing(reason);
+  if (current && read?.spot) balances = get_mainnet_account_field(data.balances, read.spot, read.requested_at_ms, now);
+  let open_orders = current && !additional ? data.open_orders
+    : missing(additional?.kind === "openOrders" && !read ? "missing_source_time" : reason);
+  if (current && read && additional?.kind === "openOrders") {
+    open_orders = get_mainnet_account_field(data.open_orders, additional, read.requested_at_ms, now);
+    if (open_orders.kind !== "unknown" && open_orders.value.length) {
+      const owned = db.prepare(`SELECT o.id FROM orders o JOIN order_attempts a ON a.id=o.attempt_id
+        WHERE o.account_id=? AND o.origin_session_id=? AND a.binding_id=? AND o.exchange_namespace='perp'
+          AND o.attribution_source='submission' AND o.status IN ('open','partially_filled') AND o.exchange_order_id=?
+          AND a.request_json->>'mode'='hyperliquid_mainnet' AND a.request_json->>'market'=?`);
+      open_orders = { ...open_orders, value: open_orders.value.map(order => {
+        const row = owned.get(account_ref, session_ref, binding_ref, order.exchange_order_id, order.market);
+        return row ? { ...order, order_ref: z.uuid().parse(row.id) } : order;
+      }) };
+    }
+  }
   return account_facts.parse({ account_ref, binding_ref, generation, exchange, network, observed_at_ms, source_time_us,
-    source, status, reason, balances: current ? data.balances : missing(reason), positions: current ? data.positions : missing(reason),
-    margin: current ? data.margin : missing(reason), open_orders: current && !data.additional ? data.open_orders
-      : missing(data.additional?.kind === "openOrders" ? "missing_source_time" : reason) });
+    source, status, reason, balances, positions: current ? data.positions : missing(reason),
+    margin: current ? data.margin : missing(reason), open_orders });
 }
 
 export function record_market(db: DatabaseSync, session_ref: string, sample: FactRequest["market"]) {
@@ -209,7 +259,7 @@ export const fact_operations = {
     const current = get_scope(db, session_ref);
     if (!current) return null;
     const account = !isDeepStrictEqual(current, request.scope) ? unavailable("binding_or_grant_changed")
-      : !current.account ? unavailable("no_active_binding") : get_account_facts(db, current.account, request.account);
+      : !current.account ? unavailable("no_active_binding") : get_account_facts(db, current.account, request.account, request.account_only === true);
     const market = record_market(db, session_ref, request.market);
     const mark = missing("offline_replay_only");
     return session_facts.parse({ kind: "session_facts", session_ref, account, market, monitoring: false,

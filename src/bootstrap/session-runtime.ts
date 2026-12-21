@@ -35,7 +35,7 @@ type Simulation = { sender: ReturnType<typeof create_simulator_sender>; fault: S
 export async function start_session_runtime(database: string, sources: FactSources = { accounts: [] }, simulation?: Simulation,
   public_market: PublicMarketReader = create_hyperliquid_market(false), testnet_execution?: TestnetExecution) {
   const grants = testnet_execution?.get_send
-    ? testnet_execution.grants.filter(grant => !grant.connection_ref || testnet_execution.read_signer_permissions) : [];
+    ? testnet_execution.grants.filter(grant => grant.network === "MAINNET" || !grant.connection_ref || testnet_execution.read_signer_permissions) : [];
   const order_mode = { simulate: !!simulation, testnet: grants.length ? grants : undefined };
   const path = resolve_core_database(database);
   const lock = acquire_core_lock(path);
@@ -250,10 +250,15 @@ export async function start_session_runtime(database: string, sources: FactSourc
     async invoke_tool(args: z.input<typeof session_operations.register_session_tool.input>, signal: AbortSignal) {
       const saved = await db.execute("register_session_tool", args, signal);
       if (saved) return saved;
-      const market_result = is_market_tool(args.request.tool_name)
-        ? await public_market.read_market(market_tool.parse(args.request), signal) : undefined;
-      return with_session_entry(args.request.host.scope.session_ref,
-        () => db.execute("commit_session_tool", { ...args, ...order_mode, market_result }, signal));
+      const { request } = args;
+      const { session_ref } = request.host.scope;
+      const market_result = is_market_tool(request.tool_name)
+        ? await public_market.read_market(market_tool.parse(request), signal) : undefined;
+      const facts = request.tool_name === "get_account_facts"
+        ? await get_session_facts(session_ref, true, signal, { account_only: true }) : null;
+      const account_result = facts ? { kind: "account_facts" as const, account: facts.account } : undefined;
+      return with_session_entry(session_ref,
+        () => db.execute("commit_session_tool", { ...args, ...order_mode, market_result, account_result }, signal));
     },
     run_binding_work,
     invalidate_watch_if_inapplicable,
