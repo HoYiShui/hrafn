@@ -99,8 +99,13 @@ export const order_history_query = {
   },
 } as const;
 
+const history_fill_fee = history_fill.pick({ fee: true, fee_asset: true }).required();
+
 export const fill_history_query = {
-  columns: `f.id fill_ref,${attribution_fields},p.id order_ref,f.price,f.quantity,f.executed_at executed_at_ms`,
+  columns: `f.id fill_ref,${attribution_fields},p.id order_ref,f.price,f.quantity,f.executed_at executed_at_ms,f.fee,f.fee_asset,
+    (f.attribution_source='submission' AND f.exchange_namespace='perp' AND o.kind='observation' AND o.source IN (
+      'hyperliquid:mainnet:rest_fills','hyperliquid:mainnet:ws_fills','hyperliquid:testnet:rest_fills',
+      'hyperliquid:replay:rest_fills','hyperliquid:replay:ws_fills')) verified_fee_source`,
   scope: `FROM fills f ${fact_scope} JOIN context_records o ON o.id=f.observation_id
     ${fact_attribution} LEFT JOIN orders p ON p.id=f.order_id AND p.account_id=f.account_id
       AND EXISTS (SELECT 1 FROM context_records po WHERE po.id=p.last_observation_id AND ${is_readable_session_fact("p", "po")})
@@ -108,7 +113,11 @@ export const fill_history_query = {
       AND parent.origin_session_id IS NOT NULL AND parent.origin_session_id<>s.id)`,
   key: "f.rowid",
   account_scoped: true,
-  parse: (row: Row) => history_fill.parse(project_attribution(row)),
+  parse(row: Row) {
+    const { fee, fee_asset, verified_fee_source, ...fact } = row;
+    const reported_fee = verified_fee_source === 1 ? history_fill_fee.safeParse({ fee, fee_asset }).data : undefined;
+    return history_fill.parse({ ...project_attribution(fact), ...reported_fee });
+  },
 } as const;
 
 export function build_episode_context(db: DatabaseSync, session: string, grants: string) {

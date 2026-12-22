@@ -13,6 +13,7 @@ const keys = {
   provider: z.strictObject({ api_key: z.string() }),
   telegram: z.strictObject({ token: z.string() }),
   backpack_read: z.strictObject({ api_key: z.string(), api_secret: z.string() }),
+  hyperliquid_mainnet_signing: z.strictObject({ signing_key: z.string() }),
   hyperliquid_testnet_signing: z.strictObject({ signing_key: z.string() }),
 };
 

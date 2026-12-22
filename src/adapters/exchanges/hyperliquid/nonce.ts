@@ -3,7 +3,7 @@ import { address, timestamp_ms } from "./scope.js";
 import { get_latest_signing_nonce, validate_signing_window } from "./signing.js";
 
 // The caller commits the nonce and immutable request in the same write transaction.
-function allocate_nonce_if_available(db: DatabaseSync, network: "replay" | "testnet", signer_address: string,
+function allocate_nonce_if_available(db: DatabaseSync, network: "replay" | "testnet" | "mainnet", signer_address: string,
   now_ms: number, expires_after: number) {
   if (!db.isTransaction) throw new Error("Nonce allocation requires an attempt transaction");
   const signer = address.parse(signer_address);
@@ -23,6 +23,7 @@ export function allocate_replay_nonce(db: DatabaseSync, signer_address: string, 
   return nonce;
 }
 
-export function allocate_testnet_nonce_if_available(db: DatabaseSync, signer_address: string, now_ms: number, expires_after: number) {
-  return allocate_nonce_if_available(db, "testnet", signer_address, now_ms, expires_after);
+export function allocate_testnet_nonce_if_available(db: DatabaseSync, signer_address: string, now_ms: number, expires_after: number,
+  network: "mainnet" | "testnet" = "testnet") {
+  return allocate_nonce_if_available(db, network, signer_address, now_ms, expires_after);
 }

@@ -2,8 +2,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { fill_fact, native_order_status, type FillFact, type OrderObservation } from "../adapters/exchanges/hyperliquid/observations.js";
 import { Finance } from "../adapters/exchanges/wire.js";
-import { testnet_job } from "../contracts/hl-testnet.js";
-import { testnet_fill_evidence_version, type TestnetAttemptScope, type TestnetOrderIdentity } from "./hl-testnet-records.js";
+import { get_hl_job, get_hl_mode, get_hl_network } from "../contracts/hl-testnet.js";
+import { get_hl_account_network, testnet_fill_evidence_version, type TestnetAttemptScope, type TestnetOrderIdentity } from "./hl-testnet-records.js";
 
 const exchange_time = z.int().nonnegative();
 const order_snapshot = z.object({ oid: z.string(), cloid: z.string(), created_at: exchange_time, exchange_updated_at: exchange_time,
@@ -55,33 +55,35 @@ export function build_testnet_order_snapshot({ fact, details }: RestOrderStatus,
 
 export function list_testnet_order_snapshots_by_oid(db: DatabaseSync, row: TestnetAttemptScope & { sent_at: number }) {
   const by_oid = new Map<string, OrderSnapshot[]>();
+  const network = get_hl_account_network(db, row.account_ref);
+  const prefix = `hyperliquid:${get_hl_network(network)}:`;
   const records = db.prepare(`SELECT r.id observation_ref, r.content_json->>'$.fact.exchange_order_id' oid,
     r.content_json->>'$.fact.client_order_id' cloid,r.content_json->>'$.fact.created_at_ms' created_at,
     r.content_json->>'$.fact.exchange_updated_at' exchange_updated_at,
-    CASE WHEN r.source<>'hyperliquid:testnet:protection_type_pending' THEN r.content_json->>'$.fact.filled_quantity' END quantity,
+    CASE WHEN r.source<>$pending_type THEN r.content_json->>'$.fact.filled_quantity' END quantity,
     r.content_json->>'$.fact.native_status' native_status,r.content_json->>'$.fact.status' status,
     r.content_json->>'$.details.protection_order.order_type' order_type,
     CASE WHEN r.content_json->>'$.details.is_trigger'=1 THEN 'original'
       WHEN r.content_json->>'$.details.protection_order.kind' IN ('triggered','triggered_missing_type')
         OR r.content_json->'$.protection_trigger' IS NOT NULL THEN 'activated'
       ELSE 'limit' END shape,
-    r.source IN ('hyperliquid:testnet:cancel_preflight_status','hyperliquid:testnet:cancel_target_status',
-      'hyperliquid:testnet:protection_type_pending') auxiliary,
-    r.source='hyperliquid:testnet:protection_type_pending' pending_type,
-    CASE WHEN r.source='hyperliquid:testnet:cancel_preflight_status' AND r.content_json->>'$.lookup.kind'='oid'
+    r.source IN ($preflight,$cancel_target,$pending_type) auxiliary,
+    r.source=$pending_type pending_type,
+    CASE WHEN r.source=$preflight AND r.content_json->>'$.lookup.kind'='oid'
       AND r.content_json->>'$.lookup.value'=r.content_json->>'$.fact.exchange_order_id' THEN 1 ELSE 0 END oid_preflight
     FROM context_records r WHERE r.session_id=? AND r.kind='observation' AND r.created_at>=? AND r.account_id=?
       AND r.scope_json->>'binding_ref'=? AND (
-        (r.scope_json->>'attempt_ref'=? AND r.source IN ('hyperliquid:testnet:rest_order_status',
-          'hyperliquid:testnet:protection_original','hyperliquid:testnet:order_history','hyperliquid:testnet:cancel_preflight_status',
-          'hyperliquid:testnet:protection_type_pending'))
-        OR (r.source='hyperliquid:testnet:cancel_target_status' AND EXISTS (
+        (r.scope_json->>'attempt_ref'=$attempt_ref AND r.source IN (?,?,?,$preflight,$pending_type))
+        OR (r.source=$cancel_target AND EXISTS (
           SELECT 1 FROM order_attempts a WHERE a.id=r.scope_json->>'attempt_ref' AND a.account_id=r.account_id
             AND a.session_id=r.session_id AND a.binding_id=r.scope_json->>'binding_ref' AND a.operation_key='cancel'
-            AND a.request_json->>'mode'='hyperliquid_testnet' AND a.request_json->>'$.target.protection.attempt_ref'=?
+            AND a.request_json->>'mode'=? AND a.request_json->>'$.target.protection.attempt_ref'=$attempt_ref
             AND a.request_json->>'$.target.oid'=r.content_json->>'$.fact.exchange_order_id'
             AND a.request_json->>'$.target.identity.cloid'=r.content_json->>'$.fact.client_order_id'
-        ))) ORDER BY exchange_updated_at`).all(row.session_ref, row.sent_at, row.account_ref, row.binding_ref, row.attempt_ref, row.attempt_ref);
+        ))) ORDER BY exchange_updated_at`).all({ $attempt_ref: row.attempt_ref, $preflight: `${prefix}cancel_preflight_status`,
+    $cancel_target: `${prefix}cancel_target_status`, $pending_type: `${prefix}protection_type_pending` },
+    row.session_ref, row.sent_at, row.account_ref, row.binding_ref,
+    `${prefix}rest_order_status`, `${prefix}protection_original`, `${prefix}order_history`, get_hl_mode(network));
   for (const record of records) {
     const snapshot = order_snapshot.parse(record);
     const snapshots = by_oid.get(snapshot.oid) ?? [];
@@ -201,11 +203,14 @@ export function list_testnet_placement_oid_claims(db: DatabaseSync, attempt_ref:
   const claims: { oid: string; cloid: string | undefined }[] = [];
   for (const identity of orders) {
     // An array slot in a group is insufficient to bind an OID to a particular CLOID.
-    const reports = db.prepare(`SELECT report.value->>'exchange_order_id' oid FROM context_records r, json_each(r.content_json,'$.orders') report
-      WHERE r.id=? AND r.source='hyperliquid:testnet:submission' AND report.value->>'exchange_order_id' IS NOT NULL
+    const reports = db.prepare(`SELECT report.value->>'exchange_order_id' oid FROM order_attempts a
+      JOIN accounts ac ON ac.id=a.account_id AND ac.exchange='hyperliquid' AND ac.network IN ('MAINNET','TESTNET')
+      JOIN context_records r ON r.id=? AND r.account_id=a.account_id
+        AND r.source='hyperliquid:'||lower(ac.network)||':submission', json_each(r.content_json,'$.orders') report
+      WHERE a.id=? AND report.value->>'exchange_order_id' IS NOT NULL
         AND (report.value->>'echoed_cloid'=? OR (?=1 AND report.value->>'echoed_cloid' IS NULL
           AND report.value->>'role'=? AND report.value->>'cloid'=?))`)
-      .all(receipt_record_id, identity.cloid, Number(orders.length === 1), identity.role, identity.cloid);
+      .all(receipt_record_id, attempt_ref, identity.cloid, Number(orders.length === 1), identity.role, identity.cloid);
     for (const report of reports) claims.push({ cloid: identity.cloid, oid: z.string().parse(report.oid) });
   }
   // Check saved facts even when every current status query timed out or the receipt arrived late.
@@ -220,22 +225,25 @@ export function list_testnet_placement_oid_claims(db: DatabaseSync, attempt_ref:
 
 export function has_testnet_protection_conflict(db: DatabaseSync,
   { account_ref, session_ref, binding_ref, attempt_ref }: TestnetAttemptScope) {
-  return db.prepare(`SELECT 1 FROM context_records WHERE kind='observation' AND source='hyperliquid:testnet:manual_review'
+  const network = get_hl_account_network(db, account_ref);
+  return db.prepare(`SELECT 1 FROM context_records WHERE kind='observation' AND source=?
     AND account_id=? AND session_id=? AND scope_json->>'binding_ref'=? AND scope_json->>'attempt_ref'=?
     AND content_json->>'reason'='conflict'
     UNION ALL
     SELECT 1 FROM order_attempts a JOIN jobs j ON j.attempt_id=a.id
-    WHERE a.account_id=? AND a.session_id=? AND a.binding_id=? AND a.request_json->>'mode'='hyperliquid_testnet'
+    WHERE a.account_id=? AND a.session_id=? AND a.binding_id=? AND a.request_json->>'mode'=?
       AND j.kind='reconcile_order' AND j.dedupe_key='reconcile_order:'||a.id AND j.payload_json=? AND j.error_json->>'reason'='conflict'
       AND ((a.operation_key='place' AND a.id=?) OR (a.operation_key='cancel' AND j.error_json->>'order_evidence_conflict'=1
         AND a.request_json->>'$.target.protection.attempt_ref'=?)) LIMIT 1`)
-    .get(account_ref, session_ref, binding_ref, attempt_ref, account_ref, session_ref, binding_ref, testnet_job, attempt_ref, attempt_ref) !== undefined;
+    .get(`hyperliquid:${get_hl_network(network)}:manual_review`, account_ref, session_ref, binding_ref, attempt_ref,
+      account_ref, session_ref, binding_ref, get_hl_mode(network), get_hl_job(network), attempt_ref, attempt_ref) !== undefined;
 }
 
 export function list_testnet_deferred_child_fills(db: DatabaseSync, row: SentPlacement) {
   const records = db.prepare(`SELECT content_json->'$.fills' fills FROM context_records WHERE session_id=? AND kind='observation'
     AND created_at>=? AND account_id=? AND scope_json->>'attempt_ref'=? AND scope_json->>'binding_ref'=?
-    AND source='hyperliquid:testnet:deferred_child_fills'`).all(row.session_ref, row.sent_at, row.account_ref, row.attempt_ref, row.binding_ref);
+    AND source=?`).all(row.session_ref, row.sent_at, row.account_ref, row.attempt_ref, row.binding_ref,
+      `hyperliquid:${get_hl_network(get_hl_account_network(db, row.account_ref))}:deferred_child_fills`);
   return records.flatMap(record => fill_evidence.array().parse(JSON.parse(z.string().parse(record.fills))));
 }
 
@@ -253,11 +261,13 @@ export function list_testnet_scoped_fill_evidence({ account_ref, sent_at }: Sent
 }
 
 export function get_testnet_placement_fill_evidence(db: DatabaseSync, placement: SentPlacement, market: string) {
+  const network = get_hl_account_network(db, placement.account_ref);
   const job = db.prepare(`SELECT j.error_json FROM jobs j JOIN order_attempts a ON a.id=j.attempt_id
     WHERE a.id=? AND a.account_id=? AND a.session_id=? AND a.binding_id=? AND a.operation_key='place' AND a.sent_at=?
-      AND a.request_json->>'mode'='hyperliquid_testnet' AND a.request_json->>'market'=?
+      AND a.request_json->>'mode'=? AND a.request_json->>'market'=?
       AND j.kind='reconcile_order' AND j.dedupe_key='reconcile_order:'||a.id AND j.payload_json=?`)
-    .get(placement.attempt_ref, placement.account_ref, placement.session_ref, placement.binding_ref, placement.sent_at, market, testnet_job);
+    .get(placement.attempt_ref, placement.account_ref, placement.session_ref, placement.binding_ref, placement.sent_at,
+      get_hl_mode(network), market, get_hl_job(network));
   if (!job) return { pending: [], covered_through: undefined };
   const progress = reconciliation_progress.parse(JSON.parse(z.string().parse(job.error_json ?? "{}")));
   const pending = list_testnet_scoped_fill_evidence(placement, market, Math.max(0, placement.sent_at - 2000),
