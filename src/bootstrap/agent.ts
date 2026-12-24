@@ -118,6 +118,14 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
   };
 }
 
+const access_policy = {
+  initial:       { granted: false, unavailable: "retry",         other: "retry" },
+  retry:         { granted: false, unavailable: null,            other: null },
+  general_ready: { granted: true,  unavailable: "general_retry", other: "general_retry" },
+  general_retry: { granted: true,  unavailable: "general_retry", other: null },
+} as const;
+type AccessState = keyof typeof access_policy;
+
 async function run_conversations(db: Database, config: AgentConfig, path: string, signal: AbortSignal) {
   const access_lease_ms = tool_timeout_ms + busy_timeout_ms;
   const lease_owner = randomUUID();
@@ -128,29 +136,29 @@ async function run_conversations(db: Database, config: AgentConfig, path: string
     const authorize_step = create_stepper(db, config, path, signal, model);
     const lease_ms = model.timeout_ms + access_lease_ms + busy_timeout_ms;
     let delay = 500;
-    let retried_access = false;
-    let general_access_granted = false;
+    let access: AccessState = "initial";
     while (!signal.aborted) {
       const remaining_ms = claim.lease_expires_at_ms - Date.now();
       if (remaining_ms <= 0) break;
+      const policy: (typeof access_policy)[AccessState] = access_policy[access];
       let stepper;
       try {
-        const timeout_ms = general_access_granted ? Math.min(tool_timeout_ms, remaining_ms) : tool_timeout_ms;
-        stepper = await authorize_step(claim, timeout_ms);
+        stepper = await authorize_step(claim, policy.granted ? Math.min(tool_timeout_ms, remaining_ms) : tool_timeout_ms);
       } catch (error) {
         const retry_delay = 500;
-        const recovering = general_access_granted && error instanceof CoreAccessUnavailable;
-        const required_ms = retry_delay + (recovering ? 0 : tool_timeout_ms);
-        if ((!recovering && retried_access) || signal.aborted || Date.now() + required_ms >= claim.lease_expires_at_ms) break;
-        retried_access = true;
+        const unavailable = error instanceof CoreAccessUnavailable;
+        const next: AccessState | null = unavailable ? policy.unavailable : policy.other;
+        if (!next || signal.aborted) break;
+        const required_ms = retry_delay + (policy.granted && unavailable ? 0 : tool_timeout_ms);
+        if (Date.now() + required_ms >= claim.lease_expires_at_ms) break;
+        access = next;
         await setTimeout(retry_delay, undefined, { signal }).catch(() => {});
         continue;
       }
       const renewed = await db.execute("renew_run_claim", { claim, lease_ms }, signal).catch(() => null);
       if (!renewed) break;
       claim = renewed;
-      general_access_granted = stepper.model.access.kind === "general_access" && stepper.model.access.allowed;
-      retried_access = false;
+      access = stepper.model.access.kind === "general_access" && stepper.model.access.allowed ? "general_ready" : "initial";
       try {
         const outcome = await advance_run(db, claim, stepper);
         if (outcome !== "continue") break;
