@@ -132,6 +132,14 @@ test("two same-name calls retain separate ToolCallRefs and one business effect t
   await assert.rejects(db.execute("register_general_tool", wrong_input), /Unbound tool request/);
   assert.deepEqual(saved_calls.all().map(row => ({ ...row })), [canonical]);
   await db.execute("register_general_tool", second);
+  // A registered alias still owes its own completion even when its original has succeeded.
+  const registered = await db.execute("get_general_access", { ...channels, work: recovery_work });
+  assert.deepEqual(registered.receipts, [accepted]);
+  const pending = await db.execute("prepare_run_step", { claim: recovered, model: { ...model, access: registered } });
+  assert.deepEqual(pending, { ...resumed, tools: [{ ...one, status: "succeeded" }, { ...two, status: "running" }] });
+  await assert.rejects(db.execute("prepare_run_step", { claim: recovered, model: { ...model,
+    access: { ...registered, receipts: [{ ...accepted, tool_call_ref: two.tool_call_ref }] } } }), /Tool batch changed/);
+  assert.equal(await db.execute("record_step_completion", { ...binding, claim: recovered }), "unfinished");
   const duplicate = await db.execute("commit_general_tool", second);
   assert.deepEqual(duplicate, { ...accepted, tool_call_ref: two.tool_call_ref, outcome: {
     kind: "duplicate", canonical_tool_call_ref: one.tool_call_ref, result: accepted.outcome,

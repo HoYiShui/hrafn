@@ -26,11 +26,13 @@ const host = z.strictObject({
 export const general_work = host.pick({ scope: true, run_ref: true, claim_generation: true });
 export const general_access_request = general_work.extend({ bound_inputs_only: z.literal(true).optional() });
 const envelope = z.strictObject({ kind: z.literal("general_tool"), host });
+function command<N extends keyof GeneralToolArgsByName, T extends z.ZodType>(name: N, args: T, description: string) {
+  return envelope.extend({ tool_name: z.literal(name), args }).describe(description);
+}
 export const general_request = z.discriminatedUnion("tool_name", [
-  envelope.extend({ tool_name: z.literal("get_health_status"), args: health }),
-  envelope.extend({ tool_name: z.literal("get_candles"), args: market_catalog.get_candles[0] }),
-  envelope.extend({ tool_name: z.literal("get_market_snapshot"), args: market_catalog.get_market_snapshot[0] }),
-  envelope.extend({ tool_name: z.literal("record_general_input_processing"), args: completion }),
+  command("get_candles", ...market_catalog.get_candles), command("get_market_snapshot", ...market_catalog.get_market_snapshot),
+  command("get_health_status", health, "Read core readiness, pending deliveries and data availability."),
+  command("record_general_input_processing", completion, "Finish this input with one reply or a reason for silence. Call only once."),
 ]);
 export type GeneralRequest = z.infer<typeof general_request>;
 type GeneralResult = HealthProjection | GeneralToolResultByName["record_general_input_processing"]
@@ -77,19 +79,10 @@ export type VerifiedGeneralRequest = Matches<GeneralToolRequest, GeneralRequest>
 export type VerifiedGeneralOutcome = Matches<ToolOutcome<GeneralResult>,
   z.infer<typeof tool_receipt>["outcome"]>;
 
-function input_schema(schema: z.ZodType) {
-  const { $schema, ...fields } = z.toJSONSchema(schema, { target: "draft-7" });
-  return { ...fields, type: "object" as const };
-}
-
-export const general_tools = [
-  { name: "get_candles", description: market_catalog.get_candles[1], input_schema: input_schema(market_catalog.get_candles[0]) },
-  { name: "get_market_snapshot", description: market_catalog.get_market_snapshot[1],
-    input_schema: input_schema(market_catalog.get_market_snapshot[0]) },
-  { name: "get_health_status", description: "Read core readiness, pending deliveries and data availability.", input_schema: input_schema(health) },
-  { name: "record_general_input_processing", description: "Finish this input with one reply or a reason for silence. Call only once.",
-    input_schema: input_schema(completion) },
-] satisfies { name: keyof GeneralToolArgsByName; description: string; input_schema: { type: "object" } }[];
+export const general_tools = general_request.options.map(({ shape, description }) => {
+  const { $schema, ...fields } = z.toJSONSchema(shape.args, { target: "draft-7" });
+  return { name: shape.tool_name.value, description: z.string().parse(description), input_schema: { ...fields, type: "object" as const } };
+});
 
 const count = z.int().nonnegative();
 const document_citation = z.object({ cited_text: z.string(), document_index: count, document_title: z.string().nullable() });
@@ -102,8 +95,6 @@ const citation = z.discriminatedUnion("type", [
   z.object({ type: z.literal("web_search_result_location"), cited_text: z.string(), title: z.string().nullable(),
     url: z.string(), encrypted_index: z.string() }),
 ]);
-const use = z.strictObject({ type: z.literal("tool_use"), id, name: z.literal("get_health_status"), input: health,
-  caller: z.strictObject({ type: z.literal("direct") }).exactOptional() });
 // Only the assistant side of a tool continuation can replay these blocks.
 export const assistant_blocks = [
   z.object({ type: z.literal("text"), text: z.string(), citations: z.array(citation).nullable().exactOptional() }),
@@ -111,9 +102,8 @@ export const assistant_blocks = [
   z.strictObject({ type: z.literal("redacted_thinking"), data: z.string() }),
 ] as const;
 export const general_assistant_content = z.array(z.union([...assistant_blocks,
-  use, use.extend({ name: z.literal("record_general_input_processing"), input: completion }),
-  use.extend({ name: z.literal("get_candles"), input: market_catalog.get_candles[0] }),
-  use.extend({ name: z.literal("get_market_snapshot"), input: market_catalog.get_market_snapshot[0] }),
+  ...general_request.options.map(({ shape }) => z.strictObject({ type: z.literal("tool_use"), id, name: shape.tool_name, input: shape.args,
+    caller: z.strictObject({ type: z.literal("direct") }).exactOptional() })),
 ])).min(1).max(32);
 export const response = z.object({ role: z.literal("assistant"), type: z.literal("message"), id,
   stop_reason: z.enum(["tool_use", "end_turn", "stop_sequence"]), content: general_assistant_content,
@@ -131,19 +121,26 @@ export function parse_complete_message(response_json: string) {
   return raw;
 }
 
-export function parse_general_reply(response_json: string) {
-  const { content, stop_reason, usage } = response.parse(parse_complete_message(response_json));
+type AssistantBlock = z.infer<(typeof assistant_blocks)[number]>;
+export function build_tool_batch<N extends string>(content: (AssistantBlock | { type: "tool_use"; id: string; name: N; input: unknown })[],
+  stop_reason: string, finish: N, serialize: (name: N, input: unknown) => string) {
   const calls = content.filter(block => block.type === "tool_use");
   if ((stop_reason === "tool_use") !== !!calls.length || new Set(calls.map(call => call.id)).size !== calls.length) {
     throw new Error("Invalid tool batch");
   }
   if (!calls.length) {
-    const reply = content.filter(block => block.type === "text").map(block => block.text).join("\n");
-    calls.push({ type: "tool_use", id: "final_reply", name: "record_general_input_processing",
-      input: completion.parse({ basis: "Final model reply", outcome: { kind: "reply", reply: { content: reply } } }) });
+    const reply = content.filter(b => b.type === "text").map(b => b.text).join("\n");
+    const input = completion.parse({ basis: "Final model reply", outcome: { kind: "reply", reply: { content: reply } } });
+    calls.push({ type: "tool_use", id: "final_reply", name: finish,
+      input: finish === "record_input_processing" ? { kind: "done", ...input } : input });
   }
-  const completions = calls.filter(call => call.name === "record_general_input_processing");
-  if (new Set(completions.map(call => JSON.stringify(call.input))).size > 1) throw new Error("Conflicting dispositions");
-  const tools = calls.map(call => ({ tool_use_id: call.id, tool_name: call.name, args_json: JSON.stringify(call.input) }));
+  const tools = calls.map(({ id, name, input }) => ({ tool_use_id: id, tool_name: name, args_json: serialize(name, input) }));
+  if (new Set(tools.filter(t => t.tool_name === finish).map(t => t.args_json)).size > 1) throw new Error("Conflicting dispositions");
+  return tools;
+}
+
+export function parse_general_reply(response_json: string) {
+  const { content, stop_reason, usage } = response.parse(parse_complete_message(response_json));
+  const tools = build_tool_batch(content, stop_reason, "record_general_input_processing", (_, input) => JSON.stringify(input));
   return { content, tools, usage };
 }

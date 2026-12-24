@@ -4,7 +4,7 @@ import { z } from "zod";
 import { setTimeout } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { loopback } from "../adapters/http/protocol.js";
-import { advance_run, model_reply, model_failure, type ModelStep, type RunStepper } from "../agent/loop.js";
+import { advance_run, is_tool_finished, model_reply, model_failure, type ModelStep, type RunStepper } from "../agent/loop.js";
 import { session_access_response, session_receipt, session_request } from "../contracts/conversation.js";
 import { general_access_response, general_request, tool_receipt } from "../contracts/general.js";
 import { is_market_tool, market_tool, parse_market_result } from "../contracts/market.js";
@@ -76,7 +76,7 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
       request_model: dispatch, resume_model: dispatch,
       async resume_tools(claim, batch) {
         for (const call of batch.tools) {
-          if (call.status === "succeeded" || call.status === "failed") continue;
+          if (is_tool_finished(call)) continue;
           if (!can_dispatch() || Date.now() + tool_timeout_ms + busy_timeout_ms >= claim.lease_expires_at_ms) return "renew";
           const host = { scope, run_ref, claim_generation, model_call_ref: batch.model_call_ref,
             input_ref: batch.input.active_input_ref, tool_call_ref: call.tool_call_ref };

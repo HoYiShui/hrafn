@@ -139,6 +139,21 @@ function setup_for_tests(t: TestContext, path?: string, initialize = !path, chan
     prepare, reply, register, commit, complete, send, result, withdraw, post, approve, assert_stopped, complete_single_tool, finalize };
 }
 
+test("Session cannot skip a registered predecessor or resume with a stale receipt list", t => {
+  const app = setup_for_tests(t);
+  app.send(first, "Read before finishing");
+  const claim = app.claim();
+  const batch = app.reply(claim, [read, disposition]);
+  const request = app.register(claim, batch, 0);
+  const before = app.access(claim);
+  assert.throws(() => app.register(claim, batch, 1), /Unbound Session tool/);
+  assert.equal(app.commit(request).outcome.kind, "accepted");
+  assert.throws(() => app.prepare(claim, before), /Tool batch changed/);
+  assert.equal(app.prepare(claim).kind, "tools");
+  assert.equal(app.commit(app.register(claim, batch, 1)).outcome.kind, "accepted");
+  assert.equal(app.complete(claim, batch), "completed");
+});
+
 test("Session defers restored earlier text until the active sender finishes across claims", t => {
   const app = setup_for_tests(t);
   const a = app.send(first, "earlier private request");
