@@ -3,11 +3,10 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import type { PreparedAction } from "../adapters/exchanges/hyperliquid/actions.js";
 import { native_order_status, type Observation, type OrderObservation } from "../adapters/exchanges/hyperliquid/observations.js";
-import { reconcile_order_fact, reconcile_submission } from "../adapters/exchanges/hyperliquid/reconciliation.js";
-import { account_id, cloid, exchange_namespace, is_same_account, native_id, timestamp_ms } from "../adapters/exchanges/hyperliquid/scope.js";
+import { plan_fill_inserts, reconcile_order_fact, reconcile_submission } from "../adapters/exchanges/hyperliquid/reconciliation.js";
+import { account_id, cloid, exchange_namespace, native_id, timestamp_ms } from "../adapters/exchanges/hyperliquid/scope.js";
 import { Finance } from "../adapters/exchanges/wire.js";
 import { decimal } from "../contracts/facts.js";
-import { get_hyperliquid_order_executions } from "./hl-testnet-order-evidence.js";
 import { record_hyperliquid_fill, record_hyperliquid_order } from "./hl-testnet-records.js";
 import { record_replay_evidence, submission_scope, type SubmissionScope } from "./hyperliquid-replay.js";
 
@@ -69,23 +68,36 @@ function list_unassigned_fills(db: DatabaseSync, prepared: PreparedAction, order
 
 function get_fill_plan(db: DatabaseSync, scope: SubmissionScope, prepared: PreparedAction, order: OrderFact,
   order_id: string | undefined, observations: readonly Observation[]) {
-  const batches = [...list_unassigned_fills(db, prepared, order), ...observations].filter(entry => entry.kind === "fills");
-  if (batches.some(batch => !is_same_account(prepared.account.scope, batch.scope))) return;
-  const evidence = batches.flatMap(batch => batch.fills.filter(fill => fill.exchange_order_id === order.exchange_order_id)
-    .map(fact => ({ fact, source: batch.source, observed_at_ms: batch.observed_at_ms })));
-  if (evidence.some(({ fact }) => fact.account_id !== prepared.account.scope.account_id || fact.exchange_namespace !== exchange_namespace
-    || fact.market !== order.market || fact.executed_at < order.created_at_ms || fact.executed_at > order.exchange_updated_at)) return;
+  const all = [...list_unassigned_fills(db, prepared, order), ...observations];
+  const batches = all.flatMap(observation => observation.kind === "fills" ? [{ ...observation,
+    fills: observation.fills.filter(fill => fill.exchange_order_id === order.exchange_order_id) }] : []);
+  if (batches.some(batch => batch.fills.some(fill => fill.market !== order.market || fill.side !== order.side
+    || fill.executed_at < order.created_at_ms || fill.executed_at > order.exchange_updated_at))) return conflict;
   const find = db.prepare(`SELECT f.*,o.exchange_order_id,json_extract(r.content_json,'$.market') market,
     json_extract(r.content_json,'$.side') side,json_extract(r.content_json,'$.native_hash') native_hash,
     json_extract(r.scope_json,'$.attempt_ref') source_attempt FROM fills f LEFT JOIN orders o ON o.id=f.order_id
     JOIN context_records r ON r.id=f.observation_id WHERE f.account_id=? AND f.exchange_namespace=? AND f.exchange_fill_id=?`);
-  return get_hyperliquid_order_executions(db, scope.account_ref, { order_ref: order_id, oid: order.exchange_order_id, side: order.side,
-    get_saved_fill(fact) {
-      const row = find.get(scope.account_ref, exchange_namespace, fact.exchange_fill_id);
-      if (!row) return;
-      return row.order_id === order_id && row.origin_session_id === scope.session_ref && row.attribution_source === "submission"
-        && row.source_attempt === scope.attempt_ref ? stored_fill.parse(row) : null;
-    } }, evidence);
+  let wrong_owner = false;
+  const plan = plan_fill_inserts({ scope: prepared.account.scope, observations: batches, get_fill: key => {
+    const row = find.get(key.account_id, key.exchange_namespace, key.exchange_fill_id);
+    if (!row) return;
+    if (!order_id || row.order_id !== order_id || row.origin_session_id !== scope.session_ref || row.attribution_source !== "submission"
+      || row.source_attempt !== scope.attempt_ref) {
+      wrong_owner = true;
+      return;
+    }
+    return stored_fill.parse(row);
+  } });
+  if (wrong_owner || plan.kind === "conflict") return conflict;
+  let total = new Finance("0");
+  if (order_id) {
+    for (const row of db.prepare("SELECT quantity FROM fills WHERE order_id=?").all(order_id)) {
+      total = total.plus(decimal.parse(row.quantity));
+    }
+  }
+  for (const { fact } of plan.inserts) total = total.plus(fact.quantity);
+  if (total.gt(order.filled_quantity ?? order.quantity) || (order.status === "rejected" && !total.isZero())) return conflict;
+  return { kind: "ready", inserts: plan.inserts, total } as const;
 }
 
 function merge_order_facts(db: DatabaseSync, scope: SubmissionScope, prepared: PreparedAction, args: {
@@ -99,12 +111,11 @@ function merge_order_facts(db: DatabaseSync, scope: SubmissionScope, prepared: P
     && new Finance(fact.filled_quantity).lt(prior.filled_quantity)) return conflict;
   const current = prior && decision === "ignore" ? prior : fact;
   const plan = get_fill_plan(db, scope, prepared, current, prior?.id, observations);
-  if (!plan || plan.total.gt(current.filled_quantity ?? current.quantity)
-    || (current.status === "rejected" && !plan.total.isZero())) return conflict;
+  if (plan.kind === "conflict") return conflict;
   const unchanged = prior && decision === "ignore";
   const evidence = unchanged ? prior.last_observation_id : record_replay_evidence(db, scope, "observation", "rest_order_status", fact, now, observed_at);
   const order_ref = unchanged ? prior.id : record_hyperliquid_order(db, scope, fact, prior, evidence, now, "replay");
-  for (const { fact: fill, source, observed_at_ms } of plan.new_fills) {
+  for (const { fact: fill, observation: { source, observed_at_ms } } of plan.inserts) {
     const ref = record_replay_evidence(db, scope, "observation", source, fill, now, observed_at_ms);
     record_hyperliquid_fill(db, scope, order_ref, fill, ref, now);
   }

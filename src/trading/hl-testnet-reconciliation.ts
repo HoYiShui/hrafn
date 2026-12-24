@@ -12,7 +12,7 @@ import { define_operation } from "../store/db-operation.js";
 import { get_testnet_read_revision } from "./hl-testnet-grant.js";
 import { enqueue_testnet_notice_if_current, record_testnet_manual_review_if_new, type TestnetNoticeDelivery } from "./hl-testnet-notices.js";
 import { build_testnet_order_snapshot, compare_testnet_order_statuses, get_testnet_execution_quantity, get_testnet_fill_history_bounds,
-  get_hyperliquid_order_executions, get_testnet_order_timeline, get_testnet_protection_order_shape, get_testnet_protection_quantity_issue, get_testnet_saved_fill_bounds,
+  get_testnet_order_executions, get_testnet_order_timeline, get_testnet_protection_order_shape, get_testnet_protection_quantity_issue, get_testnet_saved_fill_bounds,
   has_testnet_fill_conflict, has_testnet_protection_conflict, has_unresolved_testnet_protection_type, history_cursor, is_testnet_order_identity,
   list_testnet_deferred_child_fills, list_testnet_order_snapshots_by_oid, list_testnet_placement_fill_candidates,
   list_testnet_placement_oid_claims, list_testnet_scoped_fill_evidence,
@@ -301,7 +301,7 @@ function get_testnet_protection_fill_support(executions: TestnetExecution[], new
 function get_testnet_fill_evidence(db: DatabaseSync, row: Row, order: ObservedOrder, identity: TestnetOrderIdentity,
   evidence: readonly FillEvidence[], snapshots: readonly OrderSnapshot[],
   timeline: ReturnType<typeof get_testnet_trigger_bounds>, parent_created_at?: number) {
-  const checked = get_hyperliquid_order_executions(db, row.account_ref, { order_ref: order.id, oid: order.exchange_order_id, identity }, evidence);
+  const checked = get_testnet_order_executions(db, row.account_ref, { order_ref: order.id, oid: order.exchange_order_id, identity }, evidence);
   if (!checked) throw new TestnetEvidenceConflict(order);
   const { executions, total } = checked;
   // Independent reads can see executions in the same millisecond or after the status timestamp.

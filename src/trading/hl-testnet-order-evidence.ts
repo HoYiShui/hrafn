@@ -1,6 +1,4 @@
 import type { DatabaseSync } from "node:sqlite";
-import { is_same_fill } from "../adapters/exchanges/hyperliquid/reconciliation.js";
-import { decimal } from "../contracts/facts.js";
 import { z } from "zod";
 import { fill_fact, native_order_status, type FillFact, type OrderObservation } from "../adapters/exchanges/hyperliquid/observations.js";
 import { Finance } from "../adapters/exchanges/wire.js";
@@ -290,52 +288,38 @@ export function get_testnet_execution_quantity(fills: readonly Pick<TestnetExecu
 
 type FillTarget = { order_ref?: string | undefined; oid: string; identity: TestnetOrderIdentity };
 
-const replay_execution = testnet_execution.extend({ quantity: decimal });
-type ReplayFillTarget = { order_ref: string | undefined; oid: string; side: FillFact["side"];
-  get_saved_fill(fact: FillFact): FillFact | undefined | null };
-
-export function get_hyperliquid_order_executions<T extends FillEvidence>(db: DatabaseSync, account_ref: string,
-  target: FillTarget | ReplayFillTarget, evidence: readonly T[]) {
-  const { order_ref, oid } = target;
-  const live = "identity" in target;
+export function get_testnet_order_executions(db: DatabaseSync, account_ref: string,
+  { order_ref, oid, identity }: FillTarget, evidence: readonly FillEvidence[]) {
   const by_id = new Map<string, FillFact>();
-  const new_fills: T[] = [];
+  const new_fills: FillEvidence[] = [];
   for (const entry of evidence) {
     const { fact } = entry;
     const prior = by_id.get(fact.exchange_fill_id);
-    if (prior && (live ? JSON.stringify(prior) === JSON.stringify(fact) : is_same_fill(prior, fact))) continue;
+    if (prior && JSON.stringify(prior) === JSON.stringify(fact)) continue;
     if (prior && (prior.exchange_order_id === oid || fact.exchange_order_id === oid)) return;
     by_id.set(fact.exchange_fill_id, fact);
     if (fact.exchange_order_id !== oid) continue;
-    if (fact.side !== (live ? target.identity.side : target.side)) return;
-    if (!live) {
-      const saved = target.get_saved_fill(fact);
-      if (saved === undefined) new_fills.push(entry);
-      else if (!saved || !is_same_fill(saved, fact)) return;
-      continue;
-    }
+    if (fact.side !== identity.side) return;
     const existing = db.prepare(`SELECT f.order_id,r.content_json FROM fills f JOIN context_records r ON r.id=f.observation_id
       WHERE f.account_id=? AND f.exchange_namespace='perp' AND f.exchange_fill_id=?`).get(account_ref, fact.exchange_fill_id);
     if (!existing) new_fills.push(entry);
     else if (existing.order_id !== order_ref || existing.content_json !== JSON.stringify(fact)) return;
   }
-  const columns = "SELECT exchange_fill_id,price,quantity,executed_at FROM fills";
-  const saved = order_ref === undefined ? [] : live
-    ? db.prepare(`${columns} WHERE account_id=? AND exchange_namespace='perp' AND order_id=?`).all(account_ref, order_ref).map(fill => testnet_execution.parse(fill))
-    : db.prepare(`${columns} WHERE order_id=?`).all(order_ref).map(fill => replay_execution.parse(fill));
+  const saved = order_ref === undefined ? [] : db.prepare(`SELECT exchange_fill_id,price,quantity,executed_at FROM fills
+    WHERE account_id=? AND exchange_namespace='perp' AND order_id=?`).all(account_ref, order_ref).map(fill => testnet_execution.parse(fill));
   const executions = [...saved, ...new_fills.map(({ fact }) => fact)].sort((a, b) => a.executed_at - b.executed_at);
-  if (live) for (const { exchange_fill_id, price } of executions) {
+  for (const { exchange_fill_id, price } of executions) {
     const candidate = by_id.get(exchange_fill_id);
     const fill_price = new Finance(price);
     if ((candidate && candidate.exchange_order_id !== oid)
-      || (target.identity.side === "buy" ? fill_price.gt(target.identity.price) : fill_price.lt(target.identity.price))) return;
+      || (identity.side === "buy" ? fill_price.gt(identity.price) : fill_price.lt(identity.price))) return;
   }
   return { executions, new_fills, total: get_testnet_execution_quantity(executions) };
 }
 
 export function get_testnet_saved_fill_bounds(db: DatabaseSync, account_ref: string, target: FillTarget,
   snapshots: readonly OrderSnapshot[], persisted_quantity: string | null, pending: readonly FillEvidence[]) {
-  const checked = get_hyperliquid_order_executions(db, account_ref, target, pending);
+  const checked = get_testnet_order_executions(db, account_ref, target, pending);
   if (checked) return { ...checked, ...get_testnet_fill_history_bounds(target.oid, snapshots, checked.executions, checked.total, persisted_quantity) };
 }
 
