@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
-import { createServer } from "node:http";
 import { test } from "node:test";
 import { seed_model_for_tests } from "./model-fixture.js";
 import { create_core_fixture_for_tests } from "./core-fixture.js";
+import { start_http_fixture_for_tests } from "./http-fixture.js";
 
 const path = "/v1/config/status/model";
 const args = ["config", "status", "model"];
@@ -17,22 +16,14 @@ const status = {
 test("model status CLI validates Core's synchronous response", { timeout: 30000 }, async t => {
   const core = await create_core_fixture_for_tests(t);
   let body: object = status;
-  const server = createServer((request, response) => {
+  const port = await start_http_fixture_for_tests(t, (_body, request, response) => {
     assert.equal(request.method, "GET");
     assert.equal(request.url, path);
     assert.equal(request.headers["x-hrafn-model-status"], undefined);
     response.setHeader("content-type", "application/json");
     response.end(JSON.stringify(body));
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  t.after(() => new Promise<void>(done => {
-    server.close(() => done());
-    server.closeAllConnections();
-  }));
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
-  const env = { CONFIG_AUTH_TOKEN: randomUUID(), API_PORT: String(address.port) };
+  const env = { CONFIG_AUTH_TOKEN: randomUUID(), API_PORT: port };
   const current = await core.cli(args, "", env);
   assert.equal(current.status, 0, current.stderr);
   assert.deepEqual(JSON.parse(current.stdout), status);
