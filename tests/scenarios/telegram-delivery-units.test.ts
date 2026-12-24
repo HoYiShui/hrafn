@@ -108,6 +108,22 @@ async function record_topic_receipt_for_tests(db: Database, source_event_id: str
   return receipt.event_ref;
 }
 
+test("a Telegram command keeps an existing Outbox message for its dedupe key", async t => {
+  const { db, sql: database } = await open_delivery_database_for_tests(t);
+  using sql = database;
+  sql.exec(`CREATE TRIGGER existing_reply AFTER INSERT ON inbox_events WHEN NEW.source_event_id='duplicate-reply' BEGIN
+    INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,
+      schema_version,status,next_attempt_at,created_at) VALUES ('existing',NEW.scope_id,'telegram:reply:'||NEW.id,
+      json_extract(NEW.payload_json,'$.target'),'{ "text": "Original reply" }',1,'queued',11,10);
+  END`);
+  const input_ref = await record_topic_receipt_for_tests(db, "duplicate-reply");
+  const row = sql.prepare(`SELECT id,target_snapshot_json,content_json,status,next_attempt_at,created_at,finished_at,delivery_result_json
+    FROM outbox_messages WHERE dedupe_key=?`).get(`telegram:reply:${input_ref}`);
+  assert.deepEqual({ ...row }, { id: "existing", target_snapshot_json: JSON.stringify(target), content_json: '{ "text": "Original reply" }',
+    status: "queued", next_attempt_at: 11, created_at: 10, finished_at: null, delivery_result_json: null });
+  assert.equal(sql.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(input_ref)?.semantic_status, "processed");
+});
+
 test("a lost Topic send receipt stays unknown across Outbox recovery while an explicit rejection retries", { timeout: 5_000 }, async t => {
   t.mock.timers.enable({ apis: ["Date"], now: 10_000 });
   const fixture = await open_delivery_database_for_tests(t);

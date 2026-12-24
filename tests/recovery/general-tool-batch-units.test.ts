@@ -78,6 +78,16 @@ test("two same-name calls retain separate ToolCallRefs and one business effect t
     ...work, input_ref: access.input_ref, model_call_ref: batch.model_call_ref, tool_call_ref: one.tool_call_ref,
   } } } as const;
   await db.execute("register_general_tool", call);
+  sql.exec(`CREATE TRIGGER conflicting_reply BEFORE INSERT ON outbox_messages WHEN NEW.id<>'existing' BEGIN
+    INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,
+      schema_version,status,next_attempt_at,created_at) VALUES ('existing',NEW.scope_id,NEW.dedupe_key,
+      NEW.target_snapshot_json,'{}',1,'queued',0,0);
+  END`);
+  await assert.rejects(db.execute("commit_general_tool", call), /UNIQUE constraint failed: outbox_messages\.dedupe_key/);
+  assert.equal(sql.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(original.event_ref)?.semantic_status, "pending");
+  assert.equal(sql.prepare("SELECT status FROM tool_calls WHERE id=?").get(one.tool_call_ref)?.status, "running");
+  assert.equal(sql.prepare("SELECT count(*) n FROM outbox_messages").get()?.n, 0);
+  sql.exec("DROP TRIGGER conflicting_reply");
   const accepted = await db.execute("commit_general_tool", call);
   assert.equal(accepted.tool_call_ref, one.tool_call_ref);
   assert.equal(accepted.outcome.kind, "accepted");
@@ -130,6 +140,10 @@ test("two same-name calls retain separate ToolCallRefs and one business effect t
     idempotency_key: null, canonical_call_id: one.tool_call_ref, claim_generation: 2 }]);
   assert.deepEqual(sql.prepare("SELECT id,dedupe_key,content_json FROM outbox_messages").all().map(row => ({ ...row })), [{ id: message_ref,
     dedupe_key: `http:reply:${original.event_ref}`, content_json: '{"text":"Synthetic answer"}' }]);
+  const delivery = sql.prepare(`SELECT target_snapshot_json,status,delivery_result_json,
+    next_attempt_at=created_at AND finished_at=created_at published_on_creation FROM outbox_messages WHERE id=?`).get(message_ref);
+  assert.deepEqual({ ...delivery }, { target_snapshot_json: JSON.stringify({ channel: "http", input_ref: original.event_ref }),
+    status: "sent", delivery_result_json: '{"kind":"api_available"}', published_on_creation: 1 });
 
   const recovered_binding = { ...binding, claim: recovered };
   assert.equal(await db.execute("finalize_run_if_idle", recovered), "unfinished");
