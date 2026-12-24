@@ -1,37 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
+import { start_http_fixture_for_tests } from "../scenarios/http-fixture.js";
 
 const model = "synthetic-session-scheduling";
 const work = z.object({ scope: z.object({ scope_ref: z.uuid() }), run_ref: z.uuid(), claim_generation: z.int() });
-
-async function serve_for_tests(t: TestContext, reply: (req: IncomingMessage, res: ServerResponse, body: string) => void | Promise<void>) {
-  const errors: unknown[] = [];
-  const server = createServer(async (req, res) => {
-    try {
-      const chunks: Buffer[] = [];
-      for await (const chunk of req) chunks.push(chunk);
-      await reply(req, res, Buffer.concat(chunks).toString());
-    } catch (error) { errors.push(error); res.destroy(); }
-  });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
-  t.after(async () => {
-    const closed = once(server, "close");
-    server.close();
-    server.closeAllConnections();
-    await closed;
-    assert.deepEqual(errors, []);
-  });
-  return address.port;
-}
 
 type AccessFault = number | "timeout";
 
@@ -48,7 +24,7 @@ async function setup_scheduling_for_tests(t: TestContext, session_access_fault: 
   const sql = new DatabaseSync(core.db, { readOnly: true, timeout: 1000 });
   t.after(() => sql.close());
   const requests: string[] = [];
-  const model_port = await serve_for_tests(t, (req, res, body) => {
+  const model_port = await start_http_fixture_for_tests(t, (body, req, res) => {
     assert.equal(req.url, "/v1/messages");
     requests.push(body);
     res.setHeader("content-type", "application/json");
@@ -57,7 +33,7 @@ async function setup_scheduling_for_tests(t: TestContext, session_access_fault: 
   });
   const attempts: z.infer<typeof work>[] = [];
   const authorized = new Set<string>();
-  const tool_port = await serve_for_tests(t, async (req, res, body) => {
+  const tool_port = await start_http_fixture_for_tests(t, async (body, req, res) => {
     assert.equal(req.headers.authorization, `Bearer ${tools.TOOL_RUNTIME_TOKEN}`);
     const access = req.url === "/v1/session/access" ? work.parse(JSON.parse(body)) : undefined;
     if (access) {
@@ -80,7 +56,7 @@ async function setup_scheduling_for_tests(t: TestContext, session_access_fault: 
   });
   async function start_agent() {
     const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: core.db,
-      TOOL_RUNTIME_PORT: String(tool_port), TEST_MODEL_KEY: randomUUID(), TEST_MODEL: model,
+      TOOL_RUNTIME_PORT: tool_port, TEST_MODEL_KEY: randomUUID(), TEST_MODEL: model,
       TEST_MODEL_URL: `http://127.0.0.1:${model_port}`, TEST_MODEL_TIMEOUT: "2000" });
     t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
     await wait_for_for_tests(() => agent.stdout.includes("agent_ready"));

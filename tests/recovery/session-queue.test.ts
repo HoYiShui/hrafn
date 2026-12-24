@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
-import { createServer, type ServerResponse } from "node:http";
+import type { ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
+import { start_http_fixture_for_tests } from "../scenarios/http-fixture.js";
 
 const model = "synthetic-session-queue";
 const input = z.object({ input_ref: z.uuid(), active: z.boolean(), text: z.string() });
@@ -22,28 +22,12 @@ function answer_for_tests(res: ServerResponse, text: string) {
 async function setup_queue_for_tests(t: TestContext, on_request: (res: ServerResponse, index: number) => void) {
   const app = await create_core_fixture_for_tests(t);
   const requests: unknown[] = [];
-  const errors: unknown[] = [];
-  const server = createServer(async (req, res) => {
-    try {
-      assert.equal(req.url, "/v1/messages");
-      const chunks: Buffer[] = [];
-      for await (const chunk of req) chunks.push(chunk);
-      requests.push(JSON.parse(Buffer.concat(chunks).toString()));
-      on_request(res, requests.length - 1);
-    } catch (error) { errors.push(error); res.destroy(); }
+  const port = await start_http_fixture_for_tests(t, (body, req, res) => {
+    assert.equal(req.url, "/v1/messages");
+    requests.push(JSON.parse(body));
+    on_request(res, requests.length - 1);
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
-  const model_url = `http://127.0.0.1:${address.port}`;
-  t.after(async () => {
-    const closed = once(server, "close");
-    server.close();
-    server.closeAllConnections();
-    await closed;
-    assert.deepEqual(errors, []);
-  });
+  const model_url = `http://127.0.0.1:${port}`;
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
   await app.start(tools);
   const db = new DatabaseSync(app.db, { timeout: 1000 });

@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
-import { createServer, type ServerResponse } from "node:http";
+import type { ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
@@ -11,6 +10,7 @@ import { list_input_watch_registrations } from "../../src/context/session-search
 import { parse_session_reply, session_account_facts_result } from "../../src/contracts/conversation.js";
 import { account_directory, account_directory_path, exchange_path, exchange_preview, exchange_receipt } from "../../src/contracts/exchange-connections.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
+import { start_http_fixture_for_tests } from "../scenarios/http-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id, user_id } from "../scenarios/telegram-fixture.js";
 
 const unknown = { kind: "unknown", reason: "未提供" };
@@ -37,33 +37,11 @@ test("Session evidence accepts only one current input and no assessments or depe
   }
 });
 
-async function listen_for_tests(t: TestContext, callback: (body: string, path: string, res: ServerResponse) => Promise<void>) {
-  const errors: unknown[] = [];
-  const server = createServer(async (req, res) => {
-    try {
-      const chunks: Buffer[] = [];
-      for await (const chunk of req) chunks.push(chunk);
-      await callback(Buffer.concat(chunks).toString(), req.url ?? "", res);
-    } catch (error) { errors.push(error); res.destroy(); }
-  });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
-  t.after(async () => {
-    const closed = new Promise<void>(resolve => server.close(() => resolve()));
-    server.closeAllConnections();
-    await closed;
-    assert.deepEqual(errors, []);
-  });
-  return String(address.port);
-}
-
 async function setup_for_tests(t: TestContext, respond: (body: string, res: ServerResponse) => void,
   telegram?: Awaited<ReturnType<typeof create_telegram_fixture_for_tests>>, fixture?: { core_entry: string; env: NodeJS.ProcessEnv }) {
   const app = await create_core_fixture_for_tests(t);
   const requests: string[] = [];
-  const port = await listen_for_tests(t, async (body, path, res) => {
+  const port = await start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
     assert.equal(path, "/v1/messages");
     for (const value of [app.token, env.TOOL_RUNTIME_TOKEN, env.TEST_MODEL_KEY]) assert.ok(!body.includes(value));
     requests.push(body);
@@ -108,7 +86,7 @@ test("Telegram Session refreshes only the bound account through the model and pe
   const management_token = randomUUID();
   const calls: string[] = [];
   let quantity = "-0.125";
-  const port = await listen_for_tests(t, async (body, path, res) => {
+  const port = await start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
     assert.equal(path, "/info");
     const { type, user } = JSON.parse(body);
     const send = (value: unknown) => res.end(JSON.stringify(value));
@@ -757,7 +735,7 @@ for (const origin of ["reply", "memory"] as const) {
     const prior = await app.send(session, "register-pair");
     const resumed_access: unknown[] = [];
     let paused = false;
-    const proxy = restart ? await listen_for_tests(t, async (body, path, res) => {
+    const proxy = restart ? await start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
       const response = await fetch(`http://127.0.0.1:${app.tools.TOOL_RUNTIME_PORT}${path}`, { method: "POST",
         headers: { authorization: `Bearer ${app.tools.TOOL_RUNTIME_TOKEN}`, "content-type": "application/json" }, body });
       const result = await response.text();
@@ -870,7 +848,7 @@ test("Session retries a rejected Watch registration after the agent restarts and
   await confirm_system_for_tests(app, session);
   let paused = false;
   const recovered: string[] = [];
-  const proxy = await listen_for_tests(t, async (body, path, res) => {
+  const proxy = await start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
     const response = await fetch(`http://127.0.0.1:${app.tools.TOOL_RUNTIME_PORT}${path}`, { method: "POST",
       headers: { authorization: `Bearer ${app.tools.TOOL_RUNTIME_TOKEN}`, "content-type": "application/json" }, body });
     const result = await response.text();

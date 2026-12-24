@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
 import { mkdtempDisposableSync, readFileSync, readlinkSync, renameSync, symlinkSync } from "node:fs";
-import { createServer, type ServerResponse } from "node:http";
+import type { ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -13,6 +12,7 @@ import { z } from "zod";
 import { build_role_env } from "../../src/bootstrap/config.js";
 import { parse_general_reply } from "../../src/contracts/general.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
+import { start_http_fixture_for_tests } from "../scenarios/http-fixture.js";
 import { create_telegram_fixture_for_tests, telegram_message_for_tests } from "../scenarios/telegram-fixture.js";
 
 // Keep the transform cache private to this suite and available to replacement Core processes.
@@ -55,32 +55,10 @@ async function kill_worker_for_tests(agent: Child) {
   assert.equal((await agent.finished).status, 1);
 }
 
-async function serve_for_tests(t: TestContext, reply: (body: string, path: string, res: ServerResponse) => Promise<void>) {
-  const errors: unknown[] = [];
-  const server = createServer(async (req, res) => {
-    try {
-      const chunks: Buffer[] = [];
-      for await (const chunk of req) chunks.push(chunk);
-      await reply(Buffer.concat(chunks).toString(), req.url ?? "", res);
-    } catch (error) { errors.push(error); res.destroy(); }
-  });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
-  t.after(async () => {
-    const stopped = new Promise<void>(resolve => server.close(() => resolve()));
-    server.closeAllConnections();
-    await stopped;
-    assert.deepEqual(errors, []);
-  });
-  return String(address.port);
-}
-
 async function create_general_for_tests(t: TestContext, replay: (index: number, res: ServerResponse) => object[] | void) {
   const core = await create_core_fixture_for_tests(t);
   const requests: z.infer<typeof request>[] = [];
-  const port = await serve_for_tests(t, async (body, path, res) => {
+  const port = await start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
     assert.equal(path, "/v1/messages");
     const stored = sql().prepare("SELECT request_json FROM model_calls WHERE status='running' ORDER BY rowid DESC LIMIT 1").get();
     assert.deepEqual(JSON.parse(String(stored?.request_json)), JSON.parse(body));
@@ -142,7 +120,7 @@ async function create_general_for_tests(t: TestContext, replay: (index: number, 
   }
   function interrupt_model_replies_for_tests() {
     let seen = 0;
-    return serve_for_tests(t, async (body, path, res) => {
+    return start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
       const response = await invoke(JSON.parse(body), env.TOOL_RUNTIME_TOKEN, path);
       const receipt = await response.text();
       if (path === "/v1/model/invoke") {
@@ -158,7 +136,7 @@ async function create_general_for_tests(t: TestContext, replay: (index: number, 
   }
   const recovered: unknown[] = [];
   function proxy_tools(on_tool: (body: string, res: ServerResponse) => Promise<void>, offline = () => false) {
-    return serve_for_tests(t, async (body, path, res) => {
+    return start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
       if (path === "/v1/tools") return on_tool(body, res);
       if (path === "/v1/model/invoke") {
         const result = await invoke(JSON.parse(body), env.TOOL_RUNTIME_TOKEN, path);
@@ -460,7 +438,7 @@ for (const expire of [false, true]) {
     const calls: z.infer<typeof tool_request>[] = [];
     let outage: { run_ref: string; expires: number; remaining: number } | undefined;
     let expired = false;
-    const proxy = await serve_for_tests(t, async (body, path, res) => {
+    const proxy = await start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
       const access = path === "/v1/general/access";
       if (access && outage && outage.remaining > 0) {
         assert.equal(get_lease.get(outage.run_ref)?.lease_expires_at, outage.expires, "503 must not renew the Run claim");
@@ -812,7 +790,7 @@ for (const phase of ["queued", "retry", "tools"]) {
     const core = await app.start("core", telegram.env_for_database(app.db));
     const db = app.sql();
     let held = false;
-    const proxy = await serve_for_tests(t, async (body, path, res) => {
+    const proxy = await start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
       if (phase === "tools" && path === "/v1/tools" && app.requests.length === 2) {
         held = true;
         return void res.destroy();
@@ -879,7 +857,7 @@ for (const phase of ["first", "retry", "continuation", "authorized restart"]) {
     let restart_error: Error | undefined;
     const start_replacement_core = await app.preload_core_restart_for_tests({ ...telegram.env_for_database(app.db),
       TELEGRAM_ALLOWED_USER_IDS: authorized ? "42" : "43" });
-    const proxy = await serve_for_tests(t, async (body, path, res) => {
+    const proxy = await start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
       const work = JSON.parse(body);
       const invoke = () => app.invoke(work, app.env.TOOL_RUNTIME_TOKEN, path);
       const response = await invoke();
@@ -955,7 +933,7 @@ for (const stop of ["shutdown", "SIGKILL"]) {
     const ref = await app.send("while-offline");
     let offline = false;
     let checked_again = false;
-    const proxy = await serve_for_tests(t, async (body, path, res) => {
+    const proxy = await start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
       if (offline) {
         checked_again = true;
         return void res.writeHead(503).end();
@@ -1012,7 +990,7 @@ test("General dispatch rejects a replaced instance file and leaves it intact", a
   unrelated.exec("BEGIN EXCLUSIVE");
   let marker = "";
   let attempts = 0;
-  const proxy = await serve_for_tests(t, async (body, path, res) => {
+  const proxy = await start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
     const response = await app.invoke(JSON.parse(body), app.env.TOOL_RUNTIME_TOKEN, path);
     const data = await response.text();
     if (path === "/v1/general/access" && ++attempts === 1) {
@@ -1044,7 +1022,7 @@ for (const committed of [false, true]) {
     const first = await app.send("denied");
     const next = await app.send("after-denial");
     let denied = 0;
-    const proxy = await serve_for_tests(t, async (body, path, res) => {
+    const proxy = await start_http_fixture_for_tests(t, async (body, { url: path = "" }, res) => {
       const payload = JSON.parse(body);
       if (path === "/v1/tools" && tool_request.parse(payload).host.input_ref === first) {
         denied++;

@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
-import { createServer, type ServerResponse } from "node:http";
+import type { ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { order_publication, type OrderSelection } from "../../src/contracts/order-proposals.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
+import { start_http_fixture_for_tests } from "../scenarios/http-fixture.js";
 import { create_telegram_fixture_for_tests, telegram_callback_for_tests, telegram_message_for_tests,
   topic_id, user_id } from "../scenarios/telegram-fixture.js";
 
@@ -21,29 +21,13 @@ async function create_feedback_fixture_for_tests(t: TestContext) {
   const tg = await create_telegram_fixture_for_tests(t);
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
   const requests: { response: ServerResponse; inputs: z.infer<typeof snapshot>["inputs"] }[] = [];
-  const errors: unknown[] = [];
-  const server = createServer(async (req, response) => {
-    try {
-      assert.equal(req.url, "/v1/messages");
-      const chunks: Buffer[] = [];
-      for await (const chunk of req) chunks.push(chunk);
-      const { messages } = model_request.parse(JSON.parse(Buffer.concat(chunks).toString()));
-      const { inputs } = snapshot.parse(JSON.parse(messages[0].content));
-      requests.push({ response, inputs });
-    } catch (error) { errors.push(error); response.destroy(); }
+  const port = await start_http_fixture_for_tests(t, (body, req, response) => {
+    assert.equal(req.url, "/v1/messages");
+    const { messages } = model_request.parse(JSON.parse(body));
+    const { inputs } = snapshot.parse(JSON.parse(messages[0].content));
+    requests.push({ response, inputs });
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
-  const model_url = `http://127.0.0.1:${address.port}`;
-  t.after(async () => {
-    const closed = once(server, "close");
-    server.close();
-    server.closeAllConnections();
-    await closed;
-    assert.deepEqual(errors, []);
-  });
+  const model_url = `http://127.0.0.1:${port}`;
   await app.start({ ...tg.env_for_database(app.db), ...tools });
   const db = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
   t.after(() => {
