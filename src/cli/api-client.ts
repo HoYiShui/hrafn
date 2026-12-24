@@ -1,3 +1,4 @@
+import { read_utf8_bounded } from "../adapters/read-utf8.js";
 import { parseArgs } from "node:util";
 import { z } from "zod";
 import { api_port, api_token, loopback, max_body_bytes, request_id, scope_selector, user_message } from "../adapters/http/protocol.js";
@@ -243,15 +244,8 @@ function parse_client_options(command: ApiCommand, args: string[]) {
 
 async function read_message(json = false): Promise<string | undefined> {
   if (process.stdin.isTTY) return;
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of process.stdin) {
-    const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    size += data.length;
-    if (size > max_body_bytes) return;
-    chunks.push(data);
-  }
-  const text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size));
+  const text = await read_utf8_bounded(process.stdin, max_body_bytes);
+  if (text === undefined) return;
   if (json) return text;
   if (user_message.safeParse({ text }).success) return JSON.stringify({ text });
 }
@@ -260,14 +254,9 @@ class ResponseTooLarge extends Error {}
 
 async function read_response(response: Response): Promise<unknown> {
   if (!response.body) return;
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for await (const chunk of response.body) {
-    size += chunk.length;
-    if (size > max_api_response_bytes) throw new ResponseTooLarge();
-    chunks.push(chunk);
-  }
-  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size)));
+  const text = await read_utf8_bounded(response.body, max_api_response_bytes);
+  if (text === undefined) throw new ResponseTooLarge();
+  return JSON.parse(text);
 }
 
 export async function run_api_command(command: ApiCommand, args: string[], write_error: (kind: ApiError) => number): Promise<number> {
