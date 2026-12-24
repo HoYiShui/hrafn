@@ -3,7 +3,7 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
 import { read_account_identity } from "../contracts/account-read.js";
 import { source_version } from "../contracts/facts.js";
-import { recap_basis, stored_recap_authorization } from "../contracts/recap.js";
+import { generated_recap, stored_recap_authorization } from "../contracts/recap.js";
 import { episode_evidence_source, history_episode, history_episode_closure, history_episode_participation,
   history_fill, history_order, max_episode_participation_refs } from "../contracts/session-history.js";
 import { get_available_read_grant_revision } from "../trading/account-read.js";
@@ -277,8 +277,6 @@ const recap_target = z.discriminatedUnion("kind", [z.object({ kind: z.literal("c
 const recap_product = z.object({ kind: z.literal("recap"), episode_refs: z.array(z.uuid()).min(1),
   sources: z.array(z.object(source_version.shape)), target: recap_target, content: z.string() });
 
-const generated_recap = recap_basis.extend({ content: z.string().refine(text => text.trim().length > 0) });
-
 function get_recap_product(db: DatabaseSync, session: string, record_ref: string, json: string) {
   const row = db.prepare(`SELECT r.source,e.id episode_ref,j.payload_json
     FROM context_records r JOIN conversation_scopes c ON c.session_id=r.session_id AND c.kind='session'
@@ -393,18 +391,19 @@ export function has_readable_recap_body(db: DatabaseSync, session: string, grant
   return product !== null && can_read_recap_body(db, session, record_ref, grants, product);
 }
 
-export function get_recap_content(db: DatabaseSync, session: string, grants: string, record_ref: string, json: string,
+export function get_recap_content(db: DatabaseSync, session: string, grants: string | undefined, record_ref: string, json: string,
   model = false) {
   const product = get_recap_product(db, session, record_ref, json);
   if (!product) return null;
   const { content, episode_refs, target, sources } = product;
   if (target.kind === "revise" && !db.prepare(`SELECT 1 FROM context_records
     WHERE session_id=? AND account_id IS NULL AND id=? AND revision=?`).get(session, target.record_ref, target.expected_revision)) return null;
+  const account_grants = grants ?? get_episode_history_grants(db, session);
   const readable = db.prepare(`SELECT 1 FROM context_records r WHERE r.session_id=?1 AND r.id=?3 AND r.revision=?4
     AND (r.account_id IS NULL OR ${is_readable_account_attribution("r")})
     AND NOT EXISTS (SELECT 1 FROM context_records successor WHERE successor.supersedes_id=r.id)`);
-  const visible = sources.filter(source => readable.get(session, grants, source.record_ref, source.revision));
-  const body = can_read_recap_body(db, session, record_ref, grants, product) ? content
+  const visible = sources.filter(source => readable.get(session, account_grants, source.record_ref, source.revision));
+  const body = can_read_recap_body(db, session, record_ref, account_grants, product) ? content
     : "交易轮次已结束。当前只能查看回顾摘要和可读的依据。余单和观察安排独立跟进。";
   if (!model) return { ...product, sources: visible, content: body };
   const text = body.slice(0, 384).toWellFormed();

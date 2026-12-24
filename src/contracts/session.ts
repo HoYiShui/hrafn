@@ -42,13 +42,17 @@ export const read_recap = z.union([
 export type ReadRecap = z.infer<typeof read_recap>;
 export const session_command = z.union([session_draft, session_confirmation, order_proposal, order_confirmation, order_replacement, withdraw_text, withdraw_text.extend({ kind: z.literal("finish_text") }),
   watch_command, context_command, replay_mark, read_recap]);
-export type RecapResult = { text: string } & (
-  | { state: "recap_available"; episode_ref: string; record_ref: string }
-  | { state: "recap_pending"; episode_ref: string; progress: "queued" | "running" }
-  | { state: "recap_unavailable"; reason: "no_ended_episode" | "episode_not_found" }
-  | { state: "recap_unavailable"; reason: "episode_ongoing" | "not_generated" | "no_verified_recap"; episode_ref: string }
-);
-export type CombinedRecapResult = { state: "recap_combined"; recaps: RecapResult[]; text: string; text_omitted: boolean };
+export const recap_result = z.union([
+  z.object({ state: z.literal("recap_available"), episode_ref: z.uuid(), record_ref: z.uuid(), text: z.string() }),
+  z.object({ state: z.literal("recap_pending"), episode_ref: z.uuid(), progress: z.enum(["queued", "running"]), text: z.string() }),
+  z.object({ state: z.literal("recap_unavailable"), reason: z.enum(["no_ended_episode", "episode_not_found"]), text: z.string() }),
+  z.object({ state: z.literal("recap_unavailable"), reason: z.enum(["episode_ongoing", "not_generated", "no_verified_recap"]),
+    episode_ref: z.uuid(), text: z.string() }),
+]);
+export const combined_recap_result = z.object({ state: z.literal("recap_combined"),
+  recaps: z.array(recap_result).min(2).max(10), text_omitted: z.boolean(), text: z.string() });
+export type RecapResult = z.output<typeof recap_result>;
+export type CombinedRecapResult = z.output<typeof combined_recap_result>;
 export type SessionDraft = z.infer<typeof session_draft>;
 export type SessionConfirmation = z.infer<typeof session_confirmation>;
 export type SessionCommand = z.infer<typeof session_command>;
