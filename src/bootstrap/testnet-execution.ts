@@ -1,3 +1,4 @@
+import { run_account_workers } from "./lifecycle.js";
 import { setTimeout } from "node:timers/promises";
 import { read_testnet_order, read_testnet_snapshot, type TestnetSignerPermissionsReader } from "../adapters/exchanges/hyperliquid/testnet-info.js";
 import type { create_testnet_sender } from "../adapters/exchanges/hyperliquid/testnet-sender.js";
@@ -65,13 +66,5 @@ async function run_testnet_account(db: Db, grant: TestnetGrant, { get_send, noti
 }
 
 export async function run_testnet_execution(db: Db, execution: TestnetExecution, enter_session: EnterSession, shutdown: AbortSignal) {
-  const stop = new AbortController();
-  const signal = AbortSignal.any([shutdown, stop.signal]);
-  const workers = execution.grants.map(grant => run_testnet_account(db, grant, execution, enter_session, signal));
-  try {
-    await Promise.all(workers);
-  } finally {
-    stop.abort();
-    await Promise.allSettled(workers);
-  }
+  return run_account_workers(execution.grants, shutdown, (grant, signal) => run_testnet_account(db, grant, execution, enter_session, signal));
 }

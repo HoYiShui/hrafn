@@ -1,3 +1,4 @@
+import { run_role } from "./lifecycle.js";
 import { DatabaseSync } from "node:sqlite";
 import { route_model_invocation } from "./model-invoker.js";
 import { route_credentials } from "../adapters/http/credentials.js";
@@ -27,22 +28,13 @@ import { open_database } from "../store/db.js";
 import { create_fact_sources, get_hyperliquid_target, type FactSources } from "../tool_runtime/facts.js";
 import type { RoleConfig } from "./config.js";
 import { start_session_runtime, type RecapBuilder } from "./session-runtime.js";
-import { resolve_core_database, start_core_instance } from "./core-lock.js";
+import { start_core_instance } from "./core-lock.js";
 import { start_mainnet_account_streams } from "./mainnet-account-stream.js";
 
 export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, sources: FactSources = create_fact_sources(config),
   build_recap?: RecapBuilder, read_signer_permissions?: TestnetSignerPermissionsReader): Promise<void> {
   if (!config.HRAFN_DB_PATH) throw new Error("HRAFN_DB_PATH required");
-  const shutdown = new AbortController();
-  let externally_stopped = false;
-  const stop = () => { externally_stopped = true; shutdown.abort(); };
-  process.on("SIGTERM", stop);
-  process.on("SIGINT", stop);
-  process.on("disconnect", stop);
-  try {
-    if (process.send && !process.connected) return;
-    process.umask(0o077);
-    const path = resolve_core_database(config.HRAFN_DB_PATH);
+  return run_role(config.HRAFN_DB_PATH, async (path, shutdown) => {
     const { HRAFN_SIM_SEND_PORT: port, HRAFN_SIM_SEND_TOKEN: send_token, HRAFN_SIM_FILL_QUANTITIES: fills } = config;
     const simulation = port && send_token ? { sender: create_simulator_sender({ port, token: send_token }),
       fault: config.HRAFN_SIM_FAULT ?? "normal", ...(fills && { fill_quantities: simulator_fill_quantities.parse(fills.split(",")) }) } : undefined;
@@ -137,11 +129,5 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
     } finally {
       await db.close();
     }
-  } catch (error) {
-    if (!externally_stopped) throw error;
-  } finally {
-    process.off("SIGTERM", stop);
-    process.off("SIGINT", stop);
-    process.off("disconnect", stop);
-  }
+  });
 }

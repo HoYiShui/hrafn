@@ -1,3 +1,4 @@
+import { run_role } from "./lifecycle.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { setTimeout } from "node:timers/promises";
@@ -11,7 +12,7 @@ import type { RunModelBinding } from "../contracts/model-config.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { open_database, retry_database_while_busy, type Database } from "../store/db.js";
 import type { RoleConfig } from "./config.js";
-import { is_core_instance_live, resolve_core_database } from "./core-lock.js";
+import { is_core_instance_live } from "./core-lock.js";
 
 type AgentConfig = Extract<RoleConfig, { kind: "agent" }>;
 const tool_timeout_ms = 4000;
@@ -191,15 +192,7 @@ async function run_conversations(db: Database, config: AgentConfig, path: string
 
 export async function start_agent(config: AgentConfig): Promise<void> {
   if (!config.HRAFN_DB_PATH || !config.TOOL_RUNTIME_PORT || !config.TOOL_RUNTIME_TOKEN) throw new Error("Missing agent configuration");
-  const shutdown = new AbortController();
-  const stop = () => shutdown.abort();
-  process.on("SIGINT", stop);
-  process.on("SIGTERM", stop);
-  process.on("disconnect", stop);
-  try {
-    if (process.send && !process.connected) return;
-    process.umask(0o077);
-    const path = resolve_core_database(config.HRAFN_DB_PATH);
+  return run_role(config.HRAFN_DB_PATH, async (path, shutdown) => {
     const db = await open_database(path, { busy_timeout_ms });
     try {
       process.stdout.write(`${JSON.stringify({ kind: "agent_ready" })}\n`);
@@ -207,11 +200,5 @@ export async function start_agent(config: AgentConfig): Promise<void> {
     } finally {
       await db.close();
     }
-  } catch (error) {
-    if (!shutdown.signal.aborted) throw error;
-  } finally {
-    process.off("SIGINT", stop);
-    process.off("SIGTERM", stop);
-    process.off("disconnect", stop);
-  }
+  });
 }
