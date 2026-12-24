@@ -6,14 +6,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { open_schema_database_for_tests } from "./schema-fixture.js";
 
 const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
 const target = '{"channel":"telegram","chat_id":"test-chat","topic":{"kind":"general"}}';
 
 function create_database_for_tests(t: TestContext): DatabaseSync {
-  const db = new DatabaseSync(":memory:");
-  t.after(() => db.close());
-  db.exec(schema);
+  const db = open_schema_database_for_tests(t);
   db.exec("INSERT INTO conversation_scopes VALUES ('general','general',NULL,0)");
   return db;
 }

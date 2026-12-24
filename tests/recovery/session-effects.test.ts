@@ -1,17 +1,14 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 import type { ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { api_principal } from "../../src/adapters/http/protocol.js";
 import { parse_session_reply, session_request, type SessionTool } from "../../src/contracts/conversation.js";
-import { run_transaction } from "../../src/store/db-connection.js";
-import { database_operations } from "../../src/store/db-operations.js";
-import { session_operations } from "../../src/tool_runtime/session.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 import { start_http_fixture_for_tests } from "../scenarios/http-fixture.js";
+import { open_session_store_for_tests } from "./session-store-fixture.js";
 
 const model = "synthetic-session-effects";
 const reply = "已取消观察";
@@ -327,13 +324,7 @@ for (const scenario of ["ended", "wrong closure revision", "still ongoing", "exi
 type AttributionFixture = (version_ref: string) => { content: ReturnType<typeof tool>[]; text: string };
 
 function setup_registration_for_tests(t: TestContext, fixture: ReturnType<typeof tool>[] | AttributionFixture) {
-  const db = new DatabaseSync(":memory:");
-  t.after(() => db.close());
-  db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
-  const operations = { ...database_operations, ...session_operations };
-  function execute<R>(operation: { mode: "read" | "write"; run(db: DatabaseSync, args: unknown): R }, args: unknown) {
-    return run_transaction(db, operation.mode, 1, undefined, () => operation.run(db, args));
-  }
+  const { db, operations, execute } = open_session_store_for_tests(t);
   const session = execute(operations.record_session_command, { operation: { kind: "create", args: { name: "Tool recovery" } },
     origin: { channel: "http" }, request_id: randomUUID(), now: Date.now() });
   assert.equal(session.kind, "receipt");

@@ -1,15 +1,11 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { create_model_for_tests } from "./model-fixtures.js";
-
-const schema = readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8");
+import { open_schema_database_for_tests } from "./schema-fixture.js";
 
 function create_database_for_tests(t: TestContext): DatabaseSync {
-  const db = new DatabaseSync(":memory:");
-  t.after(() => db.close());
-  db.exec(schema);
+  const db = open_schema_database_for_tests(t);
   db.exec(`INSERT INTO trading_systems VALUES ('system','Test','draft',0,0);
     INSERT INTO trading_sessions (id,system_id,status,route_json,schema_version,created_at)
       VALUES ('session','system','active','{}',1,0);

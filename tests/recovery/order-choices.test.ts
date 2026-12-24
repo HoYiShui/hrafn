@@ -1,18 +1,15 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { api_principal } from "../../src/adapters/http/protocol.js";
 import { parse_session_reply, session_request } from "../../src/contracts/conversation.js";
-import { run_transaction } from "../../src/store/db-connection.js";
-import { database_operations } from "../../src/store/db-operations.js";
-import { session_operations } from "../../src/tool_runtime/session.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id } from "../scenarios/telegram-fixture.js";
+import { open_session_store_for_tests } from "./session-store-fixture.js";
 
 const model = "synthetic-order-choices";
 const system = { kind: "system_version", content: { trading_logic: "合成", entry_exit_conditions: "合成", position_management: "合成" } };
@@ -32,13 +29,7 @@ function build_orders_for_tests(version: unknown, binding: unknown) {
 }
 
 function create_session_for_tests(t: TestContext) {
-  const db = new DatabaseSync(":memory:");
-  t.after(() => db.close());
-  db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
-  const operations = { ...database_operations, ...session_operations };
-  function execute<R>(operation: { mode: "read" | "write"; run(db: DatabaseSync, args: unknown): R }, args: unknown) {
-    return run_transaction(db, operation.mode, 1, undefined, () => operation.run(db, args));
-  }
+  const { db, operations, execute } = open_session_store_for_tests(t);
   function post(operation: object) {
     const receipt = execute(operations.record_session_command, { origin: { channel: "http" }, operation,
       request_id: randomUUID(), now: Date.now() });

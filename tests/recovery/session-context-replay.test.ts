@@ -1,16 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { build_session_context, get_readable_record, get_session_basis, is_model_session_context_current,
   is_session_context_result_current, read_session_history } from "../../src/context/conversation.js";
 import { parse_session_reply } from "../../src/contracts/conversation.js";
-import { run_transaction } from "../../src/store/db-connection.js";
-import { database_operations } from "../../src/store/db-operations.js";
-import { session_operations } from "../../src/tool_runtime/session.js";
 import { enqueue_follow_up } from "../../src/watch/events.js";
+import { open_session_store_for_tests } from "./session-store-fixture.js";
 
 const source = "telegram:123";
 const target = { channel: "telegram", chat_id: "-100123", topic: { kind: "topic", topic_id: "456" } };
@@ -26,13 +23,7 @@ const from_record = (source: SourceVersion) => ({ kind: "record", source });
 const current_input = { kind: "current_input" };
 
 function setup_for_tests(t: TestContext) {
-  const db = new DatabaseSync(":memory:");
-  t.after(() => db.close());
-  db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
-  const operations = { ...database_operations, ...session_operations };
-  function execute<R>(operation: { mode: "read" | "write"; run(db: DatabaseSync, args: unknown): R }, args: unknown) {
-    return run_transaction(db, operation.mode, 1, undefined, () => operation.run(db, args));
-  }
+  const { db, operations, execute } = open_session_store_for_tests(t);
   function command(operation: object, user_id?: string) {
     const origin = user_id ? { channel: "telegram", source, user_id, target, raw: "synthetic" } : { channel: "http" };
     const result = execute(operations.record_session_command, { operation, origin, request_id: randomUUID(), now: Date.now() });
