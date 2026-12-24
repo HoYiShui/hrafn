@@ -13,7 +13,7 @@ const query_scope = z.object({ input_ref: z.uuid(), scope_ref: z.uuid(), session
   received_at_ms: z.int(), kind: z.string(), source: z.string(), principal_json: z.string().nullable(), route_json: z.string() });
 type QueryScope = z.infer<typeof query_scope>;
 export type WatchCancellationBatch = { input_ref: string; model_call_ref: string };
-type ReadRecord = (db: DatabaseSync, session: string, source: z.output<typeof source_version>, active: string) =>
+type ReadRecord = (source: z.output<typeof source_version>) =>
   { kind?: unknown; content_json?: unknown; successor_ref?: unknown } | undefined;
 
 function get_query_scope(db: DatabaseSync, session: string, active: string) {
@@ -85,7 +85,7 @@ function search_context(db: DatabaseSync, scope: QueryScope, { query, limit = de
     } else {
       const { record_ref, revision, record_kind, input_ref, seq, at_ms } = candidate;
       const source = source_version.parse({ record_ref, revision });
-      const record = read_record(db, scope.session_ref, source, scope.input_ref);
+      const record = read_record(source);
       if (!record || record.successor_ref || typeof record.content_json !== "string" || record.content_json === "null") continue;
       const recap = z.object({ content: z.string() }).safeParse(JSON.parse(record.content_json));
       const text = record_kind === "recap" ? (recap.success ? recap.data.content : "") : candidate.text;
@@ -116,14 +116,14 @@ function list_episodes(db: DatabaseSync, session: string, grants: string, { limi
   return { episodes: rows.slice(0, limit).map(project_episode), truncated: rows.length > limit };
 }
 
-function get_episode(db: DatabaseSync, { session_ref, input_ref }: QueryScope, grants: string, episode_ref: string, read_record: ReadRecord) {
+function get_episode(db: DatabaseSync, session: string, grants: string, episode_ref: string, read_record: ReadRecord) {
   const row = db.prepare(`SELECT ${episode_columns},a.revision attribution_revision,c.revision closure_revision
-    ${episode_history_query.scope} AND e.id=?3`).get(session_ref, grants, episode_ref);
+    ${episode_history_query.scope} AND e.id=?3`).get(session, grants, episode_ref);
   if (!row) return { episode: null };
   function get_evidence(record_ref: unknown, revision: unknown) {
     const source = source_version.safeParse({ record_ref, revision });
     if (!source.success) return null;
-    const record = read_record(db, session_ref, source.data, input_ref);
+    const record = read_record(source.data);
     if (!record || record.successor_ref || typeof record.content_json !== "string"
       || (record.kind === "attribution" && record.content_json === "null")) return null;
     return { ...source.data, content_digest: createHash("sha256").update(record.content_json).digest("hex") };
@@ -188,16 +188,15 @@ export function get_session_history_result(db: DatabaseSync, session: string, ac
   switch (query.tool_name) {
     case "search_context": return { ...metadata, ...search_context(db, scope, query.args, read_record) };
     case "list_episodes": return { ...metadata, ...list_episodes(db, session, grants, query.args) };
-    case "get_episode": return { ...metadata, ...get_episode(db, scope, grants, query.args.episode_ref, read_record) };
+    case "get_episode": return { ...metadata, ...get_episode(db, session, grants, query.args.episode_ref, read_record) };
     case "list_watches": return { ...metadata, ...list_watches(db, session, query.args, batch) };
   }
 }
 
-export function is_session_history_snapshot_current(db: DatabaseSync, session: string, snapshot: unknown, read_record: ReadRecord,
+export function is_session_history_snapshot_current(db: DatabaseSync, session: string, active: string, snapshot: unknown, read_record: ReadRecord,
   batch?: WatchCancellationBatch) {
   if (typeof snapshot !== "object" || snapshot === null || !("history_query" in snapshot)) return true;
   const saved = session_history_snapshot.safeParse(snapshot);
-  if (!saved.success) return false;
-  const { input_ref, history_query } = saved.data;
-  return JSON.stringify(get_session_history_result(db, session, input_ref, history_query, read_record, batch)) === JSON.stringify(snapshot);
+  if (!saved.success || saved.data.input_ref !== active) return false;
+  return JSON.stringify(get_session_history_result(db, session, active, saved.data.history_query, read_record, batch)) === JSON.stringify(snapshot);
 }
