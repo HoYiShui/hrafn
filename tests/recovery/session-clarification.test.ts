@@ -4,7 +4,7 @@ import type { ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
-import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
+import { create_core_fixture_for_tests, reserve_port_for_tests, start_agent_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 import { start_http_fixture_for_tests } from "../scenarios/http-fixture.js";
 import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id, user_id } from "../scenarios/telegram-fixture.js";
 
@@ -45,11 +45,8 @@ async function start_clarification_fixture_for_tests(t: TestContext, telegram?: 
   const db = new DatabaseSync(fixture.db, { timeout: 1000 });
   t.after(() => db.close());
   async function start_agent() {
-    const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: fixture.db,
-      TEST_MODEL_URL: model_url, TEST_MODEL_KEY: randomUUID(), TEST_MODEL: model, TEST_MODEL_TIMEOUT: "6000" });
-    t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
-    await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
-    return agent;
+    return start_agent_for_tests(t, { ...tools, HRAFN_DB_PATH: fixture.db,
+      TEST_MODEL_URL: model_url, TEST_MODEL_KEY: randomUUID(), TEST_MODEL: model, TEST_MODEL_TIMEOUT: "6000" }, 8000);
   }
   async function post(session: string, body: object, id = randomUUID().toString()) {
     const res = await fixture.api(`/v1/sessions${session && `/${session}`}`, { method: "POST", body, id });

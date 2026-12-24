@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
-import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
+import { create_core_fixture_for_tests, reserve_port_for_tests, start_agent_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 import { start_http_fixture_for_tests } from "../scenarios/http-fixture.js";
 
 const model = "synthetic-session-scheduling";
@@ -55,11 +55,9 @@ async function setup_scheduling_for_tests(t: TestContext, session_access_fault: 
     res.writeHead(response.status, { "content-type": "application/json" }).end(data);
   });
   async function start_agent() {
-    const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: core.db,
+    await start_agent_for_tests(t, { ...tools, HRAFN_DB_PATH: core.db,
       TOOL_RUNTIME_PORT: tool_port, TEST_MODEL_KEY: randomUUID(), TEST_MODEL: model,
       TEST_MODEL_URL: `http://127.0.0.1:${model_port}`, TEST_MODEL_TIMEOUT: "2000" });
-    t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
-    await wait_for_for_tests(() => agent.stdout.includes("agent_ready"));
   }
   async function send(id: string, query = "") {
     const response = await core.api(`/v1/messages${query}`, { method: "POST", id, body: { text: `synthetic ${id}` } });

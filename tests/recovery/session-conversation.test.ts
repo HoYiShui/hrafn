@@ -9,7 +9,7 @@ import { is_model_session_context_current } from "../../src/context/conversation
 import { list_input_watch_registrations } from "../../src/context/session-search.js";
 import { parse_session_reply, session_account_facts_result } from "../../src/contracts/conversation.js";
 import { account_directory, account_directory_path, exchange_path, exchange_preview, exchange_receipt } from "../../src/contracts/exchange-connections.js";
-import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
+import { create_core_fixture_for_tests, reserve_port_for_tests, start_agent_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 import { start_http_fixture_for_tests } from "../scenarios/http-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id, user_id } from "../scenarios/telegram-fixture.js";
 
@@ -54,10 +54,7 @@ async function setup_for_tests(t: TestContext, respond: (body: string, res: Serv
   const db = new DatabaseSync(app.db, { timeout: 1000 });
   t.after(() => db.close());
   async function start_agent(options: NodeJS.ProcessEnv = {}) {
-    const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...env, ...options });
-    t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
-    await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
-    return agent;
+    return start_agent_for_tests(t, { ...env, ...options }, 8000);
   }
   async function post(session: string, body: object, id: string = randomUUID()) {
     const res = await app.api(`/v1/sessions${session && `/${session}`}`, { method: "POST", id, body });

@@ -13,7 +13,7 @@ import { run_transaction } from "../../src/store/db-connection.js";
 import { trigger_watch, watch_row } from "../../src/watch/events.js";
 import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id } from "./telegram-fixture.js";
 import { database_operations } from "../../src/store/db-operations.js";
-import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { create_core_fixture_for_tests, reserve_port_for_tests, start_agent_for_tests, wait_for_for_tests } from "./core-fixture.js";
 
 const global_path = "/v1/preferences/global";
 const global_status_path = "/v1/config/status/global";
@@ -560,13 +560,10 @@ test("model requests use scoped preferences from the first persisted request of 
   });
   const model = "synthetic-preferences";
   async function start_agent() {
-    const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], {
+    return start_agent_for_tests(t, {
       ...tools, HRAFN_DB_PATH: app.db, TEST_MODEL_KEY: model_key, TEST_MODEL: model,
       TEST_MODEL_URL: `http://127.0.0.1:${model_port}`, TEST_MODEL_MAX: "512", TEST_MODEL_TIMEOUT: "8000",
-    });
-    t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
-    await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
-    return agent;
+    }, 8000);
   }
   const core = await app.start(core_env);
   using sql = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
