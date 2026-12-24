@@ -7,7 +7,7 @@ import { exchange_namespace, is_same_account, timestamp_ms, type AccountScope, t
 type FillObservation = Extract<Observation, { kind: "fills" }>;
 type FillKey = Pick<FillFact, "account_id" | "exchange_namespace" | "exchange_fill_id">;
 
-function is_same_fill(left: FillFact, right: FillFact): boolean {
+export function is_same_fill(left: FillFact, right: FillFact): boolean {
   return left.account_id === right.account_id && left.exchange_namespace === right.exchange_namespace &&
     left.exchange_fill_id === right.exchange_fill_id && left.exchange_order_id === right.exchange_order_id &&
     left.market === right.market && left.side === right.side && left.native_hash === right.native_hash &&

@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { isDeepStrictEqual } from "node:util";
@@ -13,7 +12,7 @@ import { define_operation } from "../store/db-operation.js";
 import { get_testnet_read_revision } from "./hl-testnet-grant.js";
 import { enqueue_testnet_notice_if_current, record_testnet_manual_review_if_new, type TestnetNoticeDelivery } from "./hl-testnet-notices.js";
 import { build_testnet_order_snapshot, compare_testnet_order_statuses, get_testnet_execution_quantity, get_testnet_fill_history_bounds,
-  get_testnet_order_executions, get_testnet_order_timeline, get_testnet_protection_order_shape, get_testnet_protection_quantity_issue, get_testnet_saved_fill_bounds,
+  get_hyperliquid_order_executions, get_testnet_order_timeline, get_testnet_protection_order_shape, get_testnet_protection_quantity_issue, get_testnet_saved_fill_bounds,
   has_testnet_fill_conflict, has_testnet_protection_conflict, has_unresolved_testnet_protection_type, history_cursor, is_testnet_order_identity,
   list_testnet_deferred_child_fills, list_testnet_order_snapshots_by_oid, list_testnet_placement_fill_candidates,
   list_testnet_placement_oid_claims, list_testnet_scoped_fill_evidence,
@@ -21,7 +20,7 @@ import { build_testnet_order_snapshot, compare_testnet_order_statuses, get_testn
   type FillEvidence, type OrderSnapshot, type RestOrderStatus, type SnapshotCumulativeConflict, type TestnetExecution } from "./hl-testnet-order-evidence.js";
 import { get_protected_cancel_parent_created_at, get_protected_cancel_timeline, get_testnet_sent_cancel_open_at,
   has_testnet_protected_cancel_receipt, is_activated_cancel_order, is_protected_cancel_order } from "./hl-testnet-protected-cancel.js";
-import { get_hl_account_network, record_testnet_evidence, require_testnet_update, testnet_fill_evidence_version, testnet_request, type TestnetAttemptScope,
+import { get_hl_account_network, record_hyperliquid_fill, record_hyperliquid_order, record_testnet_evidence, require_testnet_update, testnet_fill_evidence_version, testnet_request, type TestnetAttemptScope,
   type TestnetOrderIdentity, type TestnetRequest } from "./hl-testnet-records.js";
 import { settle_testnet_cancels_if_saved_blocker } from "./order-proposals.js";
 
@@ -253,15 +252,7 @@ function record_testnet_order(db: DatabaseSync, row: Row, request: TestnetReques
   const ref = observation.source === "ws_order_updates"
     ? record_mainnet_stream_evidence(db, row, observation.source, observation, observed_at, now)
     : record_testnet_evidence(db, row, "observation", observation.source, { ...observation, protection_trigger: trigger }, now, observed_at);
-  if (prior) require_testnet_update(db.prepare(`UPDATE orders SET status=?,filled_quantity=coalesce(?,filled_quantity),last_observation_id=?,
-    exchange_updated_at=?,revision=revision+1 WHERE id=? AND revision=?`)
-    .run(fact.status, fact.filled_quantity, ref, fact.exchange_updated_at, prior.id, prior.revision));
-  const order_ref = prior?.id ?? randomUUID();
-  if (!prior) db.prepare(`INSERT INTO orders (id,account_id,exchange_namespace,exchange_order_id,attempt_id,origin_session_id,attribution_source,
-    native_relationship_json,status,price,quantity,filled_quantity,last_observation_id,schema_version,exchange_updated_at,recorded_at)
-    VALUES (?,?,'perp',?,?,?,'submission',?,?,?,?,?,?,1,?,?)`).run(order_ref, row.account_ref, fact.exchange_order_id, row.attempt_ref,
-    row.session_ref, JSON.stringify({ role: identity.role, cloid: identity.cloid }), fact.status, fact.price,
-    fact.quantity, fact.filled_quantity, ref, fact.exchange_updated_at, now);
+  const order_ref = record_hyperliquid_order(db, row, fact, prior, ref, now, identity);
   const origin = prior ? prior.attempt_id : row.attempt_ref;
   if (!origin) return;
   if (fact.native_status === "marginCanceled") {
@@ -310,7 +301,7 @@ function get_testnet_protection_fill_support(executions: TestnetExecution[], new
 function get_testnet_fill_evidence(db: DatabaseSync, row: Row, order: ObservedOrder, identity: TestnetOrderIdentity,
   evidence: readonly FillEvidence[], snapshots: readonly OrderSnapshot[],
   timeline: ReturnType<typeof get_testnet_trigger_bounds>, parent_created_at?: number) {
-  const checked = get_testnet_order_executions(db, row.account_ref, { order_ref: order.id, oid: order.exchange_order_id, identity }, evidence);
+  const checked = get_hyperliquid_order_executions(db, row.account_ref, { order_ref: order.id, oid: order.exchange_order_id, identity }, evidence);
   if (!checked) throw new TestnetEvidenceConflict(order);
   const { executions, total } = checked;
   // Independent reads can see executions in the same millisecond or after the status timestamp.
@@ -333,11 +324,7 @@ function record_testnet_fill(db: DatabaseSync, row: Row, order: ObservedOrder, r
   const ref = candidate
     ? record_mainnet_stream_evidence(db, row, "ws_fills", fact, candidate.observed_at_ms, now, candidate.evidence_ref)
     : record_testnet_evidence(db, row, "observation", "rest_fills", fact, now, observed_at_ms);
-  const fill_ref = randomUUID();
-  db.prepare(`INSERT INTO fills (id,account_id,exchange_namespace,exchange_fill_id,order_id,origin_session_id,attribution_source,
-    price,quantity,fee,fee_asset,observation_id,executed_at,recorded_at)
-    VALUES (?,?,'perp',?,?,?,'submission',?,?,?,?,?,?,?)`).run(fill_ref, row.account_ref, fact.exchange_fill_id, order.id,
-    row.session_ref, fact.price, fact.quantity, fact.fee, fact.fee_asset, ref, fact.executed_at, now);
+  const fill_ref = record_hyperliquid_fill(db, row, order.id, fact, ref, now);
   if (order.attempt_id) enqueue_testnet_notice_if_current(db, delivery, order.attempt_id, fill_ref,
     { kind: "fill", role, quantity: fact.quantity, price: fact.price }, now);
 }

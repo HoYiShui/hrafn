@@ -131,16 +131,15 @@ export function create_hyperliquid_replay_reconciler(options: { db: DatabaseSync
       if (observations.some(entry => entry.observed_at_ms > now || entry.market !== prepared.market
         || entry.observed_at_ms < current.sent_at)) return finish_job(db, current, "conflict", now);
       const merged = merge_replay_facts(db, current, prepared, observations, current.sent_at, now);
-      if (merged.kind === "verified" && (current.status === "running" || current.status === "response_lost")) {
-        const status = merged.rejected ? "failed" : "succeeded";
+      if ("evidence" in merged && (current.status === "running" || current.status === "response_lost")) {
+        const status = merged.kind === "rejected" ? "failed" : "succeeded";
         require_one(db.prepare(`UPDATE order_attempts SET status=?,reconciliation_outcome=?,finished_at=?,receipt_record_id=?,
           revision=revision+1 WHERE id=? AND revision=?`).run(status, status, now, merged.evidence, current.attempt_ref, current.revision));
         current.status = status;
         current.revision++;
       }
       if (prepared.kind === "place" && has_replay_submission_conflict(db, current)) return finish_job(db, current, "conflict", now);
-      const state = merged.kind === "verified" ? (merged.complete ? "complete" : "pending") : merged.kind;
-      return finish_job(db, current, state, now);
+      return finish_job(db, current, merged.kind === "rejected" ? "complete" : merged.kind, now);
     });
   } };
 }

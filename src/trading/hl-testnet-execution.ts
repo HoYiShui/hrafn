@@ -18,7 +18,7 @@ import { has_testnet_protection_conflict } from "./hl-testnet-order-evidence.js"
 import { get_previous_testnet_cancel, get_protected_cancel_target, is_activated_cancel_order, is_protected_cancel_group_quantity_consistent,
   is_protected_cancel_order, record_protected_cancel_preflight_blocker_if_verified, testnet_target_status as order_status,
   testnet_terminal_status as terminal_order_status } from "./hl-testnet-protected-cancel.js";
-import { get_hl_account_network, protected_cancel_basis, record_testnet_evidence, require_testnet_update, testnet_cancel_target, testnet_fill_evidence_version,
+import { get_hl_account_network, protected_cancel_basis, record_hyperliquid_attempt, record_testnet_evidence, require_testnet_update, testnet_cancel_target, testnet_fill_evidence_version,
   testnet_order_identity, testnet_request, testnet_scope, type ProtectedCancelBasis } from "./hl-testnet-records.js";
 import { cancel_order_job, get_approved_testnet_item, settle_testnet_approval_if_legacy, settle_testnet_cancel_approval_if_saved_blocker,
   settle_testnet_cancels_if_saved_blocker, settle_unsent_testnet_cancel } from "./order-proposals.js";
@@ -375,16 +375,7 @@ function start_testnet_submission(db: DatabaseSync, { grant, item_ref, facts, ca
       observed_at_ms: reduction_fills.page.observed_at_ms, market_fill_count: 0 } } : snapshot;
   const calculation_ref = record_testnet_evidence(db, scope, "calculation", "preflight", { facts: calculation_facts, cancel, basis,
     view_ref: approval.view_ref, decision_ref: approval.decision_ref, action_json: wire.action_json }, now);
-  db.prepare(`INSERT INTO order_attempts (id,item_id,account_id,session_id,binding_id,client_order_id,operation_key,
-    request_json,calculation_record_id,status,schema_version,created_at,sent_at) VALUES (?,?,?,?,?,?,?,?,?,'running',1,?,?)`)
-    .run(attempt_ref, item_ref, scope.account_ref, scope.session_ref, scope.binding_ref, request.client_order_id,
-      request.operation_key, JSON.stringify(request), calculation_ref, now, now);
-  require_testnet_update(db.prepare("UPDATE proposal_items SET status='executing' WHERE id=? AND status='approved'").run(item_ref));
-  require_testnet_update(db.prepare(`UPDATE jobs SET status='succeeded',finished_at=?,attempts=1,claim_generation=claim_generation+1
-    WHERE id=? AND status='queued'`).run(now, approval.job_ref));
-  db.prepare(`INSERT INTO jobs (id,kind,scope_id,attempt_id,dedupe_key,payload_json,schema_version,status,available_at,max_attempts,created_at)
-    VALUES (?,'reconcile_order',?,?,?,?,1,'queued',?,3,?)`).run(randomUUID(), approval.scope_ref, attempt_ref,
-      `reconcile_order:${attempt_ref}`, get_hl_job(grant.network), now, now);
+  record_hyperliquid_attempt(db, scope, item_ref, approval.job_ref, request, calculation_ref, now);
   return { kind: "dispatch", scope, prepared, request } as const;
 }
 

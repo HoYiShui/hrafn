@@ -14,7 +14,7 @@ import { get_text_barrier } from "../runtime/session-text.js";
 import { is_testnet_grant_active, is_testnet_intent_allowed, TestnetDecimal } from "./hl-testnet-grant.js";
 import { get_previous_testnet_cancel, get_protected_cancel_target, get_protected_cancel_warning, get_saved_protected_cancel_blocker,
   protected_parent_cancel_warning, testnet_target_status } from "./hl-testnet-protected-cancel.js";
-import { get_hl_account_network, protected_cancel_basis, require_testnet_update, type ProtectedCancelBasis, type TestnetAttemptScope } from "./hl-testnet-records.js";
+import { hyperliquid_approval_joins, hyperliquid_approval_where, get_hl_account_network, protected_cancel_basis, require_testnet_update, type ProtectedCancelBasis, type TestnetAttemptScope } from "./hl-testnet-records.js";
 import { has_demo_account } from "./bindings.js";
 import { get_actionable_order_item_refs, get_proposal_view, read_proposal_view, record_proposal_decision, seal_proposal_view } from "./proposal-views.js";
 import { execution_observation_ref, get_execution_observation } from "./synthetic-execution-facts.js";
@@ -317,27 +317,13 @@ export function get_approved_testnet_item(db: DatabaseSync, item_ref: string, gr
   options: { allow_terminal_cancel_target?: boolean } = {}) {
   const row = db.prepare(`SELECT i.session_id session_ref,i.approved_view_id view_ref,s.default_version_id version_ref,
     i.approval_decision_id decision_ref,j.id job_ref,c.id scope_ref,latest.view_id latest_view_ref
-    FROM proposal_items i JOIN trading_sessions s ON s.id=i.session_id AND s.status='active'
+    ${hyperliquid_approval_joins}
     JOIN proposal_view_items latest ON latest.item_id=i.id AND latest.view_id=(
       SELECT id FROM proposal_views WHERE proposal_id=i.proposal_id AND sealed_at IS NOT NULL ORDER BY revision DESC LIMIT 1)
-    JOIN trading_systems t ON t.id=s.system_id AND t.status='active'
-    JOIN conversation_scopes c ON c.session_id=s.id
-    JOIN account_bindings b ON b.id=i.intent_json->>'binding_ref' AND b.account_id=i.account_id AND b.session_id=s.id
-    JOIN proposal_views v ON v.id=i.approved_view_id AND v.proposal_id=i.proposal_id AND v.sealed_at>=b.opened_at
-    JOIN proposal_decisions d ON d.id=i.approval_decision_id AND d.view_id=v.id AND d.action='approve' AND d.outcome='accepted'
     JOIN proposal_decision_items m ON m.decision_id=d.id AND m.item_id=i.id AND m.view_id=v.id AND m.session_id=s.id
-    JOIN inbox_events e ON e.id=d.input_id AND e.scope_id=c.id AND e.kind='user_callback' AND e.semantic_status='processed'
-      AND e.principal_json=d.principal_json AND e.received_at BETWEEN v.sealed_at AND d.created_at
-    JOIN inbox_events draft ON draft.id=v.calculation_basis_json->>'input_ref' AND draft.scope_id=c.id
-      AND draft.kind='user_message' AND draft.semantic_status='processed' AND draft.seq<e.seq
-    JOIN jobs j ON j.scope_id=c.id AND j.item_id=i.id AND j.kind='submit_order' AND j.dedupe_key='submit_order:'||i.id
-      AND j.status='queued' AND j.payload_json=? AND j.available_at<=? AND j.attempts=0
-    WHERE i.id=? AND i.account_id=? AND i.kind='order' AND i.status='approved' AND i.superseded_by_view_id IS NULL
+    ${hyperliquid_approval_where} AND v.proposal_id=i.proposal_id
       AND d.created_at BETWEEN ? AND ? AND v.sealed_at>=?
-      AND (?=0 OR (${mainnet_approval_input}))
-      AND NOT EXISTS (SELECT 1 FROM inbox_events p WHERE p.scope_id=c.id AND p.kind='user_message'
-        AND p.semantic_status IN ('pending','needs_clarification'))
-      AND NOT EXISTS (SELECT 1 FROM order_attempts a WHERE a.item_id=i.id)`)
+      AND (?=0 OR (${mainnet_approval_input}))`)
     .get(get_hl_job(grant.network), now, item_ref, grant.account_ref, grant.starts_at_ms, now, grant.starts_at_ms, grant.network === "MAINNET" ? 1 : 0);
   if (!row) return;
   const { session_ref, version_ref, view_ref, scope_ref, job_ref, decision_ref, latest_view_ref } = z.object({
