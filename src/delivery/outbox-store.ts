@@ -18,10 +18,11 @@ import { applicable, build_watch_list, current_follow_up, current_market_watch }
 import { is_testnet_notice_current, testnet_notice_prefix } from "../trading/hl-testnet-notices.js";
 import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
 import { effective_ordinary_reminders, muted_reminder_receipt, ordinary_reminder_message } from "./ordinary-reminders.js";
+import { insert_outbox_message } from "./outbox-message.js";
 
 export const outbox_operation = z.enum(["send", "pin", "edit", "unpin"]);
 export const outbox_status = z.enum(["queued", "sending", "response_lost", "sent", "dead_letter", "cancelled"]);
-export const health_text = "Hrafn core health. For current status, send /health or query the authenticated API.";
+const health_text = "Hrafn core health. For current status, send /health or query the authenticated API.";
 
 const id = z.string().min(1);
 const instant = z.int().nonnegative();
@@ -65,14 +66,11 @@ export function get_health_setting(db: DatabaseSync): HealthSettingRow | null {
   return row ? health_row.parse(row) : null;
 }
 
-export function enqueue_message(db: DatabaseSync, args: {
-  scope_id: string; key: string; target: TelegramTarget; text: string; now: number; next_attempt_at?: number; health_revision?: number;
-}): void {
+export function enqueue_health_send(db: DatabaseSync, scope_id: string, target: TelegramTarget, health_revision: number, now: number): void {
   db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,
     schema_version,status,next_attempt_at,created_at,health_revision)
     VALUES (?,?,?,?,?,1,'queued',?,?,?) ON CONFLICT(dedupe_key) DO NOTHING`).run(
-    randomUUID(), args.scope_id, args.key, JSON.stringify(args.target), JSON.stringify({ text: args.text }),
-    args.next_attempt_at ?? args.now, args.now, args.health_revision ?? null,
+    randomUUID(), scope_id, `health:send:${health_revision}`, JSON.stringify(target), JSON.stringify({ text: health_text }), now, now, health_revision,
   );
 }
 
@@ -216,8 +214,9 @@ function enqueue_failed_telegram_notice_if_needed(db: DatabaseSync, now: number)
   if (!row) return false;
   const input_ref = id.parse(row.id);
   const target = telegram_target.parse(JSON.parse(z.string().parse(row.target_json)));
-  enqueue_message(db, { scope_id: id.parse(row.scope_id), target, key: `${telegram_failed}${input_ref}`,
-    text: row.kind === "general" ? model_pause_notice : get_failed_text_notice(db, input_ref), now });
+  const text = row.kind === "general" ? model_pause_notice : get_failed_text_notice(db, input_ref);
+  insert_outbox_message(db, { scope_id: id.parse(row.scope_id), key: `${telegram_failed}${input_ref}`,
+    target_json: JSON.stringify(target), content_json: JSON.stringify({ text }), delivery: "telegram", now }, "ignore_dedupe");
   return true;
 }
 

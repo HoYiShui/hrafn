@@ -6,7 +6,8 @@ import { record_market } from "../context/facts.js";
 import { market_facts } from "../contracts/facts.js";
 import type { CoreWatchCommands, WatchInvalidationCommand } from "../contracts/protocols.js";
 import { instant, observation, watch_invalidation } from "../contracts/watch.js";
-import { are_ordinary_reminders_enabled, build_reminder_delivery } from "../delivery/ordinary-reminders.js";
+import { are_ordinary_reminders_enabled } from "../delivery/ordinary-reminders.js";
+import { insert_outbox_message } from "../delivery/outbox-message.js";
 import { ensure_live_session_driver, event_ref, finish_idle_session_driver } from "../runtime/ingress.js";
 import { define_operation } from "../store/db-operation.js";
 import { applicable, dismiss_stale_events, invalidation_reason, stale_follow_up } from "./lifecycle.js";
@@ -23,12 +24,9 @@ export function enqueue_follow_up(db: DatabaseSync, session_ref: string, key: st
   ensure_live_session_driver(db, scope.scope_id, input_ref, now);
   const http = JSON.parse(scope.route_json).channel === "http";
   const muted = payload.kind === "observation" && !are_ordinary_reminders_enabled(db, scope.scope_id);
-  const delivery = build_reminder_delivery(muted, http, now);
-  db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,schema_version,
-    status,next_attempt_at,created_at,finished_at,delivery_result_json) VALUES (?,?,?,?,?,1,?,?,?,?,?)`)
-    .run(message_ref, scope.scope_id, `follow:${input_ref}`, scope.route_json,
-      JSON.stringify({ text: `${text}\n固定提醒，未含模型分析。\n/discuss ${input_ref} <回复>` }),
-      delivery.status, now, now, delivery.finished_at, delivery.result);
+  insert_outbox_message(db, { id: message_ref, scope_id: scope.scope_id, key: `follow:${input_ref}`, target_json: scope.route_json,
+    content_json: JSON.stringify({ text: `${text}\n固定提醒，未含模型分析。\n/discuss ${input_ref} <回复>` }),
+    delivery: muted ? "muted" : http ? "http" : "telegram", now });
   return { session_ref, input_ref, message_ref };
 }
 

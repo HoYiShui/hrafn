@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { testnet_grants } from "../contracts/hl-testnet.js";
 import { telegram_chat_id, telegram_message_id, telegram_target, telegram_text, topic_reply } from "../adapters/telegram/protocol.js";
-import { enqueue_message, has_sent_topic_reminder, outbox_status } from "../delivery/outbox-store.js";
+import { insert_outbox_message } from "../delivery/outbox-message.js";
+import { has_sent_topic_reminder, outbox_status } from "../delivery/outbox-store.js";
 import { get_recap_command_receipt, recap_receipt_unavailable } from "../context/active-recap.js";
 import { get_legacy_memory_order_reply } from "../context/session-results.js";
 import { get_legacy_memory_clarification_reply, is_session_reply_current } from "../context/conversation.js";
@@ -51,8 +52,9 @@ export const client_scope_operations = {
     if (result.kind !== "accepted") return result;
     const pending = db.prepare(`SELECT 1 FROM inbox_events WHERE id=? AND semantic_status='pending' AND run_id IS NULL`)
       .get(result.event_ref);
-    if (pending) enqueue_message(db, { scope_id: scope_ref, target, key: `telegram:pending:${result.event_ref}`,
-      text: get_pending_text_notice("telegram", result.event_ref), now: received_at, next_attempt_at: received_at + topic_receipt_grace_ms });
+    if (pending) insert_outbox_message(db, { scope_id: scope_ref, key: `telegram:pending:${result.event_ref}`, target_json,
+      content_json: JSON.stringify({ text: get_pending_text_notice("telegram", result.event_ref) }), delivery: "telegram",
+      now: received_at, next_attempt_at: received_at + topic_receipt_grace_ms }, "ignore_dedupe");
     return result;
   }),
   get_telegram_receipt: define_operation("read", z.object({ chat_id: telegram_chat_id,

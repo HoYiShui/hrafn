@@ -12,7 +12,7 @@ import type { TelegramClient } from "../../src/adapters/telegram/client.js";
 import { start_session_runtime, type SessionRuntime } from "../../src/bootstrap/session-runtime.js";
 import { build_recap_result } from "../../src/context/recap.js";
 import { session_command } from "../../src/contracts/session.js";
-import { enqueue_message } from "../../src/delivery/outbox-store.js";
+import { insert_outbox_message } from "../../src/delivery/outbox-message.js";
 import { run_outbox } from "../../src/delivery/outbox-worker.js";
 import { run_transaction } from "../../src/store/db-connection.js";
 import { DatabaseError, open_database } from "../../src/store/db.js";
@@ -34,8 +34,8 @@ function create_database_path_for_tests(t: TestContext) {
 function queue_message_for_tests(sql: DatabaseSync) {
   const scope_id = randomUUID();
   sql.prepare("INSERT INTO conversation_scopes (id,kind,created_at) VALUES (?,'general',0)").run(scope_id);
-  enqueue_message(sql, { scope_id, key: "synthetic", text: "Synthetic delivery", now: 0,
-    target: { channel: "telegram", chat_id: "-9", topic: { kind: "general" } } });
+  insert_outbox_message(sql, { scope_id, key: "synthetic", content_json: '{"text":"Synthetic delivery"}', now: 0, delivery: "telegram",
+    target_json: '{"channel":"telegram","chat_id":"-9","topic":{"kind":"general"}}' });
 }
 
 async function queue_recap_for_tests(sessions: SessionRuntime, sql: DatabaseSync) {

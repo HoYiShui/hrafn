@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { api_principal, user_message } from "../adapters/http/protocol.js";
@@ -8,6 +8,7 @@ import { completion_result, general_access, general_access_request, general_requ
   parse_general_tool_result, tool_receipt, type GeneralRequest } from "../contracts/general.js";
 import { is_market_tool, public_market_result } from "../contracts/market.js";
 import { health_operations } from "../delivery/health.js";
+import { insert_outbox_message } from "../delivery/outbox-message.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
 import { run_claim, verify_run_claim } from "../runtime/run_lifecycle.js";
 import { define_operation } from "../store/db-operation.js";
@@ -121,15 +122,10 @@ function register_general_tool(db: DatabaseSync, args: Invocation) {
 function record_general_input_processing(db: DatabaseSync, request: Extract<GeneralRequest, { tool_name: "record_general_input_processing" }>,
   target: Target, now: number) {
   const { host, args: { outcome, basis } } = request;
-  const message_ref = outcome.kind === "reply" ? randomUUID() : null;
-  if (outcome.kind === "reply") {
-    const published = target.channel === "http";
-    db.prepare(`INSERT INTO outbox_messages (id,scope_id,dedupe_key,target_snapshot_json,content_json,schema_version,
-      status,next_attempt_at,created_at,finished_at,delivery_result_json) VALUES (?,?,?,?,?,1,?,?,?,?,?)`).run(
-      message_ref, host.scope.scope_ref, `${target.channel}:reply:${host.input_ref}`, JSON.stringify(target),
-      JSON.stringify({ text: outcome.reply.content }), published ? "sent" : "queued", now, now,
-      published ? now : null, published ? JSON.stringify({ kind: "api_available" }) : null);
-  }
+  const message_ref = outcome.kind === "reply" ? insert_outbox_message(db, {
+    scope_id: host.scope.scope_ref, key: `${target.channel}:reply:${host.input_ref}`, target_json: JSON.stringify(target),
+    content_json: JSON.stringify({ text: outcome.reply.content }), delivery: target.channel, now,
+  }) : null;
   const disposition = { kind: "general", basis, tool_call_ref: host.tool_call_ref, message_ref,
     outcome: outcome.kind === "reply" ? { kind: "reply" } : outcome };
   const update = db.prepare(`UPDATE inbox_events SET semantic_status='processed',processed_at=max(?,received_at),processing_json=?

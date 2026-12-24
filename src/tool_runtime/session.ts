@@ -12,6 +12,7 @@ import { get_session_history, get_session_history_page } from "../context/sessio
 import { create_session, decision, demo_account, refuse_session_command, session_command, session_confirmation,
   type Session, type SessionInput, type SessionResult } from "../contracts/session.js";
 import { mark_scope, mark_signal } from "../contracts/watch.js";
+import { insert_outbox_message } from "../delivery/outbox-message.js";
 import { finish_idle_session_driver } from "../runtime/ingress.js";
 import { close_session_text } from "../runtime/session-text.js";
 import { define_operation } from "../store/db-operation.js";
@@ -94,17 +95,6 @@ function get_active_session(db: DatabaseSync, session_ref: string, route: Target
     WHERE s.id=? AND s.status='active' AND t.status<>'archived'`).get(session_ref);
   if (!row || (route.channel === "telegram" && row.route_json !== JSON.stringify(route))) return null;
   return session.parse(row);
-}
-
-function enqueue_session_reply(db: DatabaseSync, scope: string, destination: Target, key: string, now: number,
-  text: string, view_ref?: string) {
-  const http = destination.channel === "http";
-  const id = randomUUID();
-  db.prepare(`INSERT INTO outbox_messages (id,scope_id,view_id,dedupe_key,target_snapshot_json,content_json,
-    schema_version,status,next_attempt_at,created_at,finished_at,delivery_result_json) VALUES (?,?,?,?,?,?,1,?,?,?,?,?)`)
-    .run(id, scope, view_ref ?? null, key, JSON.stringify(destination), JSON.stringify({ text, session_view: view_ref }),
-      http ? "sent" : "queued", now, now, http ? now : null, http ? JSON.stringify({ kind: "api_available" }) : null);
-  return id;
 }
 
 function apply_session_command(db: DatabaseSync, input: SessionInput, action: z.output<typeof operation>,
@@ -235,7 +225,8 @@ export const session_operations = {
     const result = release_binding(db, binding, exited, instance, now);
     if (!result) return null;
     const route = session_target.parse(JSON.parse(result.payload_json).target);
-    return enqueue_session_reply(db, result.scope_ref, route, `binding:closed:${result.item}`, result.at,
-      `已释放 ${binding.account_ref} 第 ${binding.generation} 代绑定 ${binding.binding_ref}。持仓和挂单保留，重新绑定需要另行确认。`);
+    const text = `已释放 ${binding.account_ref} 第 ${binding.generation} 代绑定 ${binding.binding_ref}。持仓和挂单保留，重新绑定需要另行确认。`;
+    return insert_outbox_message(db, { scope_id: result.scope_ref, key: `binding:closed:${result.item}`,
+      target_json: JSON.stringify(route), content_json: JSON.stringify({ text }), delivery: route.channel, now: result.at });
   }),
 };

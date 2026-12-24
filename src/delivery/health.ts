@@ -4,7 +4,8 @@ import { telegram_target } from "../adapters/telegram/protocol.js";
 import { api_principal, request_id } from "../adapters/http/protocol.js";
 import { ingress_operations } from "../runtime/ingress.js";
 import { define_operation } from "../store/db-operation.js";
-import { completed_health_unpin, enqueue_message, get_health_setting, health_text, outbox_operation, outbox_status, refresh_health_outbox } from "./outbox-store.js";
+import { insert_outbox_message } from "./outbox-message.js";
+import { completed_health_unpin, enqueue_health_send, get_health_setting, outbox_operation, outbox_status, refresh_health_outbox } from "./outbox-store.js";
 
 const instant = z.int().nonnegative();
 const id = z.string().min(1);
@@ -37,7 +38,7 @@ function ensure_health_setting(db: DatabaseSync, target: z.infer<typeof telegram
   const scope_id = get_general_scope_id(db);
   const result = db.prepare(`INSERT INTO health_settings (id,scope_id,revision,desired_enabled,target_snapshot_json,updated_at)
     VALUES (1,?,1,?,?,?) ON CONFLICT(id) DO NOTHING`).run(scope_id, Number(enabled), JSON.stringify(target), now);
-  if (result.changes === 1 && enabled) enqueue_message(db, { scope_id, key: "health:send:1", target, text: health_text, now, health_revision: 1 });
+  if (result.changes === 1 && enabled) enqueue_health_send(db, scope_id, target, 1, now);
 }
 
 function get_delivery_status(db: DatabaseSync) {
@@ -101,8 +102,7 @@ export const health_operations = {
         .run(revision, Number(input.enabled), JSON.stringify(target), receipt.event_ref, now, revision - 1);
       if (update.changes !== 1) throw new Error("health setting revision changed");
       refresh_health_outbox(db, now);
-      if (input.enabled) enqueue_message(db, { scope_id: scope_ref, key: `health:send:${revision}`,
-        target, text: health_text, now, health_revision: revision });
+      if (input.enabled) enqueue_health_send(db, scope_ref, target, revision, now);
       result = { kind: "applied", revision, enabled: input.enabled };
     }
     record_deterministic_input(db, receipt.event_ref, now, { kind: "health_setting", result });
@@ -118,7 +118,8 @@ export const health_operations = {
     const pin = command === "health" ? get_delivery_status(db).pin : null;
     const text = command === "receipt" ? `Received. Request ID: ${target.chat_id}:${request.event.source_event_id}`
       : `Hrafn core ready. Health pin: ${pin ? `revision ${pin.revision}, desired ${pin.enabled ? "on" : "off"}, ${pin.pending.length} pending, ${pin.failures.length} failed` : "unconfigured"}.`;
-    enqueue_message(db, { scope_id: request.authorization.scope_ref, key: `telegram:reply:${receipt.event_ref}`, target, text, now });
+    insert_outbox_message(db, { scope_id: request.authorization.scope_ref, key: `telegram:reply:${receipt.event_ref}`,
+      target_json: JSON.stringify(target), content_json: JSON.stringify({ text }), delivery: "telegram", now }, "ignore_dedupe");
     record_deterministic_input(db, receipt.event_ref, now, { kind: "telegram_command", command });
     return receipt;
   }),
