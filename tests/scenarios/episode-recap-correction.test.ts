@@ -12,7 +12,6 @@ import { get_readable_record, is_recap_context_current } from "../../src/context
 import { get_episode_history_grants, get_recap_content } from "../../src/context/episode-history.js";
 import { build_recap_result, recap_operations } from "../../src/context/recap.js";
 import { fact_attribution_args, parse_session_reply, session_request } from "../../src/contracts/conversation.js";
-import type { ModelCallRef } from "../../src/contracts/protocols.js";
 import { run_transaction } from "../../src/store/db-connection.js";
 import { database_operations } from "../../src/store/db-operations.js";
 import { session_operations, type SessionRequest } from "../../src/tool_runtime/session.js";
@@ -21,6 +20,7 @@ import { run_outbox } from "../../src/delivery/outbox-worker.js";
 import { open_database } from "../../src/store/db.js";
 import { create_episode_fixture_for_tests } from "./closed-episode.js";
 import { wait_for_for_tests } from "./core-fixture.js";
+import { claim_attribution_run_for_tests } from "./session-attribution.js";
 
 type Attribution = z.input<typeof fact_attribution_args>;
 const fact = z.object({ id: z.uuid(), revision: z.int(), episode_id: z.uuid().nullable(), attribution_record_id: z.uuid().nullable() });
@@ -48,14 +48,7 @@ function setup_for_tests(t: TestContext, options: { path?: string; telegram?: bo
     const args = fact_attribution_args.parse({ fact: kind === "fill" ? { kind, fill_ref: before.id } : { kind, order_ref: before.id },
       target, expected_revision: before.revision, basis: "Review the synthetic closing trade" });
     const ops = database_operations;
-    const event = run(ops.record_inbound_event, { received_at: tick(), authorization: { scope_ref, source: "http", principal: api_principal },
-      event: { kind: "user_message", source_event_id: randomUUID(), payload_json: JSON.stringify({ text: `/attribute ${JSON.stringify(args)}` }) } });
-    assert.equal(event.kind, "accepted");
-    const claim = run(ops.claim_scope_work, { scope_ref, lease_owner: randomUUID(), lease_ms: 60_000 });
-    assert.ok(claim);
-    const core = { core_instance: randomUUID(), api_enabled: true, telegram: null };
-    const work = { scope: claim.scope, run_ref: claim.run_ref, claim_generation: claim.claim_generation };
-    const model = "synthetic-attribution";
+    const { claim, prepare_tool } = claim_attribution_run_for_tests(run, scope_ref, tick(), args, "synthetic-attribution");
     // The attribution can change a trade fact from the first model input. Reply from a fresh snapshot.
     const tools = [
       { type: "tool_use", id: "attribute", name: "record_fact_attribution", input: args },
@@ -63,27 +56,13 @@ function setup_for_tests(t: TestContext, options: { path?: string; telegram?: bo
         outcome: { kind: "reply", reply: { content: "归属已记录。" } } } },
     ];
     for (const tool of tools) {
-      const content = [tool];
-      const access = run(session_operations.get_session_access, { ...core, work });
-      const step: ReturnType<typeof ops.prepare_run_step.run> = run(ops.prepare_run_step,
-        { claim, model: { provider: "anthropic", model, access } });
-      assert.equal(step.kind, "model");
-      const response_json = JSON.stringify({ id: randomUUID(), type: "message", role: "assistant", model, stop_reason: "tool_use",
-        usage: { input_tokens: 10, output_tokens: 10 }, content });
-      const model_call_ref: ModelCallRef = step.model_call_ref;
-      const batch: ReturnType<typeof ops.record_model_reply.run> = run(ops.record_model_reply,
-        { claim, model_call_ref, reply: { response_json, tools: parse_session_reply(response_json).tools } });
-      assert.equal(batch?.tools.length, content.length);
-      for (const call of batch.tools) {
-        const request = session_request.parse({ kind: "session_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
-          host: { ...work, core_instance: core.core_instance, input_ref: event.event_ref, tool_call_ref: call.tool_call_ref, model_call_ref } });
-        run(session_operations.register_session_tool, { ...core, request });
-        const response = run(session_operations.commit_session_tool, { ...core, request });
-        if (call.tool_name === "record_fact_attribution" && expected_outcome === "rejected") {
-          assert.deepEqual(response.outcome, { kind: "rejected", reason: "invalid_reference" });
-        } else {
-          assert.equal(response.outcome.kind, "accepted", JSON.stringify({ tool: call.tool_name, response }));
-        }
+      const { request, model_call_ref, tool_name } = prepare_tool(tool);
+      run(session_operations.register_session_tool, request);
+      const response = run(session_operations.commit_session_tool, request);
+      if (tool_name === "record_fact_attribution" && expected_outcome === "rejected") {
+        assert.deepEqual(response.outcome, { kind: "rejected", reason: "invalid_reference" });
+      } else {
+        assert.equal(response.outcome.kind, "accepted", JSON.stringify({ tool: tool_name, response }));
       }
       assert.equal(run(ops.record_step_completion, { claim, model_call_ref }), "completed");
     }
