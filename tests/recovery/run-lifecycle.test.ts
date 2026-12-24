@@ -50,6 +50,7 @@ test("an unfinished model and its entire tool batch pin the original input until
   assert.deepEqual(await peer.execute("prepare_run_step", { claim, model: { ...model, model: "other" } }),
     { ...first, kind: "resume_model" });
   const binding = { claim, model_call_ref: first.model_call_ref };
+  await assert.rejects(db.execute("record_step_completion", binding), /Missing saved model reply/);
   const batch = await db.execute("record_model_reply", { ...binding, reply: {
     response_json: '{"tools":["one","two"]}', tools: [
       { tool_use_id: "one", tool_name: "record_general_input_processing", args_json: "{}" },
@@ -57,6 +58,8 @@ test("an unfinished model and its entire tool batch pin the original input until
     ],
   } });
   assert.ok(batch);
+  await assert.rejects(db.execute("record_model_reply", { ...binding, reply }), /Model request is not open/);
+  await assert.rejects(db.execute("record_model_failure", { ...binding, status: "failed" }), /Model request is not open/);
   assert.notEqual(batch.tools[0]?.tool_call_ref, batch.tools[1]?.tool_call_ref);
   commit_tool_for_tests(sql, claim, batch, 0);
   assert.equal(await db.execute("record_step_completion", binding), "unfinished");
@@ -80,6 +83,18 @@ test("an unfinished model and its entire tool batch pin the original input until
     ORDER BY sequence`).all().map(row => row.kind), ["run_input", "model_result", "tool_result", "run_input"]);
   assert.deepEqual(sql.prepare("SELECT DISTINCT input_id FROM tool_calls").all().map(row => row.input_id), [active]);
   await assert.rejects(db.execute("record_model_reply", { ...binding, reply }));
+});
+
+test("an offline model step blocks after failure and resumes a lost response", async t => {
+  const { db, sql } = await open_run_for_tests(t);
+  const claim = await db.execute("claim_scope_work", worker);
+  assert.ok(claim);
+  const step = await db.execute("prepare_run_step", { claim, model });
+  assert.equal(step.kind, "model");
+  sql.prepare("UPDATE model_calls SET status='failed',finished_at=created_at WHERE id=?").run(step.model_call_ref);
+  assert.deepEqual(await db.execute("prepare_run_step", { claim, model }), { kind: "blocked" });
+  sql.prepare("UPDATE model_calls SET status='response_lost' WHERE id=?").run(step.model_call_ref);
+  assert.deepEqual(await db.execute("prepare_run_step", { claim, model }), { ...step, kind: "resume_model" });
 });
 
 test("model dispatch rolls back the whole input boundary and never completes input by itself", async (t) => {
