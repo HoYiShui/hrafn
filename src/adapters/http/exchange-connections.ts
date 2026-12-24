@@ -1,4 +1,4 @@
-import { z } from "zod";
+import type { z } from "zod";
 import { is_hyperliquid_master, list_hyperliquid_sub_accounts } from "../exchanges/hyperliquid/discovery.js";
 import type { Target } from "../exchanges/transport.js";
 import { account_directory_path, exchange_change, exchange_edit, exchange_import_path, exchange_path, exchange_status_path,
@@ -6,6 +6,7 @@ import { account_directory_path, exchange_change, exchange_edit, exchange_import
 import { preference_scope } from "../../contracts/preferences.js";
 import type { Database } from "../../store/db.js";
 import { get_request_id } from "./api.js";
+import { read_config_input, reject_config_error } from "./config.js";
 import { reject_http, type ApiRequest, type ApiResponse } from "./server.js";
 
 function get_directory_scope(request: ApiRequest) {
@@ -40,31 +41,26 @@ export function create_exchange_route(db: Database, legacy_account: z.infer<type
       const scope = get_directory_scope(request);
       const result = await db.execute("list_exchange_directory", { scope, legacy_account,
         view: pathname === exchange_path ? "connections" : pathname === account_directory_path ? "accounts" : "status" }, signal);
-      if (result.kind === "not_found") reject_http(404, "NOT_FOUND");
-      if (result.kind === "session_archived") reject_http(409, "SESSION_ARCHIVED");
+      if (result.kind === "not_found" || result.kind === "session_archived") reject_config_error(result.kind);
       return { status: 200, body: result };
     }
     if (has_query) reject_http(400, "INVALID_QUERY");
     const importing = pathname === exchange_import_path || pathname === `${exchange_import_path}/preview`;
     if ((method === "POST" && [exchange_path, exchange_import_path].some(path => pathname === `${path}/preview`))
       || (method === "GET" && pathname === exchange_import_path)) {
-      const input = method === "GET" ? { action: "import" } : await request.read_json();
-      const edit = exchange_edit.safeParse(input);
-      if (!edit.success || (edit.data.action === "import") !== importing) reject_http(400, "INVALID_EXCHANGE_CHANGE");
-      const preview = await db.execute("get_exchange_preview", { edit: edit.data, legacy_account }, signal);
+      const edit = method === "GET" ? exchange_edit.parse({ action: "import" })
+        : await read_config_input(request, exchange_edit, "INVALID_EXCHANGE_CHANGE");
+      if ((edit.action === "import") !== importing) reject_http(400, "INVALID_EXCHANGE_CHANGE");
+      const preview = await db.execute("get_exchange_preview", { edit, legacy_account }, signal);
       if (!preview) reject_http(404, "NOT_FOUND");
       return { status: 200, body: preview };
     }
     if (method !== "POST" || (pathname !== exchange_path && pathname !== exchange_import_path)) reject_http(404, "NOT_FOUND");
     const request_id = get_request_id(request);
-    const change = exchange_change.safeParse(await request.read_json());
-    if (!change.success || (change.data.edit.action === "import") !== importing) reject_http(400, "INVALID_EXCHANGE_CHANGE");
-    const reserved = await db.execute("reserve_exchange_change", { change: change.data, request_id, legacy_account, now: Date.now() }, signal);
+    const change = await read_config_input(request, exchange_change, "INVALID_EXCHANGE_CHANGE");
+    if ((change.edit.action === "import") !== importing) reject_http(400, "INVALID_EXCHANGE_CHANGE");
+    const reserved = await db.execute("reserve_exchange_change", { change, request_id, legacy_account, now: Date.now() }, signal);
     switch (reserved.kind) {
-      case "not_found": reject_http(404, "NOT_FOUND");
-      case "revision_conflict": reject_http(409, "REVISION_CONFLICT");
-      case "idempotency_conflict": reject_http(409, "IDEMPOTENCY_CONFLICT");
-      case "preview_conflict": reject_http(409, "PREVIEW_CONFLICT");
       case "receipt": return { status: 200, body: reserved.receipt };
       case "pending": {
         const { connection_ref, version, action, target } = reserved;
@@ -74,6 +70,7 @@ export function create_exchange_route(db: Database, legacy_account: z.infer<type
           now: Date.now(), result: signal.aborted ? "INTERRUPTED" : result });
         return { status: 200, body: receipt };
       }
+      default: reject_config_error(reserved.kind);
     }
   };
 }

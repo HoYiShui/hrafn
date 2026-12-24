@@ -33,10 +33,12 @@ test("managed Telegram applies confirmed Topic routes and revokes ingress while 
     });
   }
   const versioned_response = { schema_version: z.literal(1) };
-  async function change(operation: TelegramChange, id: string, version: number) {
-    const preview_response = await request("/preview", operation);
-    assert.equal(preview_response.status, 200);
-    const preview = telegram_config_preview.extend(versioned_response).parse(await preview_response.json());
+  async function change(operation: TelegramChange, id: string, version: number, preview?: z.infer<typeof telegram_config_preview>) {
+    if (!preview) {
+      const preview_response = await request("/preview", operation);
+      assert.equal(preview_response.status, 200);
+      preview = telegram_config_preview.extend(versioned_response).parse(await preview_response.json());
+    }
     assert.deepEqual(preview.conflicts, []);
     assert.equal(preview.expected_version, version - 1);
     const body = { operation, expected_version: preview.expected_version, preview_id: preview.preview_id };
@@ -64,8 +66,19 @@ test("managed Telegram applies confirmed Topic routes and revokes ingress while 
   const import_preview = telegram_config_preview.extend(versioned_response).parse(JSON.parse(dry_run.stdout));
   assert.equal(import_preview.expected_version, 0);
   assert.deepEqual(import_preview.conflicts, []);
+  const confirmed = ["--confirm", "--expected-version", "0", "--preview-id", import_preview.preview_id, "--request-id", "import-telegram"];
+  const cli = (args: string[]) => core.cli(args, "", { CONFIG_AUTH_TOKEN: admin });
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM telegram_config_changes").get()?.n, 0);
+  const confirmed_import = await cli(["config", "import", "telegram", ...confirmed]);
+  assert.equal(confirmed_import.status, 0, confirmed_import.stderr);
+  const replay = await cli(["channel", "import", ...confirmed]);
+  assert.equal(replay.status, 0, replay.stderr);
+  assert.deepEqual(JSON.parse(replay.stdout), JSON.parse(confirmed_import.stdout));
+  const conflict = await cli(["channel", "disable", ...confirmed]);
+  assert.equal(conflict.status, 10, conflict.stderr);
+  assert.equal(JSON.parse(conflict.stderr).error.code, "IDEMPOTENCY_CONFLICT");
 
-  const imported = await change({ action: "import" }, "import-telegram", 1);
+  const imported = await change({ action: "import" }, "import-telegram", 1, import_preview);
   assert.equal(imported.state, "effective");
   for (const args of [["channel", "status"], ["config", "status", "telegram"]]) {
     const result = await core.cli(args, "", { CONFIG_AUTH_TOKEN: admin });

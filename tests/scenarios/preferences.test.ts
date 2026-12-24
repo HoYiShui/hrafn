@@ -163,6 +163,42 @@ test("the real CLI resolves defaults, overrides and inheritance and recovers a w
   ]);
 });
 
+test("the CLI requires a current preview for connection and model parameter preferences", async t => {
+  const core = await create_core_fixture_for_tests(t);
+  const env = { CONFIG_AUTH_TOKEN: randomUUID() };
+  await core.start(env);
+  using sql = new DatabaseSync(core.db, { readOnly: true });
+  const writes = () => sql.prepare("SELECT count(*) AS n FROM preference_requests").get()?.n;
+  async function cli(args: string[], exit = 0, code?: string) {
+    const result = await core.cli(["preferences", "global", ...args], "", env);
+    assert.equal(result.status, exit, result.stderr);
+    if (exit === 0) return JSON.parse(result.stdout);
+    assert.equal(result.stdout, "");
+    assert.equal(JSON.parse(result.stderr).error.code, code);
+  }
+
+  const edit = ["set", "timeout_ms", "3000"];
+  const flags = ["--confirm", "--expected-version", "0", "--request-id", "configure-timeout"];
+  for (const [key, value] of [["default_connection", "synthetic"], ["timeout_ms", "3000"], ["max_tokens", "1024"]] as const) {
+    await cli(["set", key, value, ...flags], 2, "INVALID_ARGUMENTS");
+  }
+  await cli([...edit, "--dry-run", ...flags], 2, "INVALID_ARGUMENTS");
+  const preview = await cli([...edit, "--dry-run"]);
+  assert.equal(preview.kind, "preference_preview");
+  assert.equal(preview.expected_version, 0);
+  const confirmed = [...flags, "--preview-id", preview.preview_id];
+  const changed = ["set", "timeout_ms", "4000", ...confirmed];
+  await cli([...edit, ...confirmed, "--confirm"], 2, "INVALID_ARGUMENTS");
+  await cli(changed, 10, "PREVIEW_CONFLICT");
+  assert.equal(writes(), 0);
+  const receipt = await cli([...edit, ...confirmed]);
+  assert.equal(receipt.version, 1);
+  assert.deepEqual(await cli([...edit, ...confirmed]), receipt);
+  await cli(changed, 10, "IDEMPOTENCY_CONFLICT");
+  assert.equal(writes(), 1);
+  assert.equal((await cli([])).effective.timeout_ms.value, 3000);
+});
+
 test("ordinary reminders inherit per Topic and stay cancelled after clearing or restarting", { timeout: 90_000 }, async t => {
   const f = await create_core_fixture_for_tests(t);
   const tg = await create_telegram_fixture_for_tests(t);
