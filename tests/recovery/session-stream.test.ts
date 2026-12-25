@@ -7,11 +7,13 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { read_messages_stream } from "../../src/adapters/llm/messages-stream.js";
+import { chart_context_result, chart_drawing, chart_drawing_result } from "../../src/contracts/chart.js";
+import { get_session_tool_args_json } from "../../src/contracts/conversation.js";
 import { SessionPreviews, session_preview_binding } from "../../src/runtime/session-preview.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 
 const model = "synthetic-messages-sse";
-const reply = z.object({ state: z.string(), event_ref: z.uuid(), text: z.string().optional(),
+const reply = z.object({ state: z.string(), event_ref: z.uuid(), text: z.string().optional(), chart_drawings: z.array(chart_drawing).optional(),
   progress: z.object({ stage: z.string(), tools: z.array(z.unknown()), preview: z.strictObject({
     attempt: z.uuid(), revision: z.int().positive(), text: z.string(),
   }).optional() }) });
@@ -33,7 +35,7 @@ const start_text = () => message_start() + block_start(0, { type: "text", text: 
 async function setup(t: TestContext, stream = true, entry = "src/bootstrap/main.ts") {
   const app = await create_core_fixture_for_tests(t);
   const key = randomUUID();
-  const requests: { response: ServerResponse; stream: unknown; received_at: number }[] = [];
+  const requests: { response: ServerResponse; request: string; stream: unknown; received_at: number }[] = [];
   const errors: unknown[] = [];
   const server = createServer(async (req, response) => {
     try {
@@ -44,7 +46,7 @@ async function setup(t: TestContext, stream = true, entry = "src/bootstrap/main.
       const request = Buffer.concat(chunks).toString();
       assert.ok(!request.includes(key));
       const { stream } = z.object({ stream: z.unknown() }).parse(JSON.parse(request));
-      requests.push({ response, stream, received_at: performance.now() });
+      requests.push({ response, request, stream, received_at: performance.now() });
     } catch (error) { errors.push(error); response.destroy(); }
   });
   server.listen(0, "127.0.0.1");
@@ -70,12 +72,12 @@ async function setup(t: TestContext, stream = true, entry = "src/bootstrap/main.
     assert.equal(request.stream, stream);
     return request.response;
   }
-  async function create(name: string, id: string) {
+  async function create(name: string, id: string, body: object = { text: `普通文本 ${id}` }) {
     const created = await app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name } });
     assert.equal(created.status, 200);
     const { session_ref } = z.object({ session_ref: z.uuid() }).parse(await created.json());
     const scope = `session:${session_ref}`;
-    const input = await app.api(`/v1/messages?scope=${scope}`, { method: "POST", id, body: { text: `普通文本 ${id}` } });
+    const input = await app.api(`/v1/messages?scope=${scope}`, { method: "POST", id, body });
     assert.equal(input.status, 201);
     const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await input.json());
     const legacy = `/v1/results/${id}?scope=${scope}`;
@@ -110,6 +112,146 @@ async function wait_for_snapshot(read: () => Promise<Snapshot>, accept: (snapsho
 function begin(response: ServerResponse) {
   response.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
 }
+
+test("Session chart tools through SSE persist scoped revisions and project readable snapshots", { timeout: 40_000 }, async t => {
+  const fixture = await setup(t);
+  const bar = 14_400_000;
+  const cutoff = Math.floor(Date.now() / bar) * bar - bar;
+  const viewport = { instrument: "BTC", interval: "4h", as_of_ms: cutoff,
+    visible_from_ms: cutoff - 4 * bar, visible_to_ms: cutoff + bar };
+  const text = "标出 BTC 场景";
+  const id = "chart-create";
+  const body = { text, chart_context: viewport };
+  const input = await fixture.create("Chart tools", id, body);
+  const start_ms = viewport.visible_from_ms;
+  const end_ms = viewport.visible_to_ms;
+  const line = { kind: "horizontal_line", start_ms, price: "90000" };
+  const drawing_args = [{ annotation: line, label: "支撑" },
+    { annotation: { kind: "trend_line", start_ms, end_ms, start_price: "90000", end_price: "92000" }, label: "趋势" },
+    { annotation: { kind: "rectangle", start_ms, end_ms, start_price: "90000", end_price: "92000" }, label: "区间" },
+    { annotation: { direction: "long", start_ms, end_ms, entry: "90000", take_profit: "92000", stop_loss: "89000" }, label: "多头设想" },
+    { annotation: { direction: "short", start_ms, end_ms, entry: "92000", take_profit: "89000", stop_loss: "93000" }, label: "空头设想" }];
+  const command = (id: string, name: string, input: object) => ({ id, name, input });
+  const model_request = z.object({ messages: z.array(z.object({ content: z.unknown() })), tools: z.array(z.object({ name: z.string() })) });
+  const result_block = z.object({ type: z.literal("tool_result"), tool_use_id: z.string(), content: z.string(), is_error: z.boolean().optional() });
+  let turn = 0;
+  async function send_tools(...calls: ReturnType<typeof command>[]) {
+    const response = await fixture.next(turn++);
+    begin(response);
+    response.end(message_start() + calls.map(({ id, name, input }, index) =>
+      block_start(index, { type: "tool_use", id, name, input: {} })
+      + block_delta(index, { type: "input_json_delta", partial_json: JSON.stringify(input) }) + block_stop(index)).join("") + stop("tool_use"));
+  }
+  async function get_receipt(id: string): Promise<unknown> {
+    await fixture.next(turn);
+    const request = model_request.parse(JSON.parse(fixture.requests[turn]!.request));
+    const blocks = request.messages.flatMap(message => Array.isArray(message.content) ? message.content : []);
+    const saved = blocks.map(block => result_block.safeParse(block).data).find(block => block?.tool_use_id === id);
+    assert.ok(saved, `Missing tool result for ${id}`);
+    return JSON.parse(saved.content);
+  }
+  async function finish() {
+    const response = await fixture.next(turn++);
+    begin(response);
+    response.end(start_text() + text_delta(0, "已检查标注。") + block_stop(0) + stop());
+  }
+  const project = z.object({ state: z.string(), chart_drawings: z.array(chart_drawing).optional() });
+  async function follow_up(id: string) {
+    assert.equal((await fixture.app.api(`/v1/messages?scope=${input.scope}`, { method: "POST", id, body: { text: id } })).status, 201);
+    const path = `/v1/results/${id}?scope=${input.scope}&progress=1`;
+    return () => fixture.app.api(path).then(response => response.json()).then(value => reply.parse(value));
+  }
+  const invalid_reference = { kind: "rejected", reason: "invalid_reference" };
+  await send_tools(command("context", "get_chart_context", {}));
+  const initial_request = model_request.parse(JSON.parse(fixture.requests[0]!.request));
+  assert.ok(initial_request.tools.some(tool => tool.name === "record_order_confirmation"));
+  assert.deepEqual(JSON.parse(z.string().parse(initial_request.messages[0]?.content)).inputs[0].chart_context, viewport);
+  const context = chart_context_result.parse(await get_receipt("context"));
+  assert.deepEqual(context.chart_context, viewport);
+  assert.equal(context.candles.as_of_ms, cutoff);
+  assert.deepEqual(context.drawings, []);
+  const batch = { context_ref: context.context_ref, drawings: drawing_args };
+  await send_tools(command("out-of-bounds", "draw_chart", { ...batch, drawings: [...drawing_args,
+    { annotation: { ...line, start_ms: start_ms - 1 }, label: "超界" }] }),
+  command("create", "draw_chart", batch), command("create-retry", "draw_chart", batch));
+  assert.deepEqual(await get_receipt("out-of-bounds"), invalid_reference);
+  const initial = chart_drawing_result.parse(await get_receipt("create")).chart_drawings;
+  assert.deepEqual(await get_receipt("create-retry"), { chart_drawings: initial });
+  assert.deepEqual(initial.map(({ annotation, label }) => ({ annotation, label })), drawing_args);
+  await finish();
+  const progress = await wait_for_snapshot(input.read, result => result.state === "reply");
+  assert.deepEqual(progress.chart_drawings, initial);
+  assert.deepEqual(project.parse(await (await fixture.app.api(input.legacy)).json()).chart_drawings, initial);
+  const duplicate = await fixture.app.api(`/v1/messages?scope=${input.scope}`, { method: "POST", id, body });
+  assert.equal(duplicate.status, 201);
+  assert.equal(z.object({ event_ref: z.uuid() }).parse(await duplicate.json()).event_ref, input.event_ref);
+  const first = initial[0]!;
+  const target = { drawing_ref: first.drawing_ref, expected_revision: first.revision };
+
+  const other = await fixture.create("Another chart Session", "chart-other");
+  await send_tools(command("other-context", "get_chart_context", { interval: viewport.interval }), command("foreign", "remove_drawing", target));
+  assert.deepEqual(chart_context_result.parse(await get_receipt("other-context")).drawings, []);
+  assert.deepEqual(await get_receipt("foreign"), invalid_reference);
+  await finish();
+  assert.equal((await wait_for_snapshot(other.read, result => result.state === "reply")).chart_drawings, undefined);
+
+  const edit = await follow_up("chart-edit");
+  await send_tools(command("edit-context", "get_chart_context", { interval: viewport.interval, as_of_ms: cutoff }),
+  command("foreign-context", "draw_chart", batch));
+  const edit_context = chart_context_result.parse(await get_receipt("edit-context"));
+  assert.deepEqual(edit_context.drawings, initial);
+  assert.deepEqual(await get_receipt("foreign-context"), invalid_reference);
+  await send_tools(command("stale", "remove_drawing", { ...target, expected_revision: 2 }),
+  command("edit", "update_drawing", { ...target, context_ref: edit_context.context_ref, label: "支撑修订" }),
+  command("remove", "remove_drawing", { ...target, expected_revision: 2 }));
+  assert.deepEqual(await get_receipt("stale"), invalid_reference);
+  const revised = { ...first, revision: 2, label: "支撑修订" };
+  const removed = { ...revised, revision: 3, removed: true };
+  assert.deepEqual(await get_receipt("edit"), { chart_drawings: [revised] });
+  assert.deepEqual(await get_receipt("remove"), { chart_drawings: [removed] });
+  await finish();
+  assert.deepEqual((await wait_for_snapshot(edit, result => result.state === "reply")).chart_drawings, [revised, removed]);
+
+  async function history() {
+    const response = await fixture.app.api(`/v1/sessions/${input.session_ref}/messages?limit=20`);
+    assert.equal(response.status, 200);
+    return z.object({ messages: z.array(z.object({ request_id: z.string(), result: project })) }).parse(await response.json()).messages;
+  }
+  assert.deepEqual((await history()).map(message => message.result.chart_drawings), [initial, [revised, removed]]);
+  const revoked = fixture.db.prepare(`SELECT e.run_id,t.model_call_id FROM inbox_events e
+    JOIN tool_calls t ON t.id=e.processing_json->>'$.tool_call_ref' WHERE e.id=?`).get(input.event_ref);
+  assert.ok(revoked);
+  fixture.db.prepare("UPDATE agent_runs SET error_json=? WHERE id=?")
+    .run(JSON.stringify({ kind: "access_denied", model_call_ref: revoked.model_call_id }), revoked.run_id ?? null);
+  assert.equal((await input.read()).chart_drawings, undefined);
+  assert.equal(project.parse(await (await fixture.app.api(input.legacy)).json()).chart_drawings, undefined);
+  assert.deepEqual((await history()).map(message => message.result.chart_drawings), [undefined, undefined]);
+  const after_revocation = await follow_up("chart-after-revocation");
+  await send_tools(command("revoked-context", "get_chart_context", { interval: viewport.interval }),
+  command("revoked-edit", "remove_drawing", { drawing_ref: initial[1]!.drawing_ref, expected_revision: 1 }));
+  assert.deepEqual(chart_context_result.parse(await get_receipt("revoked-context")).drawings, []);
+  assert.deepEqual(await get_receipt("revoked-edit"), invalid_reference);
+  await finish();
+  assert.equal((await wait_for_snapshot(after_revocation, result => result.state === "reply")).chart_drawings, undefined);
+  assert.equal(fixture.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+  assert.equal(fixture.db.prepare("SELECT count(*) n FROM proposal_decisions").get()?.n, 0);
+  assert.equal(fixture.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+});
+
+test("Agent chart annotations stay within the native price and timestamp ranges", () => {
+  const get_args = (annotation: object) => get_session_tool_args_json("draw_chart", {
+    context_ref: randomUUID(), drawings: [{ annotation, label: "Example" }],
+  });
+  const line = { kind: "horizontal_line", start_ms: 1000 };
+  assert.doesNotThrow(() => get_args({ ...line, price: "9223372036854775807" }));
+  for (const price of ["9223372036854775808", "1".repeat(200), "100.5", 100]) {
+    assert.throws(() => get_args({ ...line, price }), z.ZodError);
+  }
+  assert.throws(() => get_args({ ...line, price: "1", start_ms: Number.MAX_SAFE_INTEGER + 1 }), z.ZodError);
+  const long = { direction: "long", start_ms: 1000, end_ms: 2000, entry: "999999999", stop_loss: "999999998" };
+  assert.doesNotThrow(() => get_args({ ...long, take_profit: "1000000000" }));
+  assert.throws(() => get_args({ ...long, take_profit: "1000000001" }), z.ZodError);
+});
 
 test("Messages SSE rejects out-of-order and repeated boundaries and duplicate tool keys", async () => {
   const check = async (frames: string, error: RegExp) => {

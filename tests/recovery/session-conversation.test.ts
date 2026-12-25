@@ -103,6 +103,48 @@ const memory_request = z.object({ messages: z.array(z.object({ role: z.string(),
 const ema_preference = "这次临时看 EMA20，帮我记住这个偏好。";
 const memory_notice = /这次保存记忆未成功/;
 
+for (const draw of [false, true]) {
+  test(`Session can withdraw a failed reply after ${draw ? "an unpublished chart edit" : "a chart read"}`, async t => {
+    let withdrawn_input = false;
+    const app = await setup_for_tests(t, (_, res) => {
+      if (withdrawn_input) return answer(res, [text("已继续对话。")]);
+      if (app.requests.length === 1) return answer(res, [tool("get_chart_context", {}, "read")]);
+      if (draw && app.requests.length === 2) {
+        const call = app.db.prepare("SELECT id FROM tool_calls WHERE tool_name='get_chart_context' AND status='succeeded'").get();
+        return answer(res, [tool("draw_chart", { context_ref: call?.id, drawings: [{ label: "测试支撑",
+          annotation: { kind: "horizontal_line", price: "49000", start_ms: Math.floor(Date.now() / 3600000) * 3600000 - 3600000 } }] })]);
+      }
+      return answer(res, [], "end_turn");
+    });
+    const session = await app.create("Chart recovery");
+    const { event_ref: input_ref } = await app.send(session, "chart-failure", "分析并画图");
+    await app.start_agent();
+    await wait_for_for_tests(() => !!app.db.prepare("SELECT 1 FROM agent_runs WHERE status='failed'").get(), 10000);
+    const completed = app.db.prepare("SELECT tool_name FROM tool_calls WHERE input_id=? AND status='succeeded' ORDER BY rowid")
+      .all(input_ref).map(row => row.tool_name);
+    assert.deepEqual(completed, draw ? ["get_chart_context", "draw_chart"] : ["get_chart_context"]);
+    const failure = await app.result(session, "chart-failure");
+    assert.equal(failure.state, "failed");
+    assert.equal(failure.chart_drawings, undefined);
+    assert.match(String(failure.notice), /withdraw_text/);
+    assert.equal((await app.post(session, { kind: "withdraw_text", input_ref })).state, "withdrawn");
+    const withdrawn = await app.result(session, "chart-failure");
+    assert.equal(withdrawn.state, "no_reply");
+    assert.equal(app.state("chart-failure"), "processed");
+    assert.equal(withdrawn.chart_drawings, undefined);
+    const { progress } = z.object({ progress: z.object({ stage: z.string() }) }).parse(await (
+      await app.api(`/v1/results/chart-failure?scope=session:${session}&progress=1`)).json());
+    assert.equal(progress.stage, "withdrawn");
+    withdrawn_input = true;
+    await app.send(session, "after-chart-failure", "继续对话。");
+    await wait_for_for_tests(() => app.state("after-chart-failure") === "processed");
+    const next = await app.result(session, "after-chart-failure");
+    assert.equal(next.state, "reply");
+    assert.equal(next.text, "已继续对话。");
+    assert.equal(next.chart_drawings, undefined);
+  });
+}
+
 for (const ending of ["text", "done", "no_reply", "retry", "mixed", "withdraw_text", "finish_text"] as const) {
   test(`Session makes a rejected EMA20 memory visible through ${ending}`, async t => {
     const claim = "已记住这次用 EMA20。";
@@ -302,6 +344,8 @@ test("Session discusses and recalls the exact mixed chart snapshot while Core re
   const separate_session = "这个 Session 有可核实的支撑线吗？";
   const line_question = "只讨论这条支撑线。";
   const line_only = { ...discussion, interval: "1d", annotations: [support] };
+  const chart_context = { instrument: "BTC", interval: discussion.interval, as_of_ms: discussion.as_of_ms,
+    visible_from_ms: support.start_ms, visible_to_ms: discussion.as_of_ms };
   let question: string;
   let approval: { view_ref: string; item_refs: string[]; decision: "approve" };
   let prior: { input_ref: string; seq: number; received_at_ms: number };
@@ -319,6 +363,7 @@ test("Session discusses and recalls the exact mixed chart snapshot while Core re
       assert.ok(order_tools.every(name => !names.includes(name)));
       if (attached.text === line_question) {
         assert.deepEqual(attached, { text: line_question, discussion: line_only });
+        assert.deepEqual(active.chart_context, chart_context);
         return answer(res, [text("可以讨论这条支撑线。")]);
       }
       assert.deepEqual(attached, { text: question, discussion });
@@ -438,13 +483,14 @@ test("Session discusses and recalls the exact mixed chart snapshot while Core re
   await app.send(other_session, "isolated-drawing", separate_session);
   await wait_for_for_tests(() => app.state("isolated-drawing") === "processed");
   assert.equal((await app.result(other_session, "isolated-drawing")).text, "本会话没有支撑线标注。");
-  const line_post = await send({ text: line_question, discussion: line_only }, "line-only", `/v1/messages?scope=session:${other_session}`);
+  const line_post = await send({ text: line_question, discussion: line_only, chart_context }, "line-only", `/v1/messages?scope=session:${other_session}`);
   assert.equal(line_post.status, 201);
   await wait_for_for_tests(() => app.state("line-only") === "processed");
   assert.equal((await app.result(other_session, "line-only")).text, "可以讨论这条支撑线。");
   assert.equal(app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
 
-  await app.send(session, "ordinary-confirmation", question);
+  assert.equal((await send({ text: question, chart_context }, "general-chart-context", "/v1/messages")).status, 400);
+  assert.equal((await send({ text: question, chart_context }, "ordinary-confirmation")).status, 201);
   await wait_for_for_tests(() => app.state("ordinary-confirmation") === "processed");
   assert.equal(app.db.prepare("SELECT item_id FROM jobs WHERE kind='submit_order'").get()?.item_id, btc);
 });

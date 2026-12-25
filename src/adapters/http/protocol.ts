@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { discussion_attachment, type DiscussionAttachment } from "../../contracts/session-dialogue.js";
+import { chart_context, discussion_attachment, type DiscussionAttachment } from "../../contracts/session-dialogue.js";
 
 export const loopback = "127.0.0.1";
 export const api_port = z.string().regex(/^[0-9]+$/).transform(Number).pipe(z.int().min(1).max(65535));
@@ -36,8 +36,12 @@ export function restore_user_message(text: string): { text: string | null; discu
 
 const discussion_input = z.strictObject({ text: z.string().refine(text => is_discussion_input(text)
   && Buffer.byteLength(text) <= max_body_bytes) });
-export const session_user_message = z.union([user_message, discussion_input]);
+const chart_metadata = { chart_context: chart_context.optional() };
+const stored_discussion_input = discussion_input.extend(chart_metadata);
+export const session_user_message = z.union([user_message.extend(chart_metadata), stored_discussion_input]);
 export const post_user_message = z.union([
-  user_message.refine(({ text }) => !is_discussion_input(text)),
-  discussion_message.transform(message => ({ text: discussion_input_prefix + JSON.stringify(message) })).pipe(discussion_input),
+  user_message.extend(chart_metadata).refine(({ text }) => !is_discussion_input(text)),
+  discussion_message.extend(chart_metadata).transform(({ chart_context, ...message }): z.input<typeof stored_discussion_input> => ({
+    text: discussion_input_prefix + JSON.stringify(message), ...(chart_context && { chart_context }),
+  })).pipe(stored_discussion_input),
 ]);

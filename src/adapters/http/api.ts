@@ -198,7 +198,7 @@ export async function route_api_request(
   if (is_send) {
     const payload = post_user_message.safeParse(await request.read_json());
     if (!payload.success) reject_http(400, "INVALID_MESSAGE");
-    if (is_discussion_input(payload.data.text) && (scope.kind !== "session"
+    if ((is_discussion_input(payload.data.text) || payload.data.chart_context) && (scope.kind !== "session"
       || !z.uuid().safeParse(selector.data.slice("session:".length)).success)) reject_http(400, "INVALID_SCOPE");
     const outcome = await record_inbound_event(db, grant, {
       source_event_id: id, kind: "user_message", payload_json: JSON.stringify(payload.data),

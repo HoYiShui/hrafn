@@ -12,6 +12,10 @@ import { session_preview_binding } from "./session-preview.js";
 const visible_tools = {
   get_candles: "查询 K 线",
   get_market_snapshot: "查询市场快照",
+  get_chart_context: "读取图表与行情",
+  draw_chart: "绘制图表标注",
+  update_drawing: "修改图表标注",
+  remove_drawing: "移除图表标注",
   build_session_context: "读取会话上下文",
   search_context: "搜索会话记录",
   list_episodes: "列出交易阶段",

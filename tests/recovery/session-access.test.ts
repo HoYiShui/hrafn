@@ -26,6 +26,7 @@ import { database_operations } from "../../src/store/db-operations.js";
 import { open_database } from "../../src/store/db.js";
 import { record_order_choices } from "../../src/tool_runtime/order-choices.js";
 import { session_operations } from "../../src/tool_runtime/session.js";
+import { chart_context_result, chart_drawing_result } from "../../src/contracts/chart.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 import { chat_id, create_telegram_fixture_for_tests, telegram_callback_for_tests, telegram_message_for_tests,
   topic_id } from "../scenarios/telegram-fixture.js";
@@ -138,6 +139,141 @@ function setup_for_tests(t: TestContext, path?: string, initialize = !path, chan
   return { get db() { return db; }, reopen_for_tests, session_ref, scope_ref, command, claim, channels, access, interrupt_access,
     prepare, reply, register, commit, complete, send, result, withdraw, post, approve, assert_stopped, complete_single_tool, finalize };
 }
+
+test("Session chart tools isolate authorized actors and input sources in the same Session", t => {
+  const app = setup_for_tests(t);
+  const claim_input = (actor: string, channel: "http" | "telegram" = "telegram") => {
+    const input_ref = app.send(actor, "Chart observation", channel);
+    const claim = app.claim();
+    assert.equal(app.access(claim).input_ref, input_ref);
+    return { input_ref, claim };
+  };
+  const close = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+  const read_chart = { type: "tool_use", id: "chart-context", name: "get_chart_context", input: { interval: "1h", as_of_ms: close, limit: 2 } };
+  const market_result = { kind: "candles", status: "current", venue: "hyperliquid", network: "MAINNET", instrument_type: "perpetual",
+    instrument: "BTC", basis: "perpetual_trade_ohlcv", interval: "1h", as_of_ms: close, observed_at_ms: close,
+    requested_count: 2, source_time_ms: close, forming_excluded: false, missing_count: 1,
+    candles: [{ open_time_ms: close - 3_600_000, close_time_ms: close, open: "91000", high: "92500", low: "90000", close: "92000", volume: "42" }] };
+  function read_chart_context(claim: RunClaim, batch: ToolBatch) {
+    const server = app.channels([first, second]);
+    const request = app.register(claim, batch, 0, server);
+    const { mode, run } = session_operations.commit_session_tool;
+    const result = run_transaction(app.db, mode, 1, undefined, () => run(app.db, { ...server, request, market_result }));
+    assert.equal(result.outcome.kind, "accepted");
+    return chart_context_result.parse(result.outcome.value);
+  }
+  const { claim, input_ref } = claim_input(first);
+  const read_batch = app.reply(claim, [read_chart]);
+  const context = read_chart_context(claim, read_batch);
+  assert.deepEqual(context.candles, market_result);
+  assert.equal(app.complete(claim, read_batch), "completed");
+  const create = { type: "tool_use", id: "chart-create", name: "draw_chart", input: { context_ref: context.context_ref,
+    drawings: [{ annotation: { kind: "horizontal_line", start_ms: close, price: "92000" }, label: "收盘" }] } };
+  const created = app.reply(claim, [create]);
+  const denied = app.channels([second]);
+  assert.throws(() => app.register(claim, created, 0, denied), /Ineligible Session input/);
+  const request = app.register(claim, created, 0);
+  const committed = app.commit(request);
+  assert.equal(committed.outcome.kind, "accepted");
+  const { chart_drawings } = chart_drawing_result.parse(committed.outcome.value);
+  assert.deepEqual(app.commit(request), committed);
+  assert.equal(app.complete(claim, created), "completed");
+  app.complete_single_tool(claim, app.reply(claim, [disposition]));
+  app.finalize(claim);
+  const projected = app.result(input_ref);
+  assert.equal(projected?.state, "reply");
+  assert.deepEqual(projected.chart_drawings, chart_drawings);
+
+  const [drawing] = chart_drawings;
+  assert.ok(drawing);
+  const remove = { type: "tool_use", id: "chart-remove", name: "remove_drawing", input: { drawing_ref: drawing.drawing_ref, expected_revision: 1 } };
+  for (const [actor, channel] of [[second, "telegram"], ["api-operator", "http"]] as const) {
+    const { claim } = claim_input(actor, channel);
+    const batch = app.reply(claim, [read_chart, remove]);
+    assert.deepEqual(read_chart_context(claim, batch).drawings, []);
+    assert.deepEqual(app.commit(app.register(claim, batch, 1)).outcome, { kind: "rejected", reason: "invalid_reference" });
+    assert.equal(app.complete(claim, batch), "completed");
+    app.complete_single_tool(claim, app.reply(claim, [disposition]));
+    app.finalize(claim);
+  }
+  const silent = claim_input(first);
+  app.complete_single_tool(silent.claim, app.reply(silent.claim, [remove]));
+  const no_reply = { ...disposition, input: { kind: "done", basis: "试算", outcome: {
+    kind: "no_reply", reason: "no_action_required", explanation: "未发布试算标注" } } };
+  app.complete_single_tool(silent.claim, app.reply(silent.claim, [no_reply]));
+  app.finalize(silent.claim);
+  assert.deepEqual(app.result(silent.input_ref), { state: "no_reply" });
+
+  const abandoned = claim_input(first);
+  app.complete_single_tool(abandoned.claim, app.reply(abandoned.claim, [remove]));
+  const finish = app.reply(abandoned.claim, [disposition]);
+  app.register(abandoned.claim, finish, 0);
+  const lost_access = app.access(abandoned.claim, app.channels([second]));
+  assert.equal(lost_access.allowed, false);
+  assert.equal(app.prepare(abandoned.claim, lost_access).kind, "blocked");
+  assert.equal(app.withdraw(abandoned.input_ref, first).state, "withdrawn");
+
+  const rounds = 7;
+  let latest = input_ref;
+  for (let round = 0; round < rounds; round++) {
+    const own = claim_input(first);
+    latest = own.input_ref;
+    const reread = app.reply(own.claim, [read_chart]);
+    const context = read_chart_context(own.claim, reread);
+    assert.equal(context.drawings.length, round + 1);
+    assert.deepEqual(context.drawings.at(-1), drawing);
+    assert.equal(app.complete(own.claim, reread), "completed");
+    app.complete_single_tool(own.claim, app.reply(own.claim, [{ ...create, input: { context_ref: context.context_ref,
+      drawings: [{ ...create.input.drawings[0]!, label: `Round ${round + 1}` }] } }]));
+    app.complete_single_tool(own.claim, app.reply(own.claim, [disposition]));
+    app.finalize(own.claim);
+  }
+
+  let reply_reads = 0;
+  const prepare = app.db.prepare;
+  app.db.prepare = function(sql) {
+    if (sql.includes("e.processing_json->>'$.memory_failure' memory_failure")) reply_reads++;
+    return prepare.call(this, sql);
+  };
+  try {
+    const latest_result = app.result(latest);
+    assert.equal(latest_result?.state, "reply");
+    assert.equal(latest_result.chart_drawings?.length, 1);
+    assert.equal(reply_reads, rounds + 1, "Each source reply should be revalidated once in this projection");
+  } finally {
+    app.db.prepare = prepare;
+  }
+  function revoke_reply(input_ref: string) {
+    const reply = app.db.prepare(`SELECT e.run_id,t.model_call_id FROM inbox_events e
+      JOIN tool_calls t ON t.id=e.processing_json->>'$.tool_call_ref' WHERE e.id=?`).get(input_ref);
+    assert.ok(reply);
+    app.db.prepare("UPDATE agent_runs SET error_json=? WHERE id=?")
+      .run(JSON.stringify({ kind: "access_denied", model_call_ref: reply.model_call_id }), reply.run_id ?? null);
+  }
+  const published = claim_input(first);
+  app.complete_single_tool(published.claim, app.reply(published.claim, [remove]));
+  app.complete_single_tool(published.claim, app.reply(published.claim, [disposition]));
+  app.finalize(published.claim);
+  const published_result = app.result(published.input_ref);
+  assert.equal(published_result?.state, "reply");
+  assert.deepEqual(published_result.chart_drawings, [{ ...drawing, revision: 2, removed: true }]);
+  revoke_reply(published.input_ref);
+  const check = claim_input(first);
+  const check_batch = app.reply(check.claim, [read_chart, remove]);
+  const visible = read_chart_context(check.claim, check_batch).drawings;
+  assert.equal(visible.length, rounds);
+  assert.ok(visible.every(item => item.drawing_ref !== drawing.drawing_ref));
+  assert.deepEqual(app.commit(app.register(check.claim, check_batch, 1)).outcome, { kind: "rejected", reason: "invalid_reference" });
+  assert.equal(app.complete(check.claim, check_batch), "completed");
+  app.complete_single_tool(check.claim, app.reply(check.claim, [disposition]));
+  app.finalize(check.claim);
+
+  revoke_reply(input_ref);
+  const after_revoke = app.result(latest);
+  assert.equal(after_revoke?.state, "reply");
+  assert.equal(after_revoke.chart_drawings, undefined);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+});
 
 test("Session defers restored earlier text until the active sender finishes across claims", t => {
   const app = setup_for_tests(t);

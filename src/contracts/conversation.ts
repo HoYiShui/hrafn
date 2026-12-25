@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { chart_catalog, chart_context_result, chart_drawing_result, is_chart_tool } from "./chart.js";
 import { evidence } from "./evidence.js";
 import { assistant_blocks, completion, general_access_request, general_work, parse_complete_message, response } from "./general.js";
 import { candle_interval, is_market_tool, market_catalog, public_market_result } from "./market.js";
@@ -87,6 +88,7 @@ const fact_attribution_receipt = z.strictObject({ fact, input_ref: attribution_r
 
 const catalog = {
   ...market_catalog,
+  ...chart_catalog,
   build_session_context: [session_context_args, "Read current Session context, including the ongoing Episode's pinned SystemVersion and the "
     + "confirmed default for future Episodes, or read one accessible record at the given revision."],
   search_context: [search_context_args, "Find past Session opinions, evidence, and original discussions by literal phrase, including outside recent context. "
@@ -152,6 +154,7 @@ function command<N extends keyof typeof catalog>(name: N) {
 }
 export const session_request = z.discriminatedUnion("tool_name", [
   command("get_candles"), command("get_market_snapshot"),
+  command("get_chart_context"), command("draw_chart"), command("update_drawing"), command("remove_drawing"),
   command("build_session_context"), command("search_context"), command("list_episodes"), command("get_episode"), command("list_watches"),
   command("record_evidence"), command("record_memory"), command("register_watch"),
   command("cancel_watch"), command("record_clarification_resolution"), command("record_fact_attribution"), command("record_input_processing"),
@@ -162,7 +165,7 @@ export const session_request = z.discriminatedUnion("tool_name", [
 export type SessionTool = z.infer<typeof session_request>;
 export const watch_registration_receipt = z.strictObject({ watch_ref: z.uuid(), revision: z.int().positive(), registration: z.literal("pending") });
 const result = z.union([
-  public_market_result,
+  public_market_result, chart_context_result, chart_drawing_result,
   z.strictObject({ kind: z.literal("done"), input_ref: z.uuid(), message_refs: z.array(z.uuid()).max(1) }),
   z.strictObject({ kind: z.literal("blocking_clarification"), clarification_ref: z.uuid(), targets, question_message_ref: z.uuid() }),
   z.strictObject({ closures: z.array(z.strictObject({ clarification_ref: z.uuid(), resolved_by_input_ref: z.uuid() })).min(1) }),
@@ -186,6 +189,14 @@ export const session_receipt = z.strictObject({ schema_version: z.literal(1), ki
     const { value } = outcome.kind === "duplicate" ? outcome.result : outcome;
     if ("venue" in value) return tool_name === (value.kind === "candles" ? "get_candles" : "get_market_snapshot");
     if (is_market_tool(tool_name)) return false;
+    if ("context_ref" in value) return tool_name === "get_chart_context";
+    if ("chart_drawings" in value) {
+      const [drawing] = value.chart_drawings;
+      return tool_name === "draw_chart" ? value.chart_drawings.every(item => item.revision === 1 && !item.removed)
+        : (tool_name === "update_drawing" || tool_name === "remove_drawing") && value.chart_drawings.length === 1
+          && !!drawing && drawing.revision > 1 && drawing.removed === (tool_name === "remove_drawing");
+    }
+    if (is_chart_tool(tool_name)) return false;
     return "attribution_record_ref" in value
       ? tool_name === "record_fact_attribution" && value.input_ref === input_ref
       : tool_name !== "record_fact_attribution";

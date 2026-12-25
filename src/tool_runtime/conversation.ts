@@ -7,6 +7,7 @@ import { api_principal, is_discussion_input, session_user_message } from "../ada
 import { telegram_message_id, telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { get_pending_tool_batch, type ToolBatch } from "../agent/loop.js";
 import { get_session_basis, is_input_memory_current, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
+import { is_chart_tool } from "../contracts/chart.js";
 import { is_market_watch_tool, is_order_write_tool, session_access, session_access_request, session_receipt, session_request, session_work,
   type SessionTool } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result, public_market_result } from "../contracts/market.js";
@@ -17,6 +18,7 @@ import { define_operation } from "../store/db-operation.js";
 import { is_fact_attribution_input } from "../trading/fact-attribution.js";
 import { market_watch_source } from "../contracts/watch.js";
 import { current_watch_input } from "../watch/lifecycle.js";
+import { get_chart_market_query } from "./chart.js";
 import { apply_session_tool, type SessionOrigin } from "./session-effects.js";
 import { apply_order_tool } from "./order-proposals.js";
 
@@ -144,7 +146,8 @@ function lookup_call(db: DatabaseSync, request: SessionTool, step: string) {
   if (row.status === "failed") return receipt(request, JSON.parse(z.string().parse(row.error_json)));
   if (row.status !== "succeeded" && !row.canonical_call_id) return null;
   const saved: unknown = JSON.parse(z.string().parse(row.result));
-  if (is_session_read_tool(tool_name) && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, saved)) {
+  if (is_session_read_tool(tool_name)
+    && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, saved)) {
     return receipt(request, { kind: "rejected", reason: "item_not_applicable" });
   }
   const value = saved;
@@ -250,7 +253,7 @@ function verify_invocation(db: DatabaseSync, args: Invocation) {
     || batch.tools.slice(index + 1).some(t => t.tool_name !== "record_input_processing"));
   const origin = get_origin(db, args, host, host.input_ref, host.run_ref, now);
   if (!origin || (origin.kind === "market_watch" && !is_market_watch_tool(tool_name))
-    || (origin.kind !== "user" && (tool_name === "record_clarification_resolution" || tool_name === "record_fact_attribution" ||
+    || (origin.kind !== "user" && (is_chart_tool(tool_name) || tool_name === "record_clarification_resolution" || tool_name === "record_fact_attribution" ||
       (args.request.tool_name === "record_input_processing" && args.request.args.kind === "blocking_clarification")))) {
     throw new Error("Ineligible Session input");
   }
@@ -261,10 +264,15 @@ function verify_invocation(db: DatabaseSync, args: Invocation) {
 function register_session_tool(db: DatabaseSync, args: Invocation) {
   const { request } = args;
   const { host, tool_name } = request;
-  const { step, now } = verify_invocation(db, args);
+  const { step, now, origin } = verify_invocation(db, args);
+  function prepare_chart_read() {
+    if (request.tool_name !== "get_chart_context") return null;
+    const query = get_chart_market_query(db, origin.input, request.args);
+    return query ? { kind: "chart_market_query" as const, market_request: query.market_request } : null;
+  }
   if (db.prepare("SELECT 1 FROM tool_calls WHERE id=?").get(host.tool_call_ref)) {
     const saved = lookup_call(db, request, step);
-    return is_market_tool(tool_name) ? saved : null;
+    return is_market_tool(tool_name) ? saved : saved ? null : prepare_chart_read();
   }
   const { key, json, digest } = get_identity(request);
   const find_effect = db.prepare(`SELECT id,input_id,args_json,args_digest,status FROM tool_calls
@@ -284,7 +292,7 @@ function register_session_tool(db: DatabaseSync, args: Invocation) {
     idempotency_key,canonical_call_id,status,claim_generation,schema_version,created_at)
     VALUES (?,?,?,?,?,?,?,?,?,?,'running',?,1,?)`).run(host.tool_call_ref, step, host.model_call_ref, host.input_ref,
       host.tool_call_ref, tool_name, digest, json, original ? null : effect_key, original?.id ?? null, host.claim_generation, now);
-  return null;
+  return original ? null : prepare_chart_read();
 }
 
 function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_request>) {
@@ -318,7 +326,7 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
         ? apply_order_tool(db, { ...origin, input: { ...origin.input, simulate: args.simulate === true, testnet: args.testnet } }, request,
           { claim, model_call_ref, snapshot, finish: finish_order_input })
         : is_market_tool(tool_name) ? parse_market_result(market_tool.parse(request), args.market_result)
-          : apply_session_tool(db, origin, request)
+          : apply_session_tool(db, origin, request, args.market_result)
       : null;
     result = receipt(request, value ? { kind: "accepted", value } : { kind: "rejected",
       reason: stale && !order_write_blocked ? "item_not_applicable" : "invalid_reference" });

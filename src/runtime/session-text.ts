@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { build_memory_failure_notice, build_memory_failure_summary, get_input_memory_failure } from "../context/conversation.js";
 import { get_episode_history_grants, is_readable_account_attribution } from "../context/episode-history.js";
+import { chart_drawing_result, is_chart_tool } from "../contracts/chart.js";
 import { session_receipt } from "../contracts/conversation.js";
 import { refuse_session_command, type SessionInput, type SessionResult } from "../contracts/session.js";
 import { is_session_read_tool } from "../contracts/session-search.js";
@@ -85,6 +86,13 @@ function recovery(db: DatabaseSync, input_ref: string): {
       continue;
     }
     const result = JSON.parse(z.string().parse(call.result));
+    // The pending input has neither a processing receipt nor an outbox reply.
+    // Its drawing revisions have never been published to the chart.
+    if (typeof call.tool_name === "string" && is_chart_tool(call.tool_name)) {
+      if (!call.canonical_call_id && call.host_call_id !== call.id) return;
+      if (!chart_drawing_result.safeParse(result).success) return;
+      continue;
+    }
     if (call.tool_name === "record_evidence" || call.tool_name === "record_memory") {
       if (!db.prepare(`SELECT 1 FROM context_records WHERE session_id=? AND id=? AND kind=? AND revision=?
         AND json_extract(content_json,'$.input_ref')=?`).get(session, result.record_ref, call.tool_name === "record_evidence"

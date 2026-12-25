@@ -248,10 +248,11 @@ export async function start_session_runtime(database: string, sources: FactSourc
     get_session_access: (args: z.input<typeof session_operations.get_session_access.input>, signal: AbortSignal) =>
       db.execute("get_session_access", args, signal),
     async invoke_tool(args: z.input<typeof session_operations.register_session_tool.input>, signal: AbortSignal) {
-      const saved = await db.execute("register_session_tool", args, signal);
-      if (saved) return saved;
-      const market_result = is_market_tool(args.request.tool_name)
-        ? await public_market.read_market(market_tool.parse(args.request), signal) : undefined;
+      const registration = await db.execute("register_session_tool", args, signal);
+      if (registration?.kind === "session_tool") return registration;
+      const market_request = registration?.market_request
+        ?? (is_market_tool(args.request.tool_name) ? market_tool.parse(args.request) : undefined);
+      const market_result = market_request && await public_market.read_market(market_request, signal);
       return with_session_entry(args.request.host.scope.session_ref,
         () => db.execute("commit_session_tool", { ...args, ...order_mode, market_result }, signal));
     },

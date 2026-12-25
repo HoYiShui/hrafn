@@ -5,6 +5,8 @@ import { testnet_grants } from "../contracts/hl-testnet.js";
 import { telegram_chat_id, telegram_message_id, telegram_target, telegram_text, topic_reply } from "../adapters/telegram/protocol.js";
 import { enqueue_message, has_sent_topic_reminder, outbox_status } from "../delivery/outbox-store.js";
 import { get_recap_command_receipt, recap_receipt_unavailable } from "../context/active-recap.js";
+import { has_original_chart_reply, list_input_chart_drawings } from "../context/chart-drawings.js";
+import type { ChartDrawing } from "../contracts/chart.js";
 import { get_legacy_memory_order_reply } from "../context/session-results.js";
 import { get_legacy_memory_clarification_reply, is_session_reply_current } from "../context/conversation.js";
 import { get_failed_text_notice, get_pending_text_notice, model_pause_notice } from "./session-text.js";
@@ -46,19 +48,28 @@ export const client_result_joins = `LEFT JOIN agent_runs r ON r.id=e.run_id
     AND o.dedupe_key=(CASE WHEN e.source='http' THEN 'http:reply:' ELSE 'telegram:reply:' END)||e.id
     AND (o.id=json_extract(e.processing_json,'$.message_ref') OR json_extract(e.processing_json,'$.kind')='telegram_command')`;
 
+type ReplyDelivery = Omit<z.infer<typeof reply_delivery>, "status"> & { status: z.infer<typeof outbox_status> | "available" };
+export type ClientResult =
+  | { state: "reply"; text: string; delivery: ReplyDelivery; chart_drawings?: ChartDrawing[]; notice?: never }
+  | { state: "failed"; notice?: string; text?: never }
+  | { state: "no_reply" | "pending"; text?: never; notice?: never };
+
 export function project_client_result(db: DatabaseSync, row: Record<string, SQLOutputValue>,
   args: Omit<z.infer<typeof client_result_request>, "scope_ref">,
-  is_reply_current = (input_ref: string) => is_session_reply_current(db, input_ref)) {
+  is_reply_current = (input_ref: string) => is_session_reply_current(db, input_ref)): ClientResult | null {
   if (row.status) {
     const delivery = reply_delivery.parse(row);
     const recap = get_recap_command_receipt(db, args.event_ref);
+    const original = recap === undefined && typeof row.replacement_text !== "string" && is_reply_current(args.event_ref);
     // A replacement in a successful delivery receipt is the body that was sent.
     const text = recap !== undefined ? recap?.result.text ?? recap_receipt_unavailable
       : typeof row.replacement_text === "string" ? (row.replacement_readable === 1 ? row.replacement_text : unavailable_reply)
-      : is_reply_current(args.event_ref) ? z.string().parse(row.text)
+      : original ? z.string().parse(row.text)
       : get_legacy_memory_order_reply(db, z.uuid().parse(row.message_ref), args.event_ref, args)
         ?? get_legacy_memory_clarification_reply(db, z.uuid().parse(row.message_ref), args.event_ref) ?? unavailable_reply;
-    return { state: "reply" as const, text,
+    const drawings = row.kind === "session" && original && has_original_chart_reply(db, args.event_ref)
+      ? list_input_chart_drawings(db, args.event_ref) : [];
+    return { state: "reply" as const, text, ...(drawings.length && { chart_drawings: drawings }),
       delivery: row.delivery === "api_available" ? { ...delivery, status: "available" as const } : delivery };
   }
   if (row.outcome === "no_reply") return { state: "no_reply" as const };
@@ -69,8 +80,6 @@ export function project_client_result(db: DatabaseSync, row: Record<string, SQLO
   }
   return row.semantic_status === "pending" ? { state: "pending" as const } : null;
 }
-
-export type ClientResult = NonNullable<ReturnType<typeof project_client_result>>;
 
 export const client_scope_operations = {
   ensure_general_scope: define_operation("write", z.int().nonnegative(), (db, now) => {

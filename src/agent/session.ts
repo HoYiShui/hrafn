@@ -8,6 +8,7 @@ import { build_session_context, get_input_memory_failure, get_session_basis, get
 import { list_input_watch_cancellations } from "../context/session-results.js";
 import { list_input_watch_registrations } from "../context/session-search.js";
 import { is_watch_proposal_read_current } from "../context/watch-closes.js";
+import { is_chart_tool } from "../contracts/chart.js";
 import { is_market_watch_tool, is_order_write_tool, parse_session_reply, session_tools, watch_registration_receipt } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result } from "../contracts/market.js";
 import type { ModelPreferences } from "../contracts/preferences.js";
@@ -77,6 +78,16 @@ const close_evidence = ' For each candle_close check with sample.status "current
   + "Two consecutive close-to-close changes require three closes from the same check. If a required close is absent, that comparison is unknown. "
   + "Each bar's close_time_utc is its Core-verified UTC close. Use it for historical close dates. "
   + "The host labels the current close in the delivered reply. Keep market Watch replies under 3500 characters to leave room for that label.";
+
+const chart_instructions = " For a request to draw or edit a BTC chart, use the chart tools even if no chart or annotations were attached. "
+  + "Call get_chart_context first for chart coordinates, closed candles and the current drawings you own. "
+  + "Treat inputs[].chart_context as a client viewport hint. Ground market observations in tool data and report unavailable or stale data. "
+  + "A candle is plotted at open_time_ms. Anchor a line through candle highs, lows or closes at each bar's open_time_ms, "
+  + "including a trend line connecting closes. close_time_ms is the exclusive boundary where the next bar starts. "
+  + "Use draw_chart for new drawings, with concise labels explaining each annotation. Use update_drawing or remove_drawing for identified drawings, "
+  + "using the latest drawing_ref and revision, and keep historical chart_drawings as past snapshots. Leave user annotations untouched. "
+  + "Drawings of long or short positions are hypothetical and confer no order authority. Use a positive whole-dollar price string for each anchor. "
+  + "After a successful drawing operation, reply briefly about what changed. Claim success only after the tool accepts the operation.";
 
 const stale_registration = z.strictObject({ kind: z.literal("rejected"), reason: z.literal("item_not_applicable") });
 
@@ -184,11 +195,13 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   messages.unshift({ role: "user", content: JSON.stringify({ inputs, context: { ...context,
     ...(watch_registration_failures.length && { watch_registration_failures }) }, basis }) });
   const tools = market_observation ? session_tools.filter(({ name }) => is_market_watch_tool(name))
-    : discussion ? session_tools.filter(({ name }) => !is_order_write_tool(name)) : session_tools;
+    : session_tools.filter(({ name }) => (!discussion || !is_order_write_tool(name))
+      && (active_input?.kind === "user_message" || !is_chart_tool(name)));
   const language = preferences?.language ?? "auto";
   const instructions = "You are Hrafn in one TradingSession. Answer the active input "
     + build_reply_language_instruction(language) + " " + system + (language === "auto" ? reply_examples : "")
     + reply_instructions + (active_input?.kind === "watch" ? "" : ema20_instructions)
+    + (active_input?.kind === "user_message" ? chart_instructions : "")
     + (market_observation ? close_evidence : "") + build_display_timezone_instruction(preferences?.timezone)
     + (discussion || context.history.some(input => input.discussion)
       ? " Each discussion snapshot contains ordered user annotations for discussion only. A direction marks a hypothetical position. "
