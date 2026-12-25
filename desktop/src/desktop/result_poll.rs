@@ -54,8 +54,13 @@ impl Session {
         self.result_poll.access_generation += 1;
         self.result_poll.disconnected = false;
         self.conversation.clear();
+        self.agent_layer.clear_source();
         self.watch.revoke_access();
         self.history_chart = None;
+        self.chart = None;
+        self.market = Default::default();
+        self.market_loading = false;
+        self.market_error = None;
         self.ready = false;
     }
 }
@@ -173,6 +178,7 @@ impl Desktop {
                 poll.schedule_read(Instant::now(), waiting);
                 if content_changed {
                     app.mark_timeline_content_changed(index, cx);
+                    cx.notify();
                 } else if connection_changed {
                     app.invalidate_timeline(index, cx);
                 }

@@ -1,3 +1,4 @@
+use super::chart_state::{ChartWorkspace, deserialize_or_default};
 use crate::api::Discussion;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -50,11 +51,13 @@ impl PendingSend {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(super) struct SessionState {
     schema_version: u8,
     pub draft: Draft,
     pub pending: Vec<PendingSend>,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    pub chart_workspace: ChartWorkspace,
 }
 
 impl Default for SessionState {
@@ -63,6 +66,7 @@ impl Default for SessionState {
             schema_version: 1,
             draft: Draft::default(),
             pending: vec![],
+            chart_workspace: ChartWorkspace::default(),
         }
     }
 }
@@ -281,6 +285,46 @@ mod tests {
         let (_, restored_again) = StateStore::open(&root.0, 18000, session).unwrap();
         assert!(restored_again.pending.is_empty());
         assert!(restored_again.draft.text.is_empty());
+    }
+
+    #[test]
+    fn legacy_and_partial_chart_files_keep_the_same_pending_draft_revision() {
+        let mut state = SessionState::default();
+        let discussion = Discussion::btc(
+            1_798_192_800_000,
+            vec![Annotation::Horizontal {
+                start_ms: 1_798_192_800_000 - HOUR,
+                price: 53_000,
+            }],
+        );
+        state.draft.replace("原讨论".into(), Some(discussion));
+        let body =
+            serde_json::json!({"text": state.draft.text, "discussion": state.draft.discussion});
+        let pending = state.queue_submission(body.to_string()).unwrap();
+        let mut legacy = serde_json::to_value(&state).unwrap();
+        legacy.as_object_mut().unwrap().remove("chart_workspace");
+        let restored: SessionState = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(restored, state);
+
+        legacy["chart_workspace"] = serde_json::json!({
+            "active_interval_ms": HOUR,
+            "layout": {"chat_hidden": true},
+            "charts": {"3600000": {"preferences": {"show_volume": true}}, "14400000": null}
+        });
+        let mut restored: SessionState = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.draft, state.draft);
+        assert_eq!(restored.pending, state.pending);
+        assert_eq!(restored.chart_workspace.active_interval_ms, Some(HOUR));
+        assert!(restored.chart_workspace.charts.contains_key(&HOUR));
+        assert_eq!(restored.chart_workspace.charts.len(), 1);
+        assert!(restored.has_pending_draft());
+        assert!(
+            restored
+                .reconcile_receipt(pending.request_id, false)
+                .unwrap()
+                .1
+        );
+        assert_eq!(restored.draft.discussion, None);
     }
 
     #[test]

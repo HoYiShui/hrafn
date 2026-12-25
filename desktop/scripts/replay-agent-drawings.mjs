@@ -1,0 +1,240 @@
+// Run in desktop/ after building cargo build --locked --features replay-gpu --example window.
+// Use only a synthetic loopback service and fresh desktop state.
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
+import {once} from 'node:events';
+import {mkdtemp, readFile} from 'node:fs/promises';
+import {createServer} from 'node:http';
+import {resolve} from 'node:path';
+import {createInterface} from 'node:readline';
+import {setTimeout as delay} from 'node:timers/promises';
+
+const token = randomUUID();
+const hour = 3_600_000;
+const cutoff = 499_000 * hour;
+const session = '2b02f8e4-0ef5-435d-8db7-095f79567601';
+const other = '2b02f8e4-0ef5-435d-8db7-095f79567602';
+const support = 'ea9ff37f-c60b-4e21-9e21-d23bb51f428a';
+const position = '1a89293d-370c-4d59-9ee1-c531257df360';
+const output = await mkdtemp(resolve('target/agent-drawings-replay-'));
+const rows = [];
+const posted = [];
+let published = false;
+let archive = false;
+let readingArchivedResults = false;
+let redactedResult = false;
+let revoked = false;
+let resultReads = 0;
+let unauthorized = 0;
+let unexpectedWrites = 0;
+const drawings = [
+  {drawing_ref:support, annotation:{kind:'horizontal_line', start_ms:cutoff - 2*hour, price:'49340'},
+    label:'支撑 49,340：最近十二根已收盘 K 线的最低价。'},
+  {drawing_ref:position, annotation:{direction:'long', start_ms:cutoff - hour, end_ms:cutoff + 4*hour,
+    entry:'49340', take_profit:'49869', stop_loss:'49250'},
+    label:'假设多头：回踩 49,340 企稳后入场，止损放在支撑下方，止盈参考近期反弹高点 49,869。收盘以后再核对是否仍有成交量支持。'},
+].map(draw => ({...draw, revision:1, interval:'1h', instrument:'BTC', as_of_ms:cutoff, removed:false}));
+
+function result(row) {
+  if (row.seq !== 1) return {state:'reply', text:'收到编辑后的标注。'};
+  if (!published) return {state:'pending'};
+  return {state:'reply', text:'已画出支撑线和假设回踩多头。', chart_drawings:drawings};
+}
+
+function candles(url) {
+  const interval = url.searchParams.get('interval');
+  const duration = {'15m':hour/4, '1h':hour, '4h':hour*4, '1d':hour*24}[interval];
+  assert(duration, `unknown interval ${interval}`);
+  const limit = Number(url.searchParams.get('limit'));
+  const end = Number(url.searchParams.get('as_of_ms') ?? cutoff);
+  const close = end - end % duration;
+  const bars = Array.from({length:limit}, (_, i) => {
+    const open_time_ms = close - (limit-i)*duration;
+    const turn = Math.floor(open_time_ms / duration) % 18;
+    const price = 49420 + (turn < 9 ? turn : 18-turn)*44;
+    return {open_time_ms, close_time_ms:open_time_ms + duration, open:String(price - 35),
+      high:String(price + 190), low:String(price - 300), close:String(price), volume:'12'};
+  });
+  return {kind:'candles', venue:'hyperliquid', network:'MAINNET', instrument:'BTC', instrument_type:'perpetual',
+    basis:'perpetual_trade_ohlcv', interval, as_of_ms:end, observed_at_ms:cutoff + 1000, requested_count:limit,
+    status:close === end ? 'current' : 'stale', source_time_ms:close, forming_excluded:false,
+    missing_count:0, candles:bars};
+}
+
+const server = createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://127.0.0.1');
+  const send = (body, code = 200) => {
+    res.writeHead(code, {'Content-Type':'application/json'});
+    res.end(JSON.stringify(body));
+  };
+  if (req.headers.authorization !== `Bearer ${token}`) {
+    unauthorized++;
+    return send({}, 403);
+  }
+  if (req.method === 'POST' && url.pathname === '/v1/messages') {
+    assert.equal(url.searchParams.get('scope'), `session:${session}`);
+    assert(!revoked);
+    let bytes = '';
+    for await (const part of req) bytes += part;
+    const body = JSON.parse(bytes);
+    posted.push(body);
+    const seq = rows.length+1;
+    const event_ref = `2b02f8e4-0ef5-435d-8db7-095f7956770${seq}`;
+    rows.push({session_ref:session, event_ref, seq, request_id:req.headers['idempotency-key'],
+      text:body.text, discussion:body.discussion, received_at_ms:cutoff + seq*1000});
+    return send({schema_version:1, kind:'accepted', event_ref, seq, scope_ref:`session:${session}`}, 201);
+  }
+  if (req.method !== 'GET') {
+    unexpectedWrites++;
+    return send({}, 405);
+  }
+  if (url.pathname === '/v1/market/candles') return send(candles(url));
+  if (url.pathname === '/v1/market/live') return send({}, 503);
+  if (url.pathname === `/v1/sessions/${other}/messages`) {
+    return send({schema_version:1, session_ref:other, name:'另一会话', messages:[], next_before:null});
+  }
+  if (url.pathname === `/v1/sessions/${session}/messages`) {
+    if (revoked) return send({}, 403);
+    const messages = archive ? rows.map(row => ({...row, result:result(row)})) : [];
+    return send({schema_version:1, session_ref:session, name:'Agent 图层确定性回放', messages, next_before:null});
+  }
+  if (url.pathname.startsWith('/v1/results/')) {
+    const row = rows.find(row => url.pathname.endsWith(`/${row.request_id}`));
+    if (!row || revoked) return send({}, revoked ? 403 : 404);
+    if (archive && !readingArchivedResults) return send({}, 503);
+    resultReads++;
+    const state = redactedResult && row.seq === 1 ? {state:'reply', text:'当前无法读取此回复'} : result(row);
+    return send({schema_version:1, kind:'result', event_ref:row.event_ref, ...state});
+  }
+  return send({}, 404);
+});
+server.listen(0, '127.0.0.1');
+await once(server, 'listening');
+console.log(output);
+
+async function replay(name, work) {
+  const frames = resolve(output, name);
+  const child = spawn('target/debug/examples/window', ['--watch', '--gpu', frames, '--stdin'], {
+    stdio:['pipe','pipe','inherit'], timeout:75_000,
+    env:{...process.env, API_AUTH_TOKEN:token, API_PORT:String(server.address().port),
+      HRAFN_DESKTOP_SESSIONS:`${session},${other}`, HRAFN_DESKTOP_BACKGROUND:'1', HRAFN_DESKTOP_STATE_DIR:output},
+  });
+  const exit = once(child, 'exit');
+  const lines = createInterface({input:child.stdout})[Symbol.asyncIterator]();
+  function dispatch(...commands) {
+    for (const command of commands) child.stdin.write(`${command}\n`);
+  }
+  async function inspect() {
+    dispatch('inspect-chart');
+    for (;;) {
+      const {value, done} = await lines.next();
+      assert(!done, 'native replay exited before reporting chart state');
+      if (value.startsWith('CHART ')) return JSON.parse(value.slice(6));
+      console.log(value);
+    }
+  }
+  async function waitFor(test, description) {
+    const deadline = Date.now()+15_000;
+    let state;
+    do {
+      state = await inspect();
+      if (test(state)) return state;
+      await delay(120);
+    } while (Date.now() < deadline);
+    assert.fail(`${description}: ${JSON.stringify(state)}`);
+  }
+  try {
+    await work({dispatch, inspect, waitFor, frames});
+    child.stdin.end();
+    assert.deepEqual(await exit, [0, null]);
+  } finally {
+    child.kill();
+  }
+}
+
+const clean = state => state.chart?.user_marks === 0 && state.chart.attachments === 0;
+try {
+  await replay('1350x860', async ({dispatch, inspect, waitFor, frames}) => {
+    dispatch('resize,1350,860');
+    const before = await waitFor(s => s.ready && clean(s), 'ready with empty chart');
+    dispatch('shot,00-empty', 'click,320,783', 'commit,给当前图加两笔理由', 'key,enter');
+    await waitFor(s => posted.length === 1 && s.messages === 1 && resultReads > 0, 'received the POST and polled');
+    const [visible_from_ms, visible_to_ms] = before.chart.visible;
+    assert.deepEqual(posted[0], {text:'给当前图加两笔理由', chart_context:{instrument:'BTC', interval:'1h',
+      as_of_ms:cutoff, visible_from_ms, visible_to_ms}});
+    published = true;
+    const reply = await waitFor(s => s.chart?.agent_marks.length === 2, 'result poll paints both marks');
+    assert(clean(reply));
+    dispatch('shot,01-agent-visible');
+    await inspect();
+    assert.notDeepEqual(await readFile(resolve(frames, '00-empty.png')), await readFile(resolve(frames, '01-agent-visible.png')));
+    dispatch('click,1292,116');
+    assert(clean(await waitFor(s => s.chart?.agent_marks.length === 0, 'hide Agent layer')));
+    dispatch('shot,02-agent-hidden', 'click,1292,116');
+    await waitFor(s => s.chart?.agent_marks.length === 2, 'show Agent layer');
+    dispatch('click,1198,597');
+    await waitFor(s => s.chart?.agent_marks.some(([id, , selected]) => id === support && selected), 'click support badge');
+    dispatch('shot,03-support-reason', 'click,1135,597');
+    await waitFor(s => s.chart?.agent_marks.some(([id, , selected]) => id === position && selected), 'click same-price position badge');
+    dispatch('shot,04-position-reason', 'click,360,229');
+    const located = await waitFor(s => s.chart?.visible[0] !== before.chart.visible[0], 'locate from the reply');
+    assert(clean(located));
+    assert.equal(located.history, false);
+    dispatch('shot,05-located', 'click,1220,30', 'assert,layout,0,focused');
+    await inspect();
+    dispatch('click,1140,260', 'assert,layout,0,480', 'shot,06-returned-to-source');
+    await inspect();
+    dispatch('click,1225,260');
+    const adopted = await waitFor(s => s.chart?.user_marks === 1 && s.chart.attachments === 1, 'explicit adoption into the draft');
+    assert.equal(adopted.chart.agent_marks.length, 2);
+    assert.equal(posted.length, 1);
+    dispatch('shot,07-adopted', 'down,1090,240', 'drag,1090,213', 'up,1090,213',
+      'shot,08-edited', 'click,320,753', 'commit,调整止盈后继续讨论', 'key,enter');
+    const sent = await waitFor(s => posted.length === 2 && s.chart?.attachments === 0, 'edited copy sent');
+    assert.equal(sent.chart.user_marks, 1);
+    assert.equal(sent.chart.agent_marks.length, 2);
+    assert.equal(posted[1].text, '调整止盈后继续讨论');
+    assert.equal(posted[1].discussion.annotations.length, 1);
+    const edited = posted[1].discussion.annotations[0];
+    assert.notEqual(edited.take_profit, drawings[1].annotation.take_profit);
+    assert.deepEqual(edited, {...drawings[1].annotation, take_profit:edited.take_profit});
+  });
+  archive = true;
+  await replay('1008x660', async ({dispatch, inspect, waitFor}) => {
+    dispatch('resize,1008,660');
+    const reopened = await waitFor(s => s.chart?.agent_marks.length === 2, 'history restores marks');
+    assert.equal(reopened.chart.user_marks, 1);
+    assert.equal(reopened.chart.attachments, 0);
+    dispatch('shot,01-history-restored', 'click,300,229');
+    await waitFor(s => s.chart?.agent_marks.some(([id, , selected]) => id === position && selected), 'read full reason at 416 px');
+    dispatch('shot,02-full-reason', 'click,726,80');
+    const different = await waitFor(s => s.chart?.interval_ms === 4*hour, 'change interval');
+    assert.deepEqual(different.chart.agent_marks, []);
+    dispatch('click,698,80');
+    await waitFor(s => s.chart?.interval_ms === hour && s.chart.agent_marks.length === 2, 'return to original interval');
+    dispatch('click,61,159');
+    const otherSession = await waitFor(s => s.index === 1 && s.ready && clean(s), 'switch to a separate session');
+    assert.deepEqual(otherSession.chart.agent_marks, []);
+    dispatch('shot,03-other-session');
+    redactedResult = true;
+    readingArchivedResults = true;
+    dispatch('click,62,115');
+    const redacted = await waitFor(s => s.index === 0 && s.ready && s.chart?.agent_marks.length === 0, 'result without chart drawings removes them');
+    assert.equal(redacted.chart.user_marks, 1);
+    assert.equal(redacted.chart.attachments, 0);
+    dispatch('shot,04-result-redacted');
+    // The archive still contains the original revision. Its periodic refresh must stay hidden.
+    await delay(6500);
+    assert.deepEqual((await inspect()).chart.agent_marks, []);
+    revoked = true;
+    await waitFor(s => !s.ready && s.messages === 0 && !s.chart?.agent_marks.length, 'session access revoked');
+    dispatch('shot,05-access-revoked');
+    await inspect();
+  });
+  assert.equal(unexpectedWrites, 0);
+  assert.equal(unauthorized, 0);
+} finally {
+  server.closeAllConnections();
+  server.close();
+}

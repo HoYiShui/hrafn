@@ -236,7 +236,20 @@ fn chart_settings(chart: &Entity<Chart>, cx: &App) -> Popover {
 
 impl Desktop {
     fn chart(&self, width: Pixels, cx: &Context<Self>) -> AnyElement {
-        self.chart_studio(width, cx)
+        let studio = self.chart_studio(width, cx);
+        let Some(agent_layer) = self.agent_layer_panel(cx) else {
+            return studio;
+        };
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(studio)
+            .child(agent_layer)
+            .into_any_element()
     }
     fn chat(&self, cx: &Context<Self>) -> AnyElement {
         let s = &self.sessions[self.current];
@@ -431,8 +444,11 @@ impl Desktop {
             .pb(px(16.))
             .gap(px(14.))
             .child(message)
-            .when(m.identity.is_some(), |item| {
-                item.child(self.render_result(index, m, desktop))
+            .when_some(m.identity.as_ref(), |item, id| {
+                let result = self
+                    .render_result(index, m, desktop)
+                    .children(self.chart_drawing_links(index, id.event_ref, desktop));
+                item.child(result)
             })
     }
     fn composer(&self, window: &Window, cx: &Context<Self>) -> Div {
@@ -593,8 +609,8 @@ impl Desktop {
             && !field.edits().1
             && (discussion.is_some() || !field.committed().trim().is_empty());
         let view = cx.entity().downgrade();
-        let send_button = SendButton::new("send", ready, move |_, cx| {
-            let _ = view.update(cx, |app, cx| app.send(cx));
+        let send_button = SendButton::new("send", ready, move |window, cx| {
+            let _ = view.update(cx, |app, cx| app.send(window, cx));
         });
         let status = if s.remote.is_none() && !self.workspace.sidebar_visible() {
             "离线示例 · 退出清空"
@@ -616,9 +632,9 @@ impl Desktop {
             .child(
                 div()
                     .text_size(px(16.))
-                    .capture_action(cx.listener(|app, _: &Enter, _, cx| {
+                    .capture_action(cx.listener(|app, _: &Enter, window, cx| {
                         cx.stop_propagation();
-                        app.send(cx);
+                        app.send(window, cx);
                     }))
                     .child(s.field.clone()),
             )
@@ -755,6 +771,7 @@ impl Desktop {
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_workspace(cx);
         let width = window.viewport_size().width;
         let layout = self.workspace.layout(width);
         let content_width = self.workspace.content_width(width);
@@ -763,6 +780,7 @@ impl Render for Desktop {
             Layout::Single(Pane::Chart) if !self.workspace.is_composer_visible() => px(16.),
             _ => px(24.),
         };
+        self.refresh_agent_layer(cx);
         let content = if layout == Layout::Single(Pane::Chart) {
             self.chart(content_width - gutter * 2., cx)
         } else {

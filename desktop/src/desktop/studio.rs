@@ -190,8 +190,8 @@ fn edit_bar(entity: &Entity<Chart>, c: &Chart, id: usize) -> Div {
         ))
 }
 
-fn candle_warning(c: &Chart, close: i64) -> Option<&'static str> {
-    if close < c.as_of_ms - c.as_of_ms % c.interval_ms {
+fn candle_warning(c: &Chart, close: i64, window_cutoff_ms: i64) -> Option<&'static str> {
+    if close < window_cutoff_ms - window_cutoff_ms % c.interval_ms {
         return Some("行情滞后");
     }
     if c.bars.len() < 100
@@ -252,8 +252,8 @@ impl Desktop {
         let history = s.history_chart.is_some();
         let editable = !history && s.continuity.can_edit();
         let compact = width < px(600.);
-        let last = c.bars.last().unwrap();
-        let close = last.time.as_millisecond() + c.interval_ms;
+        let close = c.last_closed_ms();
+        let (live, older) = s.market_chart_labels(c);
         let interval = Interval::from_ms(c.interval_ms).expect("known chart interval");
         let source = if online {
             "Hyperliquid 永续"
@@ -261,7 +261,11 @@ impl Desktop {
             "模拟行情"
         };
         let warning = if online {
-            candle_warning(c, close)
+            let window_cutoff = s
+                .history_chart
+                .as_ref()
+                .map_or(c.as_of_ms, |snapshot| snapshot.window_cutoff_ms);
+            candle_warning(c, close, window_cutoff)
         } else {
             None
         };
@@ -322,7 +326,13 @@ impl Desktop {
             let stamp = if compact {
                 cutoff.strftime("%m/%d %H:%M").to_string()
             } else {
-                format!("快照 {} UTC", cutoff.strftime("%Y-%m-%d %H:%M"))
+                let title = if live.is_some() { "截止" } else { "快照" };
+                format!("{title} {} UTC", cutoff.strftime("%Y-%m-%d %H:%M"))
+            };
+            let detail = if live.is_some() {
+                "形成中的 K 线单独显示，EMA 使用已收盘 K 线"
+            } else {
+                "已收盘快照，不自动刷新"
             };
             head = head.child(
                 div()
@@ -331,7 +341,7 @@ impl Desktop {
                     .text_color(rgb(MUTED))
                     .child(stamp)
                     .tooltip(Tooltip::text(format!(
-                        "{} · 已收盘快照，不自动刷新",
+                        "{} · {detail}",
                         cutoff_label(c.as_of_ms)
                     ))),
             );
@@ -436,9 +446,11 @@ impl Desktop {
                 foot = foot.child(div().text_color(rgb(ACCENT)).child(label));
             } else if let Some(mark) = chosen {
                 foot = foot.child(levels(mark));
+            } else if let Some(older) = older {
+                foot = foot.child(older);
             } else {
                 let ts = jiff::Timestamp::from_millisecond(close).unwrap();
-                if online && compact {
+                if online && compact && live.is_none() {
                     foot = foot.child(div().text_color(rgb(MUTED)).child(source));
                 }
                 if !compact || d.attached.is_empty() {
@@ -453,6 +465,9 @@ impl Desktop {
                 }
             }
             foot = foot.child(div().flex_1());
+            if let Some(live) = live {
+                foot = foot.child(div().flex_shrink_0().child(live));
+            }
             if !d.attached.is_empty() {
                 let count = d.attached.len();
                 foot = foot.child(
@@ -463,7 +478,7 @@ impl Desktop {
                         .tooltip(Tooltip::text("回到输入框核对草稿，不会自动发送"))
                         .on_click(cx.listener(|app, _, window, cx| app.return_to_chat(window, cx))),
                 );
-            } else if online && !compact {
+            } else if online && !compact && live.is_none() {
                 foot = foot.child("已收盘快照");
             }
         }
@@ -518,11 +533,12 @@ mod tests {
     fn detects_holes_before_the_first_page_and_late_candles() {
         let mut chart = Chart::example();
         let last = chart.as_of_ms;
-        assert_eq!(candle_warning(&chart, last), None);
+        assert_eq!(candle_warning(&chart, last, last), None);
+        assert_eq!(candle_warning(&chart, last, last - chart.interval_ms), None);
         chart.bars.remove(chart.bars.len() - 130);
-        assert_eq!(candle_warning(&chart, last), Some("行情有缺口"));
+        assert_eq!(candle_warning(&chart, last, last), Some("行情有缺口"));
         assert_eq!(
-            candle_warning(&chart, last - chart.interval_ms),
+            candle_warning(&chart, last - chart.interval_ms, last),
             Some("行情滞后")
         );
     }

@@ -5,6 +5,9 @@ use gpui::*;
 use jiff::Timestamp;
 
 mod drawing;
+mod market;
+mod persistence;
+pub(crate) use persistence::ChartPreferences;
 mod plot;
 mod viewport;
 use drawing::{Edit, Measurement};
@@ -20,13 +23,27 @@ enum Drag {
     Edit(Edit),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgentMark {
+    pub drawing_ref: uuid::Uuid,
+    pub revision: u64,
+    pub annotation: Annotation,
+    pub selected: bool,
+}
+
+pub(crate) struct AgentMarkClicked(pub uuid::Uuid, pub u64);
+
+impl EventEmitter<AgentMarkClicked> for Chart {}
+
 pub struct Chart {
     pub bars: Vec<Candle>,
+    forming: Option<Candle>,
     pub as_of_ms: i64,
     pub interval_ms: i64,
     pub drawings: Drawings,
     pub tool: Option<Tool>,
     pub history: Option<Annotation>,
+    pub(crate) agent_marks: Vec<AgentMark>,
     pub settings: Settings,
     pub show_ema: bool,
     pub show_volume: bool,
@@ -44,6 +61,7 @@ impl Chart {
             settings: Settings::default(),
             view: View::default(),
             bars,
+            forming: None,
             as_of_ms,
             interval_ms: HOUR,
             show_ema: true,
@@ -51,6 +69,7 @@ impl Chart {
             drawings: Drawings::default(),
             tool: None,
             history: None,
+            agent_marks: Vec::new(),
             original: None,
             bounds: Bounds::default(),
             hover: None,
@@ -108,6 +127,10 @@ impl Chart {
     pub fn locate(&mut self, mark: Annotation) {
         self.original.get_or_insert(self.view);
         self.history = Some(mark);
+        self.reveal_annotation(mark);
+    }
+
+    pub(crate) fn reveal_annotation(&mut self, mark: Annotation) {
         self.cancel();
         let (start, end) = (mark.start_ms() as f64, mark.end_ms() as f64);
         let center = (start + end) / 2.;
@@ -439,7 +462,7 @@ impl Chart {
 impl Render for Chart {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let left = MouseButton::Left;
-        self.plot()
+        self.plot(cx)
             .id("candles")
             .cursor(self.cursor())
             .child(ely_charts::measure(cx.entity(), |chart| &mut chart.bounds))

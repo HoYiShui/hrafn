@@ -239,6 +239,22 @@ pub struct Drawings {
 }
 
 impl Drawings {
+    pub(crate) fn restore_committed(
+        &mut self,
+        marks: Vec<Annotation>,
+        locked: Vec<usize>,
+        attached: Vec<usize>,
+        draft_as_of_ms: Option<i64>,
+    ) {
+        *self = Self {
+            marks,
+            locked,
+            attached,
+            draft_as_of_ms,
+            ..Self::default()
+        };
+    }
+
     pub fn add(&mut self, mark: Annotation) {
         self.record_change();
         let id = self.marks.len();
@@ -298,6 +314,10 @@ impl Drawings {
                 self.draft_as_of_ms = None;
             }
         }
+    }
+
+    pub(crate) fn locked_ids(&self) -> &[usize] {
+        &self.locked
     }
 
     pub(crate) fn is_locked(&self, id: usize) -> bool {

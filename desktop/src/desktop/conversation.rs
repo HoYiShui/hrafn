@@ -1,9 +1,10 @@
-use super::progress::MessageProgress;
+use super::{agent_drawings::SourcedDrawing, progress::MessageProgress};
 use crate::api::{
-    DialogueMessage, Discussion, MessageResult, MessageState, ProgressStage, Receipt,
-    ResultProtocol, ResultRead,
+    ChartDrawing, DialogueMessage, Discussion, Interval, MessageResult, MessageState,
+    ProgressStage, Receipt, ResultProtocol, ResultRead,
 };
 use gpui::{FollowMode, ListAlignment, ListState, px};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -23,6 +24,8 @@ pub(super) struct Message {
     pub result_checked: bool,
     observation: u64,
     history_observation: u64,
+    history_drawings: Vec<ChartDrawing>,
+    drawing_observation: u64,
 }
 
 impl Message {
@@ -37,6 +40,8 @@ impl Message {
             result_checked: false,
             observation: 0,
             history_observation: 0,
+            history_drawings: Vec::new(),
+            drawing_observation: 0,
         }
     }
 
@@ -75,18 +80,40 @@ impl Message {
             text: message.text,
             attachment_unavailable: has_discussion && discussion.is_none(),
             discussion,
-            state: message.result,
+            state: message.result.state,
             progress: MessageProgress::default(),
             result_checked: false,
             observation: 0,
             history_observation: observation,
+            history_drawings: message.result.chart_drawings,
+            drawing_observation: 0,
         }
+    }
+
+    fn take_drawing_snapshot(
+        &mut self,
+        observation: u64,
+        drawings: Vec<ChartDrawing>,
+    ) -> Option<Vec<ChartDrawing>> {
+        if observation < self.observation
+            || observation < self.drawing_observation
+            || self.state.is_pending()
+        {
+            return None;
+        }
+        self.drawing_observation = observation;
+        Some(if matches!(self.state, MessageState::Reply { .. }) {
+            drawings
+        } else {
+            Vec::new()
+        })
     }
 
     fn apply_history_state(&mut self, state: MessageState, observation: u64) -> bool {
         if observation < self.observation
             || self.state == state
-            || (state == MessageState::NoReply && self.state == MessageState::Withdrawn)
+            || (self.state == MessageState::Withdrawn
+                && matches!(state, MessageState::NoReply | MessageState::Reply { .. }))
             || (!self.state.is_pending()
                 && self.state != MessageState::Unavailable
                 && state.is_pending())
@@ -124,6 +151,11 @@ impl Message {
             }
             _ => {}
         }
+        if self.state == MessageState::Withdrawn
+            && matches!(state, MessageState::NoReply | MessageState::Reply { .. })
+        {
+            return false;
+        }
         self.observation = observation;
         self.result_checked = !state.is_pending();
         let changed = self.state != state;
@@ -135,11 +167,17 @@ impl Message {
     }
 }
 
+struct DrawingRevision {
+    revision: u64,
+    drawing: Option<SourcedDrawing>,
+}
+
 pub(super) struct Conversation {
     pub messages: Vec<Message>,
     pub scroll: ListState,
     pub newest_history_seq: Option<i64>,
     pub next_before: Option<i64>,
+    drawings: HashMap<(Interval, Uuid), DrawingRevision>,
     observation: u64,
 }
 
@@ -152,6 +190,7 @@ impl Default for Conversation {
             scroll,
             newest_history_seq: None,
             next_before: None,
+            drawings: HashMap::new(),
             observation: 0,
         }
     }
@@ -184,6 +223,7 @@ impl Conversation {
         self.scroll.reset(0);
         self.scroll.set_follow_mode(FollowMode::Tail);
         self.messages.clear();
+        self.drawings.clear();
         self.newest_history_seq = None;
         self.next_before = None;
     }
@@ -194,8 +234,10 @@ impl Conversation {
         self.scroll.splice(row..row, 1);
     }
 
-    pub fn merge(&mut self, incoming: Message) {
+    pub fn merge(&mut self, mut incoming: Message) {
         let identity = incoming.identity.as_ref().expect("remote message identity");
+        let (seq, event) = (identity.seq, identity.event_ref);
+        let drawings = std::mem::take(&mut incoming.history_drawings);
         if let Some((row, message)) = self.messages.iter_mut().enumerate().find(|(_, message)| {
             message.identity.as_ref().is_some_and(|known| {
                 known.event_ref == identity.event_ref
@@ -218,9 +260,16 @@ impl Conversation {
                 message.discussion = incoming.discussion;
                 message.attachment_unavailable = incoming.attachment_unavailable;
             }
-            if message.apply_history_state(incoming.state, incoming.history_observation)
-                || content_changed
+            let has_terminal_snapshot = !incoming.state.is_pending();
+            let state_changed =
+                message.apply_history_state(incoming.state, incoming.history_observation);
+            if has_terminal_snapshot
+                && let Some(drawings) =
+                    message.take_drawing_snapshot(incoming.history_observation, drawings)
             {
+                self.apply_drawing_snapshot(seq, event, drawings);
+            }
+            if state_changed || content_changed {
                 self.scroll.remeasure_items(row..row + 1);
             }
             return;
@@ -231,8 +280,92 @@ impl Conversation {
                 .as_ref()
                 .is_some_and(|known| known.seq < identity.seq)
         });
+        let snapshot = incoming.take_drawing_snapshot(incoming.history_observation, drawings);
         self.messages.insert(row, incoming);
         self.scroll.splice(row..row, 1);
+        if let Some(drawings) = snapshot {
+            self.apply_drawing_snapshot(seq, event, drawings);
+        }
+    }
+
+    pub(super) fn source_row(&self, drawing: &SourcedDrawing) -> Option<usize> {
+        let row = self.messages.partition_point(|message| {
+            message
+                .identity
+                .as_ref()
+                .is_some_and(|id| id.seq < drawing.seq)
+        });
+        self.messages
+            .get(row)
+            .filter(|message| {
+                matches!(message.state, MessageState::Reply { .. })
+                    && message
+                        .identity
+                        .as_ref()
+                        .is_some_and(|id| id.event_ref == drawing.event)
+            })
+            .map(|_| row)
+    }
+
+    pub(super) fn chart_drawings(&self) -> impl Iterator<Item = &SourcedDrawing> {
+        self.drawings
+            .values()
+            .filter_map(|entry| entry.drawing.as_ref())
+            .filter(|drawing| self.source_row(drawing).is_some())
+    }
+
+    fn apply_drawing_snapshot(
+        &mut self,
+        seq: i64,
+        event: Uuid,
+        drawings: Vec<ChartDrawing>,
+    ) -> bool {
+        let mut changed = false;
+        for (&(interval, id), entry) in &mut self.drawings {
+            if entry
+                .drawing
+                .as_ref()
+                .is_some_and(|draw| draw.event == event)
+                && !drawings
+                    .iter()
+                    .any(|snapshot| snapshot.interval == interval && snapshot.drawing_ref == id)
+            {
+                entry.drawing = None;
+                changed = true;
+            }
+        }
+        if changed {
+            let row = self.messages.partition_point(|message| {
+                message.identity.as_ref().is_some_and(|id| id.seq < seq)
+            });
+            self.scroll.remeasure_items(row..row + 1);
+        }
+        for snapshot in drawings {
+            let key = (snapshot.interval, snapshot.drawing_ref);
+            if let Some(old) = self.drawings.get(&key) {
+                // Keep the revision watermark even if its source is withdrawn or unreadable.
+                // A late history page must never resurrect the preceding version.
+                if old.revision >= snapshot.revision {
+                    continue;
+                }
+                if let Some(row) = old.drawing.as_ref().and_then(|old| self.source_row(old)) {
+                    self.scroll.remeasure_items(row..row + 1);
+                }
+            }
+            let revision = snapshot.revision;
+            let drawing = (!snapshot.removed).then_some(SourcedDrawing {
+                snapshot,
+                seq,
+                event,
+            });
+            if let Some(row) = drawing.as_ref().and_then(|draw| self.source_row(draw)) {
+                self.scroll.remeasure_items(row..row + 1);
+            }
+            self.drawings
+                .insert(key, DrawingRevision { revision, drawing });
+            changed = true;
+        }
+        changed
     }
 
     pub fn update_result(
@@ -251,11 +384,13 @@ impl Conversation {
         }) else {
             return false;
         };
-        if observation <= message.observation {
+        if observation <= message.observation || observation < message.drawing_observation {
             return false;
         }
+        let mut drawings = Vec::new();
         let changed = match read {
-            ResultRead::Found(result) if result.event_ref == event_ref => {
+            ResultRead::Found(mut result) if result.event_ref == event_ref => {
+                drawings = std::mem::take(&mut result.chart_drawings);
                 message.apply_result(result, observation)
             }
             read if matches!(read, ResultRead::Inaccessible)
@@ -274,10 +409,16 @@ impl Conversation {
             }
             _ => false,
         };
+        let seq = message.identity.as_ref().unwrap().seq;
+        let snapshot = (message.observation == observation)
+            .then(|| message.take_drawing_snapshot(observation, drawings))
+            .flatten();
+        let draws_changed =
+            snapshot.is_some_and(|drawings| self.apply_drawing_snapshot(seq, event_ref, drawings));
         if changed {
             self.scroll.remeasure_items(row..row + 1);
         }
-        changed
+        changed || draws_changed
     }
 
     pub fn recheck_visible_results(&mut self) {
@@ -650,6 +791,159 @@ mod tests {
                 text: "rechecked".into()
             }
         );
+    }
+
+    fn drawing_reply_for_tests(interval: &str, revision: u64, removed: bool) -> serde_json::Value {
+        json!({"state":"reply", "text":"核对这条支撑线", "chart_drawings":[
+            {"drawing_ref":Uuid::from_u128(400), "revision":revision, "interval":interval,
+             "instrument":"BTC", "as_of_ms":1_798_192_805_000_i64, "label":"前次回踩",
+             "annotation":{"kind":"horizontal_line","start_ms":1_798_188_000_000_i64,"price":"90000"},
+             "removed":removed},
+            {"drawing_ref":"malformed"}
+        ]})
+    }
+
+    #[test]
+    fn keeps_latest_drawing_revision_by_session_and_interval_across_history_pages() {
+        let mut session = Conversation::default();
+        let mut other = Conversation::default();
+        session.merge(message_for_tests(
+            4,
+            drawing_reply_for_tests("1h", 2, false),
+            1,
+        ));
+        session.merge(message_for_tests(
+            2,
+            drawing_reply_for_tests("1h", 1, false),
+            2,
+        ));
+        session.merge(message_for_tests(
+            5,
+            drawing_reply_for_tests("4h", 1, false),
+            2,
+        ));
+        other.merge(message_for_tests(
+            4,
+            drawing_reply_for_tests("1h", 1, false),
+            1,
+        ));
+        assert_eq!(session.chart_drawings().count(), 2);
+        let latest = session
+            .chart_drawings()
+            .find(|d| d.snapshot.interval == Interval::H1)
+            .unwrap();
+        assert_eq!(latest.snapshot.revision, 2);
+        assert_eq!(latest.event, Uuid::from_u128(4));
+        assert_eq!(session.source_row(latest), Some(1));
+        assert_eq!(other.chart_drawings().next().unwrap().snapshot.revision, 1);
+
+        session.merge(message_for_tests(6, json!({"state":"pending"}), 3));
+        assert!(!session.update_result(
+            "request-6",
+            Uuid::from_u128(6),
+            result_for_tests(4, drawing_reply_for_tests("1h", 5, false)),
+            ResultProtocol::Progress,
+            4,
+        ));
+        assert!(session.update_result(
+            "request-6",
+            Uuid::from_u128(6),
+            result_for_tests(6, drawing_reply_for_tests("1h", 3, true)),
+            ResultProtocol::Progress,
+            5,
+        ));
+        session.merge(message_for_tests(
+            3,
+            drawing_reply_for_tests("1h", 2, false),
+            6,
+        ));
+        assert_eq!(session.chart_drawings().count(), 1);
+        assert_eq!(
+            session.chart_drawings().next().unwrap().snapshot.interval,
+            Interval::H4
+        );
+        session.clear();
+        assert_eq!(session.chart_drawings().count(), 0);
+        assert_eq!(other.chart_drawings().count(), 1);
+    }
+
+    #[test]
+    fn unreadable_or_withdrawn_sources_cannot_return_through_history() {
+        for read in [
+            ResultRead::Missing,
+            result_for_tests(2, json!({"state":"withdrawn"})),
+            result_for_tests(2, json!({"state":"no_reply"})),
+        ] {
+            let mut c = Conversation::default();
+            let reply = drawing_reply_for_tests("1h", 2, false);
+            c.merge(message_for_tests(2, reply.clone(), 1));
+            assert_eq!(c.chart_drawings().count(), 1);
+            assert!(c.update_result(
+                "request-2",
+                Uuid::from_u128(2),
+                read,
+                ResultProtocol::Progress,
+                3
+            ));
+            c.merge(message_for_tests(
+                1,
+                drawing_reply_for_tests("1h", 1, false),
+                4,
+            ));
+            c.merge(message_for_tests(2, reply, 5));
+            assert_eq!(c.chart_drawings().count(), 0);
+        }
+    }
+
+    #[test]
+    fn history_reply_without_drawings_revokes_the_source_and_keeps_the_revision() {
+        let mut c = Conversation::default();
+        let event = Uuid::from_u128(2);
+        let reply = drawing_reply_for_tests("1h", 2, false);
+        c.merge(message_for_tests(2, reply.clone(), 1));
+        assert_eq!(c.chart_drawings().count(), 1);
+        c.merge(message_for_tests(
+            2,
+            json!({"state":"reply","text":"当前无法读取此回复"}),
+            4,
+        ));
+        assert_eq!(c.chart_drawings().count(), 0);
+        assert!(!c.update_result(
+            "request-2",
+            event,
+            result_for_tests(2, reply.clone()),
+            ResultProtocol::Progress,
+            3
+        ));
+        c.merge(message_for_tests(2, reply, 5));
+        assert_eq!(c.chart_drawings().count(), 0);
+    }
+
+    #[test]
+    fn result_reply_without_drawings_revokes_the_source_and_keeps_the_revision() {
+        let mut c = Conversation::default();
+        let event = Uuid::from_u128(2);
+        let reply = drawing_reply_for_tests("1h", 2, false);
+        c.merge(message_for_tests(2, reply.clone(), 1));
+        assert_eq!(c.chart_drawings().count(), 1);
+        assert!(c.update_result(
+            "request-2",
+            event,
+            result_for_tests(
+                2,
+                json!({"state":"reply","text":"核对这条支撑线","chart_drawings":[]})
+            ),
+            ResultProtocol::Progress,
+            3
+        ));
+        assert_eq!(c.chart_drawings().count(), 0);
+        c.merge(message_for_tests(2, reply, 4));
+        c.merge(message_for_tests(
+            1,
+            drawing_reply_for_tests("1h", 1, false),
+            5,
+        ));
+        assert_eq!(c.chart_drawings().count(), 0);
     }
 
     #[test]

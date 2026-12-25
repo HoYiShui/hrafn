@@ -1,6 +1,7 @@
 use super::*;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
 pub struct Settings {
     pub grid: bool,
     pub last_price: bool,
@@ -26,7 +27,8 @@ impl Default for Settings {
 }
 
 // None follows the latest bars on the time axis and fits visible prices on the right axis.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
 pub(super) struct View {
     pub time: Option<(f64, f64)>,
     pub price: Option<(f64, f64)>,
@@ -65,6 +67,18 @@ fn scaled(axis: Linear, pixel: f32, factor: f64, min: f64, max: f64) -> (f64, f6
 }
 
 impl Chart {
+    pub(crate) fn visible_range_ms(&self) -> (i64, i64) {
+        let (start, end) = self.axes().time.domain;
+        (start.floor() as i64, end.ceil() as i64)
+    }
+
+    pub(super) fn is_near_history_edge(&self) -> bool {
+        self.history.is_none()
+            && self.view.time.is_some()
+            && self.visible_range_ms().0
+                <= self.bars[0].time.as_millisecond() + 12 * self.interval_ms
+    }
+
     pub fn apply_settings(&mut self, settings: Settings) {
         if settings.auto_scale != self.settings.auto_scale {
             self.view.price = (!settings.auto_scale).then(|| self.axes().price.domain);
@@ -88,9 +102,10 @@ impl Chart {
         let bottom = (f32::from(self.bounds.size.height) - 32.).max(top + 4.);
         let interval_ms = self.interval_ms.max(1) as f64;
         let domain = self.view.time.unwrap_or_else(|| {
-            let last = self.bars.last().unwrap().time.as_millisecond() as f64;
+            let last = self.displayed_last_candle().time.as_millisecond() as f64;
             let visible_bars = (f64::from(width) / 6.5).max(8.);
-            let right_bars = (visible_bars.min(self.bars.len() as f64) * 0.15).max(0.5);
+            let count = self.bars.len() + usize::from(self.forming.is_some());
+            let right_bars = (visible_bars.min(count as f64) * 0.15).max(0.5);
             let end = last + right_bars * interval_ms;
             (end - visible_bars * interval_ms, end)
         });
@@ -110,12 +125,13 @@ impl Chart {
         let mut low = f64::INFINITY;
         let mut high = f64::NEG_INFINITY;
         let half_bar = self.interval_ms.max(1) as f64 * 0.5;
-        for b in &self.bars {
-            let ms = b.time.as_millisecond() as f64;
-            if (start - half_bar..=end + half_bar).contains(&ms) {
-                low = low.min(b.low);
-                high = high.max(b.high);
-            }
+        let (start, end) = (start - half_bar, end + half_bar);
+        let forming = self
+            .forming
+            .filter(|b| (start..=end).contains(&(b.time.as_millisecond() as f64)));
+        for b in self.visible_bars((start, end)).iter().chain(forming.iter()) {
+            low = low.min(b.low);
+            high = high.max(b.high);
         }
         (low <= high).then_some((low, high))
     }
@@ -163,7 +179,7 @@ impl Chart {
 
     pub(super) fn shift_time(&mut self, (start, end): (f64, f64)) {
         let first = self.bars[0].time.as_millisecond() as f64;
-        let last = self.bars.last().unwrap().time.as_millisecond() as f64;
+        let last = self.displayed_last_candle().time.as_millisecond() as f64;
         let width = end - start;
         let inset = (width * 0.25).min((last - first) / 2.);
         let mut min = first + inset - width;

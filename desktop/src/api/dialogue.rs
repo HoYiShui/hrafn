@@ -47,6 +47,69 @@ impl Discussion {
     }
 }
 
+#[derive(Serialize)]
+pub(crate) struct ChartContext {
+    instrument: &'static str,
+    interval: &'static str,
+    as_of_ms: i64,
+    visible_from_ms: i64,
+    visible_to_ms: i64,
+}
+
+impl ChartContext {
+    pub(crate) fn btc(interval: Interval, as_of_ms: i64, visible: (i64, i64)) -> Option<Self> {
+        (is_timestamp_ms(as_of_ms)
+            && is_timestamp_ms(visible.0)
+            && is_timestamp_ms(visible.1)
+            && visible.0 < visible.1)
+            .then_some(Self {
+                instrument: "BTC",
+                interval: interval.label(),
+                as_of_ms,
+                visible_from_ms: visible.0,
+                visible_to_ms: visible.1,
+            })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct ChartDrawing {
+    pub drawing_ref: Uuid,
+    pub revision: u64,
+    #[serde(deserialize_with = "read_drawing_interval")]
+    pub interval: Interval,
+    instrument: String,
+    pub as_of_ms: i64,
+    pub annotation: Annotation,
+    pub label: String,
+    pub removed: bool,
+}
+
+fn read_drawing_interval<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Interval, D::Error> {
+    let label = String::deserialize(input)?;
+    Interval::from_label(&label).ok_or_else(|| serde::de::Error::custom("Unknown chart interval"))
+}
+
+fn read_chart_drawings<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Vec<ChartDrawing>, D::Error> {
+    let value = serde_json::Value::deserialize(input)?;
+    // A malformed or unsupported optional drawing does not make the reply unreadable.
+    Ok(value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|value| ChartDrawing::deserialize(value).ok())
+        .filter(|draw| {
+            draw.instrument == "BTC"
+                && !draw.drawing_ref.is_nil()
+                && (1..=MAX_SAFE_INTEGER as u64).contains(&draw.revision)
+                && is_timestamp_ms(draw.as_of_ms)
+                && draw.annotation.is_valid()
+        })
+        .collect())
+}
+
 #[derive(Deserialize)]
 pub struct SessionListing {
     pub session_ref: Uuid,
@@ -91,7 +154,15 @@ pub struct DialogueMessage {
     pub request_id: String,
     pub text: Option<String>,
     pub discussion: Option<serde_json::Value>,
-    pub result: MessageState,
+    pub result: HistoryResult,
+}
+
+#[derive(Deserialize)]
+pub struct HistoryResult {
+    #[serde(flatten)]
+    pub state: MessageState,
+    #[serde(default, deserialize_with = "read_chart_drawings")]
+    pub(crate) chart_drawings: Vec<ChartDrawing>,
 }
 
 #[derive(Deserialize)]
@@ -117,6 +188,8 @@ pub struct MessageResult {
     #[serde(flatten)]
     pub state: MessageState,
     pub progress: Option<SessionProgress>,
+    #[serde(default, deserialize_with = "read_chart_drawings")]
+    pub(crate) chart_drawings: Vec<ChartDrawing>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -188,11 +261,16 @@ impl Client {
         Ok(page)
     }
 
-    pub fn get_discussion_candles(&self, discussion: &Discussion) -> Result<CandleHistory, String> {
+    pub fn get_discussion_candles(
+        &self,
+        discussion: &Discussion,
+        mark: Annotation,
+    ) -> Result<CandleHistory, String> {
         let interval = discussion
             .supported_interval()
             .ok_or_else(|| "无法读取该市场或周期的历史行情".to_owned())?;
-        self.candle_history(interval, Some(discussion.as_of_ms))
+        let focus = mark.start_ms().midpoint(mark.end_ms());
+        self.candle_history_near(interval, discussion.as_of_ms, focus)
     }
 
     /// Every new message has its own key. Reusing the key requires the same body.
@@ -512,7 +590,7 @@ mod tests {
         assert_eq!(client.list_sessions().unwrap()[0].session_ref, session);
         let page = client.get_session_messages(session, None).unwrap();
         let message = &page.messages[0];
-        assert_eq!(message.result, MessageState::Received);
+        assert_eq!(message.result.state, MessageState::Received);
         assert!(
             client
                 .get_session_messages(session, page.next_before)
@@ -545,7 +623,9 @@ mod tests {
         };
         assert_eq!(position.stop_loss, 89000);
         assert_eq!(
-            client.get_discussion_candles(&discussion).unwrap_err(),
+            client
+                .get_discussion_candles(&discussion, discussion.annotations[0])
+                .unwrap_err(),
             "No closed BTC candles at this cutoff"
         );
         worker.join().unwrap();
@@ -615,7 +695,9 @@ mod tests {
             assert!(discussion.annotations.iter().all(|mark| mark.is_valid()));
             assert_eq!(serde_json::to_value(&discussion).unwrap(), payload);
 
-            let history = client.get_discussion_candles(&discussion).unwrap();
+            let history = client
+                .get_discussion_candles(&discussion, discussion.annotations[0])
+                .unwrap();
             assert_eq!(history.as_of_ms, cutoff);
             assert_eq!(history.warmup_warning, None);
             assert_eq!(history.bars.len(), 400);
@@ -632,6 +714,109 @@ mod tests {
         unsupported.interval = "5m".into();
         assert!(!unsupported.is_supported());
         assert_eq!(Interval::from_ms(300_000), None);
+    }
+
+    fn empty_candle_page_for_tests(
+        interval: Interval,
+        cutoff: i64,
+    ) -> (String, &'static str, serde_json::Value) {
+        let mut response = candle_page_for_tests(interval, cutoff, 100, false);
+        response.2["status"] = json!("missing");
+        response.2["source_time_ms"] = json!(null);
+        response.2["candles"] = json!([]);
+        response.2["missing_count"] = json!(100);
+        response
+    }
+
+    #[test]
+    fn reopens_the_selected_older_annotation_with_candles_on_both_sides() {
+        let interval = Interval::H1;
+        let hour = interval.ms();
+        let end = 1_798_192_812_345 / hour * hour;
+        let cutoff = end + 12_345;
+        let older = end - 450 * hour;
+        let mark = Annotation::Horizontal {
+            start_ms: older,
+            price: 11,
+        };
+        let discussion = Discussion::btc(
+            cutoff,
+            vec![
+                Annotation::Horizontal {
+                    start_ms: end - hour,
+                    price: 12,
+                },
+                mark,
+            ],
+        );
+        let focused_end = end - 329 * hour;
+        for short in [false, true] {
+            let mut pages: Vec<_> = (0..4)
+                .map(|page| {
+                    let page_end = focused_end - page * 100 * hour;
+                    if short {
+                        empty_candle_page_for_tests(interval, page_end)
+                    } else {
+                        candle_page_for_tests(interval, page_end, 100, false)
+                    }
+                })
+                .collect();
+            if short {
+                pages[1] = candle_page_for_tests(interval, focused_end - 100 * hour, 100, false);
+                let candles = pages[1].2["candles"].as_array_mut().unwrap();
+                candles.drain(..78);
+                candles.truncate(3);
+                pages[1].2["status"] = json!("stale");
+                pages[1].2["source_time_ms"] = json!(older + 2 * hour);
+                pages[1].2["missing_count"] = json!(97);
+            }
+            let (client, worker) = api_for_tests(pages);
+            let history = client.get_discussion_candles(&discussion, mark).unwrap();
+            assert_eq!(history.as_of_ms, focused_end);
+            assert_eq!(history.bars.len(), if short { 3 } else { 400 });
+            assert!(history.bars.first().unwrap().time.as_millisecond() < older);
+            assert!(
+                history
+                    .bars
+                    .iter()
+                    .any(|bar| bar.time.as_millisecond() == older)
+            );
+            assert_eq!(
+                history.bars.last().unwrap().time.as_millisecond() + hour,
+                if short { older + 2 * hour } else { focused_end }
+            );
+            assert!(focused_end < discussion.as_of_ms);
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn reopens_a_future_annotation_at_the_original_cutoff_with_short_history() {
+        let interval = Interval::H1;
+        let hour = interval.ms();
+        let end = 1_798_192_812_345 / hour * hour;
+        let cutoff = end + 12_345;
+        let mark = Annotation::Horizontal {
+            start_ms: end + 4 * hour,
+            price: 11,
+        };
+        let discussion = Discussion::btc(cutoff, vec![mark]);
+        let mut newest = candle_page_for_tests(interval, cutoff, 100, false);
+        newest.2["candles"].as_array_mut().unwrap().drain(..97);
+        newest.2["missing_count"] = json!(97);
+        let pages = std::iter::once(newest).chain(
+            (1..4).map(|page| empty_candle_page_for_tests(interval, end - page * 100 * hour)),
+        );
+        let (client, worker) = api_for_tests(pages.collect());
+        let history = client.get_discussion_candles(&discussion, mark).unwrap();
+        assert_eq!(history.as_of_ms, cutoff);
+        assert_eq!(history.bars.len(), 3);
+        assert_eq!(
+            history.bars.last().unwrap().time.as_millisecond() + hour,
+            end
+        );
+        assert!(history.warmup_warning.is_some());
+        worker.join().unwrap();
     }
 
     #[test]

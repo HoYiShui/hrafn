@@ -125,19 +125,23 @@ impl Session {
         true
     }
 
-    pub(super) fn restore_draft_marks(&self, chart: &mut Chart) {
-        let Some(discussion) = self
-            .continuity
-            .online()
-            .and_then(|state| state.data.draft.discussion.as_ref())
-        else {
-            return;
+    fn capture_live_chart(&mut self, cx: &App) -> bool {
+        let (Some(state), Some(chart)) = (self.continuity.online_mut(), &self.chart) else {
+            return false;
         };
-        for &mark in &discussion.annotations {
-            chart.drawings.add(mark);
-            chart.drawings.draft_as_of_ms = Some(discussion.as_of_ms);
+        let chart = chart.read(cx);
+        let workspace = &mut state.data.chart_workspace;
+        let interval_changed = workspace.active_interval_ms != Some(chart.interval_ms);
+        workspace.active_interval_ms = Some(chart.interval_ms);
+        let chart_changed = workspace
+            .charts
+            .entry(chart.interval_ms)
+            .or_default()
+            .update(chart);
+        if interval_changed || chart_changed {
+            state.generation += 1;
         }
-        chart.drawings.selected = None;
+        interval_changed || chart_changed
     }
 }
 
@@ -170,6 +174,9 @@ impl Desktop {
                             field.set_text(text, cx);
                             field.set_disabled(false, cx);
                         });
+                        if app.current == index {
+                            app.restore_workspace(index);
+                        }
                         app.reconcile_history_receipts(index, cx);
                         app.check_pending_receipts(index, cx);
                     }
@@ -187,10 +194,51 @@ impl Desktop {
     }
 
     pub(super) fn sync_draft(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.sessions[index].clear_resolved_market_notice(cx);
-        if self.sessions[index].capture_draft(cx) {
+        let session = &mut self.sessions[index];
+        session.clear_resolved_market_notice(cx);
+        let draft_changed = session.capture_draft(cx);
+        let chart_changed = session.capture_live_chart(cx);
+        if draft_changed || chart_changed {
             self.save_draft(index, cx);
         }
+    }
+
+    pub(super) fn sync_workspace(&mut self, cx: &mut Context<Self>) {
+        if self.capture_workspace() {
+            self.save_draft(self.current, cx);
+        }
+    }
+
+    fn capture_workspace(&mut self) -> bool {
+        let Some(session) = self.sessions.get_mut(self.current) else {
+            return false;
+        };
+        let layout = self.workspace.preferences();
+        if session.remote.is_none() {
+            self.offline_layout = layout;
+        }
+        let Some(state) = session.continuity.online_mut() else {
+            return false;
+        };
+        if state.data.chart_workspace.layout == layout {
+            return false;
+        }
+        state.data.chart_workspace.layout = layout;
+        state.generation += 1;
+        true
+    }
+
+    pub(super) fn restore_workspace(&mut self, index: usize) {
+        let session = &self.sessions[index];
+        let layout = if session.remote.is_none() {
+            self.offline_layout
+        } else {
+            session
+                .continuity
+                .online()
+                .map_or_else(Default::default, |state| state.data.chart_workspace.layout)
+        };
+        self.workspace.restore_preferences(layout);
     }
 
     pub(super) fn detach_draft_mark(
@@ -212,6 +260,11 @@ impl Desktop {
             && attachment < discussion.annotations.len()
         {
             discussion.annotations.remove(attachment);
+            if let Some(interval) = discussion.supported_interval()
+                && let Some(chart) = state.data.chart_workspace.charts.get_mut(&interval.ms())
+            {
+                chart.detach(attachment);
+            }
             let discussion = (!discussion.annotations.is_empty()).then_some(discussion);
             state
                 .data
@@ -254,8 +307,10 @@ impl Desktop {
     }
 
     pub(super) fn flush_drafts(&mut self, cx: &App) {
+        self.capture_workspace();
         for session in &mut self.sessions {
             session.capture_draft(cx);
+            session.capture_live_chart(cx);
             if let Some(state) = session.continuity.online() {
                 let _ = state.store.save(state.generation, &state.data);
             }
@@ -475,6 +530,7 @@ impl Desktop {
                     chart.drawings.clear_attachments();
                     cx.notify();
                 });
+                s.capture_live_chart(cx);
             }
         }
         self.save_draft(index, cx);

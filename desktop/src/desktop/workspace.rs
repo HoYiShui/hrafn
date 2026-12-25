@@ -1,11 +1,13 @@
 use gpui::{Pixels, px};
+use serde::{Deserialize, Serialize};
 
 pub(super) const SIDEBAR: Pixels = px(216.);
 pub(super) const DIVIDER: Pixels = px(8.);
 const CHAT_MIN: Pixels = px(368.);
 const CHART_MIN: Pixels = px(416.);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum Pane {
     Chat,
     Chart,
@@ -27,6 +29,23 @@ pub(super) struct Workspace {
     resize_offset: Option<Pixels>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub(super) struct WorkspaceLayout {
+    sidebar_hidden: bool,
+    chat_hidden: bool,
+    chart_focused: bool,
+    narrow_pane: Pane,
+    chart_open: bool,
+    chart_width: f32,
+}
+
+impl Default for WorkspaceLayout {
+    fn default() -> Self {
+        Workspace::default().preferences()
+    }
+}
+
 impl Default for Workspace {
     fn default() -> Self {
         Self {
@@ -42,6 +61,33 @@ impl Default for Workspace {
 }
 
 impl Workspace {
+    pub(super) fn preferences(&self) -> WorkspaceLayout {
+        WorkspaceLayout {
+            sidebar_hidden: self.sidebar_hidden,
+            chat_hidden: self.chat_hidden,
+            chart_focused: self.chart_focused,
+            narrow_pane: self.narrow_pane,
+            chart_open: self.chart_open,
+            chart_width: self.chart_width.into(),
+        }
+    }
+
+    pub(super) fn restore_preferences(&mut self, layout: WorkspaceLayout) {
+        *self = Self {
+            sidebar_hidden: layout.sidebar_hidden,
+            chat_hidden: layout.chat_hidden,
+            chart_focused: layout.chart_focused,
+            narrow_pane: layout.narrow_pane,
+            chart_open: layout.chart_open,
+            chart_width: if layout.chart_width.is_finite() && px(layout.chart_width) >= CHART_MIN {
+                px(layout.chart_width)
+            } else {
+                Self::default().chart_width
+            },
+            resize_offset: None,
+        };
+    }
+
     pub(super) fn sidebar_visible(&self) -> bool {
         !self.sidebar_hidden && !self.chart_focused
     }

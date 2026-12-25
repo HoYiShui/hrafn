@@ -7,6 +7,33 @@ macro_rules! window_plot_probe {
 macro_rules! window_replay_fixture {
     ($desktop:ident) => {
         impl $desktop {
+            pub(crate) fn inspect_chart_for_replay(&self, cx: &App) {
+                let s = &self.sessions[self.current];
+                let chart = s.visible_chart().map(|entity| {
+                    let c = entity.read(cx);
+                    serde_json::json!({
+                        "interval_ms": c.interval_ms,
+                        "as_of_ms": c.as_of_ms,
+                        "bars": c.bars.len(),
+                        "first_ms": c.bars.first().map(|b| b.time.as_millisecond()),
+                        "last_ms": c.bars.last().map(|b| b.time.as_millisecond()),
+                        "ordered": c.bars.windows(2).all(|p| p[0].time < p[1].time),
+                        "visible": c.visible_range_ms(),
+                        "forming": c.forming_candle().map(|b| (b.time.as_millisecond(), b.close, b.volume)),
+                        "agent_marks": c.agent_marks.iter().map(|mark| (mark.drawing_ref, mark.revision, mark.selected)).collect::<Vec<_>>(),
+                        "user_marks": c.drawings.marks.len(),
+                        "attachments": c.drawings.attached.len(),
+                        "ema": c.show_ema,
+                        "volume": c.show_volume,
+                    })
+                });
+                println!("CHART {}", serde_json::json!({
+                    "index": self.current, "ready": s.ready, "loading": s.market_loading,
+                    "history": s.history_chart.is_some(), "chart": chart,
+                    "messages": s.conversation.messages.len(),
+                }));
+            }
+
             pub(crate) fn seed_snapshot_for_replay(&mut self, cx: &mut Context<Self>) {
                 let session = &mut self.sessions[0];
                 assert!(
@@ -229,6 +256,10 @@ macro_rules! window_replay_fixture {
     };
     ($desktop:ident, $message:ident, $status:ident) => {
         impl $desktop {
+            pub(crate) fn inspect_chart_for_replay(&self, _: &App) {
+                panic!("chart inspection requires the current desktop")
+            }
+
             pub(crate) fn seed_snapshot_for_replay(&mut self, cx: &mut Context<Self>) {
                 let session = &mut self.sessions[0];
                 assert!(
@@ -504,10 +535,40 @@ fn main() {
     );
     let output = std::path::PathBuf::from(args.next().expect("new screenshot directory"));
     std::fs::create_dir(&output).unwrap();
+    // An external replay can wait for real HTTP events between commands without
+    // sleeping on the UI thread or guessing a model's response time.
+    let stdin = args.next_if(|arg| arg == "--stdin").map(|_| {
+        use std::io::BufRead;
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        rx
+    });
     launch::run(move |desktop, cx| {
         let handle: AnyWindowHandle = desktop.into();
         cx.spawn(async move |cx| {
-            for command in args {
+            loop {
+                let command = if let Some(rx) = &stdin {
+                    use std::sync::mpsc::TryRecvError;
+                    match rx.try_recv() {
+                        Ok(line) => line,
+                        Err(TryRecvError::Disconnected) => break,
+                        Err(TryRecvError::Empty) => {
+                            cx.background_executor().timer(std::time::Duration::from_millis(20)).await;
+                            continue;
+                        }
+                    }
+                } else if let Some(arg) = args.next() {
+                    arg
+                } else {
+                    break;
+                };
                 if let Some(ms) = command.strip_prefix("wait,") {
                     cx.background_executor().timer(std::time::Duration::from_millis(ms.parse().unwrap())).await;
                     continue;
@@ -518,6 +579,10 @@ fn main() {
                 }
                 for _ in 0..2 {
                     window_replay::prepare_frame(handle, cx, gpu).await;
+                }
+                if command == "inspect-chart" {
+                    desktop.update(cx, |app, _, cx| app.inspect_chart_for_replay(cx)).unwrap();
+                    continue;
                 }
                 if let Some(assertion) = command.strip_prefix("assert,") {
                     desktop.update(cx, |app, window, cx| app.assert_replay_state(assertion, window, cx)).unwrap();

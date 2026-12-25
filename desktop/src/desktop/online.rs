@@ -2,12 +2,17 @@ use super::*;
 use crate::api::{CandleHistory, HistoryError, Interval, SessionPage};
 use std::{collections::HashMap, time::Duration};
 
+#[path = "market_refresh.rs"]
+mod market_refresh;
+use market_refresh::{MarketReads, MarketStream};
+
 #[derive(Default)]
 pub(super) struct Market {
     interval: Interval,
     request: Option<MarketRequest>,
     waiting_for_draft: bool,
     charts: HashMap<Interval, CachedChart>,
+    reads: MarketReads,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -20,6 +25,8 @@ struct MarketRequest {
 struct CachedChart {
     entity: Entity<Chart>,
     warmup_warning: Option<String>,
+    restored: bool,
+    stream: MarketStream,
 }
 
 impl Session {
@@ -63,18 +70,18 @@ impl Session {
             self.market_error = Some(SWITCH_WITH_ATTACHMENTS.into());
             return;
         }
-        let cached = &self.market.charts[&interval];
+        let cached = self.market.charts.get_mut(&interval).expect("cached chart");
         self.market_error.clone_from(&cached.warmup_warning);
-        if self.continuity.can_edit() {
+        if self.ready && self.continuity.can_edit() {
             let entity = cached.entity.clone();
-            let restore = self.chart.is_none() && self.saved_market_draft().is_some();
+            let restore = !std::mem::replace(&mut cached.restored, true);
             self.chart = Some(entity.clone());
-            if restore {
-                entity.update(cx, |chart, cx| {
-                    self.restore_draft_marks(chart);
-                    cx.notify();
-                });
-            }
+            entity.update(cx, |chart, cx| {
+                if restore {
+                    self.restore_live_chart(chart);
+                }
+                cx.notify();
+            });
         }
     }
 }
@@ -156,6 +163,7 @@ impl Desktop {
             return;
         }
         self.start_result_refresh(cx);
+        self.start_market_refresh(cx);
         cx.spawn_in(window, async move |this, cx| {
             let mut tick = 0;
             loop {
@@ -183,20 +191,23 @@ impl Desktop {
     }
 
     pub(super) fn load_session(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.sessions[index].market.reads.invalidate();
         self.load_draft(index, cx);
         self.load_history(index, None, cx);
         self.load_market(index, cx);
+        self.refresh_market(cx);
         self.poll_results(index, cx);
     }
 
     pub(super) fn load_market(&mut self, index: usize, cx: &mut Context<Self>) {
         let s = &mut self.sessions[index];
-        if s.remote.is_none() || s.chart.is_some() {
+        if !s.ready || s.remote.is_none() || s.chart.is_some() {
             return;
         }
         let interval = s
             .saved_market_draft()
             .and_then(Discussion::supported_interval)
+            .or_else(|| s.saved_chart_interval())
             .unwrap_or(s.market.interval);
         self.load_market_interval(index, interval, cx);
     }
@@ -230,7 +241,7 @@ impl Desktop {
 
     fn load_market_interval(&mut self, index: usize, interval: Interval, cx: &mut Context<Self>) {
         let s = &mut self.sessions[index];
-        let Some((client, _)) = s.remote.clone() else {
+        let Some((client, _)) = s.remote.clone().filter(|_| s.ready) else {
             return;
         };
         if s.has_attachments_for_other_interval(interval, cx) {
@@ -239,7 +250,10 @@ impl Desktop {
             cx.notify();
             return;
         }
-        s.market.interval = interval;
+        if s.market.interval != interval {
+            s.market.reads.invalidate();
+            s.market.interval = interval;
+        }
         if s.is_loading_market_draft() {
             // Wait for persisted attachments to establish the interval before creating a live chart.
             s.market.request = None;
@@ -251,6 +265,9 @@ impl Desktop {
         if s.market.charts.contains_key(&interval) {
             s.market.request = None;
             s.activate_market_chart(interval, cx);
+            if self.current == index {
+                self.refresh_market(cx);
+            }
             cx.notify();
             return;
         }
@@ -268,7 +285,8 @@ impl Desktop {
         s.market.request = Some(request);
         s.market_loading = true;
         s.market_error = None;
-        let task = cx.background_spawn(async move { client.candle_history(interval, None) });
+        let task =
+            cx.background_spawn(async move { client.candle_history_with_cursor(interval, None) });
         cx.spawn(async move |this, cx| {
             let response = task.await;
             let _ = this.update(cx, |app, cx| {
@@ -283,24 +301,33 @@ impl Desktop {
                     return;
                 }
                 match response {
-                    Ok(CandleHistory {
-                        bars,
-                        as_of_ms,
-                        warmup_warning,
-                    }) => {
+                    Ok((
+                        CandleHistory {
+                            bars,
+                            as_of_ms,
+                            warmup_warning,
+                        },
+                        older_before_ms,
+                    )) => {
                         let mut chart = Chart::new(bars, as_of_ms);
                         chart.interval_ms = interval.ms();
+                        let stream = MarketStream::new(older_before_ms, chart.last_closed_ms());
                         let entity = Self::create_chart(chart, Some(index), cx);
                         s.market.charts.insert(
                             interval,
                             CachedChart {
                                 entity,
                                 warmup_warning,
+                                restored: false,
+                                stream,
                             },
                         );
                         // Attachments may have been added to the still-visible chart during the read.
                         if !s.is_loading_market_draft() {
                             s.activate_market_chart(interval, cx);
+                        }
+                        if app.current == index {
+                            app.refresh_market(cx);
                         }
                     }
                     Err(error) => {
@@ -344,6 +371,7 @@ impl Desktop {
                 }
                 match response {
                     Ok(pages) => {
+                        let was_ready = s.ready;
                         let latest = &pages[0];
                         s.name.clone_from(&latest.name);
                         let reconnecting = s.history_error.take().is_some();
@@ -365,6 +393,9 @@ impl Desktop {
                             s.conversation.recheck_visible_results();
                         }
                         app.reconcile_history_receipts(index, cx);
+                        if !was_ready {
+                            app.load_market(index, cx);
+                        }
                         app.poll_results(index, cx);
                     }
                     Err(error) => {

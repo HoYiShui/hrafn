@@ -11,6 +11,8 @@ mod dialogue;
 mod progress;
 pub(crate) mod watch;
 pub use candles::{CandleHistory, Interval};
+pub(crate) use candles::{CandlePage, LiveCandle, LiveCandleStatus};
+pub(crate) use dialogue::{ChartContext, ChartDrawing};
 pub use dialogue::{
     DialogueMessage, Discussion, HistoryError, MessageResult, MessageState, Receipt, SendOutcome,
     SessionPage,
@@ -249,6 +251,7 @@ impl CandlesResult {
             || self.requested_count != limit
             || !is_timestamp_ms(self.as_of_ms)
             || !is_timestamp_ms(self.observed_at_ms)
+            || self.as_of_ms > self.observed_at_ms
             || cutoff.is_some_and(|cutoff| cutoff != self.as_of_ms)
         {
             return Err("Mismatched Hrafn candle response".into());
@@ -256,7 +259,7 @@ impl CandlesResult {
         let (window, current) = match self.status {
             CandleStatus::Current(window) => (window, true),
             CandleStatus::Stale(window) => (window, false),
-            CandleStatus::Missing => return Err("No closed BTC candles at this cutoff".into()),
+            CandleStatus::Missing => return Ok((Vec::new(), self.as_of_ms)),
             CandleStatus::Unavailable { reason } => {
                 return Err(match reason {
                     CandleUnavailableReason::Disabled => "BTC market data is disabled",
@@ -272,8 +275,7 @@ impl CandlesResult {
         let duration = interval.ms();
         let end = self.as_of_ms - self.as_of_ms % duration;
         let start = (end - duration * limit as i64).max(0);
-        if self.as_of_ms > self.observed_at_ms
-            || window.forming_excluded != (self.as_of_ms != end)
+        if window.forming_excluded != (self.as_of_ms != end)
             || limit.checked_sub(window.candles.len()) != Some(window.missing_count)
             || window.candles.last().map(|bar| bar.close_time_ms) != Some(window.source_time_ms)
             || current != (window.source_time_ms == end)
@@ -410,6 +412,6 @@ mod tests {
         missing["candles"] = json!([]);
         missing["source_time_ms"] = json!(null);
         missing["missing_count"] = json!(100);
-        assert!(parse_for_tests(missing).is_err());
+        assert!(parse_for_tests(missing).unwrap().0.is_empty());
     }
 }

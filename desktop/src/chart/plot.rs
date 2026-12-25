@@ -1,6 +1,8 @@
 use super::*;
 use ely_charts::{Rect, nice, place};
 use ely_core::typography::tabular;
+#[path = "agent_layer.rs"]
+mod agent_layer;
 #[path = "studies.rs"]
 mod studies;
 use studies::Studies;
@@ -131,7 +133,15 @@ struct Reading {
 
 fn quote(b: Candle, right: f32) -> Div {
     let change = b.close - b.open;
+    // Keep the quote inside the plot when the price gutter holds the layer switch.
     let compact = right < 420.;
+    let narrow = right < 360.;
+    let percent = change / b.open * 100.;
+    let delta = if narrow {
+        format!("{percent:+.2}%")
+    } else {
+        format!("{change:+.0} ({percent:+.2}%)")
+    };
     let mut info = tabular(
         div()
             .absolute()
@@ -141,8 +151,20 @@ fn quote(b: Candle, right: f32) -> Div {
             .h(px(24.))
             .flex()
             .items_center()
-            .gap(px(if compact { 8. } else { 12. }))
-            .text_size(px(if compact { 12. } else { 13. }))
+            .gap(px(if narrow {
+                4.
+            } else if compact {
+                8.
+            } else {
+                12.
+            }))
+            .text_size(px(if narrow {
+                11.
+            } else if compact {
+                12.
+            } else {
+                13.
+            }))
             .line_height(px(18.))
             .whitespace_nowrap()
             .text_color(rgb(INK)),
@@ -176,7 +198,7 @@ fn quote(b: Candle, right: f32) -> Div {
             .flex_none()
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(direction_ink(b.rose())))
-            .child(format!("{change:+.0} ({:+.2}%)", change / b.open * 100.)),
+            .child(delta),
     )
 }
 
@@ -198,7 +220,11 @@ impl Chart {
         let center = a.time.at(ms as f64);
         if self.tool.is_none()
             && a.contains((center, y))
-            && let Some(b) = self.bars.iter().find(|b| b.time.as_millisecond() == ms)
+            && let Some(b) = self
+                .forming
+                .as_ref()
+                .filter(|b| b.time.as_millisecond() == ms)
+                .or_else(|| self.visible_bars((ms as f64, ms as f64)).first())
         {
             reading.x = center;
             reading.ms = ms;
@@ -221,10 +247,13 @@ impl Chart {
     ) -> impl IntoElement + use<> {
         let right = a.time.range.1;
         let (bottom, top) = a.price.range;
-        let up = self.bars.last().unwrap().rose();
+        let up = self.displayed_last_candle().rose();
+        let forming = self.forming.map(|b| b.time);
+        let padding = self.interval_ms as f64 * 0.5;
         let bars: Vec<_> = self
-            .bars
+            .visible_bars((a.time.domain.0 - padding, a.time.domain.1 + padding))
             .iter()
+            .chain(self.forming.iter())
             .filter_map(|b| {
                 let x = a.time.at(b.time.as_millisecond() as f64);
                 (x >= -a.spacing() * 0.5 && x <= right + a.spacing() * 0.5).then_some((x, *b))
@@ -253,7 +282,9 @@ impl Chart {
                     let height = (snap(a.price.at(b.open.min(b.close))) - y).max(1. / scale);
                     let high = snap(a.price.at(b.high));
                     let low = snap(a.price.at(b.low));
-                    let ink = if mono {
+                    let ink = if forming == Some(b.time) {
+                        0x3768c9
+                    } else if mono {
                         0x404247
                     } else if b.rose() {
                         UP
@@ -326,7 +357,7 @@ impl Chart {
         .size_full()
     }
 
-    pub(super) fn plot(&self) -> Div {
+    pub(super) fn plot(&self, cx: &Context<Self>) -> Div {
         let a = self.axes();
         let (left, right) = a.time.range;
         let (bottom, top) = a.price.range;
@@ -339,7 +370,8 @@ impl Chart {
             return root;
         }
         let reading = self.reading(a);
-        let last = *self.bars.last().unwrap();
+        let last = self.displayed_last_candle();
+        let last_closed = self.bars.last().unwrap();
         let last_y = a.price.at(last.close);
         let show_last = self.settings.last_price && (top..=bottom).contains(&last_y);
         let bounded_y = |y: f32| y.clamp(top + 10., bottom - 10.);
@@ -350,11 +382,12 @@ impl Chart {
             .into_iter()
             .chain(show_tag.then_some(bounded_y(last_y)))
             .collect();
-        let ema_tags = if (left..=right).contains(&a.time.at(last.time.as_millisecond() as f64)) {
-            studies.price_tags(a, reserved)
-        } else {
-            Vec::new()
-        };
+        let ema_tags =
+            if (left..=right).contains(&a.time.at(last_closed.time.as_millisecond() as f64)) {
+                studies.price_tags(a, reserved)
+            } else {
+                Vec::new()
+            };
         let mut ranges = Vec::new();
         if right >= 520.
             && bottom - top >= 260.
@@ -428,7 +461,10 @@ impl Chart {
                 root = root.child(quote(b, right));
             }
             if self.show_ema {
-                let i = self.bars.partition_point(|c| c.time < b.time);
+                let i = self
+                    .bars
+                    .partition_point(|c| c.time < b.time)
+                    .min(self.bars.len() - 1);
                 root = root.child(studies.legend(
                     i,
                     if self.settings.ohlc { 24. } else { 1. },
@@ -481,11 +517,14 @@ impl Chart {
         if let Some(mark) = self.history {
             content = plot_mark(content, a, mark, true, false);
         } else {
+            content = agent_layer::plot_geometry(content, a, &self.agent_marks, false);
             for (i, &m) in self.drawings.marks.iter().enumerate() {
                 if Some(i) != self.drawings.selected {
                     content = plot_mark(content, a, m, false, false);
                 }
             }
+            // Same-price support lines must stay behind the selected position's labels.
+            content = agent_layer::plot_geometry(content, a, &self.agent_marks, true);
             if let Some(i) = self.drawings.selected {
                 content = plot_mark(
                     content,
@@ -503,6 +542,14 @@ impl Chart {
             }
         }
         layer = layer.child(content);
+        if self.history.is_none()
+            && self.tool.is_none()
+            && self.drag.is_none()
+            && !self.agent_marks.is_empty()
+        {
+            let selected = self.drawings.selected.map(|id| self.displayed_mark(id));
+            layer = agent_layer::plot_badges(layer, a, &self.agent_marks, selected, cx);
+        }
         window_plot_probe!(
             root.child(layer),
             self.bounds,
@@ -637,23 +684,41 @@ fn plot_area(layer: Div, a: Axes, from: PlotPoint, to: PlotPoint, color: Rgba) -
     }
 }
 
-fn plot_mark(mut layer: Div, a: Axes, mark: Annotation, active: bool, editable: bool) -> Div {
+fn plot_mark(layer: Div, a: Axes, mark: Annotation, active: bool, editable: bool) -> Div {
+    plot_mark_with_tone(layer, a, mark, active, editable, None)
+}
+
+fn plot_mark_with_tone(
+    mut layer: Div,
+    a: Axes,
+    mark: Annotation,
+    active: bool,
+    editable: bool,
+    tone: Option<u32>,
+) -> Div {
     let (left, right) = (
         a.time.at(mark.start_ms() as f64),
         a.time.at(mark.end_ms() as f64),
     );
-    let ink = rgba(DRAWING_INK << 8 | if active { 255 } else { 190 });
+    let color = tone.unwrap_or(DRAWING_INK);
+    let ink = rgba(color << 8 | if active { 255 } else { 190 });
     match mark {
         Annotation::Horizontal { price: level, .. } => {
             let y = a.price.at(level as f64);
             if (a.price.range.1..=a.price.range.0).contains(&y) {
                 layer = layer.child(rect(0., y - 0.5, a.time.range.1, 1.).bg(ink));
                 if active {
+                    let offset = if tone.is_some() { 23. } else { 11. };
+                    let center = if y - offset - LABEL_HEIGHT / 2. < a.price.range.1 {
+                        y + offset
+                    } else {
+                        y - offset
+                    };
                     layer = layer.child(
-                        label(a.time.range.1 - 86., y - 11., price(level as f64))
+                        label(a.time.range.1 - 86., center, price(level as f64))
                             .w(px(78.))
                             .text_right()
-                            .text_color(rgb(DRAWING_INK)),
+                            .text_color(rgb(color)),
                     );
                 }
             }
@@ -678,7 +743,7 @@ fn plot_mark(mut layer: Div, a: Axes, mark: Annotation, active: bool, editable: 
                 a,
                 (left, y0),
                 (right, y1),
-                rgba(DRAWING_INK << 8 | if active { 30 } else { 18 }),
+                rgba(color << 8 | if active { 30 } else { 18 }),
             );
             for (from, to) in [
                 ((left, y0), (right, y0)),

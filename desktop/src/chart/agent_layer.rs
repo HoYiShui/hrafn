@@ -1,0 +1,183 @@
+use super::*;
+
+const AGENT_INK: u32 = 0x7453aa;
+const BADGE_WIDTH: f32 = 40.;
+const BADGE_HEIGHT: f32 = 19.;
+
+pub(super) fn plot_geometry(
+    mut layer: Div,
+    axes: Axes,
+    marks: &[AgentMark],
+    selected: bool,
+) -> Div {
+    for mark in marks.iter().filter(|mark| mark.selected == selected) {
+        layer = plot_mark_with_tone(
+            layer,
+            axes,
+            mark.annotation,
+            mark.selected,
+            false,
+            Some(AGENT_INK),
+        );
+    }
+    layer
+}
+
+pub(super) fn plot_badges(
+    mut layer: Div,
+    axes: Axes,
+    marks: &[AgentMark],
+    selected: Option<Annotation>,
+    cx: &Context<Chart>,
+) -> Div {
+    let (bottom, top) = axes.price.range;
+    let right = axes.time.range.1 - BADGE_WIDTH - 2.;
+    // An active position prints price and risk/reward on the same line as its entry.
+    // Reserve the actual rows after the edge and close-price adjustments in plot_position.
+    let mut label_rows = Vec::new();
+    for annotation in selected
+        .into_iter()
+        .chain(marks.iter().filter(|m| m.selected).map(|m| m.annotation))
+    {
+        if let Annotation::Position(position) = annotation {
+            if axes.time.at(position.end_ms as f64) < 0.
+                || axes.time.at(position.start_ms as f64) > axes.time.range.1
+            {
+                continue;
+            }
+            let mut levels = [position.take_profit, position.entry, position.stop_loss];
+            levels.sort_unstable_by(|a, b| b.cmp(a));
+            label_rows.extend(
+                mark_label_centers(levels.map(|p| axes.price.at(p as f64)), top, bottom)
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+    }
+    let grips: Vec<_> = selected
+        .into_iter()
+        .flat_map(|mark| {
+            drawing::grips(mark)
+                .iter()
+                .map(move |&grip| drawing::grip_point(axes, mark, grip))
+        })
+        .collect();
+    let mut badges: Vec<(f32, f32, &AgentMark)> = Vec::new();
+    for mark in marks.iter().rev() {
+        let Some((anchor_x, anchor_y)) = badge_anchor(axes, mark.annotation) else {
+            continue;
+        };
+        let left = (anchor_x - BADGE_WIDTH / 2.).clamp(2., right);
+        let base = anchor_y - BADGE_HEIGHT / 2.;
+        let Some((x, y)) = [0., -1., 1., -2., 2., -3., 3.]
+            .into_iter()
+            .map(|row| {
+                (base + row * (BADGE_HEIGHT + 4.)).clamp(top + 2., bottom - BADGE_HEIGHT - 2.)
+            })
+            .filter(|y| {
+                label_rows.iter().all(|center| {
+                    (y + BADGE_HEIGHT / 2. - center).abs()
+                        >= (LABEL_HEIGHT + BADGE_HEIGHT) / 2. + 2.
+                })
+            })
+            .flat_map(|y| {
+                [0., 1., -1., 2., -2.]
+                    .into_iter()
+                    .map(move |column| ((left + column * (BADGE_WIDTH + 3.)).clamp(2., right), y))
+            })
+            .find(|&(x, y)| {
+                !grips.iter().any(|&(gx, gy)| {
+                    (x - 6. ..=x + BADGE_WIDTH + 6.).contains(&gx)
+                        && (y - 6. ..=y + BADGE_HEIGHT + 6.).contains(&gy)
+                }) && badges.iter().all(|&(used_x, used_y, _)| {
+                    (x - used_x).abs() >= BADGE_WIDTH + 1.
+                        || (y - used_y).abs() >= BADGE_HEIGHT + 1.
+                })
+            })
+        else {
+            continue;
+        };
+        badges.push((x, y, mark));
+        let edge = anchor_x.clamp(x, x + BADGE_WIDTH);
+        let edge_y = anchor_y.clamp(y, y + BADGE_HEIGHT);
+        if (edge_y - anchor_y).abs() > 1. {
+            // Stop short of the reserved label instead of crossing its text.
+            let height = ((edge_y - anchor_y).abs() - LABEL_HEIGHT / 2.).clamp(0., 10.);
+            let start = if edge_y < anchor_y {
+                edge_y
+            } else {
+                edge_y - height
+            };
+            layer =
+                layer.child(rect(x + BADGE_WIDTH / 2., start - top, 1., height).bg(rgb(AGENT_INK)));
+        } else if (edge - anchor_x).abs() > 1. {
+            layer = layer.child(
+                rect(
+                    edge.min(anchor_x),
+                    anchor_y - top,
+                    (edge - anchor_x).abs(),
+                    1.,
+                )
+                .bg(rgb(AGENT_INK)),
+            );
+        }
+    }
+    for (x, y, mark) in badges {
+        let (id, revision) = (mark.drawing_ref, mark.revision);
+        layer = layer.child(
+            rect(x, y - top, BADGE_WIDTH, BADGE_HEIGHT)
+                .id(id)
+                .role(Role::Button)
+                .cursor_pointer()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(rgb(AGENT_INK))
+                .bg(rgb(if mark.selected { AGENT_INK } else { 0xf5edff }))
+                .text_color(rgb(if mark.selected { PAPER } else { AGENT_INK }))
+                .text_center()
+                .text_size(px(11.))
+                .line_height(px(17.))
+                .child("Agent")
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(AgentMarkClicked(id, revision));
+                })),
+        );
+    }
+    layer
+}
+
+fn badge_anchor(axes: Axes, mark: Annotation) -> Option<PlotPoint> {
+    let left = axes.time.at(mark.start_ms() as f64);
+    let right = axes.time.at(mark.end_ms() as f64);
+    let (min_x, max_x) = axes.time.range;
+    if !matches!(mark, Annotation::Horizontal { .. }) && (left > max_x || right < min_x) {
+        return None;
+    }
+    let x = left
+        .max(min_x)
+        .midpoint(right.min(max_x))
+        .clamp(min_x, max_x);
+    let price = match mark {
+        Annotation::Position(mark) => mark.entry as f64,
+        Annotation::Horizontal { price, .. } => price as f64,
+        Annotation::Trend {
+            start_price,
+            end_price,
+            ..
+        } if right > left => {
+            let fraction = f64::from((x - left) / (right - left));
+            start_price as f64 + (end_price as f64 - start_price as f64) * fraction
+        }
+        _ => {
+            let (low, high) = mark.price_range();
+            low.midpoint(high) as f64
+        }
+    };
+    let y = axes.price.at(price);
+    axes.contains((x, y)).then_some((x, y))
+}
