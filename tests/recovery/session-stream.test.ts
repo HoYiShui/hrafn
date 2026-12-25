@@ -7,6 +7,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { read_messages_stream } from "../../src/adapters/llm/messages-stream.js";
+import { SessionPreviews, session_preview_binding } from "../../src/runtime/session-preview.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 
 const model = "synthetic-messages-sse";
@@ -120,6 +121,30 @@ test("Messages SSE rejects out-of-order and repeated boundaries and duplicate to
   await check(message_start() + block_start(0, { type: "tool_use", id: "t", name: "get_candles", input: {} })
     + block_delta(0, { type: "input_json_delta", partial_json: '{"instrument":"BTC",' })
     + block_delta(0, { type: "input_json_delta", partial_json: '"instrument":"ETH"}' }) + block_stop(0), /duplicate/i);
+});
+
+test("a superseded attempt cannot change or clear the current preview", () => {
+  const binding = session_preview_binding.parse({ model_call_ref: randomUUID(), claim: { run_ref: randomUUID(),
+    scope: { kind: "session", session_ref: randomUUID(), scope_ref: randomUUID() }, lease_owner: randomUUID(),
+    claim_generation: 1, lease_expires_at_ms: Date.now() + 1000 } });
+  const input_ref = randomUUID();
+  const previews = new SessionPreviews();
+  const previous = previews.start(input_ref, binding);
+  previous.publish("旧正文");
+  const older = previews.get(input_ref)?.preview;
+  const current = previews.start(input_ref, { ...binding, model_call_ref: randomUUID() });
+  assert.equal(previews.get(input_ref), undefined);
+  current.publish("新正文");
+  const first = previews.get(input_ref)?.preview;
+  current.publish("新正文");
+  previous.publish("迟到的旧正文");
+  previous.close();
+  assert.notEqual(first?.attempt, older?.attempt);
+  assert.deepEqual(previews.get(input_ref)?.preview, first);
+  current.publish("新正文两段");
+  assert.partialDeepStrictEqual(previews.get(input_ref)?.preview, { revision: 2, text: "新正文两段" });
+  current.close();
+  assert.equal(previews.get(input_ref), undefined);
 });
 
 test("ordinary Session text grows before the Messages stop and reconnects to one authorized reply", async t => {
