@@ -8,11 +8,14 @@ use gpui::*;
 use serde_json::json;
 use uuid::Uuid;
 
+mod continuity;
 mod conversation;
 mod layout;
 mod online;
+mod state;
 mod workspace;
 
+use continuity::Continuity;
 use conversation::{Conversation, Message};
 use workspace::{Layout, Pane, Workspace};
 
@@ -39,9 +42,8 @@ struct Session {
     market_error: Option<String>,
     results_loading: bool,
     poll_from: usize,
-    sending: bool,
+    continuity: Continuity,
     error: Option<String>,
-    retry: Option<(String, Uuid)>,
 }
 
 pub struct Desktop {
@@ -54,16 +56,16 @@ pub struct Desktop {
     discovery_error: Option<String>,
 }
 
-fn build_request(text: &str, marks: &[Annotation], as_of_ms: i64) -> Result<String, String> {
+fn build_request(text: &str, discussion: Option<&Discussion>) -> Result<String, String> {
     if text.encode_utf16().count() > 4096 || text.contains('\0') {
         return Err("消息不能超过 4096 个 UTF-16 单元或含空字符".into());
     }
-    if marks.len() > 8 {
-        return Err("每条消息最多附加 8 个标注".into());
-    }
     let mut value = json!({"text":text});
-    if !marks.is_empty() {
-        value["discussion"] = json!(Discussion::btc(as_of_ms, marks.to_vec()));
+    if let Some(discussion) = discussion {
+        if discussion.annotations.len() > 8 {
+            return Err("每条消息最多附加 8 个标注".into());
+        }
+        value["discussion"] = json!(discussion);
     }
     Ok(value.to_string())
 }
@@ -101,6 +103,12 @@ impl Desktop {
         app.discover_sessions(window, cx);
         app.load_session(0, cx);
         app.start_refresh(window, cx);
+        cx.on_release(|app, cx| app.flush_drafts(cx)).detach();
+        cx.on_app_quit(|app, cx| {
+            app.flush_drafts(cx);
+            std::future::ready(())
+        })
+        .detach();
         app
     }
 
@@ -111,19 +119,30 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let field = cx.new(|cx| {
-            TextInput::new(window, cx)
-                .multi_line(2, 5)
-                .placeholder(if remote.is_some() {
-                    "输入消息"
-                } else {
-                    "写下讨论内容"
-                })
-        });
-        cx.subscribe(&field, |_, _, _: &InputEvent, cx| cx.notify())
-            .detach();
+        let index = self.sessions.len();
         let local = remote.is_none();
-        let chart = local.then(|| Self::create_chart(Chart::example(), cx));
+        let field = cx.new(|cx| {
+            let mut field = TextInput::new(window, cx)
+                .multi_line(2, 5)
+                .placeholder(if local {
+                    "写下讨论内容"
+                } else {
+                    "输入消息"
+                });
+            field.set_disabled(!local, cx);
+            field
+        });
+        if local {
+            cx.subscribe(&field, |_, _, _: &InputEvent, cx| cx.notify())
+                .detach();
+        } else {
+            cx.observe(&field, move |app, _, cx| {
+                app.sync_draft(index, cx);
+                cx.notify();
+            })
+            .detach();
+        }
+        let chart = local.then(|| Self::create_chart(Chart::example(), None, cx));
         self.sessions.push(Session {
             name,
             remote,
@@ -139,15 +158,29 @@ impl Desktop {
             market_error: None,
             results_loading: false,
             poll_from: 0,
-            sending: false,
+            continuity: if local {
+                Continuity::Offline
+            } else {
+                Continuity::Unloaded
+            },
             error: None,
-            retry: None,
         });
+        self.load_draft(index, cx);
     }
 
-    fn create_chart(chart: Chart, cx: &mut Context<Self>) -> Entity<Chart> {
+    fn create_chart(
+        chart: Chart,
+        draft_session: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Entity<Chart> {
         let entity = cx.new(|_| chart);
-        cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+        cx.observe(&entity, move |app, _, cx| {
+            if let Some(index) = draft_session {
+                app.sync_draft(index, cx);
+            }
+            cx.notify();
+        })
+        .detach();
         entity
     }
 
@@ -212,7 +245,7 @@ impl Desktop {
                 let current = chart.read(cx);
                 let mut chart = Chart::new(current.bars.clone(), discussion.as_of_ms);
                 chart.locate(mark);
-                Self::create_chart(chart, cx)
+                Self::create_chart(chart, None, cx)
             })
         } else {
             None
@@ -261,7 +294,7 @@ impl Desktop {
                     Ok((bars, cutoff)) => {
                         let mut chart = Chart::new(bars, cutoff);
                         chart.locate(mark);
-                        snapshot.chart = Some(Self::create_chart(chart, cx));
+                        snapshot.chart = Some(Self::create_chart(chart, None, cx));
                     }
                     Err(error) => snapshot.error = Some(error),
                 }
@@ -279,25 +312,18 @@ impl Desktop {
     fn send(&mut self, cx: &mut Context<Self>) {
         let index = self.current;
         let s = &mut self.sessions[index];
-        if s.sending || !s.ready || s.field.read(cx).edits().1 {
+        if !s.continuity.can_edit() || !s.ready || s.field.read(cx).edits().1 {
             return;
         }
-        let (marks, cutoff) = s
-            .chart
-            .as_ref()
-            .map(|chart| {
-                let c = chart.read(cx);
-                (c.drawings.snapshot(), c.as_of_ms)
-            })
-            .unwrap_or_default();
+        let discussion = s.draft_discussion(cx);
         let mut text = s.field.read(cx).committed().trim().to_owned();
         if text.is_empty() {
-            if marks.is_empty() {
+            if discussion.is_none() {
                 return;
             }
             text = "请分析图中标注，仅供讨论。".into();
         }
-        let body = match build_request(&text, &marks, cutoff) {
+        let body = match build_request(&text, discussion.as_ref()) {
             Ok(body) => body,
             Err(error) => {
                 s.error = Some(error);
@@ -305,51 +331,15 @@ impl Desktop {
                 return;
             }
         };
-        let discussion = (!marks.is_empty()).then(|| Discussion::btc(cutoff, marks.clone()));
-        let Some((client, id)) = s.remote.clone() else {
-            s.clear_submitted_draft(&marks, cx);
+        if s.remote.is_some() {
+            self.queue_submission(index, body, cx);
+        } else {
+            s.clear_local_draft(cx);
             s.conversation
                 .insert_local(Message::local(text, discussion));
             self.workspace.select_pane(Pane::Chat);
             cx.notify();
-            return;
-        };
-        let request = s
-            .retry
-            .as_ref()
-            .filter(|(b, _)| *b == body)
-            .map(|(_, r)| *r)
-            .unwrap_or_else(Uuid::new_v4);
-        s.retry = Some((body.clone(), request));
-        s.sending = true;
-        s.error = None;
-        s.field.update(cx, |f, cx| f.set_disabled(true, cx));
-        cx.notify();
-        let task = cx.background_spawn(async move { client.send(id, request, &body) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |app, cx| {
-                let s = &mut app.sessions[index];
-                s.sending = false;
-                s.field.update(cx, |f, cx| f.set_disabled(false, cx));
-                cx.notify();
-                match result {
-                    Ok(receipt) => {
-                        s.retry = None;
-                        s.clear_submitted_draft(&marks, cx);
-                        s.conversation
-                            .merge(Message::from_receipt(request, receipt, text, discussion));
-                        s.conversation.scroll.set_follow_mode(FollowMode::Tail);
-                        if app.current == index {
-                            app.workspace.select_pane(Pane::Chat);
-                        }
-                        app.poll_results(index, cx);
-                    }
-                    Err(error) => s.error = Some(error),
-                }
-            });
-        })
-        .detach();
+        }
     }
 }
 
@@ -361,13 +351,11 @@ impl Session {
         }
     }
 
-    fn clear_submitted_draft(&mut self, marks: &[Annotation], cx: &mut Context<Desktop>) {
+    fn clear_local_draft(&mut self, cx: &mut Context<Desktop>) {
         self.error = None;
         if let Some(chart) = &self.chart {
             chart.update(cx, |c, cx| {
-                if c.drawings.snapshot() == marks {
-                    c.drawings.attached.clear();
-                }
+                c.drawings.attached.clear();
                 c.cancel();
                 cx.notify();
             });
@@ -380,7 +368,7 @@ window_replay_fixture!(Desktop);
 
 #[cfg(test)]
 mod tests {
-    use super::build_request;
+    use super::{Discussion, build_request};
     use crate::annotation::{Annotation, Direction};
     #[test]
     fn mark_is_a_structured_discussion_not_an_order() {
@@ -392,7 +380,8 @@ mod tests {
             take_profit: 93100,
             stop_loss: 95200,
         };
-        let body = build_request("分析", &[mark], 1_770_003_600_000).unwrap();
+        let discussion = Discussion::btc(1_770_003_600_000, vec![mark]);
+        let body = build_request("分析", Some(&discussion)).unwrap();
         let msg: serde_json::Value = serde_json::from_str(&body).unwrap();
         let d = &msg["discussion"];
         assert_eq!(d["venue"], "hyperliquid");
@@ -402,7 +391,8 @@ mod tests {
         assert_eq!(d["annotations"][0]["entry"], "94500");
         assert_eq!(d["annotations"][0]["take_profit"], "93100");
         assert_eq!(d["annotations"][0]["stop_loss"], "95200");
-        assert!(build_request("讨论", &[mark; 9], 1).is_err());
-        assert_eq!(build_request("你好", &[], 0).unwrap(), r#"{"text":"你好"}"#);
+        let oversized = Discussion::btc(1, vec![mark; 9]);
+        assert!(build_request("讨论", Some(&oversized)).is_err());
+        assert_eq!(build_request("你好", None).unwrap(), r#"{"text":"你好"}"#);
     }
 }

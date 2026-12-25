@@ -96,6 +96,12 @@ pub struct Receipt {
     pub seq: i64,
 }
 
+pub enum SendOutcome {
+    Accepted(Receipt),
+    Rejected(String),
+    Unconfirmed(String),
+}
+
 #[derive(Deserialize)]
 pub struct MessageResult {
     schema_version: u64,
@@ -184,9 +190,9 @@ impl Client {
     }
 
     /// Every new message has its own key. Reusing the key requires the same body.
-    pub fn send(&self, session: Uuid, request: Uuid, body: &str) -> Result<Receipt, String> {
+    pub fn send(&self, session: Uuid, request: Uuid, body: &str) -> SendOutcome {
         if body.len() > MAX_MESSAGE_BYTES {
-            return Err("Session message exceeds the request limit".into());
+            return SendOutcome::Rejected("Session message exceeds the request limit".into());
         }
         let response = self
             .agent
@@ -198,24 +204,34 @@ impl Client {
         let initial_error = match response {
             Ok(response) if response.status() == StatusCode::CREATED => {
                 match read_receipt(response, StatusCode::CREATED) {
-                    Ok(receipt) => return Ok(receipt),
+                    Ok(receipt) => return SendOutcome::Accepted(receipt),
                     Err(error) => error,
                 }
             }
             Ok(response) => {
                 let status = response.status();
                 let error = status_error(status);
-                if !status.is_server_error() && status != StatusCode::REQUEST_TIMEOUT {
-                    return Err(error);
+                if status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT {
+                    return SendOutcome::Rejected(error);
                 }
                 error
             }
             Err(error) => request_error(error),
         };
         match self.get_receipt(session, request) {
-            Ok(Some(receipt)) => Ok(receipt),
-            Ok(None) => Err(format!("尚未查到收件回执 · {initial_error}")),
-            Err(error) => Err(format!("收件待核实 · {initial_error} · {error}")),
+            Ok(Some(receipt)) => SendOutcome::Accepted(receipt),
+            Ok(None) => SendOutcome::Unconfirmed(format!("尚未查到收件回执 · {initial_error}")),
+            Err(error) => {
+                SendOutcome::Unconfirmed(format!("收件待核实 · {initial_error} · {error}"))
+            }
+        }
+    }
+
+    pub fn retry_submission(&self, session: Uuid, request: Uuid, body: &str) -> SendOutcome {
+        match self.get_receipt(session, request) {
+            Ok(Some(receipt)) => SendOutcome::Accepted(receipt),
+            Ok(None) => self.send(session, request, body),
+            Err(error) => SendOutcome::Unconfirmed(format!("原回执暂不可查 · {error}")),
         }
     }
 
@@ -277,32 +293,72 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::{
-        io::{BufRead, BufReader, Write},
+        io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
         thread,
     };
 
+    struct Exchange {
+        path: String,
+        submission: Option<(Uuid, String)>,
+        response: Option<(&'static str, serde_json::Value)>,
+    }
+
     fn api_for_tests(responses: Vec<(String, &'static str, serde_json::Value)>) -> (Client, thread::JoinHandle<()>) {
+        serve_for_tests(responses.into_iter().map(|(path, status, body)| Exchange {
+            path, submission: None, response: Some((status, body)),
+        }).collect())
+    }
+
+    fn serve_for_tests(exchanges: Vec<Exchange>) -> (Client, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
+        let address = listener.local_addr().unwrap();
+        let base = format!("http://{address}");
         let worker = thread::spawn(move || {
-            for (path, status, body) in responses {
+            for exchange in exchanges {
                 let (mut connection, _) = listener.accept().unwrap();
                 connection.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-                let mut headers = BufReader::new(&mut connection).lines();
-                assert_eq!(headers.next().unwrap().unwrap(), format!("GET {path} HTTP/1.1"));
-                assert!(headers.by_ref().take_while(|line| line.as_ref().is_ok_and(|line| !line.is_empty()))
-                    .any(|line| line.unwrap().eq_ignore_ascii_case("authorization: Bearer synthetic")));
-                for line in headers {
-                    if line.unwrap().is_empty() { break; }
+                let mut reader = BufReader::new(&mut connection);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                let method = if exchange.submission.is_some() { "POST" } else { "GET" };
+                assert_eq!(request_line.trim_end(), format!("{method} {} HTTP/1.1", exchange.path));
+                let headers = reader.by_ref().lines().map(Result::unwrap)
+                    .take_while(|line| !line.is_empty()).collect::<Vec<_>>();
+                assert!(headers.iter().any(|line| line.eq_ignore_ascii_case("authorization: Bearer synthetic")));
+                if let Some((request, body)) = exchange.submission {
+                    assert!(headers.iter().any(|line| line.eq_ignore_ascii_case(&format!("Idempotency-Key: {request}"))));
+                    let len = headers.iter().find_map(|line| {
+                        let (header, value) = line.split_once(':')?;
+                        header.eq_ignore_ascii_case("Content-Length").then(|| value.trim().parse::<usize>().unwrap())
+                    }).unwrap();
+                    let mut actual = vec![0; len];
+                    reader.read_exact(&mut actual).unwrap();
+                    assert_eq!(actual, body.as_bytes());
                 }
+                let Some((status, body)) = exchange.response else { continue; };
                 let body = body.to_string();
-                write!(connection, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                write!(
+                    connection,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
             }
         });
-        let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder()
-            .proxy(None).http_status_as_error(false).timeout_global(Some(Duration::from_secs(3))).build());
-        let client = Client { agent, base, authorization: HeaderValue::from_static("Bearer synthetic") };
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .proxy(None)
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(3)))
+                .build(),
+        );
+        let client = Client {
+            agent,
+            base,
+            port: address.port(),
+            authorization: HeaderValue::from_static("Bearer synthetic"),
+        };
         (client, worker)
     }
 
@@ -323,35 +379,84 @@ mod tests {
         });
         let result_path = format!("/v1/results/demo-discussion-a?scope=session:{session}");
         let (client, worker) = api_for_tests(vec![
-            ("/v1/sessions".into(), "200 OK", json!({"schema_version":1,"sessions":[{"session_ref":session,"name":"BTC 回撤"}]})),
-            (format!("/v1/sessions/{session}/messages?limit=50"), "200 OK", json!({
-                "schema_version":1,"session_ref":session,"name":"BTC 回撤","messages":[message],"next_before":42
-            })),
-            (format!("/v1/sessions/{session}/messages?limit=50&before=42"), "200 OK", json!({
-                "schema_version":1,"session_ref":session,"name":"BTC 回撤","messages":[],"next_before":null
-            })),
-            (result_path.clone(), "404 Not Found", json!({"schema_version":1,"error":"NOT_FOUND"})),
-            (result_path, "200 OK", json!({"schema_version":1,"kind":"result","event_ref":event,
-                "state":"reply","text":"先核对成交量。","delivery":{"status":"available","attempts":0}})),
-            (format!("/v1/market/candles?instrument=BTC&interval=1h&limit=100&as_of_ms={cutoff}"), "200 OK", json!({
-                "kind":"candles","venue":"hyperliquid","network":"MAINNET","instrument":"BTC",
-                "instrument_type":"perpetual","basis":"perpetual_trade_ohlcv","interval":"1h",
-                "as_of_ms":cutoff,"observed_at_ms":cutoff + 3_600_000,"requested_count":100,"status":"missing"
-            })),
+            (
+                "/v1/sessions".into(),
+                "200 OK",
+                json!({"schema_version":1,"sessions":[{"session_ref":session,"name":"BTC 回撤"}]}),
+            ),
+            (
+                format!("/v1/sessions/{session}/messages?limit=50"),
+                "200 OK",
+                json!({
+                    "schema_version":1,"session_ref":session,"name":"BTC 回撤","messages":[message],"next_before":42
+                }),
+            ),
+            (
+                format!("/v1/sessions/{session}/messages?limit=50&before=42"),
+                "200 OK",
+                json!({
+                    "schema_version":1,"session_ref":session,"name":"BTC 回撤","messages":[],"next_before":null
+                }),
+            ),
+            (
+                result_path.clone(),
+                "404 Not Found",
+                json!({"schema_version":1,"error":"NOT_FOUND"}),
+            ),
+            (
+                result_path,
+                "200 OK",
+                json!({"schema_version":1,"kind":"result","event_ref":event,
+                "state":"reply","text":"先核对成交量。","delivery":{"status":"available","attempts":0}}),
+            ),
+            (
+                format!(
+                    "/v1/market/candles?instrument=BTC&interval=1h&limit=100&as_of_ms={cutoff}"
+                ),
+                "200 OK",
+                json!({
+                    "kind":"candles","venue":"hyperliquid","network":"MAINNET","instrument":"BTC",
+                    "instrument_type":"perpetual","basis":"perpetual_trade_ohlcv","interval":"1h",
+                    "as_of_ms":cutoff,"observed_at_ms":cutoff + 3_600_000,"requested_count":100,"status":"missing"
+                }),
+            ),
         ]);
         assert_eq!(client.list_sessions().unwrap()[0].session_ref, session);
         let page = client.get_session_messages(session, None).unwrap();
         let message = &page.messages[0];
         assert_eq!(message.result, MessageState::Received);
-        assert!(client.get_session_messages(session, page.next_before).unwrap().messages.is_empty());
-        assert!(client.get_result(session, &message.request_id).unwrap().is_none());
-        let result = client.get_result(session, &message.request_id).unwrap().unwrap();
+        assert!(
+            client
+                .get_session_messages(session, page.next_before)
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+        assert!(
+            client
+                .get_result(session, &message.request_id)
+                .unwrap()
+                .is_none()
+        );
+        let result = client
+            .get_result(session, &message.request_id)
+            .unwrap()
+            .unwrap();
         assert_eq!(result.event_ref, event);
-        assert_eq!(result.state, MessageState::Reply { text: "先核对成交量。".into() });
-        let discussion: Discussion = serde_json::from_value(message.discussion.clone().unwrap()).unwrap();
+        assert_eq!(
+            result.state,
+            MessageState::Reply {
+                text: "先核对成交量。".into()
+            }
+        );
+        let discussion: Discussion =
+            serde_json::from_value(message.discussion.clone().unwrap()).unwrap();
         assert_eq!(discussion.as_of_ms, cutoff);
         assert_eq!(discussion.annotations[0].stop_loss, 89000);
-        assert_eq!(client.get_discussion_candles(&discussion).unwrap_err(), "No closed BTC candles at this cutoff");
+        assert_eq!(
+            client.get_discussion_candles(&discussion).unwrap_err(),
+            "No closed BTC candles at this cutoff"
+        );
         worker.join().unwrap();
     }
 }

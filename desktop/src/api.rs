@@ -7,7 +7,9 @@ use ureq::http::{HeaderValue, Response, StatusCode, header};
 use uuid::Uuid;
 
 mod dialogue;
-pub use dialogue::{DialogueMessage, Discussion, HistoryError, MessageState, Receipt, SessionPage};
+pub use dialogue::{
+    DialogueMessage, Discussion, HistoryError, MessageState, Receipt, SendOutcome, SessionPage,
+};
 
 // A page can contain 50 inputs and their model replies.
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
@@ -19,6 +21,7 @@ const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
 pub struct Client {
     agent: ureq::Agent,
     base: String,
+    pub port: u16,
     authorization: HeaderValue,
 }
 
@@ -59,6 +62,7 @@ impl Client {
             Self {
                 agent,
                 base: format!("http://127.0.0.1:{port}"),
+                port,
                 authorization,
             },
             sessions,

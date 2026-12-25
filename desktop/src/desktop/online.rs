@@ -78,6 +78,7 @@ impl Desktop {
                             app.load_history(app.current, None, cx);
                         }
                         for index in 0..app.sessions.len() {
+                            app.check_pending_receipts(index, cx);
                             app.poll_results(index, cx);
                         }
                     })
@@ -91,6 +92,7 @@ impl Desktop {
     }
 
     pub(super) fn load_session(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.load_draft(index, cx);
         self.load_history(index, None, cx);
         self.load_market(index, cx);
         self.poll_results(index, cx);
@@ -113,7 +115,9 @@ impl Desktop {
                 s.market_loading = false;
                 match response {
                     Ok((bars, cutoff)) => {
-                        s.chart = Some(Self::create_chart(Chart::new(bars, cutoff), cx));
+                        let mut chart = Chart::new(bars, cutoff);
+                        s.restore_draft_marks(&mut chart);
+                        s.chart = Some(Self::create_chart(chart, Some(index), cx));
                         s.market_error = None;
                     }
                     Err(error) => s.market_error = Some(error),

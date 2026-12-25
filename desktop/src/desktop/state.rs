@@ -1,0 +1,289 @@
+use crate::api::Discussion;
+use serde::{Deserialize, Serialize};
+use std::{
+    env,
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{self, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use uuid::Uuid;
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub(super) struct Draft {
+    pub text: String,
+    pub discussion: Option<Discussion>,
+    revision: u64,
+}
+
+impl Draft {
+    pub fn replace(&mut self, text: String, discussion: Option<Discussion>) -> bool {
+        if self.text == text && self.discussion == discussion {
+            return false;
+        }
+        self.revision += 1;
+        self.text = text;
+        self.discussion = discussion;
+        true
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub(super) struct PendingSend {
+    pub request_id: Uuid,
+    pub body: String,
+    draft_revision: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct SubmittedMessage {
+    pub text: String,
+    pub discussion: Option<Discussion>,
+}
+
+impl PendingSend {
+    pub fn message(&self) -> SubmittedMessage {
+        serde_json::from_str(&self.body).expect("validated Session message")
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub(super) struct SessionState {
+    schema_version: u8,
+    pub draft: Draft,
+    pub pending: Vec<PendingSend>,
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            draft: Draft::default(),
+            pending: vec![],
+        }
+    }
+}
+
+impl SessionState {
+    pub fn has_pending_draft(&self) -> bool {
+        self.pending
+            .iter()
+            .any(|pending| pending.draft_revision == self.draft.revision)
+    }
+
+    pub fn queue_submission(&mut self, body: String) -> Option<PendingSend> {
+        if self.has_pending_draft() {
+            return None;
+        }
+        let pending = PendingSend {
+            request_id: Uuid::new_v4(),
+            body,
+            draft_revision: self.draft.revision,
+        };
+        self.pending.push(pending.clone());
+        Some(pending)
+    }
+
+    pub fn remove_pending(&mut self, request_id: Uuid) -> Option<PendingSend> {
+        let index = self
+            .pending
+            .iter()
+            .position(|pending| pending.request_id == request_id)?;
+        Some(self.pending.remove(index))
+    }
+
+    pub fn reconcile_receipt(
+        &mut self,
+        request_id: Uuid,
+        composing: bool,
+    ) -> Option<(PendingSend, bool)> {
+        let pending = self.remove_pending(request_id)?;
+        let clear_draft = self.draft.revision == pending.draft_revision && !composing;
+        if clear_draft {
+            self.draft.replace(String::new(), None);
+        }
+        Some((pending, clear_draft))
+    }
+}
+
+pub(super) fn state_root() -> io::Result<PathBuf> {
+    if let Some(root) = env::var_os("HRAFN_DESKTOP_STATE_DIR") {
+        if root.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "HRAFN_DESKTOP_STATE_DIR is empty",
+            ));
+        }
+        return Ok(root.into());
+    }
+    let home = env::home_dir().ok_or_else(|| io::Error::other("Home directory unavailable"))?;
+    Ok(home.join("Library/Application Support/Hrafn/Desktop"))
+}
+
+#[derive(Clone)]
+pub(super) struct StateStore {
+    path: PathBuf,
+    writer: Arc<Mutex<StateWriter>>,
+}
+
+struct StateWriter {
+    _file_lock: File,
+    saved_generation: u64,
+}
+
+impl StateStore {
+    pub fn open(root: &Path, port: u16, session: Uuid) -> io::Result<(Self, SessionState)> {
+        let directory = root.join(format!("127.0.0.1-{port}"));
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)?;
+        let path = directory.join(format!("{session}.json"));
+        let file_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path.with_extension("lock"))?;
+        file_lock.try_lock().map_err(io::Error::other)?;
+        let state = match fs::read(&path) {
+            Ok(contents) => serde_json::from_slice::<SessionState>(&contents)
+                .ok()
+                .filter(|state| {
+                    state.schema_version == 1
+                        && state.pending.iter().all(|pending| {
+                            serde_json::from_str::<SubmittedMessage>(&pending.body).is_ok()
+                        })
+                })
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "Unsupported Desktop state")
+                })?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => SessionState::default(),
+            Err(error) => return Err(error),
+        };
+        let writer = Arc::new(Mutex::new(StateWriter {
+            _file_lock: file_lock,
+            saved_generation: 0,
+        }));
+        Ok((Self { path, writer }, state))
+    }
+
+    pub fn save(&self, generation: u64, state: &SessionState) -> io::Result<()> {
+        let mut writer = self.writer.lock().expect("Desktop state writer");
+        // A receipt flush or a send can overtake the background draft write.
+        if writer.saved_generation >= generation {
+            return Ok(());
+        }
+        let temporary = self.path.with_extension("tmp");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        serde_json::to_writer(&mut file, state)?;
+        file.flush()?;
+        file.sync_all()?;
+        fs::rename(&temporary, &self.path)?;
+        File::open(self.path.parent().expect("state directory"))?.sync_all()?;
+        writer.saved_generation = generation;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::annotation::{Annotation, Direction, HOUR};
+    use std::os::unix::fs::PermissionsExt;
+
+    struct TestDirectory(PathBuf);
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn restart_restores_original_body_and_draft_only_for_its_backend_and_session() {
+        let root =
+            TestDirectory(env::temp_dir().join(format!("hrafn-desktop-state-{}", Uuid::new_v4())));
+        let session = Uuid::new_v4();
+        let (store, mut state) = StateStore::open(&root.0, 18000, session).unwrap();
+        let cutoff = 1_798_192_800_000;
+        let mark = Annotation {
+            direction: Direction::Long,
+            start_ms: cutoff - HOUR,
+            end_ms: cutoff,
+            entry: 90000,
+            take_profit: 93000,
+            stop_loss: 89000,
+        };
+        let discussion = Discussion::btc(cutoff, vec![mark]);
+        state
+            .draft
+            .replace("半句中文".into(), Some(discussion.clone()));
+        let body = serde_json::json!({"text":"半句中文", "discussion":discussion}).to_string();
+        let pending = state.queue_submission(body.clone()).unwrap();
+        assert!(state.queue_submission(body).is_none());
+        store.save(2, &state).unwrap();
+        store.save(1, &SessionState::default()).unwrap();
+        assert_eq!(
+            fs::metadata(&store.path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(store.path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert!(StateStore::open(&root.0, 18000, session).is_err());
+        drop(store);
+
+        let (restored_store, mut restored) = StateStore::open(&root.0, 18000, session).unwrap();
+        assert_eq!(restored, state);
+        assert_eq!(restored.pending[0].message().discussion, Some(discussion));
+        assert_eq!(
+            StateStore::open(&root.0, 18001, session).unwrap().1,
+            SessionState::default()
+        );
+        assert_eq!(
+            StateStore::open(&root.0, 18000, Uuid::new_v4()).unwrap().1,
+            SessionState::default()
+        );
+        assert!(
+            restored
+                .reconcile_receipt(pending.request_id, false)
+                .unwrap()
+                .1
+        );
+        restored_store.save(1, &restored).unwrap();
+        drop(restored_store);
+        let (_, restored_again) = StateStore::open(&root.0, 18000, session).unwrap();
+        assert!(restored_again.pending.is_empty());
+        assert!(restored_again.draft.text.is_empty());
+    }
+
+    #[test]
+    fn old_receipts_preserve_modified_or_composing_drafts_and_identical_new_questions() {
+        let mut state = SessionState::default();
+        let body = r#"{"text":"问题"}"#;
+        state.draft.replace("问题".into(), None);
+        let first = state.queue_submission(body.into()).unwrap();
+        state.draft.replace("继续输入".into(), None);
+        state.draft.replace("问题".into(), None);
+        let second = state.queue_submission(body.into()).unwrap();
+        assert_ne!(first.request_id, second.request_id);
+        assert!(!state.reconcile_receipt(first.request_id, false).unwrap().1);
+        assert_eq!(state.draft.text, "问题");
+        assert!(state.reconcile_receipt(first.request_id, false).is_none());
+        assert!(!state.reconcile_receipt(second.request_id, true).unwrap().1);
+        assert_eq!(state.draft.text, "问题");
+        assert!(state.pending.is_empty());
+    }
+}

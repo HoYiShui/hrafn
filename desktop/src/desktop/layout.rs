@@ -369,21 +369,23 @@ impl Desktop {
                         })
                     }),
             );
-            for direction in [Direction::Long, Direction::Short] {
-                let label = direction.label();
-                let e = entity.clone();
-                let active = c.tool == Some(direction);
-                tools = tools.child(
-                    button(label, active)
-                        .when(active, |b| b.bg(rgb(0xe2f1f6)).text_color(rgb(ACCENT)))
-                        .child(label)
-                        .on_click(move |_, _, cx| {
-                            e.update(cx, |c, cx| {
-                                c.tool = (!active).then_some(direction);
-                                cx.notify();
-                            })
-                        }),
-                );
+            if s.continuity.can_edit() {
+                for direction in [Direction::Long, Direction::Short] {
+                    let label = direction.label();
+                    let e = entity.clone();
+                    let active = c.tool == Some(direction);
+                    tools = tools.child(
+                        button(label, active)
+                            .when(active, |b| b.bg(rgb(0xe2f1f6)).text_color(rgb(ACCENT)))
+                            .child(label)
+                            .on_click(move |_, _, cx| {
+                                e.update(cx, |c, cx| {
+                                    c.tool = (!active).then_some(direction);
+                                    cx.notify();
+                                })
+                            }),
+                    );
+                }
             }
             tools = tools.child(chart_settings(entity, cx));
         }
@@ -633,62 +635,124 @@ impl Desktop {
             } else {
                 0xdddddd
             }));
-        let mut attached = false;
-        if let Some(chart) = &s.chart {
-            let d = &chart.read(cx).drawings;
-            if !d.attached.is_empty() {
-                attached = true;
-                let mut strip = row()
-                    .id(("attachments", self.current))
-                    .gap(px(8.))
-                    .overflow_x_scroll()
-                    .w_full();
-                for &i in &d.attached {
-                    let e = chart.clone();
-                    strip = strip.child(
-                        row()
-                            .gap(px(8.))
-                            .flex_shrink_0()
-                            .pl(px(12.))
-                            .rounded(px(8.))
-                            .bg(rgb(LIGHT))
-                            .whitespace_nowrap()
-                            .child(icon(include_bytes!("../../assets/chart.svg")))
-                            .child(summary(d.marks[i]))
-                            .child(
-                                button(("detach", i), false)
-                                    .bg(rgb(LIGHT))
-                                    .px(px(4.))
-                                    .child(icon(include_bytes!("../../assets/x.svg")))
-                                    .on_click(move |_, _, cx| {
-                                        e.update(cx, |c, cx| {
-                                            c.drawings.detach(i);
-                                            cx.notify();
-                                        })
-                                    }),
-                            ),
-                    );
-                }
-                composer = composer.child(strip);
+        let index = self.current;
+        let discussion = s.draft_discussion(cx);
+        if let Some(discussion) = &discussion {
+            let mut strip = row()
+                .id(("attachments", index))
+                .gap(px(8.))
+                .overflow_x_scroll()
+                .w_full();
+            for (i, &mark) in discussion.annotations.iter().enumerate() {
+                strip = strip.child(
+                    row()
+                        .gap(px(8.))
+                        .flex_shrink_0()
+                        .pl(px(12.))
+                        .rounded(px(8.))
+                        .bg(rgb(LIGHT))
+                        .whitespace_nowrap()
+                        .child(icon(include_bytes!("../../assets/chart.svg")))
+                        .child(summary(mark))
+                        .child(
+                            button(("detach", i), false)
+                                .bg(rgb(LIGHT))
+                                .px(px(4.))
+                                .child(icon(include_bytes!("../../assets/x.svg")))
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    app.detach_draft_mark(index, i, cx)
+                                })),
+                        ),
+                );
+            }
+            composer = composer.child(strip);
+            if s.remote.is_some()
+                && s.chart
+                    .as_ref()
+                    .is_none_or(|chart| chart.read(cx).as_of_ms != discussion.as_of_ms)
+            {
+                composer = composer.child(
+                    div()
+                        .text_color(rgb(MUTED))
+                        .child(cutoff_label(discussion.as_of_ms)),
+                );
             }
         }
+        let state = s.continuity.online();
+        if let Some(state) = state.filter(|state| !state.data.pending.is_empty()) {
+            let mut pending_list = div()
+                .id("pending-submissions")
+                .max_h(px(100.))
+                .overflow_y_scroll();
+            for pending in &state.data.pending {
+                let request = pending.request_id;
+                let sending = state.sending.contains(&request);
+                pending_list = pending_list.child(
+                    row()
+                        .gap(px(8.))
+                        .text_color(rgb(MUTED))
+                        .child(div().whitespace_nowrap().child(if sending {
+                            "发送中"
+                        } else {
+                            "收件待核实"
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(pending.message().text),
+                        )
+                        .when(!sending, |r| {
+                            r.child(
+                                button(request, false)
+                                    .child("重试原发送")
+                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                        window.prevent_default()
+                                    })
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        app.retry_submission(index, request, cx)
+                                    })),
+                            )
+                        }),
+                );
+            }
+            composer = composer.child(pending_list);
+        }
+        if let Continuity::Unavailable(error) = &s.continuity {
+            composer = composer.child(
+                row()
+                    .gap(px(8.))
+                    .text_color(rgb(MUTED))
+                    .child(div().flex_1().child(error.clone()))
+                    .child(
+                        button("reload-draft", false)
+                            .child("重试读取")
+                            .on_click(cx.listener(move |app, _, _, cx| app.load_draft(index, cx))),
+                    ),
+            );
+        }
         let ready = s.ready
-            && !s.sending
+            && s.continuity.can_edit()
+            && state.is_none_or(|state| !state.data.has_pending_draft())
             && !field.edits().1
-            && (attached || !field.text().trim().is_empty());
+            && (discussion.is_some() || !field.committed().trim().is_empty());
         let view = cx.entity().downgrade();
-        let button = SendButton::new("send", ready, move |_, cx| {
+        let send_button = SendButton::new("send", ready, move |_, cx| {
             let _ = view.update(cx, |app, cx| app.send(cx));
         });
-        let status = if s.sending {
-            "发送中"
-        } else if s.remote.is_none() {
+        let status = if s.remote.is_none() {
             "仅本地"
-        } else if attached {
+        } else if matches!(s.continuity, Continuity::Loading) {
+            "正在恢复草稿"
+        } else if discussion.is_some() {
             "仅讨论"
         } else {
             ""
         };
+        let error = state
+            .and_then(|state| state.saving_error.as_ref())
+            .or(s.error.as_ref());
         composer
             .child(
                 div()
@@ -703,9 +767,9 @@ impl Desktop {
                 row()
                     .gap(px(12.))
                     .text_color(rgb(MUTED))
-                    .child(div().flex_1().child(s.error.clone().unwrap_or_default()))
+                    .child(div().flex_1().child(error.cloned().unwrap_or_default()))
                     .child(status)
-                    .child(button),
+                    .child(send_button),
             )
     }
 }

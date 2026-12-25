@@ -1,0 +1,423 @@
+use super::{
+    state::{PendingSend, SessionState, StateStore, state_root},
+    *,
+};
+use crate::api::{Receipt, SendOutcome};
+use std::collections::HashSet;
+
+pub(super) enum Continuity {
+    Offline,
+    Unloaded,
+    Loading,
+    Unavailable(String),
+    Ready(Box<OnlineDraft>),
+}
+
+impl Continuity {
+    pub fn online(&self) -> Option<&OnlineDraft> {
+        match self {
+            Self::Ready(state) => Some(state),
+            _ => None,
+        }
+    }
+
+    fn online_mut(&mut self) -> Option<&mut OnlineDraft> {
+        match self {
+            Self::Ready(state) => Some(state),
+            _ => None,
+        }
+    }
+
+    pub fn can_edit(&self) -> bool {
+        matches!(self, Self::Offline | Self::Ready(_))
+    }
+}
+
+pub(super) struct OnlineDraft {
+    pub data: SessionState,
+    pub saving_error: Option<String>,
+    pub sending: HashSet<Uuid>,
+    store: StateStore,
+    generation: u64,
+    saving: bool,
+    checking_receipts: bool,
+    next_receipt: usize,
+}
+
+impl OnlineDraft {
+    fn new(store: StateStore, data: SessionState) -> Self {
+        Self {
+            data,
+            saving_error: None,
+            sending: HashSet::new(),
+            store,
+            generation: 0,
+            saving: false,
+            checking_receipts: false,
+            next_receipt: 0,
+        }
+    }
+}
+
+impl Session {
+    pub(super) fn draft_discussion(&self, cx: &App) -> Option<Discussion> {
+        let saved = self
+            .continuity
+            .online()
+            .and_then(|draft| draft.data.draft.discussion.as_ref());
+        let Some(chart) = &self.chart else {
+            return saved.cloned();
+        };
+        let chart = chart.read(cx);
+        let marks = chart.drawings.snapshot();
+        (!marks.is_empty())
+            .then(|| Discussion::btc(saved.map_or(chart.as_of_ms, |d| d.as_of_ms), marks))
+    }
+
+    fn capture_draft(&mut self, cx: &App) -> bool {
+        if self.continuity.online().is_none() {
+            return false;
+        }
+        let discussion = self.draft_discussion(cx);
+        let text = self.field.read(cx).committed().to_owned();
+        let state = self.continuity.online_mut().unwrap();
+        if !state.data.draft.replace(text, discussion) {
+            return false;
+        }
+        state.generation += 1;
+        true
+    }
+
+    pub(super) fn restore_draft_marks(&self, chart: &mut Chart) {
+        let Some(discussion) = self
+            .continuity
+            .online()
+            .and_then(|state| state.data.draft.discussion.as_ref())
+        else {
+            return;
+        };
+        for &mark in &discussion.annotations {
+            chart.drawings.add(mark);
+        }
+        chart.drawings.selected = None;
+    }
+}
+
+impl Desktop {
+    pub(super) fn load_draft(&mut self, index: usize, cx: &mut Context<Self>) {
+        let s = &mut self.sessions[index];
+        let Some((client, session)) = &s.remote else {
+            return;
+        };
+        if !matches!(
+            s.continuity,
+            Continuity::Unloaded | Continuity::Unavailable(_)
+        ) {
+            return;
+        }
+        s.continuity = Continuity::Loading;
+        let (port, session) = (client.port, *session);
+        let task = cx.background_spawn(async move {
+            state_root().and_then(|root| StateStore::open(&root, port, session))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |app, cx| {
+                let s = &mut app.sessions[index];
+                match result {
+                    Ok((store, state)) => {
+                        let text = state.draft.text.clone();
+                        s.continuity = Continuity::Ready(Box::new(OnlineDraft::new(store, state)));
+                        s.field.update(cx, |field, cx| {
+                            field.set_text(text, cx);
+                            field.set_disabled(false, cx);
+                        });
+                        if let Some(chart) = &s.chart {
+                            chart.update(cx, |chart, cx| {
+                                s.restore_draft_marks(chart);
+                                cx.notify();
+                            });
+                        }
+                        app.check_pending_receipts(index, cx);
+                    }
+                    Err(error) => {
+                        s.continuity =
+                            Continuity::Unavailable(format!("无法读取本地草稿 · {error}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn sync_draft(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.sessions[index].capture_draft(cx) {
+            self.save_draft(index, cx);
+        }
+    }
+
+    pub(super) fn detach_draft_mark(
+        &mut self,
+        index: usize,
+        attachment: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let s = &mut self.sessions[index];
+        if let Some(chart) = &s.chart {
+            chart.update(cx, |chart, cx| {
+                if let Some(&mark) = chart.drawings.attached.get(attachment) {
+                    chart.drawings.detach(mark);
+                    cx.notify();
+                }
+            });
+        } else if let Some(state) = s.continuity.online_mut()
+            && let Some(mut discussion) = state.data.draft.discussion.clone()
+            && attachment < discussion.annotations.len()
+        {
+            discussion.annotations.remove(attachment);
+            let discussion = (!discussion.annotations.is_empty()).then_some(discussion);
+            state
+                .data
+                .draft
+                .replace(state.data.draft.text.clone(), discussion);
+            state.generation += 1;
+            self.save_draft(index, cx);
+            cx.notify();
+        }
+    }
+
+    fn save_draft(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(state) = self.sessions[index].continuity.online_mut() else {
+            return;
+        };
+        if state.saving || state.generation == 0 {
+            return;
+        }
+        state.saving = true;
+        let store = state.store.clone();
+        let data = state.data.clone();
+        let generation = state.generation;
+        let task = cx.background_spawn(async move { store.save(generation, &data) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |app, cx| {
+                let state = app.sessions[index]
+                    .continuity
+                    .online_mut()
+                    .expect("loaded draft");
+                state.saving = false;
+                state.saving_error = result.err().map(|e| format!("本地草稿保存失败 · {e}"));
+                if state.generation != generation {
+                    app.save_draft(index, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn flush_drafts(&mut self, cx: &App) {
+        for session in &mut self.sessions {
+            session.capture_draft(cx);
+            if let Some(state) = session.continuity.online() {
+                let _ = state.store.save(state.generation, &state.data);
+            }
+        }
+    }
+
+    pub(super) fn queue_submission(&mut self, index: usize, body: String, cx: &mut Context<Self>) {
+        self.sync_draft(index, cx);
+        let s = &mut self.sessions[index];
+        let Some(state) = s.continuity.online_mut() else {
+            return;
+        };
+        let Some(pending) = state.data.queue_submission(body) else {
+            return;
+        };
+        state.generation += 1;
+        s.error = None;
+        s.conversation.scroll.set_follow_mode(FollowMode::Tail);
+        self.workspace.select_pane(Pane::Chat);
+        self.submit_pending(index, pending, Submission::New, cx);
+    }
+
+    pub(super) fn retry_submission(&mut self, index: usize, request: Uuid, cx: &mut Context<Self>) {
+        if let Some(pending) = self.sessions[index]
+            .continuity
+            .online()
+            .and_then(|state| state.data.pending.iter().find(|p| p.request_id == request))
+            .cloned()
+        {
+            self.submit_pending(index, pending, Submission::Retry, cx);
+        }
+    }
+
+    fn submit_pending(
+        &mut self,
+        index: usize,
+        pending: PendingSend,
+        submission: Submission,
+        cx: &mut Context<Self>,
+    ) {
+        let s = &mut self.sessions[index];
+        let Some((client, session)) = s.remote.clone() else {
+            return;
+        };
+        let Some(state) = s.continuity.online_mut() else {
+            return;
+        };
+        let request = pending.request_id;
+        if !state.sending.insert(request) {
+            return;
+        }
+        let store = state.store.clone();
+        let data = state.data.clone();
+        let generation = state.generation;
+        let task = cx.background_spawn(async move {
+            store.save(generation, &data)?;
+            Ok::<_, std::io::Error>(match submission {
+                Submission::New => client.send(session, request, &pending.body),
+                Submission::Retry => client.retry_submission(session, request, &pending.body),
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let response = task.await;
+            let _ = this.update(cx, |app, cx| {
+                let s = &mut app.sessions[index];
+                let state = s.continuity.online_mut().expect("loaded draft");
+                state.sending.remove(&request);
+                match response {
+                    Ok(SendOutcome::Accepted(receipt)) => {
+                        app.record_receipt(index, request, receipt, cx)
+                    }
+                    Ok(SendOutcome::Rejected(error)) if matches!(submission, Submission::New) => {
+                        state.data.remove_pending(request);
+                        state.generation += 1;
+                        s.error = Some(error);
+                        app.save_draft(index, cx);
+                    }
+                    Ok(SendOutcome::Rejected(error) | SendOutcome::Unconfirmed(error)) => {
+                        if state
+                            .data
+                            .pending
+                            .iter()
+                            .any(|pending| pending.request_id == request)
+                        {
+                            s.error = Some(error);
+                        }
+                    }
+                    Err(error) => {
+                        state.saving_error = Some(format!("待发送请求保存失败 · {error}"))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn check_pending_receipts(&mut self, index: usize, cx: &mut Context<Self>) {
+        let s = &mut self.sessions[index];
+        let Some((client, session)) = s.remote.clone() else {
+            return;
+        };
+        let Some(state) = s.continuity.online_mut() else {
+            return;
+        };
+        if state.checking_receipts || state.data.pending.is_empty() {
+            return;
+        }
+        let len = state.data.pending.len();
+        let start = state.next_receipt % len;
+        let requests = state
+            .data
+            .pending
+            .iter()
+            .cycle()
+            .skip(start)
+            .take(len)
+            .enumerate()
+            .filter(|(_, pending)| !state.sending.contains(&pending.request_id))
+            .take(8)
+            .map(|(offset, pending)| {
+                state.next_receipt = (start + offset + 1) % len;
+                pending.request_id
+            })
+            .collect::<Vec<_>>();
+        if requests.is_empty() {
+            return;
+        }
+        state.checking_receipts = true;
+        let task = cx.background_spawn(async move {
+            let mut receipts = Vec::new();
+            for request in requests {
+                match client.get_receipt(session, request) {
+                    Ok(Some(receipt)) => receipts.push((request, receipt)),
+                    Ok(None) => (),
+                    Err(_) => break,
+                }
+            }
+            receipts
+        });
+        cx.spawn(async move |this, cx| {
+            let receipts = task.await;
+            let _ = this.update(cx, |app, cx| {
+                let state = app.sessions[index]
+                    .continuity
+                    .online_mut()
+                    .expect("loaded draft");
+                state.checking_receipts = false;
+                for (request, receipt) in receipts {
+                    app.record_receipt(index, request, receipt, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn record_receipt(
+        &mut self,
+        index: usize,
+        request: Uuid,
+        receipt: Receipt,
+        cx: &mut Context<Self>,
+    ) {
+        let s = &mut self.sessions[index];
+        s.capture_draft(cx);
+        let composing = s.field.read(cx).edits().1;
+        let state = s.continuity.online_mut().expect("loaded draft");
+        let Some((pending, clear_draft)) = state.data.reconcile_receipt(request, composing) else {
+            return;
+        };
+        state.generation += 1;
+        if clear_draft {
+            s.field.update(cx, |f, cx| f.set_text("", cx));
+            if let Some(chart) = &s.chart {
+                chart.update(cx, |chart, cx| {
+                    chart.drawings.attached.clear();
+                    cx.notify();
+                });
+            }
+        }
+        let message = pending.message();
+        s.error = None;
+        s.conversation.merge(Message::from_receipt(
+            request,
+            receipt,
+            message.text,
+            message.discussion,
+        ));
+        self.save_draft(index, cx);
+        self.poll_results(index, cx);
+        cx.notify();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Submission {
+    New,
+    Retry,
+}
