@@ -5,6 +5,103 @@ macro_rules! window_plot_probe {
 }
 
 macro_rules! window_replay_fixture {
+    ($desktop:ident) => {
+        impl $desktop {
+            pub(crate) fn seed_snapshot_for_replay(&mut self, cx: &mut Context<Self>) {
+                let session = &mut self.sessions[0];
+                assert!(
+                    session.conversation.messages.is_empty(),
+                    "start the fixture with an empty conversation"
+                );
+                session.conversation.insert_local(Message::local("回顾当时的入场计划。".into(),Some(Discussion::btc(1_735_689_600_000,vec![crate::window_replay::MARK]))));
+                cx.notify();
+            }
+
+            pub(crate) fn seed_history_for_replay(&mut self, cx: &mut Context<Self>) {
+                let session = &mut self.sessions[0];
+                assert!(session.conversation.messages.is_empty());
+                for i in 1..=20 {
+                    let text = if i == 12 {
+                        format!(
+                            "第 {i} 条复盘。\n{}\n{}",
+                            "价格回到区间以后，继续核对入场依据。".repeat(12),
+                            "LongUnbrokenText".repeat(24)
+                        )
+                    } else {
+                        format!("第 {i} 条复盘。记录区间与风险。")
+                    };
+                    let marks = if [8, 13, 17].contains(&i) {
+                        vec![crate::window_replay::MARK]
+                    } else {
+                        vec![]
+                    };
+                    session.conversation.insert_local(Message::local(text, (!marks.is_empty()).then(||Discussion::btc(1_735_689_600_000,marks))));
+                }
+                cx.notify();
+            }
+
+            pub(crate) fn assert_replay_state(&self, command: &str, window: &Window, cx: &App) {
+                let (kind, arguments) = command.split_once(',').unwrap();
+                let (session, arguments) = arguments.split_once(',').unwrap();
+                let session: usize = session.parse().unwrap();
+                assert_eq!(self.current, session, "active session for {command}");
+                let session = &self.sessions[session];
+                let chart = session.chart.as_ref().unwrap().read(cx);
+                match kind {
+                    "counts" => {
+                        let expected: Vec<usize> =
+                            arguments.split(',').map(|n| n.parse().unwrap()).collect();
+                        let actual = [
+                            chart.drawings.marks.len(),
+                            chart.drawings.attached.len(),
+                            session.conversation.messages.len(),
+                            session.conversation.messages.last().map_or(0, |m| m.discussion.as_ref().map_or(0,|d|d.annotations.len())),
+                        ];
+                        assert_eq!(
+                            actual.as_slice(),
+                            expected,
+                            "drawings, attachments, messages, last sent attachments"
+                        );
+                    }
+                    "draft" => {
+                        let (marked, text) = arguments.split_once(',').unwrap();
+                        let field = session.field.read(cx);
+                        assert_eq!(
+                            field.edits().1,
+                            marked == "marked",
+                            "composition for {command}"
+                        );
+                        assert_eq!(field.text(), text);
+                        assert!(
+                            field.focus().is_focused(window),
+                            "composer lost focus for {command}"
+                        );
+                    }
+                    "snapshot" => {
+                        let expected = match arguments {
+                            "current" => None,
+                            "last" => Some(session.conversation.messages.last().unwrap().discussion.as_ref().unwrap().annotations[0]),
+                            "fixture" => Some(crate::window_replay::MARK),
+                            _ => panic!("expected current, last, or fixture"),
+                        };
+                        assert_eq!(session.history_chart.as_ref().map(|h| h.mark), expected, "displayed snapshot for {command}");
+                        if arguments == "last" {
+                            assert_ne!(
+                                chart.drawings.marks[0],
+                                expected.unwrap(),
+                                "live annotation must be edited before opening history"
+                            );
+                        }
+                    }
+                    "scroll" => {
+                        crate::window_replay::assert_chat_anchor(&session.conversation.scroll, arguments)
+                    }
+                    _ => panic!("unknown assertion {kind}"),
+                }
+                println!("PASS {command}");
+            }
+        }
+    };
     ($desktop:ident, $message:ident, $status:ident) => {
         impl $desktop {
             pub(crate) fn seed_snapshot_for_replay(&mut self, cx: &mut Context<Self>) {
@@ -257,7 +354,8 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
 
 fn main() {
     assert!(
-        std::env::var_os("HRAFN_DESKTOP_SESSIONS").is_none(),
+        std::env::var_os("HRAFN_DESKTOP_SESSIONS").is_none()
+            && std::env::var_os("API_AUTH_TOKEN").is_none(),
         "window example is offline only"
     );
     let mut args = std::env::args().skip(1);

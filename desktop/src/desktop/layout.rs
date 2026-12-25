@@ -2,7 +2,7 @@ use super::{
     workspace::{DIVIDER, SIDEBAR},
     *,
 };
-use crate::annotation::Direction;
+use crate::{annotation::Direction, api::MessageState};
 use ely_chat::SendButton;
 use ely_core::{
     buttons::{Button, ButtonVariant},
@@ -53,6 +53,20 @@ fn summary(m: Annotation) -> String {
         m.stop_loss
     )
 }
+fn cutoff_label(as_of_ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(as_of_ms).map_or_else(
+        |_| format!("行情截止 {as_of_ms} ms"),
+        |cutoff| format!("行情截止 {} UTC", cutoff.strftime("%Y-%m-%d %H:%M:%S")),
+    )
+}
+
+fn restore_button(cx: &Context<Desktop>) -> Stateful<Div> {
+    button("restore", true)
+        .child("返回当前图表")
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .on_click(cx.listener(|app, _, _, cx| app.restore_chart(cx)))
+}
+
 fn title(text: String) -> Div {
     div()
         .text_size(px(18.))
@@ -164,13 +178,40 @@ impl Desktop {
             .overflow_y_scroll()
             .flex_1()
             .px(px(12.));
-        for (i, s) in self.sessions.iter().enumerate() {
-            if i == 0 || self.sessions[i - 1].remote.is_some() != s.remote.is_some() {
+        let sessions = self.sessions.iter().enumerate();
+        let online = sessions.clone().filter(|(_, s)| s.remote.is_some());
+        let offline = sessions.filter(|(_, s)| s.remote.is_none());
+        if self.discovery.is_some() {
+            if self.discovery_loading {
+                list = list.child(div().mx(px(12.)).my(px(12.)).child("正在读取 Sessions"));
+            } else if let Some(error) = &self.discovery_error {
+                list = list.child(div().mx(px(12.)).child(error.clone())).child(
+                    button("retry-discovery", false)
+                        .child("重新发现 Sessions")
+                        .on_click(
+                            cx.listener(|app, _, window, cx| app.discover_sessions(window, cx)),
+                        ),
+                );
+            } else if online.clone().next().is_none() {
+                list = list.child(
+                    button("refresh-discovery", false)
+                        .child("暂无在线 Session · 刷新")
+                        .on_click(
+                            cx.listener(|app, _, window, cx| app.discover_sessions(window, cx)),
+                        ),
+                );
+            }
+        }
+        let mut group = None;
+        for (i, s) in online.chain(offline) {
+            let is_online = s.remote.is_some();
+            if group != Some(is_online) {
+                group = Some(is_online);
                 list = list.child(div().mx(px(12.)).my(px(12.)).text_color(rgb(MUTED)).child(
-                    if s.remote.is_none() {
-                        "离线示例"
-                    } else {
+                    if is_online {
                         "Sessions"
+                    } else {
+                        "离线示例"
                     },
                 ));
             }
@@ -251,30 +292,43 @@ impl Desktop {
     }
     fn chart(&self, width: Pixels, cx: &Context<Self>) -> AnyElement {
         let s = &self.sessions[self.current];
-        let Some(entity) = &s.chart else {
-            return row()
+        let Some(entity) = s.visible_chart() else {
+            let mut panel = row()
                 .flex_1()
                 .min_w_0()
                 .flex_col()
                 .justify_center()
                 .gap(px(16.))
                 .text_center()
-                .text_color(rgb(MUTED))
-                .child(if s.loading {
-                    "正在读取行情".into()
-                } else {
-                    s.market_error
-                        .clone()
-                        .unwrap_or_else(|| "无法读取 Session".into())
-                })
-                .when(!s.loading, |r| {
-                    r.child(
-                        button("retry", true)
-                            .child("重试")
-                            .on_click(cx.listener(|app, _, _, cx| app.load(app.current, cx))),
+                .text_color(rgb(MUTED));
+            if let Some(snapshot) = &s.history_chart {
+                panel = panel
+                    .child("历史快照")
+                    .child(cutoff_label(snapshot.as_of_ms))
+                    .child(summary(snapshot.mark))
+                    .child(
+                        snapshot
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "正在读取历史行情".into()),
                     )
-                })
-                .into_any_element();
+                    .child(restore_button(cx));
+            } else {
+                panel = panel
+                    .child(if s.market_loading {
+                        "正在读取行情".into()
+                    } else {
+                        s.market_error
+                            .clone()
+                            .unwrap_or_else(|| "行情暂不可用".into())
+                    })
+                    .when(!s.market_loading, |r| {
+                        r.child(button("retry-market", true).child("重试").on_click(
+                            cx.listener(|app, _, _, cx| app.load_market(app.current, cx)),
+                        ))
+                    });
+            }
+            return panel.into_any_element();
         };
         let c = entity.read(cx);
         let last = c.bars.last().unwrap();
@@ -294,19 +348,15 @@ impl Desktop {
             .child(div().font_weight(FontWeight::SEMIBOLD).child("BTC · 1h"))
             .child(div().text_color(rgb(MUTED)).child(source));
         let mut tools = row().gap(px(8.)).min_w_0();
-        if c.history.is_some() {
-            let e = entity.clone();
-            tools = tools.child(div().child("历史快照")).child(
-                button("restore", true)
-                    .child("返回当前图表")
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .on_click(move |_, _, cx| {
-                        e.update(cx, |c, cx| {
-                            c.restore();
-                            cx.notify();
-                        })
-                    }),
-            );
+        if let Some(snapshot) = &s.history_chart {
+            tools = tools
+                .child(div().child("历史快照"))
+                .child(restore_button(cx));
+            if snapshot.mark.start_ms < c.bars[0].time.as_millisecond()
+                || snapshot.mark.end_ms > close_ms
+            {
+                tools = tools.child(div().text_color(rgb(MUTED)).child("标注超出可用 K 线范围"));
+            }
         } else {
             let e = entity.clone();
             tools = tools.child(
@@ -373,7 +423,10 @@ impl Desktop {
                             format!("SL {}", mark.stop_loss),
                         ]
                         .map(|price| div().whitespace_nowrap().child(price)),
-                    ),
+                    )
+                    .when(s.history_chart.is_some(), |d| {
+                        d.child(div().text_color(rgb(MUTED)).child(cutoff_label(c.as_of_ms)))
+                    }),
             );
             if let Some(i) = d.selected.filter(|_| c.history.is_none()) {
                 if !d.attached.contains(&i) {
@@ -423,127 +476,145 @@ impl Desktop {
     }
     fn chat(&self, cx: &Context<Self>) -> AnyElement {
         let s = &self.sessions[self.current];
-        if s.messages.is_empty() {
-            return row()
-                .flex_1()
-                .min_h_0()
-                .justify_center()
-                .text_color(rgb(MUTED))
-                .child("暂无消息")
+        let mut chat = div().flex().flex_col().flex_1().min_h_0().min_w_0();
+        if let Some(error) = &s.history_error {
+            chat = chat.child(
+                row()
+                    .gap(px(8.))
+                    .text_color(rgb(MUTED))
+                    .child(div().flex_1().child(format!("对话暂不可用 · {error}")))
+                    .child(button("retry-history", false).child("重试").on_click(
+                        cx.listener(|app, _, _, cx| app.load_history(app.current, None, cx)),
+                    )),
+            );
+        }
+        if let Some(before) = s.conversation.next_before {
+            chat = chat.child(
+                row().justify_center().flex_shrink_0().child(
+                    button("older-messages", false)
+                        .child(if s.history_loading {
+                            "正在读取"
+                        } else {
+                            "加载更早消息"
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.load_history(app.current, Some(before), cx)
+                        })),
+                ),
+            );
+        }
+        if s.conversation.messages.is_empty() {
+            return chat
+                .child(
+                    row()
+                        .flex_1()
+                        .min_h_0()
+                        .justify_center()
+                        .text_color(rgb(MUTED))
+                        .child(if s.ready {
+                            "暂无消息"
+                        } else if s.history_loading {
+                            "正在读取会话"
+                        } else {
+                            "暂无可读消息"
+                        }),
+                )
                 .into_any_element();
         }
         let desktop = cx.entity();
         let session = self.current;
-        list(s.scroll.clone(), move |row, _, cx| {
-            desktop
-                .read(cx)
-                .message(session, row, &desktop)
-                .into_any_element()
-        })
-        .flex_1()
-        .min_h_0()
-        .min_w_0()
-        .px(px(4.))
+        chat.child(
+            list(s.conversation.scroll.clone(), move |row, _, cx| {
+                desktop
+                    .read(cx)
+                    .message(session, row, &desktop)
+                    .into_any_element()
+            })
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .px(px(4.)),
+        )
         .into_any_element()
     }
-    fn message(&self, index: usize, row: usize, desktop: &Entity<Self>) -> Div {
-        let n = row / ROWS_PER_MESSAGE;
-        let m = &self.sessions[index].messages[n];
-        let mut message = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .items_start()
-            .text_size(px(16.))
-            .line_height(px(24.));
-        match row % ROWS_PER_MESSAGE {
-            0 => message
-                .pb(px(8.))
+    fn message(&self, index: usize, n: usize, desktop: &Entity<Self>) -> Div {
+        let m = &self.sessions[index].conversation.messages[n];
+        let mut message =
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .items_start()
+                .pb(px(32.))
+                .text_size(px(16.))
+                .line_height(px(24.))
                 .child(div().text_size(px(14.)).text_color(rgb(MUTED)).child(
-                    if matches!(m.status, Status::Local) {
+                    if m.identity.is_none() {
                         "你 · 仅本地"
                     } else {
                         "你"
                     },
                 ))
-                .child(div().w_full().min_w_0().child(m.text.clone())),
-            ATTACHMENT_ROW => self.message_attachments(n, m, message, desktop),
-            _ => {
-                message = message.pb(px(32.));
-                Self::message_result(index, n, m, message, desktop)
-            }
-        }
-    }
-
-    fn message_attachments(
-        &self,
-        n: usize,
-        m: &Message,
-        mut message: Div,
-        desktop: &Entity<Self>,
-    ) -> Div {
-        for (k, &mark) in m.marks.iter().enumerate() {
-            let desktop = desktop.clone();
-            message = message.child(
-                button(("snapshot", n * 8 + k), false)
-                    .justify_start()
-                    .max_w_full()
-                    .bg(rgb(LIGHT))
-                    .h(px(36.))
-                    .text_color(rgb(INK))
-                    .child(icon(include_bytes!("../../assets/chart.svg")).flex_shrink_0())
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .child(format!("BTC  1h    {}", summary(mark))),
-                    )
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .on_click(move |_, window, cx| {
-                        desktop.update(cx, |app, cx| app.open_snapshot(n, k, window, cx));
-                    }),
-            );
-        }
-        message
-    }
-
-    fn message_result(
-        index: usize,
-        n: usize,
-        m: &Message,
-        message: Div,
-        desktop: &Entity<Self>,
-    ) -> Div {
-        match &m.status {
-            Status::Waiting => {
-                message.child(div().mt(px(8.)).text_color(rgb(MUTED)).child("等待回复"))
-            }
-            Status::Error(request, error) => {
-                let request = *request;
-                let desktop = desktop.clone();
-                message
-                    .child(div().w_full().text_color(rgb(MUTED)).child(error.clone()))
-                    .child(
-                        button(("query-reply", n), false)
-                            .text_color(rgb(ACCENT))
-                            .child("重新查询回复")
-                            .on_click(move |_, _, cx| {
-                                desktop.update(cx, |app, cx| app.poll_reply(index, n, request, cx));
-                            }),
-                    )
-            }
-            Status::Reply(text) => message
                 .child(
                     div()
-                        .mt(px(16.))
-                        .text_color(rgb(MUTED))
-                        .text_size(px(14.))
-                        .child("Hrafn"),
-                )
-                .child(div().w_full().min_w_0().child(text.clone())),
-            Status::Local => message,
+                        .w_full()
+                        .min_w_0()
+                        .child(m.text.clone().unwrap_or_else(|| "原问题暂不可恢复".into())),
+                );
+        if let Some(discussion) = &m.discussion {
+            let context = format!("{}  {}", discussion.instrument, discussion.interval);
+            for (k, &mark) in discussion.annotations.iter().enumerate() {
+                let desktop = desktop.clone();
+                let discussion = discussion.clone();
+                message = message.child(
+                    button(("snapshot", n * 8 + k), false)
+                        .justify_start()
+                        .max_w_full()
+                        .bg(rgb(LIGHT))
+                        .h(px(36.))
+                        .text_color(rgb(INK))
+                        .child(icon(include_bytes!("../../assets/chart.svg")).flex_shrink_0())
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(format!("{context}    {}", summary(mark))),
+                        )
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                        .on_click(move |_, window, cx| {
+                            desktop.update(cx, |app, cx| {
+                                app.open_snapshot(index, n, discussion.clone(), mark, window, cx)
+                            });
+                        }),
+                );
+            }
+        } else if m.attachment_unavailable {
+            message = message.child(div().text_color(rgb(MUTED)).child("原标注数据不完整"));
         }
+        if m.identity.is_none() {
+            return message;
+        }
+        let status = match &m.state {
+            MessageState::Received => "已收件 · 等待处理".into(),
+            MessageState::Pending => "处理中".into(),
+            MessageState::Unavailable => "当前无法读取回复".into(),
+            MessageState::Failed { notice } => notice.clone().unwrap_or_else(|| "处理失败".into()),
+            MessageState::NoReply => "已处理 · 无正文回复".into(),
+            MessageState::Reply { text } => {
+                return message
+                    .child(
+                        div()
+                            .mt(px(16.))
+                            .text_color(rgb(MUTED))
+                            .text_size(px(14.))
+                            .child("Hrafn"),
+                    )
+                    .child(div().w_full().min_w_0().child(text.clone()));
+            }
+        };
+        message.child(div().w_full().text_color(rgb(MUTED)).child(status))
     }
     fn composer(&self, window: &Window, cx: &Context<Self>) -> Div {
         let s = &self.sessions[self.current];

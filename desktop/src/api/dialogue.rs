@@ -1,0 +1,357 @@
+use super::*;
+use crate::annotation::Annotation;
+use serde::Serialize;
+
+const PAGE_SIZE: usize = 50;
+const MAX_MESSAGE_BYTES: usize = 32 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Discussion {
+    pub venue: String,
+    pub network: String,
+    pub instrument: String,
+    pub instrument_type: String,
+    pub interval: String,
+    pub as_of_ms: i64,
+    pub annotations: Vec<Annotation>,
+}
+
+impl Discussion {
+    pub fn btc(as_of_ms: i64, annotations: Vec<Annotation>) -> Self {
+        Self {
+            venue: "hyperliquid".into(),
+            network: "MAINNET".into(),
+            instrument: "BTC".into(),
+            instrument_type: "perpetual".into(),
+            interval: "1h".into(),
+            as_of_ms,
+            annotations,
+        }
+    }
+
+    pub fn is_supported(&self) -> bool {
+        self.venue == "hyperliquid"
+            && self.network == "MAINNET"
+            && self.instrument == "BTC"
+            && self.instrument_type == "perpetual"
+            && self.interval == "1h"
+            && self.as_of_ms > 0
+            && is_timestamp_ms(self.as_of_ms)
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SessionListing {
+    pub session_ref: Uuid,
+    pub name: String,
+}
+
+#[derive(Deserialize)]
+struct SessionList {
+    schema_version: u64,
+    sessions: Vec<SessionListing>,
+}
+
+#[derive(Debug)]
+pub struct HistoryError {
+    pub message: String,
+    pub inaccessible: bool,
+}
+
+impl From<String> for HistoryError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            inaccessible: false,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SessionPage {
+    schema_version: u64,
+    session_ref: Uuid,
+    pub name: String,
+    pub messages: Vec<DialogueMessage>,
+    pub next_before: Option<i64>,
+}
+
+#[derive(Deserialize)]
+pub struct DialogueMessage {
+    session_ref: Uuid,
+    pub event_ref: Uuid,
+    pub seq: i64,
+    pub request_id: String,
+    pub text: Option<String>,
+    pub discussion: Option<serde_json::Value>,
+    pub result: MessageState,
+}
+
+#[derive(Deserialize)]
+pub struct Receipt {
+    schema_version: u64,
+    kind: String,
+    pub event_ref: Uuid,
+    scope_ref: String,
+    pub seq: i64,
+}
+
+#[derive(Deserialize)]
+pub struct MessageResult {
+    schema_version: u64,
+    kind: String,
+    pub event_ref: Uuid,
+    #[serde(flatten)]
+    pub state: MessageState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum MessageState {
+    Received,
+    Pending,
+    Reply { text: String },
+    Failed { notice: Option<String> },
+    NoReply,
+    Unavailable,
+}
+
+impl MessageState {
+    pub fn is_pending(&self) -> bool {
+        matches!(self, Self::Received | Self::Pending)
+    }
+}
+
+impl Client {
+    pub fn list_sessions(&self) -> Result<Vec<SessionListing>, String> {
+        let list: SessionList = read_json(self.get("/v1/sessions")?, StatusCode::OK)?;
+        if list.schema_version != 1 {
+            return Err("Invalid Hrafn Session list".into());
+        }
+        Ok(list.sessions)
+    }
+
+    pub fn get_session_messages(
+        &self,
+        session: Uuid,
+        before: Option<i64>,
+    ) -> Result<SessionPage, HistoryError> {
+        let mut path = format!("/v1/sessions/{session}/messages?limit={PAGE_SIZE}");
+        if let Some(before) = before {
+            path.push_str(&format!("&before={before}"));
+        }
+        let response = self.get(&path)?;
+        if matches!(
+            response.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ) {
+            return Err(HistoryError {
+                message: status_error(response.status()),
+                inaccessible: true,
+            });
+        }
+        let page: SessionPage = read_json(response, StatusCode::OK)?;
+        if page.schema_version != 1
+            || page.session_ref != session
+            || page.messages.len() > PAGE_SIZE
+            || page.messages.iter().any(|m| {
+                m.session_ref != session
+                    || !is_seq(m.seq)
+                    || before.is_some_and(|before| m.seq >= before)
+                    || !is_request_id(&m.request_id)
+            })
+            || page
+                .messages
+                .windows(2)
+                .any(|pair| pair[0].seq >= pair[1].seq)
+            || page
+                .next_before
+                .is_some_and(|cursor| page.messages.first().map(|m| m.seq) != Some(cursor))
+        {
+            return Err(String::from("Invalid Hrafn dialogue page").into());
+        }
+        Ok(page)
+    }
+
+    pub fn get_discussion_candles(
+        &self,
+        discussion: &Discussion,
+    ) -> Result<(Vec<Candle>, i64), String> {
+        if !discussion.is_supported() {
+            return Err("无法读取该市场或周期的历史行情".into());
+        }
+        self.candles(Some(discussion.as_of_ms))
+    }
+
+    /// Every new message has its own key. Reusing the key requires the same body.
+    pub fn send(&self, session: Uuid, request: Uuid, body: &str) -> Result<Receipt, String> {
+        if body.len() > MAX_MESSAGE_BYTES {
+            return Err("Session message exceeds the request limit".into());
+        }
+        let response = self
+            .agent
+            .post(format!("{}/v1/messages?scope=session:{session}", self.base))
+            .header(header::AUTHORIZATION, self.authorization.clone())
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("Idempotency-Key", request.to_string())
+            .send(body.as_bytes());
+        let initial_error = match response {
+            Ok(response) if response.status() == StatusCode::CREATED => {
+                match read_receipt(response, StatusCode::CREATED) {
+                    Ok(receipt) => return Ok(receipt),
+                    Err(error) => error,
+                }
+            }
+            Ok(response) => {
+                let status = response.status();
+                let error = status_error(status);
+                if !status.is_server_error() && status != StatusCode::REQUEST_TIMEOUT {
+                    return Err(error);
+                }
+                error
+            }
+            Err(error) => request_error(error),
+        };
+        match self.get_receipt(session, request) {
+            Ok(Some(receipt)) => Ok(receipt),
+            Ok(None) => Err(format!("尚未查到收件回执 · {initial_error}")),
+            Err(error) => Err(format!("收件待核实 · {initial_error} · {error}")),
+        }
+    }
+
+    pub fn get_receipt(&self, session: Uuid, request: Uuid) -> Result<Option<Receipt>, String> {
+        let response = self.get(&format!("/v1/receipts/{request}?scope=session:{session}"))?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        read_receipt(response, StatusCode::OK).map(Some)
+    }
+
+    pub fn get_result(
+        &self,
+        session: Uuid,
+        request: &str,
+    ) -> Result<Option<MessageResult>, String> {
+        if !is_request_id(request) {
+            return Err("Invalid Hrafn request ID".into());
+        }
+        let response = self.get(&format!("/v1/results/{request}?scope=session:{session}"))?;
+        // For a receipt that has not entered a Run, this endpoint still returns 404.
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let result: MessageResult = read_json(response, StatusCode::OK)?;
+        if result.schema_version != 1 || result.kind != "result" {
+            return Err("Invalid Hrafn message result".into());
+        }
+        Ok(Some(result))
+    }
+}
+
+fn read_receipt(response: Response<ureq::Body>, expected: StatusCode) -> Result<Receipt, String> {
+    let receipt: Receipt = read_json(response, expected)?;
+    if receipt.schema_version != 1
+        || receipt.kind != "accepted"
+        || receipt.scope_ref.is_empty()
+        || receipt.scope_ref.encode_utf16().count() > 256
+        || !is_seq(receipt.seq)
+    {
+        return Err("Invalid Hrafn message receipt".into());
+    }
+    Ok(receipt)
+}
+
+fn is_seq(seq: i64) -> bool {
+    (1..=MAX_SAFE_INTEGER).contains(&seq)
+}
+
+fn is_request_id(request: &str) -> bool {
+    (1..=128).contains(&request.len())
+        && request
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    fn api_for_tests(responses: Vec<(String, &'static str, serde_json::Value)>) -> (Client, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let worker = thread::spawn(move || {
+            for (path, status, body) in responses {
+                let (mut connection, _) = listener.accept().unwrap();
+                connection.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut headers = BufReader::new(&mut connection).lines();
+                assert_eq!(headers.next().unwrap().unwrap(), format!("GET {path} HTTP/1.1"));
+                assert!(headers.by_ref().take_while(|line| line.as_ref().is_ok_and(|line| !line.is_empty()))
+                    .any(|line| line.unwrap().eq_ignore_ascii_case("authorization: Bearer synthetic")));
+                for line in headers {
+                    if line.unwrap().is_empty() { break; }
+                }
+                let body = body.to_string();
+                write!(connection, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder()
+            .proxy(None).http_status_as_error(false).timeout_global(Some(Duration::from_secs(3))).build());
+        let client = Client { agent, base, authorization: HeaderValue::from_static("Bearer synthetic") };
+        (client, worker)
+    }
+
+    #[test]
+    fn reads_d01_pages_and_late_results_by_the_original_request_id() {
+        let session = Uuid::new_v4();
+        let event = Uuid::new_v4();
+        let cutoff = 1_798_192_800_000_i64;
+        let message = json!({
+            "session_ref": session, "event_ref": event, "seq": 42, "request_id":"demo-discussion-a",
+            "received_at_ms": cutoff + 1500, "text":"回踩入场价的风险是什么？",
+            "discussion": {"venue":"hyperliquid", "network":"MAINNET", "instrument":"BTC",
+                "instrument_type":"perpetual", "interval":"1h", "as_of_ms":cutoff, "annotations":[{
+                    "direction":"long", "start_ms":cutoff - 7_200_000, "end_ms":cutoff - 3_600_000,
+                    "entry":"90000", "take_profit":"93000", "stop_loss":"89000"
+                }]},
+            "result":{"state":"received"}
+        });
+        let result_path = format!("/v1/results/demo-discussion-a?scope=session:{session}");
+        let (client, worker) = api_for_tests(vec![
+            ("/v1/sessions".into(), "200 OK", json!({"schema_version":1,"sessions":[{"session_ref":session,"name":"BTC 回撤"}]})),
+            (format!("/v1/sessions/{session}/messages?limit=50"), "200 OK", json!({
+                "schema_version":1,"session_ref":session,"name":"BTC 回撤","messages":[message],"next_before":42
+            })),
+            (format!("/v1/sessions/{session}/messages?limit=50&before=42"), "200 OK", json!({
+                "schema_version":1,"session_ref":session,"name":"BTC 回撤","messages":[],"next_before":null
+            })),
+            (result_path.clone(), "404 Not Found", json!({"schema_version":1,"error":"NOT_FOUND"})),
+            (result_path, "200 OK", json!({"schema_version":1,"kind":"result","event_ref":event,
+                "state":"reply","text":"先核对成交量。","delivery":{"status":"available","attempts":0}})),
+            (format!("/v1/market/candles?instrument=BTC&interval=1h&limit=100&as_of_ms={cutoff}"), "200 OK", json!({
+                "kind":"candles","venue":"hyperliquid","network":"MAINNET","instrument":"BTC",
+                "instrument_type":"perpetual","basis":"perpetual_trade_ohlcv","interval":"1h",
+                "as_of_ms":cutoff,"observed_at_ms":cutoff + 3_600_000,"requested_count":100,"status":"missing"
+            })),
+        ]);
+        assert_eq!(client.list_sessions().unwrap()[0].session_ref, session);
+        let page = client.get_session_messages(session, None).unwrap();
+        let message = &page.messages[0];
+        assert_eq!(message.result, MessageState::Received);
+        assert!(client.get_session_messages(session, page.next_before).unwrap().messages.is_empty());
+        assert!(client.get_result(session, &message.request_id).unwrap().is_none());
+        let result = client.get_result(session, &message.request_id).unwrap().unwrap();
+        assert_eq!(result.event_ref, event);
+        assert_eq!(result.state, MessageState::Reply { text: "先核对成交量。".into() });
+        let discussion: Discussion = serde_json::from_value(message.discussion.clone().unwrap()).unwrap();
+        assert_eq!(discussion.as_of_ms, cutoff);
+        assert_eq!(discussion.annotations[0].stop_loss, 89000);
+        assert_eq!(client.get_discussion_candles(&discussion).unwrap_err(), "No closed BTC candles at this cutoff");
+        worker.join().unwrap();
+    }
+}

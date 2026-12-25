@@ -1,28 +1,27 @@
-use crate::{annotation::Annotation, api::Client, chart::Chart};
+use crate::{
+    annotation::Annotation,
+    api::{Client, Discussion},
+    chart::Chart,
+};
 use ely_core::forms::{InputEvent, TextInput};
 use gpui::*;
 use serde_json::json;
-use std::time::Duration;
 use uuid::Uuid;
 
+mod conversation;
 mod layout;
+mod online;
 mod workspace;
 
+use conversation::{Conversation, Message};
 use workspace::{Layout, Pane, Workspace};
 
-const ROWS_PER_MESSAGE: usize = 3;
-const ATTACHMENT_ROW: usize = 1;
-
-struct Message {
-    text: String,
-    marks: Vec<Annotation>,
-    status: Status,
-}
-enum Status {
-    Local,
-    Waiting,
-    Reply(String),
-    Error(Uuid, String),
+struct HistoryChart {
+    request: Uuid,
+    mark: Annotation,
+    as_of_ms: i64,
+    chart: Option<Entity<Chart>>,
+    error: Option<String>,
 }
 
 struct Session {
@@ -30,12 +29,16 @@ struct Session {
     remote: Option<(Client, Uuid)>,
     field: Entity<TextInput>,
     chart: Option<Entity<Chart>>,
-    messages: Vec<Message>,
-    scroll: ListState,
+    history_chart: Option<HistoryChart>,
+    conversation: Conversation,
     resume_composer_focus: bool,
     ready: bool,
-    loading: bool,
+    history_loading: bool,
+    history_error: Option<String>,
+    market_loading: bool,
     market_error: Option<String>,
+    results_loading: bool,
+    poll_from: usize,
     sending: bool,
     error: Option<String>,
     retry: Option<(String, Uuid)>,
@@ -46,6 +49,9 @@ pub struct Desktop {
     current: usize,
     focus: FocusHandle,
     workspace: Workspace,
+    discovery: Option<Client>,
+    discovery_loading: bool,
+    discovery_error: Option<String>,
 }
 
 fn build_request(text: &str, marks: &[Annotation], as_of_ms: i64) -> Result<String, String> {
@@ -57,11 +63,7 @@ fn build_request(text: &str, marks: &[Annotation], as_of_ms: i64) -> Result<Stri
     }
     let mut value = json!({"text":text});
     if !marks.is_empty() {
-        value["discussion"] = json!({
-            "venue": "hyperliquid", "network": "MAINNET",
-            "instrument": "BTC", "instrument_type": "perpetual",
-            "interval": "1h", "as_of_ms": as_of_ms, "annotations": marks
-        });
+        value["discussion"] = json!(Discussion::btc(as_of_ms, marks.to_vec()));
     }
     Ok(value.to_string())
 }
@@ -73,29 +75,35 @@ impl Desktop {
             current: 0,
             focus: cx.focus_handle(),
             workspace: Workspace::default(),
+            discovery: None,
+            discovery_loading: false,
+            discovery_error: None,
         };
         let mut config_error = None;
         match Client::from_env() {
-            Ok(Some((client, sessions))) => {
+            Ok(Some((client, Some(sessions)))) => {
                 for id in sessions {
-                    let index = app.sessions.len();
                     app.add_session(
                         format!("Session {}", &id.to_string()[..8]),
                         Some((client.clone(), id)),
                         window,
                         cx,
                     );
-                    app.load(index, cx);
                 }
             }
+            Ok(Some((client, None))) => app.discovery = Some(client),
             Ok(None) => (),
-            Err(e) => config_error = Some(e),
+            Err(error) => config_error = Some(error),
         }
         app.add_session("BTC 复盘".into(), None, window, cx);
         app.add_session("趋势讨论".into(), None, window, cx);
         app.sessions[0].error = config_error;
+        app.discover_sessions(window, cx);
+        app.load_session(0, cx);
+        app.start_refresh(window, cx);
         app
     }
+
     fn add_session(
         &mut self,
         name: String,
@@ -121,62 +129,31 @@ impl Desktop {
             remote,
             field,
             chart,
-            messages: vec![],
-            scroll: ListState::new(0, ListAlignment::Top, px(240.)),
+            history_chart: None,
+            conversation: Conversation::default(),
             resume_composer_focus: false,
             ready: local,
-            loading: false,
+            history_loading: false,
+            history_error: None,
+            market_loading: false,
             market_error: None,
+            results_loading: false,
+            poll_from: 0,
             sending: false,
             error: None,
             retry: None,
         });
     }
+
     fn create_chart(chart: Chart, cx: &mut Context<Self>) -> Entity<Chart> {
         let entity = cx.new(|_| chart);
         cx.observe(&entity, |_, _, cx| cx.notify()).detach();
         entity
     }
-    fn load(&mut self, index: usize, cx: &mut Context<Self>) {
-        let s = &mut self.sessions[index];
-        let Some((client, id)) = s.remote.clone() else {
-            return;
-        };
-        if s.loading {
-            return;
-        }
-        s.loading = true;
-        let task =
-            cx.background_spawn(
-                async move { client.name(id).map(|name| (name, client.candles(None))) },
-            );
-        cx.spawn(async move |this, cx| {
-            let response = task.await;
-            let _ = this.update(cx, |app, cx| {
-                let s = &mut app.sessions[index];
-                s.loading = false;
-                match response {
-                    Ok((name, market)) => {
-                        s.ready = true;
-                        s.name = name;
-                        s.error = None;
-                        match market {
-                            Ok((bars, cutoff)) => {
-                                s.chart = Some(Self::create_chart(Chart::new(bars, cutoff), cx));
-                                s.market_error = None;
-                            }
-                            Err(e) => s.market_error = Some(e),
-                        }
-                    }
-                    Err(e) => s.error = Some(e),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
+
     fn cancel_chart_interaction(&self, cx: &mut Context<Self>) {
-        if let Some(chart) = &self.sessions[self.current].chart {
+        let session = &self.sessions[self.current];
+        if let Some(chart) = session.visible_chart() {
             chart.update(cx, |c, cx| {
                 c.cancel();
                 cx.notify();
@@ -199,6 +176,7 @@ impl Desktop {
             &self.focus
         };
         window.focus(&focus.clone(), cx);
+        self.load_session(index, cx);
         cx.notify();
     }
 
@@ -216,58 +194,85 @@ impl Desktop {
 
     fn open_snapshot(
         &mut self,
+        index: usize,
         row: usize,
-        attachment: usize,
+        discussion: Discussion,
+        mark: Annotation,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let session = &self.sessions[self.current];
-        let Some(chart) = &session.chart else {
+        if self.current != index {
             return;
+        }
+        self.cancel_chart_interaction(cx);
+        let session = &mut self.sessions[index];
+        let request = Uuid::new_v4();
+        let chart = if session.remote.is_none() {
+            session.chart.as_ref().map(|chart| {
+                let current = chart.read(cx);
+                let mut chart = Chart::new(current.bars.clone(), discussion.as_of_ms);
+                chart.locate(mark);
+                Self::create_chart(chart, cx)
+            })
+        } else {
+            None
         };
-        let mark = session.messages[row].marks[attachment];
-        chart.update(cx, |chart, cx| {
-            chart.locate(mark);
-            cx.notify();
+        session.history_chart = Some(HistoryChart {
+            request,
+            mark,
+            as_of_ms: discussion.as_of_ms,
+            chart,
+            error: None,
         });
         let width = window.viewport_size().width;
-        let opens_split =
-            Workspace::is_wide(width) && self.workspace.layout(width) == Layout::Single(Pane::Chat);
-        self.workspace.show_history(width);
-        if opens_split {
-            let index = self.current;
-            let item = row * ROWS_PER_MESSAGE + ATTACHMENT_ROW;
-            let y = session
-                .scroll
-                .bounds_for_item(item)
-                .map(|bounds| bounds.top());
-            window.on_next_frame({
-                let desktop = cx.entity().downgrade();
-                move |window, _| {
-                    window.on_next_frame(move |window, cx| {
-                        let _ = desktop.update(cx, |app, cx| {
-                            if app.current == index
-                                && matches!(
-                                    app.workspace.layout(window.viewport_size().width),
-                                    Layout::Split { .. }
-                                )
-                            {
-                                let scroll = &app.sessions[index].scroll;
-                                if let (Some(y), Some(bounds)) = (y, scroll.bounds_for_item(item)) {
-                                    scroll.scroll_by(bounds.top() - y);
-                                } else {
-                                    scroll.scroll_to(ListOffset {
-                                        item_ix: item,
-                                        offset_in_item: px(0.),
-                                    });
-                                }
-                                cx.notify();
-                            }
-                        });
-                    })
-                }
+        if Workspace::is_wide(width) && self.workspace.layout(width) == Layout::Single(Pane::Chat) {
+            let scroll = session.conversation.scroll.clone();
+            let top = scroll.bounds_for_item(row).map(|rect| rect.top());
+            let desktop = cx.entity().downgrade();
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |_, cx| {
+                    let _ = desktop.update(cx, |app, cx| {
+                        if app.current != index || !app.sessions[index].history_chart.as_ref().is_some_and(|h| h.request == request) {return;}
+                        if let (Some(y), Some(bounds)) = (top, scroll.bounds_for_item(row)) {
+                            scroll.scroll_by(bounds.top() - y);
+                        } else { scroll.scroll_to_reveal_item(row); }
+                        cx.notify();
+                    });
+                });
             });
         }
+        self.workspace.show_history(width);
+        cx.notify();
+        let Some((client, _)) = session.remote.clone() else {
+            return;
+        };
+        let task = cx.background_spawn(async move { client.get_discussion_candles(&discussion) });
+        cx.spawn(async move |this, cx| {
+            let response = task.await;
+            let _ = this.update(cx, |app, cx| {
+                let Some(snapshot) = app.sessions[index]
+                    .history_chart
+                    .as_mut()
+                    .filter(|s| s.request == request)
+                else {
+                    return;
+                };
+                match response {
+                    Ok((bars, cutoff)) => {
+                        let mut chart = Chart::new(bars, cutoff);
+                        chart.locate(mark);
+                        snapshot.chart = Some(Self::create_chart(chart, cx));
+                    }
+                    Err(error) => snapshot.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn restore_chart(&mut self, cx: &mut Context<Self>) {
+        self.sessions[self.current].history_chart = None;
         cx.notify();
     }
 
@@ -293,22 +298,18 @@ impl Desktop {
             text = "请分析图中标注，仅供讨论。".into();
         }
         let body = match build_request(&text, &marks, cutoff) {
-            Ok(b) => b,
-            Err(e) => {
-                s.error = Some(e);
+            Ok(body) => body,
+            Err(error) => {
+                s.error = Some(error);
                 cx.notify();
                 return;
             }
         };
+        let discussion = (!marks.is_empty()).then(|| Discussion::btc(cutoff, marks.clone()));
         let Some((client, id)) = s.remote.clone() else {
-            s.record_message(
-                Message {
-                    text,
-                    marks,
-                    status: Status::Local,
-                },
-                cx,
-            );
+            s.clear_submitted_draft(&marks, cx);
+            s.conversation
+                .insert_local(Message::local(text, discussion));
             self.workspace.select_pane(Pane::Chat);
             cx.notify();
             return;
@@ -324,8 +325,7 @@ impl Desktop {
         s.error = None;
         s.field.update(cx, |f, cx| f.set_disabled(true, cx));
         cx.notify();
-        let sender = client;
-        let task = cx.background_spawn(async move { sender.send(id, request, &body) });
+        let task = cx.background_spawn(async move { client.send(id, request, &body) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |app, cx| {
@@ -333,55 +333,20 @@ impl Desktop {
                 s.sending = false;
                 s.field.update(cx, |f, cx| f.set_disabled(false, cx));
                 cx.notify();
-                if let Err(e) = result {
-                    s.error = Some(e);
-                    return;
+                match result {
+                    Ok(receipt) => {
+                        s.retry = None;
+                        s.clear_submitted_draft(&marks, cx);
+                        s.conversation
+                            .merge(Message::from_receipt(request, receipt, text, discussion));
+                        s.conversation.scroll.set_follow_mode(FollowMode::Tail);
+                        if app.current == index {
+                            app.workspace.select_pane(Pane::Chat);
+                        }
+                        app.poll_results(index, cx);
+                    }
+                    Err(error) => s.error = Some(error),
                 }
-                s.retry = None;
-                let row = s.messages.len();
-                s.record_message(
-                    Message {
-                        text,
-                        marks,
-                        status: Status::Waiting,
-                    },
-                    cx,
-                );
-                if app.current == index {
-                    app.workspace.select_pane(Pane::Chat);
-                }
-                app.poll_reply(index, row, request, cx);
-            });
-        })
-        .detach();
-    }
-
-    fn poll_reply(&mut self, index: usize, row: usize, request: Uuid, cx: &mut Context<Self>) {
-        let session = &mut self.sessions[index];
-        let Some((client, id)) = session.remote.clone() else {
-            return;
-        };
-        session.messages[row].status = Status::Waiting;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let mut status = Status::Error(request, format!("仍未取得回复 · 请求 {request}"));
-            for _ in 0..90 {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let api = client.clone();
-                match cx
-                    .background_spawn(async move { api.result(id, request) })
-                    .await
-                {
-                    Ok(None) => continue,
-                    Ok(Some(reply)) => status = Status::Reply(reply),
-                    Err(e) => status = Status::Error(request, e),
-                }
-                break;
-            }
-            let _ = this.update(cx, |app, cx| {
-                let s = &mut app.sessions[index];
-                s.messages[row].status = status;
-                cx.notify();
             });
         })
         .detach();
@@ -389,11 +354,18 @@ impl Desktop {
 }
 
 impl Session {
-    fn record_message(&mut self, message: Message, cx: &mut Context<Desktop>) {
+    fn visible_chart(&self) -> Option<&Entity<Chart>> {
+        match &self.history_chart {
+            Some(snapshot) => snapshot.chart.as_ref(),
+            None => self.chart.as_ref(),
+        }
+    }
+
+    fn clear_submitted_draft(&mut self, marks: &[Annotation], cx: &mut Context<Desktop>) {
         self.error = None;
         if let Some(chart) = &self.chart {
             chart.update(cx, |c, cx| {
-                if c.drawings.snapshot() == message.marks {
+                if c.drawings.snapshot() == marks {
                     c.drawings.attached.clear();
                 }
                 c.cancel();
@@ -401,14 +373,10 @@ impl Session {
             });
         }
         self.field.update(cx, |f, cx| f.set_text("", cx));
-        let index = self.messages.len() * ROWS_PER_MESSAGE;
-        self.messages.push(message);
-        self.scroll.splice(index..index, ROWS_PER_MESSAGE);
-        self.scroll.scroll_to_end();
     }
 }
 
-window_replay_fixture!(Desktop, Message, Status);
+window_replay_fixture!(Desktop);
 
 #[cfg(test)]
 mod tests {

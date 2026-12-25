@@ -10,7 +10,7 @@
 4. 输入问题，按 Enter 发送，Shift+Enter 换行。每条消息最多附加 8 个标注。也可以只发标注。发送前的改动会同步到附件。
 5. 在 **Chat** 点历史附件，查看发送时的只读快照。点 **返回当前图表** 恢复之前的视口。切换会话不会串用草稿、附件或图形。
 
-桌面只显示本次打开窗口后发送的消息。退出会清空窗口内的草稿、图形和本地记录。已交给 Core 的消息不会因此撤回。
+离线示例只显示本次打开窗口后发送的消息。退出会清空示例的草稿、图形和对话。
 
 ## 读图与缩放
 
@@ -25,7 +25,7 @@
 
 只在隔离开发环境使用。先启动这个分支的 Core 和 Agent，配置模型。给 Core 设置 `HRAFN_MARKET=hyperliquid` 才能取到公开行情。桌面不读取数据库、交易所凭据或项目的 `.env`。
 
-在已安全注入开发 API 的 `API_AUTH_TOKEN` 的终端里，将 `HRAFN_DESKTOP_SESSIONS` 设置为已有 Session 的 UUID，多条用逗号分隔。`API_PORT` 默认是 `8000`。直接运行包内的二进制，以便传递环境变量：
+在已注入开发 API 的 `API_AUTH_TOKEN` 的终端里直接运行包内二进制。`API_PORT` 默认是 `8000`。默认后台发现可读 Session。也可通过 `HRAFN_DESKTOP_SESSIONS` 指定已有 Session 的 UUID，多条用逗号分隔。
 
 ```sh
 ./Hrafn.app/Contents/MacOS/Hrafn
@@ -33,7 +33,11 @@
 
 只连接 `127.0.0.1`。图表展示加载时取得的 Hyperliquid MAINNET BTC 永续 1 小时已收盘 K 线，最多 100 根。时间为 UTC，行情不会自动刷新。不可用时只显示错误，不会混入示例数据。
 
-带标注的消息使用 `POST /v1/messages?scope=session:<uuid>` 的 `discussion` 字段。快照含市场、周期、数据截止时间、两端时间、方向和三价。时间是 UTC 毫秒，标注价格以整数美元字符串表示。Core 禁止该输入创建、替换或确认订单提案。**没有附件的普通消息仍沿用原 Session 权限。** 收到回执不代表模型已回复，桌面只显示结果接口实际返回的回复。
+在线 Session 首次打开和切换时读取最近 50 条。点 **加载更早消息** 向前翻页。关窗后 Core 和 Agent 可继续工作，重开时用同一 Session 查看已收件问题和可读回复。
+
+带标注的消息使用 `POST /v1/messages?scope=session:<uuid>` 的 `discussion` 字段。快照含市场、周期、数据截止时间、两端时间、方向和三价。时间是 UTC 毫秒，标注价格以整数美元字符串表示。点旧附件会按原截止时间请求历史 K 线。行情缺失时仍可核对保存的标注。点 **返回当前图表** 恢复原视口。
+
+Core 禁止该输入创建、替换或确认订单提案。**没有附件的普通消息仍沿用原 Session 权限。** 已收件和处理中分别显示。桌面按原请求 ID 核对结果。
 
 ## 在 Apple Silicon 上构建与验收
 
@@ -45,7 +49,7 @@ cargo build --locked
 ./scripts/package.sh target/debug/hrafn-desktop target/trial
 ```
 
-`target/trial` 必须不存在。脚本创建本地 ad hoc 签名的 App 和包含 Applications 链接的 DMG，不会安装或公证。下列命令在独立的原生窗口复验离线流程。先取消 `HRAFN_DESKTOP_SESSIONS`，截图目录也必须不存在。
+`target/trial` 必须不存在。脚本创建本地 ad hoc 签名的 App 和包含 Applications 链接的 DMG，不会安装或公证。下列命令在独立的原生窗口复验离线流程。先取消 `HRAFN_DESKTOP_SESSIONS` 和 `API_AUTH_TOKEN`，截图目录也必须不存在。
 
 ```sh
 cargo run --locked --example window -- target/shots \

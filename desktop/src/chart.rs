@@ -106,8 +106,9 @@ impl Chart {
         self.original.get_or_insert(self.view);
         self.history = Some(mark);
         self.cancel();
-        let center = (mark.start_ms + mark.end_ms) as f64 / 2.;
-        let half = ((mark.end_ms - mark.start_ms) as f64 * 1.125).max(12. * HOUR as f64);
+        let (start, end) = (mark.start_ms as f64, mark.end_ms as f64);
+        let center = (start + end) / 2.;
+        let half = ((end - start) * 1.125).max(12. * HOUR as f64);
         let mid = (mark.take_profit + mark.stop_loss) as f64 / 2.;
         let pad = ((mark.take_profit - mark.stop_loss).abs() as f64 * 0.9).max(12.);
         self.view = View {
@@ -115,6 +116,7 @@ impl Chart {
             price: Some((mid - pad, mid + pad)),
         };
     }
+    #[cfg(test)]
     pub fn restore(&mut self) {
         self.history = None;
         if let Some(v) = self.original.take() {
