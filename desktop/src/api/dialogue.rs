@@ -109,6 +109,7 @@ pub struct MessageResult {
     pub event_ref: Uuid,
     #[serde(flatten)]
     pub state: MessageState,
+    pub progress: Option<SessionProgress>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -119,6 +120,7 @@ pub enum MessageState {
     Reply { text: String },
     Failed { notice: Option<String> },
     NoReply,
+    Withdrawn,
     Unavailable,
 }
 
@@ -243,25 +245,33 @@ impl Client {
         read_receipt(response, StatusCode::OK).map(Some)
     }
 
-    pub fn get_result(
+    #[cfg(test)]
+    fn get_result_for_tests(
         &self,
         session: Uuid,
         request: &str,
     ) -> Result<Option<MessageResult>, String> {
-        if !is_request_id(request) {
-            return Err("Invalid Hrafn request ID".into());
-        }
-        let response = self.get(&format!("/v1/results/{request}?scope=session:{session}"))?;
-        // For a receipt that has not entered a Run, this endpoint still returns 404.
+        let response = self.get(&result_path(session, request)?)?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let result: MessageResult = read_json(response, StatusCode::OK)?;
-        if result.schema_version != 1 || result.kind != "result" {
-            return Err("Invalid Hrafn message result".into());
-        }
-        Ok(Some(result))
+        read_message_result(response).map(Some)
     }
+}
+
+pub(super) fn result_path(session: Uuid, request: &str) -> Result<String, String> {
+    if !is_request_id(request) {
+        return Err("Invalid Hrafn request ID".into());
+    }
+    Ok(format!("/v1/results/{request}?scope=session:{session}"))
+}
+
+pub(super) fn read_message_result(response: Response<ureq::Body>) -> Result<MessageResult, String> {
+    let result: MessageResult = read_json(response, StatusCode::OK)?;
+    if result.schema_version != 1 || result.kind != "result" {
+        return Err("Invalid Hrafn message result".into());
+    }
+    Ok(result)
 }
 
 fn read_receipt(response: Response<ureq::Body>, expected: StatusCode) -> Result<Receipt, String> {
@@ -425,23 +435,9 @@ mod tests {
         let page = client.get_session_messages(session, None).unwrap();
         let message = &page.messages[0];
         assert_eq!(message.result, MessageState::Received);
-        assert!(
-            client
-                .get_session_messages(session, page.next_before)
-                .unwrap()
-                .messages
-                .is_empty()
-        );
-        assert!(
-            client
-                .get_result(session, &message.request_id)
-                .unwrap()
-                .is_none()
-        );
-        let result = client
-            .get_result(session, &message.request_id)
-            .unwrap()
-            .unwrap();
+        assert!(client.get_session_messages(session, page.next_before).unwrap().messages.is_empty());
+        assert!(client.get_result_for_tests(session, &message.request_id).unwrap().is_none());
+        let result = client.get_result_for_tests(session, &message.request_id).unwrap().unwrap();
         assert_eq!(result.event_ref, event);
         assert_eq!(
             result.state,

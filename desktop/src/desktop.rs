@@ -14,6 +14,13 @@ mod layout;
 mod online;
 mod state;
 mod watch;
+mod progress;
+#[cfg(feature = "progress-replay")]
+pub(crate) mod replay;
+mod result_poll;
+mod selection;
+mod strong_text;
+mod timeline;
 mod workspace;
 
 use continuity::Continuity;
@@ -36,15 +43,15 @@ struct Session {
     chart: Option<Entity<Chart>>,
     history_chart: Option<HistoryChart>,
     conversation: Conversation,
+    timeline: Entity<timeline::Timeline>,
     resume_composer_focus: bool,
     ready: bool,
     history_loading: bool,
     history_error: Option<String>,
     market_loading: bool,
     market_error: Option<String>,
-    results_loading: bool,
-    poll_from: usize,
     continuity: Continuity,
+    result_poll: result_poll::ResultPoll,
     error: Option<String>,
 }
 
@@ -73,8 +80,8 @@ fn build_request(text: &str, discussion: Option<&Discussion>) -> Result<String, 
 }
 
 impl Desktop {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut app = Self {
+    fn empty(cx: &mut Context<Self>) -> Self {
+        Self {
             sessions: vec![],
             current: 0,
             focus: cx.focus_handle(),
@@ -82,13 +89,17 @@ impl Desktop {
             discovery: None,
             discovery_loading: false,
             discovery_error: None,
-        };
+        }
+    }
+
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut app = Self::empty(cx);
         let mut config_error = None;
         match Client::from_env() {
             Ok(Some((client, Some(sessions)))) => {
                 for id in sessions {
                     app.add_session(
-                        format!("Session {}", &id.to_string()[..8]),
+                        format!("会话 {}", &id.to_string()[..8]),
                         Some((client.clone(), id)),
                         window,
                         cx,
@@ -145,6 +156,9 @@ impl Desktop {
             .detach();
         }
         let chart = local.then(|| Self::create_chart(Chart::example(), None, cx));
+        let desktop = cx.weak_entity();
+        let index = self.sessions.len();
+        let timeline = cx.new(|_| timeline::Timeline::new(desktop, index));
         self.sessions.push(Session {
             name,
             remote,
@@ -153,14 +167,14 @@ impl Desktop {
             chart,
             history_chart: None,
             conversation: Conversation::default(),
+            timeline,
             resume_composer_focus: false,
             ready: local,
             history_loading: false,
             history_error: None,
             market_loading: false,
             market_error: None,
-            results_loading: false,
-            poll_from: 0,
+            result_poll: result_poll::ResultPoll::default(),
             continuity: if local {
                 Continuity::Offline
             } else {
@@ -205,7 +219,9 @@ impl Desktop {
         let previous = &mut self.sessions[self.current];
         previous.watch.open = false;
         previous.resume_composer_focus = previous.field.read(cx).focus().is_focused(window);
+        previous.result_poll.cancel();
         self.current = index;
+        self.sessions[index].conversation.recheck_visible_results();
         let session = &self.sessions[index];
         let focus = if session.resume_composer_focus {
             session.field.read(cx).focus()
@@ -341,6 +357,7 @@ impl Desktop {
             s.clear_local_draft(cx);
             s.conversation
                 .insert_local(Message::local(text, discussion));
+            self.invalidate_timeline(index, cx);
             self.workspace.select_pane(Pane::Chat);
             cx.notify();
         }

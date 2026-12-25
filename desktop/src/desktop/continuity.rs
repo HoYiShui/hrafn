@@ -411,6 +411,7 @@ impl Desktop {
             message.discussion,
         ));
         self.save_draft(index, cx);
+        self.invalidate_timeline(index, cx);
         self.poll_results(index, cx);
         cx.notify();
     }

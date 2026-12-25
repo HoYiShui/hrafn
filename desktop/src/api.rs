@@ -8,8 +8,12 @@ use uuid::Uuid;
 
 mod dialogue;
 pub(crate) mod watch;
+mod progress;
 pub use dialogue::{
-    DialogueMessage, Discussion, HistoryError, MessageState, Receipt, SendOutcome, SessionPage,
+    DialogueMessage, Discussion, HistoryError, MessageResult, MessageState, Receipt, SendOutcome, SessionPage,
+};
+pub use progress::{
+    ProgressStage, ReplyPreview, ResultProtocol, ResultRead, SessionProgress, ToolProgress, ToolStatus,
 };
 
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
@@ -138,15 +142,19 @@ fn read_json<T: DeserializeOwned>(
 }
 
 fn status_error(status: StatusCode) -> String {
-    format!("Hrafn API returned HTTP {}", status.as_u16())
+    match status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => "当前无权访问".into(),
+        StatusCode::NOT_FOUND => "未找到记录".into(),
+        _ => format!("服务返回 HTTP {}", status.as_u16()),
+    }
 }
 
 fn request_error(error: ureq::Error) -> String {
     match error {
-        ureq::Error::Timeout(_) => "Hrafn API request timed out",
-        ureq::Error::BodyExceedsLimit(_) => "Hrafn API response exceeds the size limit",
-        ureq::Error::TooManyRedirects => "Hrafn API redirected the request",
-        _ => "Hrafn API request failed",
+        ureq::Error::Timeout(_) => "连接超时",
+        ureq::Error::BodyExceedsLimit(_) => "服务返回的内容过大",
+        ureq::Error::TooManyRedirects => "服务地址发生重定向",
+        _ => "暂时无法连接到 Hrafn",
     }
     .into()
 }

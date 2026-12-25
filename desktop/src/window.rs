@@ -353,6 +353,11 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
 }
 
 fn main() {
+    #[cfg(feature = "progress-replay")]
+    if std::env::args().nth(1).as_deref() == Some("--progress-replay") {
+        desktop::replay::run();
+        return;
+    }
     let mut args = std::env::args().skip(1).peekable();
     let online = args.next_if(|arg| arg == "--watch").is_some();
     assert_eq!(std::env::var_os("HRAFN_DESKTOP_SESSIONS").is_some(),online, "use --watch with an isolated Core");

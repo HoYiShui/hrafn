@@ -35,6 +35,12 @@ impl Default for WatchPanel {
 }
 
 impl WatchPanel {
+    pub(super) fn revoke_access(&mut self) {
+        self.last = None;
+        self.scroll.reset(0);
+        self.read = ReadState::Failed(WatchReadError::Inaccessible("访问权限已变更".into()));
+    }
+
     fn apply_read(&mut self, result: Result<WatchSnapshot, WatchReadError>, at: Timestamp) {
         self.read = match result {
             Ok(snapshot) => {
@@ -80,6 +86,7 @@ impl Desktop {
         if matches!(session.watch.read, ReadState::Loading) {
             return;
         }
+        let access_generation = session.result_poll.access_generation;
         session.watch.read = ReadState::Loading;
         cx.notify();
         let task = cx.background_spawn(async move { client.get_watch_snapshot(session_ref) });
@@ -89,15 +96,21 @@ impl Desktop {
                 let Some(session) = app.sessions.get_mut(index) else {
                     return;
                 };
-                if session
-                    .remote
-                    .as_ref()
-                    .is_some_and(|(_, id)| *id == session_ref)
+                if session.result_poll.access_generation != access_generation
+                    || !session.remote.as_ref().is_some_and(|(_, id)| *id == session_ref)
                 {
-                    session.watch.apply_read(result, Timestamp::now());
-                    if app.current == index && session.watch.open {
-                        cx.notify();
-                    }
+                    return;
+                }
+                if matches!(result, Err(WatchReadError::Inaccessible(_))) {
+                    session.revoke_conversation_access();
+                    session.history_error = Some("当前无权读取会话".into());
+                    app.invalidate_timeline(index, cx);
+                    cx.notify();
+                    return;
+                }
+                session.watch.apply_read(result, Timestamp::now());
+                if app.current == index && session.watch.open {
+                    cx.notify();
                 }
             });
         })
@@ -174,7 +187,7 @@ impl Desktop {
             .when_some(status, |panel, status| panel.child(metadata(status)));
         if let Some((_, snapshot)) = &panel.last {
             if snapshot.follow_ups.is_empty() && snapshot.watches.is_empty() {
-                body = body.child(metadata("暂无跟进及 Watch".into()));
+                body = body.child(metadata("暂无跟进记录".into()));
             } else {
                 let desktop = cx.entity();
                 body = body.h(px(408.)).child(

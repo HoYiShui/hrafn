@@ -2,7 +2,7 @@ use super::{
     workspace::{DIVIDER, SIDEBAR},
     *,
 };
-use crate::{annotation::Direction, api::MessageState};
+use crate::annotation::Direction;
 use ely_chat::SendButton;
 use ely_core::{
     buttons::{Button, ButtonVariant},
@@ -15,8 +15,8 @@ use gpui::prelude::FluentBuilder;
 pub(super) const INK: u32 = 0x181818;
 pub(super) const MUTED: u32 = 0x6a6a6a;
 const ACCENT: u32 = 0x177fa9;
-const LIGHT: u32 = 0xf5f5f5;
-const WHITE: u32 = 0xffffff;
+pub(super) const LIGHT: u32 = 0xf5f5f5;
+pub(super) const WHITE: u32 = 0xffffff;
 
 pub(super) fn row() -> Div {
     div().flex().items_center()
@@ -209,7 +209,7 @@ impl Desktop {
                 group = Some(is_online);
                 list = list.child(div().mx(px(12.)).my(px(12.)).text_color(rgb(MUTED)).child(
                     if is_online {
-                        "Sessions"
+                        "会话"
                     } else {
                         "离线示例"
                     },
@@ -267,7 +267,7 @@ impl Desktop {
                     .on_click(cx.listener(|app, _, _, cx| app.toggle_chart(cx))),
             );
         } else {
-            for (label, pane) in [("Chat", Pane::Chat), ("Chart", Pane::Chart)] {
+            for (label, pane) in [("对话", Pane::Chat), ("图表", Pane::Chart)] {
                 controls = controls.child(
                     button(label, layout == Layout::Single(pane))
                         .px(px(16.))
@@ -524,23 +524,10 @@ impl Desktop {
                 )
                 .into_any_element();
         }
-        let desktop = cx.entity();
-        let session = self.current;
-        chat.child(
-            list(s.conversation.scroll.clone(), move |row, _, cx| {
-                desktop
-                    .read(cx)
-                    .message(session, row, &desktop)
-                    .into_any_element()
-            })
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .px(px(4.)),
-        )
-        .into_any_element()
+        chat.child(div().flex_1().min_h_0().min_w_0().child(s.timeline.clone()))
+            .into_any_element()
     }
-    fn message(&self, index: usize, n: usize, desktop: &Entity<Self>) -> Div {
+    pub(super) fn message(&self, index: usize, n: usize, desktop: &Entity<Self>) -> Div {
         let m = &self.sessions[index].conversation.messages[n];
         let mut message =
             div()
@@ -559,12 +546,12 @@ impl Desktop {
                         "你"
                     },
                 ))
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .child(m.text.clone().unwrap_or_else(|| "原问题暂不可恢复".into())),
-                );
+                .child(selection::MessageText {
+                    id: m.identity.as_ref().map_or_else(|| format!("local-{n}"), |id| format!("prompt-{}", id.event_ref)).into(),
+                    text: m.text.clone().unwrap_or_else(|| "原问题暂不可恢复".into()).into(),
+                    scroll: self.sessions[index].conversation.scroll.clone(),
+                    bold: false,
+                });
         if let Some(discussion) = &m.discussion {
             let context = format!("{}  {}", discussion.instrument, discussion.interval);
             for (k, &mark) in discussion.annotations.iter().enumerate() {
@@ -595,28 +582,7 @@ impl Desktop {
         } else if m.attachment_unavailable {
             message = message.child(div().text_color(rgb(MUTED)).child("原标注数据不完整"));
         }
-        if m.identity.is_none() {
-            return message;
-        }
-        let status = match &m.state {
-            MessageState::Received => "已收件 · 等待处理".into(),
-            MessageState::Pending => "处理中".into(),
-            MessageState::Unavailable => "当前无法读取回复".into(),
-            MessageState::Failed { notice } => notice.clone().unwrap_or_else(|| "处理失败".into()),
-            MessageState::NoReply => "已处理 · 无正文回复".into(),
-            MessageState::Reply { text } => {
-                return message
-                    .child(
-                        div()
-                            .mt(px(16.))
-                            .text_color(rgb(MUTED))
-                            .text_size(px(14.))
-                            .child("Hrafn"),
-                    )
-                    .child(div().w_full().min_w_0().child(text.clone()));
-            }
-        };
-        message.child(div().w_full().text_color(rgb(MUTED)).child(status))
+        message.child(self.render_result(index, m, desktop))
     }
     fn composer(&self, window: &Window, cx: &Context<Self>) -> Div {
         let s = &self.sessions[self.current];

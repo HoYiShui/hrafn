@@ -1,8 +1,6 @@
 use super::*;
-use crate::api::{HistoryError, MessageState, SessionPage};
+use crate::api::{HistoryError, SessionPage};
 use std::time::Duration;
-
-const RESULT_BATCH: usize = 8;
 
 impl Desktop {
     pub(super) fn discover_sessions(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -64,11 +62,11 @@ impl Desktop {
         if self.discovery.is_none() && !self.sessions.iter().any(|s| s.remote.is_some()) {
             return;
         }
+        self.start_result_refresh(cx);
         cx.spawn_in(window, async move |this, cx| {
             let mut tick = 0;
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
-                tick += 1;
                 if this
                     .update_in(cx, |app, window, cx| {
                         if tick % 3 == 0 {
@@ -79,8 +77,8 @@ impl Desktop {
                         }
                         for index in 0..app.sessions.len() {
                             app.check_pending_receipts(index, cx);
-                            app.poll_results(index, cx);
                         }
+                        tick = (tick + 1) % 3;
                     })
                     .is_err()
                 {
@@ -143,6 +141,7 @@ impl Desktop {
         }
         s.history_loading = true;
         let known = s.conversation.newest_history_seq;
+        let access_generation = s.result_poll.access_generation;
         let observation = s.conversation.begin_read();
         let task =
             cx.background_spawn(async move { get_history_pages(&client, id, before, known) });
@@ -151,6 +150,9 @@ impl Desktop {
             let _ = this.update(cx, |app, cx| {
                 let s = &mut app.sessions[index];
                 s.history_loading = false;
+                if s.result_poll.access_generation != access_generation {
+                    return;
+                }
                 match response {
                     Ok(pages) => {
                         let latest = &pages[0];
@@ -171,108 +173,23 @@ impl Desktop {
                             }
                         }
                         if reconnecting && app.current == index {
-                            app.refresh_visible_results(index, cx);
+                            s.conversation.recheck_visible_results();
                         }
                         app.poll_results(index, cx);
                     }
                     Err(error) => {
                         s.history_error = Some(error.message);
                         if error.inaccessible {
-                            s.ready = false;
-                            s.conversation.clear();
-                            s.history_chart = None;
+                            s.revoke_conversation_access();
                         }
                     }
                 }
+                app.invalidate_timeline(index, cx);
                 cx.notify();
             });
         })
         .detach();
         cx.notify();
-    }
-
-    pub(super) fn poll_results(&mut self, index: usize, cx: &mut Context<Self>) {
-        let s = &mut self.sessions[index];
-        let messages = &s.conversation.messages;
-        if s.results_loading || messages.is_empty() {
-            return;
-        }
-        let mut requests = Vec::new();
-        for offset in 0..messages.len() {
-            let row = (s.poll_from + offset) % messages.len();
-            let m = &messages[row];
-            if m.state.is_pending()
-                && let Some(id) = &m.identity
-            {
-                requests.push((id.request_id.clone(), id.event_ref, false));
-                if requests.len() == RESULT_BATCH {
-                    s.poll_from = row + 1;
-                    break;
-                }
-            }
-        }
-        self.query_results(index, requests, cx);
-    }
-
-    fn refresh_visible_results(&mut self, index: usize, cx: &mut Context<Self>) {
-        let conversation = &self.sessions[index].conversation;
-        let start = conversation.scroll.logical_scroll_top().item_ix;
-        let requests = conversation
-            .messages
-            .iter()
-            .skip(start)
-            .take(RESULT_BATCH)
-            .filter(|m| !m.state.is_pending())
-            .filter_map(|m| m.identity.as_ref())
-            .map(|id| (id.request_id.clone(), id.event_ref, true))
-            .collect();
-        self.query_results(index, requests, cx);
-    }
-
-    fn query_results(
-        &mut self,
-        index: usize,
-        requests: Vec<(String, Uuid, bool)>,
-        cx: &mut Context<Self>,
-    ) {
-        let s = &mut self.sessions[index];
-        let Some((client, session)) = s.remote.clone() else {
-            return;
-        };
-        if s.results_loading || requests.is_empty() {
-            return;
-        }
-        s.results_loading = true;
-        let observation = s.conversation.begin_read();
-        let task = cx.background_spawn(async move {
-            let mut results = Vec::new();
-            for (request, event, recheck_terminal) in requests {
-                match client.get_result(session, &request) {
-                    Ok(Some(result)) if result.event_ref == event => {
-                        results.push((request, event, result.state));
-                    }
-                    Ok(None) if recheck_terminal => {
-                        results.push((request, event, MessageState::Unavailable));
-                    }
-                    Ok(_) => (),
-                    Err(_) => break,
-                }
-            }
-            results
-        });
-        cx.spawn(async move |this, cx| {
-            let results = task.await;
-            let _ = this.update(cx, |app, cx| {
-                let s = &mut app.sessions[index];
-                s.results_loading = false;
-                for (request, event, state) in results {
-                    s.conversation
-                        .update_result(&request, event, state, observation);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 }
 

@@ -15,7 +15,11 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 ureq = { version = "3", default-features = false }
 jiff = "0.2"
+pulldown-cmark = { version = "=0.13.6", default-features = false }
 ely-charts = { git = "https://github.com/ELY-Open-Source/Ely-GPUI-Components.git", rev = "fa389be224ac769db763c24557c936ddc38cb555" }
+
+[features]
+progress-replay = []
 
 [[example]]
 name = "window"
