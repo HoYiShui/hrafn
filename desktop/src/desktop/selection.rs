@@ -28,7 +28,11 @@ impl Selection {
         if self.source == source {
             return;
         }
-        let (text, strong) = if bold { format_strong_text(source.clone()) } else { (source.clone(), Vec::new()) };
+        let (text, strong) = if bold {
+            format_strong_text(source.clone())
+        } else {
+            (source.clone(), Vec::new())
+        };
         let end = self.range().end;
         if self.text.get(..end) != text.get(..end) || end > text.len() {
             self.clear();
@@ -51,19 +55,25 @@ fn highlights(selection: &Selection) -> Vec<(Range<usize>, HighlightStyle)> {
     edges.sort_unstable();
     edges.dedup();
     let mut strong = selection.strong.iter().peekable();
-    edges.windows(2).filter_map(|edges| {
-        let start = edges[0];
-        while strong.peek().is_some_and(|range| range.end <= start) {
-            strong.next();
-        }
-        let bold = strong.peek().is_some_and(|range| range.contains(&start));
-        let selected = selected.contains(&start);
-        (bold || selected).then_some((start..edges[1], HighlightStyle {
-            font_weight: bold.then_some(FontWeight::BOLD),
-            background_color: selected.then_some(rgb(0xcde2ee).into()),
-            ..Default::default()
-        }))
-    }).collect()
+    edges
+        .windows(2)
+        .filter_map(|edges| {
+            let start = edges[0];
+            while strong.peek().is_some_and(|range| range.end <= start) {
+                strong.next();
+            }
+            let bold = strong.peek().is_some_and(|range| range.contains(&start));
+            let selected = selected.contains(&start);
+            (bold || selected).then_some((
+                start..edges[1],
+                HighlightStyle {
+                    font_weight: bold.then_some(FontWeight::BOLD),
+                    background_color: selected.then_some(rgb(0xcde2ee).into()),
+                    ..Default::default()
+                },
+            ))
+        })
+        .collect()
 }
 
 fn index_at(layout: &TextLayout, position: Point<Pixels>) -> usize {
@@ -88,7 +98,11 @@ impl RenderOnce for MessageText {
                 s.clear();
                 cx.notify();
             });
-            let (text, strong) = if self.bold { format_strong_text(self.text.clone()) } else { (self.text.clone(), Vec::new()) };
+            let (text, strong) = if self.bold {
+                format_strong_text(self.text.clone())
+            } else {
+                (self.text.clone(), Vec::new())
+            };
             Selection {
                 source: self.text.clone(),
                 text,
@@ -101,13 +115,18 @@ impl RenderOnce for MessageText {
             }
         });
         if state.read(cx).source != self.text {
-            state.update(cx, |selection, _| selection.update_text(self.text.clone(), self.bold));
+            state.update(cx, |selection, _| {
+                selection.update_text(self.text.clone(), self.bold)
+            });
         }
         let selection = state.read(cx);
         let focus = selection.focus.clone();
         let display_text = selection.text.clone();
         #[cfg(feature = "progress-replay")]
-        let selected_text = display_text.get(selection.range()).unwrap_or_default().to_owned();
+        let selected_text = display_text
+            .get(selection.range())
+            .unwrap_or_default()
+            .to_owned();
         let text = StyledText::new(display_text.clone()).with_highlights(highlights(selection));
         let layout = text.layout().clone();
         let down = state.clone();
@@ -146,7 +165,11 @@ impl RenderOnce for MessageText {
                 match stroke.key.as_str() {
                     "c" => {
                         let selection = keys.read(cx);
-                        if let Some(text) = selection.text.get(selection.range()).filter(|s| !s.is_empty()) {
+                        if let Some(text) = selection
+                            .text
+                            .get(selection.range())
+                            .filter(|s| !s.is_empty())
+                        {
                             cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
                         }
                     }
@@ -161,24 +184,33 @@ impl RenderOnce for MessageText {
             })
             .child(text)
             .child(
-                canvas(|_, _, _| (), move |_, _, window, _| {
-                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-                        if phase == DispatchPhase::Bubble && event.dragging() && drag.read(cx).dragging {
-                            let index = index_at(&layout, event.position);
-                            drag.update(cx, |selection, cx| {
-                                if selection.head != index {
-                                    selection.head = index;
-                                    cx.notify();
-                                }
-                            });
-                        }
-                    });
-                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                        if phase == DispatchPhase::Bubble && event.button == MouseButton::Left && up.read(cx).dragging {
-                            up.update(cx, |selection, _| selection.dragging = false);
-                        }
-                    });
-                })
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble
+                                && event.dragging()
+                                && drag.read(cx).dragging
+                            {
+                                let index = index_at(&layout, event.position);
+                                drag.update(cx, |selection, cx| {
+                                    if selection.head != index {
+                                        selection.head = index;
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        });
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble
+                                && event.button == MouseButton::Left
+                                && up.read(cx).dragging
+                            {
+                                up.update(cx, |selection, _| selection.dragging = false);
+                            }
+                        });
+                    },
+                )
                 .absolute()
                 .size_full()
                 .top_0()
@@ -187,8 +219,12 @@ impl RenderOnce for MessageText {
         #[cfg(feature = "progress-replay")]
         let paragraph = if self.bold {
             use super::replay::{PaintedKind, paint_probe};
-            paragraph.child(paint_probe(PaintedKind::Reply, display_text))
-                .children((!selected_text.is_empty()).then(|| paint_probe(PaintedKind::Selection, selected_text)))
+            paragraph
+                .child(paint_probe(PaintedKind::Reply, display_text))
+                .children(
+                    (!selected_text.is_empty())
+                        .then(|| paint_probe(PaintedKind::Selection, selected_text)),
+                )
         } else {
             paragraph
         };

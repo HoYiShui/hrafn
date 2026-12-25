@@ -76,7 +76,9 @@ impl MessageProgress {
                 self.retired_attempts.insert(previous.attempt);
             }
         }
-        let changed = self.preview().is_none_or(|text| text.as_ref() != preview.text);
+        let changed = self
+            .preview()
+            .is_none_or(|text| text.as_ref() != preview.text);
         self.preview = Some(Preview {
             attempt: preview.attempt,
             revision: preview.revision,

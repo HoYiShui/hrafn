@@ -43,7 +43,10 @@ impl Desktop {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(PROGRESS_INTERVAL).await;
-                if this.update(cx, |app, cx| app.poll_results(app.current, cx)).is_err() {
+                if this
+                    .update(cx, |app, cx| app.poll_results(app.current, cx))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -66,16 +69,19 @@ impl Desktop {
         }
         let messages = &s.conversation.messages;
         let mut requests = Vec::new();
-        for offset in 0..messages.len() {
-            let row = (poll.from + offset) % messages.len();
-            let message = &messages[row];
-            if (message.state.is_pending() || !message.result_checked)
-                && let Some(id) = &message.identity
-            {
-                requests.push((id.request_id.clone(), id.event_ref));
-                if requests.len() == RESULT_BATCH {
-                    poll.from = row + 1;
-                    break;
+        'batch: for pending in [true, false] {
+            for offset in 0..messages.len() {
+                let row = (poll.from + offset) % messages.len();
+                let message = &messages[row];
+                if message.state.is_pending() == pending
+                    && (pending || !message.result_checked)
+                    && let Some(id) = &message.identity
+                {
+                    requests.push((id.request_id.clone(), id.event_ref));
+                    if requests.len() == RESULT_BATCH {
+                        poll.from = row + 1;
+                        break 'batch;
+                    }
                 }
             }
         }
@@ -137,7 +143,9 @@ impl Desktop {
                         cx.notify();
                         return;
                     }
-                    content_changed |= s.conversation.update_result(&request, event, read, protocol, observation);
+                    content_changed |=
+                        s.conversation
+                            .update_result(&request, event, read, protocol, observation);
                 }
                 if content_changed {
                     app.mark_timeline_content_changed(index, cx);

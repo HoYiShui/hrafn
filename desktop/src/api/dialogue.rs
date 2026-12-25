@@ -407,6 +407,30 @@ mod tests {
     }
 
     #[test]
+    fn progress_404_rechecks_archived_result_and_legacy_uses_nested_error() {
+        let session = Uuid::from_u128(1);
+        let event = Uuid::from_u128(2);
+        let path = format!("/v1/results/request-1?scope=session:{session}");
+        let probe = format!("{path}&progress=1");
+        let reply = json!({"schema_version":1,"kind":"result","event_ref":event,"state":"reply","text":"已归档的正式正文"});
+        let (client, server) = api_for_tests(vec![
+            (probe.clone(), "404 Not Found", json!({"schema_version":1,"error":{"code":"NOT_FOUND"}})),
+            (path.clone(), "200 OK", reply.clone()),
+            (probe, "400 Bad Request", json!({"schema_version":1,"error":{"code":"INVALID_SCOPE"}})),
+            (path, "200 OK", reply),
+        ]);
+        let mut protocol = ResultProtocol::Progress;
+        for expected in [ResultProtocol::Progress, ResultProtocol::Legacy] {
+            let ResultRead::Found(result) = client.get_session_result(session, "request-1", &mut protocol).unwrap() else {
+                panic!("authorized ordinary result must remain readable");
+            };
+            assert_eq!(result.state, MessageState::Reply { text: "已归档的正式正文".into() });
+            assert_eq!(protocol, expected);
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
     fn reads_d01_pages_and_late_results_by_the_original_request_id() {
         let session = Uuid::new_v4();
         let event = Uuid::new_v4();
@@ -518,7 +542,7 @@ mod tests {
         ]);
         assert!(matches!(
             client.send(session, request, body),
-            SendOutcome::Unconfirmed(error) if error == "Hrafn API request failed"
+            SendOutcome::Unconfirmed(error) if error == "暂时无法连接到 Hrafn"
         ));
         for _ in 0..2 {
             let receipt = client.get_receipt(session, request).unwrap().unwrap();
@@ -541,7 +565,7 @@ mod tests {
             response: Some(("400 Bad Request", json!({"error":"INVALID_MESSAGE"}))),
         }]);
         assert!(
-            matches!(client.send(session, request, body), SendOutcome::Rejected(error) if error == "Hrafn API returned HTTP 400")
+            matches!(client.send(session, request, body), SendOutcome::Rejected(error) if error == "服务返回 HTTP 400")
         );
         worker.join().unwrap();
     }

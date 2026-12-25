@@ -1,7 +1,11 @@
-use super::{layout::{button, row, LIGHT, MUTED, WHITE}, selection::MessageText, *};
-use crate::api::{MessageState, ToolStatus};
 #[cfg(feature = "progress-replay")]
 use super::replay::{PaintedKind, paint_probe};
+use super::{
+    layout::{LIGHT, MUTED, WHITE, button, row},
+    selection::MessageText,
+    *,
+};
+use crate::api::{MessageState, ToolStatus};
 
 pub(super) struct Timeline {
     desktop: WeakEntity<Desktop>,
@@ -11,13 +15,23 @@ pub(super) struct Timeline {
 
 impl Timeline {
     pub fn new(desktop: WeakEntity<Desktop>, session: usize) -> Self {
-        Self { desktop, session, unseen_updates: false }
+        Self {
+            desktop,
+            session,
+            unseen_updates: false,
+        }
     }
 }
 
 impl Render for Timeline {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut body = div().relative().flex().flex_col().size_full().min_h_0().min_w_0();
+        let mut body = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .min_w_0();
         let Some(desktop) = self.desktop.upgrade() else {
             return body;
         };
@@ -38,7 +52,10 @@ impl Render for Timeline {
                 // GPUI holds a borrow of ListState while dispatching this callback.
                 cx.defer(move |cx| {
                     if let Some(desktop) = desktop.upgrade() {
-                        desktop.read(cx).sessions[index].conversation.scroll.set_follow_mode(FollowMode::Normal);
+                        desktop.read(cx).sessions[index]
+                            .conversation
+                            .scroll
+                            .set_follow_mode(FollowMode::Normal);
                     }
                     let _ = timeline.update(cx, |_, cx| cx.notify());
                 });
@@ -46,7 +63,10 @@ impl Render for Timeline {
         });
         body = body.child(
             list(scroll.clone(), move |row, _, cx| {
-                desktop.read(cx).message(index, row, &desktop).into_any_element()
+                desktop
+                    .read(cx)
+                    .message(index, row, &desktop)
+                    .into_any_element()
             })
             .flex_1()
             .min_h_0()
@@ -55,30 +75,48 @@ impl Render for Timeline {
         );
         if disconnected || !following {
             body = body.child(
-                row().absolute().left_0().right_0().bottom(px(8.)).px(px(8.))
+                row()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(8.))
+                    .px(px(8.))
                     .justify_between()
                     .child(if disconnected {
-                        let notice = div().relative().rounded(px(8.)).px(px(8.)).py(px(4.)).bg(rgb(LIGHT))
-                            .text_color(rgb(MUTED)).child("连接中断 · 正在重连");
+                        let notice = div()
+                            .relative()
+                            .rounded(px(8.))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .bg(rgb(LIGHT))
+                            .text_color(rgb(MUTED))
+                            .child("连接中断 · 正在重连");
                         #[cfg(feature = "progress-replay")]
-                        let notice = notice.child(paint_probe(PaintedKind::Reconnecting, "正在重连"));
+                        let notice =
+                            notice.child(paint_probe(PaintedKind::Reconnecting, "正在重连"));
                         notice
                     } else {
                         div()
                     })
                     .children((!following).then(|| {
-                        let label = if self.unseen_updates { "有新内容 · 回到底部" } else { "回到底部" };
-                        let follow = button("follow-reply", true).relative()
-                            .bg(rgb(WHITE)).border_1().border_color(rgb(0xe5e5e5))
+                        let label = if self.unseen_updates {
+                            "有新内容 · 回到底部"
+                        } else {
+                            "回到底部"
+                        };
+                        let follow = button("follow-reply", true)
+                            .relative()
+                            .bg(rgb(WHITE))
+                            .border_1()
+                            .border_color(rgb(0xe5e5e5))
                             .child(label);
                         #[cfg(feature = "progress-replay")]
                         let follow = follow.child(paint_probe(PaintedKind::Follow, label));
-                        follow
-                            .on_click(cx.listener(move |timeline, _, _, cx| {
-                                scroll.set_follow_mode(FollowMode::Tail);
-                                timeline.unseen_updates = false;
-                                cx.notify();
-                            }))
+                        follow.on_click(cx.listener(move |timeline, _, _, cx| {
+                            scroll.set_follow_mode(FollowMode::Tail);
+                            timeline.unseen_updates = false;
+                            cx.notify();
+                        }))
                     })),
             );
         }
@@ -88,7 +126,9 @@ impl Render for Timeline {
 
 impl Desktop {
     pub(super) fn invalidate_timeline(&self, index: usize, cx: &mut Context<Self>) {
-        self.sessions[index].timeline.update(cx, |_, cx| cx.notify());
+        self.sessions[index]
+            .timeline
+            .update(cx, |_, cx| cx.notify());
     }
 
     pub(super) fn mark_timeline_content_changed(&self, index: usize, cx: &mut Context<Self>) {
@@ -99,7 +139,12 @@ impl Desktop {
         });
     }
 
-    pub(super) fn render_result(&self, index: usize, message: &Message, desktop: &Entity<Self>) -> Div {
+    pub(super) fn render_result(
+        &self,
+        index: usize,
+        message: &Message,
+        desktop: &Entity<Self>,
+    ) -> Div {
         let Some(id) = &message.identity else {
             return div();
         };
@@ -114,39 +159,77 @@ impl Desktop {
             MessageState::Reply { .. } => None,
         };
         if let Some(status) = status {
-            result = result.child(div().text_size(px(14.)).text_color(rgb(MUTED)).child(status.to_owned()));
+            result = result.child(
+                div()
+                    .text_size(px(14.))
+                    .text_color(rgb(MUTED))
+                    .child(status.to_owned()),
+            );
         }
-        if let Some(latest) = message.progress.tools.iter().rev()
+        if let Some(latest) = message
+            .progress
+            .tools
+            .iter()
+            .rev()
             .find(|tool| tool.status == ToolStatus::Running)
             .or_else(|| message.progress.tools.last())
         {
             let event = id.event_ref;
             let desktop = desktop.clone();
             let expanded = message.progress.expanded;
-            let summary = format!("{} {} · {}{}", if expanded { "▾" } else { "▸" },
-                latest.label().unwrap_or_default(), tool_status(latest.status),
-                if message.progress.tools.len() > 1 { format!(" · {} 个调用", message.progress.tools.len()) } else { String::new() });
-            let activity = button(format!("activity-{event}"), false).relative().child(summary.clone());
+            let summary = format!(
+                "{} {} · {}{}",
+                if expanded { "▾" } else { "▸" },
+                latest.label().unwrap_or_default(),
+                tool_status(latest.status),
+                if message.progress.tools.len() > 1 {
+                    format!(" · {} 个调用", message.progress.tools.len())
+                } else {
+                    String::new()
+                }
+            );
+            let activity = button(format!("activity-{event}"), false)
+                .relative()
+                .child(summary.clone());
             #[cfg(feature = "progress-replay")]
             let activity = activity.child(paint_probe(PaintedKind::Tool, summary));
-            result = result.child(row().child(activity
-                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                .on_click(move |_, _, cx| {
-                    desktop.update(cx, |app, cx| {
-                        if app.current == index && app.sessions[index].conversation.toggle_activity(event) {
-                            app.invalidate_timeline(index, cx);
-                        }
-                    });
-                })));
+            result = result.child(
+                row().child(
+                    activity
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                        .on_click(move |_, _, cx| {
+                            desktop.update(cx, |app, cx| {
+                                if app.current == index
+                                    && app.sessions[index].conversation.toggle_activity(event)
+                                {
+                                    app.invalidate_timeline(index, cx);
+                                }
+                            });
+                        }),
+                ),
+            );
             if expanded {
                 for tool in &message.progress.tools {
                     let started = jiff::Timestamp::from_millisecond(tool.started_at_ms)
-                        .map(|time| format!("{} UTC", time.strftime("%H:%M:%S"))).unwrap_or_default();
-                    let duration = tool.finished_at_ms
-                        .map(|end| format!(" · {} ms", end.saturating_sub(tool.started_at_ms).max(0)))
+                        .map(|time| format!("{} UTC", time.strftime("%H:%M:%S")))
                         .unwrap_or_default();
-                    let label = format!("{} · {} · {started}{duration}", tool.label().unwrap_or_default(), tool_status(tool.status));
-                    let detail = div().relative().pl(px(16.)).text_size(px(14.)).text_color(rgb(MUTED)).child(label.clone());
+                    let duration = tool
+                        .finished_at_ms
+                        .map(|end| {
+                            format!(" · {} ms", end.saturating_sub(tool.started_at_ms).max(0))
+                        })
+                        .unwrap_or_default();
+                    let label = format!(
+                        "{} · {} · {started}{duration}",
+                        tool.label().unwrap_or_default(),
+                        tool_status(tool.status)
+                    );
+                    let detail = div()
+                        .relative()
+                        .pl(px(16.))
+                        .text_size(px(14.))
+                        .text_color(rgb(MUTED))
+                        .child(label.clone());
                     #[cfg(feature = "progress-replay")]
                     let detail = detail.child(paint_probe(PaintedKind::Detail, label));
                     result = result.child(detail);
@@ -159,7 +242,13 @@ impl Desktop {
         };
         if let Some(text) = text {
             result = result
-                .child(div().mt(px(8.)).text_color(rgb(MUTED)).text_size(px(14.)).child("Hrafn"))
+                .child(
+                    div()
+                        .mt(px(8.))
+                        .text_color(rgb(MUTED))
+                        .text_size(px(14.))
+                        .child("Hrafn"),
+                )
                 .child(MessageText {
                     id: format!("reply-{}", id.event_ref).into(),
                     text,

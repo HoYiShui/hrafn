@@ -1,7 +1,7 @@
 use super::progress::MessageProgress;
 use crate::api::{
-    DialogueMessage, Discussion, MessageResult, MessageState, ProgressStage, Receipt, ResultProtocol,
-    ResultRead,
+    DialogueMessage, Discussion, MessageResult, MessageState, ProgressStage, Receipt,
+    ResultProtocol, ResultRead,
 };
 use gpui::{FollowMode, ListAlignment, ListState, px};
 use uuid::Uuid;
@@ -108,7 +108,9 @@ impl Message {
     }
 
     fn apply_result(&mut self, result: MessageResult, observation: u64) -> bool {
-        if observation <= self.observation || (!self.state.is_pending() && result.state.is_pending()) {
+        if observation <= self.observation
+            || (!self.state.is_pending() && result.state.is_pending())
+        {
             return false;
         }
         let mut state = result.state;
@@ -125,7 +127,9 @@ impl Message {
         self.result_checked = !state.is_pending();
         let changed = self.state != state;
         self.state = state;
-        let progress_changed = self.progress.apply_snapshot(snapshot, self.state.is_pending());
+        let progress_changed = self
+            .progress
+            .apply_snapshot(snapshot, self.state.is_pending());
         changed || progress_changed
     }
 }
@@ -246,6 +250,10 @@ impl Conversation {
                 message.state = MessageState::Unavailable;
                 message.progress.apply_snapshot(None, false) || changed
             }
+            ResultRead::Missing if protocol == ResultProtocol::Legacy => {
+                message.observation = observation;
+                message.progress.apply_snapshot(None, false)
+            }
             _ => false,
         };
         if changed {
@@ -264,7 +272,10 @@ impl Conversation {
 
     pub fn toggle_activity(&mut self, event_ref: Uuid) -> bool {
         if let Some((row, message)) = self.messages.iter_mut().enumerate().find(|(_, message)| {
-            message.identity.as_ref().is_some_and(|id| id.event_ref == event_ref)
+            message
+                .identity
+                .as_ref()
+                .is_some_and(|id| id.event_ref == event_ref)
                 && !message.progress.tools.is_empty()
         }) {
             message.progress.expanded = !message.progress.expanded;
@@ -311,8 +322,11 @@ mod tests {
         let mut state = state;
         state["progress"] = json!({"stage":stage,"tools":tools,"preview":preview});
         conversation.update_result(
-            &format!("request-{input}"), Uuid::from_u128(input),
-            result_for_tests(input, state), ResultProtocol::Progress, observation,
+            &format!("request-{input}"),
+            Uuid::from_u128(input),
+            result_for_tests(input, state),
+            ResultProtocol::Progress,
+            observation,
         )
     }
 
@@ -327,7 +341,15 @@ mod tests {
         let mut tool = json!({"tool_call_ref":Uuid::from_u128(100),"tool_name":"get_candles",
             "label":"查询 K 线","status":"running","started_at_ms":100,"finished_at_ms":null,
             "arguments":{"token":"synthetic-secret"},"result":{"raw":"ignored"}});
-        assert!(update_progress_for_tests(&mut c, 1, 2, pending.clone(), "processing", json!([tool, tool]), json!(null)));
+        assert!(update_progress_for_tests(
+            &mut c,
+            1,
+            2,
+            pending.clone(),
+            "processing",
+            json!([tool, tool]),
+            json!(null)
+        ));
         assert_eq!(c.messages[0].progress.tools.len(), 1);
         assert_eq!(c.messages[0].progress.tools[0].label(), Some("查询 K 线"));
         assert!(c.messages[1].progress.tools.is_empty());
@@ -335,16 +357,48 @@ mod tests {
         let running = tool.clone();
         tool["status"] = json!("failed");
         tool["finished_at_ms"] = json!(180);
-        assert!(update_progress_for_tests(&mut c, 1, 4, pending.clone(), "processing", json!([tool]), json!(null)));
-        assert!(!update_progress_for_tests(&mut c, 1, 3, pending.clone(), "processing", json!([running]), json!(null)));
-        assert!(!update_progress_for_tests(&mut c, 1, 5, pending, "processing", json!([running]), json!(null)));
+        assert!(update_progress_for_tests(
+            &mut c,
+            1,
+            4,
+            pending.clone(),
+            "processing",
+            json!([tool]),
+            json!(null)
+        ));
+        assert!(!update_progress_for_tests(
+            &mut c,
+            1,
+            3,
+            pending.clone(),
+            "processing",
+            json!([running]),
+            json!(null)
+        ));
+        assert!(!update_progress_for_tests(
+            &mut c,
+            1,
+            5,
+            pending,
+            "processing",
+            json!([running]),
+            json!(null)
+        ));
         assert_eq!(c.messages[0].progress.tools[0].status, ToolStatus::Failed);
         assert_eq!(c.messages[0].progress.tools[0].finished_at_ms, Some(180));
         assert!(c.messages[0].progress.expanded);
         let mut internal = tool.clone();
         internal["tool_name"] = json!("record_input_processing");
         internal["tool_call_ref"] = json!(Uuid::from_u128(101));
-        assert!(update_progress_for_tests(&mut c, 1, 6, json!({"state":"reply","text":"最终正文"}), "completed", json!([tool, internal]), json!(null)));
+        assert!(update_progress_for_tests(
+            &mut c,
+            1,
+            6,
+            json!({"state":"reply","text":"最终正文"}),
+            "completed",
+            json!([tool, internal]),
+            json!(null)
+        ));
         assert_eq!(c.messages[0].progress.tools.len(), 1);
         assert!(c.messages[0].progress.expanded);
     }
@@ -355,8 +409,17 @@ mod tests {
         c.merge(message_for_tests(1, json!({"state":"received"}), 1));
         let pending = json!({"state":"pending"});
         let mut snapshot = |observation, attempt, revision, text| {
-            let preview = json!({"attempt":Uuid::from_u128(attempt),"revision":revision,"text":text});
-            update_progress_for_tests(&mut c, 1, observation, pending.clone(), "processing", json!([]), preview)
+            let preview =
+                json!({"attempt":Uuid::from_u128(attempt),"revision":revision,"text":text});
+            update_progress_for_tests(
+                &mut c,
+                1,
+                observation,
+                pending.clone(),
+                "processing",
+                json!([]),
+                preview,
+            )
         };
         assert!(snapshot(2, 100, 1, "增"));
         assert!(snapshot(3, 100, 3, "增长后的完整临时正文"));
@@ -365,15 +428,49 @@ mod tests {
         assert!(snapshot(6, 101, 1, "新尝试"));
         assert!(!snapshot(7, 100, 4, "旧尝试迟到"));
         assert_eq!(c.messages[0].progress.preview().unwrap().as_ref(), "新尝试");
-        assert!(update_progress_for_tests(&mut c, 1, 8, pending.clone(), "processing", json!([]), json!(null)));
+        assert!(update_progress_for_tests(
+            &mut c,
+            1,
+            8,
+            pending.clone(),
+            "processing",
+            json!([]),
+            json!(null)
+        ));
         assert!(c.messages[0].progress.preview().is_none());
-        assert!(!update_progress_for_tests(&mut c, 1, 9, pending.clone(), "processing", json!([]),
-            json!({"attempt":Uuid::from_u128(101),"revision":2,"text":"迟到的撤回内容"})));
-        assert!(update_progress_for_tests(&mut c, 1, 10, pending, "processing", json!([]),
-            json!({"attempt":Uuid::from_u128(102),"revision":3,"text":"上游已公开的安全片段", "reasoning":"ignored"})));
-        assert!(update_progress_for_tests(&mut c, 1, 11, json!({"state":"reply","text":"断线后查回的完整正式正文"}),
-            "completed", json!([]), json!(null)));
-        assert_eq!(c.messages[0].state, MessageState::Reply { text: "断线后查回的完整正式正文".into() });
+        assert!(!update_progress_for_tests(
+            &mut c,
+            1,
+            9,
+            pending.clone(),
+            "processing",
+            json!([]),
+            json!({"attempt":Uuid::from_u128(101),"revision":2,"text":"迟到的撤回内容"})
+        ));
+        assert!(update_progress_for_tests(
+            &mut c,
+            1,
+            10,
+            pending,
+            "processing",
+            json!([]),
+            json!({"attempt":Uuid::from_u128(102),"revision":3,"text":"上游已公开的安全片段", "reasoning":"ignored"})
+        ));
+        assert!(update_progress_for_tests(
+            &mut c,
+            1,
+            11,
+            json!({"state":"reply","text":"断线后查回的完整正式正文"}),
+            "completed",
+            json!([]),
+            json!(null)
+        ));
+        assert_eq!(
+            c.messages[0].state,
+            MessageState::Reply {
+                text: "断线后查回的完整正式正文".into()
+            }
+        );
         assert!(c.messages[0].progress.preview().is_none());
         assert_eq!(c.messages.len(), 1);
     }
@@ -383,15 +480,48 @@ mod tests {
         let mut c = Conversation::default();
         c.merge(message_for_tests(1, json!({"state":"received"}), 1));
         let event = Uuid::from_u128(1);
-        assert!(!c.update_result("request-1", event, ResultRead::Missing, ResultProtocol::Legacy, 2));
+        assert!(!c.update_result(
+            "request-1",
+            event,
+            ResultRead::Missing,
+            ResultProtocol::Legacy,
+            2
+        ));
         assert_eq!(c.messages[0].state, MessageState::Received);
-        assert!(update_progress_for_tests(&mut c, 1, 3, json!({"state":"pending"}), "processing", json!([]),
-            json!({"attempt":Uuid::from_u128(100),"revision":1,"text":"等待撤回"})));
-        assert!(update_progress_for_tests(&mut c, 1, 4, json!({"state":"no_reply"}), "withdrawn", json!([]), json!(null)));
+        assert!(update_progress_for_tests(
+            &mut c,
+            1,
+            3,
+            json!({"state":"pending"}),
+            "processing",
+            json!([]),
+            json!({"attempt":Uuid::from_u128(100),"revision":1,"text":"等待撤回"})
+        ));
+        assert!(update_progress_for_tests(
+            &mut c,
+            1,
+            4,
+            json!({"state":"no_reply"}),
+            "withdrawn",
+            json!([]),
+            json!(null)
+        ));
         assert_eq!(c.messages[0].state, MessageState::Withdrawn);
         assert!(c.messages[0].progress.preview().is_none());
-        assert!(c.update_result("request-1", event, ResultRead::Inaccessible, ResultProtocol::Progress, 5));
-        assert!(!c.update_result("request-1", event, result_for_tests(1, json!({"state":"reply","text":"权限收回前的旧回包"})), ResultProtocol::Progress, 4));
+        assert!(c.update_result(
+            "request-1",
+            event,
+            ResultRead::Inaccessible,
+            ResultProtocol::Progress,
+            5
+        ));
+        assert!(!c.update_result(
+            "request-1",
+            event,
+            result_for_tests(1, json!({"state":"reply","text":"权限收回前的旧回包"})),
+            ResultProtocol::Progress,
+            4
+        ));
         assert_eq!(c.messages[0].state, MessageState::Unavailable);
         assert!(c.messages[0].progress.tools.is_empty());
     }
@@ -450,9 +580,21 @@ mod tests {
         a.merge(message_for_tests(3, received.clone(), 1));
         a.merge(message_for_tests(1, received.clone(), 2));
         b.merge(message_for_tests(3, received, 1));
-        a.update_result("request-3", Uuid::from_u128(1), result_for_tests(1, json!({"state":"no_reply"})), ResultProtocol::Legacy, 3);
+        a.update_result(
+            "request-3",
+            Uuid::from_u128(1),
+            result_for_tests(1, json!({"state":"no_reply"})),
+            ResultProtocol::Legacy,
+            3,
+        );
         assert_eq!(a.messages[1].state, MessageState::Received);
-        a.update_result("request-3", Uuid::from_u128(3), result_for_tests(3, json!({"state":"no_reply"})), ResultProtocol::Legacy, 4);
+        a.update_result(
+            "request-3",
+            Uuid::from_u128(3),
+            result_for_tests(3, json!({"state":"no_reply"})),
+            ResultProtocol::Legacy,
+            4,
+        );
         assert_eq!(a.messages[0].state, MessageState::Received);
         assert_eq!(a.messages[1].state, MessageState::NoReply);
         assert_eq!(b.messages[0].state, MessageState::Received);

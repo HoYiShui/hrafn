@@ -472,24 +472,33 @@ impl Desktop {
             .flex()
             .flex_col()
             .child(toolbar.flex_shrink_0())
-            .child(div().flex_1().min_h_0().child(entity.clone()))
+            .child(
+                div().flex_1().min_h_0().child(
+                    entity.clone().cached(StyleRefinement::default().size_full()),
+                ),
+            )
             .child(detail)
             .into_any_element()
     }
     fn chat(&self, cx: &Context<Self>) -> AnyElement {
         let s = &self.sessions[self.current];
-        let mut chat = div().flex().flex_col().flex_1().min_h_0().min_w_0();
-        if let Some(error) = &s.history_error {
-            chat = chat.child(
-                row()
-                    .gap(px(8.))
-                    .text_color(rgb(MUTED))
-                    .child(div().flex_1().child(format!("对话暂不可用 · {error}")))
-                    .child(button("retry-history", false).child("重试").on_click(
-                        cx.listener(|app, _, _, cx| app.load_history(app.current, None, cx)),
-                    )),
-            );
-        }
+        let mut chat = div().relative().flex().flex_col().flex_1().min_h_0().min_w_0();
+        let history_error = s.history_error.as_ref().map(|error| {
+            row()
+                .absolute()
+                .top(px(8.))
+                .right(px(8.))
+                .max_w_full()
+                .rounded(px(8.))
+                .bg(rgb(LIGHT))
+                .px(px(8.))
+                .gap(px(8.))
+                .text_color(rgb(MUTED))
+                .child(div().min_w_0().child(format!("对话暂不可用 · {error}")))
+                .child(button("retry-history", false).child("重试").on_click(
+                    cx.listener(|app, _, _, cx| app.load_history(app.current, None, cx)),
+                ))
+        });
         if let Some(before) = s.conversation.next_before {
             chat = chat.child(
                 row().justify_center().flex_shrink_0().child(
@@ -522,9 +531,11 @@ impl Desktop {
                             "暂无可读消息"
                         }),
                 )
+                .children(history_error)
                 .into_any_element();
         }
         chat.child(div().flex_1().min_h_0().min_w_0().child(s.timeline.clone()))
+            .children(history_error)
             .into_any_element()
     }
     pub(super) fn message(&self, index: usize, n: usize, desktop: &Entity<Self>) -> Div {

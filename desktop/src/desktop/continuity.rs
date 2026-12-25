@@ -271,6 +271,7 @@ impl Desktop {
             return;
         };
         let request = pending.request_id;
+        let access_generation = s.result_poll.access_generation;
         if !state.sending.insert(request) {
             return;
         }
@@ -298,7 +299,9 @@ impl Desktop {
                 state.sending.remove(&request);
                 match response {
                     Ok(SendOutcome::Accepted(receipt)) => {
-                        app.record_receipt(index, request, receipt, cx)
+                        if s.result_poll.access_generation == access_generation {
+                            app.record_receipt(index, request, receipt, cx);
+                        }
                     }
                     Ok(SendOutcome::Rejected(error)) => {
                         if state.data.set_rejection(request, Some(error)) {
@@ -361,6 +364,7 @@ impl Desktop {
             return;
         }
         state.checking_receipts = true;
+        let access_generation = s.result_poll.access_generation;
         let task = cx.background_spawn(async move {
             let mut receipts = Vec::new();
             for request in requests {
@@ -380,6 +384,9 @@ impl Desktop {
                     .online_mut()
                     .expect("loaded draft");
                 state.checking_receipts = false;
+                if app.sessions[index].result_poll.access_generation != access_generation {
+                    return;
+                }
                 for (request, receipt) in receipts {
                     app.record_receipt(index, request, receipt, cx);
                 }

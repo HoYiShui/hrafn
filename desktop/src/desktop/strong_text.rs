@@ -51,10 +51,21 @@ mod tests {
 
     #[test]
     fn applies_matched_strong_and_preserves_literal_stars() {
-        let source: SharedString = "约 **712 美元**，__含手续费__。`**代码**`、\\**字面星号、**未完\n\n```\n**原样**\n```".into();
+        let source: SharedString =
+            "约 **712 美元**，__含手续费__。`**代码**`、\\**字面星号、**未完\n\n```\n**原样**\n```"
+                .into();
         let (text, ranges) = format_strong_text(source.clone());
-        assert_eq!(text.as_ref(), "约 712 美元，含手续费。`**代码**`、\\**字面星号、**未完\n\n```\n**原样**\n```");
-        assert_eq!(ranges.iter().map(|range| &text[range.clone()]).collect::<Vec<_>>(), ["712 美元", "含手续费"]);
+        assert_eq!(
+            text.as_ref(),
+            "约 712 美元，含手续费。`**代码**`、\\**字面星号、**未完\n\n```\n**原样**\n```"
+        );
+        assert_eq!(
+            ranges
+                .iter()
+                .map(|range| &text[range.clone()])
+                .collect::<Vec<_>>(),
+            ["712 美元", "含手续费"]
+        );
         assert!(source.contains("**712 美元**"));
     }
 
@@ -62,6 +73,12 @@ mod tests {
     fn formats_nested_and_adjacent_strong_with_utf8_ranges() {
         let (text, ranges) = format_strong_text("**甲 __乙__**，**丙**".into());
         assert_eq!(text.as_ref(), "甲 乙，丙");
-        assert_eq!(ranges.iter().map(|range| &text[range.clone()]).collect::<Vec<_>>(), ["甲 乙", "丙"]);
+        assert_eq!(
+            ranges
+                .iter()
+                .map(|range| &text[range.clone()])
+                .collect::<Vec<_>>(),
+            ["甲 乙", "丙"]
+        );
     }
 }

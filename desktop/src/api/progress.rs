@@ -1,5 +1,5 @@
-use super::*;
 use super::dialogue::{MessageResult, read_message_result, result_path};
+use super::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ResultProtocol {
@@ -87,7 +87,13 @@ pub struct ReplyPreview {
 
 #[derive(Deserialize)]
 struct ResultError {
-    error: String,
+    schema_version: u64,
+    error: ResultErrorCode,
+}
+
+#[derive(Deserialize)]
+struct ResultErrorCode {
+    code: String,
 }
 
 impl Client {
@@ -95,9 +101,14 @@ impl Client {
     pub(crate) fn local_replay_client(port: u16) -> Self {
         Self {
             port,
-            agent: ureq::Agent::new_with_config(ureq::Agent::config_builder()
-                .proxy(None).max_redirects(0).http_status_as_error(false)
-                .timeout_global(Some(Duration::from_secs(1))).build()),
+            agent: ureq::Agent::new_with_config(
+                ureq::Agent::config_builder()
+                    .proxy(None)
+                    .max_redirects(0)
+                    .http_status_as_error(false)
+                    .timeout_global(Some(Duration::from_secs(1)))
+                    .build(),
+            ),
             base: format!("http://127.0.0.1:{port}"),
             authorization: HeaderValue::from_static("Bearer synthetic-replay"),
         }
@@ -110,31 +121,37 @@ impl Client {
         protocol: &mut ResultProtocol,
     ) -> Result<ResultRead, String> {
         let path = result_path(session, request)?;
-        let mut response = self.get(&if *protocol == ResultProtocol::Legacy {
-            path.clone()
-        } else {
+        let mut queried_progress = *protocol != ResultProtocol::Legacy;
+        let mut response = self.get(&if queried_progress {
             format!("{path}&progress=1")
+        } else {
+            path.clone()
         })?;
-        if *protocol != ResultProtocol::Legacy && response.status() == StatusCode::BAD_REQUEST {
-            if read_json::<ResultError>(response, StatusCode::BAD_REQUEST)?.error != "INVALID_SCOPE" {
+        if queried_progress && response.status() == StatusCode::BAD_REQUEST {
+            let error = read_json::<ResultError>(response, StatusCode::BAD_REQUEST)?;
+            if error.schema_version != 1 || error.error.code != "INVALID_SCOPE" {
                 return Err(status_error(StatusCode::BAD_REQUEST));
             }
             response = self.get(&path)?;
-            // A valid ordinary lookup confirms compatibility even before the input enters a Run.
+            queried_progress = false;
             if matches!(response.status(), StatusCode::OK | StatusCode::NOT_FOUND) {
                 *protocol = ResultProtocol::Legacy;
             }
+        } else if queried_progress && response.status() == StatusCode::NOT_FOUND {
+            // An archived Session can still have an authorized ordinary result.
+            response = self.get(&path)?;
+            queried_progress = false;
         }
         match response.status() {
             StatusCode::NOT_FOUND => Ok(ResultRead::Missing),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Ok(ResultRead::Inaccessible),
             _ => {
                 let result = read_message_result(response)?;
-                *protocol = if result.progress.is_some() {
-                    ResultProtocol::Progress
-                } else {
-                    ResultProtocol::Legacy
-                };
+                if result.progress.is_some() {
+                    *protocol = ResultProtocol::Progress;
+                } else if queried_progress {
+                    *protocol = ResultProtocol::Legacy;
+                }
                 Ok(ResultRead::Found(result))
             }
         }
