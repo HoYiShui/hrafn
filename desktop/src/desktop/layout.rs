@@ -12,13 +12,13 @@ use ely_core::{
 };
 use gpui::prelude::FluentBuilder;
 
-const INK: u32 = 0x181818;
-const MUTED: u32 = 0x6a6a6a;
+pub(super) const INK: u32 = 0x181818;
+pub(super) const MUTED: u32 = 0x6a6a6a;
 const ACCENT: u32 = 0x177fa9;
 const LIGHT: u32 = 0xf5f5f5;
 const WHITE: u32 = 0xffffff;
 
-fn row() -> Div {
+pub(super) fn row() -> Div {
     div().flex().items_center()
 }
 fn icon(data: &'static [u8]) -> Div {
@@ -27,7 +27,7 @@ fn icon(data: &'static [u8]) -> Div {
         .size(px(24.))
         .child(svg().data(data).size(px(18.)).text_color(rgb(MUTED)))
 }
-fn button(id: impl Into<ElementId>, chosen: bool) -> Stateful<Div> {
+pub(super) fn button(id: impl Into<ElementId>, chosen: bool) -> Stateful<Div> {
     row()
         .id(id)
         .cursor_pointer()
@@ -288,7 +288,7 @@ impl Desktop {
                     .window_control_area(WindowControlArea::Drag)
                     .child(title(self.sessions[self.current].name.clone())),
             )
-            .child(controls)
+            .child(controls.child(self.watch_button(cx)))
     }
     fn chart(&self, width: Pixels, cx: &Context<Self>) -> AnyElement {
         let s = &self.sessions[self.current];
@@ -897,7 +897,8 @@ impl Render for Desktop {
                         .flex_col()
                         .child(div().px(px(24.)).child(self.header(width, layout, cx)))
                         .child(body),
-                ),
+                )
+                .children(self.watch_panel(cx)),
         )
     }
 }

@@ -7,11 +7,11 @@ use ureq::http::{HeaderValue, Response, StatusCode, header};
 use uuid::Uuid;
 
 mod dialogue;
+pub(crate) mod watch;
 pub use dialogue::{
     DialogueMessage, Discussion, HistoryError, MessageState, Receipt, SendOutcome, SessionPage,
 };
 
-// A page can contain 50 inputs and their model replies.
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 const CANDLE_COUNT: usize = 100;
 const CANDLE_INTERVAL_MS: i64 = 3_600_000;

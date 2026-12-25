@@ -353,18 +353,20 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
 }
 
 fn main() {
-    assert!(
-        std::env::var_os("HRAFN_DESKTOP_SESSIONS").is_none()
-            && std::env::var_os("API_AUTH_TOKEN").is_none(),
-        "window example is offline only"
-    );
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    let online = args.next_if(|arg| arg == "--watch").is_some();
+    assert_eq!(std::env::var_os("HRAFN_DESKTOP_SESSIONS").is_some(),online, "use --watch with an isolated Core");
+    assert_eq!(std::env::var_os("API_AUTH_TOKEN").is_some(),online, "online replay requires the isolated Core credential");
     let output = std::path::PathBuf::from(args.next().expect("new screenshot directory"));
     std::fs::create_dir(&output).unwrap();
     launch::run(move |desktop, cx| {
         let handle: AnyWindowHandle = desktop.into();
         cx.spawn(async move |cx| {
             for command in args {
+                if let Some(ms) = command.strip_prefix("wait,") {
+                    cx.background_executor().timer(std::time::Duration::from_millis(ms.parse().unwrap())).await;
+                    continue;
+                }
                 if let Some(mode) = command.strip_prefix("bench,") {
                     window_replay::benchmark(desktop, cx, mode, &output).await;
                     continue;

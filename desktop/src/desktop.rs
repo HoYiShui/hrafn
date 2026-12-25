@@ -13,6 +13,7 @@ mod conversation;
 mod layout;
 mod online;
 mod state;
+mod watch;
 mod workspace;
 
 use continuity::Continuity;
@@ -30,6 +31,7 @@ struct HistoryChart {
 struct Session {
     name: String,
     remote: Option<(Client, Uuid)>,
+    watch: watch::WatchPanel,
     field: Entity<TextInput>,
     chart: Option<Entity<Chart>>,
     history_chart: Option<HistoryChart>,
@@ -146,6 +148,7 @@ impl Desktop {
         self.sessions.push(Session {
             name,
             remote,
+            watch: watch::WatchPanel::default(),
             field,
             chart,
             history_chart: None,
@@ -200,6 +203,7 @@ impl Desktop {
         }
         self.cancel_chart_interaction(cx);
         let previous = &mut self.sessions[self.current];
+        previous.watch.open = false;
         previous.resume_composer_focus = previous.field.read(cx).focus().is_focused(window);
         self.current = index;
         let session = &self.sessions[index];
