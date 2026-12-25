@@ -4,11 +4,13 @@
 
 双击 **Hrafn.app**。也可以打开 **Hrafn.dmg**，直接从镜像启动。默认显示两条离线示例会话。K 线由程序生成，发送只写入本次窗口的聊天记录，不访问网络，也没有 Agent 回复。
 
-1. 选 **Long Position** 或 **Short Position**。在图上按下确定入场点，拖到另一端后松开。横向距离决定时间范围，纵向距离决定止盈幅度。单击可使用默认范围。初始止损距离是止盈距离的一半。
+1. 选 **多头** 或 **空头**。在图上按下确定入场点，拖到另一端后松开。横向距离决定时间范围，纵向距离决定止盈幅度。单击可使用默认范围。初始止损距离是止盈距离的一半。
 2. 拖动三条线分别调整止盈、入场、止损。拖动入场线两端调整时间。拖动填色区移动整个标注。
-3. 输入框自动附上新标注。点附件的 **×** 仅移除附件。点图形后选 **Add to Chat** 可再次附加。垃圾桶会移除图形和它的草稿附件。
+3. 输入框自动附上新标注。点附件的 **×** 仅移除附件。点图形后选 **加入对话** 可再次附加。垃圾桶会移除图形和它的草稿附件。
 4. 输入问题，按 Enter 发送，Shift+Enter 换行。每条消息最多附加 8 个标注。也可以只发标注。发送前的改动会同步到附件。
-5. 在 **Chat** 点历史附件，查看发送时的只读快照。点 **返回当前图表** 恢复之前的视口。切换会话不会串用草稿、附件或图形。
+5. 在对话中点历史附件，查看发送时的只读快照。点 **返回当前图表** 恢复之前的视口。切换会话不会串用草稿、附件或图形。
+
+宽窗可拖动对话与图表间的分隔线，也可以点 **收起图表**。窄窗用 **对话** 与 **图表** 切换。点历史附件时会保留输入焦点和已读位置。
 
 离线示例只显示本次打开窗口后发送的消息。退出会清空示例的草稿、图形和对话。
 
@@ -39,11 +41,19 @@
 
 Core 禁止该输入创建、替换或确认订单提案。**没有附件的普通消息仍沿用原 Session 权限。** 已收件和处理中分别显示。桌面按原请求 ID 核对结果。
 
+## 进度、回复和跟进
+
+点 **刷新会话** 重新查询可读会话。消息会显示收件和处理状态。有工具记录时，点击工具名称展开时间与耗时。向上滚动或拖选文字会暂停跟随。点 **回到底部** 继续跟随。终态以 Core 返回的可读结果为准。网络中断后自动重查。失去访问权限时，桌面会从窗口移除对应会话的历史、旧图和跟进记录，保留本机草稿。
+
+流式正文默认关闭。给这个分支的 Core 进程设置 `HRAFN_SESSION_MESSAGES_STREAM=true`，使用支持 Messages 流式响应的开发配置。断线后可继续查看当前预览或查回正式结果。预览只保存在内存，Core 重启可能丢失。遇到明确失败时，先查看提示和原输入状态。旧版 Core 若只提供普通结果，桌面会退回普通查询。
+
+**跟进** 按当前会话读取 Watch 提醒。点 **刷新** 重新读取，可向前翻页。计划由后端处理。关闭桌面时需保持 Core 和 Agent 运行。面板仅供回看。
+
 ## 恢复在线草稿和未决发送
 
-每个在线 Session 保存已提交的输入文字、草稿标注和原行情截止时间。输入法尚在组合的文字在提交候选词后保存。默认保存在 `~/Library/Application Support/Hrafn/Desktop`，按本机 API 端口和 Session UUID 隔离。验收时可用 `HRAFN_DESKTOP_STATE_DIR` 指定另一个私有目录。状态文件保存草稿、待核实请求和被拒绝的原请求。API 令牌留在进程内存里。
+每个在线 Session 保存已提交的输入文字、草稿标注和原行情截止时间。输入法尚在组合的文字在提交候选词后保存。默认保存在 `~/Library/Application Support/Hrafn/Desktop`，按本机 API 端口和 Session UUID 隔离。同一端口若切到另一套库并复用相同的会话 UUID，请为两套环境分别设置状态目录。验收时可用 `HRAFN_DESKTOP_STATE_DIR` 指定另一个私有目录。状态文件保存草稿、待核实请求和被拒绝的原请求。API 令牌留在进程内存里。
 
-先保存原请求和 `Idempotency-Key`，再发送。连接中断或超时后，桌面会查原回执，重开也会继续查。状态仍显示 **收件待核实** 时，可点 **重试原发送**。桌面先查回执，查到就合并到历史，查不到才用原请求和原键提交。Core 明确拒绝的请求显示 **发送被拒绝**，原正文和标注仍可单独重试。更改草稿后可继续写下一条，迟到的旧回执会保留新草稿。
+先保存原请求和 `Idempotency-Key`，再发送。连接中断或超时后，桌面会查原回执，重开也会继续查。状态仍显示 **收件待核实** 时，可点 **重试原发送**。桌面先查回执，查到就合并到历史，确认没有回执时才用原请求和原键提交。已授权历史先到时也会按请求 ID、正文及附件确认收件。Core 明确拒绝的请求显示 **发送被拒绝**，原正文和标注仍可单独重试。更改草稿后可继续写下一条，迟到的旧回执会保留新草稿。
 
 ## 在 Apple Silicon 上构建与验收
 
@@ -55,21 +65,26 @@ cargo build --locked
 ./scripts/package.sh target/debug/hrafn-desktop target/trial
 ```
 
-`target/trial` 必须不存在。脚本创建本地 ad hoc 签名的 App 和包含 Applications 链接的 DMG，不会安装或公证。下列命令在独立的原生窗口复验离线流程。先取消 `HRAFN_DESKTOP_SESSIONS` 和 `API_AUTH_TOKEN`，截图目录也必须不存在。
+`target/trial` 必须不存在。脚本创建本地 ad hoc 签名的 App 和包含 Applications 链接的 DMG。未安装或公证。
+
+在工作树根目录执行 `mise exec -- pnpm check`。下列回放在 `desktop/` 下运行。程序会打开后台原生窗口，使用独立的输出目录。需要已解锁且能绘制的图形会话。
 
 ```sh
-cargo run --locked --example window -- target/shots \
-  move,700,100 shot,default move,756,338 shot,hover \
-  wheel,756,338,3 pinch,756,338,0.6 shot,zoom hscroll,756,338,160 shot,pan \
-  down,1100,309 drag,1100,200 up,1100,200 shot,manual double,1100,245 \
-  click,836,94 click,1128,92 shot,settings click,1010,137 shot,no-grid \
-  click,1060,338 click,602,100 shot,reset \
-  click,929,92 down,404,336 drag,580,198 up,580,198 \
-  click,1040,92 down,758,272 drag,940,420 up,940,420 \
-  click,382,675 mark,zhisun shot,composition commit,止损放在哪里？ shot,draft \
-  key,enter shot,chat click,414,158 resize,912,624 shot,history
+cargo build --locked --example window
+bash scripts/replay-workspace.sh
+mise exec -- node scripts/replay-receipts.mjs
+bash scripts/benchmark-d02.sh target/bench-workspace
+cargo build --locked --features progress-replay --example window
+(
+  unset API_AUTH_TOKEN HRAFN_DESKTOP_SESSIONS
+  export HRAFN_DESKTOP_BACKGROUND=1
+  export HRAFN_DESKTOP_STATE_DIR="$PWD/target/local-progress-only"
+  target/debug/examples/window --progress-replay
+  target/debug/examples/window --progress-replay --narrow
+  target/debug/examples/window --progress-replay --legacy
+)
 ```
 
-验收入口按 1184 × 784 窗口的逻辑像素派发事件。`mark` 和 `commit` 调用 AppKit 文本输入接口，不选择系统输入法或操作候选窗。它不编入交付的 App。仓库检查在工作树根目录执行 `mise exec -- pnpm check`。
+工作区回放覆盖单笔及双笔标注、旧图、长消息、滚动、宽窄切换和组合输入。`mark` 和 `commit` 调用 AppKit 文本输入接口，未操作系统候选窗。收件回放在本机临时端口模拟回包顺序，核对重开前后的消息、附件和磁盘草稿。打开旧图的基准比较主干和当前代码，输出目录须为新路径。进度回放记录工具、正文和旧协议延迟，入口仅编进示例程序。详见[本轮实测](../docs/DESKTOP_VERIFICATION.md)。
 
 Geist 字体按 [OFL](assets/OFL.txt) 使用。Reicon 的 Outline 图标按 [MIT](assets/REICON-LICENSE) 使用。
