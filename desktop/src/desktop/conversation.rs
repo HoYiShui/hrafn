@@ -88,7 +88,9 @@ impl Message {
         if observation < self.observation
             || self.state == state
             || (state == MessageState::NoReply && self.state == MessageState::Withdrawn)
-            || (!self.state.is_pending() && state.is_pending())
+            || (!self.state.is_pending()
+                && self.state != MessageState::Unavailable
+                && state.is_pending())
             || (self.state == MessageState::Pending && state == MessageState::Received)
         {
             return false;
@@ -97,8 +99,8 @@ impl Message {
         // Drop its preview immediately, and keep asking for the authoritative result and tools.
         self.state = state;
         self.result_checked = false;
+        self.observation = observation;
         if !self.state.is_pending() {
-            self.observation = observation;
             self.progress.clear_preview();
             if self.state == MessageState::Unavailable {
                 self.progress.apply_snapshot(None, false);
@@ -524,6 +526,36 @@ mod tests {
         ));
         assert_eq!(c.messages[0].state, MessageState::Unavailable);
         assert!(c.messages[0].progress.tools.is_empty());
+    }
+
+    #[test]
+    fn authorized_history_resumes_a_missing_result_without_rolling_back_a_reply() {
+        let mut c = Conversation::default();
+        let event = Uuid::from_u128(1);
+        c.merge(message_for_tests(1, json!({"state":"received"}), 1));
+        assert!(c.update_result(
+            "request-1",
+            event,
+            ResultRead::Missing,
+            ResultProtocol::Progress,
+            3
+        ));
+        assert_eq!(c.messages[0].state, MessageState::Unavailable);
+        c.merge(message_for_tests(1, json!({"state":"pending"}), 2));
+        assert_eq!(c.messages[0].state, MessageState::Unavailable);
+        c.merge(message_for_tests(1, json!({"state":"pending"}), 4));
+        assert_eq!(c.messages[0].state, MessageState::Pending);
+        assert!(!c.messages[0].result_checked);
+        let reply = json!({"state":"reply", "text":"已恢复"});
+        assert!(c.update_result(
+            "request-1",
+            event,
+            result_for_tests(1, reply),
+            ResultProtocol::Progress,
+            5
+        ));
+        c.merge(message_for_tests(1, json!({"state":"pending"}), 6));
+        assert!(matches!(c.messages[0].state, MessageState::Reply { .. }));
     }
 
     #[test]

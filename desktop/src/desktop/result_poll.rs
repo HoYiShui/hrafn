@@ -15,7 +15,8 @@ pub(super) struct ResultPoll {
     from: usize,
     protocol: ResultProtocol,
     legacy_probe: Option<Instant>,
-    next_legacy_read: Option<Instant>,
+    next_read: Option<Instant>,
+    waiting_since: Option<Instant>,
     pub disconnected: bool,
 }
 
@@ -23,6 +24,27 @@ impl ResultPoll {
     pub fn cancel(&mut self) {
         // Keep the in-flight slot occupied until the transport actually returns.
         self.generation += 1;
+        self.next_read = None;
+        self.waiting_since = None;
+    }
+
+    fn schedule_read(&mut self, now: Instant, waiting_for_admission: bool) {
+        let waiting = if waiting_for_admission {
+            now.duration_since(*self.waiting_since.get_or_insert(now))
+        } else {
+            self.waiting_since = None;
+            Duration::ZERO
+        };
+        self.next_read = if self.protocol == ResultProtocol::Legacy {
+            self.legacy_probe.get_or_insert(now + LEGACY_PROBE_INTERVAL);
+            Some(now + LEGACY_INTERVAL)
+        } else if self.disconnected {
+            Some(now + Duration::from_secs(1))
+        } else if waiting >= Duration::from_secs(5) {
+            Some(now + Duration::from_millis(300))
+        } else {
+            None
+        };
     }
 }
 
@@ -64,7 +86,7 @@ impl Desktop {
         };
         let poll = &mut s.result_poll;
         let now = Instant::now();
-        if poll.loading || poll.next_legacy_read.is_some_and(|next| now < next) {
+        if poll.loading || poll.next_read.is_some_and(|next| now < next) {
             return;
         }
         let messages = &s.conversation.messages;
@@ -122,13 +144,6 @@ impl Desktop {
                     return;
                 }
                 poll.protocol = protocol;
-                if protocol == ResultProtocol::Legacy {
-                    let now = Instant::now();
-                    poll.next_legacy_read = Some(now + LEGACY_INTERVAL);
-                    poll.legacy_probe.get_or_insert(now + LEGACY_PROBE_INTERVAL);
-                } else {
-                    poll.next_legacy_read = None;
-                }
                 let connection_changed = poll.disconnected != disconnected;
                 let mut content_changed = false;
                 if poll.disconnected && !disconnected {
@@ -147,6 +162,15 @@ impl Desktop {
                         s.conversation
                             .update_result(&request, event, read, protocol, observation);
                 }
+                let mut pending = s
+                    .conversation
+                    .messages
+                    .iter()
+                    .filter(|m| m.state.is_pending())
+                    .peekable();
+                let waiting = pending.peek().is_some()
+                    && pending.all(|m| m.state == crate::api::MessageState::Received);
+                poll.schedule_read(Instant::now(), waiting);
                 if content_changed {
                     app.mark_timeline_content_changed(index, cx);
                 } else if connection_changed {
@@ -155,5 +179,34 @@ impl Desktop {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Duration, Instant, LEGACY_INTERVAL, LEGACY_PROBE_INTERVAL, ResultPoll, ResultProtocol,
+    };
+
+    #[test]
+    fn slow_polling_stops_when_processing_begins_or_session_changes() {
+        let mut poll = ResultPoll::default();
+        let start = Instant::now();
+        poll.schedule_read(start, true);
+        assert!(poll.next_read.is_none());
+        let later = start + Duration::from_secs(6);
+        poll.schedule_read(later, true);
+        assert_eq!(poll.next_read, Some(later + Duration::from_millis(300)));
+        poll.schedule_read(later, false);
+        assert!(poll.next_read.is_none());
+        poll.disconnected = true;
+        poll.schedule_read(later, false);
+        assert_eq!(poll.next_read, Some(later + Duration::from_secs(1)));
+        poll.cancel();
+        assert!(poll.next_read.is_none());
+        poll.protocol = ResultProtocol::Legacy;
+        poll.schedule_read(later, false);
+        assert_eq!(poll.next_read, Some(later + LEGACY_INTERVAL));
+        assert_eq!(poll.legacy_probe, Some(later + LEGACY_PROBE_INTERVAL));
     }
 }

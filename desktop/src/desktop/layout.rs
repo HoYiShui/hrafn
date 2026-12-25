@@ -183,19 +183,20 @@ impl Desktop {
         let offline = sessions.filter(|(_, s)| s.remote.is_none());
         if self.discovery.is_some() {
             if self.discovery_loading {
-                list = list.child(div().mx(px(12.)).my(px(12.)).child("正在读取 Sessions"));
+                list = list.child(div().mx(px(12.)).my(px(12.)).child("正在读取会话"));
             } else if let Some(error) = &self.discovery_error {
                 list = list.child(div().mx(px(12.)).child(error.clone())).child(
                     button("retry-discovery", false)
-                        .child("重新发现 Sessions")
+                        .child("重新读取会话")
                         .on_click(
                             cx.listener(|app, _, window, cx| app.discover_sessions(window, cx)),
                         ),
                 );
-            } else if online.clone().next().is_none() {
+            } else {
+                let label = if online.clone().next().is_none() { "暂无在线会话 · 刷新" } else { "刷新会话" };
                 list = list.child(
                     button("refresh-discovery", false)
-                        .child("暂无在线 Session · 刷新")
+                        .child(label)
                         .on_click(
                             cx.listener(|app, _, window, cx| app.discover_sessions(window, cx)),
                         ),
@@ -692,7 +693,7 @@ impl Desktop {
                                 .truncate()
                                 .child(pending.message().text),
                         )
-                        .when(!sending, |r| {
+                        .when(!sending && s.ready, |r| {
                             r.child(
                                 button(request, false)
                                     .tooltip(Tooltip::text(receipt_status))

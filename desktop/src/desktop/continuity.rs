@@ -61,6 +61,18 @@ impl OnlineDraft {
     }
 }
 
+// A discussion has one candle cutoff. Editing text or removing an attachment
+// keeps the saved snapshot. New or edited drawings belong to the current chart.
+fn draft_cutoff(saved: Option<&Discussion>, current: i64, marks: &[Annotation]) -> i64 {
+    let Some(saved) = saved else { return current };
+    let mut remaining = saved.annotations.iter();
+    if marks.iter().all(|mark| remaining.any(|old| old == mark)) {
+        saved.as_of_ms
+    } else {
+        current
+    }
+}
+
 impl Session {
     pub(super) fn draft_discussion(&self, cx: &App) -> Option<Discussion> {
         let saved = self
@@ -72,8 +84,10 @@ impl Session {
         };
         let chart = chart.read(cx);
         let marks = chart.drawings.snapshot();
-        (!marks.is_empty())
-            .then(|| Discussion::btc(saved.map_or(chart.as_of_ms, |d| d.as_of_ms), marks))
+        (!marks.is_empty()).then(|| {
+            let cutoff = draft_cutoff(saved, chart.as_of_ms, &marks);
+            Discussion::btc(cutoff, marks)
+        })
     }
 
     fn capture_draft(&mut self, cx: &App) -> bool {
@@ -246,6 +260,9 @@ impl Desktop {
     }
 
     pub(super) fn retry_submission(&mut self, index: usize, request: Uuid, cx: &mut Context<Self>) {
+        if !self.sessions[index].ready {
+            return;
+        }
         if let Some(pending) = self.sessions[index]
             .continuity
             .online()
@@ -338,7 +355,10 @@ impl Desktop {
         let Some(state) = s.continuity.online_mut() else {
             return;
         };
-        if state.checking_receipts || state.data.pending.is_empty() {
+        if (s.result_poll.access_generation > 0 && !s.ready)
+            || state.checking_receipts
+            || state.data.pending.is_empty()
+        {
             return;
         }
         let len = state.data.pending.len();
@@ -438,4 +458,30 @@ impl Desktop {
 enum Submission {
     New,
     Retry,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Annotation, Discussion, draft_cutoff};
+    use crate::annotation::Direction;
+
+    #[test]
+    fn restored_marks_keep_cutoff_until_a_drawing_is_added_or_edited() {
+        let old = Annotation {
+            direction: Direction::Long,
+            start_ms: 10,
+            end_ms: 20,
+            entry: 90,
+            take_profit: 100,
+            stop_loss: 85,
+        };
+        let other = Annotation { entry: 92, ..old };
+        let later = Annotation { end_ms: 35, ..old };
+        let saved = Discussion::btc(25, vec![old, other]);
+        assert_eq!(draft_cutoff(Some(&saved), 40, &[old, other]), 25);
+        assert_eq!(draft_cutoff(Some(&saved), 40, &[other]), 25);
+        assert_eq!(draft_cutoff(Some(&saved), 40, &[old, other, later]), 40);
+        assert_eq!(draft_cutoff(Some(&saved), 40, &[later, other]), 40);
+        assert_eq!(draft_cutoff(Some(&saved), 40, &[old, old]), 40);
+    }
 }
