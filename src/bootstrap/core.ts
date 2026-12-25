@@ -3,13 +3,14 @@ import { route_model_invocation } from "./model-invoker.js";
 import { route_credentials } from "../adapters/http/credentials.js";
 import { credential_path } from "../contracts/credentials.js";
 import { once } from "node:events";
+import { HyperliquidLiveMarket } from "../adapters/exchanges/hyperliquid/public-live.js";
 import { create_hyperliquid_market } from "../adapters/exchanges/hyperliquid/public-market.js";
 import type { TestnetSignerPermissionsReader } from "../adapters/exchanges/hyperliquid/testnet-info.js";
 import { create_simulator_sender } from "../adapters/exchanges/simulator/client.js";
 import { simulator_fill_quantities } from "../adapters/exchanges/simulator/protocol.js";
 import { route_api_request } from "../adapters/http/api.js";
 import { create_exchange_route } from "../adapters/http/exchange-connections.js";
-import { market_candles_path, route_market_candles } from "../adapters/http/market.js";
+import { create_market_candles_route, market_candles_path, market_live_path, route_market_live } from "../adapters/http/market.js";
 import { is_exchange_management_path, legacy_exchange_account } from "../contracts/exchange-connections.js";
 import { create_model_config_route } from "../adapters/http/model-config.js";
 import { create_model_provider_route } from "../adapters/http/model-provider.js";
@@ -47,6 +48,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
     const simulation = port && send_token ? { sender: create_simulator_sender({ port, token: send_token }),
       fault: config.HRAFN_SIM_FAULT ?? "normal", ...(fills && { fill_quantities: simulator_fill_quantities.parse(fills.split(",")) }) } : undefined;
     const market = create_hyperliquid_market(config.HRAFN_MARKET === "hyperliquid");
+    using live_market = new HyperliquidLiveMarket(market.enabled);
     const configured_grants = config.HRAFN_HL_TESTNET_GRANT;
     const grants = config.HRAFN_HL_TESTNET_EXECUTE === "true" && configured_grants ? [configured_grants].flat() : [];
     const notify_testnet = config.HRAFN_HL_TESTNET_NOTIFY === "true";
@@ -82,6 +84,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
       const route_model_config = create_model_config_route(db, config.HRAFN_CONFIG_DIR);
       const route_model_provider = create_model_provider_route(db, config.HRAFN_CONFIG_DIR, route_model_config);
       const previews = config.HRAFN_SESSION_MESSAGES_STREAM ? new SessionPreviews() : undefined;
+      const route_market_candles = create_market_candles_route(market, shutdown.signal);
       const stop_http = api.kind === "enabled" ? await start_http(api, async request => {
         if (request.pathname === credential_path) return route_credentials(config.HRAFN_CONFIG_DIR, request);
         if (is_exchange_management_path(request.pathname)) return route_exchanges(request);
@@ -90,7 +93,8 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
         if (is_telegram_management_path(request.pathname)) return route_telegram_config(db, telegram, request);
         if (is_preference_management_path(request.pathname)) return route_preference_request(sessions, request);
         if (!api_auth) reject_http(401, "UNAUTHORIZED");
-        if (request.pathname === market_candles_path) return route_market_candles(market, request);
+        if (request.pathname === market_live_path) return route_market_live(live_market, request);
+        if (request.pathname === market_candles_path) return route_market_candles(request);
         return route_api_request(db, request, telegram.poll_status, sessions, api_auth, telegram.access, previews);
       }, shutdown.signal) : undefined;
       const tasks: Promise<void>[] = [];
