@@ -286,34 +286,66 @@ test("Session parses a selected order from active text and blocks approval if la
   assert.equal((await app.post(session, second)).state, "approved");
 });
 
-test("Session discusses the exact Desktop snapshot and Core rejects all order writes for its active input", async t => {
+test("Session discusses and recalls the exact mixed chart snapshot while Core rejects its order writes", async t => {
+  const start_ms = 1_800_000_000_000;
+  const end_ms = 1_800_003_600_000;
+  const long = { direction: "long", start_ms, end_ms, entry: "98000", take_profit: "100000", stop_loss: "96000" };
+  const support = { kind: "horizontal_line", start_ms, price: "9007199254740993123456789" };
+  const trend = { kind: "trend_line", start_ms, end_ms, start_price: "96000", end_price: "97500" };
+  const rectangle = { kind: "rectangle", start_ms, end_ms, start_price: "99999", end_price: "98001" };
+  const short = { direction: "short", start_ms, end_ms, entry: "98000", take_profit: "96000", stop_loss: "100000" };
   const discussion = { venue: "hyperliquid", network: "MAINNET", instrument: "BTC", instrument_type: "perpetual",
-    interval: "1h", as_of_ms: 1_800_003_600_000, annotations: [
-      { direction: "long", start_ms: 1_800_000_000_000, end_ms: 1_800_007_200_000,
-        entry: "98000", take_profit: "100000", stop_loss: "96000" },
-      { direction: "short", start_ms: 1_800_000_000_000, end_ms: 1_800_003_600_000,
-        entry: "98000", take_profit: "96000", stop_loss: "100000" },
-    ] };
+    interval: "4h", as_of_ms: end_ms, annotations: [long, support, trend, short, rectangle] };
   const order_tools = ["create_proposal", "replace_proposal_items", "record_order_confirmation"] as const;
   const discussion_calls: object[] = [];
+  const follow_up = "上一轮图里的支撑线价格是多少？它来自哪里？";
+  const separate_session = "这个 Session 有可核实的支撑线吗？";
+  const line_question = "只讨论这条支撑线。";
+  const line_only = { ...discussion, interval: "1d", annotations: [support] };
   let question: string;
   let approval: { view_ref: string; item_refs: string[]; decision: "approve" };
+  let prior: { input_ref: string; seq: number; received_at_ms: number };
   let discussion_round = 0;
   const app = await setup_for_tests(t, (body, res) => {
     const request = JSON.parse(body);
-    const active = JSON.parse(request.messages[0].content).inputs.find((input: { active: boolean }) => input.active);
+    const snapshot = JSON.parse(request.messages[0].content);
+    const active = snapshot.inputs.find((input: { active: boolean }) => input.active);
     const names = request.tools.map((entry: { name: string }) => entry.name);
     if (active.text.startsWith(discussion_input_prefix)) {
-      assert.deepEqual(JSON.parse(active.text.slice(discussion_input_prefix.length)), { text: question, discussion });
+      const attached = JSON.parse(active.text.slice(discussion_input_prefix.length));
       assert.match(request.system, /user annotations for discussion only/u);
       assert.ok(names.includes("get_candles"));
       assert.ok(names.includes("get_proposal_view"));
       assert.ok(order_tools.every(name => !names.includes(name)));
+      if (attached.text === line_question) {
+        assert.deepEqual(attached, { text: line_question, discussion: line_only });
+        return answer(res, [text("可以讨论这条支撑线。")]);
+      }
+      assert.deepEqual(attached, { text: question, discussion });
       const call = discussion_calls[discussion_round++];
-      return answer(res, call ? [call] : [text("可以讨论图上的两个标注。")]);
+      return answer(res, call ? [call] : [text("可以讨论图上的五个标注。")]);
+    }
+    assert.ok(order_tools.every(name => names.includes(name)));
+    if (active.text === follow_up) {
+      assert.equal(active.discussion, undefined);
+      assert.match(request.system, /cite the user's drawing, instrument, interval and cutoff/u);
+      const expected = { ...prior, text: question, discussion, reply: "可以讨论图上的五个标注。" };
+      assert.deepEqual(snapshot.context.history, [expected]);
+      if (request.messages.length === 1) return answer(res, [tool("build_session_context", {})]);
+      const [result] = request.messages[2].content;
+      assert.equal(result.is_error, undefined);
+      const source = JSON.parse(JSON.parse(result.content).context_json).history[0];
+      assert.deepEqual(source, expected);
+      const { instrument, interval, as_of_ms, annotations: [, line] } = source.discussion;
+      assert.ok(line && "price" in line);
+      return answer(res, [text(`上一轮你画的 ${instrument} ${interval} 支撑线是 ${line.price}，图表截止于 ${as_of_ms}。`)]);
+    }
+    if (active.text === separate_session) {
+      assert.deepEqual(snapshot.context.history, []);
+      assert.ok(!body.includes(support.price));
+      return answer(res, [text("本会话没有支撑线标注。")]);
     }
     assert.equal(active.text, question);
-    assert.ok(order_tools.every(name => names.includes(name)));
     return answer(res, [tool("record_order_confirmation", approval)]);
   });
   const session = await app.create("Desktop discussion");
@@ -347,10 +379,10 @@ test("Session discusses the exact Desktop snapshot and Core rejects all order wr
   assert.equal(retry.status, 201);
   assert.deepEqual(await retry.json(), receipt);
   assert.equal((await send({ text: question, discussion: { ...discussion, as_of_ms: discussion.as_of_ms + 1 } })).status, 409);
+  assert.equal((await send({ text: question, discussion: { ...discussion, annotations: [support, long, trend, short, rectangle] } })).status, 409);
   assert.equal((await send({ text: question, discussion }, "general-discussion", "/v1/messages")).status, 400);
   assert.equal((await send({ text: question, discussion }, "missing-session", `/v1/messages?scope=session:${randomUUID()}`)).status, 404);
   assert.equal((await app.api(endpoint, { method: "POST", id: "unauthorized-discussion", body: { text: question, discussion }, authorized: false })).status, 401);
-  const long = discussion.annotations[0]!;
   for (const body of [
     { text: `${discussion_input_prefix}{}` }, { text: "", discussion }, { text: question + "问", discussion },
     { text: question, discussion, extra: true }, { text: question, discussion: { ...discussion, network: "TESTNET" } },
@@ -367,9 +399,16 @@ test("Session discusses the exact Desktop snapshot and Core rejects all order wr
   }
   assert.equal((await app.api(`/v1/receipts/invalid-discussion?scope=session:${session}`)).status, 404);
 
+  const stored = app.db.prepare(`SELECT payload_json,seq,received_at received_at_ms FROM inbox_events WHERE id=?`).get(receipt.event_ref);
+  assert.ok(stored);
+  assert.deepEqual(JSON.parse(z.string().parse(stored.payload_json)), {
+    text: discussion_input_prefix + JSON.stringify({ text: question, discussion }),
+  });
+  prior = { input_ref: receipt.event_ref, ...z.object({ seq: z.int(), received_at_ms: z.int() }).parse(stored) };
+
   await app.start_agent();
   await wait_for_for_tests(() => app.state("desktop-discussion") === "processed");
-  assert.equal((await app.result(session, "desktop-discussion")).text, "可以讨论图上的两个标注。");
+  assert.equal((await app.result(session, "desktop-discussion")).text, "可以讨论图上的五个标注。");
   const calls = app.db.prepare("SELECT tool_name,status,error_json FROM tool_calls WHERE input_id=? ORDER BY rowid").all(receipt.event_ref);
   const order_calls = calls.filter(row => order_tools.some(name => name === row.tool_name));
   assert.deepEqual(order_calls.map(({ tool_name, status, error_json }) => [tool_name, status, error_json]), order_tools.map(tool_name => [
@@ -377,6 +416,32 @@ test("Session discusses the exact Desktop snapshot and Core rejects all order wr
   ]));
   assert.equal(app.db.prepare("SELECT count(*) n FROM proposal_views WHERE display_json->>'$.approve.kind'='record_order_confirmation'").get()?.n, 1);
   assert.equal(app.db.prepare("SELECT count(*) n FROM proposal_decisions WHERE input_id=?").get(receipt.event_ref)?.n, 0);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
+
+  const insert_other_origin = app.db.prepare(`INSERT INTO inbox_events (id,scope_id,source,source_event_id,kind,seq,
+    payload_json,principal_json,schema_version,received_at,semantic_status,processed_at,processing_json)
+    SELECT ?,scope_id,?,?,kind,seq+?,payload_json,coalesce(?,principal_json),schema_version,received_at,
+    'processed',processed_at,'{"kind":"session"}' FROM inbox_events WHERE id=?`);
+  insert_other_origin.run(randomUUID(), "http", "other-principal-drawing", 1,
+    JSON.stringify({ kind: "user", id: "other-user" }), receipt.event_ref);
+  insert_other_origin.run(randomUUID(), "telegram:fixture", "other-channel-drawing", 2, null, receipt.event_ref);
+  const history = await app.api(`/v1/sessions/${session}/messages?limit=50`);
+  assert.equal(history.status, 200);
+  assert.deepEqual(z.object({ messages: z.array(z.object({ event_ref: z.uuid(), text: z.string(), discussion: z.unknown() })) })
+    .parse(await history.json()).messages, [{ event_ref: prior.input_ref, text: question, discussion }]);
+
+  await app.send(session, "recall-drawing", follow_up);
+  await wait_for_for_tests(() => app.state("recall-drawing") === "processed");
+  assert.equal((await app.result(session, "recall-drawing")).text,
+    `上一轮你画的 BTC 4h 支撑线是 ${support.price}，图表截止于 ${discussion.as_of_ms}。`);
+  const other_session = await app.create("Isolated discussion");
+  await app.send(other_session, "isolated-drawing", separate_session);
+  await wait_for_for_tests(() => app.state("isolated-drawing") === "processed");
+  assert.equal((await app.result(other_session, "isolated-drawing")).text, "本会话没有支撑线标注。");
+  const line_post = await send({ text: line_question, discussion: line_only }, "line-only", `/v1/messages?scope=session:${other_session}`);
+  assert.equal(line_post.status, 201);
+  await wait_for_for_tests(() => app.state("line-only") === "processed");
+  assert.equal((await app.result(other_session, "line-only")).text, "可以讨论这条支撑线。");
   assert.equal(app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
 
   await app.send(session, "ordinary-confirmation", question);

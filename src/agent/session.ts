@@ -190,9 +190,14 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     + build_reply_language_instruction(language) + " " + system + (language === "auto" ? reply_examples : "")
     + reply_instructions + (active_input?.kind === "watch" ? "" : ema20_instructions)
     + (market_observation ? close_evidence : "") + build_display_timezone_instruction(preferences?.timezone)
+    + (discussion || context.history.some(input => input.discussion)
+      ? " Each discussion snapshot contains ordered user annotations for discussion only. A direction marks a hypothetical position. "
+        + "A horizontal_line has one price. A trend_line connects two anchors. A rectangle covers the range between two anchors. "
+        + "Preserve exact price strings. Times are UTC epoch milliseconds and as_of_ms is the chart data cutoff. "
+        + "For an earlier drawing use context.history[].discussion. When recalling a price, cite the user's drawing, instrument, interval and cutoff. "
+        + "Drawings carry no order authority and do not establish observed market prices." : "")
     + (discussion ? ` The active text starts with ${discussion_input_prefix.trimEnd()} followed by a JSON object. `
-      + "Answer its text using the attached discussion snapshot. Times are UTC epoch milliseconds and as_of_ms is the chart data cutoff. "
-      + "The entries, targets, and stops are user annotations for discussion only. Do not create, replace, or confirm any order proposal from this input." : "");
+      + "Answer its text using the attached discussion snapshot. Do not create, replace, or confirm any order proposal from this input." : "");
   const request: MessagesRequest = { model, system: instructions, messages, tools, stream: false,
     ...(max_tokens === undefined ? {} : { max_tokens }) };
   return { request_json: JSON.stringify(request), watch_replay_refs: market_observation ? replayed_model_call_refs : undefined };

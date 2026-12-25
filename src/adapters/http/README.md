@@ -82,6 +82,18 @@
 
 缺少或错误的 API 令牌返回 `401`。未知或不可读的 Session 返回 `404`。无效或重复的分页参数返回 `400`。单条旧记录无法装入空页时返回 `413 SESSION_MESSAGE_TOO_LARGE`。原业务历史仍通过 `GET /v1/sessions/<session_ref>` 及其 `limit`、`cursor` 参数读取。
 
+### 图表讨论附件
+
+`POST /v1/messages?scope=session:<session_ref>` 的 `discussion` 与消息历史返回相同结构。上例的 Hyperliquid MAINNET BTC 永续支持 `15m`、`1h`、`4h`、`1d`。`annotations` 按用户附加的顺序保存 1 至 8 个图形，使用同一个周期和 `as_of_ms`。时间为 UTC 正整数毫秒，价格为无前导零的正整数字符串。
+
+| 图形 | JSON 字段与约束 |
+| --- | --- |
+| 多空仓位 | 保留原有 `direction`、`start_ms`、`end_ms`、`entry`、`take_profit`、`stop_loss`。多头止损低于入场，止盈高于入场。空头相反 |
+| 水平线 | `kind` 为 `horizontal_line`，`start_ms` 为锚点时间，`price` 为线价 |
+| 趋势线、矩形 | `kind` 为 `trend_line` 或 `rectangle`，两个端点分别为 `start_ms`、`start_price` 和 `end_ms`、`end_price`。矩形两价须不同 |
+
+双端点图形的开始时间早于结束时间。发送附件只供讨论。后续无附件的消息仍按普通 Session 规则处理。最近可读上下文包含原始标注，后续回复不需要从先前自然语言回复猜测价格。详见[图表与行情计划](../../../docs/CHART_MARKET_PLAN.md)。
+
 ## 只读账户与行情
 
 | 请求 | 数据与结果 |

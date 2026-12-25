@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { ClientResult } from "../runtime/client-scopes.js";
 import { testnet_grants } from "./hl-testnet.js";
+import { candle_interval, public_market_identity } from "./market.js";
 
 const timestamp_ms = z.int().positive();
 const annotation_price = z.string().regex(/^[1-9][0-9]*$/u);
@@ -9,18 +10,24 @@ function is_price_below(a: string, b: string) {
   return a.length === b.length ? a < b : a.length < b.length;
 }
 
-const annotation = z.strictObject({
+const position = z.strictObject({
   direction: z.enum(["long", "short"]), start_ms: timestamp_ms, end_ms: timestamp_ms,
   entry: annotation_price, take_profit: annotation_price, stop_loss: annotation_price,
 }).refine(({ direction, start_ms, end_ms, entry, take_profit, stop_loss }) => {
   const [lower, upper] = direction === "long" ? [stop_loss, take_profit] : [take_profit, stop_loss];
   return start_ms < end_ms && is_price_below(lower, entry) && is_price_below(entry, upper);
 });
+const horizontal_line = z.strictObject({ kind: z.literal("horizontal_line"), start_ms: timestamp_ms, price: annotation_price });
+const two_points = z.strictObject({
+  kind: z.enum(["trend_line", "rectangle"]), start_ms: timestamp_ms, end_ms: timestamp_ms,
+  start_price: annotation_price, end_price: annotation_price,
+}).refine(({ kind, start_ms, end_ms, start_price, end_price }) =>
+  start_ms < end_ms && (kind !== "rectangle" || start_price !== end_price));
 
 export const discussion_attachment = z.strictObject({
-  venue: z.literal("hyperliquid"), network: z.literal("MAINNET"), instrument: z.literal("BTC"),
-  instrument_type: z.literal("perpetual"), interval: z.literal("1h"), as_of_ms: timestamp_ms,
-  annotations: z.array(annotation).min(1).max(8),
+  venue: z.literal(public_market_identity.venue), network: z.literal(public_market_identity.network), instrument: z.literal("BTC"),
+  instrument_type: z.literal(public_market_identity.instrument_type), interval: candle_interval, as_of_ms: timestamp_ms,
+  annotations: z.array(z.union([position, horizontal_line, two_points])).min(1).max(8),
 });
 export type DiscussionAttachment = z.infer<typeof discussion_attachment>;
 

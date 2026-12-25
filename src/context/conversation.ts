@@ -1,6 +1,7 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { is_discussion_input, restore_user_message } from "../adapters/http/protocol.js";
 import { parse_session_reply, session_assistant_content, session_context_args, watch_registration_receipt } from "../contracts/conversation.js";
 import { episode_evidence_source } from "../contracts/session-history.js";
 import type { SessionHistoryQuery } from "../contracts/session-search.js";
@@ -305,7 +306,8 @@ const scoped_record_snapshot = z.discriminatedUnion("kind", [protected_record_sn
   protected_record_snapshot.extend({ kind: z.literal("attribution"), source: episode_evidence_source })]);
 const model_record_snapshot = protected_record_snapshot.extend({ successor_ref: z.uuid().nullable().optional() });
 const context_snapshot = z.object({ records: z.array(z.unknown()).optional(), orders: z.unknown().optional(), fills: z.unknown().optional(),
-  fact_snapshot_digests: z.unknown().optional(), history: z.array(z.object({ input_ref: z.uuid(), reply: z.string().nullable() })).optional(),
+  fact_snapshot_digests: z.unknown().optional(),
+  history: z.array(z.object({ input_ref: z.uuid(), reply: z.string().nullable(), discussion: z.unknown().optional() })).optional(),
   clarifications: z.array(z.object({ clarification_ref: z.uuid(), clarification_json: z.string() })).optional() });
 const session_context_snapshot = context_snapshot.extend({ records: z.array(model_record_snapshot),
   history: context_snapshot.shape.history.unwrap(), clarifications: context_snapshot.shape.clarifications.unwrap(),
@@ -599,7 +601,7 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
   const { order_recovery } = validation;
   const read_record = (db: DatabaseSync, session: string, source: RecordSource, active: string) =>
     get_session_record(db, session, reader, source, active, batch, validation);
-  const readable_discussion = db.prepare(`SELECT 1 FROM inbox_events a
+  const readable_discussion = db.prepare(`SELECT e.source,e.payload_json->>'$.text' text FROM inbox_events a
     JOIN conversation_scopes c ON c.id=a.scope_id AND c.kind='session' AND c.session_id=?
     JOIN inbox_events e ON ${prior_user_discussion}
     WHERE a.id=? AND e.id=? AND e.semantic_status IN (?,?)`);
@@ -629,10 +631,13 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
     if (!context.success) continue;
     if (!are_model_facts_current(db, session, context.data)) return false;
     const quoted = [];
-    for (const { input_ref, reply } of context.data.history ?? []) {
-      if (reply === null) continue;
-      if (!readable_discussion.get(session, active, input_ref, "processed", "resolved")) return false;
-      quoted.push(input_ref);
+    for (const { input_ref, reply, discussion } of context.data.history ?? []) {
+      if (reply === null && discussion === undefined) continue;
+      const origin = readable_discussion.get(session, active, input_ref, "processed", "resolved");
+      if (!origin) return false;
+      if (discussion !== undefined && (origin.source !== "http" || typeof origin.text !== "string"
+        || !is_discussion_input(origin.text) || !isDeepStrictEqual(discussion, restore_user_message(origin.text).discussion))) return false;
+      if (reply !== null) quoted.push(input_ref);
     }
     for (const { clarification_ref, clarification_json } of context.data.clarifications ?? []) {
       if (!readable_discussion.get(session, active, clarification_ref, "needs_clarification", "resolved")) return false;
@@ -820,14 +825,20 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
     .all(active, scope).map(({ current_targets, ...row }) => is_readable_session_reply_current(db, z.uuid().parse(row.clarification_ref), reader)
       ? row : { ...row, clarification_json: current_targets });
   const history = db.prepare(`SELECT e.id input_ref,e.seq,e.received_at received_at_ms,json_extract(e.payload_json,'$.text') text,
+    e.source='http' AND e.kind='user_message' AS http_user_input,
     json_extract(o.content_json,'$.text') reply FROM inbox_events a JOIN inbox_events e ON e.scope_id=a.scope_id
       AND e.source=a.source AND e.principal_json=a.principal_json AND e.seq<a.seq
       AND json_extract(e.payload_json,'$.target') IS json_extract(a.payload_json,'$.target')
     LEFT JOIN outbox_messages o ON o.scope_id=e.scope_id AND o.id=json_extract(e.processing_json,'$.message_ref')
     WHERE a.id=? AND a.scope_id=? AND e.semantic_status IN ('processed','resolved')
       AND json_extract(e.processing_json,'$.kind')='session' ORDER BY e.seq DESC LIMIT 6`).all(active, scope).reverse()
-    .map(row => row.reply === null || is_readable_session_reply_current(db, z.uuid().parse(row.input_ref), reader)
-      ? row : { ...row, reply: null });
+    .map(({ http_user_input, input_ref, seq, received_at_ms, text, reply }) => {
+      const current_reply = reply === null || is_readable_session_reply_current(db, z.uuid().parse(input_ref), reader) ? reply : null;
+      const message = http_user_input === 1 && typeof text === "string" && is_discussion_input(text)
+        ? restore_user_message(text) : undefined;
+      return { input_ref, seq, received_at_ms, text: message ? message.text : text, reply: current_reply,
+        ...(message?.discussion && { discussion: message.discussion }) };
+    });
   const order_views = db.prepare(`SELECT v.id view_ref,v.proposal_id proposal_ref,v.revision,v.display_json,
     v.calculation_basis_json->>'$.input_ref' input_ref,
     (SELECT json_group_array(json_object('item_ref',i.id,'status',i.status) ORDER BY m.ordinal)

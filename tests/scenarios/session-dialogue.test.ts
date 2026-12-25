@@ -112,6 +112,51 @@ test("Session dialogue pages by original sequence and filters before paging by c
   }
 });
 
+test("Session dialogue accepts all BTC candle intervals and rejects malformed drawing geometry", async t => {
+  const app = await create_core_fixture_for_tests(t);
+  await app.start();
+  const created = await app.api("/v1/sessions", { method: "POST", id: "create-drawings", body: { name: "BTC 支撑线" } });
+  assert.equal(created.status, 200);
+  const { session_ref } = listing_schema.pick({ session_ref: true }).parse(await created.json());
+  const endpoint = `/v1/messages?scope=session:${session_ref}`;
+  const start_ms = 1_800_000_000_000;
+  const end_ms = start_ms + 3_600_000;
+  const horizontal = { kind: "horizontal_line", start_ms, price: "9007199254740993123456789" };
+  const trend = { kind: "trend_line", start_ms, end_ms, start_price: "96700", end_price: "96700" };
+  const rectangle = { kind: "rectangle", start_ms, end_ms, start_price: "98000", end_price: "95000" };
+  const base = { venue: "hyperliquid", network: "MAINNET", instrument: "BTC", instrument_type: "perpetual",
+    interval: "1h", as_of_ms: end_ms, annotations: [horizontal] };
+  const valid = [
+    { ...base, interval: "15m" }, { ...base, interval: "1h", annotations: [trend] },
+    { ...base, interval: "4h", annotations: [rectangle] }, { ...base, interval: "1d" },
+  ];
+  for (const discussion of valid) {
+    const response = await app.api(endpoint, { method: "POST", id: `chart-${discussion.interval}`, body: { text: "回顾标注", discussion } });
+    assert.equal(response.status, 201);
+  }
+  const invalid_drawings = [
+    { ...horizontal, kind: "support_line" }, { ...horizontal, end_ms }, { ...horizontal, direction: "long" },
+    { ...horizontal, start_ms: 0 }, { ...horizontal, start_ms: -1 }, { ...horizontal, start_ms: 1.5 },
+    { ...horizontal, start_ms: Number.MAX_SAFE_INTEGER + 1 }, { ...horizontal, start_ms: String(start_ms) },
+    ...[98000, "0", "-10", "+10", "01", "1e5", "100.0", "100\n"].map(price => ({ ...horizontal, price })),
+    { ...trend, end_ms: start_ms }, { ...trend, end_ms: start_ms - 1 }, { ...trend, start_price: 96000 },
+    { ...rectangle, end_price: rectangle.start_price }, { ...rectangle, end_price: "" }, { ...rectangle, end_ms: 0 },
+    { kind: "rectangle", start_ms, end_ms, start_price: "98000" },
+    { kind: "trend_line", start: { start_ms, price: "96000" }, end: { end_ms, price: "98000" } },
+  ];
+  for (const discussion of [
+    ...invalid_drawings.map(annotation => ({ ...base, annotations: [horizontal, annotation] })),
+    { ...base, interval: "5m" }, { ...base, instrument: "ETH" }, { ...base, instrument_type: "spot" },
+  ]) {
+    const response = await app.api(endpoint, { method: "POST", id: "bad-drawing", body: { text: "回顾标注", discussion } });
+    assert.equal(response.status, 400, JSON.stringify(discussion));
+    assert.deepEqual(await response.json(), { schema_version: 1, error: { code: "INVALID_MESSAGE" } });
+  }
+  const history = await app.api(`/v1/sessions/${session_ref}/messages?limit=50`);
+  assert.equal(history.status, 200);
+  assert.deepEqual(page_schema.parse(await history.json()).messages.map(message => message.discussion), valid);
+});
+
 test("Session dialogue keeps paging when fifty annotated inputs exceed 1 MiB", async t => {
   const app = await create_core_fixture_for_tests(t);
   await app.start();
