@@ -1,6 +1,9 @@
 use super::*;
 use ely_charts::{Rect, nice, place};
 use ely_core::typography::tabular;
+#[path = "studies.rs"]
+mod studies;
+use studies::Studies;
 
 const PAPER: u32 = 0xffffff;
 const INK: u32 = 0x202432;
@@ -77,14 +80,34 @@ fn cursor_tag(label: Div) -> Div {
         .font_weight(FontWeight::MEDIUM)
 }
 
-fn time_ticks(time: Linear) -> Vec<(f32, String, bool)> {
-    let hours = (time.domain.1 - time.domain.0) / HOUR as f64;
-    let min_step = hours * 72. / f64::from(time.range.1);
-    let step = [1, 2, 3, 4, 6, 8, 12, 24, 48, 72, 120, 168, 240]
-        .into_iter()
-        .find(|&n| n as f64 >= min_step)
-        .unwrap_or(240)
-        * HOUR;
+fn candle_widths(spacing: f32, scale: f32, mono: bool) -> (f32, f32) {
+    let slot = (spacing * scale).floor().max(1.);
+    let wick = if mono {
+        1.
+    } else {
+        scale.floor().max(1.).min(slot)
+    };
+    let gutter = (slot * if spacing < 5. { 0.14 } else { 0.21 })
+        .round()
+        .max(1.);
+    let mut body = (slot - gutter).max(wick);
+    // Keep the centre of the body and the wick on the same physical pixel.
+    if (body - wick) % 2. != 0. {
+        body -= 1.;
+    }
+    (body / scale, wick / scale)
+}
+
+fn time_ticks(time: Linear, interval: i64) -> Vec<(f32, String, bool)> {
+    let min_step = (time.domain.1 - time.domain.0) * 72. / f64::from(time.range.1);
+    let step = [
+        1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 72, 96, 144, 192, 288, 480, 672, 960, 1344, 2016,
+        2688, 4032, 5376, 8064, 12096, 16128, 24192, 32256, 48384, 64512, 96768, 129024, 193536,
+    ]
+    .into_iter()
+    .map(|n: i64| n * (HOUR / 4))
+    .find(|&n| n as f64 >= min_step && n % interval == 0)
+    .unwrap_or_else(|| ((min_step / interval as f64).ceil() as i64).max(1) * interval);
     let first = (time.domain.0 as i64).div_euclid(step) * step;
     (first..=time.domain.1 as i64)
         .step_by(step as usize)
@@ -164,7 +187,7 @@ impl Chart {
             return None;
         }
         let time = a.time.value(x);
-        let ms = (time / HOUR as f64).round() as i64 * HOUR;
+        let ms = (time / self.interval_ms as f64).round() as i64 * self.interval_ms;
         let mut reading = Reading {
             x,
             y,
@@ -194,6 +217,7 @@ impl Chart {
         a: Axes,
         reading: Option<Reading>,
         last_y: Option<f32>,
+        extrema: Vec<f32>,
     ) -> impl IntoElement + use<> {
         let right = a.time.range.1;
         let (bottom, top) = a.price.range;
@@ -207,18 +231,19 @@ impl Chart {
             })
             .collect();
         let hollow = self.settings.hollow_up;
+        let mono = self.settings.monochrome;
+        let volume = self.show_volume;
+        let volume_max = if volume {
+            bars.iter().map(|(_, b)| b.volume).fold(0.0, f64::max)
+        } else {
+            0.
+        };
         canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
                 let scale = window.scale_factor();
                 let snap = |v: f32| (v * scale).round() / scale;
-                let wick = scale.floor().max(1.);
-                let slot = a.spacing() * scale;
-                let mut body = (slot * 0.8).round().min((slot - 1.).floor()).max(wick);
-                if body > wick && (body - wick) % 2. != 0. {
-                    body -= 1.;
-                }
-                let (body, wick) = (body / scale, wick / scale);
+                let (body, wick) = candle_widths(a.spacing(), scale, mono);
                 let mut paint = |x, y, w, h, color| {
                     window.paint_quad(fill(place(bounds.origin, Rect { x, y, w, h }), color));
                 };
@@ -228,18 +253,47 @@ impl Chart {
                     let height = (snap(a.price.at(b.open.min(b.close))) - y).max(1. / scale);
                     let high = snap(a.price.at(b.high));
                     let low = snap(a.price.at(b.low));
-                    let ink = rgb(if b.rose() { UP } else { DOWN });
+                    let ink = if mono {
+                        0x404247
+                    } else if b.rose() {
+                        UP
+                    } else {
+                        DOWN
+                    };
+                    let left = snap(x - body / 2.);
+                    if volume_max > 0. {
+                        let h = snap((b.volume / volume_max) as f32 * (bottom - top) * 0.125);
+                        paint(
+                            left,
+                            bottom - h,
+                            body,
+                            h,
+                            rgba(ink << 8 | if b.rose() { 38 } else { 68 }),
+                        );
+                    }
                     paint(
                         snap(x - wick / 2.),
                         high,
                         wick,
                         (low - high).max(1. / scale),
-                        ink,
+                        rgba(ink << 8 | 255),
                     );
-                    let left = snap(x - body / 2.);
-                    paint(left, y, body, height, ink);
-                    if hollow && b.rose() && body > 3. && height > 3. {
-                        paint(left + 1., y + 1., body - 2., height - 2., rgb(PAPER));
+                    paint(left, y, body, height, rgba(ink << 8 | 255));
+                    if body > wick * 2. && height > wick * 2. && (mono || (hollow && b.rose())) {
+                        let fill = if hollow && b.rose() {
+                            PAPER
+                        } else if b.rose() {
+                            0xdce0e6
+                        } else {
+                            0x979ba1
+                        };
+                        paint(
+                            left + wick,
+                            y + wick,
+                            body - 2. * wick,
+                            height - 2. * wick,
+                            rgba(fill << 8 | 255),
+                        );
                     }
                 }
                 let mut dash = |vertical: bool, at: f32, step: f32, ink| {
@@ -254,8 +308,12 @@ impl Chart {
                         p += step;
                     }
                 };
+                for &y in &extrema {
+                    dash(false, y, 4., rgba(0x777d8677));
+                }
                 if let Some(last_y) = last_y {
-                    dash(false, last_y, 6., rgba(direction_ink(up) << 8 | 153));
+                    let thin = if mono { 0x373a40 } else { direction_ink(up) };
+                    dash(false, last_y, 4., rgba(thin << 8 | 180));
                 }
                 if let Some(r) = reading {
                     let ink = rgba(0x656e80aa);
@@ -287,6 +345,39 @@ impl Chart {
         let bounded_y = |y: f32| y.clamp(top + 10., bottom - 10.);
         let cursor_y = reading.map(|r| bounded_y(r.y));
         let show_tag = show_last && cursor_y.is_none_or(|y| (y - bounded_y(last_y)).abs() >= 22.);
+        let studies = Studies::new(self);
+        let reserved: Vec<f32> = cursor_y
+            .into_iter()
+            .chain(show_tag.then_some(bounded_y(last_y)))
+            .collect();
+        let ema_tags = if (left..=right).contains(&a.time.at(last.time.as_millisecond() as f64)) {
+            studies.price_tags(a, reserved)
+        } else {
+            Vec::new()
+        };
+        let mut ranges = Vec::new();
+        if right >= 520.
+            && bottom - top >= 260.
+            && let Some((low, high)) = self.visible_candle_prices(a.time.domain)
+        {
+            for (prefix, value) in [("高", high), ("低", low)] {
+                let y = a.price.at(value);
+                if (top + 10. ..=bottom - 10.).contains(&y)
+                    && cursor_y.is_none_or(|v| (v - y).abs() >= 22.)
+                    && (!show_tag || (bounded_y(last_y) - y).abs() >= 22.)
+                    && ema_tags.iter().all(|(v, _, _)| (v - y).abs() >= 20.)
+                    && ranges.iter().all(|&v: &f32| (v - y).abs() >= 20.)
+                {
+                    ranges.push(y);
+                    root = root.child(
+                        price_label(right, y, format!("{prefix} {}", price(value)))
+                            .text_size(px(11.))
+                            .bg(rgb(0x707680))
+                            .text_color(rgb(PAPER)),
+                    );
+                }
+            }
+        }
         let time_label_x = |x: f32| x.clamp(64., right - 64.);
         let mut layer = rect(0., top, right, bottom - top).overflow_hidden();
         // Keep the price and time axes out of the clipping region used by candles and drawings.
@@ -309,11 +400,13 @@ impl Chart {
                 && y <= bottom - 10.
                 && cursor_y.is_none_or(|c| (c - y).abs() >= 22.)
                 && (!show_tag || (bounded_y(last_y) - y).abs() >= 22.)
+                && ema_tags.iter().all(|(tag, _, _)| (tag - y).abs() >= 20.)
+                && ranges.iter().all(|tag| (tag - y).abs() >= 20.)
             {
-                root = root.child(price_label(right, y, price(p)));
+                root = root.child(price_label(right, y, price(p)).text_color(rgb(0x383b42)));
             }
         }
-        for (x, text, day) in time_ticks(a.time) {
+        for (x, text, day) in time_ticks(a.time, self.interval_ms) {
             if self.settings.grid {
                 content = content.child(rect(x, top, 1., bottom - top).bg(rgb(GRID)));
             }
@@ -329,21 +422,41 @@ impl Chart {
             .child(rect(right, top, 1., bottom - top).bg(rgb(AXIS)))
             .child(rect(left, bottom, right - left, 1.).bg(rgb(AXIS)))
             .child(price_label(right, bottom + 16., "UTC".into()));
-        if self.settings.ohlc {
-            let bar = match reading {
-                Some(r) => r.bar,
-                None => Some(last),
-            };
-            if let Some(b) = bar {
+        let bar = reading.map_or(Some(last), |r| r.bar);
+        if let Some(b) = bar {
+            if self.settings.ohlc {
                 root = root.child(quote(b, right));
             }
+            if self.show_ema {
+                let i = self.bars.partition_point(|c| c.time < b.time);
+                root = root.child(studies.legend(
+                    i,
+                    if self.settings.ohlc { 24. } else { 1. },
+                    right + PRICE_GUTTER,
+                ));
+            }
         }
-        content = content.child(self.candles(a, reading, show_last.then_some(last_y)));
+        if self.show_ema {
+            content = content.child(studies.lines(self, a));
+            for (y, value, tone) in ema_tags {
+                root = root.child(
+                    price_label(right, y, price(value))
+                        .bg(rgb(tone))
+                        .text_color(rgb(PAPER))
+                        .line_height(px(19.)),
+                );
+            }
+        }
+        content = content.child(self.candles(a, reading, show_last.then_some(last_y), ranges));
         if show_tag {
             root = root.child(
                 price_label(right, bounded_y(last_y), price(last.close))
-                    .rounded(px(4.))
-                    .bg(rgb(direction_ink(last.rose())))
+                    .rounded(px(2.))
+                    .bg(rgb(if self.settings.monochrome {
+                        0x2b2d31
+                    } else {
+                        direction_ink(last.rose())
+                    }))
                     .text_color(rgb(PAPER))
                     .font_weight(FontWeight::SEMIBOLD),
             );
@@ -374,10 +487,19 @@ impl Chart {
                 }
             }
             if let Some(i) = self.drawings.selected {
-                content = plot_mark(content, a, self.drawings.marks[i], true, true);
+                content = plot_mark(
+                    content,
+                    a,
+                    self.displayed_mark(i),
+                    true,
+                    !self.drawings.is_locked(i),
+                );
             }
             if let Some(m) = self.hover.and_then(|p| self.preview(p)) {
                 content = plot_mark(content, a, m, true, false);
+            }
+            if let Some(measurement) = self.displayed_measurement() {
+                content = plot_measurement(content, a, measurement, self.interval_ms);
             }
         }
         layer = layer.child(content);
@@ -386,13 +508,9 @@ impl Chart {
             self.bounds,
             self.history,
             self.history.is_none_or(|mark| {
-                a.contains((
-                    a.time.at(mark.start_ms as f64),
-                    a.price.at(mark.stop_loss as f64),
-                )) && a.contains((
-                    a.time.at(mark.end_ms as f64),
-                    a.price.at(mark.take_profit as f64),
-                ))
+                let (low, high) = mark.price_range();
+                a.contains((a.time.at(mark.start_ms() as f64), a.price.at(low as f64)))
+                    && a.contains((a.time.at(mark.end_ms() as f64), a.price.at(high as f64)))
             })
         )
     }
@@ -449,85 +567,238 @@ fn label_lane(left: f32, right: f32, edge: f32, width: f32) -> f32 {
     }
 }
 
-fn plot_mark(mut layer: Div, a: Axes, m: Annotation, active: bool, editable: bool) -> Div {
+const DRAWING_INK: u32 = 0x2962ff;
+
+type PlotPoint = (f32, f32);
+
+fn clipped_line(a: Axes, from: PlotPoint, to: PlotPoint) -> Option<(PlotPoint, PlotPoint)> {
+    let (mut enter, mut exit) = (0_f64, 1_f64);
+    for ((lo, hi), p, q) in [
+        (a.time.range, from.0, to.0),
+        ((a.price.range.1, a.price.range.0), from.1, to.1),
+    ] {
+        let (p, q) = (f64::from(p), f64::from(q));
+        if p == q {
+            if !(f64::from(lo)..=f64::from(hi)).contains(&p) {
+                return None;
+            }
+            continue;
+        }
+        let s = (f64::from(lo) - p) / (q - p);
+        let t = (f64::from(hi) - p) / (q - p);
+        enter = enter.max(s.min(t));
+        exit = exit.min(s.max(t));
+    }
+    let at = |t: f64| {
+        let f = |p: f32, q: f32| ((1. - t) * f64::from(p) + t * f64::from(q)) as f32;
+        (
+            f(from.0, to.0).clamp(a.time.range.0, a.time.range.1),
+            f(from.1, to.1).clamp(a.price.range.1, a.price.range.0),
+        )
+    };
+    (enter < exit && from != to).then(|| (at(enter), at(exit)))
+}
+
+fn plot_line(layer: Div, a: Axes, from: PlotPoint, to: PlotPoint, color: Rgba) -> Div {
+    let Some((from, to)) = clipped_line(a, from, to) else {
+        return layer;
+    };
+    layer.child(
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let point_at = |(x, y)| bounds.origin + point(px(x), px(y));
+                let mut path = PathBuilder::stroke(px(1.));
+                path.move_to(point_at(from));
+                path.line_to(point_at(to));
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color);
+                }
+            },
+        )
+        .absolute()
+        .size_full(),
+    )
+}
+
+fn plot_area(layer: Div, a: Axes, from: PlotPoint, to: PlotPoint, color: Rgba) -> Div {
+    let (left, right) = (
+        from.0.min(to.0).max(a.time.range.0),
+        from.0.max(to.0).min(a.time.range.1),
+    );
+    let (top, bottom) = (
+        from.1.min(to.1).max(a.price.range.1),
+        from.1.max(to.1).min(a.price.range.0),
+    );
+    if right > left && bottom > top {
+        layer.child(rect(left, top, right - left, bottom - top).bg(color))
+    } else {
+        layer
+    }
+}
+
+fn plot_mark(mut layer: Div, a: Axes, mark: Annotation, active: bool, editable: bool) -> Div {
+    let (left, right) = (
+        a.time.at(mark.start_ms() as f64),
+        a.time.at(mark.end_ms() as f64),
+    );
+    let ink = rgba(DRAWING_INK << 8 | if active { 255 } else { 190 });
+    match mark {
+        Annotation::Horizontal { price: level, .. } => {
+            let y = a.price.at(level as f64);
+            if (a.price.range.1..=a.price.range.0).contains(&y) {
+                layer = layer.child(rect(0., y - 0.5, a.time.range.1, 1.).bg(ink));
+                if active {
+                    layer = layer.child(
+                        label(a.time.range.1 - 86., y - 11., price(level as f64))
+                            .w(px(78.))
+                            .text_right()
+                            .text_color(rgb(DRAWING_INK)),
+                    );
+                }
+            }
+        }
+        Annotation::Trend {
+            start_price,
+            end_price,
+            ..
+        } => {
+            let from = (left, a.price.at(start_price as f64));
+            let to = (right, a.price.at(end_price as f64));
+            layer = plot_line(layer, a, from, to, ink);
+        }
+        Annotation::Rectangle {
+            start_price,
+            end_price,
+            ..
+        } => {
+            let (y0, y1) = (a.price.at(start_price as f64), a.price.at(end_price as f64));
+            layer = plot_area(
+                layer,
+                a,
+                (left, y0),
+                (right, y1),
+                rgba(DRAWING_INK << 8 | if active { 30 } else { 18 }),
+            );
+            for (from, to) in [
+                ((left, y0), (right, y0)),
+                ((left, y1), (right, y1)),
+                ((left, y0), (left, y1)),
+                ((right, y0), (right, y1)),
+            ] {
+                layer = plot_line(layer, a, from, to, ink);
+            }
+        }
+        Annotation::Position(position) => layer = plot_position(layer, a, position, active),
+    }
+    if editable {
+        for &grip in drawing::grips(mark) {
+            let (x, y) = drawing::grip_point(a, mark, grip);
+            if a.contains((x, y)) {
+                layer = layer.child(
+                    rect(x - 3.5, y - 3.5, 7., 7.)
+                        .rounded_full()
+                        .bg(rgb(PAPER))
+                        .border_1()
+                        .border_color(rgb(DRAWING_INK)),
+                );
+            }
+        }
+    }
+    layer
+}
+
+fn plot_position(mut layer: Div, a: Axes, m: crate::annotation::Position, active: bool) -> Div {
     let left = a.time.at(m.start_ms as f64);
     let right = a.time.at(m.end_ms as f64);
     let edge = a.time.range.1;
-    let entry = a.price.at(m.entry as f64);
     if right < 0. || left > edge {
         return layer;
     }
-    let width = right - left;
+    let entry = a.price.at(m.entry as f64);
     let mut levels = [
         ("TP", m.take_profit, UP, UP_INK, 0xedf7f4),
         (m.direction.label(), m.entry, INK, INK, 0xeff2f6),
         ("SL", m.stop_loss, DOWN, DOWN_INK, 0xfdf1f2),
     ];
     levels.sort_by(|a, b| b.1.cmp(&a.1));
+    let (bottom, top) = a.price.range;
+    let visible_left = left.max(0.);
+    let width = right.min(edge) - visible_left;
     for (_, p, ink, _, _) in levels {
+        let y = a.price.at(p as f64);
         if p != m.entry {
-            let y = a.price.at(p as f64);
+            layer = plot_area(
+                layer,
+                a,
+                (left, y),
+                (right, entry),
+                rgba(ink << 8 | if active { 48 } else { 34 }),
+            );
+        }
+        if (top..=bottom).contains(&y) {
             layer = layer.child(
-                rect(left, y.min(entry), width, (y - entry).abs())
-                    .bg(rgba(ink << 8 | if active { 25 } else { 13 })),
+                rect(visible_left, y - 0.5, width, 1.)
+                    .bg(rgba(ink << 8 | if active { 255 } else { 175 })),
             );
         }
     }
-    for (_, p, ink, _, _) in levels {
-        let y = a.price.at(p as f64);
-        let thickness = if active && p == m.entry { 1.5 } else { 1. };
-        layer = layer.child(
-            rect(left, y - thickness / 2., width, thickness)
-                .bg(rgba(ink << 8 | if active { 255 } else { 144 })),
-        );
-    }
     if active {
-        let (bottom, top) = a.price.range;
         let centers = mark_label_centers(
             levels.map(|(_, p, _, _, _)| a.price.at(p as f64)),
             top,
             bottom,
         );
-        let digits = levels
-            .iter()
-            .map(|(_, p, _, _, _)| p.to_string().len())
-            .max()
-            .unwrap();
-        // Reserve space for the two-character direction, sign and widest price.
-        let label_width = (36. + 8. * digits as f32).min(edge - 8.);
-        let x = label_lane(left, right, edge, label_width);
         for ((name, p, _, ink, tint), center) in levels.into_iter().zip(centers) {
             if let Some(y) = center {
+                let text = if p == m.entry {
+                    format!("{name}  {} · R:R {:.2}", price(p as f64), m.reward_risk())
+                } else {
+                    format!("{name}  {}", price(p as f64))
+                };
+                let width = (12. + 7.5 * text.chars().count() as f32).min(edge - 8.);
                 layer = layer.child(
-                    label(x, y, format!("{name}  {p}"))
-                        .rounded(px(4.))
+                    label(label_lane(left, right, edge, width), y, text)
+                        .max_w(px(width))
+                        .overflow_hidden()
+                        .rounded(px(3.))
                         .bg(rgb(tint))
                         .px(px(6.))
-                        .text_color(rgb(ink))
-                        .font_weight(if p == m.entry {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        }),
+                        .text_color(rgb(ink)),
                 );
             }
         }
     }
-    if editable {
-        let grips = [(left + right) / 2., left, right];
-        for (_, p, ink, _, _) in levels {
-            let y = a.price.at(p as f64);
-            let count = if p == m.entry { 3 } else { 1 };
-            for &x in &grips[..count] {
-                layer = layer.child(
-                    rect(x - 5., y - 5., 10., 10.)
-                        .rounded_full()
-                        .bg(rgb(PAPER))
-                        .border_2()
-                        .border_color(rgb(ink)),
-                );
-            }
-        }
+    layer
+}
+
+fn plot_measurement(mut layer: Div, a: Axes, m: drawing::Measurement, interval: i64) -> Div {
+    let (start, end) = (m.start.pixel(a), m.end.pixel(a));
+    let color = if m.end.price >= m.start.price {
+        DRAWING_INK
+    } else {
+        DOWN_INK
+    };
+    layer = plot_area(layer, a, start, end, rgba(color << 8 | 28));
+    layer = plot_line(layer, a, start, (end.0, start.1), rgba(color << 8 | 220));
+    layer = plot_line(layer, a, (end.0, start.1), end, rgba(color << 8 | 220));
+    if a.contains(end) {
+        let change = m.end.price.saturating_sub(m.start.price);
+        let percent = 100. * change as f64 / m.start.price.max(1) as f64;
+        let bars = m.end.ms.abs_diff(m.start.ms) as f64 / interval.max(1) as f64;
+        let text = format!("{change:+} ({percent:+.2}%) · {bars:.1} 根");
+        let width = (text.chars().count() as f32 * 8. + 12.).min(a.time.range.1 - 8.);
+        let x = (end.0 + 8.).clamp(4., a.time.range.1 - width - 4.);
+        let y = (end.1 - 12.).clamp(a.price.range.1 + 11., a.price.range.0 - 11.);
+        layer = layer.child(
+            label(x, y, text)
+                .max_w(px(width))
+                .overflow_hidden()
+                .rounded(px(3.))
+                .bg(rgb(color))
+                .text_color(rgb(PAPER))
+                .px(px(6.)),
+        );
     }
     layer
 }
@@ -549,6 +820,20 @@ mod tests {
     }
 
     #[test]
+    fn wide_diagonals_clip_to_the_viewport_without_changing_slope() {
+        let mut chart = Chart::example();
+        chart.bounds = Bounds::new(point(px(0.), px(0.)), size(px(904.), px(480.)));
+        let axes = chart.axes();
+        let width = axes.time.range.1;
+        let (bottom, top) = axes.price.range;
+        let y = (top + bottom) / 2.;
+        let (start, end) =
+            super::clipped_line(axes, (-width, y - 80.), (2. * width, y + 160.)).unwrap();
+        assert_eq!((start, end), ((0., y), (width, y + 80.)));
+        assert!(super::clipped_line(axes, (-width, top - 1.), (2. * width, top - 1.)).is_none());
+    }
+
+    #[test]
     fn mark_labels_fit_above_the_bottom_edge_without_losing_visible_levels() {
         let centers = mark_label_centers([260., 275., 285.], 28., 288.);
         assert_eq!(centers, [Some(232.), Some(254.), Some(276.)]);
@@ -561,7 +846,8 @@ mod tests {
         let mut c = Chart::example();
         c.bounds = Bounds::new(point(px(0.), px(0.)), size(px(904.), px(480.)));
         let a = c.axes();
-        let bar = c.bars[90];
+        let index = c.bars.len() - 30;
+        let bar = c.bars[index];
         let ms = bar.time.as_millisecond();
         let x = a.time.at(ms as f64);
         c.hover = Some((x + 3., 100.));
@@ -573,7 +859,7 @@ mod tests {
         let free = c.reading(a).unwrap();
         assert_eq!((free.x, free.ms, free.value), (x, ms, a.price.value(100.)));
         c.settings.magnet = true;
-        c.bars.remove(90);
+        c.bars.remove(index);
         let gap = c.reading(a).unwrap();
         assert!(gap.bar.is_none());
         assert_eq!((gap.x, gap.y), (x + 3., 100.));
@@ -590,7 +876,7 @@ mod tests {
             for factor in [1., 0.01, 100.] {
                 c.zoom((260., 125.), factor);
                 let time = c.axes().time;
-                let ticks = time_ticks(time);
+                let ticks = time_ticks(time, c.interval_ms);
                 assert!(ticks.len() >= min_ticks);
                 assert!(ticks.windows(2).all(|t| t[1].0 - t[0].0 >= 71.99));
                 for (x, text, day) in ticks {

@@ -1,5 +1,6 @@
 use super::{workspace::DIVIDER, *};
-use crate::annotation::Direction;
+#[path = "studio.rs"]
+mod studio;
 use ely_chat::SendButton;
 use ely_core::{
     buttons::{Button, ButtonVariant},
@@ -71,11 +72,28 @@ pub(super) fn button(id: impl Into<ElementId>, chosen: bool) -> Stateful<Div> {
 
 fn levels(mark: Annotation) -> Div {
     row().gap_x(px(10.)).flex_wrap().min_w_0().children(
-        [
-            (mark.direction.label(), mark.entry, INK),
-            ("TP", mark.take_profit, POSITIVE),
-            ("SL", mark.stop_loss, NEGATIVE),
-        ]
+        match mark {
+            Annotation::Position(p) => vec![
+                (p.direction.label(), p.entry, INK),
+                ("TP", p.take_profit, POSITIVE),
+                ("SL", p.stop_loss, NEGATIVE),
+            ],
+            Annotation::Horizontal { price, .. } => vec![("水平线", price, ACCENT)],
+            Annotation::Trend {
+                start_price,
+                end_price,
+                ..
+            } => vec![("趋势线", start_price, ACCENT), ("→", end_price, MUTED)],
+            Annotation::Rectangle {
+                start_price,
+                end_price,
+                ..
+            } => vec![
+                ("区间", start_price.min(end_price), ACCENT),
+                ("–", start_price.max(end_price), MUTED),
+            ],
+        }
+        .into_iter()
         .map(|(label, price, tone)| {
             row()
                 .gap(px(4.))
@@ -115,7 +133,8 @@ fn restore_button(cx: &Context<Desktop>) -> Stateful<Div> {
 
 fn chart_settings(chart: &Entity<Chart>, cx: &App) -> Popover {
     let trigger = button("chart-settings-trigger", false)
-        .w(px(44.))
+        .w(px(32.))
+        .px_0()
         .border_1()
         .border_color(transparent_black())
         .role(Role::Button)
@@ -153,10 +172,16 @@ fn chart_settings(chart: &Entity<Chart>, cx: &App) -> Popover {
                     })
             };
             div()
-                .w(px(176.))
+                .w(px(192.))
                 .flex()
                 .flex_col()
                 .gap(px(12.))
+                .child(switch(
+                    "monochrome",
+                    "灰阶蜡烛",
+                    settings.monochrome,
+                    |s, on| s.monochrome = on,
+                ))
                 .child(switch("grid", "网格线", settings.grid, |s, on| {
                     s.grid = on
                 }))
@@ -173,7 +198,7 @@ fn chart_settings(chart: &Entity<Chart>, cx: &App) -> Popover {
                 }))
                 .child(switch(
                     "magnet",
-                    "十字光标吸附",
+                    "磁吸对齐",
                     settings.magnet,
                     |s, on| {
                         s.magnet = on;
@@ -211,249 +236,7 @@ fn chart_settings(chart: &Entity<Chart>, cx: &App) -> Popover {
 
 impl Desktop {
     fn chart(&self, width: Pixels, cx: &Context<Self>) -> AnyElement {
-        let s = &self.sessions[self.current];
-        let Some(entity) = s.visible_chart() else {
-            let mut panel = row()
-                .flex_1()
-                .min_w_0()
-                .flex_col()
-                .justify_center()
-                .gap(px(16.))
-                .text_center()
-                .text_color(rgb(MUTED));
-            if let Some(snapshot) = &s.history_chart {
-                panel = panel
-                    .child("历史快照")
-                    .child(cutoff_label(snapshot.as_of_ms))
-                    .child(levels(snapshot.mark))
-                    .child(
-                        snapshot
-                            .error
-                            .clone()
-                            .unwrap_or_else(|| "正在读取历史行情".into()),
-                    )
-                    .child(restore_button(cx));
-            } else {
-                panel = panel
-                    .child(if s.market_loading {
-                        "正在读取行情".into()
-                    } else {
-                        s.market_error
-                            .clone()
-                            .unwrap_or_else(|| "行情暂不可用".into())
-                    })
-                    .when(!s.market_loading, |r| {
-                        r.child(button("retry-market", true).child("重试").on_click(
-                            cx.listener(|app, _, _, cx| app.load_market(app.current, cx)),
-                        ))
-                    });
-            }
-            return panel.into_any_element();
-        };
-        let c = entity.read(cx);
-        let last = c.bars.last().unwrap();
-        let close_ms = last.time.as_millisecond() + crate::annotation::HOUR;
-        let (source, source_color) = if s.remote.is_none() {
-            ("模拟行情", MUTED)
-        } else if close_ms < c.as_of_ms - c.as_of_ms % crate::annotation::HOUR {
-            ("Hyperliquid 永续 · 已滞后", 0x986011)
-        } else if c.bars.len() < 100 {
-            ("Hyperliquid 永续 · 有缺口", 0x986011)
-        } else {
-            ("Hyperliquid 永续 · 快照", MUTED)
-        };
-        let compact = width < px(680.);
-        let market = row()
-            .h(px(26.))
-            .gap(px(8.))
-            .child(glyph(include_bytes!("../../assets/candles.svg"), 18., INK))
-            .child(
-                div()
-                    .text_size(px(16.))
-                    .font_weight(FontWeight::BOLD)
-                    .child("BTC"),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .px(px(6.))
-                    .py(px(2.))
-                    .rounded(px(5.))
-                    .bg(rgb(LIGHT))
-                    .child("1h"),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .text_size(px(12.))
-                    .text_color(rgb(source_color))
-                    .child(source),
-            );
-        let mut tools = row().gap(px(8.)).min_w_0();
-        if let Some(snapshot) = &s.history_chart {
-            tools = tools
-                .child(div().child("历史快照"))
-                .child(restore_button(cx));
-            if snapshot.mark.start_ms < c.bars[0].time.as_millisecond()
-                || snapshot.mark.end_ms > close_ms
-            {
-                tools = tools.child(div().text_color(rgb(MUTED)).child("标注超出可用 K 线范围"));
-            }
-        } else {
-            let e = entity.clone();
-            tools = tools.child(
-                button("return-to-latest", false)
-                    .child("回到最新")
-                    .on_click(move |_, _, cx| {
-                        e.update(cx, |c, cx| {
-                            c.reset();
-                            cx.notify();
-                        })
-                    }),
-            );
-            if s.continuity.can_edit() {
-                for direction in [Direction::Long, Direction::Short] {
-                    let label = direction.label();
-                    let e = entity.clone();
-                    let active = c.tool == Some(direction);
-                    let (tone, tint, arrow) = match direction {
-                        Direction::Long => (
-                            POSITIVE,
-                            0xe9f7f3,
-                            include_bytes!("../../assets/trend-up.svg").as_slice(),
-                        ),
-                        Direction::Short => (
-                            NEGATIVE,
-                            0xffeef0,
-                            include_bytes!("../../assets/trend-down.svg").as_slice(),
-                        ),
-                    };
-                    tools = tools.child(
-                        base_button(label)
-                            .role(Role::Button)
-                            .aria_label(label)
-                            .text_color(rgb(tone))
-                            .bg(rgb(tint))
-                            .border_1()
-                            .border_color(if active {
-                                rgb(tone).into()
-                            } else {
-                                transparent_black()
-                            })
-                            .hover(move |b| {
-                                b.bg(rgb(tint))
-                                    .text_color(rgb(tone))
-                                    .border_color(rgb(tone))
-                            })
-                            .when(active, |b| b.font_weight(FontWeight::SEMIBOLD))
-                            .child(glyph(arrow, 15., tone))
-                            .child(label)
-                            .on_click(move |_, _, cx| {
-                                e.update(cx, |c, cx| {
-                                    c.tool = (!active).then_some(direction);
-                                    cx.notify();
-                                })
-                            }),
-                    );
-                }
-            }
-            tools = tools.child(chart_settings(entity, cx));
-        }
-        let toolbar = if compact {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .py(px(4.))
-                .child(market)
-                .child(tools)
-        } else {
-            row()
-                .gap(px(8.))
-                .h(px(44.))
-                .child(market)
-                .child(div().flex_1())
-                .child(tools)
-        };
-        let mut detail = row()
-            .min_h(px(if compact { 48. } else { 40. }))
-            .flex_shrink_0()
-            .text_size(px(12.))
-            .line_height(px(18.))
-            .border_t_1()
-            .border_color(rgb(LINE))
-            .gap(px(8.));
-        let d = &c.drawings;
-        if let Some(mark) = c.history.or_else(|| d.selected.map(|i| d.marks[i])) {
-            detail = detail.child(
-                row()
-                    .flex_1()
-                    .min_w_0()
-                    .flex_wrap()
-                    .gap_x(px(8.))
-                    .child(levels(mark))
-                    .when(s.history_chart.is_some(), |d| {
-                        d.child(div().text_color(rgb(MUTED)).child(cutoff_label(c.as_of_ms)))
-                    }),
-            );
-            if let Some(i) = d.selected.filter(|_| c.history.is_none()) {
-                if !d.attached.contains(&i) {
-                    let e = entity.clone();
-                    detail = detail.child(
-                        button("attach", false)
-                            .text_color(rgb(ACCENT))
-                            .child("加入对话")
-                            .on_click(move |_, _, cx| {
-                                e.update(cx, |c, cx| {
-                                    c.drawings.attach(i);
-                                    cx.notify();
-                                })
-                            }),
-                    );
-                }
-                let e = entity.clone();
-                detail = detail.child(
-                    button("remove", false)
-                        .child(icon(include_bytes!("../../assets/trash.svg")))
-                        .on_click(move |_, _, cx| {
-                            e.update(cx, |c, cx| {
-                                c.drawings.remove(i);
-                                cx.notify();
-                            })
-                        }),
-                );
-            }
-        } else {
-            let close = jiff::Timestamp::from_millisecond(close_ms).unwrap();
-            detail = detail
-                .text_color(rgb(MUTED))
-                .child(format!("{} UTC", close.strftime("%Y-%m-%d %H:%M")))
-                .child(div().flex_1())
-                .child("收盘")
-                .child(
-                    div()
-                        .text_color(rgb(INK))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("{:.0}", last.close)),
-                );
-        }
-        div()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .child(toolbar.flex_shrink_0())
-            .child(
-                div().flex_1().min_h_0().child(
-                    entity
-                        .clone()
-                        .cached(StyleRefinement::default().size_full()),
-                ),
-            )
-            .child(detail)
-            .into_any_element()
+        self.chart_studio(width, cx)
     }
     fn chat(&self, cx: &Context<Self>) -> AnyElement {
         let s = &self.sessions[self.current];
@@ -677,8 +460,10 @@ impl Desktop {
         if let Some(discussion) = &discussion {
             let mut strip = row()
                 .id(("attachments", index))
-                .gap(px(8.))
-                .overflow_x_scroll()
+                .gap(px(6.))
+                .flex_wrap()
+                .max_h(px(148.))
+                .overflow_y_scroll()
                 .w_full();
             for (i, &mark) in discussion.annotations.iter().enumerate() {
                 strip = strip.child(
@@ -706,12 +491,26 @@ impl Desktop {
                         ),
                 );
             }
-            composer = composer.child(strip);
-            if s.remote.is_some()
-                && s.chart
-                    .as_ref()
-                    .is_none_or(|chart| chart.read(cx).as_of_ms != discussion.as_of_ms)
-            {
+            composer = composer.child(
+                row()
+                    .min_w_0()
+                    .items_start()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .mt(px(7.))
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .child(format!(
+                                "{} · {}",
+                                discussion.interval,
+                                discussion.annotations.len()
+                            )),
+                    )
+                    .child(strip.min_w_0().flex_1()),
+            );
+            if s.remote.is_some() {
                 composer = composer.child(
                     div()
                         .text_color(rgb(MUTED))
@@ -784,7 +583,11 @@ impl Desktop {
                     ),
             );
         }
+        let over_limit = discussion
+            .as_ref()
+            .is_some_and(|d| d.annotations.len() > MAX_ATTACHED);
         let ready = s.ready
+            && !over_limit
             && s.continuity.can_edit()
             && state.is_none_or(|state| !state.data.has_pending_draft())
             && !field.edits().1
@@ -804,9 +607,11 @@ impl Desktop {
         } else {
             ""
         };
+        let limit_error = over_limit.then(|| ATTACHMENT_LIMIT.to_string());
         let error = state
             .and_then(|state| state.saving_error.as_ref())
-            .or(s.error.as_ref());
+            .or(limit_error.as_ref())
+            .or(s.error.as_ref().filter(|e| e.as_str() != ATTACHMENT_LIMIT));
         composer
             .child(
                 div()
@@ -843,6 +648,43 @@ impl Desktop {
 }
 
 impl Desktop {
+    pub(super) fn hide_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace.hide_chat();
+        self.refresh_workspace_layout(window, cx);
+    }
+
+    pub(super) fn focus_chart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace.focus_chart();
+        self.refresh_workspace_layout(window, cx);
+    }
+
+    pub(super) fn restore_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace.restore_layout();
+        self.refresh_workspace_layout(window, cx);
+    }
+
+    pub(super) fn return_to_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace.return_to_chat(window.viewport_size().width);
+        self.refresh_workspace_layout(window, cx);
+    }
+
+    fn refresh_workspace_layout(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let session = &self.sessions[self.current];
+        let focus = if self.workspace.is_composer_visible() {
+            session.field.read(cx).focus()
+        } else {
+            &self.focus
+        };
+        window.focus(&focus.clone(), cx);
+        if let Some(chart) = session.visible_chart() {
+            chart.update(cx, |chart, cx| {
+                chart.clear_pointer();
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
     fn divider(&self, cx: &Context<Self>) -> impl IntoElement {
         let desktop = cx.entity().downgrade();
         div()
@@ -915,15 +757,16 @@ impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = window.viewport_size().width;
         let layout = self.workspace.layout(width);
+        let content_width = self.workspace.content_width(width);
+        let gutter = match layout {
+            Layout::Single(Pane::Chat) => ((content_width - px(760.)) / 2.).max(px(24.)),
+            Layout::Single(Pane::Chart) if !self.workspace.is_composer_visible() => px(16.),
+            _ => px(24.),
+        };
         let content = if layout == Layout::Single(Pane::Chart) {
-            self.chart(self.workspace.content_width(width) - px(48.), cx)
+            self.chart(content_width - gutter * 2., cx)
         } else {
             self.chat(cx)
-        };
-        let gutter = if layout == Layout::Single(Pane::Chat) {
-            ((self.workspace.content_width(width) - px(760.)) / 2.).max(px(24.))
-        } else {
-            px(24.)
         };
         let mut body = row().flex_1().min_h_0().child(
             div()
@@ -936,7 +779,9 @@ impl Render for Desktop {
                 .px(gutter)
                 .pb(px(24.))
                 .child(content)
-                .child(self.composer(window, cx)),
+                .when(self.workspace.is_composer_visible(), |pane| {
+                    pane.child(self.composer(window, cx))
+                }),
         );
         if let Layout::Split { chart_width } = layout {
             body = body.child(self.divider(cx)).child(
@@ -961,7 +806,7 @@ impl Render for Desktop {
                 .text_size(px(14.))
                 .text_color(rgb(INK))
                 .when(self.workspace.sidebar_visible(), |r| {
-                    r.child(self.sidebar(cx))
+                    r.child(self.sidebar(window, cx))
                 })
                 .child(
                     div()
@@ -974,11 +819,13 @@ impl Render for Desktop {
                             div()
                                 .pl(px(16.))
                                 .pr(px(24.))
-                                .child(self.header(width, layout, cx)),
+                                .child(self.header(width, layout, window, cx)),
                         )
                         .child(body),
                 )
-                .children(self.watch_panel(cx)),
+                .when(!self.workspace.is_chart_focused(), |r| {
+                    r.children(self.watch_panel(cx))
+                }),
         )
     }
 }

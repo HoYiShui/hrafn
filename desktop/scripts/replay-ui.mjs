@@ -131,7 +131,7 @@ else {
   await run('service', [
     'shot,conversation','click,325,266','shot,tools','click,1120,32','wait,520','shot,follow',
     'click,800,222','shot,details','click,1070,85','wait,530','shot,refreshed','click,1123,85',
-    'shot,closed','click,317,266','click,247,32','shot,split','click,1050,32','shot,reading',
+    'shot,closed','click,317,266','click,247,32','shot,split','click,946,32','shot,reading',
   ], 2);
   await run('access', [
     'click,1120,32','wait,500','click,800,222','shot,open','click,1070,85','wait,600','shot,outage',

@@ -30,6 +30,7 @@ pub fn run(ready: impl FnOnce(WindowHandle<desktop::Desktop>, &mut App) + 'stati
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         window_min_size: Some(size(px(912.), px(624.))),
                         focus: !background,
+                        app_owns_titlebar_drag: true,
                         show: true,
                         titlebar: Some(TitlebarOptions {
                             title: Some("Hrafn".into()),

@@ -1,6 +1,6 @@
 use crate::{
     annotation::Annotation,
-    api::{Client, Discussion, SessionSource},
+    api::{CandleHistory, Client, Discussion, Interval, SessionSource},
     chart::Chart,
 };
 use ely_core::forms::{InputEvent, TextInput};
@@ -49,6 +49,7 @@ struct Session {
     ready: bool,
     history_loading: bool,
     history_error: Option<String>,
+    market: online::Market,
     market_loading: bool,
     market_error: Option<String>,
     continuity: Continuity,
@@ -66,14 +67,17 @@ pub struct Desktop {
     discovery_error: Option<String>,
 }
 
+const MAX_ATTACHED: usize = 8;
+const ATTACHMENT_LIMIT: &str = "每条消息最多附加 8 个标注";
+
 fn build_request(text: &str, discussion: Option<&Discussion>) -> Result<String, String> {
     if text.encode_utf16().count() > 4096 || text.contains('\0') {
         return Err("消息不能超过 4096 个 UTF-16 单元或含空字符".into());
     }
     let mut value = json!({"text":text});
     if let Some(discussion) = discussion {
-        if discussion.annotations.len() > 8 {
-            return Err("每条消息最多附加 8 个标注".into());
+        if discussion.annotations.len() > MAX_ATTACHED {
+            return Err(ATTACHMENT_LIMIT.into());
         }
         value["discussion"] = json!(discussion);
     }
@@ -177,6 +181,7 @@ impl Desktop {
             ready: local,
             history_loading: false,
             history_error: None,
+            market: online::Market::default(),
             market_loading: false,
             market_error: None,
             result_poll: result_poll::ResultPoll::default(),
@@ -228,7 +233,7 @@ impl Desktop {
         self.current = index;
         self.sessions[index].conversation.recheck_visible_results();
         let session = &self.sessions[index];
-        let focus = if session.resume_composer_focus {
+        let focus = if self.workspace.is_composer_visible() && session.resume_composer_focus {
             session.field.read(cx).focus()
         } else {
             &self.focus
@@ -265,26 +270,30 @@ impl Desktop {
         self.cancel_chart_interaction(cx);
         let session = &mut self.sessions[index];
         let request = Uuid::new_v4();
-        let chart = if session.remote.is_none() {
-            session.chart.as_ref().map(|chart| {
-                let current = chart.read(cx);
-                let mut chart = Chart::new(current.bars.clone(), discussion.as_of_ms);
-                chart.locate(mark);
-                Self::create_chart(chart, None, cx)
-            })
-        } else {
-            None
+        let interval = discussion.supported_interval();
+        let (chart, error) = match (interval, session.remote.is_some()) {
+            (None, _) => (None, Some("无法读取该市场或周期的历史行情".into())),
+            (Some(_), true) => (None, None),
+            (Some(interval), false) => {
+                match session.local_snapshot(interval, discussion.as_of_ms, mark, cx) {
+                    Ok(chart) => (Some(Self::create_chart(chart, None, cx)), None),
+                    Err(error) => (None, Some(error)),
+                }
+            }
         };
         session.history_chart = Some(HistoryChart {
             request,
             mark,
             as_of_ms: discussion.as_of_ms,
             chart,
-            error: None,
+            error,
         });
         let width = window.viewport_size().width;
+        // Keep the reader's logical top row when reflowing long history. Only the
+        // live tail needs compensation to keep the clicked attachment visible.
         if self.workspace.is_wide(width)
             && self.workspace.layout(width) == Layout::Single(Pane::Chat)
+            && session.conversation.scroll.is_following_tail()
         {
             let scroll = session.conversation.scroll.clone();
             let top = scroll.bounds_for_item(row).map(|rect| rect.top());
@@ -312,7 +321,7 @@ impl Desktop {
         }
         self.workspace.show_history(width);
         cx.notify();
-        let Some((client, _)) = session.remote.clone() else {
+        let (Some((client, _)), Some(interval)) = (session.remote.clone(), interval) else {
             return;
         };
         let task = cx.background_spawn(async move { client.get_discussion_candles(&discussion) });
@@ -327,10 +336,16 @@ impl Desktop {
                     return;
                 };
                 match response {
-                    Ok((bars, cutoff)) => {
-                        let mut chart = Chart::new(bars, cutoff);
+                    Ok(CandleHistory {
+                        bars,
+                        as_of_ms,
+                        warmup_warning,
+                    }) => {
+                        let mut chart = Chart::new(bars, as_of_ms);
+                        chart.interval_ms = interval.ms();
                         chart.locate(mark);
                         snapshot.chart = Some(Self::create_chart(chart, None, cx));
+                        snapshot.error = warmup_warning;
                     }
                     Err(error) => snapshot.error = Some(error),
                 }
@@ -384,15 +399,43 @@ impl Session {
     fn visible_chart(&self) -> Option<&Entity<Chart>> {
         match &self.history_chart {
             Some(snapshot) => snapshot.chart.as_ref(),
-            None => self.chart.as_ref(),
+            None => self.chart.as_ref().or_else(|| self.market_preview()),
         }
+    }
+
+    fn local_snapshot(
+        &self,
+        interval: Interval,
+        as_of_ms: i64,
+        mark: Annotation,
+        cx: &App,
+    ) -> Result<Chart, String> {
+        let current = self
+            .chart
+            .as_ref()
+            .map(|chart| chart.read(cx))
+            .filter(|chart| chart.interval_ms == interval.ms())
+            .ok_or_else(|| "没有该周期的本地历史行情".to_owned())?;
+        let bars: Vec<_> = current
+            .bars
+            .iter()
+            .take_while(|bar| bar.time.as_millisecond() + interval.ms() <= as_of_ms)
+            .cloned()
+            .collect();
+        if bars.is_empty() {
+            return Err("该截止时间没有已收盘的本地 K 线".into());
+        }
+        let mut chart = Chart::new(bars, as_of_ms);
+        chart.interval_ms = interval.ms();
+        chart.locate(mark);
+        Ok(chart)
     }
 
     fn clear_local_draft(&mut self, cx: &mut Context<Desktop>) {
         self.error = None;
         if let Some(chart) = &self.chart {
             chart.update(cx, |c, cx| {
-                c.drawings.attached.clear();
+                c.drawings.clear_attachments();
                 c.cancel();
                 cx.notify();
             });
@@ -409,14 +452,14 @@ mod tests {
     use crate::annotation::{Annotation, Direction};
     #[test]
     fn mark_is_a_structured_discussion_not_an_order() {
-        let mark = Annotation {
+        let mark = Annotation::Position(crate::annotation::Position {
             direction: Direction::Short,
             start_ms: 1_770_000_000_000,
             end_ms: 1_770_003_600_000,
             entry: 94500,
             take_profit: 93100,
             stop_loss: 95200,
-        };
+        });
         let discussion = Discussion::btc(1_770_003_600_000, vec![mark]);
         let body = build_request("分析", Some(&discussion)).unwrap();
         let msg: serde_json::Value = serde_json::from_str(&body).unwrap();

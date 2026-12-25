@@ -1,0 +1,529 @@
+use super::*;
+use crate::annotation::{Direction, Tool};
+use crate::api::Interval;
+
+macro_rules! symbol {
+    ($path:literal) => {
+        concat!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.45"><path d=""#,$path,r#""/></svg>"#).as_bytes()
+    };
+}
+const CROSS: &[u8] = symbol!("M12 2v7m0 6v7M2 12h7m6 0h7");
+const LEVEL: &[u8] = symbol!("M2 12h8m4 0h8M14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z");
+const TREND: &[u8] =
+    symbol!("M6 18 18 6M6 19a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM22 5a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z");
+const ZONE: &[u8] =
+    symbol!("M6 5h12M6 19h12M4 7v10M20 7v10M2 3h4v4H2ZM18 3h4v4h-4ZM2 17h4v4H2ZM18 17h4v4h-4Z");
+const LONG: &[u8] = symbol!("M4 3h16M4 16h16M4 21h16M12 13V6M9 9l3-3 3 3M6 7v5m12-5v5");
+const SHORT: &[u8] = symbol!("M4 3h16M4 8h16M4 21h16M12 11v7M9 15l3 3 3-3M6 12v5m12-5v5");
+const MEASURE: &[u8] = symbol!("M2 16 16 2l6 6L8 22Zm5-5 3 3m0-6 2 2m1-5 3 3");
+const MAGNET: &[u8] = symbol!("M4 4h5v10a3 3 0 1 0 6 0V4h5v10a8 8 0 0 1-16 0ZM4 9h5m6 0h5");
+const UNDO: &[u8] = symbol!("M3 11h12a5 5 0 0 1 0 10h-4M8 6l-5 5 5 5");
+const REDO: &[u8] = symbol!("M21 11H9a5 5 0 0 0 0 10h4M16 6l5 5-5 5");
+const LATEST: &[u8] = symbol!("m4 7 5 5-5 5m7-10 5 5-5 5M20 5v14");
+const COPY: &[u8] = symbol!("M8 8h12v13H8ZM4 16V3h12");
+const LOCK: &[u8] = symbol!("M5 10h14v11H5ZM8 10V7a4 4 0 1 1 8 0v3m-4 4v3");
+const UNLOCK: &[u8] = symbol!("M5 10h14v11H5ZM8 10V7a4 4 0 1 1 8 0m-4 7v3");
+const VOLUME: &[u8] = symbol!("M4 19v-6m5 6V7m6 12V4m5 15V9");
+
+fn action(
+    chart: &Entity<Chart>,
+    name: &'static str,
+    data: &'static [u8],
+    active: bool,
+    enabled: bool,
+    change: impl Fn(&mut Chart) + 'static,
+) -> Stateful<Div> {
+    let target = chart.clone();
+    let b = button(name, active)
+        .role(Role::Button)
+        .aria_label(name)
+        .tooltip(Tooltip::text(name))
+        .rounded(px(5.))
+        .size(px(32.))
+        .px_0()
+        .child(glyph(data, 20., if active { ACCENT } else { INK }));
+    if !enabled {
+        return b.opacity(0.32).cursor_default();
+    }
+    b.on_click(move |_, _, cx| {
+        target.update(cx, |c, cx| {
+            change(c);
+            cx.notify();
+        })
+    })
+}
+
+fn separator() -> Div {
+    div()
+        .w(px(22.))
+        .h(px(1.))
+        .my(px(5.))
+        .bg(rgb(LINE))
+        .flex_shrink_0()
+}
+
+fn tools(entity: &Entity<Chart>, c: &Chart) -> Stateful<Div> {
+    let mut rail = div()
+        .id("drawing-tools")
+        .w(px(40.))
+        .flex_shrink_0()
+        .h_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(3.))
+        .py(px(6.))
+        .border_r_1()
+        .border_color(rgb(LINE))
+        .overflow_y_scroll();
+    for (title, data, tool) in [
+        ("十字光标 · 选择与移动", CROSS, None),
+        ("水平线 · 单击标出支撑或阻力", LEVEL, Some(Tool::Horizontal)),
+        ("趋势线 · 拖动两个端点", TREND, Some(Tool::Trend)),
+        ("矩形 · 拖动标记区间", ZONE, Some(Tool::Rectangle)),
+        (
+            "多头仓位 · 从入场拖至目标",
+            LONG,
+            Some(Tool::Position(Direction::Long)),
+        ),
+        (
+            "空头仓位 · 从入场拖至目标",
+            SHORT,
+            Some(Tool::Position(Direction::Short)),
+        ),
+        ("测量 · 拖动查看幅度与跨度", MEASURE, Some(Tool::Measure)),
+    ] {
+        if matches!(tool, Some(Tool::Position(Direction::Long) | Tool::Measure)) {
+            rail = rail.child(separator());
+        }
+        rail = rail.child(action(
+            entity,
+            title,
+            data,
+            c.tool == tool,
+            true,
+            move |c| c.select_tool(if c.tool == tool { None } else { tool }),
+        ));
+    }
+    rail.child(action(
+        entity,
+        "磁吸对齐",
+        MAGNET,
+        c.settings.magnet,
+        true,
+        |c| {
+            let mut s = c.settings;
+            s.magnet = !s.magnet;
+            c.apply_settings(s)
+        },
+    ))
+    .child(separator())
+    .child(action(entity, "撤销", UNDO, false, c.can_undo(), |c| {
+        c.undo();
+    }))
+    .child(action(entity, "重做", REDO, false, c.can_redo(), |c| {
+        c.redo();
+    }))
+}
+
+fn edit_bar(entity: &Entity<Chart>, c: &Chart, id: usize) -> Div {
+    let attached = c.drawings.attached.contains(&id);
+    let locked = c.is_selected_locked();
+    let target = entity.clone();
+    row()
+        .absolute()
+        .top(px(52.))
+        .right(px(86.))
+        .gap(px(2.))
+        .px(px(4.))
+        .py(px(3.))
+        .rounded(px(8.))
+        .bg(rgb(WHITE))
+        .border_1()
+        .border_color(rgb(LINE))
+        .occlude()
+        .child(
+            button("attach", attached)
+                .child(if attached {
+                    "已附上"
+                } else {
+                    "加入对话"
+                })
+                .tooltip(Tooltip::text(if attached {
+                    "从草稿移除，保留图形"
+                } else {
+                    "把这个标注加入草稿"
+                }))
+                .on_click(move |_, _, cx| {
+                    target.update(cx, |c, cx| {
+                        if attached {
+                            c.drawings.detach(id)
+                        } else {
+                            c.drawings.attach(id)
+                        }
+                        cx.notify();
+                    })
+                }),
+        )
+        .child(action(
+            entity,
+            if locked { "解锁" } else { "锁定" },
+            if locked { LOCK } else { UNLOCK },
+            locked,
+            true,
+            |c| {
+                c.toggle_lock();
+            },
+        ))
+        .child(action(entity, "复制标注", COPY, false, true, |c| {
+            c.duplicate_selected();
+        }))
+        .child(action(
+            entity,
+            "删除标注",
+            include_bytes!("../../assets/trash.svg"),
+            false,
+            !locked,
+            |c| {
+                c.remove_selected();
+            },
+        ))
+}
+
+fn candle_warning(c: &Chart, close: i64) -> Option<&'static str> {
+    if close < c.as_of_ms - c.as_of_ms % c.interval_ms {
+        return Some("行情滞后");
+    }
+    if c.bars.len() < 100
+        || c.bars
+            .windows(2)
+            .any(|p| p[1].time.as_millisecond() - p[0].time.as_millisecond() != c.interval_ms)
+    {
+        return Some("行情有缺口");
+    }
+    None
+}
+
+impl Desktop {
+    pub(super) fn chart_studio(&self, width: Pixels, cx: &Context<Self>) -> AnyElement {
+        let s = &self.sessions[self.current];
+        let Some(entity) = s.visible_chart() else {
+            let mut panel = row()
+                .flex_1()
+                .min_w_0()
+                .flex_col()
+                .justify_center()
+                .gap(px(16.))
+                .text_center()
+                .text_color(rgb(MUTED));
+            if let Some(snapshot) = &s.history_chart {
+                panel = panel
+                    .child("历史快照")
+                    .child(cutoff_label(snapshot.as_of_ms))
+                    .child(levels(snapshot.mark))
+                    .child(
+                        snapshot
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "正在读取历史行情".into()),
+                    )
+                    .child(restore_button(cx));
+            } else {
+                panel = panel
+                    .child(if s.market_loading {
+                        "正在读取行情".into()
+                    } else {
+                        s.market_error
+                            .clone()
+                            .unwrap_or_else(|| "行情暂不可用".into())
+                    })
+                    .when(!s.market_loading, |r| {
+                        r.child(
+                            button("retry-market", true)
+                                .child("重试")
+                                .on_click(cx.listener(|d, _, _, cx| d.load_market(d.current, cx))),
+                        )
+                    });
+            }
+            return panel.into_any_element();
+        };
+        let c = entity.read(cx);
+        let online = s.remote.is_some();
+        let history = s.history_chart.is_some();
+        let editable = !history && s.continuity.can_edit();
+        let compact = width < px(600.);
+        let last = c.bars.last().unwrap();
+        let close = last.time.as_millisecond() + c.interval_ms;
+        let interval = Interval::from_ms(c.interval_ms).expect("known chart interval");
+        let source = if online {
+            "Hyperliquid 永续"
+        } else {
+            "模拟行情"
+        };
+        let warning = if online {
+            candle_warning(c, close)
+        } else {
+            None
+        };
+        let issue = if let Some(snapshot) = &s.history_chart {
+            snapshot.error.as_deref()
+        } else if c.drawings.attached.len() > MAX_ATTACHED {
+            Some(ATTACHMENT_LIMIT)
+        } else {
+            s.market_error.as_deref()
+        };
+        let mut head = row()
+            .h(px(42.))
+            .flex_shrink_0()
+            .gap(px(3.))
+            .border_y_1()
+            .border_color(rgb(LINE))
+            .whitespace_nowrap()
+            .child(
+                row()
+                    .gap(px(5.))
+                    .px(px(6.))
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::BOLD)
+                    .when(!compact, |b| {
+                        b.child(glyph(include_bytes!("../../assets/candles.svg"), 18., INK))
+                    })
+                    .child("BTC"),
+            );
+        if !history && online {
+            for iv in [Interval::M15, Interval::H1, Interval::H4, Interval::D1] {
+                let active = iv == interval;
+                head = head.child(
+                    button(iv.label(), active)
+                        .px(px(if compact { 5. } else { 8. }))
+                        .rounded(px(5.))
+                        .h(px(28.))
+                        .child(iv.label())
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            // The visible chart stays active during a read. Selecting it again
+                            // must supersede the pending interval before its response arrives.
+                            if !active || app.sessions[app.current].market_loading {
+                                app.switch_interval(iv, cx)
+                            }
+                        })),
+                );
+            }
+        } else {
+            head = head.child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(interval.label()),
+            );
+        }
+        let cutoff_below = online && !history && width < px(432.);
+        if online && !history && !cutoff_below {
+            let cutoff = jiff::Timestamp::from_millisecond(c.as_of_ms).unwrap();
+            let stamp = if compact {
+                cutoff.strftime("%m/%d %H:%M").to_string()
+            } else {
+                format!("快照 {} UTC", cutoff.strftime("%Y-%m-%d %H:%M"))
+            };
+            head = head.child(
+                div()
+                    .id("snapshot-cutoff")
+                    .text_size(px(11.))
+                    .text_color(rgb(MUTED))
+                    .child(stamp)
+                    .tooltip(Tooltip::text(format!(
+                        "{} · 已收盘快照，不自动刷新",
+                        cutoff_label(c.as_of_ms)
+                    ))),
+            );
+        }
+        if width >= px(710.) || !online {
+            head = head.child(
+                div()
+                    .ml(px(6.))
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .child(source),
+            );
+        }
+        head = head.child(div().flex_1());
+        if history {
+            head = head.child(restore_button(cx));
+        } else {
+            let chart = entity.clone();
+            head = head
+                .child(
+                    button("ema-toggle", c.show_ema)
+                        .h(px(28.))
+                        .rounded(px(5.))
+                        .px(px(7.))
+                        .child("EMA")
+                        .tooltip(Tooltip::text("指数移动平均线 · 9 / 26 / 52 / 104"))
+                        .on_click(move |_, _, cx| {
+                            chart.update(cx, |c, cx| {
+                                c.show_ema = !c.show_ema;
+                                cx.notify();
+                            })
+                        }),
+                )
+                .child(action(
+                    entity,
+                    "成交量",
+                    VOLUME,
+                    c.show_volume,
+                    true,
+                    |c| c.show_volume = !c.show_volume,
+                ))
+                .child(action(
+                    entity,
+                    "重置视图",
+                    LATEST,
+                    false,
+                    true,
+                    Chart::reset,
+                ))
+                .child(chart_settings(entity, cx));
+        }
+        let mut area = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .relative()
+            .overflow_hidden()
+            .child(
+                entity
+                    .clone()
+                    .cached(StyleRefinement::default().size_full()),
+            );
+        let d = &c.drawings;
+        if let Some(i) = d.selected.filter(|_| editable && c.tool.is_none()) {
+            area = area.child(edit_bar(entity, c, i));
+        }
+        let mut foot = row()
+            .min_h(px(38.))
+            .gap(px(8.))
+            .px(px(6.))
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .text_size(px(12.))
+            .text_color(rgb(MUTED));
+        let chosen = c.history.or_else(|| d.selected.map(|i| d.marks[i]));
+        if history {
+            foot = foot
+                .child("历史快照")
+                .child(div().flex_1().min_w_0().child(cutoff_label(c.as_of_ms)));
+            if let Some(mark) = chosen {
+                if mark.start_ms() < c.bars[0].time.as_millisecond() || mark.end_ms() > close {
+                    foot = foot.child("超出 K 线范围");
+                }
+                if !compact {
+                    foot = foot.child(levels(mark));
+                }
+            }
+        } else {
+            let label = match c.tool {
+                Some(Tool::Horizontal) => "单击放置水平线",
+                Some(Tool::Trend) => "拖出趋势线",
+                Some(Tool::Rectangle) => "拖出价格区间",
+                Some(Tool::Position(Direction::Long)) => "多头 · 从入场拖至目标",
+                Some(Tool::Position(Direction::Short)) => "空头 · 从入场拖至目标",
+                Some(Tool::Measure) => "拖动测量 · 不附到对话",
+                None => "",
+            };
+            if s.market_loading {
+                foot = foot.child("正在加载行情…");
+            } else if !label.is_empty() {
+                foot = foot.child(div().text_color(rgb(ACCENT)).child(label));
+            } else if let Some(mark) = chosen {
+                foot = foot.child(levels(mark));
+            } else {
+                let ts = jiff::Timestamp::from_millisecond(close).unwrap();
+                if online && compact {
+                    foot = foot.child(div().text_color(rgb(MUTED)).child(source));
+                }
+                if !compact || d.attached.is_empty() {
+                    foot = foot.child(format!(
+                        "收盘 {} UTC",
+                        ts.strftime(if compact {
+                            "%m/%d %H:%M"
+                        } else {
+                            "%Y-%m-%d %H:%M"
+                        })
+                    ));
+                }
+            }
+            foot = foot.child(div().flex_1());
+            if !d.attached.is_empty() {
+                let count = d.attached.len();
+                foot = foot.child(
+                    button("discuss-drawings", true)
+                        .h(px(28.))
+                        .px(px(8.))
+                        .child(format!("回对话 · {count} 个标注"))
+                        .tooltip(Tooltip::text("回到输入框核对草稿，不会自动发送"))
+                        .on_click(cx.listener(|app, _, window, cx| app.return_to_chat(window, cx))),
+                );
+            } else if online && !compact {
+                foot = foot.child("已收盘快照");
+            }
+        }
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(head)
+            .when(cutoff_below, |container| {
+                container.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(6.))
+                        .line_height(px(20.))
+                        .text_size(px(11.))
+                        .text_color(rgb(MUTED))
+                        .child(cutoff_label(c.as_of_ms)),
+                )
+            })
+            .when(warning.is_some() || issue.is_some(), |container| {
+                container.child(
+                    row()
+                        .flex_shrink_0()
+                        .gap(px(8.))
+                        .px(px(6.))
+                        .py(px(4.))
+                        .bg(rgb(0xfff7e8))
+                        .text_size(px(12.))
+                        .text_color(rgb(0x8b4a0a))
+                        .children(warning.map(|s| div().flex_shrink_0().child(s)))
+                        .children(issue.map(|s| div().min_w_0().child(s.to_owned()))),
+                )
+            })
+            .child(
+                row()
+                    .flex_1()
+                    .min_h_0()
+                    .when(editable, |r| r.child(tools(entity, c)))
+                    .child(area),
+            )
+            .child(foot)
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Chart, candle_warning};
+    #[test]
+    fn detects_holes_before_the_first_page_and_late_candles() {
+        let mut chart = Chart::example();
+        let last = chart.as_of_ms;
+        assert_eq!(candle_warning(&chart, last), None);
+        chart.bars.remove(chart.bars.len() - 130);
+        assert_eq!(candle_warning(&chart, last), Some("行情有缺口"));
+        assert_eq!(
+            candle_warning(&chart, last - chart.interval_ms),
+            Some("行情滞后")
+        );
+    }
+}

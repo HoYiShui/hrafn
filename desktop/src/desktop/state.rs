@@ -227,14 +227,14 @@ mod tests {
         let session = Uuid::new_v4();
         let (store, mut state) = StateStore::open(&root.0, 18000, session).unwrap();
         let cutoff = 1_798_192_800_000;
-        let mark = Annotation {
+        let mark = Annotation::Position(crate::annotation::Position {
             direction: Direction::Long,
             start_ms: cutoff - HOUR,
             end_ms: cutoff,
             entry: 90000,
             take_profit: 93000,
             stop_loss: 89000,
-        };
+        });
         let discussion = Discussion::btc(cutoff, vec![mark]);
         state
             .draft
@@ -291,14 +291,14 @@ mod tests {
         let session = Uuid::new_v4();
         let (store, mut state) = StateStore::open(&root.0, 18000, session).unwrap();
         let cutoff = 1_798_192_800_000;
-        let mark = Annotation {
+        let mark = Annotation::Position(crate::annotation::Position {
             direction: Direction::Long,
             start_ms: cutoff - HOUR,
             end_ms: cutoff,
             entry: 90000,
             take_profit: 93000,
             stop_loss: 89000,
-        };
+        });
         let discussion = Discussion::btc(cutoff, vec![mark]);
         let body = serde_json::json!({"text":"原问题 A", "discussion":discussion}).to_string();
         state

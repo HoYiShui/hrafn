@@ -7,17 +7,19 @@ pub struct Settings {
     pub ohlc: bool,
     pub magnet: bool,
     pub hollow_up: bool,
+    pub monochrome: bool,
     pub auto_scale: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            grid: true,
+            grid: false,
             last_price: true,
             ohlc: true,
             magnet: true,
-            hollow_up: false,
+            hollow_up: true,
+            monochrome: true,
             auto_scale: true,
         }
     }
@@ -34,14 +36,19 @@ pub(super) struct View {
 pub(super) struct Axes {
     pub time: Linear,
     pub price: Linear,
+    interval_ms: f64,
 }
-
-const HOUR_MS: f64 = HOUR as f64;
 
 impl Axes {
     pub fn spacing(self) -> f32 {
         (self.time.range.1 - self.time.range.0)
-            / ((self.time.domain.1 - self.time.domain.0) / HOUR_MS) as f32
+            / ((self.time.domain.1 - self.time.domain.0) / self.interval_ms) as f32
+    }
+    pub fn clamp_point(self, (x, y): (f32, f32)) -> (f32, f32) {
+        (
+            x.clamp(self.time.range.0, self.time.range.1),
+            y.clamp(self.price.range.1, self.price.range.0),
+        )
     }
     pub fn contains(self, (x, y): (f32, f32)) -> bool {
         (self.time.range.0..=self.time.range.1).contains(&x)
@@ -67,17 +74,25 @@ impl Chart {
 
     pub(super) fn axes(&self) -> Axes {
         // Auto-ranging a moving grip would move its scale under the pointer.
-        if let Some((Drag::Edit(..) | Drag::Draw(_), _, axes)) = self.drag {
+        if let Some((Drag::Edit(_) | Drag::Draw(_), _, axes)) = self.drag {
             return axes;
         }
         let width = (f32::from(self.bounds.size.width) - 80.).max(16.);
-        let top = if self.settings.ohlc { 28. } else { 4. };
+        let top = if self.settings.ohlc {
+            48.
+        } else if self.show_ema {
+            26.
+        } else {
+            4.
+        };
         let bottom = (f32::from(self.bounds.size.height) - 32.).max(top + 4.);
+        let interval_ms = self.interval_ms.max(1) as f64;
         let domain = self.view.time.unwrap_or_else(|| {
             let last = self.bars.last().unwrap().time.as_millisecond() as f64;
-            let hours = (f64::from(width) / 10.).clamp(8., 120.);
-            let end = last + (hours * 0.075).min(8.) * HOUR_MS;
-            (end - hours * HOUR_MS, end)
+            let visible_bars = (f64::from(width) / 6.5).max(8.);
+            let right_bars = (visible_bars.min(self.bars.len() as f64) * 0.15).max(0.5);
+            let end = last + right_bars * interval_ms;
+            (end - visible_bars * interval_ms, end)
         });
         let time = Linear::new(domain, (0., width));
         let price = self
@@ -87,40 +102,61 @@ impl Chart {
         Axes {
             time,
             price: Linear::new(price, (bottom, top)),
+            interval_ms,
         }
     }
 
-    fn visible_prices(&self, (start, end): (f64, f64)) -> (f64, f64) {
+    pub(super) fn visible_candle_prices(&self, (start, end): (f64, f64)) -> Option<(f64, f64)> {
         let mut low = f64::INFINITY;
         let mut high = f64::NEG_INFINITY;
+        let half_bar = self.interval_ms.max(1) as f64 * 0.5;
         for b in &self.bars {
             let ms = b.time.as_millisecond() as f64;
-            if (start - HOUR_MS * 0.5..=end + HOUR_MS * 0.5).contains(&ms) {
+            if (start - half_bar..=end + half_bar).contains(&ms) {
                 low = low.min(b.low);
                 high = high.max(b.high);
             }
         }
-        if low > high {
-            // An empty time interval is not a candle. Keep a usable scale without filling the gap.
+        (low <= high).then_some((low, high))
+    }
+
+    fn visible_prices(&self, (start, end): (f64, f64)) -> (f64, f64) {
+        let (low, high) = self.visible_candle_prices((start, end)).unwrap_or_else(|| {
+            // Keep a usable price scale when panning through a gap.
             let center = (start + end) / 2.;
-            let nearest = self
-                .bars
+            self.bars
                 .iter()
                 .min_by_key(|b| b.time.as_millisecond().abs_diff(center as i64))
-                .unwrap();
-            (low, high) = (nearest.low, nearest.high);
-        }
+                .map_or((0., 20.), |bar| (bar.low, bar.high))
+        });
         let width = (high - low).max(20.) / 0.7;
         let mut range = (low - width * 0.1, high + width * 0.2);
-        for m in &self.drawings.marks {
-            if m.start_ms as f64 <= end && m.end_ms as f64 >= start {
-                range.0 = range
-                    .0
-                    .min(m.stop_loss.min(m.take_profit) as f64 - width * 0.04);
-                range.1 = range
-                    .1
-                    .max(m.stop_loss.max(m.take_profit) as f64 + width * 0.04);
-            }
+        for &mark in &self.drawings.marks {
+            let left = mark.start_ms() as f64;
+            let right = mark.end_ms() as f64;
+            let (lo, hi) = match mark {
+                Annotation::Horizontal { price, .. } => (price as f64, price as f64),
+                _ if left > end || right < start => continue,
+                Annotation::Trend {
+                    start_price,
+                    end_price,
+                    ..
+                } if right > left => {
+                    // Only the visible portion of a long diagonal affects the price scale.
+                    let at = |ms: f64| {
+                        let fraction = (ms.clamp(left, right) - left) / (right - left);
+                        start_price as f64 + (end_price as f64 - start_price as f64) * fraction
+                    };
+                    let (a, b) = (at(start), at(end));
+                    (a.min(b), a.max(b))
+                }
+                _ => {
+                    let (lo, hi) = mark.price_range();
+                    (lo as f64, hi as f64)
+                }
+            };
+            range.0 = range.0.min(lo - width * 0.04);
+            range.1 = range.1.max(hi + width * 0.04);
         }
         range
     }
@@ -136,16 +172,23 @@ impl Chart {
             Some(m) => std::slice::from_ref(m),
             None => self.drawings.marks.as_slice(),
         };
+        let edge_pad = (self.interval_ms.max(1) as f64 * 0.5).min(width * 0.25);
         for m in marks {
-            min = min.min(m.start_ms as f64 - width);
-            max = max.max(m.end_ms as f64);
+            min = min.min(m.start_ms() as f64 - width + edge_pad);
+            max = max.max(m.end_ms() as f64 - edge_pad);
         }
         let start = start.clamp(min, max);
         self.view.time = Some((start, start + width));
     }
 
     pub(super) fn scale_time(&mut self, a: Axes, x: f32, factor: f64) {
-        self.shift_time(scaled(a.time, x, factor, 8. * HOUR_MS, 240. * HOUR_MS));
+        self.shift_time(scaled(
+            a.time,
+            x,
+            factor,
+            8. * a.interval_ms,
+            240. * a.interval_ms,
+        ));
     }
 
     pub(super) fn scale_price(&mut self, a: Axes, y: f32, factor: f64) {

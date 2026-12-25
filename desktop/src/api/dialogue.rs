@@ -30,13 +30,20 @@ impl Discussion {
     }
 
     pub fn is_supported(&self) -> bool {
-        self.venue == "hyperliquid"
-            && self.network == "MAINNET"
-            && self.instrument == "BTC"
-            && self.instrument_type == "perpetual"
-            && self.interval == "1h"
-            && self.as_of_ms > 0
-            && is_timestamp_ms(self.as_of_ms)
+        self.supported_interval().is_some()
+    }
+
+    pub(crate) fn supported_interval(&self) -> Option<Interval> {
+        if self.venue != "hyperliquid"
+            || self.network != "MAINNET"
+            || self.instrument != "BTC"
+            || self.instrument_type != "perpetual"
+            || self.as_of_ms <= 0
+            || !is_timestamp_ms(self.as_of_ms)
+        {
+            return None;
+        }
+        Interval::from_label(&self.interval)
     }
 }
 
@@ -181,14 +188,11 @@ impl Client {
         Ok(page)
     }
 
-    pub fn get_discussion_candles(
-        &self,
-        discussion: &Discussion,
-    ) -> Result<(Vec<Candle>, i64), String> {
-        if !discussion.is_supported() {
-            return Err("无法读取该市场或周期的历史行情".into());
-        }
-        self.candles(Some(discussion.as_of_ms))
+    pub fn get_discussion_candles(&self, discussion: &Discussion) -> Result<CandleHistory, String> {
+        let interval = discussion
+            .supported_interval()
+            .ok_or_else(|| "无法读取该市场或周期的历史行情".to_owned())?;
+        self.candle_history(interval, Some(discussion.as_of_ms))
     }
 
     /// Every new message has its own key. Reusing the key requires the same body.
@@ -414,17 +418,33 @@ mod tests {
         let probe = format!("{path}&progress=1");
         let reply = json!({"schema_version":1,"kind":"result","event_ref":event,"state":"reply","text":"已归档的正式正文"});
         let (client, server) = api_for_tests(vec![
-            (probe.clone(), "404 Not Found", json!({"schema_version":1,"error":{"code":"NOT_FOUND"}})),
+            (
+                probe.clone(),
+                "404 Not Found",
+                json!({"schema_version":1,"error":{"code":"NOT_FOUND"}}),
+            ),
             (path.clone(), "200 OK", reply.clone()),
-            (probe, "400 Bad Request", json!({"schema_version":1,"error":{"code":"INVALID_SCOPE"}})),
+            (
+                probe,
+                "400 Bad Request",
+                json!({"schema_version":1,"error":{"code":"INVALID_SCOPE"}}),
+            ),
             (path, "200 OK", reply),
         ]);
         let mut protocol = ResultProtocol::Progress;
         for expected in [ResultProtocol::Progress, ResultProtocol::Legacy] {
-            let ResultRead::Found(result) = client.get_session_result(session, "request-1", &mut protocol).unwrap() else {
+            let ResultRead::Found(result) = client
+                .get_session_result(session, "request-1", &mut protocol)
+                .unwrap()
+            else {
                 panic!("authorized ordinary result must remain readable");
             };
-            assert_eq!(result.state, MessageState::Reply { text: "已归档的正式正文".into() });
+            assert_eq!(
+                result.state,
+                MessageState::Reply {
+                    text: "已归档的正式正文".into()
+                }
+            );
             assert_eq!(protocol, expected);
         }
         server.join().unwrap();
@@ -493,9 +513,23 @@ mod tests {
         let page = client.get_session_messages(session, None).unwrap();
         let message = &page.messages[0];
         assert_eq!(message.result, MessageState::Received);
-        assert!(client.get_session_messages(session, page.next_before).unwrap().messages.is_empty());
-        assert!(client.get_result_for_tests(session, &message.request_id).unwrap().is_none());
-        let result = client.get_result_for_tests(session, &message.request_id).unwrap().unwrap();
+        assert!(
+            client
+                .get_session_messages(session, page.next_before)
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+        assert!(
+            client
+                .get_result_for_tests(session, &message.request_id)
+                .unwrap()
+                .is_none()
+        );
+        let result = client
+            .get_result_for_tests(session, &message.request_id)
+            .unwrap()
+            .unwrap();
         assert_eq!(result.event_ref, event);
         assert_eq!(
             result.state,
@@ -506,10 +540,156 @@ mod tests {
         let discussion: Discussion =
             serde_json::from_value(message.discussion.clone().unwrap()).unwrap();
         assert_eq!(discussion.as_of_ms, cutoff);
-        assert_eq!(discussion.annotations[0].stop_loss, 89000);
+        let Annotation::Position(position) = discussion.annotations[0] else {
+            panic!("legacy position attachment must remain readable");
+        };
+        assert_eq!(position.stop_loss, 89000);
         assert_eq!(
             client.get_discussion_candles(&discussion).unwrap_err(),
             "No closed BTC candles at this cutoff"
+        );
+        worker.join().unwrap();
+    }
+
+    fn candle_page_for_tests(
+        interval: Interval,
+        cutoff: i64,
+        limit: usize,
+        live: bool,
+    ) -> (String, &'static str, serde_json::Value) {
+        let duration = interval.ms();
+        let end = cutoff - cutoff % duration;
+        let mut path = format!(
+            "/v1/market/candles?instrument=BTC&interval={}&limit={limit}",
+            interval.label()
+        );
+        if !live {
+            path.push_str(&format!("&as_of_ms={cutoff}"));
+        }
+        let start = end - duration * limit as i64;
+        let candles: Vec<_> = (0..limit)
+            .map(|i| {
+                let open = start + i as i64 * duration;
+                json!({"open_time_ms":open,"close_time_ms":open + duration,
+                    "open":"10.5","high":"12","low":"10","close":"11.25","volume":"0"})
+            })
+            .collect();
+        (
+            path,
+            "200 OK",
+            json!({
+                "kind":"candles","venue":"hyperliquid","network":"MAINNET","instrument":"BTC",
+                "instrument_type":"perpetual","basis":"perpetual_trade_ohlcv","interval":interval.label(),
+                "as_of_ms":cutoff,"observed_at_ms":cutoff,"requested_count":limit,"status":"current",
+                "source_time_ms":end,"forming_excluded":cutoff != end,"missing_count":0,"candles":candles,
+            }),
+        )
+    }
+
+    #[test]
+    fn reopens_each_discussion_interval_at_its_cutoff_with_ema104_history() {
+        let cutoff = 1_798_192_812_345;
+        for interval in [Interval::M15, Interval::H1, Interval::H4, Interval::D1] {
+            let duration = interval.ms();
+            let end = cutoff - cutoff % duration;
+            let (client, worker) = api_for_tests(vec![
+                candle_page_for_tests(interval, cutoff, 100, false),
+                candle_page_for_tests(interval, end - 100 * duration, 100, false),
+                candle_page_for_tests(interval, end - 200 * duration, 100, false),
+                candle_page_for_tests(interval, end - 300 * duration, 100, false),
+            ]);
+            let payload = json!({
+                "venue":"hyperliquid","network":"MAINNET","instrument":"BTC","instrument_type":"perpetual",
+                "interval":interval.label(),"as_of_ms":cutoff,"annotations":[
+                    {"kind":"horizontal_line","start_ms":end - duration,"price":"91000"},
+                    {"kind":"trend_line","start_ms":end - 3 * duration,"end_ms":end - duration,
+                        "start_price":"90000","end_price":"92000"},
+                    {"kind":"rectangle","start_ms":end - 6 * duration,"end_ms":end - 4 * duration,
+                        "start_price":"93000","end_price":"95000"}
+                ]
+            });
+            let discussion: Discussion = serde_json::from_value(payload.clone()).unwrap();
+            assert!(discussion.is_supported());
+            assert_eq!(discussion.supported_interval(), Some(interval));
+            assert_eq!(Interval::from_ms(duration), Some(interval));
+            assert!(discussion.annotations.iter().all(|mark| mark.is_valid()));
+            assert_eq!(serde_json::to_value(&discussion).unwrap(), payload);
+
+            let history = client.get_discussion_candles(&discussion).unwrap();
+            assert_eq!(history.as_of_ms, cutoff);
+            assert_eq!(history.warmup_warning, None);
+            assert_eq!(history.bars.len(), 400);
+            assert_eq!(
+                history.bars[160].time.as_millisecond(),
+                end - 240 * duration
+            );
+            for (i, bar) in history.bars.iter().enumerate() {
+                assert_eq!(bar.time.as_millisecond(), end - (400 - i as i64) * duration);
+            }
+            worker.join().unwrap();
+        }
+        let mut unsupported = Discussion::btc(cutoff, vec![]);
+        unsupported.interval = "5m".into();
+        assert!(!unsupported.is_supported());
+        assert_eq!(Interval::from_ms(300_000), None);
+    }
+
+    #[test]
+    fn keeps_the_latest_page_when_an_older_page_is_unavailable() {
+        let interval = Interval::M15;
+        let cutoff = 1_798_192_812_345;
+        let end = cutoff - cutoff % interval.ms();
+        let earlier = end - 100 * interval.ms();
+        let (client, worker) = api_for_tests(vec![
+            candle_page_for_tests(interval, cutoff, 100, true),
+            (
+                format!(
+                    "/v1/market/candles?instrument=BTC&interval=15m&limit=100&as_of_ms={earlier}"
+                ),
+                "400 Bad Request",
+                json!({"error":"INVALID_QUERY"}),
+            ),
+            candle_page_for_tests(Interval::H1, cutoff, 100, false),
+        ]);
+        let history = client.candle_history(interval, None).unwrap();
+        assert_eq!(history.as_of_ms, cutoff);
+        assert_eq!(history.bars.len(), 100);
+        assert_eq!(history.bars[0].time.as_millisecond(), earlier);
+        assert_eq!(history.bars[99].time.as_millisecond(), end - interval.ms());
+        let warning = history.warmup_warning.unwrap();
+        assert!(warning.contains("EMA104") && warning.contains("HTTP 400"));
+        assert_eq!(client.candles(Some(cutoff)).unwrap().0.len(), 100);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn distinguishes_a_warmup_gap_from_a_mismatched_initial_page() {
+        let interval = Interval::H4;
+        let duration = interval.ms();
+        let cutoff = 1_798_192_812_345;
+        let end = cutoff - cutoff % duration;
+        let mut gapped = candle_page_for_tests(interval, end - 200 * duration, 100, false);
+        gapped.2["candles"].as_array_mut().unwrap().remove(59);
+        gapped.2["missing_count"] = json!(1);
+        let mut mismatched = candle_page_for_tests(interval, cutoff, 100, false);
+        mismatched.2["interval"] = json!("1h");
+        let (client, worker) = api_for_tests(vec![
+            candle_page_for_tests(interval, cutoff, 100, false),
+            candle_page_for_tests(interval, end - 100 * duration, 100, false),
+            gapped,
+            candle_page_for_tests(interval, end - 300 * duration, 100, false),
+            mismatched,
+        ]);
+        let history = client.candle_history(interval, Some(cutoff)).unwrap();
+        assert_eq!(history.bars.len(), 399);
+        assert_eq!(
+            history.bars[159].time.as_millisecond(),
+            end - 240 * duration
+        );
+        assert!(history.warmup_warning.unwrap().contains("0/104"));
+        assert_eq!(
+            client.candle_history(interval, Some(cutoff)).unwrap_err(),
+            "Mismatched Hrafn candle response"
         );
         worker.join().unwrap();
     }

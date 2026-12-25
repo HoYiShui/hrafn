@@ -1,62 +1,41 @@
-use crate::annotation::{Annotation, Direction, Drawings, Grip, HOUR};
+use crate::annotation::{Annotation, Drawings, Grip, HOUR, Tool};
 use ely_charts::Linear;
 use ely_finance::Candle;
 use gpui::*;
 use jiff::Timestamp;
 
+mod drawing;
 mod plot;
 mod viewport;
+use drawing::{Edit, Measurement};
 pub use viewport::Settings;
 use viewport::{Axes, View};
-
-impl Axes {
-    fn hit(self, mark: Annotation, (x, y): (f32, f32)) -> Option<Grip> {
-        let left = self.time.at(mark.start_ms as f64);
-        let right = self.time.at(mark.end_ms as f64);
-        let entry = self.price.at(mark.entry as f64);
-        let tp = self.price.at(mark.take_profit as f64);
-        let sl = self.price.at(mark.stop_loss as f64);
-        if x < left - 8. || x > right + 8. || y < tp.min(sl) - 8. || y > tp.max(sl) + 8. {
-            return None;
-        }
-        if (y - entry).abs() <= 8. {
-            if (x - left).abs() < 8. {
-                return Some(Grip::Start);
-            }
-            if (x - right).abs() < 8. {
-                return Some(Grip::End);
-            }
-        }
-        [(entry, Grip::Entry), (tp, Grip::Profit), (sl, Grip::Stop)]
-            .into_iter()
-            .min_by(|a, b| (a.0 - y).abs().total_cmp(&(b.0 - y).abs()))
-            .filter(|(level, _)| (*level - y).abs() <= 6.)
-            .map(|(_, g)| g)
-            .or(Some(Grip::Body))
-    }
-}
 
 #[derive(Clone, Copy)]
 enum Drag {
     Pan,
     Price,
     Time,
-    Draw(Direction),
-    Edit(usize, Annotation, Grip),
+    Draw(Tool),
+    Edit(Edit),
 }
 
 pub struct Chart {
     pub bars: Vec<Candle>,
     pub as_of_ms: i64,
+    pub interval_ms: i64,
     pub drawings: Drawings,
-    pub tool: Option<Direction>,
+    pub tool: Option<Tool>,
     pub history: Option<Annotation>,
     pub settings: Settings,
+    pub show_ema: bool,
+    pub show_volume: bool,
     view: View,
     original: Option<View>,
     bounds: Bounds<Pixels>,
     hover: Option<(f32, f32)>,
     drag: Option<(Drag, (f32, f32), Axes)>,
+    measurement: Option<Measurement>,
 }
 
 impl Chart {
@@ -66,6 +45,9 @@ impl Chart {
             view: View::default(),
             bars,
             as_of_ms,
+            interval_ms: HOUR,
+            show_ema: true,
+            show_volume: false,
             drawings: Drawings::default(),
             tool: None,
             history: None,
@@ -73,6 +55,7 @@ impl Chart {
             bounds: Bounds::default(),
             hover: None,
             drag: None,
+            measurement: None,
         }
     }
     pub fn example() -> Self {
@@ -83,7 +66,7 @@ impl Chart {
             ((seed >> 33) % 400) as f64
         };
         let mut close = 94120.;
-        let bars = (0..120)
+        let tail: Vec<_> = (0..120)
             .map(|i| {
                 let open = close;
                 close = open + sample() - 192.;
@@ -96,24 +79,53 @@ impl Chart {
                         open.min(close) - sample() * 0.5,
                         close,
                     ),
-                    0.,
+                    35. + (close - open).abs() * 0.72,
                 )
             })
             .collect();
-        Self::new(bars, end)
+        // Work backwards from the original sample so its OHLC values stay unchanged.
+        let mut warmup = Vec::with_capacity(420);
+        close = tail[0].open;
+        for i in 121..=420 {
+            let open = close - (sample() - 192.);
+            let time = Timestamp::from_millisecond(end - i * HOUR).unwrap();
+            warmup.push(Candle::new(
+                time,
+                (
+                    open,
+                    open.max(close) + sample() * 0.5,
+                    open.min(close) - sample() * 0.5,
+                    close,
+                ),
+                35. + (close - open).abs() * 0.72,
+            ));
+            close = open;
+        }
+        warmup.reverse();
+        warmup.extend(tail);
+        Self::new(warmup, end)
     }
     pub fn locate(&mut self, mark: Annotation) {
         self.original.get_or_insert(self.view);
         self.history = Some(mark);
         self.cancel();
-        let (start, end) = (mark.start_ms as f64, mark.end_ms as f64);
+        let (start, end) = (mark.start_ms() as f64, mark.end_ms() as f64);
         let center = (start + end) / 2.;
-        let half = ((end - start) * 1.125).max(12. * HOUR as f64);
-        let mid = (mark.take_profit + mark.stop_loss) as f64 / 2.;
-        let pad = ((mark.take_profit - mark.stop_loss).abs() as f64 * 0.9).max(12.);
+        let half = ((end - start) * 1.125).max(12. * self.interval_ms.max(1) as f64);
+        let time = (center - half, center + half);
+        let (low, high) = mark.price_range();
+        let (low, high) = (low as f64, high as f64);
+        let price = if let Some((candle_low, candle_high)) = self.visible_candle_prices(time) {
+            let (low, high) = (low.min(candle_low), high.max(candle_high));
+            let pad = ((high - low) * 0.12).max(12.);
+            (low - pad, high + pad)
+        } else {
+            let pad = ((high - low) * 0.4).max(12.);
+            (low - pad, high + pad)
+        };
         self.view = View {
-            time: Some((center - half, center + half)),
-            price: Some((mid - pad, mid + pad)),
+            time: Some(time),
+            price: Some(price),
         };
     }
     #[cfg(test)]
@@ -131,7 +143,84 @@ impl Chart {
     pub fn cancel(&mut self) {
         self.clear_pointer();
         self.tool = None;
+        self.measurement = None;
     }
+
+    pub fn select_tool(&mut self, tool: Option<Tool>) {
+        self.cancel();
+        if self.history.is_none() {
+            self.tool = tool;
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.history.is_none() && self.drawings.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.history.is_none() && self.drawings.can_redo()
+    }
+
+    pub fn undo(&mut self) {
+        if self.can_undo() {
+            self.cancel();
+            self.drawings.undo();
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if self.can_redo() {
+            self.cancel();
+            self.drawings.redo();
+        }
+    }
+
+    pub fn remove_selected(&mut self) {
+        if let Some(id) = self.drawings.selected
+            && self.history.is_none()
+            && !self.drawings.is_locked(id)
+        {
+            self.cancel();
+            self.drawings.remove(id);
+        }
+    }
+
+    pub fn duplicate_selected(&mut self) {
+        if let Some(mark) = self
+            .drawings
+            .selected
+            .and_then(|id| self.drawings.marks.get(id).copied())
+            && self.history.is_none()
+        {
+            self.cancel();
+            let axes = self.axes();
+            let offset = (axes.price.value(0.) - axes.price.value(12.))
+                .round()
+                .max(1.) as i64;
+            let copy = drawing::shift_mark(mark, Grip::Body, self.interval_ms, offset)
+                .or_else(|| drawing::shift_mark(mark, Grip::Body, -self.interval_ms, -offset))
+                .unwrap_or(mark);
+            self.drawings.add(copy);
+        }
+    }
+
+    pub fn toggle_lock(&mut self) {
+        if let Some(id) = self.drawings.selected
+            && self.history.is_none()
+        {
+            self.cancel();
+            self.drawings.toggle_lock(id);
+        }
+    }
+
+    pub fn is_selected_locked(&self) -> bool {
+        self.history.is_none()
+            && self
+                .drawings
+                .selected
+                .is_some_and(|id| self.drawings.is_locked(id))
+    }
+
     pub fn reset(&mut self) {
         self.cancel();
         if let Some(mark) = self.history {
@@ -149,11 +238,24 @@ impl Chart {
     }
     fn hit_drawing(&self, axes: Axes, pos: (f32, f32)) -> Option<(usize, Grip)> {
         let d = &self.drawings;
-        d.selected
-            .into_iter()
-            .chain((0..d.marks.len()).rev())
-            .find_map(|i| axes.hit(d.marks[i], pos).map(|grip| (i, grip)))
+        if let Some(id) = d.selected {
+            let mark = d.marks[id];
+            let grip = if d.is_locked(id) {
+                None
+            } else {
+                axes.hit_grip(mark, pos)
+            };
+            if let Some(grip) = grip.or_else(|| axes.hit_mark(mark, pos, true)) {
+                return Some((id, grip));
+            }
+        }
+        d.marks
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(id, &mark)| axes.hit_mark(mark, pos, false).map(|grip| (id, grip)))
     }
+
     fn begin(&mut self, pos: (f32, f32)) {
         let axes = self.axes();
         let drag = if pos.0 > axes.time.range.1 {
@@ -164,46 +266,50 @@ impl Chart {
             return;
         } else if self.history.is_some() {
             Drag::Pan
-        } else if let Some(direction) = self.tool {
-            Drag::Draw(direction)
+        } else if let Some(tool) = self.tool {
+            Drag::Draw(tool)
         } else {
+            self.measurement = None;
             let hit = self.hit_drawing(axes, pos);
             let d = &mut self.drawings;
             d.selected = hit.map(|(i, _)| i);
             match hit {
-                Some((i, g)) => Drag::Edit(i, d.marks[i], g),
-                None => Drag::Pan,
+                Some((id, grip)) if !d.is_locked(id) => {
+                    Drag::Edit(Edit::new(id, d.marks[id], grip))
+                }
+                _ => Drag::Pan,
             }
         };
         self.drag = Some((drag, pos, axes));
     }
+
     fn preview(&self, pos: (f32, f32)) -> Option<Annotation> {
-        let (Drag::Draw(direction), (x, y), a) = self.drag? else {
-            return None;
-        };
-        let entry = a.price.value(y).round() as i64;
-        let start = a.time.value(x).round() as i64;
-        let end = if (x - pos.0).abs() < 12. {
-            start + ((a.time.domain.1 - a.time.domain.0) * 0.28) as i64
-        } else {
-            a.time.value(pos.0).round() as i64
-        };
-        let gain = if (y - pos.1).abs() < 12. {
-            (a.price.domain.1 - a.price.domain.0) * 0.20
-        } else {
-            (a.price.value(pos.1) - entry as f64).abs()
-        };
-        let gain = gain.round().max(2.) as i64;
-        let s = direction.sign();
-        let mark = Annotation {
-            direction,
-            start_ms: start.min(end),
-            end_ms: start.max(end),
-            entry,
-            take_profit: entry + s * gain,
-            stop_loss: entry - s * (gain / 2),
-        };
-        mark.is_valid().then_some(mark)
+        match self.drag {
+            Some((Drag::Draw(tool), from, axes)) => self.preview_drawing(tool, axes, from, pos),
+            None if self.history.is_none() && self.tool == Some(Tool::Horizontal) => {
+                let axes = self.axes();
+                if axes.contains(pos) {
+                    self.preview_drawing(Tool::Horizontal, axes, pos, pos)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn displayed_mark(&self, id: usize) -> Annotation {
+        match self.drag {
+            Some((Drag::Edit(edit), ..)) if edit.id == id => edit.preview,
+            _ => self.drawings.marks[id],
+        }
+    }
+
+    fn displayed_measurement(&self) -> Option<Measurement> {
+        match self.drag {
+            Some((Drag::Draw(Tool::Measure), from, axes)) => self.measure(axes, from, self.hover?),
+            _ => self.measurement,
+        }
     }
     fn update_drag(&mut self, (x, y): (f32, f32)) {
         let Some((drag, (x0, y0), axes)) = self.drag else {
@@ -232,21 +338,50 @@ impl Chart {
             Drag::Time => {
                 self.scale_time(axes, axes.time.range.1, (f64::from(x - x0) * 0.005).exp())
             }
-            Drag::Edit(i, base, g) => {
-                if let Some(mark) = base.shifted(g, dt.round() as i64, dp.round() as i64) {
-                    self.drawings.marks[i] = mark;
+            Drag::Edit(mut edit) => {
+                if let Some(mark) = self.update_edit(edit, axes, (x0, y0), (x, y)) {
+                    edit.preview = mark;
+                    self.drag = Some((Drag::Edit(edit), (x0, y0), axes));
                 }
             }
             Drag::Draw(_) => {}
         }
     }
+
     fn finish(&mut self, pos: (f32, f32)) {
+        let pos = match self.drag {
+            Some((Drag::Draw(_) | Drag::Edit(_), _, axes)) => axes.clamp_point(pos),
+            _ => pos,
+        };
         self.update_drag(pos);
-        if let Some(mark) = self.preview(pos) {
-            self.drawings.add(mark);
-            self.tool = None;
+        let Some((drag, from, axes)) = self.drag.take() else {
+            return;
+        };
+        match drag {
+            Drag::Edit(edit) if self.drawings.marks.get(edit.id) == Some(&edit.base) => {
+                self.drawings.replace(edit.id, edit.preview);
+            }
+            Drag::Draw(Tool::Measure) => {
+                self.measurement = self.measure(axes, from, pos);
+                if self.measurement.is_some() {
+                    self.tool = None;
+                }
+            }
+            Drag::Draw(tool) => {
+                if let Some(mark) = self.preview_drawing(tool, axes, from, pos) {
+                    // Replaying an identical drawing gesture should select the existing
+                    // geometry. Explicit copies and imported messages keep their identities.
+                    if let Some(i) = self.drawings.marks.iter().rposition(|old| *old == mark) {
+                        self.drawings.selected = Some(i);
+                        self.drawings.attach(i);
+                    } else {
+                        self.drawings.add(mark);
+                    }
+                    self.tool = None;
+                }
+            }
+            _ => {}
         }
-        self.drag = None;
     }
     fn cursor(&self) -> CursorStyle {
         let Some(pos) = self.hover else {
@@ -255,14 +390,25 @@ impl Chart {
         let axes = self.axes();
         if let Some((drag, _, _)) = self.drag {
             return match drag {
-                Drag::Pan | Drag::Edit(_, _, Grip::Body) => CursorStyle::ClosedHand,
-                Drag::Price | Drag::Edit(_, _, Grip::Profit | Grip::Stop | Grip::Entry) => {
-                    CursorStyle::ResizeUpDown
-                }
-                Drag::Time | Drag::Edit(_, _, Grip::Start | Grip::End) => {
-                    CursorStyle::ResizeLeftRight
-                }
-                Drag::Draw(_) => CursorStyle::Crosshair,
+                Drag::Pan
+                | Drag::Edit(Edit {
+                    grip: Grip::Body, ..
+                }) => CursorStyle::ClosedHand,
+                Drag::Price
+                | Drag::Edit(Edit {
+                    grip: Grip::Profit | Grip::Stop | Grip::Entry,
+                    ..
+                }) => CursorStyle::ResizeUpDown,
+                Drag::Time
+                | Drag::Edit(Edit {
+                    grip: Grip::Start | Grip::End,
+                    ..
+                }) => CursorStyle::ResizeLeftRight,
+                Drag::Draw(_)
+                | Drag::Edit(Edit {
+                    grip: Grip::Corner { .. },
+                    ..
+                }) => CursorStyle::Crosshair,
             };
         }
         if pos.0 > axes.time.range.1 {
@@ -274,11 +420,15 @@ impl Chart {
         if self.history.is_none()
             && self.tool.is_none()
             && axes.contains(pos)
-            && let Some((_, grip)) = self.hit_drawing(axes, pos)
+            && let Some((id, grip)) = self.hit_drawing(axes, pos)
         {
+            if self.drawings.is_locked(id) {
+                return CursorStyle::Arrow;
+            }
             return match grip {
                 Grip::Start | Grip::End => CursorStyle::ResizeLeftRight,
                 Grip::Body => CursorStyle::OpenHand,
+                Grip::Corner { .. } => CursorStyle::Crosshair,
                 _ => CursorStyle::ResizeUpDown,
             };
         }
@@ -296,17 +446,18 @@ impl Render for Chart {
             .on_mouse_down(
                 left,
                 cx.listener(|chart, e: &MouseDownEvent, _, cx| {
-                    if e.click_count == 2 {
-                        let pos = chart.local(e.position);
-                        let axes = chart.axes();
-                        if chart.history.is_none() && pos.0 > axes.time.range.1 {
-                            chart.view.price = None;
-                            chart.settings.auto_scale = true;
-                        } else {
-                            chart.reset();
-                        }
+                    let pos = chart.local(e.position);
+                    let axes = chart.axes();
+                    if e.click_count == 2 && pos.0 > axes.time.range.1 && chart.history.is_none() {
+                        chart.view.price = None;
+                        chart.settings.auto_scale = true;
+                    } else if e.click_count == 2
+                        && chart.tool.is_none()
+                        && (chart.history.is_some() || chart.hit_drawing(axes, pos).is_none())
+                    {
+                        chart.reset();
                     } else {
-                        chart.begin(chart.local(e.position));
+                        chart.begin(pos);
                     }
                     cx.notify();
                 }),
@@ -328,9 +479,14 @@ impl Render for Chart {
             )
             .on_mouse_up_out(
                 left,
-                cx.listener(|chart, _, _, cx| {
-                    chart.drag = None;
-                    cx.notify();
+                cx.listener(|chart, e: &MouseUpEvent, _, cx| {
+                    // A gesture started here owns its release even over another pane.
+                    // Cancelling the tool or switching sessions already clears the drag.
+                    if chart.drag.is_some() {
+                        chart.finish(chart.local(e.position));
+                        chart.clear_pointer();
+                        cx.notify();
+                    }
                 }),
             )
             .on_hover(cx.listener(|chart, inside: &bool, _, cx| {
@@ -362,8 +518,16 @@ impl Render for Chart {
 
 #[cfg(test)]
 mod tests {
-    use super::{Chart, Direction};
+    use super::{Annotation, Chart, HOUR, Tool};
+    use crate::annotation::{Direction, Position};
     use gpui::{Bounds, point, px, size};
+
+    fn position(mark: Annotation) -> Position {
+        let Annotation::Position(position) = mark else {
+            panic!("expected position drawing");
+        };
+        position
+    }
     fn chart_for_tests() -> Chart {
         let mut chart = Chart::example();
         chart.bounds = Bounds::new(point(px(0.), px(0.)), size(px(904.), px(480.)));
@@ -373,11 +537,12 @@ mod tests {
     #[test]
     fn latest_fits_visible_candles_and_leaves_space_after_the_last_bar() {
         let mut c = chart_for_tests();
-        c.bars[0].high = 140000.;
+        let outside = c.bars.len() - 125;
+        c.bars[outside].high = 140000.;
         let a = c.axes();
         let end = c.bars.last().unwrap().time.as_millisecond() as f64;
-        assert!((a.spacing() - 10.).abs() < 0.01);
-        assert!((a.time.range.1 - a.time.at(end)) > 48.);
+        assert!((a.spacing() - 6.5).abs() < 0.01);
+        assert!((a.time.range.1 - a.time.at(end) - a.time.range.1 * 0.15).abs() < 0.01);
         assert!(a.price.domain.1 < 140000.);
         c.begin((75., 220.));
         c.finish((620., 220.));
@@ -392,20 +557,20 @@ mod tests {
         let mut c = chart_for_tests();
         c.begin((510., 240.));
         c.finish((210., 240.));
-        c.tool = Some(Direction::Long);
+        c.select_tool(Some(Tool::Position(Direction::Long)));
         c.begin((600., 200.));
         c.finish((700., 125.));
         let mark = c.drawings.snapshot()[0];
-        assert!(mark.start_ms > c.as_of_ms);
+        assert!(mark.start_ms() > c.as_of_ms);
         let t = c.axes().time.value(650.);
         c.zoom((650., 180.), 0.2);
         assert!((c.axes().time.value(650.) - t).abs() < 1.);
         // At 5x the right handle is outside the plot, but it remains reachable by panning.
-        assert!((c.axes().time.at(mark.start_ms as f64) - 400.).abs() < 0.01);
-        assert!((c.axes().time.at(mark.end_ms as f64) - 900.).abs() < 0.01);
+        assert!((c.axes().time.at(mark.start_ms() as f64) - 400.).abs() < 0.01);
+        assert!((c.axes().time.at(mark.end_ms() as f64) - 900.).abs() < 0.01);
         c.begin((320., 320.));
         c.finish((170., 320.));
-        assert!((c.axes().time.at(mark.end_ms as f64) - 750.).abs() < 0.01);
+        assert!((c.axes().time.at(mark.end_ms() as f64) - 750.).abs() < 0.01);
     }
 
     #[test]
@@ -420,7 +585,7 @@ mod tests {
     #[test]
     fn axis_drags_are_not_drawings_and_manual_zoom_keeps_both_anchors() {
         let mut c = chart_for_tests();
-        c.tool = Some(Direction::Short);
+        c.select_tool(Some(Tool::Position(Direction::Short)));
         let a = c.axes();
         c.begin((860., 220.));
         c.finish((860., 130.));
@@ -447,18 +612,18 @@ mod tests {
     #[test]
     fn editing_freezes_the_scale_then_fits_the_mark_and_history_restores_the_view() {
         let mut c = chart_for_tests();
-        c.tool = Some(Direction::Long);
+        c.select_tool(Some(Tool::Position(Direction::Long)));
         c.begin((250., 230.));
         c.finish((530., 110.));
         let sent = c.drawings.snapshot()[0];
         let a = c.axes();
-        c.begin((390., a.price.at(sent.take_profit as f64)));
+        c.begin((390., a.price.at(position(sent).take_profit as f64)));
         c.update_drag((390., 29.));
         assert_eq!(a.price, c.axes().price);
         c.finish((390., 29.));
         let edited = c.drawings.snapshot()[0];
-        assert!(edited.take_profit > sent.take_profit);
-        assert!(c.axes().price.domain.1 > edited.take_profit as f64);
+        assert!(position(edited).take_profit > position(sent).take_profit);
+        assert!(c.axes().price.domain.1 > position(edited).take_profit as f64);
         let live = c.axes();
         c.locate(sent);
         c.begin((420., 220.));
@@ -475,13 +640,13 @@ mod tests {
     #[test]
     fn history_uses_sent_prices_and_restores_manual_domains_after_a_resize() {
         let mut chart = chart_for_tests();
-        chart.tool = Some(Direction::Long);
+        chart.select_tool(Some(Tool::Position(Direction::Long)));
         chart.begin((250., 230.));
         chart.finish((530., 110.));
         let sent = chart.drawings.snapshot()[0];
         let axes = chart.axes();
-        let x = axes.time.at((sent.start_ms + sent.end_ms) as f64 / 2.);
-        let y = axes.price.at(sent.entry as f64);
+        let x = axes.time.at(sent.start_ms().midpoint(sent.end_ms()) as f64);
+        let y = axes.price.at(position(sent).entry as f64);
         chart.begin((x, y));
         chart.finish((x, y + 18.));
         chart.zoom((320., 180.), 0.6);
@@ -491,15 +656,15 @@ mod tests {
         });
         let live = chart.axes();
         let edited = chart.drawings.snapshot()[0];
-        assert_ne!(edited.entry, sent.entry);
+        assert_ne!(position(edited).entry, position(sent).entry);
 
         chart.locate(sent);
         chart.bounds.size = size(px(384.), px(320.));
         assert_eq!(chart.history, Some(sent));
         let historical = chart.axes();
         assert!(historical.contains((
-            historical.time.at(sent.start_ms as f64),
-            historical.price.at(sent.take_profit as f64)
+            historical.time.at(sent.start_ms() as f64),
+            historical.price.at(position(sent).take_profit as f64)
         )));
         chart.zoom((140., 170.), 0.7);
         chart.locate(sent);
@@ -513,7 +678,7 @@ mod tests {
     #[test]
     fn one_draw_gesture_attaches_one_mark_even_if_release_repeats() {
         let mut chart = chart_for_tests();
-        chart.tool = Some(Direction::Long);
+        chart.select_tool(Some(Tool::Position(Direction::Long)));
         chart.begin((240., 220.));
         chart.update_drag((500., 130.));
         chart.finish((500., 130.));
@@ -522,13 +687,49 @@ mod tests {
         assert_eq!(chart.drawings.marks.as_slice(), &[first]);
         assert_eq!(chart.drawings.snapshot(), vec![first]);
 
-        chart.tool = Some(Direction::Short);
+        chart.select_tool(Some(Tool::Position(Direction::Short)));
         chart.begin((570., 210.));
         chart.finish((700., 300.));
         let marks = chart.drawings.snapshot();
         assert_eq!(marks.len(), 2);
         assert_eq!(marks[0], first);
-        assert_eq!(marks[1].direction, Direction::Short);
+        assert_eq!(position(marks[1]).direction, Direction::Short);
+    }
+
+    #[test]
+    fn release_past_the_plot_commits_at_the_edge_unless_cancelled() {
+        let mut chart = chart_for_tests();
+        chart.settings.magnet = false;
+        chart.view.price = Some((90_000., 100_000.));
+        let axes = chart.axes();
+        chart.select_tool(Some(Tool::Trend));
+        chart.begin((210., 250.));
+        chart.finish((1100., -30.));
+        let mark = chart.drawings.marks[0];
+        assert_eq!(mark.end_ms(), axes.time.domain.1.round() as i64);
+        assert!(matches!(
+            mark,
+            Annotation::Trend {
+                end_price: 100_000,
+                ..
+            }
+        ));
+        chart.begin((axes.time.range.1, axes.price.range.1));
+        chart.finish((1200., 620.));
+        assert!(matches!(
+            chart.drawings.marks[0],
+            Annotation::Trend {
+                end_price: 90_000,
+                ..
+            }
+        ));
+        chart.undo();
+        assert_eq!(chart.drawings.marks, vec![mark]);
+        chart.select_tool(Some(Tool::Rectangle));
+        chart.begin((170., 218.));
+        chart.cancel();
+        chart.finish((1100., -30.));
+        assert_eq!(chart.drawings.marks, vec![mark]);
     }
 
     #[test]
@@ -536,15 +737,17 @@ mod tests {
         let mut c = Chart::example();
         c.bounds = Bounds::new(point(px(0.), px(0.)), size(px(860.), px(440.)));
         c.zoom((400., 220.), 4.);
-        c.tool = Some(Direction::Long);
+        c.select_tool(Some(Tool::Position(Direction::Long)));
         c.begin((112., 200.));
         c.finish((680., 130.));
         let mark = c.drawings.snapshot()[0];
-        assert!(mark.end_ms - mark.start_ms > 100 * super::HOUR);
-        c.begin((400., 130.));
-        c.update_drag((400., 160.));
-        let edited = c.drawings.snapshot()[0];
-        assert!(edited.take_profit < mark.take_profit);
+        assert!(mark.end_ms() - mark.start_ms() > 100 * HOUR);
+        let y = c.axes().price.at(position(mark).take_profit as f64);
+        c.begin((400., y));
+        c.update_drag((400., y + 30.));
+        let edited = c.displayed_mark(0);
+        assert!(position(edited).take_profit < position(mark).take_profit);
+        assert_eq!(c.drawings.snapshot(), vec![mark]);
         c.finish((400., 245.));
         assert_eq!(c.drawings.snapshot(), vec![edited]);
     }
@@ -553,15 +756,17 @@ mod tests {
         for direction in [Direction::Long, Direction::Short] {
             let mut chart = Chart::example();
             chart.bounds = Bounds::new(point(px(0.), px(0.)), size(px(860.), px(440.)));
-            chart.tool = Some(direction);
+            chart.select_tool(Some(Tool::Position(direction)));
             chart.begin((200., 200.));
             chart.finish((490., 120.));
             let mark = chart.drawings.snapshot()[0];
             let axes = chart.axes();
-            let y = axes.price.at(mark.take_profit as f64);
+            let y = axes.price.at(position(mark).take_profit as f64);
             chart.begin((360., y));
             chart.finish((360., y - 24.));
-            assert!(chart.drawings.snapshot()[0].take_profit > mark.take_profit);
+            assert!(
+                position(chart.drawings.snapshot()[0]).take_profit > position(mark).take_profit
+            );
             chart.zoom((260., 140.), 0.5);
             let after = chart.axes();
             assert!((axes.time.value(260.) - after.time.value(260.)).abs() < 1.);
@@ -570,6 +775,320 @@ mod tests {
             chart.restore();
             assert_eq!(chart.axes().time, after.time);
             assert_ne!(chart.drawings.snapshot()[0], mark);
+        }
+    }
+
+    #[test]
+    fn horizontal_and_position_edits_are_independent_and_cancel_is_lossless() {
+        let mut chart = chart_for_tests();
+        chart.settings.magnet = false;
+        chart.select_tool(Some(Tool::Horizontal));
+        chart.begin((300., 360.));
+        chart.finish((300., 360.));
+        chart.select_tool(Some(Tool::Position(Direction::Short)));
+        chart.begin((160., 210.));
+        chart.finish((350., 300.));
+        let sent = chart.drawings.snapshot();
+        assert!(matches!(
+            sent.as_slice(),
+            [Annotation::Horizontal { .. }, Annotation::Position(_)]
+        ));
+
+        let y = chart.axes().price.at(sent[0].price_range().0 as f64);
+        chart.begin((480., y));
+        chart.update_drag((500., y - 20.));
+        assert_eq!(chart.drawings.selected, Some(0));
+        assert_ne!(chart.displayed_mark(0), sent[0]);
+        assert_eq!(chart.drawings.snapshot(), sent);
+        chart.cancel();
+        chart.finish((500., y - 20.));
+        assert_eq!(chart.drawings.snapshot(), sent);
+
+        chart.begin((480., y));
+        chart.finish((500., y - 20.));
+        let edited = chart.drawings.snapshot();
+        assert_eq!(edited[0].start_ms(), sent[0].start_ms());
+        assert_ne!(edited[0], sent[0]);
+        assert_eq!(edited[1], sent[1]);
+        chart.undo();
+        assert_eq!(chart.drawings.snapshot(), sent);
+        chart.redo();
+        assert_eq!(chart.drawings.snapshot(), edited);
+
+        chart.toggle_lock();
+        assert!(chart.is_selected_locked());
+        chart.remove_selected();
+        assert_eq!(chart.drawings.snapshot(), edited);
+        chart.duplicate_selected();
+        assert!(!chart.is_selected_locked());
+        assert_eq!(chart.drawings.snapshot().len(), 3);
+        chart.undo();
+        assert!(chart.is_selected_locked());
+        chart.toggle_lock();
+        chart.remove_selected();
+        assert_eq!(chart.drawings.snapshot(), vec![sent[1]]);
+        assert!(!chart.can_redo());
+    }
+
+    #[test]
+    fn selected_support_takes_priority_over_a_later_position_fill() {
+        let mut chart = chart_for_tests();
+        chart.settings.magnet = false;
+        chart.select_tool(Some(Tool::Horizontal));
+        chart.begin((100., 180.));
+        chart.finish((100., 180.));
+        chart.select_tool(Some(Tool::Position(Direction::Long)));
+        chart.begin((250., 250.));
+        chart.finish((500., 120.));
+        let before = chart.drawings.snapshot();
+        let y = chart.axes().price.at(before[0].price_range().0 as f64);
+        chart.begin((125., y));
+        chart.finish((125., y));
+        chart.begin((380., y));
+        chart.finish((380., y + 15.));
+        let after = chart.drawings.snapshot();
+        assert_ne!(after[0], before[0]);
+        assert_eq!(after[1], before[1]);
+    }
+
+    #[test]
+    fn unselected_position_accepts_price_level_drags() {
+        for grip in [super::Grip::Entry, super::Grip::Profit, super::Grip::Stop] {
+            let mut chart = chart_for_tests();
+            chart.settings.magnet = false;
+            chart.select_tool(Some(Tool::Position(Direction::Long)));
+            chart.begin((250., 230.));
+            chart.finish((500., 120.));
+            chart.drawings.selected = None;
+            let before = position(chart.drawings.marks[0]);
+            let axes = chart.axes();
+            let from = super::drawing::grip_point(axes, Annotation::Position(before), grip);
+            chart.begin(from);
+            chart.finish((from.0, from.1 - 12.));
+            let after = position(chart.drawings.marks[0]);
+            assert_eq!(
+                (after.start_ms, after.end_ms),
+                (before.start_ms, before.end_ms)
+            );
+            assert_eq!(after.entry > before.entry, grip == super::Grip::Entry);
+            assert_eq!(
+                after.take_profit > before.take_profit,
+                grip == super::Grip::Profit
+            );
+            assert_eq!(
+                after.stop_loss > before.stop_loss,
+                grip == super::Grip::Stop
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_position_gestures_do_not_duplicate_the_draft() {
+        let mut chart = chart_for_tests();
+        chart.view.price = Some((90_000., 100_000.));
+        let gestures = [
+            (Tool::Horizontal, (250., 320.), (250., 320.)),
+            (Tool::Position(Direction::Long), (274., 260.), (391., 166.)),
+            (Tool::Position(Direction::Short), (416., 140.), (610., 212.)),
+        ];
+        for _ in 0..2 {
+            for (tool, start, end) in gestures {
+                chart.select_tool(Some(tool));
+                chart.begin(start);
+                chart.finish(end);
+                chart.finish(end);
+            }
+            assert_eq!(chart.drawings.marks.len(), 3);
+            assert_eq!(chart.drawings.attached, vec![0, 1, 2]);
+        }
+        chart.duplicate_selected();
+        assert_eq!(chart.drawings.attached.len(), 4);
+        assert_ne!(chart.drawings.marks[2], chart.drawings.marks[3]);
+    }
+
+    #[test]
+    fn price_handles_snap_at_cursor_and_short_drags_span_one_candle() {
+        let mut chart = chart_for_tests();
+        chart.view.price = Some((90_000., 100_000.));
+        let axes = chart.axes();
+        let index = chart.bars.len() - 55;
+        let ms = chart.bars[index].time.as_millisecond();
+        for b in &mut chart.bars {
+            b.open = 90_200.;
+            b.close = 90_300.;
+            b.high = 90_500.;
+            b.low = 90_100.;
+        }
+        chart.bars[index].high = 97_100.;
+        let x = axes.time.at(ms as f64);
+        let base = Annotation::Position(Position {
+            direction: Direction::Long,
+            start_ms: ms - 4 * HOUR,
+            end_ms: ms + 34 * HOUR,
+            entry: 95_000,
+            take_profit: 96_000,
+            stop_loss: 94_200,
+        });
+        let edit = super::drawing::Edit::new(0, base, super::Grip::Profit);
+        let updated = chart
+            .update_edit(
+                edit,
+                axes,
+                (x, axes.price.at(96_000.)),
+                (x, axes.price.at(97_150.)),
+            )
+            .unwrap();
+        assert_eq!(position(updated).take_profit, 97_100);
+        for tool in [Tool::Trend, Tool::Rectangle] {
+            let mark = chart
+                .preview_drawing(tool, axes, (x, 210.), (x + 1., 230.))
+                .unwrap();
+            assert_eq!(mark.end_ms() - mark.start_ms(), chart.interval_ms);
+        }
+    }
+
+    #[test]
+    fn trend_and_rectangle_endpoints_move_without_moving_the_opposite_anchor() {
+        let mut chart = chart_for_tests();
+        chart.settings.magnet = false;
+        chart.select_tool(Some(Tool::Trend));
+        chart.begin((380., 145.));
+        chart.finish((150., 270.));
+        let start = chart.drawings.marks[0];
+        let Annotation::Trend {
+            start_ms,
+            end_ms,
+            start_price,
+            end_price,
+        } = start
+        else {
+            panic!("expected trend");
+        };
+        assert!(start_ms < end_ms && start_price < end_price);
+        let axes = chart.axes();
+        let x = axes.time.at(end_ms as f64);
+        let y = axes.price.at(end_price as f64);
+        chart.begin((x, y));
+        chart.finish((x + 35., y + 24.));
+        let Annotation::Trend {
+            start_ms: t0,
+            end_ms: t1,
+            start_price: p0,
+            end_price: p1,
+        } = chart.drawings.marks[0]
+        else {
+            panic!("expected trend");
+        };
+        assert_eq!((t0, p0), (start_ms, start_price));
+        assert!(t1 > end_ms && p1 < end_price);
+        let axes = chart.axes();
+        let x = axes.time.at(t0.midpoint(t1) as f64);
+        let y = axes.price.at(p0.midpoint(p1) as f64);
+        chart.begin((x, y));
+        chart.finish((x + 25., y + 12.));
+        let moved_trend = chart.drawings.marks[0];
+        assert!(moved_trend.start_ms() > t0);
+        assert_eq!(moved_trend.end_ms() - moved_trend.start_ms(), t1 - t0);
+
+        chart.select_tool(Some(Tool::Rectangle));
+        chart.begin((590., 190.));
+        chart.finish((720., 300.));
+        let Annotation::Rectangle {
+            start_ms,
+            end_ms,
+            start_price,
+            end_price,
+        } = chart.drawings.marks[1]
+        else {
+            panic!("expected rectangle");
+        };
+        let axes = chart.axes();
+        let x = axes.time.at(start_ms as f64);
+        let y = axes.price.at(end_price as f64);
+        chart.begin((x, y));
+        chart.finish((x - 28., y + 20.));
+        let Annotation::Rectangle {
+            start_ms: t0,
+            end_ms: t1,
+            start_price: p0,
+            end_price: p1,
+        } = chart.drawings.marks[1]
+        else {
+            panic!("expected rectangle");
+        };
+        assert_eq!((t1, p0), (end_ms, start_price));
+        assert!(t0 < start_ms && p1 < end_price);
+        assert_eq!(chart.drawings.marks[0], moved_trend);
+    }
+
+    #[test]
+    fn measurement_never_attaches_and_located_horizontal_keeps_candles_in_view() {
+        let mut chart = chart_for_tests();
+        chart.select_tool(Some(Tool::Horizontal));
+        chart.begin((470., 180.));
+        chart.finish((470., 180.));
+        let mark = chart.drawings.marks[0];
+        chart.select_tool(Some(Tool::Measure));
+        chart.begin((300., 270.));
+        chart.finish((480., 190.));
+        assert!(chart.displayed_measurement().is_some());
+        assert_eq!(chart.drawings.snapshot(), vec![mark]);
+        chart.locate(mark);
+        assert!(chart.displayed_measurement().is_none());
+        let axes = chart.axes();
+        let (low, high) = chart.visible_candle_prices(axes.time.domain).unwrap();
+        assert!(axes.price.domain.0 < low && axes.price.domain.1 > high);
+        for tool in [
+            Tool::Horizontal,
+            Tool::Position(Direction::Long),
+            Tool::Measure,
+        ] {
+            chart.select_tool(Some(tool));
+            chart.begin((220., 130.));
+            chart.finish((430., 200.));
+            assert!(chart.tool.is_none());
+        }
+        chart.undo();
+        chart.remove_selected();
+        chart.toggle_lock();
+        chart.duplicate_selected();
+        assert!(!chart.can_undo() && !chart.can_redo());
+        assert_eq!(chart.history, Some(mark));
+        assert_eq!(chart.drawings.snapshot(), vec![mark]);
+    }
+
+    #[test]
+    fn spacing_zoom_and_magnetic_distance_scale_with_the_market_interval() {
+        for interval in [HOUR / 4, HOUR * 4, HOUR * 24] {
+            let mut chart = chart_for_tests();
+            chart.interval_ms = interval;
+            let end = chart.as_of_ms;
+            let count = chart.bars.len() as i64;
+            for (i, candle) in chart.bars.iter_mut().enumerate() {
+                candle.time =
+                    super::Timestamp::from_millisecond(end - (count - i as i64) * interval)
+                        .unwrap();
+            }
+            let a = chart.axes();
+            assert!((a.spacing() - 6.5).abs() < 0.01);
+            let index = chart.bars.len() - 30;
+            let candle = chart.bars[index];
+            let x = a.time.at(candle.time.as_millisecond() as f64) + 1.25;
+            let y = a.price.at(candle.high) - 2.;
+            let snapped = chart
+                .preview_drawing(Tool::Horizontal, a, (x, y), (x, y))
+                .unwrap();
+            assert_eq!(snapped.start_ms(), candle.time.as_millisecond());
+            assert_eq!(snapped.price_range().0, candle.high.round() as i64);
+            chart.bars.remove(index);
+            let free = chart
+                .preview_drawing(Tool::Horizontal, a, (x, y), (x, y))
+                .unwrap();
+            assert_eq!(free.start_ms(), a.time.value(x).round() as i64);
+            assert_eq!(free.price_range().0, a.price.value(y).round() as i64);
+            chart.zoom((x, y), 0.001);
+            let a = chart.axes();
+            assert_eq!(a.time.domain.1 - a.time.domain.0, (8 * interval) as f64);
         }
     }
 }

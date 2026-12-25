@@ -74,7 +74,7 @@ macro_rules! window_replay_fixture {
                             "drawings, attachments, messages, last sent attachments"
                         );
                     }
-                    "draft" => {
+                    "draft" | "hidden-draft" => {
                         let (marked, text) = arguments.split_once(',').unwrap();
                         let field = session.field.read(cx);
                         assert_eq!(
@@ -83,10 +83,57 @@ macro_rules! window_replay_fixture {
                             "composition for {command}"
                         );
                         assert_eq!(field.text(), text);
-                        assert!(
+                        assert_eq!(
                             field.focus().is_focused(window),
-                            "composer lost focus for {command}"
+                            kind == "draft",
+                            "composer focus for {command}"
                         );
+                        if kind == "hidden-draft" {
+                            assert!(
+                                self.focus.is_focused(window),
+                                "workspace focus for {command}"
+                            );
+                        }
+                    }
+                    "layout" => {
+                        let width = window.viewport_size().width;
+                        if matches!(arguments, "focused" | "hidden-chat") {
+                            let focused = arguments == "focused";
+                            assert_eq!(self.workspace.is_chart_focused(), focused);
+                            assert_eq!(self.workspace.sidebar_visible(), !focused);
+                            assert!(!self.workspace.is_composer_visible());
+                            assert_eq!(self.workspace.layout(width), Layout::Single(Pane::Chart));
+                            let plot_left = if focused { px(56.) } else { px(272.) };
+                            crate::window_replay::assert_plot_bounds(plot_left, width - px(16.));
+                        } else {
+                            let chart_width = px(arguments.parse::<f32>().unwrap());
+                            assert!(!self.workspace.is_chart_focused());
+                            assert!(self.workspace.sidebar_visible());
+                            assert!(self.workspace.is_composer_visible());
+                            assert_eq!(self.workspace.layout(width), Layout::Split { chart_width });
+                            crate::window_replay::assert_plot_bounds(
+                                width - chart_width + px(56.),
+                                width - px(16.),
+                            );
+                        }
+                    }
+                    "discussion" => {
+                        let (stage, detail) = arguments.split_once(',').unwrap();
+                        match stage {
+                            "draft" => crate::window_replay::assert_draft_discussion(
+                                session.draft_discussion(cx).unwrap(),
+                                detail,
+                            ),
+                            "sent" => {
+                                let message = session.conversation.messages.last().unwrap();
+                                assert_eq!(message.text.as_deref(), Some(detail));
+                                crate::window_replay::assert_sent_discussion(
+                                    message.discussion.as_ref().unwrap(),
+                                );
+                                assert!(session.draft_discussion(cx).is_none());
+                            }
+                            _ => panic!("expected draft or sent"),
+                        }
                     }
                     "snapshot" => {
                         let expected = match arguments {
@@ -103,13 +150,52 @@ macro_rules! window_replay_fixture {
                                     .annotations[0],
                             ),
                             "fixture" => Some(crate::window_replay::MARK),
-                            _ => panic!("expected current, last, or fixture"),
+                            _ => {
+                                let index: usize = arguments
+                                    .strip_prefix("last:")
+                                    .expect("expected current, last, last:<index>, or fixture")
+                                    .parse()
+                                    .unwrap();
+                                Some(
+                                    session
+                                        .conversation
+                                        .messages
+                                        .last()
+                                        .unwrap()
+                                        .discussion
+                                        .as_ref()
+                                        .unwrap()
+                                        .annotations[index],
+                                )
+                            }
                         };
                         assert_eq!(
                             session.history_chart.as_ref().map(|h| h.mark),
                             expected,
                             "displayed snapshot for {command}"
                         );
+                        if let Some(history) = &session.history_chart {
+                            let snapshot = history.chart.as_ref().unwrap().read(cx);
+                            assert_eq!(snapshot.history, expected);
+                            assert_eq!(snapshot.as_of_ms, history.as_of_ms);
+                            assert!(
+                                snapshot.bars.last().unwrap().time.as_millisecond()
+                                    + snapshot.interval_ms
+                                    <= history.as_of_ms
+                            );
+                            if arguments.starts_with("last:") {
+                                let sent = session
+                                    .conversation
+                                    .messages
+                                    .last()
+                                    .unwrap()
+                                    .discussion
+                                    .as_ref()
+                                    .unwrap();
+                                assert_eq!(snapshot.as_of_ms, sent.as_of_ms);
+                                crate::window_replay::assert_painted_snapshot(history.mark);
+                            }
+                        }
                         if arguments == "last" {
                             assert_ne!(
                                 chart.drawings.marks[0],
@@ -306,8 +392,8 @@ fn capture(win: &Window, path: &Path) {
 fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Instant> {
     let mut args = cmd.split(',');
     let action = args.next().unwrap();
-    if action == "key" {
-        assert!(window.dispatch_keystroke(
+    if matches!(action, "key" | "unhandled-key") {
+        let handled = window.dispatch_keystroke(
             match args.next().unwrap() {
                 "enter" => Keystroke::parse("enter").unwrap(),
                 "shift-enter" => Keystroke::parse("shift-enter").unwrap(),
@@ -315,11 +401,12 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
                 text => Keystroke {
                     key: "a".into(),
                     key_char: Some(text.into()),
-                    modifiers: Modifiers::default()
+                    modifiers: Modifiers::default(),
                 },
             },
-            cx
-        ));
+            cx,
+        );
+        assert_eq!(handled, action == "key", "key dispatch for {cmd}");
         return None;
     }
     let mut value = || args.next().unwrap().parse::<f32>().unwrap();

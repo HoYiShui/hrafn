@@ -1,5 +1,6 @@
 use crate::{
     annotation::{Annotation, Direction, HOUR},
+    api::Discussion,
     desktop::Desktop,
     input,
 };
@@ -14,14 +15,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) const MARK: Annotation = Annotation {
+pub(super) const MARK: Annotation = Annotation::Position(crate::annotation::Position {
     direction: Direction::Long,
     start_ms: 1_735_689_600_000 - 22 * HOUR,
     end_ms: 1_735_689_600_000 - 14 * HOUR,
     entry: 96_680,
     take_profit: 97_050,
     stop_loss: 96_495,
-};
+});
 
 #[derive(Clone, Copy, Debug)]
 struct PlotFrame {
@@ -34,6 +35,60 @@ thread_local! {
     static PLOT: Cell<Option<PlotFrame>> = const { Cell::new(None) };
     static FRAME_WAKER: RefCell<Option<Waker>> = const { RefCell::new(None) };
     static CHAT_ANCHOR: Cell<Option<(usize, Pixels)>> = const { Cell::new(None) };
+    static DRAFT_DISCUSSION: RefCell<Option<Discussion>> = const { RefCell::new(None) };
+}
+
+pub(super) fn assert_plot_bounds(left: Pixels, right: Pixels) {
+    let frame = PLOT.get().expect("chart has painted");
+    assert!(frame.mark.is_none(), "expected the current chart");
+    assert_eq!(frame.bounds.left(), left, "painted plot left edge");
+    assert_eq!(frame.bounds.right(), right, "painted plot right edge");
+}
+
+pub(super) fn assert_painted_snapshot(mark: Annotation) {
+    assert_eq!(
+        PLOT.get().and_then(|frame| frame.mark),
+        Some(mark),
+        "painted historical annotation"
+    );
+}
+
+pub(super) fn assert_draft_discussion(discussion: Discussion, expected: &str) {
+    let levels: Vec<_> = discussion
+        .annotations
+        .iter()
+        .map(|mark| match *mark {
+            Annotation::Horizontal { price, .. } => format!("horizontal:{price}"),
+            Annotation::Position(p) => {
+                let direction = match p.direction {
+                    Direction::Long => "long",
+                    Direction::Short => "short",
+                };
+                format!("{direction}:{}:{}:{}", p.entry, p.take_profit, p.stop_loss)
+            }
+            _ => panic!("unexpected drawing in draft: {mark:?}"),
+        })
+        .collect();
+    assert_eq!(
+        levels.join("/"),
+        expected,
+        "draft annotation types, prices, and order"
+    );
+    assert_eq!(
+        discussion,
+        Discussion::btc(1_735_689_600_000, discussion.annotations.clone())
+    );
+    DRAFT_DISCUSSION.replace(Some(discussion));
+}
+
+pub(super) fn assert_sent_discussion(discussion: &Discussion) {
+    DRAFT_DISCUSSION.with_borrow(|draft| {
+        assert_eq!(
+            Some(discussion),
+            draft.as_ref(),
+            "sent discussion must match the draft snapshot"
+        );
+    });
 }
 
 pub(super) trait ReplayScroll {

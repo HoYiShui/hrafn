@@ -23,6 +23,10 @@ const candles = {
   })),
 };
 const rows = [];
+// Keep the first accepted row off the history endpoint until the first client
+// has exited. A slow screenshot must not turn the lost-reply case into a
+// successful background reconciliation before we can verify the pending send.
+let historyVisible = false;
 let receiptFirst = false;
 let receiptReads = 0;
 let historyReads = 0;
@@ -36,7 +40,7 @@ const fixture = createServer(async (req, res) => {
   if(url.pathname === `/v1/sessions/${session}/messages`) {
     ++historyReads;
     // In the reopen case let the chart restore the saved drawing before history.
-    const page = {schema_version:1, session_ref:session, name:'收件核对', messages:[...rows], next_before:null};
+    const page = {schema_version:1, session_ref:session, name:'收件核对', messages:historyVisible ? [...rows] : [], next_before:null};
     if (rows.length === 1) return setTimeout(()=>send(200,page), 300);
     return send(200, page);
   }
@@ -64,7 +68,7 @@ fixture.listen(0,'127.0.0.1');
 await once(fixture,'listening');
 const port=fixture.address().port;
 const disk=async()=>JSON.parse(await readFile(`${output}/127.0.0.1-${port}/${session}.json`,'utf8'));
-const draw=['click,822,110','down,785,344','drag,891,220','up,891,220','up,891,220','click,322,675'];
+const draw=['click,740,305','down,785,344','drag,891,220','up,891,220','up,891,220','click,322,675'];
 const run=async(name,...actions)=>{
   const capture = process.argv.includes('--gpu') ? ['--gpu'] : [];
   const child=spawn('target/debug/examples/window',['--watch',...capture,`${output}/${name}`,'wait,900',...actions],{
@@ -80,6 +84,7 @@ try {
   await run('lost',...draw,'commit,历史确认','assert,counts,0,1,1,0,0','key,enter','wait,450','shot,pending');
   assert.equal(rows.length,1);
   assert.equal((await disk()).pending.length,1);
+  historyVisible = true;
   await run('reopened','shot,history-first','assert,counts,0,1,0,1,1');
   assert.equal((await disk()).pending.length,0);
   assert.equal((await disk()).draft.text,'');

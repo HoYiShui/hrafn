@@ -62,10 +62,9 @@ impl Message {
             .discussion
             .and_then(|value| serde_json::from_value::<Discussion>(value).ok())
             .filter(|d| {
-                !d.annotations.is_empty()
-                    && d.annotations
-                        .iter()
-                        .all(|m| m.start_ms > 0 && m.end_ms > m.start_ms)
+                d.is_supported()
+                    && (1..=8).contains(&d.annotations.len())
+                    && d.annotations.iter().all(|m| m.is_valid())
             });
         Self {
             identity: Some(MessageIdentity {

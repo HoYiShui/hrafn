@@ -1,6 +1,99 @@
 use super::*;
-use crate::api::{HistoryError, SessionPage};
-use std::time::Duration;
+use crate::api::{CandleHistory, HistoryError, Interval, SessionPage};
+use std::{collections::HashMap, time::Duration};
+
+#[derive(Default)]
+pub(super) struct Market {
+    interval: Interval,
+    request: Option<MarketRequest>,
+    waiting_for_draft: bool,
+    charts: HashMap<Interval, CachedChart>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MarketRequest {
+    interval: Interval,
+    id: Uuid,
+    access_generation: u64,
+}
+
+struct CachedChart {
+    entity: Entity<Chart>,
+    warmup_warning: Option<String>,
+}
+
+impl Session {
+    pub(super) fn market_preview(&self) -> Option<&Entity<Chart>> {
+        if !self.continuity.can_edit() {
+            self.market
+                .charts
+                .get(&self.market.interval)
+                .map(|c| &c.entity)
+        } else {
+            None
+        }
+    }
+
+    fn saved_market_draft(&self) -> Option<&Discussion> {
+        self.continuity
+            .online()?
+            .data
+            .draft
+            .discussion
+            .as_ref()
+            .filter(|draft| !draft.annotations.is_empty())
+    }
+
+    fn has_attachments_for_other_interval(&self, interval: Interval, cx: &App) -> bool {
+        if let Some(chart) = &self.chart {
+            let chart = chart.read(cx);
+            return chart.interval_ms != interval.ms() && !chart.drawings.attached.is_empty();
+        }
+        self.saved_market_draft()
+            .is_some_and(|draft| draft.supported_interval() != Some(interval))
+    }
+
+    fn is_loading_market_draft(&self) -> bool {
+        matches!(self.continuity, Continuity::Unloaded | Continuity::Loading)
+    }
+
+    fn activate_market_chart(&mut self, interval: Interval, cx: &mut Context<Desktop>) {
+        self.market_loading = false;
+        if self.has_attachments_for_other_interval(interval, cx) {
+            self.market_error = Some(SWITCH_WITH_ATTACHMENTS.into());
+            return;
+        }
+        let cached = &self.market.charts[&interval];
+        self.market_error.clone_from(&cached.warmup_warning);
+        if self.continuity.can_edit() {
+            let entity = cached.entity.clone();
+            let restore = self.chart.is_none() && self.saved_market_draft().is_some();
+            self.chart = Some(entity.clone());
+            if restore {
+                entity.update(cx, |chart, cx| {
+                    self.restore_draft_marks(chart);
+                    cx.notify();
+                });
+            }
+        }
+    }
+}
+
+const SWITCH_WITH_ATTACHMENTS: &str = "请先发送草稿或解除标注附件，再切换周期";
+
+impl Session {
+    pub(super) fn clear_resolved_market_notice(&mut self, cx: &App) {
+        if self.market_error.as_deref() == Some(SWITCH_WITH_ATTACHMENTS)
+            && self.draft_discussion(cx).is_none()
+        {
+            self.market_error = self
+                .market
+                .charts
+                .get(&self.market.interval)
+                .and_then(|cached| cached.warmup_warning.clone());
+        }
+    }
+}
 
 impl Desktop {
     pub(super) fn discover_sessions(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -98,32 +191,128 @@ impl Desktop {
 
     pub(super) fn load_market(&mut self, index: usize, cx: &mut Context<Self>) {
         let s = &mut self.sessions[index];
+        if s.remote.is_none() || s.chart.is_some() {
+            return;
+        }
+        let interval = s
+            .saved_market_draft()
+            .and_then(Discussion::supported_interval)
+            .unwrap_or(s.market.interval);
+        self.load_market_interval(index, interval, cx);
+    }
+
+    pub(super) fn resume_market_after_draft(&mut self, index: usize, cx: &mut Context<Self>) {
+        let market = &mut self.sessions[index].market;
+        if std::mem::take(&mut market.waiting_for_draft)
+            || market.request.is_some()
+            || !market.charts.is_empty()
+        {
+            // A retry can have a read-only chart cached at a different interval.
+            self.load_market(index, cx);
+        }
+    }
+
+    pub(super) fn switch_interval(&mut self, interval: Interval, cx: &mut Context<Self>) {
+        let index = self.current;
+        let s = &mut self.sessions[index];
+        if s.remote.is_none() {
+            return;
+        }
+        if s.has_attachments_for_other_interval(interval, cx) {
+            s.market_error = Some(SWITCH_WITH_ATTACHMENTS.into());
+            cx.notify();
+            return;
+        }
+        self.cancel_chart_interaction(cx);
+        self.sessions[index].history_chart = None;
+        self.load_market_interval(index, interval, cx);
+    }
+
+    fn load_market_interval(&mut self, index: usize, interval: Interval, cx: &mut Context<Self>) {
+        let s = &mut self.sessions[index];
         let Some((client, _)) = s.remote.clone() else {
             return;
         };
-        if s.market_loading || s.chart.is_some() {
+        if s.has_attachments_for_other_interval(interval, cx) {
+            s.market_loading = false;
+            s.market_error = Some(SWITCH_WITH_ATTACHMENTS.into());
+            cx.notify();
             return;
         }
+        s.market.interval = interval;
+        if s.is_loading_market_draft() {
+            // Wait for persisted attachments to establish the interval before creating a live chart.
+            s.market.request = None;
+            s.market.waiting_for_draft = true;
+            s.market_loading = true;
+            cx.notify();
+            return;
+        }
+        if s.market.charts.contains_key(&interval) {
+            s.market.request = None;
+            s.activate_market_chart(interval, cx);
+            cx.notify();
+            return;
+        }
+        let access_generation = s.result_poll.access_generation;
+        if s.market.request.is_some_and(|request| {
+            request.interval == interval && request.access_generation == access_generation
+        }) {
+            return;
+        }
+        let request = MarketRequest {
+            interval,
+            id: Uuid::new_v4(),
+            access_generation,
+        };
+        s.market.request = Some(request);
         s.market_loading = true;
-        let task = cx.background_spawn(async move { client.candles(None) });
+        s.market_error = None;
+        let task = cx.background_spawn(async move { client.candle_history(interval, None) });
         cx.spawn(async move |this, cx| {
             let response = task.await;
             let _ = this.update(cx, |app, cx| {
                 let s = &mut app.sessions[index];
+                if s.market.request != Some(request) {
+                    return;
+                }
+                s.market.request = None;
                 s.market_loading = false;
+                if s.result_poll.access_generation != access_generation {
+                    cx.notify();
+                    return;
+                }
                 match response {
-                    Ok((bars, cutoff)) => {
-                        let mut chart = Chart::new(bars, cutoff);
-                        s.restore_draft_marks(&mut chart);
-                        s.chart = Some(Self::create_chart(chart, Some(index), cx));
-                        s.market_error = None;
+                    Ok(CandleHistory {
+                        bars,
+                        as_of_ms,
+                        warmup_warning,
+                    }) => {
+                        let mut chart = Chart::new(bars, as_of_ms);
+                        chart.interval_ms = interval.ms();
+                        let entity = Self::create_chart(chart, Some(index), cx);
+                        s.market.charts.insert(
+                            interval,
+                            CachedChart {
+                                entity,
+                                warmup_warning,
+                            },
+                        );
+                        // Attachments may have been added to the still-visible chart during the read.
+                        if !s.is_loading_market_draft() {
+                            s.activate_market_chart(interval, cx);
+                        }
                     }
-                    Err(error) => s.market_error = Some(error),
+                    Err(error) => {
+                        s.market_error =
+                            Some(format!("{} 行情加载失败 · {error}", interval.label()))
+                    }
                 }
                 cx.notify();
             });
         })
         .detach();
+        cx.notify();
     }
 
     pub(super) fn load_history(

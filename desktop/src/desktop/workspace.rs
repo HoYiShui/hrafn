@@ -19,6 +19,8 @@ pub(super) enum Layout {
 
 pub(super) struct Workspace {
     sidebar_hidden: bool,
+    chat_hidden: bool,
+    chart_focused: bool,
     narrow_pane: Pane,
     chart_open: bool,
     chart_width: Pixels,
@@ -29,6 +31,8 @@ impl Default for Workspace {
     fn default() -> Self {
         Self {
             sidebar_hidden: false,
+            chat_hidden: false,
+            chart_focused: false,
             narrow_pane: Pane::Chat,
             chart_open: true,
             chart_width: px(480.),
@@ -39,7 +43,37 @@ impl Default for Workspace {
 
 impl Workspace {
     pub(super) fn sidebar_visible(&self) -> bool {
-        !self.sidebar_hidden
+        !self.sidebar_hidden && !self.chart_focused
+    }
+
+    pub(super) fn is_chart_focused(&self) -> bool {
+        self.chart_focused
+    }
+
+    pub(super) fn is_composer_visible(&self) -> bool {
+        !self.chat_hidden && !self.chart_focused
+    }
+
+    pub(super) fn hide_chat(&mut self) {
+        self.chat_hidden = true;
+        self.end_resize();
+    }
+
+    pub(super) fn focus_chart(&mut self) {
+        self.chart_focused = true;
+        self.end_resize();
+    }
+
+    pub(super) fn restore_layout(&mut self) {
+        self.chart_focused = false;
+    }
+
+    pub(super) fn return_to_chat(&mut self, width: Pixels) {
+        self.restore_layout();
+        self.chat_hidden = false;
+        if !self.is_wide(width) {
+            self.select_pane(Pane::Chat);
+        }
     }
 
     pub(super) fn toggle_sidebar(&mut self) {
@@ -48,10 +82,10 @@ impl Workspace {
     }
 
     pub(super) fn content_width(&self, width: Pixels) -> Pixels {
-        if self.sidebar_hidden {
-            width
-        } else {
+        if self.sidebar_visible() {
             width - SIDEBAR
+        } else {
+            width
         }
     }
 
@@ -64,6 +98,9 @@ impl Workspace {
     }
 
     pub(super) fn layout(&self, width: Pixels) -> Layout {
+        if !self.is_composer_visible() {
+            return Layout::Single(Pane::Chart);
+        }
         if !self.is_wide(width) {
             return Layout::Single(self.narrow_pane);
         }
@@ -173,6 +210,177 @@ mod tests {
         );
         workspace.select_pane(Pane::Chat);
         assert_eq!(workspace.layout(narrow), Layout::Single(Pane::Chat));
+    }
+
+    #[test]
+    fn hiding_chat_keeps_the_sidebar_and_restores_the_resized_split() {
+        let mut workspace = Workspace::default();
+        let width = px(1184.);
+        workspace.start_resize(width, px(700.));
+        assert!(workspace.resize_chart(width, px(650.)));
+        let split = Layout::Split {
+            chart_width: px(530.),
+        };
+        assert_eq!(workspace.layout(width), split);
+
+        workspace.hide_chat();
+        assert_eq!(workspace.layout(width), Layout::Single(Pane::Chart));
+        assert!(workspace.sidebar_visible());
+        assert!(!workspace.is_composer_visible());
+        assert!(!workspace.resize_chart(width, px(550.)));
+        workspace.return_to_chat(width);
+        assert_eq!(workspace.layout(width), split);
+        assert!(workspace.is_composer_visible());
+        assert!(!workspace.resize_chart(width, px(550.)));
+    }
+
+    #[test]
+    fn restoring_chart_focus_keeps_the_sidebar_preference_and_narrow_pane() {
+        let mut workspace = Workspace::default();
+        let wide = px(1184.);
+        let narrow = px(912.);
+        workspace.select_pane(Pane::Chart);
+        workspace.start_resize(wide, px(700.));
+        assert!(workspace.resize_chart(wide, px(650.)));
+        let split = workspace.layout(wide);
+
+        workspace.focus_chart();
+        assert!(!workspace.sidebar_visible());
+        assert_eq!(workspace.content_width(narrow), narrow);
+        assert_eq!(workspace.layout(wide), Layout::Single(Pane::Chart));
+        assert_eq!(workspace.layout(narrow), Layout::Single(Pane::Chart));
+        assert!(!workspace.is_composer_visible());
+        workspace.restore_layout();
+        assert!(workspace.sidebar_visible());
+        assert_eq!(workspace.layout(wide), split);
+        assert_eq!(workspace.layout(narrow), Layout::Single(Pane::Chart));
+        assert!(workspace.is_composer_visible());
+        assert!(!workspace.resize_chart(wide, px(550.)));
+
+        workspace.toggle_sidebar();
+        workspace.focus_chart();
+        workspace.restore_layout();
+        assert!(!workspace.sidebar_visible());
+        assert_eq!(workspace.layout(wide), split);
+        assert_eq!(workspace.layout(px(791.)), Layout::Single(Pane::Chart));
+    }
+
+    #[test]
+    fn returning_to_chat_reveals_it_at_the_restored_sidebar_boundary() {
+        let mut workspace = Workspace::default();
+        let narrow = px(1007.);
+        workspace.select_pane(Pane::Chart);
+        workspace.focus_chart();
+        assert!(workspace.is_wide(narrow));
+        workspace.return_to_chat(narrow);
+        assert!(workspace.sidebar_visible());
+        assert!(!workspace.is_chart_focused());
+        assert_eq!(workspace.layout(narrow), Layout::Single(Pane::Chat));
+        assert_eq!(
+            workspace.layout(px(1008.)),
+            Layout::Split {
+                chart_width: CHART_MIN
+            }
+        );
+    }
+
+    #[test]
+    fn restoring_focus_keeps_the_custom_chat_and_chart_visibility() {
+        let mut workspace = Workspace::default();
+        let width = px(1184.);
+        workspace.toggle_chart();
+        workspace.focus_chart();
+        assert_eq!(workspace.layout(width), Layout::Single(Pane::Chart));
+        workspace.restore_layout();
+        assert_eq!(workspace.layout(width), Layout::Single(Pane::Chat));
+
+        workspace.hide_chat();
+        workspace.focus_chart();
+        workspace.restore_layout();
+        assert!(workspace.sidebar_visible());
+        assert!(!workspace.is_composer_visible());
+        assert_eq!(workspace.layout(width), Layout::Single(Pane::Chart));
+        workspace.return_to_chat(width);
+        assert!(workspace.is_composer_visible());
+        assert_eq!(workspace.layout(width), Layout::Single(Pane::Chat));
+    }
+
+    #[cfg(feature = "replay-gpu")]
+    #[test]
+    fn enter_reaches_the_composer_only_after_returning_to_chat() {
+        use crate::{annotation::Annotation, desktop::Desktop};
+        use gpui::{NoopTextSystem, TestApp};
+        use std::sync::Arc;
+
+        // TestApp uses GPUI's in-memory platform and never opens a native window.
+        let mut app = TestApp::with_text_system_and_assets(
+            Arc::new(NoopTextSystem::new()),
+            Arc::new(ely_core::Assets),
+        );
+        app.update(|cx| {
+            ely_core::theme::Theme::init(cx);
+            ely_core::forms::bind_keys(cx);
+        });
+        let mut window = app.open_window(|window, cx| {
+            let mut desktop = Desktop::empty(cx);
+            desktop.add_session("布局测试".into(), None, window, cx);
+            desktop
+        });
+        let (field, chart) = window.update(|desktop, window, cx| {
+            let session = &desktop.sessions[0];
+            let field = session.field.clone();
+            field.update(cx, |field, cx| field.set_text("review the chart", cx));
+            window.focus(&field.read(cx).focus().clone(), cx);
+            (field, session.chart.clone().unwrap())
+        });
+        window.draw();
+
+        window.update(|desktop, window, cx| desktop.hide_chat(window, cx));
+        window.draw();
+        window.simulate_keystrokes("enter");
+        window.update(|desktop, window, cx| {
+            assert!(desktop.focus.is_focused(window));
+            assert_eq!(field.read(cx).committed(), "review the chart");
+            assert!(desktop.sessions[0].conversation.messages.is_empty());
+            desktop.focus_chart(window, cx);
+        });
+        let mark = window.update(|_, _, cx| {
+            chart.update(cx, |chart, cx| {
+                let mark = Annotation::Horizontal {
+                    start_ms: chart.bars.last().unwrap().time.as_millisecond(),
+                    price: 96_000,
+                };
+                chart.drawings.add(mark);
+                cx.notify();
+                mark
+            })
+        });
+        window.draw();
+        window.simulate_keystrokes("enter");
+        window.update(|desktop, window, cx| {
+            assert!(desktop.focus.is_focused(window));
+            assert_eq!(field.read(cx).committed(), "review the chart");
+            assert!(desktop.sessions[0].conversation.messages.is_empty());
+            desktop.return_to_chat(window, cx);
+        });
+        window.draw();
+        window.update(|desktop, window, cx| {
+            assert!(field.read(cx).focus().is_focused(window));
+            let session = &desktop.sessions[0];
+            assert_eq!(session.field.entity_id(), field.entity_id());
+            assert_eq!(
+                session.chart.as_ref().unwrap().entity_id(),
+                chart.entity_id()
+            );
+            assert_eq!(chart.read(cx).drawings.selected, Some(0));
+            assert_eq!(chart.read(cx).drawings.marks, [mark]);
+        });
+        window.simulate_keystrokes("enter");
+        window.read(|desktop, _| {
+            let messages = &desktop.sessions[0].conversation.messages;
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].discussion.as_ref().unwrap().annotations, [mark]);
+        });
     }
 
     #[test]

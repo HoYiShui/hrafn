@@ -95,8 +95,19 @@ impl Session {
         let chart = chart.read(cx);
         let marks = chart.drawings.snapshot();
         (!marks.is_empty()).then(|| {
-            let cutoff = draft_cutoff(saved, chart.as_of_ms, &marks);
-            Discussion::btc(cutoff, marks)
+            let interval = crate::api::Interval::from_ms(chart.interval_ms)
+                .expect("known chart interval")
+                .label();
+            let cutoff = chart.drawings.draft_as_of_ms.unwrap_or_else(|| {
+                draft_cutoff(
+                    saved.filter(|d| d.interval == interval),
+                    chart.as_of_ms,
+                    &marks,
+                )
+            });
+            let mut discussion = Discussion::btc(cutoff, marks);
+            discussion.interval = interval.into();
+            discussion
         })
     }
 
@@ -124,6 +135,7 @@ impl Session {
         };
         for &mark in &discussion.annotations {
             chart.drawings.add(mark);
+            chart.drawings.draft_as_of_ms = Some(discussion.as_of_ms);
         }
         chart.drawings.selected = None;
     }
@@ -158,12 +170,6 @@ impl Desktop {
                             field.set_text(text, cx);
                             field.set_disabled(false, cx);
                         });
-                        if let Some(chart) = &s.chart {
-                            chart.update(cx, |chart, cx| {
-                                s.restore_draft_marks(chart);
-                                cx.notify();
-                            });
-                        }
                         app.reconcile_history_receipts(index, cx);
                         app.check_pending_receipts(index, cx);
                     }
@@ -172,6 +178,7 @@ impl Desktop {
                             Continuity::Unavailable(format!("无法读取本地草稿 · {error}"));
                     }
                 }
+                app.resume_market_after_draft(index, cx);
                 cx.notify();
             });
         })
@@ -180,6 +187,7 @@ impl Desktop {
     }
 
     pub(super) fn sync_draft(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.sessions[index].clear_resolved_market_notice(cx);
         if self.sessions[index].capture_draft(cx) {
             self.save_draft(index, cx);
         }
@@ -464,7 +472,7 @@ impl Desktop {
             s.field.update(cx, |f, cx| f.set_text("", cx));
             if let Some(chart) = &s.chart {
                 chart.update(cx, |chart, cx| {
-                    chart.drawings.attached.clear();
+                    chart.drawings.clear_attachments();
                     cx.notify();
                 });
             }
@@ -533,7 +541,7 @@ mod tests {
 
     #[test]
     fn restored_marks_keep_cutoff_until_a_drawing_is_added_or_edited() {
-        let old = Annotation {
+        let position = crate::annotation::Position {
             direction: Direction::Long,
             start_ms: 10,
             end_ms: 20,
@@ -541,8 +549,15 @@ mod tests {
             take_profit: 100,
             stop_loss: 85,
         };
-        let other = Annotation { entry: 92, ..old };
-        let later = Annotation { end_ms: 35, ..old };
+        let old = Annotation::Position(position);
+        let other = Annotation::Horizontal {
+            start_ms: 10,
+            price: 92,
+        };
+        let later = Annotation::Position(crate::annotation::Position {
+            end_ms: 35,
+            ..position
+        });
         let saved = Discussion::btc(25, vec![old, other]);
         assert_eq!(draft_cutoff(Some(&saved), 40, &[old, other]), 25);
         assert_eq!(draft_cutoff(Some(&saved), 40, &[other]), 25);

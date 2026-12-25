@@ -6,19 +6,22 @@ use serde::{Deserialize, de::DeserializeOwned};
 use ureq::http::{HeaderValue, Response, StatusCode, header};
 use uuid::Uuid;
 
+mod candles;
 mod dialogue;
-pub(crate) mod watch;
 mod progress;
+pub(crate) mod watch;
+pub use candles::{CandleHistory, Interval};
 pub use dialogue::{
-    DialogueMessage, Discussion, HistoryError, MessageResult, MessageState, Receipt, SendOutcome, SessionPage,
+    DialogueMessage, Discussion, HistoryError, MessageResult, MessageState, Receipt, SendOutcome,
+    SessionPage,
 };
 pub use progress::{
-    ProgressStage, ReplyPreview, ResultProtocol, ResultRead, SessionProgress, ToolProgress, ToolStatus,
+    ProgressStage, ReplyPreview, ResultProtocol, ResultRead, SessionProgress, ToolProgress,
+    ToolStatus,
 };
 
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 const CANDLE_COUNT: usize = 100;
-const CANDLE_INTERVAL_MS: i64 = 3_600_000;
 const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
 
 #[derive(Clone)]
@@ -79,8 +82,20 @@ impl Client {
     }
 
     pub fn candles(&self, as_of_ms: Option<i64>) -> Result<(Vec<Candle>, i64), String> {
-        let mut path =
-            format!("/v1/market/candles?instrument=BTC&interval=1h&limit={CANDLE_COUNT}");
+        self.candle_page(Interval::H1, as_of_ms, CANDLE_COUNT)
+    }
+
+    fn candle_page(
+        &self,
+        interval: Interval,
+        as_of_ms: Option<i64>,
+        limit: usize,
+    ) -> Result<(Vec<Candle>, i64), String> {
+        debug_assert!((1..=CANDLE_COUNT).contains(&limit));
+        let mut path = format!(
+            "/v1/market/candles?instrument=BTC&interval={}&limit={limit}",
+            interval.label()
+        );
         if let Some(cutoff) = as_of_ms {
             if !is_timestamp_ms(cutoff) {
                 return Err("Invalid candle cutoff".into());
@@ -88,7 +103,7 @@ impl Client {
             path.push_str(&format!("&as_of_ms={cutoff}"));
         }
         let result: CandlesResult = read_json(self.get(&path)?, StatusCode::OK)?;
-        result.into_closed_candles(as_of_ms)
+        result.into_closed_candles(interval, as_of_ms, limit)
     }
 
     fn get(&self, path: &str) -> Result<Response<ureq::Body>, String> {
@@ -218,15 +233,20 @@ struct MarketCandle {
 }
 
 impl CandlesResult {
-    fn into_closed_candles(self, cutoff: Option<i64>) -> Result<(Vec<Candle>, i64), String> {
+    fn into_closed_candles(
+        self,
+        interval: Interval,
+        cutoff: Option<i64>,
+        limit: usize,
+    ) -> Result<(Vec<Candle>, i64), String> {
         if self.kind != "candles"
             || self.venue != "hyperliquid"
             || self.network != "MAINNET"
             || self.instrument != "BTC"
             || self.instrument_type != "perpetual"
             || self.basis != "perpetual_trade_ohlcv"
-            || self.interval != "1h"
-            || self.requested_count != CANDLE_COUNT
+            || self.interval != interval.label()
+            || self.requested_count != limit
             || !is_timestamp_ms(self.as_of_ms)
             || !is_timestamp_ms(self.observed_at_ms)
             || cutoff.is_some_and(|cutoff| cutoff != self.as_of_ms)
@@ -249,11 +269,12 @@ impl CandlesResult {
                 .into());
             }
         };
-        let end = self.as_of_ms - self.as_of_ms % CANDLE_INTERVAL_MS;
-        let start = (end - CANDLE_INTERVAL_MS * CANDLE_COUNT as i64).max(0);
+        let duration = interval.ms();
+        let end = self.as_of_ms - self.as_of_ms % duration;
+        let start = (end - duration * limit as i64).max(0);
         if self.as_of_ms > self.observed_at_ms
             || window.forming_excluded != (self.as_of_ms != end)
-            || CANDLE_COUNT.checked_sub(window.candles.len()) != Some(window.missing_count)
+            || limit.checked_sub(window.candles.len()) != Some(window.missing_count)
             || window.candles.last().map(|bar| bar.close_time_ms) != Some(window.source_time_ms)
             || current != (window.source_time_ms == end)
         {
@@ -263,8 +284,8 @@ impl CandlesResult {
         let mut candles = Vec::with_capacity(window.candles.len());
         for bar in window.candles {
             if bar.open_time_ms < previous_close
-                || bar.open_time_ms % CANDLE_INTERVAL_MS != 0
-                || bar.open_time_ms.checked_add(CANDLE_INTERVAL_MS) != Some(bar.close_time_ms)
+                || bar.open_time_ms % duration != 0
+                || bar.open_time_ms.checked_add(duration) != Some(bar.close_time_ms)
                 || bar.close_time_ms > end
             {
                 return Err(
@@ -352,7 +373,7 @@ mod tests {
         let parse_for_tests = |value| {
             serde_json::from_value::<CandlesResult>(value)
                 .unwrap()
-                .into_closed_candles(Some(7_200_123))
+                .into_closed_candles(Interval::H1, Some(7_200_123), CANDLE_COUNT)
         };
         let (bars, cutoff) = parse_for_tests(value.clone()).unwrap();
         assert_eq!(cutoff, 7_200_123);
