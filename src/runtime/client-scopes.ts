@@ -47,14 +47,15 @@ export const client_result_joins = `LEFT JOIN agent_runs r ON r.id=e.run_id
     AND (o.id=json_extract(e.processing_json,'$.message_ref') OR json_extract(e.processing_json,'$.kind')='telegram_command')`;
 
 export function project_client_result(db: DatabaseSync, row: Record<string, SQLOutputValue>,
-  args: Omit<z.infer<typeof client_result_request>, "scope_ref">) {
+  args: Omit<z.infer<typeof client_result_request>, "scope_ref">,
+  is_reply_current = (input_ref: string) => is_session_reply_current(db, input_ref)) {
   if (row.status) {
     const delivery = reply_delivery.parse(row);
     const recap = get_recap_command_receipt(db, args.event_ref);
     // A replacement in a successful delivery receipt is the body that was sent.
     const text = recap !== undefined ? recap?.result.text ?? recap_receipt_unavailable
       : typeof row.replacement_text === "string" ? (row.replacement_readable === 1 ? row.replacement_text : unavailable_reply)
-      : is_session_reply_current(db, args.event_ref) ? z.string().parse(row.text)
+      : is_reply_current(args.event_ref) ? z.string().parse(row.text)
       : get_legacy_memory_order_reply(db, z.uuid().parse(row.message_ref), args.event_ref, args)
         ?? get_legacy_memory_clarification_reply(db, z.uuid().parse(row.message_ref), args.event_ref) ?? unavailable_reply;
     return { state: "reply" as const, text,

@@ -595,7 +595,7 @@ function create_session_context_reader(db: DatabaseSync, session: string): Sessi
 }
 
 function are_session_contexts_current(db: DatabaseSync, session: string, reader: SessionContextReader, active: string, contexts: unknown[],
-  batch?: WatchCancellationBatch, validation = reader.validation) {
+  batch?: WatchCancellationBatch, validation = reader.validation, current_quotes?: Set<string>) {
   const { order_recovery } = validation;
   const read_record = (db: DatabaseSync, session: string, source: RecordSource, active: string) =>
     get_session_record(db, session, reader, source, active, batch, validation);
@@ -640,7 +640,7 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
     }
     // Each quoted reply uses its own input. Cancellation receipts stay bound to the outer batch.
     for (const input_ref of quoted) {
-      if (checked_replies.has(input_ref)) continue;
+      if (checked_replies.has(input_ref) || current_quotes?.has(input_ref)) continue;
       checked_replies.add(input_ref);
       const previous = get_reply_request(db, input_ref);
       if (previous?.session_id !== session || previous.revoked === 1) return false;
@@ -654,6 +654,7 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
       pending.push(...get_model_contexts(previous.request_json).map(snapshot => ({ active: input_ref, snapshot })));
     }
   }
+  if (current_quotes) for (const input_ref of checked_replies) current_quotes.add(input_ref);
   return true;
 }
 
@@ -683,14 +684,15 @@ export function is_model_session_context_current(db: DatabaseSync, session: stri
     call?.include_watch_cancellations ? { input_ref: active, model_call_ref: call.model_call_ref } : undefined);
 }
 
-function is_readable_session_reply_current(db: DatabaseSync, input_ref: string, reader?: SessionContextReader) {
+function is_readable_session_reply_current(db: DatabaseSync, input_ref: string, reader?: SessionContextReader, current_quotes?: Set<string>) {
   const row = get_reply_request(db, input_ref);
   if (!row) return true;
   reader ??= create_session_context_reader(db, row.session_id);
   if (row.revoked === 1 || !isDeepStrictEqual(row.memory_failure, get_input_memory_failure(db, input_ref, undefined, reader))) return false;
   const current = row.market_watch
     ? is_watch_request_current(db, row.session_id, reader, input_ref, row.model_call_ref)
-    : are_session_contexts_current(db, row.session_id, reader, input_ref, get_model_contexts(row.request_json));
+    : current_quotes?.has(input_ref) || are_session_contexts_current(db, row.session_id, reader, input_ref,
+      get_model_contexts(row.request_json), undefined, undefined, current_quotes);
   return current
     && (row.attribution === null || isDeepStrictEqual(row.attribution, get_input_attribution_summary(db, row.session_id, input_ref)))
     && (row.closed_clarifications === null || row.closed_clarifications === count_input_clarification_closures(db, row.session_id, input_ref));
@@ -738,6 +740,13 @@ export function get_legacy_memory_clarification_reply(db: DatabaseSync, message_
 
 export function is_session_reply_current(db: DatabaseSync, input_ref: string) {
   return is_readable_session_reply_current(db, input_ref);
+}
+
+export function create_session_reply_reader(db: DatabaseSync, session_ref: string) {
+  const current_quotes = new Set<string>();
+  let reader: SessionContextReader | undefined;
+  return (input_ref: string) => is_readable_session_reply_current(db, input_ref,
+    reader ??= create_session_context_reader(db, session_ref), current_quotes);
 }
 
 export function get_session_basis(db: DatabaseSync, session: string, active: string,

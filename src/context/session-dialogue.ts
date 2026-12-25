@@ -4,6 +4,7 @@ import { session_listing, session_messages_request, type SessionListing, type Se
 import { max_api_response_bytes } from "../contracts/session-history.js";
 import { client_result_columns, client_result_input, client_result_joins, project_client_result } from "../runtime/client-scopes.js";
 import { define_operation } from "../store/db-operation.js";
+import { create_session_reply_reader } from "./conversation.js";
 
 const operator_input = `e.kind='user_message' AND e.source='http' AND e.principal_json=:principal
   AND json_type(e.payload_json,'$.text')='text'`;
@@ -37,10 +38,12 @@ export const session_dialogue_operations = {
       .all({ principal, scope_ref: z.string().parse(session.scope_ref), last_seq, count: limit + 1 });
     const page: SessionMessagesPage = { ...session_listing.parse({ session_ref, name: session.name }), messages: [], next_before: null };
     let bytes = Buffer.byteLength(JSON.stringify({ schema_version: 1, ...page }));
+    const is_reply_current = create_session_reply_reader(db, session_ref);
     for (const [index, row] of rows.entries()) {
       if (index === limit) break;
       const { input_text, ...input } = message_row.parse(row);
-      const result = row.result_eligible === 1 ? project_client_result(db, row, { ...args, event_ref: input.event_ref }) : null;
+      const result = row.result_eligible === 1
+        ? project_client_result(db, row, { ...args, event_ref: input.event_ref }, is_reply_current) : null;
       const message: SessionMessage = { session_ref, ...input, ...restore_user_message(input_text),
         result: result ?? { state: row.run_id === null && row.semantic_status === "pending" ? "received" : "unavailable" } };
       const next_before = index + 1 < rows.length ? input.seq : null;
