@@ -1,0 +1,227 @@
+use crate::{
+    annotation::{Annotation, Direction, HOUR},
+    desktop::Desktop,
+    input,
+};
+use gpui::*;
+use std::{
+    cell::{Cell, RefCell},
+    future::{Future, poll_fn},
+    path::Path,
+    pin::pin,
+    rc::Rc,
+    task::{Poll, Waker},
+    time::{Duration, Instant},
+};
+
+pub(super) const MARK: Annotation = Annotation {
+    direction: Direction::Long,
+    start_ms: 1_735_689_600_000 - 22 * HOUR,
+    end_ms: 1_735_689_600_000 - 14 * HOUR,
+    entry: 96_680,
+    take_profit: 97_050,
+    stop_loss: 96_495,
+};
+
+#[derive(Clone, Copy, Debug)]
+struct PlotFrame {
+    painted_at: Instant,
+    bounds: Bounds<Pixels>,
+    mark: Option<Annotation>,
+}
+
+thread_local! {
+    static PLOT: Cell<Option<PlotFrame>> = const { Cell::new(None) };
+    static FRAME_WAKER: RefCell<Option<Waker>> = const { RefCell::new(None) };
+    static CHAT_ANCHOR: Cell<Option<(usize, Pixels)>> = const { Cell::new(None) };
+}
+
+pub(super) trait ReplayScroll {
+    fn replay_anchor(&self) -> (usize, Pixels);
+}
+
+impl ReplayScroll for ScrollHandle {
+    fn replay_anchor(&self) -> (usize, Pixels) {
+        let (item, offset) = self.logical_scroll_top();
+        (item, -offset)
+    }
+}
+
+impl ReplayScroll for ListState {
+    fn replay_anchor(&self) -> (usize, Pixels) {
+        let offset = self.logical_scroll_top();
+        (offset.item_ix, offset.offset_in_item)
+    }
+}
+
+pub(super) fn assert_chat_anchor(scroll: &impl ReplayScroll, expected: &str) {
+    let anchor = scroll.replay_anchor();
+    match expected {
+        "save" => {
+            assert!(anchor.0 > 0, "the replay must scroll off the first row");
+            CHAT_ANCHOR.set(Some(anchor));
+        }
+        "same" => {
+            let saved = CHAT_ANCHOR.get().unwrap();
+            assert_eq!(anchor.0, saved.0, "top conversation row");
+            assert!(
+                (anchor.1 - saved.1).abs() <= px(1.),
+                "scroll offset {anchor:?}, expected {saved:?}"
+            );
+        }
+        _ => panic!("expected save or same"),
+    }
+}
+
+fn wake_frame_waiter() {
+    if let Some(waker) = FRAME_WAKER.take() {
+        waker.wake();
+    }
+}
+
+pub(super) fn plot_probe(
+    measured: Bounds<Pixels>,
+    mark: Option<Annotation>,
+    located: bool,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, _, _| {
+            if located && bounds == measured {
+                PLOT.set(Some(PlotFrame {
+                    painted_at: Instant::now(),
+                    bounds,
+                    mark,
+                }));
+                wake_frame_waiter();
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+async fn wait_for<T>(cx: &AsyncApp, stage: &str, mut read: impl FnMut() -> Option<T>) -> T {
+    let mut timeout = pin!(cx.background_executor().timer(Duration::from_secs(5)));
+    poll_fn(|task| {
+        if let Some(value) = read() {
+            return Poll::Ready(value);
+        }
+        assert!(
+            timeout.as_mut().poll(task).is_pending(),
+            "{stage}: replay timed out, last drawn plot: {:?}",
+            PLOT.get()
+        );
+        FRAME_WAKER.replace(Some(task.waker().clone()));
+        Poll::Pending
+    })
+    .await
+}
+
+pub(super) async fn wait_for_frame(handle: AnyWindowHandle, cx: &mut AsyncApp) {
+    let arrived = Rc::new(Cell::new(false));
+    let callback = arrived.clone();
+    handle
+        .update(cx, |_, window, _| {
+            window.on_next_frame(move |_, _| {
+                callback.set(true);
+                wake_frame_waiter();
+            });
+        })
+        .unwrap();
+    wait_for(cx, "next window frame", || arrived.get().then_some(())).await;
+}
+
+async fn wait_for_plot(
+    cx: &AsyncApp,
+    since: Instant,
+    mark: Option<Annotation>,
+    split: bool,
+) -> PlotFrame {
+    let stage = if mark.is_some() {
+        "open snapshot"
+    } else {
+        "restore current chart"
+    };
+    wait_for(cx, stage, || {
+        PLOT.get().filter(|frame| {
+            frame.painted_at >= since
+                && frame.mark == mark
+                && (frame.bounds.left() > px(600.)) == split
+        })
+    })
+    .await
+}
+
+fn click(handle: AnyWindowHandle, cx: &mut AsyncApp, x: f32, y: f32) -> Instant {
+    handle
+        .update(cx, |_, window, cx| {
+            input(&format!("click,{x},{y}"), window, cx).unwrap()
+        })
+        .unwrap()
+}
+
+pub(super) async fn benchmark(
+    handle: WindowHandle<Desktop>,
+    cx: &mut AsyncApp,
+    mode: &str,
+    output: &Path,
+) {
+    let split = match mode {
+        "split" => true,
+        "baseline" => false,
+        _ => panic!("bench expects split or baseline"),
+    };
+    let window: AnyWindowHandle = handle.into();
+    handle
+        .update(cx, |app, window, cx| {
+            assert_eq!(window.viewport_size(), size(px(1184.), px(784.)));
+            app.seed_snapshot_for_replay(cx);
+        })
+        .unwrap();
+    wait_for_frame(window, cx).await;
+    wait_for_frame(window, cx).await;
+    window
+        .update(cx, |_, window, _| {
+            crate::capture(window, &output.join("ready.png"))
+        })
+        .unwrap();
+
+    let mut samples = Vec::with_capacity(30);
+    for repetition in 0..35 {
+        let (attachment_x, attachment_y) = if split { (360., 146.) } else { (382., 156.) };
+        let start = click(window, cx, attachment_x, attachment_y);
+        let frame = wait_for_plot(cx, start, Some(MARK), split).await;
+        if repetition >= 5 {
+            samples.push((frame.painted_at - start).as_secs_f64() * 1000.);
+        }
+
+        let (restore_x, restore_y) = if split { (836., 110.) } else { (1087., 94.) };
+        let restore = click(window, cx, restore_x, restore_y);
+        wait_for_plot(cx, restore, None, split).await;
+        if !split {
+            click(window, cx, 1050., 32.);
+            wait_for_frame(window, cx).await;
+            wait_for_frame(window, cx).await;
+        }
+    }
+    let mut sorted = samples.clone();
+    sorted.sort_by(f64::total_cmp);
+    let p95 = sorted[(sorted.len() * 95).div_ceil(100) - 1];
+    let csv: String = samples
+        .iter()
+        .enumerate()
+        .map(|(i, ms)| format!("{},{ms:.3}\n", i + 1))
+        .collect();
+    std::fs::write(
+        output.join("click-to-paint.csv"),
+        format!("click,milliseconds\n{csv}"),
+    )
+    .unwrap();
+    println!(
+        "{mode} 1184x784, 5 warmups, 30 successful clicks, p95 {p95:.3} ms, range {:.3}–{:.3} ms",
+        sorted[0], sorted[29]
+    );
+}

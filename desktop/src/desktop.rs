@@ -6,12 +6,12 @@ use std::time::Duration;
 use uuid::Uuid;
 
 mod layout;
+mod workspace;
 
-#[derive(PartialEq, Eq, Copy, Clone)]
-enum Tab {
-    Chat,
-    Chart,
-}
+use workspace::{Layout, Pane, Workspace};
+
+const ROWS_PER_MESSAGE: usize = 3;
+const ATTACHMENT_ROW: usize = 1;
 
 struct Message {
     text: String,
@@ -30,9 +30,9 @@ struct Session {
     remote: Option<(Client, Uuid)>,
     field: Entity<TextInput>,
     chart: Option<Entity<Chart>>,
-    tab: Tab,
     messages: Vec<Message>,
-    scroll: ScrollHandle,
+    scroll: ListState,
+    resume_composer_focus: bool,
     ready: bool,
     loading: bool,
     market_error: Option<String>,
@@ -45,6 +45,7 @@ pub struct Desktop {
     sessions: Vec<Session>,
     current: usize,
     focus: FocusHandle,
+    workspace: Workspace,
 }
 
 fn build_request(text: &str, marks: &[Annotation], as_of_ms: i64) -> Result<String, String> {
@@ -71,6 +72,7 @@ impl Desktop {
             sessions: vec![],
             current: 0,
             focus: cx.focus_handle(),
+            workspace: Workspace::default(),
         };
         let mut config_error = None;
         match Client::from_env() {
@@ -119,9 +121,9 @@ impl Desktop {
             remote,
             field,
             chart,
-            tab: Tab::Chart,
             messages: vec![],
-            scroll: ScrollHandle::new(),
+            scroll: ListState::new(0, ListAlignment::Top, px(240.)),
+            resume_composer_focus: false,
             ready: local,
             loading: false,
             market_error: None,
@@ -173,14 +175,102 @@ impl Desktop {
         })
         .detach();
     }
-    fn select(&mut self, index: usize, tab: Tab, cx: &mut Context<Self>) {
+    fn cancel_chart_interaction(&self, cx: &mut Context<Self>) {
         if let Some(chart) = &self.sessions[self.current].chart {
-            chart.update(cx, |c, _| c.cancel());
+            chart.update(cx, |c, cx| {
+                c.cancel();
+                cx.notify();
+            });
         }
+    }
+
+    fn select_session(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index == self.current {
+            return;
+        }
+        self.cancel_chart_interaction(cx);
+        let previous = &mut self.sessions[self.current];
+        previous.resume_composer_focus = previous.field.read(cx).focus().is_focused(window);
         self.current = index;
-        self.sessions[index].tab = tab;
+        let session = &self.sessions[index];
+        let focus = if session.resume_composer_focus {
+            session.field.read(cx).focus()
+        } else {
+            &self.focus
+        };
+        window.focus(&focus.clone(), cx);
         cx.notify();
     }
+
+    fn select_pane(&mut self, pane: Pane, cx: &mut Context<Self>) {
+        self.cancel_chart_interaction(cx);
+        self.workspace.select_pane(pane);
+        cx.notify();
+    }
+
+    fn toggle_chart(&mut self, cx: &mut Context<Self>) {
+        self.cancel_chart_interaction(cx);
+        self.workspace.toggle_chart();
+        cx.notify();
+    }
+
+    fn open_snapshot(
+        &mut self,
+        row: usize,
+        attachment: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = &self.sessions[self.current];
+        let Some(chart) = &session.chart else {
+            return;
+        };
+        let mark = session.messages[row].marks[attachment];
+        chart.update(cx, |chart, cx| {
+            chart.locate(mark);
+            cx.notify();
+        });
+        let width = window.viewport_size().width;
+        let opens_split =
+            Workspace::is_wide(width) && self.workspace.layout(width) == Layout::Single(Pane::Chat);
+        self.workspace.show_history(width);
+        if opens_split {
+            let index = self.current;
+            let item = row * ROWS_PER_MESSAGE + ATTACHMENT_ROW;
+            let y = session
+                .scroll
+                .bounds_for_item(item)
+                .map(|bounds| bounds.top());
+            window.on_next_frame({
+                let desktop = cx.entity().downgrade();
+                move |window, _| {
+                    window.on_next_frame(move |window, cx| {
+                        let _ = desktop.update(cx, |app, cx| {
+                            if app.current == index
+                                && matches!(
+                                    app.workspace.layout(window.viewport_size().width),
+                                    Layout::Split { .. }
+                                )
+                            {
+                                let scroll = &app.sessions[index].scroll;
+                                if let (Some(y), Some(bounds)) = (y, scroll.bounds_for_item(item)) {
+                                    scroll.scroll_by(bounds.top() - y);
+                                } else {
+                                    scroll.scroll_to(ListOffset {
+                                        item_ix: item,
+                                        offset_in_item: px(0.),
+                                    });
+                                }
+                                cx.notify();
+                            }
+                        });
+                    })
+                }
+            });
+        }
+        cx.notify();
+    }
+
     fn send(&mut self, cx: &mut Context<Self>) {
         let index = self.current;
         let s = &mut self.sessions[index];
@@ -219,6 +309,7 @@ impl Desktop {
                 },
                 cx,
             );
+            self.workspace.select_pane(Pane::Chat);
             cx.notify();
             return;
         };
@@ -256,6 +347,9 @@ impl Desktop {
                     },
                     cx,
                 );
+                if app.current == index {
+                    app.workspace.select_pane(Pane::Chat);
+                }
                 app.poll_reply(index, row, request, cx);
             });
         })
@@ -287,7 +381,6 @@ impl Desktop {
             let _ = this.update(cx, |app, cx| {
                 let s = &mut app.sessions[index];
                 s.messages[row].status = status;
-                s.scroll.scroll_to_bottom();
                 cx.notify();
             });
         })
@@ -299,19 +392,23 @@ impl Session {
     fn record_message(&mut self, message: Message, cx: &mut Context<Desktop>) {
         self.error = None;
         if let Some(chart) = &self.chart {
-            chart.update(cx, |c, _| {
+            chart.update(cx, |c, cx| {
                 if c.drawings.snapshot() == message.marks {
                     c.drawings.attached.clear();
                 }
                 c.cancel();
+                cx.notify();
             });
         }
         self.field.update(cx, |f, cx| f.set_text("", cx));
+        let index = self.messages.len() * ROWS_PER_MESSAGE;
         self.messages.push(message);
-        self.tab = Tab::Chat;
-        self.scroll.scroll_to_bottom();
+        self.scroll.splice(index..index, ROWS_PER_MESSAGE);
+        self.scroll.scroll_to_end();
     }
 }
+
+window_replay_fixture!(Desktop, Message, Status);
 
 #[cfg(test)]
 mod tests {

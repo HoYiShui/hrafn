@@ -468,6 +468,65 @@ mod tests {
     }
 
     #[test]
+    fn history_uses_sent_prices_and_restores_manual_domains_after_a_resize() {
+        let mut chart = chart_for_tests();
+        chart.tool = Some(Direction::Long);
+        chart.begin((250., 230.));
+        chart.finish((530., 110.));
+        let sent = chart.drawings.snapshot()[0];
+        let axes = chart.axes();
+        let x = axes.time.at((sent.start_ms + sent.end_ms) as f64 / 2.);
+        let y = axes.price.at(sent.entry as f64);
+        chart.begin((x, y));
+        chart.finish((x, y + 18.));
+        chart.zoom((320., 180.), 0.6);
+        chart.apply_settings(super::Settings {
+            auto_scale: false,
+            ..chart.settings
+        });
+        let live = chart.axes();
+        let edited = chart.drawings.snapshot()[0];
+        assert_ne!(edited.entry, sent.entry);
+
+        chart.locate(sent);
+        chart.bounds.size = size(px(384.), px(320.));
+        assert_eq!(chart.history, Some(sent));
+        let historical = chart.axes();
+        assert!(historical.contains((
+            historical.time.at(sent.start_ms as f64),
+            historical.price.at(sent.take_profit as f64)
+        )));
+        chart.zoom((140., 170.), 0.7);
+        chart.locate(sent);
+        chart.restore();
+        assert_eq!(chart.axes().time.domain, live.time.domain);
+        assert_eq!(chart.axes().price.domain, live.price.domain);
+        assert!(!chart.settings.auto_scale);
+        assert_eq!(chart.drawings.snapshot(), vec![edited]);
+    }
+
+    #[test]
+    fn one_draw_gesture_attaches_one_mark_even_if_release_repeats() {
+        let mut chart = chart_for_tests();
+        chart.tool = Some(Direction::Long);
+        chart.begin((240., 220.));
+        chart.update_drag((500., 130.));
+        chart.finish((500., 130.));
+        chart.finish((500., 130.));
+        let first = chart.drawings.snapshot()[0];
+        assert_eq!(chart.drawings.marks.as_slice(), &[first]);
+        assert_eq!(chart.drawings.snapshot(), vec![first]);
+
+        chart.tool = Some(Direction::Short);
+        chart.begin((570., 210.));
+        chart.finish((700., 300.));
+        let marks = chart.drawings.snapshot();
+        assert_eq!(marks.len(), 2);
+        assert_eq!(marks[0], first);
+        assert_eq!(marks[1].direction, Direction::Short);
+    }
+
+    #[test]
     fn wide_draw_and_invalid_drag_keep_the_last_valid_price() {
         let mut c = Chart::example();
         c.bounds = Bounds::new(point(px(0.), px(0.)), size(px(860.), px(440.)));

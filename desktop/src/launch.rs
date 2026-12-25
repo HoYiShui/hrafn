@@ -7,6 +7,7 @@ use gpui::*;
 use std::borrow::Cow;
 
 pub fn run(ready: impl FnOnce(WindowHandle<desktop::Desktop>, &mut App) + 'static) {
+    let background = std::env::var("HRAFN_DESKTOP_BACKGROUND").as_deref() == Ok("1");
     gpui_platform::application()
         .with_assets(Assets)
         .run(move |cx| {
@@ -28,6 +29,8 @@ pub fn run(ready: impl FnOnce(WindowHandle<desktop::Desktop>, &mut App) + 'stati
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         window_min_size: Some(size(px(912.), px(624.))),
+                        focus: !background,
+                        show: true,
                         titlebar: Some(TitlebarOptions {
                             title: Some("Hrafn".into()),
                             appears_transparent: true,
@@ -38,7 +41,9 @@ pub fn run(ready: impl FnOnce(WindowHandle<desktop::Desktop>, &mut App) + 'stati
                     |window, cx| cx.new(|cx| desktop::Desktop::new(window, cx)),
                 )
                 .expect("Hrafn window");
-            cx.activate(true);
+            if !background {
+                cx.activate(true);
+            }
             ready(handle, cx);
         });
 }

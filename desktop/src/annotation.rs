@@ -12,8 +12,8 @@ pub enum Direction {
 impl Direction {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Long => "Long",
-            Self::Short => "Short",
+            Self::Long => "多头",
+            Self::Short => "空头",
         }
     }
     pub fn sign(self) -> i64 {

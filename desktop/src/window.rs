@@ -1,14 +1,135 @@
+macro_rules! window_plot_probe {
+    ($plot:expr, $bounds:expr, $mark:expr, $located:expr) => {
+        $plot.child(crate::window_replay::plot_probe($bounds, $mark, $located))
+    };
+}
+
+macro_rules! window_replay_fixture {
+    ($desktop:ident, $message:ident, $status:ident) => {
+        impl $desktop {
+            pub(crate) fn seed_snapshot_for_replay(&mut self, cx: &mut Context<Self>) {
+                let session = &mut self.sessions[0];
+                assert!(
+                    session.messages.is_empty(),
+                    "start the fixture with an empty conversation"
+                );
+                session.record_message(
+                    $message {
+                        text: "回顾当时的入场计划。".into(),
+                        marks: vec![crate::window_replay::MARK],
+                        status: $status::Local,
+                    },
+                    cx,
+                );
+                cx.notify();
+            }
+
+            pub(crate) fn seed_history_for_replay(&mut self, cx: &mut Context<Self>) {
+                let session = &mut self.sessions[0];
+                assert!(session.messages.is_empty());
+                for i in 1..=20 {
+                    let text = if i == 12 {
+                        format!(
+                            "第 {i} 条复盘。\n{}\n{}",
+                            "价格回到区间以后，继续核对入场依据。".repeat(12),
+                            "LongUnbrokenText".repeat(24)
+                        )
+                    } else {
+                        format!("第 {i} 条复盘。记录区间与风险。")
+                    };
+                    let marks = if [8, 13, 17].contains(&i) {
+                        vec![crate::window_replay::MARK]
+                    } else {
+                        vec![]
+                    };
+                    session.record_message(
+                        $message {
+                            text,
+                            marks,
+                            status: $status::Local,
+                        },
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
+
+            pub(crate) fn assert_replay_state(&self, command: &str, window: &Window, cx: &App) {
+                let (kind, arguments) = command.split_once(',').unwrap();
+                let (session, arguments) = arguments.split_once(',').unwrap();
+                let session: usize = session.parse().unwrap();
+                assert_eq!(self.current, session, "active session for {command}");
+                let session = &self.sessions[session];
+                let chart = session.chart.as_ref().unwrap().read(cx);
+                match kind {
+                    "counts" => {
+                        let expected: Vec<usize> =
+                            arguments.split(',').map(|n| n.parse().unwrap()).collect();
+                        let actual = [
+                            chart.drawings.marks.len(),
+                            chart.drawings.attached.len(),
+                            session.messages.len(),
+                            session.messages.last().map_or(0, |m| m.marks.len()),
+                        ];
+                        assert_eq!(
+                            actual.as_slice(),
+                            expected,
+                            "drawings, attachments, messages, last sent attachments"
+                        );
+                    }
+                    "draft" => {
+                        let (marked, text) = arguments.split_once(',').unwrap();
+                        let field = session.field.read(cx);
+                        assert_eq!(
+                            field.edits().1,
+                            marked == "marked",
+                            "composition for {command}"
+                        );
+                        assert_eq!(field.text(), text);
+                        assert!(
+                            field.focus().is_focused(window),
+                            "composer lost focus for {command}"
+                        );
+                    }
+                    "snapshot" => {
+                        let expected = match arguments {
+                            "current" => None,
+                            "last" => Some(session.messages.last().unwrap().marks[0]),
+                            "fixture" => Some(crate::window_replay::MARK),
+                            _ => panic!("expected current, last, or fixture"),
+                        };
+                        assert_eq!(chart.history, expected, "displayed snapshot for {command}");
+                        if arguments == "last" {
+                            assert_ne!(
+                                chart.drawings.marks[0],
+                                expected.unwrap(),
+                                "live annotation must be edited before opening history"
+                            );
+                        }
+                    }
+                    "scroll" => {
+                        crate::window_replay::assert_chat_anchor(&session.scroll, arguments)
+                    }
+                    _ => panic!("unknown assertion {kind}"),
+                }
+                println!("PASS {command}");
+            }
+        }
+    };
+}
+
 mod annotation;
 mod api;
 mod chart;
 mod desktop;
 mod launch;
+mod window_replay;
 
 use core_graphics::{geometry::CGRect, window};
 use gpui::*;
 use objc2::{msg_send, runtime::AnyObject};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
 fn capture(win: &Window, path: &Path) {
     let RawWindowHandle::AppKit(view) = HasWindowHandle::window_handle(win).unwrap().as_raw()
@@ -46,13 +167,15 @@ fn capture(win: &Window, path: &Path) {
     .unwrap();
 }
 
-fn input(cmd: &str, window: &mut Window, cx: &mut App) {
+fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Instant> {
     let mut args = cmd.split(',');
     let action = args.next().unwrap();
     if action == "key" {
         assert!(window.dispatch_keystroke(
             match args.next().unwrap() {
                 "enter" => Keystroke::parse("enter").unwrap(),
+                "shift-enter" => Keystroke::parse("shift-enter").unwrap(),
+                "tab" => Keystroke::parse("tab").unwrap(),
                 text => Keystroke {
                     key: "a".into(),
                     key_char: Some(text.into()),
@@ -61,14 +184,14 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) {
             },
             cx
         ));
-        return;
+        return None;
     }
     let mut value = || args.next().unwrap().parse::<f32>().unwrap();
     let position = point(px(value()), px(value()));
     let button = MouseButton::Left;
     if action == "resize" {
         window.resize(size(position.x, position.y));
-        return;
+        return None;
     }
     if matches!(action, "scroll" | "hscroll" | "wheel") {
         let delta = value();
@@ -85,7 +208,7 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) {
             }),
             cx,
         );
-        return;
+        return None;
     }
     if action == "pinch" {
         window.dispatch_event(
@@ -96,7 +219,7 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) {
             }),
             cx,
         );
-        return;
+        return None;
     }
     window.dispatch_event(
         PlatformInput::MouseMove(MouseMoveEvent {
@@ -119,16 +242,17 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) {
         );
     }
     if matches!(action, "up" | "click" | "double") {
-        window.dispatch_event(
-            PlatformInput::MouseUp(MouseUpEvent {
-                button,
-                position,
-                click_count,
-                ..Default::default()
-            }),
-            cx,
-        );
+        let event = PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position,
+            click_count,
+            ..Default::default()
+        });
+        let dispatched_at = std::time::Instant::now();
+        window.dispatch_event(event, cx);
+        return Some(dispatched_at);
     }
+    None
 }
 
 fn main() {
@@ -139,12 +263,30 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let output = std::path::PathBuf::from(args.next().expect("new screenshot directory"));
     std::fs::create_dir(&output).unwrap();
-    launch::run(move |h, cx| {
-        let handle: AnyWindowHandle = h.into();
+    launch::run(move |desktop, cx| {
+        let handle: AnyWindowHandle = desktop.into();
         cx.spawn(async move |cx| {
-            cx.background_executor().timer(Duration::from_millis(850)).await;
             for command in args {
-                cx.background_executor().timer(Duration::from_millis(160)).await;
+                if let Some(mode) = command.strip_prefix("bench,") {
+                    window_replay::benchmark(desktop, cx, mode, &output).await;
+                    continue;
+                }
+                window_replay::wait_for_frame(handle, cx).await;
+                window_replay::wait_for_frame(handle, cx).await;
+                if let Some(assertion) = command.strip_prefix("assert,") {
+                    desktop.update(cx, |app, window, cx| app.assert_replay_state(assertion, window, cx)).unwrap();
+                    continue;
+                }
+                if matches!(command.as_str(), "seed" | "seed-history") {
+                    desktop.update(cx, |app, _, cx| {
+                        if command == "seed" {
+                            app.seed_snapshot_for_replay(cx);
+                        } else {
+                            app.seed_history_for_replay(cx);
+                        }
+                    }).unwrap();
+                    continue;
+                }
                 if let Some((action,text))=command.split_once(',').filter(|(a,_)|matches!(*a,"mark"|"commit")) {
                     use objc2_foundation::{NSRange,NSString,NSNotFound};
                     let view=handle.update(cx,|_,w,_| {

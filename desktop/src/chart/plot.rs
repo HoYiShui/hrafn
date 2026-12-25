@@ -88,6 +88,7 @@ struct Reading {
 
 fn quote(b: Candle, right: f32) -> Div {
     let change = b.close - b.open;
+    let compact = right < 420.;
     let mut info = div()
         .absolute()
         .left_0()
@@ -95,8 +96,8 @@ fn quote(b: Candle, right: f32) -> Div {
         .h(px(24.))
         .flex()
         .items_center()
-        .gap(px(12.))
-        .text_size(px(14.))
+        .gap(px(if compact { 4. } else { 12. }))
+        .text_size(px(if compact { 12. } else { 14. }))
         .whitespace_nowrap();
     if right > 624. {
         info = info.child(
@@ -341,7 +342,20 @@ impl Chart {
             }
         }
         layer = layer.child(content);
-        root.child(layer)
+        window_plot_probe!(
+            root.child(layer),
+            self.bounds,
+            self.history,
+            self.history.is_none_or(|mark| {
+                a.contains((
+                    a.time.at(mark.start_ms as f64),
+                    a.price.at(mark.stop_loss as f64),
+                )) && a.contains((
+                    a.time.at(mark.end_ms as f64),
+                    a.price.at(mark.take_profit as f64),
+                ))
+            })
+        )
     }
 }
 
