@@ -1,7 +1,4 @@
-use super::{
-    workspace::{DIVIDER, SIDEBAR},
-    *,
-};
+use super::{workspace::DIVIDER, *};
 use crate::annotation::Direction;
 use ely_chat::SendButton;
 use ely_core::{
@@ -12,47 +9,96 @@ use ely_core::{
 };
 use gpui::prelude::FluentBuilder;
 
-pub(super) const INK: u32 = 0x181818;
-pub(super) const MUTED: u32 = 0x6a6a6a;
-const ACCENT: u32 = 0x177fa9;
-pub(super) const LIGHT: u32 = 0xf5f5f5;
+pub(super) const INK: u32 = 0x202432;
+pub(super) const MUTED: u32 = 0x656e80;
+pub(super) const ACCENT: u32 = 0x4659c7;
+pub(super) const LIGHT: u32 = 0xf3f5f9;
 pub(super) const WHITE: u32 = 0xffffff;
+pub(super) const LINE: u32 = 0xe4e7ef;
+pub(super) const POSITIVE: u32 = 0x087964;
+pub(super) const NEGATIVE: u32 = 0xbd414b;
+const ACTIVE: u32 = 0xeff1ff;
 
 pub(super) fn row() -> Div {
     div().flex().items_center()
 }
+
+pub(super) fn glyph(data: &'static [u8], size: f32, color: u32) -> Svg {
+    svg()
+        .data(data)
+        .flex_shrink_0()
+        .size(px(size))
+        .text_color(rgb(color))
+}
+
+pub(super) fn raven(size: f32) -> Svg {
+    glyph(include_bytes!("../../assets/raven.svg"), size, INK)
+}
+
 fn icon(data: &'static [u8]) -> Div {
     row()
         .justify_center()
-        .size(px(24.))
-        .child(svg().data(data).size(px(18.)).text_color(rgb(MUTED)))
+        .size(px(20.))
+        .child(glyph(data, 16., MUTED))
 }
-pub(super) fn button(id: impl Into<ElementId>, chosen: bool) -> Stateful<Div> {
+
+fn base_button(id: impl Into<ElementId>) -> Stateful<Div> {
     row()
         .id(id)
         .cursor_pointer()
         .justify_center()
         .flex_shrink_0()
         .h(px(32.))
-        .px(px(8.))
-        .gap(px(4.))
+        .px(px(9.))
+        .gap(px(5.))
         .rounded(px(8.))
-        .text_size(px(14.))
+        .text_size(px(13.))
+        .line_height(px(18.))
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
-        .text_color(rgb(if chosen { INK } else { MUTED }))
-        .bg(rgb(if chosen { 0xeaeaea } else { WHITE }))
-        .hover(|s| s.bg(rgb(0xececec)).text_color(rgb(INK)))
 }
-fn summary(m: Annotation) -> String {
-    format!(
-        "{}  {}    TP {}    SL {}",
-        m.direction.label(),
-        m.entry,
-        m.take_profit,
-        m.stop_loss
+
+pub(super) fn button(id: impl Into<ElementId>, chosen: bool) -> Stateful<Div> {
+    base_button(id)
+        .text_color(rgb(if chosen { ACCENT } else { MUTED }))
+        .when(chosen, |b| b.bg(rgb(ACTIVE)))
+        .hover(move |s| {
+            s.bg(rgb(if chosen { 0xe4e8ff } else { 0xebeef4 }))
+                .text_color(rgb(if chosen { ACCENT } else { INK }))
+        })
+        .active(|s| s.bg(rgb(0xdfe4ef)))
+}
+
+fn levels(mark: Annotation) -> Div {
+    row().gap_x(px(10.)).flex_wrap().min_w_0().children(
+        [
+            (mark.direction.label(), mark.entry, INK),
+            ("TP", mark.take_profit, POSITIVE),
+            ("SL", mark.stop_loss, NEGATIVE),
+        ]
+        .map(|(label, price, tone)| {
+            row()
+                .gap(px(4.))
+                .whitespace_nowrap()
+                .line_height(px(18.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(tone))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(INK))
+                        .child(price.to_string()),
+                )
+        }),
     )
 }
+
 fn cutoff_label(as_of_ms: i64) -> String {
     jiff::Timestamp::from_millisecond(as_of_ms).map_or_else(
         |_| format!("行情截止 {as_of_ms} ms"),
@@ -65,14 +111,6 @@ fn restore_button(cx: &Context<Desktop>) -> Stateful<Div> {
         .child("返回当前图表")
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .on_click(cx.listener(|app, _, _, cx| app.restore_chart(cx)))
-}
-
-fn title(text: String) -> Div {
-    div()
-        .text_size(px(18.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .truncate()
-        .child(text)
 }
 
 fn chart_settings(chart: &Entity<Chart>, cx: &App) -> Popover {
@@ -172,125 +210,6 @@ fn chart_settings(chart: &Entity<Chart>, cx: &App) -> Popover {
 }
 
 impl Desktop {
-    fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let mut list = div()
-            .id("sessions")
-            .overflow_y_scroll()
-            .flex_1()
-            .px(px(12.));
-        let sessions = self.sessions.iter().enumerate();
-        let online = sessions.clone().filter(|(_, s)| s.remote.is_some());
-        let offline = sessions.filter(|(_, s)| s.remote.is_none());
-        if self.discovery.is_some() {
-            if self.discovery_loading {
-                list = list.child(div().mx(px(12.)).my(px(12.)).child("正在读取会话"));
-            } else if let Some(error) = &self.discovery_error {
-                list = list.child(div().mx(px(12.)).child(error.clone())).child(
-                    button("retry-discovery", false)
-                        .child("重新读取会话")
-                        .on_click(
-                            cx.listener(|app, _, window, cx| app.discover_sessions(window, cx)),
-                        ),
-                );
-            } else {
-                let label = if online.clone().next().is_none() { "暂无在线会话 · 刷新" } else { "刷新会话" };
-                list = list.child(
-                    button("refresh-discovery", false)
-                        .child(label)
-                        .on_click(
-                            cx.listener(|app, _, window, cx| app.discover_sessions(window, cx)),
-                        ),
-                );
-            }
-        }
-        let mut group = None;
-        for (i, s) in online.chain(offline) {
-            let is_online = s.remote.is_some();
-            if group != Some(is_online) {
-                group = Some(is_online);
-                list = list.child(div().mx(px(12.)).my(px(12.)).text_color(rgb(MUTED)).child(
-                    if is_online {
-                        "会话"
-                    } else {
-                        "离线示例"
-                    },
-                ));
-            }
-            list = list.child(
-                row()
-                    .id(("session", i))
-                    .h(px(44.))
-                    .gap(px(8.))
-                    .mb(px(4.))
-                    .px(px(12.))
-                    .cursor_pointer()
-                    .rounded(px(12.))
-                    .when(self.current == i, |r| {
-                        r.bg(rgb(0xe8e8e8)).font_weight(FontWeight::MEDIUM)
-                    })
-                    .hover(|s| s.bg(rgb(0xececec)))
-                    .child(icon(include_bytes!("../../assets/chat.svg")))
-                    .child(div().flex_1().truncate().child(s.name.clone()))
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .on_click(
-                        cx.listener(move |app, _, window, cx| app.select_session(i, window, cx)),
-                    ),
-            );
-        }
-        div()
-            .w(SIDEBAR)
-            .flex_shrink_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(LIGHT))
-            .child(
-                row()
-                    .h(px(64.))
-                    .pl(px(104.))
-                    .window_control_area(WindowControlArea::Drag)
-                    .child(title("Hrafn".into())),
-            )
-            .child(list)
-    }
-    fn header(&self, width: Pixels, layout: Layout, cx: &Context<Self>) -> Div {
-        let mut controls = row().gap(px(4.));
-        if Workspace::is_wide(width) {
-            let open = matches!(layout, Layout::Split { .. });
-            let label = if open { "收起图表" } else { "展开图表" };
-            controls = controls.child(
-                button("toggle-chart", open)
-                    .role(Role::Button)
-                    .aria_label(label)
-                    .child(icon(include_bytes!("../../assets/chart.svg")))
-                    .child(label)
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .on_click(cx.listener(|app, _, _, cx| app.toggle_chart(cx))),
-            );
-        } else {
-            for (label, pane) in [("对话", Pane::Chat), ("图表", Pane::Chart)] {
-                controls = controls.child(
-                    button(label, layout == Layout::Single(pane))
-                        .px(px(16.))
-                        .child(label)
-                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                        .on_click(cx.listener(move |app, _, _, cx| app.select_pane(pane, cx))),
-                );
-            }
-        }
-        row()
-            .flex_shrink_0()
-            .h(px(64.))
-            .gap(px(8.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .window_control_area(WindowControlArea::Drag)
-                    .child(title(self.sessions[self.current].name.clone())),
-            )
-            .child(controls.child(self.watch_button(cx)))
-    }
     fn chart(&self, width: Pixels, cx: &Context<Self>) -> AnyElement {
         let s = &self.sessions[self.current];
         let Some(entity) = s.visible_chart() else {
@@ -306,7 +225,7 @@ impl Desktop {
                 panel = panel
                     .child("历史快照")
                     .child(cutoff_label(snapshot.as_of_ms))
-                    .child(summary(snapshot.mark))
+                    .child(levels(snapshot.mark))
                     .child(
                         snapshot
                             .error
@@ -334,20 +253,43 @@ impl Desktop {
         let c = entity.read(cx);
         let last = c.bars.last().unwrap();
         let close_ms = last.time.as_millisecond() + crate::annotation::HOUR;
-        let source = if s.remote.is_none() {
-            "模拟行情"
+        let (source, source_color) = if s.remote.is_none() {
+            ("模拟行情", MUTED)
         } else if close_ms < c.as_of_ms - c.as_of_ms % crate::annotation::HOUR {
-            "Hyperliquid 永续 · 已滞后"
+            ("Hyperliquid 永续 · 已滞后", 0x986011)
         } else if c.bars.len() < 100 {
-            "Hyperliquid 永续 · 有缺口"
+            ("Hyperliquid 永续 · 有缺口", 0x986011)
         } else {
-            "Hyperliquid 永续 · 快照"
+            ("Hyperliquid 永续 · 快照", MUTED)
         };
         let compact = width < px(680.);
         let market = row()
+            .h(px(26.))
             .gap(px(8.))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("BTC · 1h"))
-            .child(div().text_color(rgb(MUTED)).child(source));
+            .child(glyph(include_bytes!("../../assets/candles.svg"), 18., INK))
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::BOLD)
+                    .child("BTC"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(5.))
+                    .bg(rgb(LIGHT))
+                    .child("1h"),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(px(12.))
+                    .text_color(rgb(source_color))
+                    .child(source),
+            );
         let mut tools = row().gap(px(8.)).min_w_0();
         if let Some(snapshot) = &s.history_chart {
             tools = tools
@@ -375,9 +317,37 @@ impl Desktop {
                     let label = direction.label();
                     let e = entity.clone();
                     let active = c.tool == Some(direction);
+                    let (tone, tint, arrow) = match direction {
+                        Direction::Long => (
+                            POSITIVE,
+                            0xe9f7f3,
+                            include_bytes!("../../assets/trend-up.svg").as_slice(),
+                        ),
+                        Direction::Short => (
+                            NEGATIVE,
+                            0xffeef0,
+                            include_bytes!("../../assets/trend-down.svg").as_slice(),
+                        ),
+                    };
                     tools = tools.child(
-                        button(label, active)
-                            .when(active, |b| b.bg(rgb(0xe2f1f6)).text_color(rgb(ACCENT)))
+                        base_button(label)
+                            .role(Role::Button)
+                            .aria_label(label)
+                            .text_color(rgb(tone))
+                            .bg(rgb(tint))
+                            .border_1()
+                            .border_color(if active {
+                                rgb(tone).into()
+                            } else {
+                                transparent_black()
+                            })
+                            .hover(move |b| {
+                                b.bg(rgb(tint))
+                                    .text_color(rgb(tone))
+                                    .border_color(rgb(tone))
+                            })
+                            .when(active, |b| b.font_weight(FontWeight::SEMIBOLD))
+                            .child(glyph(arrow, 15., tone))
                             .child(label)
                             .on_click(move |_, _, cx| {
                                 e.update(cx, |c, cx| {
@@ -407,8 +377,12 @@ impl Desktop {
                 .child(tools)
         };
         let mut detail = row()
-            .h(px(if compact { 48. } else { 40. }))
+            .min_h(px(if compact { 48. } else { 40. }))
             .flex_shrink_0()
+            .text_size(px(12.))
+            .line_height(px(18.))
+            .border_t_1()
+            .border_color(rgb(LINE))
             .gap(px(8.));
         let d = &c.drawings;
         if let Some(mark) = c.history.or_else(|| d.selected.map(|i| d.marks[i])) {
@@ -418,15 +392,7 @@ impl Desktop {
                     .min_w_0()
                     .flex_wrap()
                     .gap_x(px(8.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .children(
-                        [
-                            format!("{} {}", mark.direction.label(), mark.entry),
-                            format!("TP {}", mark.take_profit),
-                            format!("SL {}", mark.stop_loss),
-                        ]
-                        .map(|price| div().whitespace_nowrap().child(price)),
-                    )
+                    .child(levels(mark))
                     .when(s.history_chart.is_some(), |d| {
                         d.child(div().text_color(rgb(MUTED)).child(cutoff_label(c.as_of_ms)))
                     }),
@@ -460,11 +426,17 @@ impl Desktop {
             }
         } else {
             let close = jiff::Timestamp::from_millisecond(close_ms).unwrap();
-            detail = detail.child(div().text_color(rgb(MUTED)).child(format!(
-                "UTC   {}   ·   收盘 {:.0}",
-                close.strftime("%Y-%m-%d %H:%M"),
-                last.close
-            )));
+            detail = detail
+                .text_color(rgb(MUTED))
+                .child(format!("{} UTC", close.strftime("%Y-%m-%d %H:%M")))
+                .child(div().flex_1())
+                .child("收盘")
+                .child(
+                    div()
+                        .text_color(rgb(INK))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("{:.0}", last.close)),
+                );
         }
         div()
             .flex_1()
@@ -475,7 +447,9 @@ impl Desktop {
             .child(toolbar.flex_shrink_0())
             .child(
                 div().flex_1().min_h_0().child(
-                    entity.clone().cached(StyleRefinement::default().size_full()),
+                    entity
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
                 ),
             )
             .child(detail)
@@ -483,23 +457,30 @@ impl Desktop {
     }
     fn chat(&self, cx: &Context<Self>) -> AnyElement {
         let s = &self.sessions[self.current];
-        let mut chat = div().relative().flex().flex_col().flex_1().min_h_0().min_w_0();
-        let history_error = s.history_error.as_ref().map(|error| {
-            row()
-                .absolute()
-                .top(px(8.))
-                .right(px(8.))
-                .max_w_full()
-                .rounded(px(8.))
-                .bg(rgb(LIGHT))
-                .px(px(8.))
-                .gap(px(8.))
-                .text_color(rgb(MUTED))
-                .child(div().min_w_0().child(format!("对话暂不可用 · {error}")))
-                .child(button("retry-history", false).child("重试").on_click(
-                    cx.listener(|app, _, _, cx| app.load_history(app.current, None, cx)),
-                ))
-        });
+        let mut chat = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0();
+        let history_error =
+            s.history_error.as_ref().map(|error| {
+                row()
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(8.))
+                    .max_w_full()
+                    .rounded(px(8.))
+                    .bg(rgb(LIGHT))
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .text_color(rgb(MUTED))
+                    .child(div().min_w_0().child(format!("对话暂不可用 · {error}")))
+                    .child(button("retry-history", false).child("重试").on_click(
+                        cx.listener(|app, _, _, cx| app.load_history(app.current, None, cx)),
+                    ))
+            });
         if let Some(before) = s.conversation.next_before {
             chat = chat.child(
                 row().justify_center().flex_shrink_0().child(
@@ -517,20 +498,47 @@ impl Desktop {
             );
         }
         if s.conversation.messages.is_empty() {
+            let (title, hint) = if s.history_loading {
+                ("正在读取会话", "")
+            } else if !s.ready || s.history_error.is_some() {
+                ("暂无可读消息", "")
+            } else if s.draft_discussion(cx).is_some() {
+                ("标注已附上", "写下想核对的价位，或直接发送标注。")
+            } else if s.remote.is_none() {
+                ("从图表开始复盘", "选中多头或空头，在图上拖出你的计划。")
+            } else {
+                ("开始讨论", "直接提问，或附上图表里的标注。")
+            };
             return chat
                 .child(
                     row()
+                        .flex_col()
                         .flex_1()
                         .min_h_0()
+                        .overflow_hidden()
                         .justify_center()
-                        .text_color(rgb(MUTED))
-                        .child(if s.ready {
-                            "暂无消息"
-                        } else if s.history_loading {
-                            "正在读取会话"
-                        } else {
-                            "暂无可读消息"
-                        }),
+                        .text_center()
+                        .gap(px(8.))
+                        .child(
+                            svg()
+                                .data(include_bytes!("../../assets/perch.svg").as_slice())
+                                .w(px(148.))
+                                .h(px(84.))
+                                .text_color(rgb(ACCENT)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(18.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_color(rgb(MUTED))
+                                .text_size(px(13.))
+                                .line_height(px(21.))
+                                .child(hint),
+                        ),
                 )
                 .children(history_error)
                 .into_any_element();
@@ -541,7 +549,11 @@ impl Desktop {
     }
     pub(super) fn message(&self, index: usize, n: usize, desktop: &Entity<Self>) -> Div {
         let m = &self.sessions[index].conversation.messages[n];
-        let author = div().text_size(px(14.)).text_color(rgb(MUTED));
+        let author = div()
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(MUTED));
         let author = match &m.identity {
             Some(id) => author
                 .id(id.event_ref)
@@ -551,40 +563,69 @@ impl Desktop {
             None => author.child("你 · 仅本地").into_any_element(),
         };
         let mut message = div()
-            .w_full()
+            .min_w_0()
+            .max_w_full()
             .flex()
             .flex_col()
-            .gap(px(8.))
             .items_start()
-            .pb(px(32.))
-            .text_size(px(16.))
-            .line_height(px(24.))
-            .child(author)
-                .child(selection::MessageText {
-                    id: m.identity.as_ref().map_or_else(|| format!("local-{n}"), |id| format!("prompt-{}", id.event_ref)).into(),
-                    text: m.text.clone().unwrap_or_else(|| "原问题暂不可恢复".into()).into(),
-                    scroll: self.sessions[index].conversation.scroll.clone(),
-                    bold: false,
-                });
+            .rounded(px(14.))
+            .rounded_tr(px(5.))
+            .bg(rgb(LIGHT))
+            .px(px(14.))
+            .py(px(11.))
+            .gap(px(6.))
+            .child(author);
+        if m.text.as_deref() != Some("") || m.discussion.is_none() {
+            message = message.child(selection::MessageText {
+                id: m
+                    .identity
+                    .as_ref()
+                    .map_or_else(
+                        || format!("local-{n}"),
+                        |id| format!("prompt-{}", id.event_ref),
+                    )
+                    .into(),
+                text: m
+                    .text
+                    .clone()
+                    .unwrap_or_else(|| "原问题暂不可恢复".into())
+                    .into(),
+                scroll: self.sessions[index].conversation.scroll.clone(),
+                bold: false,
+            });
+        }
         if let Some(discussion) = &m.discussion {
             let context = format!("{}  {}", discussion.instrument, discussion.interval);
             for (k, &mark) in discussion.annotations.iter().enumerate() {
                 let desktop = desktop.clone();
                 let discussion = discussion.clone();
                 message = message.child(
-                    button(("snapshot", n * 8 + k), false)
+                    base_button(("snapshot", n * 8 + k))
                         .justify_start()
                         .max_w_full()
-                        .bg(rgb(LIGHT))
-                        .h(px(36.))
-                        .text_color(rgb(INK))
-                        .child(icon(include_bytes!("../../assets/chart.svg")).flex_shrink_0())
+                        .min_w_0()
+                        .flex_wrap()
+                        .bg(rgb(WHITE))
+                        .h_auto()
+                        .min_h(px(36.))
+                        .py(px(7.))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .gap_x(px(12.))
+                        .hover(|b| b.border_color(rgb(0xb9c2f5)).bg(rgb(WHITE)))
+                        .tooltip(Tooltip::text("打开历史快照"))
                         .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .child(format!("{context}    {}", summary(mark))),
+                            row()
+                                .gap(px(5.))
+                                .text_color(rgb(ACCENT))
+                                .child(glyph(
+                                    include_bytes!("../../assets/candles.svg"),
+                                    15.,
+                                    ACCENT,
+                                ))
+                                .child(context.clone()),
                         )
+                        .child(levels(mark))
                         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                         .on_click(move |_, window, cx| {
                             desktop.update(cx, |app, cx| {
@@ -596,7 +637,20 @@ impl Desktop {
         } else if m.attachment_unavailable {
             message = message.child(div().text_color(rgb(MUTED)).child("原标注数据不完整"));
         }
-        message.child(self.render_result(index, m, desktop))
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_end()
+            .text_size(px(15.))
+            .line_height(px(24.))
+            .pt(px(8.))
+            .pb(px(16.))
+            .gap(px(14.))
+            .child(message)
+            .when(m.identity.is_some(), |item| {
+                item.child(self.render_result(index, m, desktop))
+            })
     }
     fn composer(&self, window: &Window, cx: &Context<Self>) -> Div {
         let s = &self.sessions[self.current];
@@ -605,15 +659,18 @@ impl Desktop {
             .flex_shrink_0()
             .w_full()
             .border_1()
-            .rounded(px(20.))
-            .p(px(16.))
+            .rounded(px(17.))
+            .px(px(14.))
+            .pt(px(13.))
+            .pb(px(11.))
+            .bg(rgb(WHITE))
             .flex()
             .flex_col()
             .gap(px(8.))
             .border_color(rgb(if field.focus().is_focused(window) {
-                0x9bbac8
+                0x8996e3
             } else {
-                0xdddddd
+                0xd6dae4
             }));
         let index = self.current;
         let discussion = s.draft_discussion(cx);
@@ -632,8 +689,12 @@ impl Desktop {
                         .rounded(px(8.))
                         .bg(rgb(LIGHT))
                         .whitespace_nowrap()
-                        .child(icon(include_bytes!("../../assets/chart.svg")))
-                        .child(summary(mark))
+                        .child(glyph(
+                            include_bytes!("../../assets/candles.svg"),
+                            16.,
+                            ACCENT,
+                        ))
+                        .child(levels(mark))
                         .child(
                             button(("detach", i), false)
                                 .bg(rgb(LIGHT))
@@ -732,7 +793,9 @@ impl Desktop {
         let send_button = SendButton::new("send", ready, move |_, cx| {
             let _ = view.update(cx, |app, cx| app.send(cx));
         });
-        let status = if s.remote.is_none() {
+        let status = if s.remote.is_none() && !self.workspace.sidebar_visible() {
+            "离线示例 · 退出清空"
+        } else if s.remote.is_none() {
             "仅本地"
         } else if matches!(s.continuity, Continuity::Loading) {
             "正在恢复草稿"
@@ -756,16 +819,24 @@ impl Desktop {
             )
             .child(
                 row()
-                    .gap(px(12.))
+                    .gap(px(10.))
+                    .text_size(px(12.))
+                    .line_height(px(18.))
                     .text_color(rgb(MUTED))
                     .child(
                         div()
+                            .id("draft-hint")
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .child(error.cloned().unwrap_or_default()),
+                            .when_some(error, |slot, reason| {
+                                slot.text_color(rgb(NEGATIVE))
+                                    .tooltip(Tooltip::text(reason.clone()))
+                                    .child(reason.clone())
+                            })
+                            .when(error.is_none(), |slot| slot.child("Shift + Enter 换行")),
                     )
-                    .child(status)
+                    .child(div().flex_shrink_0().child(status))
                     .child(send_button),
             )
     }
@@ -781,14 +852,14 @@ impl Desktop {
             .h_full()
             .w(DIVIDER)
             .cursor(CursorStyle::ResizeLeftRight)
-            .hover(|s| s.bg(rgb(0xe2f1f6)))
+            .hover(|s| s.bg(rgb(0xe2e6fc)))
             .child(
                 div()
                     .absolute()
                     .left(px(4.))
                     .w(px(1.))
                     .h_full()
-                    .bg(rgb(0xe6e6e6)),
+                    .bg(rgb(LINE)),
             )
             .on_mouse_down(
                 MouseButton::Left,
@@ -845,9 +916,14 @@ impl Render for Desktop {
         let width = window.viewport_size().width;
         let layout = self.workspace.layout(width);
         let content = if layout == Layout::Single(Pane::Chart) {
-            self.chart(width - SIDEBAR - px(48.), cx)
+            self.chart(self.workspace.content_width(width) - px(48.), cx)
         } else {
             self.chat(cx)
+        };
+        let gutter = if layout == Layout::Single(Pane::Chat) {
+            ((self.workspace.content_width(width) - px(760.)) / 2.).max(px(24.))
+        } else {
+            px(24.)
         };
         let mut body = row().flex_1().min_h_0().child(
             div()
@@ -857,7 +933,7 @@ impl Render for Desktop {
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .px(px(24.))
+                .px(gutter)
                 .pb(px(24.))
                 .child(content)
                 .child(self.composer(window, cx)),
@@ -884,7 +960,9 @@ impl Render for Desktop {
                 .font_family("Geist")
                 .text_size(px(14.))
                 .text_color(rgb(INK))
-                .child(self.sidebar(cx))
+                .when(self.workspace.sidebar_visible(), |r| {
+                    r.child(self.sidebar(cx))
+                })
                 .child(
                     div()
                         .flex_1()
@@ -892,7 +970,12 @@ impl Render for Desktop {
                         .h_full()
                         .flex()
                         .flex_col()
-                        .child(div().px(px(24.)).child(self.header(width, layout, cx)))
+                        .child(
+                            div()
+                                .pl(px(16.))
+                                .pr(px(24.))
+                                .child(self.header(width, layout, cx)),
+                        )
                         .child(body),
                 )
                 .children(self.watch_panel(cx)),

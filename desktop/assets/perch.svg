@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 148 84" fill="currentColor">
+  <g stroke="currentColor" stroke-width="1" stroke-linecap="round" opacity=".13">
+    <path d="M9 68h130M17 51h114M27 34h82" stroke-dasharray="2 5"/>
+  </g>
+  <g stroke="currentColor" stroke-width="1.6" stroke-linecap="round" opacity=".45">
+    <path d="M23 54v18m14-28v19m15-13v18m15-32v21m15-14v27m15-36v19m15-17v25m14-12v19"/>
+  </g>
+  <g opacity=".4">
+    <rect x="19.5" y="58" width="7" height="10" rx="1.5"/><rect x="33.5" y="48" width="7" height="10" rx="1.5"/>
+    <rect x="48.5" y="54" width="7" height="10" rx="1.5"/><rect x="63.5" y="40" width="7" height="11" rx="1.5"/>
+    <rect x="78.5" y="47" width="7" height="16" rx="1.5"/><rect x="93.5" y="38" width="7" height="10" rx="1.5"/>
+    <rect x="108.5" y="42" width="7" height="12" rx="1.5"/><rect x="122.5" y="53" width="7" height="10" rx="1.5"/>
+  </g>
+  <path fill-rule="evenodd" d="M65 35Q74 30 79 22C83 15 85 6 95 6Q101 6 104 11Q110 12 112 17L104 16L105 19L102 18Q101 33 80 34ZM96 12a1.6 1.6 0 1 0 3.2 0 1.6 1.6 0 1 0-3.2 0ZM77 31Q90 29 94 19Q86 27 77 31Z"/>
+  <path opacity=".7" d="M48 14q1 7 7 8-6 1-7 8-1-7-7-8 6-1 7-8Zm-13 13q1 4 4 4-3 1-4 5-1-4-4-5 3 0 4-4Z"/>
+</svg>

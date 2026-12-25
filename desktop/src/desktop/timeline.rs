@@ -1,7 +1,7 @@
 #[cfg(feature = "progress-replay")]
 use super::replay::{PaintedKind, paint_probe};
 use super::{
-    layout::{LIGHT, MUTED, WHITE, button, row},
+    layout::{ACCENT, INK, LIGHT, LINE, MUTED, NEGATIVE, POSITIVE, WHITE, button, raven, row},
     selection::MessageText,
     *,
 };
@@ -108,7 +108,10 @@ impl Render for Timeline {
                             .relative()
                             .bg(rgb(WHITE))
                             .border_1()
-                            .border_color(rgb(0xe5e5e5))
+                            .border_color(rgb(LINE))
+                            .rounded_full()
+                            .shadow_xs()
+                            .child("↓")
                             .child(label);
                         #[cfg(feature = "progress-replay")]
                         let follow = follow.child(paint_probe(PaintedKind::Follow, label));
@@ -148,7 +151,20 @@ impl Desktop {
         let Some(id) = &message.identity else {
             return div();
         };
-        let mut result = div().w_full().min_w_0().flex().flex_col().gap(px(4.));
+        let mut result = div().w_full().min_w_0().flex().flex_col().gap(px(8.));
+        let text: Option<SharedString> = match &message.state {
+            MessageState::Reply { text } => Some(text.clone().into()),
+            _ => message.progress.preview().cloned(),
+        };
+        result = result.child(
+            row()
+                .gap(px(6.))
+                .text_color(rgb(INK))
+                .text_size(px(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(raven(21.))
+                .child("Hrafn"),
+        );
         let status = match &message.state {
             MessageState::Received => Some("已收件 · 等待处理"),
             MessageState::Pending => Some("处理中"),
@@ -161,8 +177,13 @@ impl Desktop {
         if let Some(status) = status {
             result = result.child(
                 div()
-                    .text_size(px(14.))
-                    .text_color(rgb(MUTED))
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .text_color(rgb(match message.state {
+                        MessageState::Failed { .. } | MessageState::Unavailable => NEGATIVE,
+                        MessageState::Pending | MessageState::Received => ACCENT,
+                        _ => MUTED,
+                    }))
                     .child(status.to_owned()),
             );
         }
@@ -188,8 +209,19 @@ impl Desktop {
                     String::new()
                 }
             );
+            let tone = match latest.status {
+                ToolStatus::Running => ACCENT,
+                ToolStatus::Succeeded => POSITIVE,
+                ToolStatus::Failed | ToolStatus::ResponseLost => NEGATIVE,
+            };
             let activity = button(format!("activity-{event}"), false)
                 .relative()
+                .role(Role::Button)
+                .aria_expanded(expanded)
+                .h(px(28.))
+                .bg(rgb(LIGHT))
+                .gap(px(7.))
+                .child(div().size(px(6.)).rounded_full().bg(rgb(tone)))
                 .child(summary.clone());
             #[cfg(feature = "progress-replay")]
             let activity = activity.child(paint_probe(PaintedKind::Tool, summary));
@@ -226,8 +258,12 @@ impl Desktop {
                     );
                     let detail = div()
                         .relative()
-                        .pl(px(16.))
-                        .text_size(px(14.))
+                        .ml(px(11.))
+                        .pl(px(12.))
+                        .border_l_1()
+                        .border_color(rgb(LINE))
+                        .text_size(px(12.))
+                        .line_height(px(18.))
                         .text_color(rgb(MUTED))
                         .child(label.clone());
                     #[cfg(feature = "progress-replay")]
@@ -236,25 +272,13 @@ impl Desktop {
                 }
             }
         }
-        let text: Option<SharedString> = match &message.state {
-            MessageState::Reply { text } => Some(text.clone().into()),
-            _ => message.progress.preview().cloned(),
-        };
         if let Some(text) = text {
-            result = result
-                .child(
-                    div()
-                        .mt(px(8.))
-                        .text_color(rgb(MUTED))
-                        .text_size(px(14.))
-                        .child("Hrafn"),
-                )
-                .child(MessageText {
-                    id: format!("reply-{}", id.event_ref).into(),
-                    text,
-                    scroll: self.sessions[index].conversation.scroll.clone(),
-                    bold: true,
-                });
+            result = result.child(MessageText {
+                id: format!("reply-{}", id.event_ref).into(),
+                text,
+                scroll: self.sessions[index].conversation.scroll.clone(),
+                bold: true,
+            });
         }
         result
     }

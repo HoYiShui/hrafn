@@ -18,6 +18,7 @@ pub(super) enum Layout {
 }
 
 pub(super) struct Workspace {
+    sidebar_hidden: bool,
     narrow_pane: Pane,
     chart_open: bool,
     chart_width: Pixels,
@@ -27,6 +28,7 @@ pub(super) struct Workspace {
 impl Default for Workspace {
     fn default() -> Self {
         Self {
+            sidebar_hidden: false,
             narrow_pane: Pane::Chat,
             chart_open: true,
             chart_width: px(480.),
@@ -36,23 +38,40 @@ impl Default for Workspace {
 }
 
 impl Workspace {
-    pub(super) fn is_wide(width: Pixels) -> bool {
-        width >= SIDEBAR + DIVIDER + CHAT_MIN + CHART_MIN
+    pub(super) fn sidebar_visible(&self) -> bool {
+        !self.sidebar_hidden
     }
 
-    fn clamp_chart_width(width: Pixels, chart_width: Pixels) -> Pixels {
-        chart_width.clamp(CHART_MIN, width - SIDEBAR - DIVIDER - CHAT_MIN)
+    pub(super) fn toggle_sidebar(&mut self) {
+        self.end_resize();
+        self.sidebar_hidden = !self.sidebar_hidden;
+    }
+
+    pub(super) fn content_width(&self, width: Pixels) -> Pixels {
+        if self.sidebar_hidden {
+            width
+        } else {
+            width - SIDEBAR
+        }
+    }
+
+    pub(super) fn is_wide(&self, width: Pixels) -> bool {
+        self.content_width(width) >= DIVIDER + CHAT_MIN + CHART_MIN
+    }
+
+    fn clamp_chart_width(&self, width: Pixels, chart_width: Pixels) -> Pixels {
+        chart_width.clamp(CHART_MIN, self.content_width(width) - DIVIDER - CHAT_MIN)
     }
 
     pub(super) fn layout(&self, width: Pixels) -> Layout {
-        if !Self::is_wide(width) {
+        if !self.is_wide(width) {
             return Layout::Single(self.narrow_pane);
         }
         if !self.chart_open {
             return Layout::Single(Pane::Chat);
         }
         Layout::Split {
-            chart_width: Self::clamp_chart_width(width, self.chart_width),
+            chart_width: self.clamp_chart_width(width, self.chart_width),
         }
     }
 
@@ -66,7 +85,7 @@ impl Workspace {
     }
 
     pub(super) fn show_history(&mut self, width: Pixels) {
-        if Self::is_wide(width) {
+        if self.is_wide(width) {
             self.chart_open = true;
         } else {
             self.select_pane(Pane::Chart);
@@ -87,7 +106,7 @@ impl Workspace {
             self.end_resize();
             return false;
         }
-        self.chart_width = Self::clamp_chart_width(width, width - pointer - offset);
+        self.chart_width = self.clamp_chart_width(width, width - pointer - offset);
         true
     }
 
@@ -99,6 +118,34 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collapsing_the_sidebar_reclaims_its_width_and_ends_dragging() {
+        let mut workspace = Workspace::default();
+        let width = px(912.);
+        workspace.select_pane(Pane::Chart);
+        assert_eq!(workspace.layout(width), Layout::Single(Pane::Chart));
+        workspace.toggle_sidebar();
+        assert_eq!(workspace.content_width(width), width);
+        assert_eq!(
+            workspace.layout(width),
+            Layout::Split {
+                chart_width: px(480.)
+            }
+        );
+        assert_eq!(
+            workspace.layout(px(792.)),
+            Layout::Split {
+                chart_width: CHART_MIN
+            }
+        );
+        assert_eq!(workspace.layout(px(791.)), Layout::Single(Pane::Chart));
+        workspace.start_resize(width, px(428.));
+        workspace.toggle_sidebar();
+        assert!(!workspace.resize_chart(px(1200.), px(500.)));
+        assert_eq!(workspace.layout(width), Layout::Single(Pane::Chart));
+        assert_eq!(workspace.content_width(width), width - SIDEBAR);
+    }
 
     #[test]
     fn wide_defaults_to_both_panes_and_preserves_the_chart_preference_across_resize() {

@@ -8,19 +8,20 @@ use gpui::*;
 use serde_json::json;
 use uuid::Uuid;
 
+mod chrome;
 mod continuity;
 mod conversation;
 mod layout;
 mod online;
-mod state;
-mod watch;
 mod progress;
 #[cfg(feature = "progress-replay")]
 pub(crate) mod replay;
 mod result_poll;
 mod selection;
+mod state;
 mod strong_text;
 mod timeline;
+mod watch;
 mod workspace;
 
 use continuity::Continuity;
@@ -282,17 +283,28 @@ impl Desktop {
             error: None,
         });
         let width = window.viewport_size().width;
-        if Workspace::is_wide(width) && self.workspace.layout(width) == Layout::Single(Pane::Chat) {
+        if self.workspace.is_wide(width)
+            && self.workspace.layout(width) == Layout::Single(Pane::Chat)
+        {
             let scroll = session.conversation.scroll.clone();
             let top = scroll.bounds_for_item(row).map(|rect| rect.top());
             let desktop = cx.entity().downgrade();
             window.on_next_frame(move |window, _| {
                 window.on_next_frame(move |_, cx| {
                     let _ = desktop.update(cx, |app, cx| {
-                        if app.current != index || !app.sessions[index].history_chart.as_ref().is_some_and(|h| h.request == request) {return;}
+                        if app.current != index
+                            || !app.sessions[index]
+                                .history_chart
+                                .as_ref()
+                                .is_some_and(|h| h.request == request)
+                        {
+                            return;
+                        }
                         if let (Some(y), Some(bounds)) = (top, scroll.bounds_for_item(row)) {
                             scroll.scroll_by(bounds.top() - y);
-                        } else { scroll.scroll_to_reveal_item(row); }
+                        } else {
+                            scroll.scroll_to_reveal_item(row);
+                        }
                         cx.notify();
                     });
                 });

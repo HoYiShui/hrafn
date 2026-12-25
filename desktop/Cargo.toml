@@ -20,6 +20,7 @@ ely-charts = { git = "https://github.com/ELY-Open-Source/Ely-GPUI-Components.git
 
 [features]
 progress-replay = []
+replay-gpu = ["gpui_platform/test-support"]
 
 [[example]]
 name = "window"

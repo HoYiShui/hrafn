@@ -134,6 +134,23 @@ pub(super) async fn wait_for_frame(handle: AnyWindowHandle, cx: &mut AsyncApp) {
     wait_for(cx, "next window frame", || arrived.get().then_some(())).await;
 }
 
+pub(super) async fn prepare_frame(handle: AnyWindowHandle, cx: &mut AsyncApp, gpu: bool) {
+    if gpu {
+        // Let AppKit deliver resize and input callbacks before forcing the next scene.
+        cx.background_executor()
+            .timer(Duration::from_millis(16))
+            .await;
+        handle
+            .update(cx, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+    } else {
+        wait_for_frame(handle, cx).await;
+    }
+}
+
 async fn wait_for_plot(
     cx: &AsyncApp,
     since: Instant,

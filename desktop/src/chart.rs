@@ -124,10 +124,13 @@ impl Chart {
         }
         self.cancel();
     }
-    pub fn cancel(&mut self) {
+    pub fn clear_pointer(&mut self) {
         self.drag = None;
-        self.tool = None;
         self.hover = None;
+    }
+    pub fn cancel(&mut self) {
+        self.clear_pointer();
+        self.tool = None;
     }
     pub fn reset(&mut self) {
         self.cancel();

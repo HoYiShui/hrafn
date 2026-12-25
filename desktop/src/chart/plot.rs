@@ -1,8 +1,19 @@
 use super::*;
 use ely_charts::{Rect, nice, place};
+use ely_core::typography::tabular;
 
-const UP: u32 = 0x26a69a;
-const DOWN: u32 = 0xef5350;
+const PAPER: u32 = 0xffffff;
+const INK: u32 = 0x202432;
+const MUTED: u32 = 0x656e80;
+const GRID: u32 = 0xedf0f4;
+const AXIS: u32 = 0xe1e6ee;
+const UP: u32 = 0x279c87;
+const DOWN: u32 = 0xe06970;
+const UP_INK: u32 = 0x087964;
+const DOWN_INK: u32 = 0xbd414b;
+const LABEL_HEIGHT: f32 = 20.;
+const PRICE_GUTTER: f32 = 80.;
+const PRICE_INSET: f32 = 10.;
 
 fn rect(x: f32, y: f32, w: f32, h: f32) -> Div {
     div()
@@ -13,25 +24,35 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> Div {
         .h(px(h.max(0.)))
 }
 fn label(x: f32, y: f32, text: String) -> Div {
-    div()
-        .absolute()
-        .left(px(x))
-        .top(px(y - 10.))
-        .text_size(px(14.))
-        .line_height(px(20.))
-        .text_color(rgb(0x6a6a6a))
-        .whitespace_nowrap()
-        .child(text)
+    tabular(
+        div()
+            .absolute()
+            .left(px(x))
+            .top(px(y - LABEL_HEIGHT / 2.))
+            .text_size(px(12.))
+            .line_height(px(LABEL_HEIGHT))
+            .text_color(rgb(MUTED))
+            .whitespace_nowrap(),
+    )
+    .child(text)
 }
+
+fn price_label(x: f32, y: f32, text: String) -> Div {
+    label(x + 4., y, text)
+        .w(px(PRICE_GUTTER - 8.))
+        .pr(px(PRICE_INSET - 4.))
+        .text_right()
+}
+
 fn clock(ms: i64, format: &str) -> String {
     Timestamp::from_millisecond(ms)
         .map(|t| t.strftime(format).to_string())
         .unwrap_or_default()
 }
 
-const GRID: u32 = 0xebedf1;
-const AXIS: u32 = 0xdfe2e7;
-const CURSOR: u32 = 0x131722;
+fn direction_ink(rose: bool) -> u32 {
+    if rose { UP_INK } else { DOWN_INK }
+}
 
 fn price(value: f64) -> String {
     let digits = format!("{:.0}", value.abs());
@@ -48,13 +69,12 @@ fn price(value: f64) -> String {
     text
 }
 
-fn tag(x: f32, y: f32, width: f32, text: String, color: u32) -> Div {
-    label(x, y, text)
-        .w(px(width))
-        .text_center()
-        .bg(rgb(color))
+fn cursor_tag(label: Div) -> Div {
+    label
+        .rounded(px(4.))
+        .bg(rgb(0x34405a))
+        .text_color(rgb(PAPER))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(0xffffff))
 }
 
 fn time_ticks(time: Linear) -> Vec<(f32, String, bool)> {
@@ -89,20 +109,26 @@ struct Reading {
 fn quote(b: Candle, right: f32) -> Div {
     let change = b.close - b.open;
     let compact = right < 420.;
-    let mut info = div()
-        .absolute()
-        .left_0()
-        .top_0()
-        .h(px(24.))
-        .flex()
-        .items_center()
-        .gap(px(if compact { 4. } else { 12. }))
-        .text_size(px(if compact { 12. } else { 14. }))
-        .whitespace_nowrap();
+    let mut info = tabular(
+        div()
+            .absolute()
+            .left_0()
+            .right(px(PRICE_INSET))
+            .top_0()
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .gap(px(if compact { 8. } else { 12. }))
+            .text_size(px(if compact { 12. } else { 13. }))
+            .line_height(px(18.))
+            .whitespace_nowrap()
+            .text_color(rgb(INK)),
+    );
     if right > 624. {
         info = info.child(
             div()
-                .text_color(rgb(0x6a6a6a))
+                .flex_none()
+                .text_color(rgb(MUTED))
                 .child(clock(b.time.as_millisecond(), "%m/%d %H:%M")),
         );
     }
@@ -115,14 +141,18 @@ fn quote(b: Candle, right: f32) -> Div {
         info = info.child(
             div()
                 .flex()
-                .gap(px(4.))
-                .child(div().text_color(rgb(0x6a6a6a)).child(name))
+                .flex_none()
+                .items_baseline()
+                .gap(px(3.))
+                .child(div().text_color(rgb(MUTED)).child(name))
                 .child(div().font_weight(FontWeight::MEDIUM).child(price(value))),
         );
     }
     info.child(
         div()
-            .text_color(rgb(if b.rose() { 0x00796b } else { 0xbc3739 }))
+            .flex_none()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(direction_ink(b.rose())))
             .child(format!("{change:+.0} ({:+.2}%)", change / b.open * 100.)),
     )
 }
@@ -190,7 +220,7 @@ impl Chart {
                 }
                 let (body, wick) = (body / scale, wick / scale);
                 let mut paint = |x, y, w, h, color| {
-                    window.paint_quad(fill(place(bounds.origin, Rect { x, y, w, h }), rgb(color)));
+                    window.paint_quad(fill(place(bounds.origin, Rect { x, y, w, h }), color));
                 };
                 for (x, b) in &bars {
                     let x = snap(*x);
@@ -198,7 +228,7 @@ impl Chart {
                     let height = (snap(a.price.at(b.open.min(b.close))) - y).max(1. / scale);
                     let high = snap(a.price.at(b.high));
                     let low = snap(a.price.at(b.low));
-                    let ink = if b.rose() { UP } else { DOWN };
+                    let ink = rgb(if b.rose() { UP } else { DOWN });
                     paint(
                         snap(x - wick / 2.),
                         high,
@@ -209,7 +239,7 @@ impl Chart {
                     let left = snap(x - body / 2.);
                     paint(left, y, body, height, ink);
                     if hollow && b.rose() && body > 3. && height > 3. {
-                        paint(left + 1., y + 1., body - 2., height - 2., 0xffffff);
+                        paint(left + 1., y + 1., body - 2., height - 2., rgb(PAPER));
                     }
                 }
                 let mut dash = |vertical: bool, at: f32, step: f32, ink| {
@@ -217,19 +247,20 @@ impl Chart {
                     while p < end {
                         let length = (step * 0.5).min(end - p);
                         if vertical {
-                            paint(snap(at), p, 1., length, ink);
+                            paint(snap(at), p, 1. / scale, length, ink);
                         } else {
-                            paint(p, snap(at), length, 1., ink);
+                            paint(p, snap(at), length, 1. / scale, ink);
                         }
                         p += step;
                     }
                 };
                 if let Some(last_y) = last_y {
-                    dash(false, last_y, 6., if up { UP } else { DOWN });
+                    dash(false, last_y, 6., rgba(direction_ink(up) << 8 | 153));
                 }
                 if let Some(r) = reading {
-                    dash(true, r.x, 12., 0x9598a1);
-                    dash(false, r.y, 12., 0x9598a1);
+                    let ink = rgba(0x656e80aa);
+                    dash(true, r.x, 10., ink);
+                    dash(false, r.y, 10., ink);
                 }
             },
         )
@@ -241,7 +272,11 @@ impl Chart {
         let a = self.axes();
         let (left, right) = a.time.range;
         let (bottom, top) = a.price.range;
-        let mut root = div().size_full().relative().overflow_hidden();
+        let mut root = div()
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .bg(rgb(PAPER));
         if right < 128. || bottom < top + 32. {
             return root;
         }
@@ -275,7 +310,7 @@ impl Chart {
                 && cursor_y.is_none_or(|c| (c - y).abs() >= 22.)
                 && (!show_tag || (bounded_y(last_y) - y).abs() >= 22.)
             {
-                root = root.child(label(right + 12., y, price(p)));
+                root = root.child(price_label(right, y, price(p)));
             }
         }
         for (x, text, day) in time_ticks(a.time) {
@@ -285,9 +320,7 @@ impl Chart {
             if reading.is_none_or(|r| (time_label_x(r.x) - x).abs() >= 92.) {
                 let mut tick = label(x - 28., bottom + 16., text).w(px(56.)).text_center();
                 if day {
-                    tick = tick
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0x282c35));
+                    tick = tick.font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK));
                 }
                 root = root.child(tick);
             }
@@ -295,7 +328,7 @@ impl Chart {
         root = root
             .child(rect(right, top, 1., bottom - top).bg(rgb(AXIS)))
             .child(rect(left, bottom, right - left, 1.).bg(rgb(AXIS)))
-            .child(label(right + 12., bottom + 16., "UTC".into()));
+            .child(price_label(right, bottom + 16., "UTC".into()));
         if self.settings.ohlc {
             let bar = match reading {
                 Some(r) => r.bar,
@@ -307,23 +340,29 @@ impl Chart {
         }
         content = content.child(self.candles(a, reading, show_last.then_some(last_y)));
         if show_tag {
-            root = root.child(tag(
-                right,
-                bounded_y(last_y),
-                80.,
-                price(last.close),
-                if last.rose() { 0x00796b } else { 0xbc3739 },
-            ));
+            root = root.child(
+                price_label(right, bounded_y(last_y), price(last.close))
+                    .rounded(px(4.))
+                    .bg(rgb(direction_ink(last.rose())))
+                    .text_color(rgb(PAPER))
+                    .font_weight(FontWeight::SEMIBOLD),
+            );
         }
         if let Some(r) = reading {
             root = root
-                .child(tag(right, bounded_y(r.y), 80., price(r.value), CURSOR))
-                .child(tag(
-                    time_label_x(r.x) - 64.,
-                    bottom + 16.,
-                    128.,
-                    clock(r.ms, "%m/%d %H:%M"),
-                    CURSOR,
+                .child(cursor_tag(price_label(
+                    right,
+                    bounded_y(r.y),
+                    price(r.value),
+                )))
+                .child(cursor_tag(
+                    label(
+                        time_label_x(r.x) - 56.,
+                        bottom + 16.,
+                        clock(r.ms, "%m/%d %H:%M"),
+                    )
+                    .w(px(112.))
+                    .text_center(),
                 ));
         }
         if let Some(mark) = self.history {
@@ -359,6 +398,57 @@ impl Chart {
     }
 }
 
+fn mark_label_centers(levels: [f32; 3], top: f32, bottom: f32) -> [Option<f32>; 3] {
+    let gap = LABEL_HEIGHT + 2.;
+    let inset = LABEL_HEIGHT / 2. + 2.;
+    let min = top + inset;
+    let max = bottom - inset;
+    let mut remaining = ((max - min) / gap).floor() as usize + 1;
+    let mut previous = min - gap;
+    let mut centers = levels.map(|y| {
+        if !(top..=bottom).contains(&y) || remaining == 0 {
+            return None;
+        }
+        remaining -= 1;
+        let center = y.max(previous + gap);
+        previous = center;
+        Some(center)
+    });
+    // Recover room above the last label when several levels meet the bottom edge.
+    let mut next = max + gap;
+    for center in centers.iter_mut().rev().flatten() {
+        *center = center.min(next - gap);
+        next = *center;
+    }
+    centers
+}
+
+fn label_lane(left: f32, right: f32, edge: f32, width: f32) -> f32 {
+    let mid = (left + right) / 2.;
+    for x in [
+        right + 8.,
+        left - width - 8.,
+        right - width - 8.,
+        left + 8.,
+        4.,
+        edge - width - 4.,
+    ] {
+        if x >= 4.
+            && x + width <= edge - 4.
+            && [left, mid, right]
+                .iter()
+                .all(|p| *p <= x - 8. || *p >= x + width + 8.)
+        {
+            return x;
+        }
+    }
+    if mid >= edge / 2. {
+        4.
+    } else {
+        edge - width - 4.
+    }
+}
+
 fn plot_mark(mut layer: Div, a: Axes, m: Annotation, active: bool, editable: bool) -> Div {
     let left = a.time.at(m.start_ms as f64);
     let right = a.time.at(m.end_ms as f64);
@@ -369,51 +459,70 @@ fn plot_mark(mut layer: Div, a: Axes, m: Annotation, active: bool, editable: boo
     }
     let width = right - left;
     let mut levels = [
-        ("TP", m.take_profit, UP),
-        (m.direction.label(), m.entry, 0x181818),
-        ("SL", m.stop_loss, DOWN),
+        ("TP", m.take_profit, UP, UP_INK, 0xedf7f4),
+        (m.direction.label(), m.entry, INK, INK, 0xeff2f6),
+        ("SL", m.stop_loss, DOWN, DOWN_INK, 0xfdf1f2),
     ];
-    levels.sort_by_key(|(_, price, _)| -price);
-    let mut previous = a.price.range.1 - 20.;
-    for (name, p, ink) in levels {
-        let y = a.price.at(p as f64);
+    levels.sort_by(|a, b| b.1.cmp(&a.1));
+    for (_, p, ink, _, _) in levels {
         if p != m.entry {
+            let y = a.price.at(p as f64);
             layer = layer.child(
                 rect(left, y.min(entry), width, (y - entry).abs())
-                    .bg(rgba(ink << 8 | if active { 42 } else { 24 })),
+                    .bg(rgba(ink << 8 | if active { 25 } else { 13 })),
             );
         }
-        layer = layer.child(rect(left, y - 1., width, if active { 2. } else { 1. }).bg(rgb(ink)));
-        if active && y >= a.price.range.1 && y <= a.price.range.0 {
-            let pos = if right + 116. <= edge {
-                right + 8.
-            } else {
-                (left - 112.).max(4.)
-            };
-            let at = y
-                .max(previous + 24.)
-                .clamp(a.price.range.1 + 12., a.price.range.0 - 12.);
-            if at >= previous + 20. {
+    }
+    for (_, p, ink, _, _) in levels {
+        let y = a.price.at(p as f64);
+        let thickness = if active && p == m.entry { 1.5 } else { 1. };
+        layer = layer.child(
+            rect(left, y - thickness / 2., width, thickness)
+                .bg(rgba(ink << 8 | if active { 255 } else { 144 })),
+        );
+    }
+    if active {
+        let (bottom, top) = a.price.range;
+        let centers = mark_label_centers(
+            levels.map(|(_, p, _, _, _)| a.price.at(p as f64)),
+            top,
+            bottom,
+        );
+        let digits = levels
+            .iter()
+            .map(|(_, p, _, _, _)| p.to_string().len())
+            .max()
+            .unwrap();
+        // Reserve space for the two-character direction, sign and widest price.
+        let label_width = (36. + 8. * digits as f32).min(edge - 8.);
+        let x = label_lane(left, right, edge, label_width);
+        for ((name, p, _, ink, tint), center) in levels.into_iter().zip(centers) {
+            if let Some(y) = center {
                 layer = layer.child(
-                    label(pos, at, format!("{name}  {p}"))
-                        .bg(rgba(0xfffffff0))
-                        .px(px(4.))
-                        .text_color(rgb(0x181818))
-                        .font_weight(FontWeight::MEDIUM),
+                    label(x, y, format!("{name}  {p}"))
+                        .rounded(px(4.))
+                        .bg(rgb(tint))
+                        .px(px(6.))
+                        .text_color(rgb(ink))
+                        .font_weight(if p == m.entry {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        }),
                 );
-                previous = at;
             }
         }
-        if editable {
-            for x in if p == m.entry {
-                vec![left, right, (left + right) / 2.]
-            } else {
-                vec![(left + right) / 2.]
-            } {
+    }
+    if editable {
+        let grips = [(left + right) / 2., left, right];
+        for (_, p, ink, _, _) in levels {
+            let y = a.price.at(p as f64);
+            let count = if p == m.entry { 3 } else { 1 };
+            for &x in &grips[..count] {
                 layer = layer.child(
                     rect(x - 5., y - 5., 10., 10.)
                         .rounded_full()
-                        .bg(rgb(0xffffff))
+                        .bg(rgb(PAPER))
                         .border_2()
                         .border_color(rgb(ink)),
                 );
@@ -425,8 +534,27 @@ fn plot_mark(mut layer: Div, a: Axes, m: Annotation, active: bool, editable: boo
 
 #[cfg(test)]
 mod tests {
-    use super::{Chart, HOUR, time_ticks};
+    use super::{Chart, HOUR, mark_label_centers, time_ticks};
     use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn wide_mark_uses_space_between_handles_when_neither_side_fits() {
+        for (left, right, edge) in [(40., 320., 368.), (30., 274., 304.), (-60., 350., 368.)] {
+            let x = super::label_lane(left, right, edge, 76.);
+            assert!(x >= 4. && x + 76. <= edge - 4.);
+            for grip in [left, (left + right) / 2., right] {
+                assert!(grip <= x - 8. || grip >= x + 76. + 8.);
+            }
+        }
+    }
+
+    #[test]
+    fn mark_labels_fit_above_the_bottom_edge_without_losing_visible_levels() {
+        let centers = mark_label_centers([260., 275., 285.], 28., 288.);
+        assert_eq!(centers, [Some(232.), Some(254.), Some(276.)]);
+        let centers = mark_label_centers([24., 125., 165.], 28., 288.);
+        assert_eq!(centers, [None, Some(125.), Some(165.)]);
+    }
 
     #[test]
     fn crosshair_uses_one_candle_for_both_axes_and_never_bridges_a_gap() {
@@ -456,19 +584,22 @@ mod tests {
     #[test]
     fn ticks_stay_on_utc_hours_and_clear_each_other_at_both_zoom_limits() {
         let mut c = Chart::example();
-        c.bounds = Bounds::new(point(px(0.), px(0.)), size(px(632.), px(300.)));
-        for factor in [1., 0.01, 100.] {
-            c.zoom((260., 125.), factor);
-            let time = c.axes().time;
-            let ticks = time_ticks(time);
-            assert!(ticks.len() >= 3);
-            assert!(ticks.windows(2).all(|t| t[1].0 - t[0].0 >= 71.99));
-            for (x, text, day) in ticks {
-                let ms = time.value(x);
-                let hour = (ms / HOUR as f64).round() as i64;
-                assert!((ms - (hour * HOUR) as f64).abs() < 100.);
-                assert_eq!(hour % 24 == 0, day);
-                assert_eq!(text.contains('/'), day);
+        for (width, min_ticks) in [(384., 2), (632., 3)] {
+            c.bounds = Bounds::new(point(px(0.), px(0.)), size(px(width), px(300.)));
+            c.reset();
+            for factor in [1., 0.01, 100.] {
+                c.zoom((260., 125.), factor);
+                let time = c.axes().time;
+                let ticks = time_ticks(time);
+                assert!(ticks.len() >= min_ticks);
+                assert!(ticks.windows(2).all(|t| t[1].0 - t[0].0 >= 71.99));
+                for (x, text, day) in ticks {
+                    let ms = time.value(x);
+                    let hour = (ms / HOUR as f64).round() as i64;
+                    assert!((ms - (hour * HOUR) as f64).abs() < 100.);
+                    assert_eq!(hour % 24 == 0, day);
+                    assert_eq!(text.contains('/'), day);
+                }
             }
         }
     }

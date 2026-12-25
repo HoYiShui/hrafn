@@ -66,7 +66,8 @@ const port=fixture.address().port;
 const disk=async()=>JSON.parse(await readFile(`${output}/127.0.0.1-${port}/${session}.json`,'utf8'));
 const draw=['click,822,110','down,785,344','drag,891,220','up,891,220','up,891,220','click,322,675'];
 const run=async(name,...actions)=>{
-  const child=spawn('target/debug/examples/window',['--watch',`${output}/${name}`,'wait,900',...actions],{
+  const capture = process.argv.includes('--gpu') ? ['--gpu'] : [];
+  const child=spawn('target/debug/examples/window',['--watch',...capture,`${output}/${name}`,'wait,900',...actions],{
     stdio:'inherit',env:{...process.env,API_AUTH_TOKEN:randomUUID(),API_PORT:String(port),
       HRAFN_DESKTOP_SESSIONS:session,HRAFN_DESKTOP_BACKGROUND:'1',HRAFN_DESKTOP_STATE_DIR:output},
   });

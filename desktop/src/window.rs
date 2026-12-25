@@ -13,7 +13,13 @@ macro_rules! window_replay_fixture {
                     session.conversation.messages.is_empty(),
                     "start the fixture with an empty conversation"
                 );
-                session.conversation.insert_local(Message::local("回顾当时的入场计划。".into(),Some(Discussion::btc(1_735_689_600_000,vec![crate::window_replay::MARK]))));
+                session.conversation.insert_local(Message::local(
+                    "回顾当时的入场计划。".into(),
+                    Some(Discussion::btc(
+                        1_735_689_600_000,
+                        vec![crate::window_replay::MARK],
+                    )),
+                ));
                 cx.notify();
             }
 
@@ -35,7 +41,10 @@ macro_rules! window_replay_fixture {
                     } else {
                         vec![]
                     };
-                    session.conversation.insert_local(Message::local(text, (!marks.is_empty()).then(||Discussion::btc(1_735_689_600_000,marks))));
+                    session.conversation.insert_local(Message::local(
+                        text,
+                        (!marks.is_empty()).then(|| Discussion::btc(1_735_689_600_000, marks)),
+                    ));
                 }
                 cx.notify();
             }
@@ -55,7 +64,9 @@ macro_rules! window_replay_fixture {
                             chart.drawings.marks.len(),
                             chart.drawings.attached.len(),
                             session.conversation.messages.len(),
-                            session.conversation.messages.last().map_or(0, |m| m.discussion.as_ref().map_or(0,|d|d.annotations.len())),
+                            session.conversation.messages.last().map_or(0, |m| {
+                                m.discussion.as_ref().map_or(0, |d| d.annotations.len())
+                            }),
                         ];
                         assert_eq!(
                             actual.as_slice(),
@@ -80,11 +91,25 @@ macro_rules! window_replay_fixture {
                     "snapshot" => {
                         let expected = match arguments {
                             "current" => None,
-                            "last" => Some(session.conversation.messages.last().unwrap().discussion.as_ref().unwrap().annotations[0]),
+                            "last" => Some(
+                                session
+                                    .conversation
+                                    .messages
+                                    .last()
+                                    .unwrap()
+                                    .discussion
+                                    .as_ref()
+                                    .unwrap()
+                                    .annotations[0],
+                            ),
                             "fixture" => Some(crate::window_replay::MARK),
                             _ => panic!("expected current, last, or fixture"),
                         };
-                        assert_eq!(session.history_chart.as_ref().map(|h| h.mark), expected, "displayed snapshot for {command}");
+                        assert_eq!(
+                            session.history_chart.as_ref().map(|h| h.mark),
+                            expected,
+                            "displayed snapshot for {command}"
+                        );
                         if arguments == "last" {
                             assert_ne!(
                                 chart.drawings.marks[0],
@@ -93,9 +118,23 @@ macro_rules! window_replay_fixture {
                             );
                         }
                     }
-                    "scroll" => {
-                        crate::window_replay::assert_chat_anchor(&session.conversation.scroll, arguments)
+                    "sidebar" => {
+                        let (visible, mode) = arguments.split_once(',').unwrap();
+                        assert_eq!(
+                            self.workspace.sidebar_visible(),
+                            visible.parse::<bool>().unwrap()
+                        );
+                        let pane = match self.workspace.layout(window.viewport_size().width) {
+                            Layout::Split { .. } => "split",
+                            Layout::Single(Pane::Chart) => "chart",
+                            Layout::Single(Pane::Chat) => "chat",
+                        };
+                        assert_eq!(pane, mode, "visible content for {command}");
                     }
+                    "scroll" => crate::window_replay::assert_chat_anchor(
+                        &session.conversation.scroll,
+                        arguments,
+                    ),
                     _ => panic!("unknown assertion {kind}"),
                 }
                 println!("PASS {command}");
@@ -353,15 +392,29 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
 }
 
 fn main() {
-    #[cfg(feature = "progress-replay")]
     if std::env::args().nth(1).as_deref() == Some("--progress-replay") {
-        desktop::replay::run();
-        return;
+        #[cfg(feature = "progress-replay")]
+        return desktop::replay::run();
+        #[cfg(not(feature = "progress-replay"))]
+        panic!("--progress-replay requires --features progress-replay");
     }
     let mut args = std::env::args().skip(1).peekable();
     let online = args.next_if(|arg| arg == "--watch").is_some();
-    assert_eq!(std::env::var_os("HRAFN_DESKTOP_SESSIONS").is_some(),online, "use --watch with an isolated Core");
-    assert_eq!(std::env::var_os("API_AUTH_TOKEN").is_some(),online, "online replay requires the isolated Core credential");
+    let gpu = args.next_if(|arg| arg == "--gpu").is_some();
+    assert!(
+        !gpu || cfg!(feature = "replay-gpu"),
+        "--gpu requires --features replay-gpu"
+    );
+    assert_eq!(
+        std::env::var_os("HRAFN_DESKTOP_SESSIONS").is_some(),
+        online,
+        "use --watch with an isolated Core"
+    );
+    assert_eq!(
+        std::env::var_os("API_AUTH_TOKEN").is_some(),
+        online,
+        "online replay requires the isolated Core credential"
+    );
     let output = std::path::PathBuf::from(args.next().expect("new screenshot directory"));
     std::fs::create_dir(&output).unwrap();
     launch::run(move |desktop, cx| {
@@ -376,8 +429,9 @@ fn main() {
                     window_replay::benchmark(desktop, cx, mode, &output).await;
                     continue;
                 }
-                window_replay::wait_for_frame(handle, cx).await;
-                window_replay::wait_for_frame(handle, cx).await;
+                for _ in 0..2 {
+                    window_replay::prepare_frame(handle, cx, gpu).await;
+                }
                 if let Some(assertion) = command.strip_prefix("assert,") {
                     desktop.update(cx, |app, window, cx| app.assert_replay_state(assertion, window, cx)).unwrap();
                     continue;
@@ -410,8 +464,17 @@ fn main() {
                     continue;
                 }
                 handle.update(cx,|_,w,cx| {
-                    if let Some(name)=command.strip_prefix("shot,") {capture(w,&output.join(format!("{name}.png")));}
-                    else {input(&command,w,cx);}
+                    if let Some(name) = command.strip_prefix("shot,") {
+                        let path = output.join(format!("{name}.png"));
+                        #[cfg(feature = "replay-gpu")]
+                        if gpu {
+                            w.render_to_image().expect("GPUI GPU frame").save(path).unwrap();
+                            return;
+                        }
+                        capture(w, &path);
+                    } else {
+                        input(&command, w, cx);
+                    }
                 }).unwrap();
             }
             cx.update(|cx|cx.quit());
