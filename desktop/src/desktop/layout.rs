@@ -529,23 +529,25 @@ impl Desktop {
     }
     pub(super) fn message(&self, index: usize, n: usize, desktop: &Entity<Self>) -> Div {
         let m = &self.sessions[index].conversation.messages[n];
-        let mut message =
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .items_start()
-                .pb(px(32.))
-                .text_size(px(16.))
-                .line_height(px(24.))
-                .child(div().text_size(px(14.)).text_color(rgb(MUTED)).child(
-                    if m.identity.is_none() {
-                        "你 · 仅本地"
-                    } else {
-                        "你"
-                    },
-                ))
+        let author = div().text_size(px(14.)).text_color(rgb(MUTED));
+        let author = match &m.identity {
+            Some(id) => author
+                .id(id.event_ref)
+                .child("你")
+                .tooltip(Tooltip::text(format!("请求 {}", id.request_id)))
+                .into_any_element(),
+            None => author.child("你 · 仅本地").into_any_element(),
+        };
+        let mut message = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .items_start()
+            .pb(px(32.))
+            .text_size(px(16.))
+            .line_height(px(24.))
+            .child(author)
                 .child(selection::MessageText {
                     id: m.identity.as_ref().map_or_else(|| format!("local-{n}"), |id| format!("prompt-{}", id.event_ref)).into(),
                     text: m.text.clone().unwrap_or_else(|| "原问题暂不可恢复".into()).into(),
@@ -653,12 +655,22 @@ impl Desktop {
             for pending in &state.data.pending {
                 let request = pending.request_id;
                 let sending = state.sending.contains(&request);
+                let receipt_status = match pending
+                    .rejection
+                    .as_ref()
+                    .or_else(|| state.send_errors.get(&request))
+                {
+                    Some(error) => format!("{error} · 请求 {request}"),
+                    None => format!("请求 {request}"),
+                };
                 pending_list = pending_list.child(
                     row()
                         .gap(px(8.))
                         .text_color(rgb(MUTED))
                         .child(div().whitespace_nowrap().child(if sending {
                             "发送中"
+                        } else if pending.rejection.is_some() {
+                            "发送被拒绝"
                         } else {
                             "收件待核实"
                         }))
@@ -672,6 +684,7 @@ impl Desktop {
                         .when(!sending, |r| {
                             r.child(
                                 button(request, false)
+                                    .tooltip(Tooltip::text(receipt_status))
                                     .child("重试原发送")
                                     .on_mouse_down(MouseButton::Left, |_, window, _| {
                                         window.prevent_default()
@@ -733,7 +746,13 @@ impl Desktop {
                 row()
                     .gap(px(12.))
                     .text_color(rgb(MUTED))
-                    .child(div().flex_1().child(error.cloned().unwrap_or_default()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(error.cloned().unwrap_or_default()),
+                    )
                     .child(status)
                     .child(send_button),
             )

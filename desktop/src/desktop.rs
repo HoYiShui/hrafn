@@ -1,6 +1,6 @@
 use crate::{
     annotation::Annotation,
-    api::{Client, Discussion},
+    api::{Client, Discussion, SessionSource},
     chart::Chart,
 };
 use ely_core::forms::{InputEvent, TextInput};
@@ -96,7 +96,7 @@ impl Desktop {
         let mut app = Self::empty(cx);
         let mut config_error = None;
         match Client::from_env() {
-            Ok(Some((client, Some(sessions)))) => {
+            Ok(Some((client, SessionSource::Configured(sessions)))) => {
                 for id in sessions {
                     app.add_session(
                         format!("会话 {}", &id.to_string()[..8]),
@@ -106,7 +106,7 @@ impl Desktop {
                     );
                 }
             }
-            Ok(Some((client, None))) => app.discovery = Some(client),
+            Ok(Some((client, SessionSource::Discover))) => app.discovery = Some(client),
             Ok(None) => (),
             Err(error) => config_error = Some(error),
         }
@@ -116,7 +116,11 @@ impl Desktop {
         app.discover_sessions(window, cx);
         app.load_session(0, cx);
         app.start_refresh(window, cx);
-        cx.on_release(|app, cx| app.flush_drafts(cx)).detach();
+        let desktop = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = desktop.update(cx, |app, cx| app.flush_drafts(cx));
+            true
+        });
         cx.on_app_quit(|app, cx| {
             app.flush_drafts(cx);
             std::future::ready(())

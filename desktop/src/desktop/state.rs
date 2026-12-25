@@ -33,6 +33,8 @@ impl Draft {
 pub(super) struct PendingSend {
     pub request_id: Uuid,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<String>,
     draft_revision: u64,
 }
 
@@ -79,13 +81,25 @@ impl SessionState {
         let pending = PendingSend {
             request_id: Uuid::new_v4(),
             body,
+            rejection: None,
             draft_revision: self.draft.revision,
         };
         self.pending.push(pending.clone());
         Some(pending)
     }
 
-    pub fn remove_pending(&mut self, request_id: Uuid) -> Option<PendingSend> {
+    pub fn set_rejection(&mut self, request_id: Uuid, rejection: Option<String>) -> bool {
+        let Some(pending) = self.pending.iter_mut().find(|p| p.request_id == request_id) else {
+            return false;
+        };
+        if pending.rejection == rejection {
+            return false;
+        }
+        pending.rejection = rejection;
+        true
+    }
+
+    fn remove_pending(&mut self, request_id: Uuid) -> Option<PendingSend> {
         let index = self
             .pending
             .iter()
@@ -267,6 +281,47 @@ mod tests {
         let (_, restored_again) = StateStore::open(&root.0, 18000, session).unwrap();
         assert!(restored_again.pending.is_empty());
         assert!(restored_again.draft.text.is_empty());
+    }
+
+    #[test]
+    fn rejected_submission_keeps_original_marks_and_new_draft_across_restart() {
+        let root = TestDirectory(
+            env::temp_dir().join(format!("hrafn-desktop-rejection-{}", Uuid::new_v4())),
+        );
+        let session = Uuid::new_v4();
+        let (store, mut state) = StateStore::open(&root.0, 18000, session).unwrap();
+        let cutoff = 1_798_192_800_000;
+        let mark = Annotation {
+            direction: Direction::Long,
+            start_ms: cutoff - HOUR,
+            end_ms: cutoff,
+            entry: 90000,
+            take_profit: 93000,
+            stop_loss: 89000,
+        };
+        let discussion = Discussion::btc(cutoff, vec![mark]);
+        let body = serde_json::json!({"text":"原问题 A", "discussion":discussion}).to_string();
+        state
+            .draft
+            .replace("原问题 A".into(), Some(discussion.clone()));
+        let request = state.queue_submission(body.clone()).unwrap().request_id;
+        state.draft.replace("新草稿 B".into(), None);
+        let rejection = "Hrafn API returned HTTP 400";
+        assert!(state.set_rejection(request, Some(rejection.into())));
+        store.save(1, &state).unwrap();
+        drop(store);
+
+        let (_, mut restored) = StateStore::open(&root.0, 18000, session).unwrap();
+        let original = &restored.pending[0];
+        assert_eq!(original.rejection.as_deref(), Some(rejection));
+        assert_eq!(original.request_id, request);
+        assert_eq!(original.body, body);
+        assert_eq!(original.message().discussion, Some(discussion));
+        assert_eq!(restored.draft.text, "新草稿 B");
+        assert!(!restored.has_pending_draft());
+        assert!(restored.set_rejection(request, None));
+        assert!(!restored.reconcile_receipt(request, false).unwrap().1);
+        assert_eq!(restored.draft.text, "新草稿 B");
     }
 
     #[test]

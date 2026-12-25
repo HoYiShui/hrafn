@@ -3,7 +3,7 @@ use super::{
     *,
 };
 use crate::api::{Receipt, SendOutcome};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub(super) enum Continuity {
     Offline,
@@ -37,6 +37,7 @@ pub(super) struct OnlineDraft {
     pub data: SessionState,
     pub saving_error: Option<String>,
     pub sending: HashSet<Uuid>,
+    pub send_errors: HashMap<Uuid, String>,
     store: StateStore,
     generation: u64,
     saving: bool,
@@ -50,6 +51,7 @@ impl OnlineDraft {
             data,
             saving_error: None,
             sending: HashSet::new(),
+            send_errors: HashMap::new(),
             store,
             generation: 0,
             saving: false,
@@ -272,11 +274,17 @@ impl Desktop {
         if !state.sending.insert(request) {
             return;
         }
+        state.send_errors.remove(&request);
+        // A retry can become ambiguous if the process closes after posting it.
+        if state.data.set_rejection(request, None) {
+            state.generation += 1;
+        }
         let store = state.store.clone();
         let data = state.data.clone();
         let generation = state.generation;
         let task = cx.background_spawn(async move {
             store.save(generation, &data)?;
+            drop(store);
             Ok::<_, std::io::Error>(match submission {
                 Submission::New => client.send(session, request, &pending.body),
                 Submission::Retry => client.retry_submission(session, request, &pending.body),
@@ -292,20 +300,20 @@ impl Desktop {
                     Ok(SendOutcome::Accepted(receipt)) => {
                         app.record_receipt(index, request, receipt, cx)
                     }
-                    Ok(SendOutcome::Rejected(error)) if matches!(submission, Submission::New) => {
-                        state.data.remove_pending(request);
-                        state.generation += 1;
-                        s.error = Some(error);
-                        app.save_draft(index, cx);
+                    Ok(SendOutcome::Rejected(error)) => {
+                        if state.data.set_rejection(request, Some(error)) {
+                            state.generation += 1;
+                            app.save_draft(index, cx);
+                        }
                     }
-                    Ok(SendOutcome::Rejected(error) | SendOutcome::Unconfirmed(error)) => {
+                    Ok(SendOutcome::Unconfirmed(error)) => {
                         if state
                             .data
                             .pending
                             .iter()
                             .any(|pending| pending.request_id == request)
                         {
-                            s.error = Some(error);
+                            state.send_errors.insert(request, error);
                         }
                     }
                     Err(error) => {
@@ -340,7 +348,9 @@ impl Desktop {
             .skip(start)
             .take(len)
             .enumerate()
-            .filter(|(_, pending)| !state.sending.contains(&pending.request_id))
+            .filter(|(_, pending)| {
+                pending.rejection.is_none() && !state.sending.contains(&pending.request_id)
+            })
             .take(8)
             .map(|(offset, pending)| {
                 state.next_receipt = (start + offset + 1) % len;
@@ -385,14 +395,15 @@ impl Desktop {
         receipt: Receipt,
         cx: &mut Context<Self>,
     ) {
+        self.sync_draft(index, cx);
         let s = &mut self.sessions[index];
-        s.capture_draft(cx);
         let composing = s.field.read(cx).edits().1;
         let state = s.continuity.online_mut().expect("loaded draft");
         let Some((pending, clear_draft)) = state.data.reconcile_receipt(request, composing) else {
             return;
         };
         state.generation += 1;
+        state.send_errors.remove(&request);
         if clear_draft {
             s.field.update(cx, |f, cx| f.set_text("", cx));
             if let Some(chart) = &s.chart {
@@ -403,7 +414,6 @@ impl Desktop {
             }
         }
         let message = pending.message();
-        s.error = None;
         s.conversation.merge(Message::from_receipt(
             request,
             receipt,

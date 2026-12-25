@@ -222,10 +222,9 @@ impl Client {
         };
         match self.get_receipt(session, request) {
             Ok(Some(receipt)) => SendOutcome::Accepted(receipt),
-            Ok(None) => SendOutcome::Unconfirmed(format!("尚未查到收件回执 · {initial_error}")),
-            Err(error) => {
-                SendOutcome::Unconfirmed(format!("收件待核实 · {initial_error} · {error}"))
-            }
+            Ok(None) => SendOutcome::Unconfirmed(initial_error),
+            Err(error) if error == initial_error => SendOutcome::Unconfirmed(error),
+            Err(error) => SendOutcome::Unconfirmed(format!("{initial_error} · 查询回执时 {error}")),
         }
     }
 
@@ -314,10 +313,19 @@ mod tests {
         response: Option<(&'static str, serde_json::Value)>,
     }
 
-    fn api_for_tests(responses: Vec<(String, &'static str, serde_json::Value)>) -> (Client, thread::JoinHandle<()>) {
-        serve_for_tests(responses.into_iter().map(|(path, status, body)| Exchange {
-            path, submission: None, response: Some((status, body)),
-        }).collect())
+    fn api_for_tests(
+        responses: Vec<(String, &'static str, serde_json::Value)>,
+    ) -> (Client, thread::JoinHandle<()>) {
+        serve_for_tests(
+            responses
+                .into_iter()
+                .map(|(path, status, body)| Exchange {
+                    path,
+                    submission: None,
+                    response: Some((status, body)),
+                })
+                .collect(),
+        )
     }
 
     fn serve_for_tests(exchanges: Vec<Exchange>) -> (Client, thread::JoinHandle<()>) {
@@ -327,26 +335,52 @@ mod tests {
         let worker = thread::spawn(move || {
             for exchange in exchanges {
                 let (mut connection, _) = listener.accept().unwrap();
-                connection.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                connection
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
                 let mut reader = BufReader::new(&mut connection);
                 let mut request_line = String::new();
                 reader.read_line(&mut request_line).unwrap();
-                let method = if exchange.submission.is_some() { "POST" } else { "GET" };
-                assert_eq!(request_line.trim_end(), format!("{method} {} HTTP/1.1", exchange.path));
-                let headers = reader.by_ref().lines().map(Result::unwrap)
-                    .take_while(|line| !line.is_empty()).collect::<Vec<_>>();
-                assert!(headers.iter().any(|line| line.eq_ignore_ascii_case("authorization: Bearer synthetic")));
+                let method = if exchange.submission.is_some() {
+                    "POST"
+                } else {
+                    "GET"
+                };
+                assert_eq!(
+                    request_line.trim_end(),
+                    format!("{method} {} HTTP/1.1", exchange.path)
+                );
+                let headers = reader
+                    .by_ref()
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty())
+                    .collect::<Vec<_>>();
+                assert!(
+                    headers
+                        .iter()
+                        .any(|line| line.eq_ignore_ascii_case("authorization: Bearer synthetic"))
+                );
                 if let Some((request, body)) = exchange.submission {
-                    assert!(headers.iter().any(|line| line.eq_ignore_ascii_case(&format!("Idempotency-Key: {request}"))));
-                    let len = headers.iter().find_map(|line| {
-                        let (header, value) = line.split_once(':')?;
-                        header.eq_ignore_ascii_case("Content-Length").then(|| value.trim().parse::<usize>().unwrap())
-                    }).unwrap();
+                    assert!(headers.iter().any(|line| {
+                        line.eq_ignore_ascii_case(&format!("Idempotency-Key: {request}"))
+                    }));
+                    let len = headers
+                        .iter()
+                        .find_map(|line| {
+                            let (header, value) = line.split_once(':')?;
+                            header
+                                .eq_ignore_ascii_case("Content-Length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap();
                     let mut actual = vec![0; len];
                     reader.read_exact(&mut actual).unwrap();
                     assert_eq!(actual, body.as_bytes());
                 }
-                let Some((status, body)) = exchange.response else { continue; };
+                let Some((status, body)) = exchange.response else {
+                    continue;
+                };
                 let body = body.to_string();
                 write!(
                     connection,
@@ -452,6 +486,96 @@ mod tests {
         assert_eq!(
             client.get_discussion_candles(&discussion).unwrap_err(),
             "No closed BTC candles at this cutoff"
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn lost_send_response_is_reconciled_by_receipt_without_another_post() {
+        let session = Uuid::new_v4();
+        let request = Uuid::new_v4();
+        let event = Uuid::new_v4();
+        let body = r#"{"text":"原问题"}"#;
+        let accepted = json!({"schema_version":1,"kind":"accepted","event_ref":event,"scope_ref":"original","seq":42});
+        let receipt = |status, response| Exchange {
+            path: format!("/v1/receipts/{request}?scope=session:{session}"),
+            submission: None,
+            response: Some((status, response)),
+        };
+        let (client, worker) = serve_for_tests(vec![
+            Exchange {
+                path: format!("/v1/messages?scope=session:{session}"),
+                submission: Some((request, body.into())),
+                response: None,
+            },
+            Exchange {
+                response: None,
+                ..receipt("200 OK", accepted.clone())
+            },
+            receipt("200 OK", accepted.clone()),
+            receipt("200 OK", accepted.clone()),
+            receipt("200 OK", accepted),
+        ]);
+        assert!(matches!(
+            client.send(session, request, body),
+            SendOutcome::Unconfirmed(error) if error == "Hrafn API request failed"
+        ));
+        for _ in 0..2 {
+            let receipt = client.get_receipt(session, request).unwrap().unwrap();
+            assert_eq!((receipt.event_ref, receipt.seq), (event, 42));
+        }
+        assert!(
+            matches!(client.retry_submission(session, request, body), SendOutcome::Accepted(receipt) if receipt.event_ref == event)
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn explicit_http_rejection_has_a_distinct_outcome() {
+        let session = Uuid::new_v4();
+        let request = Uuid::new_v4();
+        let body = r#"{"text":"原问题 A"}"#;
+        let (client, worker) = serve_for_tests(vec![Exchange {
+            path: format!("/v1/messages?scope=session:{session}"),
+            submission: Some((request, body.into())),
+            response: Some(("400 Bad Request", json!({"error":"INVALID_MESSAGE"}))),
+        }]);
+        assert!(
+            matches!(client.send(session, request, body), SendOutcome::Rejected(error) if error == "Hrafn API returned HTTP 400")
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn explicit_retry_checks_receipt_first_and_reuses_exact_key_and_body() {
+        let session = Uuid::new_v4();
+        let request = Uuid::new_v4();
+        let event = Uuid::new_v4();
+        let body = r#"{ "text": "原问题" }"#;
+        let receipt = |status, response| Exchange {
+            path: format!("/v1/receipts/{request}?scope=session:{session}"),
+            submission: None,
+            response: Some((status, response)),
+        };
+        let (client, worker) = serve_for_tests(vec![
+            receipt("503 Service Unavailable", json!({"error":"UNAVAILABLE"})),
+            receipt("404 Not Found", json!({"error":"NOT_FOUND"})),
+            Exchange {
+                path: format!("/v1/messages?scope=session:{session}"),
+                submission: Some((request, body.into())),
+                response: Some((
+                    "201 Created",
+                    json!({"schema_version":1,"kind":"accepted",
+                    "event_ref":event,"scope_ref":"original","seq":43}),
+                )),
+            },
+        ]);
+        assert!(matches!(
+            client.retry_submission(session, request, body),
+            SendOutcome::Unconfirmed(_)
+        ));
+        assert!(
+            matches!(client.retry_submission(session, request, body), SendOutcome::Accepted(receipt) if receipt.event_ref == event)
         );
         worker.join().unwrap();
     }

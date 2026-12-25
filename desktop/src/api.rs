@@ -29,8 +29,13 @@ pub struct Client {
     authorization: HeaderValue,
 }
 
+pub enum SessionSource {
+    Configured(Vec<Uuid>),
+    Discover,
+}
+
 impl Client {
-    pub fn from_env() -> Result<Option<(Self, Option<Vec<Uuid>>)>, String> {
+    pub fn from_env() -> Result<Option<(Self, SessionSource)>, String> {
         let sessions = read_env("HRAFN_DESKTOP_SESSIONS")?
             .map(|refs| parse_session_refs(&refs))
             .transpose()?;
@@ -69,7 +74,7 @@ impl Client {
                 port,
                 authorization,
             },
-            sessions,
+            sessions.map_or(SessionSource::Discover, SessionSource::Configured),
         )))
     }
 
