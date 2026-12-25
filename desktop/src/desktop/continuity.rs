@@ -45,6 +45,16 @@ pub(super) struct OnlineDraft {
     next_receipt: usize,
 }
 
+impl Drop for OnlineDraft {
+    fn drop(&mut self) {
+        // Direct GPUI window removal can release the view before on_app_quit.
+        // The store serializes with any in-flight write and skips saved generations.
+        if self.store.save(self.generation, &self.data).is_err() {
+            eprintln!("退出时未能保存最后一次草稿修改");
+        }
+    }
+}
+
 impl OnlineDraft {
     fn new(store: StateStore, data: SessionState) -> Self {
         Self {
@@ -498,6 +508,28 @@ enum Submission {
 mod tests {
     use super::{Annotation, Discussion, draft_cutoff};
     use crate::annotation::Direction;
+
+    #[test]
+    fn releasing_view_flushes_last_edit_even_if_a_previous_write_is_pending() {
+        use super::{OnlineDraft, StateStore, Uuid};
+        let session = Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("hrafn-flush-{session}"));
+        let (store, data) = StateStore::open(&root, 8000, session).unwrap();
+        let mut draft = OnlineDraft::new(store.clone(), data);
+        draft.data.draft.replace("止".into(), None);
+        draft.generation = 1;
+        draft.saving = true;
+        let earlier = draft.data.clone();
+        draft.data.draft.replace("止损".into(), None);
+        draft.generation += 1;
+        drop(draft);
+        store.save(1, &earlier).unwrap();
+        drop(store);
+        let (store, recovered) = StateStore::open(&root, 8000, session).unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(recovered.draft.text, "止损");
+    }
 
     #[test]
     fn restored_marks_keep_cutoff_until_a_drawing_is_added_or_edited() {
