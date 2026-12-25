@@ -3,6 +3,7 @@ import { z } from "zod";
 import { general_assistant_content, parse_general_reply, TruncatedMessageError } from "../../contracts/general.js";
 import { parse_session_reply, session_assistant_content } from "../../contracts/conversation.js";
 import { is_local_messages_client_id } from "./model-credentials.js";
+import { read_messages_stream } from "./messages-stream.js";
 import { parse_json_with_unique_keys } from "../../contracts/strict-json.js";
 import type { ModelSelection } from "../../contracts/model-config.js";
 
@@ -38,8 +39,28 @@ function reject_credential_echo(response_json: string, base_url: string, key: st
   }
 }
 
+function get_safe_preview(parts: readonly string[], key: string | undefined) {
+  const text = parts.join("\n");
+  let end = text.length;
+  if (key) {
+    if (text.includes(key) || parts.join("").includes(key)) throw new Error("Credential in model reply");
+    // Hold a possible prefix of a credential until the next delta disambiguates it.
+    const prefix_limit = Math.min(key.length - 1, text.length);
+    for (let size = prefix_limit; size > 0; size--) {
+      if (!text.endsWith(key.slice(0, size))) continue;
+      end -= size;
+      break;
+    }
+  }
+  const preview = text.slice(0, Math.min(end, 4096));
+  if (preview.includes("\0")) return "";
+  const last = preview.charCodeAt(preview.length - 1);
+  const safe = last >= 0xd800 && last <= 0xdbff ? preview.slice(0, -1) : preview;
+  return safe.isWellFormed() ? safe : "";
+}
+
 export async function send_messages(target: { base_url: string; api_key: string }, selection: ModelSelection,
-  request_json: string, scope: "general" | "session" | "probe", shutdown: AbortSignal) {
+  request_json: string, scope: "general" | "session" | "probe", shutdown: AbortSignal, publish_preview?: (text: string) => void) {
   const signal = AbortSignal.any([shutdown, AbortSignal.timeout(selection.timeout_ms)]);
   const { base_url, api_key } = target;
   let dispatched = false;
@@ -49,15 +70,26 @@ export async function send_messages(target: { base_url: string; api_key: string 
     signal.throwIfAborted();
     dispatched = true;
     const response = await fetch(base_url.replace(/\/$/, "") + "/v1/messages", {
-      method: "POST", redirect: "error", signal, body: request_json,
-      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": api_key },
+      method: "POST", redirect: "error", signal,
+      body: publish_preview ? JSON.stringify({ ...body, stream: true }) : request_json,
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": api_key,
+        ...(publish_preview && { accept: "text/event-stream, application/json" }) },
     });
     if (!response.ok) {
       await response.body?.cancel();
       return { kind: response.status === 429 || response.status >= 500 ? "unavailable" as const : "failed" as const };
     }
-    const response_json = await response.text();
-    reject_credential_echo(response_json, base_url, api_key);
+    const media_type = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+    const check_echo = (json: string) => reject_credential_echo(json, base_url, api_key);
+    const key = is_local_messages_client_id(base_url, api_key) ? undefined : api_key;
+    const response_json = publish_preview && response.body && media_type === "text/event-stream"
+      ? await read_messages_stream(response.body, check_echo, (parts, visible) => {
+        const preview = get_safe_preview(parts, key);
+        publish_preview(visible ? preview : "");
+      })
+      : await response.text();
+    signal.throwIfAborted();
+    check_echo(response_json);
     if (scope === "probe") {
       probe_reply.parse(JSON.parse(response_json));
       return { kind: "reply" as const, reply: { response_json: "", tools: [] } };

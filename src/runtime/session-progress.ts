@@ -1,0 +1,100 @@
+import type { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
+import { api_principal } from "../adapters/http/protocol.js";
+import { get_pending_model_call } from "../agent/loop.js";
+import type { SessionTool } from "../contracts/conversation.js";
+import { define_operation } from "../store/db-operation.js";
+import { get_effective_model_config } from "../store/model-config.js";
+import { is_session_model_input_authorized, session_telegram_access } from "../tool_runtime/conversation.js";
+import { client_scope_operations } from "./client-scopes.js";
+import { session_preview_binding } from "./session-preview.js";
+
+const visible_tools = {
+  get_candles: "查询 K 线",
+  get_market_snapshot: "查询市场快照",
+  build_session_context: "读取会话上下文",
+  search_context: "搜索会话记录",
+  list_episodes: "列出交易阶段",
+  get_episode: "读取交易阶段",
+  list_watches: "列出观察",
+  get_proposal_view: "读取提案展示",
+  create_proposal: "创建提案",
+  replace_proposal_items: "修改提案项",
+  record_order_confirmation: "记录用户选择",
+  record_evidence: "保存证据",
+  record_fact_attribution: "记录事实归属",
+  record_memory: "保存记忆",
+  register_watch: "登记观察",
+  cancel_watch: "取消观察",
+  record_clarification_resolution: "记录澄清结论",
+} satisfies Partial<Record<SessionTool["tool_name"], string>>;
+const visible_tool_names = Object.keys(visible_tools);
+
+const tool_progress = z.object({
+  tool_call_ref: z.uuid(),
+  tool_name: z.custom<keyof typeof visible_tools>(name => typeof name === "string" && Object.hasOwn(visible_tools, name)),
+  status: z.enum(["running", "succeeded", "failed", "response_lost"]),
+  started_at_ms: z.int().nonnegative(),
+  finished_at_ms: z.int().nonnegative().nullable(),
+});
+
+type ProgressStage = "received" | "processing" | "failed" | "completed" | "withdrawn";
+
+function list_session_tool_progress(db: DatabaseSync, event_ref: string) {
+  return db.prepare(`SELECT t.id AS tool_call_ref, t.tool_name, t.status, t.created_at AS started_at_ms,
+    t.finished_at AS finished_at_ms
+    FROM tool_calls t JOIN agent_steps step ON step.id=t.step_id
+    JOIN inbox_events e ON e.id=t.input_id AND e.run_id=step.run_id
+    JOIN agent_runs r ON r.id=e.run_id AND r.scope_id=e.scope_id
+    WHERE t.input_id=? AND t.tool_name IN (${visible_tool_names.map(() => "?").join(",")}) AND t.canonical_call_id IS NULL
+      AND NOT (r.error_json->>'$.kind' IS 'access_denied' AND r.error_json->>'$.model_call_ref' IS t.model_call_id)
+    ORDER BY t.created_at, t.id`).all(event_ref, ...visible_tool_names).map(row => {
+    const tool = tool_progress.parse(row);
+    return { ...tool, label: visible_tools[tool.tool_name] };
+  });
+}
+
+const get_client_result = client_scope_operations.get_client_result;
+const progress_request = z.intersection(get_client_result.input, z.object({ preview_binding: session_preview_binding.optional(),
+  telegram: session_telegram_access.optional() }));
+
+function is_session_preview_authorized(db: DatabaseSync, args: z.infer<typeof progress_request>) {
+  if (!args.preview_binding) return false;
+  const { claim, model_call_ref } = args.preview_binding;
+  const { scope } = claim;
+  if (scope.kind !== "session" || scope.scope_ref !== args.scope_ref) return false;
+  try {
+    const call = get_pending_model_call(db, claim, model_call_ref);
+    if (call.input.active_input_ref !== args.event_ref || get_effective_model_config(db).kind === "disabled") return false;
+    const is_pending = db.prepare("SELECT 1 FROM inbox_events WHERE id=? AND run_id=? AND semantic_status='pending'");
+    if (!call.input.visible_input_refs.every(ref => is_pending.get(ref, claim.run_ref))) return false;
+    return is_session_model_input_authorized(db, { api_enabled: true, telegram: args.telegram ?? null },
+      { ...claim, scope }, Date.now(), { input_ref: args.event_ref, visible_input_refs: call.input.visible_input_refs,
+        request_json: call.request_json, model_call_ref, include_watch_cancellations: false });
+  } catch {
+    // A stale claim or a context we can no longer validate must remove the live preview.
+    return false;
+  }
+}
+
+export const session_progress_operations = {
+  get_session_progress: define_operation("read", progress_request, (db, args) => {
+    const { event_ref, scope_ref } = args;
+    const input = db.prepare(`SELECT e.run_id, e.semantic_status, e.processing_json->>'$.kind' AS disposition
+      FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
+      JOIN trading_sessions s ON s.id=c.session_id AND s.status='active'
+      JOIN trading_systems system ON system.id=s.system_id AND system.status<>'archived'
+      WHERE e.id=? AND e.scope_id=? AND e.source='http' AND e.kind='user_message' AND e.principal_json=?`)
+      .get(event_ref, scope_ref, JSON.stringify(api_principal));
+    if (!input) return null;
+    const received = input.run_id === null && input.semantic_status === "pending";
+    const result = received ? { state: "pending" as const } : get_client_result.run(db, args);
+    if (!result) return null;
+    const stage: ProgressStage = input.disposition === "withdrawn_text" ? "withdrawn"
+      : received ? "received" : result.state === "pending" ? "processing"
+        : result.state === "failed" ? "failed" : "completed";
+    const tools = stage === "withdrawn" ? [] : list_session_tool_progress(db, event_ref);
+    return { result: { ...result, progress: { stage, tools } },
+      preview_allowed: stage === "processing" && is_session_preview_authorized(db, args) };
+  }),
+};

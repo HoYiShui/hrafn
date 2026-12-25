@@ -1,14 +1,16 @@
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { api_principal } from "../adapters/http/protocol.js";
 import { reject_http, type ApiRequest } from "../adapters/http/server.js";
 import { send_messages } from "../adapters/llm/messages.js";
 import type { TelegramAccess } from "../adapters/telegram/protocol.js";
-import { get_pending_model_call } from "../agent/loop.js";
+import { get_pending_model_call, has_model_stream_dispatch, record_model_stream_dispatch } from "../agent/loop.js";
 import { open_provider_registry } from "../config/providers.js";
 import { run_model_binding, type ModelSelection } from "../contracts/model-config.js";
 import { provider_test_timeout_ms } from "../contracts/model-provider.js";
 import { run_claim, verify_run_claim } from "../runtime/run_lifecycle.js";
+import type { SessionPreviews } from "../runtime/session-preview.js";
 import { run_transaction } from "../store/db-connection.js";
 import { is_database_busy } from "../store/db-protocol.js";
 import { get_effective_model_config } from "../store/model-config.js";
@@ -43,7 +45,7 @@ export async function test_provider_model(directory: string, selection: ModelSel
 }
 
 export async function route_model_invocation(db: DatabaseSync, directory: string, http: ApiRequest,
-  core_instance: string, api_enabled: boolean, telegram?: TelegramAccess) {
+  core_instance: string, api_enabled: boolean, telegram?: TelegramAccess, previews?: SessionPreviews) {
   if (http.method !== "POST" || http.has_query) reject_http(404, "NOT_FOUND");
   const parsed = invocation.safeParse(await http.read_json());
   if (!parsed.success) reject_http(400, "INVALID_MODEL_CALL");
@@ -55,7 +57,7 @@ export async function route_model_invocation(db: DatabaseSync, directory: string
   const channels = { api_enabled, telegram: telegram
     ? { source: telegram.source, users: [...telegram.users], chats: [...telegram.chats] } : null };
   try {
-    // Only the synchronous handoff runs under the authorization lock. Wait for the reply after COMMIT.
+    // Validate and reserve the streamed call in the same transaction. Send it only after COMMIT.
     const result = run_transaction(db, "write", 1, undefined, () => {
       const call = get_pending_model_call(db, claim, model_call_ref);
       const work = { scope, run_ref, claim_generation };
@@ -72,11 +74,29 @@ export async function route_model_invocation(db: DatabaseSync, directory: string
       if (binding.selection.model !== call.model || (binding.kind === "managed" && binding.scope &&
           (scope.kind !== "session" || scope.session_ref !== binding.scope.session_ref))) reject_http(403, "MODEL_DENIED");
       if (get_effective_model_config(db).kind === "disabled") return unavailable;
-      verify_run_claim(db, claim);
+      const now = verify_run_claim(db, claim);
+      if (scope.kind === "session" && has_model_stream_dispatch(db, run_ref, call.step_ref)) {
+        return { kind: "response_lost" } as const;
+      }
+      const input_ref = access.input_ref;
+      if (previews && scope.kind === "session" && api_enabled && db.prepare(`SELECT 1 FROM inbox_events
+        WHERE id=? AND scope_id=? AND run_id=? AND source='http' AND kind='user_message' AND semantic_status='pending' AND principal_json=?`)
+        .get(input_ref, scope.scope_ref, run_ref, JSON.stringify(api_principal))) {
+        const selection = binding.selection;
+        const target = open_provider_registry(directory).get_invocation_target(selection);
+        if (!target) return unavailable;
+        http.signal.throwIfAborted();
+        record_model_stream_dispatch(db, run_ref, call.step_ref, model_call_ref, now);
+        return async () => {
+          const preview = previews.start(input_ref, { claim: { ...claim, scope }, model_call_ref });
+          try { return await send_messages(target, selection, call.request_json, "session", http.signal, preview.publish); }
+          finally { preview.close(); }
+        };
+      }
       try { return invoke_model(directory, binding.selection, call.request_json, scope.kind, http.signal); }
       catch { return unavailable; }
     });
-    return { status: 200, body: await result };
+    return { status: 200, body: await (typeof result === "function" ? result() : result) };
   } catch (error) {
     if (is_database_busy(error)) reject_http(503, "CORE_UNAVAILABLE");
     reject_http(403, "MODEL_DENIED");

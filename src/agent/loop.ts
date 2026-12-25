@@ -80,6 +80,15 @@ function append_checkpoint(db: DatabaseSync, run: RunRef, step: StepRef, state: 
   return id;
 }
 
+export function has_model_stream_dispatch(db: DatabaseSync, run_ref: RunRef, step_ref: StepRef): boolean {
+  return !!db.prepare(`SELECT 1 FROM checkpoints WHERE run_id=? AND step_id=? AND state_json->>'$.kind'='model_stream_dispatch'`)
+    .get(run_ref, step_ref);
+}
+
+export function record_model_stream_dispatch(db: DatabaseSync, run_ref: RunRef, step_ref: StepRef, model_call_ref: string, now: number) {
+  append_checkpoint(db, run_ref, step_ref, { version: 1, kind: "model_stream_dispatch", model_call_ref }, now);
+}
+
 function start_step(db: DatabaseSync, run: RunRef, kind: "input_boundary" | "model", now: number): StepRef {
   const id = step_ref.parse(randomUUID());
   const boundary = kind === "input_boundary";
@@ -170,7 +179,8 @@ function record_model_failure(db: DatabaseSync, claim: RunClaim, row: ModelRow, 
 }
 
 function fail_model_step_if_terminal(db: DatabaseSync, claim: RunClaim, step: StepRef, reason?: z.infer<typeof model_failure>) {
-  const exhausted = reason === "max_tokens" || db.prepare(`SELECT 1 FROM checkpoints WHERE run_id=? AND step_id=?
+  const exhausted = reason === "max_tokens" || (reason === "response_lost" && has_model_stream_dispatch(db, claim.run_ref, step))
+    || db.prepare(`SELECT 1 FROM checkpoints WHERE run_id=? AND step_id=?
     AND json_extract(state_json,'$.kind') IN ('failed','response_lost') LIMIT 1 OFFSET 2`).get(claim.run_ref, step);
   if (!exhausted) return false;
   const unavailable = reason === "unavailable" || reason === "response_lost";
@@ -380,7 +390,7 @@ export function get_pending_model_call(db: DatabaseSync, claim: RunClaim, call: 
   if (!row || row.model_call_ref !== call || row.provider !== "anthropic" ||
       row.status !== "running" || row.step_status !== "running") throw new Error("Unbound model request");
   const { input } = get_binding(claim, row);
-  return { input, model: row.model, request_json: row.request_json };
+  return { input, step_ref: row.step_ref, model: row.model, request_json: row.request_json };
 }
 
 export function get_pending_tool_batch(db: DatabaseSync, claim: RunClaim) {

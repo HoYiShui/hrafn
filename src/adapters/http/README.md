@@ -98,6 +98,43 @@
 
 [CLI](../../cli/README.md) 使用同一 API。`GET /v1/results/<id>` 按原回执身份查回 General 或 Session 输入的 `event_ref` 和 `state`。Session 普通文本已收件但尚未纳入 Run 时也返回 `404`。用 `?scope=session:<session_ref>` 先查收件，再查 `pending`、`failed`、`no_reply` 或 `reply`。Telegram 查询另带 `telegram_user_id`。见[结果与恢复](../../../docs/SESSION_CONVERSATION.md#看结果决定下一步)。
 
+### 桌面输入进度
+
+桌面用原 `Idempotency-Key` 请求 `GET /v1/results/<id>?scope=session:<session_ref>&progress=1`。和普通结果查询使用同一个 Bearer 令牌、请求身份和 scope。`progress=1` 只接受 HTTP Session 输入。旧客户端省略该参数，保留原响应，包括入 Run 前的 `404`。加参数后，已收件的普通文本在入 Run 前返回 `200`。
+
+```json
+{
+  "schema_version": 1,
+  "kind": "result",
+  "event_ref": "a2f78183-c4d1-4c33-8be2-45f1de56a8f0",
+  "state": "pending",
+  "progress": {
+    "stage": "processing",
+    "tools": [
+      {
+        "tool_call_ref": "d2ce28fc-5b21-4a09-9858-21b5c7af513b",
+        "tool_name": "get_candles",
+        "label": "查询 K 线",
+        "status": "succeeded",
+        "started_at_ms": 1770000000000,
+        "finished_at_ms": 1770000000110
+      }
+    ],
+    "preview": {
+      "attempt": "a69c00e4-e32d-4b1e-9467-f6fee503526d",
+      "revision": 2,
+      "text": "BTC 的近期走势"
+    }
+  }
+}
+```
+
+- `progress.stage` 为 `received`、`processing`、`failed`、`completed` 或 `withdrawn`。`state` 仍为 `pending`、`failed`、`no_reply` 或 `reply`。最终回复使用原有 `text` 和 `delivery`，失败仍可带 `notice`。
+- `tools` 是完整快照，按开始时间和调用身份排序。同一次调用按 `tool_call_ref` 更新。列表来自 [Session 业务工具白名单](../../runtime/session-progress.ts)，包含行情、会话记录、提案、观察等工具。`label` 是可直接展示的固定名称，`status` 为 `running`、`succeeded`、`failed` 或 `response_lost`。运行中的 `finished_at_ms` 是 `null`。内部收尾 `record_input_processing` 不在列表中。
+- 在支持 Messages SSE 的隔离 Core 开发实例设置 `HRAFN_SESSION_MESSAGES_STREAM=true`。默认关闭。普通 `POST /v1/messages?scope=session:<session_ref>` 文本即可触发，无需附件。Core 使用 Session 选定的供应方，并在同一次上游调用中接受完整 JSON 或 Messages SSE。只有上游 `text_delta` 产生增量预览。若模型用 `record_input_processing` 提交回复，该正文随正式结果返回。
+- `preview` 是可选字段。`attempt` 是本次生成的不透明身份，`revision` 从 1 开始并随正文更新递增。`text` 是本次可展示正文的完整临时快照。新尝试替换旧尝试，字段缺失时清除旧预览。失败、撤回、授权变化、工具批次或 Core 重启均可能清除预览。只有结果 `state: "reply"` 的顶层 `text` 是权威正文。Core 中断后，已提交的结果仍可查询。若流式派发已登记但完整回复未提交，恢复时会报告失败并保留原输入和调用身份。
+- 在途可每 80–100 毫秒查一次，同一输入保持至多一个待完成查询。取消跟随后忽略先前查询的回包；同一 `attempt` 忽略较小的 `revision`。重连只查询原 ID 和 scope，无需重新发送。到达终态后用同一授权结果核对最终正文。
+
 普通客户端用 `POST /v1/sessions/<session_ref>` 提交 `withdraw_text` 或 `finish_text`。请求头带新的 `Idempotency-Key`，正文的 `input_ref` 填原收件回执的 `event_ref`。
 
 ## 订单展示与选择

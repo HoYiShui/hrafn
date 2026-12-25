@@ -20,8 +20,9 @@ import { current_watch_input } from "../watch/lifecycle.js";
 import { apply_session_tool, type SessionOrigin } from "./session-effects.js";
 import { apply_order_tool } from "./order-proposals.js";
 
-const channels = z.strictObject({ api_enabled: z.boolean(), core_instance: z.uuid(),
-  telegram: z.strictObject({ source: z.string(), users: z.array(telegram_user_id), chats: z.array(z.string()) }).nullable() });
+export const session_telegram_access = z.strictObject({ source: z.string(), users: z.array(telegram_user_id), chats: z.array(z.string()) }).nullable();
+const channels = z.strictObject({ api_enabled: z.boolean(), core_instance: z.uuid(), telegram: session_telegram_access });
+type SessionChannels = Pick<z.infer<typeof channels>, "api_enabled" | "telegram">;
 const access_request = channels.extend({ work: session_access_request });
 const invocation = channels.extend({ request: session_request });
 const commit_request = invocation.extend({ simulate: z.boolean().optional(), market_result: public_market_result.optional(),
@@ -42,7 +43,7 @@ function verify_work(db: DatabaseSync, { scope, run_ref, claim_generation }: Wor
   return { claim, now: verify_run_claim(db, claim) };
 }
 
-function get_origin(db: DatabaseSync, { api_enabled, telegram }: z.infer<typeof channels>, { scope }: Work,
+function get_origin(db: DatabaseSync, { api_enabled, telegram }: SessionChannels, { scope }: Work,
   input_ref: string, run: string | null, now: number): SessionOrigin | null {
   const row = session_row.safeParse(db.prepare(`SELECT s.system_id system_ref,s.default_version_id version_ref,s.route_json,
     e.source,e.kind,e.seq,e.principal_json,e.payload_json,owner.source owner_source,json_extract(owner.principal_json,'$.id') owner_id,
@@ -80,6 +81,12 @@ function get_origin(db: DatabaseSync, { api_enabled, telegram }: z.infer<typeof 
   if (!target.success || target.data.topic.kind !== "topic" || !telegram.chats.includes(target.data.chat_id)) return null;
   if (!watch && (!topic_message.safeParse(payload).success || !isDeepStrictEqual(payload.target, target.data))) return null;
   return { ...input_origin, input: { ...common, channel: "telegram" }, target: target.data };
+}
+
+export function is_session_model_input_authorized(db: DatabaseSync, access: SessionChannels, work: Work, now: number,
+  model: { input_ref: string; visible_input_refs: readonly string[]; request_json: string; model_call_ref: string; include_watch_cancellations: boolean }) {
+  return model.visible_input_refs.every(ref => get_origin(db, access, work, ref, work.run_ref, now))
+    && is_model_session_context_current(db, work.scope.session_ref, model.input_ref, model.request_json, model);
 }
 
 function get_identity(request: SessionTool) {
@@ -193,9 +200,10 @@ function get_session_access(db: DatabaseSync, args: z.infer<typeof access_reques
     const { active_input_ref: input_ref, visible_input_refs } = snapshot;
     const revoked = prior.status === "succeeded" && is_session_batch_revoked(db, work.run_ref, z.uuid().parse(prior.id));
     const batch = prior.status === "succeeded" && !revoked ? get_pending_tool_batch(db, claim) : null;
-    const allowed = !revoked && input_ref !== null && visible_input_refs.every(ref => get_origin(db, args, work, ref, work.run_ref, now))
-      && is_model_session_context_current(db, work.scope.session_ref, input_ref, z.string().parse(prior.request_json),
-        { model_call_ref: z.uuid().parse(prior.id), include_watch_cancellations: !!batch });
+    const allowed = !revoked && input_ref !== null && is_session_model_input_authorized(db, args, work, now, {
+      input_ref, visible_input_refs, request_json: z.string().parse(prior.request_json),
+      model_call_ref: z.uuid().parse(prior.id), include_watch_cancellations: !!batch,
+    });
     if (!allowed && batch && batch.tools.some(call => call.status === "running" || call.status === "unregistered")) {
       // Persist the refusal with the local registrations so losing the access response cannot revive the remaining calls.
       const error = JSON.stringify({ kind: "access_denied", model_call_ref: batch.model_call_ref });

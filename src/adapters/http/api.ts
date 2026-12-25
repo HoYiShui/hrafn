@@ -10,6 +10,7 @@ import type { TelegramPollStatus } from "../telegram/poll.js";
 import { health_choice } from "../../delivery/health.js";
 import type { Database } from "../../store/db.js";
 import { get_inbound_receipt, record_inbound_event, type IngressAuthorization } from "../../runtime/ingress.js";
+import type { SessionPreviews } from "../../runtime/session-preview.js";
 import { get_pending_text_notice } from "../../runtime/session-text.js";
 import { api_principal, is_discussion_input, post_user_message, request_id, scope_selector } from "./protocol.js";
 import { reject_http, type ApiRequest, type ApiResponse } from "./server.js";
@@ -65,6 +66,7 @@ async function get_session_history_page(sessions: SessionRuntime, request: ApiRe
 
 export async function route_api_request(
   db: Database, request: ApiRequest, poll: TelegramPollStatus, sessions: SessionRuntime, cursor_key: string, telegram?: TelegramAccess,
+  previews?: SessionPreviews,
 ): Promise<ApiResponse> {
   const { method, pathname, has_query, search_params, signal } = request;
   const account_read = /^\/v1\/accounts\/([^/]+)\/read-authorization$/.exec(pathname);
@@ -177,8 +179,10 @@ export async function route_api_request(
   if (!is_send && !is_receipt) reject_http(404, "NOT_FOUND");
   const selector = scope_selector.safeParse(search_params.get("scope") ?? "general");
   const telegram_user = search_params.get("telegram_user_id");
-  if (!selector.success || search_params.size !== Number(search_params.has("scope")) + Number(telegram_user !== null)
-      || (is_send && telegram_user !== null)) {
+  const progress = search_params.get("progress");
+  if (!selector.success || search_params.size !== Number(search_params.has("scope")) + Number(telegram_user !== null) + Number(progress !== null)
+      || (is_send && telegram_user !== null)
+      || (progress !== null && (!is_result || progress !== "1" || telegram_user !== null || selector.data === "general"))) {
     reject_http(400, "INVALID_SCOPE");
   }
   const id = is_send ? get_request_id(request) : pathname.slice(prefix.length);
@@ -209,7 +213,19 @@ export async function route_api_request(
     : await get_inbound_receipt(db, grant, id, signal);
   if (outcome.kind !== "accepted") reject_http(404, "NOT_FOUND");
   if (is_result) {
-    const result = await db.execute("get_client_result", { event_ref: outcome.event_ref, scope_ref: scope.id, ...sessions.order_mode }, signal);
+    const args = { event_ref: outcome.event_ref, scope_ref: scope.id, ...sessions.order_mode };
+    if (progress === "1") {
+      const active = previews?.get(outcome.event_ref);
+      const snapshot = await db.execute("get_session_progress", { ...args, preview_binding: active?.binding,
+        telegram: active && telegram ? { source: telegram.source, users: [...telegram.users], chats: [...telegram.chats] } : null,
+      }, signal);
+      if (active && !snapshot?.preview_allowed) previews?.remove(outcome.event_ref, active);
+      if (!snapshot) reject_http(404, "NOT_FOUND");
+      const preview = snapshot.preview_allowed && active && previews?.get(outcome.event_ref) === active ? active.preview : undefined;
+      return { status: 200, body: { kind: "result", event_ref: outcome.event_ref, ...snapshot.result,
+        progress: { ...snapshot.result.progress, ...(preview && { preview }) } } };
+    }
+    const result = await db.execute("get_client_result", args, signal);
     if (!result) reject_http(404, "NOT_FOUND");
     return { status: 200, body: { kind: "result", event_ref: outcome.event_ref, ...result } };
   }
