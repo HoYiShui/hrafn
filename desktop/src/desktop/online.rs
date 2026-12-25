@@ -175,6 +175,7 @@ impl Desktop {
                         if reconnecting && app.current == index {
                             s.conversation.recheck_visible_results();
                         }
+                        app.reconcile_history_receipts(index, cx);
                         app.poll_results(index, cx);
                     }
                     Err(error) => {

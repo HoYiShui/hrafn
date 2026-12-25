@@ -159,6 +159,23 @@ impl Default for Conversation {
 }
 
 impl Conversation {
+    pub fn contains_submission(&self, pending: &super::state::PendingSend) -> bool {
+        let request = pending.request_id.to_string();
+        let Some(row) = self.messages.iter().rev().find(|row| {
+            row.history_observation > 0
+                && row
+                    .identity
+                    .as_ref()
+                    .is_some_and(|id| id.request_id == request)
+        }) else {
+            return false;
+        };
+        let sent = pending.message();
+        !row.attachment_unavailable
+            && row.text.as_ref() == Some(&sent.text)
+            && row.discussion == sent.discussion
+    }
+
     pub fn begin_read(&mut self) -> u64 {
         self.observation += 1;
         self.observation
@@ -302,6 +319,38 @@ mod tests {
         }))
         .unwrap();
         Message::from_history(wire, observation)
+    }
+
+    #[test]
+    fn history_confirms_only_an_exact_submission_before_the_receipt() {
+        use crate::desktop::state::SessionState;
+        let mut state = SessionState::default();
+        state.draft.replace("同一句话".into(), None);
+        let pending = state
+            .queue_submission(json!({"text":"同一句话"}).to_string())
+            .unwrap();
+        let mut c = Conversation::default();
+        c.merge(message_for_tests(1, json!({"state":"received"}), 1));
+        assert!(!c.contains_submission(&pending));
+        let mut matching = message_for_tests(2, json!({"state":"received"}), 2);
+        matching.identity.as_mut().unwrap().request_id = pending.request_id.to_string();
+        c.merge(matching);
+        c.messages[1].attachment_unavailable = true;
+        assert!(!c.contains_submission(&pending));
+        c.messages[1].attachment_unavailable = false;
+        c.messages[1].text = Some("另一条".into());
+        assert!(!c.contains_submission(&pending));
+        c.messages[1].text = Some("同一句话".into());
+        assert!(c.contains_submission(&pending));
+        assert!(
+            state
+                .reconcile_receipt(pending.request_id, false)
+                .unwrap()
+                .1
+        );
+        assert!(state.draft.text.is_empty());
+        assert!(state.reconcile_receipt(pending.request_id, false).is_none());
+        assert_eq!(c.messages.len(), 2);
     }
 
     fn result_for_tests(event: u128, state: serde_json::Value) -> ResultRead {

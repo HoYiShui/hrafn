@@ -21,7 +21,10 @@ cp "$desktop/src/"{launch,window,window_replay}.rs "$fixture/desktop/src/"
 patch -s -d "$fixture" -p1 <<'PATCH'
 --- a/desktop/Cargo.toml
 +++ b/desktop/Cargo.toml
-@@ -18,3 +18,3 @@
+@@ -18,3 +18,6 @@
++[features]
++progress-replay = []
++
  [[example]]
 -name = "window"
 +name = "window-baseline"
@@ -63,8 +66,8 @@ cp "$desktop/target/debug/examples/window-baseline" "$fixture/window-baseline"
     cargo build --locked -j 2 --example window --target-dir "$desktop/target"
 )
 for ((i=1; i<=runs; i++)); do
-    env -u HRAFN_DESKTOP_SESSIONS HRAFN_DESKTOP_BACKGROUND=1 \
+    env -u API_AUTH_TOKEN -u HRAFN_DESKTOP_SESSIONS HRAFN_DESKTOP_BACKGROUND=1 \
         "$fixture/window-baseline" "$output/baseline-$i" bench,baseline
-    env -u HRAFN_DESKTOP_SESSIONS HRAFN_DESKTOP_BACKGROUND=1 \
+    env -u API_AUTH_TOKEN -u HRAFN_DESKTOP_SESSIONS HRAFN_DESKTOP_BACKGROUND=1 \
         "$desktop/target/debug/examples/window" "$output/split-$i" bench,split
 done

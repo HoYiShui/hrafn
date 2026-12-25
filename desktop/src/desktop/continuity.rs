@@ -154,6 +154,7 @@ impl Desktop {
                                 cx.notify();
                             });
                         }
+                        app.reconcile_history_receipts(index, cx);
                         app.check_pending_receipts(index, cx);
                     }
                     Err(error) => {
@@ -314,11 +315,15 @@ impl Desktop {
                 let s = &mut app.sessions[index];
                 let state = s.continuity.online_mut().expect("loaded draft");
                 state.sending.remove(&request);
+                // A late network response must not update a newly authorized session.
+                // Local persistence errors still belong to the draft on this device.
+                if response.is_ok() && s.result_poll.access_generation != access_generation {
+                    cx.notify();
+                    return;
+                }
                 match response {
                     Ok(SendOutcome::Accepted(receipt)) => {
-                        if s.result_poll.access_generation == access_generation {
-                            app.record_receipt(index, request, receipt, cx);
-                        }
+                        app.record_receipt(index, request, receipt, cx);
                     }
                     Ok(SendOutcome::Rejected(error)) => {
                         if state.data.set_rejection(request, Some(error)) {
@@ -415,20 +420,34 @@ impl Desktop {
         .detach();
     }
 
-    fn record_receipt(
+    pub(super) fn reconcile_history_receipts(&mut self, index: usize, cx: &mut Context<Self>) {
+        let s = &self.sessions[index];
+        let Some(state) = s.continuity.online() else {
+            return;
+        };
+        let confirmed: Vec<_> = state
+            .data
+            .pending
+            .iter()
+            .filter(|pending| s.conversation.contains_submission(pending))
+            .map(|pending| pending.request_id)
+            .collect();
+        for request in confirmed {
+            self.take_confirmed_submission(index, request, cx);
+        }
+    }
+
+    fn take_confirmed_submission(
         &mut self,
         index: usize,
         request: Uuid,
-        receipt: Receipt,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<PendingSend> {
         self.sync_draft(index, cx);
         let s = &mut self.sessions[index];
         let composing = s.field.read(cx).edits().1;
-        let state = s.continuity.online_mut().expect("loaded draft");
-        let Some((pending, clear_draft)) = state.data.reconcile_receipt(request, composing) else {
-            return;
-        };
+        let state = s.continuity.online_mut()?;
+        let (pending, clear_draft) = state.data.reconcile_receipt(request, composing)?;
         state.generation += 1;
         state.send_errors.remove(&request);
         if clear_draft {
@@ -440,14 +459,29 @@ impl Desktop {
                 });
             }
         }
-        let message = pending.message();
-        s.conversation.merge(Message::from_receipt(
-            request,
-            receipt,
-            message.text,
-            message.discussion,
-        ));
         self.save_draft(index, cx);
+        Some(pending)
+    }
+
+    fn record_receipt(
+        &mut self,
+        index: usize,
+        request: Uuid,
+        receipt: Receipt,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.take_confirmed_submission(index, request, cx) else {
+            return;
+        };
+        let message = pending.message();
+        self.sessions[index]
+            .conversation
+            .merge(Message::from_receipt(
+                request,
+                receipt,
+                message.text,
+                message.discussion,
+            ));
         self.invalidate_timeline(index, cx);
         self.poll_results(index, cx);
         cx.notify();
