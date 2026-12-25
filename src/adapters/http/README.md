@@ -11,6 +11,77 @@
 
 `scope` 缺省为 `general`。使用 `session:<session_id>` 指定已有 TradingSession。用 UTF-8 URL 编码传入完整 ID，包括中文和其他 Unicode 字符。服务按原值精确匹配。请求 ID 必须由客户端生成。断开或超时后使用原 ID 和 scope 查回。重投需要保持原参数，异参返回 `409`。健康设置版本不符返回 `409 REVISION_CONFLICT`。`404` 同时用于找不到记录和 Telegram chat、user 或 scope 与记录不符。
 
+## Session 列表与对话
+
+`GET /v1/sessions` 返回本机 API 操作员可恢复的 Session。列表包含 HTTP 路由的 Session，以及其他路由中已有本操作员 HTTP 文字输入的 Session。`name` 是所属 TradingSystem 的当前名称。
+
+```json
+{
+  "schema_version": 1,
+  "sessions": [
+    { "session_ref": "3d14532f-e6ae-4ae6-9840-5f5fe2064202", "name": "BTC 回撤观察" }
+  ]
+}
+```
+
+`GET /v1/sessions/3d14532f-e6ae-4ae6-9840-5f5fe2064202/messages?limit=50` 返回该 Session 最近的可读输入，页内按 `seq` 正序排列。`limit` 必填，取值 1 至 100。上一页用 `&before=<next_before>`，只读取小于该序号的输入。`next_before` 为 `null` 时已到最早一页。响应最多 1 MiB，达到上限时返回较短的最近一页，仍可沿 `next_before` 读取余下输入。没有可读输入的 Session 返回空数组。客户端用 `event_ref` 合并刷新，用同一 `seq` 定位迟到结果。`seq` 是原始收件序号，可以有间隔。下面是 `limit=2` 时的示例。
+
+```json
+{
+  "schema_version": 1,
+  "session_ref": "3d14532f-e6ae-4ae6-9840-5f5fe2064202",
+  "name": "BTC 回撤观察",
+  "messages": [
+    {
+      "session_ref": "3d14532f-e6ae-4ae6-9840-5f5fe2064202",
+      "event_ref": "812b36fa-e01f-4139-89d8-fb444d5581da",
+      "seq": 42,
+      "request_id": "demo-discussion-a",
+      "received_at_ms": 1798192801000,
+      "text": "如果回踩入场价，这个标注的风险是什么？",
+      "discussion": {
+        "venue": "hyperliquid",
+        "network": "MAINNET",
+        "instrument": "BTC",
+        "instrument_type": "perpetual",
+        "interval": "1h",
+        "as_of_ms": 1798192800000,
+        "annotations": [
+          {
+            "direction": "long",
+            "start_ms": 1798185600000,
+            "end_ms": 1798189200000,
+            "entry": "90000",
+            "take_profit": "93000",
+            "stop_loss": "89000"
+          }
+        ]
+      },
+      "result": {
+        "state": "reply",
+        "text": "先核对回踩时的成交量与止损距离。",
+        "delivery": { "status": "available", "attempts": 0, "finished_at": 1798192804000 }
+      }
+    },
+    {
+      "session_ref": "3d14532f-e6ae-4ae6-9840-5f5fe2064202",
+      "event_ref": "68016456-35c3-49a2-8f46-8335607114cb",
+      "seq": 43,
+      "request_id": "demo-discussion-b",
+      "received_at_ms": 1798192805000,
+      "text": "下次复查时记录什么？",
+      "discussion": null,
+      "result": { "state": "received" }
+    }
+  ],
+  "next_before": 42
+}
+```
+
+`result.state` 为 `received` 时，Core 已持久收件，输入还未纳入 Run。`pending`、`failed`、`no_reply` 和 `reply` 沿用 `/v1/results` 的语义及字段。Core 会在每次读取时核对回复当前是否可读，并按结果接口的规则返回替代正文。旧记录没有可读结果且已离开收件状态时，`result.state` 为 `unavailable`。对话页只读取本操作员的 HTTP 文字输入，包括已归档 Session 中仍可读的原问题。其他 HTTP 主体和 Telegram 输入均不进入对话页。缺少完整标注字段的旧输入返回 `discussion: null`。只有原问题也无法恢复时，`text` 才为 `null`。
+
+缺少或错误的 API 令牌返回 `401`。未知或不可读的 Session 返回 `404`。无效或重复的分页参数返回 `400`。单条旧记录无法装入空页时返回 `413 SESSION_MESSAGE_TOO_LARGE`。原业务历史仍通过 `GET /v1/sessions/<session_ref>` 及其 `limit`、`cursor` 参数读取。
+
 ## 只读账户与行情
 
 | 请求 | 数据与结果 |

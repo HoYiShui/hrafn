@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
 import { testnet_grants } from "../contracts/hl-testnet.js";
 import { telegram_chat_id, telegram_message_id, telegram_target, telegram_text, topic_reply } from "../adapters/telegram/protocol.js";
@@ -21,6 +22,54 @@ const topic_text = inbound_record_request.omit({ event: true }).extend({
 });
 const topic_receipt_grace_ms = 2000;
 const unavailable_reply = "当前无法查看这条回复。请重新查询。";
+const client_result_request = z.object({ event_ref: z.uuid(), scope_ref: z.string(),
+  simulate: z.boolean().optional(), testnet: testnet_grants.optional() });
+
+export const client_result_input = `(c.kind='general' OR (c.kind='session' AND (
+  json_extract(e.processing_json,'$.kind') IN ('session_command','withdrawn_text')
+  OR (e.kind='user_message' AND e.run_id IS NOT NULL))))`;
+export const client_result_columns = `c.kind, e.semantic_status, r.status AS run_status, o.status, o.attempts, o.finished_at,
+  ${failed_session_input} AS input_failed, r.error_json->>'$.kind' AS run_error, o.id AS message_ref,
+  json_extract(o.content_json,'$.text') AS text, json_extract(o.delivery_result_json,'$.kind') AS delivery,
+  CASE WHEN o.status='sent' AND o.delivery_result_json->>'$.kind'='sent' AND o.result_remote_message_id IS NOT NULL
+    THEN o.delivery_result_json->>'$.replacement_text' END AS replacement_text,
+  CASE WHEN json_type(o.delivery_result_json,'$.replacement_text')='text' THEN EXISTS (
+    SELECT 1 FROM trading_sessions s JOIN trading_systems t ON t.id=s.system_id
+    WHERE s.id=c.session_id AND s.status='active' AND t.status<>'archived' AND s.route_json=o.target_snapshot_json
+      AND (e.source='http' OR e.payload_json->'$.target'=o.target_snapshot_json)
+      AND NOT EXISTS (SELECT 1 FROM tool_calls call WHERE call.id=e.processing_json->>'$.tool_call_ref'
+        AND r.error_json->>'$.kind'='access_denied' AND r.error_json->>'$.model_call_ref'=call.model_call_id)
+  ) END AS replacement_readable,
+  json_extract(e.processing_json,'$.outcome.kind') AS outcome`;
+export const client_result_joins = `LEFT JOIN agent_runs r ON r.id=e.run_id
+  LEFT JOIN outbox_messages o ON o.scope_id=e.scope_id AND o.operation='send' AND o.health_revision IS NULL
+    AND o.dedupe_key=(CASE WHEN e.source='http' THEN 'http:reply:' ELSE 'telegram:reply:' END)||e.id
+    AND (o.id=json_extract(e.processing_json,'$.message_ref') OR json_extract(e.processing_json,'$.kind')='telegram_command')`;
+
+export function project_client_result(db: DatabaseSync, row: Record<string, SQLOutputValue>,
+  args: Omit<z.infer<typeof client_result_request>, "scope_ref">) {
+  if (row.status) {
+    const delivery = reply_delivery.parse(row);
+    const recap = get_recap_command_receipt(db, args.event_ref);
+    // A replacement in a successful delivery receipt is the body that was sent.
+    const text = recap !== undefined ? recap?.result.text ?? recap_receipt_unavailable
+      : typeof row.replacement_text === "string" ? (row.replacement_readable === 1 ? row.replacement_text : unavailable_reply)
+      : is_session_reply_current(db, args.event_ref) ? z.string().parse(row.text)
+      : get_legacy_memory_order_reply(db, z.uuid().parse(row.message_ref), args.event_ref, args)
+        ?? get_legacy_memory_clarification_reply(db, z.uuid().parse(row.message_ref), args.event_ref) ?? unavailable_reply;
+    return { state: "reply" as const, text,
+      delivery: row.delivery === "api_available" ? { ...delivery, status: "available" as const } : delivery };
+  }
+  if (row.outcome === "no_reply") return { state: "no_reply" as const };
+  if (row.run_status === "failed" || row.input_failed === 1) {
+    const notice = row.kind === "session" ? get_failed_text_notice(db, args.event_ref)
+      : row.run_error === "model_unavailable" ? model_pause_notice : undefined;
+    return { state: "failed" as const, ...(notice && { notice }) };
+  }
+  return row.semantic_status === "pending" ? { state: "pending" as const } : null;
+}
+
+export type ClientResult = NonNullable<ReturnType<typeof project_client_result>>;
 
 export const client_scope_operations = {
   ensure_general_scope: define_operation("write", z.int().nonnegative(), (db, now) => {
@@ -67,49 +116,11 @@ export const client_scope_operations = {
       WHERE dedupe_key=? AND scope_id=?`).get(`telegram:reply:${receipt.event_ref}`, authorization.scope_ref);
     return delivery ? { ...receipt, delivery: reply_delivery.parse(delivery) } : receipt;
   }),
-  get_client_result: define_operation("read", z.object({ event_ref: z.uuid(), scope_ref: z.string(),
-    simulate: z.boolean().optional(), testnet: testnet_grants.optional() }), (db, args) => {
-    const row = db.prepare(`SELECT c.kind, e.semantic_status, r.status AS run_status, o.status, o.attempts, o.finished_at,
-      ${failed_session_input} AS input_failed, r.error_json->>'$.kind' AS run_error, o.id AS message_ref,
-      json_extract(o.content_json,'$.text') AS text, json_extract(o.delivery_result_json,'$.kind') AS delivery,
-      CASE WHEN o.status='sent' AND o.delivery_result_json->>'$.kind'='sent' AND o.result_remote_message_id IS NOT NULL
-        THEN o.delivery_result_json->>'$.replacement_text' END AS replacement_text,
-      CASE WHEN json_type(o.delivery_result_json,'$.replacement_text')='text' THEN EXISTS (
-        SELECT 1 FROM trading_sessions s JOIN trading_systems t ON t.id=s.system_id
-        WHERE s.id=c.session_id AND s.status='active' AND t.status<>'archived' AND s.route_json=o.target_snapshot_json
-          AND (e.source='http' OR e.payload_json->'$.target'=o.target_snapshot_json)
-          AND NOT EXISTS (SELECT 1 FROM tool_calls call WHERE call.id=e.processing_json->>'$.tool_call_ref'
-            AND r.error_json->>'$.kind'='access_denied' AND r.error_json->>'$.model_call_ref'=call.model_call_id)
-      ) END AS replacement_readable,
-      json_extract(e.processing_json,'$.outcome.kind') AS outcome
-      FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND (c.kind='general'
-        OR (c.kind='session' AND (json_extract(e.processing_json,'$.kind') IN ('session_command','withdrawn_text')
-          OR (e.kind='user_message' AND e.run_id IS NOT NULL))))
-      LEFT JOIN agent_runs r ON r.id=e.run_id
-      LEFT JOIN outbox_messages o ON o.scope_id=e.scope_id AND o.operation='send' AND o.health_revision IS NULL
-        AND o.dedupe_key=(CASE WHEN e.source='http' THEN 'http:reply:' ELSE 'telegram:reply:' END)||e.id
-        AND (o.id=json_extract(e.processing_json,'$.message_ref') OR json_extract(e.processing_json,'$.kind')='telegram_command')
-      WHERE e.id=? AND e.scope_id=?`).get(args.event_ref, args.scope_ref);
-    if (!row) return null;
-    if (row.status) {
-      const delivery = reply_delivery.parse(row);
-      const recap = get_recap_command_receipt(db, args.event_ref);
-      // A replacement in a successful delivery receipt is the body that was sent.
-      const text = recap !== undefined ? recap?.result.text ?? recap_receipt_unavailable
-        : typeof row.replacement_text === "string" ? (row.replacement_readable === 1 ? row.replacement_text : unavailable_reply)
-        : is_session_reply_current(db, args.event_ref) ? z.string().parse(row.text)
-        : get_legacy_memory_order_reply(db, z.uuid().parse(row.message_ref), args.event_ref, args)
-          ?? get_legacy_memory_clarification_reply(db, z.uuid().parse(row.message_ref), args.event_ref) ?? unavailable_reply;
-      return { state: "reply" as const, text,
-        delivery: row.delivery === "api_available" ? { ...delivery, status: "available" as const } : delivery };
-    }
-    if (row.outcome === "no_reply") return { state: "no_reply" as const };
-    if (row.run_status === "failed" || row.input_failed === 1) {
-      const notice = row.kind === "session" ? get_failed_text_notice(db, args.event_ref)
-        : row.run_error === "model_unavailable" ? model_pause_notice : undefined;
-      return { state: "failed" as const, ...(notice && { notice }) };
-    }
-    return row.semantic_status === "pending" ? { state: "pending" as const } : null;
+  get_client_result: define_operation("read", client_result_request, (db, args) => {
+    const row = db.prepare(`SELECT ${client_result_columns}
+      FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND ${client_result_input}
+      ${client_result_joins} WHERE e.id=? AND e.scope_id=?`).get(args.event_ref, args.scope_ref);
+    return row ? project_client_result(db, row, args) : null;
   }),
   get_telegram_topic_scope: define_operation("read", telegram_target, (db, target) => {
     if (target.topic.kind !== "topic") return null;

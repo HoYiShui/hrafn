@@ -484,6 +484,82 @@ test("a native reply keeps its original order display and closes a change questi
   await wait_for_for_tests(() => [...tg.messages.values()].some(message => String(message.text).includes("已批准所选项")));
 });
 
+test("Session dialogue joins a late reply and restores the BTC discussion over loopback HTTP", async t => {
+  const first_reply = "先核对回踩时的成交量与止损距离。";
+  let held_a: ServerResponse | undefined;
+  let held_b: ServerResponse | undefined;
+  const app = await setup_for_tests(t, (_, res) => {
+    if (!held_a) held_a = res;
+    else held_b = res;
+  });
+  const session_ref = await app.create("BTC 回撤观察");
+  const scope = `session:${session_ref}`;
+  const message_path = `/v1/sessions/${session_ref}/messages?limit=50`;
+  const discussion = { venue: "hyperliquid", network: "MAINNET", instrument: "BTC", instrument_type: "perpetual",
+    interval: "1h", as_of_ms: 1798192800000, annotations: [{ direction: "long", start_ms: 1798185600000,
+      end_ms: 1798189200000, entry: "90000", take_profit: "93000", stop_loss: "89000" }] };
+  const question = "如果回踩入场价，这个标注的风险是什么？";
+  const sent_a = await app.api(`/v1/messages?scope=${scope}`, { method: "POST", id: "discussion-a", body: { text: question, discussion } });
+  assert.equal(sent_a.status, 201);
+  const receipt_schema = z.object({ event_ref: z.uuid(), seq: z.int() });
+  const receipt_a = receipt_schema.parse(await sent_a.json());
+  const sent_b = await app.api(`/v1/messages?scope=${scope}`, { method: "POST", id: "discussion-b", body: { text: "下次复查时记录什么？" } });
+  assert.equal(sent_b.status, 201);
+  const receipt_b = receipt_schema.parse(await sent_b.json());
+  const cli_receipt = await app.cli(["receipt", "--scope", scope, "--request-id", "discussion-a"]);
+  assert.equal(cli_receipt.status, 0, cli_receipt.stderr);
+  assert.deepEqual(receipt_schema.parse(JSON.parse(cli_receipt.stdout)), receipt_a);
+  const result_path = (id: string) => `/v1/results/${id}?scope=${scope}`;
+  assert.equal((await app.api(result_path("discussion-a"))).status, 404);
+  const unauthorized = await fetch(`http://127.0.0.1:${app.port}${message_path}`);
+  assert.equal(unauthorized.status, 401);
+  assert.deepEqual(await unauthorized.json(), { schema_version: 1, error: { code: "UNAUTHORIZED" } });
+  async function read() {
+    const response = await app.api(message_path);
+    assert.equal(response.status, 200);
+    return z.object({ schema_version: z.literal(1), session_ref: z.uuid(), name: z.string(), next_before: z.null(),
+      messages: z.array(receipt_schema.extend({ session_ref: z.uuid(), request_id: z.string(), received_at_ms: z.int().positive(),
+        text: z.string(), discussion: z.unknown(), result: z.looseObject({ state: z.string() }) })) }).parse(await response.json());
+  }
+  const received = await read();
+  assert.equal(received.name, "BTC 回撤观察");
+  assert.equal(received.session_ref, session_ref);
+  assert.deepEqual(received.messages.map(({ event_ref, seq, request_id, result }) => ({ event_ref, seq, request_id, result })), [
+    { ...receipt_a, request_id: "discussion-a", result: { state: "received" } },
+    { ...receipt_b, request_id: "discussion-b", result: { state: "received" } },
+  ]);
+  assert.partialDeepStrictEqual(received.messages[0], { session_ref, text: question, discussion });
+  assert.partialDeepStrictEqual(received.messages[1], { session_ref, discussion: null });
+
+  await app.start_agent();
+  await wait_for_for_tests(() => !!held_a);
+  assert.equal((await read()).messages[0]?.result.state, "pending");
+  assert.ok(held_a);
+  answer(held_a, [text(first_reply)]);
+  await wait_for_for_tests(() => !!held_b && app.state("discussion-a") === "processed");
+  const late = await read();
+  const result_response = await app.api(result_path("discussion-a"));
+  assert.equal(result_response.status, 200);
+  const { schema_version: _schema, kind: _kind, event_ref, ...result_a } = z.looseObject({
+    schema_version: z.literal(1), kind: z.literal("result"), event_ref: z.uuid(),
+  }).parse(await result_response.json());
+  assert.equal(event_ref, receipt_a.event_ref);
+  assert.deepEqual(late.messages[0], { ...received.messages[0], result: result_a });
+  assert.partialDeepStrictEqual(result_a, { state: "reply", text: first_reply, delivery: { status: "available" } });
+  assert.deepEqual(late.messages[1], { ...received.messages[1], result: { state: "pending" } });
+  assert.ok(held_b);
+  answer(held_b, [tool("record_input_processing", { kind: "done", basis: "讨论完毕",
+    outcome: { kind: "no_reply", reason: "already_addressed", explanation: "已处理" } })]);
+  await wait_for_for_tests(() => app.state("discussion-b") === "processed");
+  assert.deepEqual((await read()).messages[1]?.result, { state: "no_reply" });
+  const cli_result = await app.cli(["result", "--scope", scope, "--request-id", "discussion-a"]);
+  assert.equal(cli_result.status, 0, cli_result.stderr);
+  assert.partialDeepStrictEqual(JSON.parse(cli_result.stdout), { ...result_a, event_ref });
+  t.diagnostic(JSON.stringify({ session_ref, receipt_a, receipt_b, before_agent: received.messages.map(row => row.result.state),
+    after_late_reply: late.messages.map(row => ({ request_id: row.request_id, result: row.result })),
+    discussion: late.messages[0]?.discussion, unauthorized_status: unauthorized.status, cli_receipt: cli_receipt.status, cli_result: cli_result.status }));
+});
+
 test("Session and General progress independently and preserve the first confirmation refusal", async t => {
   let held: ServerResponse | undefined;
   const app = await setup_for_tests(t, (body, res) => {

@@ -1,0 +1,156 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { z } from "zod";
+import { create_core_fixture_for_tests } from "./core-fixture.js";
+
+const listing_schema = z.object({ session_ref: z.uuid(), name: z.string() });
+const page_schema = listing_schema.extend({
+  schema_version: z.literal(1), next_before: z.int().positive().nullable(),
+  messages: z.array(z.object({ session_ref: z.uuid(), event_ref: z.uuid(), seq: z.int().positive(),
+    request_id: z.string(), received_at_ms: z.int(), text: z.string().nullable(),
+    discussion: z.unknown(), result: z.object({ state: z.string() }) })),
+});
+
+test("Session dialogue pages by original sequence and filters before paging by channel and sender", async t => {
+  const app = await create_core_fixture_for_tests(t);
+  await app.start();
+  const root = "/v1/sessions";
+  const create = await app.api(root, { method: "POST", id: "create-a", body: { name: "BTC 回撤观察" } });
+  assert.equal(create.status, 200);
+  const { session_ref } = listing_schema.pick({ session_ref: true }).parse(await create.json());
+  const scope = `?scope=session:${session_ref}`;
+  const path = `${root}/${session_ref}/messages`;
+  const listing = { session_ref, name: "BTC 回撤观察" };
+  const empty = { schema_version: 1, ...listing, messages: [], next_before: null };
+  assert.deepEqual(await (await app.api(`${path}?limit=50`)).json(), empty);
+  assert.deepEqual(await (await app.api(root)).json(), { schema_version: 1, sessions: [listing] });
+
+  async function send(id: string, text: string) {
+    const response = await app.api(`/v1/messages${scope}`, { method: "POST", id, body: { text } });
+    assert.equal(response.status, 201);
+    return z.object({ event_ref: z.uuid(), scope_ref: z.string(), seq: z.int() }).parse(await response.json());
+  }
+  const plain_text = "复查入场风险";
+  const first = await send("same-text-a", plain_text);
+  using db = new DatabaseSync(app.db, { timeout: 1000 });
+  db.exec("PRAGMA foreign_keys=ON");
+  const insert = db.prepare(`INSERT INTO inbox_events (id,scope_id,source,source_event_id,kind,seq,payload_json,principal_json,
+    schema_version,received_at,semantic_status) VALUES (?,?,?,?, 'user_message', ?,?,?,1,1000,'pending')`);
+  const owner = JSON.stringify({ kind: "user", id: "api-operator" });
+  const other = JSON.stringify({ kind: "user", id: "other-user" });
+  const legacy_text = "旧标注的原问题";
+  const legacy = randomUUID();
+  insert.run(legacy, first.scope_ref, "http", "older-annotation", first.seq + 1,
+    JSON.stringify({ text: `HRAFN_DESKTOP_DISCUSSION_V1\n${JSON.stringify({ text: legacy_text, discussion: { instrument: "BTC" } })}` }), owner);
+  const second = await send("same-text-b", plain_text);
+  insert.run(randomUUID(), first.scope_ref, "telegram:781", "foreign-topic", second.seq + 1,
+    JSON.stringify({ text: "telegram-private", target: { channel: "telegram", chat_id: "-1001", topic: { kind: "topic", topic_id: 42 } } }), owner);
+  insert.run(randomUUID(), first.scope_ref, "http", "foreign-http", second.seq + 2, JSON.stringify({ text: "http-private" }), other);
+  insert.run(randomUUID(), first.scope_ref, "http", "legacy-no-principal", second.seq + 3, JSON.stringify({ text: "unknown-private" }), null);
+  const third = await send("newer", "最新问题");
+  const foreign_session = randomUUID();
+  const foreign_system = randomUUID();
+  const foreign_scope = randomUUID();
+  db.prepare("INSERT INTO trading_systems VALUES (?, 'Topic private name', 'active', 1, 1)").run(foreign_system);
+  db.prepare(`INSERT INTO trading_sessions VALUES (?, ?, NULL, 'active',
+    '{"channel":"telegram","chat_id":"-1001","topic":{"kind":"topic","topic_id":42}}', 1, 1, NULL)`).run(foreign_session, foreign_system);
+  db.prepare("INSERT INTO conversation_scopes VALUES (?, 'session', ?, 1)").run(foreign_scope, foreign_session);
+  insert.run(randomUUID(), foreign_scope, "telegram:781", "private-topic-input", 1, JSON.stringify({ text: "topic-private" }), other);
+  assert.deepEqual(await (await app.api(root)).json(), { schema_version: 1, sessions: [listing] });
+
+  async function page(query: string) {
+    const response = await app.api(`${path}?${query}`);
+    assert.equal(response.status, 200);
+    const data = page_schema.parse(await response.json());
+    assert.equal(data.name, listing.name);
+    assert.equal(data.session_ref, session_ref);
+    return data;
+  }
+  const fresh = await page("limit=2");
+  assert.equal(fresh.next_before, second.seq);
+  assert.deepEqual(fresh.messages.map(row => [row.event_ref, row.seq, row.text]), [
+    [second.event_ref, second.seq, plain_text], [third.event_ref, third.seq, "最新问题"],
+  ]);
+  await send("after-page", "追加输入");
+  const older = await page(`limit=2&before=${fresh.next_before}`);
+  assert.deepEqual(older.messages.map(row => [row.event_ref, row.seq, row.request_id, row.text, row.discussion, row.result.state]), [
+    [first.event_ref, first.seq, "same-text-a", plain_text, null, "received"],
+    [legacy, first.seq + 1, "older-annotation", legacy_text, null, "received"],
+  ]);
+  assert.equal(older.messages[1]?.received_at_ms, 1000);
+  assert.equal(older.next_before, null);
+  assert.deepEqual(await page("limit=5&before=1"), empty);
+
+  const foreign_path = `${root}/${foreign_session}/messages?limit=50`;
+  for (const url of [foreign_path, `${root}/${randomUUID()}/messages?limit=50`, `${root}/not-a-uuid/messages?limit=50`]) {
+    const response = await app.api(url);
+    assert.equal(response.status, 404);
+    assert.deepEqual(await response.json(), { schema_version: 1, error: { code: "NOT_FOUND" } });
+  }
+  const mixed = await app.api(`/v1/messages?scope=session:${foreign_session}`, {
+    method: "POST", id: "owned-in-topic", body: { text: "自己的 HTTP 输入" },
+  });
+  assert.equal(mixed.status, 201);
+  const mixed_page = await app.api(foreign_path);
+  assert.equal(mixed_page.status, 200);
+  assert.deepEqual(page_schema.parse(await mixed_page.json()).messages.map(row => row.text), ["自己的 HTTP 输入"]);
+  const mixed_list = z.object({ sessions: z.array(listing_schema) }).parse(await (await app.api(root)).json());
+  assert.deepEqual(mixed_list.sessions, [listing, { session_ref: foreign_session, name: "Topic private name" }]);
+
+  for (const url of [root, `${path}?limit=50`]) {
+    const response = await app.api(url, { authorized: false });
+    assert.equal(response.status, 401);
+    assert.deepEqual(await response.json(), { schema_version: 1, error: { code: "UNAUTHORIZED" } });
+  }
+  for (const query of ["", "limit=0", "limit=101", "limit=50&limit=1", "limit=50&before=", "limit=50&before=0",
+    "limit=50&before=9007199254740992", "limit=50&before=1&before=2", "limit=50&telegram_user_id=42", "limit=50&cursor=x"]) {
+    const response = await app.api(`${path}?${query}`);
+    assert.equal(response.status, 400, query);
+    assert.deepEqual(await response.json(), { schema_version: 1, error: { code: "INVALID_QUERY" } });
+  }
+});
+
+test("Session dialogue keeps paging when fifty annotated inputs exceed 1 MiB", async t => {
+  const app = await create_core_fixture_for_tests(t);
+  await app.start();
+  const created = await app.api("/v1/sessions", { method: "POST", id: "create-large", body: { name: "大标注" } });
+  assert.equal(created.status, 200);
+  const { session_ref } = listing_schema.pick({ session_ref: true }).parse(await created.json());
+  const suffix = "0".repeat(999);
+  const annotation = { direction: "long", start_ms: 1798185600000, end_ms: 1798189200000,
+    entry: `2${suffix}`, take_profit: `3${suffix}`, stop_loss: `1${suffix}` };
+  const discussion = { venue: "hyperliquid", network: "MAINNET", instrument: "BTC", instrument_type: "perpetual",
+    interval: "1h", as_of_ms: 1798192800000, annotations: Array.from({ length: 8 }, () => annotation) };
+  const text = "界".repeat(1000);
+  const receipt = z.object({ event_ref: z.uuid(), seq: z.int() });
+  const sent: z.infer<typeof receipt>[] = [];
+  for (let index = 0; index < 50; index++) {
+    const response = await app.api(`/v1/messages?scope=session:${session_ref}`, {
+      method: "POST", id: `large-${index}`, body: { text, discussion },
+    });
+    assert.equal(response.status, 201);
+    sent.push(receipt.parse(await response.json()));
+  }
+  const path = `/v1/sessions/${session_ref}/messages?limit=50`;
+  async function read(url: string) {
+    const response = await app.api(url);
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    const bytes = Buffer.byteLength(body);
+    assert.equal(Number(response.headers.get("content-length")), bytes);
+    assert.ok(bytes <= 1024 * 1024);
+    return { ...page_schema.parse(JSON.parse(body)), bytes };
+  }
+  const fresh = await read(path);
+  assert.ok(fresh.messages.length > 0 && fresh.messages.length < 50);
+  assert.equal(fresh.next_before, fresh.messages[0]?.seq);
+  const older = await read(`${path}&before=${fresh.next_before}`);
+  assert.equal(older.next_before, null);
+  assert.ok(older.bytes + fresh.bytes > 1024 * 1024);
+  const recovered = [...older.messages, ...fresh.messages];
+  assert.deepEqual(recovered.map(row => receipt.parse(row)), sent);
+  for (const row of recovered) assert.partialDeepStrictEqual(row, { text, discussion });
+  t.diagnostic(JSON.stringify({ page_rows: [fresh.messages.length, older.messages.length], page_bytes: [fresh.bytes, older.bytes] }));
+});

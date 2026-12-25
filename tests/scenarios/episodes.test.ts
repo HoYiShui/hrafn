@@ -268,9 +268,16 @@ test("an ordinary reply about a closed Episode stops exposing fills after accoun
     assert.equal(result.status, 200);
     return z.object({ state: z.literal("reply"), text: z.string() }).parse(await result.json()).text;
   }
+  async function read_dialogue() {
+    const response = await f.app.api(`/v1/sessions/${f.session_ref}/messages?limit=50`);
+    assert.equal(response.status, 200);
+    return z.object({ messages: z.array(z.object({ request_id: z.string(),
+      result: z.object({ state: z.literal("reply"), text: z.string() }) })) }).parse(await response.json()).messages;
+  }
   const id = await ask();
   const original = `最近成交价 ${history_fill.parse(seen[0]?.fills[0]).price}`;
   assert.equal(await read(id), original);
+  assert.deepEqual(await read_dialogue(), [{ request_id: id, result: { state: "reply", text: original } }]);
 
   await f.trade("ETH", "0.01", "increase");
   assert.equal(await read(id), original, "an unrelated fill must leave the original reply available");
@@ -294,7 +301,12 @@ test("an ordinary reply about a closed Episode stops exposing fills after accoun
   const next = await ask();
   assert.deepEqual(seen.at(-1)?.fills, []);
   assert.equal(await read(next), "当前无可读成交");
-  assert.equal(await read(id), "当前无法查看这条回复。请重新查询。");
+  const unavailable = "当前无法查看这条回复。请重新查询。";
+  assert.equal(await read(id), unavailable);
+  assert.deepEqual(await read_dialogue(), [
+    { request_id: id, result: { state: "reply", text: unavailable } },
+    { request_id: next, result: { state: "reply", text: "当前无可读成交" } },
+  ]);
   assert.deepEqual(seen.at(-1)?.history, [{ reply: null }]);
 });
 

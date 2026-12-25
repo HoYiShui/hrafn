@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import type { SessionRuntime } from "../../bootstrap/session-runtime.js";
 import { read_grant_confirmation } from "../../contracts/account-read.js";
+import { session_messages_query } from "../../contracts/session-dialogue.js";
 import { history_cursor_payload, session_history_cursor, session_history_limit } from "../../contracts/session-history.js";
 import { create_session, session_command } from "../../contracts/session.js";
 import { can_access_telegram, telegram_user_id, type TelegramAccess } from "../telegram/protocol.js";
@@ -84,6 +85,22 @@ export async function route_api_request(
       if (result.kind === "identity_conflict") reject_http(409, "ACCOUNT_IDENTITY_CONFLICT");
       return { status: 200, body: result };
     }
+  }
+  if (pathname === "/v1/sessions" && method === "GET") {
+    if (has_query) reject_http(400, "INVALID_QUERY");
+    return { status: 200, body: await db.execute("list_client_sessions", undefined, signal) };
+  }
+  const messages = /^\/v1\/sessions\/([^/]+)\/messages$/.exec(pathname);
+  if (messages && method === "GET") {
+    const ref = z.uuid().safeParse(messages[1]);
+    if (!ref.success) reject_http(404, "NOT_FOUND");
+    const before = search_params.get("before") ?? undefined;
+    const query = session_messages_query.safeParse({ limit: search_params.get("limit"), before });
+    if (!query.success || search_params.size !== 1 + Number(before !== undefined)) reject_http(400, "INVALID_QUERY");
+    const body = await db.execute("get_session_messages", { session_ref: ref.data, ...query.data, ...sessions.order_mode }, signal);
+    if (body === "item_too_large") reject_http(413, "SESSION_MESSAGE_TOO_LARGE");
+    if (!body) reject_http(404, "NOT_FOUND");
+    return { status: 200, body };
   }
   if (!has_query && pathname === "/v1/sessions" && method === "POST") {
     const args = create_session.safeParse(await request.read_json());
