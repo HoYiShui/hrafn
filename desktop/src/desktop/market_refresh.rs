@@ -343,6 +343,9 @@ impl Desktop {
     }
 
     pub(super) fn refresh_market(&mut self, cx: &mut Context<Self>) {
+        if self.trade_replay.is_some() {
+            return;
+        }
         let index = self.current;
         let session = &mut self.sessions[index];
         let Some((client, _)) = session.remote.clone() else {
@@ -399,7 +402,9 @@ impl Desktop {
 
     fn accepts_market_read(&self, read: ChartRead, cx: &App) -> bool {
         let session = &self.sessions[read.index];
-        self.current == read.index && session.active_market_key(cx) == Some(read.key)
+        self.trade_replay.is_none()
+            && self.current == read.index
+            && session.active_market_key(cx) == Some(read.key)
     }
 
     fn read_live_market(client: Client, read: ChartRead, cx: &mut Context<Self>) {

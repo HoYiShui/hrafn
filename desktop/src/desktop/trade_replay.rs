@@ -1,0 +1,408 @@
+use super::{
+    layout::{ACCENT, INK, LINE, MUTED, WHITE, button, row},
+    *,
+};
+use ely_core::primitives::{FocusScope, Tooltip};
+use ely_finance::Candle;
+use gpui::prelude::FluentBuilder;
+use jiff::Timestamp;
+use std::time::Duration;
+
+const STEP_INTERVAL: Duration = Duration::from_millis(850);
+
+struct ReplayClock {
+    bars: Vec<Candle>,
+    interval_ms: i64,
+    cursor_ms: i64,
+}
+
+impl ReplayClock {
+    fn new(bars: Vec<Candle>, interval_ms: i64, start_ms: i64) -> Option<Self> {
+        let open = bars
+            .iter()
+            .find(|bar| bar.time.as_millisecond() >= start_ms)
+            .or_else(|| bars.last())?
+            .time
+            .as_millisecond();
+        Some(Self {
+            bars,
+            interval_ms,
+            cursor_ms: open + interval_ms,
+        })
+    }
+
+    fn visible_bars(&self) -> &[Candle] {
+        &self.bars[..self
+            .bars
+            .partition_point(|bar| bar.time.as_millisecond() + self.interval_ms <= self.cursor_ms)]
+    }
+
+    fn next_close(&self) -> Option<i64> {
+        self.bars
+            .get(self.visible_bars().len())
+            .map(|bar| bar.time.as_millisecond() + self.interval_ms)
+    }
+
+    fn step(&mut self) -> bool {
+        let Some(next) = self.next_close() else {
+            return false;
+        };
+        self.cursor_ms = next;
+        true
+    }
+}
+
+pub(super) struct TradeReplay {
+    clock: ReplayClock,
+    pub(super) chart: Entity<Chart>,
+    playback: Option<Task<()>>,
+    previous_focus: Option<FocusHandle>,
+}
+
+impl Desktop {
+    fn start_trade_replay(
+        &mut self,
+        start_ms: Option<i64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = &mut self.sessions[self.current];
+        if !session.can_start_trade_replay() {
+            return;
+        }
+        let live = session.chart.as_ref().unwrap().read(cx);
+        let Some(key) = live.market_key() else { return };
+        let start_ms = start_ms.map_or_else(
+            || live.visible_range_ms().0,
+            |ms| ms.div_euclid(live.interval_ms) * live.interval_ms,
+        );
+        let Some(clock) = ReplayClock::new(live.bars.clone(), live.interval_ms, start_ms) else {
+            return;
+        };
+        let mut chart =
+            Chart::new_market_chart(key, clock.visible_bars().to_vec(), clock.cursor_ms);
+        chart.restore_preferences(live.preferences());
+        chart.reset();
+        chart.replaying = true;
+        self.trade_replay = Some(TradeReplay {
+            clock,
+            chart: Self::create_chart(chart, None, cx),
+            playback: None,
+            previous_focus: window.focused(cx),
+        });
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn step_trade_replay(&mut self, cx: &mut Context<Self>) {
+        let Some(replay) = &mut self.trade_replay else {
+            return;
+        };
+        if replay.clock.step() {
+            let bars = replay.clock.visible_bars();
+            replay.chart.update(cx, |chart, cx| {
+                chart.bars.extend_from_slice(&bars[chart.bars.len()..]);
+                chart.follow_replay_cursor(replay.clock.cursor_ms);
+                cx.notify();
+            });
+            self.refresh_chart_fills(cx);
+        }
+        if let Some(replay) = &mut self.trade_replay
+            && replay.clock.next_close().is_none()
+        {
+            replay.playback = None;
+        }
+        cx.notify();
+    }
+
+    fn toggle_trade_replay(&mut self, cx: &mut Context<Self>) {
+        let Some(replay) = &mut self.trade_replay else {
+            return;
+        };
+        if replay.playback.is_some() {
+            replay.playback = None;
+        } else if replay.clock.next_close().is_some() {
+            replay.playback = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(STEP_INTERVAL).await;
+                    if this.update(cx, Self::step_trade_replay).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        cx.notify();
+    }
+
+    fn exit_trade_replay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(replay) = self.trade_replay.take() {
+            window.focus(
+                &replay.previous_focus.unwrap_or_else(|| self.focus.clone()),
+                cx,
+            );
+            cx.notify();
+        }
+    }
+
+    pub(super) fn trade_replay_button(&self, cx: &Context<Self>) -> Stateful<Div> {
+        button("trade-replay", false)
+            .child("逐根回放")
+            .tooltip(Tooltip::text("从当前视口左侧第一根已收盘 K 线开始"))
+            .on_click(cx.listener(|app, _, window, cx| app.start_trade_replay(None, window, cx)))
+    }
+
+    pub(in crate::desktop) fn render_trade_replay(
+        &self,
+        replay: &TradeReplay,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let chart = replay.chart.read(cx);
+        let clock = Timestamp::from_millisecond(replay.clock.cursor_ms).expect("candle timestamp");
+        let can_step = replay.clock.next_close().is_some();
+        let playing = replay.playback.is_some();
+        let (left, right) = chart.visible_range_ms();
+        let gap = chart.bars.windows(2).any(|bars| {
+            let first = bars[0].time.as_millisecond();
+            let second = bars[1].time.as_millisecond();
+            first <= right && second >= left && second - first != chart.interval_ms
+        });
+        let play = button("replay-play", playing).child(if playing { "暂停" } else { "播放" });
+        let step = button("replay-step", false).child("下一根");
+        let (play, step) = if can_step {
+            (
+                play.on_click(cx.listener(|app, _, _, cx| app.toggle_trade_replay(cx))),
+                step.on_click(cx.listener(|app, _, _, cx| app.step_trade_replay(cx))),
+            )
+        } else {
+            (
+                play.opacity(0.4).cursor_default(),
+                step.opacity(0.4).cursor_default(),
+            )
+        };
+        FocusScope::new(&self.focus)
+            .root()
+            .size_full()
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .bg(rgb(WHITE))
+                    .font_family("Geist")
+                    .text_color(rgb(INK))
+                    .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            app.exit_trade_replay(window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(
+                        row()
+                            .h(px(49.))
+                            .flex_shrink_0()
+                            .px(px(16.))
+                            .pl(px(94.))
+                            .gap(px(12.))
+                            .border_b_1()
+                            .border_color(rgb(LINE))
+                            .child(div().font_weight(FontWeight::BOLD).child("交易复盘"))
+                            .child(
+                                div()
+                                    .text_color(rgb(MUTED))
+                                    .text_sm()
+                                    .child(self.sessions[self.current].name.clone()),
+                            )
+                            .child(div().flex_1())
+                            .child(button("replay-exit", false).child("退出回放").on_click(
+                                cx.listener(|app, _, window, cx| app.exit_trade_replay(window, cx)),
+                            )),
+                    )
+                    .child(
+                        row()
+                            .h(px(44.))
+                            .flex_shrink_0()
+                            .px(px(16.))
+                            .gap(px(8.))
+                            .border_b_1()
+                            .border_color(rgb(LINE))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(chart.instrument.label()),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .child(Interval::from_ms(chart.interval_ms).unwrap().label()),
+                            )
+                            .child(play)
+                            .child(step)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(ACCENT))
+                                    .child(format!("{} UTC", clock.strftime("%Y-%m-%d %H:%M"))),
+                            )
+                            .when(!can_step, |r| {
+                                r.child(
+                                    div().text_sm().text_color(rgb(MUTED)).child("已到最后一根"),
+                                )
+                            })
+                            .when(gap, |r| {
+                                r.child(div().text_sm().text_color(rgb(MUTED)).child("行情有缺口"))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(replay.chart.clone()),
+                    )
+                    .child(self.fill_review(&replay.chart, true, cx)),
+            )
+            .into_any_element()
+    }
+
+    pub(in crate::desktop) fn fill_review(
+        &self,
+        entity: &Entity<Chart>,
+        replay: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let chart = entity.read(cx);
+        let fills = &chart.fills;
+        if fills.page.fills.is_empty() && !fills.unavailable && !replay {
+            return div();
+        }
+        let mut panel = row()
+            .flex_shrink_0()
+            .min_h(px(36.))
+            .flex_wrap()
+            .gap_x(px(8.))
+            .px(px(8.))
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .text_sm()
+            .text_color(rgb(MUTED));
+        if fills.unavailable {
+            return panel.child("成交暂不可读");
+        }
+        if fills.page.fills.is_empty() {
+            return panel.child("当前范围暂无可读成交");
+        }
+        let previous = entity.clone();
+        let next = entity.clone();
+        panel = panel
+            .child(
+                button("fill-previous", false)
+                    .px(px(5.))
+                    .child("‹")
+                    .aria_label("上一笔成交")
+                    .on_click(move |_, _, cx| {
+                        previous.update(cx, |chart, cx| {
+                            chart.fills.select_relative(false);
+                            cx.notify();
+                        })
+                    }),
+            )
+            .child(div().child(format!(
+                "成交 {}{}",
+                fills.page.fills.len(),
+                if fills.page.truncated { "+" } else { "" }
+            )))
+            .child(
+                button("fill-next", false)
+                    .px(px(5.))
+                    .child("›")
+                    .aria_label("下一笔成交")
+                    .on_click(move |_, _, cx| {
+                        next.update(cx, |chart, cx| {
+                            chart.fills.select_relative(true);
+                            cx.notify();
+                        })
+                    }),
+            );
+        if let Some(fill) = fills.selected() {
+            let time = Timestamp::from_millisecond(fill.executed_at_ms).expect("fill timestamp");
+            let source = format!(
+                "观测 {} · v{}",
+                fill.source.record_ref, fill.source.revision
+            );
+            let side = fill.side.label();
+            let color = if matches!(fill.side, crate::api::fills::FillSide::Buy) {
+                layout::POSITIVE
+            } else {
+                layout::NEGATIVE
+            };
+            panel = panel
+                .child(
+                    div()
+                        .text_color(rgb(color))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(side),
+                )
+                .child(div().child(format!("{} UTC", time.strftime("%m/%d %H:%M:%S%.3f"))))
+                .child(div().child(format!("价格 {}", fill.price)))
+                .child(div().child(format!("数量 {}", fill.quantity)))
+                .child(div().child(format!("手续费 {} {}", fill.fee, fill.fee_asset)))
+                .child(
+                    button("fill-source", false)
+                        .px(px(5.))
+                        .child("来源")
+                        .tooltip(Tooltip::text(source)),
+                );
+            let start = fill.executed_at_ms;
+            if !replay
+                && start < chart.last_closed_ms()
+                && self.sessions[self.current].can_start_trade_replay()
+            {
+                panel = panel.child(
+                    button("replay-from-fill", false)
+                        .child("从此处回放")
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.start_trade_replay(Some(start), window, cx)
+                        })),
+                );
+            }
+        }
+        panel
+    }
+}
+
+impl Session {
+    pub(super) fn can_start_trade_replay(&self) -> bool {
+        self.remote.is_some()
+            && self.ready
+            && self.chart.is_some()
+            && self.history_chart.is_none()
+            && !self.market_loading
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Candle, Interval, ReplayClock, Timestamp};
+
+    #[test]
+    fn replay_uses_closes_as_the_cutoff_and_steps_over_missing_bars() {
+        let interval_ms = Interval::H1.ms();
+        let bars = [0, 1, 3]
+            .map(|n| {
+                Candle::new(
+                    Timestamp::from_millisecond(n * interval_ms).unwrap(),
+                    (100., 100., 100., 100.),
+                    1.,
+                )
+            })
+            .to_vec();
+        let mut clock = ReplayClock::new(bars, interval_ms, interval_ms).unwrap();
+        assert_eq!(clock.cursor_ms, 2 * interval_ms);
+        assert_eq!(clock.visible_bars().len(), 2);
+        assert!(clock.step());
+        assert_eq!(clock.cursor_ms, 4 * interval_ms);
+        assert_eq!(clock.visible_bars().len(), 3);
+        assert!(!clock.step());
+    }
+}

@@ -658,6 +658,9 @@ impl Chart {
             let selected = self.drawings.selected.map(|id| self.displayed_mark(id));
             layer = agent_layer::plot_badges(layer, a, &self.agent_marks, selected, cx);
         }
+        if self.tool.is_none() && self.drag.is_none() {
+            layer = self.plot_fills(layer, a, cx);
+        }
         window_plot_probe!(
             root.child(layer),
             self.bounds,

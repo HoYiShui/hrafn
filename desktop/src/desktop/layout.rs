@@ -818,6 +818,10 @@ impl Render for Desktop {
         self.update_find(false, cx);
         let width = window.viewport_size().width;
         let layout = self.workspace.layout(width);
+        self.sync_fill_target(layout, cx);
+        if let Some(replay) = &self.trade_replay {
+            return self.render_trade_replay(replay, cx);
+        }
         let content_width = self.workspace.content_width(width);
         let gutter = match layout {
             Layout::Single(Pane::Chat) => ((content_width - px(760.)) / 2.).max(px(24.)),
@@ -897,6 +901,6 @@ impl Render for Desktop {
                     })
                     .children(self.navigation_overlay(window, cx)),
             ),
-        )
+        ).into_any_element()
     }
 }

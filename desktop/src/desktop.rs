@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 mod activity;
 mod agent_drawings;
+mod chart_fills;
 mod chart_state;
 mod chrome;
 mod continuity;
@@ -31,6 +32,7 @@ mod selection;
 mod state;
 mod strong_text;
 mod timeline;
+mod trade_replay;
 mod watch;
 mod workspace;
 
@@ -87,6 +89,8 @@ pub struct Desktop {
     current: usize,
     focus: FocusHandle,
     workspace: Workspace,
+    trade_replay: Option<trade_replay::TradeReplay>,
+    fill_reads: chart_fills::FillReads,
     discovery: Option<Client>,
     navigation: navigation::Navigation,
     discovery_loading: bool,
@@ -124,6 +128,8 @@ impl Desktop {
             current: 0,
             focus: cx.focus_handle(),
             workspace: Workspace::default(),
+            trade_replay: None,
+            fill_reads: chart_fills::FillReads::default(),
             discovery: None,
             navigation: navigation::Navigation::new(window, cx),
             discovery_loading: false,
