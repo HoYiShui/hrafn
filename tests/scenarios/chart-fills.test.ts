@@ -261,7 +261,7 @@ test("native Metal window reviews and replays the real Core fill projection", { 
     const foreign = f.record_fill(f.secondary, start + hour + 5 * 60_000);
     await wait_for_value(inspect, state => state.chart?.fills.length === 2);
     const draft = "保留这条复盘草稿";
-    const live = await inspect("shot,00-live", "click,350,682", `commit,${draft}`, "click,740,159", "click,930,475", "wheel,1135,400,-1",
+    const live = await inspect("shot,00-live", "click,350,705", `commit,${draft}`, "click,740,159", "click,930,475", "wheel,1135,400,-1",
       "click,1005,81", "wait,350", "click,975,190", "click,1005,81", "wait,350", "click,807,742", "shot,01-live-fill");
     assert.equal(live.draft, draft);
     assert.equal(live.chart?.annotations.length, 1);
@@ -270,7 +270,7 @@ test("native Metal window reviews and replays the real Core fill projection", { 
     assert.equal(live.chart.readings?.sma, 51000);
     assert.equal(live.chart.selected_fill, early.fill_ref);
     assert.deepEqual(live.chart.fills.map(([id]) => id), [early.fill_ref, later.fill_ref]);
-    await inspect("click,1095,742");
+    await inspect("button,replay-from-fill");
     const initial = await wait_for_value(inspect, state => state.trade_replay && state.chart?.fills.length === 1);
     assert.ok(initial.chart);
     assert.equal(initial.chart.as_of_ms, start + hour);
@@ -286,7 +286,7 @@ test("native Metal window reviews and replays the real Core fill projection", { 
     assert.deepEqual(initial.chart.fills, [[early.fill_ref, early.executed_at_ms, fill_price]]);
     const marker = await inspect("shot,02-replay-before", "click,1096,523");
     assert.equal(marker.chart?.selected_fill, early.fill_ref);
-    await inspect("click,155,70");
+    await inspect("button,replay-step");
     const next = await wait_for_value(inspect, state => state.chart?.fills.length === 2);
     assert.ok(next.chart);
     assert.equal(next.chart.bars, initial.chart.bars + 1);
@@ -296,7 +296,7 @@ test("native Metal window reviews and replays the real Core fill projection", { 
     assert.deepEqual(next.chart.fills, [[early.fill_ref, early.executed_at_ms, fill_price],
       [later.fill_ref, later.executed_at_ms, fill_price]]);
 
-    const spike_frame = await inspect("click,155,70", "shot,03-replay-after");
+    const spike_frame = await inspect("button,replay-step", "shot,03-replay-after");
     assert.ok(spike_frame.chart);
     assert.equal(spike_frame.chart.bars, next.chart.bars + 1);
     assert.equal(spike_frame.chart.last_ms, spike);
@@ -305,9 +305,9 @@ test("native Metal window reviews and replays the real Core fill projection", { 
     assert.equal(spike_frame.chart.readings?.sma, (19 * 51000 + 59000) / 20);
     assert.equal(spike_frame.chart.forming, null);
 
-    await inspect("click,98,70");
+    await inspect("button,replay-play");
     await wait_for_value(inspect, state => !!state.chart && state.chart.as_of_ms > spike + hour);
-    const paused = await inspect("click,98,70");
+    const paused = await inspect("button,replay-play");
     const still_paused = await inspect("wait,1250");
     assert.equal(still_paused.chart?.as_of_ms, paused.chart?.as_of_ms);
     assert.equal(still_paused.chart?.selected_fill, early.fill_ref);
@@ -316,7 +316,7 @@ test("native Metal window reviews and replays the real Core fill projection", { 
     const revoked = await wait_for_value(inspect, state => state.trade_replay && state.chart?.fills.length === 0);
     assert.equal(revoked.chart?.selected_fill, null);
     assert.equal(revoked.chart?.as_of_ms, paused.chart?.as_of_ms);
-    const restored = await inspect("shot,04-replay-revoked", "click,1133,23", "shot,05-restored");
+    const restored = await inspect("shot,04-replay-revoked", "button,replay-exit", "shot,05-restored");
     assert.equal(restored.trade_replay, false);
     assert.deepEqual(restored.workspace, live.workspace);
     assert.equal(restored.draft, draft);
@@ -327,10 +327,10 @@ test("native Metal window reviews and replays the real Core fill projection", { 
     assert.deepEqual(restored.chart?.forming, live.chart.forming);
     assert.deepEqual(restored.chart?.fills, []);
 
-    await inspect("click,110,161");
+    await inspect("key,cmd-k", "commit,独立会话", "key,enter");
     const switched = await wait_for_value(inspect, state => state.index === 1 && state.ready && state.chart?.fills.length === 1);
     assert.deepEqual(switched.chart?.fills, [[foreign.fill_ref, foreign.executed_at_ms, fill_price]]);
-    await inspect("shot,06-other-session", "click,110,115");
+    await inspect("shot,06-other-session", "key,cmd-k", "commit,成交复盘样本", "key,enter");
     const returned = await wait_for_value(inspect, state => state.index === 0 && state.ready && !!state.chart);
     assert.deepEqual(returned.chart?.fills, []);
     assert.equal(returned.draft, draft);

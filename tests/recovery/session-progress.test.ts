@@ -10,7 +10,8 @@ import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_te
 import { silence, start_model_for_tests, tool } from "../scenarios/watch-model-fixture.js";
 
 const snapshot = z.object({ schema_version: z.literal(1), kind: z.literal("result"), event_ref: z.uuid(),
-  state: z.string(), text: z.string().optional(), progress: z.strictObject({ stage: z.string(), tools: z.array(z.strictObject({
+  state: z.string(), text: z.string().optional(), progress: z.strictObject({ stage: z.string(),
+    can_stop: z.literal(true).optional(), tools: z.array(z.strictObject({
     tool_call_ref: z.uuid(), tool_name: z.string(), label: z.string(), status: z.string(),
     started_at_ms: z.int(), finished_at_ms: z.int().nullable(),
   })) }) });
@@ -86,10 +87,13 @@ test("HTTP Session progress follows the exact input, before admission through to
   const running = await read("first");
   assert.equal(running.event_ref, first);
   assert.equal(running.progress.stage, "processing");
+  assert.equal(running.progress.can_stop, true);
   assert.equal(running.progress.tools.length, 1);
   assert.partialDeepStrictEqual(running.progress.tools[0], { tool_name: "get_candles", label: "查询 K 线", status: "running", finished_at_ms: null });
   assert.deepEqual(await read("first"), running);
-  assert.deepEqual((await read("second")).progress.tools, []);
+  const waiting = await read("second");
+  assert.equal(waiting.progress.can_stop, undefined);
+  assert.deepEqual(waiting.progress.tools, []);
   release_market.resolve();
   (await model.next(1)).send([{ type: "text", text: "查询完成。" }], "end_turn");
   (await model.next(2)).send([silence]);
@@ -107,6 +111,7 @@ test("HTTP Session progress follows the exact input, before admission through to
   assert.equal(reconnect.state, "reply");
   assert.equal(reconnect.text, "查询完成。");
   assert.equal(reconnect.progress.stage, "completed");
+  assert.equal(reconnect.progress.can_stop, undefined);
   assert.deepEqual(reconnect.progress.tools.map(x => [x.tool_name, x.status]).sort(), [
     ["build_session_context", "failed"], ["get_candles", "succeeded"],
   ]);
