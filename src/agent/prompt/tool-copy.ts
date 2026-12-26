@@ -26,7 +26,7 @@ const annotation = (path: string) => ({
   [`${path}.stop_loss`]: "Hypothetical stop-loss price below a long entry or above a short entry.",
 });
 const quantity = (path: string) => ({
-  [`${path}.kind`]: "Choose absolute for an exact quantity or proportion for a fraction of the evidenced position.",
+  [`${path}.kind`]: "Use proportion for a fraction of the evidenced position. Reserve absolute for an exact amount. Display precision does not specify the venue step.",
   [`${path}.quantity`]: "Positive exact decimal amount in the stated unit.",
   [`${path}.unit`]: "Unit of the displayed absolute amount, matching the market and venue basis.",
   [`${path}.ratio`]: "Positive decimal fraction up to 1. For half, use '0.5'.",

@@ -230,7 +230,7 @@ function render_order(item: DisplayItem, ordinal: number, telegram: boolean, gra
   const protection = intent.protections.map((p, i) => `${p.purpose === "take_profit" ? "止盈" : "止损"} ${p.trigger_basis} ${p.trigger_price}`
     + `${p.limit_price ? ` → 限价 ${p.limit_price}` : ""} ${quantities[i + 1]}`);
   const warning = basis.testnet && protection.length > 0 ? `\n${protected_parent_cancel_warning}` : "";
-  return `${ordinal}. ${intent.market} ${intent.side === "buy" ? "买入" : "卖出"}${intent.position_effect === "reduce" ? "减仓" : "增仓"} · ${execution}${status}\n${details}\n数量 ${quantities[0]}\n保护 ${protection.join("；") || "未要求"}${warning}\n预期影响 ${intent.account_impact}。实际成交、资金与保证金影响未知。`;
+  return `${ordinal}. ${intent.market} ${intent.side === "buy" ? "买入" : "卖出"}${intent.position_effect === "reduce" ? "减仓" : "增仓"} · ${execution}${status}\n${details}\n数量 ${quantities[0]}\n保护 ${protection.join("；") || "未要求"}${warning}\n预期影响 ${intent.account_impact.trimEnd().replace(/[。]+$/u, "")}。实际成交、资金与保证金影响未知。`;
 }
 
 function render_order_view_choices({ view_ref, ordinals, simulate, testnet, telegram }: {

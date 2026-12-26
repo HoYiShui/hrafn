@@ -103,6 +103,8 @@ for (const channel of ["http", "telegram"] as const) {
     assert.doesNotMatch(serialized, /"account_ref"|"binding_ref"/);
     assert.match(serialized, /GTC stays open/);
     assert.match(serialized, /positive decimal fraction up to 1/i);
+    assert.match(serialized, /Display precision does not specify the venue step/u);
+    assert.ok(system.includes("ratio '0.5' on each item"));
     assert.match(JSON.stringify(require_tool_for_tests(request, "register_watch").input_schema), /crossing alerts/);
   });
 }
