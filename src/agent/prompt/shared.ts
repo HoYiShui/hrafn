@@ -20,4 +20,3 @@ export function build_prompt_instructions(scope: string, preferences: ModelPrefe
   return [`You are Hrafn in ${scope}. ${build_reply_language_instruction(preferences?.language)}`,
     ...instructions, build_display_timezone_instruction(preferences?.timezone)].filter(Boolean).join("\n\n");
 }
-EOF

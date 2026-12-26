@@ -102,4 +102,3 @@ export function build_session_prompt({ mode, tools, preferences, has_discussion_
     reply_instructions, finish,
   ]);
 }
-EOF
