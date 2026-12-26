@@ -44,7 +44,8 @@ fn icon(data: &'static [u8]) -> Div {
 }
 
 fn base_button(id: impl Into<ElementId>) -> Stateful<Div> {
-    row()
+    let id = id.into();
+    window_button_probe!(row(), id)
         .id(id)
         .cursor_pointer()
         .justify_center()
@@ -294,6 +295,9 @@ impl Desktop {
             );
         }
         if s.conversation.messages.is_empty() {
+            if let Some(card) = self.watch_standalone(cx) {
+                return chat.child(card).children(history_error).into_any_element();
+            }
             let (title, hint) = if s.history_loading {
                 ("正在读取会话", "")
             } else if !s.ready || s.history_error.is_some() {
@@ -449,6 +453,7 @@ impl Desktop {
             .pt(px(8.))
             .pb(px(16.))
             .gap(px(14.))
+            .children(self.watch_before_history(index, n, desktop))
             .child(message)
             .when_some(m.identity.as_ref(), |item, id| {
                 let result = self
@@ -456,6 +461,7 @@ impl Desktop {
                     .children(self.chart_drawing_links(index, id.event_ref, desktop));
                 item.child(result)
             })
+            .children(self.watch_after_message(index, n, desktop))
     }
     fn composer(&self, window: &Window, cx: &Context<Self>) -> Div {
         let s = &self.sessions[self.current];
@@ -805,8 +811,7 @@ impl Render for Desktop {
                 .pb(px(24.))
                 .child(content)
                 .when(self.workspace.is_composer_visible(), |pane| {
-                    pane.children(self.watch_reply_card(cx))
-                        .child(self.composer(window, cx))
+                    pane.child(self.composer(window, cx))
                 }),
         );
         if let Layout::Split { chart_width } = layout {

@@ -1,3 +1,8 @@
+macro_rules! window_button_probe {
+    ($element:expr, $id:expr) => {
+        $element
+    };
+}
 macro_rules! window_plot_probe {
     ($plot:expr, $($unused:tt)*) => {
         $plot

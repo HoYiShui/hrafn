@@ -182,6 +182,7 @@ impl Desktop {
                 match result {
                     Ok((store, state)) => {
                         let text = state.draft.text.clone();
+                        s.watch.restore_read_follow_ups(&state.read_follow_ups);
                         s.continuity = Continuity::Ready(Box::new(OnlineDraft::new(store, state)));
                         s.field.update(cx, |field, cx| {
                             field.set_text(text, cx);
@@ -315,6 +316,18 @@ impl Desktop {
             state.generation += 1;
             self.save_draft(index, cx);
             cx.notify();
+        }
+    }
+
+    pub(super) fn save_read_follow_ups(&mut self, index: usize, cx: &mut Context<Self>) {
+        let s = &mut self.sessions[index];
+        if let Some(state) = s.continuity.online_mut() {
+            state
+                .data
+                .read_follow_ups
+                .clone_from(s.watch.read_follow_ups());
+            state.generation += 1;
+            self.save_draft(index, cx);
         }
     }
 

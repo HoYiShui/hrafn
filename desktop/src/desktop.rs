@@ -260,6 +260,7 @@ impl Desktop {
         previous.result_poll.cancel();
         previous.agent_layer.cancel_reveal();
         self.current = index;
+        self.sessions[index].watch.activate();
         self.restore_workspace(index, cx);
         self.sessions[index].conversation.recheck_visible_results();
         let session = &self.sessions[index];

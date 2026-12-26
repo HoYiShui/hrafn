@@ -15,6 +15,9 @@ use super::{
     layout::{ACCENT, INK, LINE as DIVIDER, MUTED, WHITE, button, row},
 };
 
+#[path = "watch_inbox.rs"]
+mod inbox;
+
 const SUBTLE: u32 = 0xf5f6fa;
 const WARNING: u32 = 0x8f402a;
 const WARNING_BG: u32 = 0xfbf2ee;
@@ -37,6 +40,7 @@ pub(super) struct WatchPanel {
     failures: u32,
     scroll: ListState,
     expanded: HashSet<RecordId>,
+    inbox: inbox::Inbox,
 }
 
 #[derive(Default)]
@@ -60,6 +64,7 @@ impl Default for WatchPanel {
             failures: 0,
             scroll: ListState::new(0, ListAlignment::Top, px(160.)),
             expanded: HashSet::new(),
+            inbox: Default::default(),
         }
     }
 }
@@ -67,17 +72,23 @@ impl Default for WatchPanel {
 impl WatchPanel {
     pub(super) fn revoke_access(&mut self) {
         self.generation += 1;
+        self.reading = false;
         self.clear_snapshot();
         self.read = ReadState::Failed(WatchReadError::Inaccessible("访问权限已变更".into()));
     }
 
-    pub(super) fn deactivate(&mut self) {
-        self.open = false;
+    pub(super) fn activate(&mut self) {
         self.generation += 1;
-        self.clear_snapshot();
-        self.read = ReadState::Idle;
+        self.reading = false;
         self.next_read = None;
         self.failures = 0;
+        self.read = ReadState::Idle;
+    }
+
+    pub(super) fn deactivate(&mut self) {
+        self.open = false;
+        self.activate();
+        self.clear_content();
     }
 
     pub(super) fn chart_drawings(&self) -> impl Iterator<Item = &SourcedDrawing> + Clone {
@@ -85,6 +96,11 @@ impl WatchPanel {
     }
 
     fn clear_snapshot(&mut self) {
+        self.inbox.clear_publications();
+        self.clear_content();
+    }
+
+    fn clear_content(&mut self) {
         self.last = None;
         self.drawings.clear();
         self.scroll.reset(0);
@@ -103,8 +119,11 @@ impl WatchPanel {
     }
 
     fn complete_read(&mut self, generation: u64) -> bool {
+        if self.generation != generation {
+            return false;
+        }
         self.reading = false;
-        self.generation == generation
+        true
     }
 
     fn apply_read(&mut self, result: Result<WatchSnapshot, WatchReadError>, at: Timestamp) {
@@ -165,6 +184,7 @@ impl WatchPanel {
             top.item_ix = row;
             self.scroll.scroll_to(top);
         }
+        self.inbox.update_publications(&snapshot);
         self.drawings = build_watch_drawings(&snapshot);
         self.last = Some((at, snapshot));
     }
@@ -175,9 +195,10 @@ impl WatchPanel {
             .1
             .follow_ups
             .iter()
-            .position(|reply| reply.message_ref == message && reply.is_published_market_reply())
+            .position(|reply| reply.message_ref == message && reply.delivery == "sent")
     }
 
+    #[cfg(test)]
     fn latest_market_reply(&self) -> Option<&FollowUp> {
         self.last
             .as_ref()?
@@ -231,13 +252,18 @@ impl WatchPanel {
 impl Desktop {
     pub(super) fn watch_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let open = self.sessions[self.current].watch.open;
+        let unread = self.sessions[self.current].watch.unread_count();
         button("toggle-watch", open)
             .role(Role::Button)
             .aria_label("跟进")
             .aria_expanded(open)
             .when(open, |b| b.bg(rgb(0xeff1fc)).text_color(rgb(ACCENT)))
             .child(bell(if open { ACCENT } else { MUTED }))
-            .child("跟进")
+            .child(if unread > 0 {
+                format!("跟进 · {unread}")
+            } else {
+                "跟进".into()
+            })
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_click(cx.listener(|app, _, _, cx| {
                 let panel = &mut app.sessions[app.current].watch;
@@ -250,15 +276,16 @@ impl Desktop {
     }
 
     pub(super) fn poll_watch(&mut self, cx: &mut Context<Self>) {
-        self.read_watch(false, cx);
+        self.read_watch(self.current, false, cx);
+        self.poll_background_watch(cx);
     }
 
     fn refresh_watch(&mut self, cx: &mut Context<Self>) {
-        self.read_watch(true, cx);
+        self.read_watch(self.current, true, cx);
     }
 
-    fn read_watch(&mut self, manual: bool, cx: &mut Context<Self>) {
-        let index = self.current;
+    fn read_watch(&mut self, index: usize, manual: bool, cx: &mut Context<Self>) {
+        let foreground = index == self.current;
         let session = &mut self.sessions[index];
         let Some((client, session_ref)) = session.remote.clone() else {
             return;
@@ -278,7 +305,7 @@ impl Desktop {
                     return;
                 };
                 if !session.watch.complete_read(generation)
-                    || app.current != index
+                    || foreground != (app.current == index)
                     || session.result_poll.access_generation != access_generation
                     || !session
                         .remote
@@ -292,9 +319,21 @@ impl Desktop {
                     session.revoke_conversation_access();
                     session.history_error = Some("当前无权读取会话".into());
                 }
-                session.watch.apply_read(result, Timestamp::now());
-                if inaccessible {
-                    app.invalidate_timeline(index, cx);
+                let changed = match &result {
+                    Ok(next) => session
+                        .watch
+                        .last
+                        .as_ref()
+                        .is_none_or(|(_, prev)| prev.follow_ups != next.follow_ups),
+                    Err(error) => !matches!(error, WatchReadError::Failed(_)),
+                };
+                if !foreground && let Ok(snapshot) = result {
+                    session.watch.record_background_snapshot(snapshot);
+                } else {
+                    session.watch.apply_read(result, Timestamp::now());
+                }
+                if inaccessible || (foreground && changed) {
+                    app.refresh_follow_up_rows(index, cx);
                 }
                 cx.notify();
             });
@@ -316,84 +355,9 @@ impl Desktop {
                 item_ix: row,
                 offset_in_item: px(0.),
             });
+            self.mark_follow_up_read(index, Some(message), cx);
             cx.notify();
         }
-    }
-
-    pub(super) fn watch_reply_card(&self, cx: &Context<Self>) -> Option<Div> {
-        let index = self.current;
-        let session = self.sessions.get(index).filter(|session| session.ready)?;
-        let item = session.watch.latest_market_reply()?;
-        let message = item.message_ref;
-        let summary = market_reply_summary(&item.text);
-        let desktop = cx.entity();
-        let mut links = self
-            .watch_drawing_links(index, message, &desktop)
-            .peekable();
-        Some(
-            div()
-                .flex_shrink_0()
-                .w_full()
-                .min_w_0()
-                .rounded(px(9.))
-                .border_1()
-                .border_color(rgb(0xd9dffd))
-                .bg(rgb(0xf5f6fd))
-                .px(px(9.))
-                .py(px(5.))
-                .child(
-                    row()
-                        .min_w_0()
-                        .justify_between()
-                        .gap(px(6.))
-                        .child(
-                            row().min_w_0().gap(px(5.)).child(bell(ACCENT)).child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(ACCENT))
-                                    .child(market_reply_title(&item.text, &summary)),
-                            ),
-                        )
-                        .child(
-                            button("open-watch-reply", false)
-                                .h(px(23.))
-                                .flex_shrink_0()
-                                .text_size(px(12.))
-                                .child("查看跟进")
-                                .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                    window.prevent_default()
-                                })
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    app.open_watch_reply(index, message, cx);
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .w_full()
-                        .line_clamp(2)
-                        .whitespace_normal()
-                        .text_size(px(13.))
-                        .line_height(px(19.))
-                        .child(summary),
-                )
-                .when(links.peek().is_some(), |card| {
-                    card.child(
-                        div()
-                            .id("watch-reply-drawings")
-                            .min_w_0()
-                            .w_full()
-                            .mt(px(3.))
-                            .max_h(px(66.))
-                            .overflow_y_scroll()
-                            .children(links),
-                    )
-                }),
-        )
     }
 
     pub(super) fn watch_panel(&self, cx: &Context<Self>) -> Option<Deferred> {
@@ -418,6 +382,11 @@ impl Desktop {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("跟进"),
             );
+        if panel.unread_count() > 0 {
+            head = head.child(button("read-follow-ups", false).child("全部已读").on_click(
+                cx.listener(move |app, _, _, cx| app.mark_follow_up_read(index, None, cx)),
+            ));
+        }
         if session.remote.is_some() {
             head = head.child(
                 button("refresh-watch", false)
@@ -648,6 +617,12 @@ fn render_record(
         )
     };
     let expanded = details.is_some();
+    let unread = snapshot
+        .follow_ups
+        .get(row_index)
+        .map(|item| item.message_ref)
+        .filter(|id| panel.inbox.is_unread(*id));
+    let read_target = desktop.clone();
     let desktop = desktop.clone();
     let toggle = button(("watch-details", row_index), false)
         .role(Role::Button)
@@ -686,14 +661,22 @@ fn render_record(
                 .top(px(17.))
                 .size(px(7.))
                 .rounded_full()
-                .bg(rgb(if row_index < follow_ups {
-                    ACCENT
-                } else {
-                    0x9ba3b5
-                })),
+                .bg(rgb(if unread.is_some() { ACCENT } else { 0x9ba3b5 })),
         )
         .child(content)
-        .child(row().mt(px(3.)).child(toggle))
+        .child(row().mt(px(3.)).child(toggle).when_some(unread, |row, id| {
+            row.child(
+                button(format!("watch-read-{id}"), false)
+                    .h(px(24.))
+                    .text_size(px(12.))
+                    .text_color(rgb(ACCENT))
+                    .child("标为已读")
+                    .on_click(move |_, _, cx| {
+                        read_target
+                            .update(cx, |app, cx| app.mark_follow_up_read(session, Some(id), cx))
+                    }),
+            )
+        }))
         .when_some(details, |entry, ids| {
             entry.child(
                 div()

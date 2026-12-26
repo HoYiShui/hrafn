@@ -73,7 +73,7 @@ const server = createServer((req, res) => {
 server.listen(0,'127.0.0.1');
 await once(server,'listening');
 const child = spawn('target/debug/examples/window',['--watch','--gpu',resolve(root,'frames'),'--stdin'],{
-  stdio:['pipe','pipe','inherit'], timeout:100_000,
+  stdio:['pipe','pipe','inherit'], timeout:220_000,
   env:{...process.env, API_AUTH_TOKEN:token, API_PORT:String(server.address().port), HRAFN_DESKTOP_SESSIONS:`${session},${other}`,
     HRAFN_DESKTOP_BACKGROUND:'1', HRAFN_DESKTOP_STATE_DIR:root},
 });
@@ -123,8 +123,10 @@ try {
   assert(empty(await inspect('wait,350')));
   const shown = await inspect('click,1129,116','wait,220','shot,latest');
   assert.deepEqual(shown.chart.agent_marks,[[ref,1,false]]);
+  assert.equal(shown.watch_unread[0],1);
   await inspect('resize,912,624','assert,sidebar,0,true,chat','shot,narrow',
-    'click,353,463','wait,300','assert,sidebar,0,true,chart','shot,narrow-chart',
+    `button,watch-toggle-${follow.message_ref}`,'shot,expanded',
+    `button,watch-locate-${follow.message_ref}-BTC-1h-${ref}`,'wait,300','assert,sidebar,0,true,chart','shot,narrow-chart',
     'resize,1184,784','wait,250','click,93,157');
   await until(s => s.index===1 && empty(s),'session isolation');
   await inspect('shot,other-session','click,93,118');

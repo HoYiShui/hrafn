@@ -1,3 +1,12 @@
+macro_rules! window_button_probe {
+    ($element:expr, $id:expr) => {{
+        let id = $id.to_string();
+        $element.on_children_prepainted(move |children, window, _| {
+            crate::window_replay::record_button(&id, &children, window);
+        })
+    }};
+}
+
 macro_rules! window_plot_probe {
     ($plot:expr, $bounds:expr, $mark:expr, $located:expr) => {
         $plot.child(crate::window_replay::plot_probe($bounds, $mark, $located))
@@ -39,6 +48,8 @@ macro_rules! window_replay_fixture {
                     "index": self.current, "ready": s.ready, "loading": s.market_loading,
                     "history": s.history_chart.is_some(), "chart": chart,
                     "messages": s.conversation.messages.len(),
+                    "watch_unread": self.sessions.iter().map(|s| s.watch.unread_count()).collect::<Vec<_>>(),
+                    "watch_open": s.watch.open,
                 }));
             }
 
@@ -90,9 +101,9 @@ macro_rules! window_replay_fixture {
                 let session: usize = session.parse().unwrap();
                 assert_eq!(self.current, session, "active session for {command}");
                 let session = &self.sessions[session];
-                let chart = session.chart.as_ref().unwrap().read(cx);
                 match kind {
                     "counts" => {
+                        let chart = session.chart.as_ref().expect("chart is loaded").read(cx);
                         let expected: Vec<usize> =
                             arguments.split(',').map(|n| n.parse().unwrap()).collect();
                         let actual = [
@@ -232,6 +243,7 @@ macro_rules! window_replay_fixture {
                             }
                         }
                         if arguments == "last" {
+                            let chart = session.chart.as_ref().expect("chart is loaded").read(cx);
                             assert_ne!(
                                 chart.drawings.marks[0],
                                 expected.unwrap(),
@@ -587,6 +599,10 @@ fn main() {
                 }
                 for _ in 0..2 {
                     window_replay::prepare_frame(handle, cx, gpu).await;
+                }
+                if let Some(id) = command.strip_prefix("button,") {
+                    handle.update(cx, |_, w, cx| window_replay::click_button(id, w, cx)).unwrap();
+                    continue;
                 }
                 if command == "inspect-chart" {
                     desktop.update(cx, |app, _, cx| app.inspect_chart_for_replay(cx)).unwrap();

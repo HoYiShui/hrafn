@@ -56,6 +56,8 @@ pub(super) struct SessionState {
     schema_version: u8,
     pub draft: Draft,
     pub pending: Vec<PendingSend>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub read_follow_ups: std::collections::BTreeSet<Uuid>,
     #[serde(default, deserialize_with = "deserialize_or_default")]
     pub chart_workspace: ChartWorkspace,
 }
@@ -66,6 +68,7 @@ impl Default for SessionState {
             schema_version: 1,
             draft: Draft::default(),
             pending: vec![],
+            read_follow_ups: Default::default(),
             chart_workspace: ChartWorkspace::default(),
         }
     }

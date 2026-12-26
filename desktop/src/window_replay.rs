@@ -38,6 +38,31 @@ thread_local! {
     static DRAFT_DISCUSSION: RefCell<Option<Discussion>> = const { RefCell::new(None) };
 }
 
+thread_local! {
+    static BUTTONS: RefCell<std::collections::BTreeMap<String, Point<Pixels>>> = RefCell::new(Default::default());
+}
+
+pub(super) fn record_button(id: &str, children: &[Bounds<Pixels>], window: &Window) {
+    if let Some(child) = children.first() {
+        let center = child.center();
+        if window.content_mask().bounds.contains(&center) {
+            BUTTONS.with_borrow_mut(|map| map.insert(id.to_owned(), center));
+        }
+    }
+}
+
+pub(super) fn click_button(id: &str, window: &mut Window, cx: &mut App) {
+    let point = BUTTONS.with_borrow(|map| {
+        *map.get(id)
+            .unwrap_or_else(|| panic!("No visible button {id}. Painted controls: {:?}", map.keys()))
+    });
+    input(
+        &format!("click,{},{}", f32::from(point.x), f32::from(point.y)),
+        window,
+        cx,
+    );
+}
+
 pub(super) fn assert_plot_bounds(left: Pixels, right: Pixels) {
     let frame = PLOT.get().expect("chart has painted");
     assert!(frame.mark.is_none(), "expected the current chart");
@@ -197,6 +222,7 @@ pub(super) async fn prepare_frame(handle: AnyWindowHandle, cx: &mut AsyncApp, gp
             .await;
         handle
             .update(cx, |_, window, cx| {
+                BUTTONS.with_borrow_mut(|map| map.clear());
                 window.refresh();
                 window.draw(cx).clear(cx);
             })
