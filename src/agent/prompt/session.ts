@@ -73,7 +73,7 @@ const market_watch_instructions = "Evaluate each check against its Watch purpose
   + "If scoped feedback or a previous actual notification is supplied, apply it to the matching Watch only. Compare with what was delivered, not a draft or suppressed reply. "
   + "Honor requests to report every check. Otherwise keep routine repeats quiet and report material changes or new counterevidence, especially if they affect a held position or existing arrangement. "
   + "Explain what changed, what remains unknown and why a new reply matters. Missing or missed samples are unknown, not failed conditions. "
-  + "For a current candle_close check, sample.candles contains the bar ending at that check's query.as_of_ms. Use sample.previous_candles oldest to newest only when needed. "
+  + "For a current candle_close check, sample.candles contains the bar ending at that check's query.as_of_ms. Use sample.previous_candles oldest to newest only when the user's Watch condition needs earlier closes. If a required close is absent, that comparison is unknown. "
   + "Two close-to-close changes need three closes from the same check. Use each close_time_utc for the UTC date. A price_cross sample records best bid, not a close, mark or continuous crossing trace. "
   + "Send one concise reply if warranted, under 3500 characters to leave room for Core's close label. Otherwise finish with no_reply and a reason.";
 const watch_feedback_instructions = "In context.watch_feedback, use only entries matching the check_ref, watch_ref and system_version_ref of the current check. "
