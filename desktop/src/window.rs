@@ -518,6 +518,12 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--reading-replay") {
+        #[cfg(all(feature = "progress-replay", feature = "replay-gpu"))]
+        return desktop::replay::run_reading();
+        #[cfg(not(all(feature = "progress-replay", feature = "replay-gpu")))]
+        panic!("--reading-replay requires --features progress-replay,replay-gpu");
+    }
     if std::env::args().nth(1).as_deref() == Some("--progress-replay") {
         #[cfg(feature = "progress-replay")]
         return desktop::replay::run();

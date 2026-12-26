@@ -1,4 +1,8 @@
-use super::{agent_drawings::SourcedDrawing, progress::MessageProgress};
+use super::{
+    agent_drawings::SourcedDrawing,
+    markdown::{Document, DocumentCache},
+    progress::MessageProgress,
+};
 use crate::api::{
     ChartDrawing, ChartKey, DialogueMessage, Discussion, MessageResult, MessageState,
     ProgressStage, Receipt, ResultProtocol, ResultRead,
@@ -16,6 +20,9 @@ pub(super) struct MessageIdentity {
 
 pub(super) struct Message {
     pub identity: Option<MessageIdentity>,
+    local_id: Uuid,
+    question_document: DocumentCache,
+    reply_document: DocumentCache,
     pub text: Option<String>,
     pub discussion: Option<Discussion>,
     pub attachment_unavailable: bool,
@@ -29,9 +36,35 @@ pub(super) struct Message {
 }
 
 impl Message {
+    pub fn id(&self) -> Uuid {
+        self.identity
+            .as_ref()
+            .map_or(self.local_id, |id| id.event_ref)
+    }
+
+    pub fn question_document(&self) -> Option<std::rc::Rc<Document>> {
+        self.text
+            .as_deref()
+            .filter(|text| !text.is_empty())
+            .map(|text| self.question_document.get(text))
+    }
+
+    pub fn reply_document(&self) -> Option<std::rc::Rc<Document>> {
+        if let MessageState::Reply { text } = &self.state {
+            Some(self.reply_document.get(text))
+        } else {
+            self.progress
+                .preview()
+                .map(|text| self.reply_document.get(text))
+        }
+    }
+
     pub fn local(text: String, discussion: Option<Discussion>) -> Self {
         Self {
             identity: None,
+            local_id: Uuid::new_v4(),
+            question_document: DocumentCache::default(),
+            reply_document: DocumentCache::default(),
             text: Some(text),
             discussion,
             attachment_unavailable: false,
@@ -89,6 +122,9 @@ impl Message {
                 seq: message.seq,
                 request_id: message.request_id,
             }),
+            local_id: Uuid::nil(),
+            question_document: DocumentCache::default(),
+            reply_document: DocumentCache::default(),
             text: message.text,
             attachment_unavailable,
             discussion,
@@ -189,6 +225,7 @@ pub(super) struct Conversation {
     pub scroll: ListState,
     pub newest_history_seq: Option<i64>,
     pub next_before: Option<i64>,
+    pub content_revision: u64,
     drawings: HashMap<(ChartKey, Uuid), DrawingRevision>,
     observation: u64,
 }
@@ -202,6 +239,7 @@ impl Default for Conversation {
             scroll,
             newest_history_seq: None,
             next_before: None,
+            content_revision: 0,
             drawings: HashMap::new(),
             observation: 0,
         }
@@ -235,6 +273,7 @@ impl Conversation {
         self.scroll.reset(0);
         self.scroll.set_follow_mode(FollowMode::Tail);
         self.messages.clear();
+        self.content_revision += 1;
         self.drawings.clear();
         self.newest_history_seq = None;
         self.next_before = None;
@@ -243,6 +282,7 @@ impl Conversation {
     pub fn insert_local(&mut self, message: Message) {
         let row = self.messages.len();
         self.messages.push(message);
+        self.content_revision += 1;
         self.scroll.splice(row..row, 1);
     }
 
@@ -282,6 +322,7 @@ impl Conversation {
                 self.apply_drawing_snapshot(seq, event, drawings);
             }
             if state_changed || content_changed {
+                self.content_revision += 1;
                 self.scroll.remeasure_items(row..row + 1);
             }
             return;
@@ -294,6 +335,7 @@ impl Conversation {
         });
         let snapshot = incoming.take_drawing_snapshot(incoming.history_observation, drawings);
         self.messages.insert(row, incoming);
+        self.content_revision += 1;
         self.scroll.splice(row..row, 1);
         if let Some(drawings) = snapshot {
             self.apply_drawing_snapshot(seq, event, drawings);
@@ -428,6 +470,7 @@ impl Conversation {
         let draws_changed =
             snapshot.is_some_and(|drawings| self.apply_drawing_snapshot(seq, event_ref, drawings));
         if changed {
+            self.content_revision += 1;
             self.scroll.remeasure_items(row..row + 1);
         }
         changed || draws_changed

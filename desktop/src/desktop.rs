@@ -9,12 +9,17 @@ use serde_json::json;
 use std::collections::HashMap;
 use uuid::Uuid;
 
+mod activity;
 mod agent_drawings;
 mod chart_state;
 mod chrome;
 mod continuity;
 mod conversation;
+mod conversation_actions;
+mod find;
 mod layout;
+mod markdown;
+mod markdown_view;
 mod online;
 mod progress;
 #[cfg(feature = "progress-replay")]
@@ -46,6 +51,8 @@ struct Session {
     remote: Option<(Client, Uuid)>,
     watch: watch::WatchPanel,
     field: Entity<TextInput>,
+    find: find::ConversationFind,
+    message_actions: conversation_actions::ConversationActions,
     chart: Option<Entity<Chart>>,
     history_chart: Option<HistoryChart>,
     conversation: Conversation,
@@ -159,7 +166,7 @@ impl Desktop {
         let local = remote.is_none();
         let field = cx.new(|cx| {
             let mut field = TextInput::new(window, cx)
-                .multi_line(2, 5)
+                .multi_line(1, 7)
                 .placeholder(if local {
                     "写下讨论内容"
                 } else {
@@ -185,11 +192,14 @@ impl Desktop {
         let desktop = cx.weak_entity();
         let index = self.sessions.len();
         let timeline = cx.new(|_| timeline::Timeline::new(desktop, index));
+        let find = find::ConversationFind::new(index, window, cx);
         self.sessions.push(Session {
             name,
             remote,
             watch: watch::WatchPanel::default(),
             field,
+            find,
+            message_actions: conversation_actions::ConversationActions::default(),
             chart,
             history_chart: None,
             conversation: Conversation::default(),
@@ -257,13 +267,27 @@ impl Desktop {
         previous.watch.deactivate();
         previous.agent_layer.clear_watch_source();
         previous.resume_composer_focus = previous.field.read(cx).focus().is_focused(window);
+        previous.find.resume_focus = previous.find.field.read(cx).focus().is_focused(window);
+        previous.message_actions.resume_draft_focus = previous
+            .message_actions
+            .draft_field()
+            .is_some_and(|field| field.read(cx).focus().is_focused(window));
         previous.result_poll.cancel();
         previous.agent_layer.cancel_reveal();
         self.current = index;
         self.restore_workspace(index, cx);
         self.sessions[index].conversation.recheck_visible_results();
         let session = &self.sessions[index];
-        let focus = if self.workspace.is_composer_visible() && session.resume_composer_focus {
+        let chat_visible =
+            self.workspace.layout(window.viewport_size().width) != Layout::Single(Pane::Chart);
+        let focus = if chat_visible && session.find.open && session.find.resume_focus {
+            session.find.field.read(cx).focus()
+        } else if chat_visible
+            && session.message_actions.resume_draft_focus
+            && let Some(field) = session.message_actions.draft_field()
+        {
+            field.read(cx).focus()
+        } else if self.workspace.is_composer_visible() && session.resume_composer_focus {
             session.field.read(cx).focus()
         } else {
             &self.focus
