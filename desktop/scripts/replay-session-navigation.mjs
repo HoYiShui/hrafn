@@ -43,9 +43,9 @@ async function readMetadata() {
 
 await replay('01-wide', [
   'nav,rows,BTC 复盘/趋势讨论', 'shot,wide',
-  'click,325,676', 'commit,BTC 草稿保留', 'key,cmd-k', 'nav,focus,search',
+  'click,325,703', 'commit,BTC 草稿保留', 'key,cmd-k', 'nav,focus,search',
   'commit,趋势', 'nav,rows,趋势讨论', 'shot,search', 'key,enter',
-  'nav,active,趋势讨论', 'click,325,676', 'commit,趋势草稿保留',
+  'nav,active,趋势讨论', 'click,325,703', 'commit,趋势草稿保留',
   'click,90,116', 'assert,draft,0,committed,BTC 草稿保留',
   'move,92,162', 'wait,150', 'shot,hover',
   'click,189,158', 'wait,180', 'shot,action-menu', 'key,escape', 'nav,focus,composer',

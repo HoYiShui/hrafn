@@ -113,7 +113,7 @@ try {
   assert.deepEqual((await saved()).draft.discussion.annotations, annotations);
   assert.equal(received.length, 0);
 
-  await replay('send', 'click,1105,741', 'commit,讨论这条支撑线', 'key,enter', 'wait,650', 'shot,01-sent');
+  await replay('send', 'button,discuss-drawings', 'commit,讨论这条支撑线', 'key,enter', 'wait,650', 'shot,01-sent');
   assert.equal(received.length, 1);
   assert.equal(received[0].message.text, '讨论这条支撑线');
   assert.deepEqual(received[0].message.discussion.annotations, annotations);

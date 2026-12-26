@@ -51,7 +51,13 @@ impl Message {
 
     pub fn reply_document(&self) -> Option<std::rc::Rc<Document>> {
         if let MessageState::Reply { text } = &self.state {
-            Some(self.reply_document.get(text))
+            // Older Core versions return the same redacted body without a reason code.
+            let visible = if text == "当前无法查看这条回复。请重新查询。" {
+                "这条回复的来源目前不可用。观察已取消或访问权限变更时，相关回答会隐藏。你可以重新提问。"
+            } else {
+                text.as_str()
+            };
+            Some(self.reply_document.get(visible))
         } else {
             self.progress
                 .preview()

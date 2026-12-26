@@ -101,27 +101,27 @@ const displayed = state => state.chart?.agent_marks.length===1 && state.chart.ag
 const empty = state => state.chart?.agent_marks.length===0;
 try {
   const before = await until(s => s.ready && reads && empty(s),'initial read');
-  await inspect('click,330,681','commit,保留我的草稿','shot,empty');
+  await inspect('click,330,702','commit,保留我的草稿','shot,empty');
   phase = 'published';
   const arrived = await until(displayed,'unprompted Watch arrival');
   assert.deepEqual(arrived.chart.agent_marks,[[ref,1,false]]);
   assert.deepEqual(arrived.chart.agent_annotations,[line]);
   assert.deepEqual(arrived.chart.visible,before.chart.visible);
   assert.equal(arrived.chart.attachments,0);
-  await inspect('commit,。','assert,draft,0,committed,保留我的草稿。','shot,arrival','click,786,81');
+  await inspect('commit,。','assert,draft,0,committed,保留我的草稿。','shot,arrival','button,15m');
   await until(s => s.chart?.interval_ms===hour/4 && empty(s),'different interval');
-  await inspect('shot,other-interval','click,360,620');
+  await inspect('shot,other-interval',`button,watch-locate-${follow.message_ref}-BTC-1h-${ref}`);
   await until(s => s.chart?.interval_ms===hour && displayed(s) && s.chart.agent_marks[0][2],'locate from card');
-  await inspect('shot,located','click,1056,32','assert,layout,0,focused','shot,focus',
-    'click,968,202','assert,layout,0,480','wait,350','shot,source');
-  const old = await inspect('click,842,394','wait,350','shot,prior');
+  await inspect('shot,located','button,focus-chart','assert,layout,0,focused','shot,focus',
+    'button,agent-source','assert,layout,0,480','wait,350','shot,source');
+  const old = await inspect(`button,watch-locate-${prior.message_ref}-BTC-1h-${prior.chart_drawings[0].drawing_ref}`,'wait,350','shot,prior');
   assert.deepEqual(old.chart.agent_marks,[[prior.chart_drawings[0].drawing_ref,1,true]]);
   assert.deepEqual(old.chart.agent_annotations,[prior.chart_drawings[0].annotation]);
-  assert(empty(await inspect('click,1129,116','wait,220','shot,hidden')));
+  assert(empty(await inspect('button,agent-layer-toggle','wait,220','shot,hidden')));
   const hiddenRead = reads;
   await until(s => reads>hiddenRead && empty(s),'hidden layer after polling');
   assert(empty(await inspect('wait,350')));
-  const shown = await inspect('click,1129,116','wait,220','shot,latest');
+  const shown = await inspect('button,agent-layer-toggle','wait,220','shot,latest');
   assert.deepEqual(shown.chart.agent_marks,[[ref,1,false]]);
   assert.equal(shown.watch_unread[0],1);
   await inspect('resize,912,624','assert,sidebar,0,true,chat','shot,narrow',
@@ -140,7 +140,7 @@ try {
   await inspect('shot,withdrawn');
   phase = 'published';
   await until(displayed,'readable again');
-  await inspect('click,330,681','assert,draft,0,committed,保留我的草稿。');
+  await inspect('click,330,702','assert,draft,0,committed,保留我的草稿。');
   phase = 'revoked';
   await until(empty,'permission revoked');
   await inspect('assert,draft,0,committed,保留我的草稿。','shot,revoked');
