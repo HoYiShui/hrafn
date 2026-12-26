@@ -136,7 +136,16 @@ async function finish(input_ref,watch,turn){
       processing_json->>'$.outcome.explanation' reason,o.content_json->>'$.text' text,o.status delivery FROM inbox_events e
       LEFT JOIN outbox_messages o ON o.dedupe_key=? WHERE e.id=?`).get((watch?market_watch_reply:'http:reply:')+input_ref,input_ref));
     if(row.state==='processed' || row.state==='resolved'){
-      if(turn==='why'||watch) {
+      if(turn==='feedback'||turn==='why'||watch) {
+        const records=with_database(db=>db.prepare(`SELECT t.tool_name, t.status, t.result_json->>'$.reason' reason,
+          t.args_json->>'$.watch_feedback.quote' quote, t.args_json->>'$.watch_feedback.expected_revision' revision,
+          r.content_json->>'$.watch_feedback.quote' stored FROM tool_calls t LEFT JOIN context_records r ON r.id=t.result_json->>'$.record_ref'
+          WHERE t.input_id=? ORDER BY t.rowid`).all(input_ref));
+        audit('receipts',{turn,records});
+        if(turn==='feedback') {
+          audit('feedback_answer',{text:row.text});
+          assert.ok(records.some(r=>r.tool_name==='record_memory'&&r.stored===quote),'no full Watch feedback quote stored');
+        }
         const snapshots=with_database(db=>db.prepare(`SELECT DISTINCT m.id, m.request_json FROM model_calls m
           JOIN tool_calls t ON t.model_call_id=m.id WHERE t.input_id=?`).all(input_ref));
         const contexts=snapshots.map(s=>JSON.parse(JSON.parse(s.request_json).messages[0].content).context);
@@ -144,8 +153,10 @@ async function finish(input_ref,watch,turn){
         const checks=observations.flatMap(w=>w.previous_results??[]);
         audit('provenance',{turn,observations:observations.length,previous:checks.map(v=>[v.as_of_ms,v.disposition]),
           original:observations.some(w=>JSON.stringify(w.feedback).includes(quote))});
+        if(turn==='why'||(watch&&turn!=='watch_0')) {
+          assert.ok(observations.length && observations.every(w=>w.feedback.some(f=>f.quote===quote)), 'lost Watch feedback on '+turn);
+        }
         if(turn==='why'){
-          assert.ok(observations.some(w=>JSON.stringify(w.feedback).includes(quote)));
           for(let i=0;i<4;i++)assert.ok(checks.some(v=>v.as_of_ms===start+i*hour),'incomplete delivery or silence history');
         }
       }

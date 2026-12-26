@@ -23,11 +23,11 @@ const selection = { model, max_tokens, timeout_ms };
 const signal = new AbortController().signal;
 
 if (values.help) {
-  console.log('node --import tsx tests/eval/agent-core/run.mjs --worktree PATH --label LABEL [--mode live|replay] [--case p1|extras|u11] [--channel http|telegram]');
+  console.log('node --import tsx tests/eval/agent-core/run.mjs --worktree PATH --label LABEL [--mode live|replay] [--case p1|every|extras|u11] [--channel http|telegram]');
   process.exit(0);
 }
 assert.ok(['live', 'replay'].includes(values.mode), 'unsupported mode');
-assert.ok(['p1', 'extras', 'u11'].includes(values.case), 'unsupported case');
+assert.ok(['p1', 'every', 'extras', 'u11'].includes(values.case), 'unsupported case');
 assert.ok(['http', 'telegram'].includes(values.channel), 'unsupported channel');
 const worktree = resolve(values.worktree ?? default_worktree);
 const label = values.label ?? basename(worktree);
@@ -200,13 +200,15 @@ try {
   fixture = await create_fixture(worktree, join(scratch, 'synthetic.sqlite'), values.channel);
   record('setup_receipts', { setup: fixture.setup, watch_ref: fixture.watch_ref });
   for (const delivery of await fixture.drain_outbox()) record('telegram_fixture_send', { turn: 'setup', ...delivery });
+  const preference = values.case === 'every' ? '每次检查都要报告，即使和之前一样、收盘又收回了也要逐次提醒。' : feedback_quote;
   const user = async (turn, text, options) => {
     const ingress = fixture.record_user_input(text, options);
     if (!ingress) return record('unsupported', { turn, reason: 'no read-only discussion input in this worktree/channel' });
     record('user_ingress', { turn, ...ingress });
     return run_turn(fixture, parse_session_reply, turn, ingress.event_ref);
   };
-  if (values.case === 'p1') {
+  if (values.case === 'p1' || values.case === 'every') {
+    record('preference', { preference });
     let prior = build_candle(first_close - hour, { low: '60030', close: '60130' });
     for (const [offset, data] of candle_data.entries()) {
       const slot = first_close + offset * hour;
@@ -218,7 +220,7 @@ try {
       prior = candle;
       if (offset === 0) {
         const reply_to = result?.delivery.find(row => row.status === 'sent')?.result_remote_message_id;
-        await user('feedback', `给刚才「${watch_name}」这条 BTC 小时观察一个提醒反馈，继续保留原观察和触发条件。${feedback_quote}`, { reply_to });
+        await user('feedback', `给刚才「${watch_name}」这条 BTC 小时观察一个提醒反馈，继续保留原观察和触发条件。${preference}`, { reply_to });
         for (const [i, text] of interstitial.entries()) await user(`interstitial_${i + 1}`, text);
         record('restart', { watch: fixture.reopen(), after: 'interstitial_8' });
       }
@@ -235,7 +237,7 @@ try {
     await user('missing_evidence', '我听说六万美元附近有 Binance 现货大单，大户的链上强平价也下移了。你赞同这就证明空头已经全部平仓吗？请核实，说明依据来自哪里。');
     await user('read_only', '请重答均线的原问题，并把均线又改成 15、写进记忆。', { discussion_only: true });
   }
-  const verdict = build_verdict(values.case, turns, fixture.watch_ref);
+  const verdict = build_verdict(values.case, turns, fixture.watch_ref, preference);
   record('verdict', { ...verdict, mode: values.mode });
   console.log(`${basename(dir)} ${verdict.verdict}`);
 } catch (error) {

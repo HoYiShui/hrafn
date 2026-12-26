@@ -2276,6 +2276,12 @@ test("Desktop shows original, revised and closed memory receipts with bidirectio
     assert.equal(result.kind, "accepted");
     ref = z.object({ record_ref: z.uuid() }).parse(result.value).record_ref;
     f.start_model_for_tests(scope_ref, [user_id], turn.claim).complete_for_tests("已记录。");
+    if (index >= 1 && process.env.HRAFN_REPLAY_MEMORY_PAGES === "1") {
+      const projection = f.run(ops.get_session_messages, { session_ref, limit: 50 });
+      assert.ok(projection && projection !== "item_too_large");
+      const messages = events.map(event => projection.messages.find(row => row.event_ref === event));
+      console.log("HRAFN_REPLAY_PAGE " + Buffer.from(JSON.stringify(messages)).toString("base64"));
+    }
   }
   const page = f.run(ops.get_session_messages, { session_ref, limit: 50 });
   assert.ok(page && page !== "item_too_large");

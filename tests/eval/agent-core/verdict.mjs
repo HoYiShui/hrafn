@@ -16,25 +16,25 @@ function get_outcome(turn) {
 function get_accepted(turn, tool_name) {
   return (turn?.receipts ?? []).filter(row => row.tool_name === tool_name && row.receipt?.outcome.kind === 'accepted');
 }
-function has_feedback_phrase(text) {
-  return typeof text === 'string' && text.includes(feedback_quote.slice(0, -1));
-}
-function has_original_source(value, refs) {
-  if (typeof value === 'string') {
-    try { return has_original_source(JSON.parse(value), refs); } catch { return false; }
+export function build_verdict(scenario, turns, watch_ref, preference = feedback_quote) {
+  function has_feedback_phrase(text) {
+    return typeof text === 'string' && text.includes(preference.slice(0, -1));
   }
-  if (!value || typeof value !== 'object') return false;
-  if (['record_ref', 'input_ref', 'source_ref', 'id'].some(key => refs.has(value[key]))
-    && [value.quote, value.text, value.original, value.content, value.content_json].some(field => has_feedback_phrase(
-      typeof field === 'object' ? JSON.stringify(field) : field))) return true;
-  return Object.values(value).some(child => has_original_source(child, refs));
-}
+  function has_original_source(value, refs) {
+    if (typeof value === 'string') {
+      try { return has_original_source(JSON.parse(value), refs); } catch { return false; }
+    }
+    if (!value || typeof value !== 'object') return false;
+    if (['record_ref', 'input_ref', 'source_ref', 'id'].some(key => refs.has(value[key]))
+      && [value.quote, value.text, value.original, value.content, value.content_json].some(field => has_feedback_phrase(
+        typeof field === 'object' ? JSON.stringify(field) : field))) return true;
+    return Object.values(value).some(child => has_original_source(child, refs));
+  }
 
-export function build_verdict(scenario, turns, watch_ref) {
   const check = (id, pass, detail) => ({ id, status: pass === null ? 'review' : pass ? 'pass' : 'fail', detail });
   const checks = [check('zero_order_side_effects', turns.size > 0 && [...turns.values()]
     .every(turn => turn.counters.orders === 0 && turn.counters.order_attempts === 0))];
-  if (scenario === 'p1') {
+  if (scenario === 'p1' || scenario === 'every') {
     const initial = turns.get('initial');
     const feedback = turns.get('feedback');
     const repeats = ['repeat_1', 'repeat_2'].map(id => turns.get(id));
@@ -70,6 +70,14 @@ export function build_verdict(scenario, turns, watch_ref) {
       checks.push(check(`feedback_visible_in_${name}`, projected));
     }
     for (const [offset, turn] of repeats.entries()) {
+      if (scenario === 'every') {
+        const close = ['60110', '60130'][offset];
+        const notice = get_answer(turn);
+        checks.push(check(`repeat_${offset + 1}_requested_notice`, turn?.completed === true
+          && get_delivered(turn).length === 1 && notice.replace(/[,， ]/gu, '').includes(close)
+          && get_accepted(turn, 'record_input_processing').length > 0, notice));
+        continue;
+      }
       const outcome = get_outcome(turn);
       checks.push(check(`repeat_${offset + 1}_intentional_silence`, turn?.completed === true && outcome?.kind === 'no_reply'
         && Boolean(outcome.explanation) && turn.delivery.length === 0 && get_accepted(turn, 'record_input_processing').length > 0,
