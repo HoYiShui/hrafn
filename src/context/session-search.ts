@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { api_principal, restore_user_message } from "../adapters/http/protocol.js";
+import { api_principal, is_discussion_only_input, restore_user_message } from "../adapters/http/protocol.js";
 import { watch_registration_receipt } from "../contracts/conversation.js";
 import { source_version } from "../contracts/facts.js";
 import { search_context_args, session_history_snapshot, type SessionHistoryQuery } from "../contracts/session-search.js";
@@ -29,7 +29,8 @@ function get_query_scope(db: DatabaseSync, session: string, active: string) {
   return row && query_scope.parse(row);
 }
 
-function get_history_access_digest(db: DatabaseSync, scope: QueryScope, grants: string) {
+function get_history_access_digest(db: DatabaseSync, scope: QueryScope, grants: string, recall = false) {
+  if (recall) return createHash("sha256").update(JSON.stringify(["recall", scope])).digest("hex");
   const binding = db.prepare(`SELECT id,account_id,binding_generation,status FROM account_bindings
     WHERE session_id=? AND closed_at IS NULL`).get(scope.session_ref);
   return createHash("sha256").update(JSON.stringify([scope, binding, grants])).digest("hex");
@@ -295,7 +296,8 @@ function rank_search_context(db: DatabaseSync, scope: QueryScope, args: SearchAr
   function add(source: Citation, text: string, at: number, key: string, joins: string[] = [], rank = rank_history_text(text, phrases)) {
     if (rank) ranked.push({ ...source, ...rank, at, key, joins });
   }
-  for (const row of list_history_turns(db, scope, cutoff, max_search_rows + 1, selection, false)) {
+  // A new tool call can read current record revisions. A reply that arrived after its question stays outside that turn.
+  for (const row of list_history_turns(db, scope, Math.min(cutoff, scope.received_at_ms), max_search_rows + 1, selection, false)) {
     if (++scanned > max_search_rows) { scan_truncated = true; break; }
     const turn = get_history_turn(scope, row, () => true);
     const { input_ref, seq, received_at_ms, text, reply, reply_source } = turn;
@@ -471,15 +473,25 @@ function list_watches(db: DatabaseSync, session: string, { limit = default_limit
   return { watches: rows.slice(0, limit), truncated: rows.length > limit };
 }
 
-function get_search_cutoff(scope: QueryScope, args: SearchArgs) {
+function is_discussion_reanswer(db: DatabaseSync, scope: QueryScope) {
+  if (scope.source !== "http") return false;
+  const row = db.prepare(`SELECT payload_json->>'$.text' text FROM inbox_events WHERE id=?`).get(scope.input_ref);
+  return typeof row?.text === "string" && is_discussion_only_input(row.text);
+}
+
+function get_input_history_cutoff(scope: QueryScope, args: SearchArgs) {
   return Math.min(scope.received_at_ms, args.known_at_ms ?? scope.received_at_ms);
 }
 
 function get_search_result(db: DatabaseSync, scope: QueryScope, args: SearchArgs, reader: HistoryReader, options?: SearchOptions) {
-  const known_at_ms = get_search_cutoff(scope, args);
+  const recall = options !== undefined;
+  const query_time = !recall && args.known_at_ms === undefined && !is_discussion_reanswer(db, scope);
+  const known_at_ms = query_time ? Math.max(Date.now(), scope.received_at_ms) : get_input_history_cutoff(scope, args);
+  const grants = recall ? "" : get_episode_history_grants(db, scope.session_ref);
   return { history_query: { tool_name: "search_context" as const, args }, input_ref: scope.input_ref,
-    access_digest: get_history_access_digest(db, scope, get_episode_history_grants(db, scope.session_ref)),
-    search_version, known_at_ms, ...search_context(db, scope, args, known_at_ms, reader, options) };
+    access_digest: get_history_access_digest(db, scope, grants, recall), search_version, known_at_ms,
+    ...(query_time && { cutoff_basis: "query_time" as const }), ...(recall && { recall: true as const }),
+    ...search_context(db, scope, args, known_at_ms, reader, options) };
 }
 
 export function get_history_recall(db: DatabaseSync, session: string, active: string, reader: HistoryReader,
@@ -510,11 +522,16 @@ export function get_session_history_result(db: DatabaseSync, session: string, ac
   }
 }
 
-const saved_search = z.object({ search_version: z.literal(search_version), known_at_ms: z.int(), matches: z.array(recall_match).max(12) });
+const saved_search = z.object({ search_version: z.literal(search_version), known_at_ms: z.int(), matches: z.array(recall_match).max(12),
+  recall: z.literal(true).optional(), cutoff_basis: z.literal("query_time").optional() });
 
 function are_search_matches_current(db: DatabaseSync, scope: QueryScope, args: SearchArgs, snapshot: unknown, reader: HistoryReader) {
   const saved = saved_search.safeParse(snapshot);
-  if (!saved.success || saved.data.known_at_ms !== get_search_cutoff(scope, args)) return false;
+  if (!saved.success) return false;
+  const { known_at_ms, cutoff_basis, recall } = saved.data;
+  if (cutoff_basis === "query_time") {
+    if (recall || args.known_at_ms !== undefined || known_at_ms < scope.received_at_ms || is_discussion_reanswer(db, scope)) return false;
+  } else if (known_at_ms !== get_input_history_cutoff(scope, args)) return false;
   // Check the saved selection against current permissions and its original cutoff. A later search can rank other material.
   const citations = saved.data.matches.flatMap(hit => [hit, ...hit.sources ?? []]);
   const selected = new Set(citations.map(get_citation_ref));
@@ -536,7 +553,9 @@ export function is_session_history_snapshot_current(db: DatabaseSync, session: s
   const { input_ref, history_query, access_digest } = saved.data;
   if (history_query.tool_name === "search_context") {
     const scope = get_search_scope(db, session, input_ref);
-    if (!scope || get_history_access_digest(db, scope, get_episode_history_grants(db, session)) !== access_digest) return false;
+    const recall = "recall" in snapshot && snapshot.recall === true;
+    const grants = recall ? "" : get_episode_history_grants(db, session);
+    if (!scope || get_history_access_digest(db, scope, grants, recall) !== access_digest) return false;
     if ("search_version" in snapshot) return are_search_matches_current(db, scope, history_query.args, snapshot, reader);
     // Batches written before ranked search had no cutoff or ranking marker and must retain literal replay semantics.
     if (history_query.args.alternatives || history_query.args.known_at_ms !== undefined) return false;

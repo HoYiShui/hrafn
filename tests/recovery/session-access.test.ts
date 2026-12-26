@@ -14,7 +14,8 @@ import type { ToolBatch } from "../../src/agent/loop.js";
 import { start_session_runtime, type SessionRuntime } from "../../src/bootstrap/session-runtime.js";
 import { refuse_session_command, type SessionInput } from "../../src/contracts/session.js";
 import { testnet_job, type TestnetGrant } from "../../src/contracts/hl-testnet.js";
-import { build_session_context, get_input_memory_failure, get_readable_record, is_session_context_result_current } from "../../src/context/conversation.js";
+import { build_session_context, get_input_memory_failure, get_readable_record, is_session_context_result_current,
+  read_session_history } from "../../src/context/conversation.js";
 import { parse_session_reply, session_batch_limit } from "../../src/contracts/conversation.js";
 import { run_outbox } from "../../src/delivery/outbox-worker.js";
 import { order_intent, order_publication, order_receipt, type OrderSelection } from "../../src/contracts/order-proposals.js";
@@ -627,13 +628,13 @@ function history_result(receipt: ReturnType<HistoryFixture["commit"]>) {
 }
 
 function history_record(app: HistoryFixture, kind: string, content: object, options: { session?: string; scope?: object;
-  account?: string; predecessor?: string; source?: string } = {}) {
+  account?: string; predecessor?: string; source?: string; created_at_ms?: number; observed_at_ms?: number } = {}) {
   const ref = randomUUID();
   app.db.prepare(`INSERT INTO context_records (id,kind,session_id,account_id,supersedes_id,scope_json,source,revision,
-    content_json,schema_version,created_at) VALUES (?,?,?,?,?,?,?,?,?,1,?)`)
+    content_json,schema_version,created_at,observed_at) VALUES (?,?,?,?,?,?,?,?,?,1,?,?)`)
     .run(ref, kind, options.session ?? app.session_ref, options.account ?? null, options.predecessor ?? null,
       JSON.stringify(options.scope ?? {}), options.source ?? "synthetic", options.predecessor ? 2 : 1,
-      JSON.stringify(content), Date.now() - 5);
+      JSON.stringify(content), options.created_at_ms ?? Date.now() - 5, options.observed_at_ms ?? null);
   return { record_ref: ref, revision: options.predecessor ? 2 : 1 };
 }
 
@@ -2584,15 +2585,132 @@ test("P2 finds BTC synonyms and delivered assistant words, compacts discussion c
   }
   send("比特币回踩站稳了吗？");
   const tools = [history_tool("search_context", { query: "比特币回踩站稳" }, "btc"),
-    history_tool("search_context", { query: "承接力度" }, "assistant"), history_tool("search_context", { query: "钴蓝复盘" }, "copies")];
+    history_tool("search_context", { query: "承接力度" }, "assistant"), history_tool("search_context", { query: "钴蓝复盘" }, "copies"),
+    history_tool("search_context", { query: "原提问", alternatives: ["承接力度", "比特币回踩站稳"] }, "alternatives")];
   const batch = app.reply(claim, tools);
   const context = JSON.parse(JSON.parse(z.string().parse(app.db.prepare("SELECT request_json FROM model_calls WHERE id=?")
     .get(batch.model_call_ref)?.request_json)).messages[0].content).context;
-  const [btc, assistant, copies] = tools.map((_, index) => history_result(app.commit(app.register(claim, batch, index))));
+  const [btc, assistant, copies, alternatives] = tools.map((_, index) => history_result(app.commit(app.register(claim, batch, index))));
   assert.deepEqual({ btc: btc.matches.some((hit: { excerpt: string }) => hit.excerpt === original),
     assistant: assistant.matches.some((hit: { excerpt: string; message_ref?: string }) => hit.excerpt === reply && hit.message_ref === message_ref),
     copies: copies.matches.length, recalled: JSON.stringify(context.history_recall)?.includes(original) ?? false },
   { btc: true, assistant: true, copies: 3, recalled: true });
+  assert.equal(context.history.length, 6);
+  assert.equal(context.recent_history_truncated, true);
+  assert.ok(context.history_recall.matches.length <= 4);
+  assert.equal(context.records.filter((record: { source: string }) => record.source === "discussion").length, 1);
+  assert.deepEqual(copies.matches.map((hit: { excerpt: string }) => hit.excerpt).sort(), ["钴蓝复盘分支乙", "钴蓝复盘分支甲", "钴蓝复盘要点"].sort());
+  for (const hit of copies.matches) {
+    assert.equal(hit.source.record_ref, discussion.record_ref);
+    assert.equal(hit.sources.length, 1);
+    assert.equal(hit.sources[0].record_kind, "memory");
+  }
+  assert.equal(alternatives.history_query.args.query, "原提问");
+  assert.deepEqual(alternatives.history_query.args.alternatives, ["承接力度", "比特币回踩站稳"]);
+  assert.ok(alternatives.matches.some((hit: { excerpt: string }) => hit.excerpt === original));
+  assert.ok(alternatives.matches.some((hit: { excerpt: string }) => hit.excerpt === reply));
+  const original_hit = btc.matches.find((hit: { input_ref?: string }) => hit.input_ref === prior);
+  const legacy = { history_query: { tool_name: "search_context", args: { query: "小时线" } }, input_ref: btc.input_ref,
+    access_digest: btc.access_digest, matches: [original_hit], truncated: false };
+  assert.equal(is_session_context_result_current(app.db, app.session_ref, btc.input_ref, { context_json: JSON.stringify(legacy) }), true);
+  assert.equal(app.complete(claim, batch), "completed");
+  const continued = app.reply(claim, [history_text("见 BTC 旧判断和上次答复。")]);
+  const request = z.string().parse(app.db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(continued.model_call_ref)?.request_json);
+  assert.match(request, /仅助手说过的承接力度仍待核实/u);
+  app.complete_single_tool(claim, continued);
+});
+
+test("P2 replays the selected citations, with independent counterevidence and the exact version known at the cutoff", t => {
+  const app = setup_for_tests(t);
+  const cutoff = Date.now() - 1000;
+  const claim = (claim: string) => ({ content: { claim } });
+  const old = history_record(app, "evidence", claim("均线周期先用10"), { created_at_ms: cutoff - 10 });
+  const counter = history_record(app, "correction", claim("均线周期缺少量能支持"), { created_at_ms: cutoff - 5 });
+  app.db.prepare(`INSERT INTO context_links (id,source_record_id,target_record_id,relation,created_at)
+    VALUES (?,?,?,'contradicts',?)`).run(randomUUID(), counter.record_ref, old.record_ref, cutoff - 5);
+  const next = history_record(app, "correction", claim("均线周期改用12"), { predecessor: old.record_ref, created_at_ms: cutoff + 1 });
+  history_record(app, "evidence", claim("均线周期迟到的依据"), { created_at_ms: cutoff - 6, observed_at_ms: cutoff + 2 });
+  const active = app.send(first, "查询先前的设置");
+  const run = app.claim();
+  const tool = history_tool("search_context", { query: "均线周期", known_at_ms: cutoff });
+  const batch = app.reply(run, [tool, history_tool("search_context", { query: "均线周期" }, "current")]);
+  const invocation = app.register(run, batch, 0);
+  const historical = history_result(app.commit(invocation));
+  const current = history_result(app.commit(app.register(run, batch, 1)));
+  assert.equal(historical.known_at_ms, cutoff);
+  assert.deepEqual(historical.matches.map((hit: { source: object; excerpt: string; counterevidence?: boolean }) =>
+    [hit.source, hit.excerpt, hit.counterevidence]), [[counter, "均线周期缺少量能支持", true], [old, "均线周期先用10", undefined]]);
+  assert.ok(current.matches.some((hit: { source: typeof next; replacement?: boolean }) => hit.source.record_ref === next.record_ref && hit.replacement));
+  assert.ok(current.matches.some((hit: { excerpt: string }) => hit.excerpt.includes("迟到")));
+  assert.ok(!current.matches.some((hit: { source: typeof old }) => hit.source.record_ref === old.record_ref));
+
+  // A newly visible candidate can change a fresh ranking without replacing the saved tool selection.
+  const late = history_record(app, "evidence", claim("均线周期另一个同分来源"), { created_at_ms: cutoff });
+  const fresh = read_session_history(app.db, app.session_ref, active, { tool_name: "search_context", args: tool.input as { query: string; known_at_ms: number } });
+  assert.ok(fresh && "matches" in fresh && fresh.matches.some(hit => hit.kind === "record" && hit.source.record_ref === late.record_ref));
+  assert.deepEqual(history_result(app.commit(invocation)), historical);
+  assert.equal(is_session_context_result_current(app.db, app.session_ref, randomUUID(), { context_json: JSON.stringify(historical) }), false);
+  assert.equal(app.complete(run, batch), "completed");
+  const answer = app.reply(run, [history_text("先用10，之后修订为12。")]);
+  assert.match(z.string().parse(app.db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(answer.model_call_ref)?.request_json), /先用10/u);
+  app.complete_single_tool(run, answer);
+});
+
+test("P2 gates assistant history by delivery time, route, and current read access", t => {
+  const app = setup_for_tests(t);
+  const account_ref = randomUUID();
+  app.db.prepare(`INSERT INTO accounts (id,exchange,network,external_account_id,credential_config_ref,capabilities_json,
+    read_authorization_json,schema_version,created_at) VALUES (?,'backpack','replay','synthetic-history','core:backpack:read',
+    '{"read_only":true}','{"account_facts":true,"revision":1}',1,0)`).run(account_ref);
+  const binding_ref = confirm_history_command(app, { kind: "account_bind", account_ref }).binding_ref;
+  history_record(app, "evidence", { content: { claim: "读取受限的合成依据" } }, { scope: { binding_ref, generation: 1, read_grant_revision: 1 } });
+  const origin = app.send(first, "有什么依据？");
+  const claim = app.claim();
+  const answer = "来自受限依据的翡翠回收系数";
+  app.complete_single_tool(claim, app.reply(claim, [history_text(answer)]));
+  const message_ref = z.uuid().parse(app.db.prepare("SELECT processing_json->>'$.message_ref' ref FROM inbox_events WHERE id=?").get(origin)?.ref);
+  const before = app.send(first, "看看先前答复");
+  const query = { tool_name: "search_context" as const, args: { query: "翡翠回收系数" } };
+  const search = (active: string, known_at_ms?: number) => {
+    const result = read_session_history(app.db, app.session_ref, active, { ...query, args: { ...query.args, known_at_ms } });
+    assert.ok(result && "matches" in result);
+    return result;
+  };
+  const context = (active: string) => build_session_context(app.db, app.session_ref, app.scope_ref, active);
+  assert.equal(search(before).coverage.unavailable, true);
+  assert.deepEqual(search(before).matches, []);
+  assert.equal(context(before).history[0]?.reply, null);
+  const owner = randomUUID();
+  const finished_at = z.int().parse(app.db.prepare("SELECT received_at FROM inbox_events WHERE id=?").get(before)?.received_at) + 1;
+  const delivery = claim_session_reply_for_tests(app, message_ref, owner, finished_at);
+  database_operations.record_outbox_outcome.run(app.db, { id: message_ref, owner, now: finished_at,
+    claim_generation: delivery.claim_generation, outcome: { kind: "sent", remote_id: "101" } });
+  assert.deepEqual(search(before).matches, []);
+  app.complete_single_tool(claim, app.reply(claim, [history_text("可以按当前权限复核。") ]));
+
+  const after = app.send(first, "翡翠回收系数是什么？");
+  assert.deepEqual(search(after, finished_at - 1).matches, []);
+  const saved = search(after);
+  assert.ok(saved.matches.some(hit => hit.kind === "assistant" && hit.input_ref === origin && hit.message_ref === message_ref
+    && hit.delivered_at_ms === finished_at && hit.excerpt === answer));
+  assert.ok(context(after).history.some(turn => turn.reply === answer));
+  const current = () => is_session_context_result_current(app.db, app.session_ref, after, { context_json: JSON.stringify(saved) });
+  assert.equal(current(), true);
+  const cross_speaker = app.send(second, "翡翠回收系数是什么？");
+  assert.deepEqual(search(cross_speaker).matches, []);
+  assert.doesNotMatch(JSON.stringify(context(cross_speaker)), /翡翠回收系数/u);
+  const cross_channel = app.send("api-operator", "翡翠回收系数是什么？", "http");
+  assert.deepEqual(search(cross_channel).matches, []);
+  app.db.prepare("UPDATE trading_sessions SET route_json=? WHERE id=?").run(JSON.stringify({ ...target, topic: { kind: "topic", topic_id: "999" } }), app.session_ref);
+  assert.equal(read_session_history(app.db, app.session_ref, after, query), undefined);
+  assert.deepEqual(context(after).history, []);
+  assert.equal(current(), false);
+  app.db.prepare("UPDATE trading_sessions SET route_json=? WHERE id=?").run(JSON.stringify(target), app.session_ref);
+  app.db.prepare("UPDATE accounts SET read_authorization_json=? WHERE id=?").run('{"account_facts":false,"revision":2}', account_ref);
+  assert.equal(current(), false);
+  assert.deepEqual(search(after).matches, []);
+  assert.equal(context(after).history.find(turn => turn.input_ref === origin)?.reply, null);
+  assert.equal(context(after).recent_reply_unavailable, true);
 });
 
 test("Session history gives separate bounded Episode and Watch projections with pinned versions", t => {
@@ -2681,6 +2799,8 @@ for (const change of ["revision", "read grant", "binding", "connection"] as cons
     const pending = change === "binding" ? null : (() => {
       app.send(second, "再次查历史追溯词");
       const batch = app.reply(claim, [find]);
+      const request = z.string().parse(app.db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(batch.model_call_ref)?.request_json);
+      assert.doesNotMatch(request, /受保护正文/u);
       const invocation = app.register(claim, batch, 0);
       assert.match(JSON.stringify(history_result(app.commit(invocation))), /受保护正文/u);
       assert.equal(app.access(claim).receipts[0]?.outcome.kind, "accepted");
