@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { api_principal, restore_user_message } from "../adapters/http/protocol.js";
-import { session_listing, session_messages_request, type SessionListing, type SessionMessage, type SessionMessagesPage } from "../contracts/session-dialogue.js";
+import { session_listing, session_messages_request, session_navigation_listing, session_navigation_request,
+  type SessionListing, type SessionMessage, type SessionMessagesPage } from "../contracts/session-dialogue.js";
+import { list_current_order_choices } from "../trading/order-proposals.js";
 import { max_api_response_bytes } from "../contracts/session-history.js";
 import { client_result_columns, client_result_input, client_result_joins, project_client_result } from "../runtime/client-scopes.js";
 import { define_operation } from "../store/db-operation.js";
@@ -22,6 +24,36 @@ export const session_dialogue_operations = {
     const rows = db.prepare(`SELECT s.id session_ref, t.name ${operator_sessions} ORDER BY s.created_at DESC, s.id`)
       .all({ principal });
     return { sessions: rows.flatMap(row => session_listing.safeParse(row).data ?? []) };
+  }),
+  list_client_session_navigation: define_operation("read", session_navigation_request, (db, order_mode) => {
+    const now = Date.now();
+    const sessions = db.prepare(`SELECT s.id session_ref, t.name, s.default_version_id version_ref,
+      MAX(s.created_at, COALESCE((SELECT MAX(MAX(e.received_at, COALESCE(r.finished_at, e.received_at)))
+        FROM inbox_events e LEFT JOIN agent_runs r ON r.id=e.run_id AND r.scope_id=e.scope_id
+        WHERE e.scope_id=c.id AND ${operator_input}), s.created_at)) latest_activity_ms,
+      EXISTS (SELECT 1 FROM agent_runs r WHERE r.scope_id=c.id
+        AND r.status='running' AND r.lease_expires_at>:now) running,
+      (s.status='active' AND t.status<>'archived') active
+      ${operator_sessions} ORDER BY s.created_at DESC, s.id`).all({ principal, now });
+    const list_waiting_views = db.prepare(`SELECT DISTINCT v.id view_ref, i.kind FROM proposals p
+      JOIN proposal_views v ON v.proposal_id=p.id AND v.session_id=p.session_id AND v.sealed_at IS NOT NULL
+      JOIN proposal_view_items m ON m.view_id=v.id
+      JOIN proposal_items i ON i.id=m.item_id AND i.status='proposed' AND i.approval_decision_id IS NULL
+      WHERE p.session_id=? AND p.status IN ('presented','decided','deferred') AND NOT EXISTS (
+        SELECT 1 FROM proposal_views newer WHERE newer.proposal_id=p.id AND newer.revision>v.revision AND newer.sealed_at IS NOT NULL)
+      AND json_extract(v.display_json,'$.approve.args.view_ref')=v.id`);
+    return { sessions: sessions.flatMap(row => {
+      const identity = session_listing.safeParse(row);
+      if (!identity.success) return [];
+      const { session_ref, name } = identity.data;
+      const awaiting_confirmation = row.active === 1 && list_waiting_views.all(session_ref).some(view =>
+        view.kind !== "order" || list_current_order_choices(db, {
+          ...order_mode, session_ref, now, simulate: order_mode.simulate === true, version_ref: z.uuid().nullable().parse(row.version_ref),
+        }, z.uuid().parse(view.view_ref)).length > 0);
+      return [session_navigation_listing.parse({ session_ref, name, activity: {
+        latest_activity_ms: row.latest_activity_ms, running: row.running === 1, awaiting_confirmation,
+      } })];
+    }) };
   }),
   get_session_messages: define_operation("read", session_messages_request, (db, args): SessionMessagesPage | "item_too_large" | null => {
     const { session_ref, limit, before } = args;

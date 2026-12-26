@@ -80,6 +80,12 @@ export const session_messages_request = z.strictObject({
 
 export const session_listing = z.object({ session_ref: z.uuid(), name: z.string() });
 export type SessionListing = z.infer<typeof session_listing>;
+export const session_navigation_request = z.strictObject({
+  simulate: z.boolean().optional(), testnet: testnet_grants.optional(),
+});
+export const session_navigation_listing = session_listing.extend({
+  activity: z.object({ latest_activity_ms: z.int(), running: z.boolean(), awaiting_confirmation: z.boolean() }),
+});
 export type SessionMessage = {
   session_ref: string;
   event_ref: string;

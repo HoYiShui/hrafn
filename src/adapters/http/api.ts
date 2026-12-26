@@ -90,8 +90,9 @@ export async function route_api_request(
     }
   }
   if (pathname === "/v1/sessions" && method === "GET") {
-    if (has_query) reject_http(400, "INVALID_QUERY");
-    return { status: 200, body: await db.execute("list_client_sessions", undefined, signal) };
+    if (!has_query) return { status: 200, body: await db.execute("list_client_sessions", undefined, signal) };
+    if (search_params.size !== 1 || search_params.get("navigation") !== "1") reject_http(400, "INVALID_QUERY");
+    return { status: 200, body: await db.execute("list_client_session_navigation", sessions.order_mode, signal) };
   }
   const stop = /^\/v1\/sessions\/([^/]+)\/messages\/stop$/.exec(pathname);
   if (stop && method === "POST" && !has_query) {
