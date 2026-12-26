@@ -84,6 +84,19 @@ fn draft_cutoff(saved: Option<&Discussion>, current: i64, marks: &[Annotation]) 
 }
 
 impl Session {
+    fn saved_workspace_layout(&self, key: ChartKey) -> Option<workspace::WorkspaceLayout> {
+        if self.remote.is_none() {
+            return self.offline_layouts.get(&key).copied();
+        }
+        self.continuity
+            .online()?
+            .data
+            .chart_workspace
+            .charts
+            .get(&key)?
+            .layout
+    }
+
     pub(super) fn draft_discussion(&self, cx: &App) -> Option<Discussion> {
         let saved = self
             .continuity
@@ -95,19 +108,15 @@ impl Session {
         let chart = chart.read(cx);
         let marks = chart.drawings.snapshot();
         (!marks.is_empty()).then(|| {
-            let interval = crate::api::Interval::from_ms(chart.interval_ms)
-                .expect("known chart interval")
-                .label();
+            let key = chart.market_key().expect("known chart market and interval");
             let cutoff = chart.drawings.draft_as_of_ms.unwrap_or_else(|| {
                 draft_cutoff(
-                    saved.filter(|d| d.interval == interval),
+                    saved.filter(|d| d.supported_key() == Some(key)),
                     chart.as_of_ms,
                     &marks,
                 )
             });
-            let mut discussion = Discussion::btc(cutoff, marks);
-            discussion.interval = interval.into();
-            discussion
+            Discussion::new(key, cutoff, marks)
         })
     }
 
@@ -130,18 +139,22 @@ impl Session {
             return false;
         };
         let chart = chart.read(cx);
+        let Some(key) = chart.market_key() else {
+            return false;
+        };
         let workspace = &mut state.data.chart_workspace;
-        let interval_changed = workspace.active_interval_ms != Some(chart.interval_ms);
-        workspace.active_interval_ms = Some(chart.interval_ms);
-        let chart_changed = workspace
-            .charts
-            .entry(chart.interval_ms)
-            .or_default()
-            .update(chart);
-        if interval_changed || chart_changed {
+        let selection_changed = workspace.active_key() != Some(key);
+        workspace.active_instrument = key.instrument;
+        workspace.active_interval_ms = Some(key.interval.ms());
+        let saved = workspace.charts.entry(key).or_default();
+        let hidden = self.agent_layer.hidden.contains(&key);
+        let layer_changed = saved.agent_hidden != hidden;
+        saved.agent_hidden = hidden;
+        let chart_changed = saved.update(chart);
+        if selection_changed || chart_changed || layer_changed {
             state.generation += 1;
         }
-        interval_changed || chart_changed
+        selection_changed || chart_changed || layer_changed
     }
 }
 
@@ -175,7 +188,7 @@ impl Desktop {
                             field.set_disabled(false, cx);
                         });
                         if app.current == index {
-                            app.restore_workspace(index);
+                            app.restore_workspace(index, cx);
                         }
                         app.reconcile_history_receipts(index, cx);
                         app.check_pending_receipts(index, cx);
@@ -204,41 +217,70 @@ impl Desktop {
     }
 
     pub(super) fn sync_workspace(&mut self, cx: &mut Context<Self>) {
-        if self.capture_workspace() {
+        if self.capture_workspace(cx) {
             self.save_draft(self.current, cx);
         }
     }
 
-    fn capture_workspace(&mut self) -> bool {
+    fn capture_workspace(&mut self, cx: &App) -> bool {
         let Some(session) = self.sessions.get_mut(self.current) else {
+            return false;
+        };
+        if session.history_chart.is_some() {
+            return false;
+        }
+        let Some(key) = session
+            .chart
+            .as_ref()
+            .and_then(|chart| chart.read(cx).market_key())
+        else {
             return false;
         };
         let layout = self.workspace.preferences();
         if session.remote.is_none() {
-            self.offline_layout = layout;
+            session.offline_layouts.insert(key, layout);
+            return false;
         }
         let Some(state) = session.continuity.online_mut() else {
             return false;
         };
-        if state.data.chart_workspace.layout == layout {
+        let saved = state.data.chart_workspace.charts.entry(key).or_default();
+        if saved.layout == Some(layout) {
             return false;
         }
-        state.data.chart_workspace.layout = layout;
+        saved.layout = Some(layout);
         state.generation += 1;
         true
     }
 
-    pub(super) fn restore_workspace(&mut self, index: usize) {
+    pub(super) fn restore_workspace(&mut self, index: usize, cx: &App) {
         let session = &self.sessions[index];
-        let layout = if session.remote.is_none() {
-            self.offline_layout
-        } else {
-            session
-                .continuity
-                .online()
-                .map_or_else(Default::default, |state| state.data.chart_workspace.layout)
-        };
+        let key = session
+            .chart
+            .as_ref()
+            .and_then(|chart| chart.read(cx).market_key())
+            .or_else(|| {
+                session
+                    .saved_market_draft()
+                    .and_then(Discussion::supported_key)
+            })
+            .or_else(|| session.saved_chart_key());
+        let layout = key
+            .and_then(|key| session.saved_workspace_layout(key))
+            .or_else(|| {
+                session
+                    .continuity
+                    .online()
+                    .map(|state| state.data.chart_workspace.layout)
+            })
+            .unwrap_or_default();
         self.workspace.restore_preferences(layout);
+    }
+
+    pub(super) fn restore_market_workspace(&mut self, index: usize, key: ChartKey) {
+        if let Some(layout) = self.sessions[index].saved_workspace_layout(key) {
+            self.workspace.restore_preferences(layout);
+        }
     }
 
     pub(super) fn detach_draft_mark(
@@ -260,8 +302,8 @@ impl Desktop {
             && attachment < discussion.annotations.len()
         {
             discussion.annotations.remove(attachment);
-            if let Some(interval) = discussion.supported_interval()
-                && let Some(chart) = state.data.chart_workspace.charts.get_mut(&interval.ms())
+            if let Some(key) = discussion.supported_key()
+                && let Some(chart) = state.data.chart_workspace.charts.get_mut(&key)
             {
                 chart.detach(attachment);
             }
@@ -307,7 +349,7 @@ impl Desktop {
     }
 
     pub(super) fn flush_drafts(&mut self, cx: &App) {
-        self.capture_workspace();
+        self.capture_workspace(cx);
         for session in &mut self.sessions {
             session.capture_draft(cx);
             session.capture_live_chart(cx);
@@ -572,6 +614,7 @@ enum Submission {
 mod tests {
     use super::{Annotation, Discussion, draft_cutoff};
     use crate::annotation::Direction;
+    use crate::annotation::Price;
 
     #[test]
     fn releasing_view_flushes_last_edit_even_if_a_previous_write_is_pending() {
@@ -601,14 +644,14 @@ mod tests {
             direction: Direction::Long,
             start_ms: 10,
             end_ms: 20,
-            entry: 90,
-            take_profit: 100,
-            stop_loss: 85,
+            entry: Price::from_dollars(90),
+            take_profit: Price::from_dollars(100),
+            stop_loss: Price::from_dollars(85),
         };
         let old = Annotation::Position(position);
         let other = Annotation::Horizontal {
             start_ms: 10,
-            price: 92,
+            price: Price::from_dollars(92),
         };
         let later = Annotation::Position(crate::annotation::Position {
             end_ms: 35,

@@ -1,11 +1,14 @@
 use super::*;
-use ely_charts::{Rect, nice, place};
+use ely_charts::{Rect, nice_step, place};
 use ely_core::typography::tabular;
 #[path = "agent_layer.rs"]
 mod agent_layer;
 #[path = "studies.rs"]
 mod studies;
 use studies::Studies;
+#[path = "indicator_plot.rs"]
+mod indicator_plot;
+use indicator_plot::IndicatorPlot;
 
 const PAPER: u32 = 0xffffff;
 const INK: u32 = 0x202432;
@@ -59,14 +62,16 @@ fn direction_ink(rose: bool) -> u32 {
     if rose { UP_INK } else { DOWN_INK }
 }
 
-fn price(value: f64) -> String {
-    let digits = format!("{:.0}", value.abs());
-    let mut text = String::new();
-    if value < -0.5 {
-        text.push('-');
-    }
+fn price(instrument: Instrument, value: f64) -> String {
+    group_price(&instrument.format_price(value))
+}
+
+fn group_price(value: &str) -> String {
+    let (sign, digits) = value.split_at(usize::from(value.starts_with(['-', '+'])));
+    let integer_len = digits.find('.').unwrap_or(digits.len());
+    let mut text = String::from(sign);
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+        if i > 0 && i < integer_len && (integer_len - i).is_multiple_of(3) {
             text.push(',');
         }
         text.push(c);
@@ -131,7 +136,7 @@ struct Reading {
     bar: Option<Candle>,
 }
 
-fn quote(b: Candle, right: f32) -> Div {
+fn quote(b: Candle, right: f32, instrument: Instrument) -> Div {
     let change = b.close - b.open;
     // Keep the quote inside the plot when the price gutter holds the layer switch.
     let compact = right < 420.;
@@ -140,7 +145,8 @@ fn quote(b: Candle, right: f32) -> Div {
     let delta = if narrow {
         format!("{percent:+.2}%")
     } else {
-        format!("{change:+.0} ({percent:+.2}%)")
+        let sign = if change < 0. { '-' } else { '+' };
+        format!("{sign}{} ({percent:+.2}%)", price(instrument, change.abs()))
     };
     let mut info = tabular(
         div()
@@ -190,7 +196,11 @@ fn quote(b: Candle, right: f32) -> Div {
                 .items_baseline()
                 .gap(px(3.))
                 .child(div().text_color(rgb(MUTED)).child(name))
-                .child(div().font_weight(FontWeight::MEDIUM).child(price(value))),
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(price(instrument, value)),
+                ),
         );
     }
     info.child(
@@ -203,8 +213,22 @@ fn quote(b: Candle, right: f32) -> Div {
 }
 
 impl Chart {
+    fn price_ticks(&self, a: Axes) -> impl Iterator<Item = f64> + use<> {
+        let (low, high) = a.price.domain;
+        let count = ((a.price.range.0 - a.price.range.1) / 36.).max(2.) as usize;
+        let step = nice_step(high - low, count).max(self.price_resolution((low, high)));
+        let start = (low / step).ceil();
+        (0..=count)
+            .map(move |i| (start + i as f64) * step)
+            .take_while(move |&p| p <= high)
+    }
+
     fn reading(&self, a: Axes) -> Option<Reading> {
-        let (x, y) = self.hover.filter(|&p| a.contains(p))?;
+        let (x, y) = self.hover?;
+        let in_pane = y > a.price.range.0 && y < self.time_axis_y();
+        if !a.contains((x, y)) && !(in_pane && (0. ..=a.time.range.1).contains(&x)) {
+            return None;
+        }
         if self.drag.is_some() {
             return None;
         }
@@ -218,8 +242,8 @@ impl Chart {
             bar: None,
         };
         let center = a.time.at(ms as f64);
-        if self.tool.is_none()
-            && a.contains((center, y))
+        if (self.tool.is_none() || in_pane)
+            && (0. ..=a.time.range.1).contains(&center)
             && let Some(b) = self
                 .forming
                 .as_ref()
@@ -230,7 +254,7 @@ impl Chart {
             reading.ms = ms;
             reading.bar = Some(*b);
             let close_y = a.price.at(b.close);
-            if self.settings.magnet && a.contains((center, close_y)) {
+            if in_pane || (self.settings.magnet && a.contains((center, close_y))) {
                 reading.y = close_y;
                 reading.value = b.close;
             }
@@ -349,7 +373,9 @@ impl Chart {
                 if let Some(r) = reading {
                     let ink = rgba(0x656e80aa);
                     dash(true, r.x, 10., ink);
-                    dash(false, r.y, 10., ink);
+                    if a.contains((r.x, r.y)) {
+                        dash(false, r.y, 10., ink);
+                    }
                 }
             },
         )
@@ -375,7 +401,9 @@ impl Chart {
         let last_y = a.price.at(last.close);
         let show_last = self.settings.last_price && (top..=bottom).contains(&last_y);
         let bounded_y = |y: f32| y.clamp(top + 10., bottom - 10.);
-        let cursor_y = reading.map(|r| bounded_y(r.y));
+        let cursor_y = reading
+            .filter(|r| a.contains((r.x, r.y)))
+            .map(|r| bounded_y(r.y));
         let show_tag = show_last && cursor_y.is_none_or(|y| (y - bounded_y(last_y)).abs() >= 22.);
         let studies = Studies::new(self);
         let reserved: Vec<f32> = cursor_y
@@ -403,10 +431,14 @@ impl Chart {
                 {
                     ranges.push(y);
                     root = root.child(
-                        price_label(right, y, format!("{prefix} {}", price(value)))
-                            .text_size(px(11.))
-                            .bg(rgb(0x707680))
-                            .text_color(rgb(PAPER)),
+                        price_label(
+                            right,
+                            y,
+                            format!("{prefix} {}", price(self.instrument, value)),
+                        )
+                        .text_size(px(11.))
+                        .bg(rgb(0x707680))
+                        .text_color(rgb(PAPER)),
                     );
                 }
             }
@@ -415,13 +447,7 @@ impl Chart {
         let mut layer = rect(0., top, right, bottom - top).overflow_hidden();
         // Keep the price and time axes out of the clipping region used by candles and drawings.
         let mut content = rect(0., -top, right, bottom);
-        let (_, ticks) = nice(
-            a.price.domain.0,
-            a.price.domain.1,
-            (((bottom - top) / 36.).max(2.) as usize)
-                .min((a.price.domain.1 - a.price.domain.0) as usize),
-        );
-        for p in ticks {
+        for p in self.price_ticks(a) {
             let y = a.price.at(p);
             if !(top..=bottom).contains(&y) {
                 continue;
@@ -436,7 +462,9 @@ impl Chart {
                 && ema_tags.iter().all(|(tag, _, _)| (tag - y).abs() >= 20.)
                 && ranges.iter().all(|tag| (tag - y).abs() >= 20.)
             {
-                root = root.child(price_label(right, y, price(p)).text_color(rgb(0x383b42)));
+                root = root.child(
+                    price_label(right, y, price(self.instrument, p)).text_color(rgb(0x383b42)),
+                );
             }
         }
         for (x, text, day) in time_ticks(a.time, self.interval_ms) {
@@ -444,7 +472,9 @@ impl Chart {
                 content = content.child(rect(x, top, 1., bottom - top).bg(rgb(GRID)));
             }
             if reading.is_none_or(|r| (time_label_x(r.x) - x).abs() >= 92.) {
-                let mut tick = label(x - 28., bottom + 16., text).w(px(56.)).text_center();
+                let mut tick = label(x - 28., self.time_axis_y() + 16., text)
+                    .w(px(56.))
+                    .text_center();
                 if day {
                     tick = tick.font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK));
                 }
@@ -454,11 +484,19 @@ impl Chart {
         root = root
             .child(rect(right, top, 1., bottom - top).bg(rgb(AXIS)))
             .child(rect(left, bottom, right - left, 1.).bg(rgb(AXIS)))
-            .child(price_label(right, bottom + 16., "UTC".into()));
+            .child(price_label(right, self.time_axis_y() + 16., "UTC".into()));
         let bar = reading.map_or(Some(last), |r| r.bar);
+        if self.indicators.active() {
+            let studies = IndicatorPlot::new(self, a, bar);
+            if self.indicators.sma || self.indicators.boll {
+                content = studies.overlays(self, a, content);
+                root = root.child(studies.legend(self, right + PRICE_GUTTER));
+            }
+            root = studies.panes(self, a, root, reading.map(|r| r.x));
+        }
         if let Some(b) = bar {
             if self.settings.ohlc {
-                root = root.child(quote(b, right));
+                root = root.child(quote(b, right, self.instrument));
             }
             if self.show_ema {
                 let i = self
@@ -466,6 +504,7 @@ impl Chart {
                     .partition_point(|c| c.time < b.time)
                     .min(self.bars.len() - 1);
                 root = root.child(studies.legend(
+                    self.instrument,
                     i,
                     if self.settings.ohlc { 24. } else { 1. },
                     right + PRICE_GUTTER,
@@ -476,7 +515,7 @@ impl Chart {
             content = content.child(studies.lines(self, a));
             for (y, value, tone) in ema_tags {
                 root = root.child(
-                    price_label(right, y, price(value))
+                    price_label(right, y, price(self.instrument, value))
                         .bg(rgb(tone))
                         .text_color(rgb(PAPER))
                         .line_height(px(19.)),
@@ -486,7 +525,7 @@ impl Chart {
         content = content.child(self.candles(a, reading, show_last.then_some(last_y), ranges));
         if show_tag {
             root = root.child(
-                price_label(right, bounded_y(last_y), price(last.close))
+                price_label(right, bounded_y(last_y), price(self.instrument, last.close))
                     .rounded(px(2.))
                     .bg(rgb(if self.settings.monochrome {
                         0x2b2d31
@@ -498,21 +537,22 @@ impl Chart {
             );
         }
         if let Some(r) = reading {
-            root = root
-                .child(cursor_tag(price_label(
+            if let Some(y) = cursor_y {
+                root = root.child(cursor_tag(price_label(
                     right,
-                    bounded_y(r.y),
-                    price(r.value),
-                )))
-                .child(cursor_tag(
-                    label(
-                        time_label_x(r.x) - 56.,
-                        bottom + 16.,
-                        clock(r.ms, "%m/%d %H:%M"),
-                    )
-                    .w(px(112.))
-                    .text_center(),
-                ));
+                    y,
+                    price(self.instrument, r.value),
+                )));
+            }
+            root = root.child(cursor_tag(
+                label(
+                    time_label_x(r.x) - 56.,
+                    self.time_axis_y() + 16.,
+                    clock(r.ms, "%m/%d %H:%M"),
+                )
+                .w(px(112.))
+                .text_center(),
+            ));
         }
         if let Some(mark) = self.history {
             content = plot_mark(content, a, mark, true, false);
@@ -556,8 +596,8 @@ impl Chart {
             self.history,
             self.history.is_none_or(|mark| {
                 let (low, high) = mark.price_range();
-                a.contains((a.time.at(mark.start_ms() as f64), a.price.at(low as f64)))
-                    && a.contains((a.time.at(mark.end_ms() as f64), a.price.at(high as f64)))
+                a.contains((a.time.at(mark.start_ms() as f64), a.price.at(low.as_f64())))
+                    && a.contains((a.time.at(mark.end_ms() as f64), a.price.at(high.as_f64())))
             })
         )
     }
@@ -704,7 +744,7 @@ fn plot_mark_with_tone(
     let ink = rgba(color << 8 | if active { 255 } else { 190 });
     match mark {
         Annotation::Horizontal { price: level, .. } => {
-            let y = a.price.at(level as f64);
+            let y = a.price.at(level.as_f64());
             if (a.price.range.1..=a.price.range.0).contains(&y) {
                 layer = layer.child(rect(0., y - 0.5, a.time.range.1, 1.).bg(ink));
                 if active {
@@ -715,10 +755,14 @@ fn plot_mark_with_tone(
                         y - offset
                     };
                     layer = layer.child(
-                        label(a.time.range.1 - 86., center, price(level as f64))
-                            .w(px(78.))
-                            .text_right()
-                            .text_color(rgb(color)),
+                        label(
+                            a.time.range.1 - 86.,
+                            center,
+                            group_price(&level.to_string()),
+                        )
+                        .w(px(78.))
+                        .text_right()
+                        .text_color(rgb(color)),
                     );
                 }
             }
@@ -728,8 +772,8 @@ fn plot_mark_with_tone(
             end_price,
             ..
         } => {
-            let from = (left, a.price.at(start_price as f64));
-            let to = (right, a.price.at(end_price as f64));
+            let from = (left, a.price.at(start_price.as_f64()));
+            let to = (right, a.price.at(end_price.as_f64()));
             layer = plot_line(layer, a, from, to, ink);
         }
         Annotation::Rectangle {
@@ -737,7 +781,10 @@ fn plot_mark_with_tone(
             end_price,
             ..
         } => {
-            let (y0, y1) = (a.price.at(start_price as f64), a.price.at(end_price as f64));
+            let (y0, y1) = (
+                a.price.at(start_price.as_f64()),
+                a.price.at(end_price.as_f64()),
+            );
             layer = plot_area(
                 layer,
                 a,
@@ -780,7 +827,7 @@ fn plot_position(mut layer: Div, a: Axes, m: crate::annotation::Position, active
     if right < 0. || left > edge {
         return layer;
     }
-    let entry = a.price.at(m.entry as f64);
+    let entry = a.price.at(m.entry.as_f64());
     let mut levels = [
         ("TP", m.take_profit, UP, UP_INK, 0xedf7f4),
         (m.direction.label(), m.entry, INK, INK, 0xeff2f6),
@@ -791,7 +838,7 @@ fn plot_position(mut layer: Div, a: Axes, m: crate::annotation::Position, active
     let visible_left = left.max(0.);
     let width = right.min(edge) - visible_left;
     for (_, p, ink, _, _) in levels {
-        let y = a.price.at(p as f64);
+        let y = a.price.at(p.as_f64());
         if p != m.entry {
             layer = plot_area(
                 layer,
@@ -810,16 +857,17 @@ fn plot_position(mut layer: Div, a: Axes, m: crate::annotation::Position, active
     }
     if active {
         let centers = mark_label_centers(
-            levels.map(|(_, p, _, _, _)| a.price.at(p as f64)),
+            levels.map(|(_, p, _, _, _)| a.price.at(p.as_f64())),
             top,
             bottom,
         );
         for ((name, p, _, ink, tint), center) in levels.into_iter().zip(centers) {
             if let Some(y) = center {
+                let price = group_price(&p.to_string());
                 let text = if p == m.entry {
-                    format!("{name}  {} · R:R {:.2}", price(p as f64), m.reward_risk())
+                    format!("{name}  {price} · R:R {:.2}", m.reward_risk())
                 } else {
-                    format!("{name}  {}", price(p as f64))
+                    format!("{name}  {price}")
                 };
                 let width = (12. + 7.5 * text.chars().count() as f32).min(edge - 8.);
                 layer = layer.child(
@@ -848,8 +896,8 @@ fn plot_measurement(mut layer: Div, a: Axes, m: drawing::Measurement, interval: 
     layer = plot_line(layer, a, start, (end.0, start.1), rgba(color << 8 | 220));
     layer = plot_line(layer, a, (end.0, start.1), end, rgba(color << 8 | 220));
     if a.contains(end) {
-        let change = m.end.price.saturating_sub(m.start.price);
-        let percent = 100. * change as f64 / m.start.price.max(1) as f64;
+        let change = m.end.price.difference(m.start.price);
+        let percent = 100. * change.as_f64() / m.start.price.as_f64();
         let bars = m.end.ms.abs_diff(m.start.ms) as f64 / interval.max(1) as f64;
         let text = format!("{change:+} ({percent:+.2}%) · {bars:.1} 根");
         let width = (text.chars().count() as f32 * 8. + 12.).min(a.time.range.1 - 8.);
@@ -907,6 +955,22 @@ mod tests {
     }
 
     #[test]
+    fn crosshair_on_oscillator_keeps_time_when_close_is_outside_manual_price_range() {
+        let mut c = Chart::example();
+        c.bounds = Bounds::new(point(px(0.), px(0.)), size(px(904.), px(480.)));
+        c.indicators.macd = true;
+        c.view.price = Some((1., 2.));
+        let a = c.axes();
+        let bar = c.bars[c.bars.len() - 30];
+        let ms = bar.time.as_millisecond();
+        c.hover = Some((a.time.at(ms as f64), a.price.range.0 + 38.));
+        let reading = c.reading(a).unwrap();
+        assert_eq!(reading.ms, ms);
+        assert_eq!(reading.bar.unwrap().time, bar.time);
+        assert!(!a.contains((reading.x, reading.y)));
+    }
+
+    #[test]
     fn crosshair_uses_one_candle_for_both_axes_and_never_bridges_a_gap() {
         let mut c = Chart::example();
         c.bounds = Bounds::new(point(px(0.), px(0.)), size(px(904.), px(480.)));
@@ -930,6 +994,36 @@ mod tests {
         assert_eq!((gap.x, gap.y), (x + 3., 100.));
         c.hover = Some((a.time.range.1 + 2., 100.));
         assert!(c.reading(a).is_none());
+    }
+
+    #[test]
+    fn price_ticks_and_quotes_keep_instrument_precision_at_sub_dollar_zoom() {
+        use super::{Instrument, price};
+
+        assert_eq!(price(Instrument::Btc, 98_765.), "98,765");
+        assert_eq!(price(Instrument::Btc, 1_234.5), "1,234.5");
+        assert_eq!(price(Instrument::Eth, 3_123.4), "3,123.4");
+        assert_eq!(price(Instrument::Eth, 123.45), "123.45");
+        assert_eq!(price(Instrument::Sol, 8.1234), "8.1234");
+        assert_eq!(price(Instrument::Sol, 9.99996), "10.000");
+
+        let mut chart = Chart::example();
+        chart.instrument = Instrument::Sol;
+        chart.bounds = Bounds::new(point(px(0.), px(0.)), size(px(904.), px(480.)));
+        chart.view.price = Some((8.118, 8.128));
+        let axes = chart.axes();
+        let target = axes.price.value(195.);
+        chart.zoom((870., 195.), 0.01);
+        let axes = chart.axes();
+        assert!((axes.price.domain.1 - axes.price.domain.0 - 0.0012).abs() < 1e-12);
+        assert!((axes.price.value(195.) - target).abs() < 1e-12);
+        let labels: Vec<_> = chart
+            .price_ticks(axes)
+            .map(|p| price(chart.instrument, p))
+            .collect();
+        assert!(labels.len() >= 4);
+        assert!(labels.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(labels.iter().all(|label| label.len() == 6));
     }
 
     #[test]

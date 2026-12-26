@@ -17,33 +17,35 @@ pub struct Discussion {
 }
 
 impl Discussion {
+    #[allow(dead_code, reason = "Used by the window replay example")]
     pub fn btc(as_of_ms: i64, annotations: Vec<Annotation>) -> Self {
+        Self::new(ChartKey::default(), as_of_ms, annotations)
+    }
+
+    pub(crate) fn new(key: ChartKey, as_of_ms: i64, annotations: Vec<Annotation>) -> Self {
         Self {
             venue: "hyperliquid".into(),
             network: "MAINNET".into(),
-            instrument: "BTC".into(),
+            instrument: key.instrument.label().into(),
             instrument_type: "perpetual".into(),
-            interval: "1h".into(),
+            interval: key.interval.label().into(),
             as_of_ms,
             annotations,
         }
     }
 
-    pub fn is_supported(&self) -> bool {
-        self.supported_interval().is_some()
-    }
-
-    pub(crate) fn supported_interval(&self) -> Option<Interval> {
+    pub(crate) fn supported_key(&self) -> Option<ChartKey> {
         if self.venue != "hyperliquid"
             || self.network != "MAINNET"
-            || self.instrument != "BTC"
             || self.instrument_type != "perpetual"
             || self.as_of_ms <= 0
             || !is_timestamp_ms(self.as_of_ms)
         {
             return None;
         }
-        Interval::from_label(&self.interval)
+        let instrument = Instrument::parse(&self.instrument)?;
+        let interval = Interval::from_label(&self.interval)?;
+        (instrument.label() == self.instrument).then_some(ChartKey::new(instrument, interval))
     }
 }
 
@@ -57,14 +59,14 @@ pub(crate) struct ChartContext {
 }
 
 impl ChartContext {
-    pub(crate) fn btc(interval: Interval, as_of_ms: i64, visible: (i64, i64)) -> Option<Self> {
+    pub(crate) fn new(key: ChartKey, as_of_ms: i64, visible: (i64, i64)) -> Option<Self> {
         (is_timestamp_ms(as_of_ms)
             && is_timestamp_ms(visible.0)
             && is_timestamp_ms(visible.1)
             && visible.0 < visible.1)
             .then_some(Self {
-                instrument: "BTC",
-                interval: interval.label(),
+                instrument: key.instrument.label(),
+                interval: key.interval.label(),
                 as_of_ms,
                 visible_from_ms: visible.0,
                 visible_to_ms: visible.1,
@@ -78,11 +80,17 @@ pub(crate) struct ChartDrawing {
     pub revision: u64,
     #[serde(deserialize_with = "read_drawing_interval")]
     pub interval: Interval,
-    instrument: String,
+    pub instrument: Instrument,
     pub as_of_ms: i64,
     pub annotation: Annotation,
     pub label: String,
     pub removed: bool,
+}
+
+impl ChartDrawing {
+    pub fn chart_key(&self) -> ChartKey {
+        ChartKey::new(self.instrument, self.interval)
+    }
 }
 
 fn read_drawing_interval<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Interval, D::Error> {
@@ -101,11 +109,10 @@ fn read_chart_drawings<'de, D: serde::Deserializer<'de>>(
         .flatten()
         .filter_map(|value| ChartDrawing::deserialize(value).ok())
         .filter(|draw| {
-            draw.instrument == "BTC"
-                && !draw.drawing_ref.is_nil()
+            !draw.drawing_ref.is_nil()
                 && (1..=MAX_SAFE_INTEGER as u64).contains(&draw.revision)
                 && is_timestamp_ms(draw.as_of_ms)
-                && draw.annotation.is_valid()
+                && draw.annotation.is_valid_for(draw.instrument)
         })
         .collect())
 }
@@ -266,11 +273,12 @@ impl Client {
         discussion: &Discussion,
         mark: Annotation,
     ) -> Result<CandleHistory, String> {
-        let interval = discussion
-            .supported_interval()
+        let key = discussion
+            .supported_key()
+            .filter(|key| mark.is_valid_for(key.instrument))
             .ok_or_else(|| "无法读取该市场或周期的历史行情".to_owned())?;
         let focus = mark.start_ms().midpoint(mark.end_ms());
-        self.candle_history_near(interval, discussion.as_of_ms, focus)
+        self.candle_history_near(key, discussion.as_of_ms, focus)
     }
 
     /// Every new message has its own key. Reusing the key requires the same body.
@@ -621,7 +629,10 @@ mod tests {
         let Annotation::Position(position) = discussion.annotations[0] else {
             panic!("legacy position attachment must remain readable");
         };
-        assert_eq!(position.stop_loss, 89000);
+        assert_eq!(
+            position.stop_loss,
+            crate::annotation::Price::from_dollars(89000)
+        );
         assert_eq!(
             client
                 .get_discussion_candles(&discussion, discussion.annotations[0])
@@ -637,10 +648,26 @@ mod tests {
         limit: usize,
         live: bool,
     ) -> (String, &'static str, serde_json::Value) {
+        market_candle_page_for_tests(
+            ChartKey::new(Instrument::Btc, interval),
+            cutoff,
+            limit,
+            live,
+        )
+    }
+
+    fn market_candle_page_for_tests(
+        key: ChartKey,
+        cutoff: i64,
+        limit: usize,
+        live: bool,
+    ) -> (String, &'static str, serde_json::Value) {
+        let instrument = key.instrument.label();
+        let interval = key.interval;
         let duration = interval.ms();
         let end = cutoff - cutoff % duration;
         let mut path = format!(
-            "/v1/market/candles?instrument=BTC&interval={}&limit={limit}",
+            "/v1/market/candles?instrument={instrument}&interval={}&limit={limit}",
             interval.label()
         );
         if !live {
@@ -658,7 +685,7 @@ mod tests {
             path,
             "200 OK",
             json!({
-                "kind":"candles","venue":"hyperliquid","network":"MAINNET","instrument":"BTC",
+                "kind":"candles","venue":"hyperliquid","network":"MAINNET","instrument":instrument,
                 "instrument_type":"perpetual","basis":"perpetual_trade_ohlcv","interval":interval.label(),
                 "as_of_ms":cutoff,"observed_at_ms":cutoff,"requested_count":limit,"status":"current",
                 "source_time_ms":end,"forming_excluded":cutoff != end,"missing_count":0,"candles":candles,
@@ -689,10 +716,17 @@ mod tests {
                 ]
             });
             let discussion: Discussion = serde_json::from_value(payload.clone()).unwrap();
-            assert!(discussion.is_supported());
-            assert_eq!(discussion.supported_interval(), Some(interval));
+            assert_eq!(
+                discussion.supported_key(),
+                Some(ChartKey::new(Instrument::Btc, interval))
+            );
             assert_eq!(Interval::from_ms(duration), Some(interval));
-            assert!(discussion.annotations.iter().all(|mark| mark.is_valid()));
+            assert!(
+                discussion
+                    .annotations
+                    .iter()
+                    .all(|mark| mark.is_valid_for(Instrument::Btc))
+            );
             assert_eq!(serde_json::to_value(&discussion).unwrap(), payload);
 
             let history = client
@@ -712,7 +746,7 @@ mod tests {
         }
         let mut unsupported = Discussion::btc(cutoff, vec![]);
         unsupported.interval = "5m".into();
-        assert!(!unsupported.is_supported());
+        assert_eq!(unsupported.supported_key(), None);
         assert_eq!(Interval::from_ms(300_000), None);
     }
 
@@ -737,14 +771,14 @@ mod tests {
         let older = end - 450 * hour;
         let mark = Annotation::Horizontal {
             start_ms: older,
-            price: 11,
+            price: crate::annotation::Price::from_dollars(11),
         };
         let discussion = Discussion::btc(
             cutoff,
             vec![
                 Annotation::Horizontal {
                     start_ms: end - hour,
-                    price: 12,
+                    price: crate::annotation::Price::from_dollars(12),
                 },
                 mark,
             ],
@@ -791,6 +825,87 @@ mod tests {
     }
 
     #[test]
+    fn requests_sol_far_history_and_rejects_an_eth_page_for_sol() {
+        let key = ChartKey::new(Instrument::Sol, Interval::M15);
+        let interval = key.interval.ms();
+        let boundary = 1_798_192_812_345_i64.div_euclid(interval) * interval;
+        let cutoff = boundary + 123;
+        let focus = boundary - 450 * interval;
+        let window_end = focus + 121 * interval;
+        let mark = Annotation::Horizontal {
+            start_ms: focus,
+            price: "9.1234".parse().unwrap(),
+        };
+        let discussion = Discussion::new(key, cutoff, vec![mark]);
+        let mut pages: Vec<_> = (0..4)
+            .map(|i| market_candle_page_for_tests(key, window_end - 100 * i * interval, 100, false))
+            .collect();
+        let mut mismatched = market_candle_page_for_tests(key, window_end, 100, false);
+        mismatched.2["instrument"] = json!("ETH");
+        pages.push(mismatched);
+        let (client, worker) = api_for_tests(pages);
+
+        let history = client.get_discussion_candles(&discussion, mark).unwrap();
+        assert_eq!(history.as_of_ms, window_end);
+        assert!(history.as_of_ms < discussion.as_of_ms);
+        assert_eq!(
+            history.bars.first().unwrap().time.as_millisecond(),
+            window_end - 400 * interval
+        );
+        assert!(
+            history
+                .bars
+                .iter()
+                .any(|bar| bar.time.as_millisecond() == focus)
+        );
+        assert_eq!(
+            history.bars.last().unwrap().time.as_millisecond() + interval,
+            window_end
+        );
+        assert_eq!(
+            serde_json::to_value(&discussion).unwrap()["annotations"][0]["price"],
+            "9.1234"
+        );
+        assert_eq!(
+            client
+                .get_discussion_candles(&discussion, mark)
+                .unwrap_err(),
+            "Mismatched Hrafn candle response"
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn requests_eth_live_and_declines_a_btc_live_response() {
+        let key = ChartKey::new(Instrument::Eth, Interval::M15);
+        let path = "/v1/market/live?instrument=ETH&interval=15m";
+        let value = json!({
+            "kind":"live_candle", "instrument":"ETH", "interval":"15m",
+            "status":"live", "observed_at_ms":1_800_123,
+            "candle":{"open_time_ms":1_800_000,"close_time_ms":2_700_000,
+                "open":"224.25","high":"224.5","low":"224.1","close":"224.3","volume":"1"}
+        });
+        let mut wrong = value.clone();
+        wrong["instrument"] = json!("BTC");
+        let (client, worker) = api_for_tests(vec![
+            (path.into(), "200 OK", value),
+            (path.into(), "200 OK", wrong),
+        ]);
+        assert_eq!(
+            client
+                .get_live_candle(key)
+                .unwrap()
+                .unwrap()
+                .candle
+                .unwrap()
+                .close,
+            224.3
+        );
+        assert!(client.get_live_candle(key).is_err());
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn reopens_a_future_annotation_at_the_original_cutoff_with_short_history() {
         let interval = Interval::H1;
         let hour = interval.ms();
@@ -798,7 +913,7 @@ mod tests {
         let cutoff = end + 12_345;
         let mark = Annotation::Horizontal {
             start_ms: end + 4 * hour,
-            price: 11,
+            price: crate::annotation::Price::from_dollars(11),
         };
         let discussion = Discussion::btc(cutoff, vec![mark]);
         let mut newest = candle_page_for_tests(interval, cutoff, 100, false);
@@ -836,14 +951,23 @@ mod tests {
             ),
             candle_page_for_tests(Interval::H1, cutoff, 100, false),
         ]);
-        let history = client.candle_history(interval, None).unwrap();
+        let history = client
+            .candle_history(ChartKey::new(Instrument::Btc, interval), None)
+            .unwrap();
         assert_eq!(history.as_of_ms, cutoff);
         assert_eq!(history.bars.len(), 100);
         assert_eq!(history.bars[0].time.as_millisecond(), earlier);
         assert_eq!(history.bars[99].time.as_millisecond(), end - interval.ms());
         let warning = history.warmup_warning.unwrap();
         assert!(warning.contains("EMA104") && warning.contains("HTTP 400"));
-        assert_eq!(client.candles(Some(cutoff)).unwrap().0.len(), 100);
+        assert_eq!(
+            client
+                .candle_page(ChartKey::default(), Some(cutoff), CANDLE_COUNT)
+                .unwrap()
+                .0
+                .len(),
+            100
+        );
         worker.join().unwrap();
     }
 
@@ -865,7 +989,9 @@ mod tests {
             candle_page_for_tests(interval, end - 300 * duration, 100, false),
             mismatched,
         ]);
-        let history = client.candle_history(interval, Some(cutoff)).unwrap();
+        let history = client
+            .candle_history(ChartKey::new(Instrument::Btc, interval), Some(cutoff))
+            .unwrap();
         assert_eq!(history.bars.len(), 399);
         assert_eq!(
             history.bars[159].time.as_millisecond(),
@@ -873,7 +999,9 @@ mod tests {
         );
         assert!(history.warmup_warning.unwrap().contains("0/104"));
         assert_eq!(
-            client.candle_history(interval, Some(cutoff)).unwrap_err(),
+            client
+                .candle_history(ChartKey::new(Instrument::Btc, interval), Some(cutoff))
+                .unwrap_err(),
             "Mismatched Hrafn candle response"
         );
         worker.join().unwrap();

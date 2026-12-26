@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+mod price;
+pub use price::{Instrument, Price};
+
 pub const HOUR: i64 = 3_600_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,27 +35,43 @@ pub struct Position {
     pub direction: Direction,
     pub start_ms: i64,
     pub end_ms: i64,
-    #[serde(with = "position_price")]
-    pub entry: i64,
-    #[serde(with = "position_price")]
-    pub take_profit: i64,
-    #[serde(with = "position_price")]
-    pub stop_loss: i64,
+    #[serde(deserialize_with = "deserialize_position_price")]
+    pub entry: Price,
+    #[serde(deserialize_with = "deserialize_position_price")]
+    pub take_profit: Price,
+    #[serde(deserialize_with = "deserialize_position_price")]
+    pub stop_loss: Price,
+}
+
+const MAX_POSITION_PRICE: Price = Price::from_dollars(1_000_000_000);
+
+fn deserialize_position_price<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Price, D::Error> {
+    let price = Price::deserialize(d)?;
+    if price > MAX_POSITION_PRICE {
+        return Err(serde::de::Error::custom("invalid position price"));
+    }
+    Ok(price)
 }
 
 impl Position {
-    fn is_valid(self) -> bool {
+    fn is_valid_for(self, instrument: Instrument) -> bool {
+        let (low, high) = match self.direction {
+            Direction::Long => (self.stop_loss, self.take_profit),
+            Direction::Short => (self.take_profit, self.stop_loss),
+        };
         (1_500_000_000_000..4_102_444_800_000).contains(&self.start_ms)
             && self.end_ms > self.start_ms
-            && [self.entry, self.take_profit, self.stop_loss]
+            && high <= MAX_POSITION_PRICE
+            && low < self.entry
+            && self.entry < high
+            && [low, self.entry, high]
                 .into_iter()
-                .all(|p| (1..=1_000_000_000).contains(&p))
-            && (self.take_profit - self.entry) * self.direction.sign() > 0
-            && (self.entry - self.stop_loss) * self.direction.sign() > 0
+                .all(|p| p.is_valid_for(instrument))
     }
 
     pub fn reward_risk(self) -> f64 {
-        self.take_profit.abs_diff(self.entry) as f64 / self.entry.abs_diff(self.stop_loss) as f64
+        self.take_profit.difference_units(self.entry).abs() as f64
+            / self.entry.difference_units(self.stop_loss).abs() as f64
     }
 }
 
@@ -60,28 +79,20 @@ impl Position {
 #[serde(remote = "Self", tag = "kind", deny_unknown_fields)]
 pub enum Annotation {
     #[serde(rename = "horizontal_line")]
-    Horizontal {
-        start_ms: i64,
-        #[serde(with = "price")]
-        price: i64,
-    },
+    Horizontal { start_ms: i64, price: Price },
     #[serde(rename = "trend_line")]
     Trend {
         start_ms: i64,
         end_ms: i64,
-        #[serde(with = "price")]
-        start_price: i64,
-        #[serde(with = "price")]
-        end_price: i64,
+        start_price: Price,
+        end_price: Price,
     },
     #[serde(rename = "rectangle")]
     Rectangle {
         start_ms: i64,
         end_ms: i64,
-        #[serde(with = "price")]
-        start_price: i64,
-        #[serde(with = "price")]
-        end_price: i64,
+        start_price: Price,
+        end_price: Price,
     },
     #[serde(untagged)]
     Position(Position),
@@ -124,31 +135,30 @@ impl Annotation {
     }
 
     pub fn is_valid(self) -> bool {
+        self.is_valid_for(Instrument::Sol)
+    }
+
+    pub fn is_valid_for(self, instrument: Instrument) -> bool {
         match self {
-            Self::Position(p) => p.is_valid(),
-            Self::Horizontal { start_ms, price } => start_ms > 0 && price > 0,
+            Self::Position(p) => p.is_valid_for(instrument),
+            Self::Horizontal { start_ms, price } => start_ms > 0 && price.is_valid_for(instrument),
             Self::Trend {
-                start_ms,
-                end_ms,
-                start_price,
-                end_price,
-            } => start_ms > 0 && end_ms > start_ms && start_price > 0 && end_price > 0,
-            Self::Rectangle {
-                start_ms,
-                end_ms,
-                start_price,
-                end_price,
+                start_ms, end_ms, ..
+            }
+            | Self::Rectangle {
+                start_ms, end_ms, ..
             } => {
+                let (low, high) = self.price_range();
                 start_ms > 0
                     && end_ms > start_ms
-                    && start_price > 0
-                    && end_price > 0
-                    && start_price != end_price
+                    && low.is_valid_for(instrument)
+                    && high.is_valid_for(instrument)
+                    && (low != high || matches!(self, Self::Trend { .. }))
             }
         }
     }
 
-    pub(crate) fn price_range(self) -> (i64, i64) {
+    pub fn price_range(self) -> (Price, Price) {
         match self {
             Self::Position(p) => (
                 p.stop_loss.min(p.take_profit),
@@ -166,35 +176,6 @@ impl Annotation {
                 ..
             } => (start_price.min(end_price), start_price.max(end_price)),
         }
-    }
-}
-
-mod price {
-    use serde::{Deserialize, Deserializer, Serializer, de::Error};
-
-    pub fn serialize<S: Serializer>(value: &i64, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&value.to_string())
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
-        let text = String::deserialize(d)?;
-        text.parse::<i64>()
-            .ok()
-            .filter(|p| *p > 0 && p.to_string() == text)
-            .ok_or_else(|| D::Error::custom("invalid BTC price"))
-    }
-}
-
-mod position_price {
-    pub use super::price::serialize;
-    use serde::{Deserializer, de::Error};
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
-        let price = super::price::deserialize(d)?;
-        if price > 1_000_000_000 {
-            return Err(D::Error::custom("invalid BTC price"));
-        }
-        Ok(price)
     }
 }
 
@@ -429,6 +410,66 @@ mod tests {
     }
 
     #[test]
+    fn price_precision_follows_instrument_and_significant_digits() {
+        for instrument in Instrument::ALL {
+            assert_eq!(Instrument::parse(instrument.label()), Some(instrument));
+            let wire = json!(instrument.label());
+            assert_eq!(serde_json::to_value(instrument).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<Instrument>(wire).unwrap(),
+                instrument
+            );
+        }
+        assert_eq!(Instrument::default(), Instrument::Btc);
+        assert_eq!(Instrument::parse("DOGE"), None);
+
+        for (text, allowed) in [
+            ("9223372036854775807", [true, true, true]),
+            ("9223372036854775808", [true, true, true]),
+            ("9007199254740993123456789", [true, true, true]),
+            ("17014118346046923173168730371588410", [true, true, true]),
+            ("1234.5", [true, true, true]),
+            ("123.45", [false, true, true]),
+            ("12.345", [false, false, true]),
+            ("1.2345", [false, false, true]),
+            ("0.0001", [false, false, true]),
+        ] {
+            let wire = json!({"kind":"horizontal_line", "start_ms":1, "price":text});
+            let mark: Annotation = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(
+                Instrument::ALL.map(|i| mark.is_valid_for(i)),
+                allowed,
+                "{text}"
+            );
+            assert_eq!(mark.price_range().0.to_string(), text);
+            assert_eq!(serde_json::to_value(mark).unwrap(), wire);
+        }
+
+        for text in [
+            "17014118346046923173168730371588411",
+            "9223372036854775807.1",
+            "12345.1",
+            "1234.56",
+            "123.456",
+            "12.3456",
+            "0.00001",
+            "1.2300",
+            "0.0",
+            ".5",
+            "-0.1",
+            "1.",
+            "+1.2",
+            "1e1",
+        ] {
+            let wire = json!({"kind":"horizontal_line", "start_ms":1, "price":text});
+            assert!(
+                serde_json::from_value::<Annotation>(wire).is_err(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn malformed_shape_wire_is_rejected() {
         let bad: [Value; 8] = [
             json!({"kind":"horizontal_line", "start_ms":0, "price":"1"}),
@@ -452,7 +493,10 @@ mod tests {
     fn removing_several_original_marks_keeps_their_cutoff_for_undo() {
         let mut drawings = Drawings::default();
         for price in [1, 2, 3] {
-            drawings.add(Annotation::Horizontal { start_ms: 1, price });
+            drawings.add(Annotation::Horizontal {
+                start_ms: 1,
+                price: Price::from_dollars(price),
+            });
         }
         drawings.draft_as_of_ms = Some(14);
         drawings.remove(1);
@@ -470,7 +514,7 @@ mod tests {
         let mut drawings = Drawings::default();
         let mark = Annotation::Horizontal {
             start_ms: 1,
-            price: 100,
+            price: Price::from_dollars(100),
         };
         drawings.add(mark);
         drawings.draft_as_of_ms = Some(14);
@@ -497,13 +541,13 @@ mod tests {
         let mut drawings = Drawings::default();
         let support = Annotation::Horizontal {
             start_ms: 1,
-            price: 100,
+            price: Price::from_dollars(100),
         };
         let trend = Annotation::Trend {
             start_ms: 1,
             end_ms: 2,
-            start_price: 100,
-            end_price: 120,
+            start_price: Price::from_dollars(100),
+            end_price: Price::from_dollars(120),
         };
         drawings.add(support);
         drawings.add(trend);

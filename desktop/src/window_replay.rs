@@ -1,5 +1,5 @@
 use crate::{
-    annotation::{Annotation, Direction, HOUR},
+    annotation::{Annotation, Direction, HOUR, Price},
     api::Discussion,
     desktop::Desktop,
     input,
@@ -19,9 +19,9 @@ pub(super) const MARK: Annotation = Annotation::Position(crate::annotation::Posi
     direction: Direction::Long,
     start_ms: 1_735_689_600_000 - 22 * HOUR,
     end_ms: 1_735_689_600_000 - 14 * HOUR,
-    entry: 96_680,
-    take_profit: 97_050,
-    stop_loss: 96_495,
+    entry: Price::from_dollars(96_680),
+    take_profit: Price::from_dollars(97_050),
+    stop_loss: Price::from_dollars(96_495),
 });
 
 #[derive(Clone, Copy, Debug)]

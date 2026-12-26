@@ -48,7 +48,7 @@ pub(super) fn plot_badges(
             let mut levels = [position.take_profit, position.entry, position.stop_loss];
             levels.sort_unstable_by(|a, b| b.cmp(a));
             label_rows.extend(
-                mark_label_centers(levels.map(|p| axes.price.at(p as f64)), top, bottom)
+                mark_label_centers(levels.map(|p| axes.price.at(p.as_f64())), top, bottom)
                     .into_iter()
                     .flatten(),
             );
@@ -163,19 +163,19 @@ fn badge_anchor(axes: Axes, mark: Annotation) -> Option<PlotPoint> {
         .midpoint(right.min(max_x))
         .clamp(min_x, max_x);
     let price = match mark {
-        Annotation::Position(mark) => mark.entry as f64,
-        Annotation::Horizontal { price, .. } => price as f64,
+        Annotation::Position(mark) => mark.entry.as_f64(),
+        Annotation::Horizontal { price, .. } => price.as_f64(),
         Annotation::Trend {
             start_price,
             end_price,
             ..
         } if right > left => {
             let fraction = f64::from((x - left) / (right - left));
-            start_price as f64 + (end_price as f64 - start_price as f64) * fraction
+            start_price.as_f64() + end_price.difference(start_price).as_f64() * fraction
         }
         _ => {
             let (low, high) = mark.price_range();
-            low.midpoint(high) as f64
+            low.as_f64().midpoint(high.as_f64())
         }
     };
     let y = axes.price.at(price);

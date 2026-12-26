@@ -12,7 +12,7 @@ pub(super) struct SourcedDrawing {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct DrawingKey {
-    interval: Interval,
+    chart: ChartKey,
     id: Uuid,
     revision: u64,
     event: Uuid,
@@ -21,7 +21,7 @@ struct DrawingKey {
 impl SourcedDrawing {
     fn key(&self) -> DrawingKey {
         DrawingKey {
-            interval: self.snapshot.interval,
+            chart: self.snapshot.chart_key(),
             id: self.snapshot.drawing_ref,
             revision: self.snapshot.revision,
             event: self.event,
@@ -31,9 +31,9 @@ impl SourcedDrawing {
 
 #[derive(Default)]
 pub(super) struct AgentLayer {
-    hidden: HashSet<Interval>,
+    pub(super) hidden: HashSet<ChartKey>,
     selected: Option<DrawingKey>,
-    reveal: Option<DrawingKey>,
+    reveal: Option<(DrawingKey, Pixels)>,
 }
 
 impl AgentLayer {
@@ -68,8 +68,7 @@ impl Session {
 
     fn get_chart_drawing(&self, key: DrawingKey, cx: &App) -> Option<&SourcedDrawing> {
         let chart = self.agent_chart()?.read(cx);
-        if chart.interval_ms != key.interval.ms() || self.agent_layer.hidden.contains(&key.interval)
-        {
+        if chart.market_key() != Some(key.chart) || self.agent_layer.hidden.contains(&key.chart) {
             return None;
         }
         self.get_agent_drawing(key)
@@ -89,20 +88,24 @@ impl Desktop {
             return;
         };
         let c = chart.read(cx);
-        let Some(interval) = Interval::from_ms(c.interval_ms) else {
+        let Some(chart_key) = c.market_key() else {
             return;
         };
         let active = s.agent_chart().is_some();
-        let visible = active && !s.agent_layer.hidden.contains(&interval);
+        let pending_reveal = s
+            .agent_layer
+            .reveal
+            .filter(|(key, _)| active && !s.market_loading && key.chart == chart_key);
+        let visible = active && !s.agent_layer.hidden.contains(&chart_key);
         let mut marks = Vec::new();
         let mut reveal = None;
         if visible {
             for drawing in s.conversation.chart_drawings() {
-                if drawing.snapshot.interval != interval {
+                if drawing.snapshot.chart_key() != chart_key {
                     continue;
                 }
                 let key = drawing.key();
-                if s.agent_layer.reveal == Some(key) {
+                if pending_reveal.is_some_and(|(pending, _)| pending == key) {
                     reveal = Some(drawing.snapshot.annotation);
                 }
                 marks.push(AgentMark {
@@ -119,6 +122,10 @@ impl Desktop {
         }
         if marks != c.agent_marks || reveal.is_some() {
             chart.update(cx, |c, cx| {
+                if marks.iter().any(|mark| mark.selected) {
+                    c.drawings.selected = None;
+                    c.cancel();
+                }
                 c.agent_marks = marks;
                 if let Some(mark) = reveal {
                     c.reveal_annotation(mark);
@@ -139,15 +146,15 @@ impl Desktop {
         if s.agent_chart() != Some(chart) {
             return;
         }
-        let interval = chart.read(cx).interval_ms;
+        let chart_key = chart.read(cx).market_key();
         let clicked = s
             .conversation
             .chart_drawings()
             .find(|draw| {
-                draw.snapshot.interval.ms() == interval
+                Some(draw.snapshot.chart_key()) == chart_key
                     && draw.snapshot.drawing_ref == id
                     && draw.snapshot.revision == revision
-                    && !s.agent_layer.hidden.contains(&draw.snapshot.interval)
+                    && !s.agent_layer.hidden.contains(&draw.snapshot.chart_key())
             })
             .map(SourcedDrawing::key);
         if let Some(key) = clicked {
@@ -166,19 +173,34 @@ impl Desktop {
         if self.current != index || self.sessions[index].get_agent_drawing(key).is_none() {
             return;
         }
-        self.workspace.show_history(window.viewport_size().width);
-        let s = &mut self.sessions[index];
-        s.history_chart = None;
-        s.agent_layer.hidden.remove(&key.interval);
-        s.agent_layer.selected = Some(key);
-        s.agent_layer.reveal = Some(key);
-        if s.market_loading
-            || s.agent_chart()
-                .is_none_or(|c| c.read(cx).interval_ms != key.interval.ms())
-        {
-            self.switch_interval(key.interval, cx);
+        if !self.switch_market_chart(key.chart, cx) {
+            return;
         }
+        let layer = &mut self.sessions[index].agent_layer;
+        layer.selected = Some(key);
+        layer.reveal = Some((key, window.viewport_size().width));
+        self.open_agent_reveal_if_ready(cx);
         cx.notify();
+    }
+
+    pub(super) fn open_agent_reveal_if_ready(&mut self, cx: &mut Context<Self>) {
+        let index = self.current;
+        let s = &mut self.sessions[index];
+        let Some((key, width)) = s.agent_layer.reveal else {
+            return;
+        };
+        if s.market_loading
+            || s.get_agent_drawing(key).is_none()
+            || s.agent_chart()
+                .and_then(|chart| chart.read(cx).market_key())
+                != Some(key.chart)
+        {
+            return;
+        }
+        self.workspace.show_history(width);
+        if s.agent_layer.hidden.remove(&key.chart) {
+            self.sync_draft(index, cx);
+        }
     }
 
     fn reveal_agent_source(
@@ -246,46 +268,54 @@ impl Desktop {
             .filter(|draw| draw.event == event)
             .collect();
         drawings
-            .sort_unstable_by_key(|draw| (draw.snapshot.interval.ms(), draw.snapshot.drawing_ref));
+            .sort_unstable_by_key(|draw| (draw.snapshot.chart_key(), draw.snapshot.drawing_ref));
         drawings.into_iter().map(move |draw| {
             let desktop = desktop.clone();
             let key = draw.key();
             let label = draw.snapshot.label.clone();
-            button(format!("agent-locate-{}", key.id), false)
-                .w_full()
-                .min_w_0()
-                .h(px(30.))
-                .justify_start()
-                .text_color(rgb(ACCENT))
-                .tooltip(Tooltip::text("在图表中定位并查看完整理由"))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .child(format!("Agent · {}", key.interval.label())),
-                )
-                .child(div().min_w_0().flex_1().truncate().child(label))
-                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                .on_click(move |_, window, cx| {
-                    desktop.update(cx, |app, cx| {
-                        app.reveal_agent_drawing(index, key, window, cx)
-                    });
-                })
+            button(
+                format!(
+                    "agent-locate-{}-{}-{}",
+                    key.chart.instrument.label(),
+                    key.chart.interval.label(),
+                    key.id
+                ),
+                false,
+            )
+            .w_full()
+            .min_w_0()
+            .h(px(30.))
+            .justify_start()
+            .text_color(rgb(ACCENT))
+            .tooltip(Tooltip::text("在图表中定位并查看完整理由"))
+            .child(div().flex_shrink_0().child(format!(
+                "Agent · {} {}",
+                key.chart.instrument.label(),
+                key.chart.interval.label()
+            )))
+            .child(div().min_w_0().flex_1().truncate().child(label))
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(move |_, window, cx| {
+                desktop.update(cx, |app, cx| {
+                    app.reveal_agent_drawing(index, key, window, cx)
+                });
+            })
         })
     }
 
     pub(super) fn agent_layer_panel(&self, cx: &Context<Self>) -> Option<Div> {
         let index = self.current;
         let s = &self.sessions[index];
-        let interval = Interval::from_ms(s.agent_chart()?.read(cx).interval_ms)?;
+        let chart_key = s.agent_chart()?.read(cx).market_key()?;
         let count = s
             .conversation
             .chart_drawings()
-            .filter(|draw| draw.snapshot.interval == interval)
+            .filter(|draw| draw.snapshot.chart_key() == chart_key)
             .count();
         if count == 0 {
             return None;
         }
-        let visible = !s.agent_layer.hidden.contains(&interval);
+        let visible = !s.agent_layer.hidden.contains(&chart_key);
         let selected = s
             .agent_layer
             .selected
@@ -322,10 +352,11 @@ impl Desktop {
                                 return;
                             }
                             let layer = &mut app.sessions[index].agent_layer;
-                            if !layer.hidden.remove(&interval) {
-                                layer.hidden.insert(interval);
+                            if !layer.hidden.remove(&chart_key) {
+                                layer.hidden.insert(chart_key);
                                 layer.clear_source();
                             }
+                            app.sync_draft(index, cx);
                             cx.notify();
                         })),
                 )
@@ -339,6 +370,7 @@ impl Desktop {
                         div()
                             .w(px(240.))
                             .max_w_full()
+                            .occlude()
                             .p(px(9.))
                             .rounded(px(8.))
                             .border_1()
@@ -353,8 +385,9 @@ impl Desktop {
                                     .text_size(px(12.))
                                     .text_color(rgb(MUTED))
                                     .child(format!(
-                                        "Agent · {} · 消息 #{}",
-                                        key.interval.label(),
+                                        "Agent · {} {} · 消息 #{}",
+                                        key.chart.instrument.label(),
+                                        key.chart.interval.label(),
                                         draw.seq
                                     )),
                             )

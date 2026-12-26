@@ -1,5 +1,5 @@
-use super::{Annotation, Axes, Chart, Grip, Tool};
-use crate::annotation::Position;
+use super::{Annotation, Axes, Chart, Grip, Instrument, Tool};
+use crate::annotation::{Position, Price};
 
 const GRIP_RADIUS: f32 = 7.;
 const SNAP_RADIUS: f32 = 8.;
@@ -8,21 +8,14 @@ const DRAG_THRESHOLD: f32 = 3.;
 #[derive(Clone, Copy)]
 pub(super) struct Anchor {
     pub ms: i64,
-    pub price: i64,
+    pub price: Price,
 }
 
 impl Anchor {
-    fn at(axes: Axes, (x, y): (f32, f32)) -> Self {
-        Self {
-            ms: axes.time.value(x).round() as i64,
-            price: axes.price.value(y).round() as i64,
-        }
-    }
-
     pub fn pixel(self, axes: Axes) -> (f32, f32) {
         (
             axes.time.at(self.ms as f64),
-            axes.price.at(self.price as f64),
+            axes.price.at(self.price.as_f64()),
         )
     }
 }
@@ -53,38 +46,58 @@ impl Edit {
 }
 
 impl Chart {
-    fn snap_anchor(&self, axes: Axes, mut anchor: Anchor, time: bool, price: bool) -> Anchor {
+    fn anchor_at(&self, axes: Axes, (x, y): (f32, f32)) -> Option<Anchor> {
+        let (ms, value) = self.snap_anchor(
+            axes,
+            axes.time.value(x).round() as i64,
+            axes.price.value(y),
+            true,
+            true,
+        );
+        Some(Anchor {
+            ms,
+            price: self.instrument.round_price(value)?,
+        })
+    }
+
+    fn snap_anchor(
+        &self,
+        axes: Axes,
+        mut ms: i64,
+        mut value: f64,
+        time: bool,
+        price: bool,
+    ) -> (i64, f64) {
         if !self.settings.magnet {
-            return anchor;
+            return (ms, value);
         }
-        let index = self
-            .bars
-            .partition_point(|b| b.time.as_millisecond() < anchor.ms);
+        let index = self.bars.partition_point(|b| b.time.as_millisecond() < ms);
         let bar = [index.checked_sub(1), Some(index)]
             .into_iter()
             .flatten()
             .filter_map(|i| self.bars.get(i))
-            .min_by_key(|b| b.time.as_millisecond().abs_diff(anchor.ms));
-        let Some(bar) = bar.filter(|b| {
-            b.time.as_millisecond().abs_diff(anchor.ms) <= self.interval_ms.max(1) as u64 / 2
-        }) else {
-            return anchor;
+            .chain(self.forming.iter())
+            .min_by_key(|b| b.time.as_millisecond().abs_diff(ms));
+        let Some(bar) = bar
+            .filter(|b| b.time.as_millisecond().abs_diff(ms) <= self.interval_ms.max(1) as u64 / 2)
+        else {
+            return (ms, value);
         };
         if time {
-            anchor.ms = bar.time.as_millisecond();
+            ms = bar.time.as_millisecond();
         }
         if price {
-            let y = axes.price.at(anchor.price as f64);
+            let y = axes.price.at(value);
             if let Some(p) = [bar.open, bar.high, bar.low, bar.close]
                 .into_iter()
                 .map(|p| (p, (axes.price.at(p) - y).abs()))
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .filter(|(_, distance)| *distance <= SNAP_RADIUS)
             {
-                anchor.price = p.0.round() as i64;
+                value = p.0;
             }
         }
-        anchor
+        (ms, value)
     }
 
     pub(super) fn measure(
@@ -96,8 +109,8 @@ impl Chart {
         if distance(from, to) < DRAG_THRESHOLD {
             return None;
         }
-        let start = self.snap_anchor(axes, Anchor::at(axes, from), true, true);
-        let end = self.snap_anchor(axes, Anchor::at(axes, to), true, true);
+        let start = self.anchor_at(axes, from)?;
+        let end = self.anchor_at(axes, to)?;
         Some(Measurement { start, end })
     }
 
@@ -108,15 +121,14 @@ impl Chart {
         from: (f32, f32),
         to: (f32, f32),
     ) -> Option<Annotation> {
-        let start = self.snap_anchor(axes, Anchor::at(axes, from), true, true);
-        let end = self.snap_anchor(axes, Anchor::at(axes, to), true, true);
+        let start = self.anchor_at(axes, from)?;
         let mark = match tool {
             Tool::Horizontal => Annotation::Horizontal {
                 start_ms: start.ms,
                 price: start.price,
             },
             Tool::Trend | Tool::Rectangle if distance(from, to) >= DRAG_THRESHOLD => {
-                let mut end = end;
+                let mut end = self.anchor_at(axes, to)?;
                 if start.ms == end.ms {
                     let step = if to.0 < from.0 {
                         -self.interval_ms
@@ -147,6 +159,7 @@ impl Chart {
                 }
             }
             Tool::Position(direction) => {
+                let end = self.anchor_at(axes, to)?;
                 let end_ms = if (from.0 - to.0).abs() < 12. || start.ms == end.ms {
                     let width = (axes.time.domain.1 - axes.time.domain.0) * 0.28;
                     start
@@ -155,25 +168,29 @@ impl Chart {
                 } else {
                     end.ms
                 };
-                let gain = if (from.1 - to.1).abs() < 12. {
-                    ((axes.price.domain.1 - axes.price.domain.0) * 0.20).round() as i64
+                let target = if (from.1 - to.1).abs() < 12. {
+                    let distance = (axes.price.domain.1 - axes.price.domain.0) * 0.20;
+                    self.instrument
+                        .round_price(start.price.as_f64() + distance)?
                 } else {
-                    end.price.saturating_sub(start.price).saturating_abs()
-                }
-                .max(2);
-                let sign = direction.sign();
+                    end.price
+                };
+                let (take_profit, stop_loss) =
+                    start
+                        .price
+                        .position_levels(self.instrument, direction.sign(), target)?;
                 Annotation::Position(Position {
                     direction,
                     start_ms: start.ms.min(end_ms),
                     end_ms: start.ms.max(end_ms),
                     entry: start.price,
-                    take_profit: start.price.checked_add(sign * gain)?,
-                    stop_loss: start.price.checked_sub(sign * (gain / 2))?,
+                    take_profit,
+                    stop_loss,
                 })
             }
             _ => return None,
         };
-        mark.is_valid().then_some(mark)
+        mark.is_valid_for(self.instrument).then_some(mark)
     }
 
     pub(super) fn update_edit(
@@ -187,7 +204,7 @@ impl Chart {
             return Some(edit.base);
         }
         let dt = (axes.time.value(to.0) - axes.time.value(from.0)).round() as i64;
-        let dp = (axes.price.value(to.1) - axes.price.value(from.1)).round() as i64;
+        let dp = axes.price.value(to.1) - axes.price.value(from.1);
         let mut anchor = grip_anchor(edit.base, edit.grip);
         let horizontal_body =
             edit.grip == Grip::Body && matches!(edit.base, Annotation::Horizontal { .. });
@@ -201,35 +218,51 @@ impl Chart {
             Grip::Corner { .. } => (true, true),
         };
         // Leave an untouched coordinate intact, even if the original value is off-grid.
-        let (time, price) = (time && dt != 0, price && dp != 0);
-        let target = Anchor {
-            ms: anchor.ms.checked_add(if time { dt } else { 0 })?,
-            price: anchor.price.checked_add(if price { dp } else { 0 })?,
+        let (time, price) = (time && dt != 0, price && dp != 0.);
+        let ms = anchor.ms.checked_add(if time { dt } else { 0 })?;
+        let value = anchor.price.as_f64() + if price { dp } else { 0. };
+        let (ms, value) = self.snap_anchor(axes, ms, value, time, price);
+        let dp = if price {
+            self.instrument
+                .round_price(value)?
+                .difference_units(anchor.price)
+        } else {
+            0
         };
-        let target = self.snap_anchor(axes, target, time, price);
         shift_mark(
             edit.base,
             edit.grip,
-            target.ms.checked_sub(anchor.ms)?,
-            target.price.checked_sub(anchor.price)?,
+            ms.checked_sub(anchor.ms)?,
+            dp,
+            self.instrument,
         )
     }
 }
 
-pub(super) fn shift_mark(mark: Annotation, grip: Grip, dt: i64, dp: i64) -> Option<Annotation> {
+pub(super) fn shift_mark(
+    mark: Annotation,
+    grip: Grip,
+    dt: i64,
+    dp: i128,
+    instrument: Instrument,
+) -> Option<Annotation> {
+    let shift = |price: Price| {
+        let shifted = price.checked_shift(dp)?;
+        shifted.rounded(instrument)
+    };
     let next = match mark {
         Annotation::Position(mut p) => {
             match grip {
                 Grip::Body => {
                     p.start_ms = p.start_ms.checked_add(dt)?;
                     p.end_ms = p.end_ms.checked_add(dt)?;
-                    p.entry = p.entry.checked_add(dp)?;
-                    p.take_profit = p.take_profit.checked_add(dp)?;
-                    p.stop_loss = p.stop_loss.checked_add(dp)?;
+                    p.entry = shift(p.entry)?;
+                    p.take_profit = shift(p.take_profit)?;
+                    p.stop_loss = shift(p.stop_loss)?;
                 }
-                Grip::Entry => p.entry = p.entry.checked_add(dp)?,
-                Grip::Profit => p.take_profit = p.take_profit.checked_add(dp)?,
-                Grip::Stop => p.stop_loss = p.stop_loss.checked_add(dp)?,
+                Grip::Entry => p.entry = shift(p.entry)?,
+                Grip::Profit => p.take_profit = shift(p.take_profit)?,
+                Grip::Stop => p.stop_loss = shift(p.stop_loss)?,
                 Grip::Start => p.start_ms = p.start_ms.checked_add(dt)?,
                 Grip::End => p.end_ms = p.end_ms.checked_add(dt)?,
                 Grip::Corner { .. } => return None,
@@ -238,7 +271,7 @@ pub(super) fn shift_mark(mark: Annotation, grip: Grip, dt: i64, dp: i64) -> Opti
         }
         Annotation::Horizontal { start_ms, price } => Annotation::Horizontal {
             start_ms: start_ms.checked_add(dt)?,
-            price: price.checked_add(dp)?,
+            price: shift(price)?,
         },
         Annotation::Trend {
             mut start_ms,
@@ -259,10 +292,10 @@ pub(super) fn shift_mark(mark: Annotation, grip: Grip, dt: i64, dp: i64) -> Opti
                 end_ms = end_ms.checked_add(dt)?;
             }
             if matches!(grip, Grip::Body | Grip::Corner { price: false, .. }) {
-                start_price = start_price.checked_add(dp)?;
+                start_price = shift(start_price)?;
             }
             if matches!(grip, Grip::Body | Grip::Corner { price: true, .. }) {
-                end_price = end_price.checked_add(dp)?;
+                end_price = shift(end_price)?;
             }
             if matches!(mark, Annotation::Trend { .. }) {
                 Annotation::Trend {
@@ -281,7 +314,7 @@ pub(super) fn shift_mark(mark: Annotation, grip: Grip, dt: i64, dp: i64) -> Opti
             }
         }
     };
-    next.is_valid().then_some(next)
+    next.is_valid_for(instrument).then_some(next)
 }
 
 fn grip_anchor(mark: Annotation, grip: Grip) -> Anchor {
@@ -386,7 +419,7 @@ impl Axes {
         let (x, y) = pos;
         match mark {
             Annotation::Horizontal { price, .. } => {
-                ((self.price.at(price as f64) - y).abs() <= 5.).then_some(Grip::Body)
+                ((self.price.at(price.as_f64()) - y).abs() <= 5.).then_some(Grip::Body)
             }
             Annotation::Trend {
                 start_ms,
@@ -396,17 +429,20 @@ impl Axes {
             } => {
                 let start = (
                     self.time.at(start_ms as f64),
-                    self.price.at(start_price as f64),
+                    self.price.at(start_price.as_f64()),
                 );
-                let end = (self.time.at(end_ms as f64), self.price.at(end_price as f64));
+                let end = (
+                    self.time.at(end_ms as f64),
+                    self.price.at(end_price.as_f64()),
+                );
                 (segment_distance(pos, start, end) <= 5.).then_some(Grip::Body)
             }
             Annotation::Rectangle { .. } | Annotation::Position(_) => {
                 let left = self.time.at(mark.start_ms() as f64);
                 let right = self.time.at(mark.end_ms() as f64);
                 let (low, high) = mark.price_range();
-                let top = self.price.at(high as f64);
-                let bottom = self.price.at(low as f64);
+                let top = self.price.at(high.as_f64());
+                let bottom = self.price.at(low.as_f64());
                 if !(left - 5.0..=right + 5.0).contains(&x)
                     || !(top - 5.0..=bottom + 5.0).contains(&y)
                 {
@@ -419,7 +455,7 @@ impl Axes {
                         (Grip::Stop, p.stop_loss),
                     ]
                     .into_iter()
-                    .map(|(g, price)| (g, (self.price.at(price as f64) - y).abs()))
+                    .map(|(g, price)| (g, (self.price.at(price.as_f64()) - y).abs()))
                     .min_by(|a, b| a.1.total_cmp(&b.1))
                     .filter(|(_, d)| *d <= 5.)
                 {

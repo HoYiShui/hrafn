@@ -1,0 +1,213 @@
+use super::*;
+
+fn heading(text: &'static str) -> Div {
+    div()
+        .h(px(22.))
+        .text_size(px(11.))
+        .text_color(rgb(MUTED))
+        .child(text)
+}
+
+pub(super) fn instruments(current: Instrument, compact: bool, cx: &Context<Desktop>) -> Popover {
+    let desktop = cx.weak_entity();
+    let trigger = button("chart-instrument", false)
+        .role(Role::Button)
+        .aria_label("切换交易对")
+        .tooltip(Tooltip::text("切换交易对"))
+        .tab_index(0)
+        .focus_ring(cx)
+        .h(px(28.))
+        .w(px(if compact { 48. } else { 62. }))
+        .px_0()
+        .gap(px(3.))
+        .text_color(rgb(INK))
+        .font_weight(FontWeight::BOLD)
+        .child(current.label())
+        .child("⌄");
+    Popover::with_opener(
+        "chart-markets",
+        move |toggle| trigger.on_click(move |_, window, cx| toggle(window, cx)),
+        move |close, _, _| {
+            let mut content = div()
+                .w(px(168.))
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(heading("永续合约"));
+            for instrument in Instrument::ALL {
+                let desktop = desktop.clone();
+                let close = close.clone();
+                let active = instrument == current;
+                let name = match instrument {
+                    Instrument::Btc => "Bitcoin",
+                    Instrument::Eth => "Ethereum",
+                    Instrument::Sol => "Solana",
+                };
+                content = content.child(
+                    button(instrument.label(), active)
+                        .w_full()
+                        .h(px(34.))
+                        .justify_start()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .w(px(34.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(instrument.label()),
+                        )
+                        .child(div().text_size(px(12.)).child(name))
+                        .when(active, |b| b.child(div().flex_1()).child("✓"))
+                        .on_click(move |_, window, cx| {
+                            close(window, cx);
+                            let _ =
+                                desktop.update(cx, |app, cx| app.switch_instrument(instrument, cx));
+                        }),
+                );
+            }
+            content
+        },
+    )
+}
+
+pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &App) -> Popover {
+    let chart = entity.clone();
+    let opening = entity.clone();
+    let trigger = button("indicator-trigger", c.indicators.active())
+        .role(Role::Button)
+        .aria_label("技术指标")
+        .tab_index(0)
+        .focus_ring(cx)
+        .h(px(28.))
+        .rounded(px(5.))
+        .px(px(if compact { 5. } else { 9. }))
+        .child("指标")
+        .tooltip(Tooltip::text("技术指标 · 按已收盘 K 线计算"));
+    Popover::with_opener(
+        ("chart-indicators", entity.entity_id()),
+        move |toggle| {
+            trigger.on_click(move |_, window, cx| {
+                opening.update(cx, |chart, cx| {
+                    chart.cancel();
+                    cx.notify();
+                });
+                toggle(window, cx);
+            })
+        },
+        move |_, _, cx| {
+            let option = |id: &'static str, title: &'static str, on, set: fn(&mut Chart, bool)| {
+                let target = chart.clone();
+                button(id, on)
+                    .flex_1()
+                    .h(px(32.))
+                    .justify_start()
+                    .gap(px(6.))
+                    .child(div().w(px(14.)).child(if on { "✓" } else { "" }))
+                    .child(title)
+                    .on_click(move |_, _, cx| {
+                        target.update(cx, |c, cx| {
+                            set(c, !on);
+                            cx.notify();
+                        });
+                    })
+            };
+            let preset =
+                |id: &'static str, value: String, hint: &'static str, next: fn(&mut Chart)| {
+                    let target = chart.clone();
+                    button(id, false)
+                        .h(px(28.))
+                        .px(px(5.))
+                        .text_size(px(11.))
+                        .bg(rgb(0xf3f5f9))
+                        .tooltip(Tooltip::text(hint))
+                        .child(format!("{value}  ›"))
+                        .on_click(move |_, _, cx| {
+                            target.update(cx, |c, cx| {
+                                next(c);
+                                cx.notify();
+                            });
+                        })
+                };
+            let c = chart.read(cx);
+            let i = c.indicators;
+            let [fast, slow, signal] = i.macd_lengths();
+            let length = |id: &'static str| {
+                preset(
+                    id,
+                    i.length().to_string(),
+                    "均线与布林中轨共用周期 · 20 / 10 / 50",
+                    |c| c.indicators.average_period.next(),
+                )
+            };
+            div()
+                .w(px(252.))
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(heading("主图 · 已收盘 K 线"))
+                .child(
+                    option("study-ema", "EMA  指数均线", c.show_ema, |c, v| {
+                        c.show_ema = v
+                    })
+                    .child(div().flex_1())
+                    .child(div().text_size(px(11.)).child("9 / 26 / 52 / 104")),
+                )
+                .child(
+                    row()
+                        .gap(px(4.))
+                        .child(option("study-sma", "SMA  简单均线", i.sma, |c, v| {
+                            c.indicators.sma = v
+                        }))
+                        .child(length("sma-length")),
+                )
+                .child(
+                    row()
+                        .gap(px(4.))
+                        .child(option("study-boll", "BOLL  布林带", i.boll, |c, v| {
+                            c.indicators.boll = v
+                        }))
+                        .child(length("boll-length"))
+                        .child(preset(
+                            "boll-range",
+                            format!("{}σ", i.deviations()),
+                            "标准差倍数 · 2 / 1.5 / 2.5",
+                            |c| c.indicators.band_width.next(),
+                        )),
+                )
+                .child(option(
+                    "study-vol",
+                    "VOL  成交量",
+                    c.show_volume,
+                    |c, v| c.show_volume = v,
+                ))
+                .child(div().h(px(1.)).bg(rgb(LINE)).my(px(5.)))
+                .child(heading("副图 · 共用时间轴"))
+                .child(
+                    row()
+                        .gap(px(4.))
+                        .child(option("study-rsi", "RSI  相对强弱", i.rsi, |c, v| {
+                            c.indicators.rsi = v
+                        }))
+                        .child(preset(
+                            "rsi-length",
+                            i.rsi_length().to_string(),
+                            "RSI 周期 · 14 / 7 / 21",
+                            |c| c.indicators.rsi_period.next(),
+                        )),
+                )
+                .child(
+                    row()
+                        .gap(px(4.))
+                        .child(option("study-macd", "MACD", i.macd, |c, v| {
+                            c.indicators.macd = v
+                        }))
+                        .child(preset(
+                            "macd-length",
+                            format!("{fast} / {slow} / {signal}"),
+                            "快线 / 慢线 / 信号线 · 点击切换预设",
+                            |c| c.indicators.macd_periods.next(),
+                        )),
+                )
+                .child(heading("点击数字切换预设，SMA 和布林带共用周期"))
+        },
+    )
+}

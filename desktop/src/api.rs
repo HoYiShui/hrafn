@@ -1,5 +1,6 @@
 use std::{env, time::Duration};
 
+use crate::annotation::Instrument;
 use ely_finance::Candle;
 use jiff::Timestamp;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -11,7 +12,7 @@ mod dialogue;
 mod progress;
 pub(crate) mod watch;
 pub use candles::{CandleHistory, Interval};
-pub(crate) use candles::{CandlePage, LiveCandle, LiveCandleStatus};
+pub(crate) use candles::{CandlePage, ChartKey, LiveCandle, LiveCandleStatus};
 pub(crate) use dialogue::{ChartContext, ChartDrawing};
 pub use dialogue::{
     DialogueMessage, Discussion, HistoryError, MessageResult, MessageState, Receipt, SendOutcome,
@@ -83,20 +84,17 @@ impl Client {
         )))
     }
 
-    pub fn candles(&self, as_of_ms: Option<i64>) -> Result<(Vec<Candle>, i64), String> {
-        self.candle_page(Interval::H1, as_of_ms, CANDLE_COUNT)
-    }
-
     fn candle_page(
         &self,
-        interval: Interval,
+        key: ChartKey,
         as_of_ms: Option<i64>,
         limit: usize,
     ) -> Result<(Vec<Candle>, i64), String> {
         debug_assert!((1..=CANDLE_COUNT).contains(&limit));
         let mut path = format!(
-            "/v1/market/candles?instrument=BTC&interval={}&limit={limit}",
-            interval.label()
+            "/v1/market/candles?instrument={}&interval={}&limit={limit}",
+            key.instrument.label(),
+            key.interval.label()
         );
         if let Some(cutoff) = as_of_ms {
             if !is_timestamp_ms(cutoff) {
@@ -105,7 +103,7 @@ impl Client {
             path.push_str(&format!("&as_of_ms={cutoff}"));
         }
         let result: CandlesResult = read_json(self.get(&path)?, StatusCode::OK)?;
-        result.into_closed_candles(interval, as_of_ms, limit)
+        result.into_closed_candles(key, as_of_ms, limit)
     }
 
     fn get(&self, path: &str) -> Result<Response<ureq::Body>, String> {
@@ -237,17 +235,17 @@ struct MarketCandle {
 impl CandlesResult {
     fn into_closed_candles(
         self,
-        interval: Interval,
+        key: ChartKey,
         cutoff: Option<i64>,
         limit: usize,
     ) -> Result<(Vec<Candle>, i64), String> {
         if self.kind != "candles"
             || self.venue != "hyperliquid"
             || self.network != "MAINNET"
-            || self.instrument != "BTC"
+            || self.instrument != key.instrument.label()
             || self.instrument_type != "perpetual"
             || self.basis != "perpetual_trade_ohlcv"
-            || self.interval != interval.label()
+            || self.interval != key.interval.label()
             || self.requested_count != limit
             || !is_timestamp_ms(self.as_of_ms)
             || !is_timestamp_ms(self.observed_at_ms)
@@ -262,17 +260,22 @@ impl CandlesResult {
             CandleStatus::Missing => return Ok((Vec::new(), self.as_of_ms)),
             CandleStatus::Unavailable { reason } => {
                 return Err(match reason {
-                    CandleUnavailableReason::Disabled => "BTC market data is disabled",
-                    CandleUnavailableReason::FutureCutoff => "Candle cutoff is in the future",
-                    CandleUnavailableReason::RequestFailed => "BTC market data request failed",
-                    CandleUnavailableReason::InvalidResponse => {
-                        "BTC market data response is invalid"
+                    CandleUnavailableReason::Disabled => {
+                        format!("{} market data is disabled", key.instrument.label())
                     }
-                }
-                .into());
+                    CandleUnavailableReason::FutureCutoff => {
+                        "Candle cutoff is in the future".into()
+                    }
+                    CandleUnavailableReason::RequestFailed => {
+                        format!("{} market data request failed", key.instrument.label())
+                    }
+                    CandleUnavailableReason::InvalidResponse => {
+                        format!("{} market data response is invalid", key.instrument.label())
+                    }
+                });
             }
         };
-        let duration = interval.ms();
+        let duration = key.interval.ms();
         let end = self.as_of_ms - self.as_of_ms % duration;
         let start = (end - duration * limit as i64).max(0);
         if window.forming_excluded != (self.as_of_ms != end)
@@ -375,7 +378,7 @@ mod tests {
         let parse_for_tests = |value| {
             serde_json::from_value::<CandlesResult>(value)
                 .unwrap()
-                .into_closed_candles(Interval::H1, Some(7_200_123), CANDLE_COUNT)
+                .into_closed_candles(ChartKey::default(), Some(7_200_123), CANDLE_COUNT)
         };
         let (bars, cutoff) = parse_for_tests(value.clone()).unwrap();
         assert_eq!(cutoff, 7_200_123);

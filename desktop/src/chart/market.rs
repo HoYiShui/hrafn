@@ -1,6 +1,58 @@
 use super::*;
+use crate::{
+    annotation::Instrument,
+    api::{ChartKey, Interval},
+};
 
 impl Chart {
+    pub(crate) fn market_key(&self) -> Option<ChartKey> {
+        Some(ChartKey::new(
+            self.instrument,
+            Interval::from_ms(self.interval_ms)?,
+        ))
+    }
+
+    pub(crate) fn new_market_chart(key: ChartKey, bars: Vec<Candle>, as_of_ms: i64) -> Self {
+        let mut chart = Self::new(bars, as_of_ms);
+        chart.instrument = key.instrument;
+        chart.interval_ms = key.interval.ms();
+        chart
+    }
+
+    pub(crate) fn market_example(key: ChartKey) -> Self {
+        let example = Self::example();
+        if key == ChartKey::default() {
+            return example;
+        }
+        let scale = match key.instrument {
+            Instrument::Btc => 1.0,
+            Instrument::Eth => 0.035,
+            Instrument::Sol => 0.0018,
+        };
+        let duration = key.interval.ms();
+        let cutoff = example.as_of_ms.div_euclid(duration) * duration;
+        let count = example.bars.len() as i64;
+        let bars = example
+            .bars
+            .into_iter()
+            .enumerate()
+            .map(|(i, bar)| {
+                let time = Timestamp::from_millisecond(cutoff - (count - i as i64) * duration)
+                    .expect("example chart timestamp");
+                Candle::new(
+                    time,
+                    (
+                        bar.open * scale,
+                        bar.high * scale,
+                        bar.low * scale,
+                        bar.close * scale,
+                    ),
+                    bar.volume,
+                )
+            })
+            .collect();
+        Self::new_market_chart(key, bars, cutoff)
+    }
     pub(crate) fn forming_candle(&self) -> Option<Candle> {
         self.forming
     }
@@ -109,6 +161,34 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_charts_cover_each_market_and_interval_with_closed_aligned_bars() {
+        for instrument in super::Instrument::ALL {
+            for interval in [
+                super::Interval::M15,
+                super::Interval::H1,
+                super::Interval::H4,
+                super::Interval::D1,
+            ] {
+                let key = super::ChartKey::new(instrument, interval);
+                let example = Chart::market_example(key);
+                assert_eq!(example.market_key(), Some(key));
+                assert_eq!(example.last_closed_ms(), example.as_of_ms);
+                assert!(example.bars.windows(2).all(|pair| {
+                    let open = pair[0].time.as_millisecond();
+                    open % interval.ms() == 0
+                        && pair[1].time.as_millisecond() - open == interval.ms()
+                }));
+                let close = example.bars.last().unwrap().close;
+                match instrument {
+                    super::Instrument::Btc => assert!((90_000. ..100_000.).contains(&close)),
+                    super::Instrument::Eth => assert!((3_000. ..4_000.).contains(&close)),
+                    super::Instrument::Sol => assert!((150. ..200.).contains(&close)),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn provisional_replacement_preserves_draft_cutoff_and_avoids_duplicate_slots() {
         let mut chart = Chart::new(vec![bar_for_tests(HOUR, 105.)], 2 * HOUR);
         let provisional = bar_for_tests(2 * HOUR, 110.);
@@ -156,7 +236,7 @@ mod tests {
 
         let mark = Annotation::Horizontal {
             start_ms: first,
-            price: 100,
+            price: crate::annotation::Price::from_dollars(100),
         };
         chart.locate(mark);
         assert!(!chart.update_forming_candle(Some(live), true));

@@ -394,7 +394,7 @@ mod tests {
             chart.update(cx, |chart, cx| {
                 let mark = Annotation::Horizontal {
                     start_ms: chart.bars.last().unwrap().time.as_millisecond(),
-                    price: 96_000,
+                    price: crate::annotation::Price::from_dollars(96_000),
                 };
                 chart.drawings.add(mark);
                 cx.notify();

@@ -1,4 +1,4 @@
-use super::{CANDLE_COUNT, Client, MarketCandle, is_timestamp_ms, read_json};
+use super::{CANDLE_COUNT, Client, Instrument, MarketCandle, is_timestamp_ms, read_json};
 use ely_finance::Candle;
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -9,7 +9,7 @@ const EMA_WARMUP_BAR_COUNT: usize = 160;
 const EMA_PERIOD: usize = 104;
 const HISTORY_BAR_COUNT: usize = VISIBLE_BAR_COUNT + EMA_WARMUP_BAR_COUNT;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Interval {
     M15,
     #[default]
@@ -50,6 +50,21 @@ impl Interval {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct ChartKey {
+    pub instrument: Instrument,
+    pub interval: Interval,
+}
+
+impl ChartKey {
+    pub const fn new(instrument: Instrument, interval: Interval) -> Self {
+        Self {
+            instrument,
+            interval,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct CandleHistory {
     pub bars: Vec<Candle>,
@@ -58,57 +73,56 @@ pub struct CandleHistory {
 }
 
 impl Client {
-    pub fn candle_history(
+    pub(super) fn candle_history(
         &self,
-        interval: Interval,
+        key: ChartKey,
         as_of_ms: Option<i64>,
     ) -> Result<CandleHistory, String> {
-        self.candle_history_with_cursor(interval, as_of_ms)
+        self.candle_history_with_cursor(key, as_of_ms)
             .map(|(history, _)| history)
     }
 
     pub(super) fn candle_history_near(
         &self,
-        interval: Interval,
+        key: ChartKey,
         as_of_ms: i64,
         focus_ms: i64,
     ) -> Result<CandleHistory, String> {
-        let duration = interval.ms();
+        let duration = key.interval.ms();
         let right_bars = VISIBLE_BAR_COUNT as i64 / 2 + 1;
         let focus_end = (focus_ms.div_euclid(duration) + right_bars).saturating_mul(duration);
         if focus_end >= as_of_ms {
-            return self.candle_history(interval, Some(as_of_ms));
+            return self.candle_history(key, Some(as_of_ms));
         }
         // A short archive can contain the selected candle but have no data on
         // the page to its right. Continue to the pages that cover the focus.
-        let (latest, read_cutoff) = self.candle_page(interval, Some(focus_end), CANDLE_COUNT)?;
-        self.extend_candle_history(interval, latest, read_cutoff)
+        let (latest, read_cutoff) = self.candle_page(key, Some(focus_end), CANDLE_COUNT)?;
+        self.extend_candle_history(key, latest, read_cutoff)
             .map(|(history, _)| history)
     }
 
     pub(crate) fn candle_history_with_cursor(
         &self,
-        interval: Interval,
+        key: ChartKey,
         as_of_ms: Option<i64>,
     ) -> Result<(CandleHistory, i64), String> {
-        let (latest, as_of_ms) = if interval == Interval::H1 {
-            self.candles(as_of_ms)?
-        } else {
-            self.candle_page(interval, as_of_ms, CANDLE_COUNT)?
-        };
+        let (latest, as_of_ms) = self.candle_page(key, as_of_ms, CANDLE_COUNT)?;
         if latest.is_empty() {
-            return Err("No closed BTC candles at this cutoff".into());
+            return Err(format!(
+                "No closed {} candles at this cutoff",
+                key.instrument.label()
+            ));
         }
-        self.extend_candle_history(interval, latest, as_of_ms)
+        self.extend_candle_history(key, latest, as_of_ms)
     }
 
     fn extend_candle_history(
         &self,
-        interval: Interval,
+        key: ChartKey,
         latest: Vec<Candle>,
         as_of_ms: i64,
     ) -> Result<(CandleHistory, i64), String> {
-        let duration = interval.ms();
+        let duration = key.interval.ms();
         // Page by the requested window boundary even when the service reports gaps.
         let close_boundary = as_of_ms - as_of_ms % duration;
         let mut page_end = (close_boundary - duration * CANDLE_COUNT as i64).max(0);
@@ -118,7 +132,7 @@ impl Client {
         let mut failure = None;
         while page_end > history_from_ms {
             let limit = (((page_end - history_from_ms) / duration) as usize).min(CANDLE_COUNT);
-            match self.candle_page(interval, Some(page_end), limit) {
+            match self.candle_page(key, Some(page_end), limit) {
                 Ok((older, _)) => {
                     pages.push(older);
                     page_end -= duration * limit as i64;
@@ -131,7 +145,12 @@ impl Client {
         }
         let bars: Vec<_> = pages.into_iter().rev().flatten().collect();
         if bars.is_empty() {
-            return Err(failure.unwrap_or_else(|| "No closed BTC candles at this cutoff".into()));
+            return Err(failure.unwrap_or_else(|| {
+                format!(
+                    "No closed {} candles at this cutoff",
+                    key.instrument.label()
+                )
+            }));
         }
         let visible_start = bars.partition_point(|bar| bar.time.as_millisecond() < visible_from_ms);
         // The EMA calculation restarts at gaps, so only count bars leading into the visible window.
@@ -162,23 +181,24 @@ impl Client {
 
     pub(crate) fn get_candle_page(
         &self,
-        interval: Interval,
+        key: ChartKey,
         page: CandlePage,
     ) -> Result<Vec<Candle>, String> {
-        self.candle_page(interval, Some(page.end_ms), page.limit(interval))
+        self.candle_page(key, Some(page.end_ms), page.limit(key.interval))
             .map(|(bars, _)| bars)
     }
 
-    pub(crate) fn get_live_candle(&self, interval: Interval) -> Result<Option<LiveCandle>, String> {
+    pub(crate) fn get_live_candle(&self, key: ChartKey) -> Result<Option<LiveCandle>, String> {
         let response = self.get(&format!(
-            "/v1/market/live?instrument=BTC&interval={}",
-            interval.label()
+            "/v1/market/live?instrument={}&interval={}",
+            key.instrument.label(),
+            key.interval.label()
         ))?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
         let result: LiveCandleResult = read_json(response, StatusCode::OK)?;
-        result.into_live_candle(interval).map(Some)
+        result.into_live_candle(key).map(Some)
     }
 }
 
@@ -231,17 +251,17 @@ struct LiveCandleResult {
 }
 
 impl LiveCandleResult {
-    fn into_live_candle(self, interval: Interval) -> Result<LiveCandle, String> {
+    fn into_live_candle(self, key: ChartKey) -> Result<LiveCandle, String> {
         let invalid = || "Invalid Hrafn live candle response".to_owned();
         if self.kind != "live_candle"
-            || self.instrument != "BTC"
-            || self.interval != interval.label()
+            || self.instrument != key.instrument.label()
+            || self.interval != key.interval.label()
             || !is_timestamp_ms(self.observed_at_ms)
             || Timestamp::from_millisecond(self.observed_at_ms).is_err()
         {
             return Err(invalid());
         }
-        let duration = interval.ms();
+        let duration = key.interval.ms();
         let bucket = self.observed_at_ms.div_euclid(duration) * duration;
         let candle = self
             .candle
@@ -287,7 +307,7 @@ mod tests {
     fn decode_live_for_tests(value: Value) -> Result<LiveCandle, String> {
         serde_json::from_value::<LiveCandleResult>(value)
             .map_err(|error| error.to_string())?
-            .into_live_candle(Interval::H1)
+            .into_live_candle(ChartKey::default())
     }
 
     #[test]

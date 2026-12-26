@@ -1,10 +1,12 @@
 use super::{Session, workspace::WorkspaceLayout};
 use crate::{
-    annotation::{Annotation, Drawings},
-    api::{Discussion, Interval},
+    annotation::{Annotation, Drawings, Instrument},
+    api::{ChartKey, Discussion, Interval},
     chart::{Chart, ChartPreferences},
 };
-use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned, ser::SerializeMap,
+};
 use std::collections::{BTreeMap, HashSet};
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -13,9 +15,14 @@ pub(super) struct ChartWorkspace {
     #[serde(deserialize_with = "deserialize_or_default")]
     pub active_interval_ms: Option<i64>,
     #[serde(deserialize_with = "deserialize_or_default")]
+    pub active_instrument: Instrument,
+    #[serde(deserialize_with = "deserialize_or_default")]
     pub layout: WorkspaceLayout,
-    #[serde(deserialize_with = "deserialize_charts")]
-    pub charts: BTreeMap<i64, SavedChart>,
+    #[serde(
+        deserialize_with = "deserialize_charts",
+        serialize_with = "serialize_charts"
+    )]
+    pub charts: BTreeMap<ChartKey, SavedChart>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -25,6 +32,10 @@ pub(super) struct SavedChart {
     preferences: ChartPreferences,
     #[serde(deserialize_with = "deserialize_or_default")]
     drawings: SavedDrawings,
+    #[serde(deserialize_with = "deserialize_or_default")]
+    pub layout: Option<WorkspaceLayout>,
+    #[serde(deserialize_with = "deserialize_or_default")]
+    pub agent_hidden: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -47,14 +58,44 @@ where
     Ok(serde_json::from_value(data).unwrap_or_default())
 }
 
+impl ChartWorkspace {
+    pub(super) fn active_key(&self) -> Option<ChartKey> {
+        let interval = Interval::from_ms(self.active_interval_ms?)?;
+        Some(ChartKey::new(self.active_instrument, interval))
+    }
+}
+
+fn serialize_charts<S: Serializer>(
+    charts: &BTreeMap<ChartKey, SavedChart>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut entries = serializer.serialize_map(Some(charts.len()))?;
+    for (key, chart) in charts {
+        let interval_ms = key.interval.ms();
+        // Existing BTC workspaces use the interval alone as their JSON key.
+        let name = if key.instrument == Instrument::Btc {
+            interval_ms.to_string()
+        } else {
+            format!("{}:{interval_ms}", key.instrument.label())
+        };
+        entries.serialize_entry(&name, chart)?;
+    }
+    entries.end()
+}
+
 fn deserialize_charts<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<BTreeMap<i64, SavedChart>, D::Error> {
+) -> Result<BTreeMap<ChartKey, SavedChart>, D::Error> {
     let charts: BTreeMap<String, serde_json::Value> = deserialize_or_default(deserializer)?;
     Ok(charts
         .into_iter()
-        .filter_map(|(interval, chart)| {
-            Some((interval.parse().ok()?, serde_json::from_value(chart).ok()?))
+        .filter_map(|(name, chart)| {
+            let (instrument, interval) = match name.split_once(':') {
+                Some((instrument, interval)) => (Instrument::parse(instrument)?, interval),
+                None => (Instrument::Btc, name.as_str()),
+            };
+            let key = ChartKey::new(instrument, Interval::from_ms(interval.parse().ok()?)?);
+            Some((key, serde_json::from_value(chart).ok()?))
         })
         .collect())
 }
@@ -122,22 +163,31 @@ impl SavedDrawings {
 }
 
 impl Session {
-    pub(super) fn saved_chart_interval(&self) -> Option<Interval> {
+    pub(super) fn saved_chart_key(&self) -> Option<ChartKey> {
         let state = self.continuity.online()?;
-        Interval::from_ms(state.data.chart_workspace.active_interval_ms?)
+        state.data.chart_workspace.active_key()
     }
 
-    pub(super) fn restore_live_chart(&self, chart: &mut Chart) {
+    pub(super) fn restore_live_chart(&mut self, chart: &mut Chart) {
         let Some(state) = self.continuity.online() else {
             return;
         };
-        let discussion = state.data.draft.discussion.as_ref().filter(|d| {
-            d.supported_interval()
-                .is_some_and(|interval| interval.ms() == chart.interval_ms)
-                && !d.annotations.is_empty()
-        });
-        if let Some(saved) = state.data.chart_workspace.charts.get(&chart.interval_ms) {
+        let Some(key) = chart.market_key() else {
+            return;
+        };
+        let discussion = state
+            .data
+            .draft
+            .discussion
+            .as_ref()
+            .filter(|d| d.supported_key() == Some(key) && !d.annotations.is_empty());
+        if let Some(saved) = state.data.chart_workspace.charts.get(&key) {
             saved.restore(chart, discussion);
+            if saved.agent_hidden {
+                self.agent_layer.hidden.insert(key);
+            } else {
+                self.agent_layer.hidden.remove(&key);
+            }
         } else {
             SavedDrawings::default().restore(&mut chart.drawings, discussion);
         }
@@ -151,7 +201,7 @@ mod tests {
     fn mark(price: i64) -> Annotation {
         Annotation::Horizontal {
             start_ms: 1_735_600_000_000,
-            price,
+            price: crate::annotation::Price::from_dollars(price),
         }
     }
 
@@ -186,6 +236,39 @@ mod tests {
         saved.restore(&mut reopened, None);
         assert_eq!(reopened.drawings.marks, marks);
         assert!(reopened.drawings.attached.is_empty());
+    }
+
+    #[test]
+    fn round_trips_decimal_drawings_layers_and_layouts_for_each_chart_key() {
+        let workspace: ChartWorkspace = serde_json::from_value(serde_json::json!({
+            "active_instrument": "SOL",
+            "active_interval_ms": 3_600_000,
+            "charts": {
+                "3600000": {"drawings": {"marks": [{"kind": "horizontal_line", "start_ms": 1_735_600_000_000_i64, "price": "51000"}]}},
+                "ETH:3600000": {"layout": {"chat_hidden": true}, "drawings": {"marks": [{"kind": "horizontal_line", "start_ms": 1_735_600_000_000_i64, "price": "224.25"}]}},
+                "SOL:3600000": {"agent_hidden": true, "layout": {"chat_hidden": false}, "drawings": {"marks": [{"kind": "horizontal_line", "start_ms": 1_735_600_000_000_i64, "price": "9.1234"}], "attached": [0], "locked": [0]}}
+            },
+        })).unwrap();
+        let saved = serde_json::to_value(&workspace).unwrap();
+        assert!(saved["charts"].get("3600000").is_some());
+        let reopened: ChartWorkspace = serde_json::from_value(saved).unwrap();
+        assert_eq!(reopened, workspace);
+        let key = ChartKey::new(Instrument::Sol, Interval::H1);
+        assert_eq!(reopened.active_key(), Some(key));
+        let sol = &reopened.charts[&key];
+        let eth = &reopened.charts[&ChartKey::new(Instrument::Eth, Interval::H1)];
+        assert_ne!(eth.layout, sol.layout);
+        assert!(sol.agent_hidden && !eth.agent_hidden);
+        assert_eq!(eth.drawings.marks[0].price_range().0.to_string(), "224.25");
+        let mark = sol.drawings.marks[0];
+        let cutoff = 1_735_689_600_123;
+        let discussion = Discussion::new(key, cutoff, vec![mark]);
+        let mut chart = Chart::market_example(key);
+        sol.restore(&mut chart, Some(&discussion));
+        assert_eq!(chart.drawings.snapshot(), [mark]);
+        assert_eq!(mark.price_range().0.to_string(), "9.1234");
+        assert_eq!(chart.drawings.draft_as_of_ms, Some(cutoff));
+        assert!(chart.drawings.is_locked(0));
     }
 
     #[test]

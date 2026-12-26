@@ -225,7 +225,7 @@ fn chart_settings(chart: &Entity<Chart>, cx: &App) -> Popover {
                         .variant(ButtonVariant::Ghost)
                         .on_click(move |_, _, cx| {
                             chart.update(cx, |c, cx| {
-                                c.apply_settings(Default::default());
+                                c.reset_display_settings();
                                 cx.notify();
                             });
                         }),
@@ -430,8 +430,14 @@ impl Desktop {
                         }),
                 );
             }
-        } else if m.attachment_unavailable {
-            message = message.child(div().text_color(rgb(MUTED)).child("原标注数据不完整"));
+        }
+        if m.attachment_unavailable {
+            let notice = if m.discussion.is_some() {
+                "部分标注无法在此图显示"
+            } else {
+                "原标注无法在此图显示"
+            };
+            message = message.child(div().text_color(rgb(MUTED)).child(notice));
         }
         div()
             .w_full()
@@ -519,7 +525,8 @@ impl Desktop {
                             .text_size(px(11.))
                             .text_color(rgb(MUTED))
                             .child(format!(
-                                "{} · {}",
+                                "{} {} · {}",
+                                discussion.instrument,
                                 discussion.interval,
                                 discussion.annotations.len()
                             )),

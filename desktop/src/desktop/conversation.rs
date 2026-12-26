@@ -1,6 +1,6 @@
 use super::{agent_drawings::SourcedDrawing, progress::MessageProgress};
 use crate::api::{
-    ChartDrawing, DialogueMessage, Discussion, Interval, MessageResult, MessageState,
+    ChartDrawing, ChartKey, DialogueMessage, Discussion, MessageResult, MessageState,
     ProgressStage, Receipt, ResultProtocol, ResultRead,
 };
 use gpui::{FollowMode, ListAlignment, ListState, px};
@@ -62,15 +62,27 @@ impl Message {
     }
 
     pub fn from_history(message: DialogueMessage, observation: u64) -> Self {
-        let has_discussion = message.discussion.is_some();
-        let discussion = message
-            .discussion
-            .and_then(|value| serde_json::from_value::<Discussion>(value).ok())
-            .filter(|d| {
-                d.is_supported()
-                    && (1..=8).contains(&d.annotations.len())
-                    && d.annotations.iter().all(|m| m.is_valid())
-            });
+        let mut attachment_unavailable = message.discussion.is_some();
+        let discussion = message.discussion.and_then(|mut value| {
+            let items = value.get_mut("annotations")?.as_array_mut()?;
+            let count = items.len();
+            if !(1..=8).contains(&count) {
+                return None;
+            }
+            let annotations = std::mem::take(items);
+            let mut discussion = serde_json::from_value::<Discussion>(value).ok()?;
+            let key = discussion.supported_key()?;
+            // Historical HTTP attachments can contain integers beyond the native price range.
+            discussion.annotations = annotations
+                .into_iter()
+                .filter_map(|item| {
+                    serde_json::from_value::<crate::annotation::Annotation>(item).ok()
+                })
+                .filter(|mark| mark.is_valid_for(key.instrument))
+                .collect();
+            attachment_unavailable = discussion.annotations.len() != count;
+            (!discussion.annotations.is_empty()).then_some(discussion)
+        });
         Self {
             identity: Some(MessageIdentity {
                 event_ref: message.event_ref,
@@ -78,7 +90,7 @@ impl Message {
                 request_id: message.request_id,
             }),
             text: message.text,
-            attachment_unavailable: has_discussion && discussion.is_none(),
+            attachment_unavailable,
             discussion,
             state: message.result.state,
             progress: MessageProgress::default(),
@@ -177,7 +189,7 @@ pub(super) struct Conversation {
     pub scroll: ListState,
     pub newest_history_seq: Option<i64>,
     pub next_before: Option<i64>,
-    drawings: HashMap<(Interval, Uuid), DrawingRevision>,
+    drawings: HashMap<(ChartKey, Uuid), DrawingRevision>,
     observation: u64,
 }
 
@@ -321,14 +333,14 @@ impl Conversation {
         drawings: Vec<ChartDrawing>,
     ) -> bool {
         let mut changed = false;
-        for (&(interval, id), entry) in &mut self.drawings {
+        for (&(key, id), entry) in &mut self.drawings {
             if entry
                 .drawing
                 .as_ref()
                 .is_some_and(|draw| draw.event == event)
                 && !drawings
                     .iter()
-                    .any(|snapshot| snapshot.interval == interval && snapshot.drawing_ref == id)
+                    .any(|snapshot| snapshot.chart_key() == key && snapshot.drawing_ref == id)
             {
                 entry.drawing = None;
                 changed = true;
@@ -341,7 +353,7 @@ impl Conversation {
             self.scroll.remeasure_items(row..row + 1);
         }
         for snapshot in drawings {
-            let key = (snapshot.interval, snapshot.drawing_ref);
+            let key = (snapshot.chart_key(), snapshot.drawing_ref);
             if let Some(old) = self.drawings.get(&key) {
                 // Keep the revision watermark even if its source is withdrawn or unreadable.
                 // A late history page must never resurrect the preceding version.
@@ -448,6 +460,7 @@ impl Conversation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{annotation::Instrument, api::Interval};
     use serde_json::json;
 
     fn message_for_tests(seq: i64, state: serde_json::Value, observation: u64) -> Message {
@@ -459,6 +472,27 @@ mod tests {
         }))
         .unwrap();
         Message::from_history(wire, observation)
+    }
+
+    #[test]
+    fn oversized_legacy_prices_do_not_hide_other_marks_or_confirm_a_partial_receipt() {
+        let start = 1_798_185_600_000_i64;
+        let wire = serde_json::from_value(json!({
+            "session_ref": Uuid::nil(), "event_ref": Uuid::new_v4(), "seq": 1,
+            "request_id": "partial", "received_at_ms": start + 5_000,
+            "text": "历史标注", "result": {"state":"received"},
+            "discussion": {"venue":"hyperliquid", "network":"MAINNET", "instrument_type":"perpetual",
+                "instrument":"SOL", "interval":"1h", "as_of_ms":start + 4_000,
+                "annotations":[
+                    {"kind":"horizontal_line", "start_ms":start, "price":"9".repeat(1000)},
+                    {"kind":"horizontal_line", "start_ms":start, "price":"9.1234"}
+                ]}
+        })).unwrap();
+        let message = Message::from_history(wire, 1);
+        assert!(message.attachment_unavailable);
+        let marks = message.discussion.unwrap().annotations;
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].price_range().0.to_string(), "9.1234");
     }
 
     #[test]
@@ -804,7 +838,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_latest_drawing_revision_by_session_and_interval_across_history_pages() {
+    fn keeps_latest_drawing_revision_by_session_instrument_and_interval_across_history_pages() {
         let mut session = Conversation::default();
         let mut other = Conversation::default();
         session.merge(message_for_tests(
@@ -837,6 +871,11 @@ mod tests {
         assert_eq!(session.source_row(latest), Some(1));
         assert_eq!(other.chart_drawings().next().unwrap().snapshot.revision, 1);
 
+        let mut sol = drawing_reply_for_tests("1h", 1, false);
+        sol["chart_drawings"][0]["instrument"] = json!("SOL");
+        sol["chart_drawings"][0]["annotation"]["price"] = json!("9.1234");
+        session.merge(message_for_tests(7, sol, 3));
+        assert_eq!(session.chart_drawings().count(), 3);
         session.merge(message_for_tests(6, json!({"state":"pending"}), 3));
         assert!(!session.update_result(
             "request-6",
@@ -857,10 +896,24 @@ mod tests {
             drawing_reply_for_tests("1h", 2, false),
             6,
         ));
-        assert_eq!(session.chart_drawings().count(), 1);
+        let remaining: HashMap<_, _> = session
+            .chart_drawings()
+            .map(|draw| {
+                (
+                    draw.snapshot.chart_key(),
+                    draw.snapshot.annotation.price_range().0.to_string(),
+                )
+            })
+            .collect();
         assert_eq!(
-            session.chart_drawings().next().unwrap().snapshot.interval,
-            Interval::H4
+            remaining,
+            HashMap::from([
+                (ChartKey::new(Instrument::Btc, Interval::H4), "90000".into()),
+                (
+                    ChartKey::new(Instrument::Sol, Interval::H1),
+                    "9.1234".into()
+                ),
+            ])
         );
         session.clear();
         assert_eq!(session.chart_drawings().count(), 0);

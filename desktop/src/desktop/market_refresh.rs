@@ -27,7 +27,7 @@ impl MarketReads {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ChartRead {
     index: usize,
-    interval: Interval,
+    key: ChartKey,
     generation: u64,
     access_generation: u64,
 }
@@ -288,25 +288,26 @@ fn missing_windows(page: CandlePage, interval: Interval, bars: &[Candle]) -> Vec
 }
 
 impl Session {
-    fn active_market_interval(&self, cx: &App) -> Option<Interval> {
+    fn active_market_key(&self, cx: &App) -> Option<ChartKey> {
         if !self.ready || self.market_loading || self.history_chart.is_some() {
             return None;
         }
         let entity = self.visible_chart()?;
-        let interval = Interval::from_ms(entity.read(cx).interval_ms)?;
-        let cached = self.market.charts.get(&interval)?;
-        (entity.entity_id() == cached.entity.entity_id()).then_some(interval)
+        let key = entity.read(cx).market_key()?;
+        let cached = self.market.charts.get(&key)?;
+        (entity.entity_id() == cached.entity.entity_id()).then_some(key)
     }
 
     pub(in crate::desktop) fn market_chart_labels(
         &self,
         chart: &Chart,
     ) -> (Option<&'static str>, Option<&'static str>) {
-        if self.history_chart.is_some() || self.market_loading {
+        if self.remote.is_none() || self.history_chart.is_some() || self.market_loading {
             return (None, None);
         }
-        let Some(cached) =
-            Interval::from_ms(chart.interval_ms).and_then(|iv| self.market.charts.get(&iv))
+        let Some(cached) = chart
+            .market_key()
+            .and_then(|key| self.market.charts.get(&key))
         else {
             return (None, None);
         };
@@ -347,26 +348,26 @@ impl Desktop {
         let Some((client, _)) = session.remote.clone() else {
             return;
         };
-        let Some(interval) = session.active_market_interval(cx) else {
+        let Some(key) = session.active_market_key(cx) else {
             return;
         };
         let read = ChartRead {
             index,
-            interval,
+            key,
             generation: session.market.reads.generation,
             access_generation: session.result_poll.access_generation,
         };
-        let cached = session.market.charts.get_mut(&interval).unwrap();
+        let cached = session.market.charts.get_mut(&key).unwrap();
         let now = Instant::now();
         let old_label = cached.stream.live_label(cached.entity.read(cx));
         cached.stream.expire_live(now);
-        cached.stream.update_boundary(interval);
+        cached.stream.update_boundary(key.interval);
         Self::apply_market_forming(cached, old_label, cx);
         let chart = cached.entity.read(cx);
         let page = if session.market.reads.page.is_none() && chart.can_update_market() {
             cached
                 .stream
-                .next_page(interval, chart.should_load_older_market(), now)
+                .next_page(key.interval, chart.should_load_older_market(), now)
         } else {
             None
         };
@@ -398,17 +399,19 @@ impl Desktop {
 
     fn accepts_market_read(&self, read: ChartRead, cx: &App) -> bool {
         let session = &self.sessions[read.index];
-        self.current == read.index
-            && session.result_poll.access_generation == read.access_generation
-            && session.active_market_interval(cx) == Some(read.interval)
+        self.current == read.index && session.active_market_key(cx) == Some(read.key)
     }
 
     fn read_live_market(client: Client, read: ChartRead, cx: &mut Context<Self>) {
-        let task = cx.background_spawn(async move { client.get_live_candle(read.interval) });
+        let task = cx.background_spawn(async move { client.get_live_candle(read.key) });
         cx.spawn(async move |this, cx| {
             let response = task.await;
             let _ = this.update(cx, |app, cx| {
-                let reads = &mut app.sessions[read.index].market.reads;
+                let session = &mut app.sessions[read.index];
+                if session.result_poll.access_generation != read.access_generation {
+                    return;
+                }
+                let reads = &mut session.market.reads;
                 if reads.generation != read.generation {
                     return;
                 }
@@ -419,11 +422,11 @@ impl Desktop {
                 let cached = app.sessions[read.index]
                     .market
                     .charts
-                    .get_mut(&read.interval)
+                    .get_mut(&read.key)
                     .unwrap();
                 let old_label = cached.stream.live_label(cached.entity.read(cx));
                 cached.stream.update_observation(response, Instant::now());
-                cached.stream.update_boundary(read.interval);
+                cached.stream.update_boundary(read.key.interval);
                 Self::apply_market_forming(cached, old_label, cx);
             });
         })
@@ -437,13 +440,15 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let task =
-            cx.background_spawn(
-                async move { client.get_candle_page(read.interval, request.window()) },
-            );
+            cx.background_spawn(async move { client.get_candle_page(read.key, request.window()) });
         cx.spawn(async move |this, cx| {
             let response = task.await;
             let _ = this.update(cx, |app, cx| {
-                let reads = &mut app.sessions[read.index].market.reads;
+                let session = &mut app.sessions[read.index];
+                if session.result_poll.access_generation != read.access_generation {
+                    return;
+                }
+                let reads = &mut session.market.reads;
                 if reads.generation != read.generation || reads.page != Some(request) {
                     return;
                 }
@@ -453,7 +458,7 @@ impl Desktop {
                 }
                 let session = &mut app.sessions[read.index];
                 let draft_cutoff = session.draft_discussion(cx).map(|draft| draft.as_of_ms);
-                let cached = session.market.charts.get_mut(&read.interval).unwrap();
+                let cached = session.market.charts.get_mut(&read.key).unwrap();
                 let now = Instant::now();
                 if matches!(request, MarketPage::Older(_)) {
                     cx.notify();
@@ -465,7 +470,7 @@ impl Desktop {
                     Ok(bars) => {
                         cached
                             .stream
-                            .record_page(read.interval, request, &bars, now);
+                            .record_page(read.key.interval, request, &bars, now);
                         cached.entity.update(cx, |chart, cx| {
                             let changed = chart.merge_closed_candles(bars, draft_cutoff);
                             let forming_changed = cached.stream.apply_forming(chart);

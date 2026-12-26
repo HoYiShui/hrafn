@@ -92,14 +92,7 @@ impl Chart {
             return axes;
         }
         let width = (f32::from(self.bounds.size.width) - 80.).max(16.);
-        let top = if self.settings.ohlc {
-            48.
-        } else if self.show_ema {
-            26.
-        } else {
-            4.
-        };
-        let bottom = (f32::from(self.bounds.size.height) - 32.).max(top + 4.);
+        let (bottom, top) = self.price_panel();
         let interval_ms = self.interval_ms.max(1) as f64;
         let domain = self.view.time.unwrap_or_else(|| {
             let last = self.displayed_last_candle().time.as_millisecond() as f64;
@@ -136,6 +129,13 @@ impl Chart {
         (low <= high).then_some((low, high))
     }
 
+    pub(super) fn price_resolution(&self, (low, high): (f64, f64)) -> f64 {
+        let magnitude = low.abs().max(high.abs());
+        self.instrument
+            .price_step(magnitude)
+            .max(magnitude * f64::EPSILON)
+    }
+
     fn visible_prices(&self, (start, end): (f64, f64)) -> (f64, f64) {
         let (low, high) = self.visible_candle_prices((start, end)).unwrap_or_else(|| {
             // Keep a usable price scale when panning through a gap.
@@ -145,13 +145,25 @@ impl Chart {
                 .min_by_key(|b| b.time.as_millisecond().abs_diff(center as i64))
                 .map_or((0., 20.), |bar| (bar.low, bar.high))
         });
-        let width = (high - low).max(20.) / 0.7;
+        let width = (high - low).max(20. * self.price_resolution((low, high))) / 0.7;
         let mut range = (low - width * 0.1, high + width * 0.2);
+        if self.indicators.sma || self.indicators.boll {
+            for (bar, reading) in self.bars.iter().zip(self.indicator_series()) {
+                if !(start..=end).contains(&(bar.time.as_millisecond() as f64)) {
+                    continue;
+                }
+                if let Some(mean) = reading.sma {
+                    let [lower, upper] = reading.bands.unwrap_or([mean; 2]);
+                    range.0 = range.0.min(lower - width * 0.04);
+                    range.1 = range.1.max(upper + width * 0.04);
+                }
+            }
+        }
         for &mark in &self.drawings.marks {
             let left = mark.start_ms() as f64;
             let right = mark.end_ms() as f64;
             let (lo, hi) = match mark {
-                Annotation::Horizontal { price, .. } => (price as f64, price as f64),
+                Annotation::Horizontal { price, .. } => (price.as_f64(), price.as_f64()),
                 _ if left > end || right < start => continue,
                 Annotation::Trend {
                     start_price,
@@ -161,14 +173,14 @@ impl Chart {
                     // Only the visible portion of a long diagonal affects the price scale.
                     let at = |ms: f64| {
                         let fraction = (ms.clamp(left, right) - left) / (right - left);
-                        start_price as f64 + (end_price as f64 - start_price as f64) * fraction
+                        start_price.as_f64() + end_price.difference(start_price).as_f64() * fraction
                     };
                     let (a, b) = (at(start), at(end));
                     (a.min(b), a.max(b))
                 }
                 _ => {
                     let (lo, hi) = mark.price_range();
-                    (lo as f64, hi as f64)
+                    (lo.as_f64(), hi.as_f64())
                 }
             };
             range.0 = range.0.min(lo - width * 0.04);
@@ -208,7 +220,9 @@ impl Chart {
     }
 
     pub(super) fn scale_price(&mut self, a: Axes, y: f32, factor: f64) {
-        self.view.price = Some(scaled(a.price, y, factor, 12., 100_000.));
+        let min = 12. * self.price_resolution(a.price.domain);
+        let max = (2. * self.displayed_last_candle().close.abs()).max(min);
+        self.view.price = Some(scaled(a.price, y, factor, min, max));
         if self.history.is_none() {
             self.settings.auto_scale = false;
         }

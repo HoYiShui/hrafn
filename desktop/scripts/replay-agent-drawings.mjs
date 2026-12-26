@@ -189,7 +189,21 @@ try {
     const adopted = await waitFor(s => s.chart?.user_marks === 1 && s.chart.attachments === 1, 'explicit adoption into the draft');
     assert.equal(adopted.chart.agent_marks.length, 2);
     assert.equal(posted.length, 1);
-    dispatch('shot,07-adopted', 'down,1090,240', 'drag,1090,213', 'up,1090,213',
+    assert.equal(adopted.chart.user_selection, 0);
+    dispatch('shot,07-adopted', 'click,1090,546');
+    const agentSelected = s => s.chart.agent_marks.some(([, , selected]) => selected);
+    const badge = await waitFor(agentSelected, 'view the Agent reason over an adopted position');
+    assert.equal(badge.chart.user_selection, null);
+    assert.equal(badge.chart.attachments, 1);
+    dispatch('shot,07-badge', 'click,1090,568');
+    const user = await waitFor(s => s.chart.user_selection === 0, 'select the editable copy again');
+    assert(!agentSelected(user));
+    dispatch('shot,07-copy', 'click,360,229');
+    const link = await waitFor(agentSelected, 'locate from the reply while the copy is selected');
+    assert.equal(link.chart.user_selection, null);
+    assert.deepEqual(link.chart.annotations, adopted.chart.annotations);
+    assert.equal(link.chart.attachments, 1);
+    dispatch('shot,07-link', 'click,975,435', 'down,1090,240', 'drag,1090,213', 'up,1090,213',
       'shot,08-edited', 'click,320,753', 'commit,调整止盈后继续讨论', 'key,enter');
     const sent = await waitFor(s => posted.length === 2 && s.chart?.attachments === 0, 'edited copy sent');
     assert.equal(sent.chart.user_marks, 1);

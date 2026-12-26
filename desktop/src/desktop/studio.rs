@@ -1,5 +1,7 @@
 use super::*;
-use crate::annotation::{Direction, Tool};
+use crate::annotation::{Direction, Instrument, Tool};
+#[path = "chart_menus.rs"]
+mod chart_menus;
 use crate::api::Interval;
 
 macro_rules! symbol {
@@ -132,7 +134,11 @@ fn edit_bar(entity: &Entity<Chart>, c: &Chart, id: usize) -> Div {
     let target = entity.clone();
     row()
         .absolute()
-        .top(px(52.))
+        .top(px(if c.indicators.sma || c.indicators.boll {
+            74.
+        } else {
+            52.
+        }))
         .right(px(86.))
         .gap(px(2.))
         .px(px(4.))
@@ -282,19 +288,18 @@ impl Desktop {
             .gap(px(3.))
             .border_y_1()
             .border_color(rgb(LINE))
-            .whitespace_nowrap()
-            .child(
-                row()
-                    .gap(px(5.))
+            .whitespace_nowrap();
+        if history {
+            head = head.child(
+                div()
                     .px(px(6.))
-                    .text_size(px(14.))
                     .font_weight(FontWeight::BOLD)
-                    .when(!compact, |b| {
-                        b.child(glyph(include_bytes!("../../assets/candles.svg"), 18., INK))
-                    })
-                    .child("BTC"),
+                    .child(c.instrument.label()),
             );
-        if !history && online {
+        } else {
+            head = head.child(chart_menus::instruments(c.instrument, compact, cx));
+        }
+        if !history {
             for iv in [Interval::M15, Interval::H1, Interval::H4, Interval::D1] {
                 let active = iv == interval;
                 head = head.child(
@@ -330,7 +335,7 @@ impl Desktop {
                 format!("{title} {} UTC", cutoff.strftime("%Y-%m-%d %H:%M"))
             };
             let detail = if live.is_some() {
-                "形成中的 K 线单独显示，EMA 使用已收盘 K 线"
+                "形成中的 K 线单独显示，指标使用已收盘 K 线"
             } else {
                 "已收盘快照，不自动刷新"
             };
@@ -346,7 +351,7 @@ impl Desktop {
                     ))),
             );
         }
-        if width >= px(710.) || !online {
+        if width >= px(768.) || (!online && width >= px(500.)) {
             head = head.child(
                 div()
                     .ml(px(6.))
@@ -355,7 +360,9 @@ impl Desktop {
                     .child(source),
             );
         }
-        head = head.child(div().flex_1());
+        head = head
+            .child(div().flex_1())
+            .child(chart_menus::indicators(entity, c, compact, cx));
         if history {
             head = head.child(restore_button(cx));
         } else {
@@ -365,7 +372,7 @@ impl Desktop {
                     button("ema-toggle", c.show_ema)
                         .h(px(28.))
                         .rounded(px(5.))
-                        .px(px(7.))
+                        .px(px(if compact { 4. } else { 7. }))
                         .child("EMA")
                         .tooltip(Tooltip::text("指数移动平均线 · 9 / 26 / 52 / 104"))
                         .on_click(move |_, _, cx| {
@@ -441,7 +448,11 @@ impl Desktop {
                 None => "",
             };
             if s.market_loading {
-                foot = foot.child("正在加载行情…");
+                foot = foot.child(format!(
+                    "正在加载 {} {}…",
+                    s.selected_instrument().label(),
+                    s.selected_interval().label()
+                ));
             } else if !label.is_empty() {
                 foot = foot.child(div().text_color(rgb(ACCENT)).child(label));
             } else if let Some(mark) = chosen {
@@ -467,6 +478,8 @@ impl Desktop {
             foot = foot.child(div().flex_1());
             if let Some(live) = live {
                 foot = foot.child(div().flex_shrink_0().child(live));
+            } else if !online && width < px(500.) && chosen.is_none() {
+                foot = foot.child(source);
             }
             if !d.attached.is_empty() {
                 let count = d.attached.len();
@@ -518,6 +531,15 @@ impl Desktop {
                 row()
                     .flex_1()
                     .min_h_0()
+                    .when(c.agent_marks.iter().any(|mark| mark.selected), |r| {
+                        r.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|app, _, _, cx| {
+                                app.sessions[app.current].agent_layer.clear_source();
+                                cx.notify();
+                            }),
+                        )
+                    })
                     .when(editable, |r| r.child(tools(entity, c)))
                     .child(area),
             )

@@ -214,7 +214,10 @@ impl StateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::annotation::{Annotation, Direction, HOUR};
+    use crate::{
+        annotation::{Annotation, Direction, HOUR, Price},
+        api::ChartKey,
+    };
     use std::os::unix::fs::PermissionsExt;
 
     struct TestDirectory(PathBuf);
@@ -235,9 +238,9 @@ mod tests {
             direction: Direction::Long,
             start_ms: cutoff - HOUR,
             end_ms: cutoff,
-            entry: 90000,
-            take_profit: 93000,
-            stop_loss: 89000,
+            entry: Price::from_dollars(90000),
+            take_profit: Price::from_dollars(93000),
+            stop_loss: Price::from_dollars(89000),
         });
         let discussion = Discussion::btc(cutoff, vec![mark]);
         state
@@ -294,7 +297,7 @@ mod tests {
             1_798_192_800_000,
             vec![Annotation::Horizontal {
                 start_ms: 1_798_192_800_000 - HOUR,
-                price: 53_000,
+                price: Price::from_dollars(53_000),
             }],
         );
         state.draft.replace("原讨论".into(), Some(discussion));
@@ -314,8 +317,16 @@ mod tests {
         let mut restored: SessionState = serde_json::from_value(legacy).unwrap();
         assert_eq!(restored.draft, state.draft);
         assert_eq!(restored.pending, state.pending);
-        assert_eq!(restored.chart_workspace.active_interval_ms, Some(HOUR));
-        assert!(restored.chart_workspace.charts.contains_key(&HOUR));
+        assert_eq!(
+            restored.chart_workspace.active_key(),
+            Some(ChartKey::default())
+        );
+        assert!(
+            restored
+                .chart_workspace
+                .charts
+                .contains_key(&ChartKey::default())
+        );
         assert_eq!(restored.chart_workspace.charts.len(), 1);
         assert!(restored.has_pending_draft());
         assert!(
@@ -339,9 +350,9 @@ mod tests {
             direction: Direction::Long,
             start_ms: cutoff - HOUR,
             end_ms: cutoff,
-            entry: 90000,
-            take_profit: 93000,
-            stop_loss: 89000,
+            entry: Price::from_dollars(90000),
+            take_profit: Price::from_dollars(93000),
+            stop_loss: Price::from_dollars(89000),
         });
         let discussion = Discussion::btc(cutoff, vec![mark]);
         let body = serde_json::json!({"text":"原问题 A", "discussion":discussion}).to_string();

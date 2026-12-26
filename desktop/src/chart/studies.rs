@@ -35,7 +35,7 @@ impl Studies {
         Self { values }
     }
 
-    pub(super) fn legend(&self, index: usize, top: f32, width: f32) -> Div {
+    pub(super) fn legend(&self, instrument: Instrument, index: usize, top: f32, width: f32) -> Div {
         let mut line = div()
             .absolute()
             .top(px(top))
@@ -54,7 +54,7 @@ impl Studies {
                 "EMA  9  26  52  104"
             });
         for (k, v) in self.values[index].iter().enumerate() {
-            let number = v.map_or_else(|| "—".into(), |n| format!("{n:.0}"));
+            let number = v.map_or_else(|| "—".into(), |n| instrument.format_price(n));
             let value = if width < 385. {
                 format!("{}·{number}", LENGTHS[k])
             } else {

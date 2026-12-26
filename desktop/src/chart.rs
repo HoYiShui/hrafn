@@ -1,10 +1,12 @@
-use crate::annotation::{Annotation, Drawings, Grip, HOUR, Tool};
+use crate::annotation::{Annotation, Drawings, Grip, HOUR, Instrument, Tool};
 use ely_charts::Linear;
 use ely_finance::Candle;
 use gpui::*;
 use jiff::Timestamp;
 
 mod drawing;
+mod indicators;
+pub(crate) use indicators::IndicatorSettings;
 mod market;
 mod persistence;
 pub(crate) use persistence::ChartPreferences;
@@ -40,6 +42,7 @@ pub struct Chart {
     forming: Option<Candle>,
     pub as_of_ms: i64,
     pub interval_ms: i64,
+    pub instrument: Instrument,
     pub drawings: Drawings,
     pub tool: Option<Tool>,
     pub history: Option<Annotation>,
@@ -47,6 +50,7 @@ pub struct Chart {
     pub settings: Settings,
     pub show_ema: bool,
     pub show_volume: bool,
+    pub(crate) indicators: IndicatorSettings,
     view: View,
     original: Option<View>,
     bounds: Bounds<Pixels>,
@@ -64,8 +68,10 @@ impl Chart {
             forming: None,
             as_of_ms,
             interval_ms: HOUR,
+            instrument: Instrument::default(),
             show_ema: true,
             show_volume: false,
+            indicators: IndicatorSettings::default(),
             drawings: Drawings::default(),
             tool: None,
             history: None,
@@ -137,15 +143,14 @@ impl Chart {
         let half = ((end - start) * 1.125).max(12. * self.interval_ms.max(1) as f64);
         let time = (center - half, center + half);
         let (low, high) = mark.price_range();
-        let (low, high) = (low as f64, high as f64);
-        let price = if let Some((candle_low, candle_high)) = self.visible_candle_prices(time) {
-            let (low, high) = (low.min(candle_low), high.max(candle_high));
-            let pad = ((high - low) * 0.12).max(12.);
-            (low - pad, high + pad)
-        } else {
-            let pad = ((high - low) * 0.4).max(12.);
-            (low - pad, high + pad)
-        };
+        let (low, high) = (low.as_f64(), high.as_f64());
+        let (low, high, margin) = self
+            .visible_candle_prices(time)
+            .map_or((low, high, 0.4), |(candle_low, candle_high)| {
+                (low.min(candle_low), high.max(candle_high), 0.12)
+            });
+        let pad = ((high - low) * margin).max(12. * self.price_resolution((low, high)));
+        let price = (low - pad, high + pad);
         self.view = View {
             time: Some(time),
             price: Some(price),
@@ -217,12 +222,23 @@ impl Chart {
         {
             self.cancel();
             let axes = self.axes();
+            let reference = mark.price_range().0;
+            let value = reference.as_f64();
             let offset = (axes.price.value(0.) - axes.price.value(12.))
-                .round()
-                .max(1.) as i64;
-            let copy = drawing::shift_mark(mark, Grip::Body, self.interval_ms, offset)
-                .or_else(|| drawing::shift_mark(mark, Grip::Body, -self.interval_ms, -offset))
-                .unwrap_or(mark);
+                .max(self.instrument.price_step(value));
+            let shift = |direction| {
+                let target = self
+                    .instrument
+                    .round_price(value + direction as f64 * offset)?;
+                drawing::shift_mark(
+                    mark,
+                    Grip::Body,
+                    direction * self.interval_ms,
+                    target.difference_units(reference),
+                    self.instrument,
+                )
+            };
+            let copy = shift(1).or_else(|| shift(-1)).unwrap_or(mark);
             self.drawings.add(copy);
         }
     }
@@ -281,7 +297,12 @@ impl Chart {
 
     fn begin(&mut self, pos: (f32, f32)) {
         let axes = self.axes();
-        let drag = if pos.0 > axes.time.range.1 {
+        let drag = if pos.1 > axes.price.range.0 && pos.1 < self.time_axis_y() {
+            if pos.0 > axes.time.range.1 {
+                return;
+            }
+            Drag::Pan
+        } else if pos.0 > axes.time.range.1 {
             Drag::Price
         } else if pos.1 > axes.price.range.0 {
             Drag::Time
@@ -346,7 +367,7 @@ impl Chart {
                     let (start, end) = axes.time.domain;
                     self.shift_time((start - dt, end - dt));
                 }
-                if self.view.price.is_some() {
+                if y0 <= axes.price.range.0 && self.view.price.is_some() {
                     let (low, high) = axes.price.domain;
                     self.view.price = Some((low - dp, high - dp));
                 }
@@ -432,6 +453,13 @@ impl Chart {
                     grip: Grip::Corner { .. },
                     ..
                 }) => CursorStyle::Crosshair,
+            };
+        }
+        if pos.1 > axes.price.range.0 && pos.1 < self.time_axis_y() {
+            return if pos.0 <= axes.time.range.1 {
+                CursorStyle::Crosshair
+            } else {
+                CursorStyle::Arrow
             };
         }
         if pos.0 > axes.time.range.1 {
@@ -542,7 +570,7 @@ impl Render for Chart {
 #[cfg(test)]
 mod tests {
     use super::{Annotation, Chart, HOUR, Tool};
-    use crate::annotation::{Direction, Position};
+    use crate::annotation::{Direction, Instrument, Position, Price};
     use gpui::{Bounds, point, px, size};
 
     fn position(mark: Annotation) -> Position {
@@ -640,13 +668,13 @@ mod tests {
         c.finish((530., 110.));
         let sent = c.drawings.snapshot()[0];
         let a = c.axes();
-        c.begin((390., a.price.at(position(sent).take_profit as f64)));
+        c.begin((390., a.price.at(position(sent).take_profit.as_f64())));
         c.update_drag((390., 29.));
         assert_eq!(a.price, c.axes().price);
         c.finish((390., 29.));
         let edited = c.drawings.snapshot()[0];
         assert!(position(edited).take_profit > position(sent).take_profit);
-        assert!(c.axes().price.domain.1 > position(edited).take_profit as f64);
+        assert!(c.axes().price.domain.1 > position(edited).take_profit.as_f64());
         let live = c.axes();
         c.locate(sent);
         c.begin((420., 220.));
@@ -669,7 +697,7 @@ mod tests {
         let sent = chart.drawings.snapshot()[0];
         let axes = chart.axes();
         let x = axes.time.at(sent.start_ms().midpoint(sent.end_ms()) as f64);
-        let y = axes.price.at(position(sent).entry as f64);
+        let y = axes.price.at(position(sent).entry.as_f64());
         chart.begin((x, y));
         chart.finish((x, y + 18.));
         chart.zoom((320., 180.), 0.6);
@@ -687,7 +715,7 @@ mod tests {
         let historical = chart.axes();
         assert!(historical.contains((
             historical.time.at(sent.start_ms() as f64),
-            historical.price.at(position(sent).take_profit as f64)
+            historical.price.at(position(sent).take_profit.as_f64())
         )));
         chart.zoom((140., 170.), 0.7);
         chart.locate(sent);
@@ -730,22 +758,14 @@ mod tests {
         chart.finish((1100., -30.));
         let mark = chart.drawings.marks[0];
         assert_eq!(mark.end_ms(), axes.time.domain.1.round() as i64);
-        assert!(matches!(
-            mark,
-            Annotation::Trend {
-                end_price: 100_000,
-                ..
-            }
-        ));
+        assert!(matches!(mark, Annotation::Trend { end_price, .. }
+            if end_price == Price::from_dollars(100_000)));
         chart.begin((axes.time.range.1, axes.price.range.1));
         chart.finish((1200., 620.));
-        assert!(matches!(
-            chart.drawings.marks[0],
-            Annotation::Trend {
-                end_price: 90_000,
-                ..
-            }
-        ));
+        assert!(
+            matches!(chart.drawings.marks[0], Annotation::Trend { end_price, .. }
+            if end_price == Price::from_dollars(90_000))
+        );
         chart.undo();
         assert_eq!(chart.drawings.marks, vec![mark]);
         chart.select_tool(Some(Tool::Rectangle));
@@ -765,7 +785,7 @@ mod tests {
         c.finish((680., 130.));
         let mark = c.drawings.snapshot()[0];
         assert!(mark.end_ms() - mark.start_ms() > 100 * HOUR);
-        let y = c.axes().price.at(position(mark).take_profit as f64);
+        let y = c.axes().price.at(position(mark).take_profit.as_f64());
         c.begin((400., y));
         c.update_drag((400., y + 30.));
         let edited = c.displayed_mark(0);
@@ -784,7 +804,7 @@ mod tests {
             chart.finish((490., 120.));
             let mark = chart.drawings.snapshot()[0];
             let axes = chart.axes();
-            let y = axes.price.at(position(mark).take_profit as f64);
+            let y = axes.price.at(position(mark).take_profit.as_f64());
             chart.begin((360., y));
             chart.finish((360., y - 24.));
             assert!(
@@ -817,7 +837,7 @@ mod tests {
             [Annotation::Horizontal { .. }, Annotation::Position(_)]
         ));
 
-        let y = chart.axes().price.at(sent[0].price_range().0 as f64);
+        let y = chart.axes().price.at(sent[0].price_range().0.as_f64());
         chart.begin((480., y));
         chart.update_drag((500., y - 20.));
         assert_eq!(chart.drawings.selected, Some(0));
@@ -864,7 +884,7 @@ mod tests {
         chart.begin((250., 250.));
         chart.finish((500., 120.));
         let before = chart.drawings.snapshot();
-        let y = chart.axes().price.at(before[0].price_range().0 as f64);
+        let y = chart.axes().price.at(before[0].price_range().0.as_f64());
         chart.begin((125., y));
         chart.finish((125., y));
         chart.begin((380., y));
@@ -948,9 +968,9 @@ mod tests {
             direction: Direction::Long,
             start_ms: ms - 4 * HOUR,
             end_ms: ms + 34 * HOUR,
-            entry: 95_000,
-            take_profit: 96_000,
-            stop_loss: 94_200,
+            entry: Price::from_dollars(95_000),
+            take_profit: Price::from_dollars(96_000),
+            stop_loss: Price::from_dollars(94_200),
         });
         let edit = super::drawing::Edit::new(0, base, super::Grip::Profit);
         let updated = chart
@@ -961,7 +981,7 @@ mod tests {
                 (x, axes.price.at(97_150.)),
             )
             .unwrap();
-        assert_eq!(position(updated).take_profit, 97_100);
+        assert_eq!(position(updated).take_profit, Price::from_dollars(97_100));
         for tool in [Tool::Trend, Tool::Rectangle] {
             let mark = chart
                 .preview_drawing(tool, axes, (x, 210.), (x + 1., 230.))
@@ -990,7 +1010,7 @@ mod tests {
         assert!(start_ms < end_ms && start_price < end_price);
         let axes = chart.axes();
         let x = axes.time.at(end_ms as f64);
-        let y = axes.price.at(end_price as f64);
+        let y = axes.price.at(end_price.as_f64());
         chart.begin((x, y));
         chart.finish((x + 35., y + 24.));
         let Annotation::Trend {
@@ -1006,7 +1026,7 @@ mod tests {
         assert!(t1 > end_ms && p1 < end_price);
         let axes = chart.axes();
         let x = axes.time.at(t0.midpoint(t1) as f64);
-        let y = axes.price.at(p0.midpoint(p1) as f64);
+        let y = axes.price.at(p0.as_f64().midpoint(p1.as_f64()));
         chart.begin((x, y));
         chart.finish((x + 25., y + 12.));
         let moved_trend = chart.drawings.marks[0];
@@ -1027,7 +1047,7 @@ mod tests {
         };
         let axes = chart.axes();
         let x = axes.time.at(start_ms as f64);
-        let y = axes.price.at(end_price as f64);
+        let y = axes.price.at(end_price.as_f64());
         chart.begin((x, y));
         chart.finish((x - 28., y + 20.));
         let Annotation::Rectangle {
@@ -1042,6 +1062,152 @@ mod tests {
         assert_eq!((t1, p0), (end_ms, start_price));
         assert!(t0 < start_ms && p1 < end_price);
         assert_eq!(chart.drawings.marks[0], moved_trend);
+    }
+
+    #[test]
+    fn eth_half_tick_stops_round_consistently_across_adjacent_entries() {
+        let mut chart = chart_for_tests();
+        chart.instrument = Instrument::Eth;
+        chart.settings.magnet = false;
+        chart.view.price = Some((2999., 3001.));
+        let axes = chart.axes();
+        for (entry, target, stop) in [
+            (3000.1, 3000.4, "3000"),
+            (3000.2, 3000.5, "3000.1"),
+            (3000.3, 3000.6, "3000.2"),
+        ] {
+            let mark = chart
+                .preview_drawing(
+                    Tool::Position(Direction::Long),
+                    axes,
+                    (200., axes.price.at(entry)),
+                    (460., axes.price.at(target)),
+                )
+                .unwrap();
+            let Annotation::Position(position) = mark else {
+                unreachable!()
+            };
+            assert_eq!(position.stop_loss.to_string(), stop);
+        }
+    }
+
+    #[test]
+    fn fractional_drawings_commit_edit_and_round_trip_through_json() {
+        use super::{Grip, drawing};
+
+        let mut chart = chart_for_tests();
+        chart.instrument = Instrument::Sol;
+        chart.settings.magnet = false;
+        chart.view.price = Some((8.118, 8.128));
+        let axes = chart.axes();
+        let price = |value: &str| value.parse::<Price>().unwrap();
+        let start = (200., axes.price.at(8.1234));
+        let end = (550., axes.price.at(8.1254));
+        for (tool, grip, original, edited) in [
+            (
+                Tool::Horizontal,
+                Grip::Corner {
+                    time: false,
+                    price: false,
+                },
+                "8.1234",
+                "8.1237",
+            ),
+            (
+                Tool::Trend,
+                Grip::Corner {
+                    time: true,
+                    price: true,
+                },
+                "8.1254",
+                "8.1257",
+            ),
+            (
+                Tool::Rectangle,
+                Grip::Corner {
+                    time: true,
+                    price: true,
+                },
+                "8.1254",
+                "8.1257",
+            ),
+            (
+                Tool::Position(Direction::Long),
+                Grip::Profit,
+                "8.1254",
+                "8.1257",
+            ),
+            (
+                Tool::Position(Direction::Short),
+                Grip::Profit,
+                "8.1214",
+                "8.1217",
+            ),
+        ] {
+            chart.drawings = Default::default();
+            chart.select_tool(Some(tool));
+            chart.begin(start);
+            chart.finish(end);
+            let mark = chart.drawings.snapshot()[0];
+            assert!(mark.is_valid_for(Instrument::Sol));
+            assert!(!mark.is_valid_for(Instrument::Eth));
+            if let Annotation::Position(p) = mark {
+                assert_eq!(p.entry, price("8.1234"));
+                assert_eq!(p.reward_risk(), 2.);
+            }
+            let from = drawing::grip_point(axes, mark, grip);
+            assert_eq!(from.1, axes.price.at(price(original).as_f64()));
+            chart.begin(from);
+            chart.finish((from.0, axes.price.at(price(edited).as_f64())));
+            let updated = chart.drawings.snapshot()[0];
+            assert_eq!(
+                drawing::grip_point(axes, updated, grip).1,
+                axes.price.at(price(edited).as_f64())
+            );
+            let wire = serde_json::to_string(&updated).unwrap();
+            assert_eq!(serde_json::from_str::<Annotation>(&wire).unwrap(), updated);
+            assert!(wire.contains(edited));
+        }
+    }
+
+    #[test]
+    fn fractional_snap_and_measure_use_the_same_candle_levels() {
+        let mut chart = chart_for_tests();
+        chart.instrument = Instrument::Sol;
+        chart.view.price = Some((8.119, 8.129));
+        let index = chart.bars.len() - 30;
+        let bar = &mut chart.bars[index];
+        bar.open = 8.1234;
+        bar.close = 8.1243;
+        bar.low = 8.1213;
+        bar.high = 8.1262;
+        let ms = bar.time.as_millisecond();
+        let axes = chart.axes();
+        let x = axes.time.at(ms as f64) + 1.25;
+        let start = (x, axes.price.at(8.1213) + 2.);
+        let end = (x, axes.price.at(8.1262) - 2.);
+        chart.select_tool(Some(Tool::Measure));
+        chart.begin(start);
+        chart.finish(end);
+        let measurement = chart.displayed_measurement().unwrap();
+        assert!(chart.drawings.snapshot().is_empty());
+        assert_eq!((measurement.start.ms, measurement.end.ms), (ms, ms));
+        assert_eq!(measurement.start.price.to_string(), "8.1213");
+        assert_eq!(measurement.end.price.to_string(), "8.1262");
+        assert_eq!(
+            format!(
+                "{:+}",
+                measurement.end.price.difference(measurement.start.price)
+            ),
+            "+0.0049"
+        );
+        assert_eq!(
+            format!(
+                "{:+}",
+                measurement.start.price.difference(measurement.end.price)
+            ),
+            "-0.0049"
+        );
     }
 
     #[test]
@@ -1102,13 +1268,19 @@ mod tests {
                 .preview_drawing(Tool::Horizontal, a, (x, y), (x, y))
                 .unwrap();
             assert_eq!(snapped.start_ms(), candle.time.as_millisecond());
-            assert_eq!(snapped.price_range().0, candle.high.round() as i64);
+            assert_eq!(
+                snapped.price_range().0,
+                Price::from_dollars(candle.high.round() as i64)
+            );
             chart.bars.remove(index);
             let free = chart
                 .preview_drawing(Tool::Horizontal, a, (x, y), (x, y))
                 .unwrap();
             assert_eq!(free.start_ms(), a.time.value(x).round() as i64);
-            assert_eq!(free.price_range().0, a.price.value(y).round() as i64);
+            assert_eq!(
+                free.price_range().0,
+                Price::from_dollars(a.price.value(y).round() as i64)
+            );
             chart.zoom((x, y), 0.001);
             let a = chart.axes();
             assert_eq!(a.time.domain.1 - a.time.domain.0, (8 * interval) as f64);

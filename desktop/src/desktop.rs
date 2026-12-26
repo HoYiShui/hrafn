@@ -1,11 +1,12 @@
 use crate::{
-    annotation::Annotation,
-    api::{CandleHistory, ChartContext, Client, Discussion, Interval, SessionSource},
+    annotation::{Annotation, Instrument},
+    api::{CandleHistory, ChartContext, ChartKey, Client, Discussion, Interval, SessionSource},
     chart::Chart,
 };
 use ely_core::forms::{InputEvent, TextInput};
 use gpui::*;
 use serde_json::json;
+use std::collections::HashMap;
 use uuid::Uuid;
 
 mod agent_drawings;
@@ -31,6 +32,7 @@ use conversation::{Conversation, Message};
 use workspace::{Layout, Pane, Workspace};
 
 struct HistoryChart {
+    live_key: Option<ChartKey>,
     request: Uuid,
     mark: Annotation,
     as_of_ms: i64,
@@ -54,6 +56,7 @@ struct Session {
     history_loading: bool,
     history_error: Option<String>,
     market: online::Market,
+    offline_layouts: HashMap<ChartKey, workspace::WorkspaceLayout>,
     market_loading: bool,
     market_error: Option<String>,
     continuity: Continuity,
@@ -66,7 +69,6 @@ pub struct Desktop {
     current: usize,
     focus: FocusHandle,
     workspace: Workspace,
-    offline_layout: workspace::WorkspaceLayout,
     discovery: Option<Client>,
     discovery_loading: bool,
     discovery_error: Option<String>,
@@ -103,7 +105,6 @@ impl Desktop {
             current: 0,
             focus: cx.focus_handle(),
             workspace: Workspace::default(),
-            offline_layout: workspace::WorkspaceLayout::default(),
             discovery: None,
             discovery_loading: false,
             discovery_error: None,
@@ -177,7 +178,10 @@ impl Desktop {
             })
             .detach();
         }
-        let chart = local.then(|| Self::create_chart(Chart::example(), None, cx));
+        let chart = local.then(|| Self::create_chart(Chart::example(), Some(index), cx));
+        let market = chart
+            .as_ref()
+            .map_or_else(online::Market::default, online::Market::offline);
         let desktop = cx.weak_entity();
         let index = self.sessions.len();
         let timeline = cx.new(|_| timeline::Timeline::new(desktop, index));
@@ -195,7 +199,8 @@ impl Desktop {
             ready: local,
             history_loading: false,
             history_error: None,
-            market: online::Market::default(),
+            market,
+            offline_layouts: HashMap::new(),
             market_loading: false,
             market_error: None,
             result_poll: result_poll::ResultPoll::default(),
@@ -253,11 +258,8 @@ impl Desktop {
         previous.resume_composer_focus = previous.field.read(cx).focus().is_focused(window);
         previous.result_poll.cancel();
         previous.agent_layer.cancel_reveal();
-        let previous_online = previous.remote.is_some();
         self.current = index;
-        if previous_online || self.sessions[index].remote.is_some() {
-            self.restore_workspace(index);
-        }
+        self.restore_workspace(index, cx);
         self.sessions[index].conversation.recheck_visible_results();
         let session = &self.sessions[index];
         let focus = if self.workspace.is_composer_visible() && session.resume_composer_focus {
@@ -297,18 +299,26 @@ impl Desktop {
         self.cancel_chart_interaction(cx);
         let session = &mut self.sessions[index];
         let request = Uuid::new_v4();
-        let interval = discussion.supported_interval();
-        let (chart, error) = match (interval, session.remote.is_some()) {
+        let key = discussion
+            .supported_key()
+            .filter(|key| mark.is_valid_for(key.instrument));
+        let (chart, error) = match (key, session.remote.is_some()) {
             (None, _) => (None, Some("无法读取该市场或周期的历史行情".into())),
             (Some(_), true) => (None, None),
-            (Some(interval), false) => {
-                match session.local_snapshot(interval, discussion.as_of_ms, mark, cx) {
+            (Some(key), false) => {
+                match session.local_snapshot(key, discussion.as_of_ms, mark, cx) {
                     Ok(chart) => (Some(Self::create_chart(chart, None, cx)), None),
                     Err(error) => (None, Some(error)),
                 }
             }
         };
+        let live_key = session
+            .history_chart
+            .as_ref()
+            .map(|snapshot| snapshot.live_key)
+            .unwrap_or_else(|| session.chart.as_ref().and_then(|c| c.read(cx).market_key()));
         session.history_chart = Some(HistoryChart {
+            live_key,
             request,
             mark,
             as_of_ms: discussion.as_of_ms,
@@ -349,7 +359,7 @@ impl Desktop {
         }
         self.workspace.show_history(width);
         cx.notify();
-        let (Some((client, _)), Some(interval)) = (session.remote.clone(), interval) else {
+        let (Some((client, _)), Some(key)) = (session.remote.clone(), key) else {
             return;
         };
         let task =
@@ -370,8 +380,7 @@ impl Desktop {
                         as_of_ms: window_cutoff_ms,
                         warmup_warning,
                     }) => {
-                        let mut chart = Chart::new(bars, snapshot.as_of_ms);
-                        chart.interval_ms = interval.ms();
+                        let mut chart = Chart::new_market_chart(key, bars, snapshot.as_of_ms);
                         chart.locate(mark);
                         snapshot.window_cutoff_ms = window_cutoff_ms;
                         snapshot.chart = Some(Self::create_chart(chart, None, cx));
@@ -386,7 +395,13 @@ impl Desktop {
     }
 
     fn restore_chart(&mut self, cx: &mut Context<Self>) {
-        self.sessions[self.current].history_chart = None;
+        let session = &mut self.sessions[self.current];
+        if let Some(snapshot) = session.history_chart.take()
+            && let Some(key) = session.chart.as_ref().and_then(|c| c.read(cx).market_key())
+            && snapshot.live_key != Some(key)
+        {
+            self.restore_market_workspace(self.current, key);
+        }
         cx.notify();
     }
 
@@ -435,9 +450,10 @@ impl Session {
         {
             return None;
         }
+        // A pending request leaves the previous chart visible. Bind the message to that chart.
         let chart = self.chart.as_ref()?.read(cx);
-        let interval = Interval::from_ms(chart.interval_ms)?;
-        ChartContext::btc(interval, chart.as_of_ms, chart.visible_range_ms())
+        let key = chart.market_key()?;
+        ChartContext::new(key, chart.as_of_ms, chart.visible_range_ms())
     }
 
     fn visible_chart(&self) -> Option<&Entity<Chart>> {
@@ -449,28 +465,26 @@ impl Session {
 
     fn local_snapshot(
         &self,
-        interval: Interval,
+        key: ChartKey,
         as_of_ms: i64,
         mark: Annotation,
         cx: &App,
     ) -> Result<Chart, String> {
         let current = self
-            .chart
-            .as_ref()
-            .map(|chart| chart.read(cx))
-            .filter(|chart| chart.interval_ms == interval.ms())
-            .ok_or_else(|| "没有该周期的本地历史行情".to_owned())?;
+            .market
+            .cached_chart(key)
+            .ok_or_else(|| "没有该标的和周期的本地示例行情".to_owned())?
+            .read(cx);
         let bars: Vec<_> = current
             .bars
             .iter()
-            .take_while(|bar| bar.time.as_millisecond() + interval.ms() <= as_of_ms)
+            .take_while(|bar| bar.time.as_millisecond() + key.interval.ms() <= as_of_ms)
             .cloned()
             .collect();
         if bars.is_empty() {
             return Err("该截止时间没有已收盘的本地 K 线".into());
         }
-        let mut chart = Chart::new(bars, as_of_ms);
-        chart.interval_ms = interval.ms();
+        let mut chart = Chart::new_market_chart(key, bars, as_of_ms);
         chart.locate(mark);
         Ok(chart)
     }
@@ -492,17 +506,17 @@ window_replay_fixture!(Desktop);
 
 #[cfg(test)]
 mod tests {
-    use super::{ChartContext, Discussion, Interval, build_request};
-    use crate::annotation::{Annotation, Direction};
+    use super::{ChartContext, ChartKey, Discussion, Interval, build_request};
+    use crate::annotation::{Annotation, Direction, Instrument, Price};
     #[test]
     fn mark_is_a_structured_discussion_not_an_order() {
         let mark = Annotation::Position(crate::annotation::Position {
             direction: Direction::Short,
             start_ms: 1_770_000_000_000,
             end_ms: 1_770_003_600_000,
-            entry: 94500,
-            take_profit: 93100,
-            stop_loss: 95200,
+            entry: Price::from_dollars(94500),
+            take_profit: Price::from_dollars(93100),
+            stop_loss: Price::from_dollars(95200),
         });
         let discussion = Discussion::btc(1_770_003_600_000, vec![mark]);
         let body = build_request("分析", Some(&discussion), None).unwrap();
@@ -525,8 +539,8 @@ mod tests {
 
     #[test]
     fn visible_chart_context_is_separate_from_user_attachments() {
-        let chart = ChartContext::btc(
-            Interval::M15,
+        let chart = ChartContext::new(
+            ChartKey::new(Instrument::Sol, Interval::M15),
             1_770_003_600_000,
             (1_770_000_000_000, 1_770_004_500_000),
         )
@@ -536,7 +550,7 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&body).unwrap(),
             serde_json::json!({
                 "text":"分析当前图", "chart_context": {
-                    "instrument":"BTC", "interval":"15m", "as_of_ms":1_770_003_600_000_i64,
+                    "instrument":"SOL", "interval":"15m", "as_of_ms":1_770_003_600_000_i64,
                     "visible_from_ms":1_770_000_000_000_i64, "visible_to_ms":1_770_004_500_000_i64,
                 }
             })
