@@ -40,7 +40,7 @@ const speaker_fields = `CASE WHEN e.source='http' THEN 'http' WHEN e.source LIKE
 const record_fields = `r.id record_ref,r.kind,r.source,r.revision,r.created_at created_at_ms,r.observed_at observed_at_ms,
   (SELECT id FROM context_records p WHERE p.id=r.supersedes_id AND p.session_id=r.session_id AND p.account_id IS NULL) supersedes_id,
   (SELECT id FROM context_records s WHERE s.supersedes_id=r.id AND s.session_id=r.session_id AND s.account_id IS NULL) successor_ref,
-  CASE WHEN r.kind='recap' THEN r.content_json
+  CASE WHEN r.kind='recap' OR (r.kind='evidence' AND r.source='user' AND r.content_json->>'$.kind'='user_quote') THEN r.content_json
     WHEN r.kind='attribution' OR ${is_episode_evidence} THEN 'null'
     WHEN length(r.content_json)<=4096 THEN r.content_json ELSE json_object('excerpt',substr(r.content_json,1,2048),'partial',1) END content_json`;
 
@@ -820,6 +820,7 @@ export function get_session_basis(db: DatabaseSync, session: string, active: str
   if (!version) return;
   const candidates = db.prepare(`SELECT r.id record_ref FROM context_records r
     WHERE r.session_id=? AND r.account_id IS NULL AND r.kind IN ('evidence','correction')
+    AND r.content_json->>'$.kind' IS NOT 'user_quote'
     AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)
     AND NOT EXISTS (SELECT 1 FROM tool_calls t WHERE t.model_call_id=? AND t.tool_name='record_evidence'
       AND t.status='succeeded' AND json_extract(t.result_json,'$.record_ref')=r.id)

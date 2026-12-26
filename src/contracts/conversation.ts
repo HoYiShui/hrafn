@@ -52,8 +52,15 @@ const statement = evidence.options[0].extend({ content: evidence.options[0].shap
   verification: z.strictObject({ kind: z.literal("unverified"), limitations: note }),
   assessments: z.tuple([]), dependents: z.tuple([]),
 }) });
-const memory = z.strictObject({ target: z.strictObject({ kind: z.literal("create") }),
-  sources: z.array(reference).min(1).max(16), content: note });
+const current_input_source = z.strictObject({ kind: z.literal("current_input") });
+const user_quote = z.string().min(1).max(4096).refine(value => value.isWellFormed() && !!value.trim() && !value.includes("\0"));
+const watch_feedback = z.strictObject({ watch_ref: z.uuid(), expected_revision: z.int().positive(), quote: user_quote });
+export type WatchFeedback = z.infer<typeof watch_feedback>;
+const create_memory_target = z.strictObject({ kind: z.literal("create") });
+const legacy_memory = z.strictObject({ target: create_memory_target, sources: z.array(reference).min(1).max(16), content: note });
+const quoted_memory = z.strictObject({ target: create_memory_target, sources: z.tuple([current_input_source]),
+  quote: user_quote, content: note, watch_feedback: watch_feedback.optional() });
+const memory = z.union([legacy_memory, quoted_memory]);
 const watch_draft = z.strictObject({ kind: z.literal("observation"), condition: note, purpose: note,
   basis: z.array(reference).min(1).max(16).optional() });
 const register_watch = z.strictObject({ kind: z.literal("create"), draft: z.union([
@@ -104,9 +111,10 @@ const catalog = {
     + "Use unknown times with reasons when unavailable. A successful call returns a record_ref and revision usable as a record source."],
   record_fact_attribution: [fact_attribution_args, "Record the exact arguments in the active user's /attribute JSON command. "
     + "Use the authorized fact reference and revision. Attribution grants no order approval and changes no native exchange facts."],
-  record_memory: [memory, "Save discussion background. Each source must be the exact {record_ref, revision} of a readable, unsuperseded ContextRecord. "
-    + "For a claim supported only by the active input, save it with record_evidence first and use its successful receipt as the source. "
-    + "Input, SystemVersion, Watch and Proposal IDs cannot be used as record_ref. Never store authorization or balances."],
+  record_memory: [memory, "Save useful discussion background or separate future branches. For the active user's own words, pass sources "
+    + "[{kind: 'current_input'}], an exact quote from the message body, and the memory content. Optional watch_feedback requires an explicit "
+    + "reminder preference inside that quote for one Watch at its current revision. Other sources must be readable, current ContextRecords "
+    + "at their exact revisions. Saving memory grants no authorization and does not change any Watch, system, or order."],
   register_watch: [register_watch, "Register an ordinary observation under this Session's confirmed system version. "
     + `Use candle_close for Hyperliquid Mainnet UTC closed candles (${candle_interval.options.join(", ")}). `
     + "Put the question to evaluate in condition. "

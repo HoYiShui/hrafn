@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { restore_user_message } from "../adapters/http/protocol.js";
 import type { SessionTool } from "../contracts/conversation.js";
 import { source_version } from "../contracts/facts.js";
 import type { SessionInput } from "../contracts/session.js";
@@ -10,6 +11,7 @@ import { build_memory_failure_notice, build_memory_failure_summary, build_sessio
 import { record_evidence } from "../context/evidence.js";
 import { are_session_clarification_targets_current, memory_clarification_question } from "../context/session-clarifications.js";
 import { build_input_memory_failure_reply, get_input_attribution_summary } from "../context/session-results.js";
+import { is_watch_feedback_allowed } from "../context/watch-feedback.js";
 import { are_ordinary_reminders_enabled, build_reminder_delivery } from "../delivery/ordinary-reminders.js";
 import { record_fact_attribution } from "../trading/fact-attribution.js";
 import { build_market_watch_close_label } from "../watch/close-display.js";
@@ -101,6 +103,45 @@ function record_clarification_resolution(db: DatabaseSync, input: SessionInput, 
   return { closures };
 }
 
+function record_memory(db: DatabaseSync, input: SessionInput, args: Extract<SessionTool, { tool_name: "record_memory" }>["args"]) {
+  const { session_ref, input_ref, version_ref, now } = input;
+  const scope = JSON.stringify({ system_version_ref: version_ref });
+  const sources = [];
+  if ("quote" in args) {
+    const row = db.prepare(`SELECT payload_json->>'$.text' text,received_at FROM inbox_events e
+      JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session' AND c.session_id=?
+      WHERE e.id=? AND e.scope_id=? AND e.seq=? AND e.kind='user_message' AND e.semantic_status='pending'
+        AND e.principal_json->>'$.kind'='user'`).get(session_ref, input_ref, input.scope_ref, input.seq);
+    if (typeof row?.text !== "string") return null;
+    const body = input.channel === "http" ? restore_user_message(row.text).text : row.text;
+    if (!body?.includes(args.quote)) return null;
+    const feedback = args.watch_feedback;
+    if (feedback && (!args.quote.includes(feedback.quote) || !is_watch_feedback_allowed(db, session_ref, input_ref, feedback))) return null;
+
+    const existing = db.prepare(`SELECT id FROM context_records r WHERE r.session_id=? AND r.account_id IS NULL
+      AND r.kind='evidence' AND r.source='user' AND r.revision=1 AND r.scope_json=?
+      AND r.content_json->>'$.kind'='user_quote' AND r.content_json->>'$.input_ref'=? AND r.content_json->>'$.original'=?
+      AND NOT EXISTS (SELECT 1 FROM context_records s WHERE s.supersedes_id=r.id)`).get(session_ref, scope, input_ref, args.quote);
+    const excerpt_ref = typeof existing?.id === "string" ? existing.id : randomUUID();
+    if (!existing) db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
+      VALUES (?,'evidence',?,?,'user',1,?,1,?)`).run(excerpt_ref, session_ref, scope,
+        JSON.stringify({ kind: "user_quote", input_ref, original: args.quote, received_at_ms: row.received_at }), now);
+    sources.push({ record_ref: excerpt_ref, revision: 1 });
+  } else {
+    for (const ref of args.sources) {
+      const record = get_readable_record(db, session_ref, ref, input_ref);
+      if (!record || record.successor_ref) return null;
+      sources.push(ref);
+    }
+  }
+  const record_ref = randomUUID();
+  db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
+    VALUES (?,'memory',?,?,'agent',1,?,1,?)`).run(record_ref, session_ref, scope, JSON.stringify({ ...args, sources, input_ref }), now);
+  for (const ref of new Set(sources.map(source => source.record_ref))) db.prepare(`INSERT INTO context_links
+    (id,source_record_id,relation,target_record_id,created_at) VALUES (?,?,'derived_from',?,?)`).run(randomUUID(), record_ref, ref, now);
+  return { record_ref, revision: 1 };
+}
+
 export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, request: SessionTool, market_result?: unknown) {
   const { input, kind } = origin;
   const { session_ref, version_ref, scope_ref, input_ref, now } = input;
@@ -130,21 +171,7 @@ export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, requ
       const saved = record_evidence(db, input, request.args);
       return saved.state === "recorded" ? { record_ref: saved.record_ref, revision: saved.revision, affected_sessions: [] } : null;
     }
-    case "record_memory": {
-      const sources = new Set<string>();
-      for (const ref of request.args.sources) {
-        const record = get_readable_record(db, session_ref, ref, input_ref);
-        if (!record || record.successor_ref) return null;
-        sources.add(ref.record_ref);
-      }
-      const record_ref = randomUUID();
-      db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
-        VALUES (?,'memory',?,?,'agent',1,?,1,?)`).run(record_ref, session_ref,
-          JSON.stringify({ system_version_ref: version_ref }), JSON.stringify({ ...request.args, input_ref }), now);
-      for (const ref of sources) db.prepare(`INSERT INTO context_links (id,source_record_id,relation,target_record_id,created_at)
-        VALUES (?,?,'derived_from',?,?)`).run(randomUUID(), record_ref, ref, now);
-      return { record_ref, revision: 1 };
-    }
+    case "record_memory": return kind === "user" ? record_memory(db, input, request.args) : null;
     case "register_watch": {
       const { trigger } = request.args.draft;
       if (kind !== "user" || !version_ref || (trigger.kind === "review" && trigger.due_at_ms <= now)) return null;

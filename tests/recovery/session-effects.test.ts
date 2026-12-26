@@ -6,8 +6,9 @@ import { createServer, type ServerResponse } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
-import { api_principal } from "../../src/adapters/http/protocol.js";
+import { api_principal, discussion_input_prefix } from "../../src/adapters/http/protocol.js";
 import { parse_session_reply, session_request, type SessionTool } from "../../src/contracts/conversation.js";
+import { get_readable_record } from "../../src/context/conversation.js";
 import { run_transaction } from "../../src/store/db-connection.js";
 import { database_operations } from "../../src/store/db-operations.js";
 import { session_operations } from "../../src/tool_runtime/session.js";
@@ -428,6 +429,50 @@ function setup_registration_for_tests(t: TestContext, fixture: ReturnType<typeof
     row: (index: number) => db.prepare("SELECT * FROM tool_calls WHERE id=?").get(request_for_tests(index).request.host.tool_call_ref),
   };
 }
+
+test("Core saves two memories from one exact input excerpt and recovers a lost receipt", t => {
+  const quote = "收回就观察新区间，再破低点就重评趋势。";
+  const args = { target: { kind: "create" }, sources: [{ kind: "current_input" }], quote, content: "强势收回后观察新区间" };
+  const other = { ...args, content: "再破低点后重评趋势" };
+  const app = setup_registration_for_tests(t, () => ({ text: discussion_input_prefix + JSON.stringify({ text: quote }),
+    content: [tool("record_memory", "metadata", { ...args, quote: "text" }),
+      tool("record_memory", "unauthorized-watch", { ...args, watch_feedback: { watch_ref: randomUUID(), expected_revision: 1, quote } }),
+      tool("record_memory", "first", args), tool("record_memory", "second", other), tool("record_memory", "duplicate", other)] }));
+  const count = () => app.db.prepare(`SELECT kind,count(*) n FROM context_records
+    WHERE session_id=? AND content_json->>'$.input_ref'=? GROUP BY kind ORDER BY kind`).all(app.session_ref, app.input_ref);
+  for (const index of [0, 1]) {
+    app.register(index);
+    assert.deepEqual(app.commit(index).outcome, { kind: "rejected", reason: "invalid_reference" });
+  }
+  assert.deepEqual(count(), []);
+  app.register(2);
+  const first = app.commit(2);
+  assert.equal(first.outcome.kind, "accepted");
+  app.reclaim();
+  assert.ok(app.access().allowed);
+  app.register(2);
+  assert.deepEqual(app.commit(2), first);
+  app.register(3);
+  const second = app.commit(3);
+  assert.equal(second.outcome.kind, "accepted");
+  app.register(4);
+  assert.deepEqual(app.commit(4).outcome, { kind: "duplicate", canonical_tool_call_ref: second.tool_call_ref, result: second.outcome });
+  assert.deepEqual(count().map(row => ({ ...row })), [{ kind: "evidence", n: 1 }, { kind: "memory", n: 2 }]);
+  const reference = z.object({ record_ref: z.uuid(), revision: z.literal(1) });
+  for (const [receipt, content] of [[first, args.content], [second, other.content]] as const) {
+    assert.equal(receipt.outcome.kind, "accepted");
+    const ref = reference.parse(receipt.outcome.value);
+    const record = get_readable_record(app.db, app.session_ref, ref, app.input_ref);
+    const saved = z.object({ quote: z.string(), content: z.string(), input_ref: z.uuid(), sources: z.tuple([reference]) })
+      .parse(JSON.parse(z.string().parse(record?.content_json)));
+    assert.deepEqual({ ...saved, sources: undefined }, { quote, content, input_ref: app.input_ref, sources: undefined });
+    const [source] = saved.sources;
+    const excerpt = get_readable_record(app.db, app.session_ref, source, app.input_ref);
+    assert.deepEqual(JSON.parse(z.string().parse(excerpt?.content_json)).original, quote);
+    assert.equal(get_readable_record(app.db, app.session_ref, source, randomUUID()), undefined);
+    assert.equal(get_readable_record(app.db, app.session_ref, { ...source, revision: 2 }, app.input_ref), undefined);
+  }
+});
 
 function tool_receipt_for_tests(request: SessionTool, outcome: object) {
   return { schema_version: 1, kind: "session_tool", tool_name: request.tool_name, tool_call_ref: request.host.tool_call_ref,
