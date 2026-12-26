@@ -140,19 +140,25 @@ function is_analysis_paused(db: DatabaseSync, input_ref: string) {
   return !!paused;
 }
 
-function build_stopped_text_notice(input_ref: string, action: ReturnType<typeof recovery>) {
+// A stopped call batch is fenced. Even if an earlier effect is no longer readable,
+// the sender can end the discussion and explicitly keep all effects as they stand.
+const retain_unverified_effects = { kind: "finish_text", channel: "http", effects: null, stopped: true } as const;
+
+function build_stopped_text_notice(input_ref: string, action?: ReturnType<typeof recovery> | typeof retain_unverified_effects) {
   const prefix = "已停止生成。前序文本仍需处理，确认暂缓。";
-  if (!action) return `${prefix}请原发送者核对相关订单、提案和已保存记录。`;
+  if (!action) return `${prefix}请原发送者核对相关订单、提案和已保存记录，并在原会话处理。`;
   const command = build_text_recovery_command(action.channel, input_ref, action.kind);
   if (action.kind === "withdraw_text") {
     return `${prefix}原发送者可放弃这条消息，再重发或重新确认。\n${command}`;
   }
-  return `${prefix}已保存 ${action.effects.length} 条记录（${action.effects.slice(0, 4).join("、")}）。请原发送者核对后结束本条讨论并保留记录。后续操作须重新确认。\n${command}`;
+  const effects = action.effects ? `已保存 ${action.effects.length} 条记录（${action.effects.slice(0, 4).join("、")}）。`
+    : "当前无法完整核对已保存效果。";
+  return `${prefix}${effects}请原发送者核对后结束本条讨论并保留已保存效果。后续操作须重新确认。\n${command}`;
 }
 
 export function get_stopped_text_recovery(db: DatabaseSync, input_ref: string) {
-  const action = recovery(db, input_ref);
-  return { notice: build_stopped_text_notice(input_ref, action), ...(action && { text_recovery: { kind: action.kind, input_ref } }) };
+  const action = recovery(db, input_ref) ?? retain_unverified_effects;
+  return { notice: build_stopped_text_notice(input_ref, action), text_recovery: { kind: action.kind, input_ref } };
 }
 
 export function get_failed_text_notice(db: DatabaseSync, input_ref: string) {
@@ -195,7 +201,10 @@ export function get_text_barrier(db: DatabaseSync, input: SessionInput) {
   if (!row) return;
   const pending_input_ref = z.uuid().parse(row.id);
   const action = row.eligible === 1 ? recovery(db, pending_input_ref) : undefined;
-  if (row.stopped === 1) return { ...refuse_session_command("pending_text", build_stopped_text_notice(pending_input_ref, action)), pending_input_ref };
+  if (row.stopped === 1) {
+    const notice = build_stopped_text_notice(pending_input_ref, row.eligible === 1 ? action ?? retain_unverified_effects : undefined);
+    return { ...refuse_session_command("pending_text", notice), pending_input_ref };
+  }
   if (!action) return refuse_session_command("pending_text", row.needs_clarification
     ? "请原发送者在原会话明确回答先前问题，或说明放弃原请求。澄清完成后须重新确认。"
     : "前序文本须由原发送者处理或完成相关澄清，随后请重新确认。");
@@ -207,15 +216,16 @@ export function get_text_barrier(db: DatabaseSync, input: SessionInput) {
 }
 
 export function close_session_text(db: DatabaseSync, input: SessionInput, target: string, kind: "withdraw_text" | "finish_text"): SessionResult {
-  const sender = db.prepare(`SELECT 1 FROM inbox_events e JOIN inbox_events current ON ${same_sender}
-    WHERE e.id=? AND current.id=?`).get(target, input.input_ref);
-  const action = sender && recovery(db, target);
+  const sender = db.prepare(`SELECT ${unresolved_stopped_text} AS stopped FROM inbox_events e
+    JOIN inbox_events current ON ${same_sender} WHERE e.id=? AND current.id=?`).get(target, input.input_ref);
+  const action = sender && (recovery(db, target) ?? (sender.stopped === 1 ? retain_unverified_effects : undefined));
   const finish = kind === "finish_text";
   if (action?.kind !== kind) return finish
     ? refuse_session_command("not_finishable", "仅原发送者可结束已保存记录但失败或停止的讨论。未决调用或无法核对的澄清仍须处理。")
     : refuse_session_command("not_withdrawable", "不能放弃该输入。仅原发送者可放弃本人在本会话尚未处理的普通文本。");
   const disposition = { kind: finish ? "finished_text" : "withdrawn_text",
-    ...(finish ? { finished_by_input_ref: input.input_ref, retained_refs: action.effects } : { withdrawn_by_input_ref: input.input_ref }) };
+    ...(finish ? { finished_by_input_ref: input.input_ref, retained_refs: action.effects ?? [],
+      ...(action.effects === null && { retained_effects_unverified: true }) } : { withdrawn_by_input_ref: input.input_ref }) };
   const update = action.stopped
     ? db.prepare(`UPDATE inbox_events AS e SET processing_json=json_set(processing_json,'$.resolution',json(?))
         WHERE id=? AND ${unresolved_stopped_text}`)
@@ -227,8 +237,11 @@ export function close_session_text(db: DatabaseSync, input: SessionInput, target
   if (update.changes !== 1) throw new Error("Input progress changed");
   const memory = get_memory_failure_notice(db, target);
   const notice = memory ? `\n${memory}` : "";
-  if (finish) return { state: "finished", finished_input_ref: target, retained_refs: action.effects,
-    text: `已结束本条讨论，保留 ${action.effects.length} 条记录。未批准任何操作，请重新核对展示并确认。${notice}` };
+  if (finish) {
+    const effects = action.effects ? `保留 ${action.effects.length} 条记录。` : "保留已保存的效果，当前无法完整核对记录。";
+    return { state: "finished", finished_input_ref: target, retained_refs: action.effects ?? [],
+      text: `已结束本条讨论，${effects}未批准任何操作，请重新核对展示并确认。${notice}` };
+  }
   return { state: "withdrawn", withdrawn_input_ref: target,
     text: `已放弃误发文本 ${target}。已保存的记录仍保留。未批准任何操作，请重新核对展示并确认。${notice}` };
 }
