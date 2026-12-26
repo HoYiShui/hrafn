@@ -124,7 +124,7 @@ function setup_sampling_for_tests(t: TestContext, cooldown_ms = 120_000) {
     return claim();
   }
   const result = (event_ref: string) => execute(operations.get_client_result, { event_ref, scope_ref });
-  function can_send_for_tests(event_ref: string, users = [user_id]) {
+  function can_send_for_tests(event_ref: string, users = [user_id], deliver = false) {
     let message;
     const owner = randomUUID();
     const now = Date.now();
@@ -135,7 +135,10 @@ function setup_sampling_for_tests(t: TestContext, cooldown_ms = 120_000) {
       message = execute(operations.claim_outbox_message, { owner, now });
       assert.ok(message);
     } while (message.id !== id);
-    return execute(operations.is_outbox_claim_current, { id, owner, claim_generation: message.claim_generation, source, users });
+    const allowed = execute(operations.is_outbox_claim_current, { id, owner, claim_generation: message.claim_generation, source, users });
+    if (deliver && allowed) execute(operations.record_outbox_outcome, { id, owner, now, claim_generation: message.claim_generation,
+      outcome: { kind: "sent", remote_id: "500" } });
+    return allowed;
   }
   function watch_text() {
     const route = telegram_target.parse(target);
@@ -144,6 +147,7 @@ function setup_sampling_for_tests(t: TestContext, cooldown_ms = 120_000) {
     return command(operation, Date.now(), true).text;
   }
   return { db, session_ref, watch_ref, draft, prepare_sample, sample, checks, emissions, send, claim, access, reply, result,
+    deliver: (ref: string) => assert.ok(can_send_for_tests(ref, [user_id], true)),
     can_send_for_tests, post, watch_text, prepare, batch: batch_for_tests, register: register_for_tests, reclaim: reclaim_for_tests };
 }
 
@@ -203,7 +207,10 @@ function prepare_watch_cancellations_for_tests(t: TestContext, prior?: (typeof p
     assert.match(reply.request_json, /"tool_use_id":"watch-list"/u);
     assert.equal(reply.commit().outcome.kind, "accepted");
     assert.equal(reply.complete(), "completed");
-    if (prior === "reply") assert.equal(app.result(list_input_ref)?.text, prior_watch_reply);
+    if (prior === "reply") {
+      assert.equal(app.result(list_input_ref)?.text, prior_watch_reply);
+      app.deliver(list_input_ref);
+    }
   }
   if (prior === "derived record" || prior === "search_context") {
     for (let index = 0; index < 5; index++) {
@@ -298,6 +305,7 @@ function prepare_registered_watch_cancellations_for_tests(t: TestContext) {
   assert.equal(confirmation.commit().outcome.kind, "accepted");
   assert.equal(confirmation.complete(), "completed");
   assert.equal(app.result(prior)?.text, registered_watch_reply);
+  app.deliver(prior);
   const cancellations = receipts.map(({ watch_ref, revision }, index) => ({ type: "tool_use", id: `cancel-${index + 1}`,
     name: "cancel_watch", input: { kind: "observation", watch_ref, expected_revision: revision, reason: "User request" } }));
   const states = () => receipts.map(({ watch_ref }) => app.db.prepare("SELECT status FROM watches WHERE id=?").get(watch_ref)?.status);
@@ -544,6 +552,7 @@ for (const mode of ["overflow", "legacy"] as const) {
     assert.equal(confirmation.commit().outcome.kind, "accepted");
     assert.equal(confirmation.complete(), "completed");
     if (mode === "overflow") {
+      app.deliver(input_ref);
       app.send("Cancel the second observation");
       const batch = app.batch(owner, [{ type: "tool_use", id: "cancel-second", name: "cancel_watch", input: {
         kind: "observation", watch_ref: second.watch_ref, expected_revision: second.revision, reason: "User request" } }]);
@@ -657,6 +666,7 @@ test("A fresh same-price poll keeps the previous Watch list, cached tool result 
   assert.equal(original.commit().outcome.kind, "accepted");
   assert.equal(original.complete(), "completed");
   assert.equal(app.result(first)?.text, "BTC Watch is active.");
+  app.deliver(first);
 
   const arithmetic = app.send("What is 2+2?");
   const answer = app.reply(claim, text("2+2=4"));
