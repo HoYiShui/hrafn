@@ -288,9 +288,10 @@ impl Desktop {
                 row()
                     .id("history-error")
                     .role(Role::Alert)
-                    .absolute()
-                    .top(px(8.))
-                    .right(px(8.))
+                    .flex_shrink_0()
+                    .mx(px(8.))
+                    .my(px(4.))
+                    .justify_between()
                     .max_w_full()
                     .rounded(px(8.))
                     .bg(rgb(p.error_fill))
@@ -302,6 +303,7 @@ impl Desktop {
                         cx.listener(|app, _, _, cx| app.load_history(app.current, None, cx)),
                     ))
             });
+        chat = chat.children(history_error);
         if let Some(before) = s.conversation.next_before {
             chat = chat.child(
                 row().justify_center().flex_shrink_0().child(
@@ -320,7 +322,7 @@ impl Desktop {
         }
         if s.conversation.messages.is_empty() {
             if let Some(card) = self.watch_standalone(cx) {
-                return chat.child(card).children(history_error).into_any_element();
+                return chat.child(card).into_any_element();
             }
             let (title, hint) = if s.history_loading {
                 ("正在读取会话", "")
@@ -367,11 +369,9 @@ impl Desktop {
                                 .child(hint),
                         ),
                 )
-                .children(history_error)
                 .into_any_element();
         }
         chat.child(div().flex_1().min_h_0().min_w_0().child(s.timeline.clone()))
-            .children(history_error)
             .into_any_element()
     }
     pub(super) fn message(

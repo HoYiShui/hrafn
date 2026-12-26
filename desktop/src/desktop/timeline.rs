@@ -77,10 +77,8 @@ impl Render for Timeline {
         if disconnected || !following {
             body = body.child(
                 row()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom(px(8.))
+                    .flex_shrink_0()
+                    .py(px(4.))
                     .px(px(8.))
                     .justify_between()
                     .child(if disconnected {
