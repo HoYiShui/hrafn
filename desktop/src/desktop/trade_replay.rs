@@ -182,93 +182,102 @@ impl Desktop {
                 step.opacity(0.4).cursor_default(),
             )
         };
-        FocusScope::new(&self.focus)
-            .root()
+        div()
             .size_full()
+            .on_action(
+                cx.listener(|app, _: &appearance::OpenAppearance, _, cx| app.open_appearance(cx)),
+            )
+            .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && !app.appearance_open {
+                    app.exit_trade_replay(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .bg(rgb(p.background))
-                    .font_family("Geist")
-                    .text_color(rgb(p.text))
-                    .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "escape" {
-                            app.exit_trade_replay(window, cx);
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .child(
-                        row()
-                            .h(px(49.))
-                            .flex_shrink_0()
-                            .px(px(16.))
-                            .pl(px(94.))
-                            .gap(px(12.))
-                            .border_b_1()
-                            .border_color(rgb(p.border))
-                            .child(div().font_weight(FontWeight::BOLD).child("交易复盘"))
-                            .child(
-                                div()
-                                    .text_color(rgb(p.muted))
-                                    .text_sm()
-                                    .child(self.sessions[self.current].name.clone()),
-                            )
-                            .child(div().flex_1())
-                            .child(button(p, "replay-exit", false).child("退出回放").on_click(
-                                cx.listener(|app, _, window, cx| app.exit_trade_replay(window, cx)),
-                            )),
-                    )
-                    .child(
-                        row()
-                            .h(px(44.))
-                            .flex_shrink_0()
-                            .px(px(16.))
-                            .gap(px(8.))
-                            .border_b_1()
-                            .border_color(rgb(p.border))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(chart.instrument.label()),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(p.muted))
-                                    .child(Interval::from_ms(chart.interval_ms).unwrap().label()),
-                            )
-                            .child(play)
-                            .child(step)
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(p.accent))
-                                    .child(format!("{} UTC", clock.strftime("%Y-%m-%d %H:%M"))),
-                            )
-                            .when(!can_step, |r| {
-                                r.child(
+                FocusScope::new(&self.focus).root().size_full().child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .bg(rgb(p.background))
+                        .font_family("Geist")
+                        .text_color(rgb(p.text))
+                        .child(
+                            row()
+                                .h(px(49.))
+                                .flex_shrink_0()
+                                .px(px(16.))
+                                .pl(px(94.))
+                                .gap(px(12.))
+                                .border_b_1()
+                                .border_color(rgb(p.border))
+                                .child(div().font_weight(FontWeight::BOLD).child("交易复盘"))
+                                .child(
+                                    div()
+                                        .text_color(rgb(p.muted))
+                                        .text_sm()
+                                        .child(self.sessions[self.current].name.clone()),
+                                )
+                                .child(div().flex_1())
+                                .child(button(p, "replay-exit", false).child("退出回放").on_click(
+                                    cx.listener(|app, _, window, cx| {
+                                        app.exit_trade_replay(window, cx)
+                                    }),
+                                )),
+                        )
+                        .child(
+                            row()
+                                .h(px(44.))
+                                .flex_shrink_0()
+                                .px(px(16.))
+                                .gap(px(8.))
+                                .border_b_1()
+                                .border_color(rgb(p.border))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(chart.instrument.label()),
+                                )
+                                .child(
+                                    div().text_sm().text_color(rgb(p.muted)).child(
+                                        Interval::from_ms(chart.interval_ms).unwrap().label(),
+                                    ),
+                                )
+                                .child(play)
+                                .child(step)
+                                .child(
                                     div()
                                         .text_sm()
-                                        .text_color(rgb(p.muted))
-                                        .child("已到最后一根"),
+                                        .text_color(rgb(p.accent))
+                                        .child(format!("{} UTC", clock.strftime("%Y-%m-%d %H:%M"))),
                                 )
-                            })
-                            .when(gap, |r| {
-                                r.child(
-                                    div().text_sm().text_color(rgb(p.muted)).child("行情有缺口"),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_hidden()
-                            .child(replay.chart.clone()),
-                    )
-                    .child(self.fill_review(&replay.chart, true, cx)),
+                                .when(!can_step, |r| {
+                                    r.child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(p.muted))
+                                            .child("已到最后一根"),
+                                    )
+                                })
+                                .when(gap, |r| {
+                                    r.child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(p.muted))
+                                            .child("行情有缺口"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(replay.chart.clone()),
+                        )
+                        .child(self.fill_review(&replay.chart, true, cx))
+                        .children(self.appearance_dialog(cx)),
+                ),
             )
             .into_any_element()
     }

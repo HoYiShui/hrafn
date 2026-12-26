@@ -64,11 +64,18 @@ async function run(name, steps, expectedWatches, stateName = name) {
   await mkdir(directory);
   const reads = new Set();
   let writes = 0, watches = 0;
-  const result = name === 'status' ? {state:'failed', notice:'处理失败，请稍后再试。'} : reply;
+  const appearanceFixture = name === 'appearance-workspace';
+  const result = name === 'status' ? {state:'failed', notice:'处理失败，请稍后再试。'} : appearanceFixture
+    ? {...reply, text:reply.text + '\n\n> 复盘依据为 \x60risk.limit\x60，详见 [图表说明](https://example.com/)。'}
+    : reply;
   const message = {
     session_ref:sid, seq:1, event_ref, request_id:'ui-sample', received_at_ms:ts,
     text:'按图上的计划，如果只做 0.5 BTC，止损时会亏多少？也帮我核对一下盈亏比。', discussion, result,
   };
+  const pending = {session_ref:sid, event_ref:randomUUID(), seq:3, received_at_ms:ts+1000,
+    request_id:'ui-pending', text:'补充记录这笔虚构交易。', result:{state:'pending'}};
+  const fill = {fill_ref:randomUUID(), executed_at_ms:ts-8*hour+hour/2, price:'49319', quantity:'0.5',
+    side:'buy', fee:'1.25', fee_asset:'USDC', source:{record_ref:randomUUID(), revision:1}};
   const fixture = createServer((req,res) => {
     const {pathname:path, searchParams} = new URL(req.url, 'http://127.0.0.1');
     const send = (code, data) => {
@@ -86,7 +93,7 @@ async function run(name, steps, expectedWatches, stateName = name) {
     }
     if (path === `/v1/sessions/${sid}/messages`) {
       reads.add('messages');
-      return send(200, {schema_version:1, ...session, messages:[message], next_before:null});
+      return send(200, {schema_version:1, ...session, messages:appearanceFixture ? [message, pending] : [message], next_before:null});
     }
     if (path === `/v1/sessions/${other}/messages`) {
       return send(200, {schema_version:1, session_ref:other, name:'周线结构讨论', messages:[], next_before:null});
@@ -97,6 +104,18 @@ async function run(name, steps, expectedWatches, stateName = name) {
         tool_call_ref, tool_name:'get_candles', label:'查询 K 线', status:'succeeded', started_at_ms:ts, finished_at_ms:ts+495,
       }]};
       return send(200, {schema_version:1, kind:'result', event_ref, ...result, progress});
+    }
+    if (appearanceFixture && path === '/v1/results/ui-pending') {
+      reads.add('pending');
+      return send(200, {schema_version:1, kind:'result', event_ref:pending.event_ref, state:'pending',
+        progress:{stage:'processing', tools:[], can_stop:true}});
+    }
+    if (appearanceFixture && path === `/v1/sessions/${sid}/chart-fills`) {
+      reads.add('fills');
+      const from = Number(searchParams.get('from_ms'));
+      const through = Number(searchParams.get('through_ms'));
+      return send(200, {fills:from <= fill.executed_at_ms && fill.executed_at_ms <= through ? [fill] : [],
+        truncated:false});
     }
     if (path === `/v1/sessions/${sid}`) {
       ++watches;
@@ -115,13 +134,18 @@ async function run(name, steps, expectedWatches, stateName = name) {
       HRAFN_DESKTOP_BACKGROUND:'1', HRAFN_DESKTOP_STATE_DIR:state},
   });
   let stopped = false;
-  const timer = setTimeout(() => { stopped = child.kill('SIGTERM'); }, app ? 6500 : 45000);
+  const timer = setTimeout(() => { stopped = child.kill('SIGTERM'); }, app ? 6500 : appearanceFixture ? 75000 : 45000);
   try {
     const [code, signal] = await once(child, 'exit');
     if (app) assert(stopped && signal === 'SIGTERM', `app exited early ${code} ${signal}`);
     else assert.equal(code, 0, `${name} ${signal}`);
     assert.equal(writes, 0);
-    assert.equal(watches, 1 + expectedWatches, 'one automatic Watch read plus the requested panel reads');
+    if (appearanceFixture) {
+      assert(watches >= 1, 'the timeline loaded its Watch publications');
+      assert(reads.has('pending') && reads.has('fills'), 'pending result and chart fills were read');
+    } else {
+      assert.equal(watches, 1 + expectedWatches, 'one automatic Watch read plus the requested panel reads');
+    }
     for (const item of [...(app ? ['sessions'] : []),'messages','chart','result']) assert(reads.has(item), item);
     let previous;
     let size = [1184, 784];
@@ -149,38 +173,57 @@ else if (appearance) {
     'native-appearance,dark','appearance,system,dark,false',
     'native-appearance,light','appearance,system,light,false',
     'native-appearance,system','appearance,system,native,false',
-    'click,320,675','stroke,cmd-,','appearance,system,native,true',
-    'click,423,402','appearance,light,light,true','wait,200','shot,light-dialog',
+    'stroke,cmd-l','stroke,cmd-,','appearance,system,native,true',
+    'button,appearance-light','appearance,light,light,true','wait,200','shot,light-dialog',
     'stroke,escape','appearance,light,light,false',
-    'click,320,675','stroke,tab','stroke,left','assert,layout,0,504',
+    'stroke,cmd-l','stroke,tab','stroke,left','assert,layout,0,504',
     'stroke,right','assert,layout,0,480',
-    'click,1152,81','wait,220','click,996,126','stroke,escape',
-    'click,1006,81','wait,220','click,977,223','click,977,332','click,977,366',
+    'button,chart-settings-trigger','wait,220','click,996,126','stroke,escape',
+    'button,indicator-trigger','wait,220','button,study-boll','button,study-rsi','button,study-macd',
     'shot,light-indicators','stroke,escape','shot,light-wide',
     'down,700,350','shot,light-divider','drag,676,350','up,676,350','assert,layout,0,504',
     'down,676,350','drag,700,350','up,700,350','assert,layout,0,480',
-    'click,1120,32','wait,520','shot,light-watch',
+    'button,toggle-watch','wait,520','shot,light-watch',
     'stroke,escape','wait,160',
     'resize,912,624','wait,240','shot,light-narrow',
-    'click,662,32','shot,light-narrow-chart','click,612,32',
-    'resize,1184,784','wait,240','click,288,30','appearance,light,light,true',
-    'click,483,402','appearance,dark,dark,true','wait,200','shot,dark-dialog',
+    'button,图表','shot,light-narrow-chart','button,对话',
+    'resize,1184,784','wait,240','button,appearance','appearance,light,light,true',
+    'button,appearance-dark','appearance,dark,dark,true','wait,200','shot,dark-dialog',
     'stroke,escape','appearance,dark,dark,false','shot,dark-wide',
-    'click,1006,81','wait,220','shot,dark-indicators','stroke,escape',
-    'click,1120,32','wait,520','shot,dark-watch',
+    'button,indicator-trigger','wait,220','shot,dark-indicators','stroke,escape',
+    'button,toggle-watch','wait,520','shot,dark-watch',
     'stroke,escape','wait,160',
     'resize,912,624','wait,240','shot,dark-narrow',
-    'click,662,32','shot,dark-narrow-chart',
+    'button,图表','shot,dark-narrow-chart',
   ], 2);
   await run('appearance-restart', [
     'appearance,dark,dark,false','shot,restarted-dark',
     'stroke,cmd-,','appearance,dark,dark,true',
-    'click,556,402','appearance,system,native,true',
+    'button,appearance-system','appearance,system,native,true',
     'click,740,450','appearance,system,native,false',
   ], 0, 'appearance');
   await run('appearance-system-restart', [
     'appearance,system,native,false','shot,restarted-system',
   ], 0, 'appearance');
+  const conversationShots = (mode) => [
+    'stroke,cmd-k','commit,BTC',`shot,${mode}-session-search`,'stroke,escape',
+    'stroke,cmd-f','commit,548',`shot,${mode}-conversation-find`,'stroke,escape',
+  ];
+  const replayShots = (mode) => [
+    'button,fill-next',`shot,${mode}-fill-review`,'button,replay-from-fill',
+    'stroke,cmd-,',`appearance,${mode},${mode},true`,`shot,${mode}-replay-appearance`,
+    'stroke,escape',`appearance,${mode},${mode},false`,'button,replay-step',
+    `shot,${mode}-trade-replay`,'button,replay-exit',
+  ];
+  await run('appearance-workspace', [
+    'stroke,cmd-,','button,appearance-light','stroke,escape',
+    ...conversationShots('light'), ...replayShots('light'),
+    'button,水平线 · 单击标出支撑或阻力','click,891,329','shot,light-drawing',
+    'button,图形管理 · L','shot,light-layers','button,图形管理 · L',
+    'button,appearance','button,appearance-dark','stroke,escape',
+    ...conversationShots('dark'), ...replayShots('dark'),
+    'button,图形管理 · L','shot,dark-layers','button,图形管理 · L',
+  ]);
 } else {
   await run('service', [
     'shot,conversation','click,325,266','shot,tools','click,1120,32','wait,520','shot,follow',
