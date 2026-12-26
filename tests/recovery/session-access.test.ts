@@ -699,7 +699,10 @@ test("Session replaces and closes current memory while recovering its own origin
   const claim = app.claim();
   const search = app.reply(claim, [history_tool("search_context", { query: "均线周期用10" })]);
   const old_search = history_result(app.commit(app.register(claim, search, 0)));
-  assert.ok(old_search.matches.some((match: { source?: { record_ref: string } }) => match.source?.record_ref === original.record_ref));
+  const old_matches = old_search.matches.filter((match: { excerpt: string }) => match.excerpt === "均线周期用10");
+  assert.equal(old_matches.length, 1);
+  const original_sources = [old_matches[0], ...old_matches[0].sources ?? []];
+  assert.ok(original_sources.some(match => match.source?.record_ref === original.record_ref && match.source.revision === 1));
   assert.equal(app.complete(claim, search), "completed");
   const change = { target: { kind: "replace", record_ref: original.record_ref, expected_revision: 1 }, sources: from_current_input,
     quote, content: "均线周期用12" };
