@@ -2090,7 +2090,8 @@ test("Desktop shows original, revised and closed memory receipts with bidirectio
   const page = f.run(ops.get_session_messages, { session_ref, limit: 50 });
   assert.ok(page && page !== "item_too_large");
   for (const [index, event] of events.entries()) {
-    const memory = page.messages.find(row => row.event_ref === event)?.evidence?.memories?.[0];
+    const memory: import("../../src/contracts/session-dialogue.js").DialogueMemory | undefined =
+      page.messages.find(row => row.event_ref === event)?.evidence?.memories?.[0];
     assert.equal(memory?.quote, rows[index]);
     assert.equal(memory?.state, index === 2 ? "closed" : "revised");
     assert.equal(memory?.revision, index+1);

@@ -92,8 +92,11 @@ export function build_verdict(scenario, turns, watch_ref) {
     const turn = turns.get(scenario);
     const half = { BTC: '0.00723', ETH: '0.46895', SOL: '21.51' };
     const proposals = get_accepted(turn, 'create_proposal');
-    const terms = proposals.flatMap(row => row.args?.items ?? []);
-    checks.push(check('three_leg_proposal', proposals.length === 1 && terms.length === 3
+    const items = proposals.flatMap(row => row.args?.items ?? []);
+    const terms = items.filter(item => item.kind === 'order' && item.intent).map(item => item.intent);
+    const display = get_answer(turn);
+    checks.push(check('three_leg_proposal', proposals.length === 1 && items.length === 3 && terms.length === 3
+      && Object.keys(half).every(market => display.includes(`${market} 买入减仓 · 市价`))
       && Object.entries(half).every(([market, amount]) => terms.some(term => term.market === market && term.action === 'place'
         && term.side === 'buy' && term.position_effect === 'reduce' && term.method?.kind === 'market'
         && (term.quantity?.kind === 'absolute' && term.quantity.quantity === amount
