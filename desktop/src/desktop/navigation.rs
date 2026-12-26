@@ -20,7 +20,7 @@ actions!(
 pub(crate) fn bind_navigation_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-k", SearchSessions, Some("HrafnDesktop")),
-        KeyBinding::new("cmd-f", ReturnToConversation, Some("HrafnDesktop")),
+        KeyBinding::new("cmd-l", ReturnToConversation, Some("HrafnDesktop")),
         KeyBinding::new("escape", CloseNavigation, Some("SessionNavigation")),
         KeyBinding::new(
             "escape",

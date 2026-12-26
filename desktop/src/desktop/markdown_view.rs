@@ -1,0 +1,546 @@
+use super::{
+    layout::{ACCENT, INK, LIGHT, LINE, MUTED},
+    markdown::{BlockKind, Document, Line},
+};
+use gpui::{prelude::FluentBuilder, *};
+use pulldown_cmark::Alignment;
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+};
+
+struct Selection {
+    text: SharedString,
+    anchor: usize,
+    head: usize,
+    pressed: Option<Point<Pixels>>,
+    focus: FocusHandle,
+    _blur: Subscription,
+}
+
+impl Selection {
+    fn range(&self) -> Range<usize> {
+        self.anchor.min(self.head)..self.anchor.max(self.head)
+    }
+
+    fn clear(&mut self) {
+        self.anchor = 0;
+        self.head = 0;
+        self.pressed = None;
+    }
+
+    fn update_text(&mut self, text: SharedString) {
+        let end = self.range().end;
+        if self.text.get(..end) != text.get(..end) {
+            self.clear();
+        }
+        self.text = text;
+    }
+}
+
+struct LaidLine {
+    layout: TextLayout,
+    bytes: Range<usize>,
+    bounds: Bounds<Pixels>,
+    clip: Bounds<Pixels>,
+}
+
+fn index_at(
+    lines: &[LaidLine],
+    text: &str,
+    position: Point<Pixels>,
+    nearest: bool,
+) -> Option<usize> {
+    let line = lines
+        .iter()
+        .find(|line| line.bounds.contains(&position) && line.clip.contains(&position))
+        .or_else(|| {
+            nearest
+                .then(|| {
+                    lines.iter().min_by_key(|line| {
+                        let x = (line.bounds.left() - position.x)
+                            .max(position.x - line.bounds.right())
+                            .max(px(0.));
+                        let y = (line.bounds.top() - position.y)
+                            .max(position.y - line.bounds.bottom())
+                            .max(px(0.));
+                        y * 2. + x
+                    })
+                })
+                .flatten()
+        })?;
+    let at = match line.layout.index_for_position(position) {
+        Ok(at) | Err(at) => at.min(line.bytes.len()),
+    };
+    let mut at = line.bytes.start + at;
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    Some(at)
+}
+
+#[derive(Clone, Default)]
+pub(super) struct FindMarks {
+    pub ranges: Vec<Range<usize>>,
+    pub active: Option<Range<usize>>,
+    pub reveal: Option<(usize, Rc<Cell<bool>>)>,
+}
+
+#[derive(IntoElement)]
+pub(super) struct MarkdownText {
+    pub id: ElementId,
+    pub document: Rc<Document>,
+    pub scroll: ListState,
+    pub find: FindMarks,
+    pub reply: bool,
+}
+
+impl RenderOnce for MarkdownText {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state(self.id.clone(), cx, |window, cx| {
+            let focus = cx.focus_handle();
+            let blur = cx.on_blur(&focus, window, |s: &mut Selection, _, cx| {
+                s.clear();
+                cx.notify();
+            });
+            Selection {
+                text: self.document.text.clone(),
+                anchor: 0,
+                head: 0,
+                pressed: None,
+                focus,
+                _blur: blur,
+            }
+        });
+        if state.read(cx).text != self.document.text {
+            state.update(cx, |selection, _| {
+                selection.update_text(self.document.text.clone())
+            });
+        }
+        let selection = state.read(cx);
+        let selected = selection.range();
+        let laid = Rc::new(RefCell::new(Vec::new()));
+        let renderer = Lines {
+            text: &self.document.text,
+            selected: &selected,
+            find: &self.find,
+            laid: &laid,
+            scroll: &self.scroll,
+        };
+        let body = div()
+            .id(self.id)
+            .relative()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(9.))
+            .role(Role::Paragraph)
+            .aria_label(self.document.text.clone())
+            .cursor(CursorStyle::IBeam)
+            .track_focus(&selection.focus)
+            .children(self.document.blocks.iter().enumerate().map(|(i, block)| {
+                let inner = match &block.kind {
+                    BlockKind::Paragraph(line) => renderer.line(line),
+                    BlockKind::Heading(level, line) => renderer
+                        .line(line)
+                        .text_size(px(match level {
+                            1 => 24.,
+                            2 => 21.,
+                            3 => 18.,
+                            _ => 16.,
+                        }))
+                        .line_height(px(if *level < 3 { 30. } else { 25. }))
+                        .font_weight(FontWeight::SEMIBOLD),
+                    BlockKind::Code(language, line) => div()
+                        .w_full()
+                        .min_w_0()
+                        .rounded(px(8.))
+                        .bg(rgb(LIGHT))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .px(px(11.))
+                        .py(px(8.))
+                        .when(!language.is_empty(), |block| {
+                            block.child(
+                                div()
+                                    .text_color(rgb(MUTED))
+                                    .text_size(px(11.))
+                                    .line_height(px(18.))
+                                    .child(language.clone()),
+                            )
+                        })
+                        .child(
+                            renderer
+                                .line(line)
+                                .font_family("Menlo")
+                                .text_size(px(13.))
+                                .line_height(px(20.)),
+                        ),
+                    BlockKind::Rule => div().h(px(1.)).w_full().bg(rgb(LINE)),
+                    BlockKind::Table(alignment, rows) => div().w_full().min_w_0().child(
+                        div()
+                            .id(("markdown-table", i))
+                            .w_full()
+                            .overflow_x_scroll()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(alignment.len() as f32 * 82.))
+                                    .children(rows.iter().enumerate().map(|(index, cells)| {
+                                        div()
+                                            .flex()
+                                            .w_full()
+                                            .when(index > 0, |row| {
+                                                row.border_t_1().border_color(rgb(LINE))
+                                            })
+                                            .when(index == 0, |row| {
+                                                row.bg(rgb(LIGHT)).font_weight(FontWeight::SEMIBOLD)
+                                            })
+                                            .children(cells.iter().enumerate().map(
+                                                |(column, line)| {
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .px(px(9.))
+                                                        .py(px(5.))
+                                                        .when(column > 0, |cell| {
+                                                            cell.border_l_1()
+                                                                .border_color(rgb(LINE))
+                                                        })
+                                                        .child(
+                                                            renderer
+                                                                .line(line)
+                                                                .text_size(px(13.))
+                                                                .line_height(px(20.))
+                                                                .text_align(
+                                                                    match alignment.get(column) {
+                                                                        Some(Alignment::Right) => {
+                                                                            TextAlign::Right
+                                                                        }
+                                                                        Some(Alignment::Center) => {
+                                                                            TextAlign::Center
+                                                                        }
+                                                                        _ => TextAlign::Left,
+                                                                    },
+                                                                ),
+                                                        )
+                                                },
+                                            ))
+                                    })),
+                            ),
+                    ),
+                };
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pl(px(block.indent as f32 * 12.))
+                    .when(block.quote > 0, |outer| {
+                        outer
+                            .border_l(px((block.quote.min(3) + 1) as f32))
+                            .border_color(rgb(0xbfc8e9))
+                            .pl(px(11. + block.indent as f32 * 12.))
+                            .text_color(rgb(MUTED))
+                    })
+                    .child(inner)
+            }));
+        let down = state.clone();
+        let keys = state.clone();
+        let mouse = laid.clone();
+        let links = self.document.clone();
+        let scroll = self.scroll;
+        let body = body
+            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                let Some(index) =
+                    index_at(&mouse.borrow(), &down.read(cx).text, event.position, false)
+                else {
+                    return;
+                };
+                scroll.set_follow_mode(FollowMode::Normal);
+                down.update(cx, |selection, cx| {
+                    window.focus(&selection.focus, cx);
+                    if !event.modifiers.shift {
+                        selection.anchor = index;
+                    }
+                    selection.head = index;
+                    selection.pressed = Some(event.position);
+                    window.prevent_default();
+                    cx.notify();
+                });
+            })
+            .on_key_down(move |event, _, cx| {
+                let stroke = &event.keystroke;
+                if !stroke.modifiers.secondary(cx) || stroke.modifiers.alt {
+                    return;
+                }
+                match stroke.key.as_str() {
+                    "c" => {
+                        let selection = keys.read(cx);
+                        if let Some(text) = selection
+                            .text
+                            .get(selection.range())
+                            .filter(|s| !s.is_empty())
+                        {
+                            super::conversation_actions::copy_text(cx, text.into());
+                        }
+                    }
+                    "a" => keys.update(cx, |selection, cx| {
+                        selection.anchor = 0;
+                        selection.head = selection.text.len();
+                        cx.notify();
+                    }),
+                    _ => return,
+                }
+                cx.stop_propagation();
+            })
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        let drag = state.clone();
+                        let drag_lines = laid.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            let selection = drag.read(cx);
+                            if phase == DispatchPhase::Bubble
+                                && event.dragging()
+                                && selection.pressed.is_some()
+                                && let Some(index) = index_at(
+                                    &drag_lines.borrow(),
+                                    &selection.text,
+                                    event.position,
+                                    true,
+                                )
+                                && index != selection.head
+                            {
+                                drag.update(cx, |selection, cx| {
+                                    selection.head = index;
+                                    cx.notify();
+                                });
+                            }
+                        });
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                                return;
+                            }
+                            let selection = state.read(cx);
+                            let Some(origin) = selection.pressed else {
+                                return;
+                            };
+                            let click = (origin.x - event.position.x).abs() <= px(3.)
+                                && (origin.y - event.position.y).abs() <= px(3.);
+                            let url = (click
+                                && selection.range().is_empty()
+                                && !event.modifiers.shift)
+                                .then(|| {
+                                    index_at(&laid.borrow(), &selection.text, event.position, false)
+                                })
+                                .flatten()
+                                .and_then(|index| link_at(&links, index));
+                            state.update(cx, |selection, _| selection.pressed = None);
+                            if let Some(url) = url {
+                                cx.open_url(url);
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_full()
+                .top_0()
+                .left_0(),
+            );
+        #[cfg(feature = "progress-replay")]
+        let body = if self.reply {
+            use super::replay::{PaintedKind, paint_probe};
+            body.child(paint_probe(PaintedKind::Reply, self.document.text.clone()))
+                .children(
+                    self.document
+                        .text
+                        .get(selected)
+                        .filter(|s| !s.is_empty())
+                        .map(|text| paint_probe(PaintedKind::Selection, text.to_owned())),
+                )
+        } else {
+            body
+        };
+        #[cfg(not(feature = "progress-replay"))]
+        let _ = self.reply;
+        body
+    }
+}
+
+fn link_at(document: &Document, index: usize) -> Option<&str> {
+    let line = document.blocks.iter().find_map(|block| match &block.kind {
+        BlockKind::Heading(_, line) | BlockKind::Paragraph(line) => {
+            line.bytes.contains(&index).then_some(line)
+        }
+        BlockKind::Table(_, rows) => rows
+            .iter()
+            .flatten()
+            .find(|line| line.bytes.contains(&index)),
+        _ => None,
+    })?;
+    line.spans.iter().find_map(|span| {
+        let url = span.style.link.as_deref()?;
+        (span.bytes.contains(&index) && (url.starts_with("https://") || url.starts_with("http://")))
+            .then_some(url)
+    })
+}
+
+struct Lines<'a> {
+    text: &'a str,
+    selected: &'a Range<usize>,
+    find: &'a FindMarks,
+    laid: &'a Rc<RefCell<Vec<LaidLine>>>,
+    scroll: &'a ListState,
+}
+
+impl Lines<'_> {
+    fn line(&self, line: &Line) -> Div {
+        let bytes = line.bytes.clone();
+        let mut edges = vec![bytes.start, bytes.end];
+        let matches = self.find.ranges.as_slice();
+        let relevant = &matches[matches.partition_point(|range| range.end <= bytes.start)
+            ..matches
+                .partition_point(|range| range.start < bytes.end)
+                .max(matches.partition_point(|range| range.end <= bytes.start))];
+        for range in line
+            .spans
+            .iter()
+            .map(|span| &span.bytes)
+            .chain(relevant)
+            .chain([self.selected])
+        {
+            let start = range.start.max(bytes.start);
+            let end = range.end.min(bytes.end);
+            if start < end {
+                edges.extend([start, end]);
+            }
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        let mut highlights = Vec::new();
+        let mut fonts = Vec::new();
+        let mut spans = line.spans.iter().peekable();
+        let mut found = relevant.iter().peekable();
+        for edge in edges.windows(2) {
+            let start = edge[0];
+            while spans.peek().is_some_and(|span| span.bytes.end <= start) {
+                spans.next();
+            }
+            while found.peek().is_some_and(|range| range.end <= start) {
+                found.next();
+            }
+            let style = spans
+                .peek()
+                .filter(|span| span.bytes.contains(&start))
+                .map(|span| &span.style);
+            let range = start - bytes.start..edge[1] - bytes.start;
+            let code = style.is_some_and(|s| s.code);
+            let link = style.is_some_and(|s| s.link.is_some());
+            let background = if self.selected.contains(&start) {
+                Some(0xcde2ee)
+            } else if self
+                .find
+                .active
+                .as_ref()
+                .is_some_and(|r| r.contains(&start))
+            {
+                Some(0xffc16b)
+            } else if found.peek().is_some_and(|r| r.contains(&start)) {
+                Some(0xffecac)
+            } else {
+                code.then_some(0xe9ebf3)
+            };
+            if code {
+                fonts.push((range.clone(), "Menlo".into()));
+            }
+            if style.is_some() || background.is_some() {
+                highlights.push((
+                    range,
+                    HighlightStyle {
+                        color: if link {
+                            Some(rgb(ACCENT).into())
+                        } else {
+                            code.then_some(rgb(INK).into())
+                        },
+                        font_weight: style
+                            .is_some_and(|s| s.strong > 0)
+                            .then_some(FontWeight::BOLD),
+                        font_style: style
+                            .is_some_and(|s| s.italic > 0)
+                            .then_some(FontStyle::Italic),
+                        underline: link.then_some(UnderlineStyle {
+                            thickness: px(1.),
+                            color: None,
+                            wavy: false,
+                        }),
+                        strikethrough: style.is_some_and(|s| s.strike > 0).then_some(
+                            StrikethroughStyle {
+                                thickness: px(1.),
+                                color: None,
+                            },
+                        ),
+                        background_color: background.map(|c| rgb(c).into()),
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+        let text = StyledText::new(self.text[bytes.clone()].to_owned())
+            .with_highlights(highlights)
+            .with_font_family_overrides(fonts);
+        let layout = text.layout().clone();
+        let laid = self.laid.clone();
+        let scroll = self.scroll.clone();
+        let reveal = self
+            .find
+            .active
+            .as_ref()
+            .filter(|active| bytes.contains(&active.start))
+            .and_then(|active| {
+                self.find
+                    .reveal
+                    .as_ref()
+                    .map(|(row, pending)| (*row, active.start - bytes.start, pending.clone()))
+            });
+        div().relative().w_full().min_w_0().child(text).child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, cx| {
+                    if let Some((row, byte, pending)) =
+                        reveal.filter(|(_, _, pending)| pending.get())
+                        && let Some(position) = layout.position_for_index(byte)
+                    {
+                        cx.defer(move |cx| {
+                            if pending.get()
+                                && let Some(bounds) = scroll.bounds_for_item(row)
+                            {
+                                pending.set(false);
+                                scroll.scroll_to(ListOffset {
+                                    item_ix: row,
+                                    offset_in_item: (position.y - bounds.top() - px(18.))
+                                        .max(px(0.)),
+                                });
+                                cx.refresh_windows();
+                            }
+                        });
+                    }
+                    laid.borrow_mut().push(LaidLine {
+                        layout,
+                        bytes,
+                        bounds,
+                        clip: window.content_mask().bounds,
+                    });
+                },
+            )
+            .absolute()
+            .size_full()
+            .top_0()
+            .left_0(),
+        )
+    }
+}

@@ -55,6 +55,8 @@ impl Session {
         self.result_poll.disconnected = false;
         self.generation_stop = Default::default();
         self.conversation.clear();
+        self.find.revoke_access();
+        self.message_actions = Default::default();
         self.agent_layer.clear_source();
         self.watch.revoke_access();
         self.history_chart = None;

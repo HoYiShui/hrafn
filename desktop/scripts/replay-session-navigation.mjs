@@ -67,14 +67,14 @@ await replay('02-restart', [
   'right,90,115', 'wait,180', 'click,135,198', 'nav,rows,趋势跟踪/BTC 复盘',
   'shot,restored', 'resize,912,650', 'shot,narrow',
   'click,248,30', 'nav,sidebar,hidden', 'resize,760,650', 'shot,compact',
-  'key,cmd-f', 'nav,focus,composer',
+  'key,cmd-l', 'nav,focus,composer',
   'click,150,30', 'nav,focus,search', 'shot,compact-picker',
   'key,down', 'key,down', 'key,enter', 'nav,active,BTC 复盘', 'nav,focus,composer',
   'key,cmd-k', 'commit,趋势跟踪', 'nav,rows,趋势跟踪', 'key,enter',
-  'nav,active,趋势跟踪', 'nav,sidebar,hidden', 'key,cmd-f', 'nav,focus,composer',
+  'nav,active,趋势跟踪', 'nav,sidebar,hidden', 'key,cmd-l', 'nav,focus,composer',
   'click,620,30', 'nav,chart-focus,on', 'shot,narrow-chart-focus',
   'key,cmd-k', 'nav,focus,search', 'key,escape', 'nav,chart-focus,on',
-  'key,cmd-f', 'nav,chart-focus,off', 'nav,sidebar,hidden', 'nav,focus,composer',
+  'key,cmd-l', 'nav,chart-focus,off', 'nav,sidebar,hidden', 'nav,focus,composer',
   'shot,narrow-conversation',
 ]);
 assert.equal((await readMetadata())['offline:trend-discussion'].archived, false);

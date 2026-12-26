@@ -119,7 +119,16 @@ cargo build --locked --features progress-replay --example window
 )
 ```
 
-系统不能截图时，可在支持 Metal 的图形会话中用下面的命令保存 GPUI 客户区绘制结果。仅示例使用 `replay-gpu`。这条路径不含系统窗口按钮、输入法候选窗或显示器呈现时间，不能代替可见窗口的刷新基准。
+消息阅读回放使用合成会话，检查 Markdown、选字复制、悬停操作、工具分组、草稿和焦点隔离、查找与历史问题跳转，以及输入框随行数伸缩。指定新目录即可保存宽窗、窄窗和流式选字画面。进度回放使用本地回环服务。
+
+```sh
+cargo build --locked --features progress-replay,replay-gpu --example window
+target/debug/examples/window --reading-replay target/reading-wide
+target/debug/examples/window --reading-replay target/reading-narrow --narrow
+target/debug/examples/window --progress-replay --capture=target/reading-stream
+```
+
+锁屏时，只要 Metal 仍可用，就能保存 GPUI 客户区绘制结果。`replay-gpu` 仅供示例使用。画面只覆盖应用客户区，显示器呈现时间和系统输入法候选窗需在可见窗口另行验证。
 
 ```sh
 cargo build --locked --features replay-gpu --example window

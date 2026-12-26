@@ -1,11 +1,11 @@
 #[cfg(feature = "progress-replay")]
 use super::replay::{PaintedKind, paint_probe};
 use super::{
-    layout::{ACCENT, INK, LIGHT, LINE, MUTED, NEGATIVE, POSITIVE, WHITE, button, raven, row},
-    selection::MessageText,
+    layout::{ACCENT, INK, LIGHT, LINE, MUTED, NEGATIVE, WHITE, button, raven, row},
+    markdown_view::MarkdownText,
     *,
 };
-use crate::api::{MessageState, ToolStatus};
+use crate::api::MessageState;
 
 pub(super) struct Timeline {
     desktop: WeakEntity<Desktop>,
@@ -145,25 +145,36 @@ impl Desktop {
     pub(super) fn render_result(
         &self,
         index: usize,
+        row_index: usize,
         message: &Message,
         desktop: &Entity<Self>,
     ) -> Div {
         let Some(id) = &message.identity else {
             return div();
         };
-        let mut result = div().w_full().min_w_0().flex().flex_col().gap(px(8.));
-        let text: Option<SharedString> = match &message.state {
-            MessageState::Reply { text } => Some(text.clone().into()),
-            _ => message.progress.preview().cloned(),
-        };
+        let mut result = div()
+            .group(conversation_actions::REPLY_HOVER)
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.));
         result = result.child(
             row()
-                .gap(px(6.))
-                .text_color(rgb(INK))
-                .text_size(px(14.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(raven(21.))
-                .child("Hrafn"),
+                .w_full()
+                .min_w_0()
+                .h(px(25.))
+                .justify_between()
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .text_color(rgb(INK))
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(raven(21.))
+                        .child("Hrafn"),
+                )
+                .child(self.message_actions(index, message, find::Part::Reply, desktop)),
         );
         let status = match &message.state {
             MessageState::Received => Some("已收件 · 等待处理"),
@@ -188,108 +199,18 @@ impl Desktop {
                     .child(status.to_owned()),
             );
         }
-        if let Some(latest) = message
-            .progress
-            .tools
-            .iter()
-            .rev()
-            .find(|tool| tool.status == ToolStatus::Running)
-            .or_else(|| message.progress.tools.last())
-        {
-            let event = id.event_ref;
-            let desktop = desktop.clone();
-            let expanded = message.progress.expanded;
-            let summary = format!(
-                "{} {} · {}{}",
-                if expanded { "▾" } else { "▸" },
-                latest.label().unwrap_or_default(),
-                tool_status(latest.status),
-                if message.progress.tools.len() > 1 {
-                    format!(" · {} 个调用", message.progress.tools.len())
-                } else {
-                    String::new()
-                }
-            );
-            let tone = match latest.status {
-                ToolStatus::Running => ACCENT,
-                ToolStatus::Succeeded => POSITIVE,
-                ToolStatus::Failed | ToolStatus::ResponseLost => NEGATIVE,
-            };
-            let activity = button(format!("activity-{event}"), false)
-                .relative()
-                .role(Role::Button)
-                .aria_expanded(expanded)
-                .h(px(28.))
-                .bg(rgb(LIGHT))
-                .gap(px(7.))
-                .child(div().size(px(6.)).rounded_full().bg(rgb(tone)))
-                .child(summary.clone());
-            #[cfg(feature = "progress-replay")]
-            let activity = activity.child(paint_probe(PaintedKind::Tool, summary));
-            result = result.child(
-                row().child(
-                    activity
-                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                        .on_click(move |_, _, cx| {
-                            desktop.update(cx, |app, cx| {
-                                if app.current == index
-                                    && app.sessions[index].conversation.toggle_activity(event)
-                                {
-                                    app.invalidate_timeline(index, cx);
-                                }
-                            });
-                        }),
-                ),
-            );
-            if expanded {
-                for tool in &message.progress.tools {
-                    let started = jiff::Timestamp::from_millisecond(tool.started_at_ms)
-                        .map(|time| format!("{} UTC", time.strftime("%H:%M:%S")))
-                        .unwrap_or_default();
-                    let duration = tool
-                        .finished_at_ms
-                        .map(|end| {
-                            format!(" · {} ms", end.saturating_sub(tool.started_at_ms).max(0))
-                        })
-                        .unwrap_or_default();
-                    let label = format!(
-                        "{} · {} · {started}{duration}",
-                        tool.label().unwrap_or_default(),
-                        tool_status(tool.status)
-                    );
-                    let detail = div()
-                        .relative()
-                        .ml(px(11.))
-                        .pl(px(12.))
-                        .border_l_1()
-                        .border_color(rgb(LINE))
-                        .text_size(px(12.))
-                        .line_height(px(18.))
-                        .text_color(rgb(MUTED))
-                        .child(label.clone());
-                    #[cfg(feature = "progress-replay")]
-                    let detail = detail.child(paint_probe(PaintedKind::Detail, label));
-                    result = result.child(detail);
-                }
-            }
-        }
-        if let Some(text) = text {
-            result = result.child(MessageText {
+        result = result.children(super::activity::tool_activity(index, message, desktop));
+        if let Some(document) = message.reply_document() {
+            result = result.child(MarkdownText {
                 id: format!("reply-{}", id.event_ref).into(),
-                text,
+                document,
                 scroll: self.sessions[index].conversation.scroll.clone(),
-                bold: true,
+                find: self.sessions[index]
+                    .find
+                    .marks(message.id(), find::Part::Reply, row_index),
+                reply: true,
             });
         }
         result
-    }
-}
-
-fn tool_status(status: ToolStatus) -> &'static str {
-    match status {
-        ToolStatus::Running => "运行中",
-        ToolStatus::Succeeded => "已完成",
-        ToolStatus::Failed => "失败",
-        ToolStatus::ResponseLost => "结果未收到",
     }
 }

@@ -1,4 +1,20 @@
 use super::*;
+#[cfg(feature = "replay-gpu")]
+mod reading;
+#[cfg(feature = "replay-gpu")]
+pub(crate) use reading::run_reading;
+
+pub(super) fn copy_text(cx: &mut App, text: String) {
+    if cx.has_global::<ReplayClipboard>() {
+        cx.global_mut::<ReplayClipboard>().0 = text;
+    } else {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+}
+
+#[derive(Default)]
+struct ReplayClipboard(String);
+impl Global for ReplayClipboard {}
 use ely_core::{
     Assets,
     theme::{Mode, Theme},
@@ -25,6 +41,8 @@ pub(super) enum PaintedKind {
     Selection,
     Follow,
     Reconnecting,
+    ChatControl,
+    Composer,
 }
 
 #[derive(Clone)]
@@ -206,6 +224,27 @@ fn draw(handle: AnyWindowHandle, cx: &mut AsyncApp) -> Vec<Painted> {
         .unwrap()
 }
 
+fn save_frame(handle: AnyWindowHandle, cx: &mut AsyncApp, path: &std::path::Path) {
+    #[cfg(feature = "replay-gpu")]
+    {
+        draw(handle, cx);
+        handle
+            .update(cx, |_, window, _| {
+                window
+                    .render_to_image()
+                    .expect("Metal capture")
+                    .save(path)
+                    .unwrap();
+            })
+            .unwrap();
+    }
+    #[cfg(not(feature = "replay-gpu"))]
+    {
+        let _ = (handle, cx, path);
+        panic!("Frame capture requires --features replay-gpu");
+    }
+}
+
 async fn wait_for_paint(
     handle: AnyWindowHandle,
     cx: &mut AsyncApp,
@@ -353,6 +392,7 @@ async fn replay(
     cx: &mut AsyncApp,
     fixture: &Mutex<Fixture>,
     legacy: bool,
+    capture: Option<&std::path::Path>,
 ) {
     let window = handle.into();
     let scroll = read_scroll(handle, cx);
@@ -416,24 +456,35 @@ async fn replay(
             wait_for_paint(window, cx, PaintedKind::Reply, "继续核对公开数据").await;
             wait_for_paint(window, cx, PaintedKind::Selection, &selected.text).await;
             assert_eq!(scroll.logical_scroll_top(), selection_anchor);
-            handle
-                .update(cx, |_, window, cx| {
-                    let position = scroll.viewport_bounds().center();
-                    window.dispatch_event(
-                        PlatformInput::Scroll(ScrollEvent {
-                            position,
-                            delta: ScrollDelta::Pixels(point(px(0.), px(460.))),
-                            ..Default::default()
-                        }),
-                        cx,
-                    );
-                })
-                .unwrap();
-            draw(window, cx);
+            if round == 0
+                && let Some(output) = capture
+            {
+                save_frame(window, cx, &output.join("stream-selection.png"));
+            }
+            // Give the virtual list a frame between wheel events to measure older rows.
+            for _ in 0..8 {
+                if scroll.logical_scroll_top().item_ix < 45 {
+                    break;
+                }
+                handle
+                    .update(cx, |_, window, cx| {
+                        let position = scroll.viewport_bounds().center();
+                        window.dispatch_event(
+                            PlatformInput::Scroll(ScrollEvent {
+                                position,
+                                delta: ScrollDelta::Pixels(point(px(0.), px(460.))),
+                                ..Default::default()
+                            }),
+                            cx,
+                        );
+                    })
+                    .unwrap();
+                draw(window, cx);
+            }
             let old_anchor = scroll.logical_scroll_top();
             assert!(
                 old_anchor.item_ix < 45,
-                "must be reading the authorized history"
+                "must be reading the authorized history at {old_anchor:?}"
             );
             publish(
                 fixture,
@@ -484,7 +535,7 @@ async fn replay(
         fixture.lock().unwrap().disconnect = false;
         let final_reply =
             wait_for_paint(window, cx, PaintedKind::Reply, "约 712 美元，已核对").await;
-        assert!(final_reply.text.ends_with("`**保留星号**`"));
+        assert!(final_reply.text.ends_with("**保留星号**"));
         assert!(
             fixture
                 .lock()
@@ -543,6 +594,17 @@ async fn replay(
 
 pub(crate) fn run() {
     let args = std::env::args().collect::<Vec<_>>();
+    let capture = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--capture="))
+        .map(std::path::PathBuf::from);
+    if let Some(output) = &capture {
+        assert!(
+            cfg!(feature = "replay-gpu"),
+            "--capture requires --features replay-gpu"
+        );
+        std::fs::create_dir(output).expect("new screenshot directory");
+    }
     let legacy = args.iter().any(|arg| arg == "--legacy");
     let narrow = args.iter().any(|arg| arg == "--narrow");
     let (width, height) = if narrow { (912., 624.) } else { (1184., 784.) };
@@ -604,7 +666,7 @@ pub(crate) fn run() {
                 )
                 .unwrap();
             cx.spawn(async move |cx| {
-                replay(handle, cx, &fixture, legacy).await;
+                replay(handle, cx, &fixture, legacy, capture.as_deref()).await;
                 // Stop the headless loop without starting the AppKit desktop run loop.
                 std::process::exit(0);
             })

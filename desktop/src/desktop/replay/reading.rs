@@ -1,0 +1,385 @@
+use super::*;
+use std::path::{Path, PathBuf};
+
+const REPLY: &str = "# 风险复盘\n\n约 **712 美元**，见 *图表标注* 和 `risk.limit`。\n\n> 以原行情截止时间为准。\n\n1. 核对止损\n2. 记录滑点\n\n| 项目 | 说明 | 数值 |\n| --- | --- | ---: |\n| 风险 | 仅供讨论 | 712 |\n| 备注 | [资料](https://example.com/) | ~~750~~ |\n\n```text\nplan = reference_only\n```";
+const QUESTION: &str = "按原图表语境复核这笔虚构交易的计划风险。";
+const LATE_MATCH: &str = "深处目标";
+const SOURCE: Uuid = Uuid::from_u128(90);
+
+pub(crate) fn run_reading() {
+    let output = PathBuf::from(std::env::args().nth(2).expect("new screenshot directory"));
+    std::fs::create_dir(&output).unwrap();
+    let narrow = std::env::args().any(|arg| arg == "--narrow");
+    let viewport = if narrow {
+        size(px(912.), px(624.))
+    } else {
+        size(px(1184.), px(784.))
+    };
+    Application::with_platform(gpui_platform::current_platform(true)).with_assets(Assets).run(move |cx| {
+        ely_core::init(cx).unwrap();
+        cx.text_system().add_fonts(vec![Cow::Borrowed(include_bytes!("../../../assets/Geist.ttf"))]).unwrap();
+        Theme::set_mode_now(Mode::Light, cx);
+        Theme::update(cx, |theme| theme.font_family = "Geist".into());
+        cx.set_global(Frame::default());
+        cx.set_global(ReplayClipboard::default());
+        let handle = cx.open_window(WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(Point::default(), viewport))),
+            show: false,
+            focus: false,
+            ..Default::default()
+        }, |window, cx| cx.new(|cx| {
+            let mut app = Desktop::empty(cx);
+            app.add_session("合成会话 · 复盘".into(), None, window, cx);
+            app.add_session("合成会话 · 草稿".into(), None, window, cx);
+            app.workspace.select_pane(Pane::Chat);
+            let session = &mut app.sessions[0];
+            session.conversation.merge(history_message(30, json!({"state":"no_reply"})));
+            let long = format!("{REPLY}\n\n{}\n\n{LATE_MATCH}，仍属同一条回答。\n\n再次核对{LATE_MATCH}。", "\n\n这里是早期的分析记录，足够长才能验证段落的滚动定位。".repeat(26));
+            let result = json!({"state":"reply", "text":long});
+            let cutoff = 1_720_000_000_000;
+            let mark = Annotation::Position(crate::annotation::Position {
+                direction: crate::annotation::Direction::Long,
+                start_ms: cutoff - 22 * crate::annotation::HOUR,
+                end_ms: cutoff - 14 * crate::annotation::HOUR,
+                entry: crate::annotation::Price::from_dollars(96_680),
+                take_profit: crate::annotation::Price::from_dollars(97_050),
+                stop_loss: crate::annotation::Price::from_dollars(96_495),
+            });
+            let discussion = Discussion::btc(cutoff, vec![mark]);
+            let observation = session.conversation.begin_read();
+            session.conversation.merge(Message::from_history(serde_json::from_value(json!({
+                "session_ref":SESSION,"event_ref":SOURCE,"seq":90,"request_id":"reading-source",
+                "text":QUESTION,"discussion":discussion,"result":{"state":"pending"},
+            })).unwrap(), observation));
+            let mut calls = tools("succeeded").as_array().unwrap().clone();
+            calls.push(json!({"tool_call_ref":Uuid::from_u128(1101),"tool_name":"get_market_snapshot","label":"查询市场快照","status":"failed","started_at_ms":1730000000000_i64,"finished_at_ms":1730000000200_i64}));
+            let observation = session.conversation.begin_read();
+            let read = serde_json::from_value(json!({"schema_version":1,"kind":"result","event_ref":SOURCE,
+                "state":"reply","text":result["text"],"progress":{"stage":"completed","tools":calls}})).unwrap();
+            session.conversation.update_result("reading-source", SOURCE, crate::api::ResultRead::Found(read), crate::api::ResultProtocol::Progress, observation);
+            session.conversation.scroll.set_follow_mode(FollowMode::Normal);
+            session.conversation.scroll.scroll_to(ListOffset { item_ix: 1, offset_in_item: px(0.) });
+            app.focus_composer(window, cx);
+            app
+        })).unwrap();
+        cx.spawn(async move |cx| {
+            replay_reading(handle, cx, &output, viewport).await;
+            std::process::exit(0);
+        }).detach();
+    });
+}
+
+fn key(window: AnyWindowHandle, cx: &mut AsyncApp, key: &'static str) {
+    window
+        .update(cx, |_, window, cx| {
+            window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+        })
+        .unwrap();
+}
+
+fn type_text(window: AnyWindowHandle, cx: &mut AsyncApp, text: &str) {
+    window
+        .update(cx, |_, window, cx| {
+            assert!(window.dispatch_keystroke(
+                Keystroke {
+                    key: "a".into(),
+                    key_char: Some(text.into()),
+                    modifiers: Modifiers::default()
+                },
+                cx
+            ));
+        })
+        .unwrap();
+}
+
+fn hover(window: AnyWindowHandle, cx: &mut AsyncApp, position: Point<Pixels>) {
+    window
+        .update(cx, |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+}
+
+fn shot(
+    window: AnyWindowHandle,
+    cx: &mut AsyncApp,
+    output: &Path,
+    name: &str,
+    viewport: Size<Pixels>,
+) {
+    window
+        .update(cx, |_, window, _| {
+            assert_eq!(window.viewport_size(), viewport)
+        })
+        .unwrap();
+    save_frame(window, cx, &output.join(format!("{name}.png")));
+}
+
+async fn replay_reading(
+    handle: WindowHandle<Desktop>,
+    cx: &mut AsyncApp,
+    output: &Path,
+    viewport: Size<Pixels>,
+) {
+    let window: AnyWindowHandle = handle.into();
+    let body = wait_for_paint(window, cx, PaintedKind::Reply, "风险复盘").await;
+    let activity = wait_for_paint(
+        window,
+        cx,
+        PaintedKind::Tool,
+        "2 次工具调用 · 1 完成 · 1 异常",
+    )
+    .await;
+    shot(window, cx, output, "01-markdown", viewport);
+    click(window, cx, activity.bounds.center());
+    wait_for_paint(window, cx, PaintedKind::Detail, "查询市场快照 · 失败").await;
+    wait_for_paint(window, cx, PaintedKind::Detail, "查询 K 线 · 已完成").await;
+    shot(window, cx, output, "02-tool-group", viewport);
+    click(window, cx, activity.bounds.center());
+    draw(window, cx);
+    assert!(
+        draw(window, cx)
+            .iter()
+            .all(|item| item.kind != PaintedKind::Detail)
+    );
+
+    select_text(window, cx, body.bounds);
+    let selection = wait_for_paint(window, cx, PaintedKind::Selection, "风险").await;
+    key(window, cx, "cmd-c");
+    cx.update(|cx| {
+        assert_eq!(
+            cx.global::<ReplayClipboard>().0.as_str(),
+            selection.text.as_ref()
+        )
+    });
+    shot(window, cx, output, "03-selection", viewport);
+
+    hover(window, cx, body.bounds.origin + point(px(10.), px(8.)));
+    let copy = wait_for_paint(window, cx, PaintedKind::ChatControl, "复制").await;
+    click(window, cx, copy.bounds.center());
+    cx.update(|cx| {
+        assert!(
+            cx.global::<ReplayClipboard>()
+                .0
+                .contains("风险\t仅供讨论\t712")
+        )
+    });
+    key(window, cx, "cmd-l");
+    draw(window, cx);
+    handle
+        .update(cx, |app, window, cx| {
+            assert!(
+                app.sessions[0].field.read(cx).focus().is_focused(window),
+                "Cmd+L focuses the composer"
+            );
+        })
+        .unwrap();
+    type_text(window, cx, "原草稿保留");
+    let body = wait_for_paint(window, cx, PaintedKind::Reply, "风险复盘").await;
+    hover(window, cx, body.bounds.origin + point(px(10.), px(8.)));
+    let quote = wait_for_paint(window, cx, PaintedKind::ChatControl, "引用").await;
+    click(window, cx, quote.bounds.center());
+    draw(window, cx);
+    let original = handle
+        .update(cx, |app, window, cx| {
+            let field = app.sessions[0].field.read(cx);
+            assert!(field.focus().is_focused(window));
+            assert!(field.committed().starts_with("原草稿保留\n\n> 引用"));
+            field.committed().to_owned()
+        })
+        .unwrap();
+    shot(window, cx, output, "04-quote", viewport);
+    // The quote grows the composer, so locate the message controls again.
+    let body = wait_for_paint(window, cx, PaintedKind::Reply, "风险复盘").await;
+    hover(window, cx, body.bounds.origin + point(px(10.), px(8.)));
+    let regenerate = wait_for_paint(window, cx, PaintedKind::ChatControl, "再生成").await;
+    click(window, cx, regenerate.bounds.center());
+    let confirm = wait_for_paint(window, cx, PaintedKind::ChatControl, "生成讨论草稿").await;
+    shot(window, cx, output, "05-confirm", viewport);
+    handle
+        .update(cx, |app, _, _| {
+            assert!(app.sessions[0].message_actions.draft_field().is_none())
+        })
+        .unwrap();
+    click(window, cx, confirm.bounds.center());
+    draw(window, cx);
+    handle
+        .update(cx, |app, window, cx| {
+            let session = &app.sessions[0];
+            let draft = session.message_actions.draft_field().unwrap().read(cx);
+            assert!(draft.focus().is_focused(window));
+            assert!(draft.committed().contains(QUESTION));
+            assert!(draft.committed().contains("行情截止"));
+            assert_eq!(session.field.read(cx).committed(), original);
+        })
+        .unwrap();
+    key(window, cx, "enter");
+    type_text(window, cx, "回放中编辑过的仅讨论草稿");
+    key(window, cx, "cmd-enter");
+    handle
+        .update(cx, |app, window, cx| {
+            assert_eq!(app.sessions[0].conversation.messages.len(), 2);
+            app.select_session(1, window, cx);
+            assert!(app.sessions[1].message_actions.draft_field().is_none());
+            app.select_session(0, window, cx);
+            let session = &app.sessions[0];
+            assert_eq!(session.field.read(cx).committed(), original);
+            let draft = session.message_actions.draft_field().unwrap().read(cx);
+            assert!(draft.committed().contains("回放中编辑过"));
+            assert!(draft.focus().is_focused(window));
+        })
+        .unwrap();
+    shot(window, cx, output, "06-discussion-draft", viewport);
+    let close = wait_for_paint(window, cx, PaintedKind::ChatControl, "关闭").await;
+    click(window, cx, close.bounds.center());
+    draw(window, cx);
+
+    key(window, cx, "cmd-f");
+    draw(window, cx);
+    type_text(window, cx, LATE_MATCH);
+    for _ in 0..4 {
+        draw(window, cx);
+        cx.background_executor()
+            .timer(Duration::from_millis(10))
+            .await;
+    }
+    let active_match = |cx: &mut AsyncApp| {
+        handle
+            .update(cx, |app, _, _| {
+                app.sessions[0]
+                    .find
+                    .marks(SOURCE, find::Part::Reply, 1)
+                    .active
+                    .unwrap()
+            })
+            .unwrap()
+    };
+    let first_match = active_match(cx);
+    key(window, cx, "enter");
+    draw(window, cx);
+    assert!(active_match(cx).start > first_match.start);
+    key(window, cx, "shift-enter");
+    draw(window, cx);
+    assert_eq!(active_match(cx), first_match);
+    let scroll = read_scroll(handle, cx);
+    assert_eq!(scroll.logical_scroll_top().item_ix, 1);
+    assert!(
+        scroll.logical_scroll_top().offset_in_item > px(400.),
+        "match must reveal the original paragraph inside the long row: {:?}",
+        scroll.logical_scroll_top()
+    );
+    shot(window, cx, output, "07-find-deep-match", viewport);
+    handle
+        .update(cx, |app, _, cx| {
+            let session = &mut app.sessions[0];
+            session
+                .conversation
+                .merge(history_message(12, json!({"state":"no_reply"})));
+            app.invalidate_timeline(0, cx);
+            cx.notify();
+        })
+        .unwrap();
+    draw(window, cx);
+    assert_eq!(scroll.logical_scroll_top().item_ix, 2);
+    handle
+        .update(cx, |app, window, cx| {
+            let session = &app.sessions[0];
+            assert!(
+                session
+                    .find
+                    .marks(SOURCE, find::Part::Reply, 2)
+                    .active
+                    .is_some()
+            );
+            assert_eq!(session.field.read(cx).committed(), original);
+            app.select_session(1, window, cx);
+            assert!(app.sessions[1].field.read(cx).committed().is_empty());
+            assert!(!app.sessions[1].find.open);
+            app.select_session(0, window, cx);
+            assert!(
+                app.sessions[0]
+                    .find
+                    .field
+                    .read(cx)
+                    .focus()
+                    .is_focused(window)
+            );
+        })
+        .unwrap();
+    draw(window, cx);
+    key(window, cx, "escape");
+    let history = wait_for_paint(window, cx, PaintedKind::ChatControl, "跳到历史问题").await;
+    click(window, cx, history.bounds.center());
+    let latest = wait_for_paint(window, cx, PaintedKind::ChatControl, "跳到这条问题").await;
+    click(window, cx, latest.bounds.center());
+    draw(window, cx);
+    assert_eq!(scroll.logical_scroll_top().offset_in_item, px(0.));
+    handle
+        .update(cx, |app, _, _| assert!(app.is_question_target(0, SOURCE)))
+        .unwrap();
+    shot(window, cx, output, "08-question-jump", viewport);
+
+    handle
+        .update(cx, |app, _, cx| {
+            assert_eq!(app.sessions[0].field.read(cx).committed(), original);
+            assert_eq!(app.sessions[0].conversation.messages.len(), 3);
+        })
+        .unwrap();
+    handle
+        .update(cx, |app, window, cx| app.select_session(1, window, cx))
+        .unwrap();
+    draw(window, cx);
+    key(window, cx, "cmd-l");
+    draw(window, cx);
+    let one_line_height = wait_for_paint(window, cx, PaintedKind::Composer, "")
+        .await
+        .bounds
+        .size
+        .height;
+    type_text(window, cx, "第一行");
+    for line in ["第二行", "第三行", "第四行"] {
+        key(window, cx, "shift-enter");
+        draw(window, cx);
+        type_text(window, cx, line);
+    }
+    let multiline_height = wait_for_paint(window, cx, PaintedKind::Composer, "")
+        .await
+        .bounds
+        .size
+        .height;
+    assert!(multiline_height > one_line_height + px(48.));
+    handle
+        .update(cx, |app, _, cx| {
+            assert_eq!(
+                app.sessions[1].field.read(cx).committed(),
+                "第一行\n第二行\n第三行\n第四行"
+            );
+            assert!(app.sessions[1].conversation.messages.is_empty());
+        })
+        .unwrap();
+    shot(window, cx, output, "09-multiline-composer", viewport);
+    key(window, cx, "enter");
+    draw(window, cx);
+    handle
+        .update(cx, |app, _, cx| {
+            assert_eq!(app.sessions[1].conversation.messages.len(), 1);
+            assert!(app.sessions[1].field.read(cx).committed().is_empty());
+            assert_eq!(app.sessions[0].field.read(cx).committed(), original);
+        })
+        .unwrap();
+    let cleared_height = wait_for_paint(window, cx, PaintedKind::Composer, "")
+        .await
+        .bounds
+        .size
+        .height;
+    assert_eq!(cleared_height, one_line_height);
+    println!(
+        "verified native Markdown, selection and copy payloads, hover actions, tool grouping, draft and focus isolation, search navigation, prepend anchor, history jump, and composer resizing at {viewport:?}"
+    );
+}

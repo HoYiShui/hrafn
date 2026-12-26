@@ -4,7 +4,7 @@ mod studio;
 use ely_chat::SendButton;
 use ely_core::{
     buttons::{Button, ButtonVariant},
-    forms::{Enter, Switch},
+    forms::{Enter, Submit, Switch},
     overlays::Popover,
     primitives::{FocusRing, FocusScope, Tooltip},
 };
@@ -260,7 +260,8 @@ impl Desktop {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .min_w_0();
+            .min_w_0()
+            .child(self.conversation_controls(cx));
         let history_error =
             s.history_error.as_ref().map(|error| {
                 row()
@@ -373,26 +374,33 @@ impl Desktop {
             .bg(rgb(LIGHT))
             .px(px(14.))
             .py(px(11.))
-            .gap(px(6.))
-            .child(author);
-        if m.text.as_deref() != Some("") || m.discussion.is_none() {
-            message = message.child(selection::MessageText {
-                id: m
-                    .identity
-                    .as_ref()
-                    .map_or_else(
-                        || format!("local-{n}"),
-                        |id| format!("prompt-{}", id.event_ref),
-                    )
-                    .into(),
-                text: m
-                    .text
-                    .clone()
-                    .unwrap_or_else(|| "原问题暂不可恢复".into())
-                    .into(),
+            .gap(px(4.))
+            .group(conversation_actions::QUESTION_HOVER)
+            .when(self.is_question_target(index, m.id()), |bubble| {
+                bubble.border_1().border_color(rgb(0xb0bced))
+            })
+            .child(
+                row()
+                    .min_w_0()
+                    .w_full()
+                    .justify_between()
+                    .gap(px(6.))
+                    .h(px(25.))
+                    .child(author)
+                    .child(self.message_actions(index, m, find::Part::Question, desktop)),
+            );
+        if let Some(document) = m.question_document() {
+            message = message.child(markdown_view::MarkdownText {
+                id: format!("question-{}", m.id()).into(),
+                document,
                 scroll: self.sessions[index].conversation.scroll.clone(),
-                bold: false,
+                find: self.sessions[index]
+                    .find
+                    .marks(m.id(), find::Part::Question, n),
+                reply: false,
             });
+        } else if m.text.is_none() && m.discussion.is_none() {
+            message = message.child(div().text_color(rgb(MUTED)).child("原问题暂不可恢复"));
         }
         if let Some(discussion) = &m.discussion {
             let context = format!("{}  {}", discussion.instrument, discussion.interval);
@@ -457,7 +465,7 @@ impl Desktop {
             .child(message)
             .when_some(m.identity.as_ref(), |item, id| {
                 let result = self
-                    .render_result(index, m, desktop)
+                    .render_result(index, n, m, desktop)
                     .children(self.chart_drawing_links(index, id.event_ref, desktop));
                 item.child(result)
             })
@@ -467,6 +475,7 @@ impl Desktop {
         let s = &self.sessions[self.current];
         let field = s.field.read(cx);
         let mut composer = div()
+            .relative()
             .flex_shrink_0()
             .w_full()
             .border_1()
@@ -636,16 +645,35 @@ impl Desktop {
         } else {
             ""
         };
+        #[cfg(feature = "progress-replay")]
+        {
+            use super::replay::{PaintedKind, paint_probe};
+            composer = composer.child(paint_probe(PaintedKind::Composer, ""));
+        }
         let limit_error = over_limit.then(|| ATTACHMENT_LIMIT.to_string());
         let error = state
             .and_then(|state| state.saving_error.as_ref())
             .or(limit_error.as_ref())
             .or(s.error.as_ref().filter(|e| e.as_str() != ATTACHMENT_LIMIT));
         composer
+            .children(self.message_action_notice().map(|notice| {
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .child(notice)
+            }))
             .child(
                 div()
                     .text_size(px(16.))
                     .capture_action(cx.listener(|app, _: &Enter, window, cx| {
+                        if app.sessions[app.current].field.read(cx).edits().1 {
+                            cx.propagate();
+                        } else {
+                            cx.stop_propagation();
+                            app.send(window, cx);
+                        }
+                    }))
+                    .capture_action(cx.listener(|app, _: &Submit, window, cx| {
                         cx.stop_propagation();
                         app.send(window, cx);
                     }))
@@ -787,6 +815,7 @@ impl Desktop {
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_workspace(cx);
+        self.update_find(false, cx);
         let width = window.viewport_size().width;
         let layout = self.workspace.layout(width);
         let content_width = self.workspace.content_width(width);
@@ -813,7 +842,13 @@ impl Render for Desktop {
                 .pb(px(24.))
                 .child(content)
                 .when(self.workspace.is_composer_visible(), |pane| {
-                    pane.child(self.composer(window, cx))
+                    pane
+                        .children(
+                            (layout != Layout::Single(Pane::Chart))
+                                .then(|| self.discussion_draft_panel(cx))
+                                .flatten(),
+                        )
+                        .child(self.composer(window, cx))
                 }),
         );
         if let Layout::Split { chart_width } = layout {
@@ -831,7 +866,7 @@ impl Render for Desktop {
         } else {
             self.workspace.end_resize();
         }
-        self.navigation_actions(div().size_full(), cx).child(
+        self.navigation_actions(div().size_full().on_key_down(cx.listener(Self::conversation_key)), cx).child(
             FocusScope::new(&self.focus).root().size_full().child(
                 row()
                     .size_full()
