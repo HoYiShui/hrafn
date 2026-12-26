@@ -33,7 +33,10 @@ function build_memory_instructions(tool: ModelTool, can_record_evidence: boolean
 }
 
 function build_search_instructions(tool: ModelTool) {
-  return ["Use search_context for earlier opinions, evidence or discussion outside the recent context. Distinguish the user's words from assistant opinions. Cite original dates or source revisions. Report zero matches within the readable scope, and reread or refine partial or truncated results.",
+  return ["Use search_context for earlier opinions, evidence or discussion outside the recent context. Distinguish the user's words from assistant opinions. "
+    + "Prefer original dates and exact quotes for discussion citations. Cite source revisions as appropriate. "
+    + "seq is the source event number in a sequence that includes commands and callbacks. Never infer a conversation turn number from seq. "
+    + "Report zero matches within the readable scope, and reread or refine partial or truncated results.",
     has_schema_field(tool.input_schema, "alternatives") && "Use the user's original words in query, with alternatives as candidate expansions only. Confirm authorship and shared meaning from the sources.",
     has_schema_field(tool.input_schema, "known_at_ms") && "Set known_at_ms for an as-of search. It restricts when the evidence was available within current read access.",
   ];

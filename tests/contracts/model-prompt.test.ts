@@ -90,6 +90,7 @@ for (const channel of ["http", "telegram"] as const) {
     if (channel === "telegram") assert.match(system, /use only context\.delivered_watch_closes[\s\S]*If partial or absent/);
     const memory_fields = JSON.stringify(require_tool_for_tests(request, "record_memory").input_schema);
     const search_fields = JSON.stringify(require_tool_for_tests(request, "search_context").input_schema);
+    assert.match(system, /seq is the source event number in a sequence that includes commands and callbacks\. Never infer a conversation turn number from seq/);
     if (memory_fields.includes('"watch_feedback":')) assert.match(system, /call record_memory once with watch_feedback/);
     else assert.doesNotMatch(system, /watch_feedback/);
     if (memory_fields.includes('"current_input"')) assert.match(system, /sources \[\{kind:'current_input'\}\]/);

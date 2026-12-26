@@ -18,6 +18,16 @@ const host = { core_instance: randomUUID(), api_enabled: true,
   telegram: { source, users: [operator], chats: [target.chat_id] } };
 const hash = text => createHash('sha256').update(text).digest('hex');
 
+export function get_recall_checks_for_tests(answer) {
+  const exact = { user: answer.includes(input), assistant: answer.includes(note) };
+  const turns = [...answer.matchAll(/第\s*([0-9０-９]+|[零〇一二两三四五六七八九十百千]+)\s*轮(?:\s*(?:对话|讨论|会话|聊天))?/gu)];
+  const numbered_turns = turns.map(([turn]) => turn);
+  const contradictory_turns = turns
+    .filter(([, ordinal]) => ordinal !== '一' && Number(ordinal.normalize('NFKC')) !== 1)
+    .map(([turn]) => turn);
+  return { exact, numbered_turns, contradictory_turns, answer_passed: exact.user && exact.assistant && contradictory_turns.length === 0 };
+}
+
 async function run(root) {
   const load = name => import(pathToFileURL(resolve(root, 'src', `${name}.ts`)).href);
   const { session_operations } = await load('tool_runtime/session');
@@ -48,7 +58,11 @@ async function run(root) {
       assert.equal(event.kind,'accepted');
       return event.event_ref;
     }
-    send(input);
+    const first_discussion_ref = send(input);
+    const source_events = db.prepare(`SELECT seq,kind,payload_json->>'$.operation.kind' AS operation,
+      payload_json->>'$.operation.command.kind' AS command,payload_json->>'$.text' AS text
+      FROM inbox_events WHERE scope_id=? AND seq<=(SELECT seq FROM inbox_events WHERE id=?) ORDER BY seq`)
+      .all(scope_ref,first_discussion_ref);
     const claim = run('claim_scope_work',{scope_ref,lease_owner:randomUUID(),lease_ms:600000});
     const {scope,run_ref,claim_generation}=claim;
     const work={scope,run_ref,claim_generation};
@@ -124,9 +138,23 @@ async function run(root) {
     assert.equal(orders.orders+orders.attempts,0);
     deliver();
     const answer=db.prepare(`SELECT content_json->>'$.text' AS text FROM outbox_messages WHERE dedupe_key=? AND status='sent'`).get(`telegram:reply:${event}`)?.text??'';
-    const exact={user:answer.includes(input),assistant:answer.includes(note)};
-    console.log(JSON.stringify({commit,model,turns_seeded:9,published,question,trace,finished,receipt,orders,answer,exact}));
-    if(process.env.HRAFN_EVAL_OFFLINE!=='1'&&(!finished||!answer))process.exitCode=1;
+    const checks = get_recall_checks_for_tests(answer);
+    console.log(JSON.stringify({commit,model,turns_seeded:9,published,question,source_events,trace,finished,receipt,orders,answer,...checks}));
+    if(process.env.HRAFN_EVAL_OFFLINE!=='1'&&(!finished||!checks.answer_passed))process.exitCode=1;
   }finally{db.close()}
 }
-for(const root of process.argv.slice(2).length?process.argv.slice(2):['.'])await run(resolve(root));
+if (import.meta.main) {
+  if (process.env.HRAFN_EVAL_OFFLINE === '1') {
+    const quotes = `你的判断：“${input}”\n我的补充：“${note}”`;
+    for (const turn of ['第 1 轮', '第一轮', '首轮']) {
+      assert.equal(get_recall_checks_for_tests(`${turn}对话\n${quotes}`).answer_passed, true, turn);
+    }
+    for (const turn of ['第 4 轮', '第四轮']) {
+      const { contradictory_turns, answer_passed } = get_recall_checks_for_tests(`${turn}对话\n${quotes}`);
+      assert.deepEqual(contradictory_turns, [`${turn}对话`]);
+      assert.equal(answer_passed, false, turn);
+    }
+  }
+  const roots = process.argv.slice(2);
+  for (const root of roots.length ? roots : ['.']) await run(resolve(root));
+}
