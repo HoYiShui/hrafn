@@ -321,10 +321,15 @@ function rank_search_context(db: DatabaseSync, scope: QueryScope, args: SearchAr
         reply_source.delivered_at_ms, `assistant:${reply_source.message_ref}`, [], reply_rank);
     }
   }
-  // On revalidation the selected references may cover more than one group.
-  const candidates = paired.sort((a, b) => b.score - a.score || b.at - a.at);
-  for (const part of selected ? candidates : candidates.slice(0, args.limit ?? default_limit)) {
-    if (part.kind === "assistant" && reader.is_reply_current(part.input_ref)) ranked.push(part);
+  // Each direct dialogue hit has its own key and outranks all paired excerpts.
+  // With more than a page of hits, even truncation is already known. Do not
+  // traverse the reply's entire provenance for a result that cannot be shown.
+  const limit = args.limit ?? default_limit;
+  if (selected || ranked.length <= limit) {
+    const candidates = paired.sort((a, b) => b.score - a.score || b.at - a.at);
+    for (const part of selected ? candidates : candidates.slice(0, limit)) {
+      if (part.kind === "assistant" && reader.is_reply_current(part.input_ref)) ranked.push(part);
+    }
   }
   scanned = 0;
   for (const row of list_history_records(db, scope, cutoff, selection)) {
