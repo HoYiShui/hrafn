@@ -1,4 +1,7 @@
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration, Instant},
+};
 
 use crate::api::watch::{FollowUp, Watch, WatchReadError, WatchSnapshot};
 use gpui::prelude::FluentBuilder;
@@ -8,6 +11,7 @@ use uuid::Uuid;
 
 use super::{
     Desktop,
+    agent_drawings::SourcedDrawing,
     layout::{ACCENT, INK, LINE as DIVIDER, MUTED, WHITE, button, row},
 };
 
@@ -26,6 +30,11 @@ pub(super) struct WatchPanel {
     pub(super) open: bool,
     read: ReadState,
     last: Option<(Timestamp, WatchSnapshot)>,
+    drawings: Vec<SourcedDrawing>,
+    reading: bool,
+    generation: u64,
+    next_read: Option<Instant>,
+    failures: u32,
     scroll: ListState,
     expanded: HashSet<RecordId>,
 }
@@ -44,6 +53,11 @@ impl Default for WatchPanel {
             open: false,
             read: ReadState::Idle,
             last: None,
+            drawings: Vec::new(),
+            reading: false,
+            generation: 0,
+            next_read: None,
+            failures: 0,
             scroll: ListState::new(0, ListAlignment::Top, px(160.)),
             expanded: HashSet::new(),
         }
@@ -52,45 +66,125 @@ impl Default for WatchPanel {
 
 impl WatchPanel {
     pub(super) fn revoke_access(&mut self) {
+        self.generation += 1;
         self.clear_snapshot();
         self.read = ReadState::Failed(WatchReadError::Inaccessible("访问权限已变更".into()));
     }
 
+    pub(super) fn deactivate(&mut self) {
+        self.open = false;
+        self.generation += 1;
+        self.clear_snapshot();
+        self.read = ReadState::Idle;
+        self.next_read = None;
+        self.failures = 0;
+    }
+
+    pub(super) fn chart_drawings(&self) -> impl Iterator<Item = &SourcedDrawing> + Clone {
+        self.drawings.iter()
+    }
+
     fn clear_snapshot(&mut self) {
         self.last = None;
+        self.drawings.clear();
         self.scroll.reset(0);
         self.expanded.clear();
     }
 
+    fn begin_read(&mut self, now: Instant, manual: bool) -> Option<u64> {
+        if self.reading || (!manual && self.next_read.is_some_and(|next| now < next)) {
+            return None;
+        }
+        self.reading = true;
+        if manual || self.last.is_none() {
+            self.read = ReadState::Loading;
+        }
+        Some(self.generation)
+    }
+
+    fn complete_read(&mut self, generation: u64) -> bool {
+        self.reading = false;
+        self.generation == generation
+    }
+
     fn apply_read(&mut self, result: Result<WatchSnapshot, WatchReadError>, at: Timestamp) {
+        let delay;
         self.read = match result {
             Ok(snapshot) => {
-                self.scroll
-                    .reset(snapshot.follow_ups.len() + snapshot.watches.len());
-                if !self.expanded.is_empty() {
-                    self.expanded = snapshot
-                        .follow_ups
-                        .iter()
-                        .map(|row| RecordId::Reminder(row.message_ref))
-                        .chain(
-                            snapshot
-                                .watches
-                                .iter()
-                                .map(|row| RecordId::Watch(row.watch_ref)),
-                        )
-                        .filter(|key| self.expanded.contains(key))
-                        .collect();
-                }
-                self.last = Some((at, snapshot));
+                self.failures = 0;
+                delay = if snapshot.paginated { 30 } else { 8 };
+                self.update_snapshot(snapshot, at);
                 ReadState::Idle
             }
             Err(error) => {
-                if matches!(error, WatchReadError::Inaccessible(_)) {
+                if matches!(
+                    error,
+                    WatchReadError::Inaccessible(_) | WatchReadError::Unavailable(_)
+                ) {
                     self.clear_snapshot();
+                    delay = 30;
+                } else {
+                    self.failures = (self.failures + 1).min(4);
+                    let retry = 3 << (self.failures - 1);
+                    delay = if self
+                        .last
+                        .as_ref()
+                        .is_some_and(|(_, snapshot)| snapshot.paginated)
+                    {
+                        retry.max(15)
+                    } else {
+                        retry
+                    };
                 }
                 ReadState::Failed(error)
             }
         };
+        self.next_read = Some(Instant::now() + Duration::from_secs(delay));
+    }
+
+    fn update_snapshot(&mut self, snapshot: WatchSnapshot, at: Timestamp) {
+        self.expanded = record_ids(&snapshot)
+            .filter(|key| self.expanded.contains(key))
+            .collect();
+        if let Some((synced_at, last)) = &mut self.last
+            && *last == snapshot
+        {
+            *synced_at = at;
+            return;
+        }
+        let mut top = self.scroll.logical_scroll_top();
+        let anchor = self
+            .last
+            .as_ref()
+            .and_then(|(_, last)| record_ids(last).nth(top.item_ix));
+        let count = snapshot.follow_ups.len() + snapshot.watches.len();
+        self.scroll.reset(count);
+        if let Some(id) = anchor
+            && let Some(row) = record_ids(&snapshot).position(|record| record == id)
+        {
+            top.item_ix = row;
+            self.scroll.scroll_to(top);
+        }
+        self.drawings = build_watch_drawings(&snapshot);
+        self.last = Some((at, snapshot));
+    }
+
+    fn get_market_reply_row(&self, message: Uuid) -> Option<usize> {
+        self.last
+            .as_ref()?
+            .1
+            .follow_ups
+            .iter()
+            .position(|reply| reply.message_ref == message && reply.is_published_market_reply())
+    }
+
+    fn latest_market_reply(&self) -> Option<&FollowUp> {
+        self.last
+            .as_ref()?
+            .1
+            .follow_ups
+            .iter()
+            .find(|item| item.is_published_market_reply())
     }
 
     fn read_notice(&self, online: bool) -> Option<(String, bool)> {
@@ -112,6 +206,9 @@ impl WatchPanel {
             )),
             ReadState::Failed(WatchReadError::Inaccessible(error)) => {
                 Some((format!("会话不可访问 · {error}"), true))
+            }
+            ReadState::Failed(WatchReadError::Unavailable(error)) => {
+                Some((format!("跟进暂不可用 · {error}"), true))
             }
             ReadState::Failed(WatchReadError::Failed(error)) => Some((
                 last_sync.map_or_else(
@@ -152,18 +249,27 @@ impl Desktop {
             }))
     }
 
+    pub(super) fn poll_watch(&mut self, cx: &mut Context<Self>) {
+        self.read_watch(false, cx);
+    }
+
     fn refresh_watch(&mut self, cx: &mut Context<Self>) {
+        self.read_watch(true, cx);
+    }
+
+    fn read_watch(&mut self, manual: bool, cx: &mut Context<Self>) {
         let index = self.current;
         let session = &mut self.sessions[index];
         let Some((client, session_ref)) = session.remote.clone() else {
             return;
         };
-        if matches!(session.watch.read, ReadState::Loading) {
+        let Some(generation) = session.watch.begin_read(Instant::now(), manual) else {
             return;
-        }
+        };
         let access_generation = session.result_poll.access_generation;
-        session.watch.read = ReadState::Loading;
-        cx.notify();
+        if session.watch.open {
+            cx.notify();
+        }
         let task = cx.background_spawn(async move { client.get_watch_snapshot(session_ref) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -171,7 +277,9 @@ impl Desktop {
                 let Some(session) = app.sessions.get_mut(index) else {
                     return;
                 };
-                if session.result_poll.access_generation != access_generation
+                if !session.watch.complete_read(generation)
+                    || app.current != index
+                    || session.result_poll.access_generation != access_generation
                     || !session
                         .remote
                         .as_ref()
@@ -179,20 +287,113 @@ impl Desktop {
                 {
                     return;
                 }
-                if matches!(result, Err(WatchReadError::Inaccessible(_))) {
+                let inaccessible = matches!(result, Err(WatchReadError::Inaccessible(_)));
+                if inaccessible {
                     session.revoke_conversation_access();
                     session.history_error = Some("当前无权读取会话".into());
-                    app.invalidate_timeline(index, cx);
-                    cx.notify();
-                    return;
                 }
                 session.watch.apply_read(result, Timestamp::now());
-                if app.current == index && session.watch.open {
-                    cx.notify();
+                if inaccessible {
+                    app.invalidate_timeline(index, cx);
                 }
+                cx.notify();
             });
         })
         .detach();
+    }
+
+    pub(super) fn open_watch_reply(&mut self, index: usize, message: Uuid, cx: &mut Context<Self>) {
+        if self.current != index {
+            return;
+        }
+        let Some(session) = self.sessions.get_mut(index) else {
+            return;
+        };
+        let panel = &mut session.watch;
+        if let Some(row) = panel.get_market_reply_row(message) {
+            panel.open = true;
+            panel.scroll.scroll_to(ListOffset {
+                item_ix: row,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        }
+    }
+
+    pub(super) fn watch_reply_card(&self, cx: &Context<Self>) -> Option<Div> {
+        let index = self.current;
+        let session = self.sessions.get(index).filter(|session| session.ready)?;
+        let item = session.watch.latest_market_reply()?;
+        let message = item.message_ref;
+        let summary = market_reply_summary(&item.text);
+        let desktop = cx.entity();
+        let mut links = self
+            .watch_drawing_links(index, message, &desktop)
+            .peekable();
+        Some(
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .min_w_0()
+                .rounded(px(9.))
+                .border_1()
+                .border_color(rgb(0xd9dffd))
+                .bg(rgb(0xf5f6fd))
+                .px(px(9.))
+                .py(px(5.))
+                .child(
+                    row()
+                        .min_w_0()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            row().min_w_0().gap(px(5.)).child(bell(ACCENT)).child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(ACCENT))
+                                    .child(market_reply_title(&item.text, &summary)),
+                            ),
+                        )
+                        .child(
+                            button("open-watch-reply", false)
+                                .h(px(23.))
+                                .flex_shrink_0()
+                                .text_size(px(12.))
+                                .child("查看跟进")
+                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                    window.prevent_default()
+                                })
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    app.open_watch_reply(index, message, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .w_full()
+                        .line_clamp(2)
+                        .whitespace_normal()
+                        .text_size(px(13.))
+                        .line_height(px(19.))
+                        .child(summary),
+                )
+                .when(links.peek().is_some(), |card| {
+                    card.child(
+                        div()
+                            .id("watch-reply-drawings")
+                            .min_w_0()
+                            .w_full()
+                            .mt(px(3.))
+                            .max_h(px(66.))
+                            .overflow_y_scroll()
+                            .children(links),
+                    )
+                }),
+        )
     }
 
     pub(super) fn watch_panel(&self, cx: &Context<Self>) -> Option<Deferred> {
@@ -202,7 +403,7 @@ impl Desktop {
         if !panel.open {
             return None;
         }
-        let loading = matches!(panel.read, ReadState::Loading);
+        let loading = panel.reading;
         let mut head = row()
             .flex_shrink_0()
             .px(px(16.))
@@ -290,7 +491,7 @@ impl Desktop {
                 body = body.h(px(464.)).child(
                     list(panel.scroll.clone(), move |row, _, cx| {
                         let panel = &desktop.read(cx).sessions[index].watch;
-                        render_record(panel, row, index, &desktop).into_any_element()
+                        render_record(panel, row, index, &desktop, cx).into_any_element()
                     })
                     .flex_1()
                     .min_h_0()
@@ -300,6 +501,95 @@ impl Desktop {
         }
         Some(deferred(body))
     }
+}
+
+fn market_reply_title(text: &str, summary: &str) -> String {
+    let title = "Watch 行情跟进";
+    let last = text.trim_end().lines().next_back().unwrap_or_default();
+    let (line, _) = super::strong_text::format_strong_text(last.to_owned().into());
+    let question = line.rsplit(['。', '！', '!']).next().unwrap_or_default();
+    let question = question.rsplit(". ").next().unwrap_or_default().trim();
+    if question.ends_with(['？', '?']) && question != summary {
+        format!("{title} · {question}")
+    } else {
+        title.to_owned()
+    }
+}
+
+fn market_reply_summary(text: &str) -> String {
+    let analysis = text
+        .lines()
+        .find(|line| {
+            let plain = line.trim().trim_start_matches(['#', '*', '-', ' ']);
+            !plain.is_empty()
+                && !plain.starts_with("Core 已验收盘（UTC）")
+                && plain.trim_end_matches('*').trim_end() != "模型分析"
+        })
+        .unwrap_or(text);
+    let (plain, _) = super::strong_text::format_strong_text(analysis.to_owned().into());
+    let plain = plain.trim().trim_start_matches(['#', '-', ' ']);
+    let end = plain
+        .char_indices()
+        .find_map(|(offset, ch)| {
+            (matches!(ch, '。' | '！' | '？')
+                || (matches!(ch, '.' | '!' | '?')
+                    && plain[offset + ch.len_utf8()..].starts_with(char::is_whitespace)))
+            .then_some(offset + ch.len_utf8())
+        })
+        .unwrap_or(plain.len());
+    plain[..end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn record_ids(snapshot: &WatchSnapshot) -> impl Iterator<Item = RecordId> {
+    snapshot
+        .follow_ups
+        .iter()
+        .map(|reply| RecordId::Reminder(reply.message_ref))
+        .chain(
+            snapshot
+                .watches
+                .iter()
+                .map(|watch| RecordId::Watch(watch.watch_ref)),
+        )
+}
+
+fn build_watch_drawings(snapshot: &WatchSnapshot) -> Vec<SourcedDrawing> {
+    let mut latest = HashMap::new();
+    // Newest published source wins when the same revision appears twice.
+    for reply in snapshot
+        .follow_ups
+        .iter()
+        .filter(|reply| reply.is_published_market_reply())
+    {
+        for drawing in &reply.chart_drawings {
+            let entry = latest
+                .entry((drawing.chart_key(), drawing.drawing_ref))
+                .or_insert((reply, drawing));
+            if drawing.revision > entry.1.revision {
+                *entry = (reply, drawing);
+            }
+        }
+    }
+    let mut drawings: Vec<_> = latest
+        .into_values()
+        .filter_map(|(reply, drawing)| {
+            (!drawing.removed).then_some((
+                reply,
+                SourcedDrawing {
+                    snapshot: drawing.clone(),
+                    seq: i64::try_from(reply.seq).ok()?,
+                    event: reply.message_ref,
+                },
+            ))
+        })
+        .collect();
+    drawings.sort_unstable_by_key(|(reply, _)| {
+        std::cmp::Reverse((reply.queued_at_ms, reply.seq, reply.message_ref))
+    });
+    drawings.into_iter().map(|(_, drawing)| drawing).collect()
 }
 
 fn bell(color: u32) -> Svg {
@@ -323,21 +613,30 @@ fn render_record(
     row_index: usize,
     session: usize,
     desktop: &Entity<Desktop>,
+    cx: &App,
 ) -> Div {
-    let (_, snapshot) = panel.last.as_ref().unwrap();
+    let Some((_, snapshot)) = &panel.last else {
+        return div();
+    };
     let follow_ups = snapshot.follow_ups.len();
     let (id, content, details) = if let Some(item) = snapshot.follow_ups.get(row_index) {
         let id = RecordId::Reminder(item.message_ref);
         (
             id,
-            render_follow_up(item, snapshot),
+            render_follow_up(item, snapshot, &panel.scroll).children(
+                desktop
+                    .read(cx)
+                    .watch_drawing_links(session, item.message_ref, desktop),
+            ),
             panel
                 .expanded
                 .contains(&id)
                 .then(|| follow_up_details(item)),
         )
     } else {
-        let watch = &snapshot.watches[row_index - follow_ups];
+        let Some(watch) = snapshot.watches.get(row_index - follow_ups) else {
+            return div();
+        };
         let id = RecordId::Watch(watch.watch_ref);
         (
             id,
@@ -462,7 +761,7 @@ fn watch_source(watch: &Watch) -> String {
     .into()
 }
 
-fn render_follow_up(item: &FollowUp, snapshot: &WatchSnapshot) -> Div {
+fn render_follow_up(item: &FollowUp, snapshot: &WatchSnapshot, scroll: &ListState) -> Div {
     let event = &item.event;
     let watch = event
         .watch_ref
@@ -500,7 +799,18 @@ fn render_follow_up(item: &FollowUp, snapshot: &WatchSnapshot) -> Div {
                 .child(metadata(semantic.to_owned())),
         )
         .when(planned.is_some(), |entry| entry.child(metadata(actual)))
-        .child(record_text(item.text.clone()).mt(px(3.)))
+        .child(
+            div()
+                .mt(px(3.))
+                .text_size(px(14.))
+                .line_height(px(21.))
+                .child(super::selection::MessageText {
+                    id: format!("watch-body-{}", item.message_ref).into(),
+                    text: item.text.clone().into(),
+                    scroll: scroll.clone(),
+                    bold: item.is_published_market_reply(),
+                }),
+        )
 }
 
 fn delivery_status(status: &str) -> (&str, bool) {
@@ -716,6 +1026,84 @@ mod tests {
         assert_eq!(panel.expanded, [first].into_iter().collect());
         panel.apply_read(Ok(WatchSnapshot::default()), now);
         assert!(panel.expanded.is_empty());
+    }
+
+    #[test]
+    fn background_reads_do_not_overlap_or_restore_an_inactive_session() {
+        let mut panel = WatchPanel::default();
+        let now = super::Instant::now();
+        let original = panel.begin_read(now, false).unwrap();
+        assert!(panel.begin_read(now, true).is_none());
+        panel.deactivate();
+        assert!(!panel.complete_read(original));
+        let next = panel.begin_read(now, false).unwrap();
+        assert!(panel.complete_read(next));
+        panel.apply_read(Ok(WatchSnapshot::default()), Timestamp::now());
+        assert!(panel.begin_read(now, false).is_none());
+        assert!(panel.begin_read(now, true).is_some());
+    }
+
+    #[test]
+    fn latest_watch_graph_keeps_its_labels_and_disappears_on_revocation() {
+        let mut panel = WatchPanel::default();
+        let id = Uuid::new_v4();
+        let entry = |seq: i64, removed: bool| -> FollowUp {
+            serde_json::from_value(json!({
+                "input_ref": Uuid::new_v4(), "message_ref": Uuid::new_v4(), "seq": seq,
+                "received_at_ms": seq, "queued_at_ms": seq, "semantic_status": "processed",
+                "delivery": "sent", "text": "Core 已验收盘（UTC）\n\n模型分析\n**SOL** 收于 61.421。还要看哪里？",
+                "event": {"kind":"market_observation"},
+                "chart_drawings": [{"instrument":"SOL", "interval":"15m", "as_of_ms":1798249500000_i64,
+                    "drawing_ref":id, "revision":seq, "removed":removed, "label":"收盘价",
+                    "annotation":{"kind":"horizontal_line", "start_ms":1798248600000_i64, "price":"61.421"}}]
+            })).unwrap()
+        };
+        let latest = entry(2, false);
+        let message = latest.message_ref;
+        let snapshot = WatchSnapshot {
+            follow_ups: vec![latest, entry(1, false)],
+            ..Default::default()
+        };
+        panel.apply_read(Ok(snapshot), Timestamp::now());
+        assert_eq!(panel.chart_drawings().count(), 1);
+        let draw = panel.chart_drawings().next().unwrap();
+        assert_eq!(
+            (draw.event, draw.seq, draw.snapshot.revision),
+            (message, 2, 2)
+        );
+        assert_eq!(
+            super::market_reply_summary(&panel.latest_market_reply().unwrap().text),
+            "SOL 收于 61.421。"
+        );
+        panel.apply_read(
+            Err(WatchReadError::Failed("offline".into())),
+            Timestamp::now(),
+        );
+        assert_eq!(panel.chart_drawings().count(), 1);
+        panel.revoke_access();
+        assert!(panel.latest_market_reply().is_none());
+        assert_eq!(panel.chart_drawings().count(), 0);
+        let snapshot = WatchSnapshot {
+            follow_ups: vec![entry(3, true), entry(2, false)],
+            ..Default::default()
+        };
+        panel.apply_read(Ok(snapshot), Timestamp::now());
+        assert_eq!(panel.chart_drawings().count(), 0);
+    }
+
+    #[test]
+    fn card_quotes_the_closing_question_without_repeating_the_summary() {
+        let title = |body| super::market_reply_title(body, &super::market_reply_summary(body));
+        assert_eq!(
+            title("SOL 收于 61.159。\n\n已标线。**接下来你想看什么？**"),
+            "Watch 行情跟进 · 接下来你想看什么？"
+        );
+        assert_eq!(
+            title("Down 0.237%. Watch 61.159?"),
+            "Watch 行情跟进 · Watch 61.159?"
+        );
+        assert_eq!(title("你想看什么？"), "Watch 行情跟进");
+        assert_eq!(title("已标线。"), "Watch 行情跟进");
     }
 
     #[test]

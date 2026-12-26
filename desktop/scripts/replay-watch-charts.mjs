@@ -1,0 +1,153 @@
+// Run in desktop/ after building the replay-gpu window example.
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
+import {once} from 'node:events';
+import {mkdtemp} from 'node:fs/promises';
+import {createServer} from 'node:http';
+import {resolve} from 'node:path';
+import {createInterface} from 'node:readline';
+import {setTimeout as delay} from 'node:timers/promises';
+
+const root = await mkdtemp(resolve('target/watch-replay-'));
+console.log(root);
+const [session, other, token, ref] = Array.from({length:4}, () => randomUUID());
+const hour = 3_600_000;
+const cutoff = Math.floor(Date.now()/hour)*hour;
+const line = {kind:'horizontal_line', start_ms:cutoff-hour, price:'49340'};
+const follow = {
+  input_ref:randomUUID(), message_ref:randomUUID(), seq:8, received_at_ms:cutoff, queued_at_ms:cutoff+10_000,
+  semantic_status:'processed', delivery:'sent', event:{kind:'market_observation', slot_ms:cutoff},
+  text:'BTC 一小时收于 **49340**。你想看上一段区间吗？',
+  chart_drawings:[{drawing_ref:ref, revision:1, interval:'1h', instrument:'BTC', as_of_ms:cutoff,
+    annotation:line, label:'本根收盘 49340', removed:false}],
+};
+const prior = {
+  ...follow, input_ref:randomUUID(), message_ref:randomUUID(), seq:7,
+  received_at_ms:cutoff-hour, queued_at_ms:cutoff-hour+10_000,
+  event:{kind:'market_observation', slot_ms:cutoff-hour}, text:'上一根收盘为 **49321**。',
+  chart_drawings:[{...follow.chart_drawings[0], drawing_ref:randomUUID(), as_of_ms:cutoff-hour,
+    annotation:{...line, start_ms:cutoff-2*hour, price:'49321'}, label:'上一根收盘 49321'}],
+};
+let phase = 'empty';
+let reads = 0;
+let writes = 0;
+let unauthorized = 0;
+const server = createServer((req, res) => {
+  const url = new URL(req.url,'http://127.0.0.1');
+  const send = (json, code=200) => {
+    res.writeHead(code, {'Content-Type':'application/json'});
+    res.end(JSON.stringify(json));
+  };
+  if (req.headers.authorization !== `Bearer ${token}`) { unauthorized++; return send({},401); }
+  if (req.method !== 'GET') { writes++; return send({},405); }
+  if (url.pathname === '/v1/market/candles') {
+    const limit = Number(url.searchParams.get('limit'));
+    const end = Number(url.searchParams.get('as_of_ms') ?? cutoff);
+    const interval = url.searchParams.get('interval');
+    const duration = {'1h':hour, '15m':hour/4}[interval];
+    assert(duration && limit > 0 && limit <= 100);
+    const candles = Array.from({length:limit}, (_, i) => ({open_time_ms:end-(limit-i)*duration,
+      close_time_ms:end-(limit-i-1)*duration, open:'49321', high:'49441', low:'49233', close:'49340', volume:'32'}));
+    return send({kind:'candles', venue:'hyperliquid', network:'MAINNET', instrument:'BTC', instrument_type:'perpetual',
+      basis:'perpetual_trade_ohlcv', interval, as_of_ms:end, observed_at_ms:cutoff, requested_count:limit,
+      status:'current', source_time_ms:end, forming_excluded:false, missing_count:0, candles});
+  }
+  for (const sid of [session,other]) {
+    const path = `/v1/sessions/${sid}`;
+    if (url.pathname === `${path}/messages`) {
+      return send({schema_version:1, session_ref:sid, name:sid===session?'收盘讨论':'独立会话', messages:[], next_before:null});
+    }
+    if (url.pathname === path) {
+      if (sid === session) {
+        reads++;
+        if (phase === 'outage') return send({},503);
+        if (phase === 'revoked') return send({},403);
+      }
+      return send({kind:'session_history_page', schema_version:1, session_ref:sid, next_cursor:null, watches:[],
+        follow_up:sid===session && phase==='published' ? [follow,follow,prior] : []});
+    }
+  }
+  return send({},404);
+});
+server.listen(0,'127.0.0.1');
+await once(server,'listening');
+const child = spawn('target/debug/examples/window',['--watch','--gpu',resolve(root,'frames'),'--stdin'],{
+  stdio:['pipe','pipe','inherit'], timeout:100_000,
+  env:{...process.env, API_AUTH_TOKEN:token, API_PORT:String(server.address().port), HRAFN_DESKTOP_SESSIONS:`${session},${other}`,
+    HRAFN_DESKTOP_BACKGROUND:'1', HRAFN_DESKTOP_STATE_DIR:root},
+});
+const exit = once(child,'exit');
+const rows = createInterface({input:child.stdout})[Symbol.asyncIterator]();
+async function inspect(...commands) {
+  child.stdin.write([...commands,'inspect-chart',''].join('\n'));
+  for (;;) {
+    const {done,value} = await rows.next();
+    assert(!done,'Window closed before reporting state');
+    if (value.startsWith('CHART ')) return JSON.parse(value.slice(6));
+  }
+}
+async function until(accept, label) {
+  const deadline = Date.now()+22_000;
+  let state;
+  do {
+    state = await inspect();
+    if (accept(state)) return state;
+    await delay(250);
+  } while (Date.now()<deadline);
+  assert.fail(`${label} (${reads} reads) ${JSON.stringify(state)}`);
+}
+const displayed = state => state.chart?.agent_marks.length===1 && state.chart.agent_marks[0][0]===ref;
+const empty = state => state.chart?.agent_marks.length===0;
+try {
+  const before = await until(s => s.ready && reads && empty(s),'initial read');
+  await inspect('click,330,681','commit,保留我的草稿','shot,empty');
+  phase = 'published';
+  const arrived = await until(displayed,'unprompted Watch arrival');
+  assert.deepEqual(arrived.chart.agent_marks,[[ref,1,false]]);
+  assert.deepEqual(arrived.chart.agent_annotations,[line]);
+  assert.deepEqual(arrived.chart.visible,before.chart.visible);
+  assert.equal(arrived.chart.attachments,0);
+  await inspect('commit,。','assert,draft,0,committed,保留我的草稿。','shot,arrival','click,786,81');
+  await until(s => s.chart?.interval_ms===hour/4 && empty(s),'different interval');
+  await inspect('shot,other-interval','click,360,620');
+  await until(s => s.chart?.interval_ms===hour && displayed(s) && s.chart.agent_marks[0][2],'locate from card');
+  await inspect('shot,located','click,1056,32','assert,layout,0,focused','shot,focus',
+    'click,968,202','assert,layout,0,480','wait,350','shot,source');
+  const old = await inspect('click,842,394','wait,350','shot,prior');
+  assert.deepEqual(old.chart.agent_marks,[[prior.chart_drawings[0].drawing_ref,1,true]]);
+  assert.deepEqual(old.chart.agent_annotations,[prior.chart_drawings[0].annotation]);
+  assert(empty(await inspect('click,1129,116','wait,220','shot,hidden')));
+  const hiddenRead = reads;
+  await until(s => reads>hiddenRead && empty(s),'hidden layer after polling');
+  assert(empty(await inspect('wait,350')));
+  const shown = await inspect('click,1129,116','wait,220','shot,latest');
+  assert.deepEqual(shown.chart.agent_marks,[[ref,1,false]]);
+  await inspect('resize,912,624','assert,sidebar,0,true,chat','shot,narrow',
+    'click,353,463','wait,300','assert,sidebar,0,true,chart','shot,narrow-chart',
+    'resize,1184,784','wait,250','click,93,157');
+  await until(s => s.index===1 && empty(s),'session isolation');
+  await inspect('shot,other-session','click,93,118');
+  await until(s => s.index===0 && displayed(s),'restore published line');
+  const ready = reads;
+  phase = 'outage';
+  await until(s => reads>ready && displayed(s),'transient failure');
+  assert(displayed(await inspect('wait,420','shot,outage')));
+  phase = 'empty';
+  await until(empty,'withdrawn publication');
+  await inspect('shot,withdrawn');
+  phase = 'published';
+  await until(displayed,'readable again');
+  await inspect('click,330,681','assert,draft,0,committed,保留我的草稿。');
+  phase = 'revoked';
+  await until(empty,'permission revoked');
+  await inspect('assert,draft,0,committed,保留我的草稿。','shot,revoked');
+  assert.deepEqual([writes,unauthorized],[0,0]);
+  child.stdin.end();
+  assert.deepEqual(await exit,[0,null]);
+  console.log({reads,writes,unauthorized});
+} finally {
+  child.kill();
+  server.close();
+  server.closeAllConnections();
+}

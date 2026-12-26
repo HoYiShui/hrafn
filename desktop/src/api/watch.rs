@@ -4,9 +4,9 @@ use serde::Deserialize;
 use ureq::http::StatusCode;
 use uuid::Uuid;
 
-use super::{Client, read_json, status_error};
+use super::{ChartDrawing, Client, dialogue::read_chart_drawings, read_json, status_error};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq)]
 pub(crate) struct Watch {
     pub watch_ref: Uuid,
     pub revision: u64,
@@ -21,7 +21,7 @@ pub(crate) struct Watch {
     pub network: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq)]
 pub(crate) struct FollowUp {
     pub input_ref: Uuid,
     pub message_ref: Uuid,
@@ -32,9 +32,17 @@ pub(crate) struct FollowUp {
     pub delivery: String,
     pub text: String,
     pub event: WatchEvent,
+    #[serde(default, deserialize_with = "read_chart_drawings")]
+    pub chart_drawings: Vec<ChartDrawing>,
 }
 
-#[derive(Debug, Deserialize)]
+impl FollowUp {
+    pub fn is_published_market_reply(&self) -> bool {
+        self.event.kind == "market_observation" && self.delivery == "sent"
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
 pub(crate) struct WatchEvent {
     pub kind: String,
     pub watch_ref: Option<Uuid>,
@@ -46,13 +54,13 @@ pub(crate) struct WatchEvent {
     pub checks: Vec<MarketCheck>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq)]
 pub(crate) struct MarketCheck {
     pub watch_ref: Uuid,
     pub sample: MarketSample,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq)]
 pub(crate) struct MarketSample {
     pub status: String,
     pub observed_at_ms: Option<i64>,
@@ -66,17 +74,37 @@ struct WatchPage {
     watches: Vec<Watch>,
     follow_up: Vec<FollowUp>,
     next_cursor: Option<String>,
+    #[serde(default)]
+    execution_notifications: Vec<serde::de::IgnoredAny>,
+    #[serde(default)]
+    episodes: Vec<serde::de::IgnoredAny>,
+    #[serde(default)]
+    orders: Vec<serde::de::IgnoredAny>,
+    #[serde(default)]
+    fills: Vec<serde::de::IgnoredAny>,
 }
 
-#[derive(Debug, Default)]
+impl WatchPage {
+    fn is_past_follow_ups(&self) -> bool {
+        // These collections follow both watches and follow_up in Session history.
+        !self.execution_notifications.is_empty()
+            || !self.episodes.is_empty()
+            || !self.orders.is_empty()
+            || !self.fills.is_empty()
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct WatchSnapshot {
     pub watches: Vec<Watch>,
     pub follow_ups: Vec<FollowUp>,
+    pub paginated: bool,
 }
 
 #[derive(Debug)]
 pub(crate) enum WatchReadError {
     Inaccessible(String),
+    Unavailable(String),
     Failed(String),
 }
 
@@ -88,11 +116,11 @@ impl Client {
         read_watch_snapshot(session, |path| {
             let response = self.get(path).map_err(WatchReadError::Failed)?;
             let status = response.status();
-            if matches!(
-                status,
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
-            ) {
+            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
                 return Err(WatchReadError::Inaccessible(status_error(status)));
+            }
+            if status == StatusCode::NOT_FOUND {
+                return Err(WatchReadError::Unavailable(status_error(status)));
             }
             read_json(response, StatusCode::OK).map_err(WatchReadError::Failed)
         })
@@ -108,6 +136,7 @@ fn read_watch_snapshot(
     let mut cursors = HashSet::new();
     let mut watches = HashMap::<Uuid, Watch>::new();
     let mut follow_ups = HashMap::new();
+    let mut paginated = false;
     loop {
         let page = get_page(&path)?;
         if page.schema_version != 1
@@ -116,6 +145,7 @@ fn read_watch_snapshot(
         {
             return Err(WatchReadError::Failed("会话历史响应不匹配".into()));
         }
+        let past_follow_ups = page.is_past_follow_ups();
         for watch in page.watches {
             if watches
                 .get(&watch.watch_ref)
@@ -124,10 +154,17 @@ fn read_watch_snapshot(
                 watches.insert(watch.watch_ref, watch);
             }
         }
-        for follow_up in page.follow_up {
+        for mut follow_up in page.follow_up {
+            if !follow_up.is_published_market_reply() {
+                follow_up.chart_drawings.clear();
+            }
             if !follow_up.text.trim().is_empty() {
                 follow_ups.insert(follow_up.message_ref, follow_up);
             }
+        }
+        if past_follow_ups {
+            paginated |= page.next_cursor.is_some();
+            break;
         }
         let Some(cursor) = page.next_cursor else {
             break;
@@ -135,6 +172,7 @@ fn read_watch_snapshot(
         if !is_cursor(&cursor) || !cursors.insert(cursor.clone()) {
             return Err(WatchReadError::Failed("会话历史分页游标无效".into()));
         }
+        paginated = true;
         path = format!("{base}&cursor={cursor}");
     }
     let mut watches: Vec<_> = watches.into_values().collect();
@@ -148,6 +186,7 @@ fn read_watch_snapshot(
     Ok(WatchSnapshot {
         watches,
         follow_ups,
+        paginated,
     })
 }
 

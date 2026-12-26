@@ -98,7 +98,7 @@ fn read_drawing_interval<'de, D: serde::Deserializer<'de>>(input: D) -> Result<I
     Interval::from_label(&label).ok_or_else(|| serde::de::Error::custom("Unknown chart interval"))
 }
 
-fn read_chart_drawings<'de, D: serde::Deserializer<'de>>(
+pub(super) fn read_chart_drawings<'de, D: serde::Deserializer<'de>>(
     input: D,
 ) -> Result<Vec<ChartDrawing>, D::Error> {
     let value = serde_json::Value::deserialize(input)?;

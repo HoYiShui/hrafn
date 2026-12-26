@@ -254,7 +254,8 @@ impl Desktop {
         self.cancel_chart_interaction(cx);
         self.sync_workspace(cx);
         let previous = &mut self.sessions[self.current];
-        previous.watch.open = false;
+        previous.watch.deactivate();
+        previous.agent_layer.clear_watch_source();
         previous.resume_composer_focus = previous.field.read(cx).focus().is_focused(window);
         previous.result_poll.cancel();
         previous.agent_layer.cancel_reveal();

@@ -87,8 +87,8 @@ async function run(name, steps, expectedWatches) {
     }
     if (path === `/v1/sessions/${sid}`) {
       ++watches;
-      if (name === 'access' && watches === 2) return send(503, {});
-      if (name === 'access' && watches === 3) return send(403, {});
+      if (name === 'access' && watches === 3) return send(503, {});
+      if (name === 'access' && watches === 4) return send(403, {});
       return send(200, page);
     }
     return send(404, {});
@@ -108,7 +108,7 @@ async function run(name, steps, expectedWatches) {
     if (app) assert(stopped && signal === 'SIGTERM', `app exited early ${code} ${signal}`);
     else assert.equal(code, 0, `${name} ${signal}`);
     assert.equal(writes, 0);
-    assert.equal(watches, expectedWatches);
+    assert.equal(watches, 1 + expectedWatches, 'one automatic Watch read plus the requested panel reads');
     for (const item of [...(app ? ['sessions'] : []),'messages','chart','result']) assert(reads.has(item), item);
     let previous;
     for (const step of steps.filter(step => step.startsWith('shot,'))) {

@@ -229,6 +229,7 @@ impl Desktop {
                             }
                             app.load_history(app.current, None, cx);
                         }
+                        app.poll_watch(cx);
                         for index in 0..app.sessions.len() {
                             app.check_pending_receipts(index, cx);
                         }
@@ -250,6 +251,7 @@ impl Desktop {
         self.load_market(index, cx);
         self.refresh_market(cx);
         self.poll_results(index, cx);
+        self.poll_watch(cx);
     }
 
     pub(super) fn load_market(&mut self, index: usize, cx: &mut Context<Self>) {

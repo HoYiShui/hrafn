@@ -11,20 +11,37 @@ pub(super) struct SourcedDrawing {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum DrawingSource {
+    Dialogue,
+    Watch,
+}
+
+impl DrawingSource {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dialogue => "Agent",
+            Self::Watch => "Watch",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct DrawingKey {
     chart: ChartKey,
     id: Uuid,
     revision: u64,
     event: Uuid,
+    source: DrawingSource,
 }
 
 impl SourcedDrawing {
-    fn key(&self) -> DrawingKey {
+    fn key(&self, source: DrawingSource) -> DrawingKey {
         DrawingKey {
             chart: self.snapshot.chart_key(),
             id: self.snapshot.drawing_ref,
             revision: self.snapshot.revision,
             event: self.event,
+            source,
         }
     }
 }
@@ -45,6 +62,15 @@ impl AgentLayer {
         self.selected = None;
         self.cancel_reveal();
     }
+
+    pub fn clear_watch_source(&mut self) {
+        self.selected = self
+            .selected
+            .filter(|key| key.source != DrawingSource::Watch);
+        self.reveal = self
+            .reveal
+            .filter(|(key, _)| key.source != DrawingSource::Watch);
+    }
 }
 
 impl Session {
@@ -57,13 +83,19 @@ impl Session {
     }
 
     fn get_agent_drawing(&self, key: DrawingKey) -> Option<&SourcedDrawing> {
-        self.ready
-            .then(|| {
-                self.conversation
-                    .chart_drawings()
-                    .find(|draw| draw.key() == key)
-            })
-            .flatten()
+        if !self.ready {
+            return None;
+        }
+        match key.source {
+            DrawingSource::Dialogue => self
+                .conversation
+                .chart_drawings()
+                .find(|draw| draw.key(key.source) == key),
+            DrawingSource::Watch => self
+                .watch
+                .chart_drawings()
+                .find(|draw| draw.key(key.source) == key),
+        }
     }
 
     fn get_chart_drawing(&self, key: DrawingKey, cx: &App) -> Option<&SourcedDrawing> {
@@ -71,7 +103,46 @@ impl Session {
         if chart.market_key() != Some(key.chart) || self.agent_layer.hidden.contains(&key.chart) {
             return None;
         }
-        self.get_agent_drawing(key)
+        self.layer_drawings(key.chart)
+            .find_map(|(visible, drawing)| (visible == key).then_some(drawing))
+    }
+
+    fn layer_drawings(
+        &self,
+        chart: ChartKey,
+    ) -> impl Iterator<Item = (DrawingKey, &SourcedDrawing)> {
+        let explicit = self.agent_layer.selected.filter(|key| {
+            key.source == DrawingSource::Watch
+                && key.chart == chart
+                && self.get_agent_drawing(*key).is_some()
+        });
+        let watch_event = explicit.map(|key| key.event).or_else(|| {
+            self.watch
+                .chart_drawings()
+                .find(|draw| draw.snapshot.chart_key() == chart)
+                .map(|draw| draw.event)
+        });
+        let watch_drawings = self.watch.chart_drawings().filter(move |draw| {
+            Some(draw.event) == watch_event && draw.snapshot.chart_key() == chart
+        });
+        let watch_refs = watch_drawings.clone();
+        let dialogue_drawings = self.conversation.chart_drawings().filter(move |draw| {
+            draw.snapshot.chart_key() == chart
+                && (explicit.is_none()
+                    || !watch_refs
+                        .clone()
+                        .any(|watch| watch.snapshot.drawing_ref == draw.snapshot.drawing_ref))
+        });
+        let watch_drawings = watch_drawings.filter(move |draw| {
+            explicit.is_some()
+                || !self.conversation.chart_drawings().any(|dialogue| {
+                    dialogue.snapshot.chart_key() == chart
+                        && dialogue.snapshot.drawing_ref == draw.snapshot.drawing_ref
+                })
+        });
+        watch_drawings
+            .map(|draw| (draw.key(DrawingSource::Watch), draw))
+            .chain(dialogue_drawings.map(|draw| (draw.key(DrawingSource::Dialogue), draw)))
     }
 }
 
@@ -82,7 +153,8 @@ impl Desktop {
             .selected
             .is_some_and(|key| s.get_agent_drawing(key).is_none())
         {
-            s.agent_layer.clear_source();
+            s.agent_layer.selected = None;
+            s.agent_layer.cancel_reveal();
         }
         let Some(chart) = s.visible_chart().cloned() else {
             return;
@@ -100,11 +172,7 @@ impl Desktop {
         let mut marks = Vec::new();
         let mut reveal = None;
         if visible {
-            for drawing in s.conversation.chart_drawings() {
-                if drawing.snapshot.chart_key() != chart_key {
-                    continue;
-                }
-                let key = drawing.key();
+            for (key, drawing) in s.layer_drawings(chart_key) {
                 if pending_reveal.is_some_and(|(pending, _)| pending == key) {
                     reveal = Some(drawing.snapshot.annotation);
                 }
@@ -122,7 +190,11 @@ impl Desktop {
         }
         if marks != c.agent_marks || reveal.is_some() {
             chart.update(cx, |c, cx| {
-                if marks.iter().any(|mark| mark.selected) {
+                let selected = marks.iter().find(|mark| mark.selected);
+                if selected.is_some()
+                    && (reveal.is_some()
+                        || selected != c.agent_marks.iter().find(|mark| mark.selected))
+                {
                     c.drawings.selected = None;
                     c.cancel();
                 }
@@ -146,17 +218,15 @@ impl Desktop {
         if s.agent_chart() != Some(chart) {
             return;
         }
-        let chart_key = chart.read(cx).market_key();
+        let Some(chart_key) = chart.read(cx).market_key() else {
+            return;
+        };
+        if s.agent_layer.hidden.contains(&chart_key) {
+            return;
+        }
         let clicked = s
-            .conversation
-            .chart_drawings()
-            .find(|draw| {
-                Some(draw.snapshot.chart_key()) == chart_key
-                    && draw.snapshot.drawing_ref == id
-                    && draw.snapshot.revision == revision
-                    && !s.agent_layer.hidden.contains(&draw.snapshot.chart_key())
-            })
-            .map(SourcedDrawing::key);
+            .layer_drawings(chart_key)
+            .find_map(|(key, _)| (key.id == id && key.revision == revision).then_some(key));
         if let Some(key) = clicked {
             s.agent_layer.selected = (s.agent_layer.selected != clicked).then_some(key);
             cx.notify();
@@ -176,7 +246,11 @@ impl Desktop {
         if !self.switch_market_chart(key.chart, cx) {
             return;
         }
-        let layer = &mut self.sessions[index].agent_layer;
+        let session = &mut self.sessions[index];
+        if key.source == DrawingSource::Watch {
+            session.watch.open = false;
+        }
+        let layer = &mut session.agent_layer;
         layer.selected = Some(key);
         layer.reveal = Some((key, window.viewport_size().width));
         self.open_agent_reveal_if_ready(cx);
@@ -213,7 +287,18 @@ impl Desktop {
         if self.current != index {
             return;
         }
-        let s = &self.sessions[index];
+        let Some(s) = self.sessions.get(index) else {
+            return;
+        };
+        if key.source == DrawingSource::Watch {
+            if s.get_chart_drawing(key, cx).is_some() {
+                if self.workspace.is_chart_focused() {
+                    self.restore_layout(window, cx);
+                }
+                self.open_watch_reply(index, key.event, cx);
+            }
+            return;
+        }
         let Some(row) = s
             .get_chart_drawing(key, cx)
             .and_then(|draw| s.conversation.source_row(draw))
@@ -262,44 +347,79 @@ impl Desktop {
         event: Uuid,
         desktop: &Entity<Self>,
     ) -> impl Iterator<Item = Stateful<Div>> {
-        let mut drawings: Vec<_> = self.sessions[index]
-            .conversation
-            .chart_drawings()
-            .filter(|draw| draw.event == event)
-            .collect();
+        Self::drawing_links(
+            index,
+            event,
+            DrawingSource::Dialogue,
+            self.sessions[index].conversation.chart_drawings(),
+            desktop,
+        )
+    }
+
+    pub(super) fn watch_drawing_links(
+        &self,
+        index: usize,
+        message: Uuid,
+        desktop: &Entity<Self>,
+    ) -> impl Iterator<Item = Stateful<Div>> {
+        Self::drawing_links(
+            index,
+            message,
+            DrawingSource::Watch,
+            self.sessions[index].watch.chart_drawings(),
+            desktop,
+        )
+    }
+
+    fn drawing_links<'a>(
+        index: usize,
+        event: Uuid,
+        source: DrawingSource,
+        drawings: impl Iterator<Item = &'a SourcedDrawing>,
+        desktop: &Entity<Self>,
+    ) -> impl Iterator<Item = Stateful<Div>> {
+        let mut drawings: Vec<_> = drawings.filter(|draw| draw.event == event).collect();
         drawings
             .sort_unstable_by_key(|draw| (draw.snapshot.chart_key(), draw.snapshot.drawing_ref));
         drawings.into_iter().map(move |draw| {
             let desktop = desktop.clone();
-            let key = draw.key();
+            let key = draw.key(source);
             let label = draw.snapshot.label.clone();
-            button(
-                format!(
+            let id = match source {
+                DrawingSource::Dialogue => format!(
                     "agent-locate-{}-{}-{}",
                     key.chart.instrument.label(),
                     key.chart.interval.label(),
-                    key.id
+                    key.id,
                 ),
-                false,
-            )
-            .w_full()
-            .min_w_0()
-            .h(px(30.))
-            .justify_start()
-            .text_color(rgb(ACCENT))
-            .tooltip(Tooltip::text("在图表中定位并查看完整理由"))
-            .child(div().flex_shrink_0().child(format!(
-                "Agent · {} {}",
-                key.chart.instrument.label(),
-                key.chart.interval.label()
-            )))
-            .child(div().min_w_0().flex_1().truncate().child(label))
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-            .on_click(move |_, window, cx| {
-                desktop.update(cx, |app, cx| {
-                    app.reveal_agent_drawing(index, key, window, cx)
-                });
-            })
+                DrawingSource::Watch => format!(
+                    "watch-locate-{}-{}-{}-{}",
+                    key.event,
+                    key.chart.instrument.label(),
+                    key.chart.interval.label(),
+                    key.id,
+                ),
+            };
+            button(id, false)
+                .w_full()
+                .min_w_0()
+                .h(px(30.))
+                .justify_start()
+                .text_color(rgb(ACCENT))
+                .tooltip(Tooltip::text("在图表中定位并查看完整理由"))
+                .child(div().flex_shrink_0().whitespace_nowrap().child(format!(
+                    "{} · {} {}",
+                    source.label(),
+                    key.chart.instrument.label(),
+                    key.chart.interval.label()
+                )))
+                .child(div().min_w_0().flex_1().truncate().child(label))
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_click(move |_, window, cx| {
+                    desktop.update(cx, |app, cx| {
+                        app.reveal_agent_drawing(index, key, window, cx)
+                    });
+                })
         })
     }
 
@@ -307,11 +427,7 @@ impl Desktop {
         let index = self.current;
         let s = &self.sessions[index];
         let chart_key = s.agent_chart()?.read(cx).market_key()?;
-        let count = s
-            .conversation
-            .chart_drawings()
-            .filter(|draw| draw.snapshot.chart_key() == chart_key)
-            .count();
+        let count = s.layer_drawings(chart_key).count();
         if count == 0 {
             return None;
         }
@@ -360,74 +476,78 @@ impl Desktop {
                             cx.notify();
                         })),
                 )
-                .when_some(selected, |panel, draw| {
-                    let key = draw.key();
-                    let can_adopt = s.continuity.can_edit()
-                        && s.chart.as_ref().is_some_and(|chart| {
-                            chart.read(cx).drawings.attached.len() < MAX_ATTACHED
-                        });
-                    panel.child(
-                        div()
-                            .w(px(240.))
-                            .max_w_full()
-                            .occlude()
-                            .p(px(9.))
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(rgb(LINE))
-                            .bg(rgb(WHITE))
-                            .shadow_sm()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(MUTED))
-                                    .child(format!(
-                                        "Agent · {} {} · 消息 #{}",
+                .when_some(
+                    s.agent_layer.selected.zip(selected),
+                    |panel, (key, draw)| {
+                        let can_adopt = s.continuity.can_edit()
+                            && s.chart.as_ref().is_some_and(|chart| {
+                                chart.read(cx).drawings.attached.len() < MAX_ATTACHED
+                            });
+                        panel.child(
+                            div()
+                                .w(px(240.))
+                                .max_w_full()
+                                .occlude()
+                                .p(px(9.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(rgb(LINE))
+                                .bg(rgb(WHITE))
+                                .shadow_sm()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.))
+                                .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(
+                                    format!(
+                                        "{} · {} {} · 消息 #{}",
+                                        key.source.label(),
                                         key.chart.instrument.label(),
                                         key.chart.interval.label(),
                                         draw.seq
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("agent-reason")
-                                    .w_full()
-                                    .min_w_0()
-                                    .max_h(px(144.))
-                                    .overflow_y_scroll()
-                                    .whitespace_normal()
-                                    .text_size(px(13.))
-                                    .line_height(px(19.))
-                                    .child(StyledText::new(draw.snapshot.label.clone())),
-                            )
-                            .child(
-                                row()
-                                    .gap(px(4.))
-                                    .flex_wrap()
-                                    .child(
-                                        button("agent-source", false)
-                                            .h(px(26.))
-                                            .child("查看原消息")
-                                            .on_click(cx.listener(move |app, _, window, cx| {
-                                                app.reveal_agent_source(index, key, window, cx);
-                                            })),
-                                    )
-                                    .when(can_adopt, |r| {
-                                        r.child(
-                                            button("agent-adopt", true)
+                                    ),
+                                ))
+                                .child(
+                                    div()
+                                        .id("agent-reason")
+                                        .w_full()
+                                        .min_w_0()
+                                        .max_h(px(144.))
+                                        .overflow_y_scroll()
+                                        .whitespace_normal()
+                                        .text_size(px(13.))
+                                        .line_height(px(19.))
+                                        .child(StyledText::new(draw.snapshot.label.clone())),
+                                )
+                                .child(
+                                    row()
+                                        .gap(px(4.))
+                                        .flex_wrap()
+                                        .child(
+                                            button("agent-source", false)
                                                 .h(px(26.))
-                                                .child("采纳到草稿")
-                                                .on_click(cx.listener(move |app, _, _, cx| {
-                                                    app.adopt_agent_drawing(index, key, cx);
-                                                })),
+                                                .child("查看原消息")
+                                                .on_click(cx.listener(
+                                                    move |app, _, window, cx| {
+                                                        app.reveal_agent_source(
+                                                            index, key, window, cx,
+                                                        );
+                                                    },
+                                                )),
                                         )
-                                    }),
-                            ),
-                    )
-                }),
+                                        .when(can_adopt, |r| {
+                                            r.child(
+                                                button("agent-adopt", true)
+                                                    .h(px(26.))
+                                                    .child("采纳到草稿")
+                                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                                        app.adopt_agent_drawing(index, key, cx);
+                                                    })),
+                                            )
+                                        }),
+                                ),
+                        )
+                    },
+                ),
         )
     }
 }

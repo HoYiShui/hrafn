@@ -98,6 +98,50 @@ fn reads_late_follow_ups_from_a_fresh_cursor_chain_without_duplicating_identity(
 }
 
 #[test]
+fn only_published_market_follow_ups_supply_valid_chart_lines() {
+    let session = Uuid::new_v4();
+    let make = |seq, kind, delivery| {
+        let mut reply = follow_up_for_tests(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            seq,
+            1,
+            "收盘",
+        );
+        reply["event"]["kind"] = json!(kind);
+        reply["delivery"] = json!(delivery);
+        reply["chart_drawings"] = json!([{"bad":true}, {
+            "drawing_ref":Uuid::new_v4(), "label":"成交收盘", "as_of_ms":1798249500000_i64,
+            "instrument":"SOL", "interval":"15m", "revision":1, "removed":false,
+            "annotation":{"kind":"horizontal_line", "start_ms":1798248600000_i64, "price":"61.421"}
+        }]);
+        reply
+    };
+    let snapshot = read_watch_snapshot(session, |_| {
+        Ok(page_for_tests(
+            session,
+            vec![],
+            vec![
+                make(4, "market_observation", "sent"),
+                make(3, "market_observation", "cancelled"),
+                make(2, "discussion_timer", "sent"),
+                make(1, "market_observation", "queued"),
+            ],
+            None,
+        ))
+    })
+    .unwrap();
+    assert_eq!(snapshot.follow_ups.len(), 4);
+    assert_eq!(snapshot.follow_ups[0].chart_drawings.len(), 1);
+    assert!(
+        snapshot.follow_ups[1..]
+            .iter()
+            .all(|row| row.chart_drawings.is_empty())
+    );
+}
+
+#[test]
 fn silent_and_stale_observations_have_no_follow_up_body() {
     let session = Uuid::new_v4();
     let watch = Uuid::new_v4();

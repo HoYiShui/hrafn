@@ -805,7 +805,8 @@ impl Render for Desktop {
                 .pb(px(24.))
                 .child(content)
                 .when(self.workspace.is_composer_visible(), |pane| {
-                    pane.child(self.composer(window, cx))
+                    pane.children(self.watch_reply_card(cx))
+                        .child(self.composer(window, cx))
                 }),
         );
         if let Layout::Split { chart_width } = layout {
