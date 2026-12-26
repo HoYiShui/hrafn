@@ -17,6 +17,7 @@ import { get_session_active, is_session_batch_revoked, list_session_candidates }
 import { define_operation } from "../store/db-operation.js";
 import { is_fact_attribution_input } from "../trading/fact-attribution.js";
 import { market_watch_source } from "../contracts/watch.js";
+import { is_watch_chart_result_current } from "../watch/chart-evidence.js";
 import { current_watch_input } from "../watch/lifecycle.js";
 import { get_chart_market_query } from "./chart.js";
 import { apply_session_tool, type SessionOrigin } from "./session-effects.js";
@@ -155,17 +156,18 @@ function lookup_call(db: DatabaseSync, request: SessionTool, step: string) {
   return receipt(request, row.canonical_call_id ? { kind: "duplicate", canonical_tool_call_ref: row.canonical_call_id, result } : result);
 }
 
-function get_current_session_receipt(db: DatabaseSync, request: SessionTool, saved: Receipt) {
+function get_current_session_receipt(db: DatabaseSync, request: SessionTool, saved: Receipt, market_watch: boolean) {
   const { host, tool_name } = request;
   if (saved.outcome.kind === "rejected") return saved;
   const { value } = saved.outcome.kind === "duplicate" ? saved.outcome.result : saved.outcome;
   const stale_memory = tool_name === "record_memory" && !is_input_memory_current(db, host.input_ref, host.tool_call_ref);
   const stale_drawing = is_chart_tool(tool_name) && "chart_drawings" in value
-    && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, value);
+    && (market_watch ? !is_watch_chart_result_current(db, { ...host.scope, input_ref: host.input_ref }, request.args, value)
+      : !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, value));
   return stale_memory || stale_drawing ? receipt(request, { kind: "rejected", reason: "item_not_applicable" }) : saved;
 }
 
-function recover_receipts(db: DatabaseSync, work: Work, batch: ToolBatch, core_instance: string) {
+function recover_receipts(db: DatabaseSync, work: Work, batch: ToolBatch, core_instance: string, market_watch: boolean) {
   const receipts: Receipt[] = [];
   for (const call of batch.tools) {
     if (call.status !== "succeeded" && call.status !== "failed") continue;
@@ -174,7 +176,7 @@ function recover_receipts(db: DatabaseSync, work: Work, batch: ToolBatch, core_i
         model_call_ref: batch.model_call_ref } });
     const saved = lookup_call(db, request, batch.step_ref);
     if (!saved) throw new Error("Missing tool result");
-    receipts.push(get_current_session_receipt(db, request, saved));
+    receipts.push(get_current_session_receipt(db, request, saved, market_watch));
   }
   return receipts;
 }
@@ -193,7 +195,7 @@ function dismiss_fixed_watch_input_if_stale(db: DatabaseSync, work: Work, input_
 function get_session_access(db: DatabaseSync, args: z.infer<typeof access_request>) {
   const { bound_inputs_only, ...work } = args.work;
   const { claim, now } = verify_work(db, work);
-  const prior = db.prepare(`SELECT c.state_json,m.id,m.status,m.request_json,s.status step_status,e.kind input_kind
+  const prior = db.prepare(`SELECT c.state_json,m.id,m.status,m.request_json,s.status step_status,e.kind input_kind,e.source input_source
     FROM agent_steps s JOIN model_calls m ON m.step_id=s.id JOIN checkpoints c ON c.id=m.input_checkpoint_id AND c.run_id=s.run_id
     LEFT JOIN inbox_events e ON e.id=json_extract(c.state_json,'$.active_input_ref')
     WHERE s.run_id=? AND m.provider='anthropic' ORDER BY c.sequence DESC LIMIT 1`).get(work.run_ref);
@@ -228,7 +230,8 @@ function get_session_access(db: DatabaseSync, args: z.infer<typeof access_reques
         if (changed.changes !== 1) throw new Error("Session registration changed");
       }
     }
-    const receipts = allowed && batch ? recover_receipts(db, work, batch, args.core_instance) : [];
+    const market_watch = prior.input_kind === "watch" && prior.input_source === market_watch_source;
+    const receipts = allowed && batch ? recover_receipts(db, work, batch, args.core_instance, market_watch) : [];
     return session_access.parse({ ...access, input_ref, allowed, candidate_input_refs: visible_input_refs,
       visible_input_refs: allowed ? visible_input_refs : [], receipts });
   }
@@ -254,9 +257,11 @@ function verify_invocation(db: DatabaseSync, args: Invocation) {
   const completion_blocked = tool_name === "record_input_processing" && (preceding.some(t => t.status === "failed")
     || batch.tools.slice(index + 1).some(t => t.tool_name !== "record_input_processing"));
   const origin = get_origin(db, args, host, host.input_ref, host.run_ref, now);
-  if (!origin || (origin.kind === "market_watch" && !is_market_watch_tool(tool_name))
-    || (origin.kind !== "user" && (is_chart_tool(tool_name) || tool_name === "record_clarification_resolution" || tool_name === "record_fact_attribution" ||
-      (args.request.tool_name === "record_input_processing" && args.request.args.kind === "blocking_clarification")))) {
+  const watch_draw_chart = origin?.kind === "market_watch" && origin.input.channel === "http" && tool_name === "draw_chart";
+  if (!origin || (origin.kind === "market_watch" && !is_market_watch_tool(tool_name, watch_draw_chart))
+    || (origin.kind !== "user" && ((is_chart_tool(tool_name) && !watch_draw_chart)
+      || tool_name === "record_clarification_resolution" || tool_name === "record_fact_attribution"
+      || (args.request.tool_name === "record_input_processing" && args.request.args.kind === "blocking_clarification")))) {
     throw new Error("Ineligible Session input");
   }
   const finish_order_input = index === batch.tools.length - 1 && preceding.every(t => t.status === "succeeded");
@@ -304,7 +309,7 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
   const saved = lookup_call(db, request, step);
   if (saved && (saved.outcome.kind !== "duplicate"
     || db.prepare("SELECT status FROM tool_calls WHERE id=?").get(host.tool_call_ref)?.status === "succeeded")) {
-    return get_current_session_receipt(db, request, saved);
+    return get_current_session_receipt(db, request, saved, origin.kind === "market_watch");
   }
 
   const new_memory_call = !saved && tool_name === "record_memory";
@@ -345,7 +350,7 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
 
   verify_run_claim(db, claim);
   record_tool_result(result);
-  const current = get_current_session_receipt(db, request, result);
+  const current = get_current_session_receipt(db, request, result, origin.kind === "market_watch");
   if (new_memory_call) {
     // The reader needs the successful receipt to follow the new Memory's model provenance.
     if (result.outcome.kind === "accepted" && current.outcome.kind === "rejected") {

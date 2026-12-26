@@ -9,9 +9,23 @@ import type { SessionTool } from "../contracts/conversation.js";
 import { default_candle_count, get_candle_window, parse_market_result, type MarketTool } from "../contracts/market.js";
 import { is_annotation_price_valid, is_same_chart_market, type ChartContext } from "../contracts/session-dialogue.js";
 import type { SessionInput } from "../contracts/session.js";
+import { get_watch_chart_market } from "../watch/chart-evidence.js";
 
 type ChartTool = Extract<SessionTool, { tool_name: keyof typeof chart_catalog }>;
 type ReadChart = Extract<ChartTool, { tool_name: "get_chart_context" }>;
+type DrawChartArgs = Extract<ChartTool, { tool_name: "draw_chart" }>["args"];
+
+function build_chart_drawings({ instrument, interval, as_of_ms }: Pick<ChartContext, "instrument" | "interval" | "as_of_ms">,
+  drawings: DrawChartArgs["drawings"]) {
+  return { chart_drawings: drawings.map(drawing => ({ drawing_ref: randomUUID(), revision: 1,
+    instrument, interval, as_of_ms, ...drawing, removed: false })) };
+}
+
+export function build_watch_chart_drawings(db: DatabaseSync, input: SessionInput, args: DrawChartArgs) {
+  if (input.channel !== "http") return null;
+  const market = get_watch_chart_market(db, input, args);
+  return market ? build_chart_drawings(market, args.drawings) : null;
+}
 
 function get_input_chart_hints(db: DatabaseSync, input: SessionInput) {
   const row = db.prepare(`SELECT received_at,payload_json FROM inbox_events WHERE id=? AND scope_id=?`)
@@ -76,9 +90,7 @@ export function apply_chart_tool(db: DatabaseSync, input: SessionInput, request:
     case "draw_chart": {
       const context = get_input_chart_viewport(db, input, request.args.context_ref);
       if (!context || request.args.drawings.some(({ annotation }) => !is_annotation_valid_for_viewport(context, annotation))) return null;
-      const { instrument, interval, as_of_ms } = context;
-      return { chart_drawings: request.args.drawings.map(drawing => ({ drawing_ref: randomUUID(), revision: 1,
-        instrument, interval, as_of_ms, ...drawing, removed: false })) };
+      return build_chart_drawings(context, request.args.drawings);
     }
     case "update_drawing": {
       const { drawing_ref, expected_revision, context_ref, annotation, label } = request.args;

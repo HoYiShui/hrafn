@@ -6,9 +6,10 @@ import { cursor_signature_bytes, episode_evidence_source, history_collections, h
 import { instant, market_watch_reply, market_watch_source } from "../contracts/watch.js";
 import { define_operation } from "../store/db-operation.js";
 import type { DbValue } from "../store/db-protocol.js";
-import { current_market_watch, session_watch_columns } from "../watch/lifecycle.js";
+import { session_watch_columns } from "../watch/lifecycle.js";
 import { get_recap_command_receipt, recap_receipt_unavailable } from "./active-recap.js";
 import { is_session_reply_current } from "./conversation.js";
+import { list_watch_chart_drawings, readable_http_market_reply } from "./watch-charts.js";
 import { execution_notification_query } from "./execution-notifications.js";
 import { episode_history_query, fill_history_query, get_episode_evidence_content, get_episode_history_grants, get_recap_content, is_episode_evidence,
   is_readable_account_attribution, is_session_recap, order_history_query } from "./episode-history.js";
@@ -22,19 +23,6 @@ const event = z.object({ input_ref: z.uuid(), seq: z.int(), received_at_ms: z.in
 const follow_up = z.object({ input_ref: z.uuid(), seq: z.int(), received_at_ms: instant,
   semantic_status: z.string(), payload_json: z.string(), message_ref: z.uuid(), delivery: z.string(),
   text: z.string(), queued_at_ms: instant, source: z.string() });
-
-const readable_http_market_reply = `(${current_market_watch}
-  AND m.operation='send' AND m.view_id IS NULL AND m.health_revision IS NULL
-  AND m.status='sent' AND m.delivery_result_json->>'kind'='api_available'
-  AND m.target_snapshot_json='{"channel":"http"}' AND s.route_json=m.target_snapshot_json
-  AND e.payload_json->'$.target'=m.target_snapshot_json AND typeof(m.content_json->>'text')='text'
-  AND e.semantic_status='processed' AND e.processing_json->>'kind'='session'
-  AND e.processing_json->>'$.result.session_ref'=s.id AND e.processing_json->>'$.outcome.kind'='reply'
-  AND e.processing_json->>'message_ref'=m.id
-  AND EXISTS (SELECT 1 FROM tool_calls t JOIN json_each(t.result_json,'$.message_refs') ref
-    WHERE t.id=e.processing_json->>'tool_call_ref' AND t.input_id=e.id AND t.model_call_id IS NOT NULL
-      AND t.tool_name='record_input_processing' AND t.status='succeeded' AND t.canonical_call_id IS NULL
-      AND t.result_json->>'input_ref'=e.id AND ref.value=m.id))`;
 
 type HistoryCollection = typeof history_collections[number];
 type Row = Record<string, SQLOutputValue>;
@@ -110,10 +98,11 @@ const queries = {
         WHEN 'core:follow' THEN 'follow:' WHEN '${market_watch_source}' THEN '${market_watch_reply}' END)||e.id
       WHERE c.session_id=? AND (e.source='core:follow' OR ${readable_http_market_reply})`,
     key: "e.seq",
-    parse(row, db) {
+    parse(row, db, history) {
       const { payload_json, source, ...fields } = follow_up.parse(row);
       if (source === market_watch_source && !is_session_reply_current(db, fields.input_ref)) return null;
-      return { ...fields, event: JSON.parse(payload_json) };
+      const drawings = source === market_watch_source ? list_watch_chart_drawings(db, history.session_ref, fields.input_ref) : [];
+      return { ...fields, event: JSON.parse(payload_json), ...(drawings.length && { chart_drawings: drawings }) };
     },
   },
   execution_notifications: execution_notification_query,

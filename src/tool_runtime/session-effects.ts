@@ -14,7 +14,7 @@ import { are_ordinary_reminders_enabled, build_reminder_delivery } from "../deli
 import { record_fact_attribution } from "../trading/fact-attribution.js";
 import { build_market_watch_close_label } from "../watch/close-display.js";
 import { apply_watch_command } from "../watch/lifecycle.js";
-import { apply_chart_tool } from "./chart.js";
+import { apply_chart_tool, build_watch_chart_drawings } from "./chart.js";
 
 export type SessionOrigin = { input: SessionInput; target: TelegramTarget | { channel: "http" } }
   & ({ kind: "user" | "fixed_watch" } | { kind: "market_watch"; event: unknown });
@@ -105,8 +105,10 @@ export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, requ
   const { input, kind } = origin;
   const { session_ref, version_ref, scope_ref, input_ref, now } = input;
   switch (request.tool_name) {
-    case "get_chart_context":
     case "draw_chart":
+      if (kind === "market_watch") return build_watch_chart_drawings(db, input, request.args);
+      return kind === "user" ? apply_chart_tool(db, input, request, market_result) : null;
+    case "get_chart_context":
     case "update_drawing":
     case "remove_drawing": return kind === "user" ? apply_chart_tool(db, input, request, market_result) : null;
     case "build_session_context": {

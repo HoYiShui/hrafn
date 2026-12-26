@@ -135,8 +135,9 @@ export const session_tools = Object.entries(catalog).map(([name, [schema, descri
   return { name, description, input_schema: { ...fields, type: "object" as const } };
 });
 
-export function is_market_watch_tool(name: string) {
-  return name === "build_session_context" || name === "get_proposal_view" || name === "record_input_processing";
+export function is_market_watch_tool(name: string, allow_draw_chart = false) {
+  return name === "build_session_context" || name === "get_proposal_view" || name === "record_input_processing"
+    || (allow_draw_chart && name === "draw_chart");
 }
 
 export function is_order_write_tool(name: string) {
