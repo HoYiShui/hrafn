@@ -644,8 +644,14 @@ impl Desktop {
                             },
                         ))
                         .when(!sending && s.ready, |r| {
+                            let retry = button(p, request, false);
+                            #[cfg(feature = "progress-replay")]
+                            let retry = retry.relative().child(super::replay::paint_probe(
+                                super::replay::PaintedKind::ChatControl,
+                                "重试原发送",
+                            ));
                             r.child(
-                                button(p, request, false)
+                                retry
                                     .tooltip(Tooltip::text(receipt_status))
                                     .child("重试原发送")
                                     .on_mouse_down(MouseButton::Left, |_, window, _| {

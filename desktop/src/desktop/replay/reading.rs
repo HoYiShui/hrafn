@@ -69,6 +69,114 @@ pub(crate) fn run_reading() {
     });
 }
 
+pub(crate) fn run_discussion() {
+    let output = PathBuf::from(std::env::args().nth(2).expect("new screenshot directory"));
+    std::fs::create_dir(&output).unwrap();
+    crate::launch::run(move |handle, cx| {
+        cx.set_global(Frame::default());
+        cx.spawn(async move |cx| {
+            replay_discussion(handle, cx, &output).await;
+            std::process::exit(0);
+        })
+        .detach();
+    });
+}
+
+async fn replay_discussion(handle: WindowHandle<Desktop>, cx: &mut AsyncApp, output: &Path) {
+    let window = handle.into();
+    let source = "原来的回答。";
+    let answer = "新分析只复核历史风险。";
+    let draft = "普通输入保留";
+    handle
+        .update(cx, |app, _, cx| {
+            assert!(app.sessions[0].remote.is_some() && app.sessions[1].remote.is_some());
+            app.workspace.select_pane(Pane::Chat);
+            cx.notify();
+        })
+        .unwrap();
+    let original = wait_for_paint(window, cx, PaintedKind::Reply, source).await;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        if let Some(attachment) = handle
+            .update(cx, |app, _, cx| app.sessions[0].draft_discussion(cx))
+            .unwrap()
+        {
+            assert_eq!(attachment.instrument, "BTC");
+            assert_eq!(attachment.annotations.len(), 1);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "ordinary attachment did not load"
+        );
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+    key(window, cx, "cmd-l");
+    type_text(window, cx, draft);
+    let original = wait_for_paint(window, cx, PaintedKind::Reply, &original.text).await;
+    hover(window, cx, original.bounds.center());
+    let action = wait_for_paint(window, cx, PaintedKind::ChatControl, "再生成").await;
+    click(window, cx, action.bounds.center());
+    let confirm = wait_for_paint(window, cx, PaintedKind::ChatControl, "生成讨论草稿").await;
+    click(window, cx, confirm.bounds.center());
+    key(window, cx, "enter");
+    type_text(window, cx, "补充核对滑点");
+    key(window, cx, "cmd-enter");
+    save_frame(window, cx, &output.join("01-edit.png"));
+    let send = wait_for_paint(window, cx, PaintedKind::ChatControl, "重新回答").await;
+    click(window, cx, send.bounds.center());
+    let retry = wait_for_paint(window, cx, PaintedKind::ChatControl, "重试原发送").await;
+    save_frame(window, cx, &output.join("02-retry.png"));
+    handle
+        .update(cx, |app, window, cx| {
+            let original = &app.sessions[0];
+            let state = original.continuity.online().unwrap();
+            assert_eq!(state.data.pending.len(), 1);
+            assert!(!state.data.has_pending_draft());
+            assert!(
+                state
+                    .send_errors
+                    .contains_key(&state.data.pending[0].request_id)
+            );
+            assert_eq!(original.field.read(cx).committed(), draft);
+            app.select_session(1, window, cx);
+            let other = &app.sessions[1];
+            assert!(other.message_actions.draft_field().is_none());
+            assert!(other.field.read(cx).committed().is_empty());
+            app.select_session(0, window, cx);
+            let restored = app.sessions[0]
+                .message_actions
+                .draft_field()
+                .unwrap()
+                .read(cx);
+            assert!(restored.focus().is_focused(window));
+            assert!(restored.committed().contains("补充核对滑点"));
+        })
+        .unwrap();
+    click(window, cx, retry.bounds.center());
+    wait_for_paint(window, cx, PaintedKind::Reply, answer).await;
+    save_frame(window, cx, &output.join("03-answer.png"));
+    handle
+        .update(cx, |app, _, cx| {
+            let session = &app.sessions[0];
+            assert!(session.continuity.online().unwrap().data.pending.is_empty());
+            assert_eq!(session.field.read(cx).committed(), draft);
+            let attachment = session.draft_discussion(cx).unwrap();
+            assert_eq!(attachment.annotations.len(), 1);
+            assert_eq!(session.conversation.messages.len(), 2);
+            let original = &session.conversation.messages[0];
+            let fresh = &session.conversation.messages[1];
+            assert!(original.reply_document().unwrap().text.contains(source));
+            assert!(fresh.reply_document().unwrap().text.contains(answer));
+            assert!(fresh.discussion_only);
+            assert_eq!(fresh.discussion, original.discussion);
+            assert_ne!(fresh.discussion, Some(attachment));
+        })
+        .unwrap();
+}
+
 fn key(window: AnyWindowHandle, cx: &mut AsyncApp, key: &'static str) {
     window
         .update(cx, |_, window, cx| {

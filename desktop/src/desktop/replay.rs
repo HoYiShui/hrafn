@@ -2,7 +2,7 @@ use super::*;
 #[cfg(feature = "replay-gpu")]
 mod reading;
 #[cfg(feature = "replay-gpu")]
-pub(crate) use reading::run_reading;
+pub(crate) use reading::{run_discussion, run_reading};
 
 pub(super) fn copy_text(cx: &mut App, text: String) {
     if cx.has_global::<ReplayClipboard>() {
