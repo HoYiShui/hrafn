@@ -8,20 +8,19 @@ const read = { type: "tool_use", id: "one", name: "build_session_context", input
 const reply = (blocks: object[], stop_reason = "tool_use") => JSON.stringify({ role: "assistant", type: "message",
   id: "synthetic", usage: { input_tokens: 1, output_tokens: 1 }, content: [signed, ...blocks], stop_reason });
 
-test("Session evidence uses fixed-length arrays with a single item schema on the wire", () => {
+test("Session evidence exposes bounded sources and record assessments without dependent selection", () => {
   const tools = JSON.parse(JSON.stringify(session_tools));
   const schema = tools.find((tool: { name: string }) => tool.name === "record_evidence").input_schema;
   const { sources, assessments, dependents } = schema.properties.content.properties;
-  for (const [field, count] of [[sources, 1], [assessments, 0], [dependents, 0]]) {
-    assert.equal(field.type, "array");
-    assert.equal(field.minItems, count);
-    assert.equal(field.maxItems, count);
-    assert.equal(Array.isArray(field.items), false);
-    assert.equal(Object.hasOwn(field, "additionalItems"), false);
-  }
-  assert.equal(sources.items.properties.kind.const, "current_input");
-  assert.deepEqual(assessments.items, {});
-  assert.deepEqual(dependents.items, {});
+  assert.equal(sources.minItems, 1);
+  assert.equal(sources.maxItems, 16);
+  assert.deepEqual(sources.items.oneOf.map((option: { properties: { kind: { const: string } } }) => option.properties.kind.const),
+    ["current_input", "record"]);
+  assert.equal(assessments.maxItems, 16);
+  assert.deepEqual(assessments.items.properties.relation.enum, ["supports", "contradicts"]);
+  assert.equal(assessments.items.properties.target.properties.kind.const, "record");
+  assert.ok(assessments.items.required.includes("reason"));
+  assert.deepEqual(dependents, { type: "array", items: {}, maxItems: 0, minItems: 0 });
   assert.doesNotMatch(JSON.stringify(tools), /"items":\[/);
 });
 

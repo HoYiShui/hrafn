@@ -47,12 +47,14 @@ const processing = z.discriminatedUnion("kind", [done.extend({ memory_failure_ac
   blocking_clarification]);
 const resolution = z.strictObject({ clarification_refs: z.array(z.uuid()).min(1).max(16),
   resolution: z.strictObject({ kind: z.enum(["clarified_without_change", "abandoned_request"]), explanation: note }) });
-const statement = evidence.options[0].extend({ content: evidence.options[0].shape.content.extend({
-  sources: z.tuple([z.strictObject({ kind: z.literal("current_input") })]),
-  verification: z.strictObject({ kind: z.literal("unverified"), limitations: note }),
-  assessments: z.tuple([]), dependents: z.tuple([]),
-}) });
 const current_input_source = z.strictObject({ kind: z.literal("current_input") });
+const record_source = z.strictObject({ kind: z.literal("record"), source: reference });
+const statement = evidence.options[0].extend({ content: evidence.options[0].shape.content.extend({
+  sources: z.array(z.discriminatedUnion("kind", [current_input_source, record_source])).min(1).max(16),
+  verification: z.strictObject({ kind: z.literal("unverified"), limitations: note }),
+  assessments: z.array(z.strictObject({ relation: z.enum(["supports", "contradicts"]), target: record_source, reason: note })).max(16),
+  dependents: z.tuple([]),
+}) });
 const user_quote = z.string().min(1).max(4096).refine(value => value.isWellFormed() && !!value.trim() && !value.includes("\0"));
 const watch_feedback = z.strictObject({ watch_ref: z.uuid(), expected_revision: z.int().positive(), quote: user_quote });
 export type WatchFeedback = z.infer<typeof watch_feedback>;
@@ -60,7 +62,14 @@ const create_memory_target = z.strictObject({ kind: z.literal("create") });
 const legacy_memory = z.strictObject({ target: create_memory_target, sources: z.array(reference).min(1).max(16), content: note });
 const quoted_memory = z.strictObject({ target: create_memory_target, sources: z.tuple([current_input_source]),
   quote: user_quote, content: note, watch_feedback: watch_feedback.optional() });
-const memory = z.union([legacy_memory, quoted_memory]);
+const memory_revision_target = z.strictObject({ record_ref: z.uuid(), expected_revision: z.int().positive() });
+const replace_memory = quoted_memory.omit({ watch_feedback: true }).extend({
+  target: memory_revision_target.extend({ kind: z.literal("replace") }),
+});
+const close_memory = quoted_memory.omit({ content: true, watch_feedback: true }).extend({
+  target: memory_revision_target.extend({ kind: z.literal("close") }),
+});
+const memory = z.union([legacy_memory, quoted_memory, replace_memory, close_memory]);
 const watch_draft = z.strictObject({ kind: z.literal("observation"), condition: note, purpose: note,
   basis: z.array(reference).min(1).max(16).optional() });
 const register_watch = z.strictObject({ kind: z.literal("create"), draft: z.union([
@@ -107,14 +116,17 @@ const catalog = {
   create_proposal: [create_proposal, "Present specific orders for separate user confirmation. Core selects the target from this Session's current AccountBinding and renders it with the terms and risk."],
   replace_proposal_items: [replace_proposal_items, "When the active user explicitly requests a change to a specific display, supply its current ViewRef, all retained refs and disjoint remove or replace groups. No selection carries over to changed items."],
   record_order_confirmation: [order_choices, "Record all explicit decisions from this active user in one final call. Group by original display and decision. Include only explicitly selected items, each once, even for defer or reject. Clarify unclear scope or conditions. No order is sent."],
-  record_evidence: [statement, "Save an unverified claim from this active input with source {kind: 'current_input'}. "
+  record_evidence: [statement, "Save an unverified claim grounded in the active input or an exact, current, readable ContextRecord. "
+    + "An assessment may support or contradict another such record. Explain what judgment changes and why. Core finds affected Watches from saved dependencies. "
     + "Use unknown times with reasons when unavailable. A successful call returns a record_ref and revision usable as a record source."],
   record_fact_attribution: [fact_attribution_args, "Record the exact arguments in the active user's /attribute JSON command. "
     + "Use the authorized fact reference and revision. Attribution grants no order approval and changes no native exchange facts."],
   record_memory: [memory, "Save useful discussion background or separate future branches. For the active user's own words, pass sources "
     + "[{kind: 'current_input'}], an exact quote from the message body, and the memory content. Optional watch_feedback requires an explicit "
     + "reminder preference inside that quote for one Watch at its current revision. Other sources must be readable, current ContextRecords "
-    + "at their exact revisions. Saving memory grants no authorization and does not change any Watch, system, or order."],
+    + "at their exact revisions. When the user corrects or closes one memory, quote the current message and use target.kind replace or close "
+    + "with that memory's record_ref and expected_revision. Re-read on conflict before deciding whether to retry. "
+    + "Saving memory grants no authorization and does not change any Watch, system, or order."],
   register_watch: [register_watch, "Register an ordinary observation under this Session's confirmed system version. "
     + `Use candle_close for Hyperliquid Mainnet UTC closed candles (${candle_interval.options.join(", ")}). `
     + "Put the question to evaluate in condition. "
@@ -182,7 +194,8 @@ const result = z.union([
   z.strictObject({ kind: z.literal("done"), input_ref: z.uuid(), message_refs: z.array(z.uuid()).max(1) }),
   z.strictObject({ kind: z.literal("blocking_clarification"), clarification_ref: z.uuid(), targets, question_message_ref: z.uuid() }),
   z.strictObject({ closures: z.array(z.strictObject({ clarification_ref: z.uuid(), resolved_by_input_ref: z.uuid() })).min(1) }),
-  reference, reference.extend({ affected_sessions: z.tuple([]) }),
+  reference, reference.extend({ affected_sessions: z.array(z.strictObject({ session_ref: z.uuid(), input_ref: z.uuid(),
+    notification: z.strictObject({ kind: z.literal("queued"), message_ref: z.uuid() }) })).max(1) }),
   watch_registration_receipt,
   z.strictObject({ watch_ref: z.uuid(), revision: z.int().positive(), status: z.literal("cancelled") }),
   z.strictObject({ context_json: z.string() }),

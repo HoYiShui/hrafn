@@ -63,7 +63,8 @@ function get_excerpt(text: string, query: string) {
   return { excerpt: text.slice(start, end).toWellFormed(), partial: start > 0 || end < text.length };
 }
 
-function search_legacy_context(db: DatabaseSync, scope: QueryScope, { query, limit = default_limit }: SearchArgs, read_record: ReadRecord) {
+function search_legacy_context(db: DatabaseSync, scope: QueryScope, { query, limit = default_limit }: SearchArgs, read_record: ReadRecord,
+  memory_successors: ReadonlySet<string> = new Set()) {
   const candidates = db.prepare(`WITH active AS (SELECT * FROM inbox_events WHERE id=:active), candidates AS (
     SELECT 'discussion' kind,e.id input_ref,e.seq,e.received_at at_ms,e.payload_json->>'$.text' text,
       NULL record_ref,NULL revision,NULL record_kind FROM active a JOIN inbox_events e ON e.scope_id=a.scope_id
@@ -73,12 +74,15 @@ function search_legacy_context(db: DatabaseSync, scope: QueryScope, { query, lim
     FROM active a JOIN context_records r ON r.session_id=:session AND r.account_id IS NULL
     LEFT JOIN inbox_events e ON e.scope_id=a.scope_id AND e.id=r.content_json->>'$.input_ref'
     WHERE (r.kind IN ('evidence','correction','memory','recap') OR (r.kind='receipt' AND r.source='discussion'))
-      AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)
+      AND r.id NOT IN (SELECT value FROM json_each(:memory_successors))
+      AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id
+        AND n.id NOT IN (SELECT value FROM json_each(:memory_successors)))
       AND (r.content_json->>'$.input_ref' IS NULL OR (a.kind='user_message' AND ${same_discussion}))
   ) SELECT * FROM candidates WHERE typeof(text)='text' AND instr(lower(text),lower(:query))>0
     ORDER BY at_ms DESC,coalesce(record_ref,input_ref) DESC`);
   const matches = [];
-  for (const row of candidates.iterate({ active: scope.input_ref, session: scope.session_ref, query })) {
+  for (const row of candidates.iterate({ active: scope.input_ref, session: scope.session_ref, query,
+    memory_successors: JSON.stringify([...memory_successors]) })) {
     const candidate = search_candidate.parse(row);
     if (candidate.kind === "discussion") {
       const excerpt = get_excerpt(candidate.text, query);
@@ -525,7 +529,7 @@ function are_search_matches_current(db: DatabaseSync, scope: QueryScope, args: S
 }
 
 export function is_session_history_snapshot_current(db: DatabaseSync, session: string, snapshot: unknown, reader: HistoryReader,
-  batch?: WatchCancellationBatch) {
+  batch?: WatchCancellationBatch, memory_successors?: ReadonlySet<string>) {
   if (typeof snapshot !== "object" || snapshot === null || !("history_query" in snapshot)) return true;
   const saved = session_history_snapshot.safeParse(snapshot);
   if (!saved.success) return false;
@@ -537,7 +541,7 @@ export function is_session_history_snapshot_current(db: DatabaseSync, session: s
     // Batches written before ranked search had no cutoff or ranking marker and must retain literal replay semantics.
     if (history_query.args.alternatives || history_query.args.known_at_ms !== undefined) return false;
     return JSON.stringify({ history_query, input_ref, access_digest,
-      ...search_legacy_context(db, scope, history_query.args, reader.read_record) }) === JSON.stringify(snapshot);
+      ...search_legacy_context(db, scope, history_query.args, reader.read_record, memory_successors) }) === JSON.stringify(snapshot);
   }
   return JSON.stringify(get_session_history_result(db, session, input_ref, history_query, reader, batch)) === JSON.stringify(snapshot);
 }

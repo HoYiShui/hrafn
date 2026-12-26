@@ -1,17 +1,19 @@
 import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
 import type { DatabaseSync } from "node:sqlite";
 import { restore_user_message } from "../adapters/http/protocol.js";
-import type { SessionTool } from "../contracts/conversation.js";
+import type { SessionTool, WatchFeedback } from "../contracts/conversation.js";
+import { evidence } from "../contracts/evidence.js";
 import { source_version } from "../contracts/facts.js";
 import type { SessionInput } from "../contracts/session.js";
 import type { TelegramTarget } from "../contracts/protocols.js";
 import { market_watch_reply } from "../contracts/watch.js";
-import { build_memory_failure_notice, build_memory_failure_summary, build_session_context, count_input_clarification_closures,
-  get_input_memory_failure, get_readable_record, prior_user_discussion, read_session_history } from "../context/conversation.js";
+import { build_memory_failure_notice, build_memory_failure_summary, build_session_context, can_reference_current_record,
+  count_input_clarification_closures, get_input_memory_failure, get_readable_record, prior_user_discussion, read_session_history } from "../context/conversation.js";
 import { record_evidence } from "../context/evidence.js";
+import { is_owned_memory } from "../context/memory-revisions.js";
 import { are_session_clarification_targets_current, memory_clarification_question } from "../context/session-clarifications.js";
 import { build_input_memory_failure_reply, get_input_attribution_summary } from "../context/session-results.js";
-import { is_watch_feedback_allowed } from "../context/watch-feedback.js";
 import { are_ordinary_reminders_enabled, build_reminder_delivery } from "../delivery/ordinary-reminders.js";
 import { record_fact_attribution } from "../trading/fact-attribution.js";
 import { build_market_watch_close_label } from "../watch/close-display.js";
@@ -103,9 +105,31 @@ function record_clarification_resolution(db: DatabaseSync, input: SessionInput, 
   return { closures };
 }
 
-function record_memory(db: DatabaseSync, input: SessionInput, args: Extract<SessionTool, { tool_name: "record_memory" }>["args"]) {
+const require = createRequire(import.meta.url);
+function is_watch_feedback_allowed(db: DatabaseSync, session_ref: string, input_ref: string, feedback: WatchFeedback) {
+  let module_path: string;
+  try { module_path = require.resolve("../context/watch-feedback.js"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "MODULE_NOT_FOUND") return false;
+    throw error;
+  }
+  const watch = require(module_path) as { is_watch_feedback_allowed: typeof is_watch_feedback_allowed };
+  return watch.is_watch_feedback_allowed(db, session_ref, input_ref, feedback) === true;
+}
+
+function record_memory(db: DatabaseSync, input: SessionInput, { args, host }: Extract<SessionTool, { tool_name: "record_memory" }>) {
   const { session_ref, input_ref, version_ref, now } = input;
   const scope = JSON.stringify({ system_version_ref: version_ref });
+  const { target } = args;
+  let revision = 1;
+  let supersedes_id: string | null = null;
+  if (target.kind !== "create") {
+    if (!is_owned_memory(db, session_ref, input_ref, target.record_ref, version_ref)) return null;
+    const previous = get_readable_record(db, session_ref, { record_ref: target.record_ref, revision: target.expected_revision }, input_ref);
+    if (!previous || previous.successor_ref !== null || !Number.isSafeInteger(target.expected_revision + 1)) return null;
+    revision = target.expected_revision + 1;
+    supersedes_id = target.record_ref;
+  }
   const sources = [];
   if ("quote" in args) {
     const row = db.prepare(`SELECT payload_json->>'$.text' text,received_at FROM inbox_events e
@@ -115,7 +139,7 @@ function record_memory(db: DatabaseSync, input: SessionInput, args: Extract<Sess
     if (typeof row?.text !== "string") return null;
     const body = input.channel === "http" ? restore_user_message(row.text).text : row.text;
     if (!body?.includes(args.quote)) return null;
-    const feedback = args.watch_feedback;
+    const feedback = "watch_feedback" in args ? args.watch_feedback : undefined;
     if (feedback && (!args.quote.includes(feedback.quote) || !is_watch_feedback_allowed(db, session_ref, input_ref, feedback))) return null;
 
     const existing = db.prepare(`SELECT id FROM context_records r WHERE r.session_id=? AND r.account_id IS NULL
@@ -129,17 +153,17 @@ function record_memory(db: DatabaseSync, input: SessionInput, args: Extract<Sess
     sources.push({ record_ref: excerpt_ref, revision: 1 });
   } else {
     for (const ref of args.sources) {
-      const record = get_readable_record(db, session_ref, ref, input_ref);
-      if (!record || record.successor_ref) return null;
+      if (!can_reference_current_record(db, session_ref, ref, input_ref)) return null;
       sources.push(ref);
     }
   }
   const record_ref = randomUUID();
-  db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
-    VALUES (?,'memory',?,?,'agent',1,?,1,?)`).run(record_ref, session_ref, scope, JSON.stringify({ ...args, sources, input_ref }), now);
+  const content = { ...args, sources, input_ref, ...(supersedes_id && { tool_call_ref: host.tool_call_ref }) };
+  db.prepare(`INSERT INTO context_records (id,kind,session_id,supersedes_id,scope_json,source,revision,content_json,schema_version,created_at)
+    VALUES (?,'memory',?,?,?,'agent',?,?,1,?)`).run(record_ref, session_ref, supersedes_id, scope, revision, JSON.stringify(content), now);
   for (const ref of new Set(sources.map(source => source.record_ref))) db.prepare(`INSERT INTO context_links
     (id,source_record_id,relation,target_record_id,created_at) VALUES (?,?,'derived_from',?,?)`).run(randomUUID(), record_ref, ref, now);
-  return { record_ref, revision: 1 };
+  return { record_ref, revision };
 }
 
 export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, request: SessionTool, market_result?: unknown) {
@@ -168,10 +192,13 @@ export function apply_session_tool(db: DatabaseSync, origin: SessionOrigin, requ
     case "record_clarification_resolution": return kind !== "user" ? null : record_clarification_resolution(db, input, request);
     case "record_fact_attribution": return kind !== "user" ? null : record_fact_attribution(db, input, request);
     case "record_evidence": {
-      const saved = record_evidence(db, input, request.args);
-      return saved.state === "recorded" ? { record_ref: saved.record_ref, revision: saved.revision, affected_sessions: [] } : null;
+      if (kind !== "user") return null;
+      const saved = record_evidence(db, input, evidence.parse(request.args), {
+        can_reference: source => can_reference_current_record(db, session_ref, source, input_ref),
+      });
+      return saved.state === "recorded" ? { record_ref: saved.record_ref, revision: saved.revision, affected_sessions: saved.affected_sessions } : null;
     }
-    case "record_memory": return kind === "user" ? record_memory(db, input, request.args) : null;
+    case "record_memory": return kind === "user" ? record_memory(db, input, request) : null;
     case "register_watch": {
       const { trigger } = request.args.draft;
       if (kind !== "user" || !version_ref || (trigger.kind === "review" && trigger.due_at_ms <= now)) return null;

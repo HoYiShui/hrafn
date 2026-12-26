@@ -102,7 +102,8 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
       }
       const ref = refs[index];
       if (!result.is_error && tool?.tool_name === "record_memory" && (!ref || !is_input_memory_current(db, active, ref.tool_call_ref))) return false;
-      return is_session_context_result_current(db, session_ref, active, saved);
+      return is_session_context_result_current(db, session_ref, active, saved)
+        || is_session_context_result_current(db, session_ref, active, saved, model_call_ref);
     })) {
       messages.push({ role: "assistant", content }, { role: "user", content: results });
       if (market_observation) replayed_model_call_refs.push(model_call_ref);

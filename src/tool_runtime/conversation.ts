@@ -6,7 +6,8 @@ import { z } from "zod";
 import { api_principal, is_discussion_input, is_discussion_only_input, session_user_message } from "../adapters/http/protocol.js";
 import { telegram_message_id, telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { get_pending_tool_batch, type ToolBatch } from "../agent/loop.js";
-import { get_session_basis, is_input_memory_current, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
+import { can_reference_current_record, get_session_basis, is_input_memory_current, is_model_session_context_current,
+  is_session_context_result_current } from "../context/conversation.js";
 import { is_chart_tool } from "../contracts/chart.js";
 import { is_discussion_only_tool, is_market_watch_tool, is_order_write_tool, session_access, session_access_request, session_receipt,
   session_request, session_work, type SessionTool } from "../contracts/conversation.js";
@@ -148,7 +149,8 @@ function lookup_call(db: DatabaseSync, request: SessionTool, step: string) {
   if (row.status !== "succeeded" && !row.canonical_call_id) return null;
   const saved: unknown = JSON.parse(z.string().parse(row.result));
   if (is_session_read_tool(tool_name)
-    && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, saved)) {
+    && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, saved)
+    && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, saved, host.model_call_ref)) {
     return receipt(request, { kind: "rejected", reason: "item_not_applicable" });
   }
   const value = saved;
@@ -161,10 +163,12 @@ function get_current_session_receipt(db: DatabaseSync, request: SessionTool, sav
   if (saved.outcome.kind === "rejected") return saved;
   const { value } = saved.outcome.kind === "duplicate" ? saved.outcome.result : saved.outcome;
   const stale_memory = tool_name === "record_memory" && !is_input_memory_current(db, host.input_ref, host.tool_call_ref);
+  const stale_evidence = tool_name === "record_evidence" && (!("record_ref" in value)
+    || !can_reference_current_record(db, host.scope.session_ref, value, host.input_ref));
   const stale_drawing = is_chart_tool(tool_name) && "chart_drawings" in value
     && (market_watch ? !is_watch_chart_result_current(db, { ...host.scope, input_ref: host.input_ref }, request.args, value)
       : !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, value));
-  return stale_memory || stale_drawing ? receipt(request, { kind: "rejected", reason: "item_not_applicable" }) : saved;
+  return stale_memory || stale_evidence || stale_drawing ? receipt(request, { kind: "rejected", reason: "item_not_applicable" }) : saved;
 }
 
 function recover_receipts(db: DatabaseSync, work: Work, batch: ToolBatch, core_instance: string, market_watch: boolean) {
@@ -265,7 +269,8 @@ function verify_invocation(db: DatabaseSync, args: Invocation) {
     throw new Error("Ineligible Session input");
   }
   const finish_order_input = index === batch.tools.length - 1 && preceding.every(t => t.status === "succeeded");
-  return { claim, now, step: batch.step_ref, origin, completion_blocked, finish_order_input, model_call_ref: batch.model_call_ref };
+  return { claim, now, step: batch.step_ref, origin, completion_blocked, finish_order_input, model_call_ref: batch.model_call_ref,
+    visible_input_refs: batch.input.visible_input_refs };
 }
 
 function register_session_tool(db: DatabaseSync, args: Invocation) {
@@ -288,7 +293,7 @@ function register_session_tool(db: DatabaseSync, args: Invocation) {
   let original = find_effect.get(tool_name, effect_key);
   // Keep the legacy first retry key. A stale canonical memory may need a new write under the same arguments.
   while (key && original?.input_id === host.input_ref && (original.status === "failed"
-    || (tool_name === "record_memory" && original.status === "succeeded"
+    || (tool_name === "record_memory" && !("quote" in request.args) && original.status === "succeeded"
       && !is_input_memory_current(db, host.input_ref, z.uuid().parse(original.id))))) {
     effect_key = effect_key === key ? `${key}:retry` : `${key}:retry:${z.uuid().parse(original.id)}`;
     original = find_effect.get(tool_name, effect_key);
@@ -305,15 +310,21 @@ function register_session_tool(db: DatabaseSync, args: Invocation) {
 function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_request>) {
   const { request } = args;
   const { host, tool_name } = request;
-  const { step, origin, now, claim, completion_blocked, finish_order_input, model_call_ref } = verify_invocation(db, args);
+  const { step, origin, now, claim, completion_blocked, finish_order_input, model_call_ref, visible_input_refs } = verify_invocation(db, args);
   const saved = lookup_call(db, request, step);
+  const saved_context_write_ineligible = (tool_name === "record_memory" || tool_name === "record_evidence")
+    && saved && saved.outcome.kind !== "rejected"
+    && !is_session_model_input_authorized(db, args, host, now, { input_ref: host.input_ref, visible_input_refs, model_call_ref,
+      request_json: z.string().parse(db.prepare("SELECT request_json FROM model_calls WHERE id=?").get(model_call_ref)?.request_json),
+      include_watch_cancellations: true });
   if (saved && (saved.outcome.kind !== "duplicate"
     || db.prepare("SELECT status FROM tool_calls WHERE id=?").get(host.tool_call_ref)?.status === "succeeded")) {
-    return get_current_session_receipt(db, request, saved, origin.kind === "market_watch");
+    return saved_context_write_ineligible ? receipt(request, { kind: "rejected", reason: "item_not_applicable" })
+      : get_current_session_receipt(db, request, saved, origin.kind === "market_watch");
   }
 
-  const new_memory_call = !saved && tool_name === "record_memory";
-  if (new_memory_call) db.exec("SAVEPOINT memory_result");
+  const new_context_write = !saved && (tool_name === "record_memory" || tool_name === "record_evidence");
+  if (new_context_write) db.exec("SAVEPOINT context_result");
   let result = saved;
   if (!result) {
     const row = db.prepare(`SELECT m.request_json,json_extract(m.request_json,'$.messages[0].content') snapshot,e.semantic_status,
@@ -323,6 +334,8 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
     const include_watch_cancellations = tool_name === "cancel_watch";
     const current = get_session_basis(db, host.scope.session_ref, host.input_ref, { model_call_ref, include_watch_cancellations });
     const stale = !isDeepStrictEqual(current, snapshot.basis)
+      || ((tool_name === "record_memory" || tool_name === "record_evidence")
+        && !visible_input_refs.every(ref => get_origin(db, args, host, ref, host.run_ref, now)))
       || !is_model_session_context_current(db, host.scope.session_ref, host.input_ref, z.string().parse(row?.request_json),
         { model_call_ref, include_watch_cancellations });
     const http_text = origin.input.channel === "http" && typeof row?.text === "string" ? row.text : "";
@@ -353,14 +366,15 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
 
   verify_run_claim(db, claim);
   record_tool_result(result);
-  const current = get_current_session_receipt(db, request, result, origin.kind === "market_watch");
-  if (new_memory_call) {
+  const current = saved_context_write_ineligible ? receipt(request, { kind: "rejected", reason: "item_not_applicable" })
+    : get_current_session_receipt(db, request, result, origin.kind === "market_watch");
+  if (new_context_write) {
     // The reader needs the successful receipt to follow the new Memory's model provenance.
     if (result.outcome.kind === "accepted" && current.outcome.kind === "rejected") {
-      db.exec("ROLLBACK TO memory_result");
+      db.exec("ROLLBACK TO context_result");
       record_tool_result(current);
     }
-    db.exec("RELEASE memory_result");
+    db.exec("RELEASE context_result");
   }
   return current;
 }
