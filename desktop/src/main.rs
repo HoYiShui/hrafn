@@ -12,6 +12,7 @@ mod api;
 mod chart;
 mod desktop;
 mod launch;
+mod palette;
 
 fn main() {
     launch::run(|_, _| {});

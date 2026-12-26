@@ -1,4 +1,5 @@
 use super::strong_text::format_strong_text;
+use crate::palette::Palette;
 use gpui::*;
 use std::ops::Range;
 
@@ -43,7 +44,7 @@ impl Selection {
     }
 }
 
-fn highlights(selection: &Selection) -> Vec<(Range<usize>, HighlightStyle)> {
+fn highlights(selection: &Selection, p: &Palette) -> Vec<(Range<usize>, HighlightStyle)> {
     let selected = selection.range();
     let mut edges = Vec::new();
     for range in &selection.strong {
@@ -68,7 +69,7 @@ fn highlights(selection: &Selection) -> Vec<(Range<usize>, HighlightStyle)> {
                 start..edges[1],
                 HighlightStyle {
                     font_weight: bold.then_some(FontWeight::BOLD),
-                    background_color: selected.then_some(rgb(0xcde2ee).into()),
+                    background_color: selected.then_some(rgb(p.selection).into()),
                     ..Default::default()
                 },
             ))
@@ -127,7 +128,8 @@ impl RenderOnce for MessageText {
             .get(selection.range())
             .unwrap_or_default()
             .to_owned();
-        let text = StyledText::new(display_text.clone()).with_highlights(highlights(selection));
+        let text = StyledText::new(display_text.clone())
+            .with_highlights(highlights(selection, Palette::get(cx)));
         let layout = text.layout().clone();
         let down = state.clone();
         let down_layout = layout.clone();

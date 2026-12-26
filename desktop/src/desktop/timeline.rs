@@ -1,7 +1,7 @@
 #[cfg(feature = "progress-replay")]
 use super::replay::{PaintedKind, paint_probe};
 use super::{
-    layout::{ACCENT, INK, LIGHT, LINE, MUTED, NEGATIVE, POSITIVE, WHITE, button, raven, row},
+    layout::{button, raven, row},
     selection::MessageText,
     *,
 };
@@ -25,6 +25,7 @@ impl Timeline {
 
 impl Render for Timeline {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::get(cx);
         let mut body = div()
             .relative()
             .flex()
@@ -65,7 +66,7 @@ impl Render for Timeline {
             list(scroll.clone(), move |row, _, cx| {
                 desktop
                     .read(cx)
-                    .message(index, row, &desktop)
+                    .message(index, row, &desktop, p)
                     .into_any_element()
             })
             .flex_1()
@@ -88,8 +89,8 @@ impl Render for Timeline {
                             .rounded(px(8.))
                             .px(px(8.))
                             .py(px(4.))
-                            .bg(rgb(LIGHT))
-                            .text_color(rgb(MUTED))
+                            .bg(rgb(p.subtle))
+                            .text_color(rgb(p.muted))
                             .child("连接中断 · 正在重连");
                         #[cfg(feature = "progress-replay")]
                         let notice =
@@ -104,11 +105,11 @@ impl Render for Timeline {
                         } else {
                             "回到底部"
                         };
-                        let follow = button("follow-reply", true)
+                        let follow = button(p, "follow-reply", true)
                             .relative()
-                            .bg(rgb(WHITE))
+                            .bg(rgb(p.surface))
                             .border_1()
-                            .border_color(rgb(LINE))
+                            .border_color(rgb(p.border))
                             .rounded_full()
                             .shadow_xs()
                             .child("↓")
@@ -147,6 +148,7 @@ impl Desktop {
         index: usize,
         message: &Message,
         desktop: &Entity<Self>,
+        p: &'static Palette,
     ) -> Div {
         let Some(id) = &message.identity else {
             return div();
@@ -159,10 +161,10 @@ impl Desktop {
         result = result.child(
             row()
                 .gap(px(6.))
-                .text_color(rgb(INK))
+                .text_color(rgb(p.text))
                 .text_size(px(14.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(raven(21.))
+                .child(raven(p, 21.))
                 .child("Hrafn"),
         );
         let status = match &message.state {
@@ -180,9 +182,9 @@ impl Desktop {
                     .text_size(px(13.))
                     .line_height(px(20.))
                     .text_color(rgb(match message.state {
-                        MessageState::Failed { .. } | MessageState::Unavailable => NEGATIVE,
-                        MessageState::Pending | MessageState::Received => ACCENT,
-                        _ => MUTED,
+                        MessageState::Failed { .. } | MessageState::Unavailable => p.negative,
+                        MessageState::Pending | MessageState::Received => p.accent,
+                        _ => p.muted,
                     }))
                     .child(status.to_owned()),
             );
@@ -210,16 +212,16 @@ impl Desktop {
                 }
             );
             let tone = match latest.status {
-                ToolStatus::Running => ACCENT,
-                ToolStatus::Succeeded => POSITIVE,
-                ToolStatus::Failed | ToolStatus::ResponseLost => NEGATIVE,
+                ToolStatus::Running => p.accent,
+                ToolStatus::Succeeded => p.positive,
+                ToolStatus::Failed | ToolStatus::ResponseLost => p.negative,
             };
-            let activity = button(format!("activity-{event}"), false)
+            let activity = button(p, format!("activity-{event}"), false)
                 .relative()
                 .role(Role::Button)
                 .aria_expanded(expanded)
                 .h(px(28.))
-                .bg(rgb(LIGHT))
+                .bg(rgb(p.subtle))
                 .gap(px(7.))
                 .child(div().size(px(6.)).rounded_full().bg(rgb(tone)))
                 .child(summary.clone());
@@ -261,10 +263,10 @@ impl Desktop {
                         .ml(px(11.))
                         .pl(px(12.))
                         .border_l_1()
-                        .border_color(rgb(LINE))
+                        .border_color(rgb(p.border))
                         .text_size(px(12.))
                         .line_height(px(18.))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(p.muted))
                         .child(label.clone());
                     #[cfg(feature = "progress-replay")]
                     let detail = detail.child(paint_probe(PaintedKind::Detail, label));

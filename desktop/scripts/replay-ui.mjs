@@ -7,8 +7,10 @@ import {mkdir, readFile} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {resolve} from 'node:path';
 
-const [folder, app] = process.argv.slice(2);
-assert(folder, 'node scripts/replay-ui.mjs <new directory> [Hrafn.app/Contents/MacOS/Hrafn]');
+const [folder, target] = process.argv.slice(2);
+const appearance = target === '--appearance';
+const app = appearance ? undefined : target;
+assert(folder, 'node scripts/replay-ui.mjs <new directory> [--appearance | Hrafn.app/Contents/MacOS/Hrafn]');
 const output = resolve(folder);
 await mkdir(output);
 const [sid, other, event_ref, tool_call_ref, watch_ref] = Array.from({length:5}, () => randomUUID());
@@ -29,15 +31,22 @@ const points = [
   '48990','49111','48920','48883','49080','49139','49378','49495','49413','49293','49340','49487','49650',
   '49545','49529','49432','49379','49310','49222','49259','49450','49378','49330','49504','49353','49348',
 ];
-const candles = {
-  ...market, kind:'candles', basis:'perpetual_trade_ohlcv', observed_at_ms:ts, requested_count:100,
-  status:'current', source_time_ms:ts, forming_excluded:false, missing_count:0,
-  candles:Array.from({length:100}, (_, i) => {
-    const open = BigInt(points[(i+3)%points.length]), close = BigInt(points[(i+4)%points.length]);
-    return {open_time_ms:ts-(100-i)*hour, close_time_ms:ts-(99-i)*hour, open:String(open), close:String(close),
-      high:String((open>close ? open : close)+79n), low:String((open<close ? open : close)-98n), volume:'10'};
-  }),
-};
+function candlePage(params) {
+  const asOf = Number(params.get('as_of_ms') ?? ts);
+  const limit = Number(params.get('limit'));
+  const end = asOf - asOf % hour;
+  return {
+    ...market, kind:'candles', basis:'perpetual_trade_ohlcv', as_of_ms:asOf, observed_at_ms:ts, requested_count:limit,
+    status:'current', source_time_ms:end, forming_excluded:asOf !== end, missing_count:0,
+    candles:Array.from({length:limit}, (_, i) => {
+      const openTime = end - (limit - i) * hour;
+      const index = (openTime / hour) % points.length;
+      const open = BigInt(points[index]), close = BigInt(points[(index+1)%points.length]);
+      return {open_time_ms:openTime, close_time_ms:openTime+hour, open:String(open), close:String(close),
+        high:String((open>close ? open : close)+79n), low:String((open<close ? open : close)-98n), volume:'10'};
+    }),
+  };
+}
 const page = {
   schema_version:1, kind:'session_history_page', session_ref:sid, next_cursor:null,
   watches:[{watch_ref, revision:1, kind:'discussion_timer', purpose:'BTC 收盘复盘', due_at_ms:ts+hour, status:'active'}],
@@ -49,9 +58,10 @@ const page = {
   })),
 };
 
-async function run(name, steps, expectedWatches) {
-  const state = resolve(output, name);
-  await mkdir(state);
+async function run(name, steps, expectedWatches, stateName = name) {
+  const directory = resolve(output, name);
+  const state = resolve(output, stateName);
+  await mkdir(directory);
   const reads = new Set();
   let writes = 0, watches = 0;
   const result = name === 'status' ? {state:'failed', notice:'处理失败，请稍后再试。'} : reply;
@@ -60,7 +70,7 @@ async function run(name, steps, expectedWatches) {
     text:'按图上的计划，如果只做 0.5 BTC，止损时会亏多少？也帮我核对一下盈亏比。', discussion, result,
   };
   const fixture = createServer((req,res) => {
-    const path = req.url.split('?')[0];
+    const {pathname:path, searchParams} = new URL(req.url, 'http://127.0.0.1');
     const send = (code, data) => {
       res.writeHead(code, {'Content-Type':'application/json'});
       res.end(JSON.stringify(data));
@@ -70,7 +80,10 @@ async function run(name, steps, expectedWatches) {
       reads.add('sessions');
       return send(200, {schema_version:1, sessions:[session, {session_ref:other, name:'周线结构讨论'}]});
     }
-    if (path === '/v1/market/candles') { reads.add('chart'); return send(200, candles); }
+    if (path === '/v1/market/candles') {
+      reads.add('chart');
+      return send(200, candlePage(searchParams));
+    }
     if (path === `/v1/sessions/${sid}/messages`) {
       reads.add('messages');
       return send(200, {schema_version:1, ...session, messages:[message], next_before:null});
@@ -95,7 +108,7 @@ async function run(name, steps, expectedWatches) {
   });
   fixture.listen(0, '127.0.0.1');
   await once(fixture, 'listening');
-  const args = app ? [] : ['--watch','--gpu',resolve(state,'frames'),'wait,1300',...steps];
+  const args = app ? [] : ['--watch','--gpu',resolve(directory,'frames'),'wait,1300',...steps];
   const child = spawn(app || 'target/debug/examples/window', args, {
     stdio:'inherit', env:{...process.env, API_AUTH_TOKEN:randomUUID(), API_PORT:String(fixture.address().port),
       HRAFN_DESKTOP_SESSIONS:app ? undefined : [sid,other].join(','),
@@ -111,10 +124,13 @@ async function run(name, steps, expectedWatches) {
     assert.equal(watches, 1 + expectedWatches, 'one automatic Watch read plus the requested panel reads');
     for (const item of [...(app ? ['sessions'] : []),'messages','chart','result']) assert(reads.has(item), item);
     let previous;
-    for (const step of steps.filter(step => step.startsWith('shot,'))) {
-      const image = await readFile(resolve(state, 'frames', step.slice(5)+'.png'));
-      assert.equal(image.readUInt32BE(16), 2368);
-      assert.equal(image.readUInt32BE(20), 1568);
+    let size = [1184, 784];
+    for (const step of steps) {
+      const [action, ...args] = step.split(',');
+      if (action === 'resize') size = args.map(Number);
+      if (action !== 'shot') continue;
+      const image = await readFile(resolve(directory, 'frames', `${args[0]}.png`));
+      assert.deepEqual([image.readUInt32BE(16), image.readUInt32BE(20)], size.map(points => points * 2), step);
       assert(!previous?.equals(image), step);
       previous = image;
     }
@@ -127,7 +143,45 @@ async function run(name, steps, expectedWatches) {
 }
 
 if (app) await run('signed', [], 0);
-else {
+else if (appearance) {
+  await run('appearance', [
+    'appearance,system,native,false',
+    'native-appearance,dark','appearance,system,dark,false',
+    'native-appearance,light','appearance,system,light,false',
+    'native-appearance,system','appearance,system,native,false',
+    'click,320,675','stroke,cmd-,','appearance,system,native,true',
+    'click,423,402','appearance,light,light,true','wait,200','shot,light-dialog',
+    'stroke,escape','appearance,light,light,false',
+    'click,320,675','stroke,tab','stroke,left','assert,layout,0,504',
+    'stroke,right','assert,layout,0,480',
+    'click,1152,81','wait,220','click,996,126','stroke,escape',
+    'click,1006,81','wait,220','click,977,223','click,977,332','click,977,366',
+    'shot,light-indicators','stroke,escape','shot,light-wide',
+    'down,700,350','shot,light-divider','drag,676,350','up,676,350','assert,layout,0,504',
+    'down,676,350','drag,700,350','up,700,350','assert,layout,0,480',
+    'click,1120,32','wait,520','shot,light-watch',
+    'stroke,escape','wait,160',
+    'resize,912,624','wait,240','shot,light-narrow',
+    'click,662,32','shot,light-narrow-chart','click,612,32',
+    'resize,1184,784','wait,240','click,288,30','appearance,light,light,true',
+    'click,483,402','appearance,dark,dark,true','wait,200','shot,dark-dialog',
+    'stroke,escape','appearance,dark,dark,false','shot,dark-wide',
+    'click,1006,81','wait,220','shot,dark-indicators','stroke,escape',
+    'click,1120,32','wait,520','shot,dark-watch',
+    'stroke,escape','wait,160',
+    'resize,912,624','wait,240','shot,dark-narrow',
+    'click,662,32','shot,dark-narrow-chart',
+  ], 2);
+  await run('appearance-restart', [
+    'appearance,dark,dark,false','shot,restarted-dark',
+    'stroke,cmd-,','appearance,dark,dark,true',
+    'click,556,402','appearance,system,native,true',
+    'click,740,450','appearance,system,native,false',
+  ], 0, 'appearance');
+  await run('appearance-system-restart', [
+    'appearance,system,native,false','shot,restarted-system',
+  ], 0, 'appearance');
+} else {
   await run('service', [
     'shot,conversation','click,325,266','shot,tools','click,1120,32','wait,520','shot,follow',
     'click,800,222','shot,details','click,1070,85','wait,530','shot,refreshed','click,1123,85',

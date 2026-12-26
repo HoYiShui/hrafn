@@ -2,6 +2,7 @@ use crate::{
     annotation::{Annotation, Instrument},
     api::{CandleHistory, ChartContext, ChartKey, Client, Discussion, Interval, SessionSource},
     chart::Chart,
+    palette::Palette,
 };
 use ely_core::forms::{InputEvent, TextInput};
 use gpui::*;
@@ -10,6 +11,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 mod agent_drawings;
+pub(crate) mod appearance;
 mod chart_state;
 mod chrome;
 mod continuity;
@@ -68,6 +70,7 @@ pub struct Desktop {
     sessions: Vec<Session>,
     current: usize,
     focus: FocusHandle,
+    appearance_open: bool,
     workspace: Workspace,
     discovery: Option<Client>,
     discovery_loading: bool,
@@ -104,6 +107,7 @@ impl Desktop {
             sessions: vec![],
             current: 0,
             focus: cx.focus_handle(),
+            appearance_open: false,
             workspace: Workspace::default(),
             discovery: None,
             discovery_loading: false,
@@ -113,6 +117,11 @@ impl Desktop {
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut app = Self::empty(cx);
+        window.focus(&app.focus, cx);
+        cx.observe_window_appearance(window, |_, window, cx| {
+            appearance::sync_system_appearance(window, cx);
+        })
+        .detach();
         let mut config_error = None;
         match Client::from_env() {
             Ok(Some((client, SessionSource::Configured(sessions)))) => {

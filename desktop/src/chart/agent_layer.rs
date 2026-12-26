@@ -1,10 +1,10 @@
 use super::*;
 
-const AGENT_INK: u32 = 0x7453aa;
 const BADGE_WIDTH: f32 = 40.;
 const BADGE_HEIGHT: f32 = 19.;
 
 pub(super) fn plot_geometry(
+    p: &Palette,
     mut layer: Div,
     axes: Axes,
     marks: &[AgentMark],
@@ -12,12 +12,13 @@ pub(super) fn plot_geometry(
 ) -> Div {
     for mark in marks.iter().filter(|mark| mark.selected == selected) {
         layer = plot_mark_with_tone(
+            p,
             layer,
             axes,
             mark.annotation,
             mark.selected,
             false,
-            Some(AGENT_INK),
+            Some(p.chart.agent),
         );
     }
     layer
@@ -30,6 +31,7 @@ pub(super) fn plot_badges(
     selected: Option<Annotation>,
     cx: &Context<Chart>,
 ) -> Div {
+    let p = Palette::get(cx);
     let (bottom, top) = axes.price.range;
     let right = axes.time.range.1 - BADGE_WIDTH - 2.;
     // An active position prints price and risk/reward on the same line as its entry.
@@ -108,8 +110,8 @@ pub(super) fn plot_badges(
             } else {
                 edge_y - height
             };
-            layer =
-                layer.child(rect(x + BADGE_WIDTH / 2., start - top, 1., height).bg(rgb(AGENT_INK)));
+            layer = layer
+                .child(rect(x + BADGE_WIDTH / 2., start - top, 1., height).bg(rgb(p.chart.agent)));
         } else if (edge - anchor_x).abs() > 1. {
             layer = layer.child(
                 rect(
@@ -118,7 +120,7 @@ pub(super) fn plot_badges(
                     (edge - anchor_x).abs(),
                     1.,
                 )
-                .bg(rgb(AGENT_INK)),
+                .bg(rgb(p.chart.agent)),
             );
         }
     }
@@ -131,9 +133,17 @@ pub(super) fn plot_badges(
                 .cursor_pointer()
                 .rounded(px(4.))
                 .border_1()
-                .border_color(rgb(AGENT_INK))
-                .bg(rgb(if mark.selected { AGENT_INK } else { 0xf5edff }))
-                .text_color(rgb(if mark.selected { PAPER } else { AGENT_INK }))
+                .border_color(rgb(p.chart.agent))
+                .bg(rgb(if mark.selected {
+                    p.chart.agent
+                } else {
+                    p.chart.agent_fill
+                }))
+                .text_color(rgb(if mark.selected {
+                    p.chart.on_agent
+                } else {
+                    p.chart.agent
+                }))
                 .text_center()
                 .text_size(px(11.))
                 .line_height(px(17.))

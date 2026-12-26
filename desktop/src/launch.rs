@@ -1,8 +1,5 @@
 use crate::desktop;
-use ely_core::{
-    Assets,
-    theme::{Mode, Theme},
-};
+use ely_core::{Assets, theme::Theme};
 use gpui::*;
 use std::borrow::Cow;
 
@@ -15,7 +12,7 @@ pub fn run(ready: impl FnOnce(WindowHandle<desktop::Desktop>, &mut App) + 'stati
             cx.text_system()
                 .add_fonts(vec![Cow::Borrowed(include_bytes!("../assets/Geist.ttf"))])
                 .expect("Geist");
-            Theme::set_mode_now(Mode::Light, cx);
+            desktop::appearance::init(cx);
             Theme::update(cx, |theme| theme.font_family = "Geist".into());
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {

@@ -3,7 +3,8 @@ use ely_core::primitives::{FocusRing, Tooltip};
 use gpui::prelude::FluentBuilder;
 
 fn titlebar_button(id: &'static str, label: &'static str, chosen: bool, cx: &App) -> Stateful<Div> {
-    button(id, chosen)
+    let p = Palette::get(cx);
+    button(p, id, chosen)
         .min_w(px(32.))
         .px(px(7.))
         .border_1()
@@ -18,6 +19,7 @@ fn titlebar_button(id: &'static str, label: &'static str, chosen: bool, cx: &App
 
 impl Desktop {
     pub(super) fn sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::get(cx);
         let mut list = div()
             .id("sessions")
             .min_h_0()
@@ -30,22 +32,19 @@ impl Desktop {
         let count = online.clone().count();
         if self.discovery.is_some() {
             if self.discovery_loading {
-                list = list.child(
-                    div()
-                        .m(px(10.))
-                        .text_color(rgb(MUTED))
-                        .child("正在读取会话"),
-                );
+                list = list.child(loading_label("discovery-loading", "正在读取会话", p).m(px(10.)));
             } else if let Some(error) = &self.discovery_error {
                 list = list
                     .child(
                         div()
+                            .id("discovery-error")
+                            .role(Role::Alert)
                             .mx(px(10.))
-                            .text_color(rgb(NEGATIVE))
+                            .text_color(rgb(p.negative))
                             .child(error.clone()),
                     )
                     .child(
-                        button("retry-discovery", false)
+                        button(p, "retry-discovery", false)
                             .child("重新读取会话")
                             .on_click(
                                 cx.listener(|app, _, window, cx| app.discover_sessions(window, cx)),
@@ -58,7 +57,7 @@ impl Desktop {
                     "刷新会话"
                 };
                 list =
-                    list.child(button("refresh-discovery", false).child(label).on_click(
+                    list.child(button(p, "refresh-discovery", false).child(label).on_click(
                         cx.listener(|app, _, window, cx| app.discover_sessions(window, cx)),
                     ));
             }
@@ -80,7 +79,7 @@ impl Desktop {
                         .justify_between()
                         .text_size(px(12.))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(p.muted))
                         .child(name)
                         .child(total.to_string()),
                 );
@@ -94,24 +93,27 @@ impl Desktop {
                     .mb(px(4.))
                     .px(px(10.))
                     .cursor_pointer()
+                    .role(Role::Button)
+                    .aria_selected(selected)
+                    .tab_index(0)
+                    .focus_ring(cx)
                     .rounded(px(10.))
                     .border_1()
                     .border_color(transparent_black())
-                    .text_color(rgb(0x474d5d))
+                    .text_color(rgb(p.muted))
                     .when(selected, |r| {
-                        r.bg(rgb(WHITE))
-                            .border_color(rgb(0xe3e6ee))
-                            .text_color(rgb(INK))
+                        r.bg(rgb(p.surface))
+                            .border_color(rgb(p.border))
+                            .text_color(rgb(p.text))
                             .font_weight(FontWeight::SEMIBOLD)
                             .shadow_xs()
                     })
-                    .when(!selected, |r| {
-                        r.hover(|s| s.bg(rgb(0xeceef4)).text_color(rgb(INK)))
-                    })
+                    .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.text)))
+                    .active(|s| s.bg(rgb(p.pressed)))
                     .child(glyph(
                         include_bytes!("../../assets/chat.svg"),
                         17.,
-                        if selected { ACCENT } else { MUTED },
+                        if selected { p.accent } else { p.muted },
                     ))
                     .child(div().flex_1().truncate().child(s.name.clone()))
                     .tooltip(Tooltip::text(s.name.clone()))
@@ -133,9 +135,9 @@ impl Desktop {
                     .flex()
                     .flex_col()
                     .rounded(px(16.))
-                    .bg(rgb(0xf5f6fa))
+                    .bg(rgb(p.sidebar))
                     .border_1()
-                    .border_color(rgb(0xedeff4))
+                    .border_color(rgb(p.border))
                     .child(
                         ely_core::shell::drag_region("sidebar-drag", window, cx)
                             .flex()
@@ -144,7 +146,7 @@ impl Desktop {
                             .flex_shrink_0()
                             .pl(px(92.))
                             .gap(px(5.))
-                            .child(raven(23.))
+                            .child(raven(p, 23.))
                             .child(
                                 div()
                                     .text_size(px(16.))
@@ -160,11 +162,11 @@ impl Desktop {
                                 .gap(px(10.))
                                 .py(px(16.))
                                 .border_t_1()
-                                .border_color(rgb(LINE))
+                                .border_color(rgb(p.border))
                                 .child(glyph(
                                     include_bytes!("../../assets/offline.svg"),
                                     17.,
-                                    MUTED,
+                                    p.muted,
                                 ))
                                 .child(
                                     div()
@@ -175,7 +177,7 @@ impl Desktop {
                                         )
                                         .child(
                                             div()
-                                                .text_color(rgb(MUTED))
+                                                .text_color(rgb(p.muted))
                                                 .child("退出后清空示例对话"),
                                         ),
                                 ),
@@ -191,6 +193,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let p = Palette::get(cx);
         let focused = self.workspace.is_chart_focused();
         let visible = self.workspace.sidebar_visible();
         let sidebar_label = if visible {
@@ -210,7 +213,7 @@ impl Desktop {
                         .child(glyph(
                             include_bytes!("../../assets/sidebar.svg"),
                             17.,
-                            MUTED,
+                            p.muted,
                         ))
                         .on_click(cx.listener(|app, _, window, cx| {
                             app.workspace.toggle_sidebar();
@@ -228,6 +231,17 @@ impl Desktop {
                         })),
                 )
             })
+            .child(
+                titlebar_button("appearance", "外观 · ⌘,", self.appearance_open, cx)
+                    .aria_keyshortcuts("Meta+Comma")
+                    .aria_expanded(self.appearance_open)
+                    .child(glyph(
+                        include_bytes!("../../assets/appearance.svg"),
+                        16.,
+                        p.muted,
+                    ))
+                    .on_click(cx.listener(|app, _, _, cx| app.open_appearance(cx))),
+            )
             .child(
                 ely_core::shell::drag_region("header-drag", window, cx)
                     .flex_1()
@@ -248,6 +262,7 @@ impl Desktop {
     }
 
     fn layout_controls(&self, width: Pixels, layout: Layout, cx: &Context<Self>) -> Div {
+        let p = Palette::get(cx);
         let mut controls = row().gap(px(4.));
         if self.workspace.is_chart_focused() {
             return controls.child(
@@ -255,7 +270,7 @@ impl Desktop {
                     .child(glyph(
                         include_bytes!("../../assets/restore-layout.svg"),
                         16.,
-                        ACCENT,
+                        p.accent,
                     ))
                     .child("恢复布局")
                     .on_click(cx.listener(|app, _, window, cx| app.restore_layout(window, cx))),
@@ -266,14 +281,18 @@ impl Desktop {
             controls = controls.child(self.pane_controls(width, layout, cx)).child(
                 titlebar_button("hide-chat", "隐藏对话", false, cx)
                     .aria_expanded(true)
-                    .child(glyph(include_bytes!("../../assets/chat.svg"), 16., MUTED))
+                    .child(glyph(include_bytes!("../../assets/chat.svg"), 16., p.muted))
                     .on_click(cx.listener(|app, _, window, cx| app.hide_chat(window, cx))),
             );
         } else {
             controls = controls.child(
                 titlebar_button("show-chat", "返回对话", true, cx)
                     .aria_expanded(false)
-                    .child(glyph(include_bytes!("../../assets/chat.svg"), 16., ACCENT))
+                    .child(glyph(
+                        include_bytes!("../../assets/chat.svg"),
+                        16.,
+                        p.accent,
+                    ))
                     .child("返回对话")
                     .on_click(cx.listener(|app, _, window, cx| app.return_to_chat(window, cx))),
             );
@@ -284,7 +303,7 @@ impl Desktop {
                     .child(glyph(
                         include_bytes!("../../assets/expand-chart.svg"),
                         16.,
-                        MUTED,
+                        p.muted,
                     ))
                     .child("专注图表")
                     .on_click(cx.listener(|app, _, window, cx| app.focus_chart(window, cx))),
@@ -293,6 +312,7 @@ impl Desktop {
     }
 
     fn pane_controls(&self, width: Pixels, layout: Layout, cx: &Context<Self>) -> AnyElement {
+        let p = Palette::get(cx);
         if self.workspace.is_wide(width) {
             let open = matches!(layout, Layout::Split { .. });
             let label = if open { "收起图表" } else { "展开图表" };
@@ -301,13 +321,13 @@ impl Desktop {
                 .child(glyph(
                     include_bytes!("../../assets/panels.svg"),
                     16.,
-                    if open { ACCENT } else { MUTED },
+                    if open { p.accent } else { p.muted },
                 ))
                 .on_click(cx.listener(|app, _, _, cx| app.toggle_chart(cx)))
                 .into_any_element();
         }
 
-        let mut tabs = row().p(px(3.)).rounded(px(10.)).bg(rgb(LIGHT));
+        let mut tabs = row().p(px(3.)).rounded(px(10.)).bg(rgb(p.subtle));
         for (label, pane) in [("对话", Pane::Chat), ("图表", Pane::Chart)] {
             let active = layout == Layout::Single(pane);
             tabs = tabs.child(
@@ -316,7 +336,7 @@ impl Desktop {
                     .h(px(28.))
                     .rounded(px(7.))
                     .when(active, |b| {
-                        b.bg(rgb(WHITE)).text_color(rgb(INK)).shadow_xs()
+                        b.bg(rgb(p.surface)).text_color(rgb(p.text)).shadow_xs()
                     })
                     .child(label)
                     .on_click(cx.listener(move |app, _, _, cx| app.select_pane(pane, cx))),

@@ -5,23 +5,34 @@ use ely_chat::SendButton;
 use ely_core::{
     buttons::{Button, ButtonVariant},
     forms::{Enter, Switch},
+    motion::{Spinner, SpinnerStyle},
     overlays::Popover,
     primitives::{FocusRing, FocusScope, Tooltip},
+    theme::IconSize,
 };
 use gpui::prelude::FluentBuilder;
 
-pub(super) const INK: u32 = 0x202432;
-pub(super) const MUTED: u32 = 0x656e80;
-pub(super) const ACCENT: u32 = 0x4659c7;
-pub(super) const LIGHT: u32 = 0xf3f5f9;
-pub(super) const WHITE: u32 = 0xffffff;
-pub(super) const LINE: u32 = 0xe4e7ef;
-pub(super) const POSITIVE: u32 = 0x087964;
-pub(super) const NEGATIVE: u32 = 0xbd414b;
-const ACTIVE: u32 = 0xeff1ff;
-
 pub(super) fn row() -> Div {
     div().flex().items_center()
+}
+
+pub(super) fn loading_label(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    p: &Palette,
+) -> Stateful<Div> {
+    let id = id.into();
+    row()
+        .id(id.clone())
+        .role(Role::Status)
+        .gap(px(8.))
+        .text_color(rgb(p.muted))
+        .child(
+            Spinner::new((id, "spinner"))
+                .style(SpinnerStyle::Dots)
+                .size(IconSize::Sm),
+        )
+        .child(text.into())
 }
 
 pub(super) fn glyph(data: &'static [u8], size: f32, color: u32) -> Svg {
@@ -32,15 +43,15 @@ pub(super) fn glyph(data: &'static [u8], size: f32, color: u32) -> Svg {
         .text_color(rgb(color))
 }
 
-pub(super) fn raven(size: f32) -> Svg {
-    glyph(include_bytes!("../../assets/raven.svg"), size, INK)
+pub(super) fn raven(p: &'static Palette, size: f32) -> Svg {
+    glyph(include_bytes!("../../assets/raven.svg"), size, p.text)
 }
 
-fn icon(data: &'static [u8]) -> Div {
+fn icon(p: &'static Palette, data: &'static [u8]) -> Div {
     row()
         .justify_center()
         .size(px(20.))
-        .child(glyph(data, 16., MUTED))
+        .child(glyph(data, 16., p.muted))
 }
 
 fn base_button(id: impl Into<ElementId>) -> Stateful<Div> {
@@ -59,38 +70,45 @@ fn base_button(id: impl Into<ElementId>) -> Stateful<Div> {
         .whitespace_nowrap()
 }
 
-pub(super) fn button(id: impl Into<ElementId>, chosen: bool) -> Stateful<Div> {
+pub(super) fn button(p: &'static Palette, id: impl Into<ElementId>, chosen: bool) -> Stateful<Div> {
     base_button(id)
-        .text_color(rgb(if chosen { ACCENT } else { MUTED }))
-        .when(chosen, |b| b.bg(rgb(ACTIVE)))
-        .hover(move |s| {
-            s.bg(rgb(if chosen { 0xe4e8ff } else { 0xebeef4 }))
-                .text_color(rgb(if chosen { ACCENT } else { INK }))
+        .role(Role::Button)
+        .tab_index(0)
+        .focus_visible(move |s| {
+            s.shadow(vec![
+                BoxShadow::new(px(0.), px(0.), rgb(p.focus).into()).spread_radius(px(1.)),
+            ])
         })
-        .active(|s| s.bg(rgb(0xdfe4ef)))
+        .text_color(rgb(if chosen { p.accent } else { p.muted }))
+        .when(chosen, |b| b.bg(rgb(p.accent_fill)))
+        .hover(move |s| {
+            s.bg(rgb(if chosen { p.accent_hover } else { p.hover }))
+                .text_color(rgb(if chosen { p.accent } else { p.text }))
+        })
+        .active(|s| s.bg(rgb(p.pressed)))
 }
 
-fn levels(mark: Annotation) -> Div {
+fn levels(p: &'static Palette, mark: Annotation) -> Div {
     row().gap_x(px(10.)).flex_wrap().min_w_0().children(
         match mark {
-            Annotation::Position(p) => vec![
-                (p.direction.label(), p.entry, INK),
-                ("TP", p.take_profit, POSITIVE),
-                ("SL", p.stop_loss, NEGATIVE),
+            Annotation::Position(position) => vec![
+                (position.direction.label(), position.entry, p.text),
+                ("TP", position.take_profit, p.positive),
+                ("SL", position.stop_loss, p.negative),
             ],
-            Annotation::Horizontal { price, .. } => vec![("水平线", price, ACCENT)],
+            Annotation::Horizontal { price, .. } => vec![("水平线", price, p.accent)],
             Annotation::Trend {
                 start_price,
                 end_price,
                 ..
-            } => vec![("趋势线", start_price, ACCENT), ("→", end_price, MUTED)],
+            } => vec![("趋势线", start_price, p.accent), ("→", end_price, p.muted)],
             Annotation::Rectangle {
                 start_price,
                 end_price,
                 ..
             } => vec![
-                ("区间", start_price.min(end_price), ACCENT),
-                ("–", start_price.max(end_price), MUTED),
+                ("区间", start_price.min(end_price), p.accent),
+                ("–", start_price.max(end_price), p.muted),
             ],
         }
         .into_iter()
@@ -110,7 +128,7 @@ fn levels(mark: Annotation) -> Div {
                     div()
                         .text_size(px(13.))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(INK))
+                        .text_color(rgb(p.text))
                         .child(price.to_string()),
                 )
         }),
@@ -125,14 +143,16 @@ fn cutoff_label(as_of_ms: i64) -> String {
 }
 
 fn restore_button(cx: &Context<Desktop>) -> Stateful<Div> {
-    button("restore", true)
+    let p = Palette::get(cx);
+    button(p, "restore", true)
         .child("返回当前图表")
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .on_click(cx.listener(|app, _, _, cx| app.restore_chart(cx)))
 }
 
 fn chart_settings(chart: &Entity<Chart>, cx: &App) -> Popover {
-    let trigger = button("chart-settings-trigger", false)
+    let p = Palette::get(cx);
+    let trigger = button(p, "chart-settings-trigger", false)
         .w(px(32.))
         .px_0()
         .border_1()
@@ -142,7 +162,7 @@ fn chart_settings(chart: &Entity<Chart>, cx: &App) -> Popover {
         .tab_index(0)
         .focus_ring(cx)
         .tooltip(Tooltip::text("图表设置"))
-        .child(icon(include_bytes!("../../assets/gear.svg")));
+        .child(icon(p, include_bytes!("../../assets/gear.svg")));
     let chart = chart.clone();
     let trigger_chart = chart.clone();
     Popover::with_opener(
@@ -252,6 +272,7 @@ impl Desktop {
             .into_any_element()
     }
     fn chat(&self, cx: &Context<Self>) -> AnyElement {
+        let p = Palette::get(cx);
         let s = &self.sessions[self.current];
         let mut chat = div()
             .relative()
@@ -263,24 +284,26 @@ impl Desktop {
         let history_error =
             s.history_error.as_ref().map(|error| {
                 row()
+                    .id("history-error")
+                    .role(Role::Alert)
                     .absolute()
                     .top(px(8.))
                     .right(px(8.))
                     .max_w_full()
                     .rounded(px(8.))
-                    .bg(rgb(LIGHT))
+                    .bg(rgb(p.error_fill))
                     .px(px(8.))
                     .gap(px(8.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(p.negative))
                     .child(div().min_w_0().child(format!("对话暂不可用 · {error}")))
-                    .child(button("retry-history", false).child("重试").on_click(
+                    .child(button(p, "retry-history", false).child("重试").on_click(
                         cx.listener(|app, _, _, cx| app.load_history(app.current, None, cx)),
                     ))
             });
         if let Some(before) = s.conversation.next_before {
             chat = chat.child(
                 row().justify_center().flex_shrink_0().child(
-                    button("older-messages", false)
+                    button(p, "older-messages", false)
                         .child(if s.history_loading {
                             "正在读取"
                         } else {
@@ -320,17 +343,20 @@ impl Desktop {
                                 .data(include_bytes!("../../assets/perch.svg").as_slice())
                                 .w(px(148.))
                                 .h(px(84.))
-                                .text_color(rgb(ACCENT)),
+                                .text_color(rgb(p.accent)),
                         )
                         .child(
                             div()
                                 .text_size(px(18.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(title),
+                                .when(s.history_loading, |slot| {
+                                    slot.child(loading_label("history-loading", title, p))
+                                })
+                                .when(!s.history_loading, |slot| slot.child(title)),
                         )
                         .child(
                             div()
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(p.muted))
                                 .text_size(px(13.))
                                 .line_height(px(21.))
                                 .child(hint),
@@ -343,13 +369,19 @@ impl Desktop {
             .children(history_error)
             .into_any_element()
     }
-    pub(super) fn message(&self, index: usize, n: usize, desktop: &Entity<Self>) -> Div {
+    pub(super) fn message(
+        &self,
+        index: usize,
+        n: usize,
+        desktop: &Entity<Self>,
+        p: &'static Palette,
+    ) -> Div {
         let m = &self.sessions[index].conversation.messages[n];
         let author = div()
             .text_size(px(12.))
             .line_height(px(16.))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(MUTED));
+            .text_color(rgb(p.muted));
         let author = match &m.identity {
             Some(id) => author
                 .id(id.event_ref)
@@ -366,7 +398,7 @@ impl Desktop {
             .items_start()
             .rounded(px(14.))
             .rounded_tr(px(5.))
-            .bg(rgb(LIGHT))
+            .bg(rgb(p.subtle))
             .px(px(14.))
             .py(px(11.))
             .gap(px(6.))
@@ -396,32 +428,31 @@ impl Desktop {
                 let desktop = desktop.clone();
                 let discussion = discussion.clone();
                 message = message.child(
-                    base_button(("snapshot", n * 8 + k))
+                    button(p, ("snapshot", n * 8 + k), false)
                         .justify_start()
                         .max_w_full()
                         .min_w_0()
                         .flex_wrap()
-                        .bg(rgb(WHITE))
+                        .bg(rgb(p.surface))
                         .h_auto()
                         .min_h(px(36.))
                         .py(px(7.))
                         .border_1()
-                        .border_color(rgb(LINE))
+                        .border_color(rgb(p.border))
                         .gap_x(px(12.))
-                        .hover(|b| b.border_color(rgb(0xb9c2f5)).bg(rgb(WHITE)))
                         .tooltip(Tooltip::text("打开历史快照"))
                         .child(
                             row()
                                 .gap(px(5.))
-                                .text_color(rgb(ACCENT))
+                                .text_color(rgb(p.accent))
                                 .child(glyph(
                                     include_bytes!("../../assets/candles.svg"),
                                     15.,
-                                    ACCENT,
+                                    p.accent,
                                 ))
                                 .child(context.clone()),
                         )
-                        .child(levels(mark))
+                        .child(levels(p, mark))
                         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                         .on_click(move |_, window, cx| {
                             desktop.update(cx, |app, cx| {
@@ -437,7 +468,7 @@ impl Desktop {
             } else {
                 "原标注无法在此图显示"
             };
-            message = message.child(div().text_color(rgb(MUTED)).child(notice));
+            message = message.child(div().text_color(rgb(p.muted)).child(notice));
         }
         div()
             .w_full()
@@ -452,12 +483,13 @@ impl Desktop {
             .child(message)
             .when_some(m.identity.as_ref(), |item, id| {
                 let result = self
-                    .render_result(index, m, desktop)
-                    .children(self.chart_drawing_links(index, id.event_ref, desktop));
+                    .render_result(index, m, desktop, p)
+                    .children(self.chart_drawing_links(index, id.event_ref, desktop, p));
                 item.child(result)
             })
     }
     fn composer(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let p = Palette::get(cx);
         let s = &self.sessions[self.current];
         let field = s.field.read(cx);
         let mut composer = div()
@@ -468,14 +500,14 @@ impl Desktop {
             .px(px(14.))
             .pt(px(13.))
             .pb(px(11.))
-            .bg(rgb(WHITE))
+            .bg(rgb(p.surface))
             .flex()
             .flex_col()
             .gap(px(8.))
             .border_color(rgb(if field.focus().is_focused(window) {
-                0x8996e3
+                p.focus
             } else {
-                0xd6dae4
+                p.border_strong
             }));
         let index = self.current;
         let discussion = s.draft_discussion(cx);
@@ -494,19 +526,19 @@ impl Desktop {
                         .flex_shrink_0()
                         .pl(px(12.))
                         .rounded(px(8.))
-                        .bg(rgb(LIGHT))
+                        .bg(rgb(p.subtle))
                         .whitespace_nowrap()
                         .child(glyph(
                             include_bytes!("../../assets/candles.svg"),
                             16.,
-                            ACCENT,
+                            p.accent,
                         ))
-                        .child(levels(mark))
+                        .child(levels(p, mark))
                         .child(
-                            button(("detach", i), false)
-                                .bg(rgb(LIGHT))
+                            button(p, ("detach", i), false)
+                                .bg(rgb(p.subtle))
                                 .px(px(4.))
-                                .child(icon(include_bytes!("../../assets/x.svg")))
+                                .child(icon(p, include_bytes!("../../assets/x.svg")))
                                 .on_click(cx.listener(move |app, _, _, cx| {
                                     app.detach_draft_mark(index, i, cx)
                                 })),
@@ -523,7 +555,7 @@ impl Desktop {
                             .mt(px(7.))
                             .flex_shrink_0()
                             .text_size(px(11.))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(p.muted))
                             .child(format!(
                                 "{} {} · {}",
                                 discussion.instrument,
@@ -536,7 +568,7 @@ impl Desktop {
             if s.remote.is_some() {
                 composer = composer.child(
                     div()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(p.muted))
                         .child(cutoff_label(discussion.as_of_ms)),
                 );
             }
@@ -561,7 +593,7 @@ impl Desktop {
                 pending_list = pending_list.child(
                     row()
                         .gap(px(8.))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(p.muted))
                         .child(div().whitespace_nowrap().child(if sending {
                             "发送中"
                         } else if pending.rejection.is_some() {
@@ -578,7 +610,7 @@ impl Desktop {
                         )
                         .when(!sending && s.ready, |r| {
                             r.child(
-                                button(request, false)
+                                button(p, request, false)
                                     .tooltip(Tooltip::text(receipt_status))
                                     .child("重试原发送")
                                     .on_mouse_down(MouseButton::Left, |_, window, _| {
@@ -597,10 +629,10 @@ impl Desktop {
             composer = composer.child(
                 row()
                     .gap(px(8.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(p.muted))
                     .child(div().flex_1().child(error.clone()))
                     .child(
-                        button("reload-draft", false)
+                        button(p, "reload-draft", false)
                             .child("重试读取")
                             .on_click(cx.listener(move |app, _, _, cx| app.load_draft(index, cx))),
                     ),
@@ -650,7 +682,7 @@ impl Desktop {
                     .gap(px(10.))
                     .text_size(px(12.))
                     .line_height(px(18.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(p.muted))
                     .child(
                         div()
                             .id("draft-hint")
@@ -658,7 +690,7 @@ impl Desktop {
                             .min_w_0()
                             .truncate()
                             .when_some(error, |slot, reason| {
-                                slot.text_color(rgb(NEGATIVE))
+                                slot.text_color(rgb(p.negative))
                                     .tooltip(Tooltip::text(reason.clone()))
                                     .child(reason.clone())
                             })
@@ -709,6 +741,7 @@ impl Desktop {
     }
 
     fn divider(&self, cx: &Context<Self>) -> impl IntoElement {
+        let p = Palette::get(cx);
         let desktop = cx.entity().downgrade();
         div()
             .id("chart-divider")
@@ -717,21 +750,42 @@ impl Desktop {
             .h_full()
             .w(DIVIDER)
             .cursor(CursorStyle::ResizeLeftRight)
-            .hover(|s| s.bg(rgb(0xe2e6fc)))
-            .child(
-                div()
-                    .absolute()
-                    .left(px(4.))
-                    .w(px(1.))
-                    .h_full()
-                    .bg(rgb(LINE)),
-            )
+            .tab_index(0)
+            .role(Role::Splitter)
+            .aria_label("调整对话与图表宽度")
+            .aria_keyshortcuts("ArrowLeft ArrowRight")
+            .tooltip(Tooltip::text("拖动分隔条 · ← / → 调整宽度"))
+            .when(self.workspace.is_resizing(), |s| s.bg(rgb(p.accent_fill)))
+            .hover(|s| s.bg(rgb(p.accent_hover)))
+            .focus_visible(|s| s.bg(rgb(p.accent_hover)))
+            .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let step = match event.keystroke.key.as_str() {
+                    "left" => px(24.),
+                    "right" => px(-24.),
+                    _ => return,
+                };
+                app.workspace
+                    .adjust_chart_width(window.viewport_size().width, step);
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .child(div().absolute().left(px(4.)).w(px(1.)).h_full().bg(rgb(
+                if self.workspace.is_resizing() {
+                    p.focus
+                } else {
+                    p.border
+                },
+            )))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|app, e: &MouseDownEvent, window, _| {
+                cx.listener(|app, e: &MouseDownEvent, window, cx| {
                     window.prevent_default();
                     app.workspace
                         .start_resize(window.viewport_size().width, e.position.x);
+                    cx.notify();
                 }),
             )
             .child(
@@ -743,7 +797,10 @@ impl Desktop {
                             if phase.capture() {
                                 let _ = moving.update(cx, |app, cx| {
                                     if e.pressed_button != Some(MouseButton::Left) {
-                                        app.workspace.end_resize();
+                                        if app.workspace.is_resizing() {
+                                            app.workspace.end_resize();
+                                            cx.notify();
+                                        }
                                     } else if app
                                         .workspace
                                         .resize_chart(window.viewport_size().width, e.position.x)
@@ -764,7 +821,10 @@ impl Desktop {
                                         cx.stop_propagation();
                                         cx.notify();
                                     }
-                                    app.workspace.end_resize();
+                                    if app.workspace.is_resizing() {
+                                        app.workspace.end_resize();
+                                        cx.notify();
+                                    }
                                 });
                             }
                         });
@@ -778,6 +838,7 @@ impl Desktop {
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::get(cx);
         self.sync_workspace(cx);
         let width = window.viewport_size().width;
         let layout = self.workspace.layout(width);
@@ -824,34 +885,44 @@ impl Render for Desktop {
         } else {
             self.workspace.end_resize();
         }
-        FocusScope::new(&self.focus).root().size_full().child(
-            row()
-                .size_full()
-                .bg(rgb(WHITE))
-                .font_family("Geist")
-                .text_size(px(14.))
-                .text_color(rgb(INK))
-                .when(self.workspace.sidebar_visible(), |r| {
-                    r.child(self.sidebar(window, cx))
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .pl(px(16.))
-                                .pr(px(24.))
-                                .child(self.header(width, layout, window, cx)),
-                        )
-                        .child(body),
-                )
-                .when(!self.workspace.is_chart_focused(), |r| {
-                    r.children(self.watch_panel(cx))
-                }),
-        )
+        let workspace = row()
+            .size_full()
+            .bg(rgb(p.background))
+            .font_family("Geist")
+            .text_size(px(14.))
+            .text_color(rgb(p.text))
+            .when(self.workspace.sidebar_visible(), |r| {
+                r.child(self.sidebar(window, cx))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .pl(px(16.))
+                            .pr(px(24.))
+                            .child(self.header(width, layout, window, cx)),
+                    )
+                    .child(body),
+            )
+            .when(!self.workspace.is_chart_focused(), |r| {
+                r.children(self.watch_panel(cx))
+            })
+            .children(self.appearance_dialog(cx));
+        div()
+            .size_full()
+            .on_action(cx.listener(|app, _: &appearance::OpenAppearance, _, cx| {
+                app.open_appearance(cx)
+            }))
+            .on_key_down(cx.listener(|app, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && app.close_watch_if_open(cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .child(FocusScope::new(&self.focus).root().size_full().child(workspace))
     }
 }

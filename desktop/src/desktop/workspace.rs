@@ -175,6 +175,16 @@ impl Workspace {
         }
     }
 
+    pub(super) fn is_resizing(&self) -> bool {
+        self.resize_offset.is_some()
+    }
+
+    pub(super) fn adjust_chart_width(&mut self, width: Pixels, delta: Pixels) {
+        if let Layout::Split { chart_width } = self.layout(width) {
+            self.chart_width = self.clamp_chart_width(width, chart_width + delta);
+        }
+    }
+
     pub(super) fn start_resize(&mut self, width: Pixels, pointer: Pixels) {
         if let Layout::Split { chart_width } = self.layout(width) {
             self.resize_offset = Some(width - pointer - chart_width);
