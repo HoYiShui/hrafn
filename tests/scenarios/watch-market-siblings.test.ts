@@ -164,7 +164,7 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000, db_p
       assert.equal(run(ops.finalize_run_if_idle, claim), "succeeded");
       return receipt;
     }
-    return { claim, step, auth, access_for_tests, reply_for_tests, commit_batch_for_tests, commit_for_tests, complete_for_tests };
+    return { claim, step, auth, access_for_tests, reply_for_tests, reply_batch_for_tests, commit_batch_for_tests, commit_for_tests, complete_for_tests };
   }
   const owner = randomUUID();
   const claim_reply_for_tests = () => {
@@ -1861,6 +1861,196 @@ function silent_result_for_tests(explanation: string) {
   return { name: "record_input_processing", input: { kind: "done", basis: "Compare the authorized observation",
     outcome: { kind: "no_reply", reason: "already_addressed", explanation } } };
 }
+
+function start_feedback_memory_for_tests(t: TestContext, { linked = true, sent = true } = {}) {
+  const directory = mkdtempDisposableSync(join(tmpdir(), "hrafn-feedback-memory-"));
+  const f = start_siblings_for_tests(t, Date.UTC(2028, 2, 1), join(directory.path, "session.db"));
+  t.after(() => directory.remove());
+  const revision = (ref: string) => z.int().parse(f.db.prepare("SELECT revision FROM watches WHERE id=?").get(ref)?.revision);
+  const quote = feedback_quote_for_tests;
+  f.deliver_for_tests("500");
+  const input = f.ask_for_tests(quote);
+  assert.ok(input?.kind === "accepted");
+  const first = f.start_model_for_tests();
+  const { outcome } = first.commit_for_tests({ name: "record_memory", input: { target: { kind: "create" },
+    sources: [{ kind: "current_input" }], quote, content: quote,
+    ...(linked && { watch_feedback: { watch_ref: f.btc_ref, expected_revision: revision(f.btc_ref), quote } }) } });
+  assert.equal(outcome.kind, "accepted");
+  const memory = z.object({ record_ref: z.uuid(), revision: z.literal(1) }).parse(outcome.value);
+  f.start_model_for_tests(f.scope_ref, undefined, first.claim).complete_for_tests("已保存反馈");
+  if (sent) assert.match(f.deliver_for_tests("501"), /已保存反馈/);
+  t.mock.timers.tick(1);
+  const cancel = (watch_ref: string) => ({ name: "cancel_watch", input: { kind: "observation", watch_ref,
+    expected_revision: revision(watch_ref), reason: "取消观察" } });
+  return { f, memory, input_ref: input.event_ref, cancel };
+}
+
+function recover_feedback_tool_for_tests(t: TestContext, f: ReturnType<typeof start_siblings_for_tests>,
+  turn: ReturnType<typeof f.start_model_for_tests>, tool: { name: string; input: object }) {
+  const { model_call_ref, request } = turn.reply_for_tests(tool);
+  const invocation = { ...turn.auth, request };
+  f.run(ops.register_session_tool, invocation);
+  const receipt = f.run(ops.commit_session_tool, invocation);
+  assert.equal(receipt.outcome.kind, "accepted", JSON.stringify(receipt.outcome));
+  assert.equal(is_model_session_context_current(f.db, f.session_ref, request.host.input_ref, turn.step.model.request_json,
+    { model_call_ref: randomUUID(), include_watch_cancellations: true }), false);
+  // Core committed the effect, but the worker lost the response before completing the step.
+  f.reopen_for_tests();
+  t.mock.timers.tick(minute + 1);
+  const claim = f.run(ops.claim_scope_work, { scope_ref: f.scope_ref, lease_owner: randomUUID(), lease_ms: minute });
+  assert.ok(claim);
+  assert.equal(claim.run_ref, turn.claim.run_ref);
+  assert.equal(claim.claim_generation, turn.claim.claim_generation + 1);
+  const { scope, run_ref, claim_generation } = claim;
+  const auth = { ...turn.auth, core_instance: randomUUID() };
+  const access = f.run(ops.get_session_access, { ...auth, work: { scope, run_ref, claim_generation } });
+  assert.equal(access.allowed, true);
+  assert.deepEqual(access.receipts, [receipt]);
+  const resumed = f.run(ops.prepare_run_step, { claim, model: { provider: "anthropic", model, access } });
+  assert.equal(resumed.kind, "tools");
+  assert.equal(resumed.model_call_ref, model_call_ref);
+  const host = { ...request.host, claim_generation, core_instance: auth.core_instance };
+  assert.deepEqual(f.run(ops.commit_session_tool, { ...auth, request: { ...request, host } }), receipt);
+  assert.equal(f.run(ops.record_step_completion, { claim, model_call_ref }), "completed");
+  const next = f.start_model_for_tests(f.scope_ref, undefined, claim);
+  assert.equal(next.step.input.active_input_ref, request.host.input_ref);
+  const context = get_model_snapshot_for_tests(next.step.model.request_json).context;
+  assert.equal(context.watch_feedback, undefined);
+  assert.equal(context.memory_save_failed, undefined);
+  assert.deepEqual(JSON.parse(next.step.model.request_json).messages[2].content,
+    [{ type: "tool_result", tool_use_id: "tool-0", content: JSON.stringify(receipt.outcome.value) }]);
+  next.complete_for_tests("已处理更新");
+  return receipt.outcome.value;
+}
+
+for (const [scenario, linked, sent] of [["control", false, false], ["sent", false, true],
+  ["linked", true, false], ["linked and sent", true, true]] as const) {
+  for (const kind of ["close", "replace"]) test(`Watch feedback Memory ${kind} recovers its own receipt (${scenario})`, t => {
+    const { f, memory } = start_feedback_memory_for_tests(t, { linked, sent });
+    const quote = kind === "close" ? "撤销少报这条记忆" : "改为每次都提醒";
+    assert.equal(f.ask_for_tests(quote)?.kind, "accepted");
+    const turn = f.start_model_for_tests();
+    const context = get_model_snapshot_for_tests(turn.step.model.request_json).context;
+    assert.equal(context.watch_feedback?.[0].feedback[0].record_ref, linked ? memory.record_ref : undefined);
+    assert.equal(context.history.at(-1).reply, sent ? "已保存反馈" : null);
+    const value = recover_feedback_tool_for_tests(t, f, turn, { name: "record_memory", input: {
+      target: { kind, record_ref: memory.record_ref, expected_revision: memory.revision }, sources: [{ kind: "current_input" }],
+      quote, ...(kind === "replace" && { content: quote }) } });
+    const successors = f.db.prepare("SELECT id record_ref,revision FROM context_records WHERE supersedes_id=?").all(memory.record_ref);
+    assert.deepEqual(successors.map(row => ({ ...row })), [value]);
+    assert.equal(successors[0]?.revision, 2);
+  });
+}
+
+function correct_feedback_quote_for_tests({ f, memory, input_ref }: ReturnType<typeof start_feedback_memory_for_tests>) {
+  const read = () => get_readable_record(f.db, f.session_ref, memory, input_ref);
+  const original = JSON.parse(z.string().parse(read()?.content_json)).sources[0];
+  const time = { kind: "unknown", reason: "用户订正" };
+  const command = { kind: "record_evidence", args: { kind: "correction", reason: "订正反馈原话",
+    correction: { kind: "replace", record_ref: original.record_ref, expected_revision: original.revision },
+    content: { claim: "撤销少报，每次提醒", sources: [{ kind: "current_input" }], event_time: time, published_time: time,
+      acquired_time: time, market: { kind: "not_applicable", reason: "用户订正" },
+      verification: { kind: "unverified", limitations: "用户订正" }, assessments: [], dependents: [] } } };
+  const correction = f.post_for_tests({ kind: "command", session_ref: f.session_ref, command }, { channel: "telegram", source,
+    user_id, raw: "synthetic", target: { channel: "telegram", chat_id, topic: { kind: "topic", topic_id: "10" } } });
+  assert.equal(correction.state, "recorded");
+  assert.equal(correction.revision, 2);
+  assert.equal(read(), undefined);
+  assert.deepEqual(get_input_memory_failure(f.db, input_ref), { saved: 0, failed: 0, unavailable: 1 });
+}
+
+test("Watch feedback rejects a queued notification and future use after a user_quote correction", t => {
+  const saved = start_feedback_memory_for_tests(t);
+  const { f } = saved;
+  f.sample_for_tests(f.slot, "101");
+  const turn = f.start_model_for_tests();
+  assert.equal(get_model_snapshot_for_tests(turn.step.model.request_json).context.watch_feedback[0].feedback[0].quote, feedback_quote_for_tests);
+  turn.complete_for_tests("按少报反馈处理");
+  const message = f.claim_reply_for_tests();
+  assert.match(message.content_json, /按少报反馈处理/);
+  const can_send = () => f.run(ops.is_outbox_claim_current, { ...message, source, users: [user_id] });
+  assert.equal(can_send(), true);
+  t.mock.timers.tick(1);
+  correct_feedback_quote_for_tests(saved);
+  const queued = can_send();
+  t.mock.timers.tick(hour);
+  f.sample_for_tests(f.slot + hour, "101");
+  const next = f.start_model_for_tests();
+  assert.equal(next.step.input.active_input_ref, f.events_for_tests().at(-1)?.id);
+  assert.deepEqual({ queued, reused: next.step.model.request_json.includes(feedback_quote_for_tests) }, { queued: false, reused: false });
+});
+
+test("Watch feedback cancellation recovers its own receipt after a restart", t => {
+  const { f, cancel } = start_feedback_memory_for_tests(t);
+  assert.equal(f.ask_for_tests("取消 BTC 观察")?.kind, "accepted");
+  const turn = f.start_model_for_tests();
+  const tool = cancel(f.btc_ref);
+  const value = recover_feedback_tool_for_tests(t, f, turn, tool);
+  assert.deepEqual(value, { status: "cancelled", watch_ref: f.btc_ref, revision: tool.input.expected_revision + 1 });
+  assert.equal(f.db.prepare("SELECT revision FROM watches WHERE id=?").get(f.btc_ref)?.revision, tool.input.expected_revision + 1);
+});
+
+for (const kind of ["close", "cancel"]) test(`Watch feedback ${kind} recovers after a Watch used the feedback`, t => {
+  const { f, memory, cancel } = start_feedback_memory_for_tests(t);
+  f.sample_for_tests(f.slot, "101");
+  f.start_model_for_tests().complete_for_tests("本次收盘需要提醒");
+  assert.match(f.deliver_for_tests("502"), /本次收盘需要提醒/);
+  t.mock.timers.tick(1);
+  const quote = kind === "close" ? "撤销少报这条记忆" : "取消 BTC 观察";
+  assert.equal(f.ask_for_tests(quote)?.kind, "accepted");
+  const turn = f.start_model_for_tests();
+  const context = get_model_snapshot_for_tests(turn.step.model.request_json).context;
+  const detail = context.watch_feedback[0].previous_results[0].event_detail;
+  assert.equal(detail.feedback_in_request[0].record_ref, memory.record_ref);
+  recover_feedback_tool_for_tests(t, f, turn, kind === "cancel" ? cancel(f.btc_ref) : { name: "record_memory", input: {
+    target: { kind, record_ref: memory.record_ref, expected_revision: memory.revision }, sources: [{ kind: "current_input" }], quote } });
+});
+
+test("Watch feedback rejects a cancellation from outside the model batch", t => {
+  const { f, cancel } = start_feedback_memory_for_tests(t);
+  assert.equal(f.ask_for_tests("取消 ETH 观察")?.kind, "accepted");
+  const turn = f.start_model_for_tests();
+  const { request } = turn.reply_for_tests(cancel(f.eth_ref));
+  f.run(ops.register_session_tool, { ...turn.auth, request });
+  f.cancel_for_tests(f.btc_ref);
+  assert.equal(turn.access_for_tests().allowed, false);
+  assert.equal(f.db.prepare("SELECT status FROM watches WHERE id=?").get(f.eth_ref)?.status, "active");
+});
+
+for (const change of ["source correction", "sender revocation"]) {
+  test(`Watch feedback stops the second cancellation after a ${change}`, t => {
+    const saved = start_feedback_memory_for_tests(t);
+    const { f, cancel } = saved;
+    assert.equal(f.ask_for_tests("取消 BTC 和 ETH 观察")?.kind, "accepted");
+    const turn = f.start_model_for_tests();
+    const [first, second] = turn.reply_batch_for_tests([cancel(f.btc_ref), cancel(f.eth_ref)]);
+    assert.ok(first && second);
+    f.run(ops.register_session_tool, { ...turn.auth, request: first });
+    const receipt = f.run(ops.commit_session_tool, { ...turn.auth, request: first });
+    assert.equal(receipt.outcome.kind, "accepted");
+    assert.deepEqual(turn.access_for_tests().receipts, [receipt]);
+    if (change === "source correction") correct_feedback_quote_for_tests(saved);
+    else {
+      const { scope, run_ref, claim_generation } = turn.claim;
+      const revoked = f.run(ops.get_session_access, { ...turn.auth, telegram: { ...turn.auth.telegram, users: ["99"] },
+        work: { scope, run_ref, claim_generation } });
+      assert.equal(revoked.allowed, false);
+    }
+    const access = turn.access_for_tests();
+    assert.equal(access.allowed, false);
+    assert.deepEqual(access.receipts, []);
+    assert.equal(f.db.prepare("SELECT status FROM watches WHERE id=?").get(f.eth_ref)?.status, "active");
+  });
+}
+
+test("Watch feedback on the first cancellation preserves the second cancellation in the same batch", t => {
+  const { f, cancel } = start_feedback_memory_for_tests(t);
+  assert.equal(f.ask_for_tests("取消 BTC 和 ETH 观察")?.kind, "accepted");
+  const turn = f.start_model_for_tests();
+  turn.commit_batch_for_tests([cancel(f.btc_ref), cancel(f.eth_ref)], ["accepted", "accepted"]);
+  assert.deepEqual(f.db.prepare("SELECT status FROM watches").all().map(row => row.status), ["cancelled", "cancelled"]);
+  f.start_model_for_tests(f.scope_ref, undefined, turn.claim).complete_for_tests("已取消两项观察");
+});
 
 test("Watch uses only per-observation feedback and outcomes across eight turns and a database reopen", t => {
   const directory = mkdtempDisposableSync(join(tmpdir(), "hrafn-watch-feedback-"));

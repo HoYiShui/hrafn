@@ -28,7 +28,29 @@ const feedback_context = z.array(observation_feedback);
 type Observation = z.infer<typeof observation_row>;
 type Input = z.infer<typeof input_row>;
 type FeedbackContext = z.infer<typeof feedback_context>;
-type IsWatchRequestCurrent = (input_ref: string, model_call_ref: string) => boolean;
+export type WatchFeedbackReader = {
+  is_request_current: (input_ref: string, model_call_ref: string) => boolean;
+  is_memory_readable: (feedback: z.infer<typeof feedback_ref>) => boolean;
+  memory_successors: ReadonlySet<string> | undefined;
+  cancellations: readonly string[];
+};
+
+// A pinned request can also depend on an earlier market event with several checks. Reconstruct only
+// the caller's verified cancellations for all three reads, keeping the normal scope and version checks.
+type WatchView = { sql: string; params: Record<string, string> };
+function get_feedback_watch_view(cancellations?: readonly string[]): WatchView {
+  if (!cancellations?.length) return { sql: "", params: {} };
+  const sql = `WITH watches AS (
+    SELECT w.rowid AS rowid,w.id,w.session_id,w.system_id,w.pinned_version_id,w.episode_id,w.kind,w.approval_item_id,
+      w.intent_json,w.scope_json,w.trigger_generation,w.revision-(t.id IS NOT NULL) revision,
+      CASE WHEN t.id IS NULL THEN w.status ELSE w.registration_json->>'$.cancellation.previous_status' END status,
+      CASE WHEN t.id IS NULL THEN w.next_due_at ELSE w.registration_json->>'$.cancellation.previous_due_at_ms' END next_due_at
+    FROM main.watches w LEFT JOIN tool_calls t ON t.id=w.registration_json->>'$.cancellation.tool_call_ref'
+      AND t.canonical_call_id IS NULL AND t.result_json->>'$.watch_ref'=w.id
+      AND t.id IN (SELECT value FROM json_each(:cancellations))
+  )`;
+  return { sql, params: { cancellations: JSON.stringify(cancellations) } };
+}
 
 // Background work has no principal. It can use a narrow projection only for the original Session sender and destination.
 const same_sender = `u.kind='user_message' AND u.source=owner.source AND u.principal_json=owner.principal_json
@@ -36,8 +58,8 @@ const same_sender = `u.kind='user_message' AND u.source=owner.source AND u.princ
 const owner_route = `owner.kind='user_message' AND owner.principal_json->>'$.kind'='user'
   AND owner.payload_json->'$.target'=s.route_json`;
 
-function get_feedback_input(db: DatabaseSync, session: string, input_ref: string) {
-  const row = input_row.safeParse(db.prepare(`SELECT e.scope_id,s.route_json,e.seq,e.received_at,e.source,e.payload_json,
+function get_feedback_input(db: DatabaseSync, session: string, input_ref: string, view = get_feedback_watch_view()) {
+  const row = input_row.safeParse(db.prepare(`${view.sql} SELECT e.scope_id,s.route_json,e.seq,e.received_at,e.source,e.payload_json,
     e.processing_json->>'$.kind' processed_kind,e.processing_json->>'$.resolution.kind' stopped_resolution,
     coalesce((${same_sender} AND u.payload_json->>'$.text' IS NOT NULL),0) owner_input,
     coalesce((${current_market_watch} AND e.payload_json->'$.target'=s.route_json),0) market_input,
@@ -51,7 +73,7 @@ function get_feedback_input(db: DatabaseSync, session: string, input_ref: string
     JOIN trading_sessions s ON s.id=c.session_id AND s.status='active'
     JOIN trading_systems sys ON sys.id=s.system_id AND sys.status='active'
     JOIN inbox_events owner ON owner.scope_id=c.id AND owner.seq=1 AND ${owner_route}
-    JOIN inbox_events u ON u.id=e.id WHERE s.id=? AND e.id=?`).get(Date.now(), session, input_ref));
+    JOIN inbox_events u ON u.id=e.id WHERE s.id=? AND e.id=?`).get(view.params, Date.now(), session, input_ref));
   if (!row.success || (!row.data.owner_input && !row.data.market_input && !row.data.fixed_watch_ref)) return;
   const input = row.data;
   const route = JSON.parse(input.route_json);
@@ -81,7 +103,8 @@ export function is_watch_feedback_allowed(db: DatabaseSync, session_ref: string,
     .get(watch_ref, session_ref, expected_revision);
 }
 
-function list_observation_feedback(db: DatabaseSync, session: string, active: Input, observation: Observation, pinned?: z.infer<typeof feedback_ref>[]) {
+function list_observation_feedback(db: DatabaseSync, session: string, active: Input, observation: Observation,
+  reader: WatchFeedbackReader, pinned?: z.infer<typeof feedback_ref>[]) {
   // The Watch revision fences the write. Sampling can advance it without changing the immutable observation identity.
   const rows = db.prepare(`SELECT r.id record_ref,r.revision,u.id input_ref,u.source,u.payload_json,
     r.content_json->'$.watch_feedback' feedback_json,f.id follow_up_ref,r.content_json->>'$.text' discussion_text
@@ -95,7 +118,8 @@ function list_observation_feedback(db: DatabaseSync, session: string, active: In
     LEFT JOIN outbox_messages m ON m.scope_id=f.scope_id AND m.dedupe_key='follow:'||f.id AND m.operation='send'
       AND m.target_snapshot_json=s.route_json AND m.view_id IS NULL AND m.health_revision IS NULL
     WHERE r.session_id=:session AND r.account_id IS NULL
-      AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)
+      AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id
+        AND n.id NOT IN (SELECT value FROM json_each(:successors)))
       AND (:refs IS NULL OR r.id IN (SELECT value FROM json_each(:refs)))
       AND ((r.kind='memory' AND r.source='agent' AND r.content_json->>'$.watch_feedback.watch_ref'=:watch
           AND u.processing_json->>'$.kind' IS NOT 'withdrawn_text' AND u.processing_json->>'$.resolution.kind' IS NOT 'withdrawn_text'
@@ -111,6 +135,7 @@ function list_observation_feedback(db: DatabaseSync, session: string, active: In
           AND u.payload_json->>'$.operation.command.text'=r.content_json->>'$.text'))
     ORDER BY u.seq DESC,r.rowid DESC`).iterate({ scope: active.scope_id, seq: active.seq, session,
     watch: observation.watch_ref, version: observation.system_version_ref,
+    successors: pinned && reader.memory_successors?.size ? JSON.stringify([...reader.memory_successors]) : null,
     refs: pinned ? JSON.stringify(pinned.map(ref => ref.record_ref)) : null });
   const feedback = [];
   const witnesses = new Set<string>();
@@ -124,7 +149,7 @@ function list_observation_feedback(db: DatabaseSync, session: string, active: In
       quote = saved.data.quote;
     }
     const parsed = feedback_ref.safeParse({ ...ref, quote, ...(follow_up_ref && { follow_up_ref }) });
-    if (!parsed.success) continue;
+    if (!parsed.success || (typeof feedback_json === "string" && !reader.is_memory_readable(parsed.data))) continue;
     const key = JSON.stringify([parsed.data.input_ref, parsed.data.quote]);
     if (witnesses.has(key)) continue;
     witnesses.add(key);
@@ -135,8 +160,8 @@ function list_observation_feedback(db: DatabaseSync, session: string, active: In
 }
 
 function list_watch_results(db: DatabaseSync, session: string, active: Input, observation: Observation, before: number,
-  is_request_current: IsWatchRequestCurrent, pinned?: z.infer<typeof previous_result>[]) {
-  const rows = db.prepare(`SELECT e.id input_ref,r.id record_ref,r.content_json->>'$.query.as_of_ms' as_of_ms,
+  is_request_current: WatchFeedbackReader["is_request_current"], view: WatchView, pinned?: z.infer<typeof previous_result>[]) {
+  const rows = db.prepare(`${view.sql} SELECT e.id input_ref,r.id record_ref,r.content_json->>'$.query.as_of_ms' as_of_ms,
     coalesce(m.finished_at,e.processed_at) recorded_at_ms,r.content_json->'$.sample' sample_json,
     CASE WHEN m.status='sent' THEN CASE WHEN m.delivery_result_json->>'$.kind'='sent' THEN 'delivered' ELSE 'api_available' END
       WHEN m.status='cancelled' THEN 'muted' ELSE 'no_reply' END disposition,
@@ -177,7 +202,7 @@ function list_watch_results(db: DatabaseSync, session: string, active: Input, ob
             AND m.result_remote_message_id=m.delivery_result_json->>'$.remote_id')
           OR (m.status='cancelled' AND m.delivery_result_json->>'$.kind'='cancelled'
             AND m.delivery_result_json->>'$.reason'='ordinary_reminders_muted'))))
-    ORDER BY as_of_ms DESC,e.seq DESC`).iterate({ session, scope: active.scope_id, seq: active.seq,
+    ORDER BY as_of_ms DESC,e.seq DESC`).iterate({ ...view.params, session, scope: active.scope_id, seq: active.seq,
     watch: observation.watch_ref, version: observation.system_version_ref, route: active.route_json, before,
     received_at: active.received_at, refs: pinned ? JSON.stringify(pinned.map(result => result.input_ref)) : null });
   const results = [];
@@ -220,29 +245,30 @@ function list_watch_results(db: DatabaseSync, session: string, active: Input, ob
 }
 
 export function build_watch_feedback_context(db: DatabaseSync, session: string, input_ref: string,
-  is_request_current: IsWatchRequestCurrent, pinned?: FeedbackContext): FeedbackContext {
-  const active = get_feedback_input(db, session, input_ref);
+  reader: WatchFeedbackReader, pinned?: FeedbackContext): FeedbackContext {
+  const view = get_feedback_watch_view(pinned ? reader.cancellations : undefined);
+  const active = get_feedback_input(db, session, input_ref, view);
   if (!active) return [];
   const checks = active.market_input ? z.array(check_ref).safeParse(JSON.parse(active.payload_json).checks).data ?? [] : [];
   const by_watch = Map.groupBy(checks, check => check.watch_ref);
-  const observations = db.prepare(`SELECT w.id watch_ref,w.pinned_version_id system_version_ref,w.revision
+  const observations = db.prepare(`${view.sql} SELECT w.id watch_ref,w.pinned_version_id system_version_ref,w.revision
     FROM watches w WHERE w.session_id=? AND w.kind='observation'
       AND (w.status='active' OR (? AND w.status='completed')) AND ${applicable}
       AND (? IS NULL OR w.id IN (SELECT value FROM json_each(?))) ORDER BY w.rowid DESC`);
   const watch_refs = active.fixed_watch_ref ? [active.fixed_watch_ref] : active.market_input ? [...by_watch.keys()] : undefined;
   const ids = pinned ? JSON.stringify(pinned.map(entry => entry.watch_ref)) : watch_refs ? JSON.stringify(watch_refs) : null;
   const projected = [];
-  for (const row of observations.iterate(session, Number(active.owner_input || !!active.fixed_watch_ref), ids, ids)) {
+  for (const row of observations.iterate(view.params, session, Number(active.owner_input || !!active.fixed_watch_ref), ids, ids)) {
     const watch = observation_row.parse(row);
     if (active.fixed_watch_ref && active.fixed_watch_ref !== watch.watch_ref) continue;
     const matching = by_watch.get(watch.watch_ref);
     const check = matching?.length === 1 && matching[0]?.system_version_ref === watch.system_version_ref ? matching[0] : undefined;
     if (active.market_input && !check) continue;
     const saved = pinned?.find(entry => entry.watch_ref === watch.watch_ref);
-    const feedback = list_observation_feedback(db, session, active, watch, saved?.feedback);
+    const feedback = list_observation_feedback(db, session, active, watch, reader, saved?.feedback);
     if (!active.market_input && !feedback.length) continue;
     const previous_results = active.fixed_watch_ref ? [] : list_watch_results(db, session, active, watch, check?.query.as_of_ms ?? active.received_at,
-      is_request_current, saved?.previous_results);
+      reader.is_request_current, view, saved?.previous_results);
     if (feedback.length || previous_results.length) projected.push({ watch_ref: watch.watch_ref, system_version_ref: watch.system_version_ref,
       ...(check && { check_ref: check.record_ref }), feedback, previous_results });
     if (active.owner_input && projected.length === 12) break;
@@ -251,7 +277,7 @@ export function build_watch_feedback_context(db: DatabaseSync, session: string, 
 }
 
 export function is_watch_feedback_context_current(db: DatabaseSync, session: string, input_ref: string, snapshot: unknown,
-  is_request_current: IsWatchRequestCurrent) {
+  reader: WatchFeedbackReader) {
   const saved = feedback_context.safeParse(snapshot);
-  return saved.success && isDeepStrictEqual(snapshot, build_watch_feedback_context(db, session, input_ref, is_request_current, saved.data));
+  return saved.success && isDeepStrictEqual(snapshot, build_watch_feedback_context(db, session, input_ref, reader, saved.data));
 }

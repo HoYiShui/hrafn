@@ -17,12 +17,12 @@ import { has_recorded_memory_successor, list_model_memory_successors, same_recor
 import { can_reference_position_review } from "./position-review.js";
 import { are_session_clarification_targets_current, get_clarification_effect_refs, get_legacy_memory_clarification,
   memory_clarification_question } from "./session-clarifications.js";
-import { get_input_attribution_summary } from "./session-results.js";
+import { get_input_attribution_summary, list_input_watch_cancellations } from "./session-results.js";
 import { discussion_memory_copy, get_history_recall, get_recent_history, get_session_history_result,
   is_session_history_snapshot_current, list_input_watch_registrations, type HistoryReader, type WatchCancellationBatch } from "./session-search.js";
 import { get_previous_watch_chart } from "./watch-charts.js";
 import { create_delivered_watch_close_reader, get_watch_request_contexts, type LegacyWatchBatch, type WatchReadReceipt } from "./watch-closes.js";
-import { build_watch_feedback_context, is_watch_feedback_context_current } from "./watch-feedback.js";
+import { build_watch_feedback_context, is_watch_feedback_context_current, type WatchFeedbackReader } from "./watch-feedback.js";
 
 const readable = `r.session_id=? AND r.account_id IS NULL AND (r.kind IN ('memory','summary','evidence','correction','attribution')
   OR (r.kind='receipt' AND r.source='discussion') OR r.kind='observation' OR ${is_session_recap} OR ${is_episode_evidence})`;
@@ -674,10 +674,24 @@ function get_reply_contexts(db: DatabaseSync, reader: SessionContextReader, inpu
   return contexts;
 }
 
+function create_watch_feedback_reader(db: DatabaseSync, session: string, reader: SessionContextReader,
+  batch?: WatchCancellationBatch, validation = reader.validation, memory_successors?: ReadonlySet<string>): WatchFeedbackReader {
+  const feedback: WatchFeedbackReader = {
+    // Validate provenance at the original sender's input. Only the authorized excerpt reaches the Watch.
+    is_memory_readable: ref => is_model_record_readable(db, session, reader, ref.record_ref, ref.input_ref,
+      batch, undefined, validation, undefined, memory_successors),
+    memory_successors,
+    is_request_current: (input_ref, call_ref) => is_watch_request_current(db, session, reader, input_ref, call_ref, feedback),
+    cancellations: batch ? list_input_watch_cancellations(db, session, batch.input_ref)
+      .filter(row => row.model_call_id === batch.model_call_ref).map(row => z.uuid().parse(row.tool_call_ref)) : [],
+  };
+  return feedback;
+}
+
 const chart_revisions = z.array(chart_drawing);
 function are_session_contexts_current(db: DatabaseSync, session: string, reader: SessionContextReader, active: string, contexts: unknown[],
   batch?: WatchCancellationBatch, validation = reader.validation, model_call_ref?: string,
-  { historical = false }: { historical?: boolean } = {}) {
+  { historical = false, watch_reader }: { historical?: boolean; watch_reader?: WatchFeedbackReader | undefined } = {}) {
   const { order_recovery } = validation;
   const reply_statuses = !batch && validation === reader.validation ? reader.reply_statuses : undefined;
   const { memory_views } = reader;
@@ -731,11 +745,18 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
     if (typeof snapshot === "object" && snapshot !== null && "previous_watch_chart" in snapshot
       && !isDeepStrictEqual(snapshot.previous_watch_chart, get_previous_watch_chart(db, session, active,
         ref => is_readable_session_reply_current(db, ref, reader)))) return false;
-    if (typeof snapshot === "object" && snapshot !== null && "delivered_watch_closes" in snapshot
-      && !isDeepStrictEqual(snapshot.delivered_watch_closes, reader.get_watch_closes(active))) return false;
-    if (typeof snapshot === "object" && snapshot !== null && "watch_feedback" in snapshot
-      && !is_watch_feedback_context_current(db, session, active, snapshot.watch_feedback,
-        (input_ref, call_ref) => is_watch_request_current(db, session, reader, input_ref, call_ref))) return false;
+    if (typeof snapshot === "object" && snapshot !== null && ("watch_feedback" in snapshot || "delivered_watch_closes" in snapshot)) {
+      const feedback = watch_reader ?? create_watch_feedback_reader(db, session, reader, batch, validation, memory_successors);
+      if ("watch_feedback" in snapshot && !is_watch_feedback_context_current(db, session, active, snapshot.watch_feedback, feedback)) return false;
+      if ("delivered_watch_closes" in snapshot) {
+        // A close can cite the same Watch request. Keep its pre-write view out of the ordinary recall cache.
+        const get_closes = memory_successors?.size || feedback.cancellations.length
+          ? create_delivered_watch_close_reader(db, session, read => memoize_watch_read(() => reader, read),
+            feedback.is_request_current, (active, source) => !!get_session_record(db, session, reader, source, active))
+          : reader.get_watch_closes;
+        if (!isDeepStrictEqual(snapshot.delivered_watch_closes, get_closes(active))) return false;
+      }
+    }
     if (typeof snapshot === "object" && snapshot !== null && "watch_registrations" in snapshot) {
       const saved = z.array(watch_registration_receipt).safeParse(snapshot.watch_registrations);
       if (!saved.success) return false;
@@ -807,12 +828,13 @@ export function is_session_context_result_current(db: DatabaseSync, session: str
     undefined, undefined, model_call_ref);
 }
 
-function is_watch_request_current(db: DatabaseSync, session: string, reader: SessionContextReader, active: string, model_call_ref: string) {
+function is_watch_request_current(db: DatabaseSync, session: string, reader: SessionContextReader, active: string, model_call_ref: string,
+  watch_reader?: WatchFeedbackReader) {
   try {
     const contexts = get_watch_request_contexts(db, session, active, model_call_ref, get_watch_model_contexts,
       (request, reads, batches, boundary_at, boundary_sequence) =>
         select_legacy_watch_reads(db, session, request, reads, batches, boundary_at, boundary_sequence));
-    return !!contexts && are_session_contexts_current(db, session, reader, active, contexts);
+    return !!contexts && are_session_contexts_current(db, session, reader, active, contexts, undefined, undefined, undefined, { watch_reader });
   } catch (error) {
     if (error instanceof SyntaxError || error instanceof z.ZodError) return false;
     throw error;
@@ -998,8 +1020,7 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
     FROM account_bindings WHERE session_id=? AND status='active'`).get(session);
   const delivered_watch_closes = reader.get_watch_closes(active);
   const previous_watch_chart = get_previous_watch_chart(db, session, active, ref => is_readable_session_reply_current(db, ref, reader));
-  const watch_feedback = build_watch_feedback_context(db, session, active,
-    (input_ref, call_ref) => is_watch_request_current(db, session, reader, input_ref, call_ref));
+  const watch_feedback = build_watch_feedback_context(db, session, active, create_watch_feedback_reader(db, session, reader));
   return { system, ongoing_episode_version, records, watches, pending_items, clarifications, history, order_views, order_binding,
     history_projection: 1, ...(recent.truncated && { recent_history_truncated: true }), ...(history_recall && { history_recall }),
     ...(recent.turns.some(turn => turn.reply_unavailable) && { recent_reply_unavailable: true }),
