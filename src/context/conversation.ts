@@ -308,8 +308,13 @@ const memory_failure_state = z.object({ saved: z.int().nonnegative(), failed: z.
 
 export function get_input_memory_failure(db: DatabaseSync, input_ref: string, batch?: WatchCancellationBatch,
   reader?: SessionContextReader, validation?: ContextValidation) {
-  const attempts = db.prepare(`SELECT t.id,t.status,
-    CASE WHEN t.args_json->>'$.quote' IS NULL THEN t.args_json->>'$.content' ELSE t.args_json END memory_key,c.session_id FROM tool_calls t
+  // Expected revisions fence the write. Recovery groups attempts by the same intent and frozen system version.
+  const attempts = db.prepare(`SELECT t.id,t.status,c.session_id,
+    json_array((m.request_json->>'$.messages[0].content')->>'$.basis.version_ref',
+      CASE WHEN t.args_json->>'$.quote' IS NULL THEN t.args_json->>'$.content' END,
+      CASE WHEN t.args_json->>'$.quote' IS NOT NULL
+        THEN json_remove(t.args_json,'$.target.expected_revision','$.watch_feedback.expected_revision') END) memory_key
+    FROM tool_calls t LEFT JOIN model_calls m ON m.id=t.model_call_id
     JOIN inbox_events e ON e.id=t.input_id JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
     WHERE t.input_id=? AND t.tool_name='record_memory' AND t.status IN ('succeeded','failed') ORDER BY t.rowid DESC`).all(input_ref);
   const seen = new Set<string>();

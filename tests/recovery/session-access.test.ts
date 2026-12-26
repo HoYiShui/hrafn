@@ -749,6 +749,74 @@ test("Session replaces and closes current memory while recovering its own origin
   assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE supersedes_id=?").get(original.record_ref)?.n, 1);
 });
 
+for (const [kind, independent] of [["replace", false], ["close", true]] as const) {
+  test(`Session Memory ${kind} retries the same target revision and ${independent ? "keeps an independent proposal block" : "allows a proposal"}`, t => {
+    const app = setup_for_tests(t);
+    const version_ref = create_history_version(app);
+    const binding = app.post(app.approve);
+    assert.equal(binding.state, "active");
+    const original = save_memory_for_tests(app, "记住入场判断", "原入场判断");
+    const other = save_memory_for_tests(app, "记住退出判断", "原退出判断");
+    const quote = "更新这项判断";
+    const input_ref = app.send(first, `${quote}，再拟订一项订单`);
+    const claim = app.claim();
+    const args = { target: { kind, record_ref: original.record_ref, expected_revision: 2 }, sources: from_current_input, quote,
+      ...(kind === "replace" && { content: "新的判断" }) };
+    const attempts = [history_tool("record_memory", args, "stale")];
+    if (independent) attempts.push(history_tool("record_memory", { ...args, target: { ...args.target, record_ref: other.record_ref } }, "other-target"));
+    const failed = app.reply(claim, attempts);
+    const rejection = { kind: "rejected", reason: "invalid_reference" };
+    for (const index of attempts.keys()) assert.deepEqual(app.commit(app.register(claim, failed, index)).outcome, rejection);
+    assert.deepEqual(get_input_memory_failure(app.db, input_ref), { saved: 0, failed: attempts.length, unavailable: 0 });
+    assert.equal(app.complete(claim, failed), "completed");
+
+    const corrected = { ...args, target: { ...args.target, expected_revision: original.revision } };
+    const retried = app.reply(claim, [history_tool("record_memory", corrected, "corrected"), history_tool("record_memory", corrected, "replay")]);
+    const request = app.register(claim, retried, 0);
+    const saved = app.commit(request);
+    assert.equal(saved.outcome.kind, "accepted");
+    const successor = memory_receipt.parse(saved.outcome.value);
+    assert.equal(successor.revision, original.revision + 1);
+    assert.deepEqual(app.commit(request), saved);
+    assert.deepEqual(app.commit(app.register(claim, retried, 1)).outcome,
+      { kind: "duplicate", canonical_tool_call_ref: saved.tool_call_ref, result: saved.outcome });
+    assert.equal(get_readable_record(app.db, app.session_ref, original, input_ref)?.successor_ref, successor.record_ref);
+    assert.equal(get_readable_record(app.db, app.session_ref, other, input_ref)?.successor_ref, null);
+    assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE supersedes_id=?").get(original.record_ref)?.n, 1);
+    assert.deepEqual(get_input_memory_failure(app.db, input_ref), independent ? { saved: 1, failed: 1, unavailable: 0 } : undefined);
+    assert.equal(app.complete(claim, retried), "completed");
+
+    const intent = order_intent.parse({ action: "place", account_ref: "demo-empty", binding_ref: binding.binding_ref,
+      system_version_ref: version_ref, market: "BTC", side: "buy", position_effect: "increase", method: { kind: "market" },
+      protections: [], quantity: { kind: "absolute", quantity: "0.125", unit: "BTC" }, account_impact: "Synthetic proposal" });
+    const core = app.channels([first]);
+    const simulation = { ...core, simulate: true };
+    const proposal = app.reply(claim, [history_tool("create_proposal", { items: [{ kind: "order", intent }] })], core);
+    const outcome = app.commit(app.register(claim, proposal, 0, core), simulation).outcome;
+    if (independent) assert.deepEqual(outcome, rejection);
+    else assert.equal(outcome.kind, "accepted");
+    assert.equal(app.db.prepare("SELECT count(*) n FROM proposal_items WHERE kind='order'").get()?.n, independent ? 0 : 1);
+    assert.equal(app.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+  });
+}
+
+test("Session Memory retries preserve failures from a different system version", t => {
+  const app = setup_for_tests(t);
+  const version_ref = create_history_version(app);
+  app.db.prepare("UPDATE trading_sessions SET default_version_id=NULL WHERE id=?").run(app.session_ref);
+  const quote = "记住这项判断";
+  const input_ref = app.send(first, quote);
+  const claim = app.claim();
+  const save = history_tool("record_memory", { target: { kind: "create" }, sources: from_current_input, quote, content: "偏好" });
+  const old = app.reply(claim, [save]);
+  const request = app.register(claim, old, 0);
+  app.db.prepare("UPDATE trading_sessions SET default_version_id=? WHERE id=?").run(version_ref, app.session_ref);
+  assert.deepEqual(app.commit(request).outcome, { kind: "rejected", reason: "item_not_applicable" });
+  assert.equal(app.complete(claim, old), "completed");
+  app.complete_single_tool(claim, app.reply(claim, [save]));
+  assert.deepEqual(get_input_memory_failure(app.db, input_ref), { saved: 1, failed: 1, unavailable: 0 });
+});
+
 for (const mode of ["wrong author", "stale revision", "competing successor", "unrelated successor", "revoked caller"] as const) {
   test(`Session memory revision preserves authorization and current versions (${mode})`, t => {
     const app = setup_for_tests(t);

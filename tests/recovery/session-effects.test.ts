@@ -8,7 +8,7 @@ import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { api_principal, discussion_input_prefix } from "../../src/adapters/http/protocol.js";
 import { parse_session_reply, session_request, type SessionTool } from "../../src/contracts/conversation.js";
-import { get_readable_record } from "../../src/context/conversation.js";
+import { get_input_memory_failure, get_readable_record } from "../../src/context/conversation.js";
 import { run_transaction } from "../../src/store/db-connection.js";
 import { database_operations } from "../../src/store/db-operations.js";
 import { session_operations } from "../../src/tool_runtime/session.js";
@@ -32,7 +32,7 @@ function answer_for_tests(res: ServerResponse, content: (ReturnType<typeof tool>
     usage: { input_tokens: 42, output_tokens: 12 } }));
 }
 
-async function setup_for_tests(t: TestContext) {
+async function setup_for_tests(t: TestContext, { input = "请先取消观察", second_watch = false } = {}) {
   const app = await create_core_fixture_for_tests(t);
   const requests: { body: z.infer<typeof model_request>; response: ServerResponse }[] = [];
   const errors: unknown[] = [];
@@ -72,16 +72,21 @@ async function setup_for_tests(t: TestContext) {
   const system = await send({ kind: "system_version", content: { trading_logic: "观察趋势",
     entry_exit_conditions: "确认前低", position_management: "分批讨论" } });
   const system_version_ref = z.uuid().parse((await send(z.looseObject({}).parse(system.approve))).version_ref);
-  const registered = await send({ kind: "register_watch", args: { kind: "create", draft: { kind: "observation",
-    scope: { kind: "session", session_ref: session }, system_version_ref, purpose: "复查", condition: "前低",
-    trigger: { kind: "review", due_at_ms: Date.now() + 60_000 } } } });
-  const watch_ref = z.uuid().parse(registered.watch_ref);
-  const watch = () => watch_row.parse(db.prepare("SELECT status,revision FROM watches WHERE id=?").get(watch_ref));
-  await wait_for_for_tests(() => watch().status === "active");
+  const watch = (ref: string) => watch_row.parse(db.prepare("SELECT status,revision FROM watches WHERE id=?").get(ref));
+  async function register_watch_for_tests(purpose: string) {
+    const registered = await send({ kind: "register_watch", args: { kind: "create", draft: { kind: "observation",
+      scope: { kind: "session", session_ref: session }, system_version_ref, purpose, condition: "前低",
+      trigger: { kind: "review", due_at_ms: Date.now() + 60_000 } } } });
+    const ref = z.uuid().parse(registered.watch_ref);
+    await wait_for_for_tests(() => watch(ref).status === "active");
+    return ref;
+  }
+  const watch_ref = await register_watch_for_tests("复查");
+  const other_watch_ref = second_watch ? await register_watch_for_tests("独立复查") : undefined;
   const draft = await send({ kind: "account_bind", account_ref: "demo-empty" });
   const approve = z.looseObject({}).parse(draft.approve);
   const id = "cancel-observation";
-  const message = await app.api(`/v1/messages?scope=session:${session}`, { method: "POST", id, body: { text: "请先取消观察" } });
+  const message = await app.api(`/v1/messages?scope=session:${session}`, { method: "POST", id, body: { text: input } });
   assert.equal(message.status, 201);
   const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await message.json());
   const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...tools, HRAFN_DB_PATH: app.db,
@@ -102,7 +107,7 @@ async function setup_for_tests(t: TestContext) {
     FROM tool_calls t JOIN agent_steps s ON s.id=t.step_id JOIN json_each(s.tool_call_refs_json) j
       ON json_extract(j.value,'$.tool_call_ref')=t.id
     WHERE t.input_id=? ORDER BY s.step_index,j.key`).all(event_ref);
-  return { db, approve, send, get_request, result, watch, watch_ref, event_ref, calls };
+  return { db, approve, send, get_request, result, watch: () => watch(watch_ref), watch_ref, other_watch_ref, event_ref, calls };
 }
 
 test("Session refuses a premature completion before cancellation and returns both results in order", async t => {
@@ -198,6 +203,59 @@ for (const explicit of [true, false]) {
     assert.equal(app.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key=?").get(`http:reply:${app.event_ref}`)?.n, 1);
     assert.deepEqual(await app.send(app.approve, "early-approval"), refusal);
     assert.equal((await app.send(app.approve, "new-approval")).state, "active");
+  });
+}
+
+for (const independent of [false, true]) {
+  test(`Session Watch feedback revision retry ${independent ? "preserves independent failures" : "clears the recovered failure"}`, async t => {
+    const quote = "盘中刺穿少提醒，收盘没收回再提醒。";
+    const app = await setup_for_tests(t, { input: quote, second_watch: independent });
+    const first = await app.get_request(0);
+    const { revision } = app.watch();
+    const args = { target: { kind: "create" }, sources: [{ kind: "current_input" }], quote, content: "减少重复刺穿提醒",
+      watch_feedback: { watch_ref: app.watch_ref, expected_revision: revision, quote } };
+    assert.equal(app.db.prepare("UPDATE watches SET revision=revision+1 WHERE id=? AND revision=?")
+      .run(app.watch_ref, revision).changes, 1);
+    const other_attempts = independent ? [
+      tool("record_memory", "other-watch", { ...args, watch_feedback: { ...args.watch_feedback, watch_ref: app.other_watch_ref, expected_revision: 1 } }),
+      tool("record_memory", "other-content", { ...args, content: "另一个提醒要求" }),
+      tool("record_memory", "other-excerpt", { ...args, watch_feedback: { ...args.watch_feedback, quote: "收盘没收回再提醒" } }),
+    ] : [];
+    answer_for_tests(first.response, [tool("record_memory", "stale", args), ...other_attempts, tool("list_watches", "refresh", {})]);
+    const retry = await app.get_request(1);
+    const results = tool_results.parse(retry.body.messages.at(-1)?.content);
+    assert.deepEqual(results.slice(0, -1).map(({ is_error, content }) => [is_error, content]),
+      Array.from({ length: 1 + other_attempts.length }, () => [true, rejection]));
+    const { context_json } = z.object({ context_json: z.string() }).parse(JSON.parse(z.string().parse(results.at(-1)?.content)));
+    const current = z.object({ watches: z.array(watch_row.extend({ watch_ref: z.uuid() })) })
+      .parse(JSON.parse(context_json)).watches.find(w => w.watch_ref === app.watch_ref);
+    assert.ok(current);
+    assert.equal(current.revision, revision + 1);
+    const corrected = { ...args, watch_feedback: { ...args.watch_feedback, expected_revision: current.revision } };
+    answer_for_tests(retry.response, [tool("record_memory", "corrected", corrected), tool("record_memory", "repeat", corrected)]);
+    const finish = await app.get_request(2);
+    const failure = get_input_memory_failure(app.db, app.event_ref);
+    const context = JSON.parse(z.string().parse(finish.body.messages[0]?.content)).context;
+    const completion = { ...done, basis: "已核对观察反馈回执",
+      outcome: { kind: "reply", reply: { content: "已保存这条观察的反馈。" } } };
+    answer_for_tests(finish.response, [tool("record_input_processing", "finish", completion)]);
+    await wait_for_for_tests(() => app.db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?")
+      .get(app.event_ref)?.semantic_status === "processed");
+    const memories = app.calls().filter(call => call.tool_name === "record_memory");
+    assert.deepEqual(memories.map(call => call.status), [...Array(1 + other_attempts.length).fill("failed"), "succeeded", "succeeded"]);
+    assert.equal(memories.at(-1)?.canonical_call_id, memories.at(-2)?.id);
+    assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE kind='memory'").get()?.n, 1);
+    const result = await app.result();
+    if (independent) {
+      assert.deepEqual(failure, { saved: 1, failed: other_attempts.length, unavailable: 0 });
+      assert.equal(context.memory_save_failed, true);
+      assert.match(z.string().parse(result.text), /已保存 1 项记忆。 3 项记忆本次保存未成功。/);
+    } else {
+      assert.equal(failure, undefined);
+      assert.equal(context.memory_save_failed, undefined);
+      assert.equal(result.text, completion.outcome.reply.content);
+    }
+    assert.deepEqual(app.watch(), { status: "active", revision: revision + 1 });
   });
 }
 
