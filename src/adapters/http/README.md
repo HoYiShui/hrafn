@@ -180,7 +180,7 @@
 
 停止会中止 Core 当前的上游模型请求，并阻止旧 Run 租约写入迟到结果。下一条普通消息仍可处理。已提交的工具效果和回执保留。订单提交与对账按原交易记录继续。连接中断后通过原请求身份查询结果或重发停止命令。已持久化失败的输入收到迟到停止时返回 `inactive`，查询仍显示 `failed` 及原提示。
 
-已停止的前序文本继续阻止新确认。普通结果、带进度结果和会话消息列表的 `result` 会为待处理的 `stopped` 返回 `notice`。原发送者可以用 `text_recovery` 对象作为 `POST /v1/sessions/<session_ref>` 的正文，请求头带新的 `Idempotency-Key`。对象形如 `{"kind":"withdraw_text","input_ref":"<event_ref>"}`；若已有可核对的保存效果，则用 `finish_text` 保留这些效果。处置成功后，原结果仍为 `stopped`，`notice` 和 `text_recovery` 不再返回。重新核对原展示后发起一次新确认。已被拒绝的同一确认请求重投时返回原拒绝。
+已停止的前序文本继续阻止新确认。普通结果、带进度结果和会话消息列表的 `result` 会为待处理的 `stopped` 返回 `notice`。原发送者可以用 `text_recovery` 对象作为 `POST /v1/sessions/<session_ref>` 的正文，请求头带新的 `Idempotency-Key`。无已保存效果时使用 `{"kind":"withdraw_text","input_ref":"<event_ref>"}`。需要保留已保存效果时使用 `finish_text`。若当前无法完整核对效果，提示会说明这一点，`finish_text` 会保留现有记录，回执不列出未核对的引用。处置成功后，原结果仍为 `stopped`，`notice` 和 `text_recovery` 不再返回。重新核对原展示后发起一次新确认。已被拒绝的同一确认请求重投时返回原拒绝。
 
 ## 订单展示与选择
 

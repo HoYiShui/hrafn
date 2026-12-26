@@ -99,8 +99,8 @@ async function create_feedback_fixture_for_tests(t: TestContext) {
     assert.equal(response.status, 201);
     return z.object({ event_ref: z.uuid() }).parse(await response.json()).event_ref;
   }
-  async function read_result(id: string) {
-    const response = await app.api(`/v1/results/${id}${scope}&progress=1`);
+  async function read_result(id: string, progress = true) {
+    const response = await app.api(`/v1/results/${id}${scope}${progress ? "&progress=1" : ""}`);
     assert.equal(response.status, 200);
     return object.parse(await response.json());
   }
@@ -149,10 +149,20 @@ async function create_feedback_fixture_for_tests(t: TestContext) {
     assert.equal(response.status, 200);
     return z.object({ messages: z.array(z.object({ event_ref: z.uuid(), result: object })) }).parse(await response.json()).messages;
   }
-  const evidence = (input_ref: string) => db.prepare("SELECT id FROM context_records WHERE kind='evidence' AND content_json->>'$.input_ref'=?")
-    .get(input_ref)?.id;
+  const evidence = (input_ref: string) => db.prepare(`SELECT id FROM context_records
+    WHERE kind='evidence' AND content_json->>'$.input_ref'=? ORDER BY rowid`).all(input_ref).map(row => row.id);
+  function add_evidence_without_receipt_for_tests(record_ref: string) {
+    using writer = new DatabaseSync(app.db, { timeout: 1000 });
+    const ref = randomUUID();
+    assert.equal(writer.prepare(`INSERT INTO context_records
+      (id,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at)
+      SELECT ?,kind,session_id,scope_json,source,revision,content_json,schema_version,created_at FROM context_records WHERE id=?`)
+      .run(ref, record_ref).changes, 1);
+    return ref;
+  }
   return { display, view_ref, btc, eth, command, confirmation, selection, send, start_agent, next_request, restart_core,
-    read_result, stop_generation, read_messages, evidence, native_feedback, native_row, progress, completed_tool, decide, decided, jobs, status };
+    read_result, stop_generation, read_messages, evidence, add_evidence_without_receipt_for_tests,
+    native_feedback, native_row, progress, completed_tool, decide, decided, jobs, status };
 }
 
 test("later defer blocks the entire grouped choice including an approval in second position", async t => {
@@ -173,8 +183,9 @@ test("later defer blocks the entire grouped choice including an approval in seco
   assert.deepEqual(await f.command(stop, "later-defer"), receipt);
 });
 
-for (const kind of ["withdraw_text", "finish_text"] as const) {
-  test(`a stopped earlier message blocks the original display until the sender uses ${kind}`, async t => {
+for (const effect of ["none", "verified", "unverified"] as const) {
+  const kind = effect === "none" ? "withdraw_text" : "finish_text";
+  test(`a stopped earlier message blocks the original display until ${kind} (saved effects: ${effect})`, async t => {
     const f = await create_feedback_fixture_for_tests(t);
     const id = "stop-before-approval";
     const stopped = await f.send("先别下单。", id);
@@ -189,13 +200,14 @@ for (const kind of ["withdraw_text", "finish_text"] as const) {
         verification: { kind: "unverified", limitations: "只有当前陈述" }, assessments: [], dependents: [],
       } }));
       held = await f.next_request(stopped);
-      evidence = z.uuid().parse(f.evidence(stopped));
+      evidence = z.uuid().parse(f.evidence(stopped)[0]);
     }
     const closed = once(held.response, "close");
     const stop = await f.stop_generation(id, stopped);
     assert.equal(stop.state, "stopped");
     await closed;
     assert.equal(held.response.writableFinished, false);
+    const unverified = effect === "unverified" && f.add_evidence_without_receipt_for_tests(z.uuid().parse(evidence));
 
     const approve = f.confirmation("approve");
     const refused = await f.command(approve, "refused-after-stop");
@@ -218,7 +230,8 @@ for (const kind of ["withdraw_text", "finish_text"] as const) {
     assert.equal((await f.command(approve, "refused-after-restart")).reason, "pending_text");
     assert.deepEqual(f.jobs(), []);
     const recovery = { kind, input_ref: stopped };
-    const read_stopped = async () => [await f.read_result(id), (await f.read_messages()).find(row => row.event_ref === stopped)?.result];
+    const read_stopped = async () => [await f.read_result(id), await f.read_result(id, false),
+      (await f.read_messages()).find(row => row.event_ref === stopped)?.result];
     for (const result of await read_stopped()) {
       assert.equal(result?.state, "stopped");
       assert.deepEqual(result.text_recovery, recovery);
@@ -230,9 +243,13 @@ for (const kind of ["withdraw_text", "finish_text"] as const) {
     }
     const resolution = await f.command(recovery);
     assert.equal(resolution.state, evidence ? "finished" : "withdrawn");
-    if (evidence) {
+    if (unverified) {
+      assert.deepEqual(resolution.retained_refs, []);
+      assert.match(String(resolution.text), /当前无法完整核对记录/);
+      assert.deepEqual(f.evidence(stopped), [evidence, unverified]);
+    } else if (evidence) {
       assert.deepEqual(resolution.retained_refs, [evidence]);
-      assert.equal(f.evidence(stopped), evidence);
+      assert.deepEqual(f.evidence(stopped), [evidence]);
     }
     for (const result of await read_stopped()) {
       assert.equal(result?.state, "stopped");
