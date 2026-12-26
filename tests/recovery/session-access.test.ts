@@ -671,6 +671,221 @@ function create_history_version(app: HistoryFixture, session = app.session_ref) 
   return z.uuid().parse(post(z.looseObject({}).parse(draft.approve)).version_ref);
 }
 
+const from_current_input = [{ kind: "current_input" }];
+const memory_receipt = z.object({ record_ref: z.uuid(), revision: z.int().positive() });
+
+function save_memory_for_tests(app: HistoryFixture, text: string, content: string) {
+  const input_ref = app.send(first, text);
+  const claim = app.claim();
+  const batch = app.reply(claim, [history_tool("record_memory", { target: { kind: "create" }, sources: from_current_input,
+    quote: text, content }), disposition]);
+  const receipt = app.commit(app.register(claim, batch, 0)).outcome;
+  assert.equal(receipt.kind, "accepted");
+  assert.equal(app.commit(app.register(claim, batch, 1)).outcome.kind, "accepted");
+  assert.equal(app.complete(claim, batch), "completed");
+  assert.equal(app.finalize(claim), "succeeded");
+  return { ...memory_receipt.parse(receipt.value), input_ref };
+}
+
+test("Session replaces and closes current memory while recovering its own original read and receipt", t => {
+  const directory = mkdtempSync(join(import.meta.dirname, ".memory-recovery-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const app = setup_for_tests(t, join(directory, "core.sqlite"), true);
+  create_history_version(app);
+  const original = save_memory_for_tests(app, "均线周期用10", "均线周期用10");
+  const independent = save_memory_for_tests(app, "入场用12", "入场用12");
+  const quote = "把均线周期10改成12";
+  const active = app.send(first, quote);
+  const claim = app.claim();
+  const search = app.reply(claim, [history_tool("search_context", { query: "均线周期用10" })]);
+  const old_search = history_result(app.commit(app.register(claim, search, 0)));
+  assert.ok(old_search.matches.some((match: { source?: { record_ref: string } }) => match.source?.record_ref === original.record_ref));
+  assert.equal(app.complete(claim, search), "completed");
+  const change = { target: { kind: "replace", record_ref: original.record_ref, expected_revision: 1 }, sources: from_current_input,
+    quote, content: "均线周期用12" };
+  const revision = app.reply(claim, [history_tool("record_memory", change), history_tool("record_memory", change, "duplicate"),
+    history_tool("build_session_context"), disposition]);
+  const replace = app.register(claim, revision, 0);
+  const saved = app.commit(replace);
+  assert.equal(saved.outcome.kind, "accepted", JSON.stringify(saved.outcome));
+  const replacement = memory_receipt.parse(saved.outcome.value);
+  assert.equal(replacement.revision, 2);
+  app.reopen_for_tests();
+  const restarted = app.channels([first, second]);
+  assert.deepEqual(app.access(claim, restarted).receipts, [saved]);
+  assert.deepEqual(app.commit(app.register(claim, revision, 0, restarted), restarted), saved);
+  const duplicate = app.commit(app.register(claim, revision, 1, restarted), restarted);
+  assert.deepEqual(duplicate.outcome, { kind: "duplicate", canonical_tool_call_ref: saved.tool_call_ref, result: saved.outcome });
+  const current = history_result(app.commit(app.register(claim, revision, 2, restarted), restarted));
+  assert.ok(current.records.some((row: { record_ref: string }) => row.record_ref === replacement.record_ref));
+  assert.ok(current.records.some((row: { record_ref: string }) => row.record_ref === independent.record_ref));
+  assert.ok(!current.records.some((row: { record_ref: string }) => row.record_ref === original.record_ref));
+  assert.equal(app.commit(app.register(claim, revision, 3, restarted), restarted).outcome.kind, "accepted");
+  assert.equal(app.complete(claim, revision), "completed");
+  assert.equal(app.finalize(claim), "succeeded");
+  assert.equal(get_input_memory_failure(app.db, active), undefined);
+  assert.equal(get_readable_record(app.db, app.session_ref, original, active)?.successor_ref, replacement.record_ref);
+
+  const close_quote = "停用这项均线偏好";
+  const closing = app.send(first, close_quote);
+  const close_claim = app.claim();
+  const close = app.reply(close_claim, [history_tool("record_memory", { target: { kind: "close", record_ref: replacement.record_ref,
+    expected_revision: 2 }, sources: from_current_input, quote: close_quote }), disposition]);
+  const closed = app.commit(app.register(close_claim, close, 0)).outcome;
+  assert.equal(closed.kind, "accepted");
+  const tombstone = memory_receipt.parse(closed.value);
+  assert.equal(tombstone.revision, 3);
+  assert.equal(app.commit(app.register(close_claim, close, 1)).outcome.kind, "accepted");
+  assert.equal(app.complete(close_claim, close), "completed");
+  assert.equal(get_input_memory_failure(app.db, closing), undefined);
+  assert.equal(get_readable_record(app.db, app.session_ref, replacement, closing)?.successor_ref, tombstone.record_ref);
+  assert.equal(get_readable_record(app.db, app.session_ref, tombstone, closing)?.supersedes_id, replacement.record_ref);
+  const records = build_session_context(app.db, app.session_ref, app.scope_ref, closing).records;
+  assert.deepEqual(records.filter(row => row.kind === "memory").map(row => row.record_ref), [independent.record_ref]);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE supersedes_id=?").get(original.record_ref)?.n, 1);
+});
+
+for (const mode of ["wrong author", "stale revision", "competing successor", "unrelated successor", "revoked caller"] as const) {
+  test(`Session memory revision preserves authorization and current versions (${mode})`, t => {
+    const app = setup_for_tests(t);
+    const version_ref = create_history_version(app);
+    const original = save_memory_for_tests(app, "出口判断原文", "出口判断原文");
+    const independent = save_memory_for_tests(app, "入场判断原文", "入场判断原文");
+    const quote = "更正出口判断";
+    const input_ref = app.send(mode === "wrong author" ? second : first, quote);
+    const claim = app.claim();
+    const args = { target: { kind: "replace", record_ref: original.record_ref, expected_revision: mode === "stale revision" ? 2 : 1 },
+      sources: from_current_input, quote, content: "出口判断已更正" };
+    const batch = app.reply(claim, [history_tool("record_memory", args), history_tool("record_memory", args, "retry"), disposition]);
+    const first_call = app.register(claim, batch, 0);
+    const competing = (old: typeof original) => history_record(app, "memory", { content: "旁路更正", input_ref: old.input_ref },
+      { predecessor: old.record_ref, scope: { system_version_ref: version_ref } });
+    if (mode === "competing successor") competing(original);
+    const original_result = app.commit(first_call);
+    if (mode === "unrelated successor" || mode === "revoked caller") {
+      assert.equal(original_result.outcome.kind, "accepted");
+      const alias = app.register(claim, batch, 1);
+      if (mode === "unrelated successor") {
+        competing(independent);
+        assert.deepEqual(app.commit(first_call).outcome, { kind: "rejected", reason: "item_not_applicable" });
+        assert.deepEqual(app.commit(alias).outcome, { kind: "rejected", reason: "item_not_applicable" });
+      } else {
+        const no_access = app.channels([second]);
+        assert.throws(() => app.commit({ ...alias, host: { ...alias.host, core_instance: no_access.core_instance } }, no_access),
+          /Ineligible Session input/);
+        const lost = app.access(claim, no_access);
+        assert.equal(lost.allowed, false);
+        assert.deepEqual(lost.receipts, []);
+        assert.throws(() => app.commit(first_call), /Revoked Session tool batch/);
+      }
+      const result = app.access(claim);
+      assert.equal(result.allowed, false);
+      assert.deepEqual(result.receipts, []);
+      assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE supersedes_id=?").get(original.record_ref)?.n, 1);
+    } else {
+      assert.deepEqual(original_result.outcome, { kind: "rejected", reason: mode === "competing successor" ? "item_not_applicable" : "invalid_reference" });
+      assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE content_json->>'$.input_ref'=?").get(input_ref)?.n, 0);
+    }
+  });
+}
+
+test("Session rolls back a revision and its excerpt when storing the tool receipt fails", t => {
+  const app = setup_for_tests(t);
+  create_history_version(app);
+  const original = save_memory_for_tests(app, "保留最初参数", "最初参数");
+  const quote = "关闭这个参数";
+  const input_ref = app.send(first, quote);
+  const claim = app.claim();
+  const batch = app.reply(claim, [history_tool("record_memory", { target: { kind: "close", record_ref: original.record_ref,
+    expected_revision: 1 }, sources: from_current_input, quote })]);
+  const request = app.register(claim, batch, 0);
+  app.db.exec(`CREATE TEMP TRIGGER fail_memory_receipt BEFORE UPDATE ON tool_calls
+    WHEN NEW.tool_name='record_memory' AND NEW.status='succeeded' BEGIN SELECT RAISE(ABORT,'synthetic receipt fault'); END`);
+  assert.throws(() => app.commit(request), /synthetic receipt fault/);
+  assert.equal(app.db.prepare("SELECT status FROM tool_calls WHERE id=?").get(request.host.tool_call_ref)?.status, "running");
+  assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE content_json->>'$.input_ref'=?").get(input_ref)?.n, 0);
+  assert.equal(get_readable_record(app.db, app.session_ref, original, input_ref)?.successor_ref, null);
+  app.db.exec("DROP TRIGGER fail_memory_receipt");
+  const saved = app.commit(request);
+  assert.equal(saved.outcome.kind, "accepted");
+  assert.deepEqual(app.commit(request), saved);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE content_json->>'$.input_ref'=?").get(input_ref)?.n, 2);
+});
+
+test("Model evidence resolves exact sources and targets before activating only dependent Watches", t => {
+  const app = setup_for_tests(t);
+  const version_ref = create_history_version(app);
+  const target = history_record(app, "evidence", { content: { claim: "收盘支撑仍有效" } });
+  const unrelated = history_record(app, "evidence", { content: { claim: "独立市场假设" } });
+  const market_source = history_record(app, "observation", { content: { claim: "市场收盘样本" } });
+  const register_watch = (basis: typeof target) => {
+    const result = app.post({ kind: "register_watch", args: { kind: "create", draft: { kind: "observation",
+      system_version_ref: version_ref, scope: { kind: "session", session_ref: app.session_ref }, basis: [basis],
+      purpose: "验证依赖", condition: "前低", trigger: { kind: "candle_close", instrument: "BTC", interval: "15m" } } } }, first);
+    assert.equal(result.state, "registered");
+    const watch_ref = z.uuid().parse(result.watch_ref);
+    const row = app.db.prepare("SELECT id watch_ref,revision,intent_json,created_at FROM watches WHERE id=?").get(watch_ref);
+    assert.ok(row);
+    assert.equal(session_operations.record_registration.run(app.db, { ...row, now: Date.now(), market_watch: true }), true);
+    return watch_ref;
+  };
+  const dependent = register_watch(target);
+  register_watch(unrelated);
+  const retired = register_watch(target);
+  assert.equal(app.post({ kind: "cancel_watch", args: { kind: "observation", watch_ref: retired, expected_revision: 2,
+    reason: "取消独立观察" } }, first).state, "cancelled");
+  const other_input = app.send(second, "仅另一发言者所见");
+  const other_claim = app.claim();
+  app.complete_single_tool(other_claim, app.reply(other_claim, [history_text("收到")]));
+  assert.equal(app.finalize(other_claim), "succeeded");
+  const private_source = history_record(app, "evidence", { input_ref: other_input, content: { claim: "私有记录" } });
+  const input_ref = app.send(first, "新市场样本改变了先前判断");
+  const claim = app.claim();
+  const unknown = { kind: "unknown", reason: "样本未提供" };
+  const claim_text = "完整小时收盘低于旧支撑";
+  const assessment = (relation: string, source = market_source, against = target) => ({ kind: "evidence", content: {
+    claim: claim_text, sources: [{ kind: "record", source }], event_time: unknown, published_time: unknown, acquired_time: unknown,
+    market: { kind: "market", venue: "synthetic", instrument: "BTC", basis: "mark", description: "小时收盘" },
+    verification: { kind: "unverified", limitations: "单个来源" },
+    assessments: [{ relation, target: { kind: "record", source: against }, reason: "重新评估此前支撑假设" }], dependents: [],
+  } });
+  const requests = [assessment("contradicts", private_source), assessment("contradicts", market_source, private_source),
+    assessment("contradicts", market_source, { ...target, revision: 2 }),
+    assessment("contradicts", target, target), assessment("supports"), assessment("contradicts"), assessment("contradicts")];
+  const batch = app.reply(claim, requests.map((args, index) => history_tool("record_evidence", args, `assessment-${index}`)));
+  for (const index of [0, 1, 2, 3]) {
+    assert.deepEqual(app.commit(app.register(claim, batch, index)).outcome, { kind: "rejected", reason: "invalid_reference" });
+  }
+  const effects = () => app.db.prepare(`SELECT id,payload_json FROM inbox_events WHERE source='core:follow'
+    AND payload_json->>'$.kind'='evidence' ORDER BY seq`).all();
+  assert.deepEqual(effects(), []);
+  const support = app.commit(app.register(claim, batch, 4)).outcome;
+  assert.equal(support.kind, "accepted");
+  const contradict = app.register(claim, batch, 5);
+  app.db.exec(`CREATE TEMP TRIGGER fail_evidence_delivery BEFORE INSERT ON outbox_messages
+    BEGIN SELECT RAISE(ABORT,'synthetic delivery fault'); END`);
+  assert.throws(() => app.commit(contradict), /synthetic delivery fault/);
+  assert.equal(effects().length, 1);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM context_records WHERE content_json->>'$.input_ref'=?").get(input_ref)?.n, 1);
+  app.db.exec("DROP TRIGGER fail_evidence_delivery");
+  const counter = app.commit(contradict);
+  assert.equal(counter.outcome.kind, "accepted");
+  assert.deepEqual(app.commit(contradict), counter);
+  assert.deepEqual(app.commit(app.register(claim, batch, 6)).outcome,
+    { kind: "duplicate", canonical_tool_call_ref: counter.tool_call_ref, result: counter.outcome });
+  for (const row of effects()) {
+    assert.deepEqual(JSON.parse(z.string().parse(row.payload_json)).dependents, [dependent]);
+    assert.doesNotMatch(z.string().parse(app.db.prepare("SELECT content_json FROM outbox_messages WHERE dedupe_key=?")
+      .get(`follow:${row.id}`)?.content_json), new RegExp(claim_text));
+  }
+  assert.equal(effects().length, 2);
+  const actual = app.db.prepare(`SELECT relation,target_record_id FROM context_links l JOIN context_records r ON r.id=l.source_record_id
+    WHERE r.content_json->>'$.input_ref'=? ORDER BY l.rowid`).all(input_ref).map(row => [row.relation, row.target_record_id]);
+  assert.deepEqual(actual, [["supports", target.record_ref], ["derived_from", market_source.record_ref],
+    ["contradicts", target.record_ref], ["derived_from", market_source.record_ref]]);
+  assert.equal(get_readable_record(app.db, app.session_ref, target, input_ref)?.successor_ref, null);
+});
+
 for (const mode of ["regenerate", "cancel before regeneration", "cancel after regeneration", "revoke after regeneration"] as const) {
   test(`Session Watch registration receipts ${mode} with the active input`, t => {
     const app = setup_for_tests(t);

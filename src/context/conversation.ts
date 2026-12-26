@@ -130,7 +130,7 @@ function is_model_memory_current(db: DatabaseSync, session: string, reader: Sess
     try {
       const current = !call || (call.revoked === 0 && are_session_contexts_current(db, session, reader, input_ref,
         get_model_contexts(z.string().parse(call.request_json)), batch, { ...validation, order_recovery: nested },
-        z.uuid().parse(call.model_call_ref)));
+        z.uuid().parse(call.model_call_ref), { historical: true }));
       status = !current ? "stale" : nested?.missing_memory_failure ? "legacy_memory_failure" : "current";
       // A blocked dependency leaves the result specific to this traversal.
       depth = dependencies.depth === undefined ? undefined : dependencies.depth + 1;
@@ -651,7 +651,8 @@ function get_reply_contexts(db: DatabaseSync, reader: SessionContextReader, inpu
 
 const chart_revisions = z.array(chart_drawing);
 function are_session_contexts_current(db: DatabaseSync, session: string, reader: SessionContextReader, active: string, contexts: unknown[],
-  batch?: WatchCancellationBatch, validation = reader.validation, model_call_ref?: string) {
+  batch?: WatchCancellationBatch, validation = reader.validation, model_call_ref?: string,
+  { historical = false }: { historical?: boolean } = {}) {
   const { order_recovery } = validation;
   const reply_statuses = !batch && validation === reader.validation ? reader.reply_statuses : undefined;
   const memory_views = new Map<string, ReadonlySet<string>>();
@@ -659,12 +660,12 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
     JOIN conversation_scopes c ON c.id=a.scope_id AND c.kind='session' AND c.session_id=?
     JOIN inbox_events e ON ${prior_user_discussion}
     WHERE a.id=? AND e.id=? AND e.semantic_status IN (?,?)`);
-  const pending = contexts.map(snapshot => ({ active, snapshot, model_call_ref }));
+  const pending = contexts.map(snapshot => ({ active, snapshot, model_call_ref, historical }));
   const checked_replies = new Set<string>();
-  for (const { active, snapshot, model_call_ref } of pending) {
+  for (const { active, snapshot, model_call_ref, historical } of pending) {
     let memory_successors = model_call_ref ? memory_views.get(model_call_ref) : undefined;
     if (model_call_ref && !memory_successors) {
-      memory_successors = list_model_memory_successors(db, session, active, model_call_ref);
+      memory_successors = list_model_memory_successors(db, session, active, model_call_ref, { historical });
       memory_views.set(model_call_ref, memory_successors);
     }
     const read_record = (db: DatabaseSync, session: string, source: RecordSource, active: string, history_at?: number) =>
@@ -763,7 +764,7 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
       }
       if (!is_reply_disposition_current(db, session, input_ref, previous)) return false;
       pending.push(...get_reply_contexts(db, reader, input_ref, previous.request_json)
-        .map(snapshot => ({ active: input_ref, snapshot, model_call_ref: previous.model_call_ref })));
+        .map(snapshot => ({ active: input_ref, snapshot, model_call_ref: previous.model_call_ref, historical: true })));
     }
   }
   if (reply_statuses) for (const input_ref of checked_replies) reply_statuses.set(input_ref, true);
@@ -813,7 +814,7 @@ function is_readable_session_reply_current(db: DatabaseSync, input_ref: string, 
     && isDeepStrictEqual(row.memory_failure, get_input_memory_failure(db, input_ref, undefined, reader))
     && (row.market_watch ? is_watch_request_current(db, row.session_id, reader, input_ref, row.model_call_ref)
       : are_session_contexts_current(db, row.session_id, reader, input_ref, get_reply_contexts(db, reader, input_ref, row.request_json),
-        undefined, undefined, row.model_call_ref))
+        undefined, undefined, row.model_call_ref, { historical: true }))
     && is_reply_disposition_current(db, row.session_id, input_ref, row);
   reader.reply_statuses.set(input_ref, current);
   return current;

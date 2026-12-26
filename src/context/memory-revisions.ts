@@ -37,9 +37,15 @@ const recorded_memory_revision = `FROM context_records n JOIN context_records p 
     AND p.scope_json->>'$.system_version_ref' IS n.scope_json->>'$.system_version_ref'
     AND NOT (run.error_json->>'$.kind' IS 'access_denied' AND run.error_json->>'$.model_call_ref' IS m.id)`;
 
-export function list_model_memory_successors(db: DatabaseSync, session: string, input_ref: string, model_call_ref: string) {
-  const rows = db.prepare(`SELECT n.id ${recorded_memory_revision} AND n.session_id=? AND a.id=? AND m.id=?`)
-    .all(session, input_ref, model_call_ref);
+export function list_model_memory_successors(db: DatabaseSync, session: string, input_ref: string, model_call_ref: string,
+  { historical = false }: { historical?: boolean } = {}) {
+  // A finished input can explain what it saw before a later user turn revised a memory.
+  // Live admission and receipt replay use only this specific model call's committed effects.
+  const rows = db.prepare(`SELECT n.id ${recorded_memory_revision} AND n.session_id=:session AND (
+    (a.id=:input AND m.id=:model) OR (:historical=1 AND EXISTS (SELECT 1 FROM inbox_events prior
+      WHERE prior.id=:input AND prior.scope_id=a.scope_id AND prior.seq<a.seq
+        AND prior.semantic_status IN ('processed','resolved','needs_clarification'))))`)
+    .all({ session, input: input_ref, model: model_call_ref, historical: Number(historical) });
   return new Set(rows.map(row => z.uuid().parse(row.id)));
 }
 
