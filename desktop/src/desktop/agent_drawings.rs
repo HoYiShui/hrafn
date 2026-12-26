@@ -426,7 +426,8 @@ impl Desktop {
     pub(super) fn agent_layer_panel(&self, cx: &Context<Self>) -> Option<Div> {
         let index = self.current;
         let s = &self.sessions[index];
-        let chart_key = s.agent_chart()?.read(cx).market_key()?;
+        let chart = s.agent_chart()?.read(cx);
+        let chart_key = chart.market_key()?;
         let count = s.layer_drawings(chart_key).count();
         if count == 0 {
             return None;
@@ -439,15 +440,12 @@ impl Desktop {
         Some(
             div()
                 .absolute()
-                .top(px(44.))
-                .right(px(6.))
-                .max_w_full()
-                .flex()
-                .flex_col()
-                .items_end()
-                .gap(px(4.))
+                .inset_0()
                 .child(
                     button("agent-layer-toggle", visible)
+                        .absolute()
+                        .top(px(44.))
+                        .right(px(6.))
                         .h(px(24.))
                         .px(px(7.))
                         .border_1()
@@ -479,72 +477,85 @@ impl Desktop {
                 .when_some(
                     s.agent_layer.selected.zip(selected),
                     |panel, (key, draw)| {
+                        let Some(bounds) = chart.agent_reason_bounds(draw.snapshot.annotation)
+                        else {
+                            return panel;
+                        };
                         let can_adopt = s.continuity.can_edit()
                             && s.chart.as_ref().is_some_and(|chart| {
                                 chart.read(cx).drawings.attached.len() < MAX_ATTACHED
                             });
                         panel.child(
-                            div()
-                                .w(px(240.))
-                                .max_w_full()
-                                .occlude()
-                                .p(px(9.))
-                                .rounded(px(8.))
-                                .border_1()
-                                .border_color(rgb(LINE))
-                                .bg(rgb(WHITE))
-                                .shadow_sm()
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.))
-                                .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(
-                                    format!(
-                                        "{} · {} {} · 消息 #{}",
-                                        key.source.label(),
-                                        key.chart.instrument.label(),
-                                        key.chart.interval.label(),
-                                        draw.seq
-                                    ),
-                                ))
-                                .child(
-                                    div()
-                                        .id("agent-reason")
-                                        .w_full()
-                                        .min_w_0()
-                                        .max_h(px(144.))
-                                        .overflow_y_scroll()
-                                        .whitespace_normal()
-                                        .text_size(px(13.))
-                                        .line_height(px(19.))
-                                        .child(StyledText::new(draw.snapshot.label.clone())),
-                                )
-                                .child(
-                                    row()
-                                        .gap(px(4.))
-                                        .flex_wrap()
-                                        .child(
-                                            button("agent-source", false)
-                                                .h(px(26.))
-                                                .child("查看原消息")
-                                                .on_click(cx.listener(
-                                                    move |app, _, window, cx| {
-                                                        app.reveal_agent_source(
-                                                            index, key, window, cx,
-                                                        );
-                                                    },
-                                                )),
-                                        )
-                                        .when(can_adopt, |r| {
-                                            r.child(
-                                                button("agent-adopt", true)
-                                                    .h(px(26.))
-                                                    .child("采纳到草稿")
-                                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                                        app.adopt_agent_drawing(index, key, cx);
-                                                    })),
+                            anchored().position(bounds.origin).child(
+                                div()
+                                    .w(bounds.size.width)
+                                    .occlude()
+                                    .p(px(9.))
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_color(rgb(LINE))
+                                    .bg(rgb(WHITE))
+                                    .shadow_sm()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.))
+                                    .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(
+                                        format!(
+                                            "{} · {} {} · 消息 #{}",
+                                            key.source.label(),
+                                            key.chart.instrument.label(),
+                                            key.chart.interval.label(),
+                                            draw.seq
+                                        ),
+                                    ))
+                                    .child(
+                                        div()
+                                            .id("agent-reason")
+                                            .w_full()
+                                            .min_w_0()
+                                            .max_h(
+                                                (bounds.size.height - px(75.))
+                                                    .max(px(19.))
+                                                    .min(px(144.)),
                                             )
-                                        }),
-                                ),
+                                            .overflow_y_scroll()
+                                            .whitespace_normal()
+                                            .text_size(px(13.))
+                                            .line_height(px(19.))
+                                            .child(StyledText::new(draw.snapshot.label.clone())),
+                                    )
+                                    .child(
+                                        row()
+                                            .gap(px(4.))
+                                            .flex_wrap()
+                                            .child(
+                                                button("agent-source", false)
+                                                    .h(px(26.))
+                                                    .child("查看原消息")
+                                                    .on_click(cx.listener(
+                                                        move |app, _, window, cx| {
+                                                            app.reveal_agent_source(
+                                                                index, key, window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .when(can_adopt, |r| {
+                                                r.child(
+                                                    button("agent-adopt", true)
+                                                        .h(px(26.))
+                                                        .child("采纳到草稿")
+                                                        .on_click(cx.listener(
+                                                            move |app, _, _, cx| {
+                                                                app.adopt_agent_drawing(
+                                                                    index, key, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                            }),
+                                    ),
+                            ),
                         )
                     },
                 ),

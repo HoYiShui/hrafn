@@ -22,9 +22,8 @@ const MAGNET: &[u8] = symbol!("M4 4h5v10a3 3 0 1 0 6 0V4h5v10a8 8 0 0 1-16 0ZM4 
 const UNDO: &[u8] = symbol!("M3 11h12a5 5 0 0 1 0 10h-4M8 6l-5 5 5 5");
 const REDO: &[u8] = symbol!("M21 11H9a5 5 0 0 0 0 10h4M16 6l5 5-5 5");
 const LATEST: &[u8] = symbol!("m4 7 5 5-5 5m7-10 5 5-5 5M20 5v14");
-const COPY: &[u8] = symbol!("M8 8h12v13H8ZM4 16V3h12");
-const LOCK: &[u8] = symbol!("M5 10h14v11H5ZM8 10V7a4 4 0 1 1 8 0v3m-4 4v3");
-const UNLOCK: &[u8] = symbol!("M5 10h14v11H5ZM8 10V7a4 4 0 1 1 8 0m-4 7v3");
+const TEXT: &[u8] = symbol!("M5 5h14M12 5v14m-4 0h8");
+const LAYERS: &[u8] = symbol!("m3 8 9-5 9 5-9 5-9-5Zm0 5 9 5 9-5M3 18l9 5 9-5");
 const VOLUME: &[u8] = symbol!("M4 19v-6m5 6V7m6 12V4m5 15V9");
 
 fn action(
@@ -126,74 +125,22 @@ fn tools(entity: &Entity<Chart>, c: &Chart) -> Stateful<Div> {
     .child(action(entity, "重做", REDO, false, c.can_redo(), |c| {
         c.redo();
     }))
-}
-
-fn edit_bar(entity: &Entity<Chart>, c: &Chart, id: usize) -> Div {
-    let attached = c.drawings.attached.contains(&id);
-    let locked = c.is_selected_locked();
-    let target = entity.clone();
-    row()
-        .absolute()
-        .top(px(if c.indicators.sma || c.indicators.boll {
-            74.
-        } else {
-            52.
-        }))
-        .right(px(86.))
-        .gap(px(2.))
-        .px(px(4.))
-        .py(px(3.))
-        .rounded(px(8.))
-        .bg(rgb(WHITE))
-        .border_1()
-        .border_color(rgb(LINE))
-        .occlude()
-        .child(
-            button("attach", attached)
-                .child(if attached {
-                    "已附上"
-                } else {
-                    "加入对话"
-                })
-                .tooltip(Tooltip::text(if attached {
-                    "从草稿移除，保留图形"
-                } else {
-                    "把这个标注加入草稿"
-                }))
-                .on_click(move |_, _, cx| {
-                    target.update(cx, |c, cx| {
-                        if attached {
-                            c.drawings.detach(id)
-                        } else {
-                            c.drawings.attach(id)
-                        }
-                        cx.notify();
-                    })
-                }),
-        )
-        .child(action(
-            entity,
-            if locked { "解锁" } else { "锁定" },
-            if locked { LOCK } else { UNLOCK },
-            locked,
-            true,
-            |c| {
-                c.toggle_lock();
-            },
-        ))
-        .child(action(entity, "复制标注", COPY, false, true, |c| {
-            c.duplicate_selected();
-        }))
-        .child(action(
-            entity,
-            "删除标注",
-            include_bytes!("../../assets/trash.svg"),
-            false,
-            !locked,
-            |c| {
-                c.remove_selected();
-            },
-        ))
+    .child(action(
+        entity,
+        "文字标注 · T",
+        TEXT,
+        c.tool == Some(Tool::Text),
+        true,
+        |c| c.select_tool(Some(Tool::Text)),
+    ))
+    .child(action(
+        entity,
+        "图形管理 · L",
+        LAYERS,
+        false,
+        true,
+        Chart::toggle_drawing_layers,
+    ))
 }
 
 fn candle_warning(c: &Chart, close: i64, window_cutoff_ms: i64) -> Option<&'static str> {
@@ -400,7 +347,7 @@ impl Desktop {
                 ))
                 .child(chart_settings(entity, cx));
         }
-        let mut area = div()
+        let area = div()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -412,9 +359,6 @@ impl Desktop {
                     .cached(StyleRefinement::default().size_full()),
             );
         let d = &c.drawings;
-        if let Some(i) = d.selected.filter(|_| editable && c.tool.is_none()) {
-            area = area.child(edit_bar(entity, c, i));
-        }
         let mut foot = row()
             .min_h(px(38.))
             .gap(px(8.))
@@ -442,6 +386,7 @@ impl Desktop {
                 Some(Tool::Horizontal) => "单击放置水平线",
                 Some(Tool::Trend) => "拖出趋势线",
                 Some(Tool::Rectangle) => "拖出价格区间",
+                Some(Tool::Text) => "单击放置文字",
                 Some(Tool::Position(Direction::Long)) => "多头 · 从入场拖至目标",
                 Some(Tool::Position(Direction::Short)) => "空头 · 从入场拖至目标",
                 Some(Tool::Measure) => "拖动测量 · 不附到对话",
@@ -455,6 +400,8 @@ impl Desktop {
                 ));
             } else if !label.is_empty() {
                 foot = foot.child(div().text_color(rgb(ACCENT)).child(label));
+            } else if d.selected.is_some_and(|i| d.is_text(i)) {
+                foot = foot.child("图上文字");
             } else if let Some(mark) = chosen {
                 foot = foot.child(levels(mark));
             } else if let Some(older) = older {

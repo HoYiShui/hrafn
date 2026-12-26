@@ -181,11 +181,11 @@ try {
     const located = await waitFor(s => s.chart?.visible[0] !== before.chart.visible[0], 'locate from the reply');
     assert(clean(located));
     assert.equal(located.history, false);
-    dispatch('shot,05-located', 'click,1220,30', 'assert,layout,0,focused');
+    dispatch('shot,05-located', 'click,1220,30', 'assert,layout,0,focused', 'shot,05-focused');
     await inspect();
-    dispatch('click,1140,260', 'assert,layout,0,480', 'shot,06-returned-to-source');
+    dispatch('click,1058,314', 'assert,layout,0,480', 'shot,06-returned-to-source');
     await inspect();
-    dispatch('click,1225,260');
+    dispatch('click,1145,674');
     const adopted = await waitFor(s => s.chart?.user_marks === 1 && s.chart.attachments === 1, 'explicit adoption into the draft');
     assert.equal(adopted.chart.agent_marks.length, 2);
     assert.equal(posted.length, 1);
@@ -195,7 +195,7 @@ try {
     const badge = await waitFor(agentSelected, 'view the Agent reason over an adopted position');
     assert.equal(badge.chart.user_selection, null);
     assert.equal(badge.chart.attachments, 1);
-    dispatch('shot,07-badge', 'click,1090,568');
+    dispatch('shot,07-badge', 'click,1090,440');
     const user = await waitFor(s => s.chart.user_selection === 0, 'select the editable copy again');
     assert(!agentSelected(user));
     dispatch('shot,07-copy', 'click,360,229');

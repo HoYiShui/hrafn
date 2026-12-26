@@ -5,6 +5,7 @@ use gpui::*;
 use jiff::Timestamp;
 
 mod drawing;
+mod drawing_controls;
 mod indicators;
 pub(crate) use indicators::IndicatorSettings;
 mod market;
@@ -57,6 +58,8 @@ pub struct Chart {
     hover: Option<(f32, f32)>,
     drag: Option<(Drag, (f32, f32), Axes)>,
     measurement: Option<Measurement>,
+    controls: drawing_controls::DrawingControls,
+    pub(crate) can_edit_drawings: bool,
 }
 
 impl Chart {
@@ -81,6 +84,8 @@ impl Chart {
             hover: None,
             drag: None,
             measurement: None,
+            controls: drawing_controls::DrawingControls::default(),
+            can_edit_drawings: true,
         }
     }
     pub fn example() -> Self {
@@ -172,11 +177,12 @@ impl Chart {
         self.clear_pointer();
         self.tool = None;
         self.measurement = None;
+        self.controls.close();
     }
 
     pub fn select_tool(&mut self, tool: Option<Tool>) {
         self.cancel();
-        if self.history.is_none() {
+        if self.history.is_none() && self.can_edit_drawings {
             self.tool = tool;
         }
     }
@@ -239,7 +245,13 @@ impl Chart {
                 )
             };
             let copy = shift(1).or_else(|| shift(-1)).unwrap_or(mark);
-            self.drawings.add(copy);
+            let style = self
+                .drawings
+                .selected
+                .and_then(|i| self.drawings.style(i))
+                .cloned()
+                .unwrap_or_default();
+            self.drawings.add_with_style(copy, style);
         }
     }
 
@@ -277,22 +289,25 @@ impl Chart {
     }
     fn hit_drawing(&self, axes: Axes, pos: (f32, f32)) -> Option<(usize, Grip)> {
         let d = &self.drawings;
-        if let Some(id) = d.selected {
+        let hit = |id: usize| {
             let mark = d.marks[id];
-            let grip = if d.is_locked(id) {
-                None
-            } else {
-                axes.hit_grip(mark, pos)
-            };
-            if let Some(grip) = grip.or_else(|| axes.hit_mark(mark, pos, true)) {
-                return Some((id, grip));
+            if d.is_text(id) {
+                return drawing::text_hit_box(axes, mark, d.style(id)?)
+                    .filter(|b| b.contains(&point(px(pos.0), px(pos.1))))
+                    .map(|_| (id, Grip::Body));
             }
-        }
-        d.marks
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(id, &mark)| axes.hit_mark(mark, pos, false).map(|grip| (id, grip)))
+            let active = d.selected == Some(id);
+            let grip = if active && !d.is_locked(id) {
+                axes.hit_grip(mark, pos)
+            } else {
+                None
+            };
+            grip.or_else(|| axes.hit_mark(mark, pos, active))
+                .map(|grip| (id, grip))
+        };
+        d.selected
+            .and_then(hit)
+            .or_else(|| (0..d.marks.len()).rev().find_map(hit))
     }
 
     fn begin(&mut self, pos: (f32, f32)) {
@@ -308,7 +323,7 @@ impl Chart {
             Drag::Time
         } else if !axes.contains(pos) {
             return;
-        } else if self.history.is_some() {
+        } else if self.history.is_some() || !self.can_edit_drawings {
             Drag::Pan
         } else if let Some(tool) = self.tool {
             Drag::Draw(tool)
@@ -329,7 +344,9 @@ impl Chart {
 
     fn preview(&self, pos: (f32, f32)) -> Option<Annotation> {
         match self.drag {
-            Some((Drag::Draw(tool), from, axes)) => self.preview_drawing(tool, axes, from, pos),
+            Some((Drag::Draw(tool), from, axes)) if tool != Tool::Text => {
+                self.preview_drawing(tool, axes, from, pos)
+            }
             None if self.history.is_none() && self.tool == Some(Tool::Horizontal) => {
                 let axes = self.axes();
                 if axes.contains(pos) {
@@ -411,11 +428,29 @@ impl Chart {
                     self.tool = None;
                 }
             }
+            Drag::Draw(Tool::Text) => {
+                if let Some(mark) = self.preview_drawing(Tool::Text, axes, from, pos) {
+                    self.drawings.add_with_style(
+                        mark,
+                        crate::annotation::DrawingStyle {
+                            text_only: true,
+                            ..Default::default()
+                        },
+                    );
+                    self.tool = None;
+                }
+            }
             Drag::Draw(tool) => {
                 if let Some(mark) = self.preview_drawing(tool, axes, from, pos) {
                     // Replaying an identical drawing gesture should select the existing
                     // geometry. Explicit copies and imported messages keep their identities.
-                    if let Some(i) = self.drawings.marks.iter().rposition(|old| *old == mark) {
+                    if let Some(i) = self
+                        .drawings
+                        .marks
+                        .iter()
+                        .enumerate()
+                        .rposition(|(i, old)| *old == mark && !self.drawings.is_text(i))
+                    {
                         self.drawings.selected = Some(i);
                         self.drawings.attach(i);
                     } else {
@@ -490,23 +525,49 @@ impl Chart {
 impl Render for Chart {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let left = MouseButton::Left;
+        let focus = self
+            .controls
+            .focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
         self.plot(cx)
             .id("candles")
+            .track_focus(&focus)
+            .on_key_down(cx.listener(Self::drawing_key_down))
+            .child(self.drawing_overlays(cx))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|chart, e: &MouseDownEvent, window, cx| {
+                    if chart.can_edit_drawings && chart.history.is_none() {
+                        chart.focus_drawing_controls(window, cx);
+                        chart.open_drawing_menu(chart.local(e.position));
+                        cx.notify();
+                    }
+                }),
+            )
             .cursor(self.cursor())
             .child(ely_charts::measure(cx.entity(), |chart| &mut chart.bounds))
             .on_mouse_down(
                 left,
-                cx.listener(|chart, e: &MouseDownEvent, _, cx| {
+                cx.listener(|chart, e: &MouseDownEvent, window, cx| {
+                    chart.focus_drawing_controls(window, cx);
+                    chart.controls.close();
                     let pos = chart.local(e.position);
                     let axes = chart.axes();
                     if e.click_count == 2 && pos.0 > axes.time.range.1 && chart.history.is_none() {
                         chart.view.price = None;
                         chart.settings.auto_scale = true;
-                    } else if e.click_count == 2
-                        && chart.tool.is_none()
-                        && (chart.history.is_some() || chart.hit_drawing(axes, pos).is_none())
-                    {
-                        chart.reset();
+                    } else if e.click_count == 2 && chart.tool.is_none() {
+                        if chart.can_edit_drawings
+                            && chart.history.is_none()
+                            && axes.contains(pos)
+                            && let Some((id, _)) = chart.hit_drawing(axes, pos)
+                        {
+                            chart.drawings.selected = Some(id);
+                            chart.open_drawing_properties(false, window, cx);
+                        } else {
+                            chart.reset();
+                        }
                     } else {
                         chart.begin(pos);
                     }
@@ -523,8 +584,12 @@ impl Render for Chart {
             }))
             .on_mouse_up(
                 left,
-                cx.listener(|chart, e: &MouseUpEvent, _, cx| {
+                cx.listener(|chart, e: &MouseUpEvent, window, cx| {
+                    let has_text_tool = chart.tool == Some(Tool::Text);
                     chart.finish(chart.local(e.position));
+                    if has_text_tool && chart.tool.is_none() {
+                        chart.open_drawing_properties(true, window, cx);
+                    }
                     cx.notify();
                 }),
             )

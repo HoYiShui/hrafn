@@ -30,6 +30,9 @@ macro_rules! window_replay_fixture {
                         "agent_marks": c.agent_marks.iter().map(|mark| (mark.drawing_ref, mark.revision, mark.selected)).collect::<Vec<_>>(),
                         "user_marks": c.drawings.marks.len(),
                         "user_selection": c.drawings.selected,
+                        "presentations": (0..c.drawings.marks.len()).map(|i| (c.drawings.drawing_id(i), c.drawings.style(i))).collect::<Vec<_>>(),
+                        "can_undo": c.can_undo(),
+                        "can_redo": c.can_redo(),
                         "attachments": c.drawings.attached.len(),
                         "ema": c.show_ema,
                         "volume": c.show_volume,
@@ -431,6 +434,18 @@ fn capture(win: &Window, path: &Path) {
 fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Instant> {
     let mut args = cmd.split(',');
     let action = args.next().unwrap();
+    if action == "stroke" {
+        let stroke = Keystroke::parse_with_os(args.next().unwrap(), OperatingSystem::Mac).unwrap();
+        window.dispatch_event(
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: stroke,
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        return None;
+    }
     if matches!(action, "key" | "unhandled-key") {
         let handled = window.dispatch_keystroke(
             match args.next().unwrap() {
@@ -450,7 +465,11 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
     }
     let mut value = || args.next().unwrap().parse::<f32>().unwrap();
     let position = point(px(value()), px(value()));
-    let button = MouseButton::Left;
+    let button = if action == "right" {
+        MouseButton::Right
+    } else {
+        MouseButton::Left
+    };
     if action == "resize" {
         window.resize(size(position.x, position.y));
         return None;
@@ -492,7 +511,7 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
         cx,
     );
     let click_count = if action == "double" { 2 } else { 1 };
-    if matches!(action, "down" | "click" | "double") {
+    if matches!(action, "down" | "click" | "double" | "right") {
         window.dispatch_event(
             PlatformInput::MouseDown(MouseDownEvent {
                 button,
@@ -503,7 +522,7 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
             cx,
         );
     }
-    if matches!(action, "up" | "click" | "double") {
+    if matches!(action, "up" | "click" | "double" | "right") {
         let event = PlatformInput::MouseUp(MouseUpEvent {
             button,
             position,
