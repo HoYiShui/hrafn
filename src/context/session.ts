@@ -11,6 +11,8 @@ import { get_recap_command_receipt, recap_receipt_unavailable } from "./active-r
 import { is_session_reply_current } from "./conversation.js";
 import { list_watch_chart_drawings, readable_http_market_reply } from "./watch-charts.js";
 import { execution_notification_query } from "./execution-notifications.js";
+import { can_read_client_session } from "./session-dialogue.js";
+import { desktop_history_collections, project_desktop_episode, project_desktop_follow_up, project_desktop_watch } from "./desktop-history.js";
 import { episode_history_query, fill_history_query, get_episode_evidence_content, get_episode_history_grants, get_recap_content, is_episode_evidence,
   is_readable_account_attribution, is_session_recap, order_history_query } from "./episode-history.js";
 
@@ -68,7 +70,9 @@ const queries = {
     },
   },
   watches: {
-    columns: session_watch_columns, scope: "FROM watches WHERE session_id=?", key: "rowid", parse: keep_row,
+    columns: session_watch_columns, scope: "FROM watches WHERE session_id=?", key: "rowid", parse(row, db, history) {
+      return history.desktop ? project_desktop_watch(db, history.session_ref, row) : row;
+    },
   },
   records: {
     columns: `${record_columns},CASE WHEN NOT ${is_episode_evidence} THEN r.content_json END content_json`,
@@ -101,12 +105,19 @@ const queries = {
     parse(row, db, history) {
       const { payload_json, source, ...fields } = follow_up.parse(row);
       if (source === market_watch_source && !is_session_reply_current(db, fields.input_ref)) return null;
+      const event = history.desktop ? project_desktop_follow_up(db, history.session_ref, fields, payload_json) : JSON.parse(payload_json);
+      if (!event) return null;
       const drawings = source === market_watch_source ? list_watch_chart_drawings(db, history.session_ref, fields.input_ref) : [];
-      return { ...fields, event: JSON.parse(payload_json), ...(drawings.length && { chart_drawings: drawings }) };
+      return { ...fields, event, ...(drawings.length && { chart_drawings: drawings }) };
     },
   },
   execution_notifications: execution_notification_query,
-  episodes: episode_history_query,
+  episodes: {
+    ...episode_history_query,
+    parse(row, db, history) {
+      return history.desktop ? project_desktop_episode(db, history.session_ref, history.account_grants, row) : episode_history_query.parse(row);
+    },
+  },
   episode_records: {
     columns: `${record_columns},CASE WHEN r.kind='recap' THEN r.content_json END content_json`,
     scope: `FROM context_records r WHERE r.session_id=?1 AND NOT ${legacy_record}
@@ -136,8 +147,8 @@ function get_session_metadata(db: DatabaseSync, session_ref: string) {
 
 type SessionMetadata = NonNullable<ReturnType<typeof get_session_metadata>>;
 
-function get_history_scope(db: DatabaseSync, session: SessionMetadata) {
-  return { ...session, account_grants: get_episode_history_grants(db, session.session_ref) };
+function get_history_scope(db: DatabaseSync, session: SessionMetadata, desktop = false) {
+  return { ...session, desktop, account_grants: get_episode_history_grants(db, session.session_ref) };
 }
 
 type HistoryScope = ReturnType<typeof get_history_scope>;
@@ -170,6 +181,7 @@ export const get_session_history = define_operation("read", z.uuid(), (db, sessi
 
 function get_history_upper_bounds(db: DatabaseSync, history: HistoryScope) {
   return history_cursor_payload.shape.through.parse(Object.fromEntries(history_collections.map(collection => {
+    if (history.desktop && !desktop_history_collections.has(collection)) return [collection, 0];
     const query: HistoryQuery<HistoryRow> = queries[collection];
     const last = db.prepare(`SELECT ${query.key} AS key ${query.scope} ORDER BY ${query.key} DESC LIMIT 1`)
       .get(...scope_args(query, history));
@@ -184,6 +196,7 @@ function* list_history_page_rows(db: DatabaseSync, history: HistoryScope, bounds
   cursor: HistoryPageRequest["cursor"]) {
   const start = cursor ? history_collections.indexOf(cursor.collection) : 0;
   for (const collection of history_collections.slice(start)) {
+    if (history.desktop && !desktop_history_collections.has(collection)) continue;
     const after = cursor?.collection === collection ? cursor.after : 0;
     const upper = bounds.through[collection] ?? 0;
     if (after >= upper) continue;
@@ -194,6 +207,7 @@ function* list_history_page_rows(db: DatabaseSync, history: HistoryScope, bounds
       AND ${query.key}>? AND ${query.key}<=? ${publication_bound} ORDER BY ${query.key}`)
       .iterate(...scope_args(query, history), after, upper, ...(outbox_through === undefined ? [] : [outbox_through]));
     for (const { history_key, ...row } of rows) {
+      if (history.desktop && collection === "execution_notifications" && row.delivery !== "available") continue;
       const item = query.parse(row, db, history);
       if (item !== null) yield { collection, after: z.int().positive().parse(history_key), item };
     }
@@ -202,8 +216,8 @@ function* list_history_page_rows(db: DatabaseSync, history: HistoryScope, bounds
 
 export const get_session_history_page = define_operation("read", history_page_request, (db, request) => {
   const session = get_session_metadata(db, request.session_ref);
-  if (!session) return { kind: "not_found" } as const;
-  const history = get_history_scope(db, session);
+  if (!session || (request.desktop && !can_read_client_session(db, request.session_ref))) return { kind: "not_found" } as const;
+  const history = get_history_scope(db, session, request.desktop);
   const bounds: HistoryBounds = request.cursor ? {
     through: request.cursor.through, follow_up_outbox_through: request.cursor.follow_up_outbox_through,
   } : {

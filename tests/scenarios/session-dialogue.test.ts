@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { z } from "zod";
+import { session_history_page } from "../../src/contracts/session-history.js";
 import { create_core_fixture_for_tests } from "./core-fixture.js";
 
 const listing_schema = z.object({ session_ref: z.uuid(), name: z.string() });
@@ -133,10 +134,19 @@ test("Session dialogue pages by original sequence and filters before paging by c
     assert.equal(response.status, 404);
     assert.deepEqual(await response.json(), { schema_version: 1, error: { code: "NOT_FOUND" } });
   }
+  const desktop_history = `${root}/${foreign_session}?limit=50&desktop=1`;
+  assert.equal((await app.api(desktop_history)).status, 404);
+  assert.equal((await app.api(desktop_history, { authorized: false })).status, 401);
   const mixed = await app.api(`/v1/messages?scope=session:${foreign_session}`, {
     method: "POST", id: "owned-in-topic", body: { text: "自己的 HTTP 输入" },
   });
   assert.equal(mixed.status, 201);
+  const desktop_response = await app.api(desktop_history);
+  assert.equal(desktop_response.status, 200);
+  const desktop = session_history_page.parse(await desktop_response.json());
+  assert.deepEqual([desktop.events, desktop.watches, desktop.follow_up, desktop.episodes, desktop.context],
+    [[], [], [], [], { records: [], links: [] }]);
+  assert.equal((await app.api(`${desktop_history}&desktop=1`)).status, 400);
   const mixed_page = await app.api(foreign_path);
   assert.equal(mixed_page.status, 200);
   assert.deepEqual(page_schema.parse(await mixed_page.json()).messages.map(row => row.text), ["自己的 HTTP 输入"]);

@@ -101,6 +101,13 @@ test("CLI reads the latest ended Episode and independently replies to each new r
   await confirm_system(f, session);
   const path = `/v1/sessions/${session}`;
   const command = { kind: "read_recap" };
+  async function read_desktop_recap(episode_ref: string) {
+    const response = await f.api(`${path}?limit=100&desktop=1`);
+    assert.equal(response.status, 200);
+    const history = z.object({ episodes: z.array(z.object({ episode_ref: z.uuid(), recap: result_schema.pick({ state: true, text: true }) })) })
+      .parse(await response.json());
+    return history.episodes.find(row => row.episode_ref === episode_ref)?.recap;
+  }
   assert.equal((await f.api(path, { method: "POST", id: "unauthorized", authorized: false, body: command })).status, 401);
 
   async function read(request_id: string, body: object = command) {
@@ -122,6 +129,8 @@ test("CLI reads the latest ended Episode and independently replies to each new r
   assert.equal(first.state, "recap_pending");
   assert.equal(first.progress, "running");
   assert.equal(first.episode_ref, in_flight.id);
+  assert.equal((await read_desktop_recap(in_flight.id))?.state, "recap_pending");
+  assert.equal((await read_desktop_recap(ongoing.id))?.state, "recap_unavailable");
   assert.equal((await read("ongoing", { ...command, episode_ref: ongoing.id })).reason, "episode_ongoing");
   assert.deepEqual(protected_state(audit), before);
 
@@ -154,6 +163,17 @@ test("CLI reads the latest ended Episode and independently replies to each new r
   assert.deepEqual(protected_state(audit), completed);
   assert.equal((await f.api(path, { method: "POST", id: "first", body: { ...command, episode_ref: in_flight.id } })).status, 409);
   assert.equal((await f.api(path, { method: "POST", id: "invalid", body: { ...command, episode_ref: "wrong" } })).status, 400);
+  assert.deepEqual(await read_desktop_recap(in_flight.id), {
+    state: "recap_available", text: recap_text, episode_ref: in_flight.id, record_ref,
+  });
+  const small_page = await f.api(`${path}?limit=1&desktop=1`);
+  const cursor = z.object({ next_cursor: z.string() }).parse(await small_page.json()).next_cursor;
+  assert.equal((await f.api(`${path}?limit=1&cursor=${cursor}`)).status, 400);
+  assert.equal((await f.api(`${path}?limit=1&desktop=1&cursor=${cursor}`)).status, 200);
+  supersede_recap_source_for_tests(seed, in_flight);
+  const revoked = await read_desktop_recap(in_flight.id);
+  assert.equal(revoked?.state, "recap_unavailable");
+  assert.notEqual(revoked?.text, recap_text);
 });
 
 test("recap details require the original current binding, read grant and source revisions across reads and replays", async t => {

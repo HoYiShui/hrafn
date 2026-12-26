@@ -86,6 +86,22 @@ export const session_navigation_request = z.strictObject({
 export const session_navigation_listing = session_listing.extend({
   activity: z.object({ latest_activity_ms: z.int(), running: z.boolean(), awaiting_confirmation: z.boolean() }),
 });
+export type DialogueSource = { event_ref: string; seq: number };
+export type DialogueMemory = {
+  record_ref: string;
+  revision: number;
+  state: "saved" | "revised" | "closed";
+  content: string;
+  quote?: string;
+  sources: DialogueSource[];
+  previous?: DialogueSource;
+  successor?: DialogueSource;
+};
+export type DialogueEvidence = {
+  reply_ref?: string;
+  memories?: DialogueMemory[];
+};
+
 export type SessionMessage = {
   session_ref: string;
   event_ref: string;
@@ -95,6 +111,7 @@ export type SessionMessage = {
   text: string | null;
   discussion: DiscussionAttachment | null;
   discussion_only?: true;
+  evidence?: DialogueEvidence;
   result: ClientResult | { state: "received" } | { state: "unavailable" };
 };
 export type SessionMessagesPage = SessionListing & { messages: SessionMessage[]; next_before: number | null };

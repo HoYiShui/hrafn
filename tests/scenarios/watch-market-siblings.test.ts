@@ -2058,3 +2058,86 @@ test("HTTP Watch associates only the discussion body and distinguishes muted fro
     ["muted", "api_available"]);
   assert.doesNotMatch(next.step.model.request_json, /被通道静音的草稿/);
 });
+
+test("Desktop reads committed Memory receipts, original HTTP publication and authorized Watch checks", t => {
+  const f = start_siblings_for_tests(t);
+  const session_ref = z.uuid().parse(f.post_for_tests({ kind: "create", args: { name: "Desktop evidence projection" } }).session_ref);
+  const scope_ref = z.uuid().parse(f.db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
+  const command = (command: object) => f.post_for_tests({ kind: "command", session_ref, command });
+  const proposal = command({ kind: "system_version", content: { trading_logic: "Synthetic logic",
+    entry_exit_conditions: "Synthetic rules", position_management: "Synthetic exposure" } });
+  const version_ref = z.uuid().parse(command(z.looseObject({}).parse(proposal.approve)).version_ref);
+  const post_text = (request_id: string, text: string) => f.run(ops.record_inbound_event, {
+    authorization: { scope_ref, source: "http", principal: api_principal },
+    event: { source_event_id: request_id, kind: "user_message", payload_json: JSON.stringify({ text }) }, received_at: Date.now(),
+  });
+  const prior = post_text(randomUUID(), "Synthetic prior evidence");
+  assert.equal(prior.kind, "accepted");
+  const prior_turn = f.start_model_for_tests(scope_ref);
+  const unknown = { kind: "unknown", reason: "Synthetic fixture" };
+  const prior_receipt = prior_turn.commit_for_tests({ name: "record_evidence", input: { kind: "evidence", content: {
+    claim: "Synthetic prior evidence", sources: [{ kind: "current_input" }], event_time: unknown, published_time: unknown, acquired_time: unknown,
+    market: { kind: "not_applicable", reason: "Fixture" }, verification: { kind: "unverified", limitations: "Synthetic fixture" },
+    assessments: [], dependents: [],
+  } } });
+  assert.equal(prior_receipt.outcome.kind, "accepted");
+  const evidence = z.object({ record_ref: z.uuid(), revision: z.int() }).parse(prior_receipt.outcome.value);
+  f.start_model_for_tests(scope_ref, [user_id], prior_turn.claim).complete_for_tests("已保存来源陈述。");
+  const original = "盘中刺穿少报，等收盘确认。";
+  const request_id = randomUUID();
+  const input = post_text(request_id, original);
+  assert.equal(input.kind, "accepted");
+  const turn = f.start_model_for_tests(scope_ref);
+  const completed = turn.commit_for_tests({ name: "record_memory", input: { target: { kind: "create" }, sources: [evidence],
+    content: "等待收盘确认" } });
+  assert.equal(completed.outcome.kind, "accepted");
+  const memory = z.object({ record_ref: z.uuid(), revision: z.int() }).parse(completed.outcome.value);
+  f.start_model_for_tests(scope_ref, [user_id], turn.claim).complete_for_tests("已记下这项提醒偏好。");
+  const message = () => {
+    const page = f.run(ops.get_session_messages, { session_ref, limit: 50 });
+    assert.ok(page && page !== "item_too_large");
+    const entry = page.messages.find(row => row.request_id === request_id);
+    assert.ok(entry);
+    return entry;
+  };
+  const expected_reply = f.db.prepare("SELECT id FROM outbox_messages WHERE dedupe_key=?").get(`http:reply:${input.event_ref}`);
+  assert.equal(message().evidence?.reply_ref, expected_reply?.id);
+  assert.equal(message().evidence?.memories?.[0]?.record_ref, memory.record_ref);
+  assert.equal(message().evidence?.memories?.[0]?.quote, undefined);
+  assert.equal(message().evidence?.memories?.[0]?.sources.length, 1);
+
+  // The isolated fixture upgrades the saved body to the additive P3 quote format.
+  f.db.exec("DROP TRIGGER context_records_no_update");
+  const set_quote = f.db.prepare("UPDATE context_records SET content_json=json_set(content_json,'$.quote',?) WHERE id=?");
+  set_quote.run(original, memory.record_ref);
+  assert.equal(message().evidence?.memories?.[0]?.quote, original);
+  set_quote.run("另一位发言人的原话", memory.record_ref);
+  assert.equal(message().evidence?.memories?.[0]?.quote, undefined);
+
+  const registered = command({ kind: "register_watch", args: { kind: "create", draft: {
+    ...btc, kind: "observation", system_version_ref: version_ref, scope: { kind: "session", session_ref },
+  } } });
+  const watch_ref = z.uuid().parse(registered.watch_ref);
+  const pending = f.run(registration_operations.list_pending_watches, undefined).find(watch => watch.watch_ref === watch_ref);
+  assert.ok(pending);
+  assert.ok(f.run(registration_operations.record_registration, { ...pending, now: f.slot - 2 * minute, market_watch: true }));
+  f.sample_for_tests(f.slot, "101");
+  f.start_model_for_tests(scope_ref).complete_for_tests("Synthetic published Desktop reminder");
+  const history = () => {
+    const page = f.run(ops.get_session_history_page, { session_ref, limit: 100, desktop: true });
+    assert.equal(page.kind, "page");
+    return page.body;
+  };
+  const visible = history();
+  assert.deepEqual(visible.context, { records: [], links: [] });
+  assert.deepEqual(visible.watches.map(row => [row.watch_ref, row.status, row.checked_slot_ms]), [[watch_ref, "active", f.slot]]);
+  assert.match(JSON.stringify(visible.follow_up), /Synthetic published Desktop reminder.*102\.0000000000000000001/);
+
+  // A stale grant leaves canonical records intact while removing protected fields from the read.
+  f.db.prepare("UPDATE agent_runs SET error_json=? WHERE id=?").run(
+    JSON.stringify({ kind: "access_denied", model_call_ref: turn.step.model_call_ref }), turn.claim.run_ref);
+  assert.equal(message().evidence?.memories, undefined);
+  const foreign = f.post_for_tests({ kind: "create", args: { name: "Private topic" } },
+    { channel: "telegram", source, user_id, raw: "synthetic", target: { channel: "telegram", chat_id, topic: { kind: "topic", topic_id: "91" } } });
+  assert.deepEqual(f.run(ops.get_session_history_page, { session_ref: foreign.session_ref, limit: 100, desktop: true }), { kind: "not_found" });
+});

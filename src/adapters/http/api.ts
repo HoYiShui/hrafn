@@ -35,14 +35,15 @@ async function record_session_request(sessions: SessionRuntime, request: ApiRequ
   return { status: invalid_order_selection ? 400 : 200, body };
 }
 
-function sign_history_cursor(payload: string, key: string) {
-  return createHmac("sha256", key).update("hrafn:session-history:").update(payload).digest("base64url");
+function sign_history_cursor(payload: string, key: string, desktop: boolean) {
+  const domain = desktop ? "hrafn:desktop-history:" : "hrafn:session-history:";
+  return createHmac("sha256", key).update(domain).update(payload).digest("base64url");
 }
 
-function parse_history_cursor(cursor: string, session_ref: string, key: string) {
+function parse_history_cursor(cursor: string, session_ref: string, key: string, desktop: boolean) {
   if (!session_history_cursor.safeParse(cursor).success) reject_http(400, "INVALID_CURSOR");
   const [payload = "", signature = ""] = cursor.split(".");
-  if (!timingSafeEqual(Buffer.from(signature), Buffer.from(sign_history_cursor(payload, key)))) {
+  if (!timingSafeEqual(Buffer.from(signature), Buffer.from(sign_history_cursor(payload, key, desktop)))) {
     reject_http(400, "INVALID_CURSOR");
   }
   let raw: unknown;
@@ -57,13 +58,14 @@ async function get_session_history_page(sessions: SessionRuntime, request: ApiRe
   const { search_params, signal } = request;
   const limit = session_history_limit.safeParse(search_params.get("limit"));
   const cursor_text = search_params.get("cursor");
-  if (!limit.success || search_params.size !== 1 + Number(cursor_text !== null)) reject_http(400, "INVALID_QUERY");
-  const cursor = cursor_text === null ? undefined : parse_history_cursor(cursor_text, session_ref, key);
-  const result = await sessions.history_page({ session_ref, limit: limit.data, cursor }, signal);
+  const desktop = search_params.get("desktop") === "1";
+  if (!limit.success || search_params.size !== 1 + Number(cursor_text !== null) + Number(desktop)) reject_http(400, "INVALID_QUERY");
+  const cursor = cursor_text === null ? undefined : parse_history_cursor(cursor_text, session_ref, key, desktop);
+  const result = await sessions.history_page({ session_ref, limit: limit.data, cursor, ...(desktop && { desktop: true }) }, signal);
   if (result.kind === "not_found") reject_http(404, "NOT_FOUND");
   if (result.kind === "item_too_large") reject_http(413, "SESSION_HISTORY_ITEM_TOO_LARGE");
   const next = result.body.next_cursor;
-  return { status: 200, body: { ...result.body, next_cursor: next ? `${next}.${sign_history_cursor(next, key)}` : null } };
+  return { status: 200, body: { ...result.body, next_cursor: next ? `${next}.${sign_history_cursor(next, key, desktop)}` : null } };
 }
 
 export async function route_api_request(

@@ -26,6 +26,7 @@ export const history_cursor_payload = z.strictObject({
 export const history_page_request = z.strictObject({
   session_ref: z.uuid(),
   limit: z.int().min(1).max(100),
+  desktop: z.literal(true).optional(),
   cursor: history_cursor_payload.optional(),
 }).refine(request => !request.cursor || request.cursor.session_ref === request.session_ref);
 export type HistoryPageRequest = z.infer<typeof history_page_request>;

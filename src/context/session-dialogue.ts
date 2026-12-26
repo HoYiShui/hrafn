@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { api_principal, restore_user_message } from "../adapters/http/protocol.js";
+import { restore_user_message } from "../adapters/http/protocol.js";
+import { client_dialogue_input, client_principal as principal, create_dialogue_memory_reader } from "./dialogue-evidence.js";
 import { session_listing, session_messages_request, session_navigation_listing, session_navigation_request,
   type SessionListing, type SessionMessage, type SessionMessagesPage } from "../contracts/session-dialogue.js";
 import { list_current_order_choices } from "../trading/order-proposals.js";
@@ -10,13 +11,11 @@ import { client_result_columns, client_result_input, client_result_joins, projec
 import { define_operation } from "../store/db-operation.js";
 import { create_session_reply_reader } from "./conversation.js";
 
-const operator_input = `e.kind='user_message' AND e.source='http' AND e.principal_json=:principal
-  AND json_type(e.payload_json,'$.text')='text'`;
+const operator_input = client_dialogue_input;
 const operator_sessions = `FROM conversation_scopes c JOIN trading_sessions s ON s.id=c.session_id
   JOIN trading_systems t ON t.id=s.system_id WHERE c.kind='session' AND (
     s.route_json->>'$.channel'='http' OR EXISTS (
       SELECT 1 FROM inbox_events e WHERE e.scope_id=c.id AND ${operator_input}))`;
-const principal = JSON.stringify(api_principal);
 
 export function can_read_client_session(db: DatabaseSync, session_ref: string): boolean {
   return !!db.prepare(`SELECT 1 ${operator_sessions} AND s.id=:session_ref`).get({ principal, session_ref });
@@ -73,7 +72,7 @@ export const session_dialogue_operations = {
     const last_seq = before === undefined ? Number.MAX_SAFE_INTEGER : before - 1;
     const rows = db.prepare(`SELECT e.id event_ref, e.seq, e.source_event_id request_id, e.received_at received_at_ms,
       e.payload_json->>'$.text' input_text, (${client_result_input}) result_eligible, e.run_id,
-      ${client_result_columns}
+      o.target_snapshot_json->>'$.channel' reply_channel, ${client_result_columns}
       FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id ${client_result_joins}
       WHERE e.scope_id=:scope_ref AND e.seq<=:last_seq AND ${operator_input}
       ORDER BY e.seq DESC LIMIT :count`)
@@ -81,6 +80,7 @@ export const session_dialogue_operations = {
     const page: SessionMessagesPage = { ...session_listing.parse({ session_ref, name: session.name }), messages: [], next_before: null };
     let bytes = Buffer.byteLength(JSON.stringify({ schema_version: 1, ...page }));
     const is_reply_current = create_session_reply_reader(db, session_ref);
+    const list_memories = create_dialogue_memory_reader(db, session_ref);
     for (const [index, row] of rows.entries()) {
       if (index === limit) break;
       const { input_text, ...input } = message_row.parse(row);
@@ -88,6 +88,11 @@ export const session_dialogue_operations = {
         ? project_client_result(db, row, { ...args, event_ref: input.event_ref }, is_reply_current) : null;
       const message: SessionMessage = { session_ref, ...input, ...restore_user_message(input_text),
         result: result ?? { state: row.run_id === null && row.semantic_status === "pending" ? "received" : "unavailable" } };
+      const memories = list_memories(input.event_ref);
+      const reply_ref = result?.state === "reply" && row.reply_channel === "http" && row.status === "sent" && row.delivery === "api_available"
+        && typeof row.replacement_text !== "string" && is_reply_current(input.event_ref)
+        ? z.uuid().safeParse(row.message_ref).data : undefined;
+      if (memories.length || reply_ref) message.evidence = { ...(memories.length && { memories }), ...(reply_ref && { reply_ref }) };
       const next_before = index + 1 < rows.length ? input.seq : null;
       const cursor_bytes = next_before === null ? 0 : String(next_before).length - "null".length;
       const message_bytes = Buffer.byteLength(JSON.stringify(message)) + Number(index > 0);
