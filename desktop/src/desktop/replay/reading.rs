@@ -28,9 +28,9 @@ pub(crate) fn run_reading() {
             focus: false,
             ..Default::default()
         }, |window, cx| cx.new(|cx| {
-            let mut app = Desktop::empty(cx);
-            app.add_session("合成会话 · 复盘".into(), None, window, cx);
-            app.add_session("合成会话 · 草稿".into(), None, window, cx);
+            let mut app = Desktop::empty(window, cx);
+            app.add_session("合成会话 · 复盘".into(), SessionOrigin::Offline("review"), window, cx);
+            app.add_session("合成会话 · 草稿".into(), SessionOrigin::Offline("draft"), window, cx);
             app.workspace.select_pane(Pane::Chat);
             let session = &mut app.sessions[0];
             session.conversation.merge(history_message(30, json!({"state":"no_reply"})));
