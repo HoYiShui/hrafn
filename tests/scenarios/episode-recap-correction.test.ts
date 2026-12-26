@@ -475,7 +475,9 @@ for (const kind of ["order", "fill"] as const) {
       assert.equal(first.text, text);
       const snapshot = app.model_record(receipt.record_ref);
       assert.ok(snapshot && typeof snapshot.content_json === "string");
-      assert.match(JSON.parse(snapshot.content_json).content, /99\.01/);
+      const preview = z.object({ content: z.string().max(384), partial: z.literal(true) }).parse(JSON.parse(snapshot.content_json));
+      assert.match(preview.content, /执行事实\n[\s\S]*99\.01/);
+      assert.doesNotMatch(preview.content, /封存展示/);
       assert.equal(app.model_is_current(snapshot), true);
       const persisted = [app.job(), app.background_calls(), app.products(), app.outbox()];
       const target: Attribution["target"] = change === "unresolved" ? { kind: "unresolved" }
@@ -485,7 +487,7 @@ for (const kind of ["order", "fill"] as const) {
       assert.equal(app.model_is_current(snapshot), change === "same episode");
       const current = app.model_record(receipt.record_ref);
       assert.ok(current && typeof current.content_json === "string");
-      assert.equal(JSON.parse(current.content_json).content, expected.slice(0, 384).toWellFormed());
+      assert.equal(JSON.parse(current.content_json).content, change === "same episode" ? preview.content : hidden_body);
       const history = app.history();
       assert.ok(history);
       const recap = history.context.records.find(row => z.object({ record_ref: z.uuid() }).parse(row).record_ref === receipt.record_ref);

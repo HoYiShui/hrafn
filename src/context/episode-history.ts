@@ -286,7 +286,7 @@ function get_recap_product(db: DatabaseSync, session: string, record_ref: string
   if (row.source !== "recap") {
     // Older Session records may have a revision target and no background Job.
     const legacy = recap_product.safeParse(value);
-    return !row.payload_json && legacy.success ? legacy.data : null;
+    return !row.payload_json && legacy.success ? { product: legacy.data } : null;
   }
   if (typeof row.payload_json !== "string") return null;
   const job = stored_recap_authorization.safeParse(JSON.parse(row.payload_json));
@@ -300,7 +300,7 @@ function get_recap_product(db: DatabaseSync, session: string, record_ref: string
     WHERE source_record_id=? AND relation='derived_from'`).all(record_ref);
   const linked = new Set(links.map(link => link.target_record_id));
   if (!links.some(link => link.target_episode_id === row.episode_ref) || !authorized.sources.every(s => linked.has(s.record_ref))) return null;
-  return product.data;
+  return { product: product.data, format: job.data.format };
 }
 
 const recap_source = z.object({ session_id: z.uuid().nullable(), account_id: z.string().nullable(),
@@ -384,14 +384,15 @@ function can_read_recap_body(db: DatabaseSync, session: string, record_ref: stri
 }
 
 export function has_readable_recap_body(db: DatabaseSync, session: string, grants: string, record_ref: string, json: string) {
-  const product = get_recap_product(db, session, record_ref, json);
-  return product !== null && can_read_recap_body(db, session, record_ref, grants, product);
+  const recap = get_recap_product(db, session, record_ref, json);
+  return recap !== null && can_read_recap_body(db, session, record_ref, grants, recap.product);
 }
 
 export function get_recap_content(db: DatabaseSync, session: string, grants: string, record_ref: string, json: string,
   model = false) {
-  const product = get_recap_product(db, session, record_ref, json);
-  if (!product) return null;
+  const recap = get_recap_product(db, session, record_ref, json);
+  if (!recap) return null;
+  const { format, product } = recap;
   const { content, episode_refs, target, sources } = product;
   if (target.kind === "revise" && !db.prepare(`SELECT 1 FROM context_records
     WHERE session_id=? AND account_id IS NULL AND id=? AND revision=?`).get(session, target.record_ref, target.expected_revision)) return null;
@@ -402,7 +403,11 @@ export function get_recap_content(db: DatabaseSync, session: string, grants: str
   const body = can_read_recap_body(db, session, record_ref, grants, product) ? content
     : "交易轮次已结束。当前只能查看回顾摘要和可读的依据。余单和观察安排独立跟进。";
   if (!model) return { ...product, sources: visible, content: body };
-  const text = body.slice(0, 384).toWellFormed();
+  // The brief model excerpt keeps execution facts within its existing budget. Direct reads retain sections in full.
+  const execution = "\n执行事实\n";
+  const start = format === "episode_review" ? body.indexOf(execution) : -1;
+  const preview = start === -1 ? body : body.slice(0, body.indexOf("\n")) + body.slice(start);
+  const text = preview.slice(0, 384).toWellFormed();
   return { ...product, episode_refs: episode_refs.slice(0, 3), sources: visible.slice(0, 4), content: text,
     ...(text !== body || episode_refs.length > 3 || visible.length > 4 ? { partial: true } : {}) };
 }
