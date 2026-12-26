@@ -44,7 +44,7 @@ fn reads_late_follow_ups_from_a_fresh_cursor_chain_without_duplicating_identity(
     let cursor = format!("opaque.{}", "A".repeat(43));
     let base = format!("/v1/sessions/{session}?limit=100");
     let original = follow_up_for_tests(Uuid::new_v4(), first, watch, 17, 20, "正文\n保留换行");
-    let before = read_watch_snapshot(session, |_| {
+    let before = read_watch_snapshot(session, true, |_| {
         Ok(page_for_tests(
             session,
             vec![],
@@ -57,7 +57,7 @@ fn reads_late_follow_ups_from_a_fresh_cursor_chain_without_duplicating_identity(
 
     let read = || {
         let mut requests = vec![];
-        let snapshot = read_watch_snapshot(session, |path| {
+        let snapshot = read_watch_snapshot(session, true, |path| {
             requests.push(path.to_owned());
             if path == base {
                 Ok(page_for_tests(
@@ -98,6 +98,67 @@ fn reads_late_follow_ups_from_a_fresh_cursor_chain_without_duplicating_identity(
 }
 
 #[test]
+fn collects_execution_notices_through_the_last_notice_page() {
+    let session = Uuid::new_v4();
+    let first = Uuid::new_v4();
+    let later = Uuid::new_v4();
+    let item = Uuid::new_v4();
+    let cursor = format!("opaque.{}", "A".repeat(43));
+    let unread_cursor = format!("next.{}", "B".repeat(43));
+    let notice = |message_ref, kind, created_at_ms| {
+        json!({"message_ref":message_ref, "item_ref":item, "attempt_ref":Uuid::new_v4(),
+            "kind":kind, "created_at_ms":created_at_ms, "acceptance":"accepted",
+            "order_status":"partially_filled", "filled_quantity":"0.00000000000000000031",
+            "remaining_quantity":"1.20", "protection":"not_requested", "text":"核对结果"})
+    };
+    let mut reads = 0;
+    let snapshot = read_watch_snapshot(session, true, |path| {
+        reads += 1;
+        match reads {
+            1 => {
+                let mut page = page_for_tests(session, vec![], vec![], Some(&cursor));
+                page.execution_notifications = vec![notice(first, "order_update", 10)];
+                Ok(page)
+            }
+            2 => {
+                assert!(path.ends_with(&cursor));
+                let mut page = page_for_tests(session, vec![], vec![], Some(&unread_cursor));
+                page.execution_notifications = vec![
+                    notice(first, "order_update", 10),
+                    notice(later, "order_update", 20),
+                    json!({"future_row_shape": true}),
+                ];
+                page.episodes.push(serde::de::IgnoredAny);
+                Ok(page)
+            }
+            _ => panic!("read past execution notifications"),
+        }
+    })
+    .unwrap();
+    assert_eq!(reads, 2);
+    let rows = snapshot.execution_notifications;
+    assert_eq!(
+        rows.iter().map(|row| row.message_ref).collect::<Vec<_>>(),
+        [later, first]
+    );
+    assert_eq!(rows[0].item_ref, item);
+    assert_eq!(
+        rows[0].filled_quantity.as_deref(),
+        Some("0.00000000000000000031")
+    );
+    assert_eq!(rows[0].remaining_quantity.as_deref(), Some("1.20"));
+
+    let background = read_watch_snapshot(session, false, |path| {
+        assert!(!path.contains("cursor="));
+        let mut page = page_for_tests(session, vec![], vec![], Some(&cursor));
+        page.execution_notifications = vec![notice(first, "order_update", 10)];
+        Ok(page)
+    })
+    .unwrap();
+    assert!(background.execution_notifications.is_empty());
+}
+
+#[test]
 fn only_published_market_follow_ups_supply_valid_chart_lines() {
     let session = Uuid::new_v4();
     let make = |seq, kind, delivery| {
@@ -118,7 +179,7 @@ fn only_published_market_follow_ups_supply_valid_chart_lines() {
         }]);
         reply
     };
-    let snapshot = read_watch_snapshot(session, |_| {
+    let snapshot = read_watch_snapshot(session, true, |_| {
         Ok(page_for_tests(
             session,
             vec![],
@@ -145,7 +206,7 @@ fn only_published_market_follow_ups_supply_valid_chart_lines() {
 fn silent_and_stale_observations_have_no_follow_up_body() {
     let session = Uuid::new_v4();
     let watch = Uuid::new_v4();
-    let snapshot = read_watch_snapshot(session, |_| {
+    let snapshot = read_watch_snapshot(session, true, |_| {
         Ok(page_for_tests(
             session,
             vec![watch_for_tests(watch, 2, "active")],
@@ -175,7 +236,7 @@ fn rejects_cross_session_pages_and_repeated_or_unsafe_cursors() {
     let other = Uuid::new_v4();
     let cursor = format!("opaque.{}", "A".repeat(43));
     let mut page_count = 0;
-    let result = read_watch_snapshot(session, |_| {
+    let result = read_watch_snapshot(session, true, |_| {
         page_count += 1;
         let response_session = if page_count == 1 { session } else { other };
         Ok(page_for_tests(
@@ -188,7 +249,7 @@ fn rejects_cross_session_pages_and_repeated_or_unsafe_cursors() {
     assert!(result.is_err());
     assert_eq!(page_count, 2);
     let mut page_count = 0;
-    let result = read_watch_snapshot(session, |_| {
+    let result = read_watch_snapshot(session, true, |_| {
         page_count += 1;
         Ok(page_for_tests(session, vec![], vec![], Some(&cursor)))
     });

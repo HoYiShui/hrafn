@@ -18,12 +18,14 @@ use super::{
     layout::{button, loading_label, row},
 };
 
+mod execution;
 #[path = "watch_inbox.rs"]
 mod inbox;
 const BELL: &[u8] = include_bytes!("../../assets/watch-bell.svg");
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum RecordId {
+    Execution(Uuid),
     Reminder(Uuid),
     Watch(Uuid),
 }
@@ -142,6 +144,13 @@ impl WatchPanel {
                     self.clear_snapshot();
                     delay = 30;
                 } else {
+                    if let Some((_, snapshot)) = &mut self.last {
+                        let count = snapshot.execution_notifications.len();
+                        if count > 0 {
+                            snapshot.execution_notifications.clear();
+                            self.scroll.splice(0..count, 0);
+                        }
+                    }
                     self.failures = (self.failures + 1).min(4);
                     let retry = 3 << (self.failures - 1);
                     delay = if self
@@ -171,11 +180,17 @@ impl WatchPanel {
             return;
         }
         let mut top = self.scroll.logical_scroll_top();
-        let anchor = self
-            .last
-            .as_ref()
-            .and_then(|(_, last)| record_ids(last).nth(top.item_ix));
-        let count = snapshot.follow_ups.len() + snapshot.watches.len();
+        let anchor = self.last.as_ref().and_then(|(_, last)| {
+            let show_new_execution = top.item_ix == 0
+                && top.offset_in_item == px(0.)
+                && last.execution_notifications.first() != snapshot.execution_notifications.first();
+            (!show_new_execution)
+                .then(|| record_ids(last).nth(top.item_ix))
+                .flatten()
+        });
+        let count = snapshot.execution_notifications.len()
+            + snapshot.follow_ups.len()
+            + snapshot.watches.len();
         self.scroll.reset(count);
         if let Some(id) = anchor
             && let Some(row) = record_ids(&snapshot).position(|record| record == id)
@@ -189,12 +204,12 @@ impl WatchPanel {
     }
 
     fn get_market_reply_row(&self, message: Uuid) -> Option<usize> {
-        self.last
-            .as_ref()?
-            .1
+        let (_, snapshot) = self.last.as_ref()?;
+        snapshot
             .follow_ups
             .iter()
             .position(|reply| reply.message_ref == message && reply.delivery == "sent")
+            .map(|row| row + snapshot.execution_notifications.len())
     }
 
     #[cfg(test)]
@@ -307,7 +322,8 @@ impl Desktop {
         if session.watch.open {
             cx.notify();
         }
-        let task = cx.background_spawn(async move { client.get_watch_snapshot(session_ref) });
+        let task =
+            cx.background_spawn(async move { client.get_watch_snapshot(session_ref, foreground) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |app, cx| {
@@ -468,8 +484,8 @@ impl Desktop {
                     )
                 },
             );
-        if let Some((_, snapshot)) = &panel.last {
-            if snapshot.follow_ups.is_empty() && snapshot.watches.is_empty() {
+        if panel.last.is_some() {
+            if panel.scroll.item_count() == 0 {
                 body = body.child(
                     div()
                         .px(px(16.))
@@ -547,9 +563,15 @@ fn market_reply_summary(text: &str) -> String {
 
 fn record_ids(snapshot: &WatchSnapshot) -> impl Iterator<Item = RecordId> {
     snapshot
-        .follow_ups
+        .execution_notifications
         .iter()
-        .map(|reply| RecordId::Reminder(reply.message_ref))
+        .map(|notice| RecordId::Execution(notice.message_ref))
+        .chain(
+            snapshot
+                .follow_ups
+                .iter()
+                .map(|reply| RecordId::Reminder(reply.message_ref)),
+        )
         .chain(
             snapshot
                 .watches
@@ -621,8 +643,12 @@ fn render_record(
     let Some((_, snapshot)) = &panel.last else {
         return div();
     };
+    if let Some(notice) = snapshot.execution_notifications.get(row_index) {
+        return execution::render_notification(p, notice, row_index == 0);
+    }
+    let watch_row = row_index - snapshot.execution_notifications.len();
     let follow_ups = snapshot.follow_ups.len();
-    let (id, content, details) = if let Some(item) = snapshot.follow_ups.get(row_index) {
+    let (id, content, details) = if let Some(item) = snapshot.follow_ups.get(watch_row) {
         let id = RecordId::Reminder(item.message_ref);
         (
             id,
@@ -637,7 +663,7 @@ fn render_record(
                 .then(|| follow_up_details(item)),
         )
     } else {
-        let Some(watch) = snapshot.watches.get(row_index - follow_ups) else {
+        let Some(watch) = snapshot.watches.get(watch_row - follow_ups) else {
             return div();
         };
         let id = RecordId::Watch(watch.watch_ref);
@@ -653,7 +679,7 @@ fn render_record(
     let expanded = details.is_some();
     let unread = snapshot
         .follow_ups
-        .get(row_index)
+        .get(watch_row)
         .map(|item| item.message_ref)
         .filter(|id| panel.inbox.is_unread(*id));
     let read_target = desktop.clone();
@@ -676,8 +702,8 @@ fn render_record(
             });
         });
     let rail = || div().absolute().left(px(19.)).w(px(1.)).bg(rgb(p.border));
-    let first = row_index == 0 || row_index == follow_ups;
-    let last = row_index + 1 == follow_ups || row_index + 1 == follow_ups + snapshot.watches.len();
+    let first = watch_row == 0 || watch_row == follow_ups;
+    let last = watch_row + 1 == follow_ups || watch_row + 1 == follow_ups + snapshot.watches.len();
     let entry = div()
         .relative()
         .w_full()
@@ -724,7 +750,7 @@ fn render_record(
         });
     div()
         .w_full()
-        .when(row_index == follow_ups, |record| {
+        .when(watch_row == follow_ups, |record| {
             record.child(
                 metadata(p, "观察与复议")
                     .px(px(16.))
@@ -982,6 +1008,50 @@ mod tests {
         a.apply_read(Ok(WatchSnapshot::default()), later);
         a.apply_read(Err(WatchReadError::Inaccessible("HTTP 403".into())), later);
         assert!(a.last.is_none());
+    }
+
+    #[test]
+    fn clears_execution_without_counting_it_as_watch_activity() {
+        let mut panel = WatchPanel::default();
+        let now = Timestamp::from_second(100).unwrap();
+        let message = Uuid::new_v4();
+        let snapshot = |with_execution: bool| {
+            WatchSnapshot {
+            follow_ups: vec![serde_json::from_value(json!({
+                "input_ref": Uuid::new_v4(), "message_ref": message, "seq": 1,
+                "received_at_ms": 1, "queued_at_ms": 2, "semantic_status": "processed",
+                "delivery": "sent", "text": "Watch", "event": {"kind": "market_observation"}
+            })).unwrap()],
+            execution_notifications: with_execution.then(|| serde_json::from_value(json!({
+                "message_ref":Uuid::new_v4(), "item_ref":Uuid::new_v4(), "created_at_ms":3,
+                "kind":"manual_review", "network":"TESTNET", "acceptance":"unknown", "text":"需要人工复核"
+            })).unwrap()).into_iter().collect(),
+            ..Default::default()
+        }
+        };
+        panel.apply_read(Ok(snapshot(false)), now);
+        let unread = panel.unread_count();
+        panel.apply_read(Ok(snapshot(true)), now);
+        assert_eq!(panel.scroll.item_count(), 2);
+        assert_eq!(panel.unread_count(), unread);
+        assert_eq!(panel.get_market_reply_row(message), Some(1));
+
+        panel.apply_read(Ok(snapshot(false)), now);
+        assert_eq!(panel.scroll.item_count(), 1);
+        assert_eq!(panel.get_market_reply_row(message), Some(0));
+        panel.apply_read(Ok(snapshot(true)), now);
+        panel.apply_read(Err(WatchReadError::Failed("offline".into())), now);
+        assert_eq!(panel.scroll.item_count(), 1);
+        assert_eq!(panel.unread_count(), unread);
+
+        panel.apply_read(Ok(snapshot(true)), now);
+        panel.revoke_access();
+        assert_eq!(panel.scroll.item_count(), 0);
+        panel.activate();
+        panel.apply_read(Ok(snapshot(true)), now);
+        panel.deactivate();
+        assert!(panel.last.is_none());
+        assert_eq!(panel.scroll.item_count(), 0);
     }
 
     #[test]

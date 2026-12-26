@@ -66,6 +66,21 @@ pub(crate) struct MarketSample {
     pub observed_at_ms: Option<i64>,
 }
 
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct ExecutionNotification {
+    pub message_ref: Uuid,
+    pub item_ref: Uuid,
+    pub created_at_ms: i64,
+    pub kind: String,
+    pub network: Option<String>,
+    pub acceptance: String,
+    pub order_status: Option<String>,
+    pub filled_quantity: Option<String>,
+    pub remaining_quantity: Option<String>,
+    pub protection: Option<String>,
+    pub text: String,
+}
+
 #[derive(Deserialize)]
 struct WatchPage {
     schema_version: u64,
@@ -75,7 +90,7 @@ struct WatchPage {
     follow_up: Vec<FollowUp>,
     next_cursor: Option<String>,
     #[serde(default)]
-    execution_notifications: Vec<serde::de::IgnoredAny>,
+    execution_notifications: Vec<serde_json::Value>,
     #[serde(default)]
     episodes: Vec<serde::de::IgnoredAny>,
     #[serde(default)]
@@ -85,9 +100,9 @@ struct WatchPage {
 }
 
 impl WatchPage {
-    fn is_past_follow_ups(&self) -> bool {
-        // These collections follow both watches and follow_up in Session history.
-        !self.execution_notifications.is_empty()
+    fn is_past_watch_collections(&self, include_execution: bool) -> bool {
+        // Execution notices immediately follow Watch rows in Session history.
+        (!include_execution && !self.execution_notifications.is_empty())
             || !self.episodes.is_empty()
             || !self.orders.is_empty()
             || !self.fills.is_empty()
@@ -98,6 +113,7 @@ impl WatchPage {
 pub(crate) struct WatchSnapshot {
     pub watches: Vec<Watch>,
     pub follow_ups: Vec<FollowUp>,
+    pub execution_notifications: Vec<ExecutionNotification>,
     pub paginated: bool,
 }
 
@@ -112,8 +128,9 @@ impl Client {
     pub(crate) fn get_watch_snapshot(
         &self,
         session: Uuid,
+        include_execution: bool,
     ) -> Result<WatchSnapshot, WatchReadError> {
-        read_watch_snapshot(session, |path| {
+        read_watch_snapshot(session, include_execution, |path| {
             let response = self.get(path).map_err(WatchReadError::Failed)?;
             let status = response.status();
             if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
@@ -129,6 +146,7 @@ impl Client {
 
 fn read_watch_snapshot(
     session: Uuid,
+    include_execution: bool,
     mut get_page: impl FnMut(&str) -> Result<WatchPage, WatchReadError>,
 ) -> Result<WatchSnapshot, WatchReadError> {
     let base = format!("/v1/sessions/{session}?limit=100");
@@ -136,6 +154,7 @@ fn read_watch_snapshot(
     let mut cursors = HashSet::new();
     let mut watches = HashMap::<Uuid, Watch>::new();
     let mut follow_ups = HashMap::new();
+    let mut execution_notifications = HashMap::new();
     let mut paginated = false;
     loop {
         let page = get_page(&path)?;
@@ -145,7 +164,7 @@ fn read_watch_snapshot(
         {
             return Err(WatchReadError::Failed("会话历史响应不匹配".into()));
         }
-        let past_follow_ups = page.is_past_follow_ups();
+        let past_watch = page.is_past_watch_collections(include_execution);
         for watch in page.watches {
             if watches
                 .get(&watch.watch_ref)
@@ -162,7 +181,15 @@ fn read_watch_snapshot(
                 follow_ups.insert(follow_up.message_ref, follow_up);
             }
         }
-        if past_follow_ups {
+        if include_execution {
+            // An unrecognized notice must not prevent existing Watch rows from loading.
+            for notice in page.execution_notifications {
+                if let Ok(notice) = serde_json::from_value::<ExecutionNotification>(notice) {
+                    execution_notifications.insert(notice.message_ref, notice);
+                }
+            }
+        }
+        if past_watch {
             paginated |= page.next_cursor.is_some();
             break;
         }
@@ -183,9 +210,14 @@ fn read_watch_snapshot(
     follow_ups.sort_unstable_by_key(|item| {
         std::cmp::Reverse((item.queued_at_ms, item.seq, item.message_ref))
     });
+    let mut execution_notifications: Vec<_> = execution_notifications.into_values().collect();
+    execution_notifications.sort_unstable_by_key(|notice| {
+        std::cmp::Reverse((notice.created_at_ms, notice.message_ref))
+    });
     Ok(WatchSnapshot {
         watches,
         follow_ups,
+        execution_notifications,
         paginated,
     })
 }
