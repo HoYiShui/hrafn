@@ -1,6 +1,155 @@
 use super::{Annotation, Axes, Chart, Grip, Instrument, Tool};
 use crate::annotation::{Position, Price};
 
+use crate::annotation::DrawingStyle;
+use gpui::{Bounds, Pixels, point, px, size};
+use jiff::Timestamp;
+
+pub(super) fn text_hit_box(
+    axes: Axes,
+    mark: Annotation,
+    style: &DrawingStyle,
+) -> Option<Bounds<Pixels>> {
+    let edge = axes.time.range.1;
+    let (bottom, top) = axes.price.range;
+    let x = axes.time.at(mark.start_ms() as f64);
+    let y = axes.price.at(mark.price_range().0.as_f64());
+    if !axes.contains((x, y)) || edge < 16. || bottom - top < 24. {
+        return None;
+    }
+    let width = (12. + 12. * style.text.chars().count().max(2) as f32)
+        .min(220.)
+        .min(edge - 4.);
+    let left = (x + 6.).clamp(2., edge - width - 2.);
+    let upper = if y - 24. >= top {
+        y - 24.
+    } else {
+        (y + 4.).min(bottom - 22.)
+    };
+    Some(Bounds::new(
+        point(px(left), px(upper)),
+        size(px(width), px(22.)),
+    ))
+}
+
+pub(super) fn coordinate_fields(mark: Annotation) -> Vec<(&'static str, String)> {
+    let utc = |ms: i64| {
+        Timestamp::from_millisecond(ms).map_or_else(|_| ms.to_string(), |t| t.to_string())
+    };
+    match mark {
+        Annotation::Horizontal { start_ms, price } => {
+            vec![("时间", utc(start_ms)), ("价格", price.to_string())]
+        }
+        Annotation::Trend {
+            start_ms,
+            end_ms,
+            start_price,
+            end_price,
+        }
+        | Annotation::Rectangle {
+            start_ms,
+            end_ms,
+            start_price,
+            end_price,
+        } => vec![
+            ("起始时间", utc(start_ms)),
+            ("起点价格", start_price.to_string()),
+            ("结束时间", utc(end_ms)),
+            ("终点价格", end_price.to_string()),
+        ],
+        Annotation::Position(p) => vec![
+            ("起始时间", utc(p.start_ms)),
+            ("结束时间", utc(p.end_ms)),
+            ("入场", p.entry.to_string()),
+            ("止盈", p.take_profit.to_string()),
+            ("止损", p.stop_loss.to_string()),
+        ],
+    }
+}
+
+pub(super) fn parse_coordinates(
+    mark: Annotation,
+    fields: &[&str],
+    instrument: Instrument,
+) -> Result<Annotation, &'static str> {
+    let time = |i: usize| {
+        let text = fields[i].trim();
+        text.parse::<i64>()
+            .ok()
+            .or_else(|| {
+                let t: Timestamp = text.parse().ok()?;
+                let ms = t.as_millisecond();
+                (Timestamp::from_millisecond(ms).ok() == Some(t)).then_some(ms)
+            })
+            .ok_or("输入带时区的时间（精确到毫秒）或 Unix 毫秒")
+    };
+    let price = |i: usize| {
+        fields[i]
+            .trim()
+            .parse::<Price>()
+            .ok()
+            .filter(|p| p.is_valid_for(instrument))
+            .ok_or("价格须为正数并符合标的报价精度")
+    };
+    let next = match mark {
+        Annotation::Horizontal { .. } => Annotation::Horizontal {
+            start_ms: time(0)?,
+            price: price(1)?,
+        },
+        Annotation::Trend { .. } => Annotation::Trend {
+            start_ms: time(0)?,
+            start_price: price(1)?,
+            end_ms: time(2)?,
+            end_price: price(3)?,
+        },
+        Annotation::Rectangle { .. } => Annotation::Rectangle {
+            start_ms: time(0)?,
+            start_price: price(1)?,
+            end_ms: time(2)?,
+            end_price: price(3)?,
+        },
+        Annotation::Position(p) => Annotation::Position(Position {
+            direction: p.direction,
+            start_ms: time(0)?,
+            end_ms: time(1)?,
+            entry: price(2)?,
+            take_profit: price(3)?,
+            stop_loss: price(4)?,
+        }),
+    };
+    next.is_valid_for(instrument)
+        .then_some(next)
+        .ok_or("检查起止时间及价位关系")
+}
+
+#[test]
+fn precise_coordinates_round_trip_without_float_or_bar_snapping() {
+    let mark = Annotation::Horizontal {
+        start_ms: 1_796_400_000_123,
+        price: "0.0001".parse().unwrap(),
+    };
+    let fields = coordinate_fields(mark);
+    let values: Vec<_> = fields.iter().map(|(_, value)| value.as_str()).collect();
+    assert_eq!(parse_coordinates(mark, &values, Instrument::Sol), Ok(mark));
+    assert!(parse_coordinates(mark, &values, Instrument::Btc).is_err());
+    assert!(
+        parse_coordinates(
+            mark,
+            &["2026-12-04T00:00:00.1234Z", "0.0001"],
+            Instrument::Sol
+        )
+        .is_err()
+    );
+    let from_epoch = parse_coordinates(
+        mark,
+        &["1796400000123", "9007199254740993"],
+        Instrument::Btc,
+    )
+    .unwrap();
+    assert_eq!(from_epoch.start_ms(), mark.start_ms());
+    assert_eq!(from_epoch.price_range().0.to_string(), "9007199254740993");
+}
+
 const GRIP_RADIUS: f32 = 7.;
 const SNAP_RADIUS: f32 = 8.;
 const DRAG_THRESHOLD: f32 = 3.;
@@ -123,7 +272,7 @@ impl Chart {
     ) -> Option<Annotation> {
         let start = self.anchor_at(axes, from)?;
         let mark = match tool {
-            Tool::Horizontal => Annotation::Horizontal {
+            Tool::Horizontal | Tool::Text => Annotation::Horizontal {
                 start_ms: start.ms,
                 price: start.price,
             },
@@ -206,8 +355,9 @@ impl Chart {
         let dt = (axes.time.value(to.0) - axes.time.value(from.0)).round() as i64;
         let dp = axes.price.value(to.1) - axes.price.value(from.1);
         let mut anchor = grip_anchor(edit.base, edit.grip);
-        let horizontal_body =
-            edit.grip == Grip::Body && matches!(edit.base, Annotation::Horizontal { .. });
+        let horizontal_body = edit.grip == Grip::Body
+            && matches!(edit.base, Annotation::Horizontal { .. })
+            && !self.drawings.is_text(edit.id);
         if horizontal_body || matches!(edit.grip, Grip::Entry | Grip::Profit | Grip::Stop) {
             anchor.ms = axes.time.value(to.0).round() as i64;
         }

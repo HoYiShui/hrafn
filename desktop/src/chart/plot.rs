@@ -1,4 +1,5 @@
 use super::*;
+use crate::annotation::{DrawingStyle, StrokePattern};
 use ely_charts::{Rect, nice_step, place};
 use ely_core::typography::tabular;
 #[path = "agent_layer.rs"]
@@ -213,6 +214,63 @@ fn quote(b: Candle, right: f32, instrument: Instrument) -> Div {
 }
 
 impl Chart {
+    pub(crate) fn agent_reason_bounds(&self, mark: Annotation) -> Option<Bounds<Pixels>> {
+        let axes = self.axes();
+        let right = axes.time.range.1;
+        let (bottom, top) = axes.price.range;
+        let width = (right - 16.).min(240.);
+        let height = (bottom - top - 42.).clamp(0., 214.);
+        if width < 100. || height < 72. {
+            return None;
+        }
+        let (start, end) = axes.time.domain;
+        let mut candles = Vec::new();
+        for at in [
+            mark.start_ms(),
+            mark.start_ms().midpoint(mark.end_ms()),
+            mark.end_ms(),
+        ] {
+            let at = (at as f64).clamp(start, end) as i64;
+            let index = self.bars.partition_point(|b| b.time.as_millisecond() < at);
+            if let Some(bar) = [index.checked_sub(1), Some(index)]
+                .into_iter()
+                .flatten()
+                .filter_map(|i| self.bars.get(i))
+                .chain(self.forming.iter())
+                .min_by_key(|bar| bar.time.as_millisecond().abs_diff(at))
+            {
+                let x = axes.time.at(bar.time.as_millisecond() as f64);
+                let radius = (axes.spacing() / 2.).max(6.) + 6.;
+                candles.push((
+                    x - radius,
+                    x + radius,
+                    axes.price.at(bar.high) - 8.,
+                    axes.price.at(bar.low) + 8.,
+                ));
+            }
+        }
+        let score = |(x, y): (f32, f32)| {
+            candles
+                .iter()
+                .map(|&(left, right, top, bottom)| {
+                    ((x + width).min(right) - x.max(left)).max(0.)
+                        * ((y + height).min(bottom) - y.max(top)).max(0.)
+                })
+                .sum::<f32>()
+        };
+        let high = top + 36.;
+        let low = bottom - height - 6.;
+        let left = 8.;
+        let far = right - width - 8.;
+        let (x, y) = [(far, high), (left, high), (far, low), (left, low)]
+            .into_iter()
+            .min_by(|a, b| score(*a).total_cmp(&score(*b)))?;
+        Some(Bounds::new(
+            self.bounds.origin + point(px(x), px(y)),
+            size(px(width), px(height)),
+        ))
+    }
+
     fn price_ticks(&self, a: Axes) -> impl Iterator<Item = f64> + use<> {
         let (low, high) = a.price.domain;
         let count = ((a.price.range.0 - a.price.range.1) / 36.).max(2.) as usize;
@@ -229,7 +287,7 @@ impl Chart {
         if !a.contains((x, y)) && !(in_pane && (0. ..=a.time.range.1).contains(&x)) {
             return None;
         }
-        if self.drag.is_some() {
+        if self.drag.is_some() || self.controls.has_properties() {
             return None;
         }
         let time = a.time.value(x);
@@ -404,11 +462,24 @@ impl Chart {
         let cursor_y = reading
             .filter(|r| a.contains((r.x, r.y)))
             .map(|r| bounded_y(r.y));
-        let show_tag = show_last && cursor_y.is_none_or(|y| (y - bounded_y(last_y)).abs() >= 22.);
+        let last_tag_y = cursor_y
+            .filter(|y| (*y - bounded_y(last_y)).abs() < 22.)
+            .map_or_else(
+                || bounded_y(last_y),
+                |y| {
+                    let candidates = [y - 22., y + 22.];
+                    candidates
+                        .into_iter()
+                        .filter(|p| (top + 10. ..=bottom - 10.).contains(p))
+                        .min_by(|a, b| (*a - last_y).abs().total_cmp(&(*b - last_y).abs()))
+                        .unwrap_or(y)
+                },
+            );
+        let show_tag = show_last && cursor_y != Some(last_tag_y);
         let studies = Studies::new(self);
         let reserved: Vec<f32> = cursor_y
             .into_iter()
-            .chain(show_tag.then_some(bounded_y(last_y)))
+            .chain(show_tag.then_some(last_tag_y))
             .collect();
         let ema_tags =
             if (left..=right).contains(&a.time.at(last_closed.time.as_millisecond() as f64)) {
@@ -425,7 +496,7 @@ impl Chart {
                 let y = a.price.at(value);
                 if (top + 10. ..=bottom - 10.).contains(&y)
                     && cursor_y.is_none_or(|v| (v - y).abs() >= 22.)
-                    && (!show_tag || (bounded_y(last_y) - y).abs() >= 22.)
+                    && (!show_tag || (last_tag_y - y).abs() >= 22.)
                     && ema_tags.iter().all(|(v, _, _)| (v - y).abs() >= 20.)
                     && ranges.iter().all(|&v: &f32| (v - y).abs() >= 20.)
                 {
@@ -458,7 +529,7 @@ impl Chart {
             if y >= top + 10.
                 && y <= bottom - 10.
                 && cursor_y.is_none_or(|c| (c - y).abs() >= 22.)
-                && (!show_tag || (bounded_y(last_y) - y).abs() >= 22.)
+                && (!show_tag || (last_tag_y - y).abs() >= 22.)
                 && ema_tags.iter().all(|(tag, _, _)| (tag - y).abs() >= 20.)
                 && ranges.iter().all(|tag| (tag - y).abs() >= 20.)
             {
@@ -525,7 +596,7 @@ impl Chart {
         content = content.child(self.candles(a, reading, show_last.then_some(last_y), ranges));
         if show_tag {
             root = root.child(
-                price_label(right, bounded_y(last_y), price(self.instrument, last.close))
+                price_label(right, last_tag_y, price(self.instrument, last.close))
                     .rounded(px(2.))
                     .bg(rgb(if self.settings.monochrome {
                         0x2b2d31
@@ -558,20 +629,17 @@ impl Chart {
             content = plot_mark(content, a, mark, true, false);
         } else {
             content = agent_layer::plot_geometry(content, a, &self.agent_marks, false);
-            for (i, &m) in self.drawings.marks.iter().enumerate() {
-                if Some(i) != self.drawings.selected {
-                    content = plot_mark(content, a, m, false, false);
-                }
-            }
-            // Same-price support lines must stay behind the selected position's labels.
             content = agent_layer::plot_geometry(content, a, &self.agent_marks, true);
-            if let Some(i) = self.drawings.selected {
-                content = plot_mark(
+            for i in 0..self.drawings.marks.len() {
+                let active = self.drawings.selected == Some(i);
+                content = plot_mark_with_style(
                     content,
                     a,
                     self.displayed_mark(i),
-                    true,
-                    !self.drawings.is_locked(i),
+                    active,
+                    active && !self.drawings.is_locked(i),
+                    None,
+                    self.drawings.style(i),
                 );
             }
             if let Some(m) = self.hover.and_then(|p| self.preview(p)) {
@@ -686,7 +754,15 @@ fn clipped_line(a: Axes, from: PlotPoint, to: PlotPoint) -> Option<(PlotPoint, P
     (enter < exit && from != to).then(|| (at(enter), at(exit)))
 }
 
-fn plot_line(layer: Div, a: Axes, from: PlotPoint, to: PlotPoint, color: Rgba) -> Div {
+fn plot_line(
+    layer: Div,
+    a: Axes,
+    from: PlotPoint,
+    to: PlotPoint,
+    color: Rgba,
+    width: f32,
+    pattern: StrokePattern,
+) -> Div {
     let Some((from, to)) = clipped_line(a, from, to) else {
         return layer;
     };
@@ -695,9 +771,25 @@ fn plot_line(layer: Div, a: Axes, from: PlotPoint, to: PlotPoint, color: Rgba) -
             |_, _, _| {},
             move |bounds, _, window, _| {
                 let point_at = |(x, y)| bounds.origin + point(px(x), px(y));
-                let mut path = PathBuilder::stroke(px(1.));
-                path.move_to(point_at(from));
-                path.line_to(point_at(to));
+                let mut path = PathBuilder::stroke(px(width));
+                let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+                let length = dx.hypot(dy);
+                if length == 0. {
+                    return;
+                }
+                let (dash, gap) = match pattern {
+                    StrokePattern::Solid => (length, 0.),
+                    StrokePattern::Dashed => (width * 4. + 3., width * 2. + 2.),
+                    StrokePattern::Dotted => (width, width * 2. + 2.),
+                };
+                let along =
+                    |d: f32| point_at((from.0 + dx * (d / length), from.1 + dy * (d / length)));
+                let mut start = 0.;
+                while start < length {
+                    path.move_to(along(start));
+                    path.line_to(along((start + dash).min(length)));
+                    start += dash + gap;
+                }
                 if let Ok(path) = path.build() {
                     window.paint_path(path, color);
                 }
@@ -729,24 +821,75 @@ fn plot_mark(layer: Div, a: Axes, mark: Annotation, active: bool, editable: bool
 }
 
 fn plot_mark_with_tone(
-    mut layer: Div,
+    layer: Div,
     a: Axes,
     mark: Annotation,
     active: bool,
     editable: bool,
     tone: Option<u32>,
 ) -> Div {
+    plot_mark_with_style(layer, a, mark, active, editable, tone, None)
+}
+
+fn plot_mark_with_style(
+    mut layer: Div,
+    a: Axes,
+    mark: Annotation,
+    active: bool,
+    editable: bool,
+    tone: Option<u32>,
+    style: Option<&DrawingStyle>,
+) -> Div {
+    let default = DrawingStyle::default();
+    let style = style.unwrap_or(&default);
+    let color = style.color.or(tone).unwrap_or(DRAWING_INK);
+    let width = f32::from(style.width.clamp(1, 4));
+    let opacity = |alpha: u32| alpha * u32::from(style.opacity.min(100)) / 100;
+    let ink = rgba(color << 8 | opacity(if active { 255 } else { 190 }));
+    let stroke = |layer, from, to| plot_line(layer, a, from, to, ink, width, style.pattern);
+    if !style.text.is_empty() || style.text_only {
+        if let Some(bounds) = drawing::text_hit_box(a, mark, style) {
+            layer = layer.child(
+                rect(
+                    bounds.left().into(),
+                    bounds.top().into(),
+                    bounds.size.width.into(),
+                    bounds.size.height.into(),
+                )
+                .px(px(5.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(if active {
+                    ink
+                } else {
+                    rgba(color << 8 | opacity(55))
+                })
+                .bg(rgba(PAPER << 8 | opacity(240)))
+                .text_color(ink)
+                .text_size(px(12.))
+                .line_height(px(20.))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .child(if style.text.is_empty() {
+                    "文字".into()
+                } else {
+                    style.text.clone()
+                }),
+            );
+        }
+        if style.text_only {
+            return layer;
+        }
+    }
     let (left, right) = (
         a.time.at(mark.start_ms() as f64),
         a.time.at(mark.end_ms() as f64),
     );
-    let color = tone.unwrap_or(DRAWING_INK);
-    let ink = rgba(color << 8 | if active { 255 } else { 190 });
     match mark {
         Annotation::Horizontal { price: level, .. } => {
             let y = a.price.at(level.as_f64());
             if (a.price.range.1..=a.price.range.0).contains(&y) {
-                layer = layer.child(rect(0., y - 0.5, a.time.range.1, 1.).bg(ink));
+                layer = stroke(layer, (0., y), (a.time.range.1, y));
                 if active {
                     let offset = if tone.is_some() { 23. } else { 11. };
                     let center = if y - offset - LABEL_HEIGHT / 2. < a.price.range.1 {
@@ -774,7 +917,7 @@ fn plot_mark_with_tone(
         } => {
             let from = (left, a.price.at(start_price.as_f64()));
             let to = (right, a.price.at(end_price.as_f64()));
-            layer = plot_line(layer, a, from, to, ink);
+            layer = stroke(layer, from, to);
         }
         Annotation::Rectangle {
             start_price,
@@ -790,7 +933,7 @@ fn plot_mark_with_tone(
                 a,
                 (left, y0),
                 (right, y1),
-                rgba(color << 8 | if active { 30 } else { 18 }),
+                rgba(color << 8 | opacity(if active { 30 } else { 18 })),
             );
             for (from, to) in [
                 ((left, y0), (right, y0)),
@@ -798,10 +941,10 @@ fn plot_mark_with_tone(
                 ((left, y0), (left, y1)),
                 ((right, y0), (right, y1)),
             ] {
-                layer = plot_line(layer, a, from, to, ink);
+                layer = stroke(layer, from, to);
             }
         }
-        Annotation::Position(position) => layer = plot_position(layer, a, position, active),
+        Annotation::Position(position) => layer = plot_position(layer, a, position, active, style),
     }
     if editable {
         for &grip in drawing::grips(mark) {
@@ -812,7 +955,7 @@ fn plot_mark_with_tone(
                         .rounded_full()
                         .bg(rgb(PAPER))
                         .border_1()
-                        .border_color(rgb(DRAWING_INK)),
+                        .border_color(rgb(color)),
                 );
             }
         }
@@ -820,7 +963,13 @@ fn plot_mark_with_tone(
     layer
 }
 
-fn plot_position(mut layer: Div, a: Axes, m: crate::annotation::Position, active: bool) -> Div {
+fn plot_position(
+    mut layer: Div,
+    a: Axes,
+    m: crate::annotation::Position,
+    active: bool,
+    style: &DrawingStyle,
+) -> Div {
     let left = a.time.at(m.start_ms as f64);
     let right = a.time.at(m.end_ms as f64);
     let edge = a.time.range.1;
@@ -835,9 +984,10 @@ fn plot_position(mut layer: Div, a: Axes, m: crate::annotation::Position, active
     ];
     levels.sort_by(|a, b| b.1.cmp(&a.1));
     let (bottom, top) = a.price.range;
-    let visible_left = left.max(0.);
-    let width = right.min(edge) - visible_left;
+    let opacity = |alpha: u32| alpha * u32::from(style.opacity.min(100)) / 100;
+    let width = f32::from(style.width.clamp(1, 4));
     for (_, p, ink, _, _) in levels {
+        let ink = style.color.unwrap_or(ink);
         let y = a.price.at(p.as_f64());
         if p != m.entry {
             layer = plot_area(
@@ -845,13 +995,18 @@ fn plot_position(mut layer: Div, a: Axes, m: crate::annotation::Position, active
                 a,
                 (left, y),
                 (right, entry),
-                rgba(ink << 8 | if active { 48 } else { 34 }),
+                rgba(ink << 8 | opacity(if active { 48 } else { 34 })),
             );
         }
         if (top..=bottom).contains(&y) {
-            layer = layer.child(
-                rect(visible_left, y - 0.5, width, 1.)
-                    .bg(rgba(ink << 8 | if active { 255 } else { 175 })),
+            layer = plot_line(
+                layer,
+                a,
+                (left, y),
+                (right, y),
+                rgba(ink << 8 | opacity(if active { 255 } else { 175 })),
+                width,
+                style.pattern,
             );
         }
     }
@@ -893,8 +1048,24 @@ fn plot_measurement(mut layer: Div, a: Axes, m: drawing::Measurement, interval: 
         DOWN_INK
     };
     layer = plot_area(layer, a, start, end, rgba(color << 8 | 28));
-    layer = plot_line(layer, a, start, (end.0, start.1), rgba(color << 8 | 220));
-    layer = plot_line(layer, a, (end.0, start.1), end, rgba(color << 8 | 220));
+    layer = plot_line(
+        layer,
+        a,
+        start,
+        (end.0, start.1),
+        rgba(color << 8 | 220),
+        1.,
+        StrokePattern::Solid,
+    );
+    layer = plot_line(
+        layer,
+        a,
+        (end.0, start.1),
+        end,
+        rgba(color << 8 | 220),
+        1.,
+        StrokePattern::Solid,
+    );
     if a.contains(end) {
         let change = m.end.price.difference(m.start.price);
         let percent = 100. * change.as_f64() / m.start.price.as_f64();

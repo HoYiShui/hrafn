@@ -1,0 +1,125 @@
+// Run in desktop/ after building cargo build --locked --features replay-gpu --example window.
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
+import {once} from 'node:events';
+import {mkdtemp, readFile} from 'node:fs/promises';
+import {createServer} from 'node:http';
+import {resolve} from 'node:path';
+
+const output = await mkdtemp(resolve('target/drawing-controls-'));
+const session = randomUUID();
+const hour = 3_600_000;
+const cutoff = 499_000 * hour;
+const token = randomUUID();
+const received = [];
+let unexpectedWrites = 0;
+const server = createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://127.0.0.1');
+  const send = (status, data) => {
+    res.writeHead(status, {'Content-Type': 'application/json'});
+    res.end(JSON.stringify(data));
+  };
+  if (req.headers.authorization !== `Bearer ${token}`) return send(403, {});
+  if (req.method === 'POST' && url.pathname === '/v1/messages') {
+    assert.equal(url.searchParams.get('scope'), `session:${session}`);
+    let bytes = '';
+    for await (const chunk of req) bytes += chunk;
+    const message = JSON.parse(bytes);
+    const event_ref = randomUUID();
+    received.push({message, event_ref, seq: received.length + 1, request_id: req.headers['idempotency-key']});
+    return send(201, {schema_version: 1, kind: 'accepted', event_ref, seq: received.length, scope_ref: `session:${session}`});
+  }
+  if (req.method !== 'GET') {
+    ++unexpectedWrites;
+    return send(405, {});
+  }
+  if (url.pathname === `/v1/sessions/${session}/messages`) {
+    return send(200, {schema_version: 1, session_ref: session, name: '绘图编辑回放', next_before: null,
+      messages: received.map(({message, ...row}) => ({...message, ...row, session_ref: session,
+        received_at_ms: cutoff + row.seq * 1000, result: {state: 'reply', text: '已收到标注'}}))});
+  }
+  if (url.pathname !== '/v1/market/candles') return send(503, {});
+  const interval = url.searchParams.get('interval');
+  const count = Number(url.searchParams.get('limit'));
+  const as_of_ms = Number(url.searchParams.get('as_of_ms') ?? cutoff);
+  const close = Math.floor(as_of_ms / hour) * hour;
+  const candles = Array.from({length: count}, (_, i) => {
+    const open_time_ms = close - (count - i) * hour;
+    const turn = Math.floor(open_time_ms / hour) % 18;
+    const price = 51_000 + Math.min(turn, 18 - turn) * 44;
+    return {open_time_ms, close_time_ms: open_time_ms + hour, open: String(price - 35),
+      high: String(price + 160), low: String(price - 150), close: String(price), volume: '12'};
+  });
+  send(200, {kind: 'candles', venue: 'hyperliquid', network: 'MAINNET', instrument: 'BTC',
+    instrument_type: 'perpetual', basis: 'perpetual_trade_ohlcv', interval, as_of_ms,
+    observed_at_ms: cutoff + 1000, requested_count: count, status: close === as_of_ms ? 'current' : 'stale',
+    source_time_ms: close, forming_excluded: false, missing_count: 0, candles});
+});
+server.listen(0, '127.0.0.1');
+await once(server, 'listening');
+const port = server.address().port;
+const saved = async () => JSON.parse(await readFile(resolve(output, `127.0.0.1-${port}`, `${session}.json`), 'utf8'));
+
+async function replay(name, ...commands) {
+  const child = spawn('target/debug/examples/window', ['--watch', '--gpu', resolve(output, name), 'wait,1200', ...commands], {
+    stdio: ['ignore', 'pipe', 'inherit'], timeout: 40_000,
+    env: {...process.env, API_AUTH_TOKEN: token, API_PORT: String(port), HRAFN_DESKTOP_SESSIONS: session,
+      HRAFN_DESKTOP_BACKGROUND: '1', HRAFN_DESKTOP_STATE_DIR: output},
+  });
+  let stdout = '';
+  child.stdout.on('data', chunk => { stdout += chunk; });
+  const [code, signal] = await once(child, 'exit');
+  console.log(name, stdout.trim());
+  assert.equal(code, 0, signal);
+  return stdout.split('\n').filter(line => line.startsWith('CHART ')).map(line => JSON.parse(line.slice(6)).chart);
+}
+
+console.log(output);
+try {
+  const [created, edited, styled, withText, layered] = await replay('wide',
+    'click,1056,32', 'click,36,159', 'click,700,380',
+    'assert,counts,0,1,1,0,0', 'inspect-chart', 'shot,01-selected',
+    'double,700,380', 'shot,02-coordinates',
+    'stroke,cmd-a', `commit,${cutoff - 12 * hour + 123}`, 'stroke,tab',
+    'stroke,cmd-a', 'commit,51231', 'stroke,enter', 'inspect-chart',
+    'click,823,169', 'shot,03-color', 'click,980,206',
+    'click,869,169', 'click,945,206', 'click,910,169', 'click,891,206',
+    'click,953,169', 'click,894,206', 'stroke,escape',
+    'click,1033,169', 'commit,支撑', 'stroke,cmd-z', 'stroke,cmd-shift-z', 'stroke,enter',
+    'inspect-chart', 'shot,04-styled', 'move,700,485', 'shot,04-crosshair',
+    'stroke,t', 'click,670,525', 'commit,盘中备忘', 'stroke,enter', 'inspect-chart',
+    'right,700,518', 'shot,05-context-menu', 'stroke,escape',
+    'stroke,l', 'click,1057,236', 'inspect-chart', 'shot,06-layers');
+  const annotations = [{kind: 'horizontal_line', start_ms: cutoff - 12 * hour + 123, price: '51231'}];
+  assert.deepEqual(edited.annotations, annotations);
+  assert.equal(edited.presentations[0][0], created.presentations[0][0]);
+  assert.deepEqual(styled.presentations[0][1], {
+    color: 0x087964, width: 3, pattern: 'dashed', opacity: 50, text: '支撑', text_only: false,
+  });
+  assert.equal(withText.presentations[1][1].text, '盘中备忘');
+  assert.equal(withText.presentations[1][1].text_only, true);
+  assert.deepEqual(layered.presentations, withText.presentations.toReversed());
+  assert.deepEqual(layered.annotations.slice(1), annotations);
+  assert.equal(layered.attachments, 1);
+  assert.equal(received.length, 0);
+
+  const [reopened, undone, redone] = await replay('narrow', 'resize,912,624', 'inspect-chart',
+    'click,570,360', 'stroke,cmd-z', 'inspect-chart', 'stroke,cmd-shift-z', 'inspect-chart',
+    'stroke,l', 'shot,01-layers');
+  assert.deepEqual(reopened.presentations, layered.presentations);
+  assert.deepEqual(undone.presentations, withText.presentations);
+  assert.deepEqual(redone.presentations, layered.presentations);
+  assert.deepEqual((await saved()).draft.discussion.annotations, annotations);
+  assert.equal(received.length, 0);
+
+  await replay('send', 'click,1105,741', 'commit,讨论这条支撑线', 'key,enter', 'wait,650', 'shot,01-sent');
+  assert.equal(received.length, 1);
+  assert.equal(received[0].message.text, '讨论这条支撑线');
+  assert.deepEqual(received[0].message.discussion.annotations, annotations);
+  assert.equal(unexpectedWrites, 0);
+  console.log('PASS native drawing coordinates, styles, input focus, layers, reopen undo/redo and message price');
+} finally {
+  server.close();
+  server.closeAllConnections();
+}

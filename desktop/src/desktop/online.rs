@@ -130,6 +130,7 @@ impl Session {
         let restore = !std::mem::replace(&mut cached.restored, true);
         self.chart = Some(entity.clone());
         entity.update(cx, |chart, cx| {
+            chart.can_edit_drawings = true;
             if restore {
                 self.restore_live_chart(chart);
             }
@@ -451,7 +452,8 @@ impl Desktop {
                         },
                         older_before_ms,
                     )) => {
-                        let chart = Chart::new_market_chart(key, bars, as_of_ms);
+                        let mut chart = Chart::new_market_chart(key, bars, as_of_ms);
+                        chart.can_edit_drawings = false;
                         let stream = MarketStream::new(older_before_ms, chart.last_closed_ms());
                         let entity = Self::create_chart(chart, Some(index), cx);
                         s.market.charts.insert(

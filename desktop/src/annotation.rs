@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+mod presentation;
 mod price;
+pub(crate) use presentation::{DrawingPresentation, DrawingStyle, StrokePattern};
 pub use price::{Instrument, Price};
 
 pub const HOUR: i64 = 3_600_000;
@@ -184,6 +186,7 @@ pub enum Tool {
     Horizontal,
     Trend,
     Rectangle,
+    Text,
     Position(Direction),
     Measure,
 }
@@ -199,8 +202,10 @@ pub(crate) enum Grip {
     Corner { time: bool, price: bool },
 }
 
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 struct DrawingState {
+    presentation: DrawingPresentation,
     marks: Vec<Annotation>,
     selected: Option<usize>,
     attached: Vec<usize>,
@@ -208,15 +213,22 @@ struct DrawingState {
     locked: Vec<usize>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct DrawingHistory {
+    undo: Vec<DrawingState>,
+    redo: Vec<DrawingState>,
+}
+
 #[derive(Default)]
 pub struct Drawings {
+    pub(crate) presentation: DrawingPresentation,
+    pub(crate) history: DrawingHistory,
     pub marks: Vec<Annotation>,
     pub selected: Option<usize>,
     pub attached: Vec<usize>,
     pub draft_as_of_ms: Option<i64>,
     locked: Vec<usize>,
-    undo: Vec<DrawingState>,
-    redo: Vec<DrawingState>,
 }
 
 impl Drawings {
@@ -234,19 +246,31 @@ impl Drawings {
             draft_as_of_ms,
             ..Self::default()
         };
+        self.presentation.restore_ids(self.marks.len());
+    }
+
+    pub(crate) fn restore_presentation(
+        &mut self,
+        mut presentation: DrawingPresentation,
+        mut history: DrawingHistory,
+    ) {
+        presentation.restore_ids(self.marks.len());
+        for state in history.undo.iter_mut().chain(&mut history.redo) {
+            state.presentation.restore_ids(state.marks.len());
+            state.attached.retain(|&i| i < state.marks.len());
+            state.locked.retain(|&i| i < state.marks.len());
+            state.selected = state.selected.filter(|&i| i < state.marks.len());
+        }
+        self.presentation = presentation;
+        self.history = history;
     }
 
     pub fn add(&mut self, mark: Annotation) {
-        self.record_change();
-        let id = self.marks.len();
-        self.marks.push(mark);
-        self.selected = Some(id);
-        self.attached.push(id);
-        self.draft_as_of_ms = None;
+        self.add_with_style(mark, DrawingStyle::default());
     }
 
     pub fn attach(&mut self, id: usize) {
-        if id < self.marks.len() && !self.attached.contains(&id) {
+        if id < self.marks.len() && !self.presentation.is_text(id) && !self.attached.contains(&id) {
             self.record_change();
             self.attached.push(id);
             self.draft_as_of_ms = None;
@@ -272,6 +296,7 @@ impl Drawings {
             self.draft_as_of_ms = None;
         }
         self.marks.remove(id);
+        self.presentation.remove(id);
         for ids in [&mut self.attached, &mut self.locked] {
             ids.retain(|&i| i != id);
             for other in ids {
@@ -318,17 +343,25 @@ impl Drawings {
     }
 
     pub(crate) fn can_undo(&self) -> bool {
-        self.undo.iter().rev().any(|state| self.differs_from(state))
+        self.history
+            .undo
+            .iter()
+            .rev()
+            .any(|state| self.differs_from(state))
     }
 
     pub(crate) fn can_redo(&self) -> bool {
-        self.redo.iter().rev().any(|state| self.differs_from(state))
+        self.history
+            .redo
+            .iter()
+            .rev()
+            .any(|state| self.differs_from(state))
     }
 
     pub(crate) fn undo(&mut self) {
-        while let Some(state) = self.undo.pop() {
+        while let Some(state) = self.history.undo.pop() {
             if self.differs_from(&state) {
-                self.redo.push(self.state());
+                self.history.redo.push(self.state());
                 self.restore(state);
                 break;
             }
@@ -336,9 +369,9 @@ impl Drawings {
     }
 
     pub(crate) fn redo(&mut self) {
-        while let Some(state) = self.redo.pop() {
+        while let Some(state) = self.history.redo.pop() {
             if self.differs_from(&state) {
-                self.undo.push(self.state());
+                self.history.undo.push(self.state());
                 self.restore(state);
                 break;
             }
@@ -346,7 +379,8 @@ impl Drawings {
     }
 
     fn differs_from(&self, state: &DrawingState) -> bool {
-        state.marks != self.marks
+        state.presentation != self.presentation
+            || state.marks != self.marks
             || state.locked != self.locked
             || state.attached != self.attached
             || state.draft_as_of_ms != self.draft_as_of_ms
@@ -354,7 +388,7 @@ impl Drawings {
 
     pub(crate) fn clear_attachments(&mut self) {
         self.attached.clear();
-        for state in self.undo.iter_mut().chain(&mut self.redo) {
+        for state in self.history.undo.iter_mut().chain(&mut self.history.redo) {
             state.attached.clear();
             state.draft_as_of_ms = None;
         }
@@ -362,12 +396,13 @@ impl Drawings {
     }
 
     fn record_change(&mut self) {
-        self.undo.push(self.state());
-        self.redo.clear();
+        self.history.undo.push(self.state());
+        self.history.redo.clear();
     }
 
     fn state(&self) -> DrawingState {
         DrawingState {
+            presentation: self.presentation.clone(),
             marks: self.marks.clone(),
             selected: self.selected,
             attached: self.attached.clone(),
@@ -377,6 +412,7 @@ impl Drawings {
     }
 
     fn restore(&mut self, state: DrawingState) {
+        self.presentation = state.presentation;
         self.marks = state.marks;
         self.selected = state.selected;
         self.attached = state.attached;

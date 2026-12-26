@@ -1,0 +1,766 @@
+use super::*;
+use crate::annotation::StrokePattern;
+use ely_core::forms::{InputEvent, TextInput};
+use ely_core::primitives::FocusScope;
+use gpui::prelude::FluentBuilder;
+use uuid::Uuid;
+
+const INK: u32 = 0x262c3a;
+const ACCENT: u32 = 0x4659c7;
+const BORDER: u32 = 0xdce1eb;
+const PAPER: u32 = 0xffffff;
+const SURFACE: u32 = 0xf3f5fa;
+const COLORS: [(&str, u32); 7] = [
+    ("蓝", 0x3869c8),
+    ("紫", 0x7954b6),
+    ("青", 0x087964),
+    ("红", 0xbd414b),
+    ("橙", 0xb66313),
+    ("灰", 0x596375),
+    ("黑", 0x202432),
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Panel {
+    Color,
+    Width,
+    Pattern,
+    Opacity,
+    Menu(Option<(f32, f32)>),
+    Layers,
+}
+
+#[derive(Clone, Copy)]
+enum Command {
+    Show(Panel),
+    Coordinates,
+    Text,
+    Color(Option<u32>),
+    Width(u8),
+    Pattern(StrokePattern),
+    Opacity(u8),
+    Select(Uuid),
+    Layer(i8),
+    Attachment,
+    Lock,
+    Duplicate,
+    Delete,
+    Apply,
+    Close,
+}
+
+struct Properties {
+    id: Uuid,
+    focus: FocusHandle,
+    fields: Vec<(&'static str, Entity<TextInput>)>,
+    is_text: bool,
+    error: Option<&'static str>,
+}
+
+#[derive(Default)]
+pub(super) struct DrawingControls {
+    pub(super) focus: Option<FocusHandle>,
+    panel: Option<Panel>,
+    properties: Option<Properties>,
+}
+
+impl DrawingControls {
+    pub(super) fn close(&mut self) {
+        self.panel = None;
+        self.properties = None;
+    }
+
+    pub(super) fn has_properties(&self) -> bool {
+        self.properties.is_some()
+    }
+}
+
+fn surface() -> Div {
+    div()
+        .bg(rgb(PAPER))
+        .text_color(rgb(INK))
+        .text_size(px(12.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .shadow_sm()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_move(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+}
+
+fn drawing_name(mark: Annotation, text_only: bool) -> &'static str {
+    if text_only {
+        return "文字";
+    }
+    match mark {
+        Annotation::Horizontal { .. } => "水平线",
+        Annotation::Trend { .. } => "趋势线",
+        Annotation::Rectangle { .. } => "矩形",
+        Annotation::Position(p) => p.direction.label(),
+    }
+}
+
+fn control(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    active: bool,
+    enabled: bool,
+    command: Command,
+    cx: &Context<Chart>,
+) -> Stateful<Div> {
+    let title = title.into();
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(title.clone())
+        .h(px(27.))
+        .px(px(6.))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .rounded(px(4.))
+        .whitespace_nowrap()
+        .text_color(rgb(if active { ACCENT } else { INK }))
+        .when(active, |b| b.bg(rgb(SURFACE)))
+        .when(!enabled, |b| b.opacity(0.42))
+        .when(enabled, |b| {
+            b.cursor_pointer()
+                .hover(|s| s.bg(rgb(SURFACE)))
+                .on_click(cx.listener(move |chart, _, window, cx| {
+                    cx.stop_propagation();
+                    chart.apply_drawing_command(command, window, cx);
+                }))
+        })
+        .child(title)
+}
+
+impl Chart {
+    pub(crate) fn toggle_drawing_layers(&mut self) {
+        let open = self.controls.panel != Some(Panel::Layers);
+        self.cancel();
+        self.controls.panel = open.then_some(Panel::Layers);
+    }
+
+    pub(super) fn focus_drawing_controls(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(focus) = &self.controls.focus {
+            window.focus(focus, cx);
+        }
+    }
+
+    pub(super) fn open_drawing_menu(&mut self, pos: (f32, f32)) {
+        let axes = self.axes();
+        if !self.can_edit_drawings || self.history.is_some() || !axes.contains(pos) {
+            return;
+        }
+        let hit = self.hit_drawing(axes, pos);
+        self.cancel();
+        self.drawings.selected = hit.map(|(index, _)| index);
+        self.controls.panel = Some(Panel::Menu(Some(pos)));
+    }
+
+    pub(super) fn open_drawing_properties(
+        &mut self,
+        is_text: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.drawings.selected else {
+            return;
+        };
+        let Some(id) = self.drawings.drawing_id(index) else {
+            return;
+        };
+        if !self.can_edit_drawings || self.history.is_some() || self.drawings.is_locked(index) {
+            return;
+        }
+        let values = if is_text {
+            vec![(
+                "图上文字",
+                self.drawings
+                    .style(index)
+                    .map_or_else(String::new, |s| s.text.clone()),
+            )]
+        } else {
+            drawing::coordinate_fields(self.drawings.marks[index])
+        };
+        let fields: Vec<_> = values
+            .into_iter()
+            .map(|(label, value)| {
+                let input = cx.new(|cx| {
+                    let mut input = TextInput::new(window, cx).placeholder(label);
+                    input.set_text(value, cx);
+                    input
+                });
+                cx.subscribe_in(
+                    &input,
+                    window,
+                    |chart, _, event: &InputEvent, window, cx| {
+                        if *event == InputEvent::Submit {
+                            chart.apply_drawing_command(Command::Apply, window, cx);
+                        }
+                    },
+                )
+                .detach();
+                (label, input)
+            })
+            .collect();
+        let first = fields[0].1.read(cx).focus().clone();
+        window.defer(cx, move |window, cx| window.focus(&first, cx));
+        self.controls.panel = None;
+        self.controls.properties = Some(Properties {
+            id,
+            focus: cx.focus_handle(),
+            fields,
+            is_text,
+            error: None,
+        });
+        self.hover = None;
+    }
+
+    fn apply_drawing_properties(&mut self, cx: &App) -> bool {
+        let Some(properties) = &mut self.controls.properties else {
+            return false;
+        };
+        let Some(index) = self.drawings.drawing_index(properties.id) else {
+            return true;
+        };
+        if self.drawings.is_locked(index) {
+            return true;
+        }
+        if properties
+            .fields
+            .iter()
+            .any(|(_, input)| input.read(cx).edits().1)
+        {
+            return false;
+        }
+        let values: Vec<_> = properties
+            .fields
+            .iter()
+            .map(|(_, input)| input.read(cx).committed())
+            .collect();
+        if properties.is_text {
+            let mut style = self.drawings.style(index).cloned().unwrap_or_default();
+            style.text = values[0].trim().to_owned();
+            self.drawings.update_style(index, style);
+        } else {
+            match drawing::parse_coordinates(self.drawings.marks[index], &values, self.instrument) {
+                Ok(mark) => self.drawings.replace(index, mark),
+                Err(error) => {
+                    properties.error = Some(error);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn apply_drawing_command(
+        &mut self,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_edit_drawings || self.history.is_some() {
+            return;
+        }
+        if matches!(command, Command::Apply) && !self.apply_drawing_properties(cx) {
+            cx.notify();
+            return;
+        }
+        self.focus_drawing_controls(window, cx);
+        self.hover = None;
+        match command {
+            Command::Show(panel) => {
+                self.controls.properties = None;
+                self.controls.panel = (self.controls.panel != Some(panel)).then_some(panel);
+            }
+            Command::Coordinates => self.open_drawing_properties(false, window, cx),
+            Command::Text => self.open_drawing_properties(true, window, cx),
+            Command::Close | Command::Apply => self.controls.close(),
+            Command::Duplicate => self.duplicate_selected(),
+            Command::Delete => self.remove_selected(),
+            Command::Lock => self.toggle_lock(),
+            Command::Select(id) => self.drawings.selected = self.drawings.drawing_index(id),
+            _ => {
+                if let Some(i) = self.drawings.selected {
+                    let mut style = self.drawings.style(i).cloned().unwrap_or_default();
+                    match command {
+                        Command::Color(color) => style.color = color,
+                        Command::Width(width) => style.width = width,
+                        Command::Pattern(pattern) => style.pattern = pattern,
+                        Command::Opacity(opacity) => style.opacity = opacity,
+                        Command::Attachment => {
+                            if self.drawings.attached.contains(&i) {
+                                self.drawings.detach(i);
+                            } else {
+                                self.drawings.attach(i);
+                            }
+                        }
+                        Command::Layer(step) => {
+                            let to = i
+                                .saturating_add_signed(step as isize)
+                                .min(self.drawings.marks.len() - 1);
+                            self.drawings.move_to_layer(i, to);
+                            cx.notify();
+                            return;
+                        }
+                        _ => unreachable!(),
+                    }
+                    self.drawings.update_style(i, style);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn drawing_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(focus) = &self.controls.focus else {
+            return;
+        };
+        let stroke = &event.keystroke;
+        if let Some(properties) = &self.controls.properties
+            && properties.focus.contains_focused(window, cx)
+        {
+            if stroke.key != "escape"
+                || stroke.modifiers.modified()
+                || properties
+                    .fields
+                    .iter()
+                    .any(|(_, field)| field.read(cx).edits().1)
+            {
+                return;
+            }
+            self.apply_drawing_command(Command::Close, window, cx);
+        } else {
+            if !focus.is_focused(window) || !self.can_edit_drawings || self.history.is_some() {
+                return;
+            }
+            let m = stroke.modifiers;
+            let primary = m.secondary(cx) && !m.alt;
+            match (stroke.key.as_str(), primary, m.shift) {
+                ("z", true, false) => self.undo(),
+                ("z", true, true) | ("y", true, false) => self.redo(),
+                ("d", true, false) if self.drawings.selected.is_some() => self.duplicate_selected(),
+                ("escape", false, false) => {
+                    if self.controls.panel.is_some() {
+                        self.controls.close();
+                    } else {
+                        self.cancel();
+                        self.drawings.selected = None;
+                    }
+                }
+                ("backspace" | "delete", false, false) if !m.modified() => self.remove_selected(),
+                ("enter", false, false) if !m.modified() && self.drawings.selected.is_some() => {
+                    self.open_drawing_properties(false, window, cx);
+                }
+                ("l", false, false) if !m.modified() => {
+                    self.apply_drawing_command(Command::Show(Panel::Layers), window, cx)
+                }
+                ("t", false, false) if !m.modified() => self.select_tool(Some(Tool::Text)),
+                _ => return,
+            }
+        }
+        cx.stop_propagation();
+        window.prevent_default();
+        cx.notify();
+    }
+
+    pub(super) fn drawing_overlays(&self, cx: &Context<Self>) -> Div {
+        let mut overlays = div().absolute().inset_0();
+        let axes = self.axes();
+        let right = axes.time.range.1;
+        let bottom = f32::from(self.bounds.size.height);
+        if !self.can_edit_drawings || self.history.is_some() || self.tool.is_some() || right < 128.
+        {
+            return overlays;
+        }
+        let selected = self.drawings.selected;
+        let locked = self.is_selected_locked();
+        let text_only = selected.is_some_and(|i| self.drawings.is_text(i));
+        let style = selected
+            .and_then(|i| self.drawings.style(i))
+            .cloned()
+            .unwrap_or_default();
+        let top = if self.indicators.sma || self.indicators.boll {
+            72.
+        } else {
+            50.
+        };
+        let available = right - 12.;
+        let toolbar_right = f32::from(self.bounds.size.width) - right + 6.;
+        if selected.is_some() && self.drag.is_none() && self.controls.properties.is_none() {
+            let mut bar = surface()
+                .absolute()
+                .top(px(top))
+                .right(px(toolbar_right))
+                .max_w(px(available))
+                .p(px(3.))
+                .flex()
+                .flex_wrap()
+                .gap(px(2.));
+            for (name, panel, enabled) in [
+                ("颜色", Panel::Color, true),
+                ("线宽", Panel::Width, !text_only),
+                ("线型", Panel::Pattern, !text_only),
+                ("透明度", Panel::Opacity, true),
+            ] {
+                if enabled {
+                    let mut item = control(
+                        name,
+                        name,
+                        self.controls.panel == Some(panel),
+                        !locked,
+                        Command::Show(panel),
+                        cx,
+                    );
+                    if panel == Panel::Color {
+                        item = item.child(
+                            div()
+                                .size(px(9.))
+                                .rounded_full()
+                                .bg(rgb(style.color.unwrap_or(0x3869c8))),
+                        );
+                    }
+                    bar = bar.child(item);
+                }
+            }
+            overlays = overlays.child(
+                bar.child(control(
+                    "coordinates",
+                    "坐标",
+                    false,
+                    !locked,
+                    Command::Coordinates,
+                    cx,
+                ))
+                .child(control("text", "文字", false, !locked, Command::Text, cx))
+                .child(control(
+                    "drawing-menu",
+                    "⋯",
+                    locked,
+                    true,
+                    Command::Show(Panel::Menu(None)),
+                    cx,
+                )),
+            );
+        }
+        if let Some(properties) = &self.controls.properties {
+            return overlays.child(self.properties_panel(properties, right, bottom, cx));
+        }
+        let Some(panel) = self.controls.panel else {
+            return overlays;
+        };
+        let contextual = if let Panel::Menu(pos) = panel {
+            pos
+        } else {
+            None
+        };
+        let width = (if panel == Panel::Layers {
+            278_f32
+        } else {
+            248.
+        })
+        .min(available);
+        let y = contextual.map_or(top + if available < 280. { 66. } else { 35. }, |(_, y)| {
+            y.min((bottom - 245.).max(4.))
+        });
+        let x = contextual.map_or(right - width - 6., |(x, _)| x.clamp(6., right - width - 6.));
+        let menu = surface()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(width))
+            .max_h(px((bottom - y - 6.).max(0.)))
+            .p(px(5.));
+        let mut options = div()
+            .id("drawing-options")
+            .max_h_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_wrap()
+            .gap(px(3.));
+        match panel {
+            Panel::Color => {
+                options = options.child(control(
+                    "default-color",
+                    "默认",
+                    style.color.is_none(),
+                    !locked,
+                    Command::Color(None),
+                    cx,
+                ));
+                for (name, color) in COLORS {
+                    options = options.child(
+                        control(
+                            name,
+                            name,
+                            style.color == Some(color),
+                            !locked,
+                            Command::Color(Some(color)),
+                            cx,
+                        )
+                        .child(div().size(px(12.)).rounded_full().bg(rgb(color))),
+                    );
+                }
+            }
+            Panel::Width => {
+                for width in 1..=4 {
+                    let label = format!("{width} px");
+                    options = options.child(control(
+                        ("width", width as usize),
+                        label,
+                        style.width == width,
+                        !locked,
+                        Command::Width(width),
+                        cx,
+                    ));
+                }
+            }
+            Panel::Pattern => {
+                for (pattern, name) in [
+                    (StrokePattern::Solid, "实线"),
+                    (StrokePattern::Dashed, "虚线"),
+                    (StrokePattern::Dotted, "点线"),
+                ] {
+                    options = options.child(control(
+                        name,
+                        name,
+                        style.pattern == pattern,
+                        !locked,
+                        Command::Pattern(pattern),
+                        cx,
+                    ));
+                }
+            }
+            Panel::Opacity => {
+                for opacity in [25, 50, 75, 100] {
+                    options = options.child(control(
+                        ("opacity", opacity as usize),
+                        format!("{opacity}%"),
+                        style.opacity == opacity,
+                        !locked,
+                        Command::Opacity(opacity),
+                        cx,
+                    ));
+                }
+            }
+            Panel::Menu(_) => {
+                options = options.flex_col().items_stretch();
+                if let Some(i) = selected {
+                    let title = if self.drawings.attached.contains(&i) {
+                        "从草稿移除"
+                    } else {
+                        "加入对话草稿"
+                    };
+                    for (name, enabled, command) in [
+                        ("精确坐标  ↵", !locked, Command::Coordinates),
+                        ("编辑文字", !locked, Command::Text),
+                        (if locked { "解锁" } else { "锁定" }, true, Command::Lock),
+                        (
+                            "上移一层",
+                            !locked && i + 1 < self.drawings.marks.len(),
+                            Command::Layer(1),
+                        ),
+                        ("下移一层", !locked && i > 0, Command::Layer(-1)),
+                        ("复制  ⌘D", true, Command::Duplicate),
+                        ("删除  ⌫", !locked, Command::Delete),
+                    ] {
+                        options = options.child(control(name, name, false, enabled, command, cx));
+                    }
+                    if !text_only {
+                        options = options.child(control(
+                            "attachment",
+                            title,
+                            false,
+                            true,
+                            Command::Attachment,
+                            cx,
+                        ));
+                    }
+                }
+                options = options.child(control(
+                    "layers",
+                    "图形管理  L",
+                    false,
+                    true,
+                    Command::Show(Panel::Layers),
+                    cx,
+                ));
+            }
+            Panel::Layers => {
+                options = options.flex_col().items_stretch().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .pl(px(6.))
+                        .child("图形管理")
+                        .child(control(
+                            "close-layers",
+                            "关闭",
+                            false,
+                            true,
+                            Command::Close,
+                            cx,
+                        )),
+                );
+                if self.drawings.marks.is_empty() {
+                    options = options.child(div().px(px(6.)).child("暂无图形"));
+                }
+                for (i, &mark) in self.drawings.marks.iter().enumerate().rev() {
+                    let Some(id) = self.drawings.drawing_id(i) else {
+                        continue;
+                    };
+                    let name = drawing_name(mark, self.drawings.is_text(i));
+                    let text = self
+                        .drawings
+                        .style(i)
+                        .map(|s| s.text.as_str())
+                        .filter(|s| !s.is_empty());
+                    let label = format!(
+                        "{name} · {}",
+                        text.map(str::to_owned)
+                            .unwrap_or_else(|| mark.price_range().0.to_string())
+                    );
+                    options = options.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                control(
+                                    id,
+                                    label,
+                                    selected == Some(i),
+                                    true,
+                                    Command::Select(id),
+                                    cx,
+                                )
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden(),
+                            )
+                            .when(selected == Some(i), |row| {
+                                row.child(control(
+                                    "layer-up",
+                                    "上移",
+                                    false,
+                                    !locked && i + 1 < self.drawings.marks.len(),
+                                    Command::Layer(1),
+                                    cx,
+                                ))
+                                .child(control(
+                                    "layer-down",
+                                    "下移",
+                                    false,
+                                    !locked && i > 0,
+                                    Command::Layer(-1),
+                                    cx,
+                                ))
+                            }),
+                    );
+                }
+            }
+        }
+        overlays.child(menu.child(options))
+    }
+
+    fn properties_panel(
+        &self,
+        properties: &Properties,
+        right: f32,
+        bottom: f32,
+        cx: &Context<Self>,
+    ) -> Div {
+        let width = (right - 12.).min(338.);
+        let height = (bottom - 20.).max(0.);
+        let mut fields = div().flex().flex_col().gap(px(7.));
+        for (label, input) in &properties.fields {
+            fields = fields.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .min_w_0()
+                    .child(*label)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .px(px(6.))
+                            .py(px(4.))
+                            .text_size(px(13.))
+                            .line_height(px(18.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .child(input.clone()),
+                    ),
+            );
+        }
+        surface()
+            .absolute()
+            .top(px(10.))
+            .left(px((right - width) / 2.))
+            .w(px(width))
+            .max_h(px(height))
+            .p(px(9.))
+            .child(
+                FocusScope::new(&properties.focus).trap().child(
+                    div()
+                        .id("drawing-properties")
+                        .max_h(px((height - 20.).max(0.)))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(
+                            if properties.is_text {
+                                "图上文字"
+                            } else {
+                                "精确坐标 · UTC"
+                            },
+                        ))
+                        .child(fields)
+                        .when_some(properties.error, |panel, error| {
+                            panel.child(div().text_color(rgb(0xbd414b)).child(error))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(4.))
+                                .child(control(
+                                    "cancel-properties",
+                                    "取消",
+                                    false,
+                                    true,
+                                    Command::Close,
+                                    cx,
+                                ))
+                                .child(control(
+                                    "apply-properties",
+                                    "应用",
+                                    true,
+                                    true,
+                                    Command::Apply,
+                                    cx,
+                                )),
+                        ),
+                ),
+            )
+    }
+}

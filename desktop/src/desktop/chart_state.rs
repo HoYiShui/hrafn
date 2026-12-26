@@ -1,6 +1,6 @@
 use super::{Session, workspace::WorkspaceLayout};
 use crate::{
-    annotation::{Annotation, Drawings, Instrument},
+    annotation::{Annotation, DrawingHistory, DrawingPresentation, Drawings, Instrument},
     api::{ChartKey, Discussion, Interval},
     chart::{Chart, ChartPreferences},
 };
@@ -42,6 +42,10 @@ pub(super) struct SavedChart {
 #[serde(default)]
 struct SavedDrawings {
     marks: Vec<Annotation>,
+    #[serde(deserialize_with = "deserialize_or_default")]
+    presentation: DrawingPresentation,
+    #[serde(deserialize_with = "deserialize_or_default")]
+    history: DrawingHistory,
     #[serde(deserialize_with = "deserialize_or_default")]
     locked: Vec<usize>,
     #[serde(deserialize_with = "deserialize_or_default")]
@@ -105,6 +109,8 @@ impl SavedChart {
         let preferences = chart.preferences();
         let drawings = &chart.drawings;
         if self.preferences == preferences
+            && self.drawings.presentation == drawings.presentation
+            && self.drawings.history == drawings.history
             && self.drawings.marks == drawings.marks
             && self.drawings.attached == drawings.attached
             && self.drawings.locked == drawings.locked_ids()
@@ -112,6 +118,10 @@ impl SavedChart {
             return false;
         }
         self.preferences = preferences;
+        self.drawings
+            .presentation
+            .clone_from(&drawings.presentation);
+        self.drawings.history.clone_from(&drawings.history);
         self.drawings.marks.clone_from(&drawings.marks);
         self.drawings.attached.clone_from(&drawings.attached);
         self.drawings.locked.clear();
@@ -147,7 +157,11 @@ impl SavedDrawings {
         if let Some(draft) = discussion {
             for (position, &mark) in draft.annotations.iter().enumerate() {
                 let preferred = self.attached.get(position).copied();
-                let matches = |i| marks.get(i) == Some(&mark) && !attached.contains(&i);
+                let matches = |i| {
+                    marks.get(i) == Some(&mark)
+                        && !self.presentation.is_text(i)
+                        && !attached.contains(&i)
+                };
                 let index = preferred
                     .filter(|&i| matches(i))
                     .or_else(|| (0..marks.len()).find(|&i| matches(i)))
@@ -159,6 +173,7 @@ impl SavedDrawings {
             }
         }
         drawings.restore_committed(marks, locked, attached, discussion.map(|d| d.as_of_ms));
+        drawings.restore_presentation(self.presentation.clone(), self.history.clone());
     }
 }
 
@@ -203,6 +218,64 @@ mod tests {
             start_ms: 1_735_600_000_000,
             price: crate::annotation::Price::from_dollars(price),
         }
+    }
+
+    #[test]
+    fn restores_style_order_and_history_for_equal_geometry() {
+        use crate::annotation::{DrawingStyle, StrokePattern};
+
+        let mut chart = Chart::example();
+        let support = mark(51_000);
+        chart.drawings.add(support);
+        chart.drawings.add(support);
+        let first = chart.drawings.drawing_id(0).unwrap();
+        let second = chart.drawings.drawing_id(1).unwrap();
+        let style = DrawingStyle {
+            color: Some(0x087964),
+            width: 3,
+            pattern: StrokePattern::Dashed,
+            opacity: 50,
+            text: "支撑".into(),
+            ..DrawingStyle::default()
+        };
+        let sent = chart.drawings.snapshot();
+        chart.drawings.update_style(0, style.clone());
+        chart.drawings.move_to_layer(0, 1);
+        chart.drawings.add_with_style(
+            support,
+            DrawingStyle {
+                text_only: true,
+                text: "备忘".into(),
+                ..DrawingStyle::default()
+            },
+        );
+        chart.drawings.attach(2);
+        assert_eq!(chart.drawings.snapshot(), sent);
+        assert_eq!(chart.drawings.attached, [1, 0]);
+        let mut saved = SavedChart::default();
+        assert!(saved.update(&chart));
+        let encoded = serde_json::to_string(&saved).unwrap();
+        let recovered: SavedChart = serde_json::from_str(&encoded).unwrap();
+        let discussion = Discussion::btc(1_735_600_000_000, sent.clone());
+        recovered.restore(&mut chart, Some(&discussion));
+        assert_eq!(chart.drawings.drawing_id(0), Some(second));
+        assert_eq!(chart.drawings.drawing_id(1), Some(first));
+        assert_eq!(chart.drawings.style(1), Some(&style));
+        assert!(chart.drawings.is_text(2));
+        assert_eq!(chart.drawings.attached, [1, 0]);
+        chart.undo();
+        chart.undo();
+        assert_eq!(chart.drawings.drawing_id(0), Some(first));
+        assert_eq!(chart.drawings.style(0), Some(&style));
+        chart.redo();
+        assert_eq!(chart.drawings.drawing_id(1), Some(first));
+        chart.drawings.clear_attachments();
+        assert!(saved.update(&chart));
+        saved.restore(&mut chart, None);
+        chart.undo();
+        chart.redo();
+        assert!(chart.drawings.snapshot().is_empty());
+        assert_eq!(discussion.annotations, sent);
     }
 
     #[test]
@@ -279,6 +352,7 @@ mod tests {
             marks: vec![old],
             locked: vec![0, 100, 0],
             attached: vec![5],
+            ..SavedDrawings::default()
         };
         let discussion = Discussion::btc(1_735_800_000_000, vec![old, other]);
         let mut drawings = Drawings::default();

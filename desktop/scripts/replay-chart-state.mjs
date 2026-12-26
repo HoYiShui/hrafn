@@ -97,7 +97,7 @@ try {
     focus, 'click,170,81', 'wait,900', 'click,1042,81', 'click,1082,81', 'click,36,396',
     'down,580,320', 'drag,680,320', 'up,680,320',
     'click,36,159', 'click,700,380', 'assert,counts,0,1,1,0,0', 'shot,selected',
-    'click,994,174', 'click,946,174', 'assert,counts,0,1,0,0,0',
+    'click,1066,169', 'click,1000,416', 'click,1000,266', 'assert,counts,0,1,0,0,0',
     'assert,layout,0,focused', 'inspect-chart', 'shot,saved',
   ]);
   const saved = await state();

@@ -73,6 +73,9 @@ macro_rules! window_replay_fixture {
                         "agent_marks": c.agent_marks.iter().map(|mark| (mark.drawing_ref, mark.revision, mark.selected)).collect::<Vec<_>>(),
                         "user_marks": c.drawings.marks.len(),
                         "user_selection": c.drawings.selected,
+                        "presentations": (0..c.drawings.marks.len()).map(|i| (c.drawings.drawing_id(i), c.drawings.style(i))).collect::<Vec<_>>(),
+                        "can_undo": c.can_undo(),
+                        "can_redo": c.can_redo(),
                         "attachments": c.drawings.attached.len(),
                         "ema": c.show_ema,
                         "volume": c.show_volume,
@@ -477,6 +480,18 @@ fn capture(win: &Window, path: &Path) {
 fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Instant> {
     let mut args = cmd.split(',');
     let action = args.next().unwrap();
+    if action == "stroke" {
+        let stroke = Keystroke::parse_with_os(args.next().unwrap(), OperatingSystem::Mac).unwrap();
+        window.dispatch_event(
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: stroke,
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        return None;
+    }
     if matches!(action, "key" | "unhandled-key") {
         let handled = window.dispatch_keystroke(
             match args.next().unwrap() {
@@ -484,7 +499,7 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
                 "shift-enter" => Keystroke::parse("shift-enter").unwrap(),
                 "tab" => Keystroke::parse("tab").unwrap(),
                 "cmd-k" => Keystroke::parse("cmd-k").unwrap(),
-                "cmd-f" | "cmd-l" => Keystroke::parse(key).unwrap(),
+                key @ ("cmd-f" | "cmd-l") => Keystroke::parse(key).unwrap(),
                 "escape" => Keystroke::parse("escape").unwrap(),
                 "down" => Keystroke::parse("down").unwrap(),
                 "up" => Keystroke::parse("up").unwrap(),
@@ -502,7 +517,11 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
     }
     let mut value = || args.next().unwrap().parse::<f32>().unwrap();
     let position = point(px(value()), px(value()));
-    let button = if action == "right" { MouseButton::Right } else { MouseButton::Left };
+    let button = if action == "right" {
+        MouseButton::Right
+    } else {
+        MouseButton::Left
+    };
     if action == "resize" {
         window.resize(size(position.x, position.y));
         return None;
