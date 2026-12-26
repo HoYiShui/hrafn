@@ -7,7 +7,10 @@ const episode_status = z.enum(["ongoing", "ended"]);
 const watch_kind = z.enum(["observation", "discussion_timer"]);
 const watch_status = z.enum(["pending", "active", "interrupted", "cancelled", "completed", "superseded"]);
 
-export const search_context_args = z.strictObject({ query: z.string().trim().min(1).max(160), limit });
+const phrase = z.string().trim().min(1).max(160);
+export const search_context_args = z.strictObject({ query: phrase.describe("The original phrase to look up."),
+  alternatives: z.array(phrase).max(6).optional().describe("Other expressions to consider alongside the original phrase."),
+  known_at_ms: z.int().nonnegative().optional().describe("Only include material known by this Unix millisecond, subject to current read access."), limit });
 export const list_episodes_args = z.strictObject({ ...page, status: episode_status.optional() });
 export const get_episode_args = z.strictObject({ episode_ref: z.uuid() });
 export const list_watches_args = z.strictObject({ ...page, kind: watch_kind.optional(), status: watch_status.optional() });

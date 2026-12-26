@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { api_principal, restore_user_message } from "../adapters/http/protocol.js";
 import { watch_registration_receipt } from "../contracts/conversation.js";
 import { source_version } from "../contracts/facts.js";
-import { session_history_snapshot, type SessionHistoryQuery } from "../contracts/session-search.js";
+import { search_context_args, session_history_snapshot, type SessionHistoryQuery } from "../contracts/session-search.js";
 import { applicable } from "../watch/lifecycle.js";
 import { episode_history_query, get_episode_history_grants } from "./episode-history.js";
 
@@ -13,8 +15,10 @@ const query_scope = z.object({ input_ref: z.uuid(), scope_ref: z.uuid(), session
   received_at_ms: z.int(), kind: z.string(), source: z.string(), principal_json: z.string().nullable(), route_json: z.string() });
 type QueryScope = z.infer<typeof query_scope>;
 export type WatchCancellationBatch = { input_ref: string; model_call_ref: string };
-type ReadRecord = (db: DatabaseSync, session: string, source: z.output<typeof source_version>, active: string) =>
+type RecordSource = z.output<typeof source_version>;
+type ReadRecord = (db: DatabaseSync, session: string, source: RecordSource, active: string, history_at?: number) =>
   { kind?: unknown; content_json?: unknown; successor_ref?: unknown } | undefined;
+export type HistoryReader = { read_record: ReadRecord; is_reply_current: (input_ref: string) => boolean };
 
 function get_query_scope(db: DatabaseSync, session: string, active: string) {
   const row = db.prepare(`SELECT a.id input_ref,c.id scope_ref,s.id session_ref,a.seq,a.received_at received_at_ms,
@@ -59,8 +63,7 @@ function get_excerpt(text: string, query: string) {
   return { excerpt: text.slice(start, end).toWellFormed(), partial: start > 0 || end < text.length };
 }
 
-function search_context(db: DatabaseSync, scope: QueryScope, { query, limit = default_limit }: Extract<SessionHistoryQuery,
-  { tool_name: "search_context" }>["args"], read_record: ReadRecord) {
+function search_legacy_context(db: DatabaseSync, scope: QueryScope, { query, limit = default_limit }: SearchArgs, read_record: ReadRecord) {
   const candidates = db.prepare(`WITH active AS (SELECT * FROM inbox_events WHERE id=:active), candidates AS (
     SELECT 'discussion' kind,e.id input_ref,e.seq,e.received_at at_ms,e.payload_json->>'$.text' text,
       NULL record_ref,NULL revision,NULL record_kind FROM active a JOIN inbox_events e ON e.scope_id=a.scope_id
@@ -97,6 +100,292 @@ function search_context(db: DatabaseSync, scope: QueryScope, { query, limit = de
     if (matches.length > limit) break;
   }
   return { matches: matches.slice(0, limit), truncated: matches.length > limit };
+}
+
+type SearchArgs = z.infer<typeof search_context_args>;
+const max_search_rows = 2000;
+const max_source_citations = 4;
+const search_version = 1;
+const speaker = z.object({ kind: z.literal("user"), id: z.string() });
+
+function get_search_scope(db: DatabaseSync, session: string, active: string) {
+  const scope = get_query_scope(db, session, active);
+  if (scope?.kind !== "user_message" || scope.principal_json === null) return;
+  const principal = speaker.safeParse(JSON.parse(scope.principal_json));
+  if (!principal.success) return;
+  const origin = db.prepare(`SELECT payload_json->>'$.target' target FROM inbox_events WHERE id=?
+    AND semantic_status IN ('pending','processed','resolved','needs_clarification')`).get(active);
+  if (!origin) return;
+  if (scope.source === "http") return principal.data.id === api_principal.id ? scope : undefined;
+  if (scope.source.startsWith("telegram:") && typeof origin.target === "string"
+    && isDeepStrictEqual(JSON.parse(origin.target), JSON.parse(scope.route_json))) return scope;
+}
+
+const history_turn = z.object({ input_ref: z.uuid(), seq: z.int(), received_at_ms: z.int(), text: z.string().nullable(),
+  message_ref: z.uuid().nullable(), reply: z.string().nullable(), delivered_at_ms: z.int().nullable() });
+const visible_prior_user = `e.scope_id=a.scope_id AND ${same_discussion} AND e.received_at<=:cutoff`;
+
+function list_history_turns(db: DatabaseSync, scope: QueryScope, cutoff: number, limit: number, selected: string | null,
+  recent: boolean) {
+  return db.prepare(`SELECT e.id input_ref,e.seq,e.received_at received_at_ms,e.payload_json->>'$.text' text,
+    e.processing_json->>'$.message_ref' message_ref,o.content_json->>'$.text' reply,o.finished_at delivered_at_ms
+    FROM inbox_events a JOIN inbox_events e ON ${visible_prior_user}
+    LEFT JOIN outbox_messages o ON o.scope_id=e.scope_id AND o.id=e.processing_json->>'$.message_ref'
+      AND o.operation='send' AND o.status='sent' AND o.finished_at<=:cutoff
+      AND o.target_snapshot_json=CASE WHEN e.source='http' THEN '{"channel":"http"}' ELSE e.payload_json->>'$.target' END
+      AND o.dedupe_key=(CASE WHEN e.source='http' THEN 'http' ELSE 'telegram' END)||':reply:'||e.id
+    WHERE a.id=:active AND (a.semantic_status IN ('pending','processed','resolved','needs_clarification'))
+      AND e.processing_json->>'$.kind'='session' AND (:recent=0 OR e.semantic_status IN ('processed','resolved'))
+      AND (:selected IS NULL OR e.id IN (SELECT value FROM json_each(:selected)))
+    ORDER BY e.seq DESC LIMIT :limit`).iterate({ active: scope.input_ref, cutoff, limit, selected, recent: Number(recent) });
+}
+
+function get_history_turn(scope: QueryScope, row: unknown, is_reply_current: HistoryReader["is_reply_current"]) {
+  const { text, reply, message_ref, delivered_at_ms, ...origin } = history_turn.parse(row);
+  const original = scope.source === "http" && text !== null ? restore_user_message(text) : { text, discussion: null, discussion_only: undefined };
+  const delivered = reply !== null && message_ref !== null && delivered_at_ms !== null && is_reply_current(origin.input_ref);
+  return { ...origin, ...original, reply: delivered ? reply : null,
+    reply_source: delivered ? { message_ref, delivered_at_ms } : null, reply_unavailable: message_ref !== null && !delivered };
+}
+
+export function get_recent_history(db: DatabaseSync, session: string, active: string, is_reply_current: HistoryReader["is_reply_current"],
+  selected?: readonly string[]) {
+  const scope = get_search_scope(db, session, active);
+  if (!scope) return { turns: [], truncated: false };
+  const rows = [...list_history_turns(db, scope, scope.received_at_ms, selected?.length ?? 7,
+    selected ? JSON.stringify(selected) : null, true)];
+  return { turns: rows.slice(0, selected?.length ?? 6).reverse().map(row => get_history_turn(scope, row, is_reply_current)),
+    truncated: !selected && rows.length > 6 };
+}
+
+// These substitutions are for retrieval only. Excerpts and citations always use the stored wording.
+const aliases = /(?:\b(?:bitcoin|xbt|btc)\b|比特币)|(?:\b(?:ethereum|eth)\b|以太坊|以太币)|(?:\b(?:solana|sol)\b|索拉纳)|企稳|站稳|稳住|止跌回稳|回测支撑|回踩|回测/gu;
+const canonical_terms = new Map(Object.entries({ bitcoin: "btc", xbt: "btc", 比特币: "btc", ethereum: "eth", 以太坊: "eth", 以太币: "eth",
+  solana: "sol", 索拉纳: "sol", 企稳: "站稳", 稳住: "站稳", 止跌回稳: "站稳", 回测支撑: "回踩", 回测: "回踩" }));
+const segmenter = new Intl.Segmenter("zh", { granularity: "word" });
+const stop_words = new Set(["this", "that", "the", "and", "what", "with", "please", "还是", "之前", "现在", "当时", "是什么", "是不是", "一下"]);
+
+function get_lexemes(text: string) {
+  return [...segmenter.segment(text)].filter(part => part.isWordLike && part.segment.length > 1 && !stop_words.has(part.segment));
+}
+
+function build_search_phrases({ query, alternatives = [] }: SearchArgs) {
+  return [query, ...alternatives].map((phrase, index) => {
+    const literal = fold_ascii(phrase);
+    const canonical = literal.replace(aliases, word => canonical_terms.get(word) ?? word);
+    const terms = [...new Set(get_lexemes(canonical).map(part => part.segment))];
+    const bigrams = [...new Set(Array.from(canonical.matchAll(/(?=(\p{Script=Han}{2}))/gu), match => match[1]!))];
+    return { literal, canonical, terms, bigrams, penalty: index === 0 ? 0 : 8 };
+  });
+}
+
+function rank_history_text(text: string, phrases: ReturnType<typeof build_search_phrases>) {
+  const literal = fold_ascii(text);
+  const canonical = literal.replace(aliases, word => canonical_terms.get(word) ?? word);
+  let best: { score: number; match: number } | undefined;
+  let words: Map<string, number> | undefined;
+  for (const phrase of phrases) {
+    const exact = literal.indexOf(phrase.literal);
+    const alias = phrase.canonical !== phrase.literal || canonical !== literal ? canonical.indexOf(phrase.canonical) : -1;
+    let score = 0, match = 0;
+    if (exact >= 0) {
+      score = 100;
+      match = exact;
+    } else if (alias >= 0) {
+      score = 88;
+    } else {
+      words ??= new Map(get_lexemes(canonical).map(part => [part.segment, part.index]));
+      const hits = phrase.terms.filter(term => words!.has(term));
+      const pairs = phrase.bigrams.filter(pair => canonical.includes(pair));
+      if (hits.length >= 2 && hits.length * 2 >= phrase.terms.length) score = 55 + Math.min(15, 3 * hits.length);
+      else if (pairs.length >= 2 && pairs.length * 2 >= phrase.bigrams.length) score = 42 + Math.min(10, pairs.length);
+      match = literal.indexOf(hits.find(term => literal.includes(term)) ?? pairs.find(pair => literal.includes(pair)) ?? "");
+    }
+    score -= phrase.penalty;
+    if (score > 0 && (!best || score > best.score)) {
+      if (alias >= 0 && exact < 0) {
+        // Map the start of a canonical match back to the untouched text.
+        let delta = 0;
+        for (const entry of literal.matchAll(aliases)) {
+          const start = entry.index - delta;
+          if (start >= alias) break;
+          const length = (canonical_terms.get(entry[0]) ?? entry[0]).length;
+          if (start + length > alias) { delta = entry.index - alias; break; }
+          delta += entry[0].length - length;
+        }
+        match = alias + delta;
+      }
+      best = { score, match: Math.max(0, match) };
+    }
+  }
+  if (!best) return;
+  const start = Math.max(0, best.match - 64);
+  const end = Math.min(text.length, start + excerpt_length);
+  return { score: best.score, excerpt: text.slice(start, end).toWellFormed(), partial: start > 0 || end < text.length };
+}
+
+const record_content = z.object({ text: z.string().optional(), branches: z.array(z.string()).optional() });
+// The discussion job stores an exact, newline-joined copy. Prefer its receipt in the default record window.
+export const discussion_memory_copy = `r.kind='memory' AND r.source='discussion' AND EXISTS (
+  SELECT 1 FROM context_links l JOIN context_records d ON d.id=l.target_record_id
+  WHERE l.source_record_id=r.id AND l.relation='derived_from' AND d.kind='receipt' AND d.source='discussion'
+    AND d.session_id=r.session_id AND d.account_id IS NULL
+    AND r.content_json->>'$.content'=(d.content_json->>'$.text') || coalesce(char(10) || (
+      SELECT group_concat(value,char(10) ORDER BY key) FROM json_each(d.content_json,'$.branches') WHERE type='text'), '')
+)`;
+const record_row = z.object({ record_ref: z.uuid(), revision: z.int().positive(), record_kind: z.enum(["evidence", "correction", "receipt", "memory", "recap"]),
+  input_ref: z.uuid().nullable(), seq: z.int().nullable(), at_ms: z.int(), text: z.string().nullable().catch(null), quote: z.string().nullable().catch(null),
+  independent: z.literal([0, 1]), counterevidence: z.literal([0, 1]), supersedes: z.uuid().nullable(),
+  related: z.string(), receipt: z.string().nullable(), receipt_ref: z.uuid().nullable() });
+const citation = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("discussion"), input_ref: z.uuid(), seq: z.int(), received_at_ms: z.int() }),
+  z.object({ kind: z.literal("assistant"), input_ref: z.uuid(), seq: z.int(), message_ref: z.uuid(), delivered_at_ms: z.int() }),
+  z.object({ kind: z.literal("record"), record_kind: record_row.shape.record_kind, source: source_version, created_at_ms: z.int(),
+    discussion: z.object({ input_ref: z.uuid(), seq: z.int() }).nullable(), branch_index: z.int().nonnegative().optional(),
+    replacement: z.literal(true).optional(), counterevidence: z.literal(true).optional(),
+    original_quote: z.object({ excerpt: z.string().max(excerpt_length), partial: z.boolean() }).optional() }),
+]);
+type Citation = z.infer<typeof citation>;
+const history_match = z.object({ excerpt: z.string().max(excerpt_length), partial: z.boolean(),
+  sources: z.array(citation).max(max_source_citations).optional(), sources_truncated: z.literal(true).optional() });
+const recall_match = z.intersection(citation, history_match);
+
+function list_history_records(db: DatabaseSync, scope: QueryScope, cutoff: number, selected: string | null) {
+  return db.prepare(`SELECT r.id record_ref,r.revision,r.kind record_kind,e.id input_ref,e.seq,r.created_at at_ms,
+    CASE WHEN r.kind='receipt' THEN r.content_json ELSE ${searchable_text} END text,
+    r.content_json->>'$.quote' quote,r.supersedes_id supersedes,
+    (r.kind IN ('evidence','correction','recap') OR r.supersedes_id IS NOT NULL OR EXISTS (
+      SELECT 1 FROM context_links l WHERE l.source_record_id=r.id AND l.relation IN ('supports','contradicts') AND l.created_at<=:cutoff)) independent,
+    EXISTS (SELECT 1 FROM context_links l WHERE l.source_record_id=r.id AND l.relation='contradicts' AND l.created_at<=:cutoff) counterevidence,
+    (SELECT json_group_array(target_record_id ORDER BY target_record_id) FROM context_links l
+      WHERE l.source_record_id=r.id AND l.relation='derived_from' AND l.target_record_id IS NOT NULL AND l.created_at<=:cutoff) related,
+    d.id receipt_ref,d.content_json receipt
+    FROM inbox_events a JOIN context_records r ON r.session_id=:session AND r.account_id IS NULL
+    LEFT JOIN inbox_events e ON e.id=r.content_json->>'$.input_ref' AND e.scope_id=a.scope_id
+    LEFT JOIN context_records d ON r.kind='memory' AND r.source='discussion' AND d.kind='receipt' AND d.source='discussion'
+      AND d.session_id=r.session_id AND d.account_id IS NULL AND d.id=(SELECT l.target_record_id FROM context_links l
+        WHERE l.source_record_id=r.id AND l.relation='derived_from' AND l.target_record_id IS NOT NULL AND l.created_at<=:cutoff LIMIT 1)
+    WHERE a.id=:active AND (a.semantic_status IN ('pending','processed','resolved','needs_clarification'))
+      AND (r.kind IN ('evidence','correction','memory','recap') OR (r.kind='receipt' AND r.source='discussion'))
+      AND r.created_at<=:cutoff AND coalesce(r.observed_at,r.created_at)<=:cutoff
+      AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id AND n.created_at<=:cutoff)
+      AND (r.content_json->>'$.input_ref' IS NULL OR (${visible_prior_user}))
+      AND (:selected IS NULL OR r.id IN (SELECT value FROM json_each(:selected)))
+    ORDER BY r.created_at DESC,r.id DESC LIMIT :limit`).iterate({ active: scope.input_ref, session: scope.session_ref,
+    cutoff, selected, limit: max_search_rows + 1 });
+}
+
+type RankedMatch = Citation & { excerpt: string; partial: boolean; score: number; key: string; joins: string[]; at: number };
+type SearchOptions = { selected?: Set<string>; exclude_inputs?: Set<string>; exclude_records?: Set<string> };
+
+function get_citation_ref(source: Citation) {
+  return source.kind === "record" ? source.source.record_ref : source.input_ref;
+}
+
+function rank_search_context(db: DatabaseSync, scope: QueryScope, args: SearchArgs, cutoff: number, reader: HistoryReader,
+  { selected, exclude_inputs, exclude_records }: SearchOptions = {}) {
+  const phrases = build_search_phrases(args);
+  const selection = selected ? JSON.stringify([...selected]) : null;
+  const ranked: RankedMatch[] = [];
+  let scan_truncated = false, unavailable = false, scanned = 0;
+  function add(source: Citation, text: string, at: number, key: string, joins: string[] = [], rank = rank_history_text(text, phrases)) {
+    if (rank) ranked.push({ ...source, ...rank, at, key, joins });
+  }
+  for (const row of list_history_turns(db, scope, cutoff, max_search_rows + 1, selection, false)) {
+    if (++scanned > max_search_rows) { scan_truncated = true; break; }
+    const turn = get_history_turn(scope, row, () => true);
+    const { input_ref, seq, received_at_ms, text, reply, reply_source } = turn;
+    unavailable ||= turn.reply_unavailable;
+    if (exclude_inputs?.has(input_ref)) continue;
+    if (text !== null && turn.discussion_only !== true) {
+      add({ kind: "discussion", input_ref, seq, received_at_ms }, text, received_at_ms, `input:${input_ref}:${text}`);
+    }
+    const reply_rank = reply === null ? undefined : rank_history_text(reply, phrases);
+    if (reply_rank && reply !== null && reply_source && reader.is_reply_current(input_ref)) {
+      add({ kind: "assistant", input_ref, seq, ...reply_source }, reply,
+        reply_source.delivered_at_ms, `assistant:${reply_source.message_ref}`, [], reply_rank);
+    }
+  }
+  scanned = 0;
+  for (const row of list_history_records(db, scope, cutoff, selection)) {
+    if (++scanned > max_search_rows) { scan_truncated = true; break; }
+    const candidate = record_row.parse(row);
+    const { record_ref, revision, record_kind, input_ref, seq, at_ms, quote, receipt_ref } = candidate;
+    if (exclude_records?.has(record_ref)) continue;
+    const source = source_version.parse({ record_ref, revision });
+    const receipt = record_kind === "receipt" ? candidate.text : candidate.receipt;
+    const discussion = receipt === null ? undefined : record_content.safeParse(JSON.parse(receipt)).data;
+    const original_parts = discussion?.text ? [discussion.text, ...discussion.branches ?? []] : [];
+    const copy = receipt_ref !== null && candidate.text === original_parts.join("\n");
+    if (copy && exclude_records?.has(receipt_ref)) continue;
+    const parts = copy || record_kind === "receipt" ? original_parts : [candidate.text];
+    const related = z.array(z.uuid()).parse(JSON.parse(candidate.related));
+    const ranks = parts.map(text => text === null ? undefined : rank_history_text(text, phrases));
+    const quote_rank = quote === null || quote === candidate.text ? undefined : rank_history_text(quote, phrases);
+    // The recap's authorized projection can differ from stored content. Never return its unprojected text.
+    if (record_kind !== "recap" && !ranks.some(Boolean) && !quote_rank) continue;
+    const record = reader.read_record(db, scope.session_ref, source, scope.input_ref, cutoff);
+    if (!record || (args.known_at_ms === undefined && record.successor_ref)
+      || typeof record.content_json !== "string" || record.content_json === "null") continue;
+    const citation: Citation = { kind: "record", record_kind, source, created_at_ms: at_ms,
+      discussion: input_ref === null || seq === null ? null : { input_ref, seq },
+      ...(candidate.supersedes && { replacement: true as const }),
+      ...(candidate.counterevidence === 1 && { counterevidence: true as const }),
+      ...(quote !== null && quote !== candidate.text && { original_quote: {
+        excerpt: quote.slice(0, excerpt_length).toWellFormed(), partial: quote.length > excerpt_length,
+      } }) };
+    if (record_kind === "recap") {
+      const recap = z.object({ content: z.string() }).safeParse(JSON.parse(record.content_json));
+      if (recap.success) add(citation, recap.data.content, at_ms, `record:${record_ref}`);
+      continue;
+    }
+    for (const [index, text] of parts.entries()) {
+      const rank = ranks[index];
+      if (text === null || !rank) continue;
+      const branch = index > 0 ? { branch_index: index - 1 } : {};
+      const key = `record:${record_ref}:${index}:${text}`;
+      const joins = candidate.independent ? [] : [
+        ...(copy ? [`record:${receipt_ref}:${index}:${text}`] : related.map(ref => `record:${ref}:${index}:${text}`)),
+        ...(input_ref !== null && index === 0 ? [`input:${input_ref}:${text}`] : []),
+      ];
+      add({ ...citation, ...branch }, text, at_ms, key, joins, rank);
+    }
+    if (quote !== null && quote_rank && !ranks.some(Boolean)) add(citation, quote, at_ms, `quote:${record_ref}`, [], quote_rank);
+  }
+  return { ranked, scan_truncated, unavailable };
+}
+
+function search_context(db: DatabaseSync, scope: QueryScope, args: SearchArgs, cutoff: number, reader: HistoryReader, options?: SearchOptions) {
+  const { ranked, scan_truncated, unavailable } = rank_search_context(db, scope, args, cutoff, reader, options);
+  const groups = new Map<string, RankedMatch[]>();
+  const keys = new Map(ranked.map(part => [part.key, part]));
+  for (const part of ranked) {
+    // Only join exact copies with a proven shared source; absent or unrelated sources cannot union judgments.
+    let root = part;
+    const seen = new Set([root.key]);
+    for (let parent; (parent = root.joins.map(key => keys.get(key)).find(value => value && !seen.has(value.key)));) {
+      root = parent;
+      seen.add(root.key);
+    }
+    const group = groups.get(root.key);
+    if (group) group.push(part);
+    else groups.set(root.key, [part]);
+  }
+  function source_priority(part: RankedMatch) {
+    if (part.kind !== "record") return 0;
+    return part.record_kind === "receipt" ? 1 : 2;
+  }
+  const matches = [...groups.values()].map(group => {
+    group.sort((a, b) => source_priority(a) - source_priority(b) || a.at - b.at || a.key.localeCompare(b.key));
+    const [first, ...others] = group;
+    const hit = { ...citation.parse(first), excerpt: first!.excerpt, partial: first!.partial,
+      ...(others.length && { sources: others.slice(0, max_source_citations).map(part => citation.parse(part)) }),
+      ...(others.length > max_source_citations && { sources_truncated: true as const }) };
+    return { hit, score: Math.max(...group.map(member => member.score)), at: first!.at, key: first!.key };
+  }).sort((a, b) => b.score - a.score || b.at - a.at || a.key.localeCompare(b.key));
+  const limit = args.limit ?? default_limit;
+  return { matches: matches.slice(0, limit).map(part => part.hit), truncated: matches.length > limit || scan_truncated,
+    coverage: { scope: "currently_readable" as const, scan_truncated, unavailable } };
 }
 
 const episode_version = z.object({ version_revision: z.int().positive() });
@@ -178,26 +467,77 @@ function list_watches(db: DatabaseSync, session: string, { limit = default_limit
   return { watches: rows.slice(0, limit), truncated: rows.length > limit };
 }
 
-export function get_session_history_result(db: DatabaseSync, session: string, active: string, query: SessionHistoryQuery,
-  read_record: ReadRecord, batch?: WatchCancellationBatch) {
-  const scope = get_query_scope(db, session, active);
+function get_search_cutoff(scope: QueryScope, args: SearchArgs) {
+  return Math.min(scope.received_at_ms, args.known_at_ms ?? scope.received_at_ms);
+}
+
+function get_search_result(db: DatabaseSync, scope: QueryScope, args: SearchArgs, reader: HistoryReader, options?: SearchOptions) {
+  const known_at_ms = get_search_cutoff(scope, args);
+  return { history_query: { tool_name: "search_context" as const, args }, input_ref: scope.input_ref,
+    access_digest: get_history_access_digest(db, scope, get_episode_history_grants(db, scope.session_ref)),
+    search_version, known_at_ms, ...search_context(db, scope, args, known_at_ms, reader, options) };
+}
+
+export function get_history_recall(db: DatabaseSync, session: string, active: string, reader: HistoryReader,
+  recent_inputs: Set<string>, recent_records: Set<string>) {
+  const scope = get_search_scope(db, session, active);
   if (!scope) return;
+  const row = db.prepare(`SELECT payload_json->>'$.text' text FROM inbox_events WHERE id=?`).get(active);
+  if (typeof row?.text !== "string") return;
+  const text = scope.source === "http" ? restore_user_message(row.text).text : row.text;
+  if (!text?.trim()) return;
+  const args = { query: text.trim().slice(0, 160).toWellFormed(), limit: 4 };
+  const { matches, ...result } = get_search_result(db, scope, args, reader, { exclude_inputs: recent_inputs, exclude_records: recent_records });
+  if (matches.length || result.truncated || result.coverage.unavailable) return { ...result, matches };
+}
+
+export function get_session_history_result(db: DatabaseSync, session: string, active: string, query: SessionHistoryQuery,
+  reader: HistoryReader, batch?: WatchCancellationBatch) {
+  const scope = query.tool_name === "search_context" ? get_search_scope(db, session, active) : get_query_scope(db, session, active);
+  if (!scope) return;
+  if (query.tool_name === "search_context") return get_search_result(db, scope, query.args, reader);
   const grants = get_episode_history_grants(db, session);
   const metadata = { history_query: { tool_name: query.tool_name, args: query.args },
     input_ref: active, access_digest: get_history_access_digest(db, scope, grants) };
   switch (query.tool_name) {
-    case "search_context": return { ...metadata, ...search_context(db, scope, query.args, read_record) };
     case "list_episodes": return { ...metadata, ...list_episodes(db, session, grants, query.args) };
-    case "get_episode": return { ...metadata, ...get_episode(db, scope, grants, query.args.episode_ref, read_record) };
+    case "get_episode": return { ...metadata, ...get_episode(db, scope, grants, query.args.episode_ref, reader.read_record) };
     case "list_watches": return { ...metadata, ...list_watches(db, session, query.args, batch) };
   }
 }
 
-export function is_session_history_snapshot_current(db: DatabaseSync, session: string, snapshot: unknown, read_record: ReadRecord,
+const saved_search = z.object({ search_version: z.literal(search_version), known_at_ms: z.int(), matches: z.array(recall_match).max(12) });
+
+function are_search_matches_current(db: DatabaseSync, scope: QueryScope, args: SearchArgs, snapshot: unknown, reader: HistoryReader) {
+  const saved = saved_search.safeParse(snapshot);
+  if (!saved.success || saved.data.known_at_ms !== get_search_cutoff(scope, args)) return false;
+  // Check the saved selection against current permissions and its original cutoff. A later search can rank other material.
+  const citations = saved.data.matches.flatMap(hit => [hit, ...hit.sources ?? []]);
+  const selected = new Set(citations.map(get_citation_ref));
+  const assistants = new Set(citations.filter(source => source.kind === "assistant").map(source => source.input_ref));
+  const { ranked } = rank_search_context(db, scope, args, saved.data.known_at_ms, {
+    ...reader, is_reply_current: ref => assistants.has(ref) && reader.is_reply_current(ref),
+  }, { selected });
+  const current = ranked.map(part => ({ ...citation.parse(part), excerpt: part.excerpt, partial: part.partial }));
+  return saved.data.matches.every(({ sources, sources_truncated: _truncated, ...hit }) =>
+    current.some(part => isDeepStrictEqual(hit, part)) && (sources ?? []).every(source =>
+      current.some(part => isDeepStrictEqual({ ...source, excerpt: hit.excerpt, partial: hit.partial }, part))));
+}
+
+export function is_session_history_snapshot_current(db: DatabaseSync, session: string, snapshot: unknown, reader: HistoryReader,
   batch?: WatchCancellationBatch) {
   if (typeof snapshot !== "object" || snapshot === null || !("history_query" in snapshot)) return true;
   const saved = session_history_snapshot.safeParse(snapshot);
   if (!saved.success) return false;
-  const { input_ref, history_query } = saved.data;
-  return JSON.stringify(get_session_history_result(db, session, input_ref, history_query, read_record, batch)) === JSON.stringify(snapshot);
+  const { input_ref, history_query, access_digest } = saved.data;
+  if (history_query.tool_name === "search_context") {
+    const scope = get_search_scope(db, session, input_ref);
+    if (!scope || get_history_access_digest(db, scope, get_episode_history_grants(db, session)) !== access_digest) return false;
+    if ("search_version" in snapshot) return are_search_matches_current(db, scope, history_query.args, snapshot, reader);
+    // Batches written before ranked search had no cutoff or ranking marker and must retain literal replay semantics.
+    if (history_query.args.alternatives || history_query.args.known_at_ms !== undefined) return false;
+    return JSON.stringify({ history_query, input_ref, access_digest,
+      ...search_legacy_context(db, scope, history_query.args, reader.read_record) }) === JSON.stringify(snapshot);
+  }
+  return JSON.stringify(get_session_history_result(db, session, input_ref, history_query, reader, batch)) === JSON.stringify(snapshot);
 }

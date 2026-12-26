@@ -17,7 +17,8 @@ import { can_reference_position_review } from "./position-review.js";
 import { are_session_clarification_targets_current, get_clarification_effect_refs, get_legacy_memory_clarification,
   memory_clarification_question } from "./session-clarifications.js";
 import { get_input_attribution_summary } from "./session-results.js";
-import { get_session_history_result, is_session_history_snapshot_current, list_input_watch_registrations, type WatchCancellationBatch } from "./session-search.js";
+import { discussion_memory_copy, get_history_recall, get_recent_history, get_session_history_result,
+  is_session_history_snapshot_current, list_input_watch_registrations, type HistoryReader, type WatchCancellationBatch } from "./session-search.js";
 import { get_previous_watch_chart } from "./watch-charts.js";
 import { create_delivered_watch_close_reader, get_watch_request_contexts, type LegacyWatchBatch, type WatchReadReceipt } from "./watch-closes.js";
 import { build_watch_feedback_context, is_watch_feedback_context_current } from "./watch-feedback.js";
@@ -177,14 +178,19 @@ function prepare_model_record_queries(db: DatabaseSync) {
         OR r.scope_json->>'$.binding_generation' IS NOT NULL OR r.scope_json->>'$.read_grant_revision' IS NOT NULL) binding_scoped,
       (r.scope_json->>'$.scope_ref' IS NULL OR EXISTS (SELECT 1 FROM conversation_scopes c
         WHERE c.id=r.scope_json->>'$.scope_ref' AND c.session_id=r.session_id)) matching_scope,
-      (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id) successor,
+      (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id AND (:history_at IS NULL OR n.created_at<=:history_at)) successor,
+      (:history_at IS NULL OR (r.created_at<=:history_at AND coalesce(r.observed_at,r.created_at)<=:history_at
+        AND NOT EXISTS (SELECT 1 FROM context_links l WHERE l.source_record_id=r.id AND l.relation='derived_from'
+          AND l.target_record_id IS NOT NULL AND l.created_at>:history_at))) known,
       CASE WHEN :active IS NULL OR r.content_json->>'$.input_ref' IS NULL THEN 1 ELSE EXISTS (
         SELECT 1 FROM inbox_events e JOIN inbox_events a ON a.id=:active
         JOIN conversation_scopes c ON c.id=a.scope_id AND c.kind='session' AND c.session_id=r.session_id
         WHERE e.id=r.content_json->>'$.input_ref' AND ${same_record_author}
-          AND (e.seq<=a.seq OR (
+          AND CASE WHEN :history_at IS NOT NULL THEN e.seq<a.seq AND e.kind='user_message' AND e.received_at<=:history_at
+            AND e.semantic_status IN ('processed','resolved','needs_clarification')
+          ELSE (e.seq<=a.seq OR (
             -- An explicit evidence command can invalidate an in-flight draft. Regeneration needs that exact receipt.
-            a.kind='user_message' AND ${explicit_evidence_receipt}))) END readable_origin
+            a.kind='user_message' AND ${explicit_evidence_receipt})) END) END readable_origin
     FROM sources JOIN context_records r ON r.id=sources.id`);
   const matching_binding = db.prepare(`SELECT 1 FROM account_bindings b JOIN json_each(?1) g ON g.key=b.account_id
     WHERE b.session_id=?2 AND b.status='active' AND b.closed_at IS NULL
@@ -196,11 +202,12 @@ function prepare_model_record_queries(db: DatabaseSync) {
 }
 
 function is_model_record_readable(db: DatabaseSync, session: string, reader: SessionContextReader, record_ref: string, active?: string,
-  batch?: WatchCancellationBatch, { sources, matching_binding } = prepare_model_record_queries(db), validation = reader.validation) {
+  batch?: WatchCancellationBatch, { sources, matching_binding } = prepare_model_record_queries(db), validation = reader.validation,
+  history_at?: number) {
   let grants: string | undefined;
-  for (const row of sources.iterate({ ref: record_ref, active: active ?? null })) {
+  for (const row of sources.iterate({ ref: record_ref, active: active ?? null, history_at: history_at ?? null })) {
     if (row.session_id !== session || row.account_id !== null || row.matching_scope !== 1 || row.readable_origin !== 1
-      || row.verified_sources !== 1
+      || row.verified_sources !== 1 || row.known !== 1
       || (row.successor && (row.binding_scoped === 1 || (row.record_ref !== record_ref && row.own_predecessor !== 1)))) return false;
     const ref = z.uuid().parse(row.record_ref);
     if (row.source === "position_review" && !can_reference_position_review(db, session, ref)) return false;
@@ -214,8 +221,10 @@ function is_model_record_readable(db: DatabaseSync, session: string, reader: Ses
 }
 
 function project_model_record(db: DatabaseSync, session: string, reader: SessionContextReader, row: Record<string, SQLOutputValue>,
-  grants?: string, active?: string, batch?: WatchCancellationBatch, validation?: ContextValidation) {
+  grants?: string, active?: string, batch?: WatchCancellationBatch, validation?: ContextValidation, history_at?: number) {
   if (row.kind === "recap" && typeof row.content_json === "string") {
+    if (history_at !== undefined && !is_model_record_readable(db, session, reader, z.uuid().parse(row.record_ref),
+      active, batch, undefined, validation, history_at)) return;
     const recap = get_recap_content(db, session, grants ?? get_episode_history_grants(db, session),
       z.uuid().parse(row.record_ref), row.content_json, true);
     return recap ? { ...row, content_json: JSON.stringify(recap) } : undefined;
@@ -226,15 +235,15 @@ function project_model_record(db: DatabaseSync, session: string, reader: Session
     return { ...row, content_json: JSON.stringify(get_episode_evidence_content(db, session,
       grants ?? get_episode_history_grants(db, session), row.record_ref, source.data)) };
   }
-  if (!is_model_record_readable(db, session, reader, row.record_ref, active, batch, undefined, validation)) return;
+  if (!is_model_record_readable(db, session, reader, row.record_ref, active, batch, undefined, validation, history_at)) return;
   return row;
 }
 
 function get_session_record(db: DatabaseSync, session: string, reader: SessionContextReader, source: RecordSource,
-  active?: string, batch?: WatchCancellationBatch, validation?: ContextValidation) {
+  active?: string, batch?: WatchCancellationBatch, validation?: ContextValidation, history_at?: number) {
   const row = db.prepare(`SELECT ${record_fields} FROM context_records r WHERE ${readable} AND r.id=? AND r.revision=?`)
     .get(session, source.record_ref, source.revision);
-  return row && project_model_record(db, session, reader, row, undefined, active, batch, validation);
+  return row && project_model_record(db, session, reader, row, undefined, active, batch, validation, history_at);
 }
 
 export function get_readable_record(db: DatabaseSync, session: string, source: RecordSource, active?: string,
@@ -304,8 +313,10 @@ export function build_memory_failure_notice(failure: z.infer<typeof memory_failu
 
 export function read_session_history(db: DatabaseSync, session: string, active: string, query: SessionHistoryQuery) {
   const reader = create_session_context_reader(db, session);
-  return get_session_history_result(db, session, active, query,
-    (db, session, source, active) => get_session_record(db, session, reader, source, active));
+  return get_session_history_result(db, session, active, query, {
+    read_record: (db, session, source, active, history_at) => get_session_record(db, session, reader, source, active, undefined, undefined, history_at),
+    is_reply_current: ref => is_readable_session_reply_current(db, ref, reader),
+  });
 }
 
 const protected_record_snapshot = z.object({ record_ref: z.uuid(), revision: z.int().positive(), content_json: z.string() });
@@ -315,7 +326,8 @@ const model_record_snapshot = protected_record_snapshot.extend({ successor_ref: 
 const context_snapshot = z.object({ records: z.array(z.unknown()).optional(), orders: z.unknown().optional(), fills: z.unknown().optional(),
   fact_snapshot_digests: z.unknown().optional(),
   history: z.array(z.object({ input_ref: z.uuid(), reply: z.string().nullable(), discussion: z.unknown().optional(),
-    chart_drawings: z.unknown().optional() })).optional(),
+    chart_drawings: z.unknown().optional(), text: z.string().nullable().optional() })).optional(),
+  history_projection: z.literal(1).optional(), history_recall: z.unknown().optional(),
   clarifications: z.array(z.object({ clarification_ref: z.uuid(), clarification_json: z.string() })).optional() });
 const session_context_snapshot = context_snapshot.extend({ records: z.array(model_record_snapshot),
   history: context_snapshot.shape.history.unwrap(), clarifications: context_snapshot.shape.clarifications.unwrap(),
@@ -628,8 +640,8 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
   batch?: WatchCancellationBatch, validation = reader.validation) {
   const { order_recovery } = validation;
   const reply_statuses = !batch && validation === reader.validation ? reader.reply_statuses : undefined;
-  const read_record = (db: DatabaseSync, session: string, source: RecordSource, active: string) =>
-    get_session_record(db, session, reader, source, active, batch, validation);
+  const read_record = (db: DatabaseSync, session: string, source: RecordSource, active: string, history_at?: number) =>
+    get_session_record(db, session, reader, source, active, batch, validation, history_at);
   const readable_discussion = db.prepare(`SELECT e.source,e.payload_json->>'$.text' text FROM inbox_events a
     JOIN conversation_scopes c ON c.id=a.scope_id AND c.kind='session' AND c.session_id=?
     JOIN inbox_events e ON ${prior_user_discussion}
@@ -658,9 +670,14 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
       if (drawings?.some(drawing => !isDeepStrictEqual(drawing,
         get_owned_chart_drawing(db, active, drawing.drawing_ref, has_chart_source, drawing.revision)))) return false;
     }
-    if (typeof snapshot === "object" && snapshot !== null && "history_query" in snapshot
-      && (!("input_ref" in snapshot) || snapshot.input_ref !== active)) return false;
-    if (!is_session_history_snapshot_current(db, session, snapshot, read_record, batch)) return false;
+    function is_history_current(value: unknown) {
+      if (typeof value !== "object" || value === null || !("history_query" in value)) return value === snapshot;
+      if (!("input_ref" in value) || value.input_ref !== active) return false;
+      return is_session_history_snapshot_current(db, session, value, {
+        read_record, is_reply_current: ref => { quoted.add(ref); return true; },
+      }, batch);
+    }
+    if (!is_history_current(snapshot)) return false;
     if (typeof snapshot === "object" && snapshot !== null && "previous_watch_chart" in snapshot
       && !isDeepStrictEqual(snapshot.previous_watch_chart, get_previous_watch_chart(db, session, active,
         ref => is_readable_session_reply_current(db, ref, reader)))) return false;
@@ -686,12 +703,23 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
     }
     if (!context.success) continue;
     if (!are_model_facts_current(db, session, context.data)) return false;
-    for (const { input_ref, reply, discussion, chart_drawings } of context.data.history ?? []) {
-      if (reply === null && discussion === undefined && chart_drawings === undefined) continue;
-      const origin = readable_discussion.get(session, active, input_ref, "processed", "resolved");
-      if (!origin) return false;
-      if (discussion !== undefined && (origin.source !== "http" || typeof origin.text !== "string"
-        || !is_discussion_input(origin.text) || !isDeepStrictEqual(discussion, restore_user_message(origin.text).discussion))) return false;
+    if (context.data.history_recall !== undefined && !is_history_current(context.data.history_recall)) return false;
+    const history = context.data.history ?? [];
+    const recent = context.data.history_projection === 1 && history.length
+      ? new Map(get_recent_history(db, session, active, () => true, history.map(turn => turn.input_ref)).turns.map(turn => [turn.input_ref, turn]))
+      : undefined;
+    for (const { input_ref, reply, discussion, chart_drawings, text } of history) {
+      if (recent) {
+        const current = recent.get(input_ref);
+        if (!current || text !== current.text || !isDeepStrictEqual(discussion ?? null, current.discussion)
+          || (reply !== null && reply !== current.reply)) return false;
+      } else {
+        if (reply === null && discussion === undefined && chart_drawings === undefined) continue;
+        const origin = readable_discussion.get(session, active, input_ref, "processed", "resolved");
+        if (!origin) return false;
+        if (discussion !== undefined && (origin.source !== "http" || typeof origin.text !== "string"
+          || !is_discussion_input(origin.text) || !isDeepStrictEqual(discussion, restore_user_message(origin.text).discussion))) return false;
+      }
       if (chart_drawings !== undefined && !isDeepStrictEqual(chart_drawings, get_original_chart_reply_drawings(db, reader, input_ref))) return false;
       if (reply !== null || chart_drawings !== undefined) quoted.add(input_ref);
     }
@@ -856,6 +884,7 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
   const reader = create_session_context_reader(db, session);
   const records = ["'evidence','correction'", "'memory','summary','receipt'", "'observation'"].flatMap(kinds => {
     const rows = db.prepare(`SELECT ${record_fields} FROM context_records r WHERE ${readable} AND r.kind IN (${kinds})
+      AND NOT (${discussion_memory_copy})
       AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id) ORDER BY r.rowid DESC`);
     const visible = [];
     for (const row of rows.iterate(session)) {
@@ -889,23 +918,18 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
     WHERE a.id=? AND a.scope_id=? AND e.needs_clarification=1 ORDER BY e.seq`)
     .all(active, scope).map(({ current_targets, ...row }) => is_readable_session_reply_current(db, z.uuid().parse(row.clarification_ref), reader)
       ? row : { ...row, clarification_json: current_targets });
-  const history = db.prepare(`SELECT e.id input_ref,e.seq,e.received_at received_at_ms,json_extract(e.payload_json,'$.text') text,
-    e.source='http' AND e.kind='user_message' AS http_user_input,
-    json_extract(o.content_json,'$.text') reply FROM inbox_events a JOIN inbox_events e ON e.scope_id=a.scope_id
-      AND e.source=a.source AND e.principal_json=a.principal_json AND e.seq<a.seq
-      AND json_extract(e.payload_json,'$.target') IS json_extract(a.payload_json,'$.target')
-    LEFT JOIN outbox_messages o ON o.scope_id=e.scope_id AND o.id=json_extract(e.processing_json,'$.message_ref')
-    WHERE a.id=? AND a.scope_id=? AND e.semantic_status IN ('processed','resolved')
-      AND json_extract(e.processing_json,'$.kind')='session' ORDER BY e.seq DESC LIMIT 6`).all(active, scope).reverse()
-    .map(({ http_user_input, input_ref, seq, received_at_ms, text, reply }) => {
-      const current_reply = reply === null || is_readable_session_reply_current(db, z.uuid().parse(input_ref), reader) ? reply : null;
-      const message = http_user_input === 1 && typeof text === "string" && is_discussion_input(text)
-        ? restore_user_message(text) : undefined;
-      const ref = z.uuid().parse(input_ref);
-      const drawings = current_reply !== null ? get_original_chart_reply_drawings(db, reader, ref) : undefined;
-      return { input_ref, seq, received_at_ms, text: message ? message.text : text, reply: current_reply,
-        ...(message?.discussion && { discussion: message.discussion }), ...(drawings?.length && { chart_drawings: drawings }) };
-    });
+  const history_reader: HistoryReader = {
+    read_record: (db, session, source, active, history_at) => get_session_record(db, session, reader, source, active, undefined, undefined, history_at),
+    is_reply_current: ref => is_readable_session_reply_current(db, ref, reader),
+  };
+  const recent = get_recent_history(db, session, active, history_reader.is_reply_current);
+  const history = recent.turns.map(({ input_ref, seq, received_at_ms, text, reply, discussion, discussion_only }) => {
+    const drawings = reply !== null ? get_original_chart_reply_drawings(db, reader, input_ref) : undefined;
+    return { input_ref, seq, received_at_ms, text, reply, ...(discussion && { discussion }),
+      ...(discussion_only && { discussion_only }), ...(drawings?.length && { chart_drawings: drawings }) };
+  });
+  const history_recall = get_history_recall(db, session, active, history_reader, new Set(history.map(turn => turn.input_ref)),
+    new Set(records.map(record => z.uuid().parse(record.record_ref))));
   const order_views = db.prepare(`SELECT v.id view_ref,v.proposal_id proposal_ref,v.revision,v.display_json,
     v.calculation_basis_json->>'$.input_ref' input_ref,
     (SELECT json_group_array(json_object('item_ref',i.id,'status',i.status) ORDER BY m.ordinal)
@@ -922,6 +946,7 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
   const watch_feedback = build_watch_feedback_context(db, session, active,
     (input_ref, call_ref) => is_watch_request_current(db, session, reader, input_ref, call_ref));
   return { system, ongoing_episode_version, records, watches, pending_items, clarifications, history, order_views, order_binding,
+    history_projection: 1, ...(recent.truncated && { recent_history_truncated: true }), ...(history_recall && { history_recall }),
     ...(previous_watch_chart && { previous_watch_chart }), ...(delivered_watch_closes && { delivered_watch_closes }),
     ...(watch_feedback.length && { watch_feedback }),
     ...build_episode_context(db, session, grants) };

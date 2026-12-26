@@ -2345,6 +2345,38 @@ test("Session history searches beyond the recent window by literal phrase and re
   assert.equal(app.db.prepare("SELECT count(*) n FROM proposal_decisions").get()?.n, 0);
 });
 
+test("P2 finds BTC synonyms and delivered assistant words, compacts discussion copies, and recalls beyond eight turns", t => {
+  const app = setup_for_tests(t, undefined, true, "http");
+  const actor = "api-operator";
+  const send = (text: string) => app.send(actor, text, "http");
+  const original = "BTC 小时线回踩企稳后再观察。";
+  const reply = "仅助手说过的承接力度仍待核实。";
+  const prior = send(original);
+  const claim = app.claim();
+  app.complete_single_tool(claim, app.reply(claim, [history_text(reply)]));
+  const message_ref = app.db.prepare("SELECT processing_json->>'$.message_ref' ref FROM inbox_events WHERE id=?").get(prior)?.ref;
+  const discussion = app.post({ kind: "discuss", text: "钴蓝复盘要点", branches: ["钴蓝复盘分支甲", "钴蓝复盘分支乙"] });
+  assert.equal(discussion.state, "discussed");
+  const work = session_operations.claim_memory_work.run(app.db, randomUUID());
+  assert.ok(work);
+  assert.equal(session_operations.commit_memory.run(app.db, work), true);
+  for (let index = 0; index < 8; index++) {
+    send(`日常闲聊 ${index}`);
+    app.complete_single_tool(claim, app.reply(claim, [history_text("收到") ]));
+  }
+  send("比特币回踩站稳了吗？");
+  const tools = [history_tool("search_context", { query: "比特币回踩站稳" }, "btc"),
+    history_tool("search_context", { query: "承接力度" }, "assistant"), history_tool("search_context", { query: "钴蓝复盘" }, "copies")];
+  const batch = app.reply(claim, tools);
+  const context = JSON.parse(JSON.parse(z.string().parse(app.db.prepare("SELECT request_json FROM model_calls WHERE id=?")
+    .get(batch.model_call_ref)?.request_json)).messages[0].content).context;
+  const [btc, assistant, copies] = tools.map((_, index) => history_result(app.commit(app.register(claim, batch, index))));
+  assert.deepEqual({ btc: btc.matches.some((hit: { excerpt: string }) => hit.excerpt === original),
+    assistant: assistant.matches.some((hit: { excerpt: string; message_ref?: string }) => hit.excerpt === reply && hit.message_ref === message_ref),
+    copies: copies.matches.length, recalled: JSON.stringify(context.history_recall)?.includes(original) ?? false },
+  { btc: true, assistant: true, copies: 3, recalled: true });
+});
+
 test("Session history gives separate bounded Episode and Watch projections with pinned versions", t => {
   const app = setup_for_tests(t);
   const version = create_history_version(app);
