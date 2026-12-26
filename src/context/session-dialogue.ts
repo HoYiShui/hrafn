@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { api_principal, restore_user_message } from "../adapters/http/protocol.js";
 import { session_listing, session_messages_request, type SessionListing, type SessionMessage, type SessionMessagesPage } from "../contracts/session-dialogue.js";
@@ -13,6 +14,10 @@ const operator_sessions = `FROM conversation_scopes c JOIN trading_sessions s ON
     s.route_json->>'$.channel'='http' OR EXISTS (
       SELECT 1 FROM inbox_events e WHERE e.scope_id=c.id AND ${operator_input}))`;
 const principal = JSON.stringify(api_principal);
+
+export function can_read_client_session(db: DatabaseSync, session_ref: string): boolean {
+  return !!db.prepare(`SELECT 1 ${operator_sessions} AND s.id=:session_ref`).get({ principal, session_ref });
+}
 const message_row = z.object({
   event_ref: z.uuid(), request_id: z.string(), seq: z.int().positive(), received_at_ms: z.int(), input_text: z.string(),
 });

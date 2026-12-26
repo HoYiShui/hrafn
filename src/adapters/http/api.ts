@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import type { SessionRuntime } from "../../bootstrap/session-runtime.js";
 import { read_grant_confirmation } from "../../contracts/account-read.js";
+import { chart_fill_query } from "../../context/chart-fills.js";
 import { session_messages_query } from "../../contracts/session-dialogue.js";
 import { history_cursor_payload, session_history_cursor, session_history_limit } from "../../contracts/session-history.js";
 import { create_session, session_command } from "../../contracts/session.js";
@@ -91,6 +92,17 @@ export async function route_api_request(
   if (pathname === "/v1/sessions" && method === "GET") {
     if (has_query) reject_http(400, "INVALID_QUERY");
     return { status: 200, body: await db.execute("list_client_sessions", undefined, signal) };
+  }
+  const chart_fills = /^\/v1\/sessions\/([^/]+)\/chart-fills$/.exec(pathname);
+  if (chart_fills && method === "GET") {
+    const ref = z.uuid().safeParse(chart_fills[1]);
+    if (!ref.success) reject_http(404, "NOT_FOUND");
+    const query = chart_fill_query.safeParse({ instrument: search_params.get("instrument"),
+      from_ms: search_params.get("from_ms"), through_ms: search_params.get("through_ms") });
+    if (!query.success || search_params.size !== 3) reject_http(400, "INVALID_QUERY");
+    const body = await db.execute("list_chart_fills", { session_ref: ref.data, ...query.data }, signal);
+    if (!body) reject_http(404, "NOT_FOUND");
+    return { status: 200, body };
   }
   const messages = /^\/v1\/sessions\/([^/]+)\/messages$/.exec(pathname);
   if (messages && method === "GET") {

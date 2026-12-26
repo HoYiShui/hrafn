@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { step_operations } from "../agent/loop.js";
 import { session_dialogue_operations } from "../context/session-dialogue.js";
+import { list_chart_fills } from "../context/chart-fills.js";
 import { health_operations } from "../delivery/health.js";
 import { outbox_operations } from "../delivery/outbox-store.js";
 import { client_scope_operations } from "../runtime/client-scopes.js";
@@ -31,6 +32,7 @@ export const database_operations = {
   ...general_operations,
   ...client_scope_operations,
   ...session_dialogue_operations,
+  list_chart_fills,
   ...session_progress_operations,
   ...health_operations,
   ...outbox_operations,
