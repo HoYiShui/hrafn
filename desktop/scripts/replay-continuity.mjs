@@ -1,7 +1,8 @@
 // Run in desktop/ after building the replay-gpu window example.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
 import { mkdtemp } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -10,27 +11,33 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const root = await mkdtemp(resolve('target/continuity-'));
-const [session, other, token, earlier, later, reply, oldMemory, newMemory, watch, notice, episode, fill, drawing] =
-  Array.from({ length: 13 }, randomUUID);
+// Use the actual Core read model before and after closure. Only the transport, prices,
+// watch and episode are fabricated here. The source messages and their links are not.
+const projection = execFileSync(process.execPath, ['--import', 'tsx', '--test', '--test-name-pattern=Desktop shows original',
+  'tests/scenarios/watch-market-siblings.test.ts'], { cwd: fileURLToPath(new URL('../../', import.meta.url)),
+  env: { ...process.env, HRAFN_REPLAY_MEMORY_PAGES: '1' }, encoding: 'utf8' });
+const [initialPage, closedPage] = Array.from(projection.matchAll(/HRAFN_REPLAY_PAGE ([a-zA-Z0-9+/=]+)/g),
+  match => JSON.parse(Buffer.from(match[1], 'base64').toString()));
+assert.equal(initialPage.length, 2);
+assert.equal(closedPage.length, 3);
+const [older, newer] = initialPage;
+const closed = closedPage[2];
+const { session_ref: session, event_ref: earlier } = older;
+const { event_ref: later, text: newQuote } = newer;
+const reply = newer.evidence.reply_ref;
+const oldMemory = older.evidence.memories[0].record_ref;
+const newMemory = newer.evidence.memories[0].record_ref;
+const oldSource = { event_ref: earlier, seq: older.seq };
+const newSource = { event_ref: later, seq: newer.seq };
+let showClosure = false;
+const [other, token, watch, notice, episode, fill, drawing] = Array.from({ length: 7 }, randomUUID);
 const hour = 3_600_000;
 const cutoff = Math.floor(Date.now() / hour) * hour;
 const fillTime = cutoff - hour - 2000;
-const oldSource = { event_ref: earlier, seq: 2 };
-const newSource = { event_ref: later, seq: 5 };
-const oldQuote = '盘中刺穿少提醒，小时收盘没收回来再叫我。';
-const newQuote = '补充一下，出现新反证还是要提醒。';
-const result = { state: 'reply', text: '已保存你对这项观察的提醒要求。' };
-const message = (source, text, evidence) => ({ session_ref: session, ...source, text, discussion: null,
-  request_id: `synthetic-${source.seq}`, received_at_ms: cutoff, result, evidence });
-const older = message(oldSource, oldQuote, { memories: [{ record_ref: oldMemory, revision: 1,
-  state: 'revised', content: '同类刺穿等小时收盘后再报告。', quote: oldQuote, sources: [oldSource], successor: newSource }] });
-const newer = message(newSource, newQuote, { reply_ref: reply, memories: [{ record_ref: newMemory, revision: 2,
-  state: 'saved', content: '同类盘中波动保持静默。出现新反证时解释变化并提醒。', quote: newQuote,
-  sources: [newSource], previous: oldSource }] });
 const watchRow = { watch_ref: watch, revision: 3, kind: 'observation', status: 'active', capability_status: 'available',
   trigger: 'candle_close', condition: '检查小时收盘能否站回 49,400。', purpose: '观察 BTC 区间下沿', checked_slot_ms: cutoff,
   origin: oldSource, episode_ref: episode };
-const follow = { input_ref: randomUUID(), message_ref: notice, seq: 4, delivery: 'sent', semantic_status: 'processed',
+const follow = { input_ref: randomUUID(), message_ref: notice, seq: 7, delivery: 'sent', semantic_status: 'processed',
   queued_at_ms: cutoff, received_at_ms: cutoff, text: 'BTC 小时线收于 49,340，仍低于区间下沿 49,400。',
   event: { kind: 'market_observation', slot_ms: cutoff, checks: [{ watch_ref: watch, disposition: 'triggered',
     sample: { status: 'current', instrument: 'BTC', interval: '1h', close: '49340', source_time_ms: cutoff, observed_at_ms: cutoff } }],
@@ -60,10 +67,21 @@ const server = createServer((req, res) => {
     const interval = url.searchParams.get('interval');
     const duration = { '1h': hour, '15m': hour / 4 }[interval];
     assert(duration && limit > 0 && limit <= 100);
-    const candles = Array.from({ length: limit }, (_, i) => ({
-      open_time_ms: end - (limit - i) * duration, close_time_ms: end - (limit - i - 1) * duration,
-      open: '49321', high: '49441', low: '49233', close: '49340', volume: '32',
-    }));
+    // Derive bars from absolute time, keeping overlap identical across paging and replay.
+    function price(time) {
+      const h = (time - cutoff) / hour;
+      if (h === 0) return 49340;
+      if (h === -1) return 49321;
+      return Math.round(49375 - h * 2 + 121*Math.sin(h*.13) + 47*Math.sin(h*.53) + 22*Math.sin(h*1.79));
+    }
+    const candles = Array.from({ length: limit }, (_, i) => {
+      const start = end - (limit-i)*duration;
+      const path = Array.from({length: duration/(hour/4)+1}, (_, k) => price(start+k*hour/4));
+      const high = start+duration === cutoff ? 49441 : Math.max(...path)+15;
+      const low = start === cutoff-hour ? 49233 : Math.min(...path)-12;
+      return { open_time_ms: start, close_time_ms: start+duration, open: String(path[0]), high: String(high),
+        low: String(low), close: String(path.at(-1)), volume: String(32*duration/hour) };
+    });
     return send({ kind: 'candles', venue: 'hyperliquid', network: 'MAINNET', instrument: 'BTC', instrument_type: 'perpetual',
       basis: 'perpetual_trade_ohlcv', interval, as_of_ms: end, observed_at_ms: cutoff, requested_count: limit,
       status: 'current', source_time_ms: end, forming_excluded: false, missing_count: 0, candles });
@@ -77,7 +95,7 @@ const server = createServer((req, res) => {
       const olderPage = before > 0 && before <= newSource.seq;
       if (enabled && olderPage) olderReads++;
       const rows = enabled ? (olderPage ? [oldEvidenceAllowed ? older : { ...older, evidence: undefined }]
-        : [legacy ? { ...newer, evidence: undefined } : newer]) : [];
+        : showClosure ? closedPage.slice(1) : [legacy ? { ...newer, evidence: undefined } : newer]) : [];
       return send({ session_ref: sid, name: enabled ? '区间观察与复盘' : '独立会话', messages: rows,
         next_before: enabled && !olderPage ? newSource.seq : null });
     }
@@ -100,8 +118,8 @@ const server = createServer((req, res) => {
   if (url.pathname.startsWith('/v1/results/')) {
     if (phase === 'revoked') return send({}, 403);
     resultReads++;
-    const event_ref = url.pathname.endsWith('synthetic-2') ? earlier : later;
-    return send({ kind: 'result', event_ref, ...result });
+    const row = closedPage.find(item => url.pathname.endsWith(item.request_id)) ?? newer;
+    return send({ kind: 'result', event_ref: row.event_ref, ...row.result });
   }
   return send({}, 404);
 });
@@ -168,6 +186,17 @@ try {
   await inspect(`button,watch-source-${watch}`, 'wait,300', shot('09-narrow-original'));
   assert.equal((await inspect()).dialogue_target, earlier);
 
+  showClosure = true;
+  await until(s => s.messages === 3 && s.expanded_evidence.some(item => item.input === later && item.memories[0]?.[0] === 'revised'), 'Core closure received');
+  await inspect(`button,memory-source-${oldMemory}-0`, 'wait,350');
+  await until(s => s.dialogue_target === later, 'move from original to revised card');
+  await inspect(`button,memory-source-${newMemory}-1`, 'wait,350');
+  await until(s => s.dialogue_target === closed.event_ref, 'jump to closure');
+  const closure = await inspect(`button,dialogue-evidence-${closed.event_ref}`, shot('09b-closed-memory'));
+  assert(closure.expanded_evidence.some(item => item.input === closed.event_ref && item.memories[0]?.[0] === 'closed' && item.memories[0][2] === closed.text));
+  await inspect(`button,memory-source-${closed.evidence.memories[0].record_ref}-0`);
+  await until(s => s.dialogue_target === later, 'return from closure');
+  showClosure = false;
   legacy = true;
   oldEvidenceAllowed = false;
   await until(s => [earlier, later].every(event => s.expanded_evidence.some(item =>
