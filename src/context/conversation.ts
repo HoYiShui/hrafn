@@ -58,6 +58,8 @@ type SessionContextReader = {
   checking_memories: Set<string>;
   memory_dependencies?: MemoryDependencies | undefined;
   validation: ContextValidation;
+  has_memory_revisions?: boolean;
+  memory_views: Map<string, ReadonlySet<string>>;
   reply_statuses: Map<string, boolean>;
   chart_reply_drawings: Map<string, ChartDrawing[] | undefined>;
 };
@@ -164,6 +166,11 @@ function prepare_model_record_queries(db: DatabaseSync) {
     JOIN context_records r ON r.id=src.id AND r.kind<>'recap'
     JOIN context_records p ON p.id=l.target_record_id WHERE l.relation='derived_from' OR (
       r.content_json->>'$.model_assessment'=1 AND l.relation IN ('supports','contradicts'))
+    UNION
+    SELECT p.id,1 FROM sources src JOIN context_records r ON r.id=src.id
+    JOIN context_records p ON p.id=r.supersedes_id AND p.kind='memory' AND p.session_id=r.session_id
+    WHERE r.kind='memory' AND r.source='agent' AND r.content_json->>'$.target.kind' IN ('replace','close')
+      AND r.content_json->>'$.target.record_ref'=p.id AND r.content_json->>'$.target.expected_revision'=p.revision
   ) SELECT r.id record_ref,r.kind,r.source,r.session_id,r.account_id,r.scope_json,sources.historical_target,
       CASE WHEN r.kind='recap' THEN r.content_json END recap_json,r.content_json->>'$.input_ref' input_ref,
       -- The agent writer persists exact versions in the body and a derived_from link per source record.
@@ -632,6 +639,7 @@ function create_session_context_reader(db: DatabaseSync, session: string, valida
   const reader: SessionContextReader = {
     checking_memories: new Set(),
     validation,
+    memory_views: new Map(),
     reply_statuses: new Map(),
     chart_reply_drawings: new Map(),
     get_watch_closes: create_delivered_watch_close_reader(db, session, read => memoize_watch_read(() => reader, read),
@@ -662,7 +670,7 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
   { historical = false }: { historical?: boolean } = {}) {
   const { order_recovery } = validation;
   const reply_statuses = !batch && validation === reader.validation ? reader.reply_statuses : undefined;
-  const memory_views = new Map<string, ReadonlySet<string>>();
+  const { memory_views } = reader;
   const readable_discussion = db.prepare(`SELECT e.source,e.payload_json->>'$.text' text FROM inbox_events a
     JOIN conversation_scopes c ON c.id=a.scope_id AND c.kind='session' AND c.session_id=?
     JOIN inbox_events e ON ${prior_user_discussion}
@@ -670,10 +678,15 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
   const pending = contexts.map(snapshot => ({ active, snapshot, model_call_ref, historical }));
   const checked_replies = new Set<string>();
   for (const { active, snapshot, model_call_ref, historical } of pending) {
-    let memory_successors = model_call_ref ? memory_views.get(model_call_ref) : undefined;
-    if (model_call_ref && !memory_successors) {
-      memory_successors = list_model_memory_successors(db, session, active, model_call_ref, { historical });
-      memory_views.set(model_call_ref, memory_successors);
+    let memory_successors: ReadonlySet<string> | undefined;
+    if (model_call_ref && (reader.has_memory_revisions ??= !!db.prepare(`SELECT 1 FROM context_records
+      WHERE session_id=? AND kind='memory' AND supersedes_id IS NOT NULL LIMIT 1`).get(session))) {
+      const view_key = `${model_call_ref}:${historical}`;
+      memory_successors = memory_views.get(view_key);
+      if (!memory_successors) {
+        memory_successors = list_model_memory_successors(db, session, active, model_call_ref, { historical });
+        memory_views.set(view_key, memory_successors);
+      }
     }
     const read_record = (db: DatabaseSync, session: string, source: RecordSource, active: string, history_at?: number) =>
       get_session_record(db, session, reader, source, active, batch, validation, history_at, memory_successors);

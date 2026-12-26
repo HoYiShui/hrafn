@@ -263,7 +263,7 @@ export type EvidenceContent = Readonly<{
     | Readonly<{ kind: "not_applicable"; reason: string }>;
   verification: Readonly<{ kind: "unverified"; limitations: string }>
     | Readonly<{ kind: "checked"; method: string; checked_claim: string; limitations: string }>;
-  assessments: readonly Readonly<{ relation: "supports" | "contradicts"; target: EvidenceTarget }>[];
+  assessments: readonly Readonly<{ relation: "supports" | "contradicts"; target: EvidenceTarget; reason?: string }>[];
   dependents: readonly EvidenceTarget[];
 }>;
 export type EvidenceArgs = Readonly<{ kind: "evidence"; content: EvidenceContent }>
@@ -275,9 +275,15 @@ export type EvidenceReceipt = Readonly<{ record_ref: ContextRecordRef; revision:
     notification: Readonly<{ kind: "queued"; message_ref: MessageRef }>
       | Readonly<{ kind: "not_required"; reason: string }> }>[] }>;
 
-export type MemoryArgs = Readonly<{
-  target: ContextTarget; sources: NonEmpty<SourceVersion>; content: string;
+type QuotedMemory = Readonly<{ sources: readonly [Readonly<{ kind: "current_input" }>]; quote: string }>;
+type MemoryRevisionTarget<Kind extends "replace" | "close"> = Readonly<{
+  kind: Kind; record_ref: ContextRecordRef; expected_revision: Revision;
 }>;
+export type MemoryArgs = Readonly<{ target: ContextTarget; sources: NonEmpty<SourceVersion>; content: string }>
+  | (QuotedMemory & Readonly<{ target: Readonly<{ kind: "create" }>; content: string;
+    watch_feedback?: Readonly<{ watch_ref: WatchRef; expected_revision: Revision; quote: string }> }>)
+  | (QuotedMemory & Readonly<{ target: MemoryRevisionTarget<"replace">; content: string }>)
+  | (QuotedMemory & Readonly<{ target: MemoryRevisionTarget<"close"> }>);
 export type ObservationWatchDraft = Readonly<{
   kind: "observation"; system_version_ref: SystemVersionRef;
   scope: ArrangementIntent["scope"]; condition: string; purpose: string;

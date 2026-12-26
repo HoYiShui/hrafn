@@ -189,13 +189,14 @@ export const session_request = z.discriminatedUnion("tool_name", [
 ]);
 export type SessionTool = z.infer<typeof session_request>;
 export const watch_registration_receipt = z.strictObject({ watch_ref: z.uuid(), revision: z.int().positive(), registration: z.literal("pending") });
+export const record_evidence_receipt = reference.extend({ affected_sessions: z.array(z.strictObject({ session_ref: z.uuid(), input_ref: z.uuid(),
+  notification: z.strictObject({ kind: z.literal("queued"), message_ref: z.uuid() }) })).max(1) });
 const result = z.union([
   public_market_result, chart_context_result, chart_drawing_result,
   z.strictObject({ kind: z.literal("done"), input_ref: z.uuid(), message_refs: z.array(z.uuid()).max(1) }),
   z.strictObject({ kind: z.literal("blocking_clarification"), clarification_ref: z.uuid(), targets, question_message_ref: z.uuid() }),
   z.strictObject({ closures: z.array(z.strictObject({ clarification_ref: z.uuid(), resolved_by_input_ref: z.uuid() })).min(1) }),
-  reference, reference.extend({ affected_sessions: z.array(z.strictObject({ session_ref: z.uuid(), input_ref: z.uuid(),
-    notification: z.strictObject({ kind: z.literal("queued"), message_ref: z.uuid() }) })).max(1) }),
+  reference, record_evidence_receipt,
   watch_registration_receipt,
   z.strictObject({ watch_ref: z.uuid(), revision: z.int().positive(), status: z.literal("cancelled") }),
   z.strictObject({ context_json: z.string() }),

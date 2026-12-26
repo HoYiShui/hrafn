@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { restore_user_message } from "../adapters/http/protocol.js";
 import type { Evidence, EvidenceTarget } from "../contracts/evidence.js";
 import { refuse_session_command, type SessionInput, type SessionResult } from "../contracts/session.js";
 import { enqueue_follow_up } from "../watch/events.js";
@@ -116,9 +117,12 @@ export function record_evidence(db: DatabaseSync, input: SessionInput, args: Evi
   const payload: unknown = JSON.parse(z.string().parse(origin.payload_json));
   const statement = from_input && source === "user" ? user_statement.safeParse(payload) : undefined;
   if (statement && !statement.success) return denied;
+  const original = source === "watch" ? payload : model && input.channel === "http" && statement?.data !== undefined
+    ? restore_user_message(statement.data).text : statement?.data;
+  if (from_input && original === null) return denied;
   const saved = { ...args, input_ref, source, received_at_ms: origin.received_at, verification_by: source,
     ...(model && content.assessments.length > 0 && { model_assessment: true }),
-    ...(from_input && { original: source === "watch" ? payload : statement?.data }),
+    ...(from_input && { original }),
     boundary: "来源陈述按原样保存，未独立核实。未知不等于反证。" };
   db.prepare(`INSERT INTO context_records (id,kind,session_id,supersedes_id,scope_json,source,revision,
     content_json,schema_version,observed_at,created_at) VALUES (?,?,?,?,?,?,?, ?,1,?,?)`)

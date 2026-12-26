@@ -3,12 +3,12 @@ import type { MessageParam } from "@anthropic-ai/sdk/resources/messages";
 import { z } from "zod";
 import { is_discussion_input, is_discussion_only_input } from "../adapters/http/protocol.js";
 import type { MessagesRequest } from "../adapters/llm/messages.js";
-import { build_session_context, get_input_memory_failure, get_session_basis, get_session_input,
+import { build_session_context, can_reference_current_record, get_input_memory_failure, get_session_basis, get_session_input,
   is_input_memory_current, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
 import { list_input_watch_cancellations } from "../context/session-results.js";
 import { list_input_watch_registrations } from "../context/session-search.js";
 import { is_watch_proposal_read_current } from "../context/watch-closes.js";
-import { parse_session_reply, watch_registration_receipt } from "../contracts/conversation.js";
+import { parse_session_reply, record_evidence_receipt, watch_registration_receipt } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result } from "../contracts/market.js";
 import type { ModelPreferences } from "../contracts/preferences.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
@@ -102,6 +102,10 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
       }
       const ref = refs[index];
       if (!result.is_error && tool?.tool_name === "record_memory" && (!ref || !is_input_memory_current(db, active, ref.tool_call_ref))) return false;
+      if (!result.is_error && tool?.tool_name === "record_evidence") {
+        const receipt = record_evidence_receipt.safeParse(saved);
+        if (!receipt.success || !can_reference_current_record(db, session_ref, receipt.data, active)) return false;
+      }
       return is_session_context_result_current(db, session_ref, active, saved)
         || is_session_context_result_current(db, session_ref, active, saved, model_call_ref);
     })) {
