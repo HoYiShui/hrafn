@@ -440,6 +440,7 @@ mod api;
 mod chart;
 mod desktop;
 mod launch;
+mod palette;
 mod window_replay;
 
 use core_graphics::{geometry::CGRect, window};
@@ -485,6 +486,12 @@ fn capture(win: &Window, path: &Path) {
 }
 
 fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Instant> {
+    if let Some(stroke) = cmd.strip_prefix("stroke,") {
+        let keystroke = Keystroke::parse_with_os(stroke, OperatingSystem::Mac).unwrap();
+        window.dispatch_keystroke(keystroke.clone(), cx);
+        window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+        return None;
+    }
     let mut args = cmd.split(',');
     let action = args.next().unwrap();
     if action == "stroke" {
@@ -506,7 +513,8 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
                 "shift-enter" => Keystroke::parse("shift-enter").unwrap(),
                 "tab" => Keystroke::parse("tab").unwrap(),
                 "cmd-k" => Keystroke::parse("cmd-k").unwrap(),
-                key @ ("cmd-f" | "cmd-l") => Keystroke::parse(key).unwrap(),
+                "cmd-f" => Keystroke::parse("cmd-f").unwrap(),
+                "cmd-l" => Keystroke::parse("cmd-l").unwrap(),
                 "escape" => Keystroke::parse("escape").unwrap(),
                 "down" => Keystroke::parse("down").unwrap(),
                 "up" => Keystroke::parse("up").unwrap(),
@@ -681,6 +689,28 @@ fn main() {
                 }
                 if let Some(assertion) = command.strip_prefix("nav,") {
                     desktop.update(cx, |app, window, cx| app.assert_navigation_for_replay(assertion, window, cx)).unwrap();
+                    continue;
+                }
+                #[cfg(feature = "replay-gpu")]
+                if let Some(assertion) = command.strip_prefix("appearance,") {
+                    let fields: Vec<_> = assertion.split(',').collect();
+                    let [choice, mode, open] = fields.as_slice() else { panic!("{command}") };
+                    desktop.update(cx, |app, window, cx| {
+                        app.assert_appearance_for_tests(choice, mode, open.parse().unwrap(), window, cx);
+                    }).unwrap();
+                    println!("PASS {command}");
+                    continue;
+                }
+                #[cfg(feature = "replay-gpu")]
+                if let Some(mode) = command.strip_prefix("native-appearance,") {
+                    let appearance = match mode {
+                        "light" => Some(WindowAppearance::Light),
+                        "dark" => Some(WindowAppearance::Dark),
+                        "system" => None,
+                        _ => panic!("{command}"),
+                    };
+                    // Change only the replay application's native appearance to exercise the observer.
+                    cx.update(|cx| cx.set_window_appearance(appearance));
                     continue;
                 }
                 if let Some(assertion) = command.strip_prefix("assert,") {

@@ -221,7 +221,8 @@ impl Desktop {
     }
 
     pub(in crate::desktop) fn watch_standalone(&self, cx: &Context<Self>) -> Option<Div> {
-        let card = self.follow_up_group(self.current, None, None, &cx.entity())?;
+        let card =
+            self.follow_up_group(self.current, None, None, &cx.entity(), Palette::get(cx))?;
         Some(
             div()
                 .flex()
@@ -238,6 +239,7 @@ impl Desktop {
         index: usize,
         n: usize,
         desktop: &Entity<Self>,
+        p: &'static Palette,
     ) -> Option<Div> {
         if n != 0 {
             return None;
@@ -249,7 +251,7 @@ impl Desktop {
             .identity
             .as_ref()?
             .seq;
-        self.follow_up_group(index, None, Some(first), desktop)
+        self.follow_up_group(index, None, Some(first), desktop, p)
     }
 
     pub(in crate::desktop) fn watch_after_message(
@@ -257,6 +259,7 @@ impl Desktop {
         index: usize,
         n: usize,
         desktop: &Entity<Self>,
+        p: &'static Palette,
     ) -> Option<Div> {
         let messages = &self.sessions[index].conversation.messages;
         let after = messages[n].identity.as_ref()?.seq;
@@ -264,7 +267,7 @@ impl Desktop {
             .get(n + 1)
             .and_then(|m| m.identity.as_ref())
             .map(|id| id.seq);
-        self.follow_up_group(index, Some(after), before, desktop)
+        self.follow_up_group(index, Some(after), before, desktop, p)
     }
 
     // Consecutive observations share one summary. The panel always lists every original.
@@ -274,6 +277,7 @@ impl Desktop {
         after: Option<i64>,
         before: Option<i64>,
         desktop: &Entity<Self>,
+        p: &'static Palette,
     ) -> Option<Div> {
         let session = self.sessions.get(index).filter(|s| s.ready)?;
         let panel = &session.watch;
@@ -322,7 +326,7 @@ impl Desktop {
         let header = row()
             .min_w_0()
             .gap(px(4.))
-            .child(bell(if unread { ACCENT } else { MUTED }))
+            .child(bell(if unread { p.accent } else { p.muted }))
             .child(
                 div()
                     .min_w_0()
@@ -331,11 +335,11 @@ impl Desktop {
                     .text_size(px(13.))
                     .line_height(px(20.))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(if unread { ACCENT } else { MUTED }))
+                    .text_color(rgb(if unread { p.accent } else { p.muted }))
                     .child(caption),
             )
             .child(
-                button(format!("watch-open-{message}"), false)
+                button(p, format!("watch-open-{message}"), false)
                     .h(px(24.))
                     .px(px(5.))
                     .text_size(px(12.))
@@ -350,7 +354,7 @@ impl Desktop {
                     }),
             )
             .child(
-                button(format!("watch-toggle-{message}"), false)
+                button(p, format!("watch-toggle-{message}"), false)
                     .h(px(24.))
                     .px(px(5.))
                     .text_size(px(12.))
@@ -377,7 +381,7 @@ impl Desktop {
             .min_w_0()
             .flex_shrink_0()
             .rounded(px(9.))
-            .bg(rgb(if unread { 0xf1f3ff } else { SUBTLE }))
+            .bg(rgb(if unread { p.accent_fill } else { p.subtle }))
             .px(px(10.))
             .py(px(5.))
             .child(header);
@@ -388,12 +392,14 @@ impl Desktop {
                     .w_full()
                     .line_clamp(2)
                     .whitespace_normal()
-                    .text_color(rgb(INK))
+                    .text_color(rgb(p.text))
                     .text_size(px(13.))
                     .line_height(px(19.))
                     .child(summary),
             );
-            let mut links = self.watch_drawing_links(index, message, desktop).peekable();
+            let mut links = self
+                .watch_drawing_links(index, message, desktop, p)
+                .peekable();
             if links.peek().is_some() {
                 card = card.child(
                     div()

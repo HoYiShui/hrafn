@@ -1,5 +1,5 @@
 use super::{
-    layout::{ACCENT, INK, LINE, MUTED, WHITE, button, row},
+    layout::{button, row},
     *,
 };
 use ely_core::primitives::{FocusScope, Tooltip};
@@ -145,7 +145,8 @@ impl Desktop {
     }
 
     pub(super) fn trade_replay_button(&self, cx: &Context<Self>) -> Stateful<Div> {
-        button("trade-replay", false)
+        let p = Palette::get(cx);
+        button(p, "trade-replay", false)
             .child("逐根回放")
             .tooltip(Tooltip::text("从当前视口左侧第一根已收盘 K 线开始"))
             .on_click(cx.listener(|app, _, window, cx| app.start_trade_replay(None, window, cx)))
@@ -156,6 +157,7 @@ impl Desktop {
         replay: &TradeReplay,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let p = Palette::get(cx);
         let chart = replay.chart.read(cx);
         let clock = Timestamp::from_millisecond(replay.clock.cursor_ms).expect("candle timestamp");
         let can_step = replay.clock.next_close().is_some();
@@ -166,8 +168,9 @@ impl Desktop {
             let second = bars[1].time.as_millisecond();
             first <= right && second >= left && second - first != chart.interval_ms
         });
-        let play = button("replay-play", playing).child(if playing { "暂停" } else { "播放" });
-        let step = button("replay-step", false).child("下一根");
+        let play =
+            button(p, "replay-play", playing).child(if playing { "暂停" } else { "播放" });
+        let step = button(p, "replay-step", false).child("下一根");
         let (play, step) = if can_step {
             (
                 play.on_click(cx.listener(|app, _, _, cx| app.toggle_trade_replay(cx))),
@@ -187,9 +190,9 @@ impl Desktop {
                     .size_full()
                     .flex()
                     .flex_col()
-                    .bg(rgb(WHITE))
+                    .bg(rgb(p.background))
                     .font_family("Geist")
-                    .text_color(rgb(INK))
+                    .text_color(rgb(p.text))
                     .on_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key == "escape" {
                             app.exit_trade_replay(window, cx);
@@ -204,16 +207,16 @@ impl Desktop {
                             .pl(px(94.))
                             .gap(px(12.))
                             .border_b_1()
-                            .border_color(rgb(LINE))
+                            .border_color(rgb(p.border))
                             .child(div().font_weight(FontWeight::BOLD).child("交易复盘"))
                             .child(
                                 div()
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(p.muted))
                                     .text_sm()
                                     .child(self.sessions[self.current].name.clone()),
                             )
                             .child(div().flex_1())
-                            .child(button("replay-exit", false).child("退出回放").on_click(
+                            .child(button(p, "replay-exit", false).child("退出回放").on_click(
                                 cx.listener(|app, _, window, cx| app.exit_trade_replay(window, cx)),
                             )),
                     )
@@ -224,7 +227,7 @@ impl Desktop {
                             .px(px(16.))
                             .gap(px(8.))
                             .border_b_1()
-                            .border_color(rgb(LINE))
+                            .border_color(rgb(p.border))
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -233,7 +236,7 @@ impl Desktop {
                             .child(
                                 div()
                                     .text_sm()
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(p.muted))
                                     .child(Interval::from_ms(chart.interval_ms).unwrap().label()),
                             )
                             .child(play)
@@ -241,16 +244,21 @@ impl Desktop {
                             .child(
                                 div()
                                     .text_sm()
-                                    .text_color(rgb(ACCENT))
+                                    .text_color(rgb(p.accent))
                                     .child(format!("{} UTC", clock.strftime("%Y-%m-%d %H:%M"))),
                             )
                             .when(!can_step, |r| {
                                 r.child(
-                                    div().text_sm().text_color(rgb(MUTED)).child("已到最后一根"),
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(p.muted))
+                                        .child("已到最后一根"),
                                 )
                             })
                             .when(gap, |r| {
-                                r.child(div().text_sm().text_color(rgb(MUTED)).child("行情有缺口"))
+                                r.child(
+                                    div().text_sm().text_color(rgb(p.muted)).child("行情有缺口"),
+                                )
                             }),
                     )
                     .child(
@@ -271,6 +279,7 @@ impl Desktop {
         replay: bool,
         cx: &Context<Self>,
     ) -> Div {
+        let p = Palette::get(cx);
         let chart = entity.read(cx);
         let fills = &chart.fills;
         if fills.page.fills.is_empty() && !fills.unavailable && !replay {
@@ -283,9 +292,9 @@ impl Desktop {
             .gap_x(px(8.))
             .px(px(8.))
             .border_t_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(p.border))
             .text_sm()
-            .text_color(rgb(MUTED));
+            .text_color(rgb(p.muted));
         if fills.unavailable {
             return panel.child("成交暂不可读");
         }
@@ -296,7 +305,7 @@ impl Desktop {
         let next = entity.clone();
         panel = panel
             .child(
-                button("fill-previous", false)
+                button(p, "fill-previous", false)
                     .px(px(5.))
                     .child("‹")
                     .aria_label("上一笔成交")
@@ -313,7 +322,7 @@ impl Desktop {
                 if fills.page.truncated { "+" } else { "" }
             )))
             .child(
-                button("fill-next", false)
+                button(p, "fill-next", false)
                     .px(px(5.))
                     .child("›")
                     .aria_label("下一笔成交")
@@ -332,9 +341,9 @@ impl Desktop {
             );
             let side = fill.side.label();
             let color = if matches!(fill.side, crate::api::fills::FillSide::Buy) {
-                layout::POSITIVE
+                p.positive
             } else {
-                layout::NEGATIVE
+                p.negative
             };
             panel = panel
                 .child(
@@ -348,7 +357,7 @@ impl Desktop {
                 .child(div().child(format!("数量 {}", fill.quantity)))
                 .child(div().child(format!("手续费 {} {}", fill.fee, fill.fee_asset)))
                 .child(
-                    button("fill-source", false)
+                    button(p, "fill-source", false)
                         .px(px(5.))
                         .child("来源")
                         .tooltip(Tooltip::text(source)),
@@ -359,7 +368,7 @@ impl Desktop {
                 && self.sessions[self.current].can_start_trade_replay()
             {
                 panel = panel.child(
-                    button("replay-from-fill", false)
+                    button(p, "replay-from-fill", false)
                         .child("从此处回放")
                         .on_click(cx.listener(move |app, _, window, cx| {
                             app.start_trade_replay(Some(start), window, cx)

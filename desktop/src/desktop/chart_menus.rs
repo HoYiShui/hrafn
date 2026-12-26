@@ -1,16 +1,17 @@
 use super::*;
 
-fn heading(text: &'static str) -> Div {
+fn heading(p: &'static Palette, text: &'static str) -> Div {
     div()
         .h(px(22.))
         .text_size(px(11.))
-        .text_color(rgb(MUTED))
+        .text_color(rgb(p.muted))
         .child(text)
 }
 
 pub(super) fn instruments(current: Instrument, compact: bool, cx: &Context<Desktop>) -> Popover {
+    let p = Palette::get(cx);
     let desktop = cx.weak_entity();
-    let trigger = button("chart-instrument", false)
+    let trigger = button(p, "chart-instrument", false)
         .role(Role::Button)
         .aria_label("切换交易对")
         .tooltip(Tooltip::text("切换交易对"))
@@ -20,7 +21,7 @@ pub(super) fn instruments(current: Instrument, compact: bool, cx: &Context<Deskt
         .w(px(if compact { 48. } else { 62. }))
         .px_0()
         .gap(px(3.))
-        .text_color(rgb(INK))
+        .text_color(rgb(p.text))
         .font_weight(FontWeight::BOLD)
         .child(current.label())
         .child("⌄");
@@ -33,7 +34,7 @@ pub(super) fn instruments(current: Instrument, compact: bool, cx: &Context<Deskt
                 .flex()
                 .flex_col()
                 .gap(px(3.))
-                .child(heading("永续合约"));
+                .child(heading(p, "永续合约"));
             for instrument in Instrument::ALL {
                 let desktop = desktop.clone();
                 let close = close.clone();
@@ -44,7 +45,7 @@ pub(super) fn instruments(current: Instrument, compact: bool, cx: &Context<Deskt
                     Instrument::Sol => "Solana",
                 };
                 content = content.child(
-                    button(instrument.label(), active)
+                    button(p, instrument.label(), active)
                         .w_full()
                         .h(px(34.))
                         .justify_start()
@@ -70,9 +71,10 @@ pub(super) fn instruments(current: Instrument, compact: bool, cx: &Context<Deskt
 }
 
 pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &App) -> Popover {
+    let p = Palette::get(cx);
     let chart = entity.clone();
     let opening = entity.clone();
-    let trigger = button("indicator-trigger", c.indicators.active())
+    let trigger = button(p, "indicator-trigger", c.indicators.active())
         .role(Role::Button)
         .aria_label("技术指标")
         .tab_index(0)
@@ -96,7 +98,7 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
         move |_, _, cx| {
             let option = |id: &'static str, title: &'static str, on, set: fn(&mut Chart, bool)| {
                 let target = chart.clone();
-                button(id, on)
+                button(p, id, on)
                     .flex_1()
                     .h(px(32.))
                     .justify_start()
@@ -113,11 +115,11 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
             let preset =
                 |id: &'static str, value: String, hint: &'static str, next: fn(&mut Chart)| {
                     let target = chart.clone();
-                    button(id, false)
+                    button(p, id, false)
                         .h(px(28.))
                         .px(px(5.))
                         .text_size(px(11.))
-                        .bg(rgb(0xf3f5f9))
+                        .bg(rgb(p.subtle))
                         .tooltip(Tooltip::text(hint))
                         .child(format!("{value}  ›"))
                         .on_click(move |_, _, cx| {
@@ -143,7 +145,7 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
                 .flex()
                 .flex_col()
                 .gap(px(3.))
-                .child(heading("主图 · 已收盘 K 线"))
+                .child(heading(p, "主图 · 已收盘 K 线"))
                 .child(
                     option("study-ema", "EMA  指数均线", c.show_ema, |c, v| {
                         c.show_ema = v
@@ -179,8 +181,8 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
                     c.show_volume,
                     |c, v| c.show_volume = v,
                 ))
-                .child(div().h(px(1.)).bg(rgb(LINE)).my(px(5.)))
-                .child(heading("副图 · 共用时间轴"))
+                .child(div().h(px(1.)).bg(rgb(p.border)).my(px(5.)))
+                .child(heading(p, "副图 · 共用时间轴"))
                 .child(
                     row()
                         .gap(px(4.))
@@ -207,7 +209,7 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
                             |c| c.indicators.macd_periods.next(),
                         )),
                 )
-                .child(heading("点击数字切换预设，SMA 和布林带共用周期"))
+                .child(heading(p, "点击数字切换预设，SMA 和布林带共用周期"))
         },
     )
 }

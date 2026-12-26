@@ -1,7 +1,7 @@
 #[cfg(feature = "progress-replay")]
 use super::replay::{PaintedKind, paint_probe};
 use super::{
-    layout::{ACCENT, INK, LIGHT, LINE, MUTED, NEGATIVE, WHITE, button, raven, row},
+    layout::{button, raven, row},
     markdown_view::MarkdownText,
     *,
 };
@@ -25,6 +25,7 @@ impl Timeline {
 
 impl Render for Timeline {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::get(cx);
         let mut body = div()
             .relative()
             .flex()
@@ -65,7 +66,7 @@ impl Render for Timeline {
             list(scroll.clone(), move |row, _, cx| {
                 desktop
                     .read(cx)
-                    .message(index, row, &desktop)
+                    .message(index, row, &desktop, p)
                     .into_any_element()
             })
             .flex_1()
@@ -88,8 +89,8 @@ impl Render for Timeline {
                             .rounded(px(8.))
                             .px(px(8.))
                             .py(px(4.))
-                            .bg(rgb(LIGHT))
-                            .text_color(rgb(MUTED))
+                            .bg(rgb(p.subtle))
+                            .text_color(rgb(p.muted))
                             .child("连接中断 · 正在重连");
                         #[cfg(feature = "progress-replay")]
                         let notice =
@@ -104,11 +105,11 @@ impl Render for Timeline {
                         } else {
                             "回到底部"
                         };
-                        let follow = button("follow-reply", true)
+                        let follow = button(p, "follow-reply", true)
                             .relative()
-                            .bg(rgb(WHITE))
+                            .bg(rgb(p.surface))
                             .border_1()
-                            .border_color(rgb(LINE))
+                            .border_color(rgb(p.border))
                             .rounded_full()
                             .shadow_xs()
                             .child("↓")
@@ -148,6 +149,7 @@ impl Desktop {
         row_index: usize,
         message: &Message,
         desktop: &Entity<Self>,
+        p: &'static Palette,
     ) -> Div {
         let Some(id) = &message.identity else {
             return div();
@@ -168,13 +170,13 @@ impl Desktop {
                 .child(
                     row()
                         .gap(px(6.))
-                        .text_color(rgb(INK))
+                        .text_color(rgb(p.text))
                         .text_size(px(14.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(raven(21.))
+                        .child(raven(p, 21.))
                         .child("Hrafn"),
                 )
-                .child(self.message_actions(index, message, find::Part::Reply, desktop)),
+                .child(self.message_actions(index, message, find::Part::Reply, desktop, p)),
         );
         let status = match &message.state {
             MessageState::Received => Some("已收件 · 等待处理"),
@@ -192,14 +194,14 @@ impl Desktop {
                     .text_size(px(13.))
                     .line_height(px(20.))
                     .text_color(rgb(match message.state {
-                        MessageState::Failed { .. } | MessageState::Unavailable => NEGATIVE,
-                        MessageState::Pending | MessageState::Received => ACCENT,
-                        _ => MUTED,
+                        MessageState::Failed { .. } | MessageState::Unavailable => p.negative,
+                        MessageState::Pending | MessageState::Received => p.accent,
+                        _ => p.muted,
                     }))
                     .child(status.to_owned()),
             );
         }
-        result = result.children(super::activity::tool_activity(index, message, desktop));
+        result = result.children(super::activity::tool_activity(index, message, desktop, p));
         if let Some(document) = message.reply_document() {
             result = result.child(MarkdownText {
                 id: format!("reply-{}", id.event_ref).into(),

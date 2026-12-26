@@ -1,8 +1,4 @@
-use super::{
-    conversation::MessageIdentity,
-    layout::{ACCENT, MUTED, button},
-    *,
-};
+use super::{conversation::MessageIdentity, layout::button, *};
 use crate::api::{ResultProtocol, ResultRead};
 use ely_core::primitives::Tooltip;
 use gpui::prelude::FluentBuilder;
@@ -26,6 +22,7 @@ impl Session {
 
 impl Desktop {
     pub(super) fn generation_stop_button(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let p = Palette::get(cx);
         let index = self.current;
         let session = &self.sessions[index];
         let target = session.stoppable_input()?;
@@ -43,12 +40,12 @@ impl Desktop {
             |(_, error)| format!("停止状态待核实 · {error}"),
         );
         Some(
-            button("stop-generation", !pending)
+            button(p, "stop-generation", !pending)
                 .tooltip(Tooltip::text(tip))
                 .child(div().size(px(8.)).rounded(px(1.5)).bg(rgb(if pending {
-                    MUTED
+                    p.muted
                 } else {
-                    ACCENT
+                    p.accent
                 })))
                 .child(if error.is_some() {
                     "重试停止"

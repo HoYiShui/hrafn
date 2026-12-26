@@ -2,6 +2,7 @@ use crate::{
     annotation::{Annotation, Instrument},
     api::{CandleHistory, ChartContext, ChartKey, Client, Discussion, Interval, SessionSource},
     chart::Chart,
+    palette::Palette,
 };
 use ely_core::forms::{InputEvent, TextInput};
 use gpui::*;
@@ -11,6 +12,7 @@ use uuid::Uuid;
 
 mod activity;
 mod agent_drawings;
+pub(crate) mod appearance;
 mod chart_fills;
 mod chart_state;
 mod chrome;
@@ -88,6 +90,7 @@ pub struct Desktop {
     sessions: Vec<Session>,
     current: usize,
     focus: FocusHandle,
+    appearance_open: bool,
     workspace: Workspace,
     trade_replay: Option<trade_replay::TradeReplay>,
     fill_reads: chart_fills::FillReads,
@@ -127,6 +130,7 @@ impl Desktop {
             sessions: vec![],
             current: 0,
             focus: cx.focus_handle(),
+            appearance_open: false,
             workspace: Workspace::default(),
             trade_replay: None,
             fill_reads: chart_fills::FillReads::default(),
@@ -139,6 +143,10 @@ impl Desktop {
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut app = Self::empty(window, cx);
+        cx.observe_window_appearance(window, |_, window, cx| {
+            appearance::sync_system_appearance(window, cx);
+        })
+        .detach();
         let mut config_error = None;
         match Client::from_env() {
             Ok(Some((client, SessionSource::Configured(sessions)))) => {
@@ -311,7 +319,10 @@ impl Desktop {
         previous.agent_layer.clear_watch_source();
         previous.resume_composer_focus = previous.field.read(cx).focus().is_focused(window)
             || self.navigation.was_focused(previous.field.read(cx).focus());
-        previous.find.resume_focus = previous.find.field.read(cx).focus().is_focused(window) || self.navigation.was_focused(previous.find.field.read(cx).focus());
+        previous.find.resume_focus = previous.find.field.read(cx).focus().is_focused(window)
+            || self
+                .navigation
+                .was_focused(previous.find.field.read(cx).focus());
         previous.message_actions.resume_draft_focus = previous
             .message_actions
             .draft_field()

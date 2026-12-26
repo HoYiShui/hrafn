@@ -1,5 +1,5 @@
 use super::{
-    layout::{ACCENT, LIGHT, LINE, MUTED, NEGATIVE, POSITIVE, button, row},
+    layout::{button, row},
     *,
 };
 use crate::api::ToolStatus;
@@ -11,6 +11,7 @@ pub(super) fn tool_activity(
     index: usize,
     message: &Message,
     desktop: &Entity<Desktop>,
+    p: &'static Palette,
 ) -> Option<Div> {
     let event = message.identity.as_ref()?.event_ref;
     let tools = &message.progress.tools;
@@ -47,14 +48,14 @@ pub(super) fn tool_activity(
         summary.push_str(&format!(" · {failed} 异常"));
     }
     let tone = if failed > 0 {
-        NEGATIVE
+        p.negative
     } else if running > 0 {
-        ACCENT
+        p.accent
     } else {
-        POSITIVE
+        p.positive
     };
     let desktop = desktop.clone();
-    let activity = button(format!("activity-{event}"), false)
+    let activity = button(p, format!("activity-{event}"), false)
         .relative()
         .max_w_full()
         .min_w_0()
@@ -62,7 +63,7 @@ pub(super) fn tool_activity(
         .aria_expanded(expanded)
         .aria_label(summary.clone())
         .h(px(28.))
-        .bg(rgb(LIGHT))
+        .bg(rgb(p.subtle))
         .gap(px(7.))
         .child(if expanded { "▾" } else { "▸" })
         .child(
@@ -94,7 +95,7 @@ pub(super) fn tool_activity(
                 .pl(px(12.))
                 .mt(px(5.))
                 .border_l_1()
-                .border_color(rgb(LINE))
+                .border_color(rgb(p.border))
                 .flex()
                 .flex_col()
                 .gap(px(4.))
@@ -118,7 +119,7 @@ pub(super) fn tool_activity(
                         .min_w_0()
                         .text_size(px(12.))
                         .line_height(px(18.))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(p.muted))
                         .child(label.clone());
                     #[cfg(feature = "progress-replay")]
                     let detail = detail.child(paint_probe(PaintedKind::Detail, label));

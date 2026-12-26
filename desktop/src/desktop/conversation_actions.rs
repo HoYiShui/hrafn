@@ -1,6 +1,6 @@
 use super::{
     find::Part,
-    layout::{ACCENT, INK, LIGHT, LINE, MUTED, WHITE, button, row},
+    layout::{button, row},
     *,
 };
 use crate::api::MessageState;
@@ -53,6 +53,7 @@ impl Desktop {
         message: &Message,
         part: Part,
         desktop: &Entity<Self>,
+        p: &'static Palette,
     ) -> Stateful<Div> {
         let group = match part {
             Part::Question => QUESTION_HOVER,
@@ -87,7 +88,7 @@ impl Desktop {
             };
             if enabled {
                 let desktop = desktop.clone();
-                let control = compact_button(key, label).on_click(move |_, window, cx| {
+                let control = compact_button(p, key, label).on_click(move |_, window, cx| {
                     desktop.update(cx, |app, cx| {
                         app.apply_message_action(index, id, part, action, window, cx)
                     });
@@ -213,6 +214,7 @@ impl Desktop {
     }
 
     pub(super) fn discussion_draft_panel(&self, cx: &Context<Self>) -> Option<Div> {
+        let p = Palette::get(cx);
         let actions = &self.sessions[self.current].message_actions;
         let panel = actions.panel.as_ref()?;
         let section = div()
@@ -220,16 +222,16 @@ impl Desktop {
             .min_w_0()
             .flex_shrink_0()
             .rounded(px(12.))
-            .bg(rgb(LIGHT))
+            .bg(rgb(p.subtle))
             .border_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(p.border))
             .px(px(12.))
             .py(px(9.))
             .flex()
             .flex_col()
             .gap(px(5.))
             .text_size(px(12.))
-            .text_color(rgb(MUTED));
+            .text_color(rgb(p.muted));
         Some(match panel {
             DiscussionPanel::Confirm { previous, .. } => {
                 section
@@ -237,7 +239,7 @@ impl Desktop {
                         div()
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(INK))
+                            .text_color(rgb(p.text))
                             .child("从原问题生成仅讨论草稿？"),
                     )
                     .child(div().child(if previous.is_some() {
@@ -250,12 +252,12 @@ impl Desktop {
                             .flex_wrap()
                             .gap(px(5.))
                             .justify_end()
-                            .child(compact_button("cancel-regenerate", "取消").on_click(
+                            .child(compact_button(p, "cancel-regenerate", "取消").on_click(
                                 cx.listener(|app, _, _, cx| app.cancel_discussion_draft(cx)),
                             ))
                             .child(
-                                compact_button("confirm-regenerate", "生成讨论草稿")
-                                    .text_color(rgb(ACCENT))
+                                compact_button(p, "confirm-regenerate", "生成讨论草稿")
+                                    .text_color(rgb(p.accent))
                                     .on_click(cx.listener(|app, _, window, cx| {
                                         app.confirm_discussion_draft(window, cx)
                                     })),
@@ -269,7 +271,7 @@ impl Desktop {
                         div()
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(INK))
+                            .text_color(rgb(p.text))
                             .child("仅讨论草稿 · 可编辑，尚未发送"),
                     )
                     .child(
@@ -277,7 +279,7 @@ impl Desktop {
                             .w_full()
                             .min_w_0()
                             .rounded(px(6.))
-                            .bg(rgb(WHITE))
+                            .bg(rgb(p.surface))
                             .px(px(6.))
                             .child(field.clone()),
                     )
@@ -286,16 +288,18 @@ impl Desktop {
                             .flex_wrap()
                             .gap(px(5.))
                             .justify_end()
-                            .child(compact_button("close-discussion-draft", "关闭").on_click(
-                                cx.listener(|app, _, window, cx| {
-                                    app.sessions[app.current].message_actions.panel = None;
-                                    app.focus_composer(window, cx);
-                                    cx.notify();
-                                }),
-                            ))
                             .child(
-                                compact_button("copy-discussion-draft", "复制草稿")
-                                    .text_color(rgb(ACCENT))
+                                compact_button(p, "close-discussion-draft", "关闭").on_click(
+                                    cx.listener(|app, _, window, cx| {
+                                        app.sessions[app.current].message_actions.panel = None;
+                                        app.focus_composer(window, cx);
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                compact_button(p, "copy-discussion-draft", "复制草稿")
+                                    .text_color(rgb(p.accent))
                                     .on_click(move |_, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             copy.read(cx).committed().to_owned(),
@@ -312,8 +316,8 @@ impl Desktop {
     }
 }
 
-fn compact_button(id: &'static str, label: &'static str) -> Stateful<Div> {
-    let control = button(id, false)
+fn compact_button(p: &'static Palette, id: &'static str, label: &'static str) -> Stateful<Div> {
+    let control = button(p, id, false)
         .relative()
         .h(px(25.))
         .px(px(6.))
