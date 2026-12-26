@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
+import { session_navigation_listing } from "../../src/contracts/session-dialogue.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { create_telegram_fixture_for_tests, telegram_callback_for_tests, telegram_message_for_tests,
   topic_id, user_id } from "./telegram-fixture.js";
@@ -41,6 +42,10 @@ test("HTTP seals specific orders and refuses a retained item from the preceding 
   const draft = await post(app, session, { kind: "order", items: [order("demo-open", binding, version, "BTC"),
     order("demo-open", binding, version, "ETH")] });
   assert.equal(draft.status, 200, "the current Session should publish the requested order display");
+  const navigation = await app.api("/v1/sessions?navigation=1");
+  assert.equal(navigation.status, 200);
+  const { sessions } = z.object({ sessions: z.array(session_navigation_listing) }).parse(await navigation.json());
+  assert.equal(sessions.find(row => row.session_ref === session)?.activity.awaiting_confirmation, true);
   const first = display.parse(draft.body);
   assert.match(first.text, /BTC.*买入.*减仓/u);
   assert.match(first.text, /0\.1234567890123456789/u);

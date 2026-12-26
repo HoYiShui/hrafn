@@ -13,6 +13,7 @@ const deferred_item = z.object({ item_ref: z.uuid(), approval_decision_id: z.uui
 export const stored_timer_intent = timer_intent.extend({ system_version_ref: z.uuid(),
   deferred_items: z.array(deferred_item).min(1).optional() });
 type StoredTimerIntent = z.infer<typeof stored_timer_intent>;
+type DiscussionContext = Pick<SessionInput, "session_ref" | "version_ref" | "now">;
 
 const deferred_proposal_items = `proposal_items target JOIN proposal_view_items m ON m.item_id=target.id
   WHERE target.proposal_id=p.id AND target.status='deferred' AND target.kind<>'discussion_timer'
@@ -27,7 +28,7 @@ export const timer_target_is_deferred = `(
     SELECT target.id,target.approval_decision_id FROM ${deferred_proposal_items}
       AND (target.pinned_version_id IS NULL OR target.pinned_version_id=w.pinned_version_id))))`;
 
-function list_deferred_items_for_timer(db: DatabaseSync, input: SessionInput, intent: TimerIntent) {
+function list_deferred_items_for_timer(db: DatabaseSync, input: DiscussionContext, intent: TimerIntent) {
   if (!input.version_ref || intent.due_at_ms <= input.now) return [];
   return db.prepare(`SELECT target.id item_ref,target.approval_decision_id FROM proposals p, ${deferred_proposal_items}
     AND p.id=? AND p.session_id=? AND (target.pinned_version_id IS NULL OR target.pinned_version_id=?)
@@ -41,7 +42,7 @@ export function build_discussion_intent(db: DatabaseSync, input: SessionInput, i
   return input.version_ref && deferred_items.length ? { ...intent, system_version_ref: input.version_ref, deferred_items } : null;
 }
 
-export function can_schedule_discussion(db: DatabaseSync, input: SessionInput, intent: StoredTimerIntent) {
+export function can_schedule_discussion(db: DatabaseSync, input: DiscussionContext, intent: StoredTimerIntent) {
   if (intent.system_version_ref !== input.version_ref) return false;
   const current = list_deferred_items_for_timer(db, input, intent);
   return intent.deferred_items ? intent.deferred_items.every(item => current.some(candidate =>
