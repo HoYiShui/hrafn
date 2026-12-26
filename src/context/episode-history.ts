@@ -127,7 +127,7 @@ export function build_episode_context(db: DatabaseSync, session: string, grants:
 
 type FactQuery<Result> = { columns: string; scope: string; key: string; parse: (row: Row) => Result };
 
-function select_model_facts(query: FactQuery<unknown>) {
+export function select_model_facts(query: Pick<FactQuery<unknown>, "columns" | "scope">) {
   return `SELECT ${query.columns},o.id source_ref,permitted.value grant_revision,
     (SELECT json_array(b.id,b.binding_generation,b.status) FROM account_bindings b
       WHERE b.session_id=s.id AND b.account_id=f.account_id
