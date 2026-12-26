@@ -184,12 +184,13 @@ export const session_receipt = z.strictObject({ schema_version: z.literal(1), ki
   tool_name: z.enum(Object.keys(catalog)), tool_call_ref: z.uuid(), input_ref: z.uuid(),
   outcome: z.union([accepted, z.strictObject({ kind: z.literal("duplicate"), canonical_tool_call_ref: z.uuid(), result: accepted }),
     z.strictObject({ kind: z.literal("rejected"), reason: z.enum(["invalid_reference", "item_not_applicable", "input_not_eligible"]) })]) })
-  .refine(({ tool_name, outcome, input_ref }) => {
+  .refine(({ tool_name, tool_call_ref, outcome, input_ref }) => {
     if (outcome.kind === "rejected") return true;
     const { value } = outcome.kind === "duplicate" ? outcome.result : outcome;
     if ("venue" in value) return tool_name === (value.kind === "candles" ? "get_candles" : "get_market_snapshot");
     if (is_market_tool(tool_name)) return false;
-    if ("context_ref" in value) return tool_name === "get_chart_context";
+    if ("context_ref" in value) return tool_name === "get_chart_context"
+      && value.context_ref === (outcome.kind === "duplicate" ? outcome.canonical_tool_call_ref : tool_call_ref);
     if ("chart_drawings" in value) {
       const [drawing] = value.chart_drawings;
       return tool_name === "draw_chart" ? value.chart_drawings.every(item => item.revision === 1 && !item.removed)

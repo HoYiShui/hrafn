@@ -343,9 +343,11 @@ test("Session discusses and recalls the exact mixed chart snapshot while Core re
   const follow_up = "上一轮图里的支撑线价格是多少？它来自哪里？";
   const separate_session = "这个 Session 有可核实的支撑线吗？";
   const line_question = "只讨论这条支撑线。";
-  const line_only = { ...discussion, interval: "1d", annotations: [support] };
+  const low_support = { ...support, price: "0.0001" };
+  const line_only = { ...discussion, instrument: "SOL", interval: "1d", annotations: [low_support] };
   const chart_context = { instrument: "BTC", interval: discussion.interval, as_of_ms: discussion.as_of_ms,
     visible_from_ms: support.start_ms, visible_to_ms: discussion.as_of_ms };
+  const line_context = { ...chart_context, instrument: line_only.instrument, interval: line_only.interval };
   let question: string;
   let approval: { view_ref: string; item_refs: string[]; decision: "approve" };
   let prior: { input_ref: string; seq: number; received_at_ms: number };
@@ -363,7 +365,7 @@ test("Session discusses and recalls the exact mixed chart snapshot while Core re
       assert.ok(order_tools.every(name => !names.includes(name)));
       if (attached.text === line_question) {
         assert.deepEqual(attached, { text: line_question, discussion: line_only });
-        assert.deepEqual(active.chart_context, chart_context);
+        assert.deepEqual(active.chart_context, line_context);
         return answer(res, [text("可以讨论这条支撑线。")]);
       }
       assert.deepEqual(attached, { text: question, discussion });
@@ -483,10 +485,31 @@ test("Session discusses and recalls the exact mixed chart snapshot while Core re
   await app.send(other_session, "isolated-drawing", separate_session);
   await wait_for_for_tests(() => app.state("isolated-drawing") === "processed");
   assert.equal((await app.result(other_session, "isolated-drawing")).text, "本会话没有支撑线标注。");
-  const line_post = await send({ text: line_question, discussion: line_only, chart_context }, "line-only", `/v1/messages?scope=session:${other_session}`);
+  const other_endpoint = `/v1/messages?scope=session:${other_session}`;
+  const line_body = { text: line_question, discussion: line_only, chart_context: line_context };
+  for (const chart_context of [{ ...line_context, instrument: "ETH" }, { ...line_context, interval: "4h" }]) {
+    const mismatch = await send({ ...line_body, chart_context }, "mismatched-chart", other_endpoint);
+    assert.equal(mismatch.status, 400);
+    assert.deepEqual(await mismatch.json(), { schema_version: 1, error: { code: "INVALID_MESSAGE" } });
+  }
+  const excess_precision = { ...low_support, price: "10.1234" };
+  assert.equal((await send({ ...line_body, discussion: { ...line_only, annotations: [low_support, excess_precision] } },
+    "excess-significant-digits", other_endpoint)).status, 400);
+  const eth_attachment = { ...line_only, instrument: "ETH" };
+  assert.equal((await send({ ...line_body, discussion: eth_attachment, chart_context: { ...line_context, instrument: "ETH" } },
+    "invalid-eth-price", other_endpoint)).status, 400);
+  const line_post = await send({ ...line_body, discussion: { ...line_only, annotations: [{ ...low_support, price: "0.00010000" }] } },
+    "line-only", other_endpoint);
   assert.equal(line_post.status, 201);
+  const line_retry = await send(line_body, "line-only", other_endpoint);
+  assert.equal(line_retry.status, 201);
+  assert.deepEqual(await line_retry.json(), await line_post.json());
   await wait_for_for_tests(() => app.state("line-only") === "processed");
   assert.equal((await app.result(other_session, "line-only")).text, "可以讨论这条支撑线。");
+  const low_history = await app.api(`/v1/sessions/${other_session}/messages?limit=50`);
+  assert.equal(low_history.status, 200);
+  assert.deepEqual(z.object({ messages: z.array(z.object({ text: z.string(), discussion: z.unknown() })) })
+    .parse(await low_history.json()).messages.at(-1), { text: line_question, discussion: line_only });
   assert.equal(app.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
 
   assert.equal((await send({ text: question, chart_context }, "general-chart-context", "/v1/messages")).status, 400);

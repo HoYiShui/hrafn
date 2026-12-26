@@ -112,7 +112,7 @@ test("Session dialogue pages by original sequence and filters before paging by c
   }
 });
 
-test("Session dialogue accepts all BTC candle intervals and rejects malformed drawing geometry", async t => {
+test("Session dialogue preserves supported chart prices at every interval and rejects malformed geometry", async t => {
   const app = await create_core_fixture_for_tests(t);
   await app.start();
   const created = await app.api("/v1/sessions", { method: "POST", id: "create-drawings", body: { name: "BTC 支撑线" } });
@@ -129,16 +129,20 @@ test("Session dialogue accepts all BTC candle intervals and rejects malformed dr
   const valid = [
     { ...base, interval: "15m" }, { ...base, interval: "1h", annotations: [trend] },
     { ...base, interval: "4h", annotations: [rectangle] }, { ...base, interval: "1d" },
+    { ...base, instrument: "ETH", annotations: [{ ...horizontal, price: "123.45" }] },
+    { ...base, instrument: "SOL", annotations: [{ ...horizontal, price: "9.1234" }] },
+    { ...base, annotations: [{ ...horizontal, price: "100" }] },
   ];
-  for (const discussion of valid) {
-    const response = await app.api(endpoint, { method: "POST", id: `chart-${discussion.interval}`, body: { text: "回顾标注", discussion } });
+  for (const [index, expected] of valid.entries()) {
+    const discussion = index === valid.length - 1 ? { ...base, annotations: [{ ...horizontal, price: "100.0" }] } : expected;
+    const response = await app.api(endpoint, { method: "POST", id: `chart-${index}`, body: { text: "回顾标注", discussion } });
     assert.equal(response.status, 201);
   }
   const invalid_drawings = [
     { ...horizontal, kind: "support_line" }, { ...horizontal, end_ms }, { ...horizontal, direction: "long" },
     { ...horizontal, start_ms: 0 }, { ...horizontal, start_ms: -1 }, { ...horizontal, start_ms: 1.5 },
     { ...horizontal, start_ms: Number.MAX_SAFE_INTEGER + 1 }, { ...horizontal, start_ms: String(start_ms) },
-    ...[98000, "0", "-10", "+10", "01", "1e5", "100.0", "100\n"].map(price => ({ ...horizontal, price })),
+    ...[98000, "0", "-10", "+10", "01", "1e5", "100.01", "100.1.0", "100\n"].map(price => ({ ...horizontal, price })),
     { ...trend, end_ms: start_ms }, { ...trend, end_ms: start_ms - 1 }, { ...trend, start_price: 96000 },
     { ...rectangle, end_price: rectangle.start_price }, { ...rectangle, end_price: "" }, { ...rectangle, end_ms: 0 },
     { kind: "rectangle", start_ms, end_ms, start_price: "98000" },
@@ -146,7 +150,9 @@ test("Session dialogue accepts all BTC candle intervals and rejects malformed dr
   ];
   for (const discussion of [
     ...invalid_drawings.map(annotation => ({ ...base, annotations: [horizontal, annotation] })),
-    { ...base, interval: "5m" }, { ...base, instrument: "ETH" }, { ...base, instrument_type: "spot" },
+    { ...base, interval: "5m" }, { ...base, instrument: "DOGE" }, { ...base, instrument_type: "spot" },
+    { ...base, instrument: "ETH", annotations: [{ ...horizontal, price: "12.345" }] },
+    { ...base, instrument: "SOL", annotations: [{ ...horizontal, price: "0.00001" }] },
   ]) {
     const response = await app.api(endpoint, { method: "POST", id: "bad-drawing", body: { text: "回顾标注", discussion } });
     assert.equal(response.status, 400, JSON.stringify(discussion));

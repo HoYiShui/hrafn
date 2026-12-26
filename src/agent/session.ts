@@ -12,6 +12,7 @@ import { is_chart_tool } from "../contracts/chart.js";
 import { is_market_watch_tool, is_order_write_tool, parse_session_reply, session_tools, watch_registration_receipt } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result } from "../contracts/market.js";
 import type { ModelPreferences } from "../contracts/preferences.js";
+import { chart_price_instructions } from "../contracts/session-dialogue.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
 import { is_session_batch_revoked } from "../runtime/session-queue.js";
 import { build_market_watch_display_for_model } from "../watch/close-display.js";
@@ -79,15 +80,16 @@ const close_evidence = ' For each candle_close check with sample.status "current
   + "Each bar's close_time_utc is its Core-verified UTC close. Use it for historical close dates. "
   + "The host labels the current close in the delivered reply. Keep market Watch replies under 3500 characters to leave room for that label.";
 
-const chart_instructions = " For a request to draw or edit a BTC chart, use the chart tools even if no chart or annotations were attached. "
-  + "Call get_chart_context first for chart coordinates, closed candles and the current drawings you own. "
-  + "Treat inputs[].chart_context as a client viewport hint. Ground market observations in tool data and report unavailable or stale data. "
+const chart_instructions = " For a request to draw or edit a BTC, ETH or SOL chart, use the chart tools even if no chart or annotations were attached. "
+  + "Call get_chart_context first for the instrument and interval the user requests. Use its context_ref for coordinates and drawing operations. "
+  + "With no explicit instrument or interval, use the active chart or discussion hints as defaults. "
+  + "Ground market observations in the returned closed candles and report unavailable or stale data. "
   + "A candle is plotted at open_time_ms. Anchor a line through candle highs, lows or closes at each bar's open_time_ms, "
   + "including a trend line connecting closes. close_time_ms is the exclusive boundary where the next bar starts. "
   + "Use draw_chart for new drawings, with concise labels explaining each annotation. Use update_drawing or remove_drawing for identified drawings, "
-  + "using the latest drawing_ref and revision, and keep historical chart_drawings as past snapshots. Leave user annotations untouched. "
-  + "Drawings of long or short positions are hypothetical and confer no order authority. Use a positive whole-dollar price string for each anchor. "
-  + "After a successful drawing operation, reply briefly about what changed. Claim success only after the tool accepts the operation.";
+  + "using the latest drawing_ref and revision for the same instrument and interval. Keep historical chart_drawings as past snapshots and leave user annotations untouched. "
+  + "Drawings of long or short positions are hypothetical and confer no order authority. " + chart_price_instructions
+  + " After a successful drawing operation, reply briefly about what changed. Claim success only after the tool accepts the operation.";
 
 const stale_registration = z.strictObject({ kind: z.literal("rejected"), reason: z.literal("item_not_applicable") });
 

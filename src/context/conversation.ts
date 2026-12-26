@@ -8,8 +8,8 @@ import type { SessionHistoryQuery } from "../contracts/session-search.js";
 import { market_watch_source } from "../contracts/watch.js";
 import { current_follow_up, current_watch_input } from "../watch/lifecycle.js";
 import { get_delivered_topic_proposal } from "../trading/proposal-views.js";
-import { chart_context } from "../contracts/session-dialogue.js";
-import { chart_context_result, type ChartDrawing } from "../contracts/chart.js";
+import { chart_context, is_same_chart_market } from "../contracts/session-dialogue.js";
+import { chart_context_result, chart_drawing, type ChartDrawing } from "../contracts/chart.js";
 import { get_owned_chart_drawing, has_original_chart_reply, list_input_chart_drawings } from "./chart-drawings.js";
 import { are_model_facts_current, build_episode_context, get_episode_evidence_content, get_episode_history_grants, get_recap_content,
   has_readable_recap_body, is_episode_evidence, is_session_recap } from "./episode-history.js";
@@ -342,7 +342,8 @@ const register_watch_use = z.object({ type: z.literal("tool_use"), name: z.liter
 function get_tool_context(result: unknown): unknown[] {
   const value = tool_context.safeParse(result);
   if (value.success) return [JSON.parse(value.data.context_json)];
-  return typeof result === "object" && result !== null && "kind" in result && result.kind === "chart_context" ? [result] : [];
+  if (typeof result !== "object" || result === null) return [];
+  return ("kind" in result && result.kind === "chart_context") || "chart_drawings" in result ? [result] : [];
 }
 
 function get_model_contexts(request_json: string): unknown[] {
@@ -613,6 +614,14 @@ function get_original_chart_reply_drawings(db: DatabaseSync, reader: SessionCont
   return saved.get(input_ref);
 }
 
+function get_reply_contexts(db: DatabaseSync, reader: SessionContextReader, input_ref: string, request_json: string) {
+  const contexts = get_model_contexts(request_json);
+  const revisions = get_original_chart_reply_drawings(db, reader, input_ref)?.filter(drawing => drawing.revision > 1);
+  if (revisions?.length) contexts.push({ chart_drawings: revisions });
+  return contexts;
+}
+
+const chart_revisions = z.array(chart_drawing);
 function are_session_contexts_current(db: DatabaseSync, session: string, reader: SessionContextReader, active: string, contexts: unknown[],
   batch?: WatchCancellationBatch, validation = reader.validation) {
   const { order_recovery } = validation;
@@ -627,16 +636,24 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
   const checked_replies = new Set<string>();
   for (const { active, snapshot } of pending) {
     const quoted = new Set<string>();
-    if (typeof snapshot === "object" && snapshot !== null && "kind" in snapshot && snapshot.kind === "chart_context") {
-      const saved = chart_context_result.safeParse(snapshot);
-      if (!saved.success) return false;
-      function has_chart_source(ref: string) {
-        if (ref === active) return true;
-        if (!get_original_chart_reply_drawings(db, reader, ref)) return false;
-        quoted.add(ref);
-        return true;
+    function has_chart_source(ref: string) {
+      if (ref === active) return true;
+      if (!get_original_chart_reply_drawings(db, reader, ref)) return false;
+      quoted.add(ref);
+      return true;
+    }
+    if (typeof snapshot === "object" && snapshot !== null) {
+      let drawings: ChartDrawing[] | undefined;
+      if ("kind" in snapshot && snapshot.kind === "chart_context") {
+        const saved = chart_context_result.safeParse(snapshot);
+        if (!saved.success) return false;
+        drawings = saved.data.drawings;
+      } else if ("chart_drawings" in snapshot) {
+        const saved = chart_revisions.safeParse(snapshot.chart_drawings);
+        if (!saved.success) return false;
+        drawings = saved.data;
       }
-      if (saved.data.drawings.some(drawing => !isDeepStrictEqual(drawing,
+      if (drawings?.some(drawing => !isDeepStrictEqual(drawing,
         get_owned_chart_drawing(db, active, drawing.drawing_ref, has_chart_source, drawing.revision)))) return false;
     }
     if (typeof snapshot === "object" && snapshot !== null && "history_query" in snapshot
@@ -689,7 +706,7 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
         order_recovery.missing_memory_failure = true;
       }
       if (!is_reply_disposition_current(db, session, input_ref, previous)) return false;
-      pending.push(...get_model_contexts(previous.request_json).map(snapshot => ({ active: input_ref, snapshot })));
+      pending.push(...get_reply_contexts(db, reader, input_ref, previous.request_json).map(snapshot => ({ active: input_ref, snapshot })));
     }
   }
   if (reply_statuses) for (const input_ref of checked_replies) reply_statuses.set(input_ref, true);
@@ -737,7 +754,7 @@ function is_readable_session_reply_current(db: DatabaseSync, input_ref: string, 
   const current = row.revoked === 0
     && isDeepStrictEqual(row.memory_failure, get_input_memory_failure(db, input_ref, undefined, reader))
     && (row.market_watch ? is_watch_request_current(db, row.session_id, reader, input_ref, row.model_call_ref)
-      : are_session_contexts_current(db, row.session_id, reader, input_ref, get_model_contexts(row.request_json)))
+      : are_session_contexts_current(db, row.session_id, reader, input_ref, get_reply_contexts(db, reader, input_ref, row.request_json)))
     && is_reply_disposition_current(db, row.session_id, input_ref, row);
   reader.reply_statuses.set(input_ref, current);
   return current;
@@ -925,5 +942,7 @@ export function get_session_input(db: DatabaseSync, scope: string, input_ref: st
       AND m.status='sent' AND m.result_remote_message_id=? AND m.target_snapshot_json=json_extract(a.payload_json,'$.target')
     WHERE a.id=? AND a.scope_id=?`).get(Date.now(), reply_to, input_ref, scope);
   const hint = row.channel === "http" ? chart_context.safeParse(viewport).data : undefined;
-  return { ...origin, kind, actor: row.actor, channel: row.channel, text, reminder, proposal_reply, ...(hint && { chart_context: hint }) };
+  const discussion = hint && restore_user_message(text).discussion;
+  return { ...origin, kind, actor: row.actor, channel: row.channel, text, reminder, proposal_reply,
+    ...(hint && (!discussion || is_same_chart_market(hint, discussion)) && { chart_context: hint }) };
 }

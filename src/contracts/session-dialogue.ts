@@ -1,13 +1,26 @@
+import { Decimal } from "decimal.js";
 import { z } from "zod";
 import type { ClientResult } from "../runtime/client-scopes.js";
 import { testnet_grants } from "./hl-testnet.js";
-import { candle_interval, public_market_identity } from "./market.js";
+import { candle_interval, market_instrument, public_market_identity } from "./market.js";
 
 const timestamp_ms = z.int().positive();
-const annotation_price = z.string().regex(/^[1-9][0-9]*$/u);
+const chart_price_decimals = { BTC: 1, ETH: 2, SOL: 4 } as const;
+export const chart_price_instructions = "Use positive plain decimal price strings. Strip trailing fractional zeros. "
+  + "Fractional prices have at most five significant digits and at most one decimal place for BTC, two for ETH, or four for SOL. "
+  + "Integers are exempt from the significant-digit limit.";
+
+function has_chart_price_precision(price: string, max_decimals: number) {
+  const [whole, fraction] = price.split(".");
+  return fraction === undefined || (fraction.length <= max_decimals && `${whole}${fraction}`.replace(/^0+/u, "").length <= 5);
+}
+
+const annotation_price = z.string().regex(/^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/u, { abort: true })
+  .overwrite(price => new Decimal(price).toFixed())
+  .refine(price => price !== "0" && has_chart_price_precision(price, 4), "Invalid chart price");
 
 function is_price_below(a: string, b: string) {
-  return a.length === b.length ? a < b : a.length < b.length;
+  return new Decimal(a).lt(b);
 }
 
 const position = z.strictObject({
@@ -25,16 +38,33 @@ const two_points = z.strictObject({
   start_ms < end_ms && (kind !== "rectangle" || start_price !== end_price));
 
 export const annotation = z.union([position, horizontal_line, two_points]);
-const chart_identity = { instrument: z.literal("BTC"), interval: candle_interval, as_of_ms: timestamp_ms };
-export const chart_context = z.strictObject({ ...chart_identity, visible_from_ms: timestamp_ms, visible_to_ms: timestamp_ms })
+export type ChartAnnotation = z.infer<typeof annotation>;
+export function get_annotation_prices(value: ChartAnnotation) {
+  if ("direction" in value) return [value.entry, value.take_profit, value.stop_loss];
+  return value.kind === "horizontal_line" ? [value.price] : [value.start_price, value.end_price];
+}
+
+const chart_market = z.strictObject({ instrument: market_instrument, interval: candle_interval });
+export type ChartMarket = z.infer<typeof chart_market>;
+export function is_same_chart_market(a: ChartMarket, b: ChartMarket) {
+  return a.instrument === b.instrument && a.interval === b.interval;
+}
+
+export function is_annotation_price_valid(value: ChartAnnotation, instrument: ChartMarket["instrument"]) {
+  return get_annotation_prices(value).every(price => has_chart_price_precision(price, chart_price_decimals[instrument]));
+}
+
+const chart_identity = chart_market.extend({ as_of_ms: timestamp_ms });
+export const chart_context = chart_identity.extend({ visible_from_ms: timestamp_ms, visible_to_ms: timestamp_ms })
   .refine(({ visible_from_ms, visible_to_ms }) => visible_from_ms < visible_to_ms, "Invalid chart viewport");
 export type ChartContext = z.infer<typeof chart_context>;
 
 export const discussion_attachment = z.strictObject({
-  venue: z.literal(public_market_identity.venue), network: z.literal(public_market_identity.network), instrument: chart_identity.instrument,
-  instrument_type: z.literal(public_market_identity.instrument_type), interval: chart_identity.interval, as_of_ms: chart_identity.as_of_ms,
+  venue: z.literal(public_market_identity.venue), network: z.literal(public_market_identity.network), instrument: market_instrument,
+  instrument_type: z.literal(public_market_identity.instrument_type), interval: candle_interval, as_of_ms: timestamp_ms,
   annotations: z.array(annotation).min(1).max(8),
-});
+}).refine(({ instrument, annotations }) => annotations.every(value => is_annotation_price_valid(value, instrument)),
+  { path: ["annotations"], message: "Invalid price precision for the attachment instrument" });
 export type DiscussionAttachment = z.infer<typeof discussion_attachment>;
 
 const message_limit = z.int().min(1).max(100);

@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { read_messages_stream } from "../../src/adapters/llm/messages-stream.js";
 import { chart_context_result, chart_drawing, chart_drawing_result } from "../../src/contracts/chart.js";
-import { get_session_tool_args_json } from "../../src/contracts/conversation.js";
+import { get_session_tool_args_json, session_receipt } from "../../src/contracts/conversation.js";
 import { SessionPreviews, session_preview_binding } from "../../src/runtime/session-preview.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 
@@ -117,22 +117,23 @@ test("Session chart tools through SSE persist scoped revisions and project reada
   const fixture = await setup(t);
   const bar = 14_400_000;
   const cutoff = Math.floor(Date.now() / bar) * bar - bar;
-  const viewport = { instrument: "BTC", interval: "4h", as_of_ms: cutoff,
+  const viewport = { instrument: "SOL", interval: "4h", as_of_ms: cutoff,
     visible_from_ms: cutoff - 4 * bar, visible_to_ms: cutoff + bar };
-  const text = "标出 BTC 场景";
+  const text = "标出 SOL 场景";
   const id = "chart-create";
   const body = { text, chart_context: viewport };
   const input = await fixture.create("Chart tools", id, body);
   const start_ms = viewport.visible_from_ms;
   const end_ms = viewport.visible_to_ms;
-  const line = { kind: "horizontal_line", start_ms, price: "90000" };
+  const line = { kind: "horizontal_line", start_ms, price: "0.1234" };
   const drawing_args = [{ annotation: line, label: "支撑" },
-    { annotation: { kind: "trend_line", start_ms, end_ms, start_price: "90000", end_price: "92000" }, label: "趋势" },
-    { annotation: { kind: "rectangle", start_ms, end_ms, start_price: "90000", end_price: "92000" }, label: "区间" },
-    { annotation: { direction: "long", start_ms, end_ms, entry: "90000", take_profit: "92000", stop_loss: "89000" }, label: "多头设想" },
-    { annotation: { direction: "short", start_ms, end_ms, entry: "92000", take_profit: "89000", stop_loss: "93000" }, label: "空头设想" }];
+    { annotation: { kind: "trend_line", start_ms, end_ms, start_price: "0.1234", end_price: "1.2345" }, label: "趋势" },
+    { annotation: { kind: "rectangle", start_ms, end_ms, start_price: "0.0001", end_price: "0.0002" }, label: "区间" },
+    { annotation: { direction: "long", start_ms, end_ms, entry: "1.2345", take_profit: "1.2346", stop_loss: "0.1234" }, label: "多头设想" },
+    { annotation: { direction: "short", start_ms, end_ms, entry: "1.2345", take_profit: "0.1234", stop_loss: "10.001" }, label: "空头设想" }];
   const command = (id: string, name: string, input: object) => ({ id, name, input });
-  const model_request = z.object({ messages: z.array(z.object({ content: z.unknown() })), tools: z.array(z.object({ name: z.string() })) });
+  const model_request = z.object({ system: z.string(), messages: z.array(z.object({ content: z.unknown() })),
+    tools: z.array(z.object({ name: z.string(), description: z.string() })) });
   const result_block = z.object({ type: z.literal("tool_result"), tool_use_id: z.string(), content: z.string(), is_error: z.boolean().optional() });
   let turn = 0;
   async function send_tools(...calls: ReturnType<typeof command>[]) {
@@ -156,8 +157,8 @@ test("Session chart tools through SSE persist scoped revisions and project reada
     response.end(start_text() + text_delta(0, "已检查标注。") + block_stop(0) + stop());
   }
   const project = z.object({ state: z.string(), chart_drawings: z.array(chart_drawing).optional() });
-  async function follow_up(id: string) {
-    assert.equal((await fixture.app.api(`/v1/messages?scope=${input.scope}`, { method: "POST", id, body: { text: id } })).status, 201);
+  async function follow_up(id: string, body: object = { text: id }) {
+    assert.equal((await fixture.app.api(`/v1/messages?scope=${input.scope}`, { method: "POST", id, body })).status, 201);
     const path = `/v1/results/${id}?scope=${input.scope}&progress=1`;
     return () => fixture.app.api(path).then(response => response.json()).then(value => reply.parse(value));
   }
@@ -165,15 +166,25 @@ test("Session chart tools through SSE persist scoped revisions and project reada
   await send_tools(command("context", "get_chart_context", {}));
   const initial_request = model_request.parse(JSON.parse(fixture.requests[0]!.request));
   assert.ok(initial_request.tools.some(tool => tool.name === "record_order_confirmation"));
+  assert.match(initial_request.system, /one decimal place for BTC, two for ETH, or four for SOL/);
+  for (const name of ["draw_chart", "update_drawing"]) {
+    assert.match(initial_request.tools.find(tool => tool.name === name)?.description ?? "", /five significant digits/);
+  }
   assert.deepEqual(JSON.parse(z.string().parse(initial_request.messages[0]?.content)).inputs[0].chart_context, viewport);
   const context = chart_context_result.parse(await get_receipt("context"));
   assert.deepEqual(context.chart_context, viewport);
   assert.equal(context.candles.as_of_ms, cutoff);
+  assert.equal(context.candles.instrument, "SOL");
   assert.deepEqual(context.drawings, []);
+  const receipt = { schema_version: 1, kind: "session_tool", tool_name: "get_chart_context", input_ref: input.event_ref,
+    tool_call_ref: context.context_ref, outcome: { kind: "accepted", value: context } };
+  assert.equal(session_receipt.safeParse(receipt).success, true);
+  assert.equal(session_receipt.safeParse({ ...receipt, tool_call_ref: randomUUID() }).success, false);
   const batch = { context_ref: context.context_ref, drawings: drawing_args };
   await send_tools(command("out-of-bounds", "draw_chart", { ...batch, drawings: [...drawing_args,
     { annotation: { ...line, start_ms: start_ms - 1 }, label: "超界" }] }),
-  command("create", "draw_chart", batch), command("create-retry", "draw_chart", batch));
+  command("create", "draw_chart", { ...batch, drawings: [{ annotation: { ...line, price: "0.123400" }, label: "支撑" },
+    ...drawing_args.slice(1)] }), command("create-retry", "draw_chart", batch));
   assert.deepEqual(await get_receipt("out-of-bounds"), invalid_reference);
   const initial = chart_drawing_result.parse(await get_receipt("create")).chart_drawings;
   assert.deepEqual(await get_receipt("create-retry"), { chart_drawings: initial });
@@ -189,23 +200,47 @@ test("Session chart tools through SSE persist scoped revisions and project reada
   const target = { drawing_ref: first.drawing_ref, expected_revision: first.revision };
 
   const other = await fixture.create("Another chart Session", "chart-other");
-  await send_tools(command("other-context", "get_chart_context", { interval: viewport.interval }), command("foreign", "remove_drawing", target));
-  assert.deepEqual(chart_context_result.parse(await get_receipt("other-context")).drawings, []);
+  await send_tools(command("other-context", "get_chart_context", { instrument: "SOL", interval: viewport.interval }));
+  const other_context = chart_context_result.parse(await get_receipt("other-context"));
+  assert.deepEqual(other_context.drawings, []);
+  await send_tools(command("foreign", "remove_drawing", { ...target, context_ref: other_context.context_ref }));
   assert.deepEqual(await get_receipt("foreign"), invalid_reference);
   await finish();
   assert.equal((await wait_for_snapshot(other.read, result => result.state === "reply")).chart_drawings, undefined);
 
-  const edit = await follow_up("chart-edit");
-  await send_tools(command("edit-context", "get_chart_context", { interval: viewport.interval, as_of_ms: cutoff }),
+  const edit = await follow_up("chart-edit", { text: "chart-edit", chart_context: viewport });
+  await send_tools(command("edit-context", "get_chart_context", {}),
+  command("eth-context", "get_chart_context", { instrument: "ETH", as_of_ms: cutoff }),
+  command("hourly-context", "get_chart_context", { interval: "1h", as_of_ms: cutoff }),
   command("foreign-context", "draw_chart", batch));
   const edit_context = chart_context_result.parse(await get_receipt("edit-context"));
+  const eth = chart_context_result.parse(await get_receipt("eth-context"));
+  const hourly = chart_context_result.parse(await get_receipt("hourly-context"));
   assert.deepEqual(edit_context.drawings, initial);
+  assert.equal(eth.chart_context.instrument, "ETH");
+  assert.equal(eth.candles.instrument, "ETH");
+  assert.equal(eth.chart_context.interval, viewport.interval);
+  assert.notEqual(eth.chart_context.visible_from_ms, viewport.visible_from_ms);
+  assert.equal(hourly.chart_context.instrument, "SOL");
+  assert.deepEqual(eth.drawings, []);
+  assert.deepEqual(hourly.drawings, []);
+  assert.equal(chart_context_result.safeParse({ ...edit_context, candles: eth.candles }).success, false);
+  assert.equal(chart_context_result.safeParse({ ...eth, drawings: initial }).success, false);
+  assert.equal(chart_context_result.safeParse({ ...hourly, drawings: initial }).success, false);
   assert.deepEqual(await get_receipt("foreign-context"), invalid_reference);
-  await send_tools(command("stale", "remove_drawing", { ...target, expected_revision: 2 }),
-  command("edit", "update_drawing", { ...target, context_ref: edit_context.context_ref, label: "支撑修订" }),
-  command("remove", "remove_drawing", { ...target, expected_revision: 2 }));
-  assert.deepEqual(await get_receipt("stale"), invalid_reference);
-  const revised = { ...first, revision: 2, label: "支撑修订" };
+  const revised_line = { ...line, price: "0.1235" };
+  await send_tools(command("eth-price", "draw_chart", { context_ref: eth.context_ref, drawings: [{
+    annotation: { ...line, start_ms: eth.chart_context.visible_from_ms }, label: "过细" }] }),
+  command("wrong-market", "update_drawing", { ...target, context_ref: eth.context_ref, label: "错误" }),
+  command("wrong-interval", "update_drawing", { ...target, context_ref: hourly.context_ref, label: "错误" }),
+  command("wrong-market-removal", "remove_drawing", { ...target, context_ref: eth.context_ref }),
+  command("stale", "remove_drawing", { ...target, expected_revision: 2, context_ref: edit_context.context_ref }),
+  command("edit", "update_drawing", { ...target, context_ref: edit_context.context_ref, annotation: { ...revised_line, price: "0.123500" }, label: "支撑修订" }),
+  command("remove", "remove_drawing", { ...target, expected_revision: 2, context_ref: edit_context.context_ref }));
+  for (const id of ["eth-price", "wrong-market", "wrong-interval", "wrong-market-removal", "stale"]) {
+    assert.deepEqual(await get_receipt(id), invalid_reference);
+  }
+  const revised = { ...first, annotation: revised_line, revision: 2, label: "支撑修订" };
   const removed = { ...revised, revision: 3, removed: true };
   assert.deepEqual(await get_receipt("edit"), { chart_drawings: [revised] });
   assert.deepEqual(await get_receipt("remove"), { chart_drawings: [removed] });
@@ -218,39 +253,62 @@ test("Session chart tools through SSE persist scoped revisions and project reada
     return z.object({ messages: z.array(z.object({ request_id: z.string(), result: project })) }).parse(await response.json()).messages;
   }
   assert.deepEqual((await history()).map(message => message.result.chart_drawings), [initial, [revised, removed]]);
-  const revoked = fixture.db.prepare(`SELECT e.run_id,t.model_call_id FROM inbox_events e
-    JOIN tool_calls t ON t.id=e.processing_json->>'$.tool_call_ref' WHERE e.id=?`).get(input.event_ref);
-  assert.ok(revoked);
-  fixture.db.prepare("UPDATE agent_runs SET error_json=? WHERE id=?")
-    .run(JSON.stringify({ kind: "access_denied", model_call_ref: revoked.model_call_id }), revoked.run_id ?? null);
-  assert.equal((await input.read()).chart_drawings, undefined);
-  assert.equal(project.parse(await (await fixture.app.api(input.legacy)).json()).chart_drawings, undefined);
-  assert.deepEqual((await history()).map(message => message.result.chart_drawings), [undefined, undefined]);
+  function revoke_reply(request_id: string) {
+    const revoked = fixture.db.prepare(`SELECT e.run_id,t.model_call_id FROM inbox_events a JOIN inbox_events e ON e.scope_id=a.scope_id
+      JOIN tool_calls t ON t.id=e.processing_json->>'$.tool_call_ref' WHERE a.id=? AND e.source_event_id=?`).get(input.event_ref, request_id);
+    assert.ok(revoked);
+    fixture.db.prepare("UPDATE agent_runs SET error_json=? WHERE id=?")
+      .run(JSON.stringify({ kind: "access_denied", model_call_ref: revoked.model_call_id }), revoked.run_id ?? null);
+  }
+  revoke_reply("chart-edit");
+  assert.deepEqual((await input.read()).chart_drawings, initial);
+  assert.equal((await edit()).chart_drawings, undefined);
   const after_revocation = await follow_up("chart-after-revocation");
-  await send_tools(command("revoked-context", "get_chart_context", { interval: viewport.interval }),
-  command("revoked-edit", "remove_drawing", { drawing_ref: initial[1]!.drawing_ref, expected_revision: 1 }));
-  assert.deepEqual(chart_context_result.parse(await get_receipt("revoked-context")).drawings, []);
+  await send_tools(command("revoked-context", "get_chart_context", { instrument: "SOL", interval: viewport.interval }));
+  const revoked_context = chart_context_result.parse(await get_receipt("revoked-context"));
+  assert.deepEqual(revoked_context.drawings, initial.slice(1));
+  await send_tools(command("revoked-edit", "update_drawing", { ...target, context_ref: revoked_context.context_ref, label: "回退" }));
   assert.deepEqual(await get_receipt("revoked-edit"), invalid_reference);
   await finish();
   assert.equal((await wait_for_snapshot(after_revocation, result => result.state === "reply")).chart_drawings, undefined);
+  revoke_reply(id);
+  assert.equal((await input.read()).chart_drawings, undefined);
+  assert.equal(project.parse(await (await fixture.app.api(input.legacy)).json()).chart_drawings, undefined);
+  assert.deepEqual((await history()).map(message => message.result.chart_drawings), [undefined, undefined, undefined]);
   assert.equal(fixture.db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
   assert.equal(fixture.db.prepare("SELECT count(*) n FROM proposal_decisions").get()?.n, 0);
   assert.equal(fixture.db.prepare("SELECT count(*) n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
 });
 
-test("Agent chart annotations stay within the native price and timestamp ranges", () => {
+test("Agent chart annotations use exact positive prices, per-market precision and valid geometry", () => {
   const get_args = (annotation: object) => get_session_tool_args_json("draw_chart", {
     context_ref: randomUUID(), drawings: [{ annotation, label: "Example" }],
   });
   const line = { kind: "horizontal_line", start_ms: 1000 };
-  assert.doesNotThrow(() => get_args({ ...line, price: "9223372036854775807" }));
-  for (const price of ["9223372036854775808", "1".repeat(200), "100.5", 100]) {
+  const drawing = { drawing_ref: randomUUID(), revision: 1, interval: "1h", as_of_ms: 2000, removed: false, label: "Example" };
+  for (const [instrument, valid, invalid] of [
+    ["BTC", "9500.1", "0.01"], ["ETH", "999.99", "0.001"], ["SOL", "0.0001", "0.00001"],
+  ] as const) {
+    const read_price = (price: string) => chart_drawing.safeParse({ ...drawing, instrument, annotation: { ...line, price } });
+    assert.equal(read_price(valid).success, true);
+    assert.equal(read_price("9223372036854775807.00000").success, true);
+    assert.equal(read_price(invalid).success, false);
+  }
+  assert.match(get_args({ ...line, price: "100.500000" }), /"price":"100.5"/);
+  for (const price of ["9223372036854775808", "1".repeat(200), "10000.5", "123.456", "0.00000", "0.00001",
+    "01.1", "1.", ".1", "+1.1", "-1.1", "1.1e-2", " 1.1", "1.1\n", 100]) {
     assert.throws(() => get_args({ ...line, price }), z.ZodError);
   }
   assert.throws(() => get_args({ ...line, price: "1", start_ms: Number.MAX_SAFE_INTEGER + 1 }), z.ZodError);
+  assert.throws(() => get_args({ kind: "rectangle", start_ms: 1000, end_ms: 2000,
+    start_price: "0.1200", end_price: "0.12" }), z.ZodError);
+  assert.doesNotThrow(() => get_args({ kind: "trend_line", start_ms: 1000, end_ms: 2000,
+    start_price: "0.1200", end_price: "0.12" }));
   const long = { direction: "long", start_ms: 1000, end_ms: 2000, entry: "999999999", stop_loss: "999999998" };
   assert.doesNotThrow(() => get_args({ ...long, take_profit: "1000000000" }));
   assert.throws(() => get_args({ ...long, take_profit: "1000000001" }), z.ZodError);
+  assert.doesNotThrow(() => get_args({ ...long, entry: "9.9999", stop_loss: "1.0000", take_profit: "10.001" }));
+  assert.throws(() => get_args({ ...long, entry: "9.9999", stop_loss: "1.0000", take_profit: "9.99990" }), z.ZodError);
 });
 
 test("Messages SSE rejects out-of-order and repeated boundaries and duplicate tool keys", async () => {

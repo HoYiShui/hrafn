@@ -155,12 +155,14 @@ function lookup_call(db: DatabaseSync, request: SessionTool, step: string) {
   return receipt(request, row.canonical_call_id ? { kind: "duplicate", canonical_tool_call_ref: row.canonical_call_id, result } : result);
 }
 
-function get_current_memory_receipt(db: DatabaseSync, request: SessionTool, saved: Receipt) {
-  if (request.tool_name === "record_memory" && saved.outcome.kind !== "rejected"
-    && !is_input_memory_current(db, request.host.input_ref, request.host.tool_call_ref)) {
-    return receipt(request, { kind: "rejected", reason: "item_not_applicable" });
-  }
-  return saved;
+function get_current_session_receipt(db: DatabaseSync, request: SessionTool, saved: Receipt) {
+  const { host, tool_name } = request;
+  if (saved.outcome.kind === "rejected") return saved;
+  const { value } = saved.outcome.kind === "duplicate" ? saved.outcome.result : saved.outcome;
+  const stale_memory = tool_name === "record_memory" && !is_input_memory_current(db, host.input_ref, host.tool_call_ref);
+  const stale_drawing = is_chart_tool(tool_name) && "chart_drawings" in value
+    && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, value);
+  return stale_memory || stale_drawing ? receipt(request, { kind: "rejected", reason: "item_not_applicable" }) : saved;
 }
 
 function recover_receipts(db: DatabaseSync, work: Work, batch: ToolBatch, core_instance: string) {
@@ -172,7 +174,7 @@ function recover_receipts(db: DatabaseSync, work: Work, batch: ToolBatch, core_i
         model_call_ref: batch.model_call_ref } });
     const saved = lookup_call(db, request, batch.step_ref);
     if (!saved) throw new Error("Missing tool result");
-    receipts.push(get_current_memory_receipt(db, request, saved));
+    receipts.push(get_current_session_receipt(db, request, saved));
   }
   return receipts;
 }
@@ -302,7 +304,7 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
   const saved = lookup_call(db, request, step);
   if (saved && (saved.outcome.kind !== "duplicate"
     || db.prepare("SELECT status FROM tool_calls WHERE id=?").get(host.tool_call_ref)?.status === "succeeded")) {
-    return get_current_memory_receipt(db, request, saved);
+    return get_current_session_receipt(db, request, saved);
   }
 
   const new_memory_call = !saved && tool_name === "record_memory";
@@ -343,7 +345,7 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
 
   verify_run_claim(db, claim);
   record_tool_result(result);
-  const current = get_current_memory_receipt(db, request, result);
+  const current = get_current_session_receipt(db, request, result);
   if (new_memory_call) {
     // The reader needs the successful receipt to follow the new Memory's model provenance.
     if (result.outcome.kind === "accepted" && current.outcome.kind === "rejected") {

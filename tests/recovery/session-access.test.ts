@@ -268,7 +268,19 @@ test("Session chart tools isolate authorized actors and input sources in the sam
   app.complete_single_tool(check.claim, app.reply(check.claim, [disposition]));
   app.finalize(check.claim);
 
+  const editing = claim_input(first);
+  const editing_read = app.reply(editing.claim, [read_chart]);
+  const editing_context = read_chart_context(editing.claim, editing_read);
+  const current = editing_context.drawings[0];
+  assert.ok(current);
+  assert.equal(app.complete(editing.claim, editing_read), "completed");
+  const editing_batch = app.reply(editing.claim, [{ type: "tool_use", id: "chart-update", name: "update_drawing", input: {
+    drawing_ref: current.drawing_ref, expected_revision: current.revision, context_ref: editing_context.context_ref, label: "更新" } }]);
+  const editing_request = app.register(editing.claim, editing_batch, 0);
+  assert.equal(app.commit(editing_request).outcome.kind, "accepted");
+
   revoke_reply(input_ref);
+  assert.deepEqual(app.commit(editing_request).outcome, { kind: "rejected", reason: "item_not_applicable" });
   const after_revoke = app.result(latest);
   assert.equal(after_revoke?.state, "reply");
   assert.equal(after_revoke.chart_drawings, undefined);

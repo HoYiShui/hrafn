@@ -1,6 +1,7 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
 import { chart_drawing, chart_drawing_result, type ChartDrawing } from "../contracts/chart.js";
+import type { ChartMarket } from "../contracts/session-dialogue.js";
 
 const drawing_writes = `t.tool_name IN ('draw_chart','update_drawing','remove_drawing') AND t.status='succeeded'
   AND t.canonical_call_id IS NULL AND t.host_call_id=t.id`;
@@ -59,15 +60,16 @@ export function get_owned_chart_drawing(db: DatabaseSync, input_ref: string, dra
   return row ? parse_readable_drawing(row, is_input_readable) : undefined;
 }
 
-export function list_owned_chart_drawings(db: DatabaseSync, input_ref: string, interval: ChartDrawing["interval"], offset: number,
+export function list_owned_chart_drawings(db: DatabaseSync, input_ref: string, { instrument, interval }: ChartMarket, offset: number,
   is_input_readable: (ref: string) => boolean) {
   const page_size = 32;
   const drawings: ChartDrawing[] = [];
   let skipped = 0;
   const rows = db.prepare(`WITH revisions AS (SELECT ${revision_columns} ${owned_drawing_writes}
-    WHERE a.id=? AND d.value->>'$.interval'=? ${drawing_history})
-    SELECT * FROM revisions WHERE latest=1 AND value->>'$.removed'=0 ORDER BY seq DESC,call_order DESC,ordinal`);
-  for (const row of rows.iterate(input_ref, interval)) {
+    WHERE a.id=? ${drawing_history}) SELECT * FROM revisions
+    WHERE latest=1 AND value->>'$.instrument'=? AND value->>'$.interval'=? AND value->>'$.removed'=0
+    ORDER BY seq DESC,call_order DESC,ordinal`);
+  for (const row of rows.iterate(input_ref, instrument, interval)) {
     const drawing = parse_readable_drawing(row, is_input_readable);
     if (!drawing) continue;
     if (skipped < offset) { skipped++; continue; }
