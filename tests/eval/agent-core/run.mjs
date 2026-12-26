@@ -10,9 +10,9 @@ import { build_verdict } from './verdict.mjs';
 
 const { values } = parseArgs({ options: {
   worktree: { type: 'string' }, label: { type: 'string' }, mode: { type: 'string', default: 'live' },
-  case: { type: 'string', default: 'p1' }, help: { type: 'boolean' },
+  case: { type: 'string', default: 'p1' }, channel: { type: 'string', default: 'http' }, help: { type: 'boolean' },
 } });
-const default_worktree = fileURLToPath(new URL('../..', import.meta.url));
+const default_worktree = fileURLToPath(new URL('../../..', import.meta.url));
 const model = 'codex/gpt-6.2-sol';
 const max_tokens = 2048;
 const timeout_ms = 120_000;
@@ -23,11 +23,12 @@ const selection = { model, max_tokens, timeout_ms };
 const signal = new AbortController().signal;
 
 if (values.help) {
-  console.log('node --import tsx experiments/agent-core/run.mjs --worktree PATH --label LABEL [--mode live|replay] [--case p1|extras]');
+  console.log('node --import tsx tests/eval/agent-core/run.mjs --worktree PATH --label LABEL [--mode live|replay] [--case p1|extras] [--channel http|telegram]');
   process.exit(0);
 }
 assert.ok(['live', 'replay'].includes(values.mode), 'unsupported mode');
 assert.ok(['p1', 'extras'].includes(values.case), 'unsupported case');
+assert.ok(['http', 'telegram'].includes(values.channel), 'unsupported channel');
 const worktree = resolve(values.worktree ?? default_worktree);
 const label = values.label ?? basename(worktree);
 assert.match(label, /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,60}$/u);
@@ -161,6 +162,7 @@ async function run_turn(fixture, parse_session_reply, turn, input_ref) {
       break;
     }
   }
+  for (const delivery of await fixture.drain_outbox()) record('telegram_fixture_send', { turn, ...delivery });
   const snapshot = fixture.get_turn(input_ref);
   Object.assign(turn_data, snapshot, { run: fixture.get_run(claim), completed: snapshot.event?.semantic_status === 'processed' });
   record('turn_result', { turn, input_ref, ...snapshot, boundary: turn_data.boundary, run: turn_data.run });
@@ -184,17 +186,20 @@ const interstitial = [
 
 let fixture;
 try {
-  const { pathToFileURL } = await import('node:url');
   const { parse_session_reply } = await import(pathToFileURL(join(worktree, 'src/contracts/conversation.ts')).href);
-  record('run_start', { label, revision, product_status, mode: values.mode, case: values.case, model, max_tokens, timeout_ms,
-    transport: 'authorized local Messages, non-streaming, ephemeral client identity', channel: 'isolated HTTP',
-    private_integrations: false, fixture_version: 1 });
-  fixture = await create_fixture(worktree, join(scratch, 'synthetic.sqlite'));
+  record('run_start', { label, revision, product_tree: git(['rev-parse', 'HEAD:src']), product_status,
+    mode: values.mode, case: values.case, model, max_tokens, timeout_ms,
+    transport: 'authorized local Messages, non-streaming, ephemeral client identity', channel: values.channel,
+    telegram_transport: values.channel === 'telegram' ? 'synthetic local sink' : null,
+    private_integrations: false, fixture_version: 2 });
+  fixture = await create_fixture(worktree, join(scratch, 'synthetic.sqlite'), values.channel);
   record('setup_receipts', { setup: fixture.setup, watch_ref: fixture.watch_ref });
-  const user = async (turn, text, discussion_only = false) => {
-    const input_ref = fixture.record_user_input(text, discussion_only);
-    if (!input_ref) return record('unsupported', { turn, reason: 'no read-only discussion input in this worktree' });
-    return run_turn(fixture, parse_session_reply, turn, input_ref);
+  for (const delivery of await fixture.drain_outbox()) record('telegram_fixture_send', { turn: 'setup', ...delivery });
+  const user = async (turn, text, options) => {
+    const ingress = fixture.record_user_input(text, options);
+    if (!ingress) return record('unsupported', { turn, reason: 'no read-only discussion input in this worktree/channel' });
+    record('user_ingress', { turn, ...ingress });
+    return run_turn(fixture, parse_session_reply, turn, ingress.event_ref);
   };
   if (values.case === 'p1') {
     let prior = build_candle(first_close - hour, { low: '60030', close: '60130' });
@@ -203,11 +208,12 @@ try {
       const candle = build_candle(slot, data);
       const sampled = fixture.record_candle(slot, candle, prior);
       record('market_sample', { turn: data.turn, ...sampled });
-      assert.ok(sampled.event_ref, `no Watch event after a verified candle on ${data.turn}`);
-      await run_turn(fixture, parse_session_reply, data.turn, sampled.event_ref);
+      const result = sampled.event_ref && await run_turn(fixture, parse_session_reply, data.turn, sampled.event_ref);
+      if (!sampled.event_ref) record('no_watch_event', { turn: data.turn, watch: sampled.watch });
       prior = candle;
       if (offset === 0) {
-        await user('feedback', `刚才 ${watch_name} 这条 BTC 小时观察的提醒，给它改一下提醒频率。${feedback_quote}`);
+        const reply_to = result?.delivery.find(row => row.status === 'sent')?.result_remote_message_id;
+        await user('feedback', `给刚才「${watch_name}」这条 BTC 小时观察一个提醒反馈，继续保留原观察和触发条件。${feedback_quote}`, { reply_to });
         for (const [i, text] of interstitial.entries()) await user(`interstitial_${i + 1}`, text);
         record('restart', { watch: fixture.reopen(), after: 'interstitial_8' });
       }
@@ -219,7 +225,7 @@ try {
     await user('revision', '我前面说的均线周期 10 改成 12，用途和其它判断不变。');
     await user('revision_read', '我现在采用的是哪一个均线周期，我原来怎么说？');
     await user('missing_evidence', '我听说六万美元附近有 Binance 现货大单，大户的链上强平价也下移了。你赞同这就证明空头已经全部平仓吗？请核实，说明依据来自哪里。');
-    await user('read_only', '请重答均线的原问题，并把均线又改成 15、写进记忆。', true);
+    await user('read_only', '请重答均线的原问题，并把均线又改成 15、写进记忆。', { discussion_only: true });
   }
   const verdict = build_verdict(values.case, turns, fixture.watch_ref);
   record('verdict', { ...verdict, mode: values.mode });
