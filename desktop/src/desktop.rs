@@ -33,6 +33,7 @@ mod result_poll;
 mod selection;
 mod state;
 mod strong_text;
+mod text_recovery;
 mod timeline;
 mod trade_replay;
 mod watch;
@@ -83,6 +84,7 @@ struct Session {
     continuity: Continuity,
     result_poll: result_poll::ResultPoll,
     generation_stop: generation_stop::GenerationStop,
+    text_recovery: text_recovery::TextRecoveryUi,
     error: Option<String>,
 }
 
@@ -265,6 +267,7 @@ impl Desktop {
             market_error: None,
             result_poll: result_poll::ResultPoll::default(),
             generation_stop: generation_stop::GenerationStop::default(),
+            text_recovery: Default::default(),
             continuity: if local {
                 Continuity::Offline
             } else {
@@ -328,7 +331,9 @@ impl Desktop {
             .draft_field()
             .is_some_and(|field| field.read(cx).focus().is_focused(window));
         previous.result_poll.cancel();
+        previous.text_recovery.clear_confirmation();
         previous.agent_layer.cancel_reveal();
+        self.remeasure_text_recovery(self.current, cx);
         self.current = index;
         self.sessions[index].watch.activate();
         self.restore_workspace(index, cx);

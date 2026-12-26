@@ -185,8 +185,7 @@ impl Desktop {
             MessageState::Failed { notice } => Some(notice.as_deref().unwrap_or("处理失败")),
             MessageState::NoReply => Some("已处理 · 无正文回复"),
             MessageState::Withdrawn => Some("已撤回"),
-            MessageState::Stopped => Some("已停止生成"),
-            MessageState::Reply { .. } => None,
+            MessageState::Reply { .. } | MessageState::Stopped { .. } => None,
         };
         if let Some(status) = status {
             result = result.child(
@@ -200,6 +199,9 @@ impl Desktop {
                     }))
                     .child(status.to_owned()),
             );
+        }
+        if matches!(message.state, MessageState::Stopped { .. }) {
+            result = result.child(self.render_stopped_text(index, message, desktop, p));
         }
         result = result.children(super::activity::tool_activity(index, message, desktop, p));
         if let Some(document) = message.reply_document() {

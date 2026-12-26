@@ -683,6 +683,10 @@ fn main() {
                     handle.update(cx, |_, w, cx| window_replay::click_button(id, w, cx)).unwrap();
                     continue;
                 }
+                if let Some(id) = command.strip_prefix("no-button,") {
+                    window_replay::assert_button_absent_for_tests(id);
+                    continue;
+                }
                 if command == "inspect-chart" {
                     desktop.update(cx, |app, _, cx| app.inspect_chart_for_replay(cx)).unwrap();
                     continue;

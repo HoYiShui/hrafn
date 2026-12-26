@@ -51,6 +51,10 @@ pub(super) fn record_button(id: &str, children: &[Bounds<Pixels>], window: &Wind
     }
 }
 
+pub(super) fn assert_button_absent_for_tests(id: &str) {
+    BUTTONS.with_borrow(|map| assert!(!map.contains_key(id), "Unexpected visible button {id}"));
+}
+
 pub(super) fn click_button(id: &str, window: &mut Window, cx: &mut App) {
     let point = BUTTONS.with_borrow(|map| {
         *map.get(id)
