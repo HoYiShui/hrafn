@@ -139,7 +139,10 @@ test("recap authorization keeps every split fill in history and bounds only the 
   assert.ok(model);
   assert.deepEqual(model.sources, f.sources.slice(0, 4));
   assert.equal(model.partial, true);
-  assert.equal(model.content, legitimate.content.slice(0, 384));
+  assert.ok(model.content.length <= 384);
+  assert.match(model.content, /执行事实\n[\s\S]*BTC 卖出增仓 3 笔。\nBTC 买入减仓 3 笔。/);
+  assert.doesNotMatch(model.content, /封存展示/);
+  assert.match(legitimate.content, /事前依据[^\n]+封存展示/);
 
   const wrong = insert_wrong_recaps_for_tests(f);
   await t.test("explicit recap lookup skips all three wrong source sets and returns the legitimate result", async () => {
