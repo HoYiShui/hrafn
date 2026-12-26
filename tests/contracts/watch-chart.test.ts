@@ -25,7 +25,7 @@ function draw_for_tests(id: string, context_ref: string, start_ms: number, price
     drawings: [{ annotation: { kind: "horizontal_line", start_ms, price }, label }] } };
 }
 
-function setup_watch_chart_for_tests(t: TestContext, channel: "http" | "telegram" = "http") {
+function setup_watch_chart_for_tests(t: TestContext, channel: "http" | "telegram" = "http", drawable_prices = true) {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
   db.exec(readFileSync(new URL("../../src/store/schema.sql", import.meta.url), "utf8"));
@@ -55,8 +55,10 @@ function setup_watch_chart_for_tests(t: TestContext, channel: "http" | "telegram
     assert.ok(ticket);
     assert.ok(execute(operations.record_registration, { ...ticket, now: close - 2 * minute, market_watch: true }));
   }
-  const bar = { open_time_ms: close - hour, close_time_ms: close, open: "98.1", high: "104", low: "95", close: "101", volume: "2" };
-  const previous = { ...bar, open_time_ms: close - 2 * hour, close_time_ms: close - hour, close: "97.2" };
+  const prices = drawable_prices ? { open: "98.1", high: "104", low: "95", close: "101" }
+    : { open: "98.123", high: "104.123", low: "95.123", close: "101.123" };
+  const bar = { open_time_ms: close - hour, close_time_ms: close, ...prices, volume: "2" };
+  const previous = { ...bar, open_time_ms: close - 2 * hour, close_time_ms: close - hour, close: drawable_prices ? "97.2" : "97.123" };
   function sample(slot: number, price: string) {
     const checked_at_ms = slot + 12_000;
     const tickets = execute(operations.list_due_market_watches, { slot });
@@ -69,7 +71,7 @@ function setup_watch_chart_for_tests(t: TestContext, channel: "http" | "telegram
     execute(operations.record_market_watch_samples, { slot, checked_at_ms, tickets, readings });
   }
   sample(close - minute, "99");
-  sample(close, "101.23");
+  sample(close, drawable_prices ? "101.23" : "101.2345");
   const event = db.prepare("SELECT id,payload_json FROM inbox_events WHERE source=?").get(market_watch_source);
   assert.ok(event);
   const input_ref = String(event.id);
@@ -117,6 +119,17 @@ test("HTTP Watch adds precise lines from multiple verified checks and replays a 
   assert.deepEqual(first.request.tools.map((tool: { name: string }) => tool.name),
     ["draw_chart", "build_session_context", "get_proposal_view", "record_input_processing"]);
   assert.match(first.request.system, /Avoid ASCII/);
+  assert.match(first.request.system, /initial check[\s\S]*previous actual notification[\s\S]*material changes or new counterevidence/);
+  assert.doesNotMatch(first.request.system, /get_chart_context|search_context|register_watch|record_order_confirmation/);
+  const draw = first.request.tools.find((tool: { name: string }) => tool.name === "draw_chart").input_schema;
+  const annotation = draw.properties.drawings.items.properties.annotation;
+  assert.deepEqual(Object.keys(annotation.properties), ["kind", "start_ms", "price"]);
+  assert.equal(annotation.properties.kind.const, "horizontal_line");
+  assert.equal(annotation.additionalProperties, false);
+  assert.match(annotation.properties.price.description, /same anchor/);
+  const finish_schema = first.request.tools.find((tool: { name: string }) => tool.name === "record_input_processing").input_schema;
+  assert.equal(finish_schema.properties.kind.const, "done");
+  assert.doesNotMatch(JSON.stringify(finish_schema), /blocking_clarification|memory_failure_acknowledged/);
   const { inputs: [input] } = JSON.parse(first.request.messages[0].content);
   assert.deepEqual(new Set(input.chart_evidence.map((evidence: { record_ref: string }) => evidence.record_ref)), new Set([candle_ref, cross_ref]));
   const main = first.invoke(0);
@@ -231,5 +244,22 @@ test("Telegram market Watch exposes no Chart tools and cannot invoke draw_chart"
   const batch = begin_for_tests([draw_for_tests("draw", candle_ref, close - hour, "101")]);
   assert.deepEqual(batch.request.tools.map((tool: { name: string }) => tool.name),
     ["build_session_context", "get_proposal_view", "record_input_processing"]);
+  assert.doesNotMatch(batch.request.system, /draw_chart|chart_evidence|record_memory/);
+  assert.match(batch.request.system, /Each check|each check/);
   assert.throws(() => batch.invoke(0), /Ineligible Session input/);
+});
+
+test("HTTP market Watch without drawable evidence can still report its verified text", t => {
+  const { begin_for_tests } = setup_watch_chart_for_tests(t, "http", false);
+  const batch = begin_for_tests([{ type: "tool_use", id: "finish", name: "record_input_processing",
+    input: { kind: "done", basis: "Close and crossing verified",
+      outcome: { kind: "reply", reply: { content: "BTC closed at 101.123 and ETH best bid crossed 100." } } } }]);
+  const { inputs: [input] } = JSON.parse(batch.request.messages[0].content);
+  assert.ok(!Object.hasOwn(input, "chart_evidence"));
+  assert.deepEqual(batch.request.tools.map((tool: { name: string }) => tool.name),
+    ["build_session_context", "get_proposal_view", "record_input_processing"]);
+  assert.doesNotMatch(batch.request.system, /draw_chart|chart_evidence/);
+  assert.match(batch.request.system, /report a meaningful partial match/);
+  assert.equal(batch.invoke(0).outcome.kind, "accepted");
+  batch.complete();
 });

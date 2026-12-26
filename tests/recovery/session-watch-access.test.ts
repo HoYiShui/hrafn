@@ -289,6 +289,28 @@ for (const status of ["running", "response_lost"]) {
   });
 }
 
+test("A fixed notification only offers silent completion and keeps its one queued notice", async t => {
+  const done = { type: "tool_use", id: "fixed-done", name: "record_input_processing", input: {
+    kind: "done", basis: "Core queued the reminder", outcome: { kind: "no_reply", reason: "already_addressed", explanation: "Fixed review" },
+  } };
+  const { app, claim, calls, complete } = await prepare_watch_batch_for_tests(t, [done], "http");
+  const request = JSON.parse(String(app.db.prepare("SELECT request_json FROM model_calls").get()?.request_json));
+  assert.deepEqual(request.tools.map((tool: { name: string }) => tool.name), ["record_input_processing"]);
+  assert.match(request.system, /already queued the fixed notification/);
+  assert.doesNotMatch(request.system, /market event|draw_chart|build_session_context|get_account_facts|record_order_confirmation/);
+  const { input_schema } = request.tools[0];
+  assert.equal(input_schema.properties.kind.const, "done");
+  assert.equal(input_schema.properties.outcome.properties.kind.const, "no_reply");
+  assert.equal(input_schema.properties.outcome.properties.reason.const, "already_addressed");
+  assert.doesNotMatch(JSON.stringify(input_schema), /blocking_clarification|memory_failure_acknowledged|no_action_required|"reply"/);
+  app.execute(operations.register_session_tool, calls[0]);
+  const result = app.execute(operations.commit_session_tool, calls[0]);
+  assert.deepEqual(result.outcome, { kind: "accepted", value: { kind: "done", input_ref: app.input_ref, message_refs: [] } });
+  assert.equal(complete(claim), "completed");
+  assert.equal(app.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key='follow:'||?").get(app.input_ref)?.n, 1);
+  assert.equal(app.db.prepare("SELECT count(*) n FROM outbox_messages WHERE dedupe_key='http:reply:'||?").get(app.input_ref)?.n, 0);
+});
+
 test("A missing context source remains a business rejection on a current Watch", async t => {
   const { app, access, prepare, claim, calls, complete } = await prepare_watch_batch_for_tests(t,
     [{ ...read, input: { source: { record_ref: randomUUID(), revision: 1 } } }]);

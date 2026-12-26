@@ -143,7 +143,8 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
     : is_fact_attribution_input(active_input.text) ? "attribute" : active_input.channel;
   const tools = build_session_model_tools(mode, chart_evidence.length > 0);
   const instructions = build_session_prompt({ mode, tools, preferences,
-    has_discussion_history: context.history.some(input => !!input.discussion) });
+    has_discussion_history: context.history.some(input => !!input.discussion),
+    has_watch_feedback: Object.hasOwn(context, "watch_feedback") });
   const request: MessagesRequest = { model, system: instructions, messages, tools, stream: false,
     ...(max_tokens === undefined ? {} : { max_tokens }) };
   return { request_json: JSON.stringify(request), watch_replay_refs: market_observation ? replayed_model_call_refs : undefined };

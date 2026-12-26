@@ -17,6 +17,6 @@ export function build_market_instructions(has_tool: (name: string) => boolean) {
 }
 
 export function build_prompt_instructions(scope: string, preferences: ModelPreferences | undefined, instructions: (string | false)[]) {
-  return [`You are Hrafn in ${scope}. ${build_reply_language_instruction(preferences?.language)}`,
+  return [`You are Hrafn in ${scope}. Write any user-facing reply ${build_reply_language_instruction(preferences?.language)}`,
     ...instructions, build_display_timezone_instruction(preferences?.timezone)].filter(Boolean).join("\n\n");
 }
