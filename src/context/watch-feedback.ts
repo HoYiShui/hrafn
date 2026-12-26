@@ -5,13 +5,14 @@ import { api_principal, restore_user_message, session_user_message } from "../ad
 import { telegram_target } from "../adapters/telegram/protocol.js";
 import { market_watch_reply, market_watch_source } from "../contracts/watch.js";
 import { can_accept_telegram } from "../store/telegram-config.js";
-import { applicable, current_market_watch } from "../watch/lifecycle.js";
+import { applicable, current_follow_up, current_market_watch } from "../watch/lifecycle.js";
 
 const feedback_quote = z.string().min(1).max(300).refine(quote => !!quote.trim() && quote.isWellFormed());
 export const watch_feedback = z.strictObject({ watch_ref: z.uuid(), expected_revision: z.int().positive(), quote: feedback_quote });
 const input_row = z.object({ scope_id: z.uuid(), route_json: z.string(), seq: z.int(), received_at: z.int(),
   source: z.string(), payload_json: z.string(), processed_kind: z.string().nullable(), stopped_resolution: z.string().nullable(),
-  owner_input: z.literal([0, 1]), market_input: z.literal([0, 1]), owner_source: z.string(), owner_id: z.string() });
+  owner_input: z.literal([0, 1]), market_input: z.literal([0, 1]), fixed_watch_ref: z.uuid().nullable(),
+  owner_source: z.string(), owner_id: z.string() });
 const observation_row = z.object({ watch_ref: z.uuid(), system_version_ref: z.uuid(), revision: z.int().positive() });
 const check_ref = z.object({ watch_ref: z.uuid(), system_version_ref: z.uuid(), record_ref: z.uuid(),
   query: z.object({ as_of_ms: z.int().nonnegative() }) });
@@ -40,13 +41,18 @@ function get_feedback_input(db: DatabaseSync, session: string, input_ref: string
     e.processing_json->>'$.kind' processed_kind,e.processing_json->>'$.resolution.kind' stopped_resolution,
     coalesce((${same_sender} AND u.payload_json->>'$.text' IS NOT NULL),0) owner_input,
     coalesce((${current_market_watch} AND e.payload_json->'$.target'=s.route_json),0) market_input,
+    CASE WHEN e.kind='watch' AND e.source='core:follow' AND e.principal_json IS NULL
+      AND e.payload_json->>'$.kind'='observation' AND (${current_follow_up}) AND EXISTS (
+        SELECT 1 FROM outbox_messages m WHERE m.scope_id=e.scope_id AND m.dedupe_key='follow:'||e.id
+          AND m.target_snapshot_json=s.route_json AND m.operation='send' AND m.status<>'cancelled')
+      THEN e.payload_json->>'$.watch_ref' END fixed_watch_ref,
     owner.source owner_source,owner.principal_json->>'$.id' owner_id
     FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
     JOIN trading_sessions s ON s.id=c.session_id AND s.status='active'
     JOIN trading_systems sys ON sys.id=s.system_id AND sys.status='active'
     JOIN inbox_events owner ON owner.scope_id=c.id AND owner.seq=1 AND ${owner_route}
-    JOIN inbox_events u ON u.id=e.id WHERE s.id=? AND e.id=?`).get(session, input_ref));
-  if (!row.success || (!row.data.owner_input && !row.data.market_input)) return;
+    JOIN inbox_events u ON u.id=e.id WHERE s.id=? AND e.id=?`).get(Date.now(), session, input_ref));
+  if (!row.success || (!row.data.owner_input && !row.data.market_input && !row.data.fixed_watch_ref)) return;
   const input = row.data;
   const route = JSON.parse(input.route_json);
   if (route.channel === "http") return input.owner_source === "http" && input.owner_id === api_principal.id ? input : undefined;
@@ -148,6 +154,8 @@ function list_watch_results(db: DatabaseSync, session: string, active: Input, ob
     JOIN tool_calls call ON call.id=e.processing_json->>'$.tool_call_ref' AND call.input_id=e.id
       AND call.tool_name='record_input_processing' AND call.status='succeeded' AND call.canonical_call_id IS NULL
       AND call.claim_generation<=run.claim_generation AND call.result_json->>'$.kind'='done' AND call.result_json->>'$.input_ref'=e.id
+      AND call.args_json->>'$.basis'=e.processing_json->>'$.basis'
+      AND call.args_json->>'$.outcome.kind'=e.processing_json->>'$.outcome.kind'
     JOIN model_calls call_request ON call_request.id=call.model_call_id AND call_request.status='succeeded'
     JOIN agent_steps step ON step.id=call.step_id AND step.id=call_request.step_id AND step.run_id=e.run_id
     LEFT JOIN outbox_messages m ON m.id=e.processing_json->>'$.message_ref'
@@ -162,12 +170,13 @@ function list_watch_results(db: DatabaseSync, session: string, active: Input, ob
       AND coalesce(m.finished_at,e.processed_at)<=:received_at
       AND (:refs IS NULL OR e.id IN (SELECT value FROM json_each(:refs)))
       AND ((e.processing_json->>'$.outcome.kind'='no_reply' AND e.processing_json->>'$.message_ref' IS NULL
-          AND json_array_length(call.result_json,'$.message_refs')=0)
+          AND e.processing_json->'$.outcome'=call.args_json->'$.outcome' AND json_array_length(call.result_json,'$.message_refs')=0)
         OR (e.processing_json->>'$.outcome.kind'='reply' AND (
           (m.status='sent' AND m.delivery_result_json->>'$.kind'='api_available' AND json_extract(:route,'$.channel')='http')
           OR (m.status='sent' AND m.delivery_result_json->>'$.kind'='sent' AND json_extract(:route,'$.channel')='telegram'
             AND m.result_remote_message_id=m.delivery_result_json->>'$.remote_id')
-          OR (m.status='cancelled' AND m.delivery_result_json->>'$.reason'='ordinary_reminders_muted'))))
+          OR (m.status='cancelled' AND m.delivery_result_json->>'$.kind'='cancelled'
+            AND m.delivery_result_json->>'$.reason'='ordinary_reminders_muted'))))
     ORDER BY as_of_ms DESC,e.seq DESC`).iterate({ session, scope: active.scope_id, seq: active.seq,
     watch: observation.watch_ref, version: observation.system_version_ref, route: active.route_json, before,
     received_at: active.received_at, refs: pinned ? JSON.stringify(pinned.map(result => result.input_ref)) : null });
@@ -193,14 +202,16 @@ function list_watch_results(db: DatabaseSync, session: string, active: Input, ob
     if (active.owner_input && result.data.disposition !== "muted" && (!pinned || saved?.event_detail)
       && typeof event_checks === "string" && typeof model_call_id === "string" && typeof request_json === "string"
       && is_request_current(result.data.input_ref, model_call_id)) {
-      const checks = z.array(check_ref).parse(JSON.parse(event_checks));
-      const request = JSON.parse(request_json);
-      const context = JSON.parse(request.messages[0].content).context;
-      const feedback = feedback_context.safeParse(context.watch_feedback).data
-        ?.find(entry => entry.watch_ref === observation.watch_ref)?.feedback;
-      result.data.event_detail = { check_refs: checks.map(check => check.record_ref), basis,
-        ...(typeof explanation === "string" && { explanation }), ...(typeof notification === "string" && { notification }),
-        ...(feedback?.length && { feedback_in_request: feedback }) };
+      const checks = z.array(check_ref).safeParse(JSON.parse(event_checks));
+      if (checks.success) {
+        const request = JSON.parse(request_json);
+        const context = JSON.parse(request.messages[0].content).context;
+        const feedback = feedback_context.safeParse(context.watch_feedback).data
+          ?.find(entry => entry.watch_ref === observation.watch_ref)?.feedback;
+        result.data.event_detail = { check_refs: checks.data.map(check => check.record_ref), basis,
+          ...(typeof explanation === "string" && { explanation }), ...(typeof notification === "string" && { notification }),
+          ...(feedback?.length && { feedback_in_request: feedback }) };
+      }
     }
     results.push(result.data);
     if (silences === 3 && reports === 3) break;
@@ -212,23 +223,25 @@ export function build_watch_feedback_context(db: DatabaseSync, session: string, 
   is_request_current: IsWatchRequestCurrent, pinned?: FeedbackContext): FeedbackContext {
   const active = get_feedback_input(db, session, input_ref);
   if (!active) return [];
-  const checks = active.market_input ? z.array(check_ref).parse(JSON.parse(active.payload_json).checks) : [];
+  const checks = active.market_input ? z.array(check_ref).safeParse(JSON.parse(active.payload_json).checks).data ?? [] : [];
   const by_watch = Map.groupBy(checks, check => check.watch_ref);
   const observations = db.prepare(`SELECT w.id watch_ref,w.pinned_version_id system_version_ref,w.revision
     FROM watches w WHERE w.session_id=? AND w.kind='observation'
       AND (w.status='active' OR (? AND w.status='completed')) AND ${applicable}
       AND (? IS NULL OR w.id IN (SELECT value FROM json_each(?))) ORDER BY w.rowid DESC`);
-  const ids = pinned ? JSON.stringify(pinned.map(entry => entry.watch_ref)) : active.market_input ? JSON.stringify([...by_watch.keys()]) : null;
+  const watch_refs = active.fixed_watch_ref ? [active.fixed_watch_ref] : active.market_input ? [...by_watch.keys()] : undefined;
+  const ids = pinned ? JSON.stringify(pinned.map(entry => entry.watch_ref)) : watch_refs ? JSON.stringify(watch_refs) : null;
   const projected = [];
-  for (const row of observations.iterate(session, active.owner_input, ids, ids)) {
+  for (const row of observations.iterate(session, Number(active.owner_input || !!active.fixed_watch_ref), ids, ids)) {
     const watch = observation_row.parse(row);
+    if (active.fixed_watch_ref && active.fixed_watch_ref !== watch.watch_ref) continue;
     const matching = by_watch.get(watch.watch_ref);
     const check = matching?.length === 1 && matching[0]?.system_version_ref === watch.system_version_ref ? matching[0] : undefined;
     if (active.market_input && !check) continue;
     const saved = pinned?.find(entry => entry.watch_ref === watch.watch_ref);
     const feedback = list_observation_feedback(db, session, active, watch, saved?.feedback);
-    if (active.owner_input && !feedback.length) continue;
-    const previous_results = list_watch_results(db, session, active, watch, check?.query.as_of_ms ?? active.received_at,
+    if (!active.market_input && !feedback.length) continue;
+    const previous_results = active.fixed_watch_ref ? [] : list_watch_results(db, session, active, watch, check?.query.as_of_ms ?? active.received_at,
       is_request_current, saved?.previous_results);
     if (feedback.length || previous_results.length) projected.push({ watch_ref: watch.watch_ref, system_version_ref: watch.system_version_ref,
       ...(check && { check_ref: check.record_ref }), feedback, previous_results });

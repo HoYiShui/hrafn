@@ -8,6 +8,7 @@ import { test, type TestContext } from "node:test";
 import { Decimal } from "decimal.js";
 import { z } from "zod";
 import { create_hyperliquid_market } from "../../src/adapters/exchanges/hyperliquid/public-market.js";
+import { api_principal, discussion_input_prefix } from "../../src/adapters/http/protocol.js";
 import { build_session_context, get_input_memory_failure, get_readable_record, get_session_input,
   is_model_session_context_current, is_session_context_result_current } from "../../src/context/conversation.js";
 import { is_watch_feedback_allowed } from "../../src/context/watch-feedback.js";
@@ -64,10 +65,10 @@ function start_siblings_for_tests(t: TestContext, slot = 1_800_000_000_000, db_p
     assert.equal(receipt.kind, "receipt");
     return z.looseObject({}).parse(JSON.parse(receipt.json).result);
   }
-  function create_session_for_tests(topic_id: string) {
+  function create_session_for_tests(topic_id: string | null) {
     const session_ref = z.uuid().parse(post_for_tests({ kind: "create", args: { name: "Synthetic market watch" } },
-      { channel: "telegram", source, user_id, raw: "synthetic", target: { channel: "telegram", chat_id,
-        topic: { kind: "topic", topic_id } } }).session_ref);
+      topic_id === null ? { channel: "http" } : { channel: "telegram", source, user_id, raw: "synthetic",
+        target: { channel: "telegram", chat_id, topic: { kind: "topic", topic_id } } }).session_ref);
     const scope_ref = z.uuid().parse(db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
     const command_for_tests = (command: unknown, request_id?: string) => post_for_tests({ kind: "command", session_ref, command }, undefined, request_id);
     const proposal = command_for_tests({ kind: "system_version", content: { trading_logic: "Synthetic context",
@@ -2003,4 +2004,55 @@ test("a delivered fixed observation can be discussed through its original follow
   assert.deepEqual(context.watch_feedback, [{ watch_ref: registered, system_version_ref: f.draft.system_version_ref,
     feedback: [{ record_ref: discussed.record_ref, revision: 1, input_ref: discussed.input_ref,
       quote: feedback_quote_for_tests, follow_up_ref }], previous_results: [] }]);
+  model_step.complete_for_tests(silent_result_for_tests("复查追问已处理"));
+  t.mock.timers.tick(minute);
+  f.advance_for_tests();
+  const next = f.start_model_for_tests();
+  const snapshot = get_model_snapshot_for_tests(next.step.model.request_json);
+  assert.equal(snapshot.inputs[0].event.watch_ref, registered);
+  assert.deepEqual(snapshot.context.watch_feedback, context.watch_feedback);
+  assert.doesNotMatch(next.step.model.request_json, new RegExp(private_sentence_for_tests));
+  next.complete_for_tests(silent_result_for_tests("固定提醒已由 Core 处理"));
+});
+
+test("HTTP Watch associates only the discussion body and distinguishes muted from available notifications", t => {
+  const f = start_siblings_for_tests(t);
+  const http = f.create_session_for_tests(null);
+  const { scope_ref, draft: { scope: { session_ref } } } = http;
+  const watch_ref = f.register_for_tests(btc, http);
+  const expected_revision = z.int().parse(f.db.prepare("SELECT revision FROM watches WHERE id=?").get(watch_ref)?.revision);
+  const quote = "这条观察每次都提醒我";
+  const encoded = discussion_input_prefix + JSON.stringify({ text: quote, discussion: { venue: "hyperliquid", network: "MAINNET",
+    instrument: "BTC", instrument_type: "perpetual", interval: "1h", as_of_ms: f.slot,
+    annotations: [{ kind: "horizontal_line", start_ms: f.slot - hour, price: "100" }] } });
+  const input = f.run(ops.record_inbound_event, { received_at: Date.now(), authorization: { source: "http", scope_ref, principal: api_principal },
+    event: { source_event_id: randomUUID(), kind: "user_message", payload_json: JSON.stringify({ text: encoded }) } });
+  assert.equal(input.kind, "accepted");
+  const feedback = { watch_ref, expected_revision, quote };
+  assert.equal(is_watch_feedback_allowed(f.db, session_ref, input.event_ref, feedback), true);
+  assert.equal(is_watch_feedback_allowed(f.db, session_ref, input.event_ref, { ...feedback, quote: "horizontal_line" }), false);
+  insert_feedback_for_tests(f.db, session_ref, input.event_ref, feedback);
+  f.start_model_for_tests(scope_ref).complete_for_tests(silent_result_for_tests("收到每次报告的反馈"));
+  function set_reminders(value: boolean, expected_version: number) {
+    assert.equal(f.run(preference_operations.update_preference, { scope: { kind: "session", session_ref },
+      request_id: randomUUID(), change: { action: "set", key: "ordinary_reminders", value, expected_version, confirmed: true } }).kind, "applied");
+  }
+  f.sample_for_tests(f.slot, "101");
+  const first = f.start_model_for_tests(scope_ref);
+  const snapshot = get_model_snapshot_for_tests(first.step.model.request_json);
+  assert.equal(snapshot.context.watch_feedback[0].feedback[0].quote, quote);
+  assert.doesNotMatch(JSON.stringify(snapshot.context.watch_feedback), /horizontal_line|另一项私有讨论/);
+  first.complete_for_tests("可查询的 HTTP 通知");
+  set_reminders(false, 0);
+  t.mock.timers.setTime(f.slot + hour + 11_000);
+  f.sample_for_tests(f.slot + hour, "101");
+  f.start_model_for_tests(scope_ref).complete_for_tests("被通道静音的草稿");
+  set_reminders(true, 1);
+  t.mock.timers.setTime(f.slot + 2 * hour + 11_000);
+  f.sample_for_tests(f.slot + 2 * hour, "101");
+  const next = f.start_model_for_tests(scope_ref);
+  const latest = get_model_snapshot_for_tests(next.step.model.request_json);
+  assert.deepEqual(latest.context.watch_feedback[0].previous_results.map((result: { disposition: string }) => result.disposition),
+    ["muted", "api_available"]);
+  assert.doesNotMatch(next.step.model.request_json, /被通道静音的草稿/);
 });
