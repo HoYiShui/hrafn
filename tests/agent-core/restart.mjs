@@ -126,6 +126,19 @@ async function finish(input_ref,watch,turn){
       processing_json->>'$.outcome.explanation' reason,o.content_json->>'$.text' text,o.status delivery FROM inbox_events e
       LEFT JOIN outbox_messages o ON o.dedupe_key=? WHERE e.id=?`).get((watch?market_watch_reply:'http:reply:')+input_ref,input_ref));
     if(row.state==='processed' || row.state==='resolved'){
+      if(turn==='why'||watch) {
+        const snapshots=with_database(db=>db.prepare(`SELECT DISTINCT m.id, m.request_json FROM model_calls m
+          JOIN tool_calls t ON t.model_call_id=m.id WHERE t.input_id=?`).all(input_ref));
+        const contexts=snapshots.map(s=>JSON.parse(JSON.parse(s.request_json).messages[0].content).context);
+        const observations=contexts.flatMap(c=>c?.watch_feedback??[]);
+        const checks=observations.flatMap(w=>w.previous_results??[]);
+        audit('provenance',{turn,observations:observations.length,previous:checks.map(v=>[v.as_of_ms,v.disposition]),
+          original:observations.some(w=>JSON.stringify(w.feedback).includes(quote))});
+        if(turn==='why'){
+          assert.ok(observations.some(w=>JSON.stringify(w.feedback).includes(quote)));
+          for(let i=0;i<4;i++)assert.ok(checks.some(v=>v.as_of_ms===start+i*hour),'incomplete delivery or silence history');
+        }
+      }
       audit('answer',{turn,input_ref,...row});return row;
     }
     if(row.state!=='pending')throw Error('abnormal input '+row.state);
@@ -167,6 +180,11 @@ try {
     for(const entry of answers.slice(1,3))assert.ok(entry.result==='no_reply'&&entry.reason&&!entry.delivery);
     assert.equal(answers[3].delivery,'sent');assert.match(answers[3].text,/59[,， ]?940/u);assert.ok(text.includes(quote.slice(0,-1)));
     assert.equal(pids.size,10);
+    const prices=text.replaceAll(/[,， ]/gu,'');
+    for (const price of ['60110','60130','59940']) assert.ok(prices.includes(price),'missing close '+price);
+    assert.match(text,/静默|没(?:有)?(?:再)?(?:发|提|打扰|通知)|未(?:发|通知|提|打扰)|不(?:再)?(?:提|打扰|通知)/u);
+    assert.deepEqual(page.follow_up.map(f=>f.seq),[5,17]);
+    assert.deepEqual(page.watches.map(w=>w.status),['active']);
   }
 } finally {
   await stop_service();
