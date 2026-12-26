@@ -507,11 +507,16 @@ impl Desktop {
         let s = &self.sessions[self.current];
         let field = s.field.read(cx);
         let mut composer = div()
-            .on_mouse_down(MouseButton::Left, cx.listener(|app, _, window, cx| {
-                if !window.default_prevented() && app.sessions[app.current].continuity.can_edit() {
-                    app.focus_composer(window, cx);
-                }
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, _, window, cx| {
+                    if !window.default_prevented()
+                        && app.sessions[app.current].continuity.can_edit()
+                    {
+                        app.focus_composer(window, cx);
+                    }
+                }),
+            )
             .relative()
             .flex_shrink_0()
             .w_full()

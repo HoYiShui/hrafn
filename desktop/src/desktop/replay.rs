@@ -102,6 +102,19 @@ fn serve_fixture(listener: TcpListener, fixture: Arc<Mutex<Fixture>>) {
             authorized |= line.eq_ignore_ascii_case("authorization: Bearer synthetic-replay");
         }
         assert!(authorized);
+        if request.starts_with(&format!(
+            "GET /v1/sessions/{SESSION}/chart-fills?instrument=BTC&from_ms="
+        )) {
+            assert!(request.contains("&through_ms="));
+            let body = json!({"fills":[],"truncated":false}).to_string();
+            write!(
+                connection,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            continue;
+        }
         let mut fixture = fixture.lock().unwrap();
         fixture.first_read.get_or_insert_with(|| request.clone());
         if let Some(old) = request
