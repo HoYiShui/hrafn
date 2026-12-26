@@ -89,6 +89,11 @@ macro_rules! window_replay_fixture {
                     "index": self.current, "ready": s.ready, "loading": s.market_loading,
                     "history": s.history_chart.is_some(), "chart": chart,
                     "messages": s.conversation.messages.len(),
+                    "dialogue_target": s.conversation.messages.iter().find(|m| self.is_question_target(self.current, m.id())).map(|m| m.id()),
+                    "expanded_evidence": s.conversation.messages.iter().filter(|m| m.evidence_open).map(|m| {
+                        serde_json::json!({"input": m.id(), "reply": m.evidence.reply_ref,
+                            "memories": m.evidence.memories.iter().map(|record| (&record.state, record.revision, &record.quote)).collect::<Vec<_>>()})
+                    }).collect::<Vec<_>>(),
                     "watch_unread": self.sessions.iter().map(|s| s.watch.unread_count()).collect::<Vec<_>>(),
                     "watch_open": s.watch.open,
                     "trade_replay": self.trade_replay.is_some(),

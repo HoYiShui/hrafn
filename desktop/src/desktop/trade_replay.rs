@@ -74,7 +74,24 @@ pub(super) struct TradeReplay {
 }
 
 impl Desktop {
-    fn start_trade_replay(
+    pub(super) fn can_replay_episode_fill(&self, fill_ref: Uuid, timestamp: i64, cx: &App) -> bool {
+        let session = &self.sessions[self.current];
+        if !session.can_start_trade_replay() {
+            return false;
+        }
+        session.chart.as_ref().is_some_and(|chart| {
+            let chart = chart.read(cx);
+            chart
+                .fills
+                .page
+                .fills
+                .iter()
+                .any(|fill| fill.fill_ref == fill_ref && fill.executed_at_ms == timestamp)
+                && ReplayClock::get_fill_bar(&chart.bars, chart.interval_ms, timestamp).is_some()
+        })
+    }
+
+    pub(super) fn start_trade_replay(
         &mut self,
         fill_ms: Option<i64>,
         window: &mut Window,

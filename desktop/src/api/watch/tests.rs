@@ -128,7 +128,7 @@ fn collects_execution_notices_through_the_last_notice_page() {
                     notice(later, "order_update", 20),
                     json!({"future_row_shape": true}),
                 ];
-                page.episodes.push(serde::de::IgnoredAny);
+                page.episodes.push(json!({"legacy_episode": true}));
                 Ok(page)
             }
             _ => panic!("read past execution notifications"),

@@ -4,8 +4,8 @@ use super::{
     progress::MessageProgress,
 };
 use crate::api::{
-    ChartDrawing, ChartKey, DialogueMessage, Discussion, MessageResult, MessageState,
-    ProgressStage, Receipt, ResultProtocol, ResultRead,
+    ChartDrawing, ChartKey, DialogueEvidence, DialogueMessage, DialogueSource, Discussion,
+    MessageResult, MessageState, ProgressStage, Receipt, ResultProtocol, ResultRead,
 };
 use gpui::{FollowMode, ListAlignment, ListState, px};
 use std::collections::HashMap;
@@ -27,6 +27,8 @@ pub(super) struct Message {
     pub discussion: Option<Discussion>,
     pub discussion_only: bool,
     pub attachment_unavailable: bool,
+    pub evidence: DialogueEvidence,
+    pub evidence_open: bool,
     pub state: MessageState,
     pub progress: MessageProgress,
     pub result_checked: bool,
@@ -76,6 +78,8 @@ impl Message {
             discussion,
             discussion_only: false,
             attachment_unavailable: false,
+            evidence: DialogueEvidence::default(),
+            evidence_open: false,
             state: MessageState::Received,
             progress: MessageProgress::default(),
             result_checked: false,
@@ -139,6 +143,8 @@ impl Message {
             attachment_unavailable,
             discussion,
             discussion_only: message.discussion_only,
+            evidence: message.evidence,
+            evidence_open: false,
             state: message.result.state,
             progress: MessageProgress::default(),
             result_checked: false,
@@ -242,6 +248,7 @@ pub(super) struct Conversation {
     pub scroll: ListState,
     pub newest_history_seq: Option<i64>,
     pub next_before: Option<i64>,
+    pub source_jump: Option<DialogueSource>,
     pub content_revision: u64,
     drawings: HashMap<(ChartKey, Uuid), DrawingRevision>,
     observation: u64,
@@ -256,6 +263,7 @@ impl Default for Conversation {
             scroll,
             newest_history_seq: None,
             next_before: None,
+            source_jump: None,
             content_revision: 0,
             drawings: HashMap::new(),
             observation: 0,
@@ -295,6 +303,27 @@ impl Conversation {
         self.drawings.clear();
         self.newest_history_seq = None;
         self.next_before = None;
+        self.source_jump = None;
+    }
+
+    pub fn update_message_evidence(
+        &mut self,
+        identity: &MessageIdentity,
+        evidence: DialogueEvidence,
+        observation: u64,
+    ) {
+        if let Some((row, message)) = self
+            .messages
+            .iter_mut()
+            .enumerate()
+            .find(|(_, message)| message.identity.as_ref() == Some(identity))
+            && observation >= message.history_observation
+            && message.evidence != evidence
+        {
+            message.history_observation = observation;
+            message.evidence = evidence;
+            self.scroll.remeasure_items(row..row + 1);
+        }
     }
 
     pub fn insert_local(&mut self, message: Message) {
@@ -325,12 +354,14 @@ impl Conversation {
             let content_changed = message.text != incoming.text
                 || message.discussion != incoming.discussion
                 || message.discussion_only != incoming.discussion_only
-                || message.attachment_unavailable != incoming.attachment_unavailable;
+                || message.attachment_unavailable != incoming.attachment_unavailable
+                || message.evidence != incoming.evidence;
             if content_changed {
                 message.text = incoming.text;
                 message.discussion = incoming.discussion;
                 message.discussion_only = incoming.discussion_only;
                 message.attachment_unavailable = incoming.attachment_unavailable;
+                message.evidence = incoming.evidence;
             }
             let has_terminal_snapshot = !incoming.state.is_pending();
             let state_changed =

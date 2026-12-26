@@ -19,6 +19,7 @@ mod chrome;
 mod continuity;
 mod conversation;
 mod conversation_actions;
+mod evidence;
 mod find;
 mod generation_stop;
 mod layout;

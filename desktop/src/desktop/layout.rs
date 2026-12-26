@@ -478,6 +478,7 @@ impl Desktop {
                 );
             }
         }
+        message = message.children(self.render_dialogue_evidence(index, m, desktop, p));
         if m.attachment_unavailable {
             let notice = if m.discussion.is_some() {
                 "部分标注无法在此图显示"

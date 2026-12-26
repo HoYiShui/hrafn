@@ -162,6 +162,39 @@ pub struct SessionPage {
     pub next_before: Option<i64>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct DialogueSource {
+    pub event_ref: Uuid,
+    pub seq: i64,
+}
+
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+pub(crate) struct DialogueEvidence {
+    pub reply_ref: Option<Uuid>,
+    #[serde(default)]
+    pub memories: Vec<DialogueMemory>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct DialogueMemory {
+    pub record_ref: Uuid,
+    pub revision: u64,
+    pub state: String,
+    pub content: String,
+    pub quote: Option<String>,
+    #[serde(default)]
+    pub sources: Vec<DialogueSource>,
+    pub previous: Option<DialogueSource>,
+    pub successor: Option<DialogueSource>,
+}
+
+fn read_dialogue_evidence<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<DialogueEvidence, D::Error> {
+    let value = serde_json::Value::deserialize(input)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 #[derive(Deserialize)]
 pub struct DialogueMessage {
     session_ref: Uuid,
@@ -172,6 +205,8 @@ pub struct DialogueMessage {
     pub discussion: Option<serde_json::Value>,
     #[serde(default)]
     pub discussion_only: bool,
+    #[serde(default, deserialize_with = "read_dialogue_evidence")]
+    pub(crate) evidence: DialogueEvidence,
     pub result: HistoryResult,
 }
 

@@ -16,7 +16,7 @@ mod text_recovery;
 pub(crate) mod watch;
 pub use candles::{CandleHistory, Interval};
 pub(crate) use candles::{CandlePage, ChartKey, LiveCandle, LiveCandleStatus};
-pub(crate) use dialogue::{ChartContext, ChartDrawing};
+pub(crate) use dialogue::{ChartContext, ChartDrawing, DialogueEvidence, DialogueSource};
 pub use dialogue::{
     DialogueMessage, Discussion, HistoryError, MessageResult, MessageState, Receipt, SendOutcome,
     SessionActivity, SessionPage,

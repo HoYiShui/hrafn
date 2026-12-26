@@ -4,7 +4,9 @@ use serde::Deserialize;
 use ureq::http::StatusCode;
 use uuid::Uuid;
 
-use super::{ChartDrawing, Client, dialogue::read_chart_drawings, read_json, status_error};
+use super::{
+    ChartDrawing, Client, DialogueSource, dialogue::read_chart_drawings, read_json, status_error,
+};
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 pub(crate) struct Watch {
@@ -19,6 +21,31 @@ pub(crate) struct Watch {
     pub capability_status: Option<String>,
     pub exchange: Option<String>,
     pub network: Option<String>,
+    pub condition: Option<String>,
+    pub checked_slot_ms: Option<i64>,
+    pub origin: Option<DialogueSource>,
+    pub episode_ref: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct EpisodeRecap {
+    pub episode_ref: Uuid,
+    pub started_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+    pub recap: Recap,
+    pub replay: Option<ReplayFill>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct Recap {
+    pub state: String,
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct ReplayFill {
+    pub fill_ref: Uuid,
+    pub executed_at_ms: i64,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -52,18 +79,27 @@ pub(crate) struct WatchEvent {
     pub due_at_ms: Option<i64>,
     #[serde(default)]
     pub checks: Vec<MarketCheck>,
+    #[serde(default)]
+    pub sources: Vec<DialogueSource>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 pub(crate) struct MarketCheck {
     pub watch_ref: Uuid,
     pub sample: MarketSample,
+    pub disposition: Option<String>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 pub(crate) struct MarketSample {
     pub status: String,
     pub observed_at_ms: Option<i64>,
+    pub source_time_ms: Option<i64>,
+    pub instrument: Option<String>,
+    pub interval: Option<String>,
+    pub close: Option<String>,
+    pub price: Option<String>,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -92,7 +128,7 @@ struct WatchPage {
     #[serde(default)]
     execution_notifications: Vec<serde_json::Value>,
     #[serde(default)]
-    episodes: Vec<serde::de::IgnoredAny>,
+    episodes: Vec<serde_json::Value>,
     #[serde(default)]
     orders: Vec<serde::de::IgnoredAny>,
     #[serde(default)]
@@ -103,7 +139,9 @@ impl WatchPage {
     fn is_past_watch_collections(&self, include_execution: bool) -> bool {
         // Execution notices immediately follow Watch rows in Session history.
         (!include_execution && !self.execution_notifications.is_empty())
-            || !self.episodes.is_empty()
+            || (!self.episodes.is_empty()
+                && (!include_execution
+                    || self.episodes.iter().all(|row| row.get("recap").is_none())))
             || !self.orders.is_empty()
             || !self.fills.is_empty()
     }
@@ -114,6 +152,7 @@ pub(crate) struct WatchSnapshot {
     pub watches: Vec<Watch>,
     pub follow_ups: Vec<FollowUp>,
     pub execution_notifications: Vec<ExecutionNotification>,
+    pub episodes: Vec<EpisodeRecap>,
     pub paginated: bool,
 }
 
@@ -131,7 +170,9 @@ impl Client {
         include_execution: bool,
     ) -> Result<WatchSnapshot, WatchReadError> {
         read_watch_snapshot(session, include_execution, |path| {
-            let response = self.get(path).map_err(WatchReadError::Failed)?;
+            let response = self
+                .get(&format!("{path}&desktop=1"))
+                .map_err(WatchReadError::Failed)?;
             let status = response.status();
             if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
                 return Err(WatchReadError::Inaccessible(status_error(status)));
@@ -155,6 +196,7 @@ fn read_watch_snapshot(
     let mut watches = HashMap::<Uuid, Watch>::new();
     let mut follow_ups = HashMap::new();
     let mut execution_notifications = HashMap::new();
+    let mut episodes = HashMap::new();
     let mut paginated = false;
     loop {
         let page = get_page(&path)?;
@@ -189,6 +231,13 @@ fn read_watch_snapshot(
                 }
             }
         }
+        if include_execution {
+            for episode in page.episodes {
+                if let Ok(episode) = serde_json::from_value::<EpisodeRecap>(episode) {
+                    episodes.insert(episode.episode_ref, episode);
+                }
+            }
+        }
         if past_watch {
             paginated |= page.next_cursor.is_some();
             break;
@@ -214,10 +263,15 @@ fn read_watch_snapshot(
     execution_notifications.sort_unstable_by_key(|notice| {
         std::cmp::Reverse((notice.created_at_ms, notice.message_ref))
     });
+    let mut episodes: Vec<_> = episodes.into_values().collect();
+    episodes.sort_unstable_by_key(|episode| {
+        std::cmp::Reverse((episode.started_at_ms, episode.episode_ref))
+    });
     Ok(WatchSnapshot {
         watches,
         follow_ups,
         execution_notifications,
+        episodes,
         paginated,
     })
 }

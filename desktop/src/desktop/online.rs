@@ -507,8 +507,44 @@ impl Desktop {
         let known = s.conversation.newest_history_seq;
         let access_generation = s.result_poll.access_generation;
         let observation = s.conversation.begin_read();
-        let task =
-            cx.background_spawn(async move { get_history_pages(&client, id, before, known) });
+        let expanded: Vec<_> = s
+            .conversation
+            .messages
+            .iter()
+            .filter_map(|message| {
+                (before.is_none() && message.evidence_open)
+                    .then_some(message.identity.as_ref())
+                    .flatten()
+                    .cloned()
+            })
+            .collect();
+        let task = cx.background_spawn(async move {
+            let pages = get_history_pages(&client, id, before, known)?;
+            let mut evidence = Vec::new();
+            for identity in expanded {
+                if pages.iter().any(|page| {
+                    page.messages
+                        .iter()
+                        .any(|item| item.event_ref == identity.event_ref)
+                }) {
+                    continue;
+                }
+                let granted = match client.get_session_messages(id, Some(identity.seq + 1)) {
+                    Ok(page) => page
+                        .messages
+                        .into_iter()
+                        .find(|item| {
+                            item.event_ref == identity.event_ref && item.seq == identity.seq
+                        })
+                        .map(|item| item.evidence)
+                        .unwrap_or_default(),
+                    Err(error) if error.inaccessible => return Err(error),
+                    Err(_) => Default::default(),
+                };
+                evidence.push((identity, granted));
+            }
+            Ok((pages, evidence))
+        });
         cx.spawn(async move |this, cx| {
             let response = task.await;
             let _ = this.update(cx, |app, cx| {
@@ -518,7 +554,7 @@ impl Desktop {
                     return;
                 }
                 match response {
-                    Ok(pages) => {
+                    Ok((pages, evidence)) => {
                         let was_ready = s.ready;
                         let latest = &pages[0];
                         s.name.clone_from(&latest.name);
@@ -537,6 +573,13 @@ impl Desktop {
                                     .merge(Message::from_history(message, observation));
                             }
                         }
+                        for (identity, evidence) in evidence {
+                            s.conversation.update_message_evidence(
+                                &identity,
+                                evidence,
+                                observation,
+                            );
+                        }
                         if reconnecting && app.current == index {
                             s.conversation.recheck_visible_results();
                         }
@@ -545,8 +588,10 @@ impl Desktop {
                             app.load_market(index, cx);
                         }
                         app.poll_results(index, cx);
+                        app.reveal_dialogue_source(index, cx);
                     }
                     Err(error) => {
+                        s.conversation.source_jump = None;
                         s.history_error = Some(error.message);
                         if error.inaccessible {
                             s.revoke_conversation_access();

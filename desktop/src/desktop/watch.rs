@@ -21,10 +21,12 @@ use super::{
 mod execution;
 #[path = "watch_inbox.rs"]
 mod inbox;
+mod recap;
 const BELL: &[u8] = include_bytes!("../../assets/watch-bell.svg");
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum RecordId {
+    Episode(Uuid),
     Execution(Uuid),
     Reminder(Uuid),
     Watch(Uuid),
@@ -145,6 +147,12 @@ impl WatchPanel {
                     delay = 30;
                 } else {
                     if let Some((_, snapshot)) = &mut self.last {
+                        let episodes = snapshot.episodes.len();
+                        if episodes > 0 {
+                            let end = self.scroll.item_count();
+                            snapshot.episodes.clear();
+                            self.scroll.splice(end - episodes..end, 0);
+                        }
                         let count = snapshot.execution_notifications.len();
                         if count > 0 {
                             snapshot.execution_notifications.clear();
@@ -190,7 +198,8 @@ impl WatchPanel {
         });
         let count = snapshot.execution_notifications.len()
             + snapshot.follow_ups.len()
-            + snapshot.watches.len();
+            + snapshot.watches.len()
+            + snapshot.episodes.len();
         self.scroll.reset(count);
         if let Some(id) = anchor
             && let Some(row) = record_ids(&snapshot).position(|record| record == id)
@@ -268,7 +277,7 @@ impl Desktop {
         let p = Palette::get(cx);
         let open = self.sessions[self.current].watch.open;
         let unread = self.sessions[self.current].watch.unread_count();
-        button(p, "toggle-watch", open)
+        let toggle = button(p, "toggle-watch", open)
             .role(Role::Button)
             .aria_label("跟进")
             .aria_expanded(open)
@@ -287,7 +296,8 @@ impl Desktop {
                     app.refresh_watch(cx);
                 }
                 cx.notify();
-            }))
+            }));
+        toggle
     }
 
     pub(super) fn close_watch_if_open(&mut self, cx: &mut Context<Self>) -> bool {
@@ -438,6 +448,52 @@ impl Desktop {
                     app.close_watch_if_open(cx);
                 })),
         );
+        let sections = panel
+            .last
+            .as_ref()
+            .filter(|(_, snapshot)| !snapshot.watches.is_empty() || !snapshot.episodes.is_empty())
+            .map(|(_, snapshot)| {
+                let jumps = [
+                    (
+                        "watch-observations",
+                        "观察",
+                        snapshot
+                            .watches
+                            .first()
+                            .map(|watch| RecordId::Watch(watch.watch_ref)),
+                    ),
+                    (
+                        "watch-episodes",
+                        "轮次复盘",
+                        snapshot
+                            .episodes
+                            .first()
+                            .map(|episode| RecordId::Episode(episode.episode_ref)),
+                    ),
+                ];
+                row()
+                    .px(px(12.))
+                    .pt(px(4.))
+                    .gap(px(4.))
+                    .children(jumps.into_iter().filter_map(|(id, label, key)| {
+                        let item_ix = record_ids(snapshot).position(|entry| Some(entry) == key)?;
+                        let scroll = panel.scroll.clone();
+                        Some(
+                            button(p, id, false)
+                                .h(px(26.))
+                                .text_size(px(12.))
+                                .text_color(rgb(p.accent))
+                                .child(label)
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    scroll.scroll_to(ListOffset {
+                                        item_ix,
+                                        offset_in_item: px(0.),
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                    }))
+            });
         let mut body = div()
             .id("watch-panel")
             .absolute()
@@ -460,6 +516,7 @@ impl Desktop {
             .text_color(rgb(p.text))
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .child(head)
+            .children(sections)
             .when_some(
                 panel.read_notice(session.remote.is_some()),
                 |panel, (text, warning)| {
@@ -578,6 +635,12 @@ fn record_ids(snapshot: &WatchSnapshot) -> impl Iterator<Item = RecordId> {
                 .iter()
                 .map(|watch| RecordId::Watch(watch.watch_ref)),
         )
+        .chain(
+            snapshot
+                .episodes
+                .iter()
+                .map(|episode| RecordId::Episode(episode.episode_ref)),
+        )
 }
 
 fn build_watch_drawings(snapshot: &WatchSnapshot) -> Vec<SourcedDrawing> {
@@ -648,15 +711,37 @@ fn render_record(
     }
     let watch_row = row_index - snapshot.execution_notifications.len();
     let follow_ups = snapshot.follow_ups.len();
+    if let Some(episode_row) = watch_row.checked_sub(follow_ups + snapshot.watches.len()) {
+        return snapshot
+            .episodes
+            .get(episode_row)
+            .map_or_else(div, |episode| {
+                recap::render_episode(panel, episode, row_index, session, desktop, p, cx)
+            });
+    }
     let (id, content, details) = if let Some(item) = snapshot.follow_ups.get(watch_row) {
         let id = RecordId::Reminder(item.message_ref);
         (
             id,
-            render_follow_up(p, item, snapshot, &panel.scroll).children(
-                desktop
-                    .read(cx)
-                    .watch_drawing_links(session, item.message_ref, desktop, p),
-            ),
+            render_follow_up(p, item, snapshot, &panel.scroll)
+                .children(desktop.read(cx).watch_drawing_links(
+                    session,
+                    item.message_ref,
+                    desktop,
+                    p,
+                ))
+                .child(row().flex_wrap().gap(px(4.)).children(
+                    item.event.sources.iter().enumerate().map(|(n, source)| {
+                        super::evidence::source_button(
+                            p,
+                            format!("reminder-source-{}-{n}", item.message_ref),
+                            "查看观察原话",
+                            *source,
+                            session,
+                            desktop,
+                        )
+                    }),
+                )),
             panel
                 .expanded
                 .contains(&id)
@@ -669,7 +754,34 @@ fn render_record(
         let id = RecordId::Watch(watch.watch_ref);
         (
             id,
-            render_watch(p, watch),
+            render_watch(p, watch).child(
+                row()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .children(watch.origin.map(|source| {
+                        super::evidence::source_button(
+                            p,
+                            format!("watch-source-{}", watch.watch_ref),
+                            "查看观察原话",
+                            source,
+                            session,
+                            desktop,
+                        )
+                    }))
+                    .children(
+                        watch
+                            .episode_ref
+                            .filter(|reference| {
+                                snapshot
+                                    .episodes
+                                    .iter()
+                                    .any(|episode| episode.episode_ref == *reference)
+                            })
+                            .map(|reference| {
+                                recap::episode_link(p, watch.watch_ref, reference, session, desktop)
+                            }),
+                    ),
+            ),
             panel
                 .expanded
                 .contains(&id)
@@ -850,6 +962,36 @@ fn render_follow_up(
                 .child(metadata(p, semantic.to_owned())),
         )
         .when(planned.is_some(), |entry| entry.child(metadata(p, actual)))
+        .children(event.checks.iter().filter_map(|check| {
+            let sample = &check.sample;
+            let disposition = match check.disposition.as_deref()? {
+                "triggered" => "触发",
+                "baseline" => "建立基线",
+                "no_crossing" => "未穿越",
+                "cooldown" => "冷却中",
+                _ => "结果未知",
+            };
+            let evidence = if let (Some(interval), Some(close)) = (&sample.interval, &sample.close)
+            {
+                format!("{interval} 收盘 {close}")
+            } else if let Some(price) = &sample.price {
+                format!("买一价 {price}")
+            } else {
+                match sample.reason.as_deref() {
+                    Some("missed_slot") => "错过采样".into(),
+                    Some("source_unavailable" | "request_failed") => "行情来源不可用".into(),
+                    _ => "未取得可核验样本".into(),
+                }
+            };
+            let name = sample.instrument.as_deref().unwrap_or("行情检查");
+            let time = sample.source_time_ms.map(format_ms).unwrap_or_default();
+            Some(metadata(
+                p,
+                format!("{name} · {evidence} · {disposition} {time}")
+                    .trim_end()
+                    .to_owned(),
+            ))
+        }))
         .child(
             div()
                 .mt(px(3.))
@@ -923,7 +1065,8 @@ fn follow_up_details(item: &FollowUp) -> Vec<String> {
 fn render_watch(p: &'static Palette, watch: &Watch) -> Div {
     let source = watch_source(watch);
     let status = match watch.status.as_str() {
-        "active" => "监测中",
+        "active" if watch.capability_status.as_deref() == Some("available") => "监测中",
+        "active" => "已登记 · 监测受限",
         "pending" => "等待注册",
         "interrupted" => "已中断",
         "completed" => "已完成",
@@ -953,6 +1096,12 @@ fn render_watch(p: &'static Palette, watch: &Watch) -> Div {
         })
         .when_some(watch.purpose.clone(), |entry, purpose| {
             entry.child(record_text(purpose))
+        })
+        .when_some(watch.condition.clone(), |entry, condition| {
+            entry.child(metadata(p, format!("观察条件 · {condition}")))
+        })
+        .when_some(watch.checked_slot_ms, |entry, at| {
+            entry.child(metadata(p, format!("最近检查时段 · {}", format_ms(at))))
         })
         .when_some(watch.detail.clone(), |entry, detail| {
             entry.child(metadata(p, detail))

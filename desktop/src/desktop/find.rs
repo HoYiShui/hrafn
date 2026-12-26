@@ -331,7 +331,7 @@ impl Desktop {
         window.focus(&focus, cx);
     }
 
-    fn jump_question(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    pub(super) fn jump_question(&mut self, id: Uuid, cx: &mut Context<Self>) {
         let session = &mut self.sessions[self.current];
         if let Some(row) = session
             .conversation
