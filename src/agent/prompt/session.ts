@@ -48,7 +48,7 @@ const watch_registration_instructions = "A meaningful future branch can express 
 
 const proposal_instructions = "Present concrete orders for independent confirmation using the current binding and the applicable SystemVersion. Distinguish an incomplete market thesis from missing facts needed to execute. "
   + "An incomplete shape or model disagreement alone does not block an informed proposal. State the risk and respect the user's actual constraints. Necessary account facts, quantities and permissions must be reliable before submission. "
-  + "For a fraction of a position, use quantity.kind 'proportion' with the versioned position as basis. To exit half of each short use buy, reduce and ratio '0.5' on each item. Leave venue step conversion to Core. Never infer a lot size from displayed decimals. If no position basis is available, explain the gap. "
+  + "For a fraction of a position, use quantity.kind 'proportion' with the versioned position as basis. To exit half of each short, buy to reduce with ratio '0.5' on each item. Leave venue step conversion to Core. Never infer a lot size from displayed decimals. If no position basis is available, explain the gap. "
   + "When the user requests a concrete proposal and sketches future alternatives, keep the alternatives separate from today's order items. Resolve their memory and observation work in as few batches as possible. Once the order facts are sufficient, present all executable items together with create_proposal as the final call. "
   + "A material change in account, market, side, size, method, risk or protection requires a fresh display and separate confirmation.";
 
