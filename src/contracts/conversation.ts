@@ -6,7 +6,7 @@ import { candle_interval, is_market_tool, market_catalog, public_market_result }
 import { instant, market_watch_trigger, note } from "./watch.js";
 import { model_order_intent, order_confirmation, order_intent, order_publication, order_receipt, order_replacement } from "./order-proposals.js";
 import { parse_revision, parse_timestamp_ms } from "./parsers.js";
-import { get_episode_args, list_episodes_args, list_watches_args, search_context_args } from "./session-search.js";
+import { get_episode_args, is_session_read_tool, list_episodes_args, list_watches_args, search_context_args } from "./session-search.js";
 import type { ContextRecordRef, EpisodeRef, FactAttributionArgs, FactAttributionReceipt, FillRef, OrderRef,
   Revision, SystemVersionRef, TimestampMs, UserInputRef } from "./protocols.js";
 
@@ -142,6 +142,10 @@ export function is_market_watch_tool(name: string, allow_draw_chart = false) {
 
 export function is_order_write_tool(name: string) {
   return name === "create_proposal" || name === "replace_proposal_items" || name === "record_order_confirmation";
+}
+
+export function is_discussion_only_tool(name: string) {
+  return is_session_read_tool(name) || name === "record_input_processing";
 }
 
 export const session_work = general_work.extend({ scope: z.strictObject({ kind: z.literal("session"),
