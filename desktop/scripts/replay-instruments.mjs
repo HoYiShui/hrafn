@@ -80,11 +80,36 @@ const server = createServer(async (req, res) => {
 server.listen(0, '127.0.0.1');
 await once(server,'listening');
 const port = server.address().port;
-const pair = symbol => ['click,42,81','wait,250',`click,74,${{BTC:154, ETH:192, SOL:229}[symbol]}`];
-const menu = ['click,994,81','wait,340'];
-const indicators = [188,223,332,366].map(y=>`click,977,${y}`);
-const presets = [188,223,332,366].map(y=>`click,1151,${y}`);
-const dismiss = ['click,681,80','wait,300'];
+const pair = symbol => ['button,chart-instrument',`button,${symbol}`];
+const menu = 'button,indicator-trigger';
+const indicators = ['study-sma','study-boll','study-rsi','study-macd'].map(id=>`button,${id}`);
+const presets = ['sma-length','boll-range','rsi-length','macd-length'].map(id=>`button,${id}`);
+const dismiss = 'click,681,80';
+const composer = 'click,325,704';
+
+// The focused Metal frame is 1184 x 784 points. With both oscillator panes open,
+// the price panel is about 271 points tall and the flat SOL candle paints at y=351.
+const lineY = 351;
+const dragY = lineY - 54;
+const solTicks = BigInt(values.SOL.replace('.',''));
+// A flat candle gets a 20-tick minimum range. Its visible padding is 30% of
+// that range divided by 0.7, so this drag moves round(54 * 20 * 3 / (271 * 7)) ticks.
+const dragTicks = BigInt(Math.round((lineY - dragY) * 20 * 3 / (271 * 7)));
+const editedTicks = solTicks + dragTicks;
+const editedPrice = `${editedTicks / 10_000n}.${(editedTicks % 10_000n).toString().padStart(4,'0')}`;
+
+function assert_flat_sol_readings(readings) {
+  // All fixture closes are identical, so each average and both bands equal the
+  // close, RSI is neutral, and subtracting either pair of EMAs yields zero.
+  const close = Number(values.SOL);
+  assert(Math.abs(readings.sma-close)<1e-10);
+  assert.equal(readings.bands.length,2);
+  for (const band of readings.bands) assert(Math.abs(band-close)<1e-10);
+  assert.equal(readings.rsi,50);
+  assert.equal(readings.macd,0);
+  assert.equal(readings.signal,0);
+  assert.equal(readings.histogram,0);
+}
 async function run(name, offline, body) {
   const env = {...process.env, HRAFN_DESKTOP_BACKGROUND:'1', HRAFN_DESKTOP_STATE_DIR:state};
   if (offline) {
@@ -129,7 +154,7 @@ try {
   let saved;
   await run('switch',false,async (chart,inspect)=>{
     await chart('BTC','1h');
-    const pending = await inspect('click,1056,32',...pair('ETH'),'wait,150');
+    const pending = await inspect('button,focus-chart',...pair('ETH'),'wait,150');
     assert(pending.loading && pending.chart.instrument==='BTC');
     assert(releaseEth);
     const sol=await chart('SOL','1h',...pair('SOL'));
@@ -137,35 +162,33 @@ try {
     releaseEth();
     await chart('SOL','1h','wait,650','shot,sol');
     assert.deepEqual(requests.slice(0,3),['BTC/1h','ETH/1h','SOL/1h']);
-    const s=await chart('SOL','1h',...menu,...indicators,...presets,'wait,450','shot,menu',...dismiss,'shot,studies');
+    const s=await chart('SOL','1h',menu,...indicators,...presets,'shot,menu',dismiss,'shot,studies');
     for(const key of ['average_period','band_width','rsi_period','macd_periods']) assert.equal(s.indicators[key],'short');
-    assert(Math.abs(s.readings.sma-9.1234)<1e-10);
-    assert.equal(s.readings.rsi,50);
-    assert.equal(s.readings.histogram,0);
+    assert_flat_sol_readings(s.readings);
     const scaled=await chart('SOL','1h','down,1134,260','drag,1134,284','up,1134,284');
     assert(scaled.manual_price_range);
     const panned=await chart('SOL','1h','down,430,630','drag,535,645','up,535,645','shot,pan');
     assert(panned.visible[0]<s.visible[0]);
     assert.deepEqual(panned.manual_price_range,scaled.manual_price_range);
-    const failed=await chart('SOL','1h','double,1134,260','click,172,81','wait,300','shot,failed');
+    const failed=await chart('SOL','1h','double,1134,260','button,4h','wait,300','shot,failed');
     assert.equal(failed.manual_price_range,null);
     assert.deepEqual(failed.indicators,s.indicators);
     assert.equal(failNextFourHour,false);
-    const other=await chart('SOL','4h','click,172,81');
+    const other=await chart('SOL','4h','button,4h');
     assert.equal(requests.filter(r=>r==='SOL/4h').length,2);
     assert.equal(other.readings,null);
-    const back=await chart('SOL','1h','click,139,81');
+    const back=await chart('SOL','1h','button,1h');
     assert.deepEqual(back.indicators,s.indicators);
     assert.deepEqual(back.visible,panned.visible);
-    const mark=await chart('SOL','1h','click,36,158','click,665,366','shot,mark');
+    const mark=await chart('SOL','1h','button,水平线 · 单击标出支撑或阻力',`click,665,${lineY}`,'shot,mark');
     assert.equal(mark.attachments,1);
     const snapped=mark.annotations[0];
     assert.equal(snapped.price,values.SOL);
     assert.equal(snapped.start_ms % durations['1h'],0);
-    const edited=await chart('SOL','1h','down,840,365','drag,840,311','up,840,311','shot,edited');
+    const edited=await chart('SOL','1h',`down,840,${lineY}`,`drag,840,${dragY}`,`up,840,${dragY}`,'shot,edited');
     saved=edited.annotations[0];
     assert.equal(edited.attachments,1);
-    assert.deepEqual(saved,{...snapped,price:'9.1236'});
+    assert.deepEqual(saved,{...snapped,price:editedPrice});
     const blocked=await chart('SOL','1h',...pair('BTC'),'wait,300','shot,blocked');
     assert.deepEqual(blocked.annotations,[saved]);
     assert.equal(blocked.attachments,1);
@@ -183,16 +206,16 @@ try {
     assert.equal(restored.attachments,1);
     assert.deepEqual(restored.annotations,[saved]);
     assert.equal(restored.indicators.rsi_period,'short');
-    assert.equal(restored.readings.rsi,50);
-    await chart('SOL','1h','shot,restored','click,1112,29','wait,300','shot,narrow');
-    const sent=await chart('SOL','1h','click,332,674','commit,核对标注','key,enter','wait,850','shot,sent');
+    assert_flat_sol_readings(restored.readings);
+    await chart('SOL','1h','shot,restored','button,restore-layout','shot,narrow');
+    const sent=await chart('SOL','1h',composer,'commit,核对标注','key,enter','wait,850','shot,sent');
     assert.equal(sent.attachments,0);
     assert.deepEqual(posted[0].discussion,disk.draft.discussion);
     assert.equal(posted[0].chart_context.instrument,'SOL');
     holdEth=true;
-    const pending=await inspect('click,738,81','wait,320','click,756,189','wait,160','shot,pending');
+    const pending=await inspect(...pair('ETH'),'wait,160','shot,pending');
     assert(pending.loading && pending.chart.instrument==='SOL' && !holdEth);
-    await inspect('click,332,674','commit,给当前图画支撑线','key,enter','wait,550','shot,sending');
+    await inspect(composer,'commit,给当前图画支撑线','key,enter','wait,550','shot,sending');
     assert.equal(posted.length,2);
     assert.equal(posted[1].discussion,undefined);
     assert.equal(posted[1].chart_context.instrument,'SOL');
@@ -202,36 +225,41 @@ try {
     assert.equal(eth.user_marks,0);
     assert.equal(eth.readings,null);
     await chart('ETH','1h','down,700,350','drag,650,350','up,650,350','assert,layout,0,530');
-    await chart('SOL','1h','click,686,81','wait,300','click,715,228','assert,layout,0,480');
+    await chart('SOL','1h',...pair('SOL'));
+    await chart('SOL','1h','assert,layout,0,480');
   });
   cutoff += durations['1h'];
   await run('history',false,async (chart,inspect)=>{
+    await chart('SOL','1h');
     await chart('SOL','1h','assert,layout,0,480');
     holdEth=true;
-    const pending=await inspect('click,738,81','wait,300','click,756,189','wait,140');
+    const pending=await inspect(...pair('ETH'),'wait,140');
     assert(pending.loading && pending.chart.instrument==='SOL' && !holdEth);
-    const opening=await inspect('click,547,149','wait,300','shot,history-opening');
+    const opening=await inspect('button,snapshot-0','wait,300','shot,history-opening');
     assert(opening.history);
     releaseEth();
     const snapshot=await chart('SOL','1h','wait,380','shot,history-ready');
     assert.equal(snapshot.as_of_ms,posted[0].discussion.as_of_ms);
     assert.equal(snapshot.last_ms+durations['1h'],snapshot.as_of_ms);
     assert.equal(snapshot.forming,null);
-    const current=await chart('ETH','1h','click,1110,81','wait,260','assert,layout,0,530','shot,returned');
+    const returning=await inspect('button,restore');
+    assert.equal(returning.history,false);
+    const current=await chart('ETH','1h','shot,returned');
+    await chart('ETH','1h','assert,layout,0,530');
     assert.equal(current.as_of_ms,cutoff);
     assert.equal(current.user_marks,0);
     assert.equal(posted.length,2);
   });
   await run('offline',true,async chart=>{
-    await chart('BTC','1h','click,1056,32');
+    await chart('BTC','1h','button,focus-chart');
     for(const symbol of ['BTC','ETH','SOL']) {
       await chart(symbol,'1h',...pair(symbol));
-      for (const [interval,x] of [['15m',101],['4h',172],['1d',206],['1h',139]]) {
-        const c=await chart(symbol,interval,`click,${x},81`);
+      for (const interval of ['15m','4h','1d','1h']) {
+        const c=await chart(symbol,interval,`button,${interval}`);
         assert(c.bars>100 && c.ordered && !c.forming);
       }
     }
-    await chart('SOL','1h',...menu,...indicators,...dismiss,'shot,offline');
+    await chart('SOL','1h',menu,...indicators,dismiss,'shot,offline');
   });
   assert.equal(writes,0);
   console.log('PASS', {requests, price:saved.price, messages:posted.length, unexpectedWrites:writes, offlineCharts:12});
