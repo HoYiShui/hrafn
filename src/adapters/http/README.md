@@ -11,6 +11,12 @@
 
 `scope` 缺省为 `general`。使用 `session:<session_id>` 指定已有 TradingSession。用 UTF-8 URL 编码传入完整 ID，包括中文和其他 Unicode 字符。服务按原值精确匹配。请求 ID 必须由客户端生成。断开或超时后使用原 ID 和 scope 查回。重投需要保持原参数，异参返回 `409`。健康设置版本不符返回 `409 REVISION_CONFLICT`。`404` 同时用于找不到记录和 Telegram chat、user 或 scope 与记录不符。
 
+## 行情跟进与图表
+
+`GET /v1/sessions/<session_ref>?limit=100` 的 `follow_up` 数组包含已发布且仍可读的行情回复。若 `event.kind` 为 `market_observation`，可选的 `chart_drawings` 与对话结果的标注结构相同。用 `message_ref` 识别来源，用 `drawing_ref` 和 `revision` 识别标注。历史按 `next_cursor` 翻页。同一工具调用在同一输入下重复执行，沿用首次成功的绘图回执。
+
+`candle_close` 标注沿用该次收盘样本的周期，`as_of_ms` 是收盘边界，`annotation.start_ms` 是所选蜡烛的开盘时刻。`price_cross` 标注使用买一价来源时间作为截止，显示在对应的 15 分钟蜡烛上。未生成图形时省略 `chart_drawings`。无回复、静音或已失效的行情跟进不向桌面发布图形。固定提醒沿用原协议。[观察来源与跟进](../../../docs/SESSION_WATCH.md)
+
 ## Session 列表与对话
 
 `GET /v1/sessions` 返回本机 API 操作员可恢复的 Session。列表包含 HTTP 路由的 Session，以及其他路由中已有本操作员 HTTP 文字输入的 Session。`name` 是所属 TradingSystem 的当前名称。

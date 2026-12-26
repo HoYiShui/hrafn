@@ -70,9 +70,18 @@ Telegram 遇到限流后，core 在再次发送前核对原 Topic、发送权限
 | --- | --- |
 | `review` | `condition` 写在 `draft` 上。到 `due_at_ms` 提醒人工复核，不取新行情。可用 `interval_ms` 指定周期，最短 60 秒。下一期到点时上一期提醒失效。停机错过多期时合并为一次检查，说明缺失时段，沿原节奏继续。 |
 | `candle_close` | 观察 Hyperliquid 主网 BTC、ETH、SOL 永续的 UTC `15m`、`1h`、`4h`、`1d` 收盘。把要复核的问题写在 `condition`，例如 BTC 15m 收盘后 EMA 趋势判断是否仍成立。截止时间为收盘边界。停机错过的收盘记为未知，从下一次可取得的收盘继续。同一 Session 同刻收盘合并为一次评估，模型可静默。 |
+| `price_cross` | 每分钟采样 Hyperliquid 主网永续的买一价。连续两次有效采样由阈值下方到达或越过上方为 `up`，由上方到达或越过下方为 `down`。`cooldown_ms` 限制重复提醒。缺样后下一次有效读数只重建基准，采样间的触碰可能漏掉。 |
 | `btc_bid_below` | 指定 `exchange`、`network` 和十进制字符串 `price`。仅使用与登记来源一致的 [08 盘口](READ_ONLY_FACTS.md)。陈旧报价不触发。有效 BTC 买一价严格低于阈值时完成一次观察。采样间隔内的行情未知。 |
 | `mark_replay` | `signal` 固定为 `btc_hour_reclaim_previous_utc_day_low`，省略 `condition`。仅对 `replay_mark` 提交的合成 Backpack BTC Mark 小时线核对下破并收回前一 UTC 日低点。没有实时订阅。 |
 | `unsupported` | 在 `trigger.source` 写明缺少的来源。core 显示能力限制，不生成条件成立的提醒。 |
+
+## 让 Watch 带图发起讨论
+
+在一个已经确认系统版本、路由为 HTTP 的 Session 里发送「观察 SOL 永续 15 分钟收盘。每根收盘都告诉我相对上一根的涨跌，在图上标出这根收盘价，说明理由并问我下一步想看什么。仅讨论，不交易。」开启 `HRAFN_MARKET=hyperliquid`，保持 Core 与 Agent 运行。在跟进面板确认观察已经启用。收盘后 Core 会留出 10 秒等待行情发布，随后采样，Agent 处理和桌面同步还需要时间。
+
+Agent 可用 `draw_chart` 为本次触发的有效样本新增水平线。一次调用的 `context_ref` 必须是同一输入的一条 `check.record_ref`。每条线锚定样本内对应蜡烛的开盘时间和开、高、低、收之一，穿价线锚定买一价和它所属的 15 分钟区间。同次触发包含多项观察时，可以分别标注，再合并成一条讨论。后台观察不能修改既有标注、追加行情查询或发起交易。Telegram 沿用文字提醒。
+
+本机 HTTP 只发布当前仍可读的跟进。紧接行情图文的下一条用户消息可以直接问「刚才的水平线代表什么」。其他消息插入后，可以从历史跟进定位到标注，采纳副本后再附图提问。
 
 ## 核对证据和历史
 
