@@ -25,13 +25,21 @@ function answer(res: ServerResponse, content: object[], stop_reason = content.so
   res.end(JSON.stringify({ model, role: "assistant", type: "message", id: randomUUID(), usage, content, stop_reason }));
 }
 
-test("Session evidence accepts only one current input and no assessments or dependents", () => {
+test("Session evidence parses legacy input and exact record assessments without dependent selection", () => {
   const parse = (fields: object) => parse_session_reply(JSON.stringify({ model, role: "assistant", type: "message",
     id: "message", usage, stop_reason: "tool_use", content: [tool("record_evidence", { ...evidence,
       content: { ...evidence.content, ...fields } })] }));
-  assert.equal(parse({}).tools.length, 1);
+  const [legacy] = parse({}).tools;
+  assert.equal(legacy?.args_json, JSON.stringify(evidence));
+  const against = { kind: "record", source: { record_ref: randomUUID(), revision: 1 } };
+  const another = { ...against, source: { ...against.source, record_ref: randomUUID() } };
+  assert.equal(parse({ sources: [...evidence.content.sources, another],
+    assessments: [{ relation: "contradicts", target: against, reason: "报出的收盘未收回原价位" }] }).tools.length, 1);
   for (const fields of [{ sources: [] }, { sources: [...evidence.content.sources, ...evidence.content.sources] },
-    { sources: [{ kind: "current_input", input_ref: randomUUID() }] }, { assessments: [{}] }, { dependents: [{}] }]) {
+    { sources: [{ kind: "current_input", input_ref: randomUUID() }] },
+    { assessments: [{ relation: "supports", target: against }] },
+    { assessments: [{ relation: "supports", target: { kind: "watch", watch_ref: randomUUID() }, reason: "对照观察" }] },
+    { dependents: [{ kind: "watch", watch_ref: randomUUID() }] }]) {
     assert.throws(() => parse(fields), z.ZodError);
   }
 });

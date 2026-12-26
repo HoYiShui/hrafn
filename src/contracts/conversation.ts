@@ -50,7 +50,8 @@ const resolution = z.strictObject({ clarification_refs: z.array(z.uuid()).min(1)
 const current_input_source = z.strictObject({ kind: z.literal("current_input") });
 const record_source = z.strictObject({ kind: z.literal("record"), source: reference });
 const statement = evidence.options[0].extend({ content: evidence.options[0].shape.content.extend({
-  sources: z.array(z.discriminatedUnion("kind", [current_input_source, record_source])).min(1).max(16),
+  sources: z.array(z.discriminatedUnion("kind", [current_input_source, record_source])).min(1).max(16)
+    .refine(sources => sources.filter(source => source.kind === "current_input").length <= 1),
   verification: z.strictObject({ kind: z.literal("unverified"), limitations: note }),
   assessments: z.array(z.strictObject({ relation: z.enum(["supports", "contradicts"]), target: record_source, reason: note })).max(16),
   dependents: z.tuple([]),
