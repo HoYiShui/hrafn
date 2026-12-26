@@ -119,7 +119,7 @@ const queries = {
       const content = typeof content_json === "string"
         ? get_recap_content(db, history.session_ref, history.account_grants, z.uuid().parse(row.record_ref), content_json)
         : row.kind === "attribution" && source.success && typeof row.record_ref === "string"
-          ? get_episode_evidence_content(db, history.session_ref, history.account_grants, row.record_ref, source.data)
+          ? get_episode_evidence_content(db, history.session_ref, history.account_grants, row.record_ref, source.data, true)
           : null;
       return { ...row, content };
     },

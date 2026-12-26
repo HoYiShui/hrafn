@@ -2,11 +2,12 @@ import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { telegram_target } from "../adapters/telegram/protocol.js";
+import { Finance } from "../adapters/exchanges/wire.js";
 import { parse_claim_generation } from "../contracts/parsers.js";
 import type { BackgroundResultRequest, ClaimGeneration, ToolCallRef, WorkRef } from "../contracts/protocols.js";
 import { recap_basis, stored_recap_authorization } from "../contracts/recap.js";
 import { define_operation } from "../store/db-operation.js";
-import { get_current_recap_evidence, type RecapTrade } from "./recap-evidence.js";
+import { get_current_recap_evidence, type RecapFill, type RecapTrade } from "./recap-evidence.js";
 
 const instant = z.int().min(0).max(8_640_000_000_000_000);
 const work_ref = z.custom<WorkRef>(value => z.uuid().safeParse(value).success);
@@ -21,7 +22,7 @@ const job = z.object({ work_ref, scope_id: z.uuid(), session_id: z.uuid(), dedup
   claim_generation, owner: z.uuid() });
 type Job = z.output<typeof job>;
 type Basis = Omit<NonNullable<ReturnType<typeof get_current_recap_evidence>>, "trades"> & {
-  authorized: z.output<typeof recap_basis>; activity?: string[];
+  authorized: z.output<typeof recap_basis>; activity?: string[]; review?: { before: string; during: string; costs: string };
 };
 export type RecapClaim = z.output<typeof host> & Basis & { owner: string };
 
@@ -36,13 +37,60 @@ function summarize_trades(trades: RecapTrade[]) {
   return Array.from(actions, ([label, { count, detail }]) => `${label}${count === 1 ? detail : ` ${count} 笔`}。`);
 }
 
+function summarize_order_traces(trades: RecapFill[], started_at_ms: number) {
+  const orders = trades.flatMap(fill => fill.order ? [{ ...fill.order, source: fill.source, effect: fill.position_effect }] : [])
+    .sort((a, b) => a.presented_at_ms - b.presented_at_ms || a.view_ref.localeCompare(b.view_ref));
+  function summarize(phase: typeof orders, reference = phase[0]) {
+    if (!reference) return "暂无与成交关联的已核验展示。";
+    const count = new Set(phase.map(order => order.view_ref)).size;
+    return `${count} 份展示。${new Date(reference.presented_at_ms).toISOString()} 封存展示 ${reference.view_ref}，`
+      + `批准 ${reference.decision_ref}，成交关联依据 ${reference.source.record_ref}（修订 ${reference.source.revision}）。其余依据见轮次档案。`;
+  }
+  const during = orders.filter(order => order.presented_at_ms > started_at_ms);
+  return { before: summarize(orders.filter(order => order.presented_at_ms <= started_at_ms)),
+    during: summarize(during, during.find(order => order.effect === "reduce")) };
+}
+
+function summarize_costs(trades: RecapFill[], fill_count: number) {
+  const markets = new Map<string, { quantity: InstanceType<typeof Finance>; difference: InstanceType<typeof Finance> }>();
+  const incomplete = new Set<string>();
+  const fees = new Map<string, InstanceType<typeof Finance>>();
+  let reported_fees = 0;
+  for (const fill of trades) {
+    if (fill.fee) {
+      const { fee, fee_asset } = fill.fee;
+      fees.set(fee_asset, new Finance(fees.get(fee_asset) ?? 0).plus(fee));
+      reported_fees++;
+    }
+    const long = (fill.side === "buy") === (fill.position_effect === "increase");
+    const key = `${fill.market} ${long ? "多头" : "空头"}`;
+    if (!fill.quantity || !fill.price) {
+      incomplete.add(key);
+      continue;
+    }
+    const group = markets.get(key) ?? { quantity: new Finance(0), difference: new Finance(0) };
+    const quantity = new Finance(fill.quantity).times(fill.side === "buy" ? 1 : -1);
+    group.quantity = group.quantity.plus(quantity);
+    group.difference = group.difference.minus(quantity.times(fill.price));
+    markets.set(key, group);
+  }
+  const differences = trades.length === fill_count ? [...markets].flatMap(([key, group]) =>
+    group.quantity.isZero() && !incomplete.has(key) ? [`${key} ${group.difference.toFixed()}`] : []) : [];
+  const amounts = [...fees].map(([asset, fee]) => `${fee.toFixed()} ${asset}`);
+  const fees_text = reported_fees === 0 ? "未报告" : `${amounts.join("、")}（${reported_fees}/${fill_count} 笔有记录）`;
+  return `平衡成交毛价差（卖出额减买入额，按市场及方向计，价格单位 × 基础数量）${differences.join("、") || "未知"}。`
+    + `成交费 ${fees_text}。资金费及净损益未核实。`;
+}
+
 export function build_recap_result(claim: RecapClaim) {
-  const { work_ref, tool_call_ref, claim_generation, authorized, participation, closure } = claim;
+  const { work_ref, tool_call_ref, claim_generation, authorized, participation, closure, review } = claim;
   const content = [
     `交易轮次 ${authorized.episode_refs[0]} 已结束。适用系统版本 ${claim.pinned_version_ref}。`,
+    ...(review ? [`事前依据（截至首笔成交） · ${review.before}`, `事中调整 · ${review.during}`, "执行事实"] : []),
     `${new Date(claim.started_at_ms).toISOString()} 确认参与，依据 ${participation.record_ref}（修订 ${participation.revision}）。`,
     ...(claim.activity ?? []),
     `${new Date(claim.finished_at_ms).toISOString()} 核实本轮持仓全部平仓，依据 ${closure.record_ref}（修订 ${closure.revision}）。`,
+    ...(review ? [`成本口径 · ${review.costs}`, "事后解读 · 仅凭成交价差无法判断当时的理由或执行是否恰当。系统改进须另行提案确认。"] : []),
     "余单和观察安排独立跟进。本次回顾未修改系统或发起交易。",
   ].join("\n");
   return { kind: "background_result", tool_name: "submit_background_result",
@@ -56,13 +104,18 @@ const job_fields = `SELECT j.id work_ref,j.scope_id,c.session_id,j.dedupe_key,j.
 function get_basis(db: DatabaseSync, row: Job): Basis | null {
   const parsed = stored_recap_authorization.safeParse(JSON.parse(row.payload_json));
   if (!parsed.success) return null;
-  const { authorized } = parsed.data;
+  const { authorized, format } = parsed.data;
   const [ref] = authorized.episode_refs;
   if (row.dedupe_key !== `recap:${ref}`) return null;
-  const evidence = get_current_recap_evidence(db, { session_ref: row.session_id, episode_ref: ref, sources: authorized.sources });
+  // Existing jobs retain their renderer so that an in-flight tool call can still be reclaimed byte for byte.
+  const include_review = format === "episode_review";
+  const evidence = get_current_recap_evidence(db, { session_ref: row.session_id, episode_ref: ref,
+    sources: authorized.sources, include_review });
   if (!evidence) return null;
   const { trades, ...basis } = evidence;
-  return { ...basis, authorized, ...(trades.length ? { activity: summarize_trades(trades) } : {}) };
+  const review = include_review ? { ...summarize_order_traces(trades, basis.started_at_ms),
+    costs: summarize_costs(trades, authorized.sources.length - 1) } : undefined;
+  return { ...basis, authorized, ...(trades.length ? { activity: summarize_trades(trades) } : {}), ...(review && { review }) };
 }
 
 const recap_call = `SELECT j.status,t.result_json,s.id step_id,t.id tool_call_ref,t.args_json FROM jobs j

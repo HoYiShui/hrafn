@@ -10,5 +10,6 @@ export const recap_basis = z.strictObject({
 });
 export const stored_recap_authorization = z.strictObject({
   job_kind: z.literal("recap"), product_kind: z.literal("recap"),
+  format: z.literal("episode_review").optional(),
   authorized: recap_basis.extend({ kind: recap_basis.shape.kind.default("recap") }),
 }) satisfies z.ZodType<Extract<BackgroundJobAuthorization, { job_kind: "recap" }>>;

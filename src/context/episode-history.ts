@@ -8,7 +8,7 @@ import { episode_evidence_source, history_episode, history_episode_closure, hist
   history_fill, history_order, max_episode_participation_refs } from "../contracts/session-history.js";
 import { get_available_read_grant_revision } from "../trading/account-read.js";
 import { has_demo_account } from "../trading/bindings.js";
-import { get_current_recap_evidence } from "./recap-evidence.js";
+import { get_current_recap_evidence, get_episode_order_trace } from "./recap-evidence.js";
 
 type Row = Record<string, SQLOutputValue>;
 
@@ -191,7 +191,7 @@ const closure_content = history_episode_closure.omit({ kind: true, episode_ref: 
 });
 
 export function get_episode_evidence_content(db: DatabaseSync, session: string, grants: string, record_ref: string,
-  source: z.output<typeof episode_evidence_source>) {
+  source: z.output<typeof episode_evidence_source>, include_order_trace = false) {
   const get_evidence = db.prepare(`SELECT r.id record_ref,r.content_json,e.id episode_ref,e.pinned_version_id pinned_version_ref,
       b.account_id account_ref,b.id binding_ref,b.binding_generation generation,g.value read_grant_revision,e.finished_at finished_at_ms
     FROM context_records r
@@ -243,7 +243,11 @@ export function get_episode_evidence_content(db: DatabaseSync, session: string, 
     return { kind: "participation" as const, episode_ref, ...parsed.data };
   }
 
-  if (source === "episode:participation") return project_participation(record_ref, content_json);
+  if (source === "episode:participation") {
+    const participation = project_participation(record_ref, content_json);
+    const approved_order = participation && include_order_trace ? get_episode_order_trace(db, record_ref) : undefined;
+    return approved_order ? { ...participation, approved_order } : participation;
+  }
   const parsed = closure_content.safeParse(JSON.parse(content_json));
   if (!parsed.success) return null;
   const closure = parsed.data;

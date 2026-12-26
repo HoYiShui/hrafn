@@ -26,9 +26,53 @@ const amount = decimal.refine(value => !value.startsWith("-") && /[1-9]/.test(va
 const trade = z.object({ ...simulator_trade.shape, quantity: amount, price: amount });
 export type RecapTrade = z.output<typeof trade>;
 
+const order_trace = z.object({ view_ref: z.uuid(), proposed_input_ref: z.uuid(), presented_at_ms: instant,
+  decision_ref: z.uuid(), approval_input_ref: z.uuid(), approved_at_ms: instant, item_ref: z.uuid(),
+  calculation: source_version, account_check: source_version });
+type OrderTrace = z.output<typeof order_trace>;
+
+export function get_episode_order_trace(db: DatabaseSync, participation_ref: string): OrderTrace | undefined {
+  const row = db.prepare(`SELECT v.id view_ref,p.id proposed_input_ref,v.sealed_at presented_at_ms,
+    d.id decision_ref,d.input_id approval_input_ref,d.created_at approved_at_ms,i.id item_ref,
+    calc.id calculation_ref,calc.revision calculation_revision,b.id check_ref,b.revision check_revision
+    FROM context_records r
+    JOIN order_attempts a ON a.id=r.content_json->>'attempt_ref' AND a.session_id=r.session_id
+      AND a.binding_id=r.scope_json->>'binding_ref' AND a.status='succeeded' AND a.operation_key='place'
+    JOIN proposal_items i ON i.id=a.item_id AND i.id=r.content_json->>'item_ref' AND i.session_id=r.session_id
+      AND i.kind='order' AND i.pinned_version_id=r.content_json->>'pinned_version_ref'
+    JOIN proposal_decisions d ON d.id=i.approval_decision_id AND d.id=r.content_json->>'decision_ref'
+      AND d.session_id=r.session_id AND d.action='approve' AND d.outcome='accepted' AND d.created_at<=a.sent_at
+    JOIN proposal_views v ON v.id=d.view_id AND v.id=i.approved_view_id AND v.session_id=r.session_id AND v.sealed_at<=d.created_at
+    JOIN proposal_decision_items selected ON selected.decision_id=d.id AND selected.item_id=i.id AND selected.view_id=v.id
+    JOIN conversation_scopes s ON s.session_id=r.session_id AND s.kind='session'
+    JOIN inbox_events p ON p.id=v.calculation_basis_json->>'input_ref' AND p.scope_id=s.id AND p.received_at<=v.sealed_at
+    JOIN inbox_events approval ON approval.id=d.input_id AND approval.scope_id=s.id AND approval.received_at<=d.created_at
+    JOIN context_records calc ON calc.id=a.calculation_record_id AND calc.session_id=r.session_id AND calc.account_id=a.account_id
+      AND calc.kind='calculation' AND calc.content_json->>'view_ref'=v.id AND calc.content_json->>'decision_ref'=d.id
+    JOIN context_records b ON b.id=r.content_json->>'$.basis.record_ref' AND b.revision=r.content_json->>'$.basis.revision'
+      AND b.account_id=a.account_id AND b.session_id=r.session_id AND b.kind='observation'
+      AND b.id=calc.content_json->>'$.current_observation.record_ref' AND b.revision=calc.content_json->>'$.current_observation.revision'
+      AND b.created_at<=a.sent_at
+    WHERE r.id=? AND r.source='episode:participation' AND r.kind='attribution'
+      AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id IN (r.id,calc.id,b.id))
+      AND (SELECT count(*) FROM json_each(r.content_json,'$.sources') source
+        JOIN context_links link ON link.source_record_id=r.id AND link.relation='derived_from'
+          AND link.target_record_id=source.value->>'record_ref'
+        WHERE (link.target_record_id=calc.id AND source.value->>'revision'=calc.revision)
+          OR (link.target_record_id=b.id AND source.value->>'revision'=b.revision))=2`).get(participation_ref);
+  if (!row) return;
+  const result = order_trace.safeParse({ ...row, calculation: { record_ref: row.calculation_ref, revision: row.calculation_revision },
+    account_check: { record_ref: row.check_ref, revision: row.check_revision } });
+  if (result.success) return result.data;
+}
+
+const fee_amount = z.object({ fee: decimal, fee_asset: z.string().regex(/^[A-Za-z0-9_-]{1,32}$/) });
+export type RecapFill = RecapTrade & { source: z.output<typeof source_version>; order?: OrderTrace;
+  fee?: z.output<typeof fee_amount> };
+
 type Evidence = { record_ref: string; content: z.output<typeof participation_content>; scope: z.output<typeof scope> };
 type RecapEvidenceRequest = { session_ref: string; episode_ref: string;
-  sources: readonly { record_ref: string; revision: number }[] };
+  sources: readonly { record_ref: string; revision: number }[]; include_review?: boolean };
 
 const current_fact = `SELECT f.revision fill_revision,f.attribution_record_id fill_attribution,o.revision order_revision,
     o.attribution_record_id order_attribution,o.episode_id order_episode,v.id observation_ref,v.revision observation_revision
@@ -143,7 +187,8 @@ function is_session_only_evidence(db: DatabaseSync, { session_ref, episode_ref }
       .get(session_ref, episode_ref, episode_ref);
 }
 
-function get_ended_episode_evidence(db: DatabaseSync, { session_ref, episode_ref, sources: authorized }: RecapEvidenceRequest) {
+function get_ended_episode_evidence(db: DatabaseSync, { session_ref, episode_ref, sources: authorized,
+  include_review }: RecapEvidenceRequest) {
   const parsed = sources.safeParse(authorized);
   if (!parsed.success || parsed.data.length < 2) return null;
   const ended = episode.safeParse(db.prepare(`SELECT pinned_version_id pinned_version_ref,started_at started_at_ms,
@@ -163,10 +208,10 @@ function get_ended_episode_evidence(db: DatabaseSync, { session_ref, episode_ref
       AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id)
     ORDER BY r.content_json->>'executed_at_ms',s.key`).all(JSON.stringify(parsed.data), session_ref, episode_ref, closure_record_id);
   if (rows.length !== parsed.data.length) return null;
-  const revisions = new Map(parsed.data.map(s => [s.record_ref, s.revision]));
+  const revisions = new Map<string, number>(parsed.data.map(s => [s.record_ref, s.revision]));
   revisions.delete(closure.record_ref);
   const evidence: Evidence[] = [];
-  const trades: RecapTrade[] = [];
+  const trades: RecapFill[] = [];
   let closure_proof: ClosureProof | undefined;
   for (const raw of rows) {
     const row = evidence_row.parse(raw);
@@ -185,7 +230,7 @@ function get_ended_episode_evidence(db: DatabaseSync, { session_ref, episode_ref
         || proof.data.executed_at_ms > finished_at_ms) return null;
       evidence.push({ record_ref: row.id, scope: record_scope.data, content: proof.data });
       const detail = trade.safeParse(content);
-      if (detail.success) trades.push(detail.data);
+      if (detail.success) trades.push({ ...detail.data, source: source_version.parse({ record_ref: row.id, revision: revisions.get(row.id) }) });
     }
   }
   const refs = { session_ref, episode_ref };
@@ -193,6 +238,16 @@ function get_ended_episode_evidence(db: DatabaseSync, { session_ref, episode_ref
   const native = !is_session_only_evidence(db, refs, closure_proof.scope, evidence);
   if ((native || closure_proof.content.boundary || closure_proof.content.manual_start_ref)
     && !has_current_native_participation(db, refs, pinned_version_ref, closure_proof, evidence)) return null;
+  if (native && include_review) {
+    const get_fee = db.prepare(`SELECT f.fee,f.fee_asset FROM context_records r JOIN fills f ON f.id=r.content_json->>'fill_ref'
+      WHERE r.id=? AND f.fee=r.content_json->>'fee' AND f.fee_asset=r.content_json->>'fee_asset'`);
+    for (const fill of trades) {
+      const order = get_episode_order_trace(db, fill.source.record_ref);
+      if (order) fill.order = order;
+      const fee = fee_amount.safeParse(get_fee.get(fill.source.record_ref));
+      if (fee.success) fill.fee = fee.data;
+    }
+  }
   return { result: { pinned_version_ref, started_at_ms, finished_at_ms, participation, closure, trades }, closure_proof, native };
 }
 

@@ -18,6 +18,16 @@ const episode_row = z.object({ id: z.uuid(), pinned_version_id: z.uuid(), status
   closure_record_id: z.uuid().nullable(), started_at: z.int(), finished_at: z.int().nullable() });
 const sizes = [["BTC", "0.02", "0.01"], ["ETH", "0.2", "0.1"], ["SOL", "2", "1"]] as const;
 
+function build_reclaim_replay_for_tests() {
+  const hour = 3_600_000;
+  const midnight = Date.UTC(2026, 1, 6);
+  const bar = (open_at_ms: number, low: string, close: string) => ({ symbol: "BTC_USDC_PERP", interval: "1h",
+    open_at_ms, observed_at_ms: open_at_ms + hour, open: "100", high: "110", low, close });
+  const prior = Array.from({ length: 24 }, (_, i) => bar(midnight - (24 - i) * hour, "98", "100"));
+  return { kind: "replay_mark", as_of_ms: midnight + hour,
+    text: JSON.stringify({ exchange: "backpack", price_type: "Mark", source: "synthetic", bars: [...prior, bar(midnight, "96", "105")] }) };
+}
+
 async function create_market_session_for_tests(t: TestContext, options: { entry?: string; core_env?: NodeJS.ProcessEnv;
   telegram?: Awaited<ReturnType<typeof create_telegram_fixture_for_tests>> } = {}) {
   const simulator = await create_simulator_for_tests();
@@ -81,18 +91,20 @@ async function create_market_session_for_tests(t: TestContext, options: { entry?
   const recaps = () => db.prepare("SELECT dedupe_key,status,claim_generation FROM jobs WHERE kind='recap' ORDER BY rowid").all();
   const stored_fill = db.prepare("SELECT id,quantity,episode_id,origin_session_id FROM fills WHERE exchange_fill_id=?");
   const processed = new Set<string>();
-  function intent(market: string, quantity: object, effect: "increase" | "reduce", version = version_ref) {
+  function intent(market: string, quantity: object, effect: "increase" | "reduce", version = version_ref,
+    account_impact = effect === "increase" ? "原判断：反弹未收回先前区间，按原风险安排建立空头" : "按原安排回补剩余空头") {
     return { action: "place", account_ref: "demo-empty", binding_ref, system_version_ref: version,
       market, side: effect === "increase" ? "sell" : "buy", position_effect: effect,
-      quantity, method: { kind: "market" }, protections: [], account_impact: "synthetic" };
+      quantity, method: { kind: "market" }, protections: [], account_impact };
   }
   function order(market: string, quantity: string, effect: "increase" | "reduce", version = version_ref) {
     return { kind: "order", items: [intent(market, { kind: "absolute", quantity, unit: "base" }, effect, version)] };
   }
-  async function trade(market: string, quantity: string, effect: "increase" | "reduce", version = version_ref) {
+  async function trade(market: string, quantity: string, effect: "increase" | "reduce", version = version_ref,
+    parts = [quantity]) {
     const approval = await confirm(order(market, quantity, effect, version));
     const { item_refs: [item] } = z.object({ state: z.literal("approved"), item_refs: z.tuple([z.uuid()]) }).parse(approval);
-    return fill_approved(item, market, quantity, effect);
+    return fill_approved(item, market, quantity, effect, parts);
   }
   async function halve_shorts() {
     const current = await app.cli(["facts", session_ref, "--refresh"]);
@@ -100,7 +112,8 @@ async function create_market_session_for_tests(t: TestContext, options: { entry?
     const { account } = session_facts.extend({ schema_version: z.literal(1) }).parse(JSON.parse(current.stdout));
     assert.equal(account.status, "current");
     const items = sizes.map(([market]) => intent(market, { kind: "proportion", ratio: "0.5", basis: account.source,
-      basis_description: "当前空仓各减半", rounding_policy: "floor" }, "reduce"));
+      basis_description: "当前空头各减半", rounding_policy: "floor" }, "reduce", version_ref,
+      "事中调整：小时线收回支撑，三个空头各减半"));
     const approval = await confirm({ kind: "order", items });
     const { item_refs } = z.object({ state: z.literal("approved"), item_refs: z.array(z.uuid()).length(3) }).parse(approval);
     const fills = [];
@@ -109,7 +122,7 @@ async function create_market_session_for_tests(t: TestContext, options: { entry?
     }
     return fills;
   }
-  async function fill_approved(item: string, market: string, quantity: string, effect: "increase" | "reduce") {
+  async function fill_approved(item: string, market: string, quantity: string, effect: "increase" | "reduce", parts = [quantity]) {
     const attempt = db.prepare("SELECT client_order_id FROM order_attempts WHERE item_id=? AND status='succeeded'");
     await wait_for_for_tests(() => !!attempt.get(item));
     const ledger = await simulator.inspect();
@@ -124,14 +137,19 @@ async function create_market_session_for_tests(t: TestContext, options: { entry?
     assert.equal(request.trade?.position_effect, effect);
     assert.equal(request.quantity, quantity);
     const ref = { account_id: request.account_id, client_order_id: request.client_order_id };
-    const fill = await simulator.fill_next(ref, { sequence: 1, quantity });
-    await wait_for_for_tests(() => !!stored_fill.get(fill.fill_id));
+    const fills: Awaited<ReturnType<typeof simulator.fill_next>>[] = [];
+    for (const [index, part] of parts.entries()) fills.push(await simulator.fill_next(ref, { sequence: index + 1, quantity: part }));
+    await wait_for_for_tests(() => fills.every(fill => !!stored_fill.get(fill.fill_id)));
     const positions = await refresh();
-    await wait_for_for_tests(() => stored_fill.get(fill.fill_id)?.episode_id != null);
-    const row = stored_fill.get(fill.fill_id);
-    assert.equal(row?.quantity, quantity);
-    assert.equal(row.origin_session_id, session_ref);
-    return { episode_ref: z.uuid().parse(row.episode_id), positions };
+    await wait_for_for_tests(() => fills.every(fill => stored_fill.get(fill.fill_id)?.episode_id != null));
+    const episodes = new Set(fills.map(fill => {
+      const row = stored_fill.get(fill.fill_id);
+      assert.equal(row?.quantity, fill.quantity);
+      assert.equal(row.origin_session_id, session_ref);
+      return z.uuid().parse(row.episode_id);
+    }));
+    assert.equal(episodes.size, 1);
+    return { episode_ref: z.uuid().parse([...episodes][0]), positions };
   }
   return { app, db, core, simulator, session_ref, version_ref, send, command, confirm, episodes, recaps, order, trade, halve_shorts };
 }
@@ -146,8 +164,18 @@ test("three short markets close together and only a separately approved upgrade 
   assert.equal(first.status, "ongoing");
   assert.equal(first.pinned_version_id, version_ref);
   assert.deepEqual([...ids], [first.id]);
-  const upgrade = { ...system, content: { ...system.content, position_management: "close in one step" },
+  const upgrade = { ...system, content: { ...system.content, position_management: "资金不变，出场复核后一次平仓" },
     completed_episode_refs: [first.id] };
+  const watch = db.prepare("SELECT status,pinned_version_id FROM watches WHERE id=?");
+  async function register(scope: object, purpose: string) {
+    const command = await f.command({ kind: "register_watch", args: { kind: "create", draft: { kind: "observation",
+      system_version_ref: version_ref, scope, purpose, trigger: { kind: "mark_replay", signal: "btc_hour_reclaim_previous_utc_day_low" } } } });
+    const id = z.uuid().parse(command.watch_ref);
+    await wait_for_for_tests(() => watch.get(id)?.status === "active");
+    return id;
+  }
+  const system_watch = await register({ kind: "session", session_ref }, "空仓也复核 BTC 收回前低，供下一轮讨论");
+  const episode_watch = await register({ kind: "episodes", episode_refs: [first.id] }, "只审阅本轮持仓退出");
   assert.equal((await f.command(upgrade)).reason, "invalid_basis");
   for (const [index, partial] of (await f.halve_shorts()).entries()) {
     assert.equal(partial.episode_ref, first.id);
@@ -157,9 +185,13 @@ test("three short markets close together and only a separately approved upgrade 
   for (const [index, [market,, quantity]] of sizes.entries()) {
     assert.deepEqual(episodes(), [first]);
     assert.deepEqual(recaps(), []);
-    const result = await f.trade(market, quantity, "reduce");
+    const result = await f.trade(market, quantity, "reduce", version_ref, market === "BTC" ? ["0.006", "0.004"] : [quantity]);
     assert.equal(result.episode_ref, first.id);
     assert.deepEqual(result.positions, sizes.slice(index + 1).map(([symbol,, half]) => [symbol, "short", half]));
+    if (result.positions.length) {
+      assert.equal((await f.command({ kind: "read_recap", episode_ref: first.id })).reason, "episode_ongoing");
+      assert.equal(watch.get(episode_watch)?.status, "active");
+    }
   }
   await wait_for_for_tests(() => episodes()[0]?.status === "ended");
   const [ended] = episodes();
@@ -167,9 +199,45 @@ test("three short markets close together and only a separately approved upgrade 
   assert.equal(ended.id, first.id);
   assert.deepEqual(recaps().map(job => job.dedupe_key), [`recap:${first.id}`]);
   await wait_for_for_tests(() => recaps()[0]?.status === "succeeded");
-  const history = await f.app.cli(["session", session_ref]);
+  await wait_for_for_tests(() => watch.get(episode_watch)?.status === "cancelled");
+  assert.equal(watch.get(system_watch)?.status, "active");
+  assert.equal(watch.get(system_watch)?.pinned_version_id, version_ref);
+  const simulator_before_follow_up = await f.simulator.inspect();
+  const replayed = await f.command(build_reclaim_replay_for_tests());
+  assert.equal(replayed.triggered, 1);
+  const wake = db.prepare(`SELECT i.id,c.session_id,j.status,m.status delivery,m.content_json->>'text' text
+    FROM inbox_events i JOIN conversation_scopes c ON c.id=i.scope_id
+    JOIN jobs j ON j.scope_id=c.id AND j.kind='session_driver' AND j.status='queued'
+    JOIN outbox_messages m ON m.scope_id=c.id AND m.dedupe_key='follow:'||i.id
+    WHERE i.kind='watch' AND i.payload_json->>'watch_ref'=? AND i.payload_json->>'$.source.record_ref'=?`)
+    .get(system_watch, z.uuid().parse(replayed.record_ref));
+  assert.ok(wake);
+  assert.equal(wake.session_id, session_ref);
+  assert.equal(wake.delivery, "sent");
+  assert.match(String(wake.text), /最低 96，收盘 105.*前一 UTC 日低点 98/);
+  const discussion = await f.command({ kind: "discuss", follow_up_ref: wake.id, text: "空仓，继续复核新区间与再破前低两支",
+    branches: ["收回后观察新区间", "再破前低时重新讨论"], sources: [{ record_ref: replayed.record_ref, revision: 1 }] });
+  assert.equal(discussion.state, "discussed");
+  const memory = db.prepare(`SELECT r.content_json->>'content' text FROM context_records r
+    JOIN context_links l ON l.source_record_id=r.id AND l.relation='derived_from'
+    WHERE r.kind='memory' AND r.session_id=? AND l.target_record_id=?`);
+  const discussion_ref = z.uuid().parse(discussion.record_ref);
+  await wait_for_for_tests(() => !!memory.get(session_ref, discussion_ref));
+  assert.match(String(memory.get(session_ref, discussion_ref)?.text), /收回后观察新区间\n再破前低时重新讨论/);
+  const interpretation = "事后解释：BTC 回补后一笔提高成交均价，价差本身不足以说明原假设失效。";
+  const unknown = { kind: "unknown", reason: "原材料未提供独立时间" };
+  const evidence = await f.command({ kind: "record_evidence", args: { kind: "evidence", content: {
+    claim: interpretation, sources: [{ kind: "current_input" }], event_time: unknown, published_time: unknown, acquired_time: unknown,
+    market: { kind: "not_applicable", reason: "对本轮操作的事后看法" },
+    verification: { kind: "unverified", limitations: "用户复盘判断" }, dependents: [],
+    assessments: [{ relation: "supports", target: { kind: "episode", episode_ref: first.id } }],
+  } } });
+  assert.equal(evidence.state, "recorded");
+  assert.deepEqual(await f.simulator.inspect(), simulator_before_follow_up);
+  const history = await f.app.cli(["session", session_ref, "--limit", "100"]);
   assert.equal(history.status, 0, history.stderr);
-  assert.partialDeepStrictEqual(JSON.parse(history.stdout), {
+  const archive_history = JSON.parse(history.stdout);
+  assert.partialDeepStrictEqual(archive_history, {
     episodes: [{ episode_ref: first.id, status: "ended", pinned_version_ref: version_ref, closure_record_ref: ended.closure_record_id }],
     context: { records: [{ kind: "recap" }] },
   });
@@ -187,16 +255,66 @@ test("three short markets close together and only a separately approved upgrade 
   assert.equal(first_read.record_ref, archive.id);
   assert.equal(first_read.text, archive.text);
   for (const [market] of sizes) assert.ok(first_read.text.includes(market));
+  assert.match(first_read.text, /事前依据[^\n]+ · 1 份展示/);
+  assert.match(first_read.text, /事中调整 · 6 份展示/);
+  assert.match(first_read.text, /执行事实\n[\s\S]*BTC 买入减仓 3 笔/);
+  assert.match(first_read.text, /成本口径[^\n]+BTC 空头 -0\.004[^\n]+成交费 未报告[^\n]+净损益未核实/);
+  assert.match(first_read.text, /事后解读 · 仅凭成交价差无法判断/);
+  assert.ok(first_read.text.length < 1200);
+  assert.ok(!first_read.text.includes(interpretation));
+  const record = z.object({ record_ref: z.uuid(), content: z.unknown() });
+  const trace_schema = z.object({ episode_ref: z.literal(first.id), executed_at_ms: z.int(), approved_order: z.object({
+    view_ref: z.uuid(), proposed_input_ref: z.uuid(), approval_input_ref: z.uuid(), item_ref: z.uuid(), decision_ref: z.uuid(),
+    presented_at_ms: z.int(), approved_at_ms: z.int(), account_check: z.object({ record_ref: z.uuid(), revision: z.literal(1) }),
+  }) });
+  const { records, links } = z.object({ context: z.object({ records: z.array(record), links: z.array(z.unknown()) }) })
+    .parse(archive_history).context;
+  assert.ok(records.some(row => row.record_ref === evidence.record_ref && JSON.stringify(row.content).includes(interpretation)));
+  assert.partialDeepStrictEqual(links, [{ source_record_id: evidence.record_ref, target_episode_id: first.id, relation: "supports" }]);
+  const source_refs = z.object({ sources: z.array(z.object({ record_ref: z.uuid(), revision: z.literal(1) })) })
+    .parse(records.find(row => row.record_ref === archive.id)?.content).sources;
+  const source_trace = source_refs.filter(source => source.record_ref !== ended.closure_record_id).map(source =>
+    trace_schema.parse(records.find(row => row.record_ref === source.record_ref)?.content));
+  assert.equal(source_trace.length, 10);
+  const initial = source_trace[0]!;
+  const revision = source_trace[3]!;
+  assert.ok(initial.approved_order.approved_at_ms <= first.started_at);
+  assert.ok(revision.approved_order.presented_at_ms > first.started_at);
+  for (const [trace, original] of [[initial, "原判断：反弹未收回先前区间"], [revision, "事中调整：小时线收回支撑"]] as const) {
+    const { view_ref, proposed_input_ref, approval_input_ref, decision_ref, approved_at_ms, account_check } = trace.approved_order;
+    assert.ok(approved_at_ms <= trace.executed_at_ms);
+    assert.ok(first_read.text.includes(view_ref) && first_read.text.includes(decision_ref));
+    const path = `/v1/sessions/${session_ref}/views/${view_ref}`;
+    const response = await f.app.api(path);
+    assert.equal(response.status, 200);
+    const view = z.object({ text: z.string(), calculation_basis: z.object({ input_ref: z.uuid() }) }).parse(await response.json());
+    assert.ok(view.text.includes(original));
+    assert.equal(view.calculation_basis.input_ref, proposed_input_ref);
+    const event = db.prepare("SELECT payload_json,received_at FROM inbox_events WHERE id=?");
+    assert.ok(String(event.get(proposed_input_ref)?.payload_json).includes(original));
+    assert.ok(String(event.get(approval_input_ref)?.payload_json).includes(view_ref));
+    const snapshot = db.prepare("SELECT created_at,revision FROM context_records WHERE id=?").get(account_check.record_ref);
+    assert.equal(snapshot?.revision, account_check.revision);
+    assert.ok(z.int().parse(snapshot?.created_at) <= trace.executed_at_ms);
+  }
   assert.deepEqual(await read(), first_read);
   const second = await f.trade("BTC", "0.01", "increase");
   assert.notEqual(second.episode_ref, first.id);
+  const operating_state = () => ({ version: db.prepare("SELECT default_version_id FROM trading_sessions WHERE id=?").get(session_ref),
+    binding: db.prepare("SELECT id,status,binding_generation FROM account_bindings WHERE session_id=?").all(session_ref),
+    orders: db.prepare("SELECT id,approval_decision_id,status FROM proposal_items WHERE session_id=? AND kind='order'").all(session_ref),
+    arrangements: db.prepare("SELECT id,intent_json,status FROM proposal_items WHERE session_id=? AND kind='arrangement'").all(session_ref),
+    episodes: episodes(), watch: watch.get(system_watch) });
+  const unchanged = operating_state();
   const { approve } = display.parse(await f.command(upgrade));
+  assert.deepEqual(operating_state(), unchanged);
   for (const decision of ["defer", "reject"]) {
     const result = await f.command({ ...approve, args: { ...approve.args, decision } });
     assert.equal(result.state, decision === "defer" ? "deferred" : "rejected");
-    assert.equal(db.prepare("SELECT default_version_id FROM trading_sessions WHERE id=?").get(session_ref)?.default_version_id, version_ref);
+    assert.deepEqual(operating_state(), unchanged);
   }
   assert.equal((await f.command(approve)).reason, "already_decided");
+  assert.deepEqual(operating_state(), unchanged);
   const new_version = z.uuid().parse((await f.confirm(upgrade)).version_ref);
   assert.notEqual(new_version, version_ref);
   assert.equal(episodes()[1]?.pinned_version_id, version_ref);
@@ -218,8 +336,20 @@ test("three short markets close together and only a separately approved upgrade 
     { state: "recap_available", episode_ref: first.id, record_ref: archive.id, text: archive.text },
   ] });
   assert.equal(recaps().length, 2);
+  const arrangement = await f.confirm({ kind: "arrangement",
+    arrangement: { judgment: "继续观察收回与再破", capital: "保持原模拟资金", risk: "减少暴露须单独批准" } });
+  assert.equal(arrangement.state, "confirmed");
+  const final_state = operating_state();
+  assert.equal(final_state.arrangements.length, 1);
+  const candidate = display.parse(await f.command({ ...upgrade, completed_episode_refs: [first.id, second.episode_ref] }));
+  assert.deepEqual(operating_state(), final_state);
+  assert.equal((await f.command({ ...candidate.approve, args: { ...candidate.approve.args, decision: "reject" } })).state, "rejected");
+  assert.deepEqual(operating_state(), final_state);
   assert.equal((await f.simulator.inspect()).receipts.length, 12);
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+  t.diagnostic(JSON.stringify({ session_ref, episode: first.id, recap: first_read, empty_session_watch: wake,
+    original: initial.approved_order, adjustment: revision.approved_order, combined: combined.state,
+    next_episode: second.episode_ref, future_episode: third.episode_ref }));
 });
 
 test("an ordinary reply about a closed Episode stops exposing fills after account read revocation", { timeout: 40_000 }, async t => {

@@ -173,7 +173,13 @@ test("automatic episode evidence is traceable by revision while the binding and 
       const record = result.context.records.find(row => row.record_ref === record_ref);
       assert.equal(record?.revision, 1);
       assert.equal(record?.source, `episode:${content.kind}`);
-      assert.deepEqual(record?.content, visible ? content : null);
+      if (visible && content.kind === "participation") {
+        const { approved_order, ...fact } = z.looseObject({ approved_order: z.object({ view_ref: z.uuid(),
+          proposed_input_ref: z.uuid(), approval_input_ref: z.uuid(), calculation: revisions.element,
+          account_check: revisions.element }) }).parse(record?.content);
+        assert.deepEqual(fact, content);
+        assert.deepEqual(approved_order.account_check, raw(record_ref).basis);
+      } else assert.deepEqual(record?.content, visible ? content : null);
     }
   };
   const path = f.own.path;
@@ -233,7 +239,8 @@ test("automatic episode evidence is traceable by revision while the binding and 
     assert.equal(corrected.context.records.find(row => row.record_ref === record_ref)?.content, null);
     assert.equal(query(record_ref)?.content_json, "null");
   }
-  assert.deepEqual(corrected.context.records.find(row => row.record_ref === closed.record_ref)?.content, expected.get(closed.record_ref));
+  assert.partialDeepStrictEqual(corrected.context.records.find(row => row.record_ref === closed.record_ref)?.content,
+    { ...expected.get(closed.record_ref), approved_order: { account_check: raw(closed.record_ref).basis } });
   const unbind = await f.post(path, { kind: "account_unbind", binding_ref: f.binding });
   assert.equal((await f.post(path, z.looseObject({}).parse(unbind.approve))).state, "closing");
   await wait_for_for_tests(() => f.db.prepare("SELECT status FROM account_bindings WHERE id=?").get(f.binding)?.status === "closed");
