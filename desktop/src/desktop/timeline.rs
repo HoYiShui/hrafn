@@ -41,6 +41,16 @@ impl Render for Timeline {
         let scroll = session.conversation.scroll.clone();
         let disconnected = session.result_poll.disconnected && session.history_error.is_none();
         let following = scroll.is_following_tail();
+        // Opening evidence may resize the list. Pausing follow during a selection
+        // must leave the text under the pointer at its original position.
+        if session
+            .conversation
+            .messages
+            .iter()
+            .any(|m| m.evidence_open)
+        {
+            body = body.pb(px(40.));
+        }
         if following {
             self.unseen_updates = false;
         }
@@ -77,8 +87,10 @@ impl Render for Timeline {
         if disconnected || !following {
             body = body.child(
                 row()
-                    .flex_shrink_0()
-                    .py(px(4.))
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(8.))
                     .px(px(8.))
                     .justify_between()
                     .child(if disconnected {
