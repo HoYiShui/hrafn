@@ -1300,6 +1300,12 @@ for (const mode of ["continue", "restart", "correct", "revoke"] as const) {
     const old_reply = "两项观察登记已保存，偏好已记下。";
     app.complete_single_tool(claim, app.reply(claim, [history_text(old_reply)]));
     assert.equal(app.result(previous)?.text, old_reply);
+    const message_ref = z.uuid().parse(app.db.prepare("SELECT id FROM outbox_messages WHERE dedupe_key=?").get(`telegram:reply:${previous}`)?.id);
+    const owner = randomUUID();
+    const now = Date.now();
+    const delivery = claim_session_reply_for_tests(app, message_ref, owner, now);
+    database_operations.record_outbox_outcome.run(app.db, { id: message_ref, owner, now,
+      claim_generation: delivery.claim_generation, outcome: { kind: "sent", remote_id: "1001" } });
 
     const active = app.send(first, "取消刚才两项观察");
     const batch = app.reply(claim, [cancel_observation_for_tests(a, "cancel-a"), cancel_observation_for_tests(b, "cancel-b")]);

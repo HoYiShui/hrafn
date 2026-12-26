@@ -138,7 +138,7 @@ function list_history_turns(db: DatabaseSync, scope: QueryScope, cutoff: number,
     LEFT JOIN outbox_messages o ON o.scope_id=e.scope_id AND o.id=e.processing_json->>'$.message_ref'
       AND o.operation='send' AND o.status='sent' AND o.finished_at<=:cutoff
       AND o.target_snapshot_json=CASE WHEN e.source='http' THEN '{"channel":"http"}' ELSE e.payload_json->>'$.target' END
-      AND o.dedupe_key=(CASE WHEN e.source='http' THEN 'http' ELSE 'telegram' END)||':reply:'||e.id
+      AND (:recent=1 OR o.dedupe_key=(CASE WHEN e.source='http' THEN 'http' ELSE 'telegram' END)||':reply:'||e.id)
     WHERE a.id=:active AND (a.semantic_status IN ('pending','processed','resolved','needs_clarification'))
       AND e.processing_json->>'$.kind'='session' AND (:recent=0 OR e.semantic_status IN ('processed','resolved'))
       AND (:selected IS NULL OR e.id IN (SELECT value FROM json_each(:selected)))
