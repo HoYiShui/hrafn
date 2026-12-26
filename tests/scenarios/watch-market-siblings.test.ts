@@ -2059,6 +2059,46 @@ test("HTTP Watch associates only the discussion body and distinguishes muted fro
   assert.doesNotMatch(next.step.model.request_json, /被通道静音的草稿/);
 });
 
+test("Desktop shows original, revised and closed memory receipts with bidirectional message links", t => {
+  const f = start_siblings_for_tests(t);
+  const session_ref = z.uuid().parse(f.post_for_tests({ kind: "create", args: { name: "Desktop evidence projection" } }).session_ref);
+  const scope_ref = z.uuid().parse(f.db.prepare("SELECT id FROM conversation_scopes WHERE session_id=?").get(session_ref)?.id);
+  const command = (command: object) => f.post_for_tests({ kind: "command", session_ref, command });
+  const proposal = command({ kind: "system_version", content: { trading_logic: "Synthetic logic",
+    entry_exit_conditions: "Synthetic rules", position_management: "Synthetic exposure" } });
+  z.uuid().parse(command(z.looseObject({}).parse(proposal.approve)).version_ref);
+  const post_text = (request_id: string, text: string) => f.run(ops.record_inbound_event, {
+    authorization: { scope_ref, source: "http", principal: api_principal },
+    event: { source_event_id: request_id, kind: "user_message", payload_json: JSON.stringify({ text }) }, received_at: Date.now(),
+  });
+  const rows = ["小时收盘后再提醒", "改成四小时收盘再提醒", "关闭这条提醒偏好"];
+  const events: string[] = [];
+  let ref: string | undefined;
+  for (const [index, quote] of rows.entries()) {
+    t.mock.timers.tick(1);
+    const event = post_text(randomUUID(), quote);
+    assert.equal(event.kind, "accepted");
+    events.push(event.event_ref);
+    const turn = f.start_model_for_tests(scope_ref);
+    const target = ref ? { kind: index === 1 ? "replace" : "close", record_ref: ref, expected_revision: index } : { kind: "create" };
+    const result = turn.commit_for_tests({ name: "record_memory", input: { target, quote,
+      sources: [{ kind: "current_input" }], ...(index < 2 && { content: quote }) } }).outcome;
+    assert.equal(result.kind, "accepted");
+    ref = z.object({ record_ref: z.uuid() }).parse(result.value).record_ref;
+    f.start_model_for_tests(scope_ref, [user_id], turn.claim).complete_for_tests("已记录。");
+  }
+  const page = f.run(ops.get_session_messages, { session_ref, limit: 50 });
+  assert.ok(page && page !== "item_too_large");
+  for (const [index, event] of events.entries()) {
+    const memory = page.messages.find(row => row.event_ref === event)?.evidence?.memories?.[0];
+    assert.equal(memory?.quote, rows[index]);
+    assert.equal(memory?.state, index === 2 ? "closed" : "revised");
+    assert.equal(memory?.revision, index+1);
+    assert.equal(memory?.previous?.event_ref, events[index-1]);
+    assert.equal(memory?.successor?.event_ref, events[index+1]);
+  }
+});
+
 test("Desktop reads committed Memory receipts, original HTTP publication and authorized Watch checks", t => {
   const f = start_siblings_for_tests(t);
   const session_ref = z.uuid().parse(f.post_for_tests({ kind: "create", args: { name: "Desktop evidence projection" } }).session_ref);

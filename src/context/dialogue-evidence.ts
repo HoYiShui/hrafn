@@ -8,7 +8,7 @@ export const client_principal = JSON.stringify(api_principal);
 export const client_dialogue_input = `e.kind='user_message' AND e.source='http' AND e.principal_json=:principal
   AND json_type(e.payload_json,'$.text')='text'`;
 const source = z.object({ event_ref: z.uuid(), seq: z.int().positive(), input_text: z.string() });
-const saved_memory = z.object({ content: z.string(), quote: z.string().min(1).optional() });
+const saved_memory = z.object({ content: z.string().optional(), quote: z.string().min(1).optional() });
 const receipt = z.object({ record_ref: z.uuid(), revision: z.int().positive(), args_json: z.string() });
 const target_kind = z.object({ target: z.object({ kind: z.string() }).optional() });
 type Origin = z.infer<typeof source>;
@@ -64,7 +64,8 @@ export function create_dialogue_memory_reader(db: DatabaseSync, session_ref: str
     if (!origin) return [];
     const original = restore_user_message(origin.input_text).text;
     const memories: DialogueMemory[] = [];
-    for (const row of get_receipts.iterate({ session_ref, input_ref })) {
+    // Following a previous/next link reuses this statement. Finish its cursor first.
+    for (const row of get_receipts.all({ session_ref, input_ref })) {
       const saved = receipt.safeParse(row).data;
       if (!saved) continue;
       const { record_ref, revision, args_json } = saved;
@@ -87,8 +88,9 @@ export function create_dialogue_memory_reader(db: DatabaseSync, session_ref: str
       const next = successors.length === 1 ? successors[0]?.id : undefined;
       const successor = typeof next === "string" ? get_memory_link(next) : undefined;
       const closed = target_kind.safeParse(JSON.parse(args_json)).data?.target?.kind === "close";
+      if (!body.content && (!closed || !quote)) continue;
       memories.push({ record_ref, revision, state: successor ? "revised" : closed ? "closed" : "saved",
-        content: body.content, ...(quote && { quote }), sources: [...sources.values()], ...(previous && { previous }),
+        content: body.content ?? "这条记忆已关闭，后续判断不再沿用。", ...(quote && { quote }), sources: [...sources.values()], ...(previous && { previous }),
         ...(successor && { successor }) });
     }
     cache.set(input_ref, memories);
