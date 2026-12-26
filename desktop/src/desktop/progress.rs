@@ -7,6 +7,7 @@ use uuid::Uuid;
 pub(super) struct MessageProgress {
     pub tools: Vec<ToolProgress>,
     pub expanded: bool,
+    pub can_stop: bool,
     preview: Option<Preview>,
     retired_attempts: HashSet<Uuid>,
 }
@@ -31,6 +32,8 @@ impl MessageProgress {
     }
 
     pub fn apply_snapshot(&mut self, snapshot: Option<SessionProgress>, is_pending: bool) -> bool {
+        let can_stop = is_pending && snapshot.as_ref().is_some_and(|snapshot| snapshot.can_stop);
+        let stop_changed = std::mem::replace(&mut self.can_stop, can_stop) != can_stop;
         let (mut tools, preview) = snapshot
             .map(|snapshot| (snapshot.tools, snapshot.preview))
             .unwrap_or_default();
@@ -57,7 +60,7 @@ impl MessageProgress {
             self.expanded = false;
         }
         let preview_changed = self.apply_preview(preview.filter(|_| is_pending));
-        tools_changed || preview_changed
+        tools_changed || preview_changed || stop_changed
     }
 
     fn apply_preview(&mut self, preview: Option<ReplyPreview>) -> bool {

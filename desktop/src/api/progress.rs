@@ -23,6 +23,7 @@ pub enum ProgressStage {
     Failed,
     Completed,
     Withdrawn,
+    Stopped,
 }
 
 #[derive(Debug, Deserialize)]
@@ -30,6 +31,8 @@ pub struct SessionProgress {
     pub stage: ProgressStage,
     pub tools: Vec<ToolProgress>,
     pub preview: Option<ReplyPreview>,
+    #[serde(default)]
+    pub can_stop: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]

@@ -172,6 +172,7 @@ impl Desktop {
             MessageState::Failed { notice } => Some(notice.as_deref().unwrap_or("处理失败")),
             MessageState::NoReply => Some("已处理 · 无正文回复"),
             MessageState::Withdrawn => Some("已撤回"),
+            MessageState::Stopped => Some("已停止生成"),
             MessageState::Reply { .. } => None,
         };
         if let Some(status) = status {

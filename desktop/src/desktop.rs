@@ -14,6 +14,7 @@ mod chart_state;
 mod chrome;
 mod continuity;
 mod conversation;
+mod generation_stop;
 mod layout;
 mod online;
 mod progress;
@@ -61,6 +62,7 @@ struct Session {
     market_error: Option<String>,
     continuity: Continuity,
     result_poll: result_poll::ResultPoll,
+    generation_stop: generation_stop::GenerationStop,
     error: Option<String>,
 }
 
@@ -204,6 +206,7 @@ impl Desktop {
             market_loading: false,
             market_error: None,
             result_poll: result_poll::ResultPoll::default(),
+            generation_stop: generation_stop::GenerationStop::default(),
             continuity: if local {
                 Continuity::Offline
             } else {

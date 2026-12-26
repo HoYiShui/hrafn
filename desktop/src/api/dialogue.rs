@@ -208,6 +208,7 @@ pub enum MessageState {
     Failed { notice: Option<String> },
     NoReply,
     Withdrawn,
+    Stopped,
     Unavailable,
 }
 
@@ -380,7 +381,7 @@ fn is_seq(seq: i64) -> bool {
     (1..=MAX_SAFE_INTEGER).contains(&seq)
 }
 
-fn is_request_id(request: &str) -> bool {
+pub(super) fn is_request_id(request: &str) -> bool {
     (1..=128).contains(&request.len())
         && request
             .bytes()
