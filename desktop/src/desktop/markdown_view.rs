@@ -1,7 +1,5 @@
-use super::{
-    layout::{ACCENT, INK, LIGHT, LINE, MUTED},
-    markdown::{BlockKind, Document, Line},
-};
+use super::markdown::{BlockKind, Document, Line};
+use crate::palette::Palette;
 use gpui::{prelude::FluentBuilder, *};
 use pulldown_cmark::Alignment;
 use std::{
@@ -98,6 +96,7 @@ pub(super) struct MarkdownText {
 
 impl RenderOnce for MarkdownText {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = Palette::get(cx);
         let state = window.use_keyed_state(self.id.clone(), cx, |window, cx| {
             let focus = cx.focus_handle();
             let blur = cx.on_blur(&focus, window, |s: &mut Selection, _, cx| {
@@ -122,6 +121,7 @@ impl RenderOnce for MarkdownText {
         let selected = selection.range();
         let laid = Rc::new(RefCell::new(Vec::new()));
         let renderer = Lines {
+            palette: p,
             text: &self.document.text,
             selected: &selected,
             find: &self.find,
@@ -157,15 +157,15 @@ impl RenderOnce for MarkdownText {
                         .w_full()
                         .min_w_0()
                         .rounded(px(8.))
-                        .bg(rgb(LIGHT))
+                        .bg(rgb(p.subtle))
                         .border_1()
-                        .border_color(rgb(LINE))
+                        .border_color(rgb(p.border))
                         .px(px(11.))
                         .py(px(8.))
                         .when(!language.is_empty(), |block| {
                             block.child(
                                 div()
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(p.muted))
                                     .text_size(px(11.))
                                     .line_height(px(18.))
                                     .child(language.clone()),
@@ -178,7 +178,7 @@ impl RenderOnce for MarkdownText {
                                 .text_size(px(13.))
                                 .line_height(px(20.)),
                         ),
-                    BlockKind::Rule => div().h(px(1.)).w_full().bg(rgb(LINE)),
+                    BlockKind::Rule => div().h(px(1.)).w_full().bg(rgb(p.border)),
                     BlockKind::Table(alignment, rows) => div().w_full().min_w_0().child(
                         div()
                             .id(("markdown-table", i))
@@ -186,7 +186,7 @@ impl RenderOnce for MarkdownText {
                             .overflow_x_scroll()
                             .rounded(px(8.))
                             .border_1()
-                            .border_color(rgb(LINE))
+                            .border_color(rgb(p.border))
                             .child(
                                 div()
                                     .w_full()
@@ -196,10 +196,11 @@ impl RenderOnce for MarkdownText {
                                             .flex()
                                             .w_full()
                                             .when(index > 0, |row| {
-                                                row.border_t_1().border_color(rgb(LINE))
+                                                row.border_t_1().border_color(rgb(p.border))
                                             })
                                             .when(index == 0, |row| {
-                                                row.bg(rgb(LIGHT)).font_weight(FontWeight::SEMIBOLD)
+                                                row.bg(rgb(p.subtle))
+                                                    .font_weight(FontWeight::SEMIBOLD)
                                             })
                                             .children(cells.iter().enumerate().map(
                                                 |(column, line)| {
@@ -210,7 +211,7 @@ impl RenderOnce for MarkdownText {
                                                         .py(px(5.))
                                                         .when(column > 0, |cell| {
                                                             cell.border_l_1()
-                                                                .border_color(rgb(LINE))
+                                                                .border_color(rgb(p.border))
                                                         })
                                                         .child(
                                                             renderer
@@ -242,9 +243,9 @@ impl RenderOnce for MarkdownText {
                     .when(block.quote > 0, |outer| {
                         outer
                             .border_l(px((block.quote.min(3) + 1) as f32))
-                            .border_color(rgb(0xbfc8e9))
+                            .border_color(rgb(p.border_strong))
                             .pl(px(11. + block.indent as f32 * 12.))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(p.muted))
                     })
                     .child(inner)
             }));
@@ -391,6 +392,7 @@ fn link_at(document: &Document, index: usize) -> Option<&str> {
 }
 
 struct Lines<'a> {
+    palette: &'static Palette,
     text: &'a str,
     selected: &'a Range<usize>,
     find: &'a FindMarks,
@@ -400,6 +402,7 @@ struct Lines<'a> {
 
 impl Lines<'_> {
     fn line(&self, line: &Line) -> Div {
+        let p = self.palette;
         let bytes = line.bytes.clone();
         let mut edges = vec![bytes.start, bytes.end];
         let matches = self.find.ranges.as_slice();
@@ -442,18 +445,18 @@ impl Lines<'_> {
             let code = style.is_some_and(|s| s.code);
             let link = style.is_some_and(|s| s.link.is_some());
             let background = if self.selected.contains(&start) {
-                Some(0xcde2ee)
+                Some(p.selection)
             } else if self
                 .find
                 .active
                 .as_ref()
                 .is_some_and(|r| r.contains(&start))
             {
-                Some(0xffc16b)
+                Some(p.search_active)
             } else if found.peek().is_some_and(|r| r.contains(&start)) {
-                Some(0xffecac)
+                Some(p.search_match)
             } else {
-                code.then_some(0xe9ebf3)
+                code.then_some(p.subtle)
             };
             if code {
                 fonts.push((range.clone(), "Menlo".into()));
@@ -463,9 +466,9 @@ impl Lines<'_> {
                     range,
                     HighlightStyle {
                         color: if link {
-                            Some(rgb(ACCENT).into())
+                            Some(rgb(p.accent).into())
                         } else {
-                            code.then_some(rgb(INK).into())
+                            code.then_some(rgb(p.text).into())
                         },
                         font_weight: style
                             .is_some_and(|s| s.strong > 0)

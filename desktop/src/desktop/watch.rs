@@ -3,7 +3,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::api::watch::{FollowUp, Watch, WatchReadError, WatchSnapshot};
+use crate::{
+    api::watch::{FollowUp, Watch, WatchReadError, WatchSnapshot},
+    palette::Palette,
+};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use jiff::Timestamp;
@@ -12,15 +15,11 @@ use uuid::Uuid;
 use super::{
     Desktop,
     agent_drawings::SourcedDrawing,
-    layout::{ACCENT, INK, LINE as DIVIDER, MUTED, WHITE, button, row},
+    layout::{button, loading_label, row},
 };
 
 #[path = "watch_inbox.rs"]
 mod inbox;
-
-const SUBTLE: u32 = 0xf5f6fa;
-const WARNING: u32 = 0x8f402a;
-const WARNING_BG: u32 = 0xfbf2ee;
 const BELL: &[u8] = include_bytes!("../../assets/watch-bell.svg");
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -251,14 +250,15 @@ impl WatchPanel {
 
 impl Desktop {
     pub(super) fn watch_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let p = Palette::get(cx);
         let open = self.sessions[self.current].watch.open;
         let unread = self.sessions[self.current].watch.unread_count();
-        button("toggle-watch", open)
+        button(p, "toggle-watch", open)
             .role(Role::Button)
             .aria_label("跟进")
             .aria_expanded(open)
-            .when(open, |b| b.bg(rgb(0xeff1fc)).text_color(rgb(ACCENT)))
-            .child(bell(if open { ACCENT } else { MUTED }))
+            .when(open, |b| b.bg(rgb(p.accent_fill)).text_color(rgb(p.accent)))
+            .child(bell(if open { p.accent } else { p.muted }))
             .child(if unread > 0 {
                 format!("跟进 · {unread}")
             } else {
@@ -273,6 +273,16 @@ impl Desktop {
                 }
                 cx.notify();
             }))
+    }
+
+    pub(super) fn close_watch_if_open(&mut self, cx: &mut Context<Self>) -> bool {
+        let panel = &mut self.sessions[self.current].watch;
+        if !panel.open || self.workspace.is_chart_focused() {
+            return false;
+        }
+        panel.open = false;
+        cx.notify();
+        true
     }
 
     pub(super) fn poll_watch(&mut self, cx: &mut Context<Self>) {
@@ -361,6 +371,7 @@ impl Desktop {
     }
 
     pub(super) fn watch_panel(&self, cx: &Context<Self>) -> Option<Deferred> {
+        let p = Palette::get(cx);
         let index = self.current;
         let session = &self.sessions[index];
         let panel = &session.watch;
@@ -374,7 +385,7 @@ impl Desktop {
             .py(px(8.))
             .gap(px(4.))
             .border_b_1()
-            .border_color(rgb(DIVIDER))
+            .border_color(rgb(p.border))
             .child(
                 div()
                     .flex_1()
@@ -383,13 +394,17 @@ impl Desktop {
                     .child("跟进"),
             );
         if panel.unread_count() > 0 {
-            head = head.child(button("read-follow-ups", false).child("全部已读").on_click(
-                cx.listener(move |app, _, _, cx| app.mark_follow_up_read(index, None, cx)),
-            ));
+            head = head.child(
+                button(p, "read-follow-ups", false)
+                    .child("全部已读")
+                    .on_click(
+                        cx.listener(move |app, _, _, cx| app.mark_follow_up_read(index, None, cx)),
+                    ),
+            );
         }
         if session.remote.is_some() {
             head = head.child(
-                button("refresh-watch", false)
+                button(p, "refresh-watch", false)
                     .role(Role::Button)
                     .aria_label("刷新跟进")
                     .child(if loading { "刷新中…" } else { "刷新" })
@@ -397,13 +412,14 @@ impl Desktop {
             );
         }
         head = head.child(
-            button("close-watch", false)
+            button(p, "close-watch", false)
                 .role(Role::Button)
                 .aria_label("关闭跟进")
+                .aria_keyshortcuts("Escape")
+                .tooltip(ely_core::primitives::Tooltip::text("关闭跟进 · Esc"))
                 .child("关闭")
                 .on_click(cx.listener(|app, _, _, cx| {
-                    app.sessions[app.current].watch.open = false;
-                    cx.notify();
+                    app.close_watch_if_open(cx);
                 })),
         );
         let mut body = div()
@@ -418,21 +434,28 @@ impl Desktop {
             .flex_col()
             .occlude()
             .border_1()
-            .border_color(rgb(DIVIDER))
+            .border_color(rgb(p.border))
             .rounded(px(12.))
             .overflow_hidden()
             .shadow(vec![
-                BoxShadow::new(px(0.), px(6.), rgba(0x2330531a).into()).blur_radius(px(20.)),
+                BoxShadow::new(px(0.), px(6.), rgba(p.shadow).into()).blur_radius(px(20.)),
             ])
-            .bg(rgb(WHITE))
-            .text_color(rgb(INK))
+            .bg(rgb(p.overlay))
+            .text_color(rgb(p.text))
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .child(head)
             .when_some(
                 panel.read_notice(session.remote.is_some()),
                 |panel, (text, warning)| {
                     panel.child(
-                        metadata(text)
+                        div()
+                            .id("watch-notice")
+                            .role(if warning { Role::Alert } else { Role::Status })
+                            .text_size(px(12.))
+                            .when(loading && !warning, |notice| {
+                                notice.child(loading_label("watch-loading", text.clone(), p))
+                            })
+                            .when(!loading || warning, |notice| notice.child(text))
                             .flex_shrink_0()
                             .mx(px(16.))
                             .mt(px(10.))
@@ -440,8 +463,8 @@ impl Desktop {
                             .px(px(10.))
                             .py(px(8.))
                             .rounded(px(6.))
-                            .bg(rgb(if warning { WARNING_BG } else { SUBTLE }))
-                            .when(warning, |notice| notice.text_color(rgb(WARNING))),
+                            .bg(rgb(if warning { p.warning_fill } else { p.subtle }))
+                            .when(warning, |notice| notice.text_color(rgb(p.warning))),
                     )
                 },
             );
@@ -452,7 +475,7 @@ impl Desktop {
                         .px(px(16.))
                         .py(px(22.))
                         .text_size(px(14.))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(p.muted))
                         .child("暂无跟进记录"),
                 );
             } else {
@@ -468,7 +491,17 @@ impl Desktop {
                 );
             }
         }
-        Some(deferred(body))
+        let panel = if cx.reduce_motion() {
+            body.into_any_element()
+        } else {
+            body.with_animation(
+                ("watch-appear", index),
+                Animation::new(Duration::from_millis(130)).with_easing(ease_out_quint()),
+                |body, progress| body.top(px(57. + 3. * progress)),
+            )
+            .into_any_element()
+        };
+        Some(deferred(panel))
     }
 }
 
@@ -565,11 +598,11 @@ fn bell(color: u32) -> Svg {
     svg().data(BELL).size(px(16.)).text_color(rgb(color))
 }
 
-fn metadata(text: impl Into<SharedString>) -> Div {
+fn metadata(p: &'static Palette, text: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(12.))
         .line_height(px(17.))
-        .text_color(rgb(MUTED))
+        .text_color(rgb(p.muted))
         .child(text.into())
 }
 
@@ -584,6 +617,7 @@ fn render_record(
     desktop: &Entity<Desktop>,
     cx: &App,
 ) -> Div {
+    let p = Palette::get(cx);
     let Some((_, snapshot)) = &panel.last else {
         return div();
     };
@@ -592,10 +626,10 @@ fn render_record(
         let id = RecordId::Reminder(item.message_ref);
         (
             id,
-            render_follow_up(item, snapshot, &panel.scroll).children(
+            render_follow_up(p, item, snapshot, &panel.scroll).children(
                 desktop
                     .read(cx)
-                    .watch_drawing_links(session, item.message_ref, desktop),
+                    .watch_drawing_links(session, item.message_ref, desktop, p),
             ),
             panel
                 .expanded
@@ -609,7 +643,7 @@ fn render_record(
         let id = RecordId::Watch(watch.watch_ref);
         (
             id,
-            render_watch(watch),
+            render_watch(p, watch),
             panel
                 .expanded
                 .contains(&id)
@@ -624,7 +658,7 @@ fn render_record(
         .filter(|id| panel.inbox.is_unread(*id));
     let read_target = desktop.clone();
     let desktop = desktop.clone();
-    let toggle = button(("watch-details", row_index), false)
+    let toggle = button(p, ("watch-details", row_index), false)
         .role(Role::Button)
         .aria_expanded(expanded)
         .h(px(24.))
@@ -641,7 +675,7 @@ fn render_record(
                 cx.notify();
             });
         });
-    let rail = || div().absolute().left(px(19.)).w(px(1.)).bg(rgb(DIVIDER));
+    let rail = || div().absolute().left(px(19.)).w(px(1.)).bg(rgb(p.border));
     let first = row_index == 0 || row_index == follow_ups;
     let last = row_index + 1 == follow_ups || row_index + 1 == follow_ups + snapshot.watches.len();
     let entry = div()
@@ -661,15 +695,15 @@ fn render_record(
                 .top(px(17.))
                 .size(px(7.))
                 .rounded_full()
-                .bg(rgb(if unread.is_some() { ACCENT } else { 0x9ba3b5 })),
+                .bg(rgb(if unread.is_some() { p.accent } else { p.muted })),
         )
         .child(content)
         .child(row().mt(px(3.)).child(toggle).when_some(unread, |row, id| {
             row.child(
-                button(format!("watch-read-{id}"), false)
+                button(p, format!("watch-read-{id}"), false)
                     .h(px(24.))
                     .text_size(px(12.))
-                    .text_color(rgb(ACCENT))
+                    .text_color(rgb(p.accent))
                     .child("标为已读")
                     .on_click(move |_, _, cx| {
                         read_target
@@ -684,27 +718,27 @@ fn render_record(
                     .px(px(8.))
                     .py(px(6.))
                     .rounded(px(6.))
-                    .bg(rgb(SUBTLE))
-                    .children(ids.into_iter().map(metadata)),
+                    .bg(rgb(p.subtle))
+                    .children(ids.into_iter().map(|text| metadata(p, text))),
             )
         });
     div()
         .w_full()
         .when(row_index == follow_ups, |record| {
             record.child(
-                metadata("观察与复议")
+                metadata(p, "观察与复议")
                     .px(px(16.))
                     .pt(px(10.))
                     .font_weight(FontWeight::MEDIUM)
                     .when(follow_ups > 0, |heading| {
-                        heading.border_t_1().border_color(rgb(DIVIDER))
+                        heading.border_t_1().border_color(rgb(p.border))
                     }),
             )
         })
         .child(entry)
 }
 
-fn record_heading(source: String, status: &str, warning: bool) -> Div {
+fn record_heading(p: &'static Palette, source: String, status: &str, warning: bool) -> Div {
     row()
         .justify_between()
         .flex_wrap()
@@ -718,12 +752,12 @@ fn record_heading(source: String, status: &str, warning: bool) -> Div {
                 .child(source),
         )
         .child(
-            metadata(status.to_owned())
+            metadata(p, status.to_owned())
                 .px(px(6.))
                 .py(px(1.))
                 .rounded(px(4.))
-                .bg(rgb(if warning { WARNING_BG } else { SUBTLE }))
-                .text_color(rgb(if warning { WARNING } else { MUTED })),
+                .bg(rgb(if warning { p.warning_fill } else { p.subtle }))
+                .text_color(rgb(if warning { p.warning } else { p.muted })),
         )
 }
 
@@ -744,7 +778,12 @@ fn watch_source(watch: &Watch) -> String {
     .into()
 }
 
-fn render_follow_up(item: &FollowUp, snapshot: &WatchSnapshot, scroll: &ListState) -> Div {
+fn render_follow_up(
+    p: &'static Palette,
+    item: &FollowUp,
+    snapshot: &WatchSnapshot,
+    scroll: &ListState,
+) -> Div {
     let event = &item.event;
     let watch = event
         .watch_ref
@@ -772,16 +811,19 @@ fn render_follow_up(item: &FollowUp, snapshot: &WatchSnapshot, scroll: &ListStat
         .flex()
         .flex_col()
         .gap(px(3.))
-        .child(record_heading(source, delivery, warning))
+        .child(record_heading(p, source, delivery, warning))
         .child(
             row()
                 .justify_between()
                 .flex_wrap()
                 .gap_x(px(8.))
-                .child(metadata(planned.as_deref().unwrap_or(&actual).to_owned()))
-                .child(metadata(semantic.to_owned())),
+                .child(metadata(
+                    p,
+                    planned.as_deref().unwrap_or(&actual).to_owned(),
+                ))
+                .child(metadata(p, semantic.to_owned())),
         )
-        .when(planned.is_some(), |entry| entry.child(metadata(actual)))
+        .when(planned.is_some(), |entry| entry.child(metadata(p, actual)))
         .child(
             div()
                 .mt(px(3.))
@@ -852,7 +894,7 @@ fn follow_up_details(item: &FollowUp) -> Vec<String> {
     ids
 }
 
-fn render_watch(watch: &Watch) -> Div {
+fn render_watch(p: &'static Palette, watch: &Watch) -> Div {
     let source = watch_source(watch);
     let status = match watch.status.as_str() {
         "active" => "监测中",
@@ -872,21 +914,22 @@ fn render_watch(watch: &Watch) -> Div {
         .flex_col()
         .gap(px(3.))
         .child(record_heading(
+            p,
             source,
             status,
             watch.status == "interrupted",
         ))
         .when_some(watch.due_at_ms, |entry, at| {
-            entry.child(metadata(format!("下次计划 {}", format_ms(at))))
+            entry.child(metadata(p, format!("下次计划 {}", format_ms(at))))
         })
         .when_some(capability, |entry, capability| {
-            entry.child(metadata(capability).text_color(rgb(WARNING)))
+            entry.child(metadata(p, capability).text_color(rgb(p.warning)))
         })
         .when_some(watch.purpose.clone(), |entry, purpose| {
             entry.child(record_text(purpose))
         })
         .when_some(watch.detail.clone(), |entry, detail| {
-            entry.child(metadata(detail))
+            entry.child(metadata(p, detail))
         })
 }
 

@@ -8,9 +8,6 @@ use ely_core::{
 };
 use gpui::prelude::FluentBuilder;
 
-const NAV_BG: u32 = 0xf5f6fa;
-const FOLLOW_UP: u32 = 0x8b5a1d;
-
 fn icon(name: IconName, color: u32) -> Icon {
     Icon::new(name).size(IconSize::Sm).color(rgb(color))
 }
@@ -37,6 +34,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let p = Palette::get(cx);
         div()
             .w(SIDEBAR)
             .flex_shrink_0()
@@ -49,9 +47,9 @@ impl Desktop {
                     .flex()
                     .flex_col()
                     .rounded(px(16.))
-                    .bg(rgb(NAV_BG))
+                    .bg(rgb(p.sidebar))
                     .border_1()
-                    .border_color(rgb(0xedeff4))
+                    .border_color(rgb(p.border))
                     .child(
                         ely_core::shell::drag_region("sidebar-drag", window, cx)
                             .flex()
@@ -60,7 +58,7 @@ impl Desktop {
                             .flex_shrink_0()
                             .pl(px(91.))
                             .gap(px(6.))
-                            .child(raven(22.))
+                            .child(raven(p, 22.))
                             .child(
                                 div()
                                     .text_size(px(15.))
@@ -76,8 +74,9 @@ impl Desktop {
         &self,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let p = Palette::get(cx);
         let name = self.navigation_title(self.current).to_owned();
-        button("compact-sessions", self.navigation.searching)
+        button(p, "compact-sessions", self.navigation.searching)
             .flex_shrink(1.)
             .min_w_0()
             .max_w(px(208.))
@@ -97,18 +96,19 @@ impl Desktop {
                     app.open_session_search(window, cx);
                 }
             }))
-            .child(icon(IconName::Search, MUTED))
+            .child(icon(IconName::Search, p.muted))
             .child(
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_color(rgb(INK))
+                    .text_color(rgb(p.text))
                     .max_w(px(158.))
                     .child(name),
             )
     }
 
     fn navigation_contents(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let p = Palette::get(cx);
         let visible = self.visible_navigation_sessions(cx);
         let archived = self.navigation.archived;
         let mut list = div()
@@ -139,7 +139,7 @@ impl Desktop {
                     .px(px(9.))
                     .py(px(13.))
                     .text_size(px(12.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(p.muted))
                     .child(label),
             );
         }
@@ -159,12 +159,12 @@ impl Desktop {
             .gap(px(3.))
             .justify_between()
             .border_t_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(p.border))
             .mx(px(8.))
             .pt(px(5.))
             .pb(px(6.))
             .child(
-                button("session-archive-list", archived)
+                button(p, "session-archive-list", archived)
                     .justify_start()
                     .h(px(27.))
                     .role(Role::Button)
@@ -179,7 +179,7 @@ impl Desktop {
                         } else {
                             IconName::Archive
                         },
-                        MUTED,
+                        p.muted,
                     ))
                     .child(archive_label)
                     .when(!archived && archive_count > 0, |button| {
@@ -194,7 +194,7 @@ impl Desktop {
             };
             footer =
                 footer.child(
-                    button("refresh-navigation", false)
+                    button(p, "refresh-navigation", false)
                         .h(px(27.))
                         .px(px(5.))
                         .role(Role::Button)
@@ -206,7 +206,7 @@ impl Desktop {
                         .on_click(cx.listener(|app, _, window, cx| {
                             app.refresh_navigation_sessions(window, cx)
                         }))
-                        .child(icon(IconName::RefreshCw, MUTED)),
+                        .child(icon(IconName::RefreshCw, p.muted)),
                 );
         }
         div()
@@ -224,7 +224,7 @@ impl Desktop {
                             .px(px(12.))
                             .pb(px(5.))
                             .text_size(px(11.))
-                            .text_color(rgb(NEGATIVE))
+                            .text_color(rgb(p.negative))
                             .child(error.to_owned()),
                     )
                 },
@@ -242,7 +242,7 @@ impl Desktop {
                             .px(px(12.))
                             .pb(px(6.))
                             .text_size(px(10.))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(p.muted))
                             .child(note),
                     )
                 },
@@ -251,6 +251,7 @@ impl Desktop {
     }
 
     fn search_field(&self, cx: &Context<Self>) -> Div {
+        let p = Palette::get(cx);
         let field = div().h(px(40.)).flex_shrink_0().px(px(8.)).pb(px(8.));
         if self.navigation.searching {
             field
@@ -266,17 +267,17 @@ impl Desktop {
                     Input::new(&self.navigation.query)
                         .size(ControlSize::Sm)
                         .clearable()
-                        .prefix(icon(IconName::Search, MUTED)),
+                        .prefix(icon(IconName::Search, p.muted)),
                 )
         } else {
             field.child(
-                button("search-sessions", false)
+                button(p, "search-sessions", false)
                     .w_full()
                     .h(px(29.))
                     .justify_start()
-                    .bg(rgb(WHITE))
+                    .bg(rgb(p.surface))
                     .border_1()
-                    .border_color(rgb(LINE))
+                    .border_color(rgb(p.border))
                     .px(px(7.))
                     .tab_index(0)
                     .focus_ring(cx)
@@ -284,9 +285,14 @@ impl Desktop {
                     .aria_label("搜索会话")
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .on_click(cx.listener(|app, _, window, cx| app.open_session_search(window, cx)))
-                    .child(icon(IconName::Search, MUTED))
+                    .child(icon(IconName::Search, p.muted))
                     .child(div().flex_1().child("搜索会话"))
-                    .child(div().text_size(px(10.)).text_color(rgb(MUTED)).child("⌘K")),
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(p.muted))
+                            .child("⌘K"),
+                    ),
             )
         }
     }
@@ -297,6 +303,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let p = Palette::get(cx);
         let session = &self.sessions[index];
         let archived = self.is_session_archived(index);
         let pinned = self
@@ -312,15 +319,15 @@ impl Desktop {
         let mut status_line = row().gap(px(6.)).overflow_hidden();
         let mut detail = Vec::new();
         if running {
-            status_line = status_line.child(status("运行中", POSITIVE));
+            status_line = status_line.child(status("运行中", p.positive));
             detail.push("运行中".to_owned());
         }
         if awaiting {
-            status_line = status_line.child(status("待确认", FOLLOW_UP));
+            status_line = status_line.child(status("待确认", p.warning));
             detail.push("待确认".to_owned());
         }
         if unread > 0 {
-            status_line = status_line.child(status(format!("{} 未读", unread.min(99)), ACCENT));
+            status_line = status_line.child(status(format!("{} 未读", unread.min(99)), p.accent));
             detail.push(format!("{unread} 条 Watch 未读"));
         }
         let label = if detail.is_empty() {
@@ -329,7 +336,7 @@ impl Desktop {
             format!("{name} · {}", detail.join(" · "))
         };
         let menu = self.session_menu(index, pinned, archived, cx);
-        let trigger = button(("session-more", index), false)
+        let trigger = button(p, ("session-more", index), false)
             .size(px(25.))
             .px_0()
             .role(Role::Button)
@@ -344,7 +351,7 @@ impl Desktop {
             })
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_mouse_down(MouseButton::Right, |_, window, _| window.prevent_default())
-            .child(icon(IconName::Ellipsis, MUTED));
+            .child(icon(IconName::Ellipsis, p.muted));
         let dots = menu_under(
             ("session-actions", index).into(),
             &menu,
@@ -368,9 +375,13 @@ impl Desktop {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(transparent_black())
-                    .when(current, |r| r.bg(rgb(WHITE)).border_color(rgb(LINE)))
-                    .when(cursor, |r| r.bg(rgb(0xe9edff)).border_color(rgb(0xcad2fa)))
-                    .when(!current && !cursor, |r| r.hover(|s| s.bg(rgb(0xeceef4))))
+                    .when(current, |r| {
+                        r.bg(rgb(p.surface)).border_color(rgb(p.border))
+                    })
+                    .when(cursor, |r| {
+                        r.bg(rgb(p.accent_fill)).border_color(rgb(p.focus))
+                    })
+                    .when(!current && !cursor, |r| r.hover(|s| s.bg(rgb(p.hover))))
                     .child(
                         row()
                             .id(("session-open", index))
@@ -402,7 +413,7 @@ impl Desktop {
                                 } else {
                                     IconName::MessageSquare
                                 },
-                                if current || pinned { ACCENT } else { MUTED },
+                                if current || pinned { p.accent } else { p.muted },
                             ))
                             .child(
                                 div()
@@ -481,6 +492,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let p = Palette::get(cx);
         if self.navigation.renaming.is_some() {
             let dialog = div()
                 .id("rename-session-overlay")
@@ -491,7 +503,7 @@ impl Desktop {
                 .items_center()
                 .justify_center()
                 .occlude()
-                .bg(black().opacity(0.22))
+                .bg(rgba(p.shadow))
                 .child(
                     div()
                         .id("rename-session-dialog")
@@ -510,9 +522,9 @@ impl Desktop {
                         .flex_col()
                         .gap(px(12.))
                         .rounded(px(14.))
-                        .bg(rgb(WHITE))
+                        .bg(rgb(p.surface))
                         .border_1()
-                        .border_color(rgb(LINE))
+                        .border_color(rgb(p.border))
                         .shadow_lg()
                         .child(
                             div()
@@ -525,7 +537,7 @@ impl Desktop {
                             d.child(
                                 div()
                                     .text_size(px(12.))
-                                    .text_color(rgb(NEGATIVE))
+                                    .text_color(rgb(p.negative))
                                     .child(text),
                             )
                         })
@@ -534,7 +546,7 @@ impl Desktop {
                                 .justify_end()
                                 .gap(px(6.))
                                 .child(
-                                    button("cancel-session-name", false)
+                                    button(p, "cancel-session-name", false)
                                         .tab_index(0)
                                         .focus_ring(cx)
                                         .child("取消")
@@ -543,7 +555,7 @@ impl Desktop {
                                         })),
                                 )
                                 .child(
-                                    button("save-session-name", true)
+                                    button(p, "save-session-name", true)
                                         .tab_index(0)
                                         .focus_ring(cx)
                                         .child("保存")
@@ -570,8 +582,8 @@ impl Desktop {
                 .occlude()
                 .rounded(px(12.))
                 .border_1()
-                .border_color(rgb(LINE))
-                .bg(rgb(NAV_BG))
+                .border_color(rgb(p.border))
+                .bg(rgb(p.sidebar))
                 .shadow_lg()
                 .child(self.navigation_contents(window, cx));
             let backdrop = div()

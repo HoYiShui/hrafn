@@ -346,6 +346,7 @@ impl Desktop {
         index: usize,
         event: Uuid,
         desktop: &Entity<Self>,
+        p: &'static Palette,
     ) -> impl Iterator<Item = Stateful<Div>> {
         Self::drawing_links(
             index,
@@ -353,6 +354,7 @@ impl Desktop {
             DrawingSource::Dialogue,
             self.sessions[index].conversation.chart_drawings(),
             desktop,
+            p,
         )
     }
 
@@ -361,6 +363,7 @@ impl Desktop {
         index: usize,
         message: Uuid,
         desktop: &Entity<Self>,
+        p: &'static Palette,
     ) -> impl Iterator<Item = Stateful<Div>> {
         Self::drawing_links(
             index,
@@ -368,6 +371,7 @@ impl Desktop {
             DrawingSource::Watch,
             self.sessions[index].watch.chart_drawings(),
             desktop,
+            p,
         )
     }
 
@@ -377,6 +381,7 @@ impl Desktop {
         source: DrawingSource,
         drawings: impl Iterator<Item = &'a SourcedDrawing>,
         desktop: &Entity<Self>,
+        p: &'static Palette,
     ) -> impl Iterator<Item = Stateful<Div>> {
         let mut drawings: Vec<_> = drawings.filter(|draw| draw.event == event).collect();
         drawings
@@ -400,12 +405,12 @@ impl Desktop {
                     key.id,
                 ),
             };
-            button(id, false)
+            button(p, id, false)
                 .w_full()
                 .min_w_0()
                 .h(px(30.))
                 .justify_start()
-                .text_color(rgb(ACCENT))
+                .text_color(rgb(p.accent))
                 .tooltip(Tooltip::text("在图表中定位并查看完整理由"))
                 .child(div().flex_shrink_0().whitespace_nowrap().child(format!(
                     "{} · {} {}",
@@ -424,6 +429,7 @@ impl Desktop {
     }
 
     pub(super) fn agent_layer_panel(&self, cx: &Context<Self>) -> Option<Div> {
+        let p = Palette::get(cx);
         let index = self.current;
         let s = &self.sessions[index];
         let chart = s.agent_chart()?.read(cx);
@@ -442,15 +448,15 @@ impl Desktop {
                 .absolute()
                 .inset_0()
                 .child(
-                    button("agent-layer-toggle", visible)
+                    button(p, "agent-layer-toggle", visible)
                         .absolute()
                         .top(px(44.))
                         .right(px(6.))
                         .h(px(24.))
                         .px(px(7.))
                         .border_1()
-                        .border_color(rgb(LINE))
-                        .bg(rgb(if visible { 0xf5edff } else { WHITE }))
+                        .border_color(rgb(p.border))
+                        .bg(rgb(if visible { p.accent_fill } else { p.surface }))
                         .tooltip(Tooltip::text(if visible {
                             "隐藏 Agent 图层"
                         } else {
@@ -493,13 +499,13 @@ impl Desktop {
                                     .p(px(9.))
                                     .rounded(px(8.))
                                     .border_1()
-                                    .border_color(rgb(LINE))
-                                    .bg(rgb(WHITE))
+                                    .border_color(rgb(p.border))
+                                    .bg(rgb(p.surface))
                                     .shadow_sm()
                                     .flex()
                                     .flex_col()
                                     .gap(px(5.))
-                                    .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(
+                                    .child(div().text_size(px(12.)).text_color(rgb(p.muted)).child(
                                         format!(
                                             "{} · {} {} · 消息 #{}",
                                             key.source.label(),
@@ -529,7 +535,7 @@ impl Desktop {
                                             .gap(px(4.))
                                             .flex_wrap()
                                             .child(
-                                                button("agent-source", false)
+                                                button(p, "agent-source", false)
                                                     .h(px(26.))
                                                     .child("查看原消息")
                                                     .on_click(cx.listener(
@@ -542,7 +548,7 @@ impl Desktop {
                                             )
                                             .when(can_adopt, |r| {
                                                 r.child(
-                                                    button("agent-adopt", true)
+                                                    button(p, "agent-adopt", true)
                                                         .h(px(26.))
                                                         .child("采纳到草稿")
                                                         .on_click(cx.listener(

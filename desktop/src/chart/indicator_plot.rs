@@ -1,11 +1,6 @@
 use super::*;
 use crate::chart::indicators::Readings;
 
-const MID: u32 = 0xc27924;
-const BAND: u32 = 0x487bc6;
-const RSI: u32 = 0x7954ac;
-const MACD: u32 = 0x276fbe;
-
 #[derive(Clone, Copy)]
 struct Sample {
     x: f32,
@@ -51,16 +46,16 @@ impl IndicatorPlot {
         Self { samples, current }
     }
 
-    pub(super) fn overlays(&self, c: &Chart, a: Axes, content: Div) -> Div {
-        let mut lines: Vec<Line> = vec![(|v| v.sma, MID)];
+    pub(super) fn overlays(&self, p: &Palette, c: &Chart, a: Axes, content: Div) -> Div {
+        let mut lines: Vec<Line> = vec![(|v| v.sma, p.chart.bollinger_mid)];
         if c.indicators.boll {
-            lines.push((|v| v.bands.map(|b| b[0]), BAND));
-            lines.push((|v| v.bands.map(|b| b[1]), BAND));
+            lines.push((|v| v.bands.map(|b| b[0]), p.chart.bollinger_band));
+            lines.push((|v| v.bands.map(|b| b[1]), p.chart.bollinger_band));
         }
         content.child(plot_series(self.samples.clone(), a.price, lines, None))
     }
 
-    pub(super) fn legend(&self, c: &Chart, width: f32) -> Div {
+    pub(super) fn legend(&self, p: &Palette, c: &Chart, width: f32) -> Div {
         let quote = |v: Option<f64>| v.map_or_else(|| "—".into(), |p| c.instrument.format_price(p));
         let mean = quote(self.current.sma);
         let length = c.indicators.length();
@@ -70,22 +65,29 @@ impl IndicatorPlot {
             (_, true) => format!("BOLL {length}  {sigma}σ   {mean}"),
             _ => format!("SMA {length}   {mean}"),
         };
-        let mut line = label(6., c.overlay_top() + 9., text)
-            .text_color(rgb(MID))
+        let mut line = label(p, 6., c.overlay_top() + 9., text)
+            .text_color(rgb(p.chart.bollinger_mid))
             .flex()
             .gap(px(8.));
         if c.indicators.boll {
             let [lower, upper] = [0, 1].map(|i| quote(self.current.bands.map(|pair| pair[i])));
             line = line.child(
                 div()
-                    .text_color(rgb(BAND))
+                    .text_color(rgb(p.chart.bollinger_band))
                     .child(format!("↑ {upper}  ↓ {lower}")),
             );
         }
         line.text_size(px(if width < 380. { 11. } else { 12. }))
     }
 
-    pub(super) fn panes(&self, c: &Chart, a: Axes, mut root: Div, cursor: Option<f32>) -> Div {
+    pub(super) fn panes(
+        &self,
+        p: &Palette,
+        c: &Chart,
+        a: Axes,
+        mut root: Div,
+        cursor: Option<f32>,
+    ) -> Div {
         let count = c.indicators.pane_count();
         if count == 0 {
             return root;
@@ -105,18 +107,18 @@ impl IndicatorPlot {
             }
             let mut pane = rect(0., top, right + PRICE_GUTTER, height)
                 .overflow_hidden()
-                .bg(rgb(PAPER));
+                .bg(rgb(p.chart.background));
             let mut body = rect(0., 0., right, height).overflow_hidden();
             let range = ((height - 5.).max(24.), 22.);
             if rsi {
                 let y = Linear::new((0., 100.), range);
                 let high = y.at(70.);
                 let low = y.at(30.);
-                body = body.child(rect(0., high, right, low - high).bg(rgb(0xf7f5fc)));
+                body = body.child(rect(0., high, right, low - high).bg(rgb(p.chart.rsi_fill)));
                 for (v, pos) in [("70", high), ("30", low)] {
-                    body = body.child(rect(0., pos, right, 1.).bg(rgb(0xe1daf1)));
+                    body = body.child(rect(0., pos, right, 1.).bg(rgb(p.chart.rsi_grid)));
                     if height >= 70. {
-                        pane = pane.child(price_label(right, pos, v.into()).text_size(px(11.)));
+                        pane = pane.child(price_label(p, right, pos, v.into()).text_size(px(11.)));
                     }
                 }
                 let value = self
@@ -126,16 +128,17 @@ impl IndicatorPlot {
                 body = body.child(plot_series(
                     self.samples.clone(),
                     y,
-                    vec![(|v| v.rsi, RSI)],
+                    vec![(|v| v.rsi, p.chart.rsi)],
                     None,
                 ));
                 pane = pane.child(
                     label(
+                        p,
                         6.,
                         12.,
                         format!("RSI  {}     {value}", c.indicators.rsi_length()),
                     )
-                    .text_color(rgb(RSI)),
+                    .text_color(rgb(p.chart.rsi)),
                 );
             } else {
                 let values = self
@@ -148,14 +151,15 @@ impl IndicatorPlot {
                 let pad = if lo == hi { 1. } else { (hi - lo) * 0.08 };
                 let y = Linear::new((lo - pad, hi + pad), range);
                 body = body
-                    .child(rect(0., y.at(0.), right, 1.).bg(rgb(AXIS)))
+                    .child(rect(0., y.at(0.), right, 1.).bg(rgb(p.chart.axis)))
                     .child(plot_series(
                         self.samples.clone(),
                         y,
-                        vec![(|v| v.macd, MACD), (|v| v.signal, MID)],
+                        vec![(|v| v.macd, p.chart.macd), (|v| v.signal, p.chart.signal)],
                         Some(a.spacing()),
                     ));
                 let mut legend = label(
+                    p,
                     6.,
                     12.,
                     if right < 350. {
@@ -170,30 +174,31 @@ impl IndicatorPlot {
                 .text_size(px(if right < 350. { 11. } else { 12. }));
                 let hist = self.current.histogram;
                 for (number, color) in [
-                    (self.current.macd, MACD),
-                    (self.current.signal, MID),
-                    (hist, direction_ink(hist.unwrap_or(0.) >= 0.)),
+                    (self.current.macd, p.chart.macd),
+                    (self.current.signal, p.chart.signal),
+                    (hist, direction_ink(p, hist.unwrap_or(0.) >= 0.)),
                 ] {
                     let text = number.map_or_else(|| "—".to_owned(), |n| format!("{n:.digits$}"));
                     legend = legend.child(div().text_color(rgb(color)).child(text));
                 }
                 pane = pane.child(legend).child(price_label(
+                    p,
                     right,
                     y.at(0.).clamp(10., (height - 10.).max(10.)),
                     "0".into(),
                 ));
             }
             if let Some(x) = cursor {
-                body = body.child(rect(x, 21., 1., height - 21.).bg(rgba(0x656e8066)));
+                body = body.child(rect(x, 21., 1., height - 21.).bg(rgba(p.muted << 8 | 0x66)));
             }
             root = root.child(
                 pane.child(body)
-                    .child(rect(0., 0., right, 1.).bg(rgb(AXIS)))
-                    .child(rect(right, 0., 1., height).bg(rgb(AXIS))),
+                    .child(rect(0., 0., right, 1.).bg(rgb(p.chart.axis)))
+                    .child(rect(right, 0., 1., height).bg(rgb(p.chart.axis))),
             );
             top += height;
         }
-        root.child(rect(0., c.time_axis_y(), right, 1.).bg(rgb(AXIS)))
+        root.child(rect(0., c.time_axis_y(), right, 1.).bg(rgb(p.chart.axis)))
     }
 }
 

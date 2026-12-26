@@ -1,7 +1,6 @@
 use super::*;
 
 const LENGTHS: [usize; 4] = [9, 26, 52, 104];
-const TONES: [u32; 4] = [0x42454b, 0x767c85, 0x9c9fa6, 0x61666e];
 
 pub(super) struct Studies {
     values: Vec<[Option<f64>; 4]>,
@@ -35,7 +34,14 @@ impl Studies {
         Self { values }
     }
 
-    pub(super) fn legend(&self, instrument: Instrument, index: usize, top: f32, width: f32) -> Div {
+    pub(super) fn legend(
+        &self,
+        p: &Palette,
+        instrument: Instrument,
+        index: usize,
+        top: f32,
+        width: f32,
+    ) -> Div {
         let mut line = div()
             .absolute()
             .top(px(top))
@@ -47,7 +53,7 @@ impl Studies {
             .text_size(px(if width < 385. { 11. } else { 12. }))
             .line_height(px(18.))
             .whitespace_nowrap()
-            .text_color(rgb(0x3b4149))
+            .text_color(rgb(p.muted))
             .child(if width < 385. {
                 "EMA"
             } else {
@@ -60,12 +66,17 @@ impl Studies {
             } else {
                 number
             };
-            line = line.child(div().text_color(rgb(TONES[k])).child(value));
+            line = line.child(div().text_color(rgb(p.chart.ema[k])).child(value));
         }
         ely_core::typography::tabular(line)
     }
 
-    pub(super) fn lines(&self, c: &Chart, a: Axes) -> impl IntoElement + use<> {
+    pub(super) fn lines(
+        &self,
+        p: &'static Palette,
+        c: &Chart,
+        a: Axes,
+    ) -> impl IntoElement + use<> {
         let start = c
             .bars
             .partition_point(|b| (b.time.as_millisecond() as f64) < a.time.domain.0)
@@ -86,7 +97,7 @@ impl Studies {
         canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
-                for (k, ink) in TONES.into_iter().enumerate() {
+                for (k, ink) in p.chart.ema.into_iter().enumerate() {
                     let mut path = PathBuilder::stroke(px(if k == 3 { 1.45 } else { 0.9 }));
                     let mut open = false;
                     let mut segments = false;
@@ -114,7 +125,7 @@ impl Studies {
         .size_full()
     }
 
-    pub(super) fn price_tags(&self, a: Axes, mut reserved: Vec<f32>) -> Vec<(f32, f64, u32)> {
+    pub(super) fn price_tags(&self, a: Axes, mut reserved: Vec<f32>) -> Vec<(f32, f64, usize)> {
         let Some(values) = self.values.last() else {
             return vec![];
         };
@@ -122,7 +133,7 @@ impl Studies {
         let mut tags: Vec<_> = values
             .iter()
             .enumerate()
-            .filter_map(|(k, &v)| v.map(|v| (a.price.at(v), v, TONES[k])))
+            .filter_map(|(k, &v)| v.map(|v| (a.price.at(v), v, k)))
             .filter(|(y, _, _)| (top..=bottom).contains(y))
             .collect();
         tags.sort_by(|a, b| a.0.total_cmp(&b.0));

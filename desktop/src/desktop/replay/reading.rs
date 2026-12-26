@@ -18,7 +18,7 @@ pub(crate) fn run_reading() {
     Application::with_platform(gpui_platform::current_platform(true)).with_assets(Assets).run(move |cx| {
         ely_core::init(cx).unwrap();
         cx.text_system().add_fonts(vec![Cow::Borrowed(include_bytes!("../../../assets/Geist.ttf"))]).unwrap();
-        Theme::set_mode_now(Mode::Light, cx);
+        crate::palette::init(Mode::Light, cx);
         Theme::update(cx, |theme| theme.font_family = "Geist".into());
         cx.set_global(Frame::default());
         cx.set_global(ReplayClipboard::default());
@@ -29,8 +29,8 @@ pub(crate) fn run_reading() {
             ..Default::default()
         }, |window, cx| cx.new(|cx| {
             let mut app = Desktop::empty(window, cx);
-            app.add_session("合成会话 · 复盘".into(), SessionOrigin::Offline("review"), window, cx);
-            app.add_session("合成会话 · 草稿".into(), SessionOrigin::Offline("draft"), window, cx);
+            app.add_session("合成会话 · 复盘".into(), super::super::SessionOrigin::Offline("reading-review"), window, cx);
+            app.add_session("合成会话 · 草稿".into(), super::super::SessionOrigin::Offline("reading-draft"), window, cx);
             app.workspace.select_pane(Pane::Chat);
             let session = &mut app.sessions[0];
             session.conversation.merge(history_message(30, json!({"state":"no_reply"})));

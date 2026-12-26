@@ -1,6 +1,6 @@
 use super::{
     conversation::Conversation,
-    layout::{ACCENT, INK, LINE, MUTED, WHITE, button, row},
+    layout::{button, row},
     markdown_view::FindMarks,
     *,
 };
@@ -354,6 +354,7 @@ impl Desktop {
     }
 
     pub(super) fn conversation_controls(&self, cx: &Context<Self>) -> Div {
+        let p = Palette::get(cx);
         let session = &self.sessions[self.current];
         let find = &session.find;
         let mut controls = div().w_full().min_w_0().flex_shrink_0();
@@ -372,8 +373,8 @@ impl Desktop {
                 .px(px(6.))
                 .rounded(px(8.))
                 .border_1()
-                .border_color(rgb(LINE))
-                .bg(rgb(WHITE))
+                .border_color(rgb(p.border))
+                .bg(rgb(p.surface))
                 .child(
                     div()
                         .min_w(px(64.))
@@ -396,25 +397,25 @@ impl Desktop {
                     div()
                         .text_size(px(11.))
                         .flex_shrink_0()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(p.muted))
                         .child(status),
                 )
                 .child(
-                    find_button("find-prev", "↑", "上一个匹配")
+                    find_button(p, "find-prev", "↑", "上一个匹配")
                         .on_click(cx.listener(|app, _, _, cx| app.step_find(true, cx))),
                 )
                 .child(
-                    find_button("find-next", "↓", "下一个匹配")
+                    find_button(p, "find-next", "↓", "下一个匹配")
                         .on_click(cx.listener(|app, _, _, cx| app.step_find(false, cx))),
                 )
                 .child(
-                    find_button("find-close", "×", "关闭查找")
+                    find_button(p, "find-close", "×", "关闭查找")
                         .on_click(cx.listener(|app, _, window, cx| app.close_find(window, cx))),
                 )
         } else {
             toolbar
                 .child(
-                    find_button("question-history", "历史问题", "跳到历史问题")
+                    find_button(p, "question-history", "历史问题", "跳到历史问题")
                         .aria_expanded(find.show_questions)
                         .on_click(cx.listener(|app, _, _, cx| {
                             let find = &mut app.sessions[app.current].find;
@@ -423,7 +424,7 @@ impl Desktop {
                         })),
                 )
                 .child(
-                    find_button("find-open", "查找", "查找本会话 · ⌘F")
+                    find_button(p, "find-open", "查找", "查找本会话 · ⌘F")
                         .on_click(cx.listener(|app, _, window, cx| app.open_find(window, cx))),
                 )
         });
@@ -437,8 +438,8 @@ impl Desktop {
                 .overflow_y_scroll()
                 .rounded(px(8.))
                 .border_1()
-                .border_color(rgb(LINE))
-                .bg(rgb(WHITE));
+                .border_color(rgb(p.border))
+                .bg(rgb(p.surface));
             let mut count = 0;
             for message in session.conversation.messages.iter().rev() {
                 let label = match (message.text.as_deref(), message.discussion.is_some()) {
@@ -452,6 +453,7 @@ impl Desktop {
                 count += 1;
                 questions = questions.child(
                     find_button(
+                        p,
                         (
                             ElementId::from("jump-question"),
                             SharedString::from(id.to_string()),
@@ -467,7 +469,7 @@ impl Desktop {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_color(rgb(INK))
+                            .text_color(rgb(p.text))
                             .child(label),
                     )
                     .on_click(cx.listener(move |app, _, _, cx| app.jump_question(id, cx))),
@@ -478,7 +480,7 @@ impl Desktop {
                     div()
                         .px(px(8.))
                         .py(px(6.))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(p.muted))
                         .child("暂无可跳转的问题"),
                 );
             }
@@ -489,7 +491,7 @@ impl Desktop {
                 div()
                     .px(px(6.))
                     .text_size(px(11.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(p.muted))
                     .child("已查找当前加载的消息"),
             );
         }
@@ -497,14 +499,19 @@ impl Desktop {
     }
 }
 
-fn find_button(id: impl Into<ElementId>, label: &'static str, name: &'static str) -> Stateful<Div> {
-    let control = button(id, false)
+fn find_button(
+    p: &'static Palette,
+    id: impl Into<ElementId>,
+    label: &'static str,
+    name: &'static str,
+) -> Stateful<Div> {
+    let control = button(p, id, false)
         .relative()
         .h(px(27.))
         .px(px(6.))
         .flex_shrink_0()
         .text_size(px(12.))
-        .text_color(rgb(ACCENT))
+        .text_color(rgb(p.accent))
         .role(Role::Button)
         .aria_label(name)
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())

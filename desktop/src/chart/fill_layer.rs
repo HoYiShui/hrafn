@@ -1,5 +1,6 @@
 use super::{Axes, Chart};
 use crate::api::fills::{ChartFill, ChartFills, FillSide};
+use crate::palette::Palette;
 use gpui::*;
 use uuid::Uuid;
 
@@ -48,6 +49,7 @@ impl FillLayer {
 
 impl Chart {
     pub(super) fn plot_fills(&self, mut layer: Div, axes: Axes, cx: &Context<Self>) -> Div {
+        let p = Palette::get(cx);
         let (bottom, top) = axes.price.range;
         let right = axes.time.range.1;
         for fill in &self.fills.page.fills {
@@ -61,9 +63,9 @@ impl Chart {
             }
             let fill_ref = fill.fill_ref;
             let chosen = self.fills.selected == Some(fill_ref);
-            let (glyph, color) = match fill.side {
-                FillSide::Buy => ("▲", 0x087964),
-                FillSide::Sell => ("▼", 0xbd414b),
+            let (glyph, color, tint) = match fill.side {
+                FillSide::Buy => ("▲", p.positive, p.positive_fill),
+                FillSide::Sell => ("▼", p.negative, p.error_fill),
             };
             layer = layer.child(
                 div()
@@ -76,9 +78,9 @@ impl Chart {
                     .size(px(16.))
                     .rounded(px(4.))
                     .border_1()
-                    .border_color(rgb(color))
-                    .bg(rgb(if chosen { color } else { 0xffffff }))
-                    .text_color(rgb(if chosen { 0xffffff } else { color }))
+                    .border_color(rgb(if chosen { color } else { p.border_strong }))
+                    .bg(rgb(if chosen { tint } else { p.surface }))
+                    .text_color(rgb(color))
                     .text_center()
                     .text_size(px(10.))
                     .line_height(px(14.))

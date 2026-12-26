@@ -9,8 +9,8 @@ use uuid::Uuid;
 
 mod candles;
 mod dialogue;
-mod generation_stop;
 pub(crate) mod fills;
+mod generation_stop;
 mod progress;
 pub(crate) mod watch;
 pub use candles::{CandleHistory, Interval};

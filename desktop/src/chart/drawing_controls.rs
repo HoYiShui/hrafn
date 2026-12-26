@@ -1,15 +1,10 @@
 use super::*;
-use crate::annotation::StrokePattern;
+use crate::{annotation::StrokePattern, palette::Palette};
 use ely_core::forms::{InputEvent, TextInput};
 use ely_core::primitives::FocusScope;
 use gpui::prelude::FluentBuilder;
 use uuid::Uuid;
 
-const INK: u32 = 0x262c3a;
-const ACCENT: u32 = 0x4659c7;
-const BORDER: u32 = 0xdce1eb;
-const PAPER: u32 = 0xffffff;
-const SURFACE: u32 = 0xf3f5fa;
 const COLORS: [(&str, u32); 7] = [
     ("蓝", 0x3869c8),
     ("紫", 0x7954b6),
@@ -75,14 +70,14 @@ impl DrawingControls {
     }
 }
 
-fn surface() -> Div {
+fn surface(p: &Palette) -> Div {
     div()
-        .bg(rgb(PAPER))
-        .text_color(rgb(INK))
+        .bg(rgb(p.overlay))
+        .text_color(rgb(p.text))
         .text_size(px(12.))
         .rounded(px(7.))
         .border_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgb(p.border))
         .shadow_sm()
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
@@ -108,6 +103,7 @@ fn drawing_name(mark: Annotation, text_only: bool) -> &'static str {
 }
 
 fn control(
+    p: &'static Palette,
     id: impl Into<ElementId>,
     title: impl Into<SharedString>,
     active: bool,
@@ -127,12 +123,12 @@ fn control(
         .gap(px(4.))
         .rounded(px(4.))
         .whitespace_nowrap()
-        .text_color(rgb(if active { ACCENT } else { INK }))
-        .when(active, |b| b.bg(rgb(SURFACE)))
+        .text_color(rgb(if active { p.accent } else { p.text }))
+        .when(active, |b| b.bg(rgb(p.accent_fill)))
         .when(!enabled, |b| b.opacity(0.42))
         .when(enabled, |b| {
             b.cursor_pointer()
-                .hover(|s| s.bg(rgb(SURFACE)))
+                .hover(|s| s.bg(rgb(p.hover)))
                 .on_click(cx.listener(move |chart, _, window, cx| {
                     cx.stop_propagation();
                     chart.apply_drawing_command(command, window, cx);
@@ -379,6 +375,7 @@ impl Chart {
     }
 
     pub(super) fn drawing_overlays(&self, cx: &Context<Self>) -> Div {
+        let p = Palette::get(cx);
         let mut overlays = div().absolute().inset_0();
         let axes = self.axes();
         let right = axes.time.range.1;
@@ -402,7 +399,7 @@ impl Chart {
         let available = right - 12.;
         let toolbar_right = f32::from(self.bounds.size.width) - right + 6.;
         if selected.is_some() && self.drag.is_none() && self.controls.properties.is_none() {
-            let mut bar = surface()
+            let mut bar = surface(p)
                 .absolute()
                 .top(px(top))
                 .right(px(toolbar_right))
@@ -419,6 +416,7 @@ impl Chart {
             ] {
                 if enabled {
                     let mut item = control(
+                        p,
                         name,
                         name,
                         self.controls.panel == Some(panel),
@@ -431,7 +429,7 @@ impl Chart {
                             div()
                                 .size(px(9.))
                                 .rounded_full()
-                                .bg(rgb(style.color.unwrap_or(0x3869c8))),
+                                .bg(rgb(style.color.unwrap_or(p.chart.drawing))),
                         );
                     }
                     bar = bar.child(item);
@@ -439,6 +437,7 @@ impl Chart {
             }
             overlays = overlays.child(
                 bar.child(control(
+                    p,
                     "coordinates",
                     "坐标",
                     false,
@@ -446,8 +445,17 @@ impl Chart {
                     Command::Coordinates,
                     cx,
                 ))
-                .child(control("text", "文字", false, !locked, Command::Text, cx))
                 .child(control(
+                    p,
+                    "text",
+                    "文字",
+                    false,
+                    !locked,
+                    Command::Text,
+                    cx,
+                ))
+                .child(control(
+                    p,
                     "drawing-menu",
                     "⋯",
                     locked,
@@ -478,7 +486,7 @@ impl Chart {
             y.min((bottom - 245.).max(4.))
         });
         let x = contextual.map_or(right - width - 6., |(x, _)| x.clamp(6., right - width - 6.));
-        let menu = surface()
+        let menu = surface(p)
             .absolute()
             .left(px(x))
             .top(px(y))
@@ -495,6 +503,7 @@ impl Chart {
         match panel {
             Panel::Color => {
                 options = options.child(control(
+                    p,
                     "default-color",
                     "默认",
                     style.color.is_none(),
@@ -505,6 +514,7 @@ impl Chart {
                 for (name, color) in COLORS {
                     options = options.child(
                         control(
+                            p,
                             name,
                             name,
                             style.color == Some(color),
@@ -520,6 +530,7 @@ impl Chart {
                 for width in 1..=4 {
                     let label = format!("{width} px");
                     options = options.child(control(
+                        p,
                         ("width", width as usize),
                         label,
                         style.width == width,
@@ -536,6 +547,7 @@ impl Chart {
                     (StrokePattern::Dotted, "点线"),
                 ] {
                     options = options.child(control(
+                        p,
                         name,
                         name,
                         style.pattern == pattern,
@@ -548,6 +560,7 @@ impl Chart {
             Panel::Opacity => {
                 for opacity in [25, 50, 75, 100] {
                     options = options.child(control(
+                        p,
                         ("opacity", opacity as usize),
                         format!("{opacity}%"),
                         style.opacity == opacity,
@@ -578,10 +591,12 @@ impl Chart {
                         ("复制  ⌘D", true, Command::Duplicate),
                         ("删除  ⌫", !locked, Command::Delete),
                     ] {
-                        options = options.child(control(name, name, false, enabled, command, cx));
+                        options =
+                            options.child(control(p, name, name, false, enabled, command, cx));
                     }
                     if !text_only {
                         options = options.child(control(
+                            p,
                             "attachment",
                             title,
                             false,
@@ -592,6 +607,7 @@ impl Chart {
                     }
                 }
                 options = options.child(control(
+                    p,
                     "layers",
                     "图形管理  L",
                     false,
@@ -609,6 +625,7 @@ impl Chart {
                         .pl(px(6.))
                         .child("图形管理")
                         .child(control(
+                            p,
                             "close-layers",
                             "关闭",
                             false,
@@ -643,6 +660,7 @@ impl Chart {
                             .gap(px(2.))
                             .child(
                                 control(
+                                    p,
                                     id,
                                     label,
                                     selected == Some(i),
@@ -656,6 +674,7 @@ impl Chart {
                             )
                             .when(selected == Some(i), |row| {
                                 row.child(control(
+                                    p,
                                     "layer-up",
                                     "上移",
                                     false,
@@ -664,6 +683,7 @@ impl Chart {
                                     cx,
                                 ))
                                 .child(control(
+                                    p,
                                     "layer-down",
                                     "下移",
                                     false,
@@ -686,6 +706,7 @@ impl Chart {
         bottom: f32,
         cx: &Context<Self>,
     ) -> Div {
+        let p = Palette::get(cx);
         let width = (right - 12.).min(338.);
         let height = (bottom - 20.).max(0.);
         let mut fields = div().flex().flex_col().gap(px(7.));
@@ -706,12 +727,12 @@ impl Chart {
                             .line_height(px(18.))
                             .rounded(px(4.))
                             .border_1()
-                            .border_color(rgb(BORDER))
+                            .border_color(rgb(p.border))
                             .child(input.clone()),
                     ),
             );
         }
-        surface()
+        surface(p)
             .absolute()
             .top(px(10.))
             .left(px((right - width) / 2.))
@@ -736,7 +757,7 @@ impl Chart {
                         ))
                         .child(fields)
                         .when_some(properties.error, |panel, error| {
-                            panel.child(div().text_color(rgb(0xbd414b)).child(error))
+                            panel.child(div().text_color(rgb(p.negative)).child(error))
                         })
                         .child(
                             div()
@@ -744,6 +765,7 @@ impl Chart {
                                 .justify_end()
                                 .gap(px(4.))
                                 .child(control(
+                                    p,
                                     "cancel-properties",
                                     "取消",
                                     false,
@@ -752,6 +774,7 @@ impl Chart {
                                     cx,
                                 ))
                                 .child(control(
+                                    p,
                                     "apply-properties",
                                     "应用",
                                     true,

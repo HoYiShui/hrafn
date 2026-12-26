@@ -24,10 +24,7 @@ impl Client {
         }
         let response = self
             .agent
-            .post(format!(
-                "{}/v1/sessions/{session}/messages/stop",
-                self.base
-            ))
+            .post(format!("{}/v1/sessions/{session}/messages/stop", self.base))
             .header(header::AUTHORIZATION, self.authorization.clone())
             .header(header::CONTENT_TYPE, "application/json")
             .send(

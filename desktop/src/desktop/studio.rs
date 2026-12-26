@@ -27,6 +27,7 @@ const LAYERS: &[u8] = symbol!("m3 8 9-5 9 5-9 5-9-5Zm0 5 9 5 9-5M3 18l9 5 9-5");
 const VOLUME: &[u8] = symbol!("M4 19v-6m5 6V7m6 12V4m5 15V9");
 
 fn action(
+    p: &'static Palette,
     chart: &Entity<Chart>,
     name: &'static str,
     data: &'static [u8],
@@ -35,16 +36,16 @@ fn action(
     change: impl Fn(&mut Chart) + 'static,
 ) -> Stateful<Div> {
     let target = chart.clone();
-    let b = button(name, active)
+    let b = button(p, name, active)
         .role(Role::Button)
         .aria_label(name)
         .tooltip(Tooltip::text(name))
         .rounded(px(5.))
         .size(px(32.))
         .px_0()
-        .child(glyph(data, 20., if active { ACCENT } else { INK }));
+        .child(glyph(data, 20., if active { p.accent } else { p.text }));
     if !enabled {
-        return b.opacity(0.32).cursor_default();
+        return b.tab_stop(false).opacity(0.42).cursor_default();
     }
     b.on_click(move |_, _, cx| {
         target.update(cx, |c, cx| {
@@ -54,16 +55,16 @@ fn action(
     })
 }
 
-fn separator() -> Div {
+fn separator(p: &'static Palette) -> Div {
     div()
         .w(px(22.))
         .h(px(1.))
         .my(px(5.))
-        .bg(rgb(LINE))
+        .bg(rgb(p.border))
         .flex_shrink_0()
 }
 
-fn tools(entity: &Entity<Chart>, c: &Chart) -> Stateful<Div> {
+fn tools(p: &'static Palette, entity: &Entity<Chart>, c: &Chart) -> Stateful<Div> {
     let mut rail = div()
         .id("drawing-tools")
         .w(px(40.))
@@ -75,7 +76,7 @@ fn tools(entity: &Entity<Chart>, c: &Chart) -> Stateful<Div> {
         .gap(px(3.))
         .py(px(6.))
         .border_r_1()
-        .border_color(rgb(LINE))
+        .border_color(rgb(p.border))
         .overflow_y_scroll();
     for (title, data, tool) in [
         ("十字光标 · 选择与移动", CROSS, None),
@@ -95,9 +96,10 @@ fn tools(entity: &Entity<Chart>, c: &Chart) -> Stateful<Div> {
         ("测量 · 拖动查看幅度与跨度", MEASURE, Some(Tool::Measure)),
     ] {
         if matches!(tool, Some(Tool::Position(Direction::Long) | Tool::Measure)) {
-            rail = rail.child(separator());
+            rail = rail.child(separator(p));
         }
         rail = rail.child(action(
+            p,
             entity,
             title,
             data,
@@ -107,6 +109,7 @@ fn tools(entity: &Entity<Chart>, c: &Chart) -> Stateful<Div> {
         ));
     }
     rail.child(action(
+        p,
         entity,
         "磁吸对齐",
         MAGNET,
@@ -118,14 +121,31 @@ fn tools(entity: &Entity<Chart>, c: &Chart) -> Stateful<Div> {
             c.apply_settings(s)
         },
     ))
-    .child(separator())
-    .child(action(entity, "撤销", UNDO, false, c.can_undo(), |c| {
-        c.undo();
-    }))
-    .child(action(entity, "重做", REDO, false, c.can_redo(), |c| {
-        c.redo();
-    }))
+    .child(separator(p))
     .child(action(
+        p,
+        entity,
+        "撤销",
+        UNDO,
+        false,
+        c.can_undo(),
+        |c| {
+            c.undo();
+        },
+    ))
+    .child(action(
+        p,
+        entity,
+        "重做",
+        REDO,
+        false,
+        c.can_redo(),
+        |c| {
+            c.redo();
+        },
+    ))
+    .child(action(
+        p,
         entity,
         "文字标注 · T",
         TEXT,
@@ -134,6 +154,7 @@ fn tools(entity: &Entity<Chart>, c: &Chart) -> Stateful<Div> {
         |c| c.select_tool(Some(Tool::Text)),
     ))
     .child(action(
+        p,
         entity,
         "图形管理 · L",
         LAYERS,
@@ -159,6 +180,7 @@ fn candle_warning(c: &Chart, close: i64, window_cutoff_ms: i64) -> Option<&'stat
 
 impl Desktop {
     pub(super) fn chart_studio(&self, width: Pixels, cx: &Context<Self>) -> AnyElement {
+        let p = Palette::get(cx);
         let s = &self.sessions[self.current];
         let Some(entity) = s.visible_chart() else {
             let mut panel = row()
@@ -168,12 +190,12 @@ impl Desktop {
                 .justify_center()
                 .gap(px(16.))
                 .text_center()
-                .text_color(rgb(MUTED));
+                .text_color(rgb(p.muted));
             if let Some(snapshot) = &s.history_chart {
                 panel = panel
                     .child("历史快照")
                     .child(cutoff_label(snapshot.as_of_ms))
-                    .child(levels(snapshot.mark))
+                    .child(levels(p, snapshot.mark))
                     .child(
                         snapshot
                             .error
@@ -183,16 +205,25 @@ impl Desktop {
                     .child(restore_button(cx));
             } else {
                 panel = panel
-                    .child(if s.market_loading {
-                        "正在读取行情".into()
-                    } else {
-                        s.market_error
-                            .clone()
-                            .unwrap_or_else(|| "行情暂不可用".into())
+                    .when(s.market_loading, |r| {
+                        r.child(loading_label("market-loading", "正在读取行情", p))
                     })
                     .when(!s.market_loading, |r| {
                         r.child(
-                            button("retry-market", true)
+                            div()
+                                .id("market-error")
+                                .role(Role::Alert)
+                                .text_color(rgb(p.negative))
+                                .child(
+                                    s.market_error
+                                        .clone()
+                                        .unwrap_or_else(|| "行情暂不可用".into()),
+                                ),
+                        )
+                    })
+                    .when(!s.market_loading, |r| {
+                        r.child(
+                            button(p, "retry-market", true)
                                 .child("重试")
                                 .on_click(cx.listener(|d, _, _, cx| d.load_market(d.current, cx))),
                         )
@@ -234,7 +265,7 @@ impl Desktop {
             .flex_shrink_0()
             .gap(px(3.))
             .border_y_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(p.border))
             .whitespace_nowrap();
         if history {
             head = head.child(
@@ -250,7 +281,7 @@ impl Desktop {
             for iv in [Interval::M15, Interval::H1, Interval::H4, Interval::D1] {
                 let active = iv == interval;
                 head = head.child(
-                    button(iv.label(), active)
+                    button(p, iv.label(), active)
                         .px(px(if compact { 5. } else { 8. }))
                         .rounded(px(5.))
                         .h(px(28.))
@@ -290,7 +321,7 @@ impl Desktop {
                 div()
                     .id("snapshot-cutoff")
                     .text_size(px(11.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(p.muted))
                     .child(stamp)
                     .tooltip(Tooltip::text(format!(
                         "{} · {detail}",
@@ -303,7 +334,7 @@ impl Desktop {
                 div()
                     .ml(px(6.))
                     .text_size(px(12.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(p.muted))
                     .child(source),
             );
         }
@@ -316,7 +347,7 @@ impl Desktop {
             let chart = entity.clone();
             head = head
                 .child(
-                    button("ema-toggle", c.show_ema)
+                    button(p, "ema-toggle", c.show_ema)
                         .h(px(28.))
                         .rounded(px(5.))
                         .px(px(if compact { 4. } else { 7. }))
@@ -330,6 +361,7 @@ impl Desktop {
                         }),
                 )
                 .child(action(
+                    p,
                     entity,
                     "成交量",
                     VOLUME,
@@ -338,6 +370,7 @@ impl Desktop {
                     |c| c.show_volume = !c.show_volume,
                 ))
                 .child(action(
+                    p,
                     entity,
                     "重置视图",
                     LATEST,
@@ -365,9 +398,9 @@ impl Desktop {
             .px(px(6.))
             .flex_shrink_0()
             .border_t_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(p.border))
             .text_size(px(12.))
-            .text_color(rgb(MUTED));
+            .text_color(rgb(p.muted));
         let chosen = c.history.or_else(|| d.selected.map(|i| d.marks[i]));
         if history {
             foot = foot
@@ -378,7 +411,7 @@ impl Desktop {
                     foot = foot.child("超出 K 线范围");
                 }
                 if !compact {
-                    foot = foot.child(levels(mark));
+                    foot = foot.child(levels(p, mark));
                 }
             }
         } else {
@@ -399,17 +432,17 @@ impl Desktop {
                     s.selected_interval().label()
                 ));
             } else if !label.is_empty() {
-                foot = foot.child(div().text_color(rgb(ACCENT)).child(label));
+                foot = foot.child(div().text_color(rgb(p.accent)).child(label));
             } else if d.selected.is_some_and(|i| d.is_text(i)) {
                 foot = foot.child("图上文字");
             } else if let Some(mark) = chosen {
-                foot = foot.child(levels(mark));
+                foot = foot.child(levels(p, mark));
             } else if let Some(older) = older {
                 foot = foot.child(older);
             } else {
                 let ts = jiff::Timestamp::from_millisecond(close).unwrap();
                 if online && compact && live.is_none() {
-                    foot = foot.child(div().text_color(rgb(MUTED)).child(source));
+                    foot = foot.child(div().text_color(rgb(p.muted)).child(source));
                 }
                 if !compact || d.attached.is_empty() {
                     foot = foot.child(format!(
@@ -434,7 +467,7 @@ impl Desktop {
             if !d.attached.is_empty() {
                 let count = d.attached.len();
                 foot = foot.child(
-                    button("discuss-drawings", true)
+                    button(p, "discuss-drawings", true)
                         .h(px(28.))
                         .px(px(8.))
                         .child(format!("回对话 · {count} 个标注"))
@@ -459,7 +492,7 @@ impl Desktop {
                         .px(px(6.))
                         .line_height(px(20.))
                         .text_size(px(11.))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(p.muted))
                         .child(cutoff_label(c.as_of_ms)),
                 )
             })
@@ -470,9 +503,17 @@ impl Desktop {
                         .gap(px(8.))
                         .px(px(6.))
                         .py(px(4.))
-                        .bg(rgb(0xfff7e8))
+                        .bg(rgb(if issue.is_some() {
+                            p.error_fill
+                        } else {
+                            p.warning_fill
+                        }))
                         .text_size(px(12.))
-                        .text_color(rgb(0x8b4a0a))
+                        .text_color(rgb(if issue.is_some() {
+                            p.negative
+                        } else {
+                            p.warning
+                        }))
                         .children(warning.map(|s| div().flex_shrink_0().child(s)))
                         .children(issue.map(|s| div().min_w_0().child(s.to_owned()))),
                 )
@@ -490,7 +531,7 @@ impl Desktop {
                             }),
                         )
                     })
-                    .when(editable, |r| r.child(tools(entity, c)))
+                    .when(editable, |r| r.child(tools(p, entity, c)))
                     .child(area),
             )
             .child(foot)
