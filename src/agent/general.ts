@@ -8,6 +8,7 @@ import type { RunClaim } from "../runtime/run_lifecycle.js";
 import type { ToolBatch } from "./loop.js";
 import { build_candle_display_for_model } from "./market-display.js";
 import { build_market_instructions, build_prompt_instructions, judgment_instructions, reply_instructions } from "./prompt/shared.js";
+import { describe_model_tool } from "./prompt/tool-copy.js";
 
 const question = z.object({ text: z.string().min(1) }).or(z.object({ data: z.string().min(1) }));
 export function build_general_request(db: DatabaseSync, claim: RunClaim, model: string, active: string | null,
@@ -56,7 +57,7 @@ export function build_general_request(db: DatabaseSync, claim: RunClaim, model: 
     "Use get_health_status for Core readiness, configured market data and delivery status. Distinguish a configured source from a verified live reading.",
     reply_instructions, "Finish once with plain text up to 4096 characters or record_general_input_processing.",
   ]);
-  const request: MessagesRequest = { model, stream: false, system: instructions, messages, tools: general_tools,
+  const request: MessagesRequest = { model, stream: false, system: instructions, messages, tools: general_tools.map(tool => describe_model_tool(tool)),
     ...(max_tokens === undefined ? {} : { max_tokens }) };
   return JSON.stringify(request);
 }

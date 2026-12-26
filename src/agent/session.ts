@@ -8,9 +8,7 @@ import { build_session_context, get_input_memory_failure, get_session_basis, get
 import { list_input_watch_cancellations } from "../context/session-results.js";
 import { list_input_watch_registrations } from "../context/session-search.js";
 import { is_watch_proposal_read_current } from "../context/watch-closes.js";
-import { is_chart_tool } from "../contracts/chart.js";
-import { is_discussion_only_tool, is_market_watch_tool, is_order_write_tool, parse_session_reply, session_tools,
-  watch_registration_receipt } from "../contracts/conversation.js";
+import { parse_session_reply, watch_registration_receipt } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result } from "../contracts/market.js";
 import type { ModelPreferences } from "../contracts/preferences.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
@@ -19,11 +17,8 @@ import { is_fact_attribution_input } from "../trading/fact-attribution.js";
 import { is_watch_chart_result_current, list_watch_chart_evidence } from "../watch/chart-evidence.js";
 import { build_market_watch_display_for_model } from "../watch/close-display.js";
 import { build_candle_display_for_model } from "./market-display.js";
-import { build_session_prompt } from "./prompt/session.js";
-
-const watch_chart_description = "Add up to eight horizontal lines from one verified check in the active HTTP Watch event. "
-  + "Use its record_ref from chart_evidence as context_ref. Each drawing has annotation {kind: 'horizontal_line', start_ms, price} and a short label. "
-  + "Choose exact price strings from the anchor at start_ms. Each call accepts one check. Use separate calls for other relevant checks.";
+import { build_session_prompt, type SessionPromptMode } from "./prompt/session.js";
+import { build_session_model_tools } from "./prompt/session-tools.js";
 
 const stale_registration = z.strictObject({ kind: z.literal("rejected"), reason: z.literal("item_not_applicable") });
 
@@ -141,16 +136,11 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
   const model_inputs = chart_evidence.length ? inputs.map(input => input.active ? { ...input, chart_evidence } : input) : inputs;
   messages.unshift({ role: "user", content: JSON.stringify({ inputs: model_inputs, context: { ...context,
     ...(watch_registration_failures.length && { watch_registration_failures }) }, basis }) });
-  const tools = market_observation
-    ? session_tools.filter(({ name }) => is_market_watch_tool(name, !!chart_evidence.length))
-      .map(tool => tool.name === "draw_chart" ? { ...tool, description: watch_chart_description } : tool)
-    : session_tools.filter(({ name }) => (!discussion || !is_order_write_tool(name))
-      && (!discussion_only || is_discussion_only_tool(name))
-      && (active_input?.kind === "user_message" || !is_chart_tool(name)));
-  const mode = market_observation ? http_market_watch ? "http_watch" : "telegram_watch"
+  const mode: SessionPromptMode = market_observation ? http_market_watch ? "http_watch" : "telegram_watch"
     : active_input?.kind !== "user_message" ? "fixed_watch"
     : discussion_only ? "answer" : discussion ? "discussion"
     : is_fact_attribution_input(active_input.text) ? "attribute" : active_input.channel;
+  const tools = build_session_model_tools(mode, chart_evidence.length > 0);
   const instructions = build_session_prompt({ mode, tools, preferences,
     has_discussion_history: context.history.some(input => !!input.discussion) });
   const request: MessagesRequest = { model, system: instructions, messages, tools, stream: false,

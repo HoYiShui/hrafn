@@ -1,0 +1,80 @@
+import { is_chart_tool } from "../../contracts/chart.js";
+import { is_discussion_only_tool, is_market_watch_tool, is_order_write_tool, session_tools } from "../../contracts/conversation.js";
+import type { SessionPromptMode } from "./session.js";
+import { describe_model_tool, watch_chart_copy } from "./tool-copy.js";
+import { get_model_memory_capabilities, get_schema_object, get_schema_variant, type ModelTool } from "./tool-schema.js";
+
+function is_session_model_tool(name: string, mode: SessionPromptMode, has_chart_evidence: boolean) {
+  if (mode === "fixed_watch") return name === "record_input_processing";
+  if (mode === "attribute") return name === "record_fact_attribution" || name === "record_input_processing";
+  if (mode === "http_watch" || mode === "telegram_watch") return is_market_watch_tool(name, mode === "http_watch" && has_chart_evidence);
+  if (name === "record_fact_attribution") return false;
+  if (mode === "answer") return is_discussion_only_tool(name);
+  if (mode === "discussion") return !is_order_write_tool(name) && name !== "record_clarification_resolution";
+  if (mode === "telegram" && is_chart_tool(name)) return name === "get_chart_context";
+  return true;
+}
+
+function build_watch_chart_tool(tool: ModelTool): ModelTool | undefined {
+  const drawings = get_schema_object(tool.input_schema.properties?.drawings);
+  const drawing = get_schema_object(drawings?.items);
+  const horizontal = get_schema_variant(get_schema_object(drawing?.properties?.annotation), "kind", "horizontal_line");
+  if (!drawings || !drawing || !horizontal) return;
+  return describe_model_tool({ ...tool, input_schema: { ...tool.input_schema,
+    properties: { ...tool.input_schema.properties, drawings: { ...drawings,
+      items: { ...drawing, properties: { ...drawing.properties, annotation: horizontal } } } },
+  } }, watch_chart_copy);
+}
+
+function build_completion_tool(tool: ModelTool, mode: SessionPromptMode): ModelTool | undefined {
+  const done = get_schema_variant(tool.input_schema, "kind", "done");
+  const outcome = get_schema_object(done?.properties?.outcome);
+  if (!done || !outcome) return;
+  const fixed = mode === "fixed_watch";
+  const watch = mode === "http_watch" || mode === "telegram_watch";
+  const disposition = fixed ? get_schema_variant(outcome, "kind", "no_reply")
+    : watch ? outcome : get_schema_variant(outcome, "kind", "reply");
+  if (!disposition) return;
+  const reason = get_schema_object(disposition.properties?.reason);
+  if (fixed && !reason?.enum?.includes("already_addressed")) return;
+  const { enum: _reasons, ...reason_fields } = reason ?? {};
+  return describe_model_tool({ ...tool, input_schema: { ...done, type: "object", properties: { ...done.properties,
+    outcome: fixed ? { ...disposition, properties: { ...disposition.properties,
+      reason: { ...reason_fields, const: "already_addressed" } } } : disposition,
+  } } }, {
+    description: fixed ? "Close the input silently after Core queued the fixed notification."
+      : watch ? "Finish this market Watch with one concise reply or a recorded reason for silence."
+      : "Complete the active input with one text reply after receiving any tool results.",
+    fields: {
+      basis: "Short reason for the disposition based on the information actually available.",
+      ...(watch && { "outcome.kind": "Reply for a meaningful result or no_reply with a reason when the check should stay quiet.",
+        "outcome.reason": "Use no_action_required for no useful change or already_addressed for a result already handled." }),
+      ...(!fixed && { "outcome.reply.content": watch ? "Single Watch analysis under 3500 characters, with evidence and material uncertainty."
+        : "The one final user-facing reply, up to 4096 characters." }),
+      ...(fixed || watch ? { "outcome.explanation": fixed ? "State that Core already queued the fixed notification."
+        : "Specific reason for silence, such as repeated evidence or a gap that leaves the condition unknown." } : {}),
+    },
+  });
+}
+
+export function build_session_model_tools(mode: SessionPromptMode, has_chart_evidence: boolean,
+  catalog: readonly ModelTool[] = session_tools): ModelTool[] {
+  const eligible = catalog.filter(tool => is_session_model_tool(tool.name, mode, has_chart_evidence));
+  const memory = get_model_memory_capabilities(eligible.find(tool => tool.name === "record_memory")?.input_schema);
+  return eligible.flatMap(tool => {
+    const selected = mode === "http_watch" && tool.name === "draw_chart" ? build_watch_chart_tool(tool)
+      : tool.name === "record_input_processing" && mode !== "http" && mode !== "telegram" ? build_completion_tool(tool, mode)
+      : describe_model_tool(tool);
+    if (!selected) return [];
+    const guidance = [];
+    if (tool.name === "record_memory") {
+      if (memory.quote) guidance.push("For the active user's own material, save it in one call with current_input and an exact quote from the message body.");
+      if (memory.replace) guidance.push("Use the replace target with its current record reference and revision for a change to the same judgment.");
+      if (memory.close) guidance.push("Use the close target with its current record reference and revision when the user retires the judgment.");
+    }
+    if (memory.feedback && ["record_memory", "register_watch", "replace_watch", "cancel_watch"].includes(tool.name)) {
+      guidance.push("For a change only to reporting frequency or relevance, use one record_memory call with watch_feedback and the user's exact words. Do not register, replace or cancel the observation for reporting feedback alone.");
+    }
+    return [{ ...selected, description: [selected.description, ...guidance].join(" ") }];
+  });
+}
