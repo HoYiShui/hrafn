@@ -217,6 +217,7 @@ impl Desktop {
         }
         self.start_result_refresh(cx);
         self.start_market_refresh(cx);
+        self.start_fill_refresh(cx);
         cx.spawn_in(window, async move |this, cx| {
             let mut tick = 0;
             loop {

@@ -99,9 +99,19 @@ impl Chart {
             let visible_bars = (f64::from(width) / 6.5).max(8.);
             let count = self.bars.len() + usize::from(self.forming.is_some());
             let right_bars = (visible_bars.min(count as f64) * 0.15).max(0.5);
-            let end = last + right_bars * interval_ms;
+            let end = if self.replaying {
+                self.as_of_ms as f64
+            } else {
+                last + right_bars * interval_ms
+            };
             (end - visible_bars * interval_ms, end)
         });
+        let domain = if self.replaying && domain.1 > self.as_of_ms as f64 {
+            let end = self.as_of_ms as f64;
+            (end - (domain.1 - domain.0), end)
+        } else {
+            domain
+        };
         let time = Linear::new(domain, (0., width));
         let price = self
             .view
@@ -187,6 +197,14 @@ impl Chart {
             range.1 = range.1.max(hi + width * 0.04);
         }
         range
+    }
+
+    pub(crate) fn follow_replay_cursor(&mut self, cursor_ms: i64) {
+        if let Some((start, end)) = self.view.time {
+            let cursor = cursor_ms as f64;
+            self.view.time = Some((cursor - (end - start), cursor));
+        }
+        self.as_of_ms = cursor_ms;
     }
 
     pub(super) fn shift_time(&mut self, (start, end): (f64, f64)) {

@@ -476,6 +476,9 @@ impl Desktop {
                 }
             }
             foot = foot.child(div().flex_1());
+            if s.can_start_trade_replay() {
+                foot = foot.child(self.trade_replay_button(cx));
+            }
             if let Some(live) = live {
                 foot = foot.child(div().flex_shrink_0().child(live));
             } else if !online && width < px(500.) && chosen.is_none() {
@@ -544,6 +547,7 @@ impl Desktop {
                     .child(area),
             )
             .child(foot)
+            .child(self.fill_review(entity, false, cx))
             .into_any_element()
     }
 }

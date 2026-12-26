@@ -781,6 +781,10 @@ impl Render for Desktop {
         self.sync_workspace(cx);
         let width = window.viewport_size().width;
         let layout = self.workspace.layout(width);
+        self.sync_fill_target(layout, cx);
+        if let Some(replay) = &self.trade_replay {
+            return self.render_trade_replay(replay, cx);
+        }
         let content_width = self.workspace.content_width(width);
         let gutter = match layout {
             Layout::Single(Pane::Chat) => ((content_width - px(760.)) / 2.).max(px(24.)),
@@ -852,6 +856,6 @@ impl Render for Desktop {
                 .when(!self.workspace.is_chart_focused(), |r| {
                     r.children(self.watch_panel(cx))
                 }),
-        )
+        ).into_any_element()
     }
 }

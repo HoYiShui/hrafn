@@ -5,6 +5,7 @@ use gpui::*;
 use jiff::Timestamp;
 
 mod drawing;
+mod fill_layer;
 mod indicators;
 pub(crate) use indicators::IndicatorSettings;
 mod market;
@@ -47,6 +48,8 @@ pub struct Chart {
     pub tool: Option<Tool>,
     pub history: Option<Annotation>,
     pub(crate) agent_marks: Vec<AgentMark>,
+    pub(crate) fills: fill_layer::FillLayer,
+    pub(crate) replaying: bool,
     pub settings: Settings,
     pub show_ema: bool,
     pub show_volume: bool,
@@ -76,6 +79,8 @@ impl Chart {
             tool: None,
             history: None,
             agent_marks: Vec::new(),
+            fills: fill_layer::FillLayer::default(),
+            replaying: false,
             original: None,
             bounds: Bounds::default(),
             hover: None,

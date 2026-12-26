@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 mod agent_drawings;
+mod chart_fills;
 mod chart_state;
 mod chrome;
 mod continuity;
@@ -24,6 +25,7 @@ mod selection;
 mod state;
 mod strong_text;
 mod timeline;
+mod trade_replay;
 mod watch;
 mod workspace;
 
@@ -69,6 +71,8 @@ pub struct Desktop {
     current: usize,
     focus: FocusHandle,
     workspace: Workspace,
+    trade_replay: Option<trade_replay::TradeReplay>,
+    fill_reads: chart_fills::FillReads,
     discovery: Option<Client>,
     discovery_loading: bool,
     discovery_error: Option<String>,
@@ -105,6 +109,8 @@ impl Desktop {
             current: 0,
             focus: cx.focus_handle(),
             workspace: Workspace::default(),
+            trade_replay: None,
+            fill_reads: chart_fills::FillReads::default(),
             discovery: None,
             discovery_loading: false,
             discovery_error: None,

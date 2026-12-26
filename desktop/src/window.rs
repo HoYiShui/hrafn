@@ -9,7 +9,8 @@ macro_rules! window_replay_fixture {
         impl $desktop {
             pub(crate) fn inspect_chart_for_replay(&self, cx: &App) {
                 let s = &self.sessions[self.current];
-                let chart = s.visible_chart().map(|entity| {
+                let visible = self.trade_replay.as_ref().map(|replay| &replay.chart).or_else(|| s.visible_chart());
+                let chart = visible.map(|entity| {
                     let c = entity.read(cx);
                     serde_json::json!({
                         "instrument": c.instrument.label(),
@@ -33,12 +34,18 @@ macro_rules! window_replay_fixture {
                         "attachments": c.drawings.attached.len(),
                         "ema": c.show_ema,
                         "volume": c.show_volume,
+                        "fills": c.fills.page.fills.iter().map(|f| (f.fill_ref, f.executed_at_ms, &f.price)).collect::<Vec<_>>(),
+                        "selected_fill": c.fills.selected,
+                        "fills_unavailable": c.fills.unavailable,
                     })
                 });
                 println!("CHART {}", serde_json::json!({
                     "index": self.current, "ready": s.ready, "loading": s.market_loading,
                     "history": s.history_chart.is_some(), "chart": chart,
                     "messages": s.conversation.messages.len(),
+                    "trade_replay": self.trade_replay.is_some(),
+                    "workspace": self.workspace.preferences(),
+                    "draft": s.field.read(cx).committed(),
                 }));
             }
 
