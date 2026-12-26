@@ -104,7 +104,7 @@ fn build_request(
     text: &str,
     discussion: Option<&Discussion>,
     chart_context: Option<&ChartContext>,
-) -> Result<String, String> {
+) -> Result<serde_json::Value, String> {
     if text.encode_utf16().count() > 4096 || text.contains('\0') {
         return Err("消息不能超过 4096 个 UTF-16 单元或含空字符".into());
     }
@@ -118,7 +118,7 @@ fn build_request(
     if let Some(context) = chart_context {
         value["chart_context"] = json!(context);
     }
-    Ok(value.to_string())
+    Ok(value)
 }
 
 impl Desktop {
@@ -500,7 +500,7 @@ impl Desktop {
             }
         };
         if s.remote.is_some() {
-            self.queue_submission(index, body, cx);
+            self.queue_submission(index, body.to_string(), cx);
         } else {
             s.clear_local_draft(cx);
             s.conversation
@@ -592,8 +592,7 @@ mod tests {
         });
         let discussion = Discussion::btc(1_770_003_600_000, vec![mark]);
         let body = build_request("分析", Some(&discussion), None).unwrap();
-        let msg: serde_json::Value = serde_json::from_str(&body).unwrap();
-        let d = &msg["discussion"];
+        let d = &body["discussion"];
         assert_eq!(d["venue"], "hyperliquid");
         assert_eq!(d["instrument"], "BTC");
         assert_eq!(d["interval"], "1h");
@@ -605,7 +604,7 @@ mod tests {
         assert!(build_request("讨论", Some(&oversized), None).is_err());
         assert_eq!(
             build_request("你好", None, None).unwrap(),
-            r#"{"text":"你好"}"#
+            serde_json::json!({"text":"你好"})
         );
     }
 
@@ -619,7 +618,7 @@ mod tests {
         .unwrap();
         let body = build_request("分析当前图", None, Some(&chart)).unwrap();
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            body,
             serde_json::json!({
                 "text":"分析当前图", "chart_context": {
                     "instrument":"SOL", "interval":"15m", "as_of_ms":1_770_003_600_000_i64,

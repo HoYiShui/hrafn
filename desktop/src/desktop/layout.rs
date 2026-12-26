@@ -358,7 +358,7 @@ impl Desktop {
         let author = match &m.identity {
             Some(id) => author
                 .id(id.event_ref)
-                .child("你")
+                .child(if m.discussion_only { "你 · 仅讨论重答" } else { "你" })
                 .tooltip(Tooltip::text(format!("请求 {}", id.request_id)))
                 .into_any_element(),
             None => author.child("你 · 仅本地").into_any_element(),
@@ -565,31 +565,34 @@ impl Desktop {
             for pending in &state.data.pending {
                 let request = pending.request_id;
                 let sending = state.sending.contains(&request);
-                let receipt_status = match pending
-                    .rejection
-                    .as_ref()
-                    .or_else(|| state.send_errors.get(&request))
-                {
+                let submitted = pending.message();
+                let send_error = pending.rejection.as_ref().or_else(|| state.send_errors.get(&request));
+                let receipt_status = match send_error {
                     Some(error) => format!("{error} · 请求 {request}"),
                     None => format!("请求 {request}"),
+                };
+                let status = match (submitted.discussion_only, sending, pending.rejection.is_some()) {
+                    (true, true, _) => "正在提交重答",
+                    (true, false, true) => "重答请求被拒绝",
+                    (true, false, false) => "重答收件待核实",
+                    (false, true, _) => "发送中",
+                    (false, false, true) => "发送被拒绝",
+                    (false, false, false) => "收件待核实",
                 };
                 pending_list = pending_list.child(
                     row()
                         .gap(px(8.))
                         .text_color(rgb(MUTED))
-                        .child(div().whitespace_nowrap().child(if sending {
-                            "发送中"
-                        } else if pending.rejection.is_some() {
-                            "发送被拒绝"
-                        } else {
-                            "收件待核实"
-                        }))
+                        .child(div().whitespace_nowrap().child(status))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .child(pending.message().text),
+                                .child(match send_error.filter(|_| submitted.discussion_only) {
+                                    Some(error) => error.clone(),
+                                    None => submitted.text,
+                                }),
                         )
                         .when(!sending && s.ready, |r| {
                             r.child(
