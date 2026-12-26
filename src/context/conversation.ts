@@ -20,6 +20,7 @@ import { get_input_attribution_summary } from "./session-results.js";
 import { get_session_history_result, is_session_history_snapshot_current, list_input_watch_registrations, type WatchCancellationBatch } from "./session-search.js";
 import { get_previous_watch_chart } from "./watch-charts.js";
 import { create_delivered_watch_close_reader, get_watch_request_contexts, type LegacyWatchBatch, type WatchReadReceipt } from "./watch-closes.js";
+import { build_watch_feedback_context, is_watch_feedback_context_current } from "./watch-feedback.js";
 
 const readable = `r.session_id=? AND r.account_id IS NULL AND (r.kind IN ('memory','summary','evidence','correction','attribution')
   OR (r.kind='receipt' AND r.source='discussion') OR r.kind='observation' OR ${is_session_recap} OR ${is_episode_evidence})`;
@@ -665,6 +666,9 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
         ref => is_readable_session_reply_current(db, ref, reader)))) return false;
     if (typeof snapshot === "object" && snapshot !== null && "delivered_watch_closes" in snapshot
       && !isDeepStrictEqual(snapshot.delivered_watch_closes, reader.get_watch_closes(active))) return false;
+    if (typeof snapshot === "object" && snapshot !== null && "watch_feedback" in snapshot
+      && !is_watch_feedback_context_current(db, session, active, snapshot.watch_feedback,
+        (input_ref, call_ref) => is_watch_request_current(db, session, reader, input_ref, call_ref))) return false;
     if (typeof snapshot === "object" && snapshot !== null && "watch_registrations" in snapshot) {
       const saved = z.array(watch_registration_receipt).safeParse(snapshot.watch_registrations);
       if (!saved.success) return false;
@@ -915,8 +919,11 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
     FROM account_bindings WHERE session_id=? AND status='active'`).get(session);
   const delivered_watch_closes = reader.get_watch_closes(active);
   const previous_watch_chart = get_previous_watch_chart(db, session, active, ref => is_readable_session_reply_current(db, ref, reader));
+  const watch_feedback = build_watch_feedback_context(db, session, active,
+    (input_ref, call_ref) => is_watch_request_current(db, session, reader, input_ref, call_ref));
   return { system, ongoing_episode_version, records, watches, pending_items, clarifications, history, order_views, order_binding,
     ...(previous_watch_chart && { previous_watch_chart }), ...(delivered_watch_closes && { delivered_watch_closes }),
+    ...(watch_feedback.length && { watch_feedback }),
     ...build_episode_context(db, session, grants) };
 }
 
