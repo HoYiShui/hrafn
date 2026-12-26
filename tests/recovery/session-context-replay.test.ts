@@ -168,7 +168,11 @@ test("Session replay rejects a resumed legacy request and a queued reply with ne
   const later = app.send(bob);
   const second = app.prepare(claim);
   assert.equal(second.kind, "model");
-  const nested = app.visible(later);
+  const visible = app.visible(later);
+  assert.equal(visible.history.find(row => row.input_ref === original)?.reply, null);
+  // Before delivery-gated recall, the queued body could already be part of a saved request.
+  const { history_projection: _projection, history_recall: _recall, ...legacy } = visible;
+  const nested = { ...legacy, history: legacy.history.map(row => row.input_ref === original ? { ...row, reply: "Synthetic legacy reply" } : row) };
   assert.equal(nested.history.find(row => row.input_ref === original)?.reply, "Synthetic legacy reply");
   const active_owner = app.send(alice);
   const current = (active: string, context: object) =>
@@ -178,7 +182,9 @@ test("Session replay rejects a resumed legacy request and a queued reply with ne
   const record = get_readable_record(app.db, app.session_ref, ref, active_owner);
   assert.ok(record);
   seed_legacy_snapshot_for_tests(app.db, ["model_calls_identity_immutable", "model_calls_success_immutable"], () => {
-    app.db.prepare("UPDATE model_calls SET request_json=? WHERE id=?").run(model_request_for_tests({ records: [record] }), first.model_call_ref);
+    const save_request = app.db.prepare("UPDATE model_calls SET request_json=? WHERE id=?");
+    save_request.run(model_request_for_tests(nested), second.model_call_ref);
+    save_request.run(model_request_for_tests({ records: [record] }), first.model_call_ref);
   });
 
   const owner = randomUUID();
