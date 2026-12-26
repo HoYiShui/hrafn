@@ -39,9 +39,11 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
       await response.body?.cancel();
       throw new CoreAccessUnavailable("Model access unavailable");
     }
-    const outcome = z.union([z.object({ kind: z.literal("reply"), reply: model_reply }), z.object({ kind: model_failure })])
+    const outcome = z.union([z.object({ kind: z.literal("reply"), reply: model_reply }), z.object({ kind: model_failure }),
+      z.object({ kind: z.literal("stopped") })])
       .parse(await response.json());
     if (outcome.kind === "reply") return outcome.reply;
+    if (outcome.kind === "stopped") return null;
     const retry = await db.execute("record_model_failure", { claim, model_call_ref: step.model_call_ref, status: outcome.kind });
     if (retry) throw new Error("Model request interrupted");
     return null;

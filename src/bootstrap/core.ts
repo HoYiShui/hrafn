@@ -25,6 +25,7 @@ import { route_telegram_config } from "../adapters/http/telegram-config.js";
 import { is_telegram_management_path } from "../contracts/telegram-config.js";
 import { create_telegram_runtime } from "./telegram-runtime.js";
 import { SessionPreviews } from "../runtime/session-preview.js";
+import { SessionGenerations } from "../runtime/session-stop.js";
 import { open_database } from "../store/db.js";
 import { create_fact_sources, get_hyperliquid_target, type FactSources } from "../tool_runtime/facts.js";
 import type { RoleConfig } from "./config.js";
@@ -83,6 +84,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
       const route_exchanges = create_exchange_route(db, legacy.success ? legacy.data : null, network => get_hyperliquid_target(sources, network));
       const route_model_config = create_model_config_route(db, config.HRAFN_CONFIG_DIR);
       const route_model_provider = create_model_provider_route(db, config.HRAFN_CONFIG_DIR, route_model_config);
+      const generations = new SessionGenerations();
       const previews = config.HRAFN_SESSION_MESSAGES_STREAM ? new SessionPreviews() : undefined;
       const route_market_candles = create_market_candles_route(market, shutdown.signal);
       const stop_http = api.kind === "enabled" ? await start_http(api, async request => {
@@ -95,7 +97,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
         if (!api_auth) reject_http(401, "UNAUTHORIZED");
         if (request.pathname === market_live_path) return route_market_live(live_market, request);
         if (request.pathname === market_candles_path) return route_market_candles(request);
-        return route_api_request(db, request, telegram.poll_status, sessions, api_auth, telegram.access, previews);
+        return route_api_request(db, request, telegram.poll_status, sessions, api_auth, telegram.access, previews, generations);
       }, shutdown.signal) : undefined;
       const tasks: Promise<void>[] = [];
       using model_db = config.TOOL_RUNTIME_PORT ? new DatabaseSync(path, { timeout: 100 }) : undefined;
@@ -107,7 +109,7 @@ export async function start_core(config: Extract<RoleConfig, { kind: "core" }>, 
           stop_tools = await start_http({ kind: "enabled", host: loopback,
             port: config.TOOL_RUNTIME_PORT, auth_token: config.TOOL_RUNTIME_TOKEN },
             request => request.pathname === "/v1/model/invoke"
-              ? route_model_invocation(model_db, config.HRAFN_CONFIG_DIR, request, instance, !!api_auth, telegram.access, previews)
+              ? route_model_invocation(model_db, config.HRAFN_CONFIG_DIR, request, instance, !!api_auth, generations, telegram.access, previews)
               : route_tool_request(db, sessions, request, instance, !!api_auth, market, telegram.access), shutdown.signal);
         }
         if (!shutdown.signal.aborted) {

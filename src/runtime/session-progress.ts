@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { api_principal } from "../adapters/http/protocol.js";
+import { get_stoppable_session_input, http_session_input_owner } from "./session-stop.js";
 import { get_pending_model_call } from "../agent/loop.js";
 import type { SessionTool } from "../contracts/conversation.js";
 import { define_operation } from "../store/db-operation.js";
@@ -42,7 +43,7 @@ const tool_progress = z.object({
   finished_at_ms: z.int().nonnegative().nullable(),
 });
 
-type ProgressStage = "received" | "processing" | "failed" | "completed" | "withdrawn";
+type ProgressStage = "received" | "processing" | "failed" | "completed" | "withdrawn" | "stopped";
 
 function list_session_tool_progress(db: DatabaseSync, event_ref: string) {
   return db.prepare(`SELECT t.id AS tool_call_ref, t.tool_name, t.status, t.created_at AS started_at_ms,
@@ -85,20 +86,19 @@ export const session_progress_operations = {
   get_session_progress: define_operation("read", progress_request, (db, args) => {
     const { event_ref, scope_ref } = args;
     const input = db.prepare(`SELECT e.run_id, e.semantic_status, e.processing_json->>'$.kind' AS disposition
-      FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
-      JOIN trading_sessions s ON s.id=c.session_id AND s.status='active'
-      JOIN trading_systems system ON system.id=s.system_id AND system.status<>'archived'
-      WHERE e.id=? AND e.scope_id=? AND e.source='http' AND e.kind='user_message' AND e.principal_json=?`)
-      .get(event_ref, scope_ref, JSON.stringify(api_principal));
+      ${http_session_input_owner} AND e.id=? AND e.scope_id=?`)
+      .get(JSON.stringify(api_principal), event_ref, scope_ref);
     if (!input) return null;
     const received = input.run_id === null && input.semantic_status === "pending";
     const result = received ? { state: "pending" as const } : get_client_result.run(db, args);
     if (!result) return null;
     const stage: ProgressStage = input.disposition === "withdrawn_text" ? "withdrawn"
       : received ? "received" : result.state === "pending" ? "processing"
-        : result.state === "failed" ? "failed" : "completed";
+        : result.state === "failed" || result.state === "stopped" ? result.state : "completed";
+    const can_stop = stage === "processing" && input.semantic_status === "pending" && typeof input.run_id === "string"
+      && get_stoppable_session_input(db, input.run_id)?.event_ref === event_ref;
     const tools = stage === "withdrawn" ? [] : list_session_tool_progress(db, event_ref);
-    return { result: { ...result, progress: { stage, tools } },
+    return { result: { ...result, progress: { stage, tools, ...(can_stop && { can_stop }) } },
       preview_allowed: stage === "processing" && is_session_preview_authorized(db, args) };
   }),
 };

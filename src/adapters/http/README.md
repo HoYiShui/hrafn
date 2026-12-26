@@ -168,11 +168,17 @@
 }
 ```
 
-- `progress.stage` 为 `received`、`processing`、`failed`、`completed` 或 `withdrawn`。`state` 仍为 `pending`、`failed`、`no_reply` 或 `reply`。最终回复使用原有 `text` 和 `delivery`，失败仍可带 `notice`。
+- `progress.stage` 为 `received`、`processing`、`failed`、`completed`、`withdrawn` 或 `stopped`。`state` 为 `pending`、`failed`、`no_reply`、`reply` 或 `stopped`。最终回复使用 `text` 和 `delivery`，失败可带 `notice`。`stopped` 也会出现在普通结果和会话消息历史中。
 - `tools` 是完整快照，按开始时间和调用身份排序。同一次调用按 `tool_call_ref` 更新。列表来自 [Session 业务工具白名单](../../runtime/session-progress.ts)，包含行情、会话记录、提案、观察等工具。`label` 是可直接展示的固定名称，`status` 为 `running`、`succeeded`、`failed` 或 `response_lost`。运行中的 `finished_at_ms` 是 `null`。内部收尾 `record_input_processing` 不在列表中。
 - 在支持 Messages SSE 的隔离 Core 开发实例设置 `HRAFN_SESSION_MESSAGES_STREAM=true`。默认关闭。普通 `POST /v1/messages?scope=session:<session_ref>` 文本即可触发，无需附件。Core 使用 Session 选定的供应方，并在同一次上游调用中接受完整 JSON 或 Messages SSE。只有上游 `text_delta` 产生增量预览。若模型用 `record_input_processing` 提交回复，该正文随正式结果返回。
 - `preview` 是可选字段。`attempt` 是本次生成的不透明身份，`revision` 从 1 开始并随正文更新递增。`text` 是本次可展示正文的完整临时快照。新尝试替换旧尝试，字段缺失时清除旧预览。失败、撤回、授权变化、工具批次或 Core 重启均可能清除预览。只有结果 `state: "reply"` 的顶层 `text` 是权威正文。Core 中断后，已提交的结果仍可查询。若流式派发已登记但完整回复未提交，恢复时会报告失败并保留原输入和调用身份。
 - 在途可每 80–100 毫秒查一次，同一输入保持至多一个待完成查询。取消跟随后忽略先前查询的回包；同一 `attempt` 忽略较小的 `revision`。重连只查询原 ID 和 scope，无需重新发送。到达终态后用同一授权结果核对最终正文。
+
+### 停止生成
+
+进度中的 `can_stop: true` 表示当前 HTTP 输入可停止。用原 Bearer 令牌发送 `POST /v1/sessions/<session_ref>/messages/stop`，正文为 `{"request_id":"<原 Idempotency-Key>","event_ref":"<原收件回执的 event_ref>"}`。回执 `kind` 为 `stop_generation`，包含这三个身份字段。`state: "stopped"` 表示停止已持久化，重复停止原输入返回同一状态。`state: "inactive"` 表示输入已完成或当前不可停止。身份不匹配或不可访问返回 `404`。
+
+停止会中止 Core 当前的上游模型请求，并阻止旧 Run 租约写入迟到结果。已提交的工具效果和回执保留。订单提交与对账按原交易记录继续。连接中断后通过原请求身份查询结果或重发停止命令。
 
 普通客户端用 `POST /v1/sessions/<session_ref>` 提交 `withdraw_text` 或 `finish_text`。请求头带新的 `Idempotency-Key`，正文的 `input_ref` 填原收件回执的 `event_ref`。
 

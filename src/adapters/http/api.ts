@@ -11,6 +11,7 @@ import { health_choice } from "../../delivery/health.js";
 import type { Database } from "../../store/db.js";
 import { get_inbound_receipt, record_inbound_event, type IngressAuthorization } from "../../runtime/ingress.js";
 import type { SessionPreviews } from "../../runtime/session-preview.js";
+import type { SessionGenerations } from "../../runtime/session-stop.js";
 import { get_pending_text_notice } from "../../runtime/session-text.js";
 import { api_principal, is_discussion_input, post_user_message, request_id, scope_selector } from "./protocol.js";
 import { reject_http, type ApiRequest, type ApiResponse } from "./server.js";
@@ -66,7 +67,7 @@ async function get_session_history_page(sessions: SessionRuntime, request: ApiRe
 
 export async function route_api_request(
   db: Database, request: ApiRequest, poll: TelegramPollStatus, sessions: SessionRuntime, cursor_key: string, telegram?: TelegramAccess,
-  previews?: SessionPreviews,
+  previews?: SessionPreviews, generations?: SessionGenerations,
 ): Promise<ApiResponse> {
   const { method, pathname, has_query, search_params, signal } = request;
   const account_read = /^\/v1\/accounts\/([^/]+)\/read-authorization$/.exec(pathname);
@@ -91,6 +92,18 @@ export async function route_api_request(
   if (pathname === "/v1/sessions" && method === "GET") {
     if (has_query) reject_http(400, "INVALID_QUERY");
     return { status: 200, body: await db.execute("list_client_sessions", undefined, signal) };
+  }
+  const stop = /^\/v1\/sessions\/([^/]+)\/messages\/stop$/.exec(pathname);
+  if (stop && method === "POST" && !has_query) {
+    const body = z.strictObject({ request_id, event_ref: z.uuid() }).safeParse(await request.read_json());
+    const session = z.uuid().safeParse(stop[1]);
+    if (!session.success || !body.success) reject_http(400, "INVALID_STOP_TARGET");
+    if (!generations) reject_http(404, "NOT_FOUND");
+    const args = { session_ref: session.data, ...body.data };
+    const state = await db.execute("stop_session_input_if_current", args, signal);
+    if (!state) reject_http(404, "NOT_FOUND");
+    if (state === "stopped") generations.abort(args.event_ref);
+    return { status: 200, body: { kind: "stop_generation", ...args, state } };
   }
   const messages = /^\/v1\/sessions\/([^/]+)\/messages$/.exec(pathname);
   if (messages && method === "GET") {

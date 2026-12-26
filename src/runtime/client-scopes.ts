@@ -42,7 +42,7 @@ export const client_result_columns = `c.kind, e.semantic_status, r.status AS run
       AND NOT EXISTS (SELECT 1 FROM tool_calls call WHERE call.id=e.processing_json->>'$.tool_call_ref'
         AND r.error_json->>'$.kind'='access_denied' AND r.error_json->>'$.model_call_ref'=call.model_call_id)
   ) END AS replacement_readable,
-  json_extract(e.processing_json,'$.outcome.kind') AS outcome`;
+  json_extract(e.processing_json,'$.outcome.kind') AS outcome, e.processing_json->>'$.kind' AS disposition`;
 export const client_result_joins = `LEFT JOIN agent_runs r ON r.id=e.run_id
   LEFT JOIN outbox_messages o ON o.scope_id=e.scope_id AND o.operation='send' AND o.health_revision IS NULL
     AND o.dedupe_key=(CASE WHEN e.source='http' THEN 'http:reply:' ELSE 'telegram:reply:' END)||e.id
@@ -52,7 +52,7 @@ type ReplyDelivery = Omit<z.infer<typeof reply_delivery>, "status"> & { status: 
 export type ClientResult =
   | { state: "reply"; text: string; delivery: ReplyDelivery; chart_drawings?: ChartDrawing[]; notice?: never }
   | { state: "failed"; notice?: string; text?: never }
-  | { state: "no_reply" | "pending"; text?: never; notice?: never };
+  | { state: "no_reply" | "pending" | "stopped"; text?: never; notice?: never };
 
 export function project_client_result(db: DatabaseSync, row: Record<string, SQLOutputValue>,
   args: Omit<z.infer<typeof client_result_request>, "scope_ref">,
@@ -72,6 +72,7 @@ export function project_client_result(db: DatabaseSync, row: Record<string, SQLO
     return { state: "reply" as const, text, ...(drawings.length && { chart_drawings: drawings }),
       delivery: row.delivery === "api_available" ? { ...delivery, status: "available" as const } : delivery };
   }
+  if (row.disposition === "generation_stopped") return { state: "stopped" as const };
   if (row.outcome === "no_reply") return { state: "no_reply" as const };
   if (row.run_status === "failed" || row.input_failed === 1) {
     const notice = row.kind === "session" ? get_failed_text_notice(db, args.event_ref)

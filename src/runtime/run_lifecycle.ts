@@ -137,6 +137,10 @@ export function has_unfinished_steps(db: DatabaseSync, run: RunRef): boolean {
       JOIN checkpoints c ON c.id=m.input_checkpoint_id AND e.id=json_extract(c.state_json,'$.active_input_ref')
       WHERE f.run_id=s.run_id AND f.step_id=s.id AND json_extract(f.state_json,'$.kind')='session_input_failed'
         AND json_extract(f.state_json,'$.model_call_ref')=m.id AND e.run_id=s.run_id AND e.semantic_status='processed'))
+    AND NOT (s.status='failed' AND EXISTS (SELECT 1 FROM checkpoints c JOIN inbox_events e
+      ON e.id=c.state_json->>'$.active_input_ref' AND e.run_id=s.run_id
+      WHERE c.id=m.input_checkpoint_id AND e.semantic_status='processed'
+        AND e.processing_json->>'$.kind'='generation_stopped' AND e.processing_json->>'$.model_call_ref'=m.id))
     AND (s.status<>'succeeded' OR m.status<>'succeeded'
     OR (s.kind='model' AND (m.id IS NULL OR NOT EXISTS (
       SELECT 1 FROM checkpoints c WHERE c.run_id=s.run_id AND c.step_id=s.id AND c.schema_version=1

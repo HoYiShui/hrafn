@@ -7,6 +7,7 @@ import { client_scope_operations } from "../runtime/client-scopes.js";
 import { ingress_operations } from "../runtime/ingress.js";
 import { run_operations } from "../runtime/run_lifecycle.js";
 import { session_progress_operations } from "../runtime/session-progress.js";
+import { session_stop_operations } from "../runtime/session-stop.js";
 import { general_operations } from "../tool_runtime/general.js";
 import { get_database_info } from "./db-connection.js";
 import { exchange_connection_operations } from "./exchange-connections.js";
@@ -32,6 +33,7 @@ export const database_operations = {
   ...client_scope_operations,
   ...session_dialogue_operations,
   ...session_progress_operations,
+  ...session_stop_operations,
   ...health_operations,
   ...outbox_operations,
 } satisfies DbOperations;

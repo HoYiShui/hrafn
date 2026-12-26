@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { writeFileSync } from "node:fs";
+import { createServer, type ServerResponse } from "node:http";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
@@ -203,6 +205,58 @@ test("SIGKILL after running commits but before core receives dispatch: restart o
   assert.deepEqual(db.prepare("SELECT id FROM orders UNION ALL SELECT id FROM fills").all(), []);
   assert.deepEqual(await f.simulator.inspect(), empty_ledger);
   t.diagnostic("dispatch commit survived SIGKILL; 0 submit receipts, original attempt unknown after rebinding");
+});
+
+test("stopping generation preserves an unresolved order attempt and its reconciliation job", { timeout: 65_000 }, async t => {
+  const f = await start_fixture_for_tests(t, "normal");
+  const cut_core = await f.start_core("dispatch");
+  using db = new DatabaseSync(f.app.db, { readOnly: true, timeout: 500 });
+  const session = await f.open_session();
+  const item = await f.approve_order(session);
+  assert.equal((await wait_for_cut_for_tests(cut_core)).kind, "dispatch");
+  const attempt = get_attempt_for_tests(db, session, item);
+  await stop_role_for_tests(cut_core, "SIGKILL");
+  const reconciler = f.start_reconciler();
+  await wait_for_evidence("unknown original order", () => get_attempt_state_for_tests(db, attempt.id),
+    state => state.status === "response_lost" && state.reconciliation_outcome === "unknown");
+  await stop_role_for_tests(reconciler);
+  const order_state = get_attempt_state_for_tests(db, attempt.id);
+  const reconciliation = get_reconciliation_for_tests(db, attempt.id);
+  assert.deepEqual(await f.simulator.inspect(), empty_ledger);
+
+  let held: ServerResponse | undefined;
+  const provider = createServer(async (request, response) => {
+    for await (const _ of request) { /* Drain the model request without producing a reply. */ }
+    held = response;
+  });
+  provider.listen(0, "127.0.0.1");
+  await once(provider, "listening");
+  t.after(() => { provider.closeAllConnections(); provider.close(); });
+  const address = provider.address();
+  assert.ok(address && typeof address !== "string");
+  const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  await f.app.start(tools, entry);
+  const agent = run_entry_for_tests(entry, ["--roles=agent"], { ...tools, HRAFN_DB_PATH: f.app.db,
+    TEST_MODEL: "synthetic-stop", TEST_MODEL_KEY: randomUUID(), TEST_MODEL_URL: `http://127.0.0.1:${address.port}` });
+  t.after(async () => { if (agent.child.exitCode === null && agent.child.signalCode === null) await stop_role_for_tests(agent); });
+
+  const request_id = randomUUID();
+  const input = await f.app.api(`/v1/messages?scope=session:${session.session_ref}`, {
+    method: "POST", id: request_id, body: { text: "解释提交结果仍未知时如何查看原订单。" },
+  });
+  assert.equal(input.status, 201);
+  const { event_ref } = z.object({ event_ref: z.uuid() }).parse(await input.json());
+  const upstream = await wait_for_evidence("active model request", () => held, Boolean);
+  assert.ok(upstream);
+  const stopped = await f.app.api(`/v1/sessions/${session.session_ref}/messages/stop`, { method: "POST", body: { request_id, event_ref } });
+  assert.equal(stopped.status, 200);
+  assert.equal(z.object({ state: z.string() }).parse(await stopped.json()).state, "stopped");
+  await wait_for_evidence("aborted model request", () => upstream.destroyed, Boolean);
+
+  assert.deepEqual(get_attempt_for_tests(db, session, item), attempt);
+  assert.deepEqual(get_attempt_state_for_tests(db, attempt.id), order_state);
+  assert.deepEqual(get_reconciliation_for_tests(db, attempt.id), reconciliation);
+  assert.deepEqual(await f.simulator.inspect(), empty_ledger);
 });
 
 function get_submit_claim_for_tests(db: DatabaseSync, item: string) {

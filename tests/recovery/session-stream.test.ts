@@ -7,17 +7,114 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { read_messages_stream } from "../../src/adapters/llm/messages-stream.js";
+import { step_operations } from "../../src/agent/loop.js";
 import { chart_context_result, chart_drawing, chart_drawing_result } from "../../src/contracts/chart.js";
 import { get_session_tool_args_json, session_receipt } from "../../src/contracts/conversation.js";
+import { run_claim } from "../../src/runtime/run_lifecycle.js";
 import { SessionPreviews, session_preview_binding } from "../../src/runtime/session-preview.js";
+import { open_database } from "../../src/store/db.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 
 const model = "synthetic-messages-sse";
 const reply = z.object({ state: z.string(), event_ref: z.uuid(), text: z.string().optional(), chart_drawings: z.array(chart_drawing).optional(),
-  progress: z.object({ stage: z.string(), tools: z.array(z.unknown()), preview: z.strictObject({
+  progress: z.object({ stage: z.string(), tools: z.array(z.unknown()), can_stop: z.boolean().optional(), preview: z.strictObject({
     attempt: z.uuid(), revision: z.int().positive(), text: z.string(),
   }).optional() }) });
 type Snapshot = z.infer<typeof reply>;
+
+for (const stream of [true, false]) {
+  test(`stopping a current HTTP input aborts the provider and preserves the next input (stream=${stream})`, { timeout: 30_000 }, async t => {
+    const { app, db, create, next, requests, restart } = await setup(t, stream, "src/bootstrap/role-process.ts");
+    const input = await create("Stop generation", "stop-current");
+    const send_stop = (session = input.session_ref, event_ref = input.event_ref, request_id = "stop-current", authorized = true) =>
+      app.api(`/v1/sessions/${session}/messages/stop`, { method: "POST", body: { request_id, event_ref }, authorized });
+    const finish = (response: ServerResponse, text: string) => {
+      response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        id: randomUUID(), type: "message", role: "assistant", model, content: [{ type: "text", text }],
+        stop_reason: "end_turn", usage: { input_tokens: 8, output_tokens: 4 },
+      }));
+    };
+    const first = await next(0);
+    const other = await create("Other Session", "other-current");
+    const other_response = await next(1);
+    assert.equal((await send_stop(other.session_ref)).status, 404);
+    assert.equal((await send_stop(input.session_ref, other.event_ref)).status, 404);
+    assert.equal((await send_stop(input.session_ref, input.event_ref, "stop-current", false)).status, 401);
+    if (stream) {
+      first.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        id: randomUUID(), type: "message", role: "assistant", model, stop_reason: "tool_use",
+        content: [{ type: "tool_use", id: "list-before-stop", name: "list_watches", input: {} }],
+        usage: { input_tokens: 8, output_tokens: 4 },
+      }));
+    }
+    const next_id = "stop-next";
+    const next_input = await app.api(`/v1/messages?scope=${input.scope}`, { method: "POST", id: next_id, body: { text: "下一条问题" } });
+    assert.equal(next_input.status, 201);
+    const { event_ref: next_event } = z.object({ event_ref: z.uuid() }).parse(await next_input.json());
+    const held = stream ? await next(2) : first;
+    if (stream) {
+      const member = db.prepare("SELECT run_id FROM inbox_events WHERE id=?");
+      assert.equal(member.get(next_event)?.run_id, member.get(input.event_ref)?.run_id);
+      begin(held);
+      held.write(start_text() + text_delta(0, "预览即将停止。"));
+      await wait_for_snapshot(input.read, snapshot => snapshot.progress.preview?.text === "预览即将停止。");
+    }
+    const snapshot = await input.read();
+    assert.equal(snapshot.progress.can_stop, true);
+    const prior = db.prepare(`SELECT r.id run_ref,r.scope_id scope_ref,r.lease_owner,r.lease_expires_at lease_expires_at_ms,
+      r.claim_generation,m.id model_call_ref FROM inbox_events e JOIN agent_runs r ON r.id=e.run_id
+      JOIN agent_steps s ON s.run_id=r.id JOIN model_calls m ON m.step_id=s.id
+      JOIN checkpoints c ON c.id=m.input_checkpoint_id AND e.id=c.state_json->>'$.active_input_ref'
+      WHERE e.id=? AND m.status='running'`).get(input.event_ref)!;
+    const { scope_ref, model_call_ref, ...lease } = prior;
+    const late_reply = step_operations.record_model_reply.input.parse({
+      claim: run_claim.parse({ ...lease, scope: { kind: "session", scope_ref, session_ref: input.session_ref } }),
+      model_call_ref, reply: { response_json: "{}", tools: [] },
+    });
+    const close = once(held, "close");
+    assert.equal(z.object({ state: z.string() }).parse(await (await send_stop(input.session_ref, next_event, next_id)).json()).state, "inactive");
+    assert.equal(held.destroyed, false);
+    const accepted = await send_stop();
+    assert.equal(accepted.status, 200);
+    assert.equal(z.object({ state: z.string() }).parse(await accepted.json()).state, "stopped");
+    await Promise.race([close, delay(2000).then(() => assert.fail("Model provider did not observe a closed connection"))]);
+    assert.equal(held.writableFinished, false);
+    assert.equal(other_response.destroyed, false);
+    // Simulate a late provider completion after the host closed its stream.
+    held.end(stream ? block_stop(0) + stop() : "late provider reply");
+    const writer = await open_database(app.db);
+    try {
+      // The upstream reply can also race Stop before the HTTP connection closes.
+      await assert.rejects(writer.execute("record_model_reply", late_reply), /Invalid or expired Run claim/);
+    } finally { await writer.close(); }
+    const final = await input.read();
+    assert.equal(final.state, "stopped");
+    assert.equal(final.progress.stage, "stopped");
+    assert.equal(final.progress.preview, undefined);
+    assert.equal(final.progress.tools.length, Number(stream));
+    if (stream) assert.equal((final.progress.tools[0] as { status: string }).status, "succeeded");
+
+    const next_response = await next(stream ? 3 : 2);
+    assert.equal(z.object({ state: z.string() }).parse(await (await send_stop()).json()).state, "stopped");
+    assert.equal(next_response.destroyed, false);
+    finish(next_response, "下一条正常完成。");
+    finish(other_response, "其他会话正常完成。");
+    const next_path = `/v1/results/${next_id}?scope=${input.scope}&progress=1`;
+    const following = await wait_for_snapshot(async () => reply.parse(await (await app.api(next_path)).json()), row => row.state === "reply");
+    assert.equal(following.text, "下一条正常完成。");
+    assert.equal((await wait_for_snapshot(other.read, row => row.state === "reply")).text, "其他会话正常完成。");
+    assert.equal(z.object({ state: z.string() }).parse(await (await send_stop(input.session_ref, next_event, next_id)).json()).state, "inactive");
+    assert.equal(requests.length, stream ? 4 : 3);
+    assert.equal(db.prepare(`SELECT count(*) n FROM model_calls m JOIN checkpoints c ON c.id=m.input_checkpoint_id
+      WHERE c.state_json->>'$.active_input_ref'=?`).get(input.event_ref)?.n, stream ? 2 : 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+    await restart();
+    assert.equal(z.object({ state: z.string() }).parse(await (await app.api(input.legacy)).json()).state, "stopped");
+    const page = z.object({ messages: z.array(z.object({ result: z.object({ state: z.string() }) })) })
+      .parse(await (await app.api(`/v1/sessions/${input.session_ref}/messages?limit=50`)).json());
+    assert.deepEqual(page.messages.map(message => message.result.state), ["stopped", "reply"]);
+  });
+}
 
 function event(type: string, data: object = {}) {
   return `event: ${type}\r\ndata: ${JSON.stringify({ type, ...data })}\r\n\r\n`;
@@ -67,7 +164,13 @@ async function setup(t: TestContext, stream = true, entry = "src/bootstrap/main.
     TEST_MODEL_KEY: key, TEST_MODEL: model, TEST_MODEL_URL: `http://127.0.0.1:${address.port}`, TEST_MODEL_TIMEOUT: "6500" });
   t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
   async function next(index: number) {
-    await wait_for_for_tests(() => requests.length > index, 10000);
+    try { await wait_for_for_tests(() => requests.length > index, 10000); }
+    catch (error) {
+      const runs = db.prepare("SELECT status,error_json FROM agent_runs").all();
+      const models = db.prepare("SELECT status,error_json FROM model_calls").all();
+      const agent_status = agent.child.exitCode === null ? agent.stdout : (await agent.finished).stderr;
+      throw new Error(`Provider request ${index} missing: ${JSON.stringify({ runs, models, agent_status })}`, { cause: error });
+    }
     const request = requests[index]!;
     assert.equal(request.stream, stream);
     return request.response;

@@ -11,6 +11,7 @@ import { run_model_binding, type ModelSelection } from "../contracts/model-confi
 import { provider_test_timeout_ms } from "../contracts/model-provider.js";
 import { run_claim, verify_run_claim } from "../runtime/run_lifecycle.js";
 import type { SessionPreviews } from "../runtime/session-preview.js";
+import { http_session_input_owner, type SessionGenerations } from "../runtime/session-stop.js";
 import { run_transaction } from "../store/db-connection.js";
 import { is_database_busy } from "../store/db-protocol.js";
 import { get_effective_model_config } from "../store/model-config.js";
@@ -45,7 +46,7 @@ export async function test_provider_model(directory: string, selection: ModelSel
 }
 
 export async function route_model_invocation(db: DatabaseSync, directory: string, http: ApiRequest,
-  core_instance: string, api_enabled: boolean, telegram?: TelegramAccess, previews?: SessionPreviews) {
+  core_instance: string, api_enabled: boolean, generations: SessionGenerations, telegram?: TelegramAccess, previews?: SessionPreviews) {
   if (http.method !== "POST" || http.has_query) reject_http(404, "NOT_FOUND");
   const parsed = invocation.safeParse(await http.read_json());
   if (!parsed.success) reject_http(400, "INVALID_MODEL_CALL");
@@ -79,19 +80,25 @@ export async function route_model_invocation(db: DatabaseSync, directory: string
         return { kind: "response_lost" } as const;
       }
       const input_ref = access.input_ref;
-      if (previews && scope.kind === "session" && api_enabled && db.prepare(`SELECT 1 FROM inbox_events
-        WHERE id=? AND scope_id=? AND run_id=? AND source='http' AND kind='user_message' AND semantic_status='pending' AND principal_json=?`)
-        .get(input_ref, scope.scope_ref, run_ref, JSON.stringify(api_principal))) {
+      if (scope.kind === "session" && api_enabled && db.prepare(`SELECT 1 ${http_session_input_owner}
+        AND e.id=? AND e.scope_id=? AND e.run_id=? AND e.semantic_status='pending'`)
+        .get(JSON.stringify(api_principal), input_ref, scope.scope_ref, run_ref)) {
         const selection = binding.selection;
-        const target = open_provider_registry(directory).get_invocation_target(selection);
+        let target;
+        try { target = open_provider_registry(directory).get_invocation_target(selection); }
+        catch (error) {
+          if (previews) throw error;
+          return unavailable;
+        }
         if (!target) return unavailable;
-        http.signal.throwIfAborted();
-        record_model_stream_dispatch(db, run_ref, call.step_ref, model_call_ref, now);
-        return async () => {
-          const preview = previews.start(input_ref, { claim: { ...claim, scope }, model_call_ref });
-          try { return await send_messages(target, selection, call.request_json, "session", http.signal, preview.publish); }
-          finally { preview.close(); }
-        };
+        if (previews) http.signal.throwIfAborted();
+        if (previews) record_model_stream_dispatch(db, run_ref, call.step_ref, model_call_ref, now);
+        return () => generations.run(input_ref, async stop => {
+          const preview = previews?.start(input_ref, { claim: { ...claim, scope }, model_call_ref });
+          const signal = AbortSignal.any([http.signal, stop]);
+          try { return await send_messages(target, selection, call.request_json, "session", signal, preview?.publish); }
+          finally { preview?.close(); }
+        });
       }
       try { return invoke_model(directory, binding.selection, call.request_json, scope.kind, http.signal); }
       catch { return unavailable; }
