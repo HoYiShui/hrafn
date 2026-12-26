@@ -149,7 +149,12 @@ function is_model_memory_current(db: DatabaseSync, session: string, reader: Sess
   return status !== "stale";
 }
 
-function prepare_model_record_queries(db: DatabaseSync) {
+function has_memory_revisions(db: DatabaseSync, session: string, reader: SessionContextReader) {
+  return reader.has_memory_revisions ??= !!db.prepare(`SELECT 1 FROM context_records
+    WHERE session_id=? AND kind='memory' AND supersedes_id IS NOT NULL LIMIT 1`).get(session);
+}
+
+function prepare_model_record_queries(db: DatabaseSync, include_memory_predecessors: boolean) {
   // Assessment targets describe a historical judgment. Derivations still require current sources.
   const sources = db.prepare(`WITH RECURSIVE sources(id, historical_target) AS (
     SELECT :ref,0 UNION
@@ -166,11 +171,11 @@ function prepare_model_record_queries(db: DatabaseSync) {
     JOIN context_records r ON r.id=src.id AND r.kind<>'recap'
     JOIN context_records p ON p.id=l.target_record_id WHERE l.relation='derived_from' OR (
       r.content_json->>'$.model_assessment'=1 AND l.relation IN ('supports','contradicts'))
-    UNION
+    ${include_memory_predecessors ? `UNION
     SELECT p.id,1 FROM sources src JOIN context_records r ON r.id=src.id
     JOIN context_records p ON p.id=r.supersedes_id AND p.kind='memory' AND p.session_id=r.session_id
     WHERE r.kind='memory' AND r.source='agent' AND r.content_json->>'$.target.kind' IN ('replace','close')
-      AND r.content_json->>'$.target.record_ref'=p.id AND r.content_json->>'$.target.expected_revision'=p.revision
+      AND r.content_json->>'$.target.record_ref'=p.id AND r.content_json->>'$.target.expected_revision'=p.revision` : ''}
   ) SELECT r.id record_ref,r.kind,r.source,r.session_id,r.account_id,r.scope_json,sources.historical_target,
       CASE WHEN r.kind='recap' THEN r.content_json END recap_json,r.content_json->>'$.input_ref' input_ref,
       -- The agent writer persists exact versions in the body and a derived_from link per source record.
@@ -211,8 +216,8 @@ function prepare_model_record_queries(db: DatabaseSync) {
 }
 
 function is_model_record_readable(db: DatabaseSync, session: string, reader: SessionContextReader, record_ref: string, active?: string,
-  batch?: WatchCancellationBatch, { sources, matching_binding } = prepare_model_record_queries(db), validation = reader.validation,
-  history_at?: number, memory_successors?: ReadonlySet<string>) {
+  batch?: WatchCancellationBatch, { sources, matching_binding } = prepare_model_record_queries(db, has_memory_revisions(db, session, reader)),
+  validation = reader.validation, history_at?: number, memory_successors?: ReadonlySet<string>) {
   let grants: string | undefined;
   for (const row of sources.iterate({ ref: record_ref, active: active ?? null, history_at: history_at ?? null })) {
     if (row.session_id !== session || row.account_id !== null || row.matching_scope !== 1 || row.readable_origin !== 1
@@ -679,8 +684,7 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
   const checked_replies = new Set<string>();
   for (const { active, snapshot, model_call_ref, historical } of pending) {
     let memory_successors: ReadonlySet<string> | undefined;
-    if (model_call_ref && (reader.has_memory_revisions ??= !!db.prepare(`SELECT 1 FROM context_records
-      WHERE session_id=? AND kind='memory' AND supersedes_id IS NOT NULL LIMIT 1`).get(session))) {
+    if (model_call_ref && has_memory_revisions(db, session, reader)) {
       const view_key = `${model_call_ref}:${historical}`;
       memory_successors = memory_views.get(view_key);
       if (!memory_successors) {
@@ -909,7 +913,7 @@ export function get_session_basis(db: DatabaseSync, session: string, active: str
   let queries: ReturnType<typeof prepare_model_record_queries> | undefined;
   for (const row of candidates.iterate(session, call?.model_call_ref ?? null)) {
     const ref = z.uuid().parse(row.record_ref);
-    queries ??= prepare_model_record_queries(db);
+    queries ??= prepare_model_record_queries(db, has_memory_revisions(db, session, reader));
     if (is_model_record_readable(db, session, reader, ref, active, batch, queries)) return { ...version, evidence_ref: ref };
   }
   return { ...version, evidence_ref: null };
