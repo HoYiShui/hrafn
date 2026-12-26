@@ -890,6 +890,42 @@ test("Model evidence resolves exact sources and targets before activating only d
   assert.equal(get_readable_record(app.db, app.session_ref, target, input_ref)?.successor_ref, null);
 });
 
+test("Session preserves both original branch memories after registering two observed outcomes", t => {
+  const app = setup_for_tests(t);
+  create_history_version(app);
+  const quotes = ["收回之后观察新区间", "跌破后再讨论趋势"];
+  const active = app.send(first, quotes.join("，"));
+  const claim = app.claim();
+  const list = app.reply(claim, [history_tool("list_watches", {}, "before-branches")]);
+  assert.deepEqual(history_result(app.commit(app.register(claim, list, 0))).watches, []);
+  assert.equal(app.complete(claim, list), "completed");
+  const saved = quotes.map((quote, index) => {
+    const batch = app.reply(claim, [history_tool("record_memory", {
+      target: { kind: "create" }, sources: [{ kind: "current_input" }], quote, content: quote,
+    }, "memory-" + index)]);
+    const result = app.commit(app.register(claim, batch, 0)).outcome;
+    assert.equal(result.kind, "accepted");
+    assert.equal(app.complete(claim, batch), "completed");
+    return z.object({ record_ref: z.uuid(), revision: z.int() }).parse(result.value);
+  });
+  const batch = app.reply(claim, quotes.map((purpose, index) => history_tool("register_watch", {
+    kind: "create", draft: { kind: "observation", purpose, condition: purpose,
+      trigger: { kind: "candle_close", instrument: "BTC", interval: index === 0 ? "1d" : "1h" } },
+  }, "watch-" + index)));
+  for (const i of [0, 1]) {
+    const result = app.commit(app.register(claim, batch, i)).outcome;
+    assert.equal(result.kind, "accepted");
+    for (const ref of saved) assert.ok(get_readable_record(app.db, app.session_ref, ref, active));
+  }
+  assert.equal(app.complete(claim, batch), "completed");
+  const next = app.prepare(claim, app.access(claim));
+  assert.equal(next.kind, "model");
+  const context = JSON.parse(JSON.parse(next.model.request_json).messages[0].content).context;
+  assert.equal(context.watch_registrations.length, 2);
+  assert.equal(context.memory_failure, undefined);
+  assert.equal(app.db.prepare("SELECT COUNT(*) n FROM context_records WHERE kind='memory'").get()?.n, 2);
+});
+
 for (const mode of ["regenerate", "cancel before regeneration", "cancel after regeneration", "revoke after regeneration"] as const) {
   test(`Session Watch registration receipts ${mode} with the active input`, t => {
     const app = setup_for_tests(t);

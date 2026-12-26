@@ -716,7 +716,7 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
       if (!("input_ref" in value) || value.input_ref !== active) return false;
       return is_session_history_snapshot_current(db, session, value, {
         read_record, is_reply_current: ref => { quoted.add(ref); return true; },
-      }, batch, memory_successors);
+      }, batch, memory_successors, model_call_ref ? { historical, model_call_ref } : undefined);
     }
     if (!is_history_current(snapshot)) return false;
     if (typeof snapshot === "object" && snapshot !== null && "previous_watch_chart" in snapshot

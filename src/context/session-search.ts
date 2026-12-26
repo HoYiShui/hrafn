@@ -454,7 +454,7 @@ export function list_input_watch_registrations(db: DatabaseSync, session: string
 }
 
 function list_watches(db: DatabaseSync, session: string, { limit = default_limit, offset = 0, kind, status }:
-  Extract<SessionHistoryQuery, { tool_name: "list_watches" }>["args"], batch?: WatchCancellationBatch) {
+  Extract<SessionHistoryQuery, { tool_name: "list_watches" }>["args"], batch?: WatchCancellationBatch, prior_page?: { input_ref: string; snapshot: string; by: string | null }) {
   // Reconstruct this batch's input page before filtering and pagination. A later revision invalidates the receipt's match.
   const rows = db.prepare(`WITH watch_page_source AS (
     SELECT w.id watch_ref,w.kind,
@@ -466,9 +466,20 @@ function list_watches(db: DatabaseSync, session: string, { limit = default_limit
     FROM watches w JOIN system_versions v ON v.id=w.pinned_version_id AND v.system_id=w.system_id
     ${watch_cancellation_join}
     WHERE w.session_id=:session AND (:kind IS NULL OR w.kind=:kind)
+      AND (:prior_page IS NULL OR NOT EXISTS (
+        SELECT 1 FROM tool_calls r JOIN tool_calls q ON q.input_id=r.input_id AND q.rowid<r.rowid
+        JOIN agent_steps rs ON rs.id=r.step_id JOIN agent_steps qs ON qs.id=q.step_id AND qs.run_id=rs.run_id
+        JOIN inbox_events e ON e.id=r.input_id AND e.run_id=rs.run_id
+        WHERE r.tool_name='register_watch' AND r.status='succeeded' AND r.canonical_call_id IS NULL
+          AND (:by IS NULL OR (r.model_call_id=:by AND rs.status='running' AND w.revision=1 AND w.status='pending'))
+          AND r.input_id=:owner AND r.input_id=w.registration_json->>'$.input_ref' AND r.result_json->>'$.watch_ref'=w.id
+          AND w.kind='observation' AND r.result_json->>'$.registration'='pending'
+          AND r.result_json->>'$.revision'=1 AND w.revision>=1
+          AND q.tool_name='list_watches' AND q.status='succeeded' AND q.result_json->>'$.context_json'=:prior_page))
   ) SELECT * FROM watch_page_source WHERE :status IS NULL OR status=:status
     ORDER BY created_at_ms DESC,watch_ref DESC LIMIT :limit OFFSET :offset`)
-    .all({ session, kind: kind ?? null, status: status ?? null, limit: limit + 1, offset,
+    .all({ session, owner: prior_page?.input_ref ?? null, prior_page: prior_page?.snapshot ?? null,
+      by: prior_page?.by ?? null, kind: kind ?? null, status: status ?? null, limit: limit + 1, offset,
       model: batch?.model_call_ref ?? null, cancellation_input: batch?.input_ref ?? null });
   return { watches: rows.slice(0, limit), truncated: rows.length > limit };
 }
@@ -508,7 +519,7 @@ export function get_history_recall(db: DatabaseSync, session: string, active: st
 }
 
 export function get_session_history_result(db: DatabaseSync, session: string, active: string, query: SessionHistoryQuery,
-  reader: HistoryReader, batch?: WatchCancellationBatch) {
+  reader: HistoryReader, batch?: WatchCancellationBatch, prior_page?: { input_ref: string; snapshot: string; by: string | null }) {
   const scope = query.tool_name === "search_context" ? get_search_scope(db, session, active) : get_query_scope(db, session, active);
   if (!scope) return;
   if (query.tool_name === "search_context") return get_search_result(db, scope, query.args, reader);
@@ -518,7 +529,7 @@ export function get_session_history_result(db: DatabaseSync, session: string, ac
   switch (query.tool_name) {
     case "list_episodes": return { ...metadata, ...list_episodes(db, session, grants, query.args) };
     case "get_episode": return { ...metadata, ...get_episode(db, scope, grants, query.args.episode_ref, reader.read_record) };
-    case "list_watches": return { ...metadata, ...list_watches(db, session, query.args, batch) };
+    case "list_watches": return { ...metadata, ...list_watches(db, session, query.args, batch, prior_page) };
   }
 }
 
@@ -546,7 +557,8 @@ function are_search_matches_current(db: DatabaseSync, scope: QueryScope, args: S
 }
 
 export function is_session_history_snapshot_current(db: DatabaseSync, session: string, snapshot: unknown, reader: HistoryReader,
-  batch?: WatchCancellationBatch, memory_successors?: ReadonlySet<string>) {
+  batch?: WatchCancellationBatch, memory_successors?: ReadonlySet<string>,
+  origin?: { historical: boolean; model_call_ref: string }) {
   if (typeof snapshot !== "object" || snapshot === null || !("history_query" in snapshot)) return true;
   const saved = session_history_snapshot.safeParse(snapshot);
   if (!saved.success) return false;
@@ -562,5 +574,11 @@ export function is_session_history_snapshot_current(db: DatabaseSync, session: s
     return JSON.stringify({ history_query, input_ref, access_digest,
       ...search_legacy_context(db, scope, history_query.args, reader.read_record, memory_successors) }) === JSON.stringify(snapshot);
   }
-  return JSON.stringify(get_session_history_result(db, session, input_ref, history_query, reader, batch)) === JSON.stringify(snapshot);
+  const encoded = JSON.stringify(snapshot);
+  if (JSON.stringify(get_session_history_result(db, session, input_ref, history_query, reader, batch)) === encoded) return true;
+  // A lookup that predates our own pending registrations remains a valid provenance check.
+  // Do not replay this page to the model as the current list, or ignore external mutations.
+  return history_query.tool_name === "list_watches" && !!origin
+    && JSON.stringify(get_session_history_result(db, session, input_ref, history_query, reader, batch,
+      { input_ref, snapshot: encoded, by: origin.historical ? null : origin.model_call_ref })) === encoded;
 }
