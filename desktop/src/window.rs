@@ -89,6 +89,8 @@ macro_rules! window_replay_fixture {
                     "index": self.current, "ready": s.ready, "loading": s.market_loading,
                     "history": s.history_chart.is_some(), "chart": chart,
                     "messages": s.conversation.messages.len(),
+                    "disconnected": s.result_poll.disconnected,
+                    "open_receipts": s.conversation.messages.iter().filter(|m| m.evidence_open && m.receipt_open).map(|m| m.id()).collect::<Vec<_>>(),
                     "dialogue_target": s.conversation.messages.iter().find(|m| self.is_question_target(self.current, m.id())).map(|m| m.id()),
                     "expanded_evidence": s.conversation.messages.iter().filter(|m| m.evidence_open).map(|m| {
                         serde_json::json!({"input": m.id(), "reply": m.evidence.reply_ref,

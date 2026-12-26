@@ -43,6 +43,7 @@ let phase = 'authorized';
 let legacy = false;
 let oldEvidenceAllowed = true;
 let olderReads = 0;
+let resultReads = 0;
 let writes = 0;
 let invalidAuth = 0;
 const server = createServer((req, res) => {
@@ -98,6 +99,7 @@ const server = createServer((req, res) => {
   }
   if (url.pathname.startsWith('/v1/results/')) {
     if (phase === 'revoked') return send({}, 403);
+    resultReads++;
     const event_ref = url.pathname.endsWith('synthetic-2') ? earlier : later;
     return send({ kind: 'result', event_ref, ...result });
   }
@@ -117,7 +119,11 @@ async function inspect(...commands) {
   for (;;) {
     const { done, value } = await lines.next();
     assert(!done, 'Window closed before reporting state');
-    if (value.startsWith('CHART ')) return JSON.parse(value.slice(6));
+    if (value.startsWith('CHART ')) {
+      const state = JSON.parse(value.slice(6));
+      if (resultReads > 0 && phase === 'authorized') assert.equal(state.disconnected, false, 'online result reads stay connected');
+      return state;
+    }
   }
 }
 async function until(accept, label) {
@@ -133,9 +139,13 @@ async function until(accept, label) {
 const frames = [];
 const shot = (name) => { frames.push(name); return `shot,${name}`; };
 try {
-  await until(s => s.ready && s.messages === 1 && s.chart?.fills.some(row => row[0] === fill), 'ready with authorized fill');
+  await until(s => resultReads > 0 && s.ready && s.messages === 1 && s.chart?.fills.some(row => row[0] === fill), 'online with authorized fill and result');
   let opened = await inspect(`button,dialogue-evidence-${later}`, shot('01-memory-and-receipt'));
   assert.deepEqual(opened.expanded_evidence, [{ input: later, reply, memories: [['saved', 2, newQuote]] }]);
+  assert.deepEqual(opened.open_receipts, []);
+  const credentials = await inspect(`button,dialogue-receipt-${later}`, shot('01b-technical-identifiers'));
+  assert.deepEqual(credentials.open_receipts, [later]);
+  assert.deepEqual((await inspect(`button,dialogue-receipt-${later}`)).open_receipts, []);
   await inspect(`button,memory-source-${newMemory}-0`);
   await until(s => s.dialogue_target === earlier && s.messages === 2, 'jump to paged original');
   assert(olderReads > 0);
@@ -169,7 +179,7 @@ try {
   assert.deepEqual([writes, invalidAuth], [0, 0]);
   child.stdin.end();
   assert.deepEqual(await exit, [0, null]);
-  console.log(JSON.stringify({ frames: resolve(root, 'frames'), checks: frames, olderReads, writes, invalidAuth }));
+  console.log(JSON.stringify({ frames: resolve(root, 'frames'), checks: frames, olderReads, resultReads, writes, invalidAuth }));
 } finally {
   child.kill();
   server.close();

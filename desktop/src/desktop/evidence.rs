@@ -22,8 +22,7 @@ impl Desktop {
         } else {
             format!("记忆与凭据 · {}", message.evidence.memories.len())
         };
-        let id = format!("dialogue-evidence-{event}");
-        let toggle = button(p, id.clone(), false)
+        let toggle = button(p, format!("dialogue-evidence-{event}"), false)
             .role(Role::Button)
             .aria_expanded(open)
             .h(px(25.))
@@ -42,6 +41,7 @@ impl Desktop {
                         .find(|(_, message)| message.id() == event)
                     {
                         message.evidence_open = !message.evidence_open;
+                        message.receipt_open = false;
                         conversation.scroll.remeasure_items(row..row + 1);
                         app.invalidate_timeline(index, cx);
                     }
@@ -62,60 +62,136 @@ impl Desktop {
             .border_1()
             .border_color(rgb(p.border))
             .p(px(10.))
-            .child(evidence_meta(
-                p,
-                format!("收件 · 会话消息 {}", identity.seq),
-            ))
-            .child(evidence_meta(p, format!("输入 {}", identity.event_ref)))
-            .child(evidence_meta(p, format!("请求 {}", identity.request_id)))
-            .when_some(message.evidence.reply_ref, |details, reply| {
-                details.child(evidence_meta(p, format!("原回复 · 已提供给桌面 {reply}")))
-            })
-            .children(message.evidence.memories.iter().map(|memory| {
-                let status = match memory.state.as_str() {
-                    "revised" => "已有修订",
-                    "closed" => "已关闭",
-                    _ => "已保存",
-                };
-                let refs = memory
-                    .sources
+            .children(
+                message
+                    .evidence
+                    .memories
                     .iter()
-                    .filter(|source| source.event_ref != event)
-                    .map(|source| ("查看来源消息", *source))
-                    .chain(memory.previous.map(|source| ("查看上一版", source)))
-                    .chain(memory.successor.map(|source| ("查看修订", source)));
-                div()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.))
-                    .border_t_1()
-                    .border_color(rgb(p.border))
-                    .pt(px(8.))
-                    .child(evidence_meta(
-                        p,
-                        format!("记忆 · 第 {} 版 · {status}", memory.revision),
-                    ))
-                    .when_some(memory.quote.as_ref(), |body, quote| {
-                        body.child(evidence_meta(p, "用户原话"))
-                            .child(evidence_text(p, quote.clone()))
-                    })
-                    .child(evidence_meta(p, "保存的判断"))
-                    .child(evidence_text(p, memory.content.clone()))
-                    .child(row().flex_wrap().gap(px(4.)).children(refs.enumerate().map(
-                        |(n, (label, source))| {
-                            source_button(
+                    .enumerate()
+                    .map(|(n, memory)| {
+                        let status = match memory.state.as_str() {
+                            "revised" => "已有修订",
+                            "closed" => "已关闭",
+                            _ => "已保存",
+                        };
+                        let refs = memory
+                            .sources
+                            .iter()
+                            .filter(|source| source.event_ref != event)
+                            .map(|source| ("查看来源消息", *source))
+                            .chain(memory.previous.map(|source| ("查看上一版", source)))
+                            .chain(memory.successor.map(|source| ("查看修订", source)));
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .when(n > 0, |body| {
+                                body.border_t_1().border_color(rgb(p.border)).pt(px(8.))
+                            })
+                            .when_some(memory.quote.as_ref(), |body, quote| {
+                                body.child(evidence_meta(p, "用户原话"))
+                                    .child(evidence_text(p, quote.clone()))
+                            })
+                            .child(evidence_meta(p, "保存的判断"))
+                            .child(evidence_text(p, memory.content.clone()))
+                            .child(evidence_meta(
                                 p,
-                                format!("memory-source-{}-{n}", memory.record_ref),
-                                label,
-                                source,
-                                index,
-                                desktop,
-                            )
-                        },
-                    )))
-            }));
+                                format!("第 {} 版 · {status}", memory.revision),
+                            ))
+                            .child(row().flex_wrap().gap(px(4.)).children(refs.enumerate().map(
+                                |(n, (label, source))| {
+                                    source_button(
+                                        p,
+                                        format!("memory-source-{}-{n}", memory.record_ref),
+                                        label,
+                                        source,
+                                        index,
+                                        desktop,
+                                    )
+                                },
+                            )))
+                    }),
+            )
+            .child(self.render_dialogue_receipt(index, identity, message, desktop, p));
         Some(control.child(details))
+    }
+
+    fn render_dialogue_receipt(
+        &self,
+        index: usize,
+        identity: &super::conversation::MessageIdentity,
+        message: &Message,
+        desktop: &Entity<Self>,
+        p: &'static Palette,
+    ) -> Div {
+        let event = identity.event_ref;
+        let desktop = desktop.clone();
+        let open = message.receipt_open;
+        let toggle = button(p, format!("dialogue-receipt-{event}"), false)
+            .role(Role::Button)
+            .aria_expanded(open)
+            .h(px(24.))
+            .pl(px(0.))
+            .text_size(px(12.))
+            .child(if open { "▾" } else { "▸" })
+            .child("技术标识")
+            .on_click(move |_, _, cx| {
+                desktop.update(cx, |app, cx| {
+                    let conversation = &mut app.sessions[index].conversation;
+                    if let Some((row, message)) = conversation
+                        .messages
+                        .iter_mut()
+                        .enumerate()
+                        .find(|(_, message)| message.id() == event && message.evidence_open)
+                    {
+                        message.receipt_open = !message.receipt_open;
+                        conversation.scroll.remeasure_items(row..row + 1);
+                        app.invalidate_timeline(index, cx);
+                    }
+                });
+            });
+        let label = if message.evidence.reply_ref.is_some() {
+            "收件与原回复可核对"
+        } else {
+            "收件可核对"
+        };
+        div()
+            .min_w_0()
+            .border_t_1()
+            .border_color(rgb(p.border))
+            .pt(px(5.))
+            .child(
+                row()
+                    .gap(px(8.))
+                    .flex_wrap()
+                    .child(toggle)
+                    .child(evidence_meta(p, label)),
+            )
+            .when(open, |panel| {
+                panel.child(
+                    div()
+                        .min_w_0()
+                        .rounded(px(6.))
+                        .bg(rgb(p.subtle))
+                        .p(px(7.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(evidence_meta(p, format!("会话消息 {}", identity.seq)))
+                        .child(evidence_meta(p, format!("输入 {event}")))
+                        .child(evidence_meta(p, format!("请求 {}", identity.request_id)))
+                        .when_some(message.evidence.reply_ref, |details, reply| {
+                            details.child(evidence_meta(p, format!("原回复 {reply}")))
+                        })
+                        .children(message.evidence.memories.iter().map(|memory| {
+                            evidence_meta(
+                                p,
+                                format!("第 {} 版记忆 {}", memory.revision, memory.record_ref),
+                            )
+                        })),
+                )
+            })
     }
 
     fn open_dialogue_source(
