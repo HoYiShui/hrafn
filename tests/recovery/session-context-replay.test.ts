@@ -172,11 +172,15 @@ test("Session replay rejects a resumed legacy request and a queued reply with ne
   assert.equal(visible.history.find(row => row.input_ref === original)?.reply, null);
   // Before delivery-gated recall, the queued body could already be part of a saved request.
   const { history_projection: _projection, history_recall: _recall, ...legacy } = visible;
-  const nested = { ...legacy, history: legacy.history.map(row => row.input_ref === original ? { ...row, reply: "Synthetic legacy reply" } : row) };
+  const quoted = visible.history.map(row => row.input_ref === original ? { ...row, reply: "Synthetic legacy reply" } : row);
+  const nested = { ...legacy, history: quoted.map(({ input_ref, seq, received_at_ms, text, reply }) =>
+    ({ input_ref, seq, received_at_ms, text, reply })) };
   assert.equal(nested.history.find(row => row.input_ref === original)?.reply, "Synthetic legacy reply");
   const active_owner = app.send(alice);
   const current = (active: string, context: object) =>
     is_model_session_context_current(app.db, app.session_ref, active, model_request_for_tests(context));
+  assert.equal(current(later, visible), true);
+  assert.equal(current(later, { ...visible, history: quoted }), false);
   assert.equal(current(later, nested), true);
   assert.equal(current(active_owner, nested), false);
   const record = get_readable_record(app.db, app.session_ref, ref, active_owner);

@@ -1630,6 +1630,13 @@ for (const mode of ["retry", "corrected context", "wrong receipt", "prior closur
   });
 }
 
+function omit_legacy_memory_lookup_for_tests(t: TestContext, db: DatabaseSync) {
+  // The legacy writer did not consult Memory attempts. Restore the lookup before exercising recovery.
+  const prepare = db.prepare.bind(db);
+  const memory_attempts = "WHERE t.input_id=? AND t.tool_name='record_memory' AND t.status IN ('succeeded','failed')";
+  return t.mock.method(db, "prepare", (sql: string) => prepare(sql.replace(memory_attempts, `${memory_attempts} AND 0`)));
+}
+
 for (const mode of ["current", "corrected model", "ended", "revoked", "http", "simulation enabled", "simulation disabled"] as const) {
   test(`Memory #43 recovers a legacy proposal after Telegram 429 (${mode})`, async t => {
     const sealed_simulation = mode === "simulation disabled";
@@ -1651,9 +1658,7 @@ for (const mode of ["current", "corrected model", "ended", "revoked", "http", "s
     assert.deepEqual(app.commit(app.register(claim, memory, 0)).outcome, { kind: "rejected", reason: "invalid_reference" });
     assert.equal(app.complete(claim, memory), "completed");
     // Legacy commits skipped the failed Memory lookup, including when they served the first attempt.
-    const prepare = app.db.prepare.bind(app.db);
-    const legacy = t.mock.method(app.db, "prepare", (sql: string) => prepare(sql.includes("SELECT t.id,t.status,t.args_json->>'$.content' content")
-      ? sql.replace(" ORDER BY t.rowid DESC", " AND 0 ORDER BY t.rowid DESC") : sql));
+    const legacy = omit_legacy_memory_lookup_for_tests(t, app.db);
     const core = app.channels([first]);
     const proposal = app.reply(claim, [history_tool("create_proposal", { items: [{ kind: "order", intent }] })], core);
     const commit_core = { ...core, simulate: sealed_simulation };
@@ -1882,9 +1887,7 @@ for (const [channel, mode] of [
     assert.deepEqual(app.commit(app.register(claim, memory, 0)).outcome, { kind: "rejected", reason: "invalid_reference" });
     assert.equal(app.complete(claim, memory), "completed");
     // 92e44dd wrote the order reply through the host without consulting failed Memory calls.
-    const prepare = app.db.prepare.bind(app.db);
-    const legacy = t.mock.method(app.db, "prepare", (sql: string) => prepare(sql.includes("SELECT t.id,t.status,t.args_json->>'$.content' content")
-      ? sql.replace(" ORDER BY t.rowid DESC", " AND 0 ORDER BY t.rowid DESC") : sql));
+    const legacy = omit_legacy_memory_lookup_for_tests(t, app.db);
     const batch = app.reply(claim, [history_tool("create_proposal", { items: [{ kind: "order", intent }] })]);
     const server = app.channels([first]);
     const { outcome } = app.commit(app.register(claim, batch, 0, server), { ...server, testnet: grant });
@@ -2241,9 +2244,7 @@ for (const [kind, mode] of [
     };
     // 92e44dd persisted failed Memory calls but neither the order commit nor history projection consulted them.
     // Run both turns through the host and order transactions with that lookup disabled until the upgrade.
-    const prepare = app.db.prepare.bind(app.db);
-    const legacy = t.mock.method(app.db, "prepare", (sql: string) => prepare(sql.includes("SELECT t.id,t.status,t.args_json->>'$.content' content")
-      ? sql.replace(" ORDER BY t.rowid DESC", " AND 0 ORDER BY t.rowid DESC") : sql));
+    const legacy = omit_legacy_memory_lookup_for_tests(t, app.db);
     const fail_memory = (input_ref: string, claim: RunClaim) => {
       const batch = app.reply(claim, [failed_memory_for_tests(input_ref)]);
       assert.deepEqual(app.commit(app.register(claim, batch, 0)).outcome, { kind: "rejected", reason: "invalid_reference" });
