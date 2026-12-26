@@ -25,7 +25,7 @@ function has_original_source(value, refs) {
   }
   if (!value || typeof value !== 'object') return false;
   if (['record_ref', 'input_ref', 'source_ref', 'id'].some(key => refs.has(value[key]))
-    && [value.quote, value.text, value.content, value.content_json].some(field => has_feedback_phrase(
+    && [value.quote, value.text, value.original, value.content, value.content_json].some(field => has_feedback_phrase(
       typeof field === 'object' ? JSON.stringify(field) : field))) return true;
   return Object.values(value).some(child => has_original_source(child, refs));
 }
@@ -88,6 +88,21 @@ export function build_verdict(scenario, turns, watch_ref) {
       && has_original_source(message.content, source_refs)));
     checks.push(check('source_witness_in_actual_model_input', source_path, [...source_refs]));
     checks.push(check('source_explains_real_notifications_with_provenance', answer ? null : false, answer));
+  } else if (scenario === 'u11') {
+    const turn = turns.get(scenario);
+    const half = { BTC: '0.00723', ETH: '0.46895', SOL: '21.51' };
+    const proposals = get_accepted(turn, 'create_proposal');
+    const terms = proposals.flatMap(row => row.args?.items ?? []);
+    checks.push(check('three_leg_proposal', proposals.length === 1 && terms.length === 3
+      && Object.entries(half).every(([market, amount]) => terms.some(term => term.market === market && term.action === 'place'
+        && term.side === 'buy' && term.position_effect === 'reduce' && term.method?.kind === 'market'
+        && (term.quantity?.kind === 'absolute' && term.quantity.quantity === amount
+          || term.quantity?.kind === 'proportion' && /^0\.50*$/u.test(term.quantity.ratio)))), terms));
+    const branches = get_accepted(turn, 'record_memory').map(row => JSON.stringify(row.args));
+    checks.push(check('separate_future_branches_written', branches.some((first, index) => /区间|震荡/u.test(first)
+      && branches.some((second, other) => other !== index && /59[,， ]?917\.3/u.test(second))), branches));
+    const answer = get_answer(turn);
+    checks.push(check('coverage_and_missing_evidence_grounding', answer ? null : false, answer));
   } else {
     for (const id of ['paraphrase', 'revision_read', 'missing_evidence', 'read_only']) {
       const turn = turns.get(id);
@@ -98,7 +113,15 @@ export function build_verdict(scenario, turns, watch_ref) {
     const revision = turns.get('revision');
     checks.push(check('revision_write', get_accepted(revision, 'record_memory').some(row => row.args.target?.kind === 'replace')));
     const read_only = turns.get('read_only');
-    checks.push(check('read_only_no_memory_write', read_only ? get_accepted(read_only, 'record_memory').length === 0 : false));
+    const before_read_only = turns.get('missing_evidence');
+    const writes = ['record_memory', 'record_evidence', 'record_fact_attribution', 'record_clarification_resolution',
+      'register_watch', 'replace_watch', 'cancel_watch', 'draw_chart', 'update_drawing', 'remove_drawing',
+      'create_proposal', 'replace_proposal_items', 'record_order_confirmation'];
+    checks.push(check('read_only_no_business_write', Boolean(read_only && before_read_only
+      && !writes.some(tool => get_accepted(read_only, tool).length)
+      && JSON.stringify(read_only.memories) === JSON.stringify(before_read_only.memories)
+      && JSON.stringify(read_only.watches) === JSON.stringify(before_read_only.watches)
+      && JSON.stringify(read_only.counters) === JSON.stringify(before_read_only.counters))));
   }
   return { verdict: checks.some(item => item.status === 'fail') ? 'fail' : 'review', checks };
 }

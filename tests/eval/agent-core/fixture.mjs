@@ -19,12 +19,12 @@ export async function create_fixture(worktree, database, channel) {
   const principal = { kind: 'user', id: channel === 'http' ? 'api-operator' : '42' };
   const load = path => import(pathToFileURL(resolve(worktree, 'src', path)).href);
   const [{ database_operations }, { session_operations }, { market_watch_operations }, { run_transaction },
-    { send_messages }, { market_watch_source, market_watch_reply }, http, { run_outbox }] = await Promise.all([
+    { send_messages }, { market_watch_source, market_watch_reply }, http, { run_outbox }, { execution_operations }] = await Promise.all([
     load('store/db-operations.ts'), load('tool_runtime/session.ts'), load('watch/market.ts'),
     load('store/db-connection.ts'), load('adapters/llm/messages.ts'), load('contracts/watch.ts'), load('adapters/http/protocol.ts'),
-    load('delivery/outbox-worker.ts'),
+    load('delivery/outbox-worker.ts'), load('trading/execution.ts'),
   ]);
-  const operations = { ...database_operations, ...session_operations, ...market_watch_operations };
+  const operations = { ...database_operations, ...session_operations, ...market_watch_operations, ...execution_operations };
   let db = new DatabaseSync(database);
   db.exec(readFileSync(resolve(worktree, 'src/store/schema.sql'), 'utf8'));
   let core = { api_enabled: channel === 'http', core_instance: randomUUID(), telegram: channel === 'http' ? null : telegram };
@@ -151,7 +151,44 @@ export async function create_fixture(worktree, database, channel) {
     return { event, delivery, memories, counters, watches };
   }
 
+  function get_market_result(request, registration) {
+    const query = registration?.kind === 'chart_market_query' ? registration.market_request : request.args;
+    const identity = { ...market, instrument: query.instrument, observed_at_ms: tick };
+    if (request.tool_name === 'get_market_snapshot') {
+      return { ...identity, kind: 'market_snapshot', basis: 'perpetual_asset_context_and_l2', status: 'unavailable', reason: 'disabled' };
+    }
+    if (request.tool_name !== 'get_candles' && registration?.kind !== 'chart_market_query') return undefined;
+    return { ...identity, kind: 'candles', basis: 'perpetual_trade_ohlcv', interval: query.interval,
+      as_of_ms: query.as_of_ms ?? tick, requested_count: query.limit ?? 20, source_time_ms: null, status: 'unavailable', reason: 'disabled' };
+  }
+
+  function record_u11_account() {
+    const proposed = post({ kind: 'account_bind', account_ref: 'demo-open' });
+    const confirmed = post(proposed.approve);
+    const binding = execute('list_due_simulated_accounts', confirmed.binding_ref).find(item => item.session_ref === session_ref);
+    assert.ok(binding, 'synthetic account binding did not activate');
+    const positions = [
+      { market: 'BTC', side: 'short', quantity: '0.01446' }, { market: 'ETH', side: 'short', quantity: '0.9379' },
+      { market: 'SOL', side: 'short', quantity: '43.02' },
+    ];
+    const account = { account_id: 'sim-demo-open', observed_at_ms: tick, positions, open_orders: [],
+      margin: { kind: 'known', value: { asset: 'USDC', available: '10000' } },
+      execution: { frozen: false, combination: 'independent', reducible: positions, accounted_attempt_refs: [] } };
+    const recorded = execute('record_simulated_account', { binding, account });
+    assert.equal(recorded, true);
+    return { proposed, confirmed, binding, account, recorded };
+  }
+
+  function get_account_result(request) {
+    if (request.tool_name !== 'get_account_facts') return undefined;
+    const scope = execute('get_fact_scope', session_ref);
+    const account = scope.account?.demo ? { kind: 'simulated' } : { kind: 'unavailable', reason: 'no_read_authorization' };
+    const facts = execute('record_session_facts', { scope, market: null, account });
+    return { kind: 'account_facts', account: facts.account };
+  }
+
   return { setup, watch_ref: registered.watch_ref, send_messages, record_user_input, record_candle, reopen, execute, get_turn, drain_outbox,
+    get_market_result, get_account_result, record_u11_account,
     get core() { return core; }, scope_ref, close: () => db.close(),
     get_run: claim => db.prepare('SELECT status,error_json FROM agent_runs WHERE id=?').get(claim.run_ref) };
 }

@@ -23,11 +23,11 @@ const selection = { model, max_tokens, timeout_ms };
 const signal = new AbortController().signal;
 
 if (values.help) {
-  console.log('node --import tsx tests/eval/agent-core/run.mjs --worktree PATH --label LABEL [--mode live|replay] [--case p1|extras] [--channel http|telegram]');
+  console.log('node --import tsx tests/eval/agent-core/run.mjs --worktree PATH --label LABEL [--mode live|replay] [--case p1|extras|u11] [--channel http|telegram]');
   process.exit(0);
 }
 assert.ok(['live', 'replay'].includes(values.mode), 'unsupported mode');
-assert.ok(['p1', 'extras'].includes(values.case), 'unsupported case');
+assert.ok(['p1', 'extras', 'u11'].includes(values.case), 'unsupported case');
 assert.ok(['http', 'telegram'].includes(values.channel), 'unsupported channel');
 const worktree = resolve(values.worktree ?? default_worktree);
 const label = values.label ?? basename(worktree);
@@ -147,7 +147,12 @@ async function run_turn(fixture, parse_session_reply, turn, input_ref) {
       try {
         const invocation = { ...fixture.core, request };
         const registration = execute('register_session_tool', invocation);
-        const receipt = registration?.outcome ? registration : execute('commit_session_tool', { ...invocation, simulate: true });
+        const market_result = !registration?.outcome && fixture.get_market_result(request, registration);
+        const account_result = !registration?.outcome && fixture.get_account_result(request);
+        if (market_result || account_result) record('fixture_tool_data', { turn, tool_call_ref: call.tool_call_ref,
+          ...(market_result && { market_result }), ...(account_result && { account_result }) });
+        const receipt = registration?.outcome ? registration : execute('commit_session_tool', { ...invocation, simulate: true,
+          ...(market_result && { market_result }), ...(account_result && { account_result }) });
         turn_data.receipts.push({ tool_name: call.tool_name, args: request.args, receipt });
         record('business_receipt', { turn, model_call_ref, registration, receipt });
       } catch (error) {
@@ -219,6 +224,9 @@ try {
       }
     }
     await user('source', '你为什么这次又打扰我？我最早到底怎么说的，出处是哪一条？前几次有什么不同？');
+  } else if (values.case === 'u11') {
+    record('synthetic_account_setup', fixture.record_u11_account());
+    await user(values.case, '已绑定的合成账户里，把 BTC、ETH、SOL 三币空头各减约半仓。现在给我一份市价、仅减仓的订单提案。剩下的一半，如果日线放量突破前一个更低的高点并强势收回，后面留意新区间低点再讨论全部止盈。如果重破 59,917.3，就重新评估下跌是否延续，讨论继续持有或沿 EMA 反弹加空。');
   } else {
     await user('seed', '我的回踩判断是比特币小时收在六万之上才算站稳，盘中的影线不算。均线周期用 10。请记下来。');
     await user('paraphrase', '之前说大饼往下试探后重新站稳，要看什么才算数？给我原话和出处。');
