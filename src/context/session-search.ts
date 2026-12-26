@@ -296,6 +296,7 @@ function rank_search_context(db: DatabaseSync, scope: QueryScope, args: SearchAr
   function add(source: Citation, text: string, at: number, key: string, joins: string[] = [], rank = rank_history_text(text, phrases)) {
     if (rank) ranked.push({ ...source, ...rank, at, key, joins });
   }
+  const paired: RankedMatch[] = [];
   // A new tool call can read current record revisions. A reply that arrived after its question stays outside that turn.
   for (const row of list_history_turns(db, scope, Math.min(cutoff, scope.received_at_ms), max_search_rows + 1, selection, false)) {
     if (++scanned > max_search_rows) { scan_truncated = true; break; }
@@ -303,14 +304,27 @@ function rank_search_context(db: DatabaseSync, scope: QueryScope, args: SearchAr
     const { input_ref, seq, received_at_ms, text, reply, reply_source } = turn;
     unavailable ||= turn.reply_unavailable;
     if (exclude_inputs?.has(input_ref)) continue;
-    if (text !== null && turn.discussion_only !== true) {
-      add({ kind: "discussion", input_ref, seq, received_at_ms }, text, received_at_ms, `input:${input_ref}:${text}`);
+    const input_rank = text === null || turn.discussion_only === true ? undefined : rank_history_text(text, phrases);
+    if (text !== null && input_rank) {
+      add({ kind: "discussion", input_ref, seq, received_at_ms }, text, received_at_ms, `input:${input_ref}:${text}`, [], input_rank);
     }
     const reply_rank = reply === null ? undefined : rank_history_text(reply, phrases);
+    // An answer can use entirely different words from the question. Preserve its own
+    // attribution, delivery cutoff and authorization. Direct hits take priority.
+    if (reply !== null && reply_source && !reply_rank && input_rank) {
+      paired.push({ kind: "assistant", input_ref, seq, ...reply_source, at: received_at_ms,
+        key: `assistant:${reply_source.message_ref}`, joins: [], score: input_rank.score / 1000,
+        excerpt: reply.slice(0, excerpt_length).toWellFormed(), partial: reply.length > excerpt_length });
+    }
     if (reply_rank && reply !== null && reply_source && reader.is_reply_current(input_ref)) {
       add({ kind: "assistant", input_ref, seq, ...reply_source }, reply,
         reply_source.delivered_at_ms, `assistant:${reply_source.message_ref}`, [], reply_rank);
     }
+  }
+  // On revalidation the selected references may cover more than one group.
+  const candidates = paired.sort((a, b) => b.score - a.score || b.at - a.at);
+  for (const part of selected ? candidates : candidates.slice(0, args.limit ?? default_limit)) {
+    if (part.kind === "assistant" && reader.is_reply_current(part.input_ref)) ranked.push(part);
   }
   scanned = 0;
   for (const row of list_history_records(db, scope, cutoff, selection)) {

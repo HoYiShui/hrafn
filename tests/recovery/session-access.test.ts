@@ -2709,6 +2709,9 @@ test("P2 finds BTC synonyms and delivered assistant words, compacts discussion c
   assert.equal(context.history.length, 6);
   assert.equal(context.recent_history_truncated, true);
   assert.ok(context.history_recall.matches.length <= 4);
+  assert.ok(btc.matches.some((hit: { kind: string; message_ref?: string; excerpt: string }) =>
+    hit.kind === "assistant" && hit.message_ref === message_ref && hit.excerpt === reply),
+    "include the separately attributed answer when only the question matches");
   assert.equal(context.records.filter((record: { source: string }) => record.source === "discussion").length, 1);
   assert.deepEqual(copies.matches.map((hit: { excerpt: string }) => hit.excerpt).sort(), ["钴蓝复盘分支乙", "钴蓝复盘分支甲", "钴蓝复盘要点"].sort());
   for (const hit of copies.matches) {
