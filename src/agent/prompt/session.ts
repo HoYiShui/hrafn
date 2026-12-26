@@ -121,7 +121,7 @@ export function build_session_prompt({ mode, tools, preferences, has_discussion_
     has_tool("get_chart_context") && mode !== "telegram" && chart_read_instructions,
     !read_only && has_tool("draw_chart") && mode !== "telegram" && chart_write_instructions,
     mode !== "telegram" && "For a follow-up on the previous published HTTP Watch discussion, use context.previous_watch_chart as historical text and lines, separate from current market data.",
-    mode === "telegram" && "For recall of the latest delivered Watch brief's close, use context.delivered_watch_closes first. Give the UTC close time, instrument, interval and exact close. If partial or absent, state what cannot be verified. This recall does not require fresh market data or restart monitoring.",
+    mode === "telegram" && "For the exact close from the latest delivered Watch brief, use only context.delivered_watch_closes. Give the UTC close time, instrument, interval and exact close. If partial or absent, state what cannot be verified. A historical market query cannot establish what the brief actually reported. Handle any request to resume monitoring separately.",
     !!has_watch_feedback && "For questions about a Watch's past feedback or notices, use the matching context.watch_feedback entry. Attribute exact quotes to the user and explain which check was reported, made available in HTTP, muted, or completed without a reply. Cite the relevant source and cutoff.",
     ...(memory ? build_memory_instructions(memory, has_tool("record_evidence")) : []),
     !read_only && has_tool("register_watch") && watch_registration_instructions,

@@ -87,6 +87,7 @@ for (const channel of ["http", "telegram"] as const) {
     assert.match(system, /strong reclaim[\s\S]*hard threshold/);
     assert.match(system, /Check material claims[\s\S]*even when the user is confident/);
     assert.match(system, /buy to reduce[\s\S]*submitted[\s\S]*partially filled/);
+    if (channel === "telegram") assert.match(system, /use only context\.delivered_watch_closes[\s\S]*If partial or absent/);
     const memory_fields = JSON.stringify(require_tool_for_tests(request, "record_memory").input_schema);
     const search_fields = JSON.stringify(require_tool_for_tests(request, "search_context").input_schema);
     if (memory_fields.includes('"watch_feedback":')) assert.match(system, /call record_memory once with watch_feedback/);
