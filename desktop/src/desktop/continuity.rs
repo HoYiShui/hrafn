@@ -388,6 +388,30 @@ impl Desktop {
         self.submit_pending(index, pending, Submission::New, cx);
     }
 
+    pub(super) fn queue_discussion_submission(
+        &mut self,
+        index: usize,
+        body: String,
+        cx: &mut Context<Self>,
+    ) -> Option<Uuid> {
+        let s = &mut self.sessions[index];
+        let state = s.continuity.online_mut()?;
+        if let Some(pending) = state
+            .data
+            .pending
+            .iter()
+            .find(|pending| pending.body == body)
+        {
+            return Some(pending.request_id);
+        }
+        let pending = state.data.queue_discussion_submission(body);
+        let request = pending.request_id;
+        state.generation += 1;
+        s.conversation.scroll.set_follow_mode(FollowMode::Tail);
+        self.submit_pending(index, pending, Submission::New, cx);
+        Some(request)
+    }
+
     pub(super) fn retry_submission(&mut self, index: usize, request: Uuid, cx: &mut Context<Self>) {
         if !self.sessions[index].ready {
             return;
@@ -610,6 +634,7 @@ impl Desktop {
                 receipt,
                 message.text,
                 message.discussion,
+                message.discussion_only,
             ));
         self.invalidate_timeline(index, cx);
         self.poll_results(index, cx);

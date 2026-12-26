@@ -25,6 +25,7 @@ pub(super) struct Message {
     reply_document: DocumentCache,
     pub text: Option<String>,
     pub discussion: Option<Discussion>,
+    pub discussion_only: bool,
     pub attachment_unavailable: bool,
     pub state: MessageState,
     pub progress: MessageProgress,
@@ -73,6 +74,7 @@ impl Message {
             reply_document: DocumentCache::default(),
             text: Some(text),
             discussion,
+            discussion_only: false,
             attachment_unavailable: false,
             state: MessageState::Received,
             progress: MessageProgress::default(),
@@ -89,8 +91,10 @@ impl Message {
         receipt: Receipt,
         text: String,
         discussion: Option<Discussion>,
+        discussion_only: bool,
     ) -> Self {
         Self {
+            discussion_only,
             identity: Some(MessageIdentity {
                 event_ref: receipt.event_ref,
                 request_id: request_id.to_string(),
@@ -134,6 +138,7 @@ impl Message {
             text: message.text,
             attachment_unavailable,
             discussion,
+            discussion_only: message.discussion_only,
             state: message.result.state,
             progress: MessageProgress::default(),
             result_checked: false,
@@ -268,6 +273,7 @@ impl Conversation {
         !row.attachment_unavailable
             && row.text.as_ref() == Some(&sent.text)
             && row.discussion == sent.discussion
+            && row.discussion_only == sent.discussion_only
     }
 
     pub fn begin_read(&mut self) -> u64 {
@@ -312,10 +318,12 @@ impl Conversation {
             message.history_observation = incoming.history_observation;
             let content_changed = message.text != incoming.text
                 || message.discussion != incoming.discussion
+                || message.discussion_only != incoming.discussion_only
                 || message.attachment_unavailable != incoming.attachment_unavailable;
             if content_changed {
                 message.text = incoming.text;
                 message.discussion = incoming.discussion;
+                message.discussion_only = incoming.discussion_only;
                 message.attachment_unavailable = incoming.attachment_unavailable;
             }
             let has_terminal_snapshot = !incoming.state.is_pending();

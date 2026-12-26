@@ -36,13 +36,16 @@ pub(super) struct PendingSend {
     pub body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejection: Option<String>,
-    draft_revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    draft_revision: Option<u64>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct SubmittedMessage {
     pub text: String,
     pub discussion: Option<Discussion>,
+    #[serde(default)]
+    pub discussion_only: bool,
 }
 
 impl PendingSend {
@@ -78,21 +81,29 @@ impl SessionState {
     pub fn has_pending_draft(&self) -> bool {
         self.pending
             .iter()
-            .any(|pending| pending.draft_revision == self.draft.revision)
+            .any(|pending| pending.draft_revision == Some(self.draft.revision))
     }
 
     pub fn queue_submission(&mut self, body: String) -> Option<PendingSend> {
         if self.has_pending_draft() {
             return None;
         }
+        Some(self.queue_pending(body, Some(self.draft.revision)))
+    }
+
+    pub fn queue_discussion_submission(&mut self, body: String) -> PendingSend {
+        self.queue_pending(body, None)
+    }
+
+    fn queue_pending(&mut self, body: String, draft_revision: Option<u64>) -> PendingSend {
         let pending = PendingSend {
             request_id: Uuid::new_v4(),
             body,
             rejection: None,
-            draft_revision: self.draft.revision,
+            draft_revision,
         };
         self.pending.push(pending.clone());
-        Some(pending)
+        pending
     }
 
     pub fn set_rejection(&mut self, request_id: Uuid, rejection: Option<String>) -> bool {
@@ -120,7 +131,7 @@ impl SessionState {
         composing: bool,
     ) -> Option<(PendingSend, bool)> {
         let pending = self.remove_pending(request_id)?;
-        let clear_draft = self.draft.revision == pending.draft_revision && !composing;
+        let clear_draft = pending.draft_revision == Some(self.draft.revision) && !composing;
         if clear_draft {
             self.draft.replace(String::new(), None);
         }

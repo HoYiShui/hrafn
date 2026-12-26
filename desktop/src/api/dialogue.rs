@@ -170,6 +170,8 @@ pub struct DialogueMessage {
     pub request_id: String,
     pub text: Option<String>,
     pub discussion: Option<serde_json::Value>,
+    #[serde(default)]
+    pub discussion_only: bool,
     pub result: HistoryResult,
 }
 
