@@ -1,4 +1,9 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdir, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
@@ -120,4 +125,84 @@ test("Core and Agent answer only-discussion requests with and without original a
   }
   assert.equal(db.prepare("SELECT count(*) AS n FROM jobs WHERE kind='submit_order'").get()?.n, 0);
   assert.equal(llm.requests.length, step);
+});
+
+const replay_dir = process.env.HRAFN_DISCUSSION_REPLAY_DIR;
+test("Metal window retries the same discussion request and paints the Agent reply", { skip: !replay_dir, timeout: 45_000 }, async t => {
+  assert.ok(replay_dir);
+  const { f, llm, session, other, path, scope, seed_for_tests } = await start_discussion_fixture_for_tests(t);
+  const original = await seed_for_tests(attachment, 0);
+  const requests: { id: string; text: string }[] = [];
+  const errors: unknown[] = [];
+  const proxy = createServer(async (request, response) => {
+    try {
+      assert.ok(request.url);
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const text = Buffer.concat(chunks).toString();
+      if (request.method === "POST") {
+        assert.equal(request.url, "/v1/messages" + scope);
+        const id = z.uuid().parse(request.headers["idempotency-key"]);
+        requests.push({ id, text });
+        if (requests.length === 1) {
+          response.writeHead(503).end();
+          return;
+        }
+      }
+      const id = z.string().optional().parse(request.headers["idempotency-key"]);
+      const upstream = await f.api(request.url, { method: request.method ?? "GET", ...(text && { body: text }), ...(id && { id }) });
+      response.writeHead(upstream.status, { "content-type": "application/json" });
+      response.end(Buffer.from(await upstream.arrayBuffer()));
+    } catch (error) {
+      if (!request.destroyed || !response.destroyed) errors.push(error);
+      response.destroy();
+    }
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  const address = proxy.address();
+  assert.ok(address && typeof address !== "string");
+  t.after(() => { proxy.close(); proxy.closeAllConnections(); });
+  const output = resolve(replay_dir);
+  await mkdir(output);
+  const state_dir = join(output, "state");
+  const state = join(state_dir, `127.0.0.1-${address.port}`, `${session}.json`);
+  await mkdir(dirname(state), { recursive: true, mode: 0o700 });
+  const ordinary_attachment = { ...attachment, annotations: [{ ...attachment.annotations[0], price: "94000" }] };
+  await writeFile(state, JSON.stringify({ schema_version: 1, draft: { text: "", revision: 1, discussion: ordinary_attachment }, pending: [] }), { mode: 0o600 });
+  const desktop = resolve(import.meta.dirname, "../../desktop");
+  const child = spawn(join(desktop, "target/debug/examples/window"), ["--discussion-replay", join(output, "frames")], {
+    cwd: desktop, env: { HRAFN_DESKTOP_BACKGROUND: "1", HRAFN_DESKTOP_STATE_DIR: state_dir,
+      API_PORT: String(address.port), API_AUTH_TOKEN: f.token, HRAFN_DESKTOP_SESSIONS: session + "," + other },
+    stdio: ["ignore", "pipe", "pipe"], timeout: 35_000,
+  });
+  let log = "";
+  child.stdout.setEncoding("utf8").on("data", data => { log += data; });
+  child.stderr.setEncoding("utf8").on("data", data => { log += data; });
+  const exited = once(child, "exit");
+  t.after(() => { child.kill("SIGTERM"); });
+  try {
+    await Promise.race([wait_for_for_tests(() => llm.requests.length > 1, 25_000),
+      exited.then(() => { throw new Error(log); })]);
+    const model = await llm.next(1);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests[1], requests[0]);
+    const payload = z.object({ text: z.string(), discussion_only: z.literal(true), discussion: z.unknown() })
+      .parse(JSON.parse(requests[0]!.text));
+    assert.match(payload.text, /补充核对滑点/u);
+    assert.match(payload.text, /买入 BTC/u);
+    assert.deepEqual(payload.discussion, attachment);
+    assert.ok(!model.body.tools.some(({ name }) => name === "create_proposal" || name === "register_watch"));
+    model.send([{ type: "text", text: new_reply }], "end_turn");
+    const [code, signal] = await exited;
+    assert.equal(code, 0, String(signal) + "\n" + log);
+    const history = z.object({ messages: z.array(z.looseObject({ event_ref: z.uuid() })) }).parse(await (await f.api(path)).json());
+    assert.equal(history.messages.length, 2);
+    assert.equal(history.messages[0]?.event_ref, original.event_ref);
+    assert.partialDeepStrictEqual(history.messages[1], { ...payload, request_id: requests[0]!.id, result: { state: "reply", text: new_reply } });
+    assert.deepEqual(errors, []);
+  } catch (error) {
+    t.diagnostic(log);
+    throw error;
+  }
 });
