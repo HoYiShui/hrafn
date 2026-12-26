@@ -14,7 +14,6 @@ mod generation_stop;
 mod progress;
 mod text_recovery;
 pub(crate) mod watch;
-pub(crate) use text_recovery::{TextRecovery, TextRecoveryKind, TextRecoveryOffer};
 pub use candles::{CandleHistory, Interval};
 pub(crate) use candles::{CandlePage, ChartKey, LiveCandle, LiveCandleStatus};
 pub(crate) use dialogue::{ChartContext, ChartDrawing};
@@ -26,6 +25,7 @@ pub use progress::{
     ProgressStage, ReplyPreview, ResultProtocol, ResultRead, SessionProgress, ToolProgress,
     ToolStatus,
 };
+pub(crate) use text_recovery::{TextRecovery, TextRecoveryKind, TextRecoveryOffer};
 
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 const CANDLE_COUNT: usize = 100;

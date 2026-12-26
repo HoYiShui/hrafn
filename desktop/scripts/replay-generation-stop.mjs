@@ -10,7 +10,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 
 // Run with mise exec -- node --import tsx desktop/scripts/replay-generation-stop.mjs.
-// Set HRAFN_RECOVERY_BACKEND to the isolated backend worktree to exercise both recovery actions.
+// Defaults to this checkout. To exercise a previous Core with stop support, set
+// HRAFN_RECOVERY_BACKEND to its root and HRAFN_LEGACY_STOP=1.
 const desktop = fileURLToPath(new URL('../', import.meta.url));
 const backend = process.env.HRAFN_RECOVERY_BACKEND;
 const fixture = pathToFileURL(resolve(backend ?? resolve(desktop, '..'), 'tests/scenarios/core-fixture.ts'));
@@ -21,7 +22,7 @@ const prompt = '请给出一份行情观察';
 const draft = '准备发送的下一条';
 const event = (type, body) => `event: ${type}\ndata: ${JSON.stringify({type,...body})}\n\n`;
 
-for (const recoveryKind of backend ? ['withdraw_text', 'finish_text'] : [undefined]) {
+for (const recoveryKind of process.env.HRAFN_LEGACY_STOP === '1' ? [undefined] : ['withdraw_text', 'finish_text']) {
   test(`native GPUI Metal stop and ${recoveryKind ?? 'legacy protocol'}`, {timeout: 120_000},
     t => replay_stop(t, recoveryKind));
 }

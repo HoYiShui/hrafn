@@ -497,7 +497,10 @@ impl Conversation {
     }
 
     pub(super) fn recheck_result(&mut self, event: Uuid, observation: u64) {
-        if let Some(message) = self.messages.iter_mut().find(|message| message.id() == event)
+        if let Some(message) = self
+            .messages
+            .iter_mut()
+            .find(|message| message.id() == event)
             && message.observation < observation
         {
             message.observation = observation;
@@ -636,15 +639,30 @@ mod tests {
         let resolved = json!({"state":"stopped"});
         conversation.merge(message_for_tests(1, offered.clone(), 1));
         let update = |conversation: &mut Conversation, observation, state| {
-            conversation.update_result("request-1", event, result_for_tests(1, state),
-                ResultProtocol::Progress, observation)
+            conversation.update_result(
+                "request-1",
+                event,
+                result_for_tests(1, state),
+                ResultProtocol::Progress,
+                observation,
+            )
         };
-        assert!(conversation.messages[0].state.get_text_recovery(event).is_some());
+        assert!(
+            conversation.messages[0]
+                .state
+                .get_text_recovery(event)
+                .is_some()
+        );
         assert!(update(&mut conversation, 3, resolved.clone()));
         conversation.merge(message_for_tests(1, offered.clone(), 2));
         conversation.merge(message_for_tests(1, resolved, 5));
         assert!(!update(&mut conversation, 4, offered));
-        assert!(conversation.messages[0].state.get_text_recovery(event).is_none());
+        assert!(
+            conversation.messages[0]
+                .state
+                .get_text_recovery(event)
+                .is_none()
+        );
     }
 
     #[test]

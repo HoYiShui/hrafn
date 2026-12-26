@@ -724,10 +724,10 @@ impl Desktop {
                 div()
                     .text_size(px(16.))
                     .capture_action(cx.listener(|app, _: &Enter, window, cx| {
-                        if app.sessions[app.current].field.read(cx).edits().1 {
-                            cx.propagate();
-                        } else {
-                            cx.stop_propagation();
+                        // Let the platform finish its marked text. Ely would otherwise
+                        // turn a forwarded Enter into a committed line break.
+                        cx.stop_propagation();
+                        if !app.sessions[app.current].field.read(cx).edits().1 {
                             app.send(window, cx);
                         }
                     }))

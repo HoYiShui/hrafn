@@ -215,8 +215,12 @@ pub struct MessageResult {
 pub enum MessageState {
     Received,
     Pending,
-    Reply { text: String },
-    Failed { notice: Option<String> },
+    Reply {
+        text: String,
+    },
+    Failed {
+        notice: Option<String>,
+    },
     NoReply,
     Withdrawn,
     Stopped {
@@ -443,24 +447,52 @@ mod tests {
         let session = Uuid::new_v4();
         let input = Uuid::new_v4();
         let actions = [
-            (TextRecoveryKind::WithdrawText, "withdraw_text", json!({
-                "state": "withdrawn", "withdrawn_input_ref": input,
-            }), Ok(true)),
-            (TextRecoveryKind::FinishText, "finish_text", json!({
-                "state": "finished", "finished_input_ref": input,
-            }), Ok(true)),
-            (TextRecoveryKind::FinishText, "finish_text", json!({
-                "state": "finished", "finished_input_ref": Uuid::new_v4(),
-            }), Err("Invalid Hrafn text recovery receipt".to_owned())),
+            (
+                TextRecoveryKind::WithdrawText,
+                "withdraw_text",
+                json!({
+                    "state": "withdrawn", "withdrawn_input_ref": input,
+                }),
+                Ok(true),
+            ),
+            (
+                TextRecoveryKind::FinishText,
+                "finish_text",
+                json!({
+                    "state": "finished", "finished_input_ref": input,
+                }),
+                Ok(true),
+            ),
+            (
+                TextRecoveryKind::FinishText,
+                "finish_text",
+                json!({
+                    "state": "finished", "finished_input_ref": Uuid::new_v4(),
+                }),
+                Err("Invalid Hrafn text recovery receipt".to_owned()),
+            ),
         ];
         for (kind, wire_kind, response, expected) in actions {
             let request = Uuid::new_v4();
             let (client, worker) = serve_for_tests(vec![Exchange {
                 path: format!("/v1/sessions/{session}"),
-                submission: Some((request, format!(r#"{{"kind":"{wire_kind}","input_ref":"{input}"}}"#))),
+                submission: Some((
+                    request,
+                    format!(r#"{{"kind":"{wire_kind}","input_ref":"{input}"}}"#),
+                )),
                 response: Some(("200 OK", response)),
             }]);
-            assert_eq!(client.resolve_stopped_text(session, request, TextRecovery { kind, input_ref: input }), expected);
+            assert_eq!(
+                client.resolve_stopped_text(
+                    session,
+                    request,
+                    TextRecovery {
+                        kind,
+                        input_ref: input
+                    }
+                ),
+                expected
+            );
             worker.join().unwrap();
         }
     }
