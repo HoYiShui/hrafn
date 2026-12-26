@@ -68,7 +68,7 @@ fixture.listen(0,'127.0.0.1');
 await once(fixture,'listening');
 const port=fixture.address().port;
 const disk=async()=>JSON.parse(await readFile(`${output}/127.0.0.1-${port}/${session}.json`,'utf8'));
-const draw=['click,740,305','down,785,344','drag,891,220','up,891,220','up,891,220','click,322,675'];
+const draw=['click,740,305','down,785,344','drag,891,220','up,891,220','up,891,220','click,322,705'];
 const run=async(name,...actions)=>{
   const capture = process.argv.includes('--gpu') ? ['--gpu'] : [];
   const child=spawn('target/debug/examples/window',['--watch',...capture,`${output}/${name}`,'wait,900',...actions],{
