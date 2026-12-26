@@ -10,7 +10,7 @@
   "scripts": {
     "typecheck": "tsc --project tsconfig.json",
     "test": "pnpm run test:db && pnpm run test:bootstrap && pnpm run test:cli && pnpm run test:recovery && pnpm run test:scenarios",
-    "test:scenarios": "node --import tsx --test tests/scenarios/*.test.ts",
+    "test:scenarios": "node --import tsx --test --test-concurrency=5 tests/scenarios/*.test.ts",
     "test:db": "node --import tsx --test tests/db/schema.test.ts tests/db/worker.test.ts",
     "test:bootstrap": "node --import tsx --test tests/contracts/*.test.ts",
     "test:cli": "node --import tsx --test tests/cli/inspect.test.ts tests/cli/inspect-execution.test.ts",
