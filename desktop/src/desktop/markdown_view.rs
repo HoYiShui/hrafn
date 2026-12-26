@@ -465,10 +465,10 @@ impl Lines<'_> {
                 highlights.push((
                     range,
                     HighlightStyle {
-                        color: if link {
+                        color: if link && background.is_none() {
                             Some(rgb(p.accent).into())
                         } else {
-                            code.then_some(rgb(p.text).into())
+                            (code || background.is_some()).then_some(rgb(p.text).into())
                         },
                         font_weight: style
                             .is_some_and(|s| s.strong > 0)

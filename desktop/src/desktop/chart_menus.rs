@@ -28,7 +28,8 @@ pub(super) fn instruments(current: Instrument, compact: bool, cx: &Context<Deskt
     Popover::with_opener(
         "chart-markets",
         move |toggle| trigger.on_click(move |_, window, cx| toggle(window, cx)),
-        move |close, _, _| {
+        move |close, _, cx| {
+            let p = Palette::get(cx);
             let mut content = div()
                 .w(px(168.))
                 .flex()
@@ -96,6 +97,7 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
             })
         },
         move |_, _, cx| {
+            let p = Palette::get(cx);
             let option = |id: &'static str, title: &'static str, on, set: fn(&mut Chart, bool)| {
                 let target = chart.clone();
                 button(p, id, on)
