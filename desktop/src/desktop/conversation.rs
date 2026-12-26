@@ -11,7 +11,7 @@ use gpui::{FollowMode, ListAlignment, ListState, px};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct MessageIdentity {
     pub event_ref: Uuid,
     pub request_id: String,
@@ -169,8 +169,13 @@ impl Message {
     }
 
     fn apply_history_state(&mut self, state: MessageState, observation: u64) -> bool {
+        if self.state == state {
+            if matches!(state, MessageState::Stopped { .. }) {
+                self.observation = self.observation.max(observation);
+            }
+            return false;
+        }
         if observation < self.observation
-            || self.state == state
             || (self.state == MessageState::Withdrawn
                 && matches!(state, MessageState::NoReply | MessageState::Reply { .. }))
             || (!self.state.is_pending()
@@ -216,8 +221,9 @@ impl Message {
             return false;
         }
         self.observation = observation;
+        let checked_stopped = !self.result_checked && matches!(state, MessageState::Stopped { .. });
         self.result_checked = !state.is_pending();
-        let changed = self.state != state;
+        let changed = self.state != state || checked_stopped;
         self.state = state;
         let progress_changed = self
             .progress
@@ -490,6 +496,15 @@ impl Conversation {
         changed || draws_changed
     }
 
+    pub(super) fn recheck_result(&mut self, event: Uuid, observation: u64) {
+        if let Some(message) = self.messages.iter_mut().find(|message| message.id() == event)
+            && message.observation < observation
+        {
+            message.observation = observation;
+            message.result_checked = false;
+        }
+    }
+
     pub fn recheck_visible_results(&mut self) {
         let start = self.scroll.logical_scroll_top().item_ix;
         let start = start.min(self.messages.len().saturating_sub(8));
@@ -610,6 +625,26 @@ mod tests {
             ResultProtocol::Progress,
             observation,
         )
+    }
+
+    #[test]
+    fn late_stopped_results_cannot_restore_recovery_after_a_newer_read() {
+        let mut conversation = Conversation::default();
+        let event = Uuid::from_u128(1);
+        let offered = json!({"state":"stopped", "notice":"待处理",
+            "text_recovery":{"kind":"withdraw_text", "input_ref":event}});
+        let resolved = json!({"state":"stopped"});
+        conversation.merge(message_for_tests(1, offered.clone(), 1));
+        let update = |conversation: &mut Conversation, observation, state| {
+            conversation.update_result("request-1", event, result_for_tests(1, state),
+                ResultProtocol::Progress, observation)
+        };
+        assert!(conversation.messages[0].state.get_text_recovery(event).is_some());
+        assert!(update(&mut conversation, 3, resolved.clone()));
+        conversation.merge(message_for_tests(1, offered.clone(), 2));
+        conversation.merge(message_for_tests(1, resolved, 5));
+        assert!(!update(&mut conversation, 4, offered));
+        assert!(conversation.messages[0].state.get_text_recovery(event).is_none());
     }
 
     #[test]

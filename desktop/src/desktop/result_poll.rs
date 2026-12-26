@@ -10,7 +10,7 @@ const RESULT_BATCH: usize = 8;
 #[derive(Default)]
 pub(super) struct ResultPoll {
     loading: bool,
-    generation: u64,
+    pub generation: u64,
     pub access_generation: u64,
     from: usize,
     protocol: ResultProtocol,
@@ -54,6 +54,7 @@ impl Session {
         self.result_poll.access_generation += 1;
         self.result_poll.disconnected = false;
         self.generation_stop = Default::default();
+        self.text_recovery = Default::default();
         self.conversation.clear();
         self.find.revoke_access();
         self.message_actions = Default::default();

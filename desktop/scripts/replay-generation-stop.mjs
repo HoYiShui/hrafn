@@ -4,20 +4,29 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from '../../tests/scenarios/core-fixture.ts';
 
+// Run with mise exec -- node --import tsx desktop/scripts/replay-generation-stop.mjs.
+// Set HRAFN_RECOVERY_BACKEND to the isolated backend worktree to exercise both recovery actions.
 const desktop = fileURLToPath(new URL('../', import.meta.url));
+const backend = process.env.HRAFN_RECOVERY_BACKEND;
+const fixture = pathToFileURL(resolve(backend ?? resolve(desktop, '..'), 'tests/scenarios/core-fixture.ts'));
+const { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } = await import(fixture.href);
 const evidence = resolve(desktop,'target');
 const model = 'native-stop-fixture';
 const prompt = '请给出一份行情观察';
 const draft = '准备发送的下一条';
 const event = (type, body) => `event: ${type}\ndata: ${JSON.stringify({type,...body})}\n\n`;
 
-test('native GPUI Metal click stops the real Core and Agent round', {timeout: 120_000}, async t => {
+for (const recoveryKind of backend ? ['withdraw_text', 'finish_text'] : [undefined]) {
+  test(`native GPUI Metal stop and ${recoveryKind ?? 'legacy protocol'}`, {timeout: 120_000},
+    t => replay_stop(t, recoveryKind));
+}
+
+async function replay_stop(t, recoveryKind) {
   const output = mkdtempSync(resolve(evidence, 'native-'));
   console.log('artifact', output);
   const app = await create_core_fixture_for_tests(t);
@@ -44,8 +53,14 @@ test('native GPUI Metal click stops the real Core and Agent round', {timeout: 12
   assert.equal(made.status, 200);
   const {session_ref} = await made.json();
   const page = async () => (await app.api(`/v1/sessions/${session_ref}/messages?limit=50`)).json();
+  let otherSession;
+  if (recoveryKind) {
+    const response = await app.api('/v1/sessions', {method: 'POST', id: randomUUID(), body: {name: '其他隔离会话'}});
+    assert.equal(response.status, 200);
+    otherSession = (await response.json()).session_ref;
+  }
   const evidenceEnv = {API_PORT: String(app.port), API_AUTH_TOKEN: app.token, HRAFN_DESKTOP_STATE_DIR: resolve(output, 'state'),
-    HRAFN_DESKTOP_SESSIONS: session_ref, HRAFN_DESKTOP_BACKGROUND: '1'};
+    HRAFN_DESKTOP_SESSIONS: [session_ref, otherSession].filter(Boolean).join(','), HRAFN_DESKTOP_BACKGROUND: '1'};
   const launch = name => {
     const dest = resolve(output, name);
     const cli = spawn(resolve(desktop, 'target/debug/examples/window'), ['--watch','--gpu',dest,'--stdin'], {
@@ -82,12 +97,22 @@ test('native GPUI Metal click stops the real Core and Agent round', {timeout: 12
     const states = (await page()).messages.map(({result}) => result.state);
     throw new Error(`Provider request missing, input states: ${states.join(', ')}`, {cause: error});
   });
-  assert.equal((await page()).messages[0].text, prompt);
-  const held = requests[0];
+  const original = (await page()).messages[0];
+  assert.equal(original.text, prompt);
+  let retained;
+  if (recoveryKind === 'finish_text') {
+    save_evidence(requests[0].response);
+    await wait_for_for_tests(() => requests.length === 2, 8000);
+    using db = new DatabaseSync(app.db, {readOnly:true});
+    retained = db.prepare(`SELECT id FROM context_records WHERE kind='evidence'
+      AND content_json->>'$.input_ref'=?`).get(original.event_ref)?.id;
+    assert.ok(retained, 'provider has saved evidence before stopping');
+  }
+  const held = requests.at(-1);
+  const stoppedRequestCount = requests.length;
   assert.equal(held.invocation.stream, true);
   held.response.writeHead(200, {'content-type': 'text/event-stream'});
-  held.response.write(event('message_start', {message:{type:'message',role:'assistant',id:randomUUID(),model,
-    content:[],stop_reason:null,usage:{input_tokens:9,output_tokens:0}}})
+  held.response.write(start_stream()
     + event('content_block_start',{index:0,content_block:{type:'text',text:''}})
     + event('content_block_delta',{index:0,delta:{type:'text_delta',text:'正在分析行情。这段预览将被停止。'}}));
   initial.command('wait,550');
@@ -107,8 +132,13 @@ test('native GPUI Metal click stops the real Core and Agent round', {timeout: 12
   await wait_for_for_tests(() => held.closed, 2500);
   assert.equal(held.response.writableFinished, false);
   console.log('provider socket closed after native click', Math.round(held.closedAt - clickedAt), 'ms');
-  assert.equal((await page()).messages[0].result.state, 'stopped');
-  assert.equal(requests.length, 1);
+  const result = async () => (await app.api(`/v1/results/${original.request_id}?scope=session:${session_ref}&progress=1`)).json();
+  const recovery = recoveryKind ? {kind: recoveryKind, input_ref: original.event_ref} : undefined;
+  for (const snapshot of [(await page()).messages[0].result, await result()]) {
+    assert.equal(snapshot.state, 'stopped');
+    assert.deepEqual(snapshot.text_recovery, recovery);
+  }
+  assert.equal(requests.length, stoppedRequestCount);
   held.response.end(event('message_stop', {}));
   reopened.command('wait,450');
   await reopened.shot('04-stopped-draft-retained');
@@ -118,10 +148,41 @@ test('native GPUI Metal click stops the real Core and Agent round', {timeout: 12
   const stopped = launch('stopped-reopened');
   stopped.command('wait,1200');
   await stopped.shot('05-stopped-reopened');
+  const actionButton = `text-recovery-${original.event_ref}`;
+  const confirmButton = `confirm-${actionButton}`;
+  if (recovery) {
+    stopped.command(`button,${actionButton}`);
+    await stopped.shot('06-confirmation');
+    assert.deepEqual((await result()).text_recovery, recovery, 'opening confirmation is read-only');
+    stopped.command(`button,cancel-${actionButton}`, `no-button,${confirmButton}`, `button,${actionButton}`);
+    stopped.command('key,cmd-k', 'commit,其他隔离会话', 'key,enter', 'nav,active,其他隔离会话',
+      `no-button,${confirmButton}`, `no-button,${actionButton}`);
+    stopped.command('key,cmd-k', 'commit,生成控制验收', 'key,enter', 'nav,active,生成控制验收',
+      `no-button,${confirmButton}`);
+    await stopped.shot('07-session-return');
+    assert.deepEqual((await result()).text_recovery, recovery, 'switching sessions clears confirmation');
+    stopped.command(`button,${actionButton}`, `button,${confirmButton}`);
+    for (let age = 0; (await result()).text_recovery; age++) {
+      assert.ok(age < 65, 'original result has resolved after native confirmation');
+      await new Promise(resolve => setTimeout(resolve, 80));
+    }
+    for (const snapshot of [(await page()).messages[0].result, await result()]) {
+      assert.equal(snapshot.state, 'stopped');
+      assert.equal(snapshot.notice, undefined);
+      assert.equal(snapshot.text_recovery, undefined);
+    }
+    stopped.command('wait,500', `no-button,${actionButton}`, `no-button,${confirmButton}`);
+    await stopped.shot('08-resolved');
+    assert.deepEqual((await (await app.api(`/v1/sessions/${otherSession}/messages?limit=50`)).json()).messages, []);
+    assert.equal(requests.length, stoppedRequestCount, 'resolution must not call the model');
+  } else {
+    stopped.command(`no-button,${actionButton}`);
+  }
+  assert.equal(savedDraft(), draft);
   stopped.command(`click,${inputPoint}`, 'key,enter');
-  await wait_for_for_tests(() => requests.length === 2, 8000);
+  await wait_for_for_tests(() => requests.length === stoppedRequestCount + 1, 8000);
   assert.equal((await page()).messages[1].text, draft);
-  requests[1].response.writeHead(200, {'content-type':'application/json'}).end(JSON.stringify({
+  requests.at(-1).response.writeHead(200, {'content-type':'application/json'}).end(JSON.stringify({
     id:randomUUID(),type:'message',role:'assistant',model,stop_reason:'end_turn',
     content:[{type:'text',text:'下一条已经正常完成。'}],usage:{input_tokens:10,output_tokens:4},
   }));
@@ -136,10 +197,47 @@ test('native GPUI Metal click stops the real Core and Agent round', {timeout: 12
     await new Promise(resolve => setTimeout(resolve, 80));
   }
   stopped.command('wait,400');
-  await stopped.shot('06-next-reply');
+  await stopped.shot('09-next-reply');
   await stopped.close();
   using db = new DatabaseSync(app.db, {readOnly:true});
-  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM order_attempts').get().n,0);
-  assert.equal(requests.length,2);
-  console.log('2 input rows, 2 provider requests, 0 order attempts, stopped and reply restored from the original Session');
-});
+  for (const table of ['order_attempts', 'proposal_decisions']) {
+    assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n, 0);
+  }
+  if (recovery) {
+    const resolution = db.prepare("SELECT processing_json->'$.resolution' AS value FROM inbox_events WHERE id=?")
+      .get(original.event_ref);
+    const recorded = JSON.parse(resolution.value);
+    assert.equal(recorded.kind, retained ? 'finished_text' : 'withdrawn_text');
+    const recoveryRef = retained ? recorded.finished_by_input_ref : recorded.withdrawn_by_input_ref;
+    const command = db.prepare('SELECT payload_json FROM inbox_events WHERE id=?').get(recoveryRef);
+    assert.ok(command, 'the original message has a durable recovery event');
+    if (retained) {
+      assert.deepEqual(recorded.retained_refs, [retained]);
+      assert.ok(db.prepare('SELECT id FROM context_records WHERE id=?').get(retained));
+    }
+  }
+  assert.equal(requests.length, stoppedRequestCount + 1);
+  console.log('stopped result and next reply verified, zero proposal decisions and order attempts');
+}
+
+function start_stream() {
+  return event('message_start', {message:{type:'message',role:'assistant',id:randomUUID(),model,
+    content:[],stop_reason:null,usage:{input_tokens:9,output_tokens:0}}});
+}
+
+function save_evidence(response) {
+  const unknown = {kind: 'unknown', reason: '未提供'};
+  const input = {kind: 'evidence', content: {
+    claim: '这是隔离环境的行情观察', sources: [{kind: 'current_input'}], event_time: unknown,
+    published_time: unknown, acquired_time: unknown, market: {kind: 'not_applicable', reason: '无报价'},
+    verification: {kind: 'unverified', limitations: '合成样例'}, assessments: [], dependents: [],
+  }};
+  response.writeHead(200, {'content-type': 'text/event-stream'}).end(start_stream()
+    + event('content_block_start', {index: 0, content_block: {
+      type: 'tool_use', id: randomUUID(), name: 'record_evidence', input: {},
+    }})
+    + event('content_block_delta', {index: 0, delta: {type: 'input_json_delta', partial_json: JSON.stringify(input)}})
+    + event('content_block_stop', {index: 0})
+    + event('message_delta', {delta: {stop_reason: 'tool_use', stop_sequence: null}, usage: {output_tokens: 10}})
+    + event('message_stop', {}));
+}

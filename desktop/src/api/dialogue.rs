@@ -219,7 +219,10 @@ pub enum MessageState {
     Failed { notice: Option<String> },
     NoReply,
     Withdrawn,
-    Stopped,
+    Stopped {
+        notice: Option<String>,
+        text_recovery: Option<super::TextRecoveryOffer>,
+    },
     Unavailable,
 }
 
@@ -432,6 +435,34 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    #[test]
+    fn stopped_text_posts_only_the_requested_action_and_checks_the_receipt() {
+        use crate::api::{TextRecovery, TextRecoveryKind};
+        let session = Uuid::new_v4();
+        let input = Uuid::new_v4();
+        let actions = [
+            (TextRecoveryKind::WithdrawText, "withdraw_text", json!({
+                "state": "withdrawn", "withdrawn_input_ref": input,
+            }), Ok(true)),
+            (TextRecoveryKind::FinishText, "finish_text", json!({
+                "state": "finished", "finished_input_ref": input,
+            }), Ok(true)),
+            (TextRecoveryKind::FinishText, "finish_text", json!({
+                "state": "finished", "finished_input_ref": Uuid::new_v4(),
+            }), Err("Invalid Hrafn text recovery receipt".to_owned())),
+        ];
+        for (kind, wire_kind, response, expected) in actions {
+            let request = Uuid::new_v4();
+            let (client, worker) = serve_for_tests(vec![Exchange {
+                path: format!("/v1/sessions/{session}"),
+                submission: Some((request, format!(r#"{{"kind":"{wire_kind}","input_ref":"{input}"}}"#))),
+                response: Some(("200 OK", response)),
+            }]);
+            assert_eq!(client.resolve_stopped_text(session, request, TextRecovery { kind, input_ref: input }), expected);
+            worker.join().unwrap();
+        }
     }
 
     fn serve_for_tests(exchanges: Vec<Exchange>) -> (Client, thread::JoinHandle<()>) {
