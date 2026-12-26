@@ -178,9 +178,9 @@
 
 进度中的 `can_stop: true` 表示当前 HTTP 输入可停止。用原 Bearer 令牌发送 `POST /v1/sessions/<session_ref>/messages/stop`，正文为 `{"request_id":"<原 Idempotency-Key>","event_ref":"<原收件回执的 event_ref>"}`。回执 `kind` 为 `stop_generation`，包含这三个身份字段。`state: "stopped"` 表示停止已持久化，重复停止原输入返回同一状态。`state: "inactive"` 表示输入已完成或当前不可停止。身份不匹配或不可访问返回 `404`。
 
-停止会中止 Core 当前的上游模型请求，并阻止旧 Run 租约写入迟到结果。已提交的工具效果和回执保留。订单提交与对账按原交易记录继续。连接中断后通过原请求身份查询结果或重发停止命令。
+停止会中止 Core 当前的上游模型请求，并阻止旧 Run 租约写入迟到结果。下一条普通消息仍可处理。已提交的工具效果和回执保留。订单提交与对账按原交易记录继续。连接中断后通过原请求身份查询结果或重发停止命令。已持久化失败的输入收到迟到停止时返回 `inactive`，查询仍显示 `failed` 及原提示。
 
-普通客户端用 `POST /v1/sessions/<session_ref>` 提交 `withdraw_text` 或 `finish_text`。请求头带新的 `Idempotency-Key`，正文的 `input_ref` 填原收件回执的 `event_ref`。
+已停止的前序文本继续阻止新确认。普通结果、带进度结果和会话消息列表的 `result` 会为待处理的 `stopped` 返回 `notice`。原发送者可以用 `text_recovery` 对象作为 `POST /v1/sessions/<session_ref>` 的正文，请求头带新的 `Idempotency-Key`。对象形如 `{"kind":"withdraw_text","input_ref":"<event_ref>"}`；若已有可核对的保存效果，则用 `finish_text` 保留这些效果。处置成功后，原结果仍为 `stopped`，`notice` 和 `text_recovery` 不再返回。重新核对原展示后发起一次新确认。已被拒绝的同一确认请求重投时返回原拒绝。
 
 ## 订单展示与选择
 

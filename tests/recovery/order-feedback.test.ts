@@ -44,7 +44,14 @@ async function create_feedback_fixture_for_tests(t: TestContext) {
     await closed;
     assert.deepEqual(errors, []);
   });
-  await app.start({ ...tg.env_for_database(app.db), ...tools });
+  const core_env = { ...tg.env_for_database(app.db), ...tools };
+  let core = await app.start(core_env);
+  async function restart_core() {
+    core.child.kill("SIGTERM");
+    const result = await core.finished;
+    assert.equal(result.status, 0, result.stderr);
+    core = await app.start(core_env);
+  }
   const db = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
   t.after(() => {
     assert.equal(db.prepare("SELECT count(*) count FROM orders").get()?.count, 0);
@@ -87,17 +94,27 @@ async function create_feedback_fixture_for_tests(t: TestContext) {
     t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
     await wait_for_for_tests(() => agent.stdout.includes("agent_ready"), 8000);
   }
-  async function send(text: string) {
-    const response = await app.api(`/v1/messages${scope}`, { method: "POST", id: randomUUID(), body: { text } });
+  async function send(text: string, id = randomUUID().toString()) {
+    const response = await app.api(`/v1/messages${scope}`, { method: "POST", id, body: { text } });
     assert.equal(response.status, 201);
     return z.object({ event_ref: z.uuid() }).parse(await response.json()).event_ref;
+  }
+  async function read_result(id: string) {
+    const response = await app.api(`/v1/results/${id}${scope}&progress=1`);
+    assert.equal(response.status, 200);
+    return object.parse(await response.json());
+  }
+  async function stop_generation(request_id: string, event_ref: string) {
+    const response = await app.api(`/v1/sessions/${session}/messages/stop`, { method: "POST", body: { request_id, event_ref } });
+    assert.equal(response.status, 200);
+    return object.parse(await response.json());
   }
   async function next_request(input_ref: string) {
     await wait_for_for_tests(() => requests.length > 0);
     const request = requests.shift();
     assert.ok(request);
     assert.equal(request.inputs.find(input => input.active)?.input_ref, input_ref);
-    return { visible: request.inputs.map(input => input.input_ref), answer(tool?: ReturnType<typeof model_tool>) {
+    return { response: request.response, visible: request.inputs.map(input => input.input_ref), answer(tool?: ReturnType<typeof model_tool>) {
       request.response.setHeader("content-type", "application/json");
       request.response.end(JSON.stringify({ model, role: "assistant", type: "message", id: randomUUID(),
         stop_reason: tool ? "tool_use" : "end_turn", content: [tool ?? { type: "text", text: "收到。" }],
@@ -127,8 +144,15 @@ async function create_feedback_fixture_for_tests(t: TestContext) {
   const decided = (input_ref: string) => wait_for_for_tests(() => !!decide.get(input_ref));
   const jobs = () => db.prepare("SELECT item_id,status FROM jobs WHERE kind='submit_order' ORDER BY rowid").all();
   const status = (item_ref: string) => db.prepare("SELECT status FROM proposal_items WHERE id=?").get(item_ref)?.status;
-  return { display, view_ref, btc, eth, command, confirmation, selection, send, start_agent, next_request,
-    native_feedback, native_row, progress, completed_tool, decide, decided, jobs, status };
+  async function read_messages() {
+    const response = await app.api(`/v1/sessions/${session}/messages?limit=50`);
+    assert.equal(response.status, 200);
+    return z.object({ messages: z.array(z.object({ event_ref: z.uuid(), result: object })) }).parse(await response.json()).messages;
+  }
+  const evidence = (input_ref: string) => db.prepare("SELECT id FROM context_records WHERE kind='evidence' AND content_json->>'$.input_ref'=?")
+    .get(input_ref)?.id;
+  return { display, view_ref, btc, eth, command, confirmation, selection, send, start_agent, next_request, restart_core,
+    read_result, stop_generation, read_messages, evidence, native_feedback, native_row, progress, completed_tool, decide, decided, jobs, status };
 }
 
 test("later defer blocks the entire grouped choice including an approval in second position", async t => {
@@ -148,6 +172,80 @@ test("later defer blocks the entire grouped choice including an approval in seco
   assert.deepEqual(f.jobs(), []);
   assert.deepEqual(await f.command(stop, "later-defer"), receipt);
 });
+
+for (const kind of ["withdraw_text", "finish_text"] as const) {
+  test(`a stopped earlier message blocks the original display until the sender uses ${kind}`, async t => {
+    const f = await create_feedback_fixture_for_tests(t);
+    const id = "stop-before-approval";
+    const stopped = await f.send("先别下单。", id);
+    await f.start_agent();
+    let held = await f.next_request(stopped);
+    let evidence: string | undefined;
+    if (kind === "finish_text") {
+      const unknown = { kind: "unknown", reason: "未提供" };
+      held.answer(model_tool("record_evidence", { kind: "evidence", content: {
+        claim: "用户要求先别下单", sources: [{ kind: "current_input" }], event_time: unknown,
+        published_time: unknown, acquired_time: unknown, market: { kind: "not_applicable", reason: "无报价" },
+        verification: { kind: "unverified", limitations: "只有当前陈述" }, assessments: [], dependents: [],
+      } }));
+      held = await f.next_request(stopped);
+      evidence = z.uuid().parse(f.evidence(stopped));
+    }
+    const closed = once(held.response, "close");
+    const stop = await f.stop_generation(id, stopped);
+    assert.equal(stop.state, "stopped");
+    await closed;
+    assert.equal(held.response.writableFinished, false);
+
+    const approve = f.confirmation("approve");
+    const refused = await f.command(approve, "refused-after-stop");
+    assert.equal(refused.reason, "pending_text");
+    assert.match(String(refused.text), new RegExp(kind));
+    assert.match(String(refused.text), new RegExp(stopped));
+    assert.equal(f.status(f.btc), "proposed");
+    assert.deepEqual(f.jobs(), []);
+
+    const ordinary_id = "ordinary-after-stop";
+    const ordinary = await f.send("这是什么会话？", ordinary_id);
+    const next = await f.next_request(ordinary);
+    assert.deepEqual(next.visible, [ordinary]);
+    next.answer();
+    await wait_for_for_tests(() => f.progress.get(ordinary)?.semantic_status === "processed");
+    assert.equal((await f.read_result(ordinary_id)).state, "reply");
+
+    await f.restart_core();
+    assert.deepEqual(await f.stop_generation(id, stopped), stop);
+    assert.equal((await f.command(approve, "refused-after-restart")).reason, "pending_text");
+    assert.deepEqual(f.jobs(), []);
+    const recovery = { kind, input_ref: stopped };
+    const read_stopped = async () => [await f.read_result(id), (await f.read_messages()).find(row => row.event_ref === stopped)?.result];
+    for (const result of await read_stopped()) {
+      assert.equal(result?.state, "stopped");
+      assert.deepEqual(result.text_recovery, recovery);
+      assert.match(String(result.notice), new RegExp(kind));
+    }
+    if (evidence) {
+      assert.equal((await f.command({ kind: "withdraw_text", input_ref: stopped })).reason, "not_withdrawable");
+      assert.deepEqual(f.jobs(), []);
+    }
+    const resolution = await f.command(recovery);
+    assert.equal(resolution.state, evidence ? "finished" : "withdrawn");
+    if (evidence) {
+      assert.deepEqual(resolution.retained_refs, [evidence]);
+      assert.equal(f.evidence(stopped), evidence);
+    }
+    for (const result of await read_stopped()) {
+      assert.equal(result?.state, "stopped");
+      assert.equal(result.text_recovery, undefined);
+      assert.equal(result.notice, undefined);
+    }
+    assert.deepEqual(await f.stop_generation(id, stopped), stop);
+    assert.deepEqual(await f.command(approve, "refused-after-stop"), refused);
+    assert.deepEqual(f.jobs(), []);
+    assert.equal((await f.command(approve, "fresh-approval")).state, "approved");
+    assert.deepEqual(f.jobs().map(row => ({ ...row })), [{ item_id: f.btc, status: "queued" }]);
+  });
+}
 
 const structured_cases = [
   { source: "choose", action: "defer", matches: true },

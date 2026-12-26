@@ -10,6 +10,7 @@ import { build_testnet_basis, get_testnet_grant, testnet_basis, testnet_job, typ
 import { refuse_session_command, type SessionInput } from "../contracts/session.js";
 import { decimal } from "../contracts/facts.js";
 import { parse_timestamp_ms } from "../contracts/parsers.js";
+import { unresolved_session_text } from "../runtime/session-queue.js";
 import { get_text_barrier } from "../runtime/session-text.js";
 import { is_testnet_grant_active, is_testnet_intent_allowed, TestnetDecimal } from "./hl-testnet-grant.js";
 import { get_previous_testnet_cancel, get_protected_cancel_target, get_protected_cancel_warning, get_saved_protected_cancel_blocker,
@@ -394,7 +395,7 @@ export function list_current_order_choices(db: DatabaseSync, input: OrderContext
   const view = get_order_items(db, input, view_ref);
   if (!view?.current || view.simulation !== input.simulate || db.prepare(`SELECT 1 FROM inbox_events e
     JOIN conversation_scopes c ON c.id=e.scope_id AND c.session_id=?
-    WHERE e.kind='user_message' AND e.semantic_status IN ('pending','needs_clarification') LIMIT 1`).get(input.session_ref)) return [];
+    WHERE e.kind='user_message' AND ${unresolved_session_text} LIMIT 1`).get(input.session_ref)) return [];
   return view.items.flatMap((item, index) => item.approval_decision_id === null
     && (item.status === "proposed" || item.status === "deferred")
     && view.actionable_item_refs?.includes(item.item_ref) !== false && has_testnet_order_warning(view, item)

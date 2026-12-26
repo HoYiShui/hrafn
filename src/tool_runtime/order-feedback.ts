@@ -2,10 +2,11 @@ import type { DatabaseSync } from "node:sqlite";
 import type { ModelCallRef } from "../contracts/protocols.js";
 import { refuse_session_command, type SessionInput } from "../contracts/session.js";
 import { has_approval_barrier, type RunClaim } from "../runtime/run_lifecycle.js";
+import { unresolved_session_text } from "../runtime/session-queue.js";
 
 export function has_later_user_text(db: DatabaseSync, input: SessionInput) {
-  return !!db.prepare(`SELECT 1 FROM inbox_events WHERE scope_id=? AND seq>? AND kind='user_message'
-    AND semantic_status IN ('pending','needs_clarification') LIMIT 1`).get(input.scope_ref, input.seq);
+  return !!db.prepare(`SELECT 1 FROM inbox_events e WHERE e.scope_id=? AND e.seq>? AND e.kind='user_message'
+    AND ${unresolved_session_text} LIMIT 1`).get(input.scope_ref, input.seq);
 }
 
 function has_later_structured_order_withdrawal(db: DatabaseSync, input: SessionInput, item_refs: readonly string[]) {
