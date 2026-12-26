@@ -8,7 +8,7 @@ import { session_receipt } from "../contracts/conversation.js";
 import { refuse_session_command, type SessionInput, type SessionResult } from "../contracts/session.js";
 import { is_session_read_tool } from "../contracts/session-search.js";
 import { get_clarification_effect_refs, same_sender } from "../context/session-clarifications.js";
-import { failed_session_input, failed_session_input_ref } from "./session-queue.js";
+import { failed_session_input, failed_session_input_ref, unresolved_session_text, unresolved_stopped_text } from "./session-queue.js";
 
 export const model_pause_notice = "模型分析已暂停，请稍后重新发送问题。";
 export const legacy_model_pause_notice = "模型分析已暂停，本条输入尚未完成。";
@@ -46,14 +46,16 @@ function get_fact_attribution_effect_ref(db: DatabaseSync, session_ref: string, 
 }
 
 function recovery(db: DatabaseSync, input_ref: string): {
-  kind: "finish_text" | "withdraw_text"; channel: SessionInput["channel"]; effects: string[];
+  kind: "finish_text" | "withdraw_text"; channel: SessionInput["channel"]; effects: string[]; stopped: boolean;
 } | undefined {
-  const input = db.prepare(`SELECT e.source,c.session_id FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id
-    WHERE e.id=? AND c.kind='session' AND e.kind='user_message' AND e.semantic_status='pending'
-      AND e.processing_json IS NULL AND e.needs_clarification=0 AND e.clarification_json IS NULL
+  const input = db.prepare(`SELECT e.source,c.session_id,${unresolved_stopped_text} AS stopped
+    FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id
+    WHERE e.id=? AND c.kind='session' AND e.kind='user_message'
+      AND e.needs_clarification=0 AND e.clarification_json IS NULL
       AND e.clarification_message_id IS NULL AND json_type(e.payload_json,'$.text')='text'
-      AND (e.run_id IS NULL OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.id=e.run_id AND r.scope_id=e.scope_id
-        AND (r.status='failed' OR (r.status='queued' AND ${failed_session_input}))))
+      AND (${unresolved_stopped_text} OR (e.semantic_status='pending' AND e.processing_json IS NULL
+        AND (e.run_id IS NULL OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.id=e.run_id AND r.scope_id=e.scope_id
+          AND (r.status='failed' OR (r.status='queued' AND ${failed_session_input}))))))
       AND NOT EXISTS (SELECT 1 FROM proposal_decisions d WHERE d.input_id=e.id)
       AND NOT EXISTS (SELECT 1 FROM outbox_messages m WHERE m.scope_id=e.scope_id AND m.dedupe_key IN
         ('http:reply:'||e.id,'telegram:reply:'||e.id))`).get(input_ref);
@@ -112,8 +114,7 @@ function recovery(db: DatabaseSync, input_ref: string): {
   if (linked?.count !== closed_clarifications.size) return;
   for (const ref of closed_clarifications) effects.add(ref);
   const channel: SessionInput["channel"] = input.source === "http" ? "http" : "telegram";
-  if (!effects.size) return { kind: "withdraw_text", channel, effects: [] };
-  return { kind: "finish_text", channel, effects: [...effects] };
+  return { kind: effects.size ? "finish_text" : "withdraw_text", channel, effects: [...effects], stopped: input.stopped === 1 };
 }
 
 function get_memory_failure_notice(db: DatabaseSync, input_ref: string) {
@@ -137,6 +138,21 @@ function is_analysis_paused(db: DatabaseSync, input_ref: string) {
       OR EXISTS (SELECT 1 FROM checkpoints f WHERE f.run_id=r.id AND ${failed_session_input_ref}=e.id
         AND f.state_json->>'$.reason'='model_unavailable'))`).get(input_ref);
   return !!paused;
+}
+
+function build_stopped_text_notice(input_ref: string, action: ReturnType<typeof recovery>) {
+  const prefix = "已停止生成。前序文本仍需处理，确认暂缓。";
+  if (!action) return `${prefix}请原发送者核对相关订单、提案和已保存记录。`;
+  const command = build_text_recovery_command(action.channel, input_ref, action.kind);
+  if (action.kind === "withdraw_text") {
+    return `${prefix}原发送者可放弃这条消息，再重发或重新确认。\n${command}`;
+  }
+  return `${prefix}已保存 ${action.effects.length} 条记录（${action.effects.slice(0, 4).join("、")}）。请原发送者核对后结束本条讨论并保留记录。后续操作须重新确认。\n${command}`;
+}
+
+export function get_stopped_text_recovery(db: DatabaseSync, input_ref: string) {
+  const action = recovery(db, input_ref);
+  return { notice: build_stopped_text_notice(input_ref, action), ...(action && { text_recovery: { kind: action.kind, input_ref } }) };
 }
 
 export function get_failed_text_notice(db: DatabaseSync, input_ref: string) {
@@ -173,13 +189,13 @@ export function is_failed_text_notice_current(db: DatabaseSync, input_ref: strin
 }
 
 export function get_text_barrier(db: DatabaseSync, input: SessionInput) {
-  const row = db.prepare(`SELECT e.id,e.source,e.needs_clarification,(${same_sender}) eligible FROM inbox_events e
-    JOIN inbox_events current ON current.id=? AND current.scope_id=e.scope_id AND e.seq<current.seq
-    WHERE e.kind='user_message' AND e.semantic_status IN ('pending','needs_clarification') ORDER BY e.seq LIMIT 1`)
-    .get(input.input_ref);
+  const row = db.prepare(`SELECT e.id,e.needs_clarification,(${same_sender}) eligible,${unresolved_stopped_text} AS stopped
+    FROM inbox_events e JOIN inbox_events current ON current.id=? AND current.scope_id=e.scope_id AND e.seq<current.seq
+    WHERE e.kind='user_message' AND ${unresolved_session_text} ORDER BY e.seq LIMIT 1`).get(input.input_ref);
   if (!row) return;
   const pending_input_ref = z.uuid().parse(row.id);
-  const action = row.eligible === 1 && recovery(db, pending_input_ref);
+  const action = row.eligible === 1 ? recovery(db, pending_input_ref) : undefined;
+  if (row.stopped === 1) return { ...refuse_session_command("pending_text", build_stopped_text_notice(pending_input_ref, action)), pending_input_ref };
   if (!action) return refuse_session_command("pending_text", row.needs_clarification
     ? "请原发送者在原会话明确回答先前问题，或说明放弃原请求。澄清完成后须重新确认。"
     : "前序文本须由原发送者处理或完成相关澄清，随后请重新确认。");
@@ -196,14 +212,18 @@ export function close_session_text(db: DatabaseSync, input: SessionInput, target
   const action = sender && recovery(db, target);
   const finish = kind === "finish_text";
   if (action?.kind !== kind) return finish
-    ? refuse_session_command("not_finishable", "仅原发送者可结束已保存记录的失败讨论。未决调用或无法核对的澄清仍须处理。")
+    ? refuse_session_command("not_finishable", "仅原发送者可结束已保存记录但失败或停止的讨论。未决调用或无法核对的澄清仍须处理。")
     : refuse_session_command("not_withdrawable", "不能放弃该输入。仅原发送者可放弃本人在本会话尚未处理的普通文本。");
-  const outcome = JSON.stringify({ kind: finish ? "finished_text" : "withdrawn_text",
-    ...(finish ? { finished_by_input_ref: input.input_ref, retained_refs: action.effects } : { withdrawn_by_input_ref: input.input_ref }),
-    outcome: { kind: "no_reply", reason: "no_action_required", explanation: finish
-      ? "Sender ended the failed discussion and kept its results" : "Sender withdrew this request" } });
-  const update = db.prepare(`UPDATE inbox_events SET semantic_status='processed',processed_at=max(received_at,?),processing_json=?
-    WHERE id=? AND semantic_status='pending'`).run(input.now, outcome, target);
+  const disposition = { kind: finish ? "finished_text" : "withdrawn_text",
+    ...(finish ? { finished_by_input_ref: input.input_ref, retained_refs: action.effects } : { withdrawn_by_input_ref: input.input_ref }) };
+  const update = action.stopped
+    ? db.prepare(`UPDATE inbox_events AS e SET processing_json=json_set(processing_json,'$.resolution',json(?))
+        WHERE id=? AND ${unresolved_stopped_text}`)
+      .run(JSON.stringify({ ...disposition, resolved_at_ms: input.now }), target)
+    : db.prepare(`UPDATE inbox_events SET semantic_status='processed',processed_at=max(received_at,?),processing_json=?
+        WHERE id=? AND semantic_status='pending'`).run(input.now, JSON.stringify({ ...disposition,
+      outcome: { kind: "no_reply", reason: "no_action_required", explanation: finish
+        ? "Sender ended the failed discussion and kept its results" : "Sender withdrew this request" } }), target);
   if (update.changes !== 1) throw new Error("Input progress changed");
   const memory = get_memory_failure_notice(db, target);
   const notice = memory ? `\n${memory}` : "";

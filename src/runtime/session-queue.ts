@@ -18,6 +18,13 @@ export const failed_session_input_match = `f.run_id=e.run_id AND ${failed_sessio
 
 export const failed_session_input = `EXISTS (SELECT 1 FROM checkpoints f WHERE ${failed_session_input_match})`;
 
+// Stop retires the input from model scheduling under the existing Inbox constraints.
+// Its text still needs an explicit disposition before it can stop blocking confirmation.
+export const unresolved_stopped_text = `(e.processing_json->>'$.kind' IS 'generation_stopped'
+  AND json_type(e.processing_json,'$.resolution') IS NULL)`;
+
+export const unresolved_session_text = `(e.semantic_status IN ('pending','needs_clarification') OR ${unresolved_stopped_text})`;
+
 export function list_session_candidates(db: DatabaseSync, scope_ref: string, run_ref: string, previous: string | null,
   bound_inputs_only = false) {
   // While the active input is pending, earlier text that regains access must stay outside this Run.

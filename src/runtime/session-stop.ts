@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { api_principal, request_id } from "../adapters/http/protocol.js";
 import { define_operation } from "../store/db-operation.js";
+import { failed_session_input } from "./session-queue.js";
 
 export const http_session_input_owner = `FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id AND c.kind='session'
   JOIN trading_sessions s ON s.id=c.session_id AND s.status='active'
@@ -11,12 +12,13 @@ const principal = JSON.stringify(api_principal);
 
 export function get_stoppable_session_input(db: DatabaseSync, run_ref: string) {
   const latest = db.prepare(`SELECT m.id model_call_ref, step.id step_ref, step.status,
-      json_extract(c.state_json,'$.active_input_ref') event_ref
+      e.id event_ref, ${failed_session_input} AS input_failed
     FROM agent_steps step JOIN model_calls m ON m.step_id=step.id
     JOIN checkpoints c ON c.id=m.input_checkpoint_id AND c.run_id=step.run_id
     JOIN agent_runs r ON r.id=step.run_id
+    LEFT JOIN inbox_events e ON e.id=c.state_json->>'$.active_input_ref' AND e.run_id=r.id
     WHERE r.id=? AND r.status IN ('running','queued') ORDER BY step.step_index DESC LIMIT 1`).get(run_ref);
-  if (!latest || latest.status === "failed") return null;
+  if (!latest || latest.status === "failed" || latest.input_failed === 1) return null;
   return z.object({ model_call_ref: z.uuid(), step_ref: z.uuid(), event_ref: z.uuid().nullable() }).parse(latest);
 }
 

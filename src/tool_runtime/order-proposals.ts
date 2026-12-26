@@ -8,6 +8,7 @@ import type { ModelCallRef } from "../contracts/protocols.js";
 import type { SessionInput } from "../contracts/session.js";
 import { get_input_memory_failure, get_session_input, prior_user_discussion } from "../context/conversation.js";
 import type { RunClaim } from "../runtime/run_lifecycle.js";
+import { unresolved_session_text } from "../runtime/session-queue.js";
 import { get_exchange_account_ownership } from "../store/exchange-ownership.js";
 import { present_order_proposal, record_order_confirmation, replace_order_proposal_items } from "../trading/order-proposals.js";
 import { enqueue_proposal_message, read_proposal_view } from "../trading/proposal-views.js";
@@ -49,8 +50,8 @@ function get_clarifications_for_replacement(db: DatabaseSync, input: SessionInpu
     if (!prior?.success || prior.data.targets.some(target => target.kind === "proposal"
       ? target.proposal_ref !== proposal_ref : !affected.includes(target.item_ref))) return null;
   }
-  const earlier = db.prepare(`SELECT 1 FROM inbox_events WHERE scope_id=? AND seq<? AND kind='user_message'
-    AND semantic_status IN ('pending','needs_clarification') AND id NOT IN (SELECT value FROM json_each(?)) LIMIT 1`)
+  const earlier = db.prepare(`SELECT 1 FROM inbox_events e WHERE e.scope_id=? AND e.seq<? AND e.kind='user_message'
+    AND ${unresolved_session_text} AND e.id NOT IN (SELECT value FROM json_each(?)) LIMIT 1`)
     .get(input.scope_ref, input.seq, JSON.stringify(refs));
   return earlier ? null : refs;
 }

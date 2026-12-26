@@ -9,7 +9,7 @@ import { run_model_binding } from "../contracts/model-config.js";
 import { define_operation } from "../store/db-operation.js";
 import { bind_run_model, get_effective_model_config } from "../store/model-config.js";
 import { bind_model_parameters, get_effective_session_model } from "../store/session-model-config.js";
-import { failed_session_input } from "./session-queue.js";
+import { failed_session_input, unresolved_session_text } from "./session-queue.js";
 
 const identifier = z.string().min(1).refine(value => value.isWellFormed() && !value.includes("\0"));
 const scope_ref = z.custom<ConversationScopeRef>(value => identifier.safeParse(value).success);
@@ -121,7 +121,7 @@ export function has_approval_barrier(db: DatabaseSync, claim: RunClaim, call: Mo
       AND active.kind IN ('user_message','user_callback') AND active.semantic_status='pending'
       AND active.principal_json IS NOT NULL AND NOT EXISTS (
         SELECT 1 FROM inbox_events e WHERE e.scope_id=active.scope_id AND e.kind='user_message'
-        AND e.semantic_status IN ('pending','needs_clarification') AND (e.seq<active.seq OR NOT EXISTS (
+        AND ${unresolved_session_text} AND (e.seq<active.seq OR NOT EXISTS (
           SELECT 1 FROM json_each(c.state_json,'$.visible_input_refs') v WHERE v.value=e.id)))`)
     .get(call, claim.run_ref);
 }
