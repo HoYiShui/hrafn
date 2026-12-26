@@ -83,6 +83,50 @@ test("Session dialogue pages by original sequence and filters before paging by c
   assert.equal(older.next_before, null);
   assert.deepEqual(await page("limit=5&before=1"), empty);
 
+  const navigation = `${root}?navigation=1`;
+  const navigation_schema = z.object({ sessions: z.array(listing_schema.extend({
+    activity: z.object({ latest_activity_ms: z.int(), running: z.boolean(), awaiting_confirmation: z.boolean() }),
+  })) });
+  async function read_navigation() {
+    const response = await app.api(navigation);
+    assert.equal(response.status, 200);
+    const page = navigation_schema.parse(await response.json());
+    assert.equal(page.sessions.length, 1, "the sidebar inherits the session listing access boundary");
+    assert.equal(page.sessions[0]?.session_ref, session_ref);
+    return page.sessions[0]?.activity;
+  }
+  const initial_navigation = await read_navigation();
+  assert.equal(initial_navigation?.running, false, "received inputs do not prove an AgentRun is running");
+  assert.equal(initial_navigation?.awaiting_confirmation, false);
+  const run = randomUUID();
+  const started = Date.now();
+  db.prepare(`INSERT INTO agent_runs (id,scope_id,status,claim_generation,lease_owner,lease_expires_at,created_at,started_at)
+    VALUES (?,?,'running',1,'synthetic-fixture',?,?,?)`).run(run, first.scope_ref, started + 60_000, started, started);
+  assert.equal((await read_navigation())?.running, true);
+  db.prepare(`UPDATE agent_runs SET status='succeeded', lease_owner=NULL, lease_expires_at=NULL, finished_at=? WHERE id=?`)
+    .run(Date.now(), run);
+  assert.equal((await read_navigation())?.running, false);
+  const proposal_session = z.object({ session_ref: z.uuid() }).parse(await (await app.api(root, {
+    method: "POST", id: "create-proposal-session", body: { name: "Sidebar test" },
+  })).json()).session_ref;
+  const proposal_path = `${root}/${proposal_session}`;
+  const read_proposal_navigation = async () => {
+    const page = navigation_schema.parse(await (await app.api(navigation)).json());
+    return page.sessions.find(row => row.session_ref === proposal_session)?.activity.awaiting_confirmation;
+  };
+  assert.equal(await read_proposal_navigation(), false);
+  const proposal = await app.api(proposal_path, { method: "POST", id: "sidebar-propose", body: {
+    kind: "system_version", content: { trading_logic: "synthetic", entry_exit_conditions: "synthetic", position_management: "synthetic" },
+  } });
+  assert.equal(proposal.status, 200);
+  const { approve } = z.object({ approve: z.looseObject({}) }).parse(await proposal.json());
+  assert.equal(await read_proposal_navigation(), true);
+  const decide = await app.api(proposal_path, { method: "POST", id: "sidebar-confirm", body: approve });
+  assert.equal(decide.status, 200);
+  assert.equal(await read_proposal_navigation(), false);
+  assert.equal((await app.api(navigation, { authorized: false })).status, 401);
+  assert.equal((await app.api(`${navigation}&navigation=1`)).status, 400);
+
   const foreign_path = `${root}/${foreign_session}/messages?limit=50`;
   for (const url of [foreign_path, `${root}/${randomUUID()}/messages?limit=50`, `${root}/not-a-uuid/messages?limit=50`]) {
     const response = await app.api(url);
@@ -97,7 +141,8 @@ test("Session dialogue pages by original sequence and filters before paging by c
   assert.equal(mixed_page.status, 200);
   assert.deepEqual(page_schema.parse(await mixed_page.json()).messages.map(row => row.text), ["自己的 HTTP 输入"]);
   const mixed_list = z.object({ sessions: z.array(listing_schema) }).parse(await (await app.api(root)).json());
-  assert.deepEqual(mixed_list.sessions, [listing, { session_ref: foreign_session, name: "Topic private name" }]);
+  assert.deepEqual(mixed_list.sessions.filter(row => row.session_ref !== proposal_session),
+    [listing, { session_ref: foreign_session, name: "Topic private name" }]);
 
   for (const url of [root, `${path}?limit=50`]) {
     const response = await app.api(url, { authorized: false });
