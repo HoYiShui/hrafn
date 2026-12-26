@@ -147,7 +147,7 @@ async function run_turn(fixture, parse_session_reply, turn, input_ref) {
       try {
         const invocation = { ...fixture.core, request };
         const registration = execute('register_session_tool', invocation);
-        const market_result = !registration?.outcome && fixture.get_market_result(request, registration);
+        const market_result = !registration?.outcome && await fixture.get_market_result(request, registration);
         const account_result = !registration?.outcome && fixture.get_account_result(request);
         if (market_result || account_result) record('fixture_tool_data', { turn, tool_call_ref: call.tool_call_ref,
           ...(market_result && { market_result }), ...(account_result && { account_result }) });

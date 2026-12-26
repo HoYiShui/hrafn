@@ -39,7 +39,17 @@ function configure(args,data) {
 }
 async function start_service(now) {
   // Advance only the scenario clock. Model latency, timers and child lifetime are wall-clock operations.
-  const clock = 'data:text/javascript,'+encodeURIComponent(`const real=Date.now;const offset=${now}-real();Date.now=()=>real()+offset;`);
+  const db_clock = 'data:text/javascript,'+encodeURIComponent(`const real=Date.now;const offset=${now}-real();Date.now=()=>real()+offset;`);
+  const clock='data:text/javascript,'+encodeURIComponent(`
+    import workerThreads from 'node:worker_threads';
+    import {syncBuiltinESMExports} from 'node:module';
+    await import("${db_clock}");
+    workerThreads.Worker = class extends workerThreads.Worker {
+      constructor(entry,options={}) {
+        super(entry,{...options,execArgv:['--import',"${db_clock}",...(options.execArgv??[])]});
+      }
+    };
+    syncBuiltinESMExports();`);
   const { build_role_env } = await import(resolve('src/bootstrap/config.ts'));
   const states = new Set();
   service = ['core','agent'].map(role => {

@@ -151,15 +151,11 @@ export async function create_fixture(worktree, database, channel) {
     return { event, delivery, memories, counters, watches };
   }
 
-  function get_market_result(request, registration) {
-    const query = registration?.kind === 'chart_market_query' ? registration.market_request : request.args;
-    const identity = { ...market, instrument: query.instrument, observed_at_ms: tick };
-    if (request.tool_name === 'get_market_snapshot') {
-      return { ...identity, kind: 'market_snapshot', basis: 'perpetual_asset_context_and_l2', status: 'unavailable', reason: 'disabled' };
-    }
-    if (request.tool_name !== 'get_candles' && registration?.kind !== 'chart_market_query') return undefined;
-    return { ...identity, kind: 'candles', basis: 'perpetual_trade_ohlcv', interval: query.interval,
-      as_of_ms: query.as_of_ms ?? tick, requested_count: query.limit ?? 20, source_time_ms: null, status: 'unavailable', reason: 'disabled' };
+  const { create_hyperliquid_market } = await load('adapters/exchanges/hyperliquid/public-market.ts');
+  const disabled = create_hyperliquid_market(false);
+  async function get_market_result(request, registration) {
+    const query = registration?.market_request ?? (['get_market_snapshot','get_candles'].includes(request.tool_name) ? request : undefined);
+    if (query) return disabled.read_market(query, new AbortController().signal);
   }
 
   function record_u11_account() {
