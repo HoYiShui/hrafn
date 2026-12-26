@@ -6,6 +6,7 @@ import {once} from 'node:events';
 import {mkdtemp, readFile} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {resolve} from 'node:path';
+import {createInterface} from 'node:readline';
 
 const output = await mkdtemp(resolve('target/chart-state-'));
 const session = randomUUID();
@@ -71,33 +72,61 @@ for (const server of servers) {
 }
 const [port, otherPort] = servers.map(server => server.address().port);
 const state = async () => JSON.parse(await readFile(resolve(output, `127.0.0.1-${port}`, `${session}.json`), 'utf8'));
-const focus = 'click,1056,32';
-const restoreLayout = 'click,1116,32';
+const focus = 'button,focus-chart';
+const restoreLayout = 'button,restore-layout';
+const horizontalLine = 'button,水平线 · 单击标出支撑或阻力';
 
-async function run(name, actions, sessionRef = session, apiPort = port) {
+async function run(name, actions, {sessionRef = session, apiPort = port, expectChart = true} = {}) {
   const child = spawn('target/debug/examples/window', [
-    '--watch', '--gpu', resolve(output, name), 'wait,1300', ...actions,
+    '--watch', '--gpu', resolve(output, name), '--stdin',
   ], {
-    stdio: ['ignore', 'pipe', 'inherit'], timeout: 35_000,
+    stdio: ['pipe', 'pipe', 'inherit'], timeout: 35_000,
     env: {...process.env, API_AUTH_TOKEN: randomUUID(), API_PORT: String(apiPort),
       HRAFN_DESKTOP_SESSIONS: sessionRef, HRAFN_DESKTOP_BACKGROUND: '1', HRAFN_DESKTOP_STATE_DIR: output},
   });
-  let stdout = '';
-  child.stdout.on('data', chunk => { stdout += chunk; });
-  const [code, signal] = await once(child, 'exit');
-  console.log(name, stdout.trim());
-  assert.equal(code, 0, `${name} ${signal}`);
-  return stdout.split('\n').filter(line => line.startsWith('CHART ')).map(line => JSON.parse(line.slice(6)));
+  const exit = once(child, 'exit');
+  const lines = createInterface({input: child.stdout})[Symbol.asyncIterator]();
+  const charts = [];
+  try {
+    console.log(name);
+    child.stdin.write('resize,1184,784\n');
+    if (expectChart) {
+      const deadline = Date.now() + 10_000;
+      let startup;
+      do {
+        child.stdin.write('wait,100\ninspect-chart\n');
+        const {value, done} = await lines.next();
+        assert(!done && value.startsWith('CHART '), `${name}: expected a startup chart inspection`);
+        startup = JSON.parse(value.slice(6));
+      } while ((!startup.ready || !startup.chart) && Date.now() < deadline);
+      assert(startup.ready && startup.chart, `${name}: chart did not load: ${JSON.stringify(startup)}`);
+    } else {
+      child.stdin.write('wait,1300\n');
+    }
+    child.stdin.end(`${actions.join('\n')}\n`);
+    for (;;) {
+      const {value, done} = await lines.next();
+      if (done) break;
+      console.log(value);
+      if (value.startsWith('CHART ')) charts.push(JSON.parse(value.slice(6)));
+    }
+    const [code, signal] = await exit;
+    assert.equal(code, 0, `${name} ${signal}`);
+    return charts;
+  } finally {
+    child.kill();
+  }
 }
 
 console.log(output);
 try {
   const [before] = await run('before-quit', [
     'assert,layout,0,480', 'down,700,350', 'drag,650,350', 'up,650,350', 'assert,layout,0,530',
-    focus, 'click,170,81', 'wait,900', 'click,1042,81', 'click,1082,81', 'click,36,396',
+    focus, 'button,4h', 'wait,900', 'button,ema-toggle', 'button,成交量', 'button,磁吸对齐',
     'down,580,320', 'drag,680,320', 'up,680,320',
-    'click,36,159', 'click,700,380', 'assert,counts,0,1,1,0,0', 'shot,selected',
-    'click,1066,169', 'click,1000,416', 'click,1000,266', 'assert,counts,0,1,0,0,0',
+    horizontalLine, 'click,700,380', 'assert,counts,0,1,1,0,0', 'shot,selected',
+    // Drawing overlays have no button probe. Use the toolbar and menu rows in the 1184×784 frame.
+    'click,1066,169', 'shot,drawing-menu', 'click,875,416', 'click,875,266', 'assert,counts,0,1,0,0,0',
     'assert,layout,0,focused', 'inspect-chart', 'shot,saved',
   ]);
   const saved = await state();
@@ -115,8 +144,8 @@ try {
   cutoff += 24 * hour;
   const [reopened, hourly, restored] = await run('reopened', [
     'assert,layout,0,focused', 'assert,counts,0,1,0,0,0', 'inspect-chart', 'shot,reopened',
-    'click,138,81', 'wait,650', 'assert,counts,0,0,0,0,0', 'inspect-chart',
-    'click,170,81', 'wait,650', 'assert,counts,0,1,0,0,0', 'inspect-chart',
+    'button,1h', 'wait,650', 'assert,counts,0,0,0,0,0', 'inspect-chart',
+    'button,4h', 'wait,650', 'assert,counts,0,1,0,0,0', 'inspect-chart',
     restoreLayout, 'assert,layout,0,530', 'shot,split',
   ]);
   assert.equal(reopened.chart.interval_ms, 4 * hour);
@@ -133,7 +162,7 @@ try {
   assert.equal((await state()).draft.revision, saved.draft.revision);
 
   await run('new-draft', [
-    focus, 'click,36,159', 'click,720,425', 'assert,counts,0,2,1,0,0', 'shot,draft',
+    focus, horizontalLine, 'click,720,425', 'assert,counts,0,2,1,0,0', 'shot,draft',
   ]);
   const beforeTick = await state();
   assert.equal(beforeTick.draft.discussion.as_of_ms, cutoff);
@@ -156,15 +185,17 @@ try {
   assert.equal(revoked.ready, false);
   assert.equal(revoked.chart, null);
   const readCount = requests.length;
-  const [denied] = await run('denied-on-open', ['inspect-chart']);
+  const readsBeforeOpen = readsBeforeDenial;
+  const [denied] = await run('denied-on-open', ['inspect-chart'], {expectChart: false});
+  assert.ok(readsBeforeDenial < readsBeforeOpen, 'denied session requested its history');
   assert.equal(denied.ready, false);
   assert.equal(denied.chart, null);
   assert.equal(requests.length, readCount);
   assert.deepEqual(await state(), beforeTick);
   readsBeforeDenial = Infinity;
 
-  await run('other-session', ['assert,layout,0,480', 'assert,counts,0,0,0,0,0'], otherSession);
-  await run('other-endpoint', ['assert,layout,0,480', 'assert,counts,0,0,0,0,0'], session, otherPort);
+  await run('other-session', ['assert,layout,0,480', 'assert,counts,0,0,0,0,0'], {sessionRef: otherSession});
+  await run('other-endpoint', ['assert,layout,0,480', 'assert,counts,0,0,0,0,0'], {apiPort: otherPort});
   assert.equal(submissions, 0);
   console.log('PASS online chart close and reopen, viewport, isolation and revoked access');
 } finally {

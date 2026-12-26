@@ -17,6 +17,7 @@ const session = '2b02f8e4-0ef5-435d-8db7-095f79567601';
 const other = '2b02f8e4-0ef5-435d-8db7-095f79567602';
 const support = 'ea9ff37f-c60b-4e21-9e21-d23bb51f428a';
 const position = '1a89293d-370c-4d59-9ee1-c531257df360';
+const locatePosition = `button,agent-locate-BTC-1h-${position}`;
 const output = await mkdtemp(resolve('target/agent-drawings-replay-'));
 const rows = [];
 const posted = [];
@@ -169,28 +170,29 @@ try {
     dispatch('shot,01-agent-visible');
     await inspect();
     assert.notDeepEqual(await readFile(resolve(frames, '00-empty.png')), await readFile(resolve(frames, '01-agent-visible.png')));
-    dispatch('click,1292,116');
+    dispatch('button,agent-layer-toggle');
     assert(clean(await waitFor(s => s.chart?.agent_marks.length === 0, 'hide Agent layer')));
-    dispatch('shot,02-agent-hidden', 'click,1292,116');
+    dispatch('shot,02-agent-hidden', 'button,agent-layer-toggle');
     await waitFor(s => s.chart?.agent_marks.length === 2, 'show Agent layer');
-    dispatch('click,1198,597');
+    // Badge hit targets are painted in the plot and are outside the button probe.
+    dispatch('click,1199,571');
     await waitFor(s => s.chart?.agent_marks.some(([id, , selected]) => id === support && selected), 'click support badge');
-    dispatch('shot,03-support-reason', 'click,1135,597');
+    dispatch('shot,03-support-reason', 'click,1135,571');
     await waitFor(s => s.chart?.agent_marks.some(([id, , selected]) => id === position && selected), 'click same-price position badge');
-    dispatch('shot,04-position-reason', 'click,360,229');
+    dispatch('shot,04-position-reason', locatePosition);
     const located = await waitFor(s => s.chart?.visible[0] !== before.chart.visible[0], 'locate from the reply');
     assert(clean(located));
     assert.equal(located.history, false);
-    dispatch('shot,05-located', 'click,1220,30', 'assert,layout,0,focused', 'shot,05-focused');
+    dispatch('shot,05-located', 'button,focus-chart', 'assert,layout,0,focused', 'shot,05-focused');
     await inspect();
-    dispatch('click,1058,314', 'assert,layout,0,480', 'shot,06-returned-to-source');
+    dispatch('button,agent-source', 'assert,layout,0,480', 'shot,06-returned-to-source');
     await inspect();
-    dispatch('click,1145,674');
+    dispatch('button,agent-adopt');
     const adopted = await waitFor(s => s.chart?.user_marks === 1 && s.chart.attachments === 1, 'explicit adoption into the draft');
     assert.equal(adopted.chart.agent_marks.length, 2);
     assert.equal(posted.length, 1);
     assert.equal(adopted.chart.user_selection, 0);
-    dispatch('shot,07-adopted', 'click,1090,546');
+    dispatch('shot,07-adopted', 'click,1090,522');
     const agentSelected = s => s.chart.agent_marks.some(([, , selected]) => selected);
     const badge = await waitFor(agentSelected, 'view the Agent reason over an adopted position');
     assert.equal(badge.chart.user_selection, null);
@@ -198,13 +200,14 @@ try {
     dispatch('shot,07-badge', 'click,1090,440');
     const user = await waitFor(s => s.chart.user_selection === 0, 'select the editable copy again');
     assert(!agentSelected(user));
-    dispatch('shot,07-copy', 'click,360,229');
+    dispatch('shot,07-copy', locatePosition);
     const link = await waitFor(agentSelected, 'locate from the reply while the copy is selected');
     assert.equal(link.chart.user_selection, null);
     assert.deepEqual(link.chart.annotations, adopted.chart.annotations);
     assert.equal(link.chart.attachments, 1);
-    dispatch('shot,07-link', 'click,975,435', 'down,1090,240', 'drag,1090,213', 'up,1090,213',
-      'shot,08-edited', 'click,320,753', 'commit,调整止盈后继续讨论', 'key,enter');
+    // At the located viewport, 25 plot points upward move take-profit from 49,869 to 49,912.
+    dispatch('shot,07-link', 'click,975,435', 'down,1090,235', 'drag,1090,210', 'up,1090,210',
+      'shot,08-edited', 'click,320,780', 'commit,调整止盈后继续讨论', 'key,enter');
     const sent = await waitFor(s => posted.length === 2 && s.chart?.attachments === 0, 'edited copy sent');
     assert.equal(sent.chart.user_marks, 1);
     assert.equal(sent.chart.agent_marks.length, 2);
@@ -212,6 +215,7 @@ try {
     assert.equal(posted[1].discussion.annotations.length, 1);
     const edited = posted[1].discussion.annotations[0];
     assert.notEqual(edited.take_profit, drawings[1].annotation.take_profit);
+    assert.equal(edited.take_profit, '49912');
     assert.deepEqual(edited, {...drawings[1].annotation, take_profit:edited.take_profit});
   });
   archive = true;
@@ -220,12 +224,12 @@ try {
     const reopened = await waitFor(s => s.chart?.agent_marks.length === 2, 'history restores marks');
     assert.equal(reopened.chart.user_marks, 1);
     assert.equal(reopened.chart.attachments, 0);
-    dispatch('shot,01-history-restored', 'click,300,229');
+    dispatch('shot,01-history-restored', locatePosition);
     await waitFor(s => s.chart?.agent_marks.some(([id, , selected]) => id === position && selected), 'read full reason at 416 px');
-    dispatch('shot,02-full-reason', 'click,726,80');
+    dispatch('shot,02-full-reason', 'button,4h');
     const different = await waitFor(s => s.chart?.interval_ms === 4*hour, 'change interval');
     assert.deepEqual(different.chart.agent_marks, []);
-    dispatch('click,698,80');
+    dispatch('button,1h');
     await waitFor(s => s.chart?.interval_ms === hour && s.chart.agent_marks.length === 2, 'return to original interval');
     dispatch('click,61,159');
     const otherSession = await waitFor(s => s.index === 1 && s.ready && clean(s), 'switch to a separate session');
@@ -248,6 +252,7 @@ try {
   });
   assert.equal(unexpectedWrites, 0);
   assert.equal(unauthorized, 0);
+  console.log('PASS native Agent drawings, adoption and editing, reopen, interval and session isolation, and revoked access');
 } finally {
   server.closeAllConnections();
   server.close();
