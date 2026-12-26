@@ -671,6 +671,7 @@ impl Desktop {
                             .when(error.is_none(), |slot| slot.child("Shift + Enter 换行")),
                     )
                     .child(div().flex_shrink_0().child(status))
+                    .children(self.generation_stop_button(cx))
                     .child(send_button),
             )
     }
