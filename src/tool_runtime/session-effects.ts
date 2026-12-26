@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { createRequire } from "node:module";
 import type { DatabaseSync } from "node:sqlite";
 import { restore_user_message } from "../adapters/http/protocol.js";
-import type { SessionTool, WatchFeedback } from "../contracts/conversation.js";
+import type { SessionTool } from "../contracts/conversation.js";
+import { is_watch_feedback_allowed } from "../context/watch-feedback.js";
 import { evidence } from "../contracts/evidence.js";
 import { source_version } from "../contracts/facts.js";
 import type { SessionInput } from "../contracts/session.js";
@@ -103,18 +103,6 @@ function record_clarification_resolution(db: DatabaseSync, input: SessionInput, 
     if (changed.changes !== 1) throw new Error("Clarification changed");
   }
   return { closures };
-}
-
-const require = createRequire(import.meta.url);
-function is_watch_feedback_allowed(db: DatabaseSync, session_ref: string, input_ref: string, feedback: WatchFeedback) {
-  let module_path: string;
-  try { module_path = require.resolve("../context/watch-feedback.js"); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "MODULE_NOT_FOUND") return false;
-    throw error;
-  }
-  const watch = require(module_path) as { is_watch_feedback_allowed: typeof is_watch_feedback_allowed };
-  return watch.is_watch_feedback_allowed(db, session_ref, input_ref, feedback) === true;
 }
 
 function record_memory(db: DatabaseSync, input: SessionInput, { args, host }: Extract<SessionTool, { tool_name: "record_memory" }>) {
