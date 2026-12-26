@@ -70,6 +70,14 @@ impl Default for WatchPanel {
 }
 
 impl WatchPanel {
+    pub(super) fn unread_count(&self) -> usize {
+        0
+    }
+
+    pub(super) fn latest_activity_ms(&self) -> Option<i64> {
+        None
+    }
+
     pub(super) fn revoke_access(&mut self) {
         self.generation += 1;
         self.reading = false;

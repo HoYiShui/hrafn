@@ -156,54 +156,97 @@ impl Session {
 }
 
 impl Desktop {
-    pub(super) fn discover_sessions(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(client) = self.discovery.clone() else {
+    pub(super) fn refresh_navigation_sessions(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let discovers = self.discovery.is_some();
+        let client = self.discovery.clone().or_else(|| {
+            self.sessions
+                .iter()
+                .find_map(|s| s.remote.as_ref().map(|(client, _)| client.clone()))
+        });
+        let Some(client) = client else {
             return;
         };
         if self.discovery_loading {
             return;
         }
         self.discovery_loading = true;
-        self.discovery_error = None;
         let reader = client.clone();
         let task = cx.background_spawn(async move { reader.list_sessions() });
         cx.spawn_in(window, async move |this, cx| {
             let response = task.await;
             let _ = this.update_in(cx, |app, window, cx| {
                 app.discovery_loading = false;
-                match response {
+                let sessions = match response {
                     Ok(sessions) => {
-                        let first = app.sessions.len();
-                        for item in sessions {
-                            if !app.sessions.iter().any(|s| {
-                                s.remote
-                                    .as_ref()
-                                    .is_some_and(|(_, id)| *id == item.session_ref)
-                            }) {
-                                app.add_session(
-                                    item.name,
-                                    Some((client.clone(), item.session_ref)),
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }
-                        let current = &app.sessions[app.current];
-                        if app.current == 0
-                            && first == 2
-                            && app.sessions.len() > first
-                            && !current.field.read(cx).focus().is_focused(window)
-                            && current.field.read(cx).committed().is_empty()
-                            && current.conversation.messages.is_empty()
-                            && current
-                                .chart
-                                .as_ref()
-                                .is_some_and(|c| c.read(cx).drawings.marks.is_empty())
-                        {
-                            app.select_session(first, window, cx);
-                        }
+                        app.discovery_error = None;
+                        sessions
                     }
-                    Err(error) => app.discovery_error = Some(error),
+                    Err(error) => {
+                        if discovers {
+                            app.discovery_error = Some(error);
+                        }
+                        for session in &mut app.sessions {
+                            session.navigation_activity.running = false;
+                            session.navigation_activity.awaiting_confirmation = false;
+                        }
+                        cx.notify();
+                        return;
+                    }
+                };
+                let first = app.sessions.len();
+                let mut attached: HashMap<_, _> = app
+                    .sessions
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, s)| {
+                        let (source, id) = s.remote.as_ref()?;
+                        (source.port == client.port).then_some((*id, index))
+                    })
+                    .collect();
+                for &index in attached.values() {
+                    app.sessions[index].navigation_activity.running = false;
+                    app.sessions[index]
+                        .navigation_activity
+                        .awaiting_confirmation = false;
+                }
+                for item in sessions {
+                    let index = if let Some(&index) = attached.get(&item.session_ref) {
+                        index
+                    } else if discovers {
+                        let index = app.sessions.len();
+                        app.add_session(
+                            item.name.clone(),
+                            SessionOrigin::Online(client.clone(), item.session_ref),
+                            window,
+                            cx,
+                        );
+                        attached.insert(item.session_ref, index);
+                        index
+                    } else {
+                        continue;
+                    };
+                    let session = &mut app.sessions[index];
+                    session.name = item.name;
+                    session.navigation_activity = item.activity;
+                }
+                let current = &app.sessions[app.current];
+                if discovers
+                    && app.current == 0
+                    && first == 2
+                    && !app.is_session_navigation_open()
+                    && !current.field.read(cx).focus().is_focused(window)
+                    && current.field.read(cx).committed().is_empty()
+                    && current.conversation.messages.is_empty()
+                    && current
+                        .chart
+                        .as_ref()
+                        .is_some_and(|c| c.read(cx).drawings.marks.is_empty())
+                    && let Some(index) = app
+                        .list_navigation_sessions(false, "")
+                        .into_iter()
+                        .find(|&i| i >= first)
+                {
+                    app.select_session(index, window, cx);
                 }
                 cx.notify();
             });
@@ -224,9 +267,7 @@ impl Desktop {
                 if this
                     .update_in(cx, |app, window, cx| {
                         if tick % 3 == 0 {
-                            if app.discovery_error.is_some() {
-                                app.discover_sessions(window, cx);
-                            }
+                            app.refresh_navigation_sessions(window, cx);
                             app.load_history(app.current, None, cx);
                         }
                         app.poll_watch(cx);

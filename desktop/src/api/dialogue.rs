@@ -121,6 +121,15 @@ pub(super) fn read_chart_drawings<'de, D: serde::Deserializer<'de>>(
 pub struct SessionListing {
     pub session_ref: Uuid,
     pub name: String,
+    #[serde(default)]
+    pub activity: SessionActivity,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct SessionActivity {
+    pub latest_activity_ms: Option<i64>,
+    pub running: bool,
+    pub awaiting_confirmation: bool,
 }
 
 #[derive(Deserialize)]
@@ -220,7 +229,11 @@ impl MessageState {
 
 impl Client {
     pub fn list_sessions(&self) -> Result<Vec<SessionListing>, String> {
-        let list: SessionList = read_json(self.get("/v1/sessions")?, StatusCode::OK)?;
+        let mut response = self.get("/v1/sessions?navigation=1")?;
+        if response.status() == StatusCode::BAD_REQUEST {
+            response = self.get("/v1/sessions")?;
+        }
+        let list: SessionList = read_json(response, StatusCode::OK)?;
         if list.schema_version != 1 {
             return Err("Invalid Hrafn Session list".into());
         }
@@ -555,7 +568,7 @@ mod tests {
         let result_path = format!("/v1/results/demo-discussion-a?scope=session:{session}");
         let (client, worker) = api_for_tests(vec![
             (
-                "/v1/sessions".into(),
+                "/v1/sessions?navigation=1".into(),
                 "200 OK",
                 json!({"schema_version":1,"sessions":[{"session_ref":session,"name":"BTC 回撤"}]}),
             ),

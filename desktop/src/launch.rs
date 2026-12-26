@@ -12,6 +12,7 @@ pub fn run(ready: impl FnOnce(WindowHandle<desktop::Desktop>, &mut App) + 'stati
         .with_assets(Assets)
         .run(move |cx| {
             ely_core::init(cx).expect("Ely initialization failed");
+            desktop::bind_navigation_keys(cx);
             cx.text_system()
                 .add_fonts(vec![Cow::Borrowed(include_bytes!("../assets/Geist.ttf"))])
                 .expect("Geist");

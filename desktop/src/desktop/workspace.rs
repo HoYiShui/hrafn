@@ -368,8 +368,13 @@ mod tests {
             ely_core::forms::bind_keys(cx);
         });
         let mut window = app.open_window(|window, cx| {
-            let mut desktop = Desktop::empty(cx);
-            desktop.add_session("布局测试".into(), None, window, cx);
+            let mut desktop = Desktop::empty(window, cx);
+            desktop.add_session(
+                "布局测试".into(),
+                super::super::SessionOrigin::Offline("layout-test"),
+                window,
+                cx,
+            );
             desktop
         });
         let (field, chart) = window.update(|desktop, window, cx| {

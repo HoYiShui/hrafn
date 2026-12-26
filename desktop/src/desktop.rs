@@ -16,6 +16,7 @@ mod continuity;
 mod conversation;
 mod generation_stop;
 mod layout;
+mod navigation;
 mod online;
 mod progress;
 #[cfg(feature = "progress-replay")]
@@ -30,6 +31,7 @@ mod workspace;
 
 use continuity::Continuity;
 use conversation::{Conversation, Message};
+pub(crate) use navigation::bind_navigation_keys;
 use workspace::{Layout, Pane, Workspace};
 
 struct HistoryChart {
@@ -42,8 +44,15 @@ struct HistoryChart {
     error: Option<String>,
 }
 
+enum SessionOrigin {
+    Offline(&'static str),
+    Online(Client, Uuid),
+}
+
 struct Session {
     name: String,
+    navigation_id: String,
+    navigation_activity: crate::api::SessionActivity,
     remote: Option<(Client, Uuid)>,
     watch: watch::WatchPanel,
     field: Entity<TextInput>,
@@ -72,6 +81,7 @@ pub struct Desktop {
     focus: FocusHandle,
     workspace: Workspace,
     discovery: Option<Client>,
+    navigation: navigation::Navigation,
     discovery_loading: bool,
     discovery_error: Option<String>,
 }
@@ -101,27 +111,28 @@ fn build_request(
 }
 
 impl Desktop {
-    fn empty(cx: &mut Context<Self>) -> Self {
+    fn empty(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
             sessions: vec![],
             current: 0,
             focus: cx.focus_handle(),
             workspace: Workspace::default(),
             discovery: None,
+            navigation: navigation::Navigation::new(window, cx),
             discovery_loading: false,
             discovery_error: None,
         }
     }
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut app = Self::empty(cx);
+        let mut app = Self::empty(window, cx);
         let mut config_error = None;
         match Client::from_env() {
             Ok(Some((client, SessionSource::Configured(sessions)))) => {
                 for id in sessions {
                     app.add_session(
                         format!("会话 {}", &id.to_string()[..8]),
-                        Some((client.clone(), id)),
+                        SessionOrigin::Online(client.clone(), id),
                         window,
                         cx,
                     );
@@ -131,11 +142,28 @@ impl Desktop {
             Ok(None) => (),
             Err(error) => config_error = Some(error),
         }
-        app.add_session("BTC 复盘".into(), None, window, cx);
-        app.add_session("趋势讨论".into(), None, window, cx);
-        app.sessions[0].error = config_error;
-        app.discover_sessions(window, cx);
-        app.load_session(0, cx);
+        app.add_session(
+            "BTC 复盘".into(),
+            SessionOrigin::Offline("btc-review"),
+            window,
+            cx,
+        );
+        app.add_session(
+            "趋势讨论".into(),
+            SessionOrigin::Offline("trend-discussion"),
+            window,
+            cx,
+        );
+        app.current = app
+            .sessions
+            .iter()
+            .enumerate()
+            .find(|(i, _)| !app.is_session_archived(*i))
+            .map_or(0, |(i, _)| i);
+        window.focus(&app.focus, cx);
+        app.sessions[app.current].error = config_error;
+        app.refresh_navigation_sessions(window, cx);
+        app.load_session(app.current, cx);
         app.start_refresh(window, cx);
         let desktop = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
@@ -153,11 +181,15 @@ impl Desktop {
     fn add_session(
         &mut self,
         name: String,
-        remote: Option<(Client, Uuid)>,
+        origin: SessionOrigin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let index = self.sessions.len();
+        let (navigation_id, remote) = match origin {
+            SessionOrigin::Offline(key) => (format!("offline:{key}"), None),
+            SessionOrigin::Online(client, id) => (format!("session:{id}"), Some((client, id))),
+        };
         let local = remote.is_none();
         let field = cx.new(|cx| {
             let mut field = TextInput::new(window, cx)
@@ -189,6 +221,8 @@ impl Desktop {
         let timeline = cx.new(|_| timeline::Timeline::new(desktop, index));
         self.sessions.push(Session {
             name,
+            navigation_id,
+            navigation_activity: Default::default(),
             remote,
             watch: watch::WatchPanel::default(),
             field,
@@ -259,7 +293,8 @@ impl Desktop {
         let previous = &mut self.sessions[self.current];
         previous.watch.deactivate();
         previous.agent_layer.clear_watch_source();
-        previous.resume_composer_focus = previous.field.read(cx).focus().is_focused(window);
+        previous.resume_composer_focus = previous.field.read(cx).focus().is_focused(window)
+            || self.navigation.was_focused(previous.field.read(cx).focus());
         previous.result_poll.cancel();
         previous.agent_layer.cancel_reveal();
         self.current = index;
@@ -442,6 +477,8 @@ impl Desktop {
                 .insert_local(Message::local(text, discussion));
             self.invalidate_timeline(index, cx);
             self.workspace.select_pane(Pane::Chat);
+            let now = jiff::Timestamp::now().as_millisecond();
+            self.record_navigation_activity(index, now);
             cx.notify();
         }
     }

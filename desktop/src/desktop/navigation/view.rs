@@ -1,0 +1,599 @@
+use super::*;
+use crate::desktop::{layout::*, workspace::SIDEBAR};
+use ely_core::{
+    forms::Input,
+    menus::{ContextMenu, Menu, MenuItem, menu_under},
+    primitives::{FocusRing, Icon, IconName, Tooltip},
+    theme::{ControlSize, IconSize},
+};
+use gpui::prelude::FluentBuilder;
+
+const NAV_BG: u32 = 0xf5f6fa;
+const FOLLOW_UP: u32 = 0x8b5a1d;
+
+fn icon(name: IconName, color: u32) -> Icon {
+    Icon::new(name).size(IconSize::Sm).color(rgb(color))
+}
+
+fn status(label: impl Into<SharedString>, color: u32) -> Div {
+    row()
+        .gap(px(4.))
+        .text_size(px(10.))
+        .line_height(px(13.))
+        .text_color(rgb(color))
+        .child(
+            div()
+                .size(px(5.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(rgb(color)),
+        )
+        .child(label.into())
+}
+
+impl Desktop {
+    pub(in crate::desktop) fn sidebar(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .w(SIDEBAR)
+            .flex_shrink_0()
+            .h_full()
+            .py(px(8.))
+            .pl(px(8.))
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(16.))
+                    .bg(rgb(NAV_BG))
+                    .border_1()
+                    .border_color(rgb(0xedeff4))
+                    .child(
+                        ely_core::shell::drag_region("sidebar-drag", window, cx)
+                            .flex()
+                            .items_center()
+                            .h(px(46.))
+                            .flex_shrink_0()
+                            .pl(px(91.))
+                            .gap(px(6.))
+                            .child(raven(22.))
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("Hrafn"),
+                            ),
+                    )
+                    .child(self.navigation_contents(window, cx)),
+            )
+    }
+
+    pub(in crate::desktop) fn compact_session_button(
+        &self,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let name = self.navigation_title(self.current).to_owned();
+        button("compact-sessions", self.navigation.searching)
+            .flex_shrink(1.)
+            .min_w_0()
+            .max_w(px(208.))
+            .justify_start()
+            .gap(px(6.))
+            .role(Role::Button)
+            .aria_label(format!("切换会话，当前 {name}"))
+            .aria_expanded(self.navigation.searching)
+            .tab_index(0)
+            .focus_ring(cx)
+            .tooltip(Tooltip::text("切换会话 · ⌘K"))
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(cx.listener(|app, _, window, cx| {
+                if app.navigation.searching {
+                    app.close_session_search(window, cx);
+                } else {
+                    app.open_session_search(window, cx);
+                }
+            }))
+            .child(icon(IconName::Search, MUTED))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(INK))
+                    .max_w(px(158.))
+                    .child(name),
+            )
+    }
+
+    fn navigation_contents(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let visible = self.visible_navigation_sessions(cx);
+        let archived = self.navigation.archived;
+        let mut list = div()
+            .id("session-results")
+            .role(Role::List)
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .flex_1()
+            .overflow_y_scroll()
+            .track_scroll(&self.navigation.scroll)
+            .gap(px(4.))
+            .px(px(8.))
+            .pb(px(3.));
+        for index in visible.iter().copied() {
+            list = list.child(self.navigation_row(index, window, cx));
+        }
+        if visible.is_empty() {
+            let label = if !self.navigation.query.read(cx).text().trim().is_empty() {
+                "没有匹配的会话"
+            } else if archived {
+                "没有已归档的会话"
+            } else {
+                "没有可见的会话"
+            };
+            list = list.child(
+                div()
+                    .px(px(9.))
+                    .py(px(13.))
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .child(label),
+            );
+        }
+        let all = self.is_session_archived(self.current);
+        let archive_count = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.is_session_archived(*i))
+            .count();
+        let archive_label = if archived {
+            "返回会话"
+        } else {
+            "已归档"
+        };
+        let mut footer = row()
+            .gap(px(3.))
+            .justify_between()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .mx(px(8.))
+            .pt(px(5.))
+            .pb(px(6.))
+            .child(
+                button("session-archive-list", archived)
+                    .justify_start()
+                    .h(px(27.))
+                    .role(Role::Button)
+                    .aria_label(archive_label)
+                    .tab_index(0)
+                    .focus_ring(cx)
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_click(cx.listener(|app, _, _, cx| app.toggle_archive_list(cx)))
+                    .child(icon(
+                        if archived {
+                            IconName::ArrowLeft
+                        } else {
+                            IconName::Archive
+                        },
+                        MUTED,
+                    ))
+                    .child(archive_label)
+                    .when(!archived && archive_count > 0, |button| {
+                        button.child(archive_count.to_string())
+                    }),
+            );
+        if self.discovery.is_some() {
+            let label = if self.discovery_loading {
+                "正在读取会话"
+            } else {
+                "刷新会话"
+            };
+            footer =
+                footer.child(
+                    button("refresh-navigation", false)
+                        .h(px(27.))
+                        .px(px(5.))
+                        .role(Role::Button)
+                        .aria_label(label)
+                        .tab_index(0)
+                        .focus_ring(cx)
+                        .tooltip(Tooltip::text(label))
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.refresh_navigation_sessions(window, cx)
+                        }))
+                        .child(icon(IconName::RefreshCw, MUTED)),
+                );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(self.search_field(cx))
+            .child(list)
+            .when_some(
+                self.navigation.error.or(self.discovery_error.as_deref()),
+                |body, error| {
+                    body.child(
+                        div()
+                            .px(px(12.))
+                            .pb(px(5.))
+                            .text_size(px(11.))
+                            .text_color(rgb(NEGATIVE))
+                            .child(error.to_owned()),
+                    )
+                },
+            )
+            .when(
+                self.sessions[self.current].remote.is_none() || all,
+                |body| {
+                    let note = if all {
+                        "当前会话已在本机归档"
+                    } else {
+                        "本地练习 · 示例对话退出后清空"
+                    };
+                    body.child(
+                        div()
+                            .px(px(12.))
+                            .pb(px(6.))
+                            .text_size(px(10.))
+                            .text_color(rgb(MUTED))
+                            .child(note),
+                    )
+                },
+            )
+            .child(footer)
+    }
+
+    fn search_field(&self, cx: &Context<Self>) -> Div {
+        let field = div().h(px(40.)).flex_shrink_0().px(px(8.)).pb(px(8.));
+        if self.navigation.searching {
+            field
+                .key_context("SessionNavigation SessionSearch")
+                .on_action(cx.listener(|app, _: &CloseNavigation, window, cx| {
+                    app.dismiss_navigation(window, cx)
+                }))
+                .on_action(
+                    cx.listener(|app, _: &PreviousSession, _, cx| app.move_search_cursor(-1, cx)),
+                )
+                .on_action(cx.listener(|app, _: &NextSession, _, cx| app.move_search_cursor(1, cx)))
+                .child(
+                    Input::new(&self.navigation.query)
+                        .size(ControlSize::Sm)
+                        .clearable()
+                        .prefix(icon(IconName::Search, MUTED)),
+                )
+        } else {
+            field.child(
+                button("search-sessions", false)
+                    .w_full()
+                    .h(px(29.))
+                    .justify_start()
+                    .bg(rgb(WHITE))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .px(px(7.))
+                    .tab_index(0)
+                    .focus_ring(cx)
+                    .role(Role::Button)
+                    .aria_label("搜索会话")
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_click(cx.listener(|app, _, window, cx| app.open_session_search(window, cx)))
+                    .child(icon(IconName::Search, MUTED))
+                    .child(div().flex_1().child("搜索会话"))
+                    .child(div().text_size(px(10.)).text_color(rgb(MUTED)).child("⌘K")),
+            )
+        }
+    }
+
+    fn navigation_row(
+        &self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let session = &self.sessions[index];
+        let archived = self.is_session_archived(index);
+        let pinned = self
+            .navigation_metadata(index)
+            .is_some_and(|entry| entry.pinned);
+        let current = self.current == index;
+        let cursor = self.navigation.cursor == Some(index);
+        let name = self.navigation_title(index).to_owned();
+        let unread = session.watch.unread_count();
+        let running = session.navigation_activity.running;
+        let awaiting = session.navigation_activity.awaiting_confirmation;
+        let group: SharedString = format!("session-row-{}", session.navigation_id).into();
+        let mut status_line = row().gap(px(6.)).overflow_hidden();
+        let mut detail = Vec::new();
+        if running {
+            status_line = status_line.child(status("运行中", POSITIVE));
+            detail.push("运行中".to_owned());
+        }
+        if awaiting {
+            status_line = status_line.child(status("待确认", FOLLOW_UP));
+            detail.push("待确认".to_owned());
+        }
+        if unread > 0 {
+            status_line = status_line.child(status(format!("{} 未读", unread.min(99)), ACCENT));
+            detail.push(format!("{unread} 条 Watch 未读"));
+        }
+        let label = if detail.is_empty() {
+            name.clone()
+        } else {
+            format!("{name} · {}", detail.join(" · "))
+        };
+        let menu = self.session_menu(index, pinned, archived, cx);
+        let trigger = button(("session-more", index), false)
+            .size(px(25.))
+            .px_0()
+            .role(Role::Button)
+            .aria_label(format!("{name}的操作"))
+            .tab_index(0)
+            .focus_ring(cx)
+            .when(!current, |button| {
+                button
+                    .opacity(0.)
+                    .group_hover(group.clone(), |s| s.opacity(1.))
+                    .focus(|s| s.opacity(1.))
+            })
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_mouse_down(MouseButton::Right, |_, window, _| window.prevent_default())
+            .child(icon(IconName::Ellipsis, MUTED));
+        let dots = menu_under(
+            ("session-actions", index).into(),
+            &menu,
+            move |toggle| {
+                trigger
+                    .on_click(move |event, window, cx| toggle(event, window, cx))
+                    .into_any_element()
+            },
+            window,
+            cx,
+        );
+        ContextMenu::new(("session-context", index), menu)
+            .flex_shrink_0()
+            .child(
+                row()
+                    .id(("session-row", index))
+                    .group(group)
+                    .h(px(40.))
+                    .pr(px(4.))
+                    .gap(px(1.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(transparent_black())
+                    .when(current, |r| r.bg(rgb(WHITE)).border_color(rgb(LINE)))
+                    .when(cursor, |r| r.bg(rgb(0xe9edff)).border_color(rgb(0xcad2fa)))
+                    .when(!current && !cursor, |r| r.hover(|s| s.bg(rgb(0xeceef4))))
+                    .child(
+                        row()
+                            .id(("session-open", index))
+                            .min_w_0()
+                            .flex_1()
+                            .h_full()
+                            .gap(px(8.))
+                            .pl(px(8.))
+                            .role(Role::ListItem)
+                            .aria_label(label.clone())
+                            .aria_selected(current)
+                            .tab_index(0)
+                            .focus_ring(cx)
+                            .cursor_pointer()
+                            .tooltip(Tooltip::text(label))
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.prevent_default()
+                            })
+                            // The context menu restores the focus it sees when it opens.
+                            .on_mouse_down(MouseButton::Right, |_, window, _| {
+                                window.prevent_default()
+                            })
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.open_navigation_session(index, window, cx)
+                            }))
+                            .child(icon(
+                                if pinned {
+                                    IconName::Pin
+                                } else {
+                                    IconName::MessageSquare
+                                },
+                                if current || pinned { ACCENT } else { MUTED },
+                            ))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(13.))
+                                            .line_height(px(17.))
+                                            .when(current || unread > 0, |name| {
+                                                name.font_weight(FontWeight::SEMIBOLD)
+                                            })
+                                            .child(name),
+                                    )
+                                    .when(!detail.is_empty(), |text| text.child(status_line)),
+                            ),
+                    )
+                    .child(dots),
+            )
+    }
+
+    fn session_menu(&self, index: usize, pinned: bool, archived: bool, cx: &Context<Self>) -> Menu {
+        let desktop = cx.weak_entity();
+        let pin = desktop.clone();
+        let archive = desktop.clone();
+        Menu::new()
+            .item(
+                MenuItem::new(if pinned { "取消置顶" } else { "置顶" })
+                    .icon(if pinned {
+                        IconName::PinOff
+                    } else {
+                        IconName::Pin
+                    })
+                    .on_click(move |_, cx| {
+                        let _ = pin.update(cx, |app, cx| {
+                            let id = &app.sessions[index].navigation_id;
+                            app.navigation
+                                .update_session(id, |data| data.pinned = !data.pinned);
+                            cx.notify();
+                        });
+                    }),
+            )
+            .item(
+                MenuItem::new("在本机重命名")
+                    .icon(IconName::Pencil)
+                    .on_click(move |window, cx| {
+                        let _ = desktop
+                            .update(cx, |app, cx| app.start_session_rename(index, window, cx));
+                    }),
+            )
+            .separator()
+            .item(
+                MenuItem::new(if archived {
+                    "恢复到会话列表"
+                } else {
+                    "归档到本机"
+                })
+                .icon(if archived {
+                    IconName::ArrowLeft
+                } else {
+                    IconName::Archive
+                })
+                .on_click(move |window, cx| {
+                    let _ = archive.update(cx, |app, cx| {
+                        app.set_session_archived(index, !archived, window, cx)
+                    });
+                }),
+            )
+    }
+
+    pub(in crate::desktop) fn navigation_overlay(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.navigation.renaming.is_some() {
+            let dialog = div()
+                .id("rename-session-overlay")
+                .absolute()
+                .inset_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .occlude()
+                .bg(black().opacity(0.22))
+                .child(
+                    div()
+                        .id("rename-session-dialog")
+                        .role(Role::Dialog)
+                        .aria_label("在本机重命名会话")
+                        .key_context("SessionNavigation")
+                        .on_action(cx.listener(|app, _: &CloseNavigation, window, cx| {
+                            app.dismiss_navigation(window, cx)
+                        }))
+                        .on_mouse_down_out(cx.listener(|app, _: &MouseDownEvent, window, cx| {
+                            app.close_session_rename(window, cx)
+                        }))
+                        .w(px(340.))
+                        .p(px(18.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .rounded(px(14.))
+                        .bg(rgb(WHITE))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("在本机重命名会话"),
+                        )
+                        .child(Input::new(&self.navigation.rename_field))
+                        .when_some(self.navigation.error, |d, text| {
+                            d.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(NEGATIVE))
+                                    .child(text),
+                            )
+                        })
+                        .child(
+                            row()
+                                .justify_end()
+                                .gap(px(6.))
+                                .child(
+                                    button("cancel-session-name", false)
+                                        .tab_index(0)
+                                        .focus_ring(cx)
+                                        .child("取消")
+                                        .on_click(cx.listener(|app, _, window, cx| {
+                                            app.close_session_rename(window, cx)
+                                        })),
+                                )
+                                .child(
+                                    button("save-session-name", true)
+                                        .tab_index(0)
+                                        .focus_ring(cx)
+                                        .child("保存")
+                                        .on_click(cx.listener(|app, _, window, cx| {
+                                            app.save_session_name(window, cx)
+                                        })),
+                                ),
+                        ),
+                );
+            return Some(deferred(dialog).with_priority(3).into_any_element());
+        }
+        if self.navigation.searching && !self.workspace.sidebar_visible() {
+            let picker = div()
+                .id("compact-session-picker")
+                .absolute()
+                .left(px(88.))
+                .top(px(54.))
+                .w(px(320.))
+                .h(px(340.))
+                .max_h(relative(0.75))
+                .p(px(8.))
+                .flex()
+                .flex_col()
+                .occlude()
+                .rounded(px(12.))
+                .border_1()
+                .border_color(rgb(LINE))
+                .bg(rgb(NAV_BG))
+                .shadow_lg()
+                .child(self.navigation_contents(window, cx));
+            let backdrop = div()
+                .id("compact-session-backdrop")
+                .absolute()
+                .inset_0()
+                .size_full()
+                .child(
+                    div()
+                        .id("dismiss-compact-picker")
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|app, _, window, cx| app.close_session_search(window, cx)),
+                        ),
+                )
+                .child(picker);
+            return Some(deferred(backdrop).with_priority(1).into_any_element());
+        }
+        None
+    }
+}

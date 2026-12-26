@@ -582,10 +582,10 @@ pub(crate) fn run() {
                     },
                     |window, cx| {
                         cx.new(|cx| {
-                            let mut app = Desktop::empty(cx);
+                            let mut app = Desktop::empty(window, cx);
                             app.add_session(
                                 "固定 Session 回放".into(),
-                                Some((client, SESSION)),
+                                super::SessionOrigin::Online(client, SESSION),
                                 window,
                                 cx,
                             );

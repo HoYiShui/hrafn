@@ -14,6 +14,40 @@ macro_rules! window_plot_probe {
 }
 
 macro_rules! window_replay_fixture {
+    ($desktop:ident, navigation) => {
+        impl $desktop {
+            pub(crate) fn assert_navigation_for_replay(&self, command: &str, window: &Window, cx: &App) {
+                let (kind, detail) = command.split_once(',').unwrap();
+                match kind {
+                    "rows" => {
+                        let names = self.visible_navigation_sessions(cx).into_iter()
+                            .map(|index| self.navigation_title(index)).collect::<Vec<_>>();
+                        assert_eq!(names.join("/"), detail, "visible navigation order");
+                    }
+                    "focus" => {
+                        let focus = match detail {
+                            "search" => self.navigation.query.read(cx).focus(),
+                            "rename" => self.navigation.rename_field.read(cx).focus(),
+                            "composer" => self.sessions[self.current].field.read(cx).focus(),
+                            _ => panic!("unknown focus {detail}"),
+                        };
+                        assert!(focus.is_focused(window), "{detail} focus");
+                    }
+                    "active" => assert_eq!(self.navigation_title(self.current), detail),
+                    "sidebar" => assert_eq!(self.workspace.sidebar_visible(), detail == "visible"),
+                    "chart-focus" => assert_eq!(self.workspace.is_chart_focused(), detail == "on"),
+                    "status" => {
+                        let (index, flags) = detail.split_once(',').unwrap();
+                        let session = &self.sessions[index.parse::<usize>().unwrap()];
+                        let activity = session.navigation_activity;
+                        assert_eq!(format!("{},{},{}", activity.running, activity.awaiting_confirmation, session.watch.unread_count()), flags);
+                    }
+                    _ => panic!("unknown navigation assertion {command}"),
+                }
+                println!("nav,{command}: ok");
+            }
+        }
+    };
     ($desktop:ident) => {
         impl $desktop {
             pub(crate) fn inspect_chart_for_replay(&self, cx: &App) {
@@ -449,6 +483,12 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
                 "enter" => Keystroke::parse("enter").unwrap(),
                 "shift-enter" => Keystroke::parse("shift-enter").unwrap(),
                 "tab" => Keystroke::parse("tab").unwrap(),
+                "cmd-k" => Keystroke::parse("cmd-k").unwrap(),
+                "cmd-f" => Keystroke::parse("cmd-f").unwrap(),
+                "escape" => Keystroke::parse("escape").unwrap(),
+                "down" => Keystroke::parse("down").unwrap(),
+                "up" => Keystroke::parse("up").unwrap(),
+                "backspace" => Keystroke::parse("backspace").unwrap(),
                 text => Keystroke {
                     key: "a".into(),
                     key_char: Some(text.into()),
@@ -462,7 +502,7 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
     }
     let mut value = || args.next().unwrap().parse::<f32>().unwrap();
     let position = point(px(value()), px(value()));
-    let button = MouseButton::Left;
+    let button = if action == "right" { MouseButton::Right } else { MouseButton::Left };
     if action == "resize" {
         window.resize(size(position.x, position.y));
         return None;
@@ -504,7 +544,7 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
         cx,
     );
     let click_count = if action == "double" { 2 } else { 1 };
-    if matches!(action, "down" | "click" | "double") {
+    if matches!(action, "down" | "click" | "double" | "right") {
         window.dispatch_event(
             PlatformInput::MouseDown(MouseDownEvent {
                 button,
@@ -515,7 +555,7 @@ fn input(cmd: &str, window: &mut Window, cx: &mut App) -> Option<std::time::Inst
             cx,
         );
     }
-    if matches!(action, "up" | "click" | "double") {
+    if matches!(action, "up" | "click" | "double" | "right") {
         let event = PlatformInput::MouseUp(MouseUpEvent {
             button,
             position,
@@ -543,9 +583,8 @@ fn main() {
         !gpu || cfg!(feature = "replay-gpu"),
         "--gpu requires --features replay-gpu"
     );
-    assert_eq!(
-        std::env::var_os("HRAFN_DESKTOP_SESSIONS").is_some(),
-        online,
+    assert!(
+        online || std::env::var_os("HRAFN_DESKTOP_SESSIONS").is_none(),
         "use --watch with an isolated Core"
     );
     assert_eq!(
@@ -606,6 +645,10 @@ fn main() {
                 }
                 if command == "inspect-chart" {
                     desktop.update(cx, |app, _, cx| app.inspect_chart_for_replay(cx)).unwrap();
+                    continue;
+                }
+                if let Some(assertion) = command.strip_prefix("nav,") {
+                    desktop.update(cx, |app, window, cx| app.assert_navigation_for_replay(assertion, window, cx)).unwrap();
                     continue;
                 }
                 if let Some(assertion) = command.strip_prefix("assert,") {
