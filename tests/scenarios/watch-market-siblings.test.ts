@@ -1221,6 +1221,7 @@ test("six Session dialogues with three model Memories share recall reads and rec
         content: `Synthetic model Memory ${round}` } });
       f.start_model_for_tests(f.scope_ref, [user_id], turn.claim).complete_for_tests(`普通回复 ${round}`);
     } else turn.complete_for_tests(`普通回复 ${round}`);
+    f.deliver_for_tests(String(501 + round));
   }
   const queries = count_recall_queries_for_tests(t, f.db);
   assert.equal(f.ask_for_tests("刚才收盘多少？")?.kind, "accepted");
@@ -1430,6 +1431,7 @@ test("the 32nd Session dialogue reuses delivered close reads only within its own
   for (let round = 1; round < 32; round++) {
     assert.equal(f.ask_for_tests(`普通对话 ${round}`)?.kind, "accepted");
     f.start_model_for_tests().complete_for_tests(`普通回复 ${round}`);
+    f.deliver_for_tests(String(501 + round));
   }
   const queries = count_recall_queries_for_tests(t, f.db);
   assert.equal(f.ask_for_tests("普通对话 32")?.kind, "accepted");
