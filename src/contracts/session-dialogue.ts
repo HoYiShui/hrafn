@@ -94,6 +94,7 @@ export type SessionMessage = {
   received_at_ms: number;
   text: string | null;
   discussion: DiscussionAttachment | null;
+  discussion_only?: true;
   result: ClientResult | { state: "received" } | { state: "unavailable" };
 };
 export type SessionMessagesPage = SessionListing & { messages: SessionMessage[]; next_before: number | null };

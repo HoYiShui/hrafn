@@ -3,13 +3,13 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { api_principal, is_discussion_input, session_user_message } from "../adapters/http/protocol.js";
+import { api_principal, is_discussion_input, is_discussion_only_input, session_user_message } from "../adapters/http/protocol.js";
 import { telegram_message_id, telegram_target, telegram_user_id } from "../adapters/telegram/protocol.js";
 import { get_pending_tool_batch, type ToolBatch } from "../agent/loop.js";
 import { get_session_basis, is_input_memory_current, is_model_session_context_current, is_session_context_result_current } from "../context/conversation.js";
 import { is_chart_tool } from "../contracts/chart.js";
-import { is_market_watch_tool, is_order_write_tool, session_access, session_access_request, session_receipt, session_request, session_work,
-  type SessionTool } from "../contracts/conversation.js";
+import { is_discussion_only_tool, is_market_watch_tool, is_order_write_tool, session_access, session_access_request, session_receipt,
+  session_request, session_work, type SessionTool } from "../contracts/conversation.js";
 import { is_market_tool, market_tool, parse_market_result, public_market_result } from "../contracts/market.js";
 import { is_session_read_tool } from "../contracts/session-search.js";
 import { run_claim, verify_run_claim } from "../runtime/run_lifecycle.js";
@@ -325,9 +325,12 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
     const stale = !isDeepStrictEqual(current, snapshot.basis)
       || !is_model_session_context_current(db, host.scope.session_ref, host.input_ref, z.string().parse(row?.request_json),
         { model_call_ref, include_watch_cancellations });
-    const order_write_blocked = (tool_name === "record_order_confirmation" && is_fact_attribution_input(row?.text))
-      || (is_order_write_tool(tool_name) && origin.input.channel === "http" && typeof row?.text === "string" && is_discussion_input(row.text));
-    const value = !completion_blocked && !stale && !order_write_blocked && row?.semantic_status === "pending"
+    const http_text = origin.input.channel === "http" && typeof row?.text === "string" ? row.text : "";
+    const effect_blocked = (tool_name === "record_order_confirmation" && is_fact_attribution_input(row?.text))
+      || (is_order_write_tool(tool_name) && is_discussion_input(http_text))
+      || (is_discussion_only_input(http_text) && (!is_discussion_only_tool(tool_name)
+        || (request.tool_name === "record_input_processing" && request.args.kind === "blocking_clarification")));
+    const value = !completion_blocked && !stale && !effect_blocked && row?.semantic_status === "pending"
       ? tool_name === "get_proposal_view" || tool_name === "create_proposal" || tool_name === "replace_proposal_items"
         || tool_name === "record_order_confirmation"
         ? apply_order_tool(db, { ...origin, input: { ...origin.input, simulate: args.simulate === true, testnet: args.testnet } }, request,
@@ -336,7 +339,7 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
           : apply_session_tool(db, origin, request, args.market_result)
       : null;
     result = receipt(request, value ? { kind: "accepted", value } : { kind: "rejected",
-      reason: stale && !order_write_blocked ? "item_not_applicable" : "invalid_reference" });
+      reason: stale && !effect_blocked ? "item_not_applicable" : "invalid_reference" });
   }
 
   function record_tool_result({ outcome }: Receipt) {

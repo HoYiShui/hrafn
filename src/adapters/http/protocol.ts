@@ -22,16 +22,29 @@ export function is_discussion_input(text: string) {
 }
 
 const discussion_message = user_message.extend({ discussion: discussion_attachment });
+const discussion_only_message = user_message.extend({ discussion_only: z.literal(true), discussion: discussion_attachment.optional() });
 const stored_discussion_text = z.object({ text: message_text });
+const discussion_only_marker = z.object({ discussion_only: z.literal(true) });
 
-export function restore_user_message(text: string): { text: string | null; discussion: DiscussionAttachment | null } {
+function get_discussion_payload(text: string): unknown {
+  if (!is_discussion_input(text)) return undefined;
+  try { return JSON.parse(text.slice(discussion_input_prefix.length)); }
+  catch { return undefined; }
+}
+
+export function is_discussion_only_input(text: string) {
+  return discussion_only_marker.safeParse(get_discussion_payload(text)).success;
+}
+
+const stored_discussion_message = z.union([discussion_message, discussion_only_message]);
+
+export function restore_user_message(text: string): { text: string | null; discussion: DiscussionAttachment | null; discussion_only?: true } {
   if (!is_discussion_input(text)) return { text, discussion: null };
-  let payload: unknown;
-  try { payload = JSON.parse(text.slice(discussion_input_prefix.length)); }
-  catch { return { text: null, discussion: null }; }
-  const full = discussion_message.safeParse(payload);
-  if (full.success) return full.data;
-  return { text: stored_discussion_text.safeParse(payload).data?.text ?? null, discussion: null };
+  const payload = get_discussion_payload(text);
+  const full = stored_discussion_message.safeParse(payload);
+  if (full.success) return { ...full.data, discussion: full.data.discussion ?? null };
+  return { text: stored_discussion_text.safeParse(payload).data?.text ?? null, discussion: null,
+    ...discussion_only_marker.safeParse(payload).data };
 }
 
 const discussion_input = z.strictObject({ text: z.string().refine(text => is_discussion_input(text)
@@ -41,8 +54,8 @@ const stored_discussion_input = discussion_input.extend(chart_metadata);
 export const session_user_message = z.union([user_message.extend(chart_metadata), stored_discussion_input]);
 export const post_user_message = z.union([
   user_message.extend(chart_metadata).refine(({ text }) => !is_discussion_input(text)),
-  discussion_message.extend(chart_metadata)
-    .refine(({ chart_context, discussion }) => !chart_context || is_same_chart_market(chart_context, discussion),
+  z.union([discussion_message.extend(chart_metadata), discussion_only_message.extend(chart_metadata)])
+    .refine(({ chart_context, discussion }) => !chart_context || !discussion || is_same_chart_market(chart_context, discussion),
       { path: ["chart_context"], message: "Viewport and discussion must use the same instrument and interval" })
     .transform(({ chart_context, ...message }): z.input<typeof stored_discussion_input> => ({
       text: discussion_input_prefix + JSON.stringify(message), ...(chart_context && { chart_context }),
