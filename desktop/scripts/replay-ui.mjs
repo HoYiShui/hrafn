@@ -63,7 +63,9 @@ async function run(name, steps, expectedWatches, stateName = name) {
   const state = resolve(output, stateName);
   await mkdir(directory);
   const reads = new Set();
-  let writes = 0, watches = 0;
+  let writes = 0, watches = 0, watchContinuations = 0;
+  // A paginated Watch snapshot uses the slower background refresh cadence.
+  const watchCursor = name === 'appearance' ? `fixture.${'A'.repeat(43)}` : null;
   const appearanceFixture = name === 'appearance-workspace';
   const result = name === 'status' ? {state:'failed', notice:'处理失败，请稍后再试。'} : appearanceFixture
     ? {...reply, text:reply.text + '\n\n> 复盘依据为 \x60risk.limit\x60，详见 [图表说明](https://example.com/)。'}
@@ -118,10 +120,14 @@ async function run(name, steps, expectedWatches, stateName = name) {
         truncated:false});
     }
     if (path === `/v1/sessions/${sid}`) {
+      if (watchCursor && searchParams.get('cursor') === watchCursor) {
+        ++watchContinuations;
+        return send(200, {...page, watches:[], follow_up:[]});
+      }
       ++watches;
       if (name === 'access' && watches === 3) return send(503, {});
       if (name === 'access' && watches === 4) return send(403, {});
-      return send(200, page);
+      return send(200, {...page, next_cursor:watchCursor});
     }
     return send(404, {});
   });
@@ -145,6 +151,7 @@ async function run(name, steps, expectedWatches, stateName = name) {
       assert(reads.has('pending') && reads.has('fills'), 'pending result and chart fills were read');
     } else {
       assert.equal(watches, 1 + expectedWatches, 'one automatic Watch read plus the requested panel reads');
+      if (watchCursor) assert.equal(watchContinuations, watches, 'each Watch read fetched both pages');
     }
     for (const item of [...(app ? ['sessions'] : []),'messages','chart','result']) assert(reads.has(item), item);
     let previous;
@@ -206,8 +213,8 @@ else if (appearance) {
     'appearance,system,native,false','shot,restarted-system',
   ], 0, 'appearance');
   const conversationShots = (mode) => [
-    'stroke,cmd-k','commit,BTC',`shot,${mode}-session-search`,'stroke,escape',
-    'stroke,cmd-f','commit,548',`shot,${mode}-conversation-find`,'stroke,escape',
+    'stroke,cmd-k','stroke,cmd-a','commit,BTC',`shot,${mode}-session-search`,'stroke,escape',
+    'stroke,cmd-f','stroke,cmd-a','commit,548',`shot,${mode}-conversation-find`,'stroke,escape',
   ];
   const replayShots = (mode) => [
     'button,fill-next',`shot,${mode}-fill-review`,'button,replay-from-fill',
