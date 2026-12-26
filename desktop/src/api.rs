@@ -16,7 +16,7 @@ pub(crate) use candles::{CandlePage, ChartKey, LiveCandle, LiveCandleStatus};
 pub(crate) use dialogue::{ChartContext, ChartDrawing};
 pub use dialogue::{
     DialogueMessage, Discussion, HistoryError, MessageResult, MessageState, Receipt, SendOutcome,
-    SessionPage,
+    SessionActivity, SessionPage,
 };
 pub use progress::{
     ProgressStage, ReplyPreview, ResultProtocol, ResultRead, SessionProgress, ToolProgress,

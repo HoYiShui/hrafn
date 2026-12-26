@@ -1,0 +1,105 @@
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{self, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(super) struct SessionMetadata {
+    pub name: Option<String>,
+    pub pinned: bool,
+    pub archived: bool,
+    pub latest_activity_ms: Option<i64>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct NavigationState {
+    version: u8,
+    sessions: BTreeMap<String, SessionMetadata>,
+}
+
+impl Default for NavigationState {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            sessions: BTreeMap::new(),
+        }
+    }
+}
+
+impl NavigationState {
+    pub fn get(&self, id: &str) -> Option<&SessionMetadata> {
+        self.sessions.get(id)
+    }
+}
+
+pub(super) struct NavigationStore {
+    path: PathBuf,
+}
+
+impl NavigationStore {
+    pub fn open(root: &Path) -> io::Result<(Self, NavigationState)> {
+        let store = Self {
+            path: root.join("session-navigation.json"),
+        };
+        let state = store.read()?;
+        Ok((store, state))
+    }
+
+    fn read(&self) -> io::Result<NavigationState> {
+        match fs::read(&self.path) {
+            Ok(contents) => {
+                let state: NavigationState = serde_json::from_slice(&contents)?;
+                if state.version != 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Unsupported session navigation state",
+                    ));
+                }
+                Ok(state)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(NavigationState::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn update_session(
+        &self,
+        id: &str,
+        update: impl FnOnce(&mut SessionMetadata),
+    ) -> io::Result<NavigationState> {
+        let directory = self.path.parent().expect("navigation state directory");
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(directory)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(self.path.with_extension("lock"))?;
+        lock.try_lock().map_err(io::Error::other)?;
+        // Merge under the lock so independent Desktop processes can update different Sessions.
+        let mut state = self.read()?;
+        update(state.sessions.entry(id.to_owned()).or_default());
+        let temporary = self.path.with_extension("tmp");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        serde_json::to_writer(&mut file, &state)?;
+        file.flush()?;
+        file.sync_all()?;
+        fs::rename(&temporary, &self.path)?;
+        File::open(directory)?.sync_all()?;
+        Ok(state)
+    }
+}

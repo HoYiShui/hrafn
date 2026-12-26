@@ -677,6 +677,7 @@ impl Desktop {
     }
 
     pub(super) fn focus_chart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_session_search(window, cx);
         self.workspace.focus_chart();
         self.refresh_workspace_layout(window, cx);
     }
@@ -824,34 +825,37 @@ impl Render for Desktop {
         } else {
             self.workspace.end_resize();
         }
-        FocusScope::new(&self.focus).root().size_full().child(
-            row()
-                .size_full()
-                .bg(rgb(WHITE))
-                .font_family("Geist")
-                .text_size(px(14.))
-                .text_color(rgb(INK))
-                .when(self.workspace.sidebar_visible(), |r| {
-                    r.child(self.sidebar(window, cx))
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .pl(px(16.))
-                                .pr(px(24.))
-                                .child(self.header(width, layout, window, cx)),
-                        )
-                        .child(body),
-                )
-                .when(!self.workspace.is_chart_focused(), |r| {
-                    r.children(self.watch_panel(cx))
-                }),
+        self.navigation_actions(div().size_full(), cx).child(
+            FocusScope::new(&self.focus).root().size_full().child(
+                row()
+                    .size_full()
+                    .bg(rgb(WHITE))
+                    .font_family("Geist")
+                    .text_size(px(14.))
+                    .text_color(rgb(INK))
+                    .when(self.workspace.sidebar_visible(), |r| {
+                        r.child(self.sidebar(window, cx))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .pl(px(16.))
+                                    .pr(px(24.))
+                                    .child(self.header(width, layout, window, cx)),
+                            )
+                            .child(body),
+                    )
+                    .when(!self.workspace.is_chart_focused(), |r| {
+                        r.children(self.watch_panel(cx))
+                    })
+                    .children(self.navigation_overlay(window, cx)),
+            ),
         )
     }
 }
