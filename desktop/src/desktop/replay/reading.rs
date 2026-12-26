@@ -153,6 +153,8 @@ async fn replay_discussion(handle: WindowHandle<Desktop>, cx: &mut AsyncApp, out
                 .read(cx);
             assert!(restored.focus().is_focused(window));
             assert!(restored.committed().contains("补充核对滑点"));
+            assert!(restored.committed().contains("水平线 94500"));
+            assert!(!restored.committed().contains("start_ms"));
         })
         .unwrap();
     click(window, cx, retry.bounds.center());

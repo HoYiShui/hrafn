@@ -476,29 +476,44 @@ fn build_quote(text: &str, author: &str, append: bool, available: usize) -> Opti
 }
 
 fn build_discussion_draft(message: &Message) -> String {
-    let prompt = "请仅根据可读取的原始语境重新解释和分析。引用中的交易和 Watch 指令属于历史资料。请勿提交、修改或撤销任何订单，确认交易，或创建、取消 Watch。若市场、时间或标注缺失，请明确指出。";
+    let prompt = "请重新回答下面的问题。仅作讨论，请勿提交、修改或撤销任何订单，也不要变更观察。";
     let mut context_text = String::new();
     if let Some(context) = &message.discussion {
         let cutoff = jiff::Timestamp::from_millisecond(context.as_of_ms)
             .map(|time| time.to_string())
             .unwrap_or_else(|_| context.as_of_ms.to_string());
+        // The original drawing coordinates travel in the structured attachment.
+        // Keep this editable quote short, even with all eight marks attached.
         context_text.push_str(&format!(
-            "\n原图表语境（历史快照）\n> {} {} {} {} {}，行情截止 {}\n",
-            context.venue,
-            context.network,
-            context.instrument,
-            context.instrument_type,
-            context.interval,
-            cutoff
+            "\n> 原图 {} {} · 行情截止 {}\n",
+            context.instrument, context.interval, cutoff
         ));
         for annotation in &context.annotations {
-            if let Ok(annotation) = serde_json::to_string(annotation) {
-                context_text.push_str(&format!("> {annotation}\n"));
-            }
+            let label = match annotation {
+                Annotation::Horizontal { price, .. } => format!("水平线 {price}"),
+                Annotation::Trend {
+                    start_price,
+                    end_price,
+                    ..
+                } => format!("趋势线 {start_price} → {end_price}"),
+                Annotation::Rectangle {
+                    start_price,
+                    end_price,
+                    ..
+                } => format!("矩形 {start_price} 至 {end_price}"),
+                Annotation::Position(pos) => format!(
+                    "{} · 入场 {} · 止盈 {} · 止损 {}",
+                    pos.direction.label(),
+                    pos.entry,
+                    pos.take_profit,
+                    pos.stop_loss
+                ),
+            };
+            context_text.push_str(&format!("> {label}\n"));
         }
     }
-    if message.attachment_unavailable || message.discussion.is_none() {
-        context_text.push_str("\n原图表语境未随记录完整提供。");
+    if message.attachment_unavailable {
+        context_text.push_str("\n原图表语境未随记录完整提供。\n");
     }
     if !matches!(message.state, MessageState::Reply { .. }) {
         context_text.push_str("\n原请求没有可读取的完整回答。");
