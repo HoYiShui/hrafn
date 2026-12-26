@@ -84,7 +84,7 @@
 
 ### 图表讨论附件
 
-`POST /v1/messages?scope=session:<session_ref>` 的 `discussion` 与消息历史返回相同结构。上例的 Hyperliquid MAINNET BTC 永续支持 `15m`、`1h`、`4h`、`1d`。`annotations` 按用户附加的顺序保存 1 至 8 个图形，使用同一个周期和 `as_of_ms`。时间为 UTC 正整数毫秒，价格为无前导零的正整数字符串。
+`POST /v1/messages?scope=session:<session_ref>` 的 `discussion` 与消息历史返回相同结构。Hyperliquid MAINNET 的 BTC、ETH 和 SOL 永续都支持 `15m`、`1h`、`4h`、`1d`。`annotations` 按附加顺序保存 1 至 8 个图形，共用同一标的、周期和 `as_of_ms`。时间用 UTC 正整数毫秒。价格用正十进制字符串，保留整数兼容性。不能使用科学计数法或多余的前导零。去掉末尾的小数零后，非整数价格最多 5 位有效数字，BTC、ETH、SOL 分别最多 1、2、4 位小数。比如 SOL 允许 `"9.1234"` 和 `"61.354"`，不允许 `"61.3542"`。
 
 | 图形 | JSON 字段与约束 |
 | --- | --- |
@@ -96,7 +96,7 @@
 
 ### Agent 绘图
 
-客户端可在 Session 的消息正文中加入 `chart_context`。它描述发送时的可见范围。时间使用 UTC 毫秒，`as_of_ms` 给出行情截止时间。`visible_to_ms` 可以落在图表右侧留白处。Core 按可见区间与截止时间读取已收盘行情。客户端提供的视口不构成行情事实，也不改变输入的交易权限。
+客户端可在 Session 的消息正文中加入 `chart_context`。它描述发送时的可见范围。同一条消息同时传入 `chart_context` 和 `discussion` 时，两者的 `instrument` 与 `interval` 必须一致，否则返回 `400 INVALID_MESSAGE`。时间使用 UTC 毫秒，`as_of_ms` 给出行情截止时间。`visible_to_ms` 可以落在图表右侧留白处。Core 按可见区间与截止时间读取已收盘行情。客户端提供的视口不构成行情事实，也不改变输入的交易权限。
 
 ```json
 {
@@ -109,7 +109,7 @@
 }
 ```
 
-`get_chart_context` 返回本次输入的上下文引用、行情和这个 Agent 可修改的标注。`draw_chart` 每次可新增 1 至 8 项。`update_drawing`、`remove_drawing` 使用 `drawing_ref` 和 `expected_revision` 指定目标。工具参数与校验见[绘图协议](../../contracts/chart.ts)。这些操作只改变图表。
+`get_chart_context` 优先使用明确指定的标的和周期，缺省项从当前视口或附件补齐，无提示时沿用 BTC 1h。返回内容包括本次输入的上下文引用、行情和这个 Agent 在同一标的与周期内可修改的标注。`draw_chart` 每次可新增 1 至 8 项。`update_drawing`、`remove_drawing` 使用 `drawing_ref` 和 `expected_revision` 指定目标。工具参数与校验见[绘图协议](../../contracts/chart.ts)。这些操作只改变图表。
 
 `GET /v1/results/<id>?scope=session:<session_ref>` 的可读回复及会话消息的 `result` 可带 `chart_drawings`。每项包含 `drawing_ref`、`revision`、`instrument`、`interval`、`as_of_ms`、`annotation`、`label` 和 `removed`。`annotation` 与用户讨论附件共用单个图形的格式。当前图层按标注身份取最新版本，`removed` 为真时隐藏该项。历史回复保留当时的版本。加载旧消息时不要把旧版本覆盖到当前图层。收到 Agent 标注不会自动附加到下一条消息。
 
@@ -118,7 +118,7 @@
 | 请求 | 数据与结果 |
 | --- | --- |
 | `GET /v1/market/candles?instrument=BTC&interval=1h&limit=100` | 已收盘的 K 线，`as_of_ms` 可指定历史截止时间。显式对齐周期、已过至少一个完整周期的无缺口历史页可复用一分钟。 |
-| `GET /v1/market/live?instrument=BTC&interval=1h` | Core 从公开 WebSocket 取得的最近一根蜡烛。BTC 支持四个周期。`status` 取 `connecting`、`live`、`stale`、`unavailable`、`disabled`。只把 `live` 用作实时报价。`candle` 可为空，非空时 `observed_at_ms` 为接收时刻，`close_time_ms` 是排他的结束边界，价格与量为十进制字符串。 |
+| `GET /v1/market/live?instrument=BTC&interval=1h` | Core 从公开 WebSocket 取得的最近一根蜡烛。BTC、ETH、SOL 的四个周期分别订阅。`status` 取 `connecting`、`live`、`stale`、`unavailable`、`disabled`。只把 `live` 用作实时报价。`candle` 可为空，非空时 `observed_at_ms` 为接收时刻，`close_time_ms` 是排他的结束边界，价格与量为十进制字符串。 |
 | `GET /v1/accounts/<account_ref>/read-authorization` | 返回只读授权状态、`revision` 和 `can_grant`。尚未登记的已配置 UUID 返回版本 `0`。 |
 | `POST /v1/accounts/<account_ref>/read-authorization` | JSON `{"action":"grant","expected_revision":0,"confirmed":true}` 确认授权。使用 `revoke` 撤销。返回生效状态和版本。版本不符返回 `409 REVISION_CONFLICT`，账户身份冲突返回 `409 ACCOUNT_IDENTITY_CONFLICT`。超时后通过 GET 查回实际状态。 |
 | `GET /v1/sessions/<session_ref>/facts` | 返回 Session 的行情和账户事实。`?refresh=1` 发起有权的只读查询。 |
