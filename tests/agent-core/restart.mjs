@@ -40,28 +40,38 @@ function configure(args,data) {
 async function start_service(now) {
   // Advance only the scenario clock. Model latency, timers and child lifetime are wall-clock operations.
   const clock = 'data:text/javascript,'+encodeURIComponent(`const real=Date.now;const offset=${now}-real();Date.now=()=>real()+offset;`);
-  const child=spawn(process.execPath,['--import',clock,'--import','tsx','src/bootstrap/main.ts','--roles=core,agent'],{
-    stdio:['ignore','pipe','pipe'],env});
-  service={child,exit:once(child,'exit')};
+  const { build_role_env } = await import(resolve('src/bootstrap/config.ts'));
   const states = new Set();
-  for(const stream of [child.stdout,child.stderr])stream.on('data',chunk=>{
-    for(const tag of String(chunk).match(/core_ready|agent_ready|role_failed|configuration_error|storage_corruption|startup_failed/g)??[])states.add(tag);
+  service = ['core','agent'].map(role => {
+    const child=spawn(process.execPath,['--import',clock,'--import',import.meta.resolve('tsx'),'src/bootstrap/role-process.ts','--roles='+role],{
+      stdio:['ignore','pipe','pipe','ipc'],env:{...build_role_env(role,env),TSX_DISABLE_CACHE:'1',TMPDIR:process.env.TMPDIR}});
+    for(const stream of [child.stdout,child.stderr])stream.on('data',chunk=>{
+      for(const tag of String(chunk).match(/core_ready|agent_ready|role_failed|configuration_error|storage_corruption|startup_failed/g)??[])states.add(tag);
+    });
+    return {child,role,exit:once(child,'exit')};
   });
   for(let i=0;i<150;i++) {
-    if(child.exitCode!==null)break;
-    try {if((await (await fx.api('/v1/health')).json()).core==='ready'){
-      assert.ok(!pids.has(child.pid));pids.add(child.pid);audit('boot',{pid:child.pid,states:[...states],now});return;
-    }}catch{/* wait for listener */}
+    if(service.some(({child})=>child.exitCode!==null))break;
+    if(states.has('core_ready') && states.has('agent_ready')) {
+      const health = await (await fx.api('/v1/health')).json();
+      assert.equal(health.core,'ready');
+      const pair = Object.fromEntries(service.map(({role,child})=>[role,child.pid]));
+      for(const pid of Object.values(pair)){assert.ok(!pids.has(pid));pids.add(pid)}
+      audit('boot',{...pair,states:[...states],now});return;
+    }
     await delay(150);
   }
-  throw Error('bootstrap did not become ready '+JSON.stringify([...states]));
+  throw Error('roles did not become ready '+JSON.stringify([...states]));
 }
 async function stop_service() {
   if(!service)return;
-  const {child,exit}=service;
-  if(child.exitCode===null && child.signalCode===null)child.kill('SIGTERM');
-  const timer=setTimeout(()=>child.kill('SIGKILL'),12000);
-  try {const [code,signal]=await exit; audit('stopped',{pid:child.pid,code,signal});} finally {clearTimeout(timer);service=undefined;}
+  const children=service;
+  service=undefined;
+  await Promise.all(children.map(async ({child,exit,role})=>{
+    if(child.exitCode===null && child.signalCode===null)child.kill('SIGTERM');
+    const timer=setTimeout(()=>child.kill('SIGKILL'),12000);
+    try {const [code,signal]=await exit; audit('stopped',{role,pid:child.pid,code,signal});assert.equal(code,0);} finally {clearTimeout(timer);}
+  }));
 }
 function with_database(fn, readOnly=true) {
   const db=new DatabaseSync(fx.db,{readOnly,timeout:5000});
@@ -100,6 +110,7 @@ function sample(index,session){
     open:'60100',high:'60200',low,close,volume:'24'};}
   return seed((db,call)=>{
     const tickets=call('list_due_market_watches',{slot});
+    audit('due',{slot,state:db.prepare('SELECT status, revision, capability_status, checked_slot_ms FROM watches JOIN market_watch_state ON watch_id=id').all(),count:tickets.length});
     assert.deepEqual(tickets.map(t=>t.watch_ref),[session.watch_ref],'original Watch must stay active and unique');
     const readings=tickets.map(({query})=>({query,sample:{venue:'hyperliquid',network:'MAINNET',instrument_type:'perpetual',
       kind:'candles',status:'current',instrument:'BTC',interval:'1h',basis:'perpetual_trade_ohlcv',as_of_ms:slot,source_time_ms:slot,
@@ -118,7 +129,7 @@ async function finish(input_ref,watch,turn){
       audit('answer',{turn,input_ref,...row});return row;
     }
     if(row.state!=='pending')throw Error('abnormal input '+row.state);
-    if(service.child.exitCode!==null)throw Error('unexpected bootstrap exit');
+    if(service.some(({child})=>child.exitCode!==null))throw Error('unexpected bootstrap exit');
     await delay(250);
   }
   throw Error('timed out on '+turn);
@@ -155,7 +166,7 @@ try {
     assert.equal(answers[0].delivery,'sent');
     for(const entry of answers.slice(1,3))assert.ok(entry.result==='no_reply'&&entry.reason&&!entry.delivery);
     assert.equal(answers[3].delivery,'sent');assert.match(answers[3].text,/59[,， ]?940/u);assert.ok(text.includes(quote.slice(0,-1)));
-    assert.equal(pids.size,5);
+    assert.equal(pids.size,10);
   }
 } finally {
   await stop_service();
