@@ -178,7 +178,7 @@ const copy: Readonly<Partial<Record<string, ToolCopy>>> = {
   register_watch: { description: "Save an ordinary observation tied to this Session's confirmed SystemVersion. Use a real source and a supported trigger, with qualitative purpose and condition preserved. Reuse matching coverage. A pending receipt confirms registration only.", fields: {
     "draft.purpose": "Why this evidence matters to the user's current judgment or future branch.",
     "draft.condition": "Observable question with the user's actual reference levels and qualifications. Required for review. Do not invent a numeric threshold for qualitative intent.",
-    "draft.basis": "Optional current evidence or correction records supporting the observation within this Session.",
+    "draft.basis": "Optional dependency on current evidence or correction records in this Session. Omit for a branch from the user's message alone. A Memory receipt, prior notice, or Watch ID is invalid here.",
     "draft.basis[].record_ref": record_ref, "draft.basis[].revision": current_revision,
     "draft.trigger.kind": "Use candle_close for public Hyperliquid perpetual trade candles, price_cross for sampled best bid, or review for an explicit one-time reminder.",
     "draft.trigger.instrument": market_instrument, "draft.trigger.interval": interval,

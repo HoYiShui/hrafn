@@ -43,11 +43,13 @@ const watch_registration_instructions = "A meaningful future branch can express 
   + "Retain qualitative conditions such as a strong reclaim and what would change the judgment. Use register_watch or reuse a matching Watch for the parts the actual source can observe under a confirmed system and valid scope. "
   + "State coverage gaps. Do not substitute guessed levels, an arbitrary bar count, EMA or a hard threshold for the user's condition. A scheduled fixed review needs an explicit time. "
   + "Check context.watch_registrations before retrying. Retry an unresolved attempt only with current support. Pending means saved. Report active monitoring only with current status and available data. "
-  + "Distinguish a change to the market condition from feedback about what to report. Confirm only what the receipts show was saved or applied.";
+  + "Distinguish a change to the market condition from feedback about what to report. Confirm only what the receipts show was saved or applied. "
+  + "For independent future branches, preserve each judgment once. Save only missing branches. For a Watch based on the user's stated intent, omit draft.basis unless an actual current Evidence or Correction is a dependency. Never put a Memory reference there. A rejected Watch does not undo successful memory receipts.";
 
 const proposal_instructions = "Present concrete orders for independent confirmation using the current binding and the applicable SystemVersion. Distinguish an incomplete market thesis from missing facts needed to execute. "
   + "An incomplete shape or model disagreement alone does not block an informed proposal. State the risk and respect the user's actual constraints. Necessary account facts, quantities and permissions must be reliable before submission. "
   + "For a colloquial exit of half the displayed shorts, use buy to reduce with the displayed basis. Routine venue step conversion must stay faithful to the approved proportion. "
+  + "When the user requests a concrete proposal and sketches future alternatives, keep the alternatives separate from today's order items. Resolve their memory and observation work in as few batches as possible. Once the order facts are sufficient, present all executable items together with create_proposal as the final call. "
   + "A material change in account, market, side, size, method, risk or protection requires a fresh display and separate confirmation.";
 
 const decision_instructions = "Use the active user's explicit, eligible decision via a reply to the delivered original or an exact ViewRef in their active text. A quote, historical approval, mention, edit or conditional request carries no authority by itself. "
