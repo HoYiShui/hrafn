@@ -17,18 +17,32 @@ struct ReplayClock {
 }
 
 impl ReplayClock {
-    fn new(bars: Vec<Candle>, interval_ms: i64, start_ms: i64) -> Option<Self> {
-        let open = bars
-            .iter()
-            .find(|bar| bar.time.as_millisecond() >= start_ms)
-            .or_else(|| bars.last())?
-            .time
-            .as_millisecond();
+    fn new(
+        bars: &[Candle],
+        interval_ms: i64,
+        visible_start_ms: i64,
+        fill_ms: Option<i64>,
+    ) -> Option<Self> {
+        let first = match fill_ms {
+            Some(fill_ms) => Self::get_fill_bar(bars, interval_ms, fill_ms),
+            None => bars
+                .iter()
+                .find(|bar| bar.time.as_millisecond() >= visible_start_ms)
+                .or_else(|| bars.last()),
+        }?;
         Some(Self {
-            bars,
+            bars: bars.to_vec(),
             interval_ms,
-            cursor_ms: open + interval_ms,
+            cursor_ms: first.time.as_millisecond() + interval_ms,
         })
+    }
+
+    fn get_fill_bar(bars: &[Candle], interval_ms: i64, fill_ms: i64) -> Option<&Candle> {
+        let open = fill_ms.div_euclid(interval_ms) * interval_ms;
+        let index = bars
+            .binary_search_by_key(&open, |bar| bar.time.as_millisecond())
+            .ok()?;
+        bars.get(index)
     }
 
     fn visible_bars(&self) -> &[Candle] {
@@ -62,7 +76,7 @@ pub(super) struct TradeReplay {
 impl Desktop {
     fn start_trade_replay(
         &mut self,
-        start_ms: Option<i64>,
+        fill_ms: Option<i64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -72,11 +86,12 @@ impl Desktop {
         }
         let live = session.chart.as_ref().unwrap().read(cx);
         let Some(key) = live.market_key() else { return };
-        let start_ms = start_ms.map_or_else(
-            || live.visible_range_ms().0,
-            |ms| ms.div_euclid(live.interval_ms) * live.interval_ms,
-        );
-        let Some(clock) = ReplayClock::new(live.bars.clone(), live.interval_ms, start_ms) else {
+        let Some(clock) = ReplayClock::new(
+            &live.bars,
+            live.interval_ms,
+            live.visible_range_ms().0,
+            fill_ms,
+        ) else {
             return;
         };
         let mut chart =
@@ -367,13 +382,18 @@ impl Desktop {
                 && start < chart.last_closed_ms()
                 && self.sessions[self.current].can_start_trade_replay()
             {
-                panel = panel.child(
-                    button(p, "replay-from-fill", false)
-                        .child("从此处回放")
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.start_trade_replay(Some(start), window, cx)
-                        })),
-                );
+                let available =
+                    ReplayClock::get_fill_bar(&chart.bars, chart.interval_ms, start).is_some();
+                let button = button(p, "replay-from-fill", false).child("从此处回放");
+                panel = if available {
+                    panel.child(button.on_click(cx.listener(move |app, _, window, cx| {
+                        app.start_trade_replay(Some(start), window, cx)
+                    })))
+                } else {
+                    panel
+                        .child(button.tab_stop(false).opacity(0.4).cursor_default())
+                        .child("该成交所在时段缺少 K 线")
+                };
             }
         }
         panel
@@ -406,12 +426,32 @@ mod tests {
                 )
             })
             .to_vec();
-        let mut clock = ReplayClock::new(bars, interval_ms, interval_ms).unwrap();
+        let mut clock =
+            ReplayClock::new(&bars, interval_ms, interval_ms, Some(interval_ms + 1)).unwrap();
         assert_eq!(clock.cursor_ms, 2 * interval_ms);
         assert_eq!(clock.visible_bars().len(), 2);
         assert!(clock.step());
         assert_eq!(clock.cursor_ms, 4 * interval_ms);
         assert_eq!(clock.visible_bars().len(), 3);
         assert!(!clock.step());
+    }
+
+    #[test]
+    fn fill_replay_requires_the_candle_containing_the_execution_time() {
+        let hour = Interval::H1.ms();
+        let bars = [0, 1, 3].map(|n| {
+            Candle::new(
+                Timestamp::from_millisecond(n * hour).unwrap(),
+                (100., 100., 100., 100.),
+                1.,
+            )
+        });
+        for time in [-1, 2 * hour, 2 * hour + hour / 4, 3 * hour - 1, 4 * hour] {
+            assert!(ReplayClock::new(&bars, hour, 0, Some(time)).is_none());
+        }
+        let clock = ReplayClock::new(&bars, hour, 0, Some(3 * hour)).unwrap();
+        assert_eq!(clock.cursor_ms, 4 * hour);
+        let viewport_replay = ReplayClock::new(&bars, hour, 2 * hour, None).unwrap();
+        assert_eq!(viewport_replay.cursor_ms, 4 * hour);
     }
 }
