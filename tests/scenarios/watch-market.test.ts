@@ -15,7 +15,7 @@ import { record_topic_intent_for_tests } from "./telegram-intent-fixture.js";
 import { build_topic_callback_for_tests } from "./topic-confirmation-fixture.js";
 import { silence, start_model_for_tests, tool } from "./watch-model-fixture.js";
 import { start_watch_control_replay_for_tests } from "./watch-control-replay.js";
-import { start_watch_today_native_for_tests } from "./watch-today-native.js";
+import { start_watch_today_native_for_tests, type NativeTodayState } from "./watch-today-native.js";
 
 const hour = 3_600_000;
 const day = hour * 24;
@@ -517,7 +517,7 @@ async function run_grouped_watch_today_for_tests(t: TestContext, native_frames?:
       await native.show_controls(control);
       if (position === 0) await native.inspect("shot,01-grouped-today");
       await native.inspect(`button,${control}`);
-      const landed: Awaited<ReturnType<typeof native.until>> = await native.until(s => s.active_scope === `session:${session_ref}` && s.watch_open, "Original Watch session");
+      const landed: NativeTodayState = await native.until(s => s.active_scope === `session:${session_ref}` && s.watch_open, "Original Watch session");
       const watch = landed.watch_today_source;
       const watch_ref = released.items[source]!.watch_ref;
       assert.equal(watch?.watch_ref, watch_ref);

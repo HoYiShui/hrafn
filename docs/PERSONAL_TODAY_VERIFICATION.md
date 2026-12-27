@@ -103,6 +103,8 @@ mise exec -- pnpm exec tsc --noEmit --pretty false --target ES2024 --lib ES2024 
 
 今日分组中的编号按钮打开原会话的对应 Watch 卡片。卡片显示原观察条件与该命中的价格和 UTC 时间。验收还会通过窗口提交「不相关」，重启 Core 与窗口后再读反馈，撤回首条来源后点击刷新前的旧按钮，最后刷新并显式打开同组仍有效的来源。常规 Core 场景保留原 35 秒时限，Metal 验收单独启用。
 
+本次 Metal 帧中，「核对来源 2」定位到 `First close`（`15cf34fe`），原条件为 `Review the close above 100`。「核对来源 3」定位到 `Second close`（`8aa313d4`），原条件为 `Review the close below 102`。两张卡片的触发样本均为 `101 · 2026-12-26 00:00:00 UTC`。撤回第一条后，旧按钮留在个人助手，刷新后仅剩第二条可核对，分组反馈入口消失。帧 `01-grouped-today`、`02-watch-source`、`03-watch-source`、`05-feedback-after-restart`、`07-stale-source-refused` 和 `08-remaining-source` 对应上述结果。复跑的 Watch ID 与模拟日期会变化。
+
 在工作树根目录运行，帧输出使用全新目录。
 
 ```sh

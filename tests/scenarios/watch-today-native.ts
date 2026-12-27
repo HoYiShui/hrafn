@@ -17,7 +17,7 @@ type WatchSource = {
   checked_slot_ms: number;
   sample: { as_of_ms: number; price: string } | null;
 };
-type State = {
+export type NativeTodayState = {
   active_scope: string;
   ready: boolean;
   personal: number | null;
@@ -54,17 +54,17 @@ export function start_watch_today_native_for_tests(t: TestContext, core: Core, f
   };
   let window = launch("before-restart");
   t.after(() => { window.child.kill(); });
-  async function inspect(...commands: string[]): Promise<State> {
+  async function inspect(...commands: string[]): Promise<NativeTodayState> {
     window.child.stdin.write([...commands, "inspect-chart", ""].join("\n"));
     for (;;) {
       const { done, value } = await window.lines.next();
       if (done) assert.fail(`Native window closed before ${commands.join(" / ")} (${JSON.stringify(await window.closed)})`);
-      if (value.startsWith("CHART ")) return JSON.parse(value.slice(6)) as State;
+      if (value.startsWith("CHART ")) return JSON.parse(value.slice(6)) as NativeTodayState;
     }
   }
-  async function until(predicate: (state: State) => boolean, label: string): Promise<State> {
+  async function until(predicate: (state: NativeTodayState) => boolean, label: string): Promise<NativeTodayState> {
     const deadline = performance.now() + 12_000;
-    let state: State;
+    let state: NativeTodayState;
     do {
       state = await inspect();
       if (predicate(state)) return state;
@@ -85,7 +85,7 @@ export function start_watch_today_native_for_tests(t: TestContext, core: Core, f
   async function show_controls(...ids: string[]) {
     let state = await inspect();
     for (let attempt = 0; attempt < 12 && !ids.every(id => state.today.controls.includes(id)); attempt++) {
-      state = await inspect("scroll,520,280,44");
+      state = await inspect("scroll,520,280,-44");
     }
     assert.ok(ids.every(id => state.today.controls.includes(id)), `${ids.join(", ")} in ${JSON.stringify(state.today)}`);
   }
