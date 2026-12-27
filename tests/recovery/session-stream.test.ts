@@ -812,13 +812,36 @@ async function start_personal_analysis_for_tests(app: { port: number; token: str
   }
   try {
     const delegate = `study-delegate-${event}-0`;
-    await until(s => s.ready && s.personal !== null, "resize,1350,860");
+    const initial = await until(s => s.ready && s.personal !== null && s.study_controls.some(id => id.startsWith("study-save-")), "resize,1350,860");
+    const save = initial.study_controls.find(id => id.startsWith("study-save-"))!;
+    const output = resolve(root, `Hrafn-${save.slice("study-save-".length)}-v2`);
+    const { existsSync } = await import("node:fs");
+    const { execFileSync } = await import("node:child_process");
+    await until(s => s.study_controls.includes("study-save-confirm"), `button,${save}`);
+    await until(s => s.study_controls.includes(save), `commit,${root}`, "button,study-save-cancel");
+    assert(!existsSync(output));
+    await until(s => s.study_controls.includes("study-save-confirm"), `button,${save}`);
+    await until(s => s.study_controls.includes("study-save-confirm") && existsSync(output), `commit,${root}`, "button,study-save-confirm");
+    const verify = (path: string) => execFileSync("/usr/bin/python3", ["-SB", "ops/study_files.py", "verify", path], { env: {}, encoding: "utf8" });
+    const verified = verify(output);
+    console.log("Metal study export via Core", verified.trim());
+    async function save_personal(source: string) {
+      const parent = await mkdtemp(resolve(root, source));
+      const delegated = resolve(parent, `Hrafn-${save.slice("study-save-".length)}-v2`);
+      await until(s => s.study_controls.includes("study-save-confirm"), `button,${save}`);
+      await until(s => s.study_controls.includes("study-save-confirm") && existsSync(delegated), `commit,${parent}`, "button,study-save-confirm");
+      assert.equal(verify(delegated), verified);
+      await until(s => s.study_controls.includes(save), "button,study-save-cancel");
+      console.log("Verified Personal study export", source);
+    }
     await until(s => s.study_controls.includes(delegate), "button,personal-session");
     const today = await until(s => s.study_controls.some(id => id.startsWith("study-today-")), "button,personal-today");
     const source = today.study_controls.find(id => id.startsWith("study-today-"));
     await until(s => s.active_scope === "general" && s.study_controls.includes("study-analysis-start"), `button,${source}`);
+    await save_personal("today");
     await until(s => s.study_controls.includes(delegate), "button,study-analysis-back", "button,today-close");
     await until(s => s.active_scope === "general" && s.study_controls.includes("study-analysis-start"), `button,${delegate}`);
+    await save_personal("citation");
     await until(s => s.active_scope === "general" && s.study_controls.includes("study-analysis-cancel"),
       `commit,${question}`, "button,study-analysis-start");
     child.stdin.end();
