@@ -1,5 +1,19 @@
 # Personal Memory 自然语言纠正验法
 
+## Desktop 原话对照与返回
+
+从仓库根目录运行。两条回放都使用临时状态和本机端口，在 GPUI 窗口中点击可见控件并用 Metal 截图。第二条命令组每次需要新的截图目录。
+
+```sh
+(cd desktop && cargo build --locked --offline -j1 --example window --features replay-gpu,progress-replay)
+mise exec node@24 -- node --import tsx --test desktop/scripts/replay-recall.ts
+(cd desktop && mise exec node@24 -- node scripts/replay-memory.mjs "target/memory-review-$(date +%s)")
+```
+
+- 在「个人助手 → 记忆」核对「推断 · 待核实」。本版记录时间来自 `created_at_ms`，各条原话时间来自 `received_at_ms`，按本机时区显示。`expires_at_ms` 缺失时显示「未注明期限」。未附反例仅说明这版未关联反例，不能据此确认推断。
+- `replay-recall.ts` 使用隔离 Core。点「打开支持原话」，对照含尾段的完整消息。此时插入四条新记忆，点「返回该记忆」，核对蓝框所在版本仍能打开「反例原话」并返回编辑。返回时重新读取列表，按 `record_ref` 定位。若原版本不在结果中，提示重新核对。用反例原文搜索，切回「记忆」打开反例，撤销配对后核对原话入口返回 404，重新搜索只保留仍可读的内容。
+- `replay-memory.mjs` 使用 HTTP 夹具。检查新增、编辑、并发版本冲突，再从更新后的版本点「打开纠正原话」，确认全文包含节选之外的适用范围。返回后点「删除 → 确认删除」，再检查 403、绑定变更和迟到响应。自然语言纠正写入与删除后原话仍可读由下方场景验证。
+
 ## 本机证据
 
 `mise exec -- node --import tsx --test tests/scenarios/personal-memory.test.ts tests/contracts/model-prompt.test.ts`

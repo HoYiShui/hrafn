@@ -314,7 +314,15 @@ test("Private trader memory follows the current revision, supporting and contrar
   assert.ok(tail_hit.text.endsWith("未截断的尾注 [Ä.X]"));
   const full = await app.api(tail_hit.source_path);
   assert.deepEqual(z.object({ text: z.string(), partial: z.boolean() }).parse(await full.json()), { text: long_text, partial: false });
-  const timed = receipt.parse(await edit_for_tests({ ...create, text: "temporary-attribution", expires_at_ms: Date.now() + 30000 }));
+  const expires_at_ms = Date.now() + 30000;
+  const timed = receipt.parse(await edit_for_tests({ ...create, text: "temporary-attribution", expires_at_ms }));
+  const listed = (await search_for_tests("?q=temporary-attribution")).memories[0]!;
+  const timed_recall = (await recall_for_tests("temporary-attribution")).memories[0]!;
+  assert.equal(listed.record_ref, timed.record_ref);
+  assert.equal(listed.expires_at_ms, expires_at_ms);
+  assert.equal(timed_recall.expires_at_ms, expires_at_ms);
+  assert.equal(timed_recall.created_at_ms, listed.created_at_ms);
+  assert.ok(listed.created_at_ms > 0 && listed.created_at_ms < expires_at_ms);
   const timed_input = await ask_for_tests("temporary-attribution");
   assert.match(timed_input.request, /temporary-attribution/);
   assert.ok(personal_context_current(db, timed_input.event_ref, timed_input.request));
@@ -324,6 +332,7 @@ test("Private trader memory follows the current revision, supporting and contrar
   clock.mock.restore();
   await edit_for_tests({ ...replace, record_ref: timed.record_ref, text: "expired-attribution", expires_at_ms: 1 });
   assert.deepEqual((await search_for_tests("?q=expired-attribution")).memories, []);
+  assert.deepEqual((await recall_for_tests("expired-attribution")).memories, []);
   assert.doesNotMatch((await ask_for_tests("BTC 复查")).request, /expired-attribution/);
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
   assert.equal(db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);
