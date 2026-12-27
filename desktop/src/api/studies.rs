@@ -108,6 +108,18 @@ pub(crate) enum Change {
         instruments: Vec<String>,
         include_volume: bool,
     },
+    Update {
+        expected_revision: u64,
+        instruments: Vec<String>,
+        include_volume: bool,
+        lookback_days: u16,
+    },
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub(crate) struct PersonalBinding {
+    pub personal_ref: Uuid,
+    pub source_ref: Uuid,
 }
 
 #[derive(Deserialize)]
@@ -118,9 +130,21 @@ struct List {
 }
 
 #[derive(Deserialize)]
-struct Update {
-    schema_version: u64,
+struct StudyResponse {
+    schema_version: Option<u64>,
     study: Study,
+}
+
+impl StudyResponse {
+    fn into_study(self, task: Uuid) -> Result<Study, Failure> {
+        if self.schema_version.is_some_and(|version| version != 1)
+            || self.study.task_ref != task
+            || !self.study.valid()
+        {
+            return Err(Failure::Unavailable);
+        }
+        Ok(self.study)
+    }
 }
 
 pub(crate) enum Failure {
@@ -168,12 +192,38 @@ impl Client {
         }
     }
 
+    pub(crate) fn read_personal_study(
+        &self,
+        session: Uuid,
+        task: Uuid,
+        binding: PersonalBinding,
+    ) -> Result<Study, Failure> {
+        let path = format!(
+            "/v1/sessions/{session}/studies/{task}?personal_ref={}&source_ref={}",
+            binding.personal_ref, binding.source_ref,
+        );
+        let response: StudyResponse = read(self.get(&path).map_err(|_| Failure::Unavailable)?)?;
+        response.into_study(task)
+    }
+
     pub(crate) fn update_study(
         &self,
         session: Uuid,
         task: Uuid,
         change: Change,
+        binding: Option<PersonalBinding>,
     ) -> Result<Study, Failure> {
+        #[derive(Serialize)]
+        struct Request {
+            #[serde(flatten)]
+            change: Change,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            personal: Option<PersonalBinding>,
+        }
+        let body = Request {
+            change,
+            personal: binding,
+        };
         let response = self
             .agent
             .post(format!(
@@ -182,13 +232,10 @@ impl Client {
             ))
             .header(header::AUTHORIZATION, self.authorization.clone())
             .header(header::CONTENT_TYPE, "application/json")
-            .send(serde_json::to_vec(&change).map_err(|_| Failure::Unavailable)?)
+            .send(serde_json::to_vec(&body).map_err(|_| Failure::Unavailable)?)
             .map_err(|_| Failure::Unavailable)?;
-        let update: Update = read(response)?;
-        if update.schema_version != 1 || update.study.task_ref != task || !update.study.valid() {
-            return Err(Failure::Unavailable);
-        }
-        Ok(update.study)
+        let update: StudyResponse = read(response)?;
+        update.into_study(task)
     }
 }
 

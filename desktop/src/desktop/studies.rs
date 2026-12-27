@@ -1,4 +1,5 @@
 mod analysis;
+mod control;
 mod links;
 mod samples;
 
@@ -33,6 +34,7 @@ pub(super) struct Studies {
     pub cited: Option<(Uuid, u64)>,
     pub link_notice: Option<&'static str>,
     analysis: Option<analysis::Workspace>,
+    control: Option<control::Control>,
     replay: Option<samples::Replay>,
     link_read: Option<Uuid>,
     read: Option<Uuid>,
@@ -101,6 +103,7 @@ impl Desktop {
 
     pub(super) fn poll_studies(&mut self, index: usize, immediate: bool, cx: &mut Context<Self>) {
         self.poll_study_analysis(index, cx);
+        self.poll_personal_study(index, cx);
         let Some(remote) = self.study_remote(index) else {
             return;
         };
@@ -234,7 +237,8 @@ impl Desktop {
         state.pending.insert(id, token);
         state.notice = None;
         self.refresh_study_rows(index, cx);
-        let task = cx.background_spawn(async move { client.update_study(session, id, change) });
+        let task =
+            cx.background_spawn(async move { client.update_study(session, id, change, None) });
         cx.spawn(async move |this, cx| {
             let response = task.await;
             let _ = this.update(cx, |app, cx| {
@@ -291,6 +295,9 @@ impl Desktop {
     pub(super) fn study_bar(&self, cx: &Context<Self>) -> Option<Div> {
         let index = self.current;
         let state = &self.sessions[index].studies;
+        if state.control.is_some() {
+            return self.personal_study_controls(index, cx);
+        }
         let p = Palette::get(cx);
         let mut bar = row()
             .mx(px(8.))

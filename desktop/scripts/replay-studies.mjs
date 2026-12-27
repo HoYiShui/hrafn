@@ -148,6 +148,13 @@ const server = createServer(async (req,res) => {
     return send({schema_version:1,kind:'result',event_ref:reply.event_ref,...reply.result});
   }
   if (pathname==='/v1/market/candles') return send(candles(searchParams));
+  const citedStudy = [study, newer].find(item=>item && pathname===`/v1/sessions/${session}/studies/${item.task_ref}`);
+  if (citedStudy) {
+    assert.equal(searchParams.get('personal_ref'), personal.session_ref);
+    assert.equal(searchParams.get('source_ref'), reply.event_ref);
+    if (denied || !reply.study_links?.some(link=>link.task_ref===citedStudy.task_ref)) return send({},404);
+    return send({study:citedStudy});
+  }
   for (const s of sessions) {
     const path = `/v1/sessions/${s.session_ref}`;
     if (pathname===path+'/messages') {

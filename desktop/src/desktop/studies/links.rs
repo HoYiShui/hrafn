@@ -1,5 +1,8 @@
 use super::*;
-use crate::api::{MessageState, SessionPage, studies::StudyLink};
+use crate::api::{
+    MessageState, SessionPage,
+    studies::{PersonalBinding, StudyLink},
+};
 
 const UNAVAILABLE: &str = "暂时无法读取原研究，请稍后重试";
 const MISSING: &str = "原研究已失效或无权访问";
@@ -98,6 +101,8 @@ impl Desktop {
             );
             let delegate = desktop.clone();
             let cited = link.clone();
+            let controller = desktop.clone();
+            let controlled = link.clone();
             links = links.child(
                 row()
                     .gap(px(8.))
@@ -133,6 +138,22 @@ impl Desktop {
                                             event,
                                             link: cited.clone(),
                                         },
+                                        window,
+                                        cx,
+                                    );
+                                })
+                            }),
+                    )
+                    .child(
+                        button(p, format!("study-control-{event}-{n}"), false)
+                            .h(px(28.))
+                            .child("管理研究")
+                            .on_click(move |_, window, cx| {
+                                controller.update(cx, |app, cx| {
+                                    app.open_personal_study(
+                                        index,
+                                        event,
+                                        controlled.clone(),
                                         window,
                                         cx,
                                     );
@@ -222,8 +243,22 @@ impl Desktop {
         let generation = self.sessions[target].result_poll.access_generation;
         let task = cx.background_spawn(async move {
             let result = link.read_source(&client, personal).and_then(|data| {
-                // The Today item can disappear while older message pages are loading.
-                if event.is_none() {
+                // Recheck the Personal source after loading older message pages.
+                if let Some(source_ref) = event {
+                    client
+                        .read_personal_study(
+                            link.session_ref,
+                            link.task_ref,
+                            PersonalBinding {
+                                personal_ref: personal,
+                                source_ref,
+                            },
+                        )
+                        .map_err(|failure| match failure {
+                            Failure::Denied => MISSING,
+                            _ => UNAVAILABLE,
+                        })?;
+                } else {
                     let brief = client.get_today().map_err(|_| UNAVAILABLE)?;
                     if !brief.contains_study(link.session_ref, link.task_ref, link.revision) {
                         return Err(MISSING);
