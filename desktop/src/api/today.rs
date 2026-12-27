@@ -82,6 +82,7 @@ pub(crate) struct Notice {
     pub source_indices: Vec<usize>,
     pub feedback: Option<String>,
     pub feedback_available: Option<bool>,
+    pub feedback_revision: Option<u64>,
 }
 
 #[derive(Clone, Deserialize, PartialEq)]
@@ -105,10 +106,11 @@ pub(crate) struct WatchSample {
 }
 
 #[derive(Serialize)]
-#[serde(tag = "action", rename_all = "lowercase")]
+#[serde(tag = "action", rename_all = "snake_case")]
 pub(crate) enum Change {
     Read { through: u64 },
     Feedback { id: u64, feedback: &'static str },
+    UndoFeedback { id: u64, feedback_revision: u64 },
     Configure { revision: u64, settings: Settings },
 }
 
@@ -157,8 +159,30 @@ fn read_brief(response: Response<ureq::Body>) -> Result<Brief, Failure> {
 
 #[cfg(test)]
 mod tests {
-    use super::Brief;
+    use super::{Brief, Change, Notice};
     use serde_json::json;
+
+    #[test]
+    fn today_feedback_revision_is_optional_and_undo_uses_it() {
+        let mut response = json!({
+            "id": 42, "title": "进展记录", "created_at_ms": 1800000000000_i64,
+            "feedback": "irrelevant", "feedback_available": false
+        });
+        let legacy: Notice = serde_json::from_value(response.clone()).unwrap();
+        assert_eq!(legacy.feedback.as_deref(), Some("irrelevant"));
+        assert_eq!(legacy.feedback_revision, None);
+
+        response["feedback_revision"] = json!(3);
+        let current: Notice = serde_json::from_value(response).unwrap();
+        let change = Change::UndoFeedback {
+            id: current.id,
+            feedback_revision: current.feedback_revision.unwrap(),
+        };
+        assert_eq!(
+            serde_json::to_value(change).unwrap(),
+            json!({ "action": "undo_feedback", "id": 42, "feedback_revision": 3 })
+        );
+    }
 
     #[test]
     fn today_unread_uses_sequence_numbers_even_after_retention() {

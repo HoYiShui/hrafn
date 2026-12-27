@@ -146,7 +146,8 @@ export function createToday(session_ref) {
     await click('today-useful-43');
     assert.equal(data.through, 42);
     assert.equal(data.notices[0].feedback, 'useful');
-    await inspect('shot,today-feedback');
+    assert.equal(data.notices[0].feedback_revision, undefined);
+    await inspect('no-button,today-undo-feedback-43', 'shot,today-feedback');
     status = 403;
     await click('today-refresh');
     await inspect('no-button,today-check-43', 'no-button,today-useful-43', 'shot,today-denied');

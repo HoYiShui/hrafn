@@ -255,6 +255,7 @@ impl Desktop {
             today.message = None;
         }
         cx.notify();
+        let undo_feedback = matches!(change, Some(Change::UndoFeedback { .. }));
         let task = cx.background_spawn(async move {
             let result = match change {
                 Some(change) => client.update_today(change),
@@ -318,6 +319,14 @@ impl Desktop {
                 let refresh = std::mem::take(&mut today.refresh_after_write);
                 cx.notify();
                 let brief = match result {
+                    Err(Failure::Conflict) if undo_feedback => {
+                        today.error = None;
+                        today.brief = None;
+                        today.editor = None;
+                        today.message = Some("反馈已变化，请核对当前状态");
+                        app.request_today(None, None, window, cx);
+                        return;
+                    }
                     Err(error) => {
                         today.error = Some(error);
                         today.brief = None;
@@ -328,9 +337,14 @@ impl Desktop {
                     Ok(brief) => brief,
                 };
                 today.error = None;
+                let saved = if undo_feedback {
+                    "已撤销反馈"
+                } else {
+                    "已更新"
+                };
                 if refresh {
                     today.editor = None;
-                    today.message = Some("已更新");
+                    today.message = Some(saved);
                     app.request_today(None, None, window, cx);
                     return;
                 }
@@ -340,7 +354,7 @@ impl Desktop {
                 today.brief = Some(brief);
                 if wrote {
                     today.editor = None;
-                    today.message = Some("已更新");
+                    today.message = Some(saved);
                 }
                 let Some(item) = source else { return };
                 let Some((target, _, watch)) = jump.filter(|&(i, generation, _)| {
@@ -702,6 +716,35 @@ impl Desktop {
                                         if app.current == index {
                                             app.request_today(
                                                 Some(Change::Feedback { id, feedback }),
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            );
+                        }
+                        if let (Some(feedback), Some(feedback_revision)) =
+                            (&notice.feedback, notice.feedback_revision)
+                        {
+                            if notice.feedback_available == Some(false) {
+                                let label = if feedback == "useful" {
+                                    "已反馈有用"
+                                } else {
+                                    "已反馈不相关"
+                                };
+                                actions = actions.child(label);
+                            }
+                            actions = actions.child(
+                                button(p, format!("today-undo-feedback-{id}"), false)
+                                    .child("撤销反馈")
+                                    .on_click(cx.listener(move |app, _, window, cx| {
+                                        if app.current == index {
+                                            app.request_today(
+                                                Some(Change::UndoFeedback {
+                                                    id,
+                                                    feedback_revision,
+                                                }),
                                                 None,
                                                 window,
                                                 cx,
