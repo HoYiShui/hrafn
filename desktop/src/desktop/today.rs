@@ -18,6 +18,21 @@ pub(super) struct Today {
     editor: Option<Editor>,
 }
 
+#[cfg(feature = "progress-replay")]
+impl Today {
+    pub(super) fn replay_state(&self) -> serde_json::Value {
+        serde_json::json!({
+            "open": self.open,
+            "loading": self.pending.is_some(),
+            "message": self.message,
+            "notices": self.brief.as_ref().map(|brief| brief.notices.iter()
+                .map(|notice| (notice.id, &notice.feedback, &notice.source_indices))
+                .collect::<Vec<_>>()),
+            "controls": crate::window_replay::visible_controls("today-"),
+        })
+    }
+}
+
 struct Editor {
     revision: u64,
     enabled: bool,
@@ -248,7 +263,10 @@ impl Desktop {
                     i.kind == item.kind
                         && i.session_ref == item.session_ref
                         && i.task_ref == item.task_ref
+                        && i.watch_ref == item.watch_ref
                         && i.revision == item.revision
+                        && i.watch_revision == item.watch_revision
+                        && (i.watch_ref.is_none() || i.detail == item.detail)
                 }) {
                     return None;
                 }
@@ -261,8 +279,23 @@ impl Desktop {
                 {
                     return None;
                 }
-                reader.get_session_messages(item.session_ref, None).ok()?;
-                Some((target, generation))
+                let watch = if let Some(watch_ref) = item.watch_ref {
+                    let snapshot = reader.get_watch_snapshot(item.session_ref, true).ok()?;
+                    if !snapshot.watches.iter().any(|watch| {
+                        watch.watch_ref == watch_ref
+                            && item
+                                .watch_revision
+                                .is_none_or(|revision| watch.revision == revision)
+                            && !matches!(watch.status.as_str(), "cancelled" | "superseded")
+                    }) {
+                        return None;
+                    }
+                    Some((snapshot, watch_ref))
+                } else {
+                    reader.get_session_messages(item.session_ref, None).ok()?;
+                    None
+                };
+                Some((target, generation, watch))
             });
             (result, source, jump)
         });
@@ -306,9 +339,10 @@ impl Desktop {
                     today.message = Some("已更新");
                 }
                 let Some(item) = source else { return };
-                let Some((target, _)) = jump.filter(|&(i, generation)| {
+                let Some((target, _, watch)) = jump.filter(|&(i, generation, _)| {
                     app.overview_source(item.session_ref) == Some(i)
                         && !app.is_session_archived(i)
+                        && !app.is_navigation_revoked(i)
                         && app.sessions[i].result_poll.access_generation == generation
                 }) else {
                     let today = &mut app.sessions[index].today;
@@ -319,7 +353,12 @@ impl Desktop {
                 };
                 app.select_session(target, window, cx);
                 app.workspace.return_to_chat(window.viewport_size().width);
-                app.sessions[target].watch.open = item.kind == "watch";
+                let panel = &mut app.sessions[target].watch;
+                if let Some((snapshot, watch_ref)) = watch {
+                    panel.open_today_source(snapshot, watch_ref, item.watch_sample);
+                } else {
+                    panel.open = item.kind == "watch";
+                }
                 if let Some(id) = item.task_ref {
                     let studies = &mut app.sessions[target].studies;
                     studies.selected = Some(id);
@@ -568,12 +607,13 @@ impl Desktop {
                 if let Some(summary) = &notice.summary {
                     list = list.child(div().child(summary.clone()));
                     let id = notice.id;
-                    let mut actions = row().gap(px(6.));
+                    let mut actions = row().flex_wrap().gap(px(6.));
                     if !today.writing {
-                        if let Some(item) = notice
+                        let grouped = notice.kind.as_deref() == Some("update")
+                            && notice.source_indices.len() > 1;
+                        if let Some((n, item)) = notice
                             .source_index
-                            .and_then(|i| brief.items.get(i))
-                            .cloned()
+                            .and_then(|i| Some((i, brief.items.get(i)?.clone())))
                         {
                             if item.kind == "study"
                                 && let (Some(task), Some(revision)) = (item.task_ref, item.revision)
@@ -601,13 +641,46 @@ impl Desktop {
                             }
                             actions = actions.child(
                                 button(p, format!("today-check-{id}"), true)
-                                    .child("核对来源")
+                                    .child(if grouped && item.watch_ref.is_some() {
+                                        format!("核对来源 {}", n + 1)
+                                    } else {
+                                        "核对来源".into()
+                                    })
                                     .on_click(cx.listener(move |app, _, window, cx| {
                                         if app.current == index {
                                             app.request_today(None, Some(item.clone()), window, cx);
                                         }
                                     })),
                             );
+                        }
+                        if grouped {
+                            for &n in &notice.source_indices {
+                                if notice.source_index == Some(n) {
+                                    continue;
+                                }
+                                let Some(item) = brief
+                                    .items
+                                    .get(n)
+                                    .filter(|item| item.watch_ref.is_some())
+                                    .cloned()
+                                else {
+                                    continue;
+                                };
+                                actions = actions.child(
+                                    button(p, format!("today-check-{id}-{n}"), true)
+                                        .child(format!("核对来源 {}", n + 1))
+                                        .on_click(cx.listener(move |app, _, window, cx| {
+                                            if app.current == index {
+                                                app.request_today(
+                                                    None,
+                                                    Some(item.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                );
+                            }
                         }
                         for (feedback, label) in [("useful", "有用"), ("irrelevant", "不相关")]
                             .into_iter()
@@ -643,14 +716,12 @@ impl Desktop {
             list = list.child("今天暂无简报内容");
         }
         for (n, item) in brief.items.iter().enumerate() {
-            let mut title = row()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(format!("{} · {}", n + 1, item.title)),
-                );
+            let mut title = row().gap(px(6.)).child(div().flex_1().min_w_0().child(
+                match &item.watch_purpose {
+                    Some(purpose) => format!("{} · {} · {purpose}", n + 1, item.title),
+                    None => format!("{} · {}", n + 1, item.title),
+                },
+            ));
             if !today.writing
                 && self
                     .overview_source(item.session_ref)

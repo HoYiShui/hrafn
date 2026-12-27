@@ -184,6 +184,11 @@ macro_rules! window_replay_fixture {
                     "draft": s.field.read(cx).committed(),
                 });
                 state["reference"] = reference;
+                #[cfg(feature = "progress-replay")]
+                {
+                    state["today"] = s.today.replay_state();
+                    state["watch_today_source"] = serde_json::json!(s.watch.replay_today_source());
+                }
                 println!("CHART {state}");
             }
 

@@ -73,10 +73,13 @@ impl Brief {
 #[derive(Deserialize)]
 pub(crate) struct Notice {
     pub id: u64,
+    pub kind: Option<String>,
     pub title: String,
     pub created_at_ms: i64,
     pub summary: Option<String>,
     pub source_index: Option<usize>,
+    #[serde(default)]
+    pub source_indices: Vec<usize>,
     pub feedback: Option<String>,
     pub feedback_available: Option<bool>,
 }
@@ -87,8 +90,18 @@ pub(crate) struct Item {
     pub detail: String,
     pub kind: String,
     pub session_ref: Uuid,
+    pub watch_ref: Option<Uuid>,
+    pub watch_revision: Option<u64>,
+    pub watch_purpose: Option<String>,
+    pub watch_sample: Option<WatchSample>,
     pub task_ref: Option<Uuid>,
     pub revision: Option<u64>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub(crate) struct WatchSample {
+    pub as_of_ms: i64,
+    pub price: String,
 }
 
 #[derive(Serialize)]

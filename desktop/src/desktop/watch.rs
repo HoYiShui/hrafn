@@ -4,7 +4,10 @@ use std::{
 };
 
 use crate::{
-    api::watch::{FollowUp, MarketCheck, MarketSample, Watch, WatchReadError, WatchSnapshot},
+    api::{
+        today::WatchSample,
+        watch::{FollowUp, MarketCheck, MarketSample, Watch, WatchReadError, WatchSnapshot},
+    },
     palette::Palette,
 };
 use gpui::prelude::FluentBuilder;
@@ -46,8 +49,21 @@ pub(super) struct WatchPanel {
     failures: u32,
     scroll: ListState,
     expanded: HashSet<RecordId>,
+    today_source: Option<TodaySource>,
     inbox: inbox::Inbox,
     controls: control::Controls,
+}
+
+struct TodaySource {
+    watch_ref: Uuid,
+    revision: u64,
+    sample: Option<WatchSample>,
+}
+
+impl TodaySource {
+    fn matches(&self, watch: &Watch) -> bool {
+        watch.watch_ref == self.watch_ref && watch.revision == self.revision
+    }
 }
 
 #[derive(Default)]
@@ -71,6 +87,7 @@ impl Default for WatchPanel {
             failures: 0,
             scroll: ListState::new(0, ListAlignment::Top, px(160.)),
             expanded: HashSet::new(),
+            today_source: None,
             inbox: Default::default(),
             controls: Default::default(),
         }
@@ -160,6 +177,7 @@ impl WatchPanel {
 
     fn clear_content(&mut self) {
         self.last = None;
+        self.today_source = None;
         self.drawings.clear();
         self.scroll.reset(0);
         self.expanded.clear();
@@ -232,7 +250,56 @@ impl WatchPanel {
         self.next_read = Some(Instant::now() + Duration::from_secs(delay));
     }
 
+    pub(super) fn open_today_source(
+        &mut self,
+        snapshot: WatchSnapshot,
+        watch_ref: Uuid,
+        sample: Option<WatchSample>,
+    ) {
+        let item_ix = record_ids(&snapshot).position(|id| id == RecordId::Watch(watch_ref));
+        self.today_source = snapshot
+            .watches
+            .iter()
+            .find(|watch| watch.watch_ref == watch_ref)
+            .map(|watch| TodaySource {
+                watch_ref,
+                revision: watch.revision,
+                sample,
+            });
+        self.open = true;
+        self.apply_read(Ok(snapshot), Timestamp::now());
+        if let Some(item_ix) = item_ix {
+            self.scroll.scroll_to(ListOffset {
+                item_ix,
+                offset_in_item: px(0.),
+            });
+        }
+    }
+
+    #[cfg(feature = "progress-replay")]
+    pub(super) fn replay_today_source(&self) -> Option<serde_json::Value> {
+        let source = self.today_source.as_ref()?;
+        let snapshot = &self.last.as_ref()?.1;
+        let watch = snapshot
+            .watches
+            .iter()
+            .find(|watch| source.matches(watch))?;
+        Some(serde_json::json!({
+            "watch_ref": watch.watch_ref,
+            "revision": watch.revision,
+            "sample": source.sample,
+            "purpose": watch.purpose,
+            "condition": watch.condition,
+            "detail": watch.detail,
+            "checked_slot_ms": watch.checked_slot_ms,
+        }))
+    }
+
     fn update_snapshot(&mut self, snapshot: WatchSnapshot, at: Timestamp) {
+        self.today_source = self
+            .today_source
+            .take()
+            .filter(|source| snapshot.watches.iter().any(|watch| source.matches(watch)));
         self.controls.reconcile(&snapshot);
         // A new follow-up can displace the control that was just refused.
         let stale_row = self
@@ -950,7 +1017,15 @@ fn render_record(
             && !owner.navigation_activity.dialogue_only;
         (
             id,
-            render_watch(p, watch).child(
+            render_watch(
+                p,
+                watch,
+                panel
+                    .today_source
+                    .as_ref()
+                    .filter(|source| source.matches(watch)),
+            )
+            .child(
                 row()
                     .flex_wrap()
                     .gap(px(4.))
@@ -1369,7 +1444,7 @@ fn follow_up_details(item: &FollowUp) -> Vec<String> {
     ids
 }
 
-fn render_watch(p: &'static Palette, watch: &Watch) -> Div {
+fn render_watch(p: &'static Palette, watch: &Watch, today_source: Option<&TodaySource>) -> Div {
     let source = watch_source(watch);
     let (status, warning) = match (watch.status.as_str(), watch.stage.as_deref()) {
         (_, Some("paused")) => ("用户已暂停", false),
@@ -1408,6 +1483,19 @@ fn render_watch(p: &'static Palette, watch: &Watch) -> Div {
         .flex_col()
         .gap(px(3.))
         .child(record_heading(p, source, status, warning))
+        .when_some(today_source, |entry, source| {
+            let label = source.sample.as_ref().map_or_else(
+                || "今日来源".into(),
+                |sample| {
+                    format!(
+                        "今日触发样本 · {} · {}",
+                        sample.price,
+                        format_ms(sample.as_of_ms)
+                    )
+                },
+            );
+            entry.child(metadata(p, label).text_color(rgb(p.accent)))
+        })
         .when_some(watch.due_at_ms, |entry, at| {
             entry.child(metadata(p, format!("下次计划 {}", format_ms(at))))
         })
