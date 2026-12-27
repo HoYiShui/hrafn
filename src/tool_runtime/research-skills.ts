@@ -6,8 +6,8 @@ import { define_operation } from "../store/db-operation.js";
 
 const methods = {
   event_analysis: {
-    version: 3,
-    instructions: "Keep the user's original question, instrument, venue and decision cutoff. Search the relevant public feed (fed, ecb, boc for Bank of Canada policy rate decisions, kraken for Kraken Status, or coinbase for Coinbase Status). For cross-venue comparisons, search the relevant feeds separately and attribute each incident to its publisher. Fetch the exact hits with the same known_at_ms and follow read_web_fetch through end_of_body or disclose gaps. Treat boc item dc:date as a feed claim only. Check page dates and availability separately. For venue incidents compare the event start, incident publication claim, and each update's publication and modification with the cutoff. Record the source URL and distinguish publication, effective time, updates and retrieval in UTC. Isolate later revisions and unknown timing from contemporaneous evidence. Compare closed candles before and after the event on the requested venue if available. Check competing explanations and report gaps, contradictory evidence and what would falsify the hypothesis. Timing alone cannot establish causation.",
+    version: 4,
+    instructions: "Keep the user's original question, instrument, venue and decision cutoff. Search the relevant public feed (fed, ecb, boc for Bank of Canada policy rate decisions, bea for U.S. PCE inflation and GDP, kraken for Kraken Status, or coinbase for Coinbase Status). For cross-venue comparisons, search the relevant feeds separately and attribute each incident to its publisher. Fetch the exact hits with the same known_at_ms and follow read_web_fetch through end_of_body or disclose gaps. Treat boc item dc:date as a feed claim only. For BEA, check the feed publication claim against the page embargo time and report the page modification date separately. A current feed summary or revised page does not establish what was known at the cutoff. Check page dates and availability separately. For venue incidents compare the event start, incident publication claim, and each update's publication and modification with the cutoff. Record the source URL and distinguish publication, effective time, updates and retrieval in UTC. Isolate later revisions and unknown timing from contemporaneous evidence. Compare closed candles before and after the event on the requested venue if available. Check competing explanations and report gaps, contradictory evidence and what would falsify the hypothesis. Timing alone cannot establish causation.",
   },
   price_volume: {
     version: 3,
@@ -16,7 +16,7 @@ const methods = {
 };
 
 const builtins = [
-  { skill: "event_analysis", version: methods.event_analysis.version, summary: "事件研究与事件分析，核对公告发布时间、市场反应与竞争解释。" },
+  { skill: "event_analysis", version: methods.event_analysis.version, summary: "事件研究与事件分析，核对宏观公告（如 PCE、GDP）或市场事件的发布时间、市场反应与竞争解释。" },
   { skill: "price_volume", version: methods.price_volume.version, summary: "技术分析与量价分析，比较已收盘 K 线的价格、成交量与失效条件。" },
 ];
 

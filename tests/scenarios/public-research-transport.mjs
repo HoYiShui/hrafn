@@ -25,7 +25,8 @@ const coinbase_failed_id = "example12346";
 const coinbase_failed_url = `${coinbase_api}/${coinbase_failed_id}.json`;
 const parallel = process.env.HRAFN_TEST_RESEARCH_SOURCE === "parallel";
 const mixed_live = process.env.HRAFN_TEST_RESEARCH_SOURCE === "mixed_live";
-const live = process.env.HRAFN_TEST_RESEARCH_SOURCE === "parallel_live" || mixed_live;
+const bea_failure_url = process.env.HRAFN_TEST_BEA_FAILURE_URL;
+const live = process.env.HRAFN_TEST_RESEARCH_SOURCE === "parallel_live" || mixed_live || !!bea_failure_url;
 const binance = parallel || process.env.HRAFN_TEST_RESEARCH_SOURCE === "binance_spot";
 const binance_api = "https://data-api.binance.vision/api/v3";
 const candle_start = Date.UTC(2026, 1, 6);
@@ -68,6 +69,16 @@ https.get = (url, options, callback) => {
     void setTimeout(60_000, undefined, { signal: options.signal, ref: false }).catch(error => {
       trace("research_fixture_aborted", target, { phase: "headers" });
       request.emit("error", error);
+    });
+    return request;
+  }
+  if (target === bea_failure_url) {
+    trace("research_fixture_unavailable", target, { status: 503 });
+    queueMicrotask(() => {
+      const response = Readable.from([]);
+      response.statusCode = 503;
+      response.headers = { "content-type": "text/html" };
+      callback(response);
     });
     return request;
   }

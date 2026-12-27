@@ -48,6 +48,80 @@ test("discovery and recovery use only the currently offered methods, without loa
   assert.throws(() => get_session_tool_args_json("read_web_fetch", { page_ref: "c81f1847-d425-4383-aa54-0b79d40641b5", known_at_ms: 0 }));
 });
 
+test("BEA search and detail keep feed claims, embargo and modification separate", async t => {
+  t.mock.method(Date, "now", () => Date.UTC(2026, 10, 3));
+  const origin = "https://www.bea.gov";
+  const path = "/news/2026/personal-income-and-outlays-september-2026";
+  const canonical = `${origin}${path}`;
+  const feed_url = "https://apps.bea.gov/rss/rss.xml";
+  const channel = `<rss><channel><pubDate>Fri, 30 Oct 2026 08:30:00 EDT</pubDate>
+    <item name="Personal Income and Outlays"><title>Personal Income and Outlays</title>
+    <link>www.bea.gov${path}</link><guid isPermaLink="true">${canonical}</guid>
+    <description><![CDATA[<p>PCE price index rose.</p>]]></description>
+    <pubDate>Thu, 29 Oct 2026 08:30:00 EDT</pubDate></item>
+    <item><title>Unverified</title><link>${canonical}-other</link><guid isPermaLink="true">${canonical}</guid></item>
+    </channel></rss>`;
+  const embargo = "EMBARGOED UNTIL RELEASE AT 8:30 a.m. EDT, Thursday, October 29, 2026";
+  const html = `<link rel="canonical" href="${canonical}"><article about="${path}">
+    <div class="field--name-field-release-date">${embargo}</div>
+    <div class="col-md-12 release-body"><div class="field--name-body field--item">
+    <p>PCE increased.</p><div><table><tr><td>Table value</td></tr></table></div><p>Last paragraph.</p>
+    </div></div><div id="menu1">Attachment list</div></article>
+    <div class="date-info">Page last modified on 11/2/26</div>`;
+  const requests: string[] = [];
+  const read = async (target: string) => {
+    requests.push(target);
+    if (target === feed_url) return channel;
+    assert.equal(target, canonical);
+    return html;
+  };
+  const published_at_ms = Date.UTC(2026, 9, 29, 12, 30);
+  // Nov 2 UTC still falls on Nov 1 in New York.
+  const known_at_ms = Date.UTC(2026, 10, 2, 2);
+  const search = await read_public_research({ tool_name: "web_search", args: { source: "bea", query: "outlays pce", known_at_ms } }, signal, read);
+  assert.ok("items" in search);
+  assert.deepEqual(requests.splice(0), [feed_url]);
+  assert.equal(search.items.length, 1);
+  assert.equal(search.items[0]!.url, canonical);
+  assert.equal(search.items[0]!.matched_in, "title_and_feed_summary");
+  assert.equal(search.items[0]!.published_at_ms, published_at_ms);
+  const fetch = { tool_name: "web_fetch", args: { url: canonical, known_at_ms } } as const;
+  const page = await read_public_research(fetch, signal, read);
+  assert.ok("text" in page);
+  assert.deepEqual(requests.splice(0), [feed_url, canonical]);
+  assert.equal(page.text, "PCE increased. Table value Last paragraph.");
+  assert.equal(page.item.publication, "by_cutoff");
+  assert.equal(page.item.latest_update, "after_cutoff");
+  assert.equal(page.item.updated_at_ms, null);
+  assert.equal(page.item.freshness?.availability, "unverified");
+  assert.equal(page.item.freshness.updated_on, "2026-11-02");
+  assert.deepEqual(page.item.freshness.publication_claims, [
+    { field: "bea_rss_pub_date", at_ms: published_at_ms, on: null },
+    { field: "bea_release_embargo", at_ms: published_at_ms, on: "2026-10-29" },
+  ]);
+  const later_cutoff = await read_public_research({ ...fetch, args: { ...fetch.args, known_at_ms: Number.MAX_SAFE_INTEGER } },
+    signal, async target => target === feed_url ? channel : html);
+  assert.ok("item" in later_cutoff);
+  assert.equal(later_cutoff.item.latest_update, "unknown");
+  const conflict = await read_public_research(fetch, signal, async target => target === feed_url ? channel : html.replace("8:30", "9:30"));
+  assert.ok("item" in conflict);
+  assert.equal(conflict.item.published_at_ms, null);
+  assert.equal(conflict.item.freshness?.publication_conflict, true);
+  const missing_time = await read_public_research(fetch, signal, async target => target === feed_url
+    ? channel.replace("Thu, 29 Oct 2026 08:30:00 EDT", "not a timestamp") : html);
+  assert.ok("item" in missing_time);
+  assert.equal(missing_time.item.published_at_ms, null);
+  assert.equal(missing_time.item.freshness?.publication_claims[1]?.at_ms, published_at_ms);
+  const wrong_page = await read_public_research(fetch, signal, async target => target === feed_url ? channel : html.replace(canonical, `${canonical}-other`));
+  assert.ok("error" in wrong_page && wrong_page.error === "source_unavailable");
+  const missing = await read_public_research({ ...fetch, args: { ...fetch.args, url: `${canonical}-other` } }, signal, read);
+  assert.ok("error" in missing && missing.error === "item_unavailable");
+  assert.deepEqual(requests.splice(0), [feed_url]);
+  const unsupported = await read_public_research({ ...fetch, args: { ...fetch.args, url: `${canonical}?redirect=1` } }, signal, read);
+  assert.ok("error" in unsupported && unsupported.error === "unsupported_url");
+  assert.deepEqual(requests, []);
+});
+
 test("search stays local and bounded while WebFetch retains the full extracted observation", async () => {
   const requests: string[] = [];
   const read = async (target: string) => {

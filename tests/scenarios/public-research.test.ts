@@ -150,6 +150,137 @@ test("Session Agent discovers and loads a skill, keeps the goal and receives pub
   last.send([{ type: "text", text: `事后资料 ${url}` }], "end_turn");
 });
 
+test("Session Agent verifies live BEA publication, revision and paged evidence",
+  { skip: process.env.HRAFN_TEST_BEA_RESEARCH !== "1" }, async t => {
+    const app = await create_core_fixture_for_tests(t);
+    const llm = await start_model_for_tests(t);
+    const runtime = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+    const origin = "https://www.bea.gov/news/2026/";
+    const pce_url = `${origin}personal-income-and-outlays-october-2026`;
+    const gdp_url = `${origin}gdp-third-estimate-industries-corporate-profits-state-gdp-and-state-personal-income-3rd`;
+    const unavailable_url = `${origin}personal-income-and-outlays-november-2026`;
+    const core = await app.start({ ...runtime, NODE_OPTIONS: "--import=./tests/scenarios/public-research-transport.mjs",
+      HRAFN_TEST_BEA_FAILURE_URL: unavailable_url }, "src/bootstrap/role-process.ts");
+    app.launch({ ...runtime, ...llm.env }, undefined, "agent");
+    const created = await app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name: "BEA research" } });
+    const { session_ref } = z.object({ session_ref: z.uuid() }).parse(await created.json());
+    const scope = `session:${session_ref}`;
+    const goal = "以 2026-11-26 15:00 UTC 为决策截止，核对美国 10 月 PCE 和第三季度 GDP 第三次估计，区分事后资料并读完提取正文。";
+    assert.equal((await app.api(`/v1/messages?scope=${scope}`, { method: "POST", id: randomUUID(), body: { text: goal } })).status, 201);
+    const first = await llm.next(0);
+    assert.match(first.body.system, /Select bea for U.S. PCE inflation, GDP/);
+    assert.match(first.body.system, /A later modification date makes the current page unsuitable/);
+    first.send([tool("discover", "tool_search", { query: "美国经济分析局" }), tool("methods", "tool_search", { query: "event_analysis" })]);
+    const get_results = (reply: Awaited<ReturnType<typeof llm.next>>) => results.parse(reply.body.messages.at(-1)?.content);
+    async function next(turn: number) {
+      await wait_for_for_tests(() => llm.requests.length > turn, 16_000);
+      return llm.next(turn);
+    }
+    const discovered = await next(1);
+    const [tools, methods] = get_results(discovered);
+    const web_search = tools!.content.matches.find((match: { name: string }) => match.name === "web_search");
+    assert.ok(web_search?.input_schema.properties.source.enum.includes("bea"));
+    const [method] = methods!.content.matches.find((match: { name: string }) => match.name === "load_skill").skills;
+    assert.equal(method.version, 4);
+    const known_at_ms = Date.UTC(2026, 10, 26, 15);
+    discovered.send([tool("method", "load_skill", { skill: method.skill, version: method.version }),
+      tool("search-pce", "web_search", { source: "bea", query: "pce october 2026", known_at_ms }),
+      tool("search-gdp", "web_search", { source: "bea", query: "gdp third estimate 3rd quarter 2026", known_at_ms })]);
+    const found = await next(2);
+    const [loaded, pce_result, gdp_result] = get_results(found);
+    assert.match(loaded!.content.instructions, /bea for U.S. PCE inflation and GDP/);
+    const pce_search = web_result.parse(pce_result!.content);
+    const gdp_search = web_result.parse(gdp_result!.content);
+    assert.ok("items" in pce_search && "items" in gdp_search);
+    assert.equal(pce_search.feed_url, "https://apps.bea.gov/rss/rss.xml");
+    const pce_hit = pce_search.items.find(item => item.url === pce_url);
+    const gdp_hit = gdp_search.items.find(item => item.url === gdp_url);
+    assert.ok(pce_hit && gdp_hit, JSON.stringify({ pce_search, gdp_search }));
+    assert.equal(pce_hit.matched_in, "title_and_feed_summary");
+    assert.equal(pce_hit.freshness?.availability, "unverified");
+    assert.equal(gdp_hit.freshness?.availability, "publication_after_cutoff");
+    found.send([tool("fetch-pce", "web_fetch", { url: pce_hit.url, known_at_ms }),
+      tool("fetch-gdp", "web_fetch", { url: gdp_hit.url, known_at_ms }),
+      tool("unavailable", "web_fetch", { url: unavailable_url, known_at_ms })]);
+    let turn = 3;
+    let reply = await next(turn);
+    const [pce_detail, gdp_detail, unavailable] = get_results(reply);
+    const pce = web_fetch_page.parse(pce_detail!.content);
+    const gdp = web_fetch_page.parse(gdp_detail!.content);
+    assert.equal(unavailable!.content.error, "source_unavailable");
+    assert.match(core.stdout, /"kind":"research_fixture_unavailable".*"status":503/);
+    assert.equal(pce.item.published_at_ms, Date.UTC(2026, 10, 25, 13, 30));
+    assert.equal(pce.item.publication, "by_cutoff");
+    assert.equal(pce.item.updated_at_ms, null);
+    assert.equal(pce.item.freshness?.updated_on, "2026-12-09");
+    assert.equal(pce.item.latest_update, "after_cutoff");
+    assert.equal(pce.item.freshness.availability, "unverified");
+    assert.match(pce.text, /PCE price index/i);
+    assert.equal(gdp.item.publication, "after_cutoff");
+    assert.equal(gdp.item.freshness?.availability, "publication_after_cutoff");
+    for (const page of [pce, gdp]) {
+      assert.ok(page.observed_after_cutoff && page.untrusted);
+      assert.equal(page.known_at_ms, known_at_ms);
+      assert.equal(page.source, "bea");
+      assert.deepEqual(page.item.freshness?.publication_claims.map(claim => [claim.field, claim.at_ms]),
+        [["bea_rss_pub_date", page.item.published_at_ms], ["bea_release_embargo", page.item.published_at_ms]]);
+    }
+    assert.ok(gdp.truncated);
+    assert.equal(gdp.coverage.end, 8000);
+    const pages = [gdp];
+    let page = gdp;
+    while (page.coverage.next_page_ref) {
+      reply.send([tool(`next-${turn}`, "read_web_fetch", { page_ref: page.coverage.next_page_ref })]);
+      reply = await next(++turn);
+      const continuation = web_fetch_page.parse(get_results(reply)[0]!.content);
+      assert.equal(continuation.coverage.start, page.coverage.end);
+      assert.equal(continuation.coverage.snapshot_ref, gdp.coverage.snapshot_ref);
+      assert.equal(continuation.retrieved_at_ms, gdp.retrieved_at_ms);
+      assert.equal(continuation.known_at_ms, known_at_ms);
+      assert.deepEqual(continuation.item, gdp.item);
+      pages.push(continuation);
+      page = continuation;
+    }
+    const body = pages.map(entry => entry.text).join("");
+    assert.ok(page.coverage.end_of_body);
+    assert.equal(body.length, gdp.coverage.total);
+    assert.match(body, /Real gross domestic product.*4\.3 percent/i);
+    assert.doesNotMatch(body, /Download Acrobat Reader|Page last modified on/);
+    const unseen = `${origin}hrafn-unlisted-release`;
+    reply.send([tool("unlisted", "web_fetch", { url: unseen, known_at_ms }),
+      tool("unsupported", "web_fetch", { url: `${gdp_url}?download=1`, known_at_ms }),
+      tool("unrelated", "read_web_fetch", { page_ref: randomUUID() })]);
+    const denied = await next(++turn);
+    const [unlisted, unsupported, unrelated] = get_results(denied);
+    assert.equal(unlisted!.content.error, "item_unavailable");
+    assert.equal(unsupported!.content.error, "unsupported_url");
+    assert.deepEqual(unrelated!.content, { kind: "rejected", reason: "invalid_reference" });
+    assert.ok(!core.stdout.includes(unseen) && !core.stdout.includes(`${gdp_url}?download=1`));
+    assert.ok(JSON.stringify(denied.body.messages[0]).includes(goal));
+    const answer = `PCE 正文经截止后修改，GDP 公告晚于截止。已读完本次取得的 GDP HTML 正文。${gdp_url}`;
+    denied.send([{ type: "text", text: answer }], "end_turn");
+    using db = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
+    await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM outbox_messages WHERE status='sent' AND content_json->>'$.text'=?").get(answer));
+    const history = await app.api(`/v1/sessions/${session_ref}/messages?limit=10`);
+    assert.equal(history.status, 200);
+    const data = await history.json() as SessionMessagesPage;
+    const receipts = data.messages[0]?.evidence?.web_sources;
+    const gdp_receipt = receipts?.find(({ receipt }) => "item" in receipt && receipt.item.url === gdp_url)?.receipt;
+    assert.ok(gdp_receipt && "characters_read" in gdp_receipt && gdp_receipt.coverage?.complete);
+    assert.deepEqual(gdp_receipt.coverage.ranges, [[0, body.length]]);
+    assert.deepEqual(gdp_receipt.item, gdp.item);
+    assert.ok(receipts?.some(({ receipt }) => "error" in receipt && receipt.error === "source_unavailable"));
+    assert.doesNotMatch(JSON.stringify(receipts), /retained_tail|next_page_ref|"text":/);
+    if (process.env.HRAFN_TEST_BEA_HISTORY) {
+      await writeFile(process.env.HRAFN_TEST_BEA_HISTORY, JSON.stringify(data), { mode: 0o600 });
+    }
+    for (const result of [pce, gdp]) {
+      t.diagnostic(`BEA ${result.item.url} ${JSON.stringify({ retrieved_at_ms: result.retrieved_at_ms, known_at_ms,
+        publication: result.item.publication, latest_update: result.item.latest_update, freshness: result.item.freshness })}`);
+    }
+    t.diagnostic(`BEA GDP coverage ${pages.map(entry => `[${entry.coverage.start},${entry.coverage.end})`).join(" ")} of ${body.length}, EOF=true`);
+  });
+
 test("Session Agent reads a live ECB statement through EOF", { skip: process.env.HRAFN_TEST_ECB_RESEARCH !== "1" }, t =>
   read_live_release_for_tests(t, "ecb"));
 
@@ -298,9 +429,9 @@ async function read_coinbase_for_tests(t: import("node:test").TestContext, fixtu
   const [method_tool] = methods!.content.matches;
   assert.equal(method_tool.name, "load_skill");
   assert.equal(method_tool.skills[0].skill, "event_analysis");
-  assert.equal(method_tool.skills[0].version, 3);
+  assert.equal(method_tool.skills[0].version, 4);
   const known_at_ms = Date.UTC(2020, 0, 1);
-  discovered.send([tool("method", "load_skill", { skill: "event_analysis", version: 3 }),
+  discovered.send([tool("method", "load_skill", { skill: "event_analysis", version: 4 }),
     tool("search", "web_search", { source: "coinbase", known_at_ms, ...(fixture_body && { query: "funding" }) })]);
   await wait_for_for_tests(() => llm.requests.length > 2, 12_000);
   const found = await llm.next(2);

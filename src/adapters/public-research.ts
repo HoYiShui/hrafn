@@ -13,10 +13,12 @@ const feeds = {
   coinbase: "https://status.coinbase.com/api/v2/incidents.json",
   boc: "https://www.bankofcanada.ca/content_type/press-releases/feed/",
   ecb: "https://www.ecb.europa.eu/rss/press.html",
+  bea: "https://apps.bea.gov/rss/rss.xml",
 };
 const fed_release = /^https:\/\/www\.federalreserve\.gov\/newsevents\/pressreleases\/monetary\d{8}[a-z]\.htm$/;
 const ecb_release = /^https:\/\/www\.ecb\.europa\.eu\/press\/(?:pr\/date\/\d{4}\/html\/ecb\.(?:pr|mp)|press_conference\/monetary-policy-statement\/\d{4}\/html\/ecb\.is)\d{6}(?:_\d+)?~[a-f0-9]{10}\.en\.html$/;
 const boc_release = /^https:\/\/www\.bankofcanada\.ca\/(\d{4})\/(\d{2})\/fad-press-release-\1-\2-(\d{2})\/$/;
+const bea_release = /^https:\/\/www\.bea\.gov\/news\/\d{4}\/[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const kraken_incident = /^https:\/\/status\.kraken\.com\/incidents\/[a-z0-9]{12}$/;
 const coinbase_incident = /^https:\/\/status\.coinbase\.com\/incidents\/[a-z0-9]{12}$/;
 const coinbase_incident_api = /^https:\/\/status\.coinbase\.com\/api\/v2\/incidents\/[a-z0-9]{12}\.json$/;
@@ -24,6 +26,7 @@ const coinbase_incident_api = /^https:\/\/status\.coinbase\.com\/api\/v2\/incide
 function get_web_source(url: string) {
   if (fed_release.test(url)) return "fed";
   if (ecb_release.test(url)) return "ecb";
+  if (bea_release.test(url)) return "bea";
   const boc = boc_release.exec(url);
   if (boc && iso_date.safeParse(`${boc[1]}-${boc[2]}-${boc[3]}`).success) return "boc";
   if (kraken_incident.test(url)) return "kraken";
@@ -53,9 +56,10 @@ async function read_public_document(url: string, signal: AbortSignal, agent: Age
 }
 
 // A local DNS proxy can synthesize 198.18.0.0/15. Never connect to it. Only the
-// fixed feed names may be re-resolved, with authenticated DNS over HTTPS and no query text.
+// fixed source names may be re-resolved, with authenticated DNS over HTTPS and no query text.
 export async function resolve_feed_address(host: string, address: string, signal: AbortSignal) {
-  if (![...Object.values(feeds), ...Object.values(public_market_feeds)].some(url => new URL(url).hostname === host)) throw new Error("Unknown feed");
+  if (host !== "www.bea.gov" && ![...Object.values(feeds), ...Object.values(public_market_feeds)]
+    .some(url => new URL(url).hostname === host)) throw new Error("Unknown feed");
   if (is_public_address(address)) return address;
   if (!isIPv4(address) || !/^198\.(18|19)\./.test(address)) throw new Error("Unavailable source");
   const url = `https://cloudflare-dns.com/dns-query?name=${host}&type=A`;
@@ -67,7 +71,7 @@ export async function resolve_feed_address(host: string, address: string, signal
 }
 
 function request_public_document(url: string, signal: AbortSignal, agent: Agent | false) {
-  const allowed = url === feeds.fed || url === feeds.ecb || url === feeds.boc ? ["application/rss+xml", "application/xml", "text/xml"]
+  const allowed = url === feeds.fed || url === feeds.ecb || url === feeds.boc || url === feeds.bea ? ["application/rss+xml", "application/xml", "text/xml"]
     : url === feeds.kraken || url === feeds.coinbase || coinbase_incident_api.test(url)
       || url === public_market_feeds.blocks || url.startsWith("https://api.bybit.com/v5/market/")
       || url === public_market_feeds.binance_spot_tickers || url.startsWith(`${public_market_feeds.binance_spot_depth}?`)
@@ -180,34 +184,83 @@ function read_boc_release(html: string, url: string) {
     claim: { field: "boc_page_publication_date", at_ms: null, on: iso_date.safeParse(published).data ?? null } as const };
 }
 
-type PublicationClaim = z.infer<typeof publication_claim>;
+function get_bea_release_url(link: string) {
+  // Some BEA RSS items omit the scheme on publisher links.
+  return link.startsWith("www.bea.gov/news/") ? `https://${link}` : link;
+}
 
-function list_releases(xml: string, source: "fed" | "ecb" | "boc") {
+function get_bea_rss_time(value: string) {
+  return get_rss_time(value.replace(/ EST$/, " -0500").replace(/ EDT$/, " -0400"));
+}
+
+function get_bea_release_body(article: string) {
+  const start = /<div\b[^>]*\bclass=["'][^"']*\brelease-body\b[^"']*["'][^>]*>\s*<div\b[^>]*\bclass=["'][^"']*\bfield--name-body\b[^"']*["'][^>]*>/i.exec(article);
+  if (!start) return "";
+  const contents = article.slice(start.index + start[0].length);
+  let depth = 1;
+  for (const tag of contents.matchAll(/<(\/?)div\b[^>]*>/gi)) {
+    depth += tag[1] ? -1 : 1;
+    if (depth === 0) return get_plain_text(contents.slice(0, tag.index));
+  }
+  return "";
+}
+
+function read_bea_release(html: string, url: string) {
+  html = html.replace(/<!--[\s\S]*?-->|<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, " ");
+  const canonical = html.match(/<link\s+rel=["']canonical["']\s+href=["']([^"']+)["']/i)?.[1];
+  const article = html.match(/<article\b[^>]*\babout=["']([^"']+)["'][^>]*>([\s\S]*?)<\/article>/i);
+  if (canonical !== url || !article || article[1] !== new URL(url).pathname) throw new Error("Mismatched BEA release");
+  const content = article[2]!;
+  const text = get_bea_release_body(content);
+  if (!text) throw new Error("Missing BEA release body");
+  const header = get_plain_text(content.match(/<div\b[^>]*\bclass=["'][^"']*\bfield--name-field-release-date\b[^"']*["'][^>]*>([\s\S]*?)<\/div>/i)?.[1] ?? "");
+  const embargo = /^EMBARGOED UNTIL RELEASE AT (1[0-2]|[1-9]):([0-5]\d) ([ap])\.m\. (EST|EDT), (\w+), (\w+) (\d{1,2}), (\d{4})$/i.exec(header);
+  const on = embargo ? get_calendar_day(embargo[8]!, months.indexOf(embargo[6]!), embargo[7]!) : null;
+  const hour = embargo ? Number(embargo[1]) % 12 + (embargo[3]?.toLowerCase() === "p" ? 12 : 0) : null;
+  const at_ms = embargo && on ? get_bea_rss_time(`${embargo[5]!.slice(0, 3)}, ${embargo[7]} ${embargo[6]!.slice(0, 3)} ${embargo[8]} ${String(hour).padStart(2, "0")}:${embargo[2]}:00 ${embargo[4]!.toUpperCase()}`) : null;
+  const modified = html.match(/<div\b[^>]*\bclass=["']date-info["'][^>]*>\s*Page last modified on (\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})\s*<\/div>/i);
+  const modified_year = modified?.[3];
+  const updated_on = modified_year ? get_calendar_day(modified_year.length === 2 ? `20${modified_year}` : modified_year,
+    Number(modified[1]) - 1, modified[2]!) : null;
+  return { text, updated_on, claim: { field: "bea_release_embargo", at_ms, on } as const };
+}
+
+type PublicationClaim = z.infer<typeof publication_claim>;
+type ReleaseSource = "fed" | "ecb" | "boc" | "bea";
+
+function list_releases(xml: string, source: ReleaseSource) {
   if (source === "boc") {
     // RSS 1.0 has a channel timestamp and sibling items. Only an item's own dc:date applies.
     const items = xml.match(/<rdf:RDF\b[^>]*>\s*<channel\b[^>]*>[\s\S]*?<\/channel>([\s\S]*)<\/rdf:RDF>\s*$/)?.[1];
     if (items === undefined || items.match(/<item\b/g)?.length !== items.match(/<\/item>/g)?.length) throw new Error("Incomplete feed");
     xml = items;
-  } else if (!xml.includes("</rss>") || (source === "ecb" && !/<rss\b[^>]*>\s*<channel>[\s\S]*<\/channel>\s*<\/rss>\s*$/.test(xml))) {
+  } else if (!xml.includes("</rss>") || ((source === "ecb" || source === "bea")
+    && !/<rss\b[^>]*>\s*<channel>[\s\S]*<\/channel>\s*<\/rss>\s*$/.test(xml))) {
     throw new Error("Incomplete feed");
   }
-  const rows = new Map<string, { title: string; url: string; publication_claims: PublicationClaim[] }>();
-  const entries = source === "boc" ? /<item\s+rdf:about=["']([^"']+)["']\s*>[\s\S]*?<\/item>/g : /<item>[\s\S]*?<\/item>/g;
+  const rows = new Map<string, { title: string; url: string; publication_claims: PublicationClaim[]; summary?: string }>();
+  const entries = source === "boc" ? /<item\s+rdf:about=["']([^"']+)["']\s*>[\s\S]*?<\/item>/g
+    : source === "bea" ? /<item\b[^>]*>[\s\S]*?<\/item>/g : /<item>[\s\S]*?<\/item>/g;
+  if (source === "bea" && xml.match(/<item\b/g)?.length !== xml.match(/<\/item>/g)?.length) throw new Error("Incomplete feed");
   for (const [body, about] of xml.matchAll(entries)) {
-    const field = (name: string) => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(body)?.[1]?.trim()
+    const field = (name: string) => new RegExp(`<${name}${name === "guid" ? "\\s+isPermaLink=[\"']true[\"']" : ""}>([\\s\\S]*?)</${name}>`).exec(body)?.[1]?.trim()
       .replace(/^<!\[CDATA\[([\s\S]*)\]\]>$/, "$1") ?? "";
     const link = field("link");
     // ECB's RSS uses a double slash before /press. Normalize only the fixed origin in publisher links.
-    const url = source === "ecb" ? link.replace(/^https:\/\/www\.ecb\.europa\.eu\/\//, "https://www.ecb.europa.eu/") : link;
+    const url = source === "ecb" ? link.replace(/^https:\/\/www\.ecb\.europa\.eu\/\//, "https://www.ecb.europa.eu/")
+      : source === "bea" ? get_bea_release_url(link) : link;
+    if (source === "bea" && (!bea_release.test(url) || get_bea_release_url(field("guid")) !== url)) continue;
     if (source === "ecb" && !ecb_release.test(url)) continue;
     if (source === "boc" && (url !== about || get_web_source(url) !== "boc")) continue;
     const title = get_plain_text(field("title"));
     if ((source === "fed" && !fed_release.test(url)) || !title) throw new Error("Unexpected release");
     const claim: PublicationClaim = source === "boc"
       ? { field: "boc_rss_dc_date", at_ms: get_time(field("dc:date")), on: null }
-      : { field: source === "ecb" ? "ecb_rss_pub_date" : "fed_rss_pub_date", at_ms: get_rss_time(field("pubDate")), on: null } as const;
+      : source === "bea" ? { field: "bea_rss_pub_date", at_ms: get_bea_rss_time(field("pubDate")), on: null }
+      : { field: source === "ecb" ? "ecb_rss_pub_date" : "fed_rss_pub_date", at_ms: get_rss_time(field("pubDate")), on: null };
     const row = rows.get(url);
-    if (!row) rows.set(url, { title, url, publication_claims: [claim] });
+    if (!row) rows.set(url, { title, url, publication_claims: [claim],
+      ...(source === "bea" ? { summary: get_plain_text(field("description")) } : {}) });
     else if (claim.at_ms !== null && !row.publication_claims.some(previous => previous.at_ms === claim.at_ms)) {
       // Two distinct feed timestamps are enough to establish a conflict.
       row.publication_claims = [...row.publication_claims.filter(previous => previous.at_ms !== null), claim].slice(0, 2);
@@ -250,8 +303,10 @@ function read_coinbase_incident(json: string, entry: ReturnType<typeof build_inc
 }
 
 type ResearchRow = ReturnType<typeof list_releases>[number] | ReturnType<typeof list_incidents>[number];
-type ReleasePage = ReturnType<typeof read_fed_release> | ReturnType<typeof read_ecb_release> | ReturnType<typeof read_boc_release>;
+type ReleasePage = ReturnType<typeof read_fed_release> | ReturnType<typeof read_ecb_release>
+  | ReturnType<typeof read_boc_release> | ReturnType<typeof read_bea_release>;
 const boc_date = new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Toronto", year: "numeric", month: "2-digit", day: "2-digit" });
+const bea_date = new Intl.DateTimeFormat("sv-SE", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" });
 const ecb_date = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Berlin", year: "numeric", month: "2-digit", day: "2-digit" });
 
 function get_publication(row: ResearchRow, page?: ReleasePage) {
@@ -265,6 +320,8 @@ function get_publication(row: ResearchRow, page?: ReleasePage) {
       publication_conflict = Math.floor(feed_time / 60_000) !== Math.floor(at_ms / 60_000);
     } else if (on && field === "boc_page_publication_date") {
       publication_conflict = boc_date.format(feed_time) !== on;
+    } else if (on && field === "bea_release_embargo") {
+      publication_conflict = bea_date.format(feed_time) !== on;
     } else if (on && field === "ecb_page_publication_date") {
       publication_conflict = ecb_date.format(feed_time) !== on;
     } else if (on) {
@@ -293,8 +350,12 @@ function describe_item(row: ResearchRow, known_at_ms: number | null, retrieved_a
   const publication = get_cutoff_timing(published_at_ms, known_at_ms);
   const availability = known_at_ms === null ? "no_cutoff" : retrieved_at_ms <= known_at_ms ? "observed_by_cutoff"
     : publication === "after_cutoff" ? "publication_after_cutoff" : "unverified";
+  // A cutoff at least a UTC day after the stated date cannot fall on an earlier New York day.
+  const updated_after_cutoff = !update_conflict && page?.claim.field === "bea_release_embargo"
+    && known_at_ms !== null && updated_on !== null && known_at_ms < Date.parse(updated_on) + 86_400_000
+    && updated_on > bea_date.format(known_at_ms);
   return { title, url, published_at_ms, updated_at_ms, publication,
-    latest_update: get_cutoff_timing(update_conflict ? null : updated_at_ms, known_at_ms),
+    latest_update: updated_after_cutoff ? "after_cutoff" : get_cutoff_timing(update_conflict ? null : updated_at_ms, known_at_ms),
     freshness: { event_at_ms, updated_on, publication_claims, publication_conflict, update_conflict, availability } };
 }
 
@@ -303,6 +364,11 @@ function get_search_match(row: ResearchRow, terms: string[]) {
   const title = row.title.toLowerCase();
   const updates = row.updates.map(update => update.text).join(" ").toLowerCase();
   if (terms.every(term => title.includes(term))) return "title";
+  if ("summary" in row && row.summary) {
+    const summary = row.summary.toLowerCase();
+    if (terms.every(term => summary.includes(term))) return "feed_summary";
+    if (terms.every(term => title.includes(term) || summary.includes(term))) return "title_and_feed_summary";
+  }
   if (terms.every(term => updates.includes(term))) return "current_updates";
   return terms.every(term => title.includes(term) || updates.includes(term)) ? "title_and_current_updates" : undefined;
 }
@@ -327,7 +393,7 @@ export async function read_public_research(request: PublicResearchRequest, signa
   const feed_url = feeds[source];
   const known_at_ms = args.known_at_ms ?? null;
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(public_source_read_timeout_ms)]);
-  // The verified feed and detail share an origin. Keep their socket local to this read.
+  // Keep sockets local to this read. Sources with a shared feed/detail origin can reuse a socket.
   const agent = !read && research_tool === "web_fetch" && source !== "kraken" ? new Agent({ keepAlive: true }) : null;
   const read_document = read ?? ((url: string, signal: AbortSignal) => read_public_document(url, signal, agent ?? false));
   function observation(retrieved_at_ms: number) {
@@ -339,7 +405,7 @@ export async function read_public_research(request: PublicResearchRequest, signa
     const body = await read_document(feed_url, deadline);
     let retrieved_at_ms = Date.now();
     const rows = source === "kraken" || source === "coinbase" ? list_incidents(body, source) : list_releases(body, source);
-    if (!rows.length && source === "fed") throw new Error("Missing feed items");
+    if (!rows.length && (source === "fed" || source === "bea")) throw new Error("Missing feed items");
     if ("source" in args) {
       const terms = args.query?.trim().toLowerCase().split(/\s+/) ?? [];
       const hits = rows.flatMap(row => {
@@ -363,7 +429,8 @@ export async function read_public_research(request: PublicResearchRequest, signa
     } else {
       const html = await read_document(row.url, deadline);
       retrieved_at_ms = Date.now();
-      page = source === "boc" ? read_boc_release(html, row.url) : source === "ecb" ? read_ecb_release(html) : read_fed_release(html);
+      page = source === "bea" ? read_bea_release(html, row.url) : source === "boc" ? read_boc_release(html, row.url)
+        : source === "ecb" ? read_ecb_release(html) : read_fed_release(html);
     }
     const text = page?.text ?? row.updates.map(update =>
       `published_at_ms=${update.published_at_ms ?? "unknown"} updated_at_ms=${update.updated_at_ms ?? "unknown"}: ${update.text}`).join("\n");
