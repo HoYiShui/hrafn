@@ -58,6 +58,25 @@ function open_source_for_tests(path: string, schema_sql = schema): DatabaseSync 
   return db;
 }
 
+// Historical snapshots precede the research queue. Seed the exact old event and
+// driver pair, then replay the same id through current ingress after migration.
+function seed_legacy_input_for_tests(db: DatabaseSync): InboundReceipt {
+  assert.equal(db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='research'").get(), undefined);
+  db.prepare(`INSERT INTO inbox_events (id,scope_id,source,source_event_id,kind,seq,payload_json,
+    principal_json,schema_version,received_at,semantic_status)
+    VALUES ('legacy-input',?,?,'synthetic-source-event-1','user_message',1,?,?,1,?,'pending')`)
+    .run(grant.scope_ref, grant.source, payload, JSON.stringify(grant.principal), now);
+  db.prepare(`INSERT INTO jobs (id,kind,scope_id,dedupe_key,payload_json,schema_version,
+    status,available_at,max_attempts,created_at) VALUES ('legacy-driver','session_driver',?,
+    'session_driver:legacy-input','{}',1,'queued',?,1,?)`).run(grant.scope_ref, now, now);
+  const received = ingress_operations.get_inbound_receipt.run(db, {
+    authorization: grant, source_event_id: 'synthetic-source-event-1',
+  });
+  assert.equal(received.kind, "accepted");
+  assert.equal(received.seq, 1);
+  return received;
+}
+
 function record_input_for_tests(db: DatabaseSync, seq: number): InboundReceipt {
   const result = ingress_operations.record_inbound_event.run(db, {
     authorization: grant,
@@ -132,6 +151,13 @@ function get_unfinished_work_for_tests(db: DatabaseSync) {
     watches: db.prepare("SELECT * FROM watches ORDER BY id").all(),
     outbox: db.prepare("SELECT * FROM outbox_messages ORDER BY id").all(),
   };
+}
+
+function verify_upgraded_work_for_tests(db: DatabaseSync, original: ReturnType<typeof get_unfinished_work_for_tests>, receipt: InboundReceipt) {
+  assert.deepEqual(record_input_for_tests(db, receipt.seq), receipt);
+  assert.deepEqual(get_unfinished_work_for_tests(db), {
+    ...original, jobs: original.jobs.map(row => Object.assign(Object.create(null), row, { research: 0 })),
+  });
 }
 
 function exercise_recovery_for_tests() {
@@ -338,7 +364,7 @@ test("exact pre-market v1 backups and exports preserve the old schema while rest
   {
     using db = open_source_for_tests(paths.source, pre_market_schema);
     db.exec("BEGIN IMMEDIATE");
-    receipt = record_input_for_tests(db, 1);
+    receipt = seed_legacy_input_for_tests(db);
     seed_unfinished_work_for_tests(db, receipt);
     db.exec("COMMIT");
     original_work = get_unfinished_work_for_tests(db);
@@ -407,7 +433,7 @@ test("exact pre-market v1 backups and exports preserve the old schema while rest
   assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 1);
   assert.equal(db.prepare("PRAGMA journal_mode").get()?.journal_mode, "delete");
   assert.equal(db.prepare("SELECT id FROM inbox_events").get()?.id, receipt.event_ref);
-  assert.deepEqual(get_unfinished_work_for_tests(db), original_work);
+  verify_upgraded_work_for_tests(db, original_work, receipt);
 });
 
 for (const [generation, legacy_schema] of [
@@ -423,7 +449,7 @@ for (const [generation, legacy_schema] of [
     {
       using db = open_source_for_tests(paths.backup, legacy_schema);
       db.exec("BEGIN IMMEDIATE");
-      receipt = record_input_for_tests(db, 1);
+      receipt = seed_legacy_input_for_tests(db);
       seed_unfinished_work_for_tests(db, receipt);
       db.exec("COMMIT");
       original_work = get_unfinished_work_for_tests(db);
@@ -460,7 +486,7 @@ for (const [generation, legacy_schema] of [
       assert.deepEqual(db.prepare(trigger).get(), expected.prepare(trigger).get());
       assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 1);
       assert.equal(db.prepare("SELECT id FROM inbox_events").get()?.id, receipt.event_ref);
-      assert.deepEqual(get_unfinished_work_for_tests(db), original_work);
+      verify_upgraded_work_for_tests(db, original_work, receipt);
       db.exec("INSERT INTO market_watch_state (watch_id,checked_slot_ms) VALUES ('synthetic-watch',60000)");
       assert.throws(() => db.exec("DELETE FROM market_watch_state"), /preserve Watch sampling state/u);
       assert.equal(db.prepare("SELECT checked_slot_ms FROM market_watch_state").get()?.checked_slot_ms, 60_000);
@@ -496,7 +522,7 @@ test("C2 backup, restore and startup upgrade preserve exchange connections and t
       INSERT INTO preference_requests VALUES ('synthetic-preference','${"c".repeat(64)}',1);
       INSERT INTO preference_changes (scope_key, version, expected_version, request_id, action, key, default_connection, changed_at)
         VALUES ('global',1,0,'synthetic-preference','set','default_connection','synthetic-connection',1000);`);
-    const receipt = record_input_for_tests(db, 1);
+    const receipt = seed_legacy_input_for_tests(db);
     writeFileSync(paths.manifest, JSON.stringify([receipt.event_ref]), { mode: 0o600 });
     db.exec("COMMIT");
     original_rows = read_rows(db);
@@ -542,7 +568,7 @@ test("backup captures a closed pre-market WAL database as a standalone legacy co
   {
     using db = open_source_for_tests(paths.source, pre_market_schema);
     assert.equal(db.prepare("PRAGMA journal_mode").get()?.journal_mode, "wal");
-    receipt = record_input_for_tests(db, 1);
+    receipt = seed_legacy_input_for_tests(db);
   }
   assert.deepEqual(readdirSync(join(root.path, "source")), ["source.sqlite"]);
   const source_bytes = readFileSync(paths.source);
