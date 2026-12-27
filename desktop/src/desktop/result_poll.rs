@@ -85,6 +85,7 @@ impl Desktop {
                 if this
                     .update(cx, |app, cx| {
                         app.poll_results(app.current, cx);
+                        app.poll_review_access(cx);
                         if app.sessions[app.current]
                             .overview
                             .as_mut()

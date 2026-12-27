@@ -4,11 +4,16 @@ use super::{
 };
 use crate::api::{
     CandlePage, DialogueSource,
-    decision_review::{Entry, Query, Snapshot},
+    decision_review::{Entry, OrderRefs, Query, Snapshot},
 };
 use ely_core::primitives::FocusScope;
 use gpui::prelude::FluentBuilder;
 use jiff::Timestamp;
+use std::time::{Duration, Instant};
+
+mod orders;
+
+const REVIEW_ACCESS_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ReviewLink {
@@ -90,7 +95,16 @@ pub(super) struct Review {
     request: Uuid,
     query: Query,
     masked: bool,
+    pane: Pane,
+    next_access_check: Option<Instant>,
     state: State,
+}
+
+#[derive(Clone, Copy, Default)]
+enum Pane {
+    #[default]
+    Timeline,
+    Orders(Option<OrderRefs>),
 }
 
 enum State {
@@ -111,7 +125,7 @@ enum Target {
 
 fn time(ms: i64) -> String {
     Timestamp::from_millisecond(ms)
-        .map(|t| t.strftime("%Y-%m-%d %H:%M:%S").to_string())
+        .map(|t| t.strftime("%Y-%m-%d %H:%M:%S%.3f").to_string())
         .unwrap_or_else(|_| ms.to_string())
 }
 
@@ -123,6 +137,12 @@ impl Review {
                 .as_ref()
                 .is_some_and(|(_, id)| *id == self.session)
             && !session.is_personal()
+    }
+
+    fn schedule_access_check(&mut self) {
+        self.next_access_check = (matches!(self.pane, Pane::Orders(_))
+            && matches!(self.state, State::Timeline(_)))
+        .then(|| Instant::now() + REVIEW_ACCESS_INTERVAL);
     }
 }
 
@@ -199,18 +219,17 @@ impl Desktop {
             return;
         }
         let request = Uuid::new_v4();
+        let previous = self.decision_review.as_ref().filter(|r| r.session == id);
         // Drop every old row, including derived comparisons and source details, before I/O.
         self.decision_review = Some(Review {
-            return_to: self
-                .decision_review
-                .as_ref()
-                .filter(|r| r.session == id)
-                .and_then(|r| r.return_to),
+            return_to: previous.and_then(|r| r.return_to),
             session: id,
             access: session.result_poll.access_generation,
             request,
             query,
             masked,
+            pane: previous.map(|r| r.pane).unwrap_or_default(),
+            next_access_check: None,
             state: State::Loading,
         });
         cx.notify();
@@ -267,6 +286,41 @@ impl Desktop {
                         }
                     }
                 };
+                review.schedule_access_check();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn poll_review_access(&mut self, cx: &mut Context<Self>) {
+        let session = &self.sessions[self.current];
+        let Some(review) = self.decision_review.as_mut().filter(|review| {
+            review.current(session)
+                && review
+                    .next_access_check
+                    .is_some_and(|at| at <= Instant::now())
+        }) else {
+            return;
+        };
+        let Some((client, id)) = session.remote.clone() else {
+            return;
+        };
+        review.next_access_check = None;
+        let (request, query) = (review.request, review.query);
+        let task = cx.background_spawn(async move { client.get_decision_review(id, query) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |app, cx| {
+                let Some(review) = app.decision_review.as_mut().filter(|review| {
+                    review.request == request && review.current(&app.sessions[app.current])
+                }) else {
+                    return;
+                };
+                // A session may remain readable after its account evidence is withdrawn.
+                // Even a successful response replaces the previous evidence at this cutoff.
+                review.state = result.map_or(State::Failed, State::Timeline);
+                review.schedule_access_check();
                 cx.notify();
             });
         })
@@ -289,16 +343,19 @@ impl Desktop {
         let review = self.decision_review.as_mut()?;
         if !review.current(&self.sessions[self.current]) {
             review.state = State::Failed;
+            review.next_access_check = None;
         }
         let p = Palette::get(cx);
         let query = review.query;
         let masked = review.masked;
         let header = row()
             .flex_shrink_0()
-            .h(px(56.))
+            .min_h(px(56.))
+            .flex_wrap()
             .pl(px(92.))
-            .pr(px(20.))
-            .gap(px(12.))
+            .pr(px(16.))
+            .py(px(8.))
+            .gap(px(8.))
             .border_b_1()
             .border_color(rgb(p.border))
             .child(div().font_weight(FontWeight::SEMIBOLD).child("决策时间线"))
@@ -367,8 +424,8 @@ impl Desktop {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(32.))
-            .py(px(16.));
+            .px(px(20.))
+            .py(px(12.));
         body = match &review.state {
             State::Loading => body.child(content.child("正在读取复盘…")),
             State::Failed => body.child(content.child("复盘不可用，请检查连接或访问权限。")),
@@ -440,9 +497,57 @@ impl Desktop {
                                 )
                             }))
                     }));
-                body.child(
+                let ordering = matches!(review.pane, Pane::Orders(_));
+                let content =
                     content
                         .child(filters)
+                        .when(page.order_reviews.is_some() || ordering, |d| {
+                            d.child(
+                                row().gap(px(8.)).flex_wrap().pb(px(12.)).children(
+                                    [
+                                        (
+                                            "review-pane-timeline",
+                                            "时间线",
+                                            Pane::Timeline,
+                                            !ordering,
+                                        ),
+                                        (
+                                            "review-pane-orders",
+                                            "订单对照",
+                                            Pane::Orders(None),
+                                            ordering,
+                                        ),
+                                    ]
+                                    .map(
+                                        |(id, label, pane, selected)| {
+                                            button(p, id, selected).child(label).on_click(
+                                                cx.listener(move |app, _, _, cx| {
+                                                    if selected {
+                                                        return;
+                                                    }
+                                                    if let Some(review) =
+                                                        app.decision_review.as_mut()
+                                                    {
+                                                        review.pane = pane;
+                                                    }
+                                                    app.load_review(
+                                                        query,
+                                                        masked,
+                                                        Target::Timeline,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                        },
+                                    ),
+                                ),
+                            )
+                        });
+                body.child(match review.pane {
+                    Pane::Orders(selected) => {
+                        content.child(orders::render_orders(page, query, selected, cx))
+                    }
+                    Pane::Timeline => content
                         .when(page.timeline.is_empty(), |d| {
                             d.child("此时还没有可见记录。")
                         })
@@ -453,7 +558,7 @@ impl Desktop {
                                 .rev()
                                 .map(|(i, e)| review_row(page, e, i, query, masked, cx)),
                         ),
-                )
+                })
             }
         };
         Some(
@@ -517,6 +622,34 @@ impl Entry {
         }
         text
     }
+}
+
+fn mask_button(
+    page: &Snapshot,
+    query: Query,
+    known: i64,
+    id: String,
+    cx: &Context<Desktop>,
+) -> Stateful<Div> {
+    // An episode cannot be queried before its attribution was known.
+    let episode = query.episode.filter(|id| {
+        page.episodes
+            .iter()
+            .any(|round| round.episode_ref == *id && round.known_at_ms <= known)
+    });
+    button(Palette::get(cx), id, false)
+        .child("遮住此后")
+        .on_click(cx.listener(move |app, _, _, cx| {
+            app.load_review(
+                Query {
+                    cutoff: known,
+                    episode,
+                },
+                true,
+                Target::Timeline,
+                cx,
+            )
+        }))
 }
 
 fn review_row(
@@ -589,27 +722,13 @@ fn review_row(
                 })),
         );
     }
-    // An episode cannot be queried before its attribution was known.
-    let episode = query.episode.filter(|id| {
-        page.episodes
-            .iter()
-            .any(|round| round.episode_ref == *id && round.known_at_ms <= known)
-    });
-    tools = tools.child(
-        button(p, format!("review-mask-{i}"), false)
-            .child("遮住此后")
-            .on_click(cx.listener(move |app, _, _, cx| {
-                app.load_review(
-                    Query {
-                        cutoff: known,
-                        episode,
-                    },
-                    true,
-                    Target::Timeline,
-                    cx,
-                )
-            })),
-    );
+    tools = tools.child(mask_button(
+        page,
+        query,
+        known,
+        format!("review-mask-{i}"),
+        cx,
+    ));
     let mut card = div()
         .border_t_1()
         .border_color(rgb(p.border))
