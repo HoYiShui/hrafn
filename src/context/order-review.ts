@@ -12,7 +12,7 @@ type Place = Extract<OrderIntentFields, { action: "place" }>;
 type Plan = OrderReview["plan"];
 const sealed_basis = z.object({ items: z.array(z.object({ item_ref: z.uuid(), generation: z.int().positive(),
   account_observation: execution_observation_ref.nullable().optional() })) });
-const fill_quantity = z.string().regex(/^\d{1,64}(?:\.\d{1,64})?$/u).refine(q => /[1-9]/u.test(q));
+const positive_decimal = z.string().regex(/^\d{1,64}(?:\.\d{1,64})?$/u).refine(q => /[1-9]/u.test(q));
 
 export function get_order_position_basis(db: DatabaseSync, session_ref: string, item_ref: string,
   order: Place, basis_json: string, sealed_at_ms: number): OrderReview["position_basis"] {
@@ -37,6 +37,26 @@ function get_target_quantity(plan: Plan, basis: OrderReview["position_basis"]) {
   const held = basis?.positions.find(p => p.side === (plan.side === "buy" ? "short" : "long"));
   return plan.position_effect === "reduce" && held && new Finance(held.quantity).gt(0)
     ? new Finance(held.quantity).times(plan.quantity.ratio).toFixed() : null;
+}
+
+// Keep the unrounded notional for both divisions, including near-limit fills.
+const ReviewAmount = Finance.clone({ precision: 288 });
+function get_execution_comparison(plan: Plan, target: string | null, executions: OrderReview["executions"],
+  cancellation: OrderReview["cancellation"], volume: InstanceType<typeof ReviewAmount> | null) {
+  const method = plan.method.kind === "trigger" ? plan.method.execution : plan.method;
+  const planned_limit = method.kind === "limit" ? method.price : null;
+  const unfilled_base_quantity = cancellation ? cancellation.cancelled_base_quantity
+    : target && volume && volume.lte(target) ? new ReviewAmount(target).minus(volume).toFixed() : null;
+  if (!volume || executions.some(fill => !fill.price)) {
+    return { planned_limit, unfilled_base_quantity, visible_average: null, adverse_delta: null };
+  }
+  const notional = executions.reduce((sum, fill) =>
+    sum.plus(new ReviewAmount(fill.price).times(fill.quantity)), new ReviewAmount(0));
+  const difference = planned_limit ? notional.minus(volume.times(planned_limit)) : null;
+  const adverse = plan.side === "sell" ? difference?.negated() : difference;
+  return { planned_limit, unfilled_base_quantity,
+    visible_average: notional.div(volume).toSignificantDigits(24).toFixed(),
+    adverse_delta: adverse ? adverse.div(volume).toSignificantDigits(24).toFixed() : null };
 }
 
 function get_protection_comparison(plan: Plan): OrderReview["protection_comparison"] {
@@ -122,6 +142,12 @@ function list_simulator_cancellations(db: DatabaseSync, session_ref: string, gra
 
 export function list_order_reviews(db: DatabaseSync, session_ref: string, grants: string, cutoff: number, timeline: Entry[]): OrderReview[] {
   const cancellations = list_simulator_cancellations(db, session_ref, grants, cutoff);
+  return build_order_reviews(session_ref, cutoff, timeline, cancellations);
+}
+
+export function build_order_reviews(session_ref: string, cutoff: number, entries: Entry[],
+  cancellations: ReadonlyMap<string, Omit<Cancellation, "fills_match_report">>): OrderReview[] {
+  const timeline = entries.filter(e => e.at_ms <= e.known_at_ms && e.known_at_ms <= cutoff);
   const proposals = new Map<string, Entry>();
   const fills = Map.groupBy(timeline.filter(e => e.kind === "fill" && e.refs.decision_ref && e.refs.item_ref),
     e => `${e.refs.decision_ref}:${e.refs.item_ref}`);
@@ -139,14 +165,25 @@ export function list_order_reviews(db: DatabaseSync, session_ref: string, grants
     if (!plan || (plan.position_effect !== "reduce" && !plan.decision_plan)) continue;
     const position_basis = order_position_basis.safeParse(proposal.position_basis).data ?? null;
     const target_base_quantity = get_target_quantity(plan, position_basis);
-    let cumulative = new Finance(0);
+    let cumulative = new ReviewAmount(0);
+    let complete = true;
+    const seen = new Map<string, Entry>();
     const executions = (fills.get(`${decision_ref}:${item_ref}`) ?? []).flatMap(e => {
       if (e.refs.view_ref !== view_ref || !e.refs.order_ref || !e.refs.attempt_ref
         || e.attribution_source !== "submission" || e.submitted_parent !== true || e.at_ms < decision.at_ms
         || e.market !== plan.market || e.side !== plan.side) return [];
-      const quantity = fill_quantity.safeParse(e.quantity).data;
-      const price = get_text(e.price);
-      if (!quantity || price === null) return [];
+      const quantity = positive_decimal.safeParse(e.quantity).data;
+      if (!quantity || !e.refs.fill_ref) {
+        complete = false;
+        return [];
+      }
+      const prior = seen.get(e.refs.fill_ref);
+      if (prior) {
+        if (prior.quantity !== quantity || prior.price !== e.price) complete = false;
+        return [];
+      }
+      seen.set(e.refs.fill_ref, e);
+      const price = positive_decimal.safeParse(e.price).data ?? "";
       cumulative = cumulative.plus(quantity);
       return [{ ...get_evidence(e), episode_ref: e.episode_ref, mode: get_review_mode(e), price, quantity,
         limit_price: get_text(e.limit_price), adverse_limit_delta: get_text(e.adverse_limit_delta),
@@ -155,12 +192,13 @@ export function list_order_reviews(db: DatabaseSync, session_ref: string, grants
     });
     const episode_refs = new Set(executions.map(fill => fill.episode_ref));
     const episode_ref = episode_refs.size === 1 ? executions[0]!.episode_ref : null;
-    const total = executions.length ? cumulative : null;
+    const total = complete && executions.length ? cumulative : null;
     const mode = executions.length && executions.every(e => e.mode === executions[0]!.mode)
       ? executions[0]!.mode : get_review_mode(proposal);
     const report = cancellations.get(item_ref);
-    const cancellation = report && report.observed_at_ms >= decision.at_ms ? { ...report,
-      fills_match_report: cumulative.eq(report.reported_filled_base_quantity) && executions.every(fill =>
+    const cancellation = report && report.observed_at_ms >= decision.at_ms
+      && report.observed_at_ms <= report.known_at_ms && report.known_at_ms <= cutoff ? { ...report,
+      fills_match_report: complete && cumulative.eq(report.reported_filled_base_quantity) && executions.every(fill =>
         fill.refs.order_ref === report.refs.order_ref && fill.refs.attempt_ref === report.refs.attempt_ref
         && fill.at_ms <= report.observed_at_ms) } : null;
     const known_at_approval = get_approval_evidence(timeline, proposal, decision, plan.system_version_ref);
@@ -181,6 +219,7 @@ export function list_order_reviews(db: DatabaseSync, session_ref: string, grants
       plan, known_at_approval, position_basis, mode, target_base_quantity, visible_base_quantity: total?.toFixed() ?? null,
       quantity_delta: total && target_base_quantity !== null ? total.minus(target_base_quantity).toFixed() : null,
       visible_signed_base_change: total ? (plan.side === "buy" ? total : total.negated()).toFixed() : null,
+      execution_comparison: get_execution_comparison(plan, target_base_quantity, executions, cancellation, total),
       protection_comparison: get_protection_comparison(plan), executions, cancellation, unknown });
   }
   return rows;

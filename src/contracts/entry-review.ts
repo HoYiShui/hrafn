@@ -31,6 +31,10 @@ const order_review = z.strictObject({
   mode: review_mode,
   target_base_quantity: z.string().nullable(), visible_base_quantity: z.string().nullable(),
   quantity_delta: z.string().nullable(), visible_signed_base_change: z.string().nullable(),
+  execution_comparison: z.strictObject({
+    planned_limit: z.string().nullable(), visible_average: z.string().nullable(), adverse_delta: z.string().nullable(),
+    unfilled_base_quantity: z.string().nullable(),
+  }).optional(),
   protection_comparison: z.strictObject({
     status: z.enum(["different_market", "no_approved_leg", "different_price_basis", "same_level", "different_level"]),
     approved_minus_plan_trigger: z.string().nullable(),
