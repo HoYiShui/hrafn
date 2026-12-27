@@ -21,6 +21,8 @@ Personal 里的轮次复盘链接，在该轮次首笔可见成交能连到原�
 
 本地证据位于 `.local/night23-evidence/replay`，包括 `review-evidence.json` 和 4 张 Metal 帧。`02-blind.png` 的 SHA-256 为 `cfae1a5f443417ceb3073d81ac83f5f1e8d27740c661a39bcfc0b7412e233aec`，`03-revealed.png` 为 `76e9c582b30053a412a7deeee16a36359a4a220102ecc15290f82fb5f3cf37d7`。
 
+严格 TypeScript 检查、5 项 Core 定向场景、3 项 Rust 复盘测试及原有 Metal 决策时间线回放均通过。原有回放保留 13 次读取、零写入、图表读取和迟到响应保护断言。工作树中保留 `targeted.log`、`rust-review.log`、`legacy-metal.log` 和 `native-replay.tap`。全仓检查由主会话统一执行。
+
 ## 复跑
 
 从独立工作树根目录执行。测试使用新 SQLite、独立 Core、独立 reconciler、回环模型替身和模拟交易所。加上帧目录后，Desktop 使用与该 Core 相连的真实 GPUI 窗口，并启用 Hyperliquid 主网永续的公开行情读取。回环代理转发真实 Core 的 GET 响应并记录读截面。
