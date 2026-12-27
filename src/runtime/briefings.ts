@@ -122,9 +122,12 @@ export function record_briefing_check(state: State, now: number, events: (string
   const due = new Set(config.enabled && !start_schedule ? state.deferred : []);
   const backlog = count_due_briefings(config, config.enabled && !start_schedule ? last : now, now);
   if (config.enabled && !start_schedule) {
+    // Evening and weekly can share one time. A single check that crossed
+    // distinct times needs recovery even when the gap is shorter than a day.
+    const missed_multiple_slots = config.morning !== config.evening && backlog.morning > 0 && backlog.evening > 0;
     // Older state records at most one of each deferred slot.
     for (const slot of scheduled_kinds) backlog[slot] += state.backlog?.[slot] ?? Number(due.has(slot));
-    if (now - last >= day || due.has("catchup") || scheduled_kinds.some(slot => backlog[slot] > 1)) {
+    if (missed_multiple_slots || now - last >= day || due.has("catchup") || scheduled_kinds.some(slot => backlog[slot] > 1)) {
       due.clear();
       due.add("catchup");
     } else {

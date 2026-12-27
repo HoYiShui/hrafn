@@ -704,6 +704,13 @@ test("Core Today widens repeated feedback across restart while keeping important
   const sampled = db.prepare("SELECT checked_slot_ms FROM market_watch_state WHERE watch_id=?");
   async function advance(days: number) {
     const slot = close + days * day;
+    const now = Date.now();
+    const morning = Math.floor(now / day) * day + 60000;
+    if (now <= morning && morning < slot - 20000) {
+      // Run the morning check before jumping ahead when Core stayed online.
+      t.mock.timers.setTime(morning);
+      await check();
+    }
     t.mock.timers.setTime(slot - 20000);
     await check();
     t.mock.timers.setTime(slot + 11000);
@@ -741,9 +748,14 @@ test("Core Today widens repeated feedback across restart while keeping important
   assert.equal(third.length, 3);
   await feedback(third[0]!.id);
   await restart_core_for_tests(close + 3 * day + 60000);
-  for (const days of [4, 6, 9]) {
+  for (const days of [4, 6]) {
     assert.deepEqual(ordinary(await advance(days)).map(n => n.id), third.map(n => n.id));
   }
+  await restart_core_for_tests(close + 9 * day - 20000);
+  const after_outage = await advance(9);
+  assert.deepEqual(ordinary(after_outage).map(n => n.id), third.map(n => n.id));
+  assert.equal(after_outage.notices[0]?.kind, "catchup");
+  assert.match(after_outage.notices[0]!.summary, /早间简报 3 次 · 晚间回顾 3 次 · 周复盘 1 次/);
   const fourth = ordinary(await advance(10));
   assert.equal(fourth.length, 4);
   await feedback(fourth[0]!.id);
@@ -752,8 +764,10 @@ test("Core Today widens repeated feedback across restart while keeping important
   assert.equal(restored.length, 5);
   assert.deepEqual(read_watch.get(watch), original);
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
-  t.diagnostic(JSON.stringify({ ordinary_totals: [1, second_day.length, ordinary(reduced).length, third.length, fourth.length, restored.length],
-    seven_day_reduction_checks: [4, 6, 9], important_while_quiet: important.length, scheduled_observations: 1, old_feedback: 409 }));
+  assert.equal(db.prepare("SELECT count(*) n FROM outbox_messages WHERE target_snapshot_json<>'{\"channel\":\"http\"}'").get()?.n, 0);
+  t.diagnostic(JSON.stringify({ ordinary_totals: [1, second_day.length, ordinary(reduced).length, third.length,
+    ordinary(after_outage).length, fourth.length, restored.length], seven_day_reduction_checks: [4, 6, 9],
+    missed_while_offline: [3, 3, 1], important_while_quiet: important.length, scheduled_observations: 1, old_feedback: 409 }));
 });
 
 test("Core Today follows new conclusions without enabling scheduled briefings", { timeout: 30000 }, async t => {

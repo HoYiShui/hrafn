@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { z } from "zod";
 import { briefing_state, create_briefing_state, get_briefing_inbox, record_briefing_check, record_briefing_feedback } from "../../src/runtime/briefings.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 
@@ -50,6 +52,14 @@ test("private briefing keeps a bounded inbox with monotone IDs across multiple d
   }
   assert.equal(briefing_state.parse(state).notices.length, 64);
   assert.ok(state.latest > 64);
+});
+
+test("private briefings keep simultaneous schedule types when no other slot was missed", () => {
+  const state = create_briefing_state();
+  Object.assign(state.settings, { enabled: true, morning: "20:30", evening: "20:30" });
+  record_briefing_check(state, sunday + 1230 * minute - 1, []);
+  record_briefing_check(state, sunday + 1230 * minute, []);
+  assert.deepEqual(state.notices.map(n => n.kind), ["morning", "evening", "weekly"]);
 });
 
 test("private briefing resumes a legacy quiet slot and feedback deadline", () => {
@@ -220,4 +230,149 @@ test("Core Today enforces local authentication, CAS, offline catch-up and explic
   assert.deepEqual(restored.notices, after.notices);
   assert.equal((await post({ ...edit, revision: 1, settings: baseline.settings })).status, 200);
   assert.equal((await get()).checked_at_ms, null);
+});
+
+test("Core Today merges missed slots after a short overnight stop and a longer outage", { timeout: 45000 }, async t => {
+  const f = await create_core_fixture_for_tests(t);
+  const today = "/v1/personal/today";
+  const file = `${f.db}.briefings.json`;
+  const view = z.object({ checked_at_ms: z.int().nullable(), through: z.int(),
+    items: z.array(z.object({ kind: z.string(), view_ref: z.uuid().optional(), stage: z.string().optional(),
+      deadline_at_ms: z.int().optional() })),
+    notices: z.array(z.object({ id: z.int(), kind: z.string(), summary: z.string(), source_index: z.int().optional(),
+      important: z.boolean().optional(), feedback: z.string().optional(), feedback_available: z.boolean().optional() })) });
+  const get = async () => view.parse(await (await f.api(today)).json());
+  const post = (body: object, path = today) => f.api(path, { method: "POST", body, id: randomUUID() });
+  const saved = () => briefing_state.parse(JSON.parse(readFileSync(file, "utf8")));
+  const at = (date: string) => Date.parse(`${date}:00.000Z`);
+  async function start_for_tests(date: string, check_on_start = true) {
+    const now = at(date);
+    // The SQLite worker sets execArgv explicitly, so reapply this test preload there.
+    const clock = `
+      import { createRequire, syncBuiltinESMExports } from 'node:module';
+      import { mock } from 'node:test';
+      import { isMainThread } from 'node:worker_threads';
+      mock.timers.enable({ apis: ['Date'], now: ${now} });
+      if (isMainThread) {
+        const threads = createRequire(process.cwd() + '/package.json')('node:worker_threads');
+        const Worker = threads.Worker;
+        threads.Worker = class extends Worker {
+          constructor(entry, options) {
+            super(entry, { ...options, execArgv: [...(options?.execArgv ?? process.execArgv), '--import', import.meta.url] });
+          }
+        };
+        syncBuiltinESMExports();
+      }
+    `;
+    const proc = await f.start({ NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(clock)}` },
+      "src/bootstrap/role-process.ts");
+    if (check_on_start) await wait_for_for_tests(() => saved().checked_at_ms === now, 7000);
+    return async () => {
+      proc.child.kill("SIGTERM");
+      assert.deepEqual({ status: (await proc.finished).status, signal: proc.child.signalCode }, { status: 0, signal: null });
+    };
+  }
+  async function feedback_for_tests(id: number, feedback: "useful" | "irrelevant", status = 200) {
+    assert.equal((await post({ action: "feedback", id, feedback })).status, status);
+  }
+
+  const stop = await start_for_tests("2026-05-03T08:00", false);
+  const settings = { enabled: true, proactive: true, updates: true, quiet_important: true, system: false,
+    morning: "08:30", evening: "20:30", weekly_day: 7, quiet_start: "23:00", quiet_end: "07:00", utc_offset: 0 };
+  const configure = (revision: number) => post({ action: "configure", revision, settings });
+  const session = z.object({ session_ref: z.uuid() }).parse(await (await post({ name: "Offline approval" }, "/v1/sessions")).json());
+  const path = `/v1/sessions/${session.session_ref}`;
+  const approval = z.object({ approve: z.object({ kind: z.string(), args: z.looseObject({}) }) });
+  async function command_for_tests(body: object) {
+    const response = await post(body, path);
+    const result: unknown = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(result));
+    return result;
+  }
+  const system = approval.parse(await command_for_tests({ kind: "system_version", content: { trading_logic: "Synthetic logic",
+    entry_exit_conditions: "Synthetic conditions", position_management: "Synthetic management" } }));
+  z.object({ version_ref: z.uuid() }).parse(await command_for_tests(system.approve));
+  const arrangement = approval.parse(await command_for_tests({ kind: "arrangement",
+    arrangement: { judgment: "Synthetic judgment", capital: "Synthetic capital", risk: "Synthetic risk" } }));
+  const defer = { ...arrangement.approve, args: { ...arrangement.approve.args, decision: "defer" } };
+  const { proposal_ref } = z.object({ proposal_ref: z.uuid(), state: z.literal("deferred") }).parse(await command_for_tests(defer));
+  assert.equal((await configure(0)).status, 200);
+  assert.equal(saved().checked_at_ms, at("2026-05-03T08:00"));
+  const due_at_ms = at("2026-05-03T08:20");
+  const timer = await command_for_tests({ kind: "discussion_timer", proposal_ref, due_at_ms,
+    time_zone: "Asia/Shanghai", purpose: "Review the deferred arrangement" });
+  const display = approval.safeParse(timer);
+  assert.ok(display.success, JSON.stringify(z.looseObject({}).parse(timer).state) + " "
+    + JSON.stringify(z.looseObject({}).parse(timer).reason));
+  const { approve } = display.data;
+  assert.equal(approve.kind, "record_timer_confirmation");
+  const before = view.parse(await (await configure(1)).json());
+  assert.deepEqual(before.items, [{ kind: "approval", stage: "due", view_ref: approve.args.view_ref, deadline_at_ms: due_at_ms }]);
+  assert.partialDeepStrictEqual(before.notices, [{ id: 1, kind: "update", important: true, source_index: 0 }]);
+  assert.equal((await post({ action: "read", through: 1 })).status, 200);
+  await stop();
+  assert.equal(saved().latest, 1);
+
+  const short_counts = { morning: 1, evening: 1, weekly: 1 };
+  let stop_core = await start_for_tests("2026-05-04T00:10");
+  const quiet = await get();
+  assert.deepEqual(quiet.items, [{ ...before.items[0]!, stage: "expired" }]);
+  assert.partialDeepStrictEqual(quiet.notices, [{ id: 2, kind: "update", important: true, source_index: 0 }, { id: 1, kind: "update" }]);
+  assert.equal(quiet.notices[1]?.source_index, undefined);
+  assert.equal(quiet.notices[1]?.feedback_available, false);
+  assert.equal(quiet.through, 1);
+  assert.deepEqual(saved().backlog, short_counts);
+  assert.equal((await (await post(approve, path)).json() as { state: string }).state, "refused");
+  await feedback_for_tests(1, "irrelevant", 409);
+  await feedback_for_tests(2, "irrelevant");
+  await stop_core();
+  stop_core = await start_for_tests("2026-05-04T00:20");
+  const restored = await get();
+  assert.deepEqual(restored.notices, [{ ...quiet.notices[0], feedback: "irrelevant" }, quiet.notices[1]]);
+  assert.deepEqual(saved().backlog, short_counts);
+  assert.equal(saved().reduced, undefined);
+  await stop_core();
+
+  stop_core = await start_for_tests("2026-05-04T07:00");
+  const released = await get();
+  t.diagnostic(JSON.stringify({ short_recovery: released.notices.map(({ id, kind }) => [id, kind]), through: released.through,
+    due_at_ms, expired_stage: released.items[0]?.stage }));
+  assert.deepEqual(released.notices.map(({ id, kind }) => [id, kind]), [[3, "catchup"], [2, "update"], [1, "update"]]);
+  assert.match(released.notices[0]!.summary, /早间简报 1 次 · 晚间回顾 1 次 · 周复盘 1 次/);
+  assert.equal(released.notices[0]?.source_index, undefined);
+  assert.deepEqual(saved().notices.at(-1)?.missed, short_counts);
+  assert.equal(saved().backlog, undefined);
+  assert.equal(released.through, 1);
+  await feedback_for_tests(3, "useful");
+  await stop_core();
+
+  const long_counts = { morning: 8, evening: 8, weekly: 1 };
+  stop_core = await start_for_tests("2026-05-12T00:10");
+  const long_quiet = await get();
+  assert.deepEqual(long_quiet.items, []);
+  assert.equal(long_quiet.notices.length, 3);
+  assert.equal(long_quiet.notices[1]?.source_index, undefined);
+  await feedback_for_tests(2, "useful", 409);
+  assert.deepEqual(saved().backlog, long_counts);
+  await stop_core();
+  stop_core = await start_for_tests("2026-05-12T07:00");
+  const recovered = await get();
+  assert.deepEqual(recovered.notices.map(({ id, kind }) => [id, kind]), [[4, "catchup"], [3, "catchup"], [2, "update"], [1, "update"]]);
+  assert.match(recovered.notices[0]!.summary, /早间简报 8 次 · 晚间回顾 8 次 · 周复盘 1 次/);
+  assert.deepEqual(saved().notices.at(-1)?.missed, long_counts);
+  assert.equal(saved().backlog, undefined);
+  assert.equal(recovered.notices[1]?.feedback, "useful");
+  assert.equal(recovered.through, 1);
+  assert.equal((await post({ action: "read", through: 4 })).status, 200);
+  await stop_core();
+
+  await start_for_tests("2026-05-12T07:01");
+  assert.deepEqual(await get(), { ...recovered, through: 4, checked_at_ms: at("2026-05-12T07:01") });
+  using db = new DatabaseSync(f.db, { readOnly: true });
+  assert.equal(db.prepare("SELECT count(*) n FROM watches").get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM outbox_messages WHERE target_snapshot_json<>'{\"channel\":\"http\"}'").get()?.n, 0);
+  t.diagnostic(JSON.stringify({ long_recovery: recovered.notices.map(({ id, kind }) => [id, kind]), long_counts,
+    retired_approvals: long_quiet.items.length, feedback_rejections: [1, 2], final_read_through: saved().through,
+    watches: 0, order_attempts: 0, non_http_outbox: 0 }));
 });
