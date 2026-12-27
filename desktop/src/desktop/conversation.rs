@@ -32,6 +32,7 @@ pub(super) struct Message {
     pub evidence: DialogueEvidence,
     pub evidence_open: bool,
     pub web_source_open: Option<Uuid>,
+    pub reveal_web_source: bool,
     pub receipt_open: bool,
     pub state: MessageState,
     pub progress: MessageProgress,
@@ -69,9 +70,14 @@ impl Message {
         }
     }
 
+    pub fn select_web_source(&mut self, selected: Option<Uuid>) {
+        self.web_source_open = selected;
+        self.reveal_web_source = selected.is_some();
+    }
+
     fn clear_web_sources(&mut self) {
         self.evidence.web_sources.clear();
-        self.web_source_open = None;
+        self.select_web_source(None);
     }
 
     pub fn question_document(&self) -> Option<std::rc::Rc<Document>> {
@@ -115,6 +121,7 @@ impl Message {
             evidence: DialogueEvidence::default(),
             evidence_open: false,
             web_source_open: None,
+            reveal_web_source: false,
             receipt_open: false,
             state: MessageState::Received,
             progress: MessageProgress::default(),
@@ -194,6 +201,7 @@ impl Message {
             evidence: message.evidence,
             evidence_open: false,
             web_source_open: None,
+            reveal_web_source: false,
             receipt_open: false,
             state: message.result.state,
             progress: MessageProgress::default(),
@@ -409,7 +417,7 @@ impl Conversation {
                 || message.evidence_open
             {
                 message.study_links.clear();
-                message.web_source_open = None;
+                message.select_web_source(None);
                 message.evidence = DialogueEvidence::default();
                 self.scroll.remeasure_items(row..row + 1);
             }
@@ -489,7 +497,7 @@ impl Conversation {
                     .iter()
                     .any(|call| call.tool.tool_call_ref == selected)
             }) {
-                message.web_source_open = None;
+                message.select_web_source(None);
             }
             if has_terminal_snapshot
                 && let Some(drawings) =

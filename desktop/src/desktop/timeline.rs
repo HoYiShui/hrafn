@@ -230,7 +230,6 @@ impl Desktop {
                     .child(format!("这条消息关联的观察有 {count} 项仍在跟进。原回复已隐藏，最新状态见「跟进」。")));
             }
         }
-        result = result.children(self.render_web_sources(index, message, desktop, p));
         if let Some(document) = message.reply_document() {
             result = result.child(MarkdownText {
                 id: format!("reply-{}", id.event_ref).into(),
@@ -244,6 +243,6 @@ impl Desktop {
                     .then(|| (desktop.downgrade(), message.id())),
             });
         }
-        result
+        result.children(self.render_web_sources(index, message, desktop, p))
     }
 }

@@ -32,7 +32,46 @@ impl Desktop {
             desktop.clone(),
             p,
         );
-        let control = div().min_w_0().child(row().child(toggle));
+        let mut control = div().min_w_0().child(row().child(toggle));
+        if message.reveal_web_source && open.is_some() {
+            // The reply can exceed the viewport. Reveal just the receipt once,
+            // after wrapping and list remeasurement, without anchoring the row top.
+            let target = desktop.downgrade();
+            control = control.on_children_prepainted(move |children, _, cx| {
+                let [header, panel] = children.as_slice() else {
+                    return;
+                };
+                let (top, bottom) = (header.top(), panel.bottom());
+                let target = target.clone();
+                cx.defer(move |cx| {
+                    let _ = target.update(cx, |app, cx| {
+                        if app.current != index {
+                            return;
+                        }
+                        let conversation = &mut app.sessions[index].conversation;
+                        let Some(message) =
+                            conversation.messages.iter_mut().find(|m| m.id() == event)
+                        else {
+                            return;
+                        };
+                        if message.web_source_open != open
+                            || !std::mem::take(&mut message.reveal_web_source)
+                        {
+                            return;
+                        }
+                        let scroll = &conversation.scroll;
+                        let view = scroll.viewport_bounds();
+                        let delta = (bottom - view.bottom() + px(8.))
+                            .max(px(0.))
+                            .min(top - view.top());
+                        if delta != px(0.) {
+                            scroll.scroll_by(delta);
+                            app.invalidate_timeline(index, cx);
+                        }
+                    });
+                });
+            });
+        }
         let Some(selected) = calls
             .iter()
             .find(|call| Some(call.tool.tool_call_ref) == open)
@@ -78,11 +117,17 @@ impl Desktop {
                     .border_1()
                     .border_color(rgb(p.border))
                     .child(tabs)
-                    .child(render_web_receipt(
-                        p,
-                        selected.tool.tool_call_ref,
-                        &selected.receipt,
-                    )),
+                    .child(
+                        div()
+                            .id(format!("source-receipt-{}", selected.tool.tool_call_ref))
+                            .max_h(px(300.))
+                            .overflow_y_scroll()
+                            .child(render_web_receipt(
+                                p,
+                                selected.tool.tool_call_ref,
+                                &selected.receipt,
+                            )),
+                    ),
             ),
         )
     }
@@ -125,7 +170,7 @@ pub(in crate::desktop) fn web_source_button(
                 else {
                     return;
                 };
-                message.web_source_open = selected.filter(|_| message.web_source_open != selected);
+                message.select_web_source(selected.filter(|_| message.web_source_open != selected));
                 conversation.scroll.remeasure_items(row..row + 1);
                 app.invalidate_timeline(index, cx);
             });

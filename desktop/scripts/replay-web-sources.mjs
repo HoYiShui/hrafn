@@ -17,13 +17,17 @@ const output = resolve(outputPath);
 const state = await mkdtemp(resolve('target/web-sources-state-'));
 const token = randomUUID();
 const { session_ref, name, messages: [message] } = full;
-const { event_ref, request_id, evidence } = message;
+const { event_ref, evidence } = message;
 const [search, fetch] = evidence.web_sources;
 const last = evidence.web_sources.at(-1);
 const session = { session_ref, name, activity: { latest_activity_ms: Date.now(), running: false, awaiting_confirmation: false } };
 const legacy = structuredClone(full);
 delete legacy.messages[0].evidence.web_sources;
-let history = full;
+const long = structuredClone(full);
+long.messages[0].result.text = '## 分页核对\n\n' + '逐段核对公告内容及发布时间。\n\n'.repeat(60) + message.result.text;
+const earlier = { ...structuredClone(message), seq: message.seq - 1, event_ref: randomUUID(), request_id: randomUUID(), evidence: undefined };
+long.messages.unshift(earlier);
+let history = long;
 let reads = 0;
 const server = createServer((req, res) => {
   assert.equal(req.method, 'GET');
@@ -38,9 +42,10 @@ const server = createServer((req, res) => {
     reads++;
     return send(history);
   }
-  if (pathname === `/v1/results/${request_id}`) {
+  const current = history.messages.find(item => pathname === `/v1/results/${item.request_id}`);
+  if (current) {
     if (history === legacy && searchParams.has('progress')) return send({ error: { code: 'INVALID_SCOPE' } }, 400);
-    return send({ kind: 'result', event_ref, ...history.messages[0].result,
+    return send({ kind: 'result', event_ref: current.event_ref, ...current.result,
       ...(searchParams.has('progress') && { progress: { stage: 'completed', tools: [] } }) });
   }
   if (pathname.endsWith('/chart-fills')) return send({ fills: [], truncated: false });
@@ -49,7 +54,7 @@ const server = createServer((req, res) => {
 server.listen(0, '127.0.0.1');
 await once(server, 'listening');
 const child = spawn('target/debug/examples/window', ['--watch', '--gpu', output, '--stdin'], {
-  stdio: ['pipe', 'pipe', 'inherit'], timeout: 50000,
+  stdio: ['pipe', 'pipe', 'inherit'], timeout: 120000,
   env: { ...process.env, API_PORT: String(server.address().port), API_AUTH_TOKEN: token,
     HRAFN_DESKTOP_BACKGROUND: '1', HRAFN_DESKTOP_SESSIONS: undefined, HRAFN_DESKTOP_STATE_DIR: state },
 });
@@ -65,10 +70,10 @@ async function run(...commands) {
 }
 async function wait_for_history(previous = 0) {
   for (let i = 0; i < 60; i++) {
-    const { active_scope, ready } = await run();
+    const { active_scope, ready, index } = await run();
     if (ready && active_scope === `session:${session_ref}` && reads > previous) {
       await delay(550);
-      return;
+      return index;
     }
     await delay(100);
   }
@@ -78,8 +83,24 @@ const source = `reply-sources-${event_ref}`;
 const tab = call => `button,source-tab-${call.tool_call_ref}`;
 const link = call => `button,source-copy-${call.tool_call_ref}-0`;
 try {
-  await wait_for_history();
-  await run('resize,1340,940', 'shot,01-completed', `button,${source}`, 'shot,02-full');
+  const index = await wait_for_history();
+  await run('resize,1340,940', `no-button,activity-${event_ref}`, `assert,scroll,${index},save`,
+    'shot,long-end', `button,${source}`, 'shot,long-open');
+  const pages = evidence.web_sources.filter(call => call.receipt.coverage);
+  assert.equal(pages.length, 5);
+  for (const page of pages) {
+    if (page !== fetch) await run(tab(page));
+    assert.equal((await run(link(page))).copied, page.receipt.item.url);
+  }
+  await run(`button,${source}`, `no-button,source-copy-${last.tool_call_ref}-0`, `assert,scroll,${index},same`, 'shot,long-closed');
+  await run('scroll,410,350,6000', `no-button,${source}`, `button,activity-${event_ref}`,
+    `button,tool-source-${search.tool_call_ref}`, 'shot,long-tool');
+  assert.equal((await run(link(search))).copied, search.receipt.items[0].url);
+  await run(`button,${source}`, 'button,follow-reply');
+  const beforeShort = reads;
+  history = full;
+  await wait_for_history(beforeShort);
+  await run(`no-button,reply-sources-${earlier.event_ref}`, 'shot,01-completed', `button,${source}`, 'shot,02-full');
   assert.equal((await run(link(fetch))).copied, fetch.receipt.item.url);
   await run(tab(last), 'shot,03-last-page');
   assert.equal((await run(link(last))).copied, last.receipt.item.url);
@@ -94,14 +115,15 @@ try {
   previous = reads;
   history = revoked;
   await wait_for_history(previous);
-  await run(`no-button,${source}`, `no-button,source-copy-${fetch.tool_call_ref}-0`, 'shot,06-revoked');
+  await run(`no-button,${source}`, `no-button,tool-source-${fetch.tool_call_ref}`,
+    `no-button,source-tab-${fetch.tool_call_ref}`, `no-button,source-copy-${fetch.tool_call_ref}-0`, 'shot,06-revoked');
   previous = reads;
   history = legacy;
   await wait_for_history(previous);
   await run(`no-button,${source}`, `button,dialogue-evidence-${event_ref}`, 'shot,07-legacy');
   child.stdin.end();
   assert.deepEqual(await exit, [0, null]);
-  console.log('Metal Sources replay passed: answer, exact copy, continuation, tool card, incomplete, revoked, legacy');
+  console.log('Metal Sources replay passed: long answer, five pages, collapse anchor, short answer, exact copy, tool card, incomplete, revoked, legacy');
 } finally {
   child.kill();
   server.close();
