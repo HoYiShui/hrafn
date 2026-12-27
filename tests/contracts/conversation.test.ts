@@ -34,6 +34,20 @@ test("Session evidence exposes bounded sources and record assessments without de
   assert.doesNotMatch(JSON.stringify(tools), /"items":\[/);
 });
 
+test("Watch advertises exactly two cross-interval conditions using one item schema", () => {
+  const watch = session_tools.find(tool => tool.name === "register_watch");
+  const variants = JSON.parse(JSON.stringify(watch?.input_schema)).properties.draft.anyOf;
+  const triggers = variants.flatMap((branch: { properties: { trigger?: { oneOf: unknown[] } } }) =>
+    branch.properties.trigger?.oneOf ?? []);
+  const cross = triggers.find((entry: { properties: { kind: { const: string } } }) =>
+    entry.properties.kind.const === "cross_interval_close");
+  const conditions = cross.properties.conditions;
+  assert.equal(conditions.minItems, 2);
+  assert.equal(conditions.maxItems, 2);
+  assert.equal(conditions.items.type, "object");
+  assert.deepEqual(conditions.items.required.toSorted(), ["interval", "operator", "price"]);
+});
+
 test("Session tool batches preserve signatures, reject truncated prefixes and expose no order dispatch", () => {
   assert.deepEqual(session_tools.map(t => t.name).sort(), ["build_session_context", "cancel_watch", "compare_perpetuals", "create_proposal",
     "draw_chart", "get_account_facts", "get_bitcoin_blocks", "get_candles", "get_chart_context", "get_episode", "get_mark_candles", "get_market_snapshot",

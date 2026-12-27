@@ -198,7 +198,9 @@ export const session_tools = Object.entries(catalog).map(([name, [schema, descri
       || name === "register_watch" || name === "present_session_proposal") && { io: "input" as const }),
     override({ jsonSchema }) {
       const { items } = jsonSchema;
-      if (!Array.isArray(items) || items.length > 1) return;
+      // Providers expect one schema for all items. Only homogeneous tuples
+      // can use that form without losing position-specific validation.
+      if (!Array.isArray(items) || !items.every(item => JSON.stringify(item) === JSON.stringify(items[0]))) return;
       jsonSchema.minItems = items.length;
       jsonSchema.maxItems = items.length;
       jsonSchema.items = items[0] ?? {};
