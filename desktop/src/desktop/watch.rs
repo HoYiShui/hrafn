@@ -112,6 +112,7 @@ impl WatchPanel {
                     watch.control = None;
                     self.controls.remove(watch.watch_ref);
                     self.controls.notice = None;
+                    self.controls.stale_target = None;
                 }
             }
             for item in &mut snapshot.follow_ups {
@@ -142,6 +143,7 @@ impl WatchPanel {
         self.open = false;
         self.activate();
         self.controls.notice = None;
+        self.controls.stale_target = None;
         self.clear_content();
     }
 
@@ -231,6 +233,13 @@ impl WatchPanel {
 
     fn update_snapshot(&mut self, snapshot: WatchSnapshot, at: Timestamp) {
         self.controls.reconcile(&snapshot);
+        // A new follow-up can displace the control that was just refused.
+        let stale_row = self
+            .controls
+            .stale_target
+            .take()
+            .filter(|_| self.open)
+            .and_then(|id| record_ids(&snapshot).position(|record| record == RecordId::Watch(id)));
         self.expanded = record_ids(&snapshot)
             .filter(|key| self.expanded.contains(key))
             .collect();
@@ -238,6 +247,12 @@ impl WatchPanel {
             && *last == snapshot
         {
             *synced_at = at;
+            if let Some(item_ix) = stale_row {
+                self.scroll.scroll_to(ListOffset {
+                    item_ix,
+                    offset_in_item: px(0.),
+                });
+            }
             return;
         }
         let mut top = self.scroll.logical_scroll_top();
@@ -254,7 +269,12 @@ impl WatchPanel {
             + snapshot.watches.len()
             + snapshot.episodes.len();
         self.scroll.reset(count);
-        if let Some(id) = anchor
+        if let Some(item_ix) = stale_row {
+            self.scroll.scroll_to(ListOffset {
+                item_ix,
+                offset_in_item: px(0.),
+            });
+        } else if let Some(id) = anchor
             && let Some(row) = record_ids(&snapshot).position(|record| record == id)
         {
             top.item_ix = row;

@@ -8,6 +8,7 @@ use uuid::Uuid;
 pub(super) struct Controls {
     by_watch: HashMap<Uuid, Submission>,
     pub(super) notice: Option<(String, bool)>,
+    pub(super) stale_target: Option<Uuid>,
 }
 
 #[derive(Clone, Copy)]
@@ -36,6 +37,7 @@ impl Controls {
         self.by_watch
             .insert(control.watch_ref, Submission::Sending(request));
         self.notice = None;
+        self.stale_target = None;
         Some(request)
     }
 
@@ -56,6 +58,8 @@ impl Controls {
             .then_some(Retry { control, request });
         *submission = Submission::Refreshing(retry);
         if visible {
+            self.stale_target =
+                matches!(result, Err(WatchControlError::Stale)).then_some(control.watch_ref);
             let warning = result.is_err();
             let text = match result {
                 Ok(()) => match control.action {
@@ -141,6 +145,7 @@ impl Desktop {
             return;
         }
         if session.watch.get_control(control.watch_ref) != Some(control) {
+            session.watch.controls.stale_target = Some(control.watch_ref);
             session.watch.controls.notice =
                 Some(("观察版本或状态已变化，请使用当前跟进卡。".into(), true));
             self.read_watch(index, true, cx);
