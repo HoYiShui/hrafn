@@ -135,9 +135,26 @@ export async function replay_decision_chart_for_tests(app: Awaited<ReturnType<ty
     await until(state => state.decision_controls.includes("personal-review-link"));
     const returned = await inspect("shot,04-returned");
     assert.equal(returned.decision_chart, null);
+    phase = "reopen";
+    await inspect("button,personal-review-link");
+    await until(state => state.decision_chart?.masked === true && state.chart !== null);
+    const reopened = await inspect("no-button,review-back", "shot,05-reopened");
+    assert.deepEqual(reopened.decision_chart, before.decision_chart);
+    assert.deepEqual(reopened.chart?.annotations, before.chart?.annotations);
+    assert.deepEqual(reopened.chart?.visible, before.chart?.visible);
+    assert.equal(reopened.chart?.as_of_ms, expected.chart_at);
+    assert.equal(reopened.chart?.last_ms, before.chart?.last_ms);
+    assert.equal(reopened.chart?.bars, before.chart?.bars);
+    assert.deepEqual(reopened.chart?.fills, []);
+    const second_market = reads.filter(r => r.phase === phase && r.path.includes("interval=15m"));
+    assert.equal(second_market.length, 1);
+    assert.equal(second_market[0]?.bars?.last, expected.chart_at);
+    assert.ok(reads.some(r => r.phase === phase && r.path === approval_url && r.status === 200));
+    await inspect("button,review-exit");
+    await until(state => state.decision_controls.includes("personal-review-link"));
     assert.deepEqual(writes, []);
     assert.notDeepEqual(await readFile(join(frames, "02-blind.png")), await readFile(join(frames, "03-revealed.png")));
-    await writeFile(join(out, "review-evidence.json"), JSON.stringify({ computer_use, reads, before, after, writes }, null, 2));
+    await writeFile(join(out, "review-evidence.json"), JSON.stringify({ computer_use, reads, before, after, reopened, writes }, null, 2));
     child.stdin.end();
     assert.deepEqual(await ended, [0, null]);
   } finally {
