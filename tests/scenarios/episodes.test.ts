@@ -151,7 +151,7 @@ async function create_market_session_for_tests(t: TestContext, options: { entry?
       return z.uuid().parse(row.episode_id);
     }));
     assert.equal(episodes.size, 1);
-    return { episode_ref: z.uuid().parse([...episodes][0]), positions };
+    return { episode_ref: z.uuid().parse([...episodes][0]), positions, ref, fills };
   }
   return { app, db, core, simulator, session_ref, version_ref, send, command, confirm, episodes, recaps, order, trade, fill_approved, halve_shorts };
 }
@@ -293,29 +293,84 @@ test("decision-aware review links a natural-language multi-market reduction to e
   assert.deepEqual(approved.item_refs, item_refs);
   const approval_at = z.int().parse(f.db.prepare("SELECT created_at FROM proposal_decisions WHERE id=?")
     .get(z.uuid().parse(approved.decision_ref))?.created_at);
-  const late = await record_counterexample("后补解释：回看才觉得当时已经失效");
-  for (const [index, [market,, target]] of sizes.entries()) {
-    const item = item_refs[index]!;
-    const result = await f.fill_approved(item, market, target, "reduce", item === sol_item ? ["0.4"] : [target]);
-    assert.equal(result.episode_ref, episode.id);
+  for (const [market,, target] of sizes.slice(0, 2)) {
+    const item = market === "BTC" ? btc_item : eth_item;
+    assert.equal((await f.fill_approved(item, market, target, "reduce")).episode_ref, episode.id);
   }
-  assert.deepEqual(f.episodes(), [episode]);
-  async function review_at(through_ms?: number) {
-    const response = await f.app.api(`/v1/personal/entry-review${through_ms === undefined ? "" : `?through_ms=${through_ms}`}`);
+  const first = await f.fill_approved(sol_item, "SOL", "1", "reduce", ["0.4"]);
+  assert.equal(first.episode_ref, episode.id);
+  async function review_at(through_ms?: number, from_ms?: number) {
+    const query = new URLSearchParams();
+    if (through_ms !== undefined) query.set("through_ms", String(through_ms));
+    if (from_ms !== undefined) query.set("from_ms", String(from_ms));
+    const response = await f.app.api(`/v1/personal/entry-review?${query}`);
+    assert.equal(response.status, 200);
     return entry_review.extend({ schema_version: z.literal(1) }).parse(await response.json());
   }
+  const first_cutoff = Date.now();
+  const first_review = await review_at(first_cutoff);
+  const episode_at_first = `${path}/review?episode_ref=${episode.id}&as_of_ms=${first_cutoff}`;
+  const first_episode_review = await (await f.app.api(episode_at_first)).json();
+  const first_leg = first_review.order_reviews?.find(row => row.refs.item_ref === sol_item);
+  assert.ok(first_leg);
+  assert.equal(first_leg.visible_base_quantity, "0.4");
+  assert.equal(first_leg.quantity_delta, "-0.6");
+  assert.equal(first_leg.cancellation, null);
+  assert.equal(first_leg.executions.length, 1);
+  assert.ok(first_leg.unknown.includes("execution_coverage"));
+
+  const late = await record_counterexample("后补解释：回看才觉得当时已经失效");
+  assert.deepEqual(await f.simulator.fill_next(first.ref, { sequence: 1, quantity: "0.4" }), first.fills[0]);
+  const second = await f.simulator.fill_next(first.ref, { sequence: 2, quantity: "0.3" });
+  assert.deepEqual(await f.simulator.fill_next(first.ref, { sequence: 2, quantity: "0.3" }), second);
+  const stored_fills = f.db.prepare(`SELECT id,episode_id FROM fills WHERE order_id=? ORDER BY executed_at`);
+  const order_ref = first_leg.executions[0]!.refs.order_ref!;
+  await wait_for_for_tests(() => stored_fills.all(order_ref).filter(fill => fill.episode_id === episode.id).length === 2);
+  const fill_refs = stored_fills.all(order_ref).map(fill => fill.id);
+  const second_cutoff = Date.now();
+  const second_review = await review_at(second_cutoff);
+  const second_leg = second_review.order_reviews?.find(row => row.refs.item_ref === sol_item);
+  assert.ok(second_leg);
+  assert.equal(second_leg.visible_base_quantity, "0.7");
+  assert.equal(second_leg.quantity_delta, "-0.3");
+  assert.equal(second_leg.cancellation, null);
+  assert.deepEqual(second_leg.executions.map(fill => [fill.refs.fill_ref, fill.quantity, fill.visible_base_quantity, fill.quantity_delta]),
+    [[fill_refs[0], "0.4", "0.4", "-0.6"], [fill_refs[1], "0.3", "0.7", "-0.3"]]);
+
+  const cancelled = await f.simulator.cancel_remaining(first.ref);
+  assert.deepEqual(await f.simulator.cancel_remaining(first.ref), cancelled);
+  const reconciliation = f.db.prepare(`SELECT j.status FROM jobs j JOIN orders o ON o.attempt_id=j.attempt_id
+    WHERE o.id=? AND j.kind='reconcile_order'`);
+  await wait_for_for_tests(() => reconciliation.get(order_ref)?.status === "succeeded");
+  assert.deepEqual(stored_fills.all(order_ref).map(fill => fill.id), fill_refs);
+  const current = await f.app.api(`${path}/facts?refresh=1`);
+  assert.equal(current.status, 200);
+  assert.equal(session_facts.extend({ schema_version: z.literal(1) }).parse(await current.json()).account.status, "current");
+  assert.equal((await f.trade("SOL", "0.2", "reduce")).episode_ref, episode.id);
+  assert.deepEqual(f.episodes(), [episode]);
+  assert.deepEqual(await review_at(first_cutoff), first_review);
+  assert.deepEqual(await (await f.app.api(episode_at_first)).json(), first_episode_review);
+  assert.doesNotMatch(JSON.stringify(first_episode_review), new RegExp(late));
+  assert.deepEqual(await review_at(second_cutoff), second_review);
   assert.equal((await review_at(approval_at - 1)).order_reviews, undefined);
   const at_approval = (await review_at(approval_at)).order_reviews!;
   assert.equal(at_approval.length, 3);
-  assert.ok(at_approval.every(row => row.executions.length === 0 && row.visible_base_quantity === null && row.episode_ref === null));
+  assert.ok(at_approval.every(row => row.executions.length === 0 && row.visible_base_quantity === null
+    && row.episode_ref === null && row.cancellation === null));
   const result = await review_at();
   assert.equal(result.evaluated, 0);
   assert.equal(result.comparisons.length, 1);
   const rows = result.order_reviews!;
-  assert.equal(rows.length, 3);
+  assert.equal(rows.length, 4);
+  const other_sol = rows.find(row => row.plan.market === "SOL" && row.refs.item_ref !== sol_item)!;
+  assert.notEqual(other_sol.refs.decision_ref, approved.decision_ref);
+  assert.notEqual(other_sol.executions[0]?.refs.order_ref, order_ref);
+  assert.equal(other_sol.visible_base_quantity, "0.2");
+  assert.equal(other_sol.quantity_delta, "0");
+  assert.equal(other_sol.cancellation, null);
   for (const [index, [market, initial, target]] of sizes.entries()) {
     const row = rows.find(r => r.refs.item_ref === item_refs[index])!;
-    const visible = market === "SOL" ? "0.4" : target;
+    const visible = market === "SOL" ? "0.7" : target;
     assert.equal(row.episode_ref, episode.id);
     assert.equal(row.plan.market, market);
     assert.equal(row.plan.system_version_ref, f.version_ref);
@@ -330,10 +385,16 @@ test("decision-aware review links a natural-language multi-market reduction to e
     assert.equal(row.target_base_quantity, target);
     assert.equal(row.visible_base_quantity, visible);
     assert.equal(row.visible_signed_base_change, visible);
-    assert.equal(row.quantity_delta, market === "SOL" ? "-0.6" : "0");
-    assert.equal(row.executions.length, 1);
-    assert.match(row.executions[0]!.text, /模拟成交/);
-    assert.equal(row.executions[0]!.refs.item_ref, row.refs.item_ref);
+    assert.equal(row.quantity_delta, market === "SOL" ? "-0.3" : "0");
+    assert.equal(row.executions.length, market === "SOL" ? 2 : 1);
+    for (const fill of row.executions) {
+      assert.match(fill.text, /模拟成交/);
+      assert.equal(fill.episode_ref, episode.id);
+      assert.equal(fill.refs.item_ref, row.refs.item_ref);
+      assert.equal(fill.refs.decision_ref, row.refs.decision_ref);
+      assert.equal(fill.refs.view_ref, row.refs.view_ref);
+      assert.ok(fill.known_at_ms >= fill.at_ms && fill.at_ms >= approval_at);
+    }
     assert.ok(row.known_at_approval.every(entry => entry.known_at_ms <= approval_at));
     assert.ok(row.known_at_approval.some(entry => entry.refs.event_ref === event_ref && entry.original === original));
     assert.ok(row.unknown.includes("invalidation_outcome") && row.unknown.includes("final_position"));
@@ -348,8 +409,23 @@ test("decision-aware review links a natural-language multi-market reduction to e
   assert.deepEqual(btc.protection_comparison, { status: "no_approved_leg", approved_minus_plan_trigger: null });
   assert.deepEqual(sol.protection_comparison, { status: "different_market", approved_minus_plan_trigger: null });
   assert.ok(sol.unknown.includes("actual_protection"));
-  const linked = z.object({ order_reviews: z.array(z.unknown()) }).parse(await (await f.app.api(btc.review_url)).json());
-  assert.deepEqual(linked.order_reviews, rows);
+  assert.equal(btc.cancellation, null);
+  assert.equal(eth.cancellation, null);
+  assert.ok(sol.cancellation);
+  const cancellation_record = f.db.prepare(`SELECT r.id FROM orders o JOIN context_records r ON r.id=o.last_observation_id
+    WHERE o.id=? AND o.status='cancelled'`).get(order_ref);
+  assert.partialDeepStrictEqual(sol.cancellation, {
+    refs: { record_ref: cancellation_record?.id, order_ref, attempt_ref: sol.executions[0]!.refs.attempt_ref },
+    submitted_base_quantity: "1", reported_filled_base_quantity: "0.7", cancelled_base_quantity: "0.3", fills_match_report: true,
+  });
+  assert.ok(sol.cancellation.known_at_ms >= sol.cancellation.observed_at_ms && sol.cancellation.observed_at_ms > second_cutoff);
+  assert.ok(!sol.unknown.includes("execution_coverage"));
+  assert.deepEqual((await review_at(sol.cancellation.known_at_ms, sol.cancellation.observed_at_ms)).order_reviews, [sol]);
+  assert.deepEqual((await review_at(sol.cancellation.known_at_ms - 1)).order_reviews?.find(row => row.refs.item_ref === sol_item), second_leg);
+  const linked = z.object({ order_reviews: entry_review.shape.order_reviews.unwrap() })
+    .parse(await (await f.app.api(btc.review_url)).json());
+  assert.deepEqual(new Map(linked.order_reviews.map(row => [row.refs.item_ref, row])),
+    new Map(rows.map(row => [row.refs.item_ref, row])));
   const archive = z.object({ timeline: z.array(z.object({ refs: z.object({ record_ref: z.uuid().optional() }) })) })
     .parse(await (await f.app.api(`${path}/review`)).json());
   assert.ok(archive.timeline.some(e => e.refs.record_ref === late));
@@ -360,9 +436,18 @@ test("decision-aware review links a natural-language multi-market reduction to e
   await wait_for_for_tests(() => requests.some(r => r.includes("复盘最近解除套保的原计划和保护线")), 10_000);
   const prompt = requests.find(r => r.includes("复盘最近解除套保的原计划和保护线"))!;
   assert.match(prompt, /order_reviews/);
-  assert.ok(prompt.includes(sol.executions[0]!.refs.fill_ref!) && prompt.includes(contrary));
+  assert.ok(sol.executions.every(fill => prompt.includes(fill.refs.fill_ref!)) && prompt.includes(contrary));
+  assert.ok(prompt.includes(sol.cancellation.refs.record_ref) && prompt.includes("cancelled_base_quantity"));
   assert.ok(!prompt.includes(late));
-  assert.equal((await f.simulator.inspect()).receipts.length, 6);
+  assert.equal((await f.simulator.inspect()).receipts.length, 7);
+  t.diagnostic(JSON.stringify({ account: "demo-empty", session_ref: f.session_ref, episode_ref: sol.episode_ref,
+    system_version_ref: sol.plan.system_version_ref, view_ref: sol.refs.view_ref, view_revision: sol.view_revision,
+    decision_ref: sol.refs.decision_ref, approved_at_ms: approval_at, historical_cutoffs_ms: [first_cutoff, second_cutoff],
+    legs: [btc, eth, sol, other_sol].map(row => ({ market: row.plan.market, item_ref: row.refs.item_ref,
+      target: row.target_base_quantity, visible: row.visible_base_quantity, delta: row.quantity_delta })),
+    sol_fills: sol.executions.map(({ refs, at_ms, known_at_ms, quantity, visible_base_quantity, quantity_delta }) =>
+      ({ fill_ref: refs.fill_ref, at_ms, known_at_ms, quantity, visible_base_quantity, quantity_delta })),
+    cancellation: sol.cancellation, counterexample_ref: contrary, late_evidence_ref: late }));
 });
 
 test("decision review isolates sessions and reveals only evidence known at the cutoff", async t => {

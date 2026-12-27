@@ -6,6 +6,7 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
+import { entry_review } from "../../src/contracts/entry-review.js";
 import { connect_database } from "../../src/store/db-client.js";
 import type { reconciliation_operations } from "../../src/trading/reconciliation.js";
 import { create_core_fixture_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
@@ -14,7 +15,7 @@ import type { Event } from "./simulator/protocol.js";
 
 const confirmations = z.object({ approve: z.looseObject({ kind: z.string() }) });
 
-async function submit_for_tests(t: TestContext, fault: "partial_fill" | "hide_filled_history") {
+async function submit_for_tests(t: TestContext, fault: "partial_fill" | "hide_filled_history", objective?: string) {
   const app = await create_core_fixture_for_tests(t);
   const simulator = await create_simulator_for_tests();
   t.after(() => simulator.dispose());
@@ -39,7 +40,7 @@ async function submit_for_tests(t: TestContext, fault: "partial_fill" | "hide_fi
   const approved = await approve({ kind: "order", items: [{ action: "place", account_ref: "demo-empty", binding_ref,
     system_version_ref: version_ref, market: "BTC", side: "buy", position_effect: "increase",
     quantity: { kind: "absolute", quantity: "0.01", unit: "base" }, method: { kind: "market" }, protections: [],
-    account_impact: "synthetic event replay" }] });
+    account_impact: "synthetic event replay", ...(objective && { decision_plan: { objective } }) }] });
   assert.equal(z.object({ state: z.string() }).parse(approved).state, "approved");
   const db = new DatabaseSync(app.db, { readOnly: true });
   t.after(() => db.close());
@@ -49,7 +50,7 @@ async function submit_for_tests(t: TestContext, fault: "partial_fill" | "hide_fi
   const stopped = await core.finished;
   assert.equal(stopped.status, 0, stopped.stderr);
   const ref = { account_id: "sim-demo-empty", client_order_id: z.string().parse(attempt.get()?.client_order_id) };
-  return { path: app.db, db, attempt, ref, simulator, reader: create_reader_for_tests(read_access),
+  return { app, path: app.db, db, attempt, ref, simulator, reader: create_reader_for_tests(read_access),
     fills: db.prepare("SELECT exchange_fill_id,quantity FROM fills ORDER BY exchange_fill_id"),
     order: db.prepare("SELECT status,filled_quantity,revision FROM orders"),
     job: db.prepare("SELECT status,claim_generation,error_json FROM jobs WHERE kind='reconcile_order'") };
@@ -140,7 +141,7 @@ test("standalone reconciler discovers a filled order through events after the si
 });
 
 test("merge a fill before its snapshot across restart and add a late fill after cancellation", { timeout: 25_000 }, async t => {
-  const f = await submit_for_tests(t, "partial_fill");
+  const f = await submit_for_tests(t, "partial_fill", "Replay a partially filled order against its plan");
   await f.simulator.cancel_remaining(f.ref);
   const events = await f.reader.list_events(f.ref);
   const [first, late] = events.filter(event => event.kind === "fill");
@@ -165,6 +166,8 @@ test("merge a fill before its snapshot across restart and add a late fill after 
   const terminal = f.order.get();
   assert.equal(terminal?.filled_quantity, cancelled.order.cumulative_filled);
   assert.deepEqual(f.fills.all().map(row => ({ ...row })), [{ exchange_fill_id: first.fill.fill_id, quantity: first.fill.quantity }]);
+  const terminal_known_at = z.int().parse(f.db.prepare(`SELECT max(r.created_at,r.observed_at) known_at_ms
+    FROM orders o JOIN context_records r ON r.id=o.last_observation_id`).get()?.known_at_ms);
   delivery = [late, old, late];
   await wait_for_for_tests(() => f.job.get()?.status === "succeeded");
   await resumed.stop();
@@ -173,6 +176,29 @@ test("merge a fill before its snapshot across restart and add a late fill after 
     .sort((a, b) => a.fill_id.localeCompare(b.fill_id)).map(fill => ({ exchange_fill_id: fill.fill_id, quantity: fill.quantity })));
   assert.equal((await f.simulator.inspect()).receipts.length, 1);
   assert_no_resend(f);
+
+  await f.app.start();
+  async function review(through_ms: number) {
+    const response = await f.app.api(`/v1/personal/entry-review?through_ms=${through_ms}`);
+    assert.equal(response.status, 200);
+    const { order_reviews: [row] } = z.object({ order_reviews: z.tuple([entry_review.shape.order_reviews.unwrap().element]) })
+      .parse(await response.json());
+    return row;
+  }
+  const at_cancel = await review(terminal_known_at);
+  assert.equal(at_cancel.visible_base_quantity, first.fill.quantity);
+  assert.equal(at_cancel.quantity_delta, first.fill.quantity === "0.003" ? "-0.007" : "-0.008");
+  assert.equal(at_cancel.executions.length, 1);
+  assert.partialDeepStrictEqual(at_cancel.cancellation, { reported_filled_base_quantity: "0.005",
+    cancelled_base_quantity: "0.005", known_at_ms: terminal_known_at, fills_match_report: false });
+  assert.ok(at_cancel.unknown.includes("execution_coverage"));
+  const settled = await review(Date.now());
+  assert.equal(settled.visible_base_quantity, "0.005");
+  assert.equal(settled.quantity_delta, "-0.005");
+  assert.deepEqual(settled.executions.map(fill => fill.quantity).sort(), ["0.002", "0.003"]);
+  assert.deepEqual(settled.cancellation, { ...at_cancel.cancellation, fills_match_report: true });
+  assert.ok(!settled.unknown.includes("execution_coverage"));
+  t.diagnostic(`Core API cancellation replay: reported ${at_cancel.cancellation?.reported_filled_base_quantity}, visible at cutoff ${terminal_known_at} was ${at_cancel.visible_base_quantity}, settled visible ${settled.visible_base_quantity} across ${settled.executions.length} fills.`);
 });
 
 for (const unavailable of ["/events", "/history"]) {

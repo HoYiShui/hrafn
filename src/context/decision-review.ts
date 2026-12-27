@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { Decimal } from "decimal.js";
 import { z } from "zod";
 import { fill_fact } from "../adapters/exchanges/hyperliquid/observations.js";
+import { submission } from "../adapters/exchanges/simulator/protocol.js";
 import { restore_user_message } from "../adapters/http/protocol.js";
 import { order_intent } from "../contracts/order-proposals.js";
 import { list_order_reviews, get_order_position_basis } from "./order-review.js";
@@ -125,6 +126,9 @@ const review_fills = select_model_facts({
     CASE WHEN f.exchange_namespace='perp' THEN o.content_json END fill_json,
     f.exchange_namespace,p.id order_ref,p.origin_session_id order_session,p.attempt_id,p.recorded_at order_recorded,
     p.attribution_source order_attribution,p.parent_order_id,
+    (permitted.value IS NULL AND f.exchange_namespace='simulator' AND p.exchange_namespace='simulator'
+      AND f.attribution_source='submission' AND p.attribution_source='submission'
+      AND o.source IN ('simulator:history','simulator:fill_events') AND p.attempt_id=o.scope_json->>'attempt_ref') simulator_submission,
     permitted.value IS NULL demo,(SELECT network FROM accounts WHERE id=f.account_id) network,
     f.attribution_record_id,a.id user_attribution`,
   scope: `${fill_history_query.scope} AND f.origin_session_id=s.id AND o.kind='observation'
@@ -136,7 +140,8 @@ function list_review_fills({ db, session, grants, cutoff, timeline }: Review, ep
   const attribution = db.prepare(`SELECT id,source,content_json->>'$.market' market,content_json->>'$.side' side,
     max(created_at,coalesce(observed_at,0)) known_at_ms FROM context_records
     WHERE id=? AND session_id=? AND (account_id IS NULL OR id=?) AND known_at_ms<=?`);
-  const placement = db.prepare(`SELECT i.id item_ref,i.proposal_id,i.approved_view_id,d.id decision_ref,i.intent_json
+  const placement = db.prepare(`SELECT i.id item_ref,i.proposal_id,i.approved_view_id,d.id decision_ref,i.intent_json,
+    t.request_json,t.client_order_id
     FROM order_attempts t JOIN proposal_items i ON i.id=t.item_id AND i.kind='order'
     JOIN proposal_decisions d ON d.id=i.approval_decision_id AND d.action='approve' AND d.outcome='accepted'
     WHERE t.id=? AND t.session_id=? AND t.operation_key='place' AND d.created_at<=t.sent_at AND t.sent_at<=?`);
@@ -156,19 +161,30 @@ function list_review_fills({ db, session, grants, cutoff, timeline }: Review, ep
       || /(^|:)(simulator|synthetic|offline|replay|testnet)(:|$)/.test(source);
     const mode = simulated ? "simulated" : evidence && row.network === "MAINNET" ? "mainnet" : "unknown";
     const participation = proof?.source === "episode:participation" ? proof : undefined;
-    const market = evidence?.market ?? participation?.market ?? null;
-    const side = evidence?.side ?? participation?.side ?? null;
+    let market = evidence?.market ?? participation?.market ?? null;
+    let side = evidence?.side ?? participation?.side ?? null;
     let planned_quantity: string | null = null;
     let deviation = "unknown";
     let adverse_limit_delta: string | null = null;
     let limit_price: string | null = null;
-    if (row.order_session === session && Number(row.order_recorded) <= cutoff) {
+    // A reconciled simulator fill already pinned its order and attempt when it
+    // was recorded. orders.recorded_at advances on later snapshots, including cancellation.
+    if (row.order_session === session && (row.simulator_submission === 1 || Number(row.order_recorded) <= cutoff)) {
       refs.order_ref = String(row.order_ref);
       const item = placement.get(row.attempt_id!, session, row.executed_at!);
       if (item) {
         Object.assign(refs, { attempt_ref: row.attempt_id, item_ref: item.item_ref, proposal_ref: item.proposal_id,
           view_ref: item.approved_view_id, decision_ref: item.decision_ref });
         const intent = order_intent.safeParse(JSON.parse(String(item.intent_json))).data;
+        if (row.simulator_submission === 1 && intent?.action === "place") {
+          const request = submission.safeParse(JSON.parse(String(item.request_json))).data;
+          if (request?.account_id === `sim-${row.account_id}` && request.client_order_id === item.client_order_id
+            && request.trade?.market === intent.market && request.trade.side === intent.side
+            && request.trade.position_effect === intent.position_effect) {
+            market ??= request.trade.market;
+            side ??= request.trade.side;
+          }
+        }
         if (intent?.action === "place" && market === intent.market && side === intent.side) {
           if (intent.quantity.kind === "absolute" && intent.quantity.unit === "base") planned_quantity = intent.quantity.quantity;
           if (intent.method.kind === "limit" && /^\d+(\.\d+)?$/.test(String(row.price))) {
@@ -309,7 +325,7 @@ export const get_decision_review = define_operation("read", request, (db, { sess
     }
   }
   review.timeline.sort((a, b) => a.known_at_ms - b.known_at_ms || a.at_ms - b.at_ms);
-  const order_reviews = list_order_reviews(session_ref, review.timeline).filter(row => !episode_ref
+  const order_reviews = list_order_reviews(db, session_ref, review.grants, review.cutoff, review.timeline).filter(row => !episode_ref
     || row.executions.some(fill => fill.episode_ref === episode_ref));
   const timeline = review.timeline.filter(entry => {
     if (entry.kind === "fill" || entry.episode_ref) return !episode_ref || entry.episode_ref === episode_ref;

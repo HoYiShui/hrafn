@@ -235,7 +235,9 @@ export function get_entry_review(db: DatabaseSync, { through_ms = Date.now(), fr
     if (!review) continue;
     const entries = list_session_entries(db, review, from_ms, through_ms);
     comparisons.push(...entries.comparisons);
-    order_reviews.push(...review.order_reviews.filter(row => row.approved_at_ms >= from_ms || row.executions.some(fill => fill.at_ms >= from_ms)));
+    order_reviews.push(...review.order_reviews.filter(row => row.approved_at_ms >= from_ms
+      || row.executions.some(fill => fill.at_ms >= from_ms)
+      || (row.cancellation && row.cancellation.observed_at_ms >= from_ms)));
     for (const item of entries.cases) {
       counts[item.status]++;
       if (!personal || counts[item.status] <= 2) cases.push(item);

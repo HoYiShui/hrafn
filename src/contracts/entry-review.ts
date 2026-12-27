@@ -36,7 +36,14 @@ const order_review = z.strictObject({
     approved_minus_plan_trigger: z.string().nullable(),
   }).nullable(),
   executions: z.array(evidence.extend({ mode: review_mode, episode_ref: z.uuid().nullable(), price: z.string(), quantity: z.string(),
-    limit_price: z.string().nullable(), adverse_limit_delta: z.string().nullable() })),
+    limit_price: z.string().nullable(), adverse_limit_delta: z.string().nullable(),
+    visible_base_quantity: z.string().optional(), quantity_delta: z.string().nullable().optional() })),
+  // Saved Personal requests can contain reviews created before these fields existed.
+  cancellation: z.strictObject({
+    refs: z.object({ record_ref: z.uuid(), order_ref: z.uuid(), attempt_ref: z.uuid() }),
+    observed_at_ms: time, known_at_ms: time, submitted_base_quantity: z.string(), reported_filled_base_quantity: z.string(),
+    cancelled_base_quantity: z.string(), fills_match_report: z.boolean(),
+  }).nullable().optional(),
   unknown: z.array(z.string()),
 });
 export type OrderReview = z.infer<typeof order_review>;

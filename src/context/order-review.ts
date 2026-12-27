@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { found_history, published_order_snapshot, submission } from "../adapters/exchanges/simulator/protocol.js";
 import { Finance } from "../adapters/exchanges/wire.js";
 import { order_position_basis, type OrderReview } from "../contracts/entry-review.js";
 import { review_order_plan, type OrderIntentFields } from "../contracts/order-proposals.js";
@@ -76,9 +77,54 @@ function get_approval_evidence(timeline: Entry[], proposal: Entry, approval: Ent
     relation: get_text(e.relation), verification: get_text(e.verification) }));
 }
 
-export function list_order_reviews(session_ref: string, timeline: Entry[]): OrderReview[] {
+type Cancellation = NonNullable<OrderReview["cancellation"]>;
+
+function list_simulator_cancellations(db: DatabaseSync, session_ref: string, grants: string, cutoff: number) {
+  const cancellations = new Map<string, Omit<Cancellation, "fills_match_report">>();
+  // orders only stores the latest snapshot. Read the immutable observation and
+  // bind it to the exact place attempt rather than using the current order state.
+  const rows = db.prepare(`SELECT r.id record_ref,r.source,r.content_json,r.observed_at,
+    max(r.observed_at,r.created_at) known_at_ms,t.id attempt_ref,t.item_id,t.account_id,t.client_order_id,
+    t.sent_at,t.request_json,o.id order_ref
+    FROM context_records r JOIN order_attempts t ON t.id=r.scope_json->>'attempt_ref'
+      AND t.session_id=r.session_id AND t.account_id=r.account_id AND t.operation_key='place'
+      AND t.binding_id=r.scope_json->>'binding_ref' AND t.client_order_id=r.scope_json->>'client_order_id'
+    JOIN account_bindings b ON b.id=t.binding_id AND b.binding_generation=r.scope_json->>'binding_generation'
+    JOIN orders o ON o.attempt_id=t.id AND o.account_id=t.account_id AND o.origin_session_id=t.session_id
+      AND o.exchange_namespace='simulator' AND o.attribution_source='submission' AND o.parent_order_id IS NULL
+      AND o.exchange_order_id=CAST(r.content_json->>'$.order.order_id' AS TEXT)
+    JOIN json_each(?2) permitted ON permitted.key=t.account_id AND permitted.value IS NULL
+    WHERE r.session_id=?1 AND r.kind='observation' AND r.source IN ('simulator:history','simulator:order_event')
+      AND r.content_json->>'$.order.status'='cancelled' AND t.sent_at<=r.observed_at AND known_at_ms<=?3
+      AND NOT EXISTS (SELECT 1 FROM context_records n WHERE n.supersedes_id=r.id AND n.created_at<=?3)
+    ORDER BY known_at_ms,r.observed_at,r.id`).all(session_ref, grants, cutoff);
+  for (const row of rows) {
+    const item_ref = String(row.item_id);
+    if (cancellations.has(item_ref)) continue;
+    const schema = row.source === "simulator:history" ? found_history : published_order_snapshot;
+    const snapshot = schema.safeParse(JSON.parse(String(row.content_json))).data;
+    const request = submission.safeParse(JSON.parse(String(row.request_json))).data;
+    if (!snapshot || !request) continue;
+    const { order, observed_at_ms } = snapshot;
+    const submitted = new Finance(order.quantity);
+    const filled = new Finance(order.cumulative_filled);
+    if (order.account_id !== `sim-${row.account_id}` || order.account_id !== request.account_id
+      || order.client_order_id !== row.client_order_id || order.client_order_id !== request.client_order_id
+      || observed_at_ms !== row.observed_at || order.accepted_at_ms < Number(row.sent_at) || order.accepted_at_ms > observed_at_ms
+      || !submitted.eq(request.quantity) || !filled.lt(submitted) || !new Finance(order.remaining_quantity).isZero()) continue;
+    cancellations.set(item_ref, { refs: { record_ref: String(row.record_ref), order_ref: String(row.order_ref),
+      attempt_ref: String(row.attempt_ref) }, observed_at_ms, known_at_ms: Number(row.known_at_ms),
+      submitted_base_quantity: submitted.toFixed(), reported_filled_base_quantity: filled.toFixed(),
+      cancelled_base_quantity: submitted.minus(filled).toFixed() });
+  }
+  return cancellations;
+}
+
+export function list_order_reviews(db: DatabaseSync, session_ref: string, grants: string, cutoff: number, timeline: Entry[]): OrderReview[] {
+  const cancellations = list_simulator_cancellations(db, session_ref, grants, cutoff);
   const proposals = new Map<string, Entry>();
-  const fills = Map.groupBy(timeline.filter(e => e.kind === "fill" && e.refs.decision_ref), e => e.refs.decision_ref);
+  const fills = Map.groupBy(timeline.filter(e => e.kind === "fill" && e.refs.decision_ref && e.refs.item_ref),
+    e => `${e.refs.decision_ref}:${e.refs.item_ref}`);
   for (const e of timeline) if (e.kind === "proposal" && e.item_kind === "order") {
     proposals.set(`${e.refs.view_ref}:${e.refs.item_ref}`, e);
   }
@@ -86,29 +132,40 @@ export function list_order_reviews(session_ref: string, timeline: Entry[]): Orde
   for (const decision of timeline) {
     if (decision.kind !== "decision" || decision.item_kind !== "order" || decision.action !== "approve" || decision.outcome !== "accepted") continue;
     const { view_ref, item_ref, decision_ref } = decision.refs;
+    if (!view_ref || !item_ref || !decision_ref) continue;
     const proposal = proposals.get(`${view_ref}:${item_ref}`);
     if (!proposal || proposal.known_at_ms > decision.at_ms || typeof proposal.view_revision !== "number") continue;
     const plan = review_order_plan.safeParse(proposal.plan).data;
     if (!plan || (plan.position_effect !== "reduce" && !plan.decision_plan)) continue;
-    const executions = (fills.get(decision_ref) ?? []).flatMap(e => {
-      if (e.refs.view_ref !== view_ref || e.refs.item_ref !== item_ref || !e.refs.order_ref || !e.refs.attempt_ref
+    const position_basis = order_position_basis.safeParse(proposal.position_basis).data ?? null;
+    const target_base_quantity = get_target_quantity(plan, position_basis);
+    let cumulative = new Finance(0);
+    const executions = (fills.get(`${decision_ref}:${item_ref}`) ?? []).flatMap(e => {
+      if (e.refs.view_ref !== view_ref || !e.refs.order_ref || !e.refs.attempt_ref
         || e.attribution_source !== "submission" || e.submitted_parent !== true || e.at_ms < decision.at_ms
         || e.market !== plan.market || e.side !== plan.side) return [];
       const quantity = fill_quantity.safeParse(e.quantity).data;
       const price = get_text(e.price);
       if (!quantity || price === null) return [];
+      cumulative = cumulative.plus(quantity);
       return [{ ...get_evidence(e), episode_ref: e.episode_ref, mode: get_review_mode(e), price, quantity,
-        limit_price: get_text(e.limit_price), adverse_limit_delta: get_text(e.adverse_limit_delta) }];
+        limit_price: get_text(e.limit_price), adverse_limit_delta: get_text(e.adverse_limit_delta),
+        visible_base_quantity: cumulative.toFixed(),
+        quantity_delta: target_base_quantity === null ? null : cumulative.minus(target_base_quantity).toFixed() }];
     });
     const episode_refs = new Set(executions.map(fill => fill.episode_ref));
     const episode_ref = episode_refs.size === 1 ? executions[0]!.episode_ref : null;
-    const position_basis = order_position_basis.safeParse(proposal.position_basis).data ?? null;
-    const target_base_quantity = get_target_quantity(plan, position_basis);
-    const total = executions.length ? executions.reduce((sum, fill) => sum.plus(fill.quantity), new Finance(0)) : null;
+    const total = executions.length ? cumulative : null;
     const mode = executions.length && executions.every(e => e.mode === executions[0]!.mode)
       ? executions[0]!.mode : get_review_mode(proposal);
+    const report = cancellations.get(item_ref);
+    const cancellation = report && report.observed_at_ms >= decision.at_ms ? { ...report,
+      fills_match_report: cumulative.eq(report.reported_filled_base_quantity) && executions.every(fill =>
+        fill.refs.order_ref === report.refs.order_ref && fill.refs.attempt_ref === report.refs.attempt_ref
+        && fill.at_ms <= report.observed_at_ms) } : null;
     const known_at_approval = get_approval_evidence(timeline, proposal, decision, plan.system_version_ref);
-    const unknown = ["final_position", "execution_coverage", "slippage"];
+    const unknown = ["final_position", "slippage"];
+    if (!cancellation?.fills_match_report) unknown.push("execution_coverage");
     if (!position_basis) unknown.push("position_basis");
     if (target_base_quantity === null) unknown.push("target_base_quantity");
     if (!executions.length) unknown.push("execution");
@@ -124,7 +181,7 @@ export function list_order_reviews(session_ref: string, timeline: Entry[]): Orde
       plan, known_at_approval, position_basis, mode, target_base_quantity, visible_base_quantity: total?.toFixed() ?? null,
       quantity_delta: total && target_base_quantity !== null ? total.minus(target_base_quantity).toFixed() : null,
       visible_signed_base_change: total ? (plan.side === "buy" ? total : total.negated()).toFixed() : null,
-      protection_comparison: get_protection_comparison(plan), executions, unknown });
+      protection_comparison: get_protection_comparison(plan), executions, cancellation, unknown });
   }
   return rows;
 }

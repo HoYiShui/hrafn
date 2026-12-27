@@ -6,6 +6,14 @@
 - `decision_at_ms` 是批准订单的时刻。`decision_minus_close_ms`、`fill_minus_close_ms` 分别用批准和首笔成交时刻减去可核对的收盘时刻，负值表示提前。`decision_to_fill_ms` 是两者间隔。手工指定起点只能回看当时已确认的系统版本及其确认时已知的依据，无法推断下单决定时刻。缺证项见 `unknown`。
 - `executions` 按可知顺序列出同一入场订单在本轮的可见成交。绝对基础数量的 `quantity_delta` 是可见累计减计划量，部分成交的负差额不证明最终少成交。限价买入的 `adverse_limit_delta` 为成交价减限价，卖出反向，正值表示不利。市价单无此基准。缺少独立的同期执行报价时，滑点未知。时间差和限价差都不能证明用户动机或滑点。
 
+## 减仓与解除套保
+
+`GET /v1/personal/entry-review` 和 `GET /v1/sessions/<session_ref>/review` 的 `order_reviews` 按批准展示、决定和提案项逐腿对比。按标的核对 `target_base_quantity`、逐笔 `executions`、`visible_base_quantity` 和 `quantity_delta`。逐笔差额使用本提案项截至该笔的可见累计减批准目标。同一标的的另一提案项另算。`position_basis` 记录批准时使用的持仓观测。`known_at_approval` 保留当时已知的用户原话、系统版本及支持或反证。解除套保的含义从原计划读取，各币的基础数量分别核对。
+
+模拟器的撤单观测可在 `cancellation` 查到。`observed_at_ms` 是读到撤单状态的时间，`known_at_ms` 是复盘可使用该证据的时间。撤销量按实际提交量减撤单回报的累计成交量计算。计划偏差仍按可见逐笔成交减批准目标计算，二者可能因执行取整不同。`fills_match_report` 表示该订单、提交记录的可见成交量与撤单回报累计量一致。回报累计与可见成交分开保留。最终持仓、实际保护、滑点和跨腿盈亏仍需各自的证据。
+
+`through_ms` 和会话复盘的 `as_of_ms` 都按可知时间截断证据。之后收到的成交、轮次归属及撤单回报在旧截面中不可见。查询始终沿用当前读取授权。
+
 ## 收盘承诺
 
 本人在 Desktop Personal 可以直接问「最近三个月说等收盘确认的交易有多少实际提前进场」。在已认证的本地 HTTP 客户端中，`GET /v1/personal/entry-review` 返回全部可见样本。`from_ms` 和 `through_ms` 是包含两端的 Unix 毫秒时间。默认截止当前，向前推三个 UTC 自然月，月末按目标月最后一天截断。例如 `GET /v1/personal/entry-review?from_ms=1704067200000&through_ms=1711929599999` 查询 2024 年第一季度当时已知的证据，读取权限仍按当前状态检查。
@@ -29,3 +37,28 @@ mise exec -- node --import tsx --test \
 定向回放共 6 项通过。Core、reconciler 与本地模拟器走完批准、拆单成交和归属，模拟数量 0.2 拆成两笔 0.1，可见差额依次为 -0.1 和 0。另一起模拟入场在批准前记录反证，批准后、成交前补录同一事件时间的解释。Personal 的本地模型替身收到原反证和成交引用，补录只出现在回查页。模拟器执行市价单，限价差的方向和精度用独立十进制样例验证。
 
 手工归属场景使用临时库，通过 HTTP 建立会话、确认计划和绑定，离线插入合成观察与归属事实。跨会话样本中可判定 2 轮，提前 1 轮，收盘时履行 1 轮。另有模拟 1、冲突 1、证据不足 4，分别缺成交、错归属、缺时刻和未关联原话。升级后直接进场的下一轮没有借用上一轮承诺。查询前后输入、上下文记录和成交行数相同，订单尝试数为零。撤销读取授权后旧快照失效。Personal 场景用本地模型替身核实已确认安排进入请求，未关联的安排在可判定数中贡献零笔。以上均为合成样本。
+
+### 多币减仓、分笔成交与撤单实证
+
+Node 24.13.1 经 mise 运行类型检查与 14 项定向回归，全部通过。执行样本由临时 SQLite 库、环回 Core HTTP API、独立 reconciler 和本地模拟器产生。自然语言场景使用环回模型替身生成提案，沿真实 Core 入口确认指令并读取 Personal 与单轮次复盘。
+
+```sh
+mise exec -- pnpm typecheck
+mise exec -- node --import tsx --test \
+  --test-name-pattern='Personal entry review|decision-aware review links|decision review isolates|adverse limit|calendar months|private entry review|Private trader memory|standalone reconciler|merge a fill|complete feedback|history settles|restricted Worker|wrong event identities' \
+  tests/scenarios/{episodes,entry-review,personal-memory,execution-events}.test.ts
+```
+
+| `demo-empty` 市价单 | 批准目标 | 可见成交 | 计划差额 |
+| --- | ---: | ---: | ---: |
+| BTC 减半 | 0.01 | 0.01 | 0 |
+| ETH 减半 | 0.1 | 0.1 | 0 |
+| SOL 撤一半套保·首笔 | 1 | 0.4 | -0.6 |
+| SOL 撤一半套保·第二笔后 | 1 | 0.7 | -0.3 |
+| 后续另单 SOL 减仓 | 0.2 | 0.2 | 0 |
+
+- 同批三腿沿用展示第 1 版 `9cdf8116-289b-4150-9b3e-95f86c94cd5c`、批准决定 `6281b4e1-b12a-4d28-896c-78357d8b481e`、系统版本 `0699eae2-01c8-456a-948e-186605e3e11b` 和交易轮次 `0ea29810-c116-4321-8592-7acadc3d193d`。批准时间为 `1798369536453`。逐笔回报的发生／可知时间分别为 `1798369537634 / 1798369538638` 和 `1798369538699 / 1798369539661`。首次成交和第二笔成交截面分别用 `1798369538644`、`1798369539665` 查询，后续成交与撤单入库后复查结果相同。
+- 撤单观测 `74dbcc5d-718e-4f5c-b504-c983c5d87555` 在 `1798369540640` 读到，`1798369540642` 可知。实际提交 `1`，回报累计 `0.7`，撤销 `0.3`，可见成交与回报一致。重复成交、撤单仍各使用原标识，SOL 原单仅有两个成交记录。批准前记录的「反证原话：小时线已接近收回，但仍不明确」保留原文和未核实状态，仅关联 BTC 计划。后补解释可在最新会话时间线回查，批准证据与早期截面中没有这条记录。
+- 独立 reconciler 重启场景重复投递逐笔成交、旧订单快照和撤单快照。Core 读取 `1798369534596` 截面时，撤单已报告成交 `0.005`，仅有一笔 `0.003` 可见，`fills_match_report=false`。迟到的 `0.002` 入库后可见累计为 `0.005`，两笔各计一次，`fills_match_report=true`。提交任务只执行一次。
+
+新增撤单证据实测覆盖 `demo-empty` 的模拟市价单。`demo-open`、真实交易所的主网与测试网、只读账户的外部订单、保护组撤单和实际保护均未用于本次新增路径验收。该复盘不能用来确认实盘鉴权、最终持仓或套保盈亏。
