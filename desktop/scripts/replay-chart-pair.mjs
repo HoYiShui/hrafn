@@ -41,6 +41,7 @@ async function start_pair_core_for_tests(t, root) {
   let failSnapshot = false;
   let failWarmup = true;
   let firstWarmup;
+  let firstCoarseWarmup;
   let snapshotWarmup;
   let heldWarmup;
   let streamOnline = false;
@@ -92,7 +93,9 @@ async function start_pair_core_for_tests(t, root) {
     const window = {interval, startTime, endTime};
     requests.push(window);
     if (interval==='1h' && !firstWarmup) firstWarmup = before(window);
-    let omitFirst = false;
+    if (interval==='4h' && !firstCoarseWarmup) firstCoarseWarmup = before(window);
+    // Keep this fixture window uncached so the snapshot can exercise its own upstream outage.
+    let omitFirst = same_window(window,firstCoarseWarmup);
     if (same_window(window,firstWarmup)) {
       if (failWarmup) throw new TypeError('fixture upstream disconnected');
       if (heldWarmup && !heldWarmup.started) {
