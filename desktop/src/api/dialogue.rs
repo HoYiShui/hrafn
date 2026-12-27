@@ -424,7 +424,16 @@ impl Client {
         if let Some(before) = before {
             path.push_str(&format!("&before={before}"));
         }
-        let response = self.get(&path)?;
+        let response = if self.personal {
+            self.get(&path)?
+        } else {
+            self.agent
+                .get(format!("{}{path}", self.base))
+                .header(header::AUTHORIZATION, self.authorization.clone())
+                .header("Hrafn-Order-Cards", "1")
+                .call()
+                .map_err(request_error)?
+        };
         if matches!(
             response.status(),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
