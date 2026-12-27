@@ -75,7 +75,7 @@ impl Study {
             Status::Cancelled => "已取消",
         };
         if self.active() && self.total_pages > 0 {
-            format!("{label} · {}/{} 页", self.completed_pages, self.total_pages)
+            format!("{label} · {}/{} 步", self.completed_pages, self.total_pages)
         } else {
             label.to_owned()
         }
