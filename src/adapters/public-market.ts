@@ -1,3 +1,4 @@
+import { LosslessNumber, parse } from "lossless-json";
 import { Decimal } from "decimal.js";
 import { public_source_read_timeout_ms } from "../contracts/research.js";
 import { z } from "zod";
@@ -13,6 +14,8 @@ export const public_market_feeds = {
   backpack_markets: "https://api.backpack.exchange/api/v1/markets",
   backpack_klines: "https://api.backpack.exchange/api/v1/klines",
   blocks: "https://blockstream.info/api/blocks",
+  mempool: "https://blockstream.info/api/mempool",
+  fees: "https://blockstream.info/api/fee-estimates",
 };
 const time = z.int().positive();
 const envelope = z.object({ retCode: z.literal(0), time });
@@ -20,6 +23,9 @@ const tickers = envelope.extend({ result: z.object({ category: z.literal("linear
 const book = envelope.extend({ result: z.object({ s: z.string(), ts: time, cts: time.optional(), b: z.unknown(), a: z.unknown() }) });
 const spot_tickers = z.array(z.object({ symbol: z.string() })).min(1);
 const spot_book = z.object({ lastUpdateId: z.int().nonnegative(), bids: order_book_levels, asks: order_book_levels });
+const fee_rate = z.instanceof(LosslessNumber).transform(rate => rate.toString());
+const fee_estimates = z.object({ "1": fee_rate, "3": fee_rate, "6": fee_rate });
+const mempool = z.object({ count: z.int(), vsize: z.int(), total_fee: z.int() });
 const blocks = z.array(z.object({ id: z.string(), height: z.int(), timestamp: time, tx_count: z.int(), size: z.int(), weight: z.int() }));
 const fields = market_candle.shape;
 const spot_klines = z.array(z.tuple([fields.open_time_ms, fields.open, fields.high, fields.low,
@@ -82,6 +88,8 @@ export async function read_public_market(request: PublicMarketRequest, signal: A
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(public_source_read_timeout_ms)]);
   const known_at_ms = args.known_at_ms ?? null;
   let url = research_tool === "get_bitcoin_blocks" ? public_market_feeds.blocks
+    : research_tool === "get_bitcoin_mempool" ? public_market_feeds.mempool
+    : research_tool === "get_bitcoin_fees" ? public_market_feeds.fees
     : research_tool === "get_spot_candles" ? public_market_feeds.binance_spot_klines
     : research_tool === "get_mark_candles" ? public_market_feeds.backpack_klines
     : research_tool === "get_spot_order_book" ? public_market_feeds.binance_spot_tickers : public_market_feeds.tickers;
@@ -94,7 +102,7 @@ export async function read_public_market(request: PublicMarketRequest, signal: A
     retrieved_at_ms = Date.now();
     deadline.throwIfAborted();
     reading = false;
-    return JSON.parse(body);
+    return research_tool === "get_bitcoin_fees" ? parse(body) : JSON.parse(body);
   }
   function observation(source_time_ms?: number) {
     return { research_tool, url, retrieved_at_ms, known_at_ms, untrusted: true,
@@ -142,6 +150,16 @@ export async function read_public_market(request: PublicMarketRequest, signal: A
       url = `${public_market_feeds.binance_spot_klines}?${query}`;
       const candles = parse_spot_candles(await read_json());
       return public_market_result.parse(candle_observation(request, page, candles));
+    }
+    if (research_tool === "get_bitcoin_mempool") {
+      const pool = mempool.parse(await read_json());
+      return public_market_result.parse({ ...observation(), source: "blockstream_bitcoin_mainnet", generated_at_ms: null,
+        unconfirmed_transactions: pool.count, virtual_size_vbytes: pool.vsize, total_fee_sat: pool.total_fee });
+    }
+    if (research_tool === "get_bitcoin_fees") {
+      const rates = fee_estimates.parse(await read_json());
+      return public_market_result.parse({ ...observation(), source: "blockstream_bitcoin_mainnet", generated_at_ms: null,
+        estimated_sat_per_vbyte_by_target_blocks: rates });
     }
     if (research_tool === "get_bitcoin_blocks") {
       const rows = blocks.parse(await read_json());

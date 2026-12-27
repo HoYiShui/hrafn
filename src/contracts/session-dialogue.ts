@@ -1,6 +1,7 @@
 import { Decimal } from "decimal.js";
 import { z } from "zod";
 import type { ClientResult } from "../runtime/client-scopes.js";
+import type { bitcoin_source_labels, bitcoin_result } from "./public-market.js";
 import type { DialogueWebCall } from "./research.js";
 import { testnet_grants } from "./hl-testnet.js";
 import { candle_interval, market_instrument, public_market_identity } from "./market.js";
@@ -129,7 +130,12 @@ export type DialogueMemory = {
   previous?: DialogueSource;
   successor?: DialogueSource;
 };
+export type DialogueBitcoinCall = Omit<DialogueWebCall, "tool_name" | "receipt"> & {
+  tool_name: keyof typeof bitcoin_source_labels;
+  receipt: z.infer<typeof bitcoin_result>;
+};
 export type DialogueEvidence = {
+  bitcoin_sources?: DialogueBitcoinCall[];
   reply_ref?: string;
   memories?: DialogueMemory[];
   web_sources?: DialogueWebCall[];

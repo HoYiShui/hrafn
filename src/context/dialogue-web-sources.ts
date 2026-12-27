@@ -1,15 +1,17 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { bitcoin_result, bitcoin_source_labels, bitcoin_tool } from "../contracts/public-market.js";
+import type { DialogueBitcoinCall } from "../contracts/session-dialogue.js";
 import { get_session_tool_args_json } from "../contracts/conversation.js";
 import { type DialogueWebCall, web_source_labels, web_source_result } from "../contracts/research.js";
 import { get_visible_web_fetch_result } from "../tool_runtime/public-research.js";
 import { get_reply_request } from "./conversation.js";
 
-const web_tool = z.enum(["web_search", "web_fetch", "read_web_fetch"]);
-const call_row = z.object({ tool_call_ref: z.uuid(), tool_name: web_tool, args_json: z.string(),
+const source_tool = z.enum(["web_search", "web_fetch", "read_web_fetch", ...bitcoin_tool.options]);
+const call_row = z.object({ tool_call_ref: z.uuid(), tool_name: source_tool, args_json: z.string(),
   tool_use_id: z.string(), result_json: z.string(), started_at_ms: z.int(), finished_at_ms: z.int() });
 const messages = z.object({ messages: z.array(z.object({ role: z.string(), content: z.unknown() })) });
-const tool_use = z.object({ type: z.literal("tool_use"), name: web_tool, id: z.string(), input: z.unknown() });
+const tool_use = z.object({ type: z.literal("tool_use"), name: source_tool, id: z.string(), input: z.unknown() });
 const tool_result = z.object({ type: z.literal("tool_result"), tool_use_id: z.string(), content: z.string(),
   is_error: z.literal(false).optional() });
 
@@ -61,14 +63,15 @@ export function create_dialogue_web_source_reader(db: DatabaseSync) {
     JOIN agent_steps s ON s.id=t.step_id AND s.run_id=r.id AND s.status='succeeded'
     JOIN model_calls m ON m.id=t.model_call_id AND m.step_id=s.id AND m.status='succeeded'
     JOIN json_each(s.tool_call_refs_json) binding ON binding.value->>'$.tool_call_ref'=t.id
-    WHERE e.id=? AND t.tool_name IN ('web_search','web_fetch','read_web_fetch')
+    WHERE e.id=? AND t.tool_name IN ('web_search','web_fetch','read_web_fetch','get_bitcoin_blocks','get_bitcoin_mempool','get_bitcoin_fees')
       AND NOT (r.error_json->>'$.kind' IS 'access_denied' AND r.error_json->>'$.model_call_ref' IS m.id)
     ORDER BY s.step_index,binding.key`);
-  return (input_ref: string): DialogueWebCall[] => {
+  return (input_ref: string) => {
+    const bitcoin_sources: DialogueBitcoinCall[] = [];
     const reply = get_reply_request(db, input_ref);
-    if (!reply || reply.revoked) return [];
+    if (!reply || reply.revoked) return {};
     const replayed = get_replayed_web_receipts(reply.request_json);
-    if (!replayed.size) return [];
+    if (!replayed.size) return {};
     const calls: DialogueWebCall[] = [];
     const snapshots = new Map<string, { page: WebPage; call: Extract<DialogueWebCall["receipt"], { characters_read: number }> }[]>();
     for (const row of list_calls.all(input_ref)) {
@@ -78,9 +81,15 @@ export function create_dialogue_web_source_reader(db: DatabaseSync) {
       const { tool_name } = tool;
       const visible = tool_name === "web_fetch" ? get_visible_web_fetch_result(result_json) : result_json;
       if (!replayed.has(JSON.stringify([tool_use_id, tool_name, args_json, visible]))) continue;
+      if (tool_name === "get_bitcoin_blocks" || tool_name === "get_bitcoin_fees" || tool_name === "get_bitcoin_mempool") {
+        const receipt = bitcoin_result.safeParse(JSON.parse(visible)).data;
+        if (receipt?.research_tool === tool_name) bitcoin_sources.push({ ...tool, tool_name, status: "succeeded",
+          label: bitcoin_source_labels[tool_name], receipt });
+        continue;
+      }
       const value = web_source_result.safeParse(JSON.parse(visible)).data;
       if (!value || value.research_tool !== tool_name) continue;
-      const activity = { ...tool, status: "succeeded" as const, label: web_source_labels[tool_name] };
+      const activity = { ...tool, tool_name, status: "succeeded" as const, label: web_source_labels[tool_name] };
       if ("error" in value) {
         calls.push({ ...activity, receipt: value });
       } else if ("items" in value) {
@@ -108,6 +117,6 @@ export function create_dialogue_web_source_reader(db: DatabaseSync) {
         call.coverage = { ...page, ranges, complete: ranges.length === 1 && ranges[0]![0] === 0 && ranges[0]![1] === page.total };
       }
     }
-    return calls;
+    return { ...(calls.length && { web_sources: calls }), ...(bitcoin_sources.length && { bitcoin_sources }) };
   };
 }

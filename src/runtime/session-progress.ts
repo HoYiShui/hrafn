@@ -1,3 +1,4 @@
+import { bitcoin_source_labels } from "../contracts/public-market.js";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { api_principal } from "../adapters/http/protocol.js";
@@ -23,7 +24,7 @@ const visible_tools = {
   get_spot_order_book: "查询 Binance 现货盘口深度",
   get_mark_candles: "查询 Backpack 永续历史 Mark K 线",
   get_spot_candles: "查询 Binance 现货历史成交 K 线",
-  get_bitcoin_blocks: "查询比特币区块统计",
+  ...bitcoin_source_labels,
   ...web_source_labels,
   load_skill: "加载交易研究方法",
   tool_search: "查找研究方法与参数",

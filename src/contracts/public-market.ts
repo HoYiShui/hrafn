@@ -60,6 +60,11 @@ const spot_candle_window = z.strictObject({ interval: spot_interval.describe("Fi
 const mark_candle_window = z.strictObject({ interval: mark_interval.describe("Backpack candle interval on its UTC boundaries."), ...candle_window.shape });
 const time = z.int().positive();
 const known_at_ms = z.int().nonnegative().optional().describe("Decision cutoff in Unix ms. Reads latest data only. Later retrieval is hindsight.");
+export const bitcoin_source_labels = {
+  get_bitcoin_blocks: "查询比特币区块统计",
+  get_bitcoin_mempool: "查询比特币待确认交易",
+  get_bitcoin_fees: "查询比特币确认费率估计",
+};
 export const public_market_catalog = {
   compare_perpetuals: [z.strictObject({ symbols: z.array(symbol).min(1), known_at_ms }),
     "Compare Bybit USDT perpetuals in one ticker response. Current funding rate as a fraction per stated interval (not settled), open interest in base units and USDT value as reported, ranked by 24h fractional price change. Check missing symbols, null fields and server time."],
@@ -71,6 +76,10 @@ export const public_market_catalog = {
     "Read past closed Binance spot trade candles (OHLC and base-asset volume) from the official public API. Specify the pair, UTC range start, interval and decision cutoff. Only whole candles ending by both the requested end and cutoff are included. Page forward with coverage.next_start_time_ms, keeping end and cutoff. Check missing opens. For historical books or resting orders this data provides no evidence."],
   get_mark_candles: [mark_candle_window.extend({ symbol: mark_symbol }),
     "Read past closed Backpack perpetual Mark price candles from the official public API. Prices use the market's quote asset; volume is from venue trades. Specify the exact perpetual symbol, interval, UTC range start and decision cutoff. Check missing opens and coverage.next_start_time_ms. For cross-venue comparison keep the same end and cutoff, align UTC closes and retain distinct price bases and quote assets."],
+  get_bitcoin_mempool: [z.strictObject({ known_at_ms }),
+    "Read current Bitcoin mainnet congestion from Blockstream's mempool. Unconfirmed transaction count, virtual size in vB and total pending fees in satoshis. Node-local snapshot only."],
+  get_bitcoin_fees: [z.strictObject({ known_at_ms }),
+    "Read Blockstream Bitcoin mainnet fee rate estimates in sat/vB for confirmation targets of 1, 3 and 6 blocks. Current estimates only, with no confirmation guarantee."],
   get_bitcoin_blocks: [z.strictObject({ known_at_ms }),
     "Read recent Bitcoin mainnet block transaction counts, sizes and weights from Blockstream. Header times are miner timestamps, not observation times."],
 } as const;
@@ -120,7 +129,21 @@ const mark_candle_observation = candle_observation.extend({ ...mark_candle_ident
 const public_market_error = z.enum(["source_unavailable", "invalid_response", "symbol_unavailable", "timeout"]);
 const candle_failure = { attempted_at_ms: time, error: z.enum([...public_market_error.options, "future_cutoff", "no_closed_bars"]) };
 export type CandleReadError = z.infer<typeof candle_failure.error>;
+export const bitcoin_tool = z.enum(Object.keys(bitcoin_source_labels) as (keyof typeof bitcoin_source_labels)[]);
+export const bitcoin_result = z.union([
+  observation.extend({ research_tool: z.literal("get_bitcoin_mempool"), source: z.literal("blockstream_bitcoin_mainnet"),
+    source_after_cutoff: z.null(), generated_at_ms: z.null(), unconfirmed_transactions: z.int().nonnegative(),
+    virtual_size_vbytes: z.int().nonnegative(), total_fee_sat: z.int().nonnegative() }),
+  observation.extend({ research_tool: z.literal("get_bitcoin_fees"), source: z.literal("blockstream_bitcoin_mainnet"),
+    source_after_cutoff: z.null(), generated_at_ms: z.null(),
+    estimated_sat_per_vbyte_by_target_blocks: z.strictObject({ "1": positive, "3": positive, "6": positive }) }),
+  observation.extend({ research_tool: z.literal("get_bitcoin_blocks"), source: z.literal("blockstream_bitcoin_mainnet"),
+    blocks: z.array(z.strictObject({ hash: z.string().regex(/^[a-f0-9]{64}$/), height: z.int().nonnegative(),
+      header_time_ms: time, transaction_count: z.int().positive(), size_bytes: z.int().positive(), weight_units: z.int().positive() })).min(1) }),
+  z.strictObject({ research_tool: bitcoin_tool, url: z.url(), attempted_at_ms: time, error: public_market_error }),
+]);
 export const public_market_result = z.union([
+  bitcoin_result,
   spot_candle_observation,
   spot_candle_identity.extend(candle_failure),
   mark_candle_observation,
@@ -132,9 +155,6 @@ export const public_market_result = z.union([
   observation.extend({ research_tool: z.literal("get_spot_order_book"), source: z.literal("binance_spot"), symbol: spot_symbol,
     generated_at_ms: z.null(), source_after_cutoff: z.null(), last_update_id: z.int().nonnegative(),
     bids: order_book_levels, asks: order_book_levels, spread_quote: unsigned.nullable() }),
-  observation.extend({ research_tool: z.literal("get_bitcoin_blocks"), source: z.literal("blockstream_bitcoin_mainnet"),
-    blocks: z.array(z.strictObject({ hash: z.string().regex(/^[a-f0-9]{64}$/), height: z.int().nonnegative(),
-      header_time_ms: time, transaction_count: z.int().positive(), size_bytes: z.int().positive(), weight_units: z.int().positive() })).min(1) }),
-  z.strictObject({ research_tool: z.enum(Object.keys(public_market_catalog) as (keyof Catalog)[]).exclude(["get_spot_candles", "get_mark_candles"]),
+  z.strictObject({ research_tool: z.enum(Object.keys(public_market_catalog) as (keyof Catalog)[]).exclude(["get_spot_candles", "get_mark_candles", ...bitcoin_tool.options]),
     url: z.url(), attempted_at_ms: time, error: public_market_error }),
 ]);

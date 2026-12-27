@@ -332,6 +332,38 @@ test("Backpack Mark pages use its three-day, Monday week and calendar-month boun
   }
 });
 
+test("BTC congestion discovery respects the bound tools and never accepts transport or trading options", () => {
+  const tools = build_session_model_tools("discussion", false);
+  const query = "BTC 现在拥堵吗";
+  const names = ["get_bitcoin_mempool", "get_bitcoin_fees"] as const;
+  assert.deepEqual(search_research_tools(JSON.stringify({ tools }), { query }), { matches: names });
+  for (const name of names) {
+    const restricted = tools.filter(tool => tool.name !== name);
+    assert.ok(!search_research_tools(JSON.stringify({ tools: restricted }), { query })?.matches.includes(name));
+    for (const mode of ["attribute", "http_watch", "telegram_watch", "fixed_watch"] as const) {
+      assert.ok(!build_session_model_tools(mode, true).some(tool => tool.name === name));
+    }
+    for (const args of [{ url: "https://localhost/" }, { authorize: true }, { known_at_ms: -1 }]) {
+      assert.throws(() => get_session_tool_args_json(name, args));
+    }
+  }
+});
+
+test("Blockstream snapshots retain exact estimates and distinguish empty backlog from malformed data", async () => {
+  const fees = { tool_name: "get_bitcoin_fees", args: {} } as const;
+  const pool = { tool_name: "get_bitcoin_mempool", args: {} } as const;
+  const estimate = await read_public_research(fees, signal, async () => '{"1":2.00000000000000001,"3":1,"6":0.175,"24":0.1}');
+  assert.partialDeepStrictEqual(estimate, { generated_at_ms: null, known_at_ms: null, observed_after_cutoff: false,
+    estimated_sat_per_vbyte_by_target_blocks: { "1": "2.00000000000000001", "3": "1", "6": "0.175" } });
+  const empty = await read_public_research(pool, signal, async () => '{"count":0,"vsize":0,"total_fee":0}');
+  assert.partialDeepStrictEqual(empty, { generated_at_ms: null, unconfirmed_transactions: 0, virtual_size_vbytes: 0, total_fee_sat: 0 });
+  for (const [request, body] of [[fees, { 1: 1 }], [fees, { 1: -1, 3: 1, 6: 1 }], [fees, { 1: "1", 3: 1, 6: 1 }],
+    [pool, { count: 1, vsize: -10, total_fee: 0 }], [pool, { count: 1, vsize: 100 }]] as const) {
+    const result = await read_public_research(request, signal, async () => JSON.stringify(body));
+    assert.partialDeepStrictEqual(result, { research_tool: request.tool_name, error: "invalid_response" });
+  }
+});
+
 test("Bitcoin header seconds do not imply the snapshot was available at cutoff", async () => {
   const result = await read_public_research({ tool_name: "get_bitcoin_blocks", args: { known_at_ms: 1700000000000 } }, signal,
     async () => JSON.stringify([{ id: "a".repeat(64), timestamp: 1600000000, height: 1, tx_count: 7, size: 1000, weight: 3000 }]));

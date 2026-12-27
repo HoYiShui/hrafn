@@ -153,9 +153,9 @@ export const session_dialogue_operations = {
       const reply_ref = result?.state === "reply" && row.reply_channel === "http" && row.status === "sent" && row.delivery === "api_available"
         && typeof row.replacement_text !== "string" && is_reply_current(input.event_ref)
         ? z.uuid().safeParse(row.message_ref).data : undefined;
-      const web_sources = reply_ref ? list_web_sources(input.event_ref) : [];
+      const sources = reply_ref ? list_web_sources(input.event_ref) : {};
       if (memories.length || reply_ref) message.evidence = { ...(reply_ref && { reply_ref }),
-        ...(memories.length && { memories }), ...(web_sources.length && { web_sources }) };
+        ...(memories.length && { memories }), ...sources };
       const next_before = index + 1 < rows.length ? input.seq : null;
       const cursor_bytes = next_before === null ? 0 : String(next_before).length - "null".length;
       const message_bytes = Buffer.byteLength(JSON.stringify(message)) + Number(index > 0);

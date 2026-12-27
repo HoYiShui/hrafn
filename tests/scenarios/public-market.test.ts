@@ -33,6 +33,92 @@ async function start_market_session_for_tests(t: TestContext, core_env: NodeJS.P
   } };
 }
 
+for (const live of [false, true]) {
+  test(`Bitcoin research in a Session (${live ? "live" : "outage"})`, {
+    skip: live && process.env.HRAFN_TEST_BITCOIN_LIVE !== "1", timeout: 30_000,
+  }, async t => {
+    const { app, llm, post, session_ref } = await start_market_session_for_tests(t, live ? {} : {
+      NODE_OPTIONS: public_transport, HRAFN_TEST_RESEARCH_SOURCE: "bitcoin_offline",
+    });
+    const criterion = "我只把一块目标费率超过 5 sat/vB 算作贵。只研究，不授权交易。";
+    const input_ref = await post(`${criterion} BTC 现在拥堵吗？查最近区块时间、交易笔数和费用，能证明 2026-02-06 01:00 UTC 时也如此吗？`);
+    const first = await llm.next(0);
+    assert.match(first.body.system, /Current samples cannot establish past congestion/);
+    assert.match(first.body.system, /Research grants no trading authority/);
+    first.send([tool("find", "tool_search", { query: "BTC 链上" })]);
+    const found = await llm.next(1);
+    const { matches } = discovered_methods.parse(results.parse(found.body.messages.at(-1)?.content)[0]?.content);
+    const names = matches.map(method => method.name);
+    assert.deepEqual(names.sort(), ["get_bitcoin_blocks", "get_bitcoin_fees", "get_bitcoin_mempool"]);
+    found.send(names.map(name => tool(name, name, { known_at_ms })));
+    await wait_for_for_tests(() => llm.requests.length > 2, 15_000);
+    const received = await llm.next(2);
+    assert.ok(JSON.stringify(received.body.messages).includes(criterion));
+    const receipts = results.parse(received.body.messages.at(-1)?.content);
+    assert.deepEqual(receipts.map(row => row.tool_use_id), names);
+    using db = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
+    const saved = db.prepare("SELECT tool_name,result_json FROM tool_calls WHERE input_id=? ORDER BY tool_name").all(input_ref);
+    assert.deepEqual(saved.map(row => row.tool_name), [...names, "tool_search"]);
+    for (const [i, receipt] of receipts.entries()) {
+      const result = public_market_result.parse(receipt.content);
+      assert.equal(result.research_tool, names[i]);
+      assert.deepEqual(JSON.parse(String(saved[i]?.result_json)), result);
+      assert.equal(result.url, `https://blockstream.info/api/${["blocks", "fee-estimates", "mempool"][i]}`);
+      if (!live) {
+        assert.ok("error" in result && result.error === "source_unavailable");
+        assert.deepEqual(Object.keys(result).sort(), ["attempted_at_ms", "error", "research_tool", "url"]);
+        continue;
+      }
+      assert.ok(!("error" in result), JSON.stringify(result));
+      assert.equal(result.source, "blockstream_bitcoin_mainnet");
+      assert.equal(result.known_at_ms, known_at_ms);
+      assert.ok(result.untrusted && result.observed_after_cutoff && result.retrieved_at_ms > known_at_ms);
+      assert.equal(result.source_after_cutoff, null);
+      t.diagnostic(`${result.url} ${new Date(result.retrieved_at_ms).toISOString()}`);
+      if ("blocks" in result) t.diagnostic(JSON.stringify(result.blocks[0]));
+      else if ("unconfirmed_transactions" in result) t.diagnostic(`${result.unconfirmed_transactions} tx, ${result.virtual_size_vbytes} vB, ${result.total_fee_sat} sat`);
+      else if ("estimated_sat_per_vbyte_by_target_blocks" in result) t.diagnostic(JSON.stringify(result.estimated_sat_per_vbyte_by_target_blocks));
+    }
+    let answer = "区块、费率与积压均不可用，拥堵程度未知。";
+    if (live) {
+      const [blocks, fees, pool] = receipts.map(row => public_market_result.parse(row.content));
+      assert.ok(blocks && "blocks" in blocks && fees && "estimated_sat_per_vbyte_by_target_blocks" in fees
+        && pool && "unconfirmed_transactions" in pool);
+      const block = blocks.blocks[0]!;
+      const rate = fees.estimated_sat_per_vbyte_by_target_blocks["1"];
+      const sources = [blocks, fees, pool].map(row => `${row.url} 观测于 ${new Date(row.retrieved_at_ms).toISOString()}`);
+      answer = `区块 ${block.height} 的矿工时间为 ${new Date(block.header_time_ms).toISOString()}，含 ${block.transaction_count} 笔交易。`
+        + `待确认 ${pool.unconfirmed_transactions} 笔，共 ${pool.virtual_size_vbytes} vB。一块目标估计 ${rate} sat/vB，`
+        + `${new Decimal(rate).gt(5) ? "超过" : "未超过"}你设定的 5 sat/vB。当前样本无法核实历史时点。\n${sources.join("\n")}`;
+    }
+    received.send([{ type: "text", text: answer }], "end_turn");
+    await wait_for_for_tests(() => !!db.prepare("SELECT 1 FROM outbox_messages WHERE status='sent' AND content_json->>'$.text'=?").get(answer));
+    const path = `/v1/sessions/${session_ref}/messages?limit=10`;
+    const history = await app.api(path);
+    assert.equal(history.status, 200);
+    const page = z.object({ messages: z.array(z.object({ text: z.string(), result: z.object({ state: z.literal("reply"), text: z.literal(answer) }), evidence: z.object({
+      bitcoin_sources: z.array(z.object({ tool_name: z.string(), receipt: public_market_result })),
+    }) })) }).parse(await history.json());
+    assert.ok(page.messages[0]?.text.includes(criterion));
+    const calls = page.messages[0]!.evidence.bitcoin_sources;
+    assert.deepEqual(calls.map(call => call.tool_name), names);
+    assert.deepEqual(calls.map(call => call.receipt), receipts.map(row => row.content));
+    assert.equal((await app.api(path, { authorized: false })).status, 401);
+    await post("刚才我判断费用贵的标准是什么？");
+    const next = await llm.next(3);
+    assert.ok(JSON.stringify(next.body.messages).includes(criterion));
+    next.send([{ type: "text", text: criterion }], "end_turn");
+    // Reproduce a revoked source batch only inside this disposable Session.
+    using fixture = new DatabaseSync(app.db, { timeout: 1000 });
+    const batch = db.prepare("SELECT model_call_id FROM tool_calls WHERE input_id=? AND tool_name=?").get(input_ref, names[0]!);
+    fixture.prepare("UPDATE agent_runs SET error_json=? WHERE id=(SELECT run_id FROM inbox_events WHERE id=?)")
+      .run(JSON.stringify({ kind: "access_denied", model_call_ref: batch!.model_call_id }), input_ref);
+    const denied = await app.api(path);
+    assert.equal(denied.status, 200);
+    assert.doesNotMatch(await denied.text(), /bitcoin_sources|estimated_sat_per_vbyte_by_target_blocks|virtual_size_vbytes/);
+  });
+}
+
 const candle_start = Date.UTC(2026, 1, 6);
 const candle_tool = "get_spot_candles";
 const fed_feed = "https://www.federalreserve.gov/feeds/press_monetary.xml";

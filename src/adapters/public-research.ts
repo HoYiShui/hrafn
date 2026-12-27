@@ -80,6 +80,7 @@ export async function resolve_feed_address(host: string, address: string, signal
 function request_public_document(url: string, signal: AbortSignal, agent: Agent | false) {
   const allowed = url === feeds.fed || url === feeds.ecb || url === feeds.boc || url === feeds.bea ? ["application/rss+xml", "application/xml", "text/xml"]
     : url === feeds.kraken || url === feeds.coinbase || coinbase_incident_api.test(url)
+      || url === public_market_feeds.mempool || url === public_market_feeds.fees
       || url === public_market_feeds.blocks || url.startsWith("https://api.bybit.com/v5/market/")
       || url === public_market_feeds.binance_spot_tickers || url.startsWith(`${public_market_feeds.binance_spot_depth}?`)
       || url.startsWith(`${public_market_feeds.binance_spot_klines}?`)

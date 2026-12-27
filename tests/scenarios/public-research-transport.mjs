@@ -72,7 +72,7 @@ https.get = (url, options, callback) => {
     });
     return request;
   }
-  if (target === bea_failure_url) {
+  if (target === bea_failure_url || (process.env.HRAFN_TEST_RESEARCH_SOURCE === "bitcoin_offline" && target.startsWith("https://blockstream.info/api/"))) {
     trace("research_fixture_unavailable", target, { status: 503 });
     queueMicrotask(() => {
       const response = Readable.from([]);
