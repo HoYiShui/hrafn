@@ -132,6 +132,7 @@ pub(crate) struct MarketSample {
     pub kind: Option<String>,
     #[serde(default)]
     pub legs: Vec<CloseLeg>,
+    pub count: Option<u64>,
     pub status: String,
     pub observed_at_ms: Option<i64>,
     pub source_time_ms: Option<i64>,
