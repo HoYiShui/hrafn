@@ -115,6 +115,7 @@ impl Desktop {
                     *i != self.current
                         && s.remote.is_some()
                         && !s.is_personal()
+                        && !s.navigation_activity.dialogue_only
                         && !s.watch.reading
                         && s.watch.next_read.is_none_or(|time| now >= time)
                 })

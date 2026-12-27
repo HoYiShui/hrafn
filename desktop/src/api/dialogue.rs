@@ -169,6 +169,8 @@ pub struct SessionActivity {
     pub latest_activity_ms: Option<i64>,
     pub running: bool,
     pub awaiting_confirmation: bool,
+    #[serde(default)]
+    pub dialogue_only: bool,
 }
 
 #[derive(Deserialize)]

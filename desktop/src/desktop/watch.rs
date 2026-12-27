@@ -350,6 +350,14 @@ impl Desktop {
         if session.is_personal() {
             return;
         }
+        if session.navigation_activity.dialogue_only {
+            if manual || session.watch.open {
+                session.watch.read = ReadState::Failed(WatchReadError::Unavailable(
+                    "此话题当前仅同步对话，尚无交易历史读取权限".into(),
+                ));
+            }
+            return;
+        }
         let Some((client, session_ref)) = session.remote.clone() else {
             return;
         };

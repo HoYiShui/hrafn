@@ -280,6 +280,10 @@ impl Desktop {
                     };
                     let session = &mut app.sessions[index];
                     session.name = item.name;
+                    if session.navigation_activity.dialogue_only != item.activity.dialogue_only {
+                        session.watch.revoke_access();
+                        session.watch.activate();
+                    }
                     session.navigation_activity = item.activity;
                 }
                 // Keep stable indices for in-flight reads. A changed General UUID
