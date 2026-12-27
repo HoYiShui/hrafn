@@ -120,10 +120,11 @@ export const session_dialogue_operations = {
       e.source, o.target_snapshot_json->>'$.channel' reply_channel, o.result_remote_message_id, ${client_result_columns}
       ${session_tables} JOIN inbox_events e ON c.id=e.scope_id ${client_result_joins}
       WHERE e.scope_id=:scope_ref AND e.seq<=:last_seq AND (${access.input} OR (
-        e.principal_json=:principal AND e.processing_json->>'$.kind'='session_command' AND ${client_order_view}))
+        :cards=1 AND e.principal_json=:principal AND e.processing_json->>'$.kind'='session_command' AND ${client_order_view}))
         AND NOT EXISTS (SELECT 1 FROM study_analyses sa WHERE sa.event_ref=e.id)
       ORDER BY e.seq DESC LIMIT :count`)
-      .all({ ...access.params, scope_ref: z.string().parse(session.scope_ref), last_seq, count: limit + 1 });
+      .all({ ...access.params, scope_ref: z.string().parse(session.scope_ref), last_seq, count: limit + 1,
+        cards: args.include_order_cards ? 1 : 0 });
     const page: SessionMessagesPage = { ...session_listing.parse({ session_ref, name: session.name }),
       ...("sender" in access.params && { binding_epoch }), messages: [], next_before: null };
     let bytes = Buffer.byteLength(JSON.stringify({ schema_version: 1, ...page }));

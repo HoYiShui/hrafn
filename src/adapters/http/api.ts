@@ -243,7 +243,9 @@ export async function route_api_request(
     const before = search_params.get("before") ?? undefined;
     const query = session_messages_query.safeParse({ limit: search_params.get("limit"), before });
     if (!query.success || search_params.size !== 1 + Number(before !== undefined)) reject_http(400, "INVALID_QUERY");
-    const body = await db.execute("get_session_messages", { session_ref: ref.data, ...query.data, ...sessions.order_mode, personal }, signal);
+    const include_order_cards = request.get_header("hrafn-order-cards") === "1";
+    const body = await db.execute("get_session_messages", { session_ref: ref.data, ...query.data, ...sessions.order_mode, personal,
+      include_order_cards }, signal);
     if (body === "item_too_large") reject_http(413, "SESSION_MESSAGE_TOO_LARGE");
     if (!body) reject_http(404, "NOT_FOUND");
     return { status: 200, body };

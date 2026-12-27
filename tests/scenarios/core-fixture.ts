@@ -84,7 +84,7 @@ export async function create_core_fixture_for_tests(t: TestContext) {
     return proc;
   }
 
-  function api(path: string, options: { method?: string; body?: object | string; id?: string; authorized?: boolean; signal?: AbortSignal } = {}) {
+  function api(path: string, options: { method?: string; body?: object | string; id?: string; authorized?: boolean; signal?: AbortSignal; order_cards?: boolean } = {}) {
     const { method = "GET", body, id, authorized = true, signal } = options;
     const deadline = AbortSignal.timeout(6000);
     return fetch(`http://127.0.0.1:${port}${path}`, {
@@ -92,6 +92,7 @@ export async function create_core_fixture_for_tests(t: TestContext) {
       headers: {
         Authorization: `Bearer ${authorized ? token : "invalid"}`,
         ...(id && { "Idempotency-Key": id }),
+        ...(options.order_cards && { "Hrafn-Order-Cards": "1" }),
         ...(body !== undefined && { "Content-Type": "application/json" }),
       },
       ...(body !== undefined && { body: typeof body === "string" ? body : JSON.stringify(body) }),

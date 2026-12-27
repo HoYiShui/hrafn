@@ -105,7 +105,7 @@ export const session_messages_query = z.strictObject({
   limit: query_integer.pipe(message_limit), before: query_integer.pipe(seq).optional(),
 });
 export const session_messages_request = z.strictObject({
-  session_ref: z.uuid(), limit: message_limit, before: seq.optional(),
+  session_ref: z.uuid(), limit: message_limit, before: seq.optional(), include_order_cards: z.boolean().optional(),
   simulate: z.boolean().optional(), testnet: testnet_grants.optional(),
 });
 

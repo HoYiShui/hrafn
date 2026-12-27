@@ -134,6 +134,8 @@
 
 缺少或错误的 API 令牌返回 `401`。未知或不可读的 Session 返回 `404`。无效或重复的分页参数返回 `400`。单条旧记录无法装入空页时返回 `413 SESSION_MESSAGE_TOO_LARGE`。原业务历史仍通过 `GET /v1/sessions/<session_ref>` 及其 `limit`、`cursor` 参数读取。
 
+桌面端在交易会话消息请求中附带 `Hrafn-Order-Cards: 1` 时，列表还包含当前操作员通过 HTTP 直接创建且已经送达的订单展示。此类行的 `text` 和 `discussion` 均为 `null`。原回复的 `result.order_view_ref` 用于打开同一会话的原始展示。它不代表批准。未带此请求头的接口沿用文字历史。
+
 ### 图表讨论附件
 
 `POST /v1/messages?scope=session:<session_ref>` 的 `discussion` 与消息历史返回相同结构。Hyperliquid MAINNET 的 BTC、ETH 和 SOL 永续都支持 `15m`、`1h`、`4h`、`1d`。`annotations` 按附加顺序保存 1 至 8 个图形，共用同一标的、周期和 `as_of_ms`。时间用 UTC 正整数毫秒。价格用正十进制字符串，保留整数兼容性。不能使用科学计数法或多余的前导零。去掉末尾的小数零后，非整数价格最多 5 位有效数字，BTC、ETH、SOL 分别最多 1、2、4 位小数。比如 SOL 允许 `"9.1234"` 和 `"61.354"`，不允许 `"61.3542"`。

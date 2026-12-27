@@ -54,7 +54,12 @@ export async function replay_order_card_for_tests(t: TestContext, app: Core, out
   assert.deepEqual(original.actionable_item_refs, item_refs);
   assert.deepEqual(original.items.map(item => item.intent.market), ["BTC", "ETH", "SOL"]);
   assert.equal(original.text, publication.text);
-  const history = z.object({ messages: z.array(z.looseObject({ event_ref: z.uuid() })) }).parse(await get(`${base}/messages?limit=50`));
+  const list = z.object({ messages: z.array(z.looseObject({ event_ref: z.uuid() })) });
+  const messages = `${base}/messages?limit=50`;
+  assert.equal(list.parse(await get(messages)).messages.some(m => m.event_ref === publication.input_ref), false);
+  const response = await app.api(messages, { order_cards: true });
+  assert.equal(response.status, 200);
+  const history = list.parse(await response.json());
   assert.partialDeepStrictEqual(history.messages.find(m => m.event_ref === publication.input_ref), {
     session_ref: session, event_ref: publication.input_ref, result: { state: "reply", order_view_ref: view_ref, text: publication.text },
   });
