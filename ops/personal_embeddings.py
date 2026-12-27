@@ -1,6 +1,7 @@
 """Serve a locally installed BGE-M3 ONNX export on a private Unix socket."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,8 @@ from tokenizers import Tokenizer
 
 
 RANK_BUDGET_SECONDS = 1.8
+VECTOR_TTL_SECONDS = 60
+VECTOR_LIMIT = 256
 
 
 def build_ranker(directory):
@@ -22,18 +25,32 @@ def build_ranker(directory):
     tokenizer.no_padding()
     pad_id = tokenizer.token_to_id('<pad>')
     options = ort.SessionOptions()
-    options.intra_op_num_threads = min(6, os.cpu_count() or 1)
+    options.intra_op_num_threads = min(4, os.cpu_count() or 1)
     model = ort.InferenceSession(str(directory / 'model.onnx'), options, providers=['CPUExecutionProvider'])
     # A native operator may still be running when the request has to return.
     inference = ThreadPoolExecutor(max_workers=1)
 
+    # The socket server serializes requests. Only this model's completed vectors
+    # are reused, never identifiers, source text, rankings or authorization decisions.
+    cache = {}
+
+    def expire():
+        now = time.monotonic()
+        while cache and next(iter(cache.values()))[0] <= now:
+            del cache[next(iter(cache))]
+
     def rank(texts):
         # Leave time for Core to reopen sources within its four-second access deadline.
         deadline = time.monotonic() + RANK_BUDGET_SECONDS
-        encoded = tokenizer.encode_batch_fast(texts)
+        expire()
+        keys = [sha256(text.encode()).digest() for text in texts]
+        available = {key: cache[key][1] for key in keys if key in cache}
+        missing = {key: text for key, text in zip(keys, texts) if key not in available}
+        unique = list(missing)
+        encoded = tokenizer.encode_batch_fast(list(missing.values())) if missing else []
         lengths = [len(item.ids) for item in encoded]
-        order = [0, *sorted(range(1, len(texts)), key=lengths.__getitem__)]
-        vectors = [None] * len(texts)
+        first = int(keys[0] in missing)
+        order = [*range(first), *sorted(range(first, len(unique)), key=lengths.__getitem__)]
         start = 0
         while start < len(order) and time.monotonic() < deadline:
             end = start + 1
@@ -63,9 +80,19 @@ def build_ranker(directory):
                     run_options.terminate = True
                 break
             for index, vector in zip(indices, embeddings, strict=True):
-                vectors[index] = vector / np.linalg.norm(vector)
-        # Null scores keep incomplete scans distinguishable from low similarity.
-        return [None if v is None else float(v @ vectors[0]) for v in vectors[1:]]
+                norm = np.linalg.norm(vector)
+                if not np.isfinite(norm) or norm == 0:
+                    continue
+                key = unique[index]
+                available[key] = vector / norm
+                cache[key] = (time.monotonic() + VECTOR_TTL_SECONDS, available[key])
+                while len(cache) > VECTOR_LIMIT:
+                    del cache[next(iter(cache))]
+        # A missing query cannot be combined even with previously scored candidates.
+        query = available.get(keys[0])
+        return [float(available[key] @ query) if query is not None and key in available else None
+                for key in keys[1:]]
+    rank.expire = expire
     return rank
 
 
@@ -90,7 +117,11 @@ def main():
                 return
 
     os.umask(0o077)
-    with socketserver.UnixStreamServer(str(args.socket), Request) as server:
+    class Server(socketserver.UnixStreamServer):
+        def service_actions(self):
+            rank.expire()
+
+    with Server(str(args.socket), Request) as server:
         try:
             server.serve_forever()
         finally:

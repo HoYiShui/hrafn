@@ -45,6 +45,56 @@ class PersonalEmbeddingsTest(unittest.TestCase):
         np.testing.assert_allclose(rank(self.texts), [0.0, 0.8, 0.6])
         self.assertEqual(batches, [([1, 3, 4], 2), ([2], 160)])
 
+    def test_reuse_preserves_current_order_and_does_not_restore_omitted_candidates(self):
+        seen = []
+
+        def run(_outputs, inputs, _options):
+            tokens = inputs['input_ids'][:, 0]
+            seen.extend(tokens)
+            return [np.array([self.vectors[token] for token in tokens])]
+
+        rank = self.build_ranker_for_tests(run)
+        with patch.object(personal_embeddings.time, 'monotonic', return_value=5):
+            np.testing.assert_allclose(rank(self.texts + [self.long_text] * 125), [0.0, 0.8, 0.6] + [0.0] * 125)
+        self.assertEqual(seen, [1, 3, 4, 2])
+        with patch.object(personal_embeddings.time, 'monotonic', return_value=64):
+            np.testing.assert_allclose(rank(['note note', 'query query', self.short_text]), [0.6, 0.96])
+            self.assertEqual(seen, [1, 3, 4, 2])
+        with patch.object(personal_embeddings.time, 'monotonic', return_value=65):
+            rank.expire()
+            self.assertEqual(rank(['query query', self.short_text]), [0.8])
+            self.assertEqual(seen[4:], [1, 3])
+
+    def test_eviction_and_new_query_without_time_do_not_fabricate_scores(self):
+        seen = []
+
+        def run(_outputs, inputs, _options):
+            tokens = inputs['input_ids'][:, 0]
+            seen.extend(tokens)
+            return [np.array([self.vectors[token] for token in tokens])]
+
+        rank = self.build_ranker_for_tests(run)
+        with patch.object(personal_embeddings, 'VECTOR_LIMIT', 2):
+            np.testing.assert_allclose(rank(self.texts), [0.0, 0.8, 0.6])
+            with patch.object(personal_embeddings, 'RANK_BUDGET_SECONDS', 0):
+                self.assertEqual(rank(['query query', 'note note', self.long_text]), [None, None])
+            self.assertEqual(rank(['query query', self.long_text]), [0.0])
+            self.assertEqual(seen, [1, 3, 4, 2, 1])
+
+    def test_invalid_vectors_are_not_reused(self):
+        calls = []
+
+        def run(_outputs, inputs, _options):
+            tokens = inputs['input_ids'][:, 0]
+            calls.append(list(tokens))
+            return [np.array([(0.0, 0.0) if len(calls) == 1 and token == 3 else self.vectors[token]
+                              for token in tokens])]
+
+        rank = self.build_ranker_for_tests(run)
+        self.assertEqual(rank(['query query', self.short_text]), [None])
+        self.assertEqual(rank(['query query', self.short_text]), [0.8])
+        self.assertEqual(calls, [[1, 3], [3]])
+
     def test_inflight_long_batch_returns_null_and_keeps_short_scores(self):
         release = Event()
         finished = Event()
