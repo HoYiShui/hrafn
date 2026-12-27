@@ -714,7 +714,8 @@ impl Desktop {
             fields = fields.child(pair);
         }
         let mut preferences = row().gap(px(6.)).flex_wrap();
-        let toggles: [(_, _, _, fn(&mut Editor) -> &mut Option<bool>); 3] = [
+        type Toggle = fn(&mut Editor) -> &mut Option<bool>;
+        let toggles: [(_, _, _, Toggle); 3] = [
             (
                 "updates",
                 "进展提醒",

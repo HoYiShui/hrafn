@@ -189,23 +189,26 @@ impl Desktop {
             }))
     }
 
-    #[cfg(feature = "progress-replay")]
-    pub(crate) fn inspect_memory_for_replay(&self, cx: &App) -> Option<serde_json::Value> {
-        let panel = self.sessions[self.current].memory.as_ref()?;
-        Some(json!({
-            "input": panel.search.read(cx).committed(),
-            "query": panel.query,
-            "page": panel.page.as_ref().map(|page| json!({
-                "retrieval": page.retrieval,
-                "records": page.records.iter().map(|r| (r.event_ref, &r.matches)).collect::<Vec<_>>(),
-                "memories": page.memories.iter().map(|m| (m.record_ref, &m.matches)).collect::<Vec<_>>(),
-            })),
-            "source": panel.source.as_ref().and_then(|s| s.original.as_ref()).map(|r| json!({
-                "text": r.text,
-                "session_ref": r.session_ref,
-            })),
-        }))
-    }
+    window_replay_fixture!(
+        inspect,
+        #[cfg(feature = "progress-replay")]
+        pub(crate) fn inspect_memory_for_replay(&self, cx: &App) -> Option<serde_json::Value> {
+            let panel = self.sessions[self.current].memory.as_ref()?;
+            Some(json!({
+                "input": panel.search.read(cx).committed(),
+                "query": panel.query,
+                "page": panel.page.as_ref().map(|page| json!({
+                    "retrieval": page.retrieval,
+                    "records": page.records.iter().map(|r| (r.event_ref, &r.matches)).collect::<Vec<_>>(),
+                    "memories": page.memories.iter().map(|m| (m.record_ref, &m.matches)).collect::<Vec<_>>(),
+                })),
+                "source": panel.source.as_ref().and_then(|s| s.original.as_ref()).map(|r| json!({
+                    "text": r.text,
+                    "session_ref": r.session_ref,
+                })),
+            }))
+        }
+    );
 
     pub(super) fn poll_memory(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.sessions[self.current]

@@ -119,7 +119,36 @@ impl Desktop {
         cx.notify();
     }
 
+    // An epoch belongs to one Core process. Only a fresh authorized GET may
+    // repopulate a panel after reconnect. Never carry a write across epochs.
+    fn reset_disconnected_study(&mut self, index: usize) -> bool {
+        let session = &mut self.sessions[index];
+        let Some(c) = session.studies.control.as_mut() else {
+            return false;
+        };
+        let offline = session.history_error.is_some();
+        if !offline && c.personal_epoch == session.memory_binding_epoch {
+            return false;
+        }
+        c.id = Uuid::new_v4();
+        c.personal_epoch = session.memory_binding_epoch;
+        c.request = None;
+        c.writing = false;
+        c.draft = None;
+        c.study = None;
+        c.unavailable = true;
+        c.notice = None;
+        c.next = Instant::now();
+        true
+    }
+
     pub(super) fn poll_personal_study(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.reset_disconnected_study(index) {
+            cx.notify();
+            if self.sessions[index].history_error.is_some() {
+                return;
+            }
+        }
         let Some(c) = &self.sessions[index].studies.control else {
             return;
         };
@@ -176,6 +205,12 @@ impl Desktop {
                 else {
                     return;
                 };
+                if app.sessions[index].history_error.is_some()
+                    || app.sessions[index].memory_binding_epoch != c.personal_epoch
+                {
+                    app.poll_personal_study(index, cx);
+                    return;
+                }
                 if app.personal_study_client(index, c).is_none()
                     || matches!(result, Err(Failure::Denied))
                 {
@@ -260,7 +295,7 @@ impl Desktop {
                 c.notice = None;
                 let days = cx.new(|cx| {
                     let mut input = TextInput::new(window, cx);
-                    input.set_text(&study.lookback_days.to_string(), cx);
+                    input.set_text(study.lookback_days.to_string(), cx);
                     input
                 });
                 window.focus(&days.read(cx).focus().clone(), cx);
@@ -326,13 +361,16 @@ impl Desktop {
         cx.notify();
     }
 
-    #[cfg(all(target_os = "macos", feature = "replay-gpu"))]
-    pub(in crate::desktop) fn replay_personal_study(&self) -> Option<serde_json::Value> {
-        let c = self.sessions[self.current].studies.control.as_ref()?;
-        self.personal_study_client(self.current, c)?;
-        let study = c.study.as_ref().filter(|_| !c.unavailable);
-        Some(serde_json::json!({"study":study,"notice":c.notice,"writing":c.writing}))
-    }
+    window_replay_fixture!(
+        inspect,
+        #[cfg(all(target_os = "macos", feature = "replay-gpu"))]
+        pub(in crate::desktop) fn replay_personal_study(&self) -> Option<serde_json::Value> {
+            let c = self.sessions[self.current].studies.control.as_ref()?;
+            self.personal_study_client(self.current, c)?;
+            let study = c.study.as_ref().filter(|_| !c.unavailable);
+            Some(serde_json::json!({"study":study,"notice":c.notice,"writing":c.writing}))
+        }
+    );
 
     pub(super) fn personal_study_controls(&self, index: usize, cx: &Context<Self>) -> Option<Div> {
         let c = self.sessions[index].studies.control.as_ref()?;

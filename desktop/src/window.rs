@@ -24,6 +24,7 @@ macro_rules! progress_replay {
 
 macro_rules! window_replay_fixture {
     (chart_probe, $item:item) => { $item };
+    (inspect, $item:item) => { $item };
     ($desktop:ident, navigation) => {
         impl $desktop {
             pub(crate) fn assert_navigation_for_replay(&self, command: &str, window: &Window, cx: &App) {
