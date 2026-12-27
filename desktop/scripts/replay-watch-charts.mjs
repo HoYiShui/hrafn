@@ -46,6 +46,29 @@ const linkedAlert = {...follow, input_ref:randomUUID(), message_ref:randomUUID()
     watch_ref:linked.watch_ref,disposition:'triggered',...(retest && {stage:'retested',record_ref:linked.record_ref}),
     sample:{kind:'best_bid',status:'current',instrument:'BTC',price:retest?submitted.price:'49340',
       source_time_ms:cutoff,observed_at_ms:cutoff}}]}};
+// Reproduce the six-line reminder with fresh identities and relative timestamps.
+const six = process.argv.includes('--six-lines');
+const watches = [linked];
+if (six) {
+  assert(!retest);
+  const prices = ['49266','49571','49604','49628','49661','49966'];
+  const discussion = linkedInput.discussion;
+  discussion.interval = '15m';
+  linkedInput.text = '六条线分别观察，前三条下穿，后三条上穿。';
+  Object.assign(submitted, {price:prices[4], start_ms:discussion.as_of_ms-hour/4});
+  discussion.annotations = prices.map(price => ({...submitted,price}));
+  watches.length = 0;
+  prices.forEach((price, i) => watches.push({...linked, watch_ref:i===4?linked.watch_ref:randomUUID(),
+    chart_line:{...linked.chart_line, interval:'15m', price, direction:i<3?'down':'up',
+      annotation_index:i, start_ms:submitted.start_ms}}));
+  linkedAlert.text = 'BTC 向上穿越 49661（原图第 5 条线）\n\n' +
+    '本次仅触发第五条线，其余五条未触发。观察进入独立冷却期。\n\n' +
+    '采样报价与收盘确认不同，请结合原图复核。\n\n'.repeat(8);
+  linkedAlert.event.sources = watches.map(() => origin);
+  const sample = {...linkedAlert.event.checks[0].sample,price:'49667.0'};
+  linkedAlert.event.checks = [4,0,1,2,3,5].map(i => ({watch_ref:watches[i].watch_ref,
+    disposition:i===4?'triggered':'no_crossing',sample}));
+}
 let phase = 'empty';
 let reads = 0;
 let writes = 0;
@@ -65,7 +88,7 @@ const server = createServer((req, res) => {
     const duration = {'1h':hour, '15m':hour/4}[interval];
     assert(duration && limit > 0 && limit <= 100);
     const candles = Array.from({length:limit}, (_, i) => ({open_time_ms:end-(limit-i)*duration,
-      close_time_ms:end-(limit-i-1)*duration, open:'49321', high:'49441', low:'49233', close:'49340', volume:'32'}));
+      close_time_ms:end-(limit-i-1)*duration, open:'49321', high:six?'49670':'49441', low:'49233', close:'49340', volume:'32'}));
     return send({kind:'candles', venue:'hyperliquid', network:'MAINNET', instrument:'BTC', instrument_type:'perpetual',
       basis:'perpetual_trade_ohlcv', interval, as_of_ms:end, observed_at_ms:cutoff, requested_count:limit,
       status:'current', source_time_ms:end, forming_excluded:false, missing_count:0, candles});
@@ -79,7 +102,7 @@ const server = createServer((req, res) => {
       if (sid === session) {
         reads++;
         if (phase === 'linked') return send({kind:'session_history_page',schema_version:1,session_ref:sid,
-          next_cursor:null,watches:[linked],follow_up:[linkedAlert]});
+          next_cursor:null,watches,follow_up:[linkedAlert]});
         if (phase === 'outage') return send({},503);
         if (phase === 'revoked') return send({},403);
       }
@@ -118,9 +141,7 @@ async function until(accept, label) {
 }
 const displayed = state => state.chart?.agent_marks.length===1 && state.chart.agent_marks[0][0]===ref;
 const empty = state => state.chart?.agent_marks.length===0;
-try {
-  const before = await until(s => s.ready && reads && empty(s),'initial read');
-  await inspect('click,330,702','commit,保留我的草稿','shot,empty');
+async function checkPublishedDrawings(before) {
   phase = 'published';
   const arrived = await until(displayed,'unprompted Watch arrival');
   assert.deepEqual(arrived.chart.agent_marks,[[ref,1,false]]);
@@ -160,24 +181,50 @@ try {
   phase = 'published';
   await until(displayed,'readable again');
   await inspect('click,330,702','assert,draft,0,committed,保留我的草稿。');
+}
+try {
+  const before = await until(s => s.ready && reads && empty(s),'initial read');
+  await inspect('click,330,702','commit,保留我的草稿','shot,empty');
+  if (six) await inspect('commit,。');
+  else await checkPublishedDrawings(before);
   phase = 'linked';
   await until(s => s.messages===1 && empty(s), 'Watch and submitted levels');
+  const sourceButton = 'reminder-source-' + linkedAlert.message_ref + '-';
+  const lineButton = 'reminder-line-' + linkedAlert.message_ref + '-';
   await inspect('button,toggle-watch', 'wait,300', 'shot,linked-alert',
+    ...watches.slice(1).map((_,i) => 'no-button,' + sourceButton + (i+1)),
+    ...watches.filter(w => w.watch_ref!==linked.watch_ref).map(w => 'no-button,' + lineButton + w.watch_ref),
     `button,reminder-line-${linkedAlert.message_ref}-${linked.watch_ref}`);
   const snapshot = await until(s => s.history && s.chart?.history_mark,'jump to exact submitted level');
   assert.equal(snapshot.dialogue_target,origin.event_ref);
   assert.equal(snapshot.chart.as_of_ms,linkedInput.discussion.as_of_ms);
   assert.deepEqual(snapshot.chart.history_mark,submitted);
-  await inspect('shot,linked-history','button,restore','wait,350');
+  await inspect('shot,linked-history');
+  if (six) {
+    assert.equal(snapshot.chart.interval_ms,hour/4);
+    const back = await inspect('button,hide-chat','shot,linked-chart','button,show-chat',
+      'wait,300','no-button,show-chat','shot,linked-message');
+    assert.deepEqual(back.chart.history_mark,submitted);
+    assert.equal(back.dialogue_target,origin.event_ref);
+  }
+  await inspect('button,restore','wait,350');
   await until(s => !s.history && s.chart?.as_of_ms===cutoff,'back to live after Watch review');
-  phase = 'published';
-  await until(displayed, 'restore a published chart before testing withdrawal');
-  // Restore the original access-loss precondition after intentionally moving focus to the chart.
-  await inspect('click,330,702','assert,draft,0,committed,保留我的草稿。', 'shot,back-to-draft');
+  if (six) {
+    await inspect('button,toggle-watch','wait,300','button,' + sourceButton + '0');
+    await until(s => !s.watch_open && !s.history && s.dialogue_target===origin.event_ref,'single original question link');
+    await inspect('button,toggle-watch','wait,300','button,' + lineButton + linked.watch_ref);
+    await until(s => s.history && s.chart?.history_mark,'history before revocation');
+  } else {
+    phase = 'published';
+    await until(displayed, 'restore a published chart before testing withdrawal');
+  }
+  await inspect('click,330,702','assert,draft,0,committed,保留我的草稿。','shot,back-to-draft');
   const beforeRevocation = reads;
   phase = 'revoked';
-  await until(s => reads>beforeRevocation && empty(s) && !s.watch_open, 'permission revoked');
-  await inspect('assert,draft,0,committed,保留我的草稿。','shot,revoked');
+  await until(s => reads>beforeRevocation && (!s.chart || empty(s)) && !s.watch_open &&
+    !s.history && !s.messages && !s.dialogue_target, 'permission revoked');
+  await inspect('no-button,' + lineButton + linked.watch_ref,'no-button,' + sourceButton + '0',
+    'assert,draft,0,committed,保留我的草稿。','shot,revoked');
   assert.deepEqual([writes,unauthorized],[0,0]);
   child.stdin.end();
   assert.deepEqual(await exit,[0,null]);
