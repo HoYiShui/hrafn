@@ -1137,11 +1137,12 @@ test("Personal controls live public studies across two Sessions, Core restart an
   const address = gate.address();
   assert.ok(address && typeof address !== "string");
   const preload = `const timeout = AbortSignal.timeout;
-  AbortSignal.timeout = ms => timeout(ms === 2000 && new Error().stack.includes('fetch_study_data') ? 90000 : ms);
+  const in_study = () => new Error().stack.split('\\n').some(frame => /at (?:async )?fetch_study_data /.test(frame));
+  AbortSignal.timeout = ms => timeout(ms === 2000 && in_study() ? 90000 : ms);
   const send = globalThis.fetch; globalThis.fetch = async (url, init) => {
     if (url === 'https://api.hyperliquid.xyz/info' && typeof init?.body === 'string') {
       const { type, req } = JSON.parse(init.body);
-      if (type === 'candleSnapshot' && req.coin === 'BTC' && req.interval === '4h' && new Error().stack.includes('fetch_study_data')) {
+      if (type === 'candleSnapshot' && req.coin === 'BTC' && req.interval === '4h' && in_study()) {
         const gate = await send('http://127.0.0.1:${address.port}/?start=' + req.startTime + '&end=' + req.endTime, { signal: init.signal });
         if (!gate.ok) throw Error('Study request gate failed');
       }
