@@ -871,6 +871,22 @@ const combo_trigger = { kind: "candle_close_all", interval: "15m", conditions: {
   BTC: { operator: "gt", price: "100" }, ETH: { operator: "lte", price: "10" },
 } };
 
+// The reference request stays independent of Core. Retry only a reset before a response,
+// keeping the same public query, cutoff and five-second deadline across both attempts.
+async function reference_candles_for_tests(req: { coin: string; interval: string; startTime: number; endTime: number }) {
+  const signal = AbortSignal.timeout(5000);
+  const body = JSON.stringify({ type: "candleSnapshot", req });
+  const read = () => fetch("https://api.hyperliquid.xyz/info", { method: "POST", credentials: "omit", redirect: "error",
+    headers: { "content-type": "application/json" }, signal, body });
+  try {
+    return await read();
+  } catch (error) {
+    if (signal.aborted || !(error instanceof TypeError) || !(error.cause instanceof Error)
+      || !("code" in error.cause) || error.cause.code !== "ECONNRESET") throw error;
+    return read();
+  }
+}
+
 for (const live of [false, true]) test(`BTC/ETH same-close Watch through HTTP and Core (${live ? "public candles" : "simulated closes"})`,
   { timeout: 45_000, skip: live && !process.env.HRAFN_VERIFY_PUBLIC_WATCH }, async t => {
   const public_cutoff = Math.floor(Date.now() / combo_interval) * combo_interval - combo_interval;
@@ -891,9 +907,7 @@ for (const live of [false, true]) test(`BTC/ETH same-close Watch through HTTP an
   const { close, db, f, llm, post_for_tests, start_agent_for_tests, restart_core_for_tests } = fixture;
   const { path, session_ref, version_ref, get_follow_up_for_tests, get_delivery_for_tests } = await create_chart_watch_session_for_tests(fixture);
   const prices = live ? await Promise.all((["BTC", "ETH"] as const).map(async coin => {
-    const response = await fetch("https://api.hyperliquid.xyz/info", { method: "POST", credentials: "omit",
-      headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(5000),
-      body: JSON.stringify({ type: "candleSnapshot", req: { coin, interval: "15m", startTime: close - combo_interval, endTime: close - 1 } }) });
+    const response = await reference_candles_for_tests({ coin, interval: "15m", startTime: close - combo_interval, endTime: close - 1 });
     assert.equal(response.status, 200);
     const bars = z.array(z.object({ s: z.literal(coin), i: z.literal("15m"), t: z.int(), T: z.int(), c: z.string() })).parse(await response.json());
     const bar = bars.find(bar => bar.t === close - combo_interval && bar.T === close - 1);
@@ -1012,9 +1026,7 @@ for (const live of [false, true]) test(`Consecutive close Watch through HTTP and
   const start = Math.floor(Date.now() / duration) * duration - (live ? 4 : 22) * duration;
   const public_prices = new Map<number, string>();
   if (live) {
-    const response = await fetch("https://api.hyperliquid.xyz/info", { method: "POST", credentials: "omit",
-      headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(5000),
-      body: JSON.stringify({ type: "candleSnapshot", req: { coin: "BTC", interval, startTime: start - duration, endTime: start + 2 * duration - 1 } }) });
+    const response = await reference_candles_for_tests({ coin: "BTC", interval, startTime: start - duration, endTime: start + 2 * duration - 1 });
     assert.equal(response.status, 200);
     const bars = z.array(z.object({ s: z.literal("BTC"), i: z.literal(interval), t: z.int(), T: z.int(), c: z.string() })).parse(await response.json());
     for (const bar of bars) if (bar.t + duration === bar.T + 1 && bar.t >= start - duration && bar.T < start + 2 * duration) {
