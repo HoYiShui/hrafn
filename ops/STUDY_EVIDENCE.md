@@ -43,6 +43,29 @@ python3 -B ops/study_evidence.py verify "$OUT/evidence.json" --sha256 "$EXPECTED
 - 从每个候选的形态末收计算 24 小时和 7 天终点收益。全体候选构成可重叠基准，含入选近邻。分别按未舍入值统计正、平、均值、极值、按 `(n−1)q` 线性插值的分位数和跌平涨 3×3 联合计数。逐项核对整个报告、每个近邻、单段或多行摘要，以及存在时的 `study.highlights`。收益保留 6 位小数，距离和参考特征保留 8 位。
 - 证据摘要取去掉顶层 `sha256` 的 JSON，按键排序、无额外空格、中文不转义，以 UTF-8 计算 SHA-256。内嵌摘要可以发现未同步改写的字段，包括不影响收益的有效高低价。若证据和摘要一起被替换，需要独立保存的摘要才能识别自洽替换。复算验证证据内部一致性，无法证明原始行情来自交易所，无法独立确认服务端会话归属。基准只存统计量，逐窗收益在复算时生成，原报告没有逐窗基准明细可供逐行比对。
 
+## 自定义 Python 研究
+
+以下两个命令都会运行提供的 Python。默认通过 SSH 调用 `omarchy` 上的 Bubblewrap、seccomp 和系统 Python 3。脚本只收到各品种完整历史窗口的已收盘 OHLCV，按时间从早到晚排列。输入不含会话标识、聊天、令牌或账户。运行环境禁用网络、创建子进程和宿主资料目录访问，限制输出为 1 MiB、地址空间为 512 MiB、执行时间默认为 10 秒。没有隔离工具时停止，不回退到宿主执行。
+
+**从已导出的证据运行指定脚本**。示例计算整个历史窗口按收盘价的最大回撤和恢复时间。历史最高点尚未收复时，恢复时间为 `null`。
+
+```sh
+python3 -B ops/study_python.py "$OUT" --sha256 "$EXPECTED_SHA256" \
+  --script ops/study_python_drawdown.py --out "$OUT/analyses"
+```
+
+**让 Agent 根据问题编写并运行脚本**。这条命令会向对应 HTTP 交易会话发送一条 `discussion_only` 消息，消耗该会话的模型额度。使用与桌面导出相同的环境。只在隔离工具就绪的 Linux 本机使用 `--local-linux` 代替 SSH。
+
+```sh
+python3 -B ops/study_agent.py --session "$SESSION_REF" --task "$TASK_REF" \
+  --revision "$REVISION" --out "$OUT/analyses" \
+  --question '逐币统计连续三根收跌后第六根收盘相对第三根收盘的收益。允许重叠，只统计后续六根完整的样本，报告次数、上涨次数和平均百分比。'
+```
+
+命令先核验研究版本和证据，保存请求 ID，按原收据等候最终回复。只接受一个完整的 Python 代码块。执行前重新读取原版本，拒绝来源变化或撤权。代码出现在原会话中，脚本结果留在打印出的私有目录，不会自动发回对话。`run-*/analysis.py` 保存实际运行的脚本，`result.json` 保存来源、输入和代码摘要以及计算结果。请核对统计口径，执行成功不保证方法正确。等待超时或断线后先按 `request.json` 的原请求 ID 检查会话，重新运行命令会创建新请求。
+
+在仓库根目录执行 `STUDY_PYTHON_LIVE=1 python3 -B -m unittest discover -s ops -p 'test_study*.py'` 可同时运行真实 SSH 隔离测试。省略该变量时跳过需要远端环境的测试。
+
 ## 仅运行本工具测试
 
 ```sh
