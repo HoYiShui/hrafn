@@ -152,12 +152,12 @@ function get_private_session_memory_query(db: DatabaseSync, session_ref: string,
   if (typeof row?.text === "string" && !is_fact_attribution_input(row.text)) return restore_user_message(row.text).text;
 }
 
-const session_memory_segmenter = new Intl.Segmenter("zh", { granularity: "word" });
+const memory_segmenter = new Intl.Segmenter("zh", { granularity: "word" });
 
 export function get_session_personal_memory(db: DatabaseSync, session_ref: string, active: string): PersonalMemory | undefined {
   const text = get_private_session_memory_query(db, session_ref, active);
   if (!text) return;
-  const terms = [...new Set([...session_memory_segmenter.segment(text.toLowerCase())]
+  const terms = [...new Set([...memory_segmenter.segment(text.toLowerCase())]
     .filter(part => part.isWordLike && part.segment.length > 1).map(part => part.segment))].slice(0, 8);
   if (!terms.length) return;
   // TradingSession replay has no Personal Telegram grant. Use Desktop originals throughout the dependency chain.
@@ -255,14 +255,28 @@ function apply_personal_ranking(db: DatabaseSync, binding: PersonalBinding | und
   snapshot.more ||= merged.length > 6 || notes.length > 6;
 }
 
+function build_personal_memory_terms(text: string) {
+  const phrases = [...new Set(text.toLowerCase().match(/[a-z][a-z0-9._-]+|[\p{Script=Han}]{2,}/gu))];
+  // Keep whole phrases and symbols, then add words that can match inside a Han sentence.
+  const terms = new Set(phrases.slice(0, 8));
+  for (const phrase of phrases) {
+    if (!/\p{Script=Han}/u.test(phrase)) continue;
+    for (const { segment, isWordLike } of memory_segmenter.segment(phrase)) {
+      if (isWordLike && segment.length > 1) terms.add(segment);
+      if (terms.size >= 24) return [...terms];
+    }
+  }
+  return [...terms];
+}
+
 export function get_personal_memory(db: DatabaseSync, active: string, binding?: PersonalBinding, previous?: unknown, ranking?: PersonalRanking) {
   if (!is_personal_input(db, active)) return;
   // Earlier tool messages in this input may still quote the original snapshot.
   const saved = get_saved_personal_memory(previous);
   if (saved) return can_read_personal_memory(db, saved, binding) ? saved : null;
   const text = String(db.prepare("SELECT payload_json->>'$.text' text FROM inbox_events WHERE id=?").get(active)?.text);
-  const terms = text.toLowerCase().match(/[a-z][a-z0-9._-]+|[\p{Script=Han}]{2,}/gu) ?? [];
-  const snapshot = list_memory(db, binding, [...new Set(terms)].slice(0, 8), 6, active);
+  const terms = build_personal_memory_terms(text);
+  const snapshot = list_memory(db, binding, terms, 6, active);
   const current = get_current_ranking(db, text, binding, ranking?.input_ref === active ? ranking.scored : undefined, active);
   if (current.scoring !== "unavailable") apply_personal_ranking(db, binding, snapshot, current.refs, terms);
   apply_recall_coverage(snapshot, current);

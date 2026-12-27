@@ -1,6 +1,10 @@
 # Personal 原话检索复验
 
-Core 在私有 HTTP `POST /v1/messages?scope=general` 首轮准备模型请求时，按当前用户和来源授权读取本人原话与个人记忆。Telegram 发问不会启动这条检索。交易会话的 `search_context` 仍限本会话，`GET /v1/personal/memory?q=...` 保留字面查询。
+Core 在私有 HTTP `POST /v1/messages?scope=general` 首轮准备模型请求时，按当前用户和来源授权读取本人原话与个人记忆。字面检索保留整段关键词和标的，并从中文问题中提取词语。模型可引用 `personal_memory.records` 中的原话，即使该主题没有可读的个人笔记。
+
+Desktop 个人助手的 Recall 通过 `GET /v1/personal/recall?q=...` 按原话关键词检索，用返回的 `source_path` 打开全文。用户原话与引用它的笔记分别校验授权。已撤权来源会让依赖它的整条笔记失效，其他仍获授权的原话可以独立命中。本人在活跃 TradingSession 的私有 Desktop 原话可按现有授权检索，论坛来源受当前配对、发送者和 Topic 限制。
+
+General 模型读取 Core 在首轮注入的检索结果。`search_context` 是 TradingSession 内部工具，限于本会话。Telegram 发问不会启动 Personal 首轮检索。`GET /v1/personal/memory?q=...` 和 Recall 的字面查询接收原文片段。
 
 ## 在 Linux 或 macOS 上隔离复验
 

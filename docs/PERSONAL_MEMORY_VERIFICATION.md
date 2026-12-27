@@ -74,6 +74,12 @@ mise exec -- node --import tsx --test tests/scenarios/trader-memory.test.ts
 
 Loopback 夹具记录真实工具回执与模型入参。Astra 是否独立选对工具、版本和分类，沿用下节单独验证。
 
+### 用自然语言找回独立反例
+
+同一命令复现「蓝枫样本」支持旧推断、「山杏样本」等待收盘确认后才入场的情形。查询无需原事件 ID。归档并重启后，`GET /v1/personal/recall?q=收盘` 返回仍获授权的反例及可打开全文的 `source_path`。单独把该反例关联到一条 `judgment` 后，按「山杏」可找到该笔记，删除该笔记后仍可找到原话。
+
+在 `73abade` 上，按片段 Recall 成功，但向私有 General 问「仅从仍有权限的交易记忆查找，我是否一贯在收盘前抢跑？能查到哪些样本？请保留原始代号。」时，首轮仅按中文整段做字面匹配，漏掉「山杏」原话。修复后，同一句问题在未启用向量服务时也能把反例原话和来源定位放进 `personal_memory.records`。测试对照 loopback 收到的请求与 General 完成工具关联的 `model_calls.request_json`，并确认旧推断、已失效的修订、撤权原话及其引用都未进入请求。独立的长期偏好仍作为 `preference` 保留。测试覆盖请求和回执，实模回答另验。
+
 ## 隔离 Omarchy 上请求 Astra
 
 使用独立工作树、空 SQLite、独立 `HRAFN_CONFIG_DIR`、新 API 和工具端口及令牌。在干净的进程环境中按 [Core 与 Agent 启动配置](../src/bootstrap/README.md#进程边界)启动 `mise exec -- pnpm dev --roles=core,agent`。仅设置本次测试的 [Messages Provider 和完整 Astra 模型 ID](../src/cli/README.md#select-a-messages-model)。保持 Telegram、交易所与执行接入关闭。以下消息都是合成文本，用 Desktop 私有 Personal Session 或 `POST /v1/messages?scope=general` 发送。每个 HTTP 输入使用独立 `Idempotency-Key`，等 `GET /v1/results/<request-id>?scope=general` 获得结果后再继续。

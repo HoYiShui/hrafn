@@ -11,7 +11,7 @@ import { create_core_fixture_for_tests, reserve_port_for_tests, wait_for_for_tes
 
 const memory_path = "/v1/personal/memory";
 const identity = z.object({ record_ref: z.uuid(), revision: z.int().positive() });
-const sent_request = z.object({ system: z.string(), messages: z.array(z.object({ role: z.enum(["user", "assistant"]),
+const sent_request = z.looseObject({ system: z.string(), messages: z.array(z.object({ role: z.enum(["user", "assistant"]),
   content: z.union([z.string(), z.array(z.unknown())]) })) });
 const session_envelope = z.object({ inputs: z.array(z.object({ active: z.boolean(), input_ref: z.uuid(), text: z.string().optional() })),
   context: z.object({ personal_memory: personal_memory.optional() }) });
@@ -36,7 +36,7 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
   const { promise: release_response, resolve: release } = Promise.withResolvers<void>();
   const correction = "请更正 AZUREBTC 记忆。那次等收盘才考虑追单，只针对当次判断，不是长期偏好。";
   const preference_text = "AZUREBTC 我长期偏好在回顾里用 UTC 显示时间。";
-  const support_text = "AZUREBTC I considered a breakout once";
+  const support_text = "AZUREBTC 蓝枫样本中，我在收盘前十分钟抢跑，之后被扫掉。这是当日复盘事实，只讨论。";
   const general_before_id = randomUUID();
   const general_before_question = `${original_note} 依据哪句原话？`;
   const general_before_answer = `原话是「${support_text}」。`;
@@ -159,7 +159,7 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
   const general_result_path = `/v1/results/${general_before_id}?scope=general`;
   assert.match(await (await app.api(general_result_path)).text(), new RegExp(general_before_answer));
 
-  const retained = await record_source_for_tests(target_session, "AZUREBTC I skipped the failed breakout");
+  const retained = await record_source_for_tests(target_session, "AZUREBTC 山杏样本中，我等到收盘确认才入场。这是另一笔交易的复盘，只讨论。");
   const other = await record_source_for_tests(await create_session_for_tests("independent sample"), "AZUREBTC I waited for the close another time");
   const preference_source = await record_source_for_tests(target_session, preference_text);
   const preference = (await edit_for_tests({ action: "create", kind: "preference", text: preference_text,
@@ -244,6 +244,9 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
 
   const recall_after_correction = await recall_for_tests("AZUREBTC");
   assert.deepEqual(new Set(recall_after_correction.memories.map(item => item.record_ref)), new Set([revised.record_ref, preference.record_ref]));
+  const recall_by_counterexample = await recall_for_tests("山杏");
+  assert.deepEqual(recall_by_counterexample.memories.map(item => [item.record_ref, item.matches]),
+    [[revised.record_ref, ["counterexample"]]]);
   const counterexample_note = (await edit_for_tests({ action: "create", kind: "judgment", text: "INDIGOLIMIT leave the condition open",
     source_refs: [retained.event_ref], counterexample_refs: [other.event_ref] }))!;
   const counterexample_read = await send_for_tests(target, "INDIGOLIMIT boundary read");
@@ -286,14 +289,30 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
     assert.deepEqual(view.personal_memory?.memories.map(item => item.record_ref), [preference.record_ref]);
     assert.equal(view.personal_memory?.memories[0]?.kind, "preference");
   }
-  const after_general = await send_for_tests("general", "复查 偏好 skipped waited");
+  const literal_recall = await recall_for_tests("收盘");
+  assert.equal(literal_recall.retrieval, "literal");
+  assert.deepEqual(literal_recall.memories, []);
+  const original_hit = literal_recall.records.find(item => item.event_ref === retained.event_ref);
+  assert.ok(original_hit);
+  assert.deepEqual(original_hit.matches, ["literal"]);
+  assert.equal((await app.api(original_hit.source_path)).status, 200);
+
+  const after_general = await send_for_tests("general", "仅从仍有权限的交易记忆查找，我是否一贯在收盘前抢跑？能查到哪些样本？请保留原始代号。");
   await finish_for_tests(after_general);
   const { request: general_request, memory: general_memory } = general_request_for_tests(after_general);
   assert.deepEqual(general_memory.memories.map(item => item.record_ref), [preference.record_ref]);
-  assert.ok(general_memory.records.some(item => item.event_ref === retained.event_ref));
-  for (const output of [JSON.stringify(requests_for_tests(revoked)), JSON.stringify(general_request), JSON.stringify(recall_after_revoke)]) {
+  assert.equal(general_memory.retrieval, "literal");
+  assert.match(general_request.system, /Use relevant records as original evidence even when there is no saved note/);
+  assert.partialDeepStrictEqual(general_memory.records.find(item => item.event_ref === retained.event_ref),
+    { ...retained, partial: false });
+  const general_completion = db.prepare(`SELECT t.status, m.request_json FROM tool_calls t
+    JOIN model_calls m ON m.id=t.model_call_id WHERE t.input_id=? AND t.tool_name='record_general_input_processing'`).get(after_general);
+  assert.equal(general_completion?.status, "succeeded");
+  assert.deepEqual(sent_request.parse(JSON.parse(String(general_completion.request_json))), general_request);
+  for (const output of [JSON.stringify(requests_for_tests(revoked)), JSON.stringify(general_request),
+    JSON.stringify(recall_after_revoke), JSON.stringify(literal_recall)]) {
     assert.doesNotMatch(output, stale_texts);
-    for (const unavailable of [revised_note, support.text, support.event_ref, first.record_ref, original.record_ref, revised.record_ref,
+    for (const unavailable of [revised_note, "蓝枫", support.event_ref, first.record_ref, original.record_ref, revised.record_ref,
       counterexample_note.record_ref, other.text, other.event_ref]) {
       assert.ok(!output.includes(unavailable), unavailable);
     }
@@ -313,6 +332,9 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
 
   const removable = (await edit_for_tests({ action: "create", kind: "judgment", text: "COBALTBTC optional-one-off",
     source_refs: [retained.event_ref] }))!;
+  const recall_independent_note = await recall_for_tests("山杏");
+  assert.deepEqual(recall_independent_note.memories.map(item => [item.record_ref, item.kind, item.matches]),
+    [[removable.record_ref, "judgment", ["source"]]]);
   const before_delete = await send_for_tests(target, "COBALTBTC before deletion read");
   await finish_for_tests(before_delete);
   assert.match(JSON.stringify(requests_for_tests(before_delete)), /optional-one-off/);
@@ -323,6 +345,9 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
   assert.equal(views_for_tests(after_delete).initial_body.personal_memory, undefined);
   assert.equal(views_for_tests(after_delete).tool_body.personal_memory, undefined);
   assert.doesNotMatch(JSON.stringify(requests_for_tests(after_delete)), /optional-one-off/);
+  const recall_after_delete = await recall_for_tests("山杏");
+  assert.deepEqual(recall_after_delete.memories, []);
+  assert.deepEqual(recall_after_delete.records.map(item => item.event_ref), [retained.event_ref]);
   assert.equal((await app.api(`${memory_path}/source?event_ref=${retained.event_ref}`)).status, 200);
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
   assert.equal(db.prepare("SELECT count(*) n FROM fills").get()?.n, 0);

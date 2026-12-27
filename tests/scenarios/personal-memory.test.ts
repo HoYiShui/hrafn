@@ -24,7 +24,7 @@ test("Private trader memory follows the current revision, supporting and contrar
   const tg = await create_telegram_fixture_for_tests(t);
   const tools = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
   const socket = process.env.TEST_PERSONAL_EMBEDDING_SOCKET;
-  const partial_query = "查找计划执行特例";
+  const partial_query = "查找遵守约定的特例";
   const exception = "本次按计划准时开仓，没有抢跑";
   const ranker = socket ?? await start_recall_ranker_for_tests(t, (q, text) => q === partial_query && text === exception ? 0.56 : null);
   const env = { ...tools, ...tg.env_for_database(app.db), HRAFN_PERSONAL_EMBEDDING_SOCKET: ranker };
