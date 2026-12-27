@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
-import {mkdtemp, readFile} from 'node:fs/promises';
+import {mkdtemp, readFile, writeFile} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {resolve} from 'node:path';
 
@@ -180,8 +180,77 @@ try {
   assert.equal(restored.instrument, 'BTC');
   assert.deepEqual(restored.annotations, short.annotations);
   assert.equal(restored.attachments, 0);
-  assert.equal(unexpectedWrites, 0);
   console.log('PASS native drawing controls, position levels and direction, invalid prices, undo/redo, market ownership and exact discussion');
+
+  const fibTool = 'button,斐波那契回撤 · 点选两个锚点 · F';
+  const levelTool = 'button,水平线 · 单击标出支撑或阻力';
+  const first = 'click,400,470';
+  const second = 'click,720,310';
+  const [pendingAnchor, invalid, cancelled, createdFib, reversedFib, restoredDirection, undoneFib, redoneFib,
+    halfOnBtc, switchedSol, returnedBtc] = await replay('fibonacci', 'button,focus-chart',
+    fibTool, first, 'move,720,310', 'inspect-chart', 'shot,01-preview',
+    first, 'inspect-chart', 'shot,02-invalid', 'button,撤销', 'inspect-chart',
+    first, second, 'inspect-chart', 'shot,03-created',
+    'button,fibonacci-reverse', 'inspect-chart', 'shot,04-reverse',
+    'button,撤销', 'inspect-chart', 'button,撤销', 'inspect-chart', 'shot,05-undo',
+    'button,重做', 'inspect-chart',
+    'button,discuss-drawings', 'commit,复核回撤的方向和价位', 'key,enter', 'wait,900', 'shot,06-submitted',
+    'button,focus-chart', fibTool, first, 'inspect-chart',
+    'button,chart-instrument', 'button,SOL', 'wait,650', 'inspect-chart',
+    'button,chart-instrument', 'button,BTC', 'wait,650', 'inspect-chart');
+  assert(pendingAnchor.fibonacci_start);
+  assert.equal(pendingAnchor.attachments, 0);
+  assert.match(invalid.drawing_error, /时间和价格不同/);
+  assert.equal(invalid.user_marks, pendingAnchor.user_marks);
+  assert.equal(cancelled.fibonacci_start, false);
+  assert.deepEqual(cancelled.annotations, pendingAnchor.annotations);
+  const mark = createdFib.annotations.at(-1);
+  assert.equal(mark.kind, 'fibonacci_retracement');
+  assert(Number(mark.start_price) < Number(mark.end_price));
+  assert.deepEqual(createdFib.annotations.slice(0, -1), pendingAnchor.annotations);
+  assert.equal(createdFib.attachments, 1);
+  assert.deepEqual(reversedFib.annotations.at(-1), { kind: mark.kind, start_ms: mark.end_ms, end_ms: mark.start_ms,
+    start_price: mark.end_price, end_price: mark.start_price });
+  assert.deepEqual(restoredDirection.annotations, createdFib.annotations);
+  assert.deepEqual(undoneFib.annotations, pendingAnchor.annotations);
+  assert.deepEqual(redoneFib.annotations, createdFib.annotations);
+  assert.equal(received.length, 3);
+  const fibMessage = received.at(-1).message;
+  assert.deepEqual(fibMessage.discussion.annotations, [mark]);
+  assert.equal(halfOnBtc.fibonacci_start, true);
+  assert.equal(switchedSol.instrument, 'SOL');
+  assert.equal(switchedSol.fibonacci_start, false);
+  assert.equal(returnedBtc.fibonacci_start, false);
+  assert.deepEqual(returnedBtc.annotations, createdFib.annotations);
+
+  const [historical] = await replay('fibonacci-history', 'button,snapshot-16', 'wait,900', 'inspect-chart', 'shot,07-history');
+  assert.deepEqual(historical.history_mark, mark);
+  assert.equal(historical.as_of_ms, fibMessage.discussion.as_of_ms);
+  assert.deepEqual(historical.fibonacci_levels, createdFib.fibonacci_levels);
+  assert.deepEqual(historical.fibonacci_levels[0].map(([ratio]) => ratio), ['0%', '23.6%', '38.2%', '50%', '61.8%', '78.6%', '100%']);
+
+  const newLines = Array.from({length: 8}, (_, i) => [levelTool, `click,890,${240 + 23 * i}`]).flat();
+  const [nine, blocked, eight, sentEight] = await replay('fibonacci-limit',
+    'button,focus-chart', ...newLines, fibTool, 'click,690,490', 'click,420,255',
+    'inspect-chart', 'shot,08-nine',
+    'button,discuss-drawings', 'commit,限额边界', 'key,enter', 'wait,500', 'inspect-chart', 'shot,09-blocked',
+    'button,detach-0', 'inspect-chart', 'key,enter', 'wait,900', 'inspect-chart', 'shot,10-eight-sent');
+  assert.equal(nine.attachments, 9);
+  assert.deepEqual(blocked.discussion, nine.discussion);
+  assert.equal(eight.attachments, 8);
+  assert.deepEqual(eight.annotations, nine.annotations);
+  assert.equal(sentEight.attachments, 0);
+  assert.deepEqual(sentEight.annotations, nine.annotations);
+  assert.equal(received.length, 4);
+  assert.equal(received.at(-1).message.text, '限额边界');
+  assert.deepEqual(received.at(-1).message.discussion.annotations, nine.discussion.annotations.slice(1));
+  assert.equal(unexpectedWrites, 0);
+  await writeFile(resolve(output, 'fibonacci-evidence.json'), JSON.stringify({
+    submitted: fibMessage.discussion, nativeLevels: createdFib.fibonacci_levels[0], historyLevels: historical.fibonacci_levels[0],
+    attachmentCounts: [nine.attachments, blocked.attachments, eight.attachments, sentEight.attachments],
+    historyMark: historical.history_mark, drawingsRetained: sentEight.user_marks, messageCount: received.length,
+  }, null, 2));
+  console.log('PASS native Fibonacci two clicks, invalid pair, direction, undo/redo, market isolation, exact history and 9/8 attachment boundary');
 } finally {
   server.close();
   server.closeAllConnections();

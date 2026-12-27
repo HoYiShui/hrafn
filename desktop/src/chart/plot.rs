@@ -1,5 +1,5 @@
 use super::*;
-use crate::annotation::{DrawingStyle, StrokePattern};
+use crate::annotation::{DrawingStyle, Price, StrokePattern};
 use crate::palette::{ChartPalette, Palette};
 use ely_charts::{Rect, nice_step, place};
 use ely_core::typography::tabular;
@@ -725,6 +725,18 @@ impl Chart {
             if let Some(m) = preview {
                 content = plot_mark(p, content, a, m, true, false);
             }
+            if let Some(start) = self.fibonacci_start {
+                let (x, y) = start.pixel(a);
+                if a.contains((x, y)) {
+                    content = content.child(
+                        rect(x - 4., y - 4., 8., 8.)
+                            .rounded_full()
+                            .bg(rgb(p.chart.background))
+                            .border_1()
+                            .border_color(rgb(p.chart.drawing)),
+                    );
+                }
+            }
             if let Some(measurement) = self.displayed_measurement() {
                 content = plot_measurement(p, content, a, measurement, self.interval_ms);
             }
@@ -1096,6 +1108,52 @@ fn plot_mark_with_style(
                 ((right, y0), (right, y1)),
             ] {
                 layer = stroke(layer, from, to);
+            }
+        }
+        Annotation::Fibonacci(fib) => {
+            let anchor = |ms: i64, price: Price| (a.time.at(ms as f64), a.price.at(price.as_f64()));
+            let start = anchor(fib.start_ms, fib.start_price);
+            let end = anchor(fib.end_ms, fib.end_price);
+            layer = plot_line(
+                layer,
+                a,
+                start,
+                end,
+                rgba(color << 8 | opacity(115)),
+                1.,
+                StrokePattern::Dashed,
+            );
+            let edge = a.time.range.1;
+            let (bottom, top) = a.price.range;
+            let mut last_label = None::<f32>;
+            for (ratio, price, value) in fib.levels() {
+                let y = a.price.at(value);
+                if left < edge && (top..=bottom).contains(&y) {
+                    layer = stroke(layer, (left, y), (edge, y));
+                    let center = (y - 9.).clamp(top + 8., bottom.max(top + 16.) - 8.);
+                    if active
+                        && edge >= 100.
+                        && last_label.is_none_or(|last| (last - center).abs() >= 15.)
+                    {
+                        last_label = Some(center);
+                        let price = group_price(&price);
+                        let label_width =
+                            (7. * (ratio.len() + price.len()) as f32 + 12.).min(edge - 8.);
+                        layer = layer.child(
+                            label(
+                                p,
+                                edge - label_width - 4.,
+                                center,
+                                format!("{ratio}  {price}"),
+                            )
+                            .w(px(label_width))
+                            .text_right()
+                            .px(px(3.))
+                            .bg(rgb(p.chart.background))
+                            .text_color(ink),
+                        );
+                    }
+                }
             }
         }
         Annotation::Position(position) => {

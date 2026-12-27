@@ -162,6 +162,15 @@ impl Price {
     pub(crate) fn difference(self, base: Self) -> Self {
         Self(self.difference_units(base))
     }
+
+    /// Interpolate by thousandths, retaining the fractional part of a price unit.
+    pub(super) fn interpolate_thousandths(self, to: Self, ratio: i128) -> (i128, i128) {
+        let delta = to.difference_units(self);
+        // Split before multiplying so even the largest supported prices fit.
+        let tail = (delta % 1000) * ratio;
+        let offset = (delta / 1000) * ratio + tail.div_euclid(1000);
+        (self.0 + offset, tail.rem_euclid(1000))
+    }
 }
 
 impl fmt::Display for Price {

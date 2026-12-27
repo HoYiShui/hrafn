@@ -104,6 +104,13 @@ macro_rules! window_replay_fixture {
                         "hide_original": c.hide_original,
                         "hide_adjusted": c.hide_adjusted,
                         "history_mark": c.history,
+                        "fibonacci_start": c.has_fibonacci_start(),
+                        "drawing_error": c.drawing_error,
+                        "fibonacci_levels": c.history.into_iter().chain(c.drawings.marks.iter().copied())
+                            .filter_map(|mark| match mark {
+                                crate::annotation::Annotation::Fibonacci(fib) => Some(fib.levels().map(|(ratio, price, _)| (ratio, price)).collect::<Vec<_>>()),
+                                _ => None,
+                            }).collect::<Vec<_>>(),
                         "discussion": s.draft_discussion(cx),
                         "agent_annotations": c.agent_marks.iter().map(|mark| mark.annotation).collect::<Vec<_>>(),
                         "as_of_ms": c.as_of_ms,

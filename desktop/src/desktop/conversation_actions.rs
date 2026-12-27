@@ -513,6 +513,12 @@ fn build_discussion_draft(message: &Message) -> String {
                     end_price,
                     ..
                 } => format!("矩形 {start_price} 至 {end_price}"),
+                Annotation::Fibonacci(fib) => format!(
+                    "斐波那契回撤 {} · 100% {} → 0% {}",
+                    fib.direction_label(),
+                    fib.start_price,
+                    fib.end_price
+                ),
                 Annotation::Position(pos) => format!(
                     "{} · 入场 {} · 止盈 {} · 止损 {}",
                     pos.direction.label(),

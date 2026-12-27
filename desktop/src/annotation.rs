@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+mod fibonacci;
 mod presentation;
+pub use fibonacci::Fibonacci;
 mod price;
 pub(crate) use presentation::{AgentSource, DrawingPresentation, DrawingStyle, StrokePattern};
 pub use price::{Instrument, Price};
@@ -117,6 +119,8 @@ pub enum Annotation {
         start_price: Price,
         end_price: Price,
     },
+    #[serde(rename = "fibonacci_retracement")]
+    Fibonacci(Fibonacci),
     #[serde(untagged)]
     Position(Position),
 }
@@ -143,6 +147,7 @@ impl Annotation {
     pub fn start_ms(self) -> i64 {
         match self {
             Self::Position(p) => p.start_ms,
+            Self::Fibonacci(f) => f.start_ms.min(f.end_ms),
             Self::Horizontal { start_ms, .. }
             | Self::Trend { start_ms, .. }
             | Self::Rectangle { start_ms, .. } => start_ms,
@@ -152,6 +157,7 @@ impl Annotation {
     pub fn end_ms(self) -> i64 {
         match self {
             Self::Position(p) => p.end_ms,
+            Self::Fibonacci(f) => f.start_ms.max(f.end_ms),
             Self::Horizontal { start_ms, .. } => start_ms,
             Self::Trend { end_ms, .. } | Self::Rectangle { end_ms, .. } => end_ms,
         }
@@ -164,6 +170,7 @@ impl Annotation {
     pub fn is_valid_for(self, instrument: Instrument) -> bool {
         match self {
             Self::Position(p) => p.is_valid_for(instrument),
+            Self::Fibonacci(f) => f.is_valid_for(instrument),
             Self::Horizontal { start_ms, price } => start_ms > 0 && price.is_valid_for(instrument),
             Self::Trend {
                 start_ms, end_ms, ..
@@ -187,6 +194,10 @@ impl Annotation {
                 p.stop_loss.min(p.take_profit),
                 p.stop_loss.max(p.take_profit),
             ),
+            Self::Fibonacci(f) => (
+                f.start_price.min(f.end_price),
+                f.start_price.max(f.end_price),
+            ),
             Self::Horizontal { price, .. } => (price, price),
             Self::Trend {
                 start_price,
@@ -207,6 +218,7 @@ pub enum Tool {
     Horizontal,
     Trend,
     Rectangle,
+    Fibonacci,
     Text,
     Position(Direction),
     Measure,

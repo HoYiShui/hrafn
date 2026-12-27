@@ -14,7 +14,7 @@ mod persistence;
 pub(crate) use persistence::ChartPreferences;
 mod plot;
 mod viewport;
-use drawing::{Edit, Measurement};
+use drawing::{Anchor, Edit, Measurement};
 
 pub(crate) fn adjustment_changes(original: Annotation, adjusted: Annotation) -> Vec<String> {
     let direction_change = match (original, adjusted) {
@@ -92,7 +92,8 @@ pub struct Chart {
     hover: Option<(f32, f32)>,
     drag: Option<(Drag, (f32, f32), Axes)>,
     measurement: Option<Measurement>,
-    pub(crate) position_error: Option<&'static str>,
+    fibonacci_start: Option<Anchor>,
+    pub(crate) drawing_error: Option<&'static str>,
     controls: drawing_controls::DrawingControls,
     pub(crate) can_edit_drawings: bool,
 }
@@ -125,7 +126,8 @@ impl Chart {
             hover: None,
             drag: None,
             measurement: None,
-            position_error: None,
+            fibonacci_start: None,
+            drawing_error: None,
             controls: drawing_controls::DrawingControls::default(),
             can_edit_drawings: true,
         }
@@ -227,7 +229,8 @@ impl Chart {
         self.clear_pointer();
         self.tool = None;
         self.measurement = None;
-        self.position_error = None;
+        self.fibonacci_start = None;
+        self.drawing_error = None;
         self.controls.close();
     }
 
@@ -239,7 +242,7 @@ impl Chart {
     }
 
     pub fn can_undo(&self) -> bool {
-        self.history.is_none() && self.drawings.can_undo()
+        self.history.is_none() && (self.fibonacci_start.is_some() || self.drawings.can_undo())
     }
 
     pub fn can_redo(&self) -> bool {
@@ -247,6 +250,11 @@ impl Chart {
     }
 
     pub fn undo(&mut self) {
+        if self.fibonacci_start.take().is_some() {
+            self.clear_pointer();
+            self.drawing_error = None;
+            return;
+        }
         if self.can_undo() {
             self.cancel();
             self.drawings.undo();
@@ -418,7 +426,7 @@ impl Chart {
     }
 
     fn begin(&mut self, pos: (f32, f32)) {
-        self.position_error = None;
+        self.drawing_error = None;
         let axes = self.axes();
         let drag = if pos.0 > axes.time.range.1 {
             if !(axes.price.range.1..=axes.price.range.0).contains(&pos.1) {
@@ -457,6 +465,9 @@ impl Chart {
     }
 
     fn preview(&self, pos: (f32, f32)) -> Option<Annotation> {
+        if let Some(start) = self.fibonacci_start {
+            return self.preview_fibonacci(self.axes(), start, pos);
+        }
         match self.drag {
             Some((Drag::Adjust(source), from, axes)) => {
                 self.preview_agent_drawing(source, axes, from, pos)
@@ -524,7 +535,7 @@ impl Chart {
             Drag::Edit(mut edit) => {
                 let next = self.update_edit(edit, axes, (x0, y0), (x, y));
                 if let Annotation::Position(position) = edit.base {
-                    self.position_error = next.is_none().then(|| position.direction.price_order());
+                    self.drawing_error = next.is_none().then(|| position.direction.price_order());
                     edit.preview = next.unwrap_or(edit.base);
                 } else if let Some(mark) = next {
                     edit.preview = mark;
@@ -535,7 +546,48 @@ impl Chart {
         }
     }
 
+    pub(crate) fn has_fibonacci_start(&self) -> bool {
+        self.fibonacci_start.is_some()
+    }
+
+    fn commit_drawing(&mut self, mark: Annotation) {
+        // Repeated gestures select the existing geometry. Explicit copies keep their identities.
+        if let Some(i) = self
+            .drawings
+            .marks
+            .iter()
+            .enumerate()
+            .rposition(|(i, old)| *old == mark && !self.drawings.is_text(i))
+        {
+            self.drawings.selected = Some(i);
+            self.drawings.attach(i);
+        } else {
+            self.drawings.add(mark);
+        }
+        self.tool = None;
+    }
+
+    fn place_fibonacci_anchor(&mut self, axes: Axes, pos: (f32, f32)) {
+        if let Some(start) = self.fibonacci_start {
+            if let Some(mark) = self.preview_fibonacci(axes, start, pos) {
+                self.fibonacci_start = None;
+                self.commit_drawing(mark);
+            } else {
+                self.drawing_error = Some("第二点需与第一点的时间和价格不同");
+            }
+        } else {
+            self.fibonacci_start = self.anchor_at(axes, pos).filter(|a| a.ms > 0);
+        }
+    }
+
     fn finish(&mut self, pos: (f32, f32)) {
+        if let Some((Drag::Draw(Tool::Fibonacci), from, axes)) = self.drag {
+            self.drag = None;
+            if axes.contains(pos) && (pos.0 - from.0).hypot(pos.1 - from.1) <= 5. {
+                self.place_fibonacci_anchor(axes, pos);
+            }
+            return;
+        }
         let pos = match self.drag {
             Some((Drag::Draw(_) | Drag::Edit(_), _, axes)) => axes.clamp_point(pos),
             _ => pos,
@@ -578,23 +630,9 @@ impl Chart {
             }
             Drag::Draw(tool) => {
                 if let Some(mark) = self.preview_drawing(tool, axes, from, pos) {
-                    // Replaying an identical drawing gesture should select the existing
-                    // geometry. Explicit copies and imported messages keep their identities.
-                    if let Some(i) = self
-                        .drawings
-                        .marks
-                        .iter()
-                        .enumerate()
-                        .rposition(|(i, old)| *old == mark && !self.drawings.is_text(i))
-                    {
-                        self.drawings.selected = Some(i);
-                        self.drawings.attach(i);
-                    } else {
-                        self.drawings.add(mark);
-                    }
-                    self.tool = None;
+                    self.commit_drawing(mark);
                 } else if let Tool::Position(direction) = tool {
-                    self.position_error = Some(direction.price_order());
+                    self.drawing_error = Some(direction.price_order());
                 }
             }
             _ => {}
@@ -1049,7 +1087,7 @@ mod tests {
         chart.begin((240., entry));
         chart.finish((490., axes.price.at(49_000.)));
         assert!(chart.drawings.snapshot().is_empty());
-        assert_eq!(chart.position_error, Some(Direction::Long.price_order()));
+        assert_eq!(chart.drawing_error, Some(Direction::Long.price_order()));
 
         chart.begin((240., entry));
         chart.finish((490., target));
@@ -1062,7 +1100,7 @@ mod tests {
         assert_ne!(chart.displayed_mark(0), original);
         chart.finish((from.0, chart.axes().price.at(49_000.)));
         assert_eq!(chart.drawings.snapshot(), [original]);
-        assert_eq!(chart.position_error, Some(Direction::Long.price_order()));
+        assert_eq!(chart.drawing_error, Some(Direction::Long.price_order()));
         chart.undo();
         assert!(chart.drawings.snapshot().is_empty());
         chart.redo();
@@ -1115,7 +1153,7 @@ mod tests {
         assert_eq!(c.drawings.snapshot(), vec![mark]);
         c.finish((400., 245.));
         assert_eq!(c.drawings.snapshot(), vec![mark]);
-        assert_eq!(c.position_error, Some(Direction::Long.price_order()));
+        assert_eq!(c.drawing_error, Some(Direction::Long.price_order()));
     }
     #[test]
     fn draw_edit_zoom_replay_both_directions() {

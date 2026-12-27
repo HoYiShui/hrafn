@@ -1,5 +1,5 @@
 use super::{Annotation, Axes, Chart, Grip, Instrument, Tool};
-use crate::annotation::{Position, Price};
+use crate::annotation::{Fibonacci, Position, Price};
 
 use crate::annotation::DrawingStyle;
 use gpui::{Bounds, Pixels, point, px, size};
@@ -51,7 +51,13 @@ pub(super) fn coordinate_fields(mark: Annotation) -> Vec<(&'static str, String)>
             end_ms,
             start_price,
             end_price,
-        } => vec![
+        }
+        | Annotation::Fibonacci(Fibonacci {
+            start_ms,
+            end_ms,
+            start_price,
+            end_price,
+        }) => vec![
             ("起始时间", utc(start_ms)),
             ("起点价格", start_price.to_string()),
             ("结束时间", utc(end_ms)),
@@ -108,6 +114,12 @@ pub(super) fn parse_coordinates(
             end_ms: time(2)?,
             end_price: price(3)?,
         },
+        Annotation::Fibonacci(_) => Annotation::Fibonacci(Fibonacci {
+            start_ms: time(0)?,
+            start_price: price(1)?,
+            end_ms: time(2)?,
+            end_price: price(3)?,
+        }),
         Annotation::Position(p) => {
             let position = Position {
                 direction: p.direction,
@@ -208,7 +220,7 @@ impl Edit {
 }
 
 impl Chart {
-    fn anchor_at(&self, axes: Axes, (x, y): (f32, f32)) -> Option<Anchor> {
+    pub(super) fn anchor_at(&self, axes: Axes, (x, y): (f32, f32)) -> Option<Anchor> {
         let (ms, value) = self.snap_anchor(
             axes,
             axes.time.value(x).round() as i64,
@@ -274,6 +286,25 @@ impl Chart {
         let start = self.anchor_at(axes, from)?;
         let end = self.anchor_at(axes, to)?;
         Some(Measurement { start, end })
+    }
+
+    pub(super) fn preview_fibonacci(
+        &self,
+        axes: Axes,
+        start: Anchor,
+        pos: (f32, f32),
+    ) -> Option<Annotation> {
+        if !axes.contains(pos) {
+            return None;
+        }
+        let end = self.anchor_at(axes, pos)?;
+        let mark = Annotation::Fibonacci(Fibonacci {
+            start_ms: start.ms,
+            start_price: start.price,
+            end_ms: end.ms,
+            end_price: end.price,
+        });
+        mark.is_valid_for(self.instrument).then_some(mark)
     }
 
     pub(super) fn preview_drawing(
@@ -475,7 +506,13 @@ pub(super) fn shift_mark(
             mut end_ms,
             mut start_price,
             mut end_price,
-        } => {
+        }
+        | Annotation::Fibonacci(Fibonacci {
+            mut start_ms,
+            mut end_ms,
+            mut start_price,
+            mut end_price,
+        }) => {
             if matches!(grip, Grip::Body | Grip::Corner { time: false, .. }) {
                 start_ms = start_ms.checked_add(dt)?;
             }
@@ -495,13 +532,20 @@ pub(super) fn shift_mark(
                     start_price,
                     end_price,
                 }
-            } else {
+            } else if matches!(mark, Annotation::Rectangle { .. }) {
                 Annotation::Rectangle {
                     start_ms,
                     end_ms,
                     start_price,
                     end_price,
                 }
+            } else {
+                Annotation::Fibonacci(Fibonacci {
+                    start_ms,
+                    end_ms,
+                    start_price,
+                    end_price,
+                })
             }
         }
     };
@@ -534,7 +578,13 @@ fn grip_anchor(mark: Annotation, grip: Grip) -> Anchor {
             end_ms,
             start_price,
             end_price,
-        } => (
+        }
+        | Annotation::Fibonacci(Fibonacci {
+            start_ms,
+            end_ms,
+            start_price,
+            end_price,
+        }) => (
             if matches!(grip, Grip::Corner { time: true, .. }) {
                 end_ms
             } else {
@@ -561,7 +611,7 @@ pub(super) fn grips(mark: Annotation) -> &'static [Grip] {
     };
     match mark {
         Annotation::Horizontal { .. } => &[START],
-        Annotation::Trend { .. } => &[START, END],
+        Annotation::Trend { .. } | Annotation::Fibonacci(_) => &[START, END],
         Annotation::Rectangle { .. } => &[
             START,
             Grip::Corner {
@@ -627,6 +677,23 @@ impl Axes {
                     self.price.at(end_price.as_f64()),
                 );
                 (segment_distance(pos, start, end) <= 5.).then_some(Grip::Body)
+            }
+            Annotation::Fibonacci(fib) => {
+                let left = self.time.at(mark.start_ms() as f64);
+                let hits_level = x >= left - 5.
+                    && fib
+                        .levels()
+                        .any(|(_, _, value)| (self.price.at(value) - y).abs() <= 5.);
+                let [start, end] = grips(mark) else {
+                    unreachable!()
+                };
+                (hits_level
+                    || segment_distance(
+                        pos,
+                        grip_point(self, mark, *start),
+                        grip_point(self, mark, *end),
+                    ) <= 5.)
+                    .then_some(Grip::Body)
             }
             Annotation::Rectangle { .. } | Annotation::Position(_) => {
                 let left = self.time.at(mark.start_ms() as f64);

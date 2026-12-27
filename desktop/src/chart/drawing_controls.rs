@@ -45,6 +45,7 @@ enum Command {
     Duplicate,
     Channel,
     ExtendTrend,
+    ReverseFibonacci,
     Delete,
     Apply,
     Close,
@@ -105,6 +106,7 @@ fn drawing_name(mark: Annotation, text_only: bool) -> &'static str {
         Annotation::Horizontal { .. } => "水平线",
         Annotation::Trend { .. } => "趋势线",
         Annotation::Rectangle { .. } => "矩形",
+        Annotation::Fibonacci(_) => "斐波那契回撤",
         Annotation::Position(p) => p.direction.label(),
     }
 }
@@ -216,7 +218,7 @@ impl Chart {
             .collect();
         let first = fields[0].1.read(cx).focus().clone();
         window.defer(cx, move |window, cx| window.focus(&first, cx));
-        self.position_error = None;
+        self.drawing_error = None;
         self.controls.panel = None;
         let direction = match self.drawings.marks[index] {
             Annotation::Position(mark) if !is_text => Some(mark.direction),
@@ -393,6 +395,18 @@ impl Chart {
                     self.drawings.replace(i, mark, self.instrument);
                 }
             }
+            Command::ReverseFibonacci => {
+                if let Some(i) = self.drawings.selected
+                    && !self.drawings.is_locked(i)
+                    && let Annotation::Fibonacci(fib) = self.drawings.marks[i]
+                {
+                    self.drawings.replace(
+                        i,
+                        Annotation::Fibonacci(fib.reversed()),
+                        self.instrument,
+                    );
+                }
+            }
             Command::Delete => self.remove_selected(),
             Command::Lock => self.toggle_lock(),
             Command::Select(id) => {
@@ -486,6 +500,8 @@ impl Chart {
                     self.apply_drawing_command(Command::Show(Panel::Layers), window, cx)
                 }
                 ("t", false, false) if !m.modified() => self.select_tool(Some(Tool::Text)),
+                ("f", false, false) if !m.modified() => self
+                    .select_tool((self.tool != Some(Tool::Fibonacci)).then_some(Tool::Fibonacci)),
                 _ => return,
             }
         }
@@ -582,6 +598,19 @@ impl Chart {
                     cx,
                 );
                 bar = bar.child(window_button_probe!(div(), "extend-trend").child(extend));
+            }
+            if selected.is_some_and(|i| matches!(self.drawings.marks[i], Annotation::Fibonacci(_)))
+            {
+                let reverse = control(
+                    p,
+                    "fibonacci-reverse",
+                    "反转方向",
+                    false,
+                    !locked,
+                    Command::ReverseFibonacci,
+                    cx,
+                );
+                bar = bar.child(window_button_probe!(div(), "fibonacci-reverse").child(reverse));
             }
             let position =
                 selected.filter(|&i| matches!(self.drawings.marks[i], Annotation::Position(_)));

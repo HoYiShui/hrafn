@@ -29,6 +29,7 @@ const UNDO: &[u8] = symbol!("M3 11h12a5 5 0 0 1 0 10h-4M8 6l-5 5 5 5");
 const REDO: &[u8] = symbol!("M21 11H9a5 5 0 0 0 0 10h4M16 6l5 5-5 5");
 const LATEST: &[u8] = symbol!("m4 7 5 5-5 5m7-10 5 5-5 5M20 5v14");
 const TEXT: &[u8] = symbol!("M5 5h14M12 5v14m-4 0h8");
+const FIBONACCI: &[u8] = symbol!("M3 4h18M3 9h18M3 15h18M3 20h18M5 20 18 4");
 const LAYERS: &[u8] = symbol!("m3 8 9-5 9 5-9 5-9-5Zm0 5 9 5 9-5M3 18l9 5 9-5");
 const VOLUME: &[u8] = symbol!("M4 19v-6m5 6V7m6 12V4m5 15V9");
 
@@ -98,6 +99,11 @@ fn tools(p: &'static Palette, entity: &Entity<Chart>, c: &Chart) -> Stateful<Div
             "空头风险收益 · 从入场向下拖到目标",
             SHORT,
             Some(Tool::Position(Direction::Short)),
+        ),
+        (
+            "斐波那契回撤 · 点选两个锚点 · F",
+            FIBONACCI,
+            Some(Tool::Fibonacci),
         ),
         ("测量 · 拖动查看幅度与跨度", MEASURE, Some(Tool::Measure)),
     ] {
@@ -431,6 +437,8 @@ impl Desktop {
                 Some(Tool::Horizontal) => "单击放置水平线",
                 Some(Tool::Trend) => "拖出趋势线",
                 Some(Tool::Rectangle) => "拖出价格区间",
+                Some(Tool::Fibonacci) if c.has_fibonacci_start() => "点击第二个锚点（0%）",
+                Some(Tool::Fibonacci) => "点击第一个锚点（100%）",
                 Some(Tool::Text) => "单击放置文字",
                 Some(Tool::Position(Direction::Long)) => "多头 · 从入场向上拖到目标",
                 Some(Tool::Position(Direction::Short)) => "空头 · 从入场向下拖到目标",
@@ -443,7 +451,7 @@ impl Desktop {
                     s.selected_instrument().label(),
                     s.selected_interval().label()
                 ));
-            } else if let Some(error) = c.position_error {
+            } else if let Some(error) = c.drawing_error {
                 foot = foot.child(div().text_color(rgb(p.negative)).child(error));
             } else if !label.is_empty() {
                 foot = foot.child(div().text_color(rgb(p.accent)).child(label));

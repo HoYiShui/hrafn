@@ -105,9 +105,10 @@ fn adjustment_label(
         .text_size(px(12.))
         .text_color(rgb(p.accent))
         .child(text)
-        .when(matches!(mark, Annotation::Position(_)), |detail| {
-            detail.child(levels(p, mark))
-        })
+        .when(
+            matches!(mark, Annotation::Position(_) | Annotation::Fibonacci(_)),
+            |detail| detail.child(levels(p, mark)),
+        )
 }
 
 fn levels(p: &'static Palette, mark: Annotation) -> Div {
@@ -123,6 +124,15 @@ fn levels(p: &'static Palette, mark: Annotation) -> Div {
                 ("目标", position.take_profit.to_string(), p.positive),
                 ("收益/风险", position.reward_risk_label(), p.text),
             ],
+            Annotation::Fibonacci(fib) => {
+                let mut entries =
+                    vec![("斐波那契回撤", fib.direction_label().to_owned(), p.accent)];
+                entries.extend(
+                    fib.levels()
+                        .map(|(label, price, _)| (label, price, p.muted)),
+                );
+                entries
+            }
             Annotation::Horizontal { price, .. } => vec![("水平线", price.to_string(), p.accent)],
             Annotation::Trend {
                 start_price,
@@ -870,7 +880,9 @@ impl Desktop {
         let send_button = SendButton::new("send", ready, move |window, cx| {
             let _ = view.update(cx, |app, cx| app.send(window, cx));
         });
-        let status = if s.remote.is_none() && !self.workspace.sidebar_visible() {
+        let status = if over_limit {
+            ATTACHMENT_LIMIT
+        } else if s.remote.is_none() && !self.workspace.sidebar_visible() {
             "离线示例 · 草稿存于本机"
         } else if s.remote.is_none() {
             "仅本地"
