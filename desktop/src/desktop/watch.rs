@@ -699,7 +699,32 @@ fn market_reply_title(text: &str, summary: &str) -> String {
     }
 }
 
+// Existing receipts retain the original units in the full text. Shorten only the
+// generated summary line, without rewriting user text or the analysis below it.
+fn reclaim_summary(text: &str) -> Option<String> {
+    let line = text
+        .lines()
+        .next()?
+        .strip_prefix("Core 已验收盘扫回（UTC）")?;
+    let (time, rule) = line.split_once(" · Hyperliquid 主网永续 ")?;
+    let (condition, values) = rule.split_once(" · 开 ")?;
+    let (market, criteria) = condition.split_once(" · 开盘 ")?;
+    let (_, price) = criteria.split_once(' ')?;
+    let (price, _) = price.split_once('，')?;
+    let (_, close) = values.split_once("、收 ")?;
+    if [price, close]
+        .iter()
+        .any(|v| v.is_empty() || !v.bytes().all(|c| c == b'.' || c.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(format!("{market} {price} · 收盘 {close} · {time}"))
+}
+
 fn market_reply_summary(text: &str) -> String {
+    if let Some(summary) = reclaim_summary(text) {
+        return summary;
+    }
     let analysis = text
         .lines()
         .find(|line| {
@@ -1432,6 +1457,19 @@ mod tests {
         assert_eq!(panel.active_observation_count(Uuid::new_v4(), 4), 0);
         panel.remove_dialogue_sources(&[event].into());
         assert_eq!(panel.active_observation_count(event, 4), 0);
+    }
+
+    #[test]
+    fn reclaim_inbox_keeps_the_price_at_trigger_without_repeating_cooldown_or_ohlc() {
+        let text = "Core 已验收盘扫回（UTC）2026-12-27T11:30:00.000Z · Hyperliquid 主网永续 BTC 15m 同根跌破收回 · 开盘 ≥ 49720，最低 < 49720，收盘 ≥ 49720 · 冷却 1800000 ms · 开 49756.0、高 49829.0、低 49708.0、收 49730.0\n\n模型分析\n其他价格 50000";
+        let expected = "BTC 15m 同根跌破收回 49720 · 收盘 49730.0 · 2026-12-27T11:30:00.000Z";
+        assert_eq!(super::market_reply_summary(text), expected);
+        assert_eq!(
+            super::market_reply_summary(&text.replace("1800000 ms", "30 分钟")),
+            expected
+        );
+        assert!(super::reclaim_summary("普通提醒 · 开 100、收 110").is_none());
+        assert!(super::reclaim_summary(&text.replace("49730.0", "未知")).is_none());
     }
 
     #[test]
