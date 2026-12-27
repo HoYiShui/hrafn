@@ -180,7 +180,8 @@ impl Client {
         let receipt = out.receipt;
         if out.session_ref != session
             || (status == StatusCode::BAD_REQUEST
-                && (receipt.state != "refused" || out.reason.as_deref() != Some("invalid_selection")))
+                && (receipt.state != "refused"
+                    || out.reason.as_deref() != Some("invalid_selection")))
             || (receipt.state != "refused"
                 && (receipt.state != decision.receipt_state()
                     || !receipt.decision_ref.is_some_and(|id| !id.is_nil())

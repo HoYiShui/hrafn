@@ -273,27 +273,29 @@ impl Chart {
             .take_while(move |&p| p <= high)
     }
 
-    #[cfg(feature = "replay-gpu")]
-    pub(crate) fn candle_points_for_tests(&self) -> Vec<(i64, f32, f32)> {
-        let axes = self.axes();
-        let y = (axes.price.range.0 + axes.price.range.1) / 2.;
-        self.bars
-            .iter()
-            .rev()
-            .take(100)
-            .filter_map(|bar| {
-                let time = bar.time.as_millisecond();
-                let x = axes.time.at(time as f64);
-                (x > 0. && x < axes.time.range.1).then(|| {
-                    (
-                        time,
-                        x + f32::from(self.bounds.left()),
-                        y + f32::from(self.bounds.top()),
-                    )
+    window_replay_fixture!(
+        inspect,
+        pub(crate) fn candle_points_for_tests(&self) -> Vec<(i64, f32, f32)> {
+            let axes = self.axes();
+            let y = (axes.price.range.0 + axes.price.range.1) / 2.;
+            self.bars
+                .iter()
+                .rev()
+                .take(100)
+                .filter_map(|bar| {
+                    let time = bar.time.as_millisecond();
+                    let x = axes.time.at(time as f64);
+                    (x > 0. && x < axes.time.range.1).then(|| {
+                        (
+                            time,
+                            x + f32::from(self.bounds.left()),
+                            y + f32::from(self.bounds.top()),
+                        )
+                    })
                 })
-            })
-            .collect()
-    }
+                .collect()
+        }
+    );
 
     pub(super) fn pointer_time(&self) -> Option<i64> {
         let reading = self.local_reading(self.axes())?;
