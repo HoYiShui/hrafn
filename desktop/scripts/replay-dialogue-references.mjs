@@ -4,15 +4,16 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
 const [output, scope, part, original, reference, shared, privateEvent] = process.argv.slice(2);
 assert(output, 'provide a new screenshot directory');
+await mkdir(dirname(resolve(output)), { recursive: true });
 const root = await mkdtemp(resolve('target/dialogue-references-'));
 const pendingNotice = '正在查找引用的原文…';
 const control = event => `dialogue-reference-${event}`;
