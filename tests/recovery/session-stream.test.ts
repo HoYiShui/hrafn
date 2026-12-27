@@ -745,6 +745,7 @@ for (const interrupt of [false, true]) {
       const { messages, system } = z.object({ messages: z.array(z.object({ content: z.unknown() })), system: z.unknown() }).parse(JSON.parse(request));
       assert.deepEqual(JSON.parse(z.string().parse(messages[0]?.content)), { active: true, input_ref: accepted.event_ref,
         origin: "desktop", audience: "private", text: body.text,
+        personal_memory: { memories: [], records: [], retrieval: "literal", more: false },
         study_summary: { studies: [], more: [] }, watch_summary: { observations: [], more: false } });
       assert.match(JSON.stringify(system), /including zero, as within that scope/);
     }

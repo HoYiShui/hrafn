@@ -34,14 +34,14 @@ async function setup_watch_for_tests(t: TestContext, channel: "http" | "telegram
   const telegram = { source: "telegram:123", users: ["42"], chats: ["-321"] };
   const topic = { channel: "telegram", source: telegram.source, user_id: "42", raw: "开始定期复查",
     target: { channel: "telegram", chat_id: "-321", topic: { kind: "topic", topic_id: "7" } } };
-  const core = { api_enabled: true, telegram, core_instance: start_core_instance(path, shutdown.signal) };
+  const core = { api_enabled: true, telegram, core_instance: start_core_instance(path, shutdown.signal).id };
   async function restart() {
     shutdown.abort();
     db.close();
     db = new DatabaseSync(path);
     await initialize_connection(db, 1000);
     shutdown = new AbortController();
-    core.core_instance = start_core_instance(path, shutdown.signal);
+    core.core_instance = start_core_instance(path, shutdown.signal).id;
   }
   function execute<R>(operation: { mode: "read" | "write"; run(db: DatabaseSync, args: unknown): R }, args?: unknown) {
     return run_transaction(db, operation.mode, 1, undefined, () => operation.run(db, args));
