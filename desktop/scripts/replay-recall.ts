@@ -162,10 +162,10 @@ test(`Metal Personal recall against ${mode} Core`, { timeout: 80000 }, async t =
         !s.memory?.page?.records.some(([id]) => id === paired.event) &&
         !s.memory?.page?.memories.some(([id]) => id === record_ref));
       await inspect_for_tests("no-button,memory-source-back", `no-button,memory-source-${paired.event}`, "shot,07-revoked");
-      // A changed Personal binding can close the panel. Search again to confirm
-      // the revoked source stays absent while the independent HTTP original survives.
-      const after_revoke = await inspect_for_tests();
-      if (after_revoke.memory) await inspect_for_tests("button,memory-close");
+      // The source can go away before history has observed the changed binding.
+      // Require the authorization reset itself before reopening, without closing it by hand.
+      await until_for_tests("Personal history applied the revoked binding", s =>
+        s.active_scope === "general" && s.ready && s.memory === null);
       await inspect_for_tests("button,personal-memory");
       await until_for_tests("fresh memory panel", s => !!s.memory?.page);
       await inspect_for_tests(`commit,${query}`, "key,enter");
