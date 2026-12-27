@@ -5,11 +5,11 @@ pub(super) struct Studies {
     values: Vec<[Option<f64>; 4]>,
 }
 
-impl Chart {
+window_replay_fixture!(chart_probe, impl Chart {
     pub(crate) fn last_ema_group(&self) -> Option<[Option<f64>; 4]> {
         Studies::new(self).values.last().copied()
     }
-}
+});
 
 impl Studies {
     pub(super) fn new(c: &Chart) -> Self {

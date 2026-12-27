@@ -193,9 +193,26 @@ impl Document {
                     doc.append(&text);
                     doc.inline.code = false;
                 }
-                Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
-                    doc.append(&text)
+                Event::Html(text) => {
+                    for line in text.split_inclusive('\n') {
+                        let trimmed = line.trim();
+                        if matches!(trimmed, "<details>" | "</details>") {
+                            continue;
+                        }
+                        if let Some(title) = trimmed
+                            .strip_prefix("<summary>")
+                            .and_then(|t| t.strip_suffix("</summary>"))
+                        {
+                            doc.inline.strong += 1;
+                            doc.append(title);
+                            doc.inline.strong -= 1;
+                            doc.finish(BlockKind::Paragraph);
+                        } else {
+                            doc.append(line);
+                        }
+                    }
                 }
+                Event::Text(text) | Event::InlineHtml(text) => doc.append(&text),
                 Event::End(TagEnd::HtmlBlock) => doc.finish(BlockKind::Paragraph),
                 Event::SoftBreak | Event::HardBreak => {
                     if doc.table.is_some()
@@ -291,6 +308,17 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_source_index_readable_and_preserves_quoted_html() {
+        let raw = "<details>\n<summary>原始记录索引</summary>\n\n- **来源** `abc`\n\n</details>";
+        let doc = Document::parse(raw);
+        assert_eq!(doc.source.as_ref(), raw);
+        assert!(!doc.text.contains('<'));
+        assert!(doc.text.contains("原始记录索引") && doc.text.contains("来源 abc"));
+        let code = Document::parse("```html\n<details>\n<summary>标题</summary>\n</details>\n```");
+        assert!(code.text.contains("<summary>标题</summary>"));
+    }
 
     #[test]
     fn keeps_selectable_text_in_visual_order_and_utf8_spans() {

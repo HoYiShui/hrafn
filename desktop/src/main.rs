@@ -13,6 +13,10 @@ macro_rules! progress_replay {
 }
 
 macro_rules! window_replay_fixture {
+    (chart_probe, $item:item) => {
+        #[cfg(test)]
+        $item
+    };
     ($($unused:tt)*) => {};
 }
 

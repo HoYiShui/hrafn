@@ -523,43 +523,6 @@ fn destination(url: &str) -> Option<Destination<'_>> {
     (raw.len() == 36 && !event.is_nil()).then_some(Destination::Source(event))
 }
 
-#[cfg(test)]
-mod link_tests {
-    use super::{Destination, Document, destination, link_at};
-
-    #[test]
-    fn routes_only_exact_core_references_in_text_and_tables() {
-        let id = uuid::Uuid::new_v4();
-        let path = format!("/v1/personal/memory/source?event_ref={id}");
-        let doc = Document::parse(&format!(
-            "[文字]({path})\n\n|来源|\n|---|\n|[**反例**]({path})|"
-        ));
-        for label in ["文字", "反例"] {
-            let index = doc.text.find(label).unwrap();
-            assert_eq!(
-                link_at(&doc, index).and_then(destination),
-                Some(Destination::Source(id))
-            );
-            assert_eq!(link_at(&doc, index + label.len()), None);
-        }
-        for invalid in [
-            format!("https://example.com{path}"),
-            format!("{path}&event_ref={id}"),
-            format!("{path}#"),
-            format!("/{path}"),
-            path.replace('-', ""),
-            path.replace(&id.to_string(), &uuid::Uuid::nil().to_string()),
-            "javascript:alert(1)".into(),
-            "file:///tmp/source".into(),
-        ] {
-            assert_eq!(destination(&invalid), None);
-        }
-        for url in ["https://example.com/path?q=123", "http://localhost:8080/"] {
-            assert_eq!(destination(url), Some(Destination::Web(url)));
-        }
-    }
-}
-
 struct Lines<'a> {
     palette: &'static Palette,
     text: &'a str,
@@ -765,5 +728,42 @@ impl Lines<'_> {
             .top_0()
             .left_0(),
         )
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::{Destination, Document, destination, link_at};
+
+    #[test]
+    fn routes_only_exact_core_references_in_text_and_tables() {
+        let id = uuid::Uuid::new_v4();
+        let path = format!("/v1/personal/memory/source?event_ref={id}");
+        let doc = Document::parse(&format!(
+            "[文字]({path})\n\n|来源|\n|---|\n|[**反例**]({path})|"
+        ));
+        for label in ["文字", "反例"] {
+            let index = doc.text.find(label).unwrap();
+            assert_eq!(
+                link_at(&doc, index).and_then(destination),
+                Some(Destination::Source(id))
+            );
+            assert_eq!(link_at(&doc, index + label.len()), None);
+        }
+        for invalid in [
+            format!("https://example.com{path}"),
+            format!("{path}&event_ref={id}"),
+            format!("{path}#"),
+            format!("/{path}"),
+            path.replace('-', ""),
+            path.replace(&id.to_string(), &uuid::Uuid::nil().to_string()),
+            "javascript:alert(1)".into(),
+            "file:///tmp/source".into(),
+        ] {
+            assert_eq!(destination(&invalid), None);
+        }
+        for url in ["https://example.com/path?q=123", "http://localhost:8080/"] {
+            assert_eq!(destination(url), Some(Destination::Web(url)));
+        }
     }
 }

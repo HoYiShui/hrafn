@@ -11,12 +11,25 @@ import {createInterface} from 'node:readline';
 const output = await mkdtemp(resolve('target/indicator-metal-'));
 console.log(output);
 const session = randomUUID(), token = randomUUID();
-const end = Date.UTC(2025, 0, 1), hour = 3600000;
+const recorded = process.argv[2] ? JSON.parse(await (await import('node:fs/promises')).readFile(process.argv[2], 'utf8')) : null;
+const end = recorded ? recorded.BTC.at(-1).close_time_ms : Date.UTC(2025, 0, 1), hour = 3600000;
+if (recorded) {
+  for (const symbol of ['BTC','ETH']) {
+    const bars = recorded[symbol];
+    assert.equal(bars.length,400);
+    bars.forEach((b,i) => {
+      assert.equal(b.open_time_ms,end-(400-i)*hour);
+      assert.equal(b.close_time_ms,b.open_time_ms+hour);
+    });
+  }
+  console.log('Recorded market through',new Date(end).toISOString(),'with one injected ETH gap');
+}
 const samples = [];
 let writes = 0;
 function candle(symbol, time) {
   const k = (end-time)/hour;
   if (symbol === 'ETH' && k === 4) return null;
+  if (recorded) return recorded[symbol][399-k];
   const close = (symbol === 'BTC' ? 50000 : 2400) + Math.round(150*Math.sin(k/3)) + (k ? 0 : 900);
   return {open_time_ms:time-hour, close_time_ms:time, open:String(close-3), close:String(close),
     high:String(close+12+k%5), low:String(close-8), volume:String(k ? 10+k%7 : 10000)};
@@ -78,9 +91,11 @@ function verifyGap(c) {
   assert.equal(c.bars,399);
   assert.equal(c.indicators.rsi_period.custom,3);
   assert.equal(c.readings.ema,null);
-  // Only four closes after the gap. Two losses then one gain seed Wilder RSI(3).
+  // Only the four closes after the gap may seed Wilder RSI(3).
   const [a,b,d,e] = [3,2,1,0].map(k=>+candle('ETH',end-k*hour).close);
-  const expected = 100*(e-d)/(Math.abs(b-a)+Math.abs(d-b)+Math.abs(e-d));
+  const moves = [b-a,d-b,e-d];
+  const total = sum(moves.map(Math.abs));
+  const expected = total ? 100*sum(moves.map(x=>Math.max(0,x)))/total : 50;
   assert(Math.abs(c.readings.rsi-expected)<1e-10);
 }
 const edit = (i,v) => [`button,indicator-field-${i}`,'key,cmd-a',`commit,${v}`];
