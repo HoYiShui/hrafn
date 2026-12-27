@@ -276,24 +276,27 @@ impl WatchPanel {
         }
     }
 
-    #[cfg(feature = "progress-replay")]
-    pub(super) fn replay_today_source(&self) -> Option<serde_json::Value> {
-        let source = self.today_source.as_ref()?;
-        let snapshot = &self.last.as_ref()?.1;
-        let watch = snapshot
-            .watches
-            .iter()
-            .find(|watch| source.matches(watch))?;
-        Some(serde_json::json!({
-            "watch_ref": watch.watch_ref,
-            "revision": watch.revision,
-            "sample": source.sample,
-            "purpose": watch.purpose,
-            "condition": watch.condition,
-            "detail": watch.detail,
-            "checked_slot_ms": watch.checked_slot_ms,
-        }))
-    }
+    window_replay_fixture!(
+        inspect,
+        #[cfg(feature = "progress-replay")]
+        pub(super) fn replay_today_source(&self) -> Option<serde_json::Value> {
+            let source = self.today_source.as_ref()?;
+            let snapshot = &self.last.as_ref()?.1;
+            let watch = snapshot
+                .watches
+                .iter()
+                .find(|watch| source.matches(watch))?;
+            Some(serde_json::json!({
+                "watch_ref": watch.watch_ref,
+                "revision": watch.revision,
+                "sample": source.sample,
+                "purpose": watch.purpose,
+                "condition": watch.condition,
+                "detail": watch.detail,
+                "checked_slot_ms": watch.checked_slot_ms,
+            }))
+        }
+    );
 
     fn update_snapshot(&mut self, snapshot: WatchSnapshot, at: Timestamp) {
         self.today_source = self

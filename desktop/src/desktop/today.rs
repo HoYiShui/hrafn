@@ -18,19 +18,22 @@ pub(super) struct Today {
     editor: Option<Editor>,
 }
 
-#[cfg(feature = "progress-replay")]
 impl Today {
-    pub(super) fn replay_state(&self) -> serde_json::Value {
-        serde_json::json!({
-            "open": self.open,
-            "loading": self.pending.is_some(),
-            "message": self.message,
-            "notices": self.brief.as_ref().map(|brief| brief.notices.iter()
-                .map(|notice| (notice.id, &notice.feedback, &notice.source_indices))
-                .collect::<Vec<_>>()),
-            "controls": crate::window_replay::visible_controls("today-"),
-        })
-    }
+    window_replay_fixture!(
+        inspect,
+        #[cfg(feature = "progress-replay")]
+        pub(super) fn replay_state(&self) -> serde_json::Value {
+            serde_json::json!({
+                "open": self.open,
+                "loading": self.pending.is_some(),
+                "message": self.message,
+                "notices": self.brief.as_ref().map(|brief| brief.notices.iter()
+                    .map(|notice| (notice.id, &notice.feedback, &notice.source_indices))
+                    .collect::<Vec<_>>()),
+                "controls": crate::window_replay::visible_controls("today-"),
+            })
+        }
+    );
 }
 
 struct Editor {
