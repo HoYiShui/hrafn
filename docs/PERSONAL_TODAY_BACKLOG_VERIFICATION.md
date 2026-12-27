@@ -68,7 +68,9 @@ shasum -a 256 "$frames"/*/*.png
 | 01:15:04.080–01:15:24.920 | 静默结束后窗口只新增 ID 3，计数为 `1 / 1 / 0`。在窗口点「有用」及「全部标为已读」，实际 HTTP 返回 ID 3 的反馈为 `useful`，已读至 3。见 [释放帧](evidence/personal-today-live-metal/before-restart/released-catchup.png)。 |
 | 01:15:27.528–01:15:31.744 | Core 重启后的 HTTP 和重启后的窗口均读到原来的三条通知、两种反馈及已读状态。窗口显示 0 条未读。Core 正常退出，SQLite 中 Watch、订单尝试和非 HTTP Outbox 仍为 0。见 [重启帧](evidence/personal-today-live-metal/after-restart/feedback-and-read-restored.png)。 |
 
-第二轮原生复验已在 HTTP 读到唯一补报及 `1 / 1 / 0`，但窗口等待期间「刷新」控件离开可见状态，Metal 夹具按旧控件 ID 点击时退出。夹具改为在静默结束后从个人助手重开「今日」。保留 [第二轮原始失败 TAP](evidence/personal-today-live-metal-refresh-failure.tap)。
+第二轮原生复验已在 HTTP 读到唯一补报及 `1 / 1 / 0`，但窗口等待期间「刷新」控件离开可见状态，Metal 夹具按旧控件 ID 点击时退出。第三轮尝试重开面板时，闲置窗口仍停在「重试历史」状态，个人助手的「今日」入口不可用。夹具现在在三个阶段分别打开连接同一隔离 Core 的窗口，覆盖静默提醒、补报与反馈，以及 Core 重启后的读取。保留 [刷新失败 TAP](evidence/personal-today-live-metal-refresh-failure.tap)及 [重开失败 TAP](evidence/personal-today-live-metal-reopen-failure.tap)。
+
+最终复验通过。01:26:00 正常停机，错过 01:27 和 01:28 后在 01:28:02 重启。01:29:02 自然释放唯一补报，三类计数 `1 / 1 / 0`。01:29:07 从新窗口读到补报并提交反馈和已读，01:29:12 再次重启 Core 与窗口后读到原来的三张通知、两种反馈和已读至 3。三类 SQLite 计数仍为 0。见 [最终原生 TAP](evidence/personal-today-live-metal-fresh-window.tap)。
 
 此项验证分钟级自然停机、静默和重启。上文固定时钟的八日结果继续覆盖多日计数和跨周分支。自然连续多日、物理休眠及系统通知送达仍各需独立证据。
 

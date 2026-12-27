@@ -143,6 +143,7 @@ test("Core Today recovers two missed briefings on the natural clock", { skip, ti
   assert.equal(saved_release.backlog, undefined);
   assert.deepEqual(saved_release.deferred, []);
   if (native) {
+    await native.restart("after-release");
     const screen = await native.open_today();
     log("metal_released", screen.today);
     assert.deepEqual(screen.today.notices, [[3, null, []], [2, "irrelevant", [0]], [1, null, []]]);
