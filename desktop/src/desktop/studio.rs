@@ -4,6 +4,12 @@ use crate::annotation::{Direction, Instrument, Tool};
 mod chart_menus;
 use crate::api::Interval;
 
+impl Desktop {
+    pub(in crate::desktop) fn replay_indicators(chart: &Entity<Chart>, cx: &App) -> Popover {
+        chart_menus::indicators(chart, chart.read(cx), true, cx)
+    }
+}
+
 macro_rules! symbol {
     ($path:literal) => {
         concat!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.45"><path d=""#,$path,r#""/></svg>"#).as_bytes()
@@ -357,7 +363,7 @@ impl Desktop {
                         .rounded(px(5.))
                         .px(px(if compact { 4. } else { 7. }))
                         .child("EMA")
-                        .tooltip(Tooltip::text("指数移动平均线 · 9 / 26 / 52 / 104"))
+                        .tooltip(Tooltip::text("指数移动平均线 · 在指标中自定义四线周期"))
                         .on_click(move |_, _, cx| {
                             chart.update(cx, |c, cx| {
                                 c.show_ema = !c.show_ema;

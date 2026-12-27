@@ -76,6 +76,7 @@ macro_rules! window_replay_fixture {
                         "interval_ms": c.interval_ms,
                         "indicators": c.indicators,
                         "readings": c.indicator_series().last(),
+                        "ema_group": c.last_ema_group(),
                         "last_close": c.bars.last().map(|bar| c.instrument.format_price(bar.close)),
                         "annotations": c.drawings.marks,
                         "history_original": c.history_original,

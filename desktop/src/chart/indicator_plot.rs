@@ -5,6 +5,7 @@ use crate::chart::indicators::Readings;
 struct Sample {
     x: f32,
     volume: f64,
+    gap: bool,
     restart_vwap: bool,
     values: Readings,
 }
@@ -34,12 +35,12 @@ impl IndicatorPlot {
             for i in start..end {
                 samples.push(Sample {
                     x: a.time.at(c.bars[i].time.as_millisecond() as f64),
+                    gap: i > 0
+                        && c.bars[i].time.as_millisecond() - c.bars[i - 1].time.as_millisecond()
+                            != c.interval_ms,
                     restart_vwap: c.indicators.vwap
                         && i > 0
-                        && (c.bars[i].time.as_millisecond() - c.bars[i - 1].time.as_millisecond()
-                            != c.interval_ms
-                            || c.indicators.anchor(&c.bars[i - 1])
-                                != c.indicators.anchor(&c.bars[i])),
+                        && c.indicators.anchor(&c.bars[i - 1]) != c.indicators.anchor(&c.bars[i]),
                     volume: c.bars[i].volume,
                     values: values[i],
                 });
@@ -148,7 +149,7 @@ impl IndicatorPlot {
             }
             if i.vwap {
                 line = line.child(div().text_color(rgb(p.positive)).child(format!(
-                    "VWAP · {} UTC  {}",
+                    "VWAP · {}  {}",
                     i.anchor_label(),
                     quote(self.current.vwap)
                 )));
@@ -387,12 +388,21 @@ fn plot_series(
                 let mut open = false;
                 let mut segments = false;
                 for (i, sample) in samples.iter().enumerate() {
+                    if sample.gap {
+                        open = false;
+                    }
                     let Some(value) = get(sample.values) else {
                         open = false;
                         continue;
                     };
                     // A daily VWAP on daily bars has just one sample per session.
-                    if !open && samples.get(i + 1).and_then(|s| get(s.values)).is_none() {
+                    if !open
+                        && samples
+                            .get(i + 1)
+                            .filter(|s| !s.gap)
+                            .and_then(|s| get(s.values))
+                            .is_none()
+                    {
                         let marker = Rect {
                             x: sample.x - 1.5,
                             y: axis.at(value) - 1.5,

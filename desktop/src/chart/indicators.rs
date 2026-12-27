@@ -1,9 +1,10 @@
 use super::{Candle, Chart};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct IndicatorSettings {
+    pub ema_group: Option<[usize; 4]>,
     pub ema: bool,
     pub ema_period: Preset,
     pub atr: bool,
@@ -16,39 +17,137 @@ pub(crate) struct IndicatorSettings {
     pub rsi: bool,
     pub macd: bool,
     pub average_period: Preset,
-    pub band_width: Preset,
+    pub band_width: Preset<f64>,
     pub rsi_period: Preset,
-    pub macd_periods: Preset,
+    pub macd_periods: Preset<[usize; 3]>,
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Preset {
+pub(crate) enum Preset<T = usize> {
     #[default]
     Standard,
     Short,
     Long,
+    Custom(T),
 }
 
-impl Preset {
+impl<T: Copy> Preset<T> {
     pub fn next(&mut self) {
         *self = match *self {
             Self::Standard => Self::Short,
             Self::Short => Self::Long,
-            Self::Long => Self::Standard,
+            Self::Long | Self::Custom(_) => Self::Standard,
         };
     }
 
-    fn pick<T>(self, standard: T, short: T, long: T) -> T {
+    fn pick(self, standard: T, short: T, long: T) -> T {
         match self {
             Self::Standard => standard,
             Self::Short => short,
             Self::Long => long,
+            Self::Custom(value) => value,
         }
     }
 }
 
 impl IndicatorSettings {
+    pub fn group(self) -> [usize; 4] {
+        self.ema_group.unwrap_or([9, 26, 52, 104])
+    }
+
+    pub fn fields(self) -> [String; 9] {
+        [
+            self.group().map(|n| n.to_string()).join(" / "),
+            self.ema_length().to_string(),
+            match self.vwap_anchor {
+                Preset::Custom(n) => n.to_string(),
+                _ => self.anchor_label(),
+            },
+            self.length().to_string(),
+            self.deviations().to_string(),
+            self.volume_length().to_string(),
+            self.rsi_length().to_string(),
+            self.macd_lengths().map(|n| n.to_string()).join(" / "),
+            self.atr_length().to_string(),
+        ]
+    }
+
+    pub fn validate(self) -> Result<Self, &'static str> {
+        let [fast, slow, signal] = self.macd_lengths();
+        if self.group().contains(&0)
+            || [
+                self.ema_length(),
+                self.atr_length(),
+                self.volume_length(),
+                self.length(),
+                self.rsi_length(),
+                fast,
+                slow,
+                signal,
+            ]
+            .contains(&0)
+            || matches!(self.vwap_anchor, Preset::Custom(0))
+        {
+            return Err("周期须为正整数");
+        }
+        if fast >= slow {
+            return Err("MACD 快线周期须小于慢线周期");
+        }
+        if !self.deviations().is_finite() || self.deviations() <= 0. {
+            return Err("标准差倍数须为正数");
+        }
+        Ok(self)
+    }
+
+    pub fn edited(mut self, fields: [String; 9]) -> Result<Self, &'static str> {
+        fn periods<const N: usize>(text: &str) -> Result<[usize; N], &'static str> {
+            let mut parts = text.split('/');
+            let mut result = [0; N];
+            for n in &mut result {
+                *n = parts
+                    .next()
+                    .and_then(|s| s.trim().parse().ok())
+                    .ok_or("周期须为正整数，多个周期用 / 分隔")?;
+            }
+            if parts.next().is_some() {
+                return Err("请检查周期数量");
+            }
+            Ok(result)
+        }
+        for (index, (input, old)) in fields.iter().zip(self.fields()).enumerate() {
+            let text = input.trim();
+            if text == old {
+                continue;
+            }
+            match index {
+                0 => self.ema_group = Some(periods(text)?),
+                1 => self.ema_period = Preset::Custom(periods::<1>(text)?[0]),
+                2 => {
+                    self.vwap_anchor = match text {
+                        "日" | "日 UTC" => Preset::Standard,
+                        "周" | "周 UTC" => Preset::Short,
+                        "月" | "月 UTC" => Preset::Long,
+                        _ => Preset::Custom(
+                            text.parse().map_err(|_| "VWAP 请填日、周、月或滚动根数")?,
+                        ),
+                    }
+                }
+                3 => self.average_period = Preset::Custom(periods::<1>(text)?[0]),
+                4 => {
+                    self.band_width =
+                        Preset::Custom(text.parse().map_err(|_| "标准差倍数须为正数")?)
+                }
+                5 => self.volume_period = Preset::Custom(periods::<1>(text)?[0]),
+                6 => self.rsi_period = Preset::Custom(periods::<1>(text)?[0]),
+                7 => self.macd_periods = Preset::Custom(periods(text)?),
+                8 => self.atr_period = Preset::Custom(periods::<1>(text)?[0]),
+                _ => unreachable!(),
+            }
+        }
+        self.validate()
+    }
+
     pub fn ema_length(self) -> usize {
         self.ema_period.pick(20, 9, 50)
     }
@@ -58,12 +157,18 @@ impl IndicatorSettings {
     pub fn volume_length(self) -> usize {
         self.volume_period.pick(20, 5, 10)
     }
-    pub fn anchor_label(self) -> &'static str {
-        self.vwap_anchor.pick("日", "周", "月")
+    pub fn anchor_label(self) -> String {
+        match self.vwap_anchor {
+            Preset::Standard => "日 UTC".into(),
+            Preset::Short => "周 UTC".into(),
+            Preset::Long => "月 UTC".into(),
+            Preset::Custom(n) => format!("滚动 {n} 根"),
+        }
     }
     pub(super) fn anchor(self, bar: &Candle) -> i64 {
         let day = bar.time.as_millisecond().div_euclid(86_400_000);
         match self.vwap_anchor {
+            Preset::Custom(_) => 0,
             Preset::Standard => day,
             // The Unix epoch was a Thursday. UTC weeks start on Monday.
             Preset::Short => (day + 3).div_euclid(7),
@@ -132,7 +237,7 @@ impl Average {
     }
 
     fn ema(&mut self, sample: f64, period: usize) -> Option<f64> {
-        self.push(sample, period, 2. / (period + 1) as f64)
+        self.push(sample, period, 2. / (period as f64 + 1.))
     }
 }
 
@@ -162,7 +267,7 @@ impl Segment {
             self.ema = if n == 1 {
                 close
             } else {
-                self.ema + 2. * (close - self.ema) / (period + 1) as f64
+                self.ema + 2. * (close - self.ema) / (period as f64 + 1.)
             };
             value.ema = (n >= period).then_some(self.ema);
         }
@@ -172,7 +277,22 @@ impl Segment {
             let period = enabled.atr_length();
             value.atr = self.atr.push(tr, period, 1. / period as f64);
         }
-        if enabled.vwap {
+        if enabled.vwap
+            && let Preset::Custom(period) = enabled.vwap_anchor
+        {
+            // Sum only this window so a zero-volume window cannot inherit rounding residue.
+            if n >= period {
+                let window = &bars[n - period..];
+                let volume = window.iter().map(|b| b.volume).sum::<f64>();
+                if volume > 0. {
+                    let turnover = window
+                        .iter()
+                        .map(|b| (b.high + b.low + b.close) * b.volume / 3.)
+                        .sum::<f64>();
+                    value.vwap = Some(turnover / volume);
+                }
+            }
+        } else if enabled.vwap {
             let anchor = enabled.anchor(bar);
             if self.anchor != Some(anchor) {
                 self.anchor = Some(anchor);
@@ -232,6 +352,10 @@ impl Segment {
 }
 
 impl Chart {
+    pub(super) fn is_closed(&self, bar: &Candle) -> bool {
+        bar.time.as_millisecond() + self.interval_ms <= self.as_of_ms
+    }
+
     pub(super) fn time_axis_y(&self) -> f32 {
         (f32::from(self.bounds.size.height) - 32.).max(0.)
     }
@@ -272,6 +396,10 @@ impl Chart {
         let mut start = 0;
         let mut values = Vec::with_capacity(self.bars.len());
         for (i, bar) in self.bars.iter().enumerate() {
+            if !self.is_closed(bar) {
+                values.resize(self.bars.len(), Readings::default());
+                break;
+            }
             if i > 0
                 && bar.time.as_millisecond() - self.bars[i - 1].time.as_millisecond()
                     != self.interval_ms
@@ -302,6 +430,90 @@ mod tests {
             b.close = (i + 1) as f64;
         }
         c
+    }
+
+    #[test]
+    fn custom_periods_are_atomic_and_old_presets_round_trip() {
+        let old: IndicatorSettings =
+            serde_json::from_str(r#"{"rsi":true,"rsi_period":"short"}"#).unwrap();
+        assert_eq!(old.rsi_length(), 7);
+        assert_eq!(old.edited(old.fields()).unwrap(), old);
+        for (index, invalid) in [
+            (0, "1/2/3"),
+            (1, "0"),
+            (2, "0"),
+            (3, "-2"),
+            (4, "NaN"),
+            (4, "inf"),
+            (5, "1.2"),
+            (6, ""),
+            (7, "9/9/1"),
+            (7, "2/3/0"),
+            (8, "0"),
+        ] {
+            let mut fields = old.fields();
+            fields[index] = invalid.into();
+            assert!(old.edited(fields).is_err(), "{index}: {invalid}");
+        }
+        let mut c = ramp_for_tests();
+        let mut saved = serde_json::to_value(c.preferences()).unwrap();
+        saved["indicators"]["macd_periods"] = serde_json::json!({"custom":[1,2,0]});
+        c.restore_preferences(serde_json::from_value(saved).unwrap());
+        assert_eq!(c.indicators.macd_lengths(), [12, 26, 9]);
+    }
+
+    #[test]
+    fn changing_parameters_respects_cutoffs_even_with_future_bars_in_memory() {
+        let mut c = ramp_for_tests();
+        c.show_volume = true;
+        c.indicators.ema = true;
+        c.indicators.vwap = true;
+        c.indicators.atr = true;
+        c.bars.remove(22);
+        for (n, period) in [(41, "3"), (22, "5"), (23, "1"), (31, "17")] {
+            c.as_of_ms = c.bars[n].time.as_millisecond();
+            c.indicators = c
+                .indicators
+                .edited(
+                    [
+                        "1/2/3/4", period, period, period, "1.75", period, period, "3/7/2", period,
+                    ]
+                    .map(String::from),
+                )
+                .unwrap();
+            let values = c.indicator_series();
+            assert!(values[n..].iter().all(|r| *r == Readings::default()));
+            assert_eq!(c.last_ema_group(), Some([None; 4]));
+            let mut prefix = Chart::new(c.bars[..n].to_vec(), c.as_of_ms);
+            prefix.restore_preferences(
+                serde_json::from_value(serde_json::to_value(c.preferences()).unwrap()).unwrap(),
+            );
+            assert_eq!(prefix.indicators, c.indicators);
+            assert_eq!(prefix.indicator_series(), values[..n]);
+            if n == 23 {
+                assert_eq!(prefix.last_ema_group(), Some([Some(24.), None, None, None]));
+            }
+            if n == 31 {
+                assert_eq!(values[n - 1].vwap, None);
+            }
+        }
+    }
+
+    #[test]
+    fn rolling_vwap_requires_a_full_window_and_positive_volume() {
+        let mut c = Chart::example();
+        c.indicators.vwap = true;
+        c.indicators.vwap_anchor = Preset::Custom(2);
+        c.bars.truncate(5);
+        for (b, v) in c.bars.iter_mut().zip([0.1, 0.2, 0., 0., 1.]) {
+            b.volume = v;
+        }
+        let values = c.indicator_series();
+        assert_eq!(values[0].vwap, None);
+        assert!(values[1].vwap.is_some());
+        assert_eq!(values[3].vwap, None);
+        c.bars.remove(3);
+        assert_eq!(c.indicator_series()[3].vwap, None);
     }
 
     #[test]

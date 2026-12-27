@@ -251,6 +251,7 @@ impl Desktop {
                                         .child(self.sessions[self.current].name.clone()),
                                 )
                                 .child(div().flex_1())
+                                .child(Self::replay_indicators(&replay.chart, cx))
                                 .child(button(p, "replay-exit", false).child("退出回放").on_click(
                                     cx.listener(|app, _, window, cx| {
                                         app.exit_trade_replay(window, cx)

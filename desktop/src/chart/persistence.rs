@@ -54,7 +54,7 @@ impl Chart {
         self.settings.auto_scale = self.view.price.is_none();
         self.show_ema = saved.show_ema;
         self.show_volume = saved.show_volume;
-        self.indicators = saved.indicators;
+        self.indicators = saved.indicators.validate().unwrap_or_default();
     }
 }
 

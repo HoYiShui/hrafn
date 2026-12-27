@@ -1,5 +1,98 @@
 use super::*;
 
+struct ParameterEditor {
+    fields: [Entity<TextInput>; 9],
+    error: &'static str,
+}
+
+impl ParameterEditor {
+    fn render(
+        &self,
+        editor: Entity<Option<Self>>,
+        chart: Entity<Chart>,
+        p: &'static Palette,
+    ) -> Div {
+        let mut form = div()
+            .w(px(320.))
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .child(heading(p, "自定义指标 · 多个周期用 / 分隔"));
+        for (index, label) in [
+            "EMA 四线",
+            "EMA 单线",
+            "VWAP 日/周/月或根数",
+            "SMA / BOLL 周期",
+            "BOLL 标准差倍数",
+            "VOL 均量周期",
+            "RSI 周期",
+            "MACD 快/慢/信号",
+            "ATR 周期",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            form = form.child(
+                row()
+                    .child(div().w(px(148.)).text_size(px(12.)).child(label))
+                    .child(
+                        window_button_probe!(div(), format!("indicator-field-{index}"))
+                            .flex_1()
+                            .min_w_0()
+                            .bg(rgb(p.subtle))
+                            .rounded(px(4.))
+                            .px(px(6.))
+                            .py(px(4.))
+                            .child(self.fields[index].clone()),
+                    ),
+            );
+        }
+        let cancel = editor.clone();
+        form.child(heading(
+            p,
+            if self.error.is_empty() {
+                "连续数据不足时显示 —"
+            } else {
+                self.error
+            },
+        ))
+        .child(
+            row()
+                .gap(px(8.))
+                .child(button(p, "indicator-cancel", false).child("取消").on_click(
+                    move |_, _, cx| {
+                        cancel.update(cx, |state, cx| {
+                            *state = None;
+                            cx.notify();
+                        });
+                    },
+                ))
+                .child(button(p, "indicator-apply", true).child("应用").on_click(
+                    move |_, _, cx| {
+                        editor.update(cx, |state, cx| {
+                            let Some(draft) = state else { return };
+                            let fields = draft
+                                .fields
+                                .each_ref()
+                                .map(|f| f.read(cx).committed().to_string());
+                            match chart.read(cx).indicators.edited(fields) {
+                                Ok(settings) => {
+                                    chart.update(cx, |c, cx| {
+                                        c.indicators = settings;
+                                        cx.notify();
+                                    });
+                                    *state = None;
+                                }
+                                Err(error) => draft.error = error,
+                            }
+                            cx.notify();
+                        });
+                    },
+                )),
+        )
+    }
+}
+
 fn heading(p: &'static Palette, text: &'static str) -> Div {
     div()
         .h(px(22.))
@@ -100,8 +193,15 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
                 toggle(window, cx);
             })
         },
-        move |_, _, cx| {
+        move |_, window, cx| {
             let p = Palette::get(cx);
+            let editor =
+                window.use_keyed_state(("indicator-editor", chart.entity_id()), cx, |_, _| {
+                    None::<ParameterEditor>
+                });
+            if let Some(draft) = editor.read(cx) {
+                return draft.render(editor.clone(), chart, p);
+            }
             let option = |id: &'static str, title: &'static str, on, set: fn(&mut Chart, bool)| {
                 let target = chart.clone();
                 button(p, id, on)
@@ -157,7 +257,11 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
                         c.show_ema = v
                     })
                     .child(div().flex_1())
-                    .child(div().text_size(px(11.)).child("9 / 26 / 52 / 104")),
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .child(i.group().map(|n| n.to_string()).join(" / ")),
+                    ),
                 )
                 .child(
                     row()
@@ -183,7 +287,7 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
                         ))
                         .child(preset(
                             "vwap-anchor",
-                            format!("{} UTC", i.anchor_label()),
+                            i.anchor_label(),
                             "按 UTC 日 / 周一 / 月初重算 · 缺口后重新累计",
                             |c| c.indicators.vwap_anchor.next(),
                         )),
@@ -270,7 +374,23 @@ pub(super) fn indicators(entity: &Entity<Chart>, c: &Chart, compact: bool, cx: &
                             |c| c.indicators.atr_period.next(),
                         )),
                 )
-                .child(heading(p, "点击参数切换预设，SMA 和布林带共用周期"))
+                .child(
+                    button(p, "indicator-edit", false)
+                        .child("自定义参数…")
+                        .on_click(move |_, window, cx| {
+                            let fields = i.fields().map(|text| {
+                                cx.new(|cx| {
+                                    let mut input = TextInput::new(window, cx);
+                                    input.set_text(&text, cx);
+                                    input
+                                })
+                            });
+                            editor.update(cx, |state, cx| {
+                                *state = Some(ParameterEditor { fields, error: "" });
+                                cx.notify();
+                            });
+                        }),
+                )
         },
     )
 }

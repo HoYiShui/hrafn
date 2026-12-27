@@ -1,19 +1,29 @@
 use super::*;
 
-const LENGTHS: [usize; 4] = [9, 26, 52, 104];
-
 pub(super) struct Studies {
+    lengths: [usize; 4],
     values: Vec<[Option<f64>; 4]>,
+}
+
+impl Chart {
+    pub(crate) fn last_ema_group(&self) -> Option<[Option<f64>; 4]> {
+        Studies::new(self).values.last().copied()
+    }
 }
 
 impl Studies {
     pub(super) fn new(c: &Chart) -> Self {
+        let lengths = c.indicators.group();
         let mut values = Vec::new();
         if c.show_ema {
             let mut avg = [0.; 4];
             let mut n = 0;
             let mut previous = None;
             for b in &c.bars {
+                if !c.is_closed(b) {
+                    values.resize(c.bars.len(), [None; 4]);
+                    break;
+                }
                 let t = b.time.as_millisecond();
                 if previous != Some(t) {
                     n = 0;
@@ -21,17 +31,17 @@ impl Studies {
                 previous = Some(t + c.interval_ms);
                 n += 1;
                 values.push(std::array::from_fn(|k| {
-                    let period = LENGTHS[k];
+                    let period = lengths[k];
                     avg[k] = if n == 1 {
                         b.close
                     } else {
-                        avg[k] + 2. * (b.close - avg[k]) / (period + 1) as f64
+                        avg[k] + 2. * (b.close - avg[k]) / (period as f64 + 1.)
                     };
                     (n >= period).then_some(avg[k])
                 }));
             }
         }
-        Self { values }
+        Self { lengths, values }
     }
 
     pub(super) fn legend(
@@ -55,14 +65,14 @@ impl Studies {
             .whitespace_nowrap()
             .text_color(rgb(p.muted))
             .child(if width < 385. {
-                "EMA"
+                "EMA".to_string()
             } else {
-                "EMA  9  26  52  104"
+                format!("EMA  {}", self.lengths.map(|v| v.to_string()).join("  "))
             });
         for (k, v) in self.values[index].iter().enumerate() {
             let number = v.map_or_else(|| "—".into(), |n| instrument.format_price(n));
             let value = if width < 385. {
-                format!("{}·{number}", LENGTHS[k])
+                format!("{}·{number}", self.lengths[k])
             } else {
                 number
             };
@@ -91,6 +101,9 @@ impl Studies {
                 (
                     a.time.at(c.bars[i].time.as_millisecond() as f64),
                     self.values[i],
+                    i > 0
+                        && c.bars[i].time.as_millisecond() - c.bars[i - 1].time.as_millisecond()
+                            != c.interval_ms,
                 )
             })
             .collect();
@@ -101,7 +114,10 @@ impl Studies {
                     let mut path = PathBuilder::stroke(px(if k == 3 { 1.45 } else { 0.9 }));
                     let mut open = false;
                     let mut segments = false;
-                    for (x, readings) in &samples {
+                    for (x, readings, gap) in &samples {
+                        if *gap {
+                            open = false;
+                        }
                         let Some(value) = readings[k] else {
                             open = false;
                             continue;
@@ -198,6 +214,7 @@ mod tests {
         chart.bounds = Bounds::new(point(px(0.), px(0.)), size(px(480.), px(560.)));
         let a = chart.axes();
         let s = Studies {
+            lengths: chart.indicators.group(),
             values: vec![[Some(a.price.value(240.)); 4]],
         };
         let tags = s.price_tags(a, vec![239., 259.]);
