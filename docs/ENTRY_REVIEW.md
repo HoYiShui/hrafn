@@ -86,3 +86,22 @@ mise exec -- node --import tsx --test \
 ```
 
 本次回放的提案 `a5fdfb3c-e11c-4537-8659-372271fa7383` 使用展示 `ac6e10ad-e7ca-4eec-88f9-5e1ee01afd7d`。待发送、撤回和部分成交截面为 `1798389593107`、`1798389595164` 和 `1798389598063`。BTC 提交 `2bf3db26-598c-4afa-8779-87276eae7113` 对应成交 `cc5b8da4-0bf5-41c6-8595-f01ab7f9f75b` 和撤单观测 `16a1f73a-bf11-49b7-beba-ab01ec6ba253`。重跑会生成新的引用，逐项决定引用可从测试输出核对。[独立回报测试](../tests/scenarios/execution-events.test.ts)另查迟到成交入库前后的最终数量，以及只有可信零成交撤单回报才确认零。
+
+### Desktop 三币逐项复盘
+
+在原交易会话进入「决策复盘 → 订单对照」。按提案及展示归组，每项同时列出决定、提交状态、计划量、实际提交量、可见成交与差额、最终成交与差额。数量以标的为单位，差额为相应成交量减计划量。— 表示缺少可核对的值，`0` 表示 Core 已核对的零。轮次内带出的同组项在详情里仍保留各自的轮次归属。
+
+「查看详情」可看逐项选择及可知时间、计划与持仓依据、提交回执、逐笔成交和终态观测。「返回订单对照」回到该组。带来源消息引用的计划可从详情回查原消息。批准记录按展示、提案项和批准决定精确补充旧有价格比较与批准依据。旧 Core 缺少 `order_item_reviews` 时沿用原订单对照。
+
+从工作树根目录运行以下命令。每次使用新的帧目录，Rust 依赖已在本机缓存时可离线构建。
+
+```sh
+(cd desktop && cargo build --locked --offline --features replay-gpu,progress-replay --example window)
+HRAFN_ITEM_REVIEW_FRAMES="$PWD/../night19-item-view-evidence/replay-$(date +%s)" \
+  mise exec -- node --import tsx --test \
+  --test-name-pattern='three-market decision review' tests/scenarios/episodes.test.ts
+```
+
+回放只转发测试会话的读取。它使用临时 Core、独立 reconciler 和本地模拟器。`01-original/04-narrow-three-markets.png` 对应 650 × 690 点的三币同屏，`01-original/06-btc-evidence.png` 保留逐笔与终态，`02-restarted/02-before-terminal.png` 显示同一笔可见成交在终态回报前的截面，`02-restarted/04-legacy-core.png` 保存旧端对照。`review-evidence.json` 记录每个请求的范围、截面、逐项证据和桌面写入计数。本次三币组仅产生一笔模拟提交和一笔模拟成交，桌面写入请求与非 HTTP 出站消息均为零。
+
+锁屏时回放以原生控件坐标投递 GPUI 事件，用 Metal 保存客户区画面。系统窗口截图和 Computer Use 点击未验，Alma 长消息的详情展开与返回也未验。

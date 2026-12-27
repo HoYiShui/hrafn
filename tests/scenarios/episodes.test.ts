@@ -10,6 +10,7 @@ import { order_publication } from "../../src/contracts/order-proposals.js";
 import { session_facts } from "../../src/contracts/facts.js";
 import { history_fill } from "../../src/contracts/session-history.js";
 import { create_core_fixture_for_tests, replay_order_review_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { replay_order_item_review_for_tests } from "./order-item-review-desktop.js";
 import { create_simulator_for_tests } from "./simulator/fixture.js";
 import { create_telegram_fixture_for_tests, telegram_message_for_tests, topic_id } from "./telegram-fixture.js";
 import { record_topic_intent_for_tests } from "./telegram-intent-fixture.js";
@@ -456,7 +457,9 @@ test("decision-aware review links a natural-language multi-market reduction to e
   await replay_order_review_for_tests("multicoin", f.app, f.session_ref);
 });
 
-test("three-market decision review preserves independent choices, unknown and partial execution across Core restarts", { timeout: 60_000 }, async t => {
+test("three-market decision review preserves independent choices, unknown and partial execution across Core restarts", {
+  timeout: process.env.HRAFN_ITEM_REVIEW_FRAMES ? 150_000 : 60_000,
+}, async t => {
   const f = await create_market_session_for_tests(t);
   const [btc, eth, sol] = ["BTC", "ETH", "SOL"] as const;
   const opened = [[btc, "0.01446", "0.015"], [eth, "0.9379", "0.94"], [sol, "43.02", "43.1"]] as const;
@@ -595,7 +598,14 @@ test("three-market decision review preserves independent choices, unknown and pa
   assert.partialDeepStrictEqual(terminal, { status: "cancelled", reported_filled_base_quantity: "0.003", fills_match_report: true,
     refs: { record_ref: cancelled_order.get(btc_attempt.id)?.last_observation_id, attempt_ref: btc_attempt.id } });
   assert.equal(latest.order_reviews[0]?.cancellation?.cancelled_base_quantity, "0.004");
-  await restart(core);
+  const evidence = process.env.HRAFN_ITEM_REVIEW_FRAMES;
+  if (evidence) {
+    await replay_order_item_review_for_tests(f.app, evidence, f.session_ref, episode_ref, pub.proposal_ref, async () => {
+      await restart(core);
+    });
+  } else {
+    await restart(core);
+  }
   assert.deepEqual(await review(queued_cutoff), queued);
   assert.deepEqual(await review(withdrew_cutoff), withdrew);
   assert.deepEqual(await review(partial_cutoff, episode_ref), partial_page);
