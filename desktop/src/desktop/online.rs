@@ -388,6 +388,7 @@ impl Desktop {
                             app.load_history(app.current, None, cx);
                         }
                         app.check_memory_source(window, cx);
+                        app.poll_recall_source(window, cx);
                         app.poll_watch(cx);
                         for index in 0..app.sessions.len() {
                             if !app.is_navigation_revoked(index) {

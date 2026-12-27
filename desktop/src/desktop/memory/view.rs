@@ -1,4 +1,5 @@
 use super::*;
+use gpui::prelude::FluentBuilder;
 
 fn label(kind: Kind) -> &'static str {
     match kind {
@@ -18,6 +19,29 @@ fn memory_input(field: &Entity<TextInput>, cx: &App) -> Div {
         .px(px(7.))
         .py(px(4.))
         .child(field.clone())
+}
+
+fn memory_matches(matches: &[Match], p: &Palette) -> Div {
+    let mut marks = row().flex_wrap().gap(px(4.));
+    for reason in matches {
+        let (label, color) = match reason {
+            Match::Literal => ("字面命中", p.accent),
+            Match::Semantic => ("语义命中", p.accent),
+            Match::Source => ("来源命中", p.muted),
+            Match::Counterexample => ("反例命中", p.warning),
+        };
+        marks = marks.child(
+            div()
+                .px(px(5.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(rgb(color))
+                .text_size(px(11.))
+                .text_color(rgb(color))
+                .child(label),
+        );
+    }
+    marks
 }
 
 impl Desktop {
@@ -76,7 +100,14 @@ impl Desktop {
                     .text_size(px(12.))
                     .child(format!("{role} · {scope} · {origin} · {time}{partial}")),
             )
-            .child(record.text.clone())
+            .when(!record.matches.is_empty(), |d| {
+                d.child(memory_matches(&record.matches, p))
+            })
+            .child(
+                div()
+                    .when(role != "完整原话", |d| d.line_clamp(2))
+                    .child(record.text.clone()),
+            )
     }
 
     fn memory_editor(&self, d: &Draft, cx: &Context<Self>) -> Div {
@@ -132,7 +163,15 @@ impl Desktop {
         if m.writing {
             return body.p(px(10.)).child("正在保存记忆…");
         }
-        if m.draft.is_none() {
+        if m.source.is_some() {
+            header = header.child(self.memory_control(
+                "memory-source-back",
+                "‹ 返回搜索结果",
+                false,
+                Action::BackFromSource,
+                cx,
+            ));
+        } else if m.draft.is_none() {
             header = header
                 .child(self.memory_control(
                     "memory-list",
@@ -173,6 +212,20 @@ impl Desktop {
         if let Some(msg) = m.notice {
             body = body.child(div().text_color(rgb(p.accent)).child(msg));
         }
+        if let Some(source) = &m.source {
+            return body.child(if let Some(original) = &source.original {
+                div()
+                    .id("memory-source-text")
+                    .max_h(px(310.))
+                    .overflow_y_scroll()
+                    .rounded(px(6.))
+                    .bg(rgb(p.surface))
+                    .p(px(8.))
+                    .child(self.memory_record(original, "完整原话", cx))
+            } else {
+                div().id("memory-source-loading").child("正在核对原话…")
+            });
+        }
         if let Some(d) = &m.draft {
             body = body.child(self.memory_editor(d, cx));
         }
@@ -183,6 +236,19 @@ impl Desktop {
                 body
             };
         };
+        if !m.query.is_empty() {
+            let retrieval = match page.retrieval {
+                Some(Retrieval::LiteralAndSentenceEmbedding) => "字面与语义检索",
+                Some(Retrieval::Literal) => "字面检索 · 语义服务暂不可用",
+                None => "旧版 Core · 记忆搜索",
+            };
+            body = body.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(p.muted))
+                    .child(retrieval),
+            );
+        }
         let mut list = div()
             .id(if m.records {
                 "memory-hits"
@@ -197,11 +263,16 @@ impl Desktop {
             }
             for record in &page.records {
                 let id = record.event_ref;
-                let mut actions = row().gap(px(4.)).child(
-                    div()
-                        .text_color(rgb(p.muted))
-                        .child(format!("{:.6}", id.to_string())),
-                );
+                let mut actions = row().flex_wrap().gap(px(4.));
+                if record.has_source_link(page.retrieval) {
+                    actions = actions.child(self.memory_control(
+                        format!("memory-source-{id}"),
+                        "打开完整原话",
+                        false,
+                        Action::OpenSource(id),
+                        cx,
+                    ));
+                }
                 for (counter, text) in [(false, "引用来源"), (true, "作为反例")] {
                     let selected = m.draft.as_ref().is_some_and(|d| {
                         if counter {
@@ -278,11 +349,26 @@ impl Desktop {
                     .rounded(px(6.))
                     .p(px(8.))
                     .child(bar)
+                    .when(!item.matches.is_empty(), |d| {
+                        d.child(memory_matches(&item.matches, p))
+                    })
                     .child(item.text.clone());
-                for (role, items) in [("来源", &item.sources), ("反例", &item.counterexamples)]
-                {
+                for (counter, role, items) in [
+                    (false, "来源", &item.sources),
+                    (true, "反例", &item.counterexamples),
+                ] {
                     for record in items {
+                        let event = record.event_ref;
                         card = card.child(self.memory_record(record, role, cx));
+                        if record.has_source_link(page.retrieval) {
+                            card = card.child(self.memory_control(
+                                format!("memory-source-{id}-{counter}-{event}"),
+                                "打开完整原话",
+                                false,
+                                Action::OpenSource(event),
+                                cx,
+                            ));
+                        }
                     }
                 }
                 list = list.child(card);

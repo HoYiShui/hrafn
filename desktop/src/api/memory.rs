@@ -2,6 +2,25 @@ use super::*;
 use serde::Serialize;
 
 const PATH: &str = "/v1/personal/memory";
+const RECALL_PATH: &str = "/v1/personal/recall";
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[cfg_attr(feature = "progress-replay", derive(Serialize))]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Retrieval {
+    Literal,
+    LiteralAndSentenceEmbedding,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[cfg_attr(feature = "progress-replay", derive(Serialize))]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Match {
+    Literal,
+    Semantic,
+    Source,
+    Counterexample,
+}
 
 #[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -26,6 +45,19 @@ pub(crate) struct Record {
     pub text: String,
     pub received_at_ms: i64,
     pub partial: bool,
+    source_path: Option<String>,
+    #[serde(default)]
+    pub matches: Vec<Match>,
+}
+
+impl Record {
+    pub(crate) fn has_source_link(&self, retrieval: Option<Retrieval>) -> bool {
+        !self.event_ref.is_nil()
+            && match &self.source_path {
+                Some(path) => *path == source_path(self.event_ref),
+                None => retrieval.is_none(),
+            }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -36,11 +68,14 @@ pub(crate) struct Memory {
     pub text: String,
     pub sources: Vec<Record>,
     pub counterexamples: Vec<Record>,
+    #[serde(default)]
+    pub matches: Vec<Match>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct Page {
     schema_version: u32,
+    pub retrieval: Option<Retrieval>,
     pub memories: Vec<Memory>,
     pub records: Vec<Record>,
     pub more: bool,
@@ -96,12 +131,16 @@ fn read_memory<T: DeserializeOwned>(response: Response<ureq::Body>) -> Result<T,
     }
 }
 
+fn source_path(event: Uuid) -> String {
+    format!("{PATH}/source?event_ref={event}")
+}
+
 impl Client {
     pub(crate) fn memory_source(&self, event: Uuid) -> Option<Record> {
         if !self.personal || event.is_nil() {
             return None;
         }
-        let response = self.get(&format!("{PATH}/source?event_ref={event}")).ok()?;
+        let response = self.get(&source_path(event)).ok()?;
         let source: Record = read_memory(response).ok()?;
         (source.event_ref == event
             && !source.partial
@@ -112,20 +151,35 @@ impl Client {
     }
 
     pub(crate) fn list_memory(&self, query: &str) -> Result<Page, Failure> {
+        let mut path = if query.is_empty() { PATH } else { RECALL_PATH };
+        let mut response = self.get_memory_page(path, query)?;
+        // Core returns 404 for an unknown route. Authentication or transport
+        // failures must clear the panel instead of silently switching endpoints.
+        if path == RECALL_PATH && response.status() == StatusCode::NOT_FOUND {
+            path = PATH;
+            response = self.get_memory_page(path, query)?;
+        }
+        let mut page: Page = read_memory(response)?;
+        if page.schema_version != 1 || (path == RECALL_PATH && page.retrieval.is_none()) {
+            return Err(Failure::Unavailable);
+        }
+        if path == PATH {
+            page.retrieval = None;
+        }
+        Ok(page)
+    }
+
+    fn get_memory_page(&self, path: &str, query: &str) -> Result<Response<ureq::Body>, Failure> {
         let request = self
             .agent
-            .get(format!("{}{PATH}?limit=50", self.base))
+            .get(format!("{}{path}?limit=50", self.base))
             .header(header::AUTHORIZATION, self.authorization.clone());
         let request = if query.is_empty() {
             request
         } else {
             request.query("q", query)
         };
-        let page: Page = read_memory(request.call().map_err(|_| Failure::Unavailable)?)?;
-        if page.schema_version != 1 {
-            return Err(Failure::Unavailable);
-        }
-        Ok(page)
+        request.call().map_err(|_| Failure::Unavailable)
     }
 
     pub(crate) fn record_memory(&self, edit: Edit) -> Result<(), Failure> {

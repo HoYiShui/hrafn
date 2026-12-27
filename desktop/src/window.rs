@@ -80,6 +80,10 @@ macro_rules! window_replay_fixture {
                 let copied = cx.try_global::<crate::desktop::replay::ReplayClipboard>().map(|c| c.0.as_str());
                 #[cfg(not(feature = "progress-replay"))]
                 let copied: Option<&str> = None;
+                #[cfg(feature = "progress-replay")]
+                let memory = self.inspect_memory_for_replay(cx);
+                #[cfg(not(feature = "progress-replay"))]
+                let memory: Option<serde_json::Value> = None;
                 let s = &self.sessions[self.current];
                 let visible = self.sample_replay_chart()
                     .or_else(|| self.trade_replay.as_ref().map(|replay| &replay.chart))
@@ -135,7 +139,7 @@ macro_rules! window_replay_fixture {
                     "study_offline": s.studies.offline, "study_notice": s.studies.notice,
                     "study_selected": s.studies.selected, "study_cited": s.studies.cited,
                     "study_link_notice": s.studies.link_notice,
-                    "overview": s.overview.as_ref().map(|panel| panel.lines()),
+                    "overview": s.overview.as_ref().map(|panel| panel.lines()), "memory": memory,
                     "study_target": s.studies.target, "study_controls": crate::window_replay::visible_study_controls(),
                     "messages": s.conversation.messages.len(),
                     "telegram": s.conversation.messages.iter().filter(|m| m.is_telegram()).map(|m| m.id()).collect::<Vec<_>>(),

@@ -2,18 +2,29 @@ use super::{
     layout::{button, row},
     *,
 };
-use crate::api::memory::{Edit, Failure, Fields, Kind, Memory, Origin, Page, Record};
+use crate::api::memory::{
+    Edit, Failure, Fields, Kind, Match, Memory, Origin, Page, Record, Retrieval,
+};
 
 pub(super) struct Panel {
     search: Entity<TextInput>,
     query: String,
     page: Option<Page>,
     records: bool,
+    source: Option<Source>,
     draft: Option<Draft>,
     deleting: Option<Uuid>,
     pending: Option<Uuid>,
     writing: bool,
     notice: Option<&'static str>,
+}
+
+struct Source {
+    event: Uuid,
+    session: Option<Uuid>,
+    origin: Origin,
+    pending: Option<Uuid>,
+    original: Option<Record>,
 }
 
 struct Draft {
@@ -29,6 +40,8 @@ enum Action {
     Close,
     Search,
     Show(bool),
+    OpenSource(Uuid),
+    BackFromSource,
     New,
     Edit(Uuid),
     Delete(Uuid),
@@ -88,9 +101,35 @@ impl Panel {
         self.records = true;
     }
 
-    fn clear_results(&mut self) {
+    fn get_source_for_event(&self, event: Uuid) -> Option<Source> {
+        let page = self.page.as_ref()?;
+        let record = page
+            .records
+            .iter()
+            .chain(
+                page.memories
+                    .iter()
+                    .flat_map(|item| item.sources.iter().chain(&item.counterexamples)),
+            )
+            .find(|r| r.event_ref == event && r.has_source_link(page.retrieval))?;
+        Some(Source {
+            event,
+            session: record.session_ref,
+            origin: record.origin.clone(),
+            pending: None,
+            original: None,
+        })
+    }
+
+    fn clear_search_results(&mut self) {
+        self.pending = None;
         self.page = None;
+        self.source = None;
         self.deleting = None;
+    }
+
+    fn clear_results(&mut self) {
+        self.clear_search_results();
         self.draft = None;
     }
 }
@@ -111,13 +150,24 @@ impl Desktop {
                     &search,
                     window,
                     |app, field, event: &InputEvent, window, cx| {
-                        if *event == InputEvent::Submit
-                            && app.sessions[app.current]
-                                .memory
-                                .as_ref()
-                                .is_some_and(|m| m.search == *field)
-                        {
-                            app.apply_memory_action(Action::Search, window, cx);
+                        let Some(panel) = &mut app.sessions[app.current].memory else {
+                            return;
+                        };
+                        if panel.search != *field || panel.writing {
+                            return;
+                        }
+                        match event {
+                            InputEvent::Submit => {
+                                app.apply_memory_action(Action::Search, window, cx)
+                            }
+                            InputEvent::Changed
+                                if field.read(cx).committed().trim() != panel.query =>
+                            {
+                                panel.clear_search_results();
+                                panel.notice = None;
+                                cx.notify();
+                            }
+                            _ => {}
                         }
                     },
                 )
@@ -128,6 +178,7 @@ impl Desktop {
                     query: String::new(),
                     page: None,
                     records: false,
+                    source: None,
                     draft: None,
                     deleting: None,
                     pending: None,
@@ -138,6 +189,24 @@ impl Desktop {
             }))
     }
 
+    #[cfg(feature = "progress-replay")]
+    pub(crate) fn inspect_memory_for_replay(&self, cx: &App) -> Option<serde_json::Value> {
+        let panel = self.sessions[self.current].memory.as_ref()?;
+        Some(json!({
+            "input": panel.search.read(cx).committed(),
+            "query": panel.query,
+            "page": panel.page.as_ref().map(|page| json!({
+                "retrieval": page.retrieval,
+                "records": page.records.iter().map(|r| (r.event_ref, &r.matches)).collect::<Vec<_>>(),
+                "memories": page.memories.iter().map(|m| (m.record_ref, &m.matches)).collect::<Vec<_>>(),
+            })),
+            "source": panel.source.as_ref().and_then(|s| s.original.as_ref()).map(|r| json!({
+                "text": r.text,
+                "session_ref": r.session_ref,
+            })),
+        }))
+    }
+
     pub(super) fn poll_memory(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.sessions[self.current]
             .memory
@@ -146,6 +215,54 @@ impl Desktop {
         {
             self.request_memory(None, window, cx);
         }
+    }
+
+    pub(super) fn poll_recall_source(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let index = self.current;
+        if self.personal != Some(index) {
+            return;
+        }
+        let session = &mut self.sessions[index];
+        let Some((client, _)) = session.remote.clone() else {
+            return;
+        };
+        let Some(source) = session.memory.as_mut().and_then(|m| m.source.as_mut()) else {
+            return;
+        };
+        if source.pending.is_some() {
+            return;
+        }
+        let ticket = Uuid::new_v4();
+        let event = source.event;
+        source.pending = Some(ticket);
+        let task = cx.background_spawn(async move { client.memory_source(event) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                if app.current != index || app.personal != Some(index) {
+                    return;
+                }
+                let Some(panel) = &mut app.sessions[index].memory else {
+                    return;
+                };
+                let Some(source) = panel.source.as_mut().filter(|s| s.pending == Some(ticket))
+                else {
+                    return;
+                };
+                if let Some(record) =
+                    result.filter(|r| r.session_ref == source.session && r.origin == source.origin)
+                {
+                    source.pending = None;
+                    source.original = Some(record);
+                } else {
+                    panel.clear_results();
+                    panel.notice = Some("原话已失效或暂时无法访问。");
+                    app.request_memory(None, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn request_memory(&mut self, edit: Option<Edit>, window: &Window, cx: &mut Context<Self>) {
@@ -281,8 +398,18 @@ impl Desktop {
                 }
                 m.query = query.to_owned();
                 m.records = m.draft.is_some() || !query.is_empty();
-                m.page = None;
-                m.deleting = None;
+                m.clear_search_results();
+                self.request_memory(None, window, cx);
+            }
+            OpenSource(event) => {
+                if let Some(source) = m.get_source_for_event(event) {
+                    m.source = Some(source);
+                    self.poll_recall_source(window, cx);
+                }
+            }
+            BackFromSource => {
+                m.clear_search_results();
+                window.focus(&m.search.read(cx).focus().clone(), cx);
                 self.request_memory(None, window, cx);
             }
             Show(records) => {
