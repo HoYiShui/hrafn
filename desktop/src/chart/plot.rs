@@ -273,7 +273,69 @@ impl Chart {
             .take_while(move |&p| p <= high)
     }
 
+    #[cfg(feature = "replay-gpu")]
+    pub(crate) fn candle_points_for_tests(&self) -> Vec<(i64, f32, f32)> {
+        let axes = self.axes();
+        let y = (axes.price.range.0 + axes.price.range.1) / 2.;
+        self.bars
+            .iter()
+            .rev()
+            .take(100)
+            .filter_map(|bar| {
+                let time = bar.time.as_millisecond();
+                let x = axes.time.at(time as f64);
+                (x > 0. && x < axes.time.range.1).then(|| {
+                    (
+                        time,
+                        x + f32::from(self.bounds.left()),
+                        y + f32::from(self.bounds.top()),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn pointer_time(&self) -> Option<i64> {
+        let reading = self.local_reading(self.axes())?;
+        reading.bar.map(|bar| bar.time.as_millisecond())
+    }
+
+    pub(crate) fn linked_candle_ms(&self) -> Option<i64> {
+        let (_, time) = self.linked_cursor?;
+        let open = time.div_euclid(self.interval_ms) * self.interval_ms;
+        self.visible_bars((open as f64, open as f64))
+            .first()
+            .or_else(|| {
+                self.forming
+                    .as_ref()
+                    .filter(|bar| bar.time.as_millisecond() == open)
+            })
+            .map(|bar| bar.time.as_millisecond())
+    }
+
     fn reading(&self, a: Axes) -> Option<Reading> {
+        if self.hover.is_some() {
+            return self.local_reading(a);
+        }
+        let ms = self.linked_candle_ms()?;
+        let x = a.time.at(ms as f64);
+        if !(0. ..=a.time.range.1).contains(&x) {
+            return None;
+        }
+        let bar = self
+            .visible_bars((ms as f64, ms as f64))
+            .first()
+            .or(self.forming.as_ref())?;
+        Some(Reading {
+            x,
+            y: a.price.at(bar.close),
+            ms,
+            value: bar.close,
+            bar: Some(*bar),
+        })
+    }
+
+    fn local_reading(&self, a: Axes) -> Option<Reading> {
         let (x, y) = self.hover?;
         let in_pane = y > a.price.range.0 && y < self.time_axis_y();
         if !a.contains((x, y)) && !(in_pane && (0. ..=a.time.range.1).contains(&x)) {

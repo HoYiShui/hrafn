@@ -66,6 +66,11 @@ pub(crate) struct AgentMarkClicked(pub uuid::Uuid, pub u64);
 
 impl EventEmitter<AgentMarkClicked> for Chart {}
 
+pub(crate) struct ChartActivated;
+pub(crate) struct ChartPointer(pub Option<i64>);
+impl EventEmitter<ChartActivated> for Chart {}
+impl EventEmitter<ChartPointer> for Chart {}
+
 pub struct Chart {
     pub bars: Vec<Candle>,
     forming: Option<Candle>,
@@ -97,6 +102,7 @@ pub struct Chart {
     pub(crate) drawing_error: Option<&'static str>,
     controls: drawing_controls::DrawingControls,
     pub(crate) can_edit_drawings: bool,
+    pub(crate) linked_cursor: Option<(gpui::EntityId, i64)>,
 }
 
 impl Chart {
@@ -132,6 +138,7 @@ impl Chart {
             drawing_error: None,
             controls: drawing_controls::DrawingControls::default(),
             can_edit_drawings: true,
+            linked_cursor: None,
         }
     }
     pub fn example() -> Self {
@@ -773,6 +780,7 @@ impl Render for Chart {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|chart, e: &MouseDownEvent, window, cx| {
+                    cx.emit(ChartActivated);
                     if chart.can_edit_drawings && chart.history.is_none() {
                         chart.focus_drawing_controls(window, cx);
                         chart.open_drawing_menu(chart.local(e.position));
@@ -785,6 +793,7 @@ impl Render for Chart {
             .on_mouse_down(
                 left,
                 cx.listener(|chart, e: &MouseDownEvent, window, cx| {
+                    cx.emit(ChartActivated);
                     chart.focus_drawing_controls(window, cx);
                     chart.controls.close();
                     let pos = chart.local(e.position);
@@ -826,6 +835,7 @@ impl Render for Chart {
                 if e.pressed_button == Some(MouseButton::Left) {
                     chart.update_drag(pos);
                 }
+                cx.emit(ChartPointer(chart.pointer_time()));
                 cx.notify();
             }))
             .on_mouse_up(
@@ -854,10 +864,12 @@ impl Render for Chart {
             .on_hover(cx.listener(|chart, inside: &bool, _, cx| {
                 if !inside {
                     chart.hover = None;
+                    cx.emit(ChartPointer(None));
                     cx.notify();
                 }
             }))
             .on_scroll(cx.listener(|chart, event: &ScrollEvent, _, cx| {
+                cx.emit(ChartActivated);
                 let d = event.delta.pixel_delta(px(24.));
                 if d.x.abs() > d.y.abs() && chart.drag.is_none() {
                     let axis = chart.axes().time;
@@ -872,6 +884,7 @@ impl Render for Chart {
                 cx.notify();
             }))
             .on_pinch(cx.listener(|chart, e: &PinchEvent, _, cx| {
+                cx.emit(ChartActivated);
                 chart.zoom(chart.local(e.position), (-f64::from(e.delta)).exp());
                 cx.notify();
             }))

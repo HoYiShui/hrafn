@@ -4,6 +4,7 @@ use std::{collections::HashMap, time::Duration};
 
 #[path = "market_refresh.rs"]
 mod market_refresh;
+use super::chart_pair::ChartPair;
 use market_refresh::{MarketReads, MarketStream};
 
 #[derive(Default)]
@@ -13,7 +14,9 @@ pub(super) struct Market {
     waiting_for_draft: bool,
     preview: Option<ChartKey>,
     charts: HashMap<ChartKey, CachedChart>,
-    reads: MarketReads,
+    pub(super) pair: Option<ChartPair>,
+    companion_request: Option<MarketRequest>,
+    companion_error: Option<(ChartKey, String)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,6 +31,7 @@ struct CachedChart {
     warmup_warning: Option<String>,
     restored: bool,
     stream: MarketStream,
+    reads: MarketReads,
 }
 
 impl Market {
@@ -40,6 +44,7 @@ impl Market {
                 warmup_warning: None,
                 restored: true,
                 stream: MarketStream::new(0, 0),
+                reads: MarketReads::default(),
             },
         );
         market
@@ -47,6 +52,48 @@ impl Market {
 
     pub(super) fn cached_chart(&self, key: ChartKey) -> Option<&Entity<Chart>> {
         self.charts.get(&key).map(|cached| &cached.entity)
+    }
+
+    pub(super) fn invalidate_reads(&mut self) {
+        self.companion_request = None;
+        self.companion_error = None;
+        for cached in self.charts.values_mut() {
+            cached.reads.invalidate();
+        }
+    }
+
+    pub(super) fn companion_error(&self, key: ChartKey) -> Option<&str> {
+        self.companion_error
+            .as_ref()
+            .filter(|(failed, _)| *failed == key)
+            .map(|(_, error)| error.as_str())
+    }
+
+    pub(super) fn has_restored_chart(&self, key: ChartKey) -> bool {
+        self.charts.get(&key).is_some_and(|chart| chart.restored)
+    }
+
+    pub(super) fn attached_chart(&self, cx: &App) -> Option<&Entity<Chart>> {
+        self.charts
+            .values()
+            .find(|chart| chart.restored && !chart.entity.read(cx).drawings.attached.is_empty())
+            .map(|chart| &chart.entity)
+    }
+
+    pub(super) fn update_attachment_scope(
+        &self,
+        owner: Option<ChartKey>,
+        cx: &mut Context<Desktop>,
+    ) {
+        for (&key, cached) in &self.charts {
+            let blocked = owner.is_some_and(|owner| owner != key);
+            if cached.entity.read(cx).drawings.attachments_blocked != blocked {
+                cached.entity.update(cx, |chart, cx| {
+                    chart.drawings.attachments_blocked = blocked;
+                    cx.notify();
+                });
+            }
+        }
     }
 
     fn complete_request(&mut self, request: MarketRequest, access_generation: u64) -> bool {
@@ -89,16 +136,24 @@ impl Session {
     }
 
     fn has_attachments_for_other_chart(&self, key: ChartKey, cx: &App) -> bool {
-        if let Some(chart) = &self.chart {
-            let chart = chart.read(cx);
-            return chart.market_key() != Some(key) && !chart.drawings.attached.is_empty();
-        }
-        self.saved_market_draft()
-            .is_some_and(|draft| draft.supported_key() != Some(key))
+        let owner = self
+            .draft_discussion(cx)
+            .and_then(|draft| draft.supported_key());
+        owner.is_some_and(|owner| {
+            owner != key && (self.market.pair.is_none() || owner.instrument != key.instrument)
+        })
     }
 
     fn is_loading_market_draft(&self) -> bool {
         matches!(self.continuity, Continuity::Unloaded | Continuity::Loading)
+    }
+
+    pub(super) fn cancel_market_requests(&mut self, cx: &App) {
+        self.market.invalidate_reads();
+        if self.market.request.take().is_some() {
+            self.market_loading = false;
+            self.restore_active_market_key(cx);
+        }
     }
 
     fn restore_active_market_key(&mut self, cx: &App) {
@@ -118,6 +173,15 @@ impl Session {
             self.restore_active_market_key(cx);
             self.market_error = Some(SWITCH_WITH_ATTACHMENTS.into());
             return false;
+        }
+        let previous = self
+            .chart
+            .as_ref()
+            .and_then(|chart| chart.read(cx).market_key());
+        if let Some(previous) = previous
+            && let Some(pair) = &mut self.market.pair
+        {
+            pair.replace(previous.interval, key.interval);
         }
         self.market.preview = Some(key);
         let cached = self.market.charts.get_mut(&key).expect("cached chart");
@@ -414,10 +478,11 @@ impl Desktop {
     }
 
     pub(super) fn load_session(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.sessions[index].market.reads.invalidate();
+        self.sessions[index].market.invalidate_reads();
         self.load_draft(index, cx);
         self.load_history(index, None, cx);
         self.load_market(index, cx);
+        self.load_companion_chart(index, cx);
         self.refresh_market(cx);
         self.poll_results(index, cx);
         self.poll_studies(index, true, cx);
@@ -436,8 +501,10 @@ impl Desktop {
             return;
         }
         let key = if s.chart.is_none() {
-            s.saved_market_draft()
-                .and_then(Discussion::supported_key)
+            s.market
+                .pair
+                .and_then(|_| s.saved_chart_key())
+                .or_else(|| s.saved_market_draft().and_then(Discussion::supported_key))
                 .or_else(|| s.saved_chart_key())
                 .unwrap_or(s.market.key)
         } else {
@@ -477,6 +544,7 @@ impl Desktop {
         }
         s.agent_layer.cancel_reveal();
         self.cancel_chart_interaction(cx);
+        self.clear_pair_pointer(cx);
         if self.sessions[index].history_chart.is_some() {
             self.restore_chart(cx);
         }
@@ -496,19 +564,25 @@ impl Desktop {
         self.sync_draft(index, cx);
         let s = &mut self.sessions[index];
         if s.activate_market_chart(key, cx) {
-            if self.current == index && s.history_chart.is_none() {
+            if self.current == index && s.history_chart.is_none() && s.market.pair.is_none() {
                 self.restore_market_workspace(index, key);
             }
             self.sync_draft(index, cx);
         }
         if self.current == index {
+            self.load_companion_chart(index, cx);
             self.open_agent_reveal_if_ready(cx);
             self.refresh_market(cx);
         }
         cx.notify();
     }
 
-    fn load_market_chart(&mut self, index: usize, key: ChartKey, cx: &mut Context<Self>) {
+    pub(super) fn load_market_chart(
+        &mut self,
+        index: usize,
+        key: ChartKey,
+        cx: &mut Context<Self>,
+    ) {
         let s = &mut self.sessions[index];
         if s.is_personal() || !s.ready {
             return;
@@ -520,8 +594,16 @@ impl Desktop {
             return;
         }
         if s.market.key != key {
-            s.market.reads.invalidate();
+            if s.market.pair.is_none() {
+                s.market.invalidate_reads();
+            }
             s.market.key = key;
+        }
+        if s.market
+            .companion_request
+            .is_some_and(|request| request.key == key)
+        {
+            s.market.companion_request = None;
         }
         let Some((client, _)) = s.remote.clone() else {
             s.market.charts.entry(key).or_insert_with(|| CachedChart {
@@ -529,6 +611,7 @@ impl Desktop {
                 warmup_warning: None,
                 restored: true,
                 stream: MarketStream::new(0, 0),
+                reads: MarketReads::default(),
             });
             self.activate_cached_market_chart(index, key, cx);
             return;
@@ -592,6 +675,7 @@ impl Desktop {
                                 warmup_warning,
                                 restored: false,
                                 stream,
+                                reads: MarketReads::default(),
                             },
                         );
                         // Attachments may have been added to the still-visible chart during the read.
@@ -610,6 +694,96 @@ impl Desktop {
                             app.refresh_market(cx);
                         }
                     }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn load_companion_chart(&mut self, index: usize, cx: &mut Context<Self>) {
+        let session = &mut self.sessions[index];
+        let Some(key) = session.pair_key(cx) else {
+            return;
+        };
+        if !session.ready
+            || session.is_loading_market_draft()
+            || session.market.charts.contains_key(&key)
+        {
+            return;
+        }
+        let market = &mut session.market;
+        let access_generation = session.result_poll.access_generation;
+        if [market.companion_request, market.request]
+            .into_iter()
+            .flatten()
+            .any(|request| request.key == key && request.access_generation == access_generation)
+        {
+            return;
+        }
+        let Some((client, _)) = session.remote.clone() else {
+            let chart = Chart::market_example(key);
+            let entity = Self::create_chart(chart, Some(index), cx);
+            market.charts.insert(
+                key,
+                CachedChart {
+                    entity,
+                    restored: true,
+                    warmup_warning: None,
+                    stream: MarketStream::new(0, 0),
+                    reads: MarketReads::default(),
+                },
+            );
+            self.sync_draft(index, cx);
+            return;
+        };
+        let request = MarketRequest {
+            key,
+            id: Uuid::new_v4(),
+            access_generation,
+        };
+        market.companion_request = Some(request);
+        market.companion_error = None;
+        let task = cx.background_spawn(async move { client.candle_history_with_cursor(key, None) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |app, cx| {
+                let session = &mut app.sessions[index];
+                if session.market.companion_request != Some(request) {
+                    return;
+                }
+                session.market.companion_request = None;
+                if app.current != index
+                    || !session.ready
+                    || session.pair_key(cx) != Some(key)
+                    || session.result_poll.access_generation != access_generation
+                    || session.market.charts.contains_key(&key)
+                {
+                    return;
+                }
+                match result {
+                    Ok((history, older_before_ms)) => {
+                        let mut chart =
+                            Chart::new_market_chart(key, history.bars, history.as_of_ms);
+                        let stream = MarketStream::new(older_before_ms, chart.last_closed_ms());
+                        session.restore_live_chart(&mut chart);
+                        let entity = Self::create_chart(chart, Some(index), cx);
+                        session.market.charts.insert(
+                            key,
+                            CachedChart {
+                                entity,
+                                warmup_warning: history.warmup_warning,
+                                restored: true,
+                                stream,
+                                reads: MarketReads::default(),
+                            },
+                        );
+                        app.sync_draft(index, cx);
+                        app.refresh_replay_companion(index, cx);
+                        app.refresh_market(cx);
+                    }
+                    Err(error) => session.market.companion_error = Some((key, error)),
                 }
                 cx.notify();
             });

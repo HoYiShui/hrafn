@@ -289,7 +289,10 @@ fn missing_windows(page: CandlePage, interval: Interval, bars: &[Candle]) -> Vec
 
 impl Session {
     fn active_market_key(&self, cx: &App) -> Option<ChartKey> {
-        if !self.ready || self.market_loading || self.history_chart.is_some() {
+        if !self.ready
+            || (self.market_loading && self.market.pair.is_none())
+            || self.history_chart.is_some()
+        {
             return None;
         }
         let entity = self.visible_chart()?;
@@ -302,7 +305,10 @@ impl Session {
         &self,
         chart: &Chart,
     ) -> (Option<&'static str>, Option<&'static str>) {
-        if self.remote.is_none() || self.history_chart.is_some() || self.market_loading {
+        if self.remote.is_none()
+            || self.history_chart.is_some()
+            || (self.market_loading && self.market.pair.is_none())
+        {
             return (None, None);
         }
         let Some(cached) = chart
@@ -312,7 +318,7 @@ impl Session {
             return (None, None);
         };
         let stream = &cached.stream;
-        let history = if matches!(self.market.reads.page, Some(MarketPage::Older(_))) {
+        let history = if matches!(cached.reads.page, Some(MarketPage::Older(_))) {
             Some("正在补载历史…")
         } else if chart.should_load_older_market() {
             if stream.older_failed {
@@ -347,41 +353,49 @@ impl Desktop {
             return;
         }
         let index = self.current;
+        let session = &self.sessions[index];
+        let Some(active) = session.active_market_key(cx) else {
+            return;
+        };
+        let companion = session
+            .pair_key(cx)
+            .filter(|key| session.market.charts.contains_key(key));
+        for key in std::iter::once(active).chain(companion) {
+            self.refresh_market_chart(index, key, cx);
+        }
+    }
+
+    fn refresh_market_chart(&mut self, index: usize, key: ChartKey, cx: &mut Context<Self>) {
         let session = &mut self.sessions[index];
         let Some((client, _)) = session.remote.clone() else {
             return;
         };
-        let Some(key) = session.active_market_key(cx) else {
-            return;
-        };
+        let cached = session.market.charts.get_mut(&key).unwrap();
         let read = ChartRead {
             index,
             key,
-            generation: session.market.reads.generation,
+            generation: cached.reads.generation,
             access_generation: session.result_poll.access_generation,
         };
-        let cached = session.market.charts.get_mut(&key).unwrap();
         let now = Instant::now();
         let old_label = cached.stream.live_label(cached.entity.read(cx));
         cached.stream.expire_live(now);
         cached.stream.update_boundary(key.interval);
         Self::apply_market_forming(cached, old_label, cx);
         let chart = cached.entity.read(cx);
-        let page = if session.market.reads.page.is_none() && chart.can_update_market() {
+        let page = if cached.reads.page.is_none() && chart.can_update_market() {
             cached
                 .stream
                 .next_page(key.interval, chart.should_load_older_market(), now)
         } else {
             None
         };
-        if !session.market.reads.live
-            && cached.stream.live_retry_at.is_none_or(|retry| now >= retry)
-        {
-            session.market.reads.live = true;
+        if !cached.reads.live && cached.stream.live_retry_at.is_none_or(|retry| now >= retry) {
+            cached.reads.live = true;
             Self::read_live_market(client.clone(), read, cx);
         }
         if let Some(page) = page {
-            session.market.reads.page = Some(page);
+            cached.reads.page = Some(page);
             Self::read_market_page(client, read, page, cx);
             if matches!(page, MarketPage::Older(_)) {
                 cx.notify();
@@ -404,7 +418,9 @@ impl Desktop {
         let session = &self.sessions[read.index];
         self.trade_replay.is_none()
             && self.current == read.index
-            && session.active_market_key(cx) == Some(read.key)
+            && session
+                .active_market_key(cx)
+                .is_some_and(|key| key == read.key || session.pair_key(cx) == Some(read.key))
     }
 
     fn read_live_market(client: Client, read: ChartRead, cx: &mut Context<Self>) {
@@ -416,7 +432,10 @@ impl Desktop {
                 if session.result_poll.access_generation != read.access_generation {
                     return;
                 }
-                let reads = &mut session.market.reads;
+                let Some(cached) = session.market.charts.get_mut(&read.key) else {
+                    return;
+                };
+                let reads = &mut cached.reads;
                 if reads.generation != read.generation {
                     return;
                 }
@@ -453,7 +472,10 @@ impl Desktop {
                 if session.result_poll.access_generation != read.access_generation {
                     return;
                 }
-                let reads = &mut session.market.reads;
+                let Some(cached) = session.market.charts.get_mut(&read.key) else {
+                    return;
+                };
+                let reads = &mut cached.reads;
                 if reads.generation != read.generation || reads.page != Some(request) {
                     return;
                 }
@@ -462,7 +484,10 @@ impl Desktop {
                     return;
                 }
                 let session = &mut app.sessions[read.index];
-                let draft_cutoff = session.draft_discussion(cx).map(|draft| draft.as_of_ms);
+                let draft_cutoff = session
+                    .draft_discussion(cx)
+                    .filter(|draft| draft.supported_key() == Some(read.key))
+                    .map(|draft| draft.as_of_ms);
                 let cached = session.market.charts.get_mut(&read.key).unwrap();
                 let now = Instant::now();
                 if matches!(request, MarketPage::Older(_)) {

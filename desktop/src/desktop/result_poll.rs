@@ -76,7 +76,9 @@ impl Session {
         self.today = Default::default();
         self.history_chart = None;
         self.chart = None;
+        let pair = self.market.pair;
         self.market = Default::default();
+        self.market.pair = pair;
         self.market_loading = false;
         self.market_error = None;
         self.ready = false;

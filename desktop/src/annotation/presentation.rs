@@ -121,7 +121,7 @@ impl Drawings {
         );
         let edge = self.presentation.ids[self.marks.len() - 1];
         self.presentation.channels.insert(id, edge);
-        if !self.attached.contains(&base) {
+        if !self.attachments_blocked && !self.attached.contains(&base) {
             self.attached.push(base);
         }
     }
@@ -129,7 +129,7 @@ impl Drawings {
     pub(crate) fn promote_trend_to_channel(&mut self, index: usize, channel: ParallelChannel) {
         self.record_change();
         self.marks[index] = Annotation::Channel(channel);
-        if !self.attached.contains(&index) {
+        if !self.attachments_blocked && !self.attached.contains(&index) {
             self.attached.push(index);
         }
         self.draft_as_of_ms = None;
@@ -177,7 +177,7 @@ impl Drawings {
         let id = Uuid::new_v4();
         self.marks.push(mark);
         self.presentation.ids.push(id);
-        if !style.text_only {
+        if !self.attachments_blocked && !style.text_only {
             self.attached.push(index);
             self.draft_as_of_ms = None;
         }

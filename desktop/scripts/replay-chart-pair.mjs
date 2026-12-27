@@ -1,0 +1,251 @@
+// From desktop, build the window example with replay-gpu then run with node --import tsx.
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
+import {once} from 'node:events';
+import {mkdir, mkdtemp, readFile, writeFile} from 'node:fs/promises';
+import {resolve} from 'node:path';
+import {createInterface} from 'node:readline';
+import {test} from 'node:test';
+import {setTimeout as delay} from 'node:timers/promises';
+import {WebSocketServer} from 'ws';
+import {parse_role_config} from '../../src/bootstrap/config.ts';
+import {start_core} from '../../src/bootstrap/core.ts';
+import {reserve_port_for_tests, wait_for_for_tests} from '../../tests/scenarios/core-fixture.ts';
+
+const hour = 3_600_000;
+const intervals = {'15m':hour/4, '1h':hour, '4h':4*hour, '1d':24*hour};
+const drawing = 'button,水平线 · 单击标出支撑或阻力';
+const slot = (time, step) => Math.floor(time/step)*step;
+const at = (action, point) => `${action},${point[1]},${point[2]}`;
+const clean = ({chart}) => chart?.user_marks === 0 && chart.discussion === null;
+
+async function start_pair_core_for_tests(t, root) {
+  const upstream = globalThis.fetch;
+  const NativeWebSocket = globalThis.WebSocket;
+  const socket = new WebSocketServer({host:'127.0.0.1', port:0});
+  await once(socket, 'listening');
+  const requests = [];
+  const gap = slot(Date.now(), 4*hour) - 32*hour;
+  let release;
+  const slow = new Promise(resolve => { release = resolve; });
+  let held = false;
+  let overtaken = false;
+  const publicMarket = process.env.HRAFN_PAIR_PUBLIC_MARKET === '1';
+  t.mock.method(globalThis, 'WebSocket', class extends NativeWebSocket {
+    constructor(url) {
+      assert.equal(url, 'wss://api.hyperliquid.xyz/ws');
+      super(`ws://127.0.0.1:${socket.address().port}`);
+    }
+  });
+  socket.on('connection', through => through.on('message', bytes => {
+    if (JSON.parse(bytes).method === 'ping') through.send(JSON.stringify({channel:'pong'}));
+  }));
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url, 'https://api.hyperliquid.xyz/info');
+    const {type, req} = JSON.parse(String(options.body));
+    assert.equal(type, 'candleSnapshot');
+    const {coin, interval, startTime, endTime} = req;
+    assert.equal(coin, 'BTC');
+    requests.push({interval, startTime, endTime});
+    if (interval === '4h' && !held) {
+      held = true;
+      await slow;
+      overtaken = true;
+    }
+    if (publicMarket) return upstream(url, options);
+    const step = intervals[interval];
+    const bars = [];
+    for (let time = startTime; time <= endTime; time += step) {
+      if (interval === '4h' && time === gap) continue;
+      const phase = time / step;
+      const open = Math.round(50900 + 920*Math.sin(phase/13) + 280*Math.sin(phase/3));
+      const close = open + 145*Math.round(Math.sin(phase*1.13)) + 21;
+      bars.push({s:coin, i:interval, t:time, T:time+step-1, o:String(open), c:String(close),
+        h:String(Math.max(open,close)+54), l:String(Math.min(open,close)-71), v:String(4+phase%11)});
+    }
+    return Response.json(bars);
+  });
+  const port = await reserve_port_for_tests();
+  const token = randomUUID();
+  const config = parse_role_config('core', {HRAFN_MARKET:'hyperliquid', HRAFN_DB_PATH:resolve(root,'core.sqlite'),
+    HRAFN_CONFIG_DIR:resolve(root,'config'), API_AUTH_TOKEN:token, CONFIG_AUTH_TOKEN:randomUUID(), API_PORT:String(port)});
+  assert.equal(config.kind, 'ok');
+  const umask = process.umask();
+  const core = start_core(config.value, {accounts:[]});
+  void core.catch(() => {});
+  t.after(async () => {
+    release();
+    process.emit('disconnect');
+    try { await core; }
+    finally {
+      process.umask(umask);
+      for (const client of socket.clients) client.terminate();
+      await new Promise(done => socket.close(done));
+    }
+  });
+  async function api(path, body) {
+    const response = await upstream(`http://127.0.0.1:${port}${path}`, {
+      method:body ? 'POST' : 'GET', signal:AbortSignal.timeout(5000),
+      headers:{Authorization:`Bearer ${token}`, ...(body && {'Content-Type':'application/json','Idempotency-Key':randomUUID()})},
+      ...(body && {body:JSON.stringify(body)}),
+    });
+    assert.equal(response.status, 200, await response.clone().text());
+    return response.json();
+  }
+  const deadline = Date.now()+12_000;
+  for (;;) {
+    try { await api('/v1/health'); break; }
+    catch (error) { if (Date.now()>=deadline) throw error; }
+    await delay(60);
+  }
+  return {port, token, api, gap, requests, publicMarket, release, held:()=>held, overtaken:()=>overtaken};
+}
+
+function start_pair_window_for_tests(t, root, core, sessions, name) {
+  const frames = resolve(root, name);
+  const child = spawn('target/debug/examples/window',['--watch','--gpu',frames,'--stdin'],{
+    stdio:['pipe','pipe','inherit'], env:{HOME:root, PATH:process.env.PATH, API_PORT:String(core.port), API_AUTH_TOKEN:core.token,
+      HRAFN_DESKTOP_SESSIONS:sessions.join(','), HRAFN_DESKTOP_BACKGROUND:'1', HRAFN_DESKTOP_STATE_DIR:root},
+  });
+  const exit = once(child, 'exit');
+  t.after(() => child.kill());
+  const lines = createInterface({input:child.stdout})[Symbol.asyncIterator]();
+  const dispatch = (...commands) => child.stdin.write(commands.join('\n')+'\n');
+  const inspect = async () => {
+    dispatch('inspect-chart');
+    for (;;) {
+      const {value, done} = await lines.next();
+      assert(!done, 'window stopped before inspection');
+      if (value.startsWith('CHART ')) return JSON.parse(value.slice(6));
+    }
+  };
+  const until = async (predicate, name) => {
+    const deadline = Date.now()+18_000;
+    for (;;) {
+      const value = await inspect();
+      if (predicate(value)) return value;
+      assert(Date.now()<deadline, `${name}: ${JSON.stringify({...value,pair:undefined}).slice(0,4500)}`);
+      await delay(120);
+    }
+  };
+  return {dispatch, inspect, until, stop:async()=>{
+    child.stdin.end();
+    assert.equal((await exit)[0],0);
+  }};
+}
+
+test('independent charts, immutable discussions and cutoff on the Metal window', {timeout:150_000}, async t => {
+  await mkdir('target', {recursive:true});
+  const root = process.env.HRAFN_PAIR_EVIDENCE
+    ? await mkdtemp(resolve(process.env.HRAFN_PAIR_EVIDENCE,'chart-pair-'))
+    : await mkdtemp(resolve('target/chart-pair-'));
+  console.log('Chart pair evidence:', root);
+  const core = await start_pair_core_for_tests(t,root);
+  const first = await core.api('/v1/sessions',{name:'双周期复盘'});
+  const second = await core.api('/v1/sessions',{name:'独立交易会话'});
+  const sessions = [first.session_ref,second.session_ref];
+  const {dispatch, inspect, until, stop} = start_pair_window_for_tests(t,root,core,sessions,'frames');
+  dispatch('resize,1184,784');
+  await until(s=>s.index===0 && s.chart?.interval_ms===hour,'initial hourly chart');
+  dispatch('button,chart-pair');
+  await wait_for_for_tests(core.held,12_000);
+  dispatch('button,chart-pair-1-15m');
+  await until(s=>s.pair?.companion.interval_ms===hour/4,'15m overtakes slow 4h');
+  core.release();
+  await wait_for_for_tests(core.overtaken,8_000);
+  dispatch('wait,350');
+  assert.equal((await inspect()).pair.companion.interval_ms,hour/4);
+  dispatch('button,chart-pair-1-4h');
+  const stacked = await until(s=>s.pair?.companion.interval_ms===4*hour && s.pair.companion.points.length>0,'4h companion');
+  assert(stacked.pair.active.points[0][2]<stacked.pair.companion.points[0][2]);
+  dispatch('shot,01-stacked','button,focus-chart');
+  const wide = await until(s=>s.workspace.chart_focused && s.pair?.active.points.length>0,'focused pair');
+  const {active,companion} = wide.pair;
+  assert.equal(active.instrument,companion.instrument);
+  assert.equal(active.points[0][2],companion.points[0][2]);
+  assert(active.points[0][1]<companion.points[0][1]);
+  const linked = active.points.find(([ms])=>companion.points.some(([other])=>other===slot(ms,4*hour)));
+  assert(linked);
+  dispatch(at('move',linked));
+  await until(s=>s.pair?.companion.linked_candle_ms===slot(linked[0],4*hour),'crosshair on the containing 4h candle');
+  dispatch('shot,02-linked');
+  if (!core.publicMarket) {
+    const gap = active.points.find(([ms])=>slot(ms,4*hour)===core.gap);
+    assert(gap);
+    dispatch(at('move',gap));
+    await until(s=>s.pair?.companion.pointer_ms===gap[0] && s.pair.companion.linked_candle_ms===null,'missing target bucket');
+    dispatch('shot,03-gap');
+  }
+  dispatch(at('click',companion.points[4]));
+  const promoted = await until(s=>s.pair?.active.interval_ms===4*hour,'activate 4h by clicking its plot');
+  dispatch(drawing,at('click',promoted.pair.active.points[5]));
+  const drawn = await until(s=>s.chart?.discussion?.interval==='4h','draw on 4h');
+  const attachment = drawn.chart.discussion;
+  assert.equal(attachment.annotations.length,1);
+  assert.equal(attachment.annotations[0].start_ms% (4*hour),0);
+  dispatch(at('click',drawn.pair.companion.points[5]));
+  const hourly = await until(s=>s.pair?.active.interval_ms===hour,'activate 1h with a 4h draft');
+  assert.deepEqual(hourly.chart.discussion,attachment);
+  dispatch(drawing,at('click',hourly.pair.active.points[6]));
+  const local = await until(s=>s.pair?.active.marks===1,'independent hourly mark');
+  assert.equal(local.pair.active.attached,0);
+  assert.deepEqual(local.chart.discussion,attachment);
+  dispatch('shot,04-attachment-owner','button,trade-replay');
+  let replay = await until(s=>s.trade_replay && s.pair?.companion.points.length>0,'dual replay');
+  const cutoff = replay.pair.active.as_of_ms;
+  function assert_cutoff_for_tests(pair) {
+    for (const pane of [pair.active,pair.companion]) {
+      assert.equal(pane.as_of_ms,pair.active.as_of_ms);
+      assert(pane.last_closed_ms<=pane.as_of_ms);
+      assert.equal(pane.forming,false);
+      assert.equal(pane.marks,0);
+    }
+  }
+  assert_cutoff_for_tests(replay.pair);
+  dispatch('button,replay-step','shot,05-replay');
+  replay = await inspect();
+  assert(replay.pair.active.as_of_ms>cutoff);
+  assert_cutoff_for_tests(replay.pair);
+  dispatch('button,replay-exit','button,discuss-drawings','commit,核对四小时图上的水平线','key,enter');
+  const sent = await until(s=>s.messages===1 && s.chart?.discussion===null,'Core receipt clears only the 4h draft');
+  assert.equal(sent.pair.active.marks,1);
+  assert.equal(sent.pair.companion.marks,1);
+  const messagePath = ref=>`/v1/sessions/${ref}/messages?limit=50`;
+  const history = await core.api(messagePath(sessions[0]));
+  assert.equal(history.messages.length,1);
+  assert.deepEqual(history.messages[0].discussion,attachment);
+  dispatch('button,snapshot-0');
+  const snapshot = await until(s=>s.history && s.chart?.history_mark,'open the Core history snapshot');
+  assert.equal(snapshot.chart.interval_ms,4*hour);
+  assert.equal(snapshot.chart.as_of_ms,attachment.as_of_ms);
+  assert.deepEqual(snapshot.chart.history_mark,attachment.annotations[0]);
+  dispatch('shot,06-history','button,restore');
+  await until(s=>s.pair?.companion.interval_ms===4*hour,'restore pair after reading history');
+  dispatch('button,session-open-1');
+  const isolated = await until(s=>s.index===1 && clean(s),'switch to independent session');
+  assert.equal(isolated.pair,undefined);
+  assert.deepEqual((await core.api(messagePath(sessions[1]))).messages,[]);
+  dispatch('button,session-open-0');
+  const returned = await until(s=>s.index===0 && s.pair?.companion.interval_ms===4*hour,'restore first session pair');
+  assert.equal(returned.pair.active.marks,1);
+  assert.equal(returned.pair.companion.marks,1);
+  dispatch('shot,07-returned');
+  await stop();
+
+  const reopened = start_pair_window_for_tests(t,root,core,sessions,'reopened');
+  reopened.dispatch('resize,1184,784');
+  const restored = await reopened.until(s=>s.index===0 && s.pair?.companion.interval_ms===4*hour,'reopen persisted pair');
+  assert.equal(restored.pair.active.interval_ms,hour);
+  assert.equal(restored.pair.active.marks,1);
+  assert.equal(restored.pair.companion.marks,1);
+  reopened.dispatch('shot,08-reopened');
+  await reopened.stop();
+  await writeFile(resolve(root,'verification.json'),JSON.stringify({market:core.publicMarket?'public':'fixture',
+    requests:core.requests, linked_ms:linked[0], coarse_open_ms:slot(linked[0],4*hour),
+    gap_ms:core.gap, attachment, replay_cutoff:replay.pair.active.as_of_ms},null,2));
+  for (const frame of ['01-stacked','02-linked','05-replay','06-history','07-returned']) {
+    const bytes = await readFile(resolve(root,'frames',frame+'.png'));
+    assert(bytes.length>10000,frame);
+  }
+});

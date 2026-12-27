@@ -258,6 +258,7 @@ impl Desktop {
         let online = s.remote.is_some();
         let history = s.history_chart.is_some();
         let editable = !history && s.continuity.can_edit();
+        let paired = !history && s.market.pair.is_some() && s.chart.is_some();
         let compact = width < px(600.);
         let close = c.last_closed_ms();
         let (live, older) = s.market_chart_labels(c);
@@ -300,7 +301,7 @@ impl Desktop {
         } else {
             head = head.child(chart_menus::instruments(c.instrument, compact, cx));
         }
-        if !history {
+        if !history && !paired {
             for iv in [Interval::M15, Interval::H1, Interval::H4, Interval::D1] {
                 let active = iv == interval;
                 head = head.child(
@@ -318,7 +319,7 @@ impl Desktop {
                         })),
                 );
             }
-        } else {
+        } else if history {
             head = head.child(
                 div()
                     .text_size(px(13.))
@@ -363,6 +364,9 @@ impl Desktop {
         }
         head = head
             .child(div().flex_1())
+            .when(editable && s.chart.is_some(), |head| {
+                head.child(self.chart_pair_button(cx))
+            })
             .child(chart_menus::indicators(entity, c, compact, cx));
         if history {
             head = head.child(restore_button(cx));
@@ -403,17 +407,22 @@ impl Desktop {
                 ))
                 .child(chart_settings(entity, cx));
         }
+        let plot = self.render_chart_pair(entity, width, cx).map_or_else(
+            || {
+                entity
+                    .clone()
+                    .cached(StyleRefinement::default().size_full())
+                    .into_any_element()
+            },
+            IntoElement::into_any_element,
+        );
         let area = div()
             .flex_1()
             .min_w_0()
             .h_full()
             .relative()
             .overflow_hidden()
-            .child(
-                entity
-                    .clone()
-                    .cached(StyleRefinement::default().size_full()),
-            )
+            .child(plot)
             .children(self.drawing_versions(cx));
         let d = &c.drawings;
         let mut foot = row()
@@ -461,6 +470,8 @@ impl Desktop {
                 ));
             } else if let Some(error) = c.drawing_error {
                 foot = foot.child(div().text_color(rgb(p.negative)).child(error));
+            } else if c.drawings.attachments_blocked && paired {
+                foot = foot.child("图形留在本图 · 草稿附件属于另一周期");
             } else if !label.is_empty() {
                 foot = foot.child(div().text_color(rgb(p.accent)).child(label));
             } else if d.selected.is_some_and(|i| d.is_text(i)) {
@@ -494,13 +505,18 @@ impl Desktop {
             } else if !online && width < px(500.) && chosen.is_none() {
                 foot = foot.child(source);
             }
-            if !d.attached.is_empty() {
-                let count = d.attached.len();
+            if let Some(draft) = s.draft_discussion(cx) {
+                let count = draft.annotations.len();
+                let interval = draft.supported_key().map_or("", |key| key.interval.label());
                 foot = foot.child(
                     button(p, "discuss-drawings", true)
                         .h(px(28.))
                         .px(px(8.))
-                        .child(format!("回对话 · {count} 个标注"))
+                        .child(if paired {
+                            format!("回对话 · {interval} · {count} 个标注")
+                        } else {
+                            format!("回对话 · {count} 个标注")
+                        })
                         .tooltip(Tooltip::text("回到输入框核对草稿，不会自动发送"))
                         .on_click(cx.listener(|app, _, window, cx| app.return_to_chat(window, cx))),
                 );

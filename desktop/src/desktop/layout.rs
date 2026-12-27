@@ -1207,11 +1207,14 @@ impl Render for Desktop {
         } else {
             self.workspace.layout(width)
         };
+        if self.trade_replay.is_some() && !self.sessions[self.current].ready {
+            self.exit_trade_replay(window, cx);
+        }
         if !docked {
             self.sync_fill_target(layout, cx);
         }
         if let Some(replay) = &self.trade_replay {
-            return self.render_trade_replay(replay, cx);
+            return self.render_trade_replay(replay, window.viewport_size().width, cx);
         }
         let content_width = self.workspace.content_width(width);
         let gutter = match layout {

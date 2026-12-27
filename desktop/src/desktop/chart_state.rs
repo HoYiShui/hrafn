@@ -18,6 +18,8 @@ pub(super) struct ChartWorkspace {
     pub active_instrument: Instrument,
     #[serde(deserialize_with = "deserialize_or_default")]
     pub layout: WorkspaceLayout,
+    #[serde(deserialize_with = "deserialize_or_default")]
+    pub pair: Option<super::chart_pair::ChartPair>,
     #[serde(
         deserialize_with = "deserialize_charts",
         serialize_with = "serialize_charts"

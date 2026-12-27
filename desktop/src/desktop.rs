@@ -15,6 +15,7 @@ mod agent_drawings;
 pub(crate) mod appearance;
 mod attachment;
 mod chart_fills;
+mod chart_pair;
 mod chart_state;
 mod chrome;
 mod continuity;
@@ -343,6 +344,20 @@ impl Desktop {
             },
         )
         .detach();
+        cx.subscribe(
+            &entity,
+            |app, chart, _: &crate::chart::ChartActivated, cx| {
+                app.activate_pair_chart(&chart, cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &entity,
+            |app, chart, event: &crate::chart::ChartPointer, cx| {
+                app.sync_pair_pointer(&chart, event.0, cx);
+            },
+        )
+        .detach();
         cx.observe(&entity, move |app, _, cx| {
             if let Some(index) = draft_session {
                 app.sync_draft(index, cx);
@@ -373,7 +388,10 @@ impl Desktop {
         self.source = Default::default();
         self.cancel_chart_interaction(cx);
         self.sync_workspace(cx);
+        self.clear_pair_pointer(cx);
         let previous = &mut self.sessions[self.current];
+        previous.cancel_market_requests(cx);
+        self.trade_replay = None;
         previous.watch.deactivate();
         previous.conversation.reference = Default::default();
         self.decision_review = None;
@@ -427,12 +445,14 @@ impl Desktop {
 
     fn select_pane(&mut self, pane: Pane, cx: &mut Context<Self>) {
         self.cancel_chart_interaction(cx);
+        self.clear_pair_pointer(cx);
         self.workspace.select_pane(pane);
         cx.notify();
     }
 
     fn toggle_chart(&mut self, cx: &mut Context<Self>) {
         self.cancel_chart_interaction(cx);
+        self.clear_pair_pointer(cx);
         self.workspace.toggle_chart();
         cx.notify();
     }
@@ -450,6 +470,7 @@ impl Desktop {
             return;
         }
         self.cancel_chart_interaction(cx);
+        self.clear_pair_pointer(cx);
         let session = &mut self.sessions[index];
         let mark = discussion.annotations[annotation_index];
         let original = session
@@ -602,6 +623,8 @@ impl Desktop {
             }
         };
         if chart_context.is_some()
+            && s.draft_chart(cx)
+                .is_none_or(|chart| s.chart.as_ref() == Some(chart))
             && let Some((client, _)) = s.remote.as_ref()
             && self.watch_layer_port == Some(client.port)
             && let Some(layer) = s.watch_layer_hint(cx)
@@ -641,7 +664,12 @@ impl Session {
             return None;
         }
         // A pending request leaves the previous chart visible. Bind the message to that chart.
-        let chart = self.chart.as_ref()?.read(cx);
+        let chart = if self.draft_discussion(cx).is_some() {
+            self.draft_chart(cx)?
+        } else {
+            self.chart.as_ref()?
+        }
+        .read(cx);
         let key = chart.market_key()?;
         ChartContext::new(key, chart.as_of_ms, chart.visible_range_ms())
     }
@@ -681,7 +709,7 @@ impl Session {
 
     fn clear_local_draft(&mut self, cx: &mut Context<Desktop>) {
         self.error = None;
-        if let Some(chart) = &self.chart {
+        if let Some(chart) = self.draft_chart(cx) {
             chart.update(cx, |c, cx| {
                 c.drawings.clear_attachments();
                 c.cancel();

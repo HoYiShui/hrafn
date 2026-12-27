@@ -179,6 +179,30 @@ impl Desktop {
         {
             s.history_chart = None;
         }
+        if s.history_chart.is_none()
+            && let Some(companion) = s.companion_chart(cx).cloned()
+            && let Some(key) = companion.read(cx).market_key()
+        {
+            let mut marks = Vec::new();
+            if s.agent_chart().is_some() && !s.agent_layer.hidden.contains(&key) {
+                for (key, drawing) in s.layer_drawings(key) {
+                    marks.push(AgentMark {
+                        dialogue: key.source == DrawingSource::Dialogue,
+                        drawing_ref: key.id,
+                        revision: key.revision,
+                        annotation: drawing.snapshot.annotation,
+                        selected: false,
+                    });
+                }
+                marks.sort_unstable_by_key(|mark| mark.drawing_ref);
+            }
+            if companion.read(cx).agent_marks != marks {
+                companion.update(cx, |chart, cx| {
+                    chart.agent_marks = marks;
+                    cx.notify();
+                });
+            }
+        }
         let Some(chart) = s.visible_chart().cloned() else {
             return;
         };

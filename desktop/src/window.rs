@@ -184,6 +184,31 @@ macro_rules! window_replay_fixture {
                     "draft": s.field.read(cx).committed(),
                 });
                 state["reference"] = reference;
+                #[cfg(feature = "replay-gpu")]
+                {
+                    let companion = if let Some(replay) = &self.trade_replay {
+                        replay.companion_entity()
+                    } else if s.history_chart.is_none() {
+                        s.companion_chart(cx)
+                    } else {
+                        None
+                    };
+                    if let Some(companion) = companion {
+                        let inspect = |entity: &Entity<crate::chart::Chart>| {
+                            let chart = entity.read(cx);
+                            serde_json::json!({
+                                "interval_ms": chart.interval_ms, "instrument": chart.instrument.label(),
+                                "as_of_ms": chart.as_of_ms, "last_closed_ms": chart.last_closed_ms(),
+                                "forming": chart.forming_candle().is_some(),
+                                "marks": chart.drawings.marks.len(), "attached": chart.drawings.attached.len(),
+                                "pointer_ms": chart.linked_cursor.map(|(_, ms)| ms),
+                                "linked_candle_ms": chart.linked_candle_ms(),
+                                "visible": chart.visible_range_ms(), "points": chart.candle_points_for_tests(),
+                            })
+                        };
+                        state["pair"] = serde_json::json!({"active": visible.map(inspect), "companion": inspect(companion)});
+                    }
+                }
                 #[cfg(feature = "progress-replay")]
                 {
                     state["today"] = s.today.replay_state();

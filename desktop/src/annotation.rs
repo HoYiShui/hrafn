@@ -277,6 +277,7 @@ pub struct Drawings {
     pub marks: Vec<Annotation>,
     pub selected: Option<usize>,
     pub attached: Vec<usize>,
+    pub(crate) attachments_blocked: bool,
     pub draft_as_of_ms: Option<i64>,
     locked: Vec<usize>,
 }
@@ -320,7 +321,11 @@ impl Drawings {
     }
 
     pub fn attach(&mut self, id: usize) {
-        if id < self.marks.len() && !self.presentation.is_text(id) && !self.attached.contains(&id) {
+        if !self.attachments_blocked
+            && id < self.marks.len()
+            && !self.presentation.is_text(id)
+            && !self.attached.contains(&id)
+        {
             self.record_change();
             self.attached.push(id);
             self.draft_as_of_ms = None;
@@ -427,7 +432,10 @@ impl Drawings {
             }
             self.marks[id] = mark;
             // Re-editing a sent copy is one undoable change, including attachment.
-            if self.agent_source(id).is_some() && !self.attached.contains(&id) {
+            if !self.attachments_blocked
+                && self.agent_source(id).is_some()
+                && !self.attached.contains(&id)
+            {
                 self.attached.push(id);
             }
             if self.attached.contains(&id) {
@@ -530,8 +538,13 @@ impl Drawings {
         self.presentation = state.presentation;
         self.marks = state.marks;
         self.selected = state.selected;
-        self.attached = state.attached;
-        self.draft_as_of_ms = state.draft_as_of_ms;
+        if self.attachments_blocked {
+            self.attached.clear();
+            self.draft_as_of_ms = None;
+        } else {
+            self.attached = state.attached;
+            self.draft_as_of_ms = state.draft_as_of_ms;
+        }
         self.locked = state.locked;
     }
 }

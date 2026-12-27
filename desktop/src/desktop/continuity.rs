@@ -136,8 +136,14 @@ impl Session {
             .continuity
             .online()
             .and_then(|draft| draft.data.draft.discussion.as_ref());
-        let Some(chart) = &self.chart else {
-            return saved.cloned();
+        let Some(chart) = self.draft_chart(cx) else {
+            return saved
+                .filter(|draft| {
+                    draft
+                        .supported_key()
+                        .is_none_or(|key| !self.market.has_restored_chart(key))
+                })
+                .cloned();
         };
         let chart = chart.read(cx);
         let marks = chart.drawings.snapshot();
@@ -173,6 +179,8 @@ impl Session {
     }
 
     fn capture_live_chart(&mut self, cx: &App) -> bool {
+        let companion = self.companion_chart(cx).cloned();
+        let draft_chart = self.draft_chart(cx).cloned();
         let (Some(state), Some(chart)) = (self.continuity.online_mut(), &self.chart) else {
             return false;
         };
@@ -184,15 +192,27 @@ impl Session {
         let selection_changed = workspace.active_key() != Some(key);
         workspace.active_instrument = key.instrument;
         workspace.active_interval_ms = Some(key.interval.ms());
-        let saved = workspace.charts.entry(key).or_default();
-        let hidden = self.agent_layer.hidden.contains(&key);
-        let layer_changed = saved.agent_hidden != hidden;
-        saved.agent_hidden = hidden;
-        let chart_changed = saved.update(chart);
-        if selection_changed || chart_changed || layer_changed {
+        let mut changed = selection_changed || workspace.pair != self.market.pair;
+        workspace.pair = self.market.pair;
+        for chart in std::iter::once(chart).chain(
+            companion
+                .iter()
+                .chain(draft_chart.iter())
+                .map(|chart| chart.read(cx)),
+        ) {
+            let Some(key) = chart.market_key() else {
+                continue;
+            };
+            let saved = workspace.charts.entry(key).or_default();
+            let hidden = self.agent_layer.hidden.contains(&key);
+            changed |= saved.agent_hidden != hidden;
+            saved.agent_hidden = hidden;
+            changed |= saved.update(chart);
+        }
+        if changed {
             state.generation += 1;
         }
-        selection_changed || chart_changed || layer_changed
+        changed
     }
 }
 
@@ -229,6 +249,12 @@ impl Desktop {
                     Ok((store, state)) => {
                         let text = state.draft.text.clone();
                         s.watch.restore_read_follow_ups(&state.read_follow_ups);
+                        s.market.pair = state.chart_workspace.pair.filter(|pair| {
+                            state
+                                .chart_workspace
+                                .active_key()
+                                .is_some_and(|key| pair.other(key.interval).is_some())
+                        });
                         s.continuity = Continuity::Ready(Box::new(StoredDraft::new(store, state)));
                         s.field.update(cx, |field, cx| {
                             field.set_text(text, cx);
@@ -258,6 +284,10 @@ impl Desktop {
         session.clear_resolved_market_notice(cx);
         let draft_changed = session.capture_draft(cx);
         let chart_changed = session.capture_live_chart(cx);
+        let owner = session
+            .draft_discussion(cx)
+            .and_then(|draft| draft.supported_key());
+        session.market.update_attachment_scope(owner, cx);
         if draft_changed || chart_changed {
             self.save_draft(index, cx);
         }
@@ -291,6 +321,14 @@ impl Desktop {
         let Some(state) = session.continuity.online_mut() else {
             return false;
         };
+        if session.market.pair.is_some() {
+            if state.data.chart_workspace.layout == layout {
+                return false;
+            }
+            state.data.chart_workspace.layout = layout;
+            state.generation += 1;
+            return true;
+        }
         let saved = state.data.chart_workspace.charts.entry(key).or_default();
         if saved.layout == Some(layout) {
             return false;
@@ -313,6 +351,7 @@ impl Desktop {
             })
             .or_else(|| session.saved_chart_key());
         let layout = key
+            .filter(|_| session.market.pair.is_none())
             .and_then(|key| session.saved_workspace_layout(key))
             .or_else(|| {
                 session
@@ -337,7 +376,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let s = &mut self.sessions[index];
-        if let Some(chart) = &s.chart {
+        if let Some(chart) = s.draft_chart(cx) {
             chart.update(cx, |chart, cx| {
                 if let Some(&mark) = chart.drawings.attached.get(attachment) {
                     chart.drawings.detach(mark);
@@ -646,13 +685,14 @@ impl Desktop {
         self.sync_draft(index, cx);
         let s = &mut self.sessions[index];
         let composing = s.field.read(cx).edits().1;
+        let draft_chart = s.draft_chart(cx).cloned();
         let state = s.continuity.online_mut()?;
         let (pending, clear_draft) = state.data.reconcile_receipt(request, composing)?;
         state.generation += 1;
         state.send_errors.remove(&request);
         if clear_draft {
             s.field.update(cx, |f, cx| f.set_text("", cx));
-            if let Some(chart) = &s.chart {
+            if let Some(chart) = draft_chart {
                 chart.update(cx, |chart, cx| {
                     chart.drawings.clear_attachments();
                     cx.notify();

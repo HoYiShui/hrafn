@@ -66,11 +66,52 @@ impl ReplayClock {
     }
 }
 
+struct ReplayCompanion {
+    key: ChartKey,
+    source: Option<Vec<Candle>>,
+    preferences: Option<crate::chart::ChartPreferences>,
+    entity: Option<Entity<Chart>>,
+    second: bool,
+}
+
+impl ReplayCompanion {
+    fn update_at_cutoff(&mut self, cutoff: i64, cx: &mut Context<Desktop>) {
+        let Some(source) = &self.source else { return };
+        let closed = source
+            .partition_point(|bar| bar.time.as_millisecond() + self.key.interval.ms() <= cutoff);
+        if let Some(entity) = &self.entity {
+            entity.update(cx, |chart, cx| {
+                chart
+                    .bars
+                    .extend_from_slice(&source[chart.bars.len()..closed]);
+                chart.follow_replay_cursor(cutoff);
+                cx.notify();
+            });
+        } else if closed > 0 {
+            let mut chart = Chart::new_market_chart(self.key, source[..closed].to_vec(), cutoff);
+            if let Some(preferences) = self.preferences {
+                chart.restore_preferences(preferences);
+            }
+            chart.reset();
+            chart.can_edit_drawings = false;
+            chart.replaying = true;
+            self.entity = Some(Desktop::create_chart(chart, None, cx));
+        }
+    }
+}
+
 pub(super) struct TradeReplay {
     clock: ReplayClock,
     pub(super) chart: Entity<Chart>,
+    companion: Option<ReplayCompanion>,
     playback: Option<Task<()>>,
     previous_focus: Option<FocusHandle>,
+}
+
+impl TradeReplay {
+    pub(super) fn companion_entity(&self) -> Option<&Entity<Chart>> {
+        self.companion.as_ref()?.entity.as_ref()
+    }
 }
 
 impl Desktop {
@@ -115,15 +156,60 @@ impl Desktop {
             Chart::new_market_chart(key, clock.visible_bars().to_vec(), clock.cursor_ms);
         chart.restore_preferences(live.preferences());
         chart.reset();
+        chart.can_edit_drawings = false;
         chart.replaying = true;
+        let companion = session.pair_key(cx).map(|key| {
+            let mut companion = ReplayCompanion {
+                key,
+                source: None,
+                preferences: None,
+                entity: None,
+                second: session
+                    .market
+                    .pair
+                    .is_some_and(|pair| pair.is_second(key.interval)),
+            };
+            if let Some(live) = session.companion_chart(cx) {
+                let live = live.read(cx);
+                companion.source = Some(live.bars.clone());
+                companion.preferences = Some(live.preferences());
+            }
+            companion.update_at_cutoff(clock.cursor_ms, cx);
+            companion
+        });
+        self.clear_pair_pointer(cx);
         self.trade_replay = Some(TradeReplay {
             clock,
             chart: Self::create_chart(chart, None, cx),
+            companion,
             playback: None,
             previous_focus: window.focused(cx),
         });
         window.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    pub(super) fn refresh_replay_companion(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.current != index {
+            return;
+        }
+        let Some(replay) = &mut self.trade_replay else {
+            return;
+        };
+        let Some(companion) = &mut replay.companion else {
+            return;
+        };
+        if companion.source.is_some() {
+            return;
+        }
+        if let Some(chart) = self.sessions[index].companion_chart(cx)
+            && chart.read(cx).market_key() == Some(companion.key)
+        {
+            let chart = chart.read(cx);
+            companion.source = Some(chart.bars.clone());
+            companion.preferences = Some(chart.preferences());
+            companion.update_at_cutoff(replay.clock.cursor_ms, cx);
+        }
     }
 
     fn step_trade_replay(&mut self, cx: &mut Context<Self>) {
@@ -137,6 +223,9 @@ impl Desktop {
                 chart.follow_replay_cursor(replay.clock.cursor_ms);
                 cx.notify();
             });
+            if let Some(companion) = &mut replay.companion {
+                companion.update_at_cutoff(replay.clock.cursor_ms, cx);
+            }
             self.refresh_chart_fills(cx);
         }
         if let Some(replay) = &mut self.trade_replay
@@ -166,7 +255,7 @@ impl Desktop {
         cx.notify();
     }
 
-    fn exit_trade_replay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn exit_trade_replay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(replay) = self.trade_replay.take() {
             window.focus(
                 &replay.previous_focus.unwrap_or_else(|| self.focus.clone()),
@@ -187,6 +276,7 @@ impl Desktop {
     pub(in crate::desktop) fn render_trade_replay(
         &self,
         replay: &TradeReplay,
+        width: Pixels,
         cx: &Context<Self>,
     ) -> AnyElement {
         let p = Palette::get(cx);
@@ -301,18 +391,83 @@ impl Desktop {
                                     )
                                 }),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_hidden()
-                                .child(replay.chart.clone()),
-                        )
+                        .child(self.render_replay_charts(replay, width, cx))
                         .child(self.fill_review(&replay.chart, true, cx))
                         .children(self.appearance_dialog(cx)),
                 ),
             )
             .into_any_element()
+    }
+
+    fn render_replay_charts(&self, replay: &TradeReplay, width: Pixels, cx: &App) -> Div {
+        let Some(companion) = &replay.companion else {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(replay.chart.clone());
+        };
+        let p = Palette::get(cx);
+        let primary = replay.chart.read(cx).market_key().unwrap().interval;
+        let panel = |interval: Interval, entity: Option<&Entity<Chart>>, clock: bool| {
+            let mut panel = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                .border_1()
+                .border_color(rgb(if clock { p.accent } else { p.border }))
+                .child(
+                    row()
+                        .px(px(8.))
+                        .h(px(26.))
+                        .flex_shrink_0()
+                        .gap(px(8.))
+                        .child(interval.label())
+                        .when(clock, |header| header.child("步进周期")),
+                );
+            if let Some(entity) = entity {
+                panel = panel.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(entity.clone()),
+                );
+            } else {
+                let status = if companion.source.is_some() {
+                    "截止前无已收盘 K 线"
+                } else {
+                    "该周期行情暂未就绪"
+                };
+                panel = panel.child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(rgb(p.muted))
+                        .child(status),
+                );
+            }
+            panel
+        };
+        let primary = panel(primary, Some(&replay.chart), true);
+        let secondary = panel(companion.key.interval, companion.entity.as_ref(), false);
+        let ordered = if companion.second {
+            [primary, secondary]
+        } else {
+            [secondary, primary]
+        };
+        row()
+            .flex_1()
+            .min_h_0()
+            .items_stretch()
+            .gap(px(4.))
+            .when(width < px(850.), |row| row.flex_col())
+            .children(ordered)
     }
 
     pub(in crate::desktop) fn fill_review(
