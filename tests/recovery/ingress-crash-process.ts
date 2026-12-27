@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
-import { database_operations } from "../../src/store/db-operations.js";
 import type { DbReply, DbRequest, WorkerOptions } from "../../src/store/db-protocol.js";
-import { serve_database } from "../../src/store/db-service.js";
 import { event, general } from "./ingress-fixtures.js";
 
 type Cut = "before_commit" | "after_commit";
@@ -37,6 +35,9 @@ if (isMainThread && process.send) {
 } else if (parentPort) {
   const port = parentPort;
   const { database, cut }: CrashWorkerOptions = workerData;
+  const [{ database_operations }, { serve_database }] = await Promise.all([
+    import("../../src/store/db-operations.js"), import("../../src/store/db-service.js"),
+  ]);
   const operation = database_operations.record_inbound_event;
   await serve_database(port, database, {
     ...database_operations,

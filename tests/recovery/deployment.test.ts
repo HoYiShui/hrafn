@@ -14,7 +14,8 @@ import { chat_id, create_telegram_fixture_for_tests } from "../scenarios/telegra
 
 const samples = new URL("../../ops/systemd/", import.meta.url);
 const receipt = z.object({ kind: z.literal("accepted"), event_ref: z.string(), scope_ref: z.string() });
-const subprocess_env = { TMPDIR: process.env.TMPDIR, TSX_DISABLE_CACHE: "1" };
+// Let isolated Core restarts reuse the test runner's TypeScript transforms.
+const subprocess_env = { TMPDIR: tmpdir() };
 
 function read_sample_for_tests(name: string) {
   return readFileSync(new URL(name, samples), "utf8");

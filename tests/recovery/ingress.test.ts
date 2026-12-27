@@ -8,12 +8,13 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { get_inbound_receipt, record_inbound_event, type InboundReceipt, type IngressAuthorization } from "../../src/runtime/ingress.js";
 import { open_database } from "../../src/store/db.js";
+import { initialize_connection } from "../../src/store/db-connection.js";
 import { event, general } from "./ingress-fixtures.js";
 
 const session = { ...general, scope_ref: "session-scope" };
 const other_user = { ...general, principal: { ...general.principal, id: "another-user" } };
 
-async function open_inbox_for_tests(t: TestContext) {
+async function seed_inbox_for_tests(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "hrafn-inbox-test-"));
   const path = join(dir, "inbox.sqlite");
   const clients = new Set<ReturnType<typeof open_database>>();
@@ -38,15 +39,19 @@ async function open_inbox_for_tests(t: TestContext) {
     assert.ok(!closing, "Inbox fixture closed while opening the database");
     return client;
   };
-  const db = await open();
   sql = new DatabaseSync(path);
-  sql.exec(`PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;
-    INSERT INTO conversation_scopes VALUES ('general', 'general', NULL, 0);
+  await initialize_connection(sql, 5000);
+  sql.exec(`INSERT INTO conversation_scopes VALUES ('general', 'general', NULL, 0);
     INSERT INTO trading_systems VALUES ('system', 'Synthetic', 'draft', 0, 0);
     INSERT INTO trading_sessions (id, system_id, status, route_json, schema_version, created_at)
     VALUES ('session', 'system', 'active', '{}', 1, 0);
     INSERT INTO conversation_scopes VALUES ('session-scope', 'session', 'session', 0);`);
-  return { path, db, sql, open };
+  return { path, sql, open };
+}
+
+async function open_inbox_for_tests(t: TestContext) {
+  const fixture = await seed_inbox_for_tests(t);
+  return { ...fixture, db: await fixture.open() };
 }
 
 test("receipts survive equivalent redelivery and sequence each scope independently", async (t) => {
@@ -252,11 +257,10 @@ test("process SIGKILL leaves zero pairs before commit and one pair after commit"
   for (let round = 1; round <= 5; round++) {
     for (const cut of ["before_commit", "after_commit"]) {
       await t.test(`${cut} round ${round}`, { timeout: 10_000 }, async (t) => {
-        const { path, db, sql, open } = await open_inbox_for_tests(t);
-        await db.close();
+        const { path, sql, open } = await seed_inbox_for_tests(t);
         sql.close();
         const child = fork(new URL("./ingress-crash-process.ts", import.meta.url), [path, cut], {
-          execArgv: ["--import", "tsx"], env: {}, stdio: ["ignore", "ignore", "inherit", "ipc"],
+          execArgv: ["--import", "tsx"], env: { TMPDIR: tmpdir() }, stdio: ["ignore", "ignore", "inherit", "ipc"],
         });
         const exit = once(child, "exit");
         t.after(async () => {
@@ -271,7 +275,7 @@ test("process SIGKILL leaves zero pairs before commit and one pair after commit"
         assert.equal(child.kill("SIGKILL"), true);
         assert.deepEqual(await exit, [null, "SIGKILL"]);
 
-        const reopened = await open();
+        const [reopened, peer] = await Promise.all([open(), open()]);
         using snapshot = new DatabaseSync(path, { readOnly: true });
         const committed = cut === "after_commit" ? 1 : 0;
         assert.equal(snapshot.prepare("SELECT count(*) AS count FROM inbox_events").get()?.count, committed);
@@ -281,7 +285,6 @@ test("process SIGKILL leaves zero pairs before commit and one pair after commit"
         const original = await get_inbound_receipt(reopened, general, event.source_event_id);
         if (cut === "before_commit") assert.deepEqual(original, { kind: "not_found" });
         else assert.equal(original.kind, "accepted");
-        const peer = await open();
         const [retry, duplicate] = await Promise.all([
           record_inbound_event(reopened, general, event),
           record_inbound_event(peer, general, event),
