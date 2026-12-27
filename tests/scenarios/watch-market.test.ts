@@ -1274,6 +1274,21 @@ for (const public_candles of [false, true]) test(`Cross-interval close Watch thr
   await restart_core_for_tests(hit + 13_000, { wait_for_today: false });
   assert.equal(wakes(), 1);
   assert.equal(checks().length, public_candles ? 2 : 3);
+  const cross_frames = process.env.HRAFN_CROSS_INTERVAL_FRAMES;
+  if (public_candles && cross_frames) {
+    const replay = await start_watch_control_replay_for_tests(t, f, [session_ref], cross_frames);
+    await replay.until(s => s.ready, "original Session ready after Core restart");
+    await replay.inspect("button,toggle-watch");
+    await replay.until(s => s.watch_controls.includes("watch-observations"), "cross-interval reminders loaded");
+    await replay.inspect("shot,01-reminders", "button,watch-observations");
+    const link = "watch-source-" + watch_ref;
+    await replay.until(s => s.watch_controls.includes(link), "cross-interval source control available");
+    await replay.inspect("shot,02-watch", "button," + link);
+    await replay.until(s => s.dialogue_target === event_ref, "cross-interval Watch returned to the exact original request");
+    await replay.inspect("shot,03-original");
+    assert.deepEqual(replay.requests, []);
+    await replay.finish();
+  }
   if (!public_candles) {
     const missed = hit + 2 * hour;
     await restart_core_for_tests(missed + 71_000, { wait_for_today: false });
