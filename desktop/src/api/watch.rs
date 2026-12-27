@@ -127,6 +127,9 @@ pub(crate) struct CloseLeg {
     pub instrument: String,
     pub close_time_ms: i64,
     pub close: String,
+    pub venue: Option<String>,
+    pub network: Option<String>,
+    pub basis: Option<String>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]

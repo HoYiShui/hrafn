@@ -311,7 +311,7 @@ impl Chart {
     }
 
     fn linked_time(&self) -> Option<i64> {
-        self.located_time_ms.or_else(|| {
+        self.located_close_ms.or(self.located_time_ms).or_else(|| {
             if self.hover.is_some() {
                 return None;
             }
@@ -324,6 +324,13 @@ impl Chart {
     }
 
     fn get_linked_candle(&self, time: i64) -> Option<Candle> {
+        if self.located_close_ms == Some(time) {
+            let open = time - self.interval_ms;
+            return self
+                .visible_bars((open as f64, open as f64))
+                .first()
+                .copied();
+        }
         let open = self.linked_slot(time);
         if self.replaying && open + self.interval_ms > self.as_of_ms {
             return None;
@@ -378,6 +385,7 @@ impl Chart {
                         "time_ms": reading.ms,
                         "candle_ms": reading.bar.map(|bar| bar.time.as_millisecond()),
                         "price": reading.price.map(|(_, value)| value),
+                        "ohlc": reading.bar.map(|bar| [bar.open, bar.high, bar.low, bar.close]),
                     })
                 })
         }
@@ -572,7 +580,9 @@ impl Chart {
         let last = self.displayed_last_candle();
         let last_closed = self.bars.last().unwrap();
         let last_y = a.price.at(last.close);
-        let show_last = self.settings.last_price && (top..=bottom).contains(&last_y);
+        let show_last = self.settings.last_price
+            && (top..=bottom).contains(&last_y)
+            && (self.located_close_ms.is_none() || reading.is_none());
         let bounded_y = |y: f32| y.clamp(top + 10., bottom - 10.);
         let cursor_price = reading.and_then(|r| r.price.filter(|(y, _)| a.contains((r.x, *y))));
         let cursor_y = cursor_price.map(|(y, _)| bounded_y(y));

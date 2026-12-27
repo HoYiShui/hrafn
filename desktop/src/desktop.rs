@@ -73,12 +73,13 @@ struct HistoryChart {
     telegram: bool,
     live_key: Option<ChartKey>,
     request: Uuid,
-    mark: Annotation,
+    mark: Option<Annotation>,
     as_of_ms: i64,
     window_cutoff_ms: i64,
     retry: Option<(Discussion, Option<Annotation>)>,
     chart: Option<Entity<Chart>>,
     error: Option<String>,
+    watch_close: Option<watch::CloseView>,
 }
 
 enum SessionOrigin {
@@ -395,6 +396,7 @@ impl Desktop {
         self.source = Default::default();
         self.cancel_chart_interaction(cx);
         self.sync_workspace(cx);
+        self.close_watch_candles(cx);
         self.clear_pair_pointer(cx);
         let previous = &mut self.sessions[self.current];
         previous.cancel_market_requests(cx);
@@ -498,6 +500,7 @@ impl Desktop {
         }
         self.cancel_chart_interaction(cx);
         self.clear_pair_pointer(cx);
+        self.close_watch_candles(cx);
         let session = &mut self.sessions[index];
         let (row, watch_source) = match origin {
             SnapshotOrigin::Message(row) => (Some(row), None),
@@ -539,12 +542,13 @@ impl Desktop {
                 .is_some_and(Message::is_telegram),
             live_key,
             request,
-            mark,
+            mark: Some(mark),
             as_of_ms: discussion.as_of_ms,
             window_cutoff_ms: discussion.as_of_ms,
             retry: None,
             chart,
             error,
+            watch_close: None,
         });
         let width = window.viewport_size().width;
         // Keep the reader's logical top row when reflowing long history. Only the
@@ -619,7 +623,9 @@ impl Desktop {
         ) else {
             return;
         };
-        let mark = snapshot.mark;
+        let Some(mark) = snapshot.mark else {
+            return;
+        };
         let task = cx.background_spawn(async move {
             let result = client.get_discussion_candles(&discussion, mark);
             (result, discussion)
@@ -656,6 +662,9 @@ impl Desktop {
     }
 
     fn restore_chart(&mut self, cx: &mut Context<Self>) {
+        if self.close_watch_candles(cx) {
+            return;
+        }
         let session = &mut self.sessions[self.current];
         if let Some(snapshot) = session.history_chart.take()
             && let Some(key) = session.chart.as_ref().and_then(|c| c.read(cx).market_key())

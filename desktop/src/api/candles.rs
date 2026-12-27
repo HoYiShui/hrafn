@@ -43,7 +43,7 @@ impl Interval {
             .find(|interval| interval.ms() == ms)
     }
 
-    pub(super) fn from_label(label: &str) -> Option<Self> {
+    pub(crate) fn from_label(label: &str) -> Option<Self> {
         [Self::M15, Self::H1, Self::H4, Self::D1]
             .into_iter()
             .find(|interval| interval.label() == label)
@@ -149,7 +149,7 @@ impl CandleWarmup {
 }
 
 impl Client {
-    pub(super) fn candle_history(
+    pub(crate) fn candle_history(
         &self,
         key: ChartKey,
         as_of_ms: Option<i64>,

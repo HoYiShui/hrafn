@@ -271,6 +271,7 @@ impl Desktop {
                     .text_color(rgb(if unread { p.accent } else { p.muted }))
                     .child(caption),
             )
+            .children(panel.close_chart_button(item, index, desktop, p))
             .child(
                 button(p, format!("watch-open-{message}"), false)
                     .h(px(24.))

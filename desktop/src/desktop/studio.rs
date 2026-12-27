@@ -239,6 +239,15 @@ impl Desktop {
     pub(super) fn chart_studio(&self, width: Pixels, cx: &Context<Self>) -> AnyElement {
         let p = Palette::get(cx);
         let s = &self.sessions[self.current];
+        if let Some(view) = s
+            .history_chart
+            .as_ref()
+            .and_then(|snapshot| snapshot.watch_close.as_ref())
+        {
+            return self
+                .render_watch_close_charts(view, width, cx)
+                .into_any_element();
+        }
         let Some(entity) = s.visible_chart() else {
             let mut panel = row()
                 .flex_1()
@@ -252,7 +261,7 @@ impl Desktop {
                 panel = panel
                     .child("历史快照")
                     .child(cutoff_label(snapshot.as_of_ms))
-                    .child(levels(p, snapshot.mark))
+                    .children(snapshot.mark.map(|mark| levels(p, mark)))
                     .child(
                         snapshot
                             .error

@@ -218,6 +218,7 @@ impl Desktop {
         {
             return;
         }
+        self.close_watch_candles(cx);
         self.sessions[index].watch.open = false;
         self.workspace.return_to_chat(window.viewport_size().width);
         self.sessions[index].conversation.source_jump = Some(SourceJump {

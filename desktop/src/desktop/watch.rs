@@ -22,6 +22,8 @@ use super::{
 };
 
 mod chart_origin;
+mod close_charts;
+pub(super) use close_charts::CloseView;
 mod control;
 mod execution;
 #[path = "watch_inbox.rs"]
@@ -50,6 +52,7 @@ pub(super) struct WatchPanel {
     scroll: ListState,
     expanded: HashSet<RecordId>,
     today_source: Option<TodaySource>,
+    close_read: Option<close_charts::CloseRead>,
     inbox: inbox::Inbox,
     controls: control::Controls,
 }
@@ -88,6 +91,7 @@ impl Default for WatchPanel {
             scroll: ListState::new(0, ListAlignment::Top, px(160.)),
             expanded: HashSet::new(),
             today_source: None,
+            close_read: None,
             inbox: Default::default(),
             controls: Default::default(),
         }
@@ -178,6 +182,7 @@ impl WatchPanel {
     fn clear_content(&mut self) {
         self.last = None;
         self.today_source = None;
+        self.close_read = None;
         self.drawings.clear();
         self.scroll.reset(0);
         self.expanded.clear();
@@ -514,9 +519,14 @@ impl Desktop {
                 }
                 let inaccessible = matches!(result, Err(WatchReadError::Inaccessible(_)));
                 if inaccessible {
+                    if foreground {
+                        app.close_watch_candles(cx);
+                    }
+                    let session = &mut app.sessions[index];
                     session.revoke_conversation_access();
                     session.history_error = Some("当前无权读取会话".into());
                 }
+                let session = &mut app.sessions[index];
                 let changed = match &result {
                     Ok(next) => {
                         !matches!(session.watch.read, ReadState::Idle)
@@ -533,6 +543,9 @@ impl Desktop {
                     session.watch.record_background_snapshot(snapshot);
                 } else {
                     session.watch.apply_read(result, Timestamp::now());
+                }
+                if foreground && changed {
+                    app.check_watch_candles_access(cx);
                 }
                 if inaccessible || (foreground && changed) {
                     app.refresh_follow_up_rows(index, cx);
@@ -943,6 +956,7 @@ fn render_record(
         let actions = row()
             .flex_wrap()
             .gap(px(4.))
+            .children(panel.close_chart_button(item, session, desktop, p))
             .children(
                 item.event
                     .checks

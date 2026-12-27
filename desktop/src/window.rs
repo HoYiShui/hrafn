@@ -78,7 +78,7 @@ macro_rules! window_replay_fixture {
     };
     ($desktop:ident) => {
         impl $desktop {
-            pub(crate) fn inspect_chart_for_replay(&self, window: AnyWindowHandle, cx: &App) {
+            pub(crate) fn inspect_chart_for_replay(&self, window: &Window, cx: &App) {
                 #[cfg(feature = "progress-replay")]
                 let copied = cx.try_global::<crate::desktop::replay::ReplayClipboard>().map(|c| c.0.as_str());
                 #[cfg(not(feature = "progress-replay"))]
@@ -202,14 +202,18 @@ macro_rules! window_replay_fixture {
                 state["reference"] = reference;
                 state["decision_chart"] = serde_json::json!(decision.map(|(state, _)| state));
                 state["decision_controls"] = serde_json::json!(crate::window_replay::visible_controls("personal-review-link"));
-                state["window_id"] = serde_json::json!(window.window_id().as_u64());
+                state["window_id"] = serde_json::json!(window.window_handle().window_id().as_u64());
+                state["window_scale"] = serde_json::json!(window.scale_factor());
                 state["personal_today_visible"] = serde_json::json!(
                     crate::window_replay::visible_controls("personal-today")
                         .iter().any(|id| id == "personal-today")
                 );
                 #[cfg(feature = "replay-gpu")]
                 {
-                    let companion = if let Some(replay) = &self.trade_replay {
+                    let watch_close = s.history_chart.as_ref().and_then(|history| history.watch_close.as_ref());
+                    let companion = if let Some(view) = watch_close {
+                        Some(&view.companion)
+                    } else if let Some(replay) = &self.trade_replay {
                         replay.companion_entity()
                     } else if s.history_chart.is_none() {
                         s.companion_chart(cx)
@@ -225,8 +229,10 @@ macro_rules! window_replay_fixture {
                                 "forming": chart.forming_candle().is_some(),
                                 "marks": chart.drawings.marks.len(), "attached": chart.drawings.attached.len(),
                                 "pointer_ms": chart.linked_cursor.map(|(_, ms)| ms),
-                                "located_ms": chart.located_time_ms,
+                                "located_ms": chart.located_close_ms.or(chart.located_time_ms),
                                 "cursor": chart.cursor_reading_for_tests(),
+                                "axes": chart.replay_axes(),
+                                "editable": chart.can_edit_drawings,
                                 "linked_notice": chart.linked_time_notice(),
                                 "warmup": chart.warmup.map(|warmup| warmup.label()),
                                 "warmup_loading": chart.warmup_loading,
@@ -235,7 +241,8 @@ macro_rules! window_replay_fixture {
                                 "visible": chart.visible_range_ms(), "points": chart.candle_points_for_tests(),
                             })
                         };
-                        state["pair"] = serde_json::json!({"active": visible.map(inspect), "companion": inspect(companion)});
+                        let key = if watch_close.is_some() { "watch_close_charts" } else { "pair" };
+                        state[key] = serde_json::json!({"active": visible.map(inspect), "companion": inspect(companion)});
                     }
                 }
                 #[cfg(feature = "progress-replay")]
@@ -409,7 +416,7 @@ macro_rules! window_replay_fixture {
                             }
                         };
                         assert_eq!(
-                            session.history_chart.as_ref().map(|h| h.mark),
+                            session.history_chart.as_ref().and_then(|h| h.mark),
                             expected,
                             "displayed snapshot for {command}"
                         );
@@ -432,7 +439,7 @@ macro_rules! window_replay_fixture {
                                     .as_ref()
                                     .unwrap();
                                 assert_eq!(snapshot.as_of_ms, sent.as_of_ms);
-                                crate::window_replay::assert_painted_snapshot(history.mark);
+                                crate::window_replay::assert_painted_snapshot(history.mark.unwrap());
                             }
                         }
                         if arguments == "last" {
@@ -469,7 +476,7 @@ macro_rules! window_replay_fixture {
     };
     ($desktop:ident, $message:ident, $status:ident) => {
         impl $desktop {
-            pub(crate) fn inspect_chart_for_replay(&self, _: AnyWindowHandle, _: &App) {
+            pub(crate) fn inspect_chart_for_replay(&self, _: &Window, _: &App) {
                 panic!("chart inspection requires the current desktop")
             }
 
@@ -860,7 +867,7 @@ fn main() {
                     continue;
                 }
                 if command == "inspect-chart" {
-                    desktop.update(cx, |app, _, cx| app.inspect_chart_for_replay(handle, cx)).unwrap();
+                    desktop.update(cx, |app, window, cx| app.inspect_chart_for_replay(window, cx)).unwrap();
                     continue;
                 }
                 if let Some(assertion) = command.strip_prefix("nav,") {
