@@ -44,6 +44,21 @@ macro_rules! window_replay_fixture {
                         assert!(focus.is_focused(window), "{detail} focus");
                     }
                     "active" => assert_eq!(self.navigation_title(self.current), detail),
+                    "draft" => assert_eq!(self.sessions[self.current].field.read(cx).committed(), detail),
+                    "group" => {
+                        let (name, group) = detail.split_once(',').unwrap();
+                        let i = (0..self.sessions.len()).find(|&i| self.navigation_title(i) == name).unwrap();
+                        assert_eq!(self.navigation_metadata(i).and_then(|entry| entry.group.as_deref()).unwrap_or(""), group);
+                    }
+                    "shown" | "offscreen" => {
+                        let i = self.visible_navigation_sessions(cx).into_iter().position(|i| self.navigation_title(i) == detail).unwrap();
+                        let scroll = &self.navigation.scroll;
+                        let row = scroll.bounds_for_item(i).expect("laid out navigation row");
+                        let view = scroll.bounds();
+                        let y = scroll.offset().y;
+                        let fully_visible = row.top() + y >= view.top() - px(1.) && row.bottom() + y <= view.bottom() + px(1.);
+                        assert_eq!(fully_visible, kind == "shown", "row {detail}, {row:?}, {view:?}, {y:?}");
+                    }
                     "sidebar" => assert_eq!(self.workspace.sidebar_visible(), detail == "visible"),
                     "chart-focus" => assert_eq!(self.workspace.is_chart_focused(), detail == "on"),
                     "status" => {
