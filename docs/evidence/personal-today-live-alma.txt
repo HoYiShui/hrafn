@@ -1,0 +1,4 @@
+Alma (com.yetone.alma)
+window: Alma [0]
+screenshot: FAILED (CUError(code: "internal", message: "No SCWindow with id 0 (was the window closed?)", hint: nil))
+snapshot: s_2026-12-27T170529Z  elements: 0

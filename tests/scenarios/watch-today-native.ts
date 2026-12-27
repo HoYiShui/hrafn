@@ -97,5 +97,5 @@ export function start_watch_today_native_for_tests(t: TestContext, core: Core, f
     await stop();
     window = launch("after-restart");
   }
-  return { inspect, until, open_today, show_controls, restart, stop };
+  return { inspect, until, open_today, show_controls, restart, stop, get pid() { return window.child.pid; } };
 }

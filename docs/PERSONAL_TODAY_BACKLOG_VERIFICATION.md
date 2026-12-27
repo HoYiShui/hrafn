@@ -24,6 +24,54 @@
 
 进程回归只在隔离 Core 和 SQLite 工作线程预加载固定 `Date`，每次重启更换回放时点。HTTP、进程退出和等待使用自然计时。Watch 回归沿用原夹具，在 `start_core` 所在进程推进 `Date`，SQLite 工作线程继续使用自然时间，行情是合成数据。原有自然时钟用例另外验证了真实秒级审批截止，以及通过回拨临时状态游标构造的离线恢复。这些用例提供可重放的时段证据。自然连续多日、设备休眠、原生窗口、系统通知权限和送达仍需各自的验收。此次只改 Core 调度，复跑没有启动桌面或外部投递通道，未改系统时钟。
 
+## 自然时间分钟级复验
+
+独立 Core 进程使用临时 SQLite、配置目录及回环端口。通过现有 Today 设置接口安排接下来两个不同分钟的晨报和晚报，静默覆盖停机和恢复。复议待确认项由原会话的 HTTP 命令生成，原定截止时间设在两个简报时点之间。复跑保留系统时钟、Node `Date` 和持久游标的自然推进。只在需要落盘对账时读取 `.briefings.json`。普通测试默认跳过这一项，显式开启后约需四分钟。
+
+```sh
+set -o pipefail
+mise exec -- pnpm install --offline --frozen-lockfile
+HRAFN_LIVE_TODAY=1 NODE_NO_WARNINGS=1 mise exec -- node --import tsx --test \
+  --test-reporter=tap tests/recovery/today-live.test.ts | tee /tmp/hrafn-today-live.tap
+```
+
+2026-12-28 本机时间（UTC+08:00），基线 `eb419f4` 的隔离 Core 在同一回环端口 `50620` 完成三次启动。原始 HTTP 响应、进程 PID、退出状态和持久状态快照见 [Core TAP](evidence/personal-today-live-core.tap)。
+
+| 本机时间 | 实际观测 |
+| --- | --- |
+| 01:05:54.990–01:05:55.075 | 设静默 01:05–01:09、晨报 01:07、晚报 01:08，周复盘安排到周四。原会话审批 `due`，重要通知 ID 1，HTTP 已读至 1。PID 68745 收到 `SIGTERM` 后以 0 退出。 |
+| 01:07:00、01:07:30、01:08:00 | 停机依次跨过晨报、审批截止、晚报。01:08:00.893 回环连接拒绝，持久文件解析结果与停机时相同。 |
+| 01:08:06.030–01:08:06.103 | PID 72175 重启。确认项从 `due` 转为 `expired`，在静默中独立新增重要通知 ID 2。仍只有 ID 1、2，已读至 1，待释放计数 `1 / 1 / 0`。ID 1 的旧反馈返回 409，ID 2 的「不相关」返回 200。 |
+| 01:09:06.046–01:09:06.198 | 静默在 01:09 自然结束，下一次生产心跳只新增 ID 3「恢复检查 · 合并补报」，晨报 1 次、晚报 1 次、周复盘 0 次，清空待释放状态。补报未重复引用已单独展示的审批。HTTP「有用」和已读至 3 均返回 200，随后正常停机。 |
+| 01:09:09.140–01:09:09.188 | PID 74835 启动并完成一次新心跳，HTTP 仍是 ID 3、2、1，保留 ID 3「有用」、ID 2「不相关」、已读至 3。最后正常退出。Watch、订单尝试、非 HTTP Outbox 均为 0。 |
+
+如需连同原生展示和提交入口复跑，先用 Computer Use 查看本机 Alma，再构建并连接本工作树的后台窗口。锁屏时用 Metal 记录 GPUI 客户区事件和渲染，窗口请求仍指向本次隔离 Core。`HRAFN_LIVE_TODAY_CU=1` 会在 Metal 操作前对该窗口调用 Computer Use。`HRAFN_LIVE_TODAY_FRAMES` 指向一个新目录。
+
+```sh
+set -o pipefail
+alma cu get_app_state com.yetone.alma
+(cd desktop && CARGO_PROFILE_DEV_DEBUG=0 mise exec -- cargo build --locked --offline -j 2 \
+  --example window --features replay-gpu,progress-replay)
+frames="$(mktemp -d)"
+HRAFN_LIVE_TODAY_FRAMES="$frames" HRAFN_LIVE_TODAY_CU=1 HRAFN_LIVE_TODAY=1 \
+  NODE_NO_WARNINGS=1 mise exec -- node --import tsx --test --test-reporter=tap \
+  tests/recovery/today-live.test.ts | tee /tmp/hrafn-today-live-metal.tap
+shasum -a 256 "$frames"/*/*.png
+```
+
+01:05:29，Computer Use 先探测本机 Alma。`CGSSessionScreenIsLocked=Yes`，Alma 窗口 ID 0，元素 0，ScreenCaptureKit 返回 `No SCWindow with id 0`。首次原生复验在 01:14:04 按 PID 探测时，Computer Use 尚未识别 Hrafn 窗口。增加就绪等待后的复验中，01:19:24 再次对正连接隔离 Core 的 Hrafn PID 93943 取样，同样得到窗口 ID 0、元素 0 和 `No SCWindow with id 0`。两端解锁后的实体点击和同路径对照仍待验。见 [Alma 探测](evidence/personal-today-live-alma.txt)、[Hrafn 探测](evidence/personal-today-live-hrafn.txt)和 [首次原生复验 TAP](evidence/personal-today-live-metal.tap)。
+
+| 本机时间 | 本工作树 Hrafn 原生窗口与隔离 Core |
+| --- | --- |
+| 01:11:02.500–01:14:03.683 | 启动、保存静默 01:11–01:15 和两个简报时点后干净停机。错过 01:13 和 01:14，审批在 01:13:30 到期。回环端口 `55662` 在两时点后仍拒绝连接，重启后在静默中读到独立提醒 ID 2。 |
+| 01:14:09.049 | Today 在静默中显示 ID 2 的到期证据及「不相关」，此时 1 条未读。见 [静默帧](evidence/personal-today-live-metal/before-restart/quiet-important.png)。 |
+| 01:15:04.080–01:15:24.920 | 静默结束后窗口只新增 ID 3，计数为 `1 / 1 / 0`。在窗口点「有用」及「全部标为已读」，实际 HTTP 返回 ID 3 的反馈为 `useful`，已读至 3。见 [释放帧](evidence/personal-today-live-metal/before-restart/released-catchup.png)。 |
+| 01:15:27.528–01:15:31.744 | Core 重启后的 HTTP 和重启后的窗口均读到原来的三条通知、两种反馈及已读状态。窗口显示 0 条未读。Core 正常退出，SQLite 中 Watch、订单尝试和非 HTTP Outbox 仍为 0。见 [重启帧](evidence/personal-today-live-metal/after-restart/feedback-and-read-restored.png)。 |
+
+第二轮原生复验已在 HTTP 读到唯一补报及 `1 / 1 / 0`，但窗口等待期间「刷新」控件离开可见状态，Metal 夹具按旧控件 ID 点击时退出。夹具改为在静默结束后从个人助手重开「今日」。保留 [第二轮原始失败 TAP](evidence/personal-today-live-metal-refresh-failure.tap)。
+
+此项验证分钟级自然停机、静默和重启。上文固定时钟的八日结果继续覆盖多日计数和跨周分支。自然连续多日、物理休眠及系统通知送达仍各需独立证据。
+
 ## 定向复跑
 
 从本工作树根目录运行。使用 mise 的 Node `24.13.1` 和 pnpm `10.29.2`。18 项定向测试全部通过，严格 TypeScript 检查通过。全仓检查由主会话执行。
