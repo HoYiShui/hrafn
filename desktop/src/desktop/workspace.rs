@@ -143,6 +143,16 @@ impl Workspace {
         chart_width.clamp(CHART_MIN, self.content_width(width) - DIVIDER - CHAT_MIN)
     }
 
+    // Research borrows the chart slot without changing saved pane preferences.
+    pub(super) fn research_width(&self, width: Pixels) -> Option<Pixels> {
+        self.is_wide(width).then(|| {
+            self.clamp_chart_width(
+                width,
+                self.chart_width.max(self.content_width(width) * 0.48),
+            )
+        })
+    }
+
     pub(super) fn layout(&self, width: Pixels) -> Layout {
         if !self.is_composer_visible() {
             return Layout::Single(Pane::Chart);

@@ -55,19 +55,27 @@ function candles(params) {
 }
 
 const delegated = [];
-let unconfirmed, personalReads=0;
+let unconfirmed, personalReads=0, todayMode=false, withdrawn=false;
 let analysis = null, wrongRevision = false, holdAnalysis = false, releaseAnalysis;
 const server = createServer(async (req,res) => {
   const {pathname, searchParams} = new URL(req.url, 'http://127.0.0.1');
   assert.equal(req.headers.authorization, `Bearer ${token}`);
   const send = (body, code=200) => res.writeHead(code, {'Content-Type':'application/json'}).end(JSON.stringify(body));
+  if (todayMode && pathname==='/v1/personal/today') {
+    assert.equal(req.method,'GET');
+    return send({schema_version:1,revision:3,checked_at_ms:null,now_ms:cutoff,through:0,notices:[],more:false,
+      settings:{enabled:false,morning:'08:30',evening:'20:30',weekly_day:7,quiet_start:'23:00',quiet_end:'07:00',utc_offset:480},
+      items:withdrawn?[]:[{session_ref:session,task_ref:study.task_ref,revision:study.revision,kind:'study',
+        title:'选区研究完成',detail:'BTC · 过去一年相似样本'}]});
+  }
   if (reply && pathname.endsWith('/analysis')) {
+    const sourceRef = todayMode ? 'today' : reply.event_ref;
     const source = pathname === `/v1/sessions/${session}/studies/${newer.task_ref}/analysis` ? newer : study;
     assert.equal(pathname,`/v1/sessions/${session}/studies/${source.task_ref}/analysis`);
-    const revision = source===study ? study.revision-1 : newer.revision;
+    const revision = source===study ? study.revision-(todayMode?0:1) : newer.revision;
     if (req.method==='GET') {
       assert.equal(searchParams.get('personal_ref'),personal.session_ref);
-      assert.equal(searchParams.get('source_ref'),reply.event_ref);
+      assert.equal(searchParams.get('source_ref'),sourceRef);
       assert.equal(searchParams.get('revision'),String(revision));
       if (denied) return send({},403);
       const result = {study:{...source,revision:wrongRevision?revision+1:revision},analysis:source===study?analysis:null};
@@ -80,7 +88,7 @@ const server = createServer(async (req,res) => {
     assert.equal(source,study);
     assert.equal(body.action,'start');
     assert.equal(body.revision,revision);
-    assert.deepEqual(body.personal,{personal_ref:personal.session_ref,source_ref:reply.event_ref,expected_run_ref:analysis?.run_ref??null});
+    assert.deepEqual(body.personal,{personal_ref:personal.session_ref,source_ref:sourceRef,expected_run_ref:analysis?.run_ref??null});
     if (!unconfirmed) { unconfirmed=body; return send({},503); }
     if (!delegated.length) assert.deepEqual(body,unconfirmed);
     delegated.push(body);
@@ -419,6 +427,37 @@ try {
     await until(s=>!s.study_controls.includes(id(1)) && s.messages===1);
     console.log('PASS Personal links, cold history, original chart, multiple tasks, updated revision, missing and denied targets, withdrawn links');
   });
+  todayMode=true;
+  analysis=null;
+  await replay('today',async (inspect,until)=>{
+    const action=name=>`button,study-analysis-${name}`;
+    const visible=name=>s=>s.active_scope==='general' && s.study_controls.includes(`study-analysis-${name}`);
+    await until(s=>s.personal!=null);
+    await until(s=>s.active_scope==='general' && s.messages===1,'button,personal-session');
+    await until(s=>s.study_controls.includes('study-today-0'),'button,personal-today');
+    await until(visible('start'),'button,study-today-0');
+    const question='请按首日涨跌分组。';
+    await until(visible('cancel'),`commit,${question}`,action('start'));
+    assert.equal(delegated.at(-1).question,question);
+    Object.assign(analysis,{status:'completed',code:'print(summary)',result:{result:{rows:[{'相似样本':19}]}}});
+    await until(visible('rerun'));
+    await inspect('shot,today-result',action('code'),'shot,today-code',action('size'),'shot,today-max',
+      action('size'),action('report'),'shot,today-report');
+    const chart=await until(s=>s.index===1 && s.history && s.chart?.history_mark,action('chart'));
+    assert.deepEqual(chart.chart.history_mark,rows[0].discussion.annotations[0]);
+    assert.equal(chart.dialogue_target,study.task_ref);
+    assert.deepEqual(chart.study_cited,[study.task_ref,study.revision]);
+    await inspect('shot,today-original','button,restore','button,personal-session');
+    await until(s=>s.study_controls.includes('study-today-0'),'button,personal-today');
+    await until(visible('rerun'),'button,study-today-0');
+    await inspect('resize,740,635','wait,250',action('code'),'shot,today-narrow');
+    withdrawn=true;
+    await until(s=>s.active_scope==='general' && !visible('back')(s) && /失效|来源/.test(s.study_link_notice),action('chart'));
+    await inspect('shot,today-withdrawn');
+    assert.equal(delegated.length,4);
+    console.log('PASS Today delegation, wide and narrow, original trading chart and withdrawn source');
+  });
+  todayMode=false;
   reply.study_links=links;
   await writeFile(resolve(root,'session-navigation.json'),JSON.stringify({version:1,sessions:{[`session:${session}`]:{archived:true}}}));
   await replay('archived',async (inspect,until)=>{

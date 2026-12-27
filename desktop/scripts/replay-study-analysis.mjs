@@ -17,7 +17,7 @@ const [token, session, other] = Array.from({length:3},()=>randomUUID());
 const sessions = [{session_ref:session,name:'选区研究'}, {session_ref:other,name:'另一会话'}];
 const hour = 3600000, cutoff = 499000 * hour;
 const writes = [], reads = [], processes = [], history = new Map();
-let message, study, analysis = null, denied = false, hold = false, release;
+let message, followup, study, analysis = null, denied = false, hold = false, release;
 function candles(params) {
   const requested_count = Number(params.get('limit'));
   const end = Number(params.get('as_of_ms') ?? cutoff);
@@ -43,8 +43,15 @@ const server = createServer(async (req,res)=>{
     const body = JSON.parse(data);
     if (pathname==='/v1/messages') {
       assert.equal(searchParams.get('scope'),`session:${session}`);
-      assert(!message);
       const event_ref = randomUUID();
+      if (message) {
+        assert(!followup);
+        assert.equal(body.text,'保留会话草稿');
+        assert(!('chart_context' in body));
+        followup = {...body,event_ref,session_ref:session,seq:2,received_at_ms:cutoff+2000,
+          request_id:req.headers['idempotency-key'],result:{state:'reply',text:'已收到。'}};
+        return send({schema_version:1,kind:'accepted',event_ref,seq:2,scope_ref:`session:${session}`},201);
+      }
       message = {...body,event_ref,session_ref:session,seq:1,received_at_ms:cutoff+1000,
         request_id:req.headers['idempotency-key'],result:{state:'reply',text:'研究完成。'}};
       const mark = body.discussion.annotations[0];
@@ -79,11 +86,12 @@ const server = createServer(async (req,res)=>{
   assert.equal(req.method,'GET');
   if (pathname==='/v1/sessions') return core({sessions,market_studies:true});
   if (pathname==='/v1/market/candles') return core(candles(searchParams));
-  if (message && pathname===`/v1/results/${message.request_id}`) return core({kind:'result',event_ref:message.event_ref,...message.result});
+  const reply = [message,followup].find(m=>m && pathname===`/v1/results/${m.request_id}`);
+  if (reply) return core({kind:'result',event_ref:reply.event_ref,...reply.result});
   for (const s of sessions) {
     const base = `/v1/sessions/${s.session_ref}`;
     const own = s.session_ref===session;
-    if (pathname===base+'/messages') return core({...s,messages:own && message?[message]:[],next_before:null});
+    if (pathname===base+'/messages') return core({...s,messages:own?[message,followup].filter(Boolean):[],next_before:null});
     if (pathname===base+'/studies') return denied && own ? send({},403) : core({studies:own && study?[study]:[]});
   }
   if (pathname.endsWith('/analysis')) {
@@ -174,7 +182,9 @@ try {
   const count = reads.length;
   await replay('restart',async(inspect,until)=>{
     await until(visible(study.task_ref));
-    await until(visible('cancel'),button(study.task_ref));
+    const original = await inspect('down,866,350','drag,806,350','up,806,350','assert,layout,0,540');
+    const opened = await until(visible('cancel'),button(study.task_ref));
+    assert(visible('close')(opened) && visible(study.task_ref)(opened));
     assert(reads.length>count);
     assert.equal(reads.at(-1).run_ref,writes[3].run_ref);
     assert.equal(writes.length,4);
@@ -195,8 +205,21 @@ try {
     const prior = await until(visible('latest'),button('previous'));
     assert(!['start','rerun','cancel','edit'].some(id=>visible(id)(prior)));
     assert.equal(reads.at(-1).run_ref,writes[3].run_ref);
-    await inspect('shot,07b-history',button('code'),'shot,07c-code',button('report'),'shot,07d-source');
+    const draft = '保留会话草稿';
+    const full = await inspect('click,320,780',`commit,${draft}`,'shot,07b-history',button('code'),'shot,07c-code',
+      button('size'),'shot,07c-max');
+    assert.equal(full.draft,draft);
+    assert(visible('latest')(full) && !visible(study.task_ref)(full));
+    const restored = await inspect(button('size'),button('report'),'shot,07d-source');
+    assert(visible('latest')(restored) && visible(study.task_ref)(restored));
+    assert.deepEqual(restored.workspace,original.workspace);
+    const small = await inspect('resize,740,635','wait,250',button('code'),'shot,07d-narrow-code',
+      button('report'),'shot,07d-narrow-source');
+    assert(!visible('size')(small) && visible('latest')(small));
     await until(visible('rerun'),button('latest'));
+    const wide = await inspect('resize,1350,860','wait,250','shot,07d-latest');
+    assert(visible('close')(wide) && visible(study.task_ref)(wide));
+    assert.equal(wide.draft,draft);
     assert.equal(reads.at(-1).run_ref,writes[4].run_ref);
     await until(visible('cancel'),button('rerun'));
     assert.equal(writes[5].question,writes[4].question);
@@ -207,7 +230,19 @@ try {
     await inspect('shot,07e-rerun');
     const snapshot = await until(s=>s.history && s.chart?.history_mark,button('back'));
     assert.deepEqual(snapshot.chart.history_mark,message.discussion.annotations[0]);
-    await inspect('shot,08-original');
+    assert.deepEqual(snapshot.workspace,original.workspace);
+    assert.equal(snapshot.draft,draft);
+    await until(s=>!s.history && s.chart?.bars>=100,'shot,08-original','button,restore');
+    await inspect('wait,300','shot,08-restored','assert,layout,0,540');
+    await until(visible('rerun'),button(study.task_ref));
+    const fromChat = await until(s=>s.history && s.chart?.history_mark && !visible('back')(s),'button,snapshot-0');
+    assert.deepEqual(fromChat.chart.history_mark,message.discussion.annotations[0]);
+    await until(s=>!s.history && s.chart?.bars>=100,'button,restore');
+    await until(visible('rerun'),button(study.task_ref));
+    await until(s=>followup && s.messages===2 && !s.pending_results && visible('rerun')(s),
+      button('code'),'click,320,780','key,enter');
+    await until(s=>!visible('back')(s) && !s.history,'shot,08-chat',button('close'));
+    await inspect('wait,300','shot,08-closed','assert,layout,0,540');
     await until(s=>s.index===1 && s.ready && !s.studies.length,'click,61,159');
     assert(!(await inspect('shot,09-other')).study_controls.some(id=>id.startsWith('study-analysis-')));
     await until(visible(study.task_ref),'click,62,115');

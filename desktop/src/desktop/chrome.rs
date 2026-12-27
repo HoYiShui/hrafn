@@ -22,6 +22,7 @@ impl Desktop {
         &self,
         width: Pixels,
         layout: Layout,
+        research: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -96,23 +97,37 @@ impl Desktop {
                         )
                     }),
             )
-            .when(!self.sessions[self.current].is_personal(), |bar| {
-                bar.when(self.sessions[self.current].remote.is_some(), |bar| {
-                    bar.child(
-                        titlebar_button("session-plans", "交易系统与计划", false, cx)
-                            .child("交易计划")
-                            .on_click(cx.listener(|app, _, window, cx| app.open_plans(window, cx))),
-                    )
-                    .child(
-                        titlebar_button("decision-review", "决策时间线", false, cx)
-                            .child("决策复盘")
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.open_decision_review(window, cx)
-                            })),
-                    )
-                })
-                .child(self.layout_controls(width, layout, cx))
+            .when(research, |bar| {
+                bar.child(
+                    titlebar_button("study-analysis-close", "关闭研究", false, cx)
+                        .child("关闭研究")
+                        .on_click(
+                            cx.listener(|app, _, window, cx| app.close_study_analysis(window, cx)),
+                        ),
+                )
             })
+            .when(
+                !research && !self.sessions[self.current].is_personal(),
+                |bar| {
+                    bar.when(self.sessions[self.current].remote.is_some(), |bar| {
+                        bar.child(
+                            titlebar_button("session-plans", "交易系统与计划", false, cx)
+                                .child("交易计划")
+                                .on_click(
+                                    cx.listener(|app, _, window, cx| app.open_plans(window, cx)),
+                                ),
+                        )
+                        .child(
+                            titlebar_button("decision-review", "决策时间线", false, cx)
+                                .child("决策复盘")
+                                .on_click(cx.listener(|app, _, window, cx| {
+                                    app.open_decision_review(window, cx)
+                                })),
+                        )
+                    })
+                    .child(self.layout_controls(width, layout, cx))
+                },
+            )
     }
 
     fn layout_controls(&self, width: Pixels, layout: Layout, cx: &Context<Self>) -> Div {

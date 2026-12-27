@@ -123,20 +123,24 @@ fn notify_today() {
     });
 }
 
+impl Brief {
+    pub(super) fn contains_study(&self, session: Uuid, task: Uuid, revision: u64) -> bool {
+        self.items.iter().any(|i| {
+            i.kind == "study"
+                && i.session_ref == session
+                && i.task_ref == Some(task)
+                && i.revision == Some(revision)
+        })
+    }
+}
+
 impl Desktop {
     pub(super) fn has_today_study(&self, session: Uuid, task: Uuid, revision: u64) -> bool {
         self.sessions[self.current]
             .today
             .brief
             .as_ref()
-            .is_some_and(|brief| {
-                brief.items.iter().any(|i| {
-                    i.kind == "study"
-                        && i.session_ref == session
-                        && i.task_ref == Some(task)
-                        && i.revision == Some(revision)
-                })
-            })
+            .is_some_and(|brief| brief.contains_study(session, task, revision))
     }
 
     pub(super) fn poll_today(&mut self, window: &Window, cx: &mut Context<Self>) {

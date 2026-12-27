@@ -624,6 +624,7 @@ impl Session {
         if self.is_personal()
             || self.remote.is_none()
             || self.history_chart.is_some()
+            || self.studies.analysis_open()
             || layout == Layout::Single(Pane::Chat)
         {
             return None;

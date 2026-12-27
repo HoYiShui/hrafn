@@ -39,6 +39,12 @@ pub(super) struct Studies {
     next: Option<Instant>,
 }
 
+impl Studies {
+    pub(super) fn analysis_open(&self) -> bool {
+        self.analysis.is_some()
+    }
+}
+
 impl Study {
     fn can_fold_report(&self) -> bool {
         self.status == Status::Completed

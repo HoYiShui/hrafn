@@ -35,6 +35,7 @@ pub(super) struct Workspace {
     run: Option<Analysis>,
     history: Option<Uuid>,
     preview: Preview,
+    maximized: bool,
     request: Option<Uuid>,
     writing: bool,
     pending_start: Option<PendingStart>,
@@ -60,6 +61,7 @@ impl Workspace {
             run: None,
             history: None,
             preview: Preview::Result,
+            maximized: false,
             request: None,
             writing: false,
             pending_start: None,
@@ -133,6 +135,19 @@ impl Desktop {
                 return;
             }
         };
+        if let Some(w) = &self.sessions[index].studies.analysis
+            && w.task == task
+            && w.revision == revision
+            && w.delegation
+                .as_ref()
+                .is_some_and(|d| d.session == session && d.citation == citation)
+            && self.analysis_remote(index).is_some()
+        {
+            if w.history.is_none() {
+                window.focus(&w.field.read(cx).focus().clone(), cx);
+            }
+            return;
+        }
         let mut w = Workspace::new(task, revision, window, cx);
         w.delegation = Some(Delegation {
             target,
@@ -196,6 +211,15 @@ impl Desktop {
                         return;
                     }
                     let state = &mut app.sessions[index].studies;
+                    if let Some(w) = &state.analysis
+                        && w.task == task
+                        && w.revision == revision
+                    {
+                        if w.history.is_none() {
+                            window.focus(&w.field.read(cx).focus().clone(), cx);
+                        }
+                        return;
+                    }
                     let workspace = Workspace::new(task, revision, window, cx);
                     let field = workspace.field.clone();
                     if state.offline
@@ -212,7 +236,11 @@ impl Desktop {
             })
     }
 
-    fn close_study_analysis(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::desktop) fn close_study_analysis(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(w) = self.sessions[self.current].studies.analysis.take() {
             window.focus(w.previous_focus.as_ref().unwrap_or(&self.focus), cx);
             cx.notify();
@@ -427,14 +455,24 @@ impl Desktop {
         Some((row, discussion.clone(), mark))
     }
 
+    pub(in crate::desktop) fn analysis_maximized(&self) -> bool {
+        self.sessions[self.current]
+            .studies
+            .analysis
+            .as_ref()
+            .is_some_and(|w| w.maximized)
+    }
+
     pub(in crate::desktop) fn render_study_analysis(
         &self,
+        wide: bool,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let index = self.current;
         let session = &self.sessions[index];
         let state = &session.studies;
         let w = state.analysis.as_ref()?;
+        let docked = wide && !w.maximized;
         let p = Palette::get(cx);
         let (owner, study) = if let Some(d) = &w.delegation {
             self.analysis_remote(index)?;
@@ -485,8 +523,8 @@ impl Desktop {
             .size_full()
             .flex()
             .flex_col()
-            .gap(px(12.))
-            .px(px(28.))
+            .gap(px(8.))
+            .px(px(if docked { 14. } else { 28. }))
             .pb(px(20.))
             .bg(rgb(p.background))
             .text_color(rgb(p.text))
@@ -494,17 +532,38 @@ impl Desktop {
             .font_family("Geist")
             .child(
                 row()
-                    .pl(px(70.))
-                    .h(px(52.))
+                    .pl(px(if docked { 0. } else { 70. }))
+                    .h(px(if docked { 38. } else { 52. }))
                     .flex_shrink_0()
                     .justify_between()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(
-                        if w.delegation.is_some() {
-                            "个人助手  /  原会话后台分析"
-                        } else {
-                            "选区研究  /  自定义分析"
-                        },
-                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if docked {
+                                if w.delegation.is_some() {
+                                    "委派研究"
+                                } else {
+                                    "自定义分析"
+                                }
+                            } else if w.delegation.is_some() {
+                                "个人助手  /  原会话后台分析"
+                            } else {
+                                "选区研究  /  自定义分析"
+                            }),
+                    )
+                    .children(wide.then(|| {
+                        button(p, "study-analysis-size", false)
+                            .child(if docked { "最大化" } else { "还原" })
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                if let Some(w) = &mut app.sessions[index].studies.analysis {
+                                    w.maximized = !w.maximized;
+                                    cx.notify();
+                                }
+                            }))
+                    }))
                     .children(w.delegation.as_ref().map(|d| {
                         let event = d.citation.as_ref().map(|(event, _)| *event);
                         let link = StudyLink {
@@ -520,7 +579,6 @@ impl Desktop {
                             .child("回到原图")
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 app.close_study_analysis(window, cx);
-                                app.sessions[index].today.open = false;
                                 app.open_study_link(index, event, link.clone(), true, window, cx);
                             }))
                     }))
@@ -549,7 +607,14 @@ impl Desktop {
                             })),
                     ),
             )
-            .child(div().text_color(rgb(p.muted)).child(source))
+            .child(
+                div()
+                    .id("study-analysis-source")
+                    .max_h(px(66.))
+                    .overflow_y_scroll()
+                    .text_color(rgb(p.muted))
+                    .child(source),
+            )
             .children(w.history.is_none().then(|| w.field.clone()));
         let mut actions = row().flex_wrap().gap(px(8.));
         if study.status != Status::Completed {
@@ -713,7 +778,7 @@ impl Desktop {
         for (tab, id, label) in [
             (Preview::Result, "study-analysis-result", "结果"),
             (Preview::Code, "study-analysis-code", "代码"),
-            (Preview::Report, "study-analysis-report", "研究报告"),
+            (Preview::Report, "study-analysis-report", "研究依据"),
         ] {
             tabs = tabs.child(
                 button(p, id, w.preview == tab)
@@ -768,7 +833,15 @@ impl Desktop {
                         cx.stop_propagation();
                     }
                 }))
-                .child(FocusScope::new(&self.focus).root().size_full().child(body))
+                .child(if docked {
+                    body.into_any_element()
+                } else {
+                    FocusScope::new(&self.focus)
+                        .root()
+                        .size_full()
+                        .child(body)
+                        .into_any_element()
+                })
                 .into_any_element(),
         )
     }

@@ -608,7 +608,10 @@ impl Desktop {
                         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                         .on_click(move |_, window, cx| {
                             desktop.update(cx, |app, cx| {
-                                app.open_snapshot(index, n, discussion.clone(), k, window, cx)
+                                if app.current == index {
+                                    app.close_study_analysis(window, cx);
+                                    app.open_snapshot(index, n, discussion.clone(), k, window, cx);
+                                }
                             });
                         }),
                 );
@@ -1086,27 +1089,40 @@ impl Render for Desktop {
         if let Some(view) = self.render_decision_review(cx) {
             return view;
         }
-        if let Some(view) = self.render_study_analysis(cx) {
-            return view;
-        }
+
         if let Some(view) = self.render_sample_replay(cx) {
             return view;
         }
         self.sync_workspace(cx);
         self.update_find(false, cx);
         let width = window.viewport_size().width;
-        let layout = if self.sessions[self.current].is_personal() {
+        let research_width = self.workspace.research_width(width);
+        let analysis = if let Some(view) = self.render_study_analysis(research_width.is_some(), cx)
+        {
+            self.workspace.end_resize();
+            self.sync_fill_target(Layout::Single(Pane::Chat), cx);
+            let Some(panel_width) = research_width.filter(|_| !self.analysis_maximized()) else {
+                return view;
+            };
+            Some((view, panel_width))
+        } else {
+            None
+        };
+        let docked = analysis.is_some();
+        let layout = if docked || self.sessions[self.current].is_personal() {
             Layout::Single(Pane::Chat)
         } else {
             self.workspace.layout(width)
         };
-        self.sync_fill_target(layout, cx);
+        if !docked {
+            self.sync_fill_target(layout, cx);
+        }
         if let Some(replay) = &self.trade_replay {
             return self.render_trade_replay(replay, cx);
         }
         let content_width = self.workspace.content_width(width);
         let gutter = match layout {
-            Layout::Single(Pane::Chat) => ((content_width - px(760.)) / 2.).max(px(24.)),
+            Layout::Single(Pane::Chat) if !docked => ((content_width - px(760.)) / 2.).max(px(24.)),
             Layout::Single(Pane::Chart) if !self.workspace.is_composer_visible() => px(16.),
             _ => px(24.),
         };
@@ -1127,7 +1143,7 @@ impl Render for Desktop {
                 .px(gutter)
                 .pb(px(24.))
                 .child(content)
-                .when(self.workspace.is_composer_visible(), |pane| {
+                .when(docked || self.workspace.is_composer_visible(), |pane| {
                     pane.children(
                         (layout != Layout::Single(Pane::Chart))
                             .then(|| self.discussion_draft_panel(cx))
@@ -1136,7 +1152,25 @@ impl Render for Desktop {
                     .child(self.composer(window, cx))
                 }),
         );
-        if let Layout::Split { chart_width } = layout {
+        if let Some((view, chart_width)) = analysis {
+            body = body
+                .child(
+                    div()
+                        .w(DIVIDER)
+                        .h_full()
+                        .flex_shrink_0()
+                        .border_r_1()
+                        .border_color(rgb(p.border)),
+                )
+                .child(
+                    div()
+                        .w(chart_width)
+                        .h_full()
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .child(view),
+                );
+        } else if let Layout::Split { chart_width } = layout {
             body = body.child(self.divider(cx)).child(
                 div()
                     .flex()
@@ -1171,7 +1205,7 @@ impl Render for Desktop {
                         div()
                             .pl(px(16.))
                             .pr(px(24.))
-                            .child(self.header(width, layout, window, cx)),
+                            .child(self.header(width, layout, docked, window, cx)),
                     )
                     .child(body),
             )

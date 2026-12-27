@@ -221,7 +221,16 @@ impl Desktop {
         let (client, _) = self.sessions[target].remote.clone().unwrap();
         let generation = self.sessions[target].result_poll.access_generation;
         let task = cx.background_spawn(async move {
-            let result = link.read_source(&client, personal);
+            let result = link.read_source(&client, personal).and_then(|data| {
+                // The Today item can disappear while older message pages are loading.
+                if event.is_none() {
+                    let brief = client.get_today().map_err(|_| UNAVAILABLE)?;
+                    if !brief.contains_study(link.session_ref, link.task_ref, link.revision) {
+                        return Err(MISSING);
+                    }
+                }
+                Ok(data)
+            });
             (link, result)
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -274,7 +283,22 @@ impl Desktop {
                     cx.notify();
                     return;
                 }
-                conversation.source_jump = None;
+                let snapshot = if chart {
+                    let Some(snapshot) = app.study_snapshot(target, id, link.start_ms, link.end_ms)
+                    else {
+                        app.sessions[index].studies.link_notice = Some("找不到这项研究的原图选区");
+                        cx.notify();
+                        return;
+                    };
+                    Some(snapshot)
+                } else {
+                    None
+                };
+                app.sessions[index].today.open = false;
+                app.sessions[index].studies.link_notice = None;
+                let session = &mut app.sessions[target];
+                session.conversation.source_jump = None;
+                session.studies.analysis = None;
                 session.studies.items = items;
                 session.studies.selected = Some(id);
                 session.studies.cited = Some((id, link.revision));
@@ -283,10 +307,7 @@ impl Desktop {
                 app.workspace.return_to_chat(window.viewport_size().width);
                 app.refresh_study_rows(target, cx);
                 app.reveal_study(target, cx);
-                if chart
-                    && let Some((row, discussion, mark)) =
-                        app.study_snapshot(target, id, link.start_ms, link.end_ms)
-                {
+                if let Some((row, discussion, mark)) = snapshot {
                     app.open_snapshot(target, row, discussion, mark, window, cx);
                 }
             });
