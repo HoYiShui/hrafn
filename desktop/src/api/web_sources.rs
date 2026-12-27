@@ -89,3 +89,38 @@ pub(super) fn read_web_sources<'de, D: Deserializer<'de>>(
         .filter(|call| call.tool.is_web_source() && call.tool.label().is_some())
         .collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{super::SessionPage, WebSourceReceipt};
+
+    #[test]
+    #[ignore = "requires the BEA history exported by the live Core scenario"]
+    fn reads_live_bea_session_history() {
+        let path = std::env::var_os("HRAFN_TEST_BEA_HISTORY").expect("BEA Core history path");
+        let history: SessionPage = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let calls = &history.messages[0].evidence.web_sources;
+        assert!(calls.iter().any(|call| matches!(
+            &call.receipt,
+            WebSourceReceipt::Search { observation, items, .. }
+                if observation.source == "bea" && !items.is_empty()
+        )));
+        assert!(calls.iter().any(|call| matches!(
+            &call.receipt,
+            WebSourceReceipt::Fetch { observation, item, coverage: Some(coverage), .. }
+                if observation.source == "bea" && coverage.complete && coverage.ranges == [(0, coverage.total)]
+                    && item.freshness.as_ref().is_some_and(|freshness| freshness.publication_claims
+                        .iter().any(|claim| claim.field == "bea_release_embargo" && claim.at_ms.is_some()))
+        )));
+        assert!(calls.iter().any(|call| matches!(
+            &call.receipt,
+            WebSourceReceipt::Fetch { observation, item, .. }
+                if observation.source == "bea" && item.latest_update == "after_cutoff"
+                    && item.freshness.as_ref().is_some_and(|freshness| freshness.availability == "unverified")
+        )));
+        assert!(calls.iter().any(|call| matches!(
+            &call.receipt,
+            WebSourceReceipt::Failed { error, .. } if error == "source_unavailable"
+        )));
+    }
+}
