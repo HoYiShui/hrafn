@@ -240,6 +240,98 @@ test("Binance closed spot candles reject future, malformed and unavailable evide
   }
 });
 
+const mark_tool = "get_mark_candles";
+const mark_markets_url = "https://api.backpack.exchange/api/v1/markets";
+const mark_klines_url = "https://api.backpack.exchange/api/v1/klines";
+const mark_market = { symbol: "ETH_USDC_PERP", marketType: "PERP", quoteSymbol: "USDC", baseSymbol: "ETH" };
+const mark_args = { ...spot_args, symbol: mark_market.symbol };
+
+function build_mark_bar_for_tests(open_ms: number, end_ms = open_ms + bar_ms) {
+  const time = (ms: number) => new Date(ms).toISOString().slice(0, 19).replace("T", " ");
+  return { start: time(open_ms), end: time(end_ms), open: "2345.00000000000001", high: "2445.1", low: "2300.2", close: "2390.3",
+    volume: "12.420", quoteVolume: "28500.9", trades: "51" };
+}
+
+async function read_mark_candles_for_tests(args: object, read_candles: (url: string) => unknown, markets = [mark_market]) {
+  const input = public_market_catalog[mark_tool][0].parse(args);
+  return read_public_research({ tool_name: mark_tool, args: input }, signal, async url => url === mark_markets_url ? JSON.stringify(markets)
+    : JSON.stringify(read_candles(url)));
+}
+
+test("Backpack Mark discovery and transport keep a fixed public request and preserve gaps across pages", async () => {
+  const tools = build_session_model_tools("discussion", false);
+  const query = "Backpack 永续 Mark 历史 K线";
+  assert.deepEqual(search_research_tools(JSON.stringify({ tools }), { query }), { matches: [mark_tool] });
+  assert.deepEqual(search_research_tools(JSON.stringify({ tools: tools.filter(tool => tool.name !== mark_tool) }), { query }), { matches: [] });
+  assert.ok(!build_session_model_tools("http_watch", true).some(tool => tool.name === mark_tool));
+  for (const override of [{ symbol: "ETH_USDC" }, { symbol: "ETH_USDC_PERP&priceType=Last" }, { priceType: "Last" }, { known_at_ms: undefined }]) {
+    assert.throws(() => get_session_tool_args_json(mark_tool, { ...mark_args, ...override }));
+  }
+
+  assert.doesNotThrow(() => get_session_tool_args_json(mark_tool, { ...mark_args, symbol: "AAPL.US_USDC_PERP" }));
+  const start = spot_cutoff_ms - 101 * bar_ms;
+  const cutoff = spot_cutoff_ms + 1;
+  const args = { ...mark_args, start_time_ms: start - 1, end_time_ms: cutoff + bar_ms, known_at_ms: cutoff };
+  const page = await read_mark_candles_for_tests(args, url => {
+    assert.equal(url, `${mark_klines_url}?symbol=ETH_USDC_PERP&interval=5m&startTime=${start / 1000}&endTime=${(spot_cutoff_ms - bar_ms) / 1000}&priceType=Mark`);
+    return [build_mark_bar_for_tests(start)];
+  });
+  assert.ok("candles" in page);
+  assert.partialDeepStrictEqual(page, { source: "backpack_perpetual", basis: "perpetual_mark_ohlc", quote_asset: "USDC", base_asset: "ETH",
+    volume_basis: "perpetual_trades", known_at_ms: cutoff, end_time_ms: args.end_time_ms, source_after_cutoff: false, observed_after_cutoff: true });
+  assert.deepEqual(page.coverage, { start_time_ms: start, end_time_ms: spot_cutoff_ms - bar_ms, next_start_time_ms: spot_cutoff_ms - bar_ms,
+    missing_open_times_ms: Array.from({ length: 99 }, (_, index) => start + (index + 1) * bar_ms) });
+  assert.deepEqual(page.candles, [{ open_time_ms: start, close_time_ms: start + bar_ms, open: "2345.00000000000001", high: "2445.1",
+    low: "2300.2", close: "2390.3", volume: "12.420" }]);
+  const next = await read_mark_candles_for_tests({ ...args, start_time_ms: page.coverage.next_start_time_ms }, url => {
+    assert.equal(new URL(url).searchParams.get("startTime"), String((spot_cutoff_ms - bar_ms) / 1000));
+    assert.equal(new URL(url).searchParams.get("endTime"), String(spot_cutoff_ms / 1000));
+    return [];
+  });
+  assert.partialDeepStrictEqual(next, { candles: [], coverage: { next_start_time_ms: null, missing_open_times_ms: [spot_cutoff_ms - bar_ms] } });
+});
+
+test("Backpack Mark rejects out-of-window and malformed evidence and reports transport errors", async t => {
+  const start = spot_cutoff_ms - bar_ms;
+  const args = { ...mark_args, start_time_ms: start, known_at_ms: spot_cutoff_ms + 1000 };
+  const bar = build_mark_bar_for_tests(start);
+  for (const rows of [[bar, build_mark_bar_for_tests(spot_cutoff_ms)], [build_mark_bar_for_tests(start - bar_ms)], [bar, bar],
+    [{ ...bar, end: "2026-02-06 01:00:01" }], [{ ...bar, end: "2026-02-06 01:00:00Z" }], [{ ...bar, high: "2200" }]]) {
+    const invalid = await read_mark_candles_for_tests(args, () => rows);
+    assert.ok("error" in invalid && invalid.error === "invalid_response" && invalid.url.startsWith(mark_klines_url));
+    assert.ok(!("candles" in invalid));
+  }
+  const unavailable = await read_mark_candles_for_tests(args, () => { throw new Error("private diagnostic"); });
+  assert.partialDeepStrictEqual(unavailable, { error: "source_unavailable", source: "backpack_perpetual", known_at_ms: args.known_at_ms });
+  assert.doesNotMatch(JSON.stringify(unavailable), /private diagnostic/);
+  const not_perpetual = await read_mark_candles_for_tests(args, () => assert.fail("unexpected request"), [{ ...mark_market, marketType: "SPOT" }]);
+  assert.partialDeepStrictEqual(not_perpetual, { error: "symbol_unavailable", url: mark_markets_url });
+
+  t.mock.method(Date, "now", () => spot_cutoff_ms);
+  for (const [override, error] of [[{ known_at_ms: spot_cutoff_ms + 1 }, "future_cutoff"],
+    [{ start_time_ms: spot_cutoff_ms - 1, known_at_ms: spot_cutoff_ms }, "no_closed_bars"]] as const) {
+    const input = public_market_catalog[mark_tool][0].parse({ ...args, ...override });
+    let reads = 0;
+    const rejected = await read_public_research({ tool_name: mark_tool, args: input }, signal, async () => { reads++; return "[]"; });
+    assert.equal(reads, 0);
+    assert.partialDeepStrictEqual(rejected, { error, url: mark_klines_url });
+  }
+});
+
+test("Backpack Mark pages use its three-day, Monday week and calendar-month boundaries", async () => {
+  for (const [interval, start, end] of [["3d", Date.UTC(2026, 0, 23), Date.UTC(2026, 0, 26)],
+    ["1w", Date.UTC(2025, 11, 8), Date.UTC(2025, 11, 15)], ["1month", Date.UTC(2026, 1, 1), Date.UTC(2026, 2, 1)]] as const) {
+    const result = await read_mark_candles_for_tests({ ...mark_args, interval, start_time_ms: start - 1000, known_at_ms: end + 1000 }, url => {
+      const query = new URL(url).searchParams;
+      assert.equal(query.get("startTime"), String(start / 1000));
+      assert.equal(query.get("endTime"), String(end / 1000));
+      return [build_mark_bar_for_tests(start, end)];
+    });
+    assert.partialDeepStrictEqual(result, { candles: [{ open_time_ms: start, close_time_ms: end }],
+      coverage: { start_time_ms: start, end_time_ms: end, next_start_time_ms: null, missing_open_times_ms: [] } });
+  }
+});
+
 test("Bitcoin header seconds do not imply the snapshot was available at cutoff", async () => {
   const result = await read_public_research({ tool_name: "get_bitcoin_blocks", args: { known_at_ms: 1700000000000 } }, signal,
     async () => JSON.stringify([{ id: "a".repeat(64), timestamp: 1600000000, height: 1, tx_count: 7, size: 1000, weight: 3000 }]));

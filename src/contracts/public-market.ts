@@ -7,35 +7,57 @@ const spot_interval_ms = {
   "6h": 21_600_000, "8h": 28_800_000, "12h": 43_200_000, "1d": candle_interval_ms["1d"],
 };
 const spot_interval = z.enum(Object.keys(spot_interval_ms) as (keyof typeof spot_interval_ms)[]);
-const spot_candle_page_size = 100;
+const day = candle_interval_ms["1d"];
+const fixed_interval_ms = { ...spot_interval_ms, "3d": 3 * day, "1w": 7 * day };
+const mark_interval = z.enum([...spot_interval.options, "3d", "1w", "1month"]);
+const candle_page_size = 100;
 const unix_ms = z.int().nonnegative();
-const spot_candle_window = z.strictObject({
-  interval: spot_interval.describe("Fixed Binance spot interval on UTC boundaries."),
+const candle_window = z.strictObject({
   start_time_ms: unix_ms.describe("Requested window start in UTC Unix ms. A candle must open at or after it."),
   end_time_ms: unix_ms.optional().describe("Requested window end in UTC Unix ms. Defaults to known_at_ms. A candle must end by both."),
   known_at_ms: unix_ms.describe("Decision cutoff in UTC Unix ms. Required and cannot be in the future."),
 });
 
-export function get_spot_candle_page({ interval, start_time_ms, end_time_ms, known_at_ms }: z.infer<typeof spot_candle_window>) {
-  const duration = spot_interval_ms[interval];
-  const cutoff = Math.min(end_time_ms ?? known_at_ms, known_at_ms);
-  const start = Math.ceil(start_time_ms / duration) * duration;
-  const end = cutoff - cutoff % duration;
-  const page_end = Math.min(end, start + spot_candle_page_size * duration);
-  return { start, page_end, duration, next_start_time_ms: page_end < end ? page_end : null };
+function get_candle_boundary(time_ms: number, interval: z.infer<typeof mark_interval>, next = false) {
+  if (interval === "1month") {
+    const date = new Date(time_ms);
+    date.setUTCDate(1);
+    date.setUTCHours(0, 0, 0, 0);
+    return next ? date.setUTCMonth(date.getUTCMonth() + 1) : date.getTime();
+  }
+  const duration = fixed_interval_ms[interval];
+  // Backpack's weekly bars open Monday. Its historical 3d grid has a one-day epoch offset.
+  const offset = interval === "1w" ? 4 * day : interval === "3d" ? day : 0;
+  return (Math.floor((time_ms - offset) / duration) + Number(next)) * duration + offset;
 }
 
-export function get_missing_spot_candle_opens(page: ReturnType<typeof get_spot_candle_page>, candles: z.infer<typeof market_candle>[]) {
-  const present = new Set<number>(candles.map(bar => bar.open_time_ms));
-  const missing = [];
-  for (let open = page.start; open < page.page_end; open += page.duration) {
-    if (!present.has(open)) missing.push(open);
+export function get_candle_page({ interval, start_time_ms, end_time_ms, known_at_ms }:
+  z.infer<typeof candle_window> & { interval: z.infer<typeof mark_interval> }) {
+  const cutoff = Math.min(end_time_ms ?? known_at_ms, known_at_ms);
+  const boundaries = new Map<number, number>();
+  if (start_time_ms >= cutoff) return { start: start_time_ms, page_end: start_time_ms, next_start_time_ms: null, boundaries };
+  const floor = get_candle_boundary(start_time_ms, interval);
+  const start = floor === start_time_ms ? floor : get_candle_boundary(start_time_ms, interval, true);
+  let page_end = start;
+  let next_end = get_candle_boundary(page_end, interval, true);
+  while (next_end <= cutoff && boundaries.size < candle_page_size) {
+    boundaries.set(page_end, next_end);
+    page_end = next_end;
+    next_end = get_candle_boundary(page_end, interval, true);
   }
-  return missing;
+  return { start, page_end, next_start_time_ms: next_end <= cutoff ? page_end : null, boundaries };
+}
+
+export function get_missing_candle_opens(page: ReturnType<typeof get_candle_page>, candles: readonly { open_time_ms: number }[]) {
+  const present = new Set<number>(candles.map(bar => bar.open_time_ms));
+  return [...page.boundaries.keys()].filter(open => !present.has(open));
 }
 
 const symbol = z.string().regex(/^[A-Z0-9]+USDT$/).describe("Public Bybit linear perpetual symbol, e.g. BTCUSDT.");
 const spot_symbol = z.string().regex(/^[\p{L}\p{N}]+$/u).describe("Exact Binance spot pair symbol, e.g. BTCUSDT or ETHBTC.");
+const mark_symbol = z.string().regex(/^[\p{L}\p{N}][\p{L}\p{N}._-]*_PERP$/u).describe("Exact Backpack perpetual symbol, e.g. BTC_USDC_PERP.");
+const spot_candle_window = z.strictObject({ interval: spot_interval.describe("Fixed Binance spot interval on UTC boundaries."), ...candle_window.shape });
+const mark_candle_window = z.strictObject({ interval: mark_interval.describe("Backpack candle interval on its UTC boundaries."), ...candle_window.shape });
 const time = z.int().positive();
 const known_at_ms = z.int().nonnegative().optional().describe("Decision cutoff in Unix ms. Reads latest data only. Later retrieval is hindsight.");
 export const public_market_catalog = {
@@ -47,6 +69,8 @@ export const public_market_catalog = {
     "Read the latest Binance spot order book from the official market-data-only API. Up to five resting levels per side [quote price, base quantity], best first. Spread is ask minus bid in quote units and is null if a side is empty. Levels are displayed orders, not fills or candle closes. The source supplies an update ID, not a snapshot time. Pass the user's decision cutoff and report later retrieval as hindsight."],
   get_spot_candles: [spot_candle_window.extend({ symbol: spot_symbol }),
     "Read past closed Binance spot trade candles (OHLC and base-asset volume) from the official public API. Specify the pair, UTC range start, interval and decision cutoff. Only whole candles ending by both the requested end and cutoff are included. Page forward with coverage.next_start_time_ms, keeping end and cutoff. Check missing opens. For historical books or resting orders this data provides no evidence."],
+  get_mark_candles: [mark_candle_window.extend({ symbol: mark_symbol }),
+    "Read past closed Backpack perpetual Mark price candles from the official public API. Prices use the market's quote asset; volume is from venue trades. Specify the exact perpetual symbol, interval, UTC range start and decision cutoff. Check missing opens and coverage.next_start_time_ms. For cross-venue comparison keep the same end and cutoff, align UTC closes and retain distinct price bases and quote assets."],
   get_bitcoin_blocks: [z.strictObject({ known_at_ms }),
     "Read recent Bitcoin mainnet block transaction counts, sizes and weights from Blockstream. Header times are miner timestamps, not observation times."],
 } as const;
@@ -67,29 +91,40 @@ const spot_candle_identity = spot_candle_window.required().extend({
   research_tool: z.literal("get_spot_candles"), source: z.literal("binance_spot"),
   basis: z.literal("spot_trade_ohlcv"), symbol: spot_symbol, url: z.url(),
 });
-const spot_candle_observation = spot_candle_identity.extend({
+const mark_candle_identity = mark_candle_window.required().extend({
+  research_tool: z.literal("get_mark_candles"), source: z.literal("backpack_perpetual"),
+  basis: z.literal("perpetual_mark_ohlc"), symbol: mark_symbol, url: z.url(),
+});
+const candle_observation = z.strictObject({
   ...observation.omit({ known_at_ms: true, url: true }).shape,
+  ...candle_window.required().shape, interval: mark_interval,
   source_after_cutoff: z.literal(false),
-  candles: z.array(market_candle).max(spot_candle_page_size),
+  candles: z.array(market_candle).max(candle_page_size),
   coverage: z.strictObject({ start_time_ms: market_timestamp, end_time_ms: market_timestamp,
-    next_start_time_ms: market_timestamp.nullable(), missing_open_times_ms: z.array(market_timestamp).max(spot_candle_page_size) }),
-}).refine(({ candles, coverage, retrieved_at_ms, observed_after_cutoff, ...window }) => {
-  const page = get_spot_candle_page(window);
+    next_start_time_ms: market_timestamp.nullable(), missing_open_times_ms: z.array(market_timestamp).max(candle_page_size) }),
+});
+function has_candle_coverage({ candles, coverage, retrieved_at_ms, observed_after_cutoff, ...window }: z.infer<typeof candle_observation>) {
+  const page = get_candle_page(window);
   if (window.known_at_ms > retrieved_at_ms || observed_after_cutoff !== (retrieved_at_ms > window.known_at_ms)
-    || page.page_end <= page.start || coverage.start_time_ms !== page.start || coverage.end_time_ms !== page.page_end
+    || !page.boundaries.size || coverage.start_time_ms !== page.start || coverage.end_time_ms !== page.page_end
     || coverage.next_start_time_ms !== page.next_start_time_ms) return false;
   if (!candles.every((bar, index) => bar.open_time_ms >= (candles[index - 1]?.close_time_ms ?? page.start)
-    && bar.open_time_ms % page.duration === 0 && bar.close_time_ms === bar.open_time_ms + page.duration
-    && bar.close_time_ms <= page.page_end)) return false;
-  const missing = get_missing_spot_candle_opens(page, candles);
+    && bar.close_time_ms === page.boundaries.get(bar.open_time_ms))) return false;
+  const missing = get_missing_candle_opens(page, candles);
   return missing.length === coverage.missing_open_times_ms.length && missing.every((open, i) => open === coverage.missing_open_times_ms[i]);
-}, "Inconsistent spot candle coverage");
+}
+const spot_candle_observation = candle_observation.extend(spot_candle_identity.shape).refine(has_candle_coverage, "Inconsistent candle coverage");
+const mark_candle_observation = candle_observation.extend({ ...mark_candle_identity.shape,
+  quote_asset: z.string().min(1), base_asset: z.string().min(1), volume_basis: z.literal("perpetual_trades"),
+}).refine(has_candle_coverage, "Inconsistent candle coverage");
 const public_market_error = z.enum(["source_unavailable", "invalid_response", "symbol_unavailable", "timeout"]);
-export const spot_candle_failure = spot_candle_identity.extend({ attempted_at_ms: time,
-  error: z.enum([...public_market_error.options, "future_cutoff", "no_closed_bars"]) });
+const candle_failure = { attempted_at_ms: time, error: z.enum([...public_market_error.options, "future_cutoff", "no_closed_bars"]) };
+export type CandleReadError = z.infer<typeof candle_failure.error>;
 export const public_market_result = z.union([
   spot_candle_observation,
-  spot_candle_failure,
+  spot_candle_identity.extend(candle_failure),
+  mark_candle_observation,
+  mark_candle_identity.extend(candle_failure),
   observation.extend({ research_tool: z.literal("compare_perpetuals"), source: z.literal("bybit_linear"), server_time_ms: time,
     ranked_by_24h_change_desc: z.array(ticker), missing_symbols: z.array(symbol) }),
   observation.extend({ research_tool: z.literal("get_order_book"), source: z.literal("bybit_linear"), symbol,
@@ -100,6 +135,6 @@ export const public_market_result = z.union([
   observation.extend({ research_tool: z.literal("get_bitcoin_blocks"), source: z.literal("blockstream_bitcoin_mainnet"),
     blocks: z.array(z.strictObject({ hash: z.string().regex(/^[a-f0-9]{64}$/), height: z.int().nonnegative(),
       header_time_ms: time, transaction_count: z.int().positive(), size_bytes: z.int().positive(), weight_units: z.int().positive() })).min(1) }),
-  z.strictObject({ research_tool: z.enum(Object.keys(public_market_catalog) as (keyof Catalog)[]).exclude(["get_spot_candles"]),
+  z.strictObject({ research_tool: z.enum(Object.keys(public_market_catalog) as (keyof Catalog)[]).exclude(["get_spot_candles", "get_mark_candles"]),
     url: z.url(), attempted_at_ms: time, error: public_market_error }),
 ]);

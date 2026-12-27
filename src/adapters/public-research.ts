@@ -72,6 +72,7 @@ function request_public_document(url: string, signal: AbortSignal) {
       || url === public_market_feeds.blocks || url.startsWith("https://api.bybit.com/v5/market/")
       || url === public_market_feeds.binance_spot_tickers || url.startsWith(`${public_market_feeds.binance_spot_depth}?`)
       || url.startsWith(`${public_market_feeds.binance_spot_klines}?`)
+      || url === public_market_feeds.backpack_markets || url.startsWith(`${public_market_feeds.backpack_klines}?`)
       ? ["application/json"] : ["text/html"];
   return request_document(url, signal, allowed, 2_000_000);
 }

@@ -229,7 +229,7 @@ function command<N extends keyof typeof catalog>(name: N) {
 export const session_request = z.discriminatedUnion("tool_name", [
   envelope.extend({ tool_name: z.literal("tool_search"), args: tool_search_args }),
   command("get_session_options"), command("get_account_facts"), command("read_recap"), command("present_session_proposal"),
-  command("compare_perpetuals"), command("get_order_book"), command("get_spot_order_book"), command("get_spot_candles"), command("get_bitcoin_blocks"),
+  command("compare_perpetuals"), command("get_order_book"), command("get_spot_order_book"), command("get_spot_candles"), command("get_mark_candles"), command("get_bitcoin_blocks"),
   command("web_search"), command("web_fetch"), command("read_web_fetch"), command("load_skill"),
   command("get_candles"), command("get_market_snapshot"),
   command("start_market_study"), command("read_market_studies"),

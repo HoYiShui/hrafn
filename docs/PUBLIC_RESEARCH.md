@@ -30,7 +30,17 @@ Core 仅向固定 HTTPS 来源发送公开读取请求，无需付费凭据。�
 - 每页最多检查 100 个时间槽。`coverage` 给出该页实际检查的半开窗口和 `missing_open_times_ms`。若 `next_start_time_ms` 有值，将它用于下一次的 `start_time_ms`，保留原结束时间和决策截止。空页同样列出缺槽。未来截止、无完整 K 线、未列出交易对、请求失败、超时、响应异常各有回执。超出本页窗口的源响应会被判为异常。
 - `retrieved_at_ms` 是这次真实抓取完成时刻。`observed_after_cutoff=true` 和 `source_after_cutoff=false` 同时出现，表示事后取回截止前已收盘的交易聚合。与永续截面对照时，分别引用交易所、市场、交易对、价格口径及时间。用户对大单或连续承接的说法在 Session Memory 中保留原话和归因。成交 K 线能核对触价、收盘及成交量，历史挂单的量、持续性和交易意图仍待独立证据。
 
-[Usage Scenario U10](UsageScenario.md#story-two) 的对照截止为 `2026-02-06T01:00:00Z`（北京时间 09:00，`1770339600000`）。取 `[00:00,01:00)` 的 12 根 5 分钟 K 线，独立复查 Binance 现货成交和 Backpack 永续 Mark。各自小时低点出现于不同的 5 分钟桶。
+## Backpack 永续历史 Mark K 线
+
+用 `tool_search` 搜「Backpack 永续 Mark 历史 K线」，或调用 `get_mark_candles`。传与对照来源相同的 `interval`、`start_time_ms`、`known_at_ms` 和可选 `end_time_ms`。Core 先从 [Backpack 官方市场列表](https://api.backpack.exchange/api/v1/markets) 核对请求的公开永续标的，再调用 [Get K-lines](https://docs.backpack.exchange/#tag/Markets/operation/get_klines)。工具时间是 UTC Unix 毫秒，出站 `startTime`、`endTime` 是 UTC Unix 秒，固定 `priceType=Mark`。Backpack 返回的 `start` 和 `end` 是 UTC 桶边界，按半开区间对齐。
+
+- 回执保留 `source=backpack_perpetual`、`basis=perpetual_mark_ohlc`、原始请求 URL、`base_asset` 和 `quote_asset`。`BTC_USDC_PERP` 的 OHLC 用 USDC 计价。`volume_basis=perpetual_trades` 表示 `volume` 是该永续标的的基础资产成交量。官方规格说明 Mark 与 Last 共享成交量和成交笔数，价格分别取对应口径。源端允许以此前收盘价填补无成交的桶，`missing_open_times_ms` 仅列出本页没有收到的时间槽。
+- 与现货一致，每页检查最多 100 个完整时间槽。Core 将有效结束时点下取整到收盘边界，校验源返回的每根 K 线时间和覆盖范围。源回执有越界、重复、错误时间或价格时，该页返回 `invalid_response`。合格空页和部分页仍返回缺槽及续页位置。某个来源失败时，引用另一来源可用的覆盖和价格，说明哪侧未取齐。
+- 真源探测中，历史请求将 `startTime` 移过开盘后一秒、或将 `endTime` 提前到收盘前一秒，仍会返回相交的桶。2026-12-27 16:58 UTC，用当时的秒值作为 `endTime` 得到了 `[16:55,17:00)` 的形成中桶，以 16:55 整作为 `endTime` 只取到截至 16:55 的已收盘桶。对照回执的 `retrieved_at_ms` 记录各自真实抓取时间，历史桶收于截止前或恰好在截止时。
+
+## 同窗跨所对照
+
+[Usage Scenario U10](UsageScenario.md#story-two) 的对照截止为 `2026-02-06T01:00:00Z`（北京时间 09:00，`1770339600000`）。同一轮调用 `get_mark_candles` 和 `get_spot_candles`，分别取 `[00:00,01:00)` 的 12 根 5 分钟 K 线。各自小时低点落在不同的 5 分钟桶。Backpack 同窗 `priceType=Last` 的小时低点为 `59800`，独立核对了显式 `Mark` 查询的价格口径。
 
 | UTC 时段 | Binance BTCUSDT 现货成交（USDT） | Backpack BTC_USDC_PERP Mark（USDC） |
 | --- | --- | --- |
@@ -38,14 +48,51 @@ Core 仅向固定 HTTPS 来源发送公开读取请求，无需付费凭据。�
 | 00:20–00:25 | 低 `60057.51000000`，收 `61060.22000000` | 低 `59917.3`，收 `60870.5` |
 | 00:00–01:00 | 小时低 `60000.00000000`，小时收 `63509.39000000` | 小时低 `59917.3`，小时收 `63358.3` |
 
-同窗的 5 分钟和小时成交样本支持「现货触及六万美元后收在上方」。测试把 U10 的原话与独立 Backpack Mark 参考作为输入，核对真实 Binance 回执与下一轮模型输入及隔离 SQLite 中留存的回执一致，并检查未知交易对回执和后续引用的用户原话。一次通过的 Core 抓取发生于 `2026-12-27T16:36:12.551Z`。模型由本地替身按步骤驱动。
+Binance 现货在 `[00:15,00:20)` 触及 `60000.00000000` USDT 后收在上方，Backpack 永续 Mark 在下一桶录得 `59917.3` USDC。5 分钟 K 线只定位到时间桶。关于历史挂单的存在、数量或持续性仍需当时的盘口证据。
+
+2026-12-27 隔离会话中，Core 向 Backpack 市场列表和 Mark K 线端点、Binance 现货标的列表和成交 K 线端点发出无鉴权 GET，K 线抓取分别完成于 `17:00:24.568Z` 和 `17:00:28.883Z`。同一轮中 Agent 的本地模型替身通过 `tool_search` 找到两种工具，并收到两个完整回执及一条 `symbol_unavailable`。Core SQLite 中保留相同回执，双方各 12 根的 OHLC 字符串、成交量和时间逐根等于独立 `curl` 的原始结果经时间归一后的值。真实 Astra 的自主查找和答复需另行复跑。
 
 ```sh
+HRAFN_TEST_CROSS_VENUE_CANDLES=1 mise exec -- node --import tsx --test --test-name-pattern='align live Backpack' tests/scenarios/public-market.test.ts
 HRAFN_TEST_BINANCE_SPOT_CANDLES=1 mise exec -- node --import tsx --test --test-name-pattern='live Binance closed candles' tests/scenarios/public-market.test.ts
 mise exec -- node --import tsx --test tests/contracts/public-market.test.ts tests/contracts/public-research.test.ts tests/contracts/conversation.test.ts
 curl -fsS 'https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=5m&startTime=1770336000000&endTime=1770339599999&limit=12'
 curl -fsS 'https://api.backpack.exchange/api/v1/klines?symbol=BTC_USDC_PERP&interval=5m&startTime=1770336000&endTime=1770339600&priceType=Mark'
 ```
+
+## 隔离 Astra 复跑
+
+在待核对提交的工作树根目录运行。示例使用两个新端口、独立 SQLite 及配置目录，只启动 Core 和 Agent。按 [Messages Provider 和模型选择](../src/cli/README.md#select-a-messages-model) 给这个 Core 配置已授权的 Astra 完整模型 ID。
+
+```sh
+mise exec -- pnpm install --offline --frozen-lockfile
+stage19=$(mktemp -d)
+node19=$(mise which node)
+export API_PORT=18719
+export API_AUTH_TOKEN=$(uuidgen)
+export CONFIG_AUTH_TOKEN=$(uuidgen)
+env -i PATH="$PATH" HRAFN_DB_PATH="$stage19/hrafn.sqlite" HRAFN_CONFIG_DIR="$stage19/config" \
+  API_PORT="$API_PORT" API_AUTH_TOKEN="$API_AUTH_TOKEN" CONFIG_AUTH_TOKEN="$CONFIG_AUTH_TOKEN" \
+  TOOL_RUNTIME_PORT=18720 TOOL_RUNTIME_TOKEN="$(uuidgen)" \
+  "$node19" --import tsx src/bootstrap/main.ts --roles=core,agent &
+service19=$!
+```
+
+等 `core_ready` 且模型选择生效后，在同一终端提交一条本机合成输入。先看答复，再按输入回执核对两条工具记录。
+
+```sh
+hrafn19() { mise exec -- pnpm --silent hrafn "$@"; }
+sid19=$(printf '%s' '{"name":"U10 跨所历史回测"}' | hrafn19 session new --request-id u10-create | jq -er .session_ref)
+input19=$(printf '%s' '以 2026-02-06T01:00Z 为决策截止，独立查询前一小时 Backpack BTC_USDC_PERP 永续 Mark 与 Binance BTCUSDT 现货成交的 5 分钟 K 线。对齐开收盘时间，比较低点所在时间桶和小时收盘，标注计价币、URL、抓取时间与缺槽。说明六万美元触价、收盘与历史挂单各有哪些证据。' \
+  | hrafn19 send --scope "session:$sid19" --request-id u10-cross-venue | jq -er .event_ref)
+hrafn19 result --scope "session:$sid19" --request-id u10-cross-venue
+sqlite3 -readonly "$stage19/hrafn.sqlite" \
+  "SELECT tool_name, status, result_json FROM tool_calls WHERE input_id='$input19' AND tool_name IN ('tool_search','get_mark_candles','get_spot_candles') ORDER BY rowid;"
+kill -TERM "$service19"
+wait "$service19"
+```
+
+如果工具尚在运行，重复同一 `result` 命令后再读 SQLite 和停止服务。验收时核对两个成功的 K 线回执、共同截止、两组 12 根的覆盖，以及答复中分开引用的 5 分钟低点桶。该窗口的实际价格如前表。
 
 ## 验证记录
 

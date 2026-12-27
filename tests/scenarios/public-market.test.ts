@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { Decimal } from "decimal.js";
@@ -14,7 +16,7 @@ const binance_depth = "https://data-api.binance.vision/api/v3/depth";
 const results = z.array(z.object({ tool_use_id: z.string(), content: z.string().transform(text => JSON.parse(text)) }));
 const discovered_methods = z.object({ matches: z.array(z.object({ name: z.string(), input_schema: z.looseObject({}), when_to_use: z.string().min(1) })) });
 
-async function start_market_session_for_tests(t: TestContext, core_env: NodeJS.ProcessEnv = {}) {
+async function start_market_session_for_tests(t: TestContext, core_env: NodeJS.ProcessEnv = {}, agent_env: NodeJS.ProcessEnv = {}) {
   const app = await create_core_fixture_for_tests(t);
   const llm = await start_model_for_tests(t);
   const runtime = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
@@ -22,7 +24,7 @@ async function start_market_session_for_tests(t: TestContext, core_env: NodeJS.P
   const core = await start_core();
   const created = await app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name: "Public market" } });
   const { session_ref } = z.object({ session_ref: z.uuid() }).parse(await created.json());
-  const launch_agent = () => app.launch({ ...runtime, ...llm.env }, "src/bootstrap/role-process.ts", "agent");
+  const launch_agent = () => app.launch({ ...runtime, ...llm.env, ...agent_env }, "src/bootstrap/role-process.ts", "agent");
   const agent = launch_agent();
   return { app, core, start_core, agent, launch_agent, llm, session_ref, async post(text: string, id = randomUUID()) {
     const response = await app.api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id, body: { text } });
@@ -327,6 +329,86 @@ test("Session Agent receives live Binance closed candles and recalls the user's 
   const recalled = context.records.find((entry: { record_ref: string }) => entry.record_ref === memory.record_ref);
   assert.ok(JSON.stringify(recalled)?.includes(content));
   follow_up.send([{ type: "text", text: content }], "end_turn");
+});
+
+test("isolated Core and Agent align live Backpack Mark and Binance spot candles", {
+  skip: process.env.HRAFN_TEST_CROSS_VENUE_CANDLES !== "1", timeout: 55_000,
+}, async t => {
+  const audit = `import { subscribe } from 'node:diagnostics_channel';
+    subscribe('http.client.response.finish', ({ request, response }) => {
+      if (request.protocol === 'https:') console.log(JSON.stringify({ kind: 'market_https',
+        url: 'https://' + request.host + request.path, method: request.method, status: response.statusCode,
+        authorized: request.hasHeader('authorization') }));
+    });`;
+  const env = { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(audit)}` };
+  const { app, core, agent, llm, post } = await start_market_session_for_tests(t, env, env);
+  const input_ref = await post("以 2026-02-06T01:00Z 为决策截止，分别从 Backpack 和 Binance 官方接口查询前一小时的 BTC_USDC_PERP Mark 与 BTCUSDT 现货成交 5 分钟 K 线。对齐时间后比较各自低点与收盘，区分 USDC 和 USDT，并说明历史挂单能否核实。");
+  const mark_tool = "get_mark_candles";
+  const candle_tool = "get_spot_candles";
+  const first = await llm.next(0);
+  assert.match(first.body.system, /Read it and the requested comparison source independently/);
+  first.send([tool("find_mark", "tool_search", { query: "Backpack 永续 Mark 历史 K线" }),
+    tool("find_spot", "tool_search", { query: "Binance 现货 历史 K线" })]);
+  const found = await llm.next(1);
+  const discoveries = results.parse(found.body.messages.at(-1)?.content);
+  const methods = discoveries.map(reply => discovered_methods.parse(reply.content).matches);
+  assert.deepEqual(methods.map(matches => matches.map(method => method.name)), [[mark_tool], [candle_tool]]);
+  const start_time_ms = known_at_ms - 3_600_000;
+  const args = { interval: "5m", start_time_ms, known_at_ms };
+  found.send([tool("mark", mark_tool, { ...args, symbol: "BTC_USDC_PERP" }), tool("spot", candle_tool, { ...args, symbol: "BTCUSDT" }),
+    tool("missing", mark_tool, { ...args, symbol: "UNLISTEDTEST_USDC_PERP" })]);
+  await wait_for_for_tests(() => llm.requests.length >= 3, 29_000);
+  const received = await llm.next(2);
+  const receipts = results.parse(received.body.messages.at(-1)?.content);
+  assert.deepEqual(receipts.map(receipt => receipt.tool_use_id), ["mark", "spot", "missing"]);
+  const [mark, spot, missing] = receipts.map(receipt => public_market_result.parse(receipt.content));
+  assert.ok(mark && "candles" in mark && mark.research_tool === mark_tool, JSON.stringify(mark));
+  assert.ok(spot && "candles" in spot && spot.research_tool === candle_tool, JSON.stringify(spot));
+  const mark_url = "https://api.backpack.exchange/api/v1/klines?symbol=BTC_USDC_PERP&interval=5m&startTime=1770336000&endTime=1770339600&priceType=Mark";
+  const spot_url = "https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=5m&startTime=1770336000000&endTime=1770339599999&limit=12";
+  const markets_url = "https://api.backpack.exchange/api/v1/markets";
+  assert.partialDeepStrictEqual(mark, { url: mark_url, source: "backpack_perpetual", basis: "perpetual_mark_ohlc",
+    symbol: "BTC_USDC_PERP", quote_asset: "USDC", base_asset: "BTC", volume_basis: "perpetual_trades" });
+  assert.partialDeepStrictEqual(spot, { url: spot_url, source: "binance_spot", basis: "spot_trade_ohlcv", symbol: "BTCUSDT" });
+  assert.partialDeepStrictEqual(missing, { error: "symbol_unavailable", url: markets_url, source: "backpack_perpetual", known_at_ms });
+  for (const receipt of [mark, spot]) {
+    assert.partialDeepStrictEqual(receipt, { known_at_ms, observed_after_cutoff: true, source_after_cutoff: false,
+      coverage: { start_time_ms, end_time_ms: known_at_ms, missing_open_times_ms: [], next_start_time_ms: null } });
+    assert.deepEqual(receipt.candles.map(bar => bar.close_time_ms), Array.from({ length: 12 }, (_, i) => start_time_ms + (i + 1) * 300_000));
+  }
+  using db = new DatabaseSync(app.db, { readOnly: true });
+  const saved = db.prepare("SELECT result_json FROM tool_calls WHERE input_id=? AND tool_name IN (?,?) ORDER BY rowid")
+    .all(input_ref, mark_tool, candle_tool);
+  assert.deepEqual(saved.map(row => JSON.parse(String(row.result_json))), [mark, spot, missing]);
+  const audit_rows = (stdout: string) => stdout.split("\n").filter(line => line.includes('"kind":"market_https"')).map(line => JSON.parse(line));
+  const market_reads = audit_rows(core.stdout).filter(row => !row.url.startsWith("https://cloudflare-dns.com/"));
+  const expected_urls = [markets_url, markets_url, mark_url, "https://data-api.binance.vision/api/v3/ticker/price", spot_url];
+  assert.deepEqual(market_reads.map(row => row.url).sort(), expected_urls.sort());
+  assert.ok(market_reads.every(row => row.method === "GET" && row.status === 200 && !row.authorized));
+  assert.deepEqual(audit_rows(agent.stdout), []);
+  received.send([{ type: "text", text: "已核对两家交易所的历史 K 线，历史挂单仍待独立证据。" }], "end_turn");
+
+  const curl = promisify(execFile);
+  const raw = async (url: string): Promise<unknown> => JSON.parse((await curl("curl", ["-fsS", "--retry", "2", "--retry-all-errors",
+    "--max-time", "6", url])).stdout);
+  const [raw_mark, raw_spot] = await Promise.all([raw(mark_url), raw(spot_url)]);
+  const text = z.string();
+  const timestamp = z.number();
+  const utc = (value: string) => Date.parse(`${value.replace(" ", "T")}Z`);
+  const mark_rows = z.array(z.object({ open: text, high: text, low: text, close: text, volume: text, start: text, end: text })).parse(raw_mark);
+  const spot_rows = z.array(z.tuple([timestamp, text, text, text, text, text, timestamp], z.unknown())).parse(raw_spot);
+  assert.deepEqual(mark.candles, mark_rows.map(({ start, end, ...values }) => ({ ...values, open_time_ms: utc(start), close_time_ms: utc(end) })));
+  assert.deepEqual(spot.candles, spot_rows.map(([open_time_ms, open, high, low, close, volume, inclusive_end]) =>
+    ({ open_time_ms, close_time_ms: inclusive_end + 1, open, high, low, close, volume })));
+  const lowest = (candles: typeof mark.candles) => candles.reduce((best, bar) => new Decimal(bar.low).lt(best.low) ? bar : best);
+  assert.partialDeepStrictEqual(lowest(mark.candles), { open_time_ms: start_time_ms + 1_200_000, low: "59917.3", close: "60870.5" });
+  assert.partialDeepStrictEqual(lowest(spot.candles), { open_time_ms: start_time_ms + 900_000, low: "60000.00000000", close: "60081.74000000" });
+  assert.equal(mark.candles.at(-1)?.close, "63358.3");
+  assert.equal(spot.candles.at(-1)?.close, "63509.39000000");
+  for (const receipt of [mark, spot]) {
+    t.diagnostic(`${receipt.source}: 12 UTC closes matched independent raw HTTP and saved Agent receipts, retrieved ${new Date(receipt.retrieved_at_ms).toISOString()}`);
+    t.diagnostic(`${receipt.url}`);
+  }
 });
 
 test("Session Agent discovers public market tools and receives live Core observations", {
