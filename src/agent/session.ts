@@ -1,4 +1,5 @@
 import { is_research_tool } from "../contracts/research.js";
+import { get_visible_web_fetch_result } from "../tool_runtime/public-research.js";
 import type { DatabaseSync } from "node:sqlite";
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages";
 import { z } from "zod";
@@ -108,6 +109,7 @@ export function build_session_request(db: DatabaseSync, claim: RunClaim, model: 
         WHERE t.id=? AND t.model_call_id=? AND t.tool_name=? AND t.args_json=? AND t.input_id=? AND t.status IN ('succeeded','failed')`)
         .get(ref.tool_call_ref, model_call_ref, tool.tool_name, tool.args_json, active);
       let content = z.string().parse(saved?.result);
+      if (saved?.status === "succeeded" && tool.tool_name === "web_fetch") content = get_visible_web_fetch_result(content);
       if (saved?.status === "succeeded" && tool.tool_name === "tool_search") {
         content = JSON.stringify(build_tool_search_display(JSON.parse(content), tools));
       }

@@ -1,4 +1,5 @@
-import { is_research_tool, web_result } from "../contracts/research.js";
+import { is_research_tool, public_research_observation } from "../contracts/research.js";
+import { build_first_web_fetch_page, get_visible_web_fetch_result, read_web_fetch_page } from "./public-research.js";
 import { get_research_skill, list_research_skills } from "./research-skills.js";
 import { testnet_grants } from "../contracts/hl-testnet.js";
 import { createHash } from "node:crypto";
@@ -37,7 +38,7 @@ type SessionChannels = Omit<z.infer<typeof channels>, "core_instance">;
 const access_request = channels.extend({ work: session_access_request });
 const invocation = channels.extend({ request: session_request });
 const commit_request = invocation.extend({ simulate: z.boolean().optional(), market_result: public_market_result.optional(),
-  research_result: web_result.optional(),
+  research_result: public_research_observation.optional(),
   testnet: testnet_grants.optional() });
 type Work = z.infer<typeof session_work>;
 type Receipt = z.infer<typeof session_receipt>;
@@ -157,7 +158,8 @@ function lookup_call(db: DatabaseSync, request: SessionTool, step: string) {
   if (!row) throw new Error("Invalid saved Session call");
   if (row.status === "failed") return receipt(request, JSON.parse(z.string().parse(row.error_json)));
   if (row.status !== "succeeded" && !row.canonical_call_id) return null;
-  const saved: unknown = JSON.parse(z.string().parse(row.result));
+  const stored = z.string().parse(row.result);
+  const saved: unknown = JSON.parse(tool_name === "web_fetch" ? get_visible_web_fetch_result(stored) : stored);
   if (is_session_read_tool(tool_name)
     && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, saved)
     && !is_session_context_result_current(db, host.scope.session_ref, host.input_ref, saved, host.model_call_ref)) {
@@ -350,6 +352,7 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
   const new_context_write = !saved && (tool_name === "record_memory" || tool_name === "record_evidence");
   if (new_context_write) db.exec("SAVEPOINT context_result");
   let result = saved;
+  let retained_tail: string | undefined;
   if (!result) {
     const row = db.prepare(`SELECT m.request_json,json_extract(m.request_json,'$.messages[0].content') snapshot,e.semantic_status,
       json_extract(e.payload_json,'$.text') text FROM model_calls m JOIN inbox_events e ON e.id=? WHERE m.id=?`)
@@ -358,7 +361,7 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
     const include_watch_cancellations = tool_name === "cancel_watch";
     const current = get_session_basis(db, host.scope.session_ref, host.input_ref, { model_call_ref, include_watch_cancellations });
     const stale = !isDeepStrictEqual(current, snapshot.basis)
-      || ((tool_name === "record_memory" || tool_name === "record_evidence")
+      || ((tool_name === "record_memory" || tool_name === "record_evidence" || tool_name === "read_web_fetch")
         && !visible_input_refs.every(ref => get_origin(db, args, host, ref, host.run_ref, now)))
       || !is_model_session_context_current(db, host.scope.session_ref, host.input_ref, z.string().parse(row?.request_json),
         { model_call_ref, include_watch_cancellations });
@@ -370,13 +373,21 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
       || (is_order_write_tool(tool_name) && is_discussion_input(http_text))
       || (is_discussion_only_input(http_text) && (!is_discussion_only_tool(tool_name)
         || (request.tool_name === "record_input_processing" && request.args.kind === "blocking_clarification")));
-    const value = !completion_blocked && !stale && !effect_blocked && row?.semantic_status === "pending"
+    const applicable = !completion_blocked && !stale && !effect_blocked && row?.semantic_status === "pending";
+    const observation = args.research_result;
+    const first_page = applicable && request.tool_name === "web_fetch" && observation?.research_tool === "web_fetch" && "text" in observation
+      && observation.item.url === request.args.url && observation.known_at_ms === (request.args.known_at_ms ?? null)
+      ? build_first_web_fetch_page(observation, host.tool_call_ref) : null;
+    retained_tail = first_page?.retained_tail;
+    const value = applicable
       ? tool_name === "get_proposal_view" || tool_name === "create_proposal" || tool_name === "replace_proposal_items"
         || tool_name === "record_order_confirmation"
         ? apply_order_tool(db, { ...origin, input: { ...origin.input, simulate: args.simulate === true, testnet: args.testnet } }, request,
           { claim, model_call_ref, snapshot, finish: finish_order_input })
         : request.tool_name === "load_skill" ? get_research_skill(db, request.args)
-        : is_research_tool(request.tool_name) ? args.research_result
+        : request.tool_name === "read_web_fetch" ? read_web_fetch_page(db, request, z.string().parse(row?.request_json))
+        : request.tool_name === "web_fetch" && observation && "text" in observation ? first_page?.page
+        : is_research_tool(request.tool_name) ? observation
         : request.tool_name === "tool_search" ? search_research_tools(z.string().parse(row.request_json), request.args,
           () => list_research_skills(db))
         : is_market_tool(tool_name) ? parse_market_result(market_tool.parse(request), args.market_result)
@@ -388,7 +399,9 @@ function commit_session_tool(db: DatabaseSync, args: z.infer<typeof commit_reque
 
   function record_tool_result({ outcome }: Receipt) {
     const status = outcome.kind === "rejected" ? "failed" : "succeeded";
-    const value_json = outcome.kind === "accepted" ? JSON.stringify(outcome.value) : null;
+    // Keep the tail in the same immutable ToolCall as its first page. Only the page is a receipt.
+    const value_json = outcome.kind === "accepted"
+      ? JSON.stringify(retained_tail ? { ...outcome.value, retained_tail } : outcome.value) : null;
     const error_json = outcome.kind === "rejected" ? JSON.stringify(outcome) : null;
     const changed = db.prepare(`UPDATE tool_calls SET status=?,result_json=?,error_json=?,claim_generation=?,finished_at=max(?,created_at)
       WHERE id=? AND status IN ('running','response_lost')`).run(status, value_json, error_json, host.claim_generation, now, host.tool_call_ref);

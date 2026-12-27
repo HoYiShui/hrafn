@@ -20,7 +20,8 @@ import { refuse_session_command, type SessionInput } from "../../src/contracts/s
 import { testnet_job, type TestnetGrant } from "../../src/contracts/hl-testnet.js";
 import { build_session_context, get_input_memory_failure, get_readable_record, is_session_context_result_current,
   read_session_history } from "../../src/context/conversation.js";
-import { parse_session_reply, session_request, session_batch_limit } from "../../src/contracts/conversation.js";
+import { parse_session_reply, session_receipt, session_request, session_batch_limit } from "../../src/contracts/conversation.js";
+import { web_fetch_page } from "../../src/contracts/research.js";
 import { get_model_order_approval_refusal } from "../../src/tool_runtime/order-feedback.js";
 import { apply_session_tool } from "../../src/tool_runtime/session-effects.js";
 import { enqueue_message } from "../../src/delivery/outbox-store.js";
@@ -1021,6 +1022,97 @@ test("Restarted core rejects a saved disposition and agent sends only fresh text
     model.close();
     model.closeAllConnections();
   }
+});
+
+test("WebFetch continues the retained source across Core restart and denies revoked access", async t => {
+  const tg = await create_telegram_fixture_for_tests(t, 123);
+  const fixture = await create_core_fixture_for_tests(t);
+  const runtime = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID(),
+    NODE_OPTIONS: "--import=./tests/scenarios/public-research-transport.mjs", ...tg.env_for_database(fixture.db) };
+  const body = `${"a".repeat(8000)}${"b".repeat(8000)}original tail`;
+  async function start_core(text: string, users = `${first},${second}`) {
+    return fixture.start({ ...runtime, HRAFN_TEST_RESEARCH_BODY: text, TELEGRAM_ALLOWED_USER_IDS: users }, "src/bootstrap/role-process.ts");
+  }
+  async function restart_core(core: Awaited<ReturnType<typeof start_core>>, users?: string) {
+    core.child.kill("SIGTERM");
+    await core.finished;
+    return start_core("replacement document must not be read", users);
+  }
+  const before = await start_core(body);
+  const app = setup_for_tests(t, fixture.db);
+  const input_ref = app.send(first, "Check the entire statement as of the decision cutoff");
+  const claim = app.claim();
+  const { scope, run_ref, claim_generation } = claim;
+  const work = { scope, run_ref, claim_generation };
+  const post = (path: string, body: object) => fetch(`http://127.0.0.1:${runtime.TOOL_RUNTIME_PORT}/v1/${path}`, {
+    method: "POST", headers: { authorization: `Bearer ${runtime.TOOL_RUNTIME_TOKEN}`, "content-type": "application/json" },
+    body: JSON.stringify(body), signal: AbortSignal.timeout(4000),
+  });
+  async function get_access() {
+    const response = await post("session/access", work);
+    assert.equal(response.status, 200);
+    return z.object({ core_instance: z.uuid(), allowed: z.boolean(), receipts: z.array(session_receipt) }).parse(await response.json());
+  }
+  function make_request(batch: ToolBatch, core_instance: string) {
+    const call = batch.tools[0]!;
+    return session_request.parse({ kind: "session_tool", tool_name: call.tool_name, args: JSON.parse(call.args_json),
+      host: { ...work, core_instance, input_ref, tool_call_ref: call.tool_call_ref, model_call_ref: batch.model_call_ref } });
+  }
+  async function get_page(request: ReturnType<typeof make_request>) {
+    const response = await post("tools", request);
+    assert.equal(response.status, 200);
+    const { outcome } = session_receipt.parse(await response.json());
+    assert.equal(outcome.kind, "accepted");
+    return web_fetch_page.parse(outcome.value);
+  }
+  const access = await get_access();
+  assert.ok(access.allowed);
+  const url = "https://www.federalreserve.gov/newsevents/pressreleases/monetary20250101a.htm";
+  const cutoff = Date.UTC(2020, 0, 1);
+  const fetch_batch = app.reply(claim, [{ type: "tool_use", id: "head", name: "web_fetch", input: { url, known_at_ms: cutoff } }]);
+  const fetch_request = make_request(fetch_batch, access.core_instance);
+  const head = await get_page(fetch_request);
+  assert.equal(head.text, body.slice(0, 8000));
+  const recovered = await get_access();
+  assert.equal(recovered.receipts.length, 1);
+  assert.deepEqual(recovered.receipts[0]?.outcome, { kind: "accepted", value: head });
+  assert.equal(app.complete(claim, fetch_batch), "completed");
+
+  const after = await restart_core(before);
+  app.reopen_for_tests();
+  const resumed = await get_access();
+  assert.ok(resumed.allowed);
+  assert.notEqual(resumed.core_instance, access.core_instance);
+  const next = app.reply(claim, [{ type: "tool_use", id: "middle", name: "read_web_fetch", input: { page_ref: head.coverage.next_page_ref } }]);
+  const old_instance = await post("tools", make_request(next, access.core_instance));
+  assert.equal(old_instance.status, 403);
+  await old_instance.body?.cancel();
+  const middle = await get_page(make_request(next, resumed.core_instance));
+  assert.equal(middle.text, body.slice(8000, 16000));
+  assert.equal(middle.coverage.snapshot_ref, head.coverage.snapshot_ref);
+  assert.equal(middle.retrieved_at_ms, head.retrieved_at_ms);
+  assert.equal(middle.known_at_ms, cutoff);
+  assert.equal(app.complete(claim, next), "completed");
+  assert.doesNotMatch(after.stdout, /research_fixture_read/);
+
+  const last = app.reply(claim, [{ type: "tool_use", id: "tail", name: "read_web_fetch", input: { page_ref: middle.coverage.next_page_ref } }]);
+  const pending = app.register(claim, last, 0, app.channels([first, second], resumed.core_instance));
+  const revoked_core = await restart_core(after, second);
+  const denied = await get_access();
+  assert.equal(denied.allowed, false);
+  assert.deepEqual(denied.receipts, []);
+  const reply = await post("tools", make_request(last, denied.core_instance));
+  assert.equal(reply.status, 403);
+  await reply.body?.cancel();
+  const saved = app.db.prepare("SELECT status,result_json,error_json FROM tool_calls WHERE id=?").get(pending.host.tool_call_ref);
+  assert.deepEqual({ ...saved }, { status: "failed", result_json: null, error_json: '{"kind":"rejected","reason":"input_not_eligible"}' });
+  assert.doesNotMatch(revoked_core.stdout, /research_fixture_read/);
+  const restored_core = await restart_core(revoked_core);
+  const restored = await get_access();
+  assert.equal(restored.allowed, false);
+  assert.deepEqual(restored.receipts, []);
+  assert.doesNotMatch(restored_core.stdout, /research_fixture_read/);
+  t.diagnostic("Restarted Core returned original [8000,16000) with zero source reads. Revocation returned HTTP 403 and restoring access left the denied batch without receipts.");
 });
 
 test("Session completion after a lost denial cannot resume the rejected conversation", t => {

@@ -4,7 +4,7 @@ import { get } from "node:https";
 import { lookup } from "node:dns/promises";
 import { isIPv4 } from "node:net";
 import { z } from "zod";
-import { type publication_claim, type web_fetch_args, type web_search_args, web_result } from "../contracts/research.js";
+import { type publication_claim, type web_fetch_args, type web_search_args, public_research_observation } from "../contracts/research.js";
 
 const feeds = {
   fed: "https://www.federalreserve.gov/feeds/press_monetary.xml",
@@ -216,7 +216,7 @@ function get_search_match(row: ResearchRow, terms: string[]) {
 
 type WebRequest = { tool_name: "web_search", args: z.infer<typeof web_search_args> }
   | { tool_name: "web_fetch", args: z.infer<typeof web_fetch_args> };
-export async function read_public_research(request: WebRequest | PublicMarketRequest, signal: AbortSignal, read = read_public_document): Promise<z.infer<typeof web_result>> {
+export async function read_public_research(request: WebRequest | PublicMarketRequest, signal: AbortSignal, read = read_public_document): Promise<z.infer<typeof public_research_observation>> {
   if (request.tool_name !== "web_search" && request.tool_name !== "web_fetch") return read_public_market(request, signal, read);
   const { tool_name: research_tool, args } = request;
   const attempted_at_ms = Date.now();
@@ -225,8 +225,8 @@ export async function read_public_research(request: WebRequest | PublicMarketReq
   const feed_url = feeds[source];
   const known_at_ms = args.known_at_ms ?? null;
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
-  function observation(retrieved_at_ms: number, truncated: boolean) {
-    return { research_tool, source, feed_url, known_at_ms, retrieved_at_ms, untrusted: true, truncated,
+  function observation(retrieved_at_ms: number) {
+    return { research_tool, source, feed_url, known_at_ms, retrieved_at_ms, untrusted: true,
       observed_after_cutoff: known_at_ms !== null && retrieved_at_ms > known_at_ms };
   }
   try {
@@ -242,7 +242,7 @@ export async function read_public_research(request: WebRequest | PublicMarketReq
         return !terms.length || matched_in ? [{ row, matched_in }] : [];
       });
       const items = hits.slice(0, 10).map(({ row, matched_in }) => ({ ...describe_item(row, known_at_ms, retrieved_at_ms), matched_in }));
-      return web_result.parse({ ...observation(retrieved_at_ms, hits.length > 10), items });
+      return public_research_observation.parse({ ...observation(retrieved_at_ms), truncated: hits.length > 10, items });
     }
     const row = rows.find(item => item.url === args.url);
     if (!row) return { research_tool, attempted_at_ms, error: "item_unavailable" };
@@ -255,8 +255,8 @@ export async function read_public_research(request: WebRequest | PublicMarketReq
     }
     const text = page?.text ?? row.updates.map(update =>
       `published_at_ms=${update.published_at_ms ?? "unknown"} updated_at_ms=${update.updated_at_ms ?? "unknown"}: ${update.text}`).join("\n");
-    return web_result.parse({ ...observation(retrieved_at_ms, text.length > 8000),
-      item: describe_item(row, known_at_ms, retrieved_at_ms, page), text: text.slice(0, 8000) });
+    return public_research_observation.parse({ ...observation(retrieved_at_ms),
+      item: describe_item(row, known_at_ms, retrieved_at_ms, page), text });
   } catch {
     signal.throwIfAborted();
     return { research_tool, attempted_at_ms, error: "source_unavailable" };

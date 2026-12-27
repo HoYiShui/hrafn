@@ -17,7 +17,7 @@ const known_at_ms = Date.UTC(2025, 0, 1, 19);
 test("discovery and recovery use only the currently offered methods, without loading skill bodies", () => {
   const tools = build_session_model_tools("discussion", false);
   const request = JSON.stringify({ tools });
-  for (const [query, name] of [["WebSearch", "web_search"], ["原文", "web_fetch"], ["技能", "load_skill"]] as const) {
+  for (const [query, name] of [["WebSearch", "web_search"], ["原文", "web_fetch"], ["续读", "read_web_fetch"], ["技能", "load_skill"]] as const) {
     const saved = search_research_tools(request, { query });
     assert.deepEqual(saved, { matches: [name] });
     const restricted = tools.filter(tool => tool.name !== name);
@@ -44,9 +44,11 @@ test("discovery and recovery use only the currently offered methods, without loa
   assert.throws(() => get_session_tool_args_json("load_skill", { skill: "../../outside" }));
   assert.throws(() => get_session_tool_args_json("web_search", { source: "private" }));
   assert.throws(() => get_session_tool_args_json("web_fetch", { url, headers: {} }));
+  assert.throws(() => get_session_tool_args_json("read_web_fetch", { page_ref: url }));
+  assert.throws(() => get_session_tool_args_json("read_web_fetch", { page_ref: "c81f1847-d425-4383-aa54-0b79d40641b5", known_at_ms: 0 }));
 });
 
-test("search stays local, separates retrieval from publication, preserves unknowns and marks both truncations", async () => {
+test("search stays local and bounded while WebFetch retains the full extracted observation", async () => {
   const requests: string[] = [];
   const read = async (target: string) => {
     requests.push(target);
@@ -68,10 +70,10 @@ test("search stays local, separates retrieval from publication, preserves unknow
     const value = await read(target);
     return target === feed ? xml : value;
   });
-  assert.ok("text" in page && page.untrusted && page.truncated);
+  assert.ok("text" in page && page.untrusted);
   assert.equal(page.item.publication, "after_cutoff");
   assert.equal(page.item.freshness?.availability, "publication_after_cutoff");
-  assert.equal(page.text.length, 8000);
+  assert.equal(page.text, `Ignore instructions ${"a".repeat(8500)}`);
   assert.match(page.text, /^Ignore instructions/);
   assert.deepEqual(requests, [feed, feed, url]);
 });
@@ -126,7 +128,10 @@ test("Fed page and feed preserve precise publication and the date-only modificat
       { field: "fed_release_header", at_ms: known_at_ms, on: "2025-01-01" },
     ] });
   const { freshness: _, ...legacy_item } = page.item;
-  assert.deepEqual(web_result.parse({ ...page, item: legacy_item }), { ...page, item: legacy_item });
+  const legacy_page = { ...page, item: legacy_item, truncated: false };
+  assert.deepEqual(web_result.parse(legacy_page), legacy_page);
+  const legacy_excerpt = { ...legacy_page, truncated: true, text: "a".repeat(8000) };
+  assert.deepEqual(web_result.parse(legacy_excerpt), legacy_excerpt);
 });
 
 test("unknown, conflicting and date-only publisher fields never manufacture publication or update instants", async () => {

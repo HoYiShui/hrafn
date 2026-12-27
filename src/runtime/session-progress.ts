@@ -20,6 +20,7 @@ const visible_tools = {
   get_bitcoin_blocks: "查询比特币区块统计",
   web_search: "检索公开公告与市场事件",
   web_fetch: "核对公开来源原文",
+  read_web_fetch: "续读已取得的公开来源正文",
   load_skill: "加载交易研究方法",
   tool_search: "查找研究方法与参数",
   get_health_status: "检查服务状态",

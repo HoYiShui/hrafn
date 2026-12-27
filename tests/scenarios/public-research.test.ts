@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { z } from "zod";
-import { web_result } from "../../src/contracts/research.js";
+import { web_fetch_page, web_result } from "../../src/contracts/research.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests } from "./core-fixture.js";
 import { start_model_for_tests, tool } from "./watch-model-fixture.js";
 
@@ -133,9 +133,102 @@ test("Session Agent discovers and loads a skill, keeps the goal and receives pub
   assert.ok(page.text.length > 100 && page.observed_after_cutoff);
   assert.deepEqual(last.body.messages.slice(1, 7), hits.body.messages.slice(1, 7));
   const stored = db.prepare("SELECT result_json FROM tool_calls WHERE tool_name='web_fetch' AND json_extract(result_json, '$.item.url')=?").get(url);
-  assert.deepEqual(JSON.parse(String(stored?.result_json)), page);
+  const { retained_tail, ...stored_page } = JSON.parse(String(stored?.result_json));
+  assert.deepEqual(stored_page, page);
+  assert.equal(typeof retained_tail === "string", page.truncated);
   t.diagnostic(`Fed source ${url}`);
   t.diagnostic(`Fed pub + update ${JSON.stringify({ published_at_ms: page.item.published_at_ms, updated_on: page.item.freshness.updated_on, updated_at_ms: page.item.updated_at_ms })}`);
-  t.diagnostic(`Fed retrieval ${JSON.stringify({ retrieved_at_ms: page.retrieved_at_ms, availability: page.item.freshness.availability, length: page.text.length, truncated: page.truncated })}`);
+  if (!page.truncated) {
+    const covered = web_fetch_page.parse(page).coverage;
+    assert.deepEqual([covered.start, covered.end, covered.total, covered.end_of_body, covered.next_page_ref],
+      [0, page.text.length, page.text.length, true, null]);
+  }
+  t.diagnostic(`Fed retrieval ${JSON.stringify({ retrieved_at_ms: page.retrieved_at_ms, availability: page.item.freshness.availability,
+    length: page.text.length, truncated: page.truncated, coverage: web_fetch_page.parse(page).coverage })}`);
   last.send([{ type: "text", text: `事后资料 ${url}` }], "end_turn");
+});
+
+test("Session Agent reads a controlled long WebFetch through EOF and rejects unrelated references", async t => {
+  const app = await create_core_fixture_for_tests(t);
+  const llm = await start_model_for_tests(t);
+  const runtime = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
+  const body = `${"a".repeat(7999)}📈第二页 ${"b".repeat(8300)}结尾独有证据`;
+  const core = await app.start({ ...runtime, NODE_OPTIONS: "--import=./tests/scenarios/public-research-transport.mjs",
+    HRAFN_TEST_RESEARCH_BODY: body }, "src/bootstrap/role-process.ts");
+  const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...runtime, ...llm.env, HRAFN_DB_PATH: app.db });
+  t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
+  async function create_session() {
+    const created = await app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name: "WebFetch coverage" } });
+    return z.object({ session_ref: z.uuid() }).parse(await created.json()).session_ref;
+  }
+  async function post(session_ref: string, text: string) {
+    const response = await app.api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id: randomUUID(), body: { text } });
+    assert.equal(response.status, 201);
+  }
+  const first_session = await create_session();
+  const goal = "核实决策截面之后的公告依据。读到正文末尾并说明覆盖情况。";
+  await post(first_session, goal);
+  const first = await llm.next(0);
+  assert.match(first.body.system, /same coverage\.snapshot_ref/);
+  assert.match(first.body.system, /through end_of_body=true/);
+  const known_at_ms = Date.UTC(2020, 0, 1);
+  first.send([tool("find", "web_search", { source: "fed", query: "FOMC", known_at_ms })]);
+  const found = await llm.next(1);
+  const hits = web_result.parse(results.parse(found.body.messages.at(-1)?.content)[0]!.content);
+  assert.ok("items" in hits && hits.items[0] && hits.items[1]);
+  const args = { url: hits.items[0].url, known_at_ms };
+  found.send([tool("fetch", "web_fetch", args)]);
+  const head = await llm.next(2);
+  const page1 = web_fetch_page.parse(results.parse(head.body.messages.at(-1)?.content)[0]!.content);
+  const start_ref = z.uuid().parse(page1.coverage.next_page_ref);
+  assert.equal(page1.coverage.snapshot_ref, start_ref);
+  assert.deepEqual([page1.coverage.start, page1.coverage.end, page1.coverage.total, page1.coverage.end_of_body],
+    [0, 7999, body.length, false]);
+  assert.doesNotMatch(JSON.stringify(head.body), /retained_tail|第二页|结尾独有证据/);
+  head.send([tool("read2", "read_web_fetch", { page_ref: start_ref }), tool("unknown", "read_web_fetch", { page_ref: randomUUID() })]);
+  const middle = await llm.next(3);
+  const [second, unknown] = results.parse(middle.body.messages.at(-1)?.content);
+  const page2 = web_fetch_page.parse(second!.content);
+  assert.deepEqual(unknown!.content, { kind: "rejected", reason: "invalid_reference" });
+  assert.equal(page2.coverage.start, 7999);
+  assert.match(page2.text, /^📈第二页/);
+  assert.doesNotMatch(JSON.stringify(middle.body), /retained_tail|结尾独有证据/);
+  middle.send([tool("read3", "read_web_fetch", { page_ref: page2.coverage.next_page_ref }),
+    tool("malformed", "web_fetch", { url: hits.items[1].url, known_at_ms })]);
+  const end = await llm.next(4);
+  const [third, malformed] = results.parse(end.body.messages.at(-1)?.content);
+  const page3 = web_fetch_page.parse(third!.content);
+  assert.equal(malformed!.content.error, "source_unavailable");
+  const pages = [page1, page2, page3];
+  for (const [index, page] of pages.entries()) {
+    assert.deepEqual(page.item, page1.item);
+    assert.equal(page.known_at_ms, known_at_ms);
+    assert.equal(page.retrieved_at_ms, page1.retrieved_at_ms);
+    assert.equal(page.coverage.snapshot_ref, start_ref);
+    assert.equal(page.coverage.start, pages[index - 1]?.coverage.end ?? 0);
+    assert.equal(page.coverage.end, page.coverage.start + page.text.length);
+    assert.equal(page.coverage.total, body.length);
+    assert.ok(page.untrusted && page.observed_after_cutoff);
+  }
+  assert.equal(pages.map(page => page.text).join(""), body);
+  assert.deepEqual([page3.coverage.end, page3.coverage.end_of_body, page3.coverage.next_page_ref, page3.truncated],
+    [body.length, true, null, false]);
+  assert.ok(JSON.stringify(end.body.messages[0]).includes(goal));
+  using db = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
+  const saved = JSON.parse(String(db.prepare("SELECT result_json FROM tool_calls WHERE id=?").get(start_ref)?.result_json));
+  assert.equal(saved.text + saved.retained_tail, body);
+  assert.equal(core.stdout.split("\n").filter(line => line.includes('"kind":"research_fixture_read"')).length, 5);
+  t.diagnostic(`Controlled source ${args.url} ranges ${pages.map(page => `[${page.coverage.start},${page.coverage.end})`).join(" ")} of ${body.length}, EOF=true`);
+  end.send([{ type: "text", text: "已读到模拟公告正文结尾。" }], "end_turn");
+
+  const other_session = await create_session();
+  for (const [index, session_ref] of [other_session, first_session].entries()) {
+    await post(session_ref, "尝试使用先前的正文引用。");
+    const request = await llm.next(5 + index * 2);
+    request.send([tool("old", "read_web_fetch", { page_ref: start_ref })]);
+    const rejected = await llm.next(6 + index * 2);
+    assert.deepEqual(results.parse(rejected.body.messages.at(-1)?.content)[0]!.content, { kind: "rejected", reason: "invalid_reference" });
+    assert.doesNotMatch(JSON.stringify(rejected.body), /retained_tail|第二页|结尾独有证据/);
+    rejected.send([{ type: "text", text: "此前的正文引用在当前输入不可用。" }], "end_turn");
+  }
 });
