@@ -43,7 +43,7 @@ const fibonacci_retracement = z.strictObject({
 }).refine(({ start_ms, end_ms, start_price, end_price }) => start_ms !== end_ms && start_price !== end_price);
 
 const channel_price = annotation_price.refine(price => new Decimal(price).lte("17014118346046923173168730371588410.5727"));
-const parallel_channel = z.strictObject({
+export const parallel_channel = z.strictObject({
   kind: z.literal("parallel_channel"), start_ms: timestamp_ms, end_ms: timestamp_ms,
   lower_start_price: channel_price, lower_end_price: channel_price,
   upper_start_price: channel_price, upper_end_price: channel_price,

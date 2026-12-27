@@ -51,6 +51,7 @@ function describe_observation({ trigger, purpose, condition, basis }: Extract<Te
       + (trigger.expires_at_ms !== undefined ? `，到期 ${new Date(trigger.expires_at_ms).toISOString()}` : "")
     : trigger.kind === "candle_close" ? `Hyperliquid 主网 ${trigger.instrument} ${trigger.interval} K 线收盘`
     : trigger.kind === "candle_close_all" ? `Hyperliquid 主网 ${trigger.interval} 同一收盘 · ${format_close_conditions(trigger)}`
+    : trigger.kind === "channel_close" ? "仅支持桌面用户原图"
     : trigger.kind === "candle_reclaim" ? format_reclaim_condition(trigger)
     : `Hyperliquid 主网 ${trigger.instrument} 采样买一价${trigger.direction === "up" ? "上穿" : "下穿"} ${trigger.price}，冷却 ${trigger.cooldown_ms / 1000} 秒`;
   return [`触发　${when}`, condition && `条件　${condition}`, `用途　${purpose}`,

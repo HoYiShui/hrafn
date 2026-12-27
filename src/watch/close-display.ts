@@ -1,11 +1,14 @@
 import { z } from "zod";
 import { candle_query, combined_close_sample, parse_watch_candle, type MarketWatchSample } from "../contracts/market-watch.js";
-import { candle_close_all_trigger } from "../contracts/watch.js";
+import { candle_close_all_trigger, channel_close_trigger } from "../contracts/watch.js";
+import { parallel_channel } from "../contracts/session-dialogue.js";
+import { evaluate_channel_close, format_channel_condition } from "./channel-close.js";
 import { format_close_conditions } from "./combined-close.js";
 import { format_reclaim_condition, get_candle_reclaim_check } from "./candle-reclaim.js";
 
 export const market_observation = z.looseObject({ kind: z.literal("market_observation"), checks: z.array(z.unknown()) });
-const candle_check = z.looseObject({ query: candle_query, sample: z.unknown() });
+const candle_check = z.looseObject({ query: candle_query, sample: z.unknown(), trigger: z.unknown().optional(),
+  channel: z.unknown().optional(), disposition: z.unknown().optional(), projected_price: z.unknown().optional() });
 const combined_check = z.looseObject({ disposition: z.literal("triggered"), trigger: candle_close_all_trigger,
   query: candle_query.omit({ instrument: true }).extend({ kind: z.literal("candle_close_all") }), sample: combined_close_sample });
 
@@ -80,6 +83,16 @@ export function build_market_watch_close_label(event: unknown) {
     const closed = get_closed_candle_check(check);
     if (!closed) continue;
     const { instrument, interval, candles: [bar] } = closed.sample;
+    const trigger = channel_close_trigger.safeParse(closed.trigger).data;
+    if (trigger) {
+      const channel = parallel_channel.safeParse(closed.channel).data;
+      const result = channel && evaluate_channel_close(trigger, channel, bar.close_time_ms, bar.close);
+      if (trigger.instrument === instrument && trigger.interval === interval && closed.disposition === "triggered"
+        && result?.disposition === "triggered" && closed.projected_price === result.projected_price) {
+        conditions.add(`Core 已验通道收盘（UTC）${format_close_time_utc(bar.close_time_ms)} · ${format_channel_condition(trigger)} · 收 ${bar.close} · 沿价 ${result.projected_price}`);
+      }
+      continue;
+    }
     const time = format_close_time_utc(bar.close_time_ms);
     const labels = closes.get(time) ?? new Set<string>();
     labels.add(`${instrument} ${interval}`);

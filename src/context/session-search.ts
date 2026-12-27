@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { api_principal, is_discussion_only_input, restore_user_message } from "../adapters/http/protocol.js";
-import { candle_reclaim_trigger } from "../contracts/watch.js";
+import { candle_reclaim_trigger, channel_close_trigger } from "../contracts/watch.js";
 import { watch_registration_receipt } from "../contracts/conversation.js";
 import { source_version } from "../contracts/facts.js";
 import { search_context_args, session_history_snapshot, type SessionHistoryQuery } from "../contracts/session-search.js";
@@ -496,7 +496,9 @@ function list_watches(db: DatabaseSync, session: string, { limit = default_limit
         w.intent_json->>'$.purpose' purpose,w.intent_json->>'$.trigger.kind' trigger,
         w.intent_json->>'$.trigger.price' price,w.intent_json->>'$.trigger.interval' interval,
         w.intent_json->>'$.trigger.expires_at_ms' expires_at_ms,
-        CASE WHEN w.intent_json->>'$.trigger.kind'='candle_reclaim' THEN w.intent_json->'$.trigger' END reclaim_trigger_json,
+        CASE WHEN w.intent_json->>'$.trigger.kind'='channel_close' THEN w.registration_json->'$.channel' END channel_json,
+        CASE WHEN w.intent_json->>'$.trigger.kind'='channel_close' THEN w.registration_json->>'$.detail' END channel_detail,
+        CASE WHEN w.intent_json->>'$.trigger.kind' IN ('channel_close','candle_reclaim') THEN w.intent_json->'$.trigger' END reclaim_trigger_json,
         CASE WHEN w.intent_json->>'$.trigger.kind'='candle_reclaim' THEN w.intent_json->>'$.condition' END reclaim_condition`}
     FROM watches w JOIN system_versions v ON v.id=w.pinned_version_id AND v.system_id=w.system_id
     ${watch_cancellation_join}
@@ -518,9 +520,11 @@ function list_watches(db: DatabaseSync, session: string, { limit = default_limit
       model: batch?.model_call_ref ?? null, cancellation_input: batch?.input_ref ?? null,
       ...(legacy ? {} : { now: Date.now() }) });
   return { ...(!legacy && { watch_page_version: 2 }),
-    watches: rows.slice(0, limit).map(({ stage, reclaim_trigger_json, reclaim_condition, ...row }) => {
+    watches: rows.slice(0, limit).map(({ stage, channel_json, channel_detail, reclaim_trigger_json, reclaim_condition, ...row }) => {
       const listed = { ...row, status: stage ?? row.status };
       if (typeof reclaim_trigger_json !== "string" || typeof row.watch_ref !== "string") return listed;
+      if (typeof channel_json === "string") return { ...listed, channel: JSON.parse(channel_json), detail: channel_detail,
+        trigger_details: channel_close_trigger.parse(JSON.parse(reclaim_trigger_json)) };
       const trigger_details = candle_reclaim_trigger.parse(JSON.parse(reclaim_trigger_json));
       const last_check = listed.status === "active" ? get_latest_candle_reclaim_check(db, row.watch_ref) : undefined;
       return { ...listed, trigger_details, ...(reclaim_condition !== null && { condition: reclaim_condition }),

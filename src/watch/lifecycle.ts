@@ -1,3 +1,4 @@
+import { candle_interval_ms } from "../contracts/market.js";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
@@ -8,6 +9,7 @@ import { finish_idle_session_driver } from "../runtime/ingress.js";
 import { enqueue_market_watch_recheck, market_watch_recheck_key } from "../runtime/market-watch.js";
 import { define_operation } from "../store/db-operation.js";
 import { format_reclaim_condition } from "./candle-reclaim.js";
+import { get_channel_source, format_channel_condition } from "./channel-close.js";
 import { is_retest_line_valid } from "./chart-retest.js";
 import { format_close_conditions } from "./combined-close.js";
 import { timer_target_is_deferred } from "./timer.js";
@@ -63,7 +65,7 @@ const applicable_market_watch_check = `EXISTS (
   WHERE c.id=e.scope_id AND w.id=json_extract(check_entry.value,'$.watch_ref')
     AND w.pinned_version_id=json_extract(check_entry.value,'$.system_version_ref')
     AND w.kind='observation' AND (w.status='active' OR (w.status='completed'
-      AND w.intent_json->>'$.trigger.kind'='chart_retest'
+      AND w.intent_json->>'$.trigger.kind' IN ('chart_retest','channel_close')
       AND w.registration_json->>'$.terminal_record_ref'=check_entry.value->>'$.record_ref'))
     AND CASE WHEN w.registration_json->>'$.control_revision' IS NOT NULL AND check_entry.value->>'$.watch_revision' IS NOT NULL
       THEN check_entry.value->>'$.watch_revision'>=w.registration_json->>'$.control_revision'
@@ -86,6 +88,8 @@ export const current_watch_input = `((e.source='core:follow' AND (${current_foll
 const invalid = () => refuse_session_command("invalid_watch", "请核对本会话、观察用途、有效范围、版本和当前修订号。可以先问我当前有哪些观察。");
 
 function is_valid_draft(db: DatabaseSync, input: SessionInput, draft: ObservationDraft) {
+  if (draft.trigger.kind === "channel_close" && (draft.scope.kind !== "session"
+    || !get_channel_source(db, input, draft.trigger))) return false;
   if (draft.trigger.kind === "chart_retest" && (!is_retest_line_valid(db, input.session_ref, draft.trigger)
     || (draft.trigger.expires_at_ms !== undefined && draft.trigger.expires_at_ms <= input.now))) return false;
   if (draft.basis?.some(source => !db.prepare(`SELECT 1 FROM context_records r WHERE r.session_id=? AND r.id=?
@@ -100,12 +104,17 @@ function is_valid_draft(db: DatabaseSync, input: SessionInput, draft: Observatio
 
 export function create_observation(db: DatabaseSync, input: SessionInput, draft: ObservationDraft) {
   const ref = randomUUID();
+  const channel = draft.trigger.kind === "channel_close" ? get_channel_source(db, input, draft.trigger) : undefined;
+  const last_close_ms = channel && draft.trigger.kind === "channel_close"
+    ? channel.end_ms - channel.end_ms % candle_interval_ms[draft.trigger.interval] : undefined;
   db.prepare(`INSERT INTO watches (id,session_id,system_id,pinned_version_id,episode_id,kind,intent_json,scope_json,
     registration_json,capability_status,status,schema_version,created_at)
     VALUES (?,?,?,?,?,'observation',?,?,?,'unverified','pending',1,?)`).run(ref, input.session_ref, input.system_ref,
       draft.system_version_ref, draft.scope.kind === "session" ? null : draft.scope.episode_refs[0], JSON.stringify(draft),
       JSON.stringify(draft.scope), JSON.stringify({ input_ref: input.input_ref, registration: "pending",
+        channel, last_close_ms,
         detail: draft.trigger.kind === "mark_replay" ? mark_scope
+          : draft.trigger.kind === "channel_close" ? format_channel_condition(draft.trigger)
           : draft.trigger.kind === "candle_reclaim" ? `${format_reclaim_condition(draft.trigger)} · 等待注册` : undefined }), input.now);
   if (!db.prepare(`SELECT 1 FROM watches w WHERE id=? AND ${applicable}`).get(ref)) throw new Error("Inapplicable watch");
   for (const source of new Set(draft.basis?.map(entry => entry.record_ref))) {
@@ -139,14 +148,16 @@ export function apply_watch_command(db: DatabaseSync, input: SessionInput, comma
     const watch = db.prepare(`SELECT status,revision,kind,json_extract(registration_json,'$.detail') detail
       FROM watches w WHERE id=? AND session_id=? AND registration_json->>'$.paused' IS NOT 1
       AND (intent_json->>'$.trigger.expires_at_ms' IS NULL OR intent_json->>'$.trigger.expires_at_ms'>?)
-      AND finished_at IS NULL AND ${applicable}`).get(watch_ref, input.session_ref, input.now);
+      AND coalesce(registration_json->>'$.last_close_ms',?)>?
+      AND finished_at IS NULL AND ${applicable}`).get(watch_ref, input.session_ref, input.now, input.now + 1, input.now);
     if (!watch) return invalid();
     const revision = z.int().parse(watch.revision);
     if (watch.status === "active") return { state: "registered", watch_ref, revision, registration: "registered",
       text: `原安排 ${watch_ref} 仍有效，未改变条件或时刻。${watch.detail ?? ""}` };
     if (watch.kind !== "observation" || watch.status !== "interrupted") return invalid();
     const retry = db.prepare(`UPDATE watches SET revision=revision+1,status='pending',capability_status='unverified',
-      registration_json=? WHERE id=? AND revision=? AND status='interrupted'`)
+      registration_json=json_patch(?,json_object('channel',registration_json->'$.channel',
+        'last_close_ms',registration_json->>'$.last_close_ms')) WHERE id=? AND revision=? AND status='interrupted'`)
       .run(JSON.stringify({ input_ref: input.input_ref, registration: "pending" }), watch_ref, revision);
     if (retry.changes !== 1) throw new Error("Registration revision changed");
     return { state: "registered", watch_ref, revision: revision + 1, registration: "pending", requested_at_ms: input.now,
@@ -160,10 +171,11 @@ export function apply_watch_command(db: DatabaseSync, input: SessionInput, comma
       registration_json=json_set(json_remove(registration_json,'$.market_bid_baseline'),'$.paused',?,'$.detail',?,'$.reason',?,'$.control_input_ref',?,
         '$.control_revision',revision+1,'$.market_registered_at_ms',?,'$.resumed_at_ms',?)
       WHERE id=? AND session_id=? AND revision=? AND status=? AND finished_at IS NULL AND ${sampled_observation}
+        AND (registration_json->>'$.last_close_ms' IS NULL OR registration_json->>'$.last_close_ms'>?)
         AND coalesce(registration_json->>'$.paused',0)=?
         AND (intent_json->>'$.trigger.expires_at_ms' IS NULL OR intent_json->>'$.trigger.expires_at_ms'>?) AND ${applicable}`)
       .run(pause ? "interrupted" : "active", Number(pause), text, reason, input.input_ref, input.now, pause ? null : input.now,
-        watch_ref, input.session_ref, expected_revision, pause ? "active" : "interrupted", Number(!pause), input.now);
+        watch_ref, input.session_ref, expected_revision, pause ? "active" : "interrupted", input.now, Number(!pause), input.now);
     if (changed.changes !== 1) return invalid();
     db.prepare("UPDATE market_watch_state SET baseline_json=NULL WHERE watch_id=?").run(watch_ref);
     dismiss_stale_events(db, watch_ref, input.now);
@@ -271,6 +283,10 @@ export const registration_operations = {
     const review = trigger.kind === "review";
     const book = trigger.kind === "btc_bid_below";
     if (sampled_watch_kinds.some(kind => kind === trigger.kind)) {
+      if (trigger.kind === "channel_close" && db.prepare(`UPDATE watches AS w SET status='completed',finished_at=?,
+        revision=revision+1,registration_json=json_set(registration_json,'$.reason','expired','$.detail','线段内已无未来收盘')
+        WHERE id=? AND revision=? AND status='pending' AND intent_json=? AND registration_json->>'$.last_close_ms'<=?
+          AND ${applicable}`).run(args.now, args.watch_ref, args.revision, args.intent_json, args.now).changes) return true;
       const supported = args.market_watch === true;
       const detail = supported ? "等待 Hyperliquid 主网新鲜行情，条件未知" : "缺少 Hyperliquid 主网观察来源，条件未知";
       return db.prepare(`UPDATE watches AS w SET revision=revision+1,status=?,capability_status=?,
@@ -278,6 +294,7 @@ export const registration_operations = {
         WHERE id=? AND revision=? AND status='pending' AND intent_json=? AND ${applicable}`)
         .run(supported ? "active" : "interrupted", supported ? "degraded" : "unavailable", supported ? "registered" : "unsupported",
           trigger.kind === "candle_close_all" ? `${trigger.interval} 同一收盘 · ${format_close_conditions(trigger)} · ${detail}`
+            : trigger.kind === "channel_close" ? `${format_channel_condition(trigger)} · ${detail}`
             : trigger.kind === "candle_reclaim" ? `${format_reclaim_condition(trigger)} · ${detail}` : detail,
           args.now, args.watch_ref, args.revision, args.intent_json).changes === 1;
     }

@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { Decimal } from "decimal.js";
+import { parallel_channel } from "../contracts/session-dialogue.js";
+import { evaluate_channel_close, format_channel_condition } from "./channel-close.js";
 import { book_stale_after_ms, candle_interval_ms } from "../contracts/market.js";
 import { candle_query, market_watch_candle_count, market_watch_query, market_watch_sample, market_watch_slot_ms as slot_ms,
   parse_watch_bid, parse_watch_candle, parse_watch_candle_read, type CandleQuery, type MarketWatchSample, type MarketWatchSource } from "../contracts/market-watch.js";
@@ -25,10 +27,11 @@ const commit = scan.extend({ checked_at_ms: instant, tickets: z.array(ticket), r
 const bid_baseline = z.strictObject({ price: positive_price, source_time_ms: instant });
 const row = z.object({ watch_ref: z.uuid(), session_id: z.uuid(), pinned_version_id: z.uuid(), revision: z.int().positive(),
   capability_status: z.string(), detail: z.string().nullable(), registered_at_ms: instant, resumed_at_ms: instant.nullable(), previous_slot: instant.nullable(),
-  legacy_trigger_slot: instant.nullable(),
+  channel_json: z.string().nullable(), legacy_trigger_slot: instant.nullable(),
   last_trigger_source_time_ms: instant.nullable(), baseline_json: z.string().nullable(), intent_json: z.string() });
 type Watch = z.infer<typeof row>;
 const active_market_watches = `SELECT w.id watch_ref,w.session_id,w.pinned_version_id,w.revision,w.intent_json,w.capability_status,
+    w.registration_json->'$.channel' channel_json,
     json_extract(w.registration_json,'$.market_registered_at_ms') registered_at_ms,
     json_extract(w.registration_json,'$.resumed_at_ms') resumed_at_ms,
     json_extract(w.registration_json,'$.detail') detail,
@@ -41,20 +44,24 @@ const active_market_watches = `SELECT w.id watch_ref,w.session_id,w.pinned_versi
 
 function get_due_check(watch: Watch, slot: number) {
   const { trigger, purpose, condition } = observation.parse(JSON.parse(watch.intent_json));
-  if (trigger.kind !== "candle_close" && trigger.kind !== "candle_close_all" && trigger.kind !== "candle_reclaim"
+  if (trigger.kind !== "channel_close" && trigger.kind !== "candle_close" && trigger.kind !== "candle_close_all" && trigger.kind !== "candle_reclaim"
     && trigger.kind !== "price_cross" && trigger.kind !== "chart_retest") return null;
   if (trigger.kind === "chart_retest" && trigger.expires_at_ms !== undefined && slot >= trigger.expires_at_ms) return null;
   const duration = trigger.kind === "price_cross" || trigger.kind === "chart_retest" ? slot_ms : candle_interval_ms[trigger.interval];
-  const as_of_ms = slot - slot % duration;
-  const since = Math.max(watch.previous_slot ?? 0, watch.registered_at_ms - watch.registered_at_ms % duration);
+  const channel = trigger.kind === "channel_close" ? parallel_channel.parse(JSON.parse(watch.channel_json!)) : undefined;
+  const cutoff = Math.min(slot, channel?.end_ms ?? slot);
+  const as_of_ms = cutoff - cutoff % duration;
+  const registered = Math.max(watch.registered_at_ms, channel ? (watch.resumed_at_ms ?? 0) : 0);
+  const since = Math.max(watch.previous_slot ?? 0, registered - registered % duration,
+    channel ? (Math.ceil(channel.start_ms / duration) - 1) * duration : 0);
   if (as_of_ms <= since) return null;
   const skipped_slots = (as_of_ms - since) / duration - 1;
-  const check = { purpose, condition, skipped_slots };
+  const check = { purpose, condition, skipped_slots, channel };
   if (trigger.kind === "candle_close_all") {
     const query: CandleQuery = { kind: "candle_close", instrument: "BTC", interval: trigger.interval, as_of_ms };
     return { query, companion_query: { ...query, instrument: "ETH" } satisfies CandleQuery, trigger, ...check };
   }
-  const query: Ticket["query"] = trigger.kind === "candle_close" || trigger.kind === "candle_reclaim"
+  const query: Ticket["query"] = trigger.kind === "channel_close" || trigger.kind === "candle_close" || trigger.kind === "candle_reclaim"
     ? { kind: "candle_close", instrument: trigger.instrument, interval: trigger.interval, as_of_ms }
     : trigger.kind === "chart_retest" ? get_retest_query(trigger, get_retest_progress(skipped_slots ? null : watch.baseline_json), as_of_ms)
     : { kind: trigger.kind, instrument: trigger.instrument, as_of_ms };
@@ -159,6 +166,17 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
       get_close_leg(due.companion_query, read_sample(due.companion_query))]) : null;
     const last_trigger_source_time_ms = trigger.kind === "price_cross" ? get_last_trigger_source_time(db, watch)
       : trigger.kind === "candle_reclaim" ? watch.last_trigger_source_time_ms : null;
+    const channel = due.channel;
+    let projection;
+    if (channel && trigger.kind === "channel_close" && sample.status === "current" && sample.kind === "candles") {
+      const { close, close_time_ms } = sample.candles[0];
+      projection = evaluate_channel_close(trigger, channel, close_time_ms, close);
+      if (!projection) sample = { status: "unknown", reason: "invalid_sample" };
+      else {
+        const { previous_candles: _history, ...closed } = sample;
+        sample = closed;
+      }
+    }
     let reclaim;
     if (trigger.kind === "candle_reclaim" && sample.status === "current" && sample.kind === "candles") {
       const cooldown_until_ms = last_trigger_source_time_ms === null ? null : last_trigger_source_time_ms + trigger.cooldown_ms;
@@ -177,11 +195,13 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
       ? evaluate_retest(due.trigger, get_retest_progress(watch.baseline_json), sample, due.skipped_slots, record_ref, resumed) : null;
     const baseline = sample.status === "current" && sample.kind === "best_bid" ? { price: sample.price, source_time_ms: sample.source_time_ms } : null;
     const check = { trigger, purpose, condition, skipped_slots, watch_ref, watch_revision: revision, system_version_ref: watch.pinned_version_id,
-      ...(combined ?? { query, sample, ...(retest ?? reclaim ?? (trigger.kind === "price_cross" && sample.status === "current" && sample.kind === "best_bid"
+      ...(combined ?? { query, sample, ...(channel && { channel }), ...(projection ?? retest ?? reclaim ?? (trigger.kind === "price_cross" && sample.status === "current" && sample.kind === "best_bid"
         ? evaluate_crossing(watch, trigger, slot, sample, last_trigger_source_time_ms)
         : { disposition: sample.status === "current" ? "triggered" : "unknown" })) }) };
     const triggered = check.disposition === "triggered";
-    const terminal = !!retest && (triggered || retest.stage === "invalidated");
+    const terminal = channel && trigger.kind === "channel_close"
+      ? triggered || query.as_of_ms + candle_interval_ms[trigger.interval] > channel.end_ms
+      : !!retest && (triggered || retest.stage === "invalidated");
     const current = check.sample.status === "current";
     db.prepare(`INSERT INTO context_records (id,kind,session_id,scope_json,source,source_revision,revision,content_json,
       schema_version,observed_at,created_at) VALUES (?,'receipt',?,?,?,?,1,?,1,?,?)`)
@@ -194,7 +214,11 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
       .run(watch_ref, due.query.as_of_ms, retest ? JSON.stringify(retest.next) : baseline === null ? null : JSON.stringify(baseline),
         triggered && sample.status === "current" && (baseline || reclaim) ? sample.source_time_ms : last_trigger_source_time_ms);
     const capability_status = current && retest?.stage !== "interrupted" ? "available" : "degraded";
-    const detail = trigger.kind === "candle_close_all"
+    const detail = trigger.kind === "channel_close"
+      ? [format_channel_condition(trigger), new Date(query.as_of_ms).toISOString(),
+        projection ? `收 ${projection.close} · 沿价 ${projection.projected_price} · ${triggered ? "已触发" : "未满足"}` : "缺少收盘，条件未知",
+        skipped_slots && `漏检 ${skipped_slots} 根`, terminal && !triggered && "线段已结束"].filter(Boolean).join(" · ")
+      : trigger.kind === "candle_close_all"
       ? `Hyperliquid 主网 ${trigger.interval} 同一收盘 · ${format_close_conditions(trigger)} · ${
         triggered ? "同时满足" : current ? "未同时满足" : "缺少行情，条件未知"}`
       : trigger.kind === "candle_reclaim" ? `${format_reclaim_condition(trigger)} · ${
@@ -204,7 +228,7 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
       const changed = db.prepare(`UPDATE watches SET revision=revision+1,trigger_generation=trigger_generation+?,
         status='completed',finished_at=?,capability_status=?,registration_json=json_set(registration_json,
           '$.detail',?,'$.terminal_record_ref',?,'$.outcome',?,'$.market_last_trigger_at_ms',?) WHERE id=? AND revision=?`)
-        .run(Number(triggered), checked_at_ms, capability_status, detail, record_ref, retest.stage, triggered ? slot : null, watch_ref, revision);
+        .run(Number(triggered), checked_at_ms, capability_status, detail, record_ref, retest?.stage ?? (triggered ? "triggered" : "expired"), triggered ? slot : null, watch_ref, revision);
       if (changed.changes !== 1) throw new Error("Chart Watch revision changed");
     } else if (triggered || capability_status !== watch.capability_status || detail !== watch.detail) {
       const changed = db.prepare(`UPDATE watches SET revision=revision+1,trigger_generation=trigger_generation+?,
@@ -213,7 +237,7 @@ function record_market_watch_samples(db: DatabaseSync, { slot, checked_at_ms, ti
         .run(Number(triggered), capability_status, Number(triggered), detail, slot, detail, watch_ref, revision);
       if (changed.changes !== 1) throw new Error("Market Watch revision changed");
     }
-    if ((combined || trigger.kind === "candle_reclaim") && !triggered) continue;
+    if ((channel || combined || trigger.kind === "candle_reclaim") && !triggered) continue;
     const session = sessions.get(watch.session_id) ?? { triggers: 0, checks: [] };
     session.triggers += Number(triggered || terminal || retest?.interruption === true);
     session.checks.push({ ...check, record_ref });
