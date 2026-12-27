@@ -35,6 +35,7 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
   const requests: z.infer<typeof sent_request>[] = [];
   const { promise: release_response, resolve: release } = Promise.withResolvers<void>();
   const correction = "请更正 AZUREBTC 记忆。那次等收盘才考虑追单，只针对当次判断，不是长期偏好。";
+  const entry_question = "我常提前入场吗？";
   const preference_text = "AZUREBTC 我长期偏好在回顾里用 UTC 显示时间。";
   const support_text = "AZUREBTC 蓝枫样本中，我在收盘前十分钟抢跑，之后被扫掉。这是当日复盘事实，只讨论。";
   const general_before_id = randomUUID();
@@ -58,7 +59,7 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
           edit: { action: "replace", record_ref: original.record_ref, expected_revision: original.revision, kind: "judgment", text: revised_note },
           reply: { content: "已更正为当次判断。" } },
       } });
-    } else if (text?.endsWith("read") && request.messages.length === 1) {
+    } else if ((text?.endsWith("read") || text === entry_question) && request.messages.length === 1) {
       content.push({ type: "tool_use", name: "build_session_context", id: randomUUID(), input: {} });
     } else if (text === "AZUREBTC before read" && request.messages.length === 3) {
       // Force a copied inference through the real Session Memory writer to exercise its stored provenance.
@@ -270,6 +271,15 @@ test("Trader-aware Session requests and tool receipts follow Personal Memory rev
   assert.deepEqual(restored.initial_body.personal_memory?.memories, current.initial_body.personal_memory?.memories);
   assert.deepEqual(restored.tool_body.personal_memory?.memories, current.tool_body.personal_memory?.memories);
   assert.doesNotMatch(JSON.stringify(requests_for_tests(after_restart)), stale_texts);
+  const new_session = await create_session_for_tests("new trader session after correction");
+  const fresh = await send_for_tests(`session:${new_session}`, entry_question);
+  await finish_for_tests(fresh);
+  const fresh_views = views_for_tests(fresh);
+  for (const view of [fresh_views.initial_body, fresh_views.tool_body]) {
+    assert.deepEqual(view.personal_memory?.memories, current.initial_body.personal_memory?.memories.filter(item => item.kind === "judgment"));
+    assert.equal(view.personal_memory?.entry_review, undefined);
+  }
+  assert.doesNotMatch(JSON.stringify(requests_for_tests(fresh)), stale_texts);
   const restored_note = (await recall_for_tests("山杏")).memories.find(item => item.record_ref === revised.record_ref);
   assert.ok(restored_note?.correction);
   for (const [link, expected] of [[restored_note.sources[0]!, support],

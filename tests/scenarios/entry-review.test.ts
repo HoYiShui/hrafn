@@ -25,8 +25,12 @@ test("Personal uses calendar months and explicit durations", () => {
   const end = Date.UTC(2024, 4, 31, 12);
   assert.equal(get_entry_window(question, end)?.from_ms, Date.UTC(2024, 1, 29, 12));
   assert.equal(get_entry_window("过去两周我是否提前进场，没等收盘？", end)?.from_ms, end - 14 * 86400000);
+  assert.deepEqual(get_entry_window("我常提前入场吗？", end), { from_ms: Date.UTC(2024, 1, 29, 12), through_ms: end });
+  assert.equal(get_entry_window("过去两周我经常开仓太早吗？", end)?.from_ms, end - 14 * 86400000);
   assert.equal(get_entry_window("今天收盘价多少", end), undefined);
   assert.equal(get_entry_window("等收盘确认再进场", end), undefined);
+  assert.equal(get_entry_window("这次要不要提前入场？", end), undefined);
+  assert.equal(get_entry_window("我经常提前离场吗？", end), undefined);
 });
 
 test("private entry review compares confirmed plans with attributed episode starts across sessions", async t => {
@@ -157,9 +161,12 @@ test("private entry review compares confirmed plans with attributed episode star
   }
   assert.equal((await query(close)).evaluated, 1);
   assert.equal((await query(0, close - 1)).counts.fulfilled, 0);
-  const active = z.uuid().parse((await post("/v1/messages?scope=general", { text: question })).event_ref);
+  const active = z.uuid().parse((await post("/v1/messages?scope=general", { text: "我常提前入场吗？" })).event_ref);
   const memory = get_personal_memory(db, active);
   assert.ok(memory?.entry_review);
+  const same_window = await query(memory.entry_review.from_ms, memory.entry_review.through_ms);
+  assert.deepEqual(memory.entry_review.counts, same_window.counts);
+  assert.equal(memory.entry_review.evaluated, same_window.evaluated);
   assert.equal(memory.entry_review.counts.early, 1);
   assert.equal(memory.entry_review.cases.find(c => c.status === "early")?.fill?.refs.fill_ref, early.fill);
   assert.ok(can_read_personal_memory(db, memory));

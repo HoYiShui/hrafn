@@ -295,6 +295,11 @@ test("Private trader memory follows the current revision, supporting and contrar
   }
   const result = await ask_for_tests(entry_query);
   const snapshot = get_saved_personal_memory(result.request)!;
+  assert.equal(snapshot.entry_review?.evaluated, 0);
+  assert.equal(snapshot.entry_review.counts.early, 0);
+  assert.ok(snapshot.entry_review.cases.some(item => item.reason === "unlinked_commitment" && item.episode_ref === null));
+  assert.match(result.request, /If evaluated is zero, frequency is unknown/);
+  assert.match(result.request, /Never use retrieved samples as a frequency denominator/);
   assert.equal(snapshot.retrieval, socket ? "literal_and_sentence_embedding" : "literal");
   if (!socket) {
     assert.equal(snapshot.coverage?.scoring, "unavailable");

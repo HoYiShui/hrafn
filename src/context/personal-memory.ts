@@ -10,7 +10,7 @@ import { memory_correction_source, memory_edit, memory_query, memory_record, per
 import { http_session_input_owner } from "../runtime/session-stop.js";
 import { define_operation } from "../store/db-operation.js";
 import { is_fact_attribution_input } from "../trading/fact-attribution.js";
-import { get_entry_review, get_entry_window } from "./entry-review.js";
+import { get_entry_review, get_entry_window, is_early_entry_review_query } from "./entry-review.js";
 import { get_dialogue_access } from "./dialogue-access.js";
 import { get_personal_access, get_saved_personal_memory, is_personal_input } from "./personal.js";
 
@@ -163,6 +163,8 @@ export function get_session_personal_memory(db: DatabaseSync, session_ref: strin
   if (!text) return;
   const terms = [...new Set([...memory_segmenter.segment(text.toLowerCase())]
     .filter(part => part.isWordLike && part.segment.length > 1).map(part => part.segment))].slice(0, 8);
+  // ICU can split 入场 into two discarded characters. Match the trading terms directly for habit reviews.
+  if (is_early_entry_review_query(text)) terms.push("入场", "进场", "开仓", "抢跑");
   if (!terms.length) return;
   // TradingSession replay has no Personal Telegram grant. Use Desktop originals throughout the dependency chain.
   const limit = 6;
