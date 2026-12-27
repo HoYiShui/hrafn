@@ -142,7 +142,7 @@ impl CandleWarmup {
             "更早行情不足或有缺口"
         };
         format!(
-            "EMA104 预热不足（{}/{EMA_PERIOD} 根连续 K 线） · {reason}",
+            "预热历史不足（图表窗口前 {}/{EMA_PERIOD} 根连续 K 线） · {reason}",
             self.contiguous
         )
     }

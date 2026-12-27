@@ -214,7 +214,7 @@ test('independent charts, immutable discussions and cutoff on the Metal window',
   const initial = await until(s=>s.index===0 && s.chart?.interval_ms===hour,'initial hourly chart');
   assert.equal(initial.chart.bars,100);
   assert.equal(initial.chart.ema_group[3],null);
-  assert.equal(initial.chart.warmup,'EMA104 预热不足（0/104 根连续 K 线） · 历史行情读取失败');
+  assert.equal(initial.chart.warmup,'预热历史不足（图表窗口前 0/104 根连续 K 线） · 历史行情读取失败');
   dispatch('button,chart-pair');
   await wait_for_for_tests(core.held,12_000);
   dispatch('button,chart-pair-1-15m');

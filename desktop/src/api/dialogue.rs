@@ -1340,7 +1340,7 @@ mod tests {
         let warmup = history.warmup.unwrap();
         assert_eq!(
             warmup.label(),
-            "EMA104 预热不足（0/104 根连续 K 线） · 历史行情读取失败"
+            "预热历史不足（图表窗口前 0/104 根连续 K 线） · 历史行情读取失败"
         );
         let mut chart = crate::chart::Chart::from_candle_history(key, history);
         let recovered = client.get_candle_warmup(key, warmup.retry.unwrap());

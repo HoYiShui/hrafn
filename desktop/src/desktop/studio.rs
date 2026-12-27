@@ -186,14 +186,13 @@ fn candle_warning(c: &Chart, close: i64, window_cutoff_ms: i64) -> Option<&'stat
     if close < window_cutoff_ms - window_cutoff_ms % c.interval_ms {
         return Some("行情滞后");
     }
-    if c.bars.len() < 100
-        || c.bars
-            .windows(2)
-            .any(|p| p[1].time.as_millisecond() - p[0].time.as_millisecond() != c.interval_ms)
+    if c.bars
+        .windows(2)
+        .any(|p| p[1].time.as_millisecond() - p[0].time.as_millisecond() != c.interval_ms)
     {
-        return Some("行情有缺口");
+        return Some("行情有缺口 · 需连续 K 线的指标重新预热");
     }
-    None
+    (c.bars.len() < 100).then_some("历史行情不足")
 }
 
 impl Desktop {
@@ -651,10 +650,15 @@ mod tests {
         assert_eq!(candle_warning(&chart, last, last), None);
         assert_eq!(candle_warning(&chart, last, last - chart.interval_ms), None);
         chart.bars.remove(chart.bars.len() - 130);
-        assert_eq!(candle_warning(&chart, last, last), Some("行情有缺口"));
+        assert_eq!(
+            candle_warning(&chart, last, last),
+            Some("行情有缺口 · 需连续 K 线的指标重新预热")
+        );
         assert_eq!(
             candle_warning(&chart, last - chart.interval_ms, last),
             Some("行情滞后")
         );
+        chart.bars.drain(..chart.bars.len() - 80);
+        assert_eq!(candle_warning(&chart, last, last), Some("历史行情不足"));
     }
 }
