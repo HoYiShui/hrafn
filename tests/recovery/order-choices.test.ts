@@ -265,17 +265,24 @@ test("an HTTP edit returns to its Topic and only displayed buttons commit choice
     FROM proposal_views v JOIN outbox_messages m ON m.view_id=v.id WHERE v.proposal_id=? AND v.revision=2`).get(initial.proposal_ref);
   const revised = read_update();
   assert.ok(revised);
-  const original = JSON.parse(z.string().parse(requests[0]));
-  const { inputs } = JSON.parse(original.messages[0].content);
-  assert.deepEqual(inputs.map((row: { text: string }) => row.text), ["先看看", "我也看看", "给我解释一下", update]);
-  assert.deepEqual({ target: JSON.parse(String(revised.target)), channels: inputs.map((row: { channel: string }) => row.channel) }, {
+  const model_request = z.object({ messages: z.tuple([z.object({ content: z.string() })]).rest(z.unknown()) });
+  const model_inputs = z.object({ inputs: z.array(z.object({ active: z.boolean(), text: z.string(),
+    actor: z.string(), channel: z.enum(["telegram", "http"]) })) });
+  // The HTTP input can join after the first Run boundary. Check the speaker on each active turn.
+  const inputs = requests.flatMap(raw => {
+    const { messages: [first_message] } = model_request.parse(JSON.parse(raw));
+    return model_inputs.parse(JSON.parse(first_message.content)).inputs.filter(input => input.active);
+  });
+  assert.deepEqual(inputs.map(row => row.text), ["先看看", "我也看看", "给我解释一下", update]);
+  assert.deepEqual({ target: JSON.parse(String(revised.target)), channels: inputs.map(row => row.channel) }, {
     target: { channel: "telegram", chat_id: String(chat_id), topic: { kind: "topic", topic_id: String(topic_id) } },
     channels: ["telegram", "telegram", "telegram", "http"],
   });
-  assert.ok(inputs[0].actor);
-  assert.equal(inputs[0].actor, inputs[2].actor);
-  assert.notEqual(inputs[0].actor, inputs[1].actor);
-  assert.notEqual(inputs[0].actor, inputs[3].actor);
+  const [owner_first, other_speaker, owner_again, http_speaker] = inputs;
+  assert.ok(owner_first?.actor && other_speaker && owner_again && http_speaker);
+  assert.equal(owner_first.actor, owner_again.actor);
+  assert.notEqual(owner_first.actor, other_speaker.actor);
+  assert.notEqual(owner_first.actor, http_speaker.actor);
   assert.doesNotMatch(requests.join(""), /73501891|73501892|api-operator|telegram:781|chat_id|topic_id/u);
   await wait_for_for_tests(() => !!read_update()?.remote);
   const remote = Number(read_update()?.remote);

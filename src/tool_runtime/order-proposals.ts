@@ -26,8 +26,14 @@ function get_model_order_input(db: DatabaseSync, input: SessionInput, snapshot: 
   const original = get_session_input(db, input.scope_ref, input.input_ref);
   if (!saved.success || original.kind !== "user_message") return null;
   const active = saved.data.inputs.filter(value => value.active);
+  if (active.length !== 1) return null;
   const expected = JSON.parse(JSON.stringify({ ...original, active: true }));
-  return active.length === 1 && isDeepStrictEqual(active[0], expected) ? original : null;
+  if (isDeepStrictEqual(active[0], expected)) return original;
+  // Older Core requests predate speaker fields and the history projection marker.
+  const legacy = z.object({ context: z.looseObject({ history_projection: z.never().optional() }) }).safeParse(snapshot);
+  if (!legacy.success) return null;
+  const { actor: _actor, channel: _channel, ...legacy_input } = original;
+  return isDeepStrictEqual(active[0], JSON.parse(JSON.stringify({ ...legacy_input, active: true }))) ? original : null;
 }
 
 function is_order_view_referenced(original: NonNullable<ReturnType<typeof get_model_order_input>>, view_ref: string) {

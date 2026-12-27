@@ -107,6 +107,27 @@ async function create_feedback_fixture_for_tests(t: TestContext) {
     assert.equal(response.status, 200);
     return object.parse(await response.json());
   }
+  function restore_order_snapshot_for_tests(input_ref: string, { legacy = true, text }: { legacy?: boolean; text?: string } = {}) {
+    // Recreate the persisted shape from before Core projected actor and channel.
+    using writer = new DatabaseSync(app.db, { timeout: 1000 });
+    const row = writer.prepare(`SELECT m.id,m.request_json FROM model_calls m JOIN checkpoints c ON c.id=m.input_checkpoint_id
+      WHERE m.status='running' AND c.state_json->>'$.active_input_ref'=?`).get(input_ref);
+    const request = z.looseObject({ messages: z.tuple([z.looseObject({ content: z.string() })]).rest(z.unknown()) })
+      .parse(JSON.parse(z.string().parse(row?.request_json)));
+    const snapshot = z.looseObject({ inputs: z.tuple([z.looseObject({ input_ref: z.uuid(), active: z.literal(true),
+      actor: z.string(), channel: z.literal("http"), text: z.string() })]), context: z.record(z.string(), z.unknown()) })
+      .parse(JSON.parse(request.messages[0].content));
+    const [{ actor: _actor, channel: _channel, ...original }] = snapshot.inputs;
+    if (legacy) delete snapshot.context.history_projection;
+    request.messages[0].content = JSON.stringify({ ...snapshot, inputs: [{ ...original, ...(text !== undefined && { text }) }] });
+    const trigger = z.string().parse(writer.prepare("SELECT sql FROM sqlite_schema WHERE name='model_calls_identity_immutable'").get()?.sql);
+    writer.exec("BEGIN IMMEDIATE");
+    writer.exec("DROP TRIGGER model_calls_identity_immutable");
+    assert.equal(writer.prepare("UPDATE model_calls SET request_json=? WHERE id=? AND status='running'")
+      .run(JSON.stringify(request), z.uuid().parse(row?.id)).changes, 1);
+    writer.exec(trigger);
+    writer.exec("COMMIT");
+  }
   async function next_request(input_ref: string) {
     await wait_for_for_tests(() => requests.length > 0);
     const request = requests.shift();
@@ -124,7 +145,8 @@ async function create_feedback_fixture_for_tests(t: TestContext) {
   }
   const native_row = db.prepare("SELECT semantic_status,processing_json FROM inbox_events WHERE source LIKE 'telegram:%' AND source_event_id=?");
   const progress = db.prepare("SELECT semantic_status,run_id,resolved_by_event_id,resolution_json FROM inbox_events WHERE id=?");
-  const completed_tool = db.prepare("SELECT status FROM tool_calls WHERE input_id=? AND tool_name=? AND status IN ('succeeded','failed')");
+  const completed_tool = db.prepare(`SELECT status,args_json,result_json,error_json FROM tool_calls
+    WHERE input_id=? AND tool_name=? AND status IN ('succeeded','failed')`);
   const decide = db.prepare(`SELECT d.action, d.outcome, json_extract(d.result_json,'$.reason') reason, m.item_id FROM proposal_decisions d
     JOIN proposal_decision_items m ON m.decision_id=d.id WHERE d.input_id=?`);
   const decided = (input_ref: string) => wait_for_for_tests(() => !!decide.get(input_ref));
@@ -146,10 +168,106 @@ async function create_feedback_fixture_for_tests(t: TestContext) {
       .run(ref, record_ref).changes, 1);
     return ref;
   }
-  return { display, view_ref, btc, eth, command, confirmation, selection, send, start_agent, next_request, restart_core,
-    read_result, stop_generation, read_messages, evidence, add_evidence_without_receipt_for_tests,
+  return { db, display, view_ref, btc, eth, binding_ref, version, command, confirmation, selection, send, start_agent, next_request, restart_core,
+    read_result, stop_generation, read_messages, evidence, add_evidence_without_receipt_for_tests, restore_order_snapshot_for_tests,
     native_feedback, native_row, progress, completed_tool, decide, decided, jobs, status };
 }
+
+test("a legacy HTTP order batch keeps its saved terms and still checks the exact view and input", { timeout: 40_000 }, async t => {
+  const f = await create_feedback_fixture_for_tests(t);
+  const { view_ref, btc, eth } = f;
+  const replace = "replace_proposal_items";
+  const confirm = "record_order_confirmation";
+  const intent = { action: "place", account_ref: "demo-open", binding_ref: f.binding_ref, system_version_ref: f.version,
+    market: "BTC", side: "buy", position_effect: "reduce", quantity: { kind: "absolute", quantity: "0.25", unit: "base" },
+    method: { kind: "market" }, protections: [], account_impact: "未知" };
+  const replacement = { proposal_ref: f.display.proposal_ref, expected_view_ref: view_ref,
+    replacements: [{ kind: "replace", old_item_refs: [btc], new_items: [{ kind: "order", intent }] }], retained_item_refs: [eth] };
+  await f.start_agent();
+  const edit = await f.send(`展示 ${view_ref} 的 BTC 改减 0.25，保留 ETH。`);
+  let held = await f.next_request(edit);
+  f.restore_order_snapshot_for_tests(edit);
+  held.answer(model_tool(replace, replacement));
+  await wait_for_for_tests(() => !!f.completed_tool.get(edit, replace));
+  const edit_receipt = f.completed_tool.get(edit, replace);
+  assert.equal(edit_receipt?.status, "succeeded");
+  assert.equal(edit_receipt.args_json, JSON.stringify(replacement));
+  const revised = order_publication.strip().parse(JSON.parse(z.string().parse(edit_receipt.result_json)));
+  const { view_ref: current_view } = revised.approve.args;
+  assert.equal(revised.proposal_ref, f.display.proposal_ref);
+  assert.equal(revised.revision, 2);
+  assert.equal(revised.approve.args.item_refs[1], eth);
+  assert.notEqual(revised.approve.args.item_refs[0], btc);
+  assert.equal(f.status(btc), "superseded");
+
+  async function refuse_tool(event_ref: string, name: string, args: object,
+    snapshot?: Parameters<typeof f.restore_order_snapshot_for_tests>[1]) {
+    const request = await f.next_request(event_ref);
+    if (snapshot) f.restore_order_snapshot_for_tests(event_ref, snapshot);
+    request.answer(model_tool(name, args));
+    await wait_for_for_tests(() => !!f.completed_tool.get(event_ref, name));
+    const refusal = f.completed_tool.get(event_ref, name);
+    assert.equal(refusal?.status, "failed");
+    assert.deepEqual(JSON.parse(z.string().parse(refusal.error_json)), { kind: "rejected", reason: "invalid_reference" });
+    assert.deepEqual(f.decide.all(event_ref), []);
+    (await f.next_request(event_ref)).answer();
+    await wait_for_for_tests(() => f.progress.get(event_ref)?.semantic_status === "processed");
+  }
+
+  const wrong = await f.send(`展示 ${view_ref} 的 ETH 批准。`);
+  const approve = { view_ref: current_view, item_refs: [eth], decision: "approve" };
+  await refuse_tool(wrong, confirm, approve);
+  const stale_edit = await f.send(`再次修改展示 ${view_ref} 的 BTC。`);
+  await refuse_tool(stale_edit, replace, replacement);
+  const wrong_binding = await f.send(`展示 ${current_view} 的 BTC 改减 0.5，保留 ETH。`);
+  await refuse_tool(wrong_binding, replace, { ...replacement, expected_view_ref: current_view,
+    replacements: [{ kind: "replace", old_item_refs: [revised.approve.args.item_refs[0]], new_items: [{ kind: "order",
+      intent: { ...intent, binding_ref: randomUUID() } }] }] });
+
+  const stale = await f.send(`批准旧展示 ${view_ref} 里的 ETH。`, "legacy-stale");
+  held = await f.next_request(stale);
+  f.restore_order_snapshot_for_tests(stale);
+  const stale_args = f.selection("approve", [eth]);
+  held.answer(model_tool(confirm, stale_args));
+  await f.decided(stale);
+  assert.equal(f.completed_tool.get(stale, confirm)?.args_json, JSON.stringify({ view_ref, item_refs: [eth], decision: "approve" }));
+  assert.deepEqual(f.decide.all(stale).map(row => ({ ...row })), [{ action: "approve", outcome: "rejected", reason: "stale_view", item_id: eth }]);
+  assert.deepEqual(f.jobs(), []);
+  const refused = await f.read_result("legacy-stale");
+  assert.match(String(refused.text), /原展示已替换/);
+
+  const text = `批准当前展示 ${current_view} 里的 ETH。`;
+  await refuse_tool(await f.send(text), confirm, approve, { legacy: false });
+  await refuse_tool(await f.send(`继续讨论 ${current_view} 里的 ETH。`), confirm, approve, { text });
+  const current = await f.send(text, "legacy-current");
+  held = await f.next_request(current);
+  f.restore_order_snapshot_for_tests(current);
+  held.answer(model_tool(confirm, approve));
+  await f.decided(current);
+  assert.deepEqual(f.decide.all(current).map(row => ({ ...row })), [{ action: "approve", outcome: "accepted", reason: null, item_id: eth }]);
+  const accepted = f.completed_tool.get(current, confirm);
+  assert.equal(accepted?.args_json, JSON.stringify(approve));
+  assert.partialDeepStrictEqual(JSON.parse(z.string().parse(accepted?.result_json)), { view_ref: current_view, item_refs: [eth] });
+  const jobs = f.db.prepare("SELECT id,item_id,status FROM jobs WHERE kind='submit_order'");
+  const queued = jobs.all();
+  assert.deepEqual(queued.map(({ id, ...job }) => job), [{ item_id: eth, status: "queued" }]);
+  const feedback = f.db.prepare(`SELECT d.view_id,d.input_id,m.id message_ref,m.target_snapshot_json target
+    FROM proposal_decisions d JOIN inbox_events e ON e.id=d.input_id
+    JOIN outbox_messages m ON m.id=e.processing_json->>'$.message_ref' AND m.scope_id=e.scope_id
+    WHERE d.input_id IN (?,?) ORDER BY e.seq`);
+  const expected_feedback = feedback.all(stale, current);
+  assert.deepEqual(expected_feedback.map(row => [row.view_id, row.input_id, JSON.parse(String(row.target))]), [
+    [view_ref, stale, { channel: "http" }], [current_view, current, { channel: "http" }],
+  ]);
+  const reply = await f.read_result("legacy-current");
+  await f.restart_core();
+  assert.equal(await f.send(text, "legacy-current"), current);
+  assert.deepEqual(await f.read_result("legacy-current"), reply);
+  assert.deepEqual(await f.read_result("legacy-stale"), refused);
+  assert.deepEqual(feedback.all(stale, current), expected_feedback);
+  assert.deepEqual(jobs.all(), queued);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM proposal_views WHERE proposal_id=?").get(revised.proposal_ref)?.n, 2);
+});
 
 test("later defer blocks the entire grouped choice including an approval in second position", async t => {
   const f = await create_feedback_fixture_for_tests(t);
