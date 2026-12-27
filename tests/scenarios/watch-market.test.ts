@@ -295,9 +295,25 @@ async function create_http_watch_fixture_for_tests(t: TestContext, options: { ac
     return Response.json([{ s: req.coin, i: req.interval, t: req.endTime + 1 - candle_interval_ms[req.interval], T: req.endTime,
       o: "100", h: "102", l: "99", c: "101", v: "2.3" }]);
   });
-  const core = start_core(config.value);
+  const core_config = config.value;
+  let core = start_core(core_config);
   void core.catch(() => {});
   t.after(async () => { process.emit("disconnect"); await core; });
+  async function restart_core_for_tests(now: number) {
+    process.emit("disconnect");
+    await core;
+    t.mock.timers.setTime(now);
+    core = start_core(core_config);
+    void core.catch(() => {});
+    const started = performance.now();
+    // Observe the startup heartbeat before any POST can cause its own schedule check.
+    for (;;) {
+      const response = await f.api("/v1/personal/today").catch(() => null);
+      if (response?.ok && z.object({ checked_at_ms: z.int().nullable() }).parse(await response.json()).checked_at_ms === now) break;
+      assert.ok(performance.now() - started < 7000, "Core did not resume Today's schedule");
+      await new Promise<void>(resolve => setTimeout(resolve, 20));
+    }
+  }
   const started = performance.now();
   while (!(await f.api("/v1/health").catch(() => null))?.ok) {
     assert.ok(performance.now() - started < 7000, "core did not open the API");
@@ -316,7 +332,7 @@ async function create_http_watch_fixture_for_tests(t: TestContext, options: { ac
     t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
   }
   const create_for_tests = async (name: string) => z.uuid().parse((await post_for_tests("/v1/sessions", { name })).session_ref);
-  return { close, f, llm, db, start_agent_for_tests, post_for_tests, create_for_tests, config_token };
+  return { close, f, llm, db, start_agent_for_tests, post_for_tests, create_for_tests, config_token, restart_core_for_tests };
 }
 
 const http_follow_up = z.looseObject({ input_ref: z.uuid(), seq: z.int(), message_ref: z.uuid(), text: z.string(), delivery: z.string(),
@@ -385,6 +401,115 @@ function get_accepted_drawings_for_tests(step: WatchModelStep, id: string) {
   assert.equal(error, false, JSON.stringify(value));
   return chart_drawing_result.parse(value).chart_drawings;
 }
+
+test("Core Today invalidates account risk references on read revocation and regrant", { timeout: 20000 }, async t => {
+  const account_ref = randomUUID();
+  const fixture = await create_http_watch_fixture_for_tests(t, { account_ref });
+  const { f, post_for_tests, db } = fixture;
+  const { path } = await create_chart_watch_session_for_tests(fixture);
+  const today = "/v1/personal/today";
+  const settings = { enabled: true, updates: true, system: false, morning: "08:30", evening: "20:30",
+    weekly_day: 7, quiet_start: "23:00", quiet_end: "07:00", utc_offset: 480 };
+  await post_for_tests(today, { action: "configure", revision: 0, settings });
+  const access = `/v1/accounts/${account_ref}/read-authorization`;
+  await post_for_tests(access, { action: "grant", expected_revision: 0, confirmed: true });
+  const proposal = await post_for_tests(path, { kind: "account_bind", account_ref });
+  await post_for_tests(path, z.looseObject({}).parse(proposal.approve));
+  const result = await post_for_tests(today, { action: "configure", revision: 1, settings });
+  assert.partialDeepStrictEqual(result.notices, [{ important: true, source_index: 0 }]);
+  assert.match(JSON.stringify(result.notices), /尚无有效持仓观察/);
+  await post_for_tests(access, { action: "revoke", expected_revision: 1, confirmed: true });
+  for (const regrant of [false, true]) {
+    if (regrant) await post_for_tests(access, { action: "grant", expected_revision: 2, confirmed: true });
+    const response = await f.api(today);
+    assert.equal(response.status, 200);
+    const data = z.object({ items: z.array(z.unknown()), notices: z.array(z.looseObject({ summary: z.string() })) }).parse(await response.json());
+    assert.equal(data.items.length, regrant ? 1 : 0);
+    assert.match(data.notices[0]!.summary, /无法复核/);
+    assert.equal(data.notices[0]!.source_index, undefined);
+    assert.equal((await f.api(today, { method: "POST", body: { action: "feedback", id: 1, feedback: "irrelevant" } })).status, 409);
+  }
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+});
+
+test("Core Today groups actual Watch hits, keeps approvals separate and applies feedback across restart", { timeout: 35000 }, async t => {
+  const fixture = await create_http_watch_fixture_for_tests(t);
+  const { close, f, db, post_for_tests, create_for_tests, restart_core_for_tests } = fixture;
+  const { register_watch_for_tests, path, session_ref } = await create_chart_watch_session_for_tests(fixture);
+  const trigger = { kind: "candle_close", instrument: "BTC", interval: "15m" };
+  const refs = [await register_watch_for_tests("First close", trigger), await register_watch_for_tests("Second close", trigger)];
+  const conditions = () => db.prepare("SELECT id,intent_json,pinned_version_id FROM watches ORDER BY id").all();
+  const original = conditions();
+  const today = "/v1/personal/today";
+  const inbox = z.object({ items: z.array(z.object({ watch_ref: z.uuid().optional(), session_ref: z.uuid(), detail: z.string() })),
+    notices: z.array(z.object({ id: z.int(), kind: z.string(), summary: z.string(), important: z.boolean().optional(),
+      source_indices: z.array(z.int()).optional() })) });
+  const settings = { enabled: true, updates: true, system: false, morning: "00:16", evening: "00:31",
+    weekly_day: new Date(close).getUTCDay() || 7, quiet_start: "23:00", quiet_end: "00:01", utc_offset: 0 };
+  let revision = 0;
+  const check = async () => inbox.parse(await post_for_tests(today, { action: "configure", settings, revision: revision++ }));
+  async function advance(minutes: number) {
+    const slot = close + minutes * 60000;
+    t.mock.timers.setTime(slot + 11000);
+    await wait_for_for_tests(() => db.prepare("SELECT count(*) n FROM market_watch_state WHERE checked_slot_ms=?").get(slot)?.n === 2);
+  }
+  assert.deepEqual((await check()).notices, []);
+  const pending = await create_for_tests("Pending review");
+  await post_for_tests(`/v1/sessions/${pending}`, { kind: "system_version", content: { trading_logic: "Synthetic logic",
+    entry_exit_conditions: "Synthetic conditions", position_management: "Synthetic management" } });
+  await advance(0);
+  assert.deepEqual((await check()).notices, []);
+  await restart_core_for_tests(close + 60000);
+  const released = await check();
+  assert.deepEqual(released.notices.map(n => n.important ?? false), [true, false]);
+  const [approval, group] = released.notices;
+  assert.match(approval!.summary, /待确认/);
+  assert.match(group!.summary, /本次新增 2 条/);
+  assert.deepEqual(new Set(group!.source_indices!.map(i => released.items[i]?.watch_ref)), new Set(refs));
+  const history = await f.api(`${path}?desktop=1&limit=100`);
+  const watches = z.object({ watches: z.array(z.object({ watch_ref: z.uuid() })) }).parse(await history.json()).watches;
+  for (const i of group!.source_indices!) {
+    assert.equal(released.items[i]?.session_ref, session_ref);
+    assert.ok(watches.some(w => w.watch_ref === released.items[i]?.watch_ref));
+  }
+  const feedback = { action: "feedback", id: group!.id, feedback: "irrelevant" };
+  await post_for_tests(today, feedback);
+  await restart_core_for_tests(close + 120000);
+  await advance(15);
+  const reduced = await check();
+  assert.equal(reduced.notices.length, 2);
+  assert.equal(reduced.items.filter(i => i.detail.includes("已触发")).length, 2);
+  assert.deepEqual(conditions(), original);
+  t.mock.timers.setTime(close + 16 * 60000);
+  assert.match((await check()).notices[0]!.summary, /观察 2/);
+  await advance(30);
+  t.mock.timers.setTime(close + 31 * 60000);
+  assert.deepEqual((await check()).notices.map(n => n.kind), ["weekly", "evening", "morning", "update", "update"]);
+  await advance(1440 + 15);
+  const expired = await check();
+  assert.match(expired.notices[0]!.summary, /本次新增 2 条/);
+  const next = { ...feedback, id: expired.notices[0]!.id };
+  await post_for_tests(today, next);
+  await post_for_tests(today, { ...next, feedback: "useful" });
+  await advance(1440 + 30);
+  const restored = await check();
+  assert.match(restored.notices[0]!.summary, /本次新增 2 条/);
+  assert.equal(restored.notices[0]!.id, next.id + 2); // morning and one grouped update
+  assert.deepEqual(conditions(), original);
+  for (const watch_ref of refs) {
+    const expected_revision = db.prepare("SELECT revision FROM watches WHERE id=?").get(watch_ref)?.revision;
+    await post_for_tests(path, { kind: "cancel_watch", args: { kind: "observation", watch_ref, expected_revision, reason: "Withdraw source" } });
+  }
+  assert.equal((await f.api(today, { method: "POST", body: feedback })).status, 409);
+  const revoked = await check();
+  assert.doesNotMatch(JSON.stringify(revoked), /已触发|First close|Second close/);
+  assert.equal(revoked.notices.find(n => n.id === group!.id)?.source_indices, undefined);
+  await restart_core_for_tests(close + 3 * day + hour);
+  const recovered = await check();
+  assert.deepEqual(recovered.notices.map(n => n.kind), ["catchup", ...revoked.notices.map(n => n.kind)]);
+  assert.deepEqual((await check()).notices, recovered.notices);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+});
 
 test("Core retries a late 15m candle at the original cutoff and publishes a single Watch reply", { timeout: 20_000 }, async t => {
   const reads: number[] = [];

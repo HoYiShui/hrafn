@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
-import { briefing_state, create_briefing_state, get_briefing_inbox, record_briefing_check } from "../../src/runtime/briefings.js";
+import { briefing_state, create_briefing_state, get_briefing_inbox, record_briefing_check, record_briefing_feedback } from "../../src/runtime/briefings.js";
 import { create_core_fixture_for_tests, wait_for_for_tests } from "../scenarios/core-fixture.js";
 
 const update = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -78,6 +78,37 @@ test("only matching authorized evidence survives restart, expiry, replacement an
   assert.ok(get_briefing_inbox(restored, { items: [], more: false }).notices.every(n => n.summary.includes("无法复核")));
   delete restored.notices[0]!.sources;
   assert.match(get_briefing_inbox(restored, view, [null, event]).notices.at(-1)!.summary, /历史通知/);
+});
+
+test("frequency feedback respects scope, revocation and importance without duplicating backlog", () => {
+  const state = create_briefing_state();
+  state.settings.enabled = true;
+  const at = sunday + 600 * minute;
+  const first = { kind: "watch", session_ref: "A", reminder_topic: "price_cross:BTC", title: "First", detail: "Sample" };
+  const second = { ...first, session_ref: "B", title: "Second" };
+  const pair = { items: [first, second], more: false };
+  const events = [update("first"), update("second")];
+  record_briefing_check(state, at, []);
+  record_briefing_check(state, at + minute, events, pair);
+  const revoked = { items: [second], more: false };
+  const remaining = get_briefing_inbox(state, revoked, [events[1]!]).notices[0]!;
+  assert.partialDeepStrictEqual(remaining, { source_indices: [0] });
+  assert.doesNotMatch(remaining.summary, /First/);
+  assert.equal(record_briefing_feedback(state, 1, "irrelevant", at + minute, revoked, [events[1]!]), false);
+  assert.equal(record_briefing_feedback(state, 1, "irrelevant", at + minute, pair, events), true);
+  const view = { items: [first, second, { ...first, reminder_topic: "price_cross:ETH" }, { ...second, muted: true },
+    { ...first, stage: "invalidated" }, { ...first, kind: "execution" }, { ...first, kind: "discussion_timer" }], more: false };
+  const next = view.items.map((_, i) => update(`change-${i}`));
+  record_briefing_check(state, at + 2 * minute, next, view);
+  record_briefing_check(state, at + 3 * minute, next, view);
+  assert.equal(state.latest, 5);
+  const inbox = get_briefing_inbox(state, view, next);
+  assert.partialDeepStrictEqual(inbox.notices.slice(0, 4), [{ important: true, source_indices: [6] },
+    { important: true, source_indices: [5] }, { important: true, source_indices: [4] }, { source_indices: [1, 2] }]);
+  assert.doesNotMatch(JSON.stringify(state), /BTC|ETH|Sample|First|Second/);
+  record_briefing_check(state, at + 3 * 86400000, [update("ordinary"), update("important")],
+    { items: [first, { ...second, kind: "execution" }], more: false });
+  assert.deepEqual(state.notices.slice(5).map(n => [n.kind, n.important]), [["catchup", undefined], ["update", true]]);
 });
 
 test("revoked deferred updates and disabled progress reminders do not surface later", () => {

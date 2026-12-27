@@ -25,6 +25,50 @@ const message_row = z.object({
   event_ref: z.uuid(), request_id: z.string(), seq: z.int().positive(), received_at_ms: z.int(), input_text: z.string(),
 });
 
+const navigation_request = session_navigation_request.extend({ personal });
+
+export function list_session_navigation(db: DatabaseSync, order_mode: z.infer<typeof navigation_request>,
+  approvals?: Map<string, string[]>) {
+  const now = Date.now();
+  const access = get_dialogue_access(db, order_mode.personal);
+  const sessions = db.prepare(`SELECT s.id session_ref, t.name, s.system_id system_ref, s.default_version_id version_ref,
+    MAX(s.created_at, COALESCE((SELECT MAX(MAX(e.received_at, COALESCE(r.finished_at, e.received_at)))
+      FROM inbox_events e LEFT JOIN agent_runs r ON r.id=e.run_id AND r.scope_id=e.scope_id
+      WHERE e.scope_id=c.id AND ${access.input}), s.created_at)) latest_activity_ms,
+    EXISTS (SELECT 1 FROM agent_runs r WHERE r.scope_id=c.id
+      AND r.status='running' AND r.lease_expires_at>:now AND (${http_session} OR EXISTS (
+        SELECT 1 FROM inbox_events e WHERE e.scope_id=c.id AND e.run_id=r.id AND ${access.input}))) running,
+    (${http_session}) has_business_history,
+    (s.status='active' AND t.status<>'archived' AND ${http_session}) active
+    ${access.sessions} ORDER BY s.created_at DESC, s.id`).all({ ...access.params, now });
+  const list_waiting_views = db.prepare(`SELECT DISTINCT v.id view_ref, i.kind FROM proposals p
+    JOIN proposal_views v ON v.proposal_id=p.id AND v.session_id=p.session_id AND v.sealed_at IS NOT NULL
+    JOIN proposal_view_items m ON m.view_id=v.id
+    JOIN proposal_items i ON i.id=m.item_id AND i.status='proposed' AND i.approval_decision_id IS NULL
+    WHERE p.session_id=? AND p.status IN ('presented','decided','deferred') AND NOT EXISTS (
+      SELECT 1 FROM proposal_views newer WHERE newer.proposal_id=p.id AND newer.revision>v.revision AND newer.sealed_at IS NOT NULL)
+    AND json_extract(v.display_json,'$.approve.args.view_ref')=v.id`);
+  const home = personal_navigation(db, order_mode.personal);
+  return { ...(home && { personal: home }), sessions: sessions.flatMap(row => {
+    const identity = session_listing.safeParse(row);
+    if (!identity.success) return [];
+    const { session_ref, name } = identity.data;
+    const waiting = row.active === 1 ? list_waiting_views.all(session_ref).filter(view => {
+      const view_ref = z.uuid().parse(view.view_ref);
+      const context = { session_ref, now, version_ref: z.uuid().nullable().parse(row.version_ref) };
+      if (view.kind === "order") {
+        return list_current_order_choices(db, { ...order_mode, ...context, simulate: order_mode.simulate === true }, view_ref).length > 0;
+      }
+      return has_current_session_approval_basis(db, { ...context, system_ref: z.uuid().parse(row.system_ref) }, view_ref);
+    }) : [];
+    if (waiting.length) approvals?.set(session_ref, [...new Set(waiting.map(view => String(view.view_ref)))]);
+    return [session_navigation_listing.parse({ session_ref, name, activity: {
+      latest_activity_ms: row.latest_activity_ms, running: row.running === 1, awaiting_confirmation: waiting.length > 0,
+      ...(row.has_business_history !== 1 && { dialogue_only: true }),
+    } })];
+  }) };
+}
+
 export const session_dialogue_operations = {
   get_personal_messages, get_forum_audience,
   get_personal_overview: define_operation("read", z.strictObject({}), db => {
@@ -43,45 +87,7 @@ export const session_dialogue_operations = {
       .all(access.params);
     return { sessions: rows.flatMap(row => session_listing.safeParse(row).data ?? []) };
   }),
-  list_client_session_navigation: define_operation("read", session_navigation_request.extend({ personal }), (db, order_mode) => {
-    const now = Date.now();
-    const access = get_dialogue_access(db, order_mode.personal);
-    const sessions = db.prepare(`SELECT s.id session_ref, t.name, s.system_id system_ref, s.default_version_id version_ref,
-      MAX(s.created_at, COALESCE((SELECT MAX(MAX(e.received_at, COALESCE(r.finished_at, e.received_at)))
-        FROM inbox_events e LEFT JOIN agent_runs r ON r.id=e.run_id AND r.scope_id=e.scope_id
-        WHERE e.scope_id=c.id AND ${access.input}), s.created_at)) latest_activity_ms,
-      EXISTS (SELECT 1 FROM agent_runs r WHERE r.scope_id=c.id
-        AND r.status='running' AND r.lease_expires_at>:now AND (${http_session} OR EXISTS (
-          SELECT 1 FROM inbox_events e WHERE e.scope_id=c.id AND e.run_id=r.id AND ${access.input}))) running,
-      (${http_session}) has_business_history,
-      (s.status='active' AND t.status<>'archived' AND ${http_session}) active
-      ${access.sessions} ORDER BY s.created_at DESC, s.id`).all({ ...access.params, now });
-    const list_waiting_views = db.prepare(`SELECT DISTINCT v.id view_ref, i.kind FROM proposals p
-      JOIN proposal_views v ON v.proposal_id=p.id AND v.session_id=p.session_id AND v.sealed_at IS NOT NULL
-      JOIN proposal_view_items m ON m.view_id=v.id
-      JOIN proposal_items i ON i.id=m.item_id AND i.status='proposed' AND i.approval_decision_id IS NULL
-      WHERE p.session_id=? AND p.status IN ('presented','decided','deferred') AND NOT EXISTS (
-        SELECT 1 FROM proposal_views newer WHERE newer.proposal_id=p.id AND newer.revision>v.revision AND newer.sealed_at IS NOT NULL)
-      AND json_extract(v.display_json,'$.approve.args.view_ref')=v.id`);
-    const home = personal_navigation(db, order_mode.personal);
-    return { ...(home && { personal: home }), sessions: sessions.flatMap(row => {
-      const identity = session_listing.safeParse(row);
-      if (!identity.success) return [];
-      const { session_ref, name } = identity.data;
-      const awaiting_confirmation = row.active === 1 && list_waiting_views.all(session_ref).some(view => {
-        const view_ref = z.uuid().parse(view.view_ref);
-        const context = { session_ref, now, version_ref: z.uuid().nullable().parse(row.version_ref) };
-        if (view.kind === "order") {
-          return list_current_order_choices(db, { ...order_mode, ...context, simulate: order_mode.simulate === true }, view_ref).length > 0;
-        }
-        return has_current_session_approval_basis(db, { ...context, system_ref: z.uuid().parse(row.system_ref) }, view_ref);
-      });
-      return [session_navigation_listing.parse({ session_ref, name, activity: {
-        latest_activity_ms: row.latest_activity_ms, running: row.running === 1, awaiting_confirmation,
-        ...(row.has_business_history !== 1 && { dialogue_only: true }),
-      } })];
-    }) };
-  }),
+  list_client_session_navigation: define_operation("read", navigation_request, (db, mode) => list_session_navigation(db, mode)),
   get_session_messages: define_operation("read", session_messages_request.extend({ personal }), (db, args): SessionMessagesPage | "item_too_large" | null => {
     const { session_ref, limit, before, personal: binding } = args;
     const access = get_dialogue_access(db, binding);

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { setTimeout } from "node:timers/promises";
 import type { SessionRuntime } from "../../bootstrap/session-runtime.js";
-import { briefing_change, briefing_state, create_briefing_state, get_briefing_inbox, record_briefing_check } from "../../runtime/briefings.js";
+import { briefing_change, briefing_state, create_briefing_state, get_briefing_inbox, record_briefing_check, record_briefing_feedback } from "../../runtime/briefings.js";
 import type { Database } from "../../store/db.js";
 import { reject_http, type ApiRequest, type ApiResponse } from "./server.js";
 
@@ -73,9 +73,9 @@ export function create_today(path: string, db: Database, mode: SessionRuntime["o
           next.pending = [];
         } else record_briefing_check(next, Date.now(), updates, view);
       } else if (input.action === "feedback") {
-        const notice = next.notices.find(n => n.id === input.id);
-        if (!notice) reject_http(409, "BRIEFING_CHANGED");
-        notice.feedback = input.feedback;
+        if (!record_briefing_feedback(next, input.id, input.feedback, Date.now(), view, updates)) {
+          reject_http(409, "BRIEFING_CHANGED");
+        }
       } else {
         if (input.through > next.latest) reject_http(409, "BRIEFING_CHANGED");
         next.through = Math.max(input.through, next.through);

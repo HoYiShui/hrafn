@@ -2,7 +2,38 @@
 
 目标是让用户打开「今日」就能核对晨报、晚报、周复盘和新增进展，知道哪些来源仍有权限、哪些数据不足，并能反馈、回查和管理提醒。
 
-## 已观察到的行为
+## feat/day-briefing 从 90a8986 起的 Core 验证
+
+本次改动在 TypeScript 和 Node.js 后端。沿用现有 Rust GPUI/Ely 的「今日」「当前来源」「不相关」「有用」和原会话入口。系统通知开关、系统设置、正式实例和原会话投递配置均未改动。以下证据来自隔离 SQLite、回环 HTTP 和生产 Core。行情由测试拦截并返回合成数据，账户为临时别名。没有真实外发或交易。
+
+### 真实 Core 与隔离时间
+
+`tests/scenarios/watch-market.test.ts` 中两个 `Core Today` 用例调用 `start_core`。测试只在用例进程内推进 `Date`，数据库工作线程仍使用自己的时钟。测试用配置 POST 触发指定时点的检查，重启后先通过 GET 等待生产心跳推进 `checked_at_ms`，不改状态文件。时间为 UTC。
+
+| 路径 | 可复查的结果 |
+| --- | --- |
+| 23 时至次日 00 时 01 分勿扰 | 新建一份待确认的系统版本，两条独立 BTC 15 分钟 Watch 在零点触发。勿扰期 0 条，重启到结束边界得到 1 条待确认和 1 条普通进展。后者含两个 `source_indices`，逐一对照 Desktop 历史的会话和 Watch ID。 |
+| 降频与定时 | 对普通进展选「不相关」后重启，00 时 15 分再次触发 2 条，新增普通通知 0 条。00 时 16 分晨报统计 2 条观察，00 时 31 分晚报和指定星期的周复盘各 1 条。 |
+| 恢复 | 次日 00 时 15 分恢复 1 条合并进展。再选「不相关」和「有用」，下一轮收盘再次产生 1 条合并进展。比对全部 Watch 的 `intent_json` 和 `pinned_version_id` 不变。撤回两条 Watch 后旧反馈为 409。跨两日重启只增加 1 条补报，再查无新增，订单尝试数为 0。 |
+| 撤权 | 通过账户读取授权和原会话绑定确认产生一条缺少有效持仓观察的独立提醒。撤权后来源数由 1 变 0，再授权后为 1。两次旧摘要均无法复核、无来源索引，提交旧反馈均返回 409。 |
+
+`tests/scenarios/watch.test.ts` 另用真实 Core 子进程验证证据更正和反证各产生一条重要变化，不复制原文，撤回依赖后均失效。两个复议和两种复查的 Today 消息 ID 与原会话已发布记录一致，系统版本失效后全部移除。此组使用本机自然计时和临时数据库。
+
+`tests/recovery/today.test.ts` 的运行时用例另测同一批中的不同会话、不同标的、静音、失效、执行和复议分级，以及仅剩次要来源时拒绝将反馈转给它。该组的执行回执是合成条目。已有子进程恢复测试手动回拨临时状态文件的游标，和上述启动心跳测试分开计证。
+
+### 规则与尚未覆盖的部分
+
+- 「不相关」对普通进展的首条来源生效。同会话同类进展 24 小时内不再单独提醒，仍可在当前来源和定时简报查看。Watch 另按触发类型和标的区分。有效原通知选「有用」提前恢复。重要变化及定时简报的反馈只作记录。调频只影响 Today，未修改 Watch、原会话发信或交易确认。
+- 合并摘要列出当前可核对的编号，现有快捷按钮仍指向一个来源，其他来源从编号对应的当前来源进入。内容更替、撤权或过期后重新匹配，无法复核的原文不保存。Today 仍是快照，检查之间消失的短暂触发、被后续采样覆盖的旧证据及超出页面上限的内容可能遗漏。补报不保证重建完整离线历史。
+- 执行读取沿用 Desktop 历史的账户和路由校验，只纳入近七天本地 HTTP 已可用的回执。本次没有构造订单或检验真实成交、保护单、交易所、Telegram、签名应用、系统通知或原生窗口点击。没有修改桌面代码，下文 Metal 记录来自先前验证。
+- 仅跑定向，合计 13 个测试通过，严格 TypeScript 检查覆盖改动的测试入口及依赖。未运行全仓 `pnpm check`。
+
+```sh
+mise exec -- node --import tsx --test --test-concurrency=1 --test-name-pattern='briefing|matching authorized|frequency feedback|revoked deferred|Core Today|HTTP chart retest with simulated market data|CAS appends corrections|Session dialogue pages|running core retires obsolete' tests/recovery/today.test.ts tests/scenarios/watch-market.test.ts tests/scenarios/watch.test.ts tests/scenarios/session-dialogue.test.ts
+mise exec -- pnpm exec tsc --noEmit --pretty false --target ES2024 --lib ES2024 --module NodeNext --moduleResolution NodeNext --types node --strict --exactOptionalPropertyTypes --noUncheckedIndexedAccess tests/recovery/today.test.ts tests/scenarios/watch-market.test.ts tests/scenarios/watch.test.ts
+```
+
+## 先前的原生回放与验证
 
 - 锁屏下使用原生 GPUI 客户区事件与 Metal 帧，独立回环服务提供合成来源，摘要调用生产 `record_briefing_check` 和 `get_briefing_inbox` 生成。各类通知分别展示，回放没有模拟连续收件顺序。最终运行有 19 次今日读取、4 次设置、1 次已读、1 次有用反馈，无聊天提交。轮询次数会随运行时间变化。
 - 740 × 635 窗口中，晨报显示盘中观察待确认、账户数据缺口和回查提案的询问。周复盘显示 1 轮、来源 2、结束时间、未统计盈亏和执行偏差问题。对应帧为 `today-brief`、`today-weekly`，另有 `today-evening`、`today-update`。

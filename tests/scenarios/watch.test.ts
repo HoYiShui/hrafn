@@ -164,7 +164,12 @@ test("discussion remembers both branches through a fixed background product with
 });
 
 test("CAS appends corrections, retains counterevidence and notifies only an actual dependent", async t => {
-  const { post, db, draft, watch } = await setup_for_tests(t);
+  const { post, db, draft, watch, api } = await setup_for_tests(t);
+  const today = "/v1/personal/today";
+  const settings = { enabled: true, updates: true, system: false, morning: "08:30", evening: "20:30",
+    weekly_day: 7, quiet_start: "00:00", quiet_end: "00:00", utc_offset: 0 };
+  const check = (revision: number) => post({ action: "configure", settings, revision }, randomUUID(), 200, today);
+  await check(0);
   const record = (args: object, id = randomUUID()) => post({ kind: "record_evidence", args }, id);
   const initial = await record({ kind: "evidence", content: claim });
   const source = { record_ref: z.uuid().parse(initial.record_ref), revision: 1 };
@@ -188,8 +193,17 @@ test("CAS appends corrections, retains counterevidence and notifies only an actu
   const alerts = db.prepare("SELECT payload_json FROM inbox_events WHERE kind='watch'").all();
   assert.equal(alerts.length, 2);
   for (const event of alerts) assert.deepEqual(JSON.parse(String(event.payload_json)).dependents, [related]);
+  const briefing = await check(1);
+  const changes = z.array(z.object({ kind: z.string(), important: z.boolean().optional(), summary: z.string() }))
+    .parse(briefing.notices).filter(n => n.kind === "update");
+  assert.equal(changes.length, 2);
+  assert.ok(changes.every(n => n.important && n.summary.includes("证据变化")));
+  assert.doesNotMatch(JSON.stringify(briefing), /原信息不确定|独立材料与原说法冲突/);
   assert.equal((await post({ kind: "cancel_watch", args: { kind: "observation", watch_ref: related,
     expected_revision: 2, reason: "停止" } })).state, "cancelled");
+  const revoked = await api(today);
+  assert.equal(revoked.status, 200);
+  assert.doesNotMatch(await revoked.text(), /证据变化|source_index/);
   assert.deepEqual((await record({ ...correction, correction: { kind: "replace", record_ref: revised.record_ref,
     expected_revision: 2 } })).affected_sessions, []);
 });
@@ -222,7 +236,7 @@ async function setup_for_tests(t: TestContext) {
 for (const mixed of [true, false]) {
   const scenario = mixed ? "two approved timers, a review and a recurring review" : "only a completed one-shot review";
   test(`running core retires obsolete follow-ups with ${scenario}`, async t => {
-    const { database, db, core, start, post, draft, watch, session_ref } = await setup_for_tests(t);
+    const { database, db, core, start, post, draft, watch, session_ref, api } = await setup_for_tests(t);
     const proposals = mixed ? [await defer_for_tests(post), await defer_for_tests(post)] : [];
     const due_at_ms = Date.now() + 1200;
     const refs = new Set<string>();
@@ -246,6 +260,13 @@ for (const mixed of [true, false]) {
     const initial = events.all();
     assert.deepEqual(new Set(initial.map(row => row.ref)), refs);
     assert.ok(initial.every(row => row.semantic_status === "pending" && row.delivery === "sent"));
+    const read_today = async () => {
+      const response = await api("/v1/personal/today");
+      assert.equal(response.status, 200);
+      return z.object({ items: z.array(z.object({ message_ref: z.uuid().optional() })) }).parse(await response.json())
+        .items.flatMap(item => item.message_ref ?? []);
+    };
+    assert.deepEqual(new Set(await read_today()), new Set(initial.map(row => row.message_ref)));
     assert.equal(drivers.get()?.n, 1);
     assert.equal(watch(once)?.status, "completed");
     if (recurring) assert.equal(watch(recurring)?.status, "active");
@@ -258,6 +279,7 @@ for (const mixed of [true, false]) {
     assert.deepEqual(events.all().map(row => ({ ...row })), expected);
     const old = await post({ kind: "discuss", text: "已失效", follow_up_ref: initial.find(row => row.ref === once)?.id });
     assert.equal(old.reason, "invalid_follow_up");
+    assert.deepEqual(await read_today(), []);
     core.child.kill("SIGKILL");
     await core.finished;
     await start();
