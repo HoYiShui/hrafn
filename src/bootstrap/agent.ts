@@ -3,7 +3,7 @@ import { z } from "zod";
 import { setTimeout } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { loopback } from "../adapters/http/protocol.js";
-import { advance_run, model_reply, model_failure, type ModelStep, type RunStepper } from "../agent/loop.js";
+import { advance_run, model_reply, model_failure, type ModelStep, type RunStepper, type ToolBatch } from "../agent/loop.js";
 import { session_access_response, session_receipt, session_request } from "../contracts/conversation.js";
 import { general_access_response, general_request, tool_receipt } from "../contracts/general.js";
 import { is_market_tool, market_tool, parse_market_result } from "../contracts/market.js";
@@ -73,49 +73,62 @@ function create_stepper(db: Database, config: AgentConfig, path: string, signal:
     const can_dispatch = () => is_core_instance_live(path, core_instance);
     if (!can_dispatch()) throw new CoreAccessUnavailable("Model access expired");
     const dispatch = request_model.bind(null, core_instance);
+    async function invoke_tool(batch: ToolBatch, call: ToolBatch["tools"][number], timeout_ms: number) {
+      const host = { scope, run_ref, claim_generation, model_call_ref: batch.model_call_ref,
+        input_ref: batch.input.active_input_ref, tool_call_ref: call.tool_call_ref };
+      const tool = { tool_name: call.tool_name, args: JSON.parse(call.args_json) };
+      const request = scope.kind === "session"
+        ? session_request.parse({ ...tool, kind: "session_tool", host: { ...host, core_instance } })
+        : general_request.parse({ ...tool, kind: "general_tool", host });
+      const result = await post_to_core("/v1/tools", request, timeout_ms);
+      if (!result.ok) {
+        await result.body?.cancel();
+        if (!can_dispatch()) return "renew";
+        if (result.status === 403 || result.status === 400) return "denied";
+        throw new Error("Tool request unavailable");
+      }
+      const receipt = (scope.kind === "session" ? session_receipt : tool_receipt).parse(await result.json());
+      if (receipt.tool_call_ref !== call.tool_call_ref || receipt.tool_name !== call.tool_name) {
+        throw new Error("Mismatched tool receipt");
+      }
+      if (is_market_tool(receipt.tool_name) && receipt.outcome.kind !== "rejected") {
+        const { value } = receipt.outcome.kind === "duplicate" ? receipt.outcome.result : receipt.outcome;
+        parse_market_result(market_tool.parse(request), value);
+      }
+      if (receipt.kind === "session_tool") {
+        if (receipt.input_ref !== host.input_ref) throw new Error("Mismatched Session input");
+      } else if (receipt.tool_name === "record_general_input_processing") {
+        const outcome = receipt.outcome.kind === "accepted" ? receipt.outcome : receipt.outcome.result;
+        if (outcome.value.input_ref !== host.input_ref) throw new Error("Mismatched tool input");
+      }
+    }
     return {
       ...(scope.kind === "general" && { batch_size: 1 }),
       model: { provider: "anthropic", model: model.model, access, max_tokens: model.max_tokens },
       request_model: dispatch, resume_model: dispatch,
       async resume_tools(claim, batch) {
-        for (const call of batch.tools) {
-          if (call.status === "succeeded" || call.status === "failed") continue;
-          const timeout_ms = scope.kind === "session" && is_public_source_tool(call.tool_name) ? public_source_tool_timeout_ms : tool_timeout_ms;
+        for (let start = 0; start < batch.tools.length;) {
+          const public_read = scope.kind === "session" && is_public_source_tool(batch.tools[start]!.tool_name);
+          let end = start + 1;
+          while (public_read && end < batch.tools.length && is_public_source_tool(batch.tools[end]!.tool_name)) end++;
+          const pending = batch.tools.slice(start, end).filter(call => call.status !== "succeeded" && call.status !== "failed");
+          start = end;
+          if (!pending.length) continue;
+          const timeout_ms = public_read ? public_source_tool_timeout_ms : tool_timeout_ms;
           if (!can_dispatch() || Date.now() + timeout_ms + busy_timeout_ms >= claim.lease_expires_at_ms) return "renew";
-          const host = { scope, run_ref, claim_generation, model_call_ref: batch.model_call_ref,
-            input_ref: batch.input.active_input_ref, tool_call_ref: call.tool_call_ref };
-          const tool = { tool_name: call.tool_name, args: JSON.parse(call.args_json) };
-          const request = scope.kind === "session"
-            ? session_request.parse({ ...tool, kind: "session_tool", host: { ...host, core_instance } })
-            : general_request.parse({ ...tool, kind: "general_tool", host });
-          const result = await post_to_core("/v1/tools", request, timeout_ms);
-          if (!result.ok) {
-            await result.body?.cancel();
-            if (!can_dispatch()) return "renew";
-            if (result.status === 403 || result.status === 400) {
-              if (scope.kind === "session") {
-                // Let core settle any revoked registrations before the agent closes the batch.
-                await authorize_step(claim);
-                if (!can_dispatch()) return "renew";
-              }
-              return "denied";
+          // Drain every request before retrying or closing the batch. Core persists each receipt independently.
+          const results = await Promise.allSettled(pending.map(call => invoke_tool(batch, call, timeout_ms)));
+          if (results.some(result => result.status === "fulfilled" && result.value === "renew")) return "renew";
+          if (results.some(result => result.status === "fulfilled" && result.value === "denied")) {
+            if (scope.kind === "session") {
+              // Let Core settle any revoked registrations before the Agent closes the batch.
+              await authorize_step(claim);
+              if (!can_dispatch()) return "renew";
             }
-            throw new Error("Tool request unavailable");
+            return "denied";
           }
-          const receipt = (scope.kind === "session" ? session_receipt : tool_receipt).parse(await result.json());
-          if (receipt.tool_call_ref !== call.tool_call_ref || receipt.tool_name !== call.tool_name) {
-            throw new Error("Mismatched tool receipt");
-          }
-          if (is_market_tool(receipt.tool_name) && receipt.outcome.kind !== "rejected") {
-            const { value } = receipt.outcome.kind === "duplicate" ? receipt.outcome.result : receipt.outcome;
-            parse_market_result(market_tool.parse(request), value);
-          }
-          if (receipt.kind === "session_tool") {
-            if (receipt.input_ref !== host.input_ref) throw new Error("Mismatched Session input");
-          } else if (receipt.tool_name === "record_general_input_processing") {
-            const outcome = receipt.outcome.kind === "accepted" ? receipt.outcome : receipt.outcome.result;
-            if (outcome.value.input_ref !== host.input_ref) throw new Error("Mismatched tool input");
-          }
+          const rejected = results.find(result => result.status === "rejected");
+          if (rejected) throw rejected.reason;
         }
       },
     } satisfies RunStepper;

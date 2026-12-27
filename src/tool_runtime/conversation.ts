@@ -1,4 +1,4 @@
-import { is_research_tool, public_research_observation } from "../contracts/research.js";
+import { is_public_source_tool, is_research_tool, public_research_observation } from "../contracts/research.js";
 import { build_first_web_fetch_page, get_visible_web_fetch_result, read_web_fetch_page } from "./public-research.js";
 import { get_research_skill, list_research_skills } from "./research-skills.js";
 import { testnet_grants } from "../contracts/hl-testnet.js";
@@ -272,9 +272,13 @@ function verify_invocation(db: DatabaseSync, args: Invocation) {
   const index = batch.tools.findIndex(t => t.tool_call_ref === host.tool_call_ref);
   const call = batch.tools[index];
   const preceding = batch.tools.slice(0, index);
+  // A public read may pass other reads in its group, but must wait for everything through the last serial call.
+  const required_preceding = is_public_source_tool(tool_name)
+    ? preceding.slice(0, preceding.findLastIndex(t => !is_public_source_tool(t.tool_name)) + 1)
+    : preceding;
   if (!call || batch.model_call_ref !== host.model_call_ref || batch.input.active_input_ref !== host.input_ref
     || call.tool_name !== tool_name || call.args_json !== JSON.stringify(args.request.args)
-    || preceding.some(t => t.status !== "succeeded" && t.status !== "failed")) throw new Error("Unbound Session tool");
+    || required_preceding.some(t => t.status !== "succeeded" && t.status !== "failed")) throw new Error("Unbound Session tool");
   const completion_blocked = tool_name === "record_input_processing" && (preceding.some(t => t.status === "failed")
     || batch.tools.slice(index + 1).some(t => t.tool_name !== "record_input_processing"));
   const origin = get_origin(db, args, host, host.input_ref, host.run_ref, now);

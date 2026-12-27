@@ -5,7 +5,7 @@ import { test, type TestContext } from "node:test";
 import { Decimal } from "decimal.js";
 import { z } from "zod";
 import { public_market_result } from "../../src/contracts/public-market.js";
-import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
+import { create_core_fixture_for_tests, reserve_port_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { start_model_for_tests, tool } from "./watch-model-fixture.js";
 
 const known_at_ms = Date.UTC(2026, 1, 6, 1);
@@ -18,17 +18,177 @@ async function start_market_session_for_tests(t: TestContext, core_env: NodeJS.P
   const app = await create_core_fixture_for_tests(t);
   const llm = await start_model_for_tests(t);
   const runtime = { TOOL_RUNTIME_PORT: String(await reserve_port_for_tests()), TOOL_RUNTIME_TOKEN: randomUUID() };
-  await app.start({ ...runtime, ...core_env }, core_env.NODE_OPTIONS ? "src/bootstrap/role-process.ts" : undefined);
+  const start_core = () => app.start({ ...runtime, ...core_env }, core_env.NODE_OPTIONS ? "src/bootstrap/role-process.ts" : undefined);
+  const core = await start_core();
   const created = await app.api("/v1/sessions", { method: "POST", id: randomUUID(), body: { name: "Public market" } });
   const { session_ref } = z.object({ session_ref: z.uuid() }).parse(await created.json());
-  const agent = run_entry_for_tests("src/bootstrap/main.ts", ["--roles=agent"], { ...runtime, ...llm.env, HRAFN_DB_PATH: app.db });
-  t.after(async () => { agent.child.kill("SIGTERM"); await agent.finished; });
-  return { app, llm, session_ref, async post(text: string) {
-    const response = await app.api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id: randomUUID(), body: { text } });
+  const launch_agent = () => app.launch({ ...runtime, ...llm.env }, "src/bootstrap/role-process.ts", "agent");
+  const agent = launch_agent();
+  return { app, core, start_core, agent, launch_agent, llm, session_ref, async post(text: string, id = randomUUID()) {
+    const response = await app.api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id, body: { text } });
     assert.equal(response.status, 201);
     return z.object({ event_ref: z.uuid() }).parse(await response.json()).event_ref;
   } };
 }
+
+const candle_start = Date.UTC(2026, 1, 6);
+const candle_tool = "get_spot_candles";
+const fed_feed = "https://www.federalreserve.gov/feeds/press_monetary.xml";
+const historical_trade = tool("candles", candle_tool, { symbol: "BTCUSDT", interval: "5m", start_time_ms: candle_start,
+  known_at_ms: candle_start + 300_000 });
+const news = tool("news", "web_search", { source: "fed" });
+const public_transport = "--import=./tests/scenarios/public-research-transport.mjs";
+
+function get_research_trace_for_tests(stdout: string) {
+  return stdout.split("\n").filter(line => line.startsWith('{"kind":"research_fixture_')).map(line => {
+    const { kind, url, at_ms } = z.object({ kind: z.string(), url: z.url(), at_ms: z.int() }).parse(JSON.parse(line));
+    return { kind, endpoint: new URL(url).pathname, at_ms };
+  });
+}
+
+for (const live of [false, true]) {
+  test(`Session overlaps public research and replays ordered receipts (${live ? "live" : "controlled failure"})`, {
+    skip: live && process.env.HRAFN_TEST_PARALLEL_RESEARCH_LIVE !== "1", timeout: 30_000,
+  }, async t => {
+    const { app, core, llm, post } = await start_market_session_for_tests(t, {
+      NODE_OPTIONS: public_transport, HRAFN_TEST_RESEARCH_SOURCE: live ? "parallel_live" : "parallel",
+      HRAFN_TEST_RESEARCH_DELAY_MS: "2000", HRAFN_TEST_RESEARCH_CANDLE_FAILURE: "1",
+    });
+    const input_ref = await post("同轮读取 Binance BTCUSDT 历史现货成交 K 线和独立的 Fed 公告。只做公开研究。");
+    (await llm.next(0)).send([historical_trade, news]);
+    await wait_for_for_tests(() => llm.requests.length > 1, 15_000);
+    const turn = await llm.next(1);
+    const receipts = results.parse(turn.body.messages.at(-1)?.content);
+    const trace = get_research_trace_for_tests(core.stdout);
+    t.diagnostic(`HTTPS ${JSON.stringify(trace)}`);
+    t.diagnostic(`next model input ${JSON.stringify(receipts.map(({ tool_use_id, content }) => ({ tool_use_id,
+      tool: content.research_tool, error: content.error, candles: content.candles?.length, news: content.items?.length })))}`);
+    using db = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
+    const saved = db.prepare("SELECT tool_name,created_at,finished_at,status FROM tool_calls WHERE input_id=? ORDER BY created_at,tool_name")
+      .all(input_ref);
+    t.diagnostic(`persisted calls ${JSON.stringify(saved)}`);
+    const candles = saved.find(row => row.tool_name === candle_tool);
+    const search = saved.find(row => row.tool_name === "web_search");
+    assert.ok(candles && search);
+    assert.ok(Math.max(Number(candles.created_at), Number(search.created_at)) < Math.min(Number(candles.finished_at), Number(search.finished_at)));
+    if (!live) {
+      const event = (kind: string, endpoint: string) => trace.findIndex(entry => entry.kind === kind && entry.endpoint === endpoint);
+      const first_done = event("research_fixture_read", "/api/v3/klines");
+      const news_start = event("research_fixture_start", new URL(fed_feed).pathname);
+      const news_done = event("research_fixture_read", new URL(fed_feed).pathname);
+      assert.ok(news_start >= 0 && news_start < news_done && news_done < first_done);
+      assert.ok(Number(search.finished_at) < Number(candles.finished_at));
+    }
+    assert.deepEqual(receipts.map(result => result.tool_use_id), ["candles", "news"]);
+    const spot = public_market_result.parse(receipts[0]?.content);
+    if (live) assert.ok("candles" in spot && spot.candles.length === 1, JSON.stringify(spot));
+    else assert.partialDeepStrictEqual(spot, { research_tool: candle_tool, error: "source_unavailable" });
+    assert.partialDeepStrictEqual(receipts[1]?.content, { research_tool: "web_search", source: "fed", feed_url: fed_feed });
+    assert.ok(receipts[1]?.content.items.length > 0);
+    assert.equal(saved.length, 2);
+    turn.send([{ type: "text", text: "已记录两项独立公开研究回执。" }], "end_turn");
+    await wait_for_for_tests(() => db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(input_ref)?.semantic_status === "processed");
+  });
+}
+
+const delayed_research = { NODE_OPTIONS: public_transport, HRAFN_TEST_RESEARCH_SOURCE: "parallel", HRAFN_TEST_RESEARCH_DELAY_MS: "2500" };
+
+for (const role of ["Agent", "Core", "stopped input"] as const) {
+  test(`Session preserves a completed research sibling across ${role}`, { timeout: 40_000 }, async t => {
+    const { app, core, start_core, agent, launch_agent, llm, post, session_ref } = await start_market_session_for_tests(t, delayed_research);
+    const request_id = randomUUID();
+    const input_ref = await post("读取 Binance 历史成交 K 线和 Fed 公告。", request_id);
+    using db = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
+    const rows = () => db.prepare(`SELECT id,tool_name,status,claim_generation,finished_at,result_json,error_json
+      FROM tool_calls WHERE input_id=? AND tool_name IN (?,?) ORDER BY tool_name`).all(input_ref, candle_tool, "web_search");
+    const input = () => db.prepare("SELECT semantic_status,processing_json FROM inbox_events WHERE id=?").get(input_ref);
+    (await llm.next(0)).send([historical_trade, news]);
+    await wait_for_for_tests(() => {
+      const [slow, fast] = rows();
+      return slow?.status === "running" && fast?.status === "succeeded"
+        && get_research_trace_for_tests(core.stdout).some(entry => entry.endpoint === "/api/v3/klines");
+    });
+    const [slow, fast] = rows();
+    assert.ok(slow && fast);
+    assert.equal(llm.requests.length, 1);
+    if (role === "stopped input") {
+      const stopped = await app.api(`/v1/sessions/${session_ref}/messages/stop`, { method: "POST", body: { request_id, event_ref: input_ref } });
+      assert.equal(stopped.status, 200);
+      z.object({ state: z.literal("stopped") }).parse(await stopped.json());
+      const saved = rows();
+      assert.partialDeepStrictEqual(saved[0], { id: slow.id, status: "failed", result_json: null });
+      assert.deepEqual(saved[1], fast);
+      const later = await post("开始新的公开研究回合。");
+      const next = await llm.next(1);
+      assert.ok(!JSON.stringify(next.body.messages).includes('"tool_use_id":"candles"'));
+      next.send([{ type: "text", text: "新的研究回合已完成。" }], "end_turn");
+      await wait_for_for_tests(() => db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(later)?.semantic_status === "processed"
+        && get_research_trace_for_tests(core.stdout).some(entry => entry.endpoint === "/api/v3/klines" && entry.kind === "research_fixture_read"));
+      assert.deepEqual(rows(), saved);
+      assert.equal(JSON.parse(String(input()?.processing_json)).kind, "generation_stopped");
+      assert.equal(llm.requests.length, 2);
+      t.diagnostic(`late response left stopped call ${saved[0]?.status} and its completed sibling ${saved[1]?.status}; model turns ${llm.requests.length}`);
+      return;
+    }
+    const process = role === "Agent" ? agent : core;
+    process.child.kill("SIGTERM");
+    assert.equal((await process.finished).status, 0);
+    const current_core = role === "Core" ? await start_core() : core;
+    if (role === "Agent") launch_agent();
+    // If Agent exhausted its access retries during the Core outage, it reclaims after the original lease expires.
+    await wait_for_for_tests(() => llm.requests.length >= 2, 25_000).catch(cause => {
+      const run = db.prepare(`SELECT status,claim_generation,lease_expires_at,error_json FROM agent_runs
+        WHERE id=(SELECT run_id FROM inbox_events WHERE id=?)`).get(input_ref);
+      throw new Error(`No model turn after ${role} restart: ${JSON.stringify(run)}`, { cause });
+    });
+    assert.equal(llm.requests.length, 2);
+    const turn = await llm.next(1);
+    const receipts = results.parse(turn.body.messages.at(-1)?.content);
+    assert.deepEqual(receipts.map(result => result.tool_use_id), ["candles", "news"]);
+    assert.ok("candles" in public_market_result.parse(receipts[0]?.content));
+    const [resumed, retained] = rows();
+    assert.equal(rows().length, 2);
+    assert.partialDeepStrictEqual(resumed, { id: slow.id, status: "succeeded" });
+    if (role === "Agent") assert.ok(Number(resumed?.claim_generation) > Number(slow.claim_generation));
+    assert.deepEqual(retained, fast);
+    const trace = get_research_trace_for_tests(current_core === core ? core.stdout : core.stdout + current_core.stdout);
+    const starts = (endpoint: string) => trace.filter(entry => entry.endpoint === endpoint && entry.kind === "research_fixture_start").length;
+    assert.equal(starts(new URL(fed_feed).pathname), 1);
+    assert.equal(starts("/api/v3/klines"), 2);
+    t.diagnostic(`${role} restart: ${JSON.stringify(trace)}; next model IDs ${receipts.map(result => result.tool_use_id).join(", ")}`);
+    turn.send([{ type: "text", text: "已恢复缺少的回执。" }], "end_turn");
+    await wait_for_for_tests(() => input()?.semantic_status === "processed");
+  });
+}
+
+test("Session keeps a memory write between two groups of public reads", { timeout: 20_000 }, async t => {
+  const { app, core, llm, post } = await start_market_session_for_tests(t, delayed_research);
+  const quote = "我会复核现货成交与独立的公开公告。";
+  const input_ref = await post(`${quote} 保存这句话。`);
+  const memory = tool("memory", "record_memory", { target: { kind: "create" }, sources: [{ kind: "current_input" }], quote, content: quote });
+  (await llm.next(0)).send([historical_trade, news, memory, tool("news-after-write", "web_search", { source: "fed", query: "FOMC" })]);
+  const turn = await llm.next(1);
+  const receipts = results.parse(turn.body.messages.at(-1)?.content);
+  assert.deepEqual(receipts.map(result => result.tool_use_id), ["candles", "news", "memory", "news-after-write"]);
+  assert.ok(receipts[2]?.content.record_ref);
+  using db = new DatabaseSync(app.db, { readOnly: true, timeout: 1000 });
+  const saved = db.prepare(`SELECT tool_name,status,created_at,finished_at,args_json FROM tool_calls WHERE input_id=?`).all(input_ref);
+  const candle = saved.find(row => row.tool_name === candle_tool);
+  const reads = saved.filter(row => row.tool_name === "web_search");
+  const before = reads.find(row => !JSON.parse(String(row.args_json)).query);
+  const after = reads.find(row => JSON.parse(String(row.args_json)).query === "FOMC");
+  const write = saved.find(row => row.tool_name === "record_memory");
+  assert.equal(saved.length, 4);
+  assert.ok(saved.every(row => row.status === "succeeded"));
+  assert.ok(before && candle && write && after);
+  assert.ok(Number(before.finished_at) < Number(candle.finished_at));
+  assert.ok(Number(candle.finished_at) <= Number(write.created_at));
+  assert.ok(Number(write.finished_at) <= Number(after.created_at));
+  assert.equal(db.prepare("SELECT count(*) n FROM context_records WHERE kind='memory'").get()?.n, 1);
+  t.diagnostic(`write boundary ${JSON.stringify(saved)}; HTTPS ${JSON.stringify(get_research_trace_for_tests(core.stdout))}`);
+  turn.send([{ type: "text", text: "研究和记忆已记录。" }], "end_turn");
+  await wait_for_for_tests(() => db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(input_ref)?.semantic_status === "processed");
+});
 
 test("Session returns a five-second spot book within its public read budget exactly once", async t => {
   const { app, llm, post } = await start_market_session_for_tests(t, {

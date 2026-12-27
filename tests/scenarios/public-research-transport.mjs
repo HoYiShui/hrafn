@@ -23,8 +23,14 @@ const coinbase_record = { id: "example12345", name: "Funding delays", started_at
   incident_updates: [{ created_at: "2025-01-01T19:15:00Z", updated_at: "2025-01-01T19:15:00Z", body: "Funding update in list" }] };
 const coinbase_failed_id = "example12346";
 const coinbase_failed_url = `${coinbase_api}/${coinbase_failed_id}.json`;
-const binance = process.env.HRAFN_TEST_RESEARCH_SOURCE === "binance_spot";
+const parallel = process.env.HRAFN_TEST_RESEARCH_SOURCE === "parallel";
+const live = process.env.HRAFN_TEST_RESEARCH_SOURCE === "parallel_live";
+const binance = parallel || process.env.HRAFN_TEST_RESEARCH_SOURCE === "binance_spot";
 const binance_api = "https://data-api.binance.vision/api/v3";
+const candle_start = Date.UTC(2026, 1, 6);
+const candle_url = `${binance_api}/klines?symbol=BTCUSDT&interval=5m&startTime=${candle_start}&endTime=${candle_start + 299999}&limit=1`;
+const candle = [[candle_start, "61000", "62000", "60000", "61500", "5", candle_start + 299999, 0, 0, 0, 0, 0]];
+const candle_failed = process.env.HRAFN_TEST_RESEARCH_CANDLE_FAILURE === "1";
 const binance_depth = `${binance_api}/depth`;
 const binance_failed_url = `${binance_depth}?symbol=ETHBTC&limit=5`;
 const binance_responses = new Map([
@@ -40,13 +46,27 @@ const coinbase_responses = new Map([
   [coinbase_failed_url, { error: "Controlled unavailable incident" }],
 ]);
 
-// Stand-in for HTTPS in the Core child only. The source adapter still consumes and parses the stream.
+function trace(kind, url) {
+  console.log(JSON.stringify({ kind, url, at_ms: Date.now() }));
+}
+
+const real_get = https.get;
+// The source adapter always consumes and parses the stream. Live mode observes HTTPS without replacing it.
 https.get = (url, options, callback) => {
+  const target = String(url);
+  if (live) {
+    trace("research_fixture_start", target);
+    return real_get(url, options, response => {
+      response.once("end", () => trace("research_fixture_read", target));
+      callback(response);
+    });
+  }
+  if (parallel) trace("research_fixture_start", target);
   const request = new EventEmitter();
   queueMicrotask(async () => {
-    const target = String(url);
     const is_feed = target === feed;
-    const body = binance ? JSON.stringify(binance_responses.get(target)) ?? null
+    const body = parallel && target === candle_url ? JSON.stringify(candle)
+      : binance && (!parallel || !is_feed) ? JSON.stringify(binance_responses.get(target)) ?? null
       : coinbase ? JSON.stringify(coinbase_responses.get(target)) ?? null
       : is_feed ? `<rss><channel>${[release, malformed].map(link => `<item><title>${title}</title><link>${link}</link><pubDate>${pub_date}</pubDate></item>`).join("")}</channel></rss>`
       : target === release ? article
@@ -54,18 +74,19 @@ https.get = (url, options, callback) => {
     try {
       options.signal.throwIfAborted();
       if (body === null) throw new Error("Unexpected fixture request");
-      if (delay_ms && (target === release || (binance && target === `${binance_depth}?symbol=BTCUSDT&limit=5`))) {
+      if (delay_ms && (target === release || target === candle_url || (binance && target === `${binance_depth}?symbol=BTCUSDT&limit=5`))) {
         await setTimeout(delay_ms, undefined, { signal: options.signal });
       }
     } catch (error) {
-      if (options.signal.aborted) console.log(JSON.stringify({ kind: "research_fixture_aborted", url: target }));
+      if (options.signal.aborted) trace("research_fixture_aborted", target);
       request.emit("error", error);
       return;
     }
-    console.log(JSON.stringify({ kind: "research_fixture_read", url: target }));
+    trace("research_fixture_read", target);
     const response = Readable.from([Buffer.from(body)]);
-    response.statusCode = (coinbase && target === coinbase_failed_url) || (binance && target === binance_failed_url) ? 503 : 200;
-    response.headers = { "content-type": coinbase || binance ? "application/json" : is_feed ? "application/rss+xml" : "text/html" };
+    response.statusCode = (coinbase && target === coinbase_failed_url) || (binance && target === binance_failed_url)
+      || (parallel && candle_failed && target === candle_url) ? 503 : 200;
+    response.headers = { "content-type": is_feed ? "application/rss+xml" : coinbase || binance ? "application/json" : "text/html" };
     callback(response);
   });
   return request;

@@ -496,6 +496,22 @@ test("Core refuses an account read when the HTTP discussion did not offer it", t
   assert.equal(app.row(0), undefined);
 });
 
+test("Core admits an independent public read ahead of its sibling and enforces a write boundary", t => {
+  const app = setup_registration_for_tests(t, [
+    tool("web_search", "first", { source: "fed" }), tool("web_search", "second", { source: "coinbase" }),
+    tool("record_memory", "write", { target: { kind: "create" }, sources: [{ kind: "current_input" }],
+      quote: "Save discussion background", content: "Synthetic memory" }),
+    tool("web_search", "after-write", { source: "kraken" }),
+  ]);
+  assert.equal(app.register(1), null);
+  assert.equal(app.row(0), undefined);
+  assert.equal(app.row(1)?.status, "running");
+  assert.throws(() => app.register(2), /Unbound Session tool/);
+  assert.throws(() => app.register(3), /Unbound Session tool/);
+  assert.equal(app.row(2), undefined);
+  assert.equal(app.row(3), undefined);
+});
+
 test("Core saves two memories from one exact input excerpt and recovers a lost receipt", t => {
   const quote = "收回就观察新区间，再破低点就重评趋势。";
   const args = { target: { kind: "create" }, sources: [{ kind: "current_input" }], quote, content: "强势收回后观察新区间" };
