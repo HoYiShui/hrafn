@@ -77,7 +77,7 @@ impl Default for WatchPanel {
 }
 
 impl WatchPanel {
-    pub(super) fn active_line_count(&self, event_ref: Uuid, seq: i64) -> usize {
+    pub(super) fn active_observation_count(&self, event_ref: Uuid, seq: i64) -> usize {
         let (ReadState::Idle, Some((_, snapshot))) = (&self.read, &self.last) else {
             return 0;
         };
@@ -86,7 +86,8 @@ impl WatchPanel {
             .iter()
             .filter(|watch| {
                 watch.status == "active"
-                    && watch.chart_line.is_some()
+                    && watch.kind == "observation"
+                    && !matches!(watch.stage.as_deref(), Some("paused" | "expired"))
                     && watch
                         .origin
                         .is_some_and(|source| source.event_ref == event_ref && source.seq == seq)
@@ -1051,7 +1052,9 @@ fn watch_source(watch: &Watch) -> String {
         ("discussion_timer", _) => "定时复议",
         (_, Some("review")) => "计划复查",
         (_, Some("mark_replay")) => "Backpack 合成回放",
-        (_, Some("candle_close" | "price_cross" | "chart_retest")) => "Hyperliquid MAINNET",
+        (_, Some("candle_close" | "candle_close_all" | "price_cross" | "chart_retest")) => {
+            "Hyperliquid MAINNET"
+        }
         _ => "Watch",
     }
     .into()
@@ -1111,6 +1114,40 @@ fn outcome_label(outcome: &str, count: usize) -> String {
     }
 }
 
+fn sample_label(sample: &MarketSample) -> String {
+    if sample.kind.as_deref() == Some("candle_close_all") {
+        let leg = |symbol: &str| sample.legs.iter().find(|v| v.instrument == symbol);
+        if sample.status == "current"
+            && sample.legs.len() == 2
+            && let (Some(interval), Some(end), Some(btc), Some(eth)) = (
+                &sample.interval,
+                sample.source_time_ms,
+                leg("BTC"),
+                leg("ETH"),
+            )
+            && [btc, eth]
+                .iter()
+                .all(|v| v.close_time_ms == end && !v.close.is_empty())
+        {
+            return format!("{interval} 同一收盘 · BTC {}、ETH {}", btc.close, eth.close);
+        }
+        return "BTC 与 ETH · 缺少同一时点的收盘数据".into();
+    }
+    let evidence = if let (Some(interval), Some(close)) = (&sample.interval, &sample.close) {
+        format!("{interval} 收盘 {close}")
+    } else if let Some(price) = &sample.price {
+        format!("买一价 {price}")
+    } else {
+        match sample.reason.as_deref() {
+            Some("missed_slot") => "错过采样".into(),
+            Some("source_unavailable" | "request_failed") => "行情来源不可用".into(),
+            _ => "未取得可核验样本".into(),
+        }
+    };
+    let name = sample.instrument.as_deref().unwrap_or("行情检查");
+    format!("{name} · {evidence}")
+}
+
 fn render_follow_up(
     p: &'static Palette,
     item: &FollowUp,
@@ -1166,24 +1203,11 @@ fn render_follow_up(
                     .map(|(key, count)| outcome_label(key, count))
                     .collect::<Vec<_>>()
                     .join("、");
-                let evidence = if let (Some(interval), Some(close)) =
-                    (&sample.interval, &sample.close)
-                {
-                    format!("{interval} 收盘 {close}")
-                } else if let Some(price) = &sample.price {
-                    format!("买一价 {price}")
-                } else {
-                    match sample.reason.as_deref() {
-                        Some("missed_slot") => "错过采样".into(),
-                        Some("source_unavailable" | "request_failed") => "行情来源不可用".into(),
-                        _ => "未取得可核验样本".into(),
-                    }
-                };
-                let name = sample.instrument.as_deref().unwrap_or("行情检查");
+                let evidence = sample_label(sample);
                 let time = sample.source_time_ms.map(format_ms).unwrap_or_default();
                 metadata(
                     p,
-                    format!("{name} · {evidence} · {disposition} {time}")
+                    format!("{evidence} · {disposition} {time}")
                         .trim_end()
                         .to_owned(),
                 )
@@ -1194,11 +1218,25 @@ fn render_follow_up(
                 .mt(px(3.))
                 .text_size(px(14.))
                 .line_height(px(21.))
-                .child(super::selection::MessageText {
-                    id: format!("watch-body-{}", item.message_ref).into(),
-                    text: item.text.clone().into(),
-                    scroll: scroll.clone(),
-                    bold: item.is_published_market_reply(),
+                .min_w_0()
+                .child(if item.is_published_market_reply() {
+                    super::markdown_view::MarkdownText {
+                        id: format!("watch-body-{}", item.message_ref).into(),
+                        document: super::markdown::Document::parse(&item.text).into(),
+                        scroll: scroll.clone(),
+                        find: Default::default(),
+                        reply: true,
+                        personal: None,
+                    }
+                    .into_any_element()
+                } else {
+                    super::selection::MessageText {
+                        id: format!("watch-body-{}", item.message_ref).into(),
+                        text: item.text.clone().into(),
+                        scroll: scroll.clone(),
+                        bold: false,
+                    }
+                    .into_any_element()
                 }),
         )
 }
@@ -1354,12 +1392,38 @@ mod tests {
                     "instrument":"BTC","interval":"15m","as_of_ms":900000,"start_ms":0,"price":"101","direction":"up"}
             })).unwrap());
         }
+        for stage in [None, Some("paused"), Some("expired")] {
+            page.watches.push(serde_json::from_value(json!({
+                "watch_ref":Uuid::new_v4(),"revision":2,"kind":"observation","status":"active",
+                "origin":{"event_ref":event,"seq":4}, "trigger":"candle_close_all", "stage":stage
+            })).unwrap());
+        }
         panel.apply_read(Ok(page), Timestamp::now());
-        assert_eq!(panel.active_line_count(event, 4), 1);
-        assert_eq!(panel.active_line_count(event, 5), 0);
-        assert_eq!(panel.active_line_count(Uuid::new_v4(), 4), 0);
+        assert_eq!(panel.active_observation_count(event, 4), 2);
+        assert_eq!(panel.active_observation_count(event, 5), 0);
+        assert_eq!(panel.active_observation_count(Uuid::new_v4(), 4), 0);
         panel.remove_dialogue_sources(&[event].into());
-        assert_eq!(panel.active_line_count(event, 4), 0);
+        assert_eq!(panel.active_observation_count(event, 4), 0);
+    }
+
+    #[test]
+    fn paired_closes_require_distinct_instruments_and_the_same_boundary() {
+        let mut sample: crate::api::watch::MarketSample = serde_json::from_value(json!({
+            "kind":"candle_close_all", "status":"current", "interval":"15m", "source_time_ms":1798368300000_i64,
+            "legs":[{"instrument":"ETH","close":"1592.0","close_time_ms":1798368300000_i64},
+                    {"instrument":"BTC","close":"49770.0","close_time_ms":1798368300000_i64}]
+        })).unwrap();
+        assert_eq!(
+            super::sample_label(&sample),
+            "15m 同一收盘 · BTC 49770.0、ETH 1592.0"
+        );
+        sample.legs[0].close_time_ms -= 900000;
+        assert!(super::sample_label(&sample).contains("缺少"));
+        sample.legs[0].close_time_ms += 900000;
+        sample.legs[0].instrument = "BTC".into();
+        assert!(super::sample_label(&sample).contains("缺少"));
+        sample.legs.pop();
+        assert!(super::sample_label(&sample).contains("缺少"));
     }
 
     #[test]

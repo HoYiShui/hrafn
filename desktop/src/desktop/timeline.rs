@@ -224,10 +224,10 @@ impl Desktop {
         if message.has_hidden_reply() {
             let count = self.sessions[index]
                 .watch
-                .active_line_count(id.event_ref, id.seq);
+                .active_observation_count(id.event_ref, id.seq);
             if count > 0 {
                 return result.child(div().text_size(px(13.)).text_color(rgb(p.muted))
-                    .child(format!("上次同步时，这张图有 {count} 项观察在运行。原回复已隐藏，最新状态见「跟进」。")));
+                    .child(format!("这条消息关联的观察有 {count} 项仍在跟进。原回复已隐藏，最新状态见「跟进」。")));
             }
         }
         if let Some(document) = message.reply_document() {

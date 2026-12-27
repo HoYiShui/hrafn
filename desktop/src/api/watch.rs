@@ -121,7 +121,17 @@ pub(crate) struct MarketCheck {
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct CloseLeg {
+    pub instrument: String,
+    pub close_time_ms: i64,
+    pub close: String,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
 pub(crate) struct MarketSample {
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub legs: Vec<CloseLeg>,
     pub status: String,
     pub observed_at_ms: Option<i64>,
     pub source_time_ms: Option<i64>,
