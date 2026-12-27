@@ -908,7 +908,10 @@ async function start_personal_analysis_for_tests(app: { port: number; token: str
 async function request_study_model_for_tests(request: string) {
   const { send_messages } = await import("../../src/adapters/llm/messages.js");
   const { ANTHROPIC_API_KEY: api_key, ANTHROPIC_BASE_URL: base_url, LLM_MODEL: model } = process.env;
-  assert.ok(api_key && base_url && model && new URL(base_url).protocol === "https:");
+  assert.ok(api_key && base_url && model);
+  const endpoint = new URL(base_url);
+  assert.ok(endpoint.protocol === "https:" || (endpoint.protocol === "http:"
+    && ["127.0.0.1", "localhost", "[::1]"].includes(endpoint.hostname)));
   const selection = { protocol: "messages" as const, model, base_url, credential_ref: randomUUID(), timeout_ms: 80000, max_tokens: 16384 };
   const body = JSON.stringify({ ...JSON.parse(request), model, stream: false, max_tokens: selection.max_tokens });
   const result = await send_messages({ base_url, api_key }, selection, body, "session", new AbortController().signal);
@@ -1033,9 +1036,11 @@ test("Study analysis binds Session replies, survives Core interruption and fence
     }
   }
   function use_tool(response: ServerResponse, name: string, args: object) {
+    const id = randomUUID();
     begin(response);
-    response.end(message_start() + block_start(0, { type: "tool_use", id: randomUUID(), name, input: {} })
+    response.end(message_start() + block_start(0, { type: "tool_use", id, name, input: {} })
       + block_delta(0, { type: "input_json_delta", partial_json: JSON.stringify(args) }) + block_stop(0) + stop("tool_use"));
+    return id;
   }
   async function send_recall(scope = session.scope, text = "刚才的统计跑完了吗，样本数与结果是什么？依据呢？") {
     const id = randomUUID();
@@ -1049,10 +1054,14 @@ test("Study analysis binds Session replies, survives Core interruption and fence
     return { event_ref, initial, initial_request, read };
   }
   async function read_analysis(response: ServerResponse, args: object) {
-    use_tool(response, "read_study_analysis", args);
+    const id = use_tool(response, "read_study_analysis", args);
     const following = await next(cursor++);
     const request = requests[cursor - 1]!.request;
-    const [result] = JSON.parse(request).messages.at(-1).content;
+    const receipts = JSON.parse(request).messages.flatMap((message: { content: unknown }) =>
+      Array.isArray(message.content) ? message.content : []).filter((block: { type: string; tool_use_id?: string }) =>
+        block.type === "tool_result" && block.tool_use_id === id);
+    assert.equal(receipts.length, 1, "Expected exactly the current analysis lookup receipt");
+    const [result] = receipts;
     return { following, request, result: result.is_error ? null : study_analysis_read_result.parse(JSON.parse(result.content)) };
   }
   async function check_analysis(args: object, expected: object | null, scope = session.scope) {
