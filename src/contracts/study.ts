@@ -36,7 +36,10 @@ export type PersonalStudySummary = z.infer<typeof personal_study_summary>;
 export const study_analysis_status = z.enum(["queued", "generating", "running", "completed", "failed", "cancelled"]);
 export const read_study_analysis_args = study_source.omit({ session_ref: true }).partial().extend({
   offset: z.int().positive().optional(),
-}).refine(args => (!args.revision || !!args.task_ref) && (!args.run_ref || !!args.revision) && (!args.offset || !!args.run_ref));
+  query: z.string().max(120).regex(/\S/).optional()
+    .describe("Find saved runs by short space-separated keywords in their original analysis questions. All terms must match. Omit task_ref, revision, run_ref and offset when searching."),
+}).refine(args => (!args.revision || !!args.task_ref) && (!args.run_ref || !!args.revision) && (!args.offset || !!args.run_ref)
+  && (!args.query || !args.task_ref));
 export type ReadStudyAnalysisArgs = z.infer<typeof read_study_analysis_args>;
 
 const analysis_study = market_studies_result.shape.studies.element.pick({ task_ref: true, revision: true,

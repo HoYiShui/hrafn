@@ -21,9 +21,11 @@ export function get_study_analysis_run(db: DatabaseSync, key: StudySource) {
 }
 
 // The caller still checks the study and reply permissions for each candidate.
-export function list_study_analysis_refs(db: DatabaseSync, session_ref: string) {
+export function list_study_analysis_refs(db: DatabaseSync, session_ref: string, query?: string) {
+  const terms = query?.trim().split(/\s+/) ?? [];
+  const conditions = terms.map(() => "instr(lower(a.question),lower(?))>0");
   return db.prepare(`SELECT a.task_ref,a.revision,a.run_ref FROM study_analyses a JOIN market_studies q USING(task_ref,revision)
-    WHERE q.session_id=? ORDER BY a.rowid DESC`).iterate(session_ref);
+    WHERE ${["q.session_id=?", ...conditions].join(" AND ")} ORDER BY a.rowid DESC`).iterate(session_ref, ...terms);
 }
 
 export function is_study_analysis_readable(db: DatabaseSync, current: Analysis) {

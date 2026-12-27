@@ -1252,6 +1252,7 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   answer(await next(cursor++), "这是另一会话。");
   await wait_for_snapshot(foreign.read, s => s.state === "reply");
   await check_analysis({}, { view: "recent", runs: [] }, foreign.scope);
+  await check_analysis({ query: "第一个币种 SAMPLES" }, { view: "recent", runs: [] }, foreign.scope);
   await check_analysis(exact(final.run_ref), null, foreign.scope);
   await check_analysis(exact(randomUUID()), null);
   assert.throws(() => db.prepare("DELETE FROM study_analyses WHERE run_ref=?").run(final.run_ref), /cannot delete analysis/);
@@ -1347,6 +1348,13 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   }
   const superseded = await next(cursor++);
   assert.partialDeepStrictEqual(await (await read()).json(), { analysis: { run_ref: revoke_ref, result: null } });
+  const recent = read_session_study_analysis(db, session_ref, {});
+  assert.ok(recent?.view === "recent" && recent.more && recent.runs.length === 3);
+  assert.ok(recent.runs.every(({ analysis }) => analysis.run_ref !== final.run_ref));
+  const query = "第一个币种 SAMPLES";
+  await check_analysis({ query }, { view: "recent", lookup: { query }, more: false,
+    runs: [{ study: { task_ref, revision: 2 }, analysis: { run_ref: final.run_ref } }] });
+  await check_analysis({ query: "第一个币种 unmatched" }, { view: "recent", more: false, runs: [] });
   const lookup_id = randomUUID();
   const lookup = await app.api(`/v1/messages?scope=${session.scope}`, { method: "POST", id: lookup_id, body: { text: "选区研究结果？" } });
   assert.equal(lookup.status, 201);
@@ -1403,6 +1411,7 @@ test("Study analysis binds Session replies, survives Core interruption and fence
   answer(stale_analysis.following, "这条回复引用了已经撤权的报告。");
   assert.equal(read_session_study_analysis(db, session_ref, exact(final.run_ref)), undefined);
   assert.partialDeepStrictEqual(read_session_study_analysis(db, session_ref, {}), { runs: [] });
+  assert.partialDeepStrictEqual(read_session_study_analysis(db, session_ref, { query }), { runs: [] });
   assert.equal((await app.api(export_url(2))).status, 404);
   assert.equal((await app.api(export_url(2, final.run_ref))).status, 404);
   assert.equal((await delegated_export(source_ref)).status, 404);

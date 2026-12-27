@@ -12,6 +12,26 @@
 
 工具可直接调用。搜索和恢复时保留原来命中的名称，下一轮只展示仍可用的方法。General 使用独立的研究摘要。研究中如需自定义计算，可通过[隔离 Python 研究](../ops/STUDY_EVIDENCE.md#自定义-python-研究)在原交易会话请求脚本。
 
+## 保存并复用复盘方法
+
+在本地交易会话说「以后每次复盘都按这个方法来」。Agent 会整理出可审核的 Skill JSON，包含名称、摘要、预期版本和具体步骤。检查市场、周期、形态定义、观察窗口和来源要求，把确认过的 JSON 保存为 `skill.json`，再通过本机 CLI 提交。CLI 使用已连接 Core 的 `API_AUTH_TOKEN` 和 `API_PORT`。
+
+```sh
+mise exec -- pnpm --silent hrafn research-skill list
+mise exec -- pnpm --silent hrafn research-skill apply --confirm --request-id review-method-1 < skill.json
+mise exec -- pnpm --silent hrafn research-skill get three_bearish_pullback
+```
+
+`get` 的参数是草稿中的 `skill`。创建时用 `expected_version: 0`。编辑时读取当前版本，改用新的请求 ID。同一次提交结果未知时，用相同 ID 和 JSON 重试。Skill 可以在同一个 Core 的多个交易会话使用。涉及 TradingSystem 的变更仍需独立确认。
+
+在新交易会话框选已收盘的区间，问「过去一年出现类似回踩，后面通常怎么走？按我保存的三阴回踩方法研究这个选区」。Agent 可以先用 `tool_search` 找方法摘要，再用 `load_skill` 读取指定版本的正文，最后调用 `start_market_study`。三个工具回执分别记录发现、加载和研究受理。
+
+## 按问题找回分析和来源
+
+在发起 Python 分析的交易会话中，可以问「三阴回踩上次的统计是多少？样本和数据来源是什么？」无需复制任务或运行引用。`read_study_analysis` 的 `query` 从该会话可读的分析原题里找关键词。空格分隔的词需全部命中，最多返回最近三个匹配。`more` 表示还有可读匹配，可以用更具体的词缩小结果。省略查询会浏览最近三次运行。选择匹配项后，按 `task_ref`、`revision` 和 `run_ref` 读取统计结果和来源；有下一页时沿用同一运行引用。
+
+回复可以核对分析报告的样本数、研究版本、运行回执、行情场所、价格口径、UTC K 线覆盖和抓取时间。来源里的 K 线根数是输入量，样本数以统计脚本的实际输出为准。
+
 ## 计算口径
 
 - 品种分别在**同一 UTC 时间段**提取各自的参考走势，再与各自的历史比较。在 BTC 图上追加 ETH 时，ETH 的参考是同一时段的 ETH 走势。矩形的两个价格用于回到图上，不构成筛选条件。
@@ -42,3 +62,29 @@
 `task_ref` 等于发起问题的 `event_ref`。写入遇到版本冲突返回 409，重新读取后按实际状态操作。`read_market_studies` 可以读当前会话最近三项，也可用 `task_ref` 读取指定任务。完整行情只在显式请求详情时返回。
 
 [导出与独立复算](../ops/STUDY_EVIDENCE.md)说明怎样保存 JSON、CSV 和中文报告，以及用 Python Decimal 对照原始行情逐窗计算。请单独保留导出摘要。离线复算验证数据内部一致性，不能单独证明交易所来源。
+
+## 真实模型复验
+
+[复验脚本](../ops/verify-research-runtime.py)使用 Omarchy 上已有的 Node、隔离依赖和经授权的 Magpie Astra。它保留自然语言输入、工具回执、模型回复和独立统计结果。模型通过 Hrafn 的 Messages 接口执行。Core 通过 Hyperliquid `/info` `candleSnapshot` 只读查询获得样本，生成的 Python 在 Bubblewrap 与 seccomp 隔离中运行。脚本只读已有模型选择，凭据临时副本只存在于 `/dev/shm`，退出后随临时运行目录移除。
+
+2026-12-27 UTC 实测保存了 `btc_three_bearish_pullback` v1。新交易会话先通过 `tool_search` 发现摘要，再通过 `load_skill` 取得正文，随后调用 `start_market_study`。BTC 4h 相似形态研究产生 20 个近邻，24 小时和 7 天收益中位数分别为 −0.280600% 和 −1.355972%。
+
+同一研究的自定义三阴统计用 22 页、2,190 根已收盘 K 线，覆盖 `2025-12-27 16:00` 至 `2026-12-27 16:00` UTC。模型生成的脚本与独立复算均得到 24 小时 220 个样本、94 次上涨，7 天 220 个样本、83 次上涨。Astra 在回查中先用原问题关键词搜到运行，再按精确引用读取结果页和行情来源。研究 `164b5a4c-d305-4d01-b578-3f3f8a607fd0` v1 的运行回执为 `0d2c1315-4d4a-40b3-89df-805de74c381b`。另一交易会话使用相同关键词返回空结果。运行期间交易、外部 Outbox 和 TradingSystem 版本新增均为零。
+
+在包含待测提交的工作树执行下面的命令。输出是独立的本地复验日志。
+
+```sh
+set -o pipefail
+umask 077
+git archive HEAD | ssh -o BatchMode=yes omarchy '
+  set -eu
+  umask 077
+  cd ~/.local/share/hrafn
+  test "$(findmnt -n -o FSTYPE -T /dev/shm)" = tmpfs
+  dir=$(mktemp -d "$PWD/lab-night22-research-XXXXXXXX")
+  tar -xf - -C "$dir"
+  cd "$dir"
+  ln -s ../lab-recall20/node_modules node_modules
+  python3 -B ops/verify-research-runtime.py
+' | tee research-runtime.jsonl
+```

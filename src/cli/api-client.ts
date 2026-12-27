@@ -14,11 +14,12 @@ import { credential_usage, parse_credential_options } from "./credentials.js";
 import { parse_provider_options, provider_usage } from "./model-provider.js";
 import { execution_notifications, max_api_response_bytes, session_history_cursor, session_history_limit,
   session_episode_history, session_history_page } from "../contracts/session-history.js";
+import { skill, skill_edit, skill_result, skill_summary } from "../contracts/research.js";
 
 import { exchange_config_usage, exchange_usage, parse_exchange_options } from "./exchange-connections.js";
 
 export const api_commands = z.enum(["session", "send", "receipt", "result", "health", "health-pin", "facts", "account-read", "preferences", "config",
-  "exchange", "account", "channel", "credential", "provider", "model"]);
+  "exchange", "account", "channel", "credential", "provider", "model", "research-skill"]);
 type ApiCommand = z.infer<typeof api_commands>;
 
 export const api_usage = {
@@ -39,6 +40,7 @@ export const api_usage = {
     + `\n  pnpm --silent hrafn ${exchange_config_usage}`,
   exchange: exchange_usage,
   account: "account list [--scope <global|session:id>]",
+  "research-skill": "research-skill list\n  pnpm --silent hrafn research-skill get <skill>\n  pnpm --silent hrafn research-skill apply --confirm --request-id <id> < skill.json",
 } satisfies Record<ApiCommand, string>;
 
 export const api_help = `The client uses API_AUTH_TOKEN for ordinary commands and CONFIG_AUTH_TOKEN for configuration, preferences, exchanges, account listing, channels, providers, and model selection.
@@ -150,7 +152,24 @@ function parse_config_options(args: string[]) {
   if (change.success) return build_config_request(kind, model_disable_path, schema, { input: change.data, id: state.id });
 }
 
+function parse_research_skill_options(args: string[]) {
+  const [action, ref] = args;
+  const kind = "research-skill" as const;
+  const path = "/v1/research-skills";
+  if (action === "list" && args.length === 1) return { kind, path, schema: z.object({ skills: z.array(skill_summary) }) };
+  const selected = skill.safeParse(ref);
+  if (action === "get" && args.length === 2 && selected.success) return { kind, path, skill: selected.data, schema: skill_result };
+  if (action !== "apply") return;
+  const values = parseArgs({ args: args.slice(1), options: { confirm: { type: "boolean", multiple: true },
+    "request-id": { type: "string", multiple: true } } }).values;
+  const id = request_id.safeParse(values["request-id"]?.[0]);
+  if (values.confirm?.length !== 1 || values["request-id"]?.length !== 1 || !id.success) return;
+  return { kind, path, id: id.data, schema: z.object({ kind: z.literal("saved"), skill, version: z.int().positive(),
+    enabled: z.boolean(), request_id: z.literal(id.data) }) };
+}
+
 function parse_client_options(command: ApiCommand, args: string[]) {
+  if (command === "research-skill") return parse_research_skill_options(args);
   if (command === "credential" || (command === "provider" && args[0] !== "test")) {
     const options = parse_credential_options(command === "credential" ? args : ["provider", ...args]);
     if (options) return { ...options, management: true as const };
@@ -286,6 +305,16 @@ export async function run_api_command(command: ApiCommand, args: string[], write
   } else if (options.kind === "health-pin") {
     url.pathname = "/v1/health/pin";
     body = options.body;
+  } else if (options.kind === "research-skill") {
+    url.pathname = options.path;
+    if (options.skill !== undefined) url.searchParams.set("skill", options.skill);
+    if (options.id !== undefined) {
+      try {
+        const text = await read_message(true);
+        if (text === undefined) return write_error("invalid_arguments");
+        body = JSON.stringify(skill_edit.parse(JSON.parse(text)));
+      } catch { return write_error("invalid_arguments"); }
+    }
   } else if ("management" in options) {
     url.pathname = options.path;
     if (options.kind === "exchange-config" && "scope" in options && typeof options.scope === "string") url.searchParams.set("scope", options.scope);
@@ -362,6 +391,7 @@ export async function run_api_command(command: ApiCommand, args: string[], write
         : session_history_page.extend({ session_ref: z.literal(options.ref) }))
       : options.kind === "facts" ? session_facts.extend({ schema_version: z.literal(1), session_ref: z.literal(options.id) })
       : options.kind === "account-read" ? read_grant_view.extend({ schema_version: z.literal(1), account_ref: z.literal(options.id) })
+      : options.kind === "research-skill" ? options.schema.safeExtend({ schema_version: z.literal(1) })
       : options.kind === "preferences" || options.kind === "config" ? options.schema.extend({ schema_version: z.literal(1),
         scope: preference_scope.refine(scope => scope.kind === options.scope.kind
           && (options.scope.kind === "global" || (scope.kind === "session" && scope.session_ref === options.scope.session_ref))) })

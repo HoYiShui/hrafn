@@ -26,9 +26,9 @@ function build_analysis_summary(db: DatabaseSync, run: Run) {
     previous_run_ref: earlier && is_study_analysis_readable(db, earlier) ? previous : null };
 }
 
-function list_recent_study_analyses(db: DatabaseSync, session_ref: string) {
+function list_study_analyses(db: DatabaseSync, session_ref: string, query?: string) {
   const runs = [];
-  for (const ref of list_study_analysis_refs(db, session_ref)) {
+  for (const ref of list_study_analysis_refs(db, session_ref, query)) {
     const key = { session_ref, ...z.object({ task_ref: z.uuid(), revision: z.int().positive(), run_ref: z.uuid() }).parse(ref) };
     const source = study_operations.read_market_study.run(db, { session_ref, task_ref: key.task_ref, revision: key.revision });
     if (!source) continue;
@@ -71,7 +71,7 @@ function build_analysis_report_page(source: Source, run: Run, offset: number) {
 export function read_session_study_analysis(db: DatabaseSync, session_ref: string, lookup: ReadStudyAnalysisArgs): Recall | undefined {
   const { task_ref, revision, run_ref, offset } = lookup;
   const base = { kind: "study_analysis" as const, lookup };
-  if (!task_ref) return { ...base, view: "recent", ...list_recent_study_analyses(db, session_ref) };
+  if (!task_ref) return { ...base, view: "recent", ...list_study_analyses(db, session_ref, lookup.query) };
   const source = study_operations.read_market_study.run(db, { session_ref, task_ref, revision });
   if (!source) return;
   const study = build_study_source(source);

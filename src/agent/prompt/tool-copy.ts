@@ -107,7 +107,8 @@ const copy: Readonly<Partial<Record<string, ToolCopy>>> = {
   read_market_studies: { description: "Read the latest revision of up to three recent historical studies in this Session with {}, or one study by task_ref. original_request is the user's initial research aim. Core supplies the options, status and findings. completed_pages/total_pages count progress steps, including one calculation per instrument. For a completed study, subtract the instrument count from total_pages to count downloaded pages. This tool does not read Python execution reports or establish trading intent.", fields: {
     task_ref: "Optional exact task UUID from a receipt or earlier result, including older studies.",
   } },
-  read_study_analysis: { description: "Read existing Desktop Python statistics and execution provenance in the original Session. Use {} for three recent runs (most recently started first), or pass task_ref to read the latest run on the selected study revision. Completed study sampling and Python execution have separate statuses.", fields: {
+  read_study_analysis: { description: "Find saved Python statistics by the original question, or read an exact run and its execution provenance in this Session. Completed study sampling and Python execution have separate statuses.", fields: {
+    query: "Short space-separated keywords from the original analysis question. All terms must match. Use {} for the latest three runs without a subject, or search with query alone when the user describes an analysis without its references.",
     task_ref: "Exact study task UUID from the study or analysis reader.",
     revision: "Study revision from the selected run. Omit to read the current revision of task_ref.",
     run_ref: "Exact analysis run UUID. Supply its task_ref and revision. Omit to read the latest run on that revision.",
