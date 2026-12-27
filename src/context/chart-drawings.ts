@@ -103,8 +103,10 @@ export function get_discussion_position_metrics(discussion: DiscussionAttachment
   return discussion.annotations.flatMap((mark, annotation_index) => {
     if (!("direction" in mark)) return [];
     const entry = new Decimal(mark.entry);
-    const risk = entry.minus(mark.stop_loss).abs();
-    const reward = entry.minus(mark.take_profit).abs();
+    const sign = mark.direction === "long" ? "1" : "-1";
+    const risk = entry.minus(mark.stop_loss).times(sign);
+    const reward = new Decimal(mark.take_profit).minus(entry).times(sign);
+    if (!risk.gt(0) || !reward.gt(0)) return [];
     return [{ annotation_index, risk_per_unit: risk.toFixed(), reward_per_unit: reward.toFixed(),
       reward_to_risk: reward.div(risk).toFixed(2) }];
   });
