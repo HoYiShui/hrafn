@@ -42,10 +42,27 @@ const fibonacci_retracement = z.strictObject({
   ...two_points.shape, kind: z.literal("fibonacci_retracement"),
 }).refine(({ start_ms, end_ms, start_price, end_price }) => start_ms !== end_ms && start_price !== end_price);
 
-export const annotation = z.union([position, horizontal_line, two_points, fibonacci_retracement]);
+const channel_price = annotation_price.refine(price => new Decimal(price).lte("17014118346046923173168730371588410.5727"));
+const parallel_channel = z.strictObject({
+  kind: z.literal("parallel_channel"), start_ms: timestamp_ms, end_ms: timestamp_ms,
+  lower_start_price: channel_price, lower_end_price: channel_price,
+  upper_start_price: channel_price, upper_end_price: channel_price,
+}).refine(({ start_ms, end_ms, lower_start_price, lower_end_price, upper_start_price, upper_end_price }) => {
+  // Match the native fixed-point range, including four fractional digits.
+  const Price = Decimal.clone({ precision: 39 });
+  const start_width = new Price(upper_start_price).minus(lower_start_price);
+  const end_width = new Price(upper_end_price).minus(lower_end_price);
+  return start_ms < end_ms && start_width.gt(0) && start_width.eq(end_width);
+}, "A channel needs ordered times and the same positive price width at both ends");
+
+export const drawable_annotation = z.union([position, horizontal_line, two_points, fibonacci_retracement]);
+export const annotation = z.union([...drawable_annotation.options, parallel_channel]);
 export type ChartAnnotation = z.infer<typeof annotation>;
 export function get_annotation_prices(value: ChartAnnotation) {
   if ("direction" in value) return [value.entry, value.take_profit, value.stop_loss];
+  if (value.kind === "parallel_channel") {
+    return [value.lower_start_price, value.lower_end_price, value.upper_start_price, value.upper_end_price];
+  }
   return value.kind === "horizontal_line" ? [value.price] : [value.start_price, value.end_price];
 }
 

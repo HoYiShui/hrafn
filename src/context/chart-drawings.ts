@@ -61,7 +61,7 @@ export function get_owned_chart_drawing(db: DatabaseSync, input_ref: string, dra
   return row ? parse_readable_drawing(row, is_input_readable) : undefined;
 }
 
-function get_price_deltas(original: ChartAnnotation, adjusted: ChartAnnotation) {
+function get_price_deltas(original: ChartDrawing["annotation"], adjusted: ChartAnnotation) {
   function delta(before: string, after: string) {
     // Integer annotations have no significant-digit limit. Allow four fractional places and a carry.
     const Price = Decimal.clone({ precision: Math.max(before.length, after.length) + 5 });

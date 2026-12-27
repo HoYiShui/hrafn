@@ -1,11 +1,11 @@
 import { Decimal } from "decimal.js";
 import { z } from "zod";
 import { candle_interval, candles_args, candles_result, market_instrument } from "./market.js";
-import { annotation, chart_context, chart_price_instructions, get_annotation_prices, is_annotation_price_valid,
+import { drawable_annotation, chart_context, chart_price_instructions, get_annotation_prices, is_annotation_price_valid,
   is_same_chart_market } from "./session-dialogue.js";
 
 const label = z.string().min(1).max(256).refine(value => !!value.trim() && value.isWellFormed() && !value.includes("\0"));
-const drawing_annotation = annotation.refine(value => {
+const drawing_annotation = drawable_annotation.refine(value => {
   const max = "direction" in value ? "1000000000" : "9223372036854775807";
   return get_annotation_prices(value).every(price => new Decimal(price).lte(max));
 }, "Price exceeds the chart's supported range");

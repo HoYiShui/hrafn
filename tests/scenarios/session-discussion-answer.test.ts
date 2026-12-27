@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -9,6 +9,9 @@ import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { z } from "zod";
 import { discussion_input_prefix, restore_user_message } from "../../src/adapters/http/protocol.js";
+import { build_session_request } from "../../src/agent/session.js";
+import { run_operations } from "../../src/runtime/run_lifecycle.js";
+import { run_transaction } from "../../src/store/db-connection.js";
 import { create_core_fixture_for_tests, reserve_port_for_tests, run_entry_for_tests, wait_for_for_tests } from "./core-fixture.js";
 import { start_model_for_tests, tool } from "./watch-model-fixture.js";
 
@@ -170,6 +173,70 @@ test("Fibonacci discussion preserves anchor order and exact prices in the Agent 
   assert.partialDeepStrictEqual(recallBody.context.history.find((turn: { input_ref: string }) => turn.input_ref === accepted.event_ref),
     { discussion, fibonacci_levels });
   recall.send([{ type: "text", text: reply }], "end_turn");
+});
+
+test("Parallel channel discussion preserves exact rails, UTC times and the attachment limit through Agent history", { timeout: 30_000 }, async t => {
+  const f = await create_core_fixture_for_tests(t);
+  await f.start();
+  const created = await f.api("/v1/sessions", { method: "POST", id: "create-channel-session", body: { name: "平行通道" } });
+  assert.equal(created.status, 200);
+  const { session_ref } = z.object({ session_ref: z.uuid() }).parse(await created.json());
+  const path = `/v1/sessions/${session_ref}/messages?limit=50`;
+  const post = (id: string, body: object) => f.api(`/v1/messages?scope=session:${session_ref}`, { method: "POST", id, body });
+  const mark = { kind: "parallel_channel", start_ms: cutoff - 7_200_123, end_ms: cutoff - 3_600_123,
+    lower_start_price: "8.1259", lower_end_price: "8.1234", upper_start_price: "8.1266", upper_end_price: "8.1241" };
+  const line = { kind: "horizontal_line", start_ms: mark.start_ms, price: "8.124" };
+  const discussion = { ...attachment, instrument: "SOL", annotations: [...Array.from({ length: 7 }, () => line), mark] };
+  const text = "复核通道上下沿对应的时间和价格";
+  for (const [index, invalid] of [
+    { ...discussion, annotations: [line, { ...mark, end_ms: mark.start_ms }] },
+    { ...discussion, annotations: [line, { ...mark, end_ms: mark.start_ms - 1 }] },
+    { ...discussion, annotations: [line, { ...mark, upper_start_price: mark.lower_start_price, upper_end_price: mark.lower_end_price }] },
+    { ...discussion, annotations: [line, { ...mark, upper_end_price: "8.1242" }] },
+    { ...discussion, annotations: [line, { ...mark, upper_end_price: "8.1233" }] },
+    { ...discussion, instrument: "ETH", annotations: [mark] },
+    { ...discussion, instrument: "BTC", annotations: [mark] },
+    { ...discussion, annotations: [...discussion.annotations, line] },
+  ].entries()) {
+    assert.equal((await post(`invalid-channel-${index}`, { text, discussion: invalid })).status, 400);
+  }
+  assert.partialDeepStrictEqual(await (await f.api(path)).json(), { messages: [] });
+  const response = await post("channel", { text, discussion });
+  assert.equal(response.status, 201);
+  const accepted = receipt.parse(await response.json());
+  using db = new DatabaseSync(f.db, { timeout: 1000 });
+  const claim = run_transaction(db, "write", 1, undefined, () => run_operations.claim_scope_work.run(db,
+    { scope_ref: accepted.scope_ref, lease_owner: "channel-replay", lease_ms: 10_000 }));
+  assert.ok(claim);
+  const request_for = (ref: string) => z.object({ system: z.string(), messages: z.tuple([z.object({ content: z.string() })]) })
+    .parse(JSON.parse(build_session_request(db, claim, "synthetic", ref, [ref]).request_json));
+  const request = request_for(accepted.event_ref);
+  const active = active_input.parse(JSON.parse(request.messages[0].content)).inputs.find(input => input.active);
+  assert.deepEqual(restore_user_message(z.string().parse(active?.text)), { text, discussion });
+  assert.match(request.system, /upper_start_price and lower_start_price apply at start_ms/);
+  assert.match(request.system, /upper_end_price and lower_end_price apply at end_ms/);
+  assert.partialDeepStrictEqual(await (await f.api(path)).json(), { messages: [{ event_ref: accepted.event_ref, discussion }] });
+  // Seed a completed turn so the production request builder reads the stored snapshot as history.
+  assert.equal(db.prepare(`UPDATE inbox_events SET semantic_status='processed', processed_at=received_at, processing_json=? WHERE id=?`)
+    .run(JSON.stringify({ kind: "session", result: { session_ref }, outcome: { kind: "no_reply", reason: "already_addressed" } }),
+      accepted.event_ref).changes, 1);
+  const native_path = process.env.HRAFN_CHANNEL_REPLAY_EVIDENCE;
+  const native = native_path ? z.object({ submitted: z.object({ annotations: z.array(z.unknown()) }).passthrough(), historyMark: z.unknown() })
+    .parse(JSON.parse(await readFile(native_path, "utf8"))) : undefined;
+  const follow_up = { text: "刚才的上沿和下沿是什么？", ...(native && { discussion: native.submitted }) };
+  const recalled = await post("recall-channel", follow_up);
+  assert.equal(recalled.status, 201);
+  const recalled_ref = receipt.parse(await recalled.json()).event_ref;
+  const recap = JSON.parse(request_for(recalled_ref).messages[0].content);
+  assert.partialDeepStrictEqual(recap.context.history.find((turn: { input_ref: string }) => turn.input_ref === accepted.event_ref), { discussion });
+  assert.deepEqual(restore_user_message(z.string().parse(active_input.parse(recap).inputs.find(input => input.active)?.text)), {
+    text: follow_up.text, discussion: native?.submitted ?? null,
+  });
+  if (native) {
+    assert.deepEqual(native.submitted.annotations, [native.historyMark]);
+    assert.partialDeepStrictEqual(await (await f.api(path)).json(), { messages: [{ event_ref: accepted.event_ref, discussion },
+      { event_ref: recalled_ref, discussion: native.submitted }] });
+  }
 });
 
 const replay_dir = process.env.HRAFN_DISCUSSION_REPLAY_DIR;
