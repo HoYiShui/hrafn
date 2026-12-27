@@ -3,11 +3,13 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { restore_user_message } from "../adapters/http/protocol.js";
+import { api_principal, restore_user_message } from "../adapters/http/protocol.js";
 import { personal_binding, type PersonalBinding } from "../contracts/personal.js";
 import { memory_correction_source, memory_edit, memory_query, memory_record, personal_source_path, recall_query,
   type PersonalMemory, type PersonalRecall } from "../contracts/personal-memory.js";
+import { http_session_input_owner } from "../runtime/session-stop.js";
 import { define_operation } from "../store/db-operation.js";
+import { is_fact_attribution_input } from "../trading/fact-attribution.js";
 import { get_entry_review, get_entry_window } from "./entry-review.js";
 import { get_dialogue_access } from "./dialogue-access.js";
 import { get_personal_access, get_saved_personal_memory, is_personal_input } from "./personal.js";
@@ -119,21 +121,54 @@ function matches_memory(item: PersonalMemory["memories"][number], terms: string[
     .some(value => terms.some(term => value.text.toLowerCase().includes(term)));
 }
 
-function list_memory(db: DatabaseSync, binding: PersonalBinding | undefined, terms: string[], limit: number, active?: string): PersonalMemory {
-  const reader = create_record_reader(db, binding);
+function list_memory_notes(db: DatabaseSync, reader: ReturnType<typeof create_record_reader>, terms: string[], limit: number, include_background: boolean) {
   const memories: PersonalMemory["memories"] = [];
   const background: PersonalMemory["memories"] = [];
   for (const row of db.prepare(`${current_memory} ORDER BY r.created_at DESC,r.rowid DESC`).iterate()) {
     const item = get_memory(row, reader);
     if (!item) continue;
     if (!terms.length || matches_memory(item, terms)) memories.push(item);
-    else if (active && background.length <= limit) background.push(item);
+    else if (include_background && background.length <= limit) background.push(item);
     if (memories.length > limit) break;
   }
   // An older matching judgment can outrank recent unrelated notes.
   memories.push(...background);
+  return memories;
+}
+
+function list_memory(db: DatabaseSync, binding: PersonalBinding | undefined, terms: string[], limit: number, active?: string): PersonalMemory {
+  const reader = create_record_reader(db, binding);
+  const memories = list_memory_notes(db, reader, terms, limit, !!active);
   const records = active && !terms.length ? [] : reader.search_records(terms, limit, active);
   return { memories: memories.slice(0, limit), records: records.slice(0, limit), more: memories.length > limit || records.length > limit };
+}
+
+function get_private_session_memory_query(db: DatabaseSync, session_ref: string, active: string) {
+  const row = db.prepare(`SELECT e.payload_json->>'$.text' text ${http_session_input_owner}
+    AND s.id=? AND e.id=? AND json_type(e.payload_json,'$.target') IS NULL
+    AND json_type(e.payload_json,'$.forum_audience') IS NULL
+    AND NOT EXISTS (SELECT 1 FROM study_analyses WHERE event_ref=e.id)`)
+    .get(JSON.stringify(api_principal), session_ref, active);
+  if (typeof row?.text === "string" && !is_fact_attribution_input(row.text)) return restore_user_message(row.text).text;
+}
+
+const session_memory_segmenter = new Intl.Segmenter("zh", { granularity: "word" });
+
+export function get_session_personal_memory(db: DatabaseSync, session_ref: string, active: string): PersonalMemory | undefined {
+  const text = get_private_session_memory_query(db, session_ref, active);
+  if (!text) return;
+  const terms = [...new Set([...session_memory_segmenter.segment(text.toLowerCase())]
+    .filter(part => part.isWordLike && part.segment.length > 1).map(part => part.segment))].slice(0, 8);
+  if (!terms.length) return;
+  // TradingSession replay has no Personal Telegram grant. Use Desktop originals throughout the dependency chain.
+  const limit = 6;
+  const memories = list_memory_notes(db, create_record_reader(db), terms, limit, false);
+  if (memories.length) return { memories: memories.slice(0, limit), records: [], more: memories.length > limit, retrieval: "literal" };
+}
+
+export function is_session_personal_memory_current(db: DatabaseSync, session_ref: string, active: string, saved: PersonalMemory) {
+  return !!get_private_session_memory_query(db, session_ref, active) && !saved.entry_review && !saved.records.length
+    && can_read_personal_memory(db, saved);
 }
 
 function list_recall_candidates(db: DatabaseSync, query: string, binding?: PersonalBinding, active?: string): RecallCandidates {

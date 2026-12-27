@@ -15,6 +15,8 @@ import { get_stored_session_account_facts } from "./facts.js";
 import { read_episode_recap } from "./active-recap.js";
 import { dialogue_parent, type PersonalBinding } from "../contracts/personal.js";
 import { can_read_paired_session_history } from "./paired-dialogue.js";
+import { personal_memory } from "../contracts/personal-memory.js";
+import { get_session_personal_memory, is_session_personal_memory_current } from "./personal-memory.js";
 import { chart_context, is_same_chart_market } from "../contracts/session-dialogue.js";
 import { chart_context_result, chart_drawing, type ChartDrawing } from "../contracts/chart.js";
 import { get_owned_chart_drawing, has_original_chart_reply, list_input_chart_drawings } from "./chart-drawings.js";
@@ -751,6 +753,10 @@ function are_session_contexts_current(db: DatabaseSync, session: string, reader:
       return true;
     }
     if (typeof snapshot === "object" && snapshot !== null) {
+      if ("personal_memory" in snapshot) {
+        const saved = personal_memory.safeParse(snapshot.personal_memory);
+        if (!saved.success || !is_session_personal_memory_current(db, session, active, saved.data)) return false;
+      }
       if ("studies" in snapshot) {
         const saved = market_studies_result.safeParse(snapshot);
         const scope = db.prepare("SELECT scope_id FROM inbox_events WHERE id=?").get(active);
@@ -1081,8 +1087,10 @@ export function build_session_context(db: DatabaseSync, session: string, scope: 
   const previous_watch_chart = get_previous_watch_chart(db, session, active, can_read_watch_reply);
   const reported_watch_layer = get_reported_watch_layer(db, session, active, can_read_watch_reply);
   const watch_feedback = build_watch_feedback_context(db, session, active, create_watch_feedback_reader(db, session, reader));
+  const trader_memory = get_session_personal_memory(db, session, active);
   return { system, ongoing_episode_version, records, watches, pending_items, clarifications, history, order_views, order_binding,
     history_projection: 1, ...(recent.truncated && { recent_history_truncated: true }), ...(history_recall && { history_recall }),
+    ...(trader_memory && { personal_memory: trader_memory }),
     ...(recent.turns.some(turn => turn.reply_unavailable) && { recent_reply_unavailable: true }),
     ...(reported_watch_layer && { reported_watch_layer }),
     ...(previous_watch_chart && { previous_watch_chart }), ...(delivered_watch_closes && { delivered_watch_closes }),
