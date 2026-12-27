@@ -245,6 +245,12 @@ impl Chart {
         self.linked_cursor = None;
     }
 
+    pub(crate) fn restore_review_viewport(&mut self, start_ms: i64, end_ms: i64) {
+        if start_ms >= 0 && end_ms > start_ms {
+            self.view.time = Some((start_ms as f64, end_ms as f64));
+        }
+    }
+
     pub(crate) fn follow_replay_cursor(&mut self, cursor_ms: i64) {
         if self.located_time_ms.is_none()
             && let Some((start, end)) = self.view.time

@@ -11,8 +11,10 @@ use gpui::prelude::FluentBuilder;
 use jiff::Timestamp;
 use std::time::{Duration, Instant};
 
+mod decision_chart;
 mod items;
 mod orders;
+use decision_chart::{ChartEvidence, DecisionChart};
 
 const REVIEW_ACCESS_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -96,6 +98,7 @@ pub(super) struct Review {
     request: Uuid,
     query: Query,
     masked: bool,
+    target: Target,
     pane: Pane,
     next_access_check: Option<Instant>,
     state: State,
@@ -131,14 +134,17 @@ enum State {
     Timeline(Snapshot),
     Source(Vec<Entry>),
     Chart(ChartKey, i64, Entity<Chart>),
+    DecisionChart(ChartEvidence),
     Unavailable,
 }
 
 #[derive(Clone, Copy)]
 enum Target {
     Timeline,
+    LinkedTimeline,
     Source(Uuid),
     Chart(ChartKey, i64),
+    DecisionChart(DecisionChart),
 }
 
 fn time(ms: i64) -> String {
@@ -165,6 +171,22 @@ impl Review {
 }
 
 impl Desktop {
+    window_replay_fixture!(
+        inspect,
+        pub(crate) fn inspect_decision_chart_for_replay(
+            &self,
+        ) -> Option<(serde_json::Value, Option<&Entity<Chart>>)> {
+            let review = self.decision_review.as_ref()?;
+            let State::DecisionChart(evidence) = &review.state else {
+                return None;
+            };
+            Some((
+                evidence.inspect_for_replay(review.masked),
+                evidence.chart.as_ref(),
+            ))
+        }
+    );
+
     pub(super) fn open_review_link(
         &mut self,
         link: ReviewLink,
@@ -206,7 +228,7 @@ impl Desktop {
                 episode: Some(link.episode),
             },
             false,
-            Target::Timeline,
+            Target::LinkedTimeline,
             cx,
         );
         if let Some(review) = self.decision_review.as_mut() {
@@ -246,27 +268,37 @@ impl Desktop {
             request,
             query,
             masked,
+            target,
             pane: previous.map(|r| r.pane).unwrap_or_default(),
             next_access_check: None,
             state: State::Loading,
         });
         cx.notify();
         let task = cx.background_spawn(async move {
-            let bars = if let Target::Chart(key, at) = target {
-                CandlePage::before(key.interval, at)
+            let bars = match target {
+                Target::Chart(key, at) => CandlePage::before(key.interval, at)
                     .filter(|page| page.limit(key.interval) > 0)
-                    .and_then(|page| client.get_candle_page(key, page).ok())
-            } else {
-                None
+                    .and_then(|page| client.get_candle_page(key, page).ok()),
+                Target::DecisionChart(chart) => {
+                    Some(chart.read_bars(&client, query.cutoff, masked))
+                }
+                _ => None,
             };
-            // Recheck the grant after reading market data. Episode queries omit unlinked dialogue.
-            let scope = if matches!(target, Target::Source(_)) {
-                Query {
+            // Recheck access after the market read. An episode may not yet exist at approval.
+            let scope = match target {
+                Target::DecisionChart(chart) => Query {
+                    episode: None,
+                    cutoff: if masked {
+                        chart.approved_at
+                    } else {
+                        query.cutoff
+                    },
+                },
+                Target::Source(_) => Query {
                     episode: None,
                     ..query
-                }
-            } else {
-                query
+                },
+                _ => query,
             };
             (client.get_decision_review(id, scope), bars)
         });
@@ -279,9 +311,23 @@ impl Desktop {
                 if review.request != request || !review.current(&app.sessions[app.current]) {
                     return;
                 }
+                if let (Ok(page), Target::LinkedTimeline) = (&result, target)
+                    && let Some(fill) = page
+                        .timeline
+                        .iter()
+                        .filter(|row| row.kind == "fill")
+                        .min_by_key(|row| row.at_ms)
+                    && let Some(chart) = DecisionChart::from_fill(page, fill)
+                {
+                    app.load_review(query, true, Target::DecisionChart(chart), cx);
+                    return;
+                }
                 review.state = match (result, target) {
                     (Err(_), _) => State::Failed,
-                    (Ok(page), Target::Timeline) => State::Timeline(page),
+                    (Ok(page), Target::Timeline | Target::LinkedTimeline) => State::Timeline(page),
+                    (Ok(page), Target::DecisionChart(chart)) => chart
+                        .restore(&page, bars.unwrap_or_default(), masked, cx)
+                        .map_or(State::Unavailable, State::DecisionChart),
                     (Ok(page), Target::Source(event)) => State::Source(
                         page.timeline
                             .into_iter()
@@ -373,6 +419,14 @@ impl Desktop {
         let p = Palette::get(cx);
         let query = review.query;
         let masked = review.masked;
+        let target = review.target;
+        let decision_chart = match target {
+            Target::DecisionChart(chart) => Some(chart),
+            _ => None,
+        };
+        let shown_cutoff = decision_chart
+            .filter(|_| masked)
+            .map_or(query.cutoff, |chart| chart.approved_at);
         let back_to_orders = match (&review.state, review.pane) {
             (State::Timeline(page), Pane::Orders(pane)) if page.order_item_reviews.is_some() => {
                 pane.back()
@@ -389,7 +443,15 @@ impl Desktop {
             .gap(px(8.))
             .border_b_1()
             .border_color(rgb(p.border))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("决策时间线"))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(if decision_chart.is_some() {
+                        "原图复盘"
+                    } else {
+                        "决策时间线"
+                    }),
+            )
             .child(
                 div()
                     .text_sm()
@@ -397,7 +459,7 @@ impl Desktop {
                     .child(format!(
                         "{} · {} UTC",
                         if masked { "未来已遮住" } else { "截至" },
-                        time(query.cutoff)
+                        time(shown_cutoff)
                     )),
             )
             .child(div().flex_1())
@@ -411,21 +473,29 @@ impl Desktop {
                 )
             })
             .when(
-                masked || matches!(review.state, State::Timeline(_) | State::Failed),
+                if decision_chart.is_some() {
+                    masked && matches!(review.state, State::DecisionChart(_))
+                } else {
+                    masked || matches!(review.state, State::Timeline(_) | State::Failed)
+                },
                 |bar| {
                     bar.child(
                         button(p, "review-reveal", masked)
                             .child(if masked { "揭晓后续" } else { "刷新" })
                             .on_click(cx.listener(move |app, _, _, cx| {
-                                app.load_review(
-                                    Query {
-                                        cutoff: Timestamp::now().as_millisecond(),
-                                        ..query
-                                    },
-                                    false,
-                                    Target::Timeline,
-                                    cx,
-                                );
+                                if decision_chart.is_some() {
+                                    app.load_review(query, false, target, cx);
+                                } else {
+                                    app.load_review(
+                                        Query {
+                                            cutoff: Timestamp::now().as_millisecond(),
+                                            ..query
+                                        },
+                                        false,
+                                        Target::Timeline,
+                                        cx,
+                                    );
+                                }
                             })),
                     )
                 },
@@ -448,7 +518,9 @@ impl Desktop {
             .text_color(rgb(p.text))
             .text_sm()
             .child(header);
-        if !matches!(review.state, State::Timeline(_) | State::Loading) {
+        if !(matches!(review.state, State::Timeline(_) | State::Loading)
+            || masked && decision_chart.is_some())
+        {
             body = body.child(
                 row().px(px(24.)).py(px(8.)).child(
                     button(p, "review-back", false)
@@ -493,6 +565,9 @@ impl Desktop {
                             .child(div().child(e.text.clone()))
                     })),
             ),
+            State::DecisionChart(evidence) => {
+                body.child(decision_chart.unwrap().render(evidence, p))
+            }
             State::Chart(key, at, chart) => body
                 .child(div().px(px(32.)).child(format!(
                     "Hyperliquid {} 永续 · {} UTC 前已收盘的 {} K 线",
@@ -756,6 +831,18 @@ fn review_row(
                     } else {
                         app.load_review(query, masked, Target::Source(event), cx);
                     }
+                })),
+        );
+    }
+    if e.kind == "fill"
+        && !masked
+        && let Some(chart) = DecisionChart::from_fill(page, e)
+    {
+        tools = tools.child(
+            button(p, format!("review-blind-chart-{i}"), false)
+                .child("盲判原图")
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.load_review(query, true, Target::DecisionChart(chart), cx)
                 })),
         );
     }

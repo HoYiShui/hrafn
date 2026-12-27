@@ -196,7 +196,22 @@ impl Desktop {
             Part::Question => "你的历史问题",
             Part::Reply => "Hrafn 的历史回答",
         };
-        let quote = build_quote(&document.text, author, !draft.is_empty(), remaining);
+        let chart_citation = message
+            .identity
+            .as_ref()
+            .filter(|_| {
+                !message.is_telegram() && message.discussion.is_some() && !session.is_personal()
+            })
+            .map(|identity| format!("> 原图引用 {}\n", identity.event_ref));
+        let quote = chart_citation
+            .as_ref()
+            .and_then(|citation| {
+                let available = remaining.checked_sub(citation.encode_utf16().count())?;
+                let mut quote = build_quote(&document.text, author, !draft.is_empty(), available)?;
+                quote.insert_str(quote.len() - 1, citation);
+                Some(quote)
+            })
+            .or_else(|| build_quote(&document.text, author, !draft.is_empty(), remaining));
         session.message_actions.notice = quote
             .is_none()
             .then_some("当前草稿接近长度上限，无法加入引用");

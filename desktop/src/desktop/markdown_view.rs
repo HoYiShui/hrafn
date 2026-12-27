@@ -693,10 +693,30 @@ impl Lines<'_> {
                     .as_ref()
                     .map(|(row, pending)| (*row, active.start - bytes.start, pending.clone()))
             });
+        progress_replay!({
+            let review_link = line.spans.iter().find_map(|span| {
+                (bytes.contains(&span.bytes.start)
+                    && span.style.link.as_deref().is_some_and(|url| {
+                        matches!(destination(url), Some(Destination::Review(_)))
+                    }))
+                .then(|| span.bytes.start - bytes.start)
+            });
+        });
         div().relative().w_full().min_w_0().child(text).child(
             canvas(
                 |_, _, _| (),
                 move |bounds, _, window, cx| {
+                    progress_replay!({
+                        if let Some(byte) = review_link
+                            && let Some(position) = layout.position_for_index(byte)
+                        {
+                            crate::window_replay::record_button(
+                                "personal-review-link",
+                                &[Bounds::new(position, size(px(6.), px(18.)))],
+                                window,
+                            );
+                        }
+                    });
                     if let Some((row, byte, pending)) =
                         reveal.filter(|(_, _, pending)| pending.get())
                         && let Some(position) = layout.position_for_index(byte)

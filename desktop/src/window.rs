@@ -88,9 +88,14 @@ macro_rules! window_replay_fixture {
                 #[cfg(not(feature = "progress-replay"))]
                 let memory: Option<serde_json::Value> = None;
                 let s = &self.sessions[self.current];
-                let visible = self.sample_replay_chart()
-                    .or_else(|| self.trade_replay.as_ref().map(|replay| &replay.chart))
-                    .or_else(|| s.visible_chart());
+                let decision = self.inspect_decision_chart_for_replay();
+                let visible = if let Some((_, chart)) = &decision {
+                    *chart
+                } else {
+                    self.sample_replay_chart()
+                        .or_else(|| self.trade_replay.as_ref().map(|replay| &replay.chart))
+                        .or_else(|| s.visible_chart())
+                };
                 let chart = visible.map(|entity| {
                     let c = entity.read(cx);
                     #[allow(unused_mut)]
@@ -195,6 +200,8 @@ macro_rules! window_replay_fixture {
                     "draft": s.field.read(cx).committed(),
                 });
                 state["reference"] = reference;
+                state["decision_chart"] = serde_json::json!(decision.map(|(state, _)| state));
+                state["decision_controls"] = serde_json::json!(crate::window_replay::visible_controls("personal-review-link"));
                 state["window_id"] = serde_json::json!(window.window_id().as_u64());
                 state["personal_today_visible"] = serde_json::json!(
                     crate::window_replay::visible_controls("personal-today")

@@ -154,6 +154,10 @@ pub(crate) struct Entry {
     pub role: Option<String>,
     pub seq: Option<i64>,
     pub revision: Option<u64>,
+    pub discussion: Option<serde_json::Value>,
+    pub chart_viewport: Option<ChartViewport>,
+    pub action: Option<String>,
+    pub outcome: Option<String>,
     pub plan: Option<Plan>,
     pub market: Option<String>,
     pub limit_price: Option<String>,
@@ -162,17 +166,28 @@ pub(crate) struct Entry {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct ChartViewport {
+    pub visible_from_ms: i64,
+    pub visible_to_ms: i64,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct References {
     pub event_ref: Option<Uuid>,
     pub item_ref: Option<Uuid>,
     pub view_ref: Option<Uuid>,
     pub source_event_ref: Option<Uuid>,
+    pub chart_source_ref: Option<Uuid>,
+    pub decision_ref: Option<Uuid>,
+    pub fill_ref: Option<Uuid>,
+    pub version_ref: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct Plan {
     pub market: String,
     pub method: Method,
+    pub system_version_ref: Option<Uuid>,
 }
 
 #[derive(Deserialize)]

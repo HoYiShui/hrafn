@@ -74,8 +74,8 @@ pub struct CandleHistory {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WarmupRead {
-    as_of_ms: i64,
-    before_ms: i64,
+    pub(crate) as_of_ms: i64,
+    pub(crate) before_ms: i64,
 }
 
 #[derive(Debug)]
