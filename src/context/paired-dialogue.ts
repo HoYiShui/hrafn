@@ -4,7 +4,6 @@ import { z } from "zod";
 import { telegram_message_id } from "../adapters/telegram/protocol.js";
 import { dialogue_parent, get_saved_paired_history, personal_binding, personal_turns, type PersonalBinding } from "../contracts/personal.js";
 import { is_telegram_session_reply_current } from "../delivery/outbox-store.js";
-import { client_result_joins } from "../runtime/client-scopes.js";
 import { define_operation } from "../store/db-operation.js";
 import { can_accept_telegram } from "../store/telegram-config.js";
 import { get_dialogue_access, session_tables } from "./dialogue-access.js";
@@ -56,7 +55,9 @@ export function get_paired_session_turns(db: DatabaseSync, active: string, bindi
   const rows = db.prepare(`SELECT e.id event_ref,e.seq,e.payload_json->>'text' question,e.payload_json->'dialogue_parent' parent,
       o.id message_ref,o.result_remote_message_id remote,coalesce(o.delivery_result_json->>'replacement_text',o.content_json->>'text') reply
     ${session_tables} JOIN inbox_events a ON a.scope_id=c.id JOIN inbox_events e ON e.scope_id=c.id AND e.seq<a.seq
-    ${client_result_joins} WHERE a.id=:active AND a.kind='user_message' AND a.source='http' AND a.principal_json=:principal
+    JOIN outbox_messages o ON o.scope_id=e.scope_id AND o.id=e.processing_json->>'message_ref'
+      AND o.operation='send' AND o.dedupe_key='telegram:reply:'||e.id AND o.health_revision IS NULL
+    WHERE a.id=:active AND a.kind='user_message' AND a.source='http' AND a.principal_json=:principal
       AND e.source<>'http' AND ${access.input} AND e.processing_json->>'kind'='session'
       AND o.status='sent' AND o.delivery_result_json->>'kind'='sent' AND o.view_id IS NULL AND o.finished_at<=a.received_at
     ORDER BY e.seq DESC LIMIT 6`).all({ ...access.params, active });
