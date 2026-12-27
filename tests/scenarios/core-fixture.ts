@@ -111,7 +111,9 @@ export async function create_core_fixture_for_tests(t: TestContext) {
   }
 
   function cli(args: string[], input = "", extra: NodeJS.ProcessEnv = {}) {
-    const proc = run_entry_for_tests("src/cli/main.ts", args, { ...env, ...extra }, input);
+    // A caller-supplied scratch directory belongs to the CLI under test. It may be unusable by design.
+    const transforms = extra.TMPDIR === undefined ? {} : { TSX_DISABLE_CACHE: "1" };
+    const proc = run_entry_for_tests("src/cli/main.ts", args, { ...env, ...transforms, ...extra }, input);
     children.add(proc);
     return proc.finished.then((result) => {
       children.delete(proc);
