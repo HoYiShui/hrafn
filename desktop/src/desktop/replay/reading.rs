@@ -71,6 +71,14 @@ pub(crate) fn run_reading() {
             })).unwrap(), observation));
             let mut calls = tools("succeeded").as_array().unwrap().clone();
             calls.push(json!({"tool_call_ref":Uuid::from_u128(1101),"tool_name":"get_market_snapshot","label":"查询市场快照","status":"failed","started_at_ms":1730000000000_i64,"finished_at_ms":1730000000200_i64}));
+            for (id, name, label) in [
+                (1102, "tool_search", "查找研究方法与参数"),
+                (1103, "read_study_analysis", "读取已保存的研究分析"),
+                (1104, "read_study_analysis", "未经核对的标签"),
+            ] {
+                calls.push(json!({"tool_call_ref":Uuid::from_u128(id),"tool_name":name,"label":label,
+                    "status":"succeeded","started_at_ms":1730000000300_i64,"finished_at_ms":1730000000400_i64}));
+            }
             let observation = session.conversation.begin_read();
             let read = serde_json::from_value(json!({"schema_version":1,"kind":"result","event_ref":SOURCE,
                 "state":"reply","text":result["text"],"progress":{"stage":"completed","tools":calls}})).unwrap();
@@ -325,20 +333,27 @@ async fn replay_reading(
     viewport: Size<Pixels>,
 ) {
     let window: AnyWindowHandle = handle.into();
-    let body = wait_for_paint(window, cx, PaintedKind::Reply, "风险复盘").await;
+    wait_for_paint(window, cx, PaintedKind::Reply, "风险复盘").await;
     let activity = wait_for_paint(
         window,
         cx,
         PaintedKind::Tool,
-        "2 次工具调用 · 1 完成 · 1 异常",
+        "4 次工具调用 · 3 完成 · 1 异常",
     )
     .await;
     shot(window, cx, output, "01-markdown", viewport);
     click(window, cx, activity.bounds.center());
     wait_for_paint(window, cx, PaintedKind::Detail, "查询市场快照 · 失败").await;
     wait_for_paint(window, cx, PaintedKind::Detail, "查询 K 线 · 已完成").await;
+    for label in [
+        "查找研究方法与参数 · 已完成",
+        "读取已保存的研究分析 · 已完成",
+    ] {
+        wait_for_paint(window, cx, PaintedKind::Detail, label).await;
+    }
+    let expanded = wait_for_paint(window, cx, PaintedKind::Tool, "4 次工具调用").await;
     shot(window, cx, output, "02-tool-group", viewport);
-    click(window, cx, activity.bounds.center());
+    click(window, cx, expanded.bounds.center());
     draw(window, cx);
     assert!(
         draw(window, cx)
@@ -346,6 +361,7 @@ async fn replay_reading(
             .all(|item| item.kind != PaintedKind::Detail)
     );
 
+    let body = wait_for_paint(window, cx, PaintedKind::Reply, "风险复盘").await;
     select_text(window, cx, body.bounds);
     let selection = wait_for_paint(window, cx, PaintedKind::Selection, "风险").await;
     key(window, cx, "cmd-c");
@@ -570,6 +586,11 @@ async fn replay_reading(
         .size
         .height;
     assert_eq!(cleared_height, one_line_height);
+    // The replay exits the process directly. Persist the final revisions just
+    // as the window-close hook does before reopening this workspace.
+    handle
+        .update(cx, |app, _, cx| app.flush_drafts(cx))
+        .unwrap();
     println!(
         "verified native Markdown, selection and copy payloads, hover actions, tool grouping, draft and focus isolation, search navigation, prepend anchor, history jump, and composer resizing at {viewport:?}"
     );

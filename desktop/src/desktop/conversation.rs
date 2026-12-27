@@ -752,6 +752,7 @@ impl Conversation {
                     || !message.web_sources().is_empty())
         }) {
             message.progress.expanded = !message.progress.expanded;
+            message.progress.reveal_on_expand = message.progress.expanded;
             self.scroll.remeasure_items(row..row + 1);
             return true;
         }

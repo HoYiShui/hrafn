@@ -156,6 +156,45 @@ pub(super) fn tool_activity(
                 })),
         );
     }
+    // A restored multiline draft may leave only the header in view. Use measured
+    // bounds once, so later streaming updates don't drag the reader back here.
+    if expanded && message.progress.reveal_on_expand {
+        let target = desktop.downgrade();
+        group = group.on_children_prepainted(move |children, _, cx| {
+            let [header, panel] = children.as_slice() else {
+                return;
+            };
+            let (top, bottom) = (header.top(), panel.bottom());
+            let target = target.clone();
+            cx.defer(move |cx| {
+                let _ = target.update(cx, |app, cx| {
+                    if app.current != index {
+                        return;
+                    }
+                    let chat = &mut app.sessions[index].conversation;
+                    let Some(row) = chat.messages.iter_mut().find(|row| {
+                        row.identity
+                            .as_ref()
+                            .is_some_and(|id| id.event_ref == event)
+                    }) else {
+                        return;
+                    };
+                    if !std::mem::take(&mut row.progress.reveal_on_expand) || !row.progress.expanded
+                    {
+                        return;
+                    }
+                    let view = chat.scroll.viewport_bounds();
+                    let delta = (bottom - view.bottom() + px(8.))
+                        .max(px(0.))
+                        .min(top - view.top());
+                    if delta != px(0.) {
+                        chat.scroll.scroll_by(delta);
+                        app.invalidate_timeline(index, cx);
+                    }
+                });
+            });
+        });
+    }
     Some(group)
 }
 

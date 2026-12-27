@@ -7,6 +7,7 @@ use uuid::Uuid;
 pub(super) struct MessageProgress {
     pub tools: Vec<ToolProgress>,
     pub expanded: bool,
+    pub reveal_on_expand: bool,
     pub can_stop: bool,
     preview: Option<Preview>,
     retired_attempts: HashSet<Uuid>,
