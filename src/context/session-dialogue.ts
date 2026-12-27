@@ -53,6 +53,7 @@ export const session_dialogue_operations = {
       EXISTS (SELECT 1 FROM agent_runs r WHERE r.scope_id=c.id
         AND r.status='running' AND r.lease_expires_at>:now AND (${http_session} OR EXISTS (
           SELECT 1 FROM inbox_events e WHERE e.scope_id=c.id AND e.run_id=r.id AND ${access.input}))) running,
+      (${http_session}) has_business_history,
       (s.status='active' AND t.status<>'archived' AND ${http_session}) active
       ${access.sessions} ORDER BY s.created_at DESC, s.id`).all({ ...access.params, now });
     const list_waiting_views = db.prepare(`SELECT DISTINCT v.id view_ref, i.kind FROM proposals p
@@ -77,6 +78,7 @@ export const session_dialogue_operations = {
       });
       return [session_navigation_listing.parse({ session_ref, name, activity: {
         latest_activity_ms: row.latest_activity_ms, running: row.running === 1, awaiting_confirmation,
+        ...(row.has_business_history !== 1 && { dialogue_only: true }),
       } })];
     }) };
   }),

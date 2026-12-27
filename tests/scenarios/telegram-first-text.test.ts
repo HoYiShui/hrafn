@@ -184,10 +184,11 @@ test("personal Telegram pages only the bound sender's Topic with Desktop HTTP an
   await unbound.finished;
   const bound = await app.start({ ...env, HRAFN_PERSONAL_TELEGRAM: `781:${chat_id}:${user_id}` });
   const list = z.object({ sessions: z.array(z.object({ session_ref: z.uuid(),
-    activity: z.object({ latest_activity_ms: z.int() }).optional() })) });
+    activity: z.object({ latest_activity_ms: z.int(), dialogue_only: z.literal(true).optional() }).optional() })) });
   assert.deepEqual(list.parse(await (await app.api(root)).json()).sessions, [{ session_ref: first.session_ref }]);
   assert.deepEqual(list.parse(await (await app.api(`${root}?navigation=1`)).json()).sessions,
-    [{ session_ref: first.session_ref, activity: { latest_activity_ms: first.received_at } }]);
+    [{ session_ref: first.session_ref, activity: { latest_activity_ms: first.received_at, dialogue_only: true } }]);
+  assert.equal((await app.api(`${root}/${first.session_ref}?limit=100&desktop=1`)).status, 404);
   const send = await app.api(`/v1/messages?scope=session:${first.session_ref}`, {
     method: "POST", id: "desktop-next", body: { text: "继续看 BTC" },
   });

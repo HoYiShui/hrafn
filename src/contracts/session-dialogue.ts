@@ -93,7 +93,8 @@ export const session_navigation_request = z.strictObject({
   simulate: z.boolean().optional(), testnet: testnet_grants.optional(),
 });
 export const session_navigation_listing = session_listing.extend({
-  activity: z.object({ latest_activity_ms: z.int(), running: z.boolean(), awaiting_confirmation: z.boolean() }),
+  activity: z.object({ latest_activity_ms: z.int(), running: z.boolean(), awaiting_confirmation: z.boolean(),
+    dialogue_only: z.literal(true).optional() }),
 });
 export type DialogueSource = { event_ref: string; seq: number };
 export type DialogueMemory = {
