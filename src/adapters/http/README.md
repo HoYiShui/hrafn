@@ -45,7 +45,11 @@
 
 `account_risk: []` 表示没有符合条件的来源。只有 `current` 且 `positions.kind` 为 `known` 时，空的 `value` 才表示观察到空仓。`partial` 仅列出可解析的行。沿用账户事实的 30 秒来源时效，`stale` 只保留会话、交易所、网络和时间。未观察、时间异常或数据冲突时仅返回 `session_ref` 和 `status: "unknown"`。可凭 `session_ref` 回到 `GET /v1/sessions/<session_ref>/facts`，概况本身不会请求刷新。
 
-`GET /v1/sessions?navigation=1` 的可选 `personal` 字段使用已有 General 的 scope UUID、显示名和活动状态。它独立于 `sessions`。桌面只用这个 UUID 关联本地状态，不能拿它请求交易 Session。旧版 Core 没有该字段时隐藏入口。
+`GET /v1/sessions?navigation=1` 的可选 `personal` 字段使用已有 General 的 scope UUID、显示名和活动状态。它独立于 `sessions`。桌面用这个 UUID 关联本地状态。Core 若公布 `personal_archives`，该数组列出可以重新打开的归档 Personal 对话。旧版 Core 没有 `personal` 时隐藏入口。
+
+在桌面个人助手会话点击「归档并新建主会话」，或在已归档列表打开旧会话后点击「恢复为主会话」。配对的 Telegram General 用户可发送 `/new` 或 `/switch <UUID>`，切换回执包含原主会话的 UUID。明确回复旧 Telegram 消息时，回复仍归入原对话。桌面草稿和已读位置按对话保存在本机。
+
+支持归档的桌面使用 `POST /v1/personal/main`，提交 `{"archive":"<当前 UUID>"}`，恢复时另传 `"restore":"<归档 UUID>"`。若当前主会话已变化，返回 `409`。读取确定的对话时给消息页追加 `conversation=<UUID>`，提交和查询回执或结果时用 `scope=personal:<UUID>`。旧回执可用原 `scope=general` 请求键查询。对归档对话的新发送返回 `409`，先前已接收的同请求键仍按原会话复查。
 
 `GET /v1/personal/messages?limit=50` 使用相同的 `before`、`next_before` 和 `binding_epoch` 分页规则。未绑定时只返回本地 General 文字。绑定后可返回该用户在指定论坛 General 的输入和匹配投递回执的回复。普通 Topic 留在对应交易会话。提交使用 `POST /v1/messages?scope=general` 和纯文字字段 `text`。收据、结果查询沿用 `scope=general`。丢失发送回包时，先按原请求键读取收据。
 

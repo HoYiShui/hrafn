@@ -66,7 +66,7 @@ function build_preference_preview(db: DatabaseSync, scope: PreferenceScope, edit
   const updated = { ...explicit, version: explicit.version + 1, [edit.key]: edit.action === "set" ? edit.value : null };
   const current = build_preferences(scope, explicit, global);
   const proposed = build_preferences(scope, updated, scope.kind === "global" ? updated : global);
-  const instance = db.prepare("SELECT id FROM conversation_scopes WHERE kind='general'").get()?.id;
+  const instance = db.prepare("SELECT id FROM conversation_scopes WHERE kind='general' ORDER BY rowid LIMIT 1").get()?.id;
   const preview_id = createHash("sha256").update(JSON.stringify([db.location(), instance, current, edit])).digest("hex");
   return { kind: "preference_preview", scope, expected_version: explicit.version, preview_id, current, proposed, edit,
     impact: edit.key === "default_connection" ? "CONNECTION_PRESELECTION_ONLY" : scope.kind === "global" ? "GLOBAL_DEFAULT" : "SESSION_OVERRIDE" };
@@ -76,7 +76,8 @@ type ConfigStatus = z.infer<typeof config_status>;
 
 function get_active_run_preference_adoption(db: DatabaseSync, scope: PreferenceScope): ConfigStatus["active_run"] {
   const run = db.prepare(`SELECT id AS run_ref, status AS run_status FROM agent_runs
-    WHERE scope_id=(SELECT id FROM conversation_scopes WHERE kind=? AND session_id IS ?)
+    WHERE scope_id=(SELECT id FROM conversation_scopes WHERE kind=? AND session_id IS ?
+      ORDER BY id=(SELECT scope_id FROM personal_main_conversation WHERE singleton=1) DESC, rowid LIMIT 1)
       AND status IN ('queued','running')`)
     .get(scope.kind === "global" ? "general" : "session", scope.kind === "global" ? null : scope.session_ref) as
     { run_ref: string; run_status: "queued" | "running" } | undefined;

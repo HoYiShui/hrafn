@@ -62,16 +62,21 @@ export function read_schema_sql(): string {
   return readFileSync(new URL("./schema.sql", import.meta.url), "utf8");
 }
 
-export function identify_schema(db: DatabaseSync, schema_sql = read_schema_sql()) {
+export function identify_schema(db: DatabaseSync, schema_sql = read_schema_sql()): ReturnType<typeof identify_catalog> {
+  const personal = schema_sql.match(/-- Personal conversation migration[\s\S]+?(?=PRAGMA user_version = 1;)/)?.[0];
+  if (personal && !db.prepare("SELECT 1 FROM sqlite_schema WHERE name='personal_main_conversation'").get()) {
+    const previous = identify_schema(db, schema_sql.replace(personal, ""));
+    if (previous.kind !== "current" && previous.kind !== "upgradeable") return previous;
+    return { kind: "upgradeable", sql: (previous.kind === "current" ? "" : previous.sql + ";\n") + personal } as const;
+  }
   // Older fingerprint-based upgrades must also install the new Run and driver indexes.
-  // Select the reference first, then require an exact catalog match as before.
-  const migration = schema_sql.match(/-- Research runtime migration[\s\S]+?(?=PRAGMA user_version = 1;)/)?.[0];
-  if (!migration || db.prepare("SELECT 1 FROM pragma_table_info('agent_runs') WHERE name='research'").get()) {
+  const research = schema_sql.match(/-- Research runtime migration[\s\S]+?(?=-- Personal conversation migration|PRAGMA user_version = 1;)/)?.[0];
+  if (!research || db.prepare("SELECT 1 FROM pragma_table_info('agent_runs') WHERE name='research'").get()) {
     return identify_catalog(db, schema_sql);
   }
-  const previous = identify_catalog(db, schema_sql.replace(migration, ""));
+  const previous = identify_catalog(db, schema_sql.replace(research, ""));
   if (previous.kind !== "current" && previous.kind !== "upgradeable") return previous;
-  return { kind: "upgradeable", sql: (previous.kind === "current" ? "" : previous.sql + ";\n") + migration } as const;
+  return { kind: "upgradeable", sql: (previous.kind === "current" ? "" : previous.sql + ";\n") + research } as const;
 }
 
 function identify_catalog(db: DatabaseSync, schema_sql: string) {

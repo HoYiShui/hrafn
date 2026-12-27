@@ -24,7 +24,7 @@ export const health_pin_status = z.object({ enabled: z.boolean(), revision: z.in
 });
 
 function get_general_scope_id(db: DatabaseSync): string {
-  return general_row.parse(db.prepare("SELECT id FROM conversation_scopes WHERE kind='general'").get()).id;
+  return general_row.parse(db.prepare("SELECT id FROM conversation_scopes WHERE kind='general' ORDER BY rowid LIMIT 1").get()).id;
 }
 
 function record_deterministic_input(db: DatabaseSync, event_ref: string, now: number, processing: object): void {

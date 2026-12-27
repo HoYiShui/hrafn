@@ -5,6 +5,7 @@ import { testnet_grants } from "../contracts/hl-testnet.js";
 import { telegram_chat_id, telegram_message_id, telegram_target, telegram_text, telegram_user_id, topic_reply } from "../adapters/telegram/protocol.js";
 import { create_session } from "../contracts/session.js";
 import { can_accept_telegram } from "../store/telegram-config.js";
+import { get_general_root, get_personal_main } from "../store/personal-conversations.js";
 import { start_session } from "./start-session.js";
 import { enqueue_message, has_sent_topic_reminder, outbox_status } from "../delivery/outbox-store.js";
 import { get_recap_command_receipt, recap_receipt_unavailable } from "../context/active-recap.js";
@@ -114,35 +115,56 @@ function list_topic_routes(db: DatabaseSync, target: z.infer<typeof telegram_tar
     AND s.route_json->>'$.topic.topic_id'=? LIMIT 2`).all(target.chat_id, target.topic.topic_id);
 }
 
-function get_dialogue_parent(db: DatabaseSync, { authorization, target, reply, message_id }: z.infer<typeof topic_text>) {
+function get_dialogue_parent(db: DatabaseSync, { authorization, target, reply, message_id }: z.infer<typeof topic_text>,
+  paired_general = false) {
   if (!reply) return;
   const { scope_ref, source, principal } = authorization;
   const answer = reply.kind === "bot_message";
   if (answer ? reply.bot_source !== source : !message_id || message_id === reply.message_id) return;
-  const rows = db.prepare(`SELECT e.id FROM inbox_events e ${answer ? `JOIN outbox_messages m ON m.scope_id=e.scope_id
+  const rows = db.prepare(`SELECT e.id,e.scope_id FROM inbox_events e ${answer ? `JOIN outbox_messages m ON m.scope_id=e.scope_id
       AND m.dedupe_key='telegram:reply:'||e.id AND e.processing_json->>'message_ref'=m.id
       AND m.target_snapshot_json=e.payload_json->'target' AND m.operation='send' AND m.status='sent'
       AND m.delivery_result_json->>'kind'='sent' AND m.view_id IS NULL AND m.health_revision IS NULL
       AND e.processing_json->>'kind' IN ('session','general')` : ""}
-    WHERE e.scope_id=? AND e.source=? AND e.principal_json=? AND e.kind='user_message'
+    WHERE ${paired_general ? "e.scope_id IN (SELECT id FROM conversation_scopes WHERE kind='general')" : "e.scope_id=?"}
+      AND e.source=? AND e.principal_json=? AND e.kind='user_message'
       AND e.payload_json->'target'=? AND ${answer ? "m.result_remote_message_id" : "e.payload_json->>'message_id'"}=? LIMIT 2`)
-    .all(scope_ref, source, JSON.stringify(principal), JSON.stringify(target), reply.message_id);
+    .all(...(paired_general ? [] : [scope_ref]), source, JSON.stringify(principal), JSON.stringify(target), reply.message_id);
   if (rows.length !== 1) return;
-  return { event_ref: z.uuid().parse(rows[0]!.id), part: answer ? "reply" as const : "question" as const };
+  const row = rows[0]!;
+  return { scope_ref: z.string().parse(row.scope_id),
+    reference: { event_ref: z.uuid().parse(row.id), part: answer ? "reply" as const : "question" as const } };
 }
 
 export const client_scope_operations = {
-  record_general_text: define_operation("write", topic_text, (db, args) => {
-    const { authorization, received_at, source_event_id, text, target, message_id } = args;
+  record_general_text: define_operation("write", topic_text.omit({ authorization: true }).extend({
+    source: z.string(), user_id: telegram_user_id, paired: z.boolean(),
+  }), (db, args) => {
+    const { source, user_id, paired, received_at, source_event_id, text, target, message_id } = args;
     if (target.topic.kind !== "general") return null;
-    const dialogue_parent = get_dialogue_parent(db, args);
-    return ingress_operations.record_inbound_event.run(db, { authorization, received_at, event: {
-      source_event_id, kind: "user_message", payload_json: JSON.stringify({ text, target, message_id, dialogue_parent }),
+    const scope_ref = paired ? get_personal_main(db) : get_general_root(db);
+    if (!scope_ref) return null;
+    const principal = { kind: "user" as const, id: user_id };
+    const prior = db.prepare("SELECT 1 FROM inbox_events WHERE source=? AND source_event_id=?").get(source, source_event_id);
+    if (prior) return null;
+    const parent = get_dialogue_parent(db, { ...args, authorization: { scope_ref, source, principal } }, paired);
+    return ingress_operations.record_inbound_event.run(db, { authorization: {
+      scope_ref: parent?.scope_ref ?? scope_ref, source, principal,
+    }, received_at, event: { source_event_id, kind: "user_message",
+      payload_json: JSON.stringify({ text, target, message_id, dialogue_parent: parent?.reference }),
     } });
   }),
+  record_personal_http_text: define_operation("write", inbound_record_request, (db, args) => {
+    const { authorization, event } = args;
+    if (!db.prepare("SELECT 1 FROM inbox_events WHERE source=? AND source_event_id=?")
+      .get(authorization.source, event.source_event_id) && get_personal_main(db) !== authorization.scope_ref) {
+      return { kind: "archived" } as const;
+    }
+    return ingress_operations.record_inbound_event.run(db, args);
+  }),
   ensure_general_scope: define_operation("write", z.int().nonnegative(), (db, now) => {
-    db.prepare(`INSERT INTO conversation_scopes (id, kind, created_at) VALUES (?, 'general', ?)
-      ON CONFLICT(kind) WHERE kind='general' DO NOTHING`).run(randomUUID(), now);
+    if (!get_general_root(db)) db.prepare("INSERT INTO conversation_scopes (id,kind,created_at) VALUES (?,'general',?)")
+      .run(randomUUID(), now);
     return null;
   }),
   // Resolve the route and enqueue seq=1 in one transaction. A replay can arrive after unroute or reassignment.
@@ -189,7 +211,7 @@ export const client_scope_operations = {
       }
     }
     if (reply && !reply_to) {
-      dialogue_parent = get_dialogue_parent(db, args);
+      dialogue_parent = get_dialogue_parent(db, args)?.reference;
       if (!dialogue_parent) return null;
     }
     const redelivered_without_native_id = message_id && db.prepare(`SELECT 1 FROM inbox_events WHERE source=? AND source_event_id=?
@@ -227,9 +249,18 @@ export const client_scope_operations = {
     const rows = list_topic_routes(db, target);
     return rows.length === 1 && rows[0]?.id !== null ? scope_row.extend({ session_ref: z.string() }).parse(rows[0]) : null;
   }),
+  get_general_request_scope: define_operation("read", z.object({ source: z.string(), source_event_id: z.string(),
+    principal: inbound_record_request.shape.authorization.shape.principal }), (db, args) => {
+    const saved = db.prepare(`SELECT c.id FROM inbox_events e JOIN conversation_scopes c ON c.id=e.scope_id
+      WHERE c.kind='general' AND e.source=? AND e.source_event_id=? AND e.principal_json=?`)
+      .get(args.source, args.source_event_id, JSON.stringify(args.principal))?.id;
+    const id = typeof saved === "string" ? saved : get_personal_main(db);
+    return id ? { id, kind: "general" as const } : null;
+  }),
   get_client_scope: define_operation("read", scope_selector, (db, selector) => {
-    const row = selector === "general"
-      ? db.prepare("SELECT id, kind FROM conversation_scopes WHERE kind='general'").get()
+    const row = selector === "general" || selector.startsWith("personal:")
+      ? db.prepare("SELECT id,kind FROM conversation_scopes WHERE kind='general' AND id=?")
+        .get((selector === "general" ? get_general_root(db) : selector.slice("personal:".length)) ?? null)
       : db.prepare("SELECT id, kind FROM conversation_scopes WHERE kind='session' AND session_id=?")
         .get(selector.slice("session:".length));
     return row ? scope_row.parse(row) : null;

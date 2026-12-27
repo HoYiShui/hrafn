@@ -19,7 +19,7 @@
 
 ### 1.2 表数是软目标，关系不能假装成正文
 
-持久化目录包含 48 张表。Core 在数据库旁的 `.briefings.json` 文件中另存本人简报的时段、游标及去重摘要，恢复时同时保留该文件。简报正文由当前授权范围内的事实重新生成。`market_watch_state` 保存行情 Watch 的内部采样状态。配置管理使用 `preferences` 保存作用域显式值及版本，`preference_requests` 保存写入去重回执，`preference_changes` 保存实际提交的偏好变更。`model_config_changes` 保留历史记录，Core 同步提交 `model_config_updates` 中的全局选择和 `session_model_config_changes` 中的 Session 覆盖或清除，`run_model_bindings` 保存 Run 的固定配置及调用参数。已登记引用和非敏感连接元数据进入 SQLite，密钥留在 Core 私有 JSON 文件。新增 conversation_scopes 与专用 health_settings，分别承载 General 运行归属和持久健康选择。没有为达到 24 张而合并 `proposal_view_items`、`proposal_decisions`、`proposal_decision_items` 和 `context_links`。它们分别保护展示成员、独立确认事实、具体选择范围与可查询来源依赖。JSON 触发器也可校验选择集合，但要同时证明类型、成员、重复、修改与删除的行为；保留关系表及复合外键更直接。
+持久化目录包含 49 张表。Core 在数据库旁的 `.briefings.json` 文件中另存本人简报的时段、游标及去重摘要，恢复时同时保留该文件。简报正文由当前授权范围内的事实重新生成。`market_watch_state` 保存行情 Watch 的内部采样状态。配置管理使用 `preferences` 保存作用域显式值及版本，`preference_requests` 保存写入去重回执，`preference_changes` 保存实际提交的偏好变更。`model_config_changes` 保留历史记录，Core 同步提交 `model_config_updates` 中的全局选择和 `session_model_config_changes` 中的 Session 覆盖或清除，`run_model_bindings` 保存 Run 的固定配置及调用参数。已登记引用和非敏感连接元数据进入 SQLite，密钥留在 Core 私有 JSON 文件。新增 conversation_scopes 与专用 health_settings，分别承载 General 运行归属和持久健康选择。没有为达到 24 张而合并 `proposal_view_items`、`proposal_decisions`、`proposal_decision_items` 和 `context_links`。它们分别保护展示成员、独立确认事实、具体选择范围与可查询来源依赖。JSON 触发器也可校验选择集合，但要同时证明类型、成员、重复、修改与删除的行为；保留关系表及复合外键更直接。
 
 比较过两种完整候选：紧凑候选合并步骤、checkpoint、模型调用，并合并提案与展示；关系优先候选另拆授权、版本适用、归属、投递尝试和工具效果。前者丢掉本轮明确希望保留的运行边界，后者超过首版必要规模。本稿保留运行骨架，采用紧凑候选的低频内容合并和工具结果自引用，保留关系候选的展示成员及确认事实。独立复核推荐增加确认选择关系表，已采纳；还据此补明稳定提交子步骤键、禁止工具结果别名链，以及成交可以独立于原订单归入后续轮次。
 
@@ -65,7 +65,7 @@ W06-b 的 record_fact_attribution 通过 core 写入：宿主提供当前真实 
 
 ### 1.6 General 归属取舍与本轮边界
 
-选择独立 `conversation_scopes` 身份：一个 General scope，真实 Session 各有至多一个 scope。Inbox、Run、Job、Outbox 统一引用 scope_id；Step/checkpoint 通过 Run 继承，不复制 scope 字段。备选是在每张运行表重复 general/session 判别及可空 Session FK，但这要求每条链维护相同分支、NULL 配对与额外触发器。独立身份多一张轻表，却使运行链同 scope 直接由非空外键及复合外键约束。交易确认仍引用真实 Session，通过 Inbox→scope→Session 核验用户依据；General 不能冒充交易输入。
+`conversation_scopes` 为每个 General 对话和每个真实 Session 分配独立身份。`personal_main_conversation` 指向当前 Personal 主会话。归档或恢复只变更指针，旧数据库原有的 General 身份继续有效。Inbox、Run、Job、Outbox 统一引用 scope_id；Step/checkpoint 通过 Run 继承，不复制 scope 字段。备选是在每张运行表重复 general/session 判别及可空 Session FK，但这要求每条链维护相同分支、NULL 配对与额外触发器。独立身份多一张轻表，却使运行链同 scope 直接由非空外键及复合外键约束。交易确认仍引用真实 Session，通过 Inbox→scope→Session 核验用户依据；General 不能冒充交易输入。
 
 General 承接全局系统讨论、账户查询和健康查询。需要模型时同样持久化 Inbox、Run、step、checkpoint 和回复，不创建 TradingSystem/TradingSession。普通查询不创建交易 Session。具体系统讨论由 core 明确路由到已有真实 Session，保留原来源并在该 Session 产生独立可追溯输入；General 输入不能直接作为确认/绑定/归属依据。Session 内原 seq 屏障不变，General 自有 seq。
 
@@ -119,7 +119,8 @@ Outbox 的 response_lost 表示未知送达，清除领取但不当作完成，�
 
 | 表 | 职责与核心唯一性 | core | agent | reconciler |
 | --- | --- | --- | --- | --- |
-| conversation_scopes | 唯一 General 或唯一关联真实 Session；运行归属不可变 | RW | R | R |
+| conversation_scopes | General 对话各有独立身份，真实 Session 至多有一个 scope，运行归属不可变 | RW | R | R |
+| personal_main_conversation | 当前 Personal 主会话的 General scope 指针 | RW | R | · |
 | health_settings | 单例健康期望选择、revision、用户依据与受管 send 引用；实际投递在 Outbox | RW | R | — |
 | preferences | 全局或 Session 的显式偏好及写入版本；NULL 表示继承 | RW | R（首个模型请求） | — |
 | preference_requests | 全库唯一请求 ID、操作摘要与原回执版本 | RW | — | — |

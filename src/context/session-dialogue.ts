@@ -2,7 +2,7 @@ import { get_dialogue_metadata, get_forum_audience } from "./paired-dialogue.js"
 import { personal_binding } from "../contracts/personal.js";
 import { build_personal_overview } from "./personal-overview.js";
 import { get_stored_exchange_account_facts } from "./facts.js";
-import { binding_epoch, get_personal_messages, personal_navigation } from "./personal.js";
+import { binding_epoch, get_personal_messages, list_archived_personal_conversations, personal_navigation } from "./personal.js";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { restore_user_message } from "../adapters/http/protocol.js";
@@ -54,7 +54,9 @@ export function list_session_navigation(db: DatabaseSync, order_mode: z.infer<ty
       SELECT 1 FROM proposal_views newer WHERE newer.proposal_id=p.id AND newer.revision>v.revision AND newer.sealed_at IS NOT NULL)
     AND json_extract(v.display_json,'$.approve.args.view_ref')=v.id`);
   const home = personal_navigation(db, order_mode.personal);
-  return { ...(home && { personal: home }), sessions: sessions.flatMap(row => {
+  return { ...(home && { personal: home,
+    personal_archives: list_archived_personal_conversations(db, home.session_ref, order_mode.personal),
+  }), sessions: sessions.flatMap(row => {
     const identity = session_listing.safeParse(row);
     if (!identity.success) return [];
     const { session_ref, name } = identity.data;

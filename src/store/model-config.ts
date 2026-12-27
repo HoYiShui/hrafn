@@ -43,7 +43,7 @@ function get_global_model_parameters(db: DatabaseSync, selection: ModelSelection
 }
 
 export function get_model_preview_id(db: DatabaseSync, payload: unknown): string {
-  const instance = db.prepare("SELECT id FROM conversation_scopes WHERE kind='general'").get()?.id;
+  const instance = db.prepare("SELECT id FROM conversation_scopes WHERE kind='general' ORDER BY rowid LIMIT 1").get()?.id;
   return createHash("sha256").update(JSON.stringify([db.location(), instance, payload])).digest("hex");
 }
 

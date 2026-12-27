@@ -18,6 +18,8 @@ import { client_result_columns, client_result_joins, project_client_result } fro
 import { define_operation } from "../store/db-operation.js";
 import { can_accept_telegram } from "../store/telegram-config.js";
 
+import { get_personal_main } from "../store/personal-conversations.js";
+
 export const binding_epoch = randomUUID();
 const name = "个人助手";
 const principal = JSON.stringify(api_principal);
@@ -51,28 +53,40 @@ export function get_personal_access(db: DatabaseSync, binding?: PersonalBinding)
     grant };
 }
 
-export function personal_navigation(db: DatabaseSync, binding?: PersonalBinding) {
-  const scope = db.prepare("SELECT id, created_at FROM conversation_scopes WHERE kind='general'").get();
+export function personal_navigation(db: DatabaseSync, binding?: PersonalBinding, ref = get_personal_main(db)) {
+  if (!ref) return;
+  const scope = db.prepare("SELECT id, created_at FROM conversation_scopes WHERE kind='general' AND id=?").get(ref);
   if (!scope) return;
   const { filter, params } = get_personal_access(db, binding);
-  const row = db.prepare(`SELECT max(e.received_at) latest, max(e.semantic_status='pending' AND r.status='running' AND r.lease_expires_at>:now) busy
-    ${from_general} LEFT JOIN agent_runs r ON r.id=e.run_id WHERE ${filter}`).get({ ...params, now: Date.now() });
+  const row = db.prepare(`SELECT max(e.received_at) latest, max(e.seq) latest_message_seq, max(e.semantic_status='pending' AND r.status='running' AND r.lease_expires_at>:now) busy
+    ${from_general} LEFT JOIN agent_runs r ON r.id=e.run_id WHERE ${filter} AND c.id=:ref`).get({ ...params, ref, now: Date.now() });
   return { session_ref: z.uuid().parse(scope.id), name, activity: { latest_activity_ms: Number(row?.latest ?? scope.created_at),
-    running: row?.busy === 1, awaiting_confirmation: false } };
+    running: row?.busy === 1, awaiting_confirmation: false,
+    ...(typeof row?.latest_message_seq === "number" && { latest_message_seq: row.latest_message_seq }) } };
 }
 
-const page_request = session_messages_request.pick({ before: true, limit: true }).extend({ personal: personal_binding.optional() });
+export function list_archived_personal_conversations(db: DatabaseSync, active: string, binding?: PersonalBinding) {
+  return db.prepare("SELECT id FROM conversation_scopes WHERE kind='general' AND id<>? ORDER BY rowid DESC").all(active)
+    .flatMap(({ id }) => {
+      const item = personal_navigation(db, binding, z.string().parse(id));
+      return item ? [{ ...item, name: `${name} · ${item.session_ref.slice(0, 8)}` }] : [];
+    });
+}
+
+const page_request = session_messages_request.pick({ before: true, limit: true })
+  .extend({ personal: personal_binding.optional(), session_ref: z.uuid().optional() });
 const message_row = z.object({ event_ref: z.uuid(), seq: z.int().positive(), request_id: z.string(), received_at_ms: z.int(), text: z.string() });
 export const get_personal_messages = define_operation("read", page_request, (db, args): SessionMessagesPage | "item_too_large" | null => {
-  const scope = db.prepare("SELECT id FROM conversation_scopes WHERE kind='general'").get();
+  const scope = db.prepare("SELECT id FROM conversation_scopes WHERE kind='general' AND id=?")
+    .get(args.session_ref ?? get_personal_main(db) ?? null);
   if (!scope) return null;
   const session_ref = z.uuid().parse(scope.id);
   const { filter, params, grant } = get_personal_access(db, args.personal);
   const rows = db.prepare(`SELECT e.id event_ref,e.seq,e.source_event_id request_id,e.received_at received_at_ms,
     e.payload_json->'dialogue_parent' parent,e.payload_json->'forum_audience' IS NOT NULL shared,
     e.payload_json->>'text' question,e.source,(${forum_reply}) delivered,e.run_id,${client_result_columns}
-    ${from_general} ${client_result_joins} WHERE ${filter} AND e.seq<:before ORDER BY e.seq DESC LIMIT :count`)
-    .all({ ...params, before: args.before ?? Number.MAX_SAFE_INTEGER, count: args.limit + 1 });
+    ${from_general} ${client_result_joins} WHERE ${filter} AND c.id=:session_ref AND e.seq<:before ORDER BY e.seq DESC LIMIT :count`)
+    .all({ ...params, session_ref, before: args.before ?? Number.MAX_SAFE_INTEGER, count: args.limit + 1 });
   const page: SessionMessagesPage = { session_ref, name, ...(grant && { binding_epoch }), messages: [], next_before: null };
   let bytes = 512;
   for (const row of rows) {

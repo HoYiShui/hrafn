@@ -1620,5 +1620,20 @@ CREATE UNIQUE INDEX one_live_scope_driver ON jobs(scope_id,research)
   WHERE kind='session_driver' AND status IN ('queued','running');
 ALTER TABLE market_studies ADD COLUMN pages_json TEXT CHECK (pages_json IS NULL OR json_type(pages_json)='object');
 
+-- Personal conversation migration
+DROP INDEX one_general_scope;
+CREATE TABLE personal_main_conversation (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+    scope_id TEXT NOT NULL REFERENCES conversation_scopes(id)
+) STRICT;
+CREATE TRIGGER personal_main_conversation_insert BEFORE INSERT ON personal_main_conversation
+WHEN NOT EXISTS (SELECT 1 FROM conversation_scopes WHERE id=NEW.scope_id AND kind='general')
+BEGIN SELECT RAISE(ABORT,'Personal main conversation must be General'); END;
+CREATE TRIGGER personal_main_conversation_update BEFORE UPDATE OF scope_id ON personal_main_conversation
+WHEN NOT EXISTS (SELECT 1 FROM conversation_scopes WHERE id=NEW.scope_id AND kind='general')
+BEGIN SELECT RAISE(ABORT,'Personal main conversation must be General'); END;
+CREATE TRIGGER personal_main_conversation_no_delete BEFORE DELETE ON personal_main_conversation
+BEGIN SELECT RAISE(ABORT,'preserve Personal main conversation'); END;
+
 PRAGMA user_version = 1;
 COMMIT;

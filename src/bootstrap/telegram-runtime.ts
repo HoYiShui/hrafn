@@ -52,7 +52,9 @@ export function create_telegram_runtime(db: Database, config: Extract<RoleConfig
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, shutdown]);
     const access = build_telegram_access(settings);
-    const tasks = [poll_telegram(db, client, access, poll_status, sessions, signal, proposal_sends, { cursor, connection_signal: shutdown }),
+    const tasks = [poll_telegram(db, client, access, poll_status, sessions, signal, proposal_sends, {
+      cursor, connection_signal: shutdown, personal: resolve_personal_binding(config.HRAFN_PERSONAL_TELEGRAM, access),
+    }),
       run_outbox(db, client, access, signal, { proposal_sends, ...sessions.order_mode, settle_signal: shutdown,
         personal: resolve_personal_binding(config.HRAFN_PERSONAL_TELEGRAM, access) })];
     for (const testnet_access of testnet_accesses) {

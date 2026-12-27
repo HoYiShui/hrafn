@@ -1,4 +1,6 @@
+import { z } from "zod";
 import type { SessionRuntime } from "../../bootstrap/session-runtime.js";
+import type { PersonalBinding } from "../../contracts/personal.js";
 import { parse_topic_command } from "./session.js";
 import { answer_telegram_callback } from "./proposal-callback.js";
 import { setTimeout } from "node:timers/promises";
@@ -13,7 +15,7 @@ export type TelegramPollCursor = { offset?: number; updated_at: number };
 
 export async function poll_telegram(
   db: Database, client: TelegramClient, access: TelegramAccess, status: TelegramPollStatus, sessions: SessionRuntime, signal: AbortSignal,
-  proposal_sends?: TelegramProposalSends, handoff?: { cursor: TelegramPollCursor; connection_signal: AbortSignal },
+  proposal_sends?: TelegramProposalSends, handoff?: { cursor: TelegramPollCursor; connection_signal: AbortSignal; personal?: PersonalBinding | undefined },
 ): Promise<void> {
   const cursor: TelegramPollCursor = handoff?.cursor ?? { updated_at: 0 };
   try {
@@ -47,6 +49,21 @@ export async function poll_telegram(
                 message_thread_id: Number(input.target.topic.topic_id), action: "typing" }, signal).catch(() => undefined);
               return;
             }
+            if (input.kind === "user_message") {
+              const personal = handoff?.personal;
+              const paired = personal?.chat_id === input.target.chat_id && personal.user_id === input.user_id;
+              const command = /^\/switch ([0-9a-f-]+)$/iu.exec(input.text);
+              const restore = z.uuid().safeParse(command?.[1]?.toLowerCase()).data;
+              if (paired && (input.text === "/new" || restore)) {
+                await db.execute("change_telegram_personal_main", { binding: personal, target: input.target,
+                  update_id: String(update.update_id), restore, now: Date.now() }, signal);
+              } else {
+                await db.execute("record_general_text", { source: access.source, user_id: input.user_id, paired,
+                  source_event_id: String(update.update_id), received_at: Date.now(), text: input.text, target: input.target,
+                  message_id: parse_telegram_message_id(update.message), reply: parse_general_reply(update.message) }, signal);
+              }
+              return;
+            }
             const scope = input.target.topic.kind === "general"
               ? await db.execute("get_client_scope", "general", signal)
               : await db.execute("get_telegram_topic_scope", input.target, signal);
@@ -59,18 +76,12 @@ export async function poll_telegram(
               }
               await sessions.record({ operation, now: Date.now(), request_id: String(update.update_id), origin: {
                 channel: "telegram", source: access.source, user_id: input.user_id, target: input.target,
-                raw: input.kind === "user_message" ? input.text : input.data,
+                raw: input.data,
               } }, signal);
               return;
             }
             if (!scope || (input.kind === "user_callback" && input.target.topic.kind === "topic")) return;
             const authorization = { scope_ref: scope.id, source: access.source, principal: { kind: "user", id: input.user_id } } as const;
-            if (input.kind === "user_message") {
-              await db.execute("record_general_text", { authorization, source_event_id: String(update.update_id),
-                received_at: Date.now(), text: input.text, target: input.target, message_id: parse_telegram_message_id(update.message),
-                reply: parse_general_reply(update.message) }, signal);
-              return;
-            }
             const event = { source_event_id: String(update.update_id), kind: input.kind, payload_json: JSON.stringify({ data: input.data, target: input.target }) };
             await record_inbound_event(db, authorization, event, { signal });
           }, signal);

@@ -9,6 +9,7 @@ export const request_id = z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/)
   .refine((id) => id !== "." && id !== "..");
 const session_prefix = "session:";
 export const scope_selector = z.string().refine((scope) => scope === "general"
+  || (scope.startsWith("personal:") && z.uuid().safeParse(scope.slice("personal:".length)).success)
   || (scope.startsWith(session_prefix) && scope.length > session_prefix.length && scope.isWellFormed() && !scope.includes("\0")));
 const message_text = z.string().min(1).max(4096)
   .refine(value => value.isWellFormed() && !value.includes("\0"));

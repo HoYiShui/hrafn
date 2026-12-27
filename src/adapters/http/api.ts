@@ -20,6 +20,7 @@ import type { SessionPreviews } from "../../runtime/session-preview.js";
 import type { SessionGenerations } from "../../runtime/session-stop.js";
 import { get_pending_text_notice } from "../../runtime/session-text.js";
 import { api_principal, is_discussion_input, post_user_message, request_id, scope_selector } from "./protocol.js";
+import { personal_main_change } from "../../store/personal-conversations.js";
 import { reject_http, type ApiRequest, type ApiResponse } from "./server.js";
 
 export function get_request_id(request: ApiRequest): string {
@@ -166,11 +167,22 @@ export async function route_api_request(
     if (has_query) reject_http(400, "INVALID_QUERY");
     return { status: 200, body: await db.execute("get_personal_overview", {}, signal) };
   }
+  if (pathname === "/v1/personal/main" && method === "POST" && !has_query) {
+    const input = personal_main_change.safeParse(await request.read_json());
+    if (!input.success) reject_http(400, "INVALID_PERSONAL_CONVERSATION");
+    const result = await db.execute("change_personal_main", { ...input.data, now: Date.now() }, signal);
+    if (result.kind === "changed") reject_http(409, "PERSONAL_MAIN_CHANGED");
+    if (result.kind === "not_found") reject_http(404, "NOT_FOUND");
+    return { status: 200, body: result };
+  }
   if (pathname === "/v1/personal/messages" && method === "GET") {
     const before = search_params.get("before") ?? undefined;
+    const ref = z.uuid().optional().safeParse(search_params.get("conversation") ?? undefined);
     const query = session_messages_query.safeParse({ limit: search_params.get("limit"), before });
-    if (!query.success || search_params.size !== 1 + Number(before !== undefined)) reject_http(400, "INVALID_QUERY");
-    const body = await db.execute("get_personal_messages", { ...query.data, personal }, signal);
+    if (!query.success || !ref.success || search_params.size !== 1 + Number(before !== undefined) + Number(ref.data !== undefined)) {
+      reject_http(400, "INVALID_QUERY");
+    }
+    const body = await db.execute("get_personal_messages", { ...query.data, session_ref: ref.data, personal }, signal);
     if (body === "item_too_large") reject_http(413, "SESSION_MESSAGE_TOO_LARGE");
     if (!body) reject_http(404, "NOT_FOUND");
     return { status: 200, body };
@@ -322,11 +334,14 @@ export async function route_api_request(
   const [, chat_id, update_id] = /^(-?[1-9][0-9]*):(0|[1-9][0-9]*)$/.exec(id) ?? [];
   if (telegram_user !== null && (!telegram || !chat_id || !telegram_user_id.safeParse(telegram_user).success
       || !can_access_telegram(telegram, chat_id, telegram_user))) reject_http(404, "NOT_FOUND");
-  const scope = await db.execute("get_client_scope", selector.data, signal);
+  const identity = telegram_user !== null && telegram
+    ? { source: telegram.source, principal: { kind: "user" as const, id: telegram_user } }
+    : { source: "http", principal: api_principal };
+  const scope = selector.data === "general"
+    ? await db.execute("get_general_request_scope", { ...identity, source_event_id: telegram_user === null ? id : update_id! }, signal)
+    : await db.execute("get_client_scope", selector.data, signal);
   if (!scope) reject_http(404, "NOT_FOUND");
-  const grant: IngressAuthorization = telegram_user !== null && telegram
-    ? { source: telegram.source, scope_ref: scope.id, principal: { kind: "user", id: telegram_user } }
-    : { source: "http", scope_ref: scope.id, principal: api_principal };
+  const grant: IngressAuthorization = { ...identity, scope_ref: scope.id };
   if (is_send) {
     const payload = post_user_message.safeParse(await request.read_json());
     if (!payload.success) reject_http(400, "INVALID_MESSAGE");
@@ -336,9 +351,11 @@ export async function route_api_request(
     const forum_audience = shared && personal && await db.execute("get_forum_audience", { scope_ref: scope.id, personal }, signal);
     if (shared && !forum_audience) reject_http(403, "FORUM_UNAVAILABLE");
     const message = forum_audience ? { text: payload.data.text, forum_audience } : payload.data;
-    const outcome = await record_inbound_event(db, grant, {
-      source_event_id: id, kind: "user_message", payload_json: JSON.stringify(message),
-    }, { signal });
+    const event = { source_event_id: id, kind: "user_message" as const, payload_json: JSON.stringify(message) };
+    const outcome = scope.kind === "general"
+      ? await db.execute("record_personal_http_text", { authorization: grant, event, received_at: Date.now() }, signal)
+      : await record_inbound_event(db, grant, event, { signal });
+    if (outcome.kind === "archived") reject_http(409, "PERSONAL_MAIN_CHANGED");
     if (outcome.kind === "conflict") reject_http(409, "IDEMPOTENCY_CONFLICT");
     if (outcome.kind !== "accepted") reject_http(400, "INVALID_MESSAGE");
     return { status: 201, body: { ...outcome, scope_ref: scope.id,
