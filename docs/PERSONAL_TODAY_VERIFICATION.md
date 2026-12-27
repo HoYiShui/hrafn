@@ -2,6 +2,29 @@
 
 目标是让用户打开「今日」就能核对晨报、晚报、周复盘和新增进展，知道哪些来源仍有权限、哪些数据不足，并能反馈、回查和管理提醒。
 
+## 跨周静默、多日积压和反馈调频
+
+基线 `ae3649c` 的 Core 在跨日休眠后只保留补报标记。当恢复时唯一来源已单独生成重要提醒，补报也被跳过。普通进展的「不相关」每次只设置 24 小时，重复提交同一反馈还会重置期限。
+
+| 路径 | 隔离 Core 的观测结果 |
+| --- | --- |
+| 跨周静默与晚到 | UTC 周日 23:00 至周一 00:31 静默。两条日线 Watch 在周一零点触发，ETH 首次行情读取缺失，Core 在原收盘时点重试后得到样本。静默期间通知为 0。撤回 ETH Watch 后重启，00:31 读到晨报、晚报、周复盘与一条普通进展，共 4 条。普通进展只引用 BTC。 |
+| 休眠与未读 | 在周一释放后停 Core，将时钟推进 8 天。静默内两次启动仍只有原来的 4 条记录，已读游标维持在 3。静默结束后新增一条合并补报，列出晨报 8 次、晚报 8 次、周复盘 1 次，另有一条独立的待确认重要变化。再次启动时通知及已读游标一致。 |
+| 撤权与重授权 | BTC Watch 撤回后重启，旧通知的来源索引及样本消失，旧反馈返回 409。账户读授权撤回后重启，来源数为 0。重新授权并重启后产生新通知，旧通知仍无来源索引，旧反馈仍为 409。 |
+| 三轮调频 | 固定同一 BTC 日线 Watch 和同一收盘值。首轮「不相关」降频 24 小时，同卡重试保留原期限。第二轮跨重启降频 48 小时，第三轮跨重启降频 7 天。在第 4、6、9 天采样时，累计普通进展仍为 3 条，第 10 天恢复。对仍可复核的原进展选择「有用」后，下一次收盘正常进入 Today。调频期间晨报仍显示 1 条观察，静默期间独立重要变化出现 1 次。Watch 意图和固定版本经逐项比对一致。 |
+
+补报累计的是固定时区偏移下经过的简报时点。内容使用恢复时仍可核对的来源，已被覆盖的采样或离线期间短暂出现的来源仍可能遗漏。旧状态中的待处理时点和数字格式的降频截止时间可继续读取。反馈作用域仍为首条来源的会话、类别和提醒主题。降频结束后七天内再收到「不相关」会升一级，最高七天。「有用」清除降频，重要变化始终按现有静默设置判断是否显示。
+
+跨周和调频场景调用生产 `start_core`，通过已鉴权的回环 HTTP、临时 SQLite 和同一路径的 `.briefings.json` 反复关闭及启动 Core。测试推进 Core 所在进程的 `Date`，工作线程和等待计时器使用自然时间，晚到重试实际等待约三秒。模拟的八天表示 Core 停止后推进时钟。另有独立 Core 子进程的 `SIGTERM` 和启动验证，使用自然时间，以回拨临时简报文件的游标构造离线间隔。行情为测试夹具，证据止于应用内 HTTP 可读和重启恢复。操作系统通知送达、物理休眠和真实跨周属于独立的验证路径。跨周场景中外部渠道 Outbox 记录和订单提交记录均为 0。
+
+使用 mise 的 Node `24.13.1` 和 pnpm `10.29.2`。12 项 Today 检查和 5 项关联回归串行通过，定向严格 TypeScript 检查通过。
+
+```sh
+NODE_NO_WARNINGS=1 mise exec -- node --import tsx --test --test-concurrency=1 --test-reporter=spec --test-name-pattern='Core Today|private briefing|matching authorized|frequency feedback|quiet hours|revoked deferred' tests/recovery/today.test.ts tests/scenarios/watch-market.test.ts
+NODE_NO_WARNINGS=1 mise exec -- node --import tsx --test --test-concurrency=1 --test-reporter=spec --test-name-pattern='retries a late 15m candle|HTTP chart retest with simulated market data|CAS appends corrections|timer needs its own|core isolates accounts' tests/scenarios/watch-market.test.ts tests/scenarios/watch.test.ts tests/contracts/facts-process.test.ts
+mise exec -- pnpm exec tsc --noEmit --pretty false --target ES2024 --lib ES2024 --module NodeNext --moduleResolution NodeNext --types node --strict --exactOptionalPropertyTypes --noUncheckedIndexedAccess src/adapters/http/today.ts tests/recovery/today.test.ts tests/scenarios/watch-market.test.ts
+```
+
 ## 持仓风险、研究待办与分级静默
 
 - `facts-process` 通过本地回放行情和独立 Core 子进程核对交易所来源时间、Core 观察时间、SOL 空头方向及 12.5% 强平距离。过期行保留时间，移除持仓和强平距离。撤回账户读授权后移除来源，读取 Today 未触发账户刷新。
@@ -38,9 +61,9 @@ HRAFN_REPLAY_TODAY=1 mise exec -- node scripts/replay-personal.mjs target/today-
 
 `tests/recovery/today.test.ts` 的运行时用例另测同一批中的不同会话、不同标的、静音、失效、执行和复议分级，以及仅剩次要来源时拒绝将反馈转给它。该组的执行回执是合成条目。已有子进程恢复测试手动回拨临时状态文件的游标，和上述启动心跳测试分开计证。
 
-### 规则与尚未覆盖的部分
+### 当时的规则与覆盖范围
 
-- 「不相关」对普通进展的首条来源生效。同会话同类进展 24 小时内不再单独提醒，仍可在当前来源和定时简报查看。Watch 另按触发类型和标的区分。有效原通知选「有用」提前恢复。重要变化及定时简报的反馈只作记录。调频只影响 Today，未修改 Watch、原会话发信或交易确认。
+- 该阶段的「不相关」对普通进展的首条来源生效。同会话同类进展 24 小时内不再单独提醒，仍可在当前来源和定时简报查看。Watch 另按触发类型和标的区分。有效原通知选「有用」提前恢复。重要变化及定时简报的反馈只作记录。调频只影响 Today，未修改 Watch、原会话发信或交易确认。
 - 合并摘要列出当前可核对的编号，现有快捷按钮仍指向一个来源，其他来源从编号对应的当前来源进入。内容更替、撤权或过期后重新匹配，无法复核的原文不保存。Today 仍是快照，检查之间消失的短暂触发、被后续采样覆盖的旧证据及超出页面上限的内容可能遗漏。补报不保证重建完整离线历史。
 - 执行读取沿用 Desktop 历史的账户和路由校验，只纳入近七天本地 HTTP 已可用的回执。本次没有构造订单或检验真实成交、保护单、交易所、Telegram、签名应用、系统通知或原生窗口点击。没有修改桌面代码，下文 Metal 记录来自先前验证。
 - 仅跑定向，合计 13 个测试通过，严格 TypeScript 检查覆盖改动的测试入口及依赖。未运行全仓 `pnpm check`。

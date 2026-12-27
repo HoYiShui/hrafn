@@ -52,6 +52,24 @@ test("private briefing keeps a bounded inbox with monotone IDs across multiple d
   assert.ok(state.latest > 64);
 });
 
+test("private briefing resumes a legacy quiet slot and feedback deadline", () => {
+  const watch = { kind: "watch", session_ref: "A", reminder_topic: "candle_close:BTC", title: "Close", detail: "Sample" };
+  const key = update(JSON.stringify([watch.session_ref, watch.kind, watch.reminder_topic]));
+  const release = sunday + (2 * 1440 + 420) * minute;
+  const initial = create_briefing_state();
+  const state = briefing_state.parse({ ...initial, settings: { ...initial.settings, enabled: true, morning: "06:58" },
+    checked_at_ms: sunday + 418 * minute, deferred: ["morning"], reduced: { [key]: release + 2 * minute } });
+  const view = { items: [watch], more: false };
+  record_briefing_check(state, release - minute, [], { items: [], more: false });
+  const restored = briefing_state.parse(JSON.parse(JSON.stringify(state)));
+  record_briefing_check(restored, release, [], { items: [], more: false });
+  assert.match(get_briefing_inbox(restored).notices[0]!.summary, /早间简报 3 次 · 晚间回顾 2 次 · 周复盘 1 次/);
+  record_briefing_check(restored, release + minute, [update("suppressed")], view);
+  assert.equal(restored.notices.length, 1);
+  record_briefing_check(restored, release + 2 * minute, [update("after deadline")], view);
+  assert.deepEqual(restored.notices.map(n => n.kind), ["catchup", "update"]);
+});
+
 test("only matching authorized evidence survives restart, expiry, replacement and revocation", () => {
   const state = create_briefing_state();
   state.settings.enabled = true;

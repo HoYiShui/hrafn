@@ -416,7 +416,7 @@ function get_accepted_drawings_for_tests(step: WatchModelStep, id: string) {
 test("Core Today invalidates account risk references on read revocation and regrant", { timeout: 20000 }, async t => {
   const account_ref = randomUUID();
   const fixture = await create_http_watch_fixture_for_tests(t, { account_ref });
-  const { f, post_for_tests, db } = fixture;
+  const { f, post_for_tests, db, restart_core_for_tests } = fixture;
   const { path } = await create_chart_watch_session_for_tests(fixture);
   const today = "/v1/personal/today";
   const settings = { enabled: true, updates: true, system: false, morning: "08:30", evening: "20:30",
@@ -432,13 +432,17 @@ test("Core Today invalidates account risk references on read revocation and regr
   await post_for_tests(access, { action: "revoke", expected_revision: 1, confirmed: true });
   for (const regrant of [false, true]) {
     if (regrant) await post_for_tests(access, { action: "grant", expected_revision: 2, confirmed: true });
+    await restart_core_for_tests(Date.now() + 1000);
     const response = await f.api(today);
     assert.equal(response.status, 200);
-    const data = z.object({ items: z.array(z.unknown()), notices: z.array(z.looseObject({ summary: z.string() })) }).parse(await response.json());
+    const data = z.object({ items: z.array(z.unknown()), notices: z.array(z.looseObject({ id: z.int(), summary: z.string() })) }).parse(await response.json());
     assert.equal(data.items.length, regrant ? 1 : 0);
-    assert.match(data.notices[0]!.summary, /无法复核/);
-    assert.equal(data.notices[0]!.source_index, undefined);
-    assert.equal((await f.api(today, { method: "POST", body: { action: "feedback", id: 1, feedback: "irrelevant" } })).status, 409);
+    const old = data.notices.find(n => n.id === 1)!;
+    assert.match(old.summary, /无法复核/);
+    assert.equal(old.source_index, undefined);
+    assert.equal(data.notices.length, regrant ? 2 : 1);
+    if (regrant) assert.partialDeepStrictEqual(data.notices[0], { id: 2, important: true, source_index: 0 });
+    assert.equal((await f.api(today, { method: "POST", body: { action: "feedback", id: old.id, feedback: "irrelevant" } })).status, 409);
   }
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
 });
@@ -521,6 +525,156 @@ test("Core Today groups actual Watch hits, keeps approvals separate and applies 
   assert.deepEqual(recovered.notices.map(n => n.kind), ["catchup", ...revoked.notices.map(n => n.kind)]);
   assert.deepEqual((await check()).notices, recovered.notices);
   assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+});
+
+test("Core Today restores a cross-week quiet backlog, drops a late revoked source and preserves unread", { timeout: 30000 }, async t => {
+  const close = Date.UTC(2026, 4, 4); // Monday UTC
+  const late_reads: number[] = [];
+  const fixture = await create_http_watch_fixture_for_tests(t, { close_at_ms: close, start_before_ms: 65 * 60000,
+    candles_at: ({ coin, interval, endTime }) => {
+      if (coin === "ETH" && late_reads.push(endTime + 1) === 1) return [];
+      return [{ s: coin, i: interval, t: endTime + 1 - day, T: endTime, o: "100", h: "102", l: "99", c: "101", v: "1" }];
+    } });
+  const { db, f, create_for_tests, post_for_tests, restart_core_for_tests } = fixture;
+  const { path, register_watch_for_tests } = await create_chart_watch_session_for_tests(fixture);
+  const btc = await register_watch_for_tests("Keep this source", { kind: "candle_close", instrument: "BTC", interval: "1d" });
+  const eth = await register_watch_for_tests("Withdraw this source", { kind: "candle_close", instrument: "ETH", interval: "1d" });
+  const today = "/v1/personal/today";
+  const shape = z.object({ through: z.int(), checked_at_ms: z.int(), items: z.array(z.looseObject({ watch_ref: z.uuid().optional() })),
+    notices: z.array(z.object({ id: z.int(), kind: z.string(), summary: z.string(), important: z.boolean().optional(),
+      source_indices: z.array(z.int()).optional() })) });
+  const get = async () => {
+    const res = await f.api(today);
+    assert.equal(res.status, 200);
+    return shape.parse(await res.json());
+  };
+  const settings = { enabled: true, updates: true, system: false, morning: "00:10", evening: "23:30",
+    weekly_day: 7, quiet_start: "23:00", quiet_end: "00:31", utc_offset: 0 };
+  let revision = 0;
+  const check = async () => shape.parse(await post_for_tests(today, { action: "configure", settings, revision: revision++ }));
+  const cancel = (watch_ref: string) => post_for_tests(path, { kind: "cancel_watch", args: { kind: "observation", watch_ref,
+    expected_revision: db.prepare("SELECT revision FROM watches WHERE id=?").get(watch_ref)?.revision, reason: "Withdraw source" } });
+  assert.deepEqual((await check()).notices, []);
+  t.mock.timers.setTime(close + 11000);
+  await wait_for_for_tests(() => late_reads.length === 1);
+  assert.deepEqual((await check()).notices, []);
+  await wait_for_for_tests(() => db.prepare("SELECT count(*) n FROM market_watch_state WHERE checked_slot_ms=?").get(close)?.n === 2, 7000);
+  assert.deepEqual(late_reads, [close, close]);
+  const quiet = await check();
+  assert.deepEqual(quiet.notices, []);
+  assert.equal(quiet.items.filter(row => String(row.detail).includes("最近采样已触发")).length, 2);
+  await cancel(eth);
+  await restart_core_for_tests(close + 20 * 60000);
+  assert.deepEqual((await get()).notices, []);
+  await restart_core_for_tests(close + 31 * 60000);
+  const released = await get();
+  assert.equal(released.through, 0);
+  assert.deepEqual(released.notices.map(n => n.kind).sort(), ["evening", "morning", "update", "weekly"]);
+  const update = released.notices.find(n => n.kind === "update")!;
+  assert.deepEqual(update.source_indices?.map(i => released.items[i]?.watch_ref), [btc]);
+  assert.doesNotMatch(JSON.stringify(released), /ETH|Withdraw this source/);
+  const read_through = released.notices[0]!.id - 1;
+  await post_for_tests(today, { action: "read", through: read_through });
+  await cancel(btc);
+  const pending = await create_for_tests("Pending during sleep");
+  await post_for_tests(`/v1/sessions/${pending}`, { kind: "system_version", content: { trading_logic: "Synthetic logic",
+    entry_exit_conditions: "Synthetic conditions", position_management: "Synthetic management" } });
+  const wake = close + 8 * day;
+  for (const minutes of [20, 25]) {
+    await restart_core_for_tests(wake + minutes * 60000);
+    const restored = await get();
+    assert.equal(restored.through, read_through);
+    assert.deepEqual(restored.notices.map(n => n.id), released.notices.map(n => n.id));
+    assert.equal(restored.notices.find(n => n.id === update.id)?.source_indices, undefined);
+    assert.doesNotMatch(JSON.stringify(restored), /BTC|ETH|最近采样已触发/);
+  }
+  assert.equal((await f.api(today, { method: "POST", body: { action: "feedback", id: update.id, feedback: "irrelevant" } })).status, 409);
+  await restart_core_for_tests(wake + 31 * 60000);
+  const recovered = await get();
+  const new_notices = recovered.notices.filter(n => n.id > released.notices[0]!.id);
+  const backlog = new_notices.find(n => n.kind === "catchup");
+  assert.ok(backlog, "a recovery briefing must survive even when the only current source is a separate important change");
+  assert.match(backlog.summary, /早间简报 8 次 · 晚间回顾 8 次 · 周复盘 1 次/);
+  assert.deepEqual(new_notices.map(n => [n.kind, n.important]), [["update", true], ["catchup", undefined]]);
+  assert.match(new_notices[0]!.summary, /Pending during sleep · 待确认/);
+  await restart_core_for_tests(wake + 32 * 60000);
+  assert.deepEqual((await get()).notices, recovered.notices);
+  assert.equal((await get()).through, read_through);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) n FROM outbox_messages WHERE target_snapshot_json<>'{\"channel\":\"http\"}'").get()?.n, 0);
+  t.diagnostic(JSON.stringify({ late_reads: late_reads.length, quiet_notices: 0, released: released.notices.length,
+    read_through, revoked_feedback: 409, new_notices: new_notices.map(n => [n.kind, n.important ?? false]), backlog: backlog.summary }));
+});
+
+test("Core Today widens repeated feedback across restart while keeping important and scheduled changes visible", { timeout: 30000 }, async t => {
+  const fixture = await create_http_watch_fixture_for_tests(t, { close_at_ms: Date.UTC(2026, 4, 4) });
+  const { close, db, f, create_for_tests, post_for_tests, restart_core_for_tests } = fixture;
+  const { register_watch_for_tests } = await create_chart_watch_session_for_tests(fixture);
+  const watch = await register_watch_for_tests("Daily close", { kind: "candle_close", instrument: "BTC", interval: "1d" });
+  const read_watch = db.prepare("SELECT intent_json,pinned_version_id FROM watches WHERE id=?");
+  const original = read_watch.get(watch);
+  const today = "/v1/personal/today";
+  const shape = z.object({ items: z.array(z.looseObject({ watch_ref: z.uuid().optional() })), notices: z.array(z.object({
+    id: z.int(), kind: z.string(), summary: z.string(), important: z.boolean().optional() })) });
+  const settings = { enabled: true, updates: true, quiet_important: true, system: false, morning: "00:01", evening: "20:30",
+    weekly_day: 7, quiet_start: "23:00", quiet_end: "00:00", utc_offset: 0 };
+  let revision = 0;
+  const check = async () => shape.parse(await post_for_tests(today, { action: "configure", settings, revision: revision++ }));
+  const ordinary = (result: z.infer<typeof shape>) => result.notices.filter(n => n.kind === "update" && !n.important);
+  const feedback = (id: number, value = "irrelevant") => post_for_tests(today, { action: "feedback", id, feedback: value });
+  const sampled = db.prepare("SELECT checked_slot_ms FROM market_watch_state WHERE watch_id=?");
+  async function advance(days: number) {
+    const slot = close + days * day;
+    t.mock.timers.setTime(slot - 20000);
+    await check();
+    t.mock.timers.setTime(slot + 11000);
+    await wait_for_for_tests(() => sampled.get(watch)?.checked_slot_ms === slot);
+    return check();
+  }
+  assert.deepEqual(ordinary(await check()), []);
+  const [first] = ordinary(await advance(0));
+  assert.ok(first);
+  await feedback(first.id);
+  t.mock.timers.setTime(close + 60000);
+  await feedback(first.id); // retrying the same choice must neither extend nor increase it
+  const second_day = ordinary(await advance(1));
+  assert.equal(second_day.length, 2);
+  const second = second_day[0]!;
+  await feedback(second.id);
+  await restart_core_for_tests(close + day + 60000);
+  const pending = await create_for_tests("Important while quiet");
+  await post_for_tests(`/v1/sessions/${pending}`, { kind: "system_version", content: { trading_logic: "Synthetic logic",
+    entry_exit_conditions: "Synthetic conditions", position_management: "Synthetic management" } });
+  t.mock.timers.setTime(close + 2 * day - 20000);
+  const quiet = await check();
+  const important = quiet.notices.filter(n => n.important);
+  assert.equal(important.length, 1);
+  assert.match(important[0]!.summary, /Important while quiet · 待确认/);
+  const reduced = await advance(2);
+  assert.deepEqual(ordinary(reduced).map(n => n.id), second_day.map(n => n.id));
+  assert.equal(reduced.items.filter(row => row.watch_ref === watch && String(row.detail).includes("最近采样已触发")).length, 1);
+  t.mock.timers.setTime(close + 2 * day + 60000);
+  const scheduled = await check();
+  assert.match(scheduled.notices[0]!.summary, /观察 1/);
+  assert.deepEqual(scheduled.notices.filter(n => n.important), important);
+  assert.equal((await f.api(today, { method: "POST", body: { action: "feedback", id: second.id, feedback: "useful" } })).status, 409);
+  const third = ordinary(await advance(3));
+  assert.equal(third.length, 3);
+  await feedback(third[0]!.id);
+  await restart_core_for_tests(close + 3 * day + 60000);
+  for (const days of [4, 6, 9]) {
+    assert.deepEqual(ordinary(await advance(days)).map(n => n.id), third.map(n => n.id));
+  }
+  const fourth = ordinary(await advance(10));
+  assert.equal(fourth.length, 4);
+  await feedback(fourth[0]!.id);
+  await feedback(fourth[0]!.id, "useful");
+  const restored = ordinary(await advance(11));
+  assert.equal(restored.length, 5);
+  assert.deepEqual(read_watch.get(watch), original);
+  assert.equal(db.prepare("SELECT count(*) n FROM order_attempts").get()?.n, 0);
+  t.diagnostic(JSON.stringify({ ordinary_totals: [1, second_day.length, ordinary(reduced).length, third.length, fourth.length, restored.length],
+    seven_day_reduction_checks: [4, 6, 9], important_while_quiet: important.length, scheduled_observations: 1, old_feedback: 409 }));
 });
 
 const combo_interval = candle_interval_ms["15m"];

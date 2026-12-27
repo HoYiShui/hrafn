@@ -17,15 +17,18 @@ export const briefing_change = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("read"), through: seq }),
   z.strictObject({ action: z.literal("configure"), revision: seq, settings }),
 ]);
-const kind = z.enum(["morning", "evening", "weekly", "update", "catchup"]);
+const scheduled_kinds = ["morning", "evening", "weekly"] as const;
+const kind = z.enum([...scheduled_kinds, "update", "catchup"]);
 const titles = { morning: "早间简报", evening: "晚间回顾", weekly: "周复盘", update: "进展记录", catchup: "恢复检查 · 合并补报" };
+const schedule_counts = z.strictObject({ morning: seq, evening: seq, weekly: seq });
+const reduction = z.union([seq, z.strictObject({ until: seq, level: z.int().min(1).max(3) })]);
 export const briefing_state = z.strictObject({ revision: seq, settings, checked_at_ms: seq.nullable(), through: seq,
   latest: seq, known: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(512), deferred: z.array(kind).max(5),
-  pending: keys.optional(),
-  reduced: z.record(z.string().regex(/^[a-f0-9]{64}$/), seq).optional(),
+  pending: keys.optional(), backlog: schedule_counts.optional(),
+  reduced: z.record(source_key, reduction).optional(),
   notices: z.array(z.strictObject({ id: seq, kind, created_at_ms: seq, sources: keys.optional(),
     studies: z.array(study_selector).max(100).optional(), important: z.boolean().optional(), partial: z.boolean().optional(),
-    feedback: feedback.optional() })).max(64) });
+    missed: schedule_counts.optional(), feedback: feedback.optional() })).max(64) });
 type State = z.infer<typeof briefing_state>;
 export function create_briefing_state(): State {
   return { revision: 0, settings: { enabled: false, morning: "08:30", evening: "20:30", weekly_day: 7,
@@ -35,7 +38,19 @@ export function create_briefing_state(): State {
 
 const minute = 60000;
 const day = 1440 * minute;
+const week = 7 * day;
+const reduction_days = [1, 2, 7] as const;
 const minutes = (text: string) => Number(text.slice(0, 2)) * 60 + Number(text.slice(3));
+
+function count_due_briefings(config: State["settings"], last: number, now: number) {
+  const offset = config.utc_offset * minute;
+  const count = (first: number, period: number) => Math.floor((now - first) / period) - Math.floor((last - first) / period);
+  const morning = minutes(config.morning) * minute - offset;
+  const evening = minutes(config.evening) * minute - offset;
+  // January 5, 1970 was a Monday. Count each occurrence in (last, now].
+  const weekly = Date.UTC(1970, 0, 4 + config.weekly_day) + evening;
+  return { morning: count(morning, day), evening: count(evening, day), weekly: count(weekly, week) };
+}
 
 // Keep only schedule metadata, deduplication keys and immutable study references.
 // Source text is reconstructed under current permissions on a private GET.
@@ -54,6 +69,10 @@ function get_frequency_key(item: TodayItem) {
   return createHash("sha256").update(JSON.stringify([item.session_ref, item.kind, item.reminder_topic])).digest("hex");
 }
 
+function get_reduction_end(value: z.infer<typeof reduction> | undefined) {
+  return typeof value === "number" ? value : value?.until ?? 0;
+}
+
 export function record_briefing_feedback(state: State, id: number, value: z.infer<typeof feedback>, now: number,
   view: View, events: (string | null)[]) {
   const notice = state.notices.find(n => n.id === id);
@@ -62,11 +81,17 @@ export function record_briefing_feedback(state: State, id: number, value: z.infe
     // Bind feedback to the original lead. Never silently transfer it to a surviving sibling.
     const item = view.items.find((row, i) => get_source_key(row, events[i]) === notice.sources?.[0]);
     if (!item) return false;
-    if (!notice.important && !is_important(item)) {
+    if (notice.feedback !== value && !notice.important && !is_important(item)) {
       const key = get_frequency_key(item);
       state.reduced ??= {};
-      if (value === "irrelevant") state.reduced[key] = now + day;
-      else delete state.reduced[key];
+      if (value === "useful") delete state.reduced[key];
+      else {
+        const prior = state.reduced[key];
+        const previous_level = prior !== undefined && get_reduction_end(prior) + week > now
+          ? (typeof prior === "number" ? 1 : prior.level) : 0;
+        const level = Math.min(previous_level + 1, reduction_days.length);
+        state.reduced[key] = { until: now + reduction_days[level - 1]! * day, level };
+      }
     }
   }
   notice.feedback = value;
@@ -85,22 +110,20 @@ export function record_briefing_check(state: State, now: number, events: (string
   const from = minutes(config.quiet_start), to = minutes(config.quiet_end);
   const quiet = from < to ? clock >= from && clock < to : from > to && (clock >= from || clock < to);
   const due = new Set(state.deferred);
-  if (now - last >= day || due.has("catchup")) {
+  const backlog = count_due_briefings(config, last, now);
+  // Older state records at most one of each deferred slot.
+  for (const slot of scheduled_kinds) backlog[slot] += state.backlog?.[slot] ?? Number(due.has(slot));
+  const has_backlog = scheduled_kinds.some(slot => backlog[slot] > 0);
+  if (now - last >= day || due.has("catchup") || scheduled_kinds.some(slot => backlog[slot] > 1)) {
     due.clear();
     due.add("catchup");
-  }
-  else for (const midnight of [start - day, start]) {
-    for (const slot of ["morning", "evening"] as const) {
-      const instant = midnight + minutes(config[slot]) * minute - offset;
-      if (instant <= last || instant > now) continue;
-      due.add(slot);
-      if (slot === "evening" && (new Date(midnight).getUTCDay() || 7) === config.weekly_day) due.add("weekly");
-    }
+  } else {
+    for (const slot of scheduled_kinds) if (backlog[slot]) due.add(slot);
   }
   const pending = new Set(updates.filter(key => config.updates !== false && (state.pending?.includes(key) ||
     (state.checked_at_ms !== null && !state.known.includes(key)))));
-  for (const [key, until] of Object.entries(state.reduced ?? {})) {
-    if (until <= now) delete state.reduced![key];
+  for (const [key, value] of Object.entries(state.reduced ?? {})) {
+    if (get_reduction_end(value) + week <= now) delete state.reduced![key];
   }
   const rows = view?.items.map((item, i) => ({ item, event: events[i], key: get_source_key(item, events[i]) }));
   const study_sources = rows?.flatMap(({ item, key, event }) => {
@@ -111,7 +134,8 @@ export function record_briefing_check(state: State, now: number, events: (string
   const add_notice = (kind: z.infer<typeof briefing_state>["notices"][number]["kind"], sources?: string[], important?: boolean) => {
     const studies = study_sources.filter(({ key }) => sources?.includes(key));
     state.notices.push({ id: ++state.latest, kind, created_at_ms: now, sources,
-      ...(studies.length && { studies }), ...(important ? { important } : { partial: view?.more }) });
+      ...(studies.length && { studies }), ...(important ? { important } : { partial: view?.more }),
+      ...(kind === "catchup" && has_backlog && { missed: backlog }) });
   };
   const important = new Map<string, string>();
   const ordinary = new Map<string, string>();
@@ -119,7 +143,7 @@ export function record_briefing_check(state: State, now: number, events: (string
     if (!event || !pending.has(event)) continue;
     if (is_important(item)) {
       if (!quiet || config.quiet_important === true) important.set(event, key);
-    } else if (!item.muted && !state.reduced?.[get_frequency_key(item)]) ordinary.set(event, key);
+    } else if (!item.muted && get_reduction_end(state.reduced?.[get_frequency_key(item)]) <= now) ordinary.set(event, key);
     else pending.delete(event);
   }
   for (const event of important.keys()) pending.delete(event);
@@ -129,15 +153,17 @@ export function record_briefing_check(state: State, now: number, events: (string
   state.known = [...new Set([...updates, ...state.known])].slice(0, 512);
   state.checked_at_ms = now;
   state.deferred = quiet ? [...due] : [];
+  state.backlog = quiet && has_backlog ? backlog : undefined;
   const important_sources = new Set(important.values());
   if (!quiet) for (const entry of due) {
     let sources = rows?.map(row => row.key);
-    if (entry === "update" && rows) {
-      if (!ordinary.size || due.has("catchup")) continue;
-      sources = [...ordinary.values()];
-    } else if (entry === "catchup" && important_sources.size) {
-      sources = sources?.filter(key => !important_sources.has(key));
-      if (sources?.length === 0) continue;
+    if (entry === "update") {
+      if (due.has("catchup") || (rows && !ordinary.size)) continue;
+      if (rows) sources = [...ordinary.values()];
+    } else if (entry === "catchup") {
+      // A recovery briefing accounts for the schedule even if all its current sources have their own notices.
+      const reported = new Set([...important_sources, ...state.notices.flatMap(notice => notice.important ? notice.sources ?? [] : [])]);
+      sources = sources?.filter(key => !reported.has(key));
     }
     add_notice(entry, sources);
   }
@@ -175,7 +201,7 @@ export function get_briefing_inbox(state: State, view?: View, events: (string | 
   const rows = view?.items.map((item, index) => ({ item, index, key: get_source_key(item, events[index]) })) ?? [];
   const readable_urls = new Set(readable_studies.map(get_study_source_url));
   return { revision, settings, checked_at_ms, through,
-    notices: notices.map(({ sources, studies, partial, ...notice }) => {
+    notices: notices.map(({ sources, studies, partial, missed, ...notice }) => {
       const order = priorities[notice.kind];
       const matched = rows.filter(row => sources?.includes(row.key));
       const focus = notice.kind === "update" ? matched.find(row => row.key === sources?.[0]) ?? matched[0]
@@ -186,9 +212,14 @@ export function get_briefing_inbox(state: State, view?: View, events: (string | 
       });
       const base = { ...notice, title: notice.important ? "重要变化 · 请核对" : titles[notice.kind],
         ...(study_urls.length && { study_urls }) };
-      if (!focus) return { ...base, summary: study_urls.length ? "历史通知 · 可回查当时的研究版本。" : sources?.length === 0
-        ? "检查时没有可核对的来源，无法判断是否有变化。要查看当前来源吗？"
-        : "历史通知 · 原始来源无法复核，请查看下方当前来源。" };
+      const missed_line = missed && scheduled_kinds.map(slot => `${titles[slot]} ${missed[slot]} 次`).join(" · ");
+      if (!focus) {
+        const unavailable = study_urls.length ? "历史通知 · 可回查当时的研究版本。" : sources?.length === 0
+          ? notice.kind === "catchup" ? "补报没有额外可核对的来源。离线期间变化可能遗漏。"
+            : "检查时没有可核对的来源，无法判断是否有变化。要查看当前来源吗？"
+          : "历史通知 · 原始来源无法复核，请查看下方当前来源。";
+        return { ...base, summary: [missed_line, unavailable].filter(Boolean).join("\n") };
+      }
       const count = (kind: string) => matched.filter(row => row.item.kind === kind).length;
       const expired = matched.filter(({ item }) => item.kind === "approval" && item.stage === "expired").length;
       const approvals = `待确认 ${count("approval") - expired}${expired ? ` · 确认已到期 ${expired}` : ""}`;
@@ -218,11 +249,11 @@ export function get_briefing_inbox(state: State, view?: View, events: (string | 
         gaps.push(`全部来源编号 ${source_indices.map(i => i + 1).join("、")} · 可在当前来源逐条核对`);
       }
       if (notice.kind === "update" && !notice.important && !is_important(item) && focus.key === sources?.[0]) {
-        gaps.push((state.reduced?.[get_frequency_key(item)] ?? 0) > (checked_at_ms ?? 0)
+        gaps.push(get_reduction_end(state.reduced?.[get_frequency_key(item)]) > (checked_at_ms ?? 0)
           ? "首条来源同类进展暂仅汇入定时简报，选「有用」恢复"
-          : "选「不相关」后，首条来源同会话同类普通进展 24 小时内仅汇入定时简报");
+          : "选「不相关」后，首条来源同会话同类普通进展先降频 24 小时，近期反复反馈最长降频七天");
       }
-      return { ...base, source_index: index, source_indices, summary: [lead, `来源 ${index + 1} · ${excerpt}`, ...gaps,
-        questions.get(item.kind) ?? "要回原会话核对执行记录吗？"].join("\n") };
+      return { ...base, source_index: index, source_indices, summary: [missed_line, lead, `来源 ${index + 1} · ${excerpt}`, ...gaps,
+        questions.get(item.kind) ?? "要回原会话核对执行记录吗？"].filter(Boolean).join("\n") };
     }).reverse() };
 }

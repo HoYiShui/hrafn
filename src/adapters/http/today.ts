@@ -75,6 +75,7 @@ export function create_today(path: string, db: Database, mode: SessionRuntime["o
           next.known = [];
           next.deferred = [];
           next.pending = [];
+          delete next.backlog;
         } else record_briefing_check(next, Date.now(), updates, view);
       } else if (input.action === "feedback") {
         if (!record_briefing_feedback(next, input.id, input.feedback, Date.now(), view, updates)) {
