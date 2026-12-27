@@ -37,7 +37,11 @@ const two_points = z.strictObject({
 }).refine(({ kind, start_ms, end_ms, start_price, end_price }) =>
   start_ms < end_ms && (kind !== "rectangle" || start_price !== end_price));
 
-export const annotation = z.union([position, horizontal_line, two_points]);
+const fibonacci_retracement = z.strictObject({
+  ...two_points.shape, kind: z.literal("fibonacci_retracement"),
+}).refine(({ start_ms, end_ms, start_price, end_price }) => start_ms !== end_ms && start_price !== end_price);
+
+export const annotation = z.union([position, horizontal_line, two_points, fibonacci_retracement]);
 export type ChartAnnotation = z.infer<typeof annotation>;
 export function get_annotation_prices(value: ChartAnnotation) {
   if ("direction" in value) return [value.entry, value.take_profit, value.stop_loss];

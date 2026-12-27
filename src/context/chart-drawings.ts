@@ -83,6 +83,22 @@ function get_price_deltas(original: ChartAnnotation, adjusted: ChartAnnotation) 
   };
 }
 
+const fibonacci_ratios = ["0", "0.236", "0.382", "0.5", "0.618", "0.786", "1"] as const;
+
+export function get_discussion_fibonacci_levels(discussion: DiscussionAttachment) {
+  return discussion.annotations.flatMap((mark, annotation_index) => {
+    if (!("kind" in mark) || mark.kind !== "fibonacci_retracement") return [];
+    const Price = Decimal.clone({ precision: Math.max(mark.start_price.length, mark.end_price.length) + 5 });
+    const start = new Price(mark.start_price);
+    const end = new Price(mark.end_price);
+    const distance = start.minus(end);
+    return [{
+      annotation_index, direction: start.lt(end) ? "low_to_high" : "high_to_low",
+      levels: fibonacci_ratios.map(ratio => ({ ratio, price: end.plus(distance.times(ratio)).toFixed() })),
+    }];
+  });
+}
+
 export function get_discussion_position_metrics(discussion: DiscussionAttachment) {
   return discussion.annotations.flatMap((mark, annotation_index) => {
     if (!("direction" in mark)) return [];

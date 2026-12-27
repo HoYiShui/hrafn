@@ -30,7 +30,7 @@ export const chart_catalog = {
     "Add up to eight labelled annotations using a get_chart_context receipt from this input. " + chart_price_instructions
     + " Use UTC milliseconds within the returned viewport. A hypothetical position has direction, entry, take_profit and stop_loss. "
     + "A horizontal_line uses start_ms and price. For trend_line or rectangle also use end_ms, with start_price and end_price instead of price. "
-    + "A rectangle needs two different prices."],
+    + "A rectangle needs two different prices. fibonacci_retracement uses the same four anchor fields. Keep selection order (the second anchor is 0%) and use distinct times and prices."],
   update_drawing: [revision_target.extend({ context_ref, annotation: drawing_annotation.optional(), label: label.optional() })
     .refine(value => value.annotation !== undefined || value.label !== undefined, "Supply an annotation or label"),
     "Update your own drawing at its latest revision in this Session. Read a chart context for the drawing's instrument and interval first. "

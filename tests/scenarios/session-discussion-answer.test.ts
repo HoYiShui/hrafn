@@ -127,6 +127,51 @@ test("Core and Agent answer only-discussion requests with and without original a
   assert.equal(llm.requests.length, step);
 });
 
+test("Fibonacci discussion preserves anchor order and exact prices in the Agent and history", { timeout: 30_000 }, async t => {
+  const { f, llm, scope, path, post_for_tests } = await start_discussion_fixture_for_tests(t);
+  const first = cutoff - 3_600_000;
+  const second = cutoff - 7_200_000;
+  const mark = { kind: "fibonacci_retracement", start_ms: first, end_ms: second, start_price: "8.1234", end_price: "8.1259" };
+  const line = { kind: "horizontal_line", start_ms: first, price: "8.124" };
+  const discussion = { ...attachment, instrument: "SOL", annotations: [line, mark] };
+  const text = "复核 61.8% 回撤位";
+  for (const [index, invalid] of [
+    { ...discussion, annotations: [line, { ...mark, end_ms: first }] },
+    { ...discussion, annotations: [line, { ...mark, end_price: mark.start_price }] },
+    { ...discussion, instrument: "BTC" },
+    { ...discussion, annotations: [...Array.from({ length: 8 }, () => line), mark] },
+  ].entries()) {
+    assert.equal((await post_for_tests(`invalid-fibonacci-${index}`, { text, discussion: invalid })).status, 400);
+  }
+  const response = await post_for_tests("fibonacci", { text, discussion });
+  assert.equal(response.status, 201);
+  const accepted = receipt.parse(await response.json());
+  const model = await llm.next(0);
+  const activeBody = JSON.parse(z.string().parse(model.body.messages[0]?.content));
+  assert.deepEqual(restore_user_message(z.string().parse(active_input.parse(activeBody).inputs.find(input => input.active)?.text)),
+    { text, discussion });
+  const fibonacci_levels = [{ annotation_index: 1, direction: "low_to_high", levels: [
+    { ratio: "0", price: "8.1259" }, { ratio: "0.236", price: "8.12531" }, { ratio: "0.382", price: "8.124945" },
+    { ratio: "0.5", price: "8.12465" }, { ratio: "0.618", price: "8.124355" }, { ratio: "0.786", price: "8.123935" },
+    { ratio: "1", price: "8.1234" },
+  ] }];
+  assert.deepEqual(activeBody.context.fibonacci_levels, fibonacci_levels);
+  assert.match(model.body.system, /second anchor is 0%/);
+  const reply = "SOL 1h 图上 61.8% 回撤位是 8.124355。";
+  model.send([{ type: "text", text: reply }], "end_turn");
+  using db = new DatabaseSync(f.db, { readOnly: true, timeout: 1000 });
+  await wait_for_for_tests(() => db.prepare("SELECT semantic_status FROM inbox_events WHERE id=?").get(accepted.event_ref)?.semantic_status === "processed");
+  assert.partialDeepStrictEqual(await (await f.api(`/v1/results/fibonacci${scope}`)).json(), { state: "reply", text: reply });
+  assert.partialDeepStrictEqual(await (await f.api(path)).json(), { messages: [{ event_ref: accepted.event_ref, discussion }] });
+
+  assert.equal((await post_for_tests("recall-fibonacci", { text: "刚才的回撤位是多少？" })).status, 201);
+  const recall = await llm.next(1);
+  const recallBody = JSON.parse(z.string().parse(recall.body.messages[0]?.content));
+  assert.partialDeepStrictEqual(recallBody.context.history.find((turn: { input_ref: string }) => turn.input_ref === accepted.event_ref),
+    { discussion, fibonacci_levels });
+  recall.send([{ type: "text", text: reply }], "end_turn");
+});
+
 const replay_dir = process.env.HRAFN_DISCUSSION_REPLAY_DIR;
 test("Metal window retries the same discussion request and paints the Agent reply", { skip: !replay_dir, timeout: 45_000 }, async t => {
   assert.ok(replay_dir);

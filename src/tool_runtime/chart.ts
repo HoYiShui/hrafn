@@ -72,8 +72,9 @@ function get_input_chart_viewport(db: DatabaseSync, input: SessionInput, context
 }
 
 function is_annotation_valid_for_viewport(context: ChartContext, annotation: ChartDrawing["annotation"]) {
-  return annotation.start_ms >= context.visible_from_ms
-    && ("end_ms" in annotation ? annotation.end_ms : annotation.start_ms) <= context.visible_to_ms
+  const end_ms = "end_ms" in annotation ? annotation.end_ms : annotation.start_ms;
+  return Math.min(annotation.start_ms, end_ms) >= context.visible_from_ms
+    && Math.max(annotation.start_ms, end_ms) <= context.visible_to_ms
     && is_annotation_price_valid(annotation, context.instrument);
 }
 

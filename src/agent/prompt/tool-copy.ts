@@ -14,13 +14,13 @@ const context_ref = "Reference from a successful get_chart_context call for this
 const drawing_ref = "An existing assistant drawing reference returned for this instrument and interval.";
 const drawing_label = "Short label explaining why the line, shape, or hypothetical position is relevant.";
 const annotation = (path: string) => ({
-  [`${path}.kind`]: "Use horizontal_line for a single level, trend_line for two connected anchors, or rectangle for a range.",
+  [`${path}.kind`]: "Use horizontal_line for a single level, trend_line for two connected anchors, rectangle for a range, or fibonacci_retracement for a two-anchor retracement.",
   [`${path}.direction`]: "Long or short for a hypothetical position overlay.",
   [`${path}.start_ms`]: "UTC epoch milliseconds in the viewport. Use bar open time when anchoring a candle.",
-  [`${path}.end_ms`]: "Later UTC epoch milliseconds within the same viewport.",
+  [`${path}.end_ms`]: "UTC epoch milliseconds within the same viewport. Use a later time except for fibonacci_retracement, which preserves anchor selection order.",
   [`${path}.price`]: "Price of the horizontal level as a positive plain decimal string.",
   [`${path}.start_price`]: "Price at the first anchor as a positive plain decimal string.",
-  [`${path}.end_price`]: "Price at the second anchor as a positive plain decimal string. For a rectangle this differs from start_price.",
+  [`${path}.end_price`]: "Price at the second anchor as a positive plain decimal string. For a rectangle or fibonacci_retracement this differs from start_price.",
   [`${path}.entry`]: "Hypothetical entry price between the take-profit and stop-loss levels.",
   [`${path}.take_profit`]: "Hypothetical take-profit price above a long entry or below a short entry.",
   [`${path}.stop_loss`]: "Hypothetical stop-loss price below a long entry or above a short entry.",

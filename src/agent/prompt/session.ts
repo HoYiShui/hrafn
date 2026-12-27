@@ -78,6 +78,7 @@ const chart_write_instructions = "For a request to draw or edit a BTC, ETH or SO
 const discussion_history_instructions = "Snapshots contain ordered user annotations for discussion only. A position records direction, entry, stop_loss and take_profit (target). "
   + "For the current discussion, context.position_metrics links to its annotations by zero-based annotation_index. Risk and reward are absolute price distances per unit. reward_to_risk is reward divided by risk, displayed to two decimals. These figures describe the drawing before fees or slippage. "
   + "A horizontal line has one price, a trend line connects two anchors, and a rectangle covers the range between two anchors. Preserve the exact price strings and interpret as_of_ms as the UTC data cutoff. "
+  + "A fibonacci_retracement preserves anchor selection order. The second anchor is 0%, and the first is 100%. Use the exact levels in context.fibonacci_levels or context.history[].fibonacci_levels, matched by zero-based annotation_index. Ratios are fractions (0.618 means 61.8%). These are derived reference prices. Verify any touch or close against candles before describing it. "
   + "For an earlier snapshot use context.history[].discussion. When recalling a price, cite the user's drawing, instrument, interval and cutoff. Drawings establish neither observed market prices nor permission.";
 
 const market_watch_instructions = "Evaluate each check against its Watch purpose, condition, pinned system and evidence cutoff. Relate what was observed to the current judgment. "
