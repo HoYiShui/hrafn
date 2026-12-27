@@ -83,6 +83,28 @@ fn render_order(page: &Snapshot, query: Query, order: &OrderReview, cx: &Context
             "review-order-mask-approval".into(),
             cx,
         ));
+    let comparison = order.execution_comparison.as_ref();
+    let limit = comparison.and_then(|c| c.planned_limit.as_deref());
+    let average = comparison.and_then(|c| c.visible_average.as_deref());
+    let deviation = comparison
+        .and_then(|c| c.adverse_delta.as_deref())
+        .map(|value| {
+            if value == "0" {
+                "与限价相同".to_owned()
+            } else if let Some(amount) = value.strip_prefix('-') {
+                format!("有利 {amount}")
+            } else {
+                format!("不利 {value}")
+            }
+        });
+    let prices = row()
+        .flex_wrap()
+        .gap_x(px(20.))
+        .gap_y(px(6.))
+        .child(metric(p, "计划限价", limit, ""))
+        .child(metric(p, "可见成交加权均价", average, ""))
+        .child(metric(p, "每单位偏差", deviation.as_deref(), ""))
+        .child(div().text_color(rgb(p.muted)).child("未计手续费"));
     let summary = row()
         .flex_wrap()
         .gap_x(px(20.))
@@ -101,8 +123,12 @@ fn render_order(page: &Snapshot, query: Query, order: &OrderReview, cx: &Context
         ))
         .child(metric(
             p,
-            "计划差额",
-            order.quantity_delta.as_deref(),
+            if order.cancellation.is_some() {
+                "未成交（已撤）"
+            } else {
+                "按可见量未成交"
+            },
+            comparison.and_then(|c| c.unfilled_base_quantity.as_deref()),
             market,
         ));
 
@@ -116,12 +142,13 @@ fn render_order(page: &Snapshot, query: Query, order: &OrderReview, cx: &Context
         .child(heading(format!("{market} · {effect} · {side} · {mode}")))
         .child(div().child(objective.to_owned()))
         .child(approved_at)
+        .child(prices)
         .child(summary)
         .when_some(order.cancellation.as_ref(), |d, report| {
             let status = if report.fills_match_report {
                 "逐笔与撤单回报已对齐"
             } else {
-                "逐笔与撤单回报未对齐 · 成交覆盖待核实"
+                "逐笔与回报未对齐 · 整单均价不可判定"
             };
             d.child(
                 div()
@@ -353,10 +380,10 @@ fn heading(text: impl Into<gpui::SharedString>) -> Div {
 }
 
 fn metric(p: &Palette, label: &str, value: Option<&str>, unit: &str) -> Div {
-    let quantity = match value {
+    let quantity = match value.filter(|v| !v.is_empty()) {
         Some(value) if !unit.is_empty() => format!("{value} {unit}"),
         Some(value) => value.to_owned(),
-        None => "未知".into(),
+        None => "不可判定".into(),
     };
     row()
         .min_w_0()

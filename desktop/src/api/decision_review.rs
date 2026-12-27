@@ -30,9 +30,18 @@ pub(crate) struct OrderReview {
     pub target_base_quantity: Option<String>,
     pub visible_base_quantity: Option<String>,
     pub quantity_delta: Option<String>,
+    pub execution_comparison: Option<ExecutionComparison>,
     pub executions: Vec<Execution>,
     pub cancellation: Option<Cancellation>,
     pub unknown: Vec<String>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+pub(crate) struct ExecutionComparison {
+    pub planned_limit: Option<String>,
+    pub visible_average: Option<String>,
+    pub adverse_delta: Option<String>,
+    pub unfilled_base_quantity: Option<String>,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, Hash)]

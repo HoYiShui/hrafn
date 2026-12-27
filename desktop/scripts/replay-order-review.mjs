@@ -56,8 +56,9 @@ const server = createServer(async (req, res) => {
     latest = response.ok ? page : undefined;
     reads.push({ cutoff, scope, status: response.status, orders: page.order_reviews?.map(order => ({
       market: order.plan.market, item: order.refs.item_ref, target: order.target_base_quantity,
-      visible: order.visible_base_quantity, delta: order.quantity_delta,
-      fills: order.executions.map(fill => ({ id: fill.refs.fill_ref, at: fill.at_ms, known: fill.known_at_ms,
+      visible: order.visible_base_quantity, delta: order.quantity_delta, side: order.plan.side,
+      method: order.plan.method, comparison: order.execution_comparison,
+      fills: order.executions.map(fill => ({ id: fill.refs.fill_ref, at: fill.at_ms, known: fill.known_at_ms, price: fill.price,
         amount: fill.quantity, cumulative: fill.visible_base_quantity, delta: fill.quantity_delta })),
       cancellation: order.cancellation,
     })) });
