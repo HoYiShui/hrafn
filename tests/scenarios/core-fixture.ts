@@ -23,7 +23,7 @@ export async function reserve_port_for_tests(): Promise<number> {
   return address.port;
 }
 
-export function run_entry_for_tests(entry: string, args: string[], env: NodeJS.ProcessEnv, input: string | null = "") {
+export function run_entry_for_tests(entry: string, args: string[], env: NodeJS.ProcessEnv, input: string | null = "", cwd = root) {
   const child_env = { ...env };
   if (env.HRAFN_DB_PATH && args.some(arg => arg.startsWith("--roles="))) {
     child_env.HRAFN_CONFIG_DIR ??= env.HRAFN_DB_PATH + ".config";
@@ -31,7 +31,7 @@ export function run_entry_for_tests(entry: string, args: string[], env: NodeJS.P
     for (const key of Object.keys(child_env)) if (key.startsWith("TEST_MODEL")) delete child_env[key];
   }
   const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", "--import", "tsx", entry, ...args], {
-    cwd: root, env: { ...child_env, NODE_V8_COVERAGE: undefined }, stdio: ["pipe", "pipe", "pipe"],
+    cwd, env: { ...child_env, NODE_V8_COVERAGE: undefined }, stdio: ["pipe", "pipe", "pipe"],
   });
   let stdout = "";
   let stderr = "";
