@@ -303,6 +303,17 @@ if (legacy_core_entry) {
     await stop(upgraded);
     const saved = readFileSync(file);
 
+    const fallback = process.env.HRAFN_COMPAT_CORE_ENTRY;
+    if (fallback) {
+      const compatible = await start(fallback);
+      assert.deepEqual((await get_today()).notices, before.notices);
+      assert.equal((await get_today()).through, before.through);
+      assert.equal((await post_today({ action: "undo_feedback", id: 2, feedback_revision: 2 })).status, 409);
+      assert.equal((await post_today({ action: "read", through: 2 })).status, 200);
+      await stop(compatible);
+      assert.deepEqual(readFileSync(file), saved);
+      t.diagnostic("compatible fallback: retained feedback and read position, accepted read, rejected stale undo");
+    }
     const downgraded = await start(legacy_core_entry);
     for (const response of [await f.api(today), await post_today({ action: "read", through: 2 })]) {
       assert.equal(response.status, 503);
